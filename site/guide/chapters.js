@@ -159,7 +159,7 @@ window.LIN_GUIDE_CHAPTERS = [
           h: "Built-in Collections (List, Map, Set, Array, Slice)",
           blocks: [
             { p: "You don't need to import anything to use Lin's core collections. Here is how to create, update, and iterate over each one:" },
-            { code: "lin", title: "collections.lin", src: "pub fun Main() -> I64 {\n\t// 1. List[T] — growable dynamic array\n\tlet nums = [10, 20, 30]\n\tnums.Push(40)\n\tPrintln(\"first=${nums[0]}, len=${nums.Len()}\")\n\tfor n in nums {\n\t\tPrintln(\"item: ${n}\")\n\t}\n\n\t// Empty collections need a type annotation so Lin knows the element type\n\tlet empty: List[String] = []\n\n\t// 2. Map[K, V] — hash map (key -> value)\n\tlet scores = [\"alice\": 95, \"bob\": 88]\n\tscores.Set(\"carol\", 92)\n\tlet bob = scores.GetOr(\"bob\", 0)\n\tfor k, v in scores {\n\t\tPrintln(\"${k} => ${v}\")\n\t}\n\n\t// 3. Set[T] — unique values\n\tlet tags: Set[String] = []\n\ttags.Add(\"native\")\n\ttags.Add(\"native\") // duplicate ignored\n\tPrintln(\"has native? ${tags.Contains(\"native\")}\")\n\n\t// 4. Array[T, N] & Slice[T] — fixed-size stack array + zero-copy view\n\tvar buf: Array[I64, 4] = [1, 2, 3, 4]\n\tlet mid = buf[1..3] // Slice[I64] viewing elements [2, 3] without copying\n\tPrintln(\"mid[0]=${mid[0]}, len=${mid.Len()}\")\n\t0\n}" },
+            { code: "lin", title: "collections.lin", src: "pub fun Main() -> I64 {\n\t// 1. List[T] — growable dynamic array\n\tlet nums = [10, 20, 30]\n\tnums.Push(40)\n\tPrintln(\"first=${nums[0]}, len=${nums.Len()}\")\n\tfor n in nums {\n\t\tPrintln(\"item: ${n}\")\n\t}\n\n\t// Empty collections need a type annotation so Lin knows the element type\n\tlet empty: List[String] = []\n\n\t// 2. Map[K, V] — hash map (key -> value)\n\tlet scores = [\"alice\": 95, \"bob\": 88]\n\tscores.Set(\"carol\", 92)\n\tlet bob = scores.GetOr(\"bob\", 0)\n\tfor k, v in scores {\n\t\tPrintln(\"${k} => ${v}\")\n\t}\n\n\t// 3. Set[T] — unique values\n\tlet tags: Set[String] = Set.New()\n\ttags.Add(\"native\")\n\ttags.Add(\"native\") // duplicate ignored\n\tPrintln(\"has native? ${tags.Has(\"native\")}\")\n\n\t// 4. Array[T, N] & Slice[T] — fixed-size stack array + zero-copy view\n\tvar buf: Array[I64, 4] = [1, 2, 3, 4]\n\tlet mid = buf[1..3] // Slice[I64] viewing elements [2, 3] without copying\n\tPrintln(\"mid[0]=${mid[0]}, len=${mid.Len()}\")\n\t0\n}" },
             { callout: "tip", html: "<strong>Why can you call <code>nums.Push(40)</code> on a <code>let</code> List?</strong> <code>let</code> prevents reassigning the variable <code>nums</code> itself to a different list; the list's internal buffer is managed on the heap. Use <code>var</code> when you want to reassign the variable itself (e.g. <code>nums = otherList</code>)." }
           ]
         },
@@ -179,7 +179,7 @@ window.LIN_GUIDE_CHAPTERS = [
           h: "Functions, Visibility & Imports",
           blocks: [
             { p: "Functions are declared with <code>fun</code>. Omit <code>-> Type</code> when a function doesn't return a meaningful value (its return type is <code>Unit</code>). Mark declarations with <code>pub</code> to export them to other packages; anything without <code>pub</code> is package-private." },
-            { code: "lin", title: "imports_demo.lin", src: "// 1. Import a module and call items via its short name (path.Path)\nimport std.path\n\n// 2. Import with a custom alias\nimport std.fs as fs\n\n// 3. Import specific symbols directly into scope\nimport core.math { Abs; Clamp }\n\npub fun Main() -> I64 {\n\tlet p = path.Path.New(\"src\").Join(\"main.lin\").ToString()\n\tlet exists = fs.Exists(p)\n\tlet v = Clamp(Abs(-42), 0, 100)\n\tPrintln(\"${p} exists=${exists}, v=${v}\")\n\t0\n}" }
+            { code: "lin", title: "imports_demo.lin", src: "// 1. Import a module and call items via its short name (path.Path)\nimport std.path\n\n// 2. Import with a custom alias\nimport std.fs as fs\n\n// 3. Import specific symbols directly into scope\nimport core.math { AbsI64; ClampI64 }\n\npub fun Main() -> I64 {\n\tlet p = path.Path.New(\"src\").Join(\"main.lin\").ToString()\n\tlet isDir = fs.IsDirectory(p)\n\tlet v = ClampI64(AbsI64(-42), 0, 100)\n\tPrintln(\"${p} isDir=${isDir}, v=${v}\")\n\t0\n}" }
           ]
         }
       ]
@@ -223,7 +223,7 @@ window.LIN_GUIDE_CHAPTERS = [
           h: "内置集合（List、Map、Set、Array、Slice）",
           blocks: [
             { p: "常用集合全部内置在语言中，无需额外 <code>import</code>，开箱即用：" },
-            { code: "lin", title: "collections.lin", src: "pub fun Main() -> I64 {\n\t// 1. List[T] —— 动态数组\n\tlet nums = [10, 20, 30]\n\tnums.Push(40)\n\tPrintln(\"第一个=${nums[0]}, 长度=${nums.Len()}\")\n\tfor n in nums {\n\t\tPrintln(\"元素: ${n}\")\n\t}\n\n\t// 空集合需要写明元素类型，编译器才知道里面装什么\n\tlet empty: List[String] = []\n\n\t// 2. Map[K, V] —— 哈希字典（键值对）\n\tlet scores = [\"alice\": 95, \"bob\": 88]\n\tscores.Set(\"carol\", 92)\n\tlet bob = scores.GetOr(\"bob\", 0)\n\tfor k, v in scores {\n\t\tPrintln(\"${k} => ${v}\")\n\t}\n\n\t// 3. Set[T] —— 去重集合\n\tlet tags: Set[String] = []\n\ttags.Add(\"native\")\n\ttags.Add(\"native\") // 重复元素自动忽略\n\tPrintln(\"包含 native? ${tags.Contains(\"native\")}\")\n\n\t// 4. Array[T, N] 与 Slice[T] —— 定长栈数组 + 零拷贝切片视图\n\tvar buf: Array[I64, 4] = [1, 2, 3, 4]\n\tlet mid = buf[1..3] // Slice[I64]，指向 [2, 3]，不产生内存拷贝\n\tPrintln(\"mid[0]=${mid[0]}, len=${mid.Len()}\")\n\t0\n}" },
+            { code: "lin", title: "collections.lin", src: "pub fun Main() -> I64 {\n\t// 1. List[T] —— 动态数组\n\tlet nums = [10, 20, 30]\n\tnums.Push(40)\n\tPrintln(\"第一个=${nums[0]}, 长度=${nums.Len()}\")\n\tfor n in nums {\n\t\tPrintln(\"元素: ${n}\")\n\t}\n\n\t// 空集合需要写明元素类型，编译器才知道里面装什么\n\tlet empty: List[String] = []\n\n\t// 2. Map[K, V] —— 哈希字典（键值对）\n\tlet scores = [\"alice\": 95, \"bob\": 88]\n\tscores.Set(\"carol\", 92)\n\tlet bob = scores.GetOr(\"bob\", 0)\n\tfor k, v in scores {\n\t\tPrintln(\"${k} => ${v}\")\n\t}\n\n\t// 3. Set[T] —— 去重集合\n\tlet tags: Set[String] = Set.New()\n\ttags.Add(\"native\")\n\ttags.Add(\"native\") // 重复元素自动忽略\n\tPrintln(\"包含 native? ${tags.Has(\"native\")}\")\n\n\t// 4. Array[T, N] 与 Slice[T] —— 定长栈数组 + 零拷贝切片视图\n\tvar buf: Array[I64, 4] = [1, 2, 3, 4]\n\tlet mid = buf[1..3] // Slice[I64]，指向 [2, 3]，不产生内存拷贝\n\tPrintln(\"mid[0]=${mid[0]}, len=${mid.Len()}\")\n\t0\n}" },
             { callout: "tip", html: "<strong>新手常问：为什么 <code>let nums = [10, 20]</code> 还能调用 <code>nums.Push(30)</code>？</strong><code>let</code> 限制的是变量 <code>nums</code> 不能被重新赋值为另一个列表；列表内部元素是堆上管理的容器。只有需要 <code>nums = otherList</code> 时才需要用 <code>var</code>。" }
           ]
         },
@@ -243,7 +243,7 @@ window.LIN_GUIDE_CHAPTERS = [
           h: "函数、可见性与模块导入",
           blocks: [
             { p: "函数使用 <code>fun</code> 定义；不需要返回值时直接省略 <code>-> 类型</code>（默认为 <code>Unit</code>）。加上 <code>pub</code> 即可被其他包访问，不加 <code>pub</code> 则仅在当前包内可见。" },
-            { code: "lin", title: "imports_demo.lin", src: "// 1. 导入模块，默认用末段名调用（path.Path）\nimport std.path\n\n// 2. 导入并起别名\nimport std.fs as fs\n\n// 3. 按需导入指定符号，直接裸名调用\nimport core.math { Abs; Clamp }\n\npub fun Main() -> I64 {\n\tlet p = path.Path.New(\"src\").Join(\"main.lin\").ToString()\n\tlet exists = fs.Exists(p)\n\tlet v = Clamp(Abs(-42), 0, 100)\n\tPrintln(\"${p} exists=${exists}, v=${v}\")\n\t0\n}" }
+            { code: "lin", title: "imports_demo.lin", src: "// 1. 导入模块，默认用末段名调用（path.Path）\nimport std.path\n\n// 2. 导入并起别名\nimport std.fs as fs\n\n// 3. 按需导入指定符号，直接裸名调用\nimport core.math { AbsI64; ClampI64 }\n\npub fun Main() -> I64 {\n\tlet p = path.Path.New(\"src\").Join(\"main.lin\").ToString()\n\tlet isDir = fs.IsDirectory(p)\n\tlet v = ClampI64(AbsI64(-42), 0, 100)\n\tPrintln(\"${p} isDir=${isDir}, v=${v}\")\n\t0\n}" }
           ]
         }
       ]
@@ -273,8 +273,8 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "structs-methods",
           h: "Structs & Methods (def)",
           blocks: [
-            { p: "Data fields live inside <code>struct</code>; behavior (methods and constructors) lives in a matching <code>def</code> block. Notice that methods can take <code>self</code> (read-only value) or <code>*Self</code> (heap reference that can mutate fields):" },
-            { code: "lin", title: "counter.lin", src: "pub struct Counter {\n\tpub label: String\n\tpub value: I64\n}\n\ndef Counter {\n\tpub fun New(label: String) -> *Counter {\n\t\tbox Counter{ label: label; value: 0 }\n\t}\n\n\tpub fun Inc(self: *Counter, delta: I64) {\n\t\tself.value += delta\n\t}\n\n\tpub fun Summary(self) -> String {\n\t\t\"${self.label} = ${self.value}\"\n\t}\n}\n\npub fun Main() -> I64 {\n\tlet c = Counter.New(\"hits\")\n\tc.Inc(3)\n\tPrintln(c.Summary()) // hits = 3\n\t0\n}" }
+            { p: "Data fields live inside <code>struct</code>; behavior (methods and constructors) lives in a matching <code>def</code> block. Notice that methods take <code>self</code> for read-only access or <code>var self</code> to mutate fields in place — and both work seamlessly on value structs as well as GC references (<code>*Counter</code>) via 1-level auto-deref:" },
+            { code: "lin", title: "counter.lin", src: "pub struct Counter {\n\tpub label: String\n\tpub value: I64\n}\n\ndef Counter {\n\tpub fun New(label: String) -> *Counter {\n\t\tbox Counter{ label: label; value: 0 }\n\t}\n\n\tpub fun Inc(var self, delta: I64) {\n\t\tself.value += delta\n\t}\n\n\tpub fun Summary(self) -> String {\n\t\t\"${self.label} = ${self.value}\"\n\t}\n}\n\npub fun Main() -> I64 {\n\tlet c = Counter.New(\"hits\")\n\tc.Inc(3)\n\tPrintln(c.Summary()) // hits = 3\n\t0\n}" }
           ]
         },
         {
@@ -300,7 +300,7 @@ window.LIN_GUIDE_CHAPTERS = [
             { p: "Instead of invisible exceptions that can crash anywhere, Lin functions that may fail return a result type <code>T ! E</code> (meaning: either <code>.Ok(T)</code> or <code>.Err(E)</code>)." },
             { p: "Inside another function that returns a compatible error type, prefixing a call with <code>try</code> unwraps <code>.Ok(v)</code> or immediately returns <code>.Err(e)</code> to the caller — keeping the happy path clean and flat:" },
             { code: "lin", title: "errors.lin", src: "enum ConfigErr {\n\tEmptyName\n\tNegativePort(I64)\n}\n\nfun ValidatePort(p: I64) -> I64 ! ConfigErr {\n\tif p <= 0 { return .Err(.NegativePort(p)) }\n\t.Ok(p)\n}\n\nfun BuildEndpoint(host: String, port: I64) -> String ! ConfigErr {\n\tif host == \"\" { return .Err(.EmptyName) }\n\tlet validPort = try ValidatePort(port) // returns early if .Err\n\t.Ok(\"${host}:${validPort}\")\n}\n\npub fun Main() -> I64 {\n\tmatch BuildEndpoint(\"localhost\", 8080) {\n\t\t.Ok(ep) => Println(\"Listening on ${ep}\")\n\t\t.Err(.EmptyName) => Println(\"error: host cannot be empty\")\n\t\t.Err(.NegativePort(p)) => Println(\"error: invalid port ${p}\")\n\t}\n\t0\n}" },
-            { callout: "note", html: "<strong>Errors vs. Panic:</strong> Use <code>T ! E</code> for expected runtime failures (bad input, missing files, network timeouts). Reserve <code>Panic(\"msg\")</code> strictly for unrecoverable programmer bugs (violated invariants)." }
+            { callout: "note", html: "<strong>Errors vs. panic:</strong> Use <code>T ! E</code> for expected runtime failures (bad input, missing files, network timeouts). Reserve <code>panic \"msg\"</code> strictly for unrecoverable programmer bugs (you can catch panics at boundaries with <code>recover { ... }</code>, which returns <code>T ! String</code>)." }
           ]
         }
       ]
@@ -326,8 +326,8 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "structs-methods",
           h: "结构体与方法（struct 与 def）",
           blocks: [
-            { p: "Lin 把数据结构和行为分开写：<code>struct</code> 只放字段，<code>def</code> 块里放构造函数与方法。方法接收者可以是值（<code>self</code>，只读）或堆引用（<code>self: *Type</code>，可修改字段）：" },
-            { code: "lin", title: "counter.lin", src: "pub struct Counter {\n\tpub label: String\n\tpub value: I64\n}\n\ndef Counter {\n\tpub fun New(label: String) -> *Counter {\n\t\tbox Counter{ label: label; value: 0 }\n\t}\n\n\tpub fun Inc(self: *Counter, delta: I64) {\n\t\tself.value += delta\n\t}\n\n\tpub fun Summary(self) -> String {\n\t\t\"${self.label} = ${self.value}\"\n\t}\n}\n\npub fun Main() -> I64 {\n\tlet c = Counter.New(\"hits\")\n\tc.Inc(3)\n\tPrintln(c.Summary()) // hits = 3\n\t0\n}" }
+            { p: "Lin 把数据结构和行为分开写：<code>struct</code> 只放字段，<code>def</code> 块里放构造函数与方法。方法接收者使用 <code>self</code>（只读）或 <code>var self</code>（原地修改字段）——不需要也不允许写 <code>self: *Type</code>，因为无论是值类型还是 <code>*Counter</code> 堆引用，都会通过一层自动解引用直接调用 <code>self</code> / <code>var self</code> 方法：" },
+            { code: "lin", title: "counter.lin", src: "pub struct Counter {\n\tpub label: String\n\tpub value: I64\n}\n\ndef Counter {\n\tpub fun New(label: String) -> *Counter {\n\t\tbox Counter{ label: label; value: 0 }\n\t}\n\n\tpub fun Inc(var self, delta: I64) {\n\t\tself.value += delta\n\t}\n\n\tpub fun Summary(self) -> String {\n\t\t\"${self.label} = ${self.value}\"\n\t}\n}\n\npub fun Main() -> I64 {\n\tlet c = Counter.New(\"hits\")\n\tc.Inc(3)\n\tPrintln(c.Summary()) // hits = 3\n\t0\n}" }
           ]
         },
         {
@@ -353,7 +353,7 @@ window.LIN_GUIDE_CHAPTERS = [
             { p: "Lin 不使用隐式异常（Exception），可能失败的函数直接把错误写在返回类型上：<code>T ! E</code>（成功返回 <code>.Ok(T)</code>，失败返回 <code>.Err(E)</code>）。" },
             { p: "调用这类函数时，在前面加上 <code>try</code> 关键字：成功则自动取出内部值，失败则直接把 <code>.Err(e)</code> 向上层返回，让主流程非常清爽：" },
             { code: "lin", title: "errors.lin", src: "enum ConfigErr {\n\tEmptyName\n\tNegativePort(I64)\n}\n\nfun ValidatePort(p: I64) -> I64 ! ConfigErr {\n\tif p <= 0 { return .Err(.NegativePort(p)) }\n\t.Ok(p)\n}\n\nfun BuildEndpoint(host: String, port: I64) -> String ! ConfigErr {\n\tif host == \"\" { return .Err(.EmptyName) }\n\tlet validPort = try ValidatePort(port) // 失败时自动提前返回 .Err\n\t.Ok(\"${host}:${validPort}\")\n}\n\npub fun Main() -> I64 {\n\tmatch BuildEndpoint(\"localhost\", 8080) {\n\t\t.Ok(ep) => Println(\"监听地址: ${ep}\")\n\t\t.Err(.EmptyName) => Println(\"错误：主机名不能为空\")\n\t\t.Err(.NegativePort(p)) => Println(\"错误：非法端口 ${p}\")\n\t}\n\t0\n}" },
-            { callout: "note", html: "<strong>什么时候用 <code>T ! E</code>，什么时候用 <code>Panic</code>？</strong>文件不存在、用户输入错误、网络超时等可预期的业务失败一律用 <code>T ! E</code>；只有遇到绝对不该发生的程序逻辑 Bug 时才使用 <code>Panic(\"说明\")</code>。" }
+            { callout: "note", html: "<strong>什么时候用 <code>T ! E</code>，什么时候用 <code>panic</code>？</strong>文件不存在、用户输入错误、网络超时等可预期的业务失败一律用 <code>T ! E</code>；只有遇到绝对不该发生的程序逻辑 Bug 时才使用 <code>panic \"说明\"</code>（边界处可用 <code>recover { ... }</code> 捕获并转为 <code>T ! String</code>）。" }
           ]
         }
       ]
@@ -379,8 +379,8 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "traits",
           h: "Traits & Implementations",
           blocks: [
-            { p: "A <code>trait</code> defines a shared capability (a set of method signatures) that multiple types can implement. Use <code>impl Trait for Type</code> to satisfy it, and constrain generic parameters with <code>T: Trait</code>:" },
-            { code: "lin", title: "traits.lin", src: "trait Describable {\n\tfun Describe(self) -> String\n}\n\nstruct Book { pub title: String; pub pages: I64 }\nstruct Movie { pub title: String; pub mins: I64 }\n\nimpl Describable for Book {\n\tfun Describe(self) -> String { \"Book: ${self.title} (${self.pages}p)\" }\n}\n\nimpl Describable for Movie {\n\tfun Describe(self) -> String { \"Movie: ${self.title} (${self.mins}m)\" }\n}\n\nfun PrintCard[T: Describable](item: T) {\n\tPrintln(\"[Card] ${item.Describe()}\")\n}\n\npub fun Main() -> I64 {\n\tPrintCard(Book{ title: \"Lin Guide\"; pages: 120 })\n\tPrintCard(Movie{ title: \"Inception\"; mins: 148 })\n\t0\n}" }
+            { p: "A <code>trait</code> defines a shared capability (a set of method signatures) that multiple types can implement. Use <code>def Type: Trait { ... }</code> to implement it, and constrain generic parameters with <code>where T: Trait</code>:" },
+            { code: "lin", title: "traits.lin", src: "trait Describable {\n\tfun Describe(self) -> String\n}\n\nstruct Book { pub title: String; pub pages: I64 }\nstruct Movie { pub title: String; pub mins: I64 }\n\ndef Book: Describable {\n\tfun Describe(self) -> String { \"Book: ${self.title} (${self.pages}p)\" }\n}\n\ndef Movie: Describable {\n\tfun Describe(self) -> String { \"Movie: ${self.title} (${self.mins}m)\" }\n}\n\nfun PrintCard[T](item: T) where T: Describable {\n\tPrintln(\"[Card] ${item.Describe()}\")\n}\n\npub fun Main() -> I64 {\n\tPrintCard(Book{ title: \"Lin Guide\"; pages: 120 })\n\tPrintCard(Movie{ title: \"Inception\"; mins: 148 })\n\t0\n}" }
           ]
         },
         {
@@ -388,7 +388,7 @@ window.LIN_GUIDE_CHAPTERS = [
           h: "Closures & Higher-Order Functions",
           blocks: [
             { p: "Functions are first-class values in Lin. You can write anonymous functions (closures) inline, capture variables from the surrounding scope, and pass them to other functions:" },
-            { code: "lin", title: "closures.lin", src: "fun ApplyAll(items: List[I64], f: fun(I64) -> I64) -> List[I64] {\n\tlet out: List[I64] = []\n\tfor x in items {\n\t\tout.Push(f(x))\n\t}\n\tout\n}\n\npub fun Main() -> I64 {\n\tlet factor = 10\n\tlet scaled = ApplyAll([1, 2, 3], fun(x: I64) -> I64 {\n\t\tx * factor // captures `factor` from outer scope\n\t})\n\tfor v in scaled {\n\t\tPrintln(\"${v}\") // 10, 20, 30\n\t}\n\t0\n}" }
+            { code: "lin", title: "closures.lin", src: "fun ApplyAll(items: List[I64], f: (I64) -> I64) -> List[I64] {\n\tlet out: List[I64] = []\n\tfor x in items {\n\t\tout.Push(f(x))\n\t}\n\tout\n}\n\npub fun Main() -> I64 {\n\tlet factor = 10\n\tlet scaled = ApplyAll([1, 2, 3], (x: I64) => {\n\t\tx * factor // captures `factor` from outer scope\n\t})\n\tfor v in scaled {\n\t\tPrintln(\"${v}\") // 10, 20, 30\n\t}\n\t0\n}" }
           ]
         }
       ]
@@ -410,8 +410,8 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "traits",
           h: "Trait 契约与 impl 实现",
           blocks: [
-            { p: "<code>trait</code> 用来描述一组“共同能力”（方法签名），任何类型都可以通过 <code>impl Trait for Type</code> 来满足它；泛型函数则用 <code>T: Trait</code> 约束传入类型必须具备该能力：" },
-            { code: "lin", title: "traits.lin", src: "trait Describable {\n\tfun Describe(self) -> String\n}\n\nstruct Book { pub title: String; pub pages: I64 }\nstruct Movie { pub title: String; pub mins: I64 }\n\nimpl Describable for Book {\n\tfun Describe(self) -> String { \"书籍: ${self.title}（${self.pages} 页）\" }\n}\n\nimpl Describable for Movie {\n\tfun Describe(self) -> String { \"电影: ${self.title}（${self.mins} 分钟）\" }\n}\n\nfun PrintCard[T: Describable](item: T) {\n\tPrintln(\"[卡片] ${item.Describe()}\")\n}\n\npub fun Main() -> I64 {\n\tPrintCard(Book{ title: \"Lin 手册\"; pages: 120 })\n\tPrintCard(Movie{ title: \"盗梦空间\"; mins: 148 })\n\t0\n}" }
+            { p: "<code>trait</code> 用来描述一组“共同能力”（方法签名），任何类型都可以通过 <code>def Type: Trait { ... }</code> 来满足它；泛型函数则用 <code>where T: Trait</code> 约束传入类型必须具备该能力：" },
+            { code: "lin", title: "traits.lin", src: "trait Describable {\n\tfun Describe(self) -> String\n}\n\nstruct Book { pub title: String; pub pages: I64 }\nstruct Movie { pub title: String; pub mins: I64 }\n\ndef Book: Describable {\n\tfun Describe(self) -> String { \"书籍: ${self.title}（${self.pages} 页）\" }\n}\n\ndef Movie: Describable {\n\tfun Describe(self) -> String { \"电影: ${self.title}（${self.mins} 分钟）\" }\n}\n\nfun PrintCard[T](item: T) where T: Describable {\n\tPrintln(\"[卡片] ${item.Describe()}\")\n}\n\npub fun Main() -> I64 {\n\tPrintCard(Book{ title: \"Lin 手册\"; pages: 120 })\n\tPrintCard(Movie{ title: \"盗梦空间\"; mins: 148 })\n\t0\n}" }
           ]
         },
         {
@@ -419,7 +419,7 @@ window.LIN_GUIDE_CHAPTERS = [
           h: "闭包与高阶函数",
           blocks: [
             { p: "函数在 Lin 中是一等值。你可以直接把匿名函数（闭包）作为参数传递，闭包可以自然捕获外层作用域的变量：" },
-            { code: "lin", title: "closures.lin", src: "fun ApplyAll(items: List[I64], f: fun(I64) -> I64) -> List[I64] {\n\tlet out: List[I64] = []\n\tfor x in items {\n\t\tout.Push(f(x))\n\t}\n\tout\n}\n\npub fun Main() -> I64 {\n\tlet factor = 10\n\tlet scaled = ApplyAll([1, 2, 3], fun(x: I64) -> I64 {\n\t\tx * factor // 捕获外层的 factor\n\t})\n\tfor v in scaled {\n\t\tPrintln(\"${v}\") // 10, 20, 30\n\t}\n\t0\n}" }
+            { code: "lin", title: "closures.lin", src: "fun ApplyAll(items: List[I64], f: (I64) -> I64) -> List[I64] {\n\tlet out: List[I64] = []\n\tfor x in items {\n\t\tout.Push(f(x))\n\t}\n\tout\n}\n\npub fun Main() -> I64 {\n\tlet factor = 10\n\tlet scaled = ApplyAll([1, 2, 3], (x: I64) => {\n\t\tx * factor // 捕获外层的 factor\n\t})\n\tfor v in scaled {\n\t\tPrintln(\"${v}\") // 10, 20, 30\n\t}\n\t0\n}" }
           ]
         }
       ]
@@ -430,15 +430,15 @@ window.LIN_GUIDE_CHAPTERS = [
     num: "05",
     en: {
       title: "Concurrency & Async I/O",
-      lead: "Run thousands of lightweight tasks with go, pass data safely through Channel[T] and select, protect shared state with Mutex[T], and write non-blocking networking.",
+      lead: "Run thousands of lightweight tasks with spawn, pass data safely through Channel[T] and select, protect shared state with Mutex[T], and write non-blocking networking.",
       sections: [
         {
           id: "go-channels",
-          h: "Lightweight Tasks (go) & Channels",
+          h: "Lightweight Tasks (spawn) & Channels (<-)",
           blocks: [
-            { p: "You don't need <code>async</code>/<code>await</code> function coloring in Lin. Prefix any block with <code>go { ... }</code> to spawn a lightweight coroutine managed by Lin's runtime scheduler, and use <code>Channel[T]</code> to send messages between tasks:" },
-            { code: "lin", title: "worker_pool.lin", src: "pub fun Main() -> I64 {\n\tlet jobs = Channel[I64].New(4)     // buffered channel (capacity 4)\n\tlet results = Channel[I64].New(4)\n\n\t// Spawn a worker coroutine\n\tgo {\n\t\tfor i in 0..3 {\n\t\t\tlet n = jobs.Recv()\n\t\t\tresults.Send(n * n)\n\t\t}\n\t}\n\n\t// Send 3 jobs\n\tjobs.Send(2)\n\tjobs.Send(5)\n\tjobs.Send(9)\n\n\t// Collect 3 results\n\tfor i in 0..3 {\n\t\tPrintln(\"square = ${results.Recv()}\")\n\t}\n\t0\n}" },
-            { callout: "tip", html: "<strong>Buffered vs. unbuffered channels:</strong> <code>Channel[T].New(0)</code> blocks the sender until a receiver is ready (great for synchronization). <code>Channel[T].New(N)</code> lets the sender enqueue up to <code>N</code> items without waiting." }
+            { p: "You don't need <code>async</code>/<code>await</code> function coloring in Lin. Prefix any block with <code>spawn { ... }</code> to launch a lightweight coroutine returning a <code>Task[T]</code> handle (wait for it with <code>t.Join()</code>), and use <code>Channel[T]</code> with the <code><-</code> operator to pass messages:" },
+            { code: "lin", title: "worker_pool.lin", src: "pub fun Main() -> I64 {\n\tlet jobs: Channel[I64] = Channel.New(4)     // buffered channel (capacity 4)\n\tlet results: Channel[I64] = Channel.New(4)\n\n\t// Spawn a worker coroutine\n\tlet worker = spawn {\n\t\tfor i in 0..3 {\n\t\t\tif let .Some(n) = <-jobs {\n\t\t\t\t_ = results <- (n * n)\n\t\t\t}\n\t\t}\n\t}\n\n\t// Send 3 jobs\n\t_ = jobs <- 2\n\t_ = jobs <- 5\n\t_ = jobs <- 9\n\tworker.Join()\n\n\t// Collect 3 results\n\tfor i in 0..3 {\n\t\tif let .Some(v) = <-results {\n\t\t\tPrintln(\"square = ${v}\")\n\t\t}\n\t}\n\t0\n}" },
+            { callout: "tip", html: "<strong>Channel operators:</strong> <code>ch <- val</code> sends a value (returning <code>Unit ! ChanSendError</code>); <code><-ch</code> receives a value (returning <code>?T</code>, which is <code>.None</code> when the channel is closed). For non-blocking checks, use <code>TrySend</code> / <code>TryRecv</code>." }
           ]
         },
         {
@@ -446,9 +446,9 @@ window.LIN_GUIDE_CHAPTERS = [
           h: "Multiplexing with select & Shared State with Mutex[T]",
           blocks: [
             { p: "When a task needs to wait on <em>whichever channel becomes ready first</em>, use <code>select</code>:" },
-            { code: "lin", title: "select_demo.lin", src: "select {\n\tlet msg = chA.Recv() => Println(\"from A: ${msg}\")\n\tlet msg = chB.Recv() => Println(\"from B: ${msg}\")\n}" },
-            { p: "If multiple tasks must update a shared counter or cache directly, wrap the data in <code>std.sync.Mutex[T]</code> instead of touching raw shared variables:" },
-            { code: "lin", title: "mutex_demo.lin", src: "import std.sync\n\npub fun Main() -> I64 {\n\tlet counter = sync.Mutex[I64].New(0)\n\tlet done = Channel[I64].New(2)\n\n\tfor w in 0..2 {\n\t\tgo {\n\t\t\tfor i in 0..1000 {\n\t\t\t\tcounter.Lock()\n\t\t\t\tcounter.Set(counter.Get() + 1)\n\t\t\t\tcounter.Unlock()\n\t\t\t}\n\t\t\tdone.Send(1)\n\t\t}\n\t}\n\n\t_ = done.Recv()\n\t_ = done.Recv()\n\tPrintln(\"final = ${counter.Get()}\") // always 2000\n\t0\n}" },
+            { code: "lin", title: "select_demo.lin", src: "select {\n\tlet msg = <-chA {\n\t\tPrintln(\"from A: ${msg ?? \"closed\"}\")\n\t}\n\tlet msg = <-chB {\n\t\tPrintln(\"from B: ${msg ?? \"closed\"}\")\n\t}\n}" },
+            { p: "If multiple tasks must update a shared counter or cache directly, wrap the data in the built-in <code>Mutex[T]</code> and update it safely inside <code>mu.With((p) => { ... })</code>:" },
+            { code: "lin", title: "mutex_demo.lin", src: "pub fun Main() -> I64 {\n\tlet counter = Mutex.New(0)\n\tlet t1 = spawn {\n\t\tfor i in 0..1000 {\n\t\t\tcounter.With((p) => { *p += 1 })\n\t\t}\n\t}\n\tlet t2 = spawn {\n\t\tfor i in 0..1000 {\n\t\t\tcounter.With((p) => { *p += 1 })\n\t\t}\n\t}\n\tt1.Join()\n\tt2.Join()\n\tPrintln(\"final = ${counter.Get()}\") // always 2000\n\t0\n}" },
             { callout: "tip", html: "<strong>Catch race bugs automatically:</strong> Run <code>lin test --race</code> or <code>lin run --race</code> to detect unsynchronized concurrent reads/writes at runtime. See <a href=\"#testing-diagnostics/race-detector\">Chapter 08: Data Race Detector</a>." }
           ]
         },
@@ -456,23 +456,23 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "networking",
           h: "Non-Blocking Networking with std.net",
           blocks: [
-            { p: "<code>std.net</code> integrates with Lin's runtime poller, so writing straightforward synchronous-looking code inside <code>go { ... }</code> automatically yields while waiting on sockets:" },
-            { code: "lin", title: "tcp_echo.lin", src: "import std.net\n\npub fun Main() -> I64 {\n\tlet listener = match net.TcpListener.Bind(\"127.0.0.1\", 8080) {\n\t\t.Ok(l) => l\n\t\t.Err(e) => { Println(\"bind failed: ${e}\"); return 1 }\n\t}\n\tPrintln(\"Echo server listening on 127.0.0.1:8080\")\n\tfor {\n\t\tif let .Ok(conn) = listener.Accept() {\n\t\t\tgo {\n\t\t\t\tdefer { conn.Close() }\n\t\t\t\tif let .Ok(msg) = conn.ReadString(4096) {\n\t\t\t\t\t_ = conn.WriteString(msg)\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\t0\n}" }
+            { p: "<code>std.net</code> integrates with Lin's runtime poller, so writing straightforward synchronous-looking code inside <code>spawn { ... }</code> automatically yields while waiting on sockets:" },
+            { code: "lin", title: "tcp_echo.lin", src: "import std.net\n\npub fun Main() -> I64 {\n\tlet listener = match net.TcpListener.Listen(\"127.0.0.1\", 8080) {\n\t\t.Ok(l) => l\n\t\t.Err(e) => { Println(\"listen failed: ${e}\"); return 1 }\n\t}\n\tPrintln(\"Echo server listening on 127.0.0.1:8080\")\n\tfor {\n\t\tif let .Ok(conn) = listener.Accept() {\n\t\t\t_ = spawn {\n\t\t\t\tvar c = conn\n\t\t\t\tdefer { c.Close() }\n\t\t\t\tif let .Ok(msg) = c.Recv(4096) {\n\t\t\t\t\t_ = c.Send(msg)\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\t0\n}" }
           ]
         }
       ]
     },
     zh: {
       title: "并发与异步 I/O",
-      lead: "用 go 启动轻量协程，通过 Channel[T] 与 select 安全通信，用 Mutex[T] 保护共享状态，并用同步风格写出高并发网络服务。",
+      lead: "用 spawn 启动轻量协程，通过 Channel[T]（<-）与 select 安全通信，用 Mutex[T] 保护共享状态，并用同步风格写出高并发网络服务。",
       sections: [
         {
           id: "go-channels",
-          h: "轻量协程（go）与通道（Channel）",
+          h: "轻量协程（spawn）与通道（Channel / <-）",
           blocks: [
-            { p: "Lin 不需要 <code>async</code> / <code>await</code> 函数染色。任何代码块前面加上 <code>go { ... }</code> 就能交给运行时调度器并发执行；协程之间推荐使用 <code>Channel[T]</code> 传递数据：" },
-            { code: "lin", title: "worker_pool.lin", src: "pub fun Main() -> I64 {\n\tlet jobs = Channel[I64].New(4)     // 容量为 4 的带缓冲通道\n\tlet results = Channel[I64].New(4)\n\n\t// 启动后台工作协程\n\tgo {\n\t\tfor i in 0..3 {\n\t\t\tlet n = jobs.Recv()\n\t\t\tresults.Send(n * n)\n\t\t}\n\t}\n\n\t// 发送 3 个任务\n\tjobs.Send(2)\n\tjobs.Send(5)\n\tjobs.Send(9)\n\n\t// 收集 3 个结果\n\tfor i in 0..3 {\n\t\tPrintln(\"平方结果 = ${results.Recv()}\")\n\t}\n\t0\n}" },
-            { callout: "tip", html: "<strong>带缓冲 vs 无缓冲通道：</strong><code>Channel[T].New(0)</code> 是无缓冲通道，发送方会等待接收方就绪（适合同步握手）；<code>Channel[T].New(N)</code> 允许先放入 <code>N</code> 条消息再阻塞。" }
+            { p: "Lin 不需要 <code>async</code> / <code>await</code> 函数染色。任何代码块前面加上 <code>spawn { ... }</code> 就能交给运行时调度器并发执行，并返回 <code>Task[T]</code> 句柄（用 <code>t.Join()</code> 等待结果）；协程间用 <code>Channel[T]</code> 与 <code><-</code> 运算符安全通信：" },
+            { code: "lin", title: "worker_pool.lin", src: "pub fun Main() -> I64 {\n\tlet jobs: Channel[I64] = Channel.New(4)     // 容量为 4 的带缓冲通道\n\tlet results: Channel[I64] = Channel.New(4)\n\n\t// 启动后台工作协程\n\tlet worker = spawn {\n\t\tfor i in 0..3 {\n\t\t\tif let .Some(n) = <-jobs {\n\t\t\t\t_ = results <- (n * n)\n\t\t\t}\n\t\t}\n\t}\n\n\t// 发送 3 个任务\n\t_ = jobs <- 2\n\t_ = jobs <- 5\n\t_ = jobs <- 9\n\tworker.Join()\n\n\t// 收集 3 个结果\n\tfor i in 0..3 {\n\t\tif let .Some(v) = <-results {\n\t\t\tPrintln(\"平方结果 = ${v}\")\n\t\t}\n\t}\n\t0\n}" },
+            { callout: "tip", html: "<strong>通道运算符：</strong><code>ch <- val</code> 发送消息（返回 <code>Unit ! ChanSendError</code>）；<code><-ch</code> 接收消息（返回 <code>?T</code>，通道关闭时为 <code>.None</code>）。非阻塞收发可使用 <code>TrySend</code> / <code>TryRecv</code>。" }
           ]
         },
         {
@@ -480,9 +480,9 @@ window.LIN_GUIDE_CHAPTERS = [
           h: "多路复用（select）与互斥锁（Mutex[T]）",
           blocks: [
             { p: "当一个协程需要同时等待多个通道、<strong>谁先就绪就处理谁</strong>时，使用 <code>select</code>：" },
-            { code: "lin", title: "select_demo.lin", src: "select {\n\tlet msg = chA.Recv() => Println(\"来自 A: ${msg}\")\n\tlet msg = chB.Recv() => Println(\"来自 B: ${msg}\")\n}" },
-            { p: "如果多个协程需要直接读写同一份共享数据（例如全局计数器、内存缓存），请用 <code>std.sync.Mutex[T]</code> 加锁保护：" },
-            { code: "lin", title: "mutex_demo.lin", src: "import std.sync\n\npub fun Main() -> I64 {\n\tlet counter = sync.Mutex[I64].New(0)\n\tlet done = Channel[I64].New(2)\n\n\tfor w in 0..2 {\n\t\tgo {\n\t\t\tfor i in 0..1000 {\n\t\t\t\tcounter.Lock()\n\t\t\t\tcounter.Set(counter.Get() + 1)\n\t\t\t\tcounter.Unlock()\n\t\t\t}\n\t\t\tdone.Send(1)\n\t\t}\n\t}\n\n\t_ = done.Recv()\n\t_ = done.Recv()\n\tPrintln(\"最终计数 = ${counter.Get()}\") // 稳定为 2000\n\t0\n}" },
+            { code: "lin", title: "select_demo.lin", src: "select {\n\tlet msg = <-chA {\n\t\tPrintln(\"来自 A: ${msg ?? \"已关闭\"}\")\n\t}\n\tlet msg = <-chB {\n\t\tPrintln(\"来自 B: ${msg ?? \"已关闭\"}\")\n\t}\n}" },
+            { p: "如果多个协程需要直接读写同一份共享数据（例如全局计数器、内存缓存），请使用内置的 <code>Mutex[T]</code>，并通过 <code>mu.With((p) => { ... })</code> 在加锁作用域内修改：" },
+            { code: "lin", title: "mutex_demo.lin", src: "pub fun Main() -> I64 {\n\tlet counter = Mutex.New(0)\n\tlet t1 = spawn {\n\t\tfor i in 0..1000 {\n\t\t\tcounter.With((p) => { *p += 1 })\n\t\t}\n\t}\n\tlet t2 = spawn {\n\t\tfor i in 0..1000 {\n\t\t\tcounter.With((p) => { *p += 1 })\n\t\t}\n\t}\n\tt1.Join()\n\tt2.Join()\n\tPrintln(\"最终计数 = ${counter.Get()}\") // 稳定为 2000\n\t0\n}" },
             { callout: "tip", html: "<strong>自动捕获并发竞争 Bug：</strong>执行 <code>lin test --race</code> 或 <code>lin run --race</code> 即可在运行时检测未同步的并发读写。详见 <a href=\"#testing-diagnostics/race-detector\">第 08 章：数据竞争检测</a>。" }
           ]
         },
@@ -490,8 +490,8 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "networking",
           h: "基于 std.net 的非阻塞网络编程",
           blocks: [
-            { p: "<code>std.net</code> 已接入运行时事件轮询器。你在 <code>go { ... }</code> 里按直观的同步方式读写 Socket，底层会在等待网络 I/O 时自动让出调度，不会阻塞整个进程：" },
-            { code: "lin", title: "tcp_echo.lin", src: "import std.net\n\npub fun Main() -> I64 {\n\tlet listener = match net.TcpListener.Bind(\"127.0.0.1\", 8080) {\n\t\t.Ok(l) => l\n\t\t.Err(e) => { Println(\"绑定端口失败: ${e}\"); return 1 }\n\t}\n\tPrintln(\"Echo 服务已启动: 127.0.0.1:8080\")\n\tfor {\n\t\tif let .Ok(conn) = listener.Accept() {\n\t\t\tgo {\n\t\t\t\tdefer { conn.Close() }\n\t\t\t\tif let .Ok(msg) = conn.ReadString(4096) {\n\t\t\t\t\t_ = conn.WriteString(msg)\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\t0\n}" }
+            { p: "<code>std.net</code> 已接入运行时事件轮询器。你在 <code>spawn { ... }</code> 里按直观的同步方式读写 Socket，底层会在等待网络 I/O 时自动让出调度，不会阻塞整个进程：" },
+            { code: "lin", title: "tcp_echo.lin", src: "import std.net\n\npub fun Main() -> I64 {\n\tlet listener = match net.TcpListener.Listen(\"127.0.0.1\", 8080) {\n\t\t.Ok(l) => l\n\t\t.Err(e) => { Println(\"监听端口失败: ${e}\"); return 1 }\n\t}\n\tPrintln(\"Echo 服务已启动: 127.0.0.1:8080\")\n\tfor {\n\t\tif let .Ok(conn) = listener.Accept() {\n\t\t\t_ = spawn {\n\t\t\t\tvar c = conn\n\t\t\t\tdefer { c.Close() }\n\t\t\t\tif let .Ok(msg) = c.Recv(4096) {\n\t\t\t\t\t_ = c.Send(msg)\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\t0\n}" }
           ]
         }
       ]
@@ -509,16 +509,16 @@ window.LIN_GUIDE_CHAPTERS = [
           h: "When to Use unsafe & Raw Pointers",
           blocks: [
             { p: "95% of application code never needs <code>unsafe</code>. It exists for the remaining 5%: calling C libraries, writing custom allocators, or squeezing maximum speed out of raw memory buffers." },
-            { p: "Inside an <code>unsafe { ... }</code> block, you can dereference <code>RawPtr[T]</code> / <code>MutRawPtr[T]</code>, perform pointer arithmetic, and cast between pointer types:" },
-            { code: "lin", title: "raw_ptr.lin", src: "import std.alloc\n\npub fun Main() -> I64 {\n\tunsafe {\n\t\tlet p = alloc.AllocBytes(16) as MutRawPtr[I64]\n\t\tp[0] = 42\n\t\tp[1] = 100\n\t\tPrintln(\"sum = ${p[0] + p[1]}\")\n\t\talloc.FreeBytes(p as RawPtr[U8])\n\t}\n\t0\n}" }
+            { p: "Inside an <code>unsafe { ... }</code> block, you can allocate, index, and cast <code>RawPtr[T]</code> (using <code>.Cast[U]()</code>, <code>.Addr()</code>, and <code>&x</code> rather than <code>as</code>):" },
+            { code: "lin", title: "raw_ptr.lin", src: "pub fun Main() -> I64 {\n\tunsafe {\n\t\tlet p = RawPtr[I64].Alloc(2)\n\t\tp[0] = 42\n\t\tp[1] = 100\n\t\tPrintln(\"sum = ${p[0] + p[1]}\")\n\t\tp.Free()\n\t}\n\t0\n}" }
           ]
         },
         {
           id: "c-ffi",
           h: "Calling C Libraries (@Extern & pin)",
           blocks: [
-            { p: "Declare external C functions with <code>@Extern(\"c\")</code>. If you pass the address of a GC-managed object into C, wrap it with <code>pin</code> so the GC never moves or collects that object while C is using it:" },
-            { code: "lin", title: "ffi_demo.lin", src: "@Extern(\"c\")\nfun puts(s: RawPtr[U8]) -> I32\n\n@Extern(\"c\")\nfun write_buf(ptr: RawPtr[U8], len: USize) -> I32\n\npub fun SendPinned(data: *Array[U8, 256]) {\n\tpin data {\n\t\tunsafe {\n\t\t\t_ = write_buf(data as RawPtr[U8], 256)\n\t\t}\n\t}\n}" },
+            { p: "Declare external C functions with <code>@Extern(\"symbol\")</code> (optionally specifying <code>lib: \"...\"</code>). If you pass the address of a GC-managed object into C, wrap it with <code>pin (obj) { ... }</code> so the GC keeps it alive while C uses its <code>RawPtr</code>:" },
+            { code: "lin", title: "ffi_demo.lin", src: "@Extern(\"puts\")\nfun c_puts(s: RawPtr[U8]) -> I32\n\n@Extern(\"write_buf\")\nfun c_write_buf(ptr: RawPtr[U8], len: USize) -> I32\n\npub fun SendPinned(data: *Array[U8, 256]) {\n\tpin (data) {\n\t\tunsafe {\n\t\t\t_ = c_write_buf(data.AsRawPtr().Cast[U8](), 256)\n\t\t}\n\t}\n}" },
             { callout: "tip", html: "<strong>Exporting Lin as a C library:</strong> Pass <code>--shared</code> to <code>lin build</code> to produce a <code>.dll</code>, <code>.so</code>, or <code>.dylib</code> that C, C++, Python, or C# can call directly." }
           ]
         },
@@ -550,16 +550,16 @@ window.LIN_GUIDE_CHAPTERS = [
           h: "何时使用 unsafe 与裸指针",
           blocks: [
             { p: "日常 95% 的业务代码都不需要碰 <code>unsafe</code>。它只服务于剩下 5% 的场景：调用 C 动态库、手写内存分配器，或在性能热点中直接操作原始内存缓冲区。" },
-            { p: "在 <code>unsafe { ... }</code> 块内，可以解引用 <code>RawPtr[T]</code> / <code>MutRawPtr[T]</code>、进行指针偏移索引和指针类型强转：" },
-            { code: "lin", title: "raw_ptr.lin", src: "import std.alloc\n\npub fun Main() -> I64 {\n\tunsafe {\n\t\tlet p = alloc.AllocBytes(16) as MutRawPtr[I64]\n\t\tp[0] = 42\n\t\tp[1] = 100\n\t\tPrintln(\"sum = ${p[0] + p[1]}\")\n\t\talloc.FreeBytes(p as RawPtr[U8])\n\t}\n\t0\n}" }
+            { p: "在 <code>unsafe { ... }</code> 块内，可以分配、索引并转换 <code>RawPtr[T]</code>（统一使用 <code>.Cast[U]()</code>、<code>.Addr()</code> 与 <code>&x</code>，禁止用 <code>as</code> 强转裸指针）：" },
+            { code: "lin", title: "raw_ptr.lin", src: "pub fun Main() -> I64 {\n\tunsafe {\n\t\tlet p = RawPtr[I64].Alloc(2)\n\t\tp[0] = 42\n\t\tp[1] = 100\n\t\tPrintln(\"sum = ${p[0] + p[1]}\")\n\t\tp.Free()\n\t}\n\t0\n}" }
           ]
         },
         {
           id: "c-ffi",
           h: "调用 C 库（@Extern 与 pin）",
           blocks: [
-            { p: "通过 <code>@Extern(\"c\")</code> 声明外部 C 函数。如果你需要把 GC 管理的堆对象地址传给 C，务必用 <code>pin</code> 固定该对象，确保在 C 函数执行期间 GC 不会移动或回收它：" },
-            { code: "lin", title: "ffi_demo.lin", src: "@Extern(\"c\")\nfun puts(s: RawPtr[U8]) -> I32\n\n@Extern(\"c\")\nfun write_buf(ptr: RawPtr[U8], len: USize) -> I32\n\npub fun SendPinned(data: *Array[U8, 256]) {\n\tpin data {\n\t\tunsafe {\n\t\t\t_ = write_buf(data as RawPtr[U8], 256)\n\t\t}\n\t}\n}" },
+            { p: "通过 <code>@Extern(\"符号名\")</code>（可选 <code>lib: \"...\"</code>）声明外部 C 函数。如果你需要把 GC 管理的堆对象地址传给 C，务必用 <code>pin (obj) { ... }</code> 固定该对象，确保在 C 函数执行期间 GC 不会提前回收它：" },
+            { code: "lin", title: "ffi_demo.lin", src: "@Extern(\"puts\")\nfun c_puts(s: RawPtr[U8]) -> I32\n\n@Extern(\"write_buf\")\nfun c_write_buf(ptr: RawPtr[U8], len: USize) -> I32\n\npub fun SendPinned(data: *Array[U8, 256]) {\n\tpin (data) {\n\t\tunsafe {\n\t\t\t_ = c_write_buf(data.AsRawPtr().Cast[U8](), 256)\n\t\t}\n\t}\n}" },
             { callout: "tip", html: "<strong>将 Lin 编译为 C 动态库：</strong>给 <code>lin build</code> 加上 <code>--shared</code>，即可直接输出 <code>.dll</code>、<code>.so</code> 或 <code>.dylib</code> 供 C / C++ / Python / C# 调用。" }
           ]
         },
@@ -776,8 +776,8 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "unit-testing",
           h: "Unit Testing (@Test & std.testing)",
           blocks: [
-            { p: "Mark any zero-argument function with <code>@Test</code> (typically in <code>*_test.lin</code> files) and use assertions from <code>std.testing</code>:" },
-            { code: "lin", title: "math_test.lin", src: "import std.testing\n\n@Test\nfun TestAddition() {\n\ttesting.AssertEq(2 + 2, 4, \"2 + 2 should be 4\")\n\ttesting.Assert(10 > 3, \"10 should be greater than 3\")\n}" },
+            { p: "Mark any test function with <code>@Test</code> (accepting <code>t: *testing.Test</code> or zero arguments, typically in <code>*_test.lin</code> files) and use assertions on <code>t</code>:" },
+            { code: "lin", title: "math_test.lin", src: "import std.testing\n\n@Test\nfun TestAddition(t: *testing.Test) {\n\tt.Equal(2 + 2, 4)\n\tt.Assert(10 > 3)\n}" },
             { p: "Run tests across a single file, a package, or an entire workspace. Passed packages are cached automatically so re-running is nearly instant:" },
             { code: "bash", title: "Useful lin test commands", src: "# Run all tests in current package or workspace (parallel + cached)\nlin test\n\n# Show per-test PASS/FAIL timing in real time\nlin test -v\n\n# Run a single package or a single test by module.TestName\nlin test std.path\nlin test std.path.TestPathJoin -v\n\n# Filter tests by substring, list matching tests, or stop on first failure\nlin test -f Parse -v\nlin test --list\nlin test --fail-fast\n\n# Force re-run without cache, or control parallelism (-j)\nlin test --no-cache -j 8" }
           ]
@@ -786,8 +786,8 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "benchmarking",
           h: "Microbenchmarks (@Bench & Baseline Comparison)",
           blocks: [
-            { p: "Use <code>@Bench</code> with a <code>testing.BenchContext</code> parameter to measure throughput and latency accurately. Call <code>b.Keep(val)</code> so the optimizer doesn't discard your benchmarked computation:" },
-            { code: "lin", title: "sort_bench.lin", src: "import std.testing\n\n@Bench\nfun BenchSumLoop(b: *testing.BenchContext) {\n\t// Setup code before b.Start() is excluded from timing\n\tlet data = [1, 2, 3, 4, 5, 6, 7, 8]\n\tb.Start()\n\tvar total: I64 = 0\n\tfor x in data { total += x }\n\tb.Keep(total)\n\tb.Stop()\n}" },
+            { p: "Use <code>@Bench</code> with a <code>*testing.Bench</code> parameter to measure throughput and latency accurately. Wrap the timed work in <code>b.Iter(() => { ... })</code> and call <code>b.Keep(val)</code> so the optimizer doesn't discard your computation:" },
+            { code: "lin", title: "sort_bench.lin", src: "import std.testing\n\n@Bench\nfun BenchSumLoop(b: *testing.Bench) {\n\t// Setup code before b.Iter is excluded from timing\n\tlet data = [1, 2, 3, 4, 5, 6, 7, 8]\n\tb.SetBytes(data.Len() * 8)\n\tb.Iter(() => {\n\t\tvar total: I64 = 0\n\t\tfor x in data { total += x }\n\t\tb.Keep(total)\n\t})\n}" },
             { p: "Save a baseline before optimizing, then compare after your change to see exact speedup/regression percentages:" },
             { code: "bash", title: "Running & comparing benchmarks", src: "# Run benchmarks and save baseline \"before\"\nlin bench --save before\n\n# After making optimizations, compare against \"before\"\nlin bench --compare before\n\n# Customize sampling or export Markdown / JSON for PRs and reports\nlin bench --samples 15 --warmup 100ms --time 500ms --format md" }
           ]
@@ -800,7 +800,7 @@ window.LIN_GUIDE_CHAPTERS = [
             { code: "bash", title: "shell", src: "lin test --race\nlin run app.lin --race" },
             { p: "When an unsynchronized race occurs, the program immediately prints a diagnostic report and exits with code <code>66</code>:" },
             { code: "text", title: "Example race report", src: "WARNING: DATA RACE\n  write at 0x00007ff74a1c2010 by coroutine #2\n  previous write by coroutine #1 (unsynchronized)" },
-            { callout: "tip", html: "<strong>How to fix a data race:</strong> Protect the shared state with <code>std.sync.Mutex[T]</code>, or pass ownership of data through a <code>Channel[T]</code> instead of mutating shared memory directly." }
+            { callout: "tip", html: "<strong>How to fix a data race:</strong> Protect the shared state with <code>Mutex[T]</code>, or pass ownership of data through a <code>Channel[T]</code> instead of mutating shared memory directly." }
           ]
         },
         {
@@ -825,8 +825,8 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "unit-testing",
           h: "单元测试（@Test 与 std.testing）",
           blocks: [
-            { p: "在任意无参函数上方标注 <code>@Test</code>（通常放在 <code>*_test.lin</code> 文件中），配合 <code>std.testing</code> 断言即可编写测试：" },
-            { code: "lin", title: "math_test.lin", src: "import std.testing\n\n@Test\nfun TestAddition() {\n\ttesting.AssertEq(2 + 2, 4, \"2 + 2 应该等于 4\")\n\ttesting.Assert(10 > 3, \"10 应该大于 3\")\n}" },
+            { p: "在测试函数上方标注 <code>@Test</code>（可接收 <code>t: *testing.Test</code> 参数或无参，通常放在 <code>*_test.lin</code> 文件中），配合 <code>t.Equal</code> / <code>t.Assert</code> 编写断言：" },
+            { code: "lin", title: "math_test.lin", src: "import std.testing\n\n@Test\nfun TestAddition(t: *testing.Test) {\n\tt.Equal(2 + 2, 4)\n\tt.Assert(10 > 3)\n}" },
             { p: "<code>lin test</code> 默认多核并行执行并带包级缓存，未改动过的测试包会秒级跳过：" },
             { code: "bash", title: "常用 lin test 命令", src: "# 运行当前包或整个 workspace 的全部测试（并行 + 缓存）\nlin test\n\n# 实时流式输出每个用例的 PASS/FAIL 与耗时\nlin test -v\n\n# 只跑某个模块或某单个测试用例（模块.测试名）\nlin test std.path\nlin test std.path.TestPathJoin -v\n\n# 按关键字过滤、仅列出用例、或遇到首个失败立即停止\nlin test -f Parse -v\nlin test --list\nlin test --fail-fast\n\n# 忽略缓存强制重跑，或指定并发数 -j\nlin test --no-cache -j 8" }
           ]
@@ -835,8 +835,8 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "benchmarking",
           h: "性能基准测试（@Bench 与基线对比）",
           blocks: [
-            { p: "使用 <code>@Bench</code> 与 <code>*testing.BenchContext</code> 编写微基准测试。调用 <code>b.Keep(val)</code> 可以防止编译器把纯计算结果当成死代码优化掉：" },
-            { code: "lin", title: "sort_bench.lin", src: "import std.testing\n\n@Bench\nfun BenchSumLoop(b: *testing.BenchContext) {\n\t// b.Start() 之前的准备代码不计入耗时\n\tlet data = [1, 2, 3, 4, 5, 6, 7, 8]\n\tb.Start()\n\tvar total: I64 = 0\n\tfor x in data { total += x }\n\tb.Keep(total)\n\tb.Stop()\n}" },
+            { p: "使用 <code>@Bench</code> 与 <code>b: *testing.Bench</code> 编写微基准测试。将待测逻辑放进 <code>b.Iter(() => { ... })</code>，并调用 <code>b.Keep(val)</code> 防止编译器把纯计算结果当成死代码优化掉：" },
+            { code: "lin", title: "sort_bench.lin", src: "import std.testing\n\n@Bench\nfun BenchSumLoop(b: *testing.Bench) {\n\t// b.Iter 之前的准备代码不计入耗时\n\tlet data = [1, 2, 3, 4, 5, 6, 7, 8]\n\tb.SetBytes(data.Len() * 8)\n\tb.Iter(() => {\n\t\tvar total: I64 = 0\n\t\tfor x in data { total += x }\n\t\tb.Keep(total)\n\t})\n}" },
             { p: "优化前先用 <code>--save</code> 保存一份基线，改完代码后用 <code>--compare</code> 直接对比涨跌百分比：" },
             { code: "bash", title: "运行与对比基准测试", src: "# 优化前保存基线 \"before\"\nlin bench --save before\n\n# 优化后与 \"before\" 基线对比\nlin bench --compare before\n\n# 自定义采样次数、预热时长，或导出 Markdown / JSON 报告\nlin bench --samples 15 --warmup 100ms --time 500ms --format md" }
           ]
@@ -849,7 +849,7 @@ window.LIN_GUIDE_CHAPTERS = [
             { code: "bash", title: "shell", src: "lin test --race\nlin run app.lin --race" },
             { p: "一旦发现未同步的并发读写，程序会立即打印竞争报告并以退出码 <code>66</code> 终止：" },
             { code: "text", title: "数据竞争报告示例", src: "WARNING: DATA RACE\n  write at 0x00007ff74a1c2010 by coroutine #2\n  previous write by coroutine #1 (unsynchronized)" },
-            { callout: "tip", html: "<strong>如何修复数据竞争：</strong>把共享数据放进 <code>std.sync.Mutex[T]</code> 加锁访问，或者改为通过 <code>Channel[T]</code> 传递消息，避免多协程直接修改同一变量。" }
+            { callout: "tip", html: "<strong>如何修复数据竞争：</strong>把共享数据放进 <code>Mutex[T]</code> 加锁访问，或者改为通过 <code>Channel[T]</code> 传递消息，避免多协程直接修改同一变量。" }
           ]
         },
         {
