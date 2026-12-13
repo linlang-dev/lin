@@ -1,5 +1,6 @@
 import std.os
 import std.fs
+import std.time
 import syntax { FileNode }
 import dwarf { DwarfFuncRec; DwarfSections; BuildDwarfSections }
 import target { BinTargetArch; BinTargetOS; BinFormat; TargetSpec; HostTargetSpec }
@@ -1014,6 +1015,7 @@ struct NatFuncPlan {
 	pub vregEnds: List[I64]
 	pub blockStartPos: List[I64]
 	pub vregIsGcPtr: List[Bool]
+	pub gcLiveVRegs: List[I64]
 }
 
 fun RecordIntervalUse(starts: List[I64], ends: List[I64], v: I64, pos: I64) {
@@ -1617,6 +1619,7 @@ fun PlanFunctionFrameAndRegs(fn: *IrFunc, prog: *IrProgram, tlsOffsets: Map[Stri
 	for _ in calleePool { calleeUsed.Push(false) }
 	let spillVRegs: List[I64] = []
 	let gcSpillVRegs: List[I64] = []
+	let gcLiveVRegs: List[I64] = []
 
 	for iv in intervals {
 		// Expire finished active spills (non-GC and GC pools separately) for slot reuse
@@ -1653,7 +1656,11 @@ fun PlanFunctionFrameAndRegs(fn: *IrFunc, prog: *IrProgram, tlsOffsets: Map[Stri
 			.Aggregate(lid) => lid >= 0 && lid < prog.layouts.Len() && (prog.layouts[lid].gcPtrOffsets.Len() > 0 || prog.layouts[lid].traceSym != "")
 			_ => false
 		}
-		let crossesCallGc = isGcVal && (iv.isAgg || NatHasClobberInRange(clobbers, iv.startPos, iv.endPos))
+		let hasClobber = NatHasClobberInRange(clobbers, iv.startPos, iv.endPos)
+		if isGcVal && iv.endPos > iv.startPos && hasClobber {
+			gcLiveVRegs.Push(iv.vreg)
+		}
+		let crossesCallGc = isGcVal && (iv.isAgg || hasClobber)
 		if !fn.isNoGC && fnCanGc && crossesCallGc {
 			let rawSz = if locs[iv.vreg].size > 8 { locs[iv.vreg].size } else { 8 }
 			let needSz = NatAlignUp(rawSz, 8)
@@ -2022,6 +2029,7 @@ fun PlanFunctionFrameAndRegs(fn: *IrFunc, prog: *IrProgram, tlsOffsets: Map[Stri
 		vregEnds: ends
 		blockStartPos: blockStartPos
 		vregIsGcPtr: vregIsGcPtr
+		gcLiveVRegs: gcLiveVRegs
 	}
 }
 
@@ -2203,18 +2211,17 @@ def NatLinker {
 		var liveRegMask: I64 = 0
 		let extraPtrs: List[I64] = []
 		let extraAggs: List[NatStackAggItem] = []
-		var vi = 0
-		let nV = fn.vregs.Len()
-		for vi < nV {
-			if plan.vregStarts[vi] >= 0 && plan.vregStarts[vi] < pos && plan.vregEnds[vi] >= pos {
+		var gi = 0
+		let nG = plan.gcLiveVRegs.Len()
+		for gi < nG {
+			let vi = plan.gcLiveVRegs[gi]
+			let st = plan.vregStarts[vi]
+			if st >= pos { break }
+			if st >= 0 && plan.vregEnds[vi] >= pos {
 				let vr = fn.vregs[vi]
 				let loc = plan.vregLocs[vi]
 				match vr.kind {
 					.Ptr => {
-						if !plan.vregIsGcPtr[vi] {
-							vi += 1
-							continue
-						}
 						if loc.reg >= 0 {
 							var ci = 0
 							for ci < 7 {
@@ -2242,7 +2249,7 @@ def NatLinker {
 					_ => {}
 				}
 			}
-			vi += 1
+			gi += 1
 		}
 		self.stackSites.Push(NatStackSiteRec{
 			retOff: retOff
@@ -5102,8 +5109,24 @@ def NatLinker {
 			}
 		}
 
+		var emitNs: I64 = 0
+		var slowFn = ""
+		var slowNs: I64 = 0
+		let doTime = os.Env("LIN_TIMING") == "1"
 		for fn in prog.funcs {
+			let t0 = if doTime { time.NowNanos() } else { 0 }
 			self.EmitIrFunc(fn, prog)
+			if doTime {
+				let dt = time.NowNanos() - t0
+				emitNs += dt
+				if dt > slowNs {
+					slowNs = dt
+					slowFn = fn.name
+				}
+			}
+		}
+		if doTime && emitNs > 100000000 {
+			Println("[timing:x64-funcs] total=" + I64ToString(emitNs / 1000000) + "ms slowest=" + slowFn + "(" + I64ToString(slowNs / 1000000) + "ms) nFuncs=" + I64ToString(prog.funcs.Len()))
 		}
 	}
 
@@ -5470,7 +5493,10 @@ fun CompileNativeForSpecWithMode(files: List[FileNode], rtFilesIn: List[FileNode
 		errs.Push("native_x64: unsupported native target " + spec.ShortName() + " (supported: x86_64-windows, x86_64-linux)")
 		return errs
 	}
+	let timing = os.Env("LIN_TIMING") == "1"
+	let tStart = if timing { time.NowNanos() } else { 0 }
 	let userIr = LowerProgramToIRForTarget(files, testMode, benchMode, filter, false, tOS, tArch)
+	let tAfterUserIr = if timing { time.NowNanos() } else { 0 }
 	if userIr.errors.Len() > 0 {
 		for e in userIr.errors { errs.Push(e) }
 		return errs
@@ -5608,12 +5634,17 @@ fun CompileNativeForSpecWithMode(files: List[FileNode], rtFilesIn: List[FileNode
 	}
 	lk.userTlsSize = lk.tlsTotalSize - lk.userTlsOff
 
+	let tBeforeCodegen = if timing { time.NowNanos() } else { 0 }
 	lk.ComputeCanTriggerGc()
+	let tAfterGc = if timing { time.NowNanos() } else { 0 }
 	lk.EmitNativeCoreStubs(entrySym, entryRetNonVoid)
+	let tAfterStubs = if timing { time.NowNanos() } else { 0 }
 	if rtFiles.Len() > 0 {
 		lk.EmitProgramDataAndFuncs(rtIr)
 	}
+	let tAfterRtCg = if timing { time.NowNanos() } else { 0 }
 	lk.EmitProgramDataAndFuncs(userIr)
+	let tAfterCodegen = if timing { time.NowNanos() } else { 0 }
 
 	let exeBytes = match lk.target.Format() {
 		.PE64 => LinkPE64Exe(var lk)
@@ -5623,6 +5654,10 @@ fun CompileNativeForSpecWithMode(files: List[FileNode], rtFilesIn: List[FileNode
 			let empty: List[U8] = []
 			empty
 		}
+	}
+	let tAfterLink = if timing { time.NowNanos() } else { 0 }
+	if timing {
+		Println("[timing:x64] userIr=" + I64ToString((tAfterUserIr - tStart) / 1000000) + "ms rtIr=" + I64ToString((tBeforeCodegen - tAfterUserIr) / 1000000) + "ms canGc=" + I64ToString((tAfterGc - tBeforeCodegen) / 1000000) + "ms stubs=" + I64ToString((tAfterStubs - tAfterGc) / 1000000) + "ms rtCg=" + I64ToString((tAfterRtCg - tAfterStubs) / 1000000) + "ms userCg=" + I64ToString((tAfterCodegen - tAfterRtCg) / 1000000) + "ms link=" + I64ToString((tAfterLink - tAfterCodegen) / 1000000) + "ms")
 	}
 	for le in lk.errors { errs.Push(le) }
 	if errs.Len() > 0 { return errs }
