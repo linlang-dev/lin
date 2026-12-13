@@ -1,6 +1,6 @@
 # Lin 编译器架构
 
-Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一采用零外部工具链（零 gcc / 外部 linker / `codesign`）的原生后端：**Windows x86_64 / ARM64 Native PE64**、**Linux / Android / OHOS x86_64 / ARM64 Native ELF64**、**macOS / iOS / iOS Simulator ARM64 Native Mach-O 64**、**WASM32 Native** 与 **RISC-V 32（RV32IM）裸机 ELF32 / raw `.bin`**（支持 `--target x86_64-windows|aarch64-windows|x86_64-linux|aarch64-linux|aarch64-android|x86_64-android|aarch64-ohos|aarch64-macos|aarch64-ios|aarch64-iossim|wasm32-wasi|wasm32-none|riscv32-none` 交叉编译与 `--shared` / `shared = true` 动态库直出）。冷启动自举采用上一版官方 Release 原生二进制（经 SHA-256 校验，支持 `LIN_STAGE0` 离线覆盖）。
+Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一采用零外部工具链（零 gcc / 外部 linker / `codesign`）的原生后端：**Windows x86_64 / ARM64 Native PE64**、**Linux / FreeBSD / Android / OHOS x86_64 / ARM64 / RISC-V 64 Native ELF64**（含 `--no-libc` Linux 纯 syscall 零 libc 静态 ELF64）、**macOS / iOS / iOS Simulator ARM64 Native Mach-O 64**、**WASM32 Native**、**RISC-V 32（RV32IM）** 与 **ARM Cortex-M（`thumbv7em-none` Thumb-2）** 裸机 ELF32 / raw `.bin`，全平台支持可执行文件、`--shared` / `shared = true` 动态库（`.dll`/`.so`/`.dylib`）与 `--static` / `static = true` 静态库（`.a`/`.lib`）直出。冷启动自举采用上一版官方 Release 原生二进制（经 SHA-256 校验，支持 `LIN_STAGE0` 离线覆盖）。
 
 ## 编译管线
 

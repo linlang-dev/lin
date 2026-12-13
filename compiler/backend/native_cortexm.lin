@@ -1,0 +1,555 @@
+import std.fs
+import syntax
+import ir
+import manifest
+
+// Pure Lin ARM Cortex-M (ARMv7E-M / Thumb-2) bare-metal backend (`--target thumbv7em-none`).
+// Emits ELF32 (EM_ARM = 40, EF_ARM_EABI_VER5) and raw `.bin` firmware with Cortex-M vector table (SP + Reset_Handler).
+
+pub struct CortexMMemLayout {
+	pub flashOrigin: I64 = 0x08000000
+	pub flashSize: I64 = 0x20000
+	pub ramOrigin: I64 = 0x20000000
+	pub ramSize: I64 = 0x10000
+}
+
+struct CmPatch {
+	pub pos: I64
+	pub kind: I64 // 1 = BL rel24, 2 = B.W rel24, 3 = Bcc.W rel20, 4 = MOVW/MOVT abs32
+	pub target: String
+	pub cond: I64
+}
+
+struct CmAsm {
+	pub code: NatBuf
+	pub labels: Map[String, I64]
+	pub patches: List[CmPatch]
+}
+
+def CmAsm {
+	fun New() -> CmAsm {
+		CmAsm{ code: NatBuf.New(); labels: [:]; patches: [] }
+	}
+
+	fun Pos(self) -> I64 { self.code.Len() }
+
+	fun Emit16(var self, hw: I64) {
+		self.code.Emit16LE(hw & 0xFFFF)
+	}
+
+	fun Emit32(var self, hw1: I64, hw2: I64) {
+		self.code.Emit16LE(hw1 & 0xFFFF)
+		self.code.Emit16LE(hw2 & 0xFFFF)
+	}
+
+	fun DefineLabel(var self, name: String) {
+		self.labels.Set(name, self.Pos())
+	}
+
+	// MOVW Rd, #imm16 (Thumb-2 T3)
+	fun Movw(var self, rd: I64, imm16: I64) {
+		let v = imm16 & 0xFFFF
+		let imm4 = (v >> 12) & 0xF
+		let i = (v >> 11) & 1
+		let imm3 = (v >> 8) & 7
+		let imm8 = v & 0xFF
+		let hw1 = 0xF240 | (i << 10) | imm4
+		let hw2 = (imm3 << 12) | ((rd & 0xF) << 8) | imm8
+		self.Emit32(hw1, hw2)
+	}
+
+	// MOVT Rd, #imm16 (Thumb-2 T1)
+	fun Movt(var self, rd: I64, imm16: I64) {
+		let v = imm16 & 0xFFFF
+		let imm4 = (v >> 12) & 0xF
+		let i = (v >> 11) & 1
+		let imm3 = (v >> 8) & 7
+		let imm8 = v & 0xFF
+		let hw1 = 0xF2C0 | (i << 10) | imm4
+		let hw2 = (imm3 << 12) | ((rd & 0xF) << 8) | imm8
+		self.Emit32(hw1, hw2)
+	}
+
+	fun LoadImm32(var self, rd: I64, imm: I64) {
+		self.Movw(rd, imm & 0xFFFF)
+		let hi = (imm >> 16) & 0xFFFF
+		if hi != 0 {
+			self.Movt(rd, hi)
+		}
+	}
+
+	fun LoadSymAddr(var self, rd: I64, sym: String) {
+		self.patches.Push(CmPatch{ pos: self.Pos(); kind: 4; target: sym; cond: rd })
+		self.Movw(rd, 0)
+		self.Movt(rd, 0)
+	}
+
+	// 16-bit MOV Rd, Rm (any registers 0..15)
+	fun MovReg(var self, rd: I64, rm: I64) {
+		let d = (rd >> 3) & 1
+		let hw = 0x4600 | (d << 7) | ((rm & 0xF) << 3) | (rd & 7)
+		self.Emit16(hw)
+	}
+
+	// PUSH {regMask} (bit 8 = LR, bits 0..7 = r0..r7)
+	fun Push(var self, mask: I64) {
+		self.Emit16(0xB400 | (mask & 0x1FF))
+	}
+
+	// POP {regMask} (bit 8 = PC, bits 0..7 = r0..r7)
+	fun Pop(var self, mask: I64) {
+		self.Emit16(0xBC00 | (mask & 0x1FF))
+	}
+
+	// SUB.W SP, SP, #imm (via r12 scratch when large)
+	fun SubSp(var self, bytes: I64) {
+		if bytes <= 0 { return }
+		if bytes <= 508 && (bytes & 3) == 0 {
+			self.Emit16(0xB080 | ((bytes >> 2) & 0x7F))
+		} else {
+			self.LoadImm32(12, bytes)
+			// SUB.W SP, SP, R12
+			self.Emit32(0xEBAD, 0x0D0C)
+		}
+	}
+
+	fun AddSp(var self, bytes: I64) {
+		if bytes <= 0 { return }
+		if bytes <= 508 && (bytes & 3) == 0 {
+			self.Emit16(0xB000 | ((bytes >> 2) & 0x7F))
+		} else {
+			self.LoadImm32(12, bytes)
+			// ADD.W SP, SP, R12
+			self.Emit32(0xEB0D, 0x0D0C)
+		}
+	}
+
+	// LDR.W Rt, [Rn, #imm12] (unsigned 12-bit offset)
+	fun LdrW(var self, rt: I64, rn: I64, off: I64) {
+		if off >= 0 && off < 4096 {
+			self.Emit32(0xF8D0 | (rn & 0xF), ((rt & 0xF) << 12) | (off & 0xFFF))
+		} else {
+			self.LoadImm32(12, off)
+			self.Emit32(0xEB00 | (rn & 0xF), 0x0C0C) // ADD.W R12, Rn, R12
+			self.Emit32(0xF8DC, (rt & 0xF) << 12)   // LDR.W Rt, [R12, #0]
+		}
+	}
+
+	// STR.W Rt, [Rn, #imm12]
+	fun StrW(var self, rt: I64, rn: I64, off: I64) {
+		if off >= 0 && off < 4096 {
+			self.Emit32(0xF8C0 | (rn & 0xF), ((rt & 0xF) << 12) | (off & 0xFFF))
+		} else {
+			self.LoadImm32(12, off)
+			self.Emit32(0xEB00 | (rn & 0xF), 0x0C0C)
+			self.Emit32(0xF8CC, (rt & 0xF) << 12)
+		}
+	}
+
+	// LDRB.W / STRB.W
+	fun LdrbW(var self, rt: I64, rn: I64, off: I64) {
+		self.Emit32(0xF890 | (rn & 0xF), ((rt & 0xF) << 12) | (off & 0xFFF))
+	}
+
+	fun StrbW(var self, rt: I64, rn: I64, off: I64) {
+		self.Emit32(0xF880 | (rn & 0xF), ((rt & 0xF) << 12) | (off & 0xFFF))
+	}
+
+	// LDRH.W / STRH.W
+	fun LdrhW(var self, rt: I64, rn: I64, off: I64) {
+		self.Emit32(0xF8B0 | (rn & 0xF), ((rt & 0xF) << 12) | (off & 0xFFF))
+	}
+
+	fun StrhW(var self, rt: I64, rn: I64, off: I64) {
+		self.Emit32(0xF8A0 | (rn & 0xF), ((rt & 0xF) << 12) | (off & 0xFFF))
+	}
+
+	// ADD.W Rd, Rn, Rm
+	fun AddW(var self, rd: I64, rn: I64, rm: I64) {
+		self.Emit32(0xEB00 | (rn & 0xF), ((rd & 0xF) << 8) | (rm & 0xF))
+	}
+
+	// SUB.W Rd, Rn, Rm
+	fun SubW(var self, rd: I64, rn: I64, rm: I64) {
+		self.Emit32(0xEBA0 | (rn & 0xF), ((rd & 0xF) << 8) | (rm & 0xF))
+	}
+
+	// MUL Rd, Rn, Rm
+	fun MulW(var self, rd: I64, rn: I64, rm: I64) {
+		self.Emit32(0xFB00 | (rn & 0xF), 0xF000 | ((rd & 0xF) << 8) | (rm & 0xF))
+	}
+
+	// SDIV Rd, Rn, Rm
+	fun SdivW(var self, rd: I64, rn: I64, rm: I64) {
+		self.Emit32(0xFB90 | (rn & 0xF), 0xF0F0 | ((rd & 0xF) << 8) | (rm & 0xF))
+	}
+
+	// UDIV Rd, Rn, Rm
+	fun UdivW(var self, rd: I64, rn: I64, rm: I64) {
+		self.Emit32(0xFBB0 | (rn & 0xF), 0xF0F0 | ((rd & 0xF) << 8) | (rm & 0xF))
+	}
+
+	// AND.W / ORR.W / EOR.W / LSL.W / LSR.W / ASR.W
+	fun AndW(var self, rd: I64, rn: I64, rm: I64) {
+		self.Emit32(0xEA00 | (rn & 0xF), ((rd & 0xF) << 8) | (rm & 0xF))
+	}
+
+	fun OrrW(var self, rd: I64, rn: I64, rm: I64) {
+		self.Emit32(0xEA40 | (rn & 0xF), ((rd & 0xF) << 8) | (rm & 0xF))
+	}
+
+	fun EorW(var self, rd: I64, rn: I64, rm: I64) {
+		self.Emit32(0xEA80 | (rn & 0xF), ((rd & 0xF) << 8) | (rm & 0xF))
+	}
+
+	fun LslW(var self, rd: I64, rn: I64, rm: I64) {
+		self.Emit32(0xFA00 | (rn & 0xF), 0xF000 | ((rd & 0xF) << 8) | (rm & 0xF))
+	}
+
+	fun LsrW(var self, rd: I64, rn: I64, rm: I64) {
+		self.Emit32(0xFA20 | (rn & 0xF), 0xF000 | ((rd & 0xF) << 8) | (rm & 0xF))
+	}
+
+	fun AsrW(var self, rd: I64, rn: I64, rm: I64) {
+		self.Emit32(0xFA40 | (rn & 0xF), 0xF000 | ((rd & 0xF) << 8) | (rm & 0xF))
+	}
+
+	// CMP Rn, Rm (low regs 0..7)
+	fun Cmp(var self, rn: I64, rm: I64) {
+		self.Emit16(0x4280 | ((rm & 7) << 3) | (rn & 7))
+	}
+
+	// RSB.W Rd, Rn, #0 (negate)
+	fun NegW(var self, rd: I64, rn: I64) {
+		self.Emit32(0xF1C0 | (rn & 0xF), (rd & 0xF) << 8)
+	}
+
+	// MVN.W Rd, Rm (bitwise NOT)
+	fun MvnW(var self, rd: I64, rm: I64) {
+		self.Emit32(0xEA6F, ((rd & 0xF) << 8) | (rm & 0xF))
+	}
+
+	// BL <label>
+	fun Bl(var self, target: String) {
+		self.patches.Push(CmPatch{ pos: self.Pos(); kind: 1; target: target; cond: 0 })
+		self.Emit32(0xF000, 0xD000)
+	}
+
+	// B.W <label>
+	fun BW(var self, target: String) {
+		self.patches.Push(CmPatch{ pos: self.Pos(); kind: 2; target: target; cond: 0 })
+		self.Emit32(0xF000, 0x9000)
+	}
+
+	// B<cond>.W <label> (cond: 0=EQ, 1=NE, 10=GE, 11=LT, 12=GT, 13=LE)
+	fun BccW(var self, cond: I64, target: String) {
+		self.patches.Push(CmPatch{ pos: self.Pos(); kind: 3; target: target; cond: cond })
+		self.Emit32(0xF000 | ((cond & 0xF) << 6), 0x8000)
+	}
+
+	fun Bkpt(var self) {
+		self.Emit16(0xBE00)
+	}
+
+	fun PatchAll(var self, flashOrigin: I64, errs: List[String]) {
+		for pt in self.patches {
+			if !self.labels.Has(pt.target) {
+				errs.Push("native_cortexm: unresolved symbol " + pt.target)
+				continue
+			}
+			let targetPos = self.labels.GetOr(pt.target, 0)
+			if pt.kind == 1 || pt.kind == 2 {
+				// BL (T1) or B.W (T4): PC = pos + 4
+				let delta = targetPos - (pt.pos + 4)
+				let s = (delta >> 24) & 1
+				let i1 = (delta >> 23) & 1
+				let i2 = (delta >> 22) & 1
+				let j1 = (1 ^ i1) ^ s
+				let j2 = (1 ^ i2) ^ s
+				let imm10 = (delta >> 12) & 0x3FF
+				let imm11 = (delta >> 1) & 0x7FF
+				let hw1 = 0xF000 | (s << 10) | imm10
+				let hw2Base = if pt.kind == 1 { 0xD000 } else { 0x9000 }
+				let hw2 = hw2Base | (j1 << 13) | (j2 << 11) | imm11
+				self.code.Patch16LE(pt.pos, hw1)
+				self.code.Patch16LE(pt.pos + 2, hw2)
+			} else if pt.kind == 3 {
+				// Bcc.W (T3): PC = pos + 4
+				let delta = targetPos - (pt.pos + 4)
+				let s = (delta >> 20) & 1
+				let j2 = (delta >> 19) & 1
+				let j1 = (delta >> 18) & 1
+				let imm6 = (delta >> 12) & 0x3F
+				let imm11 = (delta >> 1) & 0x7FF
+				let hw1 = 0xF000 | (s << 10) | ((pt.cond & 0xF) << 6) | imm6
+				let hw2 = 0x8000 | (j1 << 13) | (j2 << 11) | imm11
+				self.code.Patch16LE(pt.pos, hw1)
+				self.code.Patch16LE(pt.pos + 2, hw2)
+			} else if pt.kind == 4 {
+				let absAddr = flashOrigin + targetPos
+				let rd = pt.cond
+				let lo = absAddr & 0xFFFF
+				let hi = (absAddr >> 16) & 0xFFFF
+				self.code.Patch16LE(pt.pos, 0xF240 | (((lo >> 11) & 1) << 10) | ((lo >> 12) & 0xF))
+				self.code.Patch16LE(pt.pos + 2, (((lo >> 8) & 7) << 12) | ((rd & 0xF) << 8) | (lo & 0xFF))
+				self.code.Patch16LE(pt.pos + 4, 0xF2C0 | (((hi >> 11) & 1) << 10) | ((hi >> 12) & 0xF))
+				self.code.Patch16LE(pt.pos + 6, (((hi >> 8) & 7) << 12) | ((rd & 0xF) << 8) | (hi & 0xFF))
+			}
+		}
+	}
+}
+
+fun CmEmitFunc(var asm: CmAsm, fn: *ir.IrFunc, prog: *ir.IrProgram) {
+	asm.DefineLabel(fn.name)
+	asm.Push(0x1F0) // PUSH {r4-r7, lr}
+
+	// Frame layout: slots + vregs (4 bytes each, 8-byte aligned)
+	let slotOffs: List[I64] = []
+	var frameOff = 0
+	for sl in fn.slots {
+		let sz = if sl.size <= 4 { 4 } else { NatAlignUp(sl.size, 4) }
+		slotOffs.Push(frameOff)
+		frameOff += sz
+	}
+	let vregOffs: List[I64] = []
+	var vi = 0
+	for vi < fn.vregs.Len() {
+		vregOffs.Push(frameOff)
+		frameOff += 4
+		vi += 1
+	}
+	frameOff = NatAlignUp(frameOff, 8)
+	asm.SubSp(frameOff)
+
+	// Store incoming args r0..r3 into param slots
+	var pi = 0
+	for pi < fn.params.Len() && pi < 4 {
+		let prm = fn.params[pi]
+		if prm.slotId >= 0 && prm.slotId < slotOffs.Len() {
+			asm.StrW(pi, 13, slotOffs[prm.slotId])
+		}
+		pi += 1
+	}
+
+	let retLabel = "__cm_ret_" + fn.name
+	for blk in fn.blocks {
+		asm.DefineLabel("__cm_blk_" + fn.name + "_" + I64ToString(blk.id))
+		for inst in blk.insts {
+			match inst {
+				.ConstInt(dst, val, _) => {
+					asm.LoadImm32(0, val)
+					asm.StrW(0, 13, vregOffs[dst])
+				}
+				.ConstBool(dst, bval) => {
+					asm.LoadImm32(0, if bval { 1 } else { 0 })
+					asm.StrW(0, 13, vregOffs[dst])
+				}
+				.ConstNull(dst, _) => {
+					asm.LoadImm32(0, 0)
+					asm.StrW(0, 13, vregOffs[dst])
+				}
+				.SlotAddr(dst, sid) => {
+					asm.LoadImm32(0, slotOffs[sid])
+					asm.AddW(0, 13, 0)
+					asm.StrW(0, 13, vregOffs[dst])
+				}
+				.Load(dst, base, off, _, sz) | .GcLoad(dst, base, off, _, sz) | .RawLoad(dst, base, off, _, sz) => {
+					asm.LdrW(1, 13, vregOffs[base])
+					if sz == 1 { asm.LdrbW(0, 1, off) } else if sz == 2 { asm.LdrhW(0, 1, off) } else { asm.LdrW(0, 1, off) }
+					asm.StrW(0, 13, vregOffs[dst])
+				}
+				.Store(base, off, src, _, sz) | .GcStore(base, off, src, _, sz) | .RawStore(base, off, src, _, sz) => {
+					asm.LdrW(1, 13, vregOffs[base])
+					asm.LdrW(0, 13, vregOffs[src])
+					if sz == 1 { asm.StrbW(0, 1, off) } else if sz == 2 { asm.StrhW(0, 1, off) } else { asm.StrW(0, 1, off) }
+				}
+				.FieldAddr(dst, base, off) => {
+					asm.LdrW(0, 13, vregOffs[base])
+					if off != 0 {
+						asm.LoadImm32(1, off)
+						asm.AddW(0, 0, 1)
+					}
+					asm.StrW(0, 13, vregOffs[dst])
+				}
+				.IndexAddr(dst, base, idx, stride) => {
+					asm.LdrW(0, 13, vregOffs[base])
+					asm.LdrW(1, 13, vregOffs[idx])
+					asm.LoadImm32(2, stride)
+					asm.MulW(1, 1, 2)
+					asm.AddW(0, 0, 1)
+					asm.StrW(0, 13, vregOffs[dst])
+				}
+				.BinOp(dst, op, lhs, rhs, kind) => {
+					asm.LdrW(0, 13, vregOffs[lhs])
+					asm.LdrW(1, 13, vregOffs[rhs])
+					if op == "+" { asm.AddW(0, 0, 1) } else if op == "-" { asm.SubW(0, 0, 1) } else if op == "*" { asm.MulW(0, 0, 1) } else if op == "/" {
+						if ir.IrKindIsUnsigned(kind) { asm.UdivW(0, 0, 1) } else { asm.SdivW(0, 0, 1) }
+					} else if op == "%" {
+						if ir.IrKindIsUnsigned(kind) { asm.UdivW(2, 0, 1) } else { asm.SdivW(2, 0, 1) }
+						asm.MulW(2, 2, 1)
+						asm.SubW(0, 0, 2)
+					} else if op == "&" { asm.AndW(0, 0, 1) } else if op == "|" { asm.OrrW(0, 0, 1) } else if op == "^" { asm.EorW(0, 0, 1) } else if op == "<<" { asm.LslW(0, 0, 1) } else if op == ">>" {
+						if ir.IrKindIsUnsigned(kind) { asm.LsrW(0, 0, 1) } else { asm.AsrW(0, 0, 1) }
+					}
+					asm.StrW(0, 13, vregOffs[dst])
+				}
+				.Cmp(dst, op, lhs, rhs, _) => {
+					asm.LdrW(0, 13, vregOffs[lhs])
+					asm.LdrW(1, 13, vregOffs[rhs])
+					asm.LoadImm32(2, 1)
+					asm.Cmp(0, 1)
+					let doneLbl = "__cm_cmp_" + fn.name + "_" + I64ToString(asm.Pos())
+					let cond = if op == "==" { 0 } else if op == "!=" { 1 } else if op == ">=" { 10 } else if op == "<" { 11 } else if op == ">" { 12 } else { 13 }
+					asm.BccW(cond, doneLbl)
+					asm.LoadImm32(2, 0)
+					asm.DefineLabel(doneLbl)
+					asm.StrW(2, 13, vregOffs[dst])
+				}
+				.UnaryOp(dst, op, src, _) => {
+					asm.LdrW(0, 13, vregOffs[src])
+					if op == "-" { asm.NegW(0, 0) } else if op == "~" { asm.MvnW(0, 0) } else if op == "!" {
+						asm.LoadImm32(1, 1)
+						asm.EorW(0, 0, 1)
+					}
+					asm.StrW(0, 13, vregOffs[dst])
+				}
+				.Cast(dst, src, _, _) | .Move(dst, src, _, _) => {
+					asm.LdrW(0, 13, vregOffs[src])
+					asm.StrW(0, 13, vregOffs[dst])
+				}
+				.CallDirect(dst, callee, args, _, _) => {
+					var ai = 0
+					for ai < args.Len() && ai < 4 {
+						asm.LdrW(ai, 13, vregOffs[args[ai]])
+						ai += 1
+					}
+					asm.Bl(callee)
+					if dst >= 0 { asm.StrW(0, 13, vregOffs[dst]) }
+				}
+				.Panic(_) => {
+					if prog.panicHandlerSym != "" {
+						asm.Bl(prog.panicHandlerSym)
+					}
+					asm.Bkpt()
+				}
+				_ => {}
+			}
+		}
+		match blk.term {
+			.Ret(hasVal, rv) => {
+				if hasVal && rv >= 0 { asm.LdrW(0, 13, vregOffs[rv]) } else { asm.LoadImm32(0, 0) }
+				asm.BW(retLabel)
+			}
+			.Br(tgt) => {
+				asm.BW("__cm_blk_" + fn.name + "_" + I64ToString(tgt))
+			}
+			.CondBr(condV, tBlk, fBlk) => {
+				asm.LdrW(0, 13, vregOffs[condV])
+				asm.LoadImm32(1, 0)
+				asm.Cmp(0, 1)
+				asm.BccW(1, "__cm_blk_" + fn.name + "_" + I64ToString(tBlk)) // BNE
+				asm.BW("__cm_blk_" + fn.name + "_" + I64ToString(fBlk))
+			}
+			_ => {
+				asm.Bkpt()
+			}
+		}
+	}
+
+	asm.DefineLabel(retLabel)
+	asm.AddSp(frameOff)
+	asm.Pop(0x1F0) // POP {r4-r7, pc}
+}
+
+/// Compiles bare-metal Lin AST to ARM Cortex-M (Thumb-2) ELF32 (`.elf`) + raw `.bin` firmware.
+pub fun CompileNativeCortexM(files: List[syntax.FileNode], outElf: String, mem: CortexMMemLayout) -> List[String] {
+	let errs: List[String] = []
+	let prog = ir.LowerProgramToIRForTarget(files, false, false, "", true, "none", "thumbv7em")
+	if prog.errors.Len() > 0 {
+		for e in prog.errors { errs.Push(e) }
+		return errs
+	}
+
+	var entrySym = ""
+	for fn in prog.funcs {
+		if fn.isBodyLowered && fn.isEntryMain {
+			entrySym = fn.name
+			break
+		}
+	}
+	if entrySym == "" {
+		errs.Push("native_cortexm: missing entry function Main()")
+		return errs
+	}
+
+	var asm = CmAsm.New()
+	// Cortex-M Vector Table (at flashOrigin + 0):
+	// [0] Initial MSP = ramOrigin + ramSize
+	// [1] Reset_Handler (with Thumb bit 0 set, patched after emitting Reset_Handler)
+	asm.code.Emit32LE(mem.ramOrigin + mem.ramSize)
+	let resetVecPatch = asm.Pos()
+	asm.code.Emit32LE(0)
+
+	// Reset_Handler
+	let resetOff = asm.Pos()
+	asm.DefineLabel("_start")
+	asm.Bl(entrySym)
+	asm.Bkpt() // halt / trap on return from Main
+
+	for fn in prog.funcs {
+		if !fn.isBodyLowered { continue }
+		CmEmitFunc(var asm, fn, prog)
+	}
+
+	asm.code.Patch32LE(resetVecPatch, (mem.flashOrigin + resetOff) | 1)
+	asm.PatchAll(mem.flashOrigin, errs)
+	if errs.Len() > 0 { return errs }
+
+	let codeBytes = asm.code.bytes
+	// Build minimal ELF32 (EM_ARM = 40, EF_ARM_EABI_VER5 = 0x05000000)
+	let phOff = 52
+	let textFileOff = 128
+	var elf = NatBuf.New()
+	elf.Emit8(0x7F); elf.Emit8(b'E'); elf.Emit8(b'L'); elf.Emit8(b'F')
+	elf.Emit8(1); elf.Emit8(1); elf.Emit8(1); elf.Emit8(0)
+	elf.EmitZeros(8)
+	elf.Emit16LE(2)          // ET_EXEC
+	elf.Emit16LE(40)         // EM_ARM
+	elf.Emit32LE(1)          // EV_CURRENT
+	elf.Emit32LE((mem.flashOrigin + resetOff) | 1) // e_entry (Thumb bit set)
+	elf.Emit32LE(phOff)      // e_phoff
+	elf.Emit32LE(0)          // e_shoff
+	elf.Emit32LE(0x05000000) // EF_ARM_EABI_VER5
+	elf.Emit16LE(52)         // e_ehsize
+	elf.Emit16LE(32)         // e_phentsize
+	elf.Emit16LE(1)          // e_phnum
+	elf.Emit16LE(40); elf.Emit16LE(0); elf.Emit16LE(0)
+
+	// PT_LOAD (32 bytes)
+	elf.Emit32LE(1)                // PT_LOAD
+	elf.Emit32LE(textFileOff)      // p_offset
+	elf.Emit32LE(mem.flashOrigin)  // p_vaddr
+	elf.Emit32LE(mem.flashOrigin)  // p_paddr
+	elf.Emit32LE(codeBytes.Len())  // p_filesz
+	elf.Emit32LE(codeBytes.Len())  // p_memsz
+	elf.Emit32LE(5)                // PF_R | PF_X
+	elf.Emit32LE(4)                // p_align
+
+	elf.AlignTo(textFileOff, 0)
+	for b in codeBytes { elf.bytes.Push(b) }
+
+	let outDir = manifest.DirOfPath(outElf)
+	if outDir != "." { _ = fs.EnsureDir(outDir) }
+	let elfSb = StringBuilder.New()
+	for b in elf.bytes { elfSb.AppendByte(b) }
+	if !fs.WriteText(outElf, elfSb.Build()) {
+		errs.Push("native_cortexm: failed to write " + outElf)
+		return errs
+	}
+	// Also emit raw `.bin` firmware image alongside `.elf`
+	let binPath = if outElf.EndsWith(".elf") { outElf.Slice(0, outElf.Len() - 4) + ".bin" } else { outElf + ".bin" }
+	let binSb = StringBuilder.New()
+	for b in codeBytes { binSb.AppendByte(b) }
+	_ = fs.WriteText(binPath, binSb.Build())
+	errs
+}

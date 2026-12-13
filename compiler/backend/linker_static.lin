@@ -1,0 +1,905 @@
+import target
+
+// Zero-external-toolchain static library (.a / .lib) emitter:
+// - ELF64 ET_REL (.o) + GNU ar archive (.a) for Linux / Android / OHOS / FreeBSD (x86_64 & AArch64)
+// - Mach-O 64 MH_OBJECT (.o) + BSD ar archive with __.SYMDEF (.a) for macOS / iOS / iOS Simulator (AArch64)
+// - Windows COFF (.obj) + ar archive (.lib) for Windows (x86_64 & AArch64)
+
+fun EmitBE32(var b: NatBuf, v: I64) {
+	b.Emit8((v >> 24) & 0xFF)
+	b.Emit8((v >> 16) & 0xFF)
+	b.Emit8((v >> 8) & 0xFF)
+	b.Emit8(v & 0xFF)
+}
+
+fun EmitArField(var b: NatBuf, s: String, width: I64) {
+	var i = 0
+	for i < width {
+		if i < s.Len() {
+			b.Emit8(s.ByteAt(i) as I64)
+		} else {
+			b.Emit8(b' ' as I64)
+		}
+		i += 1
+	}
+}
+
+fun EmitArHeader(var b: NatBuf, name: String, size: I64) {
+	EmitArField(var b, name, 16)
+	EmitArField(var b, "0", 12)
+	EmitArField(var b, "0", 6)
+	EmitArField(var b, "0", 6)
+	EmitArField(var b, "100644", 8)
+	EmitArField(var b, I64ToString(size), 10)
+	b.Emit8(0x60) // '`'
+	b.Emit8(0x0A) // '\n'
+}
+
+/// Wraps a single relocatable object file and its exported symbol list into a standard `ar` static library.
+pub fun BuildArArchive(memberName: String, objBytes: List[U8], globalSyms: List[String], isBsd: Bool) -> List[U8] {
+	var ar = NatBuf.New()
+	// "!<arch>\n"
+	ar.Emit8(b'!' as I64); ar.Emit8(b'<' as I64); ar.Emit8(b'a' as I64); ar.Emit8(b'r' as I64)
+	ar.Emit8(b'c' as I64); ar.Emit8(b'h' as I64); ar.Emit8(b'>' as I64); ar.Emit8(0x0A)
+
+	if isBsd {
+		// BSD / Apple archive with __.SYMDEF symbol table
+		var strBuf = NatBuf.New()
+		let strOffs: List[I64] = []
+		for sym in globalSyms {
+			strOffs.Push(strBuf.Len())
+			strBuf.EmitCStr(sym)
+		}
+		strBuf.AlignTo(8, 0)
+		let ranlibSize = globalSyms.Len() * 8
+		let symdefSize = 4 + ranlibSize + 4 + strBuf.Len()
+		let symdefPad = if (symdefSize & 1) != 0 { 1 } else { 0 }
+		let memberOff = 8 + 60 + symdefSize + symdefPad
+
+		EmitArHeader(var ar, "__.SYMDEF", symdefSize)
+		ar.Emit32LE(ranlibSize)
+		var i = 0
+		for i < globalSyms.Len() {
+			ar.Emit32LE(strOffs[i])
+			ar.Emit32LE(memberOff)
+			i += 1
+		}
+		ar.Emit32LE(strBuf.Len())
+		for byte in strBuf.bytes { ar.bytes.Push(byte) }
+		if symdefPad > 0 { ar.Emit8(0x0A) }
+
+		EmitArHeader(var ar, memberName, objBytes.Len())
+		for byte in objBytes { ar.bytes.Push(byte) }
+		if (objBytes.Len() & 1) != 0 { ar.Emit8(0x0A) }
+	} else {
+		// GNU / Windows COFF archive with "/" symbol table
+		var strBuf = NatBuf.New()
+		for sym in globalSyms {
+			strBuf.EmitCStr(sym)
+		}
+		let symtabSize = 4 + globalSyms.Len() * 4 + strBuf.Len()
+		let symtabPad = if (symtabSize & 1) != 0 { 1 } else { 0 }
+		let memberOff = 8 + 60 + symtabSize + symtabPad
+
+		EmitArHeader(var ar, "/", symtabSize)
+		EmitBE32(var ar, globalSyms.Len())
+		var i = 0
+		for i < globalSyms.Len() {
+			EmitBE32(var ar, memberOff)
+			i += 1
+		}
+		for byte in strBuf.bytes { ar.bytes.Push(byte) }
+		if symtabPad > 0 { ar.Emit8(0x0A) }
+
+		EmitArHeader(var ar, memberName + "/", objBytes.Len())
+		for byte in objBytes { ar.bytes.Push(byte) }
+		if (objBytes.Len() & 1) != 0 { ar.Emit8(0x0A) }
+	}
+	ar.bytes
+}
+
+fun EmitElfRelShdr(var b: NatBuf, nameOff: I64, shType: I64, flags: I64, off: I64, size: I64, link: I64, info: I64, align: I64, entsize: I64) {
+	b.Emit32LE(nameOff)
+	b.Emit32LE(shType)
+	b.Emit64LE(flags)
+	b.Emit64LE(0) // sh_addr = 0 for ET_REL
+	b.Emit64LE(off)
+	b.Emit64LE(size)
+	b.Emit32LE(link)
+	b.Emit32LE(info)
+	b.Emit64LE(align)
+	b.Emit64LE(entsize)
+}
+
+/// Builds an x86_64 ELF64 ET_REL object and packages it into a GNU `.a` archive.
+pub fun LinkELF64StaticLib(var lk: NatLinker) -> List[U8] {
+	// Materialize __imp_<sym> pointer slots in .data for any externs referenced by x86_64 codegen
+	lk.data.AlignTo(8, 0)
+	let extGotOffs: List[I64] = []
+	for sym in lk.usedExterns {
+		let gOff = lk.data.Len()
+		lk.dataAddrs.Set("__imp_" + sym, gOff)
+		extGotOffs.Push(gOff)
+		lk.data.Emit64LE(0)
+	}
+
+	let expSyms: List[String] = []
+	for ex in lk.exportSyms {
+		if lk.fnAddrs.Has(ex) { expSyms.Push(ex) }
+	}
+
+	// Symbol table layout:
+	// [0] undef
+	// [1] .text (STT_SECTION)
+	// [2] .rodata (STT_SECTION)
+	// [3] .data (STT_SECTION)
+	// [4 .. 4+nExp-1] exported global functions (STB_GLOBAL, STT_FUNC, shndx=1)
+	// [4+nExp .. ] undefined externs (STB_GLOBAL, STT_NOTYPE, shndx=0)
+	let firstGlobal = 4
+	let extSymIdx: Map[String, I64] = [:]
+	var ei = 0
+	for ei < lk.usedExterns.Len() {
+		extSymIdx.Set(lk.usedExterns[ei], firstGlobal + expSyms.Len() + ei)
+		ei += 1
+	}
+
+	// Build .rela.text, .rela.rodata, .rela.data
+	var relaText = NatBuf.New()
+	var relaRdata = NatBuf.New()
+	var relaData = NatBuf.New()
+
+	// Patch extern GOT pointers via R_X86_64_64 (1)
+	ei = 0
+	for ei < lk.usedExterns.Len() {
+		let sIdx = firstGlobal + expSyms.Len() + ei
+		relaData.Emit64LE(extGotOffs[ei])
+		relaData.Emit64LE((sIdx << 32) | 1) // R_X86_64_64
+		relaData.Emit64LE(0)
+		ei += 1
+	}
+
+	for rel in lk.asm.relocs {
+		var tgtSec = -1
+		var tgtOff = 0
+		if lk.fnAddrs.Has(rel.sym) {
+			tgtSec = 1
+			tgtOff = lk.fnAddrs.GetOr(rel.sym, 0) + rel.addend
+		} else if lk.rdataAddrs.Has(rel.sym) {
+			tgtSec = 2
+			tgtOff = lk.rdataAddrs.GetOr(rel.sym, 0) + rel.addend
+		} else if lk.dataAddrs.Has(rel.sym) {
+			tgtSec = 3
+			tgtOff = lk.dataAddrs.GetOr(rel.sym, 0) + rel.addend
+		}
+		if tgtSec < 0 {
+			lk.errors.Push("static_elf64: unresolved symbol " + rel.sym)
+			continue
+		}
+		if !rel.isAbs64 && rel.sec == 0 && tgtSec == 1 {
+			// Same-section PC-relative call/jump inside .text: resolve directly
+			let disp = tgtOff - (rel.off + 4)
+			lk.asm.code.Patch32LE(rel.off, disp)
+			continue
+		}
+		let rType = if rel.isAbs64 { 1 } else { 2 } // R_X86_64_64 or R_X86_64_PC32
+		let addend = if rel.isAbs64 { tgtOff } else { tgtOff - 4 }
+		if rel.sec == 0 {
+			relaText.Emit64LE(rel.off)
+			relaText.Emit64LE((tgtSec << 32) | rType)
+			relaText.Emit64LE(addend)
+		} else if rel.sec == 1 {
+			relaRdata.Emit64LE(rel.off)
+			relaRdata.Emit64LE((tgtSec << 32) | rType)
+			relaRdata.Emit64LE(addend)
+		} else {
+			relaData.Emit64LE(rel.off)
+			relaData.Emit64LE((tgtSec << 32) | rType)
+			relaData.Emit64LE(addend)
+		}
+	}
+
+	// Build .strtab and .symtab
+	var strtab = NatBuf.New()
+	strtab.Emit8(0)
+	let expStrOffs: List[I64] = []
+	for ex in expSyms {
+		expStrOffs.Push(strtab.Len())
+		strtab.EmitCStr(ex)
+	}
+	let extStrOffs: List[I64] = []
+	for sym in lk.usedExterns {
+		extStrOffs.Push(strtab.Len())
+		strtab.EmitCStr(sym)
+	}
+
+	var symtab = NatBuf.New()
+	symtab.EmitZeros(24) // [0] STN_UNDEF
+	// [1] .text, [2] .rodata, [3] .data section symbols
+	var secI = 1
+	for secI <= 3 {
+		symtab.Emit32LE(0)
+		symtab.Emit8(0x03) // STB_LOCAL | STT_SECTION
+		symtab.Emit8(0)
+		symtab.Emit16LE(secI)
+		symtab.Emit64LE(0)
+		symtab.Emit64LE(0)
+		secI += 1
+	}
+	var i = 0
+	for i < expSyms.Len() {
+		symtab.Emit32LE(expStrOffs[i])
+		symtab.Emit8(0x12) // STB_GLOBAL | STT_FUNC
+		symtab.Emit8(0)
+		symtab.Emit16LE(1) // .text
+		symtab.Emit64LE(lk.fnAddrs.GetOr(expSyms[i], 0))
+		symtab.Emit64LE(0)
+		i += 1
+	}
+	i = 0
+	for i < lk.usedExterns.Len() {
+		symtab.Emit32LE(extStrOffs[i])
+		symtab.Emit8(0x10) // STB_GLOBAL | STT_NOTYPE
+		symtab.Emit8(0)
+		symtab.Emit16LE(0) // SHN_UNDEF
+		symtab.Emit64LE(0)
+		symtab.Emit64LE(0)
+		i += 1
+	}
+
+	// Build .shstrtab
+	var shstr = NatBuf.New()
+	shstr.Emit8(0)
+	let shTextName = shstr.Len(); shstr.EmitCStr(".text")
+	let shRdataName = shstr.Len(); shstr.EmitCStr(".rodata")
+	let shDataName = shstr.Len(); shstr.EmitCStr(".data")
+	let shSymtabName = shstr.Len(); shstr.EmitCStr(".symtab")
+	let shStrtabName = shstr.Len(); shstr.EmitCStr(".strtab")
+	let shShstrName = shstr.Len(); shstr.EmitCStr(".shstrtab")
+	let shRelaTextName = shstr.Len(); shstr.EmitCStr(".rela.text")
+	let shRelaRdataName = shstr.Len(); shstr.EmitCStr(".rela.rodata")
+	let shRelaDataName = shstr.Len(); shstr.EmitCStr(".rela.data")
+
+	// Assemble ELF64 ET_REL object bytes
+	var obj = NatBuf.New()
+	obj.Emit8(0x7F); obj.Emit8(b'E'); obj.Emit8(b'L'); obj.Emit8(b'F')
+	obj.Emit8(2); obj.Emit8(1); obj.Emit8(1); obj.Emit8(if lk.target.IsFreeBSD() { 9 } else { 0 })
+	obj.EmitZeros(8)
+	obj.Emit16LE(1)  // ET_REL
+	obj.Emit16LE(62) // EM_X86_64
+	obj.Emit32LE(1)
+	obj.Emit64LE(0) // e_entry
+	obj.Emit64LE(0) // e_phoff
+	let shoffPatch = obj.Len()
+	obj.Emit64LE(0) // e_shoff (patched below)
+	obj.Emit32LE(0) // e_flags
+	obj.Emit16LE(64)
+	obj.Emit16LE(0)
+	obj.Emit16LE(0)
+	obj.Emit16LE(64) // e_shentsize
+	obj.Emit16LE(10) // e_shnum
+	obj.Emit16LE(6)  // e_shstrndx = 6 (.shstrtab)
+
+	obj.AlignTo(16, 0)
+	let textOff = obj.Len()
+	for byte in lk.asm.code.bytes { obj.bytes.Push(byte) }
+	obj.AlignTo(8, 0)
+	let rdataOff = obj.Len()
+	for byte in lk.rdata.bytes { obj.bytes.Push(byte) }
+	obj.AlignTo(8, 0)
+	let dataOff = obj.Len()
+	for byte in lk.data.bytes { obj.bytes.Push(byte) }
+	obj.AlignTo(8, 0)
+	let symtabOff = obj.Len()
+	for byte in symtab.bytes { obj.bytes.Push(byte) }
+	let strtabOff = obj.Len()
+	for byte in strtab.bytes { obj.bytes.Push(byte) }
+	let shstrOff = obj.Len()
+	for byte in shstr.bytes { obj.bytes.Push(byte) }
+	obj.AlignTo(8, 0)
+	let relaTextOff = obj.Len()
+	for byte in relaText.bytes { obj.bytes.Push(byte) }
+	let relaRdataOff = obj.Len()
+	for byte in relaRdata.bytes { obj.bytes.Push(byte) }
+	let relaDataOff = obj.Len()
+	for byte in relaData.bytes { obj.bytes.Push(byte) }
+
+	obj.AlignTo(8, 0)
+	let shoff = obj.Len()
+	obj.Patch64LE(shoffPatch, shoff)
+
+	EmitElfRelShdr(var obj, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+	EmitElfRelShdr(var obj, shTextName, 1, 6, textOff, lk.asm.code.Len(), 0, 0, 16, 0)
+	EmitElfRelShdr(var obj, shRdataName, 1, 2, rdataOff, lk.rdata.Len(), 0, 0, 8, 0)
+	EmitElfRelShdr(var obj, shDataName, 1, 3, dataOff, lk.data.Len(), 0, 0, 8, 0)
+	EmitElfRelShdr(var obj, shSymtabName, 2, 0, symtabOff, symtab.Len(), 5, firstGlobal, 8, 24)
+	EmitElfRelShdr(var obj, shStrtabName, 3, 0, strtabOff, strtab.Len(), 0, 0, 1, 0)
+	EmitElfRelShdr(var obj, shShstrName, 3, 0, shstrOff, shstr.Len(), 0, 0, 1, 0)
+	EmitElfRelShdr(var obj, shRelaTextName, 4, 0, relaTextOff, relaText.Len(), 4, 1, 8, 24)
+	EmitElfRelShdr(var obj, shRelaRdataName, 4, 0, relaRdataOff, relaRdata.Len(), 4, 2, 8, 24)
+	EmitElfRelShdr(var obj, shRelaDataName, 4, 0, relaDataOff, relaData.Len(), 4, 3, 8, 24)
+
+	BuildArArchive("lin_mod.o", obj.bytes, expSyms, false)
+}
+
+/// Builds an AArch64 ELF64 ET_REL object and packages it into a GNU `.a` archive.
+pub fun LinkELF64Arm64StaticLib(var lk: Arm64Linker) -> List[U8] {
+	lk.data.AlignTo(8, 0)
+	let extGotOffs: List[I64] = []
+	for sym in lk.usedExterns {
+		let gOff = lk.data.Len()
+		lk.dataAddrs.Set("__imp_" + sym, gOff)
+		extGotOffs.Push(gOff)
+		lk.data.Emit64LE(0)
+	}
+
+	let expSyms: List[String] = []
+	for ex in lk.exportSyms {
+		if lk.fnAddrs.Has(ex) { expSyms.Push(ex) }
+	}
+
+	let firstGlobal = 4
+	var relaText = NatBuf.New()
+	var relaRdata = NatBuf.New()
+	var relaData = NatBuf.New()
+
+	var ei = 0
+	for ei < lk.usedExterns.Len() {
+		let sIdx = firstGlobal + expSyms.Len() + ei
+		relaData.Emit64LE(extGotOffs[ei])
+		relaData.Emit64LE((sIdx << 32) | 257) // R_AARCH64_ABS64
+		relaData.Emit64LE(0)
+		ei += 1
+	}
+
+	for rel in lk.asm.relocs {
+		var tgtSec = -1
+		var tgtOff = 0
+		if lk.fnAddrs.Has(rel.sym) {
+			tgtSec = 1
+			tgtOff = lk.fnAddrs.GetOr(rel.sym, 0) + rel.addend
+		} else if lk.rdataAddrs.Has(rel.sym) {
+			tgtSec = 2
+			tgtOff = lk.rdataAddrs.GetOr(rel.sym, 0) + rel.addend
+		} else if lk.dataAddrs.Has(rel.sym) {
+			tgtSec = 3
+			tgtOff = lk.dataAddrs.GetOr(rel.sym, 0) + rel.addend
+		}
+		if tgtSec < 0 {
+			lk.errors.Push("static_arm64_elf: unresolved symbol " + rel.sym)
+			continue
+		}
+		if rel.kind == ARM64_REL_BL26 {
+			if rel.sec == 0 && tgtSec == 1 {
+				let delta = (tgtOff - rel.off) >> 2
+				lk.asm.code.Patch32LE(rel.off, 0x94000000 | (delta & 0x03FFFFFF))
+			} else {
+				relaText.Emit64LE(rel.off)
+				relaText.Emit64LE((tgtSec << 32) | 283) // R_AARCH64_CALL26
+				relaText.Emit64LE(tgtOff)
+			}
+		} else if rel.kind == ARM64_REL_ADRP_ADD {
+			// R_AARCH64_ADR_PREL_PG_HI21 (275) + R_AARCH64_ADD_ABS_LO12_NC (277)
+			relaText.Emit64LE(rel.off)
+			relaText.Emit64LE((tgtSec << 32) | 275)
+			relaText.Emit64LE(tgtOff)
+			relaText.Emit64LE(rel.off + 4)
+			relaText.Emit64LE((tgtSec << 32) | 277)
+			relaText.Emit64LE(tgtOff)
+		} else if rel.kind == ARM64_REL_ABS64 {
+			if rel.sec == 0 {
+				relaText.Emit64LE(rel.off)
+				relaText.Emit64LE((tgtSec << 32) | 257)
+				relaText.Emit64LE(tgtOff)
+			} else if rel.sec == 1 {
+				relaRdata.Emit64LE(rel.off)
+				relaRdata.Emit64LE((tgtSec << 32) | 257)
+				relaRdata.Emit64LE(tgtOff)
+			} else {
+				relaData.Emit64LE(rel.off)
+				relaData.Emit64LE((tgtSec << 32) | 257)
+				relaData.Emit64LE(tgtOff)
+			}
+		}
+	}
+
+	var strtab = NatBuf.New()
+	strtab.Emit8(0)
+	let expStrOffs: List[I64] = []
+	for ex in expSyms {
+		expStrOffs.Push(strtab.Len())
+		strtab.EmitCStr(ex)
+	}
+	let extStrOffs: List[I64] = []
+	for sym in lk.usedExterns {
+		extStrOffs.Push(strtab.Len())
+		strtab.EmitCStr(sym)
+	}
+
+	var symtab = NatBuf.New()
+	symtab.EmitZeros(24)
+	var secI = 1
+	for secI <= 3 {
+		symtab.Emit32LE(0); symtab.Emit8(0x03); symtab.Emit8(0); symtab.Emit16LE(secI); symtab.Emit64LE(0); symtab.Emit64LE(0)
+		secI += 1
+	}
+	var i = 0
+	for i < expSyms.Len() {
+		symtab.Emit32LE(expStrOffs[i]); symtab.Emit8(0x12); symtab.Emit8(0); symtab.Emit16LE(1)
+		symtab.Emit64LE(lk.fnAddrs.GetOr(expSyms[i], 0)); symtab.Emit64LE(0)
+		i += 1
+	}
+	i = 0
+	for i < lk.usedExterns.Len() {
+		symtab.Emit32LE(extStrOffs[i]); symtab.Emit8(0x10); symtab.Emit8(0); symtab.Emit16LE(0)
+		symtab.Emit64LE(0); symtab.Emit64LE(0)
+		i += 1
+	}
+
+	var shstr = NatBuf.New()
+	shstr.Emit8(0)
+	let shTextName = shstr.Len(); shstr.EmitCStr(".text")
+	let shRdataName = shstr.Len(); shstr.EmitCStr(".rodata")
+	let shDataName = shstr.Len(); shstr.EmitCStr(".data")
+	let shSymtabName = shstr.Len(); shstr.EmitCStr(".symtab")
+	let shStrtabName = shstr.Len(); shstr.EmitCStr(".strtab")
+	let shShstrName = shstr.Len(); shstr.EmitCStr(".shstrtab")
+	let shRelaTextName = shstr.Len(); shstr.EmitCStr(".rela.text")
+	let shRelaRdataName = shstr.Len(); shstr.EmitCStr(".rela.rodata")
+	let shRelaDataName = shstr.Len(); shstr.EmitCStr(".rela.data")
+
+	var obj = NatBuf.New()
+	obj.Emit8(0x7F); obj.Emit8(b'E'); obj.Emit8(b'L'); obj.Emit8(b'F')
+	obj.Emit8(2); obj.Emit8(1); obj.Emit8(1); obj.Emit8(if lk.target.IsFreeBSD() { 9 } else { 0 })
+	obj.EmitZeros(8)
+	obj.Emit16LE(1)   // ET_REL
+	obj.Emit16LE(183) // EM_AARCH64
+	obj.Emit32LE(1)
+	obj.Emit64LE(0); obj.Emit64LE(0)
+	let shoffPatch = obj.Len()
+	obj.Emit64LE(0)
+	obj.Emit32LE(0); obj.Emit16LE(64); obj.Emit16LE(0); obj.Emit16LE(0)
+	obj.Emit16LE(64); obj.Emit16LE(10); obj.Emit16LE(6)
+
+	obj.AlignTo(16, 0)
+	let textOff = obj.Len()
+	for byte in lk.asm.code.bytes { obj.bytes.Push(byte) }
+	obj.AlignTo(8, 0)
+	let rdataOff = obj.Len()
+	for byte in lk.rdata.bytes { obj.bytes.Push(byte) }
+	obj.AlignTo(8, 0)
+	let dataOff = obj.Len()
+	for byte in lk.data.bytes { obj.bytes.Push(byte) }
+	obj.AlignTo(8, 0)
+	let symtabOff = obj.Len()
+	for byte in symtab.bytes { obj.bytes.Push(byte) }
+	let strtabOff = obj.Len()
+	for byte in strtab.bytes { obj.bytes.Push(byte) }
+	let shstrOff = obj.Len()
+	for byte in shstr.bytes { obj.bytes.Push(byte) }
+	obj.AlignTo(8, 0)
+	let relaTextOff = obj.Len()
+	for byte in relaText.bytes { obj.bytes.Push(byte) }
+	let relaRdataOff = obj.Len()
+	for byte in relaRdata.bytes { obj.bytes.Push(byte) }
+	let relaDataOff = obj.Len()
+	for byte in relaData.bytes { obj.bytes.Push(byte) }
+
+	obj.AlignTo(8, 0)
+	let shoff = obj.Len()
+	obj.Patch64LE(shoffPatch, shoff)
+
+	EmitElfRelShdr(var obj, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+	EmitElfRelShdr(var obj, shTextName, 1, 6, textOff, lk.asm.code.Len(), 0, 0, 16, 0)
+	EmitElfRelShdr(var obj, shRdataName, 1, 2, rdataOff, lk.rdata.Len(), 0, 0, 8, 0)
+	EmitElfRelShdr(var obj, shDataName, 1, 3, dataOff, lk.data.Len(), 0, 0, 8, 0)
+	EmitElfRelShdr(var obj, shSymtabName, 2, 0, symtabOff, symtab.Len(), 5, firstGlobal, 8, 24)
+	EmitElfRelShdr(var obj, shStrtabName, 3, 0, strtabOff, strtab.Len(), 0, 0, 1, 0)
+	EmitElfRelShdr(var obj, shShstrName, 3, 0, shstrOff, shstr.Len(), 0, 0, 1, 0)
+	EmitElfRelShdr(var obj, shRelaTextName, 4, 0, relaTextOff, relaText.Len(), 4, 1, 8, 24)
+	EmitElfRelShdr(var obj, shRelaRdataName, 4, 0, relaRdataOff, relaRdata.Len(), 4, 2, 8, 24)
+	EmitElfRelShdr(var obj, shRelaDataName, 4, 0, relaDataOff, relaData.Len(), 4, 3, 8, 24)
+
+	BuildArArchive("lin_mod.o", obj.bytes, expSyms, false)
+}
+
+fun EmitMachOReloc(var b: NatBuf, addr: I64, symNum: I64, pcrel: I64, length: I64, isExt: I64, rType: I64) {
+	b.Emit32LE(addr)
+	let info = (symNum & 0x00FFFFFF) | ((pcrel & 1) << 24) | ((length & 3) << 25) | ((isExt & 1) << 27) | ((rType & 0xF) << 28)
+	b.Emit32LE(info)
+}
+
+/// Builds an AArch64 Mach-O 64 MH_OBJECT (.o) and packages it into a BSD/Apple `.a` archive (with `__.SYMDEF`).
+pub fun LinkMachO64Arm64StaticLib(var lk: Arm64Linker) -> List[U8] {
+	lk.data.AlignTo(8, 0)
+	let extGotOffs: List[I64] = []
+	for sym in lk.usedExterns {
+		let gOff = lk.data.Len()
+		lk.dataAddrs.Set("__imp_" + sym, gOff)
+		extGotOffs.Push(gOff)
+		lk.data.Emit64LE(0)
+	}
+
+	let expSyms: List[String] = []
+	for ex in lk.exportSyms {
+		if lk.fnAddrs.Has(ex) { expSyms.Push(ex) }
+	}
+
+	// Symbol indices in LC_SYMTAB:
+	// [0] l_text  (section 1, addr 0)
+	// [1] l_const (section 2, addr rdataAddr)
+	// [2] l_data  (section 3, addr dataAddr)
+	// [3 .. 3+nExp-1] _<exp> (N_SECT | N_EXT, sect 1)
+	// [3+nExp .. ]    _<ext> (N_UNDF | N_EXT, sect 0)
+	let textSize = lk.asm.code.Len()
+	let rdataAddr = NatAlignUp(textSize, 8)
+	let rdataSize = lk.rdata.Len()
+	let dataAddr = NatAlignUp(rdataAddr + rdataSize, 8)
+	let dataSize = lk.data.Len()
+
+	var textRelocs = NatBuf.New()
+	var rdataRelocs = NatBuf.New()
+	var dataRelocs = NatBuf.New()
+
+	var ei = 0
+	for ei < lk.usedExterns.Len() {
+		let sIdx = 3 + expSyms.Len() + ei
+		EmitMachOReloc(var dataRelocs, extGotOffs[ei], sIdx, 0, 3, 1, 0) // ARM64_RELOC_UNSIGNED
+		ei += 1
+	}
+
+	for rel in lk.asm.relocs {
+		var tgtSymIdx = -1
+		var tgtOff = 0
+		if lk.fnAddrs.Has(rel.sym) {
+			tgtSymIdx = 0
+			tgtOff = lk.fnAddrs.GetOr(rel.sym, 0) + rel.addend
+		} else if lk.rdataAddrs.Has(rel.sym) {
+			tgtSymIdx = 1
+			tgtOff = lk.rdataAddrs.GetOr(rel.sym, 0) + rel.addend
+		} else if lk.dataAddrs.Has(rel.sym) {
+			tgtSymIdx = 2
+			tgtOff = lk.dataAddrs.GetOr(rel.sym, 0) + rel.addend
+		}
+		if tgtSymIdx < 0 {
+			lk.errors.Push("static_macho64: unresolved symbol " + rel.sym)
+			continue
+		}
+		if rel.kind == ARM64_REL_BL26 {
+			if rel.sec == 0 && tgtSymIdx == 0 {
+				let delta = (tgtOff - rel.off) >> 2
+				lk.asm.code.Patch32LE(rel.off, 0x94000000 | (delta & 0x03FFFFFF))
+			} else {
+				EmitMachOReloc(var textRelocs, rel.off, tgtSymIdx, 1, 2, 1, 2) // ARM64_RELOC_BRANCH26
+			}
+		} else if rel.kind == ARM64_REL_ADRP_ADD {
+			if tgtOff != 0 {
+				EmitMachOReloc(var textRelocs, rel.off, tgtOff & 0x00FFFFFF, 0, 2, 0, 10) // ARM64_RELOC_ADDEND
+			}
+			EmitMachOReloc(var textRelocs, rel.off, tgtSymIdx, 1, 2, 1, 3) // ARM64_RELOC_PAGE21
+			if tgtOff != 0 {
+				EmitMachOReloc(var textRelocs, rel.off + 4, tgtOff & 0x00FFFFFF, 0, 2, 0, 10) // ARM64_RELOC_ADDEND
+			}
+			EmitMachOReloc(var textRelocs, rel.off + 4, tgtSymIdx, 0, 2, 1, 4) // ARM64_RELOC_PAGEOFF12
+		} else if rel.kind == ARM64_REL_ABS64 {
+			if rel.sec == 0 {
+				lk.asm.code.Patch64LE(rel.off, tgtOff)
+				EmitMachOReloc(var textRelocs, rel.off, tgtSymIdx, 0, 3, 1, 0)
+			} else if rel.sec == 1 {
+				lk.rdata.Patch64LE(rel.off, tgtOff)
+				EmitMachOReloc(var rdataRelocs, rel.off, tgtSymIdx, 0, 3, 1, 0)
+			} else {
+				lk.data.Patch64LE(rel.off, tgtOff)
+				EmitMachOReloc(var dataRelocs, rel.off, tgtSymIdx, 0, 3, 1, 0)
+			}
+		}
+	}
+
+	// Build string table and nlist_64 table
+	var strtab = NatBuf.New()
+	strtab.Emit8(0)
+	let sLText = strtab.Len(); strtab.EmitCStr("l_text")
+	let sLConst = strtab.Len(); strtab.EmitCStr("l_const")
+	let sLData = strtab.Len(); strtab.EmitCStr("l_data")
+	let machExpNames: List[String] = []
+	let expStrOffs: List[I64] = []
+	for ex in expSyms {
+		let mname = "_" + ex
+		machExpNames.Push(mname)
+		expStrOffs.Push(strtab.Len())
+		strtab.EmitCStr(mname)
+	}
+	let extStrOffs: List[I64] = []
+	for sym in lk.usedExterns {
+		extStrOffs.Push(strtab.Len())
+		strtab.EmitCStr("_" + sym)
+	}
+	strtab.AlignTo(8, 0)
+
+	var syms = NatBuf.New()
+	// [0] l_text, [1] l_const, [2] l_data (N_SECT = 0x0E)
+	syms.Emit32LE(sLText); syms.Emit8(0x0E); syms.Emit8(1); syms.Emit16LE(0); syms.Emit64LE(0)
+	syms.Emit32LE(sLConst); syms.Emit8(0x0E); syms.Emit8(2); syms.Emit16LE(0); syms.Emit64LE(rdataAddr)
+	syms.Emit32LE(sLData); syms.Emit8(0x0E); syms.Emit8(3); syms.Emit16LE(0); syms.Emit64LE(dataAddr)
+	var i = 0
+	for i < expSyms.Len() {
+		syms.Emit32LE(expStrOffs[i]); syms.Emit8(0x0F); syms.Emit8(1); syms.Emit16LE(0)
+		syms.Emit64LE(lk.fnAddrs.GetOr(expSyms[i], 0))
+		i += 1
+	}
+	i = 0
+	for i < lk.usedExterns.Len() {
+		syms.Emit32LE(extStrOffs[i]); syms.Emit8(0x01); syms.Emit8(0); syms.Emit16LE(0)
+		syms.Emit64LE(0)
+		i += 1
+	}
+	let totalSyms = 3 + expSyms.Len() + lk.usedExterns.Len()
+
+	// Layout: 32 (mach_header_64) + segCmd (72 + 3*80 = 312) + buildVer (24) + symtab (24) = 392
+	let sizeofcmds = 312 + 24 + 24
+	let textFileOff = NatAlignUp(32 + sizeofcmds, 16)
+	let rdataFileOff = NatAlignUp(textFileOff + textSize, 8)
+	let dataFileOff = NatAlignUp(rdataFileOff + rdataSize, 8)
+	let segFileSize = (dataFileOff + dataSize) - textFileOff
+	let textRelOff = NatAlignUp(dataFileOff + dataSize, 4)
+	let rdataRelOff = textRelOff + textRelocs.Len()
+	let dataRelOff = rdataRelOff + rdataRelocs.Len()
+	let symOff = NatAlignUp(dataRelOff + dataRelocs.Len(), 8)
+	let strOff = symOff + syms.Len()
+
+	var obj = NatBuf.New()
+	obj.Emit32LE(0xFEEDFACF) // MH_MAGIC_64
+	obj.Emit32LE(0x0100000C) // CPU_TYPE_ARM64
+	obj.Emit32LE(0)          // CPU_SUBTYPE_ARM64_ALL
+	obj.Emit32LE(1)          // MH_OBJECT
+	obj.Emit32LE(3)          // ncmds
+	obj.Emit32LE(sizeofcmds)
+	obj.Emit32LE(0x00002000) // MH_SUBSECTIONS_VIA_SYMBOLS
+	obj.Emit32LE(0)
+
+	// 1. LC_SEGMENT_64 (3 sections)
+	obj.Emit32LE(0x19) // LC_SEGMENT_64
+	obj.Emit32LE(312)
+	obj.EmitZeros(16) // segname = ""
+	obj.Emit64LE(0)   // vmaddr
+	obj.Emit64LE(dataAddr + dataSize) // vmsize
+	obj.Emit64LE(textFileOff)
+	obj.Emit64LE(segFileSize)
+	obj.Emit32LE(7) // maxprot RWX
+	obj.Emit32LE(7) // initprot RWX
+	obj.Emit32LE(3) // nsects
+	obj.Emit32LE(0)
+
+	// Section 1: __text, __TEXT
+	EmitFixedStr16(var obj, "__text")
+	EmitFixedStr16(var obj, "__TEXT")
+	obj.Emit64LE(0); obj.Emit64LE(textSize); obj.Emit32LE(textFileOff); obj.Emit32LE(4)
+	obj.Emit32LE(if textRelocs.Len() > 0 { textRelOff } else { 0 })
+	obj.Emit32LE(textRelocs.Len() / 8)
+	obj.Emit32LE(0x80000400) // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+	obj.Emit32LE(0); obj.Emit32LE(0); obj.Emit32LE(0)
+
+	// Section 2: __const, __TEXT
+	EmitFixedStr16(var obj, "__const")
+	EmitFixedStr16(var obj, "__TEXT")
+	obj.Emit64LE(rdataAddr); obj.Emit64LE(rdataSize); obj.Emit32LE(rdataFileOff); obj.Emit32LE(3)
+	obj.Emit32LE(if rdataRelocs.Len() > 0 { rdataRelOff } else { 0 })
+	obj.Emit32LE(rdataRelocs.Len() / 8)
+	obj.Emit32LE(0); obj.Emit32LE(0); obj.Emit32LE(0); obj.Emit32LE(0)
+
+	// Section 3: __data, __DATA
+	EmitFixedStr16(var obj, "__data")
+	EmitFixedStr16(var obj, "__DATA")
+	obj.Emit64LE(dataAddr); obj.Emit64LE(dataSize); obj.Emit32LE(dataFileOff); obj.Emit32LE(3)
+	obj.Emit32LE(if dataRelocs.Len() > 0 { dataRelOff } else { 0 })
+	obj.Emit32LE(dataRelocs.Len() / 8)
+	obj.Emit32LE(0); obj.Emit32LE(0); obj.Emit32LE(0); obj.Emit32LE(0)
+
+	// 2. LC_BUILD_VERSION
+	let machoPlatform = if lk.target.IsIosSim() { 7 } else if lk.target.IsIos() { 2 } else { 1 }
+	let machoMinOs = if lk.target.IsIos() { 0x000E0000 } else { 0x000B0000 }
+	obj.Emit32LE(0x32); obj.Emit32LE(24); obj.Emit32LE(machoPlatform); obj.Emit32LE(machoMinOs); obj.Emit32LE(machoMinOs); obj.Emit32LE(0)
+
+	// 3. LC_SYMTAB
+	obj.Emit32LE(0x02); obj.Emit32LE(24); obj.Emit32LE(symOff); obj.Emit32LE(totalSyms); obj.Emit32LE(strOff); obj.Emit32LE(strtab.Len())
+
+	obj.AlignTo(16, 0)
+	for byte in lk.asm.code.bytes { obj.bytes.Push(byte) }
+	obj.AlignTo(8, 0)
+	for byte in lk.rdata.bytes { obj.bytes.Push(byte) }
+	obj.AlignTo(8, 0)
+	for byte in lk.data.bytes { obj.bytes.Push(byte) }
+	obj.AlignTo(4, 0)
+	for byte in textRelocs.bytes { obj.bytes.Push(byte) }
+	for byte in rdataRelocs.bytes { obj.bytes.Push(byte) }
+	for byte in dataRelocs.bytes { obj.bytes.Push(byte) }
+	obj.AlignTo(8, 0)
+	for byte in syms.bytes { obj.bytes.Push(byte) }
+	for byte in strtab.bytes { obj.bytes.Push(byte) }
+
+	BuildArArchive("lin_mod.o", obj.bytes, machExpNames, true)
+}
+
+fun EmitCoffSymName(var syms: NatBuf, var strtab: NatBuf, name: String) {
+	if name.Len() <= 8 {
+		var i = 0
+		for i < 8 {
+			if i < name.Len() { syms.Emit8(name.ByteAt(i) as I64) } else { syms.Emit8(0) }
+			i += 1
+		}
+	} else {
+		let off = 4 + strtab.Len()
+		strtab.EmitCStr(name)
+		syms.Emit32LE(0)
+		syms.Emit32LE(off)
+	}
+}
+
+/// Builds a Windows x86_64 COFF (.obj) and packages it into a standard `.lib` archive.
+pub fun LinkCOFFStaticLib(var lk: NatLinker) -> List[U8] {
+	lk.data.AlignTo(8, 0)
+	let extGotOffs: List[I64] = []
+	for sym in lk.usedExterns {
+		let gOff = lk.data.Len()
+		lk.dataAddrs.Set("__imp_" + sym, gOff)
+		extGotOffs.Push(gOff)
+		lk.data.Emit64LE(0)
+	}
+
+	let expSyms: List[String] = []
+	for ex in lk.exportSyms {
+		if lk.fnAddrs.Has(ex) { expSyms.Push(ex) }
+	}
+
+	// COFF symbol indices:
+	// [0] .text  (section 1)
+	// [1] .rdata (section 2)
+	// [2] .data  (section 3)
+	// [3 .. 3+nExp-1] exported functions (section 1, external)
+	// [3+nExp .. ]    undefined externs (section 0, external)
+	var textRelocs = NatBuf.New()
+	var rdataRelocs = NatBuf.New()
+	var dataRelocs = NatBuf.New()
+
+	var ei = 0
+	for ei < lk.usedExterns.Len() {
+		let sIdx = 3 + expSyms.Len() + ei
+		dataRelocs.Emit32LE(extGotOffs[ei])
+		dataRelocs.Emit32LE(sIdx)
+		dataRelocs.Emit16LE(1) // IMAGE_REL_AMD64_ADDR64
+		ei += 1
+	}
+
+	for rel in lk.asm.relocs {
+		var tgtSymIdx = -1
+		var tgtOff = 0
+		if lk.fnAddrs.Has(rel.sym) {
+			tgtSymIdx = 0
+			tgtOff = lk.fnAddrs.GetOr(rel.sym, 0) + rel.addend
+		} else if lk.rdataAddrs.Has(rel.sym) {
+			tgtSymIdx = 1
+			tgtOff = lk.rdataAddrs.GetOr(rel.sym, 0) + rel.addend
+		} else if lk.dataAddrs.Has(rel.sym) {
+			tgtSymIdx = 2
+			tgtOff = lk.dataAddrs.GetOr(rel.sym, 0) + rel.addend
+		}
+		if tgtSymIdx < 0 {
+			lk.errors.Push("static_coff: unresolved symbol " + rel.sym)
+			continue
+		}
+		if !rel.isAbs64 && rel.sec == 0 && tgtSymIdx == 0 {
+			let disp = tgtOff - (rel.off + 4)
+			lk.asm.code.Patch32LE(rel.off, disp)
+			continue
+		}
+		if rel.isAbs64 {
+			if rel.sec == 0 {
+				lk.asm.code.Patch64LE(rel.off, tgtOff)
+				textRelocs.Emit32LE(rel.off); textRelocs.Emit32LE(tgtSymIdx); textRelocs.Emit16LE(1)
+			} else if rel.sec == 1 {
+				lk.rdata.Patch64LE(rel.off, tgtOff)
+				rdataRelocs.Emit32LE(rel.off); rdataRelocs.Emit32LE(tgtSymIdx); rdataRelocs.Emit16LE(1)
+			} else {
+				lk.data.Patch64LE(rel.off, tgtOff)
+				dataRelocs.Emit32LE(rel.off); dataRelocs.Emit32LE(tgtSymIdx); dataRelocs.Emit16LE(1)
+			}
+		} else {
+			if rel.sec == 0 {
+				lk.asm.code.Patch32LE(rel.off, tgtOff)
+				textRelocs.Emit32LE(rel.off); textRelocs.Emit32LE(tgtSymIdx); textRelocs.Emit16LE(4) // IMAGE_REL_AMD64_REL32
+			} else if rel.sec == 1 {
+				lk.rdata.Patch32LE(rel.off, tgtOff)
+				rdataRelocs.Emit32LE(rel.off); rdataRelocs.Emit32LE(tgtSymIdx); rdataRelocs.Emit16LE(4)
+			} else {
+				lk.data.Patch32LE(rel.off, tgtOff)
+				dataRelocs.Emit32LE(rel.off); dataRelocs.Emit32LE(tgtSymIdx); dataRelocs.Emit16LE(4)
+			}
+		}
+	}
+
+	var syms = NatBuf.New()
+	var strtab = NatBuf.New()
+	// [0] .text, [1] .rdata, [2] .data
+	EmitCoffSymName(var syms, var strtab, ".text"); syms.Emit32LE(0); syms.Emit16LE(1); syms.Emit16LE(0); syms.Emit8(3); syms.Emit8(0)
+	EmitCoffSymName(var syms, var strtab, ".rdata"); syms.Emit32LE(0); syms.Emit16LE(2); syms.Emit16LE(0); syms.Emit8(3); syms.Emit8(0)
+	EmitCoffSymName(var syms, var strtab, ".data"); syms.Emit32LE(0); syms.Emit16LE(3); syms.Emit16LE(0); syms.Emit8(3); syms.Emit8(0)
+	for ex in expSyms {
+		EmitCoffSymName(var syms, var strtab, ex)
+		syms.Emit32LE(lk.fnAddrs.GetOr(ex, 0))
+		syms.Emit16LE(1)    // .text
+		syms.Emit16LE(0x20) // function
+		syms.Emit8(2)       // IMAGE_SYM_CLASS_EXTERNAL
+		syms.Emit8(0)
+	}
+	for sym in lk.usedExterns {
+		EmitCoffSymName(var syms, var strtab, sym)
+		syms.Emit32LE(0)
+		syms.Emit16LE(0) // UNDEF
+		syms.Emit16LE(0)
+		syms.Emit8(2)    // IMAGE_SYM_CLASS_EXTERNAL
+		syms.Emit8(0)
+	}
+	let nSyms = 3 + expSyms.Len() + lk.usedExterns.Len()
+
+	// Layout: 20 (COFF header) + 3 * 40 (section headers) = 140
+	let textOff = 144
+	let textRelOff = textOff + lk.asm.code.Len()
+	let rdataOff = NatAlignUp(textRelOff + textRelocs.Len(), 8)
+	let rdataRelOff = rdataOff + lk.rdata.Len()
+	let dataOff = NatAlignUp(rdataRelOff + rdataRelocs.Len(), 8)
+	let dataRelOff = dataOff + lk.data.Len()
+	let symOff = NatAlignUp(dataRelOff + dataRelocs.Len(), 4)
+
+	var obj = NatBuf.New()
+	obj.Emit16LE(0x8664) // IMAGE_FILE_MACHINE_AMD64
+	obj.Emit16LE(3)      // NumberOfSections
+	obj.Emit32LE(0)      // TimeDateStamp
+	obj.Emit32LE(symOff) // PointerToSymbolTable
+	obj.Emit32LE(nSyms)  // NumberOfSymbols
+	obj.Emit16LE(0)      // SizeOfOptionalHeader
+	obj.Emit16LE(0)      // Characteristics
+
+	// .text section header (40 bytes)
+	EmitFixedStr8(var obj, ".text")
+	obj.Emit32LE(0); obj.Emit32LE(0); obj.Emit32LE(lk.asm.code.Len()); obj.Emit32LE(textOff)
+	obj.Emit32LE(if textRelocs.Len() > 0 { textRelOff } else { 0 }); obj.Emit32LE(0)
+	obj.Emit16LE(textRelocs.Len() / 10); obj.Emit16LE(0)
+	obj.Emit32LE(0x60500020) // CODE | EXECUTE | READ | ALIGN_16BYTES
+
+	// .rdata section header (40 bytes)
+	EmitFixedStr8(var obj, ".rdata")
+	obj.Emit32LE(0); obj.Emit32LE(0); obj.Emit32LE(lk.rdata.Len()); obj.Emit32LE(rdataOff)
+	obj.Emit32LE(if rdataRelocs.Len() > 0 { rdataRelOff } else { 0 }); obj.Emit32LE(0)
+	obj.Emit16LE(rdataRelocs.Len() / 10); obj.Emit16LE(0)
+	obj.Emit32LE(0x40400040) // INITIALIZED_DATA | READ | ALIGN_8BYTES
+
+	// .data section header (40 bytes)
+	EmitFixedStr8(var obj, ".data")
+	obj.Emit32LE(0); obj.Emit32LE(0); obj.Emit32LE(lk.data.Len()); obj.Emit32LE(dataOff)
+	obj.Emit32LE(if dataRelocs.Len() > 0 { dataRelOff } else { 0 }); obj.Emit32LE(0)
+	obj.Emit16LE(dataRelocs.Len() / 10); obj.Emit16LE(0)
+	obj.Emit32LE(0xC0400040) // INITIALIZED_DATA | READ | WRITE | ALIGN_8BYTES
+
+	obj.AlignTo(16, 0) // -> 144
+	for byte in lk.asm.code.bytes { obj.bytes.Push(byte) }
+	for byte in textRelocs.bytes { obj.bytes.Push(byte) }
+	obj.AlignTo(8, 0)
+	for byte in lk.rdata.bytes { obj.bytes.Push(byte) }
+	for byte in rdataRelocs.bytes { obj.bytes.Push(byte) }
+	obj.AlignTo(8, 0)
+	for byte in lk.data.bytes { obj.bytes.Push(byte) }
+	for byte in dataRelocs.bytes { obj.bytes.Push(byte) }
+	obj.AlignTo(4, 0)
+	for byte in syms.bytes { obj.bytes.Push(byte) }
+	obj.Emit32LE(4 + strtab.Len())
+	for byte in strtab.bytes { obj.bytes.Push(byte) }
+
+	BuildArArchive("lin_mod.obj", obj.bytes, expSyms, false)
+}
+
+fun EmitFixedStr8(var b: NatBuf, s: String) {
+	var i = 0
+	for i < 8 {
+		if i < s.Len() { b.Emit8(s.ByteAt(i) as I64) } else { b.Emit8(0) }
+		i += 1
+	}
+}
