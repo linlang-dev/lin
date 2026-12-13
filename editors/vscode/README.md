@@ -54,3 +54,49 @@ just uninstall-vscode
 - `lin.executablePath`：自定义 `lin` 可执行文件路径；留空时自动优先查找工作区 `.lin/bin/lin(.exe)`，其次回退到 `PATH` 中的 `lin`。
 - `lin.format.enable`：是否启用文档格式化（默认 `true`）。
 - `lin.lsp.enable`：是否启用内置 `lin lsp` 语言服务（默认 `true`）。
+
+## 原生 DWARF 调试（GDB / LLDB）
+
+Lin 原生后端直接输出标准 DWARF v4 调试信息（PE64 / ELF64 / Mach-O `__DWARF`），包含源码行号、函数符号与局部变量/参数位置，可直接在 VS Code 中配合 `C/C++`（`cppdbg` / `gdb`）或 `CodeLLDB`（`lldb`）断点调试。
+
+在项目 `.vscode/launch.json` 中添加如下配置即可按 `F5` 启动调试：
+
+```json
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Debug Lin (GDB - Windows / Linux)",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/app${command:lin.exeSuffix}",
+      "cwd": "${workspaceFolder}",
+      "MIMode": "gdb",
+      "preLaunchTask": "lin: build"
+    },
+    {
+      "name": "Debug Lin (CodeLLDB - macOS / Linux)",
+      "type": "lldb",
+      "request": "launch",
+      "program": "${workspaceFolder}/app",
+      "cwd": "${workspaceFolder}",
+      "preLaunchTask": "lin: build"
+    }
+  ]
+}
+```
+
+配合 `.vscode/tasks.json`：
+
+```json
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "lin: build",
+      "type": "shell",
+      "command": "lin build . -o app"
+    }
+  ]
+}
+```
