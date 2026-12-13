@@ -1,10 +1,10 @@
 set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
 
-bootstrap_ver := "0.4.0"
+bootstrap_ver := "0.5.0"
 bootstrap_base_url := "https://github.com/mogud/lin/releases/download/" + bootstrap_ver
-bootstrap_sha_win_x64 := "93e6d305b2f1ea4d5f766ac80f2d096315f618002bf1a22f9b33991b580fee59"
-bootstrap_sha_linux_x64 := "2f49b4073b3576419566d7d800c55078d8ffc92aaa183d20bbbda7c397edb4b8"
-bootstrap_sha_macos_arm64 := "dd1982f681b1077f699f883086285ad9a6b4335af03c78831c480202d57ae19c"
+bootstrap_sha_win_x64 := "bedfa545cc1703b88e572890886cf8d47da88eb59795cb060dcc57b0f39d78dc"
+bootstrap_sha_linux_x64 := "6609d745325d88d0f282ce62aac74eb17b74a196e912c242306a2611a96a7bda"
+bootstrap_sha_macos_arm64 := "a316ef8f16f78a3882ef04ccc196c593853b77fdc6ee677e765658596a91915d"
 
 default:
     @just --list
@@ -138,9 +138,6 @@ bootstrap: build
 bootstrap: build
     set -e; ./.lin/bin/lin build compiler --no-cache -o .lin/bin/lin-native-stage1; ./.lin/bin/lin-native-stage1 build compiler --no-cache -o .lin/bin/lin-native-stage2; if command -v sha256sum >/dev/null 2>&1; then h1=$(sha256sum .lin/bin/lin-native-stage1 | awk '{print $1}'); h2=$(sha256sum .lin/bin/lin-native-stage2 | awk '{print $1}'); else h1=$(shasum -a 256 .lin/bin/lin-native-stage1 | awk '{print $1}'); h2=$(shasum -a 256 .lin/bin/lin-native-stage2 | awk '{print $1}'); fi; echo "stage1 SHA256: $h1"; echo "stage2 SHA256: $h2"; if [ -z "$h1" ] || [ "$h1" != "$h2" ]; then echo "native bootstrap fixed-point mismatch (stage1=$h1 != stage2=$h2)!" >&2; exit 1; fi; ./.lin/bin/lin-native-stage2 test; echo 'Native bootstrap fixed-point OK (lin-native-stage1 == lin-native-stage2)'
 
-# 兼容别名
-bootstrap-native: bootstrap
-
 # 将 editors/vscode 以软链/Junction 方式安装到本地 VS Code 扩展目录（可传自定义扩展目录）
 [windows]
 install-vscode ext_dir="": build
@@ -171,11 +168,11 @@ package-vscode version="" out_dir=".lin/bin":
 # 将自举 Lin 编译器直接编译为无服务器浏览器 Playground 使用的 site/lin-compiler.wasm 与 site/vfs.json
 [windows]
 build-playground-wasm: build
-    & .\.lin\bin\lin.exe build --target wasm32-freestanding compiler -o site/lin-compiler.wasm; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; node -e "const fs=require('fs');const paths=['runtime/types.lin','runtime/containers.lin','runtime/strings.lin','runtime/wasm/wasm_shim.lin','std/strings/strings.lin','std/json/json.lin','std/path/path.lin'];const vfs={};for(const p of paths){vfs[p]=fs.readFileSync(p,'utf8').replace(/\r/g,'');}fs.writeFileSync('site/vfs.json',JSON.stringify(vfs),'utf8');console.log('built site/vfs.json ('+paths.length+' files)');"
+    & .\.lin\bin\lin.exe build --target wasm32-none compiler -o site/lin-compiler.wasm; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; node -e "const fs=require('fs');const paths=['runtime/types.lin','runtime/containers.lin','runtime/strings.lin','runtime/wasm/wasm_shim.lin','std/strings/strings.lin','std/json/json.lin','std/path/path.lin'];const vfs={};for(const p of paths){vfs[p]=fs.readFileSync(p,'utf8').replace(/\r/g,'');}fs.writeFileSync('site/vfs.json',JSON.stringify(vfs),'utf8');console.log('built site/vfs.json ('+paths.length+' files)');"
 
 [unix]
 build-playground-wasm: build
-    ./.lin/bin/lin build --target wasm32-freestanding compiler -o site/lin-compiler.wasm
+    ./.lin/bin/lin build --target wasm32-none compiler -o site/lin-compiler.wasm
     node -e "const fs=require('fs');const paths=['runtime/types.lin','runtime/containers.lin','runtime/strings.lin','runtime/wasm/wasm_shim.lin','std/strings/strings.lin','std/json/json.lin','std/path/path.lin'];const vfs={};for(const p of paths){vfs[p]=fs.readFileSync(p,'utf8').replace(/\r/g,'');}fs.writeFileSync('site/vfs.json',JSON.stringify(vfs),'utf8');console.log('built site/vfs.json ('+paths.length+' files)');"
 
 # 启动本地静态 HTTP 服务预览 site/（含 WASM Playground，默认 http://localhost:8080）
