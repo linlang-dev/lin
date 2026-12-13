@@ -80,6 +80,8 @@ struct RtNatCoro {
 	pub stackBase: U64
 	pub stackSize: U64
 	pub task: RawPtr[RtTask]
+	pub detachedFn: CFunc[(RawPtr[CVoid], RawPtr[CVoid]) -> Unit]
+	pub detachedEnv: RawPtr[CVoid]
 	pub deferBuf: RawPtr[U8]
 	pub deferCap: CSize
 	pub deferUsed: CSize
@@ -110,6 +112,9 @@ struct RtNatWorker {
 	pub schedStackBase: U64
 	pub schedCtx: Array[U64, 32]
 	pub curCoro: RawPtr[RtNatCoro]
+	pub runnext: RawPtr[RtNatCoro]
+	pub freeCoroHead: RawPtr[RtNatCoro]
+	pub freeCoroCount: I64
 	pub pendingParkCoro: RawPtr[RtNatCoro]
 	pub pendingParkState: I64
 	pub pendingUnlockPtr: RawPtr[I64]
@@ -178,6 +183,8 @@ unsafe var gMainCoro: RtNatCoro = RtNatCoro{
 	stackBase: 0 as U64
 	stackSize: 0 as U64
 	task: RawPtr.Null()
+	detachedFn: CFunc.Null()
+	detachedEnv: RawPtr.Null()
 	deferBuf: RawPtr.Null()
 	deferCap: 0 as CSize
 	deferUsed: 0 as CSize
@@ -198,6 +205,9 @@ unsafe var gWorker0: RtNatWorker = RtNatWorker{
 	schedStackBase: 0 as U64
 	schedCtx: Array.Zero()
 	curCoro: RawPtr.Null()
+	runnext: RawPtr.Null()
+	freeCoroHead: RawPtr.Null()
+	freeCoroCount: 0
 	pendingParkCoro: RawPtr.Null()
 	pendingParkState: 0
 	pendingUnlockPtr: RawPtr.Null()
@@ -218,7 +228,9 @@ unsafe var gFreeCoroHead: RawPtr[RtNatCoro] = RawPtr.Null()
 unsafe var gGlobalRunQLock: I64 = 0
 unsafe var gGlobalRunQHead: RawPtr[RtNatCoro] = RawPtr.Null()
 unsafe var gGlobalRunQTail: RawPtr[RtNatCoro] = RawPtr.Null()
+unsafe var gGlobalRunQCount: I64 = 0
 unsafe var gMainReadyCoro: RawPtr[RtNatCoro] = RawPtr.Null()
+unsafe var gMainReadyFlag: I64 = 0
 
 unsafe var gRunQs: Array[RtNatRunQ, 8] = Array.Zero()
 unsafe var gRunQOwnerLock: I64 = 0
@@ -430,11 +442,30 @@ fun NatOsSpawnSchedWorker(wm: RawPtr[RtNatWorker]) -> RawPtr[CVoid] {
 @NoGC
 fun AllocOrPopCoro() -> RawPtr[RtNatCoro] {
 	unsafe {
+		let m = gTlsCurWorker
+		if !m.IsNull() && !m->freeCoroHead.IsNull() {
+			let g = m->freeCoroHead
+			m->freeCoroHead = g->nextFree
+			g->nextFree = RawPtr.Null()
+			m->freeCoroCount -= 1
+			return g
+		}
 		SchedSpinLock(&gAllCorosLock)
 		var g = gFreeCoroHead
 		if !g.IsNull() {
 			gFreeCoroHead = g->nextFree
 			g->nextFree = RawPtr.Null()
+			if !m.IsNull() {
+				var pulled: I64 = 0
+				for pulled < 15 && !gFreeCoroHead.IsNull() {
+					let extra = gFreeCoroHead
+					gFreeCoroHead = extra->nextFree
+					extra->nextFree = m->freeCoroHead
+					m->freeCoroHead = extra
+					m->freeCoroCount += 1
+					pulled += 1
+				}
+			}
 			SchedSpinUnlock(&gAllCorosLock)
 			return g
 		}
@@ -465,11 +496,14 @@ fun CoroInitSpOffset() -> U64 {
 @NoGC
 fun InitCoroStackCtx(g: RawPtr[RtNatCoro]) {
 	unsafe {
-		var i: I64 = 0
-		for i < 32 {
-			g->ctx[i] = 0 as U64
-			i += 1
-		}
+		g->ctx[0] = 0 as U64
+		g->ctx[1] = 0 as U64
+		g->ctx[2] = 0 as U64
+		g->ctx[3] = 0 as U64
+		g->ctx[4] = 0 as U64
+		g->ctx[5] = 0 as U64
+		g->ctx[6] = 0 as U64
+		g->ctx[7] = 0 as U64
 		let top = g->stackBase + g->stackSize
 		let entryRsp = top - CoroInitSpOffset()
 		*(RawPtr[U64].FromAddr(entryRsp)) = 0 as U64
@@ -477,6 +511,24 @@ fun InitCoroStackCtx(g: RawPtr[RtNatCoro]) {
 		g->ctx[9] = LinNatCoroTrampAddr()
 		g->ctx[30] = top
 		g->ctx[31] = top - CORO_STACK_INIT_RW
+	}
+}
+
+@NoGC
+fun PushLocalRunQBatch(runqIdx: I64, bHead: RawPtr[RtNatCoro], bTail: RawPtr[RtNatCoro], bCount: I64) {
+	unsafe {
+		let p = (&gRunQs[runqIdx]).Cast[RtNatRunQ]()
+		SchedSpinLock(&p->lock)
+		bTail->nextRun = RawPtr.Null()
+		if p->tail.IsNull() {
+			p->head = bHead
+			p->tail = bTail
+		} else {
+			p->tail->nextRun = bHead
+			p->tail = bTail
+		}
+		LinNatAtomicStoreI64(&p->count, p->count + bCount)
+		SchedSpinUnlock(&p->lock)
 	}
 }
 
@@ -493,7 +545,7 @@ fun PushLocalRunQ(runqIdx: I64, g: RawPtr[RtNatCoro]) {
 			p->tail->nextRun = g
 			p->tail = g
 		}
-		p->count += 1
+		LinNatAtomicStoreI64(&p->count, p->count + 1)
 		SchedSpinUnlock(&p->lock)
 	}
 }
@@ -502,13 +554,16 @@ fun PushLocalRunQ(runqIdx: I64, g: RawPtr[RtNatCoro]) {
 fun PopLocalRunQ(runqIdx: I64) -> RawPtr[RtNatCoro] {
 	unsafe {
 		let p = (&gRunQs[runqIdx]).Cast[RtNatRunQ]()
+		if LinNatAtomicLoadI64(&p->count) == 0 {
+			return RawPtr.Null()
+		}
 		SchedSpinLock(&p->lock)
 		let g = p->head
 		if !g.IsNull() {
 			p->head = g->nextRun
 			if p->head.IsNull() { p->tail = RawPtr.Null() }
 			g->nextRun = RawPtr.Null()
-			p->count -= 1
+			LinNatAtomicStoreI64(&p->count, p->count - 1)
 		}
 		SchedSpinUnlock(&p->lock)
 		g
@@ -523,15 +578,46 @@ fun StealFromOtherRunQ(myIdx: I64) -> RawPtr[RtNatCoro] {
 		for step < np {
 			let tidx = (myIdx + step) % np
 			let p = (&gRunQs[tidx]).Cast[RtNatRunQ]()
+			if LinNatAtomicLoadI64(&p->count) == 0 {
+				step += 1
+				continue
+			}
 			SchedSpinLock(&p->lock)
-			let g = p->head
-			if !g.IsNull() {
-				p->head = g->nextRun
+			let first = p->head
+			if !first.IsNull() {
+				var toSteal = (p->count + 1) / 2
+				if toSteal < 1 { toSteal = 1 }
+				if toSteal > 64 { toSteal = 64 }
+				p->head = first->nextRun
+				first->nextRun = RawPtr.Null()
+				var stolen: I64 = 1
+				var bHead: RawPtr[RtNatCoro] = RawPtr.Null()
+				var bTail: RawPtr[RtNatCoro] = RawPtr.Null()
+				for stolen < toSteal && !p->head.IsNull() {
+					let c = p->head
+					p->head = c->nextRun
+					c->nextRun = RawPtr.Null()
+					if bTail.IsNull() {
+						bHead = c
+						bTail = c
+					} else {
+						bTail->nextRun = c
+						bTail = c
+					}
+					stolen += 1
+				}
 				if p->head.IsNull() { p->tail = RawPtr.Null() }
-				g->nextRun = RawPtr.Null()
-				p->count -= 1
+				LinNatAtomicStoreI64(&p->count, p->count - stolen)
 				SchedSpinUnlock(&p->lock)
-				return g
+				if !bHead.IsNull() {
+					let m = gTlsCurWorker
+					if !m.IsNull() && m->runqIdx >= 0 {
+						PushLocalRunQBatch(m->runqIdx, bHead, bTail, stolen - 1)
+					} else {
+						PushLocalRunQBatch(myIdx, bHead, bTail, stolen - 1)
+					}
+				}
+				return first
 			}
 			SchedSpinUnlock(&p->lock)
 			step += 1
@@ -546,9 +632,11 @@ fun PushGlobalRunQ(g: RawPtr[RtNatCoro]) {
 		SchedSpinLock(&gGlobalRunQLock)
 		if g->isMainCoro != 0 {
 			gMainReadyCoro = g
+			LinNatAtomicStoreI64(&gMainReadyFlag, 1)
 			SchedSpinUnlock(&gGlobalRunQLock)
-			if !gWorker0.parkEvent.IsNull() {
-				NatOsEventSet(gWorker0.parkEvent)
+			let w0 = &gWorker0
+			if !w0->parkEvent.IsNull() && LinNatAtomicLoadI64(&w0->isParked) != 0 {
+				NatOsEventSet(w0->parkEvent)
 			}
 			return
 		}
@@ -560,6 +648,7 @@ fun PushGlobalRunQ(g: RawPtr[RtNatCoro]) {
 			gGlobalRunQTail->nextRun = g
 			gGlobalRunQTail = g
 		}
+		LinNatAtomicStoreI64(&gGlobalRunQCount, gGlobalRunQCount + 1)
 		SchedSpinUnlock(&gGlobalRunQLock)
 	}
 }
@@ -567,10 +656,20 @@ fun PushGlobalRunQ(g: RawPtr[RtNatCoro]) {
 @NoGC
 fun PopGlobalRunQ(forWorker0: Bool) -> RawPtr[RtNatCoro] {
 	unsafe {
+		if forWorker0 {
+			if LinNatAtomicLoadI64(&gMainReadyFlag) == 0 && LinNatAtomicLoadI64(&gGlobalRunQCount) == 0 {
+				return RawPtr.Null()
+			}
+		} else {
+			if LinNatAtomicLoadI64(&gGlobalRunQCount) == 0 {
+				return RawPtr.Null()
+			}
+		}
 		SchedSpinLock(&gGlobalRunQLock)
 		if forWorker0 && !gMainReadyCoro.IsNull() {
 			let mg = gMainReadyCoro
 			gMainReadyCoro = RawPtr.Null()
+			LinNatAtomicStoreI64(&gMainReadyFlag, 0)
 			SchedSpinUnlock(&gGlobalRunQLock)
 			return mg
 		}
@@ -579,6 +678,7 @@ fun PopGlobalRunQ(forWorker0: Bool) -> RawPtr[RtNatCoro] {
 			gGlobalRunQHead = g->nextRun
 			if gGlobalRunQHead.IsNull() { gGlobalRunQTail = RawPtr.Null() }
 			g->nextRun = RawPtr.Null()
+			LinNatAtomicStoreI64(&gGlobalRunQCount, gGlobalRunQCount - 1)
 		}
 		SchedSpinUnlock(&gGlobalRunQLock)
 		g
@@ -595,7 +695,7 @@ fun WakeIdleWorker() {
 		var i: I64 = 0
 		for i < nw {
 			let m = gWorkers[i]
-			if !m.IsNull() && LinNatAtomicLoadI64(&m->isParked) != 0 && !m->parkEvent.IsNull() {
+			if !m.IsNull() && !m->parkEvent.IsNull() && LinNatAtomicLoadI64(&m->isParked) != 0 {
 				NatOsEventSet(m->parkEvent)
 				return
 			}
@@ -700,6 +800,18 @@ pub fun LinSchedEnterBlocking() {
 	unsafe {
 		let m = gTlsCurWorker
 		if !m.IsNull() && LinNatAtomicLoadI64(&gSchedInited) != 0 {
+			if !m->runnext.IsNull() {
+				let rn = m->runnext
+				m->runnext = RawPtr.Null()
+				if rn->isMainCoro != 0 {
+					PushGlobalRunQ(rn)
+				} else if m->runqIdx >= 0 {
+					PushLocalRunQ(m->runqIdx, rn)
+				} else {
+					PushGlobalRunQ(rn)
+				}
+				WakeIdleWorker()
+			}
 			let oldRq = ReleaseRunQ(m)
 			if oldRq >= 0 {
 				EnsureWorkerForUnownedRunQ()
@@ -723,24 +835,47 @@ pub fun LinSchedExitBlocking() {
 }
 
 @NoGC
-fun EnqueueCoro(g: RawPtr[RtNatCoro]) {
+fun EnqueueCoroEx(g: RawPtr[RtNatCoro], preferRunnext: Bool) {
 	unsafe {
 		LinNatAtomicStoreI64(&g->status, CORO_RUNNABLE)
+		let m = gTlsCurWorker
 		if g->isMainCoro != 0 {
+			if preferRunnext && !m.IsNull() && m->id == 0 && m->runnext.IsNull() {
+				m->runnext = g
+				return
+			}
 			PushGlobalRunQ(g)
 			if LinNatAtomicLoadI64(&gNetpollPollerParked) != 0 {
 				NatNetpollWake()
 			}
 			return
 		}
-		let m = gTlsCurWorker
 		if !m.IsNull() && m->runqIdx >= 0 {
+			if preferRunnext {
+				let prev = m->runnext
+				m->runnext = g
+				if prev.IsNull() {
+					return
+				}
+				if prev->isMainCoro != 0 {
+					PushGlobalRunQ(prev)
+				} else {
+					PushLocalRunQ(m->runqIdx, prev)
+				}
+				WakeIdleWorker()
+				return
+			}
 			PushLocalRunQ(m->runqIdx, g)
 		} else {
 			PushGlobalRunQ(g)
 		}
 		WakeIdleWorker()
 	}
+}
+
+@NoGC
+fun EnqueueCoro(g: RawPtr[RtNatCoro]) {
+	EnqueueCoroEx(g, false)
 }
 
 @NoGC
@@ -799,11 +934,36 @@ fun SchedFinalizePending(m: RawPtr[RtNatWorker]) {
 			m->pendingExitCoro = RawPtr.Null()
 			DeferFreeCoro(eg)
 			eg->task = RawPtr.Null()
+			eg->detachedFn = CFunc.Null()
+			eg->detachedEnv = RawPtr.Null()
 			LinNatAtomicStoreI64(&eg->status, CORO_DEAD)
-			SchedSpinLock(&gAllCorosLock)
-			eg->nextFree = gFreeCoroHead
-			gFreeCoroHead = eg
-			SchedSpinUnlock(&gAllCorosLock)
+			eg->nextFree = m->freeCoroHead
+			m->freeCoroHead = eg
+			m->freeCoroCount += 1
+			if m->freeCoroCount >= 16 {
+				var batchHead: RawPtr[RtNatCoro] = RawPtr.Null()
+				var batchTail: RawPtr[RtNatCoro] = RawPtr.Null()
+				var nMove: I64 = 0
+				for nMove < 8 && !m->freeCoroHead.IsNull() {
+					let c = m->freeCoroHead
+					m->freeCoroHead = c->nextFree
+					m->freeCoroCount -= 1
+					if batchTail.IsNull() {
+						batchHead = c
+						batchTail = c
+					} else {
+						batchTail->nextFree = c
+						batchTail = c
+					}
+					nMove += 1
+				}
+				if !batchTail.IsNull() {
+					SchedSpinLock(&gAllCorosLock)
+					batchTail->nextFree = gFreeCoroHead
+					gFreeCoroHead = batchHead
+					SchedSpinUnlock(&gAllCorosLock)
+				}
+			}
 		}
 		if !m->pendingParkCoro.IsNull() {
 			let pg = m->pendingParkCoro
@@ -1198,6 +1358,11 @@ pub fun LinWaitSlotWake(p: RawPtr[CVoid]) -> Bool {
 @NoGC
 fun FindRunnableCoro(m: RawPtr[RtNatWorker]) -> RawPtr[RtNatCoro] {
 	unsafe {
+		if !m->runnext.IsNull() {
+			let rn = m->runnext
+			m->runnext = RawPtr.Null()
+			return rn
+		}
 		if m->id == 0 {
 			let mg = PopGlobalRunQ(true)
 			if !mg.IsNull() { return mg }
@@ -1352,12 +1517,23 @@ fun RemoveWaiter(headRef: RawPtr[RawPtr[NatWaiter]], tailRef: RawPtr[RawPtr[NatW
 }
 
 @NoGC
-fun WakeOneWaiter(headRef: RawPtr[RawPtr[NatWaiter]], tailRef: RawPtr[RawPtr[NatWaiter]]) {
+fun PopWaiterCoro(headRef: RawPtr[RawPtr[NatWaiter]], tailRef: RawPtr[RawPtr[NatWaiter]]) -> RawPtr[RtNatCoro] {
 	unsafe {
 		let w = PopWaiter(headRef, tailRef)
 		if !w.IsNull() && !w->g.IsNull() {
 			LinNatAtomicStoreI64(&w->woken, 1)
-			EnqueueCoro(w->g)
+			return w->g
+		}
+		RawPtr.Null()
+	}
+}
+
+@NoGC
+fun WakeOneWaiter(headRef: RawPtr[RawPtr[NatWaiter]], tailRef: RawPtr[RawPtr[NatWaiter]]) {
+	unsafe {
+		let g = PopWaiterCoro(headRef, tailRef)
+		if !g.IsNull() {
+			EnqueueCoroEx(g, true)
 		}
 	}
 }
@@ -1484,13 +1660,16 @@ pub fun LinNatCoroEntry() {
 				tPtr->panicked = true
 				tPtr->panicMsg = errMsg
 			}
-			let ws = tPtr->osThread.Cast[NatTaskState]()
-			if !ws.IsNull() {
-				SchedSpinLock(&ws->lock)
-				ws->done = 1
-				WakeAllWaiters(&ws->waitHead, &ws->waitTail)
-				SchedSpinUnlock(&ws->lock)
+			SchedSpinLock(&tPtr->stateLock)
+			LinNatAtomicStoreI64(&tPtr->stateDone, 1)
+			if !tPtr->waitHead.IsNull() {
+				WakeAllWaiters((&tPtr->waitHead).Cast[RawPtr[NatWaiter]](), (&tPtr->waitTail).Cast[RawPtr[NatWaiter]]())
 			}
+			SchedSpinUnlock(&tPtr->stateLock)
+		} else if !g->detachedFn.IsNull() {
+			let dfn = g->detachedFn
+			let denv = g->detachedEnv
+			dfn(denv, RawPtr.Null())
 		}
 		let exitW = gTlsCurWorker
 		if !exitW.IsNull() {
@@ -1658,6 +1837,9 @@ pub fun LinNatGcWalkCoros() {
 			if st != CORO_DEAD {
 				if !g->task.IsNull() {
 					LinGcMark(g->task.Cast[CVoid]())
+				}
+				if !g->detachedEnv.IsNull() {
+					LinGcMark(g->detachedEnv)
 				}
 				DeferMarkCoroEntries(g)
 				if st == CORO_RUNNABLE || st == CORO_WAITING {
@@ -1884,19 +2066,30 @@ pub fun LinChanSendRes(chPtr: RawPtr[RtChannel], val: RawPtr[CVoid]) -> Bool {
 				RemoveWaiter(&cs->sendHead, &cs->sendTail, &w)
 			}
 		}
-		var ch = *chPtr
-		if ch.closed {
+		if chPtr->closed {
 			SchedSpinUnlock(&cs->lock)
 			return false
 		}
-		let esz = ch.elemSize as I64
-		let tail = (ch.head + ch.count) % ch.cap
-		_ = c_memcpy((ch.buf + esz * tail).Cast[CVoid](), val, ch.elemSize)
-		ch.count += 1
-		*chPtr = ch
-		WakeOneWaiter(&cs->recvHead, &cs->recvTail)
-		NotifySelectWaiters(chPtr)
+		let esz = chPtr->elemSize as I64
+		let cap = chPtr->cap
+		var tail = chPtr->head + chPtr->count
+		if tail >= cap { tail -= cap }
+		let dst = chPtr->buf + esz * tail
+		if esz == 8 {
+			*(dst.Cast[U64]()) = *(val.Cast[U64]())
+		} else {
+			_ = c_memcpy(dst.Cast[CVoid](), val, chPtr->elemSize)
+		}
+		chPtr->count += 1
+		let wakeG: RawPtr[RtNatCoro] = if !cs->recvHead.IsNull() { PopWaiterCoro(&cs->recvHead, &cs->recvTail) } else { RawPtr.Null() }
+		let hasSel = !chPtr->waiters.IsNull()
+		if hasSel {
+			NotifySelectWaiters(chPtr)
+		}
 		SchedSpinUnlock(&cs->lock)
+		if !wakeG.IsNull() {
+			EnqueueCoroEx(wakeG, cap <= 1)
+		}
 		true
 	}
 }
@@ -1908,23 +2101,33 @@ pub fun LinChanTrySend(chPtr: RawPtr[RtChannel], val: RawPtr[CVoid]) -> CInt {
 		let cs = chPtr->osSync.Cast[NatChanSync]()
 		LinRaceSync()
 		SchedSpinLock(&cs->lock)
-		var ch = *chPtr
-		if ch.closed {
+		if chPtr->closed {
 			SchedSpinUnlock(&cs->lock)
 			return 2 as CInt
 		}
-		if ch.count >= ch.cap {
+		let cap = chPtr->cap
+		if chPtr->count >= cap {
 			SchedSpinUnlock(&cs->lock)
 			return 1 as CInt
 		}
-		let esz = ch.elemSize as I64
-		let tail = (ch.head + ch.count) % ch.cap
-		_ = c_memcpy((ch.buf + esz * tail).Cast[CVoid](), val, ch.elemSize)
-		ch.count += 1
-		*chPtr = ch
-		WakeOneWaiter(&cs->recvHead, &cs->recvTail)
-		NotifySelectWaiters(chPtr)
+		let esz = chPtr->elemSize as I64
+		var tail = chPtr->head + chPtr->count
+		if tail >= cap { tail -= cap }
+		let dst = chPtr->buf + esz * tail
+		if esz == 8 {
+			*(dst.Cast[U64]()) = *(val.Cast[U64]())
+		} else {
+			_ = c_memcpy(dst.Cast[CVoid](), val, chPtr->elemSize)
+		}
+		chPtr->count += 1
+		let wakeG: RawPtr[RtNatCoro] = if !cs->recvHead.IsNull() { PopWaiterCoro(&cs->recvHead, &cs->recvTail) } else { RawPtr.Null() }
+		if !chPtr->waiters.IsNull() {
+			NotifySelectWaiters(chPtr)
+		}
 		SchedSpinUnlock(&cs->lock)
+		if !wakeG.IsNull() {
+			EnqueueCoroEx(wakeG, cap <= 1)
+		}
 		0 as CInt
 	}
 }
@@ -1945,20 +2148,31 @@ pub fun LinChanRecv(chPtr: RawPtr[RtChannel], outVal: RawPtr[CVoid]) -> Bool {
 				RemoveWaiter(&cs->recvHead, &cs->recvTail, &w)
 			}
 		}
-		var ch = *chPtr
-		if ch.count == 0 {
-			_ = c_memset(outVal, 0 as CInt, ch.elemSize)
+		if chPtr->count == 0 {
+			_ = c_memset(outVal, 0 as CInt, chPtr->elemSize)
 			SchedSpinUnlock(&cs->lock)
 			return false
 		}
-		let esz = ch.elemSize as I64
-		_ = c_memcpy(outVal, (ch.buf + esz * ch.head).Cast[CVoid](), ch.elemSize)
-		ch.head = (ch.head + 1) % ch.cap
-		ch.count -= 1
-		*chPtr = ch
-		WakeOneWaiter(&cs->sendHead, &cs->sendTail)
-		NotifySelectWaiters(chPtr)
+		let esz = chPtr->elemSize as I64
+		let cap = chPtr->cap
+		let src = chPtr->buf + esz * chPtr->head
+		if esz == 8 {
+			*(outVal.Cast[U64]()) = *(src.Cast[U64]())
+		} else {
+			_ = c_memcpy(outVal, src.Cast[CVoid](), chPtr->elemSize)
+		}
+		var nh = chPtr->head + 1
+		if nh >= cap { nh = 0 }
+		chPtr->head = nh
+		chPtr->count -= 1
+		let wakeG: RawPtr[RtNatCoro] = if !cs->sendHead.IsNull() { PopWaiterCoro(&cs->sendHead, &cs->sendTail) } else { RawPtr.Null() }
+		if !chPtr->waiters.IsNull() {
+			NotifySelectWaiters(chPtr)
+		}
 		SchedSpinUnlock(&cs->lock)
+		if !wakeG.IsNull() {
+			EnqueueCoroEx(wakeG, cap <= 1)
+		}
 		true
 	}
 }
@@ -2268,8 +2482,6 @@ pub fun LinTaskSpawnTraced(fn: CFunc[(RawPtr[CVoid], RawPtr[CVoid]) -> Unit], en
 		if (resSizeIn as I64) > 0 {
 			resPtr = GcAllocRaw(&gRawBytesDesc, resSizeIn)
 		}
-		let ws = c_calloc(1 as CSize, SizeOf[NatTaskState]() as CSize).Cast[NatTaskState]()
-		if ws.IsNull() { c_abort() }
 		*tPtr = RtTask{
 			fn: fn
 			env: env
@@ -2280,16 +2492,36 @@ pub fun LinTaskSpawnTraced(fn: CFunc[(RawPtr[CVoid], RawPtr[CVoid]) -> Unit], en
 			panicked: false
 			panicMsg: RtStrLit(RawPtr.Null(), 0)
 			joined: false
-			osThread: ws.Cast[CVoid]()
+			osThread: RawPtr.Null()
+			stateLock: 0
+			stateDone: 0
+			waitHead: RawPtr.Null()
+			waitTail: RawPtr.Null()
 		}
 		cg->gcInhibit = LinRtGcInhibitGet() - (1 as CInt)
 		LinRtGcInhibitSet(cg->gcInhibit)
 
 		let g = AllocOrPopCoro()
 		g->task = tPtr
+		g->detachedFn = CFunc.Null()
+		g->detachedEnv = RawPtr.Null()
 		InitCoroStackCtx(g)
 		EnqueueCoro(g)
 		tPtr
+	}
+}
+
+@NoGC
+@Export("lin_task_spawn_detached")
+pub fun LinTaskSpawnDetached(fn: CFunc[(RawPtr[CVoid], RawPtr[CVoid]) -> Unit], env: RawPtr[CVoid]) {
+	unsafe {
+		EnsureSchedStarted()
+		let g = AllocOrPopCoro()
+		g->task = RawPtr.Null()
+		g->detachedFn = fn
+		g->detachedEnv = env
+		InitCoroStackCtx(g)
+		EnqueueCoro(g)
 	}
 }
 
@@ -2299,21 +2531,18 @@ pub fun LinTaskJoinVal(tPtr: RawPtr[RtTask], outRes: RawPtr[CVoid]) {
 	if tPtr.IsNull() { return }
 	unsafe {
 		if !tPtr->joined {
-			let ws = tPtr->osThread.Cast[NatTaskState]()
-			if !ws.IsNull() {
-				SchedSpinLock(&ws->lock)
-				for ws->done == 0 {
+			if LinNatAtomicLoadI64(&tPtr->stateDone) == 0 {
+				SchedSpinLock(&tPtr->stateLock)
+				for tPtr->stateDone == 0 {
 					var w = NatWaiter{ g: CurCoro(); next: RawPtr.Null(); woken: 0 }
-					PushWaiter(&ws->waitHead, &ws->waitTail, &w)
-					NatParkOnLock(&ws->lock, CORO_WAITING)
-					SchedSpinLock(&ws->lock)
+					PushWaiter((&tPtr->waitHead).Cast[RawPtr[NatWaiter]](), (&tPtr->waitTail).Cast[RawPtr[NatWaiter]](), &w)
+					NatParkOnLock(&tPtr->stateLock, CORO_WAITING)
+					SchedSpinLock(&tPtr->stateLock)
 					if w.woken == 0 {
-						RemoveWaiter(&ws->waitHead, &ws->waitTail, &w)
+						RemoveWaiter((&tPtr->waitHead).Cast[RawPtr[NatWaiter]](), (&tPtr->waitTail).Cast[RawPtr[NatWaiter]](), &w)
 					}
 				}
-				SchedSpinUnlock(&ws->lock)
-				c_free(ws.Cast[CVoid]())
-				tPtr->osThread = RawPtr.Null()
+				SchedSpinUnlock(&tPtr->stateLock)
 			}
 			tPtr->joined = true
 		}
