@@ -2,7 +2,7 @@
 
 本文件是 Lin 的唯一进度清单。**只维护阶段勾选与当前焦点，不写按提交堆积的过程日记。**
 
-当前阶段：**M7 已全部完成（下一阶段：M8 无运行时嵌入式 `nogc`/`freestanding`、移动端原生库、静态包索引与工程模板）**
+当前阶段：**M8 进行中（焦点：无 GC / 无运行时嵌入式模式与 `core` 库补齐）**
 
 ## M1：最小可运行闭环
 
@@ -94,11 +94,12 @@
 - [x] 包级增量编译缓存（`lin build` / `lin run` 接入 128-bit 内容寻址产物缓存 `.lin/cache/build/` 与 `--no-cache`，未改动目标命中缓存秒级复用）
 - [x] 编译器前后端编译提速（接入 `LIN_TIMING=1` 阶段剖析并消除 x86_64 `RecordCallSite` O(N*M) 扫描，x64 代码生成提速 4.8 倍）
 
-## M8：无运行时嵌入式、多端拓展与生态（规划中）
+## M8：无 GC / 无运行时嵌入式、多端拓展与生态
 
 目标：在不破坏默认构建极简二进制与零额外代价的前提下，拓展底层嵌入式、移动端原生库、包生态与客户端动态热更新场景。
 
-- [ ] 无运行时 / 无 GC 的类 C 与单片机环境（已确定方向，细节见 `docs/spec.md` §7：Package 级 `lin.toml` `nogc = true` + 构建级 `runtime = "none"` Freestanding、`core`（0-GC/零 OS）+ `std` 两层库划分、裸机 `panic` 接管，并评估 ARM Cortex-M / RISC-V 32 位目标与链接脚本支持）
+- [ ] 无 GC / 无运行时模式（阶段 1：三端 + WASM32 闭环：`lin.toml` `nogc = true` / `unsafe = true`、`@file:Unsafe`、`@PanicHandler`、无运行时极简入口与 `Main` 同步退化、`--nogc`、`core.mem`/`core.bits` 与 `lin init --nogc`）
+- [ ] 单片机裸机目标（阶段 2：优先推进 RISC-V 32 `riscv32-none` RV32IMAC 裸机 ELF/raw `.bin` + 内存布局描述 + QEMU 自动化验收；ARM Cortex-M 后续按需跟进）
 - [ ] 移动端原生目标延伸（复用现有 ARM64 ELF64 + `--shared` 适配 `aarch64-android` Bionic 与 `aarch64-ohos` OpenHarmony musl `.so` 动态库输出）
 - [ ] 极简静态包索引与工程模板（Cargo Sparse Index 风格纯静态 HTTP 包索引协议、`lin init --bin|--lib|--nogc` 模板）
 - [ ] 可选 `--hot-update` 混合热更新模式（待讨论，IR 稳定后立项：默认构建零开销；开启后业务模块默认 AOT 满速运行，下发新版字节码时按模块切入解释器执行）
