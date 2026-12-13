@@ -204,7 +204,7 @@ const I18N_EN = {
   "hero.lead": "Value semantics meet tracing GC, exhaustive matching, error flows, and channel concurrency — native speed with zero borrow-checker friction.",
   "hero.ctaPlay": "▶ Try Lin in Browser",
   "hero.ctaTour": "5-Minute Tour",
-  "hero.ctaDownload": "Download 0.4.0 ↗",
+  "hero.ctaDownload": "Download 0.5.0 ↗",
   "hero.ctaVscode": "VS Code Extension ↗",
   "pg.kicker": "WASM32 PLAYGROUND · SERVERLESS",
   "pg.heading": "Compile &amp; run Lin right in your browser",
@@ -247,8 +247,8 @@ const I18N_EN = {
   "rt.m3.desc": "Work-stealing RunQ + per-coro stacks with Channel &amp; Select",
   "rt.m4.title": "Native IOCP / epoll / kqueue",
   "rt.m4.desc": "Integrated async netpoller &amp; timers with zero idle CPU spin",
-  "dl.kicker": "GET STARTED · v0.4.0",
-  "dl.heading": "Download Lin 0.4.0",
+  "dl.kicker": "GET STARTED · v0.5.0",
+  "dl.heading": "Download Lin 0.5.0",
   "dl.win": "Zero gcc needed; native PE64 .exe/.dll/.lib plus 17-target cross-builds (Desktop, Mobile, Web, MCU).",
   "dl.linux": "Zero external linker; default zero-libc pure-syscall static ELF64 with concurrent GC &amp; epoll.",
   "dl.macos": "Native Mach-O 64 &amp; Ad-hoc signing plus zero-Xcode iOS / Simulator .dylib &amp; .a cross-builds.",
@@ -639,8 +639,8 @@ async function pgGetCompilerBundle() {
   if (!pgCompilerBundlePromise) {
     pgCompilerBundlePromise = (async () => {
       const [wasmResp, vfsResp] = await Promise.all([
-        fetch("./lin-compiler.wasm?v=0.4.0"),
-        fetch("./vfs.json?v=0.4.0").catch(() => null)
+        fetch("./lin-compiler.wasm?v=0.5.0"),
+        fetch("./vfs.json?v=0.5.0").catch(() => null)
       ]);
       if (!wasmResp.ok) {
         throw new Error(`Failed to fetch lin-compiler.wasm (HTTP ${wasmResp.status})`);
