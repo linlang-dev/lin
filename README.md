@@ -18,7 +18,7 @@ English | [简体中文](README.zh-CN.md)
 
 **Lin** is a modern, self-hosted, application-level programming language built for fast native compilation, a clean mental model, and zero-toolchain cross-compilation.
 
-Its compiler is written 100% in Lin and emits native binaries directly from memory — **PE64 (Windows)**, **ELF64 (Linux)**, **Mach-O 64 (macOS ARM64 with Ad-hoc signing)**, **WASM32 (`wasm32-wasi` / `wasm32-none`)**, and **RISC-V 32 bare-metal (`riscv32-none` ELF32 / raw `.bin`)** — with no external `gcc`, `clang`, or system linker required.
+Its compiler is written 100% in Lin and cross-compiles directly from memory — with **zero external `gcc`, `clang`, NDK, Xcode, or system linker** — to **17 targets** spanning Desktop/Server (**Windows**, **Linux** default zero-libc `statically linked`, **FreeBSD**, **macOS**), Mobile (**Android**, **OpenHarmony / OHOS**, **iOS** & Simulator), Web (**WASM32**), and Bare-Metal MCUs (**RISC-V 32/64**, **ARM Cortex-M**), emitting executables, shared libraries (`--shared`), and static libraries (`--static`).
 
 ## Quick Taste
 
@@ -51,7 +51,8 @@ pub fun Main() -> I64 {
 
 ## Key Features
 
-- **Zero-External-Toolchain Native Backends**: Emits native x86_64 & ARM64 executables, shared libraries (`--shared` / `shared = true`), WASM32 modules, and RV32IM bare-metal firmware directly without `gcc` / `clang` / `ld`.
+- **Zero-External-Toolchain Full-Platform Cross-Compilation**: One `lin` binary cross-compiles from any host to **Windows / Linux (default zero-libc static ELF64!) / FreeBSD / macOS / Android (16KB aligned) / OHOS / iOS / WASM32 / RISC-V 32 & 64 / ARM Cortex-M**, outputting executables, shared libraries (`--shared` / `shared = true` → `.dll`/`.so`/`.dylib`), and static libraries (`--static` / `static = true` → `.a`/`.lib`).
+- **Zero-libc Static Linux by Default**: On `x86_64-linux`, even the full concurrent GC + M:N coroutine runtime talks directly to the Linux kernel via syscalls (`clone`, `futex`, `epoll`, `mmap`, `getdents64`) with **zero `libc.so.6` dependency** — runs anywhere from CentOS 7 to Alpine & `FROM scratch` (with `no_libc = true` / `--no-libc` as a strict CI gate).
 - **Clean Value Semantics + Concurrent GC**: Small structs copy by value on the stack; opt into heap allocation explicitly with `box`. Backed by a concurrent tri-color mark-sweep GC with precise stack maps and hybrid write barriers.
 - **Ergonomic Type System**: Nullable `?T`, typed error flows `T ! E` with `try` / `?.` / `??`, exhaustive `match`, traits, declaration-site generics `[T]`, closures, and `defer`.
 - **Structured M:N Concurrency**: Lightweight coroutines (`spawn -> Task[T]`), typed `Channel[T]` (`Sender` / `Receiver`), multi-way `select`, timers, and native async Netpoller (`IOCP` / `epoll` / `kqueue`).

@@ -2,7 +2,7 @@
 
 本文件是 Lin 的唯一进度清单。**只维护阶段勾选与当前焦点，不写按提交堆积的过程日记。**
 
-当前阶段：**M8 进行中（无 GC / 无运行时模式阶段 1 & RISC-V 32 裸机后端阶段 2 均已完成；下一步：移动端原生库 / 静态包索引）**
+当前阶段：**M8 进行中（`bare` 无运行时、RISC-V 32 / Cortex-M 裸机、Android / OHOS / iOS / FreeBSD / RV64、全平台静态库与 Linux 默认零 libc 静态模式均已完成；下一步：静态包索引与工程模板）**
 
 ## M1：最小可运行闭环
 
@@ -100,6 +100,6 @@
 
 - [x] `bare` 无运行时裸跑模式（阶段 1：三端 + WASM32 闭环：`lin.toml` `bare = true` / `unsafe = true` / `shared = true`、`@file:Unsafe`、`@file:Bare`、`@PanicHandler` 全模式钩子、语义期禁用 `Print`/`Println`（`SEM065`）、无运行时极简入口与 `Main` 同步退化、`--bare`、`core.mem`/`core.bits`/`core.fmt` 与 `lin init --bare`）
 - [x] 单片机裸机目标（阶段 2：RISC-V 32 `riscv32-none` RV32IM 与 ARM Cortex-M `thumbv7em-none` Thumb-2 零外部工具链裸机后端，支持 `lin.toml` `[memory]` Flash/RAM 布局、ELF32 与 raw `.bin` 固件直出、`@PanicHandler` 与纯 Lin 仿真器端到端验收）
-- [x] 移动端、FreeBSD、RV64、静态库与 Linux 零 libc 静态模式（`aarch64-android`/`x86_64-android`、`aarch64-ohos`、`aarch64-ios`/`aarch64-iossim`、`x86_64-freebsd`/`aarch64-freebsd`、`riscv64-linux`、全平台 `--static`/`static = true` `.a`/`.lib` 静态库直出，以及 `--no-libc` Linux 纯 syscall 零 libc 静态 ELF64）
+- [x] 移动端、FreeBSD、RV64、静态库与 Linux 默认零 libc 静态模式（`aarch64-android`/`x86_64-android`、`aarch64-ohos`、`aarch64-ios`/`aarch64-iossim`、`x86_64-freebsd`/`aarch64-freebsd`、`riscv64-linux`、全平台 `--static`/`static = true` `.a`/`.lib` 静态库直出，`x86_64-linux` 默认零 libc 纯 syscall 静态 ELF64 与 `no_libc = true` / `--no-libc` 门禁）
 - [ ] 极简静态包索引与工程模板（Cargo Sparse Index 风格纯静态 HTTP 包索引协议、`lin init --bin|--lib|--bare` 模板）
 - [ ] 可选 `--hot-update` 混合热更新模式（待讨论，IR 稳定后立项：默认构建零开销；开启后业务模块默认 AOT 满速运行，下发新版字节码时按模块切入解释器执行）

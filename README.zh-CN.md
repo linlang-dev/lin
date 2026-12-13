@@ -18,7 +18,7 @@
 
 **Lin** 是一门**编译极快、心智简洁、已完成纯 Lin 自举**的应用级编程语言。
 
-编译器完全使用 Lin 编写，不依赖外部 `gcc`、`clang` 或系统链接器，直接从内存输出多平台原生二进制：**PE64（Windows）**、**ELF64（Linux）**、**Mach-O 64（macOS ARM64，内置 Ad-hoc 签名）**、**WASM32（`wasm32-wasi` / `wasm32-none`）** 以及 **RISC-V 32 裸机固件（`riscv32-none` ELF32 / raw `.bin`）**。
+编译器 100% 使用 Lin 编写，**无需安装 `gcc`、`clang`、NDK、Xcode 或任何系统链接器**，单二进制即可从任意宿主直接从内存交叉编译覆盖 **桌面/服务器（Windows、默认零 libc 纯静态 Linux、FreeBSD、macOS）**、**移动端（Android、OpenHarmony / OHOS、iOS 与模拟器）**、**Web（WASM32）** 与 **嵌入式裸机（RISC-V 32/64、ARM Cortex-M）**，并原生直出可执行文件、动态库（`--shared`）与静态库（`--static`）。
 
 ## 语法一览
 
@@ -51,7 +51,8 @@ pub fun Main() -> I64 {
 
 ## 核心特性
 
-- **零外部工具链原生后端**：直接输出 x86_64 / ARM64 可执行文件、共享库（`--shared` / `shared = true`）、WASM32 模块与 RV32IM 裸机固件，无需安装 C 编译器或外部链接器。
+- **零外部工具链全平台交叉编译**：单个 `lin` 即可从任意宿主直出 **Windows / Linux / FreeBSD / macOS / Android（16KB 对齐）/ OHOS / iOS / WASM32 / RISC-V 32 & 64 / ARM Cortex-M** 的可执行文件、动态库（`--shared` / `shared = true` → `.dll`/`.so`/`.dylib`）与静态库（`--static` / `static = true` → `.a`/`.lib`）。
+- **Linux 默认零 libc 纯静态单文件**：`x86_64-linux` 满血并发 GC + M:N 协程运行时默认直接调用 Linux 内核 syscall（`clone`/`futex`/`epoll`/`mmap`/`getdents64`），彻底零 `libc.so.6` 依赖，从 CentOS 7 到 Alpine / Docker `FROM scratch` 通跑（并支持 `lin.toml` `no_libc = true` / `--no-libc` 硬门禁）。
 - **值语义 + 并发三色 GC**：小结构体默认栈拷贝，需要托管堆分配时显式写 `box`；运行时内置精确栈图与混合写屏障的并发三色标记清除 GC。
 - **简洁现代的类型系统**：可空类型 `?T`、错误流 `T ! E`（配合 `try` / `?.` / `??`）、穷尽 `match`、`trait`、声明处单次检查泛型 `[T]`、闭包与 `defer`。
 - **结构化 M:N 协程并发**：轻量协程（`spawn -> Task[T]`）、类型化通道 `Channel[T]`（`Sender` / `Receiver`）、多路 `select`、定时器及原生异步 Netpoller（`IOCP` / `epoll` / `kqueue`）。

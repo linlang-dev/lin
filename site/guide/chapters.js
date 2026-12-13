@@ -501,8 +501,8 @@ window.LIN_GUIDE_CHAPTERS = [
     id: "unsafe-ffi-nogc",
     num: "06",
     en: {
-      title: "Unsafe, C FFI & 0-GC Core",
-      lead: "Drop down to raw pointers, interoperate directly with C libraries, target multiple platforms with @When, and write allocation-free @NoGC hot paths.",
+      title: "Unsafe, C FFI & Bare-Metal Core",
+      lead: "Drop down to raw pointers, interoperate with C libraries (shared or static), target 17 platforms with @When, and write allocation-free @NoGC or bare-metal code.",
       sections: [
         {
           id: "unsafe-pointers",
@@ -519,7 +519,7 @@ window.LIN_GUIDE_CHAPTERS = [
           blocks: [
             { p: "Declare external C functions with <code>@Extern(\"symbol\")</code> (optionally specifying <code>lib: \"...\"</code>). If you pass the address of a GC-managed object into C, wrap it with <code>pin (obj) { ... }</code> so the GC keeps it alive while C uses its <code>RawPtr</code>:" },
             { code: "lin", title: "ffi_demo.lin", src: "@Extern(\"puts\")\nfun c_puts(s: RawPtr[U8]) -> I32\n\n@Extern(\"write_buf\")\nfun c_write_buf(ptr: RawPtr[U8], len: USize) -> I32\n\npub fun SendPinned(data: *Array[U8, 256]) {\n\tpin (data) {\n\t\tunsafe {\n\t\t\t_ = c_write_buf(data.AsRawPtr().Cast[U8](), 256)\n\t\t}\n\t}\n}" },
-            { callout: "tip", html: "<strong>Exporting Lin as a C library:</strong> Pass <code>--shared</code> to <code>lin build</code> to produce a <code>.dll</code>, <code>.so</code>, or <code>.dylib</code> that C, C++, Python, or C# can call directly." }
+            { callout: "tip", html: "<strong>Exporting Lin as a C library:</strong> Pass <code>--shared</code> (<code>.dll</code> / <code>.so</code> / <code>.dylib</code>) or <code>--static</code> (<code>.a</code> / <code>.lib</code>) to <code>lin build</code> — including for Android, OpenHarmony, and iOS — so C, C++, Swift, Kotlin/JNI, Python, or C# can link directly." }
           ]
         },
         {
@@ -527,7 +527,7 @@ window.LIN_GUIDE_CHAPTERS = [
           h: "Conditional Compilation (@When)",
           blocks: [
             { p: "Use <code>@When(...)</code> to compile platform-specific implementations cleanly without a C preprocessor:" },
-            { code: "lin", title: "platform.lin", src: "@When(BuildTarget.OS == .Windows)\npub fun PlatformTag() -> String { \"windows\" }\n\n@When(BuildTarget.OS == .Linux)\npub fun PlatformTag() -> String { \"linux\" }\n\n@When(BuildTarget.OS == .MacOS)\npub fun PlatformTag() -> String { \"macos\" }\n\n@When(BuildTarget.ARCH == .Wasm32)\npub fun PlatformTag() -> String { \"wasm32\" }" }
+            { code: "lin", title: "platform.lin", src: "@When(BuildTarget.OS == .Windows)\npub fun PlatformTag() -> String { \"windows\" }\n\n@When(BuildTarget.OS == .Linux)\npub fun PlatformTag() -> String { \"linux\" }\n\n@When(BuildTarget.OS == .MacOS || BuildTarget.OS == .Ios)\npub fun PlatformTag() -> String { \"apple\" }\n\n@When(BuildTarget.OS == .Android || BuildTarget.OS == .Ohos)\npub fun PlatformTag() -> String { \"mobile-elf\" }\n\n@When(BuildTarget.ARCH == .Wasm32)\npub fun PlatformTag() -> String { \"wasm32\" }" }
           ]
         },
         {
@@ -548,8 +548,8 @@ window.LIN_GUIDE_CHAPTERS = [
       ]
     },
     zh: {
-      title: "Unsafe、C FFI 与 0-GC 核心库",
-      lead: "在需要极致性能或对接外部 C 库时，安全下探至裸指针、C FFI、条件编译与零 GC 分配热点代码。",
+      title: "Unsafe、C FFI 与裸跑核心库",
+      lead: "在需要极致性能或对接外部 C 库时，安全下探至裸指针、动态/静态 C FFI、全平台条件编译与 @NoGC / bare 裸机代码。",
       sections: [
         {
           id: "unsafe-pointers",
@@ -566,7 +566,7 @@ window.LIN_GUIDE_CHAPTERS = [
           blocks: [
             { p: "通过 <code>@Extern(\"符号名\")</code>（可选 <code>lib: \"...\"</code>）声明外部 C 函数。如果你需要把 GC 管理的堆对象地址传给 C，务必用 <code>pin (obj) { ... }</code> 固定该对象，确保在 C 函数执行期间 GC 不会提前回收它：" },
             { code: "lin", title: "ffi_demo.lin", src: "@Extern(\"puts\")\nfun c_puts(s: RawPtr[U8]) -> I32\n\n@Extern(\"write_buf\")\nfun c_write_buf(ptr: RawPtr[U8], len: USize) -> I32\n\npub fun SendPinned(data: *Array[U8, 256]) {\n\tpin (data) {\n\t\tunsafe {\n\t\t\t_ = c_write_buf(data.AsRawPtr().Cast[U8](), 256)\n\t\t}\n\t}\n}" },
-            { callout: "tip", html: "<strong>将 Lin 编译为 C 动态库：</strong>给 <code>lin build</code> 加上 <code>--shared</code>，即可直接输出 <code>.dll</code>、<code>.so</code> 或 <code>.dylib</code> 供 C / C++ / Python / C# 调用。" }
+            { callout: "tip", html: "<strong>将 Lin 编译为 C 动态库或静态库：</strong>给 <code>lin build</code> 加上 <code>--shared</code>（<code>.dll</code> / <code>.so</code> / <code>.dylib</code>）或 <code>--static</code>（<code>.a</code> / <code>.lib</code>），同样适用于 Android / OpenHarmony / iOS，可直接供 C / C++ / Swift / Kotlin(JNI) / Python / C# 链接调用。" }
           ]
         },
         {
@@ -574,7 +574,7 @@ window.LIN_GUIDE_CHAPTERS = [
           h: "条件编译（@When）",
           blocks: [
             { p: "无需 C 预处理器宏，直接用 <code>@When(...)</code> 为不同操作系统或 CPU 架构编写分支实现：" },
-            { code: "lin", title: "platform.lin", src: "@When(BuildTarget.OS == .Windows)\npub fun PlatformTag() -> String { \"windows\" }\n\n@When(BuildTarget.OS == .Linux)\npub fun PlatformTag() -> String { \"linux\" }\n\n@When(BuildTarget.OS == .MacOS)\npub fun PlatformTag() -> String { \"macos\" }\n\n@When(BuildTarget.ARCH == .Wasm32)\npub fun PlatformTag() -> String { \"wasm32\" }" }
+            { code: "lin", title: "platform.lin", src: "@When(BuildTarget.OS == .Windows)\npub fun PlatformTag() -> String { \"windows\" }\n\n@When(BuildTarget.OS == .Linux)\npub fun PlatformTag() -> String { \"linux\" }\n\n@When(BuildTarget.OS == .MacOS || BuildTarget.OS == .Ios)\npub fun PlatformTag() -> String { \"apple\" }\n\n@When(BuildTarget.OS == .Android || BuildTarget.OS == .Ohos)\npub fun PlatformTag() -> String { \"mobile-elf\" }\n\n@When(BuildTarget.ARCH == .Wasm32)\npub fun PlatformTag() -> String { \"wasm32\" }" }
           ]
         },
         {
@@ -612,7 +612,7 @@ window.LIN_GUIDE_CHAPTERS = [
               ["<code>lin init [dir] [name]</code>", "Create a new package with <code>lin.toml</code> and <code>main.lin</code>", "<code>lin init myapp</code>"],
               ["<code>lin fetch [dir]</code>", "Clone/update Git dependencies and write <code>lin.lock</code>", "<code>lin fetch</code>"],
               ["<code>lin check [target]</code>", "Fast type-check without generating binaries", "<code>lin check --deny-warnings</code>"],
-              ["<code>lin build [target]</code>", "Compile native executable or shared library", "<code>lin build . -o app</code>"],
+              ["<code>lin build [target]</code>", "Compile native executable, <code>--shared</code>, or <code>--static</code> library", "<code>lin build . -o app</code>"],
               ["<code>lin run [target]</code>", "Compile and execute immediately", "<code>lin run main.lin</code>"],
               ["<code>lin test [target]</code>", "Run <code>@Test</code> unit tests in parallel with caching", "<code>lin test -v</code>"],
               ["<code>lin bench [target]</code>", "Run <code>@Bench</code> microbenchmarks", "<code>lin bench --save base</code>"],
@@ -629,7 +629,7 @@ window.LIN_GUIDE_CHAPTERS = [
           h: "Checking, Building, Running & Caching",
           blocks: [
             { p: "When you run <code>lin check</code>, <code>lin build</code>, or <code>lin run</code> inside a folder containing <code>lin.toml</code>, you can omit the file path — Lin automatically reads the package entry point from <code>lin.toml</code>." },
-            { code: "bash", title: "Everyday build workflow", src: "# 1. Instant type check (great in CI with --deny-warnings)\nlin check\nlin check --deny-warnings\n\n# 2. Build default host binary into .lin/bin/<package_name>\nlin build\n\n# 3. Build a single standalone file or specify output path\nlin build hello.lin -o hello\n\n# 4. Build a C-compatible shared library (.dll / .so / .dylib)\nlin build mylib --shared -o mylib.dll\n\n# 5. Bypass the build cache (.lin/cache/build/) when needed\nlin build --no-cache\n\n# 6. Compile and run right away\nlin run ." },
+            { code: "bash", title: "Everyday build workflow", src: "# 1. Instant type check (great in CI with --deny-warnings)\nlin check\nlin check --deny-warnings\n\n# 2. Build default host binary into .lin/bin/<package_name>\nlin build\n\n# 3. Build a single standalone file or specify output path\nlin build hello.lin -o hello\n\n# 4. Build a C-compatible shared (.dll/.so/.dylib) or static (.a/.lib) library\nlin build mylib --shared -o mylib.dll\nlin build mylib --static -o libmylib.a\n\n# 5. Enforce zero-libc Linux gate or bare-metal no-runtime mode\nlin build . --target x86_64-linux --no-libc\nlin build fw --target thumbv7em-none --bare\n\n# 6. Bypass the build cache (.lin/cache/build/) or compile & run right away\nlin build --no-cache\nlin run ." },
             { callout: "note", html: "<strong>Incremental Build Cache:</strong> Lin hashes your source files, target spec, and runtime inputs and caches compiled binaries in <code>.lin/cache/build/</code>. Unchanged builds return in milliseconds (printed as <code>built (native, cached)</code>)." }
           ]
         },
@@ -637,17 +637,22 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "cross-compile",
           h: "Cross-Compilation & Multi-Target Builds",
           blocks: [
-            { p: "Because Lin emits PE64, ELF64, Mach-O 64, and WASM32 binaries directly with its own built-in linker, you can cross-compile from <em>any</em> host OS to <em>any</em> supported target using <code>--target</code>:" },
+            { p: "Because Lin emits PE64, ELF64, Mach-O 64, WASM32, and bare-metal ELF32/<code>.bin</code> directly with its own built-in linker (including <code>.a</code>/<code>.lib</code> archivers and Apple Ad-hoc signing), you can cross-compile from <em>any</em> host OS to <em>any</em> of 17 supported targets with zero external SDKs:" },
             { table: [
-              ["Target String", "Output Format", "Platform"],
-              ["<code>x86_64-windows</code>", "PE64 (<code>.exe</code> / <code>.dll</code>)", "Windows 64-bit"],
-              ["<code>x86_64-linux</code>", "ELF64 (static/dynamic / <code>.so</code>)", "Linux x86_64"],
-              ["<code>aarch64-linux</code>", "ELF64 ARM64", "Linux ARM64 (servers, Raspberry Pi)"],
-              ["<code>aarch64-macos</code>", "Mach-O 64 ARM64 (<code>.dylib</code>)", "Apple Silicon macOS"],
-              ["<code>wasm32-wasi</code> / <code>wasm32-none</code>", "WebAssembly (<code>.wasm</code>)", "Browsers & WASI runtimes"],
-              ["<code>riscv32-none</code>", "ELF32 (<code>.elf</code>) / raw <code>.bin</code>", "Bare-metal RISC-V 32 (RV32IM) MCUs"]
+              ["Target String", "Output Format", "Platform &amp; Notes"],
+              ["<code>x86_64-windows</code> / <code>aarch64-windows</code>", "PE64 (<code>.exe</code> / <code>.dll</code> / <code>.lib</code>)", "Windows x86_64 &amp; ARM64 (COFF static libs)"],
+              ["<code>x86_64-linux</code>", "Static ELF64 / <code>.so</code> / <code>.a</code>", "Default zero-libc pure-syscall static binary (runs on Alpine &amp; scratch)"],
+              ["<code>aarch64-linux</code> / <code>riscv64-linux</code>", "ELF64 / <code>.so</code> / <code>.a</code>", "Linux ARM64 &amp; RISC-V 64 (RV64IM)"],
+              ["<code>x86_64-freebsd</code> / <code>aarch64-freebsd</code>", "ELF64 (FreeBSD ABI) / <code>.so</code> / <code>.a</code>", "FreeBSD x86_64 &amp; ARM64"],
+              ["<code>aarch64-macos</code>", "Mach-O 64 / <code>.dylib</code> / <code>.a</code>", "Apple Silicon macOS (16KB page layout + Ad-hoc SHA-256 signing)"],
+              ["<code>aarch64-android</code> / <code>x86_64-android</code>", "ELF64 <code>.so</code> / <code>.a</code>", "Android 16KB-aligned Bionic libraries (zero NDK)"],
+              ["<code>aarch64-ohos</code>", "ELF64 <code>.so</code> / <code>.a</code>", "OpenHarmony ARM64 musl libraries"],
+              ["<code>aarch64-ios</code> / <code>aarch64-iossim</code>", "Mach-O 64 <code>.dylib</code> / <code>.a</code>", "iOS &amp; iOS Simulator (<code>@rpath</code> + <code>__.SYMDEF</code>, zero Xcode)"],
+              ["<code>wasm32-wasi</code> / <code>wasm32-none</code>", "WebAssembly (<code>.wasm</code>)", "WASI Preview1 &amp; bare-mode browser modules"],
+              ["<code>riscv32-none</code> / <code>thumbv7em-none</code>", "ELF32 (<code>.elf</code>) / raw <code>.bin</code>", "Bare-metal RISC-V 32 (RV32IM) &amp; ARM Cortex-M (Thumb-2) MCUs"]
             ]},
-            { code: "bash", title: "Cross-compiling one or multiple targets", src: "# Build a Linux binary from Windows or macOS:\nlin build . --target x86_64-linux\n# => .lin/bin/x86_64-linux/myapp\n\n# Build multiple targets in a single command (comma-separated):\nlin build . --target x86_64-windows,x86_64-linux,aarch64-macos\n# => .lin/bin/<target>/myapp" },
+            { code: "bash", title: "Cross-compiling desktop, mobile, web & MCU targets", src: "# Default zero-libc static Linux executable from Windows or macOS:\nlin build . --target x86_64-linux\n\n# Mobile native libraries with zero NDK / Xcode:\nlin build mylib --target aarch64-android --shared\nlin build mylib --target aarch64-ios --static\n\n# Bare-metal MCU firmware:\nlin build fw --target thumbv7em-none --bare\n\n# Build multiple targets in one command (comma-separated):\nlin build . --target x86_64-windows,x86_64-linux,aarch64-macos" },
+            { callout: "tip", html: "<strong>Zero-libc hard gate:</strong> Full-runtime <code>x86_64-linux</code> binaries already emit zero-libc static ELF64 by default (falling back to dynamic <code>libc.so.6</code> only if you declare third-party C <code>@Extern</code> symbols). Add <code>no_libc = true</code> in <code>lin.toml</code> or pass <code>--no-libc</code> to make any accidental C <code>@Extern</code> dependency a compile error." },
             { p: "You can also declare default release targets right inside <code>lin.toml</code> under <code>[package]</code> so plain <code>lin build</code> produces all of them:" },
             { code: "toml", title: "lin.toml", src: "[package]\nname = \"myapp\"\nversion = \"0.1.0\"\ntargets = [\"x86_64-windows\", \"x86_64-linux\", \"aarch64-macos\"]" }
           ]
@@ -657,7 +662,7 @@ window.LIN_GUIDE_CHAPTERS = [
           h: "Package Management: lin.toml & lin.lock",
           blocks: [
             { p: "A Lin package is configured by <code>lin.toml</code> in its root directory. Dependencies can be local paths, remote Git repositories (pinned by <code>tag</code>, <code>branch</code>, or <code>rev</code>, optionally inside a <code>subdir</code>), or platform-specific dependencies:" },
-            { code: "toml", title: "lin.toml (full example)", src: "[package]\nname = \"game_server\"\nversion = \"0.1.0\"\nentry = \"src\"          # optional: defaults to current directory\n\n[dependencies]\n# 1. Local sibling package\nprotocol = { path = \"../protocol\" }\n\n# 2. Remote Git dependency (pinned by tag, branch, or commit rev)\nfast_log = { git = \"https://github.com/example/fast_log.git\", tag = \"v1.2.0\" }\nmonorepo_pkg = { git = \"https://github.com/example/mono.git\", branch = \"main\", subdir = \"packages/math\" }\n\n# 3. Platform-conditional dependencies\n[target.x86_64-windows.dependencies]\nwin_audio = { path = \"../win_audio\" }\n\n[target.x86_64-linux.dependencies]\nalsa_audio = { path = \"../alsa_audio\" }" },
+            { code: "toml", title: "lin.toml (full example)", src: "[package]\nname = \"game_server\"\nversion = \"0.1.0\"\nentry = \"src\"          # optional: defaults to current directory\n# Optional build-mode gates:\n# bare = true          # no GC / no runtime (for core/HAL/MCU)\n# unsafe = true        # implicit unsafe inside package bodies\n# shared = true        # emit .dll / .so / .dylib by default\n# static = true        # emit .a / .lib static library by default\n# no_libc = true       # forbid external C @Extern fallback to libc\n\n[dependencies]\n# 1. Local sibling package\nprotocol = { path = \"../protocol\" }\n\n# 2. Remote Git dependency (pinned by tag, branch, or commit rev)\nfast_log = { git = \"https://github.com/example/fast_log.git\", tag = \"v1.2.0\" }\nmonorepo_pkg = { git = \"https://github.com/example/mono.git\", branch = \"main\", subdir = \"packages/math\" }\n\n# 3. Platform-conditional dependencies\n[target.x86_64-windows.dependencies]\nwin_audio = { path = \"../win_audio\" }\n\n[target.x86_64-linux.dependencies]\nalsa_audio = { path = \"../alsa_audio\" }" },
             { h3: "Fetching & locking dependencies" },
             { p: "Run <code>lin fetch</code> to download Git dependencies into <code>.lin/deps/&lt;name&gt;</code> and record exact commit hashes in <code>lin.lock</code>. Always commit <code>lin.lock</code> to Git so your teammates and CI build against the exact same code." },
             { code: "bash", title: "shell", src: "lin fetch\n# fetched 2 dependencies (writes/updates lin.lock)" },
@@ -702,7 +707,7 @@ window.LIN_GUIDE_CHAPTERS = [
               ["<code>lin init [目录] [包名]</code>", "初始化新工程（生成 <code>lin.toml</code> 与 <code>main.lin</code>）", "<code>lin init myapp</code>"],
               ["<code>lin fetch [目录]</code>", "拉取/更新 Git 依赖并生成 <code>lin.lock</code>", "<code>lin fetch</code>"],
               ["<code>lin check [目标]</code>", "快速类型检查，不生成二进制", "<code>lin check --deny-warnings</code>"],
-              ["<code>lin build [目标]</code>", "编译为原生可执行文件或动态库", "<code>lin build . -o app</code>"],
+              ["<code>lin build [目标]</code>", "编译为原生可执行文件、<code>--shared</code> 动态库或 <code>--static</code> 静态库", "<code>lin build . -o app</code>"],
               ["<code>lin run [目标]</code>", "编译并立即运行", "<code>lin run main.lin</code>"],
               ["<code>lin test [目标]</code>", "并行运行 <code>@Test</code> 单元测试（带缓存）", "<code>lin test -v</code>"],
               ["<code>lin bench [目标]</code>", "运行 <code>@Bench</code> 性能基准测试", "<code>lin bench --save base</code>"],
@@ -719,7 +724,7 @@ window.LIN_GUIDE_CHAPTERS = [
           h: "检查、编译、运行与增量缓存",
           blocks: [
             { p: "只要当前目录存在 <code>lin.toml</code>，执行 <code>lin check</code>、<code>lin build</code> 或 <code>lin run</code> 时都可以省略路径参数，编译器会自动从 <code>lin.toml</code> 读取入口位置。" },
-            { code: "bash", title: "日常开发构建命令", src: "# 1. 快速类型检查（CI 中推荐加 --deny-warnings 将警告视为错误）\nlin check\nlin check --deny-warnings\n\n# 2. 编译当前包，默认输出到 .lin/bin/<包名>\nlin build\n\n# 3. 编译单个文件或自定义输出路径\nlin build hello.lin -o hello\n\n# 4. 编译为可供 C/C++/Python/C# 调用的动态库（.dll / .so / .dylib）\nlin build mylib --shared -o mylib.dll\n\n# 5. 跳过本地构建缓存（.lin/cache/build/）强制重编\nlin build --no-cache\n\n# 6. 编译并立即运行\nlin run ." },
+            { code: "bash", title: "日常开发构建命令", src: "# 1. 快速类型检查（CI 中推荐加 --deny-warnings 将警告视为错误）\nlin check\nlin check --deny-warnings\n\n# 2. 编译当前包，默认输出到 .lin/bin/<包名>\nlin build\n\n# 3. 编译单个文件或自定义输出路径\nlin build hello.lin -o hello\n\n# 4. 编译为可供 C/C++/Swift/Kotlin/Python/C# 调用的动态库或静态库\nlin build mylib --shared -o mylib.dll\nlin build mylib --static -o libmylib.a\n\n# 5. 开启零 libc 门禁或 bare 无运行时裸跑模式\nlin build . --target x86_64-linux --no-libc\nlin build fw --target thumbv7em-none --bare\n\n# 6. 跳过本地构建缓存强制重编，或编译并立即运行\nlin build --no-cache\nlin run ." },
             { callout: "note", html: "<strong>构建缓存机制：</strong>Lin 会对源码内容、目标平台与运行时文件计算哈希并缓存产物到 <code>.lin/cache/build/</code>。源码未变动时再次 <code>lin build</code> 会毫秒级命中缓存（提示 <code>built (native, cached)</code>）。" }
           ]
         },
@@ -727,17 +732,22 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "cross-compile",
           h: "零外部工具链交叉编译与多目标构建",
           blocks: [
-            { p: "因为 Lin 内置了 PE64、ELF64、Mach-O 64 与 WASM32 纯原生链接器，你可以在<strong>任意操作系统</strong>上直接通过 <code>--target</code> 编译其他平台的可执行文件：" },
+            { p: "因为 Lin 内置了 PE64、ELF64、Mach-O 64、WASM32 与裸机 ELF32/<code>.bin</code> 纯原生链接器（含 <code>.a</code>/<code>.lib</code> 归档器与 Apple Ad-hoc 签名），你可以在<strong>任意操作系统</strong>上零外部 SDK 直出 17 个平台产物：" },
             { table: [
-              ["目标标识（--target）", "产物格式", "适用平台"],
-              ["<code>x86_64-windows</code>", "PE64（<code>.exe</code> / <code>.dll</code>）", "Windows 64 位"],
-              ["<code>x86_64-linux</code>", "ELF64（可执行文件 / <code>.so</code>）", "Linux x86_64"],
-              ["<code>aarch64-linux</code>", "ELF64 ARM64", "Linux ARM64（云服务器、树莓派）"],
-              ["<code>aarch64-macos</code>", "Mach-O 64 ARM64（<code>.dylib</code>）", "Apple Silicon macOS"],
-              ["<code>wasm32-wasi</code> / <code>wasm32-none</code>", "WebAssembly（<code>.wasm</code>）", "浏览器与 WASI 运行时"],
-              ["<code>riscv32-none</code>", "ELF32（<code>.elf</code>）/ 裸机 <code>.bin</code>", "RISC-V 32（RV32IM）裸机与单片机"]
+              ["目标标识（--target）", "产物格式", "适用平台与特性"],
+              ["<code>x86_64-windows</code> / <code>aarch64-windows</code>", "PE64（<code>.exe</code> / <code>.dll</code> / <code>.lib</code>）", "Windows x86_64 与 ARM64（COFF 静态库）"],
+              ["<code>x86_64-linux</code>", "静态 ELF64 / <code>.so</code> / <code>.a</code>", "默认零 libc 纯 syscall 静态单文件（Alpine / Scratch 通跑）"],
+              ["<code>aarch64-linux</code> / <code>riscv64-linux</code>", "ELF64 / <code>.so</code> / <code>.a</code>", "Linux ARM64 与 RISC-V 64（RV64IM）"],
+              ["<code>x86_64-freebsd</code> / <code>aarch64-freebsd</code>", "ELF64（FreeBSD ABI）/ <code>.so</code> / <code>.a</code>", "FreeBSD x86_64 与 ARM64"],
+              ["<code>aarch64-macos</code>", "Mach-O 64 / <code>.dylib</code> / <code>.a</code>", "Apple Silicon macOS（16KB 页对齐 + Ad-hoc SHA-256 签名）"],
+              ["<code>aarch64-android</code> / <code>x86_64-android</code>", "ELF64 <code>.so</code> / <code>.a</code>", "Android 16KB 对齐 Bionic 库（零 NDK）"],
+              ["<code>aarch64-ohos</code>", "ELF64 <code>.so</code> / <code>.a</code>", "OpenHarmony ARM64 musl 原生库"],
+              ["<code>aarch64-ios</code> / <code>aarch64-iossim</code>", "Mach-O 64 <code>.dylib</code> / <code>.a</code>", "iOS 与模拟器（<code>@rpath</code> + <code>__.SYMDEF</code>，零 Xcode）"],
+              ["<code>wasm32-wasi</code> / <code>wasm32-none</code>", "WebAssembly（<code>.wasm</code>）", "WASI Preview1 与浏览器 bare 裸跑模块"],
+              ["<code>riscv32-none</code> / <code>thumbv7em-none</code>", "ELF32（<code>.elf</code>）/ 裸机 <code>.bin</code>", "RISC-V 32（RV32IM）与 ARM Cortex-M（Thumb-2）单片机固件"]
             ]},
-            { code: "bash", title: "单目标与多目标一键编译", src: "# 在 Windows 或 macOS 上直接编译 Linux 二进制：\nlin build . --target x86_64-linux\n# 输出：.lin/bin/x86_64-linux/myapp\n\n# 逗号分隔，一条命令同时编译多个平台：\nlin build . --target x86_64-windows,x86_64-linux,aarch64-macos\n# 输出到各自子目录：.lin/bin/<target>/myapp" },
+            { code: "bash", title: "桌面、移动端、Web 与单片机一键交叉编译", src: "# 在 Windows / macOS 上直出默认零 libc 静态 Linux 二进制：\nlin build . --target x86_64-linux\n\n# 无需 NDK / Xcode，直出移动端原生库：\nlin build mylib --target aarch64-android --shared\nlin build mylib --target aarch64-ios --static\n\n# 直出单片机裸机固件：\nlin build fw --target thumbv7em-none --bare\n\n# 逗号分隔，一条命令同时编译多个平台：\nlin build . --target x86_64-windows,x86_64-linux,aarch64-macos" },
+            { callout: "tip", html: "<strong>零 libc 门禁：</strong><code>x86_64-linux</code> 全运行时程序默认即输出零 libc 静态 ELF64（仅在代码显式声明第三方 C <code>@Extern</code> 时自动回退到动态 <code>libc.so.6</code>）。在 <code>lin.toml</code> 中设置 <code>no_libc = true</code> 或传入 <code>--no-libc</code>，即可将意外引入的外部 C <code>@Extern</code> 拦截为编译错误。" },
             { p: "也可以在 <code>lin.toml</code> 的 <code>[package]</code> 中写明 <code>targets</code>，之后直接运行 <code>lin build</code> 就会自动产出全平台构建：" },
             { code: "toml", title: "lin.toml", src: "[package]\nname = \"myapp\"\nversion = \"0.1.0\"\ntargets = [\"x86_64-windows\", \"x86_64-linux\", \"aarch64-macos\"]" }
           ]
@@ -747,7 +757,7 @@ window.LIN_GUIDE_CHAPTERS = [
           h: "包管理：lin.toml 与 lin.lock",
           blocks: [
             { p: "每个包由根目录的 <code>lin.toml</code> 描述。<code>[dependencies]</code> 支持本地相对路径依赖、Git 远端依赖（可用 <code>tag</code>、<code>branch</code> 或 <code>rev</code> 指定版本，并支持 <code>subdir</code> 指向 Monorepo 子目录），还支持按目标平台生效的条件依赖：" },
-            { code: "toml", title: "lin.toml（完整配置示例）", src: "[package]\nname = \"game_server\"\nversion = \"0.1.0\"\nentry = \"src\"          # 可选，默认为当前目录\n\n[dependencies]\n# 1. 本地同级包依赖\nprotocol = { path = \"../protocol\" }\n\n# 2. Git 远端依赖（支持 tag / branch / rev 与 subdir）\nfast_log = { git = \"https://github.com/example/fast_log.git\", tag = \"v1.2.0\" }\nmonorepo_pkg = { git = \"https://github.com/example/mono.git\", branch = \"main\", subdir = \"packages/math\" }\n\n# 3. 平台条件依赖（仅在对应 --target 下生效）\n[target.x86_64-windows.dependencies]\nwin_audio = { path = \"../win_audio\" }\n\n[target.x86_64-linux.dependencies]\nalsa_audio = { path = \"../alsa_audio\" }" },
+            { code: "toml", title: "lin.toml（完整配置示例）", src: "[package]\nname = \"game_server\"\nversion = \"0.1.0\"\nentry = \"src\"          # 可选，默认为当前目录\n# 可选构建模式与门禁开关：\n# bare = true          # 无 GC / 无运行时裸跑模式（core / HAL / 单片机）\n# unsafe = true        # 包内函数体默认允许 unsafe 操作\n# shared = true        # 默认输出动态库（.dll / .so / .dylib）\n# static = true        # 默认输出静态库（.a / .lib）\n# no_libc = true       # 禁止因第三方 C @Extern 回退到动态 libc\n\n[dependencies]\n# 1. 本地同级包依赖\nprotocol = { path = \"../protocol\" }\n\n# 2. Git 远端依赖（支持 tag / branch / rev 与 subdir）\nfast_log = { git = \"https://github.com/example/fast_log.git\", tag = \"v1.2.0\" }\nmonorepo_pkg = { git = \"https://github.com/example/mono.git\", branch = \"main\", subdir = \"packages/math\" }\n\n# 3. 平台条件依赖（仅在对应 --target 下生效）\n[target.x86_64-windows.dependencies]\nwin_audio = { path = \"../win_audio\" }\n\n[target.x86_64-linux.dependencies]\nalsa_audio = { path = \"../alsa_audio\" }" },
             { h3: "拉取与锁定依赖" },
             { p: "执行 <code>lin fetch</code> 会将 Git 依赖检出到 <code>.lin/deps/&lt;包名&gt;</code>，并把精确的 commit SHA 写入 <code>lin.lock</code>。建议将 <code>lin.lock</code> 提交到 Git 仓库，保证团队成员和 CI 拉取到完全一致的版本（同时把 <code>.lin/</code> 加入 <code>.gitignore</code>）。" },
             { code: "bash", title: "shell", src: "lin fetch\n# fetched 2 dependencies（自动生成/更新 lin.lock）" },
