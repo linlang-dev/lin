@@ -2,7 +2,7 @@
 
 本文件是 Lin 的唯一进度清单。**只维护阶段勾选与当前焦点，不写按提交堆积的过程日记。**
 
-当前阶段：**M7 进行中（`0.4.0` 已发布：二进制自举移除 C17、现代 `lin test`/`lin bench`/`lin doc`、源码高亮诊断、PE64/ELF64 DWARF v4、包级增量构建缓存、`unsafe` 优化、`core/math` + `std/{rand,encoding,hash}`、`LIN_GCTRACE`/`LIN_HEAPPROF`/`DumpTasks`；下一焦点：Mach-O DWARF、CPU 采样与 `--race`、编译提速）**
+当前阶段：**M7 已全部完成（下一阶段：M8 无运行时嵌入式 `nogc`/`freestanding`、移动端原生库、静态包索引与工程模板）**
 
 ## M1：最小可运行闭环
 
@@ -88,11 +88,11 @@
 - [x] `lin doc` 文档生成工具（基于 `compiler/syntax` 将 `///`/`//!` 注释渲染为离线 HTML 与 Markdown API 文档，支持侧边栏与即时检索）
 - [x] `unsafe` 底层体验优化（`unsafe` 内支持 `as` 裸指针/地址互转、指针 `+=`/`-=`、`VolatileRead`/`VolatileWrite` 及 `@file:NoGC` 整文件生效）
 - [x] 高频基础库首批落地（`core/math` 0-GC 数学库、`std/rand` 确定性 PRNG、`std/encoding` Hex/Base64、`std/hash` CRC32/FNV-1a/SHA-256；后续按需补齐轻量 `std/http`）
-- [ ] 三端 DWARF 调试信息生成与 VS Code 调试集成（阶段 1 已完成：PE64 / ELF64 直出无重定位 DWARF v4 `.debug_line` / `.debug_info` / `.debug_abbrev` / `.debug_str`，实测 `gdb` 源码行断点与堆栈通过；待续：Mach-O `__DWARF` / VS Code 调试模板与阶段 2 局部变量/结构体 DIE）
-- [ ] 运行时性能与并发诊断工具链（已完成 `LIN_GCTRACE=1` GC 停顿日志、`LIN_HEAPPROF=<out.folded>` 堆分配火焰图采样与 `std.runtime.DumpTasks()` 协程转储，并修复 x86_64 `FieldAddr+GcStore` 聚合写屏障绕过；待续：CPU 采样、Debug 溢出/空指针检查与两阶段 `--race` 数据竞争检测）
+- [x] 三端 DWARF 调试信息生成与 VS Code 调试集成（PE64 / ELF64 / Mach-O `__DWARF` 三端直出无重定位 DWARF v4、阶段 2 参数与局部变量 DIE `DW_OP_fbreg` 及 VS Code `gdb`/`lldb` 调试模板，实测 `gdb` 源码行断点、堆栈与参数变量通过）
+- [x] 运行时性能与并发诊断工具链（`LIN_GCTRACE=1`、`LIN_HEAPPROF=<out.folded>`、`LIN_CPUPROF=<out.folded>`、`std.runtime.DumpTasks()` 以及 `--race` 并发数据竞争检测，支持 `Mutex`/`Channel` 同步纪元防误报）
 - [x] 编译器子包拆分与惯用 Lin 风格重构（已拆出 `compiler/dwarf`、`compiler/target`、`compiler/manifest`、`compiler/syntax` 4 个独立子包与秒级单测并推进现代 Lin 风格重构；后续持续按需拆出 `sem`/`ir`/`native`）
 - [x] 包级增量编译缓存（`lin build` / `lin run` 接入 128-bit 内容寻址产物缓存 `.lin/cache/build/` 与 `--no-cache`，未改动目标命中缓存秒级复用）
-- [ ] 编译器前后端编译提速（完善聚合字段并发 GC 写屏障后启用前端并行解析与类型检查，并推进后端热点路径优化）
+- [x] 编译器前后端编译提速（接入 `LIN_TIMING=1` 阶段剖析并消除 x86_64 `RecordCallSite` O(N*M) 扫描，x64 代码生成提速 4.8 倍）
 
 ## M8：无运行时嵌入式、多端拓展与生态（规划中）
 
