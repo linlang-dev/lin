@@ -1,14 +1,30 @@
 import dwarf
+import target
 
-/// Builds Linux x86_64 ELF64 dynamic executable bytes in memory: .text, .rdata (.dynstr/.dynsym/.hash/.rela.dyn), .data (.got/.dynamic).
+fun ElfDefaultLibc(spec: target.TargetSpec) -> String {
+	if spec.IsAndroid() || spec.IsOhos() { return "libc.so" }
+	"libc.so.6"
+}
+
+fun ElfInterpStr(spec: target.TargetSpec) -> String {
+	if spec.IsAndroid() { return "/system/bin/linker64" }
+	if spec.IsOhos() {
+		return if spec.arch == .AArch64 { "/lib/ld-musl-aarch64.so.1" } else { "/lib/ld-musl-x86_64.so.1" }
+	}
+	if spec.arch == .AArch64 { return "/lib/ld-linux-aarch64.so.1" }
+	"/lib64/ld-linux-x86-64.so.2"
+}
+
+/// Builds Linux / Android / OHOS x86_64 ELF64 dynamic executable or shared library bytes in memory.
 pub fun LinkELF64Exe(var lk: NatLinker) -> List[U8] {
 	lk.EmitBlockingWrappers()
 	lk.EmitStackMapTables()
 
+	let defaultLibc = ElfDefaultLibc(lk.target)
 	// Group imported externs deterministically by shared library
 	let libOrder: List[String] = []
 	for sym in lk.usedExterns {
-		let lib = lk.externLibs.GetOr(sym, "libc.so.6")
+		let lib = lk.externLibs.GetOr(sym, defaultLibc)
 		var found = false
 		for ex in libOrder {
 			if ex == lib { found = true; break }
@@ -34,6 +50,11 @@ pub fun LinkELF64Exe(var lk: NatLinker) -> List[U8] {
 	for lib in libOrder {
 		libStrOffs.Push(lk.rdata.Len() - dynstrOff)
 		lk.rdata.EmitCStr(lib)
+	}
+	var sonameStrOff = 0
+	if lk.isShared && lk.sharedName != "" {
+		sonameStrOff = lk.rdata.Len() - dynstrOff
+		lk.rdata.EmitCStr(lk.sharedName)
 	}
 	let symStrOffs: List[I64] = []
 	for sym in lk.usedExterns {
@@ -140,13 +161,14 @@ pub fun LinkELF64Exe(var lk: NatLinker) -> List[U8] {
 	}
 	lk.data.AlignTo(8, 0)
 	let dynOff = lk.data.Len()
-	let dynEntryCount = libOrder.Len() + 5 + (if relaSize > 0 { 3 } else { 0 }) + 2
+	let hasSoname = lk.isShared && lk.sharedName != ""
+	let dynEntryCount = libOrder.Len() + (if hasSoname { 1 } else { 0 }) + 5 + (if relaSize > 0 { 3 } else { 0 }) + 2
 	let dynSize = dynEntryCount * 16
 	lk.data.EmitZeros(dynSize)
 
-	// Compute page-aligned file offsets and virtual RVAs (`p_vaddr = ELF_IMAGE_BASE + rva`, `p_offset = rva`)
+	// Compute page-aligned file offsets and virtual RVAs (`p_vaddr = imgBase + rva`, `p_offset = rva`)
 	let pageSize = 0x1000
-	let interpStr = "/lib64/ld-linux-x86-64.so.2"
+	let interpStr = ElfInterpStr(lk.target)
 	let interpOff = 512 // 64 (Ehdr) + 8 * 56 (Phdrs) = 512
 	let interpLen = interpStr.Len() + 1
 
@@ -185,6 +207,11 @@ pub fun LinkELF64Exe(var lk: NatLinker) -> List[U8] {
 	for libOff in libStrOffs {
 		lk.data.Patch64LE(dp, 1) // DT_NEEDED
 		lk.data.Patch64LE(dp + 8, libOff)
+		dp += 16
+	}
+	if hasSoname {
+		lk.data.Patch64LE(dp, 14) // DT_SONAME
+		lk.data.Patch64LE(dp + 8, sonameStrOff)
 		dp += 16
 	}
 	lk.data.Patch64LE(dp, 5) // DT_STRTAB
@@ -409,33 +436,56 @@ fun ReadU32LE(buf: NatBuf, off: I64) -> I64 {
 }
 
 /// Builds Linux AArch64 (`EM_AARCH64 = 183`) ELF64 executable bytes in memory.
-/// Emits a zero-dependency static ELF64 when no external shared libraries are referenced,
-/// or a dynamic ELF64 (`/lib/ld-linux-aarch64.so.1`, `R_AARCH64_GLOB_DAT = 1025`) when `@Extern` symbols are used.
+/// Builds Linux / Android / OHOS AArch64 ELF64 executable or shared library (`ET_DYN` `.so`) bytes in memory.
 pub fun LinkELF64Arm64Exe(var lk: Arm64Linker) -> List[U8] {
 	if lk.fullRuntime {
 		lk.EmitStackMapTables()
 	}
-	let isDyn = lk.usedExterns.Len() > 0
-	let pageSize = 0x1000
-	let interpStr = "/lib/ld-linux-aarch64.so.1"
+	let isDyn = lk.usedExterns.Len() > 0 || lk.isShared
+	let imgBase = if lk.isShared { 0 } else { ELF_IMAGE_BASE }
+	// Android 15+ mandates 16KB ELF segment alignment for AArch64 shared libraries
+	let pageSize = if lk.target.IsAndroid() { 0x4000 } else { 0x1000 }
+	let interpStr = ElfInterpStr(lk.target)
 	let interpOff = 512
 	let interpLen = interpStr.Len() + 1
+	let defaultLibc = ElfDefaultLibc(lk.target)
+
+	let expSyms: List[String] = []
+	if lk.isShared {
+		for ex in lk.exportSyms {
+			if lk.fnAddrs.Has(ex) {
+				expSyms.Push(ex)
+			}
+		}
+	}
+	let nExp = expSyms.Len()
 
 	var dynstrOff = 0
 	var dynstrSize = 0
 	var dynsymOff = 0
+	var expSymTabOff = 0
 	var hashOff = 0
 	var relaOff = 0
 	var relaSize = 0
 	var dynOff = 0
 	var dynSize = 0
+	var sonameStrOff = 0
+	let hasSoname = lk.isShared && lk.sharedName != ""
 	let libStrOffs: List[I64] = []
 	let gotOffs: List[I64] = []
+	let nExterns = lk.usedExterns.Len()
+
+	var nRelAbs = 0
+	if lk.isShared {
+		for rel in lk.asm.relocs {
+			if rel.kind == ARM64_REL_ABS64 { nRelAbs += 1 }
+		}
+	}
 
 	if isDyn {
 		let libOrder: List[String] = []
 		for sym in lk.usedExterns {
-			let lib = lk.externLibs.GetOr(sym, "libc.so.6")
+			let lib = lk.externLibs.GetOr(sym, defaultLibc)
 			var found = false
 			for ex in libOrder {
 				if ex == lib { found = true; break }
@@ -449,10 +499,19 @@ pub fun LinkELF64Arm64Exe(var lk: Arm64Linker) -> List[U8] {
 			libStrOffs.Push(lk.rdata.Len() - dynstrOff)
 			lk.rdata.EmitCStr(lib)
 		}
+		if hasSoname {
+			sonameStrOff = lk.rdata.Len() - dynstrOff
+			lk.rdata.EmitCStr(lk.sharedName)
+		}
 		let symStrOffs: List[I64] = []
 		for sym in lk.usedExterns {
 			symStrOffs.Push(lk.rdata.Len() - dynstrOff)
 			lk.rdata.EmitCStr(sym)
+		}
+		let expStrOffs: List[I64] = []
+		for ex in expSyms {
+			expStrOffs.Push(lk.rdata.Len() - dynstrOff)
+			lk.rdata.EmitCStr(ex)
 		}
 		dynstrSize = lk.rdata.Len() - dynstrOff
 
@@ -460,7 +519,7 @@ pub fun LinkELF64Arm64Exe(var lk: Arm64Linker) -> List[U8] {
 		dynsymOff = lk.rdata.Len()
 		lk.rdata.EmitZeros(24)
 		var si = 0
-		for si < lk.usedExterns.Len() {
+		for si < nExterns {
 			lk.rdata.Emit32LE(symStrOffs[si])
 			lk.rdata.Emit8(0x12) // STB_GLOBAL | STT_FUNC
 			lk.rdata.Emit8(0)
@@ -469,12 +528,23 @@ pub fun LinkELF64Arm64Exe(var lk: Arm64Linker) -> List[U8] {
 			lk.rdata.Emit64LE(0)
 			si += 1
 		}
+		expSymTabOff = lk.rdata.Len()
+		var ei = 0
+		for ei < nExp {
+			lk.rdata.Emit32LE(expStrOffs[ei])
+			lk.rdata.Emit8(0x12) // STB_GLOBAL | STT_FUNC
+			lk.rdata.Emit8(0)
+			lk.rdata.Emit16LE(1) // defined in .text
+			lk.rdata.Emit64LE(0) // patched below
+			lk.rdata.Emit64LE(0)
+			ei += 1
+		}
 
 		lk.rdata.AlignTo(4, 0)
 		hashOff = lk.rdata.Len()
-		let nExterns = lk.usedExterns.Len()
-		let nbucket = if nExterns > 0 { nExterns } else { 1 }
-		let nchain = 1 + nExterns
+		let totalSyms = nExterns + nExp
+		let nbucket = if totalSyms > 0 { totalSyms } else { 1 }
+		let nchain = 1 + totalSyms
 		let buckets: List[I64] = []
 		var bi = 0
 		for bi < nbucket { buckets.Push(0); bi += 1 }
@@ -489,6 +559,14 @@ pub fun LinkELF64Arm64Exe(var lk: Arm64Linker) -> List[U8] {
 			buckets[b] = symIdx
 			si += 1
 		}
+		ei = 0
+		for ei < nExp {
+			let symIdx = 1 + nExterns + ei
+			let b = NatElfHash(expSyms[ei]) % nbucket
+			chains[symIdx] = buckets[b]
+			buckets[b] = symIdx
+			ei += 1
+		}
 		lk.rdata.Emit32LE(nbucket)
 		lk.rdata.Emit32LE(nchain)
 		for bv in buckets { lk.rdata.Emit32LE(bv) }
@@ -496,8 +574,10 @@ pub fun LinkELF64Arm64Exe(var lk: Arm64Linker) -> List[U8] {
 
 		lk.rdata.AlignTo(8, 0)
 		relaOff = lk.rdata.Len()
-		relaSize = nExterns * 24
-		lk.rdata.EmitZeros(relaSize)
+		relaSize = (nExterns + nRelAbs) * 24
+		if relaSize > 0 {
+			lk.rdata.EmitZeros(relaSize)
+		}
 
 		lk.data.AlignTo(8, 0)
 		for sym in lk.usedExterns {
@@ -508,7 +588,7 @@ pub fun LinkELF64Arm64Exe(var lk: Arm64Linker) -> List[U8] {
 		}
 		lk.data.AlignTo(8, 0)
 		dynOff = lk.data.Len()
-		let dynEntryCount = libOrder.Len() + 5 + 3 + 2
+		let dynEntryCount = libOrder.Len() + (if hasSoname { 1 } else { 0 }) + 5 + (if relaSize > 0 { 3 } else { 0 }) + 2
 		dynSize = dynEntryCount * 16
 		lk.data.EmitZeros(dynSize)
 	}
@@ -521,11 +601,17 @@ pub fun LinkELF64Arm64Exe(var lk: Arm64Linker) -> List[U8] {
 	let dataRva = rdataRva + NatAlignUp(rdataVirtSize, pageSize)
 
 	if isDyn {
+		var ei = 0
+		for ei < nExp {
+			let fnOff = lk.fnAddrs.GetOr(expSyms[ei], 0)
+			lk.rdata.Patch64LE(expSymTabOff + ei * 24 + 8, imgBase + textRva + fnOff)
+			ei += 1
+		}
 		// Patch `.rela.dyn` with R_AARCH64_GLOB_DAT (1025)
 		var si = 0
-		for si < lk.usedExterns.Len() {
+		for si < nExterns {
 			let p = relaOff + si * 24
-			lk.rdata.Patch64LE(p + 0, ELF_IMAGE_BASE + dataRva + gotOffs[si])
+			lk.rdata.Patch64LE(p + 0, imgBase + dataRva + gotOffs[si])
 			lk.rdata.Patch64LE(p + 8, ((si + 1) << 32) | 1025)
 			lk.rdata.Patch64LE(p + 16, 0)
 			si += 1
@@ -534,19 +620,25 @@ pub fun LinkELF64Arm64Exe(var lk: Arm64Linker) -> List[U8] {
 		for libOff in libStrOffs {
 			lk.data.Patch64LE(dp, 1); lk.data.Patch64LE(dp + 8, libOff); dp += 16
 		}
-		lk.data.Patch64LE(dp, 5); lk.data.Patch64LE(dp + 8, ELF_IMAGE_BASE + rdataRva + dynstrOff); dp += 16
-		lk.data.Patch64LE(dp, 6); lk.data.Patch64LE(dp + 8, ELF_IMAGE_BASE + rdataRva + dynsymOff); dp += 16
+		if hasSoname {
+			lk.data.Patch64LE(dp, 14); lk.data.Patch64LE(dp + 8, sonameStrOff); dp += 16
+		}
+		lk.data.Patch64LE(dp, 5); lk.data.Patch64LE(dp + 8, imgBase + rdataRva + dynstrOff); dp += 16
+		lk.data.Patch64LE(dp, 6); lk.data.Patch64LE(dp + 8, imgBase + rdataRva + dynsymOff); dp += 16
 		lk.data.Patch64LE(dp, 10); lk.data.Patch64LE(dp + 8, dynstrSize); dp += 16
 		lk.data.Patch64LE(dp, 11); lk.data.Patch64LE(dp + 8, 24); dp += 16
-		lk.data.Patch64LE(dp, 4); lk.data.Patch64LE(dp + 8, ELF_IMAGE_BASE + rdataRva + hashOff); dp += 16
-		lk.data.Patch64LE(dp, 7); lk.data.Patch64LE(dp + 8, ELF_IMAGE_BASE + rdataRva + relaOff); dp += 16
-		lk.data.Patch64LE(dp, 8); lk.data.Patch64LE(dp + 8, relaSize); dp += 16
-		lk.data.Patch64LE(dp, 9); lk.data.Patch64LE(dp + 8, 24); dp += 16
+		lk.data.Patch64LE(dp, 4); lk.data.Patch64LE(dp + 8, imgBase + rdataRva + hashOff); dp += 16
+		if relaSize > 0 {
+			lk.data.Patch64LE(dp, 7); lk.data.Patch64LE(dp + 8, imgBase + rdataRva + relaOff); dp += 16
+			lk.data.Patch64LE(dp, 8); lk.data.Patch64LE(dp + 8, relaSize); dp += 16
+			lk.data.Patch64LE(dp, 9); lk.data.Patch64LE(dp + 8, 24); dp += 16
+		}
 		lk.data.Patch64LE(dp, 21); lk.data.Patch64LE(dp + 8, 0); dp += 16
 		lk.data.Patch64LE(dp, 0); lk.data.Patch64LE(dp + 8, 0)
 	}
 
 	// Resolve all ARM64 relocations
+	var relAbsIdx = 0
 	for rel in lk.asm.relocs {
 		var targetRva = -1
 		if lk.fnAddrs.Has(rel.sym) {
@@ -560,9 +652,9 @@ pub fun LinkELF64Arm64Exe(var lk: Arm64Linker) -> List[U8] {
 			lk.errors.Push("native_arm64: unresolved symbol " + rel.sym)
 			continue
 		}
-		let targetAddr = ELF_IMAGE_BASE + targetRva + rel.addend
+		let targetAddr = imgBase + targetRva + rel.addend
 		let siteRva = (if rel.sec == 0 { textRva } else if rel.sec == 1 { rdataRva } else { dataRva }) + rel.off
-		let siteAddr = ELF_IMAGE_BASE + siteRva
+		let siteAddr = imgBase + siteRva
 		if rel.kind == ARM64_REL_BL26 {
 			let delta = (targetAddr - siteAddr) >> 2
 			lk.asm.code.Patch32LE(rel.off, 0x94000000 | (delta & 0x03FFFFFF))
@@ -582,19 +674,26 @@ pub fun LinkELF64Arm64Exe(var lk: Arm64Linker) -> List[U8] {
 			} else {
 				lk.asm.code.Patch64LE(rel.off, targetAddr)
 			}
+			if lk.isShared {
+				let rp = relaOff + (nExterns + relAbsIdx) * 24
+				lk.rdata.Patch64LE(rp + 0, siteRva)
+				lk.rdata.Patch64LE(rp + 8, 1027) // R_AARCH64_RELATIVE
+				lk.rdata.Patch64LE(rp + 16, targetRva + rel.addend)
+				relAbsIdx += 1
+			}
 		}
 	}
 
-	let phnum = if isDyn { 8 } else { 5 }
+	let phnum = if isDyn { if lk.isShared { 7 } else { 8 } } else { 5 }
 	var elf = NatBuf.New()
 	elf.Emit8(0x7F); elf.Emit8(b'E'); elf.Emit8(b'L'); elf.Emit8(b'F')
 	elf.Emit8(2); elf.Emit8(1); elf.Emit8(1); elf.Emit8(0)
 	elf.EmitZeros(8)
-	elf.Emit16LE(2)   // ET_EXEC
+	elf.Emit16LE(if lk.isShared { 3 } else { 2 }) // ET_DYN or ET_EXEC
 	elf.Emit16LE(183) // EM_AARCH64
 	elf.Emit32LE(1)
 	let startOff = lk.fnAddrs.GetOr("_start", 0)
-	elf.Emit64LE(ELF_IMAGE_BASE + textRva + startOff)
+	elf.Emit64LE(if lk.isShared { 0 } else { imgBase + textRva + startOff })
 	elf.Emit64LE(64)
 	elf.Emit64LE(0)
 	elf.Emit32LE(0)
@@ -606,20 +705,25 @@ pub fun LinkELF64Arm64Exe(var lk: Arm64Linker) -> List[U8] {
 	elf.Emit16LE(0)
 
 	if isDyn {
-		EmitElfPhdr(var elf, 6, 4, 64, ELF_IMAGE_BASE + 64, 448, 448, 8)
-		EmitElfPhdr(var elf, 3, 4, interpOff, ELF_IMAGE_BASE + interpOff, interpLen, interpLen, 1)
-		EmitElfPhdr(var elf, 1, 4, 0, ELF_IMAGE_BASE, pageSize, pageSize, pageSize)
-		EmitElfPhdr(var elf, 1, 5, textRva, ELF_IMAGE_BASE + textRva, textVirtSize, textVirtSize, pageSize)
-		EmitElfPhdr(var elf, 1, 4, rdataRva, ELF_IMAGE_BASE + rdataRva, rdataVirtSize, rdataVirtSize, pageSize)
-		EmitElfPhdr(var elf, 1, 6, dataRva, ELF_IMAGE_BASE + dataRva, dataVirtSize, dataVirtSize, pageSize)
-		EmitElfPhdr(var elf, 2, 6, dataRva + dynOff, ELF_IMAGE_BASE + dataRva + dynOff, dynSize, dynSize, 8)
+		let phdrBytes = phnum * 56
+		EmitElfPhdr(var elf, 6, 4, 64, imgBase + 64, phdrBytes, phdrBytes, 8)
+		if !lk.isShared {
+			EmitElfPhdr(var elf, 3, 4, interpOff, imgBase + interpOff, interpLen, interpLen, 1)
+		}
+		EmitElfPhdr(var elf, 1, 4, 0, imgBase, pageSize, pageSize, pageSize)
+		EmitElfPhdr(var elf, 1, 5, textRva, imgBase + textRva, textVirtSize, textVirtSize, pageSize)
+		EmitElfPhdr(var elf, 1, 4, rdataRva, imgBase + rdataRva, rdataVirtSize, rdataVirtSize, pageSize)
+		EmitElfPhdr(var elf, 1, 6, dataRva, imgBase + dataRva, dataVirtSize, dataVirtSize, pageSize)
+		EmitElfPhdr(var elf, 2, 6, dataRva + dynOff, imgBase + dataRva + dynOff, dynSize, dynSize, 8)
 		EmitElfPhdr(var elf, 0x6474E551, 6, 0, 0, 0, 0, 16)
-		elf.EmitCStr(interpStr)
+		if !lk.isShared {
+			elf.EmitCStr(interpStr)
+		}
 	} else {
-		EmitElfPhdr(var elf, 1, 4, 0, ELF_IMAGE_BASE, pageSize, pageSize, pageSize)
-		EmitElfPhdr(var elf, 1, 5, textRva, ELF_IMAGE_BASE + textRva, textVirtSize, textVirtSize, pageSize)
-		EmitElfPhdr(var elf, 1, 4, rdataRva, ELF_IMAGE_BASE + rdataRva, rdataVirtSize, rdataVirtSize, pageSize)
-		EmitElfPhdr(var elf, 1, 6, dataRva, ELF_IMAGE_BASE + dataRva, dataVirtSize, dataVirtSize, pageSize)
+		EmitElfPhdr(var elf, 1, 4, 0, imgBase, pageSize, pageSize, pageSize)
+		EmitElfPhdr(var elf, 1, 5, textRva, imgBase + textRva, textVirtSize, textVirtSize, pageSize)
+		EmitElfPhdr(var elf, 1, 4, rdataRva, imgBase + rdataRva, rdataVirtSize, rdataVirtSize, pageSize)
+		EmitElfPhdr(var elf, 1, 6, dataRva, imgBase + dataRva, dataVirtSize, dataVirtSize, pageSize)
 		EmitElfPhdr(var elf, 0x6474E551, 6, 0, 0, 0, 0, 16)
 	}
 
@@ -629,9 +733,9 @@ pub fun LinkELF64Arm64Exe(var lk: Arm64Linker) -> List[U8] {
 	for b in lk.rdata.bytes { elf.bytes.Push(b) }
 	elf.AlignTo(pageSize, 0)
 	for b in lk.data.bytes { elf.bytes.Push(b) }
-	let dwarf = dwarf.BuildDwarfSections(lk.debugFuncs, ELF_IMAGE_BASE + textRva)
+	let dwarf = dwarf.BuildDwarfSections(lk.debugFuncs, imgBase + textRva)
 	if dwarf.hasData {
-		AppendElfDwarfSections(var elf, dwarf, textRva, ELF_IMAGE_BASE + textRva, textVirtSize)
+		AppendElfDwarfSections(var elf, dwarf, textRva, imgBase + textRva, textVirtSize)
 	}
 	elf.bytes
 }
