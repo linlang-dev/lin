@@ -433,7 +433,7 @@ document.querySelectorAll(".reveal:not(.in-view)").forEach((el, idx) => {
   observer.observe(el);
 });
 
-const navAnchors = Array.from(document.querySelectorAll(".nav-links a"));
+const navAnchors = Array.from(document.querySelectorAll('.nav-links a[href^="#"]'));
 const sections = navAnchors
   .map((a) => document.querySelector(a.getAttribute("href")))
   .filter(Boolean);
