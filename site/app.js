@@ -376,8 +376,11 @@ function highlightAllSnippets(lang = currentLang) {
   });
 }
 
-function applyLang(lang) {
+function applyLang(lang, persist = false) {
   currentLang = lang;
+  if (persist) {
+    try { localStorage.setItem("lin-site-lang", lang); } catch {}
+  }
   document.documentElement.lang = lang === "en" ? "en" : "zh-CN";
   document.title = lang === "en" ? EN_TITLE : ZH_TITLE;
   langToggle.textContent = lang === "en" ? "中文" : "EN";
@@ -387,6 +390,19 @@ function applyLang(lang) {
     if (dict[key] !== undefined) el.innerHTML = dict[key];
   });
   highlightAllSnippets(lang);
+}
+
+function detectInitialLang() {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const qLang = params.get("lang");
+    if (qLang === "en" || qLang === "zh") return qLang;
+    const saved = localStorage.getItem("lin-site-lang");
+    if (saved === "en" || saved === "zh") return saved;
+  } catch {}
+  const navLangs = (navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || "en"]);
+  const primary = String(navLangs[0] || "en").toLowerCase();
+  return primary.startsWith("zh") ? "zh" : "en";
 }
 
 tabBtns.forEach((btn) => {
@@ -406,7 +422,7 @@ copyBtn.addEventListener("click", async () => {
 });
 
 langToggle.addEventListener("click", () => {
-  applyLang(currentLang === "zh" ? "en" : "zh");
+  applyLang(currentLang === "zh" ? "en" : "zh", true);
 });
 
 document.querySelectorAll(".spotlight").forEach((el) => {
@@ -453,7 +469,12 @@ window.addEventListener(
   { passive: true }
 );
 
-highlightAllSnippets();
+const initialLang = detectInitialLang();
+if (initialLang === "en") {
+  applyLang("en", false);
+} else {
+  highlightAllSnippets("zh");
+}
 renderExample("overview", false);
 
 // --- Serverless WASM32 Playground ---
