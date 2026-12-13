@@ -1,0 +1,1165 @@
+@file:When(BuildTarget.OS == .Linux && BuildTarget.ARCH == .X86_64)
+
+// Pure Lin Linux x86_64 zero-libc syscall implementation of the ~45 POSIX/C/pthread symbols
+// used by `runtime/` and `std/`. Eliminates all `libc.so.6` / `libpthread.so.0` dependencies
+// so Linux x86_64 binaries are 100% statically linked (`not a dynamic executable`).
+
+@Extern("lin_sys_syscall1")
+unsafe fun sys1(nr: I64, a0: I64) -> I64
+
+@Extern("lin_sys_syscall2")
+unsafe fun sys2(nr: I64, a0: I64, a1: I64) -> I64
+
+@Extern("lin_sys_syscall3")
+unsafe fun sys3(nr: I64, a0: I64, a1: I64, a2: I64) -> I64
+
+@Extern("lin_sys_syscall4")
+unsafe fun sys4(nr: I64, a0: I64, a1: I64, a2: I64, a3: I64) -> I64
+
+@Extern("lin_sys_syscall6")
+unsafe fun sys6(nr: I64, a0: I64, a1: I64, a2: I64, a3: I64, a4: I64, a5: I64) -> I64
+
+@Extern("lin_sys_clone_thread")
+unsafe fun sys_clone_thread(fnPtr: I64, arg: I64, stackTop: I64, tlsBase: I64) -> I64
+
+@Extern("lin_sys_envp")
+unsafe fun sys_envp() -> RawPtr[RawPtr[U8]]
+
+@Extern("lin_sys_tls_base")
+unsafe fun sys_tls_base() -> I64
+
+@Extern("__errno_location")
+unsafe fun sys_errno_loc() -> RawPtr[CInt]
+
+@NoGC
+fun SysRet(r: I64) -> I64 {
+	if r < 0 && r >= -4095 {
+		unsafe {
+			*(sys_errno_loc()) = (0 - r) as CInt
+		}
+		return -1
+	}
+	r
+}
+
+// --- Memory & String Primitives ---
+
+@NoGC
+@Export("memcpy")
+pub fun SysMemcpy(dst: RawPtr[CVoid], src: RawPtr[CVoid], n: CSize) -> RawPtr[CVoid] {
+	unsafe {
+		let d = dst.Cast[U8]()
+		let s = src.Cast[U8]()
+		let cnt = n as I64
+		var i = 0
+		for i + 8 <= cnt {
+			*(d + i).Cast[U64]() = *(s + i).Cast[U64]()
+			i += 8
+		}
+		for i < cnt {
+			d[i] = s[i]
+			i += 1
+		}
+		dst
+	}
+}
+
+@NoGC
+@Export("memset")
+pub fun SysMemset(dst: RawPtr[CVoid], val: CInt, n: CSize) -> RawPtr[CVoid] {
+	unsafe {
+		let d = dst.Cast[U8]()
+		let b = (val as I64 & 0xFF) as U8
+		let cnt = n as I64
+		var i = 0
+		for i < cnt {
+			d[i] = b
+			i += 1
+		}
+		dst
+	}
+}
+
+@NoGC
+@Export("memcmp")
+pub fun SysMemcmp(a: RawPtr[CVoid], b: RawPtr[CVoid], n: CSize) -> CInt {
+	unsafe {
+		let pa = a.Cast[U8]()
+		let pb = b.Cast[U8]()
+		let cnt = n as I64
+		var i = 0
+		for i < cnt {
+			let ca = pa[i] as I64
+			let cb = pb[i] as I64
+			if ca != cb { return (ca - cb) as CInt }
+			i += 1
+		}
+		0 as CInt
+	}
+}
+
+@NoGC
+@Export("strlen")
+pub fun SysStrlen(s: RawPtr[CChar]) -> CSize {
+	unsafe {
+		if s.IsNull() { return 0 as CSize }
+		let p = s.Cast[U8]()
+		var i = 0
+		for p[i] != 0 as U8 { i += 1 }
+		i as CSize
+	}
+}
+
+// --- Virtual Memory & General Allocator (mmap-backed) ---
+
+@NoGC
+@Export("mmap")
+pub fun SysMmap(addr: RawPtr[CVoid], length: CSize, prot: CInt, flags: CInt, fd: CInt, off: I64) -> RawPtr[CVoid] {
+	unsafe {
+		let r = sys6(9, addr.Addr() as I64, length as I64, prot as I64, flags as I64, fd as I64, off)
+		if r < 0 && r >= -4095 {
+			*(sys_errno_loc()) = (0 - r) as CInt
+			return RawPtr[CVoid].FromAddr((-1) as U64)
+		}
+		RawPtr[CVoid].FromAddr(r as U64)
+	}
+}
+
+@NoGC
+@Export("munmap")
+pub fun SysMunmap(addr: RawPtr[CVoid], length: CSize) -> CInt {
+	unsafe SysRet(sys2(11, addr.Addr() as I64, length as I64)) as CInt
+}
+
+@NoGC
+@Export("mprotect")
+pub fun SysMprotect(addr: RawPtr[CVoid], length: CSize, prot: CInt) -> CInt {
+	unsafe SysRet(sys3(10, addr.Addr() as I64, length as I64, prot as I64)) as CInt
+}
+
+// Simple thread-safe mmap-backed allocator for small/medium temporary C allocations (GC objects use native_gc.lin)
+unsafe var gSysAllocLock: I64 = 0
+unsafe var gSysBumpCur: I64 = 0
+unsafe var gSysBumpEnd: I64 = 0
+
+@NoGC
+fun SysSpinLock(lockPtr: RawPtr[I64]) {
+	unsafe {
+		for !LinNatAtomicCasI64(lockPtr, 0, 1) {
+			_ = sys1(24, 0) // SYS_sched_yield
+		}
+	}
+}
+
+@NoGC
+fun SysSpinUnlock(lockPtr: RawPtr[I64]) {
+	unsafe LinNatAtomicStoreI64(lockPtr, 0)
+}
+
+@NoGC
+@Export("calloc")
+pub fun SysCalloc(nmemb: CSize, size: CSize) -> RawPtr[CVoid] {
+	unsafe {
+		let total = (nmemb as I64) * (size as I64)
+		let req = if total <= 0 { 16 } else { (total + 15) & -16 }
+		// Header: [0] = allocSize (I64), [8] = isMmap (1 = mmap, 0 = bump)
+		if req >= 32768 {
+			let mapSz = ((req + 16) + 4095) & -4096
+			let p = sys6(9, 0, mapSz, 3, 0x22, -1, 0)
+			if p < 0 && p >= -4095 { return RawPtr.Null() }
+			let hdr = RawPtr[I64].FromAddr(p as U64)
+			hdr[0] = mapSz
+			hdr[1] = 1
+			return RawPtr[CVoid].FromAddr((p + 16) as U64)
+		}
+		SysSpinLock(&gSysAllocLock)
+		if gSysBumpCur + req + 16 > gSysBumpEnd {
+			let chunkSz = 262144 // 256KB zeroed chunk from kernel
+			let p = sys6(9, 0, chunkSz, 3, 0x22, -1, 0)
+			if p < 0 && p >= -4095 {
+				SysSpinUnlock(&gSysAllocLock)
+				return RawPtr.Null()
+			}
+			gSysBumpCur = p
+			gSysBumpEnd = p + chunkSz
+		}
+		let base = gSysBumpCur
+		gSysBumpCur = base + req + 16
+		SysSpinUnlock(&gSysAllocLock)
+		let hdr = RawPtr[I64].FromAddr(base as U64)
+		hdr[0] = req
+		hdr[1] = 0
+		RawPtr[CVoid].FromAddr((base + 16) as U64)
+	}
+}
+
+@NoGC
+@Export("free")
+pub fun SysFree(ptr: RawPtr[CVoid]) {
+	unsafe {
+		if ptr.IsNull() { return }
+		let hdr = RawPtr[I64].FromAddr((ptr.Addr() as I64 - 16) as U64)
+		if hdr[1] == 1 {
+			let mapSz = hdr[0]
+			_ = sys2(11, hdr.Addr() as I64, mapSz)
+		}
+	}
+}
+
+@NoGC
+@Export("realloc")
+pub fun SysRealloc(ptr: RawPtr[CVoid], newSize: CSize) -> RawPtr[CVoid] {
+	unsafe {
+		if ptr.IsNull() { return SysCalloc(1 as CSize, newSize) }
+		let hdr = RawPtr[I64].FromAddr((ptr.Addr() as I64 - 16) as U64)
+		let oldSz = if hdr[1] == 1 { hdr[0] - 16 } else { hdr[0] }
+		let nSz = newSize as I64
+		if nSz <= oldSz { return ptr }
+		let np = SysCalloc(1 as CSize, newSize)
+		if np.IsNull() { return RawPtr.Null() }
+		_ = SysMemcpy(np, ptr, oldSz as CSize)
+		SysFree(ptr)
+		np
+	}
+}
+
+// --- Process, Time, Env, System ---
+
+@NoGC
+@Export("exit")
+pub fun SysExit(code: CInt) {
+	unsafe { _ = sys1(231, code as I64) }
+}
+
+@NoGC
+@Export("abort")
+pub fun SysAbort() {
+	unsafe { _ = sys1(231, 134) }
+}
+
+@NoGC
+@Export("atexit")
+pub fun SysAtExit(fnPtr: RawPtr[CVoid]) -> CInt {
+	_ = fnPtr
+	0 as CInt
+}
+
+@NoGC
+@Export("clock_gettime")
+pub fun SysClockGettime(clkId: CInt, ts: RawPtr[I64]) -> CInt {
+	unsafe SysRet(sys2(228, clkId as I64, ts.Addr() as I64)) as CInt
+}
+
+@NoGC
+@Export("usleep")
+pub fun SysUsleep(usec: CUInt) -> CInt {
+	unsafe {
+		var ts: Array[I64, 2] = Array.Zero()
+		let u = usec as I64
+		ts[0] = u / 1000000
+		ts[1] = (u % 1000000) * 1000
+		SysRet(sys2(35, ts.AsRawPtr().Addr() as I64, 0)) as CInt
+	}
+}
+
+@NoGC
+@Export("sched_yield")
+pub fun SysSchedYield() -> CInt {
+	unsafe SysRet(sys1(24, 0)) as CInt
+}
+
+@NoGC
+@Export("sysconf")
+pub fun SysSysconf(name: CInt) -> I64 {
+	unsafe {
+		if (name as I64) == 84 {
+			// _SC_NPROCESSORS_ONLN via SYS_sched_getaffinity(204)
+			var mask: Array[U64, 16] = Array.Zero()
+			let r = sys3(204, 0, 128, mask.AsRawPtr().Addr() as I64)
+			if r > 0 {
+				var cnt = 0
+				var i = 0
+				for i < 16 {
+					var v = mask[i]
+					for v != 0 as U64 {
+						cnt += (v & (1 as U64)) as I64
+						v = v >> (1 as U64)
+					}
+					i += 1
+				}
+				if cnt > 0 { return cnt }
+			}
+			return 2
+		}
+		if (name as I64) == 30 { return 4096 } // _SC_PAGESIZE
+		-1
+	}
+}
+
+@NoGC
+@Export("getenv")
+pub fun SysGetenv(name: RawPtr[CChar]) -> RawPtr[CChar] {
+	unsafe {
+		if name.IsNull() { return RawPtr.Null() }
+		let envp = sys_envp()
+		if envp.IsNull() { return RawPtr.Null() }
+		let np = name.Cast[U8]()
+		let nlen = SysStrlen(name) as I64
+		var i = 0
+		for true {
+			let entry = envp[i]
+			if entry.IsNull() { break }
+			var eq = true
+			var j = 0
+			for j < nlen {
+				if entry[j] != np[j] { eq = false; break }
+				j += 1
+			}
+			if eq && entry[nlen] == b'=' {
+				return (entry + nlen + 1).Cast[CChar]()
+			}
+			i += 1
+		}
+		RawPtr.Null()
+	}
+}
+
+@NoGC
+@Export("system")
+pub fun SysSystem(cmd: RawPtr[CChar]) -> CInt {
+	unsafe {
+		if cmd.IsNull() { return 1 as CInt }
+		let pid = sys1(57, 0) // SYS_fork
+		if pid < 0 { return (-1) as CInt }
+		if pid == 0 {
+			// Child: execve("/bin/sh", ["/bin/sh", "-c", cmd, NULL], envp)
+			var argv: Array[I64, 4] = Array.Zero()
+			let sh = CStr("/bin/sh")
+			let dashC = CStr("-c")
+			argv[0] = sh.Addr() as I64
+			argv[1] = dashC.Addr() as I64
+			argv[2] = cmd.Addr() as I64
+			argv[3] = 0
+			let envp = sys_envp()
+			_ = sys3(59, sh.Addr() as I64, argv.AsRawPtr().Addr() as I64, envp.Addr() as I64)
+			_ = sys1(231, 127)
+		}
+		var status: CInt = 0 as CInt
+		for true {
+			let wr = sys4(61, pid, (&status).Addr() as I64, 0, 0) // SYS_wait4
+			if wr == -4 { continue } // EINTR
+			if wr < 0 { return (-1) as CInt }
+			break
+		}
+		status
+	}
+}
+
+// --- POSIX File, Directory, and Stdio Wrappers ---
+
+@NoGC
+@Export("read")
+pub fun SysRead(fd: CInt, buf: RawPtr[CVoid], count: CSize) -> CSSize {
+	unsafe SysRet(sys3(0, fd as I64, buf.Addr() as I64, count as I64)) as CSSize
+}
+
+@NoGC
+@Export("write")
+pub fun SysWrite(fd: CInt, buf: RawPtr[CVoid], count: CSize) -> CSSize {
+	unsafe SysRet(sys3(1, fd as I64, buf.Addr() as I64, count as I64)) as CSSize
+}
+
+@NoGC
+@Export("close")
+pub fun SysClose(fd: CInt) -> CInt {
+	unsafe SysRet(sys1(3, fd as I64)) as CInt
+}
+
+@NoGC
+@Export("fcntl")
+pub fun SysFcntl(fd: CInt, cmd: CInt, arg: CInt) -> CInt {
+	unsafe SysRet(sys3(72, fd as I64, cmd as I64, arg as I64)) as CInt
+}
+
+@NoGC
+@Export("mkdir")
+pub fun SysMkdir(path: RawPtr[CChar], mode: CUInt) -> CInt {
+	unsafe SysRet(sys2(83, path.Addr() as I64, mode as I64)) as CInt
+}
+
+@NoGC
+@Export("remove")
+pub fun SysRemove(path: RawPtr[CChar]) -> CInt {
+	unsafe {
+		let r = sys1(87, path.Addr() as I64) // SYS_unlink
+		if r == 0 { return 0 as CInt }
+		if r == -21 {
+			// EISDIR -> try rmdir
+			return SysRet(sys1(84, path.Addr() as I64)) as CInt
+		}
+		SysRet(r) as CInt
+	}
+}
+
+@ReprC
+struct SysFile {
+	pub fd: I64
+	pub eof: I64
+}
+
+@NoGC
+@Export("fopen")
+pub fun SysFopen(path: RawPtr[CChar], mode: RawPtr[CChar]) -> RawPtr[CVoid] {
+	unsafe {
+		if path.IsNull() || mode.IsNull() { return RawPtr.Null() }
+		let mp = mode.Cast[U8]()
+		let c0 = mp[0]
+		var flags = 0 // O_RDONLY
+		if c0 == b'w' {
+			flags = 0x241 // O_WRONLY (1) | O_CREAT (0x40) | O_TRUNC (0x200)
+		} else if c0 == b'a' {
+			flags = 0x441 // O_WRONLY (1) | O_CREAT (0x40) | O_APPEND (0x400)
+		} else if c0 == b'r' {
+			if mp[1] == b'+' || (mp[1] == b'b' && mp[2] == b'+') { flags = 2 }
+		}
+		let fd = sys4(257, -100, path.Addr() as I64, flags, 0x1A4) // SYS_openat(AT_FDCWD, path, flags, 0644)
+		if fd < 0 {
+			_ = SysRet(fd)
+			return RawPtr.Null()
+		}
+		let f = SysCalloc(1 as CSize, SizeOf[SysFile]() as CSize).Cast[SysFile]()
+		if f.IsNull() { _ = sys1(3, fd); return RawPtr.Null() }
+		f->fd = fd
+		f->eof = 0
+		f.Cast[CVoid]()
+	}
+}
+
+@NoGC
+@Export("fread")
+pub fun SysFread(ptr: RawPtr[CVoid], size: CSize, nmemb: CSize, stream: RawPtr[CVoid]) -> CSize {
+	unsafe {
+		if stream.IsNull() { return 0 as CSize }
+		let f = stream.Cast[SysFile]()
+		let esz = size as I64
+		let total = esz * (nmemb as I64)
+		if total <= 0 { return 0 as CSize }
+		var got = 0
+		for got < total {
+			let r = sys3(0, f->fd, (ptr.Addr() as I64) + got, total - got)
+			if r == -4 { continue }
+			if r <= 0 {
+				if r == 0 { f->eof = 1 }
+				break
+			}
+			got += r
+		}
+		(got / esz) as CSize
+	}
+}
+
+@NoGC
+@Export("fwrite")
+pub fun SysFwrite(ptr: RawPtr[CVoid], size: CSize, nmemb: CSize, stream: RawPtr[CVoid]) -> CSize {
+	unsafe {
+		if stream.IsNull() { return 0 as CSize }
+		let f = stream.Cast[SysFile]()
+		let esz = size as I64
+		let total = esz * (nmemb as I64)
+		if total <= 0 { return 0 as CSize }
+		var sent = 0
+		for sent < total {
+			let r = sys3(1, f->fd, (ptr.Addr() as I64) + sent, total - sent)
+			if r == -4 { continue }
+			if r <= 0 { break }
+			sent += r
+		}
+		(sent / esz) as CSize
+	}
+}
+
+@NoGC
+@Export("fseek")
+pub fun SysFseek(stream: RawPtr[CVoid], offset: CLong, whence: CInt) -> CInt {
+	unsafe {
+		if stream.IsNull() { return (-1) as CInt }
+		let f = stream.Cast[SysFile]()
+		let r = sys3(8, f->fd, offset as I64, whence as I64) // SYS_lseek
+		if r < 0 { _ = SysRet(r); return (-1) as CInt }
+		f->eof = 0
+		0 as CInt
+	}
+}
+
+@NoGC
+@Export("ftell")
+pub fun SysFtell(stream: RawPtr[CVoid]) -> CLong {
+	unsafe {
+		if stream.IsNull() { return (-1) as CLong }
+		let f = stream.Cast[SysFile]()
+		SysRet(sys3(8, f->fd, 0, 1)) as CLong // SEEK_CUR = 1
+	}
+}
+
+@NoGC
+@Export("fclose")
+pub fun SysFclose(stream: RawPtr[CVoid]) -> CInt {
+	unsafe {
+		if stream.IsNull() { return 0 as CInt }
+		let f = stream.Cast[SysFile]()
+		let r = SysRet(sys1(3, f->fd)) as CInt
+		SysFree(stream)
+		r
+	}
+}
+
+@NoGC
+@Export("fflush")
+pub fun SysFflush(stream: RawPtr[CVoid]) -> CInt {
+	_ = stream
+	0 as CInt
+}
+
+// Directory iteration via SYS_getdents64 (217)
+// Note: linux_dirent64 layout has d_ino(8) + d_off(8) + d_reclen(2) + d_type(1) + d_name[...],
+// so d_name is at offset 19 — exact match with `UnixDirentNameOff() == 19` in runtime/platform.lin!
+@ReprC
+struct SysDir {
+	pub fd: I64
+	pub pos: I64
+	pub len: I64
+	pub buf: Array[U8, 4096]
+}
+
+@NoGC
+@Export("opendir")
+pub fun SysOpendir(path: RawPtr[CChar]) -> RawPtr[CVoid] {
+	unsafe {
+		if path.IsNull() { return RawPtr.Null() }
+		// O_RDONLY | O_DIRECTORY (0x10000) | O_CLOEXEC (0x80000)
+		let fd = sys4(257, -100, path.Addr() as I64, 0x90000, 0)
+		if fd < 0 { _ = SysRet(fd); return RawPtr.Null() }
+		let d = SysCalloc(1 as CSize, SizeOf[SysDir]() as CSize).Cast[SysDir]()
+		if d.IsNull() { _ = sys1(3, fd); return RawPtr.Null() }
+		d->fd = fd
+		d->pos = 0
+		d->len = 0
+		d.Cast[CVoid]()
+	}
+}
+
+@NoGC
+@Export("readdir")
+pub fun SysReaddir(dirPtr: RawPtr[CVoid]) -> RawPtr[CVoid] {
+	unsafe {
+		if dirPtr.IsNull() { return RawPtr.Null() }
+		let d = dirPtr.Cast[SysDir]()
+		if d->pos >= d->len {
+			let n = sys3(217, d->fd, d->buf.AsRawPtr().Addr() as I64, 4096) // SYS_getdents64
+			if n <= 0 { return RawPtr.Null() }
+			d->pos = 0
+			d->len = n
+		}
+		let ent = d->buf.AsRawPtr() + d->pos
+		let reclen = (ent[16] as I64) | ((ent[17] as I64) << 8)
+		if reclen <= 0 { d->pos = d->len; return RawPtr.Null() }
+		d->pos += reclen
+		ent.Cast[CVoid]()
+	}
+}
+
+@NoGC
+@Export("closedir")
+pub fun SysClosedir(dirPtr: RawPtr[CVoid]) -> CInt {
+	unsafe {
+		if dirPtr.IsNull() { return 0 as CInt }
+		let d = dirPtr.Cast[SysDir]()
+		let r = SysRet(sys1(3, d->fd)) as CInt
+		SysFree(dirPtr)
+		r
+	}
+}
+
+// --- Networking & Epoll (1:1 Linux Syscalls) ---
+
+@NoGC
+@Export("socket")
+pub fun SysSocket(domain: CInt, sockType: CInt, proto: CInt) -> CInt {
+	unsafe SysRet(sys3(41, domain as I64, sockType as I64, proto as I64)) as CInt
+}
+
+@NoGC
+@Export("bind")
+pub fun SysBind(fd: CInt, addr: RawPtr[CVoid], addrLen: CUInt) -> CInt {
+	unsafe SysRet(sys3(49, fd as I64, addr.Addr() as I64, addrLen as I64)) as CInt
+}
+
+@NoGC
+@Export("listen")
+pub fun SysListen(fd: CInt, backlog: CInt) -> CInt {
+	unsafe SysRet(sys2(50, fd as I64, backlog as I64)) as CInt
+}
+
+@NoGC
+@Export("accept")
+pub fun SysAccept(fd: CInt, addr: RawPtr[CVoid], addrLen: RawPtr[CUInt]) -> CInt {
+	unsafe SysRet(sys3(43, fd as I64, addr.Addr() as I64, addrLen.Addr() as I64)) as CInt
+}
+
+@NoGC
+@Export("connect")
+pub fun SysConnect(fd: CInt, addr: RawPtr[CVoid], addrLen: CUInt) -> CInt {
+	unsafe SysRet(sys3(42, fd as I64, addr.Addr() as I64, addrLen as I64)) as CInt
+}
+
+@NoGC
+@Export("recv")
+pub fun SysRecv(fd: CInt, buf: RawPtr[CVoid], len: CSize, flags: CInt) -> CSSize {
+	unsafe SysRet(sys6(45, fd as I64, buf.Addr() as I64, len as I64, flags as I64, 0, 0)) as CSSize
+}
+
+@NoGC
+@Export("send")
+pub fun SysSend(fd: CInt, buf: RawPtr[CVoid], len: CSize, flags: CInt) -> CSSize {
+	unsafe SysRet(sys6(44, fd as I64, buf.Addr() as I64, len as I64, flags as I64, 0, 0)) as CSSize
+}
+
+@NoGC
+@Export("getsockname")
+pub fun SysGetsockname(fd: CInt, addr: RawPtr[CVoid], addrLen: RawPtr[CUInt]) -> CInt {
+	unsafe SysRet(sys3(51, fd as I64, addr.Addr() as I64, addrLen.Addr() as I64)) as CInt
+}
+
+@NoGC
+@Export("epoll_create1")
+pub fun SysEpollCreate1(flags: CInt) -> CInt {
+	unsafe SysRet(sys1(291, flags as I64)) as CInt
+}
+
+@NoGC
+@Export("epoll_ctl")
+pub fun SysEpollCtl(epfd: CInt, op: CInt, fd: CInt, ev: RawPtr[U8]) -> CInt {
+	unsafe SysRet(sys4(233, epfd as I64, op as I64, fd as I64, ev.Addr() as I64)) as CInt
+}
+
+@NoGC
+@Export("epoll_wait")
+pub fun SysEpollWait(epfd: CInt, events: RawPtr[U8], maxEvents: CInt, timeoutMs: CInt) -> CInt {
+	unsafe SysRet(sys6(281, epfd as I64, events.Addr() as I64, maxEvents as I64, timeoutMs as I64, 0, 0)) as CInt
+}
+
+@NoGC
+@Export("eventfd")
+pub fun SysEventfd(initVal: U32, flags: CInt) -> CInt {
+	unsafe SysRet(sys2(290, initVal as I64, flags as I64)) as CInt
+}
+
+// --- Pure Linux clone + futex Threading & Synchronization ---
+// Futex ops: FUTEX_WAIT_PRIVATE = 128, FUTEX_WAKE_PRIVATE = 129
+
+@NoGC
+@Export("pthread_mutex_init")
+pub fun SysMutexInit(m: RawPtr[CVoid], attr: RawPtr[CVoid]) -> CInt {
+	_ = attr
+	unsafe {
+		if !m.IsNull() {
+			*(m.Cast[I64]()) = 0
+		}
+		0 as CInt
+	}
+}
+
+@NoGC
+@Export("pthread_mutex_destroy")
+pub fun SysMutexDestroy(m: RawPtr[CVoid]) -> CInt {
+	_ = m
+	0 as CInt
+}
+
+@NoGC
+@Export("pthread_mutex_lock")
+pub fun SysMutexLock(m: RawPtr[CVoid]) -> CInt {
+	unsafe {
+		let p = m.Cast[I64]()
+		// 0 = unlocked, 1 = locked uncontended, 2 = locked with waiters
+		if LinNatAtomicCasI64(p, 0, 1) { return 0 as CInt }
+		for true {
+			let cur = LinNatAtomicLoadI64(p)
+			if cur == 0 {
+				if LinNatAtomicCasI64(p, 0, 2) { return 0 as CInt }
+				continue
+			}
+			if cur == 1 {
+				_ = LinNatAtomicCasI64(p, 1, 2)
+			}
+			_ = sys4(202, p.Addr() as I64, 128, 2, 0) // FUTEX_WAIT_PRIVATE(p, 2, NULL)
+		}
+		0 as CInt
+	}
+}
+
+@NoGC
+@Export("pthread_mutex_unlock")
+pub fun SysMutexUnlock(m: RawPtr[CVoid]) -> CInt {
+	unsafe {
+		let p = m.Cast[I64]()
+		let prev = LinNatAtomicLoadI64(p)
+		LinNatAtomicStoreI64(p, 0)
+		if prev == 2 {
+			_ = sys4(202, p.Addr() as I64, 129, 1, 0) // FUTEX_WAKE_PRIVATE(p, 1)
+		}
+		0 as CInt
+	}
+}
+
+@NoGC
+@Export("pthread_cond_init")
+pub fun SysCondInit(c: RawPtr[CVoid], attr: RawPtr[CVoid]) -> CInt {
+	_ = attr
+	unsafe {
+		if !c.IsNull() { *(c.Cast[I64]()) = 0 }
+		0 as CInt
+	}
+}
+
+@NoGC
+@Export("pthread_cond_destroy")
+pub fun SysCondDestroy(c: RawPtr[CVoid]) -> CInt {
+	_ = c
+	0 as CInt
+}
+
+@NoGC
+@Export("pthread_cond_signal")
+pub fun SysCondSignal(c: RawPtr[CVoid]) -> CInt {
+	unsafe {
+		let p = c.Cast[I64]()
+		for true {
+			let v = LinNatAtomicLoadI64(p)
+			if LinNatAtomicCasI64(p, v, (v + 1) & 0x7FFFFFFF) { break }
+		}
+		_ = sys4(202, p.Addr() as I64, 129, 1, 0)
+		0 as CInt
+	}
+}
+
+@NoGC
+@Export("pthread_cond_broadcast")
+pub fun SysCondBroadcast(c: RawPtr[CVoid]) -> CInt {
+	unsafe {
+		let p = c.Cast[I64]()
+		for true {
+			let v = LinNatAtomicLoadI64(p)
+			if LinNatAtomicCasI64(p, v, (v + 1) & 0x7FFFFFFF) { break }
+		}
+		_ = sys4(202, p.Addr() as I64, 129, 0x7FFFFFFF, 0)
+		0 as CInt
+	}
+}
+
+@NoGC
+@Export("pthread_cond_wait")
+pub fun SysCondWait(c: RawPtr[CVoid], m: RawPtr[CVoid]) -> CInt {
+	unsafe {
+		let p = c.Cast[I64]()
+		let seq = LinNatAtomicLoadI64(p)
+		_ = SysMutexUnlock(m)
+		_ = sys4(202, p.Addr() as I64, 128, seq, 0)
+		_ = SysMutexLock(m)
+		0 as CInt
+	}
+}
+
+@NoGC
+@Export("pthread_cond_timedwait")
+pub fun SysCondTimedWait(c: RawPtr[CVoid], m: RawPtr[CVoid], absTs: RawPtr[I64]) -> CInt {
+	unsafe {
+		let p = c.Cast[I64]()
+		let seq = LinNatAtomicLoadI64(p)
+		_ = SysMutexUnlock(m)
+		// Convert CLOCK_REALTIME absTs to relative timeout for FUTEX_WAIT_PRIVATE
+		var now: Array[I64, 2] = Array.Zero()
+		_ = sys2(228, 0, now.AsRawPtr().Addr() as I64)
+		var rel: Array[I64, 2] = Array.Zero()
+		var dSec = absTs[0] - now[0]
+		var dNs = absTs[1] - now[1]
+		if dNs < 0 { dSec -= 1; dNs += 1000000000 }
+		var r: I64 = -110 // ETIMEDOUT
+		if dSec > 0 || (dSec == 0 && dNs > 0) {
+			rel[0] = dSec
+			rel[1] = dNs
+			r = sys4(202, p.Addr() as I64, 128, seq, rel.AsRawPtr().Addr() as I64)
+		}
+		_ = SysMutexLock(m)
+		if r == -110 { return 110 as CInt }
+		0 as CInt
+	}
+}
+
+@ReprC
+struct SysThreadStart {
+	pub userFn: CFunc[(RawPtr[CVoid]) -> RawPtr[CVoid]]
+	pub userArg: RawPtr[CVoid]
+	pub doneFlag: I64
+}
+
+@NoGC
+fun SysThreadTrampoline(startPtr: RawPtr[SysThreadStart]) {
+	unsafe {
+		let fnVal = startPtr->userFn
+		_ = fnVal(startPtr->userArg)
+		LinNatAtomicStoreI64(&startPtr->doneFlag, 1)
+		_ = sys4(202, (&startPtr->doneFlag).Addr() as I64, 129, 0x7FFFFFFF, 0)
+	}
+}
+
+@NoGC
+@Export("pthread_create")
+pub fun SysPthreadCreate(outTid: RawPtr[U64], attr: RawPtr[CVoid], startRoutine: CFunc[(RawPtr[CVoid]) -> RawPtr[CVoid]], arg: RawPtr[CVoid]) -> CInt {
+	_ = attr
+	unsafe {
+		let stackSz = 2097152 // 2MB OS thread stack
+		let stackBase = sys6(9, 0, stackSz, 3, 0x22, -1, 0)
+		if stackBase < 0 && stackBase >= -4095 { return 12 as CInt }
+		let tlsPage = sys6(9, 0, 4096, 3, 0x22, -1, 0)
+		if tlsPage < 0 && tlsPage >= -4095 {
+			_ = sys2(11, stackBase, stackSz)
+			return 12 as CInt
+		}
+		// tls[0] = tlsPage (self-pointer for fs:[0])
+		*(RawPtr[I64].FromAddr(tlsPage as U64)) = tlsPage
+		let st = SysCalloc(1 as CSize, SizeOf[SysThreadStart]() as CSize).Cast[SysThreadStart]()
+		st->userFn = startRoutine
+		st->userArg = arg
+		st->doneFlag = 0
+		let tramp = CFunc.Of(SysThreadTrampoline).Addr() as I64
+		let tid = sys_clone_thread(tramp, st.Addr() as I64, stackBase + stackSz, tlsPage)
+		if tid < 0 {
+			_ = sys2(11, stackBase, stackSz)
+			_ = sys2(11, tlsPage, 4096)
+			return 11 as CInt
+		}
+		if !outTid.IsNull() {
+			*outTid = st.Addr()
+		}
+		0 as CInt
+	}
+}
+
+@NoGC
+@Export("pthread_join")
+pub fun SysPthreadJoin(handle: U64, retVal: RawPtr[RawPtr[CVoid]]) -> CInt {
+	_ = retVal
+	unsafe {
+		if handle == 0 as U64 { return 0 as CInt }
+		let st = RawPtr[SysThreadStart].FromAddr(handle)
+		for LinNatAtomicLoadI64(&st->doneFlag) == 0 {
+			_ = sys4(202, (&st->doneFlag).Addr() as I64, 128, 0, 0)
+		}
+		0 as CInt
+	}
+}
+
+unsafe var gSysPthreadKeySeq: I64 = 3 // slots 0..2 reserved in TLS block
+
+@NoGC
+@Export("pthread_key_create")
+pub fun SysPthreadKeyCreate(outKey: RawPtr[CUInt], dtor: RawPtr[CVoid]) -> CInt {
+	_ = dtor
+	unsafe {
+		SysSpinLock(&gSysAllocLock)
+		let k = gSysPthreadKeySeq
+		if gSysPthreadKeySeq < 60 { gSysPthreadKeySeq += 1 }
+		SysSpinUnlock(&gSysAllocLock)
+		if !outKey.IsNull() { *outKey = k as CUInt }
+		0 as CInt
+	}
+}
+
+@NoGC
+@Export("pthread_setspecific")
+pub fun SysPthreadSetSpecific(key: CUInt, val: RawPtr[CVoid]) -> CInt {
+	unsafe {
+		let k = key as I64
+		if k >= 3 && k < 64 {
+			let tls = RawPtr[I64].FromAddr(sys_tls_base() as U64)
+			tls[k] = val.Addr() as I64
+		}
+		0 as CInt
+	}
+}
+
+@NoGC
+@Export("pthread_once")
+pub fun SysPthreadOnce(onceCtrl: RawPtr[CInt], initFn: CFunc[() -> Unit]) -> CInt {
+	unsafe {
+		let p = onceCtrl.Cast[I64]()
+		if LinNatAtomicCasI64(p, 0, 1) {
+			initFn()
+		}
+		0 as CInt
+	}
+}
+
+// --- Pure Lin Variadic Format Engine (snprintf / printf) ---
+
+@NoGC
+fun SysFmtAppendByte(buf: RawPtr[U8], maxLen: I64, pos: RawPtr[I64], ch: U8) {
+	unsafe {
+		let cur = *pos
+		if cur < maxLen {
+			buf[cur] = ch
+		}
+		*pos = cur + 1
+	}
+}
+
+@NoGC
+fun SysFmtAppendSlice(buf: RawPtr[U8], maxLen: I64, pos: RawPtr[I64], s: RawPtr[U8], slen: I64, width: I64, leftAlign: Bool) {
+	unsafe {
+		let pad = if width > slen { width - slen } else { 0 }
+		if !leftAlign {
+			var pi = 0
+			for pi < pad { SysFmtAppendByte(buf, maxLen, pos, b' '); pi += 1 }
+		}
+		var i = 0
+		for i < slen { SysFmtAppendByte(buf, maxLen, pos, s[i]); i += 1 }
+		if leftAlign {
+			var pi = 0
+			for pi < pad { SysFmtAppendByte(buf, maxLen, pos, b' '); pi += 1 }
+		}
+	}
+}
+
+@NoGC
+fun SysFmtNextGp(gpArr: RawPtr[I64], gpMax: I64, gpIdx: RawPtr[I64], stkArr: RawPtr[I64], stkIdx: RawPtr[I64]) -> I64 {
+	unsafe {
+		let gi = *gpIdx
+		if gi < gpMax {
+			*gpIdx = gi + 1
+			return gpArr[gi]
+		}
+		let si = *stkIdx
+		*stkIdx = si + 1
+		stkArr[si]
+	}
+}
+
+@NoGC
+fun SysFmtNextFp(fpArr: RawPtr[F64], fpIdx: RawPtr[I64], stkArr: RawPtr[I64], stkIdx: RawPtr[I64]) -> F64 {
+	unsafe {
+		let fi = *fpIdx
+		if fi < 8 {
+			*fpIdx = fi + 1
+			return fpArr[fi]
+		}
+		let si = *stkIdx
+		*stkIdx = si + 1
+		*(stkArr + si).Cast[F64]()
+	}
+}
+
+@NoGC
+fun SysFmtIntToTmp(tmp: RawPtr[U8], val: I64, isSigned: Bool, base: I64, upper: Bool) -> I64 {
+	unsafe {
+		var u: U64 = val as U64
+		var neg = false
+		if isSigned && val < 0 {
+			neg = true
+			u = (0 - val) as U64
+		}
+		var rev: Array[U8, 32] = Array.Zero()
+		var n = 0
+		if u == 0 as U64 {
+			rev[0] = b'0'
+			n = 1
+		} else {
+			let bu = base as U64
+			for u != 0 as U64 {
+				let d = (u % bu) as I64
+				rev[n] = if d < 10 { (b'0' as I64 + d) as U8 } else if upper { (b'A' as I64 + d - 10) as U8 } else { (b'a' as I64 + d - 10) as U8 }
+				n += 1
+				u = u / bu
+			}
+		}
+		var out = 0
+		if neg { tmp[0] = b'-'; out = 1 }
+		var i = n - 1
+		for i >= 0 {
+			tmp[out] = rev[i]
+			out += 1
+			i -= 1
+		}
+		out
+	}
+}
+
+@NoGC
+fun SysFmtFloatToTmp(tmp: RawPtr[U8], vIn: F64, prec: I64, trimZeros: Bool) -> I64 {
+	unsafe {
+		var v = vIn
+		var out = 0
+		if v != v {
+			tmp[0] = b'n'; tmp[1] = b'a'; tmp[2] = b'n'
+			return 3
+		}
+		if v < 0.0 {
+			tmp[out] = b'-'
+			out += 1
+			v = 0.0 - v
+		}
+		let effPrec = if prec < 0 { 6 } else if prec > 9 { 9 } else { prec }
+		var scale: I64 = 1
+		var si = 0
+		for si < effPrec { scale *= 10; si += 1 }
+		let intPart = v as I64
+		let fracF = (v - (intPart as F64)) * (scale as F64) + 0.5
+		var fracInt = fracF as I64
+		var carryInt = intPart
+		if fracInt >= scale {
+			carryInt += 1
+			fracInt -= scale
+		}
+		out += SysFmtIntToTmp(tmp + out, carryInt, false, 10, false)
+		if effPrec > 0 {
+			tmp[out] = b'.'
+			out += 1
+			var fbuf: Array[U8, 16] = Array.Zero()
+			var fi = effPrec - 1
+			var rem = fracInt
+			for fi >= 0 {
+				fbuf[fi] = (b'0' as I64 + (rem % 10)) as U8
+				rem = rem / 10
+				fi -= 1
+			}
+			var endIdx = effPrec
+			if trimZeros {
+				for endIdx > 0 && fbuf[endIdx - 1] == b'0' { endIdx -= 1 }
+			}
+			if endIdx == 0 {
+				out -= 1 // drop trailing '.'
+			} else {
+				var k = 0
+				for k < endIdx { tmp[out] = fbuf[k]; out += 1; k += 1 }
+			}
+		}
+		out
+	}
+}
+
+@NoGC
+fun SysVFormatCore(buf: RawPtr[U8], sz: I64, fmt: RawPtr[U8], gpArr: RawPtr[I64], gpMax: I64, fpArr: RawPtr[F64], stkArr: RawPtr[I64]) -> I64 {
+	unsafe {
+		let maxLen = if sz > 0 { sz - 1 } else { 0 }
+		var pos: I64 = 0
+		var gpIdx: I64 = 0
+		var fpIdx: I64 = 0
+		var stkIdx: I64 = 0
+		var tmp: Array[U8, 64] = Array.Zero()
+		var fi = 0
+		for fmt[fi] != 0 as U8 {
+			if fmt[fi] != b'%' {
+				SysFmtAppendByte(buf, maxLen, &pos, fmt[fi])
+				fi += 1
+				continue
+			}
+			fi += 1
+			if fmt[fi] == 0 as U8 { break }
+			if fmt[fi] == b'%' {
+				SysFmtAppendByte(buf, maxLen, &pos, b'%')
+				fi += 1
+				continue
+			}
+			var leftAlign = false
+			for fmt[fi] == b'-' || fmt[fi] == b'+' || fmt[fi] == b'0' || fmt[fi] == b' ' {
+				if fmt[fi] == b'-' { leftAlign = true }
+				fi += 1
+			}
+			var width = 0
+			for fmt[fi] >= b'0' && fmt[fi] <= b'9' {
+				width = width * 10 + ((fmt[fi] - b'0') as I64)
+				fi += 1
+			}
+			var hasPrec = false
+			var prec = -1
+			if fmt[fi] == b'.' {
+				hasPrec = true
+				prec = 0
+				fi += 1
+				if fmt[fi] == b'*' {
+					prec = SysFmtNextGp(gpArr, gpMax, &gpIdx, stkArr, &stkIdx)
+					fi += 1
+				} else {
+					for fmt[fi] >= b'0' && fmt[fi] <= b'9' {
+						prec = prec * 10 + ((fmt[fi] - b'0') as I64)
+						fi += 1
+					}
+				}
+			}
+			for fmt[fi] == b'l' || fmt[fi] == b'z' || fmt[fi] == b'h' { fi += 1 }
+			let spec = fmt[fi]
+			if spec == 0 as U8 { break }
+			fi += 1
+			if spec == b's' {
+				let sp = RawPtr[U8].FromAddr(SysFmtNextGp(gpArr, gpMax, &gpIdx, stkArr, &stkIdx) as U64)
+				if sp.IsNull() {
+					let nilStr = CStr("(null)").Cast[U8]()
+					SysFmtAppendSlice(buf, maxLen, &pos, nilStr, 6, width, leftAlign)
+				} else {
+					var slen = 0
+					if hasPrec && prec >= 0 {
+						for slen < prec && sp[slen] != 0 as U8 { slen += 1 }
+					} else {
+						for sp[slen] != 0 as U8 { slen += 1 }
+					}
+					SysFmtAppendSlice(buf, maxLen, &pos, sp, slen, width, leftAlign)
+				}
+			} else if spec == b'd' || spec == b'i' {
+				let v = SysFmtNextGp(gpArr, gpMax, &gpIdx, stkArr, &stkIdx)
+				let n = SysFmtIntToTmp(tmp.AsRawPtr(), v, true, 10, false)
+				SysFmtAppendSlice(buf, maxLen, &pos, tmp.AsRawPtr(), n, width, leftAlign)
+			} else if spec == b'u' {
+				let v = SysFmtNextGp(gpArr, gpMax, &gpIdx, stkArr, &stkIdx)
+				let n = SysFmtIntToTmp(tmp.AsRawPtr(), v, false, 10, false)
+				SysFmtAppendSlice(buf, maxLen, &pos, tmp.AsRawPtr(), n, width, leftAlign)
+			} else if spec == b'x' || spec == b'X' || spec == b'p' {
+				let v = SysFmtNextGp(gpArr, gpMax, &gpIdx, stkArr, &stkIdx)
+				let n = SysFmtIntToTmp(tmp.AsRawPtr(), v, false, 16, spec == b'X')
+				SysFmtAppendSlice(buf, maxLen, &pos, tmp.AsRawPtr(), n, width, leftAlign)
+			} else if spec == b'c' {
+				let v = SysFmtNextGp(gpArr, gpMax, &gpIdx, stkArr, &stkIdx)
+				tmp[0] = (v & 0xFF) as U8
+				SysFmtAppendSlice(buf, maxLen, &pos, tmp.AsRawPtr(), 1, width, leftAlign)
+			} else if spec == b'f' || spec == b'g' || spec == b'G' {
+				let fv = SysFmtNextFp(fpArr, &fpIdx, stkArr, &stkIdx)
+				let n = SysFmtFloatToTmp(tmp.AsRawPtr(), fv, if hasPrec { prec } else { 6 }, spec != b'f')
+				SysFmtAppendSlice(buf, maxLen, &pos, tmp.AsRawPtr(), n, width, leftAlign)
+			}
+		}
+		if sz > 0 {
+			let termIdx = if pos < maxLen { pos } else { maxLen }
+			buf[termIdx] = 0 as U8
+		}
+		pos
+	}
+}
+
+@NoGC
+@Export("lin_sys_vsnprintf")
+pub fun SysVsnprintf(buf: RawPtr[U8], sz: CSize, fmt: RawPtr[U8], gpArr: RawPtr[I64], fpArr: RawPtr[F64], stkArr: RawPtr[I64]) -> CInt {
+	SysVFormatCore(buf, sz as I64, fmt, gpArr, 3, fpArr, stkArr) as CInt
+}
+
+@NoGC
+@Export("lin_sys_vprintf")
+pub fun SysVprintf(fmt: RawPtr[U8], gpArr: RawPtr[I64], fpArr: RawPtr[F64], stkArr: RawPtr[I64]) -> CInt {
+	unsafe {
+		var outBuf: Array[U8, 4096] = Array.Zero()
+		let n = SysVFormatCore(outBuf.AsRawPtr(), 4096, fmt, gpArr, 5, fpArr, stkArr)
+		let wn = if n > 4095 { 4095 } else { n }
+		if wn > 0 {
+			_ = sys3(1, 1, outBuf.AsRawPtr().Addr() as I64, wn)
+		}
+		wn as CInt
+	}
+}
