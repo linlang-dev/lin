@@ -52,7 +52,7 @@ pub fun Main() -> I64 {
 ## 核心特性
 
 - **零外部工具链全平台交叉编译**：单个 `lin` 即可从任意宿主直出 **Windows / Linux / FreeBSD / macOS / Android（16KB 对齐）/ OHOS / iOS / WASM32 / RISC-V 32 & 64 / ARM Cortex-M** 的可执行文件、动态库（`--shared` / `shared = true` → `.dll`/`.so`/`.dylib`）与静态库（`--static` / `static = true` → `.a`/`.lib`）。
-- **Linux 默认零 libc 纯静态单文件**：`x86_64-linux` 满血并发 GC + M:N 协程运行时默认直接调用 Linux 内核 syscall（`clone`/`futex`/`epoll`/`mmap`/`getdents64`），彻底零 `libc.so.6` 依赖，从 CentOS 7 到 Alpine / Docker `FROM scratch` 通跑（并支持 `lin.toml` `no_libc = true` / `--no-libc` 硬门禁）。
+- **Linux 双架构默认零 libc 纯静态单文件**：`x86_64-linux` 与 `aarch64-linux` 满血并发 GC + M:N 协程运行时均默认直接调用 Linux 内核 syscall（`clone`/`futex`/`epoll`/`mmap`/`getdents64`），彻底零 `libc.so.6` 依赖，从 CentOS 7 到 Alpine / Docker `FROM scratch` 通跑（并支持 `lin.toml` `no_libc = true` / `--no-libc` 硬门禁）。
 - **值语义 + 并发三色 GC**：小结构体默认栈拷贝，需要托管堆分配时显式写 `box`；运行时内置精确栈图与混合写屏障的并发三色标记清除 GC。
 - **简洁现代的类型系统**：可空类型 `?T`、错误流 `T ! E`（配合 `try` / `?.` / `??`）、穷尽 `match`、`trait`、声明处单次检查泛型 `[T]`、闭包与 `defer`。
 - **结构化 M:N 协程并发**：轻量协程（`spawn -> Task[T]`）、类型化通道 `Channel[T]`（`Sender` / `Receiver`）、多路 `select`、定时器及原生异步 Netpoller（`IOCP` / `epoll` / `kqueue`）。
@@ -62,7 +62,8 @@ pub fun Main() -> I64 {
   - `lin test`：多包并行调度、Go 式测试结果缓存 `(cached)`、点号模块/用例过滤（如 `lin test std.path.TestPathIsAbs`）
   - `lin bench`：多轮统计采样（`Median`、`+/-`、`B/op`、`allocs/op`）、`b.Run` 子基准与 `--save` / `--compare` 基线对比
   - `lin doc`：离线 HTML / Markdown API 文档生成器（支持全局命令面板搜索与深浅主题切换）
-  - `lin fmt` / `lin gen` / `lin lsp`：格式化、Source Generator 插件管线、内置 LSP 与 VS Code 插件
+  - `lin init` / `lin fetch`：全套工程模板（`--bin` / `--lib` / `--bare` / `--shared` / `--static`）、Git 依赖锁定（`lin.lock`）与 `owner/name` 静态包索引（[`mogud/lin-index`](https://mogud.github.io/lin-index/)）
+  - **实用标准库 `std`**：`std.cli`（`FlagSet`）、`std.log`（`Logger`）、`std.sync`（`Once`/`Lazy`/`WaitGroup`）、`std.net`（TCP/UDP + 纯 Lin RFC 1035 DNS）、`std.http`（HTTP/1.1 服务与 HTTP/HTTPS URL 客户端）、`std.json`、`std.encoding`（Hex/Base64/URL）、`std.hash`、`std.fs`、`std.path`、`std.time`、`std.rand`、`std.testing`（完整示例见 [`examples/static_server`](examples/static_server)）
   - **调试与诊断**：源码高亮报错与警告（`WARN001` / `WARN002`）、三端 DWARF v4（支持 `gdb` / `lldb` 断点、堆栈与局部变量）、`LIN_GCTRACE=1`、`LIN_HEAPPROF=<out.folded>`、`LIN_CPUPROF=<out.folded>`、`--race` 与 `std.runtime.DumpTasks()`。
 
 ## 下载安装

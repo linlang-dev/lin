@@ -52,7 +52,7 @@ pub fun Main() -> I64 {
 ## Key Features
 
 - **Zero-External-Toolchain Full-Platform Cross-Compilation**: One `lin` binary cross-compiles from any host to **Windows / Linux (default zero-libc static ELF64!) / FreeBSD / macOS / Android (16KB aligned) / OHOS / iOS / WASM32 / RISC-V 32 & 64 / ARM Cortex-M**, outputting executables, shared libraries (`--shared` / `shared = true` → `.dll`/`.so`/`.dylib`), and static libraries (`--static` / `static = true` → `.a`/`.lib`).
-- **Zero-libc Static Linux by Default**: On `x86_64-linux`, even the full concurrent GC + M:N coroutine runtime talks directly to the Linux kernel via syscalls (`clone`, `futex`, `epoll`, `mmap`, `getdents64`) with **zero `libc.so.6` dependency** — runs anywhere from CentOS 7 to Alpine & `FROM scratch` (with `no_libc = true` / `--no-libc` as a strict CI gate).
+- **Zero-libc Static Linux by Default (x86_64 & AArch64)**: On both `x86_64-linux` and `aarch64-linux`, even the full concurrent GC + M:N coroutine runtime talks directly to the Linux kernel via syscalls (`clone`, `futex`, `epoll`, `mmap`, `getdents64`) with **zero `libc.so.6` dependency** — runs anywhere from CentOS 7 to Alpine & `FROM scratch` (with `no_libc = true` / `--no-libc` as a strict CI gate).
 - **Clean Value Semantics + Concurrent GC**: Small structs copy by value on the stack; opt into heap allocation explicitly with `box`. Backed by a concurrent tri-color mark-sweep GC with precise stack maps and hybrid write barriers.
 - **Ergonomic Type System**: Nullable `?T`, typed error flows `T ! E` with `try` / `?.` / `??`, exhaustive `match`, traits, declaration-site generics `[T]`, closures, and `defer`.
 - **Structured M:N Concurrency**: Lightweight coroutines (`spawn -> Task[T]`), typed `Channel[T]` (`Sender` / `Receiver`), multi-way `select`, timers, and native async Netpoller (`IOCP` / `epoll` / `kqueue`).
@@ -62,7 +62,8 @@ pub fun Main() -> I64 {
   - `lin test` — parallel package runner, Go-style result cache `(cached)`, dot-path filtering (`lin test std.path.TestPathIsAbs`)
   - `lin bench` — multi-sample stats (`Median`, `+/-`, `B/op`, `allocs/op`), `b.Run` sub-benchmarks, `--save` / `--compare`
   - `lin doc` — offline HTML & Markdown API doc generator with global search & dark/light themes
-  - `lin fmt` / `lin gen` / `lin lsp` — formatter, Source Generator plugin pipeline, and built-in LSP + VS Code extension
+  - `lin init` / `lin fetch` — project templates (`--bin`, `--lib`, `--bare`, `--shared`, `--static`), Git dependencies (`lin.lock`), and `owner/name` static package index ([`mogud/lin-index`](https://mogud.github.io/lin-index/))
+  - **Batteries-Included `std` Library**: `std.cli` (`FlagSet`), `std.log` (`Logger`), `std.sync` (`Once`, `Lazy`, `WaitGroup`), `std.net` (`TcpListener`/`TcpStream`/`UdpSocket` + pure-Lin RFC 1035 DNS), `std.http` (HTTP/1.1 server & HTTP/HTTPS URL client), `std.json`, `std.encoding` (Hex/Base64/URL), `std.hash` (CRC32/FNV/SHA-256), `std.fs`, `std.path`, `std.time`, `std.rand`, `std.testing` (see [`examples/static_server`](examples/static_server))
   - **Diagnostics & Debugging**: Source-highlighted errors & warnings (`WARN001` / `WARN002`), PE64/ELF64/Mach-O DWARF v4 (`gdb` / `lldb` breakpoints, backtraces & local variables), `LIN_GCTRACE=1`, `LIN_HEAPPROF=<out.folded>`, `LIN_CPUPROF=<out.folded>`, `--race`, and `std.runtime.DumpTasks()`.
 
 ## Install
