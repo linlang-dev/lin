@@ -196,6 +196,7 @@ const I18N_EN = {
   "nav.tour": "Syntax Tour",
   "nav.features": "Code Showcase",
   "nav.arch": "Toolchain",
+  "nav.docs": "API Docs",
   "nav.download": "Download",
   "hero.badge": "Self-Hosted · Native x86_64 / ARM64 / WASM32",
   "hero.title": "Reads like a script,<br /><span class=\"jb-gradient-text\">runs as native code</span>",

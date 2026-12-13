@@ -119,6 +119,16 @@ fmt file:
     [ -x ./.lin/bin/lin ] || just build
     ./.lin/bin/lin fmt -w {{file}}
 
+# 生成官网与离线 API 文档（core + std -> site/docs/）
+[windows]
+docs:
+    if (-not (Test-Path .lin\bin\lin.exe)) { just build; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }; & .\.lin\bin\lin.exe doc core std --format html --home-url ../index.html -o site/docs; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+[unix]
+docs:
+    [ -x ./.lin/bin/lin ] || just build
+    ./.lin/bin/lin doc core std --format html --home-url ../index.html -o site/docs
+
 # 纯 Native 真自举不动点校验（零外部 gcc/linker）：stage1 == stage2 且通过 lin test
 [windows]
 bootstrap: build
