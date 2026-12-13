@@ -40,3 +40,12 @@ just bootstrap    # 校验 lin-native-stage1 == lin-native-stage2 二进制不�
 ```
 
 常用 type：`feat`、`fix`、`docs`、`refactor`、`test`、`build`、`perf`、`chore`。
+
+## 版本与发布流程
+
+- 版本号遵循 SemVer（`0.MINOR.PATCH`）：重要新特性/新后端/标准库扩充升 `MINOR`，纯缺陷修复与稳定性加固升 `PATCH`。
+- 源码版本单一真相源为 `compiler/manifest/workspace.lin`（`LIN_VERSION`）与 `compiler/lin.toml`（`version`）；`justfile` 的 `bootstrap_ver` 与各平台 SHA-256 指向最新正式 Release。
+- 采用三步闭环：
+  1. **日常迭代**：`main` 保持 `0.x.0-dev`（确保 `lin version` 明确区分开发版与正式 Release）。
+  2. **正式发版**：确认 `main` 三平台 CI 全绿、文档与官网同步完成后，做单独发布提交 `chore(release): 发布 0.x.0`（去掉 `-dev`），打 tag `0.x.0` 推送触发 Release CI，并补齐中英双语 Release Notes。
+  3. **发版后收尾**：Release 产物就绪后，立刻提交 `chore(build): 升级 stage0 至 0.x.0 并进入 0.(x+1).0-dev`，将 `justfile` `stage0` 切至新正式版并将源码版本切至下一轮 `-dev`。
