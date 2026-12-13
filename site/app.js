@@ -1,80 +1,74 @@
 const EXAMPLES = {
-  overview: {
-    file: "main.lin",
-    cmd: "lin run main.lin",
-    out: "Lin",
+  server: {
+    file: "server.lin",
+    cmd: "lin build --target x86_64-linux server.lin",
+    out: "HTTP/1.1 listening on :8080 (static zero-libc)",
+    code: `import std.http
+
+fun Handle(req: http.Request) -> http.Response {
+\tmatch req.path {
+\t\t"/health" => http.Text(200, "ok")
+\t\t_ => http.Json(200, "{\\"lang\\":\\"Lin\\",\\"mode\\":\\"full-stack\\"}")
+\t}
+}
+
+pub fun Main() -> I64 {
+\tlet srv = try http.Server.Listen("0.0.0.0:8080")
+\tPrintln("HTTP/1.1 listening on :8080")
+\t// Each connection runs on a lightweight M:N coroutine
+\t_ = srv.Serve(Handle)
+\t0
+}`
+  },
+  hotfix: {
+    file: "hotfix.lin",
+    cmd: "lin patch --baseline base.linmeta -o fix_v2.lbc .",
+    out: "AOT=30 -> LoadPatch(fix_v2.lbc, 6KB) -> HOT=210 (UI reloaded)",
+    code: `import std.hot
+
+pub var gGold: I64 = 150
+
+// Runs at full AOT speed; patched cleanly via .lbc bytecode
+pub fun CalcDamage(atk: I64, crit: Bool) -> I64 {
+\tif crit { atk * 2 } else { atk }
+}
+
+pub fun Main() -> I64 {
+\thot.OnReload(fun(rep: *hot.HotReport) { Println("UI refreshed -> patch #\${rep.patchId}") })
+\tPrintln("before: \${CalcDamage(30, false)}")
+\t_ = hot.LoadPatchFile("fix_v2.lbc")
+\tPrintln("after:  \${CalcDamage(30, false)}, gold=\${gGold}")
+\t0
+}`
+  },
+  model: {
+    file: "model.lin",
+    cmd: "lin gen . && lin run model.lin",
+    out: "{\"id\":42,\"name\":\"Lin\"}",
     code: `type UserId = I64
+
+@Serialize
 struct User { pub id: UserId; pub name: String }
 enum LoadErr { NotFound(UserId) }
 
 fun FindUser(id: UserId, name: ?String) -> *User ! LoadErr {
 \tif id <= 0 { return .Err(.NotFound(id)) }
-\tlet u = box User{ id: id; name: name ?? "guest" }
-\t.Ok(u)
+\t.Ok(box User{ id: id; name: name ?? "guest" })
 }
 
 pub fun Main() -> I64 {
-\tlet user: ?*User = match FindUser(42, .Some("Lin")) {
-\t\t.Ok(u) => .Some(u)
-\t\t.Err(_) => .None
+\tlet user = match FindUser(42, .Some("Lin")) {
+\t\t.Ok(u) => u
+\t\t.Err(_) => return 1
 \t}
-\tPrintln(user?.name ?? "unknown")
-\t0
-}`
-  },
-  concurrency: {
-    file: "select.lin",
-    cmd: "lin run select.lin",
-    out: "picked: from-A",
-    code: `fun Worker(tx: Sender[String], label: String) {
-\tdefer Println("worker done: \${label}")
-\t_ = tx <- "from-\${label}"
-}
-
-pub fun Main() -> I64 {
-\tlet .(tx1, rx1) = Channel[String].New(1).Split()
-\tlet .(tx2, rx2) = Channel[String].New(1).Split()
-\tlet t1 = spawn Worker(tx1, "A")
-\tlet t2 = spawn Worker(tx2, "B")
-\tlet first = select {
-\t\tlet msg = <-rx1 { msg ?? "closed" }
-\t\tlet msg = <-rx2 { msg ?? "closed" }
-\t}
-\tPrintln("picked: \${first}")
-\tt1.Join()
-\tt2.Join()
-\t0
-}`
-  },
-  generics: {
-    file: "serialize.lin",
-    cmd: "lin gen . && lin run .",
-    out: "{\"host\":\"localhost\",\"port\":8080}",
-    code: `trait Summary {
-\tfun Title(self) -> String
-}
-
-@Serialize
-struct Config {
-\tpub host: String
-\tpub port: I64 = 8080
-}
-
-def Config: Summary {
-\tfun Title(self) -> String { "\${self.host}:\${self.port}" }
-}
-
-pub fun Main() -> I64 {
-\tlet cfg = Config{ host: "localhost" }
-\tPrintln(cfg.Title())
-\tPrintln(cfg.ToJson())
+\tPrintln(user.ToJson())
 \t0
 }`
   },
   unsafe: {
-    file: "ffi_pin.lin",
-    cmd: "lin check ffi_pin.lin",
-    out: "0 errors · @NoGC verified",
+    file: "ffi_bare.lin",
+    cmd: "lin check ffi_bare.lin",
+    out: "0 errors · @NoGC & C FFI verified",
     code: `@When(BuildTarget.OS == .Windows)
 @Extern("GetTickCount", lib: "kernel32")
 unsafe fun WinGetTickCount() -> U32
@@ -91,8 +85,7 @@ fun InspectPinned(msg: String) -> I64 {
 \tvar pair = NativePair{ a: 19; b: 23 }
 \tpin (msg) {
 \t\tunsafe {
-\t\t\tlet raw = msg.AsRawPtr()
-\t\t\tif !raw.IsNull() && msg.Len() > 0 { return SumNative(&pair) }
+\t\t\tif !msg.AsRawPtr().IsNull() { return SumNative(&pair) }
 \t\t}
 \t}
 \t0
@@ -192,20 +185,35 @@ function highlightLin(src) {
 }
 
 const I18N_EN = {
+  "nav.scenarios": "Use Cases",
   "nav.playground": "Playground",
   "nav.tour": "Syntax Tour",
-  "nav.features": "Code Showcase",
+  "nav.features": "Features",
   "nav.arch": "Toolchain",
   "nav.guide": "Guide",
   "nav.docs": "API Docs",
   "nav.download": "Download",
-  "hero.badge": "Self-Hosted · Zero-Toolchain Cross-Compile · Zero-libc Linux",
-  "hero.title": "Reads like a script,<br /><span class=\"jb-gradient-text\">runs as native code</span>",
-  "hero.lead": "Value semantics meet tracing GC, exhaustive matching, error flows, and channel concurrency — native speed with zero borrow-checker friction.",
+  "hero.badge": "General-Purpose Full-Stack · Live Hot Update · Fast M:N Coroutines · 17 Targets",
+  "hero.title": "One clean language,<br /><span class=\"jb-gradient-text\">across the entire stack</span>",
+  "hero.lead": "From hot-updatable game clients and high-concurrency cloud backends to cross-platform mobile/Web shared libraries and bare-metal firmware — value semantics, concurrent GC, zero-JIT hot patches, and zero external toolchains in one binary.",
   "hero.ctaPlay": "▶ Try Lin in Browser",
-  "hero.ctaTour": "5-Minute Tour",
-  "hero.ctaDownload": "Download 0.5.1 ↗",
-  "hero.ctaVscode": "VS Code Extension ↗",
+  "hero.ctaTour": "Explore Full-Stack",
+  "hero.ctaDownload": "Download 0.6.0 ↗",
+  "sc.kicker": "ONE LANGUAGE · FULL STACK",
+  "sc.heading": "Built for the entire stack",
+  "sc.sub": "Stop juggling scripting languages, backend runtimes, mobile glue, and C/C++ — one mental model and one toolchain span all four domains.",
+  "sc.s1.tag": "Replace Lua · Native Speed",
+  "sc.s1.title": "Game Clients &amp; Interactive Apps (Native + Hot Update)",
+  "sc.s1.desc": "Runs as full-speed native machine code with low-pause concurrent tri-color GC. Opt into <code>--hot-update</code> to ship KB-sized <code>.lbc</code> bytecode patches via <code>lin patch</code> — zero JIT (App Store friendly), <code>OnReload</code> UI hooks, and <code>--watch</code> live reload in dev.",
+  "sc.s2.tag": "Go-Class Concurrency · Zero-libc",
+  "sc.s2.title": "High-Concurrency Backends, CLIs &amp; Cloud Services",
+  "sc.s2.desc": "Work-stealing M:N coroutines, fast <code>Channel</code>/<code>select</code>, native IOCP/epoll/kqueue netpoller, and batteries-included <code>std.http</code>, <code>std.net</code>, <code>std.json</code>, <code>std.log</code>, and <code>std.cli</code>. Both Linux x64 and ARM64 emit zero-libc static binaries ready for <code>FROM scratch</code>.",
+  "sc.s3.tag": "One Core · Every Platform",
+  "sc.s3.title": "Cross-Platform Mobile, Desktop &amp; Web Libraries",
+  "sc.s3.desc": "Cross-compile from any host with zero gcc, LLVM, Android NDK, or Xcode — directly emitting 16KB-aligned Android <code>.so</code>, OpenHarmony, iOS/Simulator <code>.a</code>/<code>.dylib</code>, Desktop, and WASM32 so business logic and protocols stay 100% shared.",
+  "sc.s4.tag": "Opt-In Low-Level · Zero Friction",
+  "sc.s4.title": "Low-Level FFI &amp; Bare-Metal Escape Hatch",
+  "sc.s4.desc": "Zero borrow-checker friction in everyday code; drop into <code>@NoGC</code>, <code>unsafe</code>, <code>pin</code>, <code>@Extern</code>, and <code>bare = true</code> whenever you write engine bindings, real-time hot paths, or RISC-V 32 / ARM Cortex-M firmware.",
   "pg.kicker": "WASM32 PLAYGROUND · SERVERLESS",
   "pg.heading": "Compile &amp; run Lin right in your browser",
   "pg.sub": "The self-hosted Lin compiler compiled to WebAssembly — emits and runs .wasm locally with zero backend.",
@@ -231,51 +239,51 @@ const I18N_EN = {
   "tour.c6.note": "<code>spawn</code> tasks, <code>defer</code> cleans up.",
   "feat.kicker": "SHOW, DON'T TELL",
   "feat.heading": "Advanced features, shown in code",
-  "feat.sub": "Predictable compile speed, reflection-free generation, and clean systems escape hatches.",
-  "feat.b1.title": "Single-Check [T] Generics &amp; Traits",
-  "feat.b2.title": "@Serialize Without Reflection",
-  "feat.b3.title": "@NoGC Verification &amp; RawPtr",
-  "feat.b4.title": "@When Multi-Target &amp; C FFI",
+  "feat.sub": "No type-level gymnastics — built for live hot updates, reflection-free codegen, and clean systems escape hatches.",
+  "feat.b1.title": "--hot-update Zero-JIT Hybrid Hot Update",
+  "feat.b2.title": "Single-Check [T] Generics &amp; Traits",
+  "feat.b3.title": "@Serialize Without Reflection &amp; HTTP",
+  "feat.b4.title": "@NoGC Verification, RawPtr &amp; C FFI",
   "arch.kicker": "SELF-HOSTED CLI &amp; CROSS-COMPILATION",
   "arch.heading": "One binary, zero-dependency cross-builds",
-  "arch.sub": "Pure Lin self-hosted compiler &amp; native runtime: cross-compile to Desktop, Mobile, Web &amp; Bare-Metal MCUs with zero gcc, LLVM, NDK, or Xcode — emitting executables, --shared, and --static libraries.",
-  "rt.m1.title": "Pure Lin Self-Hosted",
+  "arch.sub": "Pure Lin self-hosted compiler &amp; native runtime: cross-compile to 17 Desktop, Mobile, Web &amp; Bare-Metal targets with zero gcc, LLVM, NDK, or Xcode — with built-in tests, benchmarks, hot-patch tooling, package manager, and LSP.",
+  "rt.m1.title": "Pure Lin Single Binary",
   "rt.m1.desc": "Built-in PE64 / ELF64 / Mach-O / WASM / ELF32 &amp; .a/.lib linkers, zero external toolchain",
   "rt.m2.title": "Concurrent Tri-Color GC",
-  "rt.m2.desc": "Hybrid write barrier + precise stack maps + 8KB size-class spans",
-  "rt.m3.title": "M:N Coroutine Scheduler",
-  "rt.m3.desc": "Work-stealing RunQ + per-coro stacks with Channel &amp; Select",
-  "rt.m4.title": "Native IOCP / epoll / kqueue",
-  "rt.m4.desc": "Integrated async netpoller &amp; timers with zero idle CPU spin",
-  "dl.kicker": "GET STARTED · v0.5.1",
-  "dl.heading": "Download Lin 0.5.1",
-  "dl.win": "Zero gcc needed; native PE64 .exe/.dll/.lib plus 17-target cross-builds (Desktop, Mobile, Web, MCU).",
+  "rt.m2.desc": "Hybrid write barrier + precise stack maps + 8KB size-class spans for low-pause throughput",
+  "rt.m3.title": "Fast M:N Coroutines &amp; I/O",
+  "rt.m3.desc": "Work-stealing + runnext handoff + IOCP/epoll/kqueue with minimal memory footprint",
+  "rt.m4.title": "AOT + Bytecode Hot Update",
+  "rt.m4.desc": "Zero VM overhead on unpatched functions; lin patch verifies ABI &amp; emits KB-sized .lbc files",
+  "dl.kicker": "GET STARTED · v0.6.0",
+  "dl.heading": "Download Lin 0.6.0",
+  "dl.win": "Zero gcc needed; native PE64 .exe/.dll/.lib with --hot-update and 17-target cross-builds.",
   "dl.linux": "Zero external linker; default zero-libc pure-syscall static ELF64 with concurrent GC &amp; epoll.",
-  "dl.macos": "Native Mach-O 64 &amp; Ad-hoc signing plus zero-Xcode iOS / Simulator .dylib &amp; .a cross-builds.",
+  "dl.macos": "Native Mach-O 64 &amp; Ad-hoc signing plus zero-Xcode iOS/Simulator .dylib/.a and zero-JIT hot update.",
   "dl.vscodeTitle": "VS Code Extension",
-  "dl.vscode": "Highlighting, formatting &amp; built-in LSP hover/goto out of the box.",
-  "cli.c1": "# Initialize a lin.toml workspace project",
-  "cli.c2": "# Compile &amp; run within seconds",
-  "cli.c3": "# Discover and run all @Test suites",
-  "cli.c4": "# Run @Serialize codegen &amp; format canonically",
-  "cli.c5": "# Format code canonically (UTF-8 / LF)",
-  "cli.c6": "# Built-in LSP (diagnostics, hover, goto-def)",
+  "dl.vscode": "Highlighting, formatting, built-in LSP hover/goto &amp; DWARF breakpoint debugging.",
+  "cli.c1": "# Init project &amp; fetch owner/name deps from lin-index",
+  "cli.c2": "# Live-reload on save during development (fires std.hot.OnReload)",
+  "cli.c3": "# Parallel + cached test suite &amp; statistical benchmarks",
+  "cli.c5": "# Emit SHA-256 verified, ABI-checked delta hot-update patch",
+  "cli.c6": "# Built-in LSP (diagnostics, hover, goto-def, DWARF debug)",
   "cli.c7": "# Default zero-libc static ELF64 (runs on Alpine &amp; scratch)",
   "cli.c8": "# Cross-compile 16KB-aligned Android .so with zero NDK",
   "cli.c9": "# Cross-compile iOS __.SYMDEF .a static lib with zero Xcode",
   "cli.c10": "# Emit ARM Cortex-M / RISC-V bare-metal firmware (.elf / .bin)",
-  "tgt.win64": "Self-hosted fixed-point · Concurrent GC · IOCP · COFF .lib",
+  "tgt.win64": "Self-hosted fixed-point · Concurrent GC · IOCP · --hot-update · COFF .lib",
   "tgt.lin64": "x86_64 &amp; ARM64 default zero-libc pure-syscall static ELF64 · runs on Alpine &amp; scratch",
   "tgt.linArm": "FreeBSD x86_64 &amp; ARM64 (FreeBSD ABI + kqueue) · zero cross-toolchain",
-  "tgt.macArm": "16KB page layout · built-in pure-Lin SHA-256 Ad-hoc signing &amp; kqueue",
-  "tgt.mobileElf": "Android 16KB-aligned Bionic &amp; OpenHarmony musl .so/.a libraries",
-  "tgt.ios": "PLATFORM_IOS &amp; Simulator · @rpath .dylib &amp; __.SYMDEF .a archives",
+  "tgt.macArm": "16KB page layout · built-in pure-Lin SHA-256 Ad-hoc signing · --hot-update &amp; kqueue",
+  "tgt.mobileElf": "Android device/emulator 16KB-aligned Bionic &amp; OpenHarmony musl .so/.a libraries",
+  "tgt.ios": "PLATFORM_IOS &amp; Simulator · @rpath .dylib, __.SYMDEF .a &amp; zero-JIT hot update",
   "tgt.winArm": "Machine 0xAA64 · direct kernel32.dll IAT emission",
-  "tgt.wasm": "WASI Preview1 &amp; bare mode · powers this Playground",
+  "tgt.wasm": "WASI Preview1 &amp; bare mode · powers this Serverless Playground",
   "tgt.mcu": "RISC-V 32 &amp; ARM Cortex-M bare-metal firmware + RISC-V 64 Linux",
   "src.c1": "# Or bootstrap from source (requires only just, zero C compiler)",
   "src.c2": "# Full test suite + fixed-point bootstrap check",
-  "src.c3": "# Link local VS Code extension for development"
+  "src.c3": "# Link local VS Code extension for development",
+  "foot.index": "Package Index"
 };
 
 const EN_SNIPPETS = {
@@ -302,6 +310,15 @@ let blank: Map[String, I64] = [:]
 for x in nums {
 \tPrintln("\${x}")
 }`,
+  bentoHot: `import std.hot
+
+// Register UI reload hook & apply delta .lbc patch live
+hot.OnReload(fun(rep: *hot.HotReport) {
+\tRefreshHud(rep.patchId)
+})
+
+_ = hot.LoadPatchFile("fix_v2.lbc")
+// Roll back at any time: hot.RevertAll()`,
   bento1: `trait Show { fun Text(self) -> String }
 
 fun Log[T: Show](item: T) {
@@ -318,11 +335,11 @@ struct Config {
 }
 
 // Generated at build time by lin gen:
-let json = Config{ host: "localhost" }.ToJson()`
+let body = Config{ host: "0.0.0.0" }.ToJson()`
 };
 
 const ZH_TITLE = document.title;
-const EN_TITLE = "Lin — Fast-Compiling, Ergonomic Application Language";
+const EN_TITLE = "Lin — General-Purpose Full-Stack Native Language";
 
 const codeView = document.getElementById("codeView");
 const codeGutter = document.getElementById("codeGutter");
@@ -333,7 +350,7 @@ const copyBtn = document.getElementById("copyCodeBtn");
 const tabBtns = document.querySelectorAll(".ide-tab");
 const langToggle = document.getElementById("langToggle");
 
-let currentTab = "overview";
+let currentTab = "server";
 let currentLang = "zh";
 const ZH_DEFAULTS = {};
 const ZH_SNIPPETS = {};
@@ -480,7 +497,7 @@ if (initialLang === "en") {
 } else {
   highlightAllSnippets("zh");
 }
-renderExample("overview", false);
+renderExample("server", false);
 
 // --- Serverless WASM32 Playground ---
 const PG_PRESETS = {
@@ -639,8 +656,8 @@ async function pgGetCompilerBundle() {
   if (!pgCompilerBundlePromise) {
     pgCompilerBundlePromise = (async () => {
       const [wasmResp, vfsResp] = await Promise.all([
-        fetch("./lin-compiler.wasm?v=0.5.1"),
-        fetch("./vfs.json?v=0.5.1").catch(() => null)
+        fetch("./lin-compiler.wasm?v=0.6.0"),
+        fetch("./vfs.json?v=0.6.0").catch(() => null)
       ]);
       if (!wasmResp.ok) {
         throw new Error(`Failed to fetch lin-compiler.wasm (HTTP ${wasmResp.status})`);

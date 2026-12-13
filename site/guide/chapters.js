@@ -10,11 +10,11 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "what-is-lin",
           h: "Why Lin?",
           blocks: [
-            { p: "Lin is a compiled, statically typed, general-purpose language designed to feel as approachable as Python, Go, or TypeScript while compiling directly to fast native machine code." },
+            { p: "Lin is a compiled, statically typed, general-purpose full-stack language designed to feel as approachable as Python, Go, or TypeScript while compiling directly to fast native machine code across game clients, cloud backends, mobile/Web shared libraries, and bare-metal MCUs." },
             { ul: [
-              "<strong>Zero external toolchain:</strong> Lin ships as a single self-contained native binary. You do <em>not</em> need to install GCC, Clang, MSVC, or a system linker — not even for cross-compilation.",
-              "<strong>No borrow-checker friction:</strong> Values copy cleanly by default, and heap objects (<code>box T</code>) are reclaimed automatically by a tracing GC. You focus on your program logic instead of fighting lifetimes.",
-              "<strong>Safe by default, sharp when needed:</strong> Null safety (<code>?T</code>), typed errors (<code>T ! E</code>), and exhaustive <code>match</code> catch bugs at compile time. When you need C-level control or zero GC pauses, drop into <code>unsafe</code>, <code>@Extern</code>, or <code>@NoGC</code>."
+              "<strong>Zero external toolchain:</strong> Lin ships as a single self-contained native binary. You do <em>not</em> need to install GCC, Clang, NDK, Xcode, or a system linker — not even for 17-target cross-compilation.",
+              "<strong>Full-stack by design:</strong> Build hot-updatable game/UI logic (<code>--hot-update</code> &amp; <code>lin patch</code>), high-concurrency zero-libc Linux backends (M:N coroutines + <code>std.http</code>), mobile/Web libraries, or bare-metal firmware with one language.",
+              "<strong>Safe by default, sharp when needed:</strong> Null safety (<code>?T</code>), typed errors (<code>T ! E</code>), exhaustive <code>match</code>, and concurrent tri-color GC keep everyday code effortless; drop into <code>unsafe</code>, <code>@Extern</code>, or <code>@NoGC</code> whenever you need raw control."
             ]}
           ]
         },
@@ -25,15 +25,15 @@ window.LIN_GUIDE_CHAPTERS = [
             { p: "Download the prebuilt archive for your operating system from <a href=\"https://github.com/mogud/lin/releases/latest\" target=\"_blank\" rel=\"noopener\">GitHub Releases</a>:" },
             { table: [
               ["Platform", "Archive", "Inside the archive"],
-              ["Windows x86_64", "<code>lin-0.5.1-windows-x86_64.zip</code>", "<code>bin/lin.exe</code>, <code>runtime/</code>, <code>core/</code>, <code>std/</code>"],
-              ["Linux x86_64", "<code>lin-0.5.1-linux-x86_64.tar.gz</code>", "<code>bin/lin</code>, <code>runtime/</code>, <code>core/</code>, <code>std/</code>"],
-              ["macOS ARM64", "<code>lin-0.5.1-macos-aarch64.tar.gz</code>", "<code>bin/lin</code>, <code>runtime/</code>, <code>core/</code>, <code>std/</code>"],
-              ["VS Code Extension", "<code>lin-0.5.1-vscode.vsix</code>", "Syntax highlighting, LSP, formatter, test runner"]
+              ["Windows x86_64", "<code>lin-0.6.0-windows-x86_64.zip</code>", "<code>bin/lin.exe</code>, <code>runtime/</code>, <code>core/</code>, <code>std/</code>"],
+              ["Linux x86_64", "<code>lin-0.6.0-linux-x86_64.tar.gz</code>", "<code>bin/lin</code>, <code>runtime/</code>, <code>core/</code>, <code>std/</code>"],
+              ["macOS ARM64", "<code>lin-0.6.0-macos-aarch64.tar.gz</code>", "<code>bin/lin</code>, <code>runtime/</code>, <code>core/</code>, <code>std/</code>"],
+              ["VS Code Extension", "<code>lin-0.6.0-vscode.vsix</code>", "Syntax highlighting, LSP, formatter, test runner"]
             ]},
             { h3: "Adding lin to your PATH" },
             { p: "Extract the archive to a permanent folder (for example <code>C:\\lin</code> on Windows or <code>~/lin</code> on Linux/macOS), keeping <code>bin/</code>, <code>runtime/</code>, <code>core/</code>, and <code>std/</code> together as siblings — the compiler locates the standard library relative to <code>bin/lin</code>." },
-            { code: "bash", title: "Linux / macOS (~/.bashrc or ~/.zshrc)", src: "export PATH=\"$HOME/lin/bin:$PATH\"\n# Reload shell, then verify:\nlin --version\n# lin 0.5.1" },
-            { code: "powershell", title: "Windows (PowerShell)", src: "# Add C:\\lin\\bin to your User PATH (takes effect in new terminals):\n[Environment]::SetEnvironmentVariable(\"Path\", $env:Path + \";C:\\lin\\bin\", \"User\")\n\n# Verify in a new terminal:\nlin --version\n# lin 0.5.1" },
+            { code: "bash", title: "Linux / macOS (~/.bashrc or ~/.zshrc)", src: "export PATH=\"$HOME/lin/bin:$PATH\"\n# Reload shell, then verify:\nlin --version\n# lin 0.6.0" },
+            { code: "powershell", title: "Windows (PowerShell)", src: "# Add C:\\lin\\bin to your User PATH (takes effect in new terminals):\n[Environment]::SetEnvironmentVariable(\"Path\", $env:Path + \";C:\\lin\\bin\", \"User\")\n\n# Verify in a new terminal:\nlin --version\n# lin 0.6.0" },
             { callout: "note", html: "<strong>Keep the folder intact:</strong> Do not copy <code>lin.exe</code> alone into another directory without <code>runtime/</code>, <code>core/</code>, and <code>std/</code> alongside it (unless you set <code>LIN_HOME</code>)." }
           ]
         },
@@ -54,7 +54,7 @@ window.LIN_GUIDE_CHAPTERS = [
             ]},
             { p: "Now run it immediately, or compile a standalone native executable:" },
             { code: "bash", title: "shell", src: "# Compile to a temporary binary and execute immediately:\nlin run .\n\n# Or compile a standalone executable in .lin/bin/hello:\nlin build .\n\n# Or choose an explicit output path:\nlin build . -o hello_app" },
-            { callout: "tip", html: "<strong>Want an IDE experience right away?</strong> Install the VS Code extension (<code>code --install-extension lin-0.5.1-vscode.vsix</code>) for live type errors, hover docs, go-to-definition, and breakpoint debugging. See <a href=\"#vscode-debug\">Chapter 09: VS Code &amp; Native Debugging</a> for the full walkthrough." }
+            { callout: "tip", html: "<strong>Want an IDE experience right away?</strong> Install the VS Code extension (<code>code --install-extension lin-0.6.0-vscode.vsix</code>) for live type errors, hover docs, go-to-definition, and breakpoint debugging. See <a href=\"#vscode-debug\">Chapter 09: VS Code &amp; Native Debugging</a> for the full walkthrough." }
           ]
         }
       ]
@@ -67,11 +67,11 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "what-is-lin",
           h: "为什么选择 Lin？",
           blocks: [
-            { p: "Lin 是一门静态类型、直接编译为原生机器码的应用级语言。它的设计目标是：<strong>写起来像 Python / Go / TypeScript 一样顺手，跑起来有原生编译语言的执行速度</strong>。" },
+            { p: "Lin 是一门静态类型、直接编译为原生机器码的<strong>通用全栈语言</strong>。它的设计目标是：<strong>用一套简洁现代的语法和单个零依赖编译器，覆盖游戏客户端热更、高并发云原生后端、跨端移动/Web 共享库与嵌入式裸机</strong>。" },
             { ul: [
-              "<strong>零外部工具链依赖：</strong>Lin 自带纯原生编译器与链接器，不需要安装 GCC、Clang、MSVC 或任何系统链接器——甚至跨平台交叉编译也是开箱即用。",
-              "<strong>没有借用检查器的心智负担：</strong>普通数据默认按值语义传递，需要堆分配时使用 <code>box T</code>，由运行时 Tracing GC 自动回收，无需手动 <code>free</code> 或标注生命周期。",
-              "<strong>默认安全，必要时可下探底层：</strong>空值安全（<code>?T</code>）、显式错误流（<code>T ! E</code>）和穷尽 <code>match</code> 在编译期拦截常见 Bug；写游戏热点或系统底层时又可按需进入 <code>unsafe</code>、<code>@Extern</code> 或 <code>@NoGC</code>。"
+              "<strong>零外部工具链依赖：</strong>Lin 自带纯原生编译器与链接器，不需要安装 GCC、Clang、NDK、Xcode 或任何系统链接器——17 个平台的交叉编译全部开箱即用。",
+              "<strong>全栈能力开箱即用：</strong>支持零 JIT 线上热更新（<code>--hot-update</code> 与 <code>lin patch</code>）、高速 M:N 协程 + 并发 GC + Linux 双架构默认零 libc 静态单文件，以及 <code>std.http</code>/<code>std.net</code>/<code>std.cli</code>/<code>std.log</code>。",
+              "<strong>默认安全，必要时可下潜底层：</strong>空值安全（<code>?T</code>）、显式错误流（<code>T ! E</code>）和穷尽 <code>match</code> 在编译期拦截常见 Bug；写引擎热路径或单片机固件时又可随时进入 <code>unsafe</code>、<code>@Extern</code>、<code>@NoGC</code> 或 <code>bare = true</code>。"
             ]}
           ]
         },
@@ -82,15 +82,15 @@ window.LIN_GUIDE_CHAPTERS = [
             { p: "前往 <a href=\"https://github.com/mogud/lin/releases/latest\" target=\"_blank\" rel=\"noopener\">GitHub Releases</a> 下载对应平台的预编译压缩包：" },
             { table: [
               ["平台", "压缩包文件名", "包内结构"],
-              ["Windows x86_64", "<code>lin-0.5.1-windows-x86_64.zip</code>", "<code>bin/lin.exe</code>、<code>runtime/</code>、<code>core/</code>、<code>std/</code>"],
-              ["Linux x86_64", "<code>lin-0.5.1-linux-x86_64.tar.gz</code>", "<code>bin/lin</code>、<code>runtime/</code>、<code>core/</code>、<code>std/</code>"],
-              ["macOS ARM64", "<code>lin-0.5.1-macos-aarch64.tar.gz</code>", "<code>bin/lin</code>、<code>runtime/</code>、<code>core/</code>、<code>std/</code>"],
-              ["VS Code 插件", "<code>lin-0.5.1-vscode.vsix</code>", "语法高亮、LSP 语言服务、格式化与测试快捷入口"]
+              ["Windows x86_64", "<code>lin-0.6.0-windows-x86_64.zip</code>", "<code>bin/lin.exe</code>、<code>runtime/</code>、<code>core/</code>、<code>std/</code>"],
+              ["Linux x86_64", "<code>lin-0.6.0-linux-x86_64.tar.gz</code>", "<code>bin/lin</code>、<code>runtime/</code>、<code>core/</code>、<code>std/</code>"],
+              ["macOS ARM64", "<code>lin-0.6.0-macos-aarch64.tar.gz</code>", "<code>bin/lin</code>、<code>runtime/</code>、<code>core/</code>、<code>std/</code>"],
+              ["VS Code 插件", "<code>lin-0.6.0-vscode.vsix</code>", "语法高亮、LSP 语言服务、格式化与测试快捷入口"]
             ]},
             { h3: "将 lin 加入环境变量 PATH" },
             { p: "把压缩包解压到一个固定目录（例如 Windows 的 <code>C:\\lin</code> 或 Linux/macOS 的 <code>~/lin</code>）。<strong>注意保持 <code>bin/</code>、<code>runtime/</code>、<code>core/</code>、<code>std/</code> 处于同一父目录下</strong>，编译器会自动按相对路径查找标准库和运行时。" },
-            { code: "bash", title: "Linux / macOS（写入 ~/.bashrc 或 ~/.zshrc）", src: "export PATH=\"$HOME/lin/bin:$PATH\"\n# 重新加载终端后验证：\nlin --version\n# lin 0.5.1" },
-            { code: "powershell", title: "Windows（PowerShell）", src: "# 将 C:\\lin\\bin 加入当前用户的 PATH（重开终端后生效）：\n[Environment]::SetEnvironmentVariable(\"Path\", $env:Path + \";C:\\lin\\bin\", \"User\")\n\n# 在新终端中验证：\nlin --version\n# lin 0.5.1" },
+            { code: "bash", title: "Linux / macOS（写入 ~/.bashrc 或 ~/.zshrc）", src: "export PATH=\"$HOME/lin/bin:$PATH\"\n# 重新加载终端后验证：\nlin --version\n# lin 0.6.0" },
+            { code: "powershell", title: "Windows（PowerShell）", src: "# 将 C:\\lin\\bin 加入当前用户的 PATH（重开终端后生效）：\n[Environment]::SetEnvironmentVariable(\"Path\", $env:Path + \";C:\\lin\\bin\", \"User\")\n\n# 在新终端中验证：\nlin --version\n# lin 0.6.0" },
             { callout: "note", html: "<strong>不要单独拷贝可执行文件：</strong>请勿只把 <code>lin.exe</code> 复制到其他目录而漏掉同级的 <code>runtime/</code>、<code>core/</code> 和 <code>std/</code>（除非你手动设置了环境变量 <code>LIN_HOME</code>）。" }
           ]
         },
@@ -111,7 +111,7 @@ window.LIN_GUIDE_CHAPTERS = [
             ]},
             { p: "现在直接运行它，或编译成独立原生可执行文件：" },
             { code: "bash", title: "shell", src: "# 编译到临时目录并立即运行：\nlin run .\n\n# 编译并输出到默认路径 .lin/bin/hello（Windows 为 hello.exe）：\nlin build .\n\n# 或指定输出文件名：\nlin build . -o hello_app" },
-            { callout: "tip", html: "<strong>强烈建议配合 VS Code 开发：</strong>安装插件（<code>code --install-extension lin-0.5.1-vscode.vsix</code>）即可获得实时报错提示、悬停文档、跳转定义与断点调试。详细步骤见 <a href=\"#vscode-debug\">第 09 章：VS Code 开发与原生调试</a>。" }
+            { callout: "tip", html: "<strong>强烈建议配合 VS Code 开发：</strong>安装插件（<code>code --install-extension lin-0.6.0-vscode.vsix</code>）即可获得实时报错提示、悬停文档、跳转定义与断点调试。详细步骤见 <a href=\"#vscode-debug\">第 09 章：VS Code 开发与原生调试</a>。" }
           ]
         }
       ]
@@ -904,10 +904,10 @@ window.LIN_GUIDE_CHAPTERS = [
           blocks: [
             { p: "The official Lin extension has zero external npm dependencies and talks directly to the built-in <code>lin lsp</code> server. It provides syntax highlighting, live error squiggles, hover type signatures, go-to-definition, document formatting, and a workspace test runner." },
             { ol: [
-              "Download <code>lin-0.5.1-vscode.vsix</code> from <a href=\"https://github.com/mogud/lin/releases/latest\" target=\"_blank\" rel=\"noopener\">GitHub Releases</a> (it is also bundled inside the release archive under <code>editors/</code>).",
+              "Download <code>lin-0.6.0-vscode.vsix</code> from <a href=\"https://github.com/mogud/lin/releases/latest\" target=\"_blank\" rel=\"noopener\">GitHub Releases</a> (it is also bundled inside the release archive under <code>editors/</code>).",
               "Install it from the terminal — or open VS Code, press <code>Ctrl+Shift+P</code>, and run <code>Extensions: Install from VSIX...</code>:"
             ]},
-            { code: "bash", title: "shell", src: "code --install-extension lin-0.5.1-vscode.vsix" },
+            { code: "bash", title: "shell", src: "code --install-extension lin-0.6.0-vscode.vsix" },
             { h3: "Useful Extension Settings" },
             { table: [
               ["Setting", "Default", "Description"],
@@ -972,10 +972,10 @@ window.LIN_GUIDE_CHAPTERS = [
           blocks: [
             { p: "官方 VS Code 插件零外部 npm 依赖，直接连接内置的 <code>lin lsp</code> 语言服务器，开箱提供语法高亮、实时错误波浪线、悬停类型签名提示、跨文件跳转定义、保存自动格式化以及工作区一键测试。" },
             { ol: [
-              "从 <a href=\"https://github.com/mogud/lin/releases/latest\" target=\"_blank\" rel=\"noopener\">GitHub Releases</a> 下载 <code>lin-0.5.1-vscode.vsix</code>（发行压缩包的 <code>editors/</code> 目录内也附带了同一文件）。",
+              "从 <a href=\"https://github.com/mogud/lin/releases/latest\" target=\"_blank\" rel=\"noopener\">GitHub Releases</a> 下载 <code>lin-0.6.0-vscode.vsix</code>（发行压缩包的 <code>editors/</code> 目录内也附带了同一文件）。",
               "在终端执行安装命令——或者在 VS Code 里按 <code>Ctrl+Shift+P</code>，搜索并执行 <code>Extensions: Install from VSIX...</code> 选择该文件："
             ]},
-            { code: "bash", title: "shell", src: "code --install-extension lin-0.5.1-vscode.vsix" },
+            { code: "bash", title: "shell", src: "code --install-extension lin-0.6.0-vscode.vsix" },
             { h3: "常用插件设置项" },
             { table: [
               ["配置项", "默认值", "说明"],
@@ -1026,6 +1026,78 @@ window.LIN_GUIDE_CHAPTERS = [
           blocks: [
             { p: "如果习惯直接在终端里调试，也可以直接对编译产物启动 <code>gdb</code> 或 <code>lldb</code>：" },
             { code: "bash", title: "GDB 终端调试示例", src: "lin build main.lin -o app\ngdb ./app\n\n# 进入 GDB 后常用命令：\n(gdb) b main.lin:12     # 在指定文件与行号打断点\n(gdb) run               # 启动运行\n(gdb) info locals       # 查看当前函数的局部变量\n(gdb) info args         # 查看当前函数的参数\n(gdb) n                 # 单步跳过（下一行）\n(gdb) s                 # 单步进入函数内部\n(gdb) bt                # 查看完整调用栈（backtrace）\n(gdb) c                 # 继续运行到下一个断点" }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    id: "hot-update-and-packages",
+    num: "10",
+    en: {
+      title: "Hot Update & Package Index",
+      lead: "Ship KB-sized zero-JIT bytecode patches to live native apps with --hot-update & lin patch, reload UI on save with --watch, and share packages via the owner/name static index.",
+      sections: [
+        {
+          id: "hot-update-optin",
+          h: "Enabling --hot-update (Opt-In per Package)",
+          blocks: [
+            { p: "Hot update is opt-in at the package level so normal builds pay <strong>zero overhead</strong>. Enable <code>hot_update = true</code> in the package's <code>lin.toml</code> and build the baseline binary with <code>--hot-update --emit-meta</code>:" },
+            { code: "toml", title: "lin.toml", src: "[package]\nname = \"game_logic\"\nversion = \"0.1.0\"\nhot_update = true" },
+            { code: "bash", title: "Build baseline & generate delta patch", src: "# 1. Build AOT baseline binary + ABI metadata snapshot:\nlin build --hot-update --emit-meta base.linmeta -o game .\n\n# 2. After fixing a bug, generate a KB-sized .lbc patch (ABI-checked & SHA-256 verified):\nlin patch --baseline base.linmeta --patch-id 1 -o fix_v1.lbc ." },
+            { callout: "note", html: "<strong>Zero JIT, App Store friendly:</strong> Unpatched functions execute at 100% native AOT speed; only functions changed in <code>fix_v1.lbc</code> are interpreted by Lin's built-in register VM, with live AOT globals preserved." }
+          ]
+        },
+        {
+          id: "hot-update-api",
+          h: "Loading Patches, UI Reload Hooks & --watch",
+          blocks: [
+            { p: "Use <code>std.hot</code> to apply patches at runtime, refresh UI via <code>OnReload</code>, or roll back instantly with <code>RevertAll</code>:" },
+            { code: "lin", title: "main.lin", src: "import std.hot\n\npub fun Main() -> I64 {\n\thot.OnReload(fun(rep: *hot.HotReport) {\n\t\tPrintln(\"UI refreshed for patch #${rep.patchId}\")\n\t})\n\t_ = hot.LoadPatchFile(\"fix_v1.lbc\")\n\t// Roll back to original AOT code if needed:\n\thot.RevertAll()\n\t0\n}" },
+            { p: "During local development, run <code>lin run --hot-update --watch .</code> to automatically compile delta patches on file save and trigger <code>hot.OnReload</code> without restarting your process." }
+          ]
+        },
+        {
+          id: "package-index",
+          h: "Static Package Index (owner/name)",
+          blocks: [
+            { p: "Lin resolves third-party dependencies using the lightweight <code>lin-sparse-index-v1</code> HTTPS static index (<a href=\"https://mogud.github.io/lin-index/\" target=\"_blank\" rel=\"noopener\">mogud/lin-index</a>). Declare dependencies with <code>owner/name</code> shorthand in <code>lin.toml</code>:" },
+            { code: "toml", title: "lin.toml", src: "[dependencies]\n\"alice/log\" = \"1.2.0\"\nbob_log = { pkg = \"bob/log\", version = \"2.0.0\" }" },
+            { code: "bash", title: "Fetch & lock exact commit SHAs", src: "lin fetch\nlin build" }
+          ]
+        }
+      ]
+    },
+    zh: {
+      title: "线上热更新与包索引",
+      lead: "使用 --hot-update 与 lin patch 向原生程序下发 KB 级零 JIT 字节码补丁，开发期用 --watch 改代码自动刷新 UI，并通过 owner/name 静态包索引管理依赖。",
+      sections: [
+        {
+          id: "hot-update-optin",
+          h: "按包开启 --hot-update 与产出差量补丁",
+          blocks: [
+            { p: "热更新采用包级显式开启，普通构建 <strong>零性能开销</strong>。在允许热更的包 <code>lin.toml</code> 中设置 <code>hot_update = true</code>，并使用 <code>--hot-update --emit-meta</code> 构建基线产物：" },
+            { code: "toml", title: "lin.toml", src: "[package]\nname = \"game_logic\"\nversion = \"0.1.0\"\nhot_update = true" },
+            { code: "bash", title: "构建基线并生成差量补丁", src: "# 1. 构建原生 AOT 基线并导出 ABI 快照：\nlin build --hot-update --emit-meta base.linmeta -o game .\n\n# 2. 修复业务逻辑后，生成带 ABI 静态校验与 SHA-256 校验的差量 .lbc 补丁：\nlin patch --baseline base.linmeta --patch-id 1 -o fix_v1.lbc ." },
+            { callout: "note", html: "<strong>零 JIT、移动端过审友好：</strong>未被补丁的函数保持 100% 原生 AOT 满速执行；只有发生变更的函数由内置寄存器 VM 解释执行，且保留原 AOT 全局变量与活跃状态。" }
+          ]
+        },
+        {
+          id: "hot-update-api",
+          h: "运行时加载、UI 刷新钩子与 --watch",
+          blocks: [
+            { p: "通过 <code>std.hot</code> 可在运行时安全加载补丁、注册 <code>OnReload</code> 回调刷新界面，或随时用 <code>RevertAll</code> 一键回滚：" },
+            { code: "lin", title: "main.lin", src: "import std.hot\n\npub fun Main() -> I64 {\n\thot.OnReload(fun(rep: *hot.HotReport) {\n\t\tPrintln(\"UI 已刷新 -> patch #${rep.patchId}\")\n\t})\n\t_ = hot.LoadPatchFile(\"fix_v1.lbc\")\n\t// 如需回滚至原始 AOT 代码：\n\thot.RevertAll()\n\t0\n}" },
+            { p: "开发阶段可直接运行 <code>lin run --hot-update --watch .</code>，保存代码时自动增量生成补丁并通知运行中的进程热重载、触发 <code>hot.OnReload</code> 刷新 UI。" }
+          ]
+        },
+        {
+          id: "package-index",
+          h: "静态包索引（owner/name）",
+          blocks: [
+            { p: "Lin 通过轻量级 <code>lin-sparse-index-v1</code> HTTPS 静态包索引（<a href=\"https://mogud.github.io/lin-index/\" target=\"_blank\" rel=\"noopener\">mogud/lin-index</a>）管理第三方库。在 <code>lin.toml</code> 中支持 <code>owner/name</code> 简写与包级别名：" },
+            { code: "toml", title: "lin.toml", src: "[dependencies]\n\"alice/log\" = \"1.2.0\"\nbob_log = { pkg = \"bob/log\", version = \"2.0.0\" }" },
+            { code: "bash", title: "拉取依赖并锁定精确 commit SHA 到 lin.lock", src: "lin fetch\nlin build" }
           ]
         }
       ]

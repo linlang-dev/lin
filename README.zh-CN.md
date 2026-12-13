@@ -2,13 +2,13 @@
 
 # Lin
 
-**写起来像脚本，编译只需秒级，跑起来是零依赖纯正原生。**
+**一套简洁语言，通吃全栈原生开发。**
 
 [![Release](https://img.shields.io/github/v/release/mogud/lin?style=flat-square&color=7F52FF)](https://github.com/mogud/lin/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/mogud/lin/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/mogud/lin/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
 
-[**官网与在线试跑**](https://mogud.github.io/lin/) · [**用户手册**](https://mogud.github.io/lin/guide/) · [**API 文档**](https://mogud.github.io/lin/docs/) · [**发布下载**](https://github.com/mogud/lin/releases)
+[**官网与在线试跑**](https://mogud.github.io/lin/) · [**用户手册**](https://mogud.github.io/lin/guide/) · [**API 文档**](https://mogud.github.io/lin/docs/) · [**包索引**](https://mogud.github.io/lin-index/) · [**发布下载**](https://github.com/mogud/lin/releases)
 
 [English](README.md) | 简体中文
 
@@ -16,55 +16,60 @@
 
 ---
 
-**Lin** 是一门**编译极快、心智简洁、已完成纯 Lin 自举**的应用级编程语言。
+**Lin** 是一门**面向全栈开发的通用原生编程语言**——编译极快、心智简洁、已完成纯 Lin 自举。
 
-编译器 100% 使用 Lin 编写，**无需安装 `gcc`、`clang`、NDK、Xcode 或任何系统链接器**，单二进制即可从任意宿主直接从内存交叉编译覆盖 **桌面/服务器（Windows、默认零 libc 纯静态 Linux、FreeBSD、macOS）**、**移动端（Android、OpenHarmony / OHOS、iOS 与模拟器）**、**Web（WASM32）** 与 **嵌入式裸机（RISC-V 32/64、ARM Cortex-M）**，并原生直出可执行文件、动态库（`--shared`）与静态库（`--static`）。
+编译器 100% 使用 Lin 编写，**无需安装 `gcc`、`clang`、NDK、Xcode 或任何系统链接器**，单个二进制即可从任意宿主直出 **17 个目标平台** 的可执行文件、动态库（`--shared`）与静态库（`--static`）：覆盖 **游戏客户端（原生 AOT + 线上热更新）**、**高并发后端（M:N 协程 + 默认零 libc 静态 Linux）**、**跨端移动与 Web 共享库（Android / OHOS / iOS / WASM32）**，以及按需下潜的 **嵌入式裸机（RISC-V 32 / ARM Cortex-M）**。
+
+## 全栈应用场景
+
+| 场景 | 核心能力 | 典型产物 |
+| :--- | :--- | :--- |
+| **游戏客户端与交互应用** | 默认原生 AOT 满速 + 三色并发 GC 低停顿；按包开启 `--hot-update` 后可用 `lin patch` 下发 KB 级零 JIT `.lbc` 字节码补丁（支持 `std.hot.OnReload` UI 刷新与 `--watch` 开发期热重载） | `.exe` / `.dll` / `.so` / `.dylib` / `.a` + `.lbc` |
+| **高并发后端、CLI 与云原生** | Work-Stealing M:N 协程 + 高速 `Channel`/`select` + 原生 IOCP/epoll/kqueue 异步网络；Linux x64/ARM64 默认纯 syscall 零 `libc.so.6` 静态单文件，`FROM scratch` 直接运行 | 静态单文件 ELF64 / PE64 / Mach-O |
+| **跨端移动、桌面与 Web 共享核** | 零 NDK / Xcode，任意宿主机直出 Android（16KB 对齐 `.so`）、OpenHarmony、iOS/模拟器（`.a`/`.dylib`）、Windows/macOS/FreeBSD 与 WASM32，协议与核心逻辑全端复用 | 16KB 对齐 `.so` / `__.SYMDEF` `.a` / `.wasm` |
+| **底层 FFI 与嵌入式裸机** | 日常业务零借用检查心智负担；需要极致确定性或写固件时通过 `@NoGC`、`unsafe`、`pin`、`@Extern` 与 `bare = true` 按需下潜 | RISC-V 32 / ARM Cortex-M `.elf` / `.bin` |
 
 ## 语法一览
 
 ```lin
-type UserId = I64
+import std.http
 
-struct User {
-	pub id: UserId
-	pub name: String
+@Serialize
+struct Health {
+	pub status: String
+	pub version: String
 }
 
-enum LoadErr {
-	NotFound(UserId)
-}
-
-fun FindUser(id: UserId, name: ?String) -> *User ! LoadErr {
-	if id <= 0 { return .Err(.NotFound(id)) }
-	.Ok(box User{ id: id; name: name ?? "guest" })
+fun Handle(req: http.Request) -> http.Response {
+	match req.path {
+		"/health" => http.Json(200, Health{ status: "ok"; version: "0.6.0" }.ToJson())
+		_ => http.Text(200, "Hello from Lin!")
+	}
 }
 
 pub fun Main() -> I64 {
-	let user: ?*User = match FindUser(42, .Some("Lin")) {
-		.Ok(u) => .Some(u)
-		.Err(_) => .None
-	}
-	Println("Hello, ${user?.name ?? "world"}!")
+	let srv = try http.Server.Listen("0.0.0.0:8080")
+	// 每个连接由轻量 M:N 协程承载，并发 GC 自动回收
+	_ = srv.Serve(Handle)
 	0
 }
 ```
 
 ## 核心特性
 
-- **零外部工具链全平台交叉编译**：单个 `lin` 即可从任意宿主直出 **Windows / Linux / FreeBSD / macOS / Android（16KB 对齐）/ OHOS / iOS / WASM32 / RISC-V 32 & 64 / ARM Cortex-M** 的可执行文件、动态库（`--shared` / `shared = true` → `.dll`/`.so`/`.dylib`）与静态库（`--static` / `static = true` → `.a`/`.lib`）。
-- **Linux 双架构默认零 libc 纯静态单文件**：`x86_64-linux` 与 `aarch64-linux` 满血并发 GC + M:N 协程运行时均默认直接调用 Linux 内核 syscall（`clone`/`futex`/`epoll`/`mmap`/`getdents64`），彻底零 `libc.so.6` 依赖，从 CentOS 7 到 Alpine / Docker `FROM scratch` 通跑（并支持 `lin.toml` `no_libc = true` / `--no-libc` 硬门禁）。
-- **值语义 + 并发三色 GC**：小结构体默认栈拷贝，需要托管堆分配时显式写 `box`；运行时内置精确栈图与混合写屏障的并发三色标记清除 GC。
-- **简洁现代的类型系统**：可空类型 `?T`、错误流 `T ! E`（配合 `try` / `?.` / `??`）、穷尽 `match`、`trait`、声明处单次检查泛型 `[T]`、闭包与 `defer`。
-- **结构化 M:N 协程并发**：轻量协程（`spawn -> Task[T]`）、类型化通道 `Channel[T]`（`Sender` / `Receiver`）、多路 `select`、定时器及原生异步 Netpoller（`IOCP` / `epoll` / `kqueue`）。
-- **显式隔离的底层逃生舱与 `bare` 无运行时模式**：`unsafe { ... }`、`@file:Unsafe` / `unsafe = true`、`RawPtr[T]`（`as` 转换与指针步进）、`pin`、`@NoGC` / `@file:NoGC`、`bare = true` / `--bare` 无运行时裸跑模式与 `@PanicHandler`、`@Extern` / `@ReprC`、Volatile 读写，以及零 OS 依赖的无 GC `core` 基础库（`core.math`、`core.mem`、`core.bits`、`core.fmt`）。
-- **开箱即用的一体化工具链**：
-  - `lin build` / `lin run`：128-bit 内容寻址增量构建缓存与跨平台交叉编译（`--target`）
-  - `lin test`：多包并行调度、Go 式测试结果缓存 `(cached)`、点号模块/用例过滤（如 `lin test std.path.TestPathIsAbs`）
-  - `lin bench`：多轮统计采样（`Median`、`+/-`、`B/op`、`allocs/op`）、`b.Run` 子基准与 `--save` / `--compare` 基线对比
-  - `lin doc`：离线 HTML / Markdown API 文档生成器（支持全局命令面板搜索与深浅主题切换）
-  - `lin init` / `lin fetch`：全套工程模板（`--bin` / `--lib` / `--bare` / `--shared` / `--static`）、Git 依赖锁定（`lin.lock`）与 `owner/name` 静态包索引（[`mogud/lin-index`](https://mogud.github.io/lin-index/)）
-  - **实用标准库 `std`**：`std.cli`（`FlagSet`）、`std.log`（`Logger`）、`std.sync`（`Once`/`Lazy`/`WaitGroup`）、`std.net`（TCP/UDP + 纯 Lin RFC 1035 DNS）、`std.http`（HTTP/1.1 服务与 HTTP/HTTPS URL 客户端）、`std.json`、`std.encoding`（Hex/Base64/URL）、`std.hash`、`std.fs`、`std.path`、`std.time`、`std.rand`、`std.testing`（完整示例见 [`examples/static_server`](examples/static_server)）
-  - **调试与诊断**：源码高亮报错与警告（`WARN001` / `WARN002`）、三端 DWARF v4（支持 `gdb` / `lldb` 断点、堆栈与局部变量）、`LIN_GCTRACE=1`、`LIN_HEAPPROF=<out.folded>`、`LIN_CPUPROF=<out.folded>`、`--race` 与 `std.runtime.DumpTasks()`。
+- **零 JIT 混合热更新（`--hot-update`）**：默认 0 性能开销；在 `lin.toml` 中按包声明 `hot_update = true` 后，使用 `lin build --hot-update --emit-meta base.linmeta` 构建原生基线，通过 `lin patch --baseline base.linmeta -o fix.lbc` 自动执行 ABI 静态校验并产出带 SHA-256 校验的 KB 级差量 `.lbc` 补丁；运行时通过 `std.hot`（`LoadPatch` / `OnReload` / `RevertAll`）或 C FFI 加载，开发期支持 `lin run --hot-update --watch` 秒级热重载。
+- **值语义 + 并发三色 GC**：小结构体默认栈拷贝，托管堆分配显式写 `box`；内置精确栈图与混合写屏障的三色并发标记清除 GC，无借用检查器心智负担。
+- **简洁现代的类型系统**：可空 `?T`、显式错误流 `T ! E`（`try` / `?.` / `??`）、穷尽 `match`、`trait` 与动态分发 `dyn Trait`、声明处单次检查泛型 `[T]`、闭包、`@Serialize` 无反射代码生成与 `defer`。
+- **高速 M:N 协程并发**：轻量协程（`spawn -> Task[T]`）、高速 `Channel[T]`（`runnext` 直传 + 批量 Work-Stealing）、多路 `select`、定时器及原生异步 Netpoller（`IOCP` / `epoll` / `kqueue`）。
+- **零外部工具链 17 目标交叉编译**：单二进制直出 **Windows（x64/ARM64）/ Linux（x64/ARM64 默认零 libc 静态单文件，支持 `no_libc = true` 门禁）/ FreeBSD（x64/ARM64）/ macOS ARM64 / Android（ARM64/x64 16KB 对齐）/ OHOS / iOS & 模拟器 / WASM32 / RISC-V 32 & 64 / ARM Cortex-M**。
+- **显式底层逃生舱与 `bare` 模式**：`unsafe`、`@file:Unsafe`、`RawPtr[T]`、`pin`、`@NoGC`、`bare = true` / `--bare` + `@PanicHandler`、`@Extern` / `@ReprC`、Volatile 读写，以及零 OS 依赖的 `core` 基础库。
+- **开箱即用的一体化工具链与标准库**：
+  - `lin build` / `lin run` / `lin patch`：128-bit 内容寻址增量缓存、17 目标交叉编译与热更补丁工具链
+  - `lin test` / `lin bench`：多包并行与缓存测试 `(cached)`、多轮统计基准（`Median`、`B/op`、`allocs/op`、`--save` / `--compare`）
+  - `lin init` / `lin fetch`：工程模板（`--bin` / `--lib` / `--bare` / `--shared` / `--static`）、`lin.lock` 锁定与 `owner/name` 静态包索引（[`mogud/lin-index`](https://mogud.github.io/lin-index/)）
+  - `lin doc` / `lin fmt` / `lin gen` / `lin lsp`：离线 API 文档生成、格式化、代码生成与内置 LSP（含 VS Code 扩展）
+  - **实用 `std` 标准库**：`std.hot`、`std.http`、`std.net`（TCP/UDP + 纯 Lin DNS）、`std.cli`、`std.log`、`std.sync`（`Once`/`Lazy`/`WaitGroup`）、`std.json`、`std.encoding`、`std.hash`、`std.fs`、`std.path`、`std.time`、`std.rand`、`std.testing`（完整示例见 [`examples/static_server`](examples/static_server)）
+  - **调试与观测**：源码高亮诊断、三端 DWARF v4（`gdb` / `lldb`）、`LIN_GCTRACE=1`、`LIN_HEAPPROF` / `LIN_CPUPROF`、`--race` 与 `std.runtime.DumpTasks()`。
 
 ## 下载安装
 

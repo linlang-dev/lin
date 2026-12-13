@@ -2,13 +2,13 @@
 
 # Lin
 
-**Reads like a script. Compiles in seconds. Runs as zero-dependency native code.**
+**One clean language, across the entire native stack.**
 
 [![Release](https://img.shields.io/github/v/release/mogud/lin?style=flat-square&color=7F52FF)](https://github.com/mogud/lin/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/mogud/lin/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/mogud/lin/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
 
-[**Website & Playground**](https://mogud.github.io/lin/) · [**User Guide**](https://mogud.github.io/lin/guide/) · [**API Docs**](https://mogud.github.io/lin/docs/) · [**Releases**](https://github.com/mogud/lin/releases)
+[**Website & Playground**](https://mogud.github.io/lin/) · [**User Guide**](https://mogud.github.io/lin/guide/) · [**API Docs**](https://mogud.github.io/lin/docs/) · [**Package Index**](https://mogud.github.io/lin-index/) · [**Releases**](https://github.com/mogud/lin/releases)
 
 English | [简体中文](README.zh-CN.md)
 
@@ -16,55 +16,60 @@ English | [简体中文](README.zh-CN.md)
 
 ---
 
-**Lin** is a modern, self-hosted, application-level programming language built for fast native compilation, a clean mental model, and zero-toolchain cross-compilation.
+**Lin** is a **general-purpose, full-stack native programming language** — fast to compile, ergonomic to write, and 100% self-hosted in Lin.
 
-Its compiler is written 100% in Lin and cross-compiles directly from memory — with **zero external `gcc`, `clang`, NDK, Xcode, or system linker** — to **17 targets** spanning Desktop/Server (**Windows**, **Linux** default zero-libc `statically linked`, **FreeBSD**, **macOS**), Mobile (**Android**, **OpenHarmony / OHOS**, **iOS** & Simulator), Web (**WASM32**), and Bare-Metal MCUs (**RISC-V 32/64**, **ARM Cortex-M**), emitting executables, shared libraries (`--shared`), and static libraries (`--static`).
+With **zero external `gcc`, `clang`, NDK, Xcode, or system linker**, a single `lin` binary cross-compiles directly from memory to **17 targets** as executables, shared libraries (`--shared`), and static libraries (`--static`) — spanning **hot-updatable game clients**, **high-concurrency zero-libc Linux backends**, **cross-platform mobile & Web shared libraries**, and opt-in **bare-metal embedded firmware**.
+
+## Full-Stack Use Cases
+
+| Domain | What Lin Brings | Typical Outputs |
+| :--- | :--- | :--- |
+| **Game Clients & Interactive Apps** | Full-speed native AOT + low-pause concurrent tri-color GC; opt into `--hot-update` per package to ship KB-sized zero-JIT `.lbc` bytecode patches via `lin patch` (App Store friendly, `std.hot.OnReload` UI hooks, `--watch` dev live reload) | `.exe` / `.dll` / `.so` / `.dylib` / `.a` + `.lbc` |
+| **High-Concurrency Backends & Cloud** | Work-stealing M:N coroutines, fast `Channel`/`select`, native IOCP/epoll/kqueue netpoller, `std.http`/`std.net`/`std.json`/`std.log`/`std.cli`; both Linux x64 & ARM64 default to zero-libc static binaries ready for `FROM scratch` | Static ELF64 / PE64 / Mach-O |
+| **Cross-Platform Mobile, Desktop & Web** | Zero NDK or Xcode — cross-compile from any host to 16KB-aligned Android `.so`, OpenHarmony, iOS/Simulator `.a`/`.dylib`, Windows/macOS/FreeBSD, and WASM32 so protocols & core logic stay 100% shared | 16KB `.so` / `__.SYMDEF` `.a` / `.wasm` |
+| **Low-Level FFI & Bare-Metal Firmware** | Zero borrow-checker friction in everyday code; drop into `@NoGC`, `unsafe`, `pin`, `@Extern`, and `bare = true` whenever you need deterministic hot paths, engine bindings, or MCU firmware | RISC-V 32 / ARM Cortex-M `.elf` / `.bin` |
 
 ## Quick Taste
 
 ```lin
-type UserId = I64
+import std.http
 
-struct User {
-	pub id: UserId
-	pub name: String
+@Serialize
+struct Health {
+	pub status: String
+	pub version: String
 }
 
-enum LoadErr {
-	NotFound(UserId)
-}
-
-fun FindUser(id: UserId, name: ?String) -> *User ! LoadErr {
-	if id <= 0 { return .Err(.NotFound(id)) }
-	.Ok(box User{ id: id; name: name ?? "guest" })
+fun Handle(req: http.Request) -> http.Response {
+	match req.path {
+		"/health" => http.Json(200, Health{ status: "ok"; version: "0.6.0" }.ToJson())
+		_ => http.Text(200, "Hello from Lin!")
+	}
 }
 
 pub fun Main() -> I64 {
-	let user: ?*User = match FindUser(42, .Some("Lin")) {
-		.Ok(u) => .Some(u)
-		.Err(_) => .None
-	}
-	Println("Hello, ${user?.name ?? "world"}!")
+	let srv = try http.Server.Listen("0.0.0.0:8080")
+	// Each connection runs on a lightweight M:N coroutine with concurrent GC
+	_ = srv.Serve(Handle)
 	0
 }
 ```
 
 ## Key Features
 
-- **Zero-External-Toolchain Full-Platform Cross-Compilation**: One `lin` binary cross-compiles from any host to **Windows / Linux (default zero-libc static ELF64!) / FreeBSD / macOS / Android (16KB aligned) / OHOS / iOS / WASM32 / RISC-V 32 & 64 / ARM Cortex-M**, outputting executables, shared libraries (`--shared` / `shared = true` → `.dll`/`.so`/`.dylib`), and static libraries (`--static` / `static = true` → `.a`/`.lib`).
-- **Zero-libc Static Linux by Default (x86_64 & AArch64)**: On both `x86_64-linux` and `aarch64-linux`, even the full concurrent GC + M:N coroutine runtime talks directly to the Linux kernel via syscalls (`clone`, `futex`, `epoll`, `mmap`, `getdents64`) with **zero `libc.so.6` dependency** — runs anywhere from CentOS 7 to Alpine & `FROM scratch` (with `no_libc = true` / `--no-libc` as a strict CI gate).
-- **Clean Value Semantics + Concurrent GC**: Small structs copy by value on the stack; opt into heap allocation explicitly with `box`. Backed by a concurrent tri-color mark-sweep GC with precise stack maps and hybrid write barriers.
-- **Ergonomic Type System**: Nullable `?T`, typed error flows `T ! E` with `try` / `?.` / `??`, exhaustive `match`, traits, declaration-site generics `[T]`, closures, and `defer`.
-- **Structured M:N Concurrency**: Lightweight coroutines (`spawn -> Task[T]`), typed `Channel[T]` (`Sender` / `Receiver`), multi-way `select`, timers, and native async Netpoller (`IOCP` / `epoll` / `kqueue`).
-- **Explicit Low-Level Escape Hatch & `bare` Mode**: `unsafe { ... }`, `@file:Unsafe` / `unsafe = true`, `RawPtr[T]` with `as` casts & pointer arithmetic, `pin`, `@NoGC` / `@file:NoGC`, `bare = true` / `--bare` no-runtime mode with `@PanicHandler`, `@Extern` / `@ReprC`, volatile ops, and the zero-OS `core` library (`core.math`, `core.mem`, `core.bits`, `core.fmt`).
-- **Batteries-Included Toolchain**:
-  - `lin build` / `lin run` — 128-bit content-addressed build cache & cross-compilation (`--target`)
-  - `lin test` — parallel package runner, Go-style result cache `(cached)`, dot-path filtering (`lin test std.path.TestPathIsAbs`)
-  - `lin bench` — multi-sample stats (`Median`, `+/-`, `B/op`, `allocs/op`), `b.Run` sub-benchmarks, `--save` / `--compare`
-  - `lin doc` — offline HTML & Markdown API doc generator with global search & dark/light themes
-  - `lin init` / `lin fetch` — project templates (`--bin`, `--lib`, `--bare`, `--shared`, `--static`), Git dependencies (`lin.lock`), and `owner/name` static package index ([`mogud/lin-index`](https://mogud.github.io/lin-index/))
-  - **Batteries-Included `std` Library**: `std.cli` (`FlagSet`), `std.log` (`Logger`), `std.sync` (`Once`, `Lazy`, `WaitGroup`), `std.net` (`TcpListener`/`TcpStream`/`UdpSocket` + pure-Lin RFC 1035 DNS), `std.http` (HTTP/1.1 server & HTTP/HTTPS URL client), `std.json`, `std.encoding` (Hex/Base64/URL), `std.hash` (CRC32/FNV/SHA-256), `std.fs`, `std.path`, `std.time`, `std.rand`, `std.testing` (see [`examples/static_server`](examples/static_server))
-  - **Diagnostics & Debugging**: Source-highlighted errors & warnings (`WARN001` / `WARN002`), PE64/ELF64/Mach-O DWARF v4 (`gdb` / `lldb` breakpoints, backtraces & local variables), `LIN_GCTRACE=1`, `LIN_HEAPPROF=<out.folded>`, `LIN_CPUPROF=<out.folded>`, `--race`, and `std.runtime.DumpTasks()`.
+- **Zero-JIT Hybrid Hot Update (`--hot-update`)**: Zero overhead on normal builds; opt in per package via `hot_update = true` in `lin.toml`, build the baseline with `lin build --hot-update --emit-meta base.linmeta`, and generate ABI-verified, SHA-256-checked KB-sized `.lbc` delta patches with `lin patch --baseline base.linmeta -o fix.lbc`. Load or roll back live via `std.hot` (`LoadPatch` / `OnReload` / `RevertAll`) or C FFI, and use `lin run --hot-update --watch` for instant reload during development.
+- **Value Semantics + Concurrent Tri-Color GC**: Small structs copy by value on the stack; opt into GC heap allocation explicitly with `box`. Backed by a concurrent tri-color mark-sweep GC with precise stack maps and hybrid write barriers — no borrow-checker friction.
+- **Ergonomic Type System**: Nullable `?T`, typed error flows `T ! E` (`try` / `?.` / `??`), exhaustive `match`, traits & `dyn Trait`, declaration-site generics `[T]`, closures, reflection-free `@Serialize` codegen, and `defer`.
+- **Fast M:N Coroutine Concurrency**: Lightweight coroutines (`spawn -> Task[T]`), high-throughput `Channel[T]` (`runnext` handoff + batch work-stealing), multi-way `select`, timers, and native async Netpoller (`IOCP` / `epoll` / `kqueue`).
+- **Zero-Toolchain 17-Target Cross-Compilation**: One binary targets **Windows (x64/ARM64)**, **Linux (x64/ARM64 default zero-libc static ELF64 with `no_libc = true` CI gate)**, **FreeBSD (x64/ARM64)**, **macOS ARM64**, **Android (ARM64/x64, 16KB aligned)**, **OHOS**, **iOS & Simulator**, **WASM32**, **RISC-V 32 & 64**, and **ARM Cortex-M**.
+- **Explicit Low-Level Escape Hatch & `bare` Mode**: `unsafe`, `@file:Unsafe`, `RawPtr[T]`, `pin`, `@NoGC`, `bare = true` / `--bare` with `@PanicHandler`, `@Extern` / `@ReprC`, volatile ops, and the zero-OS `core` library.
+- **Batteries-Included Toolchain & `std` Library**:
+  - `lin build` / `lin run` / `lin patch` — 128-bit content-addressed build cache, 17-target cross-builds & hot-patch tooling
+  - `lin test` / `lin bench` — parallel + cached test runner `(cached)`, multi-sample benchmarks (`Median`, `B/op`, `allocs/op`, `--save` / `--compare`)
+  - `lin init` / `lin fetch` — project templates (`--bin`, `--lib`, `--bare`, `--shared`, `--static`), `lin.lock` locking & `owner/name` static package index ([`mogud/lin-index`](https://mogud.github.io/lin-index/))
+  - `lin doc` / `lin fmt` / `lin gen` / `lin lsp` — offline HTML/Markdown API docs, formatter, codegen & built-in LSP (with VS Code extension)
+  - **Batteries-Included `std`**: `std.hot`, `std.http`, `std.net` (TCP/UDP + pure-Lin DNS), `std.cli`, `std.log`, `std.sync` (`Once`, `Lazy`, `WaitGroup`), `std.json`, `std.encoding`, `std.hash`, `std.fs`, `std.path`, `std.time`, `std.rand`, `std.testing` (see [`examples/static_server`](examples/static_server))
+  - **Diagnostics & Debugging**: Source-highlighted errors & warnings, PE64/ELF64/Mach-O DWARF v4 (`gdb` / `lldb`), `LIN_GCTRACE=1`, `LIN_HEAPPROF` / `LIN_CPUPROF`, `--race`, and `std.runtime.DumpTasks()`.
 
 ## Install
 
