@@ -2,7 +2,7 @@
 
 本文件是 Lin 的唯一进度清单。**只维护阶段勾选与当前焦点，不写按提交堆积的过程日记。**
 
-当前阶段：**M7 进行中（已落地二进制自举移除 C17、现代 `lin test` 与 `lin bench` 体验；下一焦点：源码高亮诊断、`unsafe` 底层优化、三端 DWARF 调试、运行时性能/并发诊断与编译提速）**
+当前阶段：**M7 进行中（`0.4.0` 已发布：二进制自举移除 C17、现代 `lin test`/`lin bench`/`lin doc`、源码高亮诊断、PE64/ELF64 DWARF v4、包级增量构建缓存、`unsafe` 优化、`core/math` + `std/{rand,encoding,hash}`、`LIN_GCTRACE`/`LIN_HEAPPROF`/`DumpTasks`；下一焦点：Mach-O DWARF、CPU 采样与 `--race`、编译提速）**
 
 ## M1：最小可运行闭环
 
