@@ -2,7 +2,7 @@
 
 本文件是 Lin 的唯一进度清单。**只维护阶段勾选与当前焦点，不写按提交堆积的过程日记。**
 
-当前阶段：**M8 进行中（焦点：无 GC / 无运行时嵌入式模式与 `core` 库补齐）**
+当前阶段：**M8 进行中（阶段 1 无 GC / 无运行时模式已完成；下一步：阶段 2 RISC-V 32 裸机目标）**
 
 ## M1：最小可运行闭环
 
@@ -98,7 +98,7 @@
 
 目标：在不破坏默认构建极简二进制与零额外代价的前提下，拓展底层嵌入式、移动端原生库、包生态与客户端动态热更新场景。
 
-- [ ] 无 GC / 无运行时模式（阶段 1：三端 + WASM32 闭环：`lin.toml` `nogc = true` / `unsafe = true`、`@file:Unsafe`、`@PanicHandler`、无运行时极简入口与 `Main` 同步退化、`--nogc`、`core.mem`/`core.bits` 与 `lin init --nogc`）
+- [x] 无 GC / 无运行时模式（阶段 1：三端 + WASM32 闭环：`lin.toml` `nogc = true` / `unsafe = true` / `shared = true`、`@file:Unsafe`、`@PanicHandler`、无运行时极简入口与 `Main` 同步退化、`--nogc`、`core.mem`/`core.bits` 与 `lin init --nogc`）
 - [ ] 单片机裸机目标（阶段 2：优先推进 RISC-V 32 `riscv32-none` RV32IMAC 裸机 ELF/raw `.bin` + 内存布局描述 + QEMU 自动化验收；ARM Cortex-M 后续按需跟进）
 - [ ] 移动端原生目标延伸（复用现有 ARM64 ELF64 + `--shared` 适配 `aarch64-android` Bionic 与 `aarch64-ohos` OpenHarmony musl `.so` 动态库输出）
 - [ ] 极简静态包索引与工程模板（Cargo Sparse Index 风格纯静态 HTTP 包索引协议、`lin init --bin|--lib|--nogc` 模板）
