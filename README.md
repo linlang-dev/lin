@@ -18,7 +18,7 @@ English | [简体中文](README.zh-CN.md)
 
 **Lin** is a modern, self-hosted, application-level programming language built for fast native compilation, a clean mental model, and zero-toolchain cross-compilation.
 
-Its compiler is written 100% in Lin and emits native binaries directly from memory — **PE64 (Windows)**, **ELF64 (Linux)**, **Mach-O 64 (macOS ARM64 with Ad-hoc signing)**, and **WASM32 (WASI & Freestanding)** — with no external `gcc`, `clang`, or system linker required.
+Its compiler is written 100% in Lin and emits native binaries directly from memory — **PE64 (Windows)**, **ELF64 (Linux)**, **Mach-O 64 (macOS ARM64 with Ad-hoc signing)**, **WASM32 (`wasm32-wasi` / `wasm32-none`)**, and **RISC-V 32 bare-metal (`riscv32-none` ELF32 / raw `.bin`)** — with no external `gcc`, `clang`, or system linker required.
 
 ## Quick Taste
 
@@ -51,18 +51,18 @@ pub fun Main() -> I64 {
 
 ## Key Features
 
-- **Zero-External-Toolchain Native Backends**: Emits native x86_64 & ARM64 executables, shared libraries (`--shared`), and WASM32 modules directly without `gcc` / `clang` / `ld`.
+- **Zero-External-Toolchain Native Backends**: Emits native x86_64 & ARM64 executables, shared libraries (`--shared` / `shared = true`), WASM32 modules, and RV32IM bare-metal firmware directly without `gcc` / `clang` / `ld`.
 - **Clean Value Semantics + Concurrent GC**: Small structs copy by value on the stack; opt into heap allocation explicitly with `box`. Backed by a concurrent tri-color mark-sweep GC with precise stack maps and hybrid write barriers.
 - **Ergonomic Type System**: Nullable `?T`, typed error flows `T ! E` with `try` / `?.` / `??`, exhaustive `match`, traits, declaration-site generics `[T]`, closures, and `defer`.
 - **Structured M:N Concurrency**: Lightweight coroutines (`spawn -> Task[T]`), typed `Channel[T]` (`Sender` / `Receiver`), multi-way `select`, timers, and native async Netpoller (`IOCP` / `epoll` / `kqueue`).
-- **Explicit Low-Level Escape Hatch**: `unsafe { ... }`, `RawPtr[T]` with `as` casts & pointer arithmetic, `pin`, `@NoGC` / `@file:NoGC`, `@Extern` / `@ReprC`, volatile ops, and `core.math` (0-GC, zero-OS).
+- **Explicit Low-Level Escape Hatch & `bare` Mode**: `unsafe { ... }`, `@file:Unsafe` / `unsafe = true`, `RawPtr[T]` with `as` casts & pointer arithmetic, `pin`, `@NoGC` / `@file:NoGC`, `bare = true` / `--bare` no-runtime mode with `@PanicHandler`, `@Extern` / `@ReprC`, volatile ops, and the zero-OS `core` library (`core.math`, `core.mem`, `core.bits`, `core.fmt`).
 - **Batteries-Included Toolchain**:
   - `lin build` / `lin run` — 128-bit content-addressed build cache & cross-compilation (`--target`)
   - `lin test` — parallel package runner, Go-style result cache `(cached)`, dot-path filtering (`lin test std.path.TestPathIsAbs`)
   - `lin bench` — multi-sample stats (`Median`, `+/-`, `B/op`, `allocs/op`), `b.Run` sub-benchmarks, `--save` / `--compare`
   - `lin doc` — offline HTML & Markdown API doc generator with global search & dark/light themes
   - `lin fmt` / `lin gen` / `lin lsp` — formatter, Source Generator plugin pipeline, and built-in LSP + VS Code extension
-  - **Diagnostics & Debugging**: Source-highlighted errors, PE64/ELF64 DWARF v4 (`gdb` breakpoints & backtraces), `LIN_GCTRACE=1`, `LIN_HEAPPROF=<out.folded>`, and `std.runtime.DumpTasks()`.
+  - **Diagnostics & Debugging**: Source-highlighted errors & warnings (`WARN001` / `WARN002`), PE64/ELF64/Mach-O DWARF v4 (`gdb` / `lldb` breakpoints, backtraces & local variables), `LIN_GCTRACE=1`, `LIN_HEAPPROF=<out.folded>`, `LIN_CPUPROF=<out.folded>`, `--race`, and `std.runtime.DumpTasks()`.
 
 ## Install
 

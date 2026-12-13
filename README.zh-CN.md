@@ -18,7 +18,7 @@
 
 **Lin** 是一门**编译极快、心智简洁、已完成纯 Lin 自举**的应用级编程语言。
 
-编译器完全使用 Lin 编写，不依赖外部 `gcc`、`clang` 或系统链接器，直接从内存输出多平台原生二进制：**PE64（Windows）**、**ELF64（Linux）**、**Mach-O 64（macOS ARM64，内置 Ad-hoc 签名）** 以及 **WASM32（WASI / Freestanding）**。
+编译器完全使用 Lin 编写，不依赖外部 `gcc`、`clang` 或系统链接器，直接从内存输出多平台原生二进制：**PE64（Windows）**、**ELF64（Linux）**、**Mach-O 64（macOS ARM64，内置 Ad-hoc 签名）**、**WASM32（`wasm32-wasi` / `wasm32-none`）** 以及 **RISC-V 32 裸机固件（`riscv32-none` ELF32 / raw `.bin`）**。
 
 ## 语法一览
 
@@ -51,18 +51,18 @@ pub fun Main() -> I64 {
 
 ## 核心特性
 
-- **零外部工具链原生后端**：直接输出 x86_64 / ARM64 可执行文件、共享库（`--shared`）与 WASM32 模块，无需安装 C 编译器或外部链接器。
+- **零外部工具链原生后端**：直接输出 x86_64 / ARM64 可执行文件、共享库（`--shared` / `shared = true`）、WASM32 模块与 RV32IM 裸机固件，无需安装 C 编译器或外部链接器。
 - **值语义 + 并发三色 GC**：小结构体默认栈拷贝，需要托管堆分配时显式写 `box`；运行时内置精确栈图与混合写屏障的并发三色标记清除 GC。
 - **简洁现代的类型系统**：可空类型 `?T`、错误流 `T ! E`（配合 `try` / `?.` / `??`）、穷尽 `match`、`trait`、声明处单次检查泛型 `[T]`、闭包与 `defer`。
 - **结构化 M:N 协程并发**：轻量协程（`spawn -> Task[T]`）、类型化通道 `Channel[T]`（`Sender` / `Receiver`）、多路 `select`、定时器及原生异步 Netpoller（`IOCP` / `epoll` / `kqueue`）。
-- **显式隔离的底层逃生舱**：`unsafe { ... }`、`RawPtr[T]`（`as` 转换与指针步进）、`pin`、`@NoGC` / `@file:NoGC`、`@Extern` / `@ReprC`、Volatile 读写，以及零 GC / 零 OS 依赖的 `core.math`。
+- **显式隔离的底层逃生舱与 `bare` 无运行时模式**：`unsafe { ... }`、`@file:Unsafe` / `unsafe = true`、`RawPtr[T]`（`as` 转换与指针步进）、`pin`、`@NoGC` / `@file:NoGC`、`bare = true` / `--bare` 无运行时裸跑模式与 `@PanicHandler`、`@Extern` / `@ReprC`、Volatile 读写，以及零 OS 依赖的无 GC `core` 基础库（`core.math`、`core.mem`、`core.bits`、`core.fmt`）。
 - **开箱即用的一体化工具链**：
   - `lin build` / `lin run`：128-bit 内容寻址增量构建缓存与跨平台交叉编译（`--target`）
   - `lin test`：多包并行调度、Go 式测试结果缓存 `(cached)`、点号模块/用例过滤（如 `lin test std.path.TestPathIsAbs`）
   - `lin bench`：多轮统计采样（`Median`、`+/-`、`B/op`、`allocs/op`）、`b.Run` 子基准与 `--save` / `--compare` 基线对比
   - `lin doc`：离线 HTML / Markdown API 文档生成器（支持全局命令面板搜索与深浅主题切换）
   - `lin fmt` / `lin gen` / `lin lsp`：格式化、Source Generator 插件管线、内置 LSP 与 VS Code 插件
-  - **调试与诊断**：源码高亮报错、PE64 / ELF64 DWARF v4（支持 `gdb` 断点与堆栈回溯）、`LIN_GCTRACE=1`、`LIN_HEAPPROF=<out.folded>` 与 `std.runtime.DumpTasks()`。
+  - **调试与诊断**：源码高亮报错与警告（`WARN001` / `WARN002`）、三端 DWARF v4（支持 `gdb` / `lldb` 断点、堆栈与局部变量）、`LIN_GCTRACE=1`、`LIN_HEAPPROF=<out.folded>`、`LIN_CPUPROF=<out.folded>`、`--race` 与 `std.runtime.DumpTasks()`。
 
 ## 下载安装
 

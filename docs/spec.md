@@ -24,18 +24,18 @@
   - 托管堆分配统一使用 **`box Expr`**（如 `box Point{...}`、`box Point.New(...)`、`box p`、`box [1, 2, 3]`、`box Array.Zero()`，期望类型 `*U` 穿透至子表达式），彻底消除与 `.New()` 构造器或 `&` 取址的混淆；安全世界中不再保留一元 `&`。
   - 标准库容器（`List[T]`、`Map[K, V]`、`Set[T]`）及并发原语（`Sender[T]`、`Receiver[T]`、`Channel[T]`、`Mutex[T]`）本质上为内部持有 GC 堆成员的轻量值句柄，赋值与传参自然呈现引用语义、无 CoW 陷阱，构造时直接写 `List[I64].New()` 无需再包一层 `box`。
 - **Tracing GC**：
-  - 内存安全由运行时 **自研极简 Mark-Sweep GC** 兜底，物理上消除悬垂指针与 UAF，无需 `weak` / 循环引用心智负担。
+  - 内存安全由运行时 **并发三色标记-清除 GC**（精确栈图 + 混合写屏障）兜底，物理上消除悬垂指针与 UAF，无需 `weak` / 循环引用心智负担；底层裸跑场景可通过 `bare = true` / `--bare` 彻底剥离 GC 与调度器。
   - `var` 参数提供简单的原位修改能力（类似 C# `ref`）：形参默认不可变（禁止写显式 `let` 参数），只有需要原位修改时写 `var x: T` 或 `var self`；非 `self` 的 `var` 参数在调用点**必须显式写 `var <lvalue>`**（`SEM056`），禁止传入右值、`let` 绑定或 `struct` 的 `let` 字段（`SEM016`）；内存安全由 GC 保障，不需要跨函数借用来源证明。
 - **类型转换与边界（`as` vs `.Cast` vs 库构造）**：
-  - `expr as T`（安全值转换，无需 `unsafe`）：仅用于数值标量互转、`Bool as <Int>`、`Char as <Int>`、`U8 as Char`、无载荷 `enum as <Int>` 以及 `T as dyn Trait` 显式装箱（`@NoGC` 下禁止 `as dyn Trait`）。
-  - 裸指针重解释与地址互转统一走 `unsafe` 原语（`.Cast[U]()` / `.Addr()` / `.FromAddr()` / `.AsRawPtr()`）；校验失败可能失败的转换（如整数转 `Char`、文本解析）由标准库具名函数承担，不引入类似 `From[T]` 的多实现泛型转换 Trait。
+  - `expr as T`（安全值转换，无需 `unsafe`）：用于数值标量互转、`Bool as <Int>`、`Char as <Int>`、`U8 as Char`、无载荷 `enum as <Int>` 以及 `T as dyn Trait` 显式装箱（`@NoGC` 下禁止 `as dyn Trait`）；在 `unsafe` 内额外支持 `RawPtr[T]` 与 `RawPtr[U]` / 整数地址的 `as` 互转。
+  - 裸指针重解释与地址互转支持 `unsafe` 内的 `as` 以及具名原语（`.Cast[U]()` / `.Addr()` / `.FromAddr()` / `.AsRawPtr()`）；校验可能失败的转换（如整数转 `Char`、文本解析）由标准库具名函数承担，不引入类似 `From[T]` 的多实现泛型转换 Trait。
 - **确定性外部资源释放**：使用 `defer` 配合标准库 `Close` 接口管理文件、锁、网络连接等非内存资源，不引入 RAII `Drop` 自动析构链。
 
 ### 类型转换矩阵（覆盖审计基线）
 
 | 源类型 | 目标类型 | 转换方式 | 约束与说明 | 状态 |
 |---|---|---|---|---|
-| 数值标量（固定宽整数 / `ISize` / `USize` / `std.ffi` C 整数 / `F32` / `F64`） | 数值标量 | `x as T` | 安全值转换（截断/浮点舍入同 C17） | 已实现 |
+| 数值标量（固定宽整数 / `ISize` / `USize` / `std.ffi` C 整数 / `F32` / `F64`） | 数值标量 | `x as T` | 安全值转换（二进制补码截断与 IEEE-754 浮点舍入） | 已实现 |
 | `Bool` | 整数（`<Int>`） | `b as I64` | `false -> 0`、`true -> 1` | 已实现 |
 | 整数（`<Int>`） | `Bool` | 禁止 `as` | 显式写 `x != 0`（`SEM050` 拦截） | 已禁止 |
 | `Char` | 整数（`<Int>`） | `c as U32` / `c as I64` | `Char` 为 32 位 Unicode 标量 | 已实现 |
@@ -46,9 +46,9 @@
 | 带载荷 `enum` / `struct` | 整数（`<Int>`） | 禁止 `as` | 用 `match` 解构或读字段（`SEM050` 拦截） | 已禁止 |
 | 具体类型 `T` | `dyn Trait` | `x as dyn Trait` 或期望类型隐式装箱 | `def T: Trait` 成立；触发 GC 堆分配，`@NoGC` 禁用（`SEM041`） | 已实现 |
 | `dyn Trait` | 具体类型 `*T` | `d.Downcast[T]() -> ?*T` / `d.Is[T]() -> Bool` | 基于 vtable `type_id` O(1) 比对（无字段元数据表），返回 `?*T` 安全解构 | 已实现 |
-| `RawPtr[T]` | `RawPtr[U]` | `unsafe p.Cast[U]()` | 禁止 `as`（`SEM050`）；强制 `unsafe`，满足 `@NoGC` | 已实现 |
-| `RawPtr[T]` | `I64` / `USize` | `p.Addr()` | 禁止 `as`（`SEM050`）；满足 `@NoGC` | 已实现 |
-| `I64` | `RawPtr[T]` | `unsafe RawPtr[T].FromAddr(a)` | 禁止 `as`（`SEM050`）；强制 `unsafe`，满足 `@NoGC` | 已实现 |
+| `RawPtr[T]` | `RawPtr[U]` | `unsafe p as RawPtr[U]` 或 `unsafe p.Cast[U]()` | 强制 `unsafe`，满足 `@NoGC` | 已实现 |
+| `RawPtr[T]` | `I64` / `USize` | `unsafe p as USize` 或 `p.Addr()` | `as` 需在 `unsafe` 内，`.Addr()` 安全；满足 `@NoGC` | 已实现 |
+| `I64` / `USize` | `RawPtr[T]` | `unsafe a as RawPtr[T]` 或 `unsafe RawPtr[T].FromAddr(a)` | 强制 `unsafe`，满足 `@NoGC` | 已实现 |
 | `let`/`var` 左值（栈变量/字段/定长数组元素） | `RawPtr[T]` | `unsafe &x` | 零分配取物理地址，仅在调用栈帧有效，满足 `@NoGC` | 已实现 |
 | `*T` / `String` / `List[T]` | `RawPtr[...]` | `pin (x) { unsafe x.AsRawPtr() }` | 托管对象须位于 `pin` + `unsafe` 内防止被提前回收（局部栈 `Array[T, N].AsRawPtr()` 仅需 `unsafe`） | 已实现 |
 | `RawPtr[T]` / `I64` | `*T` | 禁止转换 | 隔离托管与非托管堆，杜绝悬垂 `*T` | 已禁止 |
@@ -129,14 +129,14 @@
 - **`unsafe` 表达式与边界（Rust 2024 风格）**：支持 `unsafe { ... }` 块表达式（返回尾表达式值）与一元前缀 `unsafe expr`（同 `-`/`!`/`*`/`&` 优先级，紧密绑定后缀链与 `as`，不吞并二元运算符，如 `unsafe *p + 1` 等价于 `(unsafe *p) + 1`）。支持 `unsafe fun`（及 `pub unsafe fun`）声明带有前置契约的不安全函数，调用点必须在 `unsafe` 内；`unsafe fun` 函数体内部仍需显式使用 `unsafe` 包裹具体危险操作，保持最小化审计范围。
 - **非托管裸指针 `RawPtr[T]` 与布局原语**：复用现有 `[T]` 泛型语法（含 `RawPtr[ffi.CVoid]` / `RawPtr[Unit]` 对应 C `void*`，纯 Lin 世界只保留 `Unit`，不引入 `Void`、`^T` 与 `ConstPtr[T]`），零运行时封装开销；GC 绝对不扫描 `RawPtr[T]`。仅在 `unsafe` 内允许通过 `&lvalue`（禁止在 safe 代码中取裸指针，必须连同解引用一并置于 `unsafe` 边界内；支持 `let` 与 `var` 局部/字段/定长数组元素，禁止对顶层函数使用——C 函数指针统一使用 `ffi.CFunc.Of(MyFn)`）取物理栈/字段地址，并通过 `*raw` / `*raw = v`、C 风格成员访问 `raw->field` / `raw->field = v` / `raw->Method()`（`->` 仅支持 `RawPtr[T]`，托管 `*T` 保持用 `.`）以及按元素步长缩放的 `p + n`、`p - n`、`p1 - p2 -> ISize`、`p[i]` / `p[i] = v`（禁止用于 `RawPtr[Unit]`/`RawPtr[CVoid]`）或 `.Cast()` / `.Alloc()` / `.Free()` / `.FromAddr()` / `.Addr()` / `.IsNull()` 操作裸指针；`SizeOf[T]()` 与 `AlignOf[T]()` 为安全 `@NoGC` 布局原语。`Array[T, N]` 与无载荷 `enum(Int)`（如 `@ReprC enum(U32)`）在元素/底层类型为 FFI-safe 时同样为 FFI-safe，可直接嵌入 `@ReprC struct`。
 - **托管与非托管严格隔离**：`*T`（GC 托管）与 `RawPtr[T]`（非托管）禁止隐式互转；`String` 是纯粹的 `{ ptr, len }` 视图，**不承诺 `\0` 结尾**（`(ptr, len)` 类 API 用 `pin` + `AsRawPtr` + `Len` 零拷贝传递，`\0` 结尾 C API 显式用 `ToCString` / `StringFromC` / `StringFromBytes` 转换）。托管对象临时移交底层接口时通过作用域 `pin` 保活；长期 GC 演进明确采用 **Go 式非分代、非移动并发三色标记-清除 + Size-Class 分页 + 混合写屏障**（在 Native / M:N 调度阶段落地，后续配合逃逸分析栈分配与 Span 页级批扫描降低访存开销，不做并发搬迁压缩与分代写屏障）。
-- **C FFI（`@Extern("symbol", lib: "...")` 与 `std.ffi` C ABI 类型）**：复用注解 + 无函数体 `fun` 声明外部 C 符号与可选系统链接库（`lib` 由编译器自动收集并传递给链接器，配合 `@When` 按平台条件生效）；支持仅用于无函数体 `@Extern` 末位参数的无类型 C 可变参数 `, ...`（`SEM058` 约束至少含一个固定参数、禁止 `...expr` 展开，所有变参实参须通过 `IsFfiSafeType` 检查 `SEM043`）；`std.ffi` 提供平台相关 C ABI 类型（`CVoid`、`CChar`、`CShort`/`CUShort`、`CInt`/`CUInt`、`CLong`/`CULong`、`CLongLong`/`CULongLong`、`CSize`/`CSSize`、`CFunc[F]` 与 `CStr`），在 C17 后端直接映射为原生 C 类型以自动适配 LLP64/LP64；调用 `@Extern` 函数必须在 `unsafe` 内，且 `@Extern` 默认满足 `@NoGC`（无需重复标注）。暂不引入 `@CConst` 等参数级 C `const` 指针修饰注解（当前由编译器独立生成 `extern` 声明且 C ABI 布局等价，仅在未来直连第三方 C 头文件出现原型冲突时再考虑）。
-- **控制流发散、`panic` / `recover` 与 `@NoReturn`（替代底类型 `Never`）**：不引入一等底类型 `Never` / `!` 及全局子类型统一；提供成对关键字 `panic expr`（要求 `String`，发散控制流）与 `recover { ... }` / `recover expr`（同 `unsafe` / `try` / `spawn` 块/前缀优先级，返回 `T ! String`，零 GC 闭包分配且支持 `@NoGC`），配合线程局部连续 Defer 栈（支持循环多次压栈、GC 追踪捕获快照及跨帧确定性 `defer` unwind；`defer` 内部发生 `panic` 时按弹出顺序由外层接管并继续清理余下 `defer`）；整数 `/` / `%` 除 0 与运行时越界统一进入 `lin_panic` 展开流程。`@NoReturn` 注解用于 `os.Exit`、FFI `@Extern` 及自定义永不返回函数（映射为 C17 `_Noreturn void`），结合 `return`/`break`/`continue` 局部发散识别让早退分支自动跳过值类型合并。
+- **C FFI（`@Extern("symbol", lib: "...")` 与 `std.ffi` C ABI 类型）**：复用注解 + 无函数体 `fun` 声明外部 C 符号与可选系统链接库（`lib` 由编译器自动收集并传递给链接器，配合 `@When` 按平台条件生效）；支持仅用于无函数体 `@Extern` 末位参数的无类型 C 可变参数 `, ...`（`SEM058` 约束至少含一个固定参数、禁止 `...expr` 展开，所有变参实参须通过 `IsFfiSafeType` 检查 `SEM043`）；`std.ffi` 提供平台相关 C ABI 类型（`CVoid`、`CChar`、`CShort`/`CUShort`、`CInt`/`CUInt`、`CLong`/`CULong`、`CLongLong`/`CULongLong`、`CSize`/`CSSize`、`CFunc[F]` 与 `CStr`），按目标平台 ABI（LLP64/LP64）直接映射原生整数宽度；调用 `@Extern` 函数必须在 `unsafe` 内，且 `@Extern` 默认满足 `@NoGC`（无需重复标注）。
+- **控制流发散、`panic` / `recover` 与 `@NoReturn`（替代底类型 `Never`）**：不引入一等底类型 `Never` / `!` 及全局子类型统一；提供成对关键字 `panic expr`（要求 `String`，发散控制流）与 `recover { ... }` / `recover expr`（同 `unsafe` / `try` / `spawn` 块/前缀优先级，返回 `T ! String`，零 GC 闭包分配且支持 `@NoGC`），配合每协程独立的连续 Defer 栈（支持循环多次压栈、GC 追踪捕获快照及跨帧确定性 `defer` unwind；`defer` 内部发生 `panic` 时按弹出顺序由外层接管并继续清理余下 `defer`）；整数 `/` / `%` 除 0 与运行时越界统一进入 `lin_panic` 展开流程。`@NoReturn` 注解用于 `os.Exit`、FFI `@Extern` 及自定义永不返回函数，结合 `return`/`break`/`continue` 局部发散识别让早退分支自动跳过值类型合并。
 - **`@NoGC` 局部约束与无运行时演进契约**：`@NoGC` 函数内禁止触发 GC 堆分配（`box`、闭包、GC 集合/映射字面量、容器/`StringBuilder`/`Seq` 等分配方法、字符串拼接/+=/内插、`spawn`/`Task`/`Channel`、`as dyn Trait` 与隐式 `dyn` 装箱等）及调用未标 `@NoGC` 的函数，由语义检查在单次线性遍历中校验，几乎零编译耗时开销；值类型 `?T` / `T ! E` / `try` / `match` / `defer` / `Array[T, N]` / `Slice[T]` / `b"..."` 及静态泛型 `[T]` 完全兼容 `@NoGC`。
   - **无 GC 与 `bare` 裸跑模式**：
     - **职责分层**：函数/文件级 `@NoGC` / `@file:NoGC` 专管“禁止 GC 堆分配”（普通有运行时程序热路径可自由使用）；包级与构建级统一使用 **`bare = true`**（`lin.toml`）与 **`--bare`**（CLI），表示**裸跑无运行时模式**——自动隐含 `@NoGC`、语义期禁用依赖运行时的 `Print`/`Println`/`Assert`（`SEM065`）、禁止依赖非 `bare = true` 的外部包（`PKG002`，`core.*` 自动放行），且构建时彻底不链接 GC、写屏障、Safepoint、StackMap 与 M:N 协程调度器。
     - **入口与崩溃接管**：`bare` 模式下沿用 `pub fun Main() -> I64`（裸机目标允许 `pub fun Main()`），退化为普通同步入口函数（非 Task）；`panic` 默认走硬件 trap（x86_64 `ud2` / ARM64 `brk #0` / WASM32 `unreachable` / RISC-V `ebreak`），并支持通过全局唯一的 `@PanicHandler` 注册自定义崩溃接管函数（有运行时模式下未捕获 `panic` 终止前同样触发，`recover` 捕获时不触发）。
     - **底层 `unsafe` 编写体验**：支持文件级 `@file:Unsafe` 与包级 `lin.toml` `unsafe = true`，令包/文件内部函数体默认处于 `unsafe` 上下文（不改变对外 API 的安全契约：外部调用 `pub fun` 仍安全，调用 `pub unsafe fun` 仍须显式 `unsafe`）；`unsafe` 内支持 `as` 裸指针/地址互转（保留 `.Cast`/`.Addr`/`.FromAddr` 兼容）、指针 `+=`/`-=` 与 `VolatileRead`/`VolatileWrite`。
-    - **库分层与裸机目标**：采用 **`core`（`bare = true` / 零 OS，含 `core.math`、`core.mem`、`core.bits` 等）+ `std`（有 OS）** 两层划分；裸机目标规范名为 `none`（如 `--target riscv32-none` / `wasm32-none`，向后兼容 `freestanding` 别名），已内置零外部工具链 **RISC-V 32（RV32IM）** ELF32 / raw `.bin` 后端与 `[memory]` 布局配置，ARM Cortex-M 后续按需补齐。
+    - **库分层与裸机目标**：采用 **`core`（`bare = true` / 零 OS，含 `core.math`、`core.mem`、`core.bits`、`core.fmt`）+ `std`（有 OS）** 两层划分；裸机目标规范名为 `none`（如 `--target riscv32-none` / `wasm32-none`，向后兼容 `freestanding` 别名），已内置零外部工具链 **RISC-V 32（RV32IM）** ELF32 / raw `.bin` 后端与 `[memory]` 布局配置，ARM Cortex-M 后续按需补齐。
 - **语言级 `pin` 作用域与内嵌 `asm`**：支持 `pin (a, b, ...) { ... }` 与 `pin (a, b, ...) expr`（同 `unsafe` 前缀优先级），在 Go 式非移动 GC 模型下作为词法级 GC 根保活边界（Keep-Alive Scope），保证目标对象在离开作用域（含嵌套调用期间，不含内层新建闭包或 `spawn`）之前不被回收，**不改变变量类型**（职责正交、零堆分配、满足 `@NoGC`）：
   - **目标约束**：`pin (...)` 仅接收含 GC 托管存储的对象（`*T`、`String`、`List[T]`、`Map`、`Set`、`Channel`/`Mutex`/`Task`、`dyn`/闭包及包含这些字段的复合类型）；禁止对标量、`RawPtr`、`CFunc`、纯值复合类型调用（`SEM010`），并禁止直接 `pin (slice)`（`Slice[T]` 为非持有视图且无独立宿主头，需改为 `pin` 其宿主容器，`SEM040`）。
   - **`.AsRawPtr()` 规则**：`*T`、`String`、`List[T]` 调用 `.AsRawPtr()` 必须在 `unsafe` 且处于 `pin (...)` 作用域内（`SEM040`）；局部栈 `Array[T, N].AsRawPtr()` 仅需 `unsafe`（若宿主来自 `*T` 堆对象内部字段仍须在 `pin` 内）；移除无独立宿主追踪的 `Slice[T].AsRawPtr()`。内嵌汇编 `asm("...")` / `asm("...", "memory")` 强制在 `unsafe` 内调用且满足 `@NoGC`。
@@ -147,4 +147,4 @@
 2. **无重型所有权/借用系统**：禁止 `own`/`co`/`share`/`weak`、禁止 `&T`/`&mut T` 借用返回与 `from` 来源证明、禁止静态/动态独占访问保护、禁止原址部分析构与手动 Allocator Lease、禁止 RAII `Drop`。
 3. **无类继承与变型系统**：禁止 `class` 继承链与 `in`/`out` 协变逆变。
 4. **无复杂函数重载**：避免触发指数级候选回溯（按接收者/Trait 分派，不引入基于返回类型或嵌套闭包的重载求解）。
-5. **后端演进纪律**：编译器已完全自举并彻底移除 C17 后端，所有目标平台统一走零外部工具链的纯 Native 后端（PE64 / ELF64 / Mach-O 64 / WASM32），冷启动自举通过官方 Release 二进制完成，不同时维护多套内部 schema 版本。
+5. **后端演进纪律**：编译器已完全自举并彻底移除 C17 后端，所有目标平台统一走零外部工具链的纯 Native 后端（PE64 / ELF64 / Mach-O 64 / WASM32 / RV32IM），冷启动自举通过官方 Release 二进制完成，不同时维护多套内部 schema 版本。

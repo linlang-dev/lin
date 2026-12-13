@@ -269,7 +269,7 @@ const I18N_EN = {
   "tgt.macArm": "16KB page layout · built-in pure-Lin SHA-256 Ad-hoc signing",
   "tgt.winArm": "Machine 0xAA64 · direct kernel32.dll IAT emission",
   "tgt.wasm": "WASI Preview1 &amp; freestanding · powers this Playground",
-  "src.c1": "# Or bootstrap from source (requires any C17 compiler + just)",
+  "src.c1": "# Or bootstrap from source (requires only just, zero C compiler)",
   "src.c2": "# Full test suite + fixed-point bootstrap check",
   "src.c3": "# Link local VS Code extension for development"
 };

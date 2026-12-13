@@ -84,13 +84,13 @@
 - [x] 官方 Release 二进制自举切换与彻底移除 C17 后端（零外部工具链冷启动 + SHA-256 校验）
 - [x] 现代 `lin test` 体验（多包并行调度 `-j`、内容寻址测试结果缓存 `(cached)`、点号模块/用例过滤、`--list`/`--fail-fast` 与单包 `-v` 实时流式输出）
 - [x] 现代 `lin bench` 体验（预热 + 多轮统计采样 `Median`/`+/-`/`Mean`、GC 原生 `B/op` 与 `allocs/op`、`b.Run` 子基准、逐条实时流式对齐表 / Markdown / JSON 输出及 `--save`/`--compare` 基线对比）
-- [x] 编译器报错源码片段、高亮诊断与基础 Warning 体系（上下文源码 + `^~~~` 标记、`WARN001` 不可达代码警告及 `--deny-warnings`；后续持续扩充未使用变量/import 警告）
+- [x] 编译器报错源码片段、高亮诊断与基础 Warning 体系（上下文源码 + `^~~~` 标记、`WARN001` 不可达代码、`WARN002` 未使用局部变量及 `--deny-warnings`）
 - [x] `lin doc` 文档生成工具（基于 `compiler/syntax` 将 `///`/`//!` 注释渲染为离线 HTML 与 Markdown API 文档，支持侧边栏与即时检索）
 - [x] `unsafe` 底层体验优化（`unsafe` 内支持 `as` 裸指针/地址互转、指针 `+=`/`-=`、`VolatileRead`/`VolatileWrite` 及 `@file:NoGC` 整文件生效）
-- [x] 高频基础库首批落地（`core/math` 0-GC 数学库、`std/rand` 确定性 PRNG、`std/encoding` Hex/Base64、`std/hash` CRC32/FNV-1a/SHA-256；后续按需补齐轻量 `std/http`）
+- [x] 高频基础库首批落地（`core/math` 无 GC 数学库、`std/rand` 确定性 PRNG、`std/encoding` Hex/Base64、`std/hash` CRC32/FNV-1a/SHA-256 与轻量 `std/http` 客户端/服务端）
 - [x] 三端 DWARF 调试信息生成与 VS Code 调试集成（PE64 / ELF64 / Mach-O `__DWARF` 三端直出无重定位 DWARF v4、阶段 2 参数与局部变量 DIE `DW_OP_fbreg` 及 VS Code `gdb`/`lldb` 调试模板，实测 `gdb` 源码行断点、堆栈与参数变量通过）
 - [x] 运行时性能与并发诊断工具链（`LIN_GCTRACE=1`、`LIN_HEAPPROF=<out.folded>`、`LIN_CPUPROF=<out.folded>`、`std.runtime.DumpTasks()` 以及 `--race` 并发数据竞争检测，支持 `Mutex`/`Channel` 同步纪元防误报）
-- [x] 编译器子包拆分与惯用 Lin 风格重构（已拆出 `compiler/dwarf`、`compiler/target`、`compiler/manifest`、`compiler/syntax` 4 个独立子包与秒级单测并推进现代 Lin 风格重构；后续持续按需拆出 `sem`/`ir`/`native`）
+- [x] 编译器子模块拆分与惯用 Lin 风格重构（收敛为单一 `compiler/lin.toml` 与 8 个严格单向依赖子模块：`target`、`manifest`、`dwarf`、`syntax`、`sem`、`ir`、`backend`、`tools`，并支持跨文件 `def Type` 分片与子模块秒级单测）
 - [x] 包级增量编译缓存（`lin build` / `lin run` 接入 128-bit 内容寻址产物缓存 `.lin/cache/build/` 与 `--no-cache`，未改动目标命中缓存秒级复用）
 - [x] 编译器前后端编译提速（接入 `LIN_TIMING=1` 阶段剖析并消除 x86_64 `RecordCallSite` O(N*M) 扫描，x64 代码生成提速 4.8 倍）
 
@@ -98,8 +98,8 @@
 
 目标：在不破坏默认构建极简二进制与零额外代价的前提下，拓展底层嵌入式、移动端原生库、包生态与客户端动态热更新场景。
 
-- [x] `bare` 无运行时裸跑模式（阶段 1：三端 + WASM32 闭环：`lin.toml` `bare = true` / `unsafe = true` / `shared = true`、`@file:Unsafe`、`@file:Bare`、`@PanicHandler` 全模式钩子、语义期禁用 `Print`/`Println`（`SEM065`）、无运行时极简入口与 `Main` 同步退化、`--bare`、`core.mem`/`core.bits` 与 `lin init --bare`）
+- [x] `bare` 无运行时裸跑模式（阶段 1：三端 + WASM32 闭环：`lin.toml` `bare = true` / `unsafe = true` / `shared = true`、`@file:Unsafe`、`@file:Bare`、`@PanicHandler` 全模式钩子、语义期禁用 `Print`/`Println`（`SEM065`）、无运行时极简入口与 `Main` 同步退化、`--bare`、`core.mem`/`core.bits`/`core.fmt` 与 `lin init --bare`）
 - [x] 单片机裸机目标（阶段 2：RISC-V 32 `riscv32-none` RV32IM 零外部工具链裸机后端，支持 `lin.toml` `[memory]` Flash/RAM 布局、ELF32 与 raw `.bin` 固件直出、`@When(BuildTarget.ARCH == .RiscV32)`、`@PanicHandler` 与纯 Lin RV32IM 仿真器端到端执行验收；ARM Cortex-M 后续按需跟进）
 - [ ] 移动端原生目标延伸（复用现有 ARM64 ELF64 + `--shared` 适配 `aarch64-android` Bionic 与 `aarch64-ohos` OpenHarmony musl `.so` 动态库输出）
-- [ ] 极简静态包索引与工程模板（Cargo Sparse Index 风格纯静态 HTTP 包索引协议、`lin init --bin|--lib|--nogc` 模板）
+- [ ] 极简静态包索引与工程模板（Cargo Sparse Index 风格纯静态 HTTP 包索引协议、`lin init --bin|--lib|--bare` 模板）
 - [ ] 可选 `--hot-update` 混合热更新模式（待讨论，IR 稳定后立项：默认构建零开销；开启后业务模块默认 AOT 满速运行，下发新版字节码时按模块切入解释器执行）

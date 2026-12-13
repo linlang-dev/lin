@@ -9,7 +9,7 @@ Lin 是一门**编译快、心智简洁、已完成自举的应用级语言**。
 - 禁止将泛型做成通用 CTFE indexer；禁止引入 `Type` 一等值、HKT、DT 或全功能 CTFE 解释器。
 - 禁止引入 `class` 类继承与 `in`/`out` 协变逆变（泛型默认 100% Invariant）。
 - 禁止引入 `own`/`co`/`share`/`weak` 多轨所有权、`from` 借用来源证明、静态/动态独占访问保护、原址部分析构、手动 Allocator Lease 或 RAII `Drop`。
-- 编译器已完全自举并彻底移除 C17 后端：所有目标平台统一走零外部工具链的纯 Native 后端（PE64 / ELF64 / Mach-O 64 / WASM32），冷启动自举通过官方 Release 二进制（`.lin/bootstrap/<ver>/`，支持 `LIN_STAGE0` 离线覆盖）完成，不同时维护多套内部 schema 版本。
+- 编译器已完全自举并彻底移除 C17 后端：所有目标平台统一走零外部工具链的纯 Native 后端（PE64 / ELF64 / Mach-O 64 / WASM32 / RV32IM），冷启动自举通过官方 Release 二进制（`.lin/bootstrap/<ver>/`，支持 `LIN_STAGE0` 离线覆盖）完成，不同时维护多套内部 schema 版本。
 
 ## 日常命令
 
