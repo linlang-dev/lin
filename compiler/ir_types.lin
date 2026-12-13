@@ -1,0 +1,534 @@
+import std.os
+import std.time
+import syntax { VIS_PRIVATE; VIS_INTERNAL; VIS_PUB; VisPrefix; TypeNode; ParamNode; AttrArgNode; AttrNode; FieldDeclNode; VariantDeclNode; FieldInitNode; PatternNode; MatchArmNode; SelectArmNode; ExprNode; StmtNode; WhereBoundNode; FuncDeclNode; ConstDeclNode; TraitRefNode; DeclNode; DocEntry; FileNode; DummyType; DummyExpr; DummyPat }
+
+unsafe var gRaceDetectMode: Bool = false
+
+pub fun SetRaceDetectMode(enabled: Bool) {
+	unsafe { gRaceDetectMode = enabled }
+}
+
+pub fun IsRaceDetectMode() -> Bool {
+	unsafe { gRaceDetectMode }
+}
+
+fun HasDeferInStmt(s: *StmtNode) -> Bool {
+	match *s {
+		.Defer(_) => true
+		.Destruct(_, val) => HasDeferInExpr(val)
+		.Expr(e) => HasDeferInExpr(e)
+		_ => false
+	}
+}
+
+fun HasDeferInExpr(e: *ExprNode) -> Bool {
+	match *e {
+		.Block(stmts, hasTail, tail) => {
+			for st in stmts {
+				if HasDeferInStmt(st) { return true }
+			}
+			hasTail && HasDeferInExpr(tail)
+		}
+		.If(_, tb, he, eb) => HasDeferInExpr(tb) || he && HasDeferInExpr(eb)
+		.IfLet(_, _, tb, he, eb) => HasDeferInExpr(tb) || he && HasDeferInExpr(eb)
+		.For(_, _, _, _, _, _, _, body) => HasDeferInExpr(body)
+		.ForLet(_, _, _, body) => HasDeferInExpr(body)
+		.Match(_, arms) => {
+			for arm in arms {
+				if HasDeferInExpr(arm.body) { return true }
+			}
+			false
+		}
+		.Select(arms) => {
+			for arm in arms {
+				if arm.hasGuard && HasDeferInExpr(arm.guard) { return true }
+				if arm.kind != 0 && HasDeferInExpr(arm.chan) { return true }
+				if arm.hasVal && HasDeferInExpr(arm.val) { return true }
+				if HasDeferInExpr(arm.body) { return true }
+			}
+			false
+		}
+		.Unsafe(blk) => HasDeferInExpr(blk)
+		.Pin(_, blk) => HasDeferInExpr(blk)
+		.VarArg(sub) => HasDeferInExpr(sub)
+		.Spread(sub) => HasDeferInExpr(sub)
+		.OptField(sub, _) => HasDeferInExpr(sub)
+		.ArrowField(sub, _) => HasDeferInExpr(sub)
+		.OptIndex(sub, idx) => HasDeferInExpr(sub) || HasDeferInExpr(idx)
+		.OptSlice(sub, hs, s, he, en, _) => HasDeferInExpr(sub) || (hs && HasDeferInExpr(s)) || (he && HasDeferInExpr(en))
+		.NullCoalesce(l, r) => HasDeferInExpr(l) || HasDeferInExpr(r)
+		.Try(sub) => HasDeferInExpr(sub)
+		.Return(hv, val) => hv && HasDeferInExpr(val)
+		_ => false
+	}
+}
+
+/// Core value classifications in the mid-end Typed IR.
+pub enum IrValKind {
+	Void
+	I8
+	I16
+	I32
+	I64
+	U8
+	U16
+	U32
+	U64
+	F32
+	F64
+	Bool
+	Ptr
+	RawPtr
+	Aggregate(I64)
+}
+
+pub fun IrKindTag(k: IrValKind) -> String {
+	match k {
+		.Void => "void"
+		.I8 => "i8"
+		.I16 => "i16"
+		.I32 => "i32"
+		.I64 => "i64"
+		.U8 => "u8"
+		.U16 => "u16"
+		.U32 => "u32"
+		.U64 => "u64"
+		.F32 => "f32"
+		.F64 => "f64"
+		.Bool => "bool"
+		.Ptr => "ptr"
+		.RawPtr => "rawptr"
+		.Aggregate(idx) => "agg#" + I64ToString(idx)
+	}
+}
+
+pub fun IrKindIsFloat(k: IrValKind) -> Bool {
+	match k {
+		.F32 => true
+		.F64 => true
+		_ => false
+	}
+}
+
+pub fun IrKindIsSigned(k: IrValKind) -> Bool {
+	match k {
+		.I8 => true
+		.I16 => true
+		.I32 => true
+		.I64 => true
+		_ => false
+	}
+}
+
+pub fun IrKindIsUnsigned(k: IrValKind) -> Bool {
+	match k {
+		.U8 => true
+		.U16 => true
+		.U32 => true
+		.U64 => true
+		_ => false
+	}
+}
+
+pub fun IrKindIsPtr(k: IrValKind) -> Bool {
+	match k {
+		.Ptr => true
+		.RawPtr => true
+		_ => false
+	}
+}
+
+pub fun IrKindScalarSize(k: IrValKind) -> I64 {
+	match k {
+		.Void => 0
+		.Bool => 1
+		.I8 => 1
+		.U8 => 1
+		.I16 => 2
+		.U16 => 2
+		.I32 => 4
+		.U32 => 4
+		.F32 => 4
+		.I64 => 8
+		.U64 => 8
+		.F64 => 8
+		.Ptr => 8
+		.RawPtr => 8
+		.Aggregate(_) => 8
+	}
+}
+
+pub struct IrFieldLayout {
+	pub name: String
+	pub linType: String
+	pub kind: IrValKind
+	pub offset: I64
+	pub size: I64
+	pub align: I64
+}
+
+pub struct IrVariantLayout {
+	pub name: String
+	pub tagVal: I64
+	pub payloadSize: I64
+	pub fields: List[IrFieldLayout]
+}
+
+/// Concrete Win64/C ABI memory and GC trace layout for a monomorphized Lin type.
+pub struct IrTypeLayout {
+	pub id: I64
+	pub linType: String
+	pub key: String
+	pub kind: IrValKind
+	pub size: I64
+	pub align: I64
+	pub isManagedPtr: Bool
+	pub isAggregate: Bool
+	pub isEnum: Bool
+	pub hasBaseEnum: Bool
+	pub isArray: Bool
+	pub elemType: String
+	pub arrayLen: I64
+	pub elemStride: I64
+	pub fields: List[IrFieldLayout]
+	pub variants: List[IrVariantLayout]
+	pub gcPtrOffsets: List[I64]
+	pub strOffsets: List[I64]
+	pub payloadOffset: I64
+	pub descSym: String
+	pub traceSym: String
+}
+
+/// Static global, constant pool, string literal, TLS variable, or type descriptor entry.
+pub struct IrGlobal {
+	pub id: I64
+	pub sym: String
+	pub linType: String
+	pub layoutId: I64
+	pub kind: I64
+	pub strVal: String
+	pub hexVal: String
+	pub intVal: I64
+	pub size: I64
+	pub align: I64
+	pub isThreadLocal: Bool
+	pub isExport: Bool
+	pub isExtern: Bool
+	pub isConst: Bool
+}
+
+/// External symbol declaration annotated with @Extern(..., lib: "...").
+pub struct IrExternSym {
+	pub sym: String
+	pub lib: String
+	pub paramKinds: List[IrValKind]
+	pub retKind: IrValKind
+	pub isVarArg: Bool
+	pub isNoReturn: Bool
+}
+
+/// Runtime trait vtable mapping `(Trait, ConcreteType)` -> concrete method symbols.
+pub struct IrVtable {
+	pub sym: String
+	pub traitName: String
+	pub targetType: String
+	pub typeIdHex: String
+	pub targetDescSym: String
+	pub methodSyms: List[String]
+}
+
+pub struct IrParam {
+	pub name: String
+	pub linType: String
+	pub kind: IrValKind
+	pub size: I64
+	pub isVar: Bool
+	pub slotId: I64
+}
+
+pub struct IrSlot {
+	pub id: I64
+	pub name: String
+	pub linType: String
+	pub layoutId: I64
+	pub size: I64
+	pub align: I64
+	pub isGcRoot: Bool
+	pub isPinned: Bool
+	pub isVarParam: Bool
+}
+
+pub struct IrVReg {
+	pub id: I64
+	pub kind: IrValKind
+	pub linType: String
+	pub size: I64
+}
+
+/// Three-address Typed IR instructions with explicit managed GC reads/writes, Pin, and Safepoint ops.
+pub enum IrInst {
+	ConstInt(I64, I64, IrValKind)
+	ConstFloat(I64, String, IrValKind)
+	ConstBool(I64, Bool)
+	ConstStr(I64, String, I64)
+	ConstSliceBytes(I64, String, I64)
+	ConstNull(I64, IrValKind)
+	SlotAddr(I64, I64)
+	GlobalAddr(I64, String)
+	FuncAddr(I64, String)
+	Load(I64, I64, I64, IrValKind, I64)
+	Store(I64, I64, I64, IrValKind, I64)
+	GcLoad(I64, I64, I64, IrValKind, I64)
+	GcStore(I64, I64, I64, IrValKind, I64)
+	RawLoad(I64, I64, I64, IrValKind, I64)
+	RawStore(I64, I64, I64, IrValKind, I64)
+	CopyMem(I64, I64, I64)
+	ZeroMem(I64, I64)
+	FieldAddr(I64, I64, I64)
+	IndexAddr(I64, I64, I64, I64)
+	BinOp(I64, String, I64, I64, IrValKind)
+	Cmp(I64, String, I64, I64, IrValKind)
+	UnaryOp(I64, String, I64, IrValKind)
+	Cast(I64, I64, IrValKind, IrValKind)
+	Move(I64, I64, IrValKind, I64)
+	CallDirect(I64, String, List[I64], IrValKind, I64)
+	CallExtern(I64, String, String, List[I64], List[IrValKind], IrValKind, I64, Bool)
+	CallIndirect(I64, I64, List[I64], IrValKind, I64, Bool)
+	CallDyn(I64, I64, I64, List[I64], IrValKind, I64)
+	MakeClosure(I64, String, I64)
+	MakeDynBox(I64, I64, String)
+	DynIsType(I64, I64, String)
+	DynDowncast(I64, I64, String, IrValKind, I64)
+	GcAlloc(I64, I64, String)
+	GcRootSlot(I64, String)
+	PinEnter(I64)
+	PinExit(I64)
+	Safepoint(I64)
+	DeferPush(String, I64, I64)
+	DeferMark(I64)
+	DeferRunUntil(I64)
+	RecoverCall(I64, String, I64, IrValKind, I64)
+	Panic(I64)
+	AtomicOp(I64, String, I64, I64, I64, IrValKind)
+	InlineAsm(String, String)
+}
+
+pub enum IrTerm {
+	Unset
+	Br(I64)
+	CondBr(I64, I64, I64)
+	Switch(I64, List[I64], List[I64], I64)
+	Ret(Bool, I64)
+	Unreachable
+}
+
+pub struct IrBlock {
+	pub id: I64
+	pub label: String
+	pub insts: List[IrInst]
+	pub term: IrTerm
+	pub terminated: Bool
+}
+
+pub struct IrFunc {
+	pub name: String
+	pub linName: String
+	pub params: List[IrParam]
+	pub retKind: IrValKind
+	pub retType: String
+	pub retSize: I64
+	pub slots: List[IrSlot]
+	pub vregs: List[IrVReg]
+	pub blocks: List[*IrBlock]
+	pub isNoGC: Bool
+	pub isNoReturn: Bool
+	pub isExport: Bool
+	pub isEntryMain: Bool
+	pub hasDefer: Bool
+	pub isVarArg: Bool
+	pub isBodyLowered: Bool
+	pub sourceFile: String = ""
+	pub sourceLine: I64 = 0
+}
+
+pub struct IrProgram {
+	pub layouts: List[*IrTypeLayout]
+	pub layoutByType: Map[String, I64]
+	pub globals: List[IrGlobal]
+	pub globalBySym: Map[String, I64]
+	pub externs: List[IrExternSym]
+	pub externBySym: Map[String, I64]
+	pub vtables: List[IrVtable]
+	pub vtableByKey: Map[String, I64]
+	pub funcs: List[*IrFunc]
+	pub funcByName: Map[String, I64]
+	pub strPool: Map[String, String]
+	pub byteStrPool: Map[String, String]
+	pub testEntries: List[String]
+	pub benchEntries: List[String]
+	pub hasMain: Bool
+	pub panicHandlerSym: String
+	pub testMode: Bool
+	pub benchMode: Bool
+	pub errors: List[String]
+}
+
+struct IrLoopCtx {
+	pub label: String
+	pub condBlock: I64
+	pub stepBlock: I64
+	pub exitBlock: I64
+	pub deferMarkReg: I64
+}
+
+struct IrLowerer {
+	pub prog: *IrProgram
+	pub env: *TypeEnv
+	pub noRuntime: Bool
+	pub testMode: Bool
+	pub benchMode: Bool
+	pub testFilter: String
+	pub useDce: Bool
+	pub curFunc: *IrFunc
+	pub curBlockId: I64
+	pub curSubst: Map[String, String]
+	pub curRetType: String
+	pub curNoGC: Bool
+	pub locals: Map[String, String]
+	pub localSlots: Map[String, I64]
+	pub varParams: Set[String]
+	pub loopStack: List[IrLoopCtx]
+	pub deferDepth: I64
+	pub funcDeferMarkReg: I64
+	pub hasFuncDefer: Bool
+	pub seqCounter: I64
+	pub synthSeq: I64
+	pub strSeq: I64
+	pub visitingLayouts: Set[String]
+	pub loweredFuncs: Set[String]
+	pub queuedFuncs: Set[String]
+	pub workQueue: List[*FuncMeta]
+	pub funcByMangled: Map[String, *FuncMeta]
+}
+
+fun IrAlignUp(v: I64, a: I64) -> I64 {
+	if a <= 1 { return v }
+	((v + a - 1) / a) * a
+}
+
+fun IrHasAttr(attrs: List[AttrNode], name: String) -> Bool {
+	for a in attrs {
+		if a.modAlias == "" && a.name == name { return true }
+	}
+	false
+}
+
+fun IrTypeIdHex(rawT: String) -> String {
+	var h: U64 = 14695981039346656037
+	var i = 0
+	for i < rawT.Len() {
+		h = h ^ (rawT.ByteAt(i) as U64)
+		h = h * 1099511628211
+		i += 1
+	}
+	let hex = "0123456789abcdef"
+	let sb = StringBuilder.New()
+	sb.Append("0x")
+	var sh = 60
+	for sh >= 0 {
+		let nib = ((h >> (sh as U64)) & 15) as I64
+		sb.Append(hex.Slice(nib, nib + 1))
+		sh -= 4
+	}
+	sb.Build()
+}
+
+fun IrIsBuiltinNoAllocMethod(rt: String) -> Bool {
+	if rt == "RawPtr" || IsRawPtrType(rt) || IsCFuncType(rt) { return true }
+	if rt == "AtomicI64" || rt == "AtomicBool" || IsAtomicPtrType(rt) { return true }
+	false
+}
+
+fun IrParseIntDigits(v: String) -> I64 {
+	if v == "" { return 0 }
+	var neg = false
+	var i = 0
+	if v.ByteAt(0) == b'-' {
+		neg = true
+		i = 1
+	}
+	var res: U64 = 0
+	var base: U64 = 10
+	if i + 2 <= v.Len() && v.ByteAt(i) == b'0' {
+		let b1 = v.ByteAt(i + 1)
+		if b1 == b'x' || b1 == b'X' {
+			base = 16
+			i += 2
+		} else if b1 == b'b' || b1 == b'B' {
+			base = 2
+			i += 2
+		} else if b1 == b'o' || b1 == b'O' {
+			base = 8
+			i += 2
+		}
+	}
+	for i < v.Len() {
+		let ch = v.ByteAt(i)
+		if ch != b'_' {
+			var d: U64 = 0
+			if ch >= b'0' && ch <= b'9' {
+				d = (ch - b'0') as U64
+			} else if ch >= b'a' && ch <= b'f' {
+				d = ((ch - b'a') + 10) as U64
+			} else if ch >= b'A' && ch <= b'F' {
+				d = ((ch - b'A') + 10) as U64
+			}
+			res = res * base + d
+		}
+		i += 1
+	}
+	let signed = res as I64
+	if neg { 0 - signed } else { signed }
+}
+
+fun IrHexByteVal(ch: U8) -> I64 {
+	if ch >= b'0' && ch <= b'9' { return (ch - b'0') as I64 }
+	if ch >= b'a' && ch <= b'f' { return ((ch - b'a') as I64) + 10 }
+	if ch >= b'A' && ch <= b'F' { return ((ch - b'A') as I64) + 10 }
+	0
+}
+
+fun IrDecodeUtf8Char(v: String) -> I64 {
+	if v.Len() == 0 { return 0 }
+	let b0 = v.ByteAt(0) as I64
+	if b0 < 128 { return b0 }
+	if v.Len() >= 2 && (b0 & 224) == 192 {
+		let b1 = v.ByteAt(1) as I64
+		return ((b0 & 31) << 6) | (b1 & 63)
+	}
+	if v.Len() >= 3 && (b0 & 240) == 224 {
+		let b1 = v.ByteAt(1) as I64
+		let b2 = v.ByteAt(2) as I64
+		return ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
+	}
+	if v.Len() >= 4 && (b0 & 248) == 240 {
+		let b1 = v.ByteAt(1) as I64
+		let b2 = v.ByteAt(2) as I64
+		let b3 = v.ByteAt(3) as I64
+		return ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63)
+	}
+	b0
+}
+
+fun IrIsStructLikeType(env: *TypeEnv, t: String) -> Bool {
+	let st = StripPtr(t)
+	env.structs.Has(st) || t == "String" || IsSliceType(t) || IsFuncType(t) || IsDynType(t)
+}
+
+fun IrIsManagedType(env: *TypeEnv, t: String) -> Bool {
+	if IsPtrType(t) || IsListType(t) || IsMapType(t) || IsSetType(t) { return true }
+	if IsChannelType(t) || IsSenderType(t) || IsReceiverType(t) { return true }
+	if IsTaskType(t) || IsMutexType(t) || t == "StringBuilder" { return true }
+	false
+}
+
