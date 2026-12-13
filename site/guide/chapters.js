@@ -532,11 +532,17 @@ window.LIN_GUIDE_CHAPTERS = [
         },
         {
           id: "nogc-core",
-          h: "Zero-GC Functions (@NoGC) & core.*",
+          h: "No-GC (@NoGC), Bare Mode (bare = true) & core.*",
           blocks: [
-            { p: "Annotating a function with <code>@NoGC</code> tells the compiler to <strong>statically forbid</strong> heap allocations, <code>box</code>, GC-managed collections, or calls to non-<code>@NoGC</code> functions inside it. Ideal for game-engine inner loops, audio DSP, and real-time kernels:" },
-            { code: "lin", title: "nogc_math.lin", src: "import core.math\n\n@NoGC\npub fun SmoothStep(edge0: F64, edge1: F64, x: F64) -> F64 {\n\tlet t = math.Clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)\n\tt * t * (3.0 - 2.0 * t)\n}" },
-            { callout: "note", html: "<strong>core vs. std:</strong> Packages under <code>core.*</code> (such as <code>core.math</code>) are 100% <code>@NoGC</code> and have zero runtime dependency; packages under <code>std.*</code> provide rich OS, filesystem, JSON, networking, and concurrency facilities." }
+            { p: "Lin separates <strong>allocation-free code</strong> from <strong>no-runtime bare-metal builds</strong> cleanly:" },
+            { ul: [
+              "<code>@NoGC</code> / <code>@file:NoGC</code>: Statically forbids GC heap allocations (<code>box</code>, closures, GC collections, string concat/interpolation, <code>spawn</code>) inside a function or file. Great for game-engine hot loops and audio DSP inside normal apps.",
+              "<code>bare = true</code> (in <code>lin.toml</code>) or <code>--bare</code> (CLI): Skips linking the GC, scheduler, and runtime entirely, forbids runtime-dependent <code>Print</code>/<code>Println</code> (<code>SEM065</code>), and compiles <code>Main()</code> as a direct synchronous entry point.",
+              "<code>@file:Unsafe</code> / <code>unsafe = true</code>: Marks a low-level file or HAL package as implicitly <code>unsafe</code> inside its bodies without weakening the external safety contract of its <code>pub</code> API.",
+              "<code>@PanicHandler</code>: Registers a single global no-GC panic hook (invoked on bare-metal panics before hardware trap, and on uncaught panics in hosted apps)."
+            ]},
+            { code: "lin", title: "nogc_math.lin", src: "import core.math\nimport core.fmt\n\n@NoGC\npub fun SmoothStep(edge0: F64, edge1: F64, x: F64) -> F64 {\n\tlet t = math.Clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)\n\tt * t * (3.0 - 2.0 * t)\n}\n\n@NoGC\npub fun FormatTag(id: I64) -> fmt.FixedBuf {\n\tvar buf = fmt.FixedBuf.New()\n\tfmt.WriteStr(var buf, \"id=\")\n\tfmt.WriteI64(var buf, id)\n\tbuf\n}" },
+            { callout: "note", html: "<strong>core vs. std:</strong> <code>core.*</code> (<code>core.math</code>, <code>core.mem</code>, <code>core.bits</code>, <code>core.fmt</code>) is 100% <code>bare = true</code> with zero OS or runtime dependency; <code>std.*</code> provides OS, filesystem, JSON, networking, and concurrency facilities." }
           ]
         }
       ]
@@ -573,11 +579,17 @@ window.LIN_GUIDE_CHAPTERS = [
         },
         {
           id: "nogc-core",
-          h: "零 GC 约束（@NoGC）与 core 核心库",
+          h: "无 GC（@NoGC）、bare 裸跑模式与 core 核心库",
           blocks: [
-            { p: "给函数标上 <code>@NoGC</code> 后，编译器会在编译期<strong>静态禁止</strong>该函数内部出现任何堆分配、<code>box</code>、GC 容器操作或调用非 <code>@NoGC</code> 函数。非常适合游戏主循环、音频 DSP 与嵌入式内核：" },
-            { code: "lin", title: "nogc_math.lin", src: "import core.math\n\n@NoGC\npub fun SmoothStep(edge0: F64, edge1: F64, x: F64) -> F64 {\n\tlet t = math.Clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)\n\tt * t * (3.0 - 2.0 * t)\n}" },
-            { callout: "note", html: "<strong>core 与 std 的分层：</strong><code>core.*</code>（如 <code>core.math</code>）100% 满足 <code>@NoGC</code> 且零运行时依赖；<code>std.*</code> 提供文件、网络、JSON、并发与测试等完整应用级标准库能力。" }
+            { p: "Lin 将<strong>「禁止 GC 分配」</strong>与<strong>「无运行时裸跑」</strong>清晰分层：" },
+            { ul: [
+              "<code>@NoGC</code> / <code>@file:NoGC</code>：在编译期静态禁止堆分配（<code>box</code>、闭包、GC 集合、字符串拼接/内插、<code>spawn</code>），适合普通应用里的游戏热点循环与音频 DSP。",
+              "<code>bare = true</code>（<code>lin.toml</code>）或 <code>--bare</code>（CLI）：彻底剥离 GC、调度器与运行时，语义期禁用 <code>Print</code>/<code>Println</code>（<code>SEM065</code>），<code>Main()</code> 退化为纯同步入口；支持 <code>lin init --bare</code> 一键建工程。",
+              "<code>@file:Unsafe</code> / <code>unsafe = true</code>：让底层驱动或 HAL 包内部免写重复 <code>unsafe { ... }</code>，同时保持对外 <code>pub</code> API 安全契约不变。",
+              "<code>@PanicHandler</code>：注册全局唯一的无 GC 崩溃接管函数（裸跑模式在硬件 trap 前触发；有运行时模式在未捕获 <code>panic</code> 退出前触发）。"
+            ]},
+            { code: "lin", title: "nogc_math.lin", src: "import core.math\nimport core.fmt\n\n@NoGC\npub fun SmoothStep(edge0: F64, edge1: F64, x: F64) -> F64 {\n\tlet t = math.Clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)\n\tt * t * (3.0 - 2.0 * t)\n}\n\n@NoGC\npub fun FormatTag(id: I64) -> fmt.FixedBuf {\n\tvar buf = fmt.FixedBuf.New()\n\tfmt.WriteStr(var buf, \"id=\")\n\tfmt.WriteI64(var buf, id)\n\tbuf\n}" },
+            { callout: "note", html: "<strong>core 与 std 的分层：</strong><code>core.*</code>（<code>core.math</code>、<code>core.mem</code>、<code>core.bits</code>、<code>core.fmt</code>）100% 为 <code>bare = true</code>、零 OS/运行时依赖；<code>std.*</code> 提供文件、网络、JSON、并发与测试等完整应用级标准库能力。" }
           ]
         }
       ]
@@ -632,7 +644,8 @@ window.LIN_GUIDE_CHAPTERS = [
               ["<code>x86_64-linux</code>", "ELF64 (static/dynamic / <code>.so</code>)", "Linux x86_64"],
               ["<code>aarch64-linux</code>", "ELF64 ARM64", "Linux ARM64 (servers, Raspberry Pi)"],
               ["<code>aarch64-macos</code>", "Mach-O 64 ARM64 (<code>.dylib</code>)", "Apple Silicon macOS"],
-              ["<code>wasm32-wasi</code>", "WebAssembly (<code>.wasm</code>)", "Browsers & WASI runtimes"]
+              ["<code>wasm32-wasi</code> / <code>wasm32-none</code>", "WebAssembly (<code>.wasm</code>)", "Browsers & WASI runtimes"],
+              ["<code>riscv32-none</code>", "ELF32 (<code>.elf</code>) / raw <code>.bin</code>", "Bare-metal RISC-V 32 (RV32IM) MCUs"]
             ]},
             { code: "bash", title: "Cross-compiling one or multiple targets", src: "# Build a Linux binary from Windows or macOS:\nlin build . --target x86_64-linux\n# => .lin/bin/x86_64-linux/myapp\n\n# Build multiple targets in a single command (comma-separated):\nlin build . --target x86_64-windows,x86_64-linux,aarch64-macos\n# => .lin/bin/<target>/myapp" },
             { p: "You can also declare default release targets right inside <code>lin.toml</code> under <code>[package]</code> so plain <code>lin build</code> produces all of them:" },
@@ -721,7 +734,8 @@ window.LIN_GUIDE_CHAPTERS = [
               ["<code>x86_64-linux</code>", "ELF64（可执行文件 / <code>.so</code>）", "Linux x86_64"],
               ["<code>aarch64-linux</code>", "ELF64 ARM64", "Linux ARM64（云服务器、树莓派）"],
               ["<code>aarch64-macos</code>", "Mach-O 64 ARM64（<code>.dylib</code>）", "Apple Silicon macOS"],
-              ["<code>wasm32-wasi</code>", "WebAssembly（<code>.wasm</code>）", "浏览器与 WASI 运行时"]
+              ["<code>wasm32-wasi</code> / <code>wasm32-none</code>", "WebAssembly（<code>.wasm</code>）", "浏览器与 WASI 运行时"],
+              ["<code>riscv32-none</code>", "ELF32（<code>.elf</code>）/ 裸机 <code>.bin</code>", "RISC-V 32（RV32IM）裸机与单片机"]
             ]},
             { code: "bash", title: "单目标与多目标一键编译", src: "# 在 Windows 或 macOS 上直接编译 Linux 二进制：\nlin build . --target x86_64-linux\n# 输出：.lin/bin/x86_64-linux/myapp\n\n# 逗号分隔，一条命令同时编译多个平台：\nlin build . --target x86_64-windows,x86_64-linux,aarch64-macos\n# 输出到各自子目录：.lin/bin/<target>/myapp" },
             { p: "也可以在 <code>lin.toml</code> 的 <code>[package]</code> 中写明 <code>targets</code>，之后直接运行 <code>lin build</code> 就会自动产出全平台构建：" },
