@@ -8,25 +8,31 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
   .lin 源码（目录即模块）
      │
      ▼
-  1. Lexer & Parser  (compiler/token.lin, compiler/lexer.lin, compiler/ast.lin, compiler/parser.lin)
-     │  纯词法与递归下降/Pratt 解析，生成扁平 AST
+  1. Syntax          (compiler/syntax/)
+     │  词法、递归下降/Pratt 解析与扁平 AST（token / lexer / ast / parser）
      ▼
-  2. Source Gen      (compiler/gen.lin)
+  2. Source Gen      (compiler/tools/gen.lin)
      │  只读消费声明 AST（如 @Serialize），产出标准 .lin 源码并入管线
      ▼
-  3. Sem & Check     (compiler/sem.lin)
+  3. Sem & Check     (compiler/sem/)
      │  符号收集、类型推导、泛型单态化、Trait/dyn Trait 解析与语义诊断（CheckAll）
      ▼
-  4. Backend         Native IR & Codegen + Dedicated Linkers (compiler/ir.lin, compiler/native_x64.lin, compiler/native_arm64.lin, compiler/linker_pe64.lin, compiler/linker_elf64.lin, compiler/linker_macho64.lin, compiler/native_wasm32.lin) -> 内存直出 PE64 .exe/.dll / ELF64/.so / Mach-O 64/.dylib / WASM32 .wasm + 纯 Lin runtime/
+  4. Typed IR        (compiler/ir/)
+     │  布局计算、声明/语句/控制流降级与基础优化（IrProgram）
+     ▼
+  5. Backend         (compiler/backend/ + compiler/dwarf/ + compiler/target/)
+     │  x86_64 / ARM64 / WASM32 / RV32IM 原生代码生成与内置 PE64 / ELF64 / Mach-O 64 链接器
+     └─► 内存直出 .exe/.dll / ELF/.so / Mach-O/.dylib / .wasm / RV32 .elf+.bin + 纯 Lin runtime/
 ```
 
 ## 目录与模块职责
 
 | 路径 | 职责 |
 | --- | --- |
-| `compiler/` | 纯 Lin 自举编译器源码（`token`、`lexer`、`ast`、`parser`、`sem`、`ir`、`target`、`native_x64`、`native_arm64`、`linker_pe64`、`linker_elf64`、`linker_macho64`、`native_wasm32`、`wasm_playground`、`gen`、`fmt`、`lsp`、`manifest`、`main`） |
+| `compiler/` | 单包（`compiler/lin.toml`）分层自举编译器：`main.lin`（CLI 入口）、`wasm_playground.lin`（WASM32 浏览器入口）及 8 个单向依赖子模块：`target/`、`manifest/`、`dwarf/`、`syntax/`、`sem/`、`ir/`、`backend/`、`tools/`（`fmt`、`doc`、`gen`、`lsp`） |
+| `core/` | 纯 Lin 0-GC 基础库（`core/lin.toml`：`core.math`、`core.mem`、`core.bits`、`core.fmt`） |
 | `runtime/` | 纯 Lin 核心运行时（`runtime/*.lin` + `runtime/native/*.lin` + `runtime/wasm/*.lin`） |
-| `std/` | 纯 Lin 标准库模块（目录即模块：`std/path/`、`std/fs/`、`std/json/`、`std/testing/`） |
+| `std/` | 纯 Lin 标准库模块（`std/lin.toml`：`std.path`、`std.fs`、`std.http`、`std.json`、`std.net`、`std.testing` 等） |
 | `tests/` | 端到端核心语言回归测试套件（由 `lin test tests` 驱动） |
 
 ## 自研极简 Mark-Sweep GC 设计概要
