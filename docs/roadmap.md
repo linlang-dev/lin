@@ -98,8 +98,8 @@
 
 目标：在不破坏默认构建极简二进制与零额外代价的前提下，拓展底层嵌入式、移动端原生库、包生态与客户端动态热更新场景。
 
-- [x] 无 GC / 无运行时模式（阶段 1：三端 + WASM32 闭环：`lin.toml` `nogc = true` / `unsafe = true` / `shared = true`、`@file:Unsafe`、`@PanicHandler`、无运行时极简入口与 `Main` 同步退化、`--nogc`、`core.mem`/`core.bits` 与 `lin init --nogc`）
-- [x] 单片机裸机目标（阶段 2：RISC-V 32 `riscv32-none` / `riscv32-freestanding` RV32IM 零外部工具链裸机后端，支持 `lin.toml` `[memory]` Flash/RAM 布局、ELF32 与 raw `.bin` 固件直出、`@When(BuildTarget.ARCH == .RiscV32)`、`@PanicHandler` 与纯 Lin RV32IM 仿真器端到端执行验收；ARM Cortex-M 后续按需跟进）
+- [x] `bare` 无运行时裸跑模式（阶段 1：三端 + WASM32 闭环：`lin.toml` `bare = true` / `unsafe = true` / `shared = true`、`@file:Unsafe`、`@file:Bare`、`@PanicHandler` 全模式钩子、语义期禁用 `Print`/`Println`（`SEM065`）、无运行时极简入口与 `Main` 同步退化、`--bare`、`core.mem`/`core.bits` 与 `lin init --bare`）
+- [x] 单片机裸机目标（阶段 2：RISC-V 32 `riscv32-none` RV32IM 零外部工具链裸机后端，支持 `lin.toml` `[memory]` Flash/RAM 布局、ELF32 与 raw `.bin` 固件直出、`@When(BuildTarget.ARCH == .RiscV32)`、`@PanicHandler` 与纯 Lin RV32IM 仿真器端到端执行验收；ARM Cortex-M 后续按需跟进）
 - [ ] 移动端原生目标延伸（复用现有 ARM64 ELF64 + `--shared` 适配 `aarch64-android` Bionic 与 `aarch64-ohos` OpenHarmony musl `.so` 动态库输出）
 - [ ] 极简静态包索引与工程模板（Cargo Sparse Index 风格纯静态 HTTP 包索引协议、`lin init --bin|--lib|--nogc` 模板）
 - [ ] 可选 `--hot-update` 混合热更新模式（待讨论，IR 稳定后立项：默认构建零开销；开启后业务模块默认 AOT 满速运行，下发新版字节码时按模块切入解释器执行）
