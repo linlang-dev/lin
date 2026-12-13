@@ -8,7 +8,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/mogud/lin/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/mogud/lin/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
 
-[**官网与在线试跑**](https://mogud.github.io/lin/) · [**API 文档**](https://mogud.github.io/lin/docs/) · [**发布下载**](https://github.com/mogud/lin/releases)
+[**官网与在线试跑**](https://mogud.github.io/lin/) · [**用户手册**](https://mogud.github.io/lin/guide/) · [**API 文档**](https://mogud.github.io/lin/docs/) · [**发布下载**](https://github.com/mogud/lin/releases)
 
 [English](README.md) | 简体中文
 

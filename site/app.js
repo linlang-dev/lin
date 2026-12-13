@@ -196,6 +196,7 @@ const I18N_EN = {
   "nav.tour": "Syntax Tour",
   "nav.features": "Code Showcase",
   "nav.arch": "Toolchain",
+  "nav.guide": "Guide",
   "nav.docs": "API Docs",
   "nav.download": "Download",
   "hero.badge": "Self-Hosted · Native x86_64 / ARM64 / WASM32",
