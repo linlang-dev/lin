@@ -192,8 +192,12 @@
       for (const blk of sec.blocks) {
         if (blk.p) {
           html += "<p>" + blk.p + "</p>";
+        } else if (blk.h3) {
+          html += "<h3>" + renderInlineTicks(esc(blk.h3)) + "</h3>";
         } else if (blk.ul) {
           html += "<ul>" + blk.ul.map((li) => "<li>" + li + "</li>").join("") + "</ul>";
+        } else if (blk.ol) {
+          html += "<ol>" + blk.ol.map((li) => "<li>" + li + "</li>").join("") + "</ol>";
         } else if (blk.callout) {
           html += '<div class="callout ' + esc(blk.callout) + '">' + blk.html + "</div>";
         } else if (blk.table) {
@@ -313,7 +317,16 @@
         hits.push({ href: "#" + ch.id, title: ch.num + ". " + d.title, sub: d.lead });
       }
       for (const s of d.sections) {
-        const text = (s.h + " " + s.blocks.map((b) => b.p || b.src || b.html || "").join(" ")).toLowerCase();
+        const text = (s.h + " " + s.blocks.map((b) => {
+          if (b.p) return b.p;
+          if (b.h3) return b.h3;
+          if (b.src) return b.src;
+          if (b.html) return b.html;
+          if (b.ul) return b.ul.join(" ");
+          if (b.ol) return b.ol.join(" ");
+          if (b.table) return b.table.map((r) => r.join(" ")).join(" ");
+          return "";
+        }).join(" ")).toLowerCase();
         if (q && text.includes(q)) {
           hits.push({ href: "#" + ch.id + "/" + s.id, title: d.title + " · " + s.h.replace(/`/g, ""), sub: ch.num + " / " + s.id });
         }
