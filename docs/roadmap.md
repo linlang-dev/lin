@@ -102,4 +102,4 @@
 - [x] 单片机裸机目标（阶段 2：RISC-V 32 `riscv32-none` RV32IM 与 ARM Cortex-M `thumbv7em-none` Thumb-2 零外部工具链裸机后端，支持 `lin.toml` `[memory]` Flash/RAM 布局、ELF32 与 raw `.bin` 固件直出、`@PanicHandler` 与纯 Lin 仿真器端到端验收）
 - [x] 移动端、FreeBSD、RV64、静态库与 Linux 默认零 libc 静态模式（`aarch64-android`/`x86_64-android`、`aarch64-ohos`、`aarch64-ios`/`aarch64-iossim`、`x86_64-freebsd`/`aarch64-freebsd`、`riscv64-linux`、全平台 `--static`/`static = true` `.a`/`.lib` 静态库直出，`x86_64-linux` 与 `aarch64-linux` 默认零 libc 纯 syscall 静态 ELF64 与 `no_libc = true` / `--no-libc` 门禁）
 - [x] 极简静态包索引与工程模板（`owner/name` 命名空间纯静态 HTTP/本地包索引协议 + JSONL、`lin.toml` 短版本与包级别名声明及 `lin init --bin|--lib|--bare|--shared|--static` 模板）
-- [ ] 可选 `--hot-update` 混合热更新模式（待讨论，IR 稳定后立项：默认构建零开销；开启后业务模块默认 AOT 满速运行，下发新版字节码时按模块切入解释器执行）
+- [x] 可选 `--hot-update` 混合热更新模式（包级 `lin.toml` `hot_update = true` 开关、默认构建零开销；`lin build --hot-update --emit-meta` 基线快照与 x64/ARM64 序言桩、无 JIT `.lbc` 字节码解释器与 `lin patch` 差量补丁/ABI 静态校验、`std.hot` / C FFI 宿主入口、`OnReload` UI 刷新钩子与 `lin run --hot-update --watch`）

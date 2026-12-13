@@ -29,10 +29,10 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 
 | 路径 | 职责 |
 | --- | --- |
-| `compiler/` | 单包（`compiler/lin.toml`）分层自举编译器：`main.lin`（CLI 入口）、`wasm_playground.lin`（WASM32 浏览器入口）及 8 个单向依赖子模块：`target/`、`manifest/`、`dwarf/`、`syntax/`、`sem/`、`ir/`、`backend/`、`tools/`（`fmt`、`doc`、`gen`、`lsp`） |
+| `compiler/` | 单包（`compiler/lin.toml`）分层自举编译器：`main.lin`（CLI 入口）、`wasm_playground.lin`（WASM32 浏览器入口）及 9 个单向依赖子模块：`target/`、`manifest/`、`dwarf/`、`syntax/`、`sem/`、`ir/`、`hot/`（`.lbc` 字节码、基线快照与 ABI 校验）、`backend/`、`tools/`（`fmt`、`doc`、`gen`、`lsp`） |
 | `core/` | 纯 Lin 无 GC / 零 OS 基础库（`core/lin.toml`，`bare = true`：`core.math`、`core.mem`、`core.bits`、`core.fmt`） |
 | `runtime/` | 纯 Lin 核心运行时（`runtime/*.lin` + `runtime/native/*.lin` + `runtime/wasm/*.lin`） |
-| `std/` | 纯 Lin 标准库模块（`std/lin.toml`：`std.path`、`std.fs`、`std.http`、`std.json`、`std.net`、`std.testing` 等） |
+| `std/` | 纯 Lin 标准库模块（`std/lin.toml`：`std.path`、`std.fs`、`std.http`、`std.json`、`std.net`、`std.hot`、`std.testing` 等） |
 | `tests/` | 端到端核心语言回归测试套件（由 `lin test tests` 驱动） |
 
 ## 并发三色 GC、M:N 调度器与 `bare` 无运行时架构

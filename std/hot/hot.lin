@@ -1,0 +1,1112 @@
+import std.hash
+import std.fs
+import std.os
+import std.time
+import std.runtime
+import std.ffi
+
+/// Summary returned after successfully applying a `.lbc` hot-update patch.
+pub struct HotReport {
+	pub patchId: U64
+	pub patchedFuncs: I64
+	pub addedFuncs: I64
+	pub addedGlobals: I64
+	pub registeredTypes: I64
+}
+
+// --- .lbc Runtime Opcode Constants (matches compiler/hot/lbc.lin) ---
+
+const RT_LBC_MAGIC_0: I64 = 76  // 'L'
+const RT_LBC_MAGIC_1: I64 = 66  // 'B'
+const RT_LBC_MAGIC_2: I64 = 67  // 'C'
+const RT_LBC_MAGIC_3: I64 = 0
+const RT_LBC_VER: I64 = 1
+
+const OP_CONST_INT: I64 = 2
+const OP_CONST_FLOAT: I64 = 3
+const OP_CONST_BOOL: I64 = 4
+const OP_CONST_STR: I64 = 5
+const OP_CONST_BYTES: I64 = 6
+const OP_CONST_NULL: I64 = 7
+const OP_SLOT_ADDR: I64 = 8
+const OP_GLOBAL_ADDR: I64 = 9
+const OP_FUNC_ADDR: I64 = 10
+const OP_LOAD: I64 = 11
+const OP_STORE: I64 = 12
+const OP_COPY_MEM: I64 = 13
+const OP_ZERO_MEM: I64 = 14
+const OP_FIELD_ADDR: I64 = 15
+const OP_INDEX_ADDR: I64 = 16
+const OP_BIN_OP: I64 = 17
+const OP_CMP: I64 = 18
+const OP_UNARY_OP: I64 = 19
+const OP_CAST: I64 = 20
+const OP_MOVE: I64 = 21
+const OP_CALL_LOCAL: I64 = 22
+const OP_CALL_AOT: I64 = 23
+const OP_CALL_INDIRECT: I64 = 24
+const OP_CALL_DYN: I64 = 25
+const OP_MAKE_CLOSURE: I64 = 26
+const OP_MAKE_DYN_BOX: I64 = 27
+const OP_DYN_IS_TYPE: I64 = 28
+const OP_DYN_DOWNCAST: I64 = 29
+const OP_GC_ALLOC: I64 = 30
+const OP_SAFEPOINT: I64 = 31
+const OP_DEFER_MARK: I64 = 32
+const OP_DEFER_PUSH: I64 = 33
+const OP_DEFER_RUN_UNTIL: I64 = 34
+const OP_RECOVER_CALL: I64 = 35
+const OP_PANIC: I64 = 36
+const OP_BR: I64 = 37
+const OP_COND_BR: I64 = 38
+const OP_SWITCH: I64 = 39
+const OP_RET: I64 = 40
+const OP_UNREACHABLE: I64 = 41
+
+const KIND_BOOL: I64 = 11
+const KIND_U8: I64 = 5
+const KIND_U16: I64 = 6
+const KIND_U32: I64 = 7
+
+// --- Runtime Decoded .lbc Structures ---
+
+struct RtLbcInst {
+	pub op: I64
+	pub dst: I64
+	pub a: I64
+	pub b: I64
+	pub c: I64
+	pub d: I64
+	pub extra: List[I64]
+}
+
+struct RtLbcBlock {
+	pub id: I64
+	pub insts: List[RtLbcInst]
+}
+
+struct RtLbcSlot {
+	pub id: I64
+	pub offset: I64
+	pub size: I64
+	pub isGcPtr: Bool
+}
+
+struct RtLbcFunc {
+	pub name: String
+	pub targetFuncId: I64
+	pub sigId: I64
+	pub paramCount: I64
+	pub paramSlotIds: List[I64]
+	pub paramKinds: List[I64]
+	pub paramSizes: List[I64]
+	pub retKind: I64
+	pub retSize: I64
+	pub numVregs: I64
+	pub slotBytes: I64
+	pub slots: List[RtLbcSlot]
+	pub blocks: List[RtLbcBlock]
+}
+
+struct RtLbcImport {
+	pub name: String
+	pub aotIdx: I64
+	pub sigId: I64
+}
+
+struct RtLbcGlobal {
+	pub name: String
+	pub baselineIdx: I64
+	pub size: I64
+	pub isGcPtr: Bool
+	pub initInt: I64
+}
+
+struct RtLbcPatchType {
+	pub name: String
+	pub ifaceName: String
+	pub size: I64
+	pub methodBcFuncs: List[I64]
+}
+
+struct RtLbcModule {
+	pub patchId: U64
+	pub baselineAbiHash: String
+	pub strings: List[String]
+	pub aotImports: List[RtLbcImport]
+	pub globals: List[RtLbcGlobal]
+	pub patchTypes: List[RtLbcPatchType]
+	pub funcs: List[RtLbcFunc]
+}
+
+struct RtHotClosure {
+	pub funcIdx: I64
+	pub envAddr: I64
+}
+
+struct RtHotDynBox {
+	pub typeKey: String
+	pub valAddr: I64
+}
+
+// --- Process-wide Hot-Update Runtime State ---
+
+@Extern("lin_gc_pin_global_root")
+unsafe fun lin_gc_pin_global_root(ptr: RawPtr[CVoid])
+
+struct HotStateBox {
+	pub activeMod: *RtLbcModule
+	pub funcIdToBcIdx: Map[I64, I64]
+	pub patchMem: List[U8]
+	pub globalMemAddrs: List[I64]
+	pub globalIsHost: List[Bool]
+	pub closures: List[RtHotClosure]
+	pub dynBoxes: List[RtHotDynBox]
+	pub dynVtables: Map[String, List[I64]]
+	pub reloadCbs: List[(*HotReport) -> Unit]
+}
+
+unsafe var gHotStatePinned: Bool = false
+unsafe var gHotStateRaw: RawPtr[HotStateBox] = RawPtr.Null()
+
+fun HotState() -> RawPtr[HotStateBox] {
+	unsafe {
+		if !gHotStatePinned {
+			gHotStatePinned = true
+			let b = box HotStateBox{
+				activeMod: box EmptyModule()
+				funcIdToBcIdx: [:]
+				patchMem: []
+				globalMemAddrs: []
+				globalIsHost: []
+				closures: []
+				dynBoxes: []
+				dynVtables: [:]
+				reloadCbs: []
+			}
+			pin (b) {
+				let raw = b.AsRawPtr()
+				lin_gc_pin_global_root(raw.Cast[CVoid]())
+				gHotStateRaw = raw
+			}
+		}
+		gHotStateRaw
+	}
+}
+
+unsafe var gHotAbiHashPtr: RawPtr[U8] = RawPtr.Null()
+unsafe var gHotAbiHashLen: I64 = 0
+unsafe var gHotPatchTablePtr: RawPtr[U64] = RawPtr.Null()
+unsafe var gHotFuncCount: I64 = 0
+unsafe var gHotAotAddrsPtr: RawPtr[U64] = RawPtr.Null()
+unsafe var gHotAotCount: I64 = 0
+unsafe var gHotGlobalAddrsPtr: RawPtr[U64] = RawPtr.Null()
+unsafe var gHotGlobalCount: I64 = 0
+
+unsafe var gHotActivePatchId: U64 = 0 as U64
+unsafe var gHotHasModule: Bool = false
+unsafe var gHotActiveMod: RtLbcModule = EmptyModule()
+unsafe var gHotFuncIdToBcIdx: Map[I64, I64] = [:]
+unsafe var gHotPatchMem: List[U8] = []
+unsafe var gHotGlobalMemAddrs: List[I64] = []
+unsafe var gHotGlobalIsHost: List[Bool] = []
+unsafe var gHotClosures: List[RtHotClosure] = []
+unsafe var gHotDynBoxes: List[RtHotDynBox] = []
+unsafe var gHotDynVtables: Map[String, List[I64]] = [:]
+
+unsafe var gHotReloadCallbacks: List[(*HotReport) -> Unit] = []
+unsafe var gHotCReloadCb: ffi.CFunc[(U64, I64) -> Unit] = ffi.CFunc.Null()
+unsafe var gHotHasCReloadCb: Bool = false
+unsafe var gHotWatchStarted: Bool = false
+unsafe var gHotWatchLastSha: String = ""
+
+fun EmptyModule() -> RtLbcModule {
+	RtLbcModule{
+		patchId: 0 as U64
+		baselineAbiHash: ""
+		strings: []
+		aotImports: []
+		globals: []
+		patchTypes: []
+		funcs: []
+	}
+}
+
+// --- Native Baseline Registration (called automatically by `--hot-update` startup) ---
+
+@Export("lin_hot_register_baseline_desc")
+pub fun LinHotRegisterBaselineDesc(desc: RawPtr[U64]) {
+	if desc.IsNull() { return }
+	unsafe {
+		let abiPtr = RawPtr[U8].FromAddr(*(desc + 0))
+		let abiLen = (*(desc + 1)) as I64
+		let patchTbl = RawPtr[U64].FromAddr(*(desc + 2))
+		let hotCnt = (*(desc + 3)) as I64
+		let aotTbl = RawPtr[U64].FromAddr(*(desc + 4))
+		let aotCnt = (*(desc + 5)) as I64
+		let globTbl = RawPtr[U64].FromAddr(*(desc + 6))
+		let globCnt = (*(desc + 7)) as I64
+		LinHotRegisterBaseline(abiPtr, abiLen, patchTbl, hotCnt, aotTbl, aotCnt, globTbl, globCnt)
+	}
+}
+
+@Export("lin_hot_register_baseline")
+pub fun LinHotRegisterBaseline(abiHashPtr: RawPtr[U8], abiHashLen: I64, patchTable: RawPtr[U64], hotCount: I64, aotAddrs: RawPtr[U64], aotCount: I64, globAddrs: RawPtr[U64], globCount: I64) {
+	unsafe {
+		gHotAbiHashPtr = abiHashPtr
+		gHotAbiHashLen = abiHashLen
+		gHotPatchTablePtr = patchTable
+		gHotFuncCount = hotCount
+		gHotAotAddrsPtr = aotAddrs
+		gHotAotCount = aotCount
+		gHotGlobalAddrsPtr = globAddrs
+		gHotGlobalCount = globCount
+		let watchPath = os.Env("LIN_HOT_WATCH_FILE")
+		if watchPath != "" && !gHotWatchStarted {
+			gHotWatchStarted = true
+			StartWatchPoller(watchPath)
+		}
+	}
+}
+
+fun MatchesBaselineAbiHash(candidate: String) -> Bool {
+	unsafe {
+		if gHotAbiHashPtr.IsNull() || gHotAbiHashLen <= 0 || candidate == "" {
+			return true
+		}
+		if candidate.Len() != gHotAbiHashLen {
+			return false
+		}
+		var i = 0
+		for i < gHotAbiHashLen {
+			if candidate.ByteAt(i) != *(gHotAbiHashPtr + i) {
+				return false
+			}
+			i += 1
+		}
+		true
+	}
+}
+
+/// Polls `path` once and applies it if its `.lbc` payload changed since the last load.
+pub fun PollWatchFile(path: String) -> Bool {
+	if path == "" || !fs.Exists(path) { return false }
+	let raw = fs.ReadText(path)
+	if raw.Len() < 16 { return false }
+	let digest = hash.Sha256Hex(raw)
+	unsafe {
+		if digest == gHotWatchLastSha { return false }
+		gHotWatchLastSha = digest
+	}
+	let bs: List[U8] = []
+	var i = 0
+	for i < raw.Len() {
+		bs.Push(raw.ByteAt(i))
+		i += 1
+	}
+	match LoadPatch(bs) {
+		.Ok(_) => true
+		.Err(_) => false
+	}
+}
+
+/// Starts a background watcher coroutine that polls `path` for updated `.lbc` patches and triggers `OnReload`.
+pub fun StartWatchPoller(path: String) {
+	_ = spawn {
+		for true {
+			_ = PollWatchFile(path)
+			time.SleepMillis(200)
+		}
+	}
+}
+
+// --- Binary Reader ---
+
+struct RtReader {
+	pub data: List[U8]
+	pub pos: I64
+}
+
+def RtReader {
+	fun Rem(self) -> I64 { self.data.Len() - self.pos }
+
+	fun U8(var self) -> I64 ! String {
+		if self.pos >= self.data.Len() { return .Err("hot: unexpected EOF") }
+		let v = self.data[self.pos] as I64
+		self.pos += 1
+		.Ok(v)
+	}
+
+	fun U16(var self) -> I64 ! String {
+		if self.Rem() < 2 { return .Err("hot: unexpected EOF") }
+		let v = (self.data[self.pos] as I64) | ((self.data[self.pos + 1] as I64) << 8)
+		self.pos += 2
+		.Ok(v)
+	}
+
+	fun I32(var self) -> I64 ! String {
+		if self.Rem() < 4 { return .Err("hot: unexpected EOF") }
+		let b0 = self.data[self.pos] as I64
+		let b1 = self.data[self.pos + 1] as I64
+		let b2 = self.data[self.pos + 2] as I64
+		let b3 = self.data[self.pos + 3] as I64
+		var v = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+		self.pos += 4
+		if (v & 0x80000000) != 0 { v = v | (-4294967296) }
+		.Ok(v)
+	}
+
+	fun I64(var self) -> I64 ! String {
+		if self.Rem() < 8 { return .Err("hot: unexpected EOF") }
+		var v: U64 = 0 as U64
+		var i = 0
+		for i < 8 {
+			v = v | ((self.data[self.pos + i] as U64) << ((i * 8) as U64))
+			i += 1
+		}
+		self.pos += 8
+		.Ok(v as I64)
+	}
+
+	fun U64(var self) -> U64 ! String {
+		let v = try self.I64()
+		.Ok(v as U64)
+	}
+
+	fun Str(var self) -> String ! String {
+		let n = try self.I32()
+		if n < 0 || self.Rem() < n { return .Err("hot: invalid string length") }
+		let sb = StringBuilder.New()
+		var i = 0
+		for i < n {
+			sb.AppendByte(self.data[self.pos + i])
+			i += 1
+		}
+		self.pos += n
+		.Ok(sb.Build())
+	}
+}
+
+fun DecodeRtLbc(data: List[U8]) -> RtLbcModule ! String {
+	var r = RtReader{ data: data; pos: 0 }
+	let m0 = try r.U8()
+	let m1 = try r.U8()
+	let m2 = try r.U8()
+	let m3 = try r.U8()
+	if m0 != RT_LBC_MAGIC_0 || m1 != RT_LBC_MAGIC_1 || m2 != RT_LBC_MAGIC_2 || m3 != RT_LBC_MAGIC_3 {
+		return .Err("hot: invalid .lbc magic header")
+	}
+	let ver = try r.U16()
+	if ver != RT_LBC_VER {
+		return .Err("hot: unsupported .lbc version " + I64ToString(ver))
+	}
+	_ = try r.U16() // flags
+	let patchId = try r.U64()
+	let abiHash = try r.Str()
+	let expSha = try r.Str()
+
+	// Verify payload SHA-256
+	let sb = StringBuilder.New()
+	var pi = r.pos
+	for pi < data.Len() {
+		sb.AppendByte(data[pi])
+		pi += 1
+	}
+	if hash.Sha256Hex(sb.Build()) != expSha {
+		return .Err("hot: .lbc payload SHA-256 verification failed")
+	}
+
+	let strings: List[String] = []
+	let nStr = try r.I32()
+	var i = 0
+	for i < nStr {
+		strings.Push(try r.Str())
+		i += 1
+	}
+
+	let imports: List[RtLbcImport] = []
+	let nImp = try r.I32()
+	i = 0
+	for i < nImp {
+		let nm = try r.Str()
+		let idx = try r.I32()
+		let sid = try r.I32()
+		imports.Push(RtLbcImport{ name: nm; aotIdx: idx; sigId: sid })
+		i += 1
+	}
+
+	let globals: List[RtLbcGlobal] = []
+	let nGlob = try r.I32()
+	i = 0
+	for i < nGlob {
+		let nm = try r.Str()
+		let bidx = try r.I32()
+		let sz = try r.I32()
+		let isPtr = try r.U8() != 0
+		let initInt = try r.I64()
+		globals.Push(RtLbcGlobal{ name: nm; baselineIdx: bidx; size: sz; isGcPtr: isPtr; initInt: initInt })
+		i += 1
+	}
+
+	let patchTypes: List[RtLbcPatchType] = []
+	let nPt = try r.I32()
+	i = 0
+	for i < nPt {
+		let nm = try r.Str()
+		let iface = try r.Str()
+		let sz = try r.I32()
+		let nMf = try r.I32()
+		let mfs: List[I64] = []
+		var j = 0
+		for j < nMf {
+			mfs.Push(try r.I32())
+			j += 1
+		}
+		patchTypes.Push(RtLbcPatchType{ name: nm; ifaceName: iface; size: sz; methodBcFuncs: mfs })
+		i += 1
+	}
+
+	let funcs: List[RtLbcFunc] = []
+	let nFn = try r.I32()
+	i = 0
+	for i < nFn {
+		let nm = try r.Str()
+		let tfid = try r.I32()
+		let sigId = try r.I32()
+		let pcnt = try r.I32()
+		let pSlots: List[I64] = []
+		let pKinds: List[I64] = []
+		let pSizes: List[I64] = []
+		var p = 0
+		for p < pcnt {
+			pSlots.Push(try r.I32())
+			pKinds.Push(try r.U8())
+			pSizes.Push(try r.I32())
+			p += 1
+		}
+		let rk = try r.U8()
+		let rsz = try r.I32()
+		let nv = try r.I32()
+		let sbBytes = try r.I32()
+		let nSlots = try r.I32()
+		let slots: List[RtLbcSlot] = []
+		var s = 0
+		for s < nSlots {
+			let sid = try r.I32()
+			let off = try r.I32()
+			let sz = try r.I32()
+			let isPtr = try r.U8() != 0
+			slots.Push(RtLbcSlot{ id: sid; offset: off; size: sz; isGcPtr: isPtr })
+			s += 1
+		}
+		let nBlks = try r.I32()
+		let blocks: List[RtLbcBlock] = []
+		var b = 0
+		for b < nBlks {
+			let bid = try r.I32()
+			let nIns = try r.I32()
+			let insts: List[RtLbcInst] = []
+			var k = 0
+			for k < nIns {
+				let op = try r.U8()
+				let dst = try r.I32()
+				let a = try r.I64()
+				let bv = try r.I64()
+				let c = try r.I64()
+				let d = try r.I64()
+				let nEx = try r.I32()
+				let extra: List[I64] = []
+				var e = 0
+				for e < nEx {
+					extra.Push(try r.I64())
+					e += 1
+				}
+				insts.Push(RtLbcInst{ op: op; dst: dst; a: a; b: bv; c: c; d: d; extra: extra })
+				k += 1
+			}
+			blocks.Push(RtLbcBlock{ id: bid; insts: insts })
+			b += 1
+		}
+		funcs.Push(RtLbcFunc{
+			name: nm
+			targetFuncId: tfid
+			sigId: sigId
+			paramCount: pcnt
+			paramSlotIds: pSlots
+			paramKinds: pKinds
+			paramSizes: pSizes
+			retKind: rk
+			retSize: rsz
+			numVregs: nv
+			slotBytes: sbBytes
+			slots: slots
+			blocks: blocks
+		})
+		i += 1
+	}
+
+	.Ok(RtLbcModule{
+		patchId: patchId
+		baselineAbiHash: abiHash
+		strings: strings
+		aotImports: imports
+		globals: globals
+		patchTypes: patchTypes
+		funcs: funcs
+	})
+}
+
+// --- Static Zero-JIT AOT Invoke Thunk (0..6 args) ---
+
+fun InvokeAotByIdx(aotIdx: I64, args: List[I64]) -> I64 {
+	unsafe {
+		if gHotAotAddrsPtr.IsNull() || aotIdx < 0 || aotIdx >= gHotAotCount {
+			return 0
+		}
+		let addr = *(gHotAotAddrsPtr + aotIdx)
+		if addr == (0 as U64) { return 0 }
+		let n = args.Len()
+		if n == 0 {
+			let f0 = ffi.CFunc[() -> I64].FromAddr(addr as I64)
+			_ = f0
+			return f0()
+		} else if n == 1 {
+			let f1 = ffi.CFunc[(I64) -> I64].FromAddr(addr as I64)
+			_ = f1
+			return f1(args[0])
+		} else if n == 2 {
+			let f2 = ffi.CFunc[(I64, I64) -> I64].FromAddr(addr as I64)
+			_ = f2
+			return f2(args[0], args[1])
+		} else if n == 3 {
+			let f3 = ffi.CFunc[(I64, I64, I64) -> I64].FromAddr(addr as I64)
+			_ = f3
+			return f3(args[0], args[1], args[2])
+		} else if n == 4 {
+			let f4 = ffi.CFunc[(I64, I64, I64, I64) -> I64].FromAddr(addr as I64)
+			_ = f4
+			return f4(args[0], args[1], args[2], args[3])
+		} else if n == 5 {
+			let f5 = ffi.CFunc[(I64, I64, I64, I64, I64) -> I64].FromAddr(addr as I64)
+			_ = f5
+			return f5(args[0], args[1], args[2], args[3], args[4])
+		} else if n == 6 {
+			let f6 = ffi.CFunc[(I64, I64, I64, I64, I64, I64) -> I64].FromAddr(addr as I64)
+			_ = f6
+			return f6(args[0], args[1], args[2], args[3], args[4], args[5])
+		}
+		0
+	}
+}
+
+// --- Address Space Helpers (negative = virtual patchMem, positive >= 0x10000 = real host pointer) ---
+
+unsafe var gHotVmArena: Array[U8, 65536] = Array.Zero()
+unsafe var gHotVmArenaTop: I64 = 16
+
+fun AllocVmMem(size: I64) -> I64 {
+	let sz = if size > 0 { ((size + 7) / 8) * 8 } else { 8 }
+	unsafe {
+		if gHotVmArenaTop + sz > 65536 {
+			return 0
+		}
+		let off = gHotVmArenaTop
+		gHotVmArenaTop += sz
+		var i = 0
+		for i < sz {
+			gHotVmArena[off + i] = 0 as U8
+			i += 1
+		}
+		let base = (&gHotVmArena).Cast[U8]()
+		(base + off).Addr() as I64
+	}
+}
+
+fun ReadAnyMem(addr: I64, size: I64) -> I64 {
+	if addr == 0 { return 0 }
+	let n = if size > 8 { 8 } else if size <= 0 { 1 } else { size }
+	unsafe {
+		let p = RawPtr[U8].FromAddr(addr as U64)
+		var v: U64 = 0 as U64
+		var i = 0
+		for i < n {
+			v = v | ((*(p + i) as U64) << ((i * 8) as U64))
+			i += 1
+		}
+		v as I64
+	}
+}
+
+fun WriteAnyMem(addr: I64, size: I64, val: I64) {
+	if addr == 0 { return }
+	let n = if size > 8 { 8 } else if size <= 0 { 1 } else { size }
+	unsafe {
+		let p = RawPtr[U8].FromAddr(addr as U64)
+		var i = 0
+		for i < n {
+			*(p + i) = ((val >> (i * 8)) & 0xFF) as U8
+			i += 1
+		}
+	}
+}
+
+// --- Pure-Lin Bytecode Interpreter Execution ---
+
+fun ExecBcFunc(funcIdx: I64, args: List[I64]) -> I64 {
+	unsafe {
+	if !gHotHasModule || funcIdx < 0 || funcIdx >= gHotActiveMod.funcs.Len() {
+		return 0
+	}
+	let st = HotState()
+	let fn = st->activeMod.funcs[funcIdx]
+	let frameBase = AllocVmMem(if fn.slotBytes > 0 { fn.slotBytes } else { 8 })
+	let slotAddrs: List[I64] = []
+	var si = 0
+	for si < fn.slots.Len() {
+		slotAddrs.Push(frameBase + fn.slots[si].offset)
+		si += 1
+	}
+	var pi = 0
+	for pi < fn.paramCount && pi < args.Len() {
+		let sid = fn.paramSlotIds[pi]
+		if sid >= 0 && sid < slotAddrs.Len() {
+			let psz = if fn.paramSizes[pi] > 0 { fn.paramSizes[pi] } else { 8 }
+			WriteAnyMem(slotAddrs[sid], psz, args[pi])
+		}
+		pi += 1
+	}
+
+	let vregs: List[I64] = []
+	var vi = 0
+	for vi < fn.numVregs + 4 {
+		vregs.Push(0)
+		vi += 1
+	}
+
+	let blkMap: Map[I64, I64] = [:]
+	var bi = 0
+	for bi < fn.blocks.Len() {
+		blkMap.Set(fn.blocks[bi].id, bi)
+		bi += 1
+	}
+	if fn.blocks.Len() == 0 { return 0 }
+
+	let deferFuncs: List[I64] = []
+	let deferEnvs: List[I64] = []
+	var curBlkIdx = 0
+	var steps = 0
+
+	for true {
+		let blk = fn.blocks[curBlkIdx]
+		var pc = 0
+		var jumped = false
+		for pc < blk.insts.Len() {
+			let ins = blk.insts[pc]
+			steps += 1
+			if steps > 50000000 { return 0 }
+			let op = ins.op
+
+			if op == OP_CONST_INT || op == OP_CONST_BOOL {
+				if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = ins.a }
+			} else if op == OP_CONST_NULL {
+				if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = 0 }
+			} else if op == OP_CONST_STR || op == OP_CONST_BYTES {
+				if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = ins.a }
+			} else if op == OP_SLOT_ADDR {
+				if ins.dst >= 0 && ins.dst < vregs.Len() && ins.a >= 0 && ins.a < slotAddrs.Len() {
+					vregs[ins.dst] = slotAddrs[ins.a]
+				}
+			} else if op == OP_GLOBAL_ADDR {
+				let gAddrs = st->globalMemAddrs
+				if ins.dst >= 0 && ins.dst < vregs.Len() && ins.a >= 0 && ins.a < gAddrs.Len() {
+					vregs[ins.dst] = gAddrs[ins.a]
+				}
+			} else if op == OP_FUNC_ADDR {
+				if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = ins.a }
+			} else if op == OP_FIELD_ADDR {
+				if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = vregs[ins.a] + ins.b }
+			} else if op == OP_INDEX_ADDR {
+				if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = vregs[ins.a] + vregs[ins.b] * ins.c }
+			} else if op == OP_LOAD {
+				let addr = vregs[ins.a] + ins.b
+				let sz = if ins.d > 0 { ins.d } else { 8 }
+				if ins.dst >= 0 && ins.dst < vregs.Len() {
+					vregs[ins.dst] = if sz > 8 { addr } else { ReadAnyMem(addr, sz) }
+				}
+			} else if op == OP_STORE {
+				let addr = vregs[ins.a] + ins.b
+				let val = vregs[ins.c]
+				let sz = if ins.d > 0 { ins.d } else { 8 }
+				if sz > 8 {
+					var ci = 0
+					for ci < sz {
+						WriteAnyMem(addr + ci, 1, ReadAnyMem(val + ci, 1))
+						ci += 1
+					}
+				} else {
+					WriteAnyMem(addr, sz, val)
+				}
+			} else if op == OP_COPY_MEM {
+				let dA = vregs[ins.a]
+				let sA = vregs[ins.b]
+				var ci = 0
+				for ci < ins.c {
+					WriteAnyMem(dA + ci, 1, ReadAnyMem(sA + ci, 1))
+					ci += 1
+				}
+			} else if op == OP_ZERO_MEM {
+				let dA = vregs[ins.a]
+				var ci = 0
+				for ci < ins.b {
+					WriteAnyMem(dA + ci, 1, 0)
+					ci += 1
+				}
+			} else if op == OP_GC_ALLOC {
+				if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = AllocVmMem(ins.a) }
+			} else if op == OP_MOVE {
+				if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = vregs[ins.a] }
+			} else if op == OP_CAST {
+				let v = vregs[ins.a]
+				let tk = ins.c
+				let res = if tk == KIND_BOOL { if v != 0 { 1 } else { 0 } } else if tk == KIND_U8 { v & 0xFF } else if tk == KIND_U16 { v & 0xFFFF } else if tk == KIND_U32 { v & 0xFFFFFFFF } else { v }
+				if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = res }
+			} else if op == OP_UNARY_OP {
+				let v = vregs[ins.b]
+				let res = if ins.a == 1 { 0 - v } else if ins.a == 2 { if v == 0 { 1 } else { 0 } } else { -1 - v }
+				if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = res }
+			} else if op == OP_BIN_OP {
+				let l = vregs[ins.b]
+				let r = vregs[ins.c]
+				var res = 0
+				if ins.a == 1 { res = l + r } else if ins.a == 2 { res = l - r } else if ins.a == 3 { res = l * r } else if ins.a == 4 { res = if r != 0 { l / r } else { 0 } } else if ins.a == 5 { res = if r != 0 { l % r } else { 0 } } else if ins.a == 6 { res = l & r } else if ins.a == 7 { res = l | r } else if ins.a == 8 { res = l ^ r } else if ins.a == 9 { res = l << r } else if ins.a == 10 { res = l >> r } else if ins.a == 11 { res = if l != 0 && r != 0 { 1 } else { 0 } } else { res = if l != 0 || r != 0 { 1 } else { 0 } }
+				if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = res }
+			} else if op == OP_CMP {
+				let l = vregs[ins.b]
+				let r = vregs[ins.c]
+				var bres = false
+				if ins.a == 1 { bres = l == r } else if ins.a == 2 { bres = l != r } else if ins.a == 3 { bres = l < r } else if ins.a == 4 { bres = l <= r } else if ins.a == 5 { bres = l > r } else { bres = l >= r }
+				if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = if bres { 1 } else { 0 } }
+			} else if op == OP_CALL_LOCAL {
+				let cargs: List[I64] = []
+				for ar in ins.extra { cargs.Push(vregs[ar]) }
+				let cres = ExecBcFunc(ins.a, cargs)
+				if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = cres }
+			} else if op == OP_CALL_AOT {
+				let cargs: List[I64] = []
+				for ar in ins.extra { cargs.Push(vregs[ar]) }
+				var cres = 0
+				if ins.a >= 0 && ins.a < st->activeMod.aotImports.Len() {
+					let aotIdx = st->activeMod.aotImports[ins.a].aotIdx
+					cres = InvokeAotByIdx(aotIdx, cargs)
+				}
+				if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = cres }
+			} else if op == OP_MAKE_CLOSURE {
+				let cls = st->closures
+				let cid = cls.Len()
+				cls.Push(RtHotClosure{ funcIdx: ins.a; envAddr: vregs[ins.b] })
+				if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = cid }
+			} else if op == OP_CALL_INDIRECT {
+				let cls = st->closures
+				let cid = vregs[ins.a]
+				if cid >= 0 && cid < cls.Len() {
+					let cl = cls[cid]
+					let cargs: List[I64] = [cl.envAddr]
+					for ar in ins.extra { cargs.Push(vregs[ar]) }
+					let cres = ExecBcFunc(cl.funcIdx, cargs)
+					if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = cres }
+				}
+			} else if op == OP_MAKE_DYN_BOX {
+				let dbs = st->dynBoxes
+				let bid = dbs.Len()
+				let tk = if ins.b >= 0 && ins.b < st->activeMod.strings.Len() { st->activeMod.strings[ins.b] } else { "" }
+				dbs.Push(RtHotDynBox{ typeKey: tk; valAddr: vregs[ins.a] })
+				if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = bid }
+			} else if op == OP_CALL_DYN {
+				let dbs = st->dynBoxes
+				let vts = st->dynVtables
+				let bid = vregs[ins.a]
+				if bid >= 0 && bid < dbs.Len() {
+					let bx = dbs[bid]
+					if vts.Has(bx.typeKey) {
+						let mlist = vts.GetOr(bx.typeKey, [])
+						if ins.b >= 0 && ins.b < mlist.Len() {
+							let cargs: List[I64] = [bx.valAddr]
+							for ar in ins.extra { cargs.Push(vregs[ar]) }
+							let cres = ExecBcFunc(mlist[ins.b], cargs)
+							if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = cres }
+						}
+					}
+				}
+			} else if op == OP_SAFEPOINT {
+				_ = runtime.GcStats()
+			} else if op == OP_DEFER_MARK {
+				if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = deferFuncs.Len() }
+			} else if op == OP_DEFER_PUSH {
+				deferFuncs.Push(ins.a)
+				deferEnvs.Push(vregs[ins.b])
+			} else if op == OP_DEFER_RUN_UNTIL {
+				let mark = vregs[ins.a]
+				for deferFuncs.Len() > mark {
+					let df = deferFuncs.Pop()
+					let de = deferEnvs.Pop()
+					if df >= 0 { _ = ExecBcFunc(df, [de]) }
+				}
+			} else if op == OP_BR {
+				curBlkIdx = blkMap.GetOr(ins.a, 0)
+				jumped = true
+				break
+			} else if op == OP_COND_BR {
+				curBlkIdx = blkMap.GetOr(if vregs[ins.a] != 0 { ins.b } else { ins.c }, 0)
+				jumped = true
+				break
+			} else if op == OP_SWITCH {
+				let sv = vregs[ins.a]
+				var target = ins.b
+				var ei = 0
+				for ei + 1 < ins.extra.Len() {
+					if ins.extra[ei] == sv { target = ins.extra[ei + 1]; break }
+					ei += 2
+				}
+				curBlkIdx = blkMap.GetOr(target, 0)
+				jumped = true
+				break
+			} else if op == OP_RET {
+				for deferFuncs.Len() > 0 {
+					let df = deferFuncs.Pop()
+					let de = deferEnvs.Pop()
+					if df >= 0 { _ = ExecBcFunc(df, [de]) }
+				}
+				if ins.a != 0 && ins.b >= 0 && ins.b < vregs.Len() {
+					return vregs[ins.b]
+				}
+				return 0
+			} else if op == OP_UNREACHABLE {
+				return 0
+			}
+			pc += 1
+		}
+		if !jumped { break }
+	}
+	0
+	}
+}
+
+// --- Universal AOT -> Interpreter Dispatch Entrypoint ---
+
+@Export("lin_hot_dispatch")
+pub fun LinHotDispatch(funcId: I64, argsPtr: RawPtr[I64], argCount: I64) -> I64 {
+	let st = HotState()
+	unsafe {
+		let fm = st->funcIdToBcIdx
+		if !fm.Has(funcId) {
+			return 0
+		}
+		let bcIdx = fm.GetOr(funcId, -1)
+		let args: List[I64] = []
+		var i = 0
+		for i < argCount {
+			args.Push(*(argsPtr + i))
+			i += 1
+		}
+		ExecBcFunc(bcIdx, args)
+	}
+}
+
+// --- Public Lin API (`std.hot`) ---
+
+/// Validates and atomically applies a `.lbc` hot-update patch payload.
+pub fun LoadPatch(bytes: List[U8]) -> HotReport ! String {
+	let st = HotState()
+	let mod = try DecodeRtLbc(bytes)
+	unsafe {
+		if !MatchesBaselineAbiHash(mod.baselineAbiHash) {
+			return .Err("hot: baseline ABI hash mismatch (patch does not match running binary)")
+		}
+		let modBox = box mod
+		pin (modBox) {
+			lin_gc_pin_global_root(modBox.AsRawPtr().Cast[CVoid]())
+		}
+		st->activeMod = modBox
+
+		// Reset patch-local VM arena & bind globals
+		gHotVmArenaTop = 16
+		let gAddrs = st->globalMemAddrs
+		for gAddrs.Len() > 0 { _ = gAddrs.Pop() }
+		let gIsHost = st->globalIsHost
+		for gIsHost.Len() > 0 { _ = gIsHost.Pop() }
+		gHotGlobalMemAddrs = gAddrs
+		gHotGlobalIsHost = gIsHost
+		var addedGlobals = 0
+		for g in mod.globals {
+			if g.baselineIdx >= 0 && g.baselineIdx < gHotGlobalCount {
+				let hostAddr = *(gHotGlobalAddrsPtr + g.baselineIdx) as I64
+				gAddrs.Push(hostAddr)
+				gIsHost.Push(true)
+			} else {
+				let vmAddr = AllocVmMem(g.size)
+				if g.initInt != 0 {
+					WriteAnyMem(vmAddr, if g.size >= 8 { 8 } else { g.size }, g.initInt)
+				}
+				gAddrs.Push(vmAddr)
+				gIsHost.Push(false)
+				addedGlobals += 1
+			}
+		}
+
+		// Register patch-defined interface vtables
+		let vts = st->dynVtables
+		var regTypes = 0
+		for pt in mod.patchTypes {
+			if pt.ifaceName != "" {
+				vts.Set(pt.name + "::" + pt.ifaceName, pt.methodBcFuncs)
+				regTypes += 1
+			}
+		}
+		gHotDynVtables = vts
+
+		// Install bytecode module & atomically flip gHotPatchTable entries
+		gHotActiveMod = mod
+		gHotHasModule = true
+		let fMap = st->funcIdToBcIdx
+		gHotFuncIdToBcIdx = fMap
+		var patchedFuncs = 0
+		var addedFuncs = 0
+
+		// Clear old table entries first
+		if !gHotPatchTablePtr.IsNull() {
+			var ci = 0
+			for ci < gHotFuncCount {
+				*(gHotPatchTablePtr + ci) = 0 as U64
+				ci += 1
+			}
+		}
+
+		var fi = 0
+		for fi < mod.funcs.Len() {
+			let f = mod.funcs[fi]
+			if f.targetFuncId >= 0 {
+				gHotFuncIdToBcIdx.Set(f.targetFuncId, fi)
+				if !gHotPatchTablePtr.IsNull() && f.targetFuncId < gHotFuncCount {
+					*(gHotPatchTablePtr + f.targetFuncId) = 1 as U64
+				}
+				patchedFuncs += 1
+			} else {
+				addedFuncs += 1
+			}
+			fi += 1
+		}
+
+		gHotActivePatchId = mod.patchId
+		let rep = HotReport{
+			patchId: mod.patchId
+			patchedFuncs: patchedFuncs
+			addedFuncs: addedFuncs
+			addedGlobals: addedGlobals
+			registeredTypes: regTypes
+		}
+
+		// Notify UI / engine reload hooks
+		let repPtr = box rep
+		let cbs = st->reloadCbs
+		var rci = 0
+		for rci < cbs.Len() {
+			let cb = cbs[rci]
+			cb(repPtr)
+			rci += 1
+		}
+		if gHotHasCReloadCb {
+			let ccb = gHotCReloadCb
+			_ = ccb
+			ccb(rep.patchId, rep.patchedFuncs)
+		}
+
+		.Ok(rep)
+	}
+}
+
+/// Loads a `.lbc` patch directly from a file path on disk.
+pub fun LoadPatchFile(path: String) -> HotReport ! String {
+	if !fs.Exists(path) {
+		return .Err("hot: patch file not found: " + path)
+	}
+	let raw = fs.ReadText(path)
+	let bs: List[U8] = []
+	var i = 0
+	for i < raw.Len() {
+		bs.Push(raw.ByteAt(i))
+		i += 1
+	}
+	LoadPatch(bs)
+}
+
+/// Atomically reverts all patched functions back to their original AOT implementations.
+pub fun RevertAll() {
+	unsafe {
+		if !gHotPatchTablePtr.IsNull() {
+			var i = 0
+			for i < gHotFuncCount {
+				*(gHotPatchTablePtr + i) = 0 as U64
+				i += 1
+			}
+		}
+		gHotFuncIdToBcIdx = [:]
+		gHotHasModule = false
+		gHotActivePatchId = 0 as U64
+	}
+}
+
+/// Returns the active patch ID, or `0` when running pure AOT baseline.
+pub fun ActivePatchId() -> U64 {
+	unsafe { gHotActivePatchId }
+}
+
+/// Registers a callback invoked immediately after a hot-update patch is applied (e.g. for UI refresh).
+pub fun OnReload(cb: (*HotReport) -> Unit) {
+	let st = HotState()
+	unsafe {
+		st->reloadCbs.Push(cb)
+		gHotReloadCallbacks = st->reloadCbs
+	}
+}
+
+/// Returns `true` if `funcId` is currently routed to the bytecode interpreter.
+pub fun IsPatched(funcId: I64) -> Bool {
+	unsafe { gHotFuncIdToBcIdx.Has(funcId) }
+}
+
+// --- C FFI Exports for Game Engines (Unity / Godot / C++ / Rust) ---
+
+@Export("lin_hot_load_patch")
+pub fun LinHotLoadPatchC(data: RawPtr[U8], len: I64) -> I32 {
+	if data.IsNull() || len <= 0 { return -1 as I32 }
+	let bs: List[U8] = []
+	unsafe {
+		var i = 0
+		for i < len {
+			bs.Push(*(data + i))
+			i += 1
+		}
+	}
+	match LoadPatch(bs) {
+		.Ok(_) => 0 as I32
+		.Err(_) => -2 as I32
+	}
+}
+
+@Export("lin_hot_revert_all")
+pub fun LinHotRevertAllC() {
+	RevertAll()
+}
+
+@Export("lin_hot_active_patch_id")
+pub fun LinHotActivePatchIdC() -> U64 {
+	ActivePatchId()
+}
+
+@Export("lin_hot_set_on_reload")
+pub fun LinHotSetOnReloadC(cb: ffi.CFunc[(U64, I64) -> Unit]) {
+	unsafe {
+		gHotCReloadCb = cb
+		gHotHasCReloadCb = true
+	}
+}
