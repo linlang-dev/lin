@@ -85,11 +85,11 @@
 - [x] 现代 `lin test` 体验（多包并行调度 `-j`、内容寻址测试结果缓存 `(cached)`、点号模块/用例过滤、`--list`/`--fail-fast` 与单包 `-v` 实时流式输出）
 - [x] 现代 `lin bench` 体验（预热 + 多轮统计采样 `Median`/`+/-`/`Mean`、GC 原生 `B/op` 与 `allocs/op`、`b.Run` 子基准、逐条实时流式对齐表 / Markdown / JSON 输出及 `--save`/`--compare` 基线对比）
 - [x] 编译器报错源码片段、高亮诊断与基础 Warning 体系（上下文源码 + `^~~~` 标记、`WARN001` 不可达代码警告及 `--deny-warnings`；后续持续扩充未使用变量/import 警告）
-- [ ] `lin doc` 文档生成工具（基于前端 AST 与语义模型将 `///`/`//!` 注释渲染为离线 HTML / Markdown API 文档）
+- [x] `lin doc` 文档生成工具（基于 `compiler/syntax` 将 `///`/`//!` 注释渲染为离线 HTML 与 Markdown API 文档，支持侧边栏与即时检索）
 - [x] `unsafe` 底层体验优化（`unsafe` 内支持 `as` 裸指针/地址互转、指针 `+=`/`-=`、`VolatileRead`/`VolatileWrite` 及 `@file:NoGC` 整文件生效）
 - [x] 高频基础库首批落地（`core/math` 0-GC 数学库、`std/rand` 确定性 PRNG、`std/encoding` Hex/Base64、`std/hash` CRC32/FNV-1a/SHA-256；后续按需补齐轻量 `std/http`）
 - [ ] 三端 DWARF 调试信息生成与 VS Code 调试集成（阶段 1 已完成：PE64 / ELF64 直出无重定位 DWARF v4 `.debug_line` / `.debug_info` / `.debug_abbrev` / `.debug_str`，实测 `gdb` 源码行断点与堆栈通过；待续：Mach-O `__DWARF` / VS Code 调试模板与阶段 2 局部变量/结构体 DIE）
-- [ ] 运行时性能与并发诊断工具链（已完成 `LIN_GCTRACE=1` GC 停顿/回收日志；待续：类 `pprof` CPU/Heap 火焰图采样、协程转储 `DumpTasks`、Debug 溢出/空指针检查，以及两阶段 `--race` 数据竞争检测）
+- [ ] 运行时性能与并发诊断工具链（已完成 `LIN_GCTRACE=1` GC 停顿日志、`LIN_HEAPPROF=<out.folded>` 堆分配火焰图采样与 `std.runtime.DumpTasks()` 协程转储，并修复 x86_64 `FieldAddr+GcStore` 聚合写屏障绕过；待续：CPU 采样、Debug 溢出/空指针检查与两阶段 `--race` 数据竞争检测）
 - [x] 编译器子包拆分与惯用 Lin 风格重构（已拆出 `compiler/dwarf`、`compiler/target`、`compiler/manifest`、`compiler/syntax` 4 个独立子包与秒级单测并推进现代 Lin 风格重构；后续持续按需拆出 `sem`/`ir`/`native`）
 - [x] 包级增量编译缓存（`lin build` / `lin run` 接入 128-bit 内容寻址产物缓存 `.lin/cache/build/` 与 `--no-cache`，未改动目标命中缓存秒级复用）
 - [ ] 编译器前后端编译提速（完善聚合字段并发 GC 写屏障后启用前端并行解析与类型检查，并推进后端热点路径优化）
