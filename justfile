@@ -9,7 +9,7 @@ bootstrap_sha_macos_arm64 := "dd1982f681b1077f699f883086285ad9a6b4335af03c78831c
 default:
     @just --list
 
-# 提交前终检与 CI 门禁：零外部工具链真自举不动点校验（stage1 == stage2）+ stage2 全量测试
+# 提交前终检与 CI 门禁：零外部工具链自举不动点校验（stage1 == stage2）+ stage2 全量测试
 check: bootstrap
 
 # 获取并校验用于冷启动的官方 stage0 原生编译器（缓存于 .lin/bootstrap/，支持 LIN_STAGE0 离线覆盖）
@@ -129,7 +129,7 @@ docs:
     [ -x ./.lin/bin/lin ] || just build
     ./.lin/bin/lin doc core std --format html --home-url ../index.html -o site/docs
 
-# 纯 Native 真自举不动点校验（零外部 gcc/linker）：stage1 == stage2 且通过 lin test
+# 纯 Native 自举不动点校验（零外部 gcc/linker）：stage1 == stage2 且通过 lin test
 [windows]
 bootstrap: build
     $ErrorActionPreference = 'Stop'; New-Item -ItemType Directory -Force -Path .lin\tmp, .lin\bin | Out-Null; $env:TMP = (Resolve-Path .lin\tmp).Path; $env:TEMP = $env:TMP; & .\.lin\bin\lin.exe build compiler --no-cache -o .lin/bin/lin-native-stage1.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; & .\.lin\bin\lin-native-stage1.exe build compiler --no-cache -o .lin/bin/lin-native-stage2.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; $sha = [System.Security.Cryptography.SHA256]::Create(); $h1 = [System.BitConverter]::ToString($sha.ComputeHash([System.IO.File]::ReadAllBytes((Resolve-Path .lin/bin/lin-native-stage1.exe).Path))).Replace('-', ''); $h2 = [System.BitConverter]::ToString($sha.ComputeHash([System.IO.File]::ReadAllBytes((Resolve-Path .lin/bin/lin-native-stage2.exe).Path))).Replace('-', ''); Write-Output "stage1 SHA256: $h1"; Write-Output "stage2 SHA256: $h2"; if ($h1.Length -ne 64 -or $h1 -ne $h2) { throw "native bootstrap fixed-point mismatch (stage1=$h1 != stage2=$h2)!" }; & .\.lin\bin\lin-native-stage2.exe test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; Write-Output 'Native bootstrap fixed-point OK (lin-native-stage1.exe == lin-native-stage2.exe)'

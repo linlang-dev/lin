@@ -18,7 +18,7 @@ Lin 是一门**编译快、心智简洁、已完成自举的应用级语言**。
 ```bash
 just test [args]  # 日常秒级测试（复用 .lin/bin/lin，并行 + 缓存，支持 `just test std`、`just test std.path.TestPathIsAbs -v`）
 just build test   # 修改 compiler/ 后单次构建 .lin/bin/lin 并跑全量测试
-just check        # 提交前终检与 CI 门禁：stage1 == stage2 真自举不动点校验 + stage2 全量测试
+just check        # 提交前终检与 CI 门禁：stage1 == stage2 自举不动点校验 + stage2 全量测试
 just stage0       # 获取并校验官方 Release stage0 原生编译器（缓存于 .lin/bootstrap/，支持 LIN_STAGE0）
 just build        # 使用 stage0 原生编译器单次构建 .lin/bin/lin（零 gcc / 外部 linker）
 just bootstrap    # 校验 lin-native-stage1 == lin-native-stage2 二进制不动点

@@ -69,10 +69,10 @@
 - [x] 标准库与并发原语升级（`Hash`/`Close` 实装、`Seq[T]`、`MutSeq[T]`、`Once[T]`、`std.alloc`、`spawn -> Task[T]`、`Sender`/`Receiver`/`Channel` 与 `<-` / `TryRecv` / `TrySend`）
 - [x] 多路通道选择 `select`（C17/Native 双端支持与条件变量阻塞唤醒）及 Windows 默认 `--native` 主力链路切换（C17 冻结为冷启动种子及 Unix 过渡回退）
 - [x] Go 式非分代并发三色 GC（精确 RBP Stack Map + Safepoint、Size-Class Span / 3 级 `PageMap`、混合写屏障）与基于 `Coro/Worker/RunQ` 的基础 M:N 协程调度器（Windows x86_64 / Linux x86_64，含按需扩栈与每协程状态隔离）
-- [x] Linux x86_64 Native ELF64 后端与跨平台交叉编译（`--target windows-x64|linux-x64`、System V AMD64 ABI、零 gcc/ld 内存直出动态 ELF64、`mmap`/`pthread` 并发 GC 与 M:N 调度适配、Linux 默认 `--native` 切换与真自举不动点）
+- [x] Linux x86_64 Native ELF64 后端与跨平台交叉编译（`--target windows-x64|linux-x64`、System V AMD64 ABI、零 gcc/ld 内存直出动态 ELF64、`mmap`/`pthread` 并发 GC 与 M:N 调度适配、Linux 默认 `--native` 切换与自举不动点）
 - [x] 调度器进阶：Timer 最小堆（`std.time.SleepMillis`/`SleepNanos`）、零 `sysmon` 异步 Netpoller（Windows `IOCP` + Linux `epoll` 接入 `std.net` 与读写超时）、阻塞调用 `RunQ` 移交与空闲 `Worker` 池，以及 `std.runtime`（`Yield`、`WaitSlot`、`Blocking`）
 - [x] Native WASM32 后端（`--target wasm32-wasi` 与 `--target wasm32-freestanding`，零外部工具链直出 `.wasm`、纯 Lin 运行时接入与 `call_indirect`、`BuildTarget.OS` 的 `Wasi`/`Freestanding` 支持）及无服务器浏览器 Playground（自举编译器直出 `site/lin-compiler.wasm` 与在线 `Run` 执行）
-- [x] Native ARM64 全平台满血运行时与真自举（`--target aarch64-linux` ELF64、`--target aarch64-macos` 16KB 页对齐 Mach-O 64 + `LC_DYLD_INFO_ONLY` + Ad-hoc SHA-256 签名、`--target aarch64-windows` PE64；完整接入并发三色 GC 栈图、ARM64 `ctx_switch`/原子操作/TLS、vreg 栈槽复用、macOS `kqueue` 异步 Netpoller，以及 ARM64 真自举不动点）
+- [x] Native ARM64 全平台满血运行时与自举（`--target aarch64-linux` ELF64、`--target aarch64-macos` 16KB 页对齐 Mach-O 64 + `LC_DYLD_INFO_ONLY` + Ad-hoc SHA-256 签名、`--target aarch64-windows` PE64；完整接入并发三色 GC 栈图、ARM64 `ctx_switch`/原子操作/TLS、vreg 栈槽复用、macOS `kqueue` 异步 Netpoller，以及 ARM64 自举不动点）
 - [x] LSP 增强（跨文件跳转/引用/重命名/补全、`@When` 灰显）与包管理远端 Git 依赖及 `lin.lock` 锁定
 - [x] 各平台 Native 性能优化（IR 常量折叠/代数化简/强度削减/叶子函数内联/不可达块裁剪，x86_64 与 ARM64 线性扫描寄存器分配）
 - [x] 系统集成与可观测性（`--shared` 输出 `.dll`/`.so`/`.dylib` 共享库与 `@Export` 导出表、PC-to-Line 源码行号表与可读 `panic` 堆栈回溯、文件级 `@file:Attr` 与顶层 `@Attr { ... }` 统一属性分发）

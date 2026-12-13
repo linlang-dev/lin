@@ -89,7 +89,7 @@ just build        # 使用已校验的 stage0 原生编译器构建 .lin/bin/lin
 just test         # 日常秒级并行 + 缓存测试（支持 `just test std.path -v`）
 just bench        # 运行基准测试
 just docs         # 生成离线 HTML API 文档至 site/docs/
-just check        # 提交前终检与 CI 门禁：stage1 == stage2 真自举不动点校验 + stage2 全量测试
+just check        # 提交前终检与 CI 门禁：stage1 == stage2 自举不动点校验 + stage2 全量测试
 ```
 
 ## 文档
