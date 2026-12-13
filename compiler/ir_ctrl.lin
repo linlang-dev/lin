@@ -1,0 +1,1686 @@
+import std.os
+import std.time
+import syntax { VIS_PRIVATE; VIS_INTERNAL; VIS_PUB; VisPrefix; TypeNode; ParamNode; AttrArgNode; AttrNode; FieldDeclNode; VariantDeclNode; FieldInitNode; PatternNode; MatchArmNode; SelectArmNode; ExprNode; StmtNode; WhereBoundNode; FuncDeclNode; ConstDeclNode; TraitRefNode; DeclNode; DocEntry; FileNode; DummyType; DummyExpr; DummyPat }
+
+def IrLowerer {
+	fun LowerPinExpr(var self, targets: List[*ExprNode], blk: *ExprNode, expected: String) -> I64 {
+		let pinnedRegs: List[I64] = []
+		for tg in targets {
+			let tt = self.InferT(tg)
+			let tv = self.LowerExpr(tg, tt)
+			let sid = self.NewSlot("__pin_" + I64ToString(self.seqCounter), tt, false)
+			self.seqCounter += 1
+			let sAddr = self.NewVReg("RawPtr[CVoid]")
+			self.Emit(IrInst.SlotAddr(sAddr, sid))
+			let lay = self.prog.layouts[self.EnsureLayout(tt)]
+			if lay.size > 0 {
+				self.Emit(IrInst.Store(sAddr, 0, tv, lay.kind, lay.size))
+			}
+			self.Emit(IrInst.PinEnter(tv))
+			pinnedRegs.Push(tv)
+		}
+		let rt = if expected != "" && expected != "Unit" { expected } else { self.InferT(blk) }
+		let resReg = self.LowerBlock(blk, rt)
+		if !self.IsCurTerminated() {
+			for pr in pinnedRegs {
+				self.Emit(IrInst.PinExit(pr))
+			}
+		}
+		resReg
+	}
+
+	fun LowerRecoverExpr(var self, fullExpr: *ExprNode, blk: *ExprNode, expected: String) -> I64 {
+		let resT = if expected != "" && expected != "Unit" { expected } else { self.InferT(fullExpr) }
+		let pair = self.env.TryUnwrapResult(resT)
+		let okT = if pair.Len() == 2 { self.ResolveT(pair[0]) } else { "Unit" }
+		let bound: Set[String] = []
+		let capNames: List[String] = []
+		let seen: Set[String] = []
+		self.CollectFreeExpr(blk, bound, capNames, seen)
+		let capTypes: List[String] = []
+		for cn in capNames {
+			capTypes.Push(self.locals.GetOr(cn, "I64"))
+		}
+		let thunkName = "__lin_recover_fn_" + I64ToString(self.synthSeq)
+		self.synthSeq += 1
+		let .(envSlot, _) = self.EmitEnvStructPack(capNames, capTypes, true)
+		let envAddr = self.NewVReg("RawPtr[CVoid]")
+		if envSlot >= 0 {
+			self.Emit(IrInst.SlotAddr(envAddr, envSlot))
+		} else {
+			self.Emit(IrInst.ConstNull(envAddr, .RawPtr))
+		}
+		self.SynthesizeThunk(thunkName, capNames, capTypes, [], blk, okT)
+		let out = self.NewVReg(resT)
+		self.Emit(IrInst.RecoverCall(out, thunkName, envAddr, self.KindOf(okT), self.SizeOfT(okT)))
+		out
+	}
+
+	fun LowerSpawnExpr(var self, fullExpr: *ExprNode, blk: *ExprNode, expected: String) -> I64 {
+		let resT = if expected != "" && expected != "Unit" { expected } else { self.InferT(fullExpr) }
+		let elemT = if IsTaskType(resT) { self.ResolveT(TaskElemType(resT)) } else { "Unit" }
+		let bound: Set[String] = []
+		let capNames: List[String] = []
+		let seen: Set[String] = []
+		self.CollectFreeExpr(blk, bound, capNames, seen)
+		let capTypes: List[String] = []
+		for cn in capNames {
+			capTypes.Push(self.locals.GetOr(cn, "I64"))
+		}
+		let thunkName = "__lin_spawn_fn_" + I64ToString(self.synthSeq)
+		self.synthSeq += 1
+		let .(envPtrReg, _) = self.EmitEnvStructPack(capNames, capTypes, false)
+		let useEnv = if envPtrReg >= 0 { envPtrReg } else {
+			let n = self.NewVReg("RawPtr[CVoid]")
+			self.Emit(IrInst.ConstNull(n, .RawPtr))
+			n
+		}
+		self.SynthesizeSpawnThunk(thunkName, capNames, capTypes, blk, elemT)
+		let fnAddr = self.NewVReg("RawPtr[CVoid]")
+		self.Emit(IrInst.FuncAddr(fnAddr, thunkName))
+		let rszReg = self.NewVReg("U64")
+		self.Emit(IrInst.ConstInt(rszReg, self.SizeOfT(elemT), .U64))
+		let .(rkReg, rdReg) = self.ElemKindDescRegs(elemT)
+		let out = self.NewVReg(resT)
+		self.Emit(IrInst.CallDirect(out, "lin_task_spawn_traced", [fnAddr, useEnv, rszReg, rkReg, rdReg], .Ptr, 8))
+		out
+	}
+
+	fun SynthesizeSpawnThunk(var self, fnName: String, capNames: List[String], capTypes: List[String], body: *ExprNode, elemType: String) {
+		let savedFunc = self.curFunc
+		let savedBlock = self.curBlockId
+		let savedLocals = self.locals
+		let savedSlots = self.localSlots
+		let savedVarParams = self.varParams
+		let savedRet = self.curRetType
+		let savedLoops = self.loopStack
+		let savedHasDef = self.hasFuncDefer
+		let savedDefMark = self.funcDeferMarkReg
+
+		let rt = self.ResolveT(elemType)
+		let irParams = [
+			IrParam{ name: "__env"; linType: "RawPtr[CVoid]"; kind: .RawPtr; size: 8; isVar: false; slotId: -1 },
+			IrParam{ name: "__out"; linType: "RawPtr[CVoid]"; kind: .RawPtr; size: 8; isVar: false; slotId: -1 }
+		]
+		let f = box IrFunc{
+			name: fnName; linName: fnName; params: irParams
+			retKind: .Void; retType: "Unit"; retSize: 0
+			slots: []; vregs: []; blocks: []
+			isNoGC: false; isNoReturn: false; isExport: false; isEntryMain: false; hasDefer: HasDeferInExpr(body); isVarArg: false; isBodyLowered: true
+		}
+		let fid = self.prog.funcs.Len()
+		self.prog.funcByName.Set(fnName, fid)
+		self.prog.funcs.Push(f)
+
+		self.curFunc = f
+		self.curRetType = rt
+		self.locals = [:]
+		self.localSlots = [:]
+		self.varParams = []
+		self.loopStack = []
+		self.hasFuncDefer = f.hasDefer
+
+		let entry = self.NewBlock("entry")
+		self.SwitchBlock(entry)
+		if self.hasFuncDefer {
+			self.funcDeferMarkReg = self.NewVReg("U64")
+			self.Emit(IrInst.DeferMark(self.funcDeferMarkReg))
+		} else {
+			self.funcDeferMarkReg = -1
+		}
+		let envSlot = self.NewSlot("__env", "RawPtr[CVoid]", false)
+		let outSlot = self.NewSlot("__out", "RawPtr[CVoid]", false)
+		f.params[0].slotId = envSlot
+		f.params[1].slotId = outSlot
+		let envAddr = self.NewVReg("RawPtr[CVoid]")
+		let envVal = self.NewVReg("RawPtr[CVoid]")
+		self.Emit(IrInst.SlotAddr(envAddr, envSlot))
+		self.Emit(IrInst.Load(envVal, envAddr, 0, .RawPtr, 8))
+
+		var off: I64 = 0
+		var i = 0
+		for i < capNames.Len() {
+			let lay = self.prog.layouts[self.EnsureLayout(capTypes[i])]
+			let sz = if lay.size > 0 { lay.size } else { 1 }
+			let al = if lay.align > 0 { lay.align } else { 1 }
+			off = IrAlignUp(off, al)
+			let loaded = self.NewVReg(capTypes[i])
+			self.Emit(IrInst.RawLoad(loaded, envVal, off, lay.kind, sz))
+			let cslot = self.NewSlot(capNames[i], capTypes[i], false)
+			let caddr = self.NewVReg("RawPtr[CVoid]")
+			self.Emit(IrInst.SlotAddr(caddr, cslot))
+			self.Emit(IrInst.Store(caddr, 0, loaded, lay.kind, sz))
+			self.locals.Set(capNames[i], capTypes[i])
+			self.localSlots.Set(capNames[i], cslot)
+			off += sz
+			i += 1
+		}
+
+		let resReg = self.LowerBlock(body, rt)
+		if !self.IsCurTerminated() {
+			self.LowerDeferRunUntilFuncMark(self.funcDeferMarkReg)
+			let rsz = self.SizeOfT(rt)
+			if rt != "Unit" && resReg >= 0 && rsz > 0 {
+				let outAddr = self.NewVReg("RawPtr[CVoid]")
+				let outPtr = self.NewVReg("RawPtr[CVoid]")
+				self.Emit(IrInst.SlotAddr(outAddr, outSlot))
+				self.Emit(IrInst.Load(outPtr, outAddr, 0, .RawPtr, 8))
+				let skipOut = self.NewBlock("spawn_out_done")
+				let doOut = self.NewBlock("spawn_out_store")
+				let zPtr = self.NewVReg("RawPtr[CVoid]")
+				self.Emit(IrInst.ConstNull(zPtr, .RawPtr))
+				let isOkPtr = self.NewVReg("Bool")
+				self.Emit(IrInst.Cmp(isOkPtr, "!=", outPtr, zPtr, .RawPtr))
+				self.Terminate(IrTerm.CondBr(isOkPtr, doOut, skipOut))
+				self.SwitchBlock(doOut)
+				self.Emit(IrInst.RawStore(outPtr, 0, resReg, self.KindOf(rt), rsz))
+				self.Terminate(IrTerm.Br(skipOut))
+				self.SwitchBlock(skipOut)
+			}
+			self.Terminate(IrTerm.Ret(false, -1))
+		}
+
+		self.curFunc = savedFunc
+		self.curBlockId = savedBlock
+		self.locals = savedLocals
+		self.localSlots = savedSlots
+		self.varParams = savedVarParams
+		self.curRetType = savedRet
+		self.loopStack = savedLoops
+		self.hasFuncDefer = savedHasDef
+		self.funcDeferMarkReg = savedDefMark
+	}
+
+	fun LowerLambda(var self, fullExpr: *ExprNode, params: List[ParamNode], body: *ExprNode, expected: String) -> I64 {
+		let fnT = if expected != "" && IsFuncType(expected) { expected } else { self.InferT(fullExpr) }
+		let pTypes = FuncParamTypes(fnT)
+		let retT = self.ResolveT(FuncRetType(fnT))
+		let bound: Set[String] = []
+		for p in params { bound.Add(p.name) }
+		let capNames: List[String] = []
+		let seen: Set[String] = []
+		self.CollectFreeExpr(body, bound, capNames, seen)
+		let capTypes: List[String] = []
+		for cn in capNames {
+			capTypes.Push(self.locals.GetOr(cn, "I64"))
+		}
+		// Fill param types if inferred from expected Func type
+		let typedParams: List[ParamNode] = []
+		var i = 0
+		for i < params.Len() {
+			var p = params[i]
+			if !p.hasType && i < pTypes.Len() {
+				p = ParamNode{ name: p.name; hasType: true; typ: box TypeNode.Named(StripVarParam(pTypes[i]), []); isVar: p.isVar || FuncParamIsVar(pTypes[i]); isSelf: p.isSelf; isVariadic: p.isVariadic }
+			}
+			typedParams.Push(p)
+			i += 1
+		}
+		let thunkName = "__lin_closure_" + I64ToString(self.synthSeq)
+		self.synthSeq += 1
+		let .(envPtrReg, _) = self.EmitEnvStructPack(capNames, capTypes, false)
+		let useEnv = if envPtrReg >= 0 { envPtrReg } else {
+			let n = self.NewVReg("RawPtr[CVoid]")
+			self.Emit(IrInst.ConstNull(n, .RawPtr))
+			n
+		}
+		self.SynthesizeThunk(thunkName, capNames, capTypes, typedParams, body, retT)
+		let out = self.NewVReg(fnT)
+		self.Emit(IrInst.MakeClosure(out, thunkName, useEnv))
+		out
+	}
+
+	fun LowerTryExpr(var self, sub: *ExprNode, expected: String) -> I64 {
+		let st = self.InferT(sub)
+		let sv = self.LowerExpr(sub, st)
+		let okOpt = self.env.TryUnwrapOption(st)
+		let okPair = self.env.TryUnwrapResult(st)
+		let isOpt = okOpt != ""
+		let okT = if isOpt { self.ResolveT(okOpt) } else if okPair.Len() == 2 { self.ResolveT(okPair[0]) } else { st }
+		let okIdx = if isOpt { self.env.VariantIndex(st, "Some") } else { self.env.VariantIndex(st, "Ok") }
+		let errIdx = if isOpt { self.env.VariantIndex(st, "None") } else { self.env.VariantIndex(st, "Err") }
+		let tag = self.ReadEnumTag(sv, st)
+		let cReg = self.NewVReg("I32")
+		self.Emit(IrInst.ConstInt(cReg, okIdx, .I32))
+		let isOk = self.NewVReg("Bool")
+		self.Emit(IrInst.Cmp(isOk, "==", tag, cReg, .I32))
+		let okBlk = self.NewBlock("try_ok")
+		let errBlk = self.NewBlock("try_err")
+		self.Terminate(IrTerm.CondBr(isOk, okBlk, errBlk))
+
+		self.SwitchBlock(errBlk)
+		var earlyVal = -1
+		if self.env.TryUnwrapOption(self.curRetType) != "" {
+			let retNoneIdx = self.env.VariantIndex(self.curRetType, "None")
+			earlyVal = self.BuildEnumValue(self.curRetType, retNoneIdx, [], [])
+		} else if self.env.TryUnwrapResult(self.curRetType).Len() == 2 {
+			let rPair = self.env.TryUnwrapResult(self.curRetType)
+			let errT = self.ResolveT(okPair[1])
+			let errPayload = self.ExtractEnumField(sv, st, errIdx, 0)
+			let retErrIdx = self.env.VariantIndex(self.curRetType, "Err")
+			earlyVal = self.BuildEnumValue(self.curRetType, retErrIdx, [errPayload], [rPair[1]])
+		}
+		self.LowerDeferRunUntilFuncMark(self.funcDeferMarkReg)
+		self.Terminate(IrTerm.Ret(earlyVal >= 0, earlyVal))
+
+		self.SwitchBlock(okBlk)
+		let out = self.ExtractEnumField(sv, st, okIdx, 0)
+		self.EmitCoerce(out, okT, expected)
+	}
+
+	fun LowerNullCoalesce(var self, l: *ExprNode, r: *ExprNode, expected: String) -> I64 {
+		let lt = self.InferT(l)
+		let lv = self.LowerExpr(l, lt)
+		let isOpt = self.env.TryUnwrapOption(lt) != ""
+		let okT = if isOpt { self.ResolveT(self.env.TryUnwrapOption(lt)) } else {
+			let rp = self.env.TryUnwrapResult(lt)
+			if rp.Len() == 2 { self.ResolveT(rp[0]) } else { lt }
+		}
+		let okIdx = if isOpt { self.env.VariantIndex(lt, "Some") } else { self.env.VariantIndex(lt, "Ok") }
+		let resT = if expected != "" && expected != "Unit" { expected } else { okT }
+		let slot = self.NewSlot("__nc_" + I64ToString(self.seqCounter), resT, false)
+		self.seqCounter += 1
+
+		let tag = self.ReadEnumTag(lv, lt)
+		let cReg = self.NewVReg("I32")
+		self.Emit(IrInst.ConstInt(cReg, okIdx, .I32))
+		let isOk = self.NewVReg("Bool")
+		self.Emit(IrInst.Cmp(isOk, "==", tag, cReg, .I32))
+		let okBlk = self.NewBlock("nc_ok")
+		let fallbackBlk = self.NewBlock("nc_fallback")
+		let mergeBlk = self.NewBlock("nc_merge")
+		self.Terminate(IrTerm.CondBr(isOk, okBlk, fallbackBlk))
+
+		self.SwitchBlock(okBlk)
+		let unwrapped = self.ExtractEnumField(lv, lt, okIdx, 0)
+		let a1 = self.NewVReg("RawPtr[CVoid]")
+		self.Emit(IrInst.SlotAddr(a1, slot))
+		let rLay = self.prog.layouts[self.EnsureLayout(resT)]
+		if rLay.size > 0 && unwrapped >= 0 {
+			self.Emit(IrInst.Store(a1, 0, self.EmitCoerce(unwrapped, okT, resT), rLay.kind, rLay.size))
+		}
+		self.Terminate(IrTerm.Br(mergeBlk))
+
+		self.SwitchBlock(fallbackBlk)
+		let rv = self.LowerExpr(r, resT)
+		if !self.IsCurTerminated() {
+			let a2 = self.NewVReg("RawPtr[CVoid]")
+			self.Emit(IrInst.SlotAddr(a2, slot))
+			if rLay.size > 0 && rv >= 0 {
+				self.Emit(IrInst.Store(a2, 0, rv, rLay.kind, rLay.size))
+			}
+			self.Terminate(IrTerm.Br(mergeBlk))
+		}
+
+		self.SwitchBlock(mergeBlk)
+		if rLay.size == 0 { return -1 }
+		let out = self.NewVReg(resT)
+		let a3 = self.NewVReg("RawPtr[CVoid]")
+		self.Emit(IrInst.SlotAddr(a3, slot))
+		self.Emit(IrInst.Load(out, a3, 0, rLay.kind, rLay.size))
+		out
+	}
+
+	fun LowerIfExpr(var self, fullExpr: *ExprNode, cond: *ExprNode, thenBlk: *ExprNode, hasElse: Bool, elseBlk: *ExprNode, expected: String) -> I64 {
+		let resT = if expected != "" && expected != "Unit" { expected } else if hasElse { self.InferT(fullExpr) } else { "Unit" }
+		let hasRes = resT != "Unit" && !self.env.ExprDiverges(fullExpr)
+		let slot = if hasRes { self.NewSlot("__if_" + I64ToString(self.seqCounter), resT, false) } else { -1 }
+		if hasRes { self.seqCounter += 1 }
+		let cReg = self.LowerExpr(cond, "Bool")
+		let thenId = self.NewBlock("if_then")
+		let elseId = if hasElse { self.NewBlock("if_else") } else { -1 }
+		let mergeId = self.NewBlock("if_merge")
+		self.Terminate(IrTerm.CondBr(cReg, thenId, if hasElse { elseId } else { mergeId }))
+
+		self.SwitchBlock(thenId)
+		let tv = self.LowerBlock(thenBlk, if hasRes { resT } else { "" })
+		if !self.IsCurTerminated() {
+			if hasRes && tv >= 0 {
+				let lay = self.prog.layouts[self.EnsureLayout(resT)]
+				let sA = self.NewVReg("RawPtr[CVoid]")
+				self.Emit(IrInst.SlotAddr(sA, slot))
+				self.Emit(IrInst.Store(sA, 0, tv, lay.kind, lay.size))
+			}
+			self.Terminate(IrTerm.Br(mergeId))
+		}
+
+		if hasElse {
+			self.SwitchBlock(elseId)
+			let ev = self.LowerBlock(elseBlk, if hasRes { resT } else { "" })
+			if !self.IsCurTerminated() {
+				if hasRes && ev >= 0 {
+					let lay = self.prog.layouts[self.EnsureLayout(resT)]
+					let sA = self.NewVReg("RawPtr[CVoid]")
+					self.Emit(IrInst.SlotAddr(sA, slot))
+					self.Emit(IrInst.Store(sA, 0, ev, lay.kind, lay.size))
+				}
+				self.Terminate(IrTerm.Br(mergeId))
+			}
+		}
+
+		self.SwitchBlock(mergeId)
+		if !hasRes { return -1 }
+		let lay = self.prog.layouts[self.EnsureLayout(resT)]
+		let out = self.NewVReg(resT)
+		let sA = self.NewVReg("RawPtr[CVoid]")
+		self.Emit(IrInst.SlotAddr(sA, slot))
+		self.Emit(IrInst.Load(out, sA, 0, lay.kind, lay.size))
+		out
+	}
+
+	fun LowerIfLetExpr(var self, fullExpr: *ExprNode, pat: *PatternNode, scrut: *ExprNode, thenBlk: *ExprNode, hasElse: Bool, elseBlk: *ExprNode, expected: String) -> I64 {
+		let st = self.InferT(scrut)
+		let sv = self.LowerExpr(scrut, st)
+		let resT = if expected != "" && expected != "Unit" { expected } else if hasElse { self.InferT(fullExpr) } else { "Unit" }
+		let hasRes = resT != "Unit"
+		let slot = if hasRes { self.NewSlot("__iflet_" + I64ToString(self.seqCounter), resT, false) } else { -1 }
+		if hasRes { self.seqCounter += 1 }
+		let elseId = if hasElse { self.NewBlock("iflet_else") } else { self.NewBlock("iflet_merge") }
+		let mergeId = if hasElse { self.NewBlock("iflet_merge") } else { elseId }
+
+		let savedScope = self.PushLocalScope()
+
+		self.EmitPatternMatch(pat, sv, st, elseId)
+		let tv = self.LowerBlock(thenBlk, if hasRes { resT } else { "" })
+		if !self.IsCurTerminated() {
+			if hasRes && tv >= 0 {
+				let lay = self.prog.layouts[self.EnsureLayout(resT)]
+				let sA = self.NewVReg("RawPtr[CVoid]")
+				self.Emit(IrInst.SlotAddr(sA, slot))
+				self.Emit(IrInst.Store(sA, 0, tv, lay.kind, lay.size))
+			}
+			self.Terminate(IrTerm.Br(mergeId))
+		}
+		self.PopLocalScope(savedScope)
+
+		if hasElse {
+			self.SwitchBlock(elseId)
+			let ev = self.LowerBlock(elseBlk, if hasRes { resT } else { "" })
+			if !self.IsCurTerminated() {
+				if hasRes && ev >= 0 {
+					let lay = self.prog.layouts[self.EnsureLayout(resT)]
+					let sA = self.NewVReg("RawPtr[CVoid]")
+					self.Emit(IrInst.SlotAddr(sA, slot))
+					self.Emit(IrInst.Store(sA, 0, ev, lay.kind, lay.size))
+				}
+				self.Terminate(IrTerm.Br(mergeId))
+			}
+		}
+
+		self.SwitchBlock(mergeId)
+		if !hasRes { return -1 }
+		let lay = self.prog.layouts[self.EnsureLayout(resT)]
+		let out = self.NewVReg(resT)
+		let sA = self.NewVReg("RawPtr[CVoid]")
+		self.Emit(IrInst.SlotAddr(sA, slot))
+		self.Emit(IrInst.Load(out, sA, 0, lay.kind, lay.size))
+		out
+	}
+
+	fun LowerMatchExpr(var self, fullExpr: *ExprNode, scrut: *ExprNode, arms: List[MatchArmNode], expected: String) -> I64 {
+		let st = self.InferT(scrut)
+		let sv = self.LowerExpr(scrut, st)
+		let resT = if expected != "" && expected != "Unit" { expected } else { self.InferT(fullExpr) }
+		let hasRes = resT != "Unit"
+		let slot = if hasRes { self.NewSlot("__match_" + I64ToString(self.seqCounter), resT, false) } else { -1 }
+		if hasRes { self.seqCounter += 1 }
+		let mergeId = self.NewBlock("match_merge")
+
+		var ai = 0
+		for ai < arms.Len() {
+			let arm = arms[ai]
+			let nextArm = if ai + 1 < arms.Len() { self.NewBlock("match_next") } else { self.NewBlock("match_trap") }
+			let savedScope = self.PushLocalScope()
+
+			self.EmitPatternMatch(arm.pat, sv, st, nextArm)
+			if arm.hasGuard && !self.IsCurTerminated() {
+				let gv = self.LowerExpr(arm.guard, "Bool")
+				let passBody = self.NewBlock("match_guard_ok")
+				self.Terminate(IrTerm.CondBr(gv, passBody, nextArm))
+				self.SwitchBlock(passBody)
+			}
+			let av = self.LowerBlock(arm.body, if hasRes { resT } else { "" })
+			if !self.IsCurTerminated() {
+				if hasRes && av >= 0 {
+					let lay = self.prog.layouts[self.EnsureLayout(resT)]
+					let sA = self.NewVReg("RawPtr[CVoid]")
+					self.Emit(IrInst.SlotAddr(sA, slot))
+					self.Emit(IrInst.Store(sA, 0, av, lay.kind, lay.size))
+				}
+				self.Terminate(IrTerm.Br(mergeId))
+			}
+			self.PopLocalScope(savedScope)
+
+			self.SwitchBlock(nextArm)
+			if ai + 1 >= arms.Len() {
+				let pSym = self.InternStr("unreachable match arm")
+				let mReg = self.NewVReg("String")
+				self.Emit(IrInst.ConstStr(mReg, pSym, 21))
+				self.Emit(IrInst.Panic(mReg))
+				self.Terminate(IrTerm.Unreachable)
+			}
+			ai += 1
+		}
+
+		self.SwitchBlock(mergeId)
+		if !hasRes { return -1 }
+		let lay = self.prog.layouts[self.EnsureLayout(resT)]
+		let out = self.NewVReg(resT)
+		let sA = self.NewVReg("RawPtr[CVoid]")
+		self.Emit(IrInst.SlotAddr(sA, slot))
+		self.Emit(IrInst.Load(out, sA, 0, lay.kind, lay.size))
+		out
+	}
+
+	fun LowerSelectExpr(var self, fullExpr: *ExprNode, arms: List[SelectArmNode], expected: String) -> I64 {
+		let n = arms.Len()
+		if n == 0 { return -1 }
+		let resT = if expected != "" && expected != "Unit" { expected } else { self.InferT(fullExpr) }
+		let hasRes = resT != "Unit"
+		let resSlot = if hasRes { self.NewSlot("__sel_res_" + I64ToString(self.seqCounter), resT, false) } else { -1 }
+		if hasRes {
+			self.seqCounter += 1
+			let resLay = self.prog.layouts[self.EnsureLayout(resT)]
+			let rA = self.NewVReg("RawPtr[U8]")
+			self.Emit(IrInst.SlotAddr(rA, resSlot))
+			self.Emit(IrInst.ZeroMem(rA, resLay.size))
+		}
+
+		let casesT = "Array[U64," + I64ToString(n * 3) + "]"
+		let casesSlot = self.NewSlot("__sel_cases_" + I64ToString(self.seqCounter), casesT, false)
+		self.seqCounter += 1
+		let cInitA = self.NewVReg("RawPtr[U8]")
+		self.Emit(IrInst.SlotAddr(cInitA, casesSlot))
+		self.Emit(IrInst.ZeroMem(cInitA, n * 24))
+
+		let okSlot = self.NewSlot("__sel_ok_" + I64ToString(self.seqCounter), "Bool", false)
+		self.seqCounter += 1
+		let okInitA = self.NewVReg("RawPtr[U8]")
+		self.Emit(IrInst.SlotAddr(okInitA, okSlot))
+		self.Emit(IrInst.ZeroMem(okInitA, 1))
+
+		var hasDefault = false
+		var defaultIdx: I64 = -1
+		let armChTypes: List[String] = []
+		let armElemTypes: List[String] = []
+		let armValSlots: List[I64] = []
+		let armBlocks: List[I64] = []
+
+		var ai = 0
+		for ai < n {
+			let arm = arms[ai]
+			armBlocks.Push(self.NewBlock("sel_arm_" + I64ToString(ai)))
+			if arm.kind == 0 {
+				hasDefault = true
+				defaultIdx = ai
+				armChTypes.Push("")
+				armElemTypes.Push("")
+				armValSlots.Push(-1)
+			} else {
+				let chT = self.InferT(arm.chan)
+				let et = self.ResolveT(if IsChannelType(chT) { ChannelElemType(chT) } else if IsReceiverType(chT) { ReceiverElemType(chT) } else { SenderElemType(chT) })
+				let chSlot = self.NewSlot("__sel_ch_" + I64ToString(self.seqCounter), chT, false)
+				self.seqCounter += 1
+				let chInitA = self.NewVReg("RawPtr[U8]")
+				self.Emit(IrInst.SlotAddr(chInitA, chSlot))
+				self.Emit(IrInst.ZeroMem(chInitA, 8))
+
+				let valSlot = self.NewSlot("__sel_val_" + I64ToString(self.seqCounter), et, false)
+				self.seqCounter += 1
+				let valLay = self.prog.layouts[self.EnsureLayout(et)]
+				let valInitA = self.NewVReg("RawPtr[U8]")
+				self.Emit(IrInst.SlotAddr(valInitA, valSlot))
+				self.Emit(IrInst.ZeroMem(valInitA, if valLay.size > 0 { valLay.size } else { 1 }))
+
+				armChTypes.Push(chT)
+				armElemTypes.Push(et)
+				armValSlots.Push(valSlot)
+
+				var nextPrepB: I64 = -1
+				if arm.hasGuard {
+					let gv = self.LowerExpr(arm.guard, "Bool")
+					let evalB = self.NewBlock("sel_prep_" + I64ToString(ai))
+					nextPrepB = self.NewBlock("sel_prep_next_" + I64ToString(ai))
+					self.Terminate(IrTerm.CondBr(gv, evalB, nextPrepB))
+					self.SwitchBlock(evalB)
+				}
+
+				let cv = self.LowerExpr(arm.chan, chT)
+				if !self.IsCurTerminated() {
+					let chKeepA = self.NewVReg("RawPtr[CVoid]")
+					self.Emit(IrInst.SlotAddr(chKeepA, chSlot))
+					self.Emit(IrInst.Store(chKeepA, 0, cv, .Ptr, 8))
+
+					if arm.kind == 2 && arm.hasVal {
+						let vv = self.LowerExpr(arm.val, et)
+						if !self.IsCurTerminated() && vv >= 0 && valLay.size > 0 {
+							let vKeepA = self.NewVReg("RawPtr[CVoid]")
+							self.Emit(IrInst.SlotAddr(vKeepA, valSlot))
+							self.Emit(IrInst.Store(vKeepA, 0, vv, valLay.kind, valLay.size))
+						}
+					}
+
+					if !self.IsCurTerminated() {
+						let baseOff = ai * 24
+						let casesA = self.NewVReg("RawPtr[U8]")
+						self.Emit(IrInst.SlotAddr(casesA, casesSlot))
+						self.Emit(IrInst.Store(casesA, baseOff + 0, cv, .Ptr, 8))
+						let kReg = self.NewVReg("I32")
+						self.Emit(IrInst.ConstInt(kReg, arm.kind, .I32))
+						self.Emit(IrInst.Store(casesA, baseOff + 8, kReg, .I32, 4))
+						let vPtr = self.NewVReg("RawPtr[CVoid]")
+						self.Emit(IrInst.SlotAddr(vPtr, valSlot))
+						self.Emit(IrInst.Store(casesA, baseOff + 16, vPtr, .RawPtr, 8))
+					}
+				}
+
+				if nextPrepB >= 0 {
+					if !self.IsCurTerminated() {
+						self.Terminate(IrTerm.Br(nextPrepB))
+					}
+					self.SwitchBlock(nextPrepB)
+				}
+			}
+			ai += 1
+		}
+
+		let caseVals: List[I64] = []
+		let caseBlks: List[I64] = []
+		ai = 0
+		for ai < n {
+			if arms[ai].kind != 0 {
+				caseVals.Push(ai)
+				caseBlks.Push(armBlocks[ai])
+			}
+			ai += 1
+		}
+		var defTargetB: I64 = -1
+		var trapB: I64 = -1
+		if hasDefault && defaultIdx >= 0 {
+			defTargetB = armBlocks[defaultIdx]
+		} else {
+			trapB = self.NewBlock("sel_trap")
+			defTargetB = trapB
+		}
+
+		let cCallA = self.NewVReg("RawPtr[CVoid]")
+		self.Emit(IrInst.SlotAddr(cCallA, casesSlot))
+		let nReg = self.NewVReg("I64")
+		self.Emit(IrInst.ConstInt(nReg, n, .I64))
+		let hdReg = self.NewVReg("Bool")
+		self.Emit(IrInst.ConstBool(hdReg, hasDefault))
+		let okCallA = self.NewVReg("RawPtr[Bool]")
+		self.Emit(IrInst.SlotAddr(okCallA, okSlot))
+		let chosenReg = self.NewVReg("I64")
+		self.Emit(IrInst.CallDirect(chosenReg, "lin_chan_select", [cCallA, nReg, hdReg, okCallA], .I64, 8))
+		self.Terminate(IrTerm.Switch(chosenReg, caseVals, caseBlks, defTargetB))
+
+		let mergeB = self.NewBlock("sel_merge")
+		var patTrapB: I64 = -1
+		ai = 0
+		for ai < n {
+			let arm = arms[ai]
+			self.SwitchBlock(armBlocks[ai])
+			let savedScope = self.PushLocalScope()
+			if arm.hasBind {
+				let et = armElemTypes[ai]
+				let valSlot = armValSlots[ai]
+				let valLay = self.prog.layouts[self.EnsureLayout(et)]
+				let bindT = if arm.kind == 1 {
+					self.ResolveT(self.env.WrapOption(et))
+				} else {
+					self.ResolveT(self.env.WrapResult("Unit", "ChanSendError"))
+				}
+				let bindSlot = self.NewSlot("__sel_bind_" + I64ToString(self.seqCounter), bindT, false)
+				self.seqCounter += 1
+				let bindLay = self.prog.layouts[self.EnsureLayout(bindT)]
+				let okReadA = self.NewVReg("RawPtr[Bool]")
+				self.Emit(IrInst.SlotAddr(okReadA, okSlot))
+				let okReg = self.NewVReg("Bool")
+				self.Emit(IrInst.Load(okReg, okReadA, 0, .Bool, 1))
+				let okB = self.NewBlock("sel_ok_" + I64ToString(ai))
+				let errB = self.NewBlock("sel_err_" + I64ToString(ai))
+				let bodyPrepB = self.NewBlock("sel_body_" + I64ToString(ai))
+				self.Terminate(IrTerm.CondBr(okReg, okB, errB))
+
+				self.SwitchBlock(okB)
+				if arm.kind == 1 {
+					var elV = -1
+					if valLay.size > 0 {
+						let vA = self.NewVReg("RawPtr[CVoid]")
+						self.Emit(IrInst.SlotAddr(vA, valSlot))
+						elV = self.NewVReg(et)
+						self.Emit(IrInst.Load(elV, vA, 0, valLay.kind, valLay.size))
+					} else {
+						elV = self.NewVReg("I64")
+						self.Emit(IrInst.ConstInt(elV, 0, .I64))
+					}
+					let someV = self.BuildEnumValue(bindT, self.env.VariantIndex(bindT, "Some"), [elV], [et])
+					let bA1 = self.NewVReg("RawPtr[CVoid]")
+					self.Emit(IrInst.SlotAddr(bA1, bindSlot))
+					self.Emit(IrInst.Store(bA1, 0, someV, bindLay.kind, bindLay.size))
+				} else {
+					let zeroU = self.NewVReg("I64")
+					self.Emit(IrInst.ConstInt(zeroU, 0, .I64))
+					let okV = self.BuildEnumValue(bindT, self.env.VariantIndex(bindT, "Ok"), [zeroU], ["Unit"])
+					let bA1 = self.NewVReg("RawPtr[CVoid]")
+					self.Emit(IrInst.SlotAddr(bA1, bindSlot))
+					self.Emit(IrInst.Store(bA1, 0, okV, bindLay.kind, bindLay.size))
+				}
+				self.Terminate(IrTerm.Br(bodyPrepB))
+
+				self.SwitchBlock(errB)
+				if arm.kind == 1 {
+					let noneV = self.BuildEnumValue(bindT, self.env.VariantIndex(bindT, "None"), [], [])
+					let bA2 = self.NewVReg("RawPtr[CVoid]")
+					self.Emit(IrInst.SlotAddr(bA2, bindSlot))
+					self.Emit(IrInst.Store(bA2, 0, noneV, bindLay.kind, bindLay.size))
+				} else {
+					let errCode = self.BuildEnumValue("ChanSendError", self.env.VariantIndex("ChanSendError", "Closed"), [], [])
+					let errV = self.BuildEnumValue(bindT, self.env.VariantIndex(bindT, "Err"), [errCode], ["ChanSendError"])
+					let bA2 = self.NewVReg("RawPtr[CVoid]")
+					self.Emit(IrInst.SlotAddr(bA2, bindSlot))
+					self.Emit(IrInst.Store(bA2, 0, errV, bindLay.kind, bindLay.size))
+				}
+				self.Terminate(IrTerm.Br(bodyPrepB))
+
+				self.SwitchBlock(bodyPrepB)
+				let bReadA = self.NewVReg("RawPtr[CVoid]")
+				self.Emit(IrInst.SlotAddr(bReadA, bindSlot))
+				let bindVal = self.NewVReg(bindT)
+				self.Emit(IrInst.Load(bindVal, bReadA, 0, bindLay.kind, bindLay.size))
+				if patTrapB < 0 { patTrapB = self.NewBlock("sel_pat_trap") }
+				self.EmitPatternMatch(arm.pat, bindVal, bindT, patTrapB)
+			}
+
+			let av = self.LowerBlock(arm.body, if hasRes { resT } else { "" })
+			if !self.IsCurTerminated() {
+				if hasRes && av >= 0 {
+					let resLay = self.prog.layouts[self.EnsureLayout(resT)]
+					let rA = self.NewVReg("RawPtr[CVoid]")
+					self.Emit(IrInst.SlotAddr(rA, resSlot))
+					self.Emit(IrInst.Store(rA, 0, av, resLay.kind, resLay.size))
+				}
+				self.Terminate(IrTerm.Br(mergeB))
+			}
+			self.PopLocalScope(savedScope)
+			ai += 1
+		}
+
+		if trapB >= 0 {
+			self.SwitchBlock(trapB)
+			let pSym = self.InternStr("unreachable select arm")
+			let mReg = self.NewVReg("String")
+			self.Emit(IrInst.ConstStr(mReg, pSym, 22))
+			self.Emit(IrInst.Panic(mReg))
+			self.Terminate(IrTerm.Unreachable)
+		}
+		if patTrapB >= 0 {
+			self.SwitchBlock(patTrapB)
+			let pSym = self.InternStr("unreachable select pattern")
+			let mReg = self.NewVReg("String")
+			self.Emit(IrInst.ConstStr(mReg, pSym, 26))
+			self.Emit(IrInst.Panic(mReg))
+			self.Terminate(IrTerm.Unreachable)
+		}
+		self.SwitchBlock(mergeB)
+		if !hasRes { return -1 }
+		let outLay = self.prog.layouts[self.EnsureLayout(resT)]
+		let out = self.NewVReg(resT)
+		let sA = self.NewVReg("RawPtr[CVoid]")
+		self.Emit(IrInst.SlotAddr(sA, resSlot))
+		self.Emit(IrInst.Load(out, sA, 0, outLay.kind, outLay.size))
+		out
+	}
+
+	fun LowerForExpr(var self, label: String, vname: String, valName: String, hasIter: Bool, iterExpr: *ExprNode, hasCond: Bool, condExpr: *ExprNode, body: *ExprNode) {
+		var lpMark = -1
+		if self.hasFuncDefer {
+			lpMark = self.NewVReg("U64")
+			self.Emit(IrInst.DeferMark(lpMark))
+		}
+		if hasIter {
+			let isRange = match *iterExpr {
+				.Binary(op, _, _) => op == ".." || op == "..="
+				_ => false
+			}
+			if isRange {
+				match *iterExpr {
+					.Binary(op, l, r) => {
+						let lv = self.LowerExpr(l, "I64")
+						let rv = self.LowerExpr(r, "I64")
+						let cmpOp = if op == "..=" { "<=" } else { "<" }
+						let iSlot = self.NewSlot(if vname != "" && vname != "_" { vname } else { "__idx" }, "I64", false)
+						let iAddr1 = self.NewVReg("RawPtr[CVoid]")
+						self.Emit(IrInst.SlotAddr(iAddr1, iSlot))
+						self.Emit(IrInst.Store(iAddr1, 0, lv, .I64, 8))
+						let savedScope = self.PushLocalScope()
+						if vname != "" && vname != "_" {
+							self.locals.Set(vname, "I64")
+							self.localSlots.Set(vname, iSlot)
+						}
+
+						let condB = self.NewBlock("for_cond")
+						let bodyB = self.NewBlock("for_body")
+						let stepB = self.NewBlock("for_step")
+						let exitB = self.NewBlock("for_exit")
+						self.Terminate(IrTerm.Br(condB))
+
+						self.SwitchBlock(condB)
+						self.Emit(IrInst.Safepoint(0))
+						let curI = self.NewVReg("I64")
+						let iAddr2 = self.NewVReg("RawPtr[CVoid]")
+						self.Emit(IrInst.SlotAddr(iAddr2, iSlot))
+						self.Emit(IrInst.Load(curI, iAddr2, 0, .I64, 8))
+						let cReg = self.NewVReg("Bool")
+						self.Emit(IrInst.Cmp(cReg, cmpOp, curI, rv, .I64))
+						self.Terminate(IrTerm.CondBr(cReg, bodyB, exitB))
+
+						self.loopStack.Push(IrLoopCtx{ label: label; condBlock: condB; stepBlock: stepB; exitBlock: exitB; deferMarkReg: lpMark })
+						self.SwitchBlock(bodyB)
+						_ = self.LowerBlock(body, "")
+						if !self.IsCurTerminated() { self.Terminate(IrTerm.Br(stepB)) }
+						_ = self.loopStack.Pop()
+
+						self.SwitchBlock(stepB)
+						let one = self.NewVReg("I64")
+						self.Emit(IrInst.ConstInt(one, 1, .I64))
+						let curI2 = self.NewVReg("I64")
+						let iAddr3 = self.NewVReg("RawPtr[CVoid]")
+						self.Emit(IrInst.SlotAddr(iAddr3, iSlot))
+						self.Emit(IrInst.Load(curI2, iAddr3, 0, .I64, 8))
+						let nxtI = self.NewVReg("I64")
+						self.Emit(IrInst.BinOp(nxtI, "+", curI2, one, .I64))
+						let iAddr4 = self.NewVReg("RawPtr[CVoid]")
+						self.Emit(IrInst.SlotAddr(iAddr4, iSlot))
+						self.Emit(IrInst.Store(iAddr4, 0, nxtI, .I64, 8))
+						self.Terminate(IrTerm.Br(condB))
+
+						self.PopLocalScope(savedScope)
+						self.SwitchBlock(exitB)
+						return
+					}
+					_ => {}
+				}
+			}
+			let it = self.InferT(iterExpr)
+			let iv = self.LowerExpr(iterExpr, it)
+			if IsListType(it) || IsSliceType(it) || IsArrayType(it) {
+				let elemT = if IsListType(it) {
+					self.ResolveT(ListElemType(it))
+				} else if IsSliceType(it) {
+					self.ResolveT(SliceElemType(it))
+				} else {
+					self.ResolveT(ArrayElemType(it))
+				}
+				let lenReg = self.EmitSeqLen(iv, it)
+				let idxSlot = self.NewSlot("__fidx_" + I64ToString(self.seqCounter), "I64", false)
+				self.seqCounter += 1
+				let zReg = self.NewVReg("I64")
+				self.Emit(IrInst.ConstInt(zReg, 0, .I64))
+				let idxA1 = self.NewVReg("RawPtr[CVoid]")
+				self.Emit(IrInst.SlotAddr(idxA1, idxSlot))
+				self.Emit(IrInst.Store(idxA1, 0, zReg, .I64, 8))
+
+				let condB = self.NewBlock("for_seq_cond")
+				let bodyB = self.NewBlock("for_seq_body")
+				let stepB = self.NewBlock("for_seq_step")
+				let exitB = self.NewBlock("for_seq_exit")
+				self.Terminate(IrTerm.Br(condB))
+
+				self.SwitchBlock(condB)
+				self.Emit(IrInst.Safepoint(0))
+				let curI = self.NewVReg("I64")
+				let idxA2 = self.NewVReg("RawPtr[CVoid]")
+				self.Emit(IrInst.SlotAddr(idxA2, idxSlot))
+				self.Emit(IrInst.Load(curI, idxA2, 0, .I64, 8))
+				let okR = self.NewVReg("Bool")
+				self.Emit(IrInst.Cmp(okR, "<", curI, lenReg, .I64))
+				self.Terminate(IrTerm.CondBr(okR, bodyB, exitB))
+
+				self.SwitchBlock(bodyB)
+				let savedScope = self.PushLocalScope()
+				let ev = self.EmitIndexGet(iv, it, curI, elemT)
+				if vname != "" && vname != "_" {
+					let elSlot = self.NewSlot(vname, elemT, false)
+					let elAddr = self.NewVReg("RawPtr[CVoid]")
+					self.Emit(IrInst.SlotAddr(elAddr, elSlot))
+					self.Emit(IrInst.Store(elAddr, 0, ev, self.KindOf(elemT), self.SizeOfT(elemT)))
+					self.locals.Set(vname, elemT)
+					self.localSlots.Set(vname, elSlot)
+				}
+				self.loopStack.Push(IrLoopCtx{ label: label; condBlock: condB; stepBlock: stepB; exitBlock: exitB; deferMarkReg: lpMark })
+				_ = self.LowerBlock(body, "")
+				if !self.IsCurTerminated() { self.Terminate(IrTerm.Br(stepB)) }
+				_ = self.loopStack.Pop()
+				self.PopLocalScope(savedScope)
+
+				self.SwitchBlock(stepB)
+				let one = self.NewVReg("I64")
+				self.Emit(IrInst.ConstInt(one, 1, .I64))
+				let curI2 = self.NewVReg("I64")
+				let idxA3 = self.NewVReg("RawPtr[CVoid]")
+				self.Emit(IrInst.SlotAddr(idxA3, idxSlot))
+				self.Emit(IrInst.Load(curI2, idxA3, 0, .I64, 8))
+				let nxtI = self.NewVReg("I64")
+				self.Emit(IrInst.BinOp(nxtI, "+", curI2, one, .I64))
+				let idxA4 = self.NewVReg("RawPtr[CVoid]")
+				self.Emit(IrInst.SlotAddr(idxA4, idxSlot))
+				self.Emit(IrInst.Store(idxA4, 0, nxtI, .I64, 8))
+				self.Terminate(IrTerm.Br(condB))
+
+				self.SwitchBlock(exitB)
+				return
+			}
+			// Iter[T] / Seq / Channel / Map / Set fallback loop structure
+			if IsChannelType(it) || IsReceiverType(it) {
+				let et = if IsChannelType(it) { self.ResolveT(ChannelElemType(it)) } else { self.ResolveT(ReceiverElemType(it)) }
+				let bufSlot = self.NewSlot(if vname != "" && vname != "_" { vname } else { "__ch_el" }, et, false)
+				let condB = self.NewBlock("for_ch_cond")
+				let bodyB = self.NewBlock("for_ch_body")
+				let exitB = self.NewBlock("for_ch_exit")
+				self.Terminate(IrTerm.Br(condB))
+				self.SwitchBlock(condB)
+				self.Emit(IrInst.Safepoint(0))
+				let bAddr = self.NewVReg("RawPtr[CVoid]")
+				self.Emit(IrInst.SlotAddr(bAddr, bufSlot))
+				let okR = self.NewVReg("Bool")
+				self.Emit(IrInst.CallDirect(okR, "lin_chan_recv", [iv, bAddr], .Bool, 1))
+				self.Terminate(IrTerm.CondBr(okR, bodyB, exitB))
+				self.SwitchBlock(bodyB)
+				let savedScope = self.PushLocalScope()
+				if vname != "" && vname != "_" {
+					self.locals.Set(vname, et)
+					self.localSlots.Set(vname, bufSlot)
+				}
+				self.loopStack.Push(IrLoopCtx{ label: label; condBlock: condB; stepBlock: condB; exitBlock: exitB; deferMarkReg: lpMark })
+				_ = self.LowerBlock(body, "")
+				if !self.IsCurTerminated() { self.Terminate(IrTerm.Br(condB)) }
+				_ = self.loopStack.Pop()
+				self.PopLocalScope(savedScope)
+				self.SwitchBlock(exitB)
+				return
+			}
+			if IsMapType(it) || IsSetType(it) {
+				let kt = if IsMapType(it) { self.ResolveT(MapKeyType(it)) } else { self.ResolveT(SetElemType(it)) }
+				let vt = if IsMapType(it) { self.ResolveT(MapValType(it)) } else { "Unit" }
+				let capR = self.NewVReg("I64")
+				self.Emit(IrInst.CallDirect(capR, "lin_map_cap", [iv], .I64, 8))
+				let idxSlot = self.NewSlot("__mit_" + I64ToString(self.seqCounter), "I64", false)
+				let kSlot = self.NewSlot(if vname != "" && vname != "_" { vname } else { "__mk" }, kt, false)
+				let vSlot = if IsMapType(it) && valName != "" && valName != "_" { self.NewSlot(valName, vt, false) } else { self.NewSlot("__mv", vt, false) }
+				self.seqCounter += 1
+				let zReg = self.NewVReg("I64")
+				self.Emit(IrInst.ConstInt(zReg, 0, .I64))
+				let iA1 = self.NewVReg("RawPtr[CVoid]")
+				self.Emit(IrInst.SlotAddr(iA1, idxSlot))
+				self.Emit(IrInst.Store(iA1, 0, zReg, .I64, 8))
+				let condB = self.NewBlock("for_map_cond")
+				let checkB = self.NewBlock("for_map_check")
+				let bodyB = self.NewBlock("for_map_body")
+				let stepB = self.NewBlock("for_map_step")
+				let exitB = self.NewBlock("for_map_exit")
+				self.Terminate(IrTerm.Br(condB))
+				self.SwitchBlock(condB)
+				self.Emit(IrInst.Safepoint(0))
+				let curI = self.NewVReg("I64")
+				let iA2 = self.NewVReg("RawPtr[CVoid]")
+				self.Emit(IrInst.SlotAddr(iA2, idxSlot))
+				self.Emit(IrInst.Load(curI, iA2, 0, .I64, 8))
+				let inBounds = self.NewVReg("Bool")
+				self.Emit(IrInst.Cmp(inBounds, "<", curI, capR, .I64))
+				self.Terminate(IrTerm.CondBr(inBounds, checkB, exitB))
+				self.SwitchBlock(checkB)
+				let kA = self.NewVReg("RawPtr[CVoid]")
+				self.Emit(IrInst.SlotAddr(kA, kSlot))
+				let vA = self.NewVReg("RawPtr[CVoid]")
+				if IsMapType(it) {
+					self.Emit(IrInst.SlotAddr(vA, vSlot))
+				} else {
+					self.Emit(IrInst.ConstNull(vA, .RawPtr))
+				}
+				let usedR = self.NewVReg("Bool")
+				self.Emit(IrInst.CallDirect(usedR, "lin_map_entry_at", [iv, curI, kA, vA], .Bool, 1))
+				self.Terminate(IrTerm.CondBr(usedR, bodyB, stepB))
+				self.SwitchBlock(bodyB)
+				let savedScope = self.PushLocalScope()
+				if vname != "" && vname != "_" {
+					self.locals.Set(vname, kt)
+					self.localSlots.Set(vname, kSlot)
+				}
+				if IsMapType(it) && valName != "" && valName != "_" {
+					self.locals.Set(valName, vt)
+					self.localSlots.Set(valName, vSlot)
+				}
+				self.loopStack.Push(IrLoopCtx{ label: label; condBlock: condB; stepBlock: stepB; exitBlock: exitB; deferMarkReg: lpMark })
+				_ = self.LowerBlock(body, "")
+				if !self.IsCurTerminated() { self.Terminate(IrTerm.Br(stepB)) }
+				_ = self.loopStack.Pop()
+				self.PopLocalScope(savedScope)
+				self.SwitchBlock(stepB)
+				let one = self.NewVReg("I64")
+				self.Emit(IrInst.ConstInt(one, 1, .I64))
+				let curI2 = self.NewVReg("I64")
+				let iA3 = self.NewVReg("RawPtr[CVoid]")
+				self.Emit(IrInst.SlotAddr(iA3, idxSlot))
+				self.Emit(IrInst.Load(curI2, iA3, 0, .I64, 8))
+				let nxtI = self.NewVReg("I64")
+				self.Emit(IrInst.BinOp(nxtI, "+", curI2, one, .I64))
+				let iA4 = self.NewVReg("RawPtr[CVoid]")
+				self.Emit(IrInst.SlotAddr(iA4, idxSlot))
+				self.Emit(IrInst.Store(iA4, 0, nxtI, .I64, 8))
+				self.Terminate(IrTerm.Br(condB))
+				self.SwitchBlock(exitB)
+				return
+			}
+			// Generic Iter[T].Next()
+			let baseIt = StripPtr(it)
+			let nextFm = self.env.LookupMethod(baseIt, "Next")
+			if nextFm.name != "" {
+				var recv = iv
+				if !IsPtrType(it) && nextFm.decl.params.Len() > 0 && nextFm.decl.params[0].isVar {
+					let itSlot = self.NewSlot("__for_it_" + I64ToString(self.seqCounter), it, false)
+					self.seqCounter += 1
+					let itAddr = self.NewVReg("RawPtr[CVoid]")
+					self.Emit(IrInst.SlotAddr(itAddr, itSlot))
+					let itLay = self.prog.layouts[self.EnsureLayout(it)]
+					if itLay.size > 0 {
+						self.Emit(IrInst.Store(itAddr, 0, iv, itLay.kind, itLay.size))
+					}
+					recv = itAddr
+				} else {
+					recv = self.PrepareMethodRecv(iv, it, nextFm)
+				}
+				let condB = self.NewBlock("for_it_cond")
+				let bodyB = self.NewBlock("for_it_body")
+				let exitB = self.NewBlock("for_it_exit")
+				self.Terminate(IrTerm.Br(condB))
+				self.SwitchBlock(condB)
+				self.Emit(IrInst.Safepoint(0))
+				self.EnqueueFunc(nextFm)
+				let optT = self.ResolveT(SubstTypeStr(nextFm.retType, self.curSubst))
+				let elemT = self.ResolveT(self.env.TryUnwrapOption(optT))
+				let someIdx = self.env.VariantIndex(optT, "Some")
+				let optReg = self.NewVReg(optT)
+				self.Emit(IrInst.CallDirect(optReg, nextFm.mangled, [recv], self.KindOf(optT), self.SizeOfT(optT)))
+				let tagReg = self.ReadEnumTag(optReg, optT)
+				let cReg = self.NewVReg("I32")
+				self.Emit(IrInst.ConstInt(cReg, someIdx, .I32))
+				let okR = self.NewVReg("Bool")
+				self.Emit(IrInst.Cmp(okR, "==", tagReg, cReg, .I32))
+				self.Terminate(IrTerm.CondBr(okR, bodyB, exitB))
+
+				self.SwitchBlock(bodyB)
+				let ev = self.ExtractEnumField(optReg, optT, someIdx, 0)
+				let savedScope = self.PushLocalScope()
+				if vname != "" && vname != "_" {
+					let elSlot = self.NewSlot(vname, elemT, false)
+					let elA = self.NewVReg("RawPtr[CVoid]")
+					self.Emit(IrInst.SlotAddr(elA, elSlot))
+					if ev >= 0 && self.SizeOfT(elemT) > 0 {
+						self.Emit(IrInst.Store(elA, 0, ev, self.KindOf(elemT), self.SizeOfT(elemT)))
+					}
+					self.locals.Set(vname, elemT)
+					self.localSlots.Set(vname, elSlot)
+				}
+				self.loopStack.Push(IrLoopCtx{ label: label; condBlock: condB; stepBlock: condB; exitBlock: exitB; deferMarkReg: lpMark })
+				_ = self.LowerBlock(body, "")
+				if !self.IsCurTerminated() { self.Terminate(IrTerm.Br(condB)) }
+				_ = self.loopStack.Pop()
+				self.PopLocalScope(savedScope)
+				self.SwitchBlock(exitB)
+				return
+			}
+			return
+		}
+
+		// Standard condition or infinite `for` loop
+		let condB = self.NewBlock("for_cond")
+		let bodyB = self.NewBlock("for_body")
+		let exitB = self.NewBlock("for_exit")
+		self.Terminate(IrTerm.Br(condB))
+
+		self.SwitchBlock(condB)
+		self.Emit(IrInst.Safepoint(0))
+		if hasCond {
+			let cv = self.LowerExpr(condExpr, "Bool")
+			self.Terminate(IrTerm.CondBr(cv, bodyB, exitB))
+		} else {
+			self.Terminate(IrTerm.Br(bodyB))
+		}
+
+		self.loopStack.Push(IrLoopCtx{ label: label; condBlock: condB; stepBlock: condB; exitBlock: exitB; deferMarkReg: lpMark })
+		self.SwitchBlock(bodyB)
+		_ = self.LowerBlock(body, "")
+		if !self.IsCurTerminated() {
+			self.Terminate(IrTerm.Br(condB))
+		}
+		_ = self.loopStack.Pop()
+		self.SwitchBlock(exitB)
+	}
+
+	fun LowerForLetExpr(var self, label: String, pat: *PatternNode, scrut: *ExprNode, body: *ExprNode) {
+		var lpMark = -1
+		if self.hasFuncDefer {
+			lpMark = self.NewVReg("U64")
+			self.Emit(IrInst.DeferMark(lpMark))
+		}
+		let st = self.InferT(scrut)
+		let condB = self.NewBlock("forlet_cond")
+		let bodyB = self.NewBlock("forlet_body")
+		let exitB = self.NewBlock("forlet_exit")
+		self.Terminate(IrTerm.Br(condB))
+
+		self.SwitchBlock(condB)
+		self.Emit(IrInst.Safepoint(0))
+		let sv = self.LowerExpr(scrut, st)
+		let savedScope = self.PushLocalScope()
+
+		self.EmitPatternMatch(pat, sv, st, exitB)
+		if !self.IsCurTerminated() { self.Terminate(IrTerm.Br(bodyB)) }
+
+		self.SwitchBlock(bodyB)
+		self.loopStack.Push(IrLoopCtx{ label: label; condBlock: condB; stepBlock: condB; exitBlock: exitB; deferMarkReg: lpMark })
+		_ = self.LowerBlock(body, "")
+		if !self.IsCurTerminated() { self.Terminate(IrTerm.Br(condB)) }
+		_ = self.loopStack.Pop()
+		self.PopLocalScope(savedScope)
+		self.SwitchBlock(exitB)
+	}
+
+	fun LowerCallArgRegs(var self, fm: *FuncMeta, paramOffset: I64, args: List[*ExprNode]) -> List[I64] {
+		let regs: List[I64] = []
+		let nParams = fm.decl.params.Len()
+		let hasVarArg = nParams > 0 && fm.decl.params[nParams - 1].isVariadic
+		if !hasVarArg {
+			var i = 0
+			for i < args.Len() {
+				let pIdx = paramOffset + i
+				if pIdx < fm.decl.params.Len() && fm.decl.params[pIdx].isVar {
+					let .(addr, _, _) = self.LowerLValueAddr(args[i])
+					regs.Push(addr)
+				} else {
+					let pType = if pIdx < fm.paramTypes.Len() { self.ResolveT(fm.paramTypes[pIdx]) } else { self.InferT(args[i]) }
+					regs.Push(self.LowerExpr(args[i], pType))
+				}
+				i += 1
+			}
+			return regs
+		}
+		let fixedCount = (nParams - 1) - paramOffset
+		var i = 0
+		for i < fixedCount && i < args.Len() {
+			let pIdx = paramOffset + i
+			if fm.decl.params[pIdx].isVar {
+				let .(addr, _, _) = self.LowerLValueAddr(args[i])
+				regs.Push(addr)
+			} else {
+				let pType = self.ResolveT(fm.paramTypes[pIdx])
+				regs.Push(self.LowerExpr(args[i], pType))
+			}
+			i += 1
+		}
+		let vType = self.ResolveT(fm.paramTypes[nParams - 1])
+		if i < args.Len() {
+			let isSpread = match *(args[i]) {
+				.Spread(_) => true
+				_ => false
+			}
+			if isSpread {
+				match *(args[i]) {
+					.Spread(sub) => regs.Push(self.LowerExpr(sub, vType))
+					_ => {}
+				}
+				return regs
+			}
+		}
+		let rest: List[*ExprNode] = []
+		for i < args.Len() {
+			rest.Push(args[i])
+			i += 1
+		}
+		regs.Push(self.LowerSeqLit(rest, vType))
+		regs
+	}
+
+	fun LowerDirectFuncMetaCall(var self, fm: *FuncMeta, argRegs: List[I64], expected: String) -> I64 {
+		self.EnqueueFunc(fm)
+		let retT = self.ResolveT(fm.retType)
+		let rk = self.KindOf(retT)
+		let rsz = self.SizeOfT(retT)
+		let dst = if retT == "Unit" { -1 } else { self.NewVReg(retT) }
+		if HasExternAttr(fm.decl.attrs) {
+			let sym = ExternSymbolName(fm.decl.attrs, fm.name)
+			let lib = ExternLibName(fm.decl.attrs)
+			let ak: List[IrValKind] = []
+			for r in argRegs {
+				if r >= 0 && r < self.curFunc.vregs.Len() {
+					ak.Push(self.curFunc.vregs[r].kind)
+				} else {
+					ak.Push(.I64)
+				}
+			}
+			self.Emit(IrInst.CallExtern(dst, sym, lib, argRegs, ak, rk, rsz, fm.decl.isCVarArgs))
+			if IrHasAttr(fm.decl.attrs, "NoReturn") {
+				self.Terminate(IrTerm.Unreachable)
+			}
+			return dst
+		}
+		self.Emit(IrInst.CallDirect(dst, fm.mangled, argRegs, rk, rsz))
+		if IrHasAttr(fm.decl.attrs, "NoReturn") {
+			self.Terminate(IrTerm.Unreachable)
+		}
+		self.EmitCoerce(dst, retT, expected)
+	}
+
+	fun LowerCall(var self, fullExpr: *ExprNode, callee: *ExprNode, targs: List[*TypeNode], args: List[*ExprNode], expected: String) -> I64 {
+		match *callee {
+			.OptField(optBase, mname) => {
+				return self.LowerOptWrap(fullExpr, optBase, "__opt_c", box ExprNode.Call(box ExprNode.Field(box ExprNode.Ident("__opt_c"), mname), targs, args), expected)
+			}
+			.ArrowField(aBase, mname) => {
+				let derefCallee = box ExprNode.Field(box ExprNode.Unary("*", aBase), mname)
+				return self.LowerCall(fullExpr, derefCallee, targs, args, expected)
+			}
+			.Ident(name) => {
+				if self.env.IsCStrCallee(callee) && args.Len() == 1 {
+					let sv = match *(args[0]) {
+						.StrLit(s) => s
+						_ => ""
+					}
+					let gsym = self.InternStr(sv)
+					let dst = self.NewVReg("RawPtr[CChar]")
+					self.Emit(IrInst.GlobalAddr(dst, gsym))
+					return dst
+				}
+				if (name == "Println" || name == "Print") && args.Len() == 1 {
+					let nlReg = self.NewVReg("Bool")
+					self.Emit(IrInst.ConstBool(nlReg, name == "Println"))
+					let at = self.InferT(args[0])
+					let av = self.LowerExpr(args[0], at)
+					if at == "String" {
+						self.Emit(IrInst.CallDirect(-1, "lin_print_str", [av, nlReg], .Void, 0))
+					} else if at == "Bool" {
+						self.Emit(IrInst.CallDirect(-1, "lin_print_bool", [av, nlReg], .Void, 0))
+					} else if at == "F32" || at == "F64" {
+						let fv = self.EmitCoerce(av, at, "F64")
+						self.Emit(IrInst.CallDirect(-1, "lin_print_f64", [fv, nlReg], .Void, 0))
+					} else {
+						let iv = self.EmitCoerce(av, at, "I64")
+						self.Emit(IrInst.CallDirect(-1, "lin_print_i64", [iv, nlReg], .Void, 0))
+					}
+					return -1
+				}
+				if name == "Assert" && args.Len() >= 1 {
+					let cond = self.LowerExpr(args[0], "Bool")
+					var msg = -1
+					if args.Len() > 1 {
+						msg = self.LowerExpr(args[1], "String")
+					} else {
+						let sym = self.InternStr("assertion failed")
+						msg = self.NewVReg("String")
+						self.Emit(IrInst.ConstStr(msg, sym, 16))
+					}
+					self.Emit(IrInst.CallDirect(-1, "lin_assert", [cond, msg], .Void, 0))
+					return -1
+				}
+				if (name == "SizeOf" || name == "AlignOf") && targs.Len() == 1 {
+					let rt = self.ResolveT(TypeNodeToStr(targs[0]))
+					let lay = self.prog.layouts[self.EnsureLayout(rt)]
+					let v = if name == "SizeOf" {
+						if lay.size > 0 { lay.size } else { 1 }
+					} else {
+						lay.align
+					}
+					let dst = self.NewVReg("I64")
+					self.Emit(IrInst.ConstInt(dst, v, .I64))
+					return self.EmitCoerce(dst, "I64", expected)
+				}
+				if name == "VolatileRead" && args.Len() == 1 {
+					let pt = self.InferT(args[0])
+					let pv = self.LowerExpr(args[0], pt)
+					let elemT = RawPtrElemType(pt)
+					let lay = self.prog.layouts[self.EnsureLayout(elemT)]
+					let dst = self.NewVReg(elemT)
+					if lay.size > 0 {
+						self.Emit(IrInst.RawLoad(dst, pv, 0, lay.kind, lay.size))
+					}
+					self.Emit(IrInst.InlineAsm("", "memory"))
+					return self.EmitCoerce(dst, elemT, expected)
+				}
+				if name == "VolatileWrite" && args.Len() == 2 {
+					let pt = self.InferT(args[0])
+					let pv = self.LowerExpr(args[0], pt)
+					let elemT = RawPtrElemType(pt)
+					let vv = self.LowerExpr(args[1], elemT)
+					let lay = self.prog.layouts[self.EnsureLayout(elemT)]
+					self.Emit(IrInst.InlineAsm("", "memory"))
+					if lay.size > 0 {
+						self.Emit(IrInst.RawStore(pv, 0, vv, lay.kind, lay.size))
+					}
+					self.Emit(IrInst.InlineAsm("", "memory"))
+					return -1
+				}
+				if name == "AtomicFence" {
+					self.Emit(IrInst.AtomicOp(-1, "fence", -1, -1, -1, .I64))
+					return -1
+				}
+				if name == "TypeName" && args.Len() == 1 {
+					let tn = self.InferT(args[0])
+					let sym = self.InternStr(tn)
+					let dst = self.NewVReg("String")
+					self.Emit(IrInst.ConstStr(dst, sym, tn.Len()))
+					return dst
+				}
+				if name == "TypeId" {
+					let targetT = if targs.Len() == 1 { self.ResolveT(TypeNodeToStr(targs[0])) } else { "Unit" }
+					let hex = IrTypeIdHex(targetT)
+					let dst = self.NewVReg("U64")
+					self.Emit(IrInst.ConstInt(dst, IrParseIntDigits(hex), .U64))
+					return self.EmitCoerce(dst, "U64", expected)
+				}
+				if name == "I64ToString" && args.Len() == 1 {
+					let iv = self.LowerExpr(args[0], "I64")
+					let dst = self.NewVReg("String")
+					self.Emit(IrInst.CallDirect(dst, "lin_i64_to_str", [iv], self.KindOf("String"), 24))
+					return dst
+				}
+				if name == "asm" && args.Len() >= 1 {
+					let tmpl = match *args[0] {
+						.StrLit(s) => s
+						_ => ""
+					}
+					let clob = if args.Len() >= 2 {
+						match *args[1] {
+							.StrLit(s) => s
+							_ => ""
+						}
+					} else {
+						""
+					}
+					self.Emit(IrInst.InlineAsm(tmpl, clob))
+					return -1
+				}
+				if self.locals.Has(name) {
+					let lt = self.locals.GetOr(name, "")
+					if IsFuncType(lt) || IsCFuncType(lt) {
+						return self.LowerFuncValCall(callee, lt, args, expected)
+					}
+				}
+				let hasNamedDirect = self.env.funcs.Has(name) || self.env.genericFuncs.Has(name) || (self.env.curModAlias != "" && (self.env.moduleFuncs.Has(self.env.curModAlias + "." + name) || self.env.genericFuncs.Has(self.env.curModAlias + "." + name)))
+				if !hasNamedDirect {
+					let calT = self.InferT(callee)
+					if IsCFuncType(calT) || IsFuncType(calT) {
+						return self.LowerFuncValCall(callee, calT, args, expected)
+					}
+				}
+				// Positional struct ctor
+				if !self.env.funcs.Has(name) && !self.env.genericFuncs.Has(name) && !(self.env.curModAlias != "" && self.env.moduleFuncs.Has(self.env.curModAlias + "." + name)) && (self.env.structs.Has(name) || self.env.genericStructs.Has(name) || self.env.selectiveTypes.Has(name) || (self.env.curModAlias != "" && self.env.structs.Has("mod_" + self.env.curModAlias + "_" + name))) {
+					let st = self.InferT(fullExpr)
+					let out = self.LowerStructPosInit(st, args)
+					return self.EmitCoerce(out, st, expected)
+				}
+				var fm = self.env.LookupMethod("", "")
+				let effTargs = self.SubstTypeNodes(targs)
+				if self.env.curModAlias != "" && self.env.moduleFuncs.Has(self.env.curModAlias + "." + name) {
+					fm = self.env.moduleFuncs.GetOr(self.env.curModAlias + "." + name, fm)
+				} else if self.env.curModAlias != "" && self.env.genericFuncs.Has(self.env.curModAlias + "." + name) {
+					fm = self.env.ResolveGenericFuncCall(self.env.curModAlias + "." + name, effTargs, args, self.locals)
+				} else if self.env.funcs.Has(name) {
+					fm = self.env.funcs.GetOr(name, fm)
+				} else if self.env.genericFuncs.Has(name) {
+					fm = self.env.ResolveGenericFuncCall(name, effTargs, args, self.locals)
+				}
+				if fm.name != "" {
+					let argRegs = self.LowerCallArgRegs(fm, 0, args)
+					return self.LowerDirectFuncMetaCall(fm, argRegs, expected)
+				}
+				-1
+			}
+			.Field(base, mname) => {
+				return self.LowerFieldCall(fullExpr, callee, base, mname, targs, args, expected)
+			}
+			_ => {
+				let calT = self.InferT(callee)
+				if IsFuncType(calT) || IsCFuncType(calT) {
+					return self.LowerFuncValCall(callee, calT, args, expected)
+				}
+				-1
+			}
+		}
+	}
+
+	fun LowerFuncValCall(var self, callee: *ExprNode, fnType: String, args: List[*ExprNode], expected: String) -> I64 {
+		let isCFunc = IsCFuncType(fnType)
+		let inner = if isCFunc { CFuncInnerType(fnType) } else { fnType }
+		let pTypes = FuncParamTypes(inner)
+		let retT = self.ResolveT(FuncRetType(inner))
+		let fv = self.LowerExpr(callee, fnType)
+		let argRegs: List[I64] = []
+		var i = 0
+		for i < args.Len() {
+			let pt = if i < pTypes.Len() { self.ResolveT(StripVarParam(pTypes[i])) } else { self.InferT(args[i]) }
+			if i < pTypes.Len() && FuncParamIsVar(pTypes[i]) {
+				let .(addr, _, _) = self.LowerLValueAddr(args[i])
+				argRegs.Push(addr)
+			} else {
+				argRegs.Push(self.LowerExpr(args[i], pt))
+			}
+			i += 1
+		}
+		let dst = if retT == "Unit" { -1 } else { self.NewVReg(retT) }
+		self.Emit(IrInst.CallIndirect(dst, fv, argRegs, self.KindOf(retT), self.SizeOfT(retT), isCFunc))
+		self.EmitCoerce(dst, retT, expected)
+	}
+
+	fun LowerBoundedGetOpt(var self, dataPtr: I64, lenReg: I64, idxReg: I64, et: String, expected: String) -> I64 {
+		let optT = self.ResolveT(self.env.WrapOption(et))
+		let outSlot = self.NewSlot("__get_" + I64ToString(self.seqCounter), optT, false)
+		self.seqCounter += 1
+		let someIdx = self.env.VariantIndex(optT, "Some")
+		let noneIdx = self.env.VariantIndex(optT, "None")
+		let zReg = self.NewVReg("I64")
+		self.Emit(IrInst.ConstInt(zReg, 0, .I64))
+		let geZero = self.NewVReg("Bool")
+		self.Emit(IrInst.Cmp(geZero, ">=", idxReg, zReg, .I64))
+		let chkHiB = self.NewBlock("get_hi")
+		let okB = self.NewBlock("get_ok")
+		let noneB = self.NewBlock("get_none")
+		let mergeB = self.NewBlock("get_merge")
+		self.Terminate(IrTerm.CondBr(geZero, chkHiB, noneB))
+		self.SwitchBlock(chkHiB)
+		let ltLen = self.NewVReg("Bool")
+		self.Emit(IrInst.Cmp(ltLen, "<", idxReg, lenReg, .I64))
+		self.Terminate(IrTerm.CondBr(ltLen, okB, noneB))
+		self.SwitchBlock(okB)
+		let esz = self.SizeOfT(et)
+		let stride = if esz > 0 { esz } else { 1 }
+		let elAddr = self.NewVReg("RawPtr[CVoid]")
+		self.Emit(IrInst.IndexAddr(elAddr, dataPtr, idxReg, stride))
+		let elVal = self.NewVReg(et)
+		if esz > 0 {
+			self.Emit(IrInst.Load(elVal, elAddr, 0, self.KindOf(et), esz))
+		}
+		let someV = self.BuildEnumValue(optT, someIdx, [elVal], [et])
+		let oA1 = self.NewVReg("RawPtr[CVoid]")
+		self.Emit(IrInst.SlotAddr(oA1, outSlot))
+		self.Emit(IrInst.Store(oA1, 0, someV, self.KindOf(optT), self.SizeOfT(optT)))
+		self.Terminate(IrTerm.Br(mergeB))
+		self.SwitchBlock(noneB)
+		let noneV = self.BuildEnumValue(optT, noneIdx, [], [])
+		let oA2 = self.NewVReg("RawPtr[CVoid]")
+		self.Emit(IrInst.SlotAddr(oA2, outSlot))
+		self.Emit(IrInst.Store(oA2, 0, noneV, self.KindOf(optT), self.SizeOfT(optT)))
+		self.Terminate(IrTerm.Br(mergeB))
+		self.SwitchBlock(mergeB)
+		let dst = self.NewVReg(optT)
+		let oA3 = self.NewVReg("RawPtr[CVoid]")
+		self.Emit(IrInst.SlotAddr(oA3, outSlot))
+		self.Emit(IrInst.Load(dst, oA3, 0, self.KindOf(optT), self.SizeOfT(optT)))
+		self.EmitCoerce(dst, optT, expected)
+	}
+
+	fun LowerBoundedSwap(var self, dataPtr: I64, lenReg: I64, i0: I64, i1: I64, et: String) {
+		self.Emit(IrInst.CallDirect(-1, "lin_list_check_bounds", [i0, lenReg], .Void, 0))
+		self.Emit(IrInst.CallDirect(-1, "lin_list_check_bounds", [i1, lenReg], .Void, 0))
+		let esz = self.SizeOfT(et)
+		if esz <= 0 { return }
+		let k = self.KindOf(et)
+		let a0 = self.NewVReg("RawPtr[CVoid]")
+		let a1 = self.NewVReg("RawPtr[CVoid]")
+		self.Emit(IrInst.IndexAddr(a0, dataPtr, i0, esz))
+		self.Emit(IrInst.IndexAddr(a1, dataPtr, i1, esz))
+		let v0 = self.NewVReg(et)
+		let v1 = self.NewVReg(et)
+		self.Emit(IrInst.Load(v0, a0, 0, k, esz))
+		self.Emit(IrInst.Load(v1, a1, 0, k, esz))
+		self.Emit(IrInst.Store(a0, 0, v1, k, esz))
+		self.Emit(IrInst.Store(a1, 0, v0, k, esz))
+	}
+
+	fun EmitValueLt(var self, aReg: I64, bReg: I64, et: String) -> I64 {
+		let rt = self.ResolveT(et)
+		if rt == "String" {
+			let cmpR = self.NewVReg("I64")
+			self.Emit(IrInst.CallDirect(cmpR, "lin_str_cmp", [aReg, bReg], .I64, 8))
+			let zr = self.NewVReg("I64")
+			self.Emit(IrInst.ConstInt(zr, 0, .I64))
+			let out = self.NewVReg("Bool")
+			self.Emit(IrInst.Cmp(out, "<", cmpR, zr, .I64))
+			return out
+		}
+		if self.env.HasTraitImpl(rt, "Ord") && !IsIntType(rt) && !IsFloatType(rt) && rt != "Bool" {
+			let fm = self.env.LookupMethod(rt, "Cmp")
+			self.EnqueueFunc(fm)
+			let recv = self.PrepareMethodRecv(aReg, rt, fm)
+			let ordT = self.ResolveT(fm.retType)
+			let ordR = self.NewVReg(ordT)
+			self.Emit(IrInst.CallDirect(ordR, fm.mangled, [recv, bReg], self.KindOf(ordT), self.SizeOfT(ordT)))
+			var tagReg = ordR
+			if self.prog.layouts[self.EnsureLayout(ordT)].isAggregate {
+				let oSlot = self.NewSlot("__cmp_" + I64ToString(self.seqCounter), ordT, false)
+				self.seqCounter += 1
+				let oAddr = self.NewVReg("RawPtr[CVoid]")
+				self.Emit(IrInst.SlotAddr(oAddr, oSlot))
+				self.Emit(IrInst.Store(oAddr, 0, ordR, self.KindOf(ordT), self.SizeOfT(ordT)))
+				tagReg = self.NewVReg("I32")
+				self.Emit(IrInst.Load(tagReg, oAddr, 0, .I32, 4))
+			}
+			let cVal = self.NewVReg("I32")
+			self.Emit(IrInst.ConstInt(cVal, 0, .I32))
+			let bDst = self.NewVReg("Bool")
+			self.Emit(IrInst.Cmp(bDst, "==", tagReg, cVal, .I32))
+			return bDst
+		}
+		let dst = self.NewVReg("Bool")
+		self.Emit(IrInst.Cmp(dst, "<", aReg, bReg, self.KindOf(rt)))
+		dst
+	}
+
+	fun LowerListSort(var self, listReg: I64, et: String) {
+		let esz = self.SizeOfT(et)
+		if esz <= 0 { return }
+		let ek = self.KindOf(et)
+		let dataPtr = self.NewVReg("RawPtr[CVoid]")
+		self.Emit(IrInst.GcLoad(dataPtr, listReg, 0, .RawPtr, 8))
+		let lenReg = self.NewVReg("I64")
+		self.Emit(IrInst.GcLoad(lenReg, listReg, 8, .I64, 8))
+		let iSlot = self.NewSlot("__sort_i_" + I64ToString(self.seqCounter), "I64", false)
+		let jSlot = self.NewSlot("__sort_j_" + I64ToString(self.seqCounter), "I64", false)
+		self.seqCounter += 1
+		let iA1 = self.NewVReg("RawPtr[CVoid]")
+		self.Emit(IrInst.SlotAddr(iA1, iSlot))
+		let oneR = self.NewVReg("I64")
+		self.Emit(IrInst.ConstInt(oneR, 1, .I64))
+		self.Emit(IrInst.Store(iA1, 0, oneR, .I64, 8))
+
+		let outerCond = self.NewBlock("sort_oc")
+		let outerBody = self.NewBlock("sort_ob")
+		let innerCond = self.NewBlock("sort_ic")
+		let innerCmp = self.NewBlock("sort_icmp")
+		let innerSwap = self.NewBlock("sort_isw")
+		let outerNext = self.NewBlock("sort_onx")
+		let sortDone = self.NewBlock("sort_done")
+
+		self.Terminate(IrTerm.Br(outerCond))
+		self.SwitchBlock(outerCond)
+		let iA2 = self.NewVReg("RawPtr[CVoid]")
+		self.Emit(IrInst.SlotAddr(iA2, iSlot))
+		let curI = self.NewVReg("I64")
+		self.Emit(IrInst.Load(curI, iA2, 0, .I64, 8))
+		let iLt = self.NewVReg("Bool")
+		self.Emit(IrInst.Cmp(iLt, "<", curI, lenReg, .I64))
+		self.Terminate(IrTerm.CondBr(iLt, outerBody, sortDone))
+
+		self.SwitchBlock(outerBody)
+		let jA1 = self.NewVReg("RawPtr[CVoid]")
+		self.Emit(IrInst.SlotAddr(jA1, jSlot))
+		self.Emit(IrInst.Store(jA1, 0, curI, .I64, 8))
+		self.Terminate(IrTerm.Br(innerCond))
+
+		self.SwitchBlock(innerCond)
+		let jA2 = self.NewVReg("RawPtr[CVoid]")
+		self.Emit(IrInst.SlotAddr(jA2, jSlot))
+		let curJ = self.NewVReg("I64")
+		self.Emit(IrInst.Load(curJ, jA2, 0, .I64, 8))
+		let zR = self.NewVReg("I64")
+		self.Emit(IrInst.ConstInt(zR, 0, .I64))
+		let jGt0 = self.NewVReg("Bool")
+		self.Emit(IrInst.Cmp(jGt0, ">", curJ, zR, .I64))
+		self.Terminate(IrTerm.CondBr(jGt0, innerCmp, outerNext))
+
+		self.SwitchBlock(innerCmp)
+		let jm1 = self.NewVReg("I64")
+		self.Emit(IrInst.BinOp(jm1, "-", curJ, oneR, .I64))
+		let aJ = self.NewVReg("RawPtr[CVoid]")
+		let aJm1 = self.NewVReg("RawPtr[CVoid]")
+		self.Emit(IrInst.IndexAddr(aJ, dataPtr, curJ, esz))
+		self.Emit(IrInst.IndexAddr(aJm1, dataPtr, jm1, esz))
+		let vJ = self.NewVReg(et)
+		let vJm1 = self.NewVReg(et)
+		self.Emit(IrInst.Load(vJ, aJ, 0, ek, esz))
+		self.Emit(IrInst.Load(vJm1, aJm1, 0, ek, esz))
+		let needSwap = self.EmitValueLt(vJ, vJm1, et)
+		self.Terminate(IrTerm.CondBr(needSwap, innerSwap, outerNext))
+
+		self.SwitchBlock(innerSwap)
+		self.Emit(IrInst.Store(aJ, 0, vJm1, ek, esz))
+		self.Emit(IrInst.Store(aJm1, 0, vJ, ek, esz))
+		let jA3 = self.NewVReg("RawPtr[CVoid]")
+		self.Emit(IrInst.SlotAddr(jA3, jSlot))
+		self.Emit(IrInst.Store(jA3, 0, jm1, .I64, 8))
+		self.Terminate(IrTerm.Br(innerCond))
+
+		self.SwitchBlock(outerNext)
+		let nxtI = self.NewVReg("I64")
+		self.Emit(IrInst.BinOp(nxtI, "+", curI, oneR, .I64))
+		let iA3 = self.NewVReg("RawPtr[CVoid]")
+		self.Emit(IrInst.SlotAddr(iA3, iSlot))
+		self.Emit(IrInst.Store(iA3, 0, nxtI, .I64, 8))
+		self.Terminate(IrTerm.Br(outerCond))
+
+		self.SwitchBlock(sortDone)
+	}
+
+	fun LowerMapKeysOrValues(var self, mapReg: I64, rt: String, isKeys: Bool) -> I64 {
+		let kt = self.ResolveT(MapKeyType(rt))
+		let vt = self.ResolveT(MapValType(rt))
+		let outElem = if isKeys { kt } else { vt }
+		let outListT = "List[" + outElem + "]"
+		let outList = self.LowerListNew(outListT, 4)
+		let capReg = self.NewVReg("I64")
+		self.Emit(IrInst.CallDirect(capReg, "lin_map_cap", [mapReg], .I64, 8))
+		let iSlot = self.NewSlot("__mkv_i_" + I64ToString(self.seqCounter), "I64", false)
+		let kSlot = self.NewSlot("__mkv_k_" + I64ToString(self.seqCounter), kt, false)
+		let vSlot = self.NewSlot("__mkv_v_" + I64ToString(self.seqCounter), vt, false)
+		self.seqCounter += 1
+		let iA1 = self.NewVReg("RawPtr[CVoid]")
+		self.Emit(IrInst.SlotAddr(iA1, iSlot))
+		let zR = self.NewVReg("I64")
+		self.Emit(IrInst.ConstInt(zR, 0, .I64))
+		self.Emit(IrInst.Store(iA1, 0, zR, .I64, 8))
+
+		let loopC = self.NewBlock("mkv_cond")
+		let loopB = self.NewBlock("mkv_body")
+		let pushB = self.NewBlock("mkv_push")
+		let stepB = self.NewBlock("mkv_step")
+		let doneB = self.NewBlock("mkv_done")
+		self.Terminate(IrTerm.Br(loopC))
+
+		self.SwitchBlock(loopC)
+		let iA2 = self.NewVReg("RawPtr[CVoid]")
+		self.Emit(IrInst.SlotAddr(iA2, iSlot))
+		let curI = self.NewVReg("I64")
+		self.Emit(IrInst.Load(curI, iA2, 0, .I64, 8))
+		let hasMore = self.NewVReg("Bool")
+		self.Emit(IrInst.Cmp(hasMore, "<", curI, capReg, .I64))
+		self.Terminate(IrTerm.CondBr(hasMore, loopB, doneB))
+
+		self.SwitchBlock(loopB)
+		let kAddr = self.NewVReg("RawPtr[CVoid]")
+		let vAddr = self.NewVReg("RawPtr[CVoid]")
+		self.Emit(IrInst.SlotAddr(kAddr, kSlot))
+		self.Emit(IrInst.SlotAddr(vAddr, vSlot))
+		let occR = self.NewVReg("Bool")
+		self.Emit(IrInst.CallDirect(occR, "lin_map_entry_at", [mapReg, curI, kAddr, vAddr], .Bool, 1))
+		self.Terminate(IrTerm.CondBr(occR, pushB, stepB))
+
+		self.SwitchBlock(pushB)
+		let srcAddr = if isKeys { kAddr } else { vAddr }
+		self.Emit(IrInst.CallDirect(-1, "lin_list_push_ptr", [outList, srcAddr], .Void, 0))
+		self.Terminate(IrTerm.Br(stepB))
+
+		self.SwitchBlock(stepB)
+		let oneR = self.NewVReg("I64")
+		self.Emit(IrInst.ConstInt(oneR, 1, .I64))
+		let nxtI = self.NewVReg("I64")
+		self.Emit(IrInst.BinOp(nxtI, "+", curI, oneR, .I64))
+		let iA3 = self.NewVReg("RawPtr[CVoid]")
+		self.Emit(IrInst.SlotAddr(iA3, iSlot))
+		self.Emit(IrInst.Store(iA3, 0, nxtI, .I64, 8))
+		self.Terminate(IrTerm.Br(loopC))
+
+		self.SwitchBlock(doneB)
+		outList
+	}
+
+	fun LowerStaticBuiltinTypeCall(var self, genT: String, mname: String, args: List[*ExprNode], expected: String) -> I64 {
+		if mname == "New" {
+			if IsChannelType(genT) && args.Len() == 1 {
+				let capR = self.LowerExpr(args[0], "I64")
+				return self.LowerChannelNew(genT, capR)
+			}
+			if IsMutexType(genT) && args.Len() == 1 {
+				return self.LowerMutexNew(MutexElemType(genT), args[0])
+			}
+			if IsAtomicPtrType(genT) && args.Len() == 1 {
+				let dst = self.NewVReg(genT)
+				let pv = self.LowerExpr(args[0], "RawPtr[CVoid]")
+				self.Emit(IrInst.Cast(dst, pv, .RawPtr, .I64))
+				return dst
+			}
+			return self.LowerContainerStaticNew(genT)
+		}
+		if mname == "Null" && (IsRawPtrType(genT) || IsCFuncType(genT) || IsAtomicPtrType(genT)) {
+			let dst = self.NewVReg(genT)
+			self.Emit(IrInst.ConstNull(dst, .RawPtr))
+			return dst
+		}
+		if mname == "FromAddr" && (IsRawPtrType(genT) || IsCFuncType(genT)) && args.Len() == 1 {
+			let av = self.LowerExpr(args[0], "I64")
+			let dst = self.NewVReg(genT)
+			self.Emit(IrInst.Cast(dst, av, .I64, .RawPtr))
+			return self.EmitCoerce(dst, genT, expected)
+		}
+		if mname == "Alloc" && IsRawPtrType(genT) && args.Len() == 1 {
+			let cnt = self.LowerExpr(args[0], "I64")
+			let elem = self.ResolveT(RawPtrElemType(genT))
+			let esz = if elem == "CVoid" || elem == "Unit" { 1 } else {
+				let s = self.SizeOfT(elem)
+				if s > 0 { s } else { 1 }
+			}
+			var bytesR = cnt
+			if esz != 1 {
+				let szR = self.NewVReg("I64")
+				self.Emit(IrInst.ConstInt(szR, esz, .I64))
+				bytesR = self.NewVReg("I64")
+				self.Emit(IrInst.BinOp(bytesR, "*", cnt, szR, .I64))
+			}
+			let dst = self.NewVReg(genT)
+			self.Emit(IrInst.CallDirect(dst, "lin_raw_alloc", [bytesR], .RawPtr, 8))
+			return self.EmitCoerce(dst, genT, expected)
+		}
+		if mname == "Zero" && IsArrayType(genT) {
+			let slot = self.NewSlot("__arrz_" + I64ToString(self.seqCounter), genT, false)
+			self.seqCounter += 1
+			let aAddr = self.NewVReg("RawPtr[CVoid]")
+			self.Emit(IrInst.SlotAddr(aAddr, slot))
+			let lay = self.prog.layouts[self.EnsureLayout(genT)]
+			self.Emit(IrInst.ZeroMem(aAddr, lay.size))
+			let out = self.NewVReg(genT)
+			self.Emit(IrInst.Load(out, aAddr, 0, lay.kind, lay.size))
+			return out
+		}
+		-1
+	}
+
+}
