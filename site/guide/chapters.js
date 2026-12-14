@@ -509,8 +509,8 @@ window.LIN_GUIDE_CHAPTERS = [
           h: "When to Use unsafe & Raw Pointers",
           blocks: [
             { p: "95% of application code never needs <code>unsafe</code>. It exists for the remaining 5%: calling C libraries, writing custom allocators, or squeezing maximum speed out of raw memory buffers." },
-            { p: "Inside an <code>unsafe { ... }</code> block, you can allocate, dereference, and index raw pointers <code>*T</code> (sugar for <code>Ptr[T]</code>, with <code>Ptr.Alloc</code> / <code>Ptr.Free</code> / <code>Ptr.Null</code> / <code>Ptr.IsNull</code>, single-level <code>p.field</code> access, <code>&amp;x</code>, and safe <code>as</code> casts between <code>*T</code> and integer addresses):" },
-            { code: "lin", title: "raw_ptr.lin", src: "pub fun Main() -> I64 {\n\tunsafe {\n\t\tlet p: *I64 = Ptr.Alloc(2)\n\t\tp[0] = 42\n\t\tp[1] = 100\n\t\tPrintln(\"sum = ${p[0] + p[1]}\")\n\t\tPtr.Free(p)\n\t}\n\t0\n}" }
+            { p: "Inside an <code>unsafe { ... }</code> block, you can dereference and index raw pointers <code>*T</code> (sugar for <code>Ptr[T]</code>, with <code>Ptr.Null</code> / <code>Ptr.IsNull</code>, single-level <code>p.field</code> access, <code>&amp;x</code>, safe <code>as</code> casts between <code>*T</code> and integer addresses, and unmanaged OS heap allocation via <code>std.alloc</code>):" },
+            { code: "lin", title: "raw_ptr.lin", src: "import std.alloc\n\npub fun Main() -> I64 {\n\tunsafe {\n\t\tlet p = alloc.Alloc[I64](2)\n\t\tp[0] = 42\n\t\tp[1] = 100\n\t\tPrintln(\"sum = ${p[0] + p[1]}\")\n\t\talloc.Free(p)\n\t}\n\t0\n}" }
           ]
         },
         {
@@ -556,8 +556,8 @@ window.LIN_GUIDE_CHAPTERS = [
           h: "何时使用 unsafe 与裸指针",
           blocks: [
             { p: "日常 95% 的业务代码都不需要碰 <code>unsafe</code>。它只服务于剩下 5% 的场景：调用 C 动态库、手写内存分配器，或在性能热点中直接操作原始内存缓冲区。" },
-            { p: "在 <code>unsafe { ... }</code> 块内，可以分配、解引用并按步长索引裸指针 <code>*T</code>（<code>Ptr[T]</code> 的语法糖，支持 <code>Ptr.Alloc</code> / <code>Ptr.Free</code> / <code>Ptr.Null</code> / <code>Ptr.IsNull</code>、单层 <code>p.field</code> 成员访问、<code>&amp;x</code> 取址，以及安全的 <code>as</code> 指针/地址互转）：" },
-            { code: "lin", title: "raw_ptr.lin", src: "pub fun Main() -> I64 {\n\tunsafe {\n\t\tlet p: *I64 = Ptr.Alloc(2)\n\t\tp[0] = 42\n\t\tp[1] = 100\n\t\tPrintln(\"sum = ${p[0] + p[1]}\")\n\t\tPtr.Free(p)\n\t}\n\t0\n}" }
+            { p: "在 <code>unsafe { ... }</code> 块内，可以解引用并按步长索引裸指针 <code>*T</code>（<code>Ptr[T]</code> 的语法糖，支持 <code>Ptr.Null</code> / <code>Ptr.IsNull</code>、单层 <code>p.field</code> 成员访问、<code>&amp;x</code> 取址、安全的 <code>as</code> 指针/地址互转，以及通过 <code>std.alloc</code> 进行非托管 OS 堆分配与释放）：" },
+            { code: "lin", title: "raw_ptr.lin", src: "import std.alloc\n\npub fun Main() -> I64 {\n\tunsafe {\n\t\tlet p = alloc.Alloc[I64](2)\n\t\tp[0] = 42\n\t\tp[1] = 100\n\t\tPrintln(\"sum = ${p[0] + p[1]}\")\n\t\talloc.Free(p)\n\t}\n\t0\n}" }
           ]
         },
         {
