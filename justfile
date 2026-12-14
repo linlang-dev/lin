@@ -1,10 +1,10 @@
 set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
 
-bootstrap_ver := "0.7.0"
+bootstrap_ver := "0.8.0"
 bootstrap_base_url := "https://github.com/mogud/lin/releases/download/" + bootstrap_ver
-bootstrap_sha_win_x64 := "2d06241e8a91fe8df45860a3e3a45490ac48fa41d77c02afe2f627ed4f9a2827"
-bootstrap_sha_linux_x64 := "7058e7d0e3195f822dcf1b552603a7ece151f51b24302391840caff0427d7201"
-bootstrap_sha_macos_arm64 := "3ab0e3d1949d77afb227e6991700c7e8f06d9aa0cfbf4c67fd3bd8b472e5fdca"
+bootstrap_sha_win_x64 := "7a795d399fd32eebd5b08573de78b7bff5b0b4d12a7db81315430e6216e0d56c"
+bootstrap_sha_linux_x64 := "d64f20faa6ce0d954047358e70f63c9ceb9b301dc0243d7a8b2eb7aaca4c6923"
+bootstrap_sha_macos_arm64 := "9620be997d6781c5afdf33879891e55c94f7269cd798635820893d0622101f45"
 
 default:
     @just --list
