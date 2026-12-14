@@ -141,6 +141,9 @@
   - **目标约束**：`pin (...)` 仅接收含 GC 托管存储的对象（`*T`、`String`、`List[T]`、`Map`、`Set`、`Channel`/`Mutex`/`Task`、`dyn`/闭包及包含这些字段的复合类型）；禁止对标量、`RawPtr`、`CFunc`、纯值复合类型调用（`SEM010`），并禁止直接 `pin (slice)`（`Slice[T]` 为非持有视图且无独立宿主头，需改为 `pin` 其宿主容器，`SEM040`）。
   - **`.AsRawPtr()` 与裸机原语**：`*T`、`String`、`List[T]` 调用 `.AsRawPtr()` 必须在 `unsafe` 且处于 `pin (...)` 作用域内（`SEM040`）；局部栈 `Array[T, N].AsRawPtr()` 仅需 `unsafe`（若宿主来自 `*T` 堆对象内部字段仍须在 `pin` 内）；移除无独立宿主追踪的 `Slice[T].AsRawPtr()`。内嵌汇编 `asm("...")` / `asm("...", "memory")` 强制在 `unsafe` 内调用且满足 `@NoGC`，各原生后端（x86_64 / ARM64 / Cortex-M / RISC-V）按受控指令表直接发射真实机器码（`nop`/`pause`/`yield`/`mfence`/`dmb`/`dsb`/`isb`/`fence`/`wfi`/`wfe`/`cpsid i`/`cpsie i`/`cli`/`sti`/`ebreak`/`bkpt`/`mret`、空屏障 `""` 以及 `.byte`/`.hword`/`.word` 原始指令编码逃生舱），不支持的汇编文本编译期报错；标准无 GC 基础库 `core` 提供 `core.arch`（CPU 原语与可嵌套临界区 `EnterCritical`/`ExitCritical`）与 `core.mmio`（`Reg8`/`Reg16`/`Reg32`/`Reg64`/`RoReg32`/`WoReg32` volatile 寄存器与位域封装）。
   - **裸机中断与布局注解**：`@Interrupt("SysTick")` / `@Interrupt("IRQ0")` / `@Interrupt(15)` 声明无参无返回值且隐含 `@NoGC` 的中断处理函数（Cortex-M 自动填充向量表与默认 `Default_Handler`，RV32/RV64 自动安装 `mtvec`、全量保存恢复 caller-saved 通用寄存器与 `f0`/`f1` 并以 `mret` 返回）；`@Align(N)`（2 的幂）控制 `struct` 与全局变量对齐；`@Section(".rodata" / ".ramfunc")` 控制段放置；`lin build --bare` 输出 Flash/RAM 占用摘要并在超限时报错。
+  - **编译期资源嵌入 `@Embed`**：支持在顶层 `const` 上声明 `@Embed("path")` / `@Embed("path", optional: true)`（省略 `=` 初始值），路径相对当前源文件且禁止绝对路径与 `..` 越界，并自动联动构建/测试缓存失效与 `@When` 条件裁剪（未命中分支不读盘）：
+    - **L1（单文件，全模式含 `bare` 通用）**：`const S: String` / `const B: Slice[U8]` 直接落 `.rodata`（裸机零拷贝进 Flash）。
+    - **L2（目录 / glob 只读文件系统，零 GC）**：`@Embed("assets")` / `@Embed("assets/**/*.txt")` 绑定至内建 `EmbedFS`，打包为单一 `.rodata` 只读索引块，提供 `@NoGC` 的 `Len()` / `Has(path)` / `Get(path) -> Option[Slice[U8]]` / `PathBytesAt(idx)`（非 `bare` 模式额外提供 `GetString(path)` / `PathAt(idx)`）。
 
 ## 8. 硬红线（严禁引入核心编译器）
 
