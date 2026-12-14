@@ -12,7 +12,7 @@
     "F32", "F64", "Bool", "Char", "String", "StringBuilder", "Unit", "Any",
     "Option", "Result", "List", "Map", "Set", "Array", "Slice", "Seq",
     "MutSeq", "Channel", "Sender", "Receiver", "Task", "Mutex", "Once",
-    "Lazy", "RawPtr", "CFunc", "CChar", "CInt", "CSize", "CVoid"
+    "Lazy", "Ptr", "CFunc", "CChar", "CInt", "CSize", "CVoid"
   ]);
 
   const UI = {

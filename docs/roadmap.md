@@ -61,9 +61,9 @@
 目标：补齐实用标准库，引入显式隔离的底层能力，为纯 Lin Runtime 与零外部工具链跨平台交叉编译铺路。
 
 - [x] 高频标准库扩充（`std.strings`、`std.time`、`std.net` 等）
-- [x] 底层逃生舱：`RawPtr[T]`、`unsafe { ... }`、`Pin`、`@NoGC`、`@Extern`/`@ReprC` 与内嵌 `asm`
+- [x] 底层逃生舱：`*T`、`unsafe { ... }`、`Pin`、`@NoGC`、`@Extern`/`@ReprC` 与内嵌 `asm`
 - [x] 用纯 Lin 重写 Runtime（Mark-Sweep GC / 并发 / OS 适配）
-- [x] 语言表面补齐与语法闭环（`?T`/`T ! E`/`?.`/`?[i]`/`??`/`try`、`_ =`、上下文 `type`/`internal`、`import { A as B }`、`label: for`、`///`/`//!`、`b'...'`/`b"..."`、`.0.1` 拆分、`Array`/`Slice` `[a..b]`、`box` 托管分配与 `unsafe &`/`*`/`RawPtr` 运算）
+- [x] 语言表面补齐与语法闭环（`?T`/`T ! E`/`?.`/`?[i]`/`??`/`try`、`_ =`、上下文 `type`/`internal`、`import { A as B }`、`label: for`、`///`/`//!`、`b'...'`/`b"..."`、`.0.1` 拆分、`Array`/`Slice` `[a..b]`、`box` 托管分配与 `unsafe &`/`*` 指针运算）
 - [x] 模式匹配、解构与安全边界闭环（`match` 穷尽性/`|`/`if` 守卫/序列模式、`if let`/`for let`、`let` 解构、`for` 扩充与栈源 `Slice` 不逃逸校验）
 - [x] 泛型、`Trait` 与运算符闭合（有限制泛型 Trait、`def[T]` 闭环、方法完整性校验与默认方法、`Func(var T)`、同类型运算符 Trait、`enum(Int)`、`def const`、`@When def` 与 `@Attribute` `targets`）
 - [x] 标准库与并发原语升级（`Hash`/`Close` 实装、`Seq[T]`、`MutSeq[T]`、`Once[T]`、`std.alloc`、`spawn -> Task[T]`、`Sender`/`Receiver`/`Channel` 与 `<-` / `TryRecv` / `TrySend`）
