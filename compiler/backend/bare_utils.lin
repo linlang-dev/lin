@@ -1,0 +1,254 @@
+//! Shared bare-metal ELF32 symbol table (`.symtab`/`.strtab`) and Intel HEX (`.hex`) emitters.
+
+pub struct BareSym {
+	pub name: String
+	pub addr: I64
+	pub size: I64
+	pub shndx: I64 // 1 = .text, 2 = .rodata, 3 = .data
+	pub isFunc: Bool
+}
+
+fun HexNibble(v: I64) -> U8 {
+	let n = v & 0xF
+	if n < 10 { (b'0' as I64 + n) as U8 } else { (b'A' as I64 + (n - 10)) as U8 }
+}
+
+fun AppendHexByte(sb: StringBuilder, b: I64) {
+	sb.AppendByte(HexNibble((b >> 4) & 0xF))
+	sb.AppendByte(HexNibble(b & 0xF))
+}
+
+fun AppendHexU16(sb: StringBuilder, v: I64) {
+	AppendHexByte(sb, (v >> 8) & 0xFF)
+	AppendHexByte(sb, v & 0xFF)
+}
+
+fun AppendIhexRecord(sb: StringBuilder, recType: I64, addr16: I64, payload: List[U8]) {
+	let cnt = payload.Len()
+	sb.AppendByte(b':')
+	AppendHexByte(sb, cnt)
+	AppendHexU16(sb, addr16)
+	AppendHexByte(sb, recType)
+	var sum = cnt + ((addr16 >> 8) & 0xFF) + (addr16 & 0xFF) + recType
+	for b in payload {
+		let bv = b as I64
+		AppendHexByte(sb, bv)
+		sum += bv
+	}
+	let cksum = (-sum) & 0xFF
+	AppendHexByte(sb, cksum)
+	sb.AppendByte(b'\n')
+}
+
+/// Encodes a contiguous firmware image at `baseAddr` into standard Intel HEX (32-bit I32HEX).
+pub fun EmitIntelHex(baseAddr: I64, data: List[U8]) -> String {
+	let sb = StringBuilder.New()
+	var lastHi = -1
+	var i = 0
+	for i < data.Len() {
+		let curAddr = baseAddr + i
+		let hi = (curAddr >> 16) & 0xFFFF
+		if hi != lastHi {
+			let ela: List[U8] = [((hi >> 8) & 0xFF) as U8, (hi & 0xFF) as U8]
+			AppendIhexRecord(sb, 4, 0, ela) // Extended Linear Address
+			lastHi = hi
+		}
+		let lo = curAddr & 0xFFFF
+		var chunk = data.Len() - i
+		if chunk > 16 { chunk = 16 }
+		// Do not cross a 64 KiB boundary in a single data record
+		if lo + chunk > 0x10000 { chunk = 0x10000 - lo }
+		let rec: List[U8] = []
+		var j = 0
+		for j < chunk {
+			rec.Push(data[i + j])
+			j += 1
+		}
+		AppendIhexRecord(sb, 0, lo, rec)
+		i += chunk
+	}
+	let empty: List[U8] = []
+	AppendIhexRecord(sb, 1, 0, empty) // EOF
+	sb.Build()
+}
+
+/// Builds a complete little-endian ELF32 executable with PT_LOAD segments and section headers
+/// (`.text`, `.rodata`, `.data`, `.symtab`, `.strtab`, `.shstrtab`) so GDB/objdump/size work out of the box.
+pub fun BuildBareElf32(machine: I64, flags: I64, entryVA: I64, textVA: I64, textBytes: List[U8], rodataOffInFlash: I64, rodataBytes: List[U8], dataVA: I64, dataLmaVA: I64, dataBytes: List[U8], syms: List[BareSym]) -> List[U8] {
+	// Combine flash image: .text + pad + .rodata + pad + .data (LMA copy for true hardware flash)
+	var flash = NatBuf.New()
+	for b in textBytes { flash.bytes.Push(b) }
+	for flash.Len() < rodataOffInFlash { flash.Emit8(0) }
+	for b in rodataBytes { flash.bytes.Push(b) }
+	let dataLmaOffInFlash = dataLmaVA - textVA
+	if dataBytes.Len() > 0 {
+		for flash.Len() < dataLmaOffInFlash { flash.Emit8(0) }
+		for b in dataBytes { flash.bytes.Push(b) }
+	}
+
+	let hasData = dataBytes.Len() > 0
+	let phCount: I64 = if hasData { 2 } else { 1 }
+	let ehdrSize: I64 = 52
+	let phdrSize: I64 = 32
+	let flashFileOff: I64 = NatAlignUp(ehdrSize + phCount * phdrSize, 16)
+	let dataFileOff: I64 = flashFileOff + dataLmaOffInFlash
+
+	// Build .shstrtab
+	var shstrtab = NatBuf.New()
+	shstrtab.Emit8(0) // index 0 = ""
+	let shNameText = shstrtab.Len()
+	shstrtab.EmitCStr(".text")
+	let shNameRodata = shstrtab.Len()
+	shstrtab.EmitCStr(".rodata")
+	let shNameData = shstrtab.Len()
+	shstrtab.EmitCStr(".data")
+	let shNameSymtab = shstrtab.Len()
+	shstrtab.EmitCStr(".symtab")
+	let shNameStrtab = shstrtab.Len()
+	shstrtab.EmitCStr(".strtab")
+	let shNameShstrtab = shstrtab.Len()
+	shstrtab.EmitCStr(".shstrtab")
+
+	// Build .strtab and .symtab (Elf32_Sym = 16 bytes each)
+	var strtab = NatBuf.New()
+	strtab.Emit8(0) // index 0 = ""
+	var symtab = NatBuf.New()
+	// Entry 0: STN_UNDEF (16 zero bytes)
+	symtab.EmitZeros(16)
+	for s in syms {
+		let nameOff = strtab.Len()
+		strtab.EmitCStr(s.name)
+		symtab.Emit32LE(nameOff)                          // st_name
+		symtab.Emit32LE(s.addr)                           // st_value
+		symtab.Emit32LE(s.size)                           // st_size
+		let stInfo = (1 << 4) | (if s.isFunc { 2 } else { 1 }) // STB_GLOBAL | (STT_FUNC / STT_OBJECT)
+		symtab.Emit8(stInfo)                              // st_info
+		symtab.Emit8(0)                                   // st_other
+		symtab.Emit16LE(s.shndx)                          // st_shndx
+	}
+
+	let symtabFileOff = NatAlignUp(flashFileOff + flash.Len(), 4)
+	let strtabFileOff = symtabFileOff + symtab.Len()
+	let shstrtabFileOff = strtabFileOff + strtab.Len()
+	let shoff = NatAlignUp(shstrtabFileOff + shstrtab.Len(), 4)
+	// Sections:
+	// 0: NULL
+	// 1: .text
+	// 2: .rodata
+	// 3: .data
+	// 4: .symtab
+	// 5: .strtab
+	// 6: .shstrtab
+	let shnum = 7
+	let shstrndx = 6
+
+	var elf = NatBuf.New()
+	// ELF32 Header (52 bytes)
+	elf.Emit8(0x7F); elf.Emit8(b'E'); elf.Emit8(b'L'); elf.Emit8(b'F')
+	elf.Emit8(1) // ELFCLASS32
+	elf.Emit8(1) // ELFDATA2LSB
+	elf.Emit8(1) // EV_CURRENT
+	elf.Emit8(0) // ELFOSABI_NONE
+	elf.EmitZeros(8)
+	elf.Emit16LE(2)        // ET_EXEC
+	elf.Emit16LE(machine)  // EM_ARM=40 / EM_RISCV=243
+	elf.Emit32LE(1)        // EV_CURRENT
+	elf.Emit32LE(entryVA)  // e_entry
+	elf.Emit32LE(ehdrSize) // e_phoff
+	elf.Emit32LE(shoff)    // e_shoff
+	elf.Emit32LE(flags)    // e_flags
+	elf.Emit16LE(ehdrSize) // e_ehsize
+	elf.Emit16LE(phdrSize) // e_phentsize
+	elf.Emit16LE(phCount)  // e_phnum
+	elf.Emit16LE(40)       // e_shentsize
+	elf.Emit16LE(shnum)    // e_shnum
+	elf.Emit16LE(shstrndx) // e_shstrndx
+
+	// PT_LOAD 0: Flash (.text + .rodata; ends before .data LMA so PT_LOAD 1 p_paddr does not overlap)
+	let flashCodeRodataSz = if hasData { dataLmaOffInFlash } else { flash.Len() }
+	elf.Emit32LE(1)
+	elf.Emit32LE(flashFileOff)
+	elf.Emit32LE(textVA)
+	elf.Emit32LE(textVA)
+	elf.Emit32LE(flashCodeRodataSz)
+	elf.Emit32LE(flashCodeRodataSz)
+	elf.Emit32LE(5) // PF_R | PF_X
+	elf.Emit32LE(16)
+
+	// PT_LOAD 1 (optional): RAM (.data VMA, p_paddr = dataLmaVA)
+	if hasData {
+		elf.Emit32LE(1)
+		elf.Emit32LE(dataFileOff)
+		elf.Emit32LE(dataVA)
+		elf.Emit32LE(dataLmaVA)
+		elf.Emit32LE(dataBytes.Len())
+		elf.Emit32LE(dataBytes.Len())
+		elf.Emit32LE(6) // PF_R | PF_W
+		elf.Emit32LE(16)
+	}
+
+	// Flash payload
+	elf.AlignTo(flashFileOff, 0)
+	for b in flash.bytes { elf.bytes.Push(b) }
+
+	// .symtab, .strtab, .shstrtab
+	elf.AlignTo(symtabFileOff, 0)
+	for b in symtab.bytes { elf.bytes.Push(b) }
+	for b in strtab.bytes { elf.bytes.Push(b) }
+	for b in shstrtab.bytes { elf.bytes.Push(b) }
+
+	// Section Header Table (7 * 40 bytes)
+	elf.AlignTo(shoff, 0)
+	// [0] SHT_NULL
+	elf.EmitZeros(40)
+	// [1] .text (SHT_PROGBITS=1, SHF_ALLOC|SHF_EXECINSTR=6)
+	elf.Emit32LE(shNameText)
+	elf.Emit32LE(1)
+	elf.Emit32LE(6)
+	elf.Emit32LE(textVA)
+	elf.Emit32LE(flashFileOff)
+	elf.Emit32LE(textBytes.Len())
+	elf.Emit32LE(0); elf.Emit32LE(0); elf.Emit32LE(4); elf.Emit32LE(0)
+	// [2] .rodata (SHT_PROGBITS=1, SHF_ALLOC=2)
+	elf.Emit32LE(shNameRodata)
+	elf.Emit32LE(1)
+	elf.Emit32LE(2)
+	elf.Emit32LE(textVA + rodataOffInFlash)
+	elf.Emit32LE(flashFileOff + rodataOffInFlash)
+	elf.Emit32LE(rodataBytes.Len())
+	elf.Emit32LE(0); elf.Emit32LE(0); elf.Emit32LE(4); elf.Emit32LE(0)
+	// [3] .data (SHT_PROGBITS=1, SHF_ALLOC|SHF_WRITE=3)
+	elf.Emit32LE(shNameData)
+	elf.Emit32LE(1)
+	elf.Emit32LE(3)
+	elf.Emit32LE(dataVA)
+	elf.Emit32LE(if hasData { dataFileOff } else { flashFileOff })
+	elf.Emit32LE(dataBytes.Len())
+	elf.Emit32LE(0); elf.Emit32LE(0); elf.Emit32LE(4); elf.Emit32LE(0)
+	// [4] .symtab (SHT_SYMTAB=2, sh_link=5 (.strtab), sh_info=1 (first global), sh_entsize=16)
+	elf.Emit32LE(shNameSymtab)
+	elf.Emit32LE(2)
+	elf.Emit32LE(0)
+	elf.Emit32LE(0)
+	elf.Emit32LE(symtabFileOff)
+	elf.Emit32LE(symtab.Len())
+	elf.Emit32LE(5); elf.Emit32LE(1); elf.Emit32LE(4); elf.Emit32LE(16)
+	// [5] .strtab (SHT_STRTAB=3)
+	elf.Emit32LE(shNameStrtab)
+	elf.Emit32LE(3)
+	elf.Emit32LE(0)
+	elf.Emit32LE(0)
+	elf.Emit32LE(strtabFileOff)
+	elf.Emit32LE(strtab.Len())
+	elf.Emit32LE(0); elf.Emit32LE(0); elf.Emit32LE(1); elf.Emit32LE(0)
+	// [6] .shstrtab (SHT_STRTAB=3)
+	elf.Emit32LE(shNameShstrtab)
+	elf.Emit32LE(3)
+	elf.Emit32LE(0)
+	elf.Emit32LE(0)
+	elf.Emit32LE(shstrtabFileOff)
+	elf.Emit32LE(shstrtab.Len())
+	elf.Emit32LE(0); elf.Emit32LE(0); elf.Emit32LE(1); elf.Emit32LE(0)
+
+	elf.bytes
+}
