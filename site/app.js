@@ -7,17 +7,18 @@ const EXAMPLES = {
 
 fun Handle(req: http.Request) -> http.Response {
 \tmatch req.path {
-\t\t"/health" => http.Text(200, "ok")
-\t\t_ => http.Json(200, "{\\"lang\\":\\"Lin\\",\\"mode\\":\\"full-stack\\"}")
+\t\t"/health" => http.Response.Ok("ok")
+\t\t_ => http.Response.Json("{\\"lang\\":\\"Lin\\",\\"mode\\":\\"full-stack\\"}")
 \t}
 }
 
 pub fun Main() -> I64 {
-\tlet srv = try http.Server.Listen("0.0.0.0:8080")
 \tPrintln("HTTP/1.1 listening on :8080")
 \t// Each connection runs on a lightweight M:N coroutine
-\t_ = srv.Serve(Handle)
-\t0
+\tmatch http.Serve("0.0.0.0", 8080, Handle) {
+\t\t.Ok(_) => 0
+\t\t.Err(e) => { Println("serve error: " + e); 1 }
+\t}
 }`
   },
   hotfix: {
@@ -26,7 +27,7 @@ pub fun Main() -> I64 {
     out: "AOT=30 -> LoadPatch(fix_v2.lbc, 6KB) -> HOT=210 (UI reloaded)",
     code: `import std.hot
 
-pub var gGold: I64 = 150
+pub unsafe var gGold: I64 = 150
 
 // Runs at full AOT speed; patched cleanly via .lbc bytecode
 pub fun CalcDamage(atk: I64, crit: Bool) -> I64 {
@@ -34,10 +35,13 @@ pub fun CalcDamage(atk: I64, crit: Bool) -> I64 {
 }
 
 pub fun Main() -> I64 {
-\thot.OnReload(fun(rep: *hot.HotReport) { Println("UI refreshed -> patch #\${rep.patchId}") })
+\thot.OnReload((rep: *hot.HotReport) => {
+\t\tPrintln("UI refreshed -> patch #\${rep.patchId}")
+\t})
 \tPrintln("before: \${CalcDamage(30, false)}")
 \t_ = hot.LoadPatchFile("fix_v2.lbc")
-\tPrintln("after:  \${CalcDamage(30, false)}, gold=\${gGold}")
+\tlet gold = unsafe { gGold }
+\tPrintln("after:  \${CalcDamage(30, false)}, gold=\${gold}")
 \t0
 }`
   },
