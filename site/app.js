@@ -317,7 +317,7 @@ for x in nums {
   bentoHot: `import std.hot
 
 // Register UI reload hook & apply delta .lbc patch live
-hot.OnReload(fun(rep: ^hot.HotReport) {
+hot.OnReload((rep: ^hot.HotReport) => {
 \tRefreshHud(rep.patchId)
 })
 

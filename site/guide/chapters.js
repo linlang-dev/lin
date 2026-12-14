@@ -258,14 +258,14 @@ window.LIN_GUIDE_CHAPTERS = [
       sections: [
         {
           id: "value-vs-box",
-          h: "Value Semantics vs. Heap Objects (box / *T)",
+          h: "Value Semantics vs. Heap Objects (box / ^T)",
           blocks: [
-            { p: "One of the most important concepts in Lin is the difference between a <strong>value</strong> (<code>T</code>) and a <strong>GC-managed heap reference</strong> (<code>*T</code>):" },
+            { p: "One of the most important concepts in Lin is the difference between a <strong>value</strong> (<code>T</code>) and a <strong>GC-managed heap reference</strong> (<code>^T</code>):" },
             { ul: [
               "<strong>Plain <code>struct</code> values live inline (on the stack or inside another struct)</strong> and are copied when assigned or passed. Great for points, colors, configs, and small data — zero heap allocation!",
-              "<strong><code>box Expr</code> allocates a value on the GC heap and returns a reference <code>*T</code>.</strong> Multiple variables can share the same <code>*T</code>, mutate it, or build recursive structures like trees and linked lists. The GC cleans it up automatically when nothing references it."
+              "<strong><code>box Expr</code> allocates a value on the GC heap and returns a reference <code>^T</code>.</strong> Multiple variables can share the same <code>^T</code>, mutate it, or build recursive structures like trees and linked lists. The GC cleans it up automatically when nothing references it."
             ]},
-            { code: "lin", title: "value_vs_box.lin", src: "struct Point { pub x: I64; pub y: I64 }\n\npub fun Main() -> I64 {\n\t// Value copy: changing p2 does NOT affect p1\n\tvar p1 = Point{ x: 1; y: 2 }\n\tvar p2 = p1\n\tp2.x = 99\n\tPrintln(\"value: p1.x=${p1.x}, p2.x=${p2.x}\") // 1, 99\n\n\t// Heap reference (*Point): both r1 and r2 point to the same object\n\tlet r1: *Point = box Point{ x: 1; y: 2 }\n\tlet r2 = r1\n\tr2.x = 99\n\tPrintln(\"boxed: r1.x=${r1.x}, r2.x=${r2.x}\") // 99, 99\n\t0\n}" },
+            { code: "lin", title: "value_vs_box.lin", src: "struct Point { pub x: I64; pub y: I64 }\n\npub fun Main() -> I64 {\n\t// Value copy: changing p2 does NOT affect p1\n\tvar p1 = Point{ x: 1; y: 2 }\n\tvar p2 = p1\n\tp2.x = 99\n\tPrintln(\"value: p1.x=${p1.x}, p2.x=${p2.x}\") // 1, 99\n\n\t// Heap reference (^Point): both r1 and r2 point to the same object\n\tlet r1: ^Point = box Point{ x: 1; y: 2 }\n\tlet r2 = r1\n\tr2.x = 99\n\tPrintln(\"boxed: r1.x=${r1.x}, r2.x=${r2.x}\") // 99, 99\n\t0\n}" },
             { callout: "tip", html: "<strong>Rule of thumb for beginners:</strong> Start with plain <code>struct</code> values. Reach for <code>box</code> when you want shared mutable state, large objects you don't want to copy, or recursive types (like a tree node pointing to child nodes)." }
           ]
         },
@@ -273,8 +273,8 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "structs-methods",
           h: "Structs & Methods (def)",
           blocks: [
-            { p: "Data fields live inside <code>struct</code>; behavior (methods and constructors) lives in a matching <code>def</code> block. Notice that methods take <code>self</code> for read-only access or <code>var self</code> to mutate fields in place — and both work seamlessly on value structs as well as GC references (<code>*Counter</code>) via 1-level auto-deref:" },
-            { code: "lin", title: "counter.lin", src: "pub struct Counter {\n\tpub label: String\n\tpub value: I64\n}\n\ndef Counter {\n\tpub fun New(label: String) -> *Counter {\n\t\tbox Counter{ label: label; value: 0 }\n\t}\n\n\tpub fun Inc(var self, delta: I64) {\n\t\tself.value += delta\n\t}\n\n\tpub fun Summary(self) -> String {\n\t\t\"${self.label} = ${self.value}\"\n\t}\n}\n\npub fun Main() -> I64 {\n\tlet c = Counter.New(\"hits\")\n\tc.Inc(3)\n\tPrintln(c.Summary()) // hits = 3\n\t0\n}" }
+            { p: "Data fields live inside <code>struct</code>; behavior (methods and constructors) lives in a matching <code>def</code> block. Notice that methods take <code>self</code> for read-only access or <code>var self</code> to mutate fields in place — and both work seamlessly on value structs as well as GC references (<code>^Counter</code>) via 1-level auto-deref:" },
+            { code: "lin", title: "counter.lin", src: "pub struct Counter {\n\tpub label: String\n\tpub value: I64\n}\n\ndef Counter {\n\tpub fun New(label: String) -> ^Counter {\n\t\tbox Counter{ label: label; value: 0 }\n\t}\n\n\tpub fun Inc(var self, delta: I64) {\n\t\tself.value += delta\n\t}\n\n\tpub fun Summary(self) -> String {\n\t\t\"${self.label} = ${self.value}\"\n\t}\n}\n\npub fun Main() -> I64 {\n\tlet c = Counter.New(\"hits\")\n\tc.Inc(3)\n\tPrintln(c.Summary()) // hits = 3\n\t0\n}" }
           ]
         },
         {
@@ -289,8 +289,8 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "nullable",
           h: "Null Safety with ?T",
           blocks: [
-            { p: "In many languages, any variable might unexpectedly be <code>null</code> and crash your program at runtime. In Lin, a regular <code>String</code> or <code>*User</code> can <strong>never</strong> be null. When a value might be absent, you explicitly mark its type with <code>?T</code> (which has two states: <code>.Some(value)</code> and <code>.None</code>)." },
-            { code: "lin", title: "nullable.lin", src: "struct Profile { pub nickname: ?String }\n\nfun Greet(p: ?*Profile) -> String {\n\t// `?.` safely accesses a field only if present\n\t// `??` provides a default value when the left side is .None\n\tlet name = p?.nickname ?? \"Guest\"\n\t\"Hello, ${name}!\"\n}\n\nfun IfLetDemo(opt: ?I64) {\n\t// Unwrap safely with `if let`\n\tif let .Some(v) = opt {\n\t\tPrintln(\"got number: ${v}\")\n\t} else {\n\t\tPrintln(\"nothing here\")\n\t}\n}" }
+            { p: "In many languages, any variable might unexpectedly be <code>null</code> and crash your program at runtime. In Lin, a regular <code>String</code> or <code>^User</code> can <strong>never</strong> be null. When a value might be absent, you explicitly mark its type with <code>?T</code> (which has two states: <code>.Some(value)</code> and <code>.None</code>)." },
+            { code: "lin", title: "nullable.lin", src: "struct Profile { pub nickname: ?String }\n\nfun Greet(p: ?^Profile) -> String {\n\t// `?.` safely accesses a field only if present\n\t// `??` provides a default value when the left side is .None\n\tlet name = p?.nickname ?? \"Guest\"\n\t\"Hello, ${name}!\"\n}\n\nfun IfLetDemo(opt: ?I64) {\n\t// Unwrap safely with `if let`\n\tif let .Some(v) = opt {\n\t\tPrintln(\"got number: ${v}\")\n\t} else {\n\t\tPrintln(\"nothing here\")\n\t}\n}" }
           ]
         },
         {
@@ -311,14 +311,14 @@ window.LIN_GUIDE_CHAPTERS = [
       sections: [
         {
           id: "value-vs-box",
-          h: "值语义 vs 堆对象（box / *T）",
+          h: "值语义 vs 堆对象（box / ^T）",
           blocks: [
-            { p: "学懂 Lin 最核心的心智模型，就是分清<strong>普通值（<code>T</code>）</strong>和<strong>GC 堆引用（<code>*T</code>）</strong>的区别：" },
+            { p: "学懂 Lin 最核心的心智模型，就是分清<strong>普通值（<code>T</code>）</strong>和<strong>GC 托管引用（<code>^T</code>）</strong>的区别：" },
             { ul: [
               "<strong>普通 <code>struct</code> 默认按值语义存储（在栈上或内联在其他结构体中）</strong>，赋值或传参时会拷贝一份独立副本。适合坐标、颜色、配置等小数据，完全零堆分配。",
-              "<strong><code>box 表达式</code> 会在 GC 堆上分配对象并返回引用 <code>*T</code>。</strong>多个变量可以指向同一个 <code>*T</code> 共享修改，也能构造树、链表等递归结构；不再被引用时由 GC 自动回收，无需手动释放。"
+              "<strong><code>box 表达式</code> 会在 GC 堆上分配对象并返回引用 <code>^T</code>。</strong>多个变量可以指向同一个 <code>^T</code> 共享修改，也能构造树、链表等递归结构；不再被引用时由 GC 自动回收，无需手动释放。"
             ]},
-            { code: "lin", title: "value_vs_box.lin", src: "struct Point { pub x: I64; pub y: I64 }\n\npub fun Main() -> I64 {\n\t// 值拷贝：修改 p2 不会影响 p1\n\tvar p1 = Point{ x: 1; y: 2 }\n\tvar p2 = p1\n\tp2.x = 99\n\tPrintln(\"value: p1.x=${p1.x}, p2.x=${p2.x}\") // 1, 99\n\n\t// 堆引用 (*Point)：r1 和 r2 指向同一个对象\n\tlet r1: *Point = box Point{ x: 1; y: 2 }\n\tlet r2 = r1\n\tr2.x = 99\n\tPrintln(\"boxed: r1.x=${r1.x}, r2.x=${r2.x}\") // 99, 99\n\t0\n}" },
+            { code: "lin", title: "value_vs_box.lin", src: "struct Point { pub x: I64; pub y: I64 }\n\npub fun Main() -> I64 {\n\t// 值拷贝：修改 p2 不会影响 p1\n\tvar p1 = Point{ x: 1; y: 2 }\n\tvar p2 = p1\n\tp2.x = 99\n\tPrintln(\"value: p1.x=${p1.x}, p2.x=${p2.x}\") // 1, 99\n\n\t// 托管引用 (^Point)：r1 和 r2 指向同一个对象\n\tlet r1: ^Point = box Point{ x: 1; y: 2 }\n\tlet r2 = r1\n\tr2.x = 99\n\tPrintln(\"boxed: r1.x=${r1.x}, r2.x=${r2.x}\") // 99, 99\n\t0\n}" },
             { callout: "tip", html: "<strong>新手选择口诀：</strong>默认直接用普通 <code>struct</code>；只有当你需要<strong>多处共享并修改同一个对象</strong>、对象很大不想拷贝，或者要写<strong>递归数据结构</strong>（如树节点）时，再用 <code>box</code>。" }
           ]
         },
@@ -326,8 +326,8 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "structs-methods",
           h: "结构体与方法（struct 与 def）",
           blocks: [
-            { p: "Lin 把数据结构和行为分开写：<code>struct</code> 只放字段，<code>def</code> 块里放构造函数与方法。方法接收者使用 <code>self</code>（只读）或 <code>var self</code>（原地修改字段）——不需要也不允许写 <code>self: *Type</code>，因为无论是值类型还是 <code>*Counter</code> 堆引用，都会通过一层自动解引用直接调用 <code>self</code> / <code>var self</code> 方法：" },
-            { code: "lin", title: "counter.lin", src: "pub struct Counter {\n\tpub label: String\n\tpub value: I64\n}\n\ndef Counter {\n\tpub fun New(label: String) -> *Counter {\n\t\tbox Counter{ label: label; value: 0 }\n\t}\n\n\tpub fun Inc(var self, delta: I64) {\n\t\tself.value += delta\n\t}\n\n\tpub fun Summary(self) -> String {\n\t\t\"${self.label} = ${self.value}\"\n\t}\n}\n\npub fun Main() -> I64 {\n\tlet c = Counter.New(\"hits\")\n\tc.Inc(3)\n\tPrintln(c.Summary()) // hits = 3\n\t0\n}" }
+            { p: "Lin 把数据结构和行为分开写：<code>struct</code> 只放字段，<code>def</code> 块里放构造函数与方法。方法接收者使用 <code>self</code>（只读）或 <code>var self</code>（原地修改字段）——不需要也不允许写 <code>self: ^Type</code>，因为无论是值类型还是 <code>^Counter</code> 托管引用，都会通过一层自动解引用直接调用 <code>self</code> / <code>var self</code> 方法：" },
+            { code: "lin", title: "counter.lin", src: "pub struct Counter {\n\tpub label: String\n\tpub value: I64\n}\n\ndef Counter {\n\tpub fun New(label: String) -> ^Counter {\n\t\tbox Counter{ label: label; value: 0 }\n\t}\n\n\tpub fun Inc(var self, delta: I64) {\n\t\tself.value += delta\n\t}\n\n\tpub fun Summary(self) -> String {\n\t\t\"${self.label} = ${self.value}\"\n\t}\n}\n\npub fun Main() -> I64 {\n\tlet c = Counter.New(\"hits\")\n\tc.Inc(3)\n\tPrintln(c.Summary()) // hits = 3\n\t0\n}" }
           ]
         },
         {
@@ -342,8 +342,8 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "nullable",
           h: "空值安全（?T）",
           blocks: [
-            { p: "在很多语言里，任何变量都可能是 <code>null</code>，稍不留神就会在运行时崩溃。在 Lin 里，普通的 <code>String</code> 或 <code>*User</code> <strong>永远不可能为空</strong>。只有显式写成 <code>?T</code> 的类型才允许缺失（取值为 <code>.Some(值)</code> 或 <code>.None</code>）：" },
-            { code: "lin", title: "nullable.lin", src: "struct Profile { pub nickname: ?String }\n\nfun Greet(p: ?*Profile) -> String {\n\t// `?.` 在非空时安全访问字段\n\t// `??` 在左侧为 .None 时提供默认值\n\tlet name = p?.nickname ?? \"游客\"\n\t\"你好，${name}！\"\n}\n\nfun IfLetDemo(opt: ?I64) {\n\t// 用 `if let` 安全解包\n\tif let .Some(v) = opt {\n\t\tPrintln(\"拿到数值: ${v}\")\n\t} else {\n\t\tPrintln(\"值为空\")\n\t}\n}" }
+            { p: "在很多语言里，任何变量都可能是 <code>null</code>，稍不留神就会在运行时崩溃。在 Lin 里，普通的 <code>String</code> 或 <code>^User</code> <strong>永远不可能为空</strong>。只有显式写成 <code>?T</code> 的类型才允许缺失（取值为 <code>.Some(值)</code> 或 <code>.None</code>）：" },
+            { code: "lin", title: "nullable.lin", src: "struct Profile { pub nickname: ?String }\n\nfun Greet(p: ?^Profile) -> String {\n\t// `?.` 在非空时安全访问字段\n\t// `??` 在左侧为 .None 时提供默认值\n\tlet name = p?.nickname ?? \"游客\"\n\t\"你好，${name}！\"\n}\n\nfun IfLetDemo(opt: ?I64) {\n\t// 用 `if let` 安全解包\n\tif let .Some(v) = opt {\n\t\tPrintln(\"拿到数值: ${v}\")\n\t} else {\n\t\tPrintln(\"值为空\")\n\t}\n}" }
           ]
         },
         {
@@ -509,16 +509,16 @@ window.LIN_GUIDE_CHAPTERS = [
           h: "When to Use unsafe & Raw Pointers",
           blocks: [
             { p: "95% of application code never needs <code>unsafe</code>. It exists for the remaining 5%: calling C libraries, writing custom allocators, or squeezing maximum speed out of raw memory buffers." },
-            { p: "Inside an <code>unsafe { ... }</code> block, you can allocate, index, and cast <code>RawPtr[T]</code> (using <code>.Cast[U]()</code>, <code>.Addr()</code>, and <code>&x</code> rather than <code>as</code>):" },
-            { code: "lin", title: "raw_ptr.lin", src: "pub fun Main() -> I64 {\n\tunsafe {\n\t\tlet p = RawPtr[I64].Alloc(2)\n\t\tp[0] = 42\n\t\tp[1] = 100\n\t\tPrintln(\"sum = ${p[0] + p[1]}\")\n\t\tp.Free()\n\t}\n\t0\n}" }
+            { p: "Inside an <code>unsafe { ... }</code> block, you can allocate, dereference, and index raw pointers <code>*T</code> (sugar for <code>Ptr[T]</code>, with <code>Ptr.Alloc</code> / <code>Ptr.Free</code> / <code>Ptr.Null</code> / <code>Ptr.IsNull</code>, single-level <code>p.field</code> access, <code>&amp;x</code>, and safe <code>as</code> casts between <code>*T</code> and integer addresses):" },
+            { code: "lin", title: "raw_ptr.lin", src: "pub fun Main() -> I64 {\n\tunsafe {\n\t\tlet p: *I64 = Ptr.Alloc(2)\n\t\tp[0] = 42\n\t\tp[1] = 100\n\t\tPrintln(\"sum = ${p[0] + p[1]}\")\n\t\tPtr.Free(p)\n\t}\n\t0\n}" }
           ]
         },
         {
           id: "c-ffi",
           h: "Calling C Libraries (@Extern & pin)",
           blocks: [
-            { p: "Declare external C functions with <code>@Extern(\"symbol\")</code> (optionally specifying <code>lib: \"...\"</code>). If you pass the address of a GC-managed object into C, wrap it with <code>pin (obj) { ... }</code> so the GC keeps it alive while C uses its <code>RawPtr</code>:" },
-            { code: "lin", title: "ffi_demo.lin", src: "@Extern(\"puts\")\nfun c_puts(s: RawPtr[U8]) -> I32\n\n@Extern(\"write_buf\")\nfun c_write_buf(ptr: RawPtr[U8], len: USize) -> I32\n\npub fun SendPinned(data: *Array[U8, 256]) {\n\tpin (data) {\n\t\tunsafe {\n\t\t\t_ = c_write_buf(data.AsRawPtr().Cast[U8](), 256)\n\t\t}\n\t}\n}" },
+            { p: "Declare external C functions with <code>@Extern(\"symbol\")</code> (optionally specifying <code>lib: \"...\"</code>). If you pass the address of a GC-managed object into C, wrap it with <code>pin (obj) { ... }</code> so the GC keeps it alive while C uses its <code>*T</code> pointer:" },
+            { code: "lin", title: "ffi_demo.lin", src: "@Extern(\"puts\")\nfun c_puts(s: *U8) -> I32\n\n@Extern(\"write_buf\")\nfun c_write_buf(ptr: *U8, len: USize) -> I32\n\npub fun SendPinned(data: ^Array[U8, 256]) {\n\tpin (data) {\n\t\tunsafe {\n\t\t\t_ = c_write_buf(data.AsPtr() as *U8, 256)\n\t\t}\n\t}\n}" },
             { callout: "tip", html: "<strong>Exporting Lin as a C library:</strong> Pass <code>--shared</code> (<code>.dll</code> / <code>.so</code> / <code>.dylib</code>) or <code>--static</code> (<code>.a</code> / <code>.lib</code>) to <code>lin build</code> — including for Android, OpenHarmony, and iOS — so C, C++, Swift, Kotlin/JNI, Python, or C# can link directly." }
           ]
         },
@@ -556,8 +556,8 @@ window.LIN_GUIDE_CHAPTERS = [
           h: "何时使用 unsafe 与裸指针",
           blocks: [
             { p: "日常 95% 的业务代码都不需要碰 <code>unsafe</code>。它只服务于剩下 5% 的场景：调用 C 动态库、手写内存分配器，或在性能热点中直接操作原始内存缓冲区。" },
-            { p: "在 <code>unsafe { ... }</code> 块内，可以分配、索引并转换 <code>RawPtr[T]</code>（统一使用 <code>.Cast[U]()</code>、<code>.Addr()</code> 与 <code>&x</code>，禁止用 <code>as</code> 强转裸指针）：" },
-            { code: "lin", title: "raw_ptr.lin", src: "pub fun Main() -> I64 {\n\tunsafe {\n\t\tlet p = RawPtr[I64].Alloc(2)\n\t\tp[0] = 42\n\t\tp[1] = 100\n\t\tPrintln(\"sum = ${p[0] + p[1]}\")\n\t\tp.Free()\n\t}\n\t0\n}" }
+            { p: "在 <code>unsafe { ... }</code> 块内，可以分配、解引用并按步长索引裸指针 <code>*T</code>（<code>Ptr[T]</code> 的语法糖，支持 <code>Ptr.Alloc</code> / <code>Ptr.Free</code> / <code>Ptr.Null</code> / <code>Ptr.IsNull</code>、单层 <code>p.field</code> 成员访问、<code>&amp;x</code> 取址，以及安全的 <code>as</code> 指针/地址互转）：" },
+            { code: "lin", title: "raw_ptr.lin", src: "pub fun Main() -> I64 {\n\tunsafe {\n\t\tlet p: *I64 = Ptr.Alloc(2)\n\t\tp[0] = 42\n\t\tp[1] = 100\n\t\tPrintln(\"sum = ${p[0] + p[1]}\")\n\t\tPtr.Free(p)\n\t}\n\t0\n}" }
           ]
         },
         {
@@ -565,7 +565,7 @@ window.LIN_GUIDE_CHAPTERS = [
           h: "调用 C 库（@Extern 与 pin）",
           blocks: [
             { p: "通过 <code>@Extern(\"符号名\")</code>（可选 <code>lib: \"...\"</code>）声明外部 C 函数。如果你需要把 GC 管理的堆对象地址传给 C，务必用 <code>pin (obj) { ... }</code> 固定该对象，确保在 C 函数执行期间 GC 不会提前回收它：" },
-            { code: "lin", title: "ffi_demo.lin", src: "@Extern(\"puts\")\nfun c_puts(s: RawPtr[U8]) -> I32\n\n@Extern(\"write_buf\")\nfun c_write_buf(ptr: RawPtr[U8], len: USize) -> I32\n\npub fun SendPinned(data: *Array[U8, 256]) {\n\tpin (data) {\n\t\tunsafe {\n\t\t\t_ = c_write_buf(data.AsRawPtr().Cast[U8](), 256)\n\t\t}\n\t}\n}" },
+            { code: "lin", title: "ffi_demo.lin", src: "@Extern(\"puts\")\nfun c_puts(s: *U8) -> I32\n\n@Extern(\"write_buf\")\nfun c_write_buf(ptr: *U8, len: USize) -> I32\n\npub fun SendPinned(data: ^Array[U8, 256]) {\n\tpin (data) {\n\t\tunsafe {\n\t\t\t_ = c_write_buf(data.AsPtr() as *U8, 256)\n\t\t}\n\t}\n}" },
             { callout: "tip", html: "<strong>将 Lin 编译为 C 动态库或静态库：</strong>给 <code>lin build</code> 加上 <code>--shared</code>（<code>.dll</code> / <code>.so</code> / <code>.dylib</code>）或 <code>--static</code>（<code>.a</code> / <code>.lib</code>），同样适用于 Android / OpenHarmony / iOS，可直接供 C / C++ / Swift / Kotlin(JNI) / Python / C# 链接调用。" }
           ]
         },
@@ -800,8 +800,8 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "unit-testing",
           h: "Unit Testing (@Test & std.testing)",
           blocks: [
-            { p: "Mark any test function with <code>@Test</code> (accepting <code>t: *testing.Test</code> or zero arguments, typically in <code>*_test.lin</code> files) and use assertions on <code>t</code>:" },
-            { code: "lin", title: "math_test.lin", src: "import std.testing\n\n@Test\nfun TestAddition(t: *testing.Test) {\n\tt.Equal(2 + 2, 4)\n\tt.Assert(10 > 3)\n}" },
+            { p: "Mark any test function with <code>@Test</code> (accepting <code>t: ^testing.Test</code> or zero arguments, typically in <code>*_test.lin</code> files) and use assertions on <code>t</code>:" },
+            { code: "lin", title: "math_test.lin", src: "import std.testing\n\n@Test\nfun TestAddition(t: ^testing.Test) {\n\tt.Equal(2 + 2, 4)\n\tt.Assert(10 > 3)\n}" },
             { p: "Run tests across a single file, a package, or an entire workspace. Passed packages are cached automatically so re-running is nearly instant:" },
             { code: "bash", title: "Useful lin test commands", src: "# Run all tests in current package or workspace (parallel + cached)\nlin test\n\n# Show per-test PASS/FAIL timing in real time\nlin test -v\n\n# Run a single package or a single test by module.TestName\nlin test std.path\nlin test std.path.TestPathJoin -v\n\n# Filter tests by substring, list matching tests, or stop on first failure\nlin test -f Parse -v\nlin test --list\nlin test --fail-fast\n\n# Force re-run without cache, or control parallelism (-j)\nlin test --no-cache -j 8" }
           ]
@@ -810,8 +810,8 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "benchmarking",
           h: "Microbenchmarks (@Bench & Baseline Comparison)",
           blocks: [
-            { p: "Use <code>@Bench</code> with a <code>*testing.Bench</code> parameter to measure throughput and latency accurately. Wrap the timed work in <code>b.Iter(() => { ... })</code> and call <code>b.Keep(val)</code> so the optimizer doesn't discard your computation:" },
-            { code: "lin", title: "sort_bench.lin", src: "import std.testing\n\n@Bench\nfun BenchSumLoop(b: *testing.Bench) {\n\t// Setup code before b.Iter is excluded from timing\n\tlet data = [1, 2, 3, 4, 5, 6, 7, 8]\n\tb.SetBytes(data.Len() * 8)\n\tb.Iter(() => {\n\t\tvar total: I64 = 0\n\t\tfor x in data { total += x }\n\t\tb.Keep(total)\n\t})\n}" },
+            { p: "Use <code>@Bench</code> with a <code>^testing.Bench</code> parameter to measure throughput and latency accurately. Wrap the timed work in <code>b.Iter(() => { ... })</code> and call <code>b.Keep(val)</code> so the optimizer doesn't discard your computation:" },
+            { code: "lin", title: "sort_bench.lin", src: "import std.testing\n\n@Bench\nfun BenchSumLoop(b: ^testing.Bench) {\n\t// Setup code before b.Iter is excluded from timing\n\tlet data = [1, 2, 3, 4, 5, 6, 7, 8]\n\tb.SetBytes(data.Len() * 8)\n\tb.Iter(() => {\n\t\tvar total: I64 = 0\n\t\tfor x in data { total += x }\n\t\tb.Keep(total)\n\t})\n}" },
             { p: "Save a baseline before optimizing, then compare after your change to see exact speedup/regression percentages:" },
             { code: "bash", title: "Running & comparing benchmarks", src: "# Run benchmarks and save baseline \"before\"\nlin bench --save before\n\n# After making optimizations, compare against \"before\"\nlin bench --compare before\n\n# Customize sampling or export Markdown / JSON for PRs and reports\nlin bench --samples 15 --warmup 100ms --time 500ms --format md" }
           ]
@@ -849,8 +849,8 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "unit-testing",
           h: "单元测试（@Test 与 std.testing）",
           blocks: [
-            { p: "在测试函数上方标注 <code>@Test</code>（可接收 <code>t: *testing.Test</code> 参数或无参，通常放在 <code>*_test.lin</code> 文件中），配合 <code>t.Equal</code> / <code>t.Assert</code> 编写断言：" },
-            { code: "lin", title: "math_test.lin", src: "import std.testing\n\n@Test\nfun TestAddition(t: *testing.Test) {\n\tt.Equal(2 + 2, 4)\n\tt.Assert(10 > 3)\n}" },
+            { p: "在测试函数上方标注 <code>@Test</code>（可接收 <code>t: ^testing.Test</code> 参数或无参，通常放在 <code>*_test.lin</code> 文件中），配合 <code>t.Equal</code> / <code>t.Assert</code> 编写断言：" },
+            { code: "lin", title: "math_test.lin", src: "import std.testing\n\n@Test\nfun TestAddition(t: ^testing.Test) {\n\tt.Equal(2 + 2, 4)\n\tt.Assert(10 > 3)\n}" },
             { p: "<code>lin test</code> 默认多核并行执行并带包级缓存，未改动过的测试包会秒级跳过：" },
             { code: "bash", title: "常用 lin test 命令", src: "# 运行当前包或整个 workspace 的全部测试（并行 + 缓存）\nlin test\n\n# 实时流式输出每个用例的 PASS/FAIL 与耗时\nlin test -v\n\n# 只跑某个模块或某单个测试用例（模块.测试名）\nlin test std.path\nlin test std.path.TestPathJoin -v\n\n# 按关键字过滤、仅列出用例、或遇到首个失败立即停止\nlin test -f Parse -v\nlin test --list\nlin test --fail-fast\n\n# 忽略缓存强制重跑，或指定并发数 -j\nlin test --no-cache -j 8" }
           ]
@@ -859,8 +859,8 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "benchmarking",
           h: "性能基准测试（@Bench 与基线对比）",
           blocks: [
-            { p: "使用 <code>@Bench</code> 与 <code>b: *testing.Bench</code> 编写微基准测试。将待测逻辑放进 <code>b.Iter(() => { ... })</code>，并调用 <code>b.Keep(val)</code> 防止编译器把纯计算结果当成死代码优化掉：" },
-            { code: "lin", title: "sort_bench.lin", src: "import std.testing\n\n@Bench\nfun BenchSumLoop(b: *testing.Bench) {\n\t// b.Iter 之前的准备代码不计入耗时\n\tlet data = [1, 2, 3, 4, 5, 6, 7, 8]\n\tb.SetBytes(data.Len() * 8)\n\tb.Iter(() => {\n\t\tvar total: I64 = 0\n\t\tfor x in data { total += x }\n\t\tb.Keep(total)\n\t})\n}" },
+            { p: "使用 <code>@Bench</code> 与 <code>b: ^testing.Bench</code> 编写微基准测试。将待测逻辑放进 <code>b.Iter(() => { ... })</code>，并调用 <code>b.Keep(val)</code> 防止编译器把纯计算结果当成死代码优化掉：" },
+            { code: "lin", title: "sort_bench.lin", src: "import std.testing\n\n@Bench\nfun BenchSumLoop(b: ^testing.Bench) {\n\t// b.Iter 之前的准备代码不计入耗时\n\tlet data = [1, 2, 3, 4, 5, 6, 7, 8]\n\tb.SetBytes(data.Len() * 8)\n\tb.Iter(() => {\n\t\tvar total: I64 = 0\n\t\tfor x in data { total += x }\n\t\tb.Keep(total)\n\t})\n}" },
             { p: "优化前先用 <code>--save</code> 保存一份基线，改完代码后用 <code>--compare</code> 直接对比涨跌百分比：" },
             { code: "bash", title: "运行与对比基准测试", src: "# 优化前保存基线 \"before\"\nlin bench --save before\n\n# 优化后与 \"before\" 基线对比\nlin bench --compare before\n\n# 自定义采样次数、预热时长，或导出 Markdown / JSON 报告\nlin bench --samples 15 --warmup 100ms --time 500ms --format md" }
           ]
@@ -1053,7 +1053,7 @@ window.LIN_GUIDE_CHAPTERS = [
           h: "Loading Patches, UI Reload Hooks & --watch",
           blocks: [
             { p: "Use <code>std.hot</code> to apply patches at runtime, refresh UI via <code>OnReload</code>, or roll back instantly with <code>RevertAll</code>:" },
-            { code: "lin", title: "main.lin", src: "import std.hot\n\npub fun Main() -> I64 {\n\thot.OnReload(fun(rep: *hot.HotReport) {\n\t\tPrintln(\"UI refreshed for patch #${rep.patchId}\")\n\t})\n\t_ = hot.LoadPatchFile(\"fix_v1.lbc\")\n\t// Roll back to original AOT code if needed:\n\thot.RevertAll()\n\t0\n}" },
+            { code: "lin", title: "main.lin", src: "import std.hot\n\npub fun Main() -> I64 {\n\thot.OnReload((rep: ^hot.HotReport) => {\n\t\tPrintln(\"UI refreshed for patch #${rep.patchId}\")\n\t})\n\t_ = hot.LoadPatchFile(\"fix_v1.lbc\")\n\t// Roll back to original AOT code if needed:\n\thot.RevertAll()\n\t0\n}" },
             { p: "During local development, run <code>lin run --hot-update --watch .</code> to automatically compile delta patches on file save and trigger <code>hot.OnReload</code> without restarting your process." }
           ]
         },
@@ -1087,7 +1087,7 @@ window.LIN_GUIDE_CHAPTERS = [
           h: "运行时加载、UI 刷新钩子与 --watch",
           blocks: [
             { p: "通过 <code>std.hot</code> 可在运行时安全加载补丁、注册 <code>OnReload</code> 回调刷新界面，或随时用 <code>RevertAll</code> 一键回滚：" },
-            { code: "lin", title: "main.lin", src: "import std.hot\n\npub fun Main() -> I64 {\n\thot.OnReload(fun(rep: *hot.HotReport) {\n\t\tPrintln(\"UI 已刷新 -> patch #${rep.patchId}\")\n\t})\n\t_ = hot.LoadPatchFile(\"fix_v1.lbc\")\n\t// 如需回滚至原始 AOT 代码：\n\thot.RevertAll()\n\t0\n}" },
+            { code: "lin", title: "main.lin", src: "import std.hot\n\npub fun Main() -> I64 {\n\thot.OnReload((rep: ^hot.HotReport) => {\n\t\tPrintln(\"UI 已刷新 -> patch #${rep.patchId}\")\n\t})\n\t_ = hot.LoadPatchFile(\"fix_v1.lbc\")\n\t// 如需回滚至原始 AOT 代码：\n\thot.RevertAll()\n\t0\n}" },
             { p: "开发阶段可直接运行 <code>lin run --hot-update --watch .</code>，保存代码时自动增量生成补丁并通知运行中的进程热重载、触发 <code>hot.OnReload</code> 刷新 UI。" }
           ]
         },
