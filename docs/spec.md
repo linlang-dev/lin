@@ -115,7 +115,7 @@
   - 映射字面量 `["k1": v1, ...]`（及空 `[:]`）：构造 `Map[K, V]`，无上下文非空由首对键值定型，空 `[:]` 须有 `Map[K, V]` 上下文（`SEM059`）。
   - 局部变量右值为集合字面量时，类型注解允许省略可推导的泛参或长度（如 `let s: Set = [1, 2]`、`let sl: Slice = [1, 2]`、`let arr: Array = [1, 2]`、`let buf: Array[U8, _] = [1, 2]`、`let empty: Array[I64, _] = []`、`let mp: Map = ["a": 1]`）；无字面量右值或声明签名位置禁止省略（`SEM059`）。
   - 容器关联方法按目标/实参省略泛参：`Array.Zero()`、`List.New()`、`Map.New()`、`Set.New()`、`Channel.New(...)`、`Ptr.Null()`（按期望类型补全），`Ptr.IsNull(p)`、`alloc.Free(p)` 与 `Mutex.New(val)`（按实参正向推导）；已取消冗余的 `Array[T, N].Of(...)`、`Ptr.Of(...)`、`Ptr.Alloc`/`Ptr.Free` 及 `FromAddr`/`ToAddr` 写法，统一使用 `[...]`、`Array.Zero()`、`std.alloc`、`as` 与 `unsafe &lvalue`。
-- 基础类型：`Option[T]`、`Result[T, E]`、`Unit`
+- 基础类型：`Option[T]`（内置 Niche 布局优化：`?^T` / `?*T` / `?CFunc[F]` 与托管容器句柄按 8B 空指针编码且 `?*T` / `?CFunc[F]` 直接为 FFI-safe、`?String` / `?Slice[T]` 按 `len = -1` 压缩为 16B、`?Char` 4B、`?Bool` 1B）、`Result[T, E]`、`Unit`
 - 通用标识与类型擦除：`Any`（所有具体类型自动满足的空标记 Trait，配合 `d.Is[T]()` / `d.Downcast[T]()`）、`TypeName[T]()`、`TypeId[T]()`（无 `std.reflect` 运行时反射表）
 
 ## 6. 元编程：Source Generator 插件
