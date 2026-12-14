@@ -27,8 +27,8 @@
   - 内存安全由运行时 **并发三色标记-清除 GC**（精确栈图 + 混合写屏障）兜底，物理上消除悬垂指针与 UAF，无需 `weak` / 循环引用心智负担；底层裸跑场景可通过 `bare = true` / `--bare` 彻底剥离 GC 与调度器。
   - `var` 参数提供简单的原位修改能力（类似 C# `ref`）：形参默认不可变（禁止写显式 `let` 参数），只有需要原位修改时写 `var x: T` 或 `var self`；非 `self` 的 `var` 参数在调用点**必须显式写 `var <lvalue>`**（`SEM056`），禁止传入右值、`let` 绑定或 `struct` 的 `let` 字段（`SEM016`）；内存安全由 GC 保障，不需要跨函数借用来源证明。
 - **类型转换与边界（`as` vs `.Cast` vs 库构造）**：
-  - `expr as T`（安全值转换，无需 `unsafe`）：用于数值标量互转、`Bool as <Int>`、`Char as <Int>`、`U8 as Char`、无载荷 `enum as <Int>` 以及 `T as dyn Trait` 显式装箱（`@NoGC` 下禁止 `as dyn Trait`）；在 `unsafe` 内额外支持 `*T` 与 `*U` / 整数地址的 `as` 互转。
-  - 裸指针重解释与地址互转支持 `unsafe` 内的 `as` 以及 `Ptr` 静态原语（`Ptr.ToAddr(p)` / `Ptr[T].FromAddr(a)` / `Ptr.IsNull(p)` / `Ptr.Free(p)` / `.AsPtr()`）；校验可能失败的转换（如整数转 `Char`、文本解析）由标准库具名函数承担，不引入类似 `From[T]` 的多实现泛型转换 Trait。
+  - `expr as T`（所有合法 `as` 转换均为安全纯值/位模式转换，从不访存、从不伪造 GC 托管引用 `^T`，无需 `unsafe`）：用于数值标量互转、`Bool as <Int>`、`Char as <Int>`、`U8 as Char`、无载荷 `enum as <Int>`、`T as dyn Trait` 显式装箱（`@NoGC` 下禁止 `as dyn Trait`），以及裸指针 `*T` / `CFunc[F]` 与 `*U` / `CFunc[G]` / 整数地址之间的互转（真正的内存风险全部收敛在 `*p`、`p[i]`、`p.field`、`p.Method()`、`Ptr.Free`、`CFunc` 调用与 `@Extern` 调用等 `unsafe` 访存/执行边界）。
+  - 裸指针重解释与地址互转统一使用 `as`（不设冗余的 `FromAddr` / `ToAddr` / `Cast` 方法）；校验可能失败的转换（如整数转 `Char`、文本解析）由标准库具名函数承担，不引入类似 `From[T]` 的多实现泛型转换 Trait。
 - **确定性外部资源释放**：使用 `defer` 配合标准库 `Close` 接口管理文件、锁、网络连接等非内存资源，不引入 RAII `Drop` 自动析构链。
 
 ### 类型转换矩阵（覆盖审计基线）
@@ -46,9 +46,9 @@
 | 带载荷 `enum` / `struct` | 整数（`<Int>`） | 禁止 `as` | 用 `match` 解构或读字段（`SEM050` 拦截） | 已禁止 |
 | 具体类型 `T` | `dyn Trait` | `x as dyn Trait` 或期望类型隐式装箱 | `def T: Trait` 成立；触发 GC 堆分配，`@NoGC` 禁用（`SEM041`） | 已实现 |
 | `dyn Trait` | 具体类型 `^T` | `d.Downcast[T]() -> ?^T` / `d.Is[T]() -> Bool` | 基于 vtable `type_id` O(1) 比对（无字段元数据表），返回 `?^T` 安全解构 | 已实现 |
-| `*T` | `*U` | `unsafe p as *U` | 强制 `unsafe`，满足 `@NoGC` | 已实现 |
-| `*T` | `I64` / `USize` | `unsafe p as USize` 或 `Ptr.ToAddr(p)` | `as` 需在 `unsafe` 内，`Ptr.ToAddr(p)` 安全；满足 `@NoGC` | 已实现 |
-| `I64` / `USize` | `*T` | `unsafe a as *T` 或 `unsafe Ptr[T].FromAddr(a)` | 强制 `unsafe`，满足 `@NoGC` | 已实现 |
+| `*T` / `CFunc[F]` | `*U` / `CFunc[G]` | `p as *U` | 安全位模式转换（解引用/调用时强制 `unsafe`），满足 `@NoGC` | 已实现 |
+| `*T` / `CFunc[F]` | `I64` / `USize` / `<Int>` | `p as USize` | 安全地址数值读取，无需 `unsafe`，满足 `@NoGC` | 已实现 |
+| `I64` / `USize` / `<Int>` | `*T` / `CFunc[F]` | `a as *T` / `a as CFunc[F]` | 安全位模式构造（解引用/调用时强制 `unsafe`），满足 `@NoGC` | 已实现 |
 | `let`/`var` 左值（栈变量/字段/定长数组元素） | `*T` | `unsafe &x` | 零分配取物理地址，仅在调用栈帧有效，满足 `@NoGC` | 已实现 |
 | `^T` / `String` / `List[T]` | `*...` | `pin (x) { unsafe x.AsPtr() }` | 托管对象须位于 `pin` + `unsafe` 内防止被提前回收（局部栈 `Array[T, N].AsPtr()` 仅需 `unsafe`） | 已实现 |
 | `*T` / `I64` | `^T` | 禁止转换 | 隔离托管与非托管堆，杜绝悬垂 `^T` | 已禁止 |
@@ -114,7 +114,7 @@
   - 序列字面量 `[e1, e2, ...]`（及空 `[]`）：无上下文非空默认构造 `List[T]`；在拥有局部期望类型（`let` 注解、函数实参、结构体字段、`return`、`if`/`match` 分支）时按 O(1) 目标类型下推构造 `List[T]`、`Set[T]`、`Slice[T]`（栈上零拷贝，`@NoGC` 兼容）或 `Array[T, N]`（栈上值数组，编译期校验长度等于 `N`，`@NoGC` 兼容）；空 `[]` 必须有明确目标容器元素类型（否则报 `SEM059`）。
   - 映射字面量 `["k1": v1, ...]`（及空 `[:]`）：构造 `Map[K, V]`，无上下文非空由首对键值定型，空 `[:]` 须有 `Map[K, V]` 上下文（`SEM059`）。
   - 局部变量右值为集合字面量时，类型注解允许省略可推导的泛参或长度（如 `let s: Set = [1, 2]`、`let sl: Slice = [1, 2]`、`let arr: Array = [1, 2]`、`let buf: Array[U8, _] = [1, 2]`、`let empty: Array[I64, _] = []`、`let mp: Map = ["a": 1]`）；无字面量右值或声明签名位置禁止省略（`SEM059`）。
-  - 容器关联方法按目标/实参省略泛参：`Array.Zero()`、`List.New()`、`Map.New()`、`Set.New()`、`Channel.New(...)`、`Ptr.Null()`/`Alloc(...)`/`FromAddr(...)`（按期望类型补全），`Ptr.Free(p)`/`IsNull(p)`/`ToAddr(p)` 与 `Mutex.New(val)`（按实参正向推导）；已取消冗余的 `Array[T, N].Of(...)` 与 `Ptr.Of(...)` 写法，统一使用 `[...]`、`Array.Zero()` 与 `unsafe &lvalue`。
+  - 容器关联方法按目标/实参省略泛参：`Array.Zero()`、`List.New()`、`Map.New()`、`Set.New()`、`Channel.New(...)`、`Ptr.Null()`/`Alloc(...)`（按期望类型补全），`Ptr.Free(p)`/`IsNull(p)` 与 `Mutex.New(val)`（按实参正向推导）；已取消冗余的 `Array[T, N].Of(...)`、`Ptr.Of(...)` 及 `FromAddr`/`ToAddr` 写法，统一使用 `[...]`、`Array.Zero()`、`as` 与 `unsafe &lvalue`。
 - 基础类型：`Option[T]`、`Result[T, E]`、`Unit`
 - 通用标识与类型擦除：`Any`（所有具体类型自动满足的空标记 Trait，配合 `d.Is[T]()` / `d.Downcast[T]()`）、`TypeName[T]()`、`TypeId[T]()`（无 `std.reflect` 运行时反射表）
 
@@ -128,9 +128,9 @@
 在保持日常 95% 业务代码「默认 GC + 值类型 `struct`」简洁心智的前提下，为关键热路径优化、FFI、内嵌汇编与纯 Lin Runtime 提供显式隔离的底层能力（不引入跨函数借用证明，保持 O(N) 局部快速编译）：
 
 - **`unsafe` 表达式与边界（Rust 2024 风格）**：支持 `unsafe { ... }` 块表达式（返回尾表达式值）与一元前缀 `unsafe expr`（同 `-`/`!`/`*`/`&` 优先级，紧密绑定后缀链与 `as`，不吞并二元运算符，如 `unsafe *p + 1` 等价于 `(unsafe *p) + 1`）。支持 `unsafe fun`（及 `pub unsafe fun`）声明带有前置契约的不安全函数，调用点必须在 `unsafe` 内；`unsafe fun` 函数体内部仍需显式使用 `unsafe` 包裹具体危险操作，保持最小化审计范围。
-- **非托管裸指针 `*T`（`Ptr[T]` 语法糖）与布局原语**：`*T` 与 `Ptr[T]` 完全等价（含 `*ffi.CVoid` / `*Unit` 对应 C `void*`，纯 Lin 世界只保留 `Unit`，不引入 `Void` 与 `ConstPtr[T]`），诊断统一显示为 `*T`，零运行时封装开销；GC 绝对不扫描 `*T`。仅在 `unsafe` 内允许通过 `&lvalue`（禁止在 safe 代码中取裸指针，必须连同解引用一并置于 `unsafe` 边界内；支持 `let` 与 `var` 局部/字段/定长数组元素，禁止对顶层函数使用——C 函数指针统一使用 `ffi.CFunc.Of(MyFn)`）取物理栈/字段地址，并通过 `*raw` / `*raw = v`、与 `^T` 对齐的单层自动解引用 `raw.field` / `raw.field = v` / `raw.Method()`（已移除 `->`；`**T` 不做连续多层自动解引用，须显式写 `(*pp).field`）以及按元素步长缩放的 `p + n`、`p - n`、`p1 - p2 -> ISize`、`p[i]` / `p[i] = v`（禁止用于 `*Unit`/`*CVoid`）操作目标；`*T` 本身**零实例方法**（彻底避免与结构体成员重名），指针元操作统一走 `Ptr` 静态方法（`Ptr[T].Alloc(n)` / `Ptr[T].Null()` / `Ptr[T].FromAddr(a)` / `Ptr.Free(p)` / `Ptr.IsNull(p)` / `Ptr.ToAddr(p)`）与 `unsafe p as *U`；`SizeOf[T]()` 与 `AlignOf[T]()` 为安全 `@NoGC` 布局原语。`Array[T, N]` 与无载荷 `enum(Int)`（如 `@ReprC enum(U32)`）在元素/底层类型为 FFI-safe 时同样为 FFI-safe，可直接嵌入 `@ReprC struct`。
+- **非托管裸指针 `*T`（`Ptr[T]` 语法糖）与布局原语**：`*T` 与 `Ptr[T]` 完全等价（含 `*ffi.CVoid` / `*Unit` 对应 C `void*`，纯 Lin 世界只保留 `Unit`，不引入 `Void` 与 `ConstPtr[T]`），诊断统一显示为 `*T`，零运行时封装开销；GC 绝对不扫描 `*T`。仅在 `unsafe` 内允许通过 `&lvalue`（禁止在 safe 代码中取裸指针，必须连同解引用一并置于 `unsafe` 边界内；支持 `let` 与 `var` 局部/字段/定长数组元素，禁止对顶层函数使用——C 函数指针统一使用 `ffi.CFunc.Of(MyFn)`）取物理栈/字段地址，并通过 `*raw` / `*raw = v`、与 `^T` 对齐的单层自动解引用 `raw.field` / `raw.field = v` / `raw.Method()`（已移除 `->`；`**T` 不做连续多层自动解引用，须显式写 `(*pp).field`）以及按元素步长缩放的 `p + n`、`p - n`、`p1 - p2 -> ISize`、`p[i]` / `p[i] = v`（禁止用于 `*Unit`/`*CVoid`）操作目标；`*T` 本身**零实例方法**（彻底避免与结构体成员重名），指针元操作精简为 4 个 `Ptr` 静态方法（`Ptr[T].Alloc(n)` / `Ptr[T].Null()` / `Ptr.Free(p)` / `Ptr.IsNull(p)`），重解释与地址互转统一走安全的 `as`（`p as *U`、`p as USize`、`addr as *T`）；`SizeOf[T]()` 与 `AlignOf[T]()` 为安全 `@NoGC` 布局原语。`Array[T, N]` 与无载荷 `enum(Int)`（如 `@ReprC enum(U32)`）在元素/底层类型为 FFI-safe 时同样为 FFI-safe，可直接嵌入 `@ReprC struct`。
 - **托管与非托管严格隔离**：`^T`（GC 托管引用）与 `*T`（非托管裸指针）禁止隐式互转；`String` 是纯粹的 `{ ptr, len }` 视图，**不承诺 `\0` 结尾**（`(ptr, len)` 类 API 用 `pin` + `AsPtr` + `Len` 零拷贝传递，`\0` 结尾 C API 显式用 `ToCString` / `StringFromC` / `StringFromBytes` 转换）。托管对象临时移交底层接口时通过作用域 `pin` 保活；长期 GC 演进明确采用 **Go 式非分代、非移动并发三色标记-清除 + Size-Class 分页 + 混合写屏障**（在 Native / M:N 调度阶段落地，后续配合逃逸分析栈分配与 Span 页级批扫描降低访存开销，不做并发搬迁压缩与分代写屏障）。
-- **C FFI（`@Extern("symbol", lib: "...")` 与 `std.ffi` C ABI 类型）**：复用注解 + 无函数体 `fun` 声明外部 C 符号与可选系统链接库（`lib` 由编译器自动收集并传递给链接器，配合 `@When` 按平台条件生效）；支持仅用于无函数体 `@Extern` 末位参数的无类型 C 可变参数 `, ...`（`SEM058` 约束至少含一个固定参数、禁止 `...expr` 展开，所有变参实参须通过 `IsFfiSafeType` 检查 `SEM043`）；`std.ffi` 提供平台相关 C ABI 类型（`CVoid`、`CChar`、`CShort`/`CUShort`、`CInt`/`CUInt`、`CLong`/`CULong`、`CLongLong`/`CULongLong`、`CSize`/`CSSize`、`CFunc[F]` 与 `CStr`），按目标平台 ABI（LLP64/LP64）直接映射原生整数宽度；调用 `@Extern` 函数必须在 `unsafe` 内，且 `@Extern` 默认满足 `@NoGC`（无需重复标注）。
+- **C FFI（`@Extern("symbol", lib: "...")` 与 `std.ffi` C ABI 类型）**：复用注解 + 无函数体 `fun` 声明外部 C 符号与可选系统链接库（`lib` 由编译器自动收集并传递给链接器，配合 `@When` 按平台条件生效）；支持仅用于无函数体 `@Extern` 末位参数的无类型 C 可变参数 `, ...`（`SEM058` 约束至少含一个固定参数、禁止 `...expr` 展开，所有变参实参须通过 `IsFfiSafeType` 检查 `SEM043`）；`std.ffi` 提供平台相关 C ABI 类型（`CVoid`、`CChar`、`CShort`/`CUShort`、`CInt`/`CUInt`、`CLong`/`CULong`、`CLongLong`/`CULongLong`、`CSize`/`CSSize`、`CFunc[F]`（静态 API `CFunc.Of`/`Null`/`IsNull`，地址互转走 `as`）与 `CStr`），按目标平台 ABI（LLP64/LP64）直接映射原生整数宽度；调用 `@Extern` 函数必须在 `unsafe` 内，且 `@Extern` 默认满足 `@NoGC`（无需重复标注）。
 - **控制流发散、`panic` / `recover` 与 `@NoReturn`（替代底类型 `Never`）**：不引入一等底类型 `Never` / `!` 及全局子类型统一；提供成对关键字 `panic expr`（要求 `String`，发散控制流）与 `recover { ... }` / `recover expr`（同 `unsafe` / `try` / `spawn` 块/前缀优先级，返回 `T ! String`，零 GC 闭包分配且支持 `@NoGC`），配合每协程独立的连续 Defer 栈（支持循环多次压栈、GC 追踪捕获快照及跨帧确定性 `defer` unwind；`defer` 内部发生 `panic` 时按弹出顺序由外层接管并继续清理余下 `defer`）；整数 `/` / `%` 除 0 与运行时越界统一进入 `lin_panic` 展开流程。`@NoReturn` 注解用于 `os.Exit`、FFI `@Extern` 及自定义永不返回函数，结合 `return`/`break`/`continue` 局部发散识别让早退分支自动跳过值类型合并。
 - **`@NoGC` 局部约束与无运行时演进契约**：`@NoGC` 函数内禁止触发 GC 堆分配（`box`、闭包、GC 集合/映射字面量、容器/`StringBuilder`/`Seq` 等分配方法、字符串拼接/+=/内插、`spawn`/`Task`/`Channel`、`as dyn Trait` 与隐式 `dyn` 装箱等）及调用未标 `@NoGC` 的函数，由语义检查在单次线性遍历中校验，几乎零编译耗时开销；值类型 `?T` / `T ! E` / `try` / `match` / `defer` / `Array[T, N]` / `Slice[T]` / `b"..."` 及静态泛型 `[T]` 完全兼容 `@NoGC`。
   - **无 GC 与 `bare` 裸跑模式**：
