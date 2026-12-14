@@ -35,7 +35,7 @@ pub fun CalcDamage(atk: I64, crit: Bool) -> I64 {
 }
 
 pub fun Main() -> I64 {
-\thot.OnReload((rep: *hot.HotReport) => {
+\thot.OnReload((rep: ^hot.HotReport) => {
 \t\tPrintln("UI refreshed -> patch #\${rep.patchId}")
 \t})
 \tPrintln("before: \${CalcDamage(30, false)}")
@@ -55,7 +55,7 @@ pub fun Main() -> I64 {
 struct User { pub id: UserId; pub name: String }
 enum LoadErr { NotFound(UserId) }
 
-fun FindUser(id: UserId, name: ?String) -> *User ! LoadErr {
+fun FindUser(id: UserId, name: ?String) -> ^User ! LoadErr {
 \tif id <= 0 { return .Err(.NotFound(id)) }
 \t.Ok(box User{ id: id; name: name ?? "guest" })
 }
@@ -81,15 +81,15 @@ unsafe fun WinGetTickCount() -> U32
 struct NativePair { pub a: I64; pub b: I64 }
 
 @NoGC
-fun SumNative(ptr: RawPtr[NativePair]) -> I64 {
-\tunsafe (ptr->a + ptr->b)
+fun SumNative(ptr: *NativePair) -> I64 {
+\tunsafe (ptr.a + ptr.b)
 }
 
 fun InspectPinned(msg: String) -> I64 {
 \tvar pair = NativePair{ a: 19; b: 23 }
 \tpin (msg) {
 \t\tunsafe {
-\t\t\tif !msg.AsRawPtr().IsNull() { return SumNative(&pair) }
+\t\t\tif !Ptr.IsNull(msg.AsPtr()) { return SumNative(&pair) }
 \t\t}
 \t}
 \t0
@@ -110,7 +110,7 @@ const TYPES = new Set([
   "F32", "F64", "Bool", "Char", "String", "StringBuilder", "Unit", "Any",
   "Option", "Result", "List", "Map", "Set", "Array", "Slice", "Seq",
   "MutSeq", "Iter", "Channel", "Sender", "Receiver", "Task", "Mutex",
-  "Once", "RawPtr", "CFunc", "CChar", "CInt", "CSize", "CVoid"
+  "Once", "Ptr", "CFunc", "CChar", "CInt", "CSize", "CVoid"
 ]);
 
 function escapeHtml(s) {
@@ -247,7 +247,7 @@ const I18N_EN = {
   "feat.b1.title": "--hot-update Zero-JIT Hybrid Hot Update",
   "feat.b2.title": "Single-Check [T] Generics &amp; Traits",
   "feat.b3.title": "@Serialize Without Reflection &amp; HTTP",
-  "feat.b4.title": "@NoGC Verification, RawPtr &amp; C FFI",
+  "feat.b4.title": "@NoGC Verification, *T Raw Pointers &amp; C FFI",
   "arch.kicker": "SELF-HOSTED CLI &amp; CROSS-COMPILATION",
   "arch.heading": "One binary, zero-dependency cross-builds",
   "arch.sub": "Pure Lin self-hosted compiler &amp; native runtime: cross-compile to 17 Desktop, Mobile, Web &amp; Bare-Metal targets with zero gcc, LLVM, NDK, or Xcode — with built-in tests, benchmarks, hot-patch tooling, package manager, and LSP.",
@@ -317,7 +317,7 @@ for x in nums {
   bentoHot: `import std.hot
 
 // Register UI reload hook & apply delta .lbc patch live
-hot.OnReload(fun(rep: *hot.HotReport) {
+hot.OnReload(fun(rep: ^hot.HotReport) {
 \tRefreshHud(rep.patchId)
 })
 
@@ -562,7 +562,7 @@ pub fun Main() -> I64 {
 }`,
   fib: `struct Node {
 \tpub val: I64
-\tpub next: ?*Node
+\tpub next: ?^Node
 }
 
 fun Fib(n: I64) -> I64 {

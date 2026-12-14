@@ -63,7 +63,7 @@ pub fun Main() -> I64 {
 - **简洁现代的类型系统**：可空 `?T`、显式错误流 `T ! E`（`try` / `?.` / `??`）、穷尽 `match`、`trait` 与动态分发 `dyn Trait`、声明处单次检查泛型 `[T]`、闭包、`@Serialize` 无反射代码生成与 `defer`。
 - **高速 M:N 协程并发**：轻量协程（`spawn -> Task[T]`）、高速 `Channel[T]`（`runnext` 直传 + 批量 Work-Stealing）、多路 `select`、定时器及原生异步 Netpoller（`IOCP` / `epoll` / `kqueue`）。
 - **零外部工具链 17 目标交叉编译**：单二进制直出 **Windows（x64/ARM64）/ Linux（x64/ARM64 默认零 libc 静态单文件，支持 `no_libc = true` 门禁）/ FreeBSD（x64/ARM64）/ macOS ARM64 / Android（ARM64/x64 16KB 对齐）/ OHOS / iOS & 模拟器 / WASM32 / RISC-V 32 & 64 / ARM Cortex-M**。
-- **显式底层逃生舱与 `bare` 模式**：`unsafe`、`@file:Unsafe`、`RawPtr[T]`、`pin`、`@NoGC`、`@Embed`（分级编译期资源嵌入与零 GC `core.embed.FS`）、并发安全模块级 `let` 全局声明、`bare = true` / `--bare`（`--soft-float`、`--size-report`、`[memory]` Flash/RAM 门禁、真 `.bss`、`@Interrupt`/`@Section`/`@Align`/`@PanicHandler`、直出 `.elf`/`.bin`/`.hex`/`.uf2`）、`@Extern` / `@ReprC`，以及零 OS 依赖的 `core` 基础库（`core.atomic`、`core.sync`、`core.buf`、`core.arch`、`core.mmio`、`core.fmt`、`core.embed`、`core.math`、`core.mem`、`core.bits`）。
+- **显式底层逃生舱与 `bare` 模式**：`unsafe`、`@file:Unsafe`、`*T`（`Ptr[T]`）、`pin`、`@NoGC`、`@Embed`（分级编译期资源嵌入与零 GC `core.embed.FS`）、并发安全模块级 `let` 全局声明、`bare = true` / `--bare`（`--soft-float`、`--size-report`、`[memory]` Flash/RAM 门禁、真 `.bss`、`@Interrupt`/`@Section`/`@Align`/`@PanicHandler`、直出 `.elf`/`.bin`/`.hex`/`.uf2`）、`@Extern` / `@ReprC`，以及零 OS 依赖的 `core` 基础库（`core.atomic`、`core.sync`、`core.buf`、`core.arch`、`core.mmio`、`core.fmt`、`core.embed`、`core.math`、`core.mem`、`core.bits`）。
 - **开箱即用的一体化工具链与标准库**：
   - `lin build` / `lin run` / `lin patch`：128-bit 内容寻址增量缓存、17 目标交叉编译与热更补丁工具链
   - `lin test` / `lin bench`：多包并行与缓存测试 `(cached)`、多轮统计基准（`Median`、`B/op`、`allocs/op`、`--save` / `--compare`）
