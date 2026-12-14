@@ -89,7 +89,7 @@ fun InspectPinned(msg: String) -> I64 {
 \tvar pair = NativePair{ a: 19; b: 23 }
 \tpin (msg) {
 \t\tunsafe {
-\t\t\tif !Ptr.IsNull(msg.AsPtr()) { return SumNative(&pair) }
+\t\t\tif (msg.AsPtr() as USize) != (0 as USize) { return SumNative(&pair) }
 \t\t}
 \t}
 \t0
