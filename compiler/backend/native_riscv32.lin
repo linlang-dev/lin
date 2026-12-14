@@ -248,6 +248,8 @@ struct Rv32Linker {
 	pub strSymPool: Map[String, String]
 	pub panicHandlerSym: String
 	pub trapSym: String
+	pub dbgFuncs: List[BareDebugFunc]
+	pub fnStats: List[BareFuncStat]
 	pub errors: List[String]
 }
 
@@ -267,6 +269,8 @@ def Rv32Linker {
 			strSymPool: [:]
 			panicHandlerSym: ""
 			trapSym: ""
+			dbgFuncs: []
+			fnStats: []
 			errors: []
 		}
 	}
@@ -298,14 +302,19 @@ def Rv32Linker {
 		self.data.EmitZeros(sz)
 	}
 
-	fun AllocRodata(var self, sym: String, size: I64, align: I64) {
+	fun AllocRodata(var self, sym: String, size: I64, align: I64, initBytes: List[U8]) {
 		if self.rdataAddrs.Has(sym) { return }
 		let a = if align > 4 { align } else { 4 }
 		self.rdata.AlignTo(a, 0)
 		self.rdataAddrs.Set(sym, self.rdata.Len())
 		let sz = if size > 0 { size } else { 4 }
 		self.rdataSizes.Set(sym, sz)
-		self.rdata.EmitZeros(sz)
+		if initBytes.Len() > 0 {
+			for b in initBytes { self.rdata.bytes.Push(b) }
+			if initBytes.Len() < sz { self.rdata.EmitZeros(sz - initBytes.Len()) }
+		} else {
+			self.rdata.EmitZeros(sz)
+		}
 	}
 
 	fun EmitFrameAddr(var self, rd: I64, fpOff: I64) {
@@ -351,9 +360,11 @@ def Rv32Linker {
 
 	fun EmitStartAndPanic(var self, entrySym: String, hasRtInit: Bool, hasUserInit: Bool, emitHelpers64: Bool) {
 		self.fnAddrs.Set("_start", self.asm.Pos())
-		// Enable RV32FD FPU in mstatus.FS (0x2000): lui t0, 2; csrs mstatus, t0
-		self.asm.Lui(RV_T0, 0x2000)
-		self.asm.Emit32(0x3002A073)
+		if !IsBareSoftFloat() {
+			// Enable RV32FD FPU in mstatus.FS (0x2000): lui t0, 2; csrs mstatus, t0
+			self.asm.Lui(RV_T0, 0x2000)
+			self.asm.Emit32(0x3002A073)
+		}
 		let stackTop = (self.mem.ramOrigin + self.mem.ramSize) & (~15)
 		self.asm.Li32(RV_SP, stackTop)
 		self.asm.Mv(RV_FP, RV_ZERO)
@@ -580,10 +591,11 @@ def Rv32Linker {
 		let fnStartPos = self.asm.Pos()
 		self.fnAddrs.Set(fn.name, fnStartPos)
 
+		let softFloat = IsBareSoftFloat()
 		let isIrq = fn.interruptVec != ""
 		if isIrq {
-			// Save all 15 caller-saved GPRs (t0-t6, a0-a7) + f0/f1 FP scratch regs (80 bytes, 16-byte aligned)
-			self.asm.Addi(RV_SP, RV_SP, -80)
+			let irqBytes = if softFloat { 64 } else { 80 }
+			self.asm.Addi(RV_SP, RV_SP, -irqBytes)
 			self.asm.Sw(5, RV_SP, 0)
 			self.asm.Sw(6, RV_SP, 4)
 			self.asm.Sw(7, RV_SP, 8)
@@ -599,8 +611,10 @@ def Rv32Linker {
 			self.asm.Sw(29, RV_SP, 48)
 			self.asm.Sw(30, RV_SP, 52)
 			self.asm.Sw(31, RV_SP, 56)
-			self.asm.Fsd(0, RV_SP, 64)
-			self.asm.Fsd(1, RV_SP, 72)
+			if !softFloat {
+				self.asm.Fsd(0, RV_SP, 64)
+				self.asm.Fsd(1, RV_SP, 72)
+			}
 		}
 
 		// Pre-scan max outgoing stack words (> 8 register words; 64-bit scalars take 2 words)
@@ -635,11 +649,13 @@ def Rv32Linker {
 		// [FP - 4] = saved RA
 		// [FP - 8] = saved FP
 		// [FP - 12] = saved S1 (sret ptr if aggregate return)
-		var cursor: I64 = 16
+		// [FP - 24..-16] = 8-byte FP scratch slot for 64-bit int<->F64 conversion
+		var cursor: I64 = 24
 		let slotOffs: List[I64] = []
 		for sl in fn.slots {
 			let sz = if sl.size > 0 { NatAlignUp(sl.size, 4) } else { 4 }
-			cursor += sz
+			let al = if sl.align > 4 { sl.align } else { 4 }
+			cursor = NatAlignUp(cursor + sz, al)
 			slotOffs.Push(-cursor)
 		}
 
@@ -760,6 +776,7 @@ def Rv32Linker {
 						}
 					}
 					.ConstFloat(d, numText, k) => {
+						if softFloat { self.errors.Push("native_riscv32: floating-point literal not allowed under --soft-float") }
 						let isF32 = match k { .F32 => true; _ => false }
 						let bits = NatParseFloatBits(numText, isF32)
 						self.asm.Li32(RV_T0, bits & 0xFFFFFFFF)
@@ -830,7 +847,7 @@ def Rv32Linker {
 						self.asm.Add(RV_T0, RV_T0, RV_T1)
 						self.EmitStoreFpWord(RV_T0, vregOffs[d])
 					}
-					.Load(d, ptr, off, k, sz) => {
+					.Load(d, ptr, off, k, sz) | .GcLoad(d, ptr, off, k, sz) => {
 						self.EmitLoadFpWord(RV_T1, vregOffs[ptr])
 						if off != 0 {
 							self.asm.Li32(RV_T2, off)
@@ -839,7 +856,7 @@ def Rv32Linker {
 						if vregIsAgg[d] {
 							self.EmitFrameAddr(RV_T0, vregOffs[d])
 							self.EmitCopyBytes(RV_T0, RV_T1, vregSzs[d])
-						} else if vregIs64[d] || sz == 8 {
+						} else if vregIs64[d] {
 							self.asm.Lw(RV_T0, RV_T1, 0)
 							self.EmitStoreFpWord(RV_T0, vregOffs[d])
 							self.asm.Lw(RV_T0, RV_T1, 4)
@@ -865,7 +882,7 @@ def Rv32Linker {
 						if vregIsAgg[d] {
 							self.EmitFrameAddr(RV_T0, vregOffs[d])
 							self.EmitCopyBytes(RV_T0, RV_T1, vregSzs[d])
-						} else if vregIs64[d] || sz == 8 {
+						} else if vregIs64[d] {
 							self.asm.Lw(RV_T0, RV_T1, 0)
 							self.EmitStoreFpWord(RV_T0, vregOffs[d])
 							self.asm.Lw(RV_T0, RV_T1, 4)
@@ -882,7 +899,7 @@ def Rv32Linker {
 							self.EmitStoreFpWord(RV_T0, vregOffs[d])
 						}
 					}
-					.Store(ptr, off, val, _, sz) => {
+					.Store(ptr, off, val, k, sz) | .GcStore(ptr, off, val, k, sz) => {
 						self.EmitLoadFpWord(RV_T1, vregOffs[ptr])
 						if off != 0 {
 							self.asm.Li32(RV_T2, off)
@@ -891,7 +908,7 @@ def Rv32Linker {
 						if vregIsAgg[val] {
 							self.EmitFrameAddr(RV_T0, vregOffs[val])
 							self.EmitCopyBytes(RV_T1, RV_T0, vregSzs[val])
-						} else if vregIs64[val] || sz == 8 {
+						} else if vregIs64[val] {
 							self.EmitLoadFpWord(RV_T0, vregOffs[val])
 							self.asm.Sw(RV_T0, RV_T1, 0)
 							self.EmitLoadFpWord(RV_T0, vregOffs[val] + 4)
@@ -916,7 +933,7 @@ def Rv32Linker {
 						if vregIsAgg[val] {
 							self.EmitFrameAddr(RV_T0, vregOffs[val])
 							self.EmitCopyBytes(RV_T1, RV_T0, vregSzs[val])
-						} else if vregIs64[val] || sz == 8 {
+						} else if vregIs64[val] {
 							self.EmitLoadFpWord(RV_T0, vregOffs[val])
 							self.asm.Sw(RV_T0, RV_T1, 0)
 							self.EmitLoadFpWord(RV_T0, vregOffs[val] + 4)
@@ -951,6 +968,7 @@ def Rv32Linker {
 					}
 					.BinOp(d, op, l, r, k) => {
 						if CmKindIsFloat(k) {
+							if softFloat { self.errors.Push("native_riscv32: floating-point operation not allowed under --soft-float") }
 							let isF32 = match k { .F32 => true; _ => false }
 							if isF32 {
 								self.EmitLoadFpWord(RV_T0, vregOffs[l]); self.EmitLoadFpWord(RV_T1, vregOffs[r])
@@ -1141,29 +1159,73 @@ def Rv32Linker {
 								if !fTo32 { self.EmitLoadFpWord(RV_T0, vregOffs[s] + 4); self.EmitStoreFpWord(RV_T0, vregOffs[d] + 4) }
 							}
 						} else if !fromF && toF {
+							if softFloat { self.errors.Push("native_riscv32: floating-point cast not allowed under --soft-float") }
 							let fTo32 = match toK { .F32 => true; _ => false }
 							let isU = CmKindIsUnsigned(fromK)
-							self.EmitLoadFpWord(RV_T0, vregOffs[s])
-							if fTo32 {
-								if isU { self.asm.FcvtSWU(0, RV_T0) } else { self.asm.FcvtSW(0, RV_T0) }
-								self.asm.FmvXW(RV_T0, 0); self.EmitStoreFpWord(RV_T0, vregOffs[d])
-							} else {
+							if CmKindIs64Int(fromK) {
+								// Full 64-bit int -> F64 (or F32 via F64): (hi as F64) * 2^32 + (lo as U32 as F64)
+								self.EmitLoadFpWord(RV_T0, vregOffs[s] + 4)
 								if isU { self.asm.FcvtDWU(0, RV_T0) } else { self.asm.FcvtDW(0, RV_T0) }
-								self.EmitFrameAddr(RV_T0, vregOffs[d]); self.asm.Fsd(0, RV_T0, 0)
+								self.EmitStoreFpWord(RV_ZERO, -24)
+								self.asm.Li32(RV_T1, 0x41F00000)
+								self.EmitStoreFpWord(RV_T1, -20)
+								self.asm.Fld(1, RV_FP, -24)
+								self.asm.FmulD(0, 0, 1)
+								self.EmitLoadFpWord(RV_T0, vregOffs[s])
+								self.asm.FcvtDWU(1, RV_T0)
+								self.asm.FaddD(0, 0, 1)
+								if fTo32 {
+									self.asm.FcvtSD(0, 0); self.asm.FmvXW(RV_T0, 0); self.EmitStoreFpWord(RV_T0, vregOffs[d])
+								} else {
+									self.EmitFrameAddr(RV_T0, vregOffs[d]); self.asm.Fsd(0, RV_T0, 0)
+								}
+							} else {
+								self.EmitLoadFpWord(RV_T0, vregOffs[s])
+								if fTo32 {
+									if isU { self.asm.FcvtSWU(0, RV_T0) } else { self.asm.FcvtSW(0, RV_T0) }
+									self.asm.FmvXW(RV_T0, 0); self.EmitStoreFpWord(RV_T0, vregOffs[d])
+								} else {
+									if isU { self.asm.FcvtDWU(0, RV_T0) } else { self.asm.FcvtDW(0, RV_T0) }
+									self.EmitFrameAddr(RV_T0, vregOffs[d]); self.asm.Fsd(0, RV_T0, 0)
+								}
 							}
 						} else if fromF && !toF {
+							if softFloat { self.errors.Push("native_riscv32: floating-point cast not allowed under --soft-float") }
 							let fFrom32 = match fromK { .F32 => true; _ => false }
 							let isU = CmKindIsUnsigned(toK)
-							if fFrom32 {
-								self.EmitLoadFpWord(RV_T0, vregOffs[s]); self.asm.FmvWX(0, RV_T0)
-								if isU { self.asm.FcvtWUS(RV_T0, 0) } else { self.asm.FcvtWS(RV_T0, 0) }
+							if vregIs64[d] && !fFrom32 {
+								// Full F64 -> I64/U64 using f0=x, f1=2^32, f2=hi*2^32
+								self.EmitFrameAddr(RV_T0, vregOffs[s]); self.asm.Fld(2, RV_T0, 0) // f2 = x
+								self.EmitStoreFpWord(RV_ZERO, -24)
+								self.asm.Li32(RV_T1, 0x41F00000)
+								self.EmitStoreFpWord(RV_T1, -20)
+								self.asm.Fld(1, RV_FP, -24) // f1 = 2^32
+								self.asm.FdivD(0, 2, 1)     // f0 = x / 2^32
+								if isU { self.asm.FcvtWUD(RV_T2, 0) } else { self.asm.FcvtWD(RV_T2, 0) } // t2 = hi
+								if isU { self.asm.FcvtDWU(0, RV_T2) } else { self.asm.FcvtDW(0, RV_T2) }
+								self.asm.FmulD(0, 0, 1)     // f0 = hi * 2^32
+								self.asm.FsubD(0, 2, 0)     // f0 = rem = x - hi*2^32
+								self.asm.FcvtDW(2, RV_ZERO) // f2 = 0.0
+								self.asm.FltD(RV_T0, 0, 2)  // t0 = (rem < 0.0)
+								let rvPos = self.asm.BeqPlaceholder(RV_T0, RV_ZERO)
+								self.asm.Addi(RV_T2, RV_T2, -1)
+								self.asm.FaddD(0, 0, 1)
+								self.asm.PatchBeq(rvPos, RV_T0, RV_ZERO, self.asm.Pos())
+								self.asm.FcvtWUD(RV_T0, 0)  // t0 = lo
+								self.EmitStoreFpWord(RV_T0, vregOffs[d])
+								self.EmitStoreFpWord(RV_T2, vregOffs[d] + 4)
 							} else {
-								self.EmitFrameAddr(RV_T0, vregOffs[s]); self.asm.Fld(0, RV_T0, 0)
-								if isU { self.asm.FcvtWUD(RV_T0, 0) } else { self.asm.FcvtWD(RV_T0, 0) }
-							}
-							self.EmitStoreFpWord(RV_T0, vregOffs[d])
-							if vregIs64[d] {
-								if isU { self.EmitStoreFpWord(RV_ZERO, vregOffs[d] + 4) } else { self.asm.Srai(RV_T1, RV_T0, 31); self.EmitStoreFpWord(RV_T1, vregOffs[d] + 4) }
+								if fFrom32 {
+									self.EmitLoadFpWord(RV_T0, vregOffs[s]); self.asm.FmvWX(0, RV_T0)
+									if isU { self.asm.FcvtWUS(RV_T0, 0) } else { self.asm.FcvtWS(RV_T0, 0) }
+								} else {
+									self.EmitFrameAddr(RV_T0, vregOffs[s]); self.asm.Fld(0, RV_T0, 0)
+									if isU { self.asm.FcvtWUD(RV_T0, 0) } else { self.asm.FcvtWD(RV_T0, 0) }
+								}
+								self.EmitStoreFpWord(RV_T0, vregOffs[d])
+								if vregIs64[d] {
+									if isU { self.EmitStoreFpWord(RV_ZERO, vregOffs[d] + 4) } else { self.asm.Srai(RV_T1, RV_T0, 31); self.EmitStoreFpWord(RV_T1, vregOffs[d] + 4) }
+								}
 							}
 						} else if vregIs64[d] {
 							self.EmitLoadFpWord(RV_T0, vregOffs[s])
@@ -1371,9 +1433,11 @@ def Rv32Linker {
 			self.asm.Mv(RV_SP, RV_T0)
 		}
 		if isIrq {
-			// Restore all caller-saved GPRs + f0/f1 FP scratch regs saved on IRQ entry
-			self.asm.Fld(0, RV_SP, 64)
-			self.asm.Fld(1, RV_SP, 72)
+			let irqBytes = if softFloat { 64 } else { 80 }
+			if !softFloat {
+				self.asm.Fld(0, RV_SP, 64)
+				self.asm.Fld(1, RV_SP, 72)
+			}
 			self.asm.Lw(5, RV_SP, 0)
 			self.asm.Lw(6, RV_SP, 4)
 			self.asm.Lw(7, RV_SP, 8)
@@ -1389,12 +1453,15 @@ def Rv32Linker {
 			self.asm.Lw(29, RV_SP, 48)
 			self.asm.Lw(30, RV_SP, 52)
 			self.asm.Lw(31, RV_SP, 56)
-			self.asm.Addi(RV_SP, RV_SP, 80)
+			self.asm.Addi(RV_SP, RV_SP, irqBytes)
 			self.asm.Emit32(0x30200073) // mret
 		} else {
 			self.asm.Ret()
 		}
-		self.fnSizes.Set(fn.name, self.asm.Pos() - fnStartPos)
+		let fnEndPos = self.asm.Pos()
+		self.fnSizes.Set(fn.name, fnEndPos - fnStartPos)
+		self.dbgFuncs.Push(BareDebugFunc{ name: fn.name; file: fn.sourceFile; line: fn.sourceLine; startOff: fnStartPos; endOff: fnEndPos })
+		self.fnStats.Push(BareFuncStat{ name: fn.name; codeSize: fnEndPos - fnStartPos; frameSize: frameSize + (if isIrq { if softFloat { 64 } else { 80 } } else { 0 }); isIrq: isIrq })
 
 		// Patch local branches
 		for bp in patches {
@@ -1497,11 +1564,12 @@ def Rv32Linker {
 		}
 
 		let entryVA = textVA + self.fnAddrs.GetOr("_start", 0)
-		BuildBareElf32(243, 0, entryVA, textVA, self.asm.code.bytes, rdataOffInFlash, self.rdata.bytes, dataVA, dataLmaVA, self.data.bytes, syms)
+		let dbgLine = BuildBareDebugLine(self.dbgFuncs, textVA, false)
+		BuildBareElf32(243, 0, entryVA, textVA, self.asm.code.bytes, rdataOffInFlash, self.rdata.bytes, dataVA, dataLmaVA, self.data.bytes, syms, dbgLine)
 	}
 }
 
-/// Compiles No-GC Lin AST directly to a bare-metal RISC-V 32 (RV32IM) ELF32, raw `.bin`, or Intel HEX `.hex` firmware image.
+/// Compiles No-GC Lin AST directly to a bare-metal RISC-V 32 (RV32IMFD) ELF32, raw `.bin`, `.hex`, or `.uf2` firmware image.
 pub fun CompileNativeRiscV32(files: List[syntax.FileNode], outPath: String, mem: Rv32MemLayout) -> List[String] {
 	let errs: List[String] = []
 	let userIr = ir.LowerProgramToIRForTarget(files, false, false, "", true, "freestanding", "riscv32")
@@ -1519,7 +1587,7 @@ pub fun CompileNativeRiscV32(files: List[syntax.FileNode], outPath: String, mem:
 		if g.kind == 1 {
 			lk.InternStr(g.sym, g.strVal)
 		} else if g.section == ".rodata" {
-			lk.AllocRodata(g.sym, g.size, g.align)
+			lk.AllocRodata(g.sym, g.size, g.align, g.initBytes)
 		} else {
 			lk.AllocData(g.sym, g.size, g.align)
 		}
@@ -1548,7 +1616,8 @@ pub fun CompileNativeRiscV32(files: List[syntax.FileNode], outPath: String, mem:
 
 	let rawBin = outPath.EndsWith(".bin")
 	let hexOut = outPath.EndsWith(".hex")
-	let outBytes = lk.FinalizeAndLink(rawBin, hexOut)
+	let uf2Out = outPath.EndsWith(".uf2")
+	let outBytes = lk.FinalizeAndLink(rawBin || uf2Out, hexOut)
 	if lk.errors.Len() > 0 {
 		for e in lk.errors { errs.Push(e) }
 		return errs
@@ -1556,9 +1625,19 @@ pub fun CompileNativeRiscV32(files: List[syntax.FileNode], outPath: String, mem:
 
 	let flashUsed = NatAlignUp(NatAlignUp(lk.asm.Pos(), 16) + lk.rdata.Len(), 16) + lk.data.Len()
 	SetLastBareSizeStats(flashUsed, mem.flashSize, lk.data.Len(), mem.ramSize)
+	SetLastBareDetailReport(FormatBareDetailReport("riscv32", flashUsed, mem.flashSize, lk.data.Len(), mem.ramSize, lk.fnStats))
 	if hexOut {
 		let hexText = EmitIntelHex(mem.flashOrigin, outBytes)
 		if !fs.WriteText(outPath, hexText) {
+			errs.Push("riscv32: failed to write output " + outPath)
+		}
+		return errs
+	}
+	if uf2Out {
+		let uf2Bytes = EmitUf2(mem.flashOrigin, 0x699B62EC, outBytes)
+		let uf2Sb = StringBuilder.New()
+		for b in uf2Bytes { uf2Sb.AppendByte(b) }
+		if !fs.WriteText(outPath, uf2Sb.Build()) {
 			errs.Push("riscv32: failed to write output " + outPath)
 		}
 		return errs
