@@ -27,7 +27,7 @@
 | **游戏客户端与交互应用** | 默认原生 AOT 满速 + 三色并发 GC 低停顿；按包开启 `--hot-update` 后可用 `lin patch` 下发 KB 级零 JIT `.lbc` 字节码补丁（支持 `std.hot.OnReload` UI 刷新与 `--watch` 开发期热重载） | `.exe` / `.dll` / `.so` / `.dylib` / `.a` + `.lbc` |
 | **高并发后端、CLI 与云原生** | Work-Stealing M:N 协程 + 高速 `Channel`/`select` + 原生 IOCP/epoll/kqueue 异步网络；Linux x64/ARM64 默认纯 syscall 零 `libc.so.6` 静态单文件，`FROM scratch` 直接运行 | 静态单文件 ELF64 / PE64 / Mach-O |
 | **跨端移动、桌面与 Web 共享核** | 零 NDK / Xcode，任意宿主机直出 Android（16KB 对齐 `.so`）、OpenHarmony、iOS/模拟器（`.a`/`.dylib`）、Windows/macOS/FreeBSD 与 WASM32，协议与核心逻辑全端复用 | 16KB 对齐 `.so` / `__.SYMDEF` `.a` / `.wasm` |
-| **底层 FFI 与嵌入式裸机** | 日常业务零借用检查心智负担；需要极致确定性或写固件时通过 `@NoGC`、`unsafe`、`pin`、`@Extern` 与 `bare = true` 按需下潜 | RISC-V 32 / ARM Cortex-M `.elf` / `.bin` |
+| **底层 FFI 与嵌入式裸机** | 日常业务零借用检查心智负担；需要极致确定性或写固件时通过 `@NoGC`、`unsafe`、`pin`、`@Extern`、`@Embed` 与 `bare = true` 按需下潜 | RISC-V 32/64 & ARM Cortex-M `.elf` / `.bin` / `.hex` / `.uf2` |
 
 ## 语法一览
 
@@ -42,16 +42,17 @@ struct Health {
 
 fun Handle(req: http.Request) -> http.Response {
 	match req.path {
-		"/health" => http.Json(200, Health{ status: "ok"; version: "0.6.0" }.ToJson())
-		_ => http.Text(200, "Hello from Lin!")
+		"/health" => http.Response.Json(Health{ status: "ok"; version: "0.7.0" }.ToJson())
+		_ => http.Response.Ok("Hello from Lin!")
 	}
 }
 
 pub fun Main() -> I64 {
-	let srv = try http.Server.Listen("0.0.0.0:8080")
 	// 每个连接由轻量 M:N 协程承载，并发 GC 自动回收
-	_ = srv.Serve(Handle)
-	0
+	match http.Serve("0.0.0.0", 8080, Handle) {
+		.Ok(_) => 0
+		.Err(e) => { Println("serve error: " + e); 1 }
+	}
 }
 ```
 
@@ -62,7 +63,7 @@ pub fun Main() -> I64 {
 - **简洁现代的类型系统**：可空 `?T`、显式错误流 `T ! E`（`try` / `?.` / `??`）、穷尽 `match`、`trait` 与动态分发 `dyn Trait`、声明处单次检查泛型 `[T]`、闭包、`@Serialize` 无反射代码生成与 `defer`。
 - **高速 M:N 协程并发**：轻量协程（`spawn -> Task[T]`）、高速 `Channel[T]`（`runnext` 直传 + 批量 Work-Stealing）、多路 `select`、定时器及原生异步 Netpoller（`IOCP` / `epoll` / `kqueue`）。
 - **零外部工具链 17 目标交叉编译**：单二进制直出 **Windows（x64/ARM64）/ Linux（x64/ARM64 默认零 libc 静态单文件，支持 `no_libc = true` 门禁）/ FreeBSD（x64/ARM64）/ macOS ARM64 / Android（ARM64/x64 16KB 对齐）/ OHOS / iOS & 模拟器 / WASM32 / RISC-V 32 & 64 / ARM Cortex-M**。
-- **显式底层逃生舱与 `bare` 模式**：`unsafe`、`@file:Unsafe`、`RawPtr[T]`、`pin`、`@NoGC`、`bare = true` / `--bare` + `@PanicHandler`、`@Extern` / `@ReprC`、Volatile 读写，以及零 OS 依赖的 `core` 基础库。
+- **显式底层逃生舱与 `bare` 模式**：`unsafe`、`@file:Unsafe`、`RawPtr[T]`、`pin`、`@NoGC`、`@Embed`（分级编译期资源嵌入与零 GC `core.embed.FS`）、并发安全模块级 `let` 全局声明、`bare = true` / `--bare`（`--soft-float`、`--size-report`、`[memory]` Flash/RAM 门禁、真 `.bss`、`@Interrupt`/`@Section`/`@Align`/`@PanicHandler`、直出 `.elf`/`.bin`/`.hex`/`.uf2`）、`@Extern` / `@ReprC`，以及零 OS 依赖的 `core` 基础库（`core.atomic`、`core.sync`、`core.buf`、`core.arch`、`core.mmio`、`core.fmt`、`core.embed`、`core.math`、`core.mem`、`core.bits`）。
 - **开箱即用的一体化工具链与标准库**：
   - `lin build` / `lin run` / `lin patch`：128-bit 内容寻址增量缓存、17 目标交叉编译与热更补丁工具链
   - `lin test` / `lin bench`：多包并行与缓存测试 `(cached)`、多轮统计基准（`Median`、`B/op`、`allocs/op`、`--save` / `--compare`）
