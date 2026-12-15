@@ -1664,12 +1664,13 @@ def Rv64Linker {
 	}
 
 	fun EmitLoad(var self, fn: ^ir.IrFunc, d: I64, a: I64, off: I64, k: ir.IrValKind, sz: I64, vregOffs: List[I64]) {
+		if d < 0 || sz <= 0 || match k { .Void => true; _ => false } { return }
 		if Rv64IsAgg(k) {
 			if d >= 0 && d < vregOffs.Len() {
 				self.EmitLeaFp(10, vregOffs[d])
 				self.LoadVReg(fn, a, 11, vregOffs)
 				self.EmitAddOff(11, off)
-				self.EmitInlineCopyRegs(10, 11, if sz > 0 { sz } else { 8 })
+				self.EmitInlineCopyRegs(10, 11, sz)
 			}
 			return
 		}
@@ -1689,6 +1690,7 @@ def Rv64Linker {
 	}
 
 	fun EmitStore(var self, fn: ^ir.IrFunc, prog: ^ir.IrProgram, a: I64, off: I64, s: I64, k: ir.IrValKind, sz: I64, vregOffs: List[I64], isGc: Bool) {
+		if sz <= 0 || match k { .Void => true; _ => false } { return }
 		if isGc && self.fullRuntime && !fn.isNoGC {
 			var wbKind = 0
 			var wbSym = ""
@@ -1737,7 +1739,7 @@ def Rv64Linker {
 			self.LoadVReg(fn, a, 10, vregOffs)
 			self.EmitAddOff(10, off)
 			self.LoadVReg(fn, s, 11, vregOffs)
-			self.EmitInlineCopyRegs(10, 11, if sz > 0 { sz } else { 8 })
+			self.EmitInlineCopyRegs(10, 11, sz)
 			return
 		}
 		self.LoadVReg(fn, a, 5, vregOffs)
@@ -1953,44 +1955,40 @@ def Rv64Linker {
 			sretOff = -localOff
 		}
 
-		// Allocate local slots (negative offsets from fp = s0 = x8)
-		let slotOffs: List[I64] = []
+		// Compute vreg and local-slot liveness intervals so dead slots & callee-saved GPRs can be reused safely
 		let gcPtrOffs: List[I64] = []
 		let gcAggs: List[NatStackAggItem] = []
 		let gcAggSizes: List[I64] = []
-		for sl in fn.slots {
-			let sz = if sl.size <= 8 { 8 } else { NatAlignUp(sl.size, 8) }
-			let al = if sl.align > 8 { sl.align } else { 8 }
-			localOff = NatAlignUp(localOff + sz, al)
-			let off = -localOff
-			slotOffs.Push(off)
-			if self.fullRuntime && !fn.isNoGC {
-				if sl.isGcRoot {
-					if sl.layoutId >= 0 && sl.layoutId < prog.layouts.Len() {
-						let lay = prog.layouts[sl.layoutId]
-						for po in lay.gcPtrOffsets {
-							gcPtrOffs.Push(off + po)
-						}
-						if lay.traceSym != "" && self.allFuncs.Has(lay.traceSym) {
-							gcAggs.Push(NatStackAggItem{ off: off; traceSym: lay.traceSym })
-							gcAggSizes.Push(sz)
-						}
-					} else {
-						gcPtrOffs.Push(off)
-					}
-				}
-			}
-		}
-
-		// Compute vreg liveness intervals so dead vreg stack slots & callee-saved GPRs can be reused safely
 		let nv = fn.vregs.Len()
+		let nSlots = fn.slots.Len()
 		let vStarts: List[I64] = []
 		let vEnds: List[I64] = []
+		let vregSlot: List[I64] = []
 		var vi0 = 0
 		for vi0 < nv {
 			vStarts.Push(-1)
 			vEnds.Push(-1)
+			vregSlot.Push(-1)
 			vi0 += 1
+		}
+		let slotUsed: List[Bool] = []
+		let slotStarts: List[I64] = []
+		let slotEnds: List[I64] = []
+		let slotFullLife: List[Bool] = []
+		var siInit = 0
+		for siInit < nSlots {
+			slotUsed.Push(false)
+			slotStarts.Push(-1)
+			slotEnds.Push(-1)
+			let slInit = fn.slots[siInit]
+			slotFullLife.Push(slInit.isPinned || slInit.isVarParam)
+			siInit += 1
+		}
+		for prm in fn.params {
+			if prm.slotId >= 0 && prm.slotId < nSlots {
+				slotUsed[prm.slotId] = true
+				slotFullLife[prm.slotId] = true
+			}
 		}
 		let blkStartPos: List[I64] = []
 		let blkEndPos: List[I64] = []
@@ -2005,7 +2003,14 @@ def Rv64Linker {
 					.ConstStr(d, _, _) => RecordIntervalUse(vStarts, vEnds, d, pos)
 					.ConstSliceBytes(d, _, _) => RecordIntervalUse(vStarts, vEnds, d, pos)
 					.ConstNull(d, _) => RecordIntervalUse(vStarts, vEnds, d, pos)
-					.SlotAddr(d, _) => RecordIntervalUse(vStarts, vEnds, d, pos)
+					.SlotAddr(d, sid) => {
+						RecordIntervalUse(vStarts, vEnds, d, pos)
+						if sid >= 0 && sid < nSlots {
+							slotUsed[sid] = true
+							RecordIntervalUse(slotStarts, slotEnds, sid, pos)
+							_ = NatMergeVRegSlot(vregSlot, slotFullLife, d, sid)
+						}
+					}
 					.GlobalAddr(d, _) => RecordIntervalUse(vStarts, vEnds, d, pos)
 					.FuncAddr(d, _) => RecordIntervalUse(vStarts, vEnds, d, pos)
 					.FieldAddr(d, b, _) => { RecordIntervalUse(vStarts, vEnds, b, pos); RecordIntervalUse(vStarts, vEnds, d, pos) }
@@ -2047,6 +2052,111 @@ def Rv64Linker {
 			blkEndPos.Push(pos)
 			pos += 1
 		}
+		// Propagate slot-address provenance and compute local slot intervals
+		var propChanged = true
+		for propChanged {
+			propChanged = false
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.Move(d, s, _, _) => {
+							if d >= 0 && d < nv && s >= 0 && s < nv {
+								if NatMergeVRegSlot(vregSlot, slotFullLife, d, vregSlot[s]) { propChanged = true }
+							}
+						}
+						.Cast(d, s, _, _) => {
+							if d >= 0 && d < nv && s >= 0 && s < nv {
+								if NatMergeVRegSlot(vregSlot, slotFullLife, d, vregSlot[s]) { propChanged = true }
+							}
+						}
+						.FieldAddr(d, b, _) => {
+							if d >= 0 && d < nv && b >= 0 && b < nv {
+								if NatMergeVRegSlot(vregSlot, slotFullLife, d, vregSlot[b]) { propChanged = true }
+							}
+						}
+						.IndexAddr(d, b, _, _) => {
+							if d >= 0 && d < nv && b >= 0 && b < nv {
+								if NatMergeVRegSlot(vregSlot, slotFullLife, d, vregSlot[b]) { propChanged = true }
+							}
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+		var spos = 0
+		for blk in fn.blocks {
+			for inst in blk.insts {
+				match inst {
+					.Load(_, a, _, _, _) | .GcLoad(_, a, _, _, _) | .RawLoad(_, a, _, _, _) => NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, a, spos, false)
+					.Store(a, _, s, _, _) | .GcStore(a, _, s, _, _) | .RawStore(a, _, s, _, _) => {
+						NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, a, spos, false)
+						NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, s, spos, true)
+					}
+					.CopyMem(d, s, _) => {
+						NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, d, spos, false)
+						NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, s, spos, false)
+					}
+					.ZeroMem(d, _) => NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, d, spos, false)
+					.FieldAddr(_, b, _) => NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, b, spos, false)
+					.IndexAddr(_, b, ix, _) => {
+						NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, b, spos, false)
+						NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, ix, spos, false)
+					}
+					.BinOp(_, _, l, r, _) => {
+						NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, l, spos, false)
+						NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, r, spos, false)
+					}
+					.Cmp(_, _, l, r, _) => {
+						NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, l, spos, false)
+						NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, r, spos, false)
+					}
+					.UnaryOp(_, _, s, _) | .Cast(_, s, _, _) | .Move(_, s, _, _) => NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, s, spos, false)
+					.CallDirect(_, _, args, _, _) => {
+						for a in args {
+							let esc = a >= 0 && a < nv && match fn.vregs[a].kind { .Ptr => true; _ => false }
+							NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, a, spos, esc)
+						}
+					}
+					.CallExtern(_, _, _, args, _, _, _, _) => {
+						for a in args { NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, a, spos, true) }
+					}
+					.CallIndirect(_, fp, args, _, _, isCFunc) => {
+						NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, fp, spos, false)
+						for a in args {
+							let esc = isCFunc || (a >= 0 && a < nv && match fn.vregs[a].kind { .Ptr => true; _ => false })
+							NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, a, spos, esc)
+						}
+					}
+					.CallDyn(_, fat, _, args, _, _) => {
+						NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, fat, spos, false)
+						for a in args {
+							let esc = a >= 0 && a < nv && match fn.vregs[a].kind { .Ptr => true; _ => false }
+							NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, a, spos, esc)
+						}
+					}
+					.DeferPush(_, envR, _) => NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, envR, spos, true)
+					.RecoverCall(_, _, er, _, _) => NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, er, spos, false)
+					.AtomicOp(_, _, p, v, ex, _) => {
+						NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, p, spos, false)
+						NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, v, spos, false)
+						NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, ex, spos, false)
+					}
+					_ => {}
+				}
+				spos += 1
+			}
+			match blk.term {
+				.CondBr(c, _, _) => NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, c, spos, false)
+				.Switch(v, _, _, _) => NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, v, spos, false)
+				.Ret(hv, v) => { if hv { NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, v, spos, true) } }
+				_ => {}
+			}
+			spos += 1
+		}
+
+		let backStarts: List[I64] = []
+		let backEnds: List[I64] = []
 		var bbi = 0
 		for bbi < fn.blocks.Len() {
 			let bEnd = blkEndPos[bbi]
@@ -2060,6 +2170,8 @@ def Rv64Linker {
 			for t in targets {
 				if t >= 0 && t < blkStartPos.Len() && blkStartPos[t] <= bEnd {
 					let loopStart = blkStartPos[t]
+					backStarts.Push(loopStart)
+					backEnds.Push(bEnd)
 					var k = 0
 					for k < nv {
 						if vStarts[k] >= 0 && vStarts[k] <= loopStart && vEnds[k] >= loopStart && vEnds[k] < bEnd {
@@ -2070,6 +2182,162 @@ def Rv64Linker {
 				}
 			}
 			bbi += 1
+		}
+
+		// Allocate active local slots (negative offsets from fp = s0 = x8) with GC-safe liveness reuse
+		let slotOffs: List[I64] = []
+		let slotRegisterGc: List[Bool] = []
+		let slotIntervals: List[NatSlotInterval] = []
+		var ssi = 0
+		for ssi < nSlots {
+			slotOffs.Push(0)
+			slotRegisterGc.Push(false)
+			if slotUsed[ssi] {
+				if slotFullLife[ssi] || slotStarts[ssi] < 0 {
+					let sl = fn.slots[ssi]
+					let sz = if sl.size <= 8 { 8 } else { NatAlignUp(sl.size, 8) }
+					let al = if sl.align > 8 { sl.align } else { 8 }
+					localOff = NatAlignUp(localOff + sz, al)
+					slotOffs[ssi] = -localOff
+					slotRegisterGc[ssi] = true
+				} else {
+					slotIntervals.Push(NatSlotInterval{ sid: ssi; startPos: slotStarts[ssi]; endPos: slotEnds[ssi] })
+				}
+			}
+			ssi += 1
+		}
+		let nSIv = slotIntervals.Len()
+		var sgap = nSIv / 2
+		for sgap > 0 {
+			var si2 = sgap
+			for si2 < nSIv {
+				let cur = slotIntervals[si2]
+				var sj2 = si2
+				for sj2 >= sgap && slotIntervals[sj2 - sgap].startPos > cur.startPos {
+					slotIntervals[sj2] = slotIntervals[sj2 - sgap]
+					sj2 -= sgap
+				}
+				slotIntervals[sj2] = cur
+				si2 += 1
+			}
+			sgap = sgap / 2
+		}
+		if backStarts.Len() > 0 && nSIv > 0 {
+			var schanged = true
+			for schanged {
+				schanged = false
+				var bi = 0
+				for bi < backStarts.Len() {
+					let loopStart = backStarts[bi]
+					let loopEnd = backEnds[bi]
+					var k = 0
+					for k < nSIv {
+						var siv = slotIntervals[k]
+						if siv.startPos > loopStart { break }
+						if siv.endPos >= loopStart && siv.endPos < loopEnd {
+							siv.endPos = loopEnd
+							slotIntervals[k] = siv
+							schanged = true
+						}
+						k += 1
+					}
+					bi += 1
+				}
+			}
+		}
+		let activeSlots: List[NatFrameSlotRec] = []
+		let freeSlots: List[NatFrameSlotRec] = []
+		for siv in slotIntervals {
+			var asw = 0
+			var asr = 0
+			for asr < activeSlots.Len() {
+				let actS = activeSlots[asr]
+				if actS.endPos < siv.startPos {
+					freeSlots.Push(actS)
+				} else {
+					if asw != asr { activeSlots[asw] = actS }
+					asw += 1
+				}
+				asr += 1
+			}
+			for activeSlots.Len() > asw { _ = activeSlots.Pop() }
+			let sl = fn.slots[siv.sid]
+			let needSz = if sl.size <= 8 { 8 } else { NatAlignUp(sl.size, 8) }
+			let needAl = if sl.align > 8 { sl.align } else { 8 }
+			let trackGc = self.fullRuntime && !fn.isNoGC && sl.isGcRoot
+			var bestIdx = -1
+			var bestSz = 0
+			var fi = freeSlots.Len() - 1
+			var checks = 0
+			for fi >= 0 && checks < 256 {
+				let fs = freeSlots[fi]
+				if fs.endPos < siv.startPos && fs.isGcRoot == trackGc && fs.align >= needAl {
+					let okMatch = if trackGc {
+						fs.layoutId == sl.layoutId && fs.size >= needSz
+					} else {
+						fs.size >= needSz && fs.size <= needSz * 2 + 64
+					}
+					if okMatch && (bestIdx < 0 || fs.size < bestSz) {
+						bestIdx = fi
+						bestSz = fs.size
+						if bestSz == needSz { break }
+					}
+				}
+				fi -= 1
+				checks += 1
+			}
+			if bestIdx >= 0 {
+				let picked = freeSlots[bestIdx]
+				let last = freeSlots.Len() - 1
+				if bestIdx != last { freeSlots[bestIdx] = freeSlots[last] }
+				_ = freeSlots.Pop()
+				slotOffs[siv.sid] = picked.off
+				slotRegisterGc[siv.sid] = false
+				activeSlots.Push(NatFrameSlotRec{
+					off: picked.off
+					size: picked.size
+					align: picked.align
+					endPos: siv.endPos
+					isGcRoot: trackGc
+					layoutId: sl.layoutId
+				})
+			} else {
+				localOff = NatAlignUp(localOff + needSz, needAl)
+				let soff = -localOff
+				slotOffs[siv.sid] = soff
+				slotRegisterGc[siv.sid] = true
+				activeSlots.Push(NatFrameSlotRec{
+					off: soff
+					size: needSz
+					align: needAl
+					endPos: siv.endPos
+					isGcRoot: trackGc
+					layoutId: sl.layoutId
+				})
+			}
+		}
+		if self.fullRuntime && !fn.isNoGC {
+			var siGc = 0
+			for siGc < nSlots {
+				let sl = fn.slots[siGc]
+				if slotRegisterGc[siGc] && sl.isGcRoot {
+					let off = slotOffs[siGc]
+					let sz = if sl.size <= 8 { 8 } else { NatAlignUp(sl.size, 8) }
+					if sl.layoutId >= 0 && sl.layoutId < prog.layouts.Len() {
+						let lay = prog.layouts[sl.layoutId]
+						for po in lay.gcPtrOffsets {
+							gcPtrOffs.Push(off + po)
+						}
+						if lay.traceSym != "" && self.allFuncs.Has(lay.traceSym) {
+							gcAggs.Push(NatStackAggItem{ off: off; traceSym: lay.traceSym })
+							gcAggSizes.Push(sz)
+						}
+					} else {
+						gcPtrOffs.Push(off)
+					}
+				}
+				siGc += 1
+			}
 		}
 
 		// Linear-scan allocate non-GC 64-bit scalars to callee-saved GPRs s2..s11 (x18..x27) & pool-reuse stack slots
