@@ -316,7 +316,8 @@ const I18N_EN = {
   "foot.index": "Package Index",
   "foot.spec": "Spec",
   "foot.roadmap": "Roadmap",
-  "foot.releases": "Releases"
+  "foot.releases": "Releases",
+  "foot.qq": "QQ Group 344360090"
 };
 
 const EN_SNIPPETS = {
@@ -564,6 +565,19 @@ if (installCopyBtn) {
     } catch {
       installCopyBtn.textContent = currentLang === "en" ? "Failed" : "失败";
     }
+  });
+}
+
+const qqCopyBtn = document.getElementById("qqCopyBtn");
+if (qqCopyBtn) {
+  qqCopyBtn.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText("344360090");
+      qqCopyBtn.textContent = currentLang === "en" ? "Copied: 344360090" : "已复制 QQ 群: 344360090";
+      setTimeout(() => {
+        qqCopyBtn.textContent = currentLang === "en" ? "QQ Group 344360090" : "QQ 群 344360090";
+      }, 1500);
+    } catch {}
   });
 }
 
