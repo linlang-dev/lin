@@ -1,0 +1,115 @@
+#!/usr/bin/env sh
+# Lin programming language installer for Linux & macOS
+# Usage: curl -fsSL https://mogud.github.io/lin/install.sh | sh
+# Optional env vars:
+#   LIN_VERSION      Install a specific release tag (default: latest)
+#   LIN_INSTALL_DIR  Target directory (default: $HOME/.lin)
+set -eu
+
+REPO="mogud/lin"
+INSTALL_DIR="${LIN_INSTALL_DIR:-$HOME/.lin}"
+
+need_cmd() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    echo "error: required command '$1' not found" >&2
+    exit 1
+  fi
+}
+
+need_cmd curl
+need_cmd tar
+
+OS_RAW="$(uname -s)"
+ARCH_RAW="$(uname -m)"
+
+case "$OS_RAW" in
+  Linux)  OS="linux" ;;
+  Darwin) OS="macos" ;;
+  *)
+    echo "error: unsupported OS '$OS_RAW' (use install.ps1 on Windows)" >&2
+    exit 1
+    ;;
+esac
+
+case "$ARCH_RAW" in
+  x86_64|amd64)   ARCH="x86_64" ;;
+  aarch64|arm64)  ARCH="aarch64" ;;
+  riscv64)        ARCH="riscv64" ;;
+  *)
+    echo "error: unsupported architecture '$ARCH_RAW'" >&2
+    exit 1
+    ;;
+esac
+
+if [ "$OS" = "macos" ] && [ "$ARCH" != "aarch64" ]; then
+  echo "error: macOS release binaries currently target Apple Silicon (aarch64); got '$ARCH'" >&2
+  exit 1
+fi
+
+VERSION="${LIN_VERSION:-}"
+if [ -z "$VERSION" ]; then
+  echo "Resolving latest Lin release..."
+  LATEST_URL="$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
+  VERSION="${LATEST_URL##*/}"
+  if [ -z "$VERSION" ] || [ "$VERSION" = "latest" ]; then
+    echo "error: failed to resolve latest release version; set LIN_VERSION explicitly" >&2
+    exit 1
+  fi
+fi
+
+PKG="lin-${VERSION}-${OS}-${ARCH}"
+ARCHIVE="${PKG}.tar.gz"
+BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+echo "Downloading ${ARCHIVE} (${VERSION})..."
+curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
+
+if curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt" 2>/dev/null; then
+  EXPECTED="$(grep " ${ARCHIVE}\$" "${TMP_DIR}/SHA256SUMS.txt" | awk '{print $1}' | head -n 1 || true)"
+  if [ -n "$EXPECTED" ]; then
+    if command -v sha256sum >/dev/null 2>&1; then
+      ACTUAL="$(sha256sum "${TMP_DIR}/${ARCHIVE}" | awk '{print $1}')"
+    elif command -v shasum >/dev/null 2>&1; then
+      ACTUAL="$(shasum -a 256 "${TMP_DIR}/${ARCHIVE}" | awk '{print $1}')"
+    else
+      ACTUAL=""
+    fi
+    if [ -n "$ACTUAL" ] && [ "$ACTUAL" != "$EXPECTED" ]; then
+      echo "error: SHA-256 mismatch for ${ARCHIVE} (expected ${EXPECTED}, got ${ACTUAL})" >&2
+      exit 1
+    fi
+    [ -n "$ACTUAL" ] && echo "Verified SHA-256: ${ACTUAL}"
+  fi
+fi
+
+tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"
+
+mkdir -p "${INSTALL_DIR}"
+for sub in bin core std runtime docs editors; do
+  if [ -d "${TMP_DIR}/${PKG}/${sub}" ]; then
+    rm -rf "${INSTALL_DIR}/${sub}"
+    cp -R "${TMP_DIR}/${PKG}/${sub}" "${INSTALL_DIR}/${sub}"
+  fi
+done
+for f in README.md LICENSE; do
+  if [ -f "${TMP_DIR}/${PKG}/${f}" ]; then
+    cp "${TMP_DIR}/${PKG}/${f}" "${INSTALL_DIR}/${f}"
+  fi
+done
+chmod +x "${INSTALL_DIR}/bin/lin"
+
+echo ""
+echo "Installed Lin ${VERSION} to ${INSTALL_DIR}"
+"${INSTALL_DIR}/bin/lin" version || true
+
+case ":${PATH}:" in
+  *":${INSTALL_DIR}/bin:"*) ;;
+  *)
+    echo ""
+    echo "Add Lin to your PATH by adding this line to your shell profile (~/.bashrc, ~/.zshrc, etc.):"
+    echo "  export PATH=\"${INSTALL_DIR}/bin:\$PATH\""
+    ;;
+esac
