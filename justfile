@@ -1,10 +1,13 @@
 set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
 
-bootstrap_ver := "0.8.1"
+bootstrap_ver := "0.9.0"
 bootstrap_base_url := "https://github.com/mogud/lin/releases/download/" + bootstrap_ver
-bootstrap_sha_win_x64 := "35ac1469e71e74da141865e0865a052d272928ffa2ced7a7b2fe1bb883f0ded8"
-bootstrap_sha_linux_x64 := "e76404eb0f7c330a5e2bc2da6f041d49b6c775ed874729a901c6f4e1374af883"
-bootstrap_sha_macos_arm64 := "fcf8e386a14a47bb3318bfff6a9f22afdc018fecb4c1c58218d0f8e107bdc9dc"
+bootstrap_sha_win_x64 := "cd4f740f6f1a8aed8aa44e9ed8cc445ae512b53ca7e027c952bc1d0369c34f27"
+bootstrap_sha_win_arm64 := "042e0a4585d0aef5f2cdaf73544f353380895fb53f98ad5b0b4c7f8a7d2bf212"
+bootstrap_sha_linux_x64 := "85096bab69c5c440bf5cc58c5298bfb3136db27766e72833fe26853c3ac9dc54"
+bootstrap_sha_linux_arm64 := "542510b99db6e14292d3f0f44accebd7369535d2e83081c1ee92207a846bbdd2"
+bootstrap_sha_linux_rv64 := "96d46f31704a44255e74e13b2967438667e9c8465c82dbd309b9c13dd42d03a2"
+bootstrap_sha_macos_arm64 := "cd3e3311de181a4b58e96eec722c4db7bf6415a0b4ef592e5c876678b5183b71"
 
 lin := if os() == "windows" { "./.lin/bin/lin.exe" } else { "./.lin/bin/lin" }
 export TMP := join(justfile_directory(), ".lin", "tmp")
@@ -34,11 +37,14 @@ stage0:
     if ($env:LIN_STAGE0 -and (Test-Path $env:LIN_STAGE0)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null; Copy-Item $env:LIN_STAGE0 $bin -Force; exit 0 }; \
     if (Test-Path $bin) { exit 0 }; \
     New-Item -ItemType Directory -Force -Path $dir, .lin\tmp | Out-Null; \
-    $pkg = "lin-$ver-windows-x86_64"; $zip = ".lin\tmp\$pkg.zip"; $url = "{{bootstrap_base_url}}/$pkg.zip"; \
+    $isArm64 = ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -eq 'Arm64'); \
+    $pkg = if ($isArm64) { "lin-$ver-windows-aarch64" } else { "lin-$ver-windows-x86_64" }; \
+    $expected = if ($isArm64) { '{{bootstrap_sha_win_arm64}}' } else { '{{bootstrap_sha_win_x64}}' }; \
+    $zip = ".lin\tmp\$pkg.zip"; $url = "{{bootstrap_base_url}}/$pkg.zip"; \
     Write-Output "Downloading stage0: $url"; Invoke-WebRequest -Uri $url -OutFile $zip; \
     $sha = [System.Security.Cryptography.SHA256]::Create(); \
     $actual = [System.BitConverter]::ToString($sha.ComputeHash([System.IO.File]::ReadAllBytes((Resolve-Path $zip).Path))).Replace('-', '').ToLower(); \
-    if ($actual -ne '{{bootstrap_sha_win_x64}}') { Remove-Item $zip -Force -ErrorAction SilentlyContinue; throw "stage0 SHA256 mismatch: expected {{bootstrap_sha_win_x64}}, got $actual" }; \
+    if ($actual -ne $expected) { Remove-Item $zip -Force -ErrorAction SilentlyContinue; throw "stage0 SHA256 mismatch: expected $expected, got $actual" }; \
     $ext = (Resolve-Path .lin\tmp).Path + "\stage0_extract"; if (Test-Path $ext) { Remove-Item -Recurse -Force $ext }; \
     Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory((Resolve-Path $zip).Path, $ext); \
     Copy-Item "$ext\$pkg\bin\lin.exe" $bin -Force; Remove-Item -Recurse -Force $ext, $zip -ErrorAction SilentlyContinue; \
@@ -58,6 +64,10 @@ stage0:
     os="$(uname -s)"; arch="$(uname -m)"
     if [ "${os}" = "Linux" ] && [ "${arch}" = "x86_64" ]; then
         pkg="lin-${ver}-linux-x86_64"; expected="{{bootstrap_sha_linux_x64}}"
+    elif [ "${os}" = "Linux" ] && ( [ "${arch}" = "aarch64" ] || [ "${arch}" = "arm64" ] ); then
+        pkg="lin-${ver}-linux-aarch64"; expected="{{bootstrap_sha_linux_arm64}}"
+    elif [ "${os}" = "Linux" ] && [ "${arch}" = "riscv64" ]; then
+        pkg="lin-${ver}-linux-riscv64"; expected="{{bootstrap_sha_linux_rv64}}"
     elif [ "${os}" = "Darwin" ] && [ "${arch}" = "arm64" ]; then
         pkg="lin-${ver}-macos-aarch64"; expected="{{bootstrap_sha_macos_arm64}}"
     else
