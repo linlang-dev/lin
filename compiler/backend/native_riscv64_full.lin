@@ -51,6 +51,9 @@ pub struct Rv64Linker {
 	pub fullRuntime: Bool
 	pub useLinuxSyscall: Bool
 	pub panicHandlerSym: String
+	pub curVRegRegs: List[I64]
+	pub curSaveRegs: List[I64]
+	pub curSaveOffs: List[I64]
 	pub errors: List[String]
 	pub nextLblId: I64
 }
@@ -102,6 +105,9 @@ def Rv64Linker {
 			fullRuntime: false
 			useLinuxSyscall: false
 			panicHandlerSym: ""
+			curVRegRegs: []
+			curSaveRegs: []
+			curSaveOffs: []
 			errors: []
 			nextLblId: 1
 		}
@@ -1415,6 +1421,11 @@ def Rv64Linker {
 			self.asm.Addi(rd, 0, 0)
 			return
 		}
+		if v < self.curVRegRegs.Len() && self.curVRegRegs[v] >= 0 {
+			let r = self.curVRegRegs[v]
+			if rd != r { self.asm.Addi(rd, r, 0) }
+			return
+		}
 		if Rv64IsAgg(fn.vregs[v].kind) {
 			self.EmitLeaFp(rd, vregOffs[v])
 		} else {
@@ -1424,6 +1435,11 @@ def Rv64Linker {
 
 	fun StoreVReg(var self, fn: ^ir.IrFunc, v: I64, rs: I64, vregOffs: List[I64]) {
 		if v < 0 || v >= fn.vregs.Len() { return }
+		if v < self.curVRegRegs.Len() && self.curVRegRegs[v] >= 0 {
+			let r = self.curVRegRegs[v]
+			if r != rs { self.asm.Addi(r, rs, 0) }
+			return
+		}
 		if !Rv64IsAgg(fn.vregs[v].kind) {
 			self.EmitStoreFp64(rs, vregOffs[v])
 		}
@@ -1762,39 +1778,255 @@ def Rv64Linker {
 			}
 		}
 
-		// Allocate vregs (all on stack at negative fp offsets for rock-solid GC root scanning)
+		// Compute vreg liveness intervals so dead vreg stack slots & callee-saved GPRs can be reused safely
+		let nv = fn.vregs.Len()
+		let vStarts: List[I64] = []
+		let vEnds: List[I64] = []
+		var vi0 = 0
+		for vi0 < nv {
+			vStarts.Push(-1)
+			vEnds.Push(-1)
+			vi0 += 1
+		}
+		let blkStartPos: List[I64] = []
+		let blkEndPos: List[I64] = []
+		var pos = 0
+		for blk in fn.blocks {
+			blkStartPos.Push(pos)
+			for inst in blk.insts {
+				match inst {
+					.ConstInt(d, _, _) => RecordIntervalUse(vStarts, vEnds, d, pos)
+					.ConstFloat(d, _, _) => RecordIntervalUse(vStarts, vEnds, d, pos)
+					.ConstBool(d, _) => RecordIntervalUse(vStarts, vEnds, d, pos)
+					.ConstStr(d, _, _) => RecordIntervalUse(vStarts, vEnds, d, pos)
+					.ConstSliceBytes(d, _, _) => RecordIntervalUse(vStarts, vEnds, d, pos)
+					.ConstNull(d, _) => RecordIntervalUse(vStarts, vEnds, d, pos)
+					.SlotAddr(d, _) => RecordIntervalUse(vStarts, vEnds, d, pos)
+					.GlobalAddr(d, _) => RecordIntervalUse(vStarts, vEnds, d, pos)
+					.FuncAddr(d, _) => RecordIntervalUse(vStarts, vEnds, d, pos)
+					.FieldAddr(d, b, _) => { RecordIntervalUse(vStarts, vEnds, b, pos); RecordIntervalUse(vStarts, vEnds, d, pos) }
+					.IndexAddr(d, b, ix, _) => { RecordIntervalUse(vStarts, vEnds, b, pos); RecordIntervalUse(vStarts, vEnds, ix, pos); RecordIntervalUse(vStarts, vEnds, d, pos) }
+					.Load(d, a, _, _, _) | .GcLoad(d, a, _, _, _) | .RawLoad(d, a, _, _, _) => { RecordIntervalUse(vStarts, vEnds, a, pos); RecordIntervalUse(vStarts, vEnds, d, pos) }
+					.Store(a, _, s, _, _) | .GcStore(a, _, s, _, _) | .RawStore(a, _, s, _, _) => { RecordIntervalUse(vStarts, vEnds, a, pos); RecordIntervalUse(vStarts, vEnds, s, pos) }
+					.CopyMem(d, s, _) => { RecordIntervalUse(vStarts, vEnds, d, pos); RecordIntervalUse(vStarts, vEnds, s, pos) }
+					.ZeroMem(d, _) => RecordIntervalUse(vStarts, vEnds, d, pos)
+					.Move(d, s, _, _) => { RecordIntervalUse(vStarts, vEnds, s, pos); RecordIntervalUse(vStarts, vEnds, d, pos) }
+					.BinOp(d, _, l, r, _) => { RecordIntervalUse(vStarts, vEnds, l, pos); RecordIntervalUse(vStarts, vEnds, r, pos); RecordIntervalUse(vStarts, vEnds, d, pos) }
+					.Cmp(d, _, l, r, _) => { RecordIntervalUse(vStarts, vEnds, l, pos); RecordIntervalUse(vStarts, vEnds, r, pos); RecordIntervalUse(vStarts, vEnds, d, pos) }
+					.UnaryOp(d, _, s, _) => { RecordIntervalUse(vStarts, vEnds, s, pos); RecordIntervalUse(vStarts, vEnds, d, pos) }
+					.Cast(d, s, _, _) => { RecordIntervalUse(vStarts, vEnds, s, pos); RecordIntervalUse(vStarts, vEnds, d, pos) }
+					.GcAlloc(d, _, _) => RecordIntervalUse(vStarts, vEnds, d, pos)
+					.CallDirect(d, _, args, _, _) => { for a in args { RecordIntervalUse(vStarts, vEnds, a, pos) }; RecordIntervalUse(vStarts, vEnds, d, pos) }
+					.CallExtern(d, _, _, args, _, _, _, _) => { for a in args { RecordIntervalUse(vStarts, vEnds, a, pos) }; RecordIntervalUse(vStarts, vEnds, d, pos) }
+					.CallIndirect(d, fpV, args, _, _, _) => { RecordIntervalUse(vStarts, vEnds, fpV, pos); for a in args { RecordIntervalUse(vStarts, vEnds, a, pos) }; RecordIntervalUse(vStarts, vEnds, d, pos) }
+					.CallDyn(d, dv, _, args, _, _) => { RecordIntervalUse(vStarts, vEnds, dv, pos); for a in args { RecordIntervalUse(vStarts, vEnds, a, pos) }; RecordIntervalUse(vStarts, vEnds, d, pos) }
+					.MakeClosure(d, _, envV) => { RecordIntervalUse(vStarts, vEnds, envV, pos); RecordIntervalUse(vStarts, vEnds, d, pos) }
+					.MakeDynBox(d, dp, _) => { RecordIntervalUse(vStarts, vEnds, dp, pos); RecordIntervalUse(vStarts, vEnds, d, pos) }
+					.DynIsType(d, dv, _) => { RecordIntervalUse(vStarts, vEnds, dv, pos); RecordIntervalUse(vStarts, vEnds, d, pos) }
+					.DynDowncast(d, dv, _, _, _) => { RecordIntervalUse(vStarts, vEnds, dv, pos); RecordIntervalUse(vStarts, vEnds, d, pos) }
+					.DeferMark(d) => RecordIntervalUse(vStarts, vEnds, d, pos)
+					.DeferPush(_, envR, _) => RecordIntervalUse(vStarts, vEnds, envR, pos)
+					.DeferRunUntil(mr) => RecordIntervalUse(vStarts, vEnds, mr, pos)
+					.RecoverCall(d, _, envR, _, _) => { RecordIntervalUse(vStarts, vEnds, envR, pos); RecordIntervalUse(vStarts, vEnds, d, pos) }
+					.Panic(mr) => RecordIntervalUse(vStarts, vEnds, mr, pos)
+					.AtomicOp(d, _, p, v, ex, _) => { RecordIntervalUse(vStarts, vEnds, p, pos); RecordIntervalUse(vStarts, vEnds, v, pos); RecordIntervalUse(vStarts, vEnds, ex, pos); RecordIntervalUse(vStarts, vEnds, d, pos) }
+					_ => {}
+				}
+				pos += 1
+			}
+			match blk.term {
+				.CondBr(c, _, _) => RecordIntervalUse(vStarts, vEnds, c, pos)
+				.Switch(v, _, _, _) => RecordIntervalUse(vStarts, vEnds, v, pos)
+				.Ret(hasV, v) => { if hasV { RecordIntervalUse(vStarts, vEnds, v, pos) } }
+				_ => {}
+			}
+			blkEndPos.Push(pos)
+			pos += 1
+		}
+		var bbi = 0
+		for bbi < fn.blocks.Len() {
+			let bEnd = blkEndPos[bbi]
+			let targets: List[I64] = []
+			match fn.blocks[bbi].term {
+				.Br(t) => targets.Push(t)
+				.CondBr(_, t1, t2) => { targets.Push(t1); targets.Push(t2) }
+				.Switch(_, _, ts, dB) => { for t in ts { targets.Push(t) }; targets.Push(dB) }
+				_ => {}
+			}
+			for t in targets {
+				if t >= 0 && t < blkStartPos.Len() && blkStartPos[t] <= bEnd {
+					let loopStart = blkStartPos[t]
+					var k = 0
+					for k < nv {
+						if vStarts[k] >= 0 && vStarts[k] <= loopStart && vEnds[k] >= loopStart && vEnds[k] < bEnd {
+							vEnds[k] = bEnd
+						}
+						k += 1
+					}
+				}
+			}
+			bbi += 1
+		}
+
+		// Linear-scan allocate non-GC 64-bit scalars to callee-saved GPRs s2..s11 (x18..x27) & pool-reuse stack slots
 		let vregOffs: List[I64] = []
+		let vregRegs: List[I64] = []
 		let vregSzs: List[I64] = []
-		for vr in fn.vregs {
+		vi0 = 0
+		for vi0 < nv {
+			let vr = fn.vregs[vi0]
 			let isAgg = Rv64IsAgg(vr.kind)
 			let rawSz = if isAgg {
 				let lid = match vr.kind { .Aggregate(id) => id; _ => -1 }
 				if lid >= 0 && lid < prog.layouts.Len() && prog.layouts[lid].size > 0 { prog.layouts[lid].size } else { 8 }
 			} else { 8 }
-			let sz = NatAlignUp(rawSz, 8)
-			localOff = NatAlignUp(localOff + sz, 8)
-			let off = -localOff
-			vregOffs.Push(off)
+			vregOffs.Push(0)
+			vregRegs.Push(-1)
 			vregSzs.Push(rawSz)
+			vi0 += 1
+		}
+		let vOrder: List[I64] = []
+		vi0 = 0
+		for vi0 < nv {
+			if vStarts[vi0] >= 0 { vOrder.Push(vi0) }
+			vi0 += 1
+		}
+		NatSortIndicesByKey(vOrder, vStarts)
+
+		let regEnd: List[I64] = [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
+		let regUsed: List[Bool] = [false, false, false, false, false, false, false, false, false, false]
+		let nonGcActive: List[NatSpillSlot] = []
+		let nonGcFree: List[NatSpillSlot] = []
+		let gcPtrActive: List[NatSpillSlot] = []
+		let gcPtrFree: List[NatSpillSlot] = []
+		let gcAggActive: Map[I64, List[NatSpillSlot]] = [:]
+		let gcAggFree: Map[I64, List[NatSpillSlot]] = [:]
+		let uniqueGcPtrOffs: Set[I64] = []
+		let uniqueGcAggOffs: Set[I64] = []
+
+		for vIdx in vOrder {
+			let vr = fn.vregs[vIdx]
+			let stP = vStarts[vIdx]
+			let enP = vEnds[vIdx]
+			let sz = NatAlignUp(vregSzs[vIdx], 8)
+			var vPool = 0 // 0=nonGC, 1=gcPtr, 2=gcAgg
+			var vLid = -1
 			if self.fullRuntime && !fn.isNoGC {
 				match vr.kind {
-					.Ref => gcPtrOffs.Push(off)
+					.Ref => { vPool = 1 }
 					.Aggregate(lid) => {
 						if lid >= 0 && lid < prog.layouts.Len() {
 							let lay = prog.layouts[lid]
-							for po in lay.gcPtrOffsets {
-								gcPtrOffs.Push(off + po)
-							}
-							if lay.traceSym != "" && self.allFuncs.Has(lay.traceSym) {
-								gcAggs.Push(NatStackAggItem{ off: off; traceSym: lay.traceSym })
-								gcAggSizes.Push(sz)
+							if lay.gcPtrOffsets.Len() > 0 || (lay.traceSym != "" && self.allFuncs.Has(lay.traceSym)) {
+								vPool = 2
+								vLid = lid
 							}
 						}
 					}
 					_ => {}
 				}
 			}
+			if vPool == 0 {
+				let regEligible = match vr.kind {
+					.I64 | .U64 | .Ptr | .Bool | .I8 | .U8 | .I16 | .U16 | .I32 | .U32 => true
+					.Ref => !self.fullRuntime || fn.isNoGC
+					_ => false
+				}
+				if regEligible {
+					var chosen = -1
+					var ri = 0
+					for ri < 10 {
+						if regEnd[ri] < stP {
+							chosen = ri
+							break
+						}
+						ri += 1
+					}
+					if chosen >= 0 {
+						vregRegs[vIdx] = 18 + chosen // s2..s11 (x18..x27)
+						regEnd[chosen] = enP
+						regUsed[chosen] = true
+						continue
+					}
+				}
+				var ai = nonGcActive.Len() - 1
+				for ai >= 0 {
+					if nonGcActive[ai].endPos < stP {
+						nonGcFree.Push(nonGcActive[ai])
+						let last = nonGcActive.Len() - 1
+						if ai != last { nonGcActive[ai] = nonGcActive[last] }
+						_ = nonGcActive.Pop()
+					}
+					ai -= 1
+				}
+				vregOffs[vIdx] = NatAllocSpillSlot(var localOff, nonGcActive, nonGcFree, sz, stP, enP)
+			} else if vPool == 1 {
+				var ai = gcPtrActive.Len() - 1
+				for ai >= 0 {
+					if gcPtrActive[ai].endPos < stP {
+						gcPtrFree.Push(gcPtrActive[ai])
+						let last = gcPtrActive.Len() - 1
+						if ai != last { gcPtrActive[ai] = gcPtrActive[last] }
+						_ = gcPtrActive.Pop()
+					}
+					ai -= 1
+				}
+				let off = NatAllocSpillSlot(var localOff, gcPtrActive, gcPtrFree, 8, stP, enP)
+				vregOffs[vIdx] = off
+				if !uniqueGcPtrOffs.Has(off) {
+					uniqueGcPtrOffs.Add(off)
+					gcPtrOffs.Push(off)
+				}
+			} else {
+				if !gcAggActive.Has(vLid) {
+					let emptyA: List[NatSpillSlot] = []
+					let emptyF: List[NatSpillSlot] = []
+					gcAggActive.Set(vLid, emptyA)
+					gcAggFree.Set(vLid, emptyF)
+				}
+				let actList = gcAggActive.GetOr(vLid, [])
+				let freeList = gcAggFree.GetOr(vLid, [])
+				var ai = actList.Len() - 1
+				for ai >= 0 {
+					if actList[ai].endPos < stP {
+						freeList.Push(actList[ai])
+						let last = actList.Len() - 1
+						if ai != last { actList[ai] = actList[last] }
+						_ = actList.Pop()
+					}
+					ai -= 1
+				}
+				let off = NatAllocSpillSlot(var localOff, actList, freeList, sz, stP, enP)
+				vregOffs[vIdx] = off
+				if !uniqueGcAggOffs.Has(off) {
+					uniqueGcAggOffs.Add(off)
+					let lay = prog.layouts[vLid]
+					for goff in lay.gcPtrOffsets {
+						gcPtrOffs.Push(off + goff)
+					}
+					if lay.traceSym != "" && self.allFuncs.Has(lay.traceSym) {
+						gcAggs.Push(NatStackAggItem{ off: off; traceSym: lay.traceSym })
+						gcAggSizes.Push(sz)
+					}
+				}
+			}
 		}
+
+		// Reserve save slots for used callee-saved GPRs s2..s11 (x18..x27)
+		let saveRegs: List[I64] = []
+		let saveOffs: List[I64] = []
+		var riSave = 0
+		for riSave < 10 {
+			if regUsed[riSave] {
+				localOff = NatAlignUp(localOff + 8, 8)
+				saveRegs.Push(18 + riSave)
+				saveOffs.Push(-localOff)
+			}
+			riSave += 1
+		}
+		self.curVRegRegs = vregRegs
+		self.curSaveRegs = saveRegs
+		self.curSaveOffs = saveOffs
 
 		// Reserve 128-byte discard/recover scratch region
 		localOff = NatAlignUp(localOff + 128, 16)
@@ -1819,6 +2051,12 @@ def Rv64Linker {
 		self.asm.Addi(8, 2, 0) // fp = sp
 		if localsBytes > 0 {
 			self.EmitSubSp(localsBytes)
+			// Save used callee-saved GPRs s2..s11
+			var sri = 0
+			for sri < saveRegs.Len() {
+				self.EmitStoreFp64(saveRegs[sri], saveOffs[sri])
+				sri += 1
+			}
 			// Zero GC pointer slots and traced aggregates (enums/unions) without clobbering a0..a7 / fa0..fa7
 			if self.fullRuntime && !fn.isNoGC {
 				for po in gcPtrOffs {
@@ -2508,6 +2746,11 @@ def Rv64Linker {
 		}
 
 		self.asm.DefineLabel(retLbl)
+		var rri = saveRegs.Len() - 1
+		for rri >= 0 {
+			self.EmitLoadFp64(saveRegs[rri], saveOffs[rri])
+			rri -= 1
+		}
 		self.asm.Addi(2, 8, 0) // sp = fp
 		self.EmitPopFpRa()
 		self.asm.Ret()
