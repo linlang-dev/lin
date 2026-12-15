@@ -1305,8 +1305,10 @@ def IrLowerer {
 	fun LowerFuncMeta(var self, fm: ^sem.FuncMeta) {
 		if sem.HasExternAttr(fm.decl.attrs) || !fm.decl.hasBody { return }
 		if fm.decl.typeParams.Len() > 0 && fm.typeSubst.Len() == 0 { return }
-		if self.loweredFuncs.Has(fm.mangled) { return }
-		self.loweredFuncs.Add(fm.mangled)
+		if !self.isParallelShard {
+			if self.loweredFuncs.Has(fm.mangled) { return }
+			self.loweredFuncs.Add(fm.mangled)
+		}
 
 		let prevMod = self.env.curModAlias
 		let prevSubst = self.curSubst
@@ -1356,6 +1358,13 @@ def IrLowerer {
 			f.name = sem.ExportSymbolName(fm.decl.attrs, fm.mangled)
 		}
 		if sem.IsPanicHandlerFunc(fm.decl.attrs) {
+			if self.isParallelShard {
+				self.shardAborted = true
+				self.env.curModAlias = prevMod
+				self.curSubst = prevSubst
+				self.env.localConstIntVals = prevLocalConsts
+				return
+			}
 			self.prog.panicHandlerSym = f.name
 		}
 		if sem.IsInterruptFunc(fm.decl.attrs) {
@@ -1364,12 +1373,16 @@ def IrLowerer {
 		if sem.HasAttrName(fm.decl.attrs, "Section") {
 			f.section = sem.GetSectionAttr(fm.decl.attrs)
 		}
-		let fid = self.prog.funcs.Len()
-		self.prog.funcByName.Set(f.name, fid)
-		if fm.mangled != f.name {
-			self.prog.funcByName.Set(fm.mangled, fid)
+		if self.isParallelShard {
+			self.shardFunc = .Some(f)
+		} else {
+			let fid = self.prog.funcs.Len()
+			self.prog.funcByName.Set(f.name, fid)
+			if fm.mangled != f.name {
+				self.prog.funcByName.Set(fm.mangled, fid)
+			}
+			self.prog.funcs.Push(f)
 		}
-		self.prog.funcs.Push(f)
 
 		self.curFunc = f
 		self.curNoGC = isNoGC
@@ -1964,6 +1977,39 @@ def IrLowerer {
 	}
 }
 
+fun IrRemapFuncStringSyms(fn: ^IrFunc, symMap: Map[String, String]) {
+	var bi = 0
+	for bi < fn.blocks.Len() {
+		let blk = fn.blocks[bi]
+		var ii = 0
+		for ii < blk.insts.Len() {
+			match blk.insts[ii] {
+				.GlobalAddr(dst, sym) => {
+					match symMap.Get(sym) {
+						.Some(ns) => { blk.insts[ii] = IrInst.GlobalAddr(dst, ns) }
+						.None => {}
+					}
+				}
+				.ConstStr(dst, sym, len) => {
+					match symMap.Get(sym) {
+						.Some(ns) => { blk.insts[ii] = IrInst.ConstStr(dst, ns, len) }
+						.None => {}
+					}
+				}
+				.ConstSliceBytes(dst, sym, len) => {
+					match symMap.Get(sym) {
+						.Some(ns) => { blk.insts[ii] = IrInst.ConstSliceBytes(dst, ns, len) }
+						.None => {}
+					}
+				}
+				_ => {}
+			}
+			ii += 1
+		}
+		bi += 1
+	}
+}
+
 pub fun LowerProgramToIR(files: List[syntax.FileNode], testMode: Bool, benchMode: Bool, filter: String, noRuntime: Bool) -> ^IrProgram {
 	LowerProgramToIRForTarget(files, testMode, benchMode, filter, noRuntime, "", "")
 }
@@ -2171,11 +2217,190 @@ pub fun LowerProgramToIRForTarget(files: List[syntax.FileNode], testMode: Bool, 
 		lr.SynthesizeBenchMain(benchMetas)
 	}
 
+	// Pre-populate layouts for common primitives and all declared function signatures
+	// so parallel LowerFuncMeta waves achieve a high cache-hit rate.
+	_ = lr.EnsureLayout("I32")
+	_ = lr.EnsureLayout("U32")
+	_ = lr.EnsureLayout("U64")
+	_ = lr.EnsureLayout("F64")
+	_ = lr.EnsureLayout("F32")
+	_ = lr.EnsureLayout("Char")
+	_ = lr.EnsureLayout("*CVoid")
+	_ = lr.EnsureLayout("*U8")
+	_ = lr.EnsureLayout("List[U8]")
+	_ = lr.EnsureLayout("List[I64]")
+	_ = lr.EnsureLayout("List[String]")
+	for fm in env.funcOrder {
+		if fm.decl.typeParams.Len() > 0 && fm.typeSubst.Len() == 0 { continue }
+		let prevM = env.curModAlias
+		let prevS = lr.curSubst
+		env.curModAlias = fm.modAlias
+		lr.curSubst = fm.typeSubst
+		_ = lr.EnsureLayout(fm.retType)
+		for pt in fm.paramTypes {
+			_ = lr.EnsureLayout(pt)
+		}
+		env.curModAlias = prevM
+		lr.curSubst = prevS
+	}
+
 	var wi = 0
+	var parOk = 0
+	var parAbort = 0
+	var parWaves = 0
+	let nWorkers = 6
+	let shardEnvs: List[^sem.TypeEnv] = []
+	if !noRuntime {
+		var swe = 0
+		for swe < nWorkers {
+			shardEnvs.Push(env.CloneReadOnlyForIrShard())
+			swe += 1
+		}
+	}
 	for wi < lr.workQueue.Len() {
-		let fm = lr.workQueue[wi]
-		wi += 1
-		lr.LowerFuncMeta(fm)
+		let waveEnd = lr.workQueue.Len()
+		let waveLen = waveEnd - wi
+		if !noRuntime && waveLen >= 16 {
+			let waveFms: List[^sem.FuncMeta] = []
+			var k = wi
+			for k < waveEnd {
+				let fm = lr.workQueue[k]
+				if !sem.HasExternAttr(fm.decl.attrs) && fm.decl.hasBody && !(fm.decl.typeParams.Len() > 0 && fm.typeSubst.Len() == 0) && !lr.loweredFuncs.Has(fm.mangled) {
+					waveFms.Push(fm)
+				}
+				k += 1
+			}
+			wi = waveEnd
+			let nW = waveFms.Len()
+			if nW >= 16 {
+				parWaves += 1
+				let shards: List[?^IrLowerer] = []
+				var si = 0
+				for si < nW {
+					shards.Push(.None)
+					si += 1
+				}
+				let roNoRt = lr.noRuntime
+				let roTestMode = lr.testMode
+				let roBenchMode = lr.benchMode
+				let roFilter = lr.testFilter
+				let roUseDce = lr.useDce
+				let roFuncByMangled = lr.funcByMangled
+				let tasks: List[Task[I64]] = []
+				var w = 0
+				for w < nWorkers {
+					let wid = w
+					let shardEnv = shardEnvs[wid]
+					let tk = spawn {
+						var idx = wid
+						for idx < nW {
+							let fm = waveFms[idx]
+							var sh = IrLowerer{
+								prog: prog
+								env: shardEnv
+								noRuntime: roNoRt
+								testMode: roTestMode
+								benchMode: roBenchMode
+								testFilter: roFilter
+								useDce: roUseDce
+								curFunc: box IrFunc{
+									name: ""; linName: ""; params: []; retKind: .Void; retType: "Unit"; retSize: 0
+									slots: []; vregs: []; blocks: []
+									isNoGC: false; isNoReturn: false; isExport: false; isEntryMain: false; hasDefer: false; isVarArg: false; isBodyLowered: false
+								}
+								curBlockId: -1
+								curSubst: [:]
+								curRetType: "Unit"
+								curNoGC: false
+								locals: [:]
+								localSlots: [:]
+								varParams: []
+								loopStack: []
+								deferDepth: 0
+								funcDeferMarkReg: -1
+								hasFuncDefer: false
+								seqCounter: 0
+								synthSeq: 0
+								strSeq: 0
+								visitingLayouts: []
+								loweredFuncs: []
+								queuedFuncs: []
+								workQueue: []
+								funcByMangled: roFuncByMangled
+								isParallelShard: true
+							}
+							shardEnv.shardAborted.Clear()
+							sh.LowerFuncMeta(fm)
+							if !sh.shardAborted && shardEnv.shardAborted.Len() == 0 {
+								shards[idx] = .Some(box sh)
+							}
+							idx += nWorkers
+						}
+						0
+					}
+					tasks.Push(tk)
+					w += 1
+				}
+				for tk in tasks {
+					_ = tk.Join()
+				}
+				// Deterministically merge succeeded shards in exact wave order; fall back serially on misses
+				si = 0
+				for si < nW {
+					let fm = waveFms[si]
+					if lr.loweredFuncs.Has(fm.mangled) {
+						si += 1
+						continue
+					}
+					var merged = false
+					if let .Some(sh) = shards[si] {
+						if let .Some(f) = sh.shardFunc {
+							let symMap: Map[String, String] = [:]
+							var ni = 0
+							for ni < sh.shardNewStrs.Len() {
+								let realSym = lr.InternStr(sh.shardNewStrs[ni])
+								symMap.Set(sh.shardNewStrSyms[ni], realSym)
+								ni += 1
+							}
+							ni = 0
+							for ni < sh.shardNewByteStrs.Len() {
+								let realSym = lr.InternByteStr(sh.shardNewByteStrs[ni])
+								symMap.Set(sh.shardNewByteStrSyms[ni], realSym)
+								ni += 1
+							}
+							if symMap.Len() > 0 {
+								IrRemapFuncStringSyms(f, symMap)
+							}
+							lr.loweredFuncs.Add(fm.mangled)
+							let fid = lr.prog.funcs.Len()
+							lr.prog.funcByName.Set(f.name, fid)
+							if fm.mangled != f.name {
+								lr.prog.funcByName.Set(fm.mangled, fid)
+							}
+							lr.prog.funcs.Push(f)
+							for calleeFm in sh.shardEnqueued {
+								lr.EnqueueFunc(calleeFm)
+							}
+							merged = true
+							parOk += 1
+						}
+					}
+					if !merged {
+						parAbort += 1
+						lr.LowerFuncMeta(fm)
+					}
+					si += 1
+				}
+			} else {
+				for fm in waveFms {
+					lr.LowerFuncMeta(fm)
+				}
+			}
+		} else {
+			let fm = lr.workQueue[wi]
+			wi += 1
+			lr.LowerFuncMeta(fm)
+		}
 	}
 	if !noRuntime {
 		lr.EnsureTypeTraceFuncs()
@@ -2189,7 +2414,7 @@ pub fun LowerProgramToIRForTarget(files: List[syntax.FileNode], testMode: Bool, 
 	let t4 = if timing { time.NowNanos() } else { 0 }
 	if timing {
 		let tag = if noRuntime { "rt" } else { "user" }
-		Println("[timing:" + tag + "] buildEnv=" + I64ToString((t1 - t0) / 1000000) + "ms checkAll=" + I64ToString((t2 - t1) / 1000000) + "ms irLower=" + I64ToString((t3 - t2) / 1000000) + "ms irOpt=" + I64ToString((t4 - t3) / 1000000) + "ms")
+		Println("[timing:" + tag + "] buildEnv=" + I64ToString((t1 - t0) / 1000000) + "ms checkAll=" + I64ToString((t2 - t1) / 1000000) + "ms irLower=" + I64ToString((t3 - t2) / 1000000) + "ms irOpt=" + I64ToString((t4 - t3) / 1000000) + "ms parOk=" + I64ToString(parOk) + " parAbort=" + I64ToString(parAbort) + " waves=" + I64ToString(parWaves))
 	}
 	prog
 }
