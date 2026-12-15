@@ -20,6 +20,7 @@
       brand: "Lin Guide",
       navGuide: "Guide",
       navApi: "API Docs",
+      navIndex: "Packages ↗",
       navHome: "Website ↗",
       searchPh: "Search guide...",
       modalPh: "Search chapters and sections...",
@@ -37,6 +38,7 @@
       brand: "Lin 用户手册",
       navGuide: "用户手册",
       navApi: "API 文档",
+      navIndex: "包索引 ↗",
       navHome: "返回官网 ↗",
       searchPh: "搜索手册内容...",
       modalPh: "搜索章节、语法或工具链关键字...",
@@ -150,6 +152,8 @@
     document.getElementById("brandTitle").textContent = t.brand;
     document.getElementById("navGuide").textContent = t.navGuide;
     document.getElementById("navApi").textContent = t.navApi;
+    var navIndexEl = document.getElementById("navIndex");
+    if (navIndexEl) navIndexEl.textContent = t.navIndex;
     document.getElementById("navHome").textContent = t.navHome;
     document.getElementById("searchPlaceholder").textContent = t.searchPh;
     document.getElementById("cmd-in").placeholder = t.modalPh;

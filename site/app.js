@@ -196,6 +196,7 @@ const I18N_EN = {
   "nav.arch": "Toolchain",
   "nav.guide": "Guide",
   "nav.docs": "API Docs",
+  "nav.index": "Packages",
   "nav.download": "Download",
   "hero.badge": "General-Purpose Full-Stack · Live Hot Update · Fast M:N Coroutines · 17 Targets",
   "hero.title": "One clean language,<br /><span class=\"jb-gradient-text\">across the entire stack</span>",
