@@ -203,24 +203,34 @@ const I18N_EN = {
   "hero.ctaPlay": "▶ Try Lin in Browser",
   "hero.ctaTour": "Explore Full-Stack",
   "hero.ctaDownload": "Download 0.8.1 ↗",
+  "term.run": "RUN",
   "sc.kicker": "ONE LANGUAGE · FULL STACK",
   "sc.heading": "Built for the entire stack",
   "sc.sub": "Stop juggling scripting languages, backend runtimes, mobile glue, and C/C++ — one mental model and one toolchain span all four domains.",
+  "sc.s1.kicker": "GAME &amp; INTERACTIVE CLIENT",
   "sc.s1.tag": "Replace Lua · Native Speed",
   "sc.s1.title": "Game Clients &amp; Interactive Apps (Native + Hot Update)",
   "sc.s1.desc": "Runs as full-speed native machine code with low-pause concurrent tri-color GC. Opt into <code>--hot-update</code> to ship KB-sized <code>.lbc</code> bytecode patches via <code>lin patch</code> — zero JIT (App Store friendly), <code>OnReload</code> UI hooks, and <code>--watch</code> live reload in dev.",
+  "sc.s2.kicker": "BACKEND &amp; CLOUD NATIVE",
   "sc.s2.tag": "Go-Class Concurrency · Zero-libc",
   "sc.s2.title": "High-Concurrency Backends, CLIs &amp; Cloud Services",
   "sc.s2.desc": "Work-stealing M:N coroutines, fast <code>Channel</code>/<code>select</code>, native IOCP/epoll/kqueue netpoller, and batteries-included <code>std.http</code>, <code>std.net</code>, <code>std.json</code>, <code>std.log</code>, and <code>std.cli</code>. Both Linux x64 and ARM64 emit zero-libc static binaries ready for <code>FROM scratch</code>.",
+  "sc.s3.kicker": "MOBILE · DESKTOP · WEB",
   "sc.s3.tag": "One Core · Every Platform",
   "sc.s3.title": "Cross-Platform Mobile, Desktop &amp; Web Libraries",
   "sc.s3.desc": "Cross-compile from any host with zero gcc, LLVM, Android NDK, or Xcode — directly emitting 16KB-aligned Android <code>.so</code>, OpenHarmony, iOS/Simulator <code>.a</code>/<code>.dylib</code>, Desktop, and WASM32 so business logic and protocols stay 100% shared.",
+  "sc.s4.kicker": "SYSTEMS &amp; EMBEDDED",
   "sc.s4.tag": "Opt-In Low-Level · Zero Friction",
   "sc.s4.title": "Low-Level FFI &amp; Bare-Metal Escape Hatch",
   "sc.s4.desc": "Zero borrow-checker friction in everyday code; drop into <code>@NoGC</code>, <code>unsafe</code>, <code>pin</code>, <code>@Extern</code>, and <code>bare = true</code> whenever you write engine bindings, real-time hot paths, or RISC-V 32 / ARM Cortex-M firmware.",
   "pg.kicker": "WASM32 PLAYGROUND · SERVERLESS",
   "pg.heading": "Compile &amp; run Lin right in your browser",
   "pg.sub": "The self-hosted Lin compiler compiled to WebAssembly — emits and runs .wasm locally with zero backend.",
+  "pg.p1": "Hello &amp; Struct",
+  "pg.p2": "Enum &amp; Match",
+  "pg.p3": "List, Map &amp; std.json",
+  "pg.p4": "Fib &amp; box",
+  "pg.p5": "@When WASM32",
   "pg.reset": "Reset",
   "pg.run": "Run",
   "pg.output": "Output",
@@ -251,19 +261,27 @@ const I18N_EN = {
   "arch.kicker": "SELF-HOSTED CLI &amp; CROSS-COMPILATION",
   "arch.heading": "One binary, zero-dependency cross-builds",
   "arch.sub": "Pure Lin self-hosted compiler &amp; native runtime: cross-compile to 17 Desktop, Mobile, Web &amp; Bare-Metal targets with zero gcc, LLVM, NDK, or Xcode — with built-in tests, benchmarks, hot-patch tooling, package manager, and LSP.",
+  "rt.m1.kicker": "NATIVE COMPILER",
   "rt.m1.title": "Pure Lin Single Binary",
   "rt.m1.desc": "Built-in PE64 / ELF64 / Mach-O / WASM / ELF32 &amp; .a/.lib linkers, zero external toolchain",
+  "rt.m2.kicker": "CONCURRENT GC",
   "rt.m2.title": "Concurrent Tri-Color GC",
   "rt.m2.desc": "Hybrid write barrier + precise stack maps + 8KB size-class spans for low-pause throughput",
+  "rt.m3.kicker": "M:N SCHEDULER",
   "rt.m3.title": "Fast M:N Coroutines &amp; I/O",
   "rt.m3.desc": "Work-stealing + runnext handoff + IOCP/epoll/kqueue with minimal memory footprint",
+  "rt.m4.kicker": "HYBRID HOT UPDATE",
   "rt.m4.title": "AOT + Bytecode Hot Update",
   "rt.m4.desc": "Zero VM overhead on unpatched functions; lin patch verifies ABI &amp; emits KB-sized .lbc files",
   "dl.kicker": "GET STARTED · v0.8.1",
   "dl.heading": "Download Lin 0.8.1",
+  "dl.winLbl": "WINDOWS · NATIVE PE64",
   "dl.win": "Zero gcc needed; native PE64 .exe/.dll/.lib with --hot-update and 17-target cross-builds.",
+  "dl.linuxLbl": "LINUX · NATIVE ELF64",
   "dl.linux": "Zero external linker; default zero-libc pure-syscall static ELF64 with concurrent GC &amp; epoll.",
+  "dl.macosLbl": "MACOS · APPLE SILICON",
   "dl.macos": "Native Mach-O 64 &amp; Ad-hoc signing plus zero-Xcode iOS/Simulator .dylib/.a and zero-JIT hot update.",
+  "dl.vscodeLbl": "EDITOR · VSIX",
   "dl.vscodeTitle": "VS Code Extension",
   "dl.vscode": "Highlighting, formatting, built-in LSP hover/goto &amp; DWARF breakpoint debugging.",
   "cli.c1": "# Init project &amp; fetch owner/name deps from lin-index",
@@ -287,7 +305,11 @@ const I18N_EN = {
   "src.c1": "# Or bootstrap from source (requires only just, zero C compiler)",
   "src.c2": "# Full test suite + fixed-point bootstrap check",
   "src.c3": "# Link local VS Code extension for development",
-  "foot.index": "Package Index"
+  "foot.brand": "Lin Programming Language · Apache-2.0",
+  "foot.index": "Package Index",
+  "foot.spec": "Spec",
+  "foot.roadmap": "Roadmap",
+  "foot.releases": "Releases"
 };
 
 const EN_SNIPPETS = {
@@ -450,6 +472,28 @@ copyBtn.addEventListener("click", async () => {
 langToggle.addEventListener("click", () => {
   applyLang(currentLang === "zh" ? "en" : "zh", true);
 });
+
+const themeToggle = document.getElementById("themeToggle");
+function syncThemeButton() {
+  if (!themeToggle) return;
+  const isLight = document.documentElement.getAttribute("data-theme") === "light";
+  themeToggle.textContent = isLight ? "☾" : "☀";
+  themeToggle.title = isLight ? "Dark mode" : "Light mode";
+}
+if (themeToggle) {
+  syncThemeButton();
+  themeToggle.addEventListener("click", () => {
+    const isLight = document.documentElement.getAttribute("data-theme") === "light";
+    if (isLight) {
+      document.documentElement.removeAttribute("data-theme");
+      localStorage.setItem("lin-doc-theme", "dark");
+    } else {
+      document.documentElement.setAttribute("data-theme", "light");
+      localStorage.setItem("lin-doc-theme", "light");
+    }
+    syncThemeButton();
+  });
+}
 
 document.querySelectorAll(".spotlight").forEach((el) => {
   el.addEventListener("mousemove", (e) => {
