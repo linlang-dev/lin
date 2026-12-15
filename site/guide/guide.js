@@ -160,6 +160,14 @@
     document.getElementById("sideTitle").textContent = t.sideTitle;
     document.getElementById("tocTitle").textContent = t.tocTitle;
     document.getElementById("langBtn").textContent = t.langBtn;
+    var db = document.querySelector(".drawer-brand");
+    if (db) db.textContent = t.brand;
+    var mApi = document.getElementById("mNavApi");
+    if (mApi) mApi.textContent = t.navApi;
+    var mIdx = document.getElementById("mNavIndex");
+    if (mIdx) mIdx.textContent = t.navIndex;
+    var mHome = document.getElementById("mNavHome");
+    if (mHome) mHome.textContent = t.navHome;
   }
 
   function renderChapter(chId, secId) {
@@ -361,14 +369,42 @@
       window.openGuideSearch();
       return;
     }
+    if (e.key === "Escape") {
+      if (document.body.classList.contains("drawer-open")) {
+        window.closeGuideDrawer();
+        return;
+      }
+      if (!isOpen) return;
+      e.preventDefault();
+      window.closeGuideSearch();
+      return;
+    }
     if (!isOpen) return;
-    if (e.key === "Escape") { e.preventDefault(); window.closeGuideSearch(); }
-    else if (e.key === "ArrowDown" && curHits.length) { e.preventDefault(); selIdx = (selIdx + 1) % curHits.length; paintHits(); }
+    if (e.key === "ArrowDown" && curHits.length) { e.preventDefault(); selIdx = (selIdx + 1) % curHits.length; paintHits(); }
     else if (e.key === "ArrowUp" && curHits.length) { e.preventDefault(); selIdx = (selIdx - 1 + curHits.length) % curHits.length; paintHits(); }
     else if (e.key === "Enter" && curHits[selIdx]) { e.preventDefault(); window.location.hash = curHits[selIdx].href; window.closeGuideSearch(); }
   });
 
+  window.openGuideDrawer = function () {
+    document.body.classList.add("drawer-open");
+    const btn = document.getElementById("drawerToggle");
+    if (btn) btn.setAttribute("aria-expanded", "true");
+  };
+  window.closeGuideDrawer = function () {
+    document.body.classList.remove("drawer-open");
+    const btn = document.getElementById("drawerToggle");
+    if (btn) btn.setAttribute("aria-expanded", "false");
+  };
+  window.toggleGuideDrawer = function () {
+    if (document.body.classList.contains("drawer-open")) window.closeGuideDrawer();
+    else window.openGuideDrawer();
+  };
+  window.addEventListener("resize", () => {
+    if (window.innerWidth > 820) window.closeGuideDrawer();
+  });
+
   window.addEventListener("hashchange", () => {
+    window.closeGuideDrawer();
     const { chId, secId } = parseHash();
     renderChapter(chId, secId);
   });

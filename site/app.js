@@ -496,6 +496,71 @@ if (themeToggle) {
   });
 }
 
+// Mobile navigation drawer
+const mobileNavToggle = document.getElementById("mobileNavToggle");
+const mobileNavDrawer = document.getElementById("mobileNavDrawer");
+function setMobileNavOpen(open) {
+  if (!mobileNavToggle || !mobileNavDrawer) return;
+  mobileNavDrawer.hidden = !open;
+  mobileNavToggle.setAttribute("aria-expanded", open ? "true" : "false");
+}
+if (mobileNavToggle && mobileNavDrawer) {
+  mobileNavToggle.addEventListener("click", () => {
+    setMobileNavOpen(mobileNavDrawer.hidden);
+  });
+  mobileNavDrawer.querySelectorAll("a").forEach((link) => {
+    link.addEventListener("click", () => setMobileNavOpen(false));
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !mobileNavDrawer.hidden) setMobileNavOpen(false);
+  });
+  window.addEventListener("resize", () => {
+    if (window.innerWidth > 820 && !mobileNavDrawer.hidden) setMobileNavOpen(false);
+  });
+}
+
+// Hero quick install switcher & copy
+const INSTALL_CMDS = {
+  unix: { prompt: "$", cmd: "curl -fsSL https://mogud.github.io/lin/install.sh | sh" },
+  win: { prompt: "PS>", cmd: "irm https://mogud.github.io/lin/install.ps1 | iex" }
+};
+const installTabs = document.querySelectorAll(".install-tab");
+const installPrompt = document.getElementById("installPrompt");
+const installCmdEl = document.getElementById("installCmd");
+const installCopyBtn = document.getElementById("installCopyBtn");
+let currentInstallOs = /Win/i.test(navigator.platform || navigator.userAgent || "") ? "win" : "unix";
+
+function renderInstallOs(os) {
+  currentInstallOs = os === "win" ? "win" : "unix";
+  const cfg = INSTALL_CMDS[currentInstallOs];
+  if (installPrompt) installPrompt.textContent = cfg.prompt;
+  if (installCmdEl) installCmdEl.textContent = cfg.cmd;
+  installTabs.forEach((btn) => {
+    const active = btn.dataset.os === currentInstallOs;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+  });
+}
+if (installTabs.length && installCmdEl) {
+  renderInstallOs(currentInstallOs);
+  installTabs.forEach((btn) => {
+    btn.addEventListener("click", () => renderInstallOs(btn.dataset.os));
+  });
+}
+if (installCopyBtn) {
+  installCopyBtn.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(INSTALL_CMDS[currentInstallOs].cmd);
+      installCopyBtn.textContent = currentLang === "en" ? "Copied!" : "已复制!";
+      setTimeout(() => {
+        installCopyBtn.textContent = currentLang === "en" ? "Copy" : "复制";
+      }, 1500);
+    } catch {
+      installCopyBtn.textContent = currentLang === "en" ? "Failed" : "失败";
+    }
+  });
+}
+
 document.querySelectorAll(".spotlight").forEach((el) => {
   el.addEventListener("mousemove", (e) => {
     const rect = el.getBoundingClientRect();
