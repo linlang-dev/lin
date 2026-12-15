@@ -1,10 +1,12 @@
 <div align="center">
 
+<img src="site/assets/mascot.svg" alt="Lin 吉祥物" width="116" />
+
 # Lin
 
 **一套简洁语言，通吃全栈原生开发。**
 
-[![Release](https://img.shields.io/github/v/release/mogud/lin?style=flat-square&color=7F52FF)](https://github.com/mogud/lin/releases/latest)
+[![Release](https://img.shields.io/github/v/release/mogud/lin?style=flat-square&color=007ACC)](https://github.com/mogud/lin/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/mogud/lin/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/mogud/lin/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
 
