@@ -71,6 +71,10 @@ struct NatJumpPatch {
 	pub targetBlock: I64
 }
 
+@When(BuildTarget.ARCH != .Wasm32)
+@Extern("lin_list_append_bytes")
+fun nat_list_append_bytes(dst: List[U8], src: *U8, n: I64)
+
 struct NatBuf {
 	pub bytes: List[U8]
 }
@@ -116,6 +120,25 @@ def NatBuf {
 	fun EmitCStr(var self, s: String) {
 		self.EmitBytes(s)
 		self.Emit8(0)
+	}
+
+	@When(BuildTarget.ARCH != .Wasm32)
+	fun AppendU8List(var self, src: List[U8], count: I64) {
+		let n = if count < src.Len() { count } else { src.Len() }
+		if n <= 0 { return }
+		pin (src) {
+			unsafe { nat_list_append_bytes(self.bytes, src.AsPtr(), n) }
+		}
+	}
+
+	@When(BuildTarget.ARCH == .Wasm32)
+	fun AppendU8List(var self, src: List[U8], count: I64) {
+		let n = if count < src.Len() { count } else { src.Len() }
+		var i = 0
+		for i < n {
+			self.bytes.Push(src[i])
+			i += 1
+		}
 	}
 
 	fun EmitZeros(var self, n: I64) {
@@ -2056,6 +2079,7 @@ struct NatLinker {
 	pub usedExterns: List[String]
 	pub usedExternSet: Set[String]
 	pub definedSyms: Set[String]
+	pub preDefinedSyms: Set[String] = []
 	pub allFuncs: Map[String, ^ir.IrFunc]
 	pub canTriggerGc: Map[String, Bool]
 	pub stackFuncs: List[NatStackFuncRec]
@@ -2424,7 +2448,7 @@ def NatLinker {
 	}
 
 	fun RequireExtern(var self, sym: String, libHint: String) -> String {
-		if self.allFuncs.Has(sym) || self.definedSyms.Has(sym) {
+		if self.allFuncs.Has(sym) || self.definedSyms.Has(sym) || self.preDefinedSyms.Has(sym) {
 			return sym
 		}
 		// Map stdio inline wrappers and native runtime hooks directly to internal .text stubs
@@ -5901,13 +5925,16 @@ def NatLinker {
 		let doTime = ir.IsTimingsMode()
 		let nF = prog.funcs.Len()
 		if nF >= 32 {
+			self.asm.code.AlignTo(16, 0xCC)
 			let plans: List[?^NatFuncPlan] = []
 			let canGcs: List[Bool] = []
 			let shouldEmit: List[Bool] = []
+			let seenNames: Set[String] = []
 			var fi = 0
 			for fi < nF {
 				let fn = prog.funcs[fi]
-				let ok = fn.isBodyLowered && fn.blocks.Len() > 0 && !self.definedSyms.Has(fn.name)
+				let ok = fn.isBodyLowered && fn.blocks.Len() > 0 && !self.definedSyms.Has(fn.name) && !seenNames.Has(fn.name)
+				if ok { seenNames.Add(fn.name) }
 				shouldEmit.Push(ok)
 				canGcs.Push(if fn.isNoGC { false } else { self.canTriggerGc.GetOr(fn.name, true) })
 				plans.Push(.None)
@@ -5937,22 +5964,160 @@ def NatLinker {
 			for tk in tasks {
 				_ = tk.Join()
 			}
+
+			// Assign deterministic ftrace helper sequence numbers before parallel codegen
+			let ftraceSeqs: List[I64] = []
+			let shards: List[?^NatLinker] = []
 			fi = 0
 			for fi < nF {
+				shards.Push(.None)
 				if let .Some(pl) = plans[fi] {
 					let fn = prog.funcs[fi]
-					let t0 = if doTime { time.NowNanos() } else { 0 }
-					self.EmitIrFuncWithPlan(fn, prog, *pl, canGcs[fi])
-					if doTime {
-						let dt = time.NowNanos() - t0
-						emitNs += dt
-						if dt > slowNs {
-							slowNs = dt
-							slowFn = fn.name
+					if !fn.isNoGC && canGcs[fi] && pl.gcTraceSlotOffs.Len() > 0 {
+						ftraceSeqs.Push(self.traceHelperSeq)
+						self.traceHelperSeq += 1
+					} else {
+						ftraceSeqs.Push(-1)
+					}
+				} else {
+					ftraceSeqs.Push(-1)
+				}
+				fi += 1
+			}
+
+			let tEmit0 = if doTime { time.NowNanos() } else { 0 }
+			let spec = self.target
+			let roRdataAddrs = self.rdataAddrs
+			let roDataAddrs = self.dataAddrs
+			let roAllFuncs = self.allFuncs
+			let roCanGc = self.canTriggerGc
+			let roPreDef = self.definedSyms
+			let roHotIds = self.hotFuncIds
+			let roIsShared = self.isShared
+			let roNoLibc = self.noLibc
+			let roUseLinuxSys = self.useLinuxSyscall
+			let roSharedName = self.sharedName
+			let roPanicSym = self.panicHandlerSym
+			let roHotMode = self.hotUpdateMode
+			let emitTasks: List[Task[I64]] = []
+			w = 0
+			for w < nWorkers {
+				let wid = w
+				let tk = spawn {
+					var idx = wid
+					for idx < nF {
+						if let .Some(pl) = plans[idx] {
+							var sh = NatLinker{
+								target: spec
+								asm: X64Asm.New()
+								rdata: NatBuf.New()
+								data: NatBuf.New()
+								fnAddrs: [:]
+								rdataAddrs: roRdataAddrs
+								dataAddrs: roDataAddrs
+								tlsOffsets: tlsMap
+								tlsTotalSize: 0
+								userTlsOff: 0
+								userTlsSize: 0
+								externLibs: [:]
+								usedExterns: []
+								usedExternSet: []
+								definedSyms: []
+								preDefinedSyms: roPreDef
+								allFuncs: roAllFuncs
+								canTriggerGc: roCanGc
+								stackFuncs: []
+								stackSites: []
+								blockingWrappers: []
+								blockingWrapperSet: []
+								errors: []
+								traceHelperSeq: if ftraceSeqs[idx] >= 0 { ftraceSeqs[idx] } else { 0 }
+								isShared: roIsShared
+								noLibc: roNoLibc
+								useLinuxSyscall: roUseLinuxSys
+								sharedName: roSharedName
+								panicHandlerSym: roPanicSym
+								hotUpdateMode: roHotMode
+								hotFuncIds: roHotIds
+							}
+							sh.EmitIrFuncWithPlan(funcs[idx], prog, *pl, canGcs[idx])
+							shards[idx] = .Some(box sh)
 						}
+						idx += nWorkers
+					}
+					0
+				}
+				emitTasks.Push(tk)
+				w += 1
+			}
+			for tk in emitTasks {
+				_ = tk.Join()
+			}
+
+			// Merge emitted function shards in deterministic sequential order
+			fi = 0
+			for fi < nF {
+				if let .Some(sh) = shards[fi] {
+					let fn = prog.funcs[fi]
+					let baseOff = self.asm.code.Len()
+					let shBytes = sh.asm.code.bytes
+					let nB = shBytes.Len()
+					self.asm.code.AppendU8List(shBytes, nB)
+					for rel in sh.asm.relocs {
+						self.asm.relocs.Push(NatReloc{
+							sec: rel.sec
+							off: rel.off + baseOff
+							sym: rel.sym
+							isAbs64: rel.isAbs64
+							addend: rel.addend
+						})
+					}
+					self.definedSyms.Add(fn.name)
+					self.fnAddrs.Set(fn.name, baseOff + sh.fnAddrs.GetOr(fn.name, 0))
+					if ftraceSeqs[fi] >= 0 {
+						let ftSym = "__lin_ftrace_" + I64ToString(ftraceSeqs[fi])
+						self.definedSyms.Add(ftSym)
+						self.fnAddrs.Set(ftSym, baseOff + sh.fnAddrs.GetOr(ftSym, 0))
+					}
+					let newFuncIdx = self.stackFuncs.Len()
+					for sf in sh.stackFuncs {
+						self.stackFuncs.Push(NatStackFuncRec{
+							startOff: sf.startOff + baseOff
+							endOff: sf.endOff + baseOff
+							saveRegsPacked: sf.saveRegsPacked
+							ptrOffs: sf.ptrOffs
+							traceSym: sf.traceSym
+						})
+					}
+					for ss in sh.stackSites {
+						self.stackSites.Push(NatStackSiteRec{
+							retOff: ss.retOff + baseOff
+							funcIdx: newFuncIdx
+							liveRegMask: ss.liveRegMask
+							extraPtrs: ss.extraPtrs
+							extraAggs: ss.extraAggs
+						})
+					}
+					for df in sh.debugFuncs {
+						var dfCopy = df
+						dfCopy.startOff += baseOff
+						dfCopy.endOff += baseOff
+						self.debugFuncs.Push(dfCopy)
+					}
+					for sym in sh.usedExterns {
+						_ = self.RequireExtern(sym, sh.externLibs.GetOr(sym, ""))
+					}
+					for sym in sh.blockingWrappers {
+						_ = self.RequireBlockingWrapper(sym, sh.externLibs.GetOr(sym, ""))
+					}
+					for err in sh.errors {
+						self.errors.Push(err)
 					}
 				}
 				fi += 1
+			}
+			if doTime {
+				emitNs = time.NowNanos() - tEmit0
 			}
 		} else {
 			for fn in prog.funcs {
@@ -6684,13 +6849,9 @@ fun CompileNativeForSpecFull(files: List[syntax.FileNode], rtFilesIn: List[synta
 	for le in lk.errors { errs.Push(le) }
 	if errs.Len() > 0 { return errs }
 
-	let sb = StringBuilder.New()
-	for b in exeBytes {
-		sb.AppendByte(b)
-	}
 	let outDir = manifest.DirOfPath(outExe)
 	if outDir != "." { _ = fs.EnsureDir(outDir) }
-	if !fs.WriteText(outExe, sb.Build()) {
+	if !fs.WriteBytes(outExe, exeBytes) {
 		errs.Push("native_x64: failed to write native executable " + outExe)
 	} else if lk.IsLinux() && !isShared && !isStatic {
 		NatMarkExecutableIfUnixHost(outExe)
