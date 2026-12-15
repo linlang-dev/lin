@@ -202,7 +202,7 @@ const I18N_EN = {
   "hero.lead": "From hot-updatable game clients and high-concurrency cloud backends to cross-platform mobile/Web shared libraries and bare-metal firmware — value semantics, concurrent GC, zero-JIT hot patches, and zero external toolchains in one binary.",
   "hero.ctaPlay": "▶ Try Lin in Browser",
   "hero.ctaTour": "Explore Full-Stack",
-  "hero.ctaDownload": "Download 0.8.0 ↗",
+  "hero.ctaDownload": "Download 0.8.1 ↗",
   "sc.kicker": "ONE LANGUAGE · FULL STACK",
   "sc.heading": "Built for the entire stack",
   "sc.sub": "Stop juggling scripting languages, backend runtimes, mobile glue, and C/C++ — one mental model and one toolchain span all four domains.",
@@ -259,8 +259,8 @@ const I18N_EN = {
   "rt.m3.desc": "Work-stealing + runnext handoff + IOCP/epoll/kqueue with minimal memory footprint",
   "rt.m4.title": "AOT + Bytecode Hot Update",
   "rt.m4.desc": "Zero VM overhead on unpatched functions; lin patch verifies ABI &amp; emits KB-sized .lbc files",
-  "dl.kicker": "GET STARTED · v0.8.0",
-  "dl.heading": "Download Lin 0.8.0",
+  "dl.kicker": "GET STARTED · v0.8.1",
+  "dl.heading": "Download Lin 0.8.1",
   "dl.win": "Zero gcc needed; native PE64 .exe/.dll/.lib with --hot-update and 17-target cross-builds.",
   "dl.linux": "Zero external linker; default zero-libc pure-syscall static ELF64 with concurrent GC &amp; epoll.",
   "dl.macos": "Native Mach-O 64 &amp; Ad-hoc signing plus zero-Xcode iOS/Simulator .dylib/.a and zero-JIT hot update.",
@@ -660,8 +660,8 @@ async function pgGetCompilerBundle() {
   if (!pgCompilerBundlePromise) {
     pgCompilerBundlePromise = (async () => {
       const [wasmResp, vfsResp] = await Promise.all([
-        fetch("./lin-compiler.wasm?v=0.8.0"),
-        fetch("./vfs.json?v=0.8.0").catch(() => null)
+        fetch("./lin-compiler.wasm?v=0.8.1"),
+        fetch("./vfs.json?v=0.8.1").catch(() => null)
       ]);
       if (!wasmResp.ok) {
         throw new Error(`Failed to fetch lin-compiler.wasm (HTTP ${wasmResp.status})`);
