@@ -785,6 +785,29 @@ async function pgRunUserWasm(wasmBytes) {
   return { stdout, exitCode };
 }
 
+let pgCompilerInst = null;
+
+async function pgGetCompilerInst(mod, vfs) {
+  if (pgCompilerInst && pgCompilerInst.exports.memory.buffer.byteLength <= 160 * 1024 * 1024) {
+    return pgCompilerInst;
+  }
+  const inst = await WebAssembly.instantiate(mod, {});
+  const encoder = new TextEncoder();
+  if (typeof inst.exports.LinWasmVfsAdd === "function" && vfs) {
+    for (const [vPath, vSrc] of Object.entries(vfs)) {
+      const pBytes = encoder.encode(vPath);
+      const sBytes = encoder.encode(vSrc);
+      const pPtr = Number(inst.exports.LinWasmAlloc(BigInt(pBytes.length)));
+      new Uint8Array(inst.exports.memory.buffer, pPtr, pBytes.length).set(pBytes);
+      const sPtr = Number(inst.exports.LinWasmAlloc(BigInt(sBytes.length)));
+      new Uint8Array(inst.exports.memory.buffer, sPtr, sBytes.length).set(sBytes);
+      inst.exports.LinWasmVfsAdd(BigInt(pPtr), BigInt(pBytes.length), BigInt(sPtr), BigInt(sBytes.length));
+    }
+  }
+  pgCompilerInst = inst;
+  return inst;
+}
+
 async function pgRun() {
   if (!pgEditor || !pgOutput || !pgRunBtn) return;
   if (!pgEditor.value.trim()) {
@@ -801,20 +824,9 @@ async function pgRun() {
     pgSetStatus(currentLang === "en" ? "Compiling..." : "编译中...", "busy");
     await new Promise((r) => setTimeout(r, 0));
 
-    const inst = await WebAssembly.instantiate(mod, {});
+    const inst = await pgGetCompilerInst(mod, vfs);
     const encoder = new TextEncoder();
     const decoder = new TextDecoder("utf-8");
-    if (typeof inst.exports.LinWasmVfsAdd === "function" && vfs) {
-      for (const [vPath, vSrc] of Object.entries(vfs)) {
-        const pBytes = encoder.encode(vPath);
-        const sBytes = encoder.encode(vSrc);
-        const pPtr = Number(inst.exports.LinWasmAlloc(BigInt(pBytes.length)));
-        new Uint8Array(inst.exports.memory.buffer, pPtr, pBytes.length).set(pBytes);
-        const sPtr = Number(inst.exports.LinWasmAlloc(BigInt(sBytes.length)));
-        new Uint8Array(inst.exports.memory.buffer, sPtr, sBytes.length).set(sBytes);
-        inst.exports.LinWasmVfsAdd(BigInt(pPtr), BigInt(pBytes.length), BigInt(sPtr), BigInt(sBytes.length));
-      }
-    }
     const srcBytes = encoder.encode(pgEditor.value);
     const ptr = Number(inst.exports.LinWasmAlloc(BigInt(srcBytes.length)));
     new Uint8Array(inst.exports.memory.buffer, ptr, srcBytes.length).set(srcBytes);
@@ -851,6 +863,7 @@ async function pgRun() {
       exitCode === 0 ? "ok" : "err"
     );
   } catch (err) {
+    pgCompilerInst = null;
     pgOutput.textContent = String(err && err.message ? err.message : err);
     pgOutput.classList.add("is-error");
     pgSetStatus(currentLang === "en" ? "Runtime error" : "运行异常", "err");
