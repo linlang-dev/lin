@@ -1,6 +1,6 @@
 # Lin 编译器架构
 
-Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一采用零外部工具链（零 gcc / 外部 linker / `codesign`）的原生后端：**Windows x86_64 / ARM64 Native PE64**、**Linux / FreeBSD / Android / OHOS x86_64 / ARM64 / RISC-V 64 Native ELF64**（`x86_64-linux` 默认零 libc 纯 syscall 静态 ELF64，并支持 `no_libc = true` / `--no-libc` 门禁）、**macOS / iOS / iOS Simulator ARM64 Native Mach-O 64**、**WASM32 Native**、**RISC-V 32（RV32IM）** 与 **ARM Cortex-M（`thumbv7em-none` Thumb-2）** 裸机 ELF32 / raw `.bin`，全平台支持可执行文件、`--shared` / `shared = true` 动态库（`.dll`/`.so`/`.dylib`）与 `--static` / `static = true` 静态库（`.a`/`.lib`）直出。冷启动自举采用上一版官方 Release 原生二进制（经 SHA-256 校验，支持 `LIN_STAGE0` 离线覆盖）。
+Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一采用零外部工具链（零 gcc / 外部 linker / `codesign`）的原生后端：**Windows x86_64 / ARM64 Native PE64**、**Linux / FreeBSD / Android / OHOS x86_64 / ARM64 / RISC-V 64 / LoongArch64 Native ELF64**（`x86_64-linux` / `aarch64-linux` / `riscv64-linux` / `loongarch64-linux` 默认零 libc 纯 syscall 静态 ELF64，并支持 `no_libc = true` / `--no-libc` 门禁）、**macOS / iOS / iOS Simulator ARM64 Native Mach-O 64**、**WASM32 Native**、**RISC-V 32（RV32IM）** 与 **ARM Cortex-M（`thumbv7em-none` Thumb-2）** 裸机 ELF32 / raw `.bin`，全平台支持可执行文件、`--shared` / `shared = true` 动态库（`.dll`/`.so`/`.dylib`）与 `--static` / `static = true` 静态库（`.a`/`.lib`）直出。冷启动自举采用上一版官方 Release 原生二进制（经 SHA-256 校验，支持 `LIN_STAGE0` 离线覆盖）。
 
 ## 编译管线
 
@@ -21,7 +21,7 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
      │  布局计算、声明/语句/控制流降级与基础优化（IrProgram）
      ▼
   5. Backend         (compiler/backend/ + compiler/dwarf/ + compiler/target/)
-     │  x86_64 / ARM64 / WASM32 / RV32IM / RV64IM / Thumb-2 原生代码生成与内置 PE64 / ELF64 / Mach-O 64 / .a / .lib 链接器
+     │  x86_64 / ARM64 / LoongArch64 / WASM32 / RV32IM / RV64IM / Thumb-2 原生代码生成与内置 PE64 / ELF64 / Mach-O 64 / .a / .lib 链接器
      └─► 内存直出 .exe/.dll/.lib / ELF/.so/.a / Mach-O/.dylib/.a / .wasm / MCU .elf+.bin + 纯 Lin runtime/
 ```
 
@@ -78,27 +78,27 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 
 ### 3. 后端对齐检查表
 
-| 维度 | 能力 / 优化项 | x86_64 | ARM64 | RV64 OS | WASM32 | Cortex-M | RV32 bare | RV64 bare |
-| --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **编译并行度** | 6-worker 蛇形均衡并行代码生成 + 确定性合并 | ✅ | ✅ | ✅ | ⬜ | — | — | — |
-| **体积裁剪** | 运行时/链接级可达性 DCE（裁剪未用运行时与辅助例程） | ⬜ | ⬜ | ⬜ | ⬜ | ✅ | ✅ | ✅ |
-| **寄存器分配** | 线性扫描 + 被调用者保存寄存器 + 浮点寄存器 | ✅ | ✅ | ✅ | —（栈机） | ✅ | ✅ | ✅ |
-| **指令选择/窥孔** | 比较+分支融合（`Cmp+Br` 窥孔，避免先产 0/1 再测跳） | ✅ | ⬜ | ⬜ | — | ⬜ | ⬜ | ⬜ |
-| **寻址与窥孔** | 变址寻址/乘加融合（`LEA`/`MADD`）与冗余 `mov` 消除 | 部分 | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ |
-| **控制流派发** | 稠密 `Switch` 跳转表（大 `match` 从 $O(N)$ 降为 $O(1)$） | ⬜ | ⬜ | ⬜ | `br_table` ⬜ | ⬜ | ⬜ | ⬜ |
-| **算术与内存** | 非 2 次幂常量除模魔数乘法 + 小定长拷贝/清零展开（≤64B） | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ |
-| **调用优化** | 叶子函数精简序言 / 尾调用优化（TCO） | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ |
-| **分支安全** | 超长条件分支松弛（防短跳位移溢出） | ✅ | ✅ | ✅ | —（结构化） | ✅（`Bcc.W`） | ✅（`JAL`） | ✅（`JAL`） |
-| **硬件指令** | 浮点 `Sqrt` 硬件指令降级 | ✅ | ✅ | ✅ | ✅ | ⬜ | ⬜ | ⬜ |
-| **硬件位运算** | `Clz`/`Ctz`/`Popcnt` 单指令发射 | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ |
-| **底层原语** | 原子操作与内存屏障（`AtomicOp`/`Fence`） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| **底层原语** | 内联汇编（`asm {}`） | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ |
-| **浮点回退** | 无 FPU 软浮点切换（`SoftFloat`） | — | — | — | — | ✅ | ✅ | ✅ |
-| **运行时集成** | 并发 GC / 精确栈图 / M:N 调度器 / `@ThreadLocal`（TLS） | ✅ | ✅ | ✅ | shim | — | — | — |
-| **零开销路径** | `@NoGC` 免 GC Safepoint / 精确栈图跳过 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| **系统与裸机** | Linux 零 libc 纯 syscall（`--no-libc`） | ✅ | ✅ | ✅ | — | — | — | — |
-| **系统与裸机** | `@Interrupt` 中断向量 / `@PanicHandler` 异常接管 | Panic | Panic | Panic | Panic | ✅ | ✅ | ✅ |
-| **ABI 与产物** | 输出形态 | exe/dll/so/dylib/lib/a | exe/dll/so/dylib/lib/a | elf/so/a | `.wasm` | `.elf`/`.bin`/`.hex` | `.elf`/`.bin`/`.hex` | `.elf`/`.bin`/`.hex`/`.a` |
-| **FFI 与动态链接** | `CFunc` 回调 + 外部动态库导入 / `RPATH` | ✅ | ✅ | ✅ | 宿主导入 | `CFunc` | `CFunc` | `CFunc` |
-| **确定性输出** | 零时间戳/零随机 UUID/有序布局（自举 `stage1 == stage2` 不动点基线） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| **调试与回溯** | DWARF 行号表 / Panic 源行栈回溯 | ✅ | ✅ | ✅ | ⬜ | ✅（`.debug_line`） | ✅（`.debug_line`） | ✅（`.debug_line`） |
+| 维度 | 能力 / 优化项 | x86_64 | ARM64 | RV64 OS | LoongArch64 | WASM32 | Cortex-M | RV32 bare | RV64 bare |
+| --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **编译并行度** | 6-worker 蛇形均衡并行代码生成 + 确定性合并 | ✅ | ✅ | ✅ | ✅ | ⬜ | — | — | — |
+| **体积裁剪** | 运行时/链接级可达性 DCE（裁剪未用运行时与辅助例程） | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ✅ | ✅ | ✅ |
+| **寄存器分配** | 线性扫描 + 被调用者保存寄存器 + 浮点寄存器 | ✅ | ✅ | ✅ | ✅ | —（栈机） | ✅ | ✅ | ✅ |
+| **指令选择/窥孔** | 比较+分支融合（`Cmp+Br` 窥孔，避免先产 0/1 再测跳） | ✅ | ⬜ | ⬜ | ⬜ | — | ⬜ | ⬜ | ⬜ |
+| **寻址与窥孔** | 变址寻址/乘加融合（`LEA`/`MADD`）与冗余 `mov` 消除 | 部分 | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ |
+| **控制流派发** | 稠密 `Switch` 跳转表（大 `match` 从 $O(N)$ 降为 $O(1)$） | ⬜ | ⬜ | ⬜ | ⬜ | `br_table` ⬜ | ⬜ | ⬜ | ⬜ |
+| **算术与内存** | 非 2 次幂常量除模魔数乘法 + 小定长拷贝/清零展开（≤64B） | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ |
+| **调用优化** | 叶子函数精简序言 / 尾调用优化（TCO） | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ |
+| **分支安全** | 超长条件分支松弛（防短跳位移溢出） | ✅ | ✅ | ✅ | ✅（`B` ±128MB） | —（结构化） | ✅（`Bcc.W`） | ✅（`JAL`） | ✅（`JAL`） |
+| **硬件指令** | 浮点 `Sqrt` 硬件指令降级 | ✅ | ✅ | ✅ | ✅ | ✅ | ⬜ | ⬜ | ⬜ |
+| **硬件位运算** | `Clz`/`Ctz`/`Popcnt` 单指令发射 | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ |
+| **底层原语** | 原子操作与内存屏障（`AtomicOp`/`Fence`） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **底层原语** | 内联汇编（`asm {}`） | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ |
+| **浮点回退** | 无 FPU 软浮点切换（`SoftFloat`） | — | — | — | — | — | ✅ | ✅ | ✅ |
+| **运行时集成** | 并发 GC / 精确栈图 / M:N 调度器 / `@ThreadLocal`（TLS） | ✅ | ✅ | ✅ | ✅ | shim | — | — | — |
+| **零开销路径** | `@NoGC` 免 GC Safepoint / 精确栈图跳过 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **系统与裸机** | Linux 零 libc 纯 syscall（`--no-libc`） | ✅ | ✅ | ✅ | ✅ | — | — | — | — |
+| **系统与裸机** | `@Interrupt` 中断向量 / `@PanicHandler` 异常接管 | Panic | Panic | Panic | Panic | Panic | ✅ | ✅ | ✅ |
+| **ABI 与产物** | 输出形态 | exe/dll/so/dylib/lib/a | exe/dll/so/dylib/lib/a | elf/so/a | elf/so/a | `.wasm` | `.elf`/`.bin`/`.hex` | `.elf`/`.bin`/`.hex` | `.elf`/`.bin`/`.hex`/`.a` |
+| **FFI 与动态链接** | `CFunc` 回调 + 外部动态库导入 / `RPATH` | ✅ | ✅ | ✅ | ✅ | 宿主导入 | `CFunc` | `CFunc` | `CFunc` |
+| **确定性输出** | 零时间戳/零随机 UUID/有序布局（自举 `stage1 == stage2` 不动点基线） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **调试与回溯** | DWARF 行号表 / Panic 源行栈回溯 | ✅ | ✅ | ✅ | ✅ | ⬜ | ✅（`.debug_line`） | ✅（`.debug_line`） | ✅（`.debug_line`） |
