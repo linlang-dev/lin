@@ -3,6 +3,7 @@
 import std.testing
 import std.fs
 import std.strings
+import std.ffi
 import syntax
 import target
 import manifest
@@ -1194,6 +1195,7 @@ fun TestRuntimePrerequisitesSemAndIr(t: ^testing.Test) {
 		"""
 	let nrFiles: List[syntax.FileNode] = []
 	nrFiles.Push(ffiFile)
+	nrFiles.Push(atomicFile)
 	nrFiles.Push(syntax.ParseSource(noRtSrc).file)
 	let nrEnv = BuildTypeEnv(nrFiles)
 	nrEnv.CheckAll()
@@ -4963,4 +4965,170 @@ fun TestInlineAndDeprecatedAttributes(t: ^testing.Test) {
 	t.Assert(sawNeverHint && sawForceHint, "expected IR funcs for NeverInlineLeaf and ForceInlineLeaf")
 	t.Assert(mainCallsNever, "@Inline(false) function must not be inlined into Main")
 	t.Assert(!mainCallsForce, "@Inline function must be inlined into Main")
+}
+
+@Test
+fun TestOffsetOfSemanticDiagnostics(t: ^testing.Test) {
+	let badFieldSrc = """
+struct Pos { x: I32; y: I64 }
+pub fun Main() -> I64 { OffsetOf[Pos]("z") }
+"""
+	let pr1 = syntax.ParseSource(badFieldSrc)
+	t.Equal(pr1.errors.Len(), 0)
+	let env1 = BuildTypeEnv([pr1.file])
+	env1.CheckAll()
+	var sawMissingField = false
+	for er in env1.errors {
+		if er.Contains("SEM010") && er.Contains("z") { sawMissingField = true }
+	}
+	t.Assert(sawMissingField, "OffsetOf must reject unknown struct field")
+
+	let badTypeSrc = """
+pub fun Main() -> I64 { OffsetOf[I64]("x") }
+"""
+	let pr2 = syntax.ParseSource(badTypeSrc)
+	t.Equal(pr2.errors.Len(), 0)
+	let env2 = BuildTypeEnv([pr2.file])
+	env2.CheckAll()
+	var sawNonStruct = false
+	for er in env2.errors {
+		if er.Contains("SEM010") && er.Contains("struct") { sawNonStruct = true }
+	}
+	t.Assert(sawNonStruct, "OffsetOf must reject non-struct type argument")
+
+	let badArgSrc = """
+struct Pos { x: I32 }
+pub fun Main() -> I64 {
+	let f = "x"
+	OffsetOf[Pos](f)
+}
+"""
+	let pr3 = syntax.ParseSource(badArgSrc)
+	t.Equal(pr3.errors.Len(), 0)
+	let env3 = BuildTypeEnv([pr3.file])
+	env3.CheckAll()
+	var sawNonLit = false
+	for er in env3.errors {
+		if er.Contains("SEM010") && er.Contains("字面量") { sawNonLit = true }
+	}
+	t.Assert(sawNonLit, "OffsetOf must reject non-literal field name")
+}
+
+@When(BuildTarget.OS == .Windows && BuildTarget.ARCH == .X86_64)
+@Extern("LoadLibraryA")
+fun win_test_load_library(name: *ffi.CChar) -> USize
+
+@When(BuildTarget.OS == .Windows && BuildTarget.ARCH == .X86_64)
+@Extern("GetProcAddress")
+fun win_test_get_proc(modHandle: USize, name: *ffi.CChar) -> USize
+
+@When(BuildTarget.OS == .Windows && BuildTarget.ARCH == .X86_64)
+@Extern("FreeLibrary")
+fun win_test_free_library(modHandle: USize) -> I32
+
+@When(BuildTarget.OS == .Windows && BuildTarget.ARCH == .X86_64)
+@Test
+fun TestWindowsDllHostInteropLifecycle(t: ^testing.Test) {
+	let tmpDir = ".lin/tmp/dll_host_interop_test"
+	_ = fs.EnsureDir(tmpDir)
+	let srcPath = tmpDir + "/guest.lin"
+	let outDll = tmpDir + "/guest_host_test.dll"
+	let dllSrc = """
+import std.ffi
+
+struct GuestNode {
+	val: I64
+	tag: String
+}
+
+@Export("guest_create")
+pub fun GuestCreate(v: I64) -> U64 {
+	let n = box GuestNode{ val: v; tag: "dll-node" }
+	ffi.GcHandle.New(n).raw
+}
+
+@Export("guest_read")
+pub fun GuestRead(raw: U64) -> I64 {
+	ffi.GcCollect()
+	match ffi.GcHandle.FromRaw(raw).Get[GuestNode]() {
+		.Some(n) => n.val + n.tag.Len()
+		.None => -1
+	}
+}
+
+@Export("guest_free")
+pub fun GuestFree(raw: U64) -> I64 {
+	if ffi.GcHandle.FromRaw(raw).Free() { 1 } else { 0 }
+}
+
+@Export("guest_safe_div")
+pub fun GuestSafeDiv(a: I64, b: I64) -> I64 {
+	let res = recover {
+		if b == 0 { panic("guest-div0") }
+		a / b
+	}
+	match res {
+		.Ok(v) => v
+		.Err(_) => -777
+	}
+}
+"""
+	t.Assert(fs.WriteText(srcPath, dllSrc), "write guest DLL source")
+	let rtFiles = LoadPureRuntimeFiles("")
+	let emptyDeps: Map[String, String] = [:]
+	let files = LoadAndParseEntryWithStd(srcPath, tmpDir, emptyDeps, false, "")
+	let errs = backend.CompileNativeSharedForSpec(files, rtFiles, outDll, target.HostTargetSpec())
+	let errSb = StringBuilder.New()
+	for e in errs { errSb.Append(e + "\n") }
+	t.Assert(errs.Len() == 0, errSb.Build())
+
+	// Load -> call from main + worker thread -> FreeLibrary (DLL_PROCESS_DETACH) -> reload -> call -> FreeLibrary
+	var round = 0
+	for round < 2 {
+		let dllCStr = unsafe ffi.ToCString(outDll)
+		let hMod = unsafe win_test_load_library(dllCStr as *ffi.CChar)
+		unsafe ffi.Free((dllCStr as *ffi.CVoid))
+		t.Assert(hMod != 0, "LoadLibraryA must succeed on round " + I64ToString(round))
+
+		let pCreate = unsafe win_test_get_proc(hMod, ffi.CStr("guest_create"))
+		let pRead = unsafe win_test_get_proc(hMod, ffi.CStr("guest_read"))
+		let pFree = unsafe win_test_get_proc(hMod, ffi.CStr("guest_free"))
+		let pDiv = unsafe win_test_get_proc(hMod, ffi.CStr("guest_safe_div"))
+		t.Assert(pCreate != 0 && pRead != 0 && pFree != 0 && pDiv != 0, "GetProcAddress must resolve all exports")
+
+		let fnCreate = pCreate as ffi.CFunc[(I64) -> U64]
+		let fnRead = pRead as ffi.CFunc[(U64) -> I64]
+		let fnFree = pFree as ffi.CFunc[(U64) -> I64]
+		let fnDiv = pDiv as ffi.CFunc[(I64, I64) -> I64]
+
+		let dOk = unsafe fnDiv(84, 2)
+		t.Equal(dOk, 42, "guest_safe_div(84, 2) on round " + I64ToString(round))
+		let dZero = unsafe fnDiv(84, 0)
+		t.Equal(dZero, -777, "guest_safe_div(84, 0) on round " + I64ToString(round))
+		let h1 = unsafe fnCreate(100 + round)
+		t.Assert(h1 != 0, "guest_create returned 0 on round " + I64ToString(round))
+		t.Equal(unsafe fnRead(h1), 108 + round)
+
+		// Call into the DLL from a separate OS worker thread
+		let expectedRound = 108 + round
+		let workerTask = spawn {
+			let h2 = unsafe fnCreate(200)
+			let r1 = unsafe fnRead(h1)
+			let r2 = unsafe fnRead(h2)
+			let f2 = unsafe fnFree(h2)
+			let d0 = unsafe fnDiv(10, 0)
+			if r1 == expectedRound && r2 == 208 && f2 == 1 && d0 == -777 { 1 } else { 0 }
+		}
+		t.Equal(workerTask.Join(), 1, "external worker thread DLL calls must succeed")
+
+		t.Equal(unsafe fnFree(h1), 1)
+		t.Equal(unsafe fnFree(h1), 0)
+		t.Equal(unsafe fnRead(h1), -1)
+
+		let freed = unsafe win_test_free_library(hMod)
+		t.Assert(freed != 0, "FreeLibrary must succeed and run DLL_PROCESS_DETACH cleanly")
+		round += 1
+	}
+	_ = fs.Remove(outDll)
+	_ = fs.Remove(srcPath)
 }

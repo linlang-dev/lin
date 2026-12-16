@@ -120,8 +120,8 @@
 
 ## 6. 元编程：Source Generator 插件
 
-- 序列化（JSON/TOML/Protobuf）、ORM、CLI 参数绑定等代码生成需求统一交由 **C# 风格的 Source Generator 插件**（`lin gen`）。
-- 编译器向插件提供只读结构化 AST / 语义模型，插件输出普通 `.lin` 源码并参与标准编译，做到零运行时反射开销且不污染核心类型检查器。
+- 序列化（JSON/TOML/Protobuf）、引擎绑定（如 Godot GDExtension）、ORM、CLI 参数绑定等代码生成需求统一交由 **纯 Lin 编写的独立子进程 Source Generator 插件**（`lin.toml` `[generators]` 注册 + `std.gen` SDK）。
+- 编译器经两阶段确定性管线驱动：Pass 1 输出版本化只读语义快照（含模块、导入、已解析类型、字段、方法、泛型、注解参数与原始源码行列号）至生成器 `stdin`；生成器经 `stdout` 返回生成的 `.gen.lin` 源码（自动缓存并纳入 `build`/`check`/`test`/LSP）及定位到原始源码行的诊断信息，做到零运行时反射开销、零编译器 ABI 耦合且支持跨平台交叉编译。
 
 ## 7. 底层逃生舱与 `@NoGC` 边界
 

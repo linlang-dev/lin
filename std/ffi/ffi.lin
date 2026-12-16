@@ -1,5 +1,7 @@
 //! C ABI platform-dependent scalar types, unmanaged raw memory, C-string conversion, and GC control primitives.
 
+import core.atomic
+
 // --- C17 Platform-Dependent ABI Types ---
 
 @Intrinsic
@@ -75,4 +77,178 @@ fun raw_gc_collect()
 
 pub fun GcCollect() {
 	unsafe { raw_gc_collect() }
+}
+
+// --- FFI-Safe Generational GC Root Handle Table ---
+
+unsafe var gGcHandleLock: atomic.Bool = atomic.Bool.New(false)
+unsafe var gGcHandleSlots: ?List[?dyn Any] = .None
+unsafe var gGcHandleGens: ?List[U32] = .None
+unsafe var gGcHandleFree: ?List[I64] = .None
+unsafe var gGcHandleActive: I64 = 0
+
+fun GcHandleAcquire() {
+	unsafe {
+		for !gGcHandleLock.CompareExchange(false, true) {}
+	}
+}
+
+fun GcHandleRelease() {
+	unsafe {
+		gGcHandleLock.Store(false)
+	}
+}
+
+/// Opaque, FFI-safe generational handle that pins a GC-managed object (`^T`) across FFI boundaries
+/// until explicitly released via `Free()`. Zero (`raw == 0`) represents an empty/invalid handle.
+@ReprC
+pub struct GcHandle {
+	pub raw: U64
+}
+
+def GcHandle {
+	/// Wraps a raw 64-bit handle integer (e.g. passed back from a C/Godot host).
+	pub fun FromRaw(raw: U64) -> GcHandle {
+		GcHandle{ raw: raw }
+	}
+
+	/// Registers `val` as a GC root and returns a generation-tagged handle.
+	pub fun New[T](val: ^T) -> GcHandle {
+		let boxed: dyn Any = val as dyn Any
+		unsafe {
+			GcHandleAcquire()
+			defer { GcHandleRelease() }
+			var slots: List[?dyn Any] = match gGcHandleSlots {
+				.Some(s) => s
+				.None => {
+					let ns: List[?dyn Any] = []
+					gGcHandleSlots = .Some(ns)
+					ns
+				}
+			}
+			var gens: List[U32] = match gGcHandleGens {
+				.Some(g) => g
+				.None => {
+					let ng: List[U32] = []
+					gGcHandleGens = .Some(ng)
+					ng
+				}
+			}
+			var freeList: List[I64] = match gGcHandleFree {
+				.Some(f) => f
+				.None => {
+					let nf: List[I64] = []
+					gGcHandleFree = .Some(nf)
+					nf
+				}
+			}
+			var idx = 0
+			var gen: U32 = 1
+			if freeList.Len() > 0 {
+				idx = freeList.Pop()
+				slots[idx] = .Some(boxed)
+				gen = gens[idx]
+			} else {
+				idx = slots.Len()
+				slots.Push(.Some(boxed))
+				gens.Push(1)
+				gen = 1
+			}
+			gGcHandleActive += 1
+			let raw = ((gen as U64) << 32) | ((idx + 1) as U64)
+			GcHandle{ raw: raw }
+		}
+	}
+
+	/// Returns true if this handle currently refers to a live, unfreed GC root.
+	pub fun IsValid(self) -> Bool {
+		if self.raw == 0 { return false }
+		let idx = ((self.raw & 0xFFFFFFFF) as I64) - 1
+		let gen = ((self.raw >> 32) & 0xFFFFFFFF) as U32
+		if idx < 0 || gen == 0 { return false }
+		unsafe {
+			GcHandleAcquire()
+			defer { GcHandleRelease() }
+			match gGcHandleSlots {
+				.Some(slots) => {
+					if idx >= slots.Len() { return false }
+					match gGcHandleGens {
+						.Some(gens) => {
+							if idx >= gens.Len() || gens[idx] != gen { return false }
+							match slots[idx] {
+								.Some(_) => true
+								.None => false
+							}
+						}
+						.None => false
+					}
+				}
+				.None => false
+			}
+		}
+	}
+
+	/// Resolves this handle back to `^T`, returning `.None` if freed, stale, or of another type.
+	pub fun Get[T](self) -> ?^T {
+		if self.raw == 0 { return Option[^T].None }
+		let idx = ((self.raw & 0xFFFFFFFF) as I64) - 1
+		let gen = ((self.raw >> 32) & 0xFFFFFFFF) as U32
+		if idx < 0 || gen == 0 { return Option[^T].None }
+		var found: ?dyn Any = .None
+		unsafe {
+			GcHandleAcquire()
+			if let .Some(slots) = gGcHandleSlots {
+				if let .Some(gens) = gGcHandleGens {
+					if idx < slots.Len() && idx < gens.Len() && gens[idx] == gen {
+						found = slots[idx]
+					}
+				}
+			}
+			GcHandleRelease()
+		}
+		match found {
+			.Some(d) => d.Downcast[T]()
+			.None => Option[^T].None
+		}
+	}
+
+	/// Releases this handle so the GC can reclaim the underlying object.
+	/// Returns `true` if released, or `false` if already freed / invalid.
+	pub fun Free(self) -> Bool {
+		if self.raw == 0 { return false }
+		let idx = ((self.raw & 0xFFFFFFFF) as I64) - 1
+		let gen = ((self.raw >> 32) & 0xFFFFFFFF) as U32
+		if idx < 0 || gen == 0 { return false }
+		unsafe {
+			GcHandleAcquire()
+			defer { GcHandleRelease() }
+			if let .Some(slots) = gGcHandleSlots {
+				if let .Some(gens) = gGcHandleGens {
+					if idx < slots.Len() && idx < gens.Len() && gens[idx] == gen {
+						if let .Some(_) = slots[idx] {
+							slots[idx] = .None
+							var nextGen = gen + 1
+							if nextGen == 0 { nextGen = 1 }
+							gens[idx] = nextGen
+							if let .Some(freeList) = gGcHandleFree {
+								freeList.Push(idx)
+							}
+							gGcHandleActive -= 1
+							return true
+						}
+					}
+				}
+			}
+			false
+		}
+	}
+
+	/// Returns the number of currently active (unfreed) GC handles.
+	pub fun ActiveCount() -> I64 {
+		unsafe {
+			GcHandleAcquire()
+			defer { GcHandleRelease() }
+			gGcHandleActive
+		}
+	}
 }
