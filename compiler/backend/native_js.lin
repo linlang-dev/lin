@@ -1,0 +1,1074 @@
+@file:When(BuildTarget.OS == .Windows || BuildTarget.IS_UNIX)
+
+import std.fs
+import syntax
+import ir
+import target
+import manifest
+
+// Pure-Lin JavaScript (ES Module `.mjs`) Backend:
+// - Targets `--target js` / `js-none` / `js-web` (HAS_GC=true, HAS_THREADS=false, HAS_OS_IO=false)
+// - Uses an auto-growing ArrayBuffer + DataView linear memory model (identical ABI to WASM32)
+//   so pure-Lin runtime (`String`, `List`, `Map`, `Set`, `defer`, `dyn Trait`, `lin_test_*`)
+//   and all `core/*` + portable `std/*` modules run with zero external toolchain.
+// - All integers/pointers/bools use exact JS `BigInt`; `F32`/`F64` use native JS `Number`.
+
+fun JsIsFloat(k: ir.IrValKind) -> Bool {
+	match k {
+		.F32 => true
+		.F64 => true
+		_ => false
+	}
+}
+
+fun JsIsF32(k: ir.IrValKind) -> Bool {
+	match k {
+		.F32 => true
+		_ => false
+	}
+}
+
+fun JsIsAgg(k: ir.IrValKind) -> Bool {
+	match k {
+		.Aggregate(_) => true
+		_ => false
+	}
+}
+
+fun JsIsVoid(k: ir.IrValKind) -> Bool {
+	match k {
+		.Void => true
+		_ => false
+	}
+}
+
+fun JsIsUnsigned(k: ir.IrValKind) -> Bool {
+	match k {
+		.Bool => true
+		.U8 => true
+		.U16 => true
+		.U32 => true
+		.U64 => true
+		.Ptr => true
+		.Ref => true
+		_ => false
+	}
+}
+
+fun JsIdent(name: String) -> String {
+	var sb = StringBuilder.New()
+	sb.Append("_f_")
+	var i = 0
+	for i < name.Len() {
+		let c = name.ByteAt(i)
+		let ok = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c == b'_'
+		if ok { sb.AppendByte(c) } else { sb.AppendByte(b'_') }
+		i += 1
+	}
+	sb.Build()
+}
+
+fun JsMaskIntExpr(expr: String, k: ir.IrValKind) -> String {
+	match k {
+		.Bool => "((" + expr + ") !== 0n ? 1n : 0n)"
+		.U8 => "BigInt.asUintN(8," + expr + ")"
+		.U16 => "BigInt.asUintN(16," + expr + ")"
+		.U32 => "BigInt.asUintN(32," + expr + ")"
+		.U64 => "BigInt.asUintN(64," + expr + ")"
+		.I8 => "BigInt.asIntN(8," + expr + ")"
+		.I16 => "BigInt.asIntN(16," + expr + ")"
+		.I32 => "BigInt.asIntN(32," + expr + ")"
+		.I64 => "BigInt.asIntN(64," + expr + ")"
+		.Ptr | .Ref => "BigInt.asUintN(64," + expr + ")"
+		_ => expr
+	}
+}
+
+fun JsHexStr(bytes: List[U8]) -> String {
+	let hex = "0123456789abcdef"
+	var sb = StringBuilder.New()
+	for b in bytes {
+		let bi = b as I64
+		sb.AppendByte(hex.ByteAt((bi >> 4) & 15))
+		sb.AppendByte(hex.ByteAt(bi & 15))
+	}
+	sb.Build()
+}
+
+struct JsEmitter {
+	pub prog: ^ir.IrProgram
+	pub data: WasmBuf
+	pub dataAddrs: Map[String, I64]
+	pub funcIdxBySym: Map[String, I64]
+	pub funcSymOrder: List[String]
+	pub funcSigs: Map[String, ^ir.IrFunc]
+	pub definedSyms: Set[String]
+	pub errors: List[String]
+}
+
+const JS_DATA_BASE: I64 = 65536
+const JS_SCRATCH_ADDR: I64 = 1024
+
+def JsEmitter {
+	fun New(prog: ^ir.IrProgram) -> JsEmitter {
+		JsEmitter{
+			prog: prog
+			data: WasmBuf.New()
+			dataAddrs: [:]
+			funcIdxBySym: [:]
+			funcSymOrder: []
+			funcSigs: [:]
+			definedSyms: []
+			errors: []
+		}
+	}
+
+	fun ReserveFunc(var self, fn: ^ir.IrFunc) -> I64 {
+		if self.funcIdxBySym.Has(fn.name) {
+			return self.funcIdxBySym.GetOr(fn.name, 0)
+		}
+		let idx = self.funcSymOrder.Len() + 1 // 1-based so 0 means null fnPtr
+		self.funcIdxBySym.Set(fn.name, idx)
+		self.funcSymOrder.Push(fn.name)
+		self.funcSigs.Set(fn.name, fn)
+		self.definedSyms.Add(fn.name)
+		idx
+	}
+
+	fun VRegExpr(self, fn: ^ir.IrFunc, v: I64, vregAggOff: List[I64]) -> String {
+		if v < 0 || v >= fn.vregs.Len() { return "0n" }
+		if vregAggOff[v] >= 0 {
+			return "(__fp+" + I64ToString(vregAggOff[v]) + "n)"
+		}
+		if JsIsVoid(fn.vregs[v].kind) { return "0n" }
+		"v" + I64ToString(v)
+	}
+
+	fun CoerceExpr(self, fn: ^ir.IrFunc, v: I64, targetKind: ir.IrValKind, vregAggOff: List[I64]) -> String {
+		let expr = self.VRegExpr(fn, v, vregAggOff)
+		if v < 0 || v >= fn.vregs.Len() {
+			return if JsIsFloat(targetKind) { "0.0" } else { "0n" }
+		}
+		let srcK = fn.vregs[v].kind
+		let srcF = JsIsFloat(srcK)
+		let dstF = JsIsFloat(targetKind)
+		if srcF && !dstF {
+			return "BigInt(Math.trunc(" + expr + "))"
+		}
+		if !srcF && dstF {
+			return "Number(" + expr + ")"
+		}
+		expr
+	}
+
+	fun EmitLoadExpr(self, addrExpr: String, k: ir.IrValKind, sz: I64) -> String {
+		match k {
+			.F32 => "__ldf32(" + addrExpr + ")"
+			.F64 => "__ldf64(" + addrExpr + ")"
+			.Bool | .U8 => "__ld8u(" + addrExpr + ")"
+			.I8 => "__ld8s(" + addrExpr + ")"
+			.U16 => "__ld16u(" + addrExpr + ")"
+			.I16 => "__ld16s(" + addrExpr + ")"
+			.U32 => "__ld32u(" + addrExpr + ")"
+			.I32 => "__ld32s(" + addrExpr + ")"
+			.U64 | .Ptr | .Ref => "__ld64u(" + addrExpr + ")"
+			.I64 => "__ld64s(" + addrExpr + ")"
+			_ => {
+				if sz == 1 { "__ld8u(" + addrExpr + ")" } else if sz == 2 { "__ld16u(" + addrExpr + ")" } else if sz == 4 { "__ld32u(" + addrExpr + ")" } else { "__ld64s(" + addrExpr + ")" }
+			}
+		}
+	}
+
+	fun EmitStoreStmt(self, var sb: StringBuilder, addrExpr: String, valExpr: String, k: ir.IrValKind, sz: I64) {
+		if JsIsVoid(k) { return }
+		match k {
+			.F32 => { sb.Append("__stf32("); sb.Append(addrExpr); sb.Append(","); sb.Append(valExpr); sb.Append(");\n") }
+			.F64 => { sb.Append("__stf64("); sb.Append(addrExpr); sb.Append(","); sb.Append(valExpr); sb.Append(");\n") }
+			.Bool | .U8 | .I8 => { sb.Append("__st8("); sb.Append(addrExpr); sb.Append(","); sb.Append(valExpr); sb.Append(");\n") }
+			.U16 | .I16 => { sb.Append("__st16("); sb.Append(addrExpr); sb.Append(","); sb.Append(valExpr); sb.Append(");\n") }
+			.U32 | .I32 => { sb.Append("__st32("); sb.Append(addrExpr); sb.Append(","); sb.Append(valExpr); sb.Append(");\n") }
+			_ => {
+				if sz == 1 {
+					sb.Append("__st8("); sb.Append(addrExpr); sb.Append(","); sb.Append(valExpr); sb.Append(");\n")
+				} else if sz == 2 {
+					sb.Append("__st16("); sb.Append(addrExpr); sb.Append(","); sb.Append(valExpr); sb.Append(");\n")
+				} else if sz == 4 {
+					sb.Append("__st32("); sb.Append(addrExpr); sb.Append(","); sb.Append(valExpr); sb.Append(");\n")
+				} else {
+					sb.Append("__st64("); sb.Append(addrExpr); sb.Append(","); sb.Append(valExpr); sb.Append(");\n")
+				}
+			}
+		}
+	}
+
+	fun EmitIrFunc(var self, var out: StringBuilder, fn: ^ir.IrFunc) {
+		let isSret = JsIsAgg(fn.retKind)
+		// Compute local stack frame layout (slots + aggregate vregs)
+		let slotOffs: List[I64] = []
+		var frameSize = 0
+		for sl in fn.slots {
+			let al = if sl.align > 8 { sl.align } else { 8 }
+			frameSize = NatAlignUp(frameSize, al)
+			slotOffs.Push(frameSize)
+			frameSize += if sl.size > 0 { NatAlignUp(sl.size, 8) } else { 8 }
+		}
+		let vregAggOff: List[I64] = []
+		var vi = 0
+		for vi < fn.vregs.Len() {
+			let vr = fn.vregs[vi]
+			if JsIsAgg(vr.kind) {
+				let rawSz = if vr.size > 0 { vr.size } else { 16 }
+				frameSize = NatAlignUp(frameSize, 8)
+				vregAggOff.Push(frameSize)
+				frameSize += NatAlignUp(rawSz, 8)
+			} else {
+				vregAggOff.Push(-1)
+			}
+			vi += 1
+		}
+		frameSize = NatAlignUp(frameSize, 16)
+
+		// Function signature
+		out.Append("function ")
+		out.Append(JsIdent(fn.name))
+		out.Append("(")
+		var pCount = 0
+		if isSret {
+			out.Append("__sret")
+			pCount += 1
+		}
+		var pi = 0
+		for pi < fn.params.Len() {
+			if pCount > 0 { out.Append(",") }
+			out.Append("p")
+			out.Append(I64ToString(pi))
+			pCount += 1
+			pi += 1
+		}
+		out.Append("){\n")
+
+		if frameSize > 0 {
+			out.Append("const __fp=__sp-")
+			out.Append(I64ToString(frameSize))
+			out.Append("n;__sp=__fp;\n")
+		}
+
+		// Declare scalar vreg JS locals
+		var hasDecls = false
+		vi = 0
+		for vi < fn.vregs.Len() {
+			if vregAggOff[vi] < 0 && !JsIsVoid(fn.vregs[vi].kind) {
+				if !hasDecls { out.Append("let "); hasDecls = true } else { out.Append(",") }
+				out.Append("v")
+				out.Append(I64ToString(vi))
+				out.Append(if JsIsFloat(fn.vregs[vi].kind) { "=0.0" } else { "=0n" })
+			}
+			vi += 1
+		}
+		if hasDecls { out.Append(";\n") }
+
+		// Copy incoming params into their stack slots
+		pi = 0
+		for pi < fn.params.Len() {
+			let prm = fn.params[pi]
+			if prm.slotId >= 0 && prm.slotId < slotOffs.Len() && (prm.isVar || !JsIsVoid(prm.kind)) {
+				let addr = "(__fp+" + I64ToString(slotOffs[prm.slotId]) + "n)"
+				let pname = "p" + I64ToString(pi)
+				if JsIsAgg(prm.kind) && !prm.isVar {
+					let sz = if prm.size > 0 { prm.size } else { 8 }
+					out.Append("__wasm_memcpy(")
+					out.Append(addr)
+					out.Append(",")
+					out.Append(pname)
+					out.Append(",")
+					out.Append(I64ToString(sz))
+					out.Append("n);\n")
+				} else {
+					let k = if prm.isVar { ir.IrValKind.Ptr } else { prm.kind }
+					let sz = if prm.isVar { 8 } else { prm.size }
+					self.EmitStoreStmt(var out, addr, pname, k, sz)
+				}
+			}
+			pi += 1
+		}
+
+		let multiBlock = fn.blocks.Len() > 1
+		if multiBlock {
+			out.Append("let __pc=0;while(true){switch(__pc){\n")
+		}
+		for blk in fn.blocks {
+			if multiBlock {
+				out.Append("case ")
+				out.Append(I64ToString(blk.id))
+				out.Append(":{\n")
+			}
+			for inst in blk.insts {
+				self.EmitIrInst(var out, fn, inst, slotOffs, vregAggOff)
+			}
+			self.EmitIrTerm(var out, fn, blk.term, vregAggOff, frameSize, isSret, multiBlock)
+			if multiBlock {
+				out.Append("}\n")
+			}
+		}
+		if multiBlock {
+			out.Append("default:throw new Error('bad pc');}}\n")
+		}
+		out.Append("}\n")
+	}
+
+	fun EmitIrInst(var self, var out: StringBuilder, fn: ^ir.IrFunc, inst: ir.IrInst, slotOffs: List[I64], vregAggOff: List[I64]) {
+		match inst {
+			.ConstInt(d, v, k) => {
+				if d >= 0 && d < fn.vregs.Len() && vregAggOff[d] < 0 && !JsIsVoid(fn.vregs[d].kind) {
+					out.Append("v"); out.Append(I64ToString(d)); out.Append("=")
+					out.Append(JsMaskIntExpr(I64ToString(v) + "n", k))
+					out.Append(";\n")
+				}
+			}
+			.ConstFloat(d, numText, k) => {
+				if d >= 0 && d < fn.vregs.Len() && vregAggOff[d] < 0 {
+					let isF32 = JsIsF32(k)
+					let bits = NatParseFloatBits(numText, isF32)
+					out.Append("v"); out.Append(I64ToString(d)); out.Append("=")
+					if isF32 {
+						out.Append("__bits2f32("); out.Append(I64ToString(bits)); out.Append("n);\n")
+					} else {
+						out.Append("__bits2f64("); out.Append(I64ToString(bits)); out.Append("n);\n")
+					}
+				}
+			}
+			.ConstBool(d, b) => {
+				if d >= 0 && d < fn.vregs.Len() && vregAggOff[d] < 0 {
+					out.Append("v"); out.Append(I64ToString(d)); out.Append(if b { "=1n;\n" } else { "=0n;\n" })
+				}
+			}
+			.ConstNull(d, _) => {
+				if d >= 0 && d < fn.vregs.Len() && vregAggOff[d] < 0 && !JsIsVoid(fn.vregs[d].kind) {
+					out.Append("v"); out.Append(I64ToString(d)); out.Append("=0n;\n")
+				}
+			}
+			.ConstStr(d, sym, slen) => {
+				let addr = self.dataAddrs.GetOr(sym, 0)
+				if d >= 0 && d < fn.vregs.Len() && vregAggOff[d] >= 0 {
+					let base = "(__fp+" + I64ToString(vregAggOff[d]) + "n)"
+					out.Append("__st64("); out.Append(base); out.Append(","); out.Append(I64ToString(addr)); out.Append("n);\n")
+					out.Append("__st64("); out.Append(base); out.Append("+8n,"); out.Append(I64ToString(slen)); out.Append("n);\n")
+				} else if d >= 0 && d < fn.vregs.Len() && !JsIsVoid(fn.vregs[d].kind) {
+					out.Append("v"); out.Append(I64ToString(d)); out.Append("="); out.Append(I64ToString(addr)); out.Append("n;\n")
+				}
+			}
+			.ConstSliceBytes(d, sym, slen) => {
+				let addr = self.dataAddrs.GetOr(sym, 0)
+				if d >= 0 && d < fn.vregs.Len() && vregAggOff[d] >= 0 {
+					let base = "(__fp+" + I64ToString(vregAggOff[d]) + "n)"
+					out.Append("__st64("); out.Append(base); out.Append(","); out.Append(I64ToString(addr)); out.Append("n);\n")
+					out.Append("__st64("); out.Append(base); out.Append("+8n,"); out.Append(I64ToString(slen)); out.Append("n);\n")
+				}
+			}
+			.SlotAddr(d, sid) => {
+				if d >= 0 && d < fn.vregs.Len() && vregAggOff[d] < 0 && sid >= 0 && sid < slotOffs.Len() {
+					out.Append("v"); out.Append(I64ToString(d)); out.Append("=__fp+"); out.Append(I64ToString(slotOffs[sid])); out.Append("n;\n")
+				}
+			}
+			.GlobalAddr(d, sym) => {
+				if d >= 0 && d < fn.vregs.Len() && vregAggOff[d] < 0 {
+					let addr = self.dataAddrs.GetOr(sym, 0)
+					out.Append("v"); out.Append(I64ToString(d)); out.Append("="); out.Append(I64ToString(addr)); out.Append("n;\n")
+				}
+			}
+			.FuncAddr(d, sym) => {
+				if d >= 0 && d < fn.vregs.Len() && vregAggOff[d] < 0 {
+					let fidx = self.funcIdxBySym.GetOr(sym, 0)
+					out.Append("v"); out.Append(I64ToString(d)); out.Append("="); out.Append(I64ToString(fidx)); out.Append("n;\n")
+				}
+			}
+			.FieldAddr(d, base, off) => {
+				if d >= 0 && d < fn.vregs.Len() && vregAggOff[d] < 0 {
+					out.Append("v"); out.Append(I64ToString(d)); out.Append("=")
+					out.Append(self.VRegExpr(fn, base, vregAggOff))
+					if off != 0 { out.Append("+"); out.Append(I64ToString(off)); out.Append("n") }
+					out.Append(";\n")
+				}
+			}
+			.IndexAddr(d, base, idx, stride) => {
+				if d >= 0 && d < fn.vregs.Len() && vregAggOff[d] < 0 {
+					out.Append("v"); out.Append(I64ToString(d)); out.Append("=")
+					out.Append(self.VRegExpr(fn, base, vregAggOff))
+					out.Append("+(")
+					out.Append(self.VRegExpr(fn, idx, vregAggOff))
+					if stride != 1 { out.Append("*"); out.Append(I64ToString(stride)); out.Append("n") }
+					out.Append(");\n")
+				}
+			}
+			.Load(d, a, off, k, sz) | .GcLoad(d, a, off, k, sz) | .RawLoad(d, a, off, k, sz) => {
+				if d < 0 || d >= fn.vregs.Len() || JsIsVoid(k) { return }
+				let addr = if off == 0 { self.VRegExpr(fn, a, vregAggOff) } else { "(" + self.VRegExpr(fn, a, vregAggOff) + "+" + I64ToString(off) + "n)" }
+				if JsIsAgg(k) && vregAggOff[d] >= 0 {
+					let dst = "(__fp+" + I64ToString(vregAggOff[d]) + "n)"
+					out.Append("__wasm_memcpy("); out.Append(dst); out.Append(","); out.Append(addr); out.Append(","); out.Append(I64ToString(if sz > 0 { sz } else { 8 })); out.Append("n);\n")
+				} else if vregAggOff[d] < 0 {
+					out.Append("v"); out.Append(I64ToString(d)); out.Append("="); out.Append(self.EmitLoadExpr(addr, k, sz)); out.Append(";\n")
+				}
+			}
+			.Store(a, off, s, k, sz) | .GcStore(a, off, s, k, sz) | .RawStore(a, off, s, k, sz) => {
+				if JsIsVoid(k) { return }
+				let addr = if off == 0 { self.VRegExpr(fn, a, vregAggOff) } else { "(" + self.VRegExpr(fn, a, vregAggOff) + "+" + I64ToString(off) + "n)" }
+				if JsIsAgg(k) {
+					let src = self.VRegExpr(fn, s, vregAggOff)
+					out.Append("__wasm_memcpy("); out.Append(addr); out.Append(","); out.Append(src); out.Append(","); out.Append(I64ToString(if sz > 0 { sz } else { 8 })); out.Append("n);\n")
+				} else {
+					self.EmitStoreStmt(var out, addr, self.CoerceExpr(fn, s, k, vregAggOff), k, sz)
+				}
+			}
+			.CopyMem(d, s, sz) => {
+				if sz > 0 {
+					out.Append("__wasm_memcpy("); out.Append(self.VRegExpr(fn, d, vregAggOff)); out.Append(","); out.Append(self.VRegExpr(fn, s, vregAggOff)); out.Append(","); out.Append(I64ToString(sz)); out.Append("n);\n")
+				}
+			}
+			.ZeroMem(d, sz) => {
+				if sz > 0 {
+					out.Append("__wasm_memset("); out.Append(self.VRegExpr(fn, d, vregAggOff)); out.Append(",0n,"); out.Append(I64ToString(sz)); out.Append("n);\n")
+				}
+			}
+			.Move(d, s, k, sz) => {
+				if d < 0 || d >= fn.vregs.Len() || s < 0 || s >= fn.vregs.Len() || JsIsVoid(k) { return }
+				if JsIsAgg(k) {
+					out.Append("__wasm_memcpy("); out.Append(self.VRegExpr(fn, d, vregAggOff)); out.Append(","); out.Append(self.VRegExpr(fn, s, vregAggOff)); out.Append(","); out.Append(I64ToString(if sz > 0 { sz } else { 8 })); out.Append("n);\n")
+				} else if vregAggOff[d] < 0 {
+					out.Append("v"); out.Append(I64ToString(d)); out.Append("="); out.Append(self.CoerceExpr(fn, s, k, vregAggOff)); out.Append(";\n")
+				}
+			}
+			.BinOp(d, op, l, r, k) => {
+				if d < 0 || d >= fn.vregs.Len() || vregAggOff[d] >= 0 { return }
+				let le = self.CoerceExpr(fn, l, k, vregAggOff)
+				let re = self.CoerceExpr(fn, r, k, vregAggOff)
+				out.Append("v"); out.Append(I64ToString(d)); out.Append("=")
+				if JsIsFloat(k) {
+					let raw = "(" + le + op + re + ")"
+					if JsIsF32(k) { out.Append("Math.fround("); out.Append(raw); out.Append(")") } else { out.Append(raw) }
+					out.Append(";\n")
+				} else {
+					let maskBits = match k {
+						.U8 | .I8 => 8
+						.U16 | .I16 => 16
+						.U32 | .I32 => 32
+						_ => 64
+					}
+					let shMask = if maskBits == 32 { "31n" } else { "63n" }
+					var raw = ""
+					if op == "/" {
+						raw = "__div(" + le + "," + re + ")"
+					} else if op == "%" {
+						raw = "__mod(" + le + "," + re + ")"
+					} else if op == "<<" {
+						raw = "((" + le + ")<<((" + re + ")&" + shMask + "))"
+					} else if op == ">>" {
+						if JsIsUnsigned(k) {
+							raw = "(BigInt.asUintN(" + I64ToString(maskBits) + "," + le + ")>>((" + re + ")&" + shMask + "))"
+						} else {
+							raw = "((" + le + ")>>((" + re + ")&" + shMask + "))"
+						}
+					} else {
+						raw = "((" + le + ")" + op + "(" + re + "))"
+					}
+					out.Append(JsMaskIntExpr(raw, k))
+					out.Append(";\n")
+				}
+			}
+			.Cmp(d, op, l, r, k) => {
+				if d < 0 || d >= fn.vregs.Len() || vregAggOff[d] >= 0 { return }
+				let le = self.CoerceExpr(fn, l, k, vregAggOff)
+				let re = self.CoerceExpr(fn, r, k, vregAggOff)
+				let jsOp = if op == "==" { "===" } else if op == "!=" { "!==" } else { op }
+				out.Append("v"); out.Append(I64ToString(d)); out.Append("=((")
+				out.Append(le); out.Append(")"); out.Append(jsOp); out.Append("("); out.Append(re)
+				out.Append(")?1n:0n);\n")
+			}
+			.UnaryOp(d, op, s, k) => {
+				if d < 0 || d >= fn.vregs.Len() || vregAggOff[d] >= 0 { return }
+				let se = self.CoerceExpr(fn, s, k, vregAggOff)
+				out.Append("v"); out.Append(I64ToString(d)); out.Append("=")
+				if op == "sqrt" && JsIsFloat(k) {
+					if JsIsF32(k) { out.Append("Math.fround(Math.sqrt("); out.Append(se); out.Append("))") } else { out.Append("Math.sqrt("); out.Append(se); out.Append(")") }
+				} else if op == "-" && JsIsFloat(k) {
+					out.Append("(-("); out.Append(se); out.Append("))")
+				} else if op == "-" {
+					out.Append(JsMaskIntExpr("(-(" + se + "))", k))
+				} else if op == "~" {
+					out.Append(JsMaskIntExpr("(~(" + se + "))", k))
+				} else if op == "!" {
+					out.Append("(("); out.Append(se); out.Append(")===0n?1n:0n)")
+				} else {
+					out.Append(se)
+				}
+				out.Append(";\n")
+			}
+			.Cast(d, s, fromK, toK) => {
+				if d < 0 || d >= fn.vregs.Len() || vregAggOff[d] >= 0 || JsIsVoid(toK) { return }
+				let se = self.VRegExpr(fn, s, vregAggOff)
+				let fromF = JsIsFloat(fromK)
+				let toF = JsIsFloat(toK)
+				out.Append("v"); out.Append(I64ToString(d)); out.Append("=")
+				if fromF && toF {
+					if JsIsF32(toK) { out.Append("Math.fround("); out.Append(se); out.Append(")") } else { out.Append(se) }
+				} else if !fromF && toF {
+					let numExpr = if JsIsUnsigned(fromK) {
+						let bits = match fromK { .U8 | .Bool => 8; .U16 => 16; .U32 => 32; _ => 64 }
+						"Number(BigInt.asUintN(" + I64ToString(bits) + "," + se + "))"
+					} else {
+						"Number(" + se + ")"
+					}
+					if JsIsF32(toK) { out.Append("Math.fround("); out.Append(numExpr); out.Append(")") } else { out.Append(numExpr) }
+				} else if fromF && !toF {
+					out.Append(JsMaskIntExpr("__f2i(" + se + ")", toK))
+				} else {
+					out.Append(JsMaskIntExpr(se, toK))
+				}
+				out.Append(";\n")
+			}
+			.GcAlloc(d, sz, descSym) => {
+				if d < 0 || d >= fn.vregs.Len() || vregAggOff[d] >= 0 { return }
+				if descSym != "" && self.definedSyms.Has("lin_gc_alloc") {
+					let dAddr = self.dataAddrs.GetOr(descSym, 0)
+					out.Append("v"); out.Append(I64ToString(d)); out.Append("="); out.Append(JsIdent("lin_gc_alloc")); out.Append("("); out.Append(I64ToString(if sz > 0 { sz } else { 8 })); out.Append("n,"); out.Append(I64ToString(dAddr)); out.Append("n);\n")
+				} else {
+					out.Append("v"); out.Append(I64ToString(d)); out.Append("=__wasm_alloc("); out.Append(I64ToString(if sz > 0 { sz } else { 8 })); out.Append("n);\n")
+				}
+			}
+			.CallDirect(d, fnSym, args, rk, _) => {
+				let callSret = JsIsAgg(rk)
+				let sretDst = if callSret {
+					if d >= 0 && d < vregAggOff.Len() && vregAggOff[d] >= 0 { "(__fp+" + I64ToString(vregAggOff[d]) + "n)" } else { I64ToString(JS_SCRATCH_ADDR + 32) + "n" }
+				} else { "" }
+				let needAssign = !callSret && d >= 0 && d < fn.vregs.Len() && vregAggOff[d] < 0 && !JsIsVoid(rk)
+				if needAssign { out.Append("v"); out.Append(I64ToString(d)); out.Append("=") }
+				out.Append(JsIdent(fnSym)); out.Append("(")
+				var ac = 0
+				if callSret { out.Append(sretDst); ac += 1 }
+				let calleeOpt = self.funcSigs.Get(fnSym)
+				var ai = 0
+				for ai < args.Len() {
+					if ac > 0 { out.Append(",") }
+					let a = args[ai]
+					match calleeOpt {
+						.Some(cfn) => {
+							if ai < cfn.params.Len() && !cfn.params[ai].isVar {
+								out.Append(self.CoerceExpr(fn, a, cfn.params[ai].kind, vregAggOff))
+							} else {
+								out.Append(self.VRegExpr(fn, a, vregAggOff))
+							}
+						}
+						.None => out.Append(self.VRegExpr(fn, a, vregAggOff))
+					}
+					ac += 1
+					ai += 1
+				}
+				out.Append(");\n")
+			}
+			.CallExtern(d, sym, _, args, argKinds, rk, _, _) => {
+				// Non-variadic dispatch for libc snprintf/printf used inside runtime/*.lin
+				if sym == "snprintf" {
+					let assignPfx = if d >= 0 && d < fn.vregs.Len() && vregAggOff[d] < 0 && !JsIsVoid(rk) { "v" + I64ToString(d) + "=" } else { "" }
+					if args.Len() == 5 && self.definedSyms.Has("wasm_fmt_oob") {
+						out.Append(assignPfx); out.Append(JsIdent("wasm_fmt_oob")); out.Append("(")
+						out.Append(self.VRegExpr(fn, args[0], vregAggOff)); out.Append(",")
+						out.Append(self.VRegExpr(fn, args[1], vregAggOff)); out.Append(",")
+						out.Append(self.VRegExpr(fn, args[3], vregAggOff)); out.Append(",")
+						out.Append(self.VRegExpr(fn, args[4], vregAggOff)); out.Append(");\n")
+						return
+					} else if args.Len() == 4 {
+						var helperSym = "wasm_fmt_i64"
+						var valK = ir.IrValKind.I64
+						if argKinds.Len() >= 4 {
+							match argKinds[3] {
+								.U64 => { helperSym = "wasm_fmt_u64"; valK = .U64 }
+								.F64 => { helperSym = "wasm_fmt_f64"; valK = .F64 }
+								_ => {}
+							}
+						}
+						if self.definedSyms.Has(helperSym) {
+							out.Append(assignPfx); out.Append(JsIdent(helperSym)); out.Append("(")
+							out.Append(self.VRegExpr(fn, args[0], vregAggOff)); out.Append(",")
+							out.Append(self.VRegExpr(fn, args[1], vregAggOff)); out.Append(",")
+							out.Append(self.CoerceExpr(fn, args[3], valK, vregAggOff)); out.Append(");\n")
+							return
+						}
+					}
+					if assignPfx != "" { out.Append(assignPfx); out.Append("0n;\n") }
+					return
+				}
+				if sym == "printf" {
+					if args.Len() >= 2 {
+						var helperSym = "wasm_print_i64"
+						var valK = ir.IrValKind.I64
+						if argKinds.Len() >= 2 {
+							match argKinds[1] {
+								.U64 => { helperSym = "wasm_print_u64"; valK = .U64 }
+								.F64 => { helperSym = "wasm_print_f64"; valK = .F64 }
+								_ => {}
+							}
+						}
+						if self.definedSyms.Has(helperSym) {
+							out.Append(JsIdent(helperSym)); out.Append("(")
+							out.Append(self.CoerceExpr(fn, args[1], valK, vregAggOff)); out.Append(",1n);\n")
+						}
+					}
+					if d >= 0 && d < fn.vregs.Len() && vregAggOff[d] < 0 && !JsIsVoid(rk) {
+						out.Append("v"); out.Append(I64ToString(d)); out.Append("=0n;\n")
+					}
+					return
+				}
+				let callSret = JsIsAgg(rk)
+				let needAssign = !callSret && d >= 0 && d < fn.vregs.Len() && vregAggOff[d] < 0 && !JsIsVoid(rk)
+				let isBuiltin = sym == "__wasm_alloc" || sym == "__wasm_memcpy" || sym == "__wasm_memset" || sym == "__wasm_write_stdout" || sym == "__wasm_proc_exit" || sym == "__wasm_clock_nanos" || sym == "__wasm_trap"
+				let isHostExtern = !isBuiltin && !self.definedSyms.Has(sym)
+				let callTarget = if isBuiltin {
+					sym
+				} else if self.definedSyms.Has(sym) {
+					JsIdent(sym)
+				} else {
+					"(globalThis[" + JsStringLit(sym) + "])"
+				}
+				if needAssign {
+					out.Append("v"); out.Append(I64ToString(d)); out.Append("=")
+					if isHostExtern {
+						out.Append(if JsIsFloat(rk) { "Number(" } else { "BigInt(" })
+					}
+				}
+				out.Append(callTarget); out.Append("(")
+				var ac = 0
+				if callSret {
+					let sretDst = if d >= 0 && d < vregAggOff.Len() && vregAggOff[d] >= 0 { "(__fp+" + I64ToString(vregAggOff[d]) + "n)" } else { I64ToString(JS_SCRATCH_ADDR + 32) + "n" }
+					out.Append(sretDst); ac += 1
+				}
+				for a in args {
+					if ac > 0 { out.Append(",") }
+					out.Append(self.VRegExpr(fn, a, vregAggOff))
+					ac += 1
+				}
+				if needAssign && isHostExtern { out.Append(")") }
+				out.Append(");\n")
+			}
+			.CallIndirect(d, fnPtrV, args, rk, _, isCFunc) => {
+				let isClosure = !isCFunc
+				let callSret = JsIsAgg(rk)
+				let needAssign = !callSret && d >= 0 && d < fn.vregs.Len() && vregAggOff[d] < 0 && !JsIsVoid(rk)
+				let fpExpr = self.VRegExpr(fn, fnPtrV, vregAggOff)
+				let fnIdxExpr = if isClosure { "__ld64u(" + fpExpr + ")" } else { fpExpr }
+				if needAssign { out.Append("v"); out.Append(I64ToString(d)); out.Append("=") }
+				out.Append("__ftbl[Number("); out.Append(fnIdxExpr); out.Append(")](")
+				var ac = 0
+				if callSret {
+					let sretDst = if d >= 0 && d < vregAggOff.Len() && vregAggOff[d] >= 0 { "(__fp+" + I64ToString(vregAggOff[d]) + "n)" } else { I64ToString(JS_SCRATCH_ADDR + 32) + "n" }
+					out.Append(sretDst); ac += 1
+				}
+				if isClosure {
+					if ac > 0 { out.Append(",") }
+					out.Append("__ld64u("); out.Append(fpExpr); out.Append("+8n)")
+					ac += 1
+				}
+				for a in args {
+					if ac > 0 { out.Append(",") }
+					out.Append(self.VRegExpr(fn, a, vregAggOff))
+					ac += 1
+				}
+				out.Append(");\n")
+			}
+			.MakeClosure(d, fnSym, envV) => {
+				if d >= 0 && d < vregAggOff.Len() && vregAggOff[d] >= 0 {
+					let fidx = self.funcIdxBySym.GetOr(fnSym, 0)
+					let base = "(__fp+" + I64ToString(vregAggOff[d]) + "n)"
+					out.Append("__st64("); out.Append(base); out.Append(","); out.Append(I64ToString(fidx)); out.Append("n);\n")
+					out.Append("__st64("); out.Append(base); out.Append("+8n,"); out.Append(self.VRegExpr(fn, envV, vregAggOff)); out.Append(");\n")
+				}
+			}
+			.MakeDynBox(d, dp, vtSym) => {
+				if d >= 0 && d < vregAggOff.Len() && vregAggOff[d] >= 0 {
+					let vtAddr = self.dataAddrs.GetOr(vtSym, 0)
+					let base = "(__fp+" + I64ToString(vregAggOff[d]) + "n)"
+					out.Append("__st64("); out.Append(base); out.Append(","); out.Append(self.VRegExpr(fn, dp, vregAggOff)); out.Append(");\n")
+					out.Append("__st64("); out.Append(base); out.Append("+8n,"); out.Append(I64ToString(vtAddr)); out.Append("n);\n")
+				}
+			}
+			.CallDyn(d, dynV, slotIdx, args, rk, _) => {
+				let callSret = JsIsAgg(rk)
+				let needAssign = !callSret && d >= 0 && d < fn.vregs.Len() && vregAggOff[d] < 0 && !JsIsVoid(rk)
+				let dvExpr = self.VRegExpr(fn, dynV, vregAggOff)
+				let mOff = 16 + slotIdx * 8
+				if needAssign { out.Append("v"); out.Append(I64ToString(d)); out.Append("=") }
+				out.Append("__ftbl[Number(__ld64u(__ld64u("); out.Append(dvExpr); out.Append("+8n)+"); out.Append(I64ToString(mOff)); out.Append("n))](")
+				var ac = 0
+				if callSret {
+					let sretDst = if d >= 0 && d < vregAggOff.Len() && vregAggOff[d] >= 0 { "(__fp+" + I64ToString(vregAggOff[d]) + "n)" } else { I64ToString(JS_SCRATCH_ADDR + 32) + "n" }
+					out.Append(sretDst); ac += 1
+				}
+				if ac > 0 { out.Append(",") }
+				out.Append("__ld64u("); out.Append(dvExpr); out.Append(")")
+				ac += 1
+				for a in args {
+					out.Append(",")
+					out.Append(self.VRegExpr(fn, a, vregAggOff))
+				}
+				out.Append(");\n")
+			}
+			.DynIsType(d, dv, typeIdHex) => {
+				if d >= 0 && d < fn.vregs.Len() && vregAggOff[d] < 0 {
+					let expId = ir.IrParseIntDigits(typeIdHex)
+					let dvExpr = self.VRegExpr(fn, dv, vregAggOff)
+					out.Append("v"); out.Append(I64ToString(d)); out.Append("=__dynIs("); out.Append(dvExpr); out.Append(","); out.Append(I64ToString(expId)); out.Append("n);\n")
+				}
+			}
+			.DynDowncast(d, dv, typeIdHex, _, _) => {
+				if d >= 0 && d < fn.vregs.Len() && vregAggOff[d] < 0 {
+					let expId = ir.IrParseIntDigits(typeIdHex)
+					let dvExpr = self.VRegExpr(fn, dv, vregAggOff)
+					out.Append("v"); out.Append(I64ToString(d)); out.Append("=__dynCast("); out.Append(dvExpr); out.Append(","); out.Append(I64ToString(expId)); out.Append("n);\n")
+				}
+			}
+			.DeferMark(d) => {
+				if d >= 0 && d < fn.vregs.Len() && vregAggOff[d] < 0 {
+					out.Append("v"); out.Append(I64ToString(d)); out.Append("=")
+					if self.definedSyms.Has("lin_defer_mark") {
+						out.Append(JsIdent("lin_defer_mark")); out.Append("();\n")
+					} else {
+						out.Append("0n;\n")
+					}
+				}
+			}
+			.DeferPush(fnSym, envR, envSz) => {
+				if self.definedSyms.Has("lin_defer_push") {
+					let cbIdx = self.funcIdxBySym.GetOr(fnSym, 0)
+					out.Append(JsIdent("lin_defer_push")); out.Append("(")
+					out.Append(I64ToString(cbIdx)); out.Append("n,")
+					out.Append(self.VRegExpr(fn, envR, vregAggOff)); out.Append(",")
+					out.Append(I64ToString(envSz)); out.Append("n,0n);\n")
+				}
+			}
+			.DeferRunUntil(mr) => {
+				if self.definedSyms.Has("lin_defer_run_until") {
+					out.Append(JsIdent("lin_defer_run_until")); out.Append("("); out.Append(self.VRegExpr(fn, mr, vregAggOff)); out.Append(");\n")
+				}
+			}
+			.AtomicOp(d, op, ptrR, valR, expR, k) => {
+				let is32 = match k { .I32 | .U32 => true; _ => false }
+				let sz = if is32 { 4 } else { 8 }
+				let pExpr = self.VRegExpr(fn, ptrR, vregAggOff)
+				let dstPfx = if d >= 0 && d < fn.vregs.Len() && vregAggOff[d] < 0 && !JsIsVoid(fn.vregs[d].kind) { "v" + I64ToString(d) + "=" } else { "" }
+				if op == "fence" {
+					// single-threaded JS: no-op
+				} else if op == "load" {
+					if dstPfx != "" { out.Append(dstPfx); out.Append(self.EmitLoadExpr(pExpr, k, sz)); out.Append(";\n") }
+				} else if op == "store" {
+					self.EmitStoreStmt(var out, pExpr, self.VRegExpr(fn, valR, vregAggOff), k, sz)
+				} else if op == "swap" {
+					out.Append("{const __o="); out.Append(self.EmitLoadExpr(pExpr, k, sz)); out.Append(";")
+					self.EmitStoreStmt(var out, pExpr, self.VRegExpr(fn, valR, vregAggOff), k, sz)
+					if dstPfx != "" { out.Append(dstPfx); out.Append("__o;") }
+					out.Append("}\n")
+				} else if op == "fetch_add" {
+					out.Append("{const __o="); out.Append(self.EmitLoadExpr(pExpr, k, sz)); out.Append(";")
+					let sumExpr = JsMaskIntExpr("__o+" + self.VRegExpr(fn, valR, vregAggOff), k)
+					self.EmitStoreStmt(var out, pExpr, sumExpr, k, sz)
+					if dstPfx != "" { out.Append(dstPfx); out.Append("__o;") }
+					out.Append("}\n")
+				} else if op == "cas" {
+					out.Append("{const __o="); out.Append(self.EmitLoadExpr(pExpr, k, sz))
+					out.Append(";if(__o==="); out.Append(JsMaskIntExpr(self.VRegExpr(fn, expR, vregAggOff), k)); out.Append("){")
+					self.EmitStoreStmt(var out, pExpr, self.VRegExpr(fn, valR, vregAggOff), k, sz)
+					if dstPfx != "" { out.Append(dstPfx); out.Append("1n;") }
+					out.Append("}else{")
+					if dstPfx != "" { out.Append(dstPfx); out.Append("0n;") }
+					out.Append("}}\n")
+				}
+			}
+			.Panic(mr) => {
+				if self.definedSyms.Has("lin_panic") {
+					out.Append(JsIdent("lin_panic")); out.Append("("); out.Append(self.VRegExpr(fn, mr, vregAggOff)); out.Append(");\n")
+				}
+				out.Append("__wasm_trap();\n")
+			}
+			_ => {}
+		}
+	}
+
+	fun EmitIrTerm(self, var out: StringBuilder, fn: ^ir.IrFunc, term: ir.IrTerm, vregAggOff: List[I64], frameSize: I64, isSret: Bool, multiBlock: Bool) {
+		match term {
+			.Br(target) => {
+				if multiBlock {
+					out.Append("__pc="); out.Append(I64ToString(target)); out.Append(";break;\n")
+				}
+			}
+			.CondBr(cond, tb, eb) => {
+				if multiBlock {
+					out.Append("__pc=("); out.Append(self.VRegExpr(fn, cond, vregAggOff))
+					out.Append("!==0n)?"); out.Append(I64ToString(tb)); out.Append(":"); out.Append(I64ToString(eb)); out.Append(";break;\n")
+				}
+			}
+			.Switch(v, vals, blks, defBlk) => {
+				if multiBlock {
+					let ve = self.VRegExpr(fn, v, vregAggOff)
+					out.Append("switch("); out.Append(ve); out.Append("){")
+					var ci = 0
+					for ci < vals.Len() && ci < blks.Len() {
+						out.Append("case "); out.Append(I64ToString(vals[ci])); out.Append("n:__pc="); out.Append(I64ToString(blks[ci])); out.Append(";break;")
+						ci += 1
+					}
+					out.Append("default:__pc="); out.Append(I64ToString(defBlk)); out.Append(";break;}break;\n")
+				}
+			}
+			.Ret(hasVal, v) => {
+				if isSret && hasVal && v >= 0 && v < fn.vregs.Len() {
+					let sz = if fn.retSize > 0 { fn.retSize } else { 8 }
+					out.Append("__wasm_memcpy(__sret,"); out.Append(self.VRegExpr(fn, v, vregAggOff)); out.Append(","); out.Append(I64ToString(sz)); out.Append("n);\n")
+				}
+				if frameSize > 0 {
+					out.Append("__sp=__fp+"); out.Append(I64ToString(frameSize)); out.Append("n;\n")
+				}
+				if !isSret && hasVal && !JsIsVoid(fn.retKind) {
+					out.Append("return "); out.Append(self.CoerceExpr(fn, v, fn.retKind, vregAggOff)); out.Append(";\n")
+				} else {
+					out.Append("return;\n")
+				}
+			}
+			.Unreachable => {
+				out.Append("__wasm_trap();\n")
+			}
+			_ => {}
+		}
+	}
+}
+
+fun JsStringLit(s: String) -> String {
+	var sb = StringBuilder.New()
+	sb.Append("\"")
+	var i = 0
+	for i < s.Len() {
+		let c = s.ByteAt(i)
+		if c == b'"' { sb.Append("\\\"") } else if c == b'\\' { sb.Append("\\\\") } else if c == b'\n' { sb.Append("\\n") } else if c == b'\r' { sb.Append("\\r") } else { sb.AppendByte(c) }
+		i += 1
+	}
+	sb.Append("\"")
+	sb.Build()
+}
+
+/// Compiles Lin AST + pure-Lin runtime directly to a standalone ES Module (`.mjs`).
+pub fun CompileNativeJs(files: List[syntax.FileNode], rtFilesIn: List[syntax.FileNode], outJs: String, spec: target.TargetSpec) -> List[String] {
+	CompileNativeJsTest(files, rtFilesIn, outJs, false, "", spec)
+}
+
+pub fun CompileNativeJsTest(files: List[syntax.FileNode], rtFilesIn: List[syntax.FileNode], outJs: String, testMode: Bool, filter: String, spec: target.TargetSpec) -> List[String] {
+	let errs: List[String] = []
+	let tOS = spec.OsName()
+	let tArch = spec.ArchName()
+	let prog = ir.LowerProgramToIRForTarget(files, testMode, false, filter, false, tOS, tArch)
+	if prog.errors.Len() > 0 {
+		for e in prog.errors { errs.Push(e) }
+		return errs
+	}
+
+	// Link pure-Lin runtime (reusing runtime/wasm/wasm_shim.lin for String/List/Map/Set/defer/test harness)
+	let rtFiles: List[syntax.FileNode] = []
+	var hasFullRuntime = false
+	if rtFilesIn.Len() > 0 {
+		let shimSrc = BackFsReadText(WasmResolveRuntimeRootDir(rtFilesIn) + "/wasm/wasm_shim.lin")
+		if shimSrc.Len() > 0 {
+			let sr = syntax.ParseSource(shimSrc)
+			if sr.errors.Len() > 0 {
+				for e in sr.errors { errs.Push("runtime/wasm/wasm_shim.lin: " + e) }
+				return errs
+			}
+			for rf in rtFilesIn {
+				if !WasmShouldSkipRuntimeFile(rf) { rtFiles.Push(rf) }
+			}
+			rtFiles.Push(sr.file)
+			hasFullRuntime = true
+		}
+	}
+
+	let rtFuncNames: Set[String] = []
+	if hasFullRuntime {
+		let rtIr = ir.LowerProgramToIRForTarget(rtFiles, false, false, "", true, tOS, tArch)
+		if rtIr.errors.Len() > 0 {
+			for e in rtIr.errors { errs.Push(e) }
+			return errs
+		}
+		NamespaceAnonymousSymbols(rtIr, "rt_")
+		for fn in rtIr.funcs {
+			if fn.isBodyLowered { rtFuncNames.Add(fn.name) }
+		}
+		for g in rtIr.globals {
+			if !prog.globalBySym.Has(g.sym) {
+				prog.globalBySym.Set(g.sym, prog.globals.Len())
+				prog.globals.Push(g)
+			}
+		}
+		for fn in rtIr.funcs {
+			if !fn.isBodyLowered { continue }
+			if prog.funcByName.Has(fn.name) {
+				let idx = prog.funcByName.GetOr(fn.name, -1)
+				if idx >= 0 && !prog.funcs[idx].isBodyLowered { prog.funcs[idx] = fn }
+			} else {
+				prog.funcByName.Set(fn.name, prog.funcs.Len())
+				prog.funcs.Push(fn)
+			}
+		}
+	}
+
+	var em = JsEmitter.New(prog)
+
+	// 1. Reserve all defined functions
+	var entrySym = ""
+	let exportFuncs: List[String] = []
+	for fn in prog.funcs {
+		if !fn.isBodyLowered || em.funcIdxBySym.Has(fn.name) { continue }
+		_ = em.ReserveFunc(fn)
+		if fn.isEntryMain { entrySym = fn.name }
+		if fn.isExport && !rtFuncNames.Has(fn.name) {
+			exportFuncs.Push(fn.name)
+		}
+	}
+
+	// 2. Layout static data globals
+	for g in prog.globals {
+		if g.isExtern || em.dataAddrs.Has(g.sym) { continue }
+		let al = if g.align > 1 { g.align } else { 8 }
+		em.data.AlignTo(al)
+		let addr = JS_DATA_BASE + em.data.Len()
+		em.dataAddrs.Set(g.sym, addr)
+		if g.kind == 1 {
+			var si = 0
+			for si < g.strVal.Len() {
+				em.data.bytes.Push(g.strVal.ByteAt(si))
+				si += 1
+			}
+			em.data.Emit8(0)
+		} else if g.kind == 6 {
+			var hi = 0
+			for hi + 1 < g.hexVal.Len() {
+				let b = ir.IrHexByteVal(g.hexVal.ByteAt(hi)) * 16 + ir.IrHexByteVal(g.hexVal.ByteAt(hi + 1))
+				em.data.Emit8(b)
+				hi += 2
+			}
+			em.data.Emit8(0)
+		} else if g.initBytes.Len() > 0 {
+			for b in g.initBytes { em.data.bytes.Push(b) }
+			let sz = if g.size > 0 { g.size } else { g.initBytes.Len() }
+			var zi = g.initBytes.Len()
+			for zi < sz { em.data.Emit8(0); zi += 1 }
+		} else {
+			let sz = if g.size > 0 { g.size } else { 8 }
+			var zi = 0
+			for zi < sz { em.data.Emit8(0); zi += 1 }
+		}
+	}
+
+	// 3. Emit vtables: [typeId(8), descPtr(8), methodFuncIdx0(8)...]
+	for vt in prog.vtables {
+		if !em.dataAddrs.Has(vt.sym) {
+			em.data.AlignTo(8)
+			em.dataAddrs.Set(vt.sym, JS_DATA_BASE + em.data.Len())
+			em.data.Emit64LE(ir.IrParseIntDigits(vt.typeIdHex))
+			let dAddr = if vt.targetDescSym != "" { em.dataAddrs.GetOr(vt.targetDescSym, 0) } else { 0 }
+			em.data.Emit64LE(dAddr)
+			for mSym in vt.methodSyms {
+				let mIdx = if mSym != "" { em.funcIdxBySym.GetOr(mSym, 0) } else { 0 }
+				em.data.Emit64LE(mIdx)
+			}
+		}
+	}
+
+	let dataEnd = NatAlignUp(JS_DATA_BASE + em.data.Len(), 16)
+	let stackTop = NatAlignUp(dataEnd + 1048576, 16) // 1 MB stack above static data
+	let heapStart = stackTop
+	let initMemBytes = NatAlignUp(heapStart + 4194304, 65536) // 4 MB initial heap
+
+	var sb = StringBuilder.New()
+	sb.Append("// Generated by Lin Compiler (ES Module JS Backend)\n")
+	sb.Append("let __mem=new ArrayBuffer("); sb.Append(I64ToString(initMemBytes)); sb.Append(");\n")
+	sb.Append("let __dv=new DataView(__mem),__u8=new Uint8Array(__mem);\n")
+	sb.Append("let __sp="); sb.Append(I64ToString(stackTop)); sb.Append("n,__heap="); sb.Append(I64ToString(heapStart)); sb.Append(";\n")
+	sb.Append("const __td=new TextDecoder(),__fbuf=new ArrayBuffer(8),__fdv=new DataView(__fbuf);\n")
+	sb.Append("function __grow(need){if(need<=__mem.byteLength)return;let ns=__mem.byteLength;while(ns<need)ns*=2;const nm=new ArrayBuffer(ns);new Uint8Array(nm).set(__u8);__mem=nm;__dv=new DataView(__mem);__u8=new Uint8Array(__mem);}\n")
+	sb.Append("function __wasm_alloc(sz){const n=Math.max(16,(Number(sz)+15)&~15);__grow(__heap+n);const p=__heap;__heap+=n;__u8.fill(0,p,p+n);return BigInt(p);}\n")
+	sb.Append("function __wasm_memcpy(d,s,n){const dn=Number(d),sn=Number(s),ln=Number(n);if(ln>0)__u8.copyWithin(dn,sn,sn+ln);}\n")
+	sb.Append("function __wasm_memset(d,v,n){const dn=Number(d),ln=Number(n);if(ln>0)__u8.fill(Number(v)&255,dn,dn+ln);}\n")
+	sb.Append("let __outBuf='';\n")
+	sb.Append("function __wasm_write_stdout(p,l,nl){const s=__td.decode(__u8.subarray(Number(p),Number(p)+Number(l)))+(nl?'\\n':'');if(typeof globalThis.__lin_write==='function'){globalThis.__lin_write(s);return;}if(typeof process!=='undefined'&&process.stdout&&process.stdout.write){process.stdout.write(s);}else{__outBuf+=s;const parts=__outBuf.split('\\n');__outBuf=parts.pop();for(const line of parts)console.log(line);}}\n")
+	sb.Append("function __wasm_proc_exit(c){if(typeof process!=='undefined'&&process.exit){process.exit(Number(c));}throw new Error('lin exit '+c);}\n")
+	sb.Append("function __wasm_clock_nanos(){if(typeof process!=='undefined'&&process.hrtime&&process.hrtime.bigint)return process.hrtime.bigint();return BigInt(Math.floor((typeof performance!=='undefined'?performance.now():Date.now())*1e6));}\n")
+	sb.Append("function __wasm_trap(){throw new Error('lin runtime trap');}\n")
+	sb.Append("function __div(a,b){if(b===0n)__wasm_trap();return a/b;}\n")
+	sb.Append("function __mod(a,b){if(b===0n)__wasm_trap();return a%b;}\n")
+	sb.Append("function __f2i(x){if(!Number.isFinite(x))return 0n;return BigInt(Math.trunc(x));}\n")
+	sb.Append("function __bits2f32(b){__fdv.setUint32(0,Number(BigInt.asUintN(32,b)),true);return __fdv.getFloat32(0,true);}\n")
+	sb.Append("function __bits2f64(b){__fdv.setBigUint64(0,BigInt.asUintN(64,b),true);return __fdv.getFloat64(0,true);}\n")
+	sb.Append("function __ld8s(a){return BigInt(__dv.getInt8(Number(a)));}\n")
+	sb.Append("function __ld8u(a){return BigInt(__u8[Number(a)]);}\n")
+	sb.Append("function __ld16s(a){return BigInt(__dv.getInt16(Number(a),true));}\n")
+	sb.Append("function __ld16u(a){return BigInt(__dv.getUint16(Number(a),true));}\n")
+	sb.Append("function __ld32s(a){return BigInt(__dv.getInt32(Number(a),true));}\n")
+	sb.Append("function __ld32u(a){return BigInt(__dv.getUint32(Number(a),true));}\n")
+	sb.Append("function __ld64s(a){return __dv.getBigInt64(Number(a),true);}\n")
+	sb.Append("function __ld64u(a){return __dv.getBigUint64(Number(a),true);}\n")
+	sb.Append("function __ldf32(a){return __dv.getFloat32(Number(a),true);}\n")
+	sb.Append("function __ldf64(a){return __dv.getFloat64(Number(a),true);}\n")
+	sb.Append("function __st8(a,v){__u8[Number(a)]=Number(BigInt.asUintN(8,v));}\n")
+	sb.Append("function __st16(a,v){__dv.setUint16(Number(a),Number(BigInt.asUintN(16,v)),true);}\n")
+	sb.Append("function __st32(a,v){__dv.setUint32(Number(a),Number(BigInt.asUintN(32,v)),true);}\n")
+	sb.Append("function __st64(a,v){__dv.setBigUint64(Number(a),BigInt.asUintN(64,v),true);}\n")
+	sb.Append("function __stf32(a,v){__dv.setFloat32(Number(a),v,true);}\n")
+	sb.Append("function __stf64(a,v){__dv.setFloat64(Number(a),v,true);}\n")
+	sb.Append("function __dynIs(dv,id){const vt=__ld64u(dv+8n);return vt!==0n&&__ld64s(vt)===id?1n:0n;}\n")
+	sb.Append("function __dynCast(dv,id){const vt=__ld64u(dv+8n);return vt!==0n&&__ld64s(vt)===id?__ld64u(dv):0n;}\n")
+
+	// Emit static data hex loader
+	if em.data.Len() > 0 {
+		sb.Append("{const h=\""); sb.Append(JsHexStr(em.data.bytes)); sb.Append("\";for(let i=0,o="); sb.Append(I64ToString(JS_DATA_BASE)); sb.Append(";i<h.length;i+=2,o++)__u8[o]=parseInt(h.slice(i,i+2),16);}\n")
+	}
+
+	// Emit all defined functions
+	for fn in prog.funcs {
+		if !fn.isBodyLowered { continue }
+		em.EmitIrFunc(var sb, fn)
+	}
+
+	// Emit indirect function table
+	sb.Append("const __ftbl=[null")
+	for sym in em.funcSymOrder {
+		sb.Append(",")
+		sb.Append(JsIdent(sym))
+	}
+	sb.Append("];\n")
+
+	// ES Module exports
+	sb.Append("export { __mem as memory, __u8 as u8, __dv as dv, __wasm_alloc as alloc")
+	for exp in exportFuncs {
+		sb.Append(", ")
+		sb.Append(JsIdent(exp))
+		sb.Append(" as ")
+		sb.Append(exp)
+	}
+	if entrySym != "" {
+		sb.Append(", ")
+		sb.Append(JsIdent(entrySym))
+		sb.Append(" as main")
+	}
+	sb.Append(" };\n")
+
+	// Auto-run entry main when executed as a standalone script
+	if entrySym != "" {
+		sb.Append("const __rc="); sb.Append(JsIdent(entrySym)); sb.Append("();\n")
+		sb.Append("if(typeof process!=='undefined'&&typeof __rc==='bigint'&&__rc!==0n)process.exitCode=Number(__rc);\n")
+	}
+
+	if em.errors.Len() > 0 {
+		for e in em.errors { errs.Push(e) }
+		return errs
+	}
+	let outDir = manifest.DirOfPath(outJs)
+	if outDir != "." { _ = BackFsEnsureDir(outDir) }
+	if !fs.WriteText(outJs, sb.Build()) {
+		errs.Push("js: failed to write " + outJs)
+	}
+	errs
+}

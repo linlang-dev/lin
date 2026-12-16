@@ -152,4 +152,4 @@
 2. **无重型所有权/借用系统**：禁止 `own`/`co`/`share`/`weak`、禁止 `&T`/`&mut T` 借用返回与 `from` 来源证明、禁止静态/动态独占访问保护、禁止原址部分析构与手动 Allocator Lease、禁止 RAII `Drop`。
 3. **无类继承与变型系统**：禁止 `class` 继承链与 `in`/`out` 协变逆变。
 4. **无复杂函数重载**：避免触发指数级候选回溯（按接收者/Trait 分派，不引入基于返回类型或嵌套闭包的重载求解）。
-5. **后端演进纪律**：编译器已完全自举并彻底移除 C17 后端，所有目标平台统一走零外部工具链的纯 Native 后端（PE64 / ELF64 / Mach-O 64 / WASM32 / RV32IM / RV64IM / ARM Cortex-M Thumb-2，支持可执行文件、动态库与 `.a`/`.lib` 静态库），冷启动自举通过官方 Release 二进制完成，不同时维护多套内部 schema 版本。
+5. **后端演进纪律**：编译器已完全自举并彻底移除 C17 后端，所有目标平台统一走零外部工具链的纯 Native 后端（PE64 / ELF64 / Mach-O 64 / WASM32 / JS ES Module / RV32IM / RV64IM / ARM Cortex-M Thumb-2，支持可执行文件、动态库与 `.a`/`.lib` 静态库），冷启动自举通过官方 Release 二进制完成，不同时维护多套内部 schema 版本。
