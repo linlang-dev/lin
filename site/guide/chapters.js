@@ -25,10 +25,10 @@ window.LIN_GUIDE_CHAPTERS = [
             { p: "Download the prebuilt archive for your operating system from <a href=\"https://github.com/mogud/lin/releases/latest\" target=\"_blank\" rel=\"noopener\">GitHub Releases</a>:" },
             { table: [
               ["Platform", "Archive", "Inside the archive"],
-              ["Windows x86_64", "<code>lin-0.6.0-windows-x86_64.zip</code>", "<code>bin/lin.exe</code>, <code>runtime/</code>, <code>core/</code>, <code>std/</code>"],
-              ["Linux x86_64", "<code>lin-0.6.0-linux-x86_64.tar.gz</code>", "<code>bin/lin</code>, <code>runtime/</code>, <code>core/</code>, <code>std/</code>"],
-              ["macOS ARM64", "<code>lin-0.6.0-macos-aarch64.tar.gz</code>", "<code>bin/lin</code>, <code>runtime/</code>, <code>core/</code>, <code>std/</code>"],
-              ["VS Code Extension", "<code>lin-0.6.0-vscode.vsix</code>", "Syntax highlighting, LSP, formatter, test runner"]
+              ["Windows x86_64", "<code>lin-&lt;ver&gt;-windows-x86_64.zip</code>", "<code>bin/lin.exe</code>, <code>runtime/</code>, <code>core/</code>, <code>std/</code>"],
+              ["Linux x86_64", "<code>lin-&lt;ver&gt;-linux-x86_64.tar.gz</code>", "<code>bin/lin</code>, <code>runtime/</code>, <code>core/</code>, <code>std/</code>"],
+              ["macOS ARM64", "<code>lin-&lt;ver&gt;-macos-aarch64.tar.gz</code>", "<code>bin/lin</code>, <code>runtime/</code>, <code>core/</code>, <code>std/</code>"],
+              ["VS Code Extension", "<code>lin-&lt;ver&gt;-vscode.vsix</code>", "Syntax highlighting, LSP, formatter, test runner"]
             ]},
             { h3: "Adding lin to your PATH" },
             { p: "Extract the archive to a permanent folder (for example <code>C:\\lin</code> on Windows or <code>~/lin</code> on Linux/macOS), keeping <code>bin/</code>, <code>runtime/</code>, <code>core/</code>, and <code>std/</code> together as siblings — the compiler locates the standard library relative to <code>bin/lin</code>." },
@@ -54,7 +54,7 @@ window.LIN_GUIDE_CHAPTERS = [
             ]},
             { p: "Now run it immediately, or compile a standalone native executable:" },
             { code: "bash", title: "shell", src: "# Compile to a temporary binary and execute immediately:\nlin run .\n\n# Or compile a standalone executable in .lin/bin/hello:\nlin build .\n\n# Or choose an explicit output path:\nlin build . -o hello_app" },
-            { callout: "tip", html: "<strong>Want an IDE experience right away?</strong> Install the VS Code extension (<code>code --install-extension lin-0.6.0-vscode.vsix</code>) for live type errors, hover docs, go-to-definition, and breakpoint debugging. See <a href=\"#vscode-debug\">Chapter 09: VS Code &amp; Native Debugging</a> for the full walkthrough." }
+            { callout: "tip", html: "<strong>Want an IDE experience right away?</strong> Install the VS Code extension (<code>code --install-extension lin-&lt;ver&gt;-vscode.vsix</code>) for live type errors, hover docs, go-to-definition, and breakpoint debugging. See <a href=\"#vscode-debug\">Chapter 09: VS Code &amp; Native Debugging</a> for the full walkthrough." }
           ]
         }
       ]
@@ -69,7 +69,7 @@ window.LIN_GUIDE_CHAPTERS = [
           blocks: [
             { p: "Lin 是一门静态类型、直接编译为原生机器码的<strong>通用全栈语言</strong>。它的设计目标是：<strong>用一套简洁现代的语法和单个零依赖编译器，覆盖游戏客户端热更、高并发云原生后端、跨端移动/Web 共享库与嵌入式裸机</strong>。" },
             { ul: [
-              "<strong>零外部工具链依赖：</strong>Lin 自带纯原生编译器与链接器，不需要安装 GCC、Clang、NDK、Xcode 或任何系统链接器——17 个平台的交叉编译全部开箱即用。",
+              "<strong>零外部工具链依赖：</strong>Lin 自带纯原生编译器与链接器，不需要安装 GCC、Clang、NDK、Xcode 或任何系统链接器——22 个平台的交叉编译全部开箱即用。",
               "<strong>全栈能力开箱即用：</strong>支持零 JIT 线上热更新（<code>--hot-update</code> 与 <code>lin patch</code>）、高速 M:N 协程 + 并发 GC + Linux 双架构默认零 libc 静态单文件，以及 <code>std.http</code>/<code>std.net</code>/<code>std.cli</code>/<code>std.log</code>。",
               "<strong>默认安全，必要时可下潜底层：</strong>空值安全（<code>?T</code>）、显式错误流（<code>T ! E</code>）和穷尽 <code>match</code> 在编译期拦截常见 Bug；写引擎热路径或单片机固件时又可随时进入 <code>unsafe</code>、<code>@Extern</code>、<code>@NoGC</code> 或 <code>bare = true</code>。"
             ]}
@@ -82,10 +82,10 @@ window.LIN_GUIDE_CHAPTERS = [
             { p: "前往 <a href=\"https://github.com/mogud/lin/releases/latest\" target=\"_blank\" rel=\"noopener\">GitHub Releases</a> 下载对应平台的预编译压缩包：" },
             { table: [
               ["平台", "压缩包文件名", "包内结构"],
-              ["Windows x86_64", "<code>lin-0.6.0-windows-x86_64.zip</code>", "<code>bin/lin.exe</code>、<code>runtime/</code>、<code>core/</code>、<code>std/</code>"],
-              ["Linux x86_64", "<code>lin-0.6.0-linux-x86_64.tar.gz</code>", "<code>bin/lin</code>、<code>runtime/</code>、<code>core/</code>、<code>std/</code>"],
-              ["macOS ARM64", "<code>lin-0.6.0-macos-aarch64.tar.gz</code>", "<code>bin/lin</code>、<code>runtime/</code>、<code>core/</code>、<code>std/</code>"],
-              ["VS Code 插件", "<code>lin-0.6.0-vscode.vsix</code>", "语法高亮、LSP 语言服务、格式化与测试快捷入口"]
+              ["Windows x86_64", "<code>lin-&lt;ver&gt;-windows-x86_64.zip</code>", "<code>bin/lin.exe</code>、<code>runtime/</code>、<code>core/</code>、<code>std/</code>"],
+              ["Linux x86_64", "<code>lin-&lt;ver&gt;-linux-x86_64.tar.gz</code>", "<code>bin/lin</code>、<code>runtime/</code>、<code>core/</code>、<code>std/</code>"],
+              ["macOS ARM64", "<code>lin-&lt;ver&gt;-macos-aarch64.tar.gz</code>", "<code>bin/lin</code>、<code>runtime/</code>、<code>core/</code>、<code>std/</code>"],
+              ["VS Code 插件", "<code>lin-&lt;ver&gt;-vscode.vsix</code>", "语法高亮、LSP 语言服务、格式化与测试快捷入口"]
             ]},
             { h3: "将 lin 加入环境变量 PATH" },
             { p: "把压缩包解压到一个固定目录（例如 Windows 的 <code>C:\\lin</code> 或 Linux/macOS 的 <code>~/lin</code>）。<strong>注意保持 <code>bin/</code>、<code>runtime/</code>、<code>core/</code>、<code>std/</code> 处于同一父目录下</strong>，编译器会自动按相对路径查找标准库和运行时。" },
@@ -111,7 +111,7 @@ window.LIN_GUIDE_CHAPTERS = [
             ]},
             { p: "现在直接运行它，或编译成独立原生可执行文件：" },
             { code: "bash", title: "shell", src: "# 编译到临时目录并立即运行：\nlin run .\n\n# 编译并输出到默认路径 .lin/bin/hello（Windows 为 hello.exe）：\nlin build .\n\n# 或指定输出文件名：\nlin build . -o hello_app" },
-            { callout: "tip", html: "<strong>强烈建议配合 VS Code 开发：</strong>安装插件（<code>code --install-extension lin-0.6.0-vscode.vsix</code>）即可获得实时报错提示、悬停文档、跳转定义与断点调试。详细步骤见 <a href=\"#vscode-debug\">第 09 章：VS Code 开发与原生调试</a>。" }
+            { callout: "tip", html: "<strong>强烈建议配合 VS Code 开发：</strong>安装插件（<code>code --install-extension lin-&lt;ver&gt;-vscode.vsix</code>）即可获得实时报错提示、悬停文档、跳转定义与断点调试。详细步骤见 <a href=\"#vscode-debug\">第 09 章：VS Code 开发与原生调试</a>。" }
           ]
         }
       ]
@@ -732,7 +732,7 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "cross-compile",
           h: "零外部工具链交叉编译与多目标构建",
           blocks: [
-            { p: "因为 Lin 内置了 PE64、ELF64、Mach-O 64、WASM32 与裸机 ELF32/<code>.bin</code> 纯原生链接器（含 <code>.a</code>/<code>.lib</code> 归档器与 Apple Ad-hoc 签名），你可以在<strong>任意操作系统</strong>上零外部 SDK 直出 17 个平台产物：" },
+            { p: "因为 Lin 内置了 PE64、ELF64、Mach-O 64、WASM32 与裸机 ELF32/<code>.bin</code> 纯原生链接器（含 <code>.a</code>/<code>.lib</code> 归档器与 Apple Ad-hoc 签名），你可以在<strong>任意操作系统</strong>上零外部 SDK 直出 22 个平台产物：" },
             { table: [
               ["目标标识（--target）", "产物格式", "适用平台与特性"],
               ["<code>x86_64-windows</code> / <code>aarch64-windows</code>", "PE64（<code>.exe</code> / <code>.dll</code> / <code>.lib</code>）", "Windows x86_64 与 ARM64（COFF 静态库）"],
@@ -904,10 +904,10 @@ window.LIN_GUIDE_CHAPTERS = [
           blocks: [
             { p: "The official Lin extension has zero external npm dependencies and talks directly to the built-in <code>lin lsp</code> server. It provides syntax highlighting, live error squiggles, hover type signatures, go-to-definition, document formatting, and a workspace test runner." },
             { ol: [
-              "Download <code>lin-0.6.0-vscode.vsix</code> from <a href=\"https://github.com/mogud/lin/releases/latest\" target=\"_blank\" rel=\"noopener\">GitHub Releases</a> (it is also bundled inside the release archive under <code>editors/</code>).",
+              "Download <code>lin-&lt;ver&gt;-vscode.vsix</code> from <a href=\"https://github.com/mogud/lin/releases/latest\" target=\"_blank\" rel=\"noopener\">GitHub Releases</a> (it is also bundled inside the release archive under <code>editors/</code>).",
               "Install it from the terminal — or open VS Code, press <code>Ctrl+Shift+P</code>, and run <code>Extensions: Install from VSIX...</code>:"
             ]},
-            { code: "bash", title: "shell", src: "code --install-extension lin-0.6.0-vscode.vsix" },
+            { code: "bash", title: "shell", src: "code --install-extension lin-<ver>-vscode.vsix" },
             { h3: "Useful Extension Settings" },
             { table: [
               ["Setting", "Default", "Description"],
@@ -972,10 +972,10 @@ window.LIN_GUIDE_CHAPTERS = [
           blocks: [
             { p: "官方 VS Code 插件零外部 npm 依赖，直接连接内置的 <code>lin lsp</code> 语言服务器，开箱提供语法高亮、实时错误波浪线、悬停类型签名提示、跨文件跳转定义、保存自动格式化以及工作区一键测试。" },
             { ol: [
-              "从 <a href=\"https://github.com/mogud/lin/releases/latest\" target=\"_blank\" rel=\"noopener\">GitHub Releases</a> 下载 <code>lin-0.6.0-vscode.vsix</code>（发行压缩包的 <code>editors/</code> 目录内也附带了同一文件）。",
+              "从 <a href=\"https://github.com/mogud/lin/releases/latest\" target=\"_blank\" rel=\"noopener\">GitHub Releases</a> 下载 <code>lin-&lt;ver&gt;-vscode.vsix</code>（发行压缩包的 <code>editors/</code> 目录内也附带了同一文件）。",
               "在终端执行安装命令——或者在 VS Code 里按 <code>Ctrl+Shift+P</code>，搜索并执行 <code>Extensions: Install from VSIX...</code> 选择该文件："
             ]},
-            { code: "bash", title: "shell", src: "code --install-extension lin-0.6.0-vscode.vsix" },
+            { code: "bash", title: "shell", src: "code --install-extension lin-<ver>-vscode.vsix" },
             { h3: "常用插件设置项" },
             { table: [
               ["配置项", "默认值", "说明"],

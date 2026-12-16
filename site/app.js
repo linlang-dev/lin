@@ -198,7 +198,7 @@ const I18N_EN = {
   "nav.docs": "API Docs",
   "nav.index": "Packages",
   "nav.download": "Download",
-  "hero.badge": "General-Purpose Full-Stack · Live Hot Update · Fast M:N Coroutines · 17 Targets",
+  "hero.badge": "General-Purpose Full-Stack · Live Hot Update · Fast M:N Coroutines · 22 Targets",
   "hero.title": "One clean language,<br /><span class=\"jb-gradient-text\">across the entire stack</span>",
   "hero.lead": "From hot-updatable game clients and high-concurrency cloud backends to cross-platform mobile/Web shared libraries and bare-metal firmware — value semantics, concurrent GC, zero-JIT hot patches, and zero external toolchains in one binary.",
   "hero.ctaPlay": "▶ Try Lin in Browser",
@@ -219,7 +219,7 @@ const I18N_EN = {
   "sc.s3.kicker": "MOBILE · DESKTOP · WEB",
   "sc.s3.tag": "One Core · Every Platform",
   "sc.s3.title": "Cross-Platform Mobile, Desktop &amp; Web Libraries",
-  "sc.s3.desc": "Cross-compile from any host with zero gcc, LLVM, Android NDK, or Xcode — directly emitting 16KB-aligned Android <code>.so</code>, OpenHarmony, iOS/Simulator <code>.a</code>/<code>.dylib</code>, Desktop, and WASM32 so business logic and protocols stay 100% shared.",
+  "sc.s3.desc": "Cross-compile from any host with zero gcc, LLVM, Android NDK, or Xcode — directly emitting 16KB-aligned Android <code>.so</code>, OpenHarmony, iOS/Simulator <code>.a</code>/<code>.dylib</code>, Desktop, WASM32, and ES Module JS so business logic and protocols stay 100% shared.",
   "sc.s4.kicker": "SYSTEMS &amp; EMBEDDED",
   "sc.s4.tag": "Opt-In Low-Level · Zero Friction",
   "sc.s4.title": "Low-Level FFI &amp; Bare-Metal Escape Hatch",
@@ -261,7 +261,7 @@ const I18N_EN = {
   "feat.b4.title": "@NoGC Verification, *T Raw Pointers &amp; C FFI",
   "arch.kicker": "SELF-HOSTED CLI &amp; CROSS-COMPILATION",
   "arch.heading": "One binary, zero-dependency cross-builds",
-  "arch.sub": "Pure Lin self-hosted compiler &amp; native runtime: cross-compile to 17 Desktop, Mobile, Web &amp; Bare-Metal targets with zero gcc, LLVM, NDK, or Xcode — with built-in tests, benchmarks, hot-patch tooling, package manager, and LSP.",
+  "arch.sub": "Pure Lin self-hosted compiler &amp; native runtime: cross-compile to 22 Desktop, Mobile, Web &amp; Bare-Metal targets with zero gcc, LLVM, NDK, or Xcode — with built-in tests, benchmarks, hot-patch tooling, package manager, and LSP.",
   "rt.m1.kicker": "NATIVE COMPILER",
   "rt.m1.title": "Pure Lin Single Binary",
   "rt.m1.desc": "Built-in PE64 / ELF64 / Mach-O / WASM / ELF32 &amp; .a/.lib linkers, zero external toolchain",
@@ -360,7 +360,7 @@ fun Log[T: Show](item: T) {
 }
 
 // Dynamic dispatch & safe downcast
-let d: dyn Show = item as dyn Show
+let d: ^Show = item as ^Show
 if let u = d.Downcast[User]() { Println(u.name) }`,
   bento2: `@Serialize
 struct Config {
