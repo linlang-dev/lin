@@ -40,3 +40,65 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 - **并发三色标记-清除 GC（`runtime/native/native_gc.lin`）**：基于 `.rdata` 精确栈图（Stack Map）与循环 Safepoint 精准追踪托管引用根；采用 Size-Class 8KB Span 分页（Unix `mmap` 按 8KB 对齐）+ 3 级 48-bit `PageMap` 位图回收，配合混合写屏障、阻塞系统调用停顿与后台并发标记线程（Windows Event / POSIX `pthread_cond`）；`pin` 保持为词法 Keep-Alive 根保活作用域（不做分代写屏障与并发搬迁压缩）。
 - **M:N 协程调度器与异步 Netpoller（`runtime/native/native_sched.lin` + `native_netpoll.lin`）**：采用 **`Coro`（协程执行载体）/ `Worker`（OS 线程，含空闲备用池）/ `RunQ`（本地工作窃取队列）** 模型，Windows 下 `Coro` 栈默认 `256KB MEM_RESERVE` + 初始 `8KB` 可读写页与 `PAGE_GUARD` VEH 按需扩页，Linux / macOS 下采用 256KB 按需零页 `mmap` + `mprotect(PROT_NONE)` 底部保护页，隔离每协程 `defer`/`recover`/用户态 `@ThreadLocal`；内置原子三态 `WaitSlot`、调度器集成 Timer 最小堆（精确休眠，`std.time.SleepMillis`/`SleepNanos`）、零 `sysmon` 异步 Netpoller（Windows `IOCP` + Linux `epoll` + macOS `kqueue`，接入 `std.net` 读写与超时）、阻塞调用 `RunQ` 移交（`Blocking`）及 `std.runtime`（`Yield`/`WaitSlot`/`Blocking`）。
 - **`bare` 无运行时裸跑模式（`lin.toml` `bare = true` / `--bare`）**：彻底跳过 GC、写屏障、Safepoint、Stack Map 与 M:N 调度器链接，`Main` 退化为普通同步入口函数，语义期强制 `@NoGC` 与禁用 `Print`/`Println`/`Assert`（`SEM065`）；`panic` 默认触发硬件 trap 或交由全局唯一的 `@PanicHandler` 接管，支持桌面极简无运行时二进制、WASM32 (`wasm32-none`)、RISC-V 32 (`riscv32-none`) 与 ARM Cortex-M (`thumbv7em-none`) 裸机固件。
+
+## 编译器全管线能力与优化对齐矩阵
+
+新增目标架构或持续演进编译器时，遵循“**前端重并行与缓存、通用优化优先上收至共享 IR 层（兼顾快编译预算，不做重型多趟分析）、架构相关能力与优化按后端矩阵逐项对齐**”的原则：
+
+### 1. 前端与工程管线
+
+| 类别 | 优化 / 能力 | 状态 | 位置 / 说明 |
+| --- | --- | :---: | --- |
+| **增量构建与测试** | `.lin/cache` 产物增量缓存 + `lin test` 包级并行与测试结果缓存 | ✅ | `compiler/main.lin` |
+| **语义记忆化** | `ResolveTypeStr` 类型解析缓存与泛型单态化按实参去重 | ✅ | `compiler/sem/sem_resolve.lin` |
+| **并行词法/解析** | 多文件按文件级并行 `ParseSource`，按文件序确定性合并 AST | ⬜ | 加速多文件冷启动编译 |
+| **字符串驻留** | 标识符与类型名 Interning，减少词法/AST/语义期重复哈希与拷贝 | ⬜ | 降低自举与大工程内存分配 |
+| **并行函数体检查** | 符号收集后各函数体只读共享 `TypeEnv` 分片并行检查，按源码序汇总诊断 | ⬜ | 加速 `CheckAll` |
+| **模块摘要缓存** | 未修改的 `std/`、`core/` 与依赖包持久化缓存解析与符号摘要 | ⬜ | 缩短冷编译前端耗时 |
+
+### 2. 共享 IR 层（全平台自动继承）
+
+| 类别 | 优化 / 能力 | 状态 | 位置 / 说明 |
+| --- | --- | :---: | --- |
+| **并行降级** | 波次分片 6-worker 并行 IR 降级（确定性合并） | ✅ | `compiler/ir/ir.lin` |
+| **并行优化** | 6-worker 并行 IR 优化（常量折叠、复写传播、块/指令 DCE、小函数与 `@NoGC` 多块内联） | ✅ | `compiler/ir/ir_opt.lin` |
+| **用户代码 DCE** | 以 `Main`/`@Export`/`@Test`/`@Bench`/`@PanicHandler`/`@Interrupt` 为根的用户代码可达性裁剪 | ✅ | `compiler/ir/ir.lin` |
+| **内联改写** | `core.math.Sqrt` → `UnaryOp("sqrt")` 硬件浮点开方 IR 节点 | ✅ | `compiler/ir/ir.lin` |
+| **运行时 IR 复用** | `runtime/` IR 预降级缓存，减少每次冷编译重复降级开销 | 部分 | WASM Playground 已有，OS 后端待接入 |
+| **运行时合并 DCE** | 用户 + `runtime/` 合并后按用户调用图裁剪未用 `@Export` 运行时函数（瘦身 WASM32 与各 OS 产物） | ⬜ | 待上收至 `compiler/ir/` |
+| **标量替换（SROA）** | 未取址的小值结构体、`Option`/`Result`/`Slice` 拆为独立标量寄存器，消除栈槽读写 | ⬜ | 对 Lin 习惯写法收益极高 |
+| **去虚化（Devirt）** | 局部或单态化上下文已知 `dyn Trait` 具体类型时，虚表间接调用改写为直接调用 | ⬜ | 同时为后续内联打开空间 |
+| **冷热块布局** | 将 `panic`/越界/错误返回冷块沉至函数末尾，保持热路径顺序 fall-through | ⬜ | 提升 I-Cache 命中率，实现极简 |
+| **局部值编号（LVN）** | 基本块内公共子表达式消除，合并重复字段偏移与地址计算 | ⬜ | 低编译开销、高通用收益 |
+| **循环优化（LICM）** | 循环不变量外提与归纳变量强度削减 | ⬜ | 提升数值与解析热循环 |
+| **边界检查消除（BCE）** | `for i in 0..xs.Len()` 等可证明安全循环内消除逐次越界检查 | ⬜ | 提升切片/数组遍历性能 |
+| **逃逸分析（EA）** | 未逃逸局部 `box T` / 短命小对象改栈上分配，减轻 GC 分配压力 | ⬜ | 无需改变语言心智模型 |
+| **死存储/写屏障消除** | 覆盖写 DSE 与新分配未跨 Safepoint 对象的冗余 GC 写屏障消除 | ⬜ | 降低托管写热点开销 |
+| **位运算内联改写** | `core.bits`（`Clz`/`Ctz`/`Popcnt`/`Rotl`）降级为专用 IR 节点 | ⬜ | 配合各后端单指令发射 |
+
+### 3. 后端对齐检查表
+
+| 维度 | 能力 / 优化项 | x86_64 | ARM64 | RV64 OS | WASM32 | Cortex-M | RV32 bare | RV64 bare |
+| --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **编译并行度** | 6-worker 蛇形均衡并行代码生成 + 确定性合并 | ✅ | ✅ | ✅ | ⬜ | — | — | — |
+| **体积裁剪** | 运行时/链接级可达性 DCE（裁剪未用运行时与辅助例程） | ⬜ | ⬜ | ⬜ | ⬜ | ✅ | ✅ | ✅ |
+| **寄存器分配** | 线性扫描 + 被调用者保存寄存器 + 浮点寄存器 | ✅ | ✅ | ✅ | —（栈机） | ✅ | ✅ | ✅ |
+| **指令选择/窥孔** | 比较+分支融合（`Cmp+Br` 窥孔，避免先产 0/1 再测跳） | ✅ | ⬜ | ⬜ | — | ⬜ | ⬜ | ⬜ |
+| **寻址与窥孔** | 变址寻址/乘加融合（`LEA`/`MADD`）与冗余 `mov` 消除 | 部分 | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ |
+| **控制流派发** | 稠密 `Switch` 跳转表（大 `match` 从 $O(N)$ 降为 $O(1)$） | ⬜ | ⬜ | ⬜ | `br_table` ⬜ | ⬜ | ⬜ | ⬜ |
+| **算术与内存** | 非 2 次幂常量除模魔数乘法 + 小定长拷贝/清零展开（≤64B） | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ |
+| **调用优化** | 叶子函数精简序言 / 尾调用优化（TCO） | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ |
+| **分支安全** | 超长条件分支松弛（防短跳位移溢出） | ✅ | ✅ | ✅ | —（结构化） | ✅（`Bcc.W`） | ✅（`JAL`） | ✅（`JAL`） |
+| **硬件指令** | 浮点 `Sqrt` 硬件指令降级 | ✅ | ✅ | ✅ | ✅ | ⬜ | ⬜ | ⬜ |
+| **硬件位运算** | `Clz`/`Ctz`/`Popcnt` 单指令发射 | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ |
+| **底层原语** | 原子操作与内存屏障（`AtomicOp`/`Fence`） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **底层原语** | 内联汇编（`asm {}`） | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ |
+| **浮点回退** | 无 FPU 软浮点切换（`SoftFloat`） | — | — | — | — | ✅ | ✅ | ✅ |
+| **运行时集成** | 并发 GC / 精确栈图 / M:N 调度器 / `@ThreadLocal`（TLS） | ✅ | ✅ | ✅ | shim | — | — | — |
+| **零开销路径** | `@NoGC` 免 GC Safepoint / 精确栈图跳过 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **系统与裸机** | Linux 零 libc 纯 syscall（`--no-libc`） | ✅ | ✅ | ✅ | — | — | — | — |
+| **系统与裸机** | `@Interrupt` 中断向量 / `@PanicHandler` 异常接管 | Panic | Panic | Panic | Panic | ✅ | ✅ | ✅ |
+| **ABI 与产物** | 输出形态 | exe/dll/so/dylib/lib/a | exe/dll/so/dylib/lib/a | elf/so/a | `.wasm` | `.elf`/`.bin`/`.hex` | `.elf`/`.bin`/`.hex` | `.elf`/`.bin`/`.hex`/`.a` |
+| **FFI 与动态链接** | `CFunc` 回调 + 外部动态库导入 / `RPATH` | ✅ | ✅ | ✅ | 宿主导入 | `CFunc` | `CFunc` | `CFunc` |
+| **确定性输出** | 零时间戳/零随机 UUID/有序布局（自举 `stage1 == stage2` 不动点基线） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **调试与回溯** | DWARF 行号表 / Panic 源行栈回溯 | ✅ | ✅ | ✅ | ⬜ | ✅（`.debug_line`） | ✅（`.debug_line`） | ✅（`.debug_line`） |
