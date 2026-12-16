@@ -1988,3 +1988,266 @@ pub fun FormatIRSummary(prog: ^IrProgram) -> String {
 		" defer=" + I64ToString(deferOps) +
 		" recover=" + I64ToString(recoverOps)
 }
+
+/// Reachable symbols computed by whole-program (user + runtime) reachability DCE.
+pub struct IrReachableSet {
+	pub funcs: Set[String]
+	pub globals: Set[String]
+	pub vtables: Set[String]
+}
+
+/// Computes reachable functions, globals, and vtables across `userProg` and optional read-only `rtProg`.
+/// `rtFuncNames` marks runtime-defined functions when `rtProg` was already merged into `userProg`
+/// so runtime `@Export` helpers are only kept when reachable from user roots or `extraRoots`.
+pub fun ComputeIrReachable(userProg: ^IrProgram, rtProg: ?^IrProgram, rtFuncNames: Set[String], extraRoots: List[String]) -> IrReachableSet {
+	let fnByName: Map[String, ^IrFunc] = [:]
+	let fnIsRt: Map[String, Bool] = [:]
+	let vtBySym: Map[String, IrVtable] = [:]
+	let descTraceBySym: Map[String, String] = [:]
+	let reachFuncs: Set[String] = []
+	let reachGlobals: Set[String] = []
+	let reachVtables: Set[String] = []
+	let queue: List[String] = []
+
+	if let .Some(rt) = rtProg {
+		for fn in rt.funcs {
+			if fn.isBodyLowered {
+				fnByName.Set(fn.name, fn)
+				fnIsRt.Set(fn.name, true)
+			}
+		}
+		for vt in rt.vtables {
+			vtBySym.Set(vt.sym, vt)
+		}
+		for g in rt.globals {
+			if g.kind == 5 && g.layoutId >= 0 && g.layoutId < rt.layouts.Len() {
+				let tr = rt.layouts[g.layoutId].traceSym
+				if tr != "" { descTraceBySym.Set(g.sym, tr) }
+			}
+			if g.isExport || g.isExtern || g.isThreadLocal {
+				reachGlobals.Add(g.sym)
+			}
+		}
+	}
+	for fn in userProg.funcs {
+		if fn.isBodyLowered {
+			fnByName.Set(fn.name, fn)
+			fnIsRt.Set(fn.name, false)
+		}
+	}
+	for vt in userProg.vtables {
+		vtBySym.Set(vt.sym, vt)
+	}
+	for g in userProg.globals {
+		if g.kind == 5 && g.layoutId >= 0 && g.layoutId < userProg.layouts.Len() {
+			let tr = userProg.layouts[g.layoutId].traceSym
+			if tr != "" { descTraceBySym.Set(g.sym, tr) }
+		}
+		if g.isExport || g.isExtern || g.isThreadLocal {
+			reachGlobals.Add(g.sym)
+		}
+	}
+
+	// Seed root functions from user program
+	for fn in userProg.funcs {
+		if !fn.isBodyLowered { continue }
+		let isRt = rtFuncNames.Has(fn.name)
+		let isRoot = fn.isEntryMain ||
+			fn.interruptVec != "" ||
+			(fn.isExport && !isRt) ||
+			fn.name == "__lin_user_init_globals" ||
+			fn.name == "__lin_user_tls_init" ||
+			fn.name == "__lin_rt_init_globals" ||
+			(userProg.panicHandlerSym != "" && fn.name == userProg.panicHandlerSym)
+		if isRoot && !reachFuncs.Has(fn.name) {
+			reachFuncs.Add(fn.name)
+			queue.Push(fn.name)
+		}
+	}
+	if fnByName.Has("__lin_rt_init_globals") && !reachFuncs.Has("__lin_rt_init_globals") {
+		reachFuncs.Add("__lin_rt_init_globals")
+		queue.Push("__lin_rt_init_globals")
+	}
+	for r in extraRoots {
+		if r != "" && fnByName.Has(r) && !reachFuncs.Has(r) {
+			reachFuncs.Add(r)
+			queue.Push(r)
+		}
+	}
+
+	// BFS worklist over reachable functions
+	var qi = 0
+	for qi < queue.Len() {
+		let cur = queue[qi]
+		qi += 1
+		if !fnByName.Has(cur) { continue }
+		let fn = fnByName.GetOr(cur, userProg.funcs[0])
+		let ownerLayouts = if fnIsRt.GetOr(cur, false) {
+			match rtProg { .Some(rt) => rt.layouts; .None => userProg.layouts }
+		} else {
+			userProg.layouts
+		}
+		// Reachable functions' stack slots & aggregate vregs may reference GC TypeDesc/trace helpers
+		for sl in fn.slots {
+			if sl.layoutId >= 0 && sl.layoutId < ownerLayouts.Len() {
+				let lay = ownerLayouts[sl.layoutId]
+				if lay.descSym != "" { reachGlobals.Add(lay.descSym) }
+				if lay.traceSym != "" && fnByName.Has(lay.traceSym) && !reachFuncs.Has(lay.traceSym) {
+					reachFuncs.Add(lay.traceSym)
+					queue.Push(lay.traceSym)
+				}
+			}
+		}
+		for vr in fn.vregs {
+			let lid = match vr.kind { .Aggregate(id) => id; _ => -1 }
+			if lid >= 0 && lid < ownerLayouts.Len() {
+				let lay = ownerLayouts[lid]
+				if lay.descSym != "" { reachGlobals.Add(lay.descSym) }
+				if lay.traceSym != "" && fnByName.Has(lay.traceSym) && !reachFuncs.Has(lay.traceSym) {
+					reachFuncs.Add(lay.traceSym)
+					queue.Push(lay.traceSym)
+				}
+			}
+		}
+		for blk in fn.blocks {
+			for inst in blk.insts {
+				let cands: List[String] = []
+				match inst {
+					.CallDirect(_, sym, _, _, _) => {
+						cands.Push(sym)
+						if sym == "lin_map_set" { cands.Push("lin_gc_wb_map") }
+						if sym == "lin_chan_send_res" || sym == "lin_chan_try_send" { cands.Push("lin_gc_wb_chan") }
+						if sym == "lin_plat_write_panic" { cands.Push("lin_nat_dump_backtrace") }
+						if sym == "lin_nat_coro_tramp_addr" { cands.Push("lin_nat_coro_entry") }
+					}
+					.CallExtern(_, sym, _, _, _, _, _, _) => {
+						cands.Push(sym)
+						if sym == "printf" {
+							cands.Push("wasm_print_i64")
+							cands.Push("wasm_print_u64")
+							cands.Push("wasm_print_f64")
+							cands.Push("lin_sys_vprintf")
+						} else if sym == "snprintf" {
+							cands.Push("lin_sys_vsnprintf")
+							cands.Push("wasm_fmt_oob")
+							cands.Push("wasm_fmt_i64")
+							cands.Push("wasm_fmt_u64")
+							cands.Push("wasm_fmt_f64")
+						} else if sym == "lin_map_set" {
+							cands.Push("lin_gc_wb_map")
+						} else if sym == "lin_chan_send_res" || sym == "lin_chan_try_send" {
+							cands.Push("lin_gc_wb_chan")
+						} else if sym == "lin_plat_write_panic" {
+							cands.Push("lin_nat_dump_backtrace")
+						} else if sym == "lin_nat_coro_tramp_addr" {
+							cands.Push("lin_nat_coro_entry")
+						} else if sym == "WaitForSingleObject" || sym == "SleepConditionVariableSRW" || sym == "Sleep" || sym == "recv" || sym == "accept" || sym == "connect" || sym == "pthread_cond_wait" || sym == "nanosleep" || sym == "AcquireSRWLockExclusive" || sym == "pthread_mutex_lock" {
+							cands.Push("lin_nat_gc_enter_blocking")
+							cands.Push("lin_nat_gc_exit_blocking")
+						}
+					}
+					.FuncAddr(_, sym) => { cands.Push(sym) }
+					.MakeClosure(_, fnSym, _) => { cands.Push(fnSym) }
+					.MakeDynBox(_, _, vtSym) => {
+						if !reachVtables.Has(vtSym) {
+							reachVtables.Add(vtSym)
+							if vtBySym.Has(vtSym) {
+								let vt = vtBySym.GetOr(vtSym, IrVtable{ sym: ""; traitName: ""; targetType: ""; typeIdHex: ""; targetDescSym: ""; methodSyms: [] })
+								if vt.targetDescSym != "" {
+									reachGlobals.Add(vt.targetDescSym)
+									if descTraceBySym.Has(vt.targetDescSym) { cands.Push(descTraceBySym.GetOr(vt.targetDescSym, "")) }
+								}
+								for ms in vt.methodSyms {
+									if ms != "" { cands.Push(ms) }
+								}
+							}
+						}
+					}
+					.GlobalAddr(_, sym) => {
+						reachGlobals.Add(sym)
+						if descTraceBySym.Has(sym) { cands.Push(descTraceBySym.GetOr(sym, "")) }
+					}
+					.ConstStr(_, sym, _) => { reachGlobals.Add(sym) }
+					.ConstSliceBytes(_, sym, _) => { reachGlobals.Add(sym) }
+					.GcAlloc(_, _, descSym) => {
+						if descSym != "" {
+							reachGlobals.Add(descSym)
+							if descTraceBySym.Has(descSym) { cands.Push(descTraceBySym.GetOr(descSym, "")) }
+						}
+						cands.Push("lin_gc_alloc")
+						cands.Push("lin_rt_gc_alloc_bytes")
+					}
+					.GcStore(_, _, _, _, _) => {
+						cands.Push("lin_gc_wb")
+						cands.Push("lin_gc_wb_struct")
+						cands.Push("lin_gc_wb_str")
+					}
+					.Safepoint(_) => { cands.Push("lin_nat_safepoint_poll") }
+					.DeferPush(fnSym, _, _) => {
+						cands.Push(fnSym)
+						cands.Push("lin_defer_push")
+					}
+					.DeferMark(_) => { cands.Push("lin_defer_mark") }
+					.DeferRunUntil(_) => { cands.Push("lin_defer_run_until") }
+					.RecoverCall(_, fnSym, _, _, _) => {
+						cands.Push(fnSym)
+						cands.Push("lin_recover_run")
+						cands.Push("lin_nat_recover_tramp")
+						cands.Push("lin_plat_try_recover_unwind")
+						cands.Push("lin_nat_longjmp")
+					}
+					.Panic(_) => {
+						cands.Push("lin_panic")
+						if userProg.panicHandlerSym != "" { cands.Push(userProg.panicHandlerSym) }
+					}
+					.BinOp(_, op, _, _, _) => {
+						if op == "/" || op == "%" { cands.Push("lin_panic") }
+					}
+					_ => {}
+				}
+				for sym in cands {
+					if sym != "" && fnByName.Has(sym) && !reachFuncs.Has(sym) {
+						reachFuncs.Add(sym)
+						queue.Push(sym)
+					}
+				}
+			}
+		}
+	}
+
+	IrReachableSet{
+		funcs: reachFuncs
+		globals: reachGlobals
+		vtables: reachVtables
+	}
+}
+
+/// Prunes unreachable lowered functions, globals, and vtables from a merged `IrProgram` in-place.
+pub fun PruneIrProgramByReachable(prog: ^IrProgram, reach: IrReachableSet) {
+	let keptFuncs: List[^IrFunc] = []
+	let newFuncByName: Map[String, I64] = [:]
+	for fn in prog.funcs {
+		if fn.isBodyLowered && !reach.funcs.Has(fn.name) { continue }
+		newFuncByName.Set(fn.name, keptFuncs.Len())
+		keptFuncs.Push(fn)
+	}
+	prog.funcs = keptFuncs
+	prog.funcByName = newFuncByName
+
+	let keptGlobals: List[IrGlobal] = []
+	let newGlobalBySym: Map[String, I64] = [:]
+	for g in prog.globals {
+		if !g.isExtern && !g.isExport && !g.isThreadLocal && !reach.globals.Has(g.sym) { continue }
+		newGlobalBySym.Set(g.sym, keptGlobals.Len())
+		keptGlobals.Push(g)
+	}
+	prog.globals = keptGlobals
+	prog.globalBySym = newGlobalBySym
+
+	let keptVtables: List[IrVtable] = []
+	for vt in prog.vtables {
+		if !reach.vtables.Has(vt.sym) { continue }
+		keptVtables.Push(vt)
+	}
+	prog.vtables = keptVtables
+}
