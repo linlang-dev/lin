@@ -10,6 +10,7 @@ import manifest
 import sem { BuildTypeEnv; EffectiveBuildMode; SetEffectiveBuildMode }
 import ir { FormatIRSummary; LowerProgramToIR; ValidateIR }
 import backend
+import hot
 import tools
 
 @Test
@@ -5130,5 +5131,157 @@ pub fun GuestSafeDiv(a: I64, b: I64) -> I64 {
 		round += 1
 	}
 	_ = fs.Remove(outDll)
+	_ = fs.Remove(srcPath)
+}
+
+@When(BuildTarget.OS == .Windows && BuildTarget.ARCH == .X86_64)
+@Test
+fun TestWindowsDllHotUpdateHostInterop(t: ^testing.Test) {
+	let tmpDir = ".lin/tmp/dll_hot_interop_test"
+	_ = fs.EnsureDir(tmpDir)
+	let srcPath = tmpDir + "/guest_hot.lin"
+	let outDll = tmpDir + "/guest_hot.dll"
+	let metaPath = tmpDir + "/guest_hot.linmeta"
+
+	let v1Src = """
+import std.hot
+
+@Export("host_calc")
+pub fun HostCalc(x: I64) -> I64 {
+	x * 2
+}
+
+@Export("host_touch_hot")
+pub fun HostTouchHot() -> U64 {
+	hot.ActivePatchId()
+}
+"""
+	t.Assert(fs.WriteText(srcPath, v1Src), "write v1 hot DLL source")
+	let spec = target.HostTargetSpec()
+	let rtFiles = LoadPureRuntimeFiles("")
+	let emptyDeps: Map[String, String] = [:]
+	let filesV1 = LoadAndParseEntryWithStd(srcPath, tmpDir, emptyDeps, false, "")
+	let hotFiles: Set[String] = []
+	hotFiles.Add(srcPath)
+	let errs = backend.CompileNativeHotUpdateForSpec(filesV1, rtFiles, outDll, spec, true, false, false, hotFiles, metaPath)
+	let errSb = StringBuilder.New()
+	for e in errs { errSb.Append(e + "\n") }
+	t.Assert(errs.Len() == 0, errSb.Build())
+
+	// Build v2 .lbc patch against v1 baseline .linmeta
+	let v2Src = """
+import std.hot
+
+@Export("host_calc")
+pub fun HostCalc(x: I64) -> I64 {
+	x * 3 + 5
+}
+
+@Export("host_touch_hot")
+pub fun HostTouchHot() -> U64 {
+	hot.ActivePatchId()
+}
+"""
+	t.Assert(fs.WriteText(srcPath, v2Src), "write v2 hot DLL source")
+	let baseMeta = match hot.DecodeBaselineMetaJson(fs.ReadText(metaPath)) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Assert(false, "DecodeMeta failed: " + e)
+			return
+		}
+	}
+	let filesV2 = LoadAndParseEntryWithStd(srcPath, tmpDir, emptyDeps, false, "")
+	ir.SetHotNoInlineMode(true)
+	let candIr = ir.LowerProgramToIRForTarget(filesV2, false, false, "", false, spec.OsName(), spec.ArchName())
+	ir.SetHotNoInlineMode(false)
+	t.Equal(candIr.errors.Len(), 0)
+	let candHotNames: Set[String] = []
+	for fn in candIr.funcs {
+		if !fn.isBodyLowered || fn.isEntryMain || fn.isNoGC { continue }
+		if fn.name.StartsWith("__lin_") || fn.name.StartsWith("lin_hot_") || fn.name.StartsWith("mod_std_") { continue }
+		if hotFiles.Has(fn.sourceFile) { candHotNames.Add(fn.name) }
+	}
+	let candMeta = hot.BuildBaselineMeta(candIr, spec.ShortName(), candHotNames)
+	t.Equal(hot.CheckPatchAbi(baseMeta, candMeta).Len(), 0)
+	let changed = hot.DiffChangedHotFuncs(baseMeta, candMeta)
+	t.Assert(changed.Len() >= 1, "HostCalc must be detected as changed")
+
+	let hotIds: Map[String, I64] = [:]
+	for bhf in baseMeta.hotFuncs { hotIds.Set(bhf.name, bhf.funcId) }
+	let aotIds: Map[String, I64] = [:]
+	for ba in baseMeta.aotSyms { aotIds.Set(ba.name, ba.aotIdx) }
+	let sigIds: Map[String, I64] = [:]
+	var si = 0
+	for th in baseMeta.thunks { sigIds.Set(th, si); si += 1 }
+	let globIds: Map[String, I64] = [:]
+	for bg in baseMeta.globals { globIds.Set(bg.name, bg.globalIdx) }
+
+	let lbcMod = hot.CompileIrToLbc(candIr, changed, hotIds, aotIds, sigIds, globIds, baseMeta.abiHash, 1 as U64)
+	let lbcBytes = hot.EncodeLbc(lbcMod)
+	t.Assert(lbcBytes.Len() > 0, "encoded .lbc patch must be non-empty")
+
+	// Load DLL, cache function pointers BEFORE hot-update, test concurrent worker + live patch + revert
+	let dllCStr = unsafe ffi.ToCString(outDll)
+	let hMod = unsafe win_test_load_library(dllCStr as *ffi.CChar)
+	unsafe ffi.Free((dllCStr as *ffi.CVoid))
+	t.Assert(hMod != 0, "LoadLibraryA for hot-update DLL must succeed")
+
+	let pCalc = unsafe win_test_get_proc(hMod, ffi.CStr("host_calc"))
+	let pLoadPatch = unsafe win_test_get_proc(hMod, ffi.CStr("lin_hot_load_patch"))
+	let pRevertAll = unsafe win_test_get_proc(hMod, ffi.CStr("lin_hot_revert_all"))
+	let pActiveId = unsafe win_test_get_proc(hMod, ffi.CStr("lin_hot_active_patch_id"))
+	t.Assert(pCalc != 0 && pLoadPatch != 0 && pRevertAll != 0 && pActiveId != 0, "hot-update DLL must export host_calc and lin_hot_* C APIs")
+
+	let fnCalc = pCalc as ffi.CFunc[(I64) -> I64]
+	let fnLoadPatch = pLoadPatch as ffi.CFunc[(?*U8, I64) -> I32]
+	let fnRevertAll = pRevertAll as ffi.CFunc[() -> Unit]
+	let fnActiveId = pActiveId as ffi.CFunc[() -> U64]
+
+	// 1. Baseline v1 via cached function pointer
+	t.Equal(unsafe fnCalc(10), 20)
+	t.Equal(unsafe fnActiveId() as I64, 0)
+
+	// 2. Copy patch bytes to unmanaged buffer & apply while external worker calls pre-cached fnCalc
+	let rawBuf = unsafe ffi.AllocBytes(lbcBytes.Len())
+	unsafe {
+		let bp = rawBuf as *U8
+		var bi = 0
+		for bi < lbcBytes.Len() {
+			*(bp + bi) = lbcBytes[bi]
+			bi += 1
+		}
+	}
+
+	let worker = spawn {
+		var ok = 1
+		var wi = 0
+		for wi < 200 {
+			let r = unsafe fnCalc(10)
+			if r != 20 && r != 35 {
+				ok = 0
+				break
+			}
+			wi += 1
+		}
+		ok
+	}
+
+	let rc = unsafe fnLoadPatch(.Some(rawBuf as *U8), lbcBytes.Len())
+	t.Equal(rc as I64, 0, "lin_hot_load_patch must succeed (rc=0)")
+	t.Equal(worker.Join(), 1, "concurrent worker calls during hot-update must never crash or observe torn values")
+
+	// 3. Exact same pre-cached function pointer now executes v2 logic!
+	t.Equal(unsafe fnCalc(10), 35)
+	t.Equal(unsafe fnActiveId() as I64, 1)
+
+	// 4. RevertAll restores v1 logic through the exact same function pointer!
+	unsafe fnRevertAll()
+	t.Equal(unsafe fnCalc(10), 20)
+	t.Equal(unsafe fnActiveId() as I64, 0)
+
+	unsafe ffi.Free(rawBuf)
+	t.Assert(unsafe win_test_free_library(hMod) != 0, "FreeLibrary for hot-update DLL must succeed")
+	_ = fs.Remove(outDll)
+	_ = fs.Remove(metaPath)
 	_ = fs.Remove(srcPath)
 }

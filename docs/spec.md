@@ -120,8 +120,10 @@
 
 ## 6. 元编程：Source Generator 插件
 
-- 序列化（JSON/TOML/Protobuf）、引擎绑定（如 Godot GDExtension）、ORM、CLI 参数绑定等代码生成需求统一交由 **纯 Lin 编写的独立子进程 Source Generator 插件**（`lin.toml` `[generators]` 注册 + `std.gen` SDK）。
-- 编译器经两阶段确定性管线驱动：Pass 1 输出版本化只读语义快照（含模块、导入、已解析类型、字段、方法、泛型、注解参数与原始源码行列号）至生成器 `stdin`；生成器经 `stdout` 返回生成的 `.gen.lin` 源码（自动缓存并纳入 `build`/`check`/`test`/LSP）及定位到原始源码行的诊断信息，做到零运行时反射开销、零编译器 ABI 耦合且支持跨平台交叉编译。
+- 序列化（JSON/TOML/Protobuf）、引擎绑定（如 Godot GDExtension）、ORM、CLI 参数绑定等代码生成需求统一交由 **纯 Lin 编写的独立子进程 Source Generator 插件**（`lin.toml` `[[generators]]` 注册 + `std.gen` SDK），拒绝任意第三方脚本语言/Shell 任务以保持零外部依赖与确定性构建。
+- 生成器统一分为两个阶段，共用内容哈希增量缓存、失效产物自动清理、防递归触发保护，以及 LSP 仅只读消费已生成产物（绝不在打开未知项目时静默执行生成器）的安全边界：
+  - **`phase = "pre"`（外部输入 → Lin 代码）**：在源码收集前运行，消费声明的外部 `inputs`（如 `extension_api.json` / `.proto`）并输出至独立生成目录（自动加入模块搜索路径）。
+  - **`phase = "sem"`（Lin 注解/语义 → Lin 代码，默认）**：在前端解析与首轮语义分析后运行，接收编译器导出的实验性只读语义快照 JSON（同时提供 `lin inspect --format json` 供调试与外部工具复查，含模块、导入、已解析类型、字段、方法、泛型、注解参数与原始源码行列号），返回生成的 `.gen.lin` 源码（自动纳入 `build`/`check`/`test`/LSP）及定位到原始源码行的诊断信息，做到零运行时反射开销、零编译器 ABI 耦合且支持跨平台交叉编译。
 
 ## 7. 底层逃生舱与 `@NoGC` 边界
 
