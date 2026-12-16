@@ -20,7 +20,7 @@
 目标：完整支持应用级核心类型特性与多文件包组织，并保持声明处单次泛型检查。
 
 - [x] `enum`（ADT）与穷尽 `match` 模式匹配
-- [x] `trait`、`def`、`where` 约束与 `^Trait` 动态分派
+- [x] `trait`、`def`、`where` 约束与 `dyn Trait` 动态分派
 - [x] 声明式 `[T]` 泛型（泛型类型、泛型函数、泛型方法；声明处单次检查）
 - [x] 闭包自动捕获与 trailing lambda
 - [x] 多文件包、`import`、`package` 可见性与模块成员
@@ -71,7 +71,7 @@
 - [x] Go 式非分代并发三色 GC（精确 RBP Stack Map + Safepoint、Size-Class Span / 3 级 `PageMap`、混合写屏障）与基于 `Coro/Worker/RunQ` 的基础 M:N 协程调度器（Windows x86_64 / Linux x86_64，含按需扩栈与每协程状态隔离）
 - [x] Linux x86_64 Native ELF64 后端与跨平台交叉编译（`--target windows-x64|linux-x64`、System V AMD64 ABI、零 gcc/ld 内存直出动态 ELF64、`mmap`/`pthread` 并发 GC 与 M:N 调度适配、Linux 默认 `--native` 切换与自举不动点）
 - [x] 调度器进阶：Timer 最小堆（`std.time.SleepMillis`/`SleepNanos`）、零 `sysmon` 异步 Netpoller（Windows `IOCP` + Linux `epoll` 接入 `std.net` 与读写超时）、阻塞调用 `RunQ` 移交与空闲 `Worker` 池，以及 `std.runtime`（`Yield`、`WaitSlot`、`Blocking`）
-- [x] Native WASM32 后端（`--target wasm32-wasi` 与 `--target wasm32-none`，零外部工具链直出 `.wasm`、纯 Lin 运行时接入、`^Trait`、`defer`、`call_indirect` 与 `lin test --target wasm32-wasi`）及无服务器浏览器 Playground（自举编译器直出 `site/lin-compiler.wasm` 与在线 `Run` 执行）
+- [x] Native WASM32 后端（`--target wasm32-wasi` 与 `--target wasm32-none`，零外部工具链直出 `.wasm`、纯 Lin 运行时接入、`dyn Trait`、`defer`、`call_indirect` 与 `lin test --target wasm32-wasi`）及无服务器浏览器 Playground（自举编译器直出 `site/lin-compiler.wasm` 与在线 `Run` 执行）
 - [x] Native ARM64 全平台满血运行时与自举（`--target aarch64-linux` ELF64、`--target aarch64-macos` 16KB 页对齐 Mach-O 64 + `LC_DYLD_INFO_ONLY` + Ad-hoc SHA-256 签名、`--target aarch64-windows` PE64；完整接入并发三色 GC 栈图、ARM64 `ctx_switch`/原子操作/TLS、vreg 栈槽复用、macOS `kqueue` 异步 Netpoller，以及 ARM64 自举不动点）
 - [x] LSP 增强（跨文件跳转/引用/重命名/补全、`@When` 灰显）与包管理远端 Git 依赖及 `lin.lock` 锁定
 - [x] 各平台 Native 性能优化（IR 常量折叠/代数化简/强度削减/叶子函数内联/不可达块裁剪，x86_64 与 ARM64 线性扫描寄存器分配）
@@ -103,4 +103,4 @@
 - [x] 移动端、FreeBSD、RV64、LoongArch64、静态库与 Linux 默认零 libc 静态模式（`aarch64-android`/`x86_64-android`、`aarch64-ohos`/`riscv64-ohos`/`loongarch64-ohos`、`aarch64-ios`/`aarch64-iossim`、`x86_64-freebsd`/`aarch64-freebsd`、`riscv64-linux`/`loongarch64-linux` 完整用户态与动态/静态库、全平台 `--static`/`static = true` `.a`/`.lib` 静态库直出，`x86_64-linux` / `aarch64-linux` / `riscv64-linux` / `loongarch64-linux` 默认零 libc 纯 syscall 静态 ELF64 与 `no_libc = true` / `--no-libc` 门禁）
 - [x] 极简静态包索引与工程模板（`owner/name` 命名空间纯静态 HTTP/本地包索引协议 + JSONL、`lin.toml` 短版本与包级别名声明及 `lin init --bin|--lib|--bare|--shared|--static` 模板）
 - [x] 可选 `--hot-update` 混合热更新模式（包级 `lin.toml` `hot_update = true` 开关、默认构建零开销；`lin build --hot-update --emit-meta` 基线快照与 x64/ARM64 序言桩、无 JIT `.lbc` 字节码解释器与 `lin patch` 差量补丁/ABI 静态校验、`std.hot` / C FFI 宿主入口、`OnReload` UI 刷新钩子与 `lin run --hot-update --watch`）
-- [x] JavaScript（ES Module `.mjs`）后端（`--target js` / `js-web` / `js-none`，零外部工具链直出独立 ES Module，支持 `ArrayBuffer`/`DataView` 线性内存、`Number`（`Bool`/`I8..I32`/`U8..U32`/`F32`/`F64`）+ `BigInt`（`I64`/`U64`/指针）与 WASM32 同构 ABI、纯 Lin 运行时接入、`^Trait`、`defer`、闭包、`@Export` 命名导出、`@Extern` `globalThis` 宿主互操作及 `lin test --target js` 全量便携套件验证）
+- [x] JavaScript（ES Module `.mjs`）后端（`--target js` / `js-web` / `js-none`，零外部工具链直出独立 ES Module，支持 `ArrayBuffer`/`DataView` 线性内存、`Number`（`Bool`/`I8..I32`/`U8..U32`/`F32`/`F64`）+ `BigInt`（`I64`/`U64`/指针）与 WASM32 同构 ABI、纯 Lin 运行时接入、`dyn Trait`、`defer`、闭包、`@Export` 命名导出、`@Extern` `globalThis` 宿主互操作及 `lin test --target js` 全量便携套件验证）

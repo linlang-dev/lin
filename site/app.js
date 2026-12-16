@@ -360,7 +360,7 @@ fun Log[T: Show](item: T) {
 }
 
 // Dynamic dispatch & safe downcast
-let d: ^Show = item as ^Show
+let d: dyn Show = item as dyn Show
 if let u = d.Downcast[User]() { Println(u.name) }`,
   bento2: `@Serialize
 struct Config {
