@@ -1,0 +1,307 @@
+import std.fs
+import std.os
+import std.hash
+import std.strings
+import manifest
+import syntax
+import sem
+import target
+import backend
+import tools
+
+pub struct GeneratorRunResult {
+	pub ok: Bool
+	pub generatedLinFiles: List[String]
+	pub ranCount: I64
+	pub cachedCount: I64
+}
+
+fun GenHashFileList(paths: List[String], sb: StringBuilder) {
+	for p in paths {
+		sb.Append("|F:" + p + ":")
+		sb.Append(hash.Sha256Hex(fs.ReadText(p)))
+	}
+}
+
+fun GenCollectExistingOutputs(outDir: String, outFiles: List[String]) -> Bool {
+	let manifestPath = outDir + "/.lin_gen_manifest"
+	let raw = fs.ReadText(manifestPath)
+	if raw.Len() == 0 {
+		return false
+	}
+	var count = 0
+	for ln in raw.Split("\n") {
+		let rel = ln.Trim()
+		if rel.Len() == 0 { continue }
+		let full = outDir + "/" + rel
+		if !fs.Exists(full) { return false }
+		if rel.EndsWith(".lin") {
+			outFiles.Push(full)
+		}
+		count += 1
+	}
+	count > 0
+}
+
+fun GenBuildAndCacheBinary(projectDir: String, g: manifest.GeneratorSpec, stdDirArg: String, rtDirArg: String) -> String {
+	let hostSpec = target.HostTargetSpec()
+	let entryPath = manifest.JoinRel(projectDir, g.entry)
+	let genSrcFiles = manifest.ResolveInputFiles(entryPath, false)
+	if genSrcFiles.Len() == 0 {
+		Println("error[GEN001]: generator \"" + g.name + "\" entry not found or has no .lin files: " + entryPath)
+		return ""
+	}
+	let hsb = StringBuilder.New()
+	hsb.Append(manifest.LIN_VERSION + "|" + hostSpec.ShortName() + "|" + entryPath)
+	GenHashFileList(genSrcFiles, hsb)
+	let binKey = hash.Sha256Hex(hsb.Build()).Slice(0, 16)
+	let cacheDir = manifest.JoinRel(projectDir, ".lin/cache/gen_bin")
+	_ = fs.EnsureDir(cacheDir)
+	let binPath = cacheDir + "/" + g.name + "_" + binKey + hostSpec.ExeSuffix()
+	if fs.Exists(binPath) {
+		return binPath
+	}
+
+	let genPkgDir = if fs.IsDirectory(entryPath) { entryPath } else { manifest.DirOfPath(entryPath) }
+	let genManifest = manifest.LoadManifest(genPkgDir)
+	let genDeps = if genManifest.found {
+		manifest.ResolveManifestDeps(genPkgDir, genManifest, hostSpec)
+	} else {
+		let empty: Map[String, String] = [:]
+		empty
+	}
+	let files = LoadAndParseEntryWithStd(entryPath, genPkgDir, genDeps, false, stdDirArg)
+	let rtFiles = LoadPureRuntimeFiles(rtDirArg)
+	let errs = match hostSpec.arch {
+		.AArch64 => backend.CompileNativeArm64Full(files, rtFiles, binPath, false, false, "", hostSpec)
+		.RiscV64 => backend.CompileNativeRiscV64Full(files, rtFiles, binPath, false, false, "", hostSpec)
+		.LoongArch64 => backend.CompileNativeLoongArch64Full(files, rtFiles, binPath, false, false, "", hostSpec)
+		_ => backend.CompileNativeForSpec(files, rtFiles, binPath, false, false, "", hostSpec)
+	}
+	if errs.Len() > 0 {
+		Println("error[GEN001]: failed to compile generator \"" + g.name + "\":")
+		for e in errs { PrintRichDiag(e, files) }
+		return ""
+	}
+	if os.HostOS() != "windows" {
+		_ = os.RunCmd("chmod +x '" + binPath + "'")
+	}
+	binPath
+}
+
+fun GenShellEscapeSingle(s: String) -> String {
+	s.Replace("'", "'\\''")
+}
+
+fun GenWinNormalizePath(p: String) -> String {
+	p.Replace("/", "\\")
+}
+
+fun GenInvokeBinary(binPath: String, phase: String, projectDir: String, outDir: String, inputsStr: String, snapPath: String, diagOut: String) -> I64 {
+	if os.HostOS() == "windows" {
+		let sb = StringBuilder.New()
+		sb.Append("cmd /c \"set \"LIN_IN_GENERATOR=1\"&& ")
+		sb.Append("set \"LIN_GEN_PHASE=" + phase + "\"&& ")
+		sb.Append("set \"LIN_GEN_PROJECT_DIR=" + projectDir + "\"&& ")
+		sb.Append("set \"LIN_GEN_OUTPUT_DIR=" + outDir + "\"&& ")
+		sb.Append("set \"LIN_GEN_INPUTS=" + inputsStr + "\"&& ")
+		sb.Append("set \"LIN_GEN_SNAPSHOT=" + snapPath + "\"&& ")
+		sb.Append("set \"LIN_GEN_DIAG_OUT=" + diagOut + "\"&& ")
+		sb.Append("\"" + GenWinNormalizePath(binPath) + "\"\"")
+		return os.RunCmd(sb.Build())
+	}
+	let sb = StringBuilder.New()
+	sb.Append("LIN_IN_GENERATOR='1' ")
+	sb.Append("LIN_GEN_PHASE='" + GenShellEscapeSingle(phase) + "' ")
+	sb.Append("LIN_GEN_PROJECT_DIR='" + GenShellEscapeSingle(projectDir) + "' ")
+	sb.Append("LIN_GEN_OUTPUT_DIR='" + GenShellEscapeSingle(outDir) + "' ")
+	sb.Append("LIN_GEN_INPUTS='" + GenShellEscapeSingle(inputsStr) + "' ")
+	sb.Append("LIN_GEN_SNAPSHOT='" + GenShellEscapeSingle(snapPath) + "' ")
+	sb.Append("LIN_GEN_DIAG_OUT='" + GenShellEscapeSingle(diagOut) + "' ")
+	sb.Append("'" + GenShellEscapeSingle(binPath) + "'")
+	os.RunCmd(sb.Build())
+}
+
+fun GenReportDiagnostics(genName: String, diagOut: String) -> Bool {
+	if !fs.Exists(diagOut) { return false }
+	let raw = fs.ReadText(diagOut)
+	var hasError = false
+	for ln in raw.Split("\n") {
+		let t = ln.Trim()
+		if t.Len() == 0 { continue }
+		let parts = t.Split("|")
+		if parts.Len() >= 4 {
+			let sev = parts[0]
+			let file = parts[1]
+			let lineStr = parts[2]
+			let msgSb = StringBuilder.New()
+			var pi = 3
+			for pi < parts.Len() {
+				if pi > 3 { msgSb.Append("|") }
+				msgSb.Append(parts[pi])
+				pi += 1
+			}
+			let msg = msgSb.Build()
+			if sev == "error" { hasError = true }
+			let prefix = if file != "" { file + ": line " + lineStr + ": " } else { "" }
+			Println(prefix + sev + "[GEN001] (" + genName + "): " + msg)
+		} else {
+			Println("error[GEN001] (" + genName + "): " + t)
+			hasError = true
+		}
+	}
+	hasError
+}
+
+/// Runs all `[[generators]]` registered in `ctx.manifest` matching `phase` (`"pre"` or `"sem"`).
+/// Enforces anti-recursion (`LIN_IN_GENERATOR=1` / `noGenerate`), content-addressed incremental cache,
+/// stale output cleanup, and source-span diagnostic reporting.
+pub fun RunProjectGenerators(ctx: manifest.TargetContext, phase: String, stdDirArg: String, rtDirArg: String, snapshotJson: String, noGenerate: Bool) -> GeneratorRunResult {
+	let outFiles: List[String] = []
+	if !ctx.manifest.found || ctx.manifest.generators.Len() == 0 {
+		return GeneratorRunResult{ ok: true; generatedLinFiles: outFiles; ranCount: 0; cachedCount: 0 }
+	}
+	let skipExec = noGenerate || os.Env("LIN_IN_GENERATOR") == "1"
+	var ranCount = 0
+	var cachedCount = 0
+
+	for g in ctx.manifest.generators {
+		let gPhase = if g.phase != "" { g.phase } else { "sem" }
+		if gPhase != phase { continue }
+		if g.name == "" || g.entry == "" {
+			Println("error[GEN001]: [[generators]] entry requires both `name` and `entry`")
+			return GeneratorRunResult{ ok: false; generatedLinFiles: outFiles; ranCount: ranCount; cachedCount: cachedCount }
+		}
+		let outDir = manifest.JoinRel(ctx.projectDir, g.EffectiveOutput())
+		if skipExec {
+			_ = GenCollectExistingOutputs(outDir, outFiles)
+			cachedCount += 1
+			continue
+		}
+
+		// Compute content-addressed stamp over generator sources + declared inputs / semantic snapshot
+		let entryPath = manifest.JoinRel(ctx.projectDir, g.entry)
+		let genSrcFiles = manifest.ResolveInputFiles(entryPath, false)
+		let stampSb = StringBuilder.New()
+		stampSb.Append(manifest.LIN_VERSION + "|" + g.name + "|" + gPhase + "|" + g.entry + "|" + outDir)
+		GenHashFileList(genSrcFiles, stampSb)
+
+		let inputListSb = StringBuilder.New()
+		var ii = 0
+		for inp in g.inputs {
+			let resolvedInp = manifest.JoinRel(ctx.projectDir, inp)
+			if ii > 0 { inputListSb.Append(";") }
+			inputListSb.Append(resolvedInp)
+			stampSb.Append("|I:" + resolvedInp + ":")
+			stampSb.Append(hash.Sha256Hex(fs.ReadText(resolvedInp)))
+			ii += 1
+		}
+		if gPhase == "sem" {
+			stampSb.Append("|SNAP:")
+			stampSb.Append(hash.Sha256Hex(snapshotJson))
+		}
+		let curStamp = hash.Sha256Hex(stampSb.Build())
+		let stampPath = outDir + "/.lin_gen_stamp"
+
+		let cachedFiles: List[String] = []
+		if fs.ReadText(stampPath).Trim() == curStamp && GenCollectExistingOutputs(outDir, cachedFiles) {
+			for cf in cachedFiles { outFiles.Push(cf) }
+			cachedCount += 1
+			continue
+		}
+
+		let binPath = GenBuildAndCacheBinary(ctx.projectDir, g, stdDirArg, rtDirArg)
+		if binPath == "" {
+			return GeneratorRunResult{ ok: false; generatedLinFiles: outFiles; ranCount: ranCount; cachedCount: cachedCount }
+		}
+
+		let tmpDir = manifest.JoinRel(ctx.projectDir, ".lin/tmp")
+		_ = fs.EnsureDir(tmpDir)
+		_ = fs.EnsureDir(outDir)
+		let snapPath = if gPhase == "sem" {
+			let sp = tmpDir + "/gen_snap_" + g.name + ".json"
+			_ = fs.WriteText(sp, snapshotJson)
+			sp
+		} else {
+			""
+		}
+		let diagOut = tmpDir + "/gen_diag_" + g.name + ".txt"
+		if fs.Exists(diagOut) { _ = fs.Remove(diagOut) }
+
+		let rc = GenInvokeBinary(binPath, gPhase, ctx.projectDir, outDir, inputListSb.Build(), snapPath, diagOut)
+		let hadErrDiag = GenReportDiagnostics(g.name, diagOut)
+		if hadErrDiag || rc != 0 {
+			if !hadErrDiag {
+				Println("error[GEN001]: generator \"" + g.name + "\" exited with code " + I64ToString(rc))
+			}
+			return GeneratorRunResult{ ok: false; generatedLinFiles: outFiles; ranCount: ranCount; cachedCount: cachedCount }
+		}
+
+		_ = fs.WriteText(stampPath, curStamp + "\n")
+		let freshFiles: List[String] = []
+		if GenCollectExistingOutputs(outDir, freshFiles) {
+			for ff in freshFiles { outFiles.Push(ff) }
+		} else {
+			for rf in manifest.ResolveInputFiles(outDir, false) {
+				outFiles.Push(rf)
+			}
+		}
+		ranCount += 1
+	}
+
+	GeneratorRunResult{ ok: true; generatedLinFiles: outFiles; ranCount: ranCount; cachedCount: cachedCount }
+}
+
+/// Registers `phase = "pre"` generator output directories as importable modules (keyed by output basename, e.g. `.lin/gen/godot` -> `import godot`).
+pub fun MergePreGenDeps(ctx: manifest.TargetContext, baseDeps: Map[String, String]) -> Map[String, String] {
+	let merged: Map[String, String] = [:]
+	for k, v in baseDeps {
+		merged.Set(k, v)
+	}
+	if !ctx.manifest.found { return merged }
+	for g in ctx.manifest.generators {
+		if g.phase == "pre" {
+			let outRel = g.EffectiveOutput()
+			let modName = manifest.BaseNameOf(outRel)
+			if modName != "" && !merged.Has(modName) {
+				merged.Set(modName, outRel)
+			}
+		}
+	}
+	merged
+}
+
+/// Parses `.lin` files generated by `phase = "sem"` generators and appends them to the root package `files`.
+pub fun AppendSemGenFiles(files: List[syntax.FileNode], genLinFiles: List[String]) -> Bool {
+	for path in genLinFiles {
+		let src = fs.ReadText(path)
+		if src.Len() == 0 { continue }
+		let pr = syntax.ParseSource(src)
+		if pr.errors.Len() > 0 {
+			for e in pr.errors {
+				Println(path + ": " + e)
+			}
+			return false
+		}
+		var fn = pr.file
+		fn.modAlias = ""
+		fn.sourcePath = path
+		files.Push(fn)
+	}
+	true
+}
+
+/// Runs `phase = "sem"` generators for `ctx` against already-parsed `files`, appending generated `.lin` files in-place.
+pub fun ApplySemGenerators(ctx: manifest.TargetContext, files: List[syntax.FileNode], stdDirArg: String, rtDirArg: String, noGenerate: Bool) -> Bool {
+	if !ctx.manifest.found || ctx.manifest.generators.Len() == 0 { return true }
+	var hasSem = false
+	for g in ctx.manifest.generators {
+		if g.phase == "" || g.phase == "sem" { hasSem = true; break }
+	}
+	if !hasSem { return true }
+	let env = sem.BuildTypeEnv(files)
+	let snapJson = tools.BuildSemanticSnapshotJson(files, env, ctx.projectDir)
+	let res = RunProjectGenerators(ctx, "sem", stdDirArg, rtDirArg, snapJson, noGenerate)
+	if !res.ok { return false }
+	AppendSemGenFiles(files, res.generatedLinFiles)
+}

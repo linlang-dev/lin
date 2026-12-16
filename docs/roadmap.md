@@ -111,4 +111,4 @@
 
 - [x] 外部宿主运行时与 FFI 基础设施（DLL `DLL_PROCESS_DETACH` 卸载清理与线程安全、`std.ffi.GcHandle` 可释放 GC Root 句柄表、`OffsetOf[T]("field")` 编译期字段偏移原语，以及 C 宿主多线程/GC/`recover`/可空嵌套回调实测）
 - [x] 动态库 `--hot-update` 宿主互操作验证（外部宿主加载 DLL、函数指针回调热更与并发切换安全回归）与 `@Serialize` 补全（`F32`/`F64`、JSON 字符串转义与 `FromJson`）
-- [ ] 第三方 Source Generator 插件体系（`lin.toml` `[generators]` 注册、只读语义快照协议、`std.gen` SDK、内容寻址缓存、`build`/`check`/`test`/LSP 自动集成与源码行诊断回传）
+- [x] 第三方 Source Generator 插件体系（`lin.toml` `[[generators]]` `phase = "pre"` / `"sem"` 注册、`lin inspect --format json` 只读语义快照协议、`std.gen` SDK、内容寻址增量缓存、防递归保护、`build`/`check`/`test`/LSP 只读集成与源码行诊断回传）
