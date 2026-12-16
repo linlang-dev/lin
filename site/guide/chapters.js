@@ -502,7 +502,7 @@ window.LIN_GUIDE_CHAPTERS = [
     num: "06",
     en: {
       title: "Unsafe, C FFI & Bare-Metal Core",
-      lead: "Drop down to raw pointers, interoperate with C libraries (shared or static), target 17 platforms with @When, and write allocation-free @NoGC or bare-metal code.",
+      lead: "Drop down to raw pointers, interoperate with C libraries (shared or static), target 22 platforms with @When, and write allocation-free @NoGC or bare-metal code.",
       sections: [
         {
           id: "unsafe-pointers",
@@ -613,14 +613,17 @@ window.LIN_GUIDE_CHAPTERS = [
               ["<code>lin fetch [dir]</code>", "Clone/update Git dependencies and write <code>lin.lock</code>", "<code>lin fetch</code>"],
               ["<code>lin check [target]</code>", "Fast type-check without generating binaries", "<code>lin check --deny-warnings</code>"],
               ["<code>lin build [target]</code>", "Compile native executable, <code>--shared</code>, or <code>--static</code> library", "<code>lin build . -o app</code>"],
-              ["<code>lin run [target]</code>", "Compile and execute immediately", "<code>lin run main.lin</code>"],
-              ["<code>lin test [target]</code>", "Run <code>@Test</code> unit tests in parallel with caching", "<code>lin test -v</code>"],
+              ["<code>lin run [target] [-- args...]</code>", "Compile and execute immediately (host, <code>--target js</code>, or <code>wasm32-wasi</code>)", "<code>lin run main.lin -- --port 8080</code>"],
+              ["<code>lin patch --baseline &lt;meta&gt;</code>", "Generate zero-JIT <code>.lbc</code> hot-update delta patch", "<code>lin patch --baseline base.linmeta</code>"],
+              ["<code>lin test [target]</code>", "Run <code>@Test</code> unit tests in parallel with caching (supports <code>wasm32-wasi</code> &amp; <code>js</code>)", "<code>lin test -v</code>"],
               ["<code>lin bench [target]</code>", "Run <code>@Bench</code> microbenchmarks", "<code>lin bench --save base</code>"],
-              ["<code>lin fmt [-w] &lt;file&gt;</code>", "Format Lin source code", "<code>lin fmt -w main.lin</code>"],
+              ["<code>lin fmt [--check] [-w] &lt;path&gt;</code>", "Format Lin source files/directories or check in CI", "<code>lin fmt --check .</code>"],
               ["<code>lin doc [target]</code>", "Generate offline HTML or Markdown API docs", "<code>lin doc std -o docs</code>"],
               ["<code>lin gen &lt;target&gt;</code>", "Run source generators (e.g. <code>@Serialize</code>)", "<code>lin gen src -o gen.lin</code>"],
+              ["<code>lin targets [--json]</code>", "List all 22 built-in targets, formats &amp; capability bits", "<code>lin targets</code>"],
+              ["<code>lin clean [--all]</code>", "Clean build/test cache (<code>.lin/cache</code>, <code>.lin/tmp</code>, <code>.lin/doc</code>)", "<code>lin clean</code>"],
               ["<code>lin lsp</code>", "Start stdio JSON-RPC Language Server (used by VS Code)", "<code>lin lsp</code>"],
-              ["<code>lin version</code>", "Print compiler version", "<code>lin version</code>"]
+              ["<code>lin version</code>", "Print compiler version and host target", "<code>lin version</code>"]
             ]}
           ]
         },
@@ -637,19 +640,19 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "cross-compile",
           h: "Cross-Compilation & Multi-Target Builds",
           blocks: [
-            { p: "Because Lin emits PE64, ELF64, Mach-O 64, WASM32, and bare-metal ELF32/<code>.bin</code> directly with its own built-in linker (including <code>.a</code>/<code>.lib</code> archivers and Apple Ad-hoc signing), you can cross-compile from <em>any</em> host OS to <em>any</em> of 17 supported targets with zero external SDKs:" },
+            { p: "Because Lin emits PE64, ELF64, Mach-O 64, WASM32, ES Module JS, and bare-metal ELF32/<code>.bin</code> directly with its own built-in linker (including <code>.a</code>/<code>.lib</code> archivers and Apple Ad-hoc signing), you can cross-compile from <em>any</em> host OS to <em>any</em> of 22 supported targets with zero external SDKs (run <code>lin targets</code> to inspect):" },
             { table: [
               ["Target String", "Output Format", "Platform &amp; Notes"],
               ["<code>x86_64-windows</code> / <code>aarch64-windows</code>", "PE64 (<code>.exe</code> / <code>.dll</code> / <code>.lib</code>)", "Windows x86_64 &amp; ARM64 (COFF static libs)"],
-              ["<code>x86_64-linux</code>", "Static ELF64 / <code>.so</code> / <code>.a</code>", "Default zero-libc pure-syscall static binary (runs on Alpine &amp; scratch)"],
-              ["<code>aarch64-linux</code> / <code>riscv64-linux</code>", "ELF64 / <code>.so</code> / <code>.a</code>", "Linux ARM64 &amp; RISC-V 64 (RV64IM)"],
+              ["<code>x86_64-linux</code> / <code>aarch64-linux</code> / <code>riscv64-linux</code> / <code>loongarch64-linux</code>", "Static ELF64 / <code>.so</code> / <code>.a</code>", "Default zero-libc pure-syscall static binaries (runs on Alpine &amp; scratch)"],
               ["<code>x86_64-freebsd</code> / <code>aarch64-freebsd</code>", "ELF64 (FreeBSD ABI) / <code>.so</code> / <code>.a</code>", "FreeBSD x86_64 &amp; ARM64"],
               ["<code>aarch64-macos</code>", "Mach-O 64 / <code>.dylib</code> / <code>.a</code>", "Apple Silicon macOS (16KB page layout + Ad-hoc SHA-256 signing)"],
               ["<code>aarch64-android</code> / <code>x86_64-android</code>", "ELF64 <code>.so</code> / <code>.a</code>", "Android 16KB-aligned Bionic libraries (zero NDK)"],
-              ["<code>aarch64-ohos</code>", "ELF64 <code>.so</code> / <code>.a</code>", "OpenHarmony ARM64 musl libraries"],
+              ["<code>aarch64-ohos</code> / <code>riscv64-ohos</code> / <code>loongarch64-ohos</code>", "ELF64 <code>.so</code> / <code>.a</code>", "OpenHarmony ARM64, RISC-V 64 &amp; LoongArch64 musl libraries"],
               ["<code>aarch64-ios</code> / <code>aarch64-iossim</code>", "Mach-O 64 <code>.dylib</code> / <code>.a</code>", "iOS &amp; iOS Simulator (<code>@rpath</code> + <code>__.SYMDEF</code>, zero Xcode)"],
-              ["<code>wasm32-wasi</code> / <code>wasm32-none</code>", "WebAssembly (<code>.wasm</code>)", "WASI Preview1 &amp; bare-mode browser modules"],
-              ["<code>riscv32-none</code> / <code>thumbv7em-none</code>", "ELF32 (<code>.elf</code>) / raw <code>.bin</code>", "Bare-metal RISC-V 32 (RV32IM) &amp; ARM Cortex-M (Thumb-2) MCUs"]
+              ["<code>wasm32-wasi</code> / <code>wasm32-none</code>", "WebAssembly (<code>.wasm</code>)", "WASI Preview1 &amp; bare-mode browser modules (whole-program DCE)"],
+              ["<code>js</code> / <code>js-web</code> / <code>js-none</code>", "ES Module (<code>.mjs</code>)", "Standalone JS module with WASM32-isomorphic ABI (Node.js &amp; browsers)"],
+              ["<code>riscv32-none</code> / <code>riscv64-none</code> / <code>thumbv7em-none</code>", "ELF32/64 (<code>.elf</code>) / <code>.bin</code> / <code>.hex</code> / <code>.uf2</code>", "Bare-metal RISC-V 32/64 &amp; ARM Cortex-M MCUs"]
             ]},
             { code: "bash", title: "Cross-compiling desktop, mobile, web & MCU targets", src: "# Default zero-libc static Linux executable from Windows or macOS:\nlin build . --target x86_64-linux\n\n# Mobile native libraries with zero NDK / Xcode:\nlin build mylib --target aarch64-android --shared\nlin build mylib --target aarch64-ios --static\n\n# Bare-metal MCU firmware:\nlin build fw --target thumbv7em-none --bare\n\n# Build multiple targets in one command (comma-separated):\nlin build . --target x86_64-windows,x86_64-linux,aarch64-macos" },
             { callout: "tip", html: "<strong>Zero-libc hard gate:</strong> Full-runtime <code>x86_64-linux</code> binaries already emit zero-libc static ELF64 by default (falling back to dynamic <code>libc.so.6</code> only if you declare third-party C <code>@Extern</code> symbols). Add <code>no_libc = true</code> in <code>lin.toml</code> or pass <code>--no-libc</code> to make any accidental C <code>@Extern</code> dependency a compile error." },
@@ -688,7 +691,7 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "fmt-doc-gen",
           h: "Formatter (fmt), Docs (doc) & Codegen (gen)",
           blocks: [
-            { code: "bash", title: "Formatting, documentation, and source generation", src: "# Format a file in place (-w writes back; omit -w to preview on stdout)\nlin fmt -w src/main.lin\n\n# Generate a searchable 3-column HTML API doc site from /// doc comments\nlin doc src -o docs_out\n# Or Markdown API docs:\nlin doc src --format md -o docs_md\n\n# Preview or emit generated code for @Serialize structs\nlin gen src -o src/generated.gen.lin" }
+            { code: "bash", title: "Formatting, documentation, and source generation", src: "# Format files or entire directories in place, or verify in CI with --check\nlin fmt -w src\nlin fmt --check .\n\n# Inspect all 22 targets & capabilities, or clean build/test cache\nlin targets\nlin clean\n\n# Generate a searchable 3-column HTML API doc site from /// doc comments\nlin doc src -o docs_out\n# Or Markdown API docs:\nlin doc src --format md -o docs_md\n\n# Preview or emit generated code for @Serialize structs\nlin gen src -o src/generated.gen.lin" }
           ]
         }
       ]
@@ -708,14 +711,17 @@ window.LIN_GUIDE_CHAPTERS = [
               ["<code>lin fetch [目录]</code>", "拉取/更新 Git 依赖并生成 <code>lin.lock</code>", "<code>lin fetch</code>"],
               ["<code>lin check [目标]</code>", "快速类型检查，不生成二进制", "<code>lin check --deny-warnings</code>"],
               ["<code>lin build [目标]</code>", "编译为原生可执行文件、<code>--shared</code> 动态库或 <code>--static</code> 静态库", "<code>lin build . -o app</code>"],
-              ["<code>lin run [目标]</code>", "编译并立即运行", "<code>lin run main.lin</code>"],
-              ["<code>lin test [目标]</code>", "并行运行 <code>@Test</code> 单元测试（带缓存）", "<code>lin test -v</code>"],
+              ["<code>lin run [目标] [-- 参数...]</code>", "编译并立即运行（支持宿主、<code>--target js</code> 与 <code>wasm32-wasi</code>）", "<code>lin run main.lin -- --port 8080</code>"],
+              ["<code>lin patch --baseline &lt;meta&gt;</code>", "生成零 JIT <code>.lbc</code> 热更新差量字节码补丁", "<code>lin patch --baseline base.linmeta</code>"],
+              ["<code>lin test [目标]</code>", "并行运行 <code>@Test</code> 单元测试（带缓存，支持 <code>wasm32-wasi</code> 与 <code>js</code>）", "<code>lin test -v</code>"],
               ["<code>lin bench [目标]</code>", "运行 <code>@Bench</code> 性能基准测试", "<code>lin bench --save base</code>"],
-              ["<code>lin fmt [-w] &lt;文件&gt;</code>", "格式化 Lin 源码", "<code>lin fmt -w main.lin</code>"],
+              ["<code>lin fmt [--check] [-w] &lt;路径&gt;</code>", "格式化文件/目录或执行 CI 格式校验", "<code>lin fmt --check .</code>"],
               ["<code>lin doc [目标]</code>", "生成离线 HTML 或 Markdown API 文档", "<code>lin doc std -o docs</code>"],
               ["<code>lin gen &lt;目标&gt;</code>", "运行源码生成器（如 <code>@Serialize</code>）", "<code>lin gen src -o gen.lin</code>"],
+              ["<code>lin targets [--json]</code>", "列出全部 22 个内置编译目标、格式与能力位", "<code>lin targets</code>"],
+              ["<code>lin clean [--all]</code>", "清理构建与测试缓存（<code>.lin/cache</code>、<code>.lin/tmp</code>、<code>.lin/doc</code>）", "<code>lin clean</code>"],
               ["<code>lin lsp</code>", "启动 stdio JSON-RPC 语言服务（供 VS Code 调用）", "<code>lin lsp</code>"],
-              ["<code>lin version</code>", "查看当前编译器版本", "<code>lin version</code>"]
+              ["<code>lin version</code>", "查看当前编译器版本与宿主目标", "<code>lin version</code>"]
             ]}
           ]
         },
@@ -732,19 +738,19 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "cross-compile",
           h: "零外部工具链交叉编译与多目标构建",
           blocks: [
-            { p: "因为 Lin 内置了 PE64、ELF64、Mach-O 64、WASM32 与裸机 ELF32/<code>.bin</code> 纯原生链接器（含 <code>.a</code>/<code>.lib</code> 归档器与 Apple Ad-hoc 签名），你可以在<strong>任意操作系统</strong>上零外部 SDK 直出 22 个平台产物：" },
+            { p: "因为 Lin 内置了 PE64、ELF64、Mach-O 64、WASM32、ES Module JS 与裸机 ELF32/<code>.bin</code> 纯原生链接器（含 <code>.a</code>/<code>.lib</code> 归档器与 Apple Ad-hoc 签名），你可以在<strong>任意操作系统</strong>上零外部 SDK 直出 22 个平台产物（运行 <code>lin targets</code> 查看完整列表）：" },
             { table: [
               ["目标标识（--target）", "产物格式", "适用平台与特性"],
               ["<code>x86_64-windows</code> / <code>aarch64-windows</code>", "PE64（<code>.exe</code> / <code>.dll</code> / <code>.lib</code>）", "Windows x86_64 与 ARM64（COFF 静态库）"],
-              ["<code>x86_64-linux</code>", "静态 ELF64 / <code>.so</code> / <code>.a</code>", "默认零 libc 纯 syscall 静态单文件（Alpine / Scratch 通跑）"],
-              ["<code>aarch64-linux</code> / <code>riscv64-linux</code>", "ELF64 / <code>.so</code> / <code>.a</code>", "Linux ARM64 与 RISC-V 64（RV64IM）"],
+              ["<code>x86_64-linux</code> / <code>aarch64-linux</code> / <code>riscv64-linux</code> / <code>loongarch64-linux</code>", "静态 ELF64 / <code>.so</code> / <code>.a</code>", "默认零 libc 纯 syscall 静态单文件（Alpine / Scratch 通跑）"],
               ["<code>x86_64-freebsd</code> / <code>aarch64-freebsd</code>", "ELF64（FreeBSD ABI）/ <code>.so</code> / <code>.a</code>", "FreeBSD x86_64 与 ARM64"],
               ["<code>aarch64-macos</code>", "Mach-O 64 / <code>.dylib</code> / <code>.a</code>", "Apple Silicon macOS（16KB 页对齐 + Ad-hoc SHA-256 签名）"],
               ["<code>aarch64-android</code> / <code>x86_64-android</code>", "ELF64 <code>.so</code> / <code>.a</code>", "Android 16KB 对齐 Bionic 库（零 NDK）"],
-              ["<code>aarch64-ohos</code>", "ELF64 <code>.so</code> / <code>.a</code>", "OpenHarmony ARM64 musl 原生库"],
+              ["<code>aarch64-ohos</code> / <code>riscv64-ohos</code> / <code>loongarch64-ohos</code>", "ELF64 <code>.so</code> / <code>.a</code>", "OpenHarmony ARM64、RISC-V 64 与 LoongArch64 musl 原生库"],
               ["<code>aarch64-ios</code> / <code>aarch64-iossim</code>", "Mach-O 64 <code>.dylib</code> / <code>.a</code>", "iOS 与模拟器（<code>@rpath</code> + <code>__.SYMDEF</code>，零 Xcode）"],
-              ["<code>wasm32-wasi</code> / <code>wasm32-none</code>", "WebAssembly（<code>.wasm</code>）", "WASI Preview1 与浏览器 bare 裸跑模块"],
-              ["<code>riscv32-none</code> / <code>thumbv7em-none</code>", "ELF32（<code>.elf</code>）/ 裸机 <code>.bin</code>", "RISC-V 32（RV32IM）与 ARM Cortex-M（Thumb-2）单片机固件"]
+              ["<code>wasm32-wasi</code> / <code>wasm32-none</code>", "WebAssembly（<code>.wasm</code>）", "WASI Preview1 与浏览器 bare 裸跑模块（全程序 DCE 瘦身）"],
+              ["<code>js</code> / <code>js-web</code> / <code>js-none</code>", "ES Module（<code>.mjs</code>）", "独立 JS 模块，与 WASM32 同构 ABI（Node.js 与浏览器直跑）"],
+              ["<code>riscv32-none</code> / <code>riscv64-none</code> / <code>thumbv7em-none</code>", "ELF32/64（<code>.elf</code>）/ <code>.bin</code> / <code>.hex</code> / <code>.uf2</code>", "RISC-V 32/64 与 ARM Cortex-M 单片机裸机固件"]
             ]},
             { code: "bash", title: "桌面、移动端、Web 与单片机一键交叉编译", src: "# 在 Windows / macOS 上直出默认零 libc 静态 Linux 二进制：\nlin build . --target x86_64-linux\n\n# 无需 NDK / Xcode，直出移动端原生库：\nlin build mylib --target aarch64-android --shared\nlin build mylib --target aarch64-ios --static\n\n# 直出单片机裸机固件：\nlin build fw --target thumbv7em-none --bare\n\n# 逗号分隔，一条命令同时编译多个平台：\nlin build . --target x86_64-windows,x86_64-linux,aarch64-macos" },
             { callout: "tip", html: "<strong>零 libc 门禁：</strong><code>x86_64-linux</code> 全运行时程序默认即输出零 libc 静态 ELF64（仅在代码显式声明第三方 C <code>@Extern</code> 时自动回退到动态 <code>libc.so.6</code>）。在 <code>lin.toml</code> 中设置 <code>no_libc = true</code> 或传入 <code>--no-libc</code>，即可将意外引入的外部 C <code>@Extern</code> 拦截为编译错误。" },
@@ -783,7 +789,7 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "fmt-doc-gen",
           h: "格式化（fmt）、文档生成（doc）与代码生成（gen）",
           blocks: [
-            { code: "bash", title: "常用辅助命令", src: "# 格式化源码（-w 原地覆写；不加 -w 则打印到终端预览）\nlin fmt -w src/main.lin\n\n# 根据 /// 文档注释生成带全局搜索的三栏式离线 HTML API 文档\nlin doc src -o docs_out\n# 或输出为 Markdown：\nlin doc src --format md -o docs_md\n\n# 为标注了 @Serialize 的结构体生成序列化源码\nlin gen src -o src/generated.gen.lin" }
+            { code: "bash", title: "常用辅助命令", src: "# 格式化文件或整个目录（-w 原地覆写，--check 用于 CI 校验）\nlin fmt -w src\nlin fmt --check .\n\n# 查看全部 22 个编译目标与能力位，或清理构建/测试缓存\nlin targets\nlin clean\n\n# 根据 /// 文档注释生成带全局搜索的三栏式离线 HTML API 文档\nlin doc src -o docs_out\n# 或输出为 Markdown：\nlin doc src --format md -o docs_md\n\n# 为标注了 @Serialize 的结构体生成序列化源码\nlin gen src -o src/generated.gen.lin" }
           ]
         }
       ]
