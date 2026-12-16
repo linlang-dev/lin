@@ -22,18 +22,20 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "install",
           h: "Installation & PATH Setup",
           blocks: [
-            { p: "Download the prebuilt archive for your operating system from <a href=\"https://github.com/mogud/lin/releases/latest\" target=\"_blank\" rel=\"noopener\">GitHub Releases</a>:" },
+            { h3: "One-Line Installer (Recommended)" },
+            { p: "Copy and run the command for your platform — it automatically detects your OS/architecture, verifies SHA-256, installs into <code>~/.lin</code>, and adds <code>bin/</code> to your <code>PATH</code>:" },
+            { code: "bash", title: "Linux / macOS", src: "curl -fsSL https://mogud.github.io/lin/install.sh | sh" },
+            { code: "powershell", title: "Windows (PowerShell)", src: "irm https://mogud.github.io/lin/install.ps1 | iex" },
+            { h3: "Manual Archive Download" },
+            { p: "Prefer manual installation? Download a prebuilt archive from <a href=\"https://github.com/mogud/lin/releases/latest\" target=\"_blank\" rel=\"noopener\">GitHub Releases</a>:" },
             { table: [
               ["Platform", "Archive", "Inside the archive"],
-              ["Windows x86_64", "<code>lin-&lt;ver&gt;-windows-x86_64.zip</code>", "<code>bin/lin.exe</code>, <code>runtime/</code>, <code>core/</code>, <code>std/</code>"],
-              ["Linux x86_64", "<code>lin-&lt;ver&gt;-linux-x86_64.tar.gz</code>", "<code>bin/lin</code>, <code>runtime/</code>, <code>core/</code>, <code>std/</code>"],
+              ["Windows x86_64 / ARM64", "<code>lin-&lt;ver&gt;-windows-&lt;arch&gt;.zip</code>", "<code>bin/lin.exe</code>, <code>runtime/</code>, <code>core/</code>, <code>std/</code>"],
+              ["Linux x86_64 / ARM64 / RV64 / LoongArch64", "<code>lin-&lt;ver&gt;-linux-&lt;arch&gt;.tar.gz</code>", "<code>bin/lin</code>, <code>runtime/</code>, <code>core/</code>, <code>std/</code>"],
               ["macOS ARM64", "<code>lin-&lt;ver&gt;-macos-aarch64.tar.gz</code>", "<code>bin/lin</code>, <code>runtime/</code>, <code>core/</code>, <code>std/</code>"],
               ["VS Code Extension", "<code>lin-&lt;ver&gt;-vscode.vsix</code>", "Syntax highlighting, LSP, formatter, test runner"]
             ]},
-            { h3: "Adding lin to your PATH" },
-            { p: "Extract the archive to a permanent folder (for example <code>C:\\lin</code> on Windows or <code>~/lin</code> on Linux/macOS), keeping <code>bin/</code>, <code>runtime/</code>, <code>core/</code>, and <code>std/</code> together as siblings — the compiler locates the standard library relative to <code>bin/lin</code>." },
-            { code: "bash", title: "Linux / macOS (~/.bashrc or ~/.zshrc)", src: "export PATH=\"$HOME/lin/bin:$PATH\"\n# Reload shell, then verify:\nlin --version\n# lin 0.6.0" },
-            { code: "powershell", title: "Windows (PowerShell)", src: "# Add C:\\lin\\bin to your User PATH (takes effect in new terminals):\n[Environment]::SetEnvironmentVariable(\"Path\", $env:Path + \";C:\\lin\\bin\", \"User\")\n\n# Verify in a new terminal:\nlin --version\n# lin 0.6.0" },
+            { p: "Extract to a permanent folder keeping <code>bin/</code>, <code>runtime/</code>, <code>core/</code>, and <code>std/</code> together as siblings, add <code>bin/</code> to your <code>PATH</code>, and verify with <code>lin --version</code>." },
             { callout: "note", html: "<strong>Keep the folder intact:</strong> Do not copy <code>lin.exe</code> alone into another directory without <code>runtime/</code>, <code>core/</code>, and <code>std/</code> alongside it (unless you set <code>LIN_HOME</code>)." }
           ]
         },
@@ -79,18 +81,20 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "install",
           h: "下载、安装与配置 PATH",
           blocks: [
-            { p: "前往 <a href=\"https://github.com/mogud/lin/releases/latest\" target=\"_blank\" rel=\"noopener\">GitHub Releases</a> 下载对应平台的预编译压缩包：" },
+            { h3: "一键安装脚本（推荐）" },
+            { p: "复制下方命令直接执行，脚本会自动识别操作系统与架构、校验 SHA-256、安装到 <code>~/.lin</code> 并自动写入 <code>PATH</code>：" },
+            { code: "bash", title: "Linux / macOS", src: "curl -fsSL https://mogud.github.io/lin/install.sh | sh" },
+            { code: "powershell", title: "Windows（PowerShell）", src: "irm https://mogud.github.io/lin/install.ps1 | iex" },
+            { h3: "手动下载压缩包" },
+            { p: "也可以前往 <a href=\"https://github.com/mogud/lin/releases/latest\" target=\"_blank\" rel=\"noopener\">GitHub Releases</a> 下载对应平台的预编译压缩包：" },
             { table: [
               ["平台", "压缩包文件名", "包内结构"],
-              ["Windows x86_64", "<code>lin-&lt;ver&gt;-windows-x86_64.zip</code>", "<code>bin/lin.exe</code>、<code>runtime/</code>、<code>core/</code>、<code>std/</code>"],
-              ["Linux x86_64", "<code>lin-&lt;ver&gt;-linux-x86_64.tar.gz</code>", "<code>bin/lin</code>、<code>runtime/</code>、<code>core/</code>、<code>std/</code>"],
+              ["Windows x86_64 / ARM64", "<code>lin-&lt;ver&gt;-windows-&lt;arch&gt;.zip</code>", "<code>bin/lin.exe</code>、<code>runtime/</code>、<code>core/</code>、<code>std/</code>"],
+              ["Linux x86_64 / ARM64 / RV64 / LoongArch64", "<code>lin-&lt;ver&gt;-linux-&lt;arch&gt;.tar.gz</code>", "<code>bin/lin</code>、<code>runtime/</code>、<code>core/</code>、<code>std/</code>"],
               ["macOS ARM64", "<code>lin-&lt;ver&gt;-macos-aarch64.tar.gz</code>", "<code>bin/lin</code>、<code>runtime/</code>、<code>core/</code>、<code>std/</code>"],
               ["VS Code 插件", "<code>lin-&lt;ver&gt;-vscode.vsix</code>", "语法高亮、LSP 语言服务、格式化与测试快捷入口"]
             ]},
-            { h3: "将 lin 加入环境变量 PATH" },
-            { p: "把压缩包解压到一个固定目录（例如 Windows 的 <code>C:\\lin</code> 或 Linux/macOS 的 <code>~/lin</code>）。<strong>注意保持 <code>bin/</code>、<code>runtime/</code>、<code>core/</code>、<code>std/</code> 处于同一父目录下</strong>，编译器会自动按相对路径查找标准库和运行时。" },
-            { code: "bash", title: "Linux / macOS（写入 ~/.bashrc 或 ~/.zshrc）", src: "export PATH=\"$HOME/lin/bin:$PATH\"\n# 重新加载终端后验证：\nlin --version\n# lin 0.6.0" },
-            { code: "powershell", title: "Windows（PowerShell）", src: "# 将 C:\\lin\\bin 加入当前用户的 PATH（重开终端后生效）：\n[Environment]::SetEnvironmentVariable(\"Path\", $env:Path + \";C:\\lin\\bin\", \"User\")\n\n# 在新终端中验证：\nlin --version\n# lin 0.6.0" },
+            { p: "解压到固定目录并保持 <code>bin/</code>、<code>runtime/</code>、<code>core/</code>、<code>std/</code> 处于同一父目录下，将 <code>bin/</code> 加入 <code>PATH</code> 后运行 <code>lin --version</code> 即可验证。" },
             { callout: "note", html: "<strong>不要单独拷贝可执行文件：</strong>请勿只把 <code>lin.exe</code> 复制到其他目录而漏掉同级的 <code>runtime/</code>、<code>core/</code> 和 <code>std/</code>（除非你手动设置了环境变量 <code>LIN_HOME</code>）。" }
           ]
         },

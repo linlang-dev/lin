@@ -19,8 +19,23 @@ switch ($ArchRaw) {
 $Version = $env:LIN_VERSION
 if (-not $Version) {
   Write-Host 'Resolving latest Lin release...'
-  $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ 'User-Agent' = 'lin-installer' }
-  $Version = $rel.tag_name
+  try {
+    $req = [System.Net.HttpWebRequest]::Create("https://github.com/$Repo/releases/latest")
+    $req.UserAgent = 'lin-installer'
+    $req.AllowAutoRedirect = $false
+    $resp = $req.GetResponse()
+    $loc = $resp.Headers['Location']
+    $resp.Close()
+    if ($loc -and $loc -match '/tag/([^/?#]+)$') {
+      $Version = $Matches[1]
+    }
+  } catch {
+    $Version = ''
+  }
+  if (-not $Version) {
+    $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ 'User-Agent' = 'lin-installer' }
+    $Version = $rel.tag_name
+  }
   if (-not $Version) { throw 'Failed to resolve latest release version; set $env:LIN_VERSION explicitly.' }
 }
 

@@ -77,17 +77,34 @@ pub fun Main() -> I64 {
 
 ## Install
 
-Download a prebuilt archive for your platform from [GitHub Releases](https://github.com/mogud/lin/releases/latest):
+### One-Line Installer (Recommended)
+
+Downloads the latest verified release (with SHA-256 check) into `~/.lin` and configures `PATH` automatically:
+
+**Linux / macOS:**
+```bash
+curl -fsSL https://mogud.github.io/lin/install.sh | sh
+```
+
+**Windows (PowerShell):**
+```powershell
+irm https://mogud.github.io/lin/install.ps1 | iex
+```
+
+### Manual Download
+
+Or download a prebuilt archive directly from [GitHub Releases](https://github.com/mogud/lin/releases/latest):
 
 - **Windows x86_64 / ARM64**: `lin-<ver>-windows-x86_64.zip` / `lin-<ver>-windows-aarch64.zip`
 - **Linux x86_64 / ARM64 / RISC-V 64 / LoongArch64**: `lin-<ver>-linux-<arch>.tar.gz`
 - **macOS ARM64**: `lin-<ver>-macos-aarch64.tar.gz`
 - **VS Code Extension**: `lin-<ver>-vscode.vsix`
 
-Extract the archive, add `bin/` to your `PATH`, and run:
+Verify your installation:
 
 ```bash
 lin --version
+lin targets
 lin run hello.lin
 ```
 

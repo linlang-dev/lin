@@ -35,6 +35,7 @@ case "$ARCH_RAW" in
   x86_64|amd64)   ARCH="x86_64" ;;
   aarch64|arm64)  ARCH="aarch64" ;;
   riscv64)        ARCH="riscv64" ;;
+  loongarch64)    ARCH="loongarch64" ;;
   *)
     echo "error: unsupported architecture '$ARCH_RAW'" >&2
     exit 1
@@ -108,8 +109,33 @@ echo "Installed Lin ${VERSION} to ${INSTALL_DIR}"
 case ":${PATH}:" in
   *":${INSTALL_DIR}/bin:"*) ;;
   *)
+    EXPORT_LINE="export PATH=\"${INSTALL_DIR}/bin:\$PATH\""
+    PROFILE=""
+    if [ "${LIN_NO_MODIFY_PATH:-0}" != "1" ]; then
+      case "${SHELL:-}" in
+        */zsh)  PROFILE="${ZDOTDIR:-$HOME}/.zshrc" ;;
+        */bash) PROFILE="$HOME/.bashrc" ;;
+        *)
+          if [ -f "$HOME/.zshrc" ]; then PROFILE="$HOME/.zshrc"
+          elif [ -f "$HOME/.bashrc" ]; then PROFILE="$HOME/.bashrc"
+          else PROFILE="$HOME/.profile"
+          fi
+          ;;
+      esac
+      if [ -n "$PROFILE" ]; then
+        if [ ! -f "$PROFILE" ] || ! grep -F "${INSTALL_DIR}/bin" "$PROFILE" >/dev/null 2>&1; then
+          printf '\n# Lin programming language\n%s\n' "$EXPORT_LINE" >> "$PROFILE"
+          echo "Added ${INSTALL_DIR}/bin to PATH in ${PROFILE}"
+        fi
+      fi
+    fi
     echo ""
-    echo "Add Lin to your PATH by adding this line to your shell profile (~/.bashrc, ~/.zshrc, etc.):"
-    echo "  export PATH=\"${INSTALL_DIR}/bin:\$PATH\""
+    if [ -n "$PROFILE" ]; then
+      echo "Restart your terminal or run:"
+      echo "  source \"${PROFILE}\""
+    else
+      echo "Add Lin to your PATH:"
+      echo "  ${EXPORT_LINE}"
+    fi
     ;;
 esac

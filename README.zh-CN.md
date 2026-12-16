@@ -77,17 +77,34 @@ pub fun Main() -> I64 {
 
 ## 下载安装
 
-前往 [GitHub Releases](https://github.com/mogud/lin/releases/latest) 下载对应平台的零依赖原生压缩包：
+### 一键安装脚本（推荐）
+
+自动识别系统与架构（含 Windows x64/ARM64、Linux x64/ARM64/RV64/LoongArch64、macOS ARM64），完成 SHA-256 校验、安装至 `~/.lin` 并自动配置 `PATH`：
+
+**Linux / macOS：**
+```bash
+curl -fsSL https://mogud.github.io/lin/install.sh | sh
+```
+
+**Windows（PowerShell）：**
+```powershell
+irm https://mogud.github.io/lin/install.ps1 | iex
+```
+
+### 手动下载
+
+也可以前往 [GitHub Releases](https://github.com/mogud/lin/releases/latest) 直接下载零依赖原生压缩包：
 
 - **Windows x86_64 / ARM64**：`lin-<ver>-windows-x86_64.zip` / `lin-<ver>-windows-aarch64.zip`
 - **Linux x86_64 / ARM64 / RISC-V 64 / LoongArch64**：`lin-<ver>-linux-<arch>.tar.gz`
 - **macOS ARM64**：`lin-<ver>-macos-aarch64.tar.gz`
 - **VS Code 扩展**：`lin-<ver>-vscode.vsix`
 
-解压后将 `bin/` 加入 `PATH` 即可使用：
+安装完成后验证：
 
 ```bash
 lin --version
+lin targets
 lin run hello.lin
 ```
 
