@@ -1,13 +1,14 @@
 set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
 
-bootstrap_ver := "0.9.1"
+bootstrap_ver := "0.10.0"
 bootstrap_base_url := "https://github.com/mogud/lin/releases/download/" + bootstrap_ver
-bootstrap_sha_win_x64 := "e62bd59a96cde9aaa7a469a3bb1afb86855f52cfdd847bc52de5e1889af4e61f"
-bootstrap_sha_win_arm64 := "6adb7af01cf30e6e45ccfd62bda9b197515c06e4581a200b2982dfc521759a05"
-bootstrap_sha_linux_x64 := "fc7f88946e995f39fef65907478a302aecd4cbda6b74f1e346ed160605a0438c"
-bootstrap_sha_linux_arm64 := "47fd3ad6c8bd0f2576b33df37f259e7d4927a7c42f9fff7f9d1e0913b9256d4e"
-bootstrap_sha_linux_rv64 := "84c099475ac749aded8f5d03942de7d239ab73717896dd4245ada06f6e57d0c9"
-bootstrap_sha_macos_arm64 := "e183b2b4ee60ceb56a2c943ebedad1f91ed74b99c47e9816f3d2432eca079940"
+bootstrap_sha_win_x64 := "79f2723f12597a127f096faf04a3d77c5c3831b9a1f0267eaeb50d7ee597ed71"
+bootstrap_sha_win_arm64 := "f311870a1f2bbbb4e4e4b060bd86d822c355f596a5b697b5fa20a23b7835272e"
+bootstrap_sha_linux_x64 := "bc99ae602880815e845919e7775facb827811c06b0e86adf0b053d59562911c0"
+bootstrap_sha_linux_arm64 := "a01d167d9dfbb1ba0763462d5868e3a43c01ccb9776f30c97fd1154fda2c0e90"
+bootstrap_sha_linux_rv64 := "f732c7e487f0c1743de8ae5496a74dc8ba93fc44eced8f1a0fb407ec1677c54c"
+bootstrap_sha_linux_la64 := "42047690e69565c59ff7e5bcefd3cd3658a8146f8cdeaca9ba8bf8a765417e0c"
+bootstrap_sha_macos_arm64 := "952594b2cf0489731c70d7e51382198111856778ef07aff1fafdd99577343e99"
 
 lin := if os() == "windows" { "./.lin/bin/lin.exe" } else { "./.lin/bin/lin" }
 export TMP := join(justfile_directory(), ".lin", "tmp")
@@ -68,6 +69,8 @@ stage0:
         pkg="lin-${ver}-linux-aarch64"; expected="{{bootstrap_sha_linux_arm64}}"
     elif [ "${os}" = "Linux" ] && [ "${arch}" = "riscv64" ]; then
         pkg="lin-${ver}-linux-riscv64"; expected="{{bootstrap_sha_linux_rv64}}"
+    elif [ "${os}" = "Linux" ] && [ "${arch}" = "loongarch64" ]; then
+        pkg="lin-${ver}-linux-loongarch64"; expected="{{bootstrap_sha_linux_la64}}"
     elif [ "${os}" = "Darwin" ] && [ "${arch}" = "arm64" ]; then
         pkg="lin-${ver}-macos-aarch64"; expected="{{bootstrap_sha_macos_arm64}}"
     else
