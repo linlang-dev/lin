@@ -50,7 +50,7 @@ fi
 VERSION="${LIN_VERSION:-}"
 if [ -z "$VERSION" ]; then
   echo "Resolving latest Lin release..."
-  LATEST_URL="$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
+  LATEST_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
   VERSION="${LATEST_URL##*/}"
   if [ -z "$VERSION" ] || [ "$VERSION" = "latest" ]; then
     echo "error: failed to resolve latest release version; set LIN_VERSION explicitly" >&2

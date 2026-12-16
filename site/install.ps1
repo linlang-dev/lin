@@ -5,6 +5,7 @@
 #   $env:LIN_INSTALL_DIR  Target directory (default: $HOME\.lin)
 
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 
 $Repo = 'mogud/lin'
 $InstallDir = if ($env:LIN_INSTALL_DIR) { $env:LIN_INSTALL_DIR } else { Join-Path $HOME '.lin' }
@@ -86,14 +87,16 @@ try {
   }
 
   $BinDir = Join-Path $InstallDir 'bin'
-  $UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-  if (-not $UserPath) { $UserPath = '' }
-  $pathEntries = $UserPath -split ';' | Where-Object { $_ -ne '' }
-  if ($pathEntries -notcontains $BinDir) {
-    $newPath = if ($UserPath) { "$BinDir;$UserPath" } else { $BinDir }
-    [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
-    $env:Path = "$BinDir;$env:Path"
-    Write-Host "Added $BinDir to User PATH."
+  if ($env:LIN_NO_MODIFY_PATH -ne '1') {
+    $UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    if (-not $UserPath) { $UserPath = '' }
+    $pathEntries = $UserPath -split ';' | Where-Object { $_ -ne '' }
+    if ($pathEntries -notcontains $BinDir) {
+      $newPath = if ($UserPath) { "$BinDir;$UserPath" } else { $BinDir }
+      [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
+      $env:Path = "$BinDir;$env:Path"
+      Write-Host "Added $BinDir to User PATH."
+    }
   }
 
   Write-Host ""
