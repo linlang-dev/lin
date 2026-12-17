@@ -22,6 +22,8 @@ function write(text) {
   return [ptr, BigInt(bytes.length)];
 }
 
+class CompileError extends Error {}
+
 async function compile(source) {
   // Retain the compiler's runtime IR cache between runs, but release oversized heaps.
   if (!compiler || compiler.memory.buffer.byteLength > 160 * 1024 * 1024) {
@@ -35,7 +37,7 @@ async function compile(source) {
   const ptr = Number(compiler.LinWasmResultPtr());
   const len = Number(compiler.LinWasmResultLen());
   const bytes = new Uint8Array(compiler.memory.buffer, ptr, len);
-  if (status !== 0) throw new Error(decoder.decode(bytes));
+  if (status !== 0) throw new CompileError(decoder.decode(bytes));
   return WebAssembly.compile(bytes);
 }
 
@@ -100,7 +102,7 @@ self.onmessage = async ({ data }) => {
       runMs: (performance.now() - ready).toFixed(1)
     });
   } catch (error) {
-    if (phase === "compiling") compiler = null;
+    if (phase === "compiling" && !(error instanceof CompileError)) compiler = null;
     self.postMessage({ phase, error: error.message || String(error) });
   }
 };
