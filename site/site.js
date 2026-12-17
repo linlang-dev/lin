@@ -1,5 +1,5 @@
 // Paths resolve from this module, including when Pages serves the site at /lin/.
-export const release = "0.11.1";
+export const release = "0.12.0";
 export const repo = "https://github.com/mogud/lin";
 export const installers = {
   win: "irm https://mogud.github.io/lin/install.ps1 | iex",

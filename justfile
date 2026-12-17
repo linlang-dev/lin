@@ -1,14 +1,14 @@
 set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
 
-bootstrap_ver := "0.11.1"
+bootstrap_ver := "0.12.0"
 bootstrap_base_url := "https://github.com/mogud/lin/releases/download/" + bootstrap_ver
-bootstrap_sha_win_x64 := "914693eadc460f0f035d3743c9e7adce297d5b3c123acd800d2a06ca9cbcd763"
-bootstrap_sha_win_arm64 := "945d71b8c67a5eb7a7566b97bdfb3216561abd74fa690f02b326f097289ce374"
-bootstrap_sha_linux_x64 := "3ffb2063a75d1f467385822d8539a60053b0beabad1faf015c380abcd94cf39c"
-bootstrap_sha_linux_arm64 := "038292b442b9ee2132b0a472efd6264801f6c08d318b2e1a63713af8458501da"
-bootstrap_sha_linux_rv64 := "dcb2ed93e9e5be87072a0afa9ceea675f3c35cff2e13f8f1b00cf3baf8bb40c8"
-bootstrap_sha_linux_la64 := "cc8087189526027bc9d3eb04a39529679ce0086fac68808ca4719358fd0b0b8f"
-bootstrap_sha_macos_arm64 := "6b0e771a4ed6c35e096e0b6fb97546068a5789805df26eed98b501192a5eb943"
+bootstrap_sha_win_x64 := "494bdc527a6ffb363819b7a47db8e8b87529d1f54e8040cf59587776eb42a41a"
+bootstrap_sha_win_arm64 := "f802b49ca58b95a09b04aea4bbccc52cc44c179ee00c02cf1cb348c4e53ac4e9"
+bootstrap_sha_linux_x64 := "156d11a30b2a3644c1e3a7cd983fba96ed8289d7675d0e67f3e70dc26cf2b4dd"
+bootstrap_sha_linux_arm64 := "53b32c599d5d6ae40a3e30db51df5e69592f946dcc420026e1f44796f69cde2a"
+bootstrap_sha_linux_rv64 := "9b3a66300ceb54c05d148979eb7678da97ea43a312bd1f526b350133db1c7a54"
+bootstrap_sha_linux_la64 := "435aa7311c8ef43243a818900b267b626b7650814d28a5507d9164334f4893e5"
+bootstrap_sha_macos_arm64 := "045eb8d5155b53c7f9e80b8319b3972e1b02f6929a299e0c81e814211183ba1b"
 
 lin := if os() == "windows" { "./.lin/bin/lin.exe" } else { "./.lin/bin/lin" }
 export TMP := join(justfile_directory(), ".lin", "tmp")
