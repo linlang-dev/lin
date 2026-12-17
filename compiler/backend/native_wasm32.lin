@@ -2,6 +2,7 @@ import syntax
 import target
 import ir
 import manifest
+import hot
 
 // Pure Lin Native WebAssembly 32-bit (WASM32) Backend.
 // Supports both `wasm32-wasi` (WASI Preview 1 `_start`, `fd_write`, `proc_exit`, `clock_time_get`)
@@ -189,6 +190,10 @@ struct WasmEmitter {
 	pub prog: ^ir.IrProgram
 	pub panicHandlerSym: String = ""
 	pub panicHandlerHasParam: Bool = false
+	pub hotUpdateMode: Bool = false
+	pub hotFuncIds: Map[String, I64] = [:]
+	pub hotPatchTableAddr: I64 = 0
+	pub startFuncIdx: I64 = -1
 }
 
 fun WasmSigKey(params: List[I64], results: List[I64]) -> String {
@@ -1176,6 +1181,17 @@ def WasmEmitter {
 			extraLocalTypes.Push(WASM_T_I32)
 			nextLocal += 1
 		}
+		let doHot = self.hotUpdateMode && !isSret && self.hotFuncIds.Has(fn.name) && self.funcIdxBySym.Has("lin_hot_dispatch")
+		var hotArgBaseIdx = -1
+		var hotRetIdx = -1
+		if doHot {
+			hotArgBaseIdx = nextLocal
+			extraLocalTypes.Push(WASM_T_I32)
+			nextLocal += 1
+			hotRetIdx = nextLocal
+			extraLocalTypes.Push(WASM_T_I64)
+			nextLocal += 1
+		}
 
 		var body = WasmBuf.New()
 		// Emit run-length encoded local declarations
@@ -1196,6 +1212,67 @@ def WasmEmitter {
 			body.EmitU32Leb(rleCounts[ri])
 			body.Emit8(rleTypes[ri])
 			ri += 1
+		}
+
+		// Optional --hot-update prologue dispatch (0 overhead when hotUpdateMode == false)
+		if doHot {
+			let hotFid = self.hotFuncIds.GetOr(fn.name, -1)
+			let slotAddr = self.hotPatchTableAddr + hotFid * 8
+			let nP = fn.params.Len()
+			let argBuf = NatAlignUp(if nP > 0 { nP * 8 } else { 8 }, 16)
+			body.Emit8(0x41); body.EmitI32Leb(slotAddr)
+			body.Emit8(0x29); body.Emit8(3); body.EmitU32Leb(0) // i64.load
+			body.Emit8(0x42); body.EmitI64Leb(0)
+			body.Emit8(0x52) // i64.ne
+			body.Emit8(0x04); body.Emit8(0x40) // if void
+			body.Emit8(0x23); body.EmitU32Leb(0) // global.get __sp
+			body.Emit8(0x41); body.EmitI32Leb(argBuf)
+			body.Emit8(0x6B) // i32.sub
+			body.Emit8(0x22); body.EmitU32Leb(hotArgBaseIdx)
+			body.Emit8(0x24); body.EmitU32Leb(0)
+			var hpi = 0
+			for hpi < nP {
+				let prm = fn.params[hpi]
+				let pwt = if prm.isVar { WASM_T_I64 } else { WasmValType(prm.kind) }
+				body.Emit8(0x20); body.EmitU32Leb(hotArgBaseIdx)
+				if hpi > 0 {
+					body.Emit8(0x41); body.EmitI32Leb(hpi * 8)
+					body.Emit8(0x6A) // i32.add
+				}
+				body.Emit8(0x20); body.EmitU32Leb(hpi)
+				if pwt == WASM_T_F64 {
+					body.Emit8(0xBD) // i64.reinterpret_f64
+				} else if pwt == WASM_T_F32 {
+					body.Emit8(0xBC); body.Emit8(0xAD) // i32.reinterpret_f32; i64.extend_i32_u
+				} else if pwt != WASM_T_I64 {
+					let isUns = match prm.kind { .Bool | .U8 | .U16 | .U32 => true; _ => false }
+					body.Emit8(if isUns { 0xAD } else { 0xAC })
+				}
+				body.Emit8(0x37); body.Emit8(3); body.EmitU32Leb(0) // i64.store
+				hpi += 1
+			}
+			body.Emit8(0x42); body.EmitI64Leb(hotFid)
+			body.Emit8(0x20); body.EmitU32Leb(hotArgBaseIdx); body.Emit8(0xAD)
+			body.Emit8(0x42); body.EmitI64Leb(nP)
+			body.Emit8(0x10); body.EmitU32Leb(self.funcIdxBySym.GetOr("lin_hot_dispatch", 0))
+			body.Emit8(0x21); body.EmitU32Leb(hotRetIdx)
+			body.Emit8(0x20); body.EmitU32Leb(hotArgBaseIdx)
+			body.Emit8(0x41); body.EmitI32Leb(argBuf)
+			body.Emit8(0x6A) // i32.add
+			body.Emit8(0x24); body.EmitU32Leb(0)
+			let rwt = WasmValType(fn.retKind)
+			if rwt != WASM_T_VOID {
+				body.Emit8(0x20); body.EmitU32Leb(hotRetIdx)
+				if rwt == WASM_T_I32 {
+					body.Emit8(0xA7)
+				} else if rwt == WASM_T_F32 {
+					body.Emit8(0xA7); body.Emit8(0xBE)
+				} else if rwt == WASM_T_F64 {
+					body.Emit8(0xBF)
+				}
+			}
+			body.Emit8(0x0F) // return
+			body.Emit8(0x0B) // end if
 		}
 
 		// Prologue: allocate shadow stack frame and zero only user local slots (SSA agg temps are written before read)
@@ -2172,6 +2249,13 @@ def WasmEmitter {
 		}
 		out.EmitSection(7, secExp)
 
+		// Section 8: Start (optional automatic initialization for --hot-update)
+		if self.startFuncIdx >= 0 {
+			var secStart = WasmBuf.New()
+			secStart.EmitU32Leb(self.startFuncIdx)
+			out.EmitSection(8, secStart)
+		}
+
 		// Section 9: Element (populate table[0..totalFuncs] = [0, 1, ..., totalFuncs-1])
 		if totalFuncs > 0 {
 			var secElem = WasmBuf.New()
@@ -2444,14 +2528,21 @@ pub fun CompileNativeWasm32ToBytes(files: List[syntax.FileNode], rtFilesIn: List
 
 /// Compiles Lin AST to `.wasm` bytes, optionally reusing a pre-lowered `PrepareWasmRuntimeIR` program.
 pub fun CompileNativeWasm32ToBytesWithRt(files: List[syntax.FileNode], rtFilesIn: List[syntax.FileNode], cachedRtIr: ?^ir.IrProgram, spec: target.TargetSpec) -> WasmCompileResult {
-	CompileNativeWasm32ToBytesImpl(files, rtFilesIn, cachedRtIr, false, "", spec)
+	let emptyHot: Set[String] = []
+	let cfg = box HotBuildConfig{ enabled: false; hotFilePaths: emptyHot; metaOutPath: "" }
+	CompileNativeWasm32ToBytesImpl(files, rtFilesIn, cachedRtIr, false, "", spec, cfg)
 }
 
-fun CompileNativeWasm32ToBytesImpl(files: List[syntax.FileNode], rtFilesIn: List[syntax.FileNode], cachedRtIr: ?^ir.IrProgram, testMode: Bool, filter: String, spec: target.TargetSpec) -> WasmCompileResult {
+fun CompileNativeWasm32ToBytesImpl(files: List[syntax.FileNode], rtFilesIn: List[syntax.FileNode], cachedRtIr: ?^ir.IrProgram, testMode: Bool, filter: String, spec: target.TargetSpec, hotCfg: ^HotBuildConfig) -> WasmCompileResult {
+	let hotUpdate = hotCfg.enabled
+	let hotFilePaths = hotCfg.hotFilePaths
+	let metaOutPath = hotCfg.metaOutPath
 	let errs: List[String] = []
 	let tOS = spec.OsName()
 	let tArch = spec.ArchName()
+	if hotUpdate { ir.SetHotNoInlineMode(true) }
 	let prog = ir.LowerProgramToIRForTarget(files, testMode, false, filter, false, tOS, tArch)
+	if hotUpdate { ir.SetHotNoInlineMode(false) }
 	if prog.errors.Len() > 0 {
 		for e in prog.errors { errs.Push(e) }
 		return WasmCompileResult{ bytes: []; errors: errs }
@@ -2534,8 +2625,10 @@ fun CompileNativeWasm32ToBytesImpl(files: List[syntax.FileNode], rtFilesIn: List
 	}
 
 	// Whole-program (user + runtime) reachability DCE
-	let reach = ir.ComputeIrReachable(prog, .None, rtFuncNames, ["lin_panic"])
-	ir.PruneIrProgramByReachable(prog, reach)
+	if !hotUpdate {
+		let reach = ir.ComputeIrReachable(prog, .None, rtFuncNames, ["lin_panic"])
+		ir.PruneIrProgramByReachable(prog, reach)
+	}
 
 	let isWasi = match spec.os { .Wasi => true; _ => false }
 	var em = WasmEmitter.New(isWasi, prog)
@@ -2579,7 +2672,7 @@ fun CompileNativeWasm32ToBytesImpl(files: List[syntax.FileNode], rtFilesIn: List
 	}
 
 	// 3. Reserve low-level WASM32 builtin primitives
-	_ = em.ReserveDefinedFunc("__wasm_alloc", "", [WASM_T_I64], [WASM_T_I64])
+	_ = em.ReserveDefinedFunc("__wasm_alloc", if hotUpdate { "alloc" } else { "" }, [WASM_T_I64], [WASM_T_I64])
 	_ = em.ReserveDefinedFunc("__wasm_memcpy", "", [WASM_T_I64, WASM_T_I64, WASM_T_I64], [])
 	_ = em.ReserveDefinedFunc("__wasm_memset", "", [WASM_T_I64, WASM_T_I32, WASM_T_I64], [])
 	_ = em.ReserveDefinedFunc("__wasm_write_stdout", "", [WASM_T_I64, WASM_T_I64, WASM_T_I32], [])
@@ -2695,6 +2788,104 @@ fun CompileNativeWasm32ToBytesImpl(files: List[syntax.FileNode], rtFilesIn: List
 		}
 	}
 
+	// Optional --hot-update baseline tables, typed AOT wrapper thunks, and start hook
+	var hotDescAddr: I64 = 0
+	let hotThunkSyms: List[String] = []
+	let hotThunkTargets: List[^ir.IrFunc] = []
+	if hotUpdate {
+		let funcBySym: Map[String, ^ir.IrFunc] = [:]
+		let hotFuncNames: Set[String] = []
+		for fn in prog.funcs {
+			if !fn.isBodyLowered { continue }
+			funcBySym.Set(fn.name, fn)
+			if fn.isEntryMain || fn.isNoGC || rtFuncNames.Has(fn.name) { continue }
+			if fn.name.StartsWith("__lin_") || fn.name.StartsWith("lin_hot_") || fn.name.StartsWith("mod_std_") { continue }
+			if hotFilePaths.Len() == 0 || hotFilePaths.Has(fn.sourceFile) {
+				hotFuncNames.Add(fn.name)
+			}
+		}
+		let hotMeta = hot.BuildBaselineMeta(prog, spec.ShortName(), hotFuncNames)
+		if metaOutPath != "" {
+			let metaDir = manifest.DirOfPath(metaOutPath)
+			if metaDir != "." { _ = BackFsEnsureDir(metaDir) }
+			let metaJson = hot.EncodeBaselineMetaJson(hotMeta)
+			let metaBytes: List[U8] = []
+			var mi = 0
+			for mi < metaJson.Len() { metaBytes.Push(metaJson.ByteAt(mi)); mi += 1 }
+			if !BackFsWriteBytes(metaOutPath, metaBytes) {
+				errs.Push("hot-update: failed to write baseline metadata " + metaOutPath)
+				return WasmCompileResult{ bytes: []; errors: errs }
+			}
+		}
+		em.hotUpdateMode = true
+		for hf in hotMeta.hotFuncs {
+			em.hotFuncIds.Set(hf.name, hf.funcId)
+		}
+		em.data.AlignTo(8)
+		let patchTblAddr = WASM_DATA_BASE + em.data.Len()
+		em.hotPatchTableAddr = patchTblAddr
+		let nHot = if hotMeta.hotFuncs.Len() > 0 { hotMeta.hotFuncs.Len() } else { 1 }
+		var hi = 0
+		for hi < nHot { em.data.Emit64LE(0); hi += 1 }
+
+		em.data.AlignTo(8)
+		let abiHashAddr = WASM_DATA_BASE + em.data.Len()
+		var ai = 0
+		for ai < hotMeta.abiHash.Len() { em.data.bytes.Push(hotMeta.abiHash.ByteAt(ai)); ai += 1 }
+		em.data.Emit8(0)
+
+		em.data.AlignTo(8)
+		let aotAddrsAddr = WASM_DATA_BASE + em.data.Len()
+		if hotMeta.aotSyms.Len() == 0 {
+			em.data.Emit64LE(0)
+		} else {
+			for a in hotMeta.aotSyms {
+				if funcBySym.Has(a.name) && em.funcIdxBySym.Has(a.name) {
+					let afn = funcBySym.GetOr(a.name, prog.funcs[0])
+					if !WasmIsAgg(afn.retKind) && afn.params.Len() <= 6 {
+						let tSym = "__ht_" + I64ToString(hotThunkSyms.Len())
+						let tps: List[I64] = []
+						var ti = 0
+						for ti < afn.params.Len() { tps.Push(WASM_T_I64); ti += 1 }
+						let tIdx = em.ReserveDefinedFunc(tSym, "", tps, [WASM_T_I64])
+						hotThunkSyms.Push(tSym)
+						hotThunkTargets.Push(afn)
+						em.data.Emit64LE(tIdx)
+					} else {
+						em.data.Emit64LE(0)
+					}
+				} else {
+					em.data.Emit64LE(0)
+				}
+			}
+		}
+
+		em.data.AlignTo(8)
+		let globAddrsAddr = WASM_DATA_BASE + em.data.Len()
+		if hotMeta.globals.Len() == 0 {
+			em.data.Emit64LE(0)
+		} else {
+			for g in hotMeta.globals {
+				em.data.Emit64LE(em.dataAddrs.GetOr(g.name, 0))
+			}
+		}
+
+		em.data.AlignTo(8)
+		hotDescAddr = WASM_DATA_BASE + em.data.Len()
+		em.data.Emit64LE(abiHashAddr)
+		em.data.Emit64LE(hotMeta.abiHash.Len())
+		em.data.Emit64LE(patchTblAddr)
+		em.data.Emit64LE(hotMeta.hotFuncs.Len())
+		em.data.Emit64LE(aotAddrsAddr)
+		em.data.Emit64LE(hotMeta.aotSyms.Len())
+		em.data.Emit64LE(globAddrsAddr)
+		em.data.Emit64LE(hotMeta.globals.Len())
+
+		if em.funcIdxBySym.Has("lin_hot_register_baseline_desc") {
+			em.startFuncIdx = em.ReserveDefinedFunc("__lin_hot_start", "", [], [])
+		}
+	}
+
 	// Reserve WASI `_start` entry wrapper
 	if isWasi && entrySym != "" {
 		_ = em.ReserveDefinedFunc("_start", "_start", [], [])
@@ -2708,6 +2899,53 @@ fun CompileNativeWasm32ToBytesImpl(files: List[syntax.FileNode], rtFilesIn: List
 		if !fn.isBodyLowered || fn.name == "lin_user_panic_hook" { continue }
 		let fbody = em.EmitIrFuncBody(fn)
 		em.SetDefinedBody(fn.name, fbody)
+	}
+
+	// 7b. Emit --hot-update typed AOT wrapper thunk bodies and start body
+	if hotUpdate {
+		var ti = 0
+		for ti < hotThunkSyms.Len() {
+			let afn = hotThunkTargets[ti]
+			var tb = WasmBuf.New()
+			tb.EmitU32Leb(0)
+			var pi = 0
+			for pi < afn.params.Len() {
+				let prm = afn.params[pi]
+				let pwt = if prm.isVar { WASM_T_I64 } else { WasmValType(prm.kind) }
+				tb.Emit8(0x20); tb.EmitU32Leb(pi)
+				if pwt == WASM_T_F64 {
+					tb.Emit8(0xBF) // f64.reinterpret_i64
+				} else if pwt == WASM_T_F32 {
+					tb.Emit8(0xA7); tb.Emit8(0xBE) // i32.wrap_i64; f32.reinterpret_i32
+				} else if pwt != WASM_T_I64 {
+					tb.Emit8(0xA7) // i32.wrap_i64
+				}
+				pi += 1
+			}
+			tb.Emit8(0x10); tb.EmitU32Leb(em.funcIdxBySym.GetOr(afn.name, 0))
+			let rwt = WasmValType(afn.retKind)
+			if rwt == WASM_T_VOID {
+				tb.Emit8(0x42); tb.EmitI64Leb(0)
+			} else if rwt == WASM_T_F64 {
+				tb.Emit8(0xBD)
+			} else if rwt == WASM_T_F32 {
+				tb.Emit8(0xBC); tb.Emit8(0xAD)
+			} else if rwt != WASM_T_I64 {
+				let isUns = match afn.retKind { .Bool | .U8 | .U16 | .U32 => true; _ => false }
+				tb.Emit8(if isUns { 0xAD } else { 0xAC })
+			}
+			tb.Emit8(0x0B)
+			em.SetDefinedBody(hotThunkSyms[ti], tb)
+			ti += 1
+		}
+		if em.startFuncIdx >= 0 {
+			var stb = WasmBuf.New()
+			stb.EmitU32Leb(0)
+			stb.Emit8(0x42); stb.EmitI64Leb(hotDescAddr)
+			stb.Emit8(0x10); stb.EmitU32Leb(em.funcIdxBySym.GetOr("lin_hot_register_baseline_desc", 0))
+			stb.Emit8(0x0B)
+			em.SetDefinedBody("__lin_hot_start", stb)
+		}
 	}
 
 	// 8. Emit WASI `_start` body
@@ -2755,12 +2993,27 @@ fun WasmResolveRuntimeRootDir(rtFilesIn: List[syntax.FileNode]) -> String {
 	"runtime"
 }
 
+pub fun CompileNativeWasm32HotUpdate(files: List[syntax.FileNode], rtFilesIn: List[syntax.FileNode], outWasm: String, spec: target.TargetSpec, hotFilePaths: Set[String], metaOutPath: String) -> List[String] {
+	let cfg = box HotBuildConfig{ enabled: true; hotFilePaths: hotFilePaths; metaOutPath: metaOutPath }
+	let res = CompileNativeWasm32ToBytesImpl(files, rtFilesIn, .None, false, "", spec, cfg)
+	if res.errors.Len() > 0 { return res.errors }
+	let errs: List[String] = []
+	let outDir = manifest.DirOfPath(outWasm)
+	if outDir != "." { _ = BackFsEnsureDir(outDir) }
+	if !BackFsWriteBytes(outWasm, res.bytes) {
+		errs.Push("wasm32: failed to write " + outWasm)
+	}
+	errs
+}
+
 pub fun CompileNativeWasm32(files: List[syntax.FileNode], rtFilesIn: List[syntax.FileNode], outWasm: String, spec: target.TargetSpec) -> List[String] {
 	CompileNativeWasm32Test(files, rtFilesIn, outWasm, false, "", spec)
 }
 
 pub fun CompileNativeWasm32Test(files: List[syntax.FileNode], rtFilesIn: List[syntax.FileNode], outWasm: String, testMode: Bool, filter: String, spec: target.TargetSpec) -> List[String] {
-	let res = CompileNativeWasm32ToBytesImpl(files, rtFilesIn, .None, testMode, filter, spec)
+	let emptyHot: Set[String] = []
+	let cfg = box HotBuildConfig{ enabled: false; hotFilePaths: emptyHot; metaOutPath: "" }
+	let res = CompileNativeWasm32ToBytesImpl(files, rtFilesIn, .None, testMode, filter, spec, cfg)
 	if res.errors.Len() > 0 { return res.errors }
 	let errs: List[String] = []
 	let outDir = manifest.DirOfPath(outWasm)

@@ -5,6 +5,7 @@ import syntax
 import ir
 import target
 import manifest
+import hot
 
 // Pure-Lin JavaScript (ES Module `.mjs`) Backend:
 // - Targets `--target js` / `js-none` / `js-web` (HAS_GC=true, HAS_THREADS=false, HAS_OS_IO=false)
@@ -128,6 +129,9 @@ struct JsEmitter {
 	pub funcSigs: Map[String, ^ir.IrFunc]
 	pub definedSyms: Set[String]
 	pub errors: List[String]
+	pub hotUpdateMode: Bool = false
+	pub hotFuncIds: Map[String, I64] = [:]
+	pub hotPatchTableAddr: I64 = 0
 }
 
 const JS_DATA_BASE: I64 = 65536
@@ -265,6 +269,45 @@ def JsEmitter {
 			pi += 1
 		}
 		out.Append("){\n")
+
+		// Optional --hot-update prologue dispatch (0 overhead when hotUpdateMode == false)
+		if self.hotUpdateMode && !isSret && self.hotFuncIds.Has(fn.name) && self.definedSyms.Has("lin_hot_dispatch") {
+			let hotFid = self.hotFuncIds.GetOr(fn.name, -1)
+			let slotAddr = self.hotPatchTableAddr + hotFid * 8
+			let nP = fn.params.Len()
+			let argBuf = NatAlignUp(if nP > 0 { nP * 8 } else { 8 }, 16)
+			out.Append("if(__ld64u("); out.Append(I64ToString(slotAddr)); out.Append("n)!==0n){const __ha=__sp-"); out.Append(I64ToString(argBuf)); out.Append("n;__sp=__ha;")
+			var hpi = 0
+			for hpi < nP {
+				let prm = fn.params[hpi]
+				let pn = "p" + I64ToString(hpi)
+				let pk = if prm.isVar { ir.IrValKind.Ptr } else { prm.kind }
+				out.Append("__st64(__ha+"); out.Append(I64ToString(hpi * 8)); out.Append("n,")
+				if JsIsF32(pk) {
+					out.Append("__f32bits("); out.Append(pn); out.Append(")")
+				} else if JsIsFloat(pk) {
+					out.Append("__f64bits("); out.Append(pn); out.Append(")")
+				} else if JsIsBig(pk) {
+					out.Append(pn)
+				} else {
+					out.Append("BigInt("); out.Append(pn); out.Append(")")
+				}
+				out.Append(");")
+				hpi += 1
+			}
+			out.Append("const __hr="); out.Append(JsIdent("lin_hot_dispatch")); out.Append("("); out.Append(I64ToString(hotFid)); out.Append("n,__ha,"); out.Append(I64ToString(nP)); out.Append("n);__sp+="); out.Append(I64ToString(argBuf)); out.Append("n;")
+			if JsIsVoid(fn.retKind) {
+				out.Append("return;}\n")
+			} else if JsIsF32(fn.retKind) {
+				out.Append("return __bits2f32(__hr);}\n")
+			} else if JsIsFloat(fn.retKind) {
+				out.Append("return __bits2f64(__hr);}\n")
+			} else if JsIsBig(fn.retKind) {
+				out.Append("return "); out.Append(JsMaskIntExpr("__hr", fn.retKind)); out.Append(";}\n")
+			} else {
+				out.Append("return "); out.Append(JsMaskIntExpr("Number(__hr)", fn.retKind)); out.Append(";}\n")
+			}
+		}
 
 		if frameSize > 0 {
 			out.Append("const __fp=__sp-")
@@ -934,15 +977,33 @@ fun JsStringLit(s: String) -> String {
 }
 
 /// Compiles Lin AST + pure-Lin runtime directly to a standalone ES Module (`.mjs`).
+pub fun CompileNativeJsHotUpdate(files: List[syntax.FileNode], rtFilesIn: List[syntax.FileNode], outJs: String, spec: target.TargetSpec, hotFilePaths: Set[String], metaOutPath: String) -> List[String] {
+	let cfg = box HotBuildConfig{ enabled: true; hotFilePaths: hotFilePaths; metaOutPath: metaOutPath }
+	CompileNativeJsImpl(files, rtFilesIn, outJs, false, "", spec, cfg)
+}
+
 pub fun CompileNativeJs(files: List[syntax.FileNode], rtFilesIn: List[syntax.FileNode], outJs: String, spec: target.TargetSpec) -> List[String] {
-	CompileNativeJsTest(files, rtFilesIn, outJs, false, "", spec)
+	let emptyHot: Set[String] = []
+	let cfg = box HotBuildConfig{ enabled: false; hotFilePaths: emptyHot; metaOutPath: "" }
+	CompileNativeJsImpl(files, rtFilesIn, outJs, false, "", spec, cfg)
 }
 
 pub fun CompileNativeJsTest(files: List[syntax.FileNode], rtFilesIn: List[syntax.FileNode], outJs: String, testMode: Bool, filter: String, spec: target.TargetSpec) -> List[String] {
+	let emptyHot: Set[String] = []
+	let cfg = box HotBuildConfig{ enabled: false; hotFilePaths: emptyHot; metaOutPath: "" }
+	CompileNativeJsImpl(files, rtFilesIn, outJs, testMode, filter, spec, cfg)
+}
+
+fun CompileNativeJsImpl(files: List[syntax.FileNode], rtFilesIn: List[syntax.FileNode], outJs: String, testMode: Bool, filter: String, spec: target.TargetSpec, hotCfg: ^HotBuildConfig) -> List[String] {
+	let hotUpdate = hotCfg.enabled
+	let hotFilePaths = hotCfg.hotFilePaths
+	let metaOutPath = hotCfg.metaOutPath
 	let errs: List[String] = []
 	let tOS = spec.OsName()
 	let tArch = spec.ArchName()
+	if hotUpdate { ir.SetHotNoInlineMode(true) }
 	let prog = ir.LowerProgramToIRForTarget(files, testMode, false, filter, false, tOS, tArch)
+	if hotUpdate { ir.SetHotNoInlineMode(false) }
 	if prog.errors.Len() > 0 {
 		for e in prog.errors { errs.Push(e) }
 		return errs
@@ -997,8 +1058,10 @@ pub fun CompileNativeJsTest(files: List[syntax.FileNode], rtFilesIn: List[syntax
 	}
 
 	// Whole-program (user + runtime) reachability DCE
-	let reach = ir.ComputeIrReachable(prog, .None, rtFuncNames, ["lin_panic"])
-	ir.PruneIrProgramByReachable(prog, reach)
+	if !hotUpdate {
+		let reach = ir.ComputeIrReachable(prog, .None, rtFuncNames, ["lin_panic"])
+		ir.PruneIrProgramByReachable(prog, reach)
+	}
 
 	var em = JsEmitter.New(prog)
 
@@ -1063,6 +1126,128 @@ pub fun CompileNativeJsTest(files: List[syntax.FileNode], rtFilesIn: List[syntax
 		}
 	}
 
+	// 3b. Optional --hot-update baseline tables & typed AOT wrapper thunks
+	var hotMeta = hot.EmptyBaselineMeta(spec.ShortName())
+	var hotDescAddr: I64 = 0
+	let hotThunkNames: List[String] = []
+	var hotThunkSb = StringBuilder.New()
+	if hotUpdate {
+		let hotFuncNames: Set[String] = []
+		for fn in prog.funcs {
+			if !fn.isBodyLowered || fn.isEntryMain || fn.isNoGC || rtFuncNames.Has(fn.name) { continue }
+			if fn.name.StartsWith("__lin_") || fn.name.StartsWith("lin_hot_") || fn.name.StartsWith("mod_std_") { continue }
+			if hotFilePaths.Len() == 0 || hotFilePaths.Has(fn.sourceFile) {
+				hotFuncNames.Add(fn.name)
+			}
+		}
+		hotMeta = hot.BuildBaselineMeta(prog, spec.ShortName(), hotFuncNames)
+		if metaOutPath != "" {
+			let metaDir = manifest.DirOfPath(metaOutPath)
+			if metaDir != "." { _ = BackFsEnsureDir(metaDir) }
+			if !fs.WriteText(metaOutPath, hot.EncodeBaselineMetaJson(hotMeta)) {
+				errs.Push("hot-update: failed to write baseline metadata " + metaOutPath)
+				return errs
+			}
+		}
+		em.hotUpdateMode = true
+		for hf in hotMeta.hotFuncs {
+			em.hotFuncIds.Set(hf.name, hf.funcId)
+		}
+		em.data.AlignTo(8)
+		let patchTblAddr = JS_DATA_BASE + em.data.Len()
+		em.hotPatchTableAddr = patchTblAddr
+		let nHot = if hotMeta.hotFuncs.Len() > 0 { hotMeta.hotFuncs.Len() } else { 1 }
+		var hi = 0
+		for hi < nHot { em.data.Emit64LE(0); hi += 1 }
+
+		em.data.AlignTo(8)
+		let abiHashAddr = JS_DATA_BASE + em.data.Len()
+		var ai = 0
+		for ai < hotMeta.abiHash.Len() { em.data.bytes.Push(hotMeta.abiHash.ByteAt(ai)); ai += 1 }
+		em.data.Emit8(0)
+
+		em.data.AlignTo(8)
+		let aotAddrsAddr = JS_DATA_BASE + em.data.Len()
+		let baseFtblLen = em.funcSymOrder.Len()
+		if hotMeta.aotSyms.Len() == 0 {
+			em.data.Emit64LE(0)
+		} else {
+			for a in hotMeta.aotSyms {
+				if em.funcSigs.Has(a.name) {
+					let afn = em.funcSigs.GetOr(a.name, prog.funcs[0])
+					if !JsIsAgg(afn.retKind) && afn.params.Len() <= 6 {
+						let tIdx = hotThunkNames.Len()
+						let tName = "__ht_" + I64ToString(tIdx)
+						hotThunkNames.Push(tName)
+						em.data.Emit64LE(baseFtblLen + 1 + tIdx)
+						hotThunkSb.Append("function "); hotThunkSb.Append(tName); hotThunkSb.Append("(")
+						var ti = 0
+						for ti < afn.params.Len() {
+							if ti > 0 { hotThunkSb.Append(",") }
+							hotThunkSb.Append("a"); hotThunkSb.Append(I64ToString(ti))
+							ti += 1
+						}
+						hotThunkSb.Append("){const r="); hotThunkSb.Append(JsIdent(afn.name)); hotThunkSb.Append("(")
+						ti = 0
+						for ti < afn.params.Len() {
+							if ti > 0 { hotThunkSb.Append(",") }
+							let prm = afn.params[ti]
+							let pk = if prm.isVar { ir.IrValKind.Ptr } else { prm.kind }
+							let an = "a" + I64ToString(ti)
+							if JsIsF32(pk) {
+								hotThunkSb.Append("__bits2f32("); hotThunkSb.Append(an); hotThunkSb.Append(")")
+							} else if JsIsFloat(pk) {
+								hotThunkSb.Append("__bits2f64("); hotThunkSb.Append(an); hotThunkSb.Append(")")
+							} else if JsIsBig(pk) {
+								hotThunkSb.Append(JsMaskIntExpr(an, pk))
+							} else {
+								hotThunkSb.Append(JsMaskIntExpr("Number(" + an + ")", pk))
+							}
+							ti += 1
+						}
+						hotThunkSb.Append(");")
+						if JsIsVoid(afn.retKind) {
+							hotThunkSb.Append("return 0n;}\n")
+						} else if JsIsF32(afn.retKind) {
+							hotThunkSb.Append("return __f32bits(r);}\n")
+						} else if JsIsFloat(afn.retKind) {
+							hotThunkSb.Append("return __f64bits(r);}\n")
+						} else if JsIsBig(afn.retKind) {
+							hotThunkSb.Append("return BigInt.asIntN(64,r);}\n")
+						} else {
+							hotThunkSb.Append("return BigInt(r);}\n")
+						}
+					} else {
+						em.data.Emit64LE(0)
+					}
+				} else {
+					em.data.Emit64LE(0)
+				}
+			}
+		}
+
+		em.data.AlignTo(8)
+		let globAddrsAddr = JS_DATA_BASE + em.data.Len()
+		if hotMeta.globals.Len() == 0 {
+			em.data.Emit64LE(0)
+		} else {
+			for g in hotMeta.globals {
+				em.data.Emit64LE(em.dataAddrs.GetOr(g.name, 0))
+			}
+		}
+
+		em.data.AlignTo(8)
+		hotDescAddr = JS_DATA_BASE + em.data.Len()
+		em.data.Emit64LE(abiHashAddr)
+		em.data.Emit64LE(hotMeta.abiHash.Len())
+		em.data.Emit64LE(patchTblAddr)
+		em.data.Emit64LE(hotMeta.hotFuncs.Len())
+		em.data.Emit64LE(aotAddrsAddr)
+		em.data.Emit64LE(hotMeta.aotSyms.Len())
+		em.data.Emit64LE(globAddrsAddr)
+		em.data.Emit64LE(hotMeta.globals.Len())
+	}
+
 	let dataEnd = NatAlignUp(JS_DATA_BASE + em.data.Len(), 16)
 	let stackTop = NatAlignUp(dataEnd + 1048576, 16) // 1 MB stack above static data
 	let heapStart = stackTop
@@ -1090,6 +1275,8 @@ pub fun CompileNativeJsTest(files: List[syntax.FileNode], rtFilesIn: List[syntax
 	sb.Append("function __f2i(x){if(!Number.isFinite(x))return 0n;return BigInt(Math.trunc(x));}\n")
 	sb.Append("function __bits2f32(b){__fdv.setUint32(0,Number(BigInt.asUintN(32,b)),true);return __fdv.getFloat32(0,true);}\n")
 	sb.Append("function __bits2f64(b){__fdv.setBigUint64(0,BigInt.asUintN(64,b),true);return __fdv.getFloat64(0,true);}\n")
+	sb.Append("function __f32bits(f){__fdv.setFloat32(0,f,true);return BigInt(__fdv.getUint32(0,true));}\n")
+	sb.Append("function __f64bits(f){__fdv.setFloat64(0,f,true);return __fdv.getBigInt64(0,true);}\n")
 	sb.Append("function __ld8s(a){return __dv.getInt8(Number(a));}\n")
 	sb.Append("function __ld8u(a){return __u8[Number(a)];}\n")
 	sb.Append("function __ld16s(a){return __dv.getInt16(Number(a),true);}\n")
@@ -1121,12 +1308,22 @@ pub fun CompileNativeJsTest(files: List[syntax.FileNode], rtFilesIn: List[syntax
 	}
 
 	// Emit indirect function table
+	if hotThunkNames.Len() > 0 {
+		sb.Append(hotThunkSb.Build())
+	}
 	sb.Append("const __ftbl=[null")
 	for sym in em.funcSymOrder {
 		sb.Append(",")
 		sb.Append(JsIdent(sym))
 	}
+	for tn in hotThunkNames {
+		sb.Append(",")
+		sb.Append(tn)
+	}
 	sb.Append("];\n")
+	if hotUpdate && em.definedSyms.Has("lin_hot_register_baseline_desc") {
+		sb.Append(JsIdent("lin_hot_register_baseline_desc")); sb.Append("("); sb.Append(I64ToString(hotDescAddr)); sb.Append("n);\n")
+	}
 
 	// ES Module exports
 	sb.Append("export { __mem as memory, __u8 as u8, __dv as dv, __wasm_alloc as alloc")
