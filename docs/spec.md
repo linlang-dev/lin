@@ -91,7 +91,8 @@
   - 闭包由 GC 托管环境并自动按词法作用域捕获外层变量，无需显式 `with(...)` 捕获列表，也不再区分 `once` / `share` / `move` / `escape` 捕获修饰。
 - **分隔符规则**：所有 `{ ... }` 块内（语句块、`struct`、`enum`、`trait`、`def`、`match`、`select`、结构体字面量）换行即分隔，同行使用 `;` 分隔，禁止使用 `,`；所有 `(...)` 与 `[...]` 内统一使用 `,` 分隔（允许尾逗号）。
 - **模块、包、可见性与测试组织**：
-  - **目录即模块（Module）**：同目录内的 `.lin` 文件共同构成一个模块，模块名由目录名自动决定（要求为合法标识符），文件头**不写 `package` 声明**，`import` 声明必须全部位于文件顶部；支持命名空间导入（`import std.os`、`import std.os as o`）与显式选择性导入（`import std.os { Args; Exit as OsExit }`，不支持通配符 `*` 及 `pub import` 重导出）；新增包内跨子目录上下文可见性修饰符 **`internal`**（同 `[package]` 内跨子目录可见、跨包不可见）；`package` 保留给未来的发布产物/包管理单元。
+  - **目录即模块（Module）**：同目录内的 `.lin` 文件共同构成一个模块，模块名由目录名自动决定（要求为合法标识符），文件头**不写 `package` 声明**，`import` 声明必须全部位于文件顶部；支持命名空间导入（`import std.os`、`import std.os as o`）与显式选择性导入（`import std.os { Args; Exit as OsExit }`，不支持通配符 `*` 及 `pub import` 重导出）；新增包内跨子目录上下文可见性修饰符 **`internal`**（同 `[package]` 内跨子目录可见、跨包不可见）。
+  - **依赖版本**写在 `lin.toml` 的 `[dependencies]` 中。`"owner/name" = "^1.2.3"` 按短名导入，`alias = { pkg = "owner/name", version = "1.2.3" }` 按别名导入。同一导入名只能指向同一个包和满足各引用约束的版本。精确版本匹配完整标签，`^` 固定到首个非零分量，`~` 固定主次版本，`*` 选择最高稳定版。`lin.lock` 锁定索引、来源、版本与提交。`lin fetch` 复用匹配的锁，`lin update` 在约束内重新解析。
   - **字段封装与命名规范（按角色分层，不随 `pub` 改变大小写）**：
     - 类型、`trait`、`enum` 变体与函数/方法（无论是否 `pub`）统一使用 `PascalCase`（底层私有 `@Extern` C 符号桩除外）；
     - 结构体字段（无论是否 `pub`）、形参、局部变量与函数值绑定统一使用 `camelCase`；`const` 统一使用 `SCREAMING_SNAKE_CASE`。

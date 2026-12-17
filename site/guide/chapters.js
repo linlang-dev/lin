@@ -616,7 +616,13 @@ export const chapters = [
             { table: [
               ["Command", "Purpose", "Common Example"],
               ["<code>lin init [--bin|--lib|--bare|--shared|--static] [dir]</code>", "Create a new package from a template (<code>lin.toml</code> + <code>src/</code>)", "<code>lin init --lib mylib</code>"],
-              ["<code>lin fetch [dir]</code>", "Clone/update Git dependencies and write <code>lin.lock</code>", "<code>lin fetch</code>"],
+              ["<code>lin search [keyword]</code>", "Search the public catalog", "<code>lin search uuid</code>"],
+              ["<code>lin info &lt;owner/name&gt;</code>", "Inspect the source, license and published versions", "<code>lin info mogud/uuid</code>"],
+              ["<code>lin add &lt;owner/name&gt;</code>", "Add and lock a dependency with optional --version and --as", "<code>lin add mogud/uuid</code>"],
+              ["<code>lin remove &lt;name&gt;</code>", "Remove by import name or full package ID", "<code>lin remove uuid</code>"],
+              ["<code>lin fetch [dir]</code>", "Fetch dependencies using lin.lock first", "<code>lin fetch</code>"],
+              ["<code>lin update [dir]</code>", "Refresh pins within the declared constraints", "<code>lin update</code>"],
+              ["<code>lin publish [dir]</code>", "Check a package and push its version tag. --dry-run only checks", "<code>lin publish --dry-run</code>"],
               ["<code>lin check [target]</code>", "Fast type-check without generating binaries", "<code>lin check --deny-warnings</code>"],
               ["<code>lin build [target]</code>", "Compile native executable, <code>--shared</code>, or <code>--static</code> library", "<code>lin build . -o app</code>"],
               ["<code>lin run [target] [-- args...]</code>", "Compile and execute immediately (host, <code>--target js</code>, or <code>wasm32-wasi</code>)", "<code>lin run main.lin -- --port 8080</code>"],
@@ -670,13 +676,16 @@ export const chapters = [
           id: "manifest-deps",
           h: "Package Management: lin.toml & lin.lock",
           blocks: [
-            { p: "A Lin package is configured by <code>lin.toml</code> in its root directory. Dependencies support <code>owner/name</code> packages from the <a href=\"../../lin-index/\">Lin Static Package Index</a> (with optional package-level aliases to prevent same-name collisions), local paths, remote Git repositories, and platform-specific dependencies:" },
-            { code: "toml", title: "lin.toml (full example)", src: "[package]\nname = \"game_server\"\nversion = \"0.1.0\"\nentry = \"src\"          # optional: defaults to current directory\n# Optional build-mode gates:\n# bare = true          # no GC / no runtime (for core/HAL/MCU)\n# unsafe = true        # implicit unsafe inside package bodies\n# shared = true        # emit .dll / .so / .dylib by default\n# static = true        # emit .a / .lib static library by default\n# no_libc = true       # forbid external C @Extern fallback to libc\n\n[dependencies]\n# 1. Static package index (owner/name): auto-imports as `import log`\n\"alice/log\" = \"1.2.0\"\n# Same-name package from another author using a package-level alias:\nbob_log = { pkg = \"bob/log\", version = \"2.0.0\" }\n\n# 2. Local sibling package\nprotocol = { path = \"../protocol\" }\n\n# 3. Direct Git dependency (pinned by tag, branch, or commit rev)\nmonorepo_pkg = { git = \"https://github.com/example/mono.git\", branch = \"main\", subdir = \"packages/math\" }\n\n# 4. Platform-conditional dependencies\n[target.x86_64-windows.dependencies]\nwin_audio = { path = \"../win_audio\" }" },
+            { p: "Each project has a root <code>lin.toml</code>. Starting with 0.12.0-dev, you can add packages directly from the <a href=\"../../lin-index/\">public index</a>. Package management uses Git to check out sources and curl for HTTP indexes." },
+            { code: "bash", title: "Find and add a package", src: "lin search uuid\nlin info mogud/uuid\nlin add mogud/uuid" },
+            { p: "By default Lin selects the highest stable release and writes a caret requirement. For 0.1.0 this gives <code>&quot;mogud/uuid&quot; = &quot;^0.1.0&quot;</code>. Use <code>lin add mogud/uuid --as ids --version 0.1.0</code> to choose an alias and an exact version. Remove that declaration with <code>lin remove ids</code>." },
+            { code: "toml", title: "lin.toml (full example)", src: "[package]\nname = \"game_server\"\nversion = \"0.1.0\"\nentry = \"src\"          # optional: defaults to src\n# Optional build-mode gates:\n# bare = true          # no GC / no runtime (for core/HAL/MCU)\n# unsafe = true        # implicit unsafe inside package bodies\n# shared = true        # emit .dll / .so / .dylib by default\n# static = true        # emit .a / .lib static library by default\n# no_libc = true       # forbid external C @Extern fallback to libc\n\n[dependencies]\n# 1. Static package index (owner/name): auto-imports as `import log`\n\"mogud/uuid\" = \"^0.1.0\"\n\"alice/log\" = \"1.2.0\"\n# Same-name package from another author using a package-level alias:\nbob_log = { pkg = \"bob/log\", version = \"2.0.0\" }\n\n# 2. Local sibling package\nprotocol = { path = \"../protocol\" }\n\n# 3. Direct Git dependency (pinned by tag, branch, or commit rev)\nmonorepo_pkg = { git = \"https://github.com/example/mono.git\", branch = \"main\", subdir = \"packages/math\" }\n\n# 4. Platform-conditional dependencies\n[target.x86_64-windows.dependencies]\nwin_audio = { path = \"../win_audio\" }" },
             { h3: "Fetching & locking dependencies" },
-            { p: "Run <code>lin fetch</code> to download Git dependencies into <code>.lin/deps/&lt;name&gt;</code> and record exact commit hashes in <code>lin.lock</code>. Always commit <code>lin.lock</code> to Git so your teammates and CI build against the exact same code." },
-            { code: "bash", title: "shell", src: "lin fetch\n# fetched 2 dependencies (writes/updates lin.lock)" },
-            { p: "Once declared in <code>[dependencies]</code>, import a dependency directly by its key name in your <code>.lin</code> files:" },
-            { code: "lin", title: "src/main.lin", src: "import protocol\nimport fast_log as log\n\npub fun Main() -> I64 {\n\tlog.Info(\"server starting\")\n\t0\n}" }
+            { p: "Commit <code>lin.lock</code> and ignore <code>.lin/</code>. Builds and <code>lin fetch</code> use matching pins without reading the index. Git checkouts live under <code>.lin/deps/</code>. Use <code>lin update</code> to refresh the index selections and Git refs. Both commands accept <code>--target</code>." },
+            { p: "<code>1.2.3</code> is exact. <code>^1.2.3</code> accepts upgrades below 2.0.0, <code>^0.2.3</code> below 0.3.0, and <code>^0.0.3</code> stays on 0.0.3. <code>~1.2.3</code> allows patch updates. <code>*</code> selects the highest stable release. Request prereleases explicitly, for example <code>1.2.3-rc.1</code>." },
+            { code: "bash", title: "Review the lockfile after updating", src: "lin fetch\nlin update\ngit diff -- lin.lock" },
+            { p: "Import the short name or the declared alias. This example only needs <code>mogud/uuid</code>." },
+            { code: "lin", title: "src/main.lin", src: "import uuid\n\npub fun Main() -> I64 {\n\tif uuid.IsValid(\"0192f7c0-8f84-7dff-8000-000000000000\") { return 0 }\n\t1\n}" }
           ]
         },
         {
@@ -714,7 +723,13 @@ export const chapters = [
             { table: [
               ["命令", "作用", "常用示例"],
               ["<code>lin init [--bin|--lib|--bare|--shared|--static] [目录]</code>", "按模板初始化新工程（生成 <code>lin.toml</code> 与 <code>src/</code>）", "<code>lin init --lib mylib</code>"],
-              ["<code>lin fetch [目录]</code>", "拉取/更新 Git 依赖并生成 <code>lin.lock</code>", "<code>lin fetch</code>"],
+              ["<code>lin search [关键词]</code>", "搜索包索引", "<code>lin search uuid</code>"],
+              ["<code>lin info &lt;owner/name&gt;</code>", "查看来源、许可证和版本记录", "<code>lin info mogud/uuid</code>"],
+              ["<code>lin add &lt;owner/name&gt;</code>", "写入依赖并锁定版本，可指定 --version 和 --as", "<code>lin add mogud/uuid</code>"],
+              ["<code>lin remove &lt;name&gt;</code>", "按导入名或完整包名移除依赖", "<code>lin remove uuid</code>"],
+              ["<code>lin fetch [dir]</code>", "优先使用 lin.lock 拉取依赖", "<code>lin fetch</code>"],
+              ["<code>lin update [dir]</code>", "在约束允许的范围内更新锁定版本", "<code>lin update</code>"],
+              ["<code>lin publish [dir]</code>", "检查包并推送版本标签，--dry-run 只检查", "<code>lin publish --dry-run</code>"],
               ["<code>lin check [目标]</code>", "快速类型检查，不生成二进制", "<code>lin check --deny-warnings</code>"],
               ["<code>lin build [目标]</code>", "编译为原生可执行文件、<code>--shared</code> 动态库或 <code>--static</code> 静态库", "<code>lin build . -o app</code>"],
               ["<code>lin run [目标] [-- 参数...]</code>", "编译并立即运行（支持宿主、<code>--target js</code> 与 <code>wasm32-wasi</code>）", "<code>lin run main.lin -- --port 8080</code>"],
@@ -768,13 +783,16 @@ export const chapters = [
           id: "manifest-deps",
           h: "包管理：lin.toml 与 lin.lock",
           blocks: [
-            { p: "每个包由根目录的 <code>lin.toml</code> 描述。<code>[dependencies]</code> 支持来自 <a href=\"../../lin-index/\">Lin 静态包索引</a> 的 <code>owner/name</code> 命名空间包（可配合包级别名消除同名冲突）、本地路径依赖、Git 远端依赖以及按目标平台生效的条件依赖：" },
-            { code: "toml", title: "lin.toml（完整配置示例）", src: "[package]\nname = \"game_server\"\nversion = \"0.1.0\"\nentry = \"src\"          # 可选，默认为当前目录\n# 可选构建模式与门禁开关：\n# bare = true          # 无 GC / 无运行时裸跑模式（core / HAL / 单片机）\n# unsafe = true        # 包内函数体默认允许 unsafe 操作\n# shared = true        # 默认输出动态库（.dll / .so / .dylib）\n# static = true        # 默认输出静态库（.a / .lib）\n# no_libc = true       # 禁止因第三方 C @Extern 回退到动态 libc\n\n[dependencies]\n# 1. 静态包索引（owner/name）：源码中默认直接 `import log`\n\"alice/log\" = \"1.2.0\"\n# 同时引入另一位作者的同名库时，用包级别名区分：\nbob_log = { pkg = \"bob/log\", version = \"2.0.0\" }\n\n# 2. 本地同级包依赖\nprotocol = { path = \"../protocol\" }\n\n# 3. Git 远端依赖（支持 tag / branch / rev 与 subdir）\nmonorepo_pkg = { git = \"https://github.com/example/mono.git\", branch = \"main\", subdir = \"packages/math\" }\n\n# 4. 平台条件依赖（仅在对应 --target 下生效）\n[target.x86_64-windows.dependencies]\nwin_audio = { path = \"../win_audio\" }" },
+            { p: "每个包由根目录的 <code>lin.toml</code> 描述。开发版 0.12.0-dev 已支持从 <a href=\"../../lin-index/\">公共索引</a> 直接添加包。包管理使用 Git 检出源码，访问 HTTP 索引时需要 curl。" },
+            { code: "bash", title: "查找和添加依赖", src: "lin search uuid\nlin info mogud/uuid\nlin add mogud/uuid" },
+            { p: "默认选择最高稳定版并写入兼容约束。例如选择 0.1.0 后，<code>lin.toml</code> 写入 <code>&quot;mogud/uuid&quot; = &quot;^0.1.0&quot;</code>。使用 <code>lin add mogud/uuid --as ids --version 0.1.0</code> 可以指定别名和精确版本。<code>lin remove ids</code> 移除该声明。" },
+            { code: "toml", title: "lin.toml（完整配置示例）", src: "[package]\nname = \"game_server\"\nversion = \"0.1.0\"\nentry = \"src\"          # 可选，默认为 src\n# 可选构建模式与门禁开关：\n# bare = true          # 无 GC / 无运行时裸跑模式（core / HAL / 单片机）\n# unsafe = true        # 包内函数体默认允许 unsafe 操作\n# shared = true        # 默认输出动态库（.dll / .so / .dylib）\n# static = true        # 默认输出静态库（.a / .lib）\n# no_libc = true       # 禁止因第三方 C @Extern 回退到动态 libc\n\n[dependencies]\n# 1. 静态包索引（owner/name）：源码中默认直接 `import log`\n\"mogud/uuid\" = \"^0.1.0\"\n\"alice/log\" = \"1.2.0\"\n# 同时引入另一位作者的同名库时，用包级别名区分：\nbob_log = { pkg = \"bob/log\", version = \"2.0.0\" }\n\n# 2. 本地同级包依赖\nprotocol = { path = \"../protocol\" }\n\n# 3. Git 远端依赖（支持 tag / branch / rev 与 subdir）\nmonorepo_pkg = { git = \"https://github.com/example/mono.git\", branch = \"main\", subdir = \"packages/math\" }\n\n# 4. 平台条件依赖（仅在对应 --target 下生效）\n[target.x86_64-windows.dependencies]\nwin_audio = { path = \"../win_audio\" }" },
             { h3: "拉取与锁定依赖" },
-            { p: "执行 <code>lin fetch</code> 会将 Git 依赖检出到 <code>.lin/deps/&lt;包名&gt;</code>，并把精确的 commit SHA 写入 <code>lin.lock</code>。建议将 <code>lin.lock</code> 提交到 Git 仓库，保证团队成员和 CI 拉取到完全一致的版本（同时把 <code>.lin/</code> 加入 <code>.gitignore</code>）。" },
-            { code: "bash", title: "shell", src: "lin fetch\n# fetched 2 dependencies（自动生成/更新 lin.lock）" },
-            { p: "依赖声明好后，在源码里直接按依赖名 <code>import</code> 即可使用：" },
-            { code: "lin", title: "src/main.lin", src: "import protocol\nimport fast_log as log\n\npub fun Main() -> I64 {\n\tlog.Info(\"服务启动中\")\n\t0\n}" }
+            { p: "将 <code>lin.lock</code> 提交到版本库，忽略 <code>.lin/</code>。<code>lin fetch</code> 和构建优先复用匹配的锁。Git 检出缓存在 <code>.lin/deps/</code>，命中锁时无需读取索引。<code>lin update</code> 重新检查索引与 Git 引用。两条命令都支持 <code>--target</code>。" },
+            { p: "<code>1.2.3</code> 精确匹配。<code>^1.2.3</code> 允许升级到 2.0.0 之前，<code>^0.2.3</code> 允许升级到 0.3.0 之前，<code>^0.0.3</code> 保持在 0.0.3。<code>~1.2.3</code> 仅更新补丁版本。<code>*</code> 取最高稳定版。使用预发布版时显式写出版本，例如 <code>1.2.3-rc.1</code>。" },
+            { code: "bash", title: "更新前后检查锁文件", src: "lin fetch\nlin update\ngit diff -- lin.lock" },
+            { p: "通过包的短名或声明的别名导入。下例只依赖 <code>mogud/uuid</code>。" },
+            { code: "lin", title: "src/main.lin", src: "import uuid\n\npub fun Main() -> I64 {\n\tif uuid.IsValid(\"0192f7c0-8f84-7dff-8000-000000000000\") { return 0 }\n\t1\n}" }
           ]
         },
         {
@@ -1073,9 +1091,10 @@ export const chapters = [
           id: "package-index",
           h: "Static Package Index (owner/name)",
           blocks: [
-            { p: "Lin resolves third-party dependencies using the lightweight <code>lin-sparse-index-v1</code> HTTPS static index (<a href=\"../../lin-index/\">mogud/lin-index</a>). Declare dependencies with <code>owner/name</code> shorthand in <code>lin.toml</code>:" },
-            { code: "toml", title: "lin.toml", src: "[dependencies]\n\"alice/log\" = \"1.2.0\"\nbob_log = { pkg = \"bob/log\", version = \"2.0.0\" }" },
-            { code: "bash", title: "Fetch & lock exact commit SHAs", src: "lin fetch\nlin build" }
+            { p: "The <a href=\"../../lin-index/\">public Lin index</a> identifies packages by GitHub <code>owner/name</code>. Commit <code>lin.toml</code> at the root of a public repository. Use the repository name and a SemVer version. The description and license are optional. All dependencies, including target-specific ones, must resolve from the public index." },
+            { code: "toml", title: "lin.toml", src: "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nentry = \"src\"\ndescription = \"A small Lin library\"\nlicense = \"Apache-2.0\"" },
+            { code: "bash", title: "Check and publish", src: "lin publish --dry-run\nlin publish" },
+            { p: "Both commands check the working tree, tags, types and tests. Publishing uses your Git credentials and pushes the exact version tag, such as <code>0.1.0</code>, to origin. Follow the registration link once. After approval the index checks for new tags every 15 minutes. Actions and Pages may take longer. Publish corrections under a new version." }
           ]
         }
       ]
@@ -1107,9 +1126,10 @@ export const chapters = [
           id: "package-index",
           h: "静态包索引（owner/name）",
           blocks: [
-            { p: "Lin 通过轻量级 <code>lin-sparse-index-v1</code> HTTPS 静态包索引（<a href=\"../../lin-index/\">mogud/lin-index</a>）管理第三方库。在 <code>lin.toml</code> 中支持 <code>owner/name</code> 简写与包级别名：" },
-            { code: "toml", title: "lin.toml", src: "[dependencies]\n\"alice/log\" = \"1.2.0\"\nbob_log = { pkg = \"bob/log\", version = \"2.0.0\" }" },
-            { code: "bash", title: "拉取依赖并锁定精确 commit SHA 到 lin.lock", src: "lin fetch\nlin build" }
+            { p: "向 <a href=\"../../lin-index/\">Lin 公共索引</a> 发布时，包名由 GitHub 的 <code>owner/name</code> 确定。在公开仓库根目录提交 <code>lin.toml</code>。包名应与仓库名一致，版本采用 SemVer，描述和许可证可选。包括各平台依赖在内，发布包只能引用公共索引中可解析的依赖。" },
+            { code: "toml", title: "lin.toml", src: "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nentry = \"src\"\ndescription = \"A small Lin library\"\nlicense = \"Apache-2.0\"" },
+            { code: "bash", title: "检查和发布", src: "lin publish --dry-run\nlin publish" },
+            { p: "两条命令都会检查工作区、远端标签、类型和测试。正式发布使用已有 Git 凭据向 origin 推送与版本同名的标签（例如 <code>0.1.0</code>）。首次发布后按提示提交登记申请。审核通过后，索引每 15 分钟检查新标签，实际收录时间取决于 Actions 排队和 Pages 部署。修复已发布版本时请提升版本号并推送新标签。" }
           ]
         }
       ]

@@ -70,7 +70,8 @@ pub fun Main() -> I64 {
 - **开箱即用的一体化工具链与标准库**：
   - `lin build` / `lin run` / `lin patch`：128-bit 内容寻址增量缓存、22 目标交叉编译（支持 `lin run --target js|wasm32-wasi`）与热更补丁工具链
   - `lin test` / `lin bench`：多包并行与缓存测试 `(cached)`（支持 `--target wasm32-wasi` / `--target js`）、多轮统计基准（`Median`、`B/op`、`allocs/op`、`--save` / `--compare`）
-  - `lin init` / `lin fetch` / `lin targets` / `lin clean`：工程模板（`--bin` / `--lib` / `--bare` / `--shared` / `--static`）、`lin.lock` 锁定、目标与能力位查询（`--json`）、缓存清理与 `owner/name` 静态包索引（[`mogud/lin-index`](https://mogud.github.io/lin-index/)）
+  - `lin init`、`lin targets` 和 `lin clean` 分别用于初始化工程、查看目标能力和清理本地构建产物。
+  - 开发版 0.12.0-dev 支持通过 [Lin 包索引](https://mogud.github.io/lin-index/) 查询和安装包。用 `lin search uuid` 搜索，`lin info mogud/uuid` 查详情，`lin add mogud/uuid` 添加依赖。提交 `lin.lock` 后用 `lin fetch` 复现检出，`lin update` 在约束内升级，`lin remove uuid` 移除依赖。公开库先执行 `lin publish --dry-run`，再执行 `lin publish` 并首次登记 GitHub 仓库。访问远端包需要 Git 和 curl。
   - `lin doc` / `lin fmt [--check]` / `lin gen` / `lin lsp`：离线 API 文档生成、递归格式化与 CI 校验、代码生成与内置 LSP（含 VS Code 扩展）
   - **实用 `std` 标准库**：`std.hot`、`std.http`、`std.net`（TCP/UDP + 纯 Lin DNS）、`std.cli`、`std.log`、`std.sync`（`Once`/`Lazy`/`WaitGroup`）、`std.json`、`std.encoding`、`std.hash`、`std.fs`、`std.path`、`std.time`、`std.rand`、`std.testing`（完整示例见 [`examples/static_server`](examples/static_server)）
   - **调试与观测**：源码高亮诊断、三端 DWARF v4（`gdb` / `lldb`）、`LIN_GCTRACE=1`、`LIN_HEAPPROF` / `LIN_CPUPROF`、`--race` 与 `std.runtime.DumpTasks()`。

@@ -1,0 +1,425 @@
+//! Package management commands. Manifest edits affect only the root dependency table.
+@file:When(BuildTarget.OS == .Windows || BuildTarget.IS_UNIX)
+
+import std.fs
+import std.json
+import std.strings
+import target
+
+fun PackageError(message: String) -> I64 {
+	Println("lin: " + message)
+	1
+}
+
+fun PackageUsage(cmd: String) -> I64 {
+	Println("lin " + cmd + ": 参数无效，请查看 lin help " + cmd)
+	2
+}
+
+fun FetchPackages(dir: String, spec: target.TargetSpec, update: Bool, depth: I64) -> I64 {
+	if depth > 32 { return PackageError("工作区嵌套过深，请检查 members") }
+	let m = LoadManifest(dir)
+	if !m.found { return PackageError("未找到 " + JoinRel(dir, "lin.toml")) }
+	if m.hasPackage || m.depSpecs.Len() > 0 || m.targetDeps.Len() > 0 {
+		let paths = match ResolveManifestDeps(dir, m, spec, update) {
+			.Some(p) => p
+			.None => return 1
+		}
+		let action = if update { "updated" } else { "fetched" }
+		Println(action + " " + I64ToString(paths.Len()) + " dependencies (" + dir + ")")
+	}
+	for member in m.members {
+		if FetchPackages(JoinRel(dir, member), spec, update, depth + 1) != 0 { return 1 }
+	}
+	0
+}
+
+fun ShowPackages(cmd: String, query: String) -> I64 {
+	let m = LoadManifest(".")
+	let registry = RegistryUrl(m, "")
+	if cmd == "info" && IndexBucketPath(query) == "" { return PackageUsage(cmd) }
+	let catalog = json.JsonValue.Parse(ReadRegistry(".", registry, "index.json"))
+	var found = false
+	match *catalog.Get("packages") {
+		.Arr(packages) => {
+			for pkg in packages {
+				let id = JsonStrField(pkg, "name")
+				if IndexBucketPath(id) == "" { continue }
+				let desc = JsonStrField(pkg, "description")
+				let zh = JsonStrField(pkg, "description_zh")
+				if cmd == "info" {
+					if id != query { continue }
+				} else if !(id + " " + desc + " " + zh).ToLower().Contains(query.ToLower()) {
+					continue
+				}
+				found = true
+				Println(id + " " + JsonStrField(pkg, "vers") + "  " + if zh != "" { zh } else { desc })
+				if cmd == "info" {
+					let license = JsonStrField(pkg, "license")
+					if license != "" { Println("license: " + license) }
+					Println(JsonStrField(pkg, "git"))
+				}
+			}
+		}
+		_ => {
+			if cmd == "search" { return PackageError("无法读取包目录 " + registry + "/index.json") }
+		}
+	}
+	if cmd == "info" {
+		let entries = match ParseIndex(ReadRegistry(".", registry, query), query) {
+			.Some(values) => values
+			.None => return PackageError("无法读取版本列表 " + query)
+		}
+		if !found { Println(query) }
+		for e in entries {
+			Println("  " + e.vers + "  " + if e.path != "" { e.path } else { e.rev })
+		}
+	} else if !found { Println("未找到匹配的包") }
+	0
+}
+
+fun DependencyLine(pkg: String, name: String, req: String) -> String {
+	if name == SplitPkgShortName(pkg) { return "\"" + pkg + "\" = \"" + req + "\"" }
+	name + " = { pkg = \"" + pkg + "\", version = \"" + req + "\" }"
+}
+
+// Preserve all unrelated lines, comments, generators and target-specific dependencies.
+fun EditDependencies(src: String, name: String, insert: String) -> ?String {
+	var inDeps = false
+	var at = -1
+	var pos = 0
+	var start = -1
+	var end = -1
+	for pos < src.Len() {
+		let lineStart = pos
+		for pos < src.Len() && src.ByteAt(pos) != 10 { pos += 1 }
+		let raw = src.Slice(lineStart, pos)
+		let line = StripComment(raw).Trim()
+		if pos < src.Len() { pos += 1 }
+		if line.StartsWith("[") {
+			inDeps = line == "[dependencies]"
+			if inDeps {
+				if at != -1 { return .None }
+				at = pos
+			}
+		} else if inDeps && raw.Trim().StartsWith("#") {
+			at = pos
+		} else if inDeps && line != "" {
+			let eq = line.IndexOf("=")
+			if eq <= 0 { return .None }
+			let key = UnquoteTomlString(line.Slice(0, eq))
+			if SplitPkgShortName(key) == name {
+				if start >= 0 { return .None }
+				start = lineStart
+				end = pos
+			}
+			at = pos
+		}
+	}
+	if insert == "" {
+		if start < 0 { return .None }
+		return .Some(src.Slice(0, start) + src.Slice(end, src.Len()))
+	}
+	if start >= 0 { return .None }
+	let nl = if src.EndsWith("\n") { "" } else { "\n" }
+	if at < 0 { return .Some(src + nl + "\n[dependencies]\n" + insert + "\n") }
+	let sep = if at == src.Len() { nl } else { "" }
+	.Some(src.Slice(0, at) + sep + insert + "\n" + src.Slice(at, src.Len()))
+}
+
+fun WriteDependencies(dir: String, before: String, after: String, lock: Map[String, LockEntry], changed: Bool) -> Bool {
+	let path = JoinRel(dir, "lin.toml")
+	if fs.ReadText(path) != before || !fs.WriteText(path, after) { return false }
+	if changed && !SaveLockfile(dir, lock) {
+		if !fs.WriteText(path, before) { Println("无法恢复 " + path) }
+		return false
+	}
+	true
+}
+
+fun AddPackage(dir: String, pkg: String, alias: String, req: String) -> I64 {
+	if IndexBucketPath(pkg) == "" || req != "" && !ValidRequirement(req) { return PackageUsage("add") }
+	let name = if alias == "" { SplitPkgShortName(pkg) } else { alias }
+	if !ValidComponent(name, true) || name == "std" || name == "core" { return PackageError("无效的导入名，请用 --as 指定别名") }
+	let before = fs.ReadText(JoinRel(dir, "lin.toml"))
+	let m = ParseManifest(before)
+	if !m.hasPackage { return PackageError("请在含 [package] 的项目中添加依赖") }
+	if m.depSpecs.Has(name) || name == m.name { return PackageError("名称已占用，请用 --as 指定别名 " + name) }
+	for group in m.targetDeps {
+		if group.depSpecs.Has(name) { return PackageError("名称与目标平台依赖冲突 " + name) }
+	}
+	let request = if req == "" { "*" } else { req }
+	let dep = ParseDepSpec(name, "{ pkg = \"" + pkg + "\", version = \"" + request + "\" }")
+	m.depSpecs.Set(name, dep)
+	let plan = match ResolveDependencies(dir, m, target.HostTargetSpec(), false) {
+		.Some(p) => p
+		.None => return 1
+	}
+	let selected = plan.versions.GetOr(name, "")
+	if selected == "" { return PackageError("无法选择版本 " + pkg) }
+	let constraint = if req == "" { "^" + selected } else { req }
+	if req == "" && plan.lock.Has(name) {
+		var item = plan.lock.GetOr(name, EmptyLockEntry())
+		item.requested = "version:" + constraint
+		plan.lock.Set(name, item)
+	}
+	let line = DependencyLine(pkg, name, constraint)
+	let after = match EditDependencies(before, name, line) {
+		.Some(text) => text
+		.None => return PackageError("无法编辑 [dependencies]")
+	}
+	if !WriteDependencies(dir, before, after, plan.lock, plan.changed) { return PackageError("无法保存依赖") }
+	Println("added " + pkg + "@" + selected + " as " + name + " (" + constraint + ")")
+	0
+}
+
+// Removing a declaration must work offline. Walk the manifests already cached
+// for the remaining packages, including targets other than the current host.
+fun RetainDependencies(dir: String, m: Manifest, lock: Map[String, LockEntry]) -> Bool {
+	let reachable: Set[String] = []
+	let pending: List[Manifest] = [m]
+	var i = 0
+	for i < pending.Len() {
+		let pkg = pending[i]
+		i += 1
+		let groups: List[Map[String, DepSpec]] = [pkg.depSpecs]
+		for group in pkg.targetDeps { groups.Push(group.depSpecs) }
+		for specs in groups {
+			for name, dep in specs {
+				if dep.path != "" || reachable.Has(name) { continue }
+				reachable.Add(name)
+				if !dep.IsIndex() || !lock.Has(name) { continue }
+				let entry = lock.GetOr(name, EmptyLockEntry())
+				if !ValidComponent(name, true) || !ValidSubdir(entry.subdir) { return false }
+				let child = LoadManifest(JoinRel(JoinRel(dir, dep.LocalRelPath()), entry.subdir))
+				if !child.hasPackage { return false }
+				pending.Push(child)
+			}
+		}
+	}
+	let stale: List[String] = []
+	for name, _ in lock {
+		if !reachable.Has(name) { stale.Push(name) }
+	}
+	for name in stale { _ = lock.Delete(name) }
+	stale.Len() > 0
+}
+
+fun RemovePackage(dir: String, query: String) -> I64 {
+	let before = fs.ReadText(JoinRel(dir, "lin.toml"))
+	let m = ParseManifest(before)
+	var name = ""
+	for key, dep in m.depSpecs {
+		if key == query || dep.pkg == query && query != "" {
+			if name != "" { return PackageError("包有多个别名，请指定要删除的别名") }
+			name = key
+		}
+	}
+	if name == "" { return PackageError("未找到依赖 " + query) }
+	let after = match EditDependencies(before, name, "") {
+		.Some(text) => text
+		.None => return PackageError("无法编辑 [dependencies]")
+	}
+	let lock = LoadLockfile(dir)
+	let changed = RetainDependencies(dir, ParseManifest(after), lock)
+	if !WriteDependencies(dir, before, after, lock, changed) { return PackageError("无法保存依赖") }
+	Println("removed " + name)
+	0
+}
+
+fun GithubPackage(remote: String) -> String {
+	var path = ""
+	for prefix in ["https://github.com/", "git@github.com:", "ssh://git@github.com/"] {
+		if remote.StartsWith(prefix) { path = remote.Slice(prefix.Len(), remote.Len()) }
+	}
+	if path.EndsWith(".git") { path = path.Slice(0, path.Len() - 4) }
+	IndexBucketPath(path.ToLower())
+}
+
+fun PublicDependencies(deps: Map[String, DepSpec]) -> Bool {
+	for name, dep in deps {
+		if !dep.IsIndex() || !ValidComponent(name, true) || name == "std" || name == "core" || IndexBucketPath(dep.pkg) == "" || !ValidRequirement(dep.version) || dep.registry != "" {
+			Println("不可发布的依赖 " + name + "，请使用公共索引中的 owner/name 和版本约束")
+			return false
+		}
+	}
+	true
+}
+
+// A host type check alone cannot validate dependencies of other targets.
+fun CheckPublishedDependencies(dir: String, m: Manifest, pkg: String) -> Bool {
+	let groups: List[Map[String, DepSpec]] = [m.depSpecs]
+	for group in m.targetDeps { groups.Push(group.depSpecs) }
+	let checked: Set[String] = []
+	for deps in groups {
+		if !PublicDependencies(deps) { return false }
+		for _, dep in deps {
+			let key = dep.pkg + "@" + dep.version
+			if checked.Has(key) { continue }
+			if dep.pkg == pkg {
+				Println("包不能依赖自身 " + pkg)
+				return false
+			}
+			var source = dep
+			source.registry = PUBLIC_INDEX
+			if let .None = SelectIndexedSource(dir, m, source, EmptyLockEntry(), false) {
+				Println("公共索引无法解析 " + key)
+				return false
+			}
+			checked.Add(key)
+		}
+	}
+	true
+}
+
+fun GitText(dir: String, args: List[String]) -> ?String {
+	let full: List[String] = ["-C", dir]
+	for a in args { full.Push(a) }
+	match ToolOutput("git", full) {
+		.Some(text) => .Some(text.Trim())
+		.None => .None
+	}
+}
+
+fun CleanHead(dir: String) -> String {
+	let status = match GitText(dir, ["status", "--porcelain", "--untracked-files=all", "--", ".", ":(exclude).lin"]) {
+		.Some(text) => text
+		.None => return ""
+	}
+	if status != "" { return "" }
+	match GitText(dir, ["rev-parse", "--verify", "HEAD"]) {
+		.Some(rev) => rev
+		.None => ""
+	}
+}
+
+// An annotated tag has a tag object SHA and a separate peeled commit SHA.
+fun RemoteTagCommit(lines: String, tag: String) -> String {
+	var rev = ""
+	for line in lines.Split("\n") {
+		let pair = line.Trim().Split("\t")
+		if pair.Len() != 2 { continue }
+		if pair[1] == tag + "^{}" { return pair[0] }
+		if pair[1] == tag { rev = pair[0] }
+	}
+	rev
+}
+
+fun PublishPackage(exe: String, dir: String, dryRun: Bool) -> I64 {
+	let m = LoadManifest(dir)
+	if !m.hasPackage || !m.explicitVersion || !MatchesVersion(m.version, m.version) {
+		return PackageError("lin.toml 必须声明 [package] 和完整的 SemVer 版本")
+	}
+	if !ValidComponent(m.name, false) || m.indexUrl != "" || !ValidSubdir(m.entry) && m.entry != "." || m.entry == "" {
+		return PackageError("发布需要合法包名、仓库内的入口和默认公共索引")
+	}
+	if m.dependencyError != "" { return PackageError(m.dependencyError) }
+	let prefix = match GitText(dir, ["rev-parse", "--show-prefix"]) {
+		.Some(s) => s
+		.None => return PackageError("发布需要 Git 仓库")
+	}
+	let tracked = match GitText(dir, ["ls-files", "--", "lin.toml"]) { .Some(s) => s; .None => "" }
+	if prefix != "" || tracked != "lin.toml" {
+		return PackageError("请在 Git 仓库根目录提交 lin.toml 后发布")
+	}
+	let sources = match GitText(dir, ["ls-files", "--", m.entry]) { .Some(s) => s; .None => "" }
+	if !sources.Contains(".lin\n") && !sources.EndsWith(".lin") {
+		return PackageError("入口目录下没有提交的 Lin 源码")
+	}
+	let origin = match GitText(dir, ["config", "--get", "remote.origin.url"]) {
+		.Some(s) => s
+		.None => return PackageError("缺少 origin")
+	}
+	let pkg = GithubPackage(origin)
+	if pkg == "" || SplitPkgShortName(pkg) != m.name {
+		return PackageError("origin 必须指向与包同名的 GitHub 仓库")
+	}
+	if !CheckPublishedDependencies(dir, m, pkg) { return 1 }
+	let head = CleanHead(dir)
+	if !ValidCommit(head) { return PackageError("请先提交工作区改动") }
+	let tag = "refs/tags/" + m.version
+	let local = match GitText(dir, ["tag", "--list", m.version]) {
+		.Some(s) => s
+		.None => return PackageError("无法检查本地标签")
+	}
+	if local != "" {
+		let rev = match GitText(dir, ["rev-parse", "--verify", tag + "^{commit}"]) {
+			.Some(s) => s
+			.None => return PackageError("本地标签未指向提交")
+		}
+		if rev != head { return PackageError("本地标签已指向其他提交 " + m.version) }
+	}
+	let remote = match GitText(dir, ["ls-remote", "--tags", "--", origin, tag, tag + "^{}"]) {
+		.Some(s) => RemoteTagCommit(s, tag)
+		.None => return PackageError("无法检查远端标签")
+	}
+	if remote != "" && remote != head { return PackageError("远端标签已指向其他提交 " + m.version) }
+	Println("checking " + pkg + "@" + m.version + " " + head)
+	if !RunTool(exe, ["check", dir], "") || !RunTool(exe, ["test", dir, "--no-cache"], "") {
+		return PackageError("检查或测试失败，未发布")
+	}
+	if CleanHead(dir) != head { return PackageError("检查期间提交或工作区发生变化，未发布") }
+	if dryRun {
+		Println("dry-run passed: " + pkg + " " + tag + " (no tag created or pushed)")
+		return 0
+	}
+	if remote == "" {
+		if !RunTool("git", ["-C", dir, "push", "--no-follow-tags", "--", origin, head + ":" + tag], "") {
+			return PackageError("推送版本标签失败")
+		}
+	}
+	if local == "" && !RunTool("git", ["-C", dir, "tag", m.version, head], "") {
+		return PackageError("远端标签已存在，但无法创建本地标签")
+	}
+	Println("tagged " + pkg + "@" + m.version + " " + head)
+	Println("已登记的包将由 lin-index 自动同步。首次登记请提交申请")
+	Println("https://github.com/mogud/lin-index/issues/new?title=Register%20" + pkg + "&body=https%3A%2F%2Fgithub.com%2F" + pkg)
+	0
+}
+
+pub fun RunPackageCommand(args: List[String]) -> I64 {
+	let cmd = args[1]
+	let positional: List[String] = []
+	var req = ""
+	var alias = ""
+	var targetName = ""
+	var dryRun = false
+	var i = 2
+	for i < args.Len() {
+		let opt = args[i]
+		i += 1
+		if !opt.StartsWith("-") && opt != "" {
+			positional.Push(opt)
+		} else if opt == "--dry-run" && cmd == "publish" && !dryRun {
+			dryRun = true
+		} else if i < args.Len() && !args[i].StartsWith("-") && args[i] != "" {
+			if cmd == "add" && opt == "--version" && req == "" {
+				req = args[i]
+			} else if cmd == "add" && opt == "--as" && alias == "" {
+				alias = args[i]
+			} else if (cmd == "fetch" || cmd == "update") && opt == "--target" && targetName == "" {
+				targetName = args[i]
+			} else { return PackageUsage(cmd) }
+			i += 1
+		} else { return PackageUsage(cmd) }
+	}
+	if cmd == "add" || cmd == "remove" {
+		if positional.Len() < 1 || positional.Len() > 2 { return PackageUsage(cmd) }
+		let dir = if positional.Len() == 2 { positional[1] } else { "." }
+		if cmd == "add" { return AddPackage(dir, positional[0], alias, req) }
+		return RemovePackage(dir, positional[0])
+	}
+	if positional.Len() > 1 { return PackageUsage(cmd) }
+	let arg = if positional.Len() == 1 { positional[0] } else { "" }
+	if cmd == "search" || cmd == "info" { return ShowPackages(cmd, arg) }
+	let dir = if arg == "" { "." } else { arg }
+	if cmd == "publish" { return PublishPackage(args[0], dir, dryRun) }
+	var spec = target.HostTargetSpec()
+	if targetName != "" {
+		spec = match target.ParseTargetSpec(targetName) {
+			.Some(s) => s
+			.None => return PackageUsage(cmd)
+		}
+	}
+	FetchPackages(dir, spec, cmd == "update", 0)
+}

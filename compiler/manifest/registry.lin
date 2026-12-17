@@ -1,0 +1,355 @@
+//! Host-side dependency resolution. Read the lock before consulting a registry.
+@file:When(BuildTarget.OS == .Windows || BuildTarget.IS_UNIX)
+
+import std.fs
+import std.os
+import std.time
+import std.json
+import std.strings
+import target
+
+const PUBLIC_INDEX: String = "https://mogud.github.io/lin-index"
+
+fun ValidComponent(name: String, alias: Bool) -> Bool {
+	if name == "" || name.Len() > 64 { return false }
+	var i = 0
+	for i < name.Len() {
+		let c = name.ByteAt(i)
+		let letter = c >= b'a' && c <= b'z' || alias && c >= b'A' && c <= b'Z'
+		let digit = c >= b'0' && c <= b'9'
+		if alias {
+			if !letter && c != b'_' && !(i > 0 && digit) { return false }
+		} else if !letter && !digit && !(i > 0 && (c == b'_' || c == b'-')) { return false }
+		i += 1
+	}
+	true
+}
+
+pub fun IndexBucketPath(pkgId: String) -> String {
+	let parts = pkgId.Split("/")
+	if parts.Len() != 2 || !ValidComponent(parts[0], false) || !ValidComponent(parts[1], false) { return "" }
+	pkgId
+}
+
+fun ValidCommit(rev: String) -> Bool {
+	if rev.Len() != 40 { return false }
+	var i = 0
+	for i < rev.Len() {
+		let c = rev.ByteAt(i)
+		if !(c >= b'0' && c <= b'9' || c >= b'a' && c <= b'f') { return false }
+		i += 1
+	}
+	true
+}
+
+fun SafeArgument(s: String) -> Bool {
+	var i = 0
+	for i < s.Len() {
+		let c = s.ByteAt(i)
+		if c < 32 || c == 127 || c == b'"' { return false }
+		i += 1
+	}
+	os.HostOS() != "windows" || !s.Contains("%") && !s.Contains("!")
+}
+
+// os.RunCmd currently uses the host shell. Never concatenate raw metadata into it.
+fun Quoted(s: String) -> String {
+	if os.HostOS() != "windows" { return "'" + s.Replace("'", "'\\''") + "'" }
+	var end = s.Len()
+	for end > 0 && s.ByteAt(end - 1) == b'\\' { end -= 1 }
+	"\"" + s + s.Slice(end, s.Len()) + "\""
+}
+
+fun RunTool(tool: String, args: List[String], output: String) -> Bool {
+	if !SafeArgument(tool) || !SafeArgument(output) { return false }
+	let sb = StringBuilder.New()
+	sb.Append(Quoted(tool))
+	for arg in args {
+		if !SafeArgument(arg) { return false }
+		sb.Append(" " + Quoted(arg))
+	}
+	if output != "" { sb.Append(" > " + Quoted(output)) }
+	let cmd = sb.Build()
+	if os.HostOS() == "windows" { return os.RunCmd("\"" + cmd + "\"") == 0 }
+	os.RunCmd(cmd) == 0
+}
+
+fun ToolOutput(tool: String, args: List[String]) -> ?String {
+	_ = fs.EnsureDir(".lin/tmp")
+	let out = ".lin/tmp/pkg_" + I64ToString(time.NowNanos()) + ".tmp"
+	let ok = RunTool(tool, args, out)
+	let text = fs.ReadText(out)
+	_ = fs.Remove(out)
+	if !ok { return .None }
+	.Some(text)
+}
+
+fun RegistryUrl(m: Manifest, registry: String) -> String {
+	if registry != "" { return registry }
+	if m.indexUrl != "" { return m.indexUrl }
+	let env = os.Env("LIN_INDEX_URL")
+	if env != "" { return env }
+	PUBLIC_INDEX
+}
+
+fun RemoteRegistry(url: String) -> Bool {
+	url.StartsWith("http://") || url.StartsWith("https://")
+}
+
+fun ReadRegistry(projectDir: String, url: String, file: String) -> String {
+	if file != "index.json" && IndexBucketPath(file) == "" { return "" }
+	let base = if url.EndsWith("/") { url.Slice(0, url.Len() - 1) } else { url }
+	let full = base + "/" + file
+	if RemoteRegistry(url) {
+		let protocols = if url.StartsWith("https://") { "=https" } else { "=http,https" }
+		match ToolOutput("curl", ["-q", "-fsSL", "--max-time", "30", "--proto", protocols, "--", full]) {
+			.Some(text) => text
+			.None => ""
+		}
+	} else {
+		if full.StartsWith("/") || full.StartsWith("\\") || full.Len() >= 2 && full.ByteAt(1) == b':' {
+			return fs.ReadText(full)
+		}
+		fs.ReadText(JoinRel(projectDir, full))
+	}
+}
+
+pub struct IndexEntry {
+	pub name: String
+	pub vers: String
+	pub git: String
+	pub rev: String
+	pub subdir: String
+	pub path: String
+}
+
+fun JsonStrField(obj: ^json.JsonValue, key: String) -> String {
+	match *obj.Get(key) {
+		.Str(s) => s
+		_ => ""
+	}
+}
+
+fun ParseIndex(jsonl: String, pkg: String) -> ?List[IndexEntry] {
+	let entries: List[IndexEntry] = []
+	let seen: Set[String] = []
+	for raw in jsonl.Split("\n") {
+		let line = raw.Trim()
+		if line == "" { continue }
+		let obj = json.JsonValue.Parse(line)
+		let entry = IndexEntry{
+			name: JsonStrField(obj, "name")
+			vers: JsonStrField(obj, "vers")
+			git: JsonStrField(obj, "git")
+			rev: JsonStrField(obj, "rev")
+			subdir: JsonStrField(obj, "subdir")
+			path: JsonStrField(obj, "path")
+		}
+		if IndexBucketPath(entry.name) == "" || pkg != "" && entry.name != pkg { return .None }
+		if entries.Len() > 0 && entry.name != entries[0].name { return .None }
+		if seen.Has(entry.vers) || !MatchesVersion(entry.vers, entry.vers) { return .None }
+		if (entry.path == "") == (entry.git == "") { return .None }
+		seen.Add(entry.vers)
+		entries.Push(entry)
+	}
+	if entries.Len() == 0 { return .None }
+	.Some(entries)
+}
+
+fun SelectVersion(entries: List[IndexEntry], req: String) -> ?IndexEntry {
+	var best: ?IndexEntry = .None
+	for entry in entries {
+		let ver = match ParseVersion(entry.vers) { .Some(v) => v; .None => return .None }
+		if !ver.Matches(req) { continue }
+		if let .Some(prev) = best {
+			let current = match ParseVersion(prev.vers) { .Some(v) => v; .None => return .None }
+			let cmp = ver.Compare(current)
+			// Equal precedence (build metadata): prefer the lexically smallest full tag.
+			if cmp < 0 || cmp == 0 && entry.vers >= prev.vers { continue }
+		}
+		best = .Some(entry)
+	}
+	best
+}
+
+pub fun ParseIndexJsonl(jsonl: String, wantVersion: String) -> ?IndexEntry {
+	match ParseIndex(jsonl, "") {
+		.Some(entries) => SelectVersion(entries, wantVersion)
+		.None => .None
+	}
+}
+
+fun ValidSubdir(path: String) -> Bool {
+	if path == "" { return true }
+	if !SafeArgument(path) || path.Contains("\\") || path.Contains(":") { return false }
+	for part in path.Split("/") {
+		if part == "" || part == "." || part == ".." || part.ToLower() == ".git" { return false }
+	}
+	true
+}
+
+fun ValidSource(git: String, registry: String, pkg: String) -> Bool {
+	if git == "" || !SafeArgument(git) || git.StartsWith("-") || git.Contains("::") { return false }
+	if pkg == "" || !RemoteRegistry(registry) { return true }
+	if registry == PUBLIC_INDEX || registry == PUBLIC_INDEX + "/" {
+		return git == "https://github.com/" + pkg + ".git"
+	}
+	git.StartsWith("https://") || registry.StartsWith("http://") && git.StartsWith("http://")
+}
+
+fun SelectIndexedSource(dir: String, m: Manifest, dep: DepSpec, locked: LockEntry, update: Bool) -> ?IndexEntry {
+	let registry = RegistryUrl(m, dep.registry)
+	if IndexBucketPath(dep.pkg) == "" || !ValidRequirement(dep.version) || !SafeArgument(registry) { return .None }
+	let sameSource = locked.pkg == dep.pkg && locked.registry == registry
+	if !update && sameSource && locked.requested == dep.RequestedRef() && MatchesVersion(locked.version, dep.version) {
+		if !ValidCommit(locked.rev) || !ValidSource(locked.git, registry, dep.pkg) || !ValidSubdir(locked.subdir) { return .None }
+		return .Some(IndexEntry{ name: dep.pkg; vers: locked.version; git: locked.git; rev: locked.rev; subdir: locked.subdir; path: "" })
+	}
+	let raw = ReadRegistry(dir, registry, dep.pkg)
+	let entries = match ParseIndex(raw, dep.pkg) { .Some(values) => values; .None => return .None }
+	var foundLock = false
+	for e in entries {
+		if e.path != "" {
+			if RemoteRegistry(registry) || e.rev != "" || e.subdir != "" { return .None }
+		} else if !ValidSource(e.git, registry, dep.pkg) || !ValidCommit(e.rev) || !ValidSubdir(e.subdir) {
+			return .None
+		}
+		if sameSource && e.vers == locked.version {
+			foundLock = e.rev == locked.rev && e.git == locked.git && e.subdir == locked.subdir
+		}
+	}
+	if sameSource && locked.version != "" && !foundLock {
+		Println("PKG006: 索引中的已锁定版本消失或被改写 " + dep.pkg + "@" + locked.version)
+		return .None
+	}
+	SelectVersion(entries, dep.version)
+}
+
+// Fetch only the requested ref, detach at the selected commit and use Git's own
+// detached HEAD for a warm checkout. Never follow stale origin or local branches.
+fun Checkout(dir: String, name: String, git: String, ref: String) -> String {
+	let repo = JoinRel(dir, ".lin/deps/" + name)
+	let gitDir = repo + "/.git"
+	if !ValidComponent(name, true) || !SafeArgument(repo) || ref.StartsWith("-") || !SafeArgument(ref) { return "" }
+	if !fs.IsDirectory(gitDir) {
+		_ = fs.EnsureDir(JoinRel(dir, ".lin/deps"))
+		if !RunTool("git", ["init", "--quiet", "--", repo], "") { return "" }
+	}
+	let current = fs.ReadText(gitDir + "/HEAD").Trim()
+	if ValidCommit(ref) && current == ref { return current }
+	if !RunTool("git", ["--git-dir=" + gitDir, "fetch", "--quiet", "--no-tags", "--", git, ref], "") { return "" }
+	if !RunTool("git", ["-C", repo, "checkout", "--quiet", "--detach", "FETCH_HEAD", "--"], "") { return "" }
+	let rev = fs.ReadText(gitDir + "/HEAD").Trim()
+	if !ValidCommit(rev) || ValidCommit(ref) && rev != ref { return "" }
+	rev
+}
+
+struct Resolution {
+	paths: Map[String, String]
+	versions: Map[String, String]
+	lock: Map[String, LockEntry]
+	changed: Bool
+}
+
+fun ResolveDependencies(dir: String, m: Manifest, spec: target.TargetSpec, update: Bool) -> ?Resolution {
+	if m.dependencyError != "" { Println("PKG001: " + m.dependencyError); return .None }
+	let paths: Map[String, String] = [:]
+	let versions: Map[String, String] = [:]
+	let pending: List[DepSpec] = []
+	for _, root in m.DepSpecsForTarget(spec) { pending.Push(root) }
+	if pending.Len() == 0 { return .Some(Resolution{ paths: paths; versions: versions; lock: [:]; changed: false }) }
+	let lock = LoadLockfile(dir)
+	var changed = false
+	var cursor = 0
+	for cursor < pending.Len() {
+		let dep = pending[cursor]
+		cursor += 1
+		let name = dep.name
+		// Lin imports have one binding per alias. A transitive use must agree
+		// with the package and version already selected for this binding.
+		if paths.Has(name) {
+			let selected = lock.GetOr(name, EmptyLockEntry())
+			if !versions.Has(name) || selected.pkg != dep.pkg || selected.registry != RegistryUrl(m, dep.registry) || !MatchesVersion(selected.version, dep.version) {
+				Println("PKG007: 导入名 " + name + " 与依赖 " + dep.pkg + "@" + dep.version + " 冲突")
+				return .None
+			}
+			continue
+		}
+		if dep.path != "" {
+			paths.Set(name, dep.path)
+			continue
+		}
+		let old = lock.GetOr(name, EmptyLockEntry())
+		var item = LockEntry{ name: name; git: dep.git; requested: dep.RequestedRef(); rev: ""; subdir: dep.subdir }
+		var ref = dep.CheckoutRef()
+		if dep.IsIndex() {
+			let entry = match SelectIndexedSource(dir, m, dep, old, update) {
+				.Some(e) => e
+				.None => {
+					Println("PKG005: 无法从索引解析 " + dep.pkg + "@" + dep.version)
+					return .None
+				}
+			}
+			versions.Set(name, entry.vers)
+			if entry.path != "" {
+				paths.Set(name, entry.path)
+				continue
+			}
+			item.pkg = dep.pkg
+			item.registry = RegistryUrl(m, dep.registry)
+			item.version = entry.vers
+			item.git = entry.git
+			item.subdir = entry.subdir
+			ref = entry.rev
+		} else if !update && old.git == dep.git && old.requested == item.requested && ValidCommit(old.rev) {
+			ref = old.rev
+		}
+		if !ValidSource(item.git, item.registry, item.pkg) || !ValidSubdir(item.subdir) || !SafeArgument(item.requested) {
+			Println("PKG002: 无效的 Git 依赖 " + name)
+			return .None
+		}
+		item.rev = Checkout(dir, name, item.git, ref)
+		if item.rev == "" {
+			Println("PKG003: 无法检出依赖 " + name + " 的版本 " + ref)
+			return .None
+		}
+		let path = JoinRel(".lin/deps/" + name, item.subdir)
+		paths.Set(name, path)
+		if item.pkg != "" {
+			let child = LoadManifest(JoinRel(dir, path))
+			if !child.hasPackage || child.name != SplitPkgShortName(item.pkg) || child.version != item.version || !child.explicitVersion || child.indexUrl != "" || child.dependencyError != "" {
+				Println("PKG008: 检出包的 lin.toml 与索引不符 " + item.pkg + "@" + item.version)
+				return .None
+			}
+			let children = child.DepSpecsForTarget(spec)
+			if !PublicDependencies(children) { return .None }
+			for _, nested in children {
+				var next = nested
+				next.registry = item.registry
+				pending.Push(next)
+			}
+		}
+		if old.rev != item.rev || old.requested != item.requested || old.git != item.git || old.subdir != item.subdir || old.pkg != item.pkg || old.version != item.version || old.registry != item.registry {
+			if update {
+				let previous = if old.version != "" { old.version } else { old.rev }
+				let next = if item.version != "" { item.version } else { item.rev }
+				Println(name + " " + if previous == "" { next } else { previous + " -> " + next })
+			}
+			changed = true
+			lock.Set(name, item)
+		}
+	}
+	.Some(Resolution{ paths: paths; versions: versions; lock: lock; changed: changed })
+}
+
+pub fun ResolveManifestDeps(dir: String, m: Manifest, spec: target.TargetSpec, update: Bool) -> ?Map[String, String] {
+	let plan = match ResolveDependencies(dir, m, spec, update) {
+		.Some(p) => p
+		.None => return .None
+	}
+	if plan.changed && !SaveLockfile(dir, plan.lock) {
+		Println("PKG004: 无法写入 " + JoinRel(dir, "lin.lock"))
+		return .None
+	}
+	.Some(plan.paths)
+}
