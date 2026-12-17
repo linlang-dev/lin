@@ -208,7 +208,7 @@ package-vscode version="" out_dir=".lin/bin":
 # 将自举 Lin 编译器直接编译为无服务器浏览器 Playground 使用的 site/lin-compiler.wasm 与 site/vfs.json
 build-playground-wasm: build
     {{lin}} build --target wasm32-none compiler -o site/lin-compiler.wasm
-    node -e "const fs=require('fs');const paths=['runtime/types.lin','runtime/containers.lin','runtime/strings.lin','runtime/wasm/wasm_shim.lin','std/ffi/ffi.lin','std/strings/strings.lin','std/json/json.lin','std/path/path.lin'];const vfs={};for(const p of paths){vfs[p]=fs.readFileSync(p,'utf8').replace(/\r/g,'');}fs.writeFileSync('site/vfs.json',JSON.stringify(vfs),'utf8');console.log('built site/vfs.json ('+paths.length+' files)');"
+    node -e "const fs=require('fs');const paths=['runtime/types.lin','runtime/containers.lin','runtime/strings.lin','runtime/wasm/wasm_shim.lin','core/atomic/atomic.lin','std/ffi/ffi.lin','std/strings/strings.lin','std/json/json.lin','std/path/path.lin'];const vfs={};for(const p of paths){vfs[p]=fs.readFileSync(p,'utf8').replace(/\r/g,'');}fs.writeFileSync('site/vfs.json',JSON.stringify(vfs),'utf8');console.log('built site/vfs.json ('+paths.length+' files)');"
 
 # 启动本地静态 HTTP 服务预览 site/（含 WASM Playground，默认 http://localhost:8080）
 preview-site port="8080":
