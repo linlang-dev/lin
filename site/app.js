@@ -204,7 +204,7 @@ const I18N_EN = {
   "hero.lead": "From hot-updatable game clients and high-concurrency cloud backends to cross-platform mobile/Web shared libraries and bare-metal firmware — value semantics, concurrent GC, zero-JIT hot patches, and zero external toolchains in one binary.",
   "hero.ctaPlay": "▶ Try Lin in Browser",
   "hero.ctaTour": "Explore Full-Stack",
-  "hero.ctaDownload": "Download 0.11.0 ↗",
+  "hero.ctaDownload": "Download 0.11.1 ↗",
   "term.run": "RUN",
   "sc.kicker": "ONE LANGUAGE · FULL STACK",
   "sc.heading": "Built for the entire stack",
@@ -295,7 +295,7 @@ const I18N_EN = {
   "rt.m4.kicker": "HYBRID HOT UPDATE",
   "rt.m4.title": "AOT + Bytecode Hot Update",
   "rt.m4.desc": "Zero VM overhead on unpatched functions; lin patch verifies ABI &amp; emits KB-sized .lbc files",
-  "dl.kicker": "GET STARTED · v0.11.0",
+  "dl.kicker": "GET STARTED · v0.11.1",
   "dl.heading": "Download Lin",
   "dl.sub": "Self-contained zero-dependency bundles with core, std, runtime, and VS Code extension; prefer the one-line installer above.",
   "dl.winLbl": "WINDOWS · NATIVE PE64",
@@ -811,8 +811,8 @@ async function pgGetCompilerBundle() {
   if (!pgCompilerBundlePromise) {
     pgCompilerBundlePromise = (async () => {
       const [wasmResp, vfsResp] = await Promise.all([
-        fetch("./lin-compiler.wasm?v=0.11.0"),
-        fetch("./vfs.json?v=0.11.0").catch(() => null)
+        fetch("./lin-compiler.wasm?v=0.11.1"),
+        fetch("./vfs.json?v=0.11.1").catch(() => null)
       ]);
       if (!wasmResp.ok) {
         throw new Error(`Failed to fetch lin-compiler.wasm (HTTP ${wasmResp.status})`);
