@@ -8,7 +8,7 @@ import syntax
 import target
 import manifest
 import sem { BuildTypeEnv; EffectiveBuildMode; SetEffectiveBuildMode }
-import ir { FormatIRSummary; LowerProgramToIR; ValidateIR }
+import ir { FormatIRSummary; IsRaceDetectMode; LowerProgramToIR; SetRaceDetectMode; ValidateIR }
 import backend
 import hot
 import tools
@@ -1102,6 +1102,35 @@ fun TestFmtCompletenessAndComments(t: ^testing.Test) {
 	let ilFmt = tools.FormatSource(inlineStructSrc)
 	t.Assert(ilFmt.Contains("struct AfterBox {\n\tpub label: String"), "no spurious blank inside struct: " + ilFmt)
 	t.Assert(ilFmt.Contains("def AfterBox {\n\tfun Label"), "no spurious blank inside def: " + ilFmt)
+
+	let aliasSrc = """
+		pub type Calc = (I64) -> I64
+
+		/// First.
+		pub fun First() -> I64 ! String { .Ok(3) }
+
+		/// Next.
+		pub fun Next() -> I32 ! String { .Ok((try First()) as I32) }
+
+		/// Last.
+		pub fun Last() -> String { "中\\xFF文" }
+		"""
+	let formatted = tools.FormatSource(aliasSrc)
+	t.Equal(tools.FormatSource(formatted), formatted)
+	t.Assert(formatted.Contains("/// First.\npub fun First") && formatted.Contains("/// Next.\npub fun Next") && formatted.Contains("/// Last.\npub fun Last"), formatted)
+	t.Assert(formatted.Contains("(try First()) as I32"), formatted)
+	let spawnBlock = tools.FormatSource("fun Work() { _ = spawn recover { First() } }")
+	t.Assert(spawnBlock.Contains("spawn recover {"), spawnBlock)
+	t.Equal(tools.FormatSource(spawnBlock), spawnBlock)
+	t.Assert(formatted.IsValidUtf8() && formatted.Contains("中\\xFF文"), formatted)
+	let parsed = syntax.ParseSource(formatted)
+	t.Equal(parsed.errors.Len(), 0)
+	let env = BuildTypeEnv([parsed.file])
+	env.CheckAll()
+	t.Equal(env.errors.Len(), 0)
+	let multi = tools.FormatSource("fun Mixed() -> String { \"a\\n\\xED\\xA0\\x80\\nb\\xF0\" }\n")
+	t.Assert(multi.IsValidUtf8() && multi.Contains("\\xED\\xA0\\x80") && multi.Contains("\\xF0"), multi)
+	t.Equal(tools.FormatSource(multi), multi)
 }
 
 @Test
@@ -2438,6 +2467,26 @@ fun TestBatch3CDestructuringForExtAndStackSliceSemFmt(t: ^testing.Test) {
 	}
 	t.Assert(sem077 >= 12, "expected at least 12 SEM077 stack/param slice escape errors, got: " + errs)
 	t.Assert(sem015 >= 3, "expected at least 3 SEM015 unknown method errors, got: " + errs)
+
+	// 先在深层位置访问同一实例，再单独检查它，避免复用不同剩余深度的否定结果。
+	let nested = syntax.ParseSource("""
+		struct Holder[T] { item: T }
+		type View = Holder[Slice[I64]]
+		fun Store(deep: Holder[Holder[Holder[Holder[View]]]], plain: Holder[I64], view: View) {
+			_ = deep
+			let values: List[Holder[I64]] = []
+			values.Push(plain)
+			let views: List[View] = []
+			views.Push(view)
+		}
+		""")
+	t.Equal(nested.errors.Len(), 0)
+	let escapeEnv = BuildTypeEnv([nested.file])
+	escapeEnv.CheckAll()
+	t.Equal(escapeEnv.errors.Len(), 1)
+	if escapeEnv.errors.Len() > 0 {
+		t.Assert(escapeEnv.errors[0].Contains("SEM077") && escapeEnv.errors[0].Contains("List.Push"), escapeEnv.errors[0])
+	}
 }
 
 @Test
@@ -3709,6 +3758,10 @@ fun TestLspReferencesRenameAndCompletionPolish(t: ^testing.Test) {
 fun TestManifestGitDepsAndLockfile(t: ^testing.Test) {
 	t.Assert(!TempWorkDir("a project/src").Contains(" "))
 	t.NotEqual(TempWorkDir("a project/src"), TempWorkDir("a_project/src"))
+	let first = TestArtifactStem("a project/src", "TestFirst", 1)
+	t.NotEqual(first, TestArtifactStem("a project/src", "TestNext", 1))
+	t.NotEqual(first, TestArtifactStem("a project/src", "TestFirst", 2))
+	t.Assert(!TestArtifactStem("a project/src", "filter / with spaces", 1).Contains(" "))
 	// 1. Parse git dependencies + target-scoped git dependencies
 	let m = manifest.ParseManifest("""
 		[package]
@@ -4063,6 +4116,85 @@ fun TestNativeSharedLibrariesAllPlatforms(t: ^testing.Test) {
 	t.Assert(dylibBytes.Contains("@rpath/liblinmath.dylib"), "expected LC_ID_DYLIB install name")
 	t.Assert(dylibBytes.Contains("_LinAdd") && dylibBytes.Contains("_LinMul"), "expected Mach-O LC_SYMTAB exports")
 	_ = fs.Remove(dylibPath)
+}
+
+@Test
+fun TestNativeTaskPublicationAndExit(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let srcPath = dir + "/tasks.lin"
+	let src = """
+import std.os
+
+struct Config {
+	number: I64
+}
+
+fun ReadOnly(c: ^Config) -> I64 { c.number }
+
+fun Write(c: ^Config, n: I64) { c.number = n }
+
+fun Nested(c: ^Config) -> I64 {
+	let t = spawn ReadOnly(c)
+	t.Join()
+}
+
+pub fun Main() -> I64 {
+	let c = box Config{ number: 42 }
+	let args = os.Args()
+	if args.Len() < 2 {
+		let t = spawn ReadOnly(c)
+		if t.Join() != 42 { return 1 }
+		let child = spawn Nested(c)
+		if child.Join() != 42 { return 2 }
+		for i in 0..16 {
+			let w = spawn Write(c, i)
+			w.Join()
+			if ReadOnly(c) != i { return 3 }
+		}
+		return 0
+	}
+	if args[1] == "exit" {
+		let task = spawn { os.Exit(86) }
+		task.Join()
+		return 4
+	}
+	if args[1] == "siblings" {
+		let first = spawn { c.number = 7 }
+		let second = spawn { c.number = 8 }
+		first.Join()
+		second.Join()
+		return 5
+	}
+	let task = spawn ReadOnly(c)
+	Write(c, 12)
+	_ = task.Join()
+	6
+}
+"""
+	t.Assert(fs.WriteText(srcPath, src))
+	let spec = target.HostTargetSpec()
+	let bin = dir + "/tasks" + spec.ExeSuffix()
+	let files = LoadAndParseEntryWithStd(srcPath, dir, [:], false, "")
+	let rt = LoadPureRuntimeFiles("")
+	let prevRace = IsRaceDetectMode()
+	SetRaceDetectMode(true)
+	let errs = match spec.arch {
+		.AArch64 => backend.CompileNativeArm64Full(files, rt, bin, false, false, "", spec)
+		.RiscV64 => backend.CompileNativeRiscV64Full(files, rt, bin, false, false, "", spec)
+		.LoongArch64 => backend.CompileNativeLoongArch64Full(files, rt, bin, false, false, "", spec)
+		_ => backend.CompileNativeForSpec(files, rt, bin, false, false, "", spec)
+	}
+	SetRaceDetectMode(prevRace)
+	if errs.Len() > 0 { t.Error(errs[0]); return }
+	let exe = ToExecPath(bin)
+	t.Equal(os.RunCmd(exe), 0, "spawn must publish preceding writes, Join must publish the result")
+	t.Equal(os.RunCmd(exe + " exit"), 86, "os.Exit from a task must terminate the process")
+	let log = dir + "/race.log"
+	for mode in ["siblings", "parent"] {
+		let rc = os.RunCmd(exe + " " + mode + " 2> " + ToExecPath(log))
+		t.Equal(rc, 66, "missing race between " + mode + " and concurrent task")
+		t.Assert(fs.ReadText(log).Contains("WARNING: DATA RACE"))
+	}
 }
 
 @Test
@@ -4439,7 +4571,7 @@ fun TestIntrinsicAndNonConstructibleStructLitChecks(t: ^testing.Test) {
 	let errs1 = sb1.Build()
 	t.Assert(errs1.Contains("类型 \"I64\" 不是可构造的 struct"), "expected I64{} error: " + errs1)
 	t.Assert(errs1.Contains("类型 \"String\" 不是可构造的 struct"), "expected String{} error: " + errs1)
-	t.Assert(errs1.Contains("类型 \"List\" 不是可构造的 struct"), "expected List[I64]{} error: " + errs1)
+	t.Assert(errs1.Contains("类型 \"List[I64]\" 不是可构造的 struct"), "expected List[I64]{} error: " + errs1)
 	t.Assert(errs1.Contains("类型 \"NoSuchStruct\" 不是可构造的 struct"), "expected NoSuchStruct{} error: " + errs1)
 
 	// 2. @Intrinsic in user code (struct, enum, fun, method) must report SEM078
@@ -4654,6 +4786,28 @@ fun TestEdgeNegativeDiagnosticsRegression(t: ^testing.Test) {
 	t.Assert(hasSem071, "expected SEM071 for discarded non-Unit call")
 	t.Assert(hasSem076, "expected SEM076 for non-exhaustive match")
 	t.Assert(hasGenericFile, "expected generic template error to report virtual_edge_diag.lin")
+
+	let context = syntax.ParseSource("""
+		fun Invalid[T](ops: List[(I64) -> I64], nums: List[I64], v: T) -> ?T {
+			_ = ops[0]("wrong")
+			_ = ops[0]()
+			_ = nums[0](1)
+			let source: () -> String ! String = () => .Ok(3)
+			let pair: ?T = .Some(v, v)
+			.Some("wrong")
+		}
+		""")
+	t.Equal(context.errors.Len(), 0)
+	let invalid = BuildTypeEnv([context.file])
+	invalid.CheckAll()
+	var arity = 0
+	var mismatch = 0
+	for err in invalid.errors {
+		if err.Contains("SEM026") { arity += 1 }
+		if err.Contains("SEM010") { mismatch += 1 }
+	}
+	t.Equal(arity, 3)
+	t.Equal(mismatch, 3)
 }
 
 @Test
@@ -5481,10 +5635,18 @@ fun TestWhenExcludedImportsAndCrossModNestedDefaults(t: ^testing.Test) {
 	// 2. Cross-module nested struct default value (Arena LA-01) must resolve in defining module
 	let modDir = ".lin/tmp/cross_mod_default_test"
 	_ = fs.EnsureDir(modDir + "/model")
+	_ = fs.EnsureDir(modDir + "/adapter")
+	t.Assert(fs.WriteText(modDir + "/adapter/export.lin", "import model\npub type Point = model.Input\npub type Wrapped[T] = model.Row[T]\n"))
 	let typesSrc = """
 pub struct Input {
 	pub x: I64 = 3
 	pub y: I64 = 7
+}
+
+pub struct Row[T] { pub value: T }
+pub struct Draft[T] { pub value: T }
+def[T] Draft[T] {
+	pub fun Read(self) -> Row[T] { Row[T]{ value: self.value } }
 }
 
 pub struct Pilot {
@@ -5497,8 +5659,19 @@ pub fun MakePilot() -> Pilot {
 """
 	let mainSrc = """
 import model
+import adapter
+
+fun Read[T](draft: model.Draft[T]) -> model.Row[T] {
+	let row: model.Row[T] = draft.Read()
+	adapter.Wrapped[T]{ value: row.value }
+}
 
 pub fun Main() -> I64 {
+	let point = adapter.Point{ x: 21 }
+	let draft = model.Draft[I64]{ value: point.x }
+	let row = model.Row[I64]{ value: 21 }
+	let wrapped = adapter.Wrapped[I64]{ value: 21 }
+	if Read[I64](draft).value != row.value || wrapped.value != row.value || point.y != 7 { return 2 }
 	let a = model.MakePilot()
 	let b = model.Pilot{}
 	if a.input.x == 3 && a.input.y == 7 && b.input.x == 3 && b.input.y == 7 { return 0 }
@@ -5506,7 +5679,10 @@ pub fun Main() -> I64 {
 }
 """
 	t.Assert(fs.WriteText(modDir + "/model/types.lin", typesSrc))
-	t.Assert(fs.WriteText(modDir + "/main.lin", mainSrc))
+	let formatted = tools.FormatSource(mainSrc)
+	t.Assert(formatted.Contains("model.Row[I64]{ value: 21 }"), formatted)
+	t.Equal(tools.FormatSource(formatted), formatted)
+	t.Assert(fs.WriteText(modDir + "/main.lin", formatted))
 	let spec = target.HostTargetSpec()
 	let mFiles = LoadAndParseEntryWithStdForTarget(modDir + "/main.lin", modDir, emptyDeps, false, "", spec.OsName(), spec.ArchName())
 	let rtFiles = LoadPureRuntimeFiles("")

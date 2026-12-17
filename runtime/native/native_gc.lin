@@ -580,7 +580,8 @@ unsafe var gCpuProfLen: I64 = 0
 
 const RACE_SLOTS: I64 = 16384
 unsafe var gRaceAddrs: Array[U64, 16384] = Array.Zero()
-unsafe var gRaceTids: Array[U64, 16384] = Array.Zero()
+unsafe var gRaceSegments: Array[I64, 16384] = Array.Zero()
+unsafe var gRaceNextId: I64 = 0
 unsafe var gRaceWrites: Array[U8, 16384] = Array.Zero()
 unsafe var gRaceEpochs: Array[I64, 16384] = Array.Zero()
 unsafe var gRaceSyncEpoch: I64 = 1
@@ -1112,6 +1113,7 @@ fun TraceTask(raw: *CVoid) {
 	unsafe {
 		let t = *(raw as *RtTask)
 		GcMarkPtr(t.env)
+		if let .Some(history) = t.raceHistory.data { GcMarkPtr(history) }
 		if let .Some(r) = t.res {
 			GcMarkPtr(r)
 			if t.resKind != ELEM_RAW {
@@ -1793,6 +1795,85 @@ fun CpuProfFlush() {
 	}
 }
 
+// Under --race a task gets a new segment ID on its first access after a fork
+// or join. A clock records exactly the segments ordered before this one.
+// Sorted inclusive ranges coalesce sequential forks and joins. Published
+// slices are immutable and can be shared by children and multiple joiners.
+@ReprC
+struct RaceRange {
+	first: I64
+	last: I64
+}
+
+@NoGC
+fun RaceIncludes(history: RtSlice, id: I64) -> Bool {
+	unsafe {
+		let spans = match history.data {
+			.Some(p) => p as *RaceRange
+			.None => return false
+		}
+		var lo = 0
+		var hi = history.len
+		for lo < hi {
+			let mid = (lo + hi) / 2
+			if id < spans[mid].first { hi = mid } else if id > spans[mid].last { lo = mid + 1 } else { return true }
+		}
+		false
+	}
+}
+
+@NoGC
+fun RacePublish(g: *RtNatCoro, joined: RtSlice) {
+	unsafe {
+		let id = (*g).raceId
+		if id == 0 && joined.len == 0 { return }
+		let prior = (*g).raceHistory
+		if id == 0 && prior.len == 0 {
+			(*g).raceHistory = joined
+			return
+		}
+		// The current segment was allocated after every entry in prior.
+		let leftLen = prior.len + (if id != 0 { 1 } else { 0 })
+		let inhibit = LinRtGcInhibitGet()
+		LinRtGcInhibitSet(inhibit + (1 as CInt))
+		let raw = GcAllocRaw(&gRawBytesDesc, ((leftLen + joined.len) * SizeOf[RaceRange]()) as CSize)
+		let spans = raw as *RaceRange
+		let left = (prior.data ?? raw) as *RaceRange
+		let right = (joined.data ?? raw) as *RaceRange
+		var i = 0
+		var j = 0
+		var count = 0
+		for i < leftLen || j < joined.len {
+			var next = RaceRange{ first: id; last: id }
+			if i < prior.len { next = left[i] }
+			if j < joined.len && (i == leftLen || right[j].first < next.first) {
+				next = right[j]
+				j += 1
+			} else {
+				i += 1
+			}
+			if count > 0 && next.first <= spans[count - 1].last + 1 {
+				if next.last > spans[count - 1].last { spans[count - 1].last = next.last }
+			} else {
+				spans[count] = next
+				count += 1
+			}
+		}
+		(*g).raceHistory = RtSlice{ data: .Some(raw); len: count }
+		(*g).raceId = 0
+		LinRtGcInhibitSet(inhibit)
+	}
+}
+
+@NoGC
+fun RaceFork(parent: *RtNatCoro, child: *RtNatCoro) {
+	unsafe {
+		if (*parent).raceId != 0 { RacePublish(parent, RtSlice{ data: .None; len: 0 }) }
+		(*child).raceId = 0
+		(*child).raceHistory = (*parent).raceHistory
+	}
+}
+
 @NoGC
 @Export("lin_race_sync")
 pub fun LinRaceSync() {
@@ -1809,29 +1890,33 @@ pub fun LinRaceSync() {
 pub fun LinRaceAccess(addr: U64, isWrite: I64) {
 	unsafe {
 		if addr == (0 as U64) || LinNatAtomicLoadI64(&gRaceDetected) != 0 { return }
-		let myTid = LinSchedCurCoroId()
+		let g = CurCoro()
 		let curEpoch = LinNatAtomicLoadI64(&gRaceSyncEpoch)
 		let slot = ((addr >> (3 as U64)) & (16383 as U64)) as I64
 		var isRace = false
-		var otherTid: U64 = 0 as U64
 		var prevWasWrite: I64 = 0
 		for !LinNatAtomicCasI64(&gRaceLock, 0, 1) {}
-		if gRaceAddrs[slot] == addr && gRaceTids[slot] != myTid && gRaceEpochs[slot] == curEpoch {
-			if isWrite != 0 || gRaceWrites[slot] != (0 as U8) {
+		if (*g).raceId == 0 {
+			gRaceNextId += 1
+			(*g).raceId = gRaceNextId
+		}
+		let segment = (*g).raceId
+		let prev = gRaceSegments[slot]
+		if gRaceAddrs[slot] == addr && prev != segment && gRaceEpochs[slot] == curEpoch {
+			if (isWrite != 0 || gRaceWrites[slot] != (0 as U8)) && !RaceIncludes((*g).raceHistory, prev) {
 				isRace = true
-				otherTid = gRaceTids[slot]
 				prevWasWrite = gRaceWrites[slot] as I64
 			}
 		}
 		gRaceAddrs[slot] = addr
-		gRaceTids[slot] = myTid
+		gRaceSegments[slot] = segment
 		gRaceWrites[slot] = if isWrite != 0 { 1 as U8 } else { 0 as U8 }
 		gRaceEpochs[slot] = curEpoch
 		LinNatAtomicStoreI64(&gRaceLock, 0)
 		if isRace && LinNatAtomicCasI64(&gRaceDetected, 0, 1) {
 			var msgBuf: Array[CChar, 256] = Array.Zero()
 			let p = msgBuf.AsPtr()
-			let n = c_snprintf(p, 256 as CSize, CStr("WARNING: DATA RACE\nConcurrent access at 0x%llx (curWrite=%lld, prevWrite=%lld, tid1=0x%llx, tid2=0x%llx)\n"), addr as CLongLong, isWrite as CLongLong, prevWasWrite as CLongLong, otherTid as CLongLong, myTid as CLongLong)
+			let n = c_snprintf(p, 256 as CSize, CStr("WARNING: DATA RACE\nConcurrent access at 0x%llx (curWrite=%lld, prevWrite=%lld, prevSegment=%lld, curSegment=%lld)\n"), addr as CLongLong, isWrite as CLongLong, prevWasWrite as CLongLong, prev as CLongLong, segment as CLongLong)
 			if n > (0 as CInt) {
 				lin_plat_write_stderr(p, n as I64, false)
 			}
