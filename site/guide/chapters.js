@@ -1,20 +1,22 @@
-window.LIN_GUIDE_CHAPTERS = [
+import { installers } from "../site.js";
+
+export const chapters = [
   {
     id: "getting-started",
     num: "01",
     en: {
       title: "Getting Started",
-      lead: "Understand what Lin is, install the zero-dependency native toolchain, configure VS Code, and walk through your first native program line by line.",
+      lead: "Install the compiler, create a project and run your first Lin program.",
       sections: [
         {
           id: "what-is-lin",
           h: "Why Lin?",
           blocks: [
-            { p: "Lin is a compiled, statically typed, general-purpose full-stack language designed to feel as approachable as Python, Go, or TypeScript while compiling directly to fast native machine code across game clients, cloud backends, mobile/Web shared libraries, and bare-metal MCUs." },
+            { p: "Lin is a statically typed language with a self-hosted compiler. You can <a href=\"../index.html#playground\">run a sample in your browser</a> before installing the toolchain." },
             { ul: [
-              "<strong>Zero external toolchain:</strong> Lin ships as a single self-contained native binary. You do <em>not</em> need to install GCC, Clang, NDK, Xcode, or a system linker — not even for 17-target cross-compilation.",
-              "<strong>Full-stack by design:</strong> Build hot-updatable game/UI logic (<code>--hot-update</code> &amp; <code>lin patch</code>), high-concurrency zero-libc Linux backends (M:N coroutines + <code>std.http</code>), mobile/Web libraries, or bare-metal firmware with one language.",
-              "<strong>Safe by default, sharp when needed:</strong> Null safety (<code>?T</code>), typed errors (<code>T ! E</code>), exhaustive <code>match</code>, and concurrent tri-color GC keep everyday code effortless; drop into <code>unsafe</code>, <code>@Extern</code>, or <code>@NoGC</code> whenever you need raw control."
+              "The compiler and linker support <a href=\"#cli-packages/cross-compile\">22 targets</a>. Use <code>lin targets</code> to see what each one supports.",
+              "Use <a href=\"#concurrency\">lightweight tasks</a> for a web service or <a href=\"#hot-update-and-packages\">patch a running game</a> without restarting it.",
+              "Optional values, typed errors and exhaustive <code>match</code> help catch mistakes at compile time. For low-level work, see <a href=\"#unsafe-ffi-nogc\">C interop and bare-metal programming</a>."
             ]}
           ]
         },
@@ -24,8 +26,8 @@ window.LIN_GUIDE_CHAPTERS = [
           blocks: [
             { h3: "One-Line Installer (Recommended)" },
             { p: "Copy and run the command for your platform — it automatically detects your OS/architecture, verifies SHA-256, installs into <code>~/.lin</code>, and adds <code>bin/</code> to your <code>PATH</code>:" },
-            { code: "bash", title: "Linux / macOS", src: "curl -fsSL https://mogud.github.io/lin/install.sh | sh" },
-            { code: "powershell", title: "Windows (PowerShell)", src: "irm https://mogud.github.io/lin/install.ps1 | iex" },
+            { code: "bash", title: "Linux / macOS", src: installers.unix },
+            { code: "powershell", title: "Windows (PowerShell)", src: installers.win },
             { h3: "Manual Archive Download" },
             { p: "Prefer manual installation? Download a prebuilt archive from <a href=\"https://github.com/mogud/lin/releases/latest\" target=\"_blank\" rel=\"noopener\">GitHub Releases</a>:" },
             { table: [
@@ -63,17 +65,17 @@ window.LIN_GUIDE_CHAPTERS = [
     },
     zh: {
       title: "快速开始",
-      lead: "了解 Lin 的设计理念，安装零外部依赖的原生工具链，配置 VS Code，并逐行写下你的第一个原生程序。",
+      lead: "安装编译器，创建并运行第一个 Lin 项目。",
       sections: [
         {
           id: "what-is-lin",
           h: "为什么选择 Lin？",
           blocks: [
-            { p: "Lin 是一门静态类型、直接编译为原生机器码的<strong>通用全栈语言</strong>。它的设计目标是：<strong>用一套简洁现代的语法和单个零依赖编译器，覆盖游戏客户端热更、高并发云原生后端、跨端移动/Web 共享库与嵌入式裸机</strong>。" },
+            { p: "Lin 是一门静态类型的编程语言，编译器本身也用 Lin 编写。安装之前，你可以先在<a href=\"../index.html#playground\">浏览器里运行示例</a>。" },
             { ul: [
-              "<strong>零外部工具链依赖：</strong>Lin 自带纯原生编译器与链接器，不需要安装 GCC、Clang、NDK、Xcode 或任何系统链接器——22 个平台的交叉编译全部开箱即用。",
-              "<strong>全栈能力开箱即用：</strong>支持零 JIT 线上热更新（<code>--hot-update</code> 与 <code>lin patch</code>）、高速 M:N 协程 + 并发 GC + Linux 双架构默认零 libc 静态单文件，以及 <code>std.http</code>/<code>std.net</code>/<code>std.cli</code>/<code>std.log</code>。",
-              "<strong>默认安全，必要时可下潜底层：</strong>空值安全（<code>?T</code>）、显式错误流（<code>T ! E</code>）和穷尽 <code>match</code> 在编译期拦截常见 Bug；写引擎热路径或单片机固件时又可随时进入 <code>unsafe</code>、<code>@Extern</code>、<code>@NoGC</code> 或 <code>bare = true</code>。"
+              "内置编译器和链接器支持 <a href=\"#cli-packages/cross-compile\">22 个编译目标</a>。运行 <code>lin targets</code> 可查看各目标的能力。",
+              "开发后端服务时，可以用<a href=\"#concurrency\">轻量协程</a>处理并发请求。开发游戏时，可以通过<a href=\"#hot-update-and-packages\">热更新</a>在线调整游戏逻辑。",
+              "可空类型、显式错误和穷尽匹配能在编译时发现常见问题。需要访问底层接口时，可以参考 <a href=\"#unsafe-ffi-nogc\">C 互操作与裸机编程</a>。"
             ]}
           ]
         },
@@ -83,8 +85,8 @@ window.LIN_GUIDE_CHAPTERS = [
           blocks: [
             { h3: "一键安装脚本（推荐）" },
             { p: "复制下方命令直接执行，脚本会自动识别操作系统与架构、校验 SHA-256、安装到 <code>~/.lin</code> 并自动写入 <code>PATH</code>：" },
-            { code: "bash", title: "Linux / macOS", src: "curl -fsSL https://mogud.github.io/lin/install.sh | sh" },
-            { code: "powershell", title: "Windows（PowerShell）", src: "irm https://mogud.github.io/lin/install.ps1 | iex" },
+            { code: "bash", title: "Linux / macOS", src: installers.unix },
+            { code: "powershell", title: "Windows（PowerShell）", src: installers.win },
             { h3: "手动下载压缩包" },
             { p: "也可以前往 <a href=\"https://github.com/mogud/lin/releases/latest\" target=\"_blank\" rel=\"noopener\">GitHub Releases</a> 下载对应平台的预编译压缩包：" },
             { table: [
@@ -668,7 +670,7 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "manifest-deps",
           h: "Package Management: lin.toml & lin.lock",
           blocks: [
-            { p: "A Lin package is configured by <code>lin.toml</code> in its root directory. Dependencies support <code>owner/name</code> packages from the <a href=\"https://mogud.github.io/lin-index/\" target=\"_blank\" rel=\"noopener\">Lin Static Package Index</a> (with optional package-level aliases to prevent same-name collisions), local paths, remote Git repositories, and platform-specific dependencies:" },
+            { p: "A Lin package is configured by <code>lin.toml</code> in its root directory. Dependencies support <code>owner/name</code> packages from the <a href=\"../../lin-index/\">Lin Static Package Index</a> (with optional package-level aliases to prevent same-name collisions), local paths, remote Git repositories, and platform-specific dependencies:" },
             { code: "toml", title: "lin.toml (full example)", src: "[package]\nname = \"game_server\"\nversion = \"0.1.0\"\nentry = \"src\"          # optional: defaults to current directory\n# Optional build-mode gates:\n# bare = true          # no GC / no runtime (for core/HAL/MCU)\n# unsafe = true        # implicit unsafe inside package bodies\n# shared = true        # emit .dll / .so / .dylib by default\n# static = true        # emit .a / .lib static library by default\n# no_libc = true       # forbid external C @Extern fallback to libc\n\n[dependencies]\n# 1. Static package index (owner/name): auto-imports as `import log`\n\"alice/log\" = \"1.2.0\"\n# Same-name package from another author using a package-level alias:\nbob_log = { pkg = \"bob/log\", version = \"2.0.0\" }\n\n# 2. Local sibling package\nprotocol = { path = \"../protocol\" }\n\n# 3. Direct Git dependency (pinned by tag, branch, or commit rev)\nmonorepo_pkg = { git = \"https://github.com/example/mono.git\", branch = \"main\", subdir = \"packages/math\" }\n\n# 4. Platform-conditional dependencies\n[target.x86_64-windows.dependencies]\nwin_audio = { path = \"../win_audio\" }" },
             { h3: "Fetching & locking dependencies" },
             { p: "Run <code>lin fetch</code> to download Git dependencies into <code>.lin/deps/&lt;name&gt;</code> and record exact commit hashes in <code>lin.lock</code>. Always commit <code>lin.lock</code> to Git so your teammates and CI build against the exact same code." },
@@ -766,7 +768,7 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "manifest-deps",
           h: "包管理：lin.toml 与 lin.lock",
           blocks: [
-            { p: "每个包由根目录的 <code>lin.toml</code> 描述。<code>[dependencies]</code> 支持来自 <a href=\"https://mogud.github.io/lin-index/\" target=\"_blank\" rel=\"noopener\">Lin 静态包索引</a> 的 <code>owner/name</code> 命名空间包（可配合包级别名消除同名冲突）、本地路径依赖、Git 远端依赖以及按目标平台生效的条件依赖：" },
+            { p: "每个包由根目录的 <code>lin.toml</code> 描述。<code>[dependencies]</code> 支持来自 <a href=\"../../lin-index/\">Lin 静态包索引</a> 的 <code>owner/name</code> 命名空间包（可配合包级别名消除同名冲突）、本地路径依赖、Git 远端依赖以及按目标平台生效的条件依赖：" },
             { code: "toml", title: "lin.toml（完整配置示例）", src: "[package]\nname = \"game_server\"\nversion = \"0.1.0\"\nentry = \"src\"          # 可选，默认为当前目录\n# 可选构建模式与门禁开关：\n# bare = true          # 无 GC / 无运行时裸跑模式（core / HAL / 单片机）\n# unsafe = true        # 包内函数体默认允许 unsafe 操作\n# shared = true        # 默认输出动态库（.dll / .so / .dylib）\n# static = true        # 默认输出静态库（.a / .lib）\n# no_libc = true       # 禁止因第三方 C @Extern 回退到动态 libc\n\n[dependencies]\n# 1. 静态包索引（owner/name）：源码中默认直接 `import log`\n\"alice/log\" = \"1.2.0\"\n# 同时引入另一位作者的同名库时，用包级别名区分：\nbob_log = { pkg = \"bob/log\", version = \"2.0.0\" }\n\n# 2. 本地同级包依赖\nprotocol = { path = \"../protocol\" }\n\n# 3. Git 远端依赖（支持 tag / branch / rev 与 subdir）\nmonorepo_pkg = { git = \"https://github.com/example/mono.git\", branch = \"main\", subdir = \"packages/math\" }\n\n# 4. 平台条件依赖（仅在对应 --target 下生效）\n[target.x86_64-windows.dependencies]\nwin_audio = { path = \"../win_audio\" }" },
             { h3: "拉取与锁定依赖" },
             { p: "执行 <code>lin fetch</code> 会将 Git 依赖检出到 <code>.lin/deps/&lt;包名&gt;</code>，并把精确的 commit SHA 写入 <code>lin.lock</code>。建议将 <code>lin.lock</code> 提交到 Git 仓库，保证团队成员和 CI 拉取到完全一致的版本（同时把 <code>.lin/</code> 加入 <code>.gitignore</code>）。" },
@@ -1071,7 +1073,7 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "package-index",
           h: "Static Package Index (owner/name)",
           blocks: [
-            { p: "Lin resolves third-party dependencies using the lightweight <code>lin-sparse-index-v1</code> HTTPS static index (<a href=\"https://mogud.github.io/lin-index/\" target=\"_blank\" rel=\"noopener\">mogud/lin-index</a>). Declare dependencies with <code>owner/name</code> shorthand in <code>lin.toml</code>:" },
+            { p: "Lin resolves third-party dependencies using the lightweight <code>lin-sparse-index-v1</code> HTTPS static index (<a href=\"../../lin-index/\">mogud/lin-index</a>). Declare dependencies with <code>owner/name</code> shorthand in <code>lin.toml</code>:" },
             { code: "toml", title: "lin.toml", src: "[dependencies]\n\"alice/log\" = \"1.2.0\"\nbob_log = { pkg = \"bob/log\", version = \"2.0.0\" }" },
             { code: "bash", title: "Fetch & lock exact commit SHAs", src: "lin fetch\nlin build" }
           ]
@@ -1105,7 +1107,7 @@ window.LIN_GUIDE_CHAPTERS = [
           id: "package-index",
           h: "静态包索引（owner/name）",
           blocks: [
-            { p: "Lin 通过轻量级 <code>lin-sparse-index-v1</code> HTTPS 静态包索引（<a href=\"https://mogud.github.io/lin-index/\" target=\"_blank\" rel=\"noopener\">mogud/lin-index</a>）管理第三方库。在 <code>lin.toml</code> 中支持 <code>owner/name</code> 简写与包级别名：" },
+            { p: "Lin 通过轻量级 <code>lin-sparse-index-v1</code> HTTPS 静态包索引（<a href=\"../../lin-index/\">mogud/lin-index</a>）管理第三方库。在 <code>lin.toml</code> 中支持 <code>owner/name</code> 简写与包级别名：" },
             { code: "toml", title: "lin.toml", src: "[dependencies]\n\"alice/log\" = \"1.2.0\"\nbob_log = { pkg = \"bob/log\", version = \"2.0.0\" }" },
             { code: "bash", title: "拉取依赖并锁定精确 commit SHA 到 lin.lock", src: "lin fetch\nlin build" }
           ]

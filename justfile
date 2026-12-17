@@ -210,6 +210,46 @@ build-playground-wasm: build
     {{lin}} build --target wasm32-none compiler -o site/lin-compiler.wasm
     node -e "const fs=require('fs');const paths=['runtime/types.lin','runtime/containers.lin','runtime/strings.lin','runtime/wasm/wasm_shim.lin','core/atomic/atomic.lin','std/ffi/ffi.lin','std/strings/strings.lin','std/json/json.lin','std/path/path.lin'];const vfs={};for(const p of paths){vfs[p]=fs.readFileSync(p,'utf8').replace(/\r/g,'');}fs.writeFileSync('site/vfs.json',JSON.stringify(vfs),'utf8');console.log('built site/vfs.json ('+paths.length+' files)');"
 
-# 启动本地静态 HTTP 服务预览 site/（含 WASM Playground，默认 http://localhost:8080）
-preview-site port="8080":
-    node -e "const http=require('http'),fs=require('fs'),path=require('path');const root=path.resolve('site');const mime={'.html':'text/html; charset=utf-8','.js':'application/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.json':'application/json; charset=utf-8','.wasm':'application/wasm','.svg':'image/svg+xml','.png':'image/png'};http.createServer((req,res)=>{const u=(req.url||'/').split('?')[0];const f=path.join(root,u==='/'?'index.html':u);if(!f.startsWith(root)||!fs.existsSync(f)||fs.statSync(f).isDirectory()){res.writeHead(404);res.end('Not Found');return;}res.writeHead(200,{'Content-Type':mime[path.extname(f)]||'application/octet-stream'});fs.createReadStream(f).pipe(res);}).listen({{port}},()=>console.log('Lin site preview: http://localhost:{{port}}'));"
+# 预览官网，传入包索引目录可联调两个 Pages 站点（just preview-site 8080 ../lin-index）。
+[script("node")]
+preview-site $port="8080" $index_dir="":
+    const http = require("node:http");
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const root = path.resolve("site");
+    const port = Number(process.env.port);
+    const registry = process.env.index_dir && path.resolve(process.env.index_dir);
+    const registryFiles = new Set(["index.html", "index.js", "index.css", "parcels.png", "index.json", "config.json"]);
+    if (registry) {
+      const catalog = JSON.parse(fs.readFileSync(path.join(registry, "index.json"), "utf8"));
+      for (const pkg of catalog.packages) {
+        if (/^[a-z0-9_-]+\/[a-z0-9_-]+$/.test(pkg.name)) registryFiles.add(pkg.name);
+      }
+    }
+    const types = {
+      ".html": "text/html", ".css": "text/css", ".js": "text/javascript",
+      ".json": "application/json", ".wasm": "application/wasm", ".svg": "image/svg+xml",
+      ".jpg": "image/jpeg", ".png": "image/png", ".sh": "text/plain", ".ps1": "text/plain"
+    };
+    http.createServer((req, res) => {
+      const url = new URL(req.url, "http://localhost");
+      const portal = url.pathname.startsWith("/lin-index/");
+      if (portal && !registry) {
+        res.writeHead(302, { Location: "https://mogud.github.io" + url.pathname + url.search }).end();
+        return;
+      }
+      const base = portal ? registry : root;
+      const name = url.pathname.replace(/^\/(?:lin(?:-index)?\/)?/, "") + (url.pathname.endsWith("/") ? "index.html" : "");
+      const file = path.join(base, name);
+      if ((portal && !registryFiles.has(name)) || !file.startsWith(base + path.sep) ||
+          !fs.statSync(file, { throwIfNoEntry: false })?.isFile()) {
+        res.writeHead(404).end("Not found");
+        return;
+      }
+      const type = types[path.extname(file)] || "text/plain; charset=utf-8";
+      res.writeHead(200, { "Content-Type": type, "Cache-Control": "no-store" });
+      fs.createReadStream(file).pipe(res);
+    }).listen(port, "127.0.0.1", () => {
+      console.log("Lin site preview: http://localhost:" + port + "/lin/");
+      if (registry) console.log("Lin packages: http://localhost:" + port + "/lin-index/");
+    });
