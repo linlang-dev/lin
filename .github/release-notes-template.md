@@ -1,6 +1,6 @@
 ## Lin <VERSION>
 
-> 一句话总结本次版本定位（例如：全链路多核并行编译、RISC-V 64 用户态支持与 6 平台正式发布）。
+> 一句话总结本次版本定位（例如：全链路多核并行编译、RISC-V 64 用户态支持与 7 平台正式发布）。
 >
 > One-line English summary of this release.
 
@@ -73,8 +73,9 @@
 | Linux x86_64 | `lin-<VERSION>-linux-x86_64.tar.gz` | 零 libc 静态 ELF64 编译器 |
 | Linux ARM64 | `lin-<VERSION>-linux-aarch64.tar.gz` | 零 libc 静态 ARM64 ELF64 编译器 |
 | Linux RISC-V 64 | `lin-<VERSION>-linux-riscv64.tar.gz` | 零 libc 静态 RV64 ELF64 编译器 |
+| Linux LoongArch64 | `lin-<VERSION>-linux-loongarch64.tar.gz` | 零 libc 静态 LoongArch64 ELF64 编译器 |
 | macOS ARM64 | `lin-<VERSION>-macos-aarch64.tar.gz` | 原生 Apple Silicon Mach-O 64 编译器 |
-| VS Code 插件 | `lin-lang-<VERSION>.vsix` | 语法高亮、LSP 与调试集成 |
+| VS Code 插件 | `lin-<VERSION>-vscode.vsix` | 语法高亮、LSP 与调试集成 |
 | 校验和 | `SHA256SUMS.txt` | 全部产物 SHA-256 校验文件 |
 
 **完整变更记录 / Full Changelog**: https://github.com/mogud/lin/compare/<PREV_VERSION>...<VERSION>
