@@ -1,0 +1,127 @@
+name: macOS coordination
+on:
+  workflow_call:
+    inputs:
+      dispatch:
+        type: boolean
+        default: false
+      run-id:
+        type: string
+        default: ''
+    outputs:
+      run-id:
+        value: ${{ jobs.coordinate.outputs.run-id }}
+      source:
+        value: ${{ jobs.coordinate.outputs.source }}
+  # A fork's pull_request token cannot cancel a run. The default-branch workflow
+  # rechecks the PR pair once CI succeeds, without checking out PR code.
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  coordinate:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.path == '.github/workflows/ci.yml')
+    runs-on: ubuntu-latest
+    outputs:
+      run-id: ${{ steps.start.outputs.run-id || steps.finish.outputs.run-id }}
+      source: ${{ steps.finish.outputs.source }}
+    steps:
+      - name: Start an independent macOS run for this exact commit
+        if: inputs.dispatch
+        id: start
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { data } = await github.request('POST /repos/{owner}/{repo}/actions/workflows/{workflow_id}/dispatches', {
+              ...context.repo, workflow_id: 'macos.yml', ref: process.env.GITHUB_REF_NAME,
+              inputs: { mode: context.workflow, parent: String(context.runId), commit: context.sha },
+              headers: { 'X-GitHub-Api-Version': '2026-03-10' }
+            })
+            if (!data.workflow_run_id) throw new Error('No macOS workflow run ID returned')
+            core.info(`Started macOS run ${data.workflow_run_id}: ${data.html_url}`)
+            core.setOutput('run-id', String(data.workflow_run_id))
+
+      - name: Resolve the macOS result after the required platforms passed
+        if: ${{ !inputs.dispatch }}
+        id: finish
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          MAC_RUN_ID: ${{ inputs.run-id }}
+        with:
+          retries: 3
+          script: |
+            const actions = github.rest.actions
+            const getRun = async run_id => (await actions.getWorkflowRun({ ...context.repo, run_id })).data
+            const pr = context.eventName === 'pull_request'
+            const cleanup = context.eventName === 'workflow_run'
+            let id = Number(process.env.MAC_RUN_ID)
+            if (pr || cleanup) {
+              // Both PR workflows run on the same merge SHA under the same title.
+              const parent = cleanup ? context.payload.workflow_run : await getRun(context.runId)
+              const { data } = await actions.listWorkflowRuns({
+                ...context.repo, workflow_id: 'macos.yml', event: 'pull_request',
+                head_sha: parent.head_sha, per_page: 100
+              })
+              const peers = data.workflow_runs.filter(r => r.display_title === parent.display_title &&
+                r.head_repository?.id === parent.head_repository?.id)
+              if (peers.length !== 1) throw new Error('Cannot uniquely identify the macOS PR run')
+              id = peers[0].id
+            }
+            if (!Number.isSafeInteger(id) || id <= 0 || id === context.runId) throw new Error('Invalid macOS run ID')
+            const target = { ...context.repo, run_id: id }
+            core.setOutput('run-id', String(id))
+            let started = false
+            let cancelling = false
+            for (;;) {
+              const run = await getRun(id)
+              if (run.path !== '.github/workflows/macos.yml' ||
+                  run.event !== (pr || cleanup ? 'pull_request' : 'workflow_dispatch')) {
+                throw new Error('Unexpected macOS workflow')
+              }
+              if (!pr && !cleanup && run.display_title !== `${context.workflow} · ${context.runId} · ${context.sha}`) {
+                throw new Error('macOS run belongs to another workflow, parent or commit')
+              }
+              if (run.status === 'completed') {
+                if (run.conclusion !== 'success' && run.conclusion !== 'cancelled') {
+                  throw new Error(`macOS ${run.conclusion}: ${run.html_url}`)
+                }
+                const source = run.conclusion === 'success' ? 'native' : 'cross'
+                const result = source === 'native' ? 'Passed on macOS' :
+                  context.workflow === 'Release' ? 'Using the Ubuntu cross-build' : 'Native check cancelled'
+                await core.summary.addLink(result, run.html_url).write()
+                core.setOutput('source', source)
+                return
+              }
+              if (!started && !cancelling) {
+                const { data: { jobs } } = await actions.listJobsForWorkflowRun(target)
+                const [job] = jobs
+                if (jobs.length > 1 || (job && job.name !== 'macOS ARM64')) {
+                  throw new Error('Unexpected jobs in the macOS workflow')
+                }
+                if (job?.status === 'in_progress' || job?.runner_id || job?.runner_name) {
+                  started = true
+                  core.info(`Waiting for native macOS: ${run.html_url}`)
+                } else if (job?.status === 'queued') {
+                  if (pr) {
+                    core.info('Mac still queued. The trusted CI completion handler will recheck it.')
+                    return
+                  }
+                  core.info(`Cancelling queued macOS run: ${run.html_url}`)
+                  try {
+                    await actions.cancelWorkflowRun(target)
+                    cancelling = true
+                  } catch (e) {
+                    if (e.status !== 409) throw e
+                  }
+                }
+              }
+              await new Promise(resolve => setTimeout(resolve, started ? 15000 : 5000))
+            }
