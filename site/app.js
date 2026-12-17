@@ -811,8 +811,8 @@ async function pgGetCompilerBundle() {
   if (!pgCompilerBundlePromise) {
     pgCompilerBundlePromise = (async () => {
       const [wasmResp, vfsResp] = await Promise.all([
-        fetch("./lin-compiler.wasm?v=0.11.1"),
-        fetch("./vfs.json?v=0.11.1").catch(() => null)
+        fetch("./lin-compiler.wasm?v=0.11.1-pg2"),
+        fetch("./vfs.json?v=0.11.1-pg2").catch(() => null)
       ]);
       if (!wasmResp.ok) {
         throw new Error(`Failed to fetch lin-compiler.wasm (HTTP ${wasmResp.status})`);
