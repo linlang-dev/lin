@@ -816,7 +816,7 @@ Code generation runs as standalone pure-Lin subprocesses registered under `[[gen
 ### 12.2 Integer Overflow, Division by Zero, and Bounds
 
 - **Integer arithmetic overflow**: Signed and unsigned `+`, `-`, `*`, and unary `-` use **two's-complement wrapping** semantics at runtime without panicking. Unsuffixed integer literals are range-checked at compile time (`SEM010`).
-- **Division/remainder by zero**: Integer `/` and `%` by `0` trigger runtime `lin_panic` unwinding (`bare` traps or calls `@PanicHandler`).
+- **Integer division and remainder**: Integer `/` **truncates toward zero**, and `%` is the **remainder** whose sign matches the dividend (e.g., `-7 / 3 == -2`, `-7 % 3 == -1`, `7 % -3 == 1`). Signed minimum `T.MIN / -1` and `T.MIN % -1` wrap to `T.MIN` and `0` across all targets without trapping. Dividing or taking remainder by `0` triggers runtime `lin_panic` unwinding (`bare` traps or calls `@PanicHandler`).
 - **Bounds checks**: Out-of-bounds indexing or slicing on `Array`, `Slice`, `List`, and `String` triggers `lin_panic`.
 - **Floating-point**: Follows IEEE-754 (`F32` / `F64`).
 
