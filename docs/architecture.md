@@ -39,7 +39,7 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 
 - **并发三色标记-清除 GC（`runtime/native/native_gc.lin`）**：基于 `.rdata` 精确栈图（Stack Map）与循环 Safepoint 精准追踪托管引用根；采用 Size-Class 8KB Span 分页（Unix `mmap` 按 8KB 对齐）+ 3 级 48-bit `PageMap` 位图回收，配合混合写屏障、阻塞系统调用停顿与后台并发标记线程（Windows Event / POSIX `pthread_cond`）；`fixed` 保持为词法 Keep-Alive 根保活作用域（不做分代写屏障与并发搬迁压缩）。
 - **M:N 协程调度器与异步 Netpoller（`runtime/native/native_sched.lin` + `native_netpoll.lin`）**：采用 **`Coro`（协程执行载体）/ `Worker`（OS 线程，含空闲备用池）/ `RunQ`（本地工作窃取队列）** 模型，Windows 下 `Coro` 栈默认 `256KB MEM_RESERVE` + 初始 `8KB` 可读写页与 `PAGE_GUARD` VEH 按需扩页，Linux / macOS 下采用 256KB 按需零页 `mmap` + `mprotect(PROT_NONE)` 底部保护页，隔离每协程 `defer`/`recover`/用户态 `@ThreadLocal`；内置原子三态 `WaitSlot`、调度器集成 Timer 最小堆（精确休眠，`std.time.SleepMillis`/`SleepNanos`）、零 `sysmon` 异步 Netpoller（Windows `IOCP` + Linux `epoll` + macOS `kqueue`，接入 `std.net` 读写与超时）、阻塞调用 `RunQ` 移交（`Blocking`）及 `std.runtime`（`Yield`/`WaitSlot`/`Blocking`）。
-- **`bare` 无运行时裸跑模式与目标能力位（`HAS_GC` / `HAS_THREADS` / `HAS_OS_IO`）**：目标平台统一抽象为 3 个编译期正交能力位——桌面/移动/服务端 OS 为 `(true, true, true)`，托管 WASM32 与 JS 为 `(true, false, false)`，`bare` 裸跑模式（`lin.toml` `bare = true` / `--bare`）及 MCU 裸机目标为 `(false, false, false)`。`bare` 彻底跳过 GC、写屏障、Safepoint、Stack Map 与 M:N 调度器链接，语义期强制 `@NoGC` 与禁用 `Print`/`Println`/`Assert`（`SEM065`）；`!HAS_THREADS` 目标在语义期禁止 `spawn`/`select`/`<-`，标准库按能力位标注 `@file:When(BuildTarget.HAS_OS_IO)` / `@When(BuildTarget.HAS_THREADS)` 并在误用时输出带条件的 `SEM065` 诊断；`panic` 默认触发硬件 trap 或交由全局唯一的 `@PanicHandler` 接管，支持桌面极简无运行时二进制、WASM32 (`wasm32-none`)、JS (`js`/`js-web`)、RISC-V 32 (`riscv32-none`) 与 ARM Cortex-M (`thumbv7em-none`) 裸机固件。
+- **`bare` 无运行时裸跑模式与 5 个正交能力位（`HAS_GC` / `HAS_FS` / `HAS_PROCESS` / `HAS_NET` / `HAS_THREADS`）**：目标平台按 5 个编译期正交能力位分层（保留 `HAS_OS_IO` 作为 `HAS_FS && HAS_PROCESS && HAS_NET` 的兼容聚合位）——完整 OS（桌面/移动/服务端）为全 `true`，托管 `wasm32-*` 与 `js-none` 当前为 `HAS_GC = true`（`wasm32-wasi` 的 `FS`/`PROCESS` 待补齐对应实现后再置 `true`），`bare` 裸跑模式（`lin.toml` `bare = true` / `--bare`）及 MCU 裸机目标为全 `false`。`bare` 彻底跳过 GC、写屏障、Safepoint、Stack Map 与 M:N 调度器链接，语义期强制 `@NoGC` 与禁用 `Print`/`Println`/`Assert`（`SEM065`）；`!HAS_THREADS` 目标在语义期禁止 `spawn`/`select`/`<-`，标准库按能力位标注 `@file:When(...)` 并在误用时输出带条件的 `SEM065` 诊断；`panic` 默认触发硬件 trap 或交由全局唯一的 `@PanicHandler` 接管。详细完成状态见下文第 4 节。
 
 ## 编译器全管线能力与优化对齐矩阵
 
@@ -104,3 +104,22 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | **FFI 与动态链接** | `CFunc` 回调 + 外部动态库导入 / `RPATH` | ✅ | ✅ | ✅ | ✅ | 宿主导入 | `globalThis`/ESM | `CFunc` | `CFunc` | `CFunc` |
 | **确定性输出** | 零时间戳/零随机 UUID/有序布局（自举 `stage1 == stage2` 不动点基线） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | **调试与回溯** | DWARF 行号表 / Panic 源行栈回溯 | ✅ | ✅ | ✅ | ✅ | ⬜ | ⬜ | ✅（`.debug_line`） | ✅（`.debug_line`） | ✅（`.debug_line`） |
+
+### 4. 目标能力分层与完成状态矩阵
+
+与第 3 节后端优化矩阵同口径维护，图例：`✅` 已实现且能力位为 `true`、`部分` 仅提供受限子集、`⬜` 规划中（尚未实现前能力位保持 `false`）、`—` 目标不适用或有意不提供。
+
+> **门禁与软实现铁律**：`Has*()` 仅在对应实现真正落地后才置 `true`；**只对语义等价的纯计算或单线程锁做软实现**（如 `soft-float`、单线程 `Once`/`Lazy`/`Mutex`），**不为缺失的 OS 能力提供虚假运行时桩**（如内存假文件系统或把 `spawn` 退化为同步执行），缺失能力一律由编译期 `SEM065` 拦截。
+
+| 能力 / 模块 | 对应 `BuildTarget` | 完整 OS（Win/Linux/macOS/BSD/Android/OHOS/iOS） | `wasm32-wasi`（WASI p1） | `js-none` / `wasm32-none` | 裸机（RV32/RV64-none/Cortex-M） |
+| --- | --- | :---: | :---: | :---: | :---: |
+| **最小宿主约定**（`Println` / `std.time` / 非加密 `std.rand`） | 无需门禁 | ✅ | ✅ | ✅（`std.time` 宿主时钟） | —（禁用） |
+| **托管堆与 GC**（`^T` / `String` / 容器 / `box` / `fixed`） | `HAS_GC` | ✅ | ✅ | ✅ | — |
+| **本地文件系统**（`std.fs` / `std.gen` / `hot_io`） | `HAS_FS` | ✅ | ⬜（待接 `path_open`） | — | — |
+| **进程与环境**（`std.os`：args/env/exit/cwd/`RunCmd`） | `HAS_PROCESS` | ✅ | ⬜（无 `RunCmd`） | — | — |
+| **原生 Socket 与 DNS**（`std.net` / `std.http`） | `HAS_NET` | ✅ | —（WASI p1 无） | — | — |
+| **OS 线程与 M:N 调度器**（`spawn`/`select`/`Channel`） | `HAS_THREADS` | ✅ | — | — | — |
+| **单线程同步软实现**（`Once`/`Lazy`/`Mutex`/`WaitGroup`） | — | ✅（并发） | ⬜（待退化） | ⬜（待退化） | —（用 `core.sync`） |
+| **热更新**（`std.hot` 加载 + 文件监听） | `HAS_GC` / `HAS_FS` / `HAS_THREADS` | ✅ | 部分（内存加载） | 部分（内存加载） | — |
+| **无 FPU 软浮点**（`--soft-float`） | — | — | — | — | ✅ |
+| **门禁统一迁移**（`compiler/` 与 `std/` 现有 `@file:When`） | 5 能力位 | ⬜（`0.16.0` 升级 `stage0` 后替换） | ⬜ | ⬜ | — |

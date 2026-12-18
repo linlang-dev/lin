@@ -787,7 +787,7 @@ AttrArg  = [ ident ":" ] Expr .
 - `ARCH: TargetArch`: `X86_64`, `AArch64`, `Wasm32`, `RiscV32`, `RiscV64`, `LoongArch64`, `Thumbv7em`, `Js`.
 - `MODE: BuildMode`: `Normal`, `Test`, `Bench`.
 - `IS_UNIX: Bool`, `IS_TEST: Bool`, `POINTER_WIDTH: I64` (32 or 64).
-- Orthogonal capability bits: `HAS_GC: Bool`, `HAS_THREADS: Bool`, `HAS_OS_IO: Bool`.
+- Five orthogonal capability bits: `HAS_GC: Bool`, `HAS_FS: Bool`, `HAS_PROCESS: Bool`, `HAS_NET: Bool`, `HAS_THREADS: Bool` (`HAS_OS_IO: Bool` is kept as a compatibility aggregate of `HAS_FS && HAS_PROCESS && HAS_NET`).
 
 ### 11.4 Compile-Time Asset Embedding (`@Embed`)
 

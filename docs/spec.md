@@ -787,7 +787,7 @@ AttrArg  = [ ident ":" ] Expr .
 - `ARCH: TargetArch`：`X86_64`、`AArch64`、`Wasm32`、`RiscV32`、`RiscV64`、`LoongArch64`、`Thumbv7em`、`Js`。
 - `MODE: BuildMode`：`Normal`、`Test`、`Bench`。
 - `IS_UNIX: Bool`、`IS_TEST: Bool`、`POINTER_WIDTH: I64`（32 或 64）。
-- 三个正交能力位：`HAS_GC: Bool`、`HAS_THREADS: Bool`、`HAS_OS_IO: Bool`。
+- 五个正交能力位：`HAS_GC: Bool`、`HAS_FS: Bool`、`HAS_PROCESS: Bool`、`HAS_NET: Bool`、`HAS_THREADS: Bool`（保留 `HAS_OS_IO: Bool` 作为 `HAS_FS && HAS_PROCESS && HAS_NET` 的兼容聚合位）。
 
 ### 11.4 编译期资源嵌入 `@Embed`
 

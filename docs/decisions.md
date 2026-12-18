@@ -14,6 +14,7 @@
 | 元编程采用独立子进程 Source Generator | 宏系统、全功能 CTFE、重型运行时反射（`std.reflect`） | 零运行时反射开销、零编译器 ABI 耦合、支持交叉编译；拒绝第三方脚本以保持确定性构建 |
 | 仅提供 `TypeName[T]()` / `TypeId[T]()` | 字段级运行时反射元数据表 | 满足类型擦除与 `dyn.Downcast[T]()` 即可，调试与序列化交由 `ToString`、`${...}` 与 `@Serialize` |
 | 全平台纯 Native 后端 | C17 后端、多套内部 schema 并存 | 零外部工具链依赖（无 gcc / 外部 linker），简化维护并保证确定性输出与自举不动点 |
+| 5 个正交目标能力位（`GC`/`FS`/`PROCESS`/`NET`/`THREADS`） | 粗粒度 `HAS_OS_IO` 捆绑线程/网络/文件，或 20+ 细碎开关；空壳 `js-node` 目标；为缺失 OS 能力做虚假运行时桩 | 精确区分完整 OS、单线程宿主（`wasm32-wasi`）、纯沙箱（`js-none`/`wasm32-none`）与裸机；仅对语义等价的纯计算/单线程锁做软实现，缺失能力在编译期以 `SEM065` 拦截 |
 
 ## 2. 内存模型与资源管理
 
