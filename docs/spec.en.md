@@ -1,6 +1,6 @@
 # The Lin Programming Language Specification
 
-> **Status**: Draft (Lin `0.15.0-dev`) · **Authoritative**: [spec.md](spec.md) (Chinese) · **English Mirror**: This document  
+> **Status**: Draft (Lin `0.16.0-dev`) · **Authoritative**: [spec.md](spec.md) (Chinese) · **English Mirror**: This document  
 > **Related**: [Design Decisions & Rationale](decisions.md) · [Compiler Architecture](architecture.md) · [Roadmap](roadmap.md)
 
 This specification defines the lexical structure, grammar, and static and runtime semantics of the Lin programming language. It serves as the single reference for compiler implementations, standard library contracts, official documentation, and external tooling (parsers, formatters, LSP servers, and static analyzers). Design rationale and rejected alternatives live in [decisions.md](decisions.md); compiler internals and backend optimizations live in [architecture.md](architecture.md).
@@ -22,7 +22,7 @@ Lin is a statically typed, declarative, locally decidable application-level prog
 - **must / must not**: Mandatory rules; violations are compile-time errors or undefined behavior.
 - **may**: Optional behavior.
 - **Undefined behavior (UB)**: Triggered only by `unsafe` code or violated runtime preconditions; the compiler makes no guarantee about the result.
-- **Implementation note**: Callout blocks document notable behavior or known divergences in the `0.15.0-dev` reference compiler.
+- **Implementation note**: Callout blocks document notable behavior or known divergences in the `0.16.0-dev` reference compiler.
 
 ### 1.3 EBNF Notation
 
@@ -90,7 +90,6 @@ select    self      spawn     struct    trait     try       unsafe
 var
 ```
 
-> Transition note: `pin` is temporarily retained in `0.15.0` as a bootstrap alias for `fixed` (still reserved as a keyword) and is scheduled for removal in `0.16.0` after upgrading `stage0`.
 
 **Boolean literal tokens (2)**: `true`, `false`.
 
@@ -155,7 +154,7 @@ int_suffix  = "i8" | "i16" | "i32" | "i64" | "isize"
 - Decimal integers without `.`, `e`, or `E` may carry `f32` or `f64` (e.g., `1f32`), promoting them to float literals. Non-decimal integers cannot take float suffixes.
 - Unsuffixed integer literals default to `I64`; when an explicit integer expected type is present, they adapt to the target type with compile-time range checking.
 
-> **Implementation note (0.15.0-dev)**: `0b` and `0o` check `U64` overflow during lexing; `0x` retains raw text and is checked during semantic analysis/lowering.
+> **Implementation note (0.16.0-dev)**: `0b` and `0o` check `U64` overflow during lexing; `0x` retains raw text and is checked during semantic analysis/lowering.
 
 #### 2.7.2 Floating-Point Literals
 
@@ -252,7 +251,7 @@ A package is defined by `lin.toml`:
 - Local scope takes precedence over module and imported scopes.
 - Local `let`, `var`, and `const` may shadow outer locals and parameters. Duplicate binding names within a single `let` destructuring pattern are forbidden.
 
-> **Implementation note (0.15.0-dev)**:  
+> **Implementation note (0.16.0-dev)**:  
 > 1. Re-declaring `let`/`var`/`const` with the same name in the same block is currently permitted (`let`/`const` shadowing `var` removes mutability; exiting `{ ... }` blocks and `for ... in` loops restores outer bindings and mutability).  
 > 2. At module scope, aside from `def Type` / `def Type: Trait` (`SEM062`) and `enum(Int)` discriminants (`SEM075`), duplicate top-level declarations currently overwrite entries without an explicit error.
 
@@ -794,7 +793,6 @@ AttrArg  = [ ident ":" ] Expr .
 | `BuildTarget.HAS_PROCESS` | `Bool` | Capability bit: process / environment available |
 | `BuildTarget.HAS_NET` | `Bool` | Capability bit: network sockets available |
 | `BuildTarget.HAS_THREADS` | `Bool` | Capability bit: multithreading available |
-| `BuildTarget.HAS_OS_IO` | `Bool` | Compatibility aggregate equivalent to `HAS_FS && HAS_PROCESS && HAS_NET` |
 
 ### 11.4 Compile-Time Asset Embedding (`@Embed`)
 
