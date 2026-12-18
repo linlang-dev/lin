@@ -746,7 +746,7 @@ AttrArg  = [ ident ":" ] Expr .
 - Attribute groups `@Attr { decl1; decl2 }` flatten and propagate `@Attr` to each member declaration.
 - File-level attributes (`@file:NoGC`, `@file:Bare`, `@file:Unsafe`, `@file:When`) must precede `import`.
 - Arguments may be positional or named and must be compile-time constants (`SEM046` undefined, `SEM047` invalid argument, `SEM068` invalid target, `SEM069` duplicate).
-- Annotating a `struct` with `@Attribute(targets: Slice[AttrTarget] = [.All], allowMultiple: Bool = false)` defines a custom attribute. Fields must be compile-time constant scalars, `String`, fieldless `enum`, or slices thereof (`SEM045`); defaults distinguish optional fields.
+- Annotating a `struct` with `@Attribute` defines a custom attribute (`Attribute` is a built-in `struct` with optional fields `targets: Slice[AttrTarget] = [.All]` and `allowMultiple: Bool = false`, e.g., `@Attribute(targets: [.Func])`). Custom attribute fields must be compile-time constant scalars, `String`, fieldless `enum`, or slices thereof (`SEM045`); field defaults distinguish optional fields.
 - `AttrTarget` variants: `All`, `Struct`, `Enum`, `Trait`, `Def`, `Func`, `Method`, `Field`, `Const`, `GlobalVar`, `TypeAlias`, `Param`.
 
 ### 11.2 Built-in Attributes (21)

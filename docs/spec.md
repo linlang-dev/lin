@@ -746,7 +746,7 @@ AttrArg  = [ ident ":" ] Expr .
 - 支持 `@Attr { decl1; decl2 }` 注解组（展开并继承至组内各顶层声明）。
 - 文件级注解仅支持 `@file:NoGC`、`@file:Bare`、`@file:Unsafe`、`@file:When`，须位于 `import` 之前。
 - 注解实参支持位置参数与具名参数，且必须为编译期常量（未定义报 `SEM046`，实参非法报 `SEM047`，目标位置不合法报 `SEM068`，不可重复时重复使用报 `SEM069`）。
-- 使用 `@Attribute(targets: Slice[AttrTarget] = [.All], allowMultiple: Bool = false)` 标注 `struct` 可定义自定义注解；其字段仅允许编译期常量标量、`String`、无载荷 `enum` 或上述类型的常量切片（`SEM045`），支持默认值区分必填/可选。
+- 使用 `@Attribute` 标注 `struct` 可定义自定义注解（`Attribute` 为内置 `struct`，可选字段 `targets: Slice[AttrTarget] = [.All]`、`allowMultiple: Bool = false`，例如 `@Attribute(targets: [.Func])`）；自定义注解的字段仅允许编译期常量标量、`String`、无载荷 `enum` 或上述类型的常量切片（`SEM045`），支持字段默认值区分必填/可选。
 - `AttrTarget` 枚举成员：`All`、`Struct`、`Enum`、`Trait`、`Def`、`Func`、`Method`、`Field`、`Const`、`GlobalVar`、`TypeAlias`、`Param`。
 
 ### 11.2 内置注解清单（21 个）
