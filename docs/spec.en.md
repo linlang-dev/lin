@@ -73,11 +73,11 @@ Identifiers name modules, types, traits, functions, variables, fields, variants,
 
 ```ebnf
 ident       = ident_start { ident_cont } .
-ident_start = "_" | "A" … "Z" | "a" … "z" | utf8_non_ascii .
-ident_cont  = ident_start | "0" … "9" .
+ident_start = "_" | "A" … "Z" | "a" … "z" | unicode_xid_start .
+ident_cont  = ident_start | "0" … "9" | unicode_xid_continue .
 ```
 
-`utf8_non_ascii` denotes any UTF-8 byte sequence starting with a byte `>= 0x80`. Identifiers are case-sensitive and must not be reserved keywords.
+Non-ASCII code points follow **Unicode UAX #31** (`XID_Start` and `XID_Continue` from Unicode 15.0.0), rejecting invalid UTF-8, surrogates, full-width punctuation, zero-width/bidi control characters, and emoji. Identifiers are compared by raw code points (no NFC/NFKC normalization), are case-sensitive, and must not be reserved keywords.
 
 ### 2.4 Keywords
 
@@ -721,7 +721,7 @@ The following trigger undefined behavior (only reachable when `unsafe` operation
 ### 10.3 C FFI and FFI-Safe Types
 
 - `@Extern("symbol", lib: "...")` declares an external C symbol and optional library; implies `@NoGC` and caller-side `unsafe`.
-- `@Export("symbol")` exports a C-visible symbol; forbidden on generic functions, `def` methods, bodyless functions, or combined with `@Extern` (`SEM060`).
+- `@Export("symbol")` exports a C-visible symbol (the symbol name must be pure ASCII); forbidden on generic functions, `def` methods, bodyless functions, or combined with `@Extern` (`SEM060`).
 - `@ReprC` applies to `struct` (all fields must be FFI-safe) and fieldless `enum(Int)` (must declare an integer base type); otherwise `SEM042`.
 - **FFI-safe types**: fixed-width integers/`ISize`/`USize`/`std.ffi` C integers, `F32`/`F64`, `Bool`, `Unit`/`CVoid`, `*T`, `?*T`, `CFunc[F]`, `?CFunc[F]`, `@ReprC struct`, `@ReprC enum(Int)`, and `Array[T, N]` of FFI-safe elements. Non-FFI-safe types in `@Extern`/`@Export` signatures, C varargs, or exported globals report `SEM043`.
 

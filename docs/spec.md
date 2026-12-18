@@ -73,11 +73,11 @@ Lin 支持四类注释：
 
 ```ebnf
 ident       = ident_start { ident_cont } .
-ident_start = "_" | "A" … "Z" | "a" … "z" | utf8_non_ascii .
-ident_cont  = ident_start | "0" … "9" .
+ident_start = "_" | "A" … "Z" | "a" … "z" | unicode_xid_start .
+ident_cont  = ident_start | "0" … "9" | unicode_xid_continue .
 ```
 
-其中 `utf8_non_ascii` 表示任意大于等于 `0x80` 的 UTF-8 字节序列。标识符区分大小写，且不得与保留关键字相同。
+非 ASCII 部分遵循 **Unicode UAX #31**（Unicode 15.0.0 的 `XID_Start` 与 `XID_Continue` 派生属性），拒绝非法 UTF-8、代理区码点、全角标点、零宽字符、双向控制符及 emoji；标识符按码点直接比较（不做 NFC/NFKC 规范化），区分大小写，且不得与保留关键字相同。
 
 ### 2.4 关键字
 
@@ -721,7 +721,7 @@ SelectArm  = "_" Block
 ### 10.3 C FFI 与 FFI-safe 类型
 
 - `@Extern("symbol", lib: "...")` 声明外部 C 符号与可选系统链接库；默认隐含 `@NoGC` 与调用点 `unsafe`。
-- `@Export("symbol")` 导出 C 可见符号；禁止用于泛型函数、`def` 方法、无函数体函数，且禁止与 `@Extern` 共用（`SEM060`）。
+- `@Export("symbol")` 导出 C 可见符号（符号名须为纯 ASCII 字符）；禁止用于泛型函数、`def` 方法、无函数体函数，且禁止与 `@Extern` 共用（`SEM060`）。
 - `@ReprC` 应用于 `struct`（要求全部字段 FFI-safe）与无载荷 `enum(Int)`（要求显式声明整数底层类型），否则报 `SEM042`。
 - **FFI-safe 类型**：固定宽整数/`ISize`/`USize`/`std.ffi` C 整数、`F32`/`F64`、`Bool`、`Unit`/`CVoid`、`*T`、`?*T`、`CFunc[F]`、`?CFunc[F]`、`@ReprC struct`、`@ReprC enum(Int)`、以及元素为 FFI-safe 的 `Array[T, N]`。非 FFI-safe 类型出现在 `@Extern`/`@Export` 签名、C 变参或导出全局中报 `SEM043`。
 
