@@ -65,7 +65,6 @@ Lin supports four comment forms:
 - **File/module doc comments**: `//!` through end of line; must precede all other tokens in the file.
 - **Block comments**: delimited by `/*` and `*/`; **nesting is supported** (e.g., `/* a /* b */ c */`).
 
-> **Implementation note (0.14.0-dev)**: An unterminated block comment reaching EOF does not currently emit a lex error.
 
 ### 2.3 Identifiers
 
@@ -134,7 +133,6 @@ self      spawn     struct    trait     try       unsafe    var
    - In a code block `{ stmt ... }`, a trailing expression produces the block's value iff it is **not** followed by an explicit `;`.
 4. **Parenthesized and bracketed lists**: Lists inside `(...)` and `[...]` use `,` as separator; trailing commas are allowed.
 
-> **Implementation note (0.14.0-dev)**: `ParseTrailingLambda` does not currently check whether the final expression is followed by `;`, so a trailing semicolon still yields a tail value there. Regular blocks and `if`/`match` blocks suppress the tail value on `;`.
 
 ### 2.7 Literals
 
@@ -192,15 +190,12 @@ Single-line `"..."` and multiline `"""..."""` strings both support symmetric ext
   - `expr` must be `String`, `Bool`, `Char`, a built-in integer/float, `dyn ToString`, or a type implementing `ToString(self) -> String` (otherwise `SEM057`).
   - Forbidden inside `@NoGC` functions (`SEM041`).
 
-> **Implementation note (0.14.0-dev)**: Unknown escape sequences in strings currently emit the escaped character verbatim without reporting a lex error.
 
 #### 2.7.4 Character and Byte Literals
 
 - **Character `'...'`**: Type `Char` (32-bit Unicode scalar value). Single-line, non-empty, holding one valid UTF-8 character or string escape (`\xHH` encodes as a Unicode code point).
 - **Byte `b'...'`**: Type `U8`. Holds one ASCII byte (`< 0x80`) or byte escape (`\n`, `\r`, `\t`, `\\`, `\"`, `\'`, `\$`, `\0`, `\xHH`). `\u{...}`, non-ASCII bytes, and unknown escapes are lex errors.
-- **Byte strings `b"..."` / `b#"..."#`**: Default type is read-only `Slice[U8]` (static-data zero-copy, `@NoGC`-compatible); conforms to `Array[U8, N]` or `Array[U8, _]` when expected. Supports `\` + `N` `#`s byte escapes; no interpolation, `\u{...}`, non-ASCII bytes, or `b"""..."""`.
-
-> **Implementation note (0.14.0-dev)**: When `N > 0`, `b#"..."#` currently permits raw newlines (only `N == 0` rejects them).
+- **Byte strings `b"..."` / `b#"..."#`**: Default type is read-only `Slice[U8]` (static-data zero-copy, `@NoGC`-compatible); conforms to `Array[U8, N]` or `Array[U8, _]` when expected. Supports `\` + `N` `#`s byte escapes; no interpolation, `\u{...}`, non-ASCII bytes, or `b"""..."""`. Raw newlines are permitted when `N > 0` and rejected when `N == 0`.
 
 ---
 
@@ -236,7 +231,7 @@ A package is defined by `lin.toml`:
 
 - `[dependencies]` accepts `"owner/name" = "^1.2.3"` (imported by short name) and `alias = { pkg = "owner/name", version = "1.2.3" }`. Each import name must resolve to a single package satisfying all constraints (`PKG007` on conflict).
 - Version constraints: exact tag; `^` locks the first non-zero component; `~` locks major and minor; `*` picks the highest stable release. `lin.lock` records index, source, version, and commit.
-- Build flags: `bare = true` (runtime-free mode; forbids depending on non-`bare` external packages, `PKG002`), `unsafe = true` (function bodies default to `unsafe` without changing the external API contract), `shared = true`, `static = true`, `no_libc = true`, `hot_update = true`.
+- Build flags: `bare = true` (runtime-free mode; forbids depending on non-`bare` external packages, `PKG010`), `unsafe = true` (function bodies default to `unsafe` without changing the external API contract), `shared = true`, `static = true`, `no_libc = true`, `hot_update = true`.
 
 ### 3.4 Visibility
 
@@ -256,9 +251,8 @@ A package is defined by `lin.toml`:
 - Local `let`, `var`, and `const` may shadow outer locals and parameters. Duplicate binding names within a single `let` destructuring pattern are forbidden.
 
 > **Implementation note (0.14.0-dev)**:  
-> 1. Re-declaring `let`/`var`/`const` with the same name in the same block is currently permitted (overwrites `locals`), and `let x` shadowing `var x` does not remove `x` from `mutLocals` (destructuring bindings do).  
-> 2. Plain `{ ... }` blocks and `for ... in` loops do not restore `locals`/`mutLocals` on exit; `if let`, `for let`, `match` arms, `select` arms, and lambda parameters do.  
-> 3. At module scope, aside from `def Type` / `def Type: Trait` (`SEM062`) and `enum(Int)` discriminants (`SEM075`), duplicate top-level declarations currently overwrite entries without an explicit error.
+> 1. Re-declaring `let`/`var`/`const` with the same name in the same block is currently permitted (`let`/`const` shadowing `var` removes mutability; exiting `{ ... }` blocks and `for ... in` loops restores outer bindings and mutability).  
+> 2. At module scope, aside from `def Type` / `def Type: Trait` (`SEM062`) and `enum(Int)` discriminants (`SEM075`), duplicate top-level declarations currently overwrite entries without an explicit error.
 
 ### 3.6 Naming Conventions
 
@@ -391,7 +385,7 @@ TypeAliasDecl = [ Vis ] "type" ident [ TypeParams ] "=" Type .
 - `where` clauses are allowed only on `trait`, `def`, and `fun` (forbidden on `struct` / `enum`).
 - Generic bodies are type-checked once at declaration; call sites instantiate signatures and verify bounds (`SEM061`).
 
-> **Implementation note (0.14.0-dev)**: Inline bounds (e.g., `fun F[T: A + B]`) currently accept both `+` and `&`, while `where` accepts only `&` (`where T: A & B`). Using `&` uniformly is recommended. Inline bounds on `struct` / `enum` are silently discarded by the parser.
+> **Implementation note (0.14.0-dev)**: Inline bounds (e.g., `fun F[T: A & B]`) and `where` clauses (`where T: A & B`) both accept only `&`. Inline bounds on `struct` / `enum` are currently silently discarded by the parser.
 
 ---
 
@@ -417,7 +411,7 @@ Only the following controlled implicit conversions are permitted:
 2. Concrete `T` or `^T` converting to `dyn Trait` when `def T: Trait` holds (or `Trait == Any` and `T` is not `dyn`).
 3. Unsuffixed integer literals adapting to an in-range target integer type.
 
-> **Implementation note (0.14.0-dev)**: `TypesCompatible` is currently more permissive than this rule — it allows any `I64` expression for any integer type and any `F64` for `F32`, and omits `TraitHasSelfParam` on implicit `dyn` conversion. Use explicit `as` for portable code.
+> **Implementation note (0.14.0-dev)**: `TypesCompatible` is currently more permissive than this rule — it allows any `I64` expression for any integer type and any `F64` for `F32`. Use explicit `as` for portable code.
 
 ### 5.3 Explicit `as` and Library Conversion Matrix
 
@@ -523,10 +517,10 @@ Highest to lowest (numeric values match `BinaryPrec` in the reference compiler):
 | Prec | Assoc | Operators / Forms |
 |---:|---|---|
 | Postfix (>110) | Left | `.f`, `.0`, `.0.1`, `?.f`, `?.0`, `?[...]`, `(...)`, `[...]`, postfix `{...}` |
-| 110 | Right | Unary symbols: `-`, `!`, `~`, `&`, `*`, `<-` (channel receive) |
+| 110 | Right | Unary symbols & value prefixes: `-`, `!`, `~`, `&`, `*`, `<-` (channel receive), `try`, `box` |
 | 105 | Left | `as Type` |
 | 100 | Left | `*`, `/`, `%` |
-| 100 | Right | Keyword prefixes: `unsafe`, `recover`, `spawn`, `pin(...)`, `try`, `box` |
+| 100 | Right | Scope prefixes: `unsafe`, `recover`, `spawn`, `pin(...)` |
 | 90 | Left | `+`, `-` |
 | 80 | Left | `<<`, `>>` |
 | 70 | Left | `&` (bitwise AND) |
@@ -543,7 +537,6 @@ Highest to lowest (numeric values match `BinaryPrec` in the reference compiler):
 
 Assignment (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`) is a **statement**, not an expression, and cannot be chained.
 
-> **Implementation note (0.14.0-dev)**: `try`, `box`, `unsafe`, `recover`, `spawn`, and `pin(...)` currently parse at precedence **100** (not 110), so `try a * b` parses as `try (a * b)` and `try a as T` as `try (a as T)`, whereas `try a + b` parses as `(try a) + b`. Use parentheses when grouping matters.
 
 ### 7.2 Composite Literals and Construction
 
@@ -678,11 +671,9 @@ SelectArm  = "_" Block
 - **`Slice[T]` escape rules (`SEM077`)**:
   - Slices originating from `Slice[T]` literals, non-`^T` stack `Array[T, N]` slicing/`.AsSlice()`, or propagated through composite literals/`?.`/`??`/`try`/branches/calls are tracked as **stack-origin slices**.
   - **Stack-origin slices** must not escape via return values, struct/enum/tuple literals, assignment to fields/indices/`*p`/globals, `box`, channels, heap containers, closures, or `spawn`.
-  - **Non-`var` parameter slices** must not escape into heap containers, field/index/`*p`/global assignments, `box`, channels, closures, or `spawn`.
+  - **Non-`var` parameter slices** may be returned (the caller remains responsible for the backing storage lifetime), but must not escape into heap containers, field/index/`*p`/global assignments, `box`, channels, closures, or `spawn`.
 
-> **Implementation note (0.14.0-dev)**:  
-> 1. `pin` is currently tracked as a single boolean flag `inPin` (not per variable) and is cleared inside lambdas and `spawn`.  
-> 2. Return statements currently check with `includeParams = false`, permitting returning a parameter `Slice[T]` (only stack-origin slices are rejected on return).
+> **Implementation note (0.14.0-dev)**: `pin` is currently tracked as a single boolean flag `inPin` (not per variable) and is cleared inside lambdas and `spawn`.
 
 ### 9.4 Atomics and Data Races
 
@@ -737,12 +728,9 @@ The following trigger undefined behavior (only reachable when `unsafe` operation
 - **`@NoGC` (`SEM041`)**: Function/method `@NoGC` and `@file:NoGC` (implied by `@Bare`, `@PanicHandler`, `@Interrupt`, `@Extern`) forbid GC heap allocations and calling non-`@NoGC` functions/methods:
   - Forbidden: `box`, closures, `spawn`, string interpolation, string `+`, GC collection/map literals (`List`/`Set`/`Map`), `dyn Trait` boxing, and allocating APIs (`I64ToString`, `StringBuilder`, `Mutex.New`, `List.Push`, `Map.Set`, `Set.Add`, `Seq`, `String.Chars`, etc.).
   - Allowed: value types `?T` / `T ! E`, `try`, `match`, `defer`, `recover`, `Array[T, N]`, `Slice[T]` literals, `b"..."`, static generics `[T]`, `*T`, and `std.alloc`.
-- **`bare` mode**: Package `bare = true` / CLI `--bare` (and `none` / `freestanding` targets) implies `@NoGC`, omits GC and scheduler linking, disables runtime builtins `Print`/`Println`/`Assert` (`SEM065`), and forbids depending on non-`bare` external packages (`PKG002`; `core.*` is always allowed).
+- **`bare` mode**: Package `bare = true` / CLI `--bare` (and `none` / `freestanding` targets) implies `@NoGC`, omits GC and scheduler linking, disables runtime builtins `Print`/`Println`/`Assert` (`SEM065`), and forbids depending on non-`bare` external packages (`PKG010`; `core.*` is always allowed).
 
-> **Implementation note (0.14.0-dev)**:  
-> 1. `@NoGC` currently rejects all non-`dyn` sources converted to `dyn Trait` (including `^T -> dyn Trait`), reporting `SEM041`.  
-> 2. `@Interrupt` types its `vector` parameter as `String` in `core.prelude` and the semantic checker (e.g., `@Interrupt("SysTick")`, `@Interrupt("IRQ0")`).  
-> 3. `@Align` power-of-2 checking currently runs only on `struct`; `@Section` leading-`.` checking runs only on functions/methods.
+> **Implementation note (0.14.0-dev)**: `@Interrupt` types its `vector` parameter as `String` in `core.prelude` and the semantic checker (e.g., `@Interrupt("SysTick")`, `@Interrupt("IRQ0")`).
 
 ---
 
@@ -988,11 +976,13 @@ AttrArg       = [ ident ":" ] Expr .
 | `WARN001` | Unreachable code after diverging statement |
 | `WARN002` | Unused local variable |
 | `WARN003` | Reference to a `@Deprecated` item |
-| `PKG001` | Dependency error in `lin.toml`, or failed to load imported module |
-| `PKG002` | Invalid Git dependency, or `bare` package depending on a non-`bare` external package |
+| `PKG001` | Dependency error in `lin.toml` |
+| `PKG002` | Invalid Git dependency |
 | `PKG003` | Cannot checkout dependency version/ref |
 | `PKG004` | Cannot write `lin.lock` |
 | `PKG005` | Cannot resolve `pkg@version` from index |
 | `PKG006` | Locked version missing or altered in index |
 | `PKG007` | Import name conflicts with another dependency |
 | `PKG008` | Checked-out package `lin.toml` mismatches index |
+| `PKG009` | Failed to load imported module |
+| `PKG010` | `bare` package depending on a non-`bare` external package |
