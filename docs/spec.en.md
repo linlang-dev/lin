@@ -722,6 +722,7 @@ The following trigger undefined behavior (only reachable when `unsafe` operation
 - `VolatileRead` / `VolatileWrite` perform volatile memory access (require `unsafe`).
 - `@Align(N)` (`N` positive power of 2, `SEM065`) sets alignment; `@Section(".name")` (must start with `.`, `SEM065`) places symbols in a section; `@Used` prevents DCE pruning of unreferenced functions/methods/globals; `@Packed` removes inter-field padding and sets default alignment to 1 (dereferencing a raw pointer taken to an unaligned field is UB; use `core.mem.ReadUnaligned`/`WriteUnaligned`); `@Union` defines an untagged union `struct` (all fields at offset 0, forbids GC pointers or empty structs `SEM042`, literal initializes at most 1 field, no `==`/`!=`, reading a field requires `unsafe` `SEM040`, writing is safe); `@Interrupt("vector")` (`String`, e.g., `@Interrupt("SysTick")`, `@Interrupt("IRQ0")`) marks a `() -> Unit` interrupt handler implying `@NoGC` (`SEM066`).
 - `core.mem` provides `unsafe` low-level primitives: `Uninit[T]()` (skips stack zeroing; rejects types containing GC pointers `SEM041`; reading unwritten bytes is UB), `BitCast[To, From](val)` (compile-time equal-size check `SEM010`), `ReadUnaligned[T](ptr)`, and `WriteUnaligned[T](ptr, val)` (byte-wise load/store for unaligned addresses or `@Packed` fields).
+- Builtin `Unreachable()` must be called inside `unsafe` (`SEM040`), diverges semantically (satisfies `@NoReturn` and branch convergence), and lowers to `IrTerm.Unreachable`; executing it at runtime is UB.
 
 ### 10.5 `@NoGC` and `bare` Mode
 
@@ -762,6 +763,8 @@ AttrArg  = [ ident ":" ] Expr .
 | `@PanicHandler` | `Func` | No | Single global uncaught-panic handler (`()` or `(String)` -> `Unit`); implies `@NoGC` |
 | `@NoReturn` | `Func`, `Method` | No | Never returns (`Unit` `SEM053`, all paths diverge `SEM054`) |
 | `@Inline(enable: Bool = true)` | `Func`, `Method` | No | Inlining hint/suppression |
+| `@Cold` | `Func`, `Method` | No | Cold-path hint (suppresses inlining by default, symmetric to `@Inline`) |
+| `@Weak` | `Func`, `Method`, `GlobalVar` | No | Weak symbol (emits `STB_WEAK` in bare-metal ELF32/ELF64 `.symtab`; metadata-only on PE/Mach-O/WASM/JS) |
 | `@Deprecated(message: String = "")` | `Struct`, `Enum`, `Trait`, `Func`, `Method`, `Field`, `Const`, `GlobalVar`, `TypeAlias` | No | Marks deprecated; references emit `WARN003` |
 | `@Export(symbol: String = "")` | `Func`, `Method`, `GlobalVar` | No | Exports a C ABI symbol (`SEM060`) |
 | `@Extern(symbol: String = "", lib: String = "")` | `Func`, `Method`, `GlobalVar` | No | Declares external C symbol and library; implies `@NoGC` and caller `unsafe` |

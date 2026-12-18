@@ -722,6 +722,7 @@ SelectArm  = "_" Block
 - `VolatileRead` / `VolatileWrite` 提供易失访存原语（须在 `unsafe` 内调用）。
 - `@Align(N)`（`N` 为正 2 的幂，`SEM065`）控制 `struct` 与全局变量对齐；`@Section(".name")`（须以 `.` 开头，`SEM065`）控制段放置；`@Used` 禁止 DCE 裁剪未直接引用的函数/方法/全局变量；`@Packed` 取消 `struct` 字段间 padding 并将默认对齐设为 1（对其未对齐字段取址后通过常规裸指针直接解引用属于 UB，须改用 `core.mem.ReadUnaligned`/`WriteUnaligned`）；`@Union` 声明无标签联合体 `struct`（所有字段偏移为 0、禁止包含 GC 指针或零字段 `SEM042`、字面量最多初始化 1 个字段、不支持 `==`/`!=`、读取字段须在 `unsafe` 内 `SEM040`，写入字段安全）；`@Interrupt("vector")`（`vector` 为 `String`，如 `@Interrupt("SysTick")`、`@Interrupt("IRQ0")`）声明无参无返回且隐含 `@NoGC` 的中断处理函数（`SEM066`）。
 - `core.mem` 提供 `unsafe` 底层原语：`Uninit[T]()`（跳过栈槽清零，禁止含 GC 指针的类型 `SEM041`，读取未写字节属 UB）、`BitCast[To, From](val)`（编译期校验 `To` 与 `From` 等宽 `SEM010`）、`ReadUnaligned[T](ptr)` 与 `WriteUnaligned[T](ptr, val)`（按字节读写，适用于未对齐地址或 `@Packed` 字段）。
+- 内建 `Unreachable()` 须在 `unsafe` 内调用（`SEM040`），语义上视为发散表达式（可满足 `@NoReturn` 与分支收敛），降级为 `IrTerm.Unreachable`；实际执行到 `Unreachable()` 属于 UB。
 
 ### 10.5 `@NoGC` 与 `bare` 无运行时模式
 
@@ -762,6 +763,8 @@ AttrArg  = [ ident ":" ] Expr .
 | `@PanicHandler` | `Func` | 否 | 全局唯一未捕获崩溃接管（`()` 或 `(String)` -> `Unit`），隐含 `@NoGC` |
 | `@NoReturn` | `Func`, `Method` | 否 | 永不返回（返回 `Unit` `SEM053`，全路径发散 `SEM054`） |
 | `@Inline(enable: Bool = true)` | `Func`, `Method` | 否 | 内联提示/禁止 |
+| `@Cold` | `Func`, `Method` | 否 | 冷路径提示（默认抑制内联，与 `@Inline` 对称） |
+| `@Weak` | `Func`, `Method`, `GlobalVar` | 否 | 弱符号（裸机 ELF32/ELF64 `.symtab` 发射 `STB_WEAK`；PE/Mach-O/WASM/JS 当前保留为元数据） |
 | `@Deprecated(message: String = "")` | `Struct`, `Enum`, `Trait`, `Func`, `Method`, `Field`, `Const`, `GlobalVar`, `TypeAlias` | 否 | 废弃标记，引用时触发 `WARN003` |
 | `@Export(symbol: String = "")` | `Func`, `Method`, `GlobalVar` | 否 | 导出 C ABI 符号（`SEM060`） |
 | `@Extern(symbol: String = "", lib: String = "")` | `Func`, `Method`, `GlobalVar` | 否 | 声明外部 C 符号与链接库，隐含 `@NoGC` 与调用点 `unsafe` |
