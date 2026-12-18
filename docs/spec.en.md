@@ -1030,7 +1030,7 @@ All compiler diagnostics use pure English messages with layered diagnostic codes
 | Code | Meaning |
 |---|---|
 | `GEN001` | Source Generator configuration, build, or runtime failure, or generator-emitted diagnostic |
-| `IR001`–`IR019` | Internal IR structure and validation errors (invalid layout, GC offset, CFG, terminator, vreg, vtable, etc.) |
+| `IR001`–`IR019` | Internal IR structure and validation errors (excluding reserved `IR006`; invalid layout, GC offset, CFG, terminator, vreg, vtable, etc.) |
 | `BE001` | Unresolved symbol, local label, direct call, extern call, or undefined function |
 | `BE002` | Unsupported inline assembly instruction for the target architecture |
 | `BE003` | Attempt to link an external C symbol under `no_libc` / `--no-libc` |
@@ -1040,3 +1040,4 @@ All compiler diagnostics use pure English messages with layered diagnostic codes
 | `BE007` | Bare-metal Flash or RAM overflow |
 | `BE008` | Floating-point literal or operation under `--soft-float` |
 | `BE009` | Unsupported native target or missing emitter/linker |
+| `BE010` | Hot-update (`--hot-update`) patch ABI mismatch (baseline type layout, function signature, or global changed) |
