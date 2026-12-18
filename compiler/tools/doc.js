@@ -138,4 +138,78 @@
       openSearch();
     }
   });
+
+  // Progressive-enhancement version switcher (reads ./versions.json or ../versions.json on hosted Pages).
+  if (location.protocol !== "file:") {
+    (async () => {
+      let data = null;
+      let prefix = "./";
+      for (const candidate of ["./", "../"]) {
+        try {
+          const res = await fetch(candidate + "versions.json");
+          if (res.ok) {
+            const parsed = await res.json();
+            if (Array.isArray(parsed.versions)) {
+              if (parsed.versions.length > 1) {
+                data = parsed;
+                prefix = candidate;
+              }
+              break;
+            }
+          }
+        } catch { /* ignore when unavailable */ }
+      }
+      if (!data) return;
+
+      const parts = location.pathname.split("/").filter(Boolean);
+      const last = parts[parts.length - 1] || "";
+      const page = last.endsWith(".html") ? last : "index.html";
+      const parentSeg = last.endsWith(".html") ? parts[parts.length - 2] : last;
+      const current = prefix === "../" && data.versions.some(v => v.id === parentSeg) ? parentSeg : "dev";
+      const base = new URL(prefix, location.href);
+
+      const wrap = document.createElement("div");
+      wrap.className = "doc-version-picker";
+      const select = document.createElement("select");
+      select.setAttribute("aria-label", "Documentation version");
+      for (const v of data.versions) {
+        const opt = document.createElement("option");
+        opt.value = v.id;
+        opt.textContent = v.id === "dev" ? v.label + " (latest)" : v.label;
+        if (v.id === current) opt.selected = true;
+        select.append(opt);
+      }
+      select.addEventListener("change", async () => {
+        const target = data.versions.find(v => v.id === select.value);
+        if (!target || target.id === current) return;
+        const dirUrl = new URL(target.path, base);
+        const pageUrl = new URL(page, dirUrl);
+        if (page !== "index.html") {
+          try {
+            const probe = await fetch(pageUrl, { method: "HEAD" });
+            if (!probe.ok) { location.href = new URL("index.html", dirUrl).href; return; }
+          } catch { location.href = new URL("index.html", dirUrl).href; return; }
+        }
+        location.href = pageUrl.href + location.hash;
+      });
+      wrap.append(select);
+      const anchor = sidebar.querySelector(".mobile-side-nav");
+      if (anchor) anchor.after(wrap);
+      else sidebar.prepend(wrap);
+
+      if (current !== "dev") {
+        const main = document.querySelector(".doc-main");
+        if (main) {
+          const banner = document.createElement("div");
+          banner.className = "doc-version-banner";
+          const latestUrl = new URL("index.html", base).href;
+          banner.append(
+            document.createTextNode("You are viewing archived API docs for " + current + ". "),
+            Object.assign(document.createElement("a"), { href: latestUrl, textContent: "Switch to latest" })
+          );
+          main.prepend(banner);
+        }
+      }
+    })();
+  }
 })();
