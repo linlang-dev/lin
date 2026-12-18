@@ -513,28 +513,28 @@ Only the following built-in, zero-type-parameter, homogeneous operator traits ar
 
 ### 7.1 Operator Precedence and Associativity
 
-Highest to lowest (numeric values match `BinaryPrec` in the reference compiler):
+Highest to lowest (larger numbers bind tighter; values indicate relative order only):
 
 | Prec | Assoc | Operators / Forms |
 |---:|---|---|
-| Postfix (>110) | Left | `.field`, `.0`, `.0.1`, `?.field`, `?.0`, `?[...]`, `(...)`, `[...]`, postfix `{...}` |
-| 110 | Right | Unary symbols & value prefixes: `-`, `!`, `~`, `&`, `*`, `<-` (channel receive), `try`, `box` |
-| 105 | Left | `as Type` |
-| 100 | Left | `*`, `/`, `%` |
-| 100 | Right | Scope prefixes: `unsafe`, `recover`, `spawn`, `fixed(...)` |
-| 90 | Left | `+`, `-` |
-| 80 | Left | `<<`, `>>` |
-| 70 | Left | `&` (bitwise AND) |
-| 60 | Left | `^` (bitwise XOR) |
-| 50 | Left | `\|` (bitwise OR) |
-| 45 | Left | `..` (half-open range), `..=` (inclusive range) |
-| 42 | **Right** | `??` (null coalescing) |
-| 40 | Left | `<`, `<=`, `>`, `>=` |
-| 30 | Left | `==`, `!=` |
-| 20 | Left | `&&` (short-circuit logical AND) |
-| 10 | Left | `\|\|` (short-circuit logical OR) |
-| 5 | Left | `<-` (channel send) |
-| 0 | Right | `panic expr`, `return [expr]`, lambdas `=> expr` / `x => expr` / `(params) => expr` |
+| 17 | Left | Postfix: `.field`, `.0`, `.0.1`, `?.field`, `?.0`, `?[...]`, `(...)`, `[...]`, postfix `{...}` |
+| 16 | Right | Unary symbols & value prefixes: `-`, `!`, `~`, `&`, `*`, `<-` (channel receive), `try`, `box` |
+| 15 | Left | `as Type` |
+| 14 | Left | `*`, `/`, `%` |
+| 14 | Right | Scope prefixes: `unsafe`, `recover`, `spawn`, `fixed(...)` |
+| 13 | Left | `+`, `-` |
+| 12 | Left | `<<`, `>>` |
+| 11 | Left | `&` (bitwise AND) |
+| 10 | Left | `^` (bitwise XOR) |
+| 9 | Left | `\|` (bitwise OR) |
+| 8 | Left | `..` (half-open range), `..=` (inclusive range) |
+| 7 | **Right** | `??` (null coalescing) |
+| 6 | Left | `<`, `<=`, `>`, `>=` |
+| 5 | Left | `==`, `!=` |
+| 4 | Left | `&&` (short-circuit logical AND) |
+| 3 | Left | `\|\|` (short-circuit logical OR) |
+| 2 | Left | `<-` (channel send) |
+| 1 | Right | `panic expr`, `return [expr]`, lambdas `=> expr` / `x => expr` / `(params) => expr` |
 
 Assignment (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`) is a **statement**, not an expression, and cannot be chained.
 
