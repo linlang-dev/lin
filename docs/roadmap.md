@@ -112,3 +112,8 @@
 - [x] 外部宿主运行时与 FFI 基础设施（DLL `DLL_PROCESS_DETACH` 卸载清理与线程安全、`std.ffi.GcHandle` 可释放 GC Root 句柄表、`OffsetOf[T]("field")` 编译期字段偏移原语，以及 C 宿主多线程/GC/`recover`/可空嵌套回调实测）
 - [x] 动态库 `--hot-update` 宿主互操作验证（外部宿主加载 DLL、函数指针回调热更与并发切换安全回归）与 `@Serialize` 补全（`F32`/`F64`、JSON 字符串转义与 `FromJson`）
 - [x] 第三方 Source Generator 插件体系（`lin.toml` `[[generators]]` `phase = "pre"` / `"sem"` 注册、`lin inspect --format json` 只读语义快照协议、`std.gen` SDK、内容寻址增量缓存、防递归保护、`build`/`check`/`test`/LSP 只读集成与源码行诊断回传）
+
+## 后续规划
+
+- [ ] 包版本约束与依赖求解增强：支持复合区间约束（如 `>=1.2.0, <1.5.0`）、排除/跳过指定坏版本（如 `!=1.2.4`）、跨主版本（如 `^1.0.0 || ^2.0.0`），以及多包菱形依赖冲突的交集/回溯求解（如 PubGrub 或 MVS）
+- [ ] 内嵌汇编独立语法 `asm [(...)] { ... }`（**具体语法待讨论定稿**）：暂定将 `asm` 升级为硬关键字（同步重命名后端 `self.asm` 等字段），支持可选的 `in` / `out` / `clobber` 子句与花括号平衡的原始汇编块，并补齐语法级高亮与后端衔接
