@@ -720,7 +720,8 @@ The following trigger undefined behavior (only reachable when `unsafe` operation
 - `asm("...")` / `asm("...", "memory")`: arguments must be string literals (`SEM044`); requires `unsafe`; `@NoGC`-safe. Emits native instructions from the controlled table (`nop`, `pause`, `yield`, `mfence`, `dmb`, `dsb`, `isb`, `fence`, `wfi`, `wfe`, `cpsid i`, `cpsie i`, `cli`, `sti`, `ebreak`, `bkpt`, `mret`, empty barrier `""`, and raw `.byte`/`.hword`/`.word`); unsupported text is a compile error.
 - `SizeOf[T]()` and `AlignOf[T]()` are safe, `@NoGC` compile-time layout primitives.
 - `VolatileRead` / `VolatileWrite` perform volatile memory access (require `unsafe`).
-- `@Align(N)` (`N` positive power of 2, `SEM065`) sets alignment; `@Section(".name")` (must start with `.`, `SEM065`) places symbols in a section; `@Interrupt("vector")` (`String`, e.g., `@Interrupt("SysTick")`, `@Interrupt("IRQ0")`) marks a `() -> Unit` interrupt handler implying `@NoGC` (`SEM066`).
+- `@Align(N)` (`N` positive power of 2, `SEM065`) sets alignment; `@Section(".name")` (must start with `.`, `SEM065`) places symbols in a section; `@Used` prevents DCE pruning of unreferenced functions/methods/globals; `@Packed` removes inter-field padding and sets default alignment to 1 (dereferencing a raw pointer taken to an unaligned field is UB; use `core.mem.ReadUnaligned`/`WriteUnaligned`); `@Union` defines an untagged union `struct` (all fields at offset 0, forbids GC pointers or empty structs `SEM042`, literal initializes at most 1 field, no `==`/`!=`, reading a field requires `unsafe` `SEM040`, writing is safe); `@Interrupt("vector")` (`String`, e.g., `@Interrupt("SysTick")`, `@Interrupt("IRQ0")`) marks a `() -> Unit` interrupt handler implying `@NoGC` (`SEM066`).
+- `core.mem` provides `unsafe` low-level primitives: `Uninit[T]()` (skips stack zeroing; rejects types containing GC pointers `SEM041`; reading unwritten bytes is UB), `BitCast[To, From](val)` (compile-time equal-size check `SEM010`), `ReadUnaligned[T](ptr)`, and `WriteUnaligned[T](ptr, val)` (byte-wise load/store for unaligned addresses or `@Packed` fields).
 
 ### 10.5 `@NoGC` and `bare` Mode
 
@@ -768,6 +769,9 @@ AttrArg  = [ ident ":" ] Expr .
 | `@Interrupt(vector: String = "")` | `Func` | No | Bare-metal interrupt handler (`() -> Unit`); implies `@NoGC` (`SEM066`) |
 | `@Align(bytes: I64)` | `Struct`, `GlobalVar` | No | Explicit alignment in bytes (positive power of 2, `SEM065`) |
 | `@Section(name: String)` | `Func`, `GlobalVar` | No | Output section name (must start with `.`, `SEM065`) |
+| `@Used` | `Func`, `Method`, `GlobalVar` | No | Prevents DCE pruning of unreferenced symbols |
+| `@Packed` | `Struct` | No | Removes inter-field padding (align 1; use `ReadUnaligned`/`WriteUnaligned` for unaligned fields) |
+| `@Union` | `Struct` | No | Untagged union (forbids GC pointers `SEM042`, reading fields requires `unsafe` `SEM040`) |
 | `@Embed(path: String, optional: Bool = false)` | `Const` | No | Compile-time asset embedding (`SEM065`) |
 | `@When(cond: Bool)` | `Struct`, `Enum`, `Trait`, `Def`, `Func`, `Method`, `Const`, `GlobalVar`, `TypeAlias` (and `@file:`) | **Yes** | Conditional compilation pruning |
 | `@ReprC` | `Struct`, `Enum` | No | C ABI compatible layout (`SEM042`) |
@@ -967,7 +971,7 @@ All compiler diagnostics use pure English messages with layered diagnostic codes
 | `SEM032` | Selective import symbol does not exist in target module |
 | `SEM040` | Missing `unsafe` boundary or `fixed` scope (including direct `fixed(slice)` and `&` bypassing `fixed` on managed heap objects) |
 | `SEM041` | `@NoGC` violation |
-| `SEM042` | `@ReprC` violation |
+| `SEM042` | `@ReprC` or `@Union` violation |
 | `SEM043` | Non-FFI-safe type in `@Extern`, `@Export`, or C varargs |
 | `SEM044` | `asm` / `CStr` argument must be a string literal |
 | `SEM045` | `@Attribute` field type is not a compile-time constant scalar, `String`, fieldless `enum`, or slice thereof |

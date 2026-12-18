@@ -720,7 +720,8 @@ SelectArm  = "_" Block
 - `asm("...")` / `asm("...", "memory")`：参数须为字符串字面量（`SEM044`），须在 `unsafe` 内调用，满足 `@NoGC`。按受控指令表直接发射原生机器码（含 `nop`/`pause`/`yield`/`mfence`/`dmb`/`dsb`/`isb`/`fence`/`wfi`/`wfe`/`cpsid i`/`cpsie i`/`cli`/`sti`/`ebreak`/`bkpt`/`mret`、空屏障 `""` 及 `.byte`/`.hword`/`.word` 原始编码）；不支持的汇编文本在编译期报错。
 - `SizeOf[T]()` 与 `AlignOf[T]()` 为安全、`@NoGC` 的编译期布局原语。
 - `VolatileRead` / `VolatileWrite` 提供易失访存原语（须在 `unsafe` 内调用）。
-- `@Align(N)`（`N` 为正 2 的幂，`SEM065`）控制 `struct` 与全局变量对齐；`@Section(".name")`（须以 `.` 开头，`SEM065`）控制段放置；`@Interrupt("vector")`（`vector` 为 `String`，如 `@Interrupt("SysTick")`、`@Interrupt("IRQ0")`）声明无参无返回且隐含 `@NoGC` 的中断处理函数（`SEM066`）。
+- `@Align(N)`（`N` 为正 2 的幂，`SEM065`）控制 `struct` 与全局变量对齐；`@Section(".name")`（须以 `.` 开头，`SEM065`）控制段放置；`@Used` 禁止 DCE 裁剪未直接引用的函数/方法/全局变量；`@Packed` 取消 `struct` 字段间 padding 并将默认对齐设为 1（对其未对齐字段取址后通过常规裸指针直接解引用属于 UB，须改用 `core.mem.ReadUnaligned`/`WriteUnaligned`）；`@Union` 声明无标签联合体 `struct`（所有字段偏移为 0、禁止包含 GC 指针或零字段 `SEM042`、字面量最多初始化 1 个字段、不支持 `==`/`!=`、读取字段须在 `unsafe` 内 `SEM040`，写入字段安全）；`@Interrupt("vector")`（`vector` 为 `String`，如 `@Interrupt("SysTick")`、`@Interrupt("IRQ0")`）声明无参无返回且隐含 `@NoGC` 的中断处理函数（`SEM066`）。
+- `core.mem` 提供 `unsafe` 底层原语：`Uninit[T]()`（跳过栈槽清零，禁止含 GC 指针的类型 `SEM041`，读取未写字节属 UB）、`BitCast[To, From](val)`（编译期校验 `To` 与 `From` 等宽 `SEM010`）、`ReadUnaligned[T](ptr)` 与 `WriteUnaligned[T](ptr, val)`（按字节读写，适用于未对齐地址或 `@Packed` 字段）。
 
 ### 10.5 `@NoGC` 与 `bare` 无运行时模式
 
@@ -768,6 +769,9 @@ AttrArg  = [ ident ":" ] Expr .
 | `@Interrupt(vector: String = "")` | `Func` | 否 | 裸机中断处理函数（`() -> Unit`），隐含 `@NoGC`（`SEM066`） |
 | `@Align(bytes: I64)` | `Struct`, `GlobalVar` | 否 | 显式对齐字节数（正 2 的幂，`SEM065`） |
 | `@Section(name: String)` | `Func`, `GlobalVar` | 否 | 指定输出段名（须以 `.` 开头，`SEM065`） |
+| `@Used` | `Func`, `Method`, `GlobalVar` | 否 | 禁止 DCE 裁剪未直接引用的符号 |
+| `@Packed` | `Struct` | 否 | 取消字段间 padding（对齐为 1；未对齐字段读写须用 `ReadUnaligned`/`WriteUnaligned`） |
+| `@Union` | `Struct` | 否 | 无标签联合体（禁止 GC 指针 `SEM042`，读取字段须 `unsafe` `SEM040`） |
 | `@Embed(path: String, optional: Bool = false)` | `Const` | 否 | 编译期资源嵌入（`SEM065`） |
 | `@When(cond: Bool)` | `Struct`, `Enum`, `Trait`, `Def`, `Func`, `Method`, `Const`, `GlobalVar`, `TypeAlias`（及 `@file:`） | **是** | 条件编译剪枝 |
 | `@ReprC` | `Struct`, `Enum` | 否 | C ABI 兼容布局（`SEM042`） |
@@ -967,7 +971,7 @@ AttrArg       = [ ident ":" ] Expr .
 | `SEM032` | 选择性导入的符号在目标模块中不存在 |
 | `SEM040` | 缺少 `unsafe` 边界或 `fixed` 作用域（含直接 `fixed(slice)` 与对托管堆绕过 `fixed` 取址） |
 | `SEM041` | 违反 `@NoGC` 约束 |
-| `SEM042` | 违反 `@ReprC` 约束 |
+| `SEM042` | 违反 `@ReprC` 或 `@Union` 约束 |
 | `SEM043` | `@Extern` / `@Export` / C 变参中出现非 FFI-safe 类型 |
 | `SEM044` | `asm` / `CStr` 实参必须为字符串字面量 |
 | `SEM045` | `@Attribute` 字段类型非编译期常量标量/`String`/无载荷 `enum`/其切片 |
