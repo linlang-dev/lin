@@ -765,7 +765,7 @@ AttrArg  = [ ident ":" ] Expr .
 | `@NoReturn` | `Func`, `Method` | No | Never returns (`Unit` `SEM053`, all paths diverge `SEM054`) |
 | `@Inline(enable: Bool = true)` | `Func`, `Method` | No | Inlining hint/suppression |
 | `@Cold` | `Func`, `Method` | No | Cold-path hint (suppresses inlining by default, symmetric to `@Inline`) |
-| `@Weak` | `Func`, `Method`, `GlobalVar` | No | Weak symbol (emits `STB_WEAK` in bare-metal ELF32/ELF64 `.symtab`; metadata-only on PE/Mach-O/WASM/JS) |
+| `@Weak` | `Func`, `Method`, `GlobalVar` | No | Weak symbol (emits `STB_WEAK` in bare-metal ELF32/ELF64 `.symtab`, ELF64 `.dynsym`, and `.a` archives; metadata-only on PE/Mach-O/WASM/JS) |
 | `@Deprecated(message: String = "")` | `Struct`, `Enum`, `Trait`, `Func`, `Method`, `Field`, `Const`, `GlobalVar`, `TypeAlias` | No | Marks deprecated; references emit `WARN003` |
 | `@Export(symbol: String = "")` | `Func`, `Method`, `GlobalVar` | No | Exports a C ABI symbol (`SEM060`) |
 | `@Extern(symbol: String = "", lib: String = "")` | `Func`, `Method`, `GlobalVar` | No | Declares external C symbol and library; implies `@NoGC` and caller `unsafe` |

@@ -765,7 +765,7 @@ AttrArg  = [ ident ":" ] Expr .
 | `@NoReturn` | `Func`, `Method` | 否 | 永不返回（返回 `Unit` `SEM053`，全路径发散 `SEM054`） |
 | `@Inline(enable: Bool = true)` | `Func`, `Method` | 否 | 内联提示/禁止 |
 | `@Cold` | `Func`, `Method` | 否 | 冷路径提示（默认抑制内联，与 `@Inline` 对称） |
-| `@Weak` | `Func`, `Method`, `GlobalVar` | 否 | 弱符号（裸机 ELF32/ELF64 `.symtab` 发射 `STB_WEAK`；PE/Mach-O/WASM/JS 当前保留为元数据） |
+| `@Weak` | `Func`, `Method`, `GlobalVar` | 否 | 弱符号（ELF32/ELF64 裸机 `.symtab`、ELF64 `.dynsym` 与静态库 `.a` 发射 `STB_WEAK`；PE/Mach-O/WASM/JS 当前保留为元数据） |
 | `@Deprecated(message: String = "")` | `Struct`, `Enum`, `Trait`, `Func`, `Method`, `Field`, `Const`, `GlobalVar`, `TypeAlias` | 否 | 废弃标记，引用时触发 `WARN003` |
 | `@Export(symbol: String = "")` | `Func`, `Method`, `GlobalVar` | 否 | 导出 C ABI 符号（`SEM060`） |
 | `@Extern(symbol: String = "", lib: String = "")` | `Func`, `Method`, `GlobalVar` | 否 | 声明外部 C 符号与链接库，隐含 `@NoGC` 与调用点 `unsafe` |
