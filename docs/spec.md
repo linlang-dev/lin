@@ -722,6 +722,7 @@ SelectArm  = "_" Block
 - `VolatileRead` / `VolatileWrite` 提供易失访存原语（须在 `unsafe` 内调用）。
 - `@Align(N)`（`N` 为正 2 的幂，`SEM065`）控制 `struct` 与全局变量对齐；`@Section(".name")`（须以 `.` 开头，`SEM065`）控制段放置；`@Used` 禁止 DCE 裁剪未直接引用的函数/方法/全局变量；`@Packed` 取消 `struct` 字段间 padding 并将默认对齐设为 1（对其未对齐字段取址后通过常规裸指针直接解引用属于 UB，须改用 `core.mem.ReadUnaligned`/`WriteUnaligned`）；`@Union` 声明无标签联合体 `struct`（所有字段偏移为 0、禁止包含 GC 指针或零字段 `SEM042`、字面量最多初始化 1 个字段、不支持 `==`/`!=`、读取字段须在 `unsafe` 内 `SEM040`，写入字段安全）；`@Interrupt("vector")`（`vector` 为 `String`，如 `@Interrupt("SysTick")`、`@Interrupt("IRQ0")`）声明无参无返回且隐含 `@NoGC` 的中断处理函数（`SEM066`）。
 - `core.mem` 提供 `unsafe` 底层原语：`Uninit[T]()`（跳过栈槽清零，禁止含 GC 指针的类型 `SEM041`，读取未写字节属 UB）、`BitCast[To, From](val)`（编译期校验 `To` 与 `From` 等宽 `SEM010`）、`ReadUnaligned[T](ptr)` 与 `WriteUnaligned[T](ptr, val)`（按字节读写，适用于未对齐地址或 `@Packed` 字段）。
+- 内嵌汇编使用独立硬关键字语法 `asm [(...)] { ... }`（`Phase 1` 支持 `asm { ... }` 与 `asm("memory") { ... }`；`{ ... }` 为花括号平衡原始文本，换行或 `;` 分隔，支持 `//` 注释，默认 `volatile`，须在 `unsafe` 内 `SEM040`，跨平台 `@When` 分支中的非目标架构语法不触发词法错误；复用后端受控指令表与 `.byte`/`.hword`/`.word`，`Phase 1` 新增 `ret`/`bx lr` 以便配合 `@Naked` 使用）。
 - 内建 `Unreachable()` 须在 `unsafe` 内调用（`SEM040`），语义上视为发散表达式（可满足 `@NoReturn` 与分支收敛），降级为 `IrTerm.Unreachable`；实际执行到 `Unreachable()` 属于 UB。
 
 ### 10.5 `@NoGC` 与 `bare` 无运行时模式
@@ -770,6 +771,7 @@ AttrArg  = [ ident ":" ] Expr .
 | `@Extern(symbol: String = "", lib: String = "")` | `Func`, `Method`, `GlobalVar` | 否 | 声明外部 C 符号与链接库，隐含 `@NoGC` 与调用点 `unsafe` |
 | `@ThreadLocal` | `GlobalVar` | 否 | 仅限模块顶层 `unsafe var`（`SEM046`） |
 | `@Interrupt(vector: String = "")` | `Func` | 否 | 裸机中断处理函数（`() -> Unit`），隐含 `@NoGC`（`SEM066`） |
+| `@Naked` | `Func`, `Method` | 否 | 裸函数（隐含 `@NoGC` 与 `@Unsafe`、零序言/尾声/隐式 `ret`、仅允许单 `asm { ... }` 块 `SEM066`，可组合 `@Section`） |
 | `@Align(bytes: I64)` | `Struct`, `GlobalVar` | 否 | 显式对齐字节数（正 2 的幂，`SEM065`） |
 | `@Section(name: String)` | `Func`, `GlobalVar` | 否 | 指定输出段名（须以 `.` 开头，`SEM065`） |
 | `@Used` | `Func`, `Method`, `GlobalVar` | 否 | 禁止 DCE 裁剪未直接引用的符号 |

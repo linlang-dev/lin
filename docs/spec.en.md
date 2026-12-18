@@ -722,6 +722,7 @@ The following trigger undefined behavior (only reachable when `unsafe` operation
 - `VolatileRead` / `VolatileWrite` perform volatile memory access (require `unsafe`).
 - `@Align(N)` (`N` positive power of 2, `SEM065`) sets alignment; `@Section(".name")` (must start with `.`, `SEM065`) places symbols in a section; `@Used` prevents DCE pruning of unreferenced functions/methods/globals; `@Packed` removes inter-field padding and sets default alignment to 1 (dereferencing a raw pointer taken to an unaligned field is UB; use `core.mem.ReadUnaligned`/`WriteUnaligned`); `@Union` defines an untagged union `struct` (all fields at offset 0, forbids GC pointers or empty structs `SEM042`, literal initializes at most 1 field, no `==`/`!=`, reading a field requires `unsafe` `SEM040`, writing is safe); `@Interrupt("vector")` (`String`, e.g., `@Interrupt("SysTick")`, `@Interrupt("IRQ0")`) marks a `() -> Unit` interrupt handler implying `@NoGC` (`SEM066`).
 - `core.mem` provides `unsafe` low-level primitives: `Uninit[T]()` (skips stack zeroing; rejects types containing GC pointers `SEM041`; reading unwritten bytes is UB), `BitCast[To, From](val)` (compile-time equal-size check `SEM010`), `ReadUnaligned[T](ptr)`, and `WriteUnaligned[T](ptr, val)` (byte-wise load/store for unaligned addresses or `@Packed` fields).
+- Inline assembly uses the standalone hard-keyword syntax `asm [(...)] { ... }` (`Phase 1` supports `asm { ... }` and `asm("memory") { ... }`; `{ ... }` is a brace-balanced raw text block, newline or `;` separated, supports `//` comments, defaults to `volatile`, requires `unsafe` `SEM040`, and does not trigger lexer errors on foreign-arch syntax inside inactive `@When` branches; reuses the backend controlled instruction tables and `.byte`/`.hword`/`.word`, adding `ret`/`bx lr` for `@Naked`).
 - Builtin `Unreachable()` must be called inside `unsafe` (`SEM040`), diverges semantically (satisfies `@NoReturn` and branch convergence), and lowers to `IrTerm.Unreachable`; executing it at runtime is UB.
 
 ### 10.5 `@NoGC` and `bare` Mode
@@ -770,6 +771,7 @@ AttrArg  = [ ident ":" ] Expr .
 | `@Extern(symbol: String = "", lib: String = "")` | `Func`, `Method`, `GlobalVar` | No | Declares external C symbol and library; implies `@NoGC` and caller `unsafe` |
 | `@ThreadLocal` | `GlobalVar` | No | Module-level `unsafe var` only (`SEM046`) |
 | `@Interrupt(vector: String = "")` | `Func` | No | Bare-metal interrupt handler (`() -> Unit`); implies `@NoGC` (`SEM066`) |
+| `@Naked` | `Func`, `Method` | No | Naked function (implies `@NoGC` and `@Unsafe`, zero prologue/epilogue/implicit `ret`, single `asm { ... }` body only `SEM066`, composable with `@Section`) |
 | `@Align(bytes: I64)` | `Struct`, `GlobalVar` | No | Explicit alignment in bytes (positive power of 2, `SEM065`) |
 | `@Section(name: String)` | `Func`, `GlobalVar` | No | Output section name (must start with `.`, `SEM065`) |
 | `@Used` | `Func`, `Method`, `GlobalVar` | No | Prevents DCE pruning of unreferenced symbols |
