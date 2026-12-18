@@ -80,14 +80,14 @@ Non-ASCII code points follow **Unicode UAX #31** (`XID_Start` and `XID_Continue`
 
 ### 2.4 Keywords
 
-**Reserved keywords (29)** — cannot be used as identifiers anywhere:
+**Reserved keywords (30)** — cannot be used as identifiers anywhere:
 
 ```text
-box       break     const     continue  def       defer     else
-enum      fixed     for       fun       if        import    in
-internal  let       match     panic     pub       recover   return
-select    self      spawn     struct    trait     try       unsafe
-var
+asm       box       break     const     continue  def       defer
+else      enum      fixed     for       fun       if        import
+in        internal  let       match     panic     pub       recover
+return    select    self      spawn     struct    trait     try
+unsafe    var
 ```
 
 
@@ -104,7 +104,7 @@ var
 | `file` | File-level attribute prefix `@file:Attr` |
 | `_` | Discard statement `_ = expr`, default `select` arm, wildcard pattern, ignored sequence rest `..._`, inferred `Array[T, _]` length |
 
-> `Self`, `asm`, `null`, `nil`, and `none` are **not** keywords; they are ordinary identifiers.
+> `Self` is a reserved type name (lexed as `ident`, referring to the enclosing `trait`/`def` receiver type; declaring `struct`/`enum`/`trait`/`type` or a generic type parameter named `Self` is forbidden and reports `SEM060`). `null`, `nil`, and `none` are **not** keywords; they are ordinary identifiers.
 
 ### 2.5 Operators and Punctuation
 
@@ -717,17 +717,16 @@ The following trigger undefined behavior (only reachable when `unsafe` operation
 
 ### 10.4 Inline Assembly and Low-Level Primitives
 
-- `asm("...")` / `asm("...", "memory")`: arguments must be string literals (`SEM044`); requires `unsafe`; `@NoGC`-safe. Emits native instructions from the controlled table (`nop`, `pause`, `yield`, `mfence`, `dmb`, `dsb`, `isb`, `fence`, `wfi`, `wfe`, `cpsid i`, `cpsie i`, `cli`, `sti`, `ebreak`, `bkpt`, `mret`, empty barrier `""`, and raw `.byte`/`.hword`/`.word`); unsupported text is a compile error.
+- Inline assembly uses the standalone hard-keyword syntax `asm [(...)] { ... }` (`Phase 1` supports `asm { ... }` and `asm("memory") { ... }`; `{ ... }` is a brace-balanced raw text block, newline or `;` separated, supports `//` comments, defaults to `volatile`, requires `unsafe` `SEM040`, `@NoGC`-safe, and does not trigger lexer errors on foreign-arch syntax inside inactive `@When` branches; emits native instructions from the controlled table including `nop`/`pause`/`yield`/`mfence`/`dmb`/`dsb`/`isb`/`fence`/`wfi`/`wfe`/`cpsid i`/`cpsie i`/`cli`/`sti`/`ebreak`/`bkpt`/`mret`/`ret`/`bx lr`, empty barrier, and raw `.byte`/`.hword`/`.word`; unsupported text is a compile error).
 - `SizeOf[T]()` and `AlignOf[T]()` are safe, `@NoGC` compile-time layout primitives.
 - `VolatileRead` / `VolatileWrite` perform volatile memory access (require `unsafe`).
 - `@Align(N)` (`N` positive power of 2, `SEM065`) sets alignment; `@Section(".name")` (must start with `.`, `SEM065`) places symbols in a section; `@Used` prevents DCE pruning of unreferenced functions/methods/globals; `@Packed` removes inter-field padding and sets default alignment to 1 (dereferencing a raw pointer taken to an unaligned field is UB; use `core.mem.ReadUnaligned`/`WriteUnaligned`); `@Union` defines an untagged union `struct` (all fields at offset 0, forbids GC pointers or empty structs `SEM042`, literal initializes at most 1 field, no `==`/`!=`, reading a field requires `unsafe` `SEM040`, writing is safe); `@Interrupt("vector")` (`String`, e.g., `@Interrupt("SysTick")`, `@Interrupt("IRQ0")`) marks a `() -> Unit` interrupt handler implying `@NoGC` (`SEM066`).
 - `core.mem` provides `unsafe` low-level primitives: `Uninit[T]()` (skips stack zeroing; rejects types containing GC pointers `SEM041`; reading unwritten bytes is UB), `BitCast[To, From](val)` (compile-time equal-size check `SEM010`), `ReadUnaligned[T](ptr)`, and `WriteUnaligned[T](ptr, val)` (byte-wise load/store for unaligned addresses or `@Packed` fields).
-- Inline assembly uses the standalone hard-keyword syntax `asm [(...)] { ... }` (`Phase 1` supports `asm { ... }` and `asm("memory") { ... }`; `{ ... }` is a brace-balanced raw text block, newline or `;` separated, supports `//` comments, defaults to `volatile`, requires `unsafe` `SEM040`, and does not trigger lexer errors on foreign-arch syntax inside inactive `@When` branches; reuses the backend controlled instruction tables and `.byte`/`.hword`/`.word`, adding `ret`/`bx lr` for `@Naked`).
 - Builtin `Unreachable()` must be called inside `unsafe` (`SEM040`), diverges semantically (satisfies `@NoReturn` and branch convergence), and lowers to `IrTerm.Unreachable`; executing it at runtime is UB.
 
 ### 10.5 `@NoGC` and `bare` Mode
 
-- **`@NoGC` (`SEM041`)**: Function/method `@NoGC` and `@file:NoGC` (implied by `@Bare`, `@PanicHandler`, `@Interrupt`, `@Extern`) forbid GC heap allocations and calling non-`@NoGC` functions/methods:
+- **`@NoGC` (`SEM041`)**: Function/method `@NoGC` and `@file:NoGC` (implied by `@Bare`, `@PanicHandler`, `@Interrupt`, `@Naked`, `@Extern`) forbid GC heap allocations and calling non-`@NoGC` functions/methods:
   - Forbidden: `box`, closures, `spawn`, string interpolation, string `+`, GC collection/map literals (`List`/`Set`/`Map`), `dyn Trait` boxing, and allocating APIs (`I64ToString`, `StringBuilder`, `Mutex.New`, `List.Push`, `Map.Set`, `Set.Add`, `Seq`, `String.Chars`, etc.).
   - Allowed: value types `?T` / `T ! E`, `try`, `match`, `defer`, `recover`, `Array[T, N]`, `Slice[T]` literals, `b"..."`, static generics `[T]`, `*T`, and `std.alloc`.
 - **`bare` mode**: Package `bare = true` / CLI `--bare` (and `none` / `freestanding` targets) implies `@NoGC`, omits GC and scheduler linking, disables runtime builtins `Print`/`Println`/`Assert` (`SEM065`), and forbids depending on non-`bare` external packages (`PKG010`; `core.*` is always allowed).

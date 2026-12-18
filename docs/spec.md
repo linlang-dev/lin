@@ -80,14 +80,14 @@ ident_cont  = ident_start | "0" … "9" | unicode_xid_continue .
 
 ### 2.4 关键字
 
-**保留关键字（29 个）**，任何位置均不可作为标识符：
+**保留关键字（30 个）**，任何位置均不可作为标识符：
 
 ```text
-box       break     const     continue  def       defer     else
-enum      fixed     for       fun       if        import    in
-internal  let       match     panic     pub       recover   return
-select    self      spawn     struct    trait     try       unsafe
-var
+asm       box       break     const     continue  def       defer
+else      enum      fixed     for       fun       if        import
+in        internal  let       match     panic     pub       recover
+return    select    self      spawn     struct    trait     try
+unsafe    var
 ```
 
 
@@ -104,7 +104,7 @@ var
 | `file` | 文件级注解前缀 `@file:Attr` |
 | `_` | 显式丢弃 `_ = expr`、`select` 默认分支、通配模式、序列模式忽略剩余 `..._`、`Array[T, _]` 推导长度 |
 
-> `Self`、`asm`、`null`、`nil`、`none` 均**不是**关键字，在词法上为普通标识符。
+> `Self` 为保留类型名（词法上为 `ident`，专指外层 `trait`/`def` 的接收者类型，禁止用于声明 `struct`/`enum`/`trait`/`type` 或泛型类型参数，违者报 `SEM060`）；`null`、`nil`、`none` 均**不是**关键字，为普通标识符。
 
 ### 2.5 运算符与标点
 
@@ -717,17 +717,16 @@ SelectArm  = "_" Block
 
 ### 10.4 内嵌汇编与裸机布局原语
 
-- `asm("...")` / `asm("...", "memory")`：参数须为字符串字面量（`SEM044`），须在 `unsafe` 内调用，满足 `@NoGC`。按受控指令表直接发射原生机器码（含 `nop`/`pause`/`yield`/`mfence`/`dmb`/`dsb`/`isb`/`fence`/`wfi`/`wfe`/`cpsid i`/`cpsie i`/`cli`/`sti`/`ebreak`/`bkpt`/`mret`、空屏障 `""` 及 `.byte`/`.hword`/`.word` 原始编码）；不支持的汇编文本在编译期报错。
+- 内嵌汇编使用独立硬关键字语法 `asm [(...)] { ... }`（`Phase 1` 支持 `asm { ... }` 与 `asm("memory") { ... }`；`{ ... }` 为花括号平衡原始文本，换行或 `;` 分隔，支持 `//` 注释，默认 `volatile`，须在 `unsafe` 内 `SEM040`，满足 `@NoGC`，跨平台 `@When` 分支中的非目标架构语法不触发词法错误；按受控指令表直接发射原生机器码，含 `nop`/`pause`/`yield`/`mfence`/`dmb`/`dsb`/`isb`/`fence`/`wfi`/`wfe`/`cpsid i`/`cpsie i`/`cli`/`sti`/`ebreak`/`bkpt`/`mret`/`ret`/`bx lr`、空屏障及 `.byte`/`.hword`/`.word` 原始编码；不支持的汇编文本在编译期报错）。
 - `SizeOf[T]()` 与 `AlignOf[T]()` 为安全、`@NoGC` 的编译期布局原语。
 - `VolatileRead` / `VolatileWrite` 提供易失访存原语（须在 `unsafe` 内调用）。
 - `@Align(N)`（`N` 为正 2 的幂，`SEM065`）控制 `struct` 与全局变量对齐；`@Section(".name")`（须以 `.` 开头，`SEM065`）控制段放置；`@Used` 禁止 DCE 裁剪未直接引用的函数/方法/全局变量；`@Packed` 取消 `struct` 字段间 padding 并将默认对齐设为 1（对其未对齐字段取址后通过常规裸指针直接解引用属于 UB，须改用 `core.mem.ReadUnaligned`/`WriteUnaligned`）；`@Union` 声明无标签联合体 `struct`（所有字段偏移为 0、禁止包含 GC 指针或零字段 `SEM042`、字面量最多初始化 1 个字段、不支持 `==`/`!=`、读取字段须在 `unsafe` 内 `SEM040`，写入字段安全）；`@Interrupt("vector")`（`vector` 为 `String`，如 `@Interrupt("SysTick")`、`@Interrupt("IRQ0")`）声明无参无返回且隐含 `@NoGC` 的中断处理函数（`SEM066`）。
 - `core.mem` 提供 `unsafe` 底层原语：`Uninit[T]()`（跳过栈槽清零，禁止含 GC 指针的类型 `SEM041`，读取未写字节属 UB）、`BitCast[To, From](val)`（编译期校验 `To` 与 `From` 等宽 `SEM010`）、`ReadUnaligned[T](ptr)` 与 `WriteUnaligned[T](ptr, val)`（按字节读写，适用于未对齐地址或 `@Packed` 字段）。
-- 内嵌汇编使用独立硬关键字语法 `asm [(...)] { ... }`（`Phase 1` 支持 `asm { ... }` 与 `asm("memory") { ... }`；`{ ... }` 为花括号平衡原始文本，换行或 `;` 分隔，支持 `//` 注释，默认 `volatile`，须在 `unsafe` 内 `SEM040`，跨平台 `@When` 分支中的非目标架构语法不触发词法错误；复用后端受控指令表与 `.byte`/`.hword`/`.word`，`Phase 1` 新增 `ret`/`bx lr` 以便配合 `@Naked` 使用）。
 - 内建 `Unreachable()` 须在 `unsafe` 内调用（`SEM040`），语义上视为发散表达式（可满足 `@NoReturn` 与分支收敛），降级为 `IrTerm.Unreachable`；实际执行到 `Unreachable()` 属于 UB。
 
 ### 10.5 `@NoGC` 与 `bare` 无运行时模式
 
-- **`@NoGC`（`SEM041`）**：函数/方法级 `@NoGC` 与文件级 `@file:NoGC`（`@Bare`、`@PanicHandler`、`@Interrupt`、`@Extern` 自动隐含）禁止在函数体内触发 GC 堆分配或调用未标 `@NoGC` 的函数/方法：
+- **`@NoGC`（`SEM041`）**：函数/方法级 `@NoGC` 与文件级 `@file:NoGC`（`@Bare`、`@PanicHandler`、`@Interrupt`、`@Naked`、`@Extern` 自动隐含）禁止在函数体内触发 GC 堆分配或调用未标 `@NoGC` 的函数/方法：
   - 禁止：`box`、闭包、`spawn`、字符串内插、字符串 `+`、GC 集合/映射字面量（`List`/`Set`/`Map`）、`dyn Trait` 装箱、以及 `I64ToString` / `StringBuilder` / `Mutex.New` / `List.Push` / `Map.Set` / `Set.Add` / `Seq` / `String.Chars` 等分配 API。
   - 允许：值类型 `?T` / `T ! E`、`try`、`match`、`defer`、`recover`、`Array[T, N]`、`Slice[T]` 字面量、`b"..."`、静态泛型 `[T]`、`*T` 与 `std.alloc`。
 - **`bare` 模式**：包级 `bare = true` / CLI `--bare`（以及 `none` / `freestanding` 裸机目标）自动隐含 `@NoGC`，不链接 GC 与调度器；语义期禁用依赖运行时的 `Print`/`Println`/`Assert`（`SEM065`），禁止依赖非 `bare` 外部包（`PKG010`，`core.*` 自动放行）。
