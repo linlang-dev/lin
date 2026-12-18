@@ -8,9 +8,16 @@ const toc = document.getElementById("toc");
 const search = document.getElementById("searchDialog");
 const input = document.getElementById("searchInput");
 const results = document.getElementById("searchResults");
+const versionPicker = document.getElementById("versionPicker");
+const versionSelect = document.getElementById("versionSelect");
 
 const cache = new Map();
+const defaultVersions = [{ id: "dev", label: "dev", langs: ["zh", "en"] }];
+let versionsLoaded = null;
+let versions = defaultVersions;
+let currentVersion = new URL(location.href).searchParams.get("v") || "dev";
 let lang = "zh";
+let effectiveLang = "zh";
 let headings = [];
 let sections = [];
 let activeChapterId = null;
@@ -69,8 +76,9 @@ function headingId(rawText, used) {
 function resolveHref(raw) {
   if (/^(https?:|mailto:|#)/i.test(raw)) return raw;
   if (/^[a-z0-9_.-]+\.md(?:#.*)?$/i.test(raw)) {
-    if (raw === "spec.en.md") return "?lang=en";
-    if (raw === "spec.md") return "?lang=zh";
+    const vParam = currentVersion === "dev" ? "" : `&v=${encodeURIComponent(currentVersion)}`;
+    if (raw === "spec.en.md") return `?lang=en${vParam}`;
+    if (raw === "spec.md") return `?lang=zh${vParam}`;
     return `${repo}/blob/main/docs/${raw}`;
   }
   return "#";
@@ -201,13 +209,35 @@ function parseMarkdown(md) {
       const plain = raw.replace(/`([^`]+)`/g, "$1").trim();
       if (level === 1) {
         docTitle = plain;
-        const srcFile = lang === "zh" ? "docs/spec.md" : "docs/spec.en.md";
-        out.push(`<p class="eyebrow">${t("语言参考规范", "Language Reference")}</p>`);
+        const gitRef = currentVersion === "dev" ? "main" : currentVersion;
+        const srcFile = effectiveLang === "zh" ? "docs/spec.md" : "docs/spec.en.md";
+        const entry = versions.find(v => v.id === currentVersion);
+        const verLabel = entry ? entry.label : currentVersion;
+        out.push(`<p class="eyebrow">${t("语言参考规范", "Language Reference")} · ${escapeHtml(verLabel)}</p>`);
         out.push(`<h1 id="top-title">${renderInline(raw)}</h1>`);
         out.push(`<div class="spec-meta">
-          <a href="${repo}/blob/main/${srcFile}" target="_blank" rel="noopener">${t("查看源文件", "View source")} (${srcFile})</a>
+          <a href="${repo}/blob/${encodeURIComponent(gitRef)}/${srcFile}" target="_blank" rel="noopener">${t("查看源文件", "View source")} (${srcFile})</a>
           <a href="${repo}/blob/main/docs/decisions.md" target="_blank" rel="noopener">${t("设计决策与否决记录", "Design decisions")}</a>
         </div>`);
+        if (currentVersion !== "dev" || effectiveLang !== lang) {
+          const notes = [];
+          if (currentVersion !== "dev") {
+            notes.push(t(
+              `当前正在查看 <strong>${escapeHtml(verLabel)}</strong> 历史版本。`,
+              `You are viewing the archived <strong>${escapeHtml(verLabel)}</strong> specification.`
+            ));
+          }
+          if (effectiveLang !== lang) {
+            notes.push(t(
+              "该版本暂无中文版，已回退显示英文版。",
+              "This version is only available in Chinese."
+            ));
+          }
+          const latestBtn = currentVersion !== "dev"
+            ? `<button type="button" data-switch-version="dev">${t("切换至最新版", "Switch to latest")}</button>`
+            : "";
+          out.push(`<div class="callout version-banner"><span>${notes.join(" ")}</span>${latestBtn}</div>`);
+        }
       } else {
         const id = headingId(raw, usedIds);
         parsedHeadings.push({ level, id, text: plain, html: renderInline(raw) });
@@ -305,18 +335,64 @@ function parseMarkdown(md) {
   return { html: out.join("\n"), headings: parsedHeadings, title: docTitle };
 }
 
-async function loadSpec(language) {
-  if (cache.has(language)) return cache.get(language);
-  const candidates = language === "zh"
-    ? ["./spec.zh-CN.md", "../../docs/spec.md"]
-    : ["./spec.en.md", "../../docs/spec.en.md"];
+async function loadVersions() {
+  if (!versionsLoaded) {
+    versionsLoaded = (async () => {
+      try {
+        const res = await fetch(new URL("./versions.json", import.meta.url));
+        if (res.ok) {
+          const data = await res.json();
+          if (Array.isArray(data.versions) && data.versions.length) {
+            versions = data.versions;
+          }
+        }
+      } catch { /* keep default single dev version in local preview */ }
+      if (!versions.some(v => v.id === currentVersion)) currentVersion = "dev";
+      syncVersionSelect();
+    })();
+  }
+  return versionsLoaded;
+}
+
+function syncVersionSelect() {
+  if (versions.length <= 1) {
+    versionPicker.hidden = true;
+    return;
+  }
+  versionSelect.innerHTML = versions.map(v => {
+    const text = v.id === "dev" ? `${v.label} (${t("最新", "latest")})` : v.label;
+    return `<option value="${escapeHtml(v.id)}">${escapeHtml(text)}</option>`;
+  }).join("");
+  versionSelect.value = currentVersion;
+  versionPicker.hidden = false;
+}
+
+function setVersion(versionId) {
+  if (!versions.some(v => v.id === versionId) || versionId === currentVersion) return;
+  currentVersion = versionId;
+  const url = new URL(location.href);
+  if (versionId === "dev") url.searchParams.delete("v");
+  else url.searchParams.set("v", versionId);
+  history.replaceState(null, "", url);
+  syncVersionSelect();
+  render(lang);
+}
+
+async function loadSpec(language, versionId) {
+  const entry = versions.find(v => v.id === versionId) ?? defaultVersions[0];
+  const resolvedLang = entry.langs.includes(language) ? language : entry.langs[0];
+  const key = `${versionId}:${resolvedLang}`;
+  if (cache.has(key)) return { md: cache.get(key), resolvedLang };
+  const candidates = versionId === "dev"
+    ? (resolvedLang === "zh" ? ["./spec.zh-CN.md", "../../docs/spec.md"] : ["./spec.en.md", "../../docs/spec.en.md"])
+    : [`./versions/${encodeURIComponent(versionId)}/spec.${resolvedLang === "zh" ? "zh-CN" : "en"}.md`];
   for (const rel of candidates) {
     try {
       const res = await fetch(new URL(rel, import.meta.url));
       if (res.ok) {
         const text = await res.text();
-        cache.set(language, text);
-        return text;
+        cache.set(key, text);
+        return { md: text, resolvedLang };
       }
     } catch { /* try next */ }
   }
@@ -467,17 +543,28 @@ document.addEventListener("keydown", event => {
   }
 });
 
+versionSelect.addEventListener("change", () => setVersion(versionSelect.value));
+content.addEventListener("click", event => {
+  const btn = event.target.closest("[data-switch-version]");
+  if (btn) setVersion(btn.dataset.switchVersion);
+});
+
 window.addEventListener("scroll", onScroll, { passive: true });
 window.addEventListener("resize", onScroll);
 
 async function render(language) {
   lang = language;
+  await loadVersions();
+  if (lang !== language) return;
+  syncVersionSelect();
+  const targetVersion = currentVersion;
   const savedHash = location.hash;
   input.placeholder = t("搜索章节、文法、关键词或诊断码", "Search sections, grammar, keywords or codes");
   content.innerHTML = `<p class="spec-loading">${t("正在加载语言规范…", "Loading specification…")}</p>`;
   try {
-    const md = await loadSpec(language);
-    if (lang !== language) return;
+    const { md, resolvedLang } = await loadSpec(language, targetVersion);
+    if (lang !== language || currentVersion !== targetVersion) return;
+    effectiveLang = resolvedLang;
     const parsed = parseMarkdown(md);
     headings = parsed.headings;
     content.innerHTML = parsed.html;
@@ -490,10 +577,11 @@ async function render(language) {
     if (target) target.scrollIntoView({ behavior: "instant" });
     onScroll();
   } catch {
+    const gitRef = targetVersion === "dev" ? "main" : targetVersion;
     content.innerHTML = `<p class="spec-error">${t(
       "无法加载规范文件。本地预览请在仓库根目录启动静态服务器，或直接查看 ",
       "Unable to load specification markdown. Serve the repository root locally, or read "
-    )}<a href="${repo}/blob/main/docs/${language === "zh" ? "spec.md" : "spec.en.md"}">GitHub</a>.</p>`;
+    )}<a href="${repo}/blob/${encodeURIComponent(gitRef)}/docs/${language === "zh" ? "spec.md" : "spec.en.md"}">GitHub</a>.</p>`;
   }
 }
 
