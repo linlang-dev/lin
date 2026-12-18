@@ -489,7 +489,7 @@ TraitList = TraitRef { "," TraitRef } .
 ```
 
 - **Inherent `def Type { ... }`**: Defines instance methods, associated functions, and associated `const`s. Unique per type within a single file (`SEM062`).
-- **Trait `def Type: Trait1, Trait2 { ... }`**: Allows implementing multiple traits in one block. Each `(Type, Trait)` pair is globally unique (`SEM062`). Checked at declaration for missing methods, signatures, and supertraits (`SEM073`).
+- **Trait `def Type: Trait1, Trait2 { ... }`**: Allows implementing multiple traits in one block. Each `(Type, Trait)` pair is globally unique (`SEM062`). Checked at declaration for missing methods, signatures, and supertraits (`SEM073`). A type's method namespace is flat; defining conflicting method names across `def Type`, `def Type: Trait`, or distinct generic trait instantiations (e.g., `ConvertTo[I64]` vs `ConvertTo[String]`) reports `SEM062` (rename or wrap in a newtype struct).
 - **Orphan rule**: `def Type: Trait` must reside in the module defining either `Type` or `Trait`; blanket overrides are forbidden (`SEM052`).
 - **Extension methods**: Plain `def Type { ... }` may extend external or primitive types. Extensions are visible **only** within their defining module or modules that explicitly `import` it. Inherent methods win; conflicting imports report `SEM051`.
 
@@ -989,7 +989,7 @@ All compiler diagnostics use pure English messages with layered diagnostic codes
 | `SEM059` | Missing container generic/length parameter or target type context |
 | `SEM060` | Invalid `@Export`, or empty `select` / multiple `_` arms |
 | `SEM061` | Unsatisfied `where` trait bound, or undeclared type parameter / undefined trait |
-| `SEM062` | Duplicate `def Type` in same file or duplicate `def Type: Trait` globally |
+| `SEM062` | Duplicate `def Type` in same file, duplicate `def Type: Trait` globally, or duplicate method name on the same type |
 | `SEM063` | Invalid `?.`/`?[` (requires `Option`) or `??` (requires `Option` or `Result`) |
 | `SEM064` | Invalid `try`, or invalid `@PanicHandler` |
 | `SEM065` | Target capability gate (`@When`-pruned, missing `HAS_THREADS`, `bare` builtin), `@Embed` error, cyclic `type` alias, invalid `@Align`/`@Section` |

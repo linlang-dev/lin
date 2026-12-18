@@ -489,7 +489,7 @@ TraitList = TraitRef { "," TraitRef } .
 ```
 
 - **固有实现 `def Type { ... }`**：定义实例方法、关联方法与关联 `const`。同一文件内对同一类型的 `def Type` 必须唯一（`SEM062`）。
-- **Trait 实现 `def Type: Trait1, Trait2 { ... }`**：支持同目标同条件的多 Trait 合并实现。每对 `(Type, Trait)` 全局唯一（`SEM062`）。声明处强校验缺失方法、签名匹配与父 Trait 已满足（`SEM073`）。
+- **Trait 实现 `def Type: Trait1, Trait2 { ... }`**：支持同目标同条件的多 Trait 合并实现。每对 `(Type, Trait)` 全局唯一（`SEM062`）。声明处强校验缺失方法、签名匹配与父 Trait 已满足（`SEM073`）。同一类型的方法命名空间扁平共享；跨 `def Type` / `def Type: Trait` 或不同泛型 Trait 实例（如 `ConvertTo[I64]` 与 `ConvertTo[String]`）定义同名方法会报 `SEM062`（需改名或用轻量包装 `struct` 隔离）。
 - **孤儿规则**：`def Type: Trait` 仅允许在定义 `Type` 或定义 `Trait` 的模块内声明，禁止泛化覆盖（`SEM052`）。
 - **扩展方法**：普通 `def Type { ... }` 允许为外部导入类型或内置基元类型扩展方法，且**仅在当前模块或显式 `import` 该扩展模块的调用作用域内生效**。固有方法优先；多个导入模块提供同名扩展方法时报错 `SEM051`。
 
@@ -989,7 +989,7 @@ AttrArg       = [ ident ":" ] Expr .
 | `SEM059` | 缺少容器泛型/长度参数或目标类型上下文 |
 | `SEM060` | 非法 `@Export`，或 `select` 为空/含多个 `_` 分支 |
 | `SEM061` | 不满足 `where` Trait 约束，或引用未声明类型参数/Trait |
-| `SEM062` | 同文件重复 `def Type` 或全局重复 `def Type: Trait` |
+| `SEM062` | 同文件重复 `def Type`、全局重复 `def Type: Trait` 或同一类型重复定义同名方法 |
 | `SEM063` | 非法 `?.`/`?[`（需 `Option`）或 `??`（需 `Option`/`Result`） |
 | `SEM064` | 非法 `try`，或非法 `@PanicHandler` |
 | `SEM065` | 目标能力门禁（`@When` 裁剪、缺 `HAS_THREADS`、`bare` 禁用内建）、`@Embed` 错误、循环 `type` 别名、非法 `@Align`/`@Section` |
