@@ -669,12 +669,11 @@ SelectArm  = "_" Block
 - **Pinning scopes (`fixed`)**: `fixed (a, b, ...) { ... }` and `fixed (a, b, ...) expr` form lexical GC keep-alive boundaries guaranteeing targets remain alive until the scope exits (including nested synchronous calls, excluding newly created inner closures or `spawn`). `fixed` does not alter variable types, performs zero heap allocation, and is `@NoGC`-safe.
   - Targets must contain GC-managed storage (`^T`, `String`, `StringBuilder`, `List`, `Map`, `Set`, `Channel`/`Sender`/`Receiver`, `Task`, `Mutex`, function/closure, `dyn`, or composites containing them); otherwise `SEM010`.
   - Direct `fixed (slice)` is forbidden (`SEM040`); fix the owning container instead.
+  - `fixed` is tracked per variable/member path: calling `x.AsPtr()` requires `x` itself or an owning prefix (e.g., `fixed (obj)` covers `obj.buf`, `fixed (list)` covers `list[i]`) to be pinned in the enclosing scope; other unpinned variables or temporary expressions report `SEM040`.
 - **`Slice[T]` escape rules (`SEM077`)**:
   - Slices originating from `Slice[T]` literals, non-`^T` stack `Array[T, N]` slicing/`.AsSlice()`, or propagated through composite literals/`?.`/`??`/`try`/branches/calls are tracked as **stack-origin slices**.
   - **Stack-origin slices** must not escape via return values, struct/enum/tuple literals, assignment to fields/indices/`*p`/globals, `box`, channels, heap containers, closures, or `spawn`.
   - **Non-`var` parameter slices** may be returned (the caller remains responsible for the backing storage lifetime), but must not escape into heap containers, field/index/`*p`/global assignments, `box`, channels, closures, or `spawn`.
-
-> **Implementation note (0.15.0-dev)**: `fixed` is currently tracked as a single boolean flag `inPin` (not per variable) and is cleared inside lambdas and `spawn`.
 
 ### 9.4 Atomics and Data Races
 
