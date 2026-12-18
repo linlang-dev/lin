@@ -1,7 +1,8 @@
 set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
 
+lin_org := "linlang-dev"
 bootstrap_ver := "0.13.2"
-bootstrap_base_url := "https://github.com/mogud/lin/releases/download/" + bootstrap_ver
+bootstrap_base_url := "https://github.com/" + lin_org + "/lin/releases/download/" + bootstrap_ver
 bootstrap_sha_win_x64 := "181f1a6d8a36a48abac9cdc4579c2f25096920e8261b38250e0b0c0aa7756fc6"
 bootstrap_sha_win_arm64 := "0f3fbbd75e73093d0166e2707f0d09d7a9acb437bea282c482ef1112e1a0beb8"
 bootstrap_sha_linux_x64 := "d47b163acd7f954a21a36cdc221735b7e2c21d4965f283671f3c8ab1d92ff960"
@@ -235,7 +236,7 @@ preview-site $port="8080" $index_dir="":
       const url = new URL(req.url, "http://localhost");
       const portal = url.pathname.startsWith("/lin-index/");
       if (portal && !registry) {
-        res.writeHead(302, { Location: "https://mogud.github.io" + url.pathname + url.search }).end();
+        res.writeHead(302, { Location: "https://{{lin_org}}.github.io" + url.pathname + url.search }).end();
         return;
       }
       const base = portal ? registry : root;

@@ -1,13 +1,14 @@
 # Lin programming language installer for Windows (x86_64 & ARM64)
-# Usage: irm https://mogud.github.io/lin/install.ps1 | iex
+# Usage: irm https://linlang-dev.github.io/lin/install.ps1 | iex
 # Optional env vars:
 #   $env:LIN_VERSION      Install a specific release tag (default: latest)
 #   $env:LIN_INSTALL_DIR  Target directory (default: $HOME\.lin)
+#   $env:LIN_REPO         Override GitHub repository (default: linlang-dev/lin)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$Repo = 'mogud/lin'
+$Repo = if ($env:LIN_REPO) { $env:LIN_REPO } else { 'linlang-dev/lin' }
 $InstallDir = if ($env:LIN_INSTALL_DIR) { $env:LIN_INSTALL_DIR } else { Join-Path $HOME '.lin' }
 
 $ArchRaw = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLower()

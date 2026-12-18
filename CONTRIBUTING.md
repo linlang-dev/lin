@@ -10,9 +10,9 @@ To keep issues focused and easy to browse, contributions are split across three 
 
 | Repository | Scope |
 | :--- | :--- |
-| [`mogud/lin`](https://github.com/mogud/lin) | Compiler, runtime, `core` / `std`, CLI (`lin build`/`test`/`lsp`/etc.), docs, and language bugs. |
+| [`linlang-dev/lin`](https://github.com/linlang-dev/lin) | Compiler, runtime, `core` / `std`, CLI (`lin build`/`test`/`lsp`/etc.), docs, and language bugs. |
 | [`lin-community/awesome-lin`](https://github.com/lin-community/awesome-lin) | Curated ecosystem list, *Are We Ready Yet?* status, **wanted / missing package ideas**, and package claiming. |
-| [`mogud/lin-index`](https://github.com/mogud/lin-index) | Official static package index (`lin search`, `lin add`, `lin publish`). |
+| [`linlang-dev/lin-index`](https://github.com/linlang-dev/lin-index) | Official static package index (`lin search`, `lin add`, `lin publish`). |
 
 ## `std` vs. Third-Party Packages
 

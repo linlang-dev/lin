@@ -6,12 +6,12 @@
 
 **One clean language, across the entire native stack.**
 
-[![Release](https://img.shields.io/github/v/release/mogud/lin?style=flat-square&color=007ACC)](https://github.com/mogud/lin/releases/latest)
-[![CI](https://img.shields.io/github/actions/workflow/status/mogud/lin/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/mogud/lin/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/linlang-dev/lin?style=flat-square&color=007ACC)](https://github.com/linlang-dev/lin/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/linlang-dev/lin/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/linlang-dev/lin/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
 ![QQ Group](https://img.shields.io/badge/QQ_Group-344360090-29A8FF?style=flat-square)
 
-[**Website & Playground**](https://mogud.github.io/lin/) · [**User Guide**](https://mogud.github.io/lin/guide/) · [**API Docs**](https://mogud.github.io/lin/docs/) · [**Package Index**](https://mogud.github.io/lin-index/) · [**Awesome Lin**](https://github.com/lin-community/awesome-lin) · [**Releases**](https://github.com/mogud/lin/releases)
+[**Website & Playground**](https://linlang-dev.github.io/lin/) · [**User Guide**](https://linlang-dev.github.io/lin/guide/) · [**API Docs**](https://linlang-dev.github.io/lin/docs/) · [**Package Index**](https://linlang-dev.github.io/lin-index/) · [**Awesome Lin**](https://github.com/lin-community/awesome-lin) · [**Releases**](https://github.com/linlang-dev/lin/releases)
 
 English | [简体中文](README.zh-CN.md)
 
@@ -71,7 +71,7 @@ pub fun Main() -> I64 {
   - `lin build` / `lin run` / `lin patch` — 128-bit content-addressed build cache, 22-target cross-builds (plus `lin run --target js|wasm32-wasi`) & hot-patch tooling
   - `lin test` / `lin bench` — parallel + cached test runner `(cached)` (supports `--target wasm32-wasi` & `--target js`), multi-sample benchmarks (`Median`, `B/op`, `allocs/op`, `--save` / `--compare`)
   - `lin init`, `lin targets` and `lin clean` cover project templates, target capabilities and local artifacts.
-  - Starting with 0.12.0, Lin supports packages from the [Lin index](https://mogud.github.io/lin-index/). Run `lin search uuid`, `lin info lin-community/uuid` or `lin add lin-community/uuid`. Commit `lin.lock` and run `lin fetch` to reproduce those checkouts. Use `lin update` to upgrade within constraints and `lin remove uuid` to drop a dependency. For a public library, run `lin publish --dry-run` before `lin publish` and register the GitHub repository once. Git and curl are required for remote packages.
+  - Starting with 0.12.0, Lin supports packages from the [Lin index](https://linlang-dev.github.io/lin-index/). Run `lin search uuid`, `lin info lin-community/uuid` or `lin add lin-community/uuid`. Commit `lin.lock` and run `lin fetch` to reproduce those checkouts. Use `lin update` to upgrade within constraints and `lin remove uuid` to drop a dependency. For a public library, run `lin publish --dry-run` before `lin publish` and register the GitHub repository once. Git and curl are required for remote packages.
   - `lin doc` / `lin fmt [--check]` / `lin gen` / `lin lsp` — offline HTML/Markdown API docs, recursive formatter & CI check, codegen & built-in LSP (with VS Code extension)
   - **Batteries-Included `std`**: `std.hot`, `std.http`, `std.net` (TCP/UDP + pure-Lin DNS), `std.cli`, `std.log`, `std.sync` (`Once`, `Lazy`, `WaitGroup`), `std.json`, `std.encoding`, `std.hash`, `std.fs`, `std.path`, `std.time`, `std.rand`, `std.testing` (see [`examples/static_server`](examples/static_server))
   - **Diagnostics & Debugging**: Source-highlighted errors & warnings, PE64/ELF64/Mach-O DWARF v4 (`gdb` / `lldb`), `LIN_GCTRACE=1`, `LIN_HEAPPROF` / `LIN_CPUPROF`, `--race`, and `std.runtime.DumpTasks()`.
@@ -84,17 +84,17 @@ Downloads the latest verified release (with SHA-256 check) into `~/.lin` and con
 
 **Linux / macOS:**
 ```bash
-curl -fsSL https://mogud.github.io/lin/install.sh | sh
+curl -fsSL https://linlang-dev.github.io/lin/install.sh | sh
 ```
 
 **Windows (PowerShell):**
 ```powershell
-irm https://mogud.github.io/lin/install.ps1 | iex
+irm https://linlang-dev.github.io/lin/install.ps1 | iex
 ```
 
 ### Manual Download
 
-Or download a prebuilt archive directly from [GitHub Releases](https://github.com/mogud/lin/releases/latest):
+Or download a prebuilt archive directly from [GitHub Releases](https://github.com/linlang-dev/lin/releases/latest):
 
 - **Windows x86_64 / ARM64**: `lin-<ver>-windows-x86_64.zip` / `lin-<ver>-windows-aarch64.zip`
 - **Linux x86_64 / ARM64 / RISC-V 64 / LoongArch64**: `lin-<ver>-linux-<arch>.tar.gz`

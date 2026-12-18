@@ -78,4 +78,4 @@
 | VS Code 插件 | `lin-<VERSION>-vscode.vsix` | 语法高亮、LSP 与调试集成 |
 | 校验和 | `SHA256SUMS.txt` | 全部产物 SHA-256 校验文件 |
 
-**完整变更记录 / Full Changelog**: https://github.com/mogud/lin/compare/<PREV_VERSION>...<VERSION>
+**完整变更记录 / Full Changelog**: https://github.com/linlang-dev/lin/compare/<PREV_VERSION>...<VERSION>

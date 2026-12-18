@@ -6,12 +6,12 @@
 
 **一套简洁语言，通吃全栈原生开发。**
 
-[![Release](https://img.shields.io/github/v/release/mogud/lin?style=flat-square&color=007ACC)](https://github.com/mogud/lin/releases/latest)
-[![CI](https://img.shields.io/github/actions/workflow/status/mogud/lin/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/mogud/lin/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/linlang-dev/lin?style=flat-square&color=007ACC)](https://github.com/linlang-dev/lin/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/linlang-dev/lin/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/linlang-dev/lin/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
 ![QQ 交流群](https://img.shields.io/badge/QQ_%E4%BA%A4%E6%B5%81%E7%BE%A4-344360090-29A8FF?style=flat-square)
 
-[**官网与在线试跑**](https://mogud.github.io/lin/) · [**用户手册**](https://mogud.github.io/lin/guide/) · [**API 文档**](https://mogud.github.io/lin/docs/) · [**包索引**](https://mogud.github.io/lin-index/) · [**Awesome Lin**](https://github.com/lin-community/awesome-lin) · [**发布下载**](https://github.com/mogud/lin/releases)
+[**官网与在线试跑**](https://linlang-dev.github.io/lin/) · [**用户手册**](https://linlang-dev.github.io/lin/guide/) · [**API 文档**](https://linlang-dev.github.io/lin/docs/) · [**包索引**](https://linlang-dev.github.io/lin-index/) · [**Awesome Lin**](https://github.com/lin-community/awesome-lin) · [**发布下载**](https://github.com/linlang-dev/lin/releases)
 
 [English](README.md) | 简体中文
 
@@ -71,7 +71,7 @@ pub fun Main() -> I64 {
   - `lin build` / `lin run` / `lin patch`：128-bit 内容寻址增量缓存、22 目标交叉编译（支持 `lin run --target js|wasm32-wasi`）与热更补丁工具链
   - `lin test` / `lin bench`：多包并行与缓存测试 `(cached)`（支持 `--target wasm32-wasi` / `--target js`）、多轮统计基准（`Median`、`B/op`、`allocs/op`、`--save` / `--compare`）
   - `lin init`、`lin targets` 和 `lin clean` 分别用于初始化工程、查看目标能力和清理本地构建产物。
-  - 从 0.12.0 起，Lin 支持通过 [Lin 包索引](https://mogud.github.io/lin-index/) 查询和安装包。用 `lin search uuid` 搜索，`lin info lin-community/uuid` 查详情，`lin add lin-community/uuid` 添加依赖。提交 `lin.lock` 后用 `lin fetch` 复现检出，`lin update` 在约束内升级，`lin remove uuid` 移除依赖。公开库先执行 `lin publish --dry-run`，再执行 `lin publish` 并首次登记 GitHub 仓库。访问远端包需要 Git 和 curl。
+  - 从 0.12.0 起，Lin 支持通过 [Lin 包索引](https://linlang-dev.github.io/lin-index/) 查询和安装包。用 `lin search uuid` 搜索，`lin info lin-community/uuid` 查详情，`lin add lin-community/uuid` 添加依赖。提交 `lin.lock` 后用 `lin fetch` 复现检出，`lin update` 在约束内升级，`lin remove uuid` 移除依赖。公开库先执行 `lin publish --dry-run`，再执行 `lin publish` 并首次登记 GitHub 仓库。访问远端包需要 Git 和 curl。
   - `lin doc` / `lin fmt [--check]` / `lin gen` / `lin lsp`：离线 API 文档生成、递归格式化与 CI 校验、代码生成与内置 LSP（含 VS Code 扩展）
   - **实用 `std` 标准库**：`std.hot`、`std.http`、`std.net`（TCP/UDP + 纯 Lin DNS）、`std.cli`、`std.log`、`std.sync`（`Once`/`Lazy`/`WaitGroup`）、`std.json`、`std.encoding`、`std.hash`、`std.fs`、`std.path`、`std.time`、`std.rand`、`std.testing`（完整示例见 [`examples/static_server`](examples/static_server)）
   - **调试与观测**：源码高亮诊断、三端 DWARF v4（`gdb` / `lldb`）、`LIN_GCTRACE=1`、`LIN_HEAPPROF` / `LIN_CPUPROF`、`--race` 与 `std.runtime.DumpTasks()`。
@@ -84,17 +84,17 @@ pub fun Main() -> I64 {
 
 **Linux / macOS：**
 ```bash
-curl -fsSL https://mogud.github.io/lin/install.sh | sh
+curl -fsSL https://linlang-dev.github.io/lin/install.sh | sh
 ```
 
 **Windows（PowerShell）：**
 ```powershell
-irm https://mogud.github.io/lin/install.ps1 | iex
+irm https://linlang-dev.github.io/lin/install.ps1 | iex
 ```
 
 ### 手动下载
 
-也可以前往 [GitHub Releases](https://github.com/mogud/lin/releases/latest) 直接下载零依赖原生压缩包：
+也可以前往 [GitHub Releases](https://github.com/linlang-dev/lin/releases/latest) 直接下载零依赖原生压缩包：
 
 - **Windows x86_64 / ARM64**：`lin-<ver>-windows-x86_64.zip` / `lin-<ver>-windows-aarch64.zip`
 - **Linux x86_64 / ARM64 / RISC-V 64 / LoongArch64**：`lin-<ver>-linux-<arch>.tar.gz`

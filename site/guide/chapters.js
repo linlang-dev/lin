@@ -1,4 +1,4 @@
-import { installers } from "../site.js";
+import { installers, repo } from "../site.js";
 
 export const chapters = [
   {
@@ -29,7 +29,7 @@ export const chapters = [
             { code: "bash", title: "Linux / macOS", src: installers.unix },
             { code: "powershell", title: "Windows (PowerShell)", src: installers.win },
             { h3: "Manual Archive Download" },
-            { p: "Prefer manual installation? Download a prebuilt archive from <a href=\"https://github.com/mogud/lin/releases/latest\" target=\"_blank\" rel=\"noopener\">GitHub Releases</a>:" },
+            { p: `Prefer manual installation? Download a prebuilt archive from <a href="${repo}/releases/latest" target="_blank" rel="noopener">GitHub Releases</a>:` },
             { table: [
               ["Platform", "Archive", "Inside the archive"],
               ["Windows x86_64 / ARM64", "<code>lin-&lt;ver&gt;-windows-&lt;arch&gt;.zip</code>", "<code>bin/lin.exe</code>, <code>runtime/</code>, <code>core/</code>, <code>std/</code>"],
@@ -88,7 +88,7 @@ export const chapters = [
             { code: "bash", title: "Linux / macOS", src: installers.unix },
             { code: "powershell", title: "Windows（PowerShell）", src: installers.win },
             { h3: "手动下载压缩包" },
-            { p: "也可以前往 <a href=\"https://github.com/mogud/lin/releases/latest\" target=\"_blank\" rel=\"noopener\">GitHub Releases</a> 下载对应平台的预编译压缩包：" },
+            { p: `也可以前往 <a href="${repo}/releases/latest" target="_blank" rel="noopener">GitHub Releases</a> 下载对应平台的预编译压缩包：` },
             { table: [
               ["平台", "压缩包文件名", "包内结构"],
               ["Windows x86_64 / ARM64", "<code>lin-&lt;ver&gt;-windows-&lt;arch&gt;.zip</code>", "<code>bin/lin.exe</code>、<code>runtime/</code>、<code>core/</code>、<code>std/</code>"],
@@ -934,7 +934,7 @@ export const chapters = [
           blocks: [
             { p: "The official Lin extension has zero external npm dependencies and talks directly to the built-in <code>lin lsp</code> server. It provides syntax highlighting, live error squiggles, hover type signatures, go-to-definition, document formatting, and a workspace test runner." },
             { ol: [
-              "Download <code>lin-&lt;ver&gt;-vscode.vsix</code> from <a href=\"https://github.com/mogud/lin/releases/latest\" target=\"_blank\" rel=\"noopener\">GitHub Releases</a> (it is also bundled inside the release archive under <code>editors/</code>).",
+              `Download <code>lin-&lt;ver&gt;-vscode.vsix</code> from <a href="${repo}/releases/latest" target="_blank" rel="noopener">GitHub Releases</a> (it is also bundled inside the release archive under <code>editors/</code>).`,
               "Install it from the terminal — or open VS Code, press <code>Ctrl+Shift+P</code>, and run <code>Extensions: Install from VSIX...</code>:"
             ]},
             { code: "bash", title: "shell", src: "code --install-extension lin-<ver>-vscode.vsix" },
@@ -1002,7 +1002,7 @@ export const chapters = [
           blocks: [
             { p: "官方 VS Code 插件零外部 npm 依赖，直接连接内置的 <code>lin lsp</code> 语言服务器，开箱提供语法高亮、实时错误波浪线、悬停类型签名提示、跨文件跳转定义、保存自动格式化以及工作区一键测试。" },
             { ol: [
-              "从 <a href=\"https://github.com/mogud/lin/releases/latest\" target=\"_blank\" rel=\"noopener\">GitHub Releases</a> 下载 <code>lin-&lt;ver&gt;-vscode.vsix</code>（发行压缩包的 <code>editors/</code> 目录内也附带了同一文件）。",
+              `从 <a href="${repo}/releases/latest" target="_blank" rel="noopener">GitHub Releases</a> 下载 <code>lin-&lt;ver&gt;-vscode.vsix</code>（发行压缩包的 <code>editors/</code> 目录内也附带了同一文件）。`,
               "在终端执行安装命令——或者在 VS Code 里按 <code>Ctrl+Shift+P</code>，搜索并执行 <code>Extensions: Install from VSIX...</code> 选择该文件："
             ]},
             { code: "bash", title: "shell", src: "code --install-extension lin-<ver>-vscode.vsix" },

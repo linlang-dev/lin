@@ -1,12 +1,13 @@
 #!/usr/bin/env sh
 # Lin programming language installer for Linux & macOS
-# Usage: curl -fsSL https://mogud.github.io/lin/install.sh | sh
+# Usage: curl -fsSL https://linlang-dev.github.io/lin/install.sh | sh
 # Optional env vars:
 #   LIN_VERSION      Install a specific release tag (default: latest)
 #   LIN_INSTALL_DIR  Target directory (default: $HOME/.lin)
+#   LIN_REPO         Override GitHub repository (default: linlang-dev/lin)
 set -eu
 
-REPO="mogud/lin"
+REPO="${LIN_REPO:-linlang-dev/lin}"
 INSTALL_DIR="${LIN_INSTALL_DIR:-$HOME/.lin}"
 
 need_cmd() {

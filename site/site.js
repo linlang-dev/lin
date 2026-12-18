@@ -1,9 +1,11 @@
 // Paths resolve from this module, including when Pages serves the site at /lin/.
 export const release = "0.13.2";
-export const repo = "https://github.com/mogud/lin";
+export const org = "linlang-dev";
+export const repo = `https://github.com/${org}/lin`;
+export const pages = `https://${org}.github.io`;
 export const installers = {
-  win: "irm https://mogud.github.io/lin/install.ps1 | iex",
-  unix: "curl -fsSL https://mogud.github.io/lin/install.sh | sh"
+  win: `irm ${pages}/lin/install.ps1 | iex`,
+  unix: `curl -fsSL ${pages}/lin/install.sh | sh`
 };
 export const siteUrl = path => new URL(path, import.meta.url).href;
 export const icon = name =>
