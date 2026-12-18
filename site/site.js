@@ -36,7 +36,7 @@ const links = [
   ["docs", "docs/index.html", "API 文档", "API Docs"],
   ["playground", "index.html#playground", "在线运行", "Playground"],
   ["showcase", "showcase/index.html", "案例展示", "Showcase"],
-  ["packages", "../lin-index/", "包索引", "Packages"],
+  ["packages", "../packages/", "包索引", "Packages"],
 ];
 
 function header(page) {

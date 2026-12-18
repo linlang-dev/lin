@@ -676,7 +676,7 @@ export const chapters = [
           id: "manifest-deps",
           h: "Package Management: lin.toml & lin.lock",
           blocks: [
-            { p: "Each project has a root <code>lin.toml</code>. Starting with 0.12.0, you can add packages directly from the <a href=\"../../lin-index/\">public index</a>. Package management uses Git to check out sources and curl for HTTP indexes." },
+            { p: "Each project has a root <code>lin.toml</code>. Starting with 0.12.0, you can add packages directly from the <a href=\"../../packages/\">public index</a>. Package management uses Git to check out sources and curl for HTTP indexes." },
             { code: "bash", title: "Find and add a package", src: "lin search uuid\nlin info lin-community/uuid\nlin add lin-community/uuid" },
             { p: "By default Lin selects the highest stable release and writes a caret requirement. For 0.1.0 this gives <code>&quot;lin-community/uuid&quot; = &quot;^0.1.0&quot;</code>. Use <code>lin add lin-community/uuid --as ids --version 0.1.0</code> to choose an alias and an exact version. Remove that declaration with <code>lin remove ids</code>." },
             { code: "toml", title: "lin.toml (full example)", src: "[package]\nname = \"game_server\"\nversion = \"0.1.0\"\nentry = \"src\"          # optional: defaults to src\n# Optional build-mode gates:\n# bare = true          # no GC / no runtime (for core/HAL/MCU)\n# unsafe = true        # implicit unsafe inside package bodies\n# shared = true        # emit .dll / .so / .dylib by default\n# static = true        # emit .a / .lib static library by default\n# no_libc = true       # forbid external C @Extern fallback to libc\n\n[dependencies]\n# 1. Static package index (owner/name): auto-imports as `import log`\n\"lin-community/uuid\" = \"^0.1.0\"\n\"alice/log\" = \"1.2.0\"\n# Same-name package from another author using a package-level alias:\nbob_log = { pkg = \"bob/log\", version = \"2.0.0\" }\n\n# 2. Local sibling package\nprotocol = { path = \"../protocol\" }\n\n# 3. Direct Git dependency (pinned by tag, branch, or commit rev)\nmonorepo_pkg = { git = \"https://github.com/example/mono.git\", branch = \"main\", subdir = \"packages/math\" }\n\n# 4. Platform-conditional dependencies\n[target.x86_64-windows.dependencies]\nwin_audio = { path = \"../win_audio\" }" },
@@ -783,7 +783,7 @@ export const chapters = [
           id: "manifest-deps",
           h: "包管理：lin.toml 与 lin.lock",
           blocks: [
-            { p: "每个包由根目录的 <code>lin.toml</code> 描述。从 0.12.0 起，可以从 <a href=\"../../lin-index/\">公共索引</a> 直接添加包。包管理使用 Git 检出源码，访问 HTTP 索引时需要 curl。" },
+            { p: "每个包由根目录的 <code>lin.toml</code> 描述。从 0.12.0 起，可以从 <a href=\"../../packages/\">公共索引</a> 直接添加包。包管理使用 Git 检出源码，访问 HTTP 索引时需要 curl。" },
             { code: "bash", title: "查找和添加依赖", src: "lin search uuid\nlin info lin-community/uuid\nlin add lin-community/uuid" },
             { p: "默认选择最高稳定版并写入兼容约束。例如选择 0.1.0 后，<code>lin.toml</code> 写入 <code>&quot;lin-community/uuid&quot; = &quot;^0.1.0&quot;</code>。使用 <code>lin add lin-community/uuid --as ids --version 0.1.0</code> 可以指定别名和精确版本。<code>lin remove ids</code> 移除该声明。" },
             { code: "toml", title: "lin.toml（完整配置示例）", src: "[package]\nname = \"game_server\"\nversion = \"0.1.0\"\nentry = \"src\"          # 可选，默认为 src\n# 可选构建模式与门禁开关：\n# bare = true          # 无 GC / 无运行时裸跑模式（core / HAL / 单片机）\n# unsafe = true        # 包内函数体默认允许 unsafe 操作\n# shared = true        # 默认输出动态库（.dll / .so / .dylib）\n# static = true        # 默认输出静态库（.a / .lib）\n# no_libc = true       # 禁止因第三方 C @Extern 回退到动态 libc\n\n[dependencies]\n# 1. 静态包索引（owner/name）：源码中默认直接 `import log`\n\"lin-community/uuid\" = \"^0.1.0\"\n\"alice/log\" = \"1.2.0\"\n# 同时引入另一位作者的同名库时，用包级别名区分：\nbob_log = { pkg = \"bob/log\", version = \"2.0.0\" }\n\n# 2. 本地同级包依赖\nprotocol = { path = \"../protocol\" }\n\n# 3. Git 远端依赖（支持 tag / branch / rev 与 subdir）\nmonorepo_pkg = { git = \"https://github.com/example/mono.git\", branch = \"main\", subdir = \"packages/math\" }\n\n# 4. 平台条件依赖（仅在对应 --target 下生效）\n[target.x86_64-windows.dependencies]\nwin_audio = { path = \"../win_audio\" }" },
@@ -1091,7 +1091,7 @@ export const chapters = [
           id: "package-index",
           h: "Static Package Index (owner/name)",
           blocks: [
-            { p: "The <a href=\"../../lin-index/\">public Lin index</a> identifies packages by GitHub <code>owner/name</code>. Commit <code>lin.toml</code> at the root of a public repository. Use the repository name and a SemVer version. The description and license are optional. All dependencies, including target-specific ones, must resolve from the public index." },
+            { p: "The <a href=\"../../packages/\">public Lin index</a> identifies packages by GitHub <code>owner/name</code>. Commit <code>lin.toml</code> at the root of a public repository. Use the repository name and a SemVer version. The description and license are optional. All dependencies, including target-specific ones, must resolve from the public index." },
             { code: "toml", title: "lin.toml", src: "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nentry = \"src\"\ndescription = \"A small Lin library\"\nlicense = \"Apache-2.0\"" },
             { code: "bash", title: "Check and publish", src: "lin publish --dry-run\nlin publish" },
             { p: "Both commands check the working tree, tags, types and tests. Publishing uses your Git credentials and pushes the exact version tag, such as <code>0.1.0</code>, to origin. Follow the registration link once. After approval the index checks for new tags every 15 minutes. Actions and Pages may take longer. Publish corrections under a new version." }
@@ -1126,7 +1126,7 @@ export const chapters = [
           id: "package-index",
           h: "静态包索引（owner/name）",
           blocks: [
-            { p: "向 <a href=\"../../lin-index/\">Lin 公共索引</a> 发布时，包名由 GitHub 的 <code>owner/name</code> 确定。在公开仓库根目录提交 <code>lin.toml</code>。包名应与仓库名一致，版本采用 SemVer，描述和许可证可选。包括各平台依赖在内，发布包只能引用公共索引中可解析的依赖。" },
+            { p: "向 <a href=\"../../packages/\">Lin 公共索引</a> 发布时，包名由 GitHub 的 <code>owner/name</code> 确定。在公开仓库根目录提交 <code>lin.toml</code>。包名应与仓库名一致，版本采用 SemVer，描述和许可证可选。包括各平台依赖在内，发布包只能引用公共索引中可解析的依赖。" },
             { code: "toml", title: "lin.toml", src: "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nentry = \"src\"\ndescription = \"A small Lin library\"\nlicense = \"Apache-2.0\"" },
             { code: "bash", title: "检查和发布", src: "lin publish --dry-run\nlin publish" },
             { p: "两条命令都会检查工作区、远端标签、类型和测试。正式发布使用已有 Git 凭据向 origin 推送与版本同名的标签（例如 <code>0.1.0</code>）。首次发布后按提示提交登记申请。审核通过后，索引每 15 分钟检查新标签，实际收录时间取决于 Actions 排队和 Pages 部署。修复已发布版本时请提升版本号并推送新标签。" }

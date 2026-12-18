@@ -211,7 +211,7 @@ build-playground-wasm: build
     {{lin}} build --target wasm32-none compiler -o site/lin-compiler.wasm
     node -e "const fs=require('fs');const paths=['runtime/types.lin','runtime/containers.lin','runtime/strings.lin','runtime/wasm/wasm_shim.lin','core/atomic/atomic.lin','std/ffi/ffi.lin','std/strings/strings.lin','std/json/json.lin','std/path/path.lin'];const vfs={};for(const p of paths){vfs[p]=fs.readFileSync(p,'utf8').replace(/\r/g,'');}fs.writeFileSync('site/vfs.json',JSON.stringify(vfs),'utf8');console.log('built site/vfs.json ('+paths.length+' files)');"
 
-# 预览官网，传入包索引目录可联调两个 Pages 站点（just preview-site 8080 ../lin-index）。
+# 预览官网，传入包索引目录可联调两个 Pages 站点（just preview-site 8080 ../packages）。
 [script("node")]
 preview-site $port="8080" $index_dir="":
     const http = require("node:http");
@@ -234,13 +234,13 @@ preview-site $port="8080" $index_dir="":
     };
     http.createServer((req, res) => {
       const url = new URL(req.url, "http://localhost");
-      const portal = url.pathname.startsWith("/lin-index/");
+      const portal = url.pathname.startsWith("/packages/");
       if (portal && !registry) {
         res.writeHead(302, { Location: "https://{{lin_org}}.github.io" + url.pathname + url.search }).end();
         return;
       }
       const base = portal ? registry : root;
-      const name = url.pathname.replace(/^\/(?:lin(?:-index)?\/)?/, "") + (url.pathname.endsWith("/") ? "index.html" : "");
+      const name = url.pathname.replace(/^\/(?:(?:lin|packages)\/)?/, "") + (url.pathname.endsWith("/") ? "index.html" : "");
       const file = path.join(base, name);
       if ((portal && !registryFiles.has(name)) || !file.startsWith(base + path.sep) ||
           !fs.statSync(file, { throwIfNoEntry: false })?.isFile()) {
@@ -252,5 +252,5 @@ preview-site $port="8080" $index_dir="":
       fs.createReadStream(file).pipe(res);
     }).listen(port, "127.0.0.1", () => {
       console.log("Lin site preview: http://localhost:" + port + "/lin/");
-      if (registry) console.log("Lin packages: http://localhost:" + port + "/lin-index/");
+      if (registry) console.log("Lin packages: http://localhost:" + port + "/packages/");
     });
