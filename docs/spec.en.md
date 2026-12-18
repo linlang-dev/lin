@@ -39,7 +39,7 @@ Repetition  = "{" Expression "}" .
 ```
 
 - `name`: Non-terminal symbol.
-- `"..."`: Literal terminal (keyword, operator, punctuation, or character).
+- `token` (written `"..."`): Terminal symbol representing a literal character sequence in source code (keyword, operator, punctuation, or single character).
 - `|`: Alternation (lowest precedence).
 - `(...)`: Grouping; `[...]`: optional (0 or 1); `{...}`: repetition (0 or more).
 - `(* ... *)`: Grammar comment.
