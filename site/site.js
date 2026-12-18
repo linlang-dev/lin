@@ -71,6 +71,7 @@ function footer() {
     </a>
     <div class="footer-links">
       <a href="${repo}">GitHub</a>
+      <a href="https://github.com/mogud/awesome-lin" data-en="Awesome Lin">Awesome Lin</a>
       <a href="${siteUrl("spec/index.html")}" data-en="Language spec">语言规范</a>
       <a href="${repo}/blob/main/docs/roadmap.md" data-en="Roadmap">路线图</a>
       <a href="${repo}/releases" data-en="Releases">版本发布</a>

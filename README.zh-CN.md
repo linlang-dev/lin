@@ -11,7 +11,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
 ![QQ 交流群](https://img.shields.io/badge/QQ_%E4%BA%A4%E6%B5%81%E7%BE%A4-344360090-29A8FF?style=flat-square)
 
-[**官网与在线试跑**](https://mogud.github.io/lin/) · [**用户手册**](https://mogud.github.io/lin/guide/) · [**API 文档**](https://mogud.github.io/lin/docs/) · [**包索引**](https://mogud.github.io/lin-index/) · [**发布下载**](https://github.com/mogud/lin/releases)
+[**官网与在线试跑**](https://mogud.github.io/lin/) · [**用户手册**](https://mogud.github.io/lin/guide/) · [**API 文档**](https://mogud.github.io/lin/docs/) · [**包索引**](https://mogud.github.io/lin-index/) · [**Awesome Lin**](https://github.com/mogud/awesome-lin) · [**发布下载**](https://github.com/mogud/lin/releases)
 
 [English](README.md) | 简体中文
 
@@ -127,6 +127,8 @@ just check        # 提交前终检与 CI 门禁：stage1 == stage2 自举不动
 - 设计决策与否决记录：[docs/decisions.md](docs/decisions.md)
 - 迭代路线图：[docs/roadmap.md](docs/roadmap.md)
 - 编译器架构：[docs/architecture.md](docs/architecture.md)
+- 生态导航与缺失清单：[awesome-lin](https://github.com/mogud/awesome-lin)
+- 贡献指南：[CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md)
 - 工程协作与提交约定：[AGENTS.md](AGENTS.md)
 
 ## 开源协议

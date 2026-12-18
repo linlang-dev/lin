@@ -11,7 +11,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
 ![QQ Group](https://img.shields.io/badge/QQ_Group-344360090-29A8FF?style=flat-square)
 
-[**Website & Playground**](https://mogud.github.io/lin/) · [**User Guide**](https://mogud.github.io/lin/guide/) · [**API Docs**](https://mogud.github.io/lin/docs/) · [**Package Index**](https://mogud.github.io/lin-index/) · [**Releases**](https://github.com/mogud/lin/releases)
+[**Website & Playground**](https://mogud.github.io/lin/) · [**User Guide**](https://mogud.github.io/lin/guide/) · [**API Docs**](https://mogud.github.io/lin/docs/) · [**Package Index**](https://mogud.github.io/lin-index/) · [**Awesome Lin**](https://github.com/mogud/awesome-lin) · [**Releases**](https://github.com/mogud/lin/releases)
 
 English | [简体中文](README.zh-CN.md)
 
@@ -127,7 +127,9 @@ just check        # Full CI gate: stage1 == stage2 bootstrap fixed-point + all s
 - Design Decisions & Rationale: [docs/decisions.md](docs/decisions.md)
 - Roadmap & Milestones: [docs/roadmap.md](docs/roadmap.md)
 - Compiler Architecture: [docs/architecture.md](docs/architecture.md)
-- Contributor Guidelines: [AGENTS.md](AGENTS.md)
+- Ecosystem & Missing Packages: [awesome-lin](https://github.com/mogud/awesome-lin)
+- Contributing Guide: [CONTRIBUTING.md](CONTRIBUTING.md)
+- Engineering Conventions: [AGENTS.md](AGENTS.md)
 
 ## License
 
