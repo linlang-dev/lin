@@ -95,6 +95,7 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | **底层原语** | 内联汇编（`asm {}`） | ✅ | ✅ | ✅ | ✅ | — | — | ✅ | ✅ | ✅ |
 | **浮点回退** | 无 FPU 软浮点切换（`SoftFloat`） | — | — | — | — | — | — | ✅ | ✅ | ✅ |
 | **运行时集成** | 并发 GC / 精确栈图 / M:N 调度器 / `@ThreadLocal`（TLS） | ✅ | ✅ | ✅ | ✅ | shim | shim | — | — | — |
+| **运行时集成** | 阻塞外部调用 GC 包装（`enter/exit_blocking` 防 STW 饥饿/死锁） | ✅ | ✅ | ✅ | ✅ | — | — | — | — | — |
 | **零开销路径** | `@NoGC` 免 GC Safepoint / 精确栈图跳过 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | **系统与裸机** | Linux 零 libc 纯 syscall（`--no-libc`） | ✅ | ✅ | ✅ | ✅ | — | — | — | — | — |
 | **系统与裸机** | `@Interrupt` 中断向量 / `@PanicHandler` 异常接管 | Panic | Panic | Panic | Panic | Panic | Panic | ✅ | ✅ | ✅ |
