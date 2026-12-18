@@ -11,7 +11,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
 ![QQ Group](https://img.shields.io/badge/QQ_Group-344360090-29A8FF?style=flat-square)
 
-[**Website & Playground**](https://mogud.github.io/lin/) · [**User Guide**](https://mogud.github.io/lin/guide/) · [**API Docs**](https://mogud.github.io/lin/docs/) · [**Package Index**](https://mogud.github.io/lin-index/) · [**Awesome Lin**](https://github.com/mogud/awesome-lin) · [**Releases**](https://github.com/mogud/lin/releases)
+[**Website & Playground**](https://mogud.github.io/lin/) · [**User Guide**](https://mogud.github.io/lin/guide/) · [**API Docs**](https://mogud.github.io/lin/docs/) · [**Package Index**](https://mogud.github.io/lin-index/) · [**Awesome Lin**](https://github.com/lin-community/awesome-lin) · [**Releases**](https://github.com/mogud/lin/releases)
 
 English | [简体中文](README.zh-CN.md)
 
@@ -71,7 +71,7 @@ pub fun Main() -> I64 {
   - `lin build` / `lin run` / `lin patch` — 128-bit content-addressed build cache, 22-target cross-builds (plus `lin run --target js|wasm32-wasi`) & hot-patch tooling
   - `lin test` / `lin bench` — parallel + cached test runner `(cached)` (supports `--target wasm32-wasi` & `--target js`), multi-sample benchmarks (`Median`, `B/op`, `allocs/op`, `--save` / `--compare`)
   - `lin init`, `lin targets` and `lin clean` cover project templates, target capabilities and local artifacts.
-  - Starting with 0.12.0, Lin supports packages from the [Lin index](https://mogud.github.io/lin-index/). Run `lin search uuid`, `lin info mogud/uuid` or `lin add mogud/uuid`. Commit `lin.lock` and run `lin fetch` to reproduce those checkouts. Use `lin update` to upgrade within constraints and `lin remove uuid` to drop a dependency. For a public library, run `lin publish --dry-run` before `lin publish` and register the GitHub repository once. Git and curl are required for remote packages.
+  - Starting with 0.12.0, Lin supports packages from the [Lin index](https://mogud.github.io/lin-index/). Run `lin search uuid`, `lin info lin-community/uuid` or `lin add lin-community/uuid`. Commit `lin.lock` and run `lin fetch` to reproduce those checkouts. Use `lin update` to upgrade within constraints and `lin remove uuid` to drop a dependency. For a public library, run `lin publish --dry-run` before `lin publish` and register the GitHub repository once. Git and curl are required for remote packages.
   - `lin doc` / `lin fmt [--check]` / `lin gen` / `lin lsp` — offline HTML/Markdown API docs, recursive formatter & CI check, codegen & built-in LSP (with VS Code extension)
   - **Batteries-Included `std`**: `std.hot`, `std.http`, `std.net` (TCP/UDP + pure-Lin DNS), `std.cli`, `std.log`, `std.sync` (`Once`, `Lazy`, `WaitGroup`), `std.json`, `std.encoding`, `std.hash`, `std.fs`, `std.path`, `std.time`, `std.rand`, `std.testing` (see [`examples/static_server`](examples/static_server))
   - **Diagnostics & Debugging**: Source-highlighted errors & warnings, PE64/ELF64/Mach-O DWARF v4 (`gdb` / `lldb`), `LIN_GCTRACE=1`, `LIN_HEAPPROF` / `LIN_CPUPROF`, `--race`, and `std.runtime.DumpTasks()`.
@@ -127,7 +127,7 @@ just check        # Full CI gate: stage1 == stage2 bootstrap fixed-point + all s
 - Design Decisions & Rationale: [docs/decisions.md](docs/decisions.md)
 - Roadmap & Milestones: [docs/roadmap.md](docs/roadmap.md)
 - Compiler Architecture: [docs/architecture.md](docs/architecture.md)
-- Ecosystem & Missing Packages: [awesome-lin](https://github.com/mogud/awesome-lin)
+- Ecosystem & Missing Packages: [awesome-lin](https://github.com/lin-community/awesome-lin)
 - Contributing Guide: [CONTRIBUTING.md](CONTRIBUTING.md)
 - Engineering Conventions: [AGENTS.md](AGENTS.md)
 

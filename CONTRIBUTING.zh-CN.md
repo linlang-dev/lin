@@ -11,7 +11,7 @@
 | 仓库 | 负责范围 |
 | :--- | :--- |
 | [`mogud/lin`](https://github.com/mogud/lin) | 编译器、运行时、`core` / `std` 标准库、CLI 工具链（`lin build`/`test`/`lsp` 等）、核心文档与语言 Bug。 |
-| [`mogud/awesome-lin`](https://github.com/mogud/awesome-lin) | 精选生态清单、*生态就绪度（Are We Ready Yet?）* 总览、**缺失包/工具提案**与任务认领。 |
+| [`lin-community/awesome-lin`](https://github.com/lin-community/awesome-lin) | 精选生态清单、*生态就绪度（Are We Ready Yet?）* 总览、**缺失包/工具提案**与任务认领。 |
 | [`mogud/lin-index`](https://github.com/mogud/lin-index) | 官方静态包索引（驱动 `lin search`、`lin add`、`lin publish`）。 |
 
 ## `std` 与第三方包的边界
