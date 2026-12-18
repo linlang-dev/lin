@@ -1,6 +1,6 @@
 # The Lin Programming Language Specification
 
-> **Status**: Draft (Lin `0.14.0-dev`) · **Authoritative**: [spec.md](spec.md) (Chinese) · **English Mirror**: This document  
+> **Status**: Draft (Lin `0.15.0-dev`) · **Authoritative**: [spec.md](spec.md) (Chinese) · **English Mirror**: This document  
 > **Related**: [Design Decisions & Rationale](decisions.md) · [Compiler Architecture](architecture.md) · [Roadmap](roadmap.md)
 
 This specification defines the lexical structure, grammar, and static and runtime semantics of the Lin programming language. It serves as the single reference for compiler implementations, standard library contracts, official documentation, and external tooling (parsers, formatters, LSP servers, and static analyzers). Design rationale and rejected alternatives live in [decisions.md](decisions.md); compiler internals and backend optimizations live in [architecture.md](architecture.md).
@@ -22,7 +22,7 @@ Lin is a statically typed, declarative, locally decidable application-level prog
 - **must / must not**: Mandatory rules; violations are compile-time errors or undefined behavior.
 - **may**: Optional behavior.
 - **Undefined behavior (UB)**: Triggered only by `unsafe` code or violated runtime preconditions; the compiler makes no guarantee about the result.
-- **Implementation note**: Callout blocks document notable behavior or known divergences in the `0.14.0-dev` reference compiler.
+- **Implementation note**: Callout blocks document notable behavior or known divergences in the `0.15.0-dev` reference compiler.
 
 ### 1.3 EBNF Notation
 
@@ -155,7 +155,7 @@ int_suffix  = "i8" | "i16" | "i32" | "i64" | "isize"
 - Decimal integers without `.`, `e`, or `E` may carry `f32` or `f64` (e.g., `1f32`), promoting them to float literals. Non-decimal integers cannot take float suffixes.
 - Unsuffixed integer literals default to `I64`; when an explicit integer expected type is present, they adapt to the target type with compile-time range checking.
 
-> **Implementation note (0.14.0-dev)**: `0b` and `0o` check `U64` overflow during lexing; `0x` retains raw text and is checked during semantic analysis/lowering.
+> **Implementation note (0.15.0-dev)**: `0b` and `0o` check `U64` overflow during lexing; `0x` retains raw text and is checked during semantic analysis/lowering.
 
 #### 2.7.2 Floating-Point Literals
 
@@ -252,7 +252,7 @@ A package is defined by `lin.toml`:
 - Local scope takes precedence over module and imported scopes.
 - Local `let`, `var`, and `const` may shadow outer locals and parameters. Duplicate binding names within a single `let` destructuring pattern are forbidden.
 
-> **Implementation note (0.14.0-dev)**:  
+> **Implementation note (0.15.0-dev)**:  
 > 1. Re-declaring `let`/`var`/`const` with the same name in the same block is currently permitted (`let`/`const` shadowing `var` removes mutability; exiting `{ ... }` blocks and `for ... in` loops restores outer bindings and mutability).  
 > 2. At module scope, aside from `def Type` / `def Type: Trait` (`SEM062`) and `enum(Int)` discriminants (`SEM075`), duplicate top-level declarations currently overwrite entries without an explicit error.
 
@@ -517,7 +517,7 @@ Highest to lowest (numeric values match `BinaryPrec` in the reference compiler):
 
 | Prec | Assoc | Operators / Forms |
 |---:|---|---|
-| Postfix (>110) | Left | `.f`, `.0`, `.0.1`, `?.f`, `?.0`, `?[...]`, `(...)`, `[...]`, postfix `{...}` |
+| Postfix (>110) | Left | `.field`, `.0`, `.0.1`, `?.field`, `?.0`, `?[...]`, `(...)`, `[...]`, postfix `{...}` |
 | 110 | Right | Unary symbols & value prefixes: `-`, `!`, `~`, `&`, `*`, `<-` (channel receive), `try`, `box` |
 | 105 | Left | `as Type` |
 | 100 | Left | `*`, `/`, `%` |
@@ -731,7 +731,7 @@ The following trigger undefined behavior (only reachable when `unsafe` operation
   - Allowed: value types `?T` / `T ! E`, `try`, `match`, `defer`, `recover`, `Array[T, N]`, `Slice[T]` literals, `b"..."`, static generics `[T]`, `*T`, and `std.alloc`.
 - **`bare` mode**: Package `bare = true` / CLI `--bare` (and `none` / `freestanding` targets) implies `@NoGC`, omits GC and scheduler linking, disables runtime builtins `Print`/`Println`/`Assert` (`SEM065`), and forbids depending on non-`bare` external packages (`PKG010`; `core.*` is always allowed).
 
-> **Implementation note (0.14.0-dev)**: `@Interrupt` types its `vector` parameter as `String` in `core.prelude` and the semantic checker (e.g., `@Interrupt("SysTick")`, `@Interrupt("IRQ0")`).
+> **Implementation note (0.15.0-dev)**: `@Interrupt` types its `vector` parameter as `String` in `core.prelude` and the semantic checker (e.g., `@Interrupt("SysTick")`, `@Interrupt("IRQ0")`).
 
 ---
 
