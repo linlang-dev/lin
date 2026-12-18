@@ -421,19 +421,19 @@ Lin 仅允许以下受控隐式转换：
 | 源类型 | 目标类型 | 转换方式 | 约束与说明 |
 |---|---|---|---|
 | 数值标量（固定宽整数 / `ISize` / `USize` / C 整数 / `F32` / `F64`） | 数值标量 | `x as T` | 二进制补码截断/扩展与 IEEE-754 浮点舍入 |
-| `Bool` | 整数（`<Int>`） | `b as I64` | `false -> 0`、`true -> 1` |
+| `Bool` | 整数（`<Int>`） | `b as T` | `false -> 0`、`true -> 1`（任意整数类型，如 `I64`、`U8`） |
 | 整数（`<Int>`） | `Bool` | **禁止** | 显式写 `x != 0`（`SEM050`） |
-| `Char` | 整数（`<Int>`） | `c as U32` | 读取 32 位 Unicode 标量值 |
+| `Char` | 整数（`<Int>`） | `c as T` | 按 `U32` 读取 Unicode 标量值并截断/零扩展（如 `U32`、`I64`、`U8`） |
 | `U8` | `Char` | `b as Char` | `0..255` 恒为合法 Unicode 标量 |
 | 其他整数 | `Char` | `Char.FromCode(n)` | 禁止 `as`（`SEM050`）；返回 `?Char`（`std.strings`） |
-| 无载荷 `enum` | 整数（`<Int>`） | `e as U32` | 读取判别值 |
+| 无载荷 `enum` | 整数（`<Int>`） | `e as T` | 读取判别值并按补码截断/扩展（如 `U32`、`I64`） |
 | 整数（`<Int>`） | `?enum(Int)` | `E.FromRaw(n)` | 禁止 `as`；安全校验返回 `?E` |
 | 带载荷 `enum` / `struct` | 整数（`<Int>`） | **禁止** | 使用 `match` 或读取字段（`SEM050`） |
 | `T` / `^T` | `dyn Trait` | `x as dyn Trait` | 需满足 `def T: Trait`（或 `Any`）且无 `Self` 参数；`T` 触发 GC 装箱 |
 | `dyn Trait` | `?^T` / `Bool` | `d.Downcast[T]()` / `d.Is[T]()` | 基于虚表 `type_id` O(1) 比对 |
-| `*T` / `CFunc[F]` | `*U` / `CFunc[G]` | `p as *U` | 位模式重解释；解引用/调用须在 `unsafe` 内 |
-| `*T` / `CFunc[F]` | 整数（`<Int>`） | `p as USize` | 读取地址数值，满足 `@NoGC` |
-| 整数（`<Int>`） | `*T` / `CFunc[F]` | `a as *T` | 位模式构造；解引用/调用须在 `unsafe` 内 |
+| `*T` / `CFunc[F]` | `*U` / `CFunc[G]` | `p as *U` / `p as CFunc[G]` | 位模式重解释；解引用/调用须在 `unsafe` 内 |
+| `*T` / `CFunc[F]` | 整数（`<Int>`） | `p as T` | 读取地址数值并截断/扩展，满足 `@NoGC`（推荐 `USize`） |
+| 整数（`<Int>`） | `*T` / `CFunc[F]` | `a as *T` / `a as CFunc[F]` | 位模式构造；解引用/调用须在 `unsafe` 内 |
 | `*T` / 整数 | `^T` | **禁止** | 隔离托管与非托管堆（`SEM050`） |
 | 左值（栈变量/字段/定长数组元素） | `*T` | `unsafe &x` | 零分配取物理地址，仅在调用栈帧有效 |
 | `^T` / `String` / `List[T]` | `*...` | `fixed (x) { unsafe x.AsPtr() }` | 托管对象须同时位于 `fixed` 与 `unsafe` 内 |

@@ -421,19 +421,19 @@ Every valid `expr as T` is a pure value or bit-pattern conversion; it **never ac
 | Source | Target | Form | Notes |
 |---|---|---|---|
 | Numeric scalar (fixed-width int / `ISize` / `USize` / C int / `F32` / `F64`) | Numeric scalar | `x as T` | Two's-complement truncation/extension and IEEE-754 rounding |
-| `Bool` | Integer (`<Int>`) | `b as I64` | `false -> 0`, `true -> 1` |
+| `Bool` | Integer (`<Int>`) | `b as T` | `false -> 0`, `true -> 1` (any integer type, e.g. `I64`, `U8`) |
 | Integer (`<Int>`) | `Bool` | **Forbidden** | Write `x != 0` (`SEM050`) |
-| `Char` | Integer (`<Int>`) | `c as U32` | 32-bit Unicode scalar value |
+| `Char` | Integer (`<Int>`) | `c as T` | Reads `U32` Unicode scalar value and truncates/zero-extends (e.g. `U32`, `I64`, `U8`) |
 | `U8` | `Char` | `b as Char` | `0..255` are always valid Unicode scalars |
 | Other integers | `Char` | `Char.FromCode(n)` | `as` forbidden (`SEM050`); returns `?Char` (`std.strings`) |
-| Fieldless `enum` | Integer (`<Int>`) | `e as U32` | Extracts discriminant |
+| Fieldless `enum` | Integer (`<Int>`) | `e as T` | Extracts discriminant with two's-complement truncation/extension (e.g. `U32`, `I64`) |
 | Integer (`<Int>`) | `?enum(Int)` | `E.FromRaw(n)` | `as` forbidden; checked constructor returning `?E` |
 | Payload `enum` / `struct` | Integer (`<Int>`) | **Forbidden** | Use `match` or field access (`SEM050`) |
 | `T` / `^T` | `dyn Trait` | `x as dyn Trait` | Requires `def T: Trait` (or `Any`), no `Self` param; `T` boxes on GC heap |
 | `dyn Trait` | `?^T` / `Bool` | `d.Downcast[T]()` / `d.Is[T]()` | O(1) vtable `type_id` check |
-| `*T` / `CFunc[F]` | `*U` / `CFunc[G]` | `p as *U` | Bit-pattern reinterpret; deref/call requires `unsafe` |
-| `*T` / `CFunc[F]` | Integer (`<Int>`) | `p as USize` | Reads numeric address, `@NoGC`-safe |
-| Integer (`<Int>`) | `*T` / `CFunc[F]` | `a as *T` | Bit-pattern construction; deref/call requires `unsafe` |
+| `*T` / `CFunc[F]` | `*U` / `CFunc[G]` | `p as *U` / `p as CFunc[G]` | Bit-pattern reinterpret; deref/call requires `unsafe` |
+| `*T` / `CFunc[F]` | Integer (`<Int>`) | `p as T` | Reads numeric address and truncates/extends, `@NoGC`-safe (`USize` recommended) |
+| Integer (`<Int>`) | `*T` / `CFunc[F]` | `a as *T` / `a as CFunc[F]` | Bit-pattern construction; deref/call requires `unsafe` |
 | `*T` / Integer | `^T` | **Forbidden** | Isolates managed and unmanaged heaps (`SEM050`) |
 | Lvalue (stack var/field/array element) | `*T` | `unsafe &x` | Zero-allocation address, valid for current stack frame only |
 | `^T` / `String` / `List[T]` | `*...` | `fixed (x) { unsafe x.AsPtr() }` | Managed objects require both `fixed` and `unsafe` |
