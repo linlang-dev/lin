@@ -206,7 +206,7 @@ Single-line `"..."` and multiline `"""..."""` strings both support symmetric ext
 ### 3.1 Source Files and Directory-as-Module
 
 - **Directory as module**: All `.lin` files in the same directory form a single module whose name is the directory name (must be a valid identifier).
-- Source files do **not** declare a `package` header.
+- Source files contain no module header declaration; a **package** is defined by the root `lin.toml` (see Section 3.3).
 - `*_test.lin` files are automatically skipped outside `test` and `bench` build modes.
 - Top-level ordering: optional `//!` file doc comments → optional `@file:Attr` attributes → all `import` declarations → top-level declarations.
 
