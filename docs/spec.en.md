@@ -355,6 +355,9 @@ TupleVariant = "(" [ Type { "," Type } [ "," ] ] ")" .
 | `?*T` / `?ffi.CFunc[F]` | 8 bytes | Null pointer `0` | Yes |
 | `?^T` / managed container handles | 8 bytes | Null pointer `0` | No |
 | `?String` / `?Slice[T]` | 16 bytes | `len = -1` | No |
+| `?dyn Trait` | 16 bytes | Null `vtable` pointer `0` (`data` zeroed) | No |
+| `?((A) -> B)` | 16 bytes | Null `fn` pointer `0` (`env` zeroed) | No |
+| `?Enum` (payload-less, no base type) | 4 bytes | Variant-count sentinel | No |
 | `?Char` | 4 bytes | Invalid scalar bit pattern | — |
 | `?Bool` | 1 byte | Non-`0`/`1` bit pattern | — |
 
