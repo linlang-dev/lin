@@ -721,7 +721,7 @@ SelectArm  = "_" Block
 - `asm("...")` / `asm("...", "memory")`：参数须为字符串字面量（`SEM044`），须在 `unsafe` 内调用，满足 `@NoGC`。按受控指令表直接发射原生机器码（含 `nop`/`pause`/`yield`/`mfence`/`dmb`/`dsb`/`isb`/`fence`/`wfi`/`wfe`/`cpsid i`/`cpsie i`/`cli`/`sti`/`ebreak`/`bkpt`/`mret`、空屏障 `""` 及 `.byte`/`.hword`/`.word` 原始编码）；不支持的汇编文本在编译期报错。
 - `SizeOf[T]()` 与 `AlignOf[T]()` 为安全、`@NoGC` 的编译期布局原语。
 - `VolatileRead` / `VolatileWrite` 提供易失访存原语（须在 `unsafe` 内调用）。
-- `@Align(N)`（`N` 为正 2 的幂，`SEM065`）控制 `struct` 与全局变量对齐；`@Section(".name")`（须以 `.` 开头，`SEM065`）控制段放置；`@Interrupt("vector")` 声明无参无返回且隐含 `@NoGC` 的中断处理函数（`SEM066`）。
+- `@Align(N)`（`N` 为正 2 的幂，`SEM065`）控制 `struct` 与全局变量对齐；`@Section(".name")`（须以 `.` 开头，`SEM065`）控制段放置；`@Interrupt("vector")`（`vector` 为 `String`，如 `@Interrupt("SysTick")`、`@Interrupt("IRQ0")`）声明无参无返回且隐含 `@NoGC` 的中断处理函数（`SEM066`）。
 
 ### 10.5 `@NoGC` 与 `bare` 无运行时模式
 
@@ -729,8 +729,6 @@ SelectArm  = "_" Block
   - 禁止：`box`、闭包、`spawn`、字符串内插、字符串 `+`、GC 集合/映射字面量（`List`/`Set`/`Map`）、`dyn Trait` 装箱、以及 `I64ToString` / `StringBuilder` / `Mutex.New` / `List.Push` / `Map.Set` / `Set.Add` / `Seq` / `String.Chars` 等分配 API。
   - 允许：值类型 `?T` / `T ! E`、`try`、`match`、`defer`、`recover`、`Array[T, N]`、`Slice[T]` 字面量、`b"..."`、静态泛型 `[T]`、`*T` 与 `std.alloc`。
 - **`bare` 模式**：包级 `bare = true` / CLI `--bare`（以及 `none` / `freestanding` 裸机目标）自动隐含 `@NoGC`，不链接 GC 与调度器；语义期禁用依赖运行时的 `Print`/`Println`/`Assert`（`SEM065`），禁止依赖非 `bare` 外部包（`PKG010`，`core.*` 自动放行）。
-
-> **实现说明（0.15.0-dev）**：`@Interrupt` 在 `core.prelude` 与语义器中的 `vector` 参数类型为 `String`（例如 `@Interrupt("SysTick")`、`@Interrupt("IRQ0")`）。
 
 ---
 

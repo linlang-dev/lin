@@ -721,7 +721,7 @@ The following trigger undefined behavior (only reachable when `unsafe` operation
 - `asm("...")` / `asm("...", "memory")`: arguments must be string literals (`SEM044`); requires `unsafe`; `@NoGC`-safe. Emits native instructions from the controlled table (`nop`, `pause`, `yield`, `mfence`, `dmb`, `dsb`, `isb`, `fence`, `wfi`, `wfe`, `cpsid i`, `cpsie i`, `cli`, `sti`, `ebreak`, `bkpt`, `mret`, empty barrier `""`, and raw `.byte`/`.hword`/`.word`); unsupported text is a compile error.
 - `SizeOf[T]()` and `AlignOf[T]()` are safe, `@NoGC` compile-time layout primitives.
 - `VolatileRead` / `VolatileWrite` perform volatile memory access (require `unsafe`).
-- `@Align(N)` (`N` positive power of 2, `SEM065`) sets alignment; `@Section(".name")` (must start with `.`, `SEM065`) places symbols in a section; `@Interrupt("vector")` marks a `() -> Unit` interrupt handler implying `@NoGC` (`SEM066`).
+- `@Align(N)` (`N` positive power of 2, `SEM065`) sets alignment; `@Section(".name")` (must start with `.`, `SEM065`) places symbols in a section; `@Interrupt("vector")` (`String`, e.g., `@Interrupt("SysTick")`, `@Interrupt("IRQ0")`) marks a `() -> Unit` interrupt handler implying `@NoGC` (`SEM066`).
 
 ### 10.5 `@NoGC` and `bare` Mode
 
@@ -729,8 +729,6 @@ The following trigger undefined behavior (only reachable when `unsafe` operation
   - Forbidden: `box`, closures, `spawn`, string interpolation, string `+`, GC collection/map literals (`List`/`Set`/`Map`), `dyn Trait` boxing, and allocating APIs (`I64ToString`, `StringBuilder`, `Mutex.New`, `List.Push`, `Map.Set`, `Set.Add`, `Seq`, `String.Chars`, etc.).
   - Allowed: value types `?T` / `T ! E`, `try`, `match`, `defer`, `recover`, `Array[T, N]`, `Slice[T]` literals, `b"..."`, static generics `[T]`, `*T`, and `std.alloc`.
 - **`bare` mode**: Package `bare = true` / CLI `--bare` (and `none` / `freestanding` targets) implies `@NoGC`, omits GC and scheduler linking, disables runtime builtins `Print`/`Println`/`Assert` (`SEM065`), and forbids depending on non-`bare` external packages (`PKG010`; `core.*` is always allowed).
-
-> **Implementation note (0.15.0-dev)**: `@Interrupt` types its `vector` parameter as `String` in `core.prelude` and the semantic checker (e.g., `@Interrupt("SysTick")`, `@Interrupt("IRQ0")`).
 
 ---
 
