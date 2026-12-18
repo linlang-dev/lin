@@ -33,6 +33,7 @@ just bootstrap    # 校验 lin-native-stage1 == lin-native-stage2 二进制不�
 ## 编码与提交规范
 
 - 所有文本文件统一使用 **UTF-8（无 BOM）** 与 **LF（`\n`）** 换行，禁止 CRLF。
+- 编译器诊断（`compiler/` 非测试文件）统一使用 **纯英文** 与分层诊断码（`error[CODE]: <message>` / `warning[CODE]: <message>`，前缀 `LEX`/`SYN`/`SEM`/`PKG`/`GEN`/`IR`/`BE`/`WARN`）；新增诊断测试优先断言诊断码而非自然语言文案。
 - Git 提交使用 Conventional Commits 1.0.0 格式，描述使用中文，技术名称与标识符保留原文：
 
 ```text

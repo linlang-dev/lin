@@ -922,6 +922,38 @@ AttrArg       = [ ident ":" ] Expr .
 
 ## Appendix B: Diagnostic Code Index
 
+All compiler diagnostics use pure English messages with layered diagnostic codes in the form `error[CODE]: <message>` or `warning[CODE]: <message>` (bilingual explanations live on the documentation site; tests should assert diagnostic codes rather than natural-language prose).
+
+### Appendix B.0: Lexer (`LEX0xx`) and Parser (`SYN0xx`) Errors
+
+| Code | Meaning |
+|---|---|
+| `LEX001` | File-level doc comment `//!` must appear at the top of the file |
+| `LEX002` | Unterminated block comment `/* ...` |
+| `LEX003` | Numeric literal radix prefix must be lowercase `0b` / `0o` / `0x` |
+| `LEX004` | Invalid numeric literal, digit, or exponent |
+| `LEX005` | Binary or octal integer literal overflows 64-bit integer |
+| `LEX006` | Invalid numeric literal suffix |
+| `LEX007` | Invalid or unknown escape sequence (`\x`, `\u{...}`, etc.) |
+| `LEX008` | Unterminated string, multiline string, interpolation, char, or byte literal |
+| `LEX009` | Invalid multiline string layout or indentation |
+| `LEX010` | Empty character or byte literal |
+| `LEX011` | Invalid UTF-8, non-ASCII byte literal, or leading UTF-8 BOM |
+| `LEX012` | Unexpected character or byte |
+| `SYN001` | Expected or unexpected syntax token (general parse error) |
+| `SYN002` | Comma `,` used as block separator (use newline or `;`) |
+| `SYN003` | `@file:` attribute or `import` declaration out of order |
+| `SYN004` | Module-level mutable global must be declared `unsafe var` |
+| `SYN005` | Inline generic type bounds are not supported (use `where`) |
+| `SYN006` | `struct` / `enum` does not support `where` clauses |
+| `SYN007` | Invalid field or parameter modifier (`var` on struct field, `let` on param, modifiers on anonymous struct field) |
+| `SYN008` | `enum(Int)` does not support generic parameters |
+| `SYN009` | Invalid variadic parameter (position, in lambda, or with `var`) |
+| `SYN010` | Default `select` arm `_` cannot have an `if` guard |
+| `SYN011` | Invalid `select` arm syntax |
+| `SYN012` | Mixing map separator `:` inside a list literal |
+| `SYN013` | Missing `,` or `=>` in trailing lambda parameter list |
+
 ### Appendix B.1: Semantic Errors (`SEM0xx`)
 
 | Code | Meaning |
@@ -992,3 +1024,19 @@ AttrArg       = [ ident ":" ] Expr .
 | `PKG008` | Checked-out package `lin.toml` mismatches index |
 | `PKG009` | Failed to load imported module |
 | `PKG010` | `bare` package depending on a non-`bare` external package |
+
+### Appendix B.3: Generator (`GEN0xx`), IR (`IR0xx`), and Backend (`BE0xx`) Errors
+
+| Code | Meaning |
+|---|---|
+| `GEN001` | Source Generator configuration, build, or runtime failure, or generator-emitted diagnostic |
+| `IR001`–`IR019` | Internal IR structure and validation errors (invalid layout, GC offset, CFG, terminator, vreg, vtable, etc.) |
+| `BE001` | Unresolved symbol, local label, direct call, extern call, or undefined function |
+| `BE002` | Unsupported inline assembly instruction for the target architecture |
+| `BE003` | Attempt to link an external C symbol under `no_libc` / `--no-libc` |
+| `BE004` | Failed to write output artifact (executable, object file, hot-update baseline metadata) |
+| `BE005` | Missing entry function `Main()` |
+| `BE006` | Invalid `@Interrupt` vector name |
+| `BE007` | Bare-metal Flash or RAM overflow |
+| `BE008` | Floating-point literal or operation under `--soft-float` |
+| `BE009` | Unsupported native target or missing emitter/linker |
