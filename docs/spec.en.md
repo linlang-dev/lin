@@ -409,9 +409,7 @@ Only the following controlled implicit conversions are permitted:
 
 1. Structural equivalence between anonymous `struct` types.
 2. Concrete `T` or `^T` converting to `dyn Trait` when `def T: Trait` holds (or `Trait == Any` and `T` is not `dyn`).
-3. Unsuffixed integer literals adapting to an in-range target integer type.
-
-> **Implementation note (0.14.0-dev)**: `TypesCompatible` is currently more permissive than this rule — it allows any `I64` expression for any integer type and any `F64` for `F32`. Use explicit `as` for portable code.
+3. Unsuffixed integer/float literals (and pure-literal unary/binary expressions) adapting to an in-range target integer or float type; typed numeric values require explicit `as` casts.
 
 ### 5.3 Explicit `as` and Library Conversion Matrix
 
