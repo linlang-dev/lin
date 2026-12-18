@@ -551,7 +551,7 @@ Assignment (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`) i
 - **Single-level auto-deref (`StripRef`)**: `^T` and `*T` automatically dereference once for `p.field` and `p.Method()` (`*T` requires `unsafe`). `^^T` and `**T` do not auto-deref multiple levels; write `(*pp).field`.
 - **Outer meta-method precedence**: Built-in methods on `^T` (e.g., `p.AsPtr()`) take precedence over inner `T` methods; write `(*p).Method()` to invoke the inner method explicitly.
 - **Chained tuple indices**: `.0.1` splits into consecutive tuple index operations.
-- **Bracket disambiguation (type args vs indexing/slicing)**: `base[...]` parses as explicit type arguments only when `base` (identifier or field) starts with **ASCII uppercase `A`–`Z`** and is followed by `(`, `{`, or `.`, or contains `,`, `*`, `^`, `?`, `??`, `->`, `dyn`, `struct`, or `[`. Otherwise it parses as indexing or slicing (`[a..b]`).
+- **Bracket disambiguation (type args vs indexing/slicing)**: `base[...]` does not depend on identifier casing. When followed by a struct literal `{ ... }`, or when the top level of the brackets contains type-only syntax (`,`, `?`, `??`, `->`, prefix `^`, infix `!`, `dyn`, `struct`), it parses directly as explicit type arguments; `..` / `..=` parses as slicing. All other single-argument `base[X]` forms are disambiguated semantically from `base`'s resolved symbol: types, generic functions, and methods treat `X` as a type argument, while values (variables, constants, fields) treat `X` as an index (so Unicode identifiers such as `排序[I64](xs)` / `列表[i].name` and uppercase constants such as `TABLE[i].name` / `OPS[i](x)` are all unambiguous).
 
 ### 7.4 Lambdas and Trailing Lambdas
 
