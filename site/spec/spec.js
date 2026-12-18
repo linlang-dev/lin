@@ -25,28 +25,29 @@ let searchIndex = null;
 let selection = 0;
 
 function highlightEbnf(source) {
-  const escaped = escapeHtml(source);
-  return escaped.split("\n").map(line => {
-    const tokens = /(\(\*.*?\*\)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|::=|->|[=|\[\]{}(),;.*+?])/g;
+  const tokens = /(\(\*.*?\*\)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|::=|->|[=|\[\]{}(),;.*+?])/g;
+  const renderPart = part => {
+    let out = "";
+    let last = 0;
+    for (const match of part.matchAll(tokens)) {
+      if (match.index > last) out += escapeHtml(part.slice(last, match.index));
+      const m = match[0];
+      const safe = escapeHtml(m);
+      if (m.startsWith("(*")) out += `<span class="tok-ebnf-comment">${safe}</span>`;
+      else if (m.startsWith('"') || m.startsWith("'")) out += `<span class="tok-ebnf-term">${safe}</span>`;
+      else out += `<span class="tok-ebnf-op">${safe}</span>`;
+      last = match.index + m.length;
+    }
+    if (last < part.length) out += escapeHtml(part.slice(last));
+    return out;
+  };
+  return source.split("\n").map(line => {
     const eqIdx = line.indexOf("=");
     const isRule = eqIdx > 0 && /^[A-Za-z_][\w-]*\s*$/.test(line.slice(0, eqIdx));
-    let out = line;
     if (isRule) {
-      const lhs = line.slice(0, eqIdx);
-      const rest = line.slice(eqIdx).replace(tokens, m => {
-        if (m.startsWith("(*")) return `<span class="tok-ebnf-comment">${m}</span>`;
-        if (m.startsWith('"') || m.startsWith("'")) return `<span class="tok-ebnf-term">${m}</span>`;
-        return `<span class="tok-ebnf-op">${m}</span>`;
-      });
-      out = `<span class="tok-ebnf-lhs">${lhs}</span>${rest}`;
-    } else {
-      out = line.replace(tokens, m => {
-        if (m.startsWith("(*")) return `<span class="tok-ebnf-comment">${m}</span>`;
-        if (m.startsWith('"') || m.startsWith("'")) return `<span class="tok-ebnf-term">${m}</span>`;
-        return `<span class="tok-ebnf-op">${m}</span>`;
-      });
+      return `<span class="tok-ebnf-lhs">${escapeHtml(line.slice(0, eqIdx))}</span>${renderPart(line.slice(eqIdx))}`;
     }
-    return out;
+    return renderPart(line);
   }).join("\n");
 }
 
@@ -93,7 +94,8 @@ function renderInline(text) {
   });
   s = escapeHtml(s);
   s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label, href) => {
-    const target = resolveHref(href.trim());
+    const rawHref = href.trim().replaceAll("&amp;", "&");
+    const target = resolveHref(rawHref);
     const ext = /^https?:/i.test(target) ? ' target="_blank" rel="noopener"' : "";
     return `<a href="${escapeHtml(target)}"${ext}>${label}</a>`;
   });
