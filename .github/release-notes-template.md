@@ -76,6 +76,7 @@
 | Linux LoongArch64 | `lin-<VERSION>-linux-loongarch64.tar.gz` | 零 libc 静态 LoongArch64 ELF64 编译器 |
 | macOS ARM64 | `lin-<VERSION>-macos-aarch64.tar.gz` | 原生 Apple Silicon Mach-O 64 编译器 |
 | VS Code 插件 | `lin-<VERSION>-vscode.vsix` | 语法高亮、LSP 与调试集成 |
+| IntelliJ 插件 | `lin-<VERSION>-intellij.zip` | IntelliJ IDEA / GoLand 等 2025.3+，语法高亮与 LSP |
 | 校验和 | `SHA256SUMS.txt` | 全部产物 SHA-256 校验文件 |
 
 **完整变更记录 / Full Changelog**: https://github.com/linlang-dev/lin/compare/<PREV_VERSION>...<VERSION>
