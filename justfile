@@ -206,6 +206,37 @@ package-vscode version="" out_dir=".lin/bin":
     rm -rf "$stage"
     echo "Packaged VS Code extension: $out_file"
 
+# 将 editors/intellij 打包为 JetBrains 插件 zip（默认输出到 .lin/bin/，版本可由 tag 覆盖）
+[windows]
+package-intellij version="" out_dir=".lin/bin":
+    $ErrorActionPreference = 'Stop'; New-Item -ItemType Directory -Force -Path '{{out_dir}}' | Out-Null; \
+    $outAbs = (Resolve-Path '{{out_dir}}').Path; \
+    $ver = '{{version}}'; $gradleArgs = @('buildPlugin', '--no-daemon'); \
+    if ($ver -match '^\d+\.\d+\.\d+') { $ver = $Matches[0]; $gradleArgs += "-PpluginVersion=$ver" } else { $ver = '' }; \
+    Push-Location 'editors\intellij'; try { & .\gradlew.bat @gradleArgs; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } } finally { Pop-Location }; \
+    $zip = Get-ChildItem 'editors\intellij\build\distributions\*.zip' | Select-Object -First 1; \
+    $pkgVer = if ($ver -ne '') { $ver } else { ($zip.BaseName -replace '^Lin-', '') }; \
+    $outFile = Join-Path $outAbs ("lin-$pkgVer-intellij.zip"); Copy-Item $zip.FullName $outFile -Force; \
+    Write-Output "Packaged IntelliJ plugin: $outFile"
+
+[unix]
+package-intellij version="" out_dir=".lin/bin":
+    #!/usr/bin/env sh
+    set -eu
+    mkdir -p "{{out_dir}}"
+    out_abs="$(cd "{{out_dir}}" && pwd)"
+    ver="$(printf '%s' "{{version}}" | sed -n 's/^\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')"
+    if [ -n "$ver" ]; then
+        (cd editors/intellij && ./gradlew buildPlugin --no-daemon "-PpluginVersion=$ver")
+    else
+        (cd editors/intellij && ./gradlew buildPlugin --no-daemon)
+    fi
+    zip="$(ls editors/intellij/build/distributions/*.zip | head -n 1)"
+    pkg_ver="${ver:-$(basename "$zip" .zip | sed 's/^Lin-//')}"
+    out_file="${out_abs}/lin-${pkg_ver}-intellij.zip"
+    cp "$zip" "$out_file"
+    echo "Packaged IntelliJ plugin: $out_file"
+
 # 将自举 Lin 编译器直接编译为无服务器浏览器 Playground 使用的 site/lin-compiler.wasm 与 site/vfs.json
 build-playground-wasm: build
     {{lin}} build --target wasm32-none compiler -o site/lin-compiler.wasm
