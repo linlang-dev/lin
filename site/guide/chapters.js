@@ -521,10 +521,10 @@ export const chapters = [
         },
         {
           id: "c-ffi",
-          h: "Calling C Libraries (@Extern & pin)",
+          h: "Calling C Libraries (@Extern & fixed)",
           blocks: [
-            { p: "Declare external C functions with <code>@Extern(\"symbol\")</code> (optionally specifying <code>lib: \"...\"</code>). If you pass the address of a GC-managed object into C, wrap it with <code>pin (obj) { ... }</code> so the GC keeps it alive while C uses its <code>*T</code> pointer:" },
-            { code: "lin", title: "ffi_demo.lin", src: "@Extern(\"puts\")\nfun c_puts(s: *U8) -> I32\n\n@Extern(\"write_buf\")\nfun c_write_buf(ptr: *U8, len: USize) -> I32\n\npub fun SendPinned(data: ^Array[U8, 256]) {\n\tpin (data) {\n\t\tunsafe {\n\t\t\t_ = c_write_buf(data.AsPtr() as *U8, 256)\n\t\t}\n\t}\n}" },
+            { p: "Declare external C functions with <code>@Extern(\"symbol\")</code> (optionally specifying <code>lib: \"...\"</code>). If you pass the address of a GC-managed object into C, wrap it with <code>fixed (obj) { ... }</code> so the GC keeps it alive while C uses its <code>*T</code> pointer:" },
+            { code: "lin", title: "ffi_demo.lin", src: "@Extern(\"puts\")\nfun c_puts(s: *U8) -> I32\n\n@Extern(\"write_buf\")\nfun c_write_buf(ptr: *U8, len: USize) -> I32\n\npub fun SendPinned(data: ^Array[U8, 256]) {\n\tfixed (data) {\n\t\tunsafe {\n\t\t\t_ = c_write_buf(data.AsPtr() as *U8, 256)\n\t\t}\n\t}\n}" },
             { callout: "tip", html: "<strong>Exporting Lin as a C library:</strong> Pass <code>--shared</code> (<code>.dll</code> / <code>.so</code> / <code>.dylib</code>) or <code>--static</code> (<code>.a</code> / <code>.lib</code>) to <code>lin build</code> — including for Android, OpenHarmony, and iOS — so C, C++, Swift, Kotlin/JNI, Python, or C# can link directly." }
           ]
         },
@@ -568,10 +568,10 @@ export const chapters = [
         },
         {
           id: "c-ffi",
-          h: "调用 C 库（@Extern 与 pin）",
+          h: "调用 C 库（@Extern 与 fixed）",
           blocks: [
-            { p: "通过 <code>@Extern(\"符号名\")</code>（可选 <code>lib: \"...\"</code>）声明外部 C 函数。如果你需要把 GC 管理的堆对象地址传给 C，务必用 <code>pin (obj) { ... }</code> 固定该对象，确保在 C 函数执行期间 GC 不会提前回收它：" },
-            { code: "lin", title: "ffi_demo.lin", src: "@Extern(\"puts\")\nfun c_puts(s: *U8) -> I32\n\n@Extern(\"write_buf\")\nfun c_write_buf(ptr: *U8, len: USize) -> I32\n\npub fun SendPinned(data: ^Array[U8, 256]) {\n\tpin (data) {\n\t\tunsafe {\n\t\t\t_ = c_write_buf(data.AsPtr() as *U8, 256)\n\t\t}\n\t}\n}" },
+            { p: "通过 <code>@Extern(\"符号名\")</code>（可选 <code>lib: \"...\"</code>）声明外部 C 函数。如果你需要把 GC 管理的堆对象地址传给 C，务必用 <code>fixed (obj) { ... }</code> 固定该对象，确保在 C 函数执行期间 GC 不会提前回收它：" },
+            { code: "lin", title: "ffi_demo.lin", src: "@Extern(\"puts\")\nfun c_puts(s: *U8) -> I32\n\n@Extern(\"write_buf\")\nfun c_write_buf(ptr: *U8, len: USize) -> I32\n\npub fun SendPinned(data: ^Array[U8, 256]) {\n\tfixed (data) {\n\t\tunsafe {\n\t\t\t_ = c_write_buf(data.AsPtr() as *U8, 256)\n\t\t}\n\t}\n}" },
             { callout: "tip", html: "<strong>将 Lin 编译为 C 动态库或静态库：</strong>给 <code>lin build</code> 加上 <code>--shared</code>（<code>.dll</code> / <code>.so</code> / <code>.dylib</code>）或 <code>--static</code>（<code>.a</code> / <code>.lib</code>），同样适用于 Android / OpenHarmony / iOS，可直接供 C / C++ / Swift / Kotlin(JNI) / Python / C# 链接调用。" }
           ]
         },

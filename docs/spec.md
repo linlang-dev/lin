@@ -13,7 +13,7 @@
 
 Lin 是一门静态类型、声明式、局部可判定的应用级编程语言：
 
-- **内存模型**：默认采用值类型（`struct` / `enum` / `Array[T, N]`）与追踪式 GC 托管引用（`^T`）相结合；非内存资源通过 `defer` 显式释放；底层场景通过 `unsafe`、非托管裸指针 `*T`、`pin`、`@NoGC` 与 `bare` 无运行时模式隔离。
+- **内存模型**：默认采用值类型（`struct` / `enum` / `Array[T, N]`）与追踪式 GC 托管引用（`^T`）相结合；非内存资源通过 `defer` 显式释放；底层场景通过 `unsafe`、非托管裸指针 `*T`、`fixed`、`@NoGC` 与 `bare` 无运行时模式隔离。
 - **泛型与多态**：采用 100% 不变（Invariant）的声明式泛型 `[T]`、`trait` 约束与 `dyn Trait` 动态分派；泛型在声明处按约束单次类型检查。
 - **编译期边界**：支持强类型注解（`@Attr`）、条件编译（`@When`）、编译期资源嵌入（`@Embed`）与独立子进程 Source Generator 代码生成。
 
@@ -80,14 +80,17 @@ ident_cont  = ident_start | "0" … "9" | unicode_xid_continue .
 
 ### 2.4 关键字
 
-**保留关键字（28 个）**，任何位置均不可作为标识符：
+**保留关键字（29 个）**，任何位置均不可作为标识符：
 
 ```text
 box       break     const     continue  def       defer     else
-enum      for       fun       if        import    in        let
-match     panic     pin       pub       recover   return    select
-self      spawn     struct    trait     try       unsafe    var
+enum      fixed     for       fun       if        import    in
+internal  let       match     panic     pub       recover   return
+select    self      spawn     struct    trait     try       unsafe
+var
 ```
+
+> 过渡期说明：`pin` 在 `0.15.0` 中作为 `fixed` 的自举过渡别名暂行保留（不可用作标识符），计划在 `0.16.0` 升级 `stage0` 后移除。
 
 **布尔字面量词素（2 个）**：`true`、`false`。
 
@@ -95,7 +98,6 @@ self      spawn     struct    trait     try       unsafe    var
 
 | 词素 | 生效位置 |
 |---|---|
-| `internal` | 顶层 `const`/`struct`/`enum`/`trait`/`unsafe`/`fun`/`type` 声明前；具名/位置 `struct` 字段前；`def` 成员（`fun`/`const`/`unsafe`）前（不可用于 `let`/`var` 或 `trait`） |
 | `type` | 顶层后接 `ident` 时的透明类型别名声明 |
 | `as` | `import` 模块/符号别名；类型转换表达式 `expr as Type` |
 | `where` | `trait`、`def`、`fun` 的泛型约束子句（禁止用于 `struct` / `enum`） |
@@ -433,7 +435,7 @@ Lin 仅允许以下受控隐式转换：
 | 整数（`<Int>`） | `*T` / `CFunc[F]` | `a as *T` | 位模式构造；解引用/调用须在 `unsafe` 内 |
 | `*T` / 整数 | `^T` | **禁止** | 隔离托管与非托管堆（`SEM050`） |
 | 左值（栈变量/字段/定长数组元素） | `*T` | `unsafe &x` | 零分配取物理地址，仅在调用栈帧有效 |
-| `^T` / `String` / `List[T]` | `*...` | `pin (x) { unsafe x.AsPtr() }` | 托管对象须同时位于 `pin` 与 `unsafe` 内 |
+| `^T` / `String` / `List[T]` | `*...` | `fixed (x) { unsafe x.AsPtr() }` | 托管对象须同时位于 `fixed` 与 `unsafe` 内 |
 | `Array[T, N]` | `Slice[T]` | `arr.AsSlice()` | 零拷贝值视图，满足 `@NoGC` |
 | `String` | `*U8`（`\0` 结尾） | `unsafe ffi.ToCString(s)` | 堆分配拷贝并追加 `\0`，需 `unsafe Free` |
 | `*U8` / `*CChar` | `String` | `unsafe ffi.StringFromC(p)` | 拷贝至 GC 托管 `String` |
@@ -518,7 +520,7 @@ TraitList = TraitRef { "," TraitRef } .
 | 110 | 右 | 一元符号与值前缀：`-`、`!`、`~`、`&`、`*`、`<-`（通道接收）、`try`、`box` |
 | 105 | 左 | `as Type` |
 | 100 | 左 | `*`、`/`、`%` |
-| 100 | 右 | 作用域前缀：`unsafe`、`recover`、`spawn`、`pin(...)` |
+| 100 | 右 | 作用域前缀：`unsafe`、`recover`、`spawn`、`fixed(...)` |
 | 90 | 左 | `+`、`-` |
 | 80 | 左 | `<<`、`>>` |
 | 70 | 左 | `&`（按位与） |
@@ -660,18 +662,18 @@ SelectArm  = "_" Block
   - `select` 分支**不使用 `=>`**，分支体必须为 `{ ... }` 块；`_` 为可选默认分支（最多 1 个且禁止带 `if` 守卫）。空 `select` 或多个 `_` 报 `SEM060`。
   - 多个就绪分支时任选其一执行；无就绪分支且无 `_` 时阻塞等待。
 
-### 9.3 GC 保活、`pin` 与 `Slice[T]` 逃逸规则
+### 9.3 GC 保活、`fixed` 与 `Slice[T]` 逃逸规则
 
 - **非移动追踪式 GC**：托管对象地址在存活期间不发生移动（不做并发搬迁压缩）。
-- **`pin` 保活作用域**：`pin (a, b, ...) { ... }` 与 `pin (a, b, ...) expr` 为词法级 GC 根保活边界，确保目标对象在离开作用域（含嵌套同步调用期间，不含内层新建闭包或 `spawn`）前不被回收。`pin` 不改变变量类型，零堆分配，满足 `@NoGC`。
+- **`fixed` 保活作用域**：`fixed (a, b, ...) { ... }` 与 `fixed (a, b, ...) expr` 为词法级 GC 根保活边界，确保目标对象在离开作用域（含嵌套同步调用期间，不含内层新建闭包或 `spawn`）前不被回收。`fixed` 不改变变量类型，零堆分配，满足 `@NoGC`。
   - 目标必须包含 GC 托管存储（`^T`、`String`、`StringBuilder`、`List`、`Map`、`Set`、`Channel`/`Sender`/`Receiver`、`Task`、`Mutex`、函数/闭包、`dyn` 或含上述字段的复合类型），否则报 `SEM010`。
-  - 禁止直接 `pin (slice)`（`SEM040`），须 `pin` 其宿主容器。
+  - 禁止直接 `fixed (slice)`（`SEM040`），须固定其宿主容器。
 - **`Slice[T]` 栈源逃逸规则（`SEM077`）**：
   - 来自 `Slice[T]` 字面量、非 `^T` 栈 `Array[T, N]` 的切片/`AsSlice()`、或经由复合字面量/`?.`/`??`/`try`/分支/调用传播的切片标记为**栈源切片**。
   - **栈源切片**禁止逃逸至返回值、结构体/枚举/元组字面量、字段/下标/`*p`/全局赋值、`box`、通道、堆容器、闭包或 `spawn`。
   - **非 `var` 形参切片**允许作为函数返回值（由调用方保证底层存储存活），但禁止逃逸至堆容器、字段/下标/`*p`/全局赋值、`box`、通道、闭包或 `spawn`。
 
-> **实现说明（0.14.0-dev）**：`pin` 状态在当前语义检查器中以单个布尔标记 `inPin` 跟踪（非按变量精确跟踪），进入 Lambda 或 `spawn` 时自动清零。
+> **实现说明（0.15.0-dev）**：`fixed` 状态在当前语义检查器中以单个布尔标记 `inPin` 跟踪（非按变量精确跟踪），进入 Lambda 或 `spawn` 时自动清零。
 
 ### 9.4 原子操作与数据竞争边界
 
@@ -691,9 +693,9 @@ SelectArm  = "_" Block
 - 以下操作必须在 `unsafe` 内执行（否则报 `SEM040`）：
   - 调用 `unsafe fun`、`@Extern` 函数、`CFunc[F]` 值，以及 `asm` / `VolatileRead` / `VolatileWrite` / `Char.FromCodeUnchecked`；
   - 读写模块顶层 `unsafe var`；
-  - 一元取址 `&lvalue`（禁止对顶层函数使用，亦禁止绕过 `pin` 对托管堆对象字段/元素取址）；
+  - 一元取址 `&lvalue`（禁止对顶层函数使用，亦禁止绕过 `fixed` 对托管堆对象字段/元素取址）；
   - 裸指针解引用 `*p`、自动解引用 `p.field` / `p.Method()`、下标 `p[i]`、指针算术 `p + n` / `p - n` / `p1 - p2 -> ISize`（禁止用于 `*Unit` / `*CVoid`）；
-  - 调用 `.AsPtr()`（`^T` / `String` / `List[T]` 及位于托管堆上的 `Array[T, N]` 须同时位于 `pin` 内）。
+  - 调用 `.AsPtr()`（`^T` / `String` / `List[T]` 及位于托管堆上的 `Array[T, N]` 须同时位于 `fixed` 内）。
 
 ### 10.2 未定义行为（UB）清单
 
@@ -702,7 +704,7 @@ SelectArm  = "_" Block
 - 解引用空指针、悬垂指针、未对齐指针或越界裸指针；
 - 违反 `@Extern` 或 `unsafe fun` 的调用前置契约；
 - 释放非由对应分配器分配的指针，或重复释放；
-- 在未处于有效 `pin` 保活期时通过 `.AsPtr()` 获得的裸指针访问已被回收的托管对象；
+- 在未处于有效 `fixed` 保活期时通过 `.AsPtr()` 获得的裸指针访问已被回收的托管对象；
 - 将非合法 Unicode 标量传入 `Char.FromCodeUnchecked`；
 - 通过 `unsafe` 写入只读静态区（如 `String` / `b"..."` 字面量底层的 `.rodata`）；
 - 通过 `unsafe` 或裸指针构造非法 `Bool` / `enum` 判别值并交由安全代码匹配。
@@ -918,7 +920,7 @@ AttrArg       = [ ident ":" ] Expr .
 
 | 诊断码 | 含义 |
 |---|---|
-| `SEM010` | 通用类型不匹配、非法操作、整数字面量越界、缺少 `Eq`/`Hash`/`Ord`、`pin` 非托管目标 |
+| `SEM010` | 通用类型不匹配、非法操作、整数字面量越界、缺少 `Eq`/`Hash`/`Ord`、`fixed` 非托管目标 |
 | `SEM011` | 返回值类型不匹配（含 `panic` 实参非 `String`） |
 | `SEM012` | 条件表达式或 `match` 守卫非 `Bool` |
 | `SEM015` | 未定义的标识符、符号、函数或方法 |
@@ -927,7 +929,7 @@ AttrArg       = [ ident ":" ] Expr .
 | `SEM026` | 实参数量或泛型实参数量不匹配 |
 | `SEM031` | 可见性越权（私有或跨包 `internal`） |
 | `SEM032` | 选择性导入的符号在目标模块中不存在 |
-| `SEM040` | 缺少 `unsafe` 边界或 `pin` 作用域（含直接 `pin(slice)` 与对托管堆绕过 `pin` 取址） |
+| `SEM040` | 缺少 `unsafe` 边界或 `fixed` 作用域（含直接 `fixed(slice)` 与对托管堆绕过 `fixed` 取址） |
 | `SEM041` | 违反 `@NoGC` 约束 |
 | `SEM042` | 违反 `@ReprC` 约束 |
 | `SEM043` | `@Extern` / `@Export` / C 变参中出现非 FFI-safe 类型 |

@@ -13,7 +13,7 @@ This specification defines the lexical structure, grammar, and static and runtim
 
 Lin is a statically typed, declarative, locally decidable application-level programming language:
 
-- **Memory model**: Combines default value types (`struct`, `enum`, `Array[T, N]`) with tracing GC-managed references (`^T`). Non-memory resources are released explicitly with `defer`. Low-level code is isolated behind `unsafe`, unmanaged raw pointers (`*T`), `pin`, `@NoGC`, and `bare` runtime-free mode.
+- **Memory model**: Combines default value types (`struct`, `enum`, `Array[T, N]`) with tracing GC-managed references (`^T`). Non-memory resources are released explicitly with `defer`. Low-level code is isolated behind `unsafe`, unmanaged raw pointers (`*T`), `fixed`, `@NoGC`, and `bare` runtime-free mode.
 - **Generics and polymorphism**: Declarative, 100% invariant generics `[T]`, `trait` bounds, and `dyn Trait` dynamic dispatch. Generic bodies are type-checked once at their declaration site against declared constraints.
 - **Compile-time boundary**: Strongly typed attributes (`@Attr`), conditional compilation (`@When`), compile-time asset embedding (`@Embed`), and standalone-subprocess Source Generators.
 
@@ -80,14 +80,17 @@ Non-ASCII code points follow **Unicode UAX #31** (`XID_Start` and `XID_Continue`
 
 ### 2.4 Keywords
 
-**Reserved keywords (28)** — cannot be used as identifiers anywhere:
+**Reserved keywords (29)** — cannot be used as identifiers anywhere:
 
 ```text
 box       break     const     continue  def       defer     else
-enum      for       fun       if        import    in        let
-match     panic     pin       pub       recover   return    select
-self      spawn     struct    trait     try       unsafe    var
+enum      fixed     for       fun       if        import    in
+internal  let       match     panic     pub       recover   return
+select    self      spawn     struct    trait     try       unsafe
+var
 ```
+
+> Transition note: `pin` is temporarily retained in `0.15.0` as a bootstrap alias for `fixed` (still reserved as a keyword) and is scheduled for removal in `0.16.0` after upgrading `stage0`.
 
 **Boolean literal tokens (2)**: `true`, `false`.
 
@@ -95,7 +98,6 @@ self      spawn     struct    trait     try       unsafe    var
 
 | Token | Valid Positions |
 |---|---|
-| `internal` | Before top-level `const`/`struct`/`enum`/`trait`/`unsafe`/`fun`/`type`; before named/tuple `struct` fields; before `def` members (`fun`/`const`/`unsafe`). Not valid on `let`/`var` or in `trait`. |
 | `type` | Top-level transparent type alias when followed by `ident` |
 | `as` | `import` module/symbol alias; cast expression `expr as Type` |
 | `where` | Generic constraint clause on `trait`, `def`, `fun` (forbidden on `struct` / `enum`) |
@@ -433,7 +435,7 @@ Every valid `expr as T` is a pure value or bit-pattern conversion; it **never ac
 | Integer (`<Int>`) | `*T` / `CFunc[F]` | `a as *T` | Bit-pattern construction; deref/call requires `unsafe` |
 | `*T` / Integer | `^T` | **Forbidden** | Isolates managed and unmanaged heaps (`SEM050`) |
 | Lvalue (stack var/field/array element) | `*T` | `unsafe &x` | Zero-allocation address, valid for current stack frame only |
-| `^T` / `String` / `List[T]` | `*...` | `pin (x) { unsafe x.AsPtr() }` | Managed objects require both `pin` and `unsafe` |
+| `^T` / `String` / `List[T]` | `*...` | `fixed (x) { unsafe x.AsPtr() }` | Managed objects require both `fixed` and `unsafe` |
 | `Array[T, N]` | `Slice[T]` | `arr.AsSlice()` | Zero-copy view, `@NoGC`-safe |
 | `String` | `*U8` (NUL-terminated) | `unsafe ffi.ToCString(s)` | Heap-allocated copy with `\0`; requires `unsafe Free` |
 | `*U8` / `*CChar` | `String` | `unsafe ffi.StringFromC(p)` | Copies into GC-managed `String` |
@@ -518,7 +520,7 @@ Highest to lowest (numeric values match `BinaryPrec` in the reference compiler):
 | 110 | Right | Unary symbols & value prefixes: `-`, `!`, `~`, `&`, `*`, `<-` (channel receive), `try`, `box` |
 | 105 | Left | `as Type` |
 | 100 | Left | `*`, `/`, `%` |
-| 100 | Right | Scope prefixes: `unsafe`, `recover`, `spawn`, `pin(...)` |
+| 100 | Right | Scope prefixes: `unsafe`, `recover`, `spawn`, `fixed(...)` |
 | 90 | Left | `+`, `-` |
 | 80 | Left | `<<`, `>>` |
 | 70 | Left | `&` (bitwise AND) |
@@ -660,18 +662,18 @@ SelectArm  = "_" Block
   - `select` arms do **not** use `=>` and require a `{ ... }` block body. `_` is an optional default arm (at most one, no `if` guard). Empty `select` or multiple `_` arms report `SEM060`.
   - When multiple arms are ready, one is selected; otherwise `select` blocks unless `_` is present.
 
-### 9.3 GC Pinning (`pin`) and `Slice[T]` Escape Rules
+### 9.3 GC Pinning (`fixed`) and `Slice[T]` Escape Rules
 
 - **Non-moving tracing GC**: Managed objects do not relocate while alive (no concurrent compaction).
-- **Pinning scopes (`pin`)**: `pin (a, b, ...) { ... }` and `pin (a, b, ...) expr` form lexical GC keep-alive boundaries guaranteeing targets remain alive until the scope exits (including nested synchronous calls, excluding newly created inner closures or `spawn`). `pin` does not alter variable types, performs zero heap allocation, and is `@NoGC`-safe.
+- **Pinning scopes (`fixed`)**: `fixed (a, b, ...) { ... }` and `fixed (a, b, ...) expr` form lexical GC keep-alive boundaries guaranteeing targets remain alive until the scope exits (including nested synchronous calls, excluding newly created inner closures or `spawn`). `fixed` does not alter variable types, performs zero heap allocation, and is `@NoGC`-safe.
   - Targets must contain GC-managed storage (`^T`, `String`, `StringBuilder`, `List`, `Map`, `Set`, `Channel`/`Sender`/`Receiver`, `Task`, `Mutex`, function/closure, `dyn`, or composites containing them); otherwise `SEM010`.
-  - Direct `pin (slice)` is forbidden (`SEM040`); pin the owning container instead.
+  - Direct `fixed (slice)` is forbidden (`SEM040`); fix the owning container instead.
 - **`Slice[T]` escape rules (`SEM077`)**:
   - Slices originating from `Slice[T]` literals, non-`^T` stack `Array[T, N]` slicing/`.AsSlice()`, or propagated through composite literals/`?.`/`??`/`try`/branches/calls are tracked as **stack-origin slices**.
   - **Stack-origin slices** must not escape via return values, struct/enum/tuple literals, assignment to fields/indices/`*p`/globals, `box`, channels, heap containers, closures, or `spawn`.
   - **Non-`var` parameter slices** may be returned (the caller remains responsible for the backing storage lifetime), but must not escape into heap containers, field/index/`*p`/global assignments, `box`, channels, closures, or `spawn`.
 
-> **Implementation note (0.14.0-dev)**: `pin` is currently tracked as a single boolean flag `inPin` (not per variable) and is cleared inside lambdas and `spawn`.
+> **Implementation note (0.15.0-dev)**: `fixed` is currently tracked as a single boolean flag `inPin` (not per variable) and is cleared inside lambdas and `spawn`.
 
 ### 9.4 Atomics and Data Races
 
@@ -691,9 +693,9 @@ SelectArm  = "_" Block
 - The following require `unsafe` (`SEM040`):
   - Calling `unsafe fun`, `@Extern` functions, `CFunc[F]` values, or `asm` / `VolatileRead` / `VolatileWrite` / `Char.FromCodeUnchecked`;
   - Reading or writing module-level `unsafe var`;
-  - Unary address-of `&lvalue` (forbidden on top-level functions and on managed heap object fields/elements bypassing `pin`);
+  - Unary address-of `&lvalue` (forbidden on top-level functions and on managed heap object fields/elements bypassing `fixed`);
   - Raw pointer dereference `*p`, auto-deref `p.field` / `p.Method()`, indexing `p[i]`, pointer arithmetic `p + n` / `p - n` / `p1 - p2 -> ISize` (forbidden on `*Unit` / `*CVoid`);
-  - Calling `.AsPtr()` (`^T`, `String`, `List[T]`, and heap-resident `Array[T, N]` must also be inside `pin`).
+  - Calling `.AsPtr()` (`^T`, `String`, `List[T]`, and heap-resident `Array[T, N]` must also be inside `fixed`).
 
 ### 10.2 Undefined Behavior (UB)
 
@@ -702,7 +704,7 @@ The following trigger undefined behavior (only reachable when `unsafe` operation
 - Dereferencing a null, dangling, misaligned, or out-of-bounds raw pointer;
 - Violating preconditions of an `@Extern` or `unsafe fun`;
 - Freeing a pointer not allocated by the matching allocator, or double-freeing;
-- Accessing a collected managed object through a raw pointer obtained via `.AsPtr()` outside an active `pin` scope;
+- Accessing a collected managed object through a raw pointer obtained via `.AsPtr()` outside an active `fixed` scope;
 - Passing an invalid Unicode scalar to `Char.FromCodeUnchecked`;
 - Writing to read-only static memory (such as `String` or `b"..."` backing `.rodata`);
 - Constructing an invalid `Bool` or `enum` discriminant via `unsafe` and passing it to safe code.
@@ -918,7 +920,7 @@ AttrArg       = [ ident ":" ] Expr .
 
 | Code | Meaning |
 |---|---|
-| `SEM010` | General type mismatch, invalid operation, integer literal out of range, missing `Eq`/`Hash`/`Ord`, non-managed `pin` target |
+| `SEM010` | General type mismatch, invalid operation, integer literal out of range, missing `Eq`/`Hash`/`Ord`, non-managed `fixed` target |
 | `SEM011` | Return value type mismatch (including non-`String` `panic` argument) |
 | `SEM012` | Condition or `match` guard is not `Bool` |
 | `SEM015` | Undefined identifier, symbol, function, or method |
@@ -927,7 +929,7 @@ AttrArg       = [ ident ":" ] Expr .
 | `SEM026` | Wrong argument count or type-argument count |
 | `SEM031` | Visibility violation (private or cross-package `internal`) |
 | `SEM032` | Selective import symbol does not exist in target module |
-| `SEM040` | Missing `unsafe` boundary or `pin` scope (including direct `pin(slice)` and `&` bypassing `pin` on managed heap objects) |
+| `SEM040` | Missing `unsafe` boundary or `fixed` scope (including direct `fixed(slice)` and `&` bypassing `fixed` on managed heap objects) |
 | `SEM041` | `@NoGC` violation |
 | `SEM042` | `@ReprC` violation |
 | `SEM043` | Non-FFI-safe type in `@Extern`, `@Export`, or C varargs |
