@@ -779,13 +779,22 @@ AttrArg  = [ ident ":" ] Expr .
 
 `@When(cond)` 在语义分析前按原生编译期布尔表达式进行线性剪枝（先于 `SEM062` 唯一性校验）。引用被 `@When` 裁剪的模块或符号报 `SEM065`（附带所需条件）。
 
-`BuildTarget` 编译期常量：
+`BuildTarget` 编译期常量（用法示例：`@When(BuildTarget.OS == .Windows || BuildTarget.IS_UNIX)`、`@When(BuildTarget.MODE == .Test && BuildTarget.HAS_THREADS)`）：
 
-- `OS: TargetOS`：`Windows`、`Linux`、`MacOS`、`FreeBSD`、`Android`、`Ohos`、`Ios`、`IosSim`、`Wasi`、`Freestanding`。
-- `ARCH: TargetArch`：`X86_64`、`AArch64`、`Wasm32`、`RiscV32`、`RiscV64`、`LoongArch64`、`Thumbv7em`、`Js`。
-- `MODE: BuildMode`：`Normal`、`Test`、`Bench`。
-- `IS_UNIX: Bool`、`IS_TEST: Bool`、`POINTER_WIDTH: I64`（32 或 64）。
-- 五个正交能力位：`HAS_GC: Bool`、`HAS_FS: Bool`、`HAS_PROCESS: Bool`、`HAS_NET: Bool`、`HAS_THREADS: Bool`（保留 `HAS_OS_IO: Bool` 作为 `HAS_FS && HAS_PROCESS && HAS_NET` 的兼容聚合位）。
+| 常量 | 类型 | 可选值 / 说明 |
+|---|---|---|
+| `BuildTarget.OS` | `TargetOS` | `.Windows`、`.Linux`、`.MacOS`、`.FreeBSD`、`.Android`、`.Ohos`、`.Ios`、`.IosSim`、`.Wasi`、`.Freestanding` |
+| `BuildTarget.ARCH` | `TargetArch` | `.X86_64`、`.AArch64`、`.Wasm32`、`.RiscV32`、`.RiscV64`、`.LoongArch64`、`.Thumbv7em`、`.Js` |
+| `BuildTarget.MODE` | `BuildMode` | `.Normal`（普通构建）、`.Test`（测试）、`.Bench`（基准测试） |
+| `BuildTarget.IS_UNIX` | `Bool` | 是否为类 Unix 目标 |
+| `BuildTarget.IS_TEST` | `Bool` | 是否处于测试模式 |
+| `BuildTarget.POINTER_WIDTH` | `I64` | 目标指针位宽（`32` 或 `64`） |
+| `BuildTarget.HAS_GC` | `Bool` | 能力位：是否具备 GC 运行时 |
+| `BuildTarget.HAS_FS` | `Bool` | 能力位：是否具备文件系统 |
+| `BuildTarget.HAS_PROCESS` | `Bool` | 能力位：是否具备进程 / 环境变量 |
+| `BuildTarget.HAS_NET` | `Bool` | 能力位：是否具备网络套接字 |
+| `BuildTarget.HAS_THREADS` | `Bool` | 能力位：是否具备多线程 |
+| `BuildTarget.HAS_OS_IO` | `Bool` | 兼容聚合位，等价于 `HAS_FS && HAS_PROCESS && HAS_NET` |
 
 ### 11.4 编译期资源嵌入 `@Embed`
 

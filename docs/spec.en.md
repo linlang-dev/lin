@@ -779,13 +779,22 @@ AttrArg  = [ ident ":" ] Expr .
 
 `@When(cond)` prunes declarations linearly prior to semantic analysis (before `SEM062` uniqueness checks). Referencing a pruned module or symbol reports `SEM065` with the required condition.
 
-`BuildTarget` compile-time constants:
+`BuildTarget` compile-time constants (e.g., `@When(BuildTarget.OS == .Windows || BuildTarget.IS_UNIX)`, `@When(BuildTarget.MODE == .Test && BuildTarget.HAS_THREADS)`):
 
-- `OS: TargetOS`: `Windows`, `Linux`, `MacOS`, `FreeBSD`, `Android`, `Ohos`, `Ios`, `IosSim`, `Wasi`, `Freestanding`.
-- `ARCH: TargetArch`: `X86_64`, `AArch64`, `Wasm32`, `RiscV32`, `RiscV64`, `LoongArch64`, `Thumbv7em`, `Js`.
-- `MODE: BuildMode`: `Normal`, `Test`, `Bench`.
-- `IS_UNIX: Bool`, `IS_TEST: Bool`, `POINTER_WIDTH: I64` (32 or 64).
-- Five orthogonal capability bits: `HAS_GC: Bool`, `HAS_FS: Bool`, `HAS_PROCESS: Bool`, `HAS_NET: Bool`, `HAS_THREADS: Bool` (`HAS_OS_IO: Bool` is kept as a compatibility aggregate of `HAS_FS && HAS_PROCESS && HAS_NET`).
+| Constant | Type | Values / Description |
+|---|---|---|
+| `BuildTarget.OS` | `TargetOS` | `.Windows`, `.Linux`, `.MacOS`, `.FreeBSD`, `.Android`, `.Ohos`, `.Ios`, `.IosSim`, `.Wasi`, `.Freestanding` |
+| `BuildTarget.ARCH` | `TargetArch` | `.X86_64`, `.AArch64`, `.Wasm32`, `.RiscV32`, `.RiscV64`, `.LoongArch64`, `.Thumbv7em`, `.Js` |
+| `BuildTarget.MODE` | `BuildMode` | `.Normal` (regular build), `.Test` (test), `.Bench` (benchmark) |
+| `BuildTarget.IS_UNIX` | `Bool` | Whether the target is Unix-like |
+| `BuildTarget.IS_TEST` | `Bool` | Whether building in test mode |
+| `BuildTarget.POINTER_WIDTH` | `I64` | Target pointer width (`32` or `64`) |
+| `BuildTarget.HAS_GC` | `Bool` | Capability bit: GC runtime available |
+| `BuildTarget.HAS_FS` | `Bool` | Capability bit: filesystem available |
+| `BuildTarget.HAS_PROCESS` | `Bool` | Capability bit: process / environment available |
+| `BuildTarget.HAS_NET` | `Bool` | Capability bit: network sockets available |
+| `BuildTarget.HAS_THREADS` | `Bool` | Capability bit: multithreading available |
+| `BuildTarget.HAS_OS_IO` | `Bool` | Compatibility aggregate equivalent to `HAS_FS && HAS_PROCESS && HAS_NET` |
 
 ### 11.4 Compile-Time Asset Embedding (`@Embed`)
 
