@@ -1,8 +1,11 @@
-//! Filesystem helpers backed by Lin runtime primitives.
+//! Filesystem helpers and streaming OS file handles.
+//!
+//! Requires `BuildTarget.HAS_OS_IO`. `File` implements `std.io.Reader`,
+//! `std.io.Writer`, and `Close` (use with `defer` for deterministic cleanup).
 
-@file:When(BuildTarget.OS == .Windows || BuildTarget.IS_UNIX)
+@file:When(BuildTarget.HAS_OS_IO)
 
-import std.strings
+import std.io
 
 @Extern("lin_os_read_file")
 fun raw_read_file(path: String) -> String
@@ -26,16 +29,23 @@ fun raw_mkdir_all(dir: String) -> Bool
 fun raw_remove(path: String) -> Bool
 
 /// Reads the entire contents of the file at `path` into a UTF-8 string.
+///
+/// Returns `""` if the file cannot be opened or is empty.
+/// Note: legacy helper kept temporarily while existing callers migrate to `File` / `io.IoError`.
 pub fun ReadText(path: String) -> String {
 	unsafe { raw_read_file(path) }
 }
 
 /// Writes `content` to the file at `path`, creating or truncating it.
+///
+/// Returns `false` if the file cannot be opened or only partially written.
 pub fun WriteText(path: String, content: String) -> Bool {
 	unsafe { raw_write_file(path, content) }
 }
 
 /// Writes raw bytes from `data` to the file at `path`, creating or truncating it.
+///
+/// Returns `false` if the file cannot be opened or only partially written.
 pub fun WriteBytes(path: String, data: List[U8]) -> Bool {
 	if data.Len() == 0 {
 		return WriteText(path, "")
@@ -88,33 +98,105 @@ unsafe fun raw_fs_read_chunk(fp: *CVoid, cap: I64) -> String
 @Extern("lin_fs_close")
 unsafe fun raw_fs_close(fp: *CVoid)
 
-/// A buffered OS file handle implementing `Close` for deterministic cleanup.
+/// Options configuring how a `File` is opened via `File.OpenWith`.
+pub struct OpenOptions {
+	pub read: Bool = false
+	pub write: Bool = false
+	pub append: Bool = false
+	pub create: Bool = false
+	pub truncate: Bool = false
+}
+
+fun OptionsToMode(opts: OpenOptions) -> String ! io.IoError {
+	if !opts.read && !opts.write && !opts.append {
+		return .Err(io.IoError.New(.InvalidInput, "fs: open options must enable read, write, or append"))
+	}
+	if opts.append {
+		if !opts.create {
+			return .Err(io.IoError.New(.Unsupported, "fs: append without create is not supported"))
+		}
+		if opts.truncate {
+			return .Err(io.IoError.New(.InvalidInput, "fs: append cannot be combined with truncate"))
+		}
+		return if opts.read { .Ok("a+b") } else { .Ok("ab") }
+	}
+	if opts.read && !opts.write {
+		if opts.create || opts.truncate {
+			return .Err(io.IoError.New(.InvalidInput, "fs: read-only open cannot set create or truncate"))
+		}
+		return .Ok("rb")
+	}
+	if opts.write && !opts.read {
+		if opts.create && opts.truncate {
+			return .Ok("wb")
+		}
+		return .Err(io.IoError.New(.Unsupported, "fs: write-only open requires create and truncate"))
+	}
+	// read && write
+	if opts.create && opts.truncate {
+		return .Ok("w+b")
+	}
+	if !opts.create && !opts.truncate {
+		return .Ok("r+b")
+	}
+	.Err(io.IoError.New(.Unsupported, "fs: unsupported read/write open options combination"))
+}
+
+/// An OS file handle implementing `std.io.Reader`, `std.io.Writer`, and `Close`.
+///
+/// Requires `BuildTarget.HAS_OS_IO`. Always close via `defer f.Close()` (or an explicit call).
 pub struct File {
 	handle: ?*CVoid
 }
 
 def File {
-	/// Opens the file at `path` using a C-style mode string (e.g. `"rb"`, `"wb"`).
-	pub fun Open(path: String, mode: String) -> File ! String {
+	/// Opens an existing file at `path` for reading.
+	///
+	/// - Returns `IoErrorKind.NotFound` when the path does not exist, or `IsADirectory` for a directory.
+	pub fun Open(path: String) -> File ! io.IoError {
+		File.OpenWith(path, .{ read: true })
+	}
+
+	/// Creates a new file at `path` for writing, truncating it if it already exists.
+	pub fun Create(path: String) -> File ! io.IoError {
+		File.OpenWith(path, .{ write: true; create: true; truncate: true })
+	}
+
+	/// Opens a file at `path` using the given `OpenOptions`.
+	///
+	/// - Returns `IoErrorKind.InvalidInput` for contradictory flags and `Unsupported` for
+	///   combinations not backed by the current runtime `fopen` layer.
+	pub fun OpenWith(path: String, opts: OpenOptions) -> File ! io.IoError {
+		let mode = try OptionsToMode(opts)
+		if IsDirectory(path) {
+			return .Err(io.IoError.New(.IsADirectory, "fs: path is a directory: " + path))
+		}
 		let fp = unsafe raw_fs_open(path, mode)
 		if fp == .None {
-			return .Err("failed to open file: " + path)
+			let kind: io.IoErrorKind = if opts.read && !opts.create { .NotFound } else { .Other }
+			return .Err(io.IoError.New(kind, "fs: failed to open file: " + path))
 		}
 		.Ok(File{ handle: fp })
 	}
 
-	/// Writes the entire `content` string to the open file.
-	pub fun WriteString(var self, content: String) -> I64 ! String {
+	/// Writes the entire `content` string to the open file, returning the byte count written.
+	///
+	/// - Returns `IoErrorKind.WriteZero` on a short write or `Other` if the file is closed.
+	pub fun WriteString(var self, content: String) -> I64 ! io.IoError {
 		if let .Some(h) = self.handle {
 			let wrote = unsafe raw_fs_write(h, content)
-			if wrote != content.Len() { return .Err("short write") }
+			if wrote != content.Len() {
+				return .Err(io.IoError.New(.WriteZero, "fs: short write"))
+			}
 			return .Ok(wrote)
 		}
-		.Err("file already closed")
+		.Err(io.IoError.New(.Other, "fs: file already closed"))
 	}
 
-	/// Reads all remaining bytes from the file into a string.
-	pub fun ReadAll(var self) -> String ! String {
+	/// Reads all remaining bytes from the open file into a `String`.
+	///
+	/// - Returns `IoErrorKind.Other` if the file is closed.
+	pub fun ReadAll(var self) -> String ! io.IoError {
 		if let .Some(h) = self.handle {
 			let sb = StringBuilder.New()
 			for true {
@@ -124,7 +206,7 @@ def File {
 			}
 			return .Ok(sb.Build())
 		}
-		.Err("file already closed")
+		.Err(io.IoError.New(.Other, "fs: file already closed"))
 	}
 
 	/// Returns `true` if the file handle is currently open.
@@ -133,8 +215,52 @@ def File {
 	}
 }
 
-def File: Close {
-	/// Closes the underlying OS file handle if open.
+def File: io.Reader, io.Writer, Close {
+	/// Reads up to `max` bytes from the file and appends them to `buf`.
+	///
+	/// Returns `.Ok(0)` at EOF or when `max == 0`. Returns `InvalidInput` if `max < 0`,
+	/// or `Other` if the file is already closed.
+	pub fun Read(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		if max < 0 {
+			return .Err(io.IoError.New(.InvalidInput, "fs: negative read limit"))
+		}
+		if max == 0 { return .Ok(0) }
+		if let .Some(h) = self.handle {
+			let chunk = unsafe raw_fs_read_chunk(h, max)
+			let n = chunk.Len()
+			var i: I64 = 0
+			for i < n {
+				buf.Push(chunk.ByteAt(i))
+				i += 1
+			}
+			return .Ok(n)
+		}
+		.Err(io.IoError.New(.Other, "fs: file already closed"))
+	}
+
+	/// Writes bytes from `data` to the file and returns the number of bytes written.
+	///
+	/// Returns `Other` if the file is already closed or the write fails.
+	pub fun Write(var self, data: Slice[U8]) -> I64 ! io.IoError {
+		let n = data.Len()
+		if let .Some(h) = self.handle {
+			if n == 0 { return .Ok(0) }
+			let sb = StringBuilder.New()
+			var i: I64 = 0
+			for i < n {
+				sb.AppendByte(data[i])
+				i += 1
+			}
+			let wrote = unsafe raw_fs_write(h, sb.Build())
+			if wrote < 0 {
+				return .Err(io.IoError.New(.Other, "fs: write failed"))
+			}
+			return .Ok(wrote)
+		}
+		.Err(io.IoError.New(.Other, "fs: file already closed"))
+	}
+
+	/// Closes the underlying OS file handle if open (idempotent).
 	pub fun Close(var self) {
 		if let .Some(h) = self.handle {
 			unsafe raw_fs_close(h)
@@ -146,7 +272,7 @@ def File: Close {
 /// Returns `true` if a file or directory exists at `path`.
 pub fun Exists(path: String) -> Bool {
 	if IsDirectory(path) { return true }
-	match File.Open(path, "rb") {
+	match File.Open(path) {
 		.Ok(f) => {
 			var fh = f
 			fh.Close()
