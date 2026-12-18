@@ -113,7 +113,7 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 
 | 能力 / 模块 | 对应 `BuildTarget` | 完整 OS（Win/Linux/macOS/BSD/Android/OHOS/iOS） | `wasm32-wasi`（WASI p1） | `js-none` / `wasm32-none` | 裸机（RV32/RV64-none/Cortex-M） |
 | --- | --- | :---: | :---: | :---: | :---: |
-| **零依赖核心库**（`core.*`：arch/bits/buf/embed/fmt/math/mem/mmio/sync） | 无需门禁 | ✅ | ✅ | ✅ | ✅ |
+| **零依赖核心库**（`core.*`：arch/atomic/bits/buf/embed/fmt/math/mem/mmio/prelude/sync） | 无需门禁 | ✅ | ✅ | ✅ | ✅ |
 | **最小宿主约定**（`Println` / `std.time` / 非加密 `std.rand`） | 无需门禁 | ✅ | ✅ | ✅（`std.time` 宿主时钟） | —（禁用） |
 | **托管堆与 GC**（`^T` / `String` / 容器 / `box` / `fixed`） | `HAS_GC` | ✅ | ✅ | ✅ | — |
 | **纯 GC 通用库**（`alloc`/`bytes`/`cli`/`encoding`/`ffi`/`hash`/`io`/`json`/`log`/`path`/`sort`/`strings`/`testing`/`prelude`） | `HAS_GC` | ✅ | ✅ | ✅ | — |
