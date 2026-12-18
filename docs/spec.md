@@ -556,7 +556,7 @@ TraitList = TraitRef { "," TraitRef } .
 ### 7.4 Lambda 与 Trailing Lambda
 
 - **箭头 Lambda**：`=> expr`、`x => expr`、`var x => expr`、`(x: I64, y: I64) => expr`、`(x) => { ... }`。
-- **Trailing Lambda**：紧跟在调用后的 `{ ... }`，仅支持 0 参 `{ => ... }` 或 1 参 `{ x => ... }` / `{ var x => ... }`（不支持无箭头裸 `{ body }` 或多参 `{ x, y => ... }`）。
+- **Trailing Lambda**：紧跟在调用后的 `{ ... }`（当它是唯一实参时可省略空 `()`，如 `Run { => ... }`、`Fold(0) { acc, x => ... }`）；必须包含 `=>`，支持 0 参 `{ => ... }` 与任意多参 `{ [var] x, [var] y => ... }`（不支持无箭头裸 `{ body }`）。
 - 闭包自动按词法作用域捕获外层变量并由 GC 托管；禁止捕获外层 `var` 形参（`SEM074`）或栈源/形参 `Slice[T]`（`SEM077`）。
 
 ### 7.5 求值顺序

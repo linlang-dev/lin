@@ -556,7 +556,7 @@ Assignment (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`) i
 ### 7.4 Lambdas and Trailing Lambdas
 
 - **Arrow lambdas**: `=> expr`, `x => expr`, `var x => expr`, `(x: I64, y: I64) => expr`, `(x) => { ... }`.
-- **Trailing lambdas**: `{ ... }` immediately after a call; supports only 0-parameter `{ => ... }` or 1-parameter `{ x => ... }` / `{ var x => ... }` (no bare `{ body }` or multi-parameter `{ x, y => ... }`).
+- **Trailing lambdas**: `{ ... }` immediately after a call (empty `()` may be omitted when it is the sole argument, e.g., `Run { => ... }`, `Fold(0) { acc, x => ... }`); `=>` is required, supporting 0 parameters `{ => ... }` and any number of parameters `{ [var] x, [var] y => ... }` (no bare `{ body }` without `=>`).
 - Closures capture outer variables lexically in a GC-managed environment; capturing `var` parameters (`SEM074`) or stack/parameter `Slice[T]` (`SEM077`) is forbidden.
 
 ### 7.5 Evaluation Order
