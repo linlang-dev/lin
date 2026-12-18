@@ -123,7 +123,8 @@ just check        # 提交前终检与 CI 门禁：stage1 == stage2 自举不动
 
 ## 文档
 
-- 语言核心规范与边界：[docs/spec.md](docs/spec.md)
+- 语言规范：[docs/spec.md](docs/spec.md)（[English](docs/spec.en.md)）
+- 设计决策与否决记录：[docs/decisions.md](docs/decisions.md)
 - 迭代路线图：[docs/roadmap.md](docs/roadmap.md)
 - 编译器架构：[docs/architecture.md](docs/architecture.md)
 - 工程协作与提交约定：[AGENTS.md](AGENTS.md)

@@ -30,6 +30,7 @@ export const t = (zh, en) => language === "zh" ? zh : en;
 
 const links = [
   ["guide", "guide/index.html", "使用手册", "Guide"],
+  ["spec", "spec/index.html", "语言规范", "Spec"],
   ["docs", "docs/index.html", "API 文档", "API Docs"],
   ["playground", "index.html#playground", "在线运行", "Playground"],
   ["showcase", "showcase/index.html", "案例展示", "Showcase"],
@@ -70,7 +71,7 @@ function footer() {
     </a>
     <div class="footer-links">
       <a href="${repo}">GitHub</a>
-      <a href="${repo}/blob/main/docs/spec.md" data-en="Language spec">语言规范</a>
+      <a href="${siteUrl("spec/index.html")}" data-en="Language spec">语言规范</a>
       <a href="${repo}/blob/main/docs/roadmap.md" data-en="Roadmap">路线图</a>
       <a href="${repo}/releases" data-en="Releases">版本发布</a>
       <button type="button" data-copy="344360090"><span data-en="QQ group 344360090">QQ 群 344360090</span>${icon("copy")}</button>

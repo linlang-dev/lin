@@ -123,7 +123,8 @@ just check        # Full CI gate: stage1 == stage2 bootstrap fixed-point + all s
 
 ## Documentation
 
-- Language Specification & Boundaries: [docs/spec.md](docs/spec.md)
+- Language Specification: [docs/spec.en.md](docs/spec.en.md) ([中文](docs/spec.md))
+- Design Decisions & Rationale: [docs/decisions.md](docs/decisions.md)
 - Roadmap & Milestones: [docs/roadmap.md](docs/roadmap.md)
 - Compiler Architecture: [docs/architecture.md](docs/architecture.md)
 - Contributor Guidelines: [AGENTS.md](AGENTS.md)

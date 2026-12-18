@@ -1,0 +1,500 @@
+import { mountSite, repo, icon, t, escapeHtml, highlightLin } from "../site.js";
+
+const content = document.getElementById("specContent");
+const chaptersList = document.getElementById("chapters");
+const chapterNav = document.getElementById("chapterNav");
+const chapterDrawer = document.getElementById("chapterDrawer");
+const toc = document.getElementById("toc");
+const search = document.getElementById("searchDialog");
+const input = document.getElementById("searchInput");
+const results = document.getElementById("searchResults");
+
+const cache = new Map();
+let lang = "zh";
+let headings = [];
+let sections = [];
+let activeChapterId = null;
+let searchIndex = null;
+let selection = 0;
+
+function highlightEbnf(source) {
+  const escaped = escapeHtml(source);
+  return escaped.split("\n").map(line => {
+    const tokens = /(\(\*.*?\*\)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|::=|->|[=|\[\]{}(),;.*+?])/g;
+    const eqIdx = line.indexOf("=");
+    const isRule = eqIdx > 0 && /^[A-Za-z_][\w-]*\s*$/.test(line.slice(0, eqIdx));
+    let out = line;
+    if (isRule) {
+      const lhs = line.slice(0, eqIdx);
+      const rest = line.slice(eqIdx).replace(tokens, m => {
+        if (m.startsWith("(*")) return `<span class="tok-ebnf-comment">${m}</span>`;
+        if (m.startsWith('"') || m.startsWith("'")) return `<span class="tok-ebnf-term">${m}</span>`;
+        return `<span class="tok-ebnf-op">${m}</span>`;
+      });
+      out = `<span class="tok-ebnf-lhs">${lhs}</span>${rest}`;
+    } else {
+      out = line.replace(tokens, m => {
+        if (m.startsWith("(*")) return `<span class="tok-ebnf-comment">${m}</span>`;
+        if (m.startsWith('"') || m.startsWith("'")) return `<span class="tok-ebnf-term">${m}</span>`;
+        return `<span class="tok-ebnf-op">${m}</span>`;
+      });
+    }
+    return out;
+  }).join("\n");
+}
+
+function headingId(rawText, used) {
+  const plain = rawText.replace(/`([^`]+)`/g, "$1").trim();
+  let base;
+  const numMatch = plain.match(/^(\d+(?:\.\d+)*)\b/);
+  const appMatch = plain.match(/^(?:附录|Appendix)\s+([A-Z])(?:\.(\d+))?\b/i);
+  if (appMatch) {
+    base = `sec-appendix-${appMatch[1].toLowerCase()}${appMatch[2] ? "-" + appMatch[2] : ""}`;
+  } else if (numMatch) {
+    base = `sec-${numMatch[1].replaceAll(".", "-")}`;
+  } else {
+    base = "sec-" + plain.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, "-").replace(/^-|-$/g, "");
+  }
+  if (!used.has(base)) {
+    used.add(base);
+    return base;
+  }
+  let n = 2;
+  while (used.has(`${base}-${n}`)) n++;
+  const unique = `${base}-${n}`;
+  used.add(unique);
+  return unique;
+}
+
+function resolveHref(raw) {
+  if (/^(https?:|mailto:|#)/i.test(raw)) return raw;
+  if (/^[a-z0-9_.-]+\.md(?:#.*)?$/i.test(raw)) {
+    if (raw === "spec.en.md") return "?lang=en";
+    if (raw === "spec.md") return "?lang=zh";
+    return `${repo}/blob/main/docs/${raw}`;
+  }
+  return "#";
+}
+
+function renderInline(text) {
+  const codeSpans = [];
+  let s = text.replace(/`([^`]+)`/g, (_, code) => {
+    const idx = codeSpans.length;
+    codeSpans.push(`<code>${escapeHtml(code)}</code>`);
+    return `\u0000CODE${idx}\u0000`;
+  });
+  s = escapeHtml(s);
+  s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label, href) => {
+    const target = resolveHref(href.trim());
+    const ext = /^https?:/i.test(target) ? ' target="_blank" rel="noopener"' : "";
+    return `<a href="${escapeHtml(target)}"${ext}>${label}</a>`;
+  });
+  s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/(?<!\*)\*([^*]+)\*(?!\*)/g, "<em>$1</em>");
+  s = s.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeSpans[Number(idx)]);
+  return s;
+}
+
+function splitTableRow(line) {
+  let trimmed = line.trim();
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
+  const cells = [];
+  let cur = "";
+  let inCode = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === "\\" && i + 1 < trimmed.length && trimmed[i + 1] === "|") {
+      cur += "|";
+      i++;
+    } else if (ch === "`") {
+      inCode = !inCode;
+      cur += ch;
+    } else if (ch === "|" && !inCode) {
+      cells.push(cur.trim());
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function isTableSep(line) {
+  return /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(line);
+}
+
+function parseAlignments(line) {
+  return splitTableRow(line).map(cell => {
+    if (cell.startsWith(":") && cell.endsWith(":")) return "center";
+    if (cell.endsWith(":")) return "right";
+    return "left";
+  });
+}
+
+function parseMarkdown(md) {
+  const lines = md.replace(/\r\n?/g, "\n").split("\n");
+  const out = [];
+  const usedIds = new Set();
+  const parsedHeadings = [];
+  let codeCounter = 0;
+  let i = 0;
+  let docTitle = "";
+
+  const isBlockStart = idx => {
+    if (idx >= lines.length) return true;
+    const l = lines[idx];
+    return /^\s*$/.test(l)
+      || /^#{1,4}\s+/.test(l)
+      || /^```/.test(l)
+      || /^>\s?/.test(l)
+      || /^(?:---|\*\*\*|___)\s*$/.test(l)
+      || /^\s*[-*]\s+/.test(l)
+      || /^\s*\d+\.\s+/.test(l)
+      || (l.includes("|") && idx + 1 < lines.length && isTableSep(lines[idx + 1]));
+  };
+
+  while (i < lines.length) {
+    const line = lines[i];
+    if (/^\s*$/.test(line)) { i++; continue; }
+
+    // Fenced code block
+    const fence = line.match(/^```([\w-]*)\s*$/);
+    if (fence) {
+      const codeLang = fence[1].toLowerCase();
+      const buf = [];
+      i++;
+      while (i < lines.length && !/^```\s*$/.test(lines[i])) {
+        buf.push(lines[i++]);
+      }
+      if (i < lines.length) i++;
+      const src = buf.join("\n");
+      const id = `spec-code-${codeCounter++}`;
+      let body;
+      if (codeLang === "lin") body = highlightLin(src);
+      else if (codeLang === "ebnf") body = highlightEbnf(src);
+      else body = escapeHtml(src);
+      const label = codeLang || "text";
+      out.push(`<div class="code-card">
+        <div class="code-header">
+          <span>${escapeHtml(label)}</span>
+          <button type="button" data-copy-target="${id}">${icon("copy")}${t("复制", "Copy")}</button>
+        </div>
+        <pre tabindex="0"><code id="${id}">${body}</code></pre>
+      </div>`);
+      continue;
+    }
+
+    // Horizontal rule
+    if (/^(?:---|\*\*\*|___)\s*$/.test(line)) {
+      out.push("<hr>");
+      i++;
+      continue;
+    }
+
+    // Heading
+    const hm = line.match(/^(#{1,4})\s+(.+?)\s*#*\s*$/);
+    if (hm) {
+      const level = hm[1].length;
+      const raw = hm[2];
+      const plain = raw.replace(/`([^`]+)`/g, "$1").trim();
+      if (level === 1) {
+        docTitle = plain;
+        const srcFile = lang === "zh" ? "docs/spec.md" : "docs/spec.en.md";
+        out.push(`<p class="eyebrow">${t("语言参考规范", "Language Reference")}</p>`);
+        out.push(`<h1 id="top-title">${renderInline(raw)}</h1>`);
+        out.push(`<div class="spec-meta">
+          <a href="${repo}/blob/main/${srcFile}" target="_blank" rel="noopener">${t("查看源文件", "View source")} (${srcFile})</a>
+          <a href="${repo}/blob/main/docs/decisions.md" target="_blank" rel="noopener">${t("设计决策与否决记录", "Design decisions")}</a>
+        </div>`);
+      } else {
+        const id = headingId(raw, usedIds);
+        parsedHeadings.push({ level, id, text: plain, html: renderInline(raw) });
+        out.push(`<h${level} id="${id}">${renderInline(raw)}<a class="heading-anchor" href="#${id}" aria-label="${escapeHtml(plain)}">#</a></h${level}>`);
+      }
+      i++;
+      continue;
+    }
+
+    // Blockquote
+    if (/^>\s?/.test(line)) {
+      const qLines = [];
+      while (i < lines.length && /^>\s?/.test(lines[i])) {
+        qLines.push(lines[i].replace(/^>\s?/, ""));
+        i++;
+      }
+      const paras = qLines.join("\n").split(/\n\s*\n/).map(p => `<p>${renderInline(p.replace(/\n/g, " "))}</p>`).join("");
+      out.push(`<div class="callout">${paras}</div>`);
+      continue;
+    }
+
+    // Table
+    if (line.includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+      const headers = splitTableRow(line);
+      const aligns = parseAlignments(lines[i + 1]);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].includes("|") && !/^\s*$/.test(lines[i])) {
+        rows.push(splitTableRow(lines[i]));
+        i++;
+      }
+      const styleFor = idx => aligns[idx] && aligns[idx] !== "left" ? ` style="text-align:${aligns[idx]}"` : "";
+      out.push(`<div class="table-scroll" tabindex="0"><table>
+        <thead><tr>${headers.map((c, idx) => `<th scope="col"${styleFor(idx)}>${renderInline(c)}</th>`).join("")}</tr></thead>
+        <tbody>${rows.map(r => `<tr>${headers.map((_, idx) => `<td${styleFor(idx)}>${renderInline(r[idx] ?? "")}</td>`).join("")}</tr>`).join("")}</tbody>
+      </table></div>`);
+      continue;
+    }
+
+    // List (supports nested indentation)
+    const listMatch = line.match(/^(\s*)([-*]|\d+\.)\s+(.*)$/);
+    if (listMatch) {
+      const stack = [];
+      const openList = (indent, ordered) => {
+        const tag = ordered ? "ol" : "ul";
+        out.push(`<${tag}>`);
+        stack.push({ indent, tag, hasOpenLi: false });
+      };
+      const closeTop = () => {
+        const top = stack.pop();
+        if (top.hasOpenLi) out.push("</li>");
+        out.push(`</${top.tag}>`);
+      };
+      while (i < lines.length) {
+        const lm = lines[i].match(/^(\s*)([-*]|\d+\.)\s+(.*)$/);
+        if (lm) {
+          const indent = lm[1].length;
+          const ordered = /\d+\./.test(lm[2]);
+          const itemText = lm[3];
+          while (stack.length && indent < stack[stack.length - 1].indent) closeTop();
+          if (!stack.length || indent > stack[stack.length - 1].indent) {
+            openList(indent, ordered);
+          } else {
+            const top = stack[stack.length - 1];
+            if (top.tag !== (ordered ? "ol" : "ul")) {
+              closeTop();
+              openList(indent, ordered);
+            } else if (top.hasOpenLi) {
+              out.push("</li>");
+            }
+          }
+          out.push(`<li>${renderInline(itemText)}`);
+          stack[stack.length - 1].hasOpenLi = true;
+          i++;
+        } else if (/^\s+\S/.test(lines[i]) && stack.length) {
+          out.push(" " + renderInline(lines[i].trim()));
+          i++;
+        } else {
+          break;
+        }
+      }
+      while (stack.length) closeTop();
+      continue;
+    }
+
+    // Paragraph
+    const pLines = [];
+    while (!isBlockStart(i)) {
+      pLines.push(lines[i].trim());
+      i++;
+    }
+    out.push(`<p>${renderInline(pLines.join(" "))}</p>`);
+  }
+
+  return { html: out.join("\n"), headings: parsedHeadings, title: docTitle };
+}
+
+async function loadSpec(language) {
+  if (cache.has(language)) return cache.get(language);
+  const candidates = language === "zh"
+    ? ["./spec.zh-CN.md", "../../docs/spec.md"]
+    : ["./spec.en.md", "../../docs/spec.en.md"];
+  for (const rel of candidates) {
+    try {
+      const res = await fetch(new URL(rel, import.meta.url));
+      if (res.ok) {
+        const text = await res.text();
+        cache.set(language, text);
+        return text;
+      }
+    } catch { /* try next */ }
+  }
+  throw new Error("Spec markdown not found");
+}
+
+function buildNav() {
+  const chapters = headings.filter(h => h.level === 2);
+  chaptersList.innerHTML = chapters.map(h => {
+    const m = h.text.match(/^(\d+|(?:附录|Appendix)\s+[A-Z])[\s.．:：]*(.*)$/i);
+    const num = m ? m[1].replace(/^(?:附录|Appendix)\s+/i, "") : "";
+    const label = m && m[2] ? m[2] : h.text;
+    return `<li><a href="#${h.id}"><span>${escapeHtml(num)}</span>${escapeHtml(label)}</a></li>`;
+  }).join("");
+}
+
+function renderSubToc(chapterId) {
+  if (activeChapterId === chapterId) return;
+  activeChapterId = chapterId;
+  chaptersList.querySelector("[aria-current]")?.removeAttribute("aria-current");
+  chaptersList.querySelector(`a[href="#${CSS.escape(chapterId)}"]`)?.setAttribute("aria-current", "true");
+  const idx = headings.findIndex(h => h.id === chapterId);
+  if (idx === -1) { toc.innerHTML = ""; return; }
+  const subs = [];
+  for (let i = idx + 1; i < headings.length && headings[i].level > 2; i++) {
+    if (headings[i].level === 3) subs.push(headings[i]);
+  }
+  toc.innerHTML = subs.map(h => `<a href="#${h.id}">${h.html}</a>`).join("");
+}
+
+function onScroll() {
+  if (!sections.length) return;
+  const top = parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop) || 72;
+  let currentChapter = null;
+  let currentSub = null;
+  for (const el of sections) {
+    if (el.getBoundingClientRect().top <= top + 36) {
+      if (el.tagName === "H2") { currentChapter = el.id; currentSub = null; }
+      else if (el.tagName === "H3") { currentSub = el.id; }
+    } else break;
+  }
+  const firstChapter = headings.find(h => h.level === 2)?.id;
+  if (currentChapter || firstChapter) renderSubToc(currentChapter || firstChapter);
+  toc.querySelector("[aria-current]")?.removeAttribute("aria-current");
+  if (currentSub) {
+    toc.querySelector(`a[href="#${CSS.escape(currentSub)}"]`)?.setAttribute("aria-current", "location");
+  }
+}
+
+function buildSearchIndex() {
+  const entries = [];
+  const children = Array.from(content.children);
+  let cur = null;
+  for (const el of children) {
+    if (/^H[234]$/.test(el.tagName)) {
+      cur = {
+        href: `#${el.id}`,
+        title: el.textContent.replace(/#$/, "").trim(),
+        level: Number(el.tagName[1]),
+        body: ""
+      };
+      entries.push(cur);
+    } else if (cur && el.tagName !== "DIV") {
+      cur.body += " " + el.textContent;
+    } else if (cur && el.classList.contains("table-scroll")) {
+      cur.body += " " + el.textContent;
+    }
+  }
+  let chapterTitle = "";
+  return entries.map(e => {
+    if (e.level === 2) chapterTitle = e.title;
+    return {
+      href: e.href,
+      title: e.title,
+      sub: e.level === 2 ? t("章节", "Chapter") : chapterTitle,
+      chapter: e.level === 2,
+      text: `${e.title} ${e.body}`.toLowerCase()
+    };
+  });
+}
+
+function selectResult(i) {
+  const items = results.children;
+  if (!items.length) return;
+  items[selection]?.removeAttribute("aria-current");
+  selection = (i + items.length) % items.length;
+  const item = items[selection];
+  item.setAttribute("aria-current", "true");
+  item.scrollIntoView({ block: "nearest", behavior: "instant" });
+}
+
+function findResults() {
+  searchIndex ??= buildSearchIndex();
+  const term = input.value.trim().toLowerCase();
+  const matches = searchIndex.filter(e => term ? e.text.includes(term) : e.chapter).slice(0, 40);
+  results.innerHTML = matches.map(({ href, title, sub }) =>
+    `<a href="${href}"><strong>${escapeHtml(title)}</strong><span>${escapeHtml(sub)}</span></a>`
+  ).join("");
+  if (matches.length) selectResult(0);
+  else results.textContent = t("没有匹配的条目", "No matching sections");
+}
+
+function openSearch() {
+  search.showModal();
+  input.select();
+  findResults();
+}
+
+document.getElementById("chapterToggle").addEventListener("click", () => {
+  chapterDrawer.append(chapterNav);
+  chapterDrawer.showModal();
+  chapterNav.querySelector("[aria-current]")?.scrollIntoView({ block: "nearest" });
+});
+chapterDrawer.addEventListener("close", () => document.querySelector(".guide-sidebar").append(chapterNav));
+matchMedia("(max-width: 900px)").addEventListener("change", () => chapterDrawer.close());
+
+for (const dialog of [chapterDrawer, search]) {
+  dialog.querySelector("button").addEventListener("click", () => dialog.close());
+  dialog.addEventListener("click", event => {
+    if (event.target.closest("a")) {
+      dialog.close();
+    } else if (event.target === dialog) {
+      const rect = dialog.getBoundingClientRect();
+      if (event.clientX < rect.left || event.clientX > rect.right ||
+          event.clientY < rect.top || event.clientY > rect.bottom) dialog.close();
+    }
+  });
+}
+
+document.getElementById("searchToggle").addEventListener("click", openSearch);
+input.addEventListener("input", findResults);
+input.addEventListener("keydown", event => {
+  if (event.isComposing || !results.children.length) return;
+  if (event.key === "Enter") {
+    event.preventDefault();
+    results.children[selection]?.click();
+  } else if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+    event.preventDefault();
+    selectResult(selection + (event.key === "ArrowUp" ? -1 : 1));
+  }
+});
+document.addEventListener("keydown", event => {
+  if (chapterDrawer.open || search.open || event.isComposing || event.altKey) return;
+  const key = event.key.toLowerCase();
+  if ((event.metaKey || event.ctrlKey) ? key === "k" : key === "/" || key === "s") {
+    event.preventDefault();
+    openSearch();
+  }
+});
+
+window.addEventListener("scroll", onScroll, { passive: true });
+window.addEventListener("resize", onScroll);
+
+async function render(language) {
+  lang = language;
+  const savedHash = location.hash;
+  input.placeholder = t("搜索章节、文法、关键词或诊断码", "Search sections, grammar, keywords or codes");
+  content.innerHTML = `<p class="spec-loading">${t("正在加载语言规范…", "Loading specification…")}</p>`;
+  try {
+    const md = await loadSpec(language);
+    if (lang !== language) return;
+    const parsed = parseMarkdown(md);
+    headings = parsed.headings;
+    content.innerHTML = parsed.html;
+    if (parsed.title) document.title = parsed.title;
+    sections = Array.from(content.querySelectorAll("h2, h3"));
+    activeChapterId = null;
+    searchIndex = null;
+    buildNav();
+    const target = savedHash && document.getElementById(savedHash.slice(1));
+    if (target) target.scrollIntoView({ behavior: "instant" });
+    onScroll();
+  } catch {
+    content.innerHTML = `<p class="spec-error">${t(
+      "无法加载规范文件。本地预览请在仓库根目录启动静态服务器，或直接查看 ",
+      "Unable to load specification markdown. Serve the repository root locally, or read "
+    )}<a href="${repo}/blob/main/docs/${language === "zh" ? "spec.md" : "spec.en.md"}">GitHub</a>.</p>`;
+  }
+}
+
+mountSite("spec", render);

@@ -26,7 +26,7 @@ just bootstrap    # 校验 lin-native-stage1 == lin-native-stage2 二进制不�
 
 ## 文档纪律
 
-- 仓库只维护 3 份精简活文档：`docs/spec.md`、`docs/roadmap.md`、`docs/architecture.md`。
+- 仓库只维护 4 份精简活文档：`docs/spec.md`（中文权威语言规范，镜像 `docs/spec.en.md`）、`docs/decisions.md`（一句话设计决策与否决记录）、`docs/roadmap.md`、`docs/architecture.md`。
 - `docs/roadmap.md` 只勾选 `[x]` / `[ ]` 与更新极简断点，**严禁按提交追加流水账、过程日记、命令输出或测试耗时**；过程细节由 Git 提交历史承担。
 - 优先编写端到端 `.lin` 编译运行测试与精准诊断测试，避免脆弱的内部 IR 快照膨胀。
 
