@@ -387,10 +387,8 @@ TypeAliasDecl = [ Vis ] "type" ident [ TypeParams ] "=" Type .
 
 - `struct`, `enum`, `trait`, `def`, and `fun` accept `[T, U]` generic parameters.
 - All generic parameters are **100% invariant**.
-- `where` clauses are allowed only on `trait`, `def`, and `fun` (forbidden on `struct` / `enum`).
+- `where` clauses are allowed only on `trait`, `def`, and `fun` (forbidden on `struct` / `enum` / `type`); inline bounds such as `[T: A]` are not supported, and multiple bounds are joined only with `&` (e.g., `where T: A & B`).
 - Generic bodies are type-checked once at declaration; call sites instantiate signatures and verify bounds (`SEM061`).
-
-> **Implementation note (0.14.0-dev)**: Inline bounds (e.g., `fun F[T: A & B]`) and `where` clauses (`where T: A & B`) both accept only `&`. Inline bounds on `struct` / `enum` are currently silently discarded by the parser.
 
 ---
 
@@ -848,8 +846,7 @@ ImportItem    = ident [ "as" ident ] .
 TopDecl       = StructDecl | EnumDecl | TraitDecl | DefDecl | FuncDecl
               | TypeAliasDecl | ConstDecl | GlobalLetDecl | GlobalVarDecl .
 Vis           = "pub" | "internal" .
-TypeParams    = "[" TypeParam { "," TypeParam } [ "," ] "]" .
-TypeParam     = ident [ ":" BoundList ] .
+TypeParams    = "[" ident { "," ident } [ "," ] "]" .
 BoundList     = TraitRef { "&" TraitRef } .
 WhereClause   = "where" WherePred { "," WherePred } [ "," ] .
 WherePred     = ident ":" BoundList .

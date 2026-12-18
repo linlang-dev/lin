@@ -387,10 +387,8 @@ TypeAliasDecl = [ Vis ] "type" ident [ TypeParams ] "=" Type .
 
 - `struct`、`enum`、`trait`、`def`、`fun` 均支持 `[T, U]` 泛型参数。
 - 所有泛型参数 **100% 不变（Invariant）**。
-- `where` 约束仅允许写在 `trait`、`def`、`fun` 上（`struct` / `enum` 禁止 `where`）。
+- `where` 约束仅允许写在 `trait`、`def`、`fun` 上（`struct` / `enum` / `type` 禁止约束）；不支持 `[T: A]` 内联约束，多约束统一使用 `&` 连接（如 `where T: A & B`）。
 - 泛型体在声明处按约束单次类型检查；调用点仅做签名实例化（不满足约束报 `SEM061`）。
-
-> **实现说明（0.14.0-dev）**：内联约束（如 `fun F[T: A & B]`）与 `where` 子句（`where T: A & B`）统一仅接受 `&`；`struct` / `enum` 的内联约束当前会被解析器静默丢弃。
 
 ---
 
@@ -848,8 +846,7 @@ ImportItem    = ident [ "as" ident ] .
 TopDecl       = StructDecl | EnumDecl | TraitDecl | DefDecl | FuncDecl
               | TypeAliasDecl | ConstDecl | GlobalLetDecl | GlobalVarDecl .
 Vis           = "pub" | "internal" .
-TypeParams    = "[" TypeParam { "," TypeParam } [ "," ] "]" .
-TypeParam     = ident [ ":" BoundList ] .
+TypeParams    = "[" ident { "," ident } [ "," ] "]" .
 BoundList     = TraitRef { "&" TraitRef } .
 WhereClause   = "where" WherePred { "," WherePred } [ "," ] .
 WherePred     = ident ":" BoundList .
