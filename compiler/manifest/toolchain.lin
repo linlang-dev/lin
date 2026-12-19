@@ -1,0 +1,576 @@
+//! Multi-version Lin toolchain manager (`lin toolchain`) and transparent version delegation.
+//!
+//! All network operations execute via `curl` through the host environment, automatically
+//! inheriting `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY`.
+
+@file:When(BuildTarget.OS == .Windows || BuildTarget.IS_UNIX)
+
+import diag
+import std.fs
+import std.hash
+import std.os
+import std.strings
+import std.time
+
+const DEFAULT_LIN_REPO: String = "linlang-dev/lin"
+
+fun LinReleaseRepo() -> String {
+	let r = os.Env("LIN_REPO")
+	if r != "" { return r }
+	DEFAULT_LIN_REPO
+}
+
+/// Root directory storing downloaded toolchains (`$LIN_HOME/toolchains`).
+pub fun ToolchainsRootDir() -> String {
+	let home = DefaultLinHome()
+	if home != "" { return home + "/toolchains" }
+	".lin/toolchains"
+}
+
+/// Path to the global default toolchain pointer file (`$LIN_HOME/default_toolchain`).
+pub fun DefaultToolchainFile() -> String {
+	let home = DefaultLinHome()
+	if home != "" { return home + "/default_toolchain" }
+	".lin/default_toolchain"
+}
+
+/// Directory for a specific cached toolchain version.
+pub fun ToolchainDir(ver: String) -> String {
+	ToolchainsRootDir() + "/" + ver
+}
+
+/// Path to the `lin` executable inside a cached toolchain version.
+pub fun ToolchainBinPath(ver: String) -> String {
+	let suffix = if os.HostOS() == "windows" { "/bin/lin.exe" } else { "/bin/lin" }
+	ToolchainDir(ver) + suffix
+}
+
+/// Reads the global default toolchain version if configured.
+pub fun ReadDefaultToolchain() -> String {
+	(fs.ReadText(DefaultToolchainFile()).Ok() ?? "").Trim()
+}
+
+/// Lists all locally installed toolchain versions, sorted descending by SemVer.
+pub fun ListInstalledToolchains() -> List[String] {
+	let out: List[String] = []
+	let root = ToolchainsRootDir()
+	if !fs.IsDirectory(root) { return out }
+	let entries = match fs.ListEntries(root) {
+		.Ok(es) => es
+		.Err(_) => return out
+	}
+	for name in entries {
+		if ParseVersion(name) == .None { continue }
+		let bin = ToolchainBinPath(name)
+		if fs.Exists(bin) && !fs.IsDirectory(bin) {
+			out.Push(name)
+		}
+	}
+	// Insertion sort descending by SemVer
+	var i = 1
+	for i < out.Len() {
+		let cur = out[i]
+		let curV = match ParseVersion(cur) { .Some(v) => v; .None => { i += 1; continue } }
+		var j = i - 1
+		for j >= 0 {
+			let prevV = match ParseVersion(out[j]) { .Some(v) => v; .None => break }
+			if curV.Compare(prevV) <= 0 { break }
+			out[j + 1] = out[j]
+			j -= 1
+		}
+		out[j + 1] = cur
+		i += 1
+	}
+	out
+}
+
+/// Returns the highest locally installed toolchain satisfying `rawReq`, or `""` if none matches.
+pub fun FindInstalledMatchingToolchain(rawReq: String) -> String {
+	for ver in ListInstalledToolchains() {
+		if MatchesLinVersionReq(ver, rawReq) {
+			return ver
+		}
+	}
+	""
+}
+
+fun HostArchiveName(ver: String) -> String {
+	let hostOs = os.HostOS()
+	let hostArch = os.HostArch()
+	let ext = if hostOs == "windows" { ".zip" } else { ".tar.gz" }
+	"lin-" + ver + "-" + hostOs + "-" + hostArch + ext
+}
+
+fun ParseSha256Sums(text: String, fileName: String) -> String {
+	for raw in text.Split("\n") {
+		let line = raw.Trim()
+		if line == "" { continue }
+		if !line.EndsWith(fileName) { continue }
+		var sp = 0
+		for sp < line.Len() && line.ByteAt(sp) != b' ' && line.ByteAt(sp) != b'\t' {
+			sp += 1
+		}
+		if sp == 64 {
+			return line.Slice(0, 64).ToLower()
+		}
+	}
+	""
+}
+
+fun ResolveLatestReleaseVersion(repo: String) -> String {
+	let nullDev = if os.HostOS() == "windows" { "NUL" } else { "/dev/null" }
+	let url = "https://github.com/" + repo + "/releases/latest"
+	let eff = match ToolOutput("curl", ["-q", "-fsSLI", "--max-time", "30", "--proto", "=https", "-o", nullDev, "-w", "%{url_effective}", "--", url]) {
+		.Some(s) => s.Trim()
+		.None => return ""
+	}
+	let tag = BaseNameOf(eff).Trim()
+	if ParseVersion(tag) == .None { return "" }
+	tag
+}
+
+fun RemoveDirRecursive(path: String) {
+	if !fs.Exists(path) { return }
+	if os.HostOS() == "windows" {
+		_ = RunTool("cmd", ["/c", "rmdir", "/s", "/q", path.Replace("/", "\\")], "")
+	} else {
+		_ = RunTool("rm", ["-rf", "--", path], "")
+	}
+}
+
+fun CopyDirRecursive(src: String, dst: String) -> Bool {
+	if os.HostOS() == "windows" {
+		_ = fs.EnsureDir(dst)
+		return RunTool("xcopy", [src.Replace("/", "\\"), dst.Replace("/", "\\"), "/E", "/I", "/Y", "/Q"], "")
+	}
+	_ = fs.EnsureDir(DirOfPath(dst))
+	RunTool("cp", ["-R", src, dst], "")
+}
+
+/// Downloads, SHA-256 verifies, and installs a Lin release toolchain into `$LIN_HOME/toolchains/<ver>/`.
+pub fun InstallToolchain(verArg: String) -> ?String {
+	let repo = LinReleaseRepo()
+	var ver = verArg.Trim()
+	if ver == "" || ver == "latest" {
+		Println("Resolving latest Lin release...")
+		ver = ResolveLatestReleaseVersion(repo)
+		if ver == "" {
+			Println(diag.NewDiag(.PKG005, "failed to resolve latest Lin release version (check network/proxy or specify an explicit version)").FormatHeader())
+			return .None
+		}
+	}
+	if ParseVersion(ver) == .None || !SafeArgument(ver) {
+		Println(diag.NewDiag(.PKG010, "invalid Lin toolchain version: " + ver).FormatHeader())
+		return .None
+	}
+	let binPath = ToolchainBinPath(ver)
+	if fs.Exists(binPath) && !fs.IsDirectory(binPath) {
+		Println("toolchain " + ver + " is already installed at " + ToolchainDir(ver))
+		return .Some(ver)
+	}
+
+	let archive = HostArchiveName(ver)
+	let baseUrl = "https://github.com/" + repo + "/releases/download/" + ver
+	let home = DefaultLinHome()
+	let tmpRoot = if home != "" { home + "/tmp" } else { ".lin/tmp" }
+	_ = fs.EnsureDir(tmpRoot)
+	let stamp = I64ToString(time.NowNanos())
+	let archivePath = tmpRoot + "/" + stamp + "_" + archive
+	let extractDir = tmpRoot + "/tc_extract_" + stamp
+
+	Println("Downloading " + archive + "...")
+	if !RunTool("curl", ["-q", "-fsSL", "--max-time", "300", "--proto", "=https", "-o", archivePath, "--", baseUrl + "/" + archive], "") {
+		_ = fs.Remove(archivePath)
+		Println(diag.NewDiag(.PKG005, "failed to download toolchain archive " + baseUrl + "/" + archive).FormatHeader())
+		return .None
+	}
+
+	let sumsText = match ToolOutput("curl", ["-q", "-fsSL", "--max-time", "30", "--proto", "=https", "--", baseUrl + "/SHA256SUMS.txt"]) {
+		.Some(s) => s
+		.None => {
+			_ = fs.Remove(archivePath)
+			Println(diag.NewDiag(.PKG005, "failed to download SHA256SUMS.txt for Lin " + ver).FormatHeader())
+			return .None
+		}
+	}
+	let expectedSha = ParseSha256Sums(sumsText, archive)
+	if expectedSha == "" {
+		_ = fs.Remove(archivePath)
+		Println(diag.NewDiag(.PKG006, "SHA256SUMS.txt does not contain an entry for " + archive).FormatHeader())
+		return .None
+	}
+	let rawBytes = match fs.ReadText(archivePath) {
+		.Ok(b) => b
+		.Err(_) => {
+			_ = fs.Remove(archivePath)
+			Println(diag.NewDiag(.PKG004, "failed to read downloaded archive " + archivePath).FormatHeader())
+			return .None
+		}
+	}
+	let actualSha = hash.Sha256Hex(rawBytes).ToLower()
+	if actualSha != expectedSha {
+		_ = fs.Remove(archivePath)
+		Println(diag.NewDiag(.PKG006, "SHA-256 mismatch for " + archive + " (expected " + expectedSha + ", got " + actualSha + ")").FormatHeader())
+		return .None
+	}
+
+	_ = fs.EnsureDir(extractDir)
+	let tarFlags = if archive.EndsWith(".zip") { "-xf" } else { "-xzf" }
+	if !RunTool("tar", [tarFlags, archivePath, "-C", extractDir], "") {
+		_ = fs.Remove(archivePath)
+		RemoveDirRecursive(extractDir)
+		Println(diag.NewDiag(.PKG004, "failed to extract " + archive).FormatHeader())
+		return .None
+	}
+	_ = fs.Remove(archivePath)
+
+	let pkgStem = archive.Slice(0, archive.Len() - (if archive.EndsWith(".zip") { 4 } else { 7 }))
+	let srcDir = extractDir + "/" + pkgStem
+	let dstDir = ToolchainDir(ver)
+	RemoveDirRecursive(dstDir)
+	_ = fs.EnsureDir(dstDir)
+	for sub in ["bin", "core", "std", "runtime"] {
+		let subSrc = srcDir + "/" + sub
+		if fs.IsDirectory(subSrc) {
+			if !CopyDirRecursive(subSrc, dstDir + "/" + sub) {
+				RemoveDirRecursive(extractDir)
+				RemoveDirRecursive(dstDir)
+				Println(diag.NewDiag(.PKG004, "failed to install toolchain directory " + sub).FormatHeader())
+				return .None
+			}
+		}
+	}
+	RemoveDirRecursive(extractDir)
+
+	if os.HostOS() != "windows" {
+		_ = RunTool("chmod", ["+x", ToolchainBinPath(ver)], "")
+	}
+	if !fs.Exists(ToolchainBinPath(ver)) {
+		RemoveDirRecursive(dstDir)
+		Println(diag.NewDiag(.PKG004, "installed archive is missing lin binary for " + ver).FormatHeader())
+		return .None
+	}
+	Println("Installed Lin toolchain " + ver + " -> " + dstDir)
+	.Some(ver)
+}
+
+/// Executes `lin toolchain <list|install|use|remove>`.
+pub fun RunToolchainCommand(args: List[String]) -> I64 {
+	let sub = if args.Len() >= 3 { args[2] } else { "list" }
+	if sub == "list" || sub == "ls" {
+		let installed = ListInstalledToolchains()
+		let defVer = ReadDefaultToolchain()
+		Println("Current binary: lin " + LIN_VERSION)
+		if defVer != "" {
+			Println("Default toolchain: " + defVer)
+		} else {
+			Println("Default toolchain: system")
+		}
+		if installed.Len() == 0 {
+			Println("No cached toolchains installed in " + ToolchainsRootDir())
+			Println("Install one with: lin toolchain install <version|latest>")
+			return 0
+		}
+		Println("Installed toolchains (" + ToolchainsRootDir() + "):")
+		for v in installed {
+			let mark = if v == defVer { "* " } else { "  " }
+			Println(mark + v)
+		}
+		return 0
+	}
+	if sub == "install" || sub == "add" {
+		let verArg = if args.Len() >= 4 { args[3] } else { "latest" }
+		return match InstallToolchain(verArg) {
+			.Some(_) => 0
+			.None => 1
+		}
+	}
+	if sub == "use" || sub == "default" {
+		if args.Len() < 4 {
+			Println("Usage: lin toolchain use <version | system>")
+			return 2
+		}
+		let targetVer = args[3].Trim()
+		if targetVer == "system" || targetVer == "none" {
+			_ = fs.Remove(DefaultToolchainFile())
+			Println("Default toolchain reset to system")
+			return 0
+		}
+		if ParseVersion(targetVer) == .None {
+			Println(diag.NewDiag(.PKG010, "invalid Lin toolchain version: " + targetVer).FormatHeader())
+			return 1
+		}
+		if !fs.Exists(ToolchainBinPath(targetVer)) {
+			Println("Toolchain " + targetVer + " is not installed; installing...")
+			if let .None = InstallToolchain(targetVer) {
+				return 1
+			}
+		}
+		_ = fs.EnsureDir(DirOfPath(DefaultToolchainFile()))
+		match fs.WriteText(DefaultToolchainFile(), targetVer + "\n") {
+			.Ok(_) => {
+				Println("Default toolchain set to " + targetVer)
+				return 0
+			}
+			.Err(_) => {
+				Println(diag.NewDiag(.PKG004, "failed to write " + DefaultToolchainFile()).FormatHeader())
+				return 1
+			}
+		}
+	}
+	if sub == "remove" || sub == "rm" || sub == "uninstall" {
+		if args.Len() < 4 {
+			Println("Usage: lin toolchain remove <version>")
+			return 2
+		}
+		let targetVer = args[3].Trim()
+		if ParseVersion(targetVer) == .None || !SafeArgument(targetVer) {
+			Println(diag.NewDiag(.PKG010, "invalid Lin toolchain version: " + targetVer).FormatHeader())
+			return 1
+		}
+		let dir = ToolchainDir(targetVer)
+		if !fs.IsDirectory(dir) {
+			Println("Toolchain " + targetVer + " is not installed")
+			return 1
+		}
+		RemoveDirRecursive(dir)
+		if ReadDefaultToolchain() == targetVer {
+			_ = fs.Remove(DefaultToolchainFile())
+		}
+		Println("Removed Lin toolchain " + targetVer)
+		return 0
+	}
+	Println("Usage: lin toolchain <list | install <ver|latest> | use <ver|system> | remove <ver>>")
+	2
+}
+
+fun DelegateToToolchain(ver: String, args: List[String]) -> I64 {
+	let bin = ToolchainBinPath(ver)
+	if !fs.Exists(bin) || fs.IsDirectory(bin) {
+		Println(diag.NewDiag(.PKG010, "toolchain " + ver + " is not installed (run: lin toolchain install " + ver + ")").FormatHeader())
+		return 1
+	}
+	_ = os.SetEnv("LIN_HOME", ToolchainDir(ver))
+	_ = os.SetEnv("LIN_TOOLCHAIN", "local")
+	let sb = StringBuilder.New()
+	sb.Append(Quoted(bin))
+	var i = 1
+	for i < args.Len() {
+		sb.Append(" " + Quoted(args[i]))
+		i += 1
+	}
+	let cmd = sb.Build()
+	if os.HostOS() == "windows" {
+		return os.RunCmd("\"" + cmd + "\"")
+	}
+	os.RunCmd(cmd)
+}
+
+/// Checks `[package].lin`, `LIN_TOOLCHAIN`, and `default_toolchain`, delegating to a matching
+/// installed toolchain when needed. Returns `-1` to continue with the current compiler, or
+/// a process exit code `>= 0` if delegation ran or version verification failed.
+pub fun MaybeDelegateOrCheckToolchain(args: List[String]) -> I64 {
+	if args.Len() < 2 { return -1 }
+	let cmd = args[1]
+	if cmd == "version" || cmd == "--version" || cmd == "-v" || cmd == "help" || cmd == "--help" || cmd == "-h" || cmd == "toolchain" || cmd == "self-update" || cmd == "self" || cmd == "init" || cmd == "new" {
+		return -1
+	}
+	let envTc = os.Env("LIN_TOOLCHAIN").Trim()
+	let curCore = StripDevSuffix(LIN_VERSION)
+
+	// 1. Explicit LIN_TOOLCHAIN=<ver> overrides project and default
+	if envTc != "" && envTc != "local" && envTc != "auto" {
+		if ParseVersion(envTc) == .None {
+			Println(diag.NewDiag(.PKG010, "invalid LIN_TOOLCHAIN version: " + envTc).FormatHeader())
+			return 1
+		}
+		if curCore != StripDevSuffix(envTc) {
+			return DelegateToToolchain(envTc, args)
+		}
+		return -1
+	}
+
+	// 2. Project lin.toml [package].lin constraint
+	let m = LoadManifest(".")
+	if m.found && m.linVersion != "" {
+		if !ValidLinVersionReq(m.linVersion) {
+			Println(diag.NewDiag(.PKG010, "invalid [package].lin version requirement in lin.toml: \"" + m.linVersion + "\"").FormatHeader())
+			return 1
+		}
+		if !MatchesLinVersionReq(LIN_VERSION, m.linVersion) {
+			if envTc != "local" {
+				let localHit = FindInstalledMatchingToolchain(m.linVersion)
+				if localHit != "" {
+					return DelegateToToolchain(localHit, args)
+				}
+				if envTc == "auto" {
+					let sug = ExtractSuggestedLinVersion(m.linVersion)
+					let want = if sug != "" { sug } else { "latest" }
+					if let .Some(installedVer) = InstallToolchain(want) {
+						if MatchesLinVersionReq(installedVer, m.linVersion) {
+							return DelegateToToolchain(installedVer, args)
+						}
+					}
+					return 1
+				}
+			}
+			let pkgLabel = if m.name != "" { m.name } else { "current package" }
+			let norm = NormalizeLinVersionReq(m.linVersion)
+			let sug = ExtractSuggestedLinVersion(m.linVersion)
+			Println(diag.NewDiag(.PKG010, "package \"" + pkgLabel + "\" requires Lin " + norm + ", but current compiler is " + LIN_VERSION).FormatHeader())
+			if sug != "" {
+				Println("hint: install a compatible toolchain with `lin toolchain install " + sug + "` (or set LIN_TOOLCHAIN=auto)")
+			} else {
+				Println("hint: install a compatible toolchain with `lin toolchain install latest` (or set LIN_TOOLCHAIN=auto)")
+			}
+			return 1
+		}
+		return -1
+	}
+
+	// 3. Global default toolchain set via `lin toolchain use <ver>`
+	if envTc != "local" {
+		let defVer = ReadDefaultToolchain()
+		if defVer != "" && curCore != StripDevSuffix(defVer) && fs.Exists(ToolchainBinPath(defVer)) {
+			return DelegateToToolchain(defVer, args)
+		}
+	}
+	-1
+}
+
+fun ResolveSelfInstallRoot() -> String {
+	let envHome = os.Env("LIN_HOME")
+	if envHome != "" { return envHome }
+	let exeDir = ResolveExeDir()
+	if exeDir != "" && (exeDir.EndsWith("/bin") || exeDir.EndsWith("\\bin")) {
+		return DirOfPath(exeDir)
+	}
+	DefaultLinHome()
+}
+
+/// Updates the active Lin installation in-place (`lin self-update [version|latest]` or `lin self update [version]`).
+pub fun RunSelfUpdateCommand(args: List[String]) -> I64 {
+	var verArg = "latest"
+	if args.Len() >= 2 && args[1] == "self" {
+		if args.Len() >= 4 { verArg = args[3].Trim() }
+	} else if args.Len() >= 3 {
+		verArg = args[2].Trim()
+	}
+	let repo = LinReleaseRepo()
+	var ver = verArg
+	if ver == "" || ver == "latest" {
+		Println("Checking latest Lin release...")
+		ver = ResolveLatestReleaseVersion(repo)
+		if ver == "" {
+			Println(diag.NewDiag(.PKG005, "failed to resolve latest Lin release (check network/proxy or specify an explicit version)").FormatHeader())
+			return 1
+		}
+	}
+	if ParseVersion(ver) == .None || !SafeArgument(ver) {
+		Println(diag.NewDiag(.PKG010, "invalid Lin release version: " + ver).FormatHeader())
+		return 1
+	}
+	let installDir = ResolveSelfInstallRoot()
+	if installDir == "" {
+		Println(diag.NewDiag(.PKG004, "cannot determine Lin installation directory (set LIN_HOME)").FormatHeader())
+		return 1
+	}
+
+	let archive = HostArchiveName(ver)
+	let baseUrl = "https://github.com/" + repo + "/releases/download/" + ver
+	let tmpRoot = installDir + "/tmp"
+	_ = fs.EnsureDir(tmpRoot)
+	let stamp = I64ToString(time.NowNanos())
+	let archivePath = tmpRoot + "/" + stamp + "_" + archive
+	let extractDir = tmpRoot + "/self_update_" + stamp
+
+	Println("Downloading " + archive + "...")
+	if !RunTool("curl", ["-q", "-fsSL", "--max-time", "300", "--proto", "=https", "-o", archivePath, "--", baseUrl + "/" + archive], "") {
+		_ = fs.Remove(archivePath)
+		Println(diag.NewDiag(.PKG005, "failed to download release archive " + baseUrl + "/" + archive).FormatHeader())
+		return 1
+	}
+
+	let sumsText = match ToolOutput("curl", ["-q", "-fsSL", "--max-time", "30", "--proto", "=https", "--", baseUrl + "/SHA256SUMS.txt"]) {
+		.Some(s) => s
+		.None => {
+			_ = fs.Remove(archivePath)
+			Println(diag.NewDiag(.PKG005, "failed to download SHA256SUMS.txt for Lin " + ver).FormatHeader())
+			return 1
+		}
+	}
+	let expectedSha = ParseSha256Sums(sumsText, archive)
+	if expectedSha == "" {
+		_ = fs.Remove(archivePath)
+		Println(diag.NewDiag(.PKG006, "SHA256SUMS.txt does not contain an entry for " + archive).FormatHeader())
+		return 1
+	}
+	let rawBytes = match fs.ReadText(archivePath) {
+		.Ok(b) => b
+		.Err(_) => {
+			_ = fs.Remove(archivePath)
+			Println(diag.NewDiag(.PKG004, "failed to read downloaded archive " + archivePath).FormatHeader())
+			return 1
+		}
+	}
+	let actualSha = hash.Sha256Hex(rawBytes).ToLower()
+	if actualSha != expectedSha {
+		_ = fs.Remove(archivePath)
+		Println(diag.NewDiag(.PKG006, "SHA-256 mismatch for " + archive + " (expected " + expectedSha + ", got " + actualSha + ")").FormatHeader())
+		return 1
+	}
+
+	_ = fs.EnsureDir(extractDir)
+	let tarFlags = if archive.EndsWith(".zip") { "-xf" } else { "-xzf" }
+	if !RunTool("tar", [tarFlags, archivePath, "-C", extractDir], "") {
+		_ = fs.Remove(archivePath)
+		RemoveDirRecursive(extractDir)
+		Println(diag.NewDiag(.PKG004, "failed to extract " + archive).FormatHeader())
+		return 1
+	}
+	_ = fs.Remove(archivePath)
+
+	let pkgStem = archive.Slice(0, archive.Len() - (if archive.EndsWith(".zip") { 4 } else { 7 }))
+	let srcDir = extractDir + "/" + pkgStem
+	_ = fs.EnsureDir(installDir)
+	_ = fs.EnsureDir(installDir + "/bin")
+
+	// Replace executable safely (on Windows, rename running lin.exe -> lin.exe.old first)
+	if os.HostOS() == "windows" {
+		let curBin = installDir + "/bin/lin.exe"
+		let oldBin = installDir + "/bin/lin.exe.old"
+		if fs.Exists(oldBin) { _ = fs.Remove(oldBin) }
+		if fs.Exists(curBin) {
+			_ = RunTool("cmd", ["/c", "move", "/Y", curBin.Replace("/", "\\"), oldBin.Replace("/", "\\")], "")
+		}
+		if !RunTool("cmd", ["/c", "copy", "/Y", (srcDir + "/bin/lin.exe").Replace("/", "\\"), curBin.Replace("/", "\\")], "") {
+			RemoveDirRecursive(extractDir)
+			Println(diag.NewDiag(.PKG004, "failed to replace " + curBin).FormatHeader())
+			return 1
+		}
+	} else {
+		let curBin = installDir + "/bin/lin"
+		let tmpBin = installDir + "/bin/lin.new." + stamp
+		if !RunTool("cp", [srcDir + "/bin/lin", tmpBin], "") || !RunTool("chmod", ["+x", tmpBin], "") || !RunTool("mv", ["-f", tmpBin, curBin], "") {
+			_ = fs.Remove(tmpBin)
+			RemoveDirRecursive(extractDir)
+			Println(diag.NewDiag(.PKG004, "failed to replace " + curBin).FormatHeader())
+			return 1
+		}
+	}
+
+	for sub in ["core", "std", "runtime", "docs", "editors"] {
+		let subSrc = srcDir + "/" + sub
+		if fs.IsDirectory(subSrc) {
+			RemoveDirRecursive(installDir + "/" + sub)
+			if !CopyDirRecursive(subSrc, installDir + "/" + sub) {
+				RemoveDirRecursive(extractDir)
+				Println(diag.NewDiag(.PKG004, "failed to update directory " + sub).FormatHeader())
+				return 1
+			}
+		}
+	}
+	RemoveDirRecursive(extractDir)
+	Println("Updated Lin to " + ver + " in " + installDir)
+	0
+}
