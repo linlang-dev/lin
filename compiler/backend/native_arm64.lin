@@ -553,6 +553,7 @@ pub struct Arm64Linker {
 	pub curVRegFpRegs: List[I64] = []
 	pub curSaveFpRegs: List[I64] = []
 	pub curSaveFpOffs: List[I64] = []
+	pub regPairRetFuncs: Set[String] = []
 	pub isShared: Bool = false
 	pub useLinuxSyscall: Bool = false
 	pub sharedName: String = ""
@@ -2664,6 +2665,7 @@ def Arm64Linker {
 			let roPanicSym = self.panicHandlerSym
 			let roHotMode = self.hotUpdateMode
 			let roHotIds = self.hotFuncIds
+			let roRegPairRet = self.regPairRetFuncs
 			let funcs = prog.funcs
 			let tasks: List[Task[I64]] = []
 			w = 0
@@ -2696,6 +2698,7 @@ def Arm64Linker {
 							curVRegRegs: []
 							curSaveRegs: []
 							curSaveOffs: []
+							regPairRetFuncs: roRegPairRet
 							isShared: roIsShared
 							useLinuxSyscall: roUseLinSys
 							sharedName: roSharedName
@@ -2952,6 +2955,55 @@ def Arm64Linker {
 		})
 	}
 
+	fun ComputeRegPairRetFuncs(var self, userIr: ^ir.IrProgram, rtIrOpt: ?^ir.IrProgram, isStatic: Bool) {
+		self.regPairRetFuncs = []
+		if self.hotUpdateMode || isStatic || match ir.GetOptMode() { .None => true; _ => false } { return }
+		let addrTaken: Set[String] = []
+		for vt in userIr.vtables {
+			for ms in vt.methodSyms { addrTaken.Add(ms) }
+		}
+		match rtIrOpt {
+			.Some(rtIr) => {
+				for vt in rtIr.vtables {
+					for ms in vt.methodSyms { addrTaken.Add(ms) }
+				}
+			}
+			.None => {}
+		}
+		for _, fn in self.allFuncs {
+			if !fn.isBodyLowered { continue }
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.FuncAddr(_, sym) => { addrTaken.Add(sym) }
+						.MakeClosure(_, sym, _) => { addrTaken.Add(sym) }
+						.RecoverCall(_, sym, _, _, _) => { addrTaken.Add(sym) }
+						.DeferPush(sym, _, _) => { addrTaken.Add(sym) }
+						.CallDirect(_, sym, _, rk, rsz) => {
+							if let .Some(callee) = self.allFuncs.Get(sym) {
+								let isAg = match rk { .Aggregate(_) => true; _ => false }
+								if !isAg || rsz != callee.retSize {
+									addrTaken.Add(sym)
+								}
+							}
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+		for name, fn in self.allFuncs {
+			if !fn.isBodyLowered || fn.blocks.Len() == 0 { continue }
+			if fn.isExport || fn.isEntryMain || fn.isVarArg || fn.isNaked || fn.isNoReturn || fn.section != "" || fn.interruptVec != "" { continue }
+			if name.StartsWith("lin_") || name.StartsWith("__lin_") { continue }
+			if fn.retSize <= 8 || fn.retSize > 16 { continue }
+			let isAg = match fn.retKind { .Aggregate(_) => true; _ => false }
+			if !isAg { continue }
+			if addrTaken.Has(name) { continue }
+			self.regPairRetFuncs.Add(name)
+		}
+	}
+
 	/// Emits one lowered `IrFunc` using AAPCS64 calling convention.
 	pub fun EmitIrFunc(var self, fn: ^ir.IrFunc, prog: ^ir.IrProgram) {
 		let startOff = self.assem.Pos()
@@ -2966,7 +3018,8 @@ def Arm64Linker {
 			return
 		}
 
-		let isSret = Arm64IsAgg(fn.retKind)
+		let isRegPairRet = self.regPairRetFuncs.Has(fn.name)
+		let isSret = !isRegPairRet && Arm64IsAgg(fn.retKind)
 		// Frame layout (all negative offsets relative to FP):
 		// [FP - 8] : saved X8 (sret pointer) if isSret
 		var curOff: I64 = if isSret { 8 } else { 0 }
@@ -3543,9 +3596,26 @@ def Arm64Linker {
 		self.curSaveFpRegs = saveFpRegs
 		self.curSaveFpOffs = saveFpOffs
 
-		// Reserve 128 bytes for discarded sret + RecoverCall wrapper/result
-		curOff = NatAlignUp(curOff + 128, 16)
-		let discardOff = -curOff
+		// Reserve 128 bytes for discarded sret + RecoverCall wrapper/result only when needed (keeps leaf frames minimal)
+		var needDiscard = false
+		for blk in fn.blocks {
+			for inst in blk.insts {
+				match inst {
+					.RecoverCall(_, _, _, _, _) => { needDiscard = true; break }
+					.CallDirect(cd, _, _, rk, _) => { if cd < 0 && Arm64IsAgg(rk) { needDiscard = true; break } }
+					.CallExtern(cd, _, _, _, _, rk, _, _) => { if cd < 0 && Arm64IsAgg(rk) { needDiscard = true; break } }
+					.CallIndirect(cd, _, _, rk, _, _) => { if cd < 0 && Arm64IsAgg(rk) { needDiscard = true; break } }
+					.CallDyn(cd, _, _, _, rk, _) => { if cd < 0 && Arm64IsAgg(rk) { needDiscard = true; break } }
+					_ => {}
+				}
+			}
+			if needDiscard { break }
+		}
+		var discardOff: I64 = 0
+		if needDiscard {
+			curOff = NatAlignUp(curOff + 128, 16)
+			discardOff = -curOff
+		}
 		let frameSize = NatAlignUp(curOff, 16)
 
 		// Collect local slot GC roots for stack map when fullRuntime is enabled
@@ -3848,7 +3918,7 @@ def Arm64Linker {
 				for inst in blk.insts {
 					self.EmitInst(fn, prog, inst, slotOffs, vregOffs, discardOff, funcIdx, gcAggs)
 				}
-				self.EmitTerm(fn, blk.term, vregOffs, isSret, bi + 1, var patches, var jumpTables)
+				self.EmitTerm(fn, blk.term, vregOffs, isSret, isRegPairRet, bi + 1, var patches, var jumpTables)
 			}
 			blkPosCursor = blkTermPos + 1
 			bi += 1
@@ -4111,6 +4181,11 @@ def Arm64Linker {
 						self.assem.MsubReg(ARM64_X9, ARM64_X11, ARM64_X10, ARM64_X9)
 					} else if op == "&" { self.assem.AndReg(ARM64_X9, ARM64_X9, ARM64_X10) } else if op == "|" { self.assem.OrrReg(ARM64_X9, ARM64_X9, ARM64_X10) } else if op == "^" { self.assem.EorReg(ARM64_X9, ARM64_X9, ARM64_X10) } else if op == "<<" { self.assem.LslReg(ARM64_X9, ARM64_X9, ARM64_X10) } else if op == ">>" {
 						if uns { self.assem.LsrReg(ARM64_X9, ARM64_X9, ARM64_X10) } else { self.assem.AsrReg(ARM64_X9, ARM64_X9, ARM64_X10) }
+					} else if op == "rotr" {
+						self.assem.Emit32(0x9AC02C00 | ((ARM64_X10 & 31) << 16) | ((ARM64_X9 & 31) << 5) | (ARM64_X9 & 31))
+					} else if op == "rotl" {
+						self.assem.NegReg(ARM64_X10, ARM64_X10)
+						self.assem.Emit32(0x9AC02C00 | ((ARM64_X10 & 31) << 16) | ((ARM64_X9 & 31) << 5) | (ARM64_X9 & 31))
 					}
 					self.StoreVReg(fn, d, ARM64_X9, vregOffs)
 				}
@@ -4155,6 +4230,16 @@ def Arm64Linker {
 						self.assem.NegReg(ARM64_X9, ARM64_X9)
 					} else if op == "~" {
 						self.assem.MvnReg(ARM64_X9, ARM64_X9)
+					} else if op == "clz" {
+						self.assem.Emit32(0xDAC01000 | ((ARM64_X9 & 31) << 5) | (ARM64_X9 & 31))
+					} else if op == "ctz" {
+						self.assem.Emit32(0xDAC00000 | ((ARM64_X9 & 31) << 5) | (ARM64_X9 & 31))
+						self.assem.Emit32(0xDAC01000 | ((ARM64_X9 & 31) << 5) | (ARM64_X9 & 31))
+					} else if op == "popcnt" {
+						self.assem.FmovGprToD(0, ARM64_X9)
+						self.assem.Emit32(0x0E205800) // CNT V0.8B, V0.8B
+						self.assem.Emit32(0x0E31B800) // ADDV B0, V0.8B
+						self.assem.Emit32(0x0E013C09) // UMOV W9, V0.B[0]
 					}
 					self.StoreVReg(fn, d, ARM64_X9, vregOffs)
 				}
@@ -4746,8 +4831,9 @@ def Arm64Linker {
 			ai += 1
 		}
 
-		// Set X8 = sret dst if aggregate return
-		let callSret = Arm64IsAgg(rk)
+		// Set X8 = sret dst if aggregate return (unless internal 9..16B X0+X1 reg-pair return)
+		let isRegPair = indirectReg < 0 && !isGotImport && self.regPairRetFuncs.Has(sym)
+		let callSret = !isRegPair && Arm64IsAgg(rk)
 		if callSret {
 			self.assem.LeaFp(ARM64_X8, if d >= 0 && d < vregOffs.Len() { vregOffs[d] } else { discardOff })
 		}
@@ -4767,7 +4853,11 @@ def Arm64Linker {
 			self.assem.AddImm(ARM64_SP, ARM64_SP, stkBytes)
 		}
 
-		if !callSret && d >= 0 {
+		if isRegPair && d >= 0 && d < vregOffs.Len() {
+			self.assem.LeaFp(ARM64_X9, vregOffs[d])
+			self.assem.Str64Off(ARM64_X0, ARM64_X9, 0)
+			self.assem.Str64Off(ARM64_X1, ARM64_X9, 8)
+		} else if !callSret && d >= 0 {
 			match rk {
 				.Void => {}
 				.F32 => { self.StoreFpToVReg(fn, d, 0, true, vregOffs) }
@@ -4818,7 +4908,7 @@ def Arm64Linker {
 		self.EmitCall(fn, d, "", ARM64_X15, false, args, -1, rk, vregOffs, discardOff, funcIdx, gcAggs)
 	}
 
-	fun EmitTerm(var self, fn: ^ir.IrFunc, term: ir.IrTerm, vregOffs: List[I64], isSret: Bool, nextBlkIdx: I64, var patches: List[Arm64JumpPatch], var jumpTables: List[Arm64JumpTable]) {
+	fun EmitTerm(var self, fn: ^ir.IrFunc, term: ir.IrTerm, vregOffs: List[I64], isSret: Bool, isRegPairRet: Bool, nextBlkIdx: I64, var patches: List[Arm64JumpPatch], var jumpTables: List[Arm64JumpTable]) {
 		match term {
 			.Br(target) => {
 				if target != nextBlkIdx {
@@ -4915,6 +5005,10 @@ def Arm64Linker {
 					self.assem.Ldr64(ARM64_X0, ARM64_X16) // sret dst
 					self.LoadVReg(fn, v, ARM64_X1, vregOffs)
 					self.EmitInlineCopyRegs(ARM64_X0, ARM64_X1, if fn.retSize > 0 { fn.retSize } else { 8 })
+				} else if isRegPairRet && hasVal {
+					self.LoadVReg(fn, v, ARM64_X9, vregOffs)
+					self.assem.Ldr64Off(ARM64_X0, ARM64_X9, 0)
+					self.assem.Ldr64Off(ARM64_X1, ARM64_X9, 8)
 				} else if !isSret && hasVal {
 					match fn.retKind {
 						.Void => {}
@@ -5118,6 +5212,7 @@ fun CompileNativeArm64FullImpl(files: List[syntax.FileNode], rtFilesIn: List[syn
 		for fn in userIr.funcs {
 			if !lk.hasReach || lk.reachFuncs.Has(fn.name) { lk.allFuncs.Set(fn.name, fn) }
 		}
+		lk.ComputeRegPairRetFuncs(userIr, .Some(rtIr), isStatic)
 
 		var entrySym = ""
 		var entryRetNonVoid = false

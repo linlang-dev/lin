@@ -68,7 +68,7 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | **运行时 IR 复用** | `runtime/` IR 预降级缓存，减少每次冷编译重复降级开销 | 部分 | WASM Playground 已有，OS 后端待接入 |
 | **运行时合并 DCE** | 用户 + `runtime/` 合并后按用户调用图裁剪未用 `@Export` 运行时函数（瘦身 WASM32 与各 OS 产物） | ⬜ | 待上收至 `compiler/ir/` |
 | **标量替换（SROA）** | 未逃逸小值结构体、`Option`/`Result` 同块聚合体复写传播、临时槽转发与字段级标量拆解 | ✅ | `compiler/ir/ir_opt.lin`（`PromoteAggregateSlots`） |
-| **去虚化（Devirt）** | 局部或单态化上下文已知 `dyn Trait` 具体类型时，虚表间接调用改写为直接调用 | ⬜ | 同时为后续内联打开空间 |
+| **去虚化（Devirt）** | 局部及单写槽已知 `dyn Trait` 具体类型时，虚表间接调用改写为直接调用（联动内联） | ✅ | `compiler/ir/ir_opt.lin`（`DevirtualizeLocalCalls`） |
 | **冷热块布局** | 将 `panic`/越界/不可达冷块沉至函数末尾，保持热路径顺序 fall-through | ✅ | `compiler/ir/ir_opt.lin`（`LayoutHotColdBlocks`） |
 | **局部值编号（LVN）** | 基本块内公共子表达式消除，合并重复常量、字段偏移、纯算术与比较计算 | ✅ | `compiler/ir/ir_opt.lin`（`EliminateLocalCommonSubexprs`） |
 | **循环优化（LICM）** | 自然循环不变量外提（纯计算与只读 `lin_list_len`/`lin_str_len`）与归纳变量强度削减 | 部分 | `compiler/ir/ir_opt.lin`（LICM 已落地，强度削减待补） |
@@ -76,7 +76,7 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | **自尾递归优化（TCO）** | 标量参数自尾递归自动转为入口循环（全平台 9 后端共享，消除递归栈帧与调用开销） | ✅ | `compiler/ir/ir_opt.lin`（`EliminateSelfTailRecursion`） |
 | **逃逸分析（EA）** | 未逃逸局部 `box T` / 短命小对象改栈上分配，减轻 GC 分配压力 | ⬜ | 无需改变语言心智模型 |
 | **死存储/写屏障消除** | 同块覆盖写 DSE 与新分配未跨 Safepoint 对象的安全 GC 写屏障消除 | ✅ | `compiler/ir/ir_opt.lin`（`EliminateDeadStoresAndWriteBarriers`） |
-| **位运算内联改写** | `core.bits`（`Clz`/`Ctz`/`Popcnt`/`Rotl`）降级为专用 IR 节点 | ⬜ | 配合各后端单指令发射 |
+| **位运算内联改写** | `core.bits`（`Clz`/`Ctz`/`Popcnt`/`Rotl`/`Rotr`）降级为专用 IR 节点 | ✅ | `compiler/ir/ir.lin`（配合 x64/ARM64/WASM32 硬件发射） |
 
 ### 3. 后端对齐检查表
 
@@ -88,14 +88,14 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | **浮点寄存器分配** | 独立浮点寄存器池线性扫描 + 直连硬件浮点访存/运算（消除 GPR↔FP 跨域搬运） | ✅（XMM + `movapd`） | ✅（`D8–D15` 直连） | ⬜ | ⬜ | —（栈机） | —（JS 局部） | ⬜ | — | ⬜ |
 | **指令选择/窥孔** | 比较+分支融合（`Cmp+Br` 窥孔，避免先产 0/1 再测跳） | ✅ | ✅ | ⬜ | ⬜ | — | — | ⬜ | ⬜ | ⬜ |
 | **寻址与窥孔** | SIB 变址寻址融合（含栈数组 `[RBP+slotOff+idx*scale]` 直连）、非内联 `match` 临时槽三指令字段提取融合与冗余 `mov` 消除 | ✅ | 部分（`ADD LSL` + 回落消跳） | ⬜ | ⬜ | ⬜ | — | ⬜ | ⬜ | ⬜ |
-| **栈机窥孔与槽复用** | $O(N)$ 单遍 `local.set`+`local.get` 折叠（单使用值留栈/`local.tee`）与 `local` 槽位复用 | — | — | — | — | ⬜ | — | — | — | — |
-| **控制流派发** | 稠密 `Switch` 跳转表（大 `match` 从 $O(N)$ 降为 $O(1)$） | ✅ | ✅ | ⬜ | ⬜ | `br_table` ⬜ | `switch` ✅ | ⬜ | ⬜ | ⬜ |
+| **栈机窥孔与槽复用** | $O(N)$ 单遍 `local.set`+`local.get` 折叠（`local.tee`）与 `local` 槽位复用 | — | — | — | — | ✅ | — | — | — | — |
+| **控制流派发** | 稠密 `Switch` 跳转表（大 `match` 从 $O(N)$ 降为 $O(1)$） | ✅ | ✅ | ⬜ | ⬜ | `br_table` ✅ | `switch` ✅ | ⬜ | ⬜ | ⬜ |
 | **算术与内存** | 非 2 次幂常量除模魔数乘法 + SSE2/SIMD 小定长拷贝/清零展开 | 部分 | ⬜ | ⬜ | ⬜ | ⬜ | — | ⬜ | ⬜ | ⬜ |
-| **内部调用 ABI** | 内部未取址 9–16B 聚合体双寄存器返回（绕过 hidden sret） | ✅（`RAX+RDX`） | ⬜ | ⬜ | ⬜ | — | — | ⬜ | ⬜ | ⬜ |
-| **调用优化** | 叶子函数零影区精简序言 / 共享 IR 自尾递归消除（TCO） | ✅ | 部分（IR TCO） | 部分（IR TCO） | 部分（IR TCO） | 部分（IR TCO） | 部分（IR TCO） | 部分（IR TCO） | 部分（IR TCO） | 部分（IR TCO） |
+| **内部调用 ABI** | 内部未取址 9–16B 聚合体双寄存器返回（绕过 hidden sret） | ✅（`RAX+RDX`） | ✅（`X0+X1`） | ⬜ | ⬜ | — | — | ⬜ | ⬜ | ⬜ |
+| **调用优化** | 叶子函数零影区精简序言 / 共享 IR 自尾递归消除（TCO） | ✅ | ✅ | 部分（IR TCO） | 部分（IR TCO） | 部分（IR TCO） | 部分（IR TCO） | 部分（IR TCO） | 部分（IR TCO） | 部分（IR TCO） |
 | **分支安全** | 超长条件分支松弛（防短跳位移溢出） | ✅ | ✅ | ✅ | ✅（`B` ±128MB） | —（结构化） | —（结构化） | ✅（`Bcc.W`） | ✅（`JAL`） | ✅（`JAL`） |
 | **硬件指令** | 浮点 `Sqrt` 硬件指令降级 | ✅ | ✅ | ✅ | ✅ | ✅ | `Math.sqrt` ✅ | ⬜ | ⬜ | ⬜ |
-| **硬件位运算** | `Clz`/`Ctz`/`Popcnt` 单指令发射 | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ |
+| **硬件位运算** | `Clz`/`Ctz`/`Popcnt`/`Rotl`/`Rotr` 单指令发射 | ✅ | ✅ | ⬜ | ⬜ | ✅ | ⬜ | ⬜ | ⬜ | ⬜ |
 | **底层原语** | 原子操作与内存屏障（`AtomicOp`/`Fence`，x64 SeqCst `xchg` + TSO 无栅栏读） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | **底层原语** | 内联汇编（`asm {}`） | ✅ | ✅ | ✅ | ✅ | — | — | ✅ | ✅ | ✅ |
 | **浮点回退** | 无 FPU 软浮点切换（`SoftFloat`） | — | — | — | — | — | — | ✅ | ✅ | ✅ |
