@@ -798,12 +798,15 @@ struct RtGcSpan {
 	pub elemSize: I64                 // size class bytes (16..4096) or large payload size
 	pub numElems: I64                 // 8192 / elemSize (1..512), or 1 for large span
 	pub freeCount: I64
+	pub bumpCursor: I64               // sequential bump index (< numElems for fresh spans)
 	pub allocCursor: I64              // bitmap word hint (0..7)
 	pub descCap: I64
 	pub sizeClass: I32                // 0..24, or -1 for large span
 	pub numPages: I32                 // 1 for normal, >=1 for large
+	pub elemShift: I32                // log2(elemSize) when power of 2, else -1
 	pub inClassList: Bool
 	pub isFreeSpan: Bool
+	pub freshBlackSpan: Bool          // claimed empty while gGcBlackAlloc != 0; no concurrent marker can write markBits
 	pub descs: ?**RtTypeDesc
 	pub allocBits: Array[U64, 8]
 	pub markBits: Array[U64, 8]
@@ -1199,6 +1202,30 @@ fun SpinUnlockRaw(lockPtr: *I64) {
 }
 
 @NoGC
+fun ElemShiftFor(sz: I64) -> I32 {
+	if sz > 0 && (sz & (sz - 1)) == 0 {
+		CtzU64(sz as U64) as I32
+	} else {
+		-1 as I32
+	}
+}
+
+@NoGC
+fun AtomicMarkBit(wordPtr: *U64, bitMask: U64) -> Bool {
+	unsafe {
+		let ip = wordPtr as *I64
+		for true {
+			let oldI = *ip
+			let oldU = oldI as U64
+			if (oldU & bitMask) != (0 as U64) { return false }
+			let newI = (oldU | bitMask) as I64
+			if LinNatAtomicCasI64(ip, oldI, newI) { return true }
+		}
+		false
+	}
+}
+
+@NoGC
 fun GcMarkPtr(payload: *CVoid) {
 	unsafe {
 		if ((payload as I64) == 0) { return }
@@ -1210,24 +1237,95 @@ fun GcMarkPtr(payload: *CVoid) {
 		if (*span).isFreeSpan { return }
 		if addr < (*span).base || addr >= (*span).limit { return }
 		let rel = (addr - (*span).base) as I64
-		let idx = if (*span).numElems == 1 { 0 } else { rel / (*span).elemSize }
+		let idx = if (*span).elemShift >= (0 as I32) {
+			rel >> ((*span).elemShift as I64)
+		} else if (*span).numElems == 1 {
+			0
+		} else {
+			rel / (*span).elemSize
+		}
 		if idx < 0 || idx >= (*span).numElems { return }
 		let w = idx >> 6
 		let bitMask = (1 as U64) << ((idx & 63) as U64)
 		if ((*span).allocBits[w] & bitMask) == (0 as U64) { return }
 		if ((*span).markBits[w] & bitMask) != (0 as U64) { return }
-		SpinLockRaw(&gGcMarkLock)
-		if ((*span).allocBits[w] & bitMask) != (0 as U64) && ((*span).markBits[w] & bitMask) == (0 as U64) {
-			(*span).markBits[w] = (*span).markBits[w] | bitMask
-			if let .Some(descs) = (*span).descs {
-				let desc = descs[idx]
-				if !((desc as I64) == 0) {
-					let objBase = (((*span).base + ((idx * (*span).elemSize) as U64)) as *CVoid)
+		if !AtomicMarkBit(&(*span).markBits[w], bitMask) { return }
+		if let .Some(descs) = (*span).descs {
+			let desc = descs[idx]
+			if !((desc as I64) == 0) && DescNeedsScan(desc) {
+				let objBase = if (*span).elemShift >= (0 as I32) {
+					(((*span).base + ((idx << ((*span).elemShift as I64)) as U64)) as *CVoid)
+				} else {
+					(((*span).base + ((idx * (*span).elemSize) as U64)) as *CVoid)
+				}
+				SpinLockRaw(&gGcMarkLock)
+				MarkWorkPush(objBase, desc)
+				SpinUnlockRaw(&gGcMarkLock)
+			}
+		}
+	}
+}
+
+@NoGC
+fun GcMarkPtrLocal(payload: *CVoid, localQ: *RtMarkWorkItem, localLen: *I64, lastPage: *U64, lastSpan: *?*RtGcSpan) {
+	unsafe {
+		if ((payload as I64) == 0) { return }
+		let addr = (payload as U64)
+		let pageKey = addr >> (13 as U64)
+		var spanOpt: ?*RtGcSpan = .None
+		if pageKey == *lastPage {
+			spanOpt = *lastSpan
+		} else {
+			spanOpt = PageMapLookup(addr)
+			*lastPage = pageKey
+			*lastSpan = spanOpt
+		}
+		let span = match spanOpt {
+			.Some(s) => s
+			.None => return
+		}
+		if (*span).isFreeSpan { return }
+		if addr < (*span).base || addr >= (*span).limit { return }
+		let rel = (addr - (*span).base) as I64
+		let idx = if (*span).elemShift >= (0 as I32) {
+			rel >> ((*span).elemShift as I64)
+		} else if (*span).numElems == 1 {
+			0
+		} else {
+			rel / (*span).elemSize
+		}
+		if idx < 0 || idx >= (*span).numElems { return }
+		let w = idx >> 6
+		let bitMask = (1 as U64) << ((idx & 63) as U64)
+		if ((*span).allocBits[w] & bitMask) == (0 as U64) { return }
+		if ((*span).markBits[w] & bitMask) != (0 as U64) { return }
+		if !AtomicMarkBit(&(*span).markBits[w], bitMask) { return }
+		if let .Some(descs) = (*span).descs {
+			let desc = descs[idx]
+			if !((desc as I64) == 0) && DescNeedsScan(desc) {
+				let objBase = if (*span).elemShift >= (0 as I32) {
+					(((*span).base + ((idx << ((*span).elemShift as I64)) as U64)) as *CVoid)
+				} else {
+					(((*span).base + ((idx * (*span).elemSize) as U64)) as *CVoid)
+				}
+				let cur = *localLen
+				if cur < 256 {
+					localQ[cur] = RtMarkWorkItem{ obj: objBase; desc: desc }
+					*localLen = cur + 1
+				} else {
+					// Flush half of localQ + new item to global mark stack under one lock
+					SpinLockRaw(&gGcMarkLock)
+					var fi: I64 = 128
+					for fi < 256 {
+						MarkWorkPush(localQ[fi].obj, localQ[fi].desc)
+						fi += 1
+					}
 					MarkWorkPush(objBase, desc)
+					SpinUnlockRaw(&gGcMarkLock)
+					*localLen = 128
 				}
 			}
 		}
-		SpinUnlockRaw(&gGcMarkLock)
 	}
 }
 
@@ -1235,22 +1333,27 @@ fun GcMarkPtr(payload: *CVoid) {
 fun DrainMarkWorkBatch(maxItems: I64) -> I64 {
 	unsafe {
 		var processed: I64 = 0
-		var batch: Array[RtMarkWorkItem, 64] = Array.Zero()
+		var localQ: Array[RtMarkWorkItem, 256] = Array.Zero()
+		var localLen: I64 = 0
+		var lastPage: U64 = 0 as U64
+		var lastSpan: ?*RtGcSpan = .None
+		let qPtr = localQ.AsPtr()
 		for maxItems <= 0 || processed < maxItems {
-			var count: I64 = 0
-			SpinLockRaw(&gGcMarkLock)
-			if let .Some(ms) = gMarkStack {
-				for count < 64 && gMarkStackLen > 0 {
-					gMarkStackLen -= 1
-					batch[count] = ms[gMarkStackLen]
-					count += 1
+			if localLen == 0 {
+				SpinLockRaw(&gGcMarkLock)
+				if let .Some(ms) = gMarkStack {
+					for localLen < 64 && gMarkStackLen > 0 {
+						gMarkStackLen -= 1
+						qPtr[localLen] = ms[gMarkStackLen]
+						localLen += 1
+					}
 				}
+				SpinUnlockRaw(&gGcMarkLock)
+				if localLen == 0 { break }
 			}
-			SpinUnlockRaw(&gGcMarkLock)
-			if count == 0 { break }
-			var bi: I64 = 0
-			for bi < count {
-				let item = batch[bi]
+			for localLen > 0 && (maxItems <= 0 || processed < maxItems) {
+				localLen -= 1
+				let item = qPtr[localLen]
 				let d = *item.desc
 				if let .Some(tr) = d.trace {
 					tr.Call(item.obj)
@@ -1261,13 +1364,21 @@ fun DrainMarkWorkBatch(maxItems: I64) -> I64 {
 					let pcnt = d.ptrCount as I64
 					for i < pcnt {
 						let off = offs[i] as I64
-						GcMarkPtr(*((base + off) as **CVoid))
+						GcMarkPtrLocal(*((base + off) as **CVoid), qPtr, &localLen, &lastPage, &lastSpan)
 						i += 1
 					}
 				}
-				bi += 1
+				processed += 1
 			}
-			processed += count
+		}
+		if localLen > 0 {
+			SpinLockRaw(&gGcMarkLock)
+			var fi: I64 = 0
+			for fi < localLen {
+				MarkWorkPush(qPtr[fi].obj, qPtr[fi].desc)
+				fi += 1
+			}
+			SpinUnlockRaw(&gGcMarkLock)
 		}
 		processed
 	}
@@ -1284,9 +1395,13 @@ pub fun LinGcWriteBarrier(slot: **CVoid, newVal: *CVoid) {
 	unsafe {
 		if !((slot as I64) == 0) {
 			let oldVal = *slot
-			GcMarkPtr(oldVal)
+			if !((oldVal as I64) == 0) {
+				GcMarkPtr(oldVal)
+			}
 		}
-		GcMarkPtr(newVal)
+		if !((newVal as I64) == 0) {
+			GcMarkPtr(newVal)
+		}
 	}
 }
 
@@ -2226,6 +2341,8 @@ fun SweepAllSpansLocked() {
 				w += 1
 			}
 			(*cur).freeCount = (*cur).numElems - liveInSpan
+			(*cur).bumpCursor = if liveInSpan == 0 { 0 } else { (*cur).numElems }
+			(*cur).freshBlackSpan = false
 			(*cur).allocCursor = 0
 			let sc = (*cur).sizeClass as I64
 			if liveInSpan == 0 {
@@ -2642,8 +2759,10 @@ fun PrepareSpanForClass(sp: *RtGcSpan, sc: I64, noScan: Bool) {
 			}
 		}
 		(*sp).elemSize = esz
+		(*sp).elemShift = ElemShiftFor(esz)
 		(*sp).numElems = ne
 		(*sp).freeCount = ne
+		(*sp).bumpCursor = 0
 		(*sp).allocCursor = 0
 		(*sp).sizeClass = cIdx as I32
 		var w: I64 = 0
@@ -2653,6 +2772,7 @@ fun PrepareSpanForClass(sp: *RtGcSpan, sc: I64, noScan: Bool) {
 			w += 1
 		}
 		(*sp).isFreeSpan = false
+		(*sp).freshBlackSpan = gGcBlackAlloc != 0
 		(*sp).classNext = gClassSpans[cIdx]
 		gClassSpans[cIdx] = .Some(sp)
 		(*sp).inClassList = true
@@ -2663,6 +2783,48 @@ fun PrepareSpanForClass(sp: *RtGcSpan, sc: I64, noScan: Bool) {
 fun SpanAllocSlot(sp: *RtGcSpan, desc: *RtTypeDesc) -> ?*CVoid {
 	unsafe {
 		let ne = (*sp).numElems
+		let bIdx = (*sp).bumpCursor
+		if bIdx < ne {
+			(*sp).bumpCursor = bIdx + 1
+			(*sp).freeCount -= 1
+			let esz = (*sp).elemSize
+			let ptr = (((*sp).base + ((bIdx * esz) as U64)) as *CVoid)
+			if esz == 16 {
+				let wp = ptr as *U64
+				wp[0] = 0 as U64
+				wp[1] = 0 as U64
+			} else if esz == 32 {
+				let wp = ptr as *U64
+				wp[0] = 0 as U64
+				wp[1] = 0 as U64
+				wp[2] = 0 as U64
+				wp[3] = 0 as U64
+			} else if esz <= 128 && (esz & 7) == 0 {
+				let wp = ptr as *U64
+				let nw = esz >> 3
+				var zi: I64 = 0
+				for zi < nw {
+					wp[zi] = 0 as U64
+					zi += 1
+				}
+			} else {
+				_ = c_memset(ptr, 0 as CInt, esz as CSize)
+			}
+			if let .Some(ds) = (*sp).descs {
+				ds[bIdx] = desc
+			}
+			let w = bIdx >> 6
+			let bitMask = (1 as U64) << ((bIdx & 63) as U64)
+			if gGcBlackAlloc != 0 {
+				if (*sp).freshBlackSpan {
+					(*sp).markBits[w] = (*sp).markBits[w] | bitMask
+				} else {
+					_ = AtomicMarkBit(&(*sp).markBits[w], bitMask)
+				}
+			}
+			(*sp).allocBits[w] = (*sp).allocBits[w] | bitMask
+			return .Some(ptr)
+		}
 		let nWords = (ne + 63) >> 6
 		var startW = (*sp).allocCursor
 		if startW < 0 || startW >= nWords { startW = 0 }
@@ -2693,14 +2855,10 @@ fun SpanAllocSlot(sp: *RtGcSpan, desc: *RtTypeDesc) -> ?*CVoid {
 				if let .Some(ds) = (*sp).descs {
 					ds[idx] = desc
 				}
-				if LinNatAtomicLoadI64(&gGcBlackAlloc) != 0 {
-					SpinLockRaw(&gGcMarkLock)
-					(*sp).markBits[w] = (*sp).markBits[w] | bitMask
-					(*sp).allocBits[w] = (*sp).allocBits[w] | bitMask
-					SpinUnlockRaw(&gGcMarkLock)
-				} else {
-					(*sp).allocBits[w] = (*sp).allocBits[w] | bitMask
+				if gGcBlackAlloc != 0 {
+					_ = AtomicMarkBit(&(*sp).markBits[w], bitMask)
 				}
+				(*sp).allocBits[w] = (*sp).allocBits[w] | bitMask
 				(*sp).freeCount -= 1
 				(*sp).allocCursor = w
 				return .Some(ptr)
@@ -2762,6 +2920,28 @@ fun GcAllocRaw(desc: *RtTypeDesc, payloadSize: CSize) -> *CVoid {
 	unsafe {
 		var psz = payloadSize as I64
 		if psz <= 0 { psz = 1 }
+		// Fast path: thread-local mcache allocation with zero FFI / lock overhead
+		if gHeapProfEnabled == 0 && psz <= 256 && gStwRequested == 0 {
+			if let .Some(th) = gTlsSelfThread {
+				if (*th).localAllocBytes < 65536 {
+					let sc = SizeClassFor(psz)
+					if sc >= 0 {
+						let noScan = !DescNeedsScan(desc)
+						let cIdx = sc * 2 + (if noScan { 1 } else { 0 })
+						if let .Some(lsp) = (*th).localSpans[cIdx] {
+							if (*lsp).freeCount > 0 {
+								if let .Some(outPtr) = SpanAllocSlot(lsp, desc) {
+									(*th).localAllocBytes += (*lsp).elemSize
+									(*th).localAllocCount += 1
+									return outPtr
+								}
+							}
+							(*th).localSpans[cIdx] = .None
+						}
+					}
+				}
+			}
+		}
 		GcMaybeTriggerBeforeAlloc(psz)
 
 		let sc = SizeClassFor(psz)
@@ -2799,6 +2979,7 @@ fun GcAllocRaw(desc: *RtTypeDesc, payloadSize: CSize) -> *CVoid {
 			(*sp).base = (mem as U64)
 			(*sp).limit = (mem as U64) + (bytes as U64)
 			(*sp).elemSize = psz
+			(*sp).elemShift = ElemShiftFor(psz)
 			(*sp).numElems = 1
 			(*sp).freeCount = 0
 			(*sp).sizeClass = -1 as I32
@@ -2896,6 +3077,59 @@ pub fun LinGcAlloc(desc: *RtTypeDesc) -> *CVoid {
 		var sz = if !((desc as I64) == 0) { (*desc).size as I64 } else { 0 }
 		if sz == 0 {
 			sz = 1
+		}
+		if gHeapProfEnabled == 0 && sz <= 128 && gStwRequested == 0 {
+			if let .Some(th) = gTlsSelfThread {
+				if (*th).localAllocBytes < 65536 {
+					let sc = (sz - 1) >> 4
+					let noScan = ((*desc).ptrCount as I64) == 0 && match (*desc).trace { .None => true; _ => false }
+					let cIdx = sc * 2 + (if noScan { 1 } else { 0 })
+					if let .Some(lsp) = (*th).localSpans[cIdx] {
+						let bIdx = (*lsp).bumpCursor
+						if bIdx < (*lsp).numElems {
+							(*lsp).bumpCursor = bIdx + 1
+							(*lsp).freeCount -= 1
+							let esz = (*lsp).elemSize
+							let ptr = (((*lsp).base + ((bIdx * esz) as U64)) as *CVoid)
+							if esz == 16 {
+								let wp = ptr as *U64
+								wp[0] = 0 as U64
+								wp[1] = 0 as U64
+							} else if esz == 32 {
+								let wp = ptr as *U64
+								wp[0] = 0 as U64
+								wp[1] = 0 as U64
+								wp[2] = 0 as U64
+								wp[3] = 0 as U64
+							} else {
+								let wp = ptr as *U64
+								let nw = esz >> 3
+								var zi: I64 = 0
+								for zi < nw {
+									wp[zi] = 0 as U64
+									zi += 1
+								}
+							}
+							if let .Some(ds) = (*lsp).descs {
+								ds[bIdx] = desc
+							}
+							let w = bIdx >> 6
+							let bitMask = (1 as U64) << ((bIdx & 63) as U64)
+							if gGcBlackAlloc != 0 {
+								if (*lsp).freshBlackSpan {
+									(*lsp).markBits[w] = (*lsp).markBits[w] | bitMask
+								} else {
+									_ = AtomicMarkBit(&(*lsp).markBits[w], bitMask)
+								}
+							}
+							(*lsp).allocBits[w] = (*lsp).allocBits[w] | bitMask
+							(*th).localAllocBytes += esz
+							(*th).localAllocCount += 1
+							return ptr
+						}
+					}
+				}
+			}
 		}
 		GcAllocRaw(desc, sz as CSize)
 	}
