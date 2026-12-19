@@ -110,6 +110,7 @@ echo "Installed Lin ${VERSION} to ${INSTALL_DIR}"
 case ":${PATH}:" in
   *":${INSTALL_DIR}/bin:"*) ;;
   *)
+    EXPORT_HOME="export LIN_HOME=\"${INSTALL_DIR}\""
     EXPORT_LINE="export PATH=\"${INSTALL_DIR}/bin:\$PATH\""
     PROFILE=""
     if [ "${LIN_NO_MODIFY_PATH:-0}" != "1" ]; then
@@ -125,8 +126,8 @@ case ":${PATH}:" in
       esac
       if [ -n "$PROFILE" ]; then
         if [ ! -f "$PROFILE" ] || ! grep -F "${INSTALL_DIR}/bin" "$PROFILE" >/dev/null 2>&1; then
-          printf '\n# Lin programming language\n%s\n' "$EXPORT_LINE" >> "$PROFILE"
-          echo "Added ${INSTALL_DIR}/bin to PATH in ${PROFILE}"
+          printf '\n# Lin programming language\n%s\n%s\n' "$EXPORT_HOME" "$EXPORT_LINE" >> "$PROFILE"
+          echo "Added LIN_HOME and ${INSTALL_DIR}/bin to ${PROFILE}"
         fi
       fi
     fi
@@ -136,6 +137,7 @@ case ":${PATH}:" in
       echo "  source \"${PROFILE}\""
     else
       echo "Add Lin to your PATH:"
+      echo "  ${EXPORT_HOME}"
       echo "  ${EXPORT_LINE}"
     fi
     ;;
