@@ -4326,10 +4326,304 @@ fun DevirtualizeLocalCalls(prog: ^IrProgram) {
 	}
 }
 
-/// Phase 1 Escape Analysis: converts small, non-loop, intra-function non-escaping
-/// `d = GcAlloc(sz, descSym)` allocations into stack `IrSlot`s (`SlotAddr` + `ZeroMem`),
-/// downgrading writes to plain `Store` (no GC write barrier) and re-running SROA.
+struct IrParamEscEdge {
+	pub callerFn: String
+	pub callerPi: I64
+	pub calleeFn: String
+	pub calleeAi: I64
+}
+
+/// Phase 2 Escape Analysis helper: computes per-function, per-parameter `noEscape` summary
+/// via interprocedural fixed-point propagation over `CallDirect` edges.
+fun ComputeParamNoEscapeSummary(prog: ^IrProgram) -> Map[String, List[Bool]] {
+	let summary: Map[String, List[Bool]] = [:]
+	let edges: List[IrParamEscEdge] = []
+	let analyzedFuncs: Set[String] = []
+
+	for fn in prog.funcs {
+		if !fn.isBodyLowered || fn.isNaked || fn.isVarArg || fn.blocks.Len() == 0 { continue }
+		if fn.name.StartsWith("lin_") || fn.name.StartsWith("__lin_") { continue }
+		let nP = fn.params.Len()
+		if nP == 0 { continue }
+		var hasPtrParam = false
+		for p in fn.params {
+			let isPtrLike = match p.kind { .Ref => true; .Ptr => true; _ => false }
+			if isPtrLike && !p.isVar && p.slotId >= 0 {
+				hasPtrParam = true
+				break
+			}
+		}
+		if !hasPtrParam { continue }
+		analyzedFuncs.Add(fn.name)
+	}
+
+	for fn in prog.funcs {
+		if !analyzedFuncs.Has(fn.name) { continue }
+		let nP = fn.params.Len()
+		let nV = fn.vregs.Len()
+		let nS = fn.slots.Len()
+		let pNoEsc: List[Bool] = []
+		let slotToParam: List[I64] = []
+		var k = 0
+		for k < nS { slotToParam.Push(-1); k += 1 }
+		var pi = 0
+		for pi < nP {
+			let p = fn.params[pi]
+			let isPtrLike = match p.kind { .Ref => true; .Ptr => true; _ => false }
+			if isPtrLike && !p.isVar && p.slotId >= 0 && p.slotId < nS {
+				pNoEsc.Push(true)
+				slotToParam[p.slotId] = pi
+			} else {
+				pNoEsc.Push(false)
+			}
+			pi += 1
+		}
+		if nV == 0 {
+			summary.Set(fn.name, pNoEsc)
+			continue
+		}
+
+		let defCnt: List[I64] = []
+		let addrParamSlot: List[I64] = []
+		let vParam: List[I64] = []
+		k = 0
+		for k < nV {
+			defCnt.Push(0)
+			addrParamSlot.Push(-1)
+			vParam.Push(-1)
+			k += 1
+		}
+		for blk in fn.blocks {
+			for inst in blk.insts {
+				let d = IrInstDefVReg(inst)
+				if d >= 0 && d < nV { defCnt[d] = defCnt[d] + 1 }
+				match inst {
+					.SlotAddr(sd, sid) => {
+						if sd >= 0 && sd < nV && sid >= 0 && sid < nS && slotToParam[sid] >= 0 {
+							addrParamSlot[sd] = slotToParam[sid]
+						}
+					}
+					_ => {}
+				}
+			}
+		}
+
+		// Seed vParam from Loads of param slots; if a param SlotAddr escapes into anything else, mark that param escaped
+		for blk in fn.blocks {
+			for inst in blk.insts {
+				match inst {
+					.Load(d, a, off, _, _) => {
+						if a >= 0 && a < nV && addrParamSlot[a] >= 0 {
+							let pIdx = addrParamSlot[a]
+							if off == 0 && d >= 0 && d < nV && defCnt[d] == 1 {
+								if vParam[d] < 0 { vParam[d] = pIdx } else if vParam[d] != pIdx { pNoEsc[pIdx] = false; pNoEsc[vParam[d]] = false }
+							} else {
+								pNoEsc[pIdx] = false
+							}
+						}
+					}
+					.GcLoad(d, a, off, _, _) => {
+						if a >= 0 && a < nV && addrParamSlot[a] >= 0 {
+							let pIdx = addrParamSlot[a]
+							if off == 0 && d >= 0 && d < nV && defCnt[d] == 1 {
+								if vParam[d] < 0 { vParam[d] = pIdx } else if vParam[d] != pIdx { pNoEsc[pIdx] = false; pNoEsc[vParam[d]] = false }
+							} else {
+								pNoEsc[pIdx] = false
+							}
+						}
+					}
+					.RawLoad(d, a, off, _, _) => {
+						if a >= 0 && a < nV && addrParamSlot[a] >= 0 {
+							let pIdx = addrParamSlot[a]
+							if off == 0 && d >= 0 && d < nV && defCnt[d] == 1 {
+								if vParam[d] < 0 { vParam[d] = pIdx } else if vParam[d] != pIdx { pNoEsc[pIdx] = false; pNoEsc[vParam[d]] = false }
+							} else {
+								pNoEsc[pIdx] = false
+							}
+						}
+					}
+					.SlotAddr(_, _) => {}
+					_ => {
+						// Any other read of a param's SlotAddr vreg means its address escaped or was overwritten
+						let chkAddr = (v: I64) => {
+							if v >= 0 && v < nV && addrParamSlot[v] >= 0 { pNoEsc[addrParamSlot[v]] = false }
+						}
+						match inst {
+							.Store(a, _, s, _, _) => { chkAddr(a); chkAddr(s) }
+							.GcStore(a, _, s, _, _) => { chkAddr(a); chkAddr(s) }
+							.RawStore(a, _, s, _, _) => { chkAddr(a); chkAddr(s) }
+							.Move(_, s, _, _) => chkAddr(s)
+							.Cast(_, s, _, _) => chkAddr(s)
+							.FieldAddr(_, b, _) => chkAddr(b)
+							.IndexAddr(_, b, ix, _) => { chkAddr(b); chkAddr(ix) }
+							.CopyMem(d, s, _) => { chkAddr(d); chkAddr(s) }
+							.ZeroMem(a, _) => chkAddr(a)
+							.CallDirect(_, _, args, _, _) => { for a in args { chkAddr(a) } }
+							.CallExtern(_, _, _, args, _, _, _, _) => { for a in args { chkAddr(a) } }
+							.CallIndirect(_, fv, args, _, _, _) => { chkAddr(fv); for a in args { chkAddr(a) } }
+							.CallDyn(_, dv, _, args, _, _) => { chkAddr(dv); for a in args { chkAddr(a) } }
+							.MakeClosure(_, _, env) => chkAddr(env)
+							.MakeDynBox(_, dp, _) => chkAddr(dp)
+							.BinOp(_, _, l, r, _) => { chkAddr(l); chkAddr(r) }
+							.Cmp(_, _, l, r, _) => { chkAddr(l); chkAddr(r) }
+							.UnaryOp(_, _, s, _) => chkAddr(s)
+							.AtomicOp(_, _, p, v, ex, _) => { chkAddr(p); chkAddr(v); chkAddr(ex) }
+							_ => {}
+						}
+					}
+				}
+			}
+		}
+
+		// Propagate vParam through Move / pointer-Cast / FieldAddr / IndexAddr
+		var pChanged = true
+		for pChanged {
+			pChanged = false
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.Move(d, s, _, _) => {
+							if s >= 0 && s < nV && vParam[s] >= 0 {
+								let pIdx = vParam[s]
+								if d >= 0 && d < nV && defCnt[d] == 1 {
+									if vParam[d] < 0 { vParam[d] = pIdx; pChanged = true } else if vParam[d] != pIdx { pNoEsc[pIdx] = false; pNoEsc[vParam[d]] = false }
+								} else {
+									pNoEsc[pIdx] = false
+								}
+							}
+						}
+						.Cast(d, s, _, toK) => {
+							if s >= 0 && s < nV && vParam[s] >= 0 {
+								let pIdx = vParam[s]
+								let ptrLike = match toK { .Ref => true; .Ptr => true; _ => false }
+								if ptrLike && d >= 0 && d < nV && defCnt[d] == 1 {
+									if vParam[d] < 0 { vParam[d] = pIdx; pChanged = true } else if vParam[d] != pIdx { pNoEsc[pIdx] = false; pNoEsc[vParam[d]] = false }
+								} else {
+									pNoEsc[pIdx] = false
+								}
+							}
+						}
+						.FieldAddr(d, b, _) => {
+							if b >= 0 && b < nV && vParam[b] >= 0 {
+								let pIdx = vParam[b]
+								if d >= 0 && d < nV && defCnt[d] == 1 {
+									if vParam[d] < 0 { vParam[d] = pIdx; pChanged = true } else if vParam[d] != pIdx { pNoEsc[pIdx] = false; pNoEsc[vParam[d]] = false }
+								} else {
+									pNoEsc[pIdx] = false
+								}
+							}
+						}
+						.IndexAddr(d, b, ix, _) => {
+							if ix >= 0 && ix < nV && vParam[ix] >= 0 { pNoEsc[vParam[ix]] = false }
+							if b >= 0 && b < nV && vParam[b] >= 0 {
+								let pIdx = vParam[b]
+								if d >= 0 && d < nV && defCnt[d] == 1 {
+									if vParam[d] < 0 { vParam[d] = pIdx; pChanged = true } else if vParam[d] != pIdx { pNoEsc[pIdx] = false; pNoEsc[vParam[d]] = false }
+								} else {
+									pNoEsc[pIdx] = false
+								}
+							}
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+
+		// Inspect all uses of vParam for direct escape or CallDirect propagation
+		let markPEsc = (v: I64) => {
+			if v >= 0 && v < nV && vParam[v] >= 0 {
+				pNoEsc[vParam[v]] = false
+			}
+		}
+		for blk in fn.blocks {
+			for inst in blk.insts {
+				match inst {
+					.Load(_, _, _, _, _) => {}
+					.GcLoad(_, _, _, _, _) => {}
+					.RawLoad(_, _, _, _, _) => {}
+					.ZeroMem(_, _) => {}
+					.CopyMem(_, _, _) => {}
+					.Move(_, _, _, _) => {}
+					.Cast(_, _, _, _) => {}
+					.FieldAddr(_, _, _) => {}
+					.IndexAddr(_, _, ix, _) => markPEsc(ix)
+					.Store(_, _, s, _, _) => markPEsc(s)
+					.GcStore(_, _, s, _, _) => markPEsc(s)
+					.RawStore(_, _, s, _, _) => markPEsc(s)
+					.BinOp(_, _, l, r, _) => { markPEsc(l); markPEsc(r) }
+					.Cmp(_, _, l, r, _) => { markPEsc(l); markPEsc(r) }
+					.UnaryOp(_, _, s, _) => markPEsc(s)
+					.CallDirect(_, sym, args, _, _) => {
+						var ai = 0
+						for ai < args.Len() {
+							let av = args[ai]
+							if av >= 0 && av < nV && vParam[av] >= 0 {
+								let pIdx = vParam[av]
+								if analyzedFuncs.Has(sym) {
+									edges.Push(IrParamEscEdge{ callerFn: fn.name; callerPi: pIdx; calleeFn: sym; calleeAi: ai })
+								} else {
+									pNoEsc[pIdx] = false
+								}
+							}
+							ai += 1
+						}
+					}
+					.CallExtern(_, _, _, args, _, _, _, _) => { for a in args { markPEsc(a) } }
+					.CallIndirect(_, fv, args, _, _, _) => { markPEsc(fv); for a in args { markPEsc(a) } }
+					.CallDyn(_, dv, _, args, _, _) => { markPEsc(dv); for a in args { markPEsc(a) } }
+					.MakeClosure(_, _, env) => markPEsc(env)
+					.MakeDynBox(_, dp, _) => markPEsc(dp)
+					.DynIsType(_, dv, _) => markPEsc(dv)
+					.DynDowncast(_, dv, _, _, _) => markPEsc(dv)
+					.PinEnter(r) => markPEsc(r)
+					.PinExit(r) => markPEsc(r)
+					.DeferPush(_, env, _) => markPEsc(env)
+					.DeferRunUntil(mr) => markPEsc(mr)
+					.RecoverCall(_, _, env, _, _) => markPEsc(env)
+					.Panic(mr) => markPEsc(mr)
+					.AtomicOp(_, _, p, v, ex, _) => { markPEsc(p); markPEsc(v); markPEsc(ex) }
+					.InlineAsm(_, _) => {
+						var zp = 0
+						for zp < pNoEsc.Len() { pNoEsc[zp] = false; zp += 1 }
+					}
+					_ => {}
+				}
+			}
+			match blk.term {
+				.CondBr(c, _, _) => markPEsc(c)
+				.Switch(v, _, _, _) => markPEsc(v)
+				.Ret(hv, rv) => { if hv { markPEsc(rv) } }
+				_ => {}
+			}
+		}
+		summary.Set(fn.name, pNoEsc)
+	}
+
+	// Fixed-point backward propagation of escape across CallDirect edges
+	var changed = true
+	for changed {
+		changed = false
+		for e in edges {
+			let cList = summary.GetOr(e.callerFn, [])
+			if e.callerPi >= 0 && e.callerPi < cList.Len() && cList[e.callerPi] {
+				let tList = summary.GetOr(e.calleeFn, [])
+				if e.calleeAi < 0 || e.calleeAi >= tList.Len() || !tList[e.calleeAi] {
+					cList[e.callerPi] = false
+					changed = true
+				}
+			}
+		}
+	}
+	summary
+}
+
+/// Phase 1 + Phase 2 Escape Analysis: converts small, non-loop, non-escaping
+/// `d = GcAlloc(sz, descSym)` allocations (including those passed only to non-escaping
+/// callee parameters) into stack `IrSlot`s (`SlotAddr` + `ZeroMem`), downgrading local
+/// writes to plain `Store` (no GC write barrier) and re-running SROA.
 fun StackAllocateNonEscapingBoxes(prog: ^IrProgram) {
+	let paramNoEsc = ComputeParamNoEscapeSummary(prog)
 	let descToLayoutId: Map[String, I64] = [:]
 	var li = 0
 	for li < prog.layouts.Len() {
@@ -4524,7 +4818,16 @@ fun StackAllocateNonEscapingBoxes(prog: ^IrProgram) {
 					.BinOp(_, _, l, r, _) => { markEsc(l); markEsc(r) }
 					.Cmp(_, _, l, r, _) => { markEsc(l); markEsc(r) }
 					.UnaryOp(_, _, s, _) => markEsc(s)
-					.CallDirect(_, _, args, _, _) => { for a in args { markEsc(a) } }
+					.CallDirect(_, sym, args, _, _) => {
+						let calleeNoEsc = paramNoEsc.GetOr(sym, [])
+						var ai = 0
+						for ai < args.Len() {
+							if ai >= calleeNoEsc.Len() || !calleeNoEsc[ai] {
+								markEsc(args[ai])
+							}
+							ai += 1
+						}
+					}
 					.CallExtern(_, _, _, args, _, _, _, _) => { for a in args { markEsc(a) } }
 					.CallIndirect(_, fv, args, _, _, _) => { markEsc(fv); for a in args { markEsc(a) } }
 					.CallDyn(_, dv, _, args, _, _) => { markEsc(dv); for a in args { markEsc(a) } }

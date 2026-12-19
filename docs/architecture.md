@@ -74,7 +74,7 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | **循环优化（LICM）** | 自然循环不变量外提（纯计算与只读 `lin_list_len`/`lin_str_len`）与归纳变量强度削减 | 部分 | `compiler/ir/ir_opt.lin`（LICM 已落地，强度削减待补） |
 | **边界检查消除（BCE）** | 常量下标、同块去重与规范 `+1` 归纳变量循环（含元素写入与外层非负传递如 `j = i + 1`）越界检查消除 | ✅ | `compiler/ir/ir_opt.lin`（`EliminateRedundantBoundsChecks`） |
 | **自尾递归优化（TCO）** | 标量参数自尾递归自动转为入口循环（全平台 9 后端共享，消除递归栈帧与调用开销） | ✅ | `compiler/ir/ir_opt.lin`（`EliminateSelfTailRecursion`） |
-| **逃逸分析（EA）** | Phase 1：函数内非循环、未逃逸小 `box T`（`<= 256B`）转栈槽分配 + 去写屏障 + SROA 联动（跨函数只读摘要待续） | 部分 | `compiler/ir/ir_opt.lin`（`StackAllocateNonEscapingBoxes`） |
+| **逃逸分析（EA）** | Phase 1+2：函数内及跨 `CallDirect` 参数不逃逸摘要的未逃逸小 `box T`（`<= 256B`）转栈槽分配 + 去写屏障 + SROA 联动 | 部分 | `compiler/ir/ir_opt.lin`（`ComputeParamNoEscapeSummary`、`StackAllocateNonEscapingBoxes`） |
 | **死存储/写屏障消除** | 同块覆盖写 DSE 与新分配未跨 Safepoint 对象的安全 GC 写屏障消除 | ✅ | `compiler/ir/ir_opt.lin`（`EliminateDeadStoresAndWriteBarriers`） |
 | **位运算内联改写** | `core.bits`（`Clz`/`Ctz`/`Popcnt`/`Rotl`/`Rotr`）降级为专用 IR 节点 | ✅ | `compiler/ir/ir.lin`（配合 x64/ARM64/WASM32 硬件发射） |
 
