@@ -295,7 +295,13 @@ struct Resolution {
 	changed: Bool
 }
 
-fun PreSolveIndexedDeps(dir: String, m: Manifest, spec: target.TargetSpec, rootsIn: List[DepSpec], lock: Map[String, LockEntry], update: Bool) -> ?Map[String, IndexEntry] {
+fun ShouldUpdateEntry(alias: String, pkg: String, update: Bool, updatePkgs: Set[String]) -> Bool {
+	if !update { return false }
+	if updatePkgs.Len() == 0 { return true }
+	updatePkgs.Has(alias) || (pkg != "" && updatePkgs.Has(pkg))
+}
+
+fun PreSolveIndexedDeps(dir: String, m: Manifest, spec: target.TargetSpec, rootsIn: List[DepSpec], lock: Map[String, LockEntry], update: Bool, updatePkgs: Set[String]) -> ?Map[String, IndexEntry] {
 	let roots: List[SolverDep] = []
 	let rootPkgs: Set[String] = []
 	let queuePkg: List[String] = []
@@ -391,9 +397,9 @@ fun PreSolveIndexedDeps(dir: String, m: Manifest, spec: target.TargetSpec, roots
 	}
 
 	let preferred: Map[String, String] = [:]
-	if !update {
-		for lname, lentry in lock {
-			if lentry.pkg != "" && lentry.version != "" {
+	for lname, lentry in lock {
+		if lentry.pkg != "" && lentry.version != "" {
+			if !ShouldUpdateEntry(lname, lentry.pkg, update, updatePkgs) {
 				preferred.Set(lname, lentry.version)
 			}
 		}
@@ -415,14 +421,34 @@ fun PreSolveIndexedDeps(dir: String, m: Manifest, spec: target.TargetSpec, roots
 }
 
 fun ResolveDependencies(dir: String, m: Manifest, spec: target.TargetSpec, update: Bool) -> ?Resolution {
+	ResolveDependenciesFiltered(dir, m, spec, update, [])
+}
+
+fun ResolveDependenciesFiltered(dir: String, m: Manifest, spec: target.TargetSpec, update: Bool, updatePkgs: Set[String]) -> ?Resolution {
 	if m.dependencyError != "" { Println(diag.NewDiag(.PKG001, m.dependencyError).FormatHeader()); return .None }
 	let paths: Map[String, String] = [:]
 	let versions: Map[String, String] = [:]
 	let reqsByName: Map[String, List[String]] = [:]
+	let activeNames: Set[String] = []
 	let pending: List[DepSpec] = []
 	for _, root in m.DepSpecsForTarget(spec) { pending.Push(root) }
-	if pending.Len() == 0 { return .Some(Resolution{ paths: paths; versions: versions; lock: [:]; changed: false }) }
 	let lock = LoadLockfile(dir)
+	if pending.Len() == 0 {
+		// Prune stale lin.lock entries when all dependencies were removed from lin.toml
+		var hasTargetOnly = false
+		let kept: Map[String, LockEntry] = [:]
+		for grp in m.targetDeps {
+			for tk, _ in grp.depSpecs {
+				if lock.Has(tk) {
+					kept.Set(tk, lock.GetOr(tk, EmptyLockEntry()))
+					hasTargetOnly = true
+				}
+			}
+		}
+		let pruned = kept.Len() != lock.Len()
+		_ = hasTargetOnly
+		return .Some(Resolution{ paths: paths; versions: versions; lock: kept; changed: pruned })
+	}
 	var needIndexSolve = false
 	for dep in pending {
 		if !dep.IsIndex() { continue }
@@ -439,7 +465,7 @@ fun ResolveDependencies(dir: String, m: Manifest, spec: target.TargetSpec, updat
 		}
 	}
 	let preSolved: Map[String, IndexEntry] = if needIndexSolve {
-		match PreSolveIndexedDeps(dir, m, spec, pending, lock, update) {
+		match PreSolveIndexedDeps(dir, m, spec, pending, lock, update, updatePkgs) {
 			.Some(s) => s
 			.None => return .None
 		}
@@ -452,6 +478,7 @@ fun ResolveDependencies(dir: String, m: Manifest, spec: target.TargetSpec, updat
 		let dep = pending[cursor]
 		cursor += 1
 		let name = dep.name
+		activeNames.Add(name)
 		// Lin imports have one binding per alias. When a diamond dependency introduces
 		// an additional version constraint on an already-selected indexed package, narrow
 		// the selection to the highest release satisfying the intersection of all constraints.
@@ -537,11 +564,12 @@ fun ResolveDependencies(dir: String, m: Manifest, spec: target.TargetSpec, updat
 		let old = lock.GetOr(name, EmptyLockEntry())
 		var item = LockEntry{ name: name; git: dep.git; requested: dep.RequestedRef(); rev: ""; subdir: dep.subdir }
 		var ref = dep.CheckoutRef()
+		let depUpdate = ShouldUpdateEntry(name, if dep.pkg != "" { dep.pkg } else { old.pkg }, update, updatePkgs)
 		if dep.IsIndex() {
 			let entry = if preSolved.Has(name) {
 				preSolved.GetOr(name, EmptyIndexEntry())
 			} else {
-				match SelectIndexedSource(dir, m, dep, old, update) {
+				match SelectIndexedSource(dir, m, dep, old, depUpdate) {
 					.Some(e) => e
 					.None => {
 						Println(diag.NewDiag(.PKG005, "failed to resolve from index: " + dep.pkg + "@" + dep.version).FormatHeader())
@@ -560,7 +588,7 @@ fun ResolveDependencies(dir: String, m: Manifest, spec: target.TargetSpec, updat
 			item.git = entry.git
 			item.subdir = entry.subdir
 			ref = entry.rev
-		} else if !update && old.git == dep.git && old.requested == item.requested && ValidCommit(old.rev) {
+		} else if !depUpdate && old.git == dep.git && old.requested == item.requested && ValidCommit(old.rev) {
 			ref = old.rev
 		}
 		let badRef = if dep.IsIndex() { !ValidCommit(ref) } else { !SafeArgument(item.requested) }
@@ -603,11 +631,28 @@ fun ResolveDependencies(dir: String, m: Manifest, spec: target.TargetSpec, updat
 			lock.Set(name, item)
 		}
 	}
-	.Some(Resolution{ paths: paths; versions: versions; lock: lock; changed: changed })
+	// Prune orphan lock entries not referenced by active deps or other-target declarations
+	let otherTargetNames: Set[String] = []
+	for grp in m.targetDeps {
+		for tk, _ in grp.depSpecs { otherTargetNames.Add(tk) }
+	}
+	let prunedLock: Map[String, LockEntry] = [:]
+	for k, v in lock {
+		if activeNames.Has(k) || otherTargetNames.Has(k) {
+			prunedLock.Set(k, v)
+		} else {
+			changed = true
+		}
+	}
+	.Some(Resolution{ paths: paths; versions: versions; lock: prunedLock; changed: changed })
 }
 
 pub fun ResolveManifestDeps(dir: String, m: Manifest, spec: target.TargetSpec, update: Bool) -> ?Map[String, String] {
-	let plan = match ResolveDependencies(dir, m, spec, update) {
+	ResolveManifestDepsFiltered(dir, m, spec, update, [])
+}
+
+pub fun ResolveManifestDepsFiltered(dir: String, m: Manifest, spec: target.TargetSpec, update: Bool, updatePkgs: Set[String]) -> ?Map[String, String] {
+	let plan = match ResolveDependenciesFiltered(dir, m, spec, update, updatePkgs) {
 		.Some(p) => p
 		.None => return .None
 	}
