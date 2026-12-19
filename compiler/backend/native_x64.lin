@@ -74,6 +74,11 @@ struct NatJumpPatch {
 	pub targetBlock: I64
 }
 
+struct NatJumpTable {
+	pub leaPatchOff: I64
+	pub targets: List[I64]
+}
+
 @When(BuildTarget.ARCH != .Wasm32)
 @Extern("lin_list_append_bytes")
 fun nat_list_append_bytes(dst: List[U8], src: *U8, n: I64)
@@ -3350,6 +3355,7 @@ def NatLinker {
 
 		let blockOffsets: List[I64] = []
 		let jumpPatches: List[NatJumpPatch] = []
+		let jumpTables: List[NatJumpTable] = []
 
 		// Precompute single-def stack SlotAddr offsets so IndexAddr can fuse into [rbp + slotOff + idx*scale]
 		let nVRegs = fn.vregs.Len()
@@ -4744,23 +4750,86 @@ def NatLinker {
 					}
 				}
 				.Switch(v, vals, blks, defB) => {
-					let vReg = self.LoadVRegToGpr(plan, v, REG_RAX)
-					var ci = 0
-					for ci < vals.Len() {
-						let cv = vals[ci]
-						if cv >= -2147483648 && cv <= 2147483647 {
-							self.assem.CmpRI32(vReg, cv)
-						} else {
-							self.assem.MovRI64(REG_R10, cv)
-							self.assem.CmpRR(vReg, REG_R10)
+					var useJumpTable = false
+					var minV: I64 = 0
+					var maxV: I64 = 0
+					if vals.Len() >= 5 && vals.Len() == blks.Len() {
+						minV = vals[0]
+						maxV = vals[0]
+						var scanI = 1
+						for scanI < vals.Len() {
+							let cv = vals[scanI]
+							if cv < minV { minV = cv }
+							if cv > maxV { maxV = cv }
+							scanI += 1
 						}
-						let pEq = self.assem.JccRel32Placeholder(4)
-						jumpPatches.Push(NatJumpPatch{ patchOff: pEq; targetBlock: blks[ci] })
-						ci += 1
+						let span = maxV - minV + 1
+						if minV >= -2147483647 && maxV <= 2147483647 && span >= 5 && span <= 256 && span <= vals.Len() * 2 + 8 {
+							useJumpTable = true
+						}
 					}
-					if defB != curBlkIdx + 1 {
-						let pDef = self.assem.JmpRel32Placeholder()
+					if useJumpTable {
+						let span = maxV - minV + 1
+						let targets: List[I64] = []
+						let filled: List[Bool] = []
+						var ti = 0
+						for ti < span {
+							targets.Push(defB)
+							filled.Push(false)
+							ti += 1
+						}
+						var ci = 0
+						for ci < vals.Len() {
+							let idx = vals[ci] - minV
+							if idx >= 0 && idx < span && !filled[idx] {
+								targets[idx] = blks[ci]
+								filled[idx] = true
+							}
+							ci += 1
+						}
+						self.LoadVRegForced(plan, v, REG_RAX)
+						if minV != 0 {
+							self.assem.SubRI32(REG_RAX, minV)
+						}
+						self.assem.CmpRI32(REG_RAX, span - 1)
+						let pDef = self.assem.JccRel32Placeholder(7) // JA (unsigned > span - 1)
 						jumpPatches.Push(NatJumpPatch{ patchOff: pDef; targetBlock: defB })
+						// lea r10, [rip + tableBase]
+						self.assem.code.Emit8(0x4C)
+						self.assem.code.Emit8(0x8D)
+						self.assem.code.Emit8(0x15)
+						let leaPatchOff = self.assem.code.Len()
+						self.assem.code.Emit32LE(0)
+						// movsxd r11, dword ptr [r10 + rax*4]
+						self.assem.code.Emit8(0x4D)
+						self.assem.code.Emit8(0x63)
+						self.assem.code.Emit8(0x1C)
+						self.assem.code.Emit8(0x82)
+						// add r10, r11; jmp r10
+						self.assem.AddRR(REG_R10, REG_R11)
+						self.assem.code.Emit8(0x41)
+						self.assem.code.Emit8(0xFF)
+						self.assem.code.Emit8(0xE2)
+						jumpTables.Push(NatJumpTable{ leaPatchOff: leaPatchOff; targets: targets })
+					} else {
+						let vReg = self.LoadVRegToGpr(plan, v, REG_RAX)
+						var ci = 0
+						for ci < vals.Len() {
+							let cv = vals[ci]
+							if cv >= -2147483648 && cv <= 2147483647 {
+								self.assem.CmpRI32(vReg, cv)
+							} else {
+								self.assem.MovRI64(REG_R10, cv)
+								self.assem.CmpRR(vReg, REG_R10)
+							}
+							let pEq = self.assem.JccRel32Placeholder(4)
+							jumpPatches.Push(NatJumpPatch{ patchOff: pEq; targetBlock: blks[ci] })
+							ci += 1
+						}
+						if defB != curBlkIdx + 1 {
+							let pDef = self.assem.JmpRel32Placeholder()
+							jumpPatches.Push(NatJumpPatch{ patchOff: pDef; targetBlock: defB })
+						}
 					}
 				}
 				.Ret(hv, vr) => {
@@ -4821,6 +4890,16 @@ def NatLinker {
 				let targetOff = blockOffsets[jp.targetBlock]
 				let rel = targetOff - (jp.patchOff + 4)
 				self.assem.code.Patch32LE(jp.patchOff, rel)
+			}
+		}
+		// Emit PC-relative dense Switch jump tables after function body
+		for jt in jumpTables {
+			self.assem.code.AlignTo(4, 0xCC)
+			let tableBase = self.assem.code.Len()
+			self.assem.code.Patch32LE(jt.leaPatchOff, tableBase - (jt.leaPatchOff + 4))
+			for tb in jt.targets {
+				let targetOff = if tb >= 0 && tb < blockOffsets.Len() { blockOffsets[tb] } else { tableBase }
+				self.assem.code.Emit32LE(targetOff - tableBase)
 			}
 		}
 		self.stackFuncs[funcIdx].endOff = self.assem.code.Len()

@@ -1771,6 +1771,430 @@ fun EliminateSelfTailRecursion(fn: ^IrFunc) {
 	}
 }
 
+fun EliminateLocalCommonSubexprs(fn: ^IrFunc) {
+	let nV = fn.vregs.Len()
+	if nV == 0 { return }
+	let defCnt: List[I64] = []
+	var vi = 0
+	for vi < nV { defCnt.Push(0); vi += 1 }
+	for blk in fn.blocks {
+		for inst in blk.insts {
+			let d = IrInstDefVReg(inst)
+			if d >= 0 && d < nV { defCnt[d] = defCnt[d] + 1 }
+		}
+	}
+	let copyOf: List[I64] = []
+	let dirtyCopies: List[I64] = []
+	vi = 0
+	for vi < nV { copyOf.Push(-1); vi += 1 }
+
+	for blk in fn.blocks {
+		if blk.insts.Len() < 4 { continue }
+		for dc in dirtyCopies { copyOf[dc] = -1 }
+		dirtyCopies.Clear()
+		let exprMap: Map[String, I64] = [:]
+		let out: List[IrInst] = []
+		var blkChanged = false
+
+		for rawInst in blk.insts {
+			let inst = if dirtyCopies.Len() > 0 { IrRewriteUses(rawInst, copyOf) } else { rawInst }
+			let d = IrInstDefVReg(inst)
+			var key = ""
+			if d >= 0 && d < nV && defCnt[d] == 1 {
+				match inst {
+					.ConstInt(_, v, k) => { key = "CI:${IrKindCode(k)}:${v}" }
+					.ConstBool(_, b) => { key = if b { "CB:1" } else { "CB:0" } }
+					.ConstNull(_, k) => { key = "CN:${IrKindCode(k)}" }
+					.SlotAddr(_, sid) => { key = "SA:${sid}" }
+					.FieldAddr(_, b, off) => {
+						if b >= 0 && b < nV && defCnt[b] == 1 {
+							key = "FA:${b}:${off}"
+						}
+					}
+					.BinOp(_, op, l, r, k) => {
+						if op != "/" && op != "%" && l >= 0 && l < nV && r >= 0 && r < nV && defCnt[l] == 1 && defCnt[r] == 1 {
+							let isComm = op == "+" || op == "*" || op == "&" || op == "|" || op == "^" || op == "==" || op == "!="
+							let a = if isComm && r < l { r } else { l }
+							let b = if isComm && r < l { l } else { r }
+							key = "BO:${op}:${IrKindCode(k)}:${a}:${b}"
+						}
+					}
+					.UnaryOp(_, op, s, k) => {
+						if s >= 0 && s < nV && defCnt[s] == 1 {
+							key = "UO:${op}:${IrKindCode(k)}:${s}"
+						}
+					}
+					.Cmp(_, op, l, r, k) => {
+						if l >= 0 && l < nV && r >= 0 && r < nV && defCnt[l] == 1 && defCnt[r] == 1 {
+							let isComm = op == "==" || op == "!="
+							let a = if isComm && r < l { r } else { l }
+							let b = if isComm && r < l { l } else { r }
+							key = "CM:${op}:${IrKindCode(k)}:${a}:${b}"
+						}
+					}
+					.Cast(_, s, fk, tk) => {
+						if s >= 0 && s < nV && defCnt[s] == 1 {
+							key = "CA:${IrKindCode(fk)}:${IrKindCode(tk)}:${s}"
+						}
+					}
+					_ => {}
+				}
+			}
+			if key != "" {
+				if exprMap.Has(key) {
+					let prev = exprMap.GetOr(key, -1)
+					if prev >= 0 && prev < nV && prev != d {
+						let vd = fn.vregs[d]
+						let vp = fn.vregs[prev]
+						if vd.size == vp.size && IrKindCode(vd.kind) == IrKindCode(vp.kind) {
+							if copyOf[d] < 0 { dirtyCopies.Push(d) }
+							copyOf[d] = prev
+							out.Push(IrInst.Move(d, prev, vd.kind, vd.size))
+							blkChanged = true
+							continue
+						}
+					}
+				} else {
+					exprMap.Set(key, d)
+				}
+			}
+			out.Push(inst)
+		}
+		if blkChanged {
+			blk.insts = out
+			if dirtyCopies.Len() > 0 {
+				blk.term = IrRewriteTerm(blk.term, copyOf)
+			}
+		}
+	}
+}
+
+fun EliminateDeadStoresAndWriteBarriers(fn: ^IrFunc) {
+	let nV = fn.vregs.Len()
+	if nV == 0 { return }
+	let defCnt: List[I64] = []
+	let isNullConst: List[Bool] = []
+	var vi = 0
+	for vi < nV {
+		defCnt.Push(0)
+		isNullConst.Push(false)
+		vi += 1
+	}
+	for blk in fn.blocks {
+		for inst in blk.insts {
+			let d = IrInstDefVReg(inst)
+			if d >= 0 && d < nV { defCnt[d] = defCnt[d] + 1 }
+			match inst {
+				.ConstNull(cd, _) => { if cd >= 0 && cd < nV { isNullConst[cd] = true } }
+				_ => {}
+			}
+		}
+	}
+
+	// Track non-escaping stack slot addresses for intra-block overwrite DSE
+	let nSlots = fn.slots.Len()
+	let slotBase: List[I64] = []
+	let slotOff: List[I64] = []
+	vi = 0
+	for vi < nV {
+		slotBase.Push(-1)
+		slotOff.Push(0)
+		vi += 1
+	}
+	if nSlots > 0 {
+		for blk in fn.blocks {
+			for inst in blk.insts {
+				match inst {
+					.SlotAddr(sd, sid) => {
+						if sd >= 0 && sd < nV && defCnt[sd] == 1 && sid >= 0 && sid < nSlots && !fn.slots[sid].isVarParam {
+							slotBase[sd] = sid
+							slotOff[sd] = 0
+						}
+					}
+					.FieldAddr(fd, fb, foff) => {
+						if fd >= 0 && fd < nV && defCnt[fd] == 1 && fb >= 0 && fb < nV && slotBase[fb] >= 0 {
+							slotBase[fd] = slotBase[fb]
+							slotOff[fd] = slotOff[fb] + foff
+						}
+					}
+					_ => {}
+				}
+			}
+		}
+	}
+
+	// Per-block pass:
+	// 1) Sound fresh-object write-barrier elimination:
+	//    When `obj = GcAlloc(...)` is freshly zero-initialized in this block and has not yet
+	//    crossed any Safepoint or Call, storing a ConstNull or another freshly-allocated object
+	//    into an untouched field of `obj` needs neither Yuasa (oldVal == 0) nor Dijkstra (newVal
+	//    is null or already black-allocated if marking), so GcStore -> plain Store.
+	// 2) Intra-block overwrite DSE for identical (slotId, off, size) plain Stores with no
+	//    intervening reads/calls/aliasing.
+	let freshObj: List[I64] = []
+	let freshOff: List[I64] = []
+	let dirtyFresh: List[I64] = []
+	vi = 0
+	for vi < nV {
+		freshObj.Push(-1)
+		freshOff.Push(0)
+		vi += 1
+	}
+
+	for blk in fn.blocks {
+		let nI = blk.insts.Len()
+		if nI < 2 { continue }
+		for df in dirtyFresh {
+			freshObj[df] = -1
+			freshOff[df] = 0
+		}
+		dirtyFresh.Clear()
+		var writtenFreshFields: Set[String] = []
+		var lastSlotStoreIdx: Map[String, I64] = [:]
+		var lastSlotStoreSz: Map[String, I64] = [:]
+		let deadInst: List[Bool] = []
+		var ii = 0
+		for ii < nI { deadInst.Push(false); ii += 1 }
+		var changed = false
+
+		ii = 0
+		for ii < nI {
+			let inst = blk.insts[ii]
+			match inst {
+				.GcAlloc(d, _, _) => {
+					// A second GcAlloc can trigger STW/marking, so prior fresh objects may have been scanned
+					for df in dirtyFresh {
+						freshObj[df] = -1
+						freshOff[df] = 0
+					}
+					dirtyFresh.Clear()
+					if writtenFreshFields.Len() > 0 { writtenFreshFields = [] }
+					if lastSlotStoreIdx.Len() > 0 { lastSlotStoreIdx = [:]; lastSlotStoreSz = [:] }
+					if d >= 0 && d < nV && defCnt[d] == 1 {
+						freshObj[d] = d
+						freshOff[d] = 0
+						dirtyFresh.Push(d)
+					}
+				}
+				.FieldAddr(d, b, off) => {
+					if d >= 0 && d < nV && defCnt[d] == 1 && b >= 0 && b < nV && freshObj[b] >= 0 {
+						freshObj[d] = freshObj[b]
+						freshOff[d] = freshOff[b] + off
+						dirtyFresh.Push(d)
+					}
+				}
+				.Move(d, s, _, _) => {
+					if d >= 0 && d < nV && defCnt[d] == 1 && s >= 0 && s < nV && freshObj[s] >= 0 {
+						freshObj[d] = freshObj[s]
+						freshOff[d] = freshOff[s]
+						dirtyFresh.Push(d)
+					}
+				}
+				.Cast(d, s, _, _) => {
+					if d >= 0 && d < nV && defCnt[d] == 1 && s >= 0 && s < nV && freshObj[s] >= 0 {
+						freshObj[d] = freshObj[s]
+						freshOff[d] = freshOff[s]
+						dirtyFresh.Push(d)
+					}
+				}
+				.GcStore(a, off, v, k, sz) => {
+					if lastSlotStoreIdx.Len() > 0 { lastSlotStoreIdx = [:]; lastSlotStoreSz = [:] }
+					if !fn.isNoGC && a >= 0 && a < nV && freshObj[a] >= 0 {
+						let fKey = "${freshObj[a]}:${freshOff[a] + off}"
+						let untouched = !writtenFreshFields.Has(fKey)
+						let vIsNull = v >= 0 && v < nV && defCnt[v] == 1 && isNullConst[v]
+						let vIsFreshRef = v >= 0 && v < nV && freshObj[v] == v && match k { .Ref => true; _ => false }
+						if untouched && (vIsNull || vIsFreshRef) {
+							blk.insts[ii] = IrInst.Store(a, off, v, k, sz)
+							changed = true
+						}
+						writtenFreshFields.Add(fKey)
+					}
+				}
+				.Store(a, off, _, _, sz) => {
+					if a >= 0 && a < nV && freshObj[a] >= 0 {
+						writtenFreshFields.Add("${freshObj[a]}:${freshOff[a] + off}")
+					}
+					if a >= 0 && a < nV && slotBase[a] >= 0 {
+						let sKey = "${slotBase[a]}:${slotOff[a] + off}"
+						if lastSlotStoreIdx.Has(sKey) && lastSlotStoreSz.GetOr(sKey, -1) == sz {
+							let prevIdx = lastSlotStoreIdx.GetOr(sKey, -1)
+							if prevIdx >= 0 && prevIdx < ii {
+								deadInst[prevIdx] = true
+								changed = true
+							}
+						}
+						lastSlotStoreIdx.Set(sKey, ii)
+						lastSlotStoreSz.Set(sKey, sz)
+					} else {
+						// Unknown address store may alias
+						if lastSlotStoreIdx.Len() > 0 { lastSlotStoreIdx = [:]; lastSlotStoreSz = [:] }
+					}
+				}
+				.Load(_, _, _, _, _) => { if lastSlotStoreIdx.Len() > 0 { lastSlotStoreIdx = [:]; lastSlotStoreSz = [:] } }
+				.GcLoad(_, _, _, _, _) => { if lastSlotStoreIdx.Len() > 0 { lastSlotStoreIdx = [:]; lastSlotStoreSz = [:] } }
+				.RawLoad(_, _, _, _, _) => { if lastSlotStoreIdx.Len() > 0 { lastSlotStoreIdx = [:]; lastSlotStoreSz = [:] } }
+				.RawStore(_, _, _, _, _) => { if lastSlotStoreIdx.Len() > 0 { lastSlotStoreIdx = [:]; lastSlotStoreSz = [:] } }
+				.CopyMem(_, _, _) => { if lastSlotStoreIdx.Len() > 0 { lastSlotStoreIdx = [:]; lastSlotStoreSz = [:] } }
+				.ZeroMem(_, _) => { if lastSlotStoreIdx.Len() > 0 { lastSlotStoreIdx = [:]; lastSlotStoreSz = [:] } }
+				.CallDirect(_, _, _, _, _) => {
+					for df in dirtyFresh { freshObj[df] = -1; freshOff[df] = 0 }
+					dirtyFresh.Clear()
+					if writtenFreshFields.Len() > 0 { writtenFreshFields = [] }
+					if lastSlotStoreIdx.Len() > 0 { lastSlotStoreIdx = [:]; lastSlotStoreSz = [:] }
+				}
+				.CallExtern(_, _, _, _, _, _, _, _) => {
+					for df in dirtyFresh { freshObj[df] = -1; freshOff[df] = 0 }
+					dirtyFresh.Clear()
+					if writtenFreshFields.Len() > 0 { writtenFreshFields = [] }
+					if lastSlotStoreIdx.Len() > 0 { lastSlotStoreIdx = [:]; lastSlotStoreSz = [:] }
+				}
+				.CallIndirect(_, _, _, _, _, _) => {
+					for df in dirtyFresh { freshObj[df] = -1; freshOff[df] = 0 }
+					dirtyFresh.Clear()
+					if writtenFreshFields.Len() > 0 { writtenFreshFields = [] }
+					if lastSlotStoreIdx.Len() > 0 { lastSlotStoreIdx = [:]; lastSlotStoreSz = [:] }
+				}
+				.CallDyn(_, _, _, _, _, _) => {
+					for df in dirtyFresh { freshObj[df] = -1; freshOff[df] = 0 }
+					dirtyFresh.Clear()
+					if writtenFreshFields.Len() > 0 { writtenFreshFields = [] }
+					if lastSlotStoreIdx.Len() > 0 { lastSlotStoreIdx = [:]; lastSlotStoreSz = [:] }
+				}
+				.Safepoint(_) => {
+					for df in dirtyFresh { freshObj[df] = -1; freshOff[df] = 0 }
+					dirtyFresh.Clear()
+					if writtenFreshFields.Len() > 0 { writtenFreshFields = [] }
+					if lastSlotStoreIdx.Len() > 0 { lastSlotStoreIdx = [:]; lastSlotStoreSz = [:] }
+				}
+				.RecoverCall(_, _, _, _, _) => {
+					for df in dirtyFresh { freshObj[df] = -1; freshOff[df] = 0 }
+					dirtyFresh.Clear()
+					if writtenFreshFields.Len() > 0 { writtenFreshFields = [] }
+					if lastSlotStoreIdx.Len() > 0 { lastSlotStoreIdx = [:]; lastSlotStoreSz = [:] }
+				}
+				.AtomicOp(_, _, _, _, _, _) => {
+					if lastSlotStoreIdx.Len() > 0 { lastSlotStoreIdx = [:]; lastSlotStoreSz = [:] }
+				}
+				.InlineAsm(_, _) => {
+					for df in dirtyFresh { freshObj[df] = -1; freshOff[df] = 0 }
+					dirtyFresh.Clear()
+					if writtenFreshFields.Len() > 0 { writtenFreshFields = [] }
+					if lastSlotStoreIdx.Len() > 0 { lastSlotStoreIdx = [:]; lastSlotStoreSz = [:] }
+				}
+				_ => {}
+			}
+			ii += 1
+		}
+		if changed {
+			let kept: List[IrInst] = []
+			ii = 0
+			for ii < nI {
+				if !deadInst[ii] { kept.Push(blk.insts[ii]) }
+				ii += 1
+			}
+			blk.insts = kept
+		}
+	}
+}
+
+fun LayoutHotColdBlocks(fn: ^IrFunc) {
+	let nB = fn.blocks.Len()
+	if nB <= 3 { return }
+	let hasBackedgeTo: List[Bool] = []
+	let isCold: List[Bool] = []
+	var bi = 0
+	for bi < nB {
+		hasBackedgeTo.Push(false)
+		isCold.Push(false)
+		bi += 1
+	}
+	bi = 0
+	for bi < nB {
+		match fn.blocks[bi].term {
+			.Br(t) => { if t >= 0 && t < nB && t <= bi { hasBackedgeTo[t] = true } }
+			.CondBr(_, tb, eb) => {
+				if tb >= 0 && tb < nB && tb <= bi { hasBackedgeTo[tb] = true }
+				if eb >= 0 && eb < nB && eb <= bi { hasBackedgeTo[eb] = true }
+			}
+			.Switch(_, _, cases, defB) => {
+				for cb in cases { if cb >= 0 && cb < nB && cb <= bi { hasBackedgeTo[cb] = true } }
+				if defB >= 0 && defB < nB && defB <= bi { hasBackedgeTo[defB] = true }
+			}
+			_ => {}
+		}
+		bi += 1
+	}
+	var seenCold = false
+	var needReorder = false
+	bi = 1
+	for bi < nB {
+		let blk = fn.blocks[bi]
+		var cold = false
+		if !hasBackedgeTo[bi] {
+			match blk.term {
+				.Unreachable => { cold = true }
+				_ => {
+					for inst in blk.insts {
+						match inst {
+							.Panic(_) => { cold = true; break }
+							_ => {}
+						}
+					}
+				}
+			}
+		}
+		isCold[bi] = cold
+		if cold {
+			seenCold = true
+		} else if seenCold {
+			needReorder = true
+		}
+		bi += 1
+	}
+	if !needReorder { return }
+
+	let reordered: List[^IrBlock] = []
+	let oldToNew: List[I64] = []
+	bi = 0
+	for bi < nB { oldToNew.Push(0); bi += 1 }
+	reordered.Push(fn.blocks[0])
+	oldToNew[0] = 0
+	bi = 1
+	for bi < nB {
+		if !isCold[bi] {
+			oldToNew[bi] = reordered.Len()
+			reordered.Push(fn.blocks[bi])
+		}
+		bi += 1
+	}
+	bi = 1
+	for bi < nB {
+		if isCold[bi] {
+			oldToNew[bi] = reordered.Len()
+			reordered.Push(fn.blocks[bi])
+		}
+		bi += 1
+	}
+	bi = 0
+	for bi < nB {
+		let blk = reordered[bi]
+		blk.id = bi
+		blk.term = match blk.term {
+			.Br(t) => IrTerm.Br(if t >= 0 && t < nB { oldToNew[t] } else { t })
+			.CondBr(c, tb, eb) => IrTerm.CondBr(c, if tb >= 0 && tb < nB { oldToNew[tb] } else { tb }, if eb >= 0 && eb < nB { oldToNew[eb] } else { eb })
+			.Switch(v, vals, cases, defB) => {
+				let nCases: List[I64] = []
+				for cb in cases { nCases.Push(if cb >= 0 && cb < nB { oldToNew[cb] } else { cb }) }
+				IrTerm.Switch(v, vals, nCases, if defB >= 0 && defB < nB { oldToNew[defB] } else { defB })
+			}
+			_ => blk.term
+		}
+		bi += 1
+	}
+	fn.blocks = reordered
+}
+
 fun OptimizeIrFunc(fn: ^IrFunc) {
 	if !fn.isBodyLowered || fn.blocks.Len() == 0 { return }
 	if !fn.isTailRec && fn.blocks.Len() == 1 && fn.blocks[0].insts.Len() <= 2 && fn.slots.Len() == 0 { return }
@@ -1885,6 +2309,8 @@ fun OptimizeIrFunc(fn: ^IrFunc) {
 	_ = IrFoldConstantsAndSimplify(fn)
 	EliminateRedundantBoundsChecks(fn)
 	HoistLoopInvariants(fn)
+	EliminateLocalCommonSubexprs(fn)
+	EliminateDeadStoresAndWriteBarriers(fn)
 
 	let nV2 = fn.vregs.Len()
 	for uses.Len() < nV2 { uses.Push(0) }
@@ -1923,6 +2349,7 @@ fun OptimizeIrFunc(fn: ^IrFunc) {
 		if removed == 0 { break }
 		pass += 1
 	}
+	LayoutHotColdBlocks(fn)
 }
 
 fun IrPow2Shift(v: I64) -> I64 {
