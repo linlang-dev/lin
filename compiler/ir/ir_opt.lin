@@ -1623,6 +1623,8 @@ fun OptimizeIrFunc(fn: ^IrFunc) {
 	}
 
 	_ = IrFoldConstantsAndSimplify(fn)
+	EliminateRedundantBoundsChecks(fn)
+	HoistLoopInvariants(fn)
 
 	let nV2 = fn.vregs.Len()
 	for uses.Len() < nV2 { uses.Push(0) }
@@ -1985,6 +1987,645 @@ fun IrFoldConstantsAndSimplify(fn: ^IrFunc) -> Bool {
 		}
 	}
 	changed
+}
+
+fun IrIsReadOnlyCallSym(sym: String) -> Bool {
+	sym == "lin_list_len" || sym == "lin_str_len" || sym == "lin_list_check_bounds"
+}
+
+fun IrInstMutatesMem(inst: IrInst) -> Bool {
+	match inst {
+		.Store(_, _, _, _, _) => true
+		.RawStore(_, _, _, _, _) => true
+		.GcStore(_, _, _, _, _) => true
+		.CopyMem(_, _, _) => true
+		.ZeroMem(_, _) => true
+		.AtomicOp(_, _, _, _, _, _) => true
+		.CallIndirect(_, _, _, _, _, _) => true
+		.CallExtern(_, _, _, _, _, _, _, _) => true
+		.CallDyn(_, _, _, _, _, _) => true
+		.CallDirect(_, sym, _, _, _) => !IrIsReadOnlyCallSym(sym)
+		.RecoverCall(_, _, _, _, _) => true
+		.InlineAsm(_, _) => true
+		_ => false
+	}
+}
+
+fun IrCollectNaturalLoops(fn: ^IrFunc, hdrs: List[I64], latches: List[I64], pres: List[I64]) {
+	let nBlks = fn.blocks.Len()
+	if nBlks < 2 { return }
+	let seenHdr: List[Bool] = []
+	var bi = 0
+	for bi < nBlks { seenHdr.Push(false); bi += 1 }
+
+	// Find backedges latch -> hdr with hdr <= latch
+	bi = 0
+	for bi < nBlks {
+		var backHdr = -1
+		match fn.blocks[bi].term {
+			.Br(t) => { if t >= 0 && t <= bi { backHdr = t } }
+			.CondBr(_, tb, fb) => {
+				if tb >= 0 && tb <= bi { backHdr = tb } else if fb >= 0 && fb <= bi { backHdr = fb }
+			}
+			_ => {}
+		}
+		if backHdr >= 0 && !seenHdr[backHdr] {
+			// Find maximum latch jumping back to backHdr
+			var maxLatch = bi
+			var lj = bi + 1
+			for lj < nBlks {
+				var jumpsToHdr = false
+				match fn.blocks[lj].term {
+					.Br(t) => { if t == backHdr { jumpsToHdr = true } }
+					.CondBr(_, tb, fb) => { if tb == backHdr || fb == backHdr { jumpsToHdr = true } }
+					_ => {}
+				}
+				if jumpsToHdr { maxLatch = lj }
+				lj += 1
+			}
+			// Verify single-entry loop: no outside block jumps into (backHdr..=maxLatch], and track unique outside pred of backHdr
+			var valid = true
+			var outPredCount = 0
+			var outPred = -1
+			var ob = 0
+			for ob < nBlks && valid {
+				if ob < backHdr || ob > maxLatch {
+					match fn.blocks[ob].term {
+						.Br(t) => {
+							if t == backHdr { outPredCount += 1; outPred = ob } else if t > backHdr && t <= maxLatch { valid = false }
+						}
+						.CondBr(_, tb, fb) => {
+							if tb == backHdr { outPredCount += 1; outPred = ob } else if tb > backHdr && tb <= maxLatch { valid = false }
+							if fb == backHdr { outPredCount += 1; outPred = ob } else if fb > backHdr && fb <= maxLatch { valid = false }
+						}
+						.Switch(_, _, cbs, db) => {
+							for cb in cbs {
+								if cb == backHdr { outPredCount += 1; outPred = ob } else if cb > backHdr && cb <= maxLatch { valid = false }
+							}
+							if db == backHdr { outPredCount += 1; outPred = ob } else if db > backHdr && db <= maxLatch { valid = false }
+						}
+						_ => {}
+					}
+				}
+				ob += 1
+			}
+			if valid && outPredCount == 1 && outPred >= 0 && outPred < backHdr {
+				seenHdr[backHdr] = true
+				hdrs.Push(backHdr)
+				latches.Push(maxLatch)
+				pres.Push(outPred)
+			}
+		}
+		bi += 1
+	}
+}
+
+/// Eliminates provably-safe `lin_list_check_bounds(idx, len)` calls:
+/// 1) Constant bounds `0 <= constIdx < constLen` (fixed-size arrays),
+/// 2) Duplicate checks on identical `(idx, len)` in the same block,
+/// 3) Canonical +1 induction variable loops guarded by `idx < bound`.
+fun EliminateRedundantBoundsChecks(fn: ^IrFunc) {
+	let nBlks = fn.blocks.Len()
+	let nV = fn.vregs.Len()
+	if nBlks == 0 || nV == 0 { return }
+
+	var hasCheck = false
+	for blk in fn.blocks {
+		for inst in blk.insts {
+			match inst {
+				.CallDirect(d, sym, args, _, _) => {
+					if d < 0 && sym == "lin_list_check_bounds" && args.Len() == 2 {
+						hasCheck = true
+						break
+					}
+				}
+				_ => {}
+			}
+		}
+		if hasCheck { break }
+	}
+	if !hasCheck { return }
+
+	let defCnt: List[I64] = []
+	let defBlk: List[I64] = []
+	let constHas: List[Bool] = []
+	let constVal: List[I64] = []
+	let lenOfList: List[I64] = []
+	let addrSlot: List[I64] = []
+	let loadSlot: List[I64] = []
+	let lenOfSlot: List[I64] = []
+	var vi = 0
+	for vi < nV {
+		defCnt.Push(0)
+		defBlk.Push(-1)
+		constHas.Push(false)
+		constVal.Push(0)
+		lenOfList.Push(-1)
+		addrSlot.Push(-1)
+		loadSlot.Push(-1)
+		lenOfSlot.Push(-1)
+		vi += 1
+	}
+	let nSlots = fn.slots.Len()
+	let slotWritten: List[Bool] = []
+	var si = 0
+	for si < nSlots {
+		let sl = fn.slots[si]
+		slotWritten.Push(sl.isVarParam || sl.isPinned)
+		si += 1
+	}
+	var bi = 0
+	for bi < nBlks {
+		for inst in fn.blocks[bi].insts {
+			let d = IrInstDefVReg(inst)
+			if d >= 0 && d < nV {
+				defCnt[d] = defCnt[d] + 1
+				defBlk[d] = bi
+			}
+			match inst {
+				.SlotAddr(sd, sid) => {
+					if sd >= 0 && sd < nV && sid >= 0 && sid < nSlots { addrSlot[sd] = sid }
+				}
+				_ => {}
+			}
+		}
+		bi += 1
+	}
+	let addrEscUses: List[I64] = []
+	vi = 0
+	for vi < nV { addrEscUses.Push(0); vi += 1 }
+	for blk in fn.blocks {
+		for inst in blk.insts {
+			match inst {
+				.Load(_, a, off, _, _) => {
+					if !(a >= 0 && a < nV && addrSlot[a] >= 0 && off == 0 && defCnt[a] == 1) {
+						IrMarkInstReads(addrEscUses, inst)
+					}
+				}
+				_ => { IrMarkInstReads(addrEscUses, inst) }
+			}
+		}
+		IrMarkTermReads(addrEscUses, blk.term)
+	}
+	vi = 0
+	for vi < nV {
+		if addrSlot[vi] >= 0 && addrEscUses[vi] > 0 {
+			slotWritten[addrSlot[vi]] = true
+		}
+		vi += 1
+	}
+	for blk in fn.blocks {
+		for inst in blk.insts {
+			match inst {
+				.Load(d, a, off, _, _) => {
+					if d >= 0 && d < nV && defCnt[d] == 1 && off == 0 && a >= 0 && a < nV && addrSlot[a] >= 0 && !slotWritten[addrSlot[a]] {
+						loadSlot[d] = addrSlot[a]
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+	for blk in fn.blocks {
+		for inst in blk.insts {
+			match inst {
+				.ConstInt(d, v, _) => {
+					if d >= 0 && d < nV && defCnt[d] == 1 {
+						constHas[d] = true
+						constVal[d] = v
+					}
+				}
+				.GcLoad(d, base, off, lk, lsz) => {
+					if d >= 0 && d < nV && defCnt[d] == 1 && off == 8 && lsz == 8 && IrKindCode(lk) == 4 && base >= 0 && base < nV && defCnt[base] == 1 {
+						lenOfList[d] = base
+						if loadSlot[base] >= 0 { lenOfSlot[d] = loadSlot[base] }
+					}
+				}
+				.CallDirect(d, sym, args, _, _) => {
+					if d >= 0 && d < nV && defCnt[d] == 1 && sym == "lin_list_len" && args.Len() == 1 {
+						let base = args[0]
+						if base >= 0 && base < nV && defCnt[base] == 1 {
+							lenOfList[d] = base
+							if loadSlot[base] >= 0 { lenOfSlot[d] = loadSlot[base] }
+						}
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+
+	var anyRemoved = false
+
+	// Pass A: constant bounds + same-block duplicate checks
+	for blk in fn.blocks {
+		let seenIdx: List[I64] = []
+		let seenLen: List[I64] = []
+		var blkChanged = false
+		let out: List[IrInst] = []
+		for inst in blk.insts {
+			var drop = false
+			match inst {
+				.CallDirect(d, sym, args, _, _) => {
+					if d < 0 && sym == "lin_list_check_bounds" && args.Len() == 2 {
+						let idx = args[0]
+						let len = args[1]
+						if idx >= 0 && idx < nV && len >= 0 && len < nV && constHas[idx] && constHas[len] && constVal[idx] >= 0 && constVal[idx] < constVal[len] {
+							drop = true
+						} else if idx >= 0 && idx < nV && len >= 0 && len < nV && defCnt[idx] == 1 && defCnt[len] == 1 {
+							var k = 0
+							for k < seenIdx.Len() {
+								if seenIdx[k] == idx && seenLen[k] == len {
+									drop = true
+									break
+								}
+								k += 1
+							}
+							if !drop {
+								seenIdx.Push(idx)
+								seenLen.Push(len)
+							}
+						}
+					} else if !IrIsReadOnlyCallSym(sym) {
+						seenIdx.Clear()
+						seenLen.Clear()
+					}
+				}
+				_ => {
+					if IrInstMutatesMem(inst) {
+						seenIdx.Clear()
+						seenLen.Clear()
+					}
+				}
+			}
+			if drop {
+				blkChanged = true
+				anyRemoved = true
+			} else {
+				out.Push(inst)
+			}
+		}
+		if blkChanged { blk.insts = out }
+	}
+
+	// Pass B: Loop-guarded canonical +1 induction variable BCE
+	let hdrs: List[I64] = []
+	let latches: List[I64] = []
+	let pres: List[I64] = []
+	IrCollectNaturalLoops(fn, hdrs, latches, pres)
+	var li = 0
+	for li < hdrs.Len() {
+		let hdr = hdrs[li]
+		let latch = latches[li]
+		li += 1
+		let hBlk = fn.blocks[hdr]
+		var condV = -1
+		var bodyB = -1
+		var exitB = -1
+		match hBlk.term {
+			.CondBr(cv, tb, fb) => {
+				if tb > hdr && tb <= latch && (fb > latch || fb < hdr) {
+					condV = cv; bodyB = tb; exitB = fb
+				}
+			}
+			_ => {}
+		}
+		if condV < 0 || bodyB < 0 { continue }
+
+		// Find `condV = Cmp("<", idxVar, boundV, .I64)` in hdr
+		var idxVar = -1
+		var boundV = -1
+		for inst in hBlk.insts {
+			match inst {
+				.Cmp(cd, op, l, r, k) => {
+					if cd == condV && op == "<" && IrKindCode(k) == 4 && l >= 0 && l < nV && r >= 0 && r < nV {
+						idxVar = l
+						boundV = r
+					}
+				}
+				_ => {}
+			}
+		}
+		if idxVar < 0 || boundV < 0 { continue }
+
+		// Verify idxVar: all defs outside [hdr..latch] are const >= 0; inside [hdr..latch] exactly 1 def which is `idxVar + 1`
+		var initOk = false
+		var badDef = false
+		var incCnt = 0
+		var incBlk = -1
+		var incPos = -1
+		var loopHasMemWrite = false
+		bi = 0
+		for bi < nBlks && !badDef {
+			let blk = fn.blocks[bi]
+			let inLoop = bi >= hdr && bi <= latch
+			var ii = 0
+			for ii < blk.insts.Len() {
+				let inst = blk.insts[ii]
+				if inLoop && IrInstMutatesMem(inst) { loopHasMemWrite = true }
+				let d = IrInstDefVReg(inst)
+				if d == idxVar {
+					if !inLoop {
+						match inst {
+							.ConstInt(_, cv, _) => { if cv >= 0 { initOk = true } else { badDef = true } }
+							.Move(_, sv, _, _) => {
+								if sv >= 0 && sv < nV && constHas[sv] && constVal[sv] >= 0 { initOk = true } else { badDef = true }
+							}
+							_ => { badDef = true }
+						}
+					} else {
+						var isPlusOne = false
+						match inst {
+							.BinOp(_, op, l, r, k) => {
+								if op == "+" && IrKindCode(k) == 4 {
+									if (l == idxVar && r >= 0 && r < nV && constHas[r] && constVal[r] == 1) || (r == idxVar && l >= 0 && l < nV && constHas[l] && constVal[l] == 1) {
+										isPlusOne = true
+									}
+								}
+							}
+							.Move(_, sv, _, _) => {
+								if ii > 0 {
+									match blk.insts[ii - 1] {
+										.BinOp(bd, op, l, r, k) => {
+											if bd == sv && op == "+" && IrKindCode(k) == 4 {
+												if (l == idxVar && r >= 0 && r < nV && constHas[r] && constVal[r] == 1) || (r == idxVar && l >= 0 && l < nV && constHas[l] && constVal[l] == 1) {
+													isPlusOne = true
+												}
+											}
+										}
+										_ => {}
+									}
+								}
+							}
+							_ => {}
+						}
+						if isPlusOne {
+							incCnt += 1
+							incBlk = bi
+							incPos = ii
+						} else {
+							badDef = true
+						}
+					}
+				}
+				ii += 1
+			}
+			bi += 1
+		}
+		if !initOk || badDef || incCnt != 1 { continue }
+
+		// Verify boundV is invariant (either defined outside loop, or read-only list.Len() of loop-invariant list/immutable param slot)
+		let boundInv = defCnt[boundV] == 1 && (defBlk[boundV] < hdr || defBlk[boundV] > latch)
+		let boundList = if !loopHasMemWrite && lenOfList[boundV] >= 0 && (defBlk[lenOfList[boundV]] < hdr || defBlk[lenOfList[boundV]] > latch) { lenOfList[boundV] } else { -1 }
+		let boundSlot = if !loopHasMemWrite && lenOfSlot[boundV] >= 0 { lenOfSlot[boundV] } else { -1 }
+		if !boundInv && boundList < 0 && boundSlot < 0 { continue }
+
+		// Eliminate matching bounds checks in loop body blocks before incPos
+		bi = hdr + 1
+		for bi <= latch {
+			if bi > incBlk { break }
+			let blk = fn.blocks[bi]
+			var blkChanged = false
+			let out: List[IrInst] = []
+			var ii = 0
+			for ii < blk.insts.Len() {
+				let inst = blk.insts[ii]
+				var drop = false
+				if bi < incBlk || ii < incPos {
+					match inst {
+						.CallDirect(d, sym, args, _, _) => {
+							if d < 0 && sym == "lin_list_check_bounds" && args.Len() == 2 {
+								let cIdx = args[0]
+								let cLen = args[1]
+								if cIdx == idxVar && cLen >= 0 && cLen < nV {
+									let lenOk = (boundInv && cLen == boundV) || (constHas[boundV] && constHas[cLen] && constVal[boundV] <= constVal[cLen]) || (boundList >= 0 && lenOfList[cLen] == boundList) || (boundSlot >= 0 && lenOfSlot[cLen] == boundSlot)
+									if lenOk {
+										drop = true
+									}
+								}
+							}
+						}
+						_ => {}
+					}
+				}
+				if drop {
+					blkChanged = true
+					anyRemoved = true
+				} else {
+					out.Push(inst)
+				}
+				ii += 1
+			}
+			if blkChanged { blk.insts = out }
+			bi += 1
+		}
+	}
+
+	// Clean up dead GcLoad(_, base, 8, .I64, 8) left behind by removed bounds checks (safe when base is already dereferenced in the same block)
+	if anyRemoved {
+		let uses: List[I64] = []
+		vi = 0
+		for vi < nV { uses.Push(0); vi += 1 }
+		for blk in fn.blocks {
+			for inst in blk.insts { IrMarkInstReads(uses, inst) }
+			IrMarkTermReads(uses, blk.term)
+		}
+		for blk in fn.blocks {
+			var hasDeadLen = false
+			for inst in blk.insts {
+				match inst {
+					.GcLoad(d, _, off, lk, lsz) => {
+						if d >= 0 && d < nV && uses[d] == 0 && off == 8 && lsz == 8 && IrKindCode(lk) == 4 {
+							hasDeadLen = true
+							break
+						}
+					}
+					_ => {}
+				}
+			}
+			if !hasDeadLen { continue }
+			let out: List[IrInst] = []
+			for inst in blk.insts {
+				var drop = false
+				match inst {
+					.GcLoad(d, base, off, lk, lsz) => {
+						if d >= 0 && d < nV && uses[d] == 0 && off == 8 && lsz == 8 && IrKindCode(lk) == 4 {
+							// Confirm base is dereferenced elsewhere in this block so null-check semantics are preserved
+							for oi in blk.insts {
+								match oi {
+									.GcLoad(od, ob, _, _, _) => { if od != d && ob == base { drop = true; break } }
+									.GcStore(ob, _, _, _, _) => { if ob == base { drop = true; break } }
+									_ => {}
+								}
+							}
+						}
+					}
+					_ => {}
+				}
+				if !drop { out.Push(inst) }
+			}
+			blk.insts = out
+		}
+	}
+}
+
+/// Hoists pure trap-free loop-invariant computations and read-only header `lin_list_len`/`lin_str_len`
+/// calls from natural loops `[hdr..latch]` into their unique preheader `pre`.
+fun HoistLoopInvariants(fn: ^IrFunc) {
+	let nBlks = fn.blocks.Len()
+	let nV = fn.vregs.Len()
+	if nBlks < 3 || nV == 0 { return }
+
+	for blk in fn.blocks {
+		for inst in blk.insts {
+			match inst {
+				.RecoverCall(_, _, _, _, _) => return
+				.InlineAsm(_, _) => return
+				_ => {}
+			}
+		}
+	}
+
+	let hdrs: List[I64] = []
+	let latches: List[I64] = []
+	let pres: List[I64] = []
+	IrCollectNaturalLoops(fn, hdrs, latches, pres)
+	if hdrs.Len() == 0 { return }
+
+	let defCnt: List[I64] = []
+	let defBlk: List[I64] = []
+	let addrSlot: List[I64] = []
+	var vi = 0
+	for vi < nV { defCnt.Push(0); defBlk.Push(-1); addrSlot.Push(-1); vi += 1 }
+	let nSlots = fn.slots.Len()
+	let slotWritten: List[Bool] = []
+	var si = 0
+	for si < nSlots {
+		let sl = fn.slots[si]
+		slotWritten.Push(sl.isVarParam || sl.isPinned)
+		si += 1
+	}
+	var bi = 0
+	for bi < nBlks {
+		for inst in fn.blocks[bi].insts {
+			let d = IrInstDefVReg(inst)
+			if d >= 0 && d < nV {
+				defCnt[d] = defCnt[d] + 1
+				defBlk[d] = bi
+			}
+			match inst {
+				.SlotAddr(sd, sid) => { if sd >= 0 && sd < nV && sid >= 0 && sid < nSlots { addrSlot[sd] = sid } }
+				_ => {}
+			}
+		}
+		bi += 1
+	}
+	let addrEscUses: List[I64] = []
+	vi = 0
+	for vi < nV { addrEscUses.Push(0); vi += 1 }
+	for blk in fn.blocks {
+		for inst in blk.insts {
+			match inst {
+				.Load(_, a, off, _, _) => {
+					if !(a >= 0 && a < nV && addrSlot[a] >= 0 && off == 0 && defCnt[a] == 1) {
+						IrMarkInstReads(addrEscUses, inst)
+					}
+				}
+				_ => { IrMarkInstReads(addrEscUses, inst) }
+			}
+		}
+		IrMarkTermReads(addrEscUses, blk.term)
+	}
+	vi = 0
+	for vi < nV {
+		if addrSlot[vi] >= 0 && addrEscUses[vi] > 0 {
+			slotWritten[addrSlot[vi]] = true
+		}
+		vi += 1
+	}
+
+	var li = 0
+	for li < hdrs.Len() {
+		let hdr = hdrs[li]
+		let latch = latches[li]
+		let pre = pres[li]
+		li += 1
+		// Preheader must unconditionally branch to hdr
+		let preOk = match fn.blocks[pre].term {
+			.Br(t) => t == hdr
+			_ => false
+		}
+		if !preOk { continue }
+
+		var loopHasMemWrite = false
+		bi = hdr
+		for bi <= latch {
+			for inst in fn.blocks[bi].insts {
+				if IrInstMutatesMem(inst) {
+					loopHasMemWrite = true
+					break
+				}
+			}
+			if loopHasMemWrite { break }
+			bi += 1
+		}
+
+		var pass = 0
+		for pass < 3 {
+			var hoistedAny = false
+			bi = hdr
+			for bi <= latch {
+				let blk = fn.blocks[bi]
+				let out: List[IrInst] = []
+				var blkChanged = false
+				for inst in blk.insts {
+					let d = IrInstDefVReg(inst)
+					var canHoist = false
+					if d >= 0 && d < nV && defCnt[d] == 1 && !IrIsAggKind(fn.vregs[d].kind) {
+						let inv = (v: I64) => v >= 0 && v < nV && defCnt[v] == 1 && (defBlk[v] == 0 || defBlk[v] == pre)
+						match inst {
+							.FuncAddr(_, _) => { canHoist = true }
+							.ConstStr(_, _, _) => { canHoist = true }
+							.ConstSliceBytes(_, _, _) => { canHoist = true }
+							.ConstFloat(_, _, _) => { canHoist = true }
+							.SlotAddr(_, sid) => {
+								if bi == hdr && !loopHasMemWrite && sid >= 0 && sid < nSlots && !slotWritten[sid] {
+									canHoist = true
+								}
+							}
+							.Load(_, a, off, _, _) => {
+								if bi == hdr && !loopHasMemWrite && off == 0 && inv(a) && addrSlot[a] >= 0 && !slotWritten[addrSlot[a]] {
+									canHoist = true
+								}
+							}
+							.UnaryOp(_, _, s, _) => { canHoist = inv(s) }
+							.Cast(_, s, _, _) => { canHoist = inv(s) }
+							.Cmp(_, _, l, r, _) => { canHoist = inv(l) && inv(r) }
+							.BinOp(_, op, l, r, _) => { canHoist = op != "/" && op != "%" && inv(l) && inv(r) }
+							.CallDirect(_, sym, args, _, _) => {
+								if bi == hdr && !loopHasMemWrite && (sym == "lin_list_len" || sym == "lin_str_len") && args.Len() == 1 {
+									canHoist = inv(args[0])
+								}
+							}
+							_ => {}
+						}
+					}
+					if canHoist {
+						fn.blocks[pre].insts.Push(inst)
+						defBlk[d] = pre
+						blkChanged = true
+						hoistedAny = true
+					} else {
+						out.Push(inst)
+					}
+				}
+				if blkChanged { blk.insts = out }
+				bi += 1
+			}
+			if !hoistedAny { break }
+			pass += 1
+		}
+	}
 }
 
 fun IrMapInlineVReg(vMap: List[I64], v: I64) -> I64 {
