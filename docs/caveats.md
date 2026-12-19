@@ -7,6 +7,4 @@
 
 | 模块 / 位置 | 现象与边界 | 原因 / 当前取舍 | 后续处理时机 |
 | --- | --- | --- | --- |
-| `std.process`（`process_windows.lin`） | `BuildWinEnvBlock` 合并环境变量时对非 ASCII 键名不做大小写折叠 | 99.9% 环境变量名为 ASCII；隐藏盘符项（`=C:=...`）已原样保留 | 有非 ASCII 环境变量覆写需求时改用 Win32 `CompareStringOrdinal` |
 | `std.fs`（`fs_wasi.lin`） | 在 **Windows** 上通过 Node.js `node:wasi`（`uvwasi`）运行 `ListEntries` 时，`fd_readdir` 返回 `ENOSYS (52)` | `uvwasi` Windows 宿主未实现 `fd_readdir`；CI 的 WASI 测试运行在 Linux 上正常，不提供虚假桩 | 随上游 `uvwasi` / 切换 WASI 宿主（如 `wasmtime`）自然消除 |
-| `compiler/ir`（`F64.Cmp`） | 浮点 `NaN` 比较返回 `Ordering.Equal`（未采用 IEEE-754 `totalOrder`） | 与当前 `List.Sort` 行为保持一致 | 若规范明确 `Ord` 需全序，再补充 `totalOrder` 语义 |
