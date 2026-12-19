@@ -1422,7 +1422,6 @@ fun PlanFunctionFrameAndRegs(fn: ^ir.IrFunc, prog: ^ir.IrProgram, tlsOffsets: Ma
 					RecordIntervalUse(starts, ends, v, pos)
 					RecordIntervalUse(starts, ends, ex, pos)
 					RecordIntervalUse(starts, ends, d, pos)
-					clobbers.Push(pos)
 				}
 				_ => {}
 			}
@@ -2116,7 +2115,7 @@ fun PlanFunctionFrameAndRegs(fn: ^ir.IrFunc, prog: ^ir.IrProgram, tlsOffsets: Ma
 	}
 
 	// Determine max outgoing call arguments and discarded sret scratch space
-	var maxOutArgs: I64 = 32
+	var maxOutArgs: I64 = if clobbers.Len() == 0 && !fnCanGc { 0 } else { 32 }
 	var maxDiscardSret: I64 = 0
 	for blk in fn.blocks {
 		for inst in blk.insts {
@@ -2146,13 +2145,12 @@ fun PlanFunctionFrameAndRegs(fn: ^ir.IrFunc, prog: ^ir.IrProgram, tlsOffsets: Ma
 					nArgs = 4
 					if maxDiscardSret < 128 { maxDiscardSret = 128 }
 				}
-				.AtomicOp(_, _, _, _, _, _) => {
-					nArgs = 4
-				}
 				_ => {}
 			}
-			let need = NatAlignUp((if nArgs < 4 { 4 } else { nArgs }) * 8, 16)
-			if need > maxOutArgs { maxOutArgs = need }
+			if nArgs > 0 {
+				let need = NatAlignUp((if nArgs < 4 { 4 } else { nArgs }) * 8, 16)
+				if need > maxOutArgs { maxOutArgs = need }
+			}
 		}
 	}
 
@@ -3199,7 +3197,9 @@ def NatLinker {
 			let pCont = self.assem.JccRel32Placeholder(15) // JG
 			self.assem.code.Patch32LE(pCont, chkOff - (pCont + 4))
 		}
-		self.assem.SubRI32(REG_RSP, plan.frameSize)
+		if plan.frameSize > 0 {
+			self.assem.SubRI32(REG_RSP, plan.frameSize)
+		}
 		var si = 0
 		for si < saveRegs.Len() {
 			self.assem.StoreMem(REG_RBP, -8 - si * 8, saveRegs[si], 8)
@@ -3350,6 +3350,45 @@ def NatLinker {
 
 		let blockOffsets: List[I64] = []
 		let jumpPatches: List[NatJumpPatch] = []
+
+		// Precompute single-def stack SlotAddr offsets so IndexAddr can fuse into [rbp + slotOff + idx*scale]
+		let nVRegs = fn.vregs.Len()
+		let slotAddrOff: List[I64] = []
+		let slotDefCnt: List[I64] = []
+		var svi = 0
+		for svi < nVRegs {
+			slotAddrOff.Push(0)
+			slotDefCnt.Push(0)
+			svi += 1
+		}
+		for blk in fn.blocks {
+			for inst in blk.insts {
+				let dv = ir.IrInstDefVReg(inst)
+				if dv >= 0 && dv < nVRegs {
+					slotDefCnt[dv] = slotDefCnt[dv] + 1
+				}
+				match inst {
+					.SlotAddr(sd, sid) => {
+						if sd >= 0 && sd < nVRegs && sid >= 0 && sid < plan.slotOffs.Len() {
+							slotAddrOff[sd] = plan.slotOffs[sid]
+						}
+					}
+					_ => {}
+				}
+			}
+		}
+		for blk in fn.blocks {
+			for inst in blk.insts {
+				match inst {
+					.Move(md, ms, _, _) => {
+						if md >= 0 && md < nVRegs && ms >= 0 && ms < nVRegs && slotDefCnt[md] == 1 && slotDefCnt[ms] == 1 && slotAddrOff[ms] != 0 {
+							slotAddrOff[md] = slotAddrOff[ms]
+						}
+					}
+					_ => {}
+				}
+			}
+		}
 
 		var curBlkIdx = 0
 		for curBlkIdx < fn.blocks.Len() {
@@ -3611,36 +3650,37 @@ def NatLinker {
 						.IndexAddr(ad, bAddr, idxR, stride) => {
 							let scaleBits = if stride == 1 { 0 } else if stride == 2 { 1 } else if stride == 4 { 2 } else if stride == 8 { 3 } else { -1 }
 							if scaleBits >= 0 && ad >= 0 && plan.vregStarts[ad] == blkPos0 + ii && plan.vregEnds[ad] == blkPos0 + ii + 1 {
+								let sOff = if bAddr >= 0 && bAddr < nVRegs && slotDefCnt[bAddr] == 1 { slotAddrOff[bAddr] } else { 0 }
 								match blk.insts[ii + 1] {
 									.Load(ld, la, loff, lk, lsz) => {
 										if la == ad && ld >= 0 && ld < plan.vregLocs.Len() && !plan.vregLocs[ld].isAgg && lsz <= 8 {
-											let bReg = self.LoadVRegToGpr(plan, bAddr, REG_R10)
+											let bReg = if sOff != 0 { REG_RBP } else { self.LoadVRegToGpr(plan, bAddr, REG_R10) }
 											let iReg = self.LoadVRegToGpr(plan, idxR, REG_R11)
-											self.StoreLoadResultSib(plan, ld, bReg, iReg, scaleBits, loff, lk, lsz)
+											self.StoreLoadResultSib(plan, ld, bReg, iReg, scaleBits, sOff + loff, lk, lsz)
 											fusedAddr = true
 										}
 									}
 									.GcLoad(ld, la, loff, lk, lsz) => {
 										if la == ad && ld >= 0 && ld < plan.vregLocs.Len() && !plan.vregLocs[ld].isAgg && lsz <= 8 {
-											let bReg = self.LoadVRegToGpr(plan, bAddr, REG_R10)
+											let bReg = if sOff != 0 { REG_RBP } else { self.LoadVRegToGpr(plan, bAddr, REG_R10) }
 											let iReg = self.LoadVRegToGpr(plan, idxR, REG_R11)
-											self.StoreLoadResultSib(plan, ld, bReg, iReg, scaleBits, loff, lk, lsz)
+											self.StoreLoadResultSib(plan, ld, bReg, iReg, scaleBits, sOff + loff, lk, lsz)
 											fusedAddr = true
 										}
 									}
 									.RawLoad(ld, la, loff, lk, lsz) => {
 										if la == ad && ld >= 0 && ld < plan.vregLocs.Len() && !plan.vregLocs[ld].isAgg && lsz <= 8 {
-											let bReg = self.LoadVRegToGpr(plan, bAddr, REG_R10)
+											let bReg = if sOff != 0 { REG_RBP } else { self.LoadVRegToGpr(plan, bAddr, REG_R10) }
 											let iReg = self.LoadVRegToGpr(plan, idxR, REG_R11)
-											self.StoreLoadResultSib(plan, ld, bReg, iReg, scaleBits, loff, lk, lsz)
+											self.StoreLoadResultSib(plan, ld, bReg, iReg, scaleBits, sOff + loff, lk, lsz)
 											fusedAddr = true
 										}
 									}
 									.Store(sa, soff2, sv, _, ssz) => {
 										if sa == ad && sv != ad && sv >= 0 && sv < plan.vregLocs.Len() && !plan.vregLocs[sv].isAgg && ssz <= 8 {
-											let bReg = self.LoadVRegToGpr(plan, bAddr, REG_R10)
+											let bReg = if sOff != 0 { REG_RBP } else { self.LoadVRegToGpr(plan, bAddr, REG_R10) }
 											let iReg = self.LoadVRegToGpr(plan, idxR, REG_R11)
-											self.StoreValueToAddrSib(plan, bReg, iReg, scaleBits, soff2, sv, ssz)
+											self.StoreValueToAddrSib(plan, bReg, iReg, scaleBits, sOff + soff2, sv, ssz)
 											fusedAddr = true
 										}
 									}
@@ -3651,17 +3691,17 @@ def NatLinker {
 											_ => false
 										}
 										if !skNeedsWb && sa == ad && sv != ad && sv >= 0 && sv < plan.vregLocs.Len() && !plan.vregLocs[sv].isAgg && ssz <= 8 {
-											let bReg = self.LoadVRegToGpr(plan, bAddr, REG_R10)
+											let bReg = if sOff != 0 { REG_RBP } else { self.LoadVRegToGpr(plan, bAddr, REG_R10) }
 											let iReg = self.LoadVRegToGpr(plan, idxR, REG_R11)
-											self.StoreValueToAddrSib(plan, bReg, iReg, scaleBits, soff2, sv, ssz)
+											self.StoreValueToAddrSib(plan, bReg, iReg, scaleBits, sOff + soff2, sv, ssz)
 											fusedAddr = true
 										}
 									}
 									.RawStore(sa, soff2, sv, _, ssz) => {
 										if sa == ad && sv != ad && sv >= 0 && sv < plan.vregLocs.Len() && !plan.vregLocs[sv].isAgg && ssz <= 8 {
-											let bReg = self.LoadVRegToGpr(plan, bAddr, REG_R10)
+											let bReg = if sOff != 0 { REG_RBP } else { self.LoadVRegToGpr(plan, bAddr, REG_R10) }
 											let iReg = self.LoadVRegToGpr(plan, idxR, REG_R11)
-											self.StoreValueToAddrSib(plan, bReg, iReg, scaleBits, soff2, sv, ssz)
+											self.StoreValueToAddrSib(plan, bReg, iReg, scaleBits, sOff + soff2, sv, ssz)
 											fusedAddr = true
 										}
 									}
@@ -4569,8 +4609,13 @@ def NatLinker {
 						} else if op == "store" {
 							self.LoadVRegForced(plan, ptrR, REG_R10)
 							self.LoadVRegForced(plan, valR, REG_RAX)
-							self.assem.StoreMem(REG_R10, 0, REG_RAX, if is32 { 4 } else { 8 })
-							self.assem.Mfence()
+							if is32 {
+								self.assem.EmitRex(false, REG_RAX, 0, REG_R10, false)
+								self.assem.code.Emit8(0x87)
+								self.assem.EmitModRMDisp(REG_RAX, REG_R10, 0)
+							} else {
+								self.assem.LockXchgMemReg(REG_R10, REG_RAX)
+							}
 						} else if op == "swap" {
 							self.LoadVRegForced(plan, ptrR, REG_R10)
 							self.LoadVRegForced(plan, valR, REG_RAX)
@@ -6036,11 +6081,10 @@ def NatLinker {
 		self.assem.Mfence()
 		self.assem.Ret()
 
-		// lin_nat_atomic_load_i64(ptr in arg0) -> I64
+		// lin_nat_atomic_load_i64(ptr in arg0) -> I64 (x86-64 TSO: aligned mov is SeqCst when stores use xchg)
 		self.assem.code.AlignTo(16, 0xCC)
 		self.fnAddrs.Set("lin_nat_atomic_load_i64", self.assem.code.Len())
 		self.definedSyms.Add("lin_nat_atomic_load_i64")
-		self.assem.Mfence()
 		self.assem.LoadMem(REG_RAX, self.ArgReg(0), 0, 8, false)
 		self.assem.Ret()
 
