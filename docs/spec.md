@@ -764,7 +764,7 @@ AttrArg  = [ ident ":" ] Expr .
 | `@NoReturn` | `Func`, `Method` | 否 | 永不返回（返回 `Unit` `SEM053`，全路径发散 `SEM054`） |
 | `@Inline(enable: Bool = true)` | `Func`, `Method` | 否 | 内联提示/禁止 |
 | `@Cold` | `Func`, `Method` | 否 | 冷路径提示（默认抑制内联，与 `@Inline` 对称） |
-| `@TailRec` | `Func`, `Method` | 否 | 强制自尾递归优化：语义期校验全部自调用均在尾位置且不含 `defer`/`recover`（否则报 `SEM066`），即使 `--opt=none` 也在 IR 阶段消除为 O(1) 栈空间循环 |
+| `@TailRec` | `Func`, `Method` | 否 | 强制自尾递归优化：语义期校验全部自调用均在尾位置且不含 `var` 参数与 `defer`/`recover`（否则报 `SEM066`），即使 `--opt=none` 也在 IR 阶段消除为 O(1) 栈空间循环 |
 | `@Weak` | `Func`, `Method`, `GlobalVar` | 否 | 弱符号（ELF32/ELF64 裸机 `.symtab`、ELF64 `.dynsym` 与静态库 `.a` 发射 `STB_WEAK`；PE/Mach-O/WASM/JS 当前保留为元数据） |
 | `@Deprecated(message: String = "")` | `Struct`, `Enum`, `Trait`, `Func`, `Method`, `Field`, `Const`, `GlobalVar`, `TypeAlias` | 否 | 废弃标记，引用时触发 `WARN003` |
 | `@Export(symbol: String = "")` | `Func`, `Method`, `GlobalVar` | 否 | 导出 C ABI 符号（`SEM060`） |
