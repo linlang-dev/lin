@@ -576,6 +576,8 @@ unsafe var gGcTotalAllocCount: I64 = 0
 unsafe var gGcTraceInit: I64 = 0
 unsafe var gGcTraceEnabled: I64 = 0
 unsafe var gGcCycleSeq: I64 = 0
+unsafe var gGcTotalPauseNs: I64 = 0
+unsafe var gGcLastPauseNs: I64 = 0
 unsafe var gHeapProfInit: I64 = 0
 unsafe var gHeapProfEnabled: I64 = 0
 unsafe var gHeapProfPath: ?*CChar = .None
@@ -586,13 +588,15 @@ unsafe var gHeapProfCounts: Array[I64, 256] = Array.Zero()
 unsafe var gHeapProfLen: I64 = 0
 
 const CPU_PROF_MAX: I64 = 512
+const CPU_PROF_DEPTH: I64 = 12
 unsafe var gCpuProfInit: I64 = 0
 unsafe var gCpuProfEnabled: I64 = 0
+unsafe var gCpuProfActive: I64 = 0
 unsafe var gCpuProfPath: ?*CChar = .None
 unsafe var gCpuProfLastNs: I64 = 0
 unsafe var gCpuProfLock: I64 = 0
-unsafe var gCpuProfLeafIdx: Array[I64, 512] = Array.Zero()
-unsafe var gCpuProfParentIdx: Array[I64, 512] = Array.Zero()
+unsafe var gCpuProfFrames: Array[I64, 6144] = Array.Zero()
+unsafe var gCpuProfDepths: Array[I64, 512] = Array.Zero()
 unsafe var gCpuProfSamples: Array[I64, 512] = Array.Zero()
 unsafe var gCpuProfLen: I64 = 0
 
@@ -1887,37 +1891,63 @@ fun CpuProfSampleCb(regsPtr: *U64, callerRbp: U64, callerRetPc: U64) {
 		if cnt <= 0 || ((funcs as I64) == 0) { return }
 		let textBase = LinNatTextBase()
 		let textEnd = LinNatTextEnd()
-		// Skip LinNatSafepointPoll wrapper frame: *(callerRbp + 8) is the sampled user function
-		var leafIdx: I64 = -1
-		var parentIdx: I64 = -1
-		if callerRbp != (0 as U64) && (callerRbp & (7 as U64)) == (0 as U64) {
-			let userPc = *((((callerRbp + (8 as U64)) as USize) as *U64))
-			leafIdx = CpuProfLookupFuncIdx(userPc, textBase, textEnd, funcs, cnt)
-			let prevRbp = *(((callerRbp as USize) as *U64))
-			if prevRbp != (0 as U64) && prevRbp > callerRbp && (prevRbp - callerRbp) < (0x1000000 as U64) && (prevRbp & (7 as U64)) == (0 as U64) {
-				let parentPc = *((((prevRbp + (8 as U64)) as USize) as *U64))
-				parentIdx = CpuProfLookupFuncIdx(parentPc, textBase, textEnd, funcs, cnt)
+		// Walk up to CPU_PROF_DEPTH (12) frames via RBP chain (leaf -> root)
+		var stack: Array[I64, 12] = Array.Zero()
+		var depth: I64 = 0
+		var curRbp = callerRbp
+		var steps: I64 = 0
+		for steps < CPU_PROF_DEPTH && curRbp != (0 as U64) && (curRbp & (7 as U64)) == (0 as U64) {
+			let pc = *((((curRbp + (8 as U64)) as USize) as *U64))
+			let fidx = CpuProfLookupFuncIdx(pc, textBase, textEnd, funcs, cnt)
+			if fidx >= 0 {
+				stack[depth] = fidx
+				depth += 1
 			}
+			let prevRbp = *(((curRbp as USize) as *U64))
+			if prevRbp == (0 as U64) || prevRbp <= curRbp || (prevRbp - curRbp) >= (0x1000000 as U64) || (prevRbp & (7 as U64)) != (0 as U64) {
+				break
+			}
+			curRbp = prevRbp
+			steps += 1
 		}
-		if leafIdx < 0 {
-			leafIdx = CpuProfLookupFuncIdx(callerRetPc, textBase, textEnd, funcs, cnt)
+		if depth == 0 {
+			let fidx = CpuProfLookupFuncIdx(callerRetPc, textBase, textEnd, funcs, cnt)
+			if fidx < 0 { return }
+			stack[0] = fidx
+			depth = 1
 		}
-		if leafIdx < 0 { return }
 		for !LinNatAtomicCasI64(&gCpuProfLock, 0, 1) {}
 		var i: I64 = 0
 		var found = false
 		for i < gCpuProfLen {
-			if gCpuProfLeafIdx[i] == leafIdx && gCpuProfParentIdx[i] == parentIdx {
-				gCpuProfSamples[i] = gCpuProfSamples[i] + 1
-				found = true
-				break
+			if gCpuProfDepths[i] == depth {
+				let base = i * CPU_PROF_DEPTH
+				var same = true
+				var k: I64 = 0
+				for k < depth {
+					if gCpuProfFrames[base + k] != stack[k] {
+						same = false
+						break
+					}
+					k += 1
+				}
+				if same {
+					gCpuProfSamples[i] = gCpuProfSamples[i] + 1
+					found = true
+					break
+				}
 			}
 			i += 1
 		}
 		if !found && gCpuProfLen < CPU_PROF_MAX {
 			let slot = gCpuProfLen
-			gCpuProfLeafIdx[slot] = leafIdx
-			gCpuProfParentIdx[slot] = parentIdx
+			let base = slot * CPU_PROF_DEPTH
+			var k: I64 = 0
+			for k < depth {
+				gCpuProfFrames[base + k] = stack[k]
+				k += 1
+			}
+			gCpuProfDepths[slot] = depth
 			gCpuProfSamples[slot] = 1
 			gCpuProfLen = slot + 1
 		}
@@ -1953,6 +1983,66 @@ fun CpuProfShouldSample() -> Bool {
 }
 
 @NoGC
+fun CpuProfAppendCstr(buf: *CChar, cap: I64, pos: I64, s: *CChar) -> I64 {
+	unsafe {
+		if pos >= cap || ((s as I64) == 0) { return pos }
+		var p = pos
+		var i: I64 = 0
+		for p < cap {
+			let ch = *(s + i)
+			if (ch as I64) == 0 { break }
+			*(buf + p) = ch
+			p += 1
+			i += 1
+		}
+		p
+	}
+}
+
+@NoGC
+fun CpuProfWriteToBufLocked(buf: *CChar, cap: I64) -> I64 {
+	unsafe {
+		if ((buf as I64) == 0) || cap <= 0 || gCpuProfLen <= 0 { return 0 }
+		let funcs = LinNatDebugFuncs()
+		let cnt = LinNatDebugFuncCount()
+		if ((funcs as I64) == 0) || cnt <= 0 { return 0 }
+		let rdataBase = LinNatRdataBase()
+		var pos: I64 = 0
+		var numBuf: Array[CChar, 32] = Array.Zero()
+		var i: I64 = 0
+		for i < gCpuProfLen {
+			let d = gCpuProfDepths[i]
+			let samples = gCpuProfSamples[i]
+			if d > 0 && samples > 0 {
+				let lineStart = pos
+				pos = CpuProfAppendCstr(buf, cap, pos, CStr("lin_cpu"))
+				let base = i * CPU_PROF_DEPTH
+				var k: I64 = d - 1
+				for k >= 0 {
+					let fidx = gCpuProfFrames[base + k]
+					if fidx >= 0 && fidx < cnt {
+						let df = funcs + fidx
+						let nm = if (*df).nameRel != (0 as U32) { (((rdataBase + ((*df).nameRel as U64)) as USize) as *CChar) } else { CStr("unknown") }
+						pos = CpuProfAppendCstr(buf, cap, pos, CStr(";"))
+						pos = CpuProfAppendCstr(buf, cap, pos, nm)
+					}
+					k -= 1
+				}
+				let nn = c_snprintf(numBuf.AsPtr(), 32 as CSize, CStr(" %lld\n"), samples as CLongLong)
+				if nn > (0 as CInt) && pos + (nn as I64) <= cap {
+					pos = CpuProfAppendCstr(buf, cap, pos, numBuf.AsPtr())
+				} else {
+					pos = lineStart
+					break
+				}
+			}
+			i += 1
+		}
+		pos
+	}
+}
+
+@NoGC
 fun CpuProfFlush() {
 	unsafe {
 		if gCpuProfEnabled == 0 || gCpuProfLen <= 0 { return }
@@ -1960,39 +2050,55 @@ fun CpuProfFlush() {
 			.Some(p) => p
 			.None => return
 		}
-		let funcs = LinNatDebugFuncs()
-		let cnt = LinNatDebugFuncCount()
-		if ((funcs as I64) == 0) || cnt <= 0 { return }
-		let rdataBase = LinNatRdataBase()
 		let fp = plat_fopen(cpuPath, CStr("wb"))
 		if ((fp as I64) == 0) { return }
-		let buf = (c_calloc(384 as CSize, 1 as CSize) as *CChar)
+		let cap: I64 = 65536
+		let buf = (c_calloc(cap as CSize, 1 as CSize) as *CChar)
 		if !((buf as I64) == 0) {
-			var i: I64 = 0
-			for i < gCpuProfLen {
-				let li = gCpuProfLeafIdx[i]
-				let pi = gCpuProfParentIdx[i]
-				let samples = gCpuProfSamples[i]
-				if li >= 0 && li < cnt {
-					let ldf = funcs + li
-					let lnm = if (*ldf).nameRel != (0 as U32) { (((rdataBase + ((*ldf).nameRel as U64)) as USize) as *CChar) } else { CStr("unknown") }
-					var n: CInt = 0 as CInt
-					if pi >= 0 && pi < cnt {
-						let pdf = funcs + pi
-						let pnm = if (*pdf).nameRel != (0 as U32) { (((rdataBase + ((*pdf).nameRel as U64)) as USize) as *CChar) } else { CStr("unknown") }
-						n = c_snprintf(buf, 384 as CSize, CStr("lin_cpu;%s;%s %lld\n"), pnm, lnm, samples as CLongLong)
-					} else {
-						n = c_snprintf(buf, 384 as CSize, CStr("lin_cpu;%s %lld\n"), lnm, samples as CLongLong)
-					}
-					if n > (0 as CInt) {
-						_ = plat_fwrite((buf as *CVoid), 1 as CSize, n as CSize, fp)
-					}
-				}
-				i += 1
+			for !LinNatAtomicCasI64(&gCpuProfLock, 0, 1) {}
+			let n = CpuProfWriteToBufLocked(buf, cap)
+			LinNatAtomicStoreI64(&gCpuProfLock, 0)
+			if n > 0 {
+				_ = plat_fwrite((buf as *CVoid), 1 as CSize, n as CSize, fp)
 			}
 			c_free((buf as *CVoid))
 		}
 		_ = plat_fclose(fp)
+	}
+}
+
+@Export("lin_prof_cpu_start")
+@NoGC
+pub fun LinProfCpuStart() -> I64 {
+	unsafe {
+		if !LinNatAtomicCasI64(&gCpuProfActive, 0, 1) { return 0 }
+		for !LinNatAtomicCasI64(&gCpuProfLock, 0, 1) {}
+		gCpuProfLen = 0
+		LinNatAtomicStoreI64(&gCpuProfLock, 0)
+		gCpuProfInit = 1
+		gCpuProfLastNs = LinOsNowNanos()
+		gCpuProfEnabled = 1
+		let wb = if LinNatAtomicLoadI64(&gGcPhase) == GC_CONCURRENT { 1 } else { 0 }
+		LinNatSetGcFlags(1, wb)
+		1
+	}
+}
+
+@Export("lin_prof_cpu_stop_dump")
+@NoGC
+pub fun LinProfCpuStopDump(buf: *CChar, cap: I64) -> I64 {
+	unsafe {
+		if LinNatAtomicLoadI64(&gCpuProfActive) == 0 { return -1 }
+		gCpuProfEnabled = 0
+		let sf = if LinNatAtomicLoadI64(&gStwRequested) != 0 { 1 } else { 0 }
+		let wb = if LinNatAtomicLoadI64(&gGcPhase) == GC_CONCURRENT { 1 } else { 0 }
+		LinNatSetGcFlags(sf, wb)
+		for !LinNatAtomicCasI64(&gCpuProfLock, 0, 1) {}
+		let n = CpuProfWriteToBufLocked(buf, cap)
+		gCpuProfLen = 0
+		LinNatAtomicStoreI64(&gCpuProfLock, 0)
+		LinNatAtomicStoreI64(&gCpuProfActive, 0)
+		n
 	}
 }
 
@@ -2317,6 +2423,80 @@ fun HeapProfFlush() {
 	}
 }
 
+@Export("lin_prof_heap_start")
+@NoGC
+pub fun LinProfHeapStart() {
+	unsafe {
+		gHeapProfInit = 1
+		gHeapProfEnabled = 1
+	}
+}
+
+@Export("lin_prof_heap_stop")
+@NoGC
+pub fun LinProfHeapStop() {
+	unsafe {
+		gHeapProfEnabled = 0
+	}
+}
+
+@Export("lin_prof_heap_reset")
+@NoGC
+pub fun LinProfHeapReset() {
+	unsafe {
+		SpinLockRaw(&gGcAllocLock)
+		gHeapProfLen = 0
+		SpinUnlockRaw(&gGcAllocLock)
+	}
+}
+
+@Export("lin_prof_heap_dump")
+@NoGC
+pub fun LinProfHeapDump(buf: *CChar, cap: I64) -> I64 {
+	unsafe {
+		if ((buf as I64) == 0) || cap <= 0 { return 0 }
+		SpinLockRaw(&gGcAllocLock)
+		var pos: I64 = 0
+		var lineBuf: Array[CChar, 256] = Array.Zero()
+		var i: I64 = 0
+		for i < gHeapProfLen {
+			let n = c_snprintf(lineBuf.AsPtr(), 256 as CSize, CStr("lin_heap;%s %lld\n"), gHeapProfNames[i], gHeapProfBytes[i] as CLongLong)
+			if n > (0 as CInt) && pos + (n as I64) <= cap {
+				pos = CpuProfAppendCstr(buf, cap, pos, lineBuf.AsPtr())
+			} else if n > (0 as CInt) {
+				break
+			}
+			i += 1
+		}
+		SpinUnlockRaw(&gGcAllocLock)
+		pos
+	}
+}
+
+@Export("lin_prof_gc_stats")
+@NoGC
+pub fun LinProfGcStats(out: *I64) {
+	unsafe {
+		if ((out as I64) == 0) { return }
+		SpinLockRaw(&gGcAllocLock)
+		var localBytes: I64 = 0
+		var localCount: I64 = 0
+		if let .Some(th) = gTlsSelfThread {
+			localBytes = (*th).localAllocBytes
+			localCount = (*th).localAllocCount
+		}
+		*(out + 0) = gGcLiveBytes as I64
+		*(out + 1) = gGcLiveCount as I64
+		*(out + 2) = gGcTotalAllocBytes + localBytes
+		*(out + 3) = gGcTotalAllocCount + localCount
+		*(out + 4) = gGcCycleSeq
+		*(out + 5) = gGcThreshold as I64
+		*(out + 6) = gGcTotalPauseNs
+		*(out + 7) = gGcLastPauseNs
+		SpinUnlockRaw(&gGcAllocLock)
+	}
+}
+
 @NoGC
 fun GcTraceEnabled() -> Bool {
 	unsafe {
@@ -2339,7 +2519,7 @@ fun SweepAllSpansLocked() {
 	unsafe {
 		let traceOn = GcTraceEnabled()
 		let beforeBytes = gGcLiveBytes as I64
-		let tSweep0 = if traceOn { LinOsNowNanos() } else { 0 }
+		let tSweep0 = LinOsNowNanos()
 		SpinLockRaw(&gThreadListLock)
 		var cthOpt = gThreadList
 		for true {
@@ -2436,8 +2616,11 @@ fun SweepAllSpansLocked() {
 		}
 		gGcThreshold = nextThreshold as CSize
 		gGcCycleSeq += 1
+		let sweepNs = LinOsNowNanos() - tSweep0
+		gGcLastPauseNs = sweepNs
+		gGcTotalPauseNs += sweepNs
 		if traceOn {
-			let sweepMs = ((LinOsNowNanos() - tSweep0) as F64) / 1000000.0
+			let sweepMs = (sweepNs as F64) / 1000000.0
 			let buf = (c_calloc(192 as CSize, 1 as CSize) as *CChar)
 			if !((buf as I64) == 0) {
 				let n = c_snprintf(buf, 192 as CSize, CStr("gc #%lld: sweep %.2fms, live %lldKB -> %lldKB (%lld objs), next %lldKB\n"), gGcCycleSeq as CLongLong, sweepMs, (beforeBytes / 1024) as CLongLong, (keptBytes / 1024) as CLongLong, keptCount as CLongLong, (nextThreshold / 1024) as CLongLong)
