@@ -232,7 +232,7 @@ A package is defined by `lin.toml`:
 
 - `[dependencies]` accepts `"owner/name" = "^1.2.3"` (imported by short name) and `alias = { pkg = "owner/name", version = "1.2.3" }`. Each import name must resolve to a single package satisfying all constraints (`PKG007` on conflict).
 - Version constraints: exact tag; `^` locks the first non-zero component; `~` locks major and minor; `*` picks the highest stable release. `lin.lock` records index, source, version, and commit.
-- Build flags: `bare = true` (runtime-free mode; forbids depending on non-`bare` external packages, `PKG010`), `unsafe = true` (function bodies default to `unsafe` without changing the external API contract), `shared = true`, `static = true`, `no_libc = true`, `hot_update = true`.
+- Build flags: `bare = true` (runtime-free mode; forbids depending on non-`bare` external packages, `PKG010`), `unsafe = true` (function bodies default to `unsafe` without changing the external API contract), `shared = true`, `static = true`, `no_libc = true`, `hot_update = true`, `sourcemap = true` (emits Source Map v3 `.mjs.map` with `//# sourceMappingURL=...` for `--target js`, also enabled via CLI `--sourcemap`).
 
 ### 3.4 Visibility
 

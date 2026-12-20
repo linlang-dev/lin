@@ -232,7 +232,7 @@ ImportItem  = ident [ "as" ident ] .
 
 - `[dependencies]` 支持 `"owner/name" = "^1.2.3"`（按短名导入）与 `alias = { pkg = "owner/name", version = "1.2.3" }`（按别名导入）。同一导入名只能指向同一个包与满足各约束的版本（冲突报 `PKG007`）。
 - 版本约束：精确匹配完整标签；`^` 固定到首个非零分量；`~` 固定主次版本；`*` 选择最高稳定版。`lin.lock` 锁定索引、来源、版本与提交。
-- 构建模式开关：`bare = true`（裸跑无运行时模式，禁止依赖非 `bare` 外部包，报 `PKG010`）、`unsafe = true`（包内函数体默认处于 `unsafe` 上下文，不改变对外 API 契约）、`shared = true`、`static = true`、`no_libc = true`、`hot_update = true`。
+- 构建模式开关：`bare = true`（裸跑无运行时模式，禁止依赖非 `bare` 外部包，报 `PKG010`）、`unsafe = true`（包内函数体默认处于 `unsafe` 上下文，不改变对外 API 契约）、`shared = true`、`static = true`、`no_libc = true`、`hot_update = true`、`sourcemap = true`（配合 `--target js` 输出 Source Map v3 `.mjs.map` 与 `//# sourceMappingURL=...`，亦可由 CLI `--sourcemap` 开启）。
 
 ### 3.4 可见性
 
