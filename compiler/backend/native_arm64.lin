@@ -376,6 +376,10 @@ def Arm64Asm {
 		self.Emit32(0xF100001F | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5))
 	}
 
+	pub fun CselReg(var self, xd: I64, xn: I64, xm: I64, cond: I64) {
+		self.Emit32(0x9A800000 | ((xm & 31) << 16) | ((cond & 15) << 12) | ((xn & 31) << 5) | (xd & 31))
+	}
+
 	// CSET Xd, cond  (CSINC Xd, XZR, XZR, cond ^ 1)
 	pub fun Cset(var self, rd: I64, cond: I64) {
 		let inv = (cond ^ 1) & 15
@@ -3020,6 +3024,92 @@ def Arm64Linker {
 		})
 	}
 
+	fun TryEmitArm64CselSelect(var self, fn: ^ir.IrFunc, condCode: I64, tb: I64, eb: I64, curBlkIdx: I64, vEnds: List[I64], blkEndPos: List[I64], vregOffs: List[I64], predCount: List[I64], skipBlk: List[Bool], var patches: List[Arm64JumpPatch]) -> Bool {
+		let nBlks = fn.blocks.Len()
+		if tb < 0 || tb >= nBlks || eb < 0 || eb >= nBlks || tb == eb { return false }
+
+		var useDiamond = false
+		var useTriT = false
+		var useTriE = false
+		var mergeBlk = -1
+		var dstV = -1
+		var tIsConst = false
+		var tReg = -1
+		var tImm: I64 = 0
+		var eIsConst = false
+		var eReg = -1
+		var eImm: I64 = 0
+		var selCond = condCode
+
+		if tb > curBlkIdx && eb > curBlkIdx && predCount[tb] == 1 && predCount[eb] == 1 {
+			let infoT = NatAnalyzeSelectBranch(fn, tb, blkEndPos[tb], vEnds)
+			let infoE = NatAnalyzeSelectBranch(fn, eb, blkEndPos[eb], vEnds)
+			if infoT.ok && infoE.ok && infoT.mergeBlk == infoE.mergeBlk && infoT.dstV == infoE.dstV {
+				useDiamond = true
+				mergeBlk = infoT.mergeBlk
+				dstV = infoT.dstV
+				tIsConst = infoT.isConst; tReg = infoT.srcV; tImm = infoT.imm
+				eIsConst = infoE.isConst; eReg = infoE.srcV; eImm = infoE.imm
+			}
+		}
+		if !useDiamond && tb > curBlkIdx && predCount[tb] == 1 {
+			let infoT = NatAnalyzeSelectBranch(fn, tb, blkEndPos[tb], vEnds)
+			if infoT.ok && infoT.mergeBlk == eb {
+				useTriT = true
+				mergeBlk = eb
+				dstV = infoT.dstV
+				tIsConst = infoT.isConst; tReg = infoT.srcV; tImm = infoT.imm
+				eIsConst = false; eReg = dstV; eImm = 0
+			}
+		}
+		if !useDiamond && !useTriT && eb > curBlkIdx && predCount[eb] == 1 {
+			let infoE = NatAnalyzeSelectBranch(fn, eb, blkEndPos[eb], vEnds)
+			if infoE.ok && infoE.mergeBlk == tb {
+				useTriE = true
+				mergeBlk = tb
+				dstV = infoE.dstV
+				selCond = condCode ^ 1
+				tIsConst = infoE.isConst; tReg = infoE.srcV; tImm = infoE.imm
+				eIsConst = false; eReg = dstV; eImm = 0
+			}
+		}
+		if !useDiamond && !useTriT && !useTriE { return false }
+		if dstV < 0 || dstV >= fn.vregs.Len() || Arm64IsAgg(fn.vregs[dstV].kind) || Arm64IsFloat(fn.vregs[dstV].kind) { return false }
+
+		if tIsConst {
+			self.assem.MovImm64(ARM64_X9, tImm)
+		} else {
+			if tReg < 0 || tReg >= fn.vregs.Len() || Arm64IsAgg(fn.vregs[tReg].kind) || Arm64IsFloat(fn.vregs[tReg].kind) { return false }
+			self.LoadVReg(fn, tReg, ARM64_X9, vregOffs)
+		}
+		if eIsConst {
+			self.assem.MovImm64(ARM64_X10, eImm)
+		} else {
+			if eReg < 0 || eReg >= fn.vregs.Len() || Arm64IsAgg(fn.vregs[eReg].kind) || Arm64IsFloat(fn.vregs[eReg].kind) { return false }
+			self.LoadVReg(fn, eReg, ARM64_X10, vregOffs)
+		}
+		self.assem.CselReg(ARM64_X9, ARM64_X9, ARM64_X10, selCond)
+		self.StoreVReg(fn, dstV, ARM64_X9, vregOffs)
+
+		if useDiamond {
+			skipBlk[tb] = true
+			skipBlk[eb] = true
+		} else if useTriT {
+			skipBlk[tb] = true
+		} else {
+			skipBlk[eb] = true
+		}
+		var nextEmit = curBlkIdx + 1
+		for nextEmit < nBlks && skipBlk[nextEmit] {
+			nextEmit += 1
+		}
+		if mergeBlk != nextEmit {
+			let pJ = self.assem.BRelPlaceholder()
+			patches.Push(Arm64JumpPatch{ off: pJ; cond: -1; targetBlk: mergeBlk })
+		}
+		true
+	}
+
 	fun Arm64SimdRegOf(self, v: I64) -> I64 {
 		if v >= 0 && v < self.curVRegSimdRegs.Len() { return self.curVRegSimdRegs[v] }
 		-1
@@ -4269,6 +4359,9 @@ def Arm64Linker {
 		}
 		var patches: List[Arm64JumpPatch] = []
 		var jumpTables: List[Arm64JumpTable] = []
+		let predCount = NatComputeBlockPredCounts(fn)
+		let skipBlk: List[Bool] = []
+		for _ in fn.blocks { skipBlk.Push(false) }
 
 		var blkPosCursor = 0
 		bi = 0
@@ -4277,6 +4370,11 @@ def Arm64Linker {
 			let blk = fn.blocks[bi]
 			let nI = blk.insts.Len()
 			let blkTermPos = blkPosCursor + nI
+			if skipBlk[bi] {
+				blkPosCursor = blkTermPos + 1
+				bi += 1
+				continue
+			}
 			var fusedCmpBr = false
 			if nI > 0 {
 				match blk.term {
@@ -4303,7 +4401,9 @@ def Arm64Linker {
 										let uns = Arm64IsUnsigned(k)
 										if op == "==" { condCode = ARM64_COND_EQ } else if op == "!=" { condCode = ARM64_COND_NE } else if op == "<" { condCode = if uns { ARM64_COND_CC } else { ARM64_COND_LT } } else if op == ">" { condCode = if uns { ARM64_COND_HI } else { ARM64_COND_GT } } else if op == "<=" { condCode = if uns { ARM64_COND_LS } else { ARM64_COND_LE } } else if op == ">=" { condCode = if uns { ARM64_COND_CS } else { ARM64_COND_GE } }
 									}
-									if tb == bi + 1 && !Arm64IsFloat(k) {
+									if !Arm64IsFloat(k) && self.TryEmitArm64CselSelect(fn, condCode, tb, eb, bi, vEnds, blkEndPos, vregOffs, predCount, skipBlk, var patches) {
+										fusedCmpBr = true
+									} else if tb == bi + 1 && !Arm64IsFloat(k) {
 										// Invert condition and jump to eb, fall through to tb
 										let invCond = condCode ^ 1
 										let pE = self.assem.BCondPlaceholder(invCond)

@@ -79,6 +79,104 @@ struct NatJumpTable {
 	pub targets: List[I64]
 }
 
+struct NatSelectBranchInfo {
+	pub ok: Bool = false
+	pub mergeBlk: I64 = -1
+	pub dstV: I64 = -1
+	pub isConst: Bool = false
+	pub srcV: I64 = -1
+	pub imm: I64 = 0
+}
+
+fun NatComputeBlockPredCounts(fn: ^ir.IrFunc) -> List[I64] {
+	let n = fn.blocks.Len()
+	let preds: List[I64] = []
+	var i = 0
+	for i < n {
+		preds.Push(0)
+		i += 1
+	}
+	if n > 0 { preds[0] = 1 }
+	for blk in fn.blocks {
+		match blk.term {
+			.Br(t) => { if t >= 0 && t < n { preds[t] = preds[t] + 1 } }
+			.CondBr(_, tb, eb) => {
+				if tb >= 0 && tb < n { preds[tb] = preds[tb] + 1 }
+				if eb >= 0 && eb < n { preds[eb] = preds[eb] + 1 }
+			}
+			.Switch(_, _, targets, defB) => {
+				for t in targets { if t >= 0 && t < n { preds[t] = preds[t] + 1 } }
+				if defB >= 0 && defB < n { preds[defB] = preds[defB] + 1 }
+			}
+			_ => {}
+		}
+	}
+	preds
+}
+
+fun NatKindIsSelectScalar(k: ir.IrValKind) -> Bool {
+	if ir.IrKindIsFloat(k) { return false }
+	match k {
+		.Void => false
+		.Aggregate(_) => false
+		_ => true
+	}
+}
+
+fun NatAnalyzeSelectBranch(fn: ^ir.IrFunc, blkIdx: I64, blkEndPos: I64, vEnds: List[I64]) -> NatSelectBranchInfo {
+	let empty = NatSelectBranchInfo{}
+	if blkIdx < 0 || blkIdx >= fn.blocks.Len() { return empty }
+	let blk = fn.blocks[blkIdx]
+	var mergeBlk = -1
+	match blk.term {
+		.Br(t) => { mergeBlk = t }
+		_ => { return empty }
+	}
+	if mergeBlk < 0 || mergeBlk >= fn.blocks.Len() { return empty }
+	let nI = blk.insts.Len()
+	if nI == 1 {
+		match blk.insts[0] {
+			.Move(d, s, k, _) => {
+				if d >= 0 && s >= 0 && NatKindIsSelectScalar(k) {
+					return NatSelectBranchInfo{ ok: true; mergeBlk: mergeBlk; dstV: d; isConst: false; srcV: s; imm: 0 }
+				}
+			}
+			.ConstInt(d, imm, k) => {
+				if d >= 0 && NatKindIsSelectScalar(k) {
+					return NatSelectBranchInfo{ ok: true; mergeBlk: mergeBlk; dstV: d; isConst: true; srcV: -1; imm: imm }
+				}
+			}
+			.ConstBool(d, bv) => {
+				if d >= 0 {
+					return NatSelectBranchInfo{ ok: true; mergeBlk: mergeBlk; dstV: d; isConst: true; srcV: -1; imm: if bv { 1 } else { 0 } }
+				}
+			}
+			_ => {}
+		}
+		return empty
+	}
+	if nI == 2 {
+		var tmpV = -1
+		var imm: I64 = 0
+		match blk.insts[0] {
+			.ConstInt(td, cv, tk) => { if td >= 0 && NatKindIsSelectScalar(tk) { tmpV = td; imm = cv } }
+			.ConstBool(td, bv) => { if td >= 0 { tmpV = td; imm = if bv { 1 } else { 0 } } }
+			_ => {}
+		}
+		if tmpV >= 0 && tmpV < vEnds.Len() && vEnds[tmpV] <= blkEndPos {
+			match blk.insts[1] {
+				.Move(d, s, k, _) => {
+					if d >= 0 && s == tmpV && NatKindIsSelectScalar(k) {
+						return NatSelectBranchInfo{ ok: true; mergeBlk: mergeBlk; dstV: d; isConst: true; srcV: -1; imm: imm }
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+	empty
+}
+
 @When(BuildTarget.ARCH != .Wasm32)
 @Extern("lin_list_append_bytes")
 fun nat_list_append_bytes(dst: List[U8], src: *U8, n: I64)
@@ -274,7 +372,11 @@ def X64Asm {
 			self.XorR32(dst, dst)
 			return
 		}
-		if imm > 0 && imm <= 0x7FFFFFFF {
+		self.MovRI64NoFlags(dst, imm)
+	}
+
+	fun MovRI64NoFlags(var self, dst: I64, imm: I64) {
+		if imm >= 0 && imm <= 0x7FFFFFFF {
 			if (dst & 8) != 0 { self.code.Emit8(0x41) }
 			self.code.Emit8(0xB8 + (dst & 7))
 			self.code.Emit32LE(imm)
@@ -290,6 +392,13 @@ def X64Asm {
 		self.EmitRex(true, 0, 0, dst, false)
 		self.code.Emit8(0xB8 + (dst & 7))
 		self.code.Emit64LE(imm)
+	}
+
+	fun CmovccRR(var self, cc: I64, dst: I64, src: I64) {
+		self.EmitRex(true, dst, 0, src, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0x40 | (cc & 15))
+		self.code.Emit8(0xC0 | ((dst & 7) << 3) | (src & 7))
 	}
 
 	fun XorR32(var self, dst: I64, src: I64) {
@@ -3121,6 +3230,100 @@ def NatLinker {
 		}
 	}
 
+	fun TryEmitCmovSelect(var self, fn: ^ir.IrFunc, plan: NatFuncPlan, cc: I64, tb: I64, eb: I64, curBlkIdx: I64, predCount: List[I64], skipBlk: List[Bool], jumpPatches: List[NatJumpPatch]) -> Bool {
+		let nBlks = fn.blocks.Len()
+		if tb < 0 || tb >= nBlks || eb < 0 || eb >= nBlks || tb == eb { return false }
+
+		var useDiamond = false
+		var useTriT = false
+		var useTriE = false
+		var mergeBlk = -1
+		var dstV = -1
+		var tIsConst = false
+		var tReg = -1
+		var tImm: I64 = 0
+		var eIsConst = false
+		var eReg = -1
+		var eImm: I64 = 0
+		var selCc = cc
+
+		if tb > curBlkIdx && eb > curBlkIdx && predCount[tb] == 1 && predCount[eb] == 1 {
+			let endT = plan.blockStartPos[tb] + fn.blocks[tb].insts.Len()
+			let endE = plan.blockStartPos[eb] + fn.blocks[eb].insts.Len()
+			let infoT = NatAnalyzeSelectBranch(fn, tb, endT, plan.vregEnds)
+			let infoE = NatAnalyzeSelectBranch(fn, eb, endE, plan.vregEnds)
+			if infoT.ok && infoE.ok && infoT.mergeBlk == infoE.mergeBlk && infoT.dstV == infoE.dstV {
+				useDiamond = true
+				mergeBlk = infoT.mergeBlk
+				dstV = infoT.dstV
+				tIsConst = infoT.isConst; tReg = infoT.srcV; tImm = infoT.imm
+				eIsConst = infoE.isConst; eReg = infoE.srcV; eImm = infoE.imm
+			}
+		}
+		if !useDiamond && tb > curBlkIdx && predCount[tb] == 1 {
+			let endT = plan.blockStartPos[tb] + fn.blocks[tb].insts.Len()
+			let infoT = NatAnalyzeSelectBranch(fn, tb, endT, plan.vregEnds)
+			if infoT.ok && infoT.mergeBlk == eb {
+				useTriT = true
+				mergeBlk = eb
+				dstV = infoT.dstV
+				tIsConst = infoT.isConst; tReg = infoT.srcV; tImm = infoT.imm
+				eIsConst = false; eReg = dstV; eImm = 0
+			}
+		}
+		if !useDiamond && !useTriT && eb > curBlkIdx && predCount[eb] == 1 {
+			let endE = plan.blockStartPos[eb] + fn.blocks[eb].insts.Len()
+			let infoE = NatAnalyzeSelectBranch(fn, eb, endE, plan.vregEnds)
+			if infoE.ok && infoE.mergeBlk == tb {
+				useTriE = true
+				mergeBlk = tb
+				dstV = infoE.dstV
+				selCc = cc ^ 1
+				tIsConst = infoE.isConst; tReg = infoE.srcV; tImm = infoE.imm
+				eIsConst = false; eReg = dstV; eImm = 0
+			}
+		}
+		if !useDiamond && !useTriT && !useTriE { return false }
+		if dstV < 0 || dstV >= plan.vregLocs.Len() { return false }
+		let dLoc = plan.vregLocs[dstV]
+		if dLoc.isAgg || dLoc.isFloat { return false }
+
+		// Load false-value into REG_RAX and true-value into REG_R10 (no-flags MOVs only!), then CMOVcc
+		if eIsConst {
+			self.assem.MovRI64NoFlags(REG_RAX, eImm)
+		} else {
+			if eReg < 0 || eReg >= plan.vregLocs.Len() || plan.vregLocs[eReg].isAgg || plan.vregLocs[eReg].isFloat { return false }
+			self.LoadVRegForced(plan, eReg, REG_RAX)
+		}
+		var tPhys = REG_R10
+		if tIsConst {
+			self.assem.MovRI64NoFlags(REG_R10, tImm)
+		} else {
+			if tReg < 0 || tReg >= plan.vregLocs.Len() || plan.vregLocs[tReg].isAgg || plan.vregLocs[tReg].isFloat { return false }
+			tPhys = self.LoadVRegToGpr(plan, tReg, REG_R10)
+		}
+		self.assem.CmovccRR(selCc, REG_RAX, tPhys)
+		self.StoreGprToVReg(plan, dstV, REG_RAX)
+
+		if useDiamond {
+			skipBlk[tb] = true
+			skipBlk[eb] = true
+		} else if useTriT {
+			skipBlk[tb] = true
+		} else {
+			skipBlk[eb] = true
+		}
+		var nextEmit = curBlkIdx + 1
+		for nextEmit < nBlks && skipBlk[nextEmit] {
+			nextEmit += 1
+		}
+		if mergeBlk != nextEmit {
+			let pJ = self.assem.JmpRel32Placeholder()
+			jumpPatches.Push(NatJumpPatch{ patchOff: pJ; targetBlock: mergeBlk })
+		}
+		true
+	}
+
 	fun RequireExtern(var self, sym: String, libHint: String) -> String {
 		if self.allFuncs.Has(sym) || self.definedSyms.Has(sym) || self.preDefinedSyms.Has(sym) {
 			return sym
@@ -3883,10 +4086,18 @@ def NatLinker {
 			}
 		}
 
+		let predCount = NatComputeBlockPredCounts(fn)
+		let skipBlk: List[Bool] = []
+		for _ in fn.blocks { skipBlk.Push(false) }
+
 		var curBlkIdx = 0
 		for curBlkIdx < fn.blocks.Len() {
 			let blk = fn.blocks[curBlkIdx]
 			blockOffsets.Push(self.assem.code.Len())
+			if skipBlk[curBlkIdx] {
+				curBlkIdx += 1
+				continue
+			}
 			let nInst = blk.insts.Len()
 			let blkPos0 = plan.blockStartPos[curBlkIdx]
 			var fusedCondDone = false
@@ -3975,7 +4186,9 @@ def NatLinker {
 										match blk.term {
 											.CondBr(condV, tb, eb) => {
 												if condV == cd && plan.vregStarts[cd] == blkPos0 + ii + 1 && plan.vregEnds[cd] == blkPos0 + ii + 2 {
-													self.EmitCondJump(cc, tb, eb, curBlkIdx, jumpPatches)
+													if !self.TryEmitCmovSelect(fn, plan, cc, tb, eb, curBlkIdx, predCount, skipBlk, jumpPatches) {
+														self.EmitCondJump(cc, tb, eb, curBlkIdx, jumpPatches)
+													}
 													fusedCondDone = true
 													fusedToBranch = true
 												}
@@ -4221,7 +4434,9 @@ def NatLinker {
 											let rReg = self.LoadVRegToGpr(plan, cr, REG_R10)
 											self.assem.CmpRR(lReg, rReg)
 											let cc = CcCodeForCmp(cop, ir.IrKindIsUnsigned(ck) || ir.IrKindIsPtr(ck))
-											self.EmitCondJump(cc, tb, eb, curBlkIdx, jumpPatches)
+											if !self.TryEmitCmovSelect(fn, plan, cc, tb, eb, curBlkIdx, predCount, skipBlk, jumpPatches) {
+												self.EmitCondJump(cc, tb, eb, curBlkIdx, jumpPatches)
+											}
 											fusedCmpBr = true
 											fusedCondDone = true
 										}
