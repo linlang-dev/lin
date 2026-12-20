@@ -1109,6 +1109,12 @@ fun X64MatchSimdOp(sym: String, curFnName: String) -> String {
 	""
 }
 
+fun X64IsSimd16TypeName(t: String) -> Bool {
+	t == "F32x4" || t == "F64x2" || t == "I32x4" || t == "U8x16" ||
+		t.EndsWith("_F32x4") || t.EndsWith("_F64x2") || t.EndsWith("_I32x4") || t.EndsWith("_U8x16") ||
+		t.EndsWith(".F32x4") || t.EndsWith(".F64x2") || t.EndsWith(".I32x4") || t.EndsWith(".U8x16")
+}
+
 fun X64IsSimd16VReg(vregs: List[ir.IrVReg], v: I64) -> Bool {
 	if v < 0 || v >= vregs.Len() { return false }
 	let vr = vregs[v]
@@ -1777,6 +1783,62 @@ fun PlanFunctionFrameAndRegs(fn: ^ir.IrFunc, prog: ^ir.IrProgram, tlsOffsets: Ma
 		vi += 1
 	}
 
+	// Identify 16-byte `core.simd` aggregate vregs eligible for XMM register allocation
+	let canXmmSimd: List[Bool] = []
+	var hasSimdCand = false
+	vi = 0
+	for vi < nV {
+		let vr = fn.vregs[vi]
+		let ok = vr.size == 16 && (match vr.kind { .Aggregate(_) => true; _ => false }) && X64IsSimd16TypeName(vr.linType)
+		canXmmSimd.Push(ok)
+		if ok { hasSimdCand = true }
+		vi += 1
+	}
+	if hasSimdCand {
+		let dis = (v: I64) => { if v >= 0 && v < nV { canXmmSimd[v] = false } }
+		for blk in fn.blocks {
+			for inst in blk.insts {
+				match inst {
+					.Move(d, s, _, sz) => {
+						if sz != 16 { dis(d); dis(s) }
+					}
+					.Load(d, a, _, _, sz) => {
+						dis(a)
+						if sz != 16 { dis(d) }
+					}
+					.Store(a, _, s, _, sz) => {
+						dis(a)
+						if sz != 16 { dis(s) }
+					}
+					.CallDirect(d, fnSym, args, _, _) => {
+						if !X64CanInlineSimdCall(fnSym, fn.name, d, args, fn.vregs) {
+							dis(d)
+							for a in args { dis(a) }
+						}
+					}
+					_ => {
+						dis(ir.IrInstDefVReg(inst))
+						match inst {
+							.GcLoad(_, a, _, _, _) | .RawLoad(_, a, _, _, _) | .ZeroMem(a, _) | .FieldAddr(_, a, _) | .UnaryOp(_, _, a, _) | .Cast(_, a, _, _) | .MakeClosure(_, _, a) | .MakeDynBox(_, a, _) | .DynIsType(_, a, _) | .DynDowncast(_, a, _, _, _) | .PinEnter(a) | .PinExit(a) | .DeferRunUntil(a) | .RecoverCall(_, _, a, _, _) | .Panic(a) => dis(a)
+							.GcStore(a, _, s, _, _) | .RawStore(a, _, s, _, _) | .CopyMem(a, s, _) | .IndexAddr(_, a, s, _) | .BinOp(_, _, a, s, _) | .Cmp(_, _, a, s, _) | .DeferPush(_, a, s) => { dis(a); dis(s) }
+							.CallExtern(_, _, _, args, _, _, _, _) => { for a in args { dis(a) } }
+							.CallIndirect(_, fv, args, _, _, _) => { dis(fv); for a in args { dis(a) } }
+							.CallDyn(_, dv, _, args, _, _) => { dis(dv); for a in args { dis(a) } }
+							.AtomicOp(_, _, p, a, b, _) => { dis(p); dis(a); dis(b) }
+							_ => {}
+						}
+					}
+				}
+			}
+			match blk.term {
+				.CondBr(c, _, _) => dis(c)
+				.Switch(v, _, _, _) => dis(v)
+				.Ret(hv, v) => { if hv { dis(v) } }
+				_ => {}
+			}
+		}
+	}
+
 	// Build sorted intervals (by startPos) before backedge extension for early exit
 	let intervals: List[NatInterval] = []
 	vi = 0
@@ -1947,7 +2009,7 @@ fun PlanFunctionFrameAndRegs(fn: ^ir.IrFunc, prog: ^ir.IrProgram, tlsOffsets: Ma
 			continue
 		}
 
-		if iv.isAgg {
+		if iv.isAgg && !canXmmSimd[iv.vreg] {
 			let rawSz = if locs[iv.vreg].size > 8 { locs[iv.vreg].size } else { 8 }
 			let needSz = NatAlignUp(rawSz, 8)
 			locs[iv.vreg].spillOff = NatAllocSpillSlot(var spillCursor, activeSpills, freeSpills, needSz, iv.startPos, iv.endPos)
@@ -1955,7 +2017,7 @@ fun PlanFunctionFrameAndRegs(fn: ^ir.IrFunc, prog: ^ir.IrProgram, tlsOffsets: Ma
 			continue
 		}
 
-		if iv.isFloat {
+		if iv.isFloat || canXmmSimd[iv.vreg] {
 			var activeXmmMask = 0
 			var xw = 0
 			var xr = 0
@@ -2009,7 +2071,8 @@ fun PlanFunctionFrameAndRegs(fn: ^ir.IrFunc, prog: ^ir.IrProgram, tlsOffsets: Ma
 				if maxIdx >= 0 {
 					let victim = activeXmm[maxIdx]
 					locs[victim.vreg].reg = -1
-					locs[victim.vreg].spillOff = NatAllocSpillSlot(var spillCursor, activeSpills, freeSpills, 8, victim.startPos, victim.endPos)
+					let vSpSz = if locs[victim.vreg].size > 8 { locs[victim.vreg].size } else { 8 }
+					locs[victim.vreg].spillOff = NatAllocSpillSlot(var spillCursor, activeSpills, freeSpills, vSpSz, victim.startPos, victim.endPos)
 					spillVRegs.Push(victim.vreg)
 					locs[iv.vreg].reg = victim.physReg
 					var xci = 0
@@ -2027,7 +2090,8 @@ fun PlanFunctionFrameAndRegs(fn: ^ir.IrFunc, prog: ^ir.IrProgram, tlsOffsets: Ma
 						spillOff: 0
 					}
 				} else {
-					locs[iv.vreg].spillOff = NatAllocSpillSlot(var spillCursor, activeSpills, freeSpills, 8, iv.startPos, iv.endPos)
+					let spSz = if locs[iv.vreg].size > 8 { locs[iv.vreg].size } else { 8 }
+					locs[iv.vreg].spillOff = NatAllocSpillSlot(var spillCursor, activeSpills, freeSpills, spSz, iv.startPos, iv.endPos)
 					spillVRegs.Push(iv.vreg)
 				}
 			}
@@ -2602,6 +2666,24 @@ def NatLinker {
 		self.target.IsSysV()
 	}
 
+	fun LoadSimd16ToXmm(var self, plan: NatFuncPlan, v: I64, scratchXmm: I64) -> I64 {
+		let loc = plan.vregLocs[v]
+		if loc.reg >= 0 { return loc.reg }
+		self.assem.MovupsLoad(scratchXmm, REG_RBP, loc.spillOff)
+		scratchXmm
+	}
+
+	fun StoreXmmToSimd16(var self, plan: NatFuncPlan, d: I64, srcXmm: I64) {
+		let loc = plan.vregLocs[d]
+		if loc.reg >= 0 {
+			if loc.reg != srcXmm {
+				self.assem.MovssRR(loc.reg, srcXmm)
+			}
+		} else {
+			self.assem.MovupsStore(REG_RBP, loc.spillOff, srcXmm)
+		}
+	}
+
 	/// Lowers `core.simd` 128-bit vector methods (`F32x4`/`F64x2`/`I32x4`/`U8x16`) directly into inline SSE2 instructions.
 	fun TryEmitSimdIntrinsicCall(var self, plan: NatFuncPlan, curFnName: String, d: I64, fnSym: String, args: List[I64]) -> Bool {
 		let op = X64MatchSimdOp(fnSym, curFnName)
@@ -2611,49 +2693,70 @@ def NatLinker {
 
 		if op.EndsWith("_Zero") {
 			if args.Len() != 0 || !isAgg16(d) { return false }
-			self.assem.XorpsXmm0()
-			self.assem.MovupsStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+			let dReg = plan.vregLocs[d].reg
+			if dReg >= 0 {
+				self.assem.XorpsRR(dReg, dReg)
+			} else {
+				self.assem.XorpsXmm0()
+				self.assem.MovupsStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+			}
 			return true
 		}
 		if op.EndsWith("_Load") {
 			if args.Len() != 1 || !isAgg16(d) { return false }
 			let pReg = self.LoadVRegToGpr(plan, args[0], REG_R10)
-			self.assem.MovupsLoad(0, pReg, 0)
-			self.assem.MovupsStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+			let dReg = plan.vregLocs[d].reg
+			if dReg >= 0 {
+				self.assem.MovupsLoad(dReg, pReg, 0)
+			} else {
+				self.assem.MovupsLoad(0, pReg, 0)
+				self.assem.MovupsStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+			}
 			return true
 		}
 		if op.EndsWith("_Store") {
 			if d >= 0 || args.Len() != 2 || !isAgg16(args[0]) { return false }
 			let pReg = self.LoadVRegToGpr(plan, args[1], REG_R10)
-			self.assem.MovupsLoad(0, REG_RBP, plan.vregLocs[args[0]].spillOff)
-			self.assem.MovupsStore(pReg, 0, 0)
+			let ax = self.LoadSimd16ToXmm(plan, args[0], 0)
+			self.assem.MovupsStore(pReg, 0, ax)
 			return true
 		}
 		if op.EndsWith("_Sqrt") {
 			if args.Len() != 1 || !isAgg16(d) || !isAgg16(args[0]) { return false }
-			self.assem.MovupsLoad(0, REG_RBP, plan.vregLocs[args[0]].spillOff)
+			let ax = self.LoadSimd16ToXmm(plan, args[0], 0)
+			let dReg = plan.vregLocs[d].reg
+			let dstX = if dReg >= 0 { dReg } else { 0 }
 			if op == "F32x4_Sqrt" {
-				self.assem.SseOpNoPfxRR(0x51, 0, 0)
+				self.assem.SseOpNoPfxRR(0x51, dstX, ax)
 			} else {
-				self.assem.SseOpRR(0x66, 0x51, 0, 0)
+				self.assem.SseOpRR(0x66, 0x51, dstX, ax)
 			}
-			self.assem.MovupsStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+			if dReg < 0 {
+				self.assem.MovupsStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+			}
 			return true
 		}
 		if op.EndsWith("_Fma") {
 			if args.Len() != 3 || !isAgg16(d) || !isAgg16(args[0]) || !isAgg16(args[1]) || !isAgg16(args[2]) { return false }
-			self.assem.MovupsLoad(0, REG_RBP, plan.vregLocs[args[0]].spillOff)
-			self.assem.MovupsLoad(1, REG_RBP, plan.vregLocs[args[1]].spillOff)
+			let ax = self.LoadSimd16ToXmm(plan, args[0], 0)
+			let bx = self.LoadSimd16ToXmm(plan, args[1], 1)
+			let dReg = plan.vregLocs[d].reg
+			let cReg = plan.vregLocs[args[2]].reg
+			let useDirect = dReg >= 0 && dReg != bx && dReg != cReg
+			let accX = if useDirect { dReg } else { 0 }
+			if accX != ax { self.assem.MovssRR(accX, ax) }
 			if op == "F32x4_Fma" {
-				self.assem.SseOpNoPfxRR(0x59, 0, 1) // mulps
-				self.assem.MovupsLoad(1, REG_RBP, plan.vregLocs[args[2]].spillOff)
-				self.assem.SseOpNoPfxRR(0x58, 0, 1) // addps
+				self.assem.SseOpNoPfxRR(0x59, accX, bx)
+				let cx = self.LoadSimd16ToXmm(plan, args[2], 1)
+				self.assem.SseOpNoPfxRR(0x58, accX, cx)
 			} else {
-				self.assem.SseOpRR(0x66, 0x59, 0, 1) // mulpd
-				self.assem.MovupsLoad(1, REG_RBP, plan.vregLocs[args[2]].spillOff)
-				self.assem.SseOpRR(0x66, 0x58, 0, 1) // addpd
+				self.assem.SseOpRR(0x66, 0x59, accX, bx)
+				let cx = self.LoadSimd16ToXmm(plan, args[2], 1)
+				self.assem.SseOpRR(0x66, 0x58, accX, cx)
 			}
-			self.assem.MovupsStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+			if !useDirect {
+				self.StoreXmmToSimd16(plan, d, 0)
+			}
 			return true
 		}
 		if args.Len() != 2 || !isAgg16(d) || !isAgg16(args[0]) || !isAgg16(args[1]) { return false }
@@ -2686,14 +2789,20 @@ def NatLinker {
 			"U8x16_Max" => { pfx = 0x66; opc = 0xDE }
 			_ => return false
 		}
-		self.assem.MovupsLoad(0, REG_RBP, plan.vregLocs[args[0]].spillOff)
-		self.assem.MovupsLoad(1, REG_RBP, plan.vregLocs[args[1]].spillOff)
+		let ax = self.LoadSimd16ToXmm(plan, args[0], 0)
+		let bx = self.LoadSimd16ToXmm(plan, args[1], 1)
+		let dReg = plan.vregLocs[d].reg
+		let useDirect = dReg >= 0 && dReg != bx
+		let accX = if useDirect { dReg } else { 0 }
+		if accX != ax { self.assem.MovssRR(accX, ax) }
 		if pfx == 0 {
-			self.assem.SseOpNoPfxRR(opc, 0, 1)
+			self.assem.SseOpNoPfxRR(opc, accX, bx)
 		} else {
-			self.assem.SseOpRR(pfx, opc, 0, 1)
+			self.assem.SseOpRR(pfx, opc, accX, bx)
 		}
-		self.assem.MovupsStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+		if !useDirect {
+			self.StoreXmmToSimd16(plan, d, 0)
+		}
 		true
 	}
 
@@ -3106,6 +3215,10 @@ def NatLinker {
 		let loc = plan.vregLocs[dstVReg]
 		let sz = if szIn > 0 { szIn } else { 1 }
 		if loc.isAgg {
+			if loc.reg >= 0 && sz == 16 {
+				self.assem.MovupsLoad(loc.reg, addrGpr, off)
+				return
+			}
 			if off != 0 {
 				self.assem.LeaRM(REG_R10, addrGpr, off)
 			} else {
@@ -3139,6 +3252,10 @@ def NatLinker {
 		let loc = plan.vregLocs[srcVReg]
 		let sz = if szIn > 0 { szIn } else { 1 }
 		if loc.isAgg {
+			if loc.reg >= 0 && sz == 16 {
+				self.assem.MovupsStore(addrGpr, off, loc.reg)
+				return
+			}
 			if off != 0 {
 				self.assem.LeaRM(REG_R11, addrGpr, off)
 			} else {
@@ -3810,7 +3927,7 @@ def NatLinker {
 									match blk.insts[ii + 1] {
 										.Store(sa, soff2, sv, sk, ssz) => {
 											let isAg = match sk { .Aggregate(_) => true; _ => false }
-											if sa == ad && soff2 == 0 && isAg && sv >= 0 && sv != ad && sv < plan.vregLocs.Len() && plan.vregLocs[sv].isAgg {
+											if sa == ad && soff2 == 0 && isAg && sv >= 0 && sv != ad && sv < plan.vregLocs.Len() && plan.vregLocs[sv].isAgg && plan.vregLocs[sv].reg < 0 {
 												match blk.insts[ii + 2] {
 													.Load(ld, la, loff, lk, lsz) => {
 														if la == ad && loff >= 0 && loff + lsz <= ssz {
@@ -4241,9 +4358,14 @@ def NatLinker {
 							let dl = plan.vregLocs[d]
 							let sl = plan.vregLocs[s]
 							if dl.isAgg && sl.isAgg {
-								self.assem.LeaRM(REG_R11, REG_RBP, dl.spillOff)
-								self.assem.LeaRM(REG_R10, REG_RBP, sl.spillOff)
-								self.assem.EmitCopyMemRegs(REG_R11, REG_R10, dl.size)
+								if dl.size == 16 && sl.size == 16 && (dl.reg >= 0 || sl.reg >= 0) {
+									let sx = self.LoadSimd16ToXmm(plan, s, 0)
+									self.StoreXmmToSimd16(plan, d, sx)
+								} else {
+									self.assem.LeaRM(REG_R11, REG_RBP, dl.spillOff)
+									self.assem.LeaRM(REG_R10, REG_RBP, sl.spillOff)
+									self.assem.EmitCopyMemRegs(REG_R11, REG_R10, dl.size)
+								}
 							} else if dl.isAgg && !sl.isAgg {
 								let sReg = self.LoadVRegToGpr(plan, s, REG_RAX)
 								self.assem.LeaRM(REG_R11, REG_RBP, dl.spillOff)

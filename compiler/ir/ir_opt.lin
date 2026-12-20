@@ -571,6 +571,161 @@ fun PromoteScalarSlots(fn: ^IrFunc) {
 	}
 }
 
+fun IrIsSimd16TypeName(t: String) -> Bool {
+	t == "F32x4" || t == "F64x2" || t == "I32x4" || t == "U8x16" ||
+		t.EndsWith("_F32x4") || t.EndsWith("_F64x2") || t.EndsWith("_I32x4") || t.EndsWith("_U8x16") ||
+		t.EndsWith(".F32x4") || t.EndsWith(".F64x2") || t.EndsWith(".I32x4") || t.EndsWith(".U8x16")
+}
+
+/// Promotes non-escaping 16-byte `core.simd` local slots (`var v: F32x4` etc.) accessed solely
+/// via full-16B Load/Store into 16B vregs so native backends can keep them in SIMD registers.
+fun PromoteSimdSlots(fn: ^IrFunc) {
+	let nSlots = fn.slots.Len()
+	let nV = fn.vregs.Len()
+	if nSlots == 0 || nV == 0 || fn.blocks.Len() == 0 { return }
+
+	var anySimd = false
+	for sl in fn.slots {
+		if !sl.isGcRoot && !sl.isPinned && !sl.isVarParam && sl.size == 16 && IrIsSimd16TypeName(sl.linType) {
+			anySimd = true
+			break
+		}
+	}
+	if !anySimd { return }
+
+	for blk in fn.blocks {
+		for inst in blk.insts {
+			match inst {
+				.RecoverCall(_, _, _, _, _) => return
+				.InlineAsm(_, _) => return
+				_ => {}
+			}
+		}
+	}
+
+	let eligible: List[Bool] = []
+	let inferredKind: List[IrValKind] = []
+	let hasKind: List[Bool] = []
+	var si = 0
+	for si < nSlots {
+		let sl = fn.slots[si]
+		eligible.Push(!sl.isGcRoot && !sl.isPinned && !sl.isVarParam && sl.size == 16 && IrIsSimd16TypeName(sl.linType))
+		inferredKind.Push(.Void)
+		hasKind.Push(false)
+		si += 1
+	}
+	for prm in fn.params {
+		if prm.slotId >= 0 && prm.slotId < nSlots {
+			eligible[prm.slotId] = false
+		}
+	}
+
+	let addrSlot: List[I64] = []
+	let defCnt: List[I64] = []
+	let uses: List[I64] = []
+	var vi = 0
+	for vi < nV { addrSlot.Push(-1); defCnt.Push(0); uses.Push(0); vi += 1 }
+	for blk in fn.blocks {
+		for inst in blk.insts {
+			let d = IrInstDefVReg(inst)
+			if d >= 0 && d < nV { defCnt[d] = defCnt[d] + 1 }
+			match inst {
+				.SlotAddr(sd, sid) => {
+					if sd >= 0 && sd < nV && sid >= 0 && sid < nSlots { addrSlot[sd] = sid }
+				}
+				_ => {}
+			}
+		}
+	}
+	for blk in fn.blocks {
+		for inst in blk.insts {
+			match inst {
+				.SlotAddr(_, _) => {}
+				.Load(d, a, off, lk, lsz) => {
+					if a >= 0 && a < nV && addrSlot[a] >= 0 {
+						let sid = addrSlot[a]
+						if d == a || defCnt[a] != 1 || off != 0 || lsz != 16 || !(match lk { .Aggregate(_) => true; _ => false }) {
+							eligible[sid] = false
+						} else if !hasKind[sid] {
+							inferredKind[sid] = lk
+							hasKind[sid] = true
+						}
+					} else {
+						IrMarkInstReads(uses, inst)
+					}
+				}
+				.Store(a, off, s, sk, ssz) => {
+					IrBumpUse(uses, s)
+					if s >= 0 && s < nV && addrSlot[s] >= 0 { eligible[addrSlot[s]] = false }
+					if a >= 0 && a < nV && addrSlot[a] >= 0 {
+						let sid = addrSlot[a]
+						if a == s || defCnt[a] != 1 || off != 0 || ssz != 16 || !(match sk { .Aggregate(_) => true; _ => false }) {
+							eligible[sid] = false
+						} else if !hasKind[sid] {
+							inferredKind[sid] = sk
+							hasKind[sid] = true
+						}
+					}
+				}
+				_ => { IrMarkInstReads(uses, inst) }
+			}
+		}
+		IrMarkTermReads(uses, blk.term)
+	}
+	vi = 0
+	for vi < nV {
+		if addrSlot[vi] >= 0 && uses[vi] > 0 { eligible[addrSlot[vi]] = false }
+		vi += 1
+	}
+
+	let slotVReg: List[I64] = []
+	var anyPromoted = false
+	si = 0
+	for si < nSlots {
+		if eligible[si] && hasKind[si] {
+			let vrId = fn.vregs.Len()
+			let sl = fn.slots[si]
+			fn.vregs.Push(IrVReg{ id: vrId; kind: inferredKind[si]; linType: sl.linType; size: 16 })
+			slotVReg.Push(vrId)
+			anyPromoted = true
+		} else {
+			slotVReg.Push(-1)
+		}
+		si += 1
+	}
+	if !anyPromoted { return }
+
+	for blk in fn.blocks {
+		let out: List[IrInst] = []
+		for inst in blk.insts {
+			match inst {
+				.SlotAddr(sd, sid) => {
+					if sd >= 0 && sd < nV && sid >= 0 && sid < nSlots && slotVReg[sid] >= 0 {
+						continue
+					}
+					out.Push(inst)
+				}
+				.Load(d, a, _, lk, lsz) => {
+					if a >= 0 && a < nV && addrSlot[a] >= 0 && slotVReg[addrSlot[a]] >= 0 {
+						out.Push(IrInst.Move(d, slotVReg[addrSlot[a]], lk, lsz))
+					} else {
+						out.Push(inst)
+					}
+				}
+				.Store(a, _, s, sk, ssz) => {
+					if a >= 0 && a < nV && addrSlot[a] >= 0 && slotVReg[addrSlot[a]] >= 0 {
+						out.Push(IrInst.Move(slotVReg[addrSlot[a]], s, sk, ssz))
+					} else {
+						out.Push(inst)
+					}
+				}
+				_ => out.Push(inst)
+			}
+		}
+		blk.insts = out
+	}
+}
+
 fun IrIsAggKind(k: IrValKind) -> Bool {
 	match k {
 		.Aggregate(_) => true
@@ -2200,6 +2355,7 @@ fun OptimizeIrFunc(fn: ^IrFunc) {
 	if !fn.isTailRec && fn.blocks.Len() == 1 && fn.blocks[0].insts.Len() <= 2 && fn.slots.Len() == 0 { return }
 	EliminateSelfTailRecursion(fn)
 	PromoteScalarSlots(fn)
+	PromoteSimdSlots(fn)
 	PromoteAggregateSlots(fn)
 
 	let nV = fn.vregs.Len()
