@@ -169,9 +169,36 @@ class LinLspClient {
 				);
 				const sev = d.severity === 2
 					? vscode.DiagnosticSeverity.Warning
-					: vscode.DiagnosticSeverity.Error;
+					: d.severity === 3
+						? vscode.DiagnosticSeverity.Information
+						: d.severity === 4
+							? vscode.DiagnosticSeverity.Hint
+							: vscode.DiagnosticSeverity.Error;
 				const diag = new vscode.Diagnostic(range, d.message, sev);
 				diag.source = d.source || 'lin';
+				if (d.code !== undefined && d.code !== '') {
+					diag.code = d.code;
+				}
+				if (Array.isArray(d.tags) && d.tags.length > 0) {
+					const tags = [];
+					for (const tag of d.tags) {
+						if (tag === 1) tags.push(vscode.DiagnosticTag.Unnecessary);
+						else if (tag === 2) tags.push(vscode.DiagnosticTag.Deprecated);
+					}
+					if (tags.length > 0) diag.tags = tags;
+				}
+				if (Array.isArray(d.relatedInformation) && d.relatedInformation.length > 0) {
+					diag.relatedInformation = d.relatedInformation.map((ri) => {
+						const r = ri.location.range;
+						return new vscode.DiagnosticRelatedInformation(
+							new vscode.Location(
+								vscode.Uri.parse(ri.location.uri),
+								new vscode.Range(r.start.line, r.start.character, r.end.line, r.end.character)
+							),
+							ri.message
+						);
+					});
+				}
 				return diag;
 			});
 			this.diagnostics.set(uri, list);
