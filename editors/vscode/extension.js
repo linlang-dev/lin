@@ -2,6 +2,9 @@
 
 const vscode = require('vscode');
 const cp = require('child_process');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 
 function resolveWorkspaceRoot(uri) {
 	if (uri) {
@@ -17,10 +20,34 @@ function resolveWorkspaceRoot(uri) {
 	return undefined;
 }
 
+function findOnPath(binName) {
+	const pathEnv = process.env.PATH || process.env.Path || '';
+	for (const dir of pathEnv.split(path.delimiter)) {
+		if (!dir) continue;
+		const cand = path.join(dir, binName);
+		if (fs.existsSync(cand)) {
+			return cand;
+		}
+	}
+	return '';
+}
+
 function resolveLinExecutable(uri) {
 	const cfg = vscode.workspace.getConfiguration('lin', uri);
 	const configured = (cfg.get('executablePath') || '').trim();
-	return configured.length > 0 ? configured : 'lin';
+	if (configured.length > 0) {
+		return configured;
+	}
+	const binName = process.platform === 'win32' ? 'lin.exe' : 'lin';
+	if (findOnPath(binName)) {
+		return 'lin';
+	}
+	const linHome = (process.env.LIN_HOME || '').trim() || path.join(os.homedir(), '.lin');
+	const homeBin = path.join(linHome, 'bin', binName);
+	if (fs.existsSync(homeBin)) {
+		return homeBin;
+	}
+	return 'lin';
 }
 
 class LinLspClient {
