@@ -113,7 +113,18 @@ try {
       $srcF = Join-Path $StageSrc $f
       if (Test-Path $srcF) { Copy-Item -Path $srcF -Destination (Join-Path $TcDir $f) -Force }
     }
-    Copy-Item -Path (Join-Path (Join-Path $TcDir 'bin') 'lin.exe') -Destination (Join-Path $BinDir 'lin.exe') -Force
+    $DstBin = Join-Path $BinDir 'lin.exe'
+    $SrcBin = Join-Path (Join-Path $TcDir 'bin') 'lin.exe'
+    Get-ChildItem -Path $BinDir -Filter 'lin.exe.old*' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+    if (Test-Path $DstBin) {
+      $OldBin = "$DstBin.old"
+      if (Test-Path $OldBin) { $OldBin = "$DstBin.old." + [System.Guid]::NewGuid().ToString('N').Substring(0, 8) }
+      Move-Item -Path $DstBin -Destination $OldBin -Force
+      Copy-Item -Path $SrcBin -Destination $DstBin -Force
+      Remove-Item -Path $OldBin -Force -ErrorAction SilentlyContinue
+    } else {
+      Copy-Item -Path $SrcBin -Destination $DstBin -Force
+    }
     [System.IO.File]::WriteAllText((Join-Path $InstallDir 'default_toolchain'), "$Version`n", (New-Object System.Text.UTF8Encoding($false)))
     foreach ($legacy in @('core', 'std', 'runtime', 'docs', 'editors')) {
       $legacyDir = Join-Path $InstallDir $legacy
