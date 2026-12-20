@@ -122,6 +122,8 @@ try {
     }
   }
   if ($env:LIN_NO_MODIFY_PATH -ne '1') {
+    [Environment]::SetEnvironmentVariable('LIN_HOME', $InstallDir, 'User')
+    $env:LIN_HOME = $InstallDir
     $UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     if (-not $UserPath) { $UserPath = '' }
     $pathEntries = $UserPath -split ';' | Where-Object { $_ -ne '' }
