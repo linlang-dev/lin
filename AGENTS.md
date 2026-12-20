@@ -24,6 +24,8 @@ just build        # 使用 stage0 原生编译器单次构建 .lin/bin/lin（零
 just bootstrap    # 校验 lin-native-stage1 == lin-native-stage2 二进制不动点
 ```
 
+- **VS Code 扩展与 Windows 文件锁**：扩展默认调用全局 `PATH`（或 `$LIN_HOME/bin`）中的 `lin`，避免在 Windows 下被 `lin lsp` 锁死工作区 `.lin/bin/lin.exe` 导致 `just build` 触发 `BE004`；如需调试源码版 LSP，建议复制一份副本（如 `.lin/bin/lin-lsp.exe`）并在工作区 `.vscode/settings.json` 中将 `lin.executablePath` 指向该副本。
+
 ## 文档纪律
 
 - 仓库只维护 5 份精简活文档：`docs/spec.md`（中文权威语言规范，镜像 `docs/spec.en.md`）、`docs/decisions.md`（一句话设计决策与否决记录）、`docs/caveats.md`（已知边界与低概率取舍，修完即删）、`docs/roadmap.md`、`docs/architecture.md`。
