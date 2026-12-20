@@ -4,10 +4,12 @@
 
 @file:When(BuildTarget.HAS_NET)
 
+import core.atomic
 import std.fs
 import std.net
 import std.os
 import std.runtime
+import std.time
 
 /// Parsed HTTP/1.1 request.
 pub struct Request {
@@ -15,6 +17,24 @@ pub struct Request {
 	pub path: String
 	pub headers: Map[String, String]
 	pub body: String
+}
+
+def Request {
+	/// Creates a new HTTP request with `method` and `path` (or full URL).
+	pub fun New(method: String, path: String) -> Request {
+		Request{ method: method; path: path; headers: [:]; body: "" }
+	}
+
+	/// Sets header `key: val` and returns the request for chaining.
+	pub fun WithHeader(self, key: String, val: String) -> Request {
+		self.headers.Set(key, val)
+		self
+	}
+
+	/// Sets the request body and returns a request copy with that body.
+	pub fun WithBody(self, body: String) -> Request {
+		Request{ method: self.method; path: self.path; headers: self.headers; body: body }
+	}
 }
 
 /// HTTP/1.1 response returned by handlers or received from `Get` / `Post`.
@@ -200,11 +220,87 @@ pub fun ParseRequest(raw: String) -> Request ! String {
 	.Ok(Request{ method: method; path: path; headers: hdrs; body: body })
 }
 
+fun HttpGetHeaderCI(hdrs: Map[String, String], name: String) -> String {
+	let n = name.Len()
+	for k, v in hdrs {
+		if k.Len() != n { continue }
+		var eq = true
+		var i = 0
+		for i < n {
+			var a = k.ByteAt(i)
+			var b = name.ByteAt(i)
+			if a >= b'A' && a <= b'Z' { a += 32 }
+			if b >= b'A' && b <= b'Z' { b += 32 }
+			if a != b { eq = false; break }
+			i += 1
+		}
+		if eq { return v }
+	}
+	""
+}
+
+fun HttpIsChunked(hdrs: Map[String, String]) -> Bool {
+	let te = HttpGetHeaderCI(hdrs, "Transfer-Encoding")
+	if te == "" { return false }
+	let low = StringBuilder.New()
+	var i = 0
+	for i < te.Len() {
+		var b = te.ByteAt(i)
+		if b >= b'A' && b <= b'Z' { b += 32 }
+		low.AppendByte(b)
+		i += 1
+	}
+	low.Build().Contains("chunked")
+}
+
+fun HttpParseHex(s: String) -> I64 {
+	let t = HttpTrim(s)
+	var acc: I64 = 0
+	var i = 0
+	for i < t.Len() {
+		let c = t.ByteAt(i)
+		if c == b';' { break }
+		if c >= b'0' && c <= b'9' {
+			acc = (acc << 4) | ((c - b'0') as I64)
+		} else if c >= b'a' && c <= b'f' {
+			acc = (acc << 4) | (10 + ((c - b'a') as I64))
+		} else if c >= b'A' && c <= b'F' {
+			acc = (acc << 4) | (10 + ((c - b'A') as I64))
+		} else {
+			break
+		}
+		i += 1
+	}
+	acc
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body into raw payload bytes.
+pub fun DecodeChunked(raw: String) -> String {
+	let sb = StringBuilder.New()
+	var pos = 0
+	let n = raw.Len()
+	for pos < n {
+		let crlf = HttpFindSub(raw.Slice(pos, n), "\r\n")
+		if crlf < 0 { break }
+		let szLine = raw.Slice(pos, pos + crlf)
+		let sz = HttpParseHex(szLine)
+		pos = pos + crlf + 2
+		if sz <= 0 { break }
+		let end = if pos + sz <= n { pos + sz } else { n }
+		sb.Append(raw.Slice(pos, end))
+		pos = end
+		if pos + 2 <= n && raw.ByteAt(pos) == b'\r' && raw.ByteAt(pos + 1) == b'\n' {
+			pos += 2
+		}
+	}
+	sb.Build()
+}
+
 /// Parses a raw HTTP/1.1 response message into a `Response`.
 pub fun ParseResponse(raw: String) -> Response ! String {
 	let sep = HttpFindSub(raw, "\r\n\r\n")
 	let head = if sep >= 0 { raw.Slice(0, sep) } else { raw }
-	let body = if sep >= 0 { raw.Slice(sep + 4, raw.Len()) } else { "" }
+	var body = if sep >= 0 { raw.Slice(sep + 4, raw.Len()) } else { "" }
 	var lineEnd = 0
 	for lineEnd < head.Len() && head.ByteAt(lineEnd) != b'\n' { lineEnd += 1 }
 	let firstLine = HttpTrim(head.Slice(0, lineEnd))
@@ -222,6 +318,9 @@ pub fun ParseResponse(raw: String) -> Response ! String {
 	let status = HttpParseInt(firstLine.Slice(sp1 + 1, codeEnd))
 	let statusText = if sp2 > sp1 { HttpTrim(firstLine.Slice(sp2 + 1, firstLine.Len())) } else { "" }
 	let hdrs = HttpParseHeaders(head, lineEnd + 1)
+	if HttpIsChunked(hdrs) {
+		body = DecodeChunked(body)
+	}
 	.Ok(Response{ status: status; statusText: statusText; headers: hdrs; body: body })
 }
 
@@ -240,11 +339,15 @@ fun HttpReadAll(var conn: net.TcpStream) -> String {
 					var le = 0
 					for le < head.Len() && head.ByteAt(le) != b'\n' { le += 1 }
 					let hdrs = HttpParseHeaders(head, le + 1)
-					if hdrs.Has("Content-Length") {
-						let need = HttpParseInt(hdrs.GetOr("Content-Length", "0"))
+					let clVal = HttpGetHeaderCI(hdrs, "Content-Length")
+					if clVal != "" {
+						let need = HttpParseInt(clVal)
 						let have = cur.Len() - (sep + 4)
 						if have >= need { return cur }
-					} else {
+					} else if HttpIsChunked(hdrs) {
+						let bodyPart = cur.Slice(sep + 4, cur.Len())
+						if HttpFindSub(bodyPart, "0\r\n\r\n") >= 0 { return cur }
+					} else if !cur.StartsWith("HTTP/") {
 						return cur
 					}
 				}
@@ -307,13 +410,21 @@ pub fun ParseUrl(url: String) -> ParsedUrl ! String {
 	.Ok(ParsedUrl{ scheme: scheme; host: host; port: port; path: reqPath })
 }
 
-fun HttpsCurlRequest(method: String, url: String, contentType: String, body: String) -> Response ! String {
+unsafe var gHttpsTmpSeq: atomic.I64 = atomic.I64.New(0)
+
+fun NextHttpsTmpTag() -> String {
+	let seq = unsafe gHttpsTmpSeq.FetchAdd(1)
+	I64ToString(time.NowNanos()) + "_" + I64ToString(seq)
+}
+
+fun HttpsCurlRequestWithHeaders(method: String, url: String, headers: Map[String, String], body: String) -> Response ! String {
 	_ = fs.EnsureDir(".lin/tmp")
-	let outPath = ".lin/tmp/lin_https_resp.tmp"
-	let bodyPath = ".lin/tmp/lin_https_body.tmp"
+	let tag = NextHttpsTmpTag()
+	let outPath = ".lin/tmp/lin_https_resp_" + tag + ".tmp"
+	let bodyPath = ".lin/tmp/lin_https_body_" + tag + ".tmp"
 	var cmd = "curl -sS -i -L -X " + method + " -o \"" + outPath + "\""
-	if contentType != "" {
-		cmd = cmd + " -H \"Content-Type: " + contentType + "\""
+	for k, v in headers {
+		cmd = cmd + " -H \"" + k + ": " + v + "\""
 	}
 	if body != "" {
 		_ = fs.WriteText(bodyPath, body)
@@ -341,6 +452,242 @@ fun HttpsCurlRequest(method: String, url: String, contentType: String, body: Str
 		break
 	}
 	ParseResponse(raw.Slice(start, raw.Len()))
+}
+
+fun HttpsCurlRequest(method: String, url: String, contentType: String, body: String) -> Response ! String {
+	let hdrs: Map[String, String] = [:]
+	if contentType != "" { hdrs.Set("Content-Type", contentType) }
+	HttpsCurlRequestWithHeaders(method, url, hdrs, body)
+}
+
+fun BuildHttpWireRequest(method: String, path: String, host: String, headers: Map[String, String], body: String) -> String {
+	let sb = StringBuilder.New()
+	sb.Append(method)
+	sb.Append(" ")
+	sb.Append(if path == "" { "/" } else { path })
+	sb.Append(" HTTP/1.1\r\n")
+	if HttpGetHeaderCI(headers, "Host") == "" {
+		sb.Append("Host: ")
+		sb.Append(host)
+		sb.Append("\r\n")
+	}
+	for k, v in headers {
+		sb.Append(k)
+		sb.Append(": ")
+		sb.Append(v)
+		sb.Append("\r\n")
+	}
+	if body.Len() > 0 && HttpGetHeaderCI(headers, "Content-Length") == "" {
+		sb.Append("Content-Length: ")
+		sb.AppendI64(body.Len())
+		sb.Append("\r\n")
+	}
+	if HttpGetHeaderCI(headers, "Connection") == "" {
+		sb.Append("Connection: close\r\n")
+	}
+	sb.Append("\r\n")
+	if body.Len() > 0 {
+		sb.Append(body)
+	}
+	sb.Build()
+}
+
+/// Sends an HTTP or HTTPS request with arbitrary `method`, `headers`, and `body`.
+pub fun SendRequest(method: String, url: String, headers: Map[String, String], body: String) -> Response ! String {
+	let u = try ParseUrl(url)
+	if u.scheme == "https" {
+		return HttpsCurlRequestWithHeaders(method, url, headers, body)
+	}
+	let ip = try net.ResolveHost(u.host)
+	var conn = try net.TcpStream.Connect(ip, u.port)
+	defer { conn.Close() }
+	let wire = BuildHttpWireRequest(method, u.path, u.host, headers, body)
+	_ = try conn.Send(wire)
+	let raw = HttpReadAll(var conn)
+	ParseResponse(raw)
+}
+
+/// Streaming HTTP/1.1 response reader (supports chunked transfer encoding and SSE line reading).
+pub struct ResponseStream {
+	pub status: I64
+	pub statusText: String
+	pub headers: Map[String, String]
+	conn: net.TcpStream
+	buf: String
+	lineBuf: String
+	isChunked: Bool
+	eof: Bool
+}
+
+/// Opens a streaming HTTP/1.1 request and returns headers immediately for incremental body reading.
+pub fun OpenStream(method: String, url: String, headers: Map[String, String], body: String) -> ResponseStream ! String {
+	let u = try ParseUrl(url)
+	if u.scheme != "http" {
+		return .Err("http: OpenStream currently supports http:// URLs")
+	}
+	let ip = try net.ResolveHost(u.host)
+	var conn = try net.TcpStream.Connect(ip, u.port)
+	conn.SetReadTimeoutMs(10000)
+	let wire = BuildHttpWireRequest(method, u.path, u.host, headers, body)
+	match conn.Send(wire) {
+		.Ok(_) => {}
+		.Err(e) => {
+			conn.Close()
+			return .Err(e)
+		}
+	}
+	let sb = StringBuilder.New()
+	var headRaw = ""
+	var leftover = ""
+	var foundHead = false
+	for {
+		match conn.Recv(4096) {
+			.Ok(chunk) => {
+				if chunk.Len() == 0 { break }
+				sb.Append(chunk)
+				let cur = sb.Build()
+				let sep = HttpFindSub(cur, "\r\n\r\n")
+				if sep >= 0 {
+					headRaw = cur.Slice(0, sep)
+					leftover = cur.Slice(sep + 4, cur.Len())
+					foundHead = true
+					break
+				}
+			}
+			.Err(e) => {
+				conn.Close()
+				return .Err(e)
+			}
+		}
+	}
+	if !foundHead {
+		conn.Close()
+		return .Err("http: incomplete response headers")
+	}
+	let parsed = match ParseResponse(headRaw + "\r\n\r\n") {
+		.Ok(r) => r
+		.Err(e) => {
+			conn.Close()
+			return .Err(e)
+		}
+	}
+	.Ok(ResponseStream{
+		status: parsed.status
+		statusText: parsed.statusText
+		headers: parsed.headers
+		conn: conn
+		buf: leftover
+		lineBuf: ""
+		isChunked: HttpIsChunked(parsed.headers)
+		eof: false
+	})
+}
+
+def ResponseStream {
+	/// Reads the next chunk of decoded response body bytes (`""` on clean EOF).
+	pub fun ReadChunk(var self, maxBytes: I64) -> String ! String {
+		if self.eof { return .Ok("") }
+		let cap = if maxBytes > 0 { maxBytes } else { 4096 }
+		if !self.isChunked {
+			if self.buf.Len() > 0 {
+				let take = if self.buf.Len() > cap { cap } else { self.buf.Len() }
+				let out = self.buf.Slice(0, take)
+				self.buf = self.buf.Slice(take, self.buf.Len())
+				return .Ok(out)
+			}
+			match self.conn.Recv(cap) {
+				.Ok(chunk) => {
+					if chunk.Len() == 0 { self.eof = true }
+					return .Ok(chunk)
+				}
+				.Err(e) => {
+					self.eof = true
+					return .Err(e)
+				}
+			}
+		}
+		// Chunked transfer decoding: read one chunk at a time
+		for {
+			let crlf = HttpFindSub(self.buf, "\r\n")
+			if crlf >= 0 {
+				let sz = HttpParseHex(self.buf.Slice(0, crlf))
+				if sz <= 0 {
+					self.eof = true
+					self.buf = ""
+					return .Ok("")
+				}
+				let needTotal = crlf + 2 + sz + 2
+				if self.buf.Len() >= needTotal {
+					let data = self.buf.Slice(crlf + 2, crlf + 2 + sz)
+					self.buf = self.buf.Slice(needTotal, self.buf.Len())
+					return .Ok(data)
+				}
+			}
+			match self.conn.Recv(4096) {
+				.Ok(more) => {
+					if more.Len() == 0 {
+						self.eof = true
+						return .Ok("")
+					}
+					self.buf = self.buf + more
+				}
+				.Err(e) => {
+					self.eof = true
+					return .Err(e)
+				}
+			}
+		}
+		.Ok("")
+	}
+
+	/// Reads the next `\n`-delimited line from the stream (strips trailing `\r\n`), returning `.None` on EOF.
+	pub fun ReadLine(var self) -> ?String {
+		for {
+			var nl = -1
+			var i = 0
+			for i < self.lineBuf.Len() {
+				if self.lineBuf.ByteAt(i) == b'\n' { nl = i; break }
+				i += 1
+			}
+			if nl >= 0 {
+				var end = nl
+				if end > 0 && self.lineBuf.ByteAt(end - 1) == b'\r' { end -= 1 }
+				let out = self.lineBuf.Slice(0, end)
+				self.lineBuf = self.lineBuf.Slice(nl + 1, self.lineBuf.Len())
+				return .Some(out)
+			}
+			match self.ReadChunk(4096) {
+				.Ok(chunk) => {
+					if chunk.Len() == 0 {
+						if self.lineBuf.Len() > 0 {
+							let rest = self.lineBuf
+							self.lineBuf = ""
+							return .Some(rest)
+						}
+						return .None
+					}
+					self.lineBuf = self.lineBuf + chunk
+				}
+				.Err(_) => {
+					if self.lineBuf.Len() > 0 {
+						let rest = self.lineBuf
+						self.lineBuf = ""
+						return .Some(rest)
+					}
+					return .None
+				}
+			}
+		}
+		.None
+	}
+}
+
+def ResponseStream: Close {
+	/// Closes the underlying TCP connection.
+	pub fun Close(var self) {
+		self.conn.Close()
+		self.eof = true
+	}
 }
 
 /// Sends an HTTP or HTTPS `GET` request to a full URL (resolving DNS for `http://` and using system TLS for `https://`).
