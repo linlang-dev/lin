@@ -7,13 +7,25 @@
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+try {
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {}
 
 $Repo = if ($env:LIN_REPO) { $env:LIN_REPO } else { 'linlang-dev/lin' }
 $InstallDir = if ($env:LIN_INSTALL_DIR) { $env:LIN_INSTALL_DIR } else { Join-Path $HOME '.lin' }
 
-$ArchRaw = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLower()
+$ArchRaw = $null
+try {
+  $osArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+  if ($osArch) { $ArchRaw = $osArch.ToString().ToLower() }
+} catch {}
+if (-not $ArchRaw) {
+  $procArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+  $ArchRaw = if ($procArch) { $procArch.ToLower() } else { '' }
+}
 switch ($ArchRaw) {
   'x64'   { $Arch = 'x86_64' }
+  'amd64' { $Arch = 'x86_64' }
   'arm64' { $Arch = 'aarch64' }
   default { throw "Unsupported Windows architecture: $ArchRaw" }
 }
@@ -51,11 +63,11 @@ New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
 try {
   $ZipPath = Join-Path $TmpDir $Archive
   Write-Host "Downloading $Archive ($Version)..."
-  Invoke-WebRequest -Uri "$BaseUrl/$Archive" -OutFile $ZipPath
+  Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/$Archive" -OutFile $ZipPath
 
   try {
     $SumsPath = Join-Path $TmpDir 'SHA256SUMS.txt'
-    Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath
+    Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath
     $match = Select-String -Path $SumsPath -Pattern ([regex]::Escape($Archive) + '$') | Select-Object -First 1
     if ($match) {
       $Expected = ($match.Line.Trim() -split '\s+')[0].ToLower()
