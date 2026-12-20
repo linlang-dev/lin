@@ -30,7 +30,7 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | 路径 | 职责 |
 | --- | --- |
 | `compiler/` | 单包（`compiler/lin.toml`）分层自举编译器：`main.lin`（CLI 入口）、`wasm_playground.lin`（WASM32 浏览器入口）及 10 个单向依赖子模块：`diag/`（零依赖结构化 `Diagnostic`、`DiagCode`、紧凑 `Span` 与 JSON/文本格式化）、`target/`、`manifest/`（清单、SemVer、索引与 Git 锁定，宿主端负责发布）、`dwarf/`、`syntax/`、`sem/`、`ir/`、`hot/`（`.lbc` 字节码、基线快照与 ABI 校验）、`backend/`、`tools/`（`fmt`、`doc`、`gen`、`lsp`） |
-| `core/` | 纯 Lin 无 GC / 零 OS 基础库（`core/lin.toml`，`bare = true`：`core.math`、`core.mem`、`core.bits`、`core.fmt`） |
+| `core/` | 纯 Lin 无 GC / 零 OS 基础库（`core/lin.toml`，`bare = true`：`core.math`、`core.mem`、`core.bits`、`core.simd`、`core.fmt`） |
 | `runtime/` | 纯 Lin 核心运行时（`runtime/*.lin` + `runtime/native/*.lin` + `runtime/wasm/*.lin`） |
 | `std/` | 纯 Lin 标准库模块（`std/lin.toml`：`std.path`、`std.fs`、`std.http`、`std.json`、`std.net`、`std.hot`、`std.testing` 等） |
 | `tests/` | 端到端核心语言回归测试套件（由 `lin test tests` 驱动） |
@@ -96,6 +96,7 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | **分支安全** | 超长条件分支松弛（防短跳位移溢出） | ✅ | ✅ | ✅ | ✅（`B` ±128MB） | —（结构化） | —（结构化） | ✅（`Bcc.W`） | ✅（`JAL`） | ✅（`JAL`） |
 | **硬件指令** | 浮点 `Sqrt` 硬件指令降级 | ✅ | ✅ | ✅ | ✅ | ✅ | `Math.sqrt` ✅ | ⬜ | ⬜ | ⬜ |
 | **硬件位运算** | `Clz`/`Ctz`/`Popcnt`/`Rotl`/`Rotr` 单指令发射 | ✅ | ✅ | ⬜ | ⬜ | ✅ | ⬜ | ⬜ | ⬜ | ⬜ |
+| **便携 SIMD** | `core.simd`（`F32x4`/`F64x2`/`I32x4`/`U8x16`）硬件 128-bit 向量内建（未接入平台自动回退标量） | ✅（SSE2） | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ |
 | **底层原语** | 原子操作与内存屏障（`AtomicOp`/`Fence`，x64 SeqCst `xchg` + TSO 无栅栏读） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | **底层原语** | 内联汇编（`asm {}`） | ✅ | ✅ | ✅ | ✅ | — | — | ✅ | ✅ | ✅ |
 | **浮点回退** | 无 FPU 软浮点切换（`SoftFloat`） | — | — | — | — | — | — | ✅ | ✅ | ✅ |
@@ -117,7 +118,7 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 
 | 能力 / 模块 | 对应 `BuildTarget` | 完整 OS（Win/Linux/macOS/BSD/Android/OHOS/iOS） | `wasm32-wasi`（WASI p1） | `js-none` / `wasm32-none` | 裸机（RV32/RV64-none/Cortex-M） |
 | --- | --- | :---: | :---: | :---: | :---: |
-| **零依赖核心库**（`core.*`：arch/atomic/bits/buf/embed/fmt/math/mem/mmio/prelude/sync） | 无需门禁 | ✅ | ✅ | ✅ | ✅ |
+| **零依赖核心库**（`core.*`：arch/atomic/bits/buf/embed/fmt/math/mem/mmio/prelude/simd/sync） | 无需门禁 | ✅ | ✅ | ✅ | ✅ |
 | **最小宿主约定**（`Println` / `std.time` / 非加密 `std.rand`） | 无需门禁 | ✅ | ✅ | ✅（`std.time` 宿主时钟） | —（禁用） |
 | **托管堆与 GC**（`^T` / `String` / 容器 / `box` / `fixed`） | `HAS_GC` | ✅ | ✅ | ✅ | — |
 | **纯 GC 通用库**（`alloc`/`bytes`/`cli`/`encoding`/`ffi`/`hash`/`io`/`json`/`log`/`path`/`sort`/`strings`/`testing`/`prelude`） | `HAS_GC` | ✅ | ✅ | ✅ | — |
