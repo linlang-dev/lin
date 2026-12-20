@@ -156,29 +156,41 @@ bootstrap: build
     ./.lin/bin/lin-native-stage2 test
     echo 'Native bootstrap fixed-point OK (lin-native-stage1 == lin-native-stage2)'
 
-# 将 editors/vscode 以软链/Junction 方式安装到本地 VS Code 扩展目录（可传自定义扩展目录）
+# 打包 .vsix 并通过编辑器 CLI 安装扩展（默认 code，可传 cursor / code-insiders 等）
 [windows]
-install-vscode ext_dir="":
-    $base = if ('{{ext_dir}}' -ne '') { '{{ext_dir}}' } else { Join-Path $env:USERPROFILE '.vscode\extensions' }; \
-    New-Item -ItemType Directory -Force -Path $base | Out-Null; $dst = Join-Path $base 'lin-lang'; \
-    if (Test-Path $dst) { cmd /c rmdir "$dst" 2>$null; if (Test-Path $dst) { Remove-Item -Recurse -Force $dst } }; \
-    $src = (Resolve-Path 'editors\vscode').Path; New-Item -ItemType Junction -Path $dst -Target $src | Out-Null; \
-    Write-Output "Installed Lin VS Code extension: $dst -> $src"
+install-vscode editor="code": (package-vscode "" ".lin/tmp")
+    $ErrorActionPreference = 'Stop'; \
+    $legacy = Join-Path $env:USERPROFILE '.vscode\extensions\lin-lang'; \
+    if (Test-Path $legacy) { cmd /c rmdir "$legacy" 2>$null; if (Test-Path $legacy) { Remove-Item -Recurse -Force $legacy } }; \
+    $pkgVer = node -e "console.log(JSON.parse(require('fs').readFileSync('editors/vscode/package.json','utf8')).version)"; \
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+    $vsix = (Resolve-Path ".lin\tmp\lin-$pkgVer-vscode.vsix").Path; \
+    & '{{editor}}' --install-extension $vsix --force; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 [unix]
-install-vscode ext_dir="":
-    base="{{ext_dir}}"; [ -z "$base" ] && base="$HOME/.vscode/extensions"; mkdir -p "$base"; dst="$base/lin-lang"; rm -rf "$dst"; src="$(pwd)/editors/vscode"; ln -s "$src" "$dst"; echo "Installed Lin VS Code extension: $dst -> $src"
+install-vscode editor="code": (package-vscode "" ".lin/tmp")
+    #!/usr/bin/env sh
+    set -eu
+    legacy="$HOME/.vscode/extensions/lin-lang"
+    if [ -L "$legacy" ] || [ -e "$legacy" ]; then rm -rf "$legacy"; fi
+    pkg_ver="$(node -e 'console.log(JSON.parse(require("fs").readFileSync("editors/vscode/package.json","utf8")).version)')"
+    vsix="$(pwd)/.lin/tmp/lin-${pkg_ver}-vscode.vsix"
+    "{{editor}}" --install-extension "$vsix" --force
 
-# 卸载本地 VS Code 扩展目录中的 lin-lang 链接
+# 通过编辑器 CLI 卸载 Lin 扩展（默认 code，可传 cursor / code-insiders 等）
 [windows]
-uninstall-vscode ext_dir="":
-    $base = if ('{{ext_dir}}' -ne '') { '{{ext_dir}}' } else { Join-Path $env:USERPROFILE '.vscode\extensions' }; \
-    $dst = Join-Path $base 'lin-lang'; \
-    if (Test-Path $dst) { cmd /c rmdir "$dst" 2>$null; if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }; Write-Output "Removed $dst" } else { Write-Output "Not installed: $dst" }
+uninstall-vscode editor="code":
+    $legacy = Join-Path $env:USERPROFILE '.vscode\extensions\lin-lang'; \
+    if (Test-Path $legacy) { cmd /c rmdir "$legacy" 2>$null; if (Test-Path $legacy) { Remove-Item -Recurse -Force $legacy } }; \
+    & '{{editor}}' --uninstall-extension lin-lang.lin-lang; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 [unix]
-uninstall-vscode ext_dir="":
-    base="{{ext_dir}}"; [ -z "$base" ] && base="$HOME/.vscode/extensions"; dst="$base/lin-lang"; if [ -L "$dst" ] || [ -e "$dst" ]; then rm -rf "$dst"; echo "Removed $dst"; else echo "Not installed: $dst"; fi
+uninstall-vscode editor="code":
+    #!/usr/bin/env sh
+    set -eu
+    legacy="$HOME/.vscode/extensions/lin-lang"
+    if [ -L "$legacy" ] || [ -e "$legacy" ]; then rm -rf "$legacy"; fi
+    "{{editor}}" --uninstall-extension lin-lang.lin-lang
 
 # 将 editors/vscode 打包为可安装的 .vsix 扩展包（默认输出到 .lin/bin/）
 [windows]

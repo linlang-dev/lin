@@ -23,21 +23,21 @@ code --install-extension lin-<version>-vscode.vsix
 just package-vscode
 ```
 
-### 方式二：源码开发时使用 `just` 一键软链安装
+### 方式二：源码开发时使用 `just` 一键打包并安装
 
-在仓库根目录执行（以 Junction/软链方式安装到扩展目录）：
+在仓库根目录执行（自动打包 `.vsix` 并调用 `code --install-extension --force` 注册到 VS Code）：
 
 ```bash
 just install-vscode
 ```
 
-如需安装到其他基于 VS Code 的编辑器扩展目录，可传入自定义路径：
+如需安装到其他基于 VS Code 的编辑器（如 Cursor / VS Code Insiders），可传入对应的 CLI 名称：
 
-```powershell
-just install-vscode "$env:USERPROFILE\.cursor\extensions"
+```bash
+just install-vscode cursor
 ```
 
-卸载链接：
+卸载扩展：
 
 ```bash
 just uninstall-vscode
