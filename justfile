@@ -14,6 +14,7 @@ bootstrap_sha_macos_arm64 := "129f05882c72708102cd3c9015a1c599f20ba793c2d4d50a56
 lin := if os() == "windows" { "./.lin/bin/lin.exe" } else { "./.lin/bin/lin" }
 export TMP := join(justfile_directory(), ".lin", "tmp")
 export TEMP := join(justfile_directory(), ".lin", "tmp")
+export LIN_TOOLCHAIN := "local"
 
 default:
     @just --list
