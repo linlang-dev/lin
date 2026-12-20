@@ -130,4 +130,4 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | **单线程同步软实现**（`Once`/`Lazy`/`WaitGroup`） | — | ✅（并发） | ✅（`sync_single.lin`） | ✅（`sync_single.lin`） | —（用 `core.sync`） |
 | **热更新**（`std.hot` 加载 + 文件监听） | `HAS_GC` / `HAS_FS` / `HAS_THREADS` | ✅ | 部分（文件+内存加载，无 watch） | 部分（内存加载） | — |
 | **无 FPU 软浮点**（`--soft-float`） | — | — | — | — | ✅ |
-| **门禁统一迁移**（`compiler/` 与 `std/` 现有 `@file:When`） | 5 能力位 | ⬜（`0.16.0` 升级 `stage0` 后替换） | ⬜ | ⬜ | — |
+| **门禁统一迁移**（`compiler/` 与 `std/` 现有 `@file:When`） | 5 能力位 | ✅ | ✅ | ✅ | — |
