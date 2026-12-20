@@ -2309,6 +2309,7 @@ fun OptimizeIrFunc(fn: ^IrFunc) {
 	_ = IrFoldConstantsAndSimplify(fn)
 	EliminateRedundantBoundsChecks(fn)
 	HoistLoopInvariants(fn)
+	ReduceLoopInductionVariables(fn)
 	EliminateLocalCommonSubexprs(fn)
 	EliminateDeadStoresAndWriteBarriers(fn)
 
@@ -3373,6 +3374,378 @@ fun HoistLoopInvariants(fn: ^IrFunc) {
 			}
 			if !hoistedAny { break }
 			pass += 1
+		}
+	}
+}
+
+fun IrKindIsIntIV(k: IrValKind) -> Bool {
+	match k {
+		.I32 => true
+		.U32 => true
+		.I64 => true
+		.U64 => true
+		_ => false
+	}
+}
+
+/// Strength-reduces derived loop induction variables (`iv * inv` and `IndexAddr(base, iv, stride)`
+/// for non-SIB strides > 8) into preheader initialization + additive latch updates.
+fun ReduceLoopInductionVariables(fn: ^IrFunc) {
+	let nBlks = fn.blocks.Len()
+	let nV0 = fn.vregs.Len()
+	if nBlks < 3 || nV0 == 0 { return }
+
+	for blk in fn.blocks {
+		for inst in blk.insts {
+			match inst {
+				.RecoverCall(_, _, _, _, _) => return
+				.InlineAsm(_, _) => return
+				_ => {}
+			}
+		}
+	}
+
+	let hdrs: List[I64] = []
+	let latches: List[I64] = []
+	let pres: List[I64] = []
+	IrCollectNaturalLoops(fn, hdrs, latches, pres)
+	if hdrs.Len() == 0 { return }
+
+	let defCnt: List[I64] = []
+	let defBlk: List[I64] = []
+	let constHas: List[Bool] = []
+	let constVal: List[I64] = []
+	let isStackAddr: List[Bool] = []
+	var vi = 0
+	for vi < nV0 {
+		defCnt.Push(0)
+		defBlk.Push(-1)
+		constHas.Push(false)
+		constVal.Push(0)
+		isStackAddr.Push(false)
+		vi += 1
+	}
+	var bi = 0
+	for bi < nBlks {
+		for inst in fn.blocks[bi].insts {
+			let d = IrInstDefVReg(inst)
+			if d >= 0 && d < nV0 {
+				defCnt[d] = defCnt[d] + 1
+				defBlk[d] = bi
+			}
+			match inst {
+				.ConstInt(cd, cv, _) => {
+					if cd >= 0 && cd < nV0 {
+						constHas[cd] = true
+						constVal[cd] = cv
+					}
+				}
+				.SlotAddr(sd, _) => {
+					if sd >= 0 && sd < nV0 { isStackAddr[sd] = true }
+				}
+				_ => {}
+			}
+		}
+		bi += 1
+	}
+	vi = 0
+	for vi < nV0 {
+		if defCnt[vi] != 1 {
+			constHas[vi] = false
+			isStackAddr[vi] = false
+		}
+		vi += 1
+	}
+
+	var li = 0
+	for li < hdrs.Len() {
+		let hdr = hdrs[li]
+		let latch = latches[li]
+		let pre = pres[li]
+		li += 1
+
+		let preOk = match fn.blocks[pre].term {
+			.Br(t) => t == hdr
+			_ => false
+		}
+		if !preOk { continue }
+		let latchOk = match fn.blocks[latch].term {
+			.Br(t) => t == hdr
+			_ => false
+		}
+		if !latchOk { continue }
+
+		// Ensure latch is the sole back-edge to hdr inside [hdr..latch]
+		var extraBackEdge = false
+		bi = hdr
+		for bi < latch {
+			match fn.blocks[bi].term {
+				.Br(t) => { if t == hdr { extraBackEdge = true } }
+				.CondBr(_, tb, fb) => { if tb == hdr || fb == hdr { extraBackEdge = true } }
+				.Switch(_, _, tgts, db) => {
+					if db == hdr { extraBackEdge = true }
+					for tg in tgts { if tg == hdr { extraBackEdge = true } }
+				}
+				_ => {}
+			}
+			if extraBackEdge { break }
+			bi += 1
+		}
+		if extraBackEdge { continue }
+
+		let curNV = fn.vregs.Len()
+		for defCnt.Len() < curNV {
+			defCnt.Push(0)
+			defBlk.Push(-1)
+			constHas.Push(false)
+			constVal.Push(0)
+			isStackAddr.Push(false)
+		}
+
+		let loopDefCnt: List[I64] = []
+		vi = 0
+		for vi < curNV { loopDefCnt.Push(0); vi += 1 }
+		var loopHasSafeOrCall = false
+		bi = hdr
+		for bi <= latch {
+			for inst in fn.blocks[bi].insts {
+				let d = IrInstDefVReg(inst)
+				if d >= 0 && d < curNV { loopDefCnt[d] = loopDefCnt[d] + 1 }
+				match inst {
+					.Safepoint(_) | .GcAlloc(_, _, _) | .CallIndirect(_, _, _, _, _, _) | .CallDyn(_, _, _, _, _, _) | .CallExtern(_, _, _, _, _, _, _, _) => {
+						loopHasSafeOrCall = true
+					}
+					.CallDirect(_, sym, _, _, _) => {
+						if !IrIsReadOnlyCallSym(sym) { loopHasSafeOrCall = true }
+					}
+					_ => {}
+				}
+			}
+			bi += 1
+		}
+
+		// Detect Basic Induction Variables updated in `latch`: iv = iv +/- constStep
+		let bivStep: List[I64] = []
+		let bivIncPos: List[I64] = []
+		vi = 0
+		for vi < curNV { bivStep.Push(0); bivIncPos.Push(-1); vi += 1 }
+		var hasBiv = false
+
+		let latchBlk = fn.blocks[latch]
+		let nLatchInsts = latchBlk.insts.Len()
+		var ii = 0
+		for ii < nLatchInsts {
+			match latchBlk.insts[ii] {
+				.BinOp(d, op, l, r, k) => {
+					if d >= 0 && d < curNV && loopDefCnt[d] == 1 && IrKindIsIntIV(k) {
+						var st: I64 = 0
+						if op == "+" {
+							if l == d && r >= 0 && r < curNV && constHas[r] { st = constVal[r] } else if r == d && l >= 0 && l < curNV && constHas[l] { st = constVal[l] }
+						} else if op == "-" {
+							if l == d && r >= 0 && r < curNV && constHas[r] { st = 0 - constVal[r] }
+						}
+						if st != 0 && st >= -1048576 && st <= 1048576 {
+							bivStep[d] = st
+							bivIncPos[d] = ii
+							hasBiv = true
+						}
+					}
+				}
+				.Move(d, src, _, _) => {
+					if d >= 0 && d < curNV && loopDefCnt[d] == 1 && IrKindIsIntIV(fn.vregs[d].kind) && src >= 0 && src < curNV && defCnt[src] == 1 && ii > 0 {
+						match latchBlk.insts[ii - 1] {
+							.BinOp(bd, op, l, r, k) => {
+								if bd == src && IrKindIsIntIV(k) {
+									var st: I64 = 0
+									if op == "+" {
+										if l == d && r >= 0 && r < curNV && constHas[r] { st = constVal[r] } else if r == d && l >= 0 && l < curNV && constHas[l] { st = constVal[l] }
+									} else if op == "-" {
+										if l == d && r >= 0 && r < curNV && constHas[r] { st = 0 - constVal[r] }
+									}
+									if st != 0 && st >= -1048576 && st <= 1048576 {
+										bivStep[d] = st
+										bivIncPos[d] = ii
+										hasBiv = true
+									}
+								}
+							}
+							_ => {}
+						}
+					}
+				}
+				_ => {}
+			}
+			ii += 1
+		}
+		if !hasBiv { continue }
+
+		// Record whether a vreg is ever used outside [hdr..latch] or in latch at >= minIncPos
+		let usedOutOfLoop: List[Bool] = []
+		let maxLatchUsePos: List[I64] = []
+		vi = 0
+		for vi < curNV { usedOutOfLoop.Push(false); maxLatchUsePos.Push(-1); vi += 1 }
+
+		let tmpReads: List[I64] = []
+		vi = 0
+		for vi < curNV { tmpReads.Push(0); vi += 1 }
+		bi = 0
+		for bi < nBlks {
+			if bi < hdr || bi > latch {
+				for inst in fn.blocks[bi].insts { IrMarkInstReads(tmpReads, inst) }
+				IrMarkTermReads(tmpReads, fn.blocks[bi].term)
+			}
+			bi += 1
+		}
+		vi = 0
+		for vi < curNV {
+			if tmpReads[vi] > 0 { usedOutOfLoop[vi] = true }
+			vi += 1
+		}
+
+		// Scan latch instruction-by-instruction to record last read position inside latch
+		let latchStepReads: List[I64] = []
+		vi = 0
+		for vi < curNV { latchStepReads.Push(0); vi += 1 }
+		ii = 0
+		for ii < nLatchInsts {
+			let inst = latchBlk.insts[ii]
+			// Mark only vregs read by this instruction
+			var prevChecked = false
+			_ = prevChecked
+			// Cheap per-inst scan using helper
+			IrMarkInstReads(latchStepReads, inst)
+			// Any vreg whose count increased was read at ii
+			vi = 0
+			for vi < curNV {
+				if latchStepReads[vi] > 0 {
+					maxLatchUsePos[vi] = ii
+					latchStepReads[vi] = 0
+				}
+				vi += 1
+			}
+			ii += 1
+		}
+
+		let inv = (v: I64) => v >= 0 && v < curNV && defCnt[v] == 1 && (defBlk[v] == 0 || defBlk[v] == pre)
+		let remap: List[I64] = []
+		vi = 0
+		for vi < curNV { remap.Push(-1); vi += 1 }
+		let latchInsertPos: List[I64] = []
+		let latchInsertInst: List[IrInst] = []
+		var reducedCnt = 0
+
+		bi = hdr
+		for bi <= latch && reducedCnt < 8 {
+			let blk = fn.blocks[bi]
+			let out: List[IrInst] = []
+			var blkChanged = false
+			var idx = 0
+			for idx < blk.insts.Len() {
+				let inst = blk.insts[idx]
+				var replaced = false
+				if reducedCnt < 8 {
+					match inst {
+						.BinOp(d, op, l, r, k) => {
+							if op == "*" && d >= 0 && d < curNV && defCnt[d] == 1 && !usedOutOfLoop[d] && IrKindIsIntIV(k) {
+								var iv = -1
+								var other = -1
+								if l >= 0 && l < curNV && bivIncPos[l] >= 0 && (constHas[r] || inv(r)) {
+									iv = l; other = r
+								} else if r >= 0 && r < curNV && bivIncPos[r] >= 0 && (constHas[l] || inv(l)) {
+									iv = r; other = l
+								}
+								if iv >= 0 && IrKindCode(fn.vregs[iv].kind) == IrKindCode(k) {
+									let incPos = bivIncPos[iv]
+									let orderOk = (bi < latch || idx < incPos) && maxLatchUsePos[d] < incPos
+									var skipTrivial = false
+									if constHas[other] {
+										let cv = constVal[other]
+										if cv == 0 || cv == 1 || cv == -1 || IrPow2Shift(cv) >= 0 {
+											skipTrivial = true
+										}
+									}
+									if orderOk && !skipTrivial {
+										let step = bivStep[iv]
+										let dv = fn.vregs.Len()
+										fn.vregs.Push(IrVReg{ id: dv; kind: k; linType: fn.vregs[d].linType; size: fn.vregs[d].size })
+										var deltaV = -1
+										if constHas[other] {
+											let cInit = fn.vregs.Len()
+											fn.vregs.Push(IrVReg{ id: cInit; kind: k; linType: fn.vregs[d].linType; size: fn.vregs[d].size })
+											fn.blocks[pre].insts.Push(.ConstInt(cInit, constVal[other], k))
+											fn.blocks[pre].insts.Push(.BinOp(dv, "*", iv, cInit, k))
+											let prod = step * constVal[other]
+											deltaV = fn.vregs.Len()
+											fn.vregs.Push(IrVReg{ id: deltaV; kind: k; linType: fn.vregs[d].linType; size: fn.vregs[d].size })
+											fn.blocks[pre].insts.Push(.ConstInt(deltaV, prod, k))
+										} else {
+											fn.blocks[pre].insts.Push(.BinOp(dv, "*", iv, other, k))
+											let stepV = fn.vregs.Len()
+											fn.vregs.Push(IrVReg{ id: stepV; kind: k; linType: fn.vregs[d].linType; size: fn.vregs[d].size })
+											fn.blocks[pre].insts.Push(.ConstInt(stepV, step, k))
+											deltaV = fn.vregs.Len()
+											fn.vregs.Push(IrVReg{ id: deltaV; kind: k; linType: fn.vregs[d].linType; size: fn.vregs[d].size })
+											fn.blocks[pre].insts.Push(.BinOp(deltaV, "*", stepV, other, k))
+										}
+										latchInsertPos.Push(incPos)
+										latchInsertInst.Push(.BinOp(dv, "+", dv, deltaV, k))
+										remap[d] = dv
+										blkChanged = true
+										replaced = true
+										reducedCnt += 1
+									}
+								}
+							}
+						}
+						.IndexAddr(d, base, idxR, stride) => {
+							if d >= 0 && d < curNV && defCnt[d] == 1 && !usedOutOfLoop[d] && stride > 8 &&
+								inv(base) && idxR >= 0 && idxR < curNV && bivIncPos[idxR] >= 0 &&
+								(fn.isNoGC || !loopHasSafeOrCall || isStackAddr[base]) {
+								let incPos = bivIncPos[idxR]
+								let orderOk = (bi < latch || idx < incPos) && maxLatchUsePos[d] < incPos
+								let stepBytes = bivStep[idxR] * stride
+								if orderOk && stepBytes >= -1000000000 && stepBytes <= 1000000000 {
+									let dv = fn.vregs.Len()
+									fn.vregs.Push(IrVReg{ id: dv; kind: .Ptr; linType: fn.vregs[d].linType; size: 8 })
+									fn.blocks[pre].insts.Push(.IndexAddr(dv, base, idxR, stride))
+									latchInsertPos.Push(incPos)
+									latchInsertInst.Push(.FieldAddr(dv, dv, stepBytes))
+									remap[d] = dv
+									blkChanged = true
+									replaced = true
+									reducedCnt += 1
+								}
+							}
+						}
+						_ => {}
+					}
+				}
+				if !replaced { out.Push(inst) }
+				idx += 1
+			}
+			if blkChanged { blk.insts = out }
+			bi += 1
+		}
+
+		if reducedCnt > 0 {
+			for remap.Len() < fn.vregs.Len() { remap.Push(-1) }
+			// Rewrite all uses of remapped vregs in [hdr..latch]
+			bi = hdr
+			for bi <= latch {
+				let blk = fn.blocks[bi]
+				var j = 0
+				for j < blk.insts.Len() {
+					blk.insts[j] = IrRewriteUses(blk.insts[j], remap)
+					j += 1
+				}
+				blk.term = IrRewriteTerm(blk.term, remap)
+				bi += 1
+			}
+			// Insert additive updates into latch right after the BIV increment (at end of latch block)
+			// Note: since no use of `dv` occurs at >= incPos in latch, appending to latch.insts is sound!
+			for ins in latchInsertInst {
+				fn.blocks[latch].insts.Push(ins)
+			}
 		}
 	}
 }
