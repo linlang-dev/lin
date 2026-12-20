@@ -76,7 +76,7 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | **自尾递归优化（TCO）** | 标量参数自尾递归自动转为入口循环（全平台 9 后端共享，消除递归栈帧与调用开销） | ✅ | `compiler/ir/ir_opt.lin`（`EliminateSelfTailRecursion`） |
 | **逃逸分析（EA）** | Phase 1+2：函数内及跨 `CallDirect` 参数不逃逸摘要的未逃逸小 `box T`（`<= 256B`）转栈槽分配 + 去写屏障 + SROA 联动 | 部分 | `compiler/ir/ir_opt.lin`（`ComputeParamNoEscapeSummary`、`StackAllocateNonEscapingBoxes`） |
 | **死存储/写屏障消除** | 同块覆盖写 DSE 与新分配未跨 Safepoint 对象的安全 GC 写屏障消除 | ✅ | `compiler/ir/ir_opt.lin`（`EliminateDeadStoresAndWriteBarriers`） |
-| **位运算内联改写** | `core.bits`（`Clz`/`Ctz`/`Popcnt`/`Rotl`/`Rotr`）降级为专用 IR 节点 | ✅ | `compiler/ir/ir.lin`（配合 x64/ARM64/WASM32 硬件发射） |
+| **位运算内联改写** | `core.bits`（`Clz`/`Ctz`/`Popcnt`/`Rotl`/`Rotr`/`SwapBytes32`·`64`）降级为专用 IR 节点 | ✅ | `compiler/ir/ir.lin`（配合 x64/ARM64/WASM32 硬件发射） |
 
 ### 3. 后端对齐检查表
 
@@ -95,8 +95,8 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | **调用优化** | 叶子函数零影区精简序言 / 共享 IR 自尾递归消除（TCO） | ✅ | ✅ | 部分（IR TCO） | 部分（IR TCO） | 部分（IR TCO） | 部分（IR TCO） | 部分（IR TCO） | 部分（IR TCO） | 部分（IR TCO） |
 | **分支安全** | 超长条件分支松弛（防短跳位移溢出） | ✅ | ✅ | ✅ | ✅（`B` ±128MB） | —（结构化） | —（结构化） | ✅（`Bcc.W`） | ✅（`JAL`） | ✅（`JAL`） |
 | **硬件指令** | 浮点 `Sqrt` 硬件指令降级 | ✅ | ✅ | ✅ | ✅ | ✅ | `Math.sqrt` ✅ | ⬜ | ⬜ | ⬜ |
-| **硬件位运算** | `Clz`/`Ctz`/`Popcnt`/`Rotl`/`Rotr` 单指令发射 | ✅ | ✅ | ⬜ | ⬜ | ✅ | ⬜ | ⬜ | ⬜ | ⬜ |
-| **便携 SIMD** | `core.simd`（`F32x4`/`F64x2`/`I32x4`/`U8x16`）硬件 128-bit 向量内建（未接入平台自动回退标量） | ✅（SSE2 + XMM 直配） | ✅（NEON + `Q16–Q23` 直配） | ⬜ | ⬜ | ✅（SIMD128 + `v128` 直配） | ⬜ | ⬜ | ⬜ | ⬜ |
+| **硬件位运算** | `Clz`/`Ctz`/`Popcnt`/`Rotl`/`Rotr`/`SwapBytes32`·`64` 单指令发射 | ✅ | ✅ | ⬜ | ⬜ | ✅（无 `bswap`） | ⬜ | ⬜ | ⬜ | ⬜ |
+| **便携 SIMD** | `core.simd`（`F32x4`/`F64x2`/`I32x4`/`U8x16` 含 `EqMask`）硬件 128-bit 向量内建（未接入平台自动回退标量） | ✅（SSE2 + XMM 直配） | ✅（NEON + `Q16–Q23` 直配） | ⬜ | ⬜ | ✅（SIMD128 + `v128` 直配） | ⬜ | ⬜ | ⬜ | ⬜ |
 | **底层原语** | 原子操作与内存屏障（`AtomicOp`/`Fence`，x64 SeqCst `xchg` + TSO 无栅栏读） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | **底层原语** | 内联汇编（`asm {}`） | ✅ | ✅ | ✅ | ✅ | — | — | ✅ | ✅ | ✅ |
 | **浮点回退** | 无 FPU 软浮点切换（`SoftFloat`） | — | — | — | — | — | — | ✅ | ✅ | ✅ |
@@ -118,7 +118,7 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 
 | 能力 / 模块 | 对应 `BuildTarget` | 完整 OS（Win/Linux/macOS/BSD/Android/OHOS/iOS） | `wasm32-wasi`（WASI p1） | `js-none` / `wasm32-none` | 裸机（RV32/RV64-none/Cortex-M） |
 | --- | --- | :---: | :---: | :---: | :---: |
-| **零依赖核心库**（`core.*`：arch/atomic/bits/buf/embed/fmt/math/mem/mmio/prelude/simd/sync） | 无需门禁 | ✅ | ✅ | ✅ | ✅ |
+| **零依赖核心库**（`core.*`：arch/atomic/bits/buf/embed/fmt/hint/math/mem/mmio/prelude/simd/sync） | 无需门禁 | ✅ | ✅ | ✅ | ✅ |
 | **最小宿主约定**（`Println` / `std.time` / 非加密 `std.rand`） | 无需门禁 | ✅ | ✅ | ✅（`std.time` 宿主时钟） | —（禁用） |
 | **托管堆与 GC**（`^T` / `String` / 容器 / `box` / `fixed`） | `HAS_GC` | ✅ | ✅ | ✅ | — |
 | **纯 GC 通用库**（`alloc`/`bytes`/`cli`/`encoding`/`ffi`/`hash`/`io`/`json`/`log`/`path`/`sort`/`strings`/`testing`/`prelude`） | `HAS_GC` | ✅ | ✅ | ✅ | — |
