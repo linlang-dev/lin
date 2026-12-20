@@ -120,3 +120,4 @@
 - [x] 高价值底层逃生舱补齐：`@Packed`（取消 `struct` 字段间 padding）、`@Used`（禁止 DCE 裁剪未直接引用的全局/函数符号）、`@Union`（无标签联合体，读取字段须在 `unsafe` 内）、`core.mem.Uninit[T]()`（跳过大栈缓冲清零，`unsafe` 且仅限不含 GC 指针的纯值类型）、`core.mem.ReadUnaligned`/`WriteUnaligned` 与 `core.mem.BitCast[To, From]`（编译期校验等宽按位重解释）
 - [ ] 按需底层提示与属性：`@Weak`（[x] 弱符号，裸机 ELF `STB_WEAK`）、`@Cold`（[x] 冷路径提示，与 `@Inline` 对称）、`unsafe Unreachable()`（[x]）；`@Extern(..., abi: "...")` 跨 ABI 调用约定（如 `win64`/`sysv64`，涉及寄存器分配器按调用点 clobber 集与 `CFunc`/shadow 栈帧重构，留待独立批次）
 - [x] 诊断体系统一（纯英文 + 稳定分层诊断码）：补齐 `LEX` / `SYN` / `BE` / `IR` / `PKG` 诊断码前缀并统一为 `error[CODE]: <English message>`，将 `syntax` / `sem` / `manifest` 报错全部切换为纯英文（消除中英混杂），更新 `spec.md` / `spec.en.md` 附录与测试断言
+- [ ] 运行时 CPU 特性检测与高级硬件指令加速（独立里程碑）：新增运行时 CPUID / `getauxval` 特性探测与多版本热路径分发框架，面向密码学、存储引擎与高吞吐计算按需接入 `AVX2`（256-bit 向量 `F32x8`/`F64x4`/`U8x32`）、`AES-NI` / ARMv8 Crypto、`SHA-NI` / `SHA256`、`CLMUL` 与硬件 `CRC32C`
