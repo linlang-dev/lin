@@ -825,6 +825,7 @@ Code generation runs as standalone pure-Lin subprocesses registered under `[[gen
 
 - The entry point for hosted and desktop `bare` programs is `pub fun Main() -> I64` (or `pub fun Main()`, exiting with code `0`; bare-metal targets permit `pub fun Main()`).
 - In `bare` mode, `Main` runs as a plain synchronous function rather than a coroutine `Task`.
+- **Custom `_start` entry (`bare` mode only)**: Under `bare = true` / `--bare` / `*-none` / `*-freestanding` targets, user code may take over the program entry point with `@Export("_start")` (typically combined with `@Naked`, or as a regular `@NoGC` function). Defining `Main()` is then optional (defining both `@Export("_start")` and `Main()` remains valid, leaving it to `_start` whether or when to call `Main`). Native and bare-metal backends skip emitting the built-in `_start` / `Reset_Handler` bootstrap stub and point the artifact entry (`e_entry` / `AddressOfEntryPoint` / `LC_MAIN` / Cortex-M Reset Vector with Thumb bit `| 1`) directly to the user `_start`. Defining `@Export("_start")` outside `bare` mode is rejected at semantic analysis with `SEM060`.
 - On normal return, all pending `defer`s execute. An uncaught `panic` invokes the global `@PanicHandler` if registered (not invoked when caught by `recover`); `bare` mode defaults to a hardware trap (`ud2` / `brk #0` / `unreachable` / `ebreak`).
 
 ### 12.2 Integer Overflow, Division by Zero, and Bounds

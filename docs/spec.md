@@ -825,6 +825,7 @@ AttrArg  = [ ident ":" ] Expr .
 
 - 普通有运行时程序与桌面 `bare` 程序的入口为 `pub fun Main() -> I64`（或无返回值的 `pub fun Main()`，按退出码 `0` 终止；裸机目标允许 `pub fun Main()`）。
 - `bare` 模式下 `Main` 退化为普通同步函数而非协程 `Task`。
+- **自定义 `_start` 入口（仅限 `bare` 模式）**：在 `bare = true` / `--bare` / `*-none` / `*-freestanding` 目标下，允许用户通过 `@Export("_start")`（通常配合 `@Naked`，也允许普通 `@NoGC` 函数）接管程序入口点；此时不再强制要求定义 `Main()`（若同时定义了 `Main()` 也保持合法，由用户 `_start` 自行决定是否调用）。后端会跳过内置 `_start` / `Reset_Handler` 引导桩，直接将产物入口（ELF `e_entry` / PE `AddressOfEntryPoint` / Mach-O `LC_MAIN` / Cortex-M Reset Vector 含 Thumb 位 `| 1`）指向用户 `_start`。在非 `bare` 模式下定义 `@Export("_start")` 会在语义期报 `SEM060`。
 - 正常返回后执行所有挂起 `defer`；未捕获 `panic` 在终止前触发全局唯一的 `@PanicHandler`（若已注册；`recover` 捕获时不触发）。`bare` 模式默认触发目标硬件 trap（`ud2` / `brk #0` / `unreachable` / `ebreak`）。
 
 ### 12.2 整数溢出、除零与越界
