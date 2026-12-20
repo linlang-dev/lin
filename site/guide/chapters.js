@@ -941,7 +941,7 @@ export const chapters = [
             { h3: "Useful Extension Settings" },
             { table: [
               ["Setting", "Default", "Description"],
-              ["<code>lin.executablePath</code>", "<code>\"\"</code> (auto)", "Custom path to <code>lin</code>. When empty, checks <code>.lin/bin/lin</code> first, then <code>PATH</code>."],
+              ["<code>lin.executablePath</code>", "<code>\"\"</code> (auto)", "Custom path to <code>lin</code>. When empty, uses <code>lin</code> from <code>PATH</code>."],
               ["<code>lin.lsp.enable</code>", "<code>true</code>", "Enable live diagnostics, hover, and go-to-definition via <code>lin lsp</code>."],
               ["<code>lin.format.enable</code>", "<code>true</code>", "Enable <code>Format Document</code> and Format on Save via <code>lin fmt</code>."]
             ]},
@@ -1009,7 +1009,7 @@ export const chapters = [
             { h3: "常用插件设置项" },
             { table: [
               ["配置项", "默认值", "说明"],
-              ["<code>lin.executablePath</code>", "<code>\"\"</code>（自动）", "自定义 <code>lin</code> 路径；留空时优先查找工作区 <code>.lin/bin/lin</code>，再回退到 <code>PATH</code>。"],
+              ["<code>lin.executablePath</code>", "<code>\"\"</code>（自动）", "自定义 <code>lin</code> 路径；留空时默认使用 <code>PATH</code> 中的 <code>lin</code>。"],
               ["<code>lin.lsp.enable</code>", "<code>true</code>", "是否启用内置 <code>lin lsp</code>（实时报错、悬停提示、跳转定义）。"],
               ["<code>lin.format.enable</code>", "<code>true</code>", "是否启用 <code>lin fmt</code> 文档格式化与保存时自动格式化。"]
             ]},

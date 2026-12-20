@@ -2,8 +2,6 @@
 
 const vscode = require('vscode');
 const cp = require('child_process');
-const fs = require('fs');
-const path = require('path');
 
 function resolveWorkspaceRoot(uri) {
 	if (uri) {
@@ -22,18 +20,7 @@ function resolveWorkspaceRoot(uri) {
 function resolveLinExecutable(uri) {
 	const cfg = vscode.workspace.getConfiguration('lin', uri);
 	const configured = (cfg.get('executablePath') || '').trim();
-	if (configured.length > 0) {
-		return configured;
-	}
-	const root = resolveWorkspaceRoot(uri);
-	if (root) {
-		const binName = process.platform === 'win32' ? 'lin.exe' : 'lin';
-		const localBin = path.join(root, '.lin', 'bin', binName);
-		if (fs.existsSync(localBin)) {
-			return localBin;
-		}
-	}
-	return 'lin';
+	return configured.length > 0 ? configured : 'lin';
 }
 
 class LinLspClient {
@@ -403,7 +390,8 @@ function activate(context) {
 			const exe = resolveLinExecutable(uri);
 			const terminal = vscode.window.createTerminal({ name: 'Lin Tests', cwd: root });
 			terminal.show(true);
-			terminal.sendText(`"${exe}" test`);
+			const cmd = /\s/.test(exe) ? `"${exe}"` : exe;
+			terminal.sendText(`${cmd} test`);
 		})
 	);
 }

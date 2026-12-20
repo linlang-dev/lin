@@ -25,7 +25,7 @@ just package-vscode
 
 ### 方式二：源码开发时使用 `just` 一键软链安装
 
-在仓库根目录执行（会自动构建 `.lin/bin/lin(.exe)` 并以 Junction/软链安装到扩展目录）：
+在仓库根目录执行（以 Junction/软链方式安装到扩展目录）：
 
 ```bash
 just install-vscode
@@ -51,7 +51,7 @@ just uninstall-vscode
 
 ## 配置项
 
-- `lin.executablePath`：自定义 `lin` 可执行文件路径；留空时自动优先查找工作区 `.lin/bin/lin(.exe)`，其次回退到 `PATH` 中的 `lin`。
+- `lin.executablePath`：自定义 `lin` 可执行文件路径；留空时默认使用 `PATH` 中的 `lin`。
 - `lin.format.enable`：是否启用文档格式化（默认 `true`）。
 - `lin.lsp.enable`：是否启用内置 `lin lsp` 语言服务（默认 `true`）。
 
