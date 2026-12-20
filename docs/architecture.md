@@ -52,7 +52,7 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | **增量构建与测试** | `.lin/cache` 产物增量缓存 + `lin test` 包级并行与测试结果缓存 | ✅ | `compiler/main.lin` |
 | **优化档位框架** | `--opt=default\|speed\|size\|none` 全链路接入（CLI、缓存 key、IR 与后端按档位分流） | ✅ | `compiler/main.lin`、`compiler/ir/ir_types.lin` |
 | **语义记忆化** | `ResolveTypeStr` 类型解析缓存与泛型单态化按实参去重 | ✅ | `compiler/sem/sem_resolve.lin` |
-| **并行词法/解析** | 多文件按文件级并行 `ParseSource`，按文件序确定性合并 AST | ⬜ | 加速多文件冷启动编译 |
+| **并行词法/解析** | 多文件按波次 6-worker 并行 `ParseSource`，按导入发现序确定性合并 AST | ✅ | `compiler/main.lin`（`ParseFilesBatch`、`ResolveAndLoadImportsForFiles`） |
 | **字符串驻留** | 标识符与类型名 Interning，减少词法/AST/语义期重复哈希与拷贝 | ⬜ | 降低自举与大工程内存分配 |
 | **并行函数体检查** | 符号收集后各函数体只读共享 `TypeEnv` 分片并行检查，按源码序汇总诊断 | ✅ | `compiler/sem/sem_host_io.lin` |
 | **模块摘要缓存** | 未修改的 `std/`、`core/` 与依赖包持久化缓存解析与符号摘要 | ⬜ | 缩短冷编译前端耗时 |
