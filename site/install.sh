@@ -89,19 +89,57 @@ fi
 
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"
 
-mkdir -p "${INSTALL_DIR}"
-for sub in bin core std runtime docs editors; do
-  if [ -d "${TMP_DIR}/${PKG}/${sub}" ]; then
-    rm -rf "${INSTALL_DIR}/${sub}"
-    cp -R "${TMP_DIR}/${PKG}/${sub}" "${INSTALL_DIR}/${sub}"
-  fi
-done
-for f in README.md LICENSE; do
-  if [ -f "${TMP_DIR}/${PKG}/${f}" ]; then
-    cp "${TMP_DIR}/${PKG}/${f}" "${INSTALL_DIR}/${f}"
-  fi
-done
-chmod +x "${INSTALL_DIR}/bin/lin"
+USE_UNIFIED=0
+V_MAJOR="$(printf '%s' "$VERSION" | cut -d. -f1)"
+V_MINOR="$(printf '%s' "$VERSION" | cut -d. -f2)"
+case "${V_MAJOR}.${V_MINOR}" in
+  *[!0-9.]*) ;;
+  *)
+    if [ -n "$V_MAJOR" ] && [ -n "$V_MINOR" ] && { [ "$V_MAJOR" -gt 0 ] || [ "$V_MINOR" -ge 18 ]; }; then
+      USE_UNIFIED=1
+    fi
+    ;;
+esac
+
+mkdir -p "${INSTALL_DIR}/bin"
+if [ "$USE_UNIFIED" = "1" ]; then
+  TC_DIR="${INSTALL_DIR}/toolchains/${VERSION}"
+  rm -rf "${TC_DIR}"
+  mkdir -p "${TC_DIR}"
+  for sub in bin core std runtime docs editors; do
+    if [ -d "${TMP_DIR}/${PKG}/${sub}" ]; then
+      cp -R "${TMP_DIR}/${PKG}/${sub}" "${TC_DIR}/${sub}"
+    fi
+  done
+  for f in README.md LICENSE; do
+    if [ -f "${TMP_DIR}/${PKG}/${f}" ]; then
+      cp "${TMP_DIR}/${PKG}/${f}" "${TC_DIR}/${f}"
+    fi
+  done
+  chmod +x "${TC_DIR}/bin/lin"
+  cp "${TC_DIR}/bin/lin" "${INSTALL_DIR}/bin/lin.new.$$"
+  chmod +x "${INSTALL_DIR}/bin/lin.new.$$"
+  mv -f "${INSTALL_DIR}/bin/lin.new.$$" "${INSTALL_DIR}/bin/lin"
+  printf '%s\n' "${VERSION}" > "${INSTALL_DIR}/default_toolchain"
+  for legacy in core std runtime docs editors; do
+    if [ -d "${INSTALL_DIR}/${legacy}" ]; then
+      rm -rf "${INSTALL_DIR}/${legacy}"
+    fi
+  done
+else
+  for sub in bin core std runtime docs editors; do
+    if [ -d "${TMP_DIR}/${PKG}/${sub}" ]; then
+      rm -rf "${INSTALL_DIR}/${sub}"
+      cp -R "${TMP_DIR}/${PKG}/${sub}" "${INSTALL_DIR}/${sub}"
+    fi
+  done
+  for f in README.md LICENSE; do
+    if [ -f "${TMP_DIR}/${PKG}/${f}" ]; then
+      cp "${TMP_DIR}/${PKG}/${f}" "${INSTALL_DIR}/${f}"
+    fi
+  done
+  chmod +x "${INSTALL_DIR}/bin/lin"
+fi
 
 echo ""
 echo "Installed Lin ${VERSION} to ${INSTALL_DIR}"

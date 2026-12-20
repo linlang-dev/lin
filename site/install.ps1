@@ -73,21 +73,54 @@ try {
   Expand-Archive -Path $ZipPath -DestinationPath $ExtractDir -Force
   $StageSrc = Join-Path $ExtractDir $Pkg
 
-  New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-  foreach ($sub in @('bin', 'core', 'std', 'runtime', 'docs', 'editors')) {
-    $srcSub = Join-Path $StageSrc $sub
-    if (Test-Path $srcSub) {
-      $dstSub = Join-Path $InstallDir $sub
-      if (Test-Path $dstSub) { Remove-Item -Recurse -Force $dstSub }
-      Copy-Item -Path $srcSub -Destination $dstSub -Recurse -Force
+  $UseUnified = $false
+  try {
+    $vParts = ($Version -replace '-.*$', '').Split('.')
+    if ($vParts.Length -ge 2) {
+      $vMaj = [int]$vParts[0]
+      $vMin = [int]$vParts[1]
+      if ($vMaj -gt 0 -or $vMin -ge 18) { $UseUnified = $true }
     }
-  }
-  foreach ($f in @('README.md', 'LICENSE')) {
-    $srcF = Join-Path $StageSrc $f
-    if (Test-Path $srcF) { Copy-Item -Path $srcF -Destination (Join-Path $InstallDir $f) -Force }
+  } catch {
+    $UseUnified = $false
   }
 
   $BinDir = Join-Path $InstallDir 'bin'
+  New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+  if ($UseUnified) {
+    $TcDir = Join-Path (Join-Path $InstallDir 'toolchains') $Version
+    if (Test-Path $TcDir) { Remove-Item -Recurse -Force $TcDir }
+    New-Item -ItemType Directory -Force -Path $TcDir | Out-Null
+    foreach ($sub in @('bin', 'core', 'std', 'runtime', 'docs', 'editors')) {
+      $srcSub = Join-Path $StageSrc $sub
+      if (Test-Path $srcSub) {
+        Copy-Item -Path $srcSub -Destination (Join-Path $TcDir $sub) -Recurse -Force
+      }
+    }
+    foreach ($f in @('README.md', 'LICENSE')) {
+      $srcF = Join-Path $StageSrc $f
+      if (Test-Path $srcF) { Copy-Item -Path $srcF -Destination (Join-Path $TcDir $f) -Force }
+    }
+    Copy-Item -Path (Join-Path (Join-Path $TcDir 'bin') 'lin.exe') -Destination (Join-Path $BinDir 'lin.exe') -Force
+    [System.IO.File]::WriteAllText((Join-Path $InstallDir 'default_toolchain'), "$Version`n", (New-Object System.Text.UTF8Encoding($false)))
+    foreach ($legacy in @('core', 'std', 'runtime', 'docs', 'editors')) {
+      $legacyDir = Join-Path $InstallDir $legacy
+      if (Test-Path $legacyDir) { Remove-Item -Recurse -Force $legacyDir }
+    }
+  } else {
+    foreach ($sub in @('bin', 'core', 'std', 'runtime', 'docs', 'editors')) {
+      $srcSub = Join-Path $StageSrc $sub
+      if (Test-Path $srcSub) {
+        $dstSub = Join-Path $InstallDir $sub
+        if (Test-Path $dstSub) { Remove-Item -Recurse -Force $dstSub }
+        Copy-Item -Path $srcSub -Destination $dstSub -Recurse -Force
+      }
+    }
+    foreach ($f in @('README.md', 'LICENSE')) {
+      $srcF = Join-Path $StageSrc $f
+      if (Test-Path $srcF) { Copy-Item -Path $srcF -Destination (Join-Path $InstallDir $f) -Force }
+    }
+  }
   if ($env:LIN_NO_MODIFY_PATH -ne '1') {
     $UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     if (-not $UserPath) { $UserPath = '' }
