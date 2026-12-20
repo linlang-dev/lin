@@ -62,12 +62,12 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | 类别 | 优化 / 能力 | 状态 | 位置 / 说明 |
 | --- | --- | :---: | --- |
 | **并行降级** | 波次分片 6-worker 并行 IR 降级（确定性合并） | ✅ | `compiler/ir/ir.lin` |
-| **并行优化** | 6-worker 并行 IR 优化（含 `I32`/`Switch`/`Cast` 常量折叠、复写传播、块/指令 DCE、小函数与多块内联） | ✅ | `compiler/ir/ir_opt.lin` |
+| **并行优化** | 6-worker 按权重降序蛇形均衡并行 IR 优化（含 `I32`/`Switch`/`Cast` 常量折叠、复写传播、块/指令 DCE、小函数与多块内联） | ✅ | `compiler/ir/ir_opt.lin` |
 | **用户代码 DCE** | 以 `Main`/`@Export`/`@Test`/`@Bench`/`@PanicHandler`/`@Interrupt` 为根的用户代码可达性裁剪 | ✅ | `compiler/ir/ir.lin` |
 | **内联改写** | `core.math.Sqrt` → `UnaryOp("sqrt")` 硬件浮点开方 IR 节点 | ✅ | `compiler/ir/ir.lin` |
 | **运行时 IR 复用** | `runtime/` IR 预降级缓存（WASM Playground 内存缓存 + OS 后端 `.lin/cache/rt_ir/` 二进制磁盘缓存） | ✅ | `compiler/ir/ir_codec.lin`、`compiler/backend/native_x64.lin` |
 | **运行时合并 DCE** | 用户 + `runtime/` 合并后按用户调用图裁剪未用 `@Export` 运行时函数（瘦身 WASM32 与各 OS 产物） | ⬜ | 待上收至 `compiler/ir/` |
-| **标量替换（SROA）** | 未逃逸小值结构体、`Option`/`Result` 同块聚合体复写传播、临时槽转发与字段级标量拆解 | ✅ | `compiler/ir/ir_opt.lin`（`PromoteAggregateSlots`） |
+| **标量替换（SROA）** | 未逃逸小值结构体、`Option`/`Result` 同块聚合体复写传播、临时槽转发、字段级标量拆解与 16B SIMD 槽位提升 | ✅ | `compiler/ir/ir_opt.lin`（`PromoteAggregateSlots`、`PromoteSimdSlots`） |
 | **去虚化（Devirt）** | 局部及单写槽已知 `dyn Trait` 具体类型时，虚表间接调用改写为直接调用（联动内联） | ✅ | `compiler/ir/ir_opt.lin`（`DevirtualizeLocalCalls`） |
 | **冷热块布局** | 将 `panic`/越界/不可达冷块沉至函数末尾，保持热路径顺序 fall-through | ✅ | `compiler/ir/ir_opt.lin`（`LayoutHotColdBlocks`） |
 | **局部值编号（LVN）** | 基本块内公共子表达式消除，合并重复常量、字段偏移、纯算术与比较计算 | ✅ | `compiler/ir/ir_opt.lin`（`EliminateLocalCommonSubexprs`） |
@@ -86,8 +86,8 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | **体积裁剪** | 运行时/链接级可达性 DCE（裁剪未用运行时与辅助例程） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | **整数寄存器分配** | 线性扫描 + 被调用者保存寄存器 | ✅ | ✅ | ✅ | ✅ | —（栈机） | —（JS 局部） | ✅ | ✅ | ✅ |
 | **浮点寄存器分配** | 独立浮点寄存器池线性扫描 + 直连硬件浮点访存/运算（消除 GPR↔FP 跨域搬运） | ✅（XMM + `movapd`） | ✅（`D8–D15` 直连） | ⬜ | ⬜ | —（栈机） | —（JS 局部） | ⬜ | — | ⬜ |
-| **指令选择/窥孔** | 比较+分支融合（`Cmp+Br` 窥孔，避免先产 0/1 再测跳） | ✅ | ✅ | ⬜ | ⬜ | — | — | ⬜ | ⬜ | ⬜ |
-| **寻址与窥孔** | SIB 变址寻址融合（含栈数组 `[RBP+slotOff+idx*scale]` 直连）、非内联 `match` 临时槽三指令字段提取融合与冗余 `mov` 消除 | ✅ | 部分（`ADD LSL` + 回落消跳） | ⬜ | ⬜ | ⬜ | — | ⬜ | ⬜ | ⬜ |
+| **指令选择/窥孔** | 比较+分支融合（`Cmp+Br` / `TEST` 零比较 / `CBZ`·`CBNZ` 零分支）与简单菱形/单臂无分支条件选择（`CMOVcc` / `CSEL`·`FCSEL`） | ✅ | ✅ | ⬜ | ⬜ | — | — | ⬜ | ⬜ | ⬜ |
+| **寻址与窥孔** | SIB 变址寻址融合（含栈数组直连与 `LEA` `*3`/`*5`/`*9` 乘加削减）、非内联 `match` 临时槽三指令字段提取融合与冗余 `mov` 消除 | ✅ | 部分（`ADD LSL` + 回落消跳） | ⬜ | ⬜ | ⬜ | — | ⬜ | ⬜ | ⬜ |
 | **栈机窥孔与槽复用** | $O(N)$ 单遍 `local.set`+`local.get` 折叠（`local.tee`）与 `local` 槽位复用 | — | — | — | — | ✅ | — | — | — | — |
 | **控制流派发** | 稠密 `Switch` 跳转表（大 `match` 从 $O(N)$ 降为 $O(1)$） | ✅ | ✅ | ⬜ | ⬜ | `br_table` ✅ | `switch` ✅ | ⬜ | ⬜ | ⬜ |
 | **算术与内存** | 非 2 次幂常量除模魔数乘法 + SSE2/SIMD 小定长拷贝/清零展开 | ✅ | ✅ | ⬜ | ⬜ | ⬜ | — | ⬜ | ⬜ | ⬜ |
@@ -96,7 +96,7 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | **分支安全** | 超长条件分支松弛（防短跳位移溢出） | ✅ | ✅ | ✅ | ✅（`B` ±128MB） | —（结构化） | —（结构化） | ✅（`Bcc.W`） | ✅（`JAL`） | ✅（`JAL`） |
 | **硬件指令** | 浮点 `Sqrt` 硬件指令降级 | ✅ | ✅ | ✅ | ✅ | ✅ | `Math.sqrt` ✅ | ⬜ | ⬜ | ⬜ |
 | **硬件位运算** | `Clz`/`Ctz`/`Popcnt`/`Rotl`/`Rotr` 单指令发射 | ✅ | ✅ | ⬜ | ⬜ | ✅ | ⬜ | ⬜ | ⬜ | ⬜ |
-| **便携 SIMD** | `core.simd`（`F32x4`/`F64x2`/`I32x4`/`U8x16`）硬件 128-bit 向量内建（未接入平台自动回退标量） | ✅（SSE2 + XMM 直配） | ✅（NEON） | ⬜ | ⬜ | ✅（SIMD128） | ⬜ | ⬜ | ⬜ | ⬜ |
+| **便携 SIMD** | `core.simd`（`F32x4`/`F64x2`/`I32x4`/`U8x16`）硬件 128-bit 向量内建（未接入平台自动回退标量） | ✅（SSE2 + XMM 直配） | ✅（NEON + `Q16–Q23` 直配） | ⬜ | ⬜ | ✅（SIMD128 + `v128` 直配） | ⬜ | ⬜ | ⬜ | ⬜ |
 | **底层原语** | 原子操作与内存屏障（`AtomicOp`/`Fence`，x64 SeqCst `xchg` + TSO 无栅栏读） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | **底层原语** | 内联汇编（`asm {}`） | ✅ | ✅ | ✅ | ✅ | — | — | ✅ | ✅ | ✅ |
 | **浮点回退** | 无 FPU 软浮点切换（`SoftFloat`） | — | — | — | — | — | — | ✅ | ✅ | ✅ |
