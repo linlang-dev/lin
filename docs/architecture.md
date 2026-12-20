@@ -65,7 +65,7 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | **并行优化** | 6-worker 并行 IR 优化（含 `I32`/`Switch`/`Cast` 常量折叠、复写传播、块/指令 DCE、小函数与多块内联） | ✅ | `compiler/ir/ir_opt.lin` |
 | **用户代码 DCE** | 以 `Main`/`@Export`/`@Test`/`@Bench`/`@PanicHandler`/`@Interrupt` 为根的用户代码可达性裁剪 | ✅ | `compiler/ir/ir.lin` |
 | **内联改写** | `core.math.Sqrt` → `UnaryOp("sqrt")` 硬件浮点开方 IR 节点 | ✅ | `compiler/ir/ir.lin` |
-| **运行时 IR 复用** | `runtime/` IR 预降级缓存，减少每次冷编译重复降级开销 | 部分 | WASM Playground 已有，OS 后端待接入 |
+| **运行时 IR 复用** | `runtime/` IR 预降级缓存（WASM Playground 内存缓存 + OS 后端 `.lin/cache/rt_ir/` 二进制磁盘缓存） | ✅ | `compiler/ir/ir_codec.lin`、`compiler/backend/native_x64.lin` |
 | **运行时合并 DCE** | 用户 + `runtime/` 合并后按用户调用图裁剪未用 `@Export` 运行时函数（瘦身 WASM32 与各 OS 产物） | ⬜ | 待上收至 `compiler/ir/` |
 | **标量替换（SROA）** | 未逃逸小值结构体、`Option`/`Result` 同块聚合体复写传播、临时槽转发与字段级标量拆解 | ✅ | `compiler/ir/ir_opt.lin`（`PromoteAggregateSlots`） |
 | **去虚化（Devirt）** | 局部及单写槽已知 `dyn Trait` 具体类型时，虚表间接调用改写为直接调用（联动内联） | ✅ | `compiler/ir/ir_opt.lin`（`DevirtualizeLocalCalls`） |
