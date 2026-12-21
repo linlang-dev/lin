@@ -71,7 +71,7 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | **去虚化（Devirt）** | 局部及单写槽已知 `dyn Trait` 具体类型时，虚表间接调用改写为直接调用（联动内联） | ✅ | `compiler/ir/ir_opt.lin`（`DevirtualizeLocalCalls`） |
 | **冷热块布局** | 将 `panic`/越界/不可达冷块沉至函数末尾，保持热路径顺序 fall-through | ✅ | `compiler/ir/ir_opt.lin`（`LayoutHotColdBlocks`） |
 | **局部值编号（LVN）** | 基本块内公共子表达式消除，合并重复常量、字段偏移、纯算术/比较计算，以及同块冗余 `Load` 消除与 Store-to-Load 转发 | ✅ | `compiler/ir/ir_opt.lin`（`EliminateLocalCommonSubexprs`） |
-| **循环优化（LICM / IVSR）** | 自然循环不变量外提（纯计算与只读 `lin_list_len`/`lin_str_len`）与归纳变量强度削减（`iv * inv` / 大步长 `IndexAddr` 转前缀初始化+递推加法） | ✅ | `compiler/ir/ir_opt.lin`（`HoistLoopInvariants`、`ReduceLoopInductionVariables`） |
+| **循环优化（LICM / IVSR）** | 自然循环不变量外提（纯计算、`FieldAddr`、只读未逃逸参数槽跨写外提与只读 `lin_list_len`/`lin_str_len`）与归纳变量强度削减（`iv * inv` / 大步长 `IndexAddr` 转前缀初始化+递推加法） | ✅ | `compiler/ir/ir_opt.lin`（`HoistLoopInvariants`、`ReduceLoopInductionVariables`） |
 | **边界检查消除（BCE）** | 常量下标、同块去重与规范 `+1` 归纳变量循环（含元素写入与外层非负传递如 `j = i + 1`）越界检查消除 | ✅ | `compiler/ir/ir_opt.lin`（`EliminateRedundantBoundsChecks`） |
 | **自尾递归优化（TCO）** | 标量参数自尾递归自动转为入口循环（全平台 9 后端共享，消除递归栈帧与调用开销） | ✅ | `compiler/ir/ir_opt.lin`（`EliminateSelfTailRecursion`） |
 | **逃逸分析（EA）** | Phase 1+2：函数内及跨 `CallDirect` 参数不逃逸摘要的未逃逸小 `box T`（`<= 256B`）转栈槽分配 + 去写屏障 + SROA 联动 | 部分 | `compiler/ir/ir_opt.lin`（`ComputeParamNoEscapeSummary`、`StackAllocateNonEscapingBoxes`） |
