@@ -19,10 +19,22 @@ Lin 是一门**编译快、心智简洁、已完成自举的应用级语言**。
 just test [args]  # 日常秒级测试（复用 .lin/bin/lin，并行 + 缓存，支持 `just test std`、`just test std.path.TestPathIsAbs -v`）
 just build test   # 修改 compiler/ 后单次构建 .lin/bin/lin 并跑全量测试
 just check        # 提交前终检与 CI 门禁：stage1 == stage2 自举不动点校验 + stage2 全量测试
+just test-all     # 发版/合并前全平台分层矩阵（Win + WSL + JS + WASI + QEMU 三架构核心 E2E + 移动/多系统/裸机交叉构建）
 just stage0       # 获取并校验官方 Release stage0 原生编译器（缓存于 .lin/bootstrap/，支持 LIN_STAGE0）
 just build        # 使用 stage0 原生编译器单次构建 .lin/bin/lin（零 gcc / 外部 linker）
 just bootstrap    # 校验 lin-native-stage1 == lin-native-stage2 二进制不动点
 ```
+
+### 测试分层
+
+| 层级 | 入口命令 | 覆盖范围 | 使用时机 |
+| --- | --- | --- | --- |
+| **日常开发** | `just test` / `just build test` | 当前宿主机增量/全量单测（带缓存） | 每次改代码后快速反馈 |
+| **提交门禁** | `just check` | stage1 == stage2 自举不动点 + stage2 全量测试 | 合入 `main` 前自检 |
+| **Tier 1（主宿主机全量）** | `just test-all` | Win x86_64 全量 + WSL Linux x86_64 全量 + stage2 自举 + `wasm32-none` 编译器构建 | 涉及后端/运行时/跨平台改动与发版前 |
+| **Tier 2（沙箱 VM 全量）** | `just test-all` | `js`（Node）全量 + `wasm32-wasi`（Node WASI）全量 | 同上 |
+| **Tier 3（跨架构 QEMU 核心 E2E）** | `just test-all` | `aarch64-linux` / `riscv64-linux` / `loongarch64-linux` 自动经 `qemu-<arch>` 跑 `core/math core/simd core/mem core/bits std/sync std/strings std/json std/sort`（若存在 `/usr/<arch>-linux-gnu` sysroot 则追加 `tests` 全部 E2E）；Linux 宿主机下 `lin run/test --target <arch>-linux` 会自动探测 `PATH` 中的 `qemu-<arch>` 与 sysroot | 同上；若修改特定后端需深度排查，可手动跑 `lin test --target <arch>-linux --no-cache` 全量 |
+| **Tier 4（无宿主机交叉构建）** | `just test-all` | `aarch64-android --shared`、`aarch64-ios --static`、`aarch64-ohos --shared`、`x86_64-freebsd`、`aarch64-macos`、`aarch64-windows`、`riscv32-none --bare`、`riscv64-none --bare`、`thumbv7em-none --bare` | 同上（真机运行由 GitHub Actions macOS/Linux/Windows runner 覆盖） |
 
 - **VS Code 扩展与 Windows 文件锁**：扩展默认调用全局 `PATH`（或 `$LIN_HOME/bin`）中的 `lin`，避免在 Windows 下被 `lin lsp` 锁死工作区 `.lin/bin/lin.exe` 导致 `just build` 触发 `BE004`；如需调试源码版 LSP，建议复制一份副本（如 `.lin/bin/lin-lsp.exe`）并在工作区 `.vscode/settings.json` 中将 `lin.executablePath` 指向该副本。
 

@@ -156,18 +156,18 @@ bootstrap: build
     ./.lin/bin/lin-native-stage2 test
     echo 'Native bootstrap fixed-point OK (lin-native-stage1 == lin-native-stage2)'
 
-# 本地全平台测试矩阵（Win 原生 + JS + WASM32-none + WSL Linux 原生 + WASI + QEMU 三架构 + 移动端/多系统/裸机交叉编译）
+# 分层全平台测试矩阵（Tier 1 宿主机全量 + Tier 2 沙箱 VM 全量 + Tier 3 跨架构 QEMU 核心 E2E + Tier 4 无宿主机交叉构建）
 [windows]
 test-all: build
     $ErrorActionPreference = 'Stop'; \
     New-Item -ItemType Directory -Force -Path .lin\tmp, .lin\bin | Out-Null; \
-    Write-Output '=== [1/6] Stage2 self-bootstrap + Linux/WASM32-none compiler builds ==='; \
+    Write-Output '=== [Tier 1a] Stage2 self-bootstrap + Linux/WASM32-none compiler builds ==='; \
     & .\.lin\bin\lin.exe build compiler --no-cache -o .lin\tmp\lin_stage2.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
     & .\.lin\bin\lin.exe build --target x86_64-linux compiler -o .lin\bin\lin; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
     & .\.lin\bin\lin.exe build --target wasm32-none compiler -o .lin\tmp\playground_test.wasm; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
-    Write-Output '=== [2/6] Windows Native full test suite ==='; \
+    Write-Output '=== [Tier 1b] Windows x86_64 full test suite ==='; \
     & .\.lin\bin\lin.exe test --no-cache; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
-    Write-Output '=== [3/6] Windows JS full test suite ==='; \
+    Write-Output '=== [Tier 2a] JS full test suite ==='; \
     & .\.lin\bin\lin.exe test --target js --no-cache tests core std; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
     if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) { Write-Output '(skip WSL: wsl.exe not found)'; exit 0 }; \
     $wslDir = (wsl.exe wslpath -a ((Get-Location).Path -replace '\\', '/')).Trim(); \
@@ -178,11 +178,25 @@ test-all: build
         'export PATH="$HOME/.local/bin:$PATH"', \
         ('cd "' + $wslDir + '"'), \
         'chmod +x .lin/bin/lin', \
-        'echo "=== [4/6] WSL Linux x86_64 full test suite ==="', \
+        'echo "=== [Tier 1c] WSL Linux x86_64 full test suite ==="', \
         './.lin/bin/lin test --no-cache', \
-        'echo "=== [5/6] WSL wasm32-wasi full test suite ==="', \
+        'echo "=== [Tier 2b] WSL wasm32-wasi full test suite ==="', \
         './.lin/bin/lin test --target wasm32-wasi --no-cache tests core std', \
-        'echo "=== [6/6] WSL QEMU cross-arch + mobile/multi-OS/bare-metal cross-builds ==="', \
+        'echo "=== [Tier 3] WSL QEMU cross-arch core E2E ==="', \
+        'for entry in "aarch64-linux:qemu-aarch64:/usr/aarch64-linux-gnu" "riscv64-linux:qemu-riscv64:/usr/riscv64-linux-gnu" "loongarch64-linux:qemu-loongarch64:/usr/loongarch64-linux-gnu"; do', \
+        '	IFS=":" read -r t q sys <<< "$entry"', \
+        '	if command -v "$q" >/dev/null 2>&1 || command -v "${q}-static" >/dev/null 2>&1; then', \
+        '		echo "--- Tier 3 QEMU: $t ---"', \
+        '		if [ -d "$sys" ]; then', \
+        '			./.lin/bin/lin test --target "$t" --no-cache tests core/math core/simd core/mem core/bits std/sync std/strings std/json std/sort', \
+        '		else', \
+        '			./.lin/bin/lin test --target "$t" --no-cache core/math core/simd core/mem core/bits std/sync std/strings std/json std/sort', \
+        '		fi', \
+        '	else', \
+        '		echo "--- Tier 3 skip ($q not installed): $t ---"', \
+        '	fi', \
+        'done', \
+        'echo "=== [Tier 4] Mobile / multi-OS / bare-metal cross-build gate ==="', \
         'cat > .lin/tmp/cross_smoke.lin <<"LIN_EOF"', \
         'import core.math', \
         'import std.strings', \
@@ -197,11 +211,6 @@ test-all: build
         '	Println("ok len=" + I64ToString(xs.Len()) + " f=" + s + " sq=" + r.ToString())', \
         '}', \
         'LIN_EOF', \
-        'for pair in "aarch64-linux:qemu-aarch64" "riscv64-linux:qemu-riscv64" "loongarch64-linux:qemu-loongarch64"; do', \
-        '	t="${pair%%:*}"; q="${pair##*:}"; out=".lin/tmp/cross_smoke_${t}"', \
-        '	./.lin/bin/lin build --target "$t" .lin/tmp/cross_smoke.lin -o "$out"', \
-        '	if command -v "$q" >/dev/null 2>&1; then echo "[$t via $q] $("$q" "$out")"; else echo "[$t] built ok ($q not installed)"; fi', \
-        'done', \
         './.lin/bin/lin build --target aarch64-android --shared examples/mobile_lib -o .lin/tmp/libmobile_android.so', \
         './.lin/bin/lin build --target aarch64-ios --static examples/mobile_lib -o .lin/tmp/libmobile_ios.a', \
         './.lin/bin/lin build --target aarch64-ohos --shared examples/mobile_lib -o .lin/tmp/libmobile_ohos.so', \
@@ -223,16 +232,30 @@ test-all: build
     set -euo pipefail
     export PATH="$HOME/.local/bin:$PATH"
     mkdir -p .lin/tmp
-    echo "=== [1/5] Stage2 self-bootstrap + WASM32-none compiler build ==="
+    echo "=== [Tier 1a] Stage2 self-bootstrap + WASM32-none compiler build ==="
     ./.lin/bin/lin build compiler --no-cache -o .lin/tmp/lin_stage2
     ./.lin/bin/lin build --target wasm32-none compiler -o .lin/tmp/playground_test.wasm
-    echo "=== [2/5] Native full test suite ==="
+    echo "=== [Tier 1b] Native full test suite ==="
     ./.lin/bin/lin test --no-cache
-    echo "=== [3/5] JS full test suite ==="
+    echo "=== [Tier 2a] JS full test suite ==="
     ./.lin/bin/lin test --target js --no-cache tests core std
-    echo "=== [4/5] wasm32-wasi full test suite ==="
+    echo "=== [Tier 2b] wasm32-wasi full test suite ==="
     ./.lin/bin/lin test --target wasm32-wasi --no-cache tests core std
-    echo "=== [5/5] Cross-arch QEMU + mobile/multi-OS/bare-metal cross-builds ==="
+    echo "=== [Tier 3] QEMU cross-arch core E2E ==="
+    for entry in "aarch64-linux:qemu-aarch64:/usr/aarch64-linux-gnu" "riscv64-linux:qemu-riscv64:/usr/riscv64-linux-gnu" "loongarch64-linux:qemu-loongarch64:/usr/loongarch64-linux-gnu"; do
+    	IFS=':' read -r t q sys <<< "$entry"
+    	if command -v "$q" >/dev/null 2>&1 || command -v "${q}-static" >/dev/null 2>&1; then
+    		echo "--- Tier 3 QEMU: $t ---"
+    		if [ -d "$sys" ]; then
+    			./.lin/bin/lin test --target "$t" --no-cache tests core/math core/simd core/mem core/bits std/sync std/strings std/json std/sort
+    		else
+    			./.lin/bin/lin test --target "$t" --no-cache core/math core/simd core/mem core/bits std/sync std/strings std/json std/sort
+    		fi
+    	else
+    		echo "--- Tier 3 skip ($q not installed): $t ---"
+    	fi
+    done
+    echo "=== [Tier 4] Mobile / multi-OS / bare-metal cross-build gate ==="
     cat > .lin/tmp/cross_smoke.lin <<'LIN_EOF'
     import core.math
     import std.strings
@@ -247,11 +270,6 @@ test-all: build
     	Println("ok len=" + I64ToString(xs.Len()) + " f=" + s + " sq=" + r.ToString())
     }
     LIN_EOF
-    for pair in "aarch64-linux:qemu-aarch64" "riscv64-linux:qemu-riscv64" "loongarch64-linux:qemu-loongarch64"; do
-    	t="${pair%%:*}"; q="${pair##*:}"; out=".lin/tmp/cross_smoke_${t}"
-    	./.lin/bin/lin build --target "$t" .lin/tmp/cross_smoke.lin -o "$out"
-    	if command -v "$q" >/dev/null 2>&1; then echo "[$t via $q] $("$q" "$out")"; else echo "[$t] built ok ($q not installed)"; fi
-    done
     ./.lin/bin/lin build --target aarch64-android --shared examples/mobile_lib -o .lin/tmp/libmobile_android.so
     ./.lin/bin/lin build --target aarch64-ios --static examples/mobile_lib -o .lin/tmp/libmobile_ios.a
     ./.lin/bin/lin build --target aarch64-ohos --shared examples/mobile_lib -o .lin/tmp/libmobile_ohos.so
