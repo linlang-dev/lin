@@ -908,6 +908,288 @@ fun PromoteAggregateSlots(fn: ^IrFunc) {
 		}
 	}
 
+	// Phase 1.5: Same-block constructor-to-dest copy elision:
+	// ZeroMem(s_src, sz); Store(s_src, f1..); v = Load(s_src, 0, Agg, sz); Store(s_dst, 0, v, Agg, sz)
+	// -> construct directly into s_dst when s_src is single-block/single-read, v is single-use, and s_dst is untouched in between.
+	// This removes whole-aggregate Stores in multi-block ?T/Result builders (if ok { .Some(v) } else { .None }) so Phase 3 SROA can split s_dst.
+	{
+		let nV = fn.vregs.Len()
+		let addrSlot: List[I64] = []
+		let addrOff: List[I64] = []
+		let defCnt: List[I64] = []
+		let vUses: List[I64] = []
+		var vi = 0
+		for vi < nV {
+			addrSlot.Push(-1)
+			addrOff.Push(0)
+			defCnt.Push(0)
+			vUses.Push(0)
+			vi += 1
+		}
+		let slotEsc: List[Bool] = []
+		si = 0
+		for si < nSlots {
+			let sl = fn.slots[si]
+			slotEsc.Push(sl.isPinned || sl.isVarParam || isParamSlot[si] || (sl.isGcRoot && !fn.isNoGC) || sl.size <= 0 || sl.size > 64)
+			si += 1
+		}
+		for blk in fn.blocks {
+			for inst in blk.insts {
+				let d = IrInstDefVReg(inst)
+				if d >= 0 && d < nV { defCnt[d] = defCnt[d] + 1 }
+				IrMarkInstReads(vUses, inst)
+				match inst {
+					.SlotAddr(sd, sid) => {
+						if sd >= 0 && sd < nV && sid >= 0 && sid < nSlots {
+							if addrSlot[sd] >= 0 && addrSlot[sd] != sid {
+								slotEsc[sid] = true
+								slotEsc[addrSlot[sd]] = true
+							}
+							addrSlot[sd] = sid
+							addrOff[sd] = 0
+						}
+					}
+					_ => {}
+				}
+			}
+			IrMarkTermReads(vUses, blk.term)
+		}
+		var fpass = 0
+		for fpass < 2 {
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.FieldAddr(fd, fb, foff) => {
+							if fd >= 0 && fd < nV && fb >= 0 && fb < nV && addrSlot[fb] >= 0 {
+								if defCnt[fd] != 1 || defCnt[fb] != 1 {
+									slotEsc[addrSlot[fb]] = true
+								} else {
+									addrSlot[fd] = addrSlot[fb]
+									addrOff[fd] = addrOff[fb] + foff
+								}
+							}
+						}
+						_ => {}
+					}
+				}
+			}
+			fpass += 1
+		}
+
+		let wBlk: List[I64] = []
+		let wMulti: List[Bool] = []
+		let wMinPos: List[I64] = []
+		let wMaxPos: List[I64] = []
+		let wFirstZero: List[Bool] = []
+		let wBytesMask: List[I64] = []
+		let rCnt: List[I64] = []
+		let rBlk: List[I64] = []
+		let rPos: List[I64] = []
+		let rLoadV: List[I64] = []
+		si = 0
+		for si < nSlots {
+			wBlk.Push(-1)
+			wMulti.Push(false)
+			wMinPos.Push(999999999)
+			wMaxPos.Push(-1)
+			wFirstZero.Push(false)
+			wBytesMask.Push(0)
+			rCnt.Push(0)
+			rBlk.Push(-1)
+			rPos.Push(-1)
+			rLoadV.Push(-1)
+			si += 1
+		}
+		let escUses: List[I64] = []
+		vi = 0
+		for vi < nV { escUses.Push(0); vi += 1 }
+		var bi = 0
+		for bi < fn.blocks.Len() {
+			let blk = fn.blocks[bi]
+			var ii = 0
+			for ii < blk.insts.Len() {
+				let inst = blk.insts[ii]
+				match inst {
+					.FieldAddr(_, _, _) => {}
+					.Load(ld, a, off, lk, lsz) => {
+						if a >= 0 && a < nV && addrSlot[a] >= 0 {
+							let sid = addrSlot[a]
+							if defCnt[a] != 1 {
+								slotEsc[sid] = true
+							} else {
+								rCnt[sid] = rCnt[sid] + 1
+								if rCnt[sid] == 1 && off == 0 && addrOff[a] == 0 && IrIsAggKind(lk) && lsz == fn.slots[sid].size && ld >= 0 && ld < nV && defCnt[ld] == 1 && vUses[ld] == 1 {
+									rBlk[sid] = bi
+									rPos[sid] = ii
+									rLoadV[sid] = ld
+								} else {
+									rLoadV[sid] = -1
+								}
+							}
+						} else {
+							IrMarkInstReads(escUses, inst)
+						}
+					}
+					.RawLoad(_, a, _, _, _) => {
+						if a >= 0 && a < nV && addrSlot[a] >= 0 {
+							let sid = addrSlot[a]
+							rCnt[sid] = rCnt[sid] + 1
+							rLoadV[sid] = -1
+							if defCnt[a] != 1 { slotEsc[sid] = true }
+						} else {
+							IrMarkInstReads(escUses, inst)
+						}
+					}
+					.Store(a, off, s, _, ssz) | .RawStore(a, off, s, _, ssz) => {
+						if s >= 0 && s < nV && addrSlot[s] >= 0 { slotEsc[addrSlot[s]] = true }
+						if a >= 0 && a < nV && addrSlot[a] >= 0 {
+							let sid = addrSlot[a]
+							if defCnt[a] != 1 {
+								slotEsc[sid] = true
+							} else {
+								if wBlk[sid] >= 0 && wBlk[sid] != bi { wMulti[sid] = true }
+								if wBlk[sid] < 0 { wBlk[sid] = bi }
+								if ii < wMinPos[sid] { wMinPos[sid] = ii }
+								if ii > wMaxPos[sid] { wMaxPos[sid] = ii }
+								let tot = addrOff[a] + off
+								if tot >= 0 && ssz > 0 && tot + ssz <= 64 {
+									var m = wBytesMask[sid]
+									var bo = 0
+									for bo < ssz {
+										m = m | (1 << (tot + bo))
+										bo += 1
+									}
+									wBytesMask[sid] = m
+								}
+							}
+						} else {
+							IrMarkInstReads(escUses, inst)
+						}
+					}
+					.ZeroMem(a, zsz) => {
+						if a >= 0 && a < nV && addrSlot[a] >= 0 {
+							let sid = addrSlot[a]
+							if defCnt[a] != 1 {
+								slotEsc[sid] = true
+							} else {
+								if wBlk[sid] >= 0 && wBlk[sid] != bi { wMulti[sid] = true }
+								if wBlk[sid] < 0 {
+									wBlk[sid] = bi
+									if addrOff[a] == 0 && zsz == fn.slots[sid].size { wFirstZero[sid] = true }
+								}
+								if ii < wMinPos[sid] { wMinPos[sid] = ii }
+								if ii > wMaxPos[sid] { wMaxPos[sid] = ii }
+							}
+						} else {
+							IrMarkInstReads(escUses, inst)
+						}
+					}
+					_ => { IrMarkInstReads(escUses, inst) }
+				}
+				ii += 1
+			}
+			IrMarkTermReads(escUses, blk.term)
+			bi += 1
+		}
+		vi = 0
+		for vi < nV {
+			if addrSlot[vi] >= 0 && escUses[vi] > 0 { slotEsc[addrSlot[vi]] = true }
+			vi += 1
+		}
+
+		// Map eligible load vreg -> source slot
+		let loadVToSrc: List[I64] = []
+		vi = 0
+		for vi < nV { loadVToSrc.Push(-1); vi += 1 }
+		si = 0
+		for si < nSlots {
+			let ssz = fn.slots[si].size
+			let fullMask = if ssz >= 64 { -1 } else if ssz > 0 { (1 << ssz) - 1 } else { 0 }
+			let fullCov = wFirstZero[si] || (fullMask != 0 && wBytesMask[si] == fullMask)
+			if !slotEsc[si] && !wMulti[si] && wBlk[si] >= 0 && fullCov && rCnt[si] == 1 && rBlk[si] == wBlk[si] && rLoadV[si] >= 0 && wMaxPos[si] < rPos[si] {
+				loadVToSrc[rLoadV[si]] = si
+			}
+			si += 1
+		}
+
+		let elideTo: List[I64] = []
+		let isElideDst: List[Bool] = []
+		let dstClaimedBlk: List[I64] = []
+		si = 0
+		for si < nSlots { elideTo.Push(-1); isElideDst.Push(false); dstClaimedBlk.Push(-1); si += 1 }
+		let dropLoadV: List[Bool] = []
+		vi = 0
+		for vi < nV { dropLoadV.Push(false); vi += 1 }
+		var anyElide = false
+
+		bi = 0
+		for bi < fn.blocks.Len() {
+			let blk = fn.blocks[bi]
+			var ii = 0
+			for ii < blk.insts.Len() {
+				match blk.insts[ii] {
+					.Store(a, off, s, sk, ssz) => {
+						if off == 0 && IrIsAggKind(sk) && a >= 0 && a < nV && addrSlot[a] >= 0 && addrOff[a] == 0 && s >= 0 && s < nV && loadVToSrc[s] >= 0 {
+							let sSrc = loadVToSrc[s]
+							let sDst = addrSlot[a]
+							if sSrc != sDst && !slotEsc[sDst] && !isElideDst[sSrc] && elideTo[sSrc] < 0 && elideTo[sDst] < 0 && wBlk[sSrc] == bi && rPos[sSrc] < ii && fn.slots[sSrc].size == ssz && fn.slots[sDst].size == ssz && dstClaimedBlk[sDst] != bi {
+								// Ensure sDst is neither read nor written between first write to sSrc and this Store
+								var conflict = false
+								var ci = wMinPos[sSrc]
+								for ci < ii {
+									match blk.insts[ci] {
+										.Load(_, ta, _, _, _) | .RawLoad(_, ta, _, _, _) | .Store(ta, _, _, _, _) | .RawStore(ta, _, _, _, _) | .ZeroMem(ta, _) => {
+											if ta >= 0 && ta < nV && addrSlot[ta] == sDst { conflict = true; break }
+										}
+										_ => {}
+									}
+									ci += 1
+								}
+								if !conflict {
+									elideTo[sSrc] = sDst
+									isElideDst[sDst] = true
+									dstClaimedBlk[sDst] = bi
+									dropLoadV[s] = true
+									anyElide = true
+								}
+							}
+						}
+					}
+					_ => {}
+				}
+				ii += 1
+			}
+			bi += 1
+		}
+
+		if anyElide {
+			for blk in fn.blocks {
+				let out: List[IrInst] = []
+				for inst in blk.insts {
+					match inst {
+						.Load(ld, _, _, _, _) => {
+							if ld >= 0 && ld < nV && dropLoadV[ld] { continue }
+							out.Push(inst)
+						}
+						.Store(_, _, s, _, _) => {
+							if s >= 0 && s < nV && dropLoadV[s] { continue }
+							out.Push(inst)
+						}
+						.SlotAddr(sd, sid) => {
+							if sid >= 0 && sid < nSlots && elideTo[sid] >= 0 {
+								out.Push(IrInst.SlotAddr(sd, elideTo[sid]))
+							} else {
+								out.Push(inst)
+							}
+						}
+						_ => out.Push(inst)
+					}
+				}
+				blk.insts = out
+			}
+		}
+	}
+
 	// Phase 2: Write-once temp-slot forwarding (s1 -> v -> s2 => read s1 directly, drop Store to s2 & dead Load v)
 	{
 		let nV = fn.vregs.Len()
@@ -1223,6 +1505,34 @@ fun PromoteAggregateSlots(fn: ^IrFunc) {
 			bi += 1
 		}
 
+		// Precompute block predecessors so multi-block ?T/Result producers (e.g. inlined if/else getters)
+		// can safely forward into single-predecessor direct successor blocks (e.g. match .Some arm).
+		let nBlksP2 = fn.blocks.Len()
+		let predCntP2: List[I64] = []
+		let uniqPredP2: List[I64] = []
+		bi = 0
+		for bi < nBlksP2 {
+			predCntP2.Push(if bi == 0 { 1 } else { 0 })
+			uniqPredP2.Push(-1)
+			bi += 1
+		}
+		bi = 0
+		for bi < nBlksP2 {
+			let bumpPred = (t: I64) => {
+				if t >= 0 && t < nBlksP2 {
+					predCntP2[t] = predCntP2[t] + 1
+					uniqPredP2[t] = bi
+				}
+			}
+			match fn.blocks[bi].term {
+				.Br(t) => bumpPred(t)
+				.CondBr(_, tb, eb) => { bumpPred(tb); bumpPred(eb) }
+				.Switch(_, _, bs, db) => { for b in bs { bumpPred(b) }; bumpPred(db) }
+				_ => {}
+			}
+			bi += 1
+		}
+
 		// Identify forwardable consumer slots: s2 written once by Store(a2, 0, v) in defBlk[v] after defPos[v]
 		let fwdTarget: List[I64] = []
 		var anyFwd = false
@@ -1233,10 +1543,38 @@ fun PromoteAggregateSlots(fn: ^IrFunc) {
 				let v = writeVal[si]
 				if v >= 0 && v < nV && prodSlot[v] >= 0 {
 					let s1 = prodSlot[v]
-					let canFwd = if prodSingleBlk[v] {
-						(defBlk[v] == writeBlk[si] && defPos[v] < writePos[si]) || !readOtherBlk[si]
-					} else {
-						defBlk[v] == writeBlk[si] && defPos[v] < writePos[si] && !readOtherBlk[si]
+					var canFwd = false
+					if prodSingleBlk[v] {
+						canFwd = (defBlk[v] == writeBlk[si] && defPos[v] < writePos[si]) || !readOtherBlk[si]
+					} else if !readOtherBlk[si] {
+						let wb = writeBlk[si]
+						if defBlk[v] == wb && defPos[v] < writePos[si] {
+							canFwd = true
+						} else {
+							var cur = wb
+							var hops = 0
+							var okChain = false
+							for hops < 4 && cur >= 0 && cur < nBlksP2 && predCntP2[cur] == 1 {
+								var s1WrittenInCur = false
+								for winst in fn.blocks[cur].insts {
+									match winst {
+										.Store(wa, _, _, _, _) | .RawStore(wa, _, _, _, _) | .ZeroMem(wa, _) => {
+											if wa >= 0 && wa < nV && addrSlot[wa] == s1 { s1WrittenInCur = true; break }
+										}
+										_ => {}
+									}
+								}
+								if s1WrittenInCur { break }
+								let pBlk = uniqPredP2[cur]
+								if pBlk == defBlk[v] {
+									okChain = true
+									break
+								}
+								cur = pBlk
+								hops += 1
+							}
+							if okChain { canFwd = true }
+						}
 					}
 					if canFwd && s1 != si && fn.slots[s1].size == fn.slots[si].size {
 						tgt = s1
