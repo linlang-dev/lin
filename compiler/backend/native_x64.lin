@@ -1531,11 +1531,13 @@ fun PlanFunctionFrameAndRegs(fn: ^ir.IrFunc, prog: ^ir.IrProgram, tlsOffsets: Ma
 	let vregNotGcBase: List[Bool] = []
 	let varParamAddrVRegs: List[Bool] = []
 	let vregSlot: List[I64] = []
+	let firstDef: List[I64] = []
 	vi = 0
 	for vi < nV {
 		vregNotGcBase.Push(false)
 		varParamAddrVRegs.Push(false)
 		vregSlot.Push(-1)
+		firstDef.Push(-1)
 		vi += 1
 	}
 	let slotStarts: List[I64] = []
@@ -1558,6 +1560,10 @@ fun PlanFunctionFrameAndRegs(fn: ^ir.IrFunc, prog: ^ir.IrProgram, tlsOffsets: Ma
 	for blk in fn.blocks {
 		blockStartPos.Push(pos)
 		for inst in blk.insts {
+			let defV = ir.IrInstDefVReg(inst)
+			if defV >= 0 && defV < nV && firstDef[defV] < 0 {
+				firstDef[defV] = pos
+			}
 			match inst {
 				.ConstInt(d, _, _) => RecordIntervalUse(starts, ends, d, pos)
 				.ConstFloat(d, _, _) => RecordIntervalUse(starts, ends, d, pos)
@@ -1855,6 +1861,10 @@ fun PlanFunctionFrameAndRegs(fn: ^ir.IrFunc, prog: ^ir.IrProgram, tlsOffsets: Ma
 	var spos = 0
 	for blk in fn.blocks {
 		for inst in blk.insts {
+			let defV = ir.IrInstDefVReg(inst)
+			if defV >= 0 && defV < nV && firstDef[defV] < 0 {
+				firstDef[defV] = pos
+			}
 			match inst {
 				.Load(_, a, _, _, _) => NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, a, spos, false)
 				.Store(a, _, s, _, _) => {
@@ -2003,6 +2013,75 @@ fun PlanFunctionFrameAndRegs(fn: ^ir.IrFunc, prog: ^ir.IrProgram, tlsOffsets: Ma
 		}
 	}
 
+	// Identify <=8B non-GC aggregate vregs (e.g. Node3D { id: I64 }, V { slot: I32 }, Vector2) eligible for direct GPR allocation
+	let canGprAgg: List[Bool] = []
+	var hasGprAggCand = false
+	vi = 0
+	for vi < nV {
+		let vr = fn.vregs[vi]
+		let szOk = vr.size == 1 || vr.size == 2 || vr.size == 4 || vr.size == 8
+		let nonGcAgg = match vr.kind {
+			.Aggregate(lid) => lid >= 0 && lid < prog.layouts.Len() && prog.layouts[lid].gcPtrOffsets.Len() == 0 && prog.layouts[lid].traceSym == ""
+			_ => false
+		}
+		let ok = szOk && nonGcAgg
+		canGprAgg.Push(ok)
+		if ok { hasGprAggCand = true }
+		vi += 1
+	}
+	if hasGprAggCand {
+		let disG = (v: I64) => { if v >= 0 && v < nV { canGprAgg[v] = false } }
+		for blk in fn.blocks {
+			for inst in blk.insts {
+				match inst {
+					.Move(d, s, _, sz) => {
+						if d >= 0 && d < nV && (sz != fn.vregs[d].size || s < 0 || s >= nV || fn.vregs[d].size != fn.vregs[s].size) { disG(d); disG(s) }
+					}
+					.Load(d, a, _, _, sz) => {
+						disG(a)
+						if d >= 0 && d < nV && sz != fn.vregs[d].size { disG(d) }
+					}
+					.Store(a, _, s, _, sz) => {
+						disG(a)
+						if s >= 0 && s < nV && sz != fn.vregs[s].size { disG(s) }
+					}
+					.CallDirect(d, fnSym, args, rk, rsz) => {
+						if X64MatchSimdOp(fnSym, fn.name) != "" || NatIsSretType(rk, rsz) {
+							disG(d)
+						} else if d >= 0 && d < nV && rsz != fn.vregs[d].size {
+							disG(d)
+						}
+						if X64MatchSimdOp(fnSym, fn.name) != "" {
+							for a in args { disG(a) }
+						}
+					}
+					_ => {
+						disG(ir.IrInstDefVReg(inst))
+						match inst {
+							.GcLoad(_, a, _, _, _) | .RawLoad(_, a, _, _, _) | .ZeroMem(a, _) | .FieldAddr(_, a, _) | .UnaryOp(_, _, a, _) | .Cast(_, a, _, _) | .MakeClosure(_, _, a) | .MakeDynBox(_, a, _) | .DynIsType(_, a, _) | .DynDowncast(_, a, _, _, _) | .PinEnter(a) | .PinExit(a) | .DeferRunUntil(a) | .RecoverCall(_, _, a, _, _) | .Panic(a) => disG(a)
+							.GcStore(a, _, s, _, _) | .RawStore(a, _, s, _, _) | .CopyMem(a, s, _) | .IndexAddr(_, a, s, _) | .BinOp(_, _, a, s, _) | .Cmp(_, _, a, s, _) | .DeferPush(_, a, s) => { disG(a); disG(s) }
+							.CallExtern(_, _, _, args, _, _, _, _) => { for a in args { disG(a) } }
+							.CallIndirect(_, fv, args, _, _, _) => { disG(fv); for a in args { disG(a) } }
+							.CallDyn(_, dv, _, args, _, _) => { disG(dv); for a in args { disG(a) } }
+							.AtomicOp(_, _, p, a, b, _) => { disG(p); disG(a); disG(b) }
+							_ => {}
+						}
+					}
+				}
+			}
+			match blk.term {
+				.CondBr(c, _, _) => disG(c)
+				.Switch(v, _, _, _) => disG(v)
+				.Ret(hv, v) => {
+					if hv && v >= 0 && v < nV {
+						if NatIsSretType(fn.retKind, fn.retSize) || isRegPairRet || fn.retSize != fn.vregs[v].size { disG(v) }
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+
 	// Build sorted intervals (by startPos) before backedge extension for early exit
 	let intervals: List[NatInterval] = []
 	vi = 0
@@ -2041,8 +2120,19 @@ fun PlanFunctionFrameAndRegs(fn: ^ir.IrFunc, prog: ^ir.IrProgram, tlsOffsets: Ma
 		gap = gap / 2
 	}
 
-	// Fixed-point extension across nested loop backedges (sorted intervals allow O(header) break)
+	// Fixed-point extension across nested loop backedges and non-RPO backward jumps
+	// (e.g. match arms placed after their merge block jump backwards to the merge block).
 	if backStarts.Len() > 0 && intervals.Len() > 0 {
+		let useBeforeDef: List[Bool] = []
+		var hasUseBeforeDef = false
+		vi = 0
+		for vi < nV {
+			let ubd = starts[vi] >= 0 && firstDef[vi] > starts[vi]
+			useBeforeDef.Push(ubd)
+			if ubd { hasUseBeforeDef = true }
+			vi += 1
+		}
+		var needResort = false
 		var changed = true
 		for changed {
 			changed = false
@@ -2053,8 +2143,20 @@ fun PlanFunctionFrameAndRegs(fn: ^ir.IrFunc, prog: ^ir.IrProgram, tlsOffsets: Ma
 				var k = 0
 				for k < intervals.Len() {
 					var iv = intervals[k]
-					if iv.startPos > loopStart { break }
-					if iv.endPos >= loopStart && iv.endPos < loopEnd {
+					if iv.startPos > loopStart {
+						if !hasUseBeforeDef { break }
+						if iv.startPos <= loopEnd && useBeforeDef[iv.vreg] {
+							iv.startPos = loopStart
+							starts[iv.vreg] = loopStart
+							if iv.endPos < loopEnd {
+								iv.endPos = loopEnd
+								ends[iv.vreg] = loopEnd
+							}
+							intervals[k] = iv
+							changed = true
+							needResort = true
+						}
+					} else if iv.endPos >= loopStart && iv.endPos < loopEnd {
 						iv.endPos = loopEnd
 						intervals[k] = iv
 						ends[iv.vreg] = loopEnd
@@ -2063,6 +2165,23 @@ fun PlanFunctionFrameAndRegs(fn: ^ir.IrFunc, prog: ^ir.IrProgram, tlsOffsets: Ma
 					k += 1
 				}
 				bi += 1
+			}
+		}
+		if needResort {
+			var rgap = nIv / 2
+			for rgap > 0 {
+				var ri = rgap
+				for ri < nIv {
+					let cur = intervals[ri]
+					var rj = ri
+					for rj >= rgap && intervals[rj - rgap].startPos > cur.startPos {
+						intervals[rj] = intervals[rj - rgap]
+						rj -= rgap
+					}
+					intervals[rj] = cur
+					ri += 1
+				}
+				rgap = rgap / 2
 			}
 		}
 	}
@@ -2173,7 +2292,7 @@ fun PlanFunctionFrameAndRegs(fn: ^ir.IrFunc, prog: ^ir.IrProgram, tlsOffsets: Ma
 			continue
 		}
 
-		if iv.isAgg && !canXmmSimd[iv.vreg] {
+		if iv.isAgg && !canXmmSimd[iv.vreg] && !canGprAgg[iv.vreg] {
 			let rawSz = if locs[iv.vreg].size > 8 { locs[iv.vreg].size } else { 8 }
 			let needSz = NatAlignUp(rawSz, 8)
 			locs[iv.vreg].spillOff = NatAllocSpillSlot(var spillCursor, activeSpills, freeSpills, needSz, iv.startPos, iv.endPos)
@@ -3462,6 +3581,9 @@ def NatLinker {
 		}
 		let loc = plan.vregLocs[vreg]
 		if loc.isAgg {
+			if loc.reg >= 0 && (loc.size == 1 || loc.size == 2 || loc.size == 4 || loc.size == 8) {
+				return loc.reg
+			}
 			self.assem.LeaRM(scratch, REG_RBP, loc.spillOff)
 			return scratch
 		}
@@ -3482,6 +3604,10 @@ def NatLinker {
 		}
 		let loc = plan.vregLocs[vreg]
 		if loc.isAgg {
+			if loc.reg >= 0 && (loc.size == 1 || loc.size == 2 || loc.size == 4 || loc.size == 8) {
+				self.assem.MovRR(dstGpr, loc.reg)
+				return
+			}
 			self.assem.LeaRM(dstGpr, REG_RBP, loc.spillOff)
 			return
 		}
@@ -3501,6 +3627,10 @@ def NatLinker {
 		if vreg < 0 || vreg >= plan.vregLocs.Len() { return }
 		let loc = plan.vregLocs[vreg]
 		if loc.isAgg {
+			if loc.reg >= 0 && (loc.size == 1 || loc.size == 2 || loc.size == 4 || loc.size == 8) {
+				self.assem.MovRR(loc.reg, srcGpr)
+				return
+			}
 			self.assem.LeaRM(REG_R11, REG_RBP, loc.spillOff)
 			self.assem.EmitCopyMemRegs(REG_R11, srcGpr, loc.size)
 			return
@@ -3563,6 +3693,10 @@ def NatLinker {
 				self.assem.MovupsLoad(loc.reg, addrGpr, off)
 				return
 			}
+			if loc.reg >= 0 && (sz == 1 || sz == 2 || sz == 4 || sz == 8) {
+				self.assem.LoadMem(loc.reg, addrGpr, off, sz, false)
+				return
+			}
 			if off != 0 {
 				self.assem.LeaRM(REG_R10, addrGpr, off)
 			} else {
@@ -3598,6 +3732,10 @@ def NatLinker {
 		if loc.isAgg {
 			if loc.reg >= 0 && sz == 16 {
 				self.assem.MovupsStore(addrGpr, off, loc.reg)
+				return
+			}
+			if loc.reg >= 0 && (sz == 1 || sz == 2 || sz == 4 || sz == 8) {
+				self.assem.StoreMem(addrGpr, off, loc.reg, sz)
 				return
 			}
 			if off != 0 {
@@ -3758,7 +3896,11 @@ def NatLinker {
 					let loc = plan.vregLocs[av]
 					if loc.isAgg {
 						if loc.size == 1 || loc.size == 2 || loc.size == 4 || loc.size == 8 {
-							self.assem.LoadMem(targetGpr, REG_RBP, loc.spillOff, loc.size, false)
+							if loc.reg >= 0 {
+								self.assem.MovRR(targetGpr, loc.reg)
+							} else {
+								self.assem.LoadMem(targetGpr, REG_RBP, loc.spillOff, loc.size, false)
+							}
 						} else {
 							self.assem.LeaRM(targetGpr, REG_RBP, loc.spillOff)
 						}
@@ -3822,7 +3964,11 @@ def NatLinker {
 				isFloat = loc.isFloat
 				if loc.isAgg {
 					if loc.size == 1 || loc.size == 2 || loc.size == 4 || loc.size == 8 {
-						self.assem.LoadMem(targetGpr, REG_RBP, loc.spillOff, loc.size, false)
+						if loc.reg >= 0 {
+							self.assem.MovRR(targetGpr, loc.reg)
+						} else {
+							self.assem.LoadMem(targetGpr, REG_RBP, loc.spillOff, loc.size, false)
+						}
 					} else {
 						self.assem.LeaRM(targetGpr, REG_RBP, loc.spillOff)
 					}
@@ -3860,6 +4006,10 @@ def NatLinker {
 		}
 		if loc.isAgg {
 			// Small struct (1, 2, 4, 8 bytes) returned in RAX
+			if loc.reg >= 0 {
+				self.assem.MovRR(loc.reg, REG_RAX)
+				return
+			}
 			self.assem.LeaRM(REG_R11, REG_RBP, loc.spillOff)
 			self.assem.StoreMem(REG_R11, 0, REG_RAX, if loc.size <= 8 { loc.size } else { 8 })
 			return
@@ -4717,6 +4867,14 @@ def NatLinker {
 								if dl.size == 16 && sl.size == 16 && (dl.reg >= 0 || sl.reg >= 0) {
 									let sx = self.LoadSimd16ToXmm(plan, s, 0)
 									self.StoreXmmToSimd16(plan, d, sx)
+								} else if (dl.size == 1 || dl.size == 2 || dl.size == 4 || dl.size == 8) && dl.size == sl.size && (dl.reg >= 0 || sl.reg >= 0) {
+									if dl.reg >= 0 && sl.reg >= 0 {
+										self.assem.MovRR(dl.reg, sl.reg)
+									} else if dl.reg >= 0 {
+										self.assem.LoadMem(dl.reg, REG_RBP, sl.spillOff, dl.size, false)
+									} else {
+										self.assem.StoreMem(REG_RBP, dl.spillOff, sl.reg, dl.size)
+									}
 								} else {
 									self.assem.LeaRM(REG_R11, REG_RBP, dl.spillOff)
 									self.assem.LeaRM(REG_R10, REG_RBP, sl.spillOff)
@@ -4724,12 +4882,20 @@ def NatLinker {
 								}
 							} else if dl.isAgg && !sl.isAgg {
 								let sReg = self.LoadVRegToGpr(plan, s, REG_RAX)
-								self.assem.LeaRM(REG_R11, REG_RBP, dl.spillOff)
-								self.assem.StoreMem(REG_R11, 0, sReg, if dl.size > 0 && dl.size <= 8 { dl.size } else { 8 })
+								if dl.reg >= 0 {
+									self.assem.MovRR(dl.reg, sReg)
+								} else {
+									self.assem.LeaRM(REG_R11, REG_RBP, dl.spillOff)
+									self.assem.StoreMem(REG_R11, 0, sReg, if dl.size > 0 && dl.size <= 8 { dl.size } else { 8 })
+								}
 							} else if !dl.isAgg && sl.isAgg {
 								let sz = if sl.size > 0 && sl.size <= 8 { sl.size } else { 8 }
 								let dReg = self.DestGprOrScratch(plan, d, REG_RAX)
-								self.assem.LoadMem(dReg, REG_RBP, sl.spillOff, sz, ir.IrKindIsSigned(dl.kind))
+								if sl.reg >= 0 {
+									self.assem.MovRR(dReg, sl.reg)
+								} else {
+									self.assem.LoadMem(dReg, REG_RBP, sl.spillOff, sz, ir.IrKindIsSigned(dl.kind))
+								}
 								if dReg == REG_RAX { self.StoreGprToVReg(plan, d, dReg) }
 							} else if dl.isFloat || sl.isFloat {
 								let isF32 = match dl.kind { .F32 => true; _ => false }
@@ -5712,7 +5878,11 @@ def NatLinker {
 						} else {
 							let loc = plan.vregLocs[vr]
 							if loc.isAgg {
-								self.assem.LoadMem(REG_RAX, REG_RBP, loc.spillOff, if fn.retSize <= 8 { fn.retSize } else { 8 }, false)
+								if loc.reg >= 0 {
+									self.assem.MovRR(REG_RAX, loc.reg)
+								} else {
+									self.assem.LoadMem(REG_RAX, REG_RBP, loc.spillOff, if fn.retSize <= 8 { fn.retSize } else { 8 }, false)
+								}
 							} else {
 								self.LoadVRegForced(plan, vr, REG_RAX)
 							}
