@@ -100,14 +100,24 @@ try {
   $BinDir = Join-Path $InstallDir 'bin'
   New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
   if ($UseUnified) {
-    $TcDir = Join-Path (Join-Path $InstallDir 'toolchains') $Version
-    Get-ChildItem -Path $ToolchainsDir -Filter "$Version.old.*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    $ToolchainsDir = Join-Path $InstallDir 'toolchains'
+    $TcDir = Join-Path $ToolchainsDir $Version
     if (Test-Path $TcDir) {
-      Remove-Item -Recurse -Force $TcDir -ErrorAction SilentlyContinue
-      if (Test-Path $TcDir) {
-        $MovedTc = "$TcDir.old." + [System.Guid]::NewGuid().ToString('N').Substring(0, 8)
-        Move-Item -Path $TcDir -Destination $MovedTc -Force
-        Remove-Item -Recurse -Force $MovedTc -ErrorAction SilentlyContinue
+      $TcBinDir = Join-Path $TcDir 'bin'
+      $TcBin = Join-Path $TcBinDir 'lin.exe'
+      if (Test-Path $TcBinDir) {
+        Get-ChildItem -Path $TcBinDir -Filter 'lin.exe.old*' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+        if (Test-Path $TcBin) {
+          Remove-Item -Path $TcBin -Force -ErrorAction SilentlyContinue
+          if (Test-Path $TcBin) {
+            $MovedTcBin = "$TcBin.old." + [System.Guid]::NewGuid().ToString('N').Substring(0, 8)
+            Move-Item -Path $TcBin -Destination $MovedTcBin -Force
+          }
+        }
+      }
+      foreach ($sub in @('core', 'std', 'runtime', 'docs', 'editors')) {
+        $subDir = Join-Path $TcDir $sub
+        if (Test-Path $subDir) { Remove-Item -Recurse -Force $subDir -ErrorAction SilentlyContinue }
       }
     }
     New-Item -ItemType Directory -Force -Path $TcDir | Out-Null
