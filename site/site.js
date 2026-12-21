@@ -1,5 +1,5 @@
 // Paths resolve from this module, including when Pages serves the site at /lin/.
-export const release = "0.19.3";
+export const release = "0.19.4";
 export const org = "linlang-dev";
 export const repo = `https://github.com/${org}/lin`;
 export const pages = `https://${org}.github.io`;
