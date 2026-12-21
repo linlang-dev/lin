@@ -776,6 +776,7 @@ fun IrEmitZeroScalar(out: List[IrInst], vr: I64, k: IrValKind) {
 		.Ptr => out.Push(IrInst.ConstNull(vr, .Ptr))
 		.F32 => out.Push(IrInst.ConstFloat(vr, "0.0", .F32))
 		.F64 => out.Push(IrInst.ConstFloat(vr, "0.0", .F64))
+		.Aggregate(_) => out.Push(IrInst.ConstNull(vr, k))
 		_ => out.Push(IrInst.ConstInt(vr, 0, k))
 	}
 }
@@ -1133,34 +1134,54 @@ fun PromoteAggregateSlots(fn: ^IrFunc) {
 			}
 			vi += 1
 		}
-		// Double-check readOtherBlk when a read happened in an earlier block before writeBlk was set
+		// Double-check readOtherBlk and minReadPosInWriteBlk when a read happened in an earlier block before writeBlk was set
+		let minReadPosInWriteBlk: List[I64] = []
+		si = 0
+		for si < nSlots { minReadPosInWriteBlk.Push(999999999); si += 1 }
 		bi = 0
 		for bi < fn.blocks.Len() {
 			let blk = fn.blocks[bi]
-			for inst in blk.insts {
-				match inst {
+			var rii = 0
+			for rii < blk.insts.Len() {
+				match blk.insts[rii] {
 					.Load(_, a, _, _, _) => {
 						if a >= 0 && a < nV && addrSlot[a] >= 0 {
 							let sid = addrSlot[a]
-							if writeBlk[sid] >= 0 && writeBlk[sid] != bi { readOtherBlk[sid] = true }
+							if writeBlk[sid] >= 0 {
+								if writeBlk[sid] != bi {
+									readOtherBlk[sid] = true
+								} else if rii < minReadPosInWriteBlk[sid] {
+									minReadPosInWriteBlk[sid] = rii
+								}
+							}
 						}
 					}
 					.RawLoad(_, a, _, _, _) => {
 						if a >= 0 && a < nV && addrSlot[a] >= 0 {
 							let sid = addrSlot[a]
-							if writeBlk[sid] >= 0 && writeBlk[sid] != bi { readOtherBlk[sid] = true }
+							if writeBlk[sid] >= 0 {
+								if writeBlk[sid] != bi {
+									readOtherBlk[sid] = true
+								} else if rii < minReadPosInWriteBlk[sid] {
+									minReadPosInWriteBlk[sid] = rii
+								}
+							}
 						}
 					}
 					_ => {}
 				}
+				rii += 1
 			}
 			bi += 1
 		}
 
-		// Identify producer vregs: v = Load(a1, 0, .Aggregate, sz) where s1 is only written in defBlk[v] strictly before defPos[v]
+		// Identify producer vregs: v = Load(a1, 0, .Aggregate, sz) where:
+		// - prodSingleBlk[d] == true: s1 is only written in defBlk[v] strictly before defPos[v] (safe for cross-block consumer reads!)
+		// - prodSingleBlk[d] == false: s1 is written in multiple blocks (e.g. inlined if/else returning ?T) and not written in defBlk[v] at/after defPos[v] (safe for same-block consumer reads!)
 		let prodSlot: List[I64] = []
+		let prodSingleBlk: List[Bool] = []
 		vi = 0
-		for vi < nV { prodSlot.Push(-1); vi += 1 }
+		for vi < nV { prodSlot.Push(-1); prodSingleBlk.Push(false); vi += 1 }
 		bi = 0
 		for bi < fn.blocks.Len() {
 			let blk = fn.blocks[bi]
@@ -1170,8 +1191,28 @@ fun PromoteAggregateSlots(fn: ^IrFunc) {
 					.Load(d, a, off, lk, lsz) => {
 						if d >= 0 && d < nV && defCnt[d] == 1 && IrIsAggKind(lk) && off == 0 && a >= 0 && a < nV && addrSlot[a] >= 0 && addrOff[a] == 0 {
 							let s1 = addrSlot[a]
-							if !slotEsc[s1] && lsz == fn.slots[s1].size && !writeMultiBlk[s1] && writeBlk[s1] == bi && maxWritePos[s1] < ii {
-								prodSlot[d] = s1
+							if !slotEsc[s1] && lsz == fn.slots[s1].size && writeCnt[s1] > 0 {
+								if !writeMultiBlk[s1] && writeBlk[s1] == bi && maxWritePos[s1] < ii {
+									prodSlot[d] = s1
+									prodSingleBlk[d] = true
+								} else if writeMultiBlk[s1] {
+									// Verify s1 has no write in this block at or after ii
+									var writtenAfter = false
+									var ci = ii
+									for ci < blk.insts.Len() {
+										match blk.insts[ci] {
+											.Store(wa, _, _, _, _) | .RawStore(wa, _, _, _, _) | .ZeroMem(wa, _) => {
+												if wa >= 0 && wa < nV && addrSlot[wa] == s1 { writtenAfter = true; break }
+											}
+											_ => {}
+										}
+										ci += 1
+									}
+									if !writtenAfter {
+										prodSlot[d] = s1
+										prodSingleBlk[d] = false
+									}
+								}
 							}
 						}
 					}
@@ -1182,17 +1223,22 @@ fun PromoteAggregateSlots(fn: ^IrFunc) {
 			bi += 1
 		}
 
-		// Identify forwardable consumer slots: s2 written once by Store(a2, 0, v) where prodSlot[v] == s1 and all reads of s2 are in writeBlk[s2] after writePos[s2]
+		// Identify forwardable consumer slots: s2 written once by Store(a2, 0, v) in defBlk[v] after defPos[v]
 		let fwdTarget: List[I64] = []
 		var anyFwd = false
 		si = 0
 		for si < nSlots {
 			var tgt = -1
-			if !slotEsc[si] && writeCnt[si] == 1 && writeFullAgg[si] && !readOtherBlk[si] && readCnt[si] > 0 && minReadPos[si] > writePos[si] {
+			if !slotEsc[si] && writeCnt[si] == 1 && writeFullAgg[si] && readCnt[si] > 0 && minReadPosInWriteBlk[si] > writePos[si] {
 				let v = writeVal[si]
 				if v >= 0 && v < nV && prodSlot[v] >= 0 {
 					let s1 = prodSlot[v]
-					if s1 != si && fn.slots[s1].size == fn.slots[si].size {
+					let canFwd = if prodSingleBlk[v] {
+						true
+					} else {
+						defBlk[v] == writeBlk[si] && defPos[v] < writePos[si] && !readOtherBlk[si]
+					}
+					if canFwd && s1 != si && fn.slots[s1].size == fn.slots[si].size {
 						tgt = s1
 						anyFwd = true
 					}
@@ -1370,7 +1416,7 @@ fun PromoteAggregateSlots(fn: ^IrFunc) {
 							let sid = addrSlot[a]
 							if eligible[sid] {
 								let tot = addrOff[a] + off
-								if defCnt[a] != 1 || IrIsAggKind(lk) || (lsz != 1 && lsz != 2 && lsz != 4 && lsz != 8) || tot < 0 || tot + lsz > fn.slots[sid].size {
+								if defCnt[a] != 1 || (lsz != 1 && lsz != 2 && lsz != 4 && lsz != 8) || tot < 0 || tot + lsz > fn.slots[sid].size {
 									eligible[sid] = false
 								} else {
 									let base = sid * 8
@@ -1415,7 +1461,7 @@ fun PromoteAggregateSlots(fn: ^IrFunc) {
 							let sid = addrSlot[a]
 							if eligible[sid] {
 								let tot = addrOff[a] + off
-								if defCnt[a] != 1 || IrIsAggKind(lk) || (lsz != 1 && lsz != 2 && lsz != 4 && lsz != 8) || tot < 0 || tot + lsz > fn.slots[sid].size {
+								if defCnt[a] != 1 || (lsz != 1 && lsz != 2 && lsz != 4 && lsz != 8) || tot < 0 || tot + lsz > fn.slots[sid].size {
 									eligible[sid] = false
 								} else {
 									let base = sid * 8
@@ -1462,7 +1508,7 @@ fun PromoteAggregateSlots(fn: ^IrFunc) {
 							let sid = addrSlot[a]
 							if eligible[sid] {
 								let tot = addrOff[a] + off
-								if a == s || defCnt[a] != 1 || IrIsAggKind(sk) || (ssz != 1 && ssz != 2 && ssz != 4 && ssz != 8) || tot < 0 || tot + ssz > fn.slots[sid].size {
+								if a == s || defCnt[a] != 1 || (ssz != 1 && ssz != 2 && ssz != 4 && ssz != 8) || tot < 0 || tot + ssz > fn.slots[sid].size {
 									eligible[sid] = false
 								} else {
 									let base = sid * 8
@@ -1509,7 +1555,7 @@ fun PromoteAggregateSlots(fn: ^IrFunc) {
 							let sid = addrSlot[a]
 							if eligible[sid] {
 								let tot = addrOff[a] + off
-								if a == s || defCnt[a] != 1 || IrIsAggKind(sk) || (ssz != 1 && ssz != 2 && ssz != 4 && ssz != 8) || tot < 0 || tot + ssz > fn.slots[sid].size {
+								if a == s || defCnt[a] != 1 || (ssz != 1 && ssz != 2 && ssz != 4 && ssz != 8) || tot < 0 || tot + ssz > fn.slots[sid].size {
 									eligible[sid] = false
 								} else {
 									let base = sid * 8
