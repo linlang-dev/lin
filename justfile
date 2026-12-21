@@ -95,8 +95,8 @@ stage0:
 [windows]
 build: stage0
     New-Item -ItemType Directory -Force -Path .lin\tmp, .lin\bin | Out-Null; \
-    if (Test-Path .lin\bin\lin.exe.old) { Remove-Item .lin\bin\lin.exe.old -Force -ErrorAction SilentlyContinue }; \
-    if (Test-Path .lin\bin\lin.exe) { Move-Item .lin\bin\lin.exe .lin\bin\lin.exe.old -Force -ErrorAction SilentlyContinue }; \
+    Get-ChildItem -Path .lin\bin -Filter 'lin.exe.old*' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue; \
+    if (Test-Path .lin\bin\lin.exe) { $old = if (Test-Path .lin\bin\lin.exe.old) { ".lin\bin\lin.exe.old.$((Get-Date).Ticks)" } else { '.lin\bin\lin.exe.old' }; Move-Item .lin\bin\lin.exe $old -Force -ErrorAction SilentlyContinue }; \
     & ".lin\bootstrap\{{bootstrap_ver}}\lin.exe" build compiler -o .lin/bin/lin.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 [unix]

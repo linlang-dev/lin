@@ -101,7 +101,15 @@ try {
   New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
   if ($UseUnified) {
     $TcDir = Join-Path (Join-Path $InstallDir 'toolchains') $Version
-    if (Test-Path $TcDir) { Remove-Item -Recurse -Force $TcDir }
+    Get-ChildItem -Path $ToolchainsDir -Filter "$Version.old.*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path $TcDir) {
+      Remove-Item -Recurse -Force $TcDir -ErrorAction SilentlyContinue
+      if (Test-Path $TcDir) {
+        $MovedTc = "$TcDir.old." + [System.Guid]::NewGuid().ToString('N').Substring(0, 8)
+        Move-Item -Path $TcDir -Destination $MovedTc -Force
+        Remove-Item -Recurse -Force $MovedTc -ErrorAction SilentlyContinue
+      }
+    }
     New-Item -ItemType Directory -Force -Path $TcDir | Out-Null
     foreach ($sub in @('bin', 'core', 'std', 'runtime', 'docs', 'editors')) {
       $srcSub = Join-Path $StageSrc $sub
