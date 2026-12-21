@@ -220,6 +220,16 @@ test-all: build
         './.lin/bin/lin build --target riscv32-none --bare examples/bare_riscv32 -o .lin/tmp/bare_rv32.elf', \
         './.lin/bin/lin build --target riscv64-none --bare examples/bare_riscv32 -o .lin/tmp/bare_rv64.elf', \
         './.lin/bin/lin build --target thumbv7em-none --bare examples/bare_riscv32 -o .lin/tmp/bare_cm4.elf', \
+        'cat > .lin/tmp/static_smoke.lin <<"LIN_EOF"', \
+        '@Export("lin_static_add")', \
+        'pub fun Add(a: I64, b: I64) -> I64 { a + b }', \
+        'LIN_EOF', \
+        './.lin/bin/lin build --target x86_64-linux --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_x64.a', \
+        './.lin/bin/lin build --target x86_64-windows --static .lin/tmp/static_smoke.lin -o .lin/tmp/smoke_win.lib', \
+        './.lin/bin/lin build --target aarch64-ios --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_ios.a', \
+        './.lin/bin/lin build --target aarch64-ohos --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_ohos.a', \
+        './.lin/bin/lin build --target riscv64-linux --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_rv64.a', \
+        './.lin/bin/lin build --target loongarch64-linux --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_la64.a', \
         'echo "=== ALL PLATFORM TESTS PASSED ==="' \
     ) -join "`n"; \
     [System.IO.File]::WriteAllText($shPath, $sh + "`n", (New-Object System.Text.UTF8Encoding($false))); \
@@ -279,6 +289,16 @@ test-all: build
     ./.lin/bin/lin build --target riscv32-none --bare examples/bare_riscv32 -o .lin/tmp/bare_rv32.elf
     ./.lin/bin/lin build --target riscv64-none --bare examples/bare_riscv32 -o .lin/tmp/bare_rv64.elf
     ./.lin/bin/lin build --target thumbv7em-none --bare examples/bare_riscv32 -o .lin/tmp/bare_cm4.elf
+    cat > .lin/tmp/static_smoke.lin <<'LIN_EOF'
+    @Export("lin_static_add")
+    pub fun Add(a: I64, b: I64) -> I64 { a + b }
+    LIN_EOF
+    ./.lin/bin/lin build --target x86_64-linux --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_x64.a
+    ./.lin/bin/lin build --target x86_64-windows --static .lin/tmp/static_smoke.lin -o .lin/tmp/smoke_win.lib
+    ./.lin/bin/lin build --target aarch64-ios --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_ios.a
+    ./.lin/bin/lin build --target aarch64-ohos --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_ohos.a
+    ./.lin/bin/lin build --target riscv64-linux --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_rv64.a
+    ./.lin/bin/lin build --target loongarch64-linux --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_la64.a
     echo "=== ALL PLATFORM TESTS PASSED ==="
 
 # 打包 .vsix 并通过编辑器 CLI 安装扩展（默认 code，可传 cursor / code-insiders 等）
