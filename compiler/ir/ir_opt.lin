@@ -5291,9 +5291,20 @@ fun IrRemapInlinedInst(inst: IrInst, vMap: List[I64], slotMap: List[I64]) -> IrI
 	}
 }
 
+unsafe var gInlineReport: Bool = false
+
+pub fun SetInlineReport(v: Bool) {
+	unsafe { gInlineReport = v }
+}
+
+pub fun IsInlineReport() -> Bool {
+	unsafe gInlineReport
+}
+
 fun InlineSmallMultiBlockFuncs(prog: ^IrProgram, optMode: IrOptMode) {
 	let isSpeed = match optMode { .Speed => true; _ => false }
 	let isSize = match optMode { .Size => true; _ => false }
+	let reportInline = IsInlineReport()
 	let baseRounds = if isSpeed { 3 } else if isSize { 1 } else { 2 }
 	let maxRounds = if isSpeed { 6 } else if isSize { 1 } else { 5 }
 	var round = 0
@@ -5302,28 +5313,48 @@ fun InlineSmallMultiBlockFuncs(prog: ^IrProgram, optMode: IrOptMode) {
 		let allowLoopExtraRound = !isSize && round == baseRounds
 		let candMap: Map[String, I64] = [:]
 		let isThinCand: List[Bool] = []
+		let candScore: List[I64] = []
 		var fi = 0
 		for fi < prog.funcs.Len() {
 			let f = prog.funcs[fi]
 			var thin = false
+			var score = 100000
 			if IrIsInlineableSmall(f) {
 				var ti = 0
-				for b in f.blocks { ti += b.insts.Len() }
+				var hasCall = false
+				for b in f.blocks {
+					ti += b.insts.Len()
+					if !hasCall {
+						for inst in b.insts {
+							match inst {
+								.CallDirect(_, _, _, _, _) => { hasCall = true }
+								.CallIndirect(_, _, _, _, _, _) => { hasCall = true }
+								_ => {}
+							}
+						}
+					}
+				}
 				thin = f.inlineHint > 0 || (f.blocks.Len() <= 2 && f.slots.Len() <= 4 && ti <= 16)
 				if extraThinRound && !allowLoopExtraRound && !thin {
 					isThinCand.Push(false)
+					candScore.Push(score)
 					fi += 1
 					continue
 				} else if isSize && f.inlineHint <= 0 {
 					if f.blocks.Len() > 1 || f.slots.Len() > 2 || ti > 12 {
 						isThinCand.Push(false)
+						candScore.Push(score)
 						fi += 1
 						continue
 					}
 				}
+				// Lower score = higher inline priority: @Inline first, then small pure functions, then call/FFI functions
+				score = (if hasCall { 1000 } else { 0 }) + f.blocks.Len() * 16 + f.slots.Len() * 8 + f.vregs.Len()
+				if f.inlineHint > 0 { score -= 10000 }
 				candMap.Set(f.name, fi)
 			}
 			isThinCand.Push(thin)
+			candScore.Push(score)
 			fi += 1
 		}
 		if candMap.Len() == 0 { return }
@@ -5362,48 +5393,64 @@ fun InlineSmallMultiBlockFuncs(prog: ^IrProgram, optMode: IrOptMode) {
 			var inlineBudget = if isSize { 4 } else if isSpeed { if isLargeCaller { 64 } else { 24 } } else { if isLargeCaller { 36 } else { 16 } }
 			var loopBudget = if isSize { 0 } else if isSpeed { if isLargeCaller { 96 } else { 32 } } else { if isLargeCaller { 64 } else { 24 } }
 			var forcedBudget = if isSize { 16 } else { 64 }
-			var bi = 0
-			for bi < caller.blocks.Len() && (inlineBudget > 0 || loopBudget > 0 || forcedBudget > 0) {
-				let blk = caller.blocks[bi]
-				let isLoopSite = !isSize && bi < inLoop.Len() && inLoop[bi]
+			for inlineBudget > 0 || loopBudget > 0 || forcedBudget > 0 {
+				// Pick highest-priority (lowest-score) eligible call site across all blocks so small pure helpers
+				// are never starved by earlier large/FFI calls.
+				var bestBi = -1
+				var bestScore = 1000000000
 				var hitIdx = -1
 				var hitDst = -1
 				var hitSym = ""
 				var hitArgs: List[I64] = []
 				var hitRk: IrValKind = .Void
 				var hitRsz = 0
-				var ii = 0
-				for ii < blk.insts.Len() {
-					match blk.insts[ii] {
-						.CallDirect(dst, sym, args, rk, rsz) => {
-							if sym != caller.name && candMap.Has(sym) {
-								let cIdx = candMap.GetOr(sym, -1)
-								if cIdx >= 0 && cIdx < prog.funcs.Len() {
-									let callee = prog.funcs[cIdx]
-									let thinOk = !extraThinRound || callee.inlineHint > 0 || isThinCand[cIdx] || (isLoopSite && allowLoopExtraRound)
-									let budgetOk = if callee.inlineHint > 0 { forcedBudget > 0 } else if isLoopSite { loopBudget > 0 } else { inlineBudget > 0 }
-									let compactOk = !isLargeCaller || callee.inlineHint > 0 || (if isLoopSite { callee.blocks.Len() <= 24 && callee.slots.Len() <= 16 && callee.vregs.Len() <= 280 } else { callee.blocks.Len() <= 8 && callee.slots.Len() <= 12 && callee.vregs.Len() <= 100 })
-									if thinOk && budgetOk && compactOk && (!caller.isNoGC || callee.isNoGC) && args.Len() == callee.params.Len() && caller.vregs.Len() + callee.vregs.Len() < maxTotalVregs && caller.slots.Len() + callee.slots.Len() < maxTotalSlots {
-										hitIdx = ii
-										hitDst = dst
-										hitSym = sym
-										hitArgs = args
-										hitRk = rk
-										hitRsz = rsz
-										break
+				var scanBi = 0
+				for scanBi < caller.blocks.Len() {
+					let sblk = caller.blocks[scanBi]
+					let sIsLoop = !isSize && scanBi < inLoop.Len() && inLoop[scanBi]
+					var ii = 0
+					for ii < sblk.insts.Len() {
+						match sblk.insts[ii] {
+							.CallDirect(dst, sym, args, rk, rsz) => {
+								if sym != caller.name && candMap.Has(sym) {
+									let cIdx = candMap.GetOr(sym, -1)
+									if cIdx >= 0 && cIdx < prog.funcs.Len() {
+										let callee = prog.funcs[cIdx]
+										let thinOk = !extraThinRound || callee.inlineHint > 0 || isThinCand[cIdx] || (sIsLoop && allowLoopExtraRound)
+										let budgetOk = if callee.inlineHint > 0 { forcedBudget > 0 } else if sIsLoop { loopBudget > 0 } else { inlineBudget > 0 }
+										let compactOk = !isLargeCaller || callee.inlineHint > 0 || (if sIsLoop { callee.blocks.Len() <= 24 && callee.slots.Len() <= 16 && callee.vregs.Len() <= 280 } else { callee.blocks.Len() <= 8 && callee.slots.Len() <= 12 && callee.vregs.Len() <= 100 })
+										if thinOk && budgetOk && compactOk && (!caller.isNoGC || callee.isNoGC) && args.Len() == callee.params.Len() && caller.vregs.Len() + callee.vregs.Len() < maxTotalVregs && caller.slots.Len() + callee.slots.Len() < maxTotalSlots {
+											let siteScore = candScore[cIdx] - (if sIsLoop { 200 } else { 0 })
+											if siteScore < bestScore {
+												bestScore = siteScore
+												bestBi = scanBi
+												hitIdx = ii
+												hitDst = dst
+												hitSym = sym
+												hitArgs = args
+												hitRk = rk
+												hitRsz = rsz
+											}
+										}
 									}
 								}
 							}
+							_ => {}
 						}
-						_ => {}
+						ii += 1
 					}
-					ii += 1
+					scanBi += 1
 				}
-				if hitIdx < 0 {
-					bi += 1
-					continue
+				if bestBi < 0 || hitIdx < 0 {
+					break
 				}
+				let bi = bestBi
+				let blk = caller.blocks[bi]
+				let isLoopSite = !isSize && bi < inLoop.Len() && inLoop[bi]
 				let callee = prog.funcs[candMap.GetOr(hitSym, 0)]
+				if reportInline {
+					Println("[inline] INLINED " + hitSym + " into " + caller.name + " (round=" + I64ToString(round) + " score=" + I64ToString(bestScore) + " loop=" + (if isLoopSite { "1" } else { "0" }) + " caller blks=" + I64ToString(caller.blocks.Len()) + " slots=" + I64ToString(caller.slots.Len()) + " vregs=" + I64ToString(caller.vregs.Len()) + ")")
+				}
 
 				// 1. Split caller block at hitIdx into prefix (blk) + continuation (postInsts)
 				let preInsts: List[IrInst] = []
@@ -5630,6 +5677,14 @@ fun InlineSmallMultiBlockFuncs(prog: ^IrProgram, optMode: IrOptMode) {
 
 				callerChanged = true
 				anyInlined = true
+				// Keep inLoop aligned with newly inserted delta blocks after bi
+				var newInLoop: List[Bool] = []
+				var il = 0
+				for il <= bi && il < inLoop.Len() { newInLoop.Push(inLoop[il]); il += 1 }
+				var ins = 0
+				for ins < delta { newInLoop.Push(isLoopSite); ins += 1 }
+				for il < inLoop.Len() { newInLoop.Push(inLoop[il]); il += 1 }
+				inLoop = newInLoop
 				if callee.inlineHint > 0 {
 					forcedBudget -= 1
 				} else if isLoopSite {
@@ -5637,7 +5692,43 @@ fun InlineSmallMultiBlockFuncs(prog: ^IrProgram, optMode: IrOptMode) {
 				} else {
 					inlineBudget -= 1
 				}
-				bi = contId
+			}
+			if reportInline && round == maxRounds - 1 {
+				var rbi = 0
+				for rbi < caller.blocks.Len() {
+					let rIsLoop = !isSize && rbi < inLoop.Len() && inLoop[rbi]
+					for inst in caller.blocks[rbi].insts {
+						match inst {
+							.CallDirect(_, sym, args, _, _) => {
+								if sym != caller.name && candMap.Has(sym) {
+									let cIdx = candMap.GetOr(sym, -1)
+									if cIdx >= 0 && cIdx < prog.funcs.Len() {
+										let callee = prog.funcs[cIdx]
+										var reason = "unknown"
+										if caller.isNoGC && !callee.isNoGC {
+											reason = "nogc"
+										} else if caller.vregs.Len() + callee.vregs.Len() >= maxTotalVregs {
+											reason = "vregs_limit"
+										} else if caller.slots.Len() + callee.slots.Len() >= maxTotalSlots {
+											reason = "slots_limit"
+										} else if (callee.inlineHint > 0 && forcedBudget <= 0) || (rIsLoop && loopBudget <= 0) || (!rIsLoop && inlineBudget <= 0) {
+											reason = "budget"
+										} else if isLargeCaller && callee.inlineHint <= 0 {
+											reason = "compact_limit"
+										} else if extraThinRound && !isThinCand[cIdx] {
+											reason = "thin_round"
+										} else if args.Len() != callee.params.Len() {
+											reason = "arity"
+										}
+										Println("[inline] MISSED " + sym + " in " + caller.name + ": " + reason + " (caller blks=" + I64ToString(caller.blocks.Len()) + "/" + I64ToString(maxCallerBlks) + " slots=" + I64ToString(caller.slots.Len()) + "/" + I64ToString(maxTotalSlots) + " vregs=" + I64ToString(caller.vregs.Len()) + "/" + I64ToString(maxTotalVregs) + ")")
+									}
+								}
+							}
+							_ => {}
+						}
+					}
+					rbi += 1
+				}
 			}
 			if callerChanged {
 				// A later caller can still read this body through candMap. Preserve that order.
