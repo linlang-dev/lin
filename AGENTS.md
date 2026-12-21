@@ -11,6 +11,12 @@ Lin 是一门**编译快、心智简洁、已完成自举的应用级语言**。
 - 禁止引入 `own`/`co`/`share`/`weak` 多轨所有权、`from` 借用来源证明、静态/动态独占访问保护、原址部分析构、手动 Allocator Lease 或 RAII `Drop`。
 - 编译器已完全自举并彻底移除 C17 后端：所有目标平台统一走零外部工具链的纯 Native 后端（PE64 / ELF64 / Mach-O 64 / WASM32 / RV32IM），冷启动自举通过官方 Release 二进制（`.lin/bootstrap/<ver>/`，支持 `LIN_STAGE0` 离线覆盖）完成，不同时维护多套内部 schema 版本。
 
+### `core` / `std` 定位红线
+
+- **`core/`（零 OS、零 GC、支持 `--bare` 裸机与 WASM）**：仅放硬件/内存/纯算法底层原语（如 `arch`/`atomic`/`bits`/`math`/`mem`/`mmio`/`simd`/`sync.SpinLock`），禁止引入任何 OS syscall、网络或堆分配依赖。
+- **`std/`（应用级标准库）**：必须是生产级的跨平台抽象，**禁止**出现「忙等/自旋凑合」「卡死 M:N 协程工作线程」「表面零拷贝背后偷偷中转拷贝」「宽松静默吞错」等半成品实现；I/O 统一接入运行时 netpoller 与 `std.io.IoError`，解析器默认严格校验并返回 `Result`。
+- **边界克制**：不向 `std` 公共 API 泄露平台专属 C 结构体或单平台 syscall（如 `SockAddrIn`、`sendmmsg`），也不叠写同义冗余 API；高阶协议、领域库与平台特化封装留给 `std.ffi` 或社区包。
+
 ## 日常命令
 
 统一使用根目录 [justfile](justfile) 作为开发入口：
