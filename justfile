@@ -156,6 +156,111 @@ bootstrap: build
     ./.lin/bin/lin-native-stage2 test
     echo 'Native bootstrap fixed-point OK (lin-native-stage1 == lin-native-stage2)'
 
+# 本地全平台测试矩阵（Win 原生 + JS + WASM32-none + WSL Linux 原生 + WASI + QEMU 三架构 + 移动端/多系统/裸机交叉编译）
+[windows]
+test-all: build
+    $ErrorActionPreference = 'Stop'; \
+    New-Item -ItemType Directory -Force -Path .lin\tmp, .lin\bin | Out-Null; \
+    Write-Output '=== [1/6] Stage2 self-bootstrap + Linux/WASM32-none compiler builds ==='; \
+    & .\.lin\bin\lin.exe build compiler --no-cache -o .lin\tmp\lin_stage2.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+    & .\.lin\bin\lin.exe build --target x86_64-linux compiler -o .lin\bin\lin; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+    & .\.lin\bin\lin.exe build --target wasm32-none compiler -o .lin\tmp\playground_test.wasm; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+    Write-Output '=== [2/6] Windows Native full test suite ==='; \
+    & .\.lin\bin\lin.exe test --no-cache; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+    Write-Output '=== [3/6] Windows JS full test suite ==='; \
+    & .\.lin\bin\lin.exe test --target js --no-cache tests core std; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+    if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) { Write-Output '(skip WSL: wsl.exe not found)'; exit 0 }; \
+    $wslDir = (wsl.exe wslpath -a ((Get-Location).Path -replace '\\', '/')).Trim(); \
+    $shPath = Join-Path (Get-Location).Path '.lin\tmp\just_test_all_wsl.sh'; \
+    $sh = @( \
+        '#!/usr/bin/env bash', \
+        'set -euo pipefail', \
+        'export PATH="$HOME/.local/bin:$PATH"', \
+        ('cd "' + $wslDir + '"'), \
+        'chmod +x .lin/bin/lin', \
+        'echo "=== [4/6] WSL Linux x86_64 full test suite ==="', \
+        './.lin/bin/lin test --no-cache', \
+        'echo "=== [5/6] WSL wasm32-wasi full test suite ==="', \
+        './.lin/bin/lin test --target wasm32-wasi --no-cache tests core std', \
+        'echo "=== [6/6] WSL QEMU cross-arch + mobile/multi-OS/bare-metal cross-builds ==="', \
+        'cat > .lin/tmp/cross_smoke.lin <<"LIN_EOF"', \
+        'import core.math', \
+        'import std.strings', \
+        'pub fun Main() {', \
+        '	let xs = List[I64].WithCapacity(8)', \
+        '	xs.Reserve(8)', \
+        '	let a = [1, 2, 3]', \
+        '	xs.AppendSlice(a[..])', \
+        '	xs.AppendAll(xs)', \
+        '	let s = (6.626e-34).ToString()', \
+        '	let r = math.Sqrt(1e-300) * 1e150', \
+        '	Println("ok len=" + I64ToString(xs.Len()) + " f=" + s + " sq=" + r.ToString())', \
+        '}', \
+        'LIN_EOF', \
+        'for pair in "aarch64-linux:qemu-aarch64" "riscv64-linux:qemu-riscv64" "loongarch64-linux:qemu-loongarch64"; do', \
+        '	t="${pair%%:*}"; q="${pair##*:}"; out=".lin/tmp/cross_smoke_${t}"', \
+        '	./.lin/bin/lin build --target "$t" .lin/tmp/cross_smoke.lin -o "$out"', \
+        '	if command -v "$q" >/dev/null 2>&1; then echo "[$t via $q] $("$q" "$out")"; else echo "[$t] built ok ($q not installed)"; fi', \
+        'done', \
+        './.lin/bin/lin build --target aarch64-android --shared examples/mobile_lib -o .lin/tmp/libmobile_android.so', \
+        './.lin/bin/lin build --target aarch64-ios --static examples/mobile_lib -o .lin/tmp/libmobile_ios.a', \
+        './.lin/bin/lin build --target aarch64-ohos --shared examples/mobile_lib -o .lin/tmp/libmobile_ohos.so', \
+        './.lin/bin/lin build --target x86_64-freebsd .lin/tmp/cross_smoke.lin -o .lin/tmp/smoke_freebsd', \
+        './.lin/bin/lin build --target aarch64-macos .lin/tmp/cross_smoke.lin -o .lin/tmp/smoke_macos', \
+        './.lin/bin/lin build --target aarch64-windows .lin/tmp/cross_smoke.lin -o .lin/tmp/smoke_win_arm64.exe', \
+        './.lin/bin/lin build --target riscv32-none --bare examples/bare_riscv32 -o .lin/tmp/bare_rv32.elf', \
+        './.lin/bin/lin build --target thumbv7em-none --bare examples/bare_riscv32 -o .lin/tmp/bare_cm4.elf', \
+        'echo "=== ALL PLATFORM TESTS PASSED ==="' \
+    ) -join "`n"; \
+    [System.IO.File]::WriteAllText($shPath, $sh + "`n", (New-Object System.Text.UTF8Encoding($false))); \
+    $wslSh = (wsl.exe wslpath -a ($shPath -replace '\\', '/')).Trim(); \
+    wsl.exe bash "$wslSh"; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+[unix]
+test-all: build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export PATH="$HOME/.local/bin:$PATH"
+    mkdir -p .lin/tmp
+    echo "=== [1/5] Stage2 self-bootstrap + WASM32-none compiler build ==="
+    ./.lin/bin/lin build compiler --no-cache -o .lin/tmp/lin_stage2
+    ./.lin/bin/lin build --target wasm32-none compiler -o .lin/tmp/playground_test.wasm
+    echo "=== [2/5] Native full test suite ==="
+    ./.lin/bin/lin test --no-cache
+    echo "=== [3/5] JS full test suite ==="
+    ./.lin/bin/lin test --target js --no-cache tests core std
+    echo "=== [4/5] wasm32-wasi full test suite ==="
+    ./.lin/bin/lin test --target wasm32-wasi --no-cache tests core std
+    echo "=== [5/5] Cross-arch QEMU + mobile/multi-OS/bare-metal cross-builds ==="
+    cat > .lin/tmp/cross_smoke.lin <<'LIN_EOF'
+    import core.math
+    import std.strings
+    pub fun Main() {
+    	let xs = List[I64].WithCapacity(8)
+    	xs.Reserve(8)
+    	let a = [1, 2, 3]
+    	xs.AppendSlice(a[..])
+    	xs.AppendAll(xs)
+    	let s = (6.626e-34).ToString()
+    	let r = math.Sqrt(1e-300) * 1e150
+    	Println("ok len=" + I64ToString(xs.Len()) + " f=" + s + " sq=" + r.ToString())
+    }
+    LIN_EOF
+    for pair in "aarch64-linux:qemu-aarch64" "riscv64-linux:qemu-riscv64" "loongarch64-linux:qemu-loongarch64"; do
+    	t="${pair%%:*}"; q="${pair##*:}"; out=".lin/tmp/cross_smoke_${t}"
+    	./.lin/bin/lin build --target "$t" .lin/tmp/cross_smoke.lin -o "$out"
+    	if command -v "$q" >/dev/null 2>&1; then echo "[$t via $q] $("$q" "$out")"; else echo "[$t] built ok ($q not installed)"; fi
+    done
+    ./.lin/bin/lin build --target aarch64-android --shared examples/mobile_lib -o .lin/tmp/libmobile_android.so
+    ./.lin/bin/lin build --target aarch64-ios --static examples/mobile_lib -o .lin/tmp/libmobile_ios.a
+    ./.lin/bin/lin build --target aarch64-ohos --shared examples/mobile_lib -o .lin/tmp/libmobile_ohos.so
+    ./.lin/bin/lin build --target x86_64-freebsd .lin/tmp/cross_smoke.lin -o .lin/tmp/smoke_freebsd
+    ./.lin/bin/lin build --target aarch64-macos .lin/tmp/cross_smoke.lin -o .lin/tmp/smoke_macos
+    ./.lin/bin/lin build --target aarch64-windows .lin/tmp/cross_smoke.lin -o .lin/tmp/smoke_win_arm64.exe
+    ./.lin/bin/lin build --target riscv32-none --bare examples/bare_riscv32 -o .lin/tmp/bare_rv32.elf
+    ./.lin/bin/lin build --target thumbv7em-none --bare examples/bare_riscv32 -o .lin/tmp/bare_cm4.elf
+    echo "=== ALL PLATFORM TESTS PASSED ==="
+
 # 打包 .vsix 并通过编辑器 CLI 安装扩展（默认 code，可传 cursor / code-insiders 等）
 [windows]
 install-vscode editor="code": (package-vscode "" ".lin/tmp")
