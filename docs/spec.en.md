@@ -694,7 +694,8 @@ SelectArm  = "_" Block
   - Reading or writing module-level `unsafe var`;
   - Unary address-of `&lvalue` (forbidden on top-level functions and on managed heap object fields/elements bypassing `fixed`);
   - Raw pointer dereference `*p`, auto-deref `p.field` / `p.Method()`, indexing `p[i]`, pointer arithmetic `p + n` / `p - n` / `p1 - p2 -> ISize` (forbidden on `*Unit` / `*CVoid`);
-  - Calling `.AsPtr()` (`^T`, `String`, `List[T]`, `Slice[T]`, and heap-resident `Array[T, N]` must also be inside `fixed`).
+  - Calling `.AsPtr()` (`^T`, `String`, `List[T]`, `Slice[T]`, and heap-resident `Array[T, N]` must also be inside `fixed`);
+  - Calling `List[T].SetLen(newLen)` (`@NoGC`-safe; element type `T` must not contain GC-managed pointers, otherwise `SEM041`; panics at runtime if `newLen < 0 || newLen > cap`).
 
 ### 10.2 Undefined Behavior (UB)
 

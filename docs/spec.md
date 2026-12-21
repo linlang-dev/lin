@@ -694,7 +694,8 @@ SelectArm  = "_" Block
   - 读写模块顶层 `unsafe var`；
   - 一元取址 `&lvalue`（禁止对顶层函数使用，亦禁止绕过 `fixed` 对托管堆对象字段/元素取址）；
   - 裸指针解引用 `*p`、自动解引用 `p.field` / `p.Method()`、下标 `p[i]`、指针算术 `p + n` / `p - n` / `p1 - p2 -> ISize`（禁止用于 `*Unit` / `*CVoid`）；
-  - 调用 `.AsPtr()`（`^T` / `String` / `List[T]` / `Slice[T]` 及位于托管堆上的 `Array[T, N]` 须同时位于 `fixed` 内）。
+  - 调用 `.AsPtr()`（`^T` / `String` / `List[T]` / `Slice[T]` 及位于托管堆上的 `Array[T, N]` 须同时位于 `fixed` 内）；
+  - 调用 `List[T].SetLen(newLen)`（满足 `@NoGC`，且元素类型 `T` 禁止含 GC 托管指针，否则报 `SEM041`；运行期越界 `newLen < 0 || newLen > cap` 触发 `panic`）。
 
 ### 10.2 未定义行为（UB）清单
 
