@@ -62,12 +62,12 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | 类别 | 优化 / 能力 | 状态 | 位置 / 说明 |
 | --- | --- | :---: | --- |
 | **并行降级** | 波次分片 6-worker 并行 IR 降级（确定性合并） | ✅ | `compiler/ir/ir.lin` |
-| **并行优化** | 6-worker 按权重降序蛇形均衡并行 IR 优化（含 `I32`/`Switch`/`Cast` 常量折叠、复写传播、块/指令 DCE、小函数与多块内联） | ✅ | `compiler/ir/ir_opt.lin` |
+| **并行优化** | 6-worker 按权重降序蛇形均衡并行 IR 优化（含 `I32`/`Switch`/`Cast` 常量折叠、复写传播、块/指令 DCE、`<=8B` 聚合体叶子内联与 `@Inline` 独立预算深层穿透内联） | ✅ | `compiler/ir/ir_opt.lin` |
 | **用户代码 DCE** | 以 `Main`/`@Export`/`@Test`/`@Bench`/`@PanicHandler`/`@Interrupt` 为根的用户代码可达性裁剪 | ✅ | `compiler/ir/ir.lin` |
 | **内联改写** | `core.math.Sqrt` → `UnaryOp("sqrt")` 硬件浮点开方 IR 节点 | ✅ | `compiler/ir/ir.lin` |
 | **运行时 IR 复用** | `runtime/` IR 预降级缓存（WASM Playground 内存缓存 + OS 后端 `.lin/cache/rt_ir/` 二进制磁盘缓存） | ✅ | `compiler/ir/ir_codec.lin`、`compiler/backend/native_x64.lin` |
 | **运行时合并 DCE** | 用户 + `runtime/` 合并后按用户调用图裁剪未用 `@Export` 运行时函数（瘦身 WASM32 与各 OS 产物） | ⬜ | 待上收至 `compiler/ir/` |
-| **标量替换（SROA）** | 未逃逸小值结构体、`Option`/`Result` 同块聚合体复写传播、临时槽转发、字段级标量拆解与 16B SIMD 槽位提升 | ✅ | `compiler/ir/ir_opt.lin`（`PromoteAggregateSlots`、`PromoteSimdSlots`） |
+| **标量替换（SROA）** | 未逃逸小值结构体、`Option`/`Result` 跨块临时槽转发、含 `<=8B` 聚合体字段的字段级标量拆解，以及 `<=8B` 非 GC 聚合体与 16B SIMD 槽位提升 | ✅ | `compiler/ir/ir_opt.lin`（`PromoteAggregateSlots`、`PromoteSimdSlots`） |
 | **去虚化（Devirt）** | 局部及单写槽已知 `dyn Trait` 具体类型时，虚表间接调用改写为直接调用（联动内联） | ✅ | `compiler/ir/ir_opt.lin`（`DevirtualizeLocalCalls`） |
 | **冷热块布局** | 将 `panic`/越界/不可达冷块沉至函数末尾，保持热路径顺序 fall-through | ✅ | `compiler/ir/ir_opt.lin`（`LayoutHotColdBlocks`） |
 | **局部值编号（LVN）** | 基本块内公共子表达式消除，合并重复常量、字段偏移、纯算术与比较计算 | ✅ | `compiler/ir/ir_opt.lin`（`EliminateLocalCommonSubexprs`） |
@@ -84,7 +84,7 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **编译并行度** | 6-worker 蛇形均衡并行代码生成 + 确定性合并 | ✅ | ✅ | ✅ | ✅ | ⬜ | ⬜ | — | — | — |
 | **体积裁剪** | 运行时/链接级可达性 DCE（裁剪未用运行时与辅助例程） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| **整数寄存器分配** | 线性扫描 + 被调用者保存寄存器 | ✅ | ✅ | ✅ | ✅ | —（栈机） | —（JS 局部） | ✅ | ✅ | ✅ |
+| **整数寄存器分配** | 线性扫描 + 被调用者保存寄存器 + 非 RPO 后向边活跃扩展 + `<=8B` 非 GC 小结构体 GPR 直配 | ✅（含 `<=8B` 聚合体 GPR 直配） | ✅ | ✅ | ✅ | —（栈机） | —（JS 局部） | ✅ | ✅ | ✅ |
 | **浮点寄存器分配** | 独立浮点寄存器池线性扫描 + 直连硬件浮点访存/运算（消除 GPR↔FP 跨域搬运） | ✅（XMM + `movapd`） | ✅（`D8–D15` 直连） | ⬜ | ⬜ | —（栈机） | —（JS 局部） | ⬜ | — | ⬜ |
 | **指令选择/窥孔** | 比较+分支融合（`Cmp+Br` / `TEST` 零比较 / `CBZ`·`CBNZ` 零分支）与简单菱形/单臂无分支条件选择（`CMOVcc` / `CSEL`·`FCSEL`） | ✅ | ✅ | ⬜ | ⬜ | — | — | ⬜ | ⬜ | ⬜ |
 | **寻址与窥孔** | SIB 变址寻址融合（含栈数组直连与 `LEA` `*3`/`*5`/`*9` 乘加削减）、非内联 `match` 临时槽三指令字段提取融合与冗余 `mov` 消除 | ✅ | 部分（`ADD LSL` + 回落消跳） | ⬜ | ⬜ | ⬜ | — | ⬜ | ⬜ | ⬜ |
