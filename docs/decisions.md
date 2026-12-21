@@ -28,7 +28,7 @@
 | 标准库容器为内部持有 GC 堆的轻量值句柄 | 外部手包 `box` 或 CoW（写时复制） | 赋值与传参自然呈现引用语义、无 CoW 隐藏拷贝陷阱，构造直接写 `List.New()` |
 | `String` 不保证 `\0` 结尾 | 尾部补 NUL 或附带冗余 `heap` 字段 | 与 `Slice[U8]` 完全同构，子串切片 O(1) 零拷贝；`\0` 结尾 C API 显式用 `ToCString` |
 | `fixed` 为词法级根保活作用域且不改变类型 | 独立 `Pinned[T]` 包装类型 / `pin` 关键字 | 配合 Go 式非移动 GC，职责正交、零堆分配、满足 `@NoGC`；避免与嵌入式引脚 `pin` 撞名（`0.16.0` 已移除 `pin` 别名） |
-| 禁止直接 `fixed (slice)` 与 `Slice[T].AsPtr()` | 允许直接固定非持有切片视图 | `Slice[T]` 无独立宿主头，需直接固定其宿主容器以保证存活 |
+| 允许 `fixed (slice)` 与块内 `unsafe Slice[T].AsPtr()` | 禁止直接固定切片、或引入 `MutSlice[T]` / `ref struct` | 保持 `Slice[T]` 16 字节轻量化且兼容未来移动式 GC（GC 按内部指针追踪保活宿主对象），同时让 `std.net` 等以 `Slice[U8]` 为入参的 API 实现真正零拷贝写入 |
 | 仅允许只读 `Slice[T]` | `MutSlice[T]`、带 `cap` 的可扩容切片 | 原地修改统一走 `trait MutSeq[T]`，避免视图类型双轨膨胀与别名复杂度 |
 | 未初始化栈缓冲用 `unsafe mem.Uninit[T]()` 且仅限无 GC 指针类型 | `MaybeUninit[T]`、`ManuallyDrop[T]` 包装类型 | Lin 有 GC 且无 RAII `Drop`，限制不含 `^T` 即可防 GC 扫到垃圾指针，避免引入整套未初始化类型系统 |
 

@@ -435,7 +435,7 @@ Lin 仅允许以下受控隐式转换：
 | 整数（`<Int>`） | `*T` / `CFunc[F]` | `a as *T` / `a as CFunc[F]` | 位模式构造；解引用/调用须在 `unsafe` 内 |
 | `*T` / 整数 | `^T` | **禁止** | 隔离托管与非托管堆（`SEM050`） |
 | 左值（栈变量/字段/定长数组元素） | `*T` | `unsafe &x` | 零分配取物理地址，仅在调用栈帧有效 |
-| `^T` / `String` / `List[T]` | `*...` | `fixed (x) { unsafe x.AsPtr() }` | 托管对象须同时位于 `fixed` 与 `unsafe` 内 |
+| `^T` / `String` / `List[T]` / `Slice[T]` | `*...` | `fixed (x) { unsafe x.AsPtr() }` | 托管对象与切片须同时位于 `fixed` 与 `unsafe` 内 |
 | `Array[T, N]` | `Slice[T]` | `arr.AsSlice()` | 零拷贝值视图，满足 `@NoGC` |
 | `String` | `*U8`（`\0` 结尾） | `unsafe ffi.ToCString(s)` | 堆分配拷贝并追加 `\0`，需 `unsafe Free` |
 | `*U8` / `*CChar` | `String` | `unsafe ffi.StringFromC(p)` | 拷贝至 GC 托管 `String` |
@@ -666,8 +666,8 @@ SelectArm  = "_" Block
 
 - **非移动追踪式 GC**：托管对象地址在存活期间不发生移动（不做并发搬迁压缩）。
 - **`fixed` 保活作用域**：`fixed (a, b, ...) { ... }` 与 `fixed (a, b, ...) expr` 为词法级 GC 根保活边界，确保目标对象在离开作用域（含嵌套同步调用期间，不含内层新建闭包或 `spawn`）前不被回收。`fixed` 不改变变量类型，零堆分配，满足 `@NoGC`。
-  - 目标必须包含 GC 托管存储（`^T`、`String`、`StringBuilder`、`List`、`Map`、`Set`、`Channel`/`Sender`/`Receiver`、`Task`、`Mutex`、函数/闭包、`dyn` 或含上述字段的复合类型），否则报 `SEM010`。
-  - 禁止直接 `fixed (slice)`（`SEM040`），须固定其宿主容器。
+  - 目标必须包含 GC 托管存储（`^T`、`String`、`StringBuilder`、`Slice[T]`、`List`、`Map`、`Set`、`Channel`/`Sender`/`Receiver`、`Task`、`Mutex`、函数/闭包、`dyn` 或含上述字段的复合类型），否则报 `SEM010`。
+  - 允许直接 `fixed (slice)` 并在块内配合 `unsafe slice.AsPtr()` 零拷贝获取底层指针：GC 将 `Slice[T].ptr` 视为内部指针追踪并保活其所属堆对象（空切片或指向栈/静态区的切片同样合法；通过裸指针写入只读底层存储仍属 UB）。
   - `fixed` 按变量与成员路径精确跟踪：调用 `x.AsPtr()` 时要求 `x` 本身或其宿主（如 `fixed (obj)` 覆盖 `obj.buf`、`fixed (list)` 覆盖 `list[i]`）位于当前 `fixed` 作用域内；未固定的其他变量或临时表达式一律报 `SEM040`。
 - **`Slice[T]` 栈源逃逸规则（`SEM077`）**：
   - 来自 `Slice[T]` 字面量、非 `^T` 栈 `Array[T, N]` 的切片/`AsSlice()`、或经由复合字面量/`?.`/`??`/`try`/分支/调用传播的切片标记为**栈源切片**。
@@ -694,7 +694,7 @@ SelectArm  = "_" Block
   - 读写模块顶层 `unsafe var`；
   - 一元取址 `&lvalue`（禁止对顶层函数使用，亦禁止绕过 `fixed` 对托管堆对象字段/元素取址）；
   - 裸指针解引用 `*p`、自动解引用 `p.field` / `p.Method()`、下标 `p[i]`、指针算术 `p + n` / `p - n` / `p1 - p2 -> ISize`（禁止用于 `*Unit` / `*CVoid`）；
-  - 调用 `.AsPtr()`（`^T` / `String` / `List[T]` 及位于托管堆上的 `Array[T, N]` 须同时位于 `fixed` 内）。
+  - 调用 `.AsPtr()`（`^T` / `String` / `List[T]` / `Slice[T]` 及位于托管堆上的 `Array[T, N]` 须同时位于 `fixed` 内）。
 
 ### 10.2 未定义行为（UB）清单
 
@@ -975,7 +975,7 @@ AttrArg       = [ ident ":" ] Expr .
 | `SEM026` | 实参数量或泛型实参数量不匹配 |
 | `SEM031` | 可见性越权（私有或跨包 `internal`） |
 | `SEM032` | 选择性导入的符号在目标模块中不存在 |
-| `SEM040` | 缺少 `unsafe` 边界或 `fixed` 作用域（含直接 `fixed(slice)` 与对托管堆绕过 `fixed` 取址） |
+| `SEM040` | 缺少 `unsafe` 边界或 `fixed` 作用域（含对托管堆绕过 `fixed` 取址） |
 | `SEM041` | 违反 `@NoGC` 约束 |
 | `SEM042` | 违反 `@ReprC` 或 `@Union` 约束 |
 | `SEM043` | `@Extern` / `@Export` / C 变参中出现非 FFI-safe 类型 |

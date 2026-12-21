@@ -435,7 +435,7 @@ Every valid `expr as T` is a pure value or bit-pattern conversion; it **never ac
 | Integer (`<Int>`) | `*T` / `CFunc[F]` | `a as *T` / `a as CFunc[F]` | Bit-pattern construction; deref/call requires `unsafe` |
 | `*T` / Integer | `^T` | **Forbidden** | Isolates managed and unmanaged heaps (`SEM050`) |
 | Lvalue (stack var/field/array element) | `*T` | `unsafe &x` | Zero-allocation address, valid for current stack frame only |
-| `^T` / `String` / `List[T]` | `*...` | `fixed (x) { unsafe x.AsPtr() }` | Managed objects require both `fixed` and `unsafe` |
+| `^T` / `String` / `List[T]` / `Slice[T]` | `*...` | `fixed (x) { unsafe x.AsPtr() }` | Managed objects and slices require both `fixed` and `unsafe` |
 | `Array[T, N]` | `Slice[T]` | `arr.AsSlice()` | Zero-copy view, `@NoGC`-safe |
 | `String` | `*U8` (NUL-terminated) | `unsafe ffi.ToCString(s)` | Heap-allocated copy with `\0`; requires `unsafe Free` |
 | `*U8` / `*CChar` | `String` | `unsafe ffi.StringFromC(p)` | Copies into GC-managed `String` |
@@ -666,8 +666,8 @@ SelectArm  = "_" Block
 
 - **Non-moving tracing GC**: Managed objects do not relocate while alive (no concurrent compaction).
 - **Pinning scopes (`fixed`)**: `fixed (a, b, ...) { ... }` and `fixed (a, b, ...) expr` form lexical GC keep-alive boundaries guaranteeing targets remain alive until the scope exits (including nested synchronous calls, excluding newly created inner closures or `spawn`). `fixed` does not alter variable types, performs zero heap allocation, and is `@NoGC`-safe.
-  - Targets must contain GC-managed storage (`^T`, `String`, `StringBuilder`, `List`, `Map`, `Set`, `Channel`/`Sender`/`Receiver`, `Task`, `Mutex`, function/closure, `dyn`, or composites containing them); otherwise `SEM010`.
-  - Direct `fixed (slice)` is forbidden (`SEM040`); fix the owning container instead.
+  - Targets must contain GC-managed storage (`^T`, `String`, `StringBuilder`, `Slice[T]`, `List`, `Map`, `Set`, `Channel`/`Sender`/`Receiver`, `Task`, `Mutex`, function/closure, `dyn`, or composites containing them); otherwise `SEM010`.
+  - Direct `fixed (slice)` is allowed together with in-block `unsafe slice.AsPtr()` for zero-copy raw-pointer access: the GC traces `Slice[T].ptr` as an interior pointer to keep its backing heap object alive (empty or stack/static-backed slices are also valid; writing through a raw pointer into read-only backing memory remains UB).
   - `fixed` is tracked per variable/member path: calling `x.AsPtr()` requires `x` itself or an owning prefix (e.g., `fixed (obj)` covers `obj.buf`, `fixed (list)` covers `list[i]`) to be pinned in the enclosing scope; other unpinned variables or temporary expressions report `SEM040`.
 - **`Slice[T]` escape rules (`SEM077`)**:
   - Slices originating from `Slice[T]` literals, non-`^T` stack `Array[T, N]` slicing/`.AsSlice()`, or propagated through composite literals/`?.`/`??`/`try`/branches/calls are tracked as **stack-origin slices**.
@@ -694,7 +694,7 @@ SelectArm  = "_" Block
   - Reading or writing module-level `unsafe var`;
   - Unary address-of `&lvalue` (forbidden on top-level functions and on managed heap object fields/elements bypassing `fixed`);
   - Raw pointer dereference `*p`, auto-deref `p.field` / `p.Method()`, indexing `p[i]`, pointer arithmetic `p + n` / `p - n` / `p1 - p2 -> ISize` (forbidden on `*Unit` / `*CVoid`);
-  - Calling `.AsPtr()` (`^T`, `String`, `List[T]`, and heap-resident `Array[T, N]` must also be inside `fixed`).
+  - Calling `.AsPtr()` (`^T`, `String`, `List[T]`, `Slice[T]`, and heap-resident `Array[T, N]` must also be inside `fixed`).
 
 ### 10.2 Undefined Behavior (UB)
 
@@ -975,7 +975,7 @@ All compiler diagnostics use pure English messages with layered diagnostic codes
 | `SEM026` | Wrong argument count or type-argument count |
 | `SEM031` | Visibility violation (private or cross-package `internal`) |
 | `SEM032` | Selective import symbol does not exist in target module |
-| `SEM040` | Missing `unsafe` boundary or `fixed` scope (including direct `fixed(slice)` and `&` bypassing `fixed` on managed heap objects) |
+| `SEM040` | Missing `unsafe` boundary or `fixed` scope (including `&` bypassing `fixed` on managed heap objects) |
 | `SEM041` | `@NoGC` violation |
 | `SEM042` | `@ReprC` or `@Union` violation |
 | `SEM043` | Non-FFI-safe type in `@Extern`, `@Export`, or C varargs |
