@@ -523,6 +523,22 @@ def IrLowerer {
 				} else {
 					bt = self.InferT(val)
 				}
+				if name != "_" && name != "" && self.IsUninitIntrinsicCall(val) {
+					let lay = self.prog.layouts[self.EnsureLayout(bt)]
+					if lay.gcPtrOffsets.Len() > 0 {
+						if self.isParallelShard {
+							self.shardAborted = true
+							return
+						}
+						self.prog.errors.Push(diag.NewDiag(.SEM041, "Uninit[" + bt + "] cannot be used with a type containing GC-managed pointers"))
+						return
+					}
+					let sid = self.NewSlot(name, bt, false)
+					self.locals.Set(name, bt)
+					self.localSlots.Set(name, sid)
+					if isVar { self.mutLocals.Add(name) } else { _ = self.mutLocals.Delete(name) }
+					return
+				}
 				if name != "_" && name != "" && sem.IsArrayType(bt) && IrIsZeroInit(val) {
 					let sid = self.NewSlot(name, bt, false)
 					let lay = self.prog.layouts[self.EnsureLayout(bt)]
@@ -633,6 +649,9 @@ def IrLowerer {
 					return
 				}
 				if op == "=" || op == "" {
+					if self.IsUninitIntrinsicCall(rhs) {
+						return
+					}
 					if self.TryEmitInPlaceZeroStructAssign(addr, lt, rhs) {
 						return
 					}
@@ -1975,7 +1994,82 @@ def IrLowerer {
 		self.EmitCoerce(resReg, optResT, expected)
 	}
 
+	fun TryLowerUnsignedRangeFold(var self, isAnd: Bool, l: ^syntax.ExprNode, r: ^syntax.ExprNode) -> I64 {
+		match (*l).kind {
+			.Binary(op1, lx, llo) => {
+				match (*r).kind {
+					.Binary(op2, rx, rhi) => {
+						let xName = match (*lx).kind { .Ident(nm) => nm; _ => "" }
+						let rxName = match (*rx).kind { .Ident(nm) => nm; _ => "" }
+						if xName == "" || xName != rxName { return -1 }
+						if self.ResolveT(self.InferT(lx)) != "I64" { return -1 }
+						let loEv = self.TryEvalConstScalar(llo)
+						if !loEv.0 { return -1 }
+						let loV = loEv.1
+						var matched = false
+						var subOne = false
+						var outOp = ""
+						if !isAnd {
+							if op1 == "<" && loV == 0 && op2 == ">=" {
+								matched = true; subOne = false; outOp = ">="
+							} else if ((op1 == "<=" && loV == 0) || (op1 == "<" && loV == 1)) && op2 == ">" {
+								matched = true; subOne = true; outOp = ">="
+							}
+						} else {
+							if op1 == ">=" && loV == 0 && op2 == "<" {
+								matched = true; subOne = false; outOp = "<"
+							} else if ((op1 == ">=" && loV == 1) || (op1 == ">" && loV == 0)) && op2 == "<=" {
+								matched = true; subOne = true; outOp = "<"
+							}
+						}
+						if !matched { return -1 }
+						let hiEv = self.TryEvalConstScalar(rhi)
+						var hiSafe = hiEv.0 && hiEv.1 >= 0 && hiEv.1 < 4611686018427387904
+						if !hiSafe {
+							match (*rhi).kind {
+								.Call(cal, _, cargs) => {
+									if cargs.Len() == 0 {
+										match (*cal).kind {
+											.Field(_, mname) => {
+												if mname == "Len" { hiSafe = true }
+											}
+											_ => {}
+										}
+									}
+								}
+								_ => {}
+							}
+						}
+						if !hiSafe { return -1 }
+						let xv = self.LowerExpr(lx, "I64")
+						let hiv = self.LowerExpr(rhi, "I64")
+						var lhsVal = xv
+						if subOne {
+							let oneR = self.NewVReg("I64")
+							self.Emit(IrInst.ConstInt(oneR, 1, .I64))
+							let subR = self.NewVReg("I64")
+							self.Emit(IrInst.BinOp(subR, "-", xv, oneR, .I64))
+							lhsVal = subR
+						}
+						let uLhs = self.NewVReg("U64")
+						self.Emit(IrInst.Cast(uLhs, lhsVal, .I64, .U64))
+						let uHi = self.NewVReg("U64")
+						self.Emit(IrInst.Cast(uHi, hiv, .I64, .U64))
+						let dst = self.NewVReg("Bool")
+						self.Emit(IrInst.Cmp(dst, outOp, uLhs, uHi, .U64))
+						return dst
+					}
+					_ => {}
+				}
+			}
+			_ => {}
+		}
+		-1
+	}
+
 	fun LowerShortCircuit(var self, isAnd: Bool, l: ^syntax.ExprNode, r: ^syntax.ExprNode) -> I64 {
+		let folded = self.TryLowerUnsignedRangeFold(isAnd, l, r)
+		if folded >= 0 { return folded }
 		let slot = self.NewSlot("__sc_" + I64ToString(self.seqCounter), "Bool", false)
 		self.seqCounter += 1
 		let lv = self.LowerExpr(l, "Bool")
@@ -2003,6 +2097,47 @@ def IrLowerer {
 		self.Emit(IrInst.SlotAddr(sA3, slot))
 		self.Emit(IrInst.Load(out, sA3, 0, .Bool, 1))
 		out
+	}
+
+	fun IsUninitIntrinsicCall(self, e: ^syntax.ExprNode) -> Bool {
+		match (*e).kind {
+			.Unsafe(sub) => self.IsUninitIntrinsicCall(sub)
+			.Block(stmts, hasTail, tail) => stmts.Len() == 0 && hasTail && self.IsUninitIntrinsicCall(tail)
+			.Call(cal, targs, args) => {
+				if args.Len() != 0 || targs.Len() != 1 { return false }
+				match (*cal).kind {
+					.Ident(nm) => {
+						if nm != "Uninit" { return false }
+						if self.env.genericFuncs.Has("Uninit") {
+							let gf = self.env.genericFuncs.GetOr("Uninit", sem.DummyFuncMeta().decl)
+							if sem.HasAttrName(gf.attrs, "Intrinsic") { return true }
+						}
+						let qk = if self.env.curModAlias != "" { self.env.curModAlias + ".Uninit" } else { "" }
+						if qk != "" && self.env.genericFuncs.Has(qk) {
+							let gf = self.env.genericFuncs.GetOr(qk, sem.DummyFuncMeta().decl)
+							if sem.HasAttrName(gf.attrs, "Intrinsic") { return true }
+						}
+						false
+					}
+					.Field(recv, mname) => {
+						if mname != "Uninit" { return false }
+						match (*recv).kind {
+							.Ident(modNm) => {
+								let qk = modNm + ".Uninit"
+								if self.env.genericFuncs.Has(qk) {
+									let gf = self.env.genericFuncs.GetOr(qk, sem.DummyFuncMeta().decl)
+									return sem.HasAttrName(gf.attrs, "Intrinsic")
+								}
+								false
+							}
+							_ => false
+						}
+					}
+					_ => false
+				}
+			}
+			_ => false
+		}
 	}
 
 	fun IsZeroScalarExpr(self, e: ^syntax.ExprNode) -> Bool {
