@@ -124,7 +124,9 @@ try {
     foreach ($sub in @('bin', 'core', 'std', 'runtime', 'docs', 'editors')) {
       $srcSub = Join-Path $StageSrc $sub
       if (Test-Path $srcSub) {
-        Copy-Item -Path $srcSub -Destination (Join-Path $TcDir $sub) -Recurse -Force
+        $dstSub = Join-Path $TcDir $sub
+        New-Item -ItemType Directory -Force -Path $dstSub | Out-Null
+        Copy-Item -Path (Join-Path $srcSub '*') -Destination $dstSub -Recurse -Force
       }
     }
     foreach ($f in @('README.md', 'LICENSE')) {
