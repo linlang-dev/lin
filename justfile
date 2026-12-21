@@ -209,6 +209,7 @@ test-all: build
         './.lin/bin/lin build --target aarch64-macos .lin/tmp/cross_smoke.lin -o .lin/tmp/smoke_macos', \
         './.lin/bin/lin build --target aarch64-windows .lin/tmp/cross_smoke.lin -o .lin/tmp/smoke_win_arm64.exe', \
         './.lin/bin/lin build --target riscv32-none --bare examples/bare_riscv32 -o .lin/tmp/bare_rv32.elf', \
+        './.lin/bin/lin build --target riscv64-none --bare examples/bare_riscv32 -o .lin/tmp/bare_rv64.elf', \
         './.lin/bin/lin build --target thumbv7em-none --bare examples/bare_riscv32 -o .lin/tmp/bare_cm4.elf', \
         'echo "=== ALL PLATFORM TESTS PASSED ==="' \
     ) -join "`n"; \
@@ -258,6 +259,7 @@ test-all: build
     ./.lin/bin/lin build --target aarch64-macos .lin/tmp/cross_smoke.lin -o .lin/tmp/smoke_macos
     ./.lin/bin/lin build --target aarch64-windows .lin/tmp/cross_smoke.lin -o .lin/tmp/smoke_win_arm64.exe
     ./.lin/bin/lin build --target riscv32-none --bare examples/bare_riscv32 -o .lin/tmp/bare_rv32.elf
+    ./.lin/bin/lin build --target riscv64-none --bare examples/bare_riscv32 -o .lin/tmp/bare_rv64.elf
     ./.lin/bin/lin build --target thumbv7em-none --bare examples/bare_riscv32 -o .lin/tmp/bare_cm4.elf
     echo "=== ALL PLATFORM TESTS PASSED ==="
 
