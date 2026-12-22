@@ -23,8 +23,11 @@ fun NetpollSafeDeadlineNs(now: I64, timeoutNs: I64) -> I64 {
 	@Extern("CreateIoCompletionPort", lib: "kernel32")
 	unsafe fun WinCreateIoCompletionPort(fileHandle: *CVoid, existingPort: ?*CVoid, completionKey: U64, numThreads: U32) -> ?*CVoid
 
-	@Extern("GetQueuedCompletionStatus", lib: "kernel32")
-	unsafe fun WinGetQueuedCompletionStatus(port: *CVoid, bytes: *U32, key: *U64, overlapped: *?*CVoid, millis: U32) -> CInt
+	@Extern("GetQueuedCompletionStatusEx", lib: "kernel32")
+	unsafe fun WinGetQueuedCompletionStatusEx(port: *CVoid, entries: *WinOverlappedEntry, count: U32, numRemoved: *U32, millis: U32, alertable: CInt) -> CInt
+
+	@Extern("RtlNtStatusToDosError", lib: "ntdll")
+	unsafe fun WinRtlNtStatusToDosError(status: U32) -> U32
 
 	@Extern("PostQueuedCompletionStatus", lib: "kernel32")
 	unsafe fun WinPostQueuedCompletionStatus(port: *CVoid, bytes: U32, key: U64, overlapped: ?*CVoid) -> CInt
@@ -52,6 +55,15 @@ fun NetpollSafeDeadlineNs(now: I64, timeoutNs: I64) -> I64 {
 
 	@Extern("WSAGetLastError", lib: "ws2_32")
 	unsafe fun WinWSAGetLastError() -> CInt
+
+	@ReprC
+	struct WinOverlappedEntry {
+		pub lpCompletionKey: U64
+		pub lpOverlapped: ?*CVoid
+		pub ovInternal: U64
+		pub dwNumberOfBytesTransferred: U32
+		pub pad: U32
+	}
 
 	@ReprC
 	struct WinWsaBuf {
@@ -111,38 +123,45 @@ fun NetpollSafeDeadlineNs(now: I64, timeoutNs: I64) -> I64 {
 				.Some(p) => p
 				.None => return false
 			}
-			var wokeAny = false
-			var curTimeout = if timeoutMs < 0 { 0 as U32 } else { timeoutMs as U32 }
-			var batch: I64 = 0
-			for batch < 32 {
-				var bytes: U32 = 0 as U32
-				var key: U64 = 0 as U64
-				var ovPtr: ?*CVoid = .None
-				let ok = WinGetQueuedCompletionStatus(port, &bytes, &key, &ovPtr, curTimeout)
-				let ov = match ovPtr {
-					.Some(p) => p
-					.None => break
-				}
-				let op = (ov as *NatIocpOp)
-				(*op).bytes = bytes
-				(*op).errCode = if (ok as I64) != 0 { 0 as U32 } else { WinGetLastError() }
-				SchedSpinLock(&(*op).slot.lock)
-				LinNatAtomicStoreI64(&(*op).completed, 1)
-				let prev = LinNatAtomicLoadI64(&(*op).slot.state)
-				LinNatAtomicStoreI64(&(*op).slot.state, WAIT_SLOT_READY)
-				let gOpt = (*op).slot.coro
-				(*op).slot.coro = .None
-				SchedSpinUnlock(&(*op).slot.lock)
-				if prev == WAIT_SLOT_WAITING {
-					if let .Some(g) = gOpt {
-						EnqueueCoroEx(g, batch == 0)
-						wokeAny = true
+			var entries: Array[WinOverlappedEntry, 64] = Array.Zero()
+			var removed: U32 = 0 as U32
+			let curTimeout = if timeoutMs < 0 { 0 as U32 } else { timeoutMs as U32 }
+			_ = SchedAtomicAddI64(&gNetpollPollerParked, 1)
+			let ok = WinGetQueuedCompletionStatusEx(port, entries.AsPtr(), 64 as U32, &removed, curTimeout, 0 as CInt)
+			_ = SchedAtomicAddI64(&gNetpollPollerParked, -1)
+			if (ok as I64) == 0 || removed == (0 as U32) { return false }
+			var woken: Array[*RtNatCoro, 64] = Array.Zero()
+			var nWoken: I64 = 0
+			var idx: I64 = 0
+			let count = removed as I64
+			for idx < count {
+				let ent = entries[idx]
+				if let .Some(ov) = ent.lpOverlapped {
+					let op = (ov as *NatIocpOp)
+					(*op).bytes = ent.dwNumberOfBytesTransferred
+					let ntStatus = ((*op).ovInternal & 0xFFFFFFFF) as U32
+					(*op).errCode = if ntStatus == (0 as U32) { 0 as U32 } else { WinRtlNtStatusToDosError(ntStatus) }
+					SchedSpinLock(&(*op).slot.lock)
+					LinNatAtomicStoreI64(&(*op).completed, 1)
+					let prev = LinNatAtomicLoadI64(&(*op).slot.state)
+					LinNatAtomicStoreI64(&(*op).slot.state, WAIT_SLOT_READY)
+					let gOpt = (*op).slot.coro
+					(*op).slot.coro = .None
+					SchedSpinUnlock(&(*op).slot.lock)
+					if prev == WAIT_SLOT_WAITING {
+						if let .Some(g) = gOpt {
+							woken[nWoken] = g
+							nWoken += 1
+						}
 					}
 				}
-				curTimeout = 0 as U32
-				batch += 1
+				idx += 1
 			}
-			wokeAny
+			if nWoken > 0 {
+				EnqueueCoroBatch(woken.AsPtr(), nWoken)
+				return true
+			}
+			false
 		}
 	}
 
@@ -495,7 +514,8 @@ fun NetpollSafeDeadlineNs(now: I64, timeoutNs: I64) -> I64 {
 			if n <= 0 { return false }
 			let stride = LinuxEpollEventStride()
 			let dataOff = LinuxEpollDataOff()
-			var wokeAny = false
+			var woken: Array[*RtNatCoro, 128] = Array.Zero()
+			var nWoken: I64 = 0
 			var i: I64 = 0
 			for i < n {
 				let ep = base + (i * stride)
@@ -508,16 +528,26 @@ fun NetpollSafeDeadlineNs(now: I64, timeoutNs: I64) -> I64 {
 					let pd = ((data) as *NatEpollDesc)
 					// EPOLLIN (0x1) | EPOLLERR (0x8) | EPOLLHUP (0x10) | EPOLLRDHUP (0x2000)
 					if (mask & 0x2019) != 0 {
-						if NatWaitSlotWake(&(*pd).rdSlot) { wokeAny = true }
+						if let .Some(g) = NatWaitSlotTakeWaiter(&(*pd).rdSlot) {
+							woken[nWoken] = g
+							nWoken += 1
+						}
 					}
 					// EPOLLOUT (0x4) | EPOLLERR (0x8) | EPOLLHUP (0x10)
 					if (mask & 0x1C) != 0 {
-						if NatWaitSlotWake(&(*pd).wrSlot) { wokeAny = true }
+						if let .Some(g) = NatWaitSlotTakeWaiter(&(*pd).wrSlot) {
+							woken[nWoken] = g
+							nWoken += 1
+						}
 					}
 				}
 				i += 1
 			}
-			wokeAny
+			if nWoken > 0 {
+				EnqueueCoroBatch(woken.AsPtr(), nWoken)
+				return true
+			}
+			false
 		}
 	}
 

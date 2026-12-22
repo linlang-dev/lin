@@ -271,13 +271,15 @@ struct RtNatCoro {
 	pub raceHistory: RtSlice
 }
 
+const RUNQ_CAP: I64 = 256
+const RUNQ_MASK: I64 = 255
+
 @ReprC
 struct RtNatRunQ {
 	pub id: I64
-	pub lock: I64
-	pub head: ?*RtNatCoro
-	pub tail: ?*RtNatCoro
-	pub count: I64
+	pub head: I64
+	pub tail: I64
+	pub buf: Array[?*RtNatCoro, 256]
 }
 
 @ReprC
@@ -571,20 +573,19 @@ fun InitCoroStackCtx(g: *RtNatCoro) {
 }
 
 @NoGC
-fun PushLocalRunQBatch(runqIdx: I64, bHead: *RtNatCoro, bTail: *RtNatCoro, bCount: I64) {
+fun PushGlobalRunQBatch(bHead: *RtNatCoro, bTail: *RtNatCoro, bCount: I64) {
 	unsafe {
-		let p = ((&gRunQs[runqIdx]) as *RtNatRunQ)
-		SchedSpinLock(&(*p).lock)
 		(*bTail).nextRun = .None
-		if let .Some(t) = (*p).tail {
+		SchedSpinLock(&gGlobalRunQLock)
+		if let .Some(t) = gGlobalRunQTail {
 			(*t).nextRun = .Some(bHead)
-			(*p).tail = .Some(bTail)
+			gGlobalRunQTail = .Some(bTail)
 		} else {
-			(*p).head = .Some(bHead)
-			(*p).tail = .Some(bTail)
+			gGlobalRunQHead = .Some(bHead)
+			gGlobalRunQTail = .Some(bTail)
 		}
-		LinNatAtomicStoreI64(&(*p).count, (*p).count + bCount)
-		SchedSpinUnlock(&(*p).lock)
+		LinNatAtomicStoreI64(&gGlobalRunQCount, gGlobalRunQCount + bCount)
+		SchedSpinUnlock(&gGlobalRunQLock)
 	}
 }
 
@@ -592,17 +593,57 @@ fun PushLocalRunQBatch(runqIdx: I64, bHead: *RtNatCoro, bTail: *RtNatCoro, bCoun
 fun PushLocalRunQ(runqIdx: I64, g: *RtNatCoro) {
 	unsafe {
 		let p = ((&gRunQs[runqIdx]) as *RtNatRunQ)
-		SchedSpinLock(&(*p).lock)
-		(*g).nextRun = .None
-		if let .Some(t) = (*p).tail {
-			(*t).nextRun = .Some(g)
-			(*p).tail = .Some(g)
-		} else {
-			(*p).head = .Some(g)
-			(*p).tail = .Some(g)
+		for true {
+			let h = LinNatAtomicLoadI64(&(*p).head)
+			let t = (*p).tail
+			if (t - h) < RUNQ_CAP {
+				(*p).buf[t & RUNQ_MASK] = .Some(g)
+				LinNatAtomicStoreI64(&(*p).tail, t + 1)
+				return
+			}
+			// Queue full: move half (128) + g to global run queue (Go runqputslow).
+			let half = (t - h) / 2
+			var batch: Array[*RtNatCoro, 128] = Array.Zero()
+			var i: I64 = 0
+			var ok = true
+			for i < half {
+				match (*p).buf[(h + i) & RUNQ_MASK] {
+					.Some(c) => { batch[i] = c }
+					.None => { ok = false; break }
+				}
+				i += 1
+			}
+			if !ok { continue }
+			if LinNatAtomicCasI64(&(*p).head, h, h + half) {
+				var k: I64 = 0
+				for k < half - 1 {
+					(*batch[k]).nextRun = .Some(batch[k + 1])
+					k += 1
+				}
+				(*batch[half - 1]).nextRun = .Some(g)
+				(*g).nextRun = .None
+				PushGlobalRunQBatch(batch[0], g, half + 1)
+				return
+			}
 		}
-		LinNatAtomicStoreI64(&(*p).count, (*p).count + 1)
-		SchedSpinUnlock(&(*p).lock)
+	}
+}
+
+@NoGC
+fun PushLocalRunQBatch(runqIdx: I64, bHead: *RtNatCoro, bTail: *RtNatCoro, bCount: I64) {
+	unsafe {
+		_ = bTail
+		_ = bCount
+		var cur: ?*RtNatCoro = .Some(bHead)
+		for true {
+			let c = match cur {
+				.Some(node) => node
+				.None => break
+			}
+			cur = (*c).nextRun
+			(*c).nextRun = .None
+			PushLocalRunQ(runqIdx, c)
+		}
 	}
 }
 
@@ -610,19 +651,16 @@ fun PushLocalRunQ(runqIdx: I64, g: *RtNatCoro) {
 fun PopLocalRunQ(runqIdx: I64) -> ?*RtNatCoro {
 	unsafe {
 		let p = ((&gRunQs[runqIdx]) as *RtNatRunQ)
-		if LinNatAtomicLoadI64(&(*p).count) == 0 {
-			return .None
+		for true {
+			let h = LinNatAtomicLoadI64(&(*p).head)
+			let t = (*p).tail
+			if t == h { return .None }
+			let gOpt = (*p).buf[h & RUNQ_MASK]
+			if LinNatAtomicCasI64(&(*p).head, h, h + 1) {
+				return gOpt
+			}
 		}
-		SchedSpinLock(&(*p).lock)
-		let gOpt = (*p).head
-		if let .Some(g) = gOpt {
-			(*p).head = (*g).nextRun
-			match (*p).head { .None => { (*p).tail = .None }; .Some(_) => {} }
-			(*g).nextRun = .None
-			LinNatAtomicStoreI64(&(*p).count, (*p).count - 1)
-		}
-		SchedSpinUnlock(&(*p).lock)
-		gOpt
+		.None
 	}
 }
 
@@ -634,55 +672,44 @@ fun StealFromOtherRunQ(myIdx: I64) -> ?*RtNatCoro {
 		for step < np {
 			let tidx = (myIdx + step) % np
 			let p = ((&gRunQs[tidx]) as *RtNatRunQ)
-			if LinNatAtomicLoadI64(&(*p).count) == 0 {
-				step += 1
-				continue
-			}
-			SchedSpinLock(&(*p).lock)
-			if let .Some(first) = (*p).head {
-				var toSteal = ((*p).count + 1) / 2
-				if toSteal < 1 { toSteal = 1 }
-				if toSteal > 64 { toSteal = 64 }
-				(*p).head = (*first).nextRun
-				(*first).nextRun = .None
-				var stolen: I64 = 1
-				var bHead: ?*RtNatCoro = .None
-				var bTail: ?*RtNatCoro = .None
-				for stolen < toSteal {
-					let c = match (*p).head {
-						.Some(node) => node
-						.None => break
+			for true {
+				let h = LinNatAtomicLoadI64(&(*p).head)
+				let t = LinNatAtomicLoadI64(&(*p).tail)
+				var n = t - h
+				n = n - (n / 2)
+				if n <= 0 { break }
+				if n > 64 { n = 64 }
+				var batch: Array[*RtNatCoro, 64] = Array.Zero()
+				var si: I64 = 0
+				var ok = true
+				for si < n {
+					match (*p).buf[(h + si) & RUNQ_MASK] {
+						.Some(c) => { batch[si] = c }
+						.None => { ok = false; break }
 					}
-					(*p).head = (*c).nextRun
-					(*c).nextRun = .None
-					if let .Some(bt) = bTail {
-						(*bt).nextRun = .Some(c)
-						bTail = .Some(c)
-					} else {
-						bHead = .Some(c)
-						bTail = .Some(c)
-					}
-					stolen += 1
+					si += 1
 				}
-				match (*p).head { .None => { (*p).tail = .None }; .Some(_) => {} }
-				LinNatAtomicStoreI64(&(*p).count, (*p).count - stolen)
-				SchedSpinUnlock(&(*p).lock)
-				if let .Some(bh) = bHead {
-					if let .Some(bt) = bTail {
-						if let .Some(m) = gTlsCurWorker {
-							if (*m).runqIdx >= 0 {
-								PushLocalRunQBatch((*m).runqIdx, bh, bt, stolen - 1)
-							} else {
-								PushLocalRunQBatch(myIdx, bh, bt, stolen - 1)
+				if !ok { continue }
+				if LinNatAtomicCasI64(&(*p).head, h, h + n) {
+					if n > 1 {
+						var k: I64 = 1
+						let ownerIdx = if let .Some(m) = gTlsCurWorker { (*m).runqIdx } else { -1 }
+						if ownerIdx >= 0 {
+							for k < n {
+								PushLocalRunQ(ownerIdx, batch[k])
+								k += 1
 							}
 						} else {
-							PushLocalRunQBatch(myIdx, bh, bt, stolen - 1)
+							for k < n - 1 {
+								(*batch[k]).nextRun = .Some(batch[k + 1])
+								k += 1
+							}
+							PushGlobalRunQBatch(batch[1], batch[n - 1], n - 1)
 						}
 					}
+					return .Some(batch[0])
 				}
-				return .Some(first)
 			}
-			SchedSpinUnlock(&(*p).lock)
 			step += 1
 		}
 		.None
@@ -1009,6 +1036,64 @@ fun EnqueueCoroEx(g: *RtNatCoro, preferRunnext: Bool) {
 @NoGC
 fun EnqueueCoro(g: *RtNatCoro) {
 	EnqueueCoroEx(g, false)
+}
+
+/// Batch-enqueues `count` runnable coroutines (Go `injectglist` style): puts the first
+/// non-main coro directly into the current worker's `runnext` slot (zero lock, zero wake),
+/// pushes the rest to the local/global run queue, and wakes only `min(extra, idleWorkers)` workers.
+@NoGC
+fun EnqueueCoroBatch(coros: **RtNatCoro, count: I64) {
+	if count <= 0 { return }
+	unsafe {
+		var i: I64 = 0
+		var needWake: I64 = 0
+		let mOpt = gTlsCurWorker
+		var localIdx: I64 = -1
+		if let .Some(m) = mOpt {
+			localIdx = (*m).runqIdx
+		}
+		for i < count {
+			let g = *(coros + i)
+			LinNatAtomicStoreI64(&(*g).status, CORO_RUNNABLE)
+			if (*g).isMainCoro != 0 {
+				PushGlobalRunQ(g)
+				i += 1
+				continue
+			}
+			if i == 0 && localIdx >= 0 {
+				if let .Some(m) = mOpt {
+					let prevOpt = (*m).runnext
+					(*m).runnext = .Some(g)
+					if let .Some(prev) = prevOpt {
+						if (*prev).isMainCoro != 0 {
+							PushGlobalRunQ(prev)
+						} else {
+							PushLocalRunQ(localIdx, prev)
+							needWake += 1
+						}
+					}
+					i += 1
+					continue
+				}
+			}
+			if localIdx >= 0 {
+				PushLocalRunQ(localIdx, g)
+			} else {
+				PushGlobalRunQ(g)
+			}
+			needWake += 1
+			i += 1
+		}
+		var w: I64 = 0
+		let maxW = if needWake > 8 { 8 } else { needWake }
+		for w < maxW {
+			if LinNatAtomicLoadI64(&gParkedWorkers) <= 0 && LinNatAtomicLoadI64(&gNetpollPollerParked) == 0 {
+				break
+			}
+			WakeIdleWorker()
+			w += 1
+		}
+	}
 }
 
 @NoGC
@@ -1538,11 +1623,9 @@ fun WorkerUnparkSelf(m: *RtNatWorker) {
 			}
 			if LinNatAtomicCasI64(&(*m).isParked, 1, 0) {
 				_ = SchedAtomicAddI64(&gParkedWorkers, -1)
-				_ = SchedAtomicAddI64(&gNetpollPollerParked, 1)
 				if LinNatAtomicLoadI64(&gStwRequested) == 0 {
 					_ = NatNetpollPoll(waitMs)
 				}
-				_ = SchedAtomicAddI64(&gNetpollPollerParked, -1)
 			}
 			true
 		}
@@ -1832,7 +1915,7 @@ fun EnsureSchedStarted() {
 
 		var pi: I64 = 0
 		for pi < nPs {
-			gRunQs[pi] = RtNatRunQ{ id: pi; lock: 0; head: .None; tail: .None; count: 0 }
+			gRunQs[pi] = RtNatRunQ{ id: pi; head: 0; tail: 0; buf: Array.Zero() }
 			gRunQOwner[pi] = pi
 			pi += 1
 		}
@@ -2378,6 +2461,9 @@ pub fun LinChanSendRes(chPtr: *RtChannel, val: *CVoid) -> Bool {
 		var tail = (*chPtr).head + (*chPtr).count
 		if tail >= cap { tail -= cap }
 		let dst = (*chPtr).buf + esz * tail
+		if LinNatAtomicLoadI64(&gGcPhase) != GC_IDLE && (*chPtr).elemKind != ELEM_RAW {
+			LinGcWriteBarrierChan(chPtr, val)
+		}
 		if esz == 8 {
 			*((dst as *U64)) = *((val as *U64))
 		} else {
@@ -2419,6 +2505,9 @@ pub fun LinChanTrySend(chPtr: *RtChannel, val: *CVoid) -> CInt {
 		var tail = (*chPtr).head + (*chPtr).count
 		if tail >= cap { tail -= cap }
 		let dst = (*chPtr).buf + esz * tail
+		if LinNatAtomicLoadI64(&gGcPhase) != GC_IDLE && (*chPtr).elemKind != ELEM_RAW {
+			LinGcWriteBarrierChan(chPtr, val)
+		}
 		if esz == 8 {
 			*((dst as *U64)) = *((val as *U64))
 		} else {
@@ -2902,6 +2991,12 @@ pub fun LinTaskSpawnTraced(fn: CFunc[(*CVoid, ?*CVoid) -> Unit], env: *CVoid, re
 			waitHead: .None
 			waitTail: .None
 		}
+		if LinNatAtomicLoadI64(&gGcPhase) != GC_IDLE {
+			LinGcWriteBarrier((0 as I64) as **CVoid, env)
+			if let .Some(rp) = resPtr {
+				LinGcWriteBarrier((0 as I64) as **CVoid, rp)
+			}
+		}
 		(*cg).gcInhibit = LinRtGcInhibitGet() - (1 as CInt)
 		LinRtGcInhibitSet((*cg).gcInhibit)
 
@@ -2926,6 +3021,9 @@ pub fun LinTaskSpawnDetached(fn: CFunc[(*CVoid, ?*CVoid) -> Unit], env: *CVoid) 
 		(*g).task = .None
 		(*g).detachedFn = .Some(fn)
 		(*g).detachedEnv = .Some(env)
+		if LinNatAtomicLoadI64(&gGcPhase) != GC_IDLE {
+			LinGcWriteBarrier((0 as I64) as **CVoid, env)
+		}
 		InitCoroStackCtx(g)
 		EnqueueCoro(g)
 	}
