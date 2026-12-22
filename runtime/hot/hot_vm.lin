@@ -86,11 +86,35 @@ struct HotModuleSnapshot {
 	pub vtableAddrs: List[I64]
 }
 
+struct HotDispatchState {
+	pub active: ^HotModuleSnapshot
+	pub fallbackByFunc: Map[I64, ^HotModuleSnapshot]
+}
+
 struct HotStateBox {
-	pub activeSnap: ^HotModuleSnapshot
-	pub snapPtr: atomic.Ptr[HotModuleSnapshot]
-	pub retiredSnaps: List[^HotModuleSnapshot]
+	pub state: ^HotDispatchState
+	pub statePtr: atomic.Ptr[HotDispatchState]
+	pub retiredStates: List[^HotDispatchState]
 	pub cReloadCb: ?ffi.CFunc[(U64, I64) -> Unit]
+}
+
+fun BuildFallbackMap(prev: ^HotDispatchState, nextActive: ^HotModuleSnapshot) -> Map[I64, ^HotModuleSnapshot] {
+	let out: Map[I64, ^HotModuleSnapshot] = [:]
+	for fid in (*prev).fallbackByFunc.Keys() {
+		if !(*nextActive).hasModule || !(*nextActive).funcIdToBcIdx.Has(fid) {
+			if let .Some(snap) = (*prev).fallbackByFunc.Get(fid) {
+				out.Set(fid, snap)
+			}
+		}
+	}
+	if (*prev).active.hasModule {
+		for fid in (*prev).active.funcIdToBcIdx.Keys() {
+			if !(*nextActive).hasModule || !(*nextActive).funcIdToBcIdx.Has(fid) {
+				out.Set(fid, (*prev).active)
+			}
+		}
+	}
+	out
 }
 
 fun EmptySnapshot() -> HotModuleSnapshot {
@@ -132,16 +156,20 @@ fun HotState() -> *HotStateBox {
 		}
 		if gHotStateInit.CompareExchange(0, 1) {
 			let snap = box EmptySnapshot()
-			var snapRaw: ?*HotModuleSnapshot = .None
-			fixed (snap) {
-				snapRaw = .Some(snap.AsPtr())
+			let initState = box HotDispatchState{
+				active: snap
+				fallbackByFunc: [:]
 			}
-			var initSnapPtr: atomic.Ptr[HotModuleSnapshot] = atomic.Ptr.Null()
-			initSnapPtr.Store(snapRaw)
+			var stateRaw: ?*HotDispatchState = .None
+			fixed (initState) {
+				stateRaw = .Some(initState.AsPtr())
+			}
+			var initStatePtr: atomic.Ptr[HotDispatchState] = atomic.Ptr.Null()
+			initStatePtr.Store(stateRaw)
 			let b = box HotStateBox{
-				activeSnap: snap
-				snapPtr: initSnapPtr
-				retiredSnaps: []
+				state: initState
+				statePtr: initStatePtr
+				retiredStates: []
 				cReloadCb: .None
 			}
 			fixed (b) {
@@ -987,22 +1015,36 @@ unsafe fun LinHotDispatch(funcId: I64, argsPtr: *I64, argCount: I64) -> I64 {
 	unsafe {
 		_ = gHotActiveDispatchers.FetchAdd(1)
 		defer { _ = gHotActiveDispatchers.FetchSub(1) }
-		let snapOpt = (*st).snapPtr.Load()
-		let snap = match snapOpt {
+		atomic.Fence()
+		let dsOpt = (*st).statePtr.Load()
+		let ds = match dsOpt {
 			.Some(p) => p
 			.None => return 0
 		}
-		if !(*snap).hasModule || !(*snap).funcIdToBcIdx.Has(funcId) {
+		// If a concurrent RevertAll or unpatching LoadPatch swapped out `active` after the
+		// caller already observed a non-zero patch table entry in the prologue, fall back to
+		// the last valid snapshot for `funcId` instead of returning a bogus 0.
+		let targetRef: ^HotModuleSnapshot = if (*ds).active.hasModule && (*ds).active.funcIdToBcIdx.Has(funcId) {
+			(*ds).active
+		} else {
+			match (*ds).fallbackByFunc.Get(funcId) {
+				.Some(fb) => fb
+				.None => return 0
+			}
+		}
+		if !(*targetRef).hasModule || !(*targetRef).funcIdToBcIdx.Has(funcId) {
 			return 0
 		}
-		let bcIdx = (*snap).funcIdToBcIdx.GetOr(funcId, -1)
+		let bcIdx = (*targetRef).funcIdToBcIdx.GetOr(funcId, -1)
 		let args: List[I64] = List[I64].WithCapacity(if argCount > 0 { argCount } else { 0 })
 		var i = 0
 		for i < argCount {
 			args.Push(*(argsPtr + i))
 			i += 1
 		}
-		ExecBcFunc(snap, bcIdx, args)
+		fixed (targetRef) {
+			ExecBcFunc(targetRef.AsPtr(), bcIdx, args)
+		}
 	}
 }
 
@@ -1235,15 +1277,18 @@ fun ApplyPatchPtr(dataPtr: *U8, dataLen: I64) -> HotApplyResult {
 				vtableAddrs: vtableAddrs
 			}
 
-			// Retire previous snapshot safely without leaking global GC pins
-			let prevSnap = (*st).activeSnap
-			if (*prevSnap).hasModule {
-				(*st).retiredSnaps.Push(prevSnap)
+			// Retire previous dispatch state safely without leaking global GC pins,
+			// preserving fallback snapshots for any function unpatched by this swap.
+			let prevState = (*st).state
+			let newState = box HotDispatchState{
+				active: newSnap
+				fallbackByFunc: BuildFallbackMap(prevState, newSnap)
 			}
-			(*st).activeSnap = newSnap
+			(*st).retiredStates.Push(prevState)
+			(*st).state = newState
 			atomic.Fence()
-			fixed (newSnap) {
-				(*st).snapPtr.Store(.Some(newSnap.AsPtr()))
+			fixed (newState) {
+				(*st).statePtr.Store(.Some(newState.AsPtr()))
 			}
 			atomic.Fence()
 
@@ -1258,9 +1303,9 @@ fun ApplyPatchPtr(dataPtr: *U8, dataLen: I64) -> HotApplyResult {
 			}
 			atomic.Fence()
 
-			// Reclaim retired snapshots once no dispatcher is reading an older snapshot
-			if gHotActiveDispatchers.Load() == 0 && (*st).retiredSnaps.Len() > 0 {
-				(*st).retiredSnaps.Clear()
+			// Reclaim retired states once no dispatcher is reading an older state
+			if gHotActiveDispatchers.Load() == 0 && (*st).retiredStates.Len() > 0 {
+				(*st).retiredStates.Clear()
 			}
 
 			(*outBox).patchedFuncs = patchedFuncs
@@ -1380,18 +1425,20 @@ fun LinHotRevertAllC() {
 			}
 			atomic.Fence()
 			let emptySnap = box EmptySnapshot()
-			let prevSnap = (*st).activeSnap
-			if (*prevSnap).hasModule {
-				(*st).retiredSnaps.Push(prevSnap)
+			let prevState = (*st).state
+			let emptyState = box HotDispatchState{
+				active: emptySnap
+				fallbackByFunc: BuildFallbackMap(prevState, emptySnap)
 			}
-			(*st).activeSnap = emptySnap
+			(*st).retiredStates.Push(prevState)
+			(*st).state = emptyState
 			atomic.Fence()
-			fixed (emptySnap) {
-				(*st).snapPtr.Store(.Some(emptySnap.AsPtr()))
+			fixed (emptyState) {
+				(*st).statePtr.Store(.Some(emptyState.AsPtr()))
 			}
 			atomic.Fence()
-			if gHotActiveDispatchers.Load() == 0 && (*st).retiredSnaps.Len() > 0 {
-				(*st).retiredSnaps.Clear()
+			if gHotActiveDispatchers.Load() == 0 && (*st).retiredStates.Len() > 0 {
+				(*st).retiredStates.Clear()
 			}
 		}
 	})
@@ -1403,8 +1450,9 @@ fun LinHotActivePatchIdC() -> U64 {
 	unsafe {
 		_ = gHotActiveDispatchers.FetchAdd(1)
 		defer { _ = gHotActiveDispatchers.FetchSub(1) }
-		match (*st).snapPtr.Load() {
-			.Some(p) => (*p).patchId
+		atomic.Fence()
+		match (*st).statePtr.Load() {
+			.Some(p) => (*p).active.patchId
 			.None => 0 as U64
 		}
 	}
@@ -1416,8 +1464,9 @@ fun LinHotIsPatchedC(funcId: I64) -> Bool {
 	unsafe {
 		_ = gHotActiveDispatchers.FetchAdd(1)
 		defer { _ = gHotActiveDispatchers.FetchSub(1) }
-		match (*st).snapPtr.Load() {
-			.Some(p) => (*p).hasModule && (*p).funcIdToBcIdx.Has(funcId)
+		atomic.Fence()
+		match (*st).statePtr.Load() {
+			.Some(p) => (*p).active.hasModule && (*p).active.funcIdToBcIdx.Has(funcId)
 			.None => false
 		}
 	}
