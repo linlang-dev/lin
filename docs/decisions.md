@@ -90,7 +90,8 @@
 | 基础 ABI、无托管分配与排序下沉至 `core.{ffi,alloc,sort}` | 将 `C*` 标量、`Allocator` 与排序绑定在带 GC 的 `std` 内 | 保证 `--bare` 裸机与 `@NoGC` 代码零依赖复用基础 ABI、固定缓冲分配与无闭包 Introsort |
 | `core.sync` 保持 `var self`，`std.sync` 使用 `self` | 全部统一为 `self` 或 `var self` | `core.sync.{SpinLock,OnceFlag}` 为原地内嵌原子值类型，`var self` 防值拷贝锁失效；`std.sync.{Once,Lazy,RwLock}` 持有 `^T` 堆句柄，`self` 即可共享同步 |
 | `List[T].Pop(var self) -> ?T` 返回可空类型 | 空列表 `Pop() -> T` 直接 `panic` | 与 `core.buf.FixedVec.Pop` 及集合安全查询语义一致，避免盲目出栈触发运行期崩溃 |
-| `std.bytes` 保留并扩充为 `Slice[U8]` 算法与自动压缩 `Buffer` | 删除 `std.bytes` 或仅保留薄缓冲包装 | 为字节切片提供与 `std.strings` 对称的零拷贝算法，并通过 `core.mem.Move` 控制缓冲内存上界 |
+| `std.bytes` 保留并扩充为 `def Slice[U8]` 扩展算法、`bytes.Join` 与自动压缩 `Buffer` | 删除 `std.bytes`、顶层 `bytes.*` 包装函数或同义双轨 | 为字节切片提供与 `std.strings`（`def String`）对称的零拷贝扩展方法（判等由语言原生 `Slice[T]` 值语义 `==`/`Eq` 承担），并通过 `core.mem.Move` 控制缓冲内存上界 |
+| 标准库方法 vs 顶层函数按 4 原则划界（语义归属权、主语不对称性、符号习惯、单一主扩展源且绝不双轨） | 全部堆成内置类型扩展方法（如 `4.2.Atan()`、`bs.Sha256()`）或全部退回顶层函数 | 固有操作归 `def Type`（每内置类型至多 1 个主扩展模块），外部协议/I/O、对称参数（`Join`/`Copy`/`Atan2`）与数学前缀算子（`math.*`）归模块自由函数，同一能力绝不保留双轨别名 |
 | `std.json` 采用 `Map[String, JsonValue]` 与默认严格校验 | `List[JsonEntry]`、允许重复键、宽松 UTF-8 与无深度上限 | `O(1)` 键查找且消除键序歧义；默认拒绝重复键、非法 UTF-8 与超深嵌套（`maxDepth = 128`），并统一复用 `core.math.ParseF64` |
 | `std.http` 收敛为纯 HTTP/1.1 栈并抽离 `Transport` | 内置 `curl` 子进程 HTTPS 或耦合 `std.runtime` pprof 接口 | 消除外部进程注入与非跨平台依赖，以严格状态机防走私/注入，TLS 留给社区实现 `Transport` |
 | 移除 `std.cli` 与 `std.log` | 在标准库内维护半成品参数解析与全局日志框架 | 领域偏好分化且易产生生态碎片，标准库聚焦跨平台基础原语，CLI 解析与日志框架交由社区包 |
