@@ -295,9 +295,9 @@ PrimaryType = TypeName [ "[" TypeArgList "]" ]
 ### 4.2 基础标量与 `Unit`
 
 - **布尔**：`Bool`（`true` / `false`）。
-- **有符号整数**：`I8`、`I16`、`I32`、`I64`、`ISize`（指针宽度，32 或 64 位）。
-- **无符号整数**：`U8`、`U16`、`U32`、`U64`、`USize`（指针宽度，32 或 64 位）。
-- **浮点**：`F32`（IEEE-754 单精度）、`F64`（IEEE-754 双精度）。
+- **有符号整数**：`I8`、`I16`、`I32`、`I64`、`ISize`（指针宽度，32 或 64 位）；均内建关联常量 `MIN`、`MAX`（如 `I64.MAX`、`ISize.MIN`）。
+- **无符号整数**：`U8`、`U16`、`U32`、`U64`、`USize`（指针宽度，32 或 64 位）；均内建关联常量 `MIN`、`MAX`（如 `U64.MAX`、`USize.MAX`）。
+- **浮点**：`F32`（IEEE-754 单精度）、`F64`（IEEE-754 双精度）；均内建关联常量 `MIN`、`MAX`、`EPSILON`。
 - **字符**：`Char`（32 位 Unicode 标量值）。
 - **单元类型**：`Unit`（唯一值 `.()` / `.{}`）。
 - **平台 C ABI 整数**（`core.ffi`）：`CVoid`、`CChar`、`CShort`、`CUShort`、`CInt`、`CUInt`、`CLong`、`CULong`、`CLongLong`、`CULongLong`、`CSize`、`CSSize`（按目标 ABI LLP64/LP64 映射原生宽度）。
@@ -847,7 +847,7 @@ AttrArg  = [ ident ":" ] Expr .
 - **语言联动核心类型**：`List[T]`、`Map[K, V]`、`Set[T]`（轻量值句柄、引用语义；键类型需满足 `Eq` + `Hash`）、`StringBuilder`、`Seq[T]`、`MutListView[T]`、`Iter[T]`、`ReadSeq[T]`、`MutSeq[T]: ReadSeq[T]`、`Close`、`ToString`、`Eq`、`Ord`、`Hash`（`Ordering`/`TargetOS`/`TargetArch`/`BuildMode` 实现 `@NoGC Hash`）。
 - **`core.*`（零 OS、零 GC、支持 `--bare` 与 WASM）**：
   - `core.ffi`（`CChar`..`CVoid`、`CFunc[F]`、`CStr`）、`core.alloc`（`Allocator`、`FixedBufferAllocator`、`TryAllocOne`/`TryAllocArray`/`FreeOne`/`FreeArray`）、`core.sort`（无闭包 `@NoGC` 迭代 Introsort 与二分查找：`IsSorted*`/`BinarySearch*` 基于 `ReadSeq[T]`，`Sort*`/`Reverse` 基于 `MutSeq[T]`）。
-  - `core.embed.Fs`（`@Embed` 只读 LEF2 归档）、`core.bits`（SWAR 位计数、LE/BE 字节序读写与 `Checked*`/`Saturating*` 算术）、`core.math`（统一 IEEE-754 `@NoGC` `ParseF64`/`FormatF64` 与防 WASM32 Trap 数学函数）、`core.mem`、`core.fmt`（`ByteWriter`、`FixedBuf` 与 `WriteString`）、`core.sync`（`SpinLock`、`OnceFlag`，保持 `var self` + `Abort(var self)`）、`core.atomic`、`core.arch`、`core.mmio`（8/16/32/64 位 `Reg*`/`RoReg*`/`WoReg*`，`FromAddr`）、`core.buf`（`RingBuf`、`FixedVec[T]: MutSeq[T]`）、`core.simd`（运算符 Trait）与 `core.hint`。
+  - `core.embed.Fs`（`@Embed` 只读 LEF2 归档）、`core.bits`（SWAR 位计数与 LE/BE 字节序读写）、`core.math`（统一 IEEE-754 `@NoGC` `ParseF64`/`FormatF64`、防 WASM32 Trap 数学函数及 `I64`/`U64`/`USize` `Checked*`/`Saturating*` 扩展方法）、`core.mem`、`core.fmt`（`ByteWriter`、`FixedBuf` 与 `WriteString`）、`core.sync`（`SpinLock`、`OnceFlag`，保持 `var self` + `Abort(var self)`）、`core.atomic`、`core.arch`、`core.mmio`（8/16/32/64 位 `Reg*`/`RoReg*`/`WoReg*`，`FromAddr`）、`core.buf`（`RingBuf`、`FixedVec[T]: MutSeq[T]`）、`core.simd`（运算符 Trait）与 `core.hint`。
 - **`std.*`（应用级标准库；只读字节入参统一 `Slice[U8]`，长度/索引统一 `I64`，结构化错误取代 `! String` 与哨兵值；`0.20.0` 已移除 `std.cli` 与 `std.log`）**：
   - `std.prelude`：`List.Pop(var self) -> ?T`、`List.{AsSlice, Cap}`、`*.IsEmpty()`、`{List, Map, Set, StringBuilder}.{WithCapacity, Reserve, Clear}`、`StringBuilder.AppendSlice(Slice[U8])`、`String.FromBytes(Slice[U8])`、`String.Chars()`、`Mutex.With[R](self, (^T) -> R) -> R`（已移除 `SortRange`）。
   - `std.strings`：`Char.FromCode(U32) -> ?Char`；标量严格 `Parse(String) -> ?T`（不做隐式 `Trim()`）；`IndexOf`/`LastIndexOf -> ?I64`、`ToAsciiLower`/`ToAsciiUpper`、`String.Join(Slice[String], sep)`、`Split("")` 按 UTF-8 码点切分。

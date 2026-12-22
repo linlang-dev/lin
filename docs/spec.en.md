@@ -295,9 +295,9 @@ Thus `?T ! E` parses as `(?T) ! E`, `T ! ?E` as `T ! (?E)`, and `(A) -> B ! C` a
 ### 4.2 Primitive Scalars and `Unit`
 
 - **Boolean**: `Bool` (`true`, `false`).
-- **Signed integers**: `I8`, `I16`, `I32`, `I64`, `ISize` (pointer width, 32 or 64 bits).
-- **Unsigned integers**: `U8`, `U16`, `U32`, `U64`, `USize` (pointer width, 32 or 64 bits).
-- **Floating-point**: `F32` (IEEE-754 binary32), `F64` (IEEE-754 binary64).
+- **Signed integers**: `I8`, `I16`, `I32`, `I64`, `ISize` (pointer width, 32 or 64 bits); each provides built-in associated constants `MIN` and `MAX` (e.g. `I64.MAX`, `ISize.MIN`).
+- **Unsigned integers**: `U8`, `U16`, `U32`, `U64`, `USize` (pointer width, 32 or 64 bits); each provides built-in associated constants `MIN` and `MAX` (e.g. `U64.MAX`, `USize.MAX`).
+- **Floating-point**: `F32` (IEEE-754 binary32), `F64` (IEEE-754 binary64); each provides built-in associated constants `MIN`, `MAX`, and `EPSILON`.
 - **Character**: `Char` (32-bit Unicode scalar value).
 - **Unit**: `Unit` (sole value `.()` / `.{}`).
 - **C ABI types** (`core.ffi`): `CVoid`, `CChar`, `CShort`, `CUShort`, `CInt`, `CUInt`, `CLong`, `CULong`, `CLongLong`, `CULongLong`, `CSize`, `CSSize` (mapped to native target ABI width).
@@ -847,7 +847,7 @@ The following types and packages from `core` / `std` integrate directly with lan
 - **Language-integrated core types**: `List[T]`, `Map[K, V]`, `Set[T]` (lightweight value handles with reference semantics; keys require `Eq` + `Hash`), `StringBuilder`, `Seq[T]`, `MutListView[T]`, `Iter[T]`, `ReadSeq[T]`, `MutSeq[T]: ReadSeq[T]`, `Close`, `ToString`, `Eq`, `Ord`, `Hash` (`Ordering`/`TargetOS`/`TargetArch`/`BuildMode` implement `@NoGC Hash`).
 - **`core.*` (zero-OS, zero-GC, `--bare` and WASM compatible)**:
   - `core.ffi` (`CChar`..`CVoid`, `CFunc[F]`, `CStr`), `core.alloc` (`Allocator`, `FixedBufferAllocator`, `TryAllocOne`/`TryAllocArray`/`FreeOne`/`FreeArray`), `core.sort` (closure-free `@NoGC` iterative Introsort and binary search: `IsSorted*`/`BinarySearch*` over `ReadSeq[T]`, `Sort*`/`Reverse` over `MutSeq[T]`, replacing removed `std.prelude.SortRange`).
-  - `core.embed.Fs` (`@Embed` read-only LEF2 archive), `core.bits` (SWAR bit counts, LE/BE endian read/write, `Checked*`/`Saturating*` integer arithmetic), `core.math` (unified `@NoGC` IEEE-754 `ParseF64`/`FormatF64` kernel and WASM32-trap-safe math functions), `core.mem`, `core.fmt` (`ByteWriter`, `FixedBuf`, and `WriteString` replacing `WriteStr`), `core.sync` (`SpinLock`, `OnceFlag`, keeping `var self` + `Abort(var self)`), `core.atomic`, `core.arch`, `core.mmio` (8/16/32/64-bit `Reg*`/`RoReg*`/`WoReg*`, `FromAddr`), `core.buf` (`RingBuf`, `FixedVec[T]: MutSeq[T]`), `core.simd` (operator traits), and `core.hint`.
+  - `core.embed.Fs` (`@Embed` read-only LEF2 archive), `core.bits` (SWAR bit counts and LE/BE endian read/write), `core.math` (unified `@NoGC` IEEE-754 `ParseF64`/`FormatF64` kernel, WASM32-trap-safe math functions, and `I64`/`U64`/`USize` `Checked*`/`Saturating*` extension methods), `core.mem`, `core.fmt` (`ByteWriter`, `FixedBuf`, and `WriteString` replacing `WriteStr`), `core.sync` (`SpinLock`, `OnceFlag`, keeping `var self` + `Abort(var self)`), `core.atomic`, `core.arch`, `core.mmio` (8/16/32/64-bit `Reg*`/`RoReg*`/`WoReg*`, `FromAddr`), `core.buf` (`RingBuf`, `FixedVec[T]: MutSeq[T]`), `core.simd` (operator traits), and `core.hint`.
 - **`std.*` (application-level standard library; read-only byte inputs take `Slice[U8]`, lengths/indices use `I64`, structured errors replace `! String` and sentinels; `std.cli` and `std.log` removed in `0.20.0`)**:
   - `std.prelude`: `List.Pop(var self) -> ?T`, `List.{AsSlice, Cap}`, `*.IsEmpty()`, `{List, Map, Set, StringBuilder}.{WithCapacity, Reserve, Clear}`, `StringBuilder.AppendSlice(Slice[U8])`, `String.FromBytes(Slice[U8])`, `String.Chars()`, `Mutex.With[R](self, (^T) -> R) -> R` (`SortRange` removed).
   - `std.strings`: `Char.FromCode(U32) -> ?Char`; strict scalar `Parse(String) -> ?T` (no implicit `Trim()`); `IndexOf`/`LastIndexOf -> ?I64`, `ToAsciiLower`/`ToAsciiUpper`, `String.Join(Slice[String], sep)`, `Split("")` by UTF-8 codepoints.
