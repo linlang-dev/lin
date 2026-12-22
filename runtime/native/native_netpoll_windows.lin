@@ -1,0 +1,391 @@
+// Windows IOCP asynchronous netpoller.
+
+@file:When(BuildTarget.OS == .Windows)
+
+// --- Windows IOCP Implementation ---
+
+@Extern("CreateIoCompletionPort", lib: "kernel32")
+unsafe fun WinCreateIoCompletionPort(fileHandle: *CVoid, existingPort: ?*CVoid, completionKey: U64, numThreads: U32) -> ?*CVoid
+
+@Extern("GetQueuedCompletionStatusEx", lib: "kernel32")
+unsafe fun WinGetQueuedCompletionStatusEx(port: *CVoid, entries: *WinOverlappedEntry, count: U32, numRemoved: *U32, millis: U32, alertable: CInt) -> CInt
+
+@Extern("RtlNtStatusToDosError", lib: "ntdll")
+unsafe fun WinRtlNtStatusToDosError(status: U32) -> U32
+
+@Extern("PostQueuedCompletionStatus", lib: "kernel32")
+unsafe fun WinPostQueuedCompletionStatus(port: *CVoid, bytes: U32, key: U64, overlapped: ?*CVoid) -> CInt
+
+@Extern("SetFileCompletionNotificationModes", lib: "kernel32")
+unsafe fun WinSetFileCompletionNotificationModes(handle: *CVoid, flags: U8) -> CInt
+
+@Extern("CancelIoEx", lib: "kernel32")
+unsafe fun WinCancelIoEx(handle: *CVoid, overlapped: ?*CVoid) -> CInt
+
+@Extern("GetLastError", lib: "kernel32")
+unsafe fun WinGetLastError() -> U32
+
+@Extern("WSARecv", lib: "ws2_32")
+unsafe fun WinWSARecv(s: USize, bufs: *CVoid, bufCount: U32, bytesRecvd: *U32, flags: *U32, overlapped: *CVoid, compRoutine: ?*CVoid) -> CInt
+
+@Extern("WSASend", lib: "ws2_32")
+unsafe fun WinWSASend(s: USize, bufs: *CVoid, bufCount: U32, bytesSent: *U32, flags: U32, overlapped: *CVoid, compRoutine: ?*CVoid) -> CInt
+
+@Extern("WSARecvFrom", lib: "ws2_32")
+unsafe fun WinWSARecvFrom(s: USize, bufs: *CVoid, bufCount: U32, bytesRecvd: *U32, flags: *U32, from: *CVoid, fromLen: *CInt, overlapped: *CVoid, compRoutine: ?*CVoid) -> CInt
+
+@Extern("WSASendTo", lib: "ws2_32")
+unsafe fun WinWSASendTo(s: USize, bufs: *CVoid, bufCount: U32, bytesSent: *U32, flags: U32, toAddr: *CVoid, toLen: CInt, overlapped: *CVoid, compRoutine: ?*CVoid) -> CInt
+
+@Extern("WSAGetLastError", lib: "ws2_32")
+unsafe fun WinWSAGetLastError() -> CInt
+
+@ReprC
+struct WinOverlappedEntry {
+	pub lpCompletionKey: U64
+	pub lpOverlapped: ?*CVoid
+	pub ovInternal: U64
+	pub dwNumberOfBytesTransferred: U32
+	pub pad: U32
+}
+
+@ReprC
+struct WinWsaBuf {
+	pub len: U32
+	pub pad: U32
+	pub buf: *U8
+}
+
+@ReprC
+struct NatIocpOp {
+	pub ovInternal: U64
+	pub ovInternalHigh: U64
+	pub ovOffset: U64
+	pub ovEvent: ?*CVoid
+	pub slot: NatWaitSlot
+	pub bytes: U32
+	pub errCode: U32
+	pub completed: I64
+}
+
+unsafe var gIocpPort: ?*CVoid = .None
+
+@NoGC
+fun NatNetpollEnsureInit() -> Bool {
+	unsafe {
+		if LinNatAtomicLoadI64(&gNetpollActive) != 0 { return true }
+		SchedSpinLock(&gNetpollInitLock)
+		if LinNatAtomicLoadI64(&gNetpollActive) == 0 {
+			let inv = ((0xFFFFFFFFFFFFFFFF as U64) as *CVoid)
+			if let .Some(port) = WinCreateIoCompletionPort(inv, .None, 0 as U64, 0 as U32) {
+				gIocpPort = .Some(port)
+				LinNatAtomicStoreI64(&gNetpollActive, 1)
+			}
+		}
+		let ok = LinNatAtomicLoadI64(&gNetpollActive) != 0
+		SchedSpinUnlock(&gNetpollInitLock)
+		ok
+	}
+}
+
+@NoGC
+fun NatNetpollWake() {
+	unsafe {
+		if LinNatAtomicLoadI64(&gNetpollActive) != 0 {
+			if let .Some(port) = gIocpPort {
+				_ = WinPostQueuedCompletionStatus(port, 0 as U32, 0 as U64, .None)
+			}
+		}
+	}
+}
+
+@NoGC
+fun NatNetpollPoll(timeoutMs: I64) -> Bool {
+	unsafe {
+		if LinNatAtomicLoadI64(&gNetpollActive) == 0 { return false }
+		let port = match gIocpPort {
+			.Some(p) => p
+			.None => return false
+		}
+		var entries: Array[WinOverlappedEntry, 64] = Array.Zero()
+		var removed: U32 = 0 as U32
+		let curTimeout = if timeoutMs < 0 { 0 as U32 } else { timeoutMs as U32 }
+		_ = SchedAtomicAddI64(&gNetpollPollerParked, 1)
+		let ok = WinGetQueuedCompletionStatusEx(port, entries.AsPtr(), 64 as U32, &removed, curTimeout, 0 as CInt)
+		_ = SchedAtomicAddI64(&gNetpollPollerParked, -1)
+		if (ok as I64) == 0 || removed == (0 as U32) { return false }
+		var woken: Array[*RtNatCoro, 64] = Array.Zero()
+		var nWoken: I64 = 0
+		var idx: I64 = 0
+		let count = removed as I64
+		for idx < count {
+			let ent = entries[idx]
+			if let .Some(ov) = ent.lpOverlapped {
+				let op = (ov as *NatIocpOp)
+				(*op).bytes = ent.dwNumberOfBytesTransferred
+				let ntStatus = ((*op).ovInternal & 0xFFFFFFFF) as U32
+				(*op).errCode = if ntStatus == (0 as U32) { 0 as U32 } else { WinRtlNtStatusToDosError(ntStatus) }
+				SchedSpinLock(&(*op).slot.lock)
+				LinNatAtomicStoreI64(&(*op).completed, 1)
+				let prev = LinNatAtomicLoadI64(&(*op).slot.state)
+				LinNatAtomicStoreI64(&(*op).slot.state, WAIT_SLOT_READY)
+				let gOpt = (*op).slot.coro
+				(*op).slot.coro = .None
+				SchedSpinUnlock(&(*op).slot.lock)
+				if prev == WAIT_SLOT_WAITING {
+					if let .Some(g) = gOpt {
+						woken[nWoken] = g
+						nWoken += 1
+					}
+				}
+			}
+			idx += 1
+		}
+		if nWoken > 0 {
+			EnqueueCoroBatch(woken.AsPtr(), nWoken)
+			return true
+		}
+		false
+	}
+}
+
+unsafe var gIocpSkipUnsupported: I64 = 0
+
+@NoGC
+@Export("lin_netpoll_win_open")
+pub fun LinNetpollWinOpen(sock: I64) -> ?*CVoid {
+	if sock == -1 || !NatNetpollEnsureInit() { return .None }
+	unsafe {
+		let h = WinCreateIoCompletionPort((sock as U64) as *CVoid, gIocpPort, 1 as U64, 0 as U32)
+		if let .Some(_) = h {
+			// FILE_SKIP_COMPLETION_PORT_ON_SUCCESS (1) | FILE_SKIP_SET_EVENT_ON_HANDLE (2)
+			if WinSetFileCompletionNotificationModes((sock as U64) as *CVoid, 3 as U8) == (0 as CInt) {
+				LinNatAtomicStoreI64(&gIocpSkipUnsupported, 1)
+			}
+		}
+		h
+	}
+}
+
+@NoGC
+fun NewIocpOp() -> NatIocpOp {
+	NatIocpOp{
+		ovInternal: 0 as U64
+		ovInternalHigh: 0 as U64
+		ovOffset: 0 as U64
+		ovEvent: .None
+		slot: NatWaitSlot{ state: WAIT_SLOT_OPEN; lock: 0; coro: .None }
+		bytes: 0 as U32
+		errCode: 0 as U32
+		completed: 0
+	}
+}
+
+@NoGC
+fun MapWinNetpollError(err: I64) -> I64 {
+	if err == 10060 || err == 121 { return -2 } // WSAETIMEDOUT | ERROR_SEM_TIMEOUT
+	if err == 10054 || err == 64 || err == 1234 { return -3 } // WSAECONNRESET | ERROR_NETNAME_DELETED | ERROR_PORT_UNREACHABLE
+	if err == 10061 || err == 1225 { return -4 } // WSAECONNREFUSED | ERROR_CONNECTION_REFUSED
+	if err == 10058 || err == 109 || err == 232 { return -5 } // WSAESHUTDOWN | ERROR_BROKEN_PIPE | ERROR_NO_DATA
+	if err == 10004 { return -6 } // WSAEINTR
+	-1
+}
+
+@NoGC
+fun WinWaitIocpOp(sock: I64, op: *NatIocpOp, timeoutNs: I64) -> Bool {
+	unsafe {
+		if timeoutNs > 0 {
+			var timer = NatTimerNode{
+				deadlineNs: NetpollSafeDeadlineNs(LinOsNowNanos(), timeoutNs)
+				slot: &(*op).slot
+				heapIdx: -1
+				cancelled: 0
+			}
+			TimerPush(&timer)
+			NatWaitSlotWait(&(*op).slot)
+			TimerCancel(&timer)
+			// Synchronize on op->slot.lock so NatNetpollPoll has definitely unlocked
+			// before stack `op` is popped, and avoid any lost-wakeup on CancelIoEx.
+			SchedSpinLock(&(*op).slot.lock)
+			if LinNatAtomicLoadI64(&(*op).completed) == 0 {
+				(*op).slot.coro = .Some(CurCoro())
+				LinNatAtomicStoreI64(&(*op).slot.state, WAIT_SLOT_WAITING)
+				_ = WinCancelIoEx(((sock as U64) as *CVoid), .Some(op as *CVoid))
+				NatParkOnLock(.Some(&(*op).slot.lock), CORO_WAITING)
+				SchedSpinLock(&(*op).slot.lock)
+				SchedSpinUnlock(&(*op).slot.lock)
+				return true
+			} else {
+				SchedSpinUnlock(&(*op).slot.lock)
+			}
+		} else {
+			NatWaitSlotWait(&(*op).slot)
+		}
+		false
+	}
+}
+
+@NoGC
+@Export("lin_netpoll_win_cancel")
+pub fun LinNetpollWinCancel(sock: I64) {
+	if sock == -1 { return }
+	unsafe {
+		_ = WinCancelIoEx(((sock as U64) as *CVoid), .None)
+	}
+}
+
+@NoGC
+@Export("lin_netpoll_win_accept")
+pub fun LinNetpollWinAccept(listener: I64, client: I64, acceptPtr: *CVoid) -> I64 {
+	unsafe {
+		EnsureSchedStarted()
+		var op = NewIocpOp()
+		// Two sockaddr buffers (each >= sizeof(SOCKADDR_IN6) + 16 = 44B) to support both IPv4 and IPv6.
+		// A zero receive length completes on connection, even for a silent peer.
+		var addrs: Array[U8, 128] = Array.Zero()
+		var received = 0 as U32
+		let acceptEx = acceptPtr as CFunc[(USize, USize, *CVoid, U32, U32, U32, *U32, *CVoid) -> CInt]
+		let ok = acceptEx(listener as USize, client as USize, addrs.AsPtr() as *CVoid, 0 as U32, 64 as U32, 64 as U32, &received, (&op) as *CVoid)
+		if ok != (0 as CInt) {
+			if LinNatAtomicLoadI64(&gIocpSkipUnsupported) == 0 { return 0 }
+		} else if WinWSAGetLastError() != 997 {
+			return -1
+		}
+		_ = WinWaitIocpOp(listener, &op, 0)
+		if op.errCode == 0 { 0 } else { -1 }
+	}
+}
+
+@NoGC
+@Export("lin_netpoll_win_recv")
+pub fun LinNetpollWinRecv(sock: I64, buf: *U8, len: I64, timeoutNs: I64) -> I64 {
+	if sock == -1 { return -1 }
+	if len <= 0 { return 0 }
+	let clampLen = if len > 2147483647 { 2147483647 } else { len }
+	unsafe {
+		if !NatNetpollEnsureInit() { return -1 }
+		EnsureSchedStarted()
+		var op = NewIocpOp()
+		var wbuf = WinWsaBuf{ len: clampLen as U32; pad: 0 as U32; buf: buf }
+		var bytesRecvd: U32 = 0 as U32
+		var flags: U32 = 0 as U32
+		let rc = WinWSARecv(sock as USize, ((&wbuf) as *CVoid), 1 as U32, &bytesRecvd, &flags, ((&op) as *CVoid), .None)
+		if (rc as I64) == 0 {
+			if LinNatAtomicLoadI64(&gIocpSkipUnsupported) == 0 { return bytesRecvd as I64 }
+		} else {
+			let err = (WinWSAGetLastError()) as I64
+			if err != 997 { // WSA_IO_PENDING
+				return MapWinNetpollError(err)
+			}
+		}
+		let timedOut = WinWaitIocpOp(sock, &op, timeoutNs)
+		if (op.errCode as I64) != 0 {
+			if timedOut { return -2 }
+			return MapWinNetpollError(op.errCode as I64)
+		}
+		op.bytes as I64
+	}
+}
+
+@NoGC
+@Export("lin_netpoll_win_send")
+pub fun LinNetpollWinSend(sock: I64, buf: *U8, len: I64, timeoutNs: I64) -> I64 {
+	if sock == -1 { return -1 }
+	if len <= 0 { return 0 }
+	let clampLen = if len > 2147483647 { 2147483647 } else { len }
+	unsafe {
+		if !NatNetpollEnsureInit() { return -1 }
+		EnsureSchedStarted()
+		var op = NewIocpOp()
+		var wbuf = WinWsaBuf{ len: clampLen as U32; pad: 0 as U32; buf: buf }
+		var bytesSent: U32 = 0 as U32
+		let rc = WinWSASend(sock as USize, ((&wbuf) as *CVoid), 1 as U32, &bytesSent, 0 as U32, ((&op) as *CVoid), .None)
+		if (rc as I64) == 0 {
+			if LinNatAtomicLoadI64(&gIocpSkipUnsupported) == 0 { return bytesSent as I64 }
+		} else {
+			let err = (WinWSAGetLastError()) as I64
+			if err != 997 { // WSA_IO_PENDING
+				return MapWinNetpollError(err)
+			}
+		}
+		let timedOut = WinWaitIocpOp(sock, &op, timeoutNs)
+		if (op.errCode as I64) != 0 {
+			if timedOut { return -2 }
+			return MapWinNetpollError(op.errCode as I64)
+		}
+		op.bytes as I64
+	}
+}
+
+@NoGC
+@Export("lin_netpoll_win_recvfrom")
+pub fun LinNetpollWinRecvFrom(sock: I64, buf: *U8, len: I64, fromSa: *CVoid, fromLen: *CInt, timeoutNs: I64) -> I64 {
+	if sock == -1 || len < 0 { return -1 }
+	let clampLen = if len > 2147483647 { 2147483647 } else { len }
+	unsafe {
+		if !NatNetpollEnsureInit() { return -1 }
+		EnsureSchedStarted()
+		var dummy: U8 = 0 as U8
+		let ptr = if clampLen == 0 { &dummy } else { buf }
+		var op = NewIocpOp()
+		var wbuf = WinWsaBuf{ len: clampLen as U32; pad: 0 as U32; buf: ptr }
+		var bytesRecvd: U32 = 0 as U32
+		var flags: U32 = 0 as U32
+		let rc = WinWSARecvFrom(sock as USize, ((&wbuf) as *CVoid), 1 as U32, &bytesRecvd, &flags, fromSa, fromLen, ((&op) as *CVoid), .None)
+		if (rc as I64) == 0 {
+			if LinNatAtomicLoadI64(&gIocpSkipUnsupported) == 0 { return bytesRecvd as I64 }
+		} else {
+			let err = (WinWSAGetLastError()) as I64
+			if err != 997 { // WSA_IO_PENDING
+				return MapWinNetpollError(err)
+			}
+		}
+		let timedOut = WinWaitIocpOp(sock, &op, timeoutNs)
+		if (op.errCode as I64) != 0 {
+			if timedOut { return -2 }
+			return MapWinNetpollError(op.errCode as I64)
+		}
+		op.bytes as I64
+	}
+}
+
+@NoGC
+@Export("lin_netpoll_win_sendto")
+pub fun LinNetpollWinSendTo(sock: I64, buf: *U8, len: I64, toAddr: *CVoid, toLen: I64, timeoutNs: I64) -> I64 {
+	if sock == -1 || len < 0 || len > 2147483647 { return -1 }
+	unsafe {
+		if !NatNetpollEnsureInit() { return -1 }
+		EnsureSchedStarted()
+		var dummy: U8 = 0 as U8
+		let ptr = if len == 0 { &dummy } else { buf }
+		var op = NewIocpOp()
+		var wbuf = WinWsaBuf{ len: len as U32; pad: 0 as U32; buf: ptr }
+		var bytesSent: U32 = 0 as U32
+		let rc = WinWSASendTo(sock as USize, ((&wbuf) as *CVoid), 1 as U32, &bytesSent, 0 as U32, toAddr, toLen as CInt, ((&op) as *CVoid), .None)
+		if (rc as I64) == 0 {
+			if LinNatAtomicLoadI64(&gIocpSkipUnsupported) == 0 { return bytesSent as I64 }
+		} else {
+			let err = (WinWSAGetLastError()) as I64
+			if err != 997 { // WSA_IO_PENDING
+				return MapWinNetpollError(err)
+			}
+		}
+		let timedOut = WinWaitIocpOp(sock, &op, timeoutNs)
+		if (op.errCode as I64) != 0 {
+			if timedOut { return -2 }
+			return MapWinNetpollError(op.errCode as I64)
+		}
+		op.bytes as I64
+	}
+}
+
+@NoGC
+fun NatNetpollShutdown() {
+	unsafe {
+		if let .Some(port) = gIocpPort {
+			_ = WinCloseHandle(port)
+			gIocpPort = .None
+		}
+		LinNatAtomicStoreI64(&gNetpollActive, 0)
+	}
+}

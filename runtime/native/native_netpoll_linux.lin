@@ -1,0 +1,312 @@
+// Linux edge-triggered epoll asynchronous netpoller.
+
+@file:When(BuildTarget.OS == .Linux)
+
+@NoGC
+fun LinuxEpollEventStride() -> I64 {
+	if BuildTarget.ARCH == .X86_64 { return 12 }
+	16
+}
+
+@NoGC
+fun LinuxEpollDataOff() -> I64 {
+	if BuildTarget.ARCH == .X86_64 { return 4 }
+	8
+}
+
+@Extern("epoll_create1", lib: "c")
+unsafe fun LinuxEpollCreate1(flags: CInt) -> CInt
+
+@Extern("epoll_ctl", lib: "c")
+unsafe fun LinuxEpollCtl(epfd: CInt, op: CInt, fd: CInt, ev: ?*U8) -> CInt
+
+@Extern("epoll_wait", lib: "c")
+unsafe fun LinuxEpollWait(epfd: CInt, events: *U8, maxEvents: CInt, timeoutMs: CInt) -> CInt
+
+@Extern("eventfd", lib: "c")
+unsafe fun LinuxEventFd(initVal: U32, flags: CInt) -> CInt
+
+@Extern("fcntl", lib: "c")
+unsafe fun LinuxFcntl(fd: CInt, cmd: CInt, arg: CInt) -> CInt
+
+@Extern("read", lib: "c")
+unsafe fun LinuxReadFd(fd: CInt, buf: *CVoid, count: CSize) -> CSSize
+
+@Extern("write", lib: "c")
+unsafe fun LinuxWriteFd(fd: CInt, buf: *CVoid, count: CSize) -> CSSize
+
+@ReprC
+struct NatEpollDesc {
+	pub fd: I64
+	pub rdSlot: NatWaitSlot
+	pub wrSlot: NatWaitSlot
+	pub closed: I64
+	pub gen: I64
+	pub nextAll: ?*NatEpollDesc
+	pub nextFree: ?*NatEpollDesc
+}
+
+unsafe var gEpollFd: CInt = -1 as CInt
+
+unsafe var gWakeEventFd: CInt = -1 as CInt
+
+unsafe var gEpollDescLock: I64 = 0
+
+unsafe var gEpollDescAll: ?*NatEpollDesc = .None
+
+unsafe var gEpollDescFree: ?*NatEpollDesc = .None
+
+@NoGC
+fun NatNetpollEnsureInit() -> Bool {
+	unsafe {
+		if LinNatAtomicLoadI64(&gNetpollActive) != 0 { return true }
+		SchedSpinLock(&gNetpollInitLock)
+		if LinNatAtomicLoadI64(&gNetpollActive) == 0 {
+			// EPOLL_CLOEXEC = 0x80000
+			let ep = LinuxEpollCreate1(0x80000 as CInt)
+			if (ep as I64) >= 0 {
+				// EFD_NONBLOCK (0x800) | EFD_CLOEXEC (0x80000)
+				let efd = LinuxEventFd(0 as U32, 0x80800 as CInt)
+				if (efd as I64) >= 0 {
+					var ev: Array[U8, 16] = Array.Zero()
+					let evPtr = ((&ev) as *U8)
+					*((evPtr as *U32)) = 1 as U32 // EPOLLIN
+					*((evPtr + LinuxEpollDataOff()) as *U64) = 0 as U64
+					_ = LinuxEpollCtl(ep, 1 as CInt, efd, .Some(evPtr))
+					gEpollFd = ep
+					gWakeEventFd = efd
+					LinNatAtomicStoreI64(&gNetpollActive, 1)
+				}
+			}
+		}
+		let ok = LinNatAtomicLoadI64(&gNetpollActive) != 0
+		SchedSpinUnlock(&gNetpollInitLock)
+		ok
+	}
+}
+
+@NoGC
+fun NatNetpollWake() {
+	unsafe {
+		if LinNatAtomicLoadI64(&gNetpollActive) != 0 && (gWakeEventFd as I64) >= 0 {
+			var one: U64 = 1 as U64
+			_ = LinuxWriteFd(gWakeEventFd, ((&one) as *CVoid), 8 as CSize)
+		}
+	}
+}
+
+@NoGC
+fun NatNetpollPoll(timeoutMs: I64) -> Bool {
+	unsafe {
+		if LinNatAtomicLoadI64(&gNetpollActive) == 0 || (gEpollFd as I64) < 0 { return false }
+		// 64 * 16 = 1024 bytes (fits both x86_64 12B packed and aarch64 16B aligned epoll_event)
+		var evBuf: Array[U8, 1024] = Array.Zero()
+		let base = ((&evBuf) as *U8)
+		let n = (LinuxEpollWait(gEpollFd, base, 64 as CInt, timeoutMs as CInt)) as I64
+		if n <= 0 { return false }
+		let stride = LinuxEpollEventStride()
+		let dataOff = LinuxEpollDataOff()
+		var woken: Array[*RtNatCoro, 128] = Array.Zero()
+		var nWoken: I64 = 0
+		var i: I64 = 0
+		for i < n {
+			let ep = base + (i * stride)
+			let mask = (*((ep as *U32))) as I64
+			let data = *((ep + dataOff) as *U64)
+			if data == (0 as U64) {
+				var drain: U64 = 0 as U64
+				_ = LinuxReadFd(gWakeEventFd, ((&drain) as *CVoid), 8 as CSize)
+			} else {
+				let pd = ((data) as *NatEpollDesc)
+				// EPOLLIN (0x1) | EPOLLERR (0x8) | EPOLLHUP (0x10) | EPOLLRDHUP (0x2000)
+				if (mask & 0x2019) != 0 {
+					if let .Some(g) = NatWaitSlotTakeWaiter(&(*pd).rdSlot) {
+						woken[nWoken] = g
+						nWoken += 1
+					}
+				}
+				// EPOLLOUT (0x4) | EPOLLERR (0x8) | EPOLLHUP (0x10)
+				if (mask & 0x1C) != 0 {
+					if let .Some(g) = NatWaitSlotTakeWaiter(&(*pd).wrSlot) {
+						woken[nWoken] = g
+						nWoken += 1
+					}
+				}
+			}
+			i += 1
+		}
+		if nWoken > 0 {
+			EnqueueCoroBatch(woken.AsPtr(), nWoken)
+			return true
+		}
+		false
+	}
+}
+
+@NoGC
+fun AllocEpollDesc() -> *NatEpollDesc {
+	unsafe {
+		SchedSpinLock(&gEpollDescLock)
+		if let .Some(reused) = gEpollDescFree {
+			gEpollDescFree = (*reused).nextFree
+			(*reused).nextFree = .None
+			SchedSpinUnlock(&gEpollDescLock)
+			return reused
+		}
+		SchedSpinUnlock(&gEpollDescLock)
+		let pd = (c_calloc(1 as CSize, SizeOf[NatEpollDesc]() as CSize) as *NatEpollDesc)
+		if ((pd as I64) == 0) { c_abort() }
+		SchedSpinLock(&gEpollDescLock)
+		(*pd).nextAll = gEpollDescAll
+		gEpollDescAll = .Some(pd)
+		SchedSpinUnlock(&gEpollDescLock)
+		pd
+	}
+}
+
+@NoGC
+fun RecycleEpollDesc(pd: *NatEpollDesc) {
+	unsafe {
+		SchedSpinLock(&gEpollDescLock)
+		(*pd).nextFree = gEpollDescFree
+		gEpollDescFree = .Some(pd)
+		SchedSpinUnlock(&gEpollDescLock)
+	}
+}
+
+@NoGC
+@Export("lin_netpoll_unix_open")
+pub fun LinNetpollUnixOpen(fd: I64) -> ?*CVoid {
+	if fd < 0 { return .None }
+	unsafe {
+		if !NatNetpollEnsureInit() { return .None }
+		EnsureSchedStarted()
+		// F_GETFL = 3, F_SETFL = 4, O_NONBLOCK = 0x800 on Linux x86_64
+		let flags = LinuxFcntl(fd as CInt, 3 as CInt, 0 as CInt)
+		if (flags as I64) >= 0 {
+			_ = LinuxFcntl(fd as CInt, 4 as CInt, ((flags as I64) | 0x800) as CInt)
+		}
+		let pd = AllocEpollDesc()
+		(*pd).fd = fd
+		NatWaitSlotInit(&(*pd).rdSlot)
+		NatWaitSlotInit(&(*pd).wrSlot)
+		LinNatAtomicStoreI64(&(*pd).closed, 0)
+		var ev: Array[U8, 16] = Array.Zero()
+		let evPtr = ((&ev) as *U8)
+		// EPOLLIN (1) | EPOLLOUT (4) | EPOLLRDHUP (0x2000) | EPOLLET (0x80000000)
+		*((evPtr as *U32)) = 0x80002005 as U32
+		*((evPtr + LinuxEpollDataOff()) as *U64) = (pd as U64)
+		let rc = (LinuxEpollCtl(gEpollFd, 1 as CInt, fd as CInt, .Some(evPtr))) as I64
+		if rc != 0 {
+			LinNatAtomicStoreI64(&(*pd).closed, 1)
+			RecycleEpollDesc(pd)
+			return .None
+		}
+		.Some(pd as *CVoid)
+	}
+}
+
+@NoGC
+@Export("lin_netpoll_unix_arm")
+pub fun LinNetpollUnixArm(pdPtr: *CVoid, isWrite: I64) {
+	if unsafe ((pdPtr as I64) == 0) { return }
+	unsafe {
+		let pd = (pdPtr as *NatEpollDesc)
+		if LinNatAtomicLoadI64(&(*pd).closed) != 0 { return }
+		if isWrite != 0 {
+			NatWaitSlotReset(&(*pd).wrSlot)
+		} else {
+			NatWaitSlotReset(&(*pd).rdSlot)
+		}
+	}
+}
+
+@NoGC
+@Export("lin_netpoll_unix_wait")
+pub fun LinNetpollUnixWait(pdPtr: *CVoid, isWrite: I64, timeoutNs: I64) -> I64 {
+	if unsafe ((pdPtr as I64) == 0) { return -1 }
+	unsafe {
+		let pd = (pdPtr as *NatEpollDesc)
+		let startGen = LinNatAtomicLoadI64(&(*pd).gen)
+		if LinNatAtomicLoadI64(&(*pd).closed) != 0 { return -1 }
+		let slot = if isWrite != 0 { &(*pd).wrSlot } else { &(*pd).rdSlot }
+		if timeoutNs > 0 {
+			let dl = NetpollSafeDeadlineNs(LinOsNowNanos(), timeoutNs)
+			var timer = NatTimerNode{
+				deadlineNs: dl
+				slot: slot
+				heapIdx: -1
+				cancelled: 0
+			}
+			TimerPush(&timer)
+			NatWaitSlotWait(slot)
+			let firedByTimer = LinNatAtomicLoadI64(&timer.heapIdx) < 0 && LinOsNowNanos() >= dl
+			TimerCancel(&timer)
+			if LinNatAtomicLoadI64(&(*pd).closed) != 0 || LinNatAtomicLoadI64(&(*pd).gen) != startGen { return -1 }
+			if firedByTimer { return 1 }
+			return 0
+		}
+		NatWaitSlotWait(slot)
+		if LinNatAtomicLoadI64(&(*pd).closed) != 0 || LinNatAtomicLoadI64(&(*pd).gen) != startGen { return -1 }
+		0
+	}
+}
+
+@NoGC
+@Export("lin_netpoll_unix_unblock")
+pub fun LinNetpollUnixUnblock(pdPtr: *CVoid) {
+	if unsafe ((pdPtr as I64) == 0) { return }
+	unsafe {
+		let pd = (pdPtr as *NatEpollDesc)
+		LinNatAtomicStoreI64(&(*pd).closed, 1)
+		for true {
+			let curGen = LinNatAtomicLoadI64(&(*pd).gen)
+			if LinNatAtomicCasI64(&(*pd).gen, curGen, curGen + 1) { break }
+		}
+		_ = NatWaitSlotWake(&(*pd).rdSlot)
+		_ = NatWaitSlotWake(&(*pd).wrSlot)
+	}
+}
+
+@NoGC
+@Export("lin_netpoll_unix_close")
+pub fun LinNetpollUnixClose(pdPtr: *CVoid) {
+	if unsafe ((pdPtr as I64) == 0) { return }
+	unsafe {
+		let pd = (pdPtr as *NatEpollDesc)
+		LinNatAtomicStoreI64(&(*pd).closed, 1)
+		for true {
+			let curGen = LinNatAtomicLoadI64(&(*pd).gen)
+			if LinNatAtomicCasI64(&(*pd).gen, curGen, curGen + 1) { break }
+		}
+		if (gEpollFd as I64) >= 0 && (*pd).fd >= 0 {
+			// EPOLL_CTL_DEL = 2
+			_ = LinuxEpollCtl(gEpollFd, 2 as CInt, (*pd).fd as CInt, .None)
+		}
+		(*pd).fd = -1
+		_ = NatWaitSlotWake(&(*pd).rdSlot)
+		_ = NatWaitSlotWake(&(*pd).wrSlot)
+		// Never c_free(pd) while epoll_wait workers may still hold stale pointers in evBuf;
+		// recycle into pool and free all nodes at NatNetpollShutdown() after workers join.
+		RecycleEpollDesc(pd)
+	}
+}
+
+@NoGC
+fun NatNetpollShutdown() {
+	unsafe {
+		var cur = gEpollDescAll
+		for true {
+			let p = match cur {
+				.Some(node) => node
+				.None => break
+			}
+			let nxt = (*p).nextAll
+			c_free((p as *CVoid))
+			cur = nxt
+		}
+		gEpollDescAll = .None
+		gEpollDescFree = .None
+		LinNatAtomicStoreI64(&gNetpollActive, 0)
+	}
+}

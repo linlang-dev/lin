@@ -1,0 +1,128 @@
+// Windows scheduler OS glue (VEH stack guard, threads, multi-worker IOCP polling).
+
+@file:When(BuildTarget.OS == .Windows)
+
+@Extern("GetSystemInfo", lib: "kernel32")
+unsafe fun NatGetSystemInfo(lpSystemInfo: *U8)
+
+@Extern("AddVectoredExceptionHandler", lib: "kernel32")
+unsafe fun WinAddVectoredExceptionHandler(first: U32, handler: CFunc[(*CVoid) -> CInt]) -> ?*CVoid
+
+@Extern("RemoveVectoredExceptionHandler", lib: "kernel32")
+unsafe fun WinRemoveVectoredExceptionHandler(handle: *CVoid) -> U32
+
+@Extern("Sleep", lib: "kernel32")
+unsafe fun WinSleepMs(ms: U32)
+
+unsafe var gVehHandle: ?*CVoid = .None
+
+@NoGC
+fun CoroStackGuardVeh(ep: *CVoid) -> CInt {
+	unsafe {
+		if ((ep as I64) == 0) { return 0 as CInt }
+		let er = *((ep as **U8))
+		if ((er as I64) == 0) { return 0 as CInt }
+		let code = *((er as *U32))
+		if code != (0x80000001 as U32) { return 0 as CInt }
+		let nParams = *((er + 24) as *U32)
+		if nParams < (2 as U32) { return 0 as CInt }
+		let faultAddr = *((er + 40) as *U64)
+		let c = match gTlsCurCoro {
+			.Some(p) => p
+			.None => return 0 as CInt
+		}
+		let base = (*c).stackBase
+		if base == (0 as U64) || faultAddr < base || faultAddr >= base + (*c).stackSize {
+			return 0 as CInt
+		}
+		let pageAddr = (faultAddr / CORO_PAGE_SIZE) * CORO_PAGE_SIZE
+		let nextGuard = pageAddr - CORO_PAGE_SIZE
+		if nextGuard >= base + CORO_PAGE_SIZE {
+			if let .None = NatVirtualAlloc(.Some((nextGuard) as *CVoid), CORO_PAGE_SIZE as CSize, 0x1000 as U32, 0x104 as U32) { return 0 as CInt }
+		}
+		-1 as CInt
+	}
+}
+
+@NoGC
+fun AllocCoroStackBytes() -> U64 {
+	unsafe {
+		let stk = match NatVirtualAlloc(.None, CORO_STACK_SIZE as CSize, 0x2000 as U32, 0x04 as U32) {
+			.Some(p) => p
+			.None => c_abort()
+		}
+		let base = (stk as U64)
+		let top = base + CORO_STACK_SIZE
+		let rwAddr = top - CORO_STACK_INIT_RW
+		match NatVirtualAlloc(.Some((rwAddr) as *CVoid), CORO_STACK_INIT_RW as CSize, 0x1000 as U32, 0x04 as U32) {
+			.None => c_abort()
+			.Some(_) => {}
+		}
+		let guardAddr = rwAddr - CORO_PAGE_SIZE
+		match NatVirtualAlloc(.Some((guardAddr) as *CVoid), CORO_PAGE_SIZE as CSize, 0x1000 as U32, 0x104 as U32) {
+			.None => c_abort()
+			.Some(_) => {}
+		}
+		base
+	}
+}
+
+@NoGC
+fun NatOsInstallSchedGuard() {
+	unsafe {
+		match gVehHandle {
+			.None => { gVehHandle = WinAddVectoredExceptionHandler(1 as U32, CFunc.Of(CoroStackGuardVeh)) }
+			.Some(_) => {}
+		}
+	}
+}
+
+@NoGC
+fun NatOsRemoveSchedGuard() {
+	unsafe {
+		if let .Some(vh) = gVehHandle {
+			_ = WinRemoveVectoredExceptionHandler(vh)
+			gVehHandle = .None
+		}
+	}
+}
+
+@NoGC
+fun NatOsCpuCount() -> I64 {
+	unsafe {
+		var sysInfo: Array[U8, 64] = Array.Zero()
+		NatGetSystemInfo(sysInfo.AsPtr())
+		(*((sysInfo.AsPtr() + 32) as *U32)) as I64
+	}
+}
+
+@NoGC
+fun NatOsSpawnSchedWorker(wm: *RtNatWorker) -> ?*CVoid {
+	unsafe WinCreateThread(.None, 0 as CSize, CFunc.Of(WorkerThreadEntry), .Some(wm as *CVoid), 0 as U32, .None)
+}
+
+@NoGC
+fun NatOsSleepNsFallback(ns: I64) {
+	unsafe {
+		var ms = (ns + 999999) / 1000000
+		if ms < 1 { ms = 1 }
+		WinSleepMs(ms as U32)
+	}
+}
+
+@NoGC
+fun WorkerTryNetpoll(m: *RtNatWorker, waitMs: I64) -> Bool {
+	unsafe {
+		// Keep Worker 0 on parkEvent so gMainCoro wakeups never wait on IOCP timeout.
+		if (*m).id == 0 && LinNatAtomicLoadI64(&gTotalWorkers) > 1 {
+			return false
+		}
+		if LinNatAtomicCasI64(&(*m).isParked, 1, 0) {
+			_ = SchedAtomicAddI64(&gParkedWorkers, -1)
+			if LinNatAtomicLoadI64(&gStwRequested) == 0 {
+				_ = NatNetpollPoll(waitMs)
+			}
+		}
+		true
+	}
+}
