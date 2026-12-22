@@ -3,9 +3,13 @@ export const release = "0.20.0";
 export const org = "linlang-dev";
 export const repo = `https://github.com/${org}/lin`;
 export const pages = `https://${org}.github.io`;
+const ps = `irm ${pages}/lin/install.ps1 | iex`;
+const sh = `curl -fsSL ${pages}/lin/install.sh | sh`;
 export const installers = {
-  win: `irm ${pages}/lin/install.ps1 | iex`,
-  unix: `curl -fsSL ${pages}/lin/install.sh | sh`
+  win: ps,
+  bash: sh,
+  nu: `^powershell.exe -NoProfile -Command '${ps}'`,
+  unix: sh
 };
 export const siteUrl = path => new URL(path, import.meta.url).href;
 export const icon = name =>
@@ -21,6 +25,17 @@ function preference(key) {
 
 function remember(key, value) {
   try { localStorage.setItem(key, value); } catch { /* Private browsing */ }
+}
+
+export function setupInstaller(shell, command) {
+  const saved = preference("lin-site-shell");
+  const fallback = /Windows/.test(navigator.userAgent) ? "win" : "unix";
+  shell.value = [...shell.options].some(option => option.value === saved) ? saved : fallback;
+  command.textContent = installers[shell.value];
+  shell.addEventListener("change", () => {
+    remember("lin-site-shell", shell.value);
+    command.textContent = installers[shell.value];
+  });
 }
 
 let language = [query.get("lang"), preference("lin-site-lang")].find(l => languages.includes(l))

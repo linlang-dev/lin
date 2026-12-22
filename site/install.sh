@@ -1,14 +1,11 @@
 #!/usr/bin/env sh
-# Lin programming language installer for Linux & macOS
+# Lin installer for Linux (including WSL), macOS and Windows POSIX shells.
 # Usage: curl -fsSL https://linlang-dev.github.io/lin/install.sh | sh
 # Optional env vars:
 #   LIN_VERSION      Install a specific release tag (default: latest)
 #   LIN_INSTALL_DIR  Target directory (default: $HOME/.lin)
 #   LIN_REPO         Override GitHub repository (default: linlang-dev/lin)
 set -eu
-
-REPO="${LIN_REPO:-linlang-dev/lin}"
-INSTALL_DIR="${LIN_INSTALL_DIR:-$HOME/.lin}"
 
 need_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -17,20 +14,39 @@ need_cmd() {
   fi
 }
 
-need_cmd curl
-need_cmd tar
-
 OS_RAW="$(uname -s)"
-ARCH_RAW="$(uname -m)"
-
 case "$OS_RAW" in
   Linux)  OS="linux" ;;
   Darwin) OS="macos" ;;
+  MINGW*|MSYS*|CYGWIN*)
+    # Use the Windows installer for architecture detection, ZIP, locked
+    # executables and user PATH. WSL reports Linux and never takes this path.
+    if command -v powershell.exe >/dev/null 2>&1; then
+      PS=powershell.exe
+    elif command -v pwsh.exe >/dev/null 2>&1; then
+      PS=pwsh.exe
+    else
+      echo "error: Windows installation requires powershell.exe or pwsh.exe" >&2
+      exit 1
+    fi
+    if [ -n "${LIN_INSTALL_DIR:-}" ] && command -v cygpath >/dev/null 2>&1; then
+      LIN_INSTALL_DIR="$(cygpath -aw "$LIN_INSTALL_DIR")"
+      export LIN_INSTALL_DIR
+    fi
+    exec "$PS" -NoProfile -NonInteractive -Command \
+      '$ErrorActionPreference = "Stop"; Invoke-RestMethod https://linlang-dev.github.io/lin/install.ps1 | Invoke-Expression'
+    ;;
   *)
-    echo "error: unsupported OS '$OS_RAW' (use install.ps1 on Windows)" >&2
+    echo "error: unsupported OS '$OS_RAW'" >&2
     exit 1
     ;;
 esac
+
+need_cmd curl
+need_cmd tar
+REPO="${LIN_REPO:-linlang-dev/lin}"
+INSTALL_DIR="${LIN_INSTALL_DIR:-$HOME/.lin}"
+ARCH_RAW="$(uname -m)"
 
 case "$ARCH_RAW" in
   x86_64|amd64)   ARCH="x86_64" ;;

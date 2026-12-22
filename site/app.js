@@ -1,13 +1,8 @@
-import { mountSite, release, repo, installers, t, icon, highlightLin } from "./site.js";
+import { mountSite, release, repo, setupInstaller, t, icon, highlightLin } from "./site.js";
 import { renderProjects } from "./showcase/showcase.js";
 
 function setupDownloads() {
-  const shell = document.getElementById("shell");
-  const command = document.getElementById("installCmd");
-  shell.value = /Windows/.test(navigator.userAgent) ? "win" : "unix";
-  const select = () => { command.textContent = installers[shell.value]; };
-  shell.addEventListener("change", select);
-  select();
+  setupInstaller(document.getElementById("shell"), document.getElementById("installCmd"));
 
   // Keep the full command available on phones without squeezing it into the hero.
   const installer = document.querySelector(".installer");
@@ -24,7 +19,7 @@ function setupDownloads() {
   const binary = suffix => `${files}/lin-${release}-${suffix}`;
   document.getElementById("release").href = `${repo}/releases/tag/${release}`;
   document.getElementById("releaseName").textContent = `Lin ${release}`;
-  document.getElementById("downloadVersion").textContent = `Lin v${release}`;
+  document.getElementById("downloadVersion").textContent = `Lin ${release}`;
   document.getElementById("vsix").href = binary("vscode.vsix");
   document.getElementById("checksums").href = `${files}/SHA256SUMS.txt`;
 
@@ -310,6 +305,8 @@ editor.addEventListener("keydown", event => {
 run.addEventListener("click", () => busy ? stop() : execute());
 
 setupDownloads();
+const groveCode = document.getElementById("groveCode");
+groveCode.innerHTML = highlightLin(groveCode.textContent);
 for (const example of examples) preset.add(new Option(t(...example.name)));
 loadExample();
 mountSite("home", () => {

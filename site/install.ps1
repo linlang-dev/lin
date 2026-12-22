@@ -1,5 +1,7 @@
 # Lin programming language installer for Windows (x86_64 & ARM64)
 # Usage: irm https://linlang-dev.github.io/lin/install.ps1 | iex
+# Git Bash / MSYS2: curl -fsSL https://linlang-dev.github.io/lin/install.sh | sh
+# Nushell: ^powershell.exe -NoProfile -Command 'irm https://linlang-dev.github.io/lin/install.ps1 | iex'
 # Optional env vars:
 #   $env:LIN_VERSION      Install a specific release tag (default: latest)
 #   $env:LIN_INSTALL_DIR  Target directory (default: $HOME\.lin)
@@ -53,6 +55,9 @@ if (-not $Version) {
   if (-not $Version) { throw 'Failed to resolve latest release version; set $env:LIN_VERSION explicitly.' }
 }
 
+if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') {
+  throw "Invalid Lin release tag: $Version"
+}
 $Pkg = "lin-$Version-windows-$Arch"
 $Archive = "$Pkg.zip"
 $BaseUrl = "https://github.com/$Repo/releases/download/$Version"
@@ -65,25 +70,33 @@ try {
   Write-Host "Downloading $Archive ($Version)..."
   Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/$Archive" -OutFile $ZipPath
 
+  $SumsPath = Join-Path $TmpDir 'SHA256SUMS.txt'
+  Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath
+  $Pattern = '^([0-9a-fA-F]{64})\s+\*?' + [regex]::Escape($Archive) + '$'
+  $Checksum = @(Select-String -LiteralPath $SumsPath -Pattern $Pattern)
+  if ($Checksum.Count -ne 1) { throw "Missing or ambiguous SHA-256 for $Archive" }
+  $Expected = $Checksum[0].Matches[0].Groups[1].Value.ToLowerInvariant()
+  # Git Bash and Nushell can start PowerShell without its Get-FileHash module.
+  $Hasher = [System.Security.Cryptography.SHA256]::Create()
+  $Stream = $null
   try {
-    $SumsPath = Join-Path $TmpDir 'SHA256SUMS.txt'
-    Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath
-    $match = Select-String -Path $SumsPath -Pattern ([regex]::Escape($Archive) + '$') | Select-Object -First 1
-    if ($match) {
-      $Expected = ($match.Line.Trim() -split '\s+')[0].ToLower()
-      $Actual = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLower()
-      if ($Actual -ne $Expected) {
-        throw "SHA-256 mismatch for $Archive (expected $Expected, got $Actual)"
-      }
-      Write-Host "Verified SHA-256: $Actual"
-    }
-  } catch {
-    if ($_.Exception.Message -like 'SHA-256 mismatch*') { throw }
+    $Stream = [IO.File]::OpenRead($ZipPath)
+    $Actual = [BitConverter]::ToString($Hasher.ComputeHash($Stream)).Replace('-', '').ToLowerInvariant()
+  } finally {
+    if ($Stream) { $Stream.Dispose() }
+    $Hasher.Dispose()
   }
+  if ($Actual -ne $Expected) {
+    throw "SHA-256 mismatch for $Archive (expected $Expected, got $Actual)"
+  }
+  Write-Host "Verified SHA-256: $Actual"
 
   $ExtractDir = Join-Path $TmpDir 'extract'
-  Expand-Archive -Path $ZipPath -DestinationPath $ExtractDir -Force
+  Expand-Archive -LiteralPath $ZipPath -DestinationPath $ExtractDir -Force
   $StageSrc = Join-Path $ExtractDir $Pkg
+  if (-not (Test-Path -LiteralPath (Join-Path $StageSrc 'bin\lin.exe') -PathType Leaf)) {
+    throw "Missing bin\lin.exe in $Archive"
+  }
 
   $UseUnified = $false
   try {
@@ -173,8 +186,11 @@ try {
     if ($pathEntries -notcontains $BinDir) {
       $newPath = if ($UserPath) { "$BinDir;$UserPath" } else { $BinDir }
       [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
-      $env:Path = "$BinDir;$env:Path"
       Write-Host "Added $BinDir to User PATH."
+    }
+    if (($env:Path -split ';') -notcontains $BinDir) {
+      $env:Path = "$BinDir;$env:Path"
+      Write-Host 'Restart the terminal to use lin in other shells.'
     }
   }
 

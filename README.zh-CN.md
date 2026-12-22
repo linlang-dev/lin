@@ -78,7 +78,8 @@ pub fun Main() -> I64 {
   - `lin build` / `lin run` / `lin patch`：128-bit 内容寻址增量缓存、22 目标交叉编译（支持 `lin run --target js|wasm32-wasi`）与热更补丁工具链
   - `lin test` / `lin bench`：多包并行与缓存测试 `(cached)`（支持 `--target wasm32-wasi` / `--target js`）、多轮统计基准（`Median`、`B/op`、`allocs/op`、`--save` / `--compare`）
   - `lin init`、`lin targets` 和 `lin clean` 分别用于初始化工程、查看目标能力和清理本地构建产物。
-  - 从 0.12.0 起，Lin 支持通过 [Lin 包索引](https://linlang-dev.github.io/packages/) 查询和安装包。用 `lin search uuid` 搜索，`lin info lin-community/uuid` 查详情，`lin add lin-community/uuid` 添加依赖。提交 `lin.lock` 后用 `lin fetch` 复现检出，`lin update` 在约束内升级，`lin remove uuid` 移除依赖。公开库先执行 `lin publish --dry-run`，再执行 `lin publish` 并首次登记 GitHub 仓库。访问远端包需要 Git 和 curl。
+  - [Grove](https://github.com/lin-community/grove) 在工具链自带的 `core` 和 `std` 之上提供日期计算、HTTP、命令行、配置加载等常用能力，由社区独立发布。运行 `lin add lin-community/grove` 后即可[按需导入模块](https://linlang-dev.github.io/lin/#libraries)。
+  - 通过 [Lin 包索引](https://linlang-dev.github.io/packages/) 或 `lin search grove` 查找依赖，用 `lin info lin-community/grove` 查看详情。提交 `lin.lock` 后用 `lin fetch` 恢复依赖，`lin update` 在约束内升级。用 `lin install owner/name [--bin 命令名]` 独立安装命令行工具。访问远端包需要 Git 和 curl。
   - `lin doc` / `lin fmt [--check]` / `lin gen` / `lin lsp`：离线 API 文档生成、递归格式化与 CI 校验、代码生成与内置 LSP（含 VS Code 扩展）
   - **实用 `std` 标准库**：`std.hot`、`std.http`（纯 HTTP/1.1）、`std.net`（TCP/UDP + 纯 Lin DNS）、`std.sync`（`Once`/`Lazy`/`WaitGroup`/`RwLock`）、`std.json`、`std.bytes`、`std.encoding`、`std.hash`、`std.fs`、`std.path`、`std.process`、`std.time`、`std.rand`、`std.runtime`、`std.testing`（完整示例见 [`examples/static_server`](examples/static_server)）
   - **调试与观测**：源码高亮诊断、三端 DWARF v4（`gdb` / `lldb`）、`LIN_GCTRACE=1`、`LIN_HEAPPROF` / `LIN_CPUPROF`、`--race` 与 `std.runtime.DumpTasks()`。
@@ -89,15 +90,23 @@ pub fun Main() -> I64 {
 
 自动识别系统与架构（含 Windows x64/ARM64、Linux x64/ARM64/RV64/LoongArch64、macOS ARM64），完成 SHA-256 校验、安装至 `~/.lin` 并自动配置 `PATH`：
 
-**Linux / macOS：**
+**Linux、macOS、WSL 或 Windows 上的 Git Bash**
 ```bash
 curl -fsSL https://linlang-dev.github.io/lin/install.sh | sh
 ```
 
-**Windows（PowerShell）：**
+**Windows PowerShell**
 ```powershell
 irm https://linlang-dev.github.io/lin/install.ps1 | iex
 ```
+
+**Windows Nushell**
+
+```nu
+^powershell.exe -NoProfile -Command 'irm https://linlang-dev.github.io/lin/install.ps1 | iex'
+```
+
+Git Bash、MSYS2 和 Nushell 会调用 Windows 安装器。WSL 使用 Linux 版。重新打开终端后执行 `lin version` 验证安装。
 
 ### 手动下载
 
