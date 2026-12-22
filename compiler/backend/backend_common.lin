@@ -395,13 +395,16 @@ fun NatDecimalToIeeeBits(digits: List[U8], exp10: I64, neg: Bool, isF32: Bool) -
 	outBits as I64
 }
 
-fun NamespaceAnonymousSymbols(prog: ^ir.IrProgram, pfx: String) {
+/// Prefixes all non-exported internal runtime globals, functions, and vtables in `prog`
+/// with `pfx` (e.g. `"__lin_rt_int_"`) and rewrites all internal IR references so runtime
+/// private helpers can never collide with user modules or `lin test` packages.
+fun IsolateRuntimeInternalSymbols(prog: ^ir.IrProgram, pfx: String) {
 	if pfx == "" { return }
 	let renames: Map[String, String] = [:]
 	var i = 0
 	for i < prog.globals.Len() {
 		let g = prog.globals[i]
-		if !g.isExport && !g.isExtern && (g.kind == 1 || g.kind == 6 || g.sym.StartsWith("__lin_td_")) {
+		if !g.isExport && !g.isExtern && !g.sym.StartsWith(pfx) {
 			let ns = pfx + g.sym
 			renames.Set(g.sym, ns)
 			prog.globals[i].sym = ns
@@ -411,17 +414,50 @@ fun NamespaceAnonymousSymbols(prog: ^ir.IrProgram, pfx: String) {
 	i = 0
 	for i < prog.funcs.Len() {
 		let f = prog.funcs[i]
-		if !f.isExport && !f.isEntryMain && (f.name.StartsWith("__lin_closure_") || f.name.StartsWith("__lin_defer_fn_") || f.name.StartsWith("__lin_recover_fn_") || f.name.StartsWith("__lin_spawn_fn_")) {
+		let isReservedHook = f.isExport || f.isEntryMain || f.interruptVec != "" || f.name == "__lin_rt_init_globals" || f.name == "__lin_user_init_globals" || (prog.panicHandlerSym != "" && f.name == prog.panicHandlerSym)
+		if !isReservedHook && !f.name.StartsWith(pfx) {
 			let ns = pfx + f.name
 			renames.Set(f.name, ns)
 			prog.funcs[i].name = ns
 		}
 		i += 1
 	}
-	if renames.Len() == 0 { return }
+	i = 0
+	for i < prog.vtables.Len() {
+		let vt = prog.vtables[i]
+		if !vt.sym.StartsWith(pfx) {
+			let ns = pfx + vt.sym
+			renames.Set(vt.sym, ns)
+			prog.vtables[i].sym = ns
+		}
+		i += 1
+	}
+	if renames.IsEmpty() { return }
+
+	prog.globalBySym.Clear()
+	i = 0
+	for i < prog.globals.Len() {
+		prog.globalBySym.Set(prog.globals[i].sym, i)
+		i += 1
+	}
+	prog.funcByName.Clear()
+	i = 0
+	for i < prog.funcs.Len() {
+		prog.funcByName.Set(prog.funcs[i].name, i)
+		i += 1
+	}
+	for k, v in prog.strPool {
+		if renames.Has(v) { prog.strPool.Set(k, renames.GetOr(v, v)) }
+	}
+	for k, v in prog.byteStrPool {
+		if renames.Has(v) { prog.byteStrPool.Set(k, renames.GetOr(v, v)) }
+	}
 	for lay in prog.layouts {
 		if renames.Has(lay.descSym) {
 			lay.descSym = renames.GetOr(lay.descSym, lay.descSym)
+		}
+		if renames.Has(lay.traceSym) {
+			lay.traceSym = renames.GetOr(lay.traceSym, lay.traceSym)
 		}
 	}
 	var vi = 0
@@ -429,6 +465,14 @@ fun NamespaceAnonymousSymbols(prog: ^ir.IrProgram, pfx: String) {
 		let ds = prog.vtables[vi].targetDescSym
 		if renames.Has(ds) {
 			prog.vtables[vi].targetDescSym = renames.GetOr(ds, ds)
+		}
+		var mi = 0
+		for mi < prog.vtables[vi].methodSyms.Len() {
+			let ms = prog.vtables[vi].methodSyms[mi]
+			if renames.Has(ms) {
+				prog.vtables[vi].methodSyms[mi] = renames.GetOr(ms, ms)
+			}
+			mi += 1
 		}
 		vi += 1
 	}
@@ -450,11 +494,17 @@ fun NamespaceAnonymousSymbols(prog: ^ir.IrProgram, pfx: String) {
 					.FuncAddr(d, sym) => {
 						if renames.Has(sym) { blk.insts[ii] = ir.IrInst.FuncAddr(d, renames.GetOr(sym, sym)) }
 					}
+					.CallDirect(d, sym, args, rk, rsz) => {
+						if renames.Has(sym) { blk.insts[ii] = ir.IrInst.CallDirect(d, renames.GetOr(sym, sym), args, rk, rsz) }
+					}
 					.GcAlloc(d, sz, sym) => {
 						if renames.Has(sym) { blk.insts[ii] = ir.IrInst.GcAlloc(d, sz, renames.GetOr(sym, sym)) }
 					}
 					.MakeClosure(d, sym, e) => {
 						if renames.Has(sym) { blk.insts[ii] = ir.IrInst.MakeClosure(d, renames.GetOr(sym, sym), e) }
+					}
+					.MakeDynBox(d, v, sym) => {
+						if renames.Has(sym) { blk.insts[ii] = ir.IrInst.MakeDynBox(d, v, renames.GetOr(sym, sym)) }
 					}
 					.DeferPush(sym, e, sz) => {
 						if renames.Has(sym) { blk.insts[ii] = ir.IrInst.DeferPush(renames.GetOr(sym, sym), e, sz) }
@@ -465,6 +515,79 @@ fun NamespaceAnonymousSymbols(prog: ^ir.IrProgram, pfx: String) {
 					_ => {}
 				}
 				ii += 1
+			}
+		}
+	}
+}
+
+/// Detects duplicate strong symbol definitions across merged runtime and user IR programs,
+/// emitting `BE001` diagnostics instead of silently overwriting symbol table entries.
+fun CheckDuplicateIrSymbols(rtIr: ^ir.IrProgram, userIr: ^ir.IrProgram, hasRt: Bool, errs: List[diag.Diagnostic]) {
+	let seenFuncWeak: Map[String, Bool] = [:]
+	let seenGlobalWeak: Map[String, Bool] = [:]
+	if hasRt {
+		for fn in rtIr.funcs {
+			if !fn.isBodyLowered { continue }
+			if seenFuncWeak.Has(fn.name) {
+				let prevWeak = seenFuncWeak.GetOr(fn.name, false)
+				if !prevWeak && !fn.isWeak {
+					errs.Push(diag.NewDiag(.BE001, "duplicate symbol definition: " + fn.name))
+				} else if !fn.isWeak {
+					seenFuncWeak.Set(fn.name, false)
+				}
+			} else {
+				seenFuncWeak.Set(fn.name, fn.isWeak)
+			}
+		}
+		for g in rtIr.globals {
+			if g.isExtern { continue }
+			if seenGlobalWeak.Has(g.sym) {
+				let prevWeak = seenGlobalWeak.GetOr(g.sym, false)
+				if !prevWeak && !g.isWeak {
+					errs.Push(diag.NewDiag(.BE001, "duplicate symbol definition: " + g.sym))
+				} else if !g.isWeak {
+					seenGlobalWeak.Set(g.sym, false)
+				}
+			} else {
+				seenGlobalWeak.Set(g.sym, g.isWeak)
+			}
+		}
+	}
+	for fn in userIr.funcs {
+		if !fn.isBodyLowered { continue }
+		if seenFuncWeak.Has(fn.name) {
+			let prevWeak = seenFuncWeak.GetOr(fn.name, false)
+			if !prevWeak && !fn.isWeak {
+				errs.Push(diag.NewDiag(.BE001, "duplicate symbol definition: " + fn.name))
+			} else if !fn.isWeak {
+				seenFuncWeak.Set(fn.name, false)
+			}
+		} else {
+			seenFuncWeak.Set(fn.name, fn.isWeak)
+		}
+		if seenGlobalWeak.Has(fn.name) {
+			let prevWeak = seenGlobalWeak.GetOr(fn.name, false)
+			if !prevWeak && !fn.isWeak {
+				errs.Push(diag.NewDiag(.BE001, "duplicate symbol definition: " + fn.name))
+			}
+		}
+	}
+	for g in userIr.globals {
+		if g.isExtern { continue }
+		if seenGlobalWeak.Has(g.sym) {
+			let prevWeak = seenGlobalWeak.GetOr(g.sym, false)
+			if !prevWeak && !g.isWeak {
+				errs.Push(diag.NewDiag(.BE001, "duplicate symbol definition: " + g.sym))
+			} else if !g.isWeak {
+				seenGlobalWeak.Set(g.sym, false)
+			}
+		} else {
+			seenGlobalWeak.Set(g.sym, g.isWeak)
+		}
+		if seenFuncWeak.Has(g.sym) {
+			let prevWeak = seenFuncWeak.GetOr(g.sym, false)
+			if !prevWeak && !g.isWeak {
+				errs.Push(diag.NewDiag(.BE001, "duplicate symbol definition: " + g.sym))
 			}
 		}
 	}
