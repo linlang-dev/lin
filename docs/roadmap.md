@@ -129,3 +129,4 @@
 - [ ] 纯 Lin `std.crypto` 与原生 TLS 1.3：提供零外部依赖的现代密码学原语与原生 HTTPS/TLS 1.3 支持（替代 `std.http` 外部 `curl` 依赖），并与硬件加密加速指令联动
 - [x] 全局工具安装（`lin install` / `lin uninstall`）与共享源码缓存：支持 `lin install .` / `--path`、`owner/name[@ver]`、`--git` 与 `lin.toml` `[[bin]]` 多命令声明将可执行包编译安装至 `~/.lin/bin/`（保护保留名 `lin`，复用 Windows 原子替换逻辑，并通过 `~/.lin/installed.json` 支撑 `--list`、`--force` 冲突检测与干净卸载）；新增 `~/.lin/cache/pkg/<owner>/<name>/<rev>/` 全局不可变源码缓存供项目依赖（`add`/`fetch`）与 `lin install` 共同复用（支持离线构建）
 - [x] CLI 工程诊断与依赖可观测性（`lin tree` & `lin doctor`）：`lin tree` 打印工程/workspace 完整依赖树（版本、来源 `index`/`git`/`path` 及各包 `lin` 版本约束，便于定位传递依赖与 `PKG010` 冲突）；`lin doctor` 一键输出本机工具链、`$LIN_HOME`、`toolchains`、系统 `git`/`curl`/QEMU/交叉 sysroot 与代理环境诊断信息
+- [ ] 运行时内部符号命名空间隔离：为 `runtime/*.lin` 非 `@Export` 的内部函数与全局变量生成独立前缀（如 `__lin_rt_int_`）并在原生链接器/符号表阶段检测重复定义，从根源杜绝用户根模块或 `lin test` 被测包与运行时私有函数（如 `WinUtf8ToWide`）静默撞名覆盖
