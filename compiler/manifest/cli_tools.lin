@@ -1,0 +1,787 @@
+//! Developer CLI tools: `lin install`, `lin uninstall`, `lin tree`, and `lin doctor`.
+@file:When(BuildTarget.HAS_THREADS)
+
+import diag
+import std.fs
+import std.json
+import std.os
+import std.process
+import std.strings
+import std.time
+import target
+
+struct InstalledTool {
+	name: String
+	source: String
+	version: String
+	rev: String
+	bin: String
+}
+
+fun InstallHomeDir() -> String {
+	let home = DefaultLinHome()
+	if home != "" { return home }
+	ResolveSelfInstallRoot()
+}
+
+fun InstalledManifestPath(home: String) -> String {
+	home + "/installed.json"
+}
+
+fun ReadInstalledTools(home: String) -> List[InstalledTool] {
+	let out: List[InstalledTool] = []
+	let raw = (fs.ReadText(InstalledManifestPath(home)).Ok() ?? "").Trim()
+	if raw == "" { return out }
+	let root = json.Parse(raw).Ok() ?? json.JsonValue.Null
+	match root.Get("tools") {
+		.Some(.Arr(arr)) => {
+			for item in arr {
+				let nm = item.GetStr("name") ?? ""
+				if nm == "" { continue }
+				out.Push(InstalledTool{
+					name: nm
+					source: item.GetStr("source") ?? ""
+					version: item.GetStr("version") ?? ""
+					rev: item.GetStr("rev") ?? ""
+					bin: item.GetStr("bin") ?? nm
+				})
+			}
+		}
+		_ => {}
+	}
+	out
+}
+
+fun WriteInstalledTools(home: String, tools: List[InstalledTool]) -> Bool {
+	_ = fs.EnsureDir(home)
+	let sb = StringBuilder.New()
+	sb.Append("{\n  \"tools\": [\n")
+	var i = 0
+	for i < tools.Len() {
+		let t = tools[i]
+		sb.Append("    {\"name\": \"")
+		sb.Append(json.EscapeString(t.name))
+		sb.Append("\", \"source\": \"")
+		sb.Append(json.EscapeString(t.source))
+		sb.Append("\", \"version\": \"")
+		sb.Append(json.EscapeString(t.version))
+		sb.Append("\", \"rev\": \"")
+		sb.Append(json.EscapeString(t.rev))
+		sb.Append("\", \"bin\": \"")
+		sb.Append(json.EscapeString(t.bin))
+		sb.Append("\"}")
+		if i + 1 < tools.Len() { sb.Append(",") }
+		sb.Append("\n")
+		i += 1
+	}
+	sb.Append("  ]\n}\n")
+	match fs.WriteText(InstalledManifestPath(home), sb.Build()) {
+		.Ok(_) => true
+		.Err(_) => false
+	}
+}
+
+fun IsReservedBinName(name: String) -> Bool {
+	let low = name.ToAsciiLower()
+	low == "lin" || low == "lin.exe"
+}
+
+fun HostBinFileName(name: String) -> String {
+	if os.HostOs() == "windows" && !name.ToAsciiLower().EndsWith(".exe") {
+		return name + ".exe"
+	}
+	name
+}
+
+fun InstallBinaryAtomically(srcBin: String, binDir: String, binFile: String) -> Bool {
+	_ = fs.EnsureDir(binDir)
+	let dstBin = binDir + "/" + binFile
+	let stamp = I64ToString(time.NowNanos())
+	if os.HostOs() == "windows" {
+		// Best-effort cleanup of stale .old* files for this binary
+		match fs.ListEntries(binDir) {
+			.Ok(entries) => {
+				let oldPfx = binFile + ".old"
+				for ent in entries {
+					if ent.StartsWith(oldPfx) {
+						_ = fs.Remove(binDir + "/" + ent)
+					}
+				}
+			}
+			.Err(_) => {}
+		}
+		var oldBin = dstBin + ".old"
+		if fs.Exists(oldBin) {
+			oldBin = dstBin + ".old." + stamp
+		}
+		if fs.Exists(dstBin) {
+			_ = fs.Rename(dstBin, oldBin)
+		}
+		if !CopyFileBinary(srcBin, dstBin) {
+			if fs.Exists(oldBin) && !fs.Exists(dstBin) {
+				_ = fs.Rename(oldBin, dstBin)
+			}
+			return false
+		}
+		_ = fs.Remove(oldBin)
+		return true
+	}
+	let tmpDst = dstBin + ".tmp." + stamp
+	if !CopyFileBinary(srcBin, tmpDst) {
+		_ = fs.Remove(tmpDst)
+		return false
+	}
+	_ = RunTool("chmod", ["+x", tmpDst], "")
+	match fs.Rename(tmpDst, dstBin) {
+		.Ok(_) => true
+		.Err(_) => {
+			_ = fs.Remove(tmpDst)
+			false
+		}
+	}
+}
+
+fun RunBuildForInstall(exePath: String, workDir: String, entryArg: String, outBin: String) -> Bool {
+	var cmd = process.Command.New(exePath)
+	cmd.Arg("build")
+	if entryArg != "" && entryArg != "." {
+		cmd.Arg(entryArg)
+	}
+	cmd.Arg("-o")
+	cmd.Arg(outBin)
+	cmd.CurrentDir(workDir)
+	match cmd.Output() {
+		.Ok(out) => {
+			if out.status != 0 {
+				if out.stdout.Len() > 0 { Println(out.stdout.Trim()) }
+				if out.stderr.Len() > 0 { Println(out.stderr.Trim()) }
+				return false
+			}
+			true
+		}
+		.Err(e) => {
+			Println("lin install: failed to invoke compiler: " + e.ToString())
+			false
+		}
+	}
+}
+
+fun SplitPkgAndVersion(spec: String) -> struct(String, String) {
+	match spec.IndexOf("@") {
+		.Some(at) => {
+			if at > 0 {
+				return .(spec.Slice(0, at), spec.Slice(at + 1, spec.Len()))
+			}
+		}
+		.None => {}
+	}
+	.(spec, "")
+}
+
+fun PrintInstallUsage() -> I64 {
+	Println("Usage:")
+	Println("  lin install --list")
+	Println("  lin install [--path] <dir> [--bin <name>] [--force]")
+	Println("  lin install <owner/name>[@version] [--bin <name>] [--force]")
+	Println("  lin install --git <url> [--tag <t> | --branch <b> | --rev <r>] [--subdir <s>] [--bin <name>] [--force]")
+	2
+}
+
+/// Implements `lin install`.
+pub fun RunInstallCommand(exePath: String, args: List[String]) -> I64 {
+	var listOnly = false
+	var force = false
+	var pathArg = ""
+	var gitUrl = ""
+	var gitTag = ""
+	var gitBranch = ""
+	var gitRev = ""
+	var gitSubdir = ""
+	var binFilter = ""
+	let pos: List[String] = []
+
+	var i = 2
+	for i < args.Len() {
+		let a = args[i]
+		i += 1
+		if a == "--list" {
+			listOnly = true
+		} else if a == "--force" || a == "-f" {
+			force = true
+		} else if a == "--path" && i < args.Len() {
+			pathArg = args[i]
+			i += 1
+		} else if a == "--git" && i < args.Len() {
+			gitUrl = args[i]
+			i += 1
+		} else if a == "--tag" && i < args.Len() {
+			gitTag = args[i]
+			i += 1
+		} else if a == "--branch" && i < args.Len() {
+			gitBranch = args[i]
+			i += 1
+		} else if a == "--rev" && i < args.Len() {
+			gitRev = args[i]
+			i += 1
+		} else if a == "--subdir" && i < args.Len() {
+			gitSubdir = args[i]
+			i += 1
+		} else if a == "--bin" && i < args.Len() {
+			binFilter = args[i]
+			i += 1
+		} else if a.StartsWith("-") {
+			Println("lin install: unknown option '" + a + "'")
+			return PrintInstallUsage()
+		} else {
+			pos.Push(a)
+		}
+	}
+
+	let home = InstallHomeDir()
+	if home == "" {
+		Println(diag.NewDiag(.PKG004, "cannot determine Lin home directory (set LIN_HOME)").FormatHeader())
+		return 1
+	}
+
+	if listOnly {
+		let installed = ReadInstalledTools(home)
+		if installed.Len() == 0 {
+			Println("No tools installed in " + home + "/bin")
+			return 0
+		}
+		for t in installed {
+			let vStr = if t.version != "" { " v" + t.version } else { "" }
+			let sStr = if t.source != "" { " (" + t.source + ")" } else { "" }
+			Println(t.name + vStr + sStr)
+		}
+		return 0
+	}
+
+	// Resolve source directory, source label, version, and rev
+	var srcDir = ""
+	var sourceLabel = ""
+	var resolvedVersion = ""
+	var resolvedRev = ""
+	var cleanupDir = ""
+
+	if pathArg != "" {
+		if gitUrl != "" || pos.Len() > 0 { return PrintInstallUsage() }
+		srcDir = pathArg
+		sourceLabel = "path:" + pathArg
+	} else if gitUrl != "" {
+		if pos.Len() > 0 { return PrintInstallUsage() }
+		if !SafeArgument(gitUrl) || (gitSubdir != "" && !ValidSubdir(gitSubdir)) {
+			Println(diag.NewDiag(.PKG010, "invalid --git or --subdir argument").FormatHeader())
+			return 1
+		}
+		let ref = if gitRev != "" {
+			gitRev
+		} else if gitTag != "" {
+			"refs/tags/" + gitTag
+		} else if gitBranch != "" {
+			"refs/heads/" + gitBranch
+		} else {
+			"HEAD"
+		}
+		if ValidCommit(ref) {
+			let cached = EnsureGlobalPkgSource("", gitUrl, ref)
+			if cached == "" {
+				Println(diag.NewDiag(.PKG003, "failed to fetch git repository " + gitUrl + " at " + ref).FormatHeader())
+				return 1
+			}
+			srcDir = if gitSubdir != "" { JoinRel(cached, gitSubdir) } else { cached }
+			resolvedRev = ref
+		} else {
+			let tmpBase = home + "/cache/install-tmp/git_" + I64ToString(time.NowNanos())
+			_ = fs.EnsureDir(tmpBase)
+			cleanupDir = tmpBase
+			if !RunTool("git", ["init", "--quiet", "--", tmpBase], "") ||
+				!RunTool("git", ["--git-dir=" + tmpBase + "/.git", "fetch", "--quiet", "--no-tags", "--depth=1", "--", gitUrl, ref], "") ||
+				!RunTool("git", ["-C", tmpBase, "checkout", "--quiet", "--detach", "FETCH_HEAD", "--"], "") {
+				RemoveDirRecursive(tmpBase)
+				Println(diag.NewDiag(.PKG003, "failed to fetch git repository " + gitUrl + " at " + ref).FormatHeader())
+				return 1
+			}
+			resolvedRev = (fs.ReadText(tmpBase + "/.git/HEAD").Ok() ?? "").Trim()
+			srcDir = if gitSubdir != "" { JoinRel(tmpBase, gitSubdir) } else { tmpBase }
+		}
+		sourceLabel = "git:" + gitUrl
+	} else if pos.Len() == 1 {
+		let targetArg = pos[0]
+		if targetArg == "." || targetArg.StartsWith("./") || targetArg.StartsWith(".\\") || targetArg.StartsWith("..") || fs.IsDir(targetArg) {
+			srcDir = targetArg
+			sourceLabel = "path:" + targetArg
+		} else {
+			let pv = SplitPkgAndVersion(targetArg)
+			let pkgId = pv.0
+			let reqIn = pv.1
+			if IndexBucketPath(pkgId) == "" {
+				Println(diag.NewDiag(.PKG010, "invalid package specifier '" + targetArg + "' (expected <owner/name>[@version] or local directory)").FormatHeader())
+				return 1
+			}
+			let req = if reqIn != "" { reqIn } else { ">=0.0.0" }
+			if !ValidRequirement(req) {
+				Println(diag.NewDiag(.PKG010, "invalid version requirement: " + req).FormatHeader())
+				return 1
+			}
+			let curM = LoadManifest(".")
+			let registry = RegistryUrl(curM, "")
+			let raw = ReadRegistry(".", registry, pkgId)
+			let entries = match ParseIndex(raw, pkgId) {
+				.Some(es) => es
+				.None => {
+					Println(diag.NewDiag(.PKG002, "failed to resolve package " + pkgId + " from index " + registry).FormatHeader())
+					return 1
+				}
+			}
+			let chosen = match SelectVersion(entries, req) {
+				.Some(e) => e
+				.None => {
+					Println(diag.NewDiag(.PKG002, "no version of " + pkgId + " satisfies " + req).FormatHeader())
+					return 1
+				}
+			}
+			resolvedVersion = chosen.vers
+			sourceLabel = "pkg:" + pkgId
+			if chosen.path != "" {
+				if RemoteRegistry(registry) {
+					Println(diag.NewDiag(.PKG002, "remote registry entry cannot use local path").FormatHeader())
+					return 1
+				}
+				srcDir = chosen.path
+			} else {
+				let cached = EnsureGlobalPkgSource(pkgId, chosen.git, chosen.rev)
+				if cached == "" {
+					Println(diag.NewDiag(.PKG003, "failed to fetch " + pkgId + "@" + chosen.vers).FormatHeader())
+					return 1
+				}
+				resolvedRev = chosen.rev
+				srcDir = if chosen.subdir != "" { JoinRel(cached, chosen.subdir) } else { cached }
+			}
+		}
+	} else {
+		return PrintInstallUsage()
+	}
+
+	defer {
+		if cleanupDir != "" {
+			RemoveDirRecursive(cleanupDir)
+		}
+	}
+
+	let m = LoadManifest(srcDir)
+	if !m.found || !m.hasPackage {
+		Println(diag.NewDiag(.PKG001, "no [package] found in " + JoinRel(srcDir, "lin.toml")).FormatHeader())
+		return 1
+	}
+	if resolvedVersion == "" {
+		resolvedVersion = m.version
+	}
+	if m.linVersion != "" && !MatchesLinVersionReq(LIN_VERSION, m.linVersion) {
+		Println(diag.NewDiag(.PKG010, "package " + m.name + " requires Lin " + NormalizeLinVersionReq(m.linVersion) + ", current is " + LIN_VERSION).FormatHeader())
+		return 1
+	}
+
+	// Collect binary targets from [[bin]] or default [package]
+	let targets: List[BinSpec] = []
+	if m.bins.Len() > 0 {
+		for b in m.bins {
+			let bName = if b.name != "" { b.name } else { m.name }
+			let bEntry = if b.entry != "" { b.entry } else { m.entry }
+			if binFilter == "" || bName == binFilter {
+				targets.Push(BinSpec{ name: bName; entry: bEntry })
+			}
+		}
+		if targets.Len() == 0 {
+			Println(diag.NewDiag(.PKG010, "no [[bin]] target named '" + binFilter + "' in " + m.name).FormatHeader())
+			return 1
+		}
+	} else {
+		if m.shared || m.isStatic || m.bare {
+			Println(diag.NewDiag(.PKG010, "package '" + m.name + "' is a library/bare package with no [[bin]] targets to install").FormatHeader())
+			return 1
+		}
+		if binFilter != "" && binFilter != m.name {
+			Println(diag.NewDiag(.PKG010, "package '" + m.name + "' has no binary target named '" + binFilter + "'").FormatHeader())
+			return 1
+		}
+		targets.Push(BinSpec{ name: m.name; entry: m.entry })
+	}
+
+	let binDir = home + "/bin"
+	let installed = ReadInstalledTools(home)
+	let stageDir = home + "/cache/install-tmp/build_" + I64ToString(time.NowNanos())
+	_ = fs.EnsureDir(stageDir)
+	defer { RemoveDirRecursive(stageDir) }
+
+	var installedCount = 0
+	for t in targets {
+		if !ValidComponent(t.name, false) {
+			Println(diag.NewDiag(.PKG010, "invalid binary name '" + t.name + "'").FormatHeader())
+			return 1
+		}
+		if IsReservedBinName(t.name) {
+			Println(diag.NewDiag(.PKG010, "binary name '" + t.name + "' is reserved for the Lin compiler (use `lin self update`)").FormatHeader())
+			return 1
+		}
+		let binFile = HostBinFileName(t.name)
+		let dstBin = binDir + "/" + binFile
+		var existingIdx = -1
+		var ei = 0
+		for ei < installed.Len() {
+			if installed[ei].name == t.name {
+				existingIdx = ei
+				break
+			}
+			ei += 1
+		}
+		if fs.Exists(dstBin) && !force {
+			if existingIdx >= 0 && installed[existingIdx].source == sourceLabel && installed[existingIdx].version == resolvedVersion && installed[existingIdx].rev == resolvedRev {
+				Println(t.name + " " + resolvedVersion + " is already installed (pass --force to reinstall)")
+				continue
+			}
+			Println(diag.NewDiag(.PKG004, "binary '" + dstBin + "' already exists (pass --force to overwrite)").FormatHeader())
+			return 1
+		}
+
+		let stagedBin = stageDir + "/" + binFile
+		Println("Installing " + t.name + (if resolvedVersion != "" { " v" + resolvedVersion } else { "" }) + "...")
+		if !RunBuildForInstall(exePath, srcDir, t.entry, stagedBin) {
+			Println(diag.NewDiag(.PKG004, "failed to build binary '" + t.name + "' from " + srcDir).FormatHeader())
+			return 1
+		}
+		if !InstallBinaryAtomically(stagedBin, binDir, binFile) {
+			Println(diag.NewDiag(.PKG004, "failed to install binary to " + dstBin).FormatHeader())
+			return 1
+		}
+		let rec = InstalledTool{
+			name: t.name
+			source: sourceLabel
+			version: resolvedVersion
+			rev: resolvedRev
+			bin: binFile
+		}
+		if existingIdx >= 0 {
+			installed[existingIdx] = rec
+		} else {
+			installed.Push(rec)
+		}
+		installedCount += 1
+		Println("Installed " + dstBin)
+	}
+
+	if installedCount > 0 {
+		if !WriteInstalledTools(home, installed) {
+			Println(diag.NewDiag(.PKG004, "failed to update " + InstalledManifestPath(home)).FormatHeader())
+			return 1
+		}
+	}
+	0
+}
+
+/// Implements `lin uninstall <name>`.
+pub fun RunUninstallCommand(args: List[String]) -> I64 {
+	if args.Len() != 3 || args[2].StartsWith("-") {
+		Println("Usage: lin uninstall <name>")
+		return 2
+	}
+	let name = args[2]
+	if IsReservedBinName(name) {
+		Println(diag.NewDiag(.PKG010, "cannot uninstall reserved compiler binary '" + name + "'").FormatHeader())
+		return 1
+	}
+	let home = InstallHomeDir()
+	if home == "" {
+		Println(diag.NewDiag(.PKG004, "cannot determine Lin home directory (set LIN_HOME)").FormatHeader())
+		return 1
+	}
+	let installed = ReadInstalledTools(home)
+	let remaining: List[InstalledTool] = []
+	var found = false
+	var binFile = HostBinFileName(name)
+	for t in installed {
+		if t.name == name {
+			found = true
+			if t.bin != "" { binFile = t.bin }
+		} else {
+			remaining.Push(t)
+		}
+	}
+	if !found {
+		Println(diag.NewDiag(.PKG002, "tool '" + name + "' is not installed").FormatHeader())
+		return 1
+	}
+	let binPath = home + "/bin/" + binFile
+	if fs.Exists(binPath) {
+		var removed = false
+		var attempt = 0
+		for attempt < 5 {
+			match fs.Remove(binPath) {
+				.Ok(_) => {
+					removed = true
+					break
+				}
+				.Err(_) => {
+					if os.HostOs() == "windows" {
+						let oldPath = binPath + ".old." + I64ToString(time.NowNanos())
+						match fs.Rename(binPath, oldPath) {
+							.Ok(_) => {
+								_ = fs.Remove(oldPath)
+								removed = true
+								break
+							}
+							.Err(_) => {
+								time.SleepMillis(50)
+							}
+						}
+					} else {
+						break
+					}
+				}
+			}
+			attempt += 1
+		}
+		if !removed {
+			Println(diag.NewDiag(.PKG004, "failed to remove " + binPath).FormatHeader())
+			return 1
+		}
+	}
+	if !WriteInstalledTools(home, remaining) {
+		Println(diag.NewDiag(.PKG004, "failed to update " + InstalledManifestPath(home)).FormatHeader())
+		return 1
+	}
+	Println("Uninstalled " + name)
+	0
+}
+
+fun SortStringsAsc(items: List[String]) {
+	var i = 1
+	for i < items.Len() {
+		let cur = items[i]
+		var j = i - 1
+		for j >= 0 && items[j] > cur {
+			items[j + 1] = items[j]
+			j -= 1
+		}
+		items[j + 1] = cur
+		i += 1
+	}
+}
+
+fun PrintDepTreeNode(rootDir: String, curDir: String, m: Manifest, spec: target.TargetSpec, lock: Map[String, LockEntry], prefix: String, visited: Set[String], depth: I64) {
+	if depth > 32 {
+		Println(prefix + "... (max depth)")
+		return
+	}
+	let depSpecs = m.DepSpecsForTarget(spec)
+	let names: List[String] = []
+	for k, _ in depSpecs {
+		names.Push(k)
+	}
+	SortStringsAsc(names)
+	var i = 0
+	for i < names.Len() {
+		let name = names[i]
+		let isLast = i + 1 == names.Len()
+		let branch = if isLast { "`-- " } else { "|-- " }
+		let childPrefix = prefix + if isLast { "    " } else { "|   " }
+		let dep = depSpecs.GetOr(name, DepSpec{ name: name; path: ""; git: ""; tag: ""; branch: ""; rev: ""; subdir: "" })
+		var verInfo = ""
+		var srcInfo = ""
+		var childDir = ""
+		if dep.path != "" {
+			childDir = JoinRel(curDir, dep.path)
+			srcInfo = "path:" + dep.path
+		} else if dep.IsIndex() {
+			if lock.Has(name) {
+				let le = lock.GetOr(name, LockEntry{ name: ""; git: ""; requested: ""; rev: ""; subdir: "" })
+				verInfo = " v" + le.version
+				srcInfo = "index:" + dep.pkg
+			} else {
+				verInfo = " " + dep.version
+				srcInfo = "index:" + dep.pkg
+			}
+			childDir = JoinRel(rootDir, dep.LocalRelPath())
+		} else if dep.IsGit() {
+			if lock.Has(name) {
+				let le = lock.GetOr(name, LockEntry{ name: ""; git: ""; requested: ""; rev: ""; subdir: "" })
+				let shortRev = if le.rev.Len() > 8 { le.rev.Slice(0, 8) } else { le.rev }
+				verInfo = " @" + shortRev
+			}
+			srcInfo = "git:" + dep.git
+			childDir = JoinRel(rootDir, dep.LocalRelPath())
+		}
+		var linNote = ""
+		let cm = if childDir != "" { LoadManifest(childDir) } else { EmptyManifest() }
+		if cm.found && cm.linVersion != "" {
+			linNote = " [lin " + NormalizeLinVersionReq(cm.linVersion) + "]"
+		}
+		let visitKey = if dep.pkg != "" { dep.pkg } else if childDir != "" { childDir } else { name }
+		if visited.Has(visitKey) {
+			Println(prefix + branch + name + verInfo + " (" + srcInfo + ")" + linNote + " (*)")
+		} else {
+			Println(prefix + branch + name + verInfo + " (" + srcInfo + ")" + linNote)
+			if cm.found {
+				let nextVisited: Set[String] = []
+				for v in visited { nextVisited.Add(v) }
+				nextVisited.Add(visitKey)
+				PrintDepTreeNode(rootDir, childDir, cm, spec, lock, childPrefix, nextVisited, depth + 1)
+			}
+		}
+		i += 1
+	}
+}
+
+/// Implements `lin tree [dir] [--target <t>]`.
+pub fun RunTreeCommand(args: List[String]) -> I64 {
+	var dir = "."
+	var targetName = ""
+	var i = 2
+	for i < args.Len() {
+		let a = args[i]
+		i += 1
+		if a == "--target" && i < args.Len() {
+			targetName = args[i]
+			i += 1
+		} else if a.StartsWith("-") {
+			Println("Usage: lin tree [dir] [--target <target>]")
+			return 2
+		} else {
+			dir = a
+		}
+	}
+	var spec = target.HostTargetSpec()
+	if targetName != "" {
+		spec = match target.ParseTargetSpec(targetName) {
+			.Some(s) => s
+			.None => {
+				Println("lin tree: unknown target '" + targetName + "'")
+				return 2
+			}
+		}
+	}
+	let m = LoadManifest(dir)
+	if !m.found {
+		Println("lin tree: not found: " + JoinRel(dir, "lin.toml"))
+		return 1
+	}
+	let lock = LoadLockfile(dir)
+	if m.hasWorkspace && m.members.Len() > 0 {
+		Println("workspace (" + dir + ")")
+		for member in m.members {
+			let mDir = JoinRel(dir, member)
+			let mm = LoadManifest(mDir)
+			if !mm.found { continue }
+			let mLock = LoadLockfile(mDir)
+			let linTag = if mm.linVersion != "" { " [lin " + NormalizeLinVersionReq(mm.linVersion) + "]" } else { "" }
+			Println(mm.name + " v" + mm.version + " (" + mDir + ")" + linTag)
+			let visited: Set[String] = []
+			visited.Add(mDir)
+			PrintDepTreeNode(mDir, mDir, mm, spec, mLock, "", visited, 0)
+		}
+		return 0
+	}
+	let linTag = if m.linVersion != "" { " [lin " + NormalizeLinVersionReq(m.linVersion) + "]" } else { "" }
+	Println(m.name + " v" + m.version + " (" + dir + ")" + linTag)
+	let visited: Set[String] = []
+	visited.Add(dir)
+	PrintDepTreeNode(dir, dir, m, spec, lock, "", visited, 0)
+	0
+}
+
+fun CheckHostTool(name: String, verFlag: String) -> String {
+	var cmd = process.Command.New(name)
+	cmd.Arg(verFlag)
+	match cmd.Output() {
+		.Ok(out) => {
+			if out.status != 0 { return "found (exit " + I64ToString(out.status) + ")" }
+			let raw = if out.stdout.Trim() != "" { out.stdout.Trim() } else { out.stderr.Trim() }
+			match raw.IndexOf("\n") {
+				.Some(nl) => if nl > 0 { raw.Slice(0, nl).Trim() } else { raw }
+				.None => if raw != "" { raw } else { "ok" }
+			}
+		}
+		.Err(_) => "not found"
+	}
+}
+
+/// Implements `lin doctor`.
+pub fun RunDoctorCommand(exePath: String) -> I64 {
+	let spec = target.HostTargetSpec()
+	let home = InstallHomeDir()
+	Println("Lin Environment Doctor")
+	Println("----------------------")
+	Println("lin version:    " + LIN_VERSION + " (" + spec.ShortName() + ")")
+	Println("executable:     " + exePath)
+	Println("LIN_HOME:       " + if home != "" { home } else { "(unset)" })
+	let defTc = ReadDefaultToolchain()
+	Println("default tc:     " + if defTc != "" { defTc } else { "(none)" })
+	let tcs = ListInstalledToolchains()
+	if tcs.Len() == 0 {
+		Println("toolchains:     (none)")
+	} else {
+		Println("toolchains:     " + String.Join(tcs[..], ", "))
+	}
+	let pkgCache = PkgCacheRootDir()
+	Println("pkg cache:      " + if pkgCache != "" { pkgCache + (if fs.IsDir(pkgCache) { " (exists)" } else { " (not yet created)" }) } else { "(unavailable)" })
+	let tools: List[InstalledTool] = if home != "" { ReadInstalledTools(home) } else { [] }
+	Println("installed bins: " + I64ToString(tools.Len()) + (if home != "" { " (" + home + "/bin)" } else { "" }))
+
+	// Sysroot check
+	let sysroots = ActiveToolchainSysrootDirs()
+	var foundSysroot = ""
+	for sr in sysroots {
+		if fs.IsDir(sr + "/core") && fs.IsDir(sr + "/std") && fs.IsDir(sr + "/runtime") {
+			foundSysroot = sr
+			break
+		}
+	}
+	Println("sysroot:        " + if foundSysroot != "" { foundSysroot + " (core/std/runtime ok)" } else { "local workspace or not found" })
+
+	// External helper tools
+	Println("")
+	Println("External Tools:")
+	Println("  git:          " + CheckHostTool("git", "--version"))
+	Println("  curl:         " + CheckHostTool("curl", "--version"))
+	Println("  node:         " + CheckHostTool("node", "--version"))
+	Println("  wasmtime:     " + CheckHostTool("wasmtime", "--version"))
+	if os.HostOs() == "linux" {
+		Println("  qemu-aarch64: " + CheckHostTool("qemu-aarch64", "--version"))
+		Println("  qemu-riscv64: " + CheckHostTool("qemu-riscv64", "--version"))
+		Println("  qemu-loongarch64: " + CheckHostTool("qemu-loongarch64", "--version"))
+	}
+
+	// Proxy status (presence only to avoid leaking credentials)
+	let hasHttpProxy = os.Env("HTTP_PROXY") != "" || os.Env("http_proxy") != ""
+	let hasHttpsProxy = os.Env("HTTPS_PROXY") != "" || os.Env("https_proxy") != ""
+	let hasAllProxy = os.Env("ALL_PROXY") != "" || os.Env("all_proxy") != ""
+	Println("")
+	Println("Network Proxy:")
+	Println("  HTTP_PROXY=" + (if hasHttpProxy { "set" } else { "unset" }) + "  HTTPS_PROXY=" + (if hasHttpsProxy { "set" } else { "unset" }) + "  ALL_PROXY=" + (if hasAllProxy { "set" } else { "unset" }))
+
+	// Current project check
+	let m = LoadManifest(".")
+	if m.found {
+		Println("")
+		Println("Current Project (./lin.toml):")
+		if m.hasPackage {
+			let compat = if m.linVersion == "" {
+				"ok (unspecified)"
+			} else if MatchesLinVersionReq(LIN_VERSION, m.linVersion) {
+				"ok (" + NormalizeLinVersionReq(m.linVersion) + ")"
+			} else {
+				"MISMATCH (requires " + NormalizeLinVersionReq(m.linVersion) + ")"
+			}
+			Println("  package:      " + m.name + " v" + m.version)
+			Println("  lin req:      " + compat)
+			if m.bins.Len() > 0 {
+				let bNames: List[String] = []
+				for b in m.bins { bNames.Push(if b.name != "" { b.name } else { m.name }) }
+				Println("  [[bin]]:      " + String.Join(bNames[..], ", "))
+			}
+		} else if m.hasWorkspace {
+			Println("  workspace:    " + I64ToString(m.members.Len()) + " member(s)")
+		}
+	}
+	0
+}
