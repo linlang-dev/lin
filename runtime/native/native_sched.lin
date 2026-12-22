@@ -430,12 +430,37 @@ unsafe var gRunQOwner: Array[I64, 8] = Array.Zero()
 unsafe var gWorkers: Array[?*RtNatWorker, 32] = Array.Zero()
 
 unsafe var gTotalWorkers: I64 = 0
+unsafe var gParkedWorkers: I64 = 0
+unsafe var gSpinningWorkers: I64 = 0
+
+@NoGC
+fun SchedAtomicAddI64(ptr: *I64, delta: I64) -> I64 {
+	unsafe {
+		for true {
+			let cur = LinNatAtomicLoadI64(ptr)
+			let next = cur + delta
+			if LinNatAtomicCasI64(ptr, cur, next) { return next }
+		}
+		0
+	}
+}
 
 @NoGC
 fun SchedSpinLock(lp: *I64) {
 	unsafe {
-		for !LinNatAtomicCasI64(lp, 0, 1) {
-			NatOsYield()
+		if LinNatAtomicCasI64(lp, 0, 1) { return }
+		var spins: I64 = 0
+		for true {
+			var inner: I64 = 0
+			for inner < 32 && LinNatAtomicLoadI64(lp) != 0 {
+				inner += 1
+			}
+			if LinNatAtomicCasI64(lp, 0, 1) { return }
+			spins += 1
+			if spins >= 4 {
+				NatOsYield()
+				spins = 0
+			}
 		}
 	}
 }
@@ -715,13 +740,55 @@ fun PopGlobalRunQ(forWorker0: Bool) -> ?*RtNatCoro {
 			}
 		}
 		let gOpt = gGlobalRunQHead
+		var bHead: ?*RtNatCoro = .None
+		var bTail: ?*RtNatCoro = .None
+		var bCount: I64 = 0
 		if let .Some(g) = gOpt {
 			gGlobalRunQHead = (*g).nextRun
-			match gGlobalRunQHead { .None => { gGlobalRunQTail = .None }; .Some(_) => {} }
 			(*g).nextRun = .None
-			LinNatAtomicStoreI64(&gGlobalRunQCount, gGlobalRunQCount - 1)
+			var popped: I64 = 1
+			// Batch-pop a small slice into the worker's local run queue to cut global lock contention.
+			if !forWorker0 && gGlobalRunQCount > 1 {
+				if let .Some(m) = gTlsCurWorker {
+					if (*m).runqIdx >= 0 {
+						let np = if gNumRunQs > 0 { gNumRunQs } else { 1 }
+						var target = (gGlobalRunQCount / np) + 1
+						if target > 16 { target = 16 }
+						for popped < target {
+							let c = match gGlobalRunQHead {
+								.Some(node) => node
+								.None => break
+							}
+							gGlobalRunQHead = (*c).nextRun
+							(*c).nextRun = .None
+							if let .Some(bt) = bTail {
+								(*bt).nextRun = .Some(c)
+								bTail = .Some(c)
+							} else {
+								bHead = .Some(c)
+								bTail = .Some(c)
+							}
+							bCount += 1
+							popped += 1
+						}
+					}
+				}
+			}
+			match gGlobalRunQHead { .None => { gGlobalRunQTail = .None }; .Some(_) => {} }
+			LinNatAtomicStoreI64(&gGlobalRunQCount, gGlobalRunQCount - popped)
 		}
 		SchedSpinUnlock(&gGlobalRunQLock)
+		if bCount > 0 {
+			if let .Some(bh) = bHead {
+				if let .Some(bt) = bTail {
+					if let .Some(m) = gTlsCurWorker {
+						if (*m).runqIdx >= 0 {
+							PushLocalRunQBatch((*m).runqIdx, bh, bt, bCount)
+						}
+					}
+				}
+			}
+		}
 		gOpt
 	}
 }
@@ -729,21 +796,31 @@ fun PopGlobalRunQ(forWorker0: Bool) -> ?*RtNatCoro {
 @NoGC
 fun WakeIdleWorker() {
 	unsafe {
-		if LinNatAtomicLoadI64(&gNetpollPollerParked) != 0 {
-			NatNetpollWake()
+		let parked = LinNatAtomicLoadI64(&gParkedWorkers)
+		let netpollParked = LinNatAtomicLoadI64(&gNetpollPollerParked)
+		if parked <= 0 && netpollParked == 0 {
+			return
 		}
-		let nw = LinNatAtomicLoadI64(&gTotalWorkers)
-		var i: I64 = 0
-		for i < nw {
-			if let .Some(m) = gWorkers[i] {
-				if LinNatAtomicLoadI64(&(*m).isParked) != 0 {
-					if let .Some(ev) = (*m).parkEvent {
-						NatOsEventSet(ev)
-						return
+		if parked > 0 {
+			let nw = LinNatAtomicLoadI64(&gTotalWorkers)
+			var i: I64 = 0
+			for i < nw {
+				if let .Some(m) = gWorkers[i] {
+					if LinNatAtomicLoadI64(&(*m).isParked) == 1 {
+						if LinNatAtomicCasI64(&(*m).isParked, 1, 0) {
+							_ = SchedAtomicAddI64(&gParkedWorkers, -1)
+							if let .Some(ev) = (*m).parkEvent {
+								NatOsEventSet(ev)
+							}
+							return
+						}
 					}
 				}
+				i += 1
 			}
-			i += 1
+		}
+		if LinNatAtomicLoadI64(&gNetpollPollerParked) != 0 {
+			NatNetpollWake()
 		}
 	}
 }
@@ -1443,15 +1520,28 @@ fun FindRunnableCoro(m: *RtNatWorker) -> ?*RtNatCoro {
 }
 
 @NoGC
+fun WorkerUnparkSelf(m: *RtNatWorker) {
+	unsafe {
+		if LinNatAtomicCasI64(&(*m).isParked, 1, 0) {
+			_ = SchedAtomicAddI64(&gParkedWorkers, -1)
+		}
+	}
+}
+
+@NoGC
 fun WorkerLoop(m: *RtNatWorker) {
 	unsafe {
+		var schedTick: I64 = 0
 		for true {
 			SchedFinalizePending(m)
 			if LinNatAtomicLoadI64(&gSchedShutdown) != 0 && (*m).id != 0 {
 				return
 			}
 			LinNatSafepointPoll()
-			_ = PollExpiredTimers()
+			schedTick += 1
+			if (schedTick & 15) == 0 {
+				_ = PollExpiredTimers()
+			}
 			if let .Some(g) = FindRunnableCoro(m) {
 				(*m).curCoro = .Some(g)
 				gTlsCurCoro = .Some(g)
@@ -1462,10 +1552,41 @@ fun WorkerLoop(m: *RtNatWorker) {
 				LinNatCtxSwitch(((&(*m).schedCtx) as *U64), ((&(*g).ctx) as *U64))
 				continue
 			}
+			// Brief adaptive spin (bounded to at most 2 workers globally) to catch
+			// imminent channel/RPC handoffs without paying OS kernel park/unpark latency.
+			if LinNatAtomicLoadI64(&gSpinningWorkers) < 2 && LinNatAtomicLoadI64(&gStwRequested) == 0 {
+				_ = SchedAtomicAddI64(&gSpinningWorkers, 1)
+				var spinFound: ?*RtNatCoro = .None
+				var sRound: I64 = 0
+				for sRound < 4 {
+					var pauseI: I64 = 0
+					for pauseI < 16 { pauseI += 1 }
+					if let .Some(sg) = FindRunnableCoro(m) {
+						spinFound = .Some(sg)
+						break
+					}
+					if LinNatAtomicLoadI64(&gStwRequested) != 0 || LinNatAtomicLoadI64(&gSchedShutdown) != 0 {
+						break
+					}
+					sRound += 1
+				}
+				_ = SchedAtomicAddI64(&gSpinningWorkers, -1)
+				if let .Some(sg) = spinFound {
+					(*m).curCoro = .Some(sg)
+					gTlsCurCoro = .Some(sg)
+					LinNatAtomicStoreI64(&(*sg).status, CORO_RUNNING)
+					LinNatSetRecoverTop((*sg).recoverTop)
+					LinRtGcInhibitSet((*sg).gcInhibit)
+					RestoreCoroUserTls(sg)
+					LinNatCtxSwitch(((&(*m).schedCtx) as *U64), ((&(*sg).ctx) as *U64))
+					continue
+				}
+			}
 			LinNatAtomicStoreI64(&(*m).isParked, 1)
+			_ = SchedAtomicAddI64(&gParkedWorkers, 1)
 			let timerRemNs = PollExpiredTimers()
 			if let .Some(gRetry) = FindRunnableCoro(m) {
-				LinNatAtomicStoreI64(&(*m).isParked, 0)
+				WorkerUnparkSelf(m)
 				(*m).curCoro = .Some(gRetry)
 				gTlsCurCoro = .Some(gRetry)
 				LinNatAtomicStoreI64(&(*gRetry).status, CORO_RUNNING)
@@ -1476,12 +1597,12 @@ fun WorkerLoop(m: *RtNatWorker) {
 				continue
 			}
 			if LinNatAtomicLoadI64(&gSchedShutdown) != 0 && (*m).id != 0 {
-				LinNatAtomicStoreI64(&(*m).isParked, 0)
+				WorkerUnparkSelf(m)
 				return
 			}
 			var waitMs: I64 = 100
 			if timerRemNs == 0 {
-				LinNatAtomicStoreI64(&(*m).isParked, 0)
+				WorkerUnparkSelf(m)
 				continue
 			} else if timerRemNs > 0 {
 				waitMs = (timerRemNs + 999999) / 1000000
@@ -1489,14 +1610,29 @@ fun WorkerLoop(m: *RtNatWorker) {
 				if waitMs > 100 { waitMs = 100 }
 			}
 			if LinNatAtomicLoadI64(&gNetpollActive) != 0 && LinNatAtomicCasI64(&gNetpollPollerParked, 0, 1) {
-				if LinNatAtomicLoadI64(&gStwRequested) == 0 {
-					_ = NatNetpollPoll(waitMs)
+				var wokeNet = false
+				if LinNatAtomicCasI64(&(*m).isParked, 1, 0) {
+					_ = SchedAtomicAddI64(&gParkedWorkers, -1)
+					if LinNatAtomicLoadI64(&gStwRequested) == 0 {
+						wokeNet = NatNetpollPoll(waitMs)
+					}
 				}
 				LinNatAtomicStoreI64(&gNetpollPollerParked, 0)
+				if wokeNet && LinNatAtomicLoadI64(&gParkedWorkers) > 0 {
+					WakeIdleWorker()
+				}
 			} else if let .Some(ev) = (*m).parkEvent {
+				// Before sleeping on parkEvent, check if netpoll became free (no poller parked)
+				// so IOCP/epoll never goes unpolled for up to 100ms while all workers sleep.
+				if LinNatAtomicLoadI64(&gNetpollActive) != 0 && LinNatAtomicLoadI64(&gNetpollPollerParked) == 0 {
+					WorkerUnparkSelf(m)
+					continue
+				}
 				NatOsEventWaitMs(ev, waitMs as U32)
+				WorkerUnparkSelf(m)
+			} else {
+				WorkerUnparkSelf(m)
 			}
-			LinNatAtomicStoreI64(&(*m).isParked, 0)
 		}
 	}
 }
