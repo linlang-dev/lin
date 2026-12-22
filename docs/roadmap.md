@@ -2,7 +2,7 @@
 
 本文件是 Lin 的唯一进度清单。**只维护阶段勾选与当前焦点，不写按提交堆积的过程日记。**
 
-当前阶段：**M8 核心项已全部完成（`bare` 无运行时、RISC-V 32 / Cortex-M 裸机、Android / OHOS / iOS / FreeBSD / RV64、全平台静态库、Linux x86_64 & AArch64 默认零 libc 静态模式、高频标准库 `std.cli`/`std.log`/`WaitGroup` 与静态包索引/工程模板均已落地）**
+当前阶段：**M8/M9 核心项已完成，`0.20.0` `core/` & `std/` 全面重整收口完成（`core.{ffi,alloc,sort}` 分层、纯 HTTP/1.1 `std.http`、`runtime/hot/` VM 隔离、`std.json` `Map`+严格校验、`List.Pop -> ?T` 与全标准库契约统一）**
 
 ## M1：最小可运行闭环
 

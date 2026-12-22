@@ -21,7 +21,7 @@ unsafe fun WinPostQueuedCompletionStatus(port: *CVoid, bytes: U32, key: U64, ove
 
 @When(BuildTarget.OS == .Windows)
 @Extern("CancelIoEx", lib: "kernel32")
-unsafe fun WinCancelIoEx(handle: *CVoid, overlapped: *CVoid) -> CInt
+unsafe fun WinCancelIoEx(handle: *CVoid, overlapped: ?*CVoid) -> CInt
 
 @When(BuildTarget.OS == .Windows)
 @Extern("GetLastError", lib: "kernel32")
@@ -34,6 +34,14 @@ unsafe fun WinWSARecv(s: USize, bufs: *CVoid, bufCount: U32, bytesRecvd: *U32, f
 @When(BuildTarget.OS == .Windows)
 @Extern("WSASend", lib: "ws2_32")
 unsafe fun WinWSASend(s: USize, bufs: *CVoid, bufCount: U32, bytesSent: *U32, flags: U32, overlapped: *CVoid, compRoutine: ?*CVoid) -> CInt
+
+@When(BuildTarget.OS == .Windows)
+@Extern("WSARecvFrom", lib: "ws2_32")
+unsafe fun WinWSARecvFrom(s: USize, bufs: *CVoid, bufCount: U32, bytesRecvd: *U32, flags: *U32, from: *CVoid, fromLen: *CInt, overlapped: *CVoid, compRoutine: ?*CVoid) -> CInt
+
+@When(BuildTarget.OS == .Windows)
+@Extern("WSASendTo", lib: "ws2_32")
+unsafe fun WinWSASendTo(s: USize, bufs: *CVoid, bufCount: U32, bytesSent: *U32, flags: U32, toAddr: *CVoid, toLen: CInt, overlapped: *CVoid, compRoutine: ?*CVoid) -> CInt
 
 @When(BuildTarget.OS == .Windows)
 @Extern("WSAGetLastError", lib: "ws2_32")
@@ -161,13 +169,31 @@ fun NewIocpOp() -> NatIocpOp {
 	}
 }
 
+@NoGC
+fun NetpollSafeDeadlineNs(now: I64, timeoutNs: I64) -> I64 {
+	let maxI64: I64 = 9223372036854775807
+	if timeoutNs > maxI64 - now { return maxI64 }
+	now + timeoutNs
+}
+
+@When(BuildTarget.OS == .Windows)
+@NoGC
+fun MapWinNetpollError(err: I64) -> I64 {
+	if err == 10060 || err == 121 { return -2 } // WSAETIMEDOUT | ERROR_SEM_TIMEOUT
+	if err == 10054 || err == 64 || err == 1234 { return -3 } // WSAECONNRESET | ERROR_NETNAME_DELETED | ERROR_PORT_UNREACHABLE
+	if err == 10061 || err == 1225 { return -4 } // WSAECONNREFUSED | ERROR_CONNECTION_REFUSED
+	if err == 10058 || err == 109 || err == 232 { return -5 } // WSAESHUTDOWN | ERROR_BROKEN_PIPE | ERROR_NO_DATA
+	if err == 10004 { return -6 } // WSAEINTR
+	-1
+}
+
 @When(BuildTarget.OS == .Windows)
 @NoGC
 fun WinWaitIocpOp(sock: I64, op: *NatIocpOp, timeoutNs: I64) -> Bool {
 	unsafe {
 		if timeoutNs > 0 {
 			var timer = NatTimerNode{
-				deadlineNs: LinOsNowNanos() + timeoutNs
+				deadlineNs: NetpollSafeDeadlineNs(LinOsNowNanos(), timeoutNs)
 				slot: &(*op).slot
 				heapIdx: -1
 				cancelled: 0
@@ -181,7 +207,7 @@ fun WinWaitIocpOp(sock: I64, op: *NatIocpOp, timeoutNs: I64) -> Bool {
 			if LinNatAtomicLoadI64(&(*op).completed) == 0 {
 				(*op).slot.coro = .Some(CurCoro())
 				LinNatAtomicStoreI64(&(*op).slot.state, WAIT_SLOT_WAITING)
-				_ = WinCancelIoEx(((sock as U64) as *CVoid), (op as *CVoid))
+				_ = WinCancelIoEx(((sock as U64) as *CVoid), .Some(op as *CVoid))
 				NatParkOnLock(.Some(&(*op).slot.lock), CORO_WAITING)
 				SchedSpinLock(&(*op).slot.lock)
 				SchedSpinUnlock(&(*op).slot.lock)
@@ -193,6 +219,16 @@ fun WinWaitIocpOp(sock: I64, op: *NatIocpOp, timeoutNs: I64) -> Bool {
 			NatWaitSlotWait(&(*op).slot)
 		}
 		false
+	}
+}
+
+@When(BuildTarget.OS == .Windows)
+@NoGC
+@Export("lin_netpoll_win_cancel")
+pub fun LinNetpollWinCancel(sock: I64) {
+	if sock == -1 { return }
+	unsafe {
+		_ = WinCancelIoEx(((sock as U64) as *CVoid), .None)
 	}
 }
 
@@ -219,25 +255,27 @@ pub fun LinNetpollWinAccept(listener: I64, client: I64, acceptPtr: *CVoid) -> I6
 @NoGC
 @Export("lin_netpoll_win_recv")
 pub fun LinNetpollWinRecv(sock: I64, buf: *U8, len: I64, timeoutNs: I64) -> I64 {
-	if sock == -1 || len <= 0 { return 0 }
+	if sock == -1 { return -1 }
+	if len <= 0 { return 0 }
+	let clampLen = if len > 2147483647 { 2147483647 } else { len }
 	unsafe {
 		if !NatNetpollEnsureInit() { return -1 }
 		EnsureSchedStarted()
 		var op = NewIocpOp()
-		var wbuf = WinWsaBuf{ len: len as U32; pad: 0 as U32; buf: buf }
+		var wbuf = WinWsaBuf{ len: clampLen as U32; pad: 0 as U32; buf: buf }
 		var bytesRecvd: U32 = 0 as U32
 		var flags: U32 = 0 as U32
 		let rc = WinWSARecv(sock as USize, ((&wbuf) as *CVoid), 1 as U32, &bytesRecvd, &flags, ((&op) as *CVoid), .None)
 		if (rc as I64) != 0 {
 			let err = (WinWSAGetLastError()) as I64
 			if err != 997 { // WSA_IO_PENDING
-				return -1
+				return MapWinNetpollError(err)
 			}
 		}
 		let timedOut = WinWaitIocpOp(sock, &op, timeoutNs)
 		if (op.errCode as I64) != 0 {
 			if timedOut { return -2 }
-			return -1
+			return MapWinNetpollError(op.errCode as I64)
 		}
 		op.bytes as I64
 	}
@@ -247,24 +285,86 @@ pub fun LinNetpollWinRecv(sock: I64, buf: *U8, len: I64, timeoutNs: I64) -> I64 
 @NoGC
 @Export("lin_netpoll_win_send")
 pub fun LinNetpollWinSend(sock: I64, buf: *U8, len: I64, timeoutNs: I64) -> I64 {
-	if sock == -1 || len <= 0 { return 0 }
+	if sock == -1 { return -1 }
+	if len <= 0 { return 0 }
+	let clampLen = if len > 2147483647 { 2147483647 } else { len }
 	unsafe {
 		if !NatNetpollEnsureInit() { return -1 }
 		EnsureSchedStarted()
 		var op = NewIocpOp()
-		var wbuf = WinWsaBuf{ len: len as U32; pad: 0 as U32; buf: buf }
+		var wbuf = WinWsaBuf{ len: clampLen as U32; pad: 0 as U32; buf: buf }
 		var bytesSent: U32 = 0 as U32
 		let rc = WinWSASend(sock as USize, ((&wbuf) as *CVoid), 1 as U32, &bytesSent, 0 as U32, ((&op) as *CVoid), .None)
 		if (rc as I64) != 0 {
 			let err = (WinWSAGetLastError()) as I64
 			if err != 997 { // WSA_IO_PENDING
-				return -1
+				return MapWinNetpollError(err)
 			}
 		}
 		let timedOut = WinWaitIocpOp(sock, &op, timeoutNs)
 		if (op.errCode as I64) != 0 {
 			if timedOut { return -2 }
-			return -1
+			return MapWinNetpollError(op.errCode as I64)
+		}
+		op.bytes as I64
+	}
+}
+
+@When(BuildTarget.OS == .Windows)
+@NoGC
+@Export("lin_netpoll_win_recvfrom")
+pub fun LinNetpollWinRecvFrom(sock: I64, buf: *U8, len: I64, fromSa: *CVoid, fromLen: *CInt, timeoutNs: I64) -> I64 {
+	if sock == -1 || len < 0 { return -1 }
+	let clampLen = if len > 2147483647 { 2147483647 } else { len }
+	unsafe {
+		if !NatNetpollEnsureInit() { return -1 }
+		EnsureSchedStarted()
+		var dummy: U8 = 0 as U8
+		let ptr = if clampLen == 0 { &dummy } else { buf }
+		var op = NewIocpOp()
+		var wbuf = WinWsaBuf{ len: clampLen as U32; pad: 0 as U32; buf: ptr }
+		var bytesRecvd: U32 = 0 as U32
+		var flags: U32 = 0 as U32
+		let rc = WinWSARecvFrom(sock as USize, ((&wbuf) as *CVoid), 1 as U32, &bytesRecvd, &flags, fromSa, fromLen, ((&op) as *CVoid), .None)
+		if (rc as I64) != 0 {
+			let err = (WinWSAGetLastError()) as I64
+			if err != 997 { // WSA_IO_PENDING
+				return MapWinNetpollError(err)
+			}
+		}
+		let timedOut = WinWaitIocpOp(sock, &op, timeoutNs)
+		if (op.errCode as I64) != 0 {
+			if timedOut { return -2 }
+			return MapWinNetpollError(op.errCode as I64)
+		}
+		op.bytes as I64
+	}
+}
+
+@When(BuildTarget.OS == .Windows)
+@NoGC
+@Export("lin_netpoll_win_sendto")
+pub fun LinNetpollWinSendTo(sock: I64, buf: *U8, len: I64, toAddr: *CVoid, toLen: I64, timeoutNs: I64) -> I64 {
+	if sock == -1 || len < 0 || len > 2147483647 { return -1 }
+	unsafe {
+		if !NatNetpollEnsureInit() { return -1 }
+		EnsureSchedStarted()
+		var dummy: U8 = 0 as U8
+		let ptr = if len == 0 { &dummy } else { buf }
+		var op = NewIocpOp()
+		var wbuf = WinWsaBuf{ len: len as U32; pad: 0 as U32; buf: ptr }
+		var bytesSent: U32 = 0 as U32
+		let rc = WinWSASendTo(sock as USize, ((&wbuf) as *CVoid), 1 as U32, &bytesSent, 0 as U32, toAddr, toLen as CInt, ((&op) as *CVoid), .None)
+		if (rc as I64) != 0 {
+			let err = (WinWSAGetLastError()) as I64
+			if err != 997 { // WSA_IO_PENDING
+				return MapWinNetpollError(err)
+			}
+		}
+		let timedOut = WinWaitIocpOp(sock, &op, timeoutNs)
+		if (op.errCode as I64) != 0 {
+			if timedOut { return -2 }
+			return MapWinNetpollError(op.errCode as I64)
 		}
 		op.bytes as I64
 	}
@@ -511,6 +611,7 @@ pub fun LinNetpollUnixArm(pdPtr: *CVoid, isWrite: I64) {
 	if unsafe ((pdPtr as I64) == 0) { return }
 	unsafe {
 		let pd = (pdPtr as *NatEpollDesc)
+		if LinNatAtomicLoadI64(&(*pd).closed) != 0 { return }
 		if isWrite != 0 {
 			NatWaitSlotReset(&(*pd).wrSlot)
 		} else {
@@ -530,7 +631,7 @@ pub fun LinNetpollUnixWait(pdPtr: *CVoid, isWrite: I64, timeoutNs: I64) -> I64 {
 		if LinNatAtomicLoadI64(&(*pd).closed) != 0 { return -1 }
 		let slot = if isWrite != 0 { &(*pd).wrSlot } else { &(*pd).rdSlot }
 		if timeoutNs > 0 {
-			let dl = LinOsNowNanos() + timeoutNs
+			let dl = NetpollSafeDeadlineNs(LinOsNowNanos(), timeoutNs)
 			var timer = NatTimerNode{
 				deadlineNs: dl
 				slot: slot
@@ -548,6 +649,23 @@ pub fun LinNetpollUnixWait(pdPtr: *CVoid, isWrite: I64, timeoutNs: I64) -> I64 {
 		NatWaitSlotWait(slot)
 		if LinNatAtomicLoadI64(&(*pd).closed) != 0 || LinNatAtomicLoadI64(&(*pd).gen) != startGen { return -1 }
 		0
+	}
+}
+
+@When(BuildTarget.OS == .Linux)
+@NoGC
+@Export("lin_netpoll_unix_unblock")
+pub fun LinNetpollUnixUnblock(pdPtr: *CVoid) {
+	if unsafe ((pdPtr as I64) == 0) { return }
+	unsafe {
+		let pd = (pdPtr as *NatEpollDesc)
+		LinNatAtomicStoreI64(&(*pd).closed, 1)
+		for true {
+			let curGen = LinNatAtomicLoadI64(&(*pd).gen)
+			if LinNatAtomicCasI64(&(*pd).gen, curGen, curGen + 1) { break }
+		}
+		_ = NatWaitSlotWake(&(*pd).rdSlot)
+		_ = NatWaitSlotWake(&(*pd).wrSlot)
 	}
 }
 
@@ -802,6 +920,7 @@ pub fun LinNetpollUnixArm(pdPtr: *CVoid, isWrite: I64) {
 	if unsafe ((pdPtr as I64) == 0) { return }
 	unsafe {
 		let pd = (pdPtr as *NatKqueueDesc)
+		if LinNatAtomicLoadI64(&(*pd).closed) != 0 { return }
 		if isWrite != 0 {
 			NatWaitSlotReset(&(*pd).wrSlot)
 		} else {
@@ -821,7 +940,7 @@ pub fun LinNetpollUnixWait(pdPtr: *CVoid, isWrite: I64, timeoutNs: I64) -> I64 {
 		if LinNatAtomicLoadI64(&(*pd).closed) != 0 { return -1 }
 		let slot = if isWrite != 0 { &(*pd).wrSlot } else { &(*pd).rdSlot }
 		if timeoutNs > 0 {
-			let dl = LinOsNowNanos() + timeoutNs
+			let dl = NetpollSafeDeadlineNs(LinOsNowNanos(), timeoutNs)
 			var timer = NatTimerNode{
 				deadlineNs: dl
 				slot: slot
@@ -839,6 +958,23 @@ pub fun LinNetpollUnixWait(pdPtr: *CVoid, isWrite: I64, timeoutNs: I64) -> I64 {
 		NatWaitSlotWait(slot)
 		if LinNatAtomicLoadI64(&(*pd).closed) != 0 || LinNatAtomicLoadI64(&(*pd).gen) != startGen { return -1 }
 		0
+	}
+}
+
+@When(BuildTarget.OS == .MacOS)
+@NoGC
+@Export("lin_netpoll_unix_unblock")
+pub fun LinNetpollUnixUnblock(pdPtr: *CVoid) {
+	if unsafe ((pdPtr as I64) == 0) { return }
+	unsafe {
+		let pd = (pdPtr as *NatKqueueDesc)
+		LinNatAtomicStoreI64(&(*pd).closed, 1)
+		for true {
+			let curGen = LinNatAtomicLoadI64(&(*pd).gen)
+			if LinNatAtomicCasI64(&(*pd).gen, curGen, curGen + 1) { break }
+		}
+		_ = NatWaitSlotWake(&(*pd).rdSlot)
+		_ = NatWaitSlotWake(&(*pd).wrSlot)
 	}
 }
 

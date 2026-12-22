@@ -28,7 +28,7 @@ With **zero external `gcc`, `clang`, NDK, Xcode, or system linker**, a single `l
 | Domain | What Lin Brings | Typical Outputs |
 | :--- | :--- | :--- |
 | **Game Clients & Interactive Apps** | Full-speed native AOT + low-pause concurrent tri-color GC; opt into `--hot-update` per package to ship KB-sized zero-JIT `.lbc` bytecode patches via `lin patch` (App Store friendly, `std.hot.OnReload` UI hooks, `--watch` dev live reload) | `.exe` / `.dll` / `.so` / `.dylib` / `.a` + `.lbc` |
-| **High-Concurrency Backends & Cloud** | Work-stealing M:N coroutines, fast `Channel`/`select`, native IOCP/epoll/kqueue netpoller, `std.http`/`std.net`/`std.json`/`std.log`/`std.cli`; Linux `x64`/`ARM64`/`RISC-V 64`/`LoongArch64` default to zero-libc static binaries ready for `FROM scratch` | Static ELF64 / PE64 / Mach-O |
+| **High-Concurrency Backends & Cloud** | Work-stealing M:N coroutines, fast `Channel`/`select`, native IOCP/epoll/kqueue netpoller, `std.http`/`std.net`/`std.json`/`std.sync`; Linux `x64`/`ARM64`/`RISC-V 64`/`LoongArch64` default to zero-libc static binaries ready for `FROM scratch` | Static ELF64 / PE64 / Mach-O |
 | **Cross-Platform Mobile, Desktop & Web** | Zero NDK or Xcode — cross-compile from any host to 16KB-aligned Android `.so`, OpenHarmony (`aarch64`/`riscv64`/`loongarch64`), iOS/Simulator `.a`/`.dylib`, Windows/macOS/FreeBSD, WASM32, and ES Module JS (`.mjs`) so protocols & core logic stay 100% shared | 16KB `.so` / `__.SYMDEF` `.a` / `.wasm` / `.mjs` |
 | **Low-Level FFI & Bare-Metal Firmware** | Zero borrow-checker friction in everyday code; drop into `@NoGC`, `unsafe`, `fixed`, `@Extern`, `@Embed`, and `bare = true` whenever you need deterministic hot paths, engine bindings, or MCU firmware | RISC-V 32/64 & ARM Cortex-M `.elf` / `.bin` / `.hex` / `.uf2` |
 
@@ -36,6 +36,7 @@ With **zero external `gcc`, `clang`, NDK, Xcode, or system linker**, a single `l
 
 ```lin
 import std.http
+import std.net
 
 @Serialize
 struct Health {
@@ -45,16 +46,22 @@ struct Health {
 
 fun Handle(req: http.Request) -> http.Response {
 	match req.path {
-		"/health" => http.Response.Json(Health{ status: "ok"; version: "0.11.0" }.ToJson())
+		"/health" => http.Response.Json(Health{ status: "ok"; version: "0.20.0" }.ToJson())
 		_ => http.Response.Ok("Hello from Lin!")
 	}
 }
 
 pub fun Main() -> I64 {
+	let addr = net.SocketAddr.New(net.IpAddr.UnspecifiedV4(), 8080u16)
+	var srv = match http.Server.Bind(addr, http.ServerOptions{}) {
+		.Ok(s) => s
+		.Err(e) => { Println("bind error: ${e}"); return 1 }
+	}
+	defer { srv.Close() }
 	// Each connection runs on a lightweight M:N coroutine with concurrent GC
-	match http.Serve("0.0.0.0", 8080, Handle) {
+	match srv.Serve(Handle) {
 		.Ok(_) => 0
-		.Err(e) => { Println("serve error: " + e); 1 }
+		.Err(e) => { Println("serve error: ${e}"); 1 }
 	}
 }
 ```
@@ -66,14 +73,14 @@ pub fun Main() -> I64 {
 - **Ergonomic Type System**: Nullable `?T`, typed error flows `T ! E` (`try` / `?.` / `??`), exhaustive `match`, traits & dynamic dispatch `dyn Trait`, declaration-site generics `[T]`, closures, reflection-free `@Serialize` codegen, and `defer`.
 - **Fast M:N Coroutine Concurrency**: Lightweight coroutines (`spawn -> Task[T]`), high-throughput `Channel[T]` (`runnext` handoff + batch work-stealing), multi-way `select`, timers, and native async Netpoller (`IOCP` / `epoll` / `kqueue`).
 - **Zero-Toolchain 22-Target Cross-Compilation**: One binary targets **Windows (x64/ARM64)**, **Linux (x64/ARM64/RISC-V 64/LoongArch64 default zero-libc static ELF64 with `no_libc = true` CI gate)**, **FreeBSD (x64/ARM64)**, **macOS ARM64**, **Android (ARM64/x64, 16KB aligned)**, **OHOS (ARM64/RISC-V 64/LoongArch64)**, **iOS & Simulator**, **WASM32 (`wasm32-wasi`/`wasm32-none`)**, **JavaScript ES Module (`js`)**, **RISC-V 32 & 64 bare-metal**, and **ARM Cortex-M** — with whole-program reachability DCE across all targets.
-- **Explicit Low-Level Escape Hatch & `bare` Mode**: `unsafe`, `@file:Unsafe`, `*T` (`Ptr[T]`), `fixed`, `@NoGC`, `@Embed` (compile-time file/directory embedding + zero-GC `core.embed.FS`), thread-safe module-level `let` globals, `bare = true` / `--bare` (`--soft-float`, `--size-report`, `[memory]` Flash/RAM checks, `SHT_NOBITS` `.bss`, `@Interrupt`/`@Section`/`@Align`/`@PanicHandler`, `.elf`/`.bin`/`.hex`/`.uf2`), `@Extern` / `@ReprC`, and the zero-OS `core` library (`core.atomic`, `core.sync`, `core.buf`, `core.arch`, `core.mmio`, `core.fmt`, `core.embed`, `core.math`, `core.mem`, `core.bits`).
+- **Explicit Low-Level Escape Hatch & `bare` Mode**: `unsafe`, `@file:Unsafe`, `*T` (`Ptr[T]`), `fixed`, `@NoGC`, `@Embed` (compile-time file/directory embedding + zero-GC `core.embed.Fs`), thread-safe module-level `let` globals, `bare = true` / `--bare` (`--soft-float`, `--size-report`, `[memory]` Flash/RAM checks, `SHT_NOBITS` `.bss`, `@Interrupt`/`@Section`/`@Align`/`@PanicHandler`, `.elf`/`.bin`/`.hex`/`.uf2`), `@Extern` / `@ReprC`, and the zero-OS `core` library (`core.ffi`, `core.alloc`, `core.sort`, `core.atomic`, `core.sync`, `core.buf`, `core.arch`, `core.mmio`, `core.fmt`, `core.embed`, `core.math`, `core.mem`, `core.bits`, `core.simd`, `core.hint`).
 - **Batteries-Included Toolchain & `std` Library**:
   - `lin build` / `lin run` / `lin patch` — 128-bit content-addressed build cache, 22-target cross-builds (plus `lin run --target js|wasm32-wasi`) & hot-patch tooling
   - `lin test` / `lin bench` — parallel + cached test runner `(cached)` (supports `--target wasm32-wasi` & `--target js`), multi-sample benchmarks (`Median`, `B/op`, `allocs/op`, `--save` / `--compare`)
   - `lin init`, `lin targets` and `lin clean` cover project templates, target capabilities and local artifacts.
   - Starting with 0.12.0, Lin supports packages from the [Lin index](https://linlang-dev.github.io/packages/). Run `lin search uuid`, `lin info lin-community/uuid` or `lin add lin-community/uuid`. Commit `lin.lock` and run `lin fetch` to reproduce those checkouts. Use `lin update` to upgrade within constraints and `lin remove uuid` to drop a dependency. For a public library, run `lin publish --dry-run` before `lin publish` and register the GitHub repository once. Git and curl are required for remote packages.
   - `lin doc` / `lin fmt [--check]` / `lin gen` / `lin lsp` — offline HTML/Markdown API docs, recursive formatter & CI check, codegen & built-in LSP (with VS Code extension)
-  - **Batteries-Included `std`**: `std.hot`, `std.http`, `std.net` (TCP/UDP + pure-Lin DNS), `std.cli`, `std.log`, `std.sync` (`Once`, `Lazy`, `WaitGroup`), `std.json`, `std.encoding`, `std.hash`, `std.fs`, `std.path`, `std.time`, `std.rand`, `std.testing` (see [`examples/static_server`](examples/static_server))
+  - **Batteries-Included `std`**: `std.hot`, `std.http` (pure HTTP/1.1), `std.net` (TCP/UDP + pure-Lin DNS), `std.sync` (`Once`, `Lazy`, `WaitGroup`, `RwLock`), `std.json`, `std.bytes`, `std.encoding`, `std.hash`, `std.fs`, `std.path`, `std.process`, `std.time`, `std.rand`, `std.runtime`, `std.testing` (see [`examples/static_server`](examples/static_server))
   - **Diagnostics & Debugging**: Source-highlighted errors & warnings, PE64/ELF64/Mach-O DWARF v4 (`gdb` / `lldb`), `LIN_GCTRACE=1`, `LIN_HEAPPROF` / `LIN_CPUPROF`, `--race`, and `std.runtime.DumpTasks()`.
 
 ## Install

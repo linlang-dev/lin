@@ -1,59 +1,75 @@
-//! Thread-safe lazy initialization primitives (`Once[T]`, `Lazy[T]`).
+//! Thread-safe synchronization primitives (`Once[T]`, `Lazy[T]`, `WaitGroup`, `RwLock[T]`).
 
 @file:When(BuildTarget.HAS_THREADS)
 
 import core.atomic
 
+struct OnceCell[T] {
+	pub state: atomic.I64
+	pub value: ?T
+}
+
 /// A thread-safe synchronization cell that can be written to at most once.
 pub struct Once[T] {
-	state: ^atomic.I64
-	mu: Mutex[?T]
+	cell: ^OnceCell[T]
+	mu: Mutex[Bool]
 }
 
 def[T] Once[T] {
 	/// Creates a new uninitialized `Once[T]` cell.
 	pub fun New() -> Once[T] {
 		Once[T]{
-			state: box atomic.I64.New(0)
-			mu: Mutex[?T].New(Option[T].None)
+			cell: box OnceCell[T]{ state: atomic.I64.New(0); value: Option[T].None }
+			mu: Mutex[Bool].New(false)
 		}
 	}
 
 	/// Returns `true` if the value has already been initialized.
 	pub fun IsInitialized(self) -> Bool {
-		let st = self.state
-		(*st).Load() == 2
+		let c = self.cell
+		(*c).state.Load() == 2
 	}
 
 	/// Returns the stored value if initialized, or `Option.None` otherwise.
 	pub fun Get(self) -> ?T {
-		let st = self.state
-		if (*st).Load() != 2 {
+		let c = self.cell
+		if (*c).state.Load() != 2 {
 			return Option[T].None
 		}
-		self.mu.Get()
+		(*c).value
 	}
 
 	/// Returns the stored value, initializing it once with `initFn` if empty.
-	pub fun GetOrInit(var self, initFn: () -> T) -> T {
-		let st = self.state
-		if (*st).Load() == 2 {
-			match self.mu.Get() {
-				.Some(v) => { return v }
+	pub fun GetOrInit(self, initFn: () -> T) -> T {
+		let c = self.cell
+		if (*c).state.Load() == 2 {
+			match (*c).value {
+				.Some(v) => return v
 				.None => {}
 			}
 		}
-		self.mu.With((slot) => {
-			match *slot {
-				.Some(_) => {}
-				.None => {
-					let v = initFn()
-					*slot = Option[T].Some(v)
-					(*st).Store(2)
+		let panicErr: ^?String = box .None
+		self.mu.With((_) => {
+			if (*c).state.Load() == 2 {
+				return
+			}
+			let res = recover {
+				initFn()
+			}
+			match res {
+				.Ok(v) => {
+					(*c).value = Option[T].Some(v)
+					(*c).state.Store(2)
+				}
+				.Err(msg) => {
+					*panicErr = .Some(msg)
 				}
 			}
 		})
-		match self.mu.Get() {
+		if let .Some(msg) = *panicErr {
+			panic(msg)
+		}
+		match (*c).value {
 			.Some(v) => v
 			.None => panic("Once.GetOrInit: value uninitialized after init")
 		}
@@ -81,36 +97,51 @@ def[T] Lazy[T] {
 	}
 
 	/// Returns the value, running the initializer once on first call.
-	pub fun Get(var self) -> T {
+	pub fun Get(self) -> T {
 		let fn = self.initFn
 		self.once.GetOrInit(fn)
 	}
 }
 
+struct WgState {
+	pub count: I64
+	pub doneCh: Channel[Unit]
+}
+
 /// Waits for a collection of spawned tasks to finish (Go-style `WaitGroup`).
 pub struct WaitGroup {
-	count: ^atomic.I64
-	doneCh: Channel[I64]
+	mu: Mutex[WgState]
 }
 
 def WaitGroup {
 	/// Creates a new `WaitGroup` with count `0`.
 	pub fun New() -> WaitGroup {
 		WaitGroup{
-			count: box atomic.I64.New(0)
-			doneCh: Channel[I64].New(1)
+			mu: Mutex[WgState].New(WgState{ count: 0; doneCh: Channel[Unit].New(0) })
 		}
 	}
 
 	/// Adds `delta` (typically positive) to the `WaitGroup` counter.
 	pub fun Add(self, delta: I64) {
-		let prev = (*self.count).FetchAdd(delta)
-		let next = prev + delta
-		if next < 0 {
+		let negErr = box false
+		self.mu.With((st) => {
+			let prev = st.count
+			let next = prev + delta
+			if next < 0 {
+				*negErr = true
+				return
+			}
+			if prev == 0 && next > 0 && st.doneCh.IsClosed() {
+				st.doneCh = Channel[Unit].New(0)
+			}
+			st.count = next
+			if prev > 0 && next == 0 {
+				var ch = st.doneCh
+				ch.Close()
+			}
+		})
+		if *negErr {
 			panic("WaitGroup: negative counter")
-		}
-		if prev > 0 && next == 0 {
-			_ = self.doneCh.TrySend(1)
 		}
 	}
 
@@ -121,8 +152,287 @@ def WaitGroup {
 
 	/// Blocks until the `WaitGroup` counter reaches `0`.
 	pub fun Wait(self) {
-		for (*self.count).Load() > 0 {
-			_ = <-self.doneCh
+		let chRef: ^?Channel[Unit] = box .None
+		self.mu.With((st) => {
+			if st.count > 0 {
+				*chRef = .Some(st.doneCh)
+			}
+		})
+		if let .Some(ch) = *chRef {
+			_ = <-ch
 		}
+	}
+}
+
+struct RwState {
+	pub readers: I64
+	pub writerActive: Bool
+	pub readWaiters: List[Channel[Unit]]
+	pub writeWaiters: List[Channel[Unit]]
+	pub writeHead: I64
+}
+
+/// A fair, M:N scheduler-friendly reader-writer lock protecting a value of type `T`.
+///
+/// Multiple readers may hold the lock concurrently, while a writer holds exclusive access.
+/// Incoming readers queue behind waiting writers so writers are never starved, and
+/// completed writers wake queued readers in a batch so readers are not starved either.
+/// Blocked tasks suspend on runtime channels with zero busy-waiting.
+pub struct RwLock[T] {
+	mu: Mutex[RwState]
+	val: ^T
+}
+
+/// RAII-style read guard returned by `RwLock.Read` / `RwLock.TryRead`.
+///
+/// Implements `Close`; pair with `defer { guard.Close() }` to ensure panic-safe unlocking.
+pub struct RwReadGuard[T] {
+	lock: RwLock[T]
+	released: ^atomic.Bool
+}
+
+/// RAII-style write guard returned by `RwLock.Write` / `RwLock.TryWrite`.
+///
+/// Implements `Close`; pair with `defer { guard.Close() }` to ensure panic-safe unlocking.
+pub struct RwWriteGuard[T] {
+	lock: RwLock[T]
+	released: ^atomic.Bool
+}
+
+def[T] RwReadGuard[T] {
+	/// Returns a reference to the protected value.
+	/// Panics if the guard has already been unlocked.
+	pub fun Get(self) -> ^T {
+		if (*self.released).Load() {
+			panic("RwReadGuard: use after unlock")
+		}
+		self.lock.val
+	}
+
+	/// Releases this read lock (idempotent across copies).
+	pub fun Unlock(var self) {
+		if (*self.released).CompareExchange(false, true) {
+			self.lock.ReleaseRead()
+		}
+	}
+}
+
+def[T] RwReadGuard[T]: Close {
+	/// Releases this read lock (idempotent across copies).
+	pub fun Close(var self) {
+		self.Unlock()
+	}
+}
+
+def[T] RwWriteGuard[T] {
+	/// Returns a mutable reference to the protected value.
+	/// Panics if the guard has already been unlocked.
+	pub fun Get(self) -> ^T {
+		if (*self.released).Load() {
+			panic("RwWriteGuard: use after unlock")
+		}
+		self.lock.val
+	}
+
+	/// Replaces the protected value in place.
+	/// Panics if the guard has already been unlocked.
+	pub fun Set(self, value: T) {
+		*self.Get() = value
+	}
+
+	/// Releases this write lock (idempotent across copies).
+	pub fun Unlock(var self) {
+		if (*self.released).CompareExchange(false, true) {
+			self.lock.ReleaseWrite()
+		}
+	}
+}
+
+def[T] RwWriteGuard[T]: Close {
+	/// Releases this write lock (idempotent across copies).
+	pub fun Close(var self) {
+		self.Unlock()
+	}
+}
+
+fun PopWriteWaiter(st: ^RwState) -> ?Channel[Unit] {
+	if (*st).writeHead >= (*st).writeWaiters.Len() {
+		return .None
+	}
+	let ch = (*st).writeWaiters[(*st).writeHead]
+	(*st).writeHead += 1
+	if (*st).writeHead >= (*st).writeWaiters.Len() {
+		(*st).writeWaiters.Clear()
+		(*st).writeHead = 0
+	} else if (*st).writeHead >= 32 && (*st).writeHead * 2 >= (*st).writeWaiters.Len() {
+		let rem = (*st).writeWaiters.Len() - (*st).writeHead
+		var i = 0
+		for i < rem {
+			(*st).writeWaiters.Set(i, (*st).writeWaiters[(*st).writeHead + i])
+			i += 1
+		}
+		for (*st).writeWaiters.Len() > rem {
+			_ = (*st).writeWaiters.Pop()
+		}
+		(*st).writeHead = 0
+	}
+	.Some(ch)
+}
+
+def[T] RwLock[T] {
+	/// Creates a new `RwLock[T]` wrapping `init`.
+	pub fun New(init: T) -> RwLock[T] {
+		RwLock[T]{
+			mu: Mutex[RwState].New(RwState{
+				readers: 0
+				writerActive: false
+				readWaiters: []
+				writeWaiters: []
+				writeHead: 0
+			})
+			val: box init
+		}
+	}
+
+	fun ReleaseRead(self) {
+		let bad = self.mu.With((st) => {
+			if (*st).readers <= 0 {
+				return true
+			}
+			(*st).readers -= 1
+			if (*st).readers == 0 && !(*st).writerActive {
+				if let .Some(wch) = PopWriteWaiter(st) {
+					(*st).writerActive = true
+					_ = wch.TrySend(.())
+				}
+			}
+			false
+		})
+		if bad {
+			panic("RwLock: ReleaseRead called with no active readers")
+		}
+	}
+
+	fun ReleaseWrite(self) {
+		let bad = self.mu.With((st) => {
+			if !(*st).writerActive {
+				return true
+			}
+			if (*st).readWaiters.Len() > 0 {
+				(*st).writerActive = false
+				let n = (*st).readWaiters.Len()
+				(*st).readers += n
+				var i = 0
+				for i < n {
+					let rch = (*st).readWaiters[i]
+					_ = rch.TrySend(.())
+					i += 1
+				}
+				(*st).readWaiters.Clear()
+			} else if let .Some(wch) = PopWriteWaiter(st) {
+				(*st).writerActive = true
+				_ = wch.TrySend(.())
+			} else {
+				(*st).writerActive = false
+			}
+			false
+		})
+		if bad {
+			panic("RwLock: ReleaseWrite called with no active writer")
+		}
+	}
+
+	/// Acquires a shared read lock, suspending the current task if a writer holds or is waiting for the lock.
+	pub fun Read(self) -> RwReadGuard[T] {
+		let waitCh = self.mu.With((st) => {
+			if !(*st).writerActive && (*st).writeHead >= (*st).writeWaiters.Len() {
+				(*st).readers += 1
+				Option[Channel[Unit]].None
+			} else {
+				let ch = Channel[Unit].New(1)
+				(*st).readWaiters.Push(ch)
+				Option[Channel[Unit]].Some(ch)
+			}
+		})
+		if let .Some(ch) = waitCh {
+			_ = <-ch
+		}
+		RwReadGuard[T]{
+			lock: self
+			released: box atomic.Bool.New(false)
+		}
+	}
+
+	/// Attempts to acquire a shared read lock without blocking.
+	pub fun TryRead(self) -> ?RwReadGuard[T] {
+		let ok = self.mu.With((st) => {
+			if !(*st).writerActive && (*st).writeHead >= (*st).writeWaiters.Len() {
+				(*st).readers += 1
+				true
+			} else {
+				false
+			}
+		})
+		if !ok {
+			return .None
+		}
+		.Some(RwReadGuard[T]{
+			lock: self
+			released: box atomic.Bool.New(false)
+		})
+	}
+
+	/// Acquires an exclusive write lock, suspending the current task until all readers and prior writers release.
+	pub fun Write(self) -> RwWriteGuard[T] {
+		let waitCh = self.mu.With((st) => {
+			if !(*st).writerActive && (*st).readers == 0 {
+				(*st).writerActive = true
+				Option[Channel[Unit]].None
+			} else {
+				let ch = Channel[Unit].New(1)
+				(*st).writeWaiters.Push(ch)
+				Option[Channel[Unit]].Some(ch)
+			}
+		})
+		if let .Some(ch) = waitCh {
+			_ = <-ch
+		}
+		RwWriteGuard[T]{
+			lock: self
+			released: box atomic.Bool.New(false)
+		}
+	}
+
+	/// Attempts to acquire an exclusive write lock without blocking.
+	pub fun TryWrite(self) -> ?RwWriteGuard[T] {
+		let ok = self.mu.With((st) => {
+			if !(*st).writerActive && (*st).readers == 0 && (*st).writeHead >= (*st).writeWaiters.Len() {
+				(*st).writerActive = true
+				true
+			} else {
+				false
+			}
+		})
+		if !ok {
+			return .None
+		}
+		.Some(RwWriteGuard[T]{
+			lock: self
+			released: box atomic.Bool.New(false)
+		})
+	}
+
+	/// Executes `f` under a shared read lock and unlocks automatically (even on panic).
+	pub fun WithRead[R](self, f: (^T) -> R) -> R {
+		var g = self.Read()
+		defer { g.Close() }
+		f(g.Get())
+	}
+
+	/// Executes `f` under an exclusive write lock and unlocks automatically (even on panic).
+	pub fun WithWrite[R](self, f: (^T) -> R) -> R {
+		var g = self.Write()
+		defer { g.Close() }
+		f(g.Get())
 	}
 }

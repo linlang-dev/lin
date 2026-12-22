@@ -2,6 +2,15 @@
 @file:NoGC
 
 import core.atomic
+import core.fmt
+import core.mem
+
+const RING_MAX_CAP: I64 = 4611686018427387903
+
+@Align(64)
+struct CachePad64 {
+	_pad: U8
+}
 
 /// Zero-GC fixed-capacity vector backed by caller-owned unmanaged storage (`Array[T, N]` or static buffer).
 pub struct FixedVec[T] {
@@ -20,7 +29,6 @@ def[T] FixedVec[T] {
 		}
 	}
 
-	pub fun Len(self) -> I64 { self.len }
 	pub fun Cap(self) -> I64 { self.cap }
 	pub fun IsEmpty(self) -> Bool { self.len == 0 }
 	pub fun IsFull(self) -> Bool { self.len >= self.cap }
@@ -51,6 +59,44 @@ def[T] FixedVec[T] {
 		Option[T].Some(v)
 	}
 
+	/// Returns the last element without removing it, or `Option.None` when empty.
+	pub fun Peek(self) -> ?T {
+		if self.len <= 0 {
+			return Option[T].None
+		}
+		let v = unsafe { self.ptr[self.len - 1] }
+		Option[T].Some(v)
+	}
+
+	/// Overwrites the element at `idx`; returns `false` if out of bounds.
+	pub fun TrySet(var self, idx: I64, val: T) -> Bool {
+		if idx < 0 || idx >= self.len {
+			return false
+		}
+		unsafe {
+			self.ptr[idx] = val
+		}
+		true
+	}
+
+	/// Copies up to `cap` elements into `dst` and returns the number of elements copied.
+	pub unsafe fun CopyTo(self, dst: *T, cap: I64) -> I64 {
+		if cap <= 0 || self.len <= 0 { return 0 }
+		let n = if self.len < cap { self.len } else { cap }
+		var i: I64 = 0
+		unsafe {
+			for i < n {
+				dst[i] = self.ptr[i]
+				i += 1
+			}
+		}
+		n
+	}
+}
+
+def[T] FixedVec[T]: ReadSeq[T], MutSeq[T] {
+	pub fun Len(self) -> I64 { self.len }
+
 	/// Returns the element at `idx`, or `Option.None` if out of bounds.
 	pub fun Get(self, idx: I64) -> ?T {
 		if idx < 0 || idx >= self.len {
@@ -60,35 +106,95 @@ def[T] FixedVec[T] {
 		Option[T].Some(v)
 	}
 
-	/// Overwrites the element at `idx`; returns `false` if out of bounds.
-	pub fun Set(var self, idx: I64, val: T) -> Bool {
+	/// Overwrites the element at `idx`, panicking if out of bounds.
+	pub fun Set(var self, idx: I64, val: T) {
 		if idx < 0 || idx >= self.len {
-			return false
+			panic("core.buf.FixedVec.Set: index out of bounds")
 		}
 		unsafe {
 			self.ptr[idx] = val
 		}
-		true
+	}
+
+	/// Swaps the elements at indices `i` and `j`, panicking if out of bounds.
+	pub fun Swap(var self, i: I64, j: I64) {
+		if i < 0 || i >= self.len || j < 0 || j >= self.len {
+			panic("core.buf.FixedVec.Swap: index out of bounds")
+		}
+		if i == j { return }
+		unsafe {
+			let tmp = self.ptr[i]
+			self.ptr[i] = self.ptr[j]
+			self.ptr[j] = tmp
+		}
+	}
+
+	/// Mutates the element at `idx` in place via `cb`, panicking if out of bounds.
+	pub fun UpdateAt(var self, idx: I64, cb: (var T) -> Unit) {
+		if idx < 0 || idx >= self.len {
+			panic("core.buf.FixedVec.UpdateAt: index out of bounds")
+		}
+		unsafe {
+			var item = self.ptr[idx]
+			cb(var item)
+			self.ptr[idx] = item
+		}
 	}
 }
 
-/// Zero-GC lock-free SPSC (single-producer, single-consumer) ring buffer backed by `core.atomic.U32`.
+def FixedVec[U8] {
+	/// Writes all buffered bytes into `w`.
+	pub fun WriteTo[W](self, var w: W) where W: fmt.ByteWriter {
+		var i: I64 = 0
+		for i < self.len {
+			w.WriteByte(unsafe { self.ptr[i] })
+			i += 1
+		}
+	}
+}
+
+def FixedVec[U8]: fmt.ByteWriter {
+	pub fun WriteByte(var self, b: U8) {
+		_ = self.Push(b)
+	}
+
+	pub fun WriteBytes(var self, data: Slice[U8]) {
+		let n = data.Len()
+		if n <= 0 { return }
+		let avail = self.cap - self.len
+		if avail <= 0 { return }
+		let copyLen = if n < avail { n } else { avail }
+		fixed (data) {
+			unsafe {
+				mem.Copy(self.ptr + self.len, data.AsPtr(), copyLen)
+			}
+		}
+		self.len += copyLen
+	}
+}
+
+/// Zero-GC lock-free SPSC (single-producer, single-consumer) ring buffer backed by `core.atomic.U64`.
+/// `head` and `tail` are separated by a 64-byte `@Align(64)` cache-line pad to avoid false sharing.
 /// Safe for ISR <-> main-loop and dual-core streaming with zero division/modulo overhead and no wasted slot.
 pub struct RingBuf[T] {
 	ptr: *T
 	cap: I64
-	head: atomic.U32
-	tail: atomic.U32
+	head: atomic.U64
+	_pad: CachePad64
+	tail: atomic.U64
 }
 
 def[T] RingBuf[T] {
 	/// Wraps caller-owned backing storage of `cap` elements as an empty lock-free SPSC `RingBuf[T]`.
+	/// `cap` must satisfy `0 < cap <= I64_MAX / 2`; invalid capacities produce an unusable zero-capacity ring.
 	pub unsafe fun FromRaw(ptr: *T, cap: I64) -> RingBuf[T] {
+		let validCap = if cap > 0 && cap <= RING_MAX_CAP { cap } else { 0 }
 		RingBuf[T]{
 			ptr: ptr
-			cap: if cap > 0 { cap } else { 0 }
-			head: atomic.U32.New(0u32)
-			tail: atomic.U32.New(0u32)
+			cap: validCap
+			head: atomic.U64.New(0u64)
+			_pad: CachePad64{ _pad: 0u8 }
+			tail: atomic.U64.New(0u64)
 		}
 	}
 
@@ -98,7 +204,10 @@ def[T] RingBuf[T] {
 		if self.cap <= 0 { return 0 }
 		let h = self.head.Load() as I64
 		let t = self.tail.Load() as I64
-		if t >= h { t - h } else { (2 * self.cap - h) + t }
+		let raw = if t >= h { t - h } else { (2 * self.cap - h) + t }
+		if raw < 0 { return 0 }
+		if raw > self.cap { return self.cap }
+		raw
 	}
 
 	pub fun IsEmpty(self) -> Bool {
@@ -110,8 +219,8 @@ def[T] RingBuf[T] {
 	}
 
 	pub fun Clear(var self) {
-		self.head.Store(0u32)
-		self.tail.Store(0u32)
+		self.head.Store(0u64)
+		self.tail.Store(0u64)
 	}
 
 	/// Enqueues one element (producer side); returns `false` when full.
@@ -127,8 +236,42 @@ def[T] RingBuf[T] {
 		}
 		let nt = t + 1
 		let wrapped = if nt >= 2 * self.cap { 0 } else { nt }
-		self.tail.Store(wrapped as U32)
+		self.tail.Store(wrapped as U64)
 		true
+	}
+
+	/// Enqueues as many elements from `items` as capacity allows (producer side), returning the count pushed.
+	pub fun PushSlice(var self, items: Slice[T]) -> I64 {
+		let total = items.Len()
+		if self.cap <= 0 || total <= 0 { return 0 }
+		let h = self.head.Load() as I64
+		let t = self.tail.Load() as I64
+		let usedRaw = if t >= h { t - h } else { (2 * self.cap - h) + t }
+		let used = if usedRaw < 0 { 0 } else if usedRaw > self.cap { self.cap } else { usedRaw }
+		let free = self.cap - used
+		if free <= 0 { return 0 }
+		let pushLen = if total < free { total } else { free }
+		let startIdx = if t >= self.cap { t - self.cap } else { t }
+		let firstCap = self.cap - startIdx
+		let firstLen = if pushLen < firstCap { pushLen } else { firstCap }
+		var i: I64 = 0
+		unsafe {
+			for i < firstLen {
+				self.ptr[startIdx + i] = items[i]
+				i += 1
+			}
+			var j: I64 = 0
+			let secondLen = pushLen - firstLen
+			for j < secondLen {
+				self.ptr[j] = items[firstLen + j]
+				j += 1
+			}
+		}
+		let twoCap = 2 * self.cap
+		let nt = t + pushLen
+		let wrapped = if nt >= twoCap { nt - twoCap } else { nt }
+		self.tail.Store(wrapped as U64)
+		pushLen
 	}
 
 	/// Dequeues one element (consumer side), or returns `Option.None` when empty.
@@ -141,8 +284,57 @@ def[T] RingBuf[T] {
 		let v = unsafe { self.ptr[idx] }
 		let nh = h + 1
 		let wrapped = if nh >= 2 * self.cap { 0 } else { nh }
-		self.head.Store(wrapped as U32)
+		self.head.Store(wrapped as U64)
 		Option[T].Some(v)
+	}
+
+	/// Dequeues up to `maxLen` elements into `dst` (consumer side), returning the count popped.
+	pub unsafe fun PopSlice(var self, dst: *T, maxLen: I64) -> I64 {
+		if self.cap <= 0 || maxLen <= 0 { return 0 }
+		let h = self.head.Load() as I64
+		let t = self.tail.Load() as I64
+		let availRaw = if t >= h { t - h } else { (2 * self.cap - h) + t }
+		let avail = if availRaw < 0 { 0 } else if availRaw > self.cap { self.cap } else { availRaw }
+		if avail <= 0 { return 0 }
+		let popLen = if maxLen < avail { maxLen } else { avail }
+		let startIdx = if h >= self.cap { h - self.cap } else { h }
+		let firstCap = self.cap - startIdx
+		let firstLen = if popLen < firstCap { popLen } else { firstCap }
+		var i: I64 = 0
+		unsafe {
+			for i < firstLen {
+				dst[i] = self.ptr[startIdx + i]
+				i += 1
+			}
+			var j: I64 = 0
+			let secondLen = popLen - firstLen
+			for j < secondLen {
+				dst[firstLen + j] = self.ptr[j]
+				j += 1
+			}
+		}
+		let twoCap = 2 * self.cap
+		let nh = h + popLen
+		let wrapped = if nh >= twoCap { nh - twoCap } else { nh }
+		self.head.Store(wrapped as U64)
+		popLen
+	}
+
+	/// Dequeues elements into `dst` up to `dst.Cap() - dst.Len()`, returning the count popped.
+	pub fun PopTo(var self, var dst: FixedVec[T]) -> I64 {
+		let space = dst.Cap() - dst.Len()
+		if space <= 0 { return 0 }
+		var popped: I64 = 0
+		for popped < space {
+			match self.Pop() {
+				.Some(v) => {
+					if !dst.Push(v) { break }
+					popped += 1
+				}
+				.None => { break }
+			}
+		}
+		popped
 	}
 
 	/// Peeks the oldest element without consuming it.

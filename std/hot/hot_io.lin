@@ -1,35 +1,149 @@
+//! Filesystem-backed `.lbc` patch loader and watch-file poller for `std.hot`.
+
 @file:When(BuildTarget.HAS_GC && BuildTarget.HAS_FS)
 
 import std.fs
 import std.hash
 
-/// Polls `path` once and applies it if its `.lbc` payload changed since the last load.
-pub fun PollWatchFile(path: String) -> Bool {
-	if path == "" || !fs.Exists(path) { return false }
-	let raw = (fs.ReadText(path).Ok() ?? "")
-	if raw.Len() < 16 { return false }
-	let digest = hash.Sha256Hex(raw)
-	unsafe {
-		if digest == gHotWatchLastSha { return false }
-		gHotWatchLastSha = digest
-	}
-	let bs: List[U8] = []
-	bs.AppendSlice(raw.Bytes())
-	match LoadPatch(bs) {
-		.Ok(_) => true
-		.Err(_) => false
+/// Tracks the last applied `.lbc` digest and file size for `PollWatchFileWith`.
+pub struct WatchPollState {
+	pub lastSha: String
+	pub lastSize: I64
+}
+
+def WatchPollState {
+	/// Creates an empty `WatchPollState`.
+	pub fun New() -> WatchPollState {
+		WatchPollState{ lastSha: ""; lastSize: -1 }
 	}
 }
 
-/// Loads a `.lbc` patch directly from a file path on disk.
-pub fun LoadPatchFile(path: String) -> HotReport ! String {
-	if !fs.Exists(path) {
-		return .Err("hot: patch file not found: " + path)
+@When(BuildTarget.HAS_THREADS)
+let gWatchStates: Mutex[Map[String, ^WatchPollState]] = Mutex[Map[String, ^WatchPollState]].New([:])
+
+@When(!BuildTarget.HAS_THREADS)
+unsafe var gWatchStatesSingle: Map[String, ^WatchPollState] = [:]
+
+@When(BuildTarget.HAS_THREADS)
+fun WithWatchState(path: String, f: (^WatchPollState) -> Unit) {
+	let stRef: ^?^WatchPollState = box .None
+	gWatchStates.With((m) => {
+		if (*m).Has(path) {
+			*stRef = .Some((*m).GetOr(path, box WatchPollState.New()))
+		} else {
+			let st = box WatchPollState.New()
+			(*m).Set(path, st)
+			*stRef = .Some(st)
+		}
+	})
+	if let .Some(st) = *stRef {
+		f(st)
 	}
-	let raw = (fs.ReadText(path).Ok() ?? "")
-	let bs: List[U8] = []
-	if raw.Len() > 0 {
-		bs.AppendSlice(raw.Bytes())
+}
+
+@When(!BuildTarget.HAS_THREADS)
+fun WithWatchState(path: String, f: (^WatchPollState) -> Unit) {
+	unsafe {
+		if !gWatchStatesSingle.Has(path) {
+			gWatchStatesSingle.Set(path, box WatchPollState.New())
+		}
+		let st = gWatchStatesSingle.GetOr(path, box WatchPollState.New())
+		f(st)
 	}
-	LoadPatch(bs)
+}
+
+fun ReadBinaryFile(path: String) -> List[U8] ! HotError {
+	if path == "" {
+		return .Err(HotError{ kind: .InvalidInput; message: "hot: empty patch file path" })
+	}
+	var f = match fs.File.Open(path) {
+		.Ok(file) => file
+		.Err(e) => return .Err(HotError{ kind: .Io; message: e.ToString() })
+	}
+	defer f.Close()
+	let buf: List[U8] = List[U8].WithCapacity(4096)
+	for true {
+		match f.Read(buf, 65536) {
+			.Ok(n) => {
+				if n == 0 { break }
+			}
+			.Err(e) => {
+				if e.kind == .Interrupted { continue }
+				return .Err(HotError{ kind: .Io; message: e.ToString() })
+			}
+		}
+	}
+	.Ok(buf)
+}
+
+/// Polls `path` once using explicit `state` and applies it if its `.lbc` payload changed.
+pub fun PollWatchFileWith(path: String, state: ^WatchPollState) -> ?HotReport ! HotError {
+	if path == "" {
+		return .Err(HotError{ kind: .InvalidInput; message: "hot: empty watch file path" })
+	}
+	let meta = match fs.Stat(path) {
+		.Ok(m) => m
+		.Err(e) => return .Err(HotError{ kind: .Io; message: e.ToString() })
+	}
+	if !meta.isFile {
+		return .Err(HotError{ kind: .Io; message: "hot: watch path is not a regular file: " + path })
+	}
+	if meta.size < 16 {
+		return .Ok(.None)
+	}
+	let buf = try ReadBinaryFile(path)
+	if buf.Len() < 16 {
+		return .Ok(.None)
+	}
+	let digest = hash.Sha256Hex(buf[0..buf.Len()])
+	if digest == (*state).lastSha && meta.size == (*state).lastSize {
+		return .Ok(.None)
+	}
+	let rep = try LoadPatch(buf[0..buf.Len()])
+	(*state).lastSha = digest
+	(*state).lastSize = meta.size
+	.Ok(.Some(rep))
+}
+
+/// Polls `path` once and applies it if its `.lbc` payload changed since the last load.
+pub fun PollWatchFile(path: String) -> ?HotReport ! HotError {
+	if path == "" {
+		return .Err(HotError{ kind: .InvalidInput; message: "hot: empty watch file path" })
+	}
+	let meta = match fs.Stat(path) {
+		.Ok(m) => m
+		.Err(e) => return .Err(HotError{ kind: .Io; message: e.ToString() })
+	}
+	if !meta.isFile {
+		return .Err(HotError{ kind: .Io; message: "hot: watch path is not a regular file: " + path })
+	}
+	if meta.size < 16 {
+		return .Ok(.None)
+	}
+	let buf = try ReadBinaryFile(path)
+	if buf.Len() < 16 {
+		return .Ok(.None)
+	}
+	let digest = hash.Sha256Hex(buf[0..buf.Len()])
+	let changed = box false
+	WithWatchState(path, (st) => {
+		if digest != (*st).lastSha || meta.size != (*st).lastSize {
+			*changed = true
+		}
+	})
+	if !*changed {
+		return .Ok(.None)
+	}
+	let rep = try LoadPatch(buf[0..buf.Len()])
+	WithWatchState(path, (st) => {
+		(*st).lastSha = digest
+		(*st).lastSize = meta.size
+	})
+	.Ok(.Some(rep))
+}
+
+/// Loads a `.lbc` patch directly from a binary file path on disk.
+pub fun LoadPatchFile(path: String) -> HotReport ! HotError {
+	let buf = try ReadBinaryFile(path)
+	LoadPatch(buf[0..buf.Len()])
 }

@@ -1,98 +1,50 @@
-//! C ABI platform-dependent scalar types, unmanaged raw memory, C-string conversion, and GC control primitives.
+//! C-string conversion, GC string helpers, and FFI-safe generational GC root handles.
+//!
+//! C ABI scalar types (`CChar..CVoid`), `CFunc[F]`, and `CStr` live in `core.ffi`.
+//! Unmanaged raw memory allocation/deallocation lives in `std.alloc` (`core.alloc`).
+//! Garbage collection triggers live in `std.runtime`.
 
 import core.atomic
+import core.ffi
+import core.mem
 
-// --- C17 Platform-Dependent ABI Types ---
+const I64_MAX: I64 = 9223372036854775807
 
-/// Platform-dependent C `char` ABI scalar type.
-@Intrinsic
-pub struct CChar {}
+// --- C-String Primitives ---
 
-/// Platform-dependent C `short` ABI scalar type.
-@Intrinsic
-pub struct CShort {}
+@Extern("lin_raw_alloc_uninit")
+unsafe fun raw_alloc_uninit(bytes: I64) -> ?*ffi.CVoid
 
-/// Platform-dependent C `unsigned short` ABI scalar type.
-@Intrinsic
-pub struct CUShort {}
-
-/// Platform-dependent C `int` ABI scalar type.
-@Intrinsic
-pub struct CInt {}
-
-/// Platform-dependent C `unsigned int` ABI scalar type.
-@Intrinsic
-pub struct CUInt {}
-
-/// Platform-dependent C `long` ABI scalar type (32-bit on Windows LLP64, 64-bit on Unix LP64).
-@Intrinsic
-pub struct CLong {}
-
-/// Platform-dependent C `unsigned long` ABI scalar type.
-@Intrinsic
-pub struct CULong {}
-
-/// Platform-dependent C `long long` ABI scalar type.
-@Intrinsic
-pub struct CLongLong {}
-
-/// Platform-dependent C `unsigned long long` ABI scalar type.
-@Intrinsic
-pub struct CULongLong {}
-
-/// Platform-dependent C `size_t` ABI unsigned integer type.
-@Intrinsic
-pub struct CSize {}
-
-/// Platform-dependent C `ssize_t` / `ptrdiff_t` ABI signed integer type.
-@Intrinsic
-pub struct CSSize {}
-
-/// Opaque C `void` marker type (use as `*CVoid` or `?*CVoid`).
-@Intrinsic
-pub struct CVoid {}
-
-// --- Bare C Function Pointer & Static C-String Literal ---
-
-/// Non-null C ABI function pointer wrapper (use `?CFunc[F]` for nullable pointers).
-@Intrinsic
-pub struct CFunc[F] {}
-
-def[F] CFunc[F] {
-	/// Wraps a top-level non-generic `@NoGC` Lin function as a bare C ABI function pointer.
-	@Intrinsic
-	@NoGC
-	pub fun Of(fn: F) -> CFunc[F]
-
-	/// Invokes this C function pointer directly using the C ABI (must be called inside `unsafe`).
-	@Intrinsic
-	@NoGC
-	pub unsafe fun Call(self, args: ...dyn Any)
-
-	/// Returns the raw pointer address of this C function pointer as `I64`.
-	@Intrinsic
-	@NoGC
-	pub fun Addr(self) -> I64
+fun HasNulByte(s: String) -> Bool {
+	var i: I64 = 0
+	let n = s.Len()
+	for i < n {
+		if s.ByteAt(i) == 0u8 { return true }
+		i += 1
+	}
+	false
 }
 
-/// Returns a pointer to a compile-time NUL-terminated C string literal.
-@Intrinsic
-@NoGC
-pub fun CStr(s: String) -> *CChar
-
-// --- Raw Memory & C-String Primitives ---
-
-/// Allocates `bytes` of zero-initialized unmanaged memory (free with `ffi.Free`).
-@Extern("lin_raw_alloc")
-pub fun AllocBytes(bytes: I64) -> *CVoid
-
-/// Frees unmanaged memory previously returned by `AllocBytes` or `ToCString`.
-@Extern("lin_raw_free")
-pub fun Free(ptr: *CVoid)
-
-/// Copies `s` into a newly allocated NUL-terminated unmanaged buffer (free with `ffi.Free`).
-@Extern("lin_str_to_cstr")
-pub fun ToCString(s: String) -> *U8
+/// Copies `s` into a newly allocated NUL-terminated unmanaged buffer (free with `std.alloc.Free`).
+///
+/// Returns `.None` if `s` contains an interior NUL byte (`'\0'`) or unmanaged allocation fails.
+pub fun ToCString(s: String) -> ?*U8 {
+	if HasNulByte(s) { return .None }
+	let n = s.Len()
+	if n < 0 || n >= I64_MAX { return .None }
+	let raw = match unsafe { raw_alloc_uninit(n + 1) } {
+		.Some(p) => p
+		.None => return .None
+	}
+	let buf = raw as *U8
+	if n > 0 {
+		fixed (s) {
+			unsafe { mem.Copy(buf, s.AsPtr(), n) }
+		}
+	}
+	unsafe { buf[n] = 0u8 }
+	.Some(buf)
+}
 
 /// Copies a NUL-terminated C string into a GC-managed `String`.
 @Extern("lin_str_from_cstr")
@@ -102,39 +54,59 @@ pub fun StringFromC(ptr: *U8) -> String
 @Extern("lin_str_from_bytes")
 pub fun StringFromBytes(ptr: *U8, len: I64) -> String
 
-@Extern("lin_gc_collect")
-fun raw_gc_collect()
-
-/// Triggers a full garbage collection cycle synchronously.
-pub fun GcCollect() {
-	unsafe { raw_gc_collect() }
-}
-
 // --- FFI-Safe Generational GC Root Handle Table ---
 
-unsafe var gGcHandleLock: atomic.Bool = atomic.Bool.New(false)
-unsafe var gGcHandleSlots: ?List[?dyn Any] = .None
-unsafe var gGcHandleGens: ?List[U32] = .None
-unsafe var gGcHandleFree: ?List[I64] = .None
-unsafe var gGcHandleActive: I64 = 0
-
-fun GcHandleAcquire() {
-	unsafe {
-		for !gGcHandleLock.CompareExchange(false, true) {}
-	}
+struct GcHandleTable {
+	pub slots: List[?dyn Any]
+	pub gens: List[U32]
+	pub free: List[I64]
 }
 
-fun GcHandleRelease() {
+@When(BuildTarget.HAS_THREADS)
+let gGcHandleTable: Mutex[?^GcHandleTable] = Mutex[?^GcHandleTable].New(.None)
+
+@When(!BuildTarget.HAS_THREADS)
+unsafe var gGcHandleTableSingle: ?^GcHandleTable = .None
+
+let gGcHandleActive: atomic.I64 = atomic.I64.New(0)
+
+@When(BuildTarget.HAS_THREADS)
+fun WithGcHandleTable(create: Bool, f: (^GcHandleTable) -> Unit) {
+	gGcHandleTable.With((optPtr) => {
+		let tbl: ^GcHandleTable = match *optPtr {
+			.Some(t) => t
+			.None => {
+				if !create { return }
+				let nt = box GcHandleTable{ slots: []; gens: []; free: [] }
+				*optPtr = .Some(nt)
+				nt
+			}
+		}
+		f(tbl)
+	})
+}
+
+@When(!BuildTarget.HAS_THREADS)
+fun WithGcHandleTable(create: Bool, f: (^GcHandleTable) -> Unit) {
 	unsafe {
-		gGcHandleLock.Store(false)
+		let tbl: ^GcHandleTable = match gGcHandleTableSingle {
+			.Some(t) => t
+			.None => {
+				if !create { return }
+				let nt = box GcHandleTable{ slots: []; gens: []; free: [] }
+				gGcHandleTableSingle = .Some(nt)
+				nt
+			}
+		}
+		f(tbl)
 	}
 }
 
 /// Opaque, FFI-safe generational handle that pins a GC-managed object (`^T`) across FFI boundaries
-/// until explicitly released via `Free()`. Zero (`raw == 0`) represents an empty/invalid handle.
+/// until explicitly released via `Free()` or `Close()`. Zero (`ToRaw() == 0`) represents an empty/invalid handle.
 @ReprC
 pub struct GcHandle {
-	pub raw: U64
+	raw: U64
 }
 
 def GcHandle {
@@ -143,52 +115,39 @@ def GcHandle {
 		GcHandle{ raw: raw }
 	}
 
+	/// Returns the underlying raw 64-bit handle integer.
+	pub fun ToRaw(self) -> U64 {
+		self.raw
+	}
+
 	/// Registers `val` as a GC root and returns a generation-tagged handle.
 	pub fun New[T](val: ^T) -> GcHandle {
 		let boxed: dyn Any = val as dyn Any
-		unsafe {
-			GcHandleAcquire()
-			defer { GcHandleRelease() }
-			var slots: List[?dyn Any] = match gGcHandleSlots {
-				.Some(s) => s
-				.None => {
-					let ns: List[?dyn Any] = []
-					gGcHandleSlots = .Some(ns)
-					ns
-				}
-			}
-			var gens: List[U32] = match gGcHandleGens {
-				.Some(g) => g
-				.None => {
-					let ng: List[U32] = []
-					gGcHandleGens = .Some(ng)
-					ng
-				}
-			}
-			var freeList: List[I64] = match gGcHandleFree {
-				.Some(f) => f
-				.None => {
-					let nf: List[I64] = []
-					gGcHandleFree = .Some(nf)
-					nf
-				}
-			}
-			var idx = 0
+		let outRaw = box (0 as U64)
+		WithGcHandleTable(true, (tbl) => {
+			var idx: I64 = 0
 			var gen: U32 = 1
-			if freeList.Len() > 0 {
-				idx = freeList.Pop()
-				slots[idx] = .Some(boxed)
-				gen = gens[idx]
+			if tbl.free.Len() > 0 {
+				idx = tbl.free[tbl.free.Len() - 1]
+				_ = tbl.free.Pop()
+				tbl.slots[idx] = .Some(boxed)
+				gen = tbl.gens[idx]
 			} else {
-				idx = slots.Len()
-				slots.Push(.Some(boxed))
-				gens.Push(1)
+				idx = tbl.slots.Len()
+				if idx < 0 || idx >= 0xFFFFFFFF {
+					return
+				}
+				tbl.slots.Push(.Some(boxed))
+				tbl.gens.Push(1)
 				gen = 1
 			}
-			gGcHandleActive += 1
-			let raw = ((gen as U64) << 32) | ((idx + 1) as U64)
-			GcHandle{ raw: raw }
+			_ = gGcHandleActive.FetchAdd(1)
+			*outRaw = ((gen as U64) << 32) | ((idx + 1) as U64)
+		})
+		if *outRaw == 0 {
+			panic("ffi.GcHandle.New: handle table index overflow")
 		}
+		GcHandle{ raw: *outRaw }
 	}
 
 	/// Returns true if this handle currently refers to a live, unfreed GC root.
@@ -196,27 +155,17 @@ def GcHandle {
 		if self.raw == 0 { return false }
 		let idx = ((self.raw & 0xFFFFFFFF) as I64) - 1
 		let gen = ((self.raw >> 32) & 0xFFFFFFFF) as U32
-		if idx < 0 || gen == 0 { return false }
-		unsafe {
-			GcHandleAcquire()
-			defer { GcHandleRelease() }
-			match gGcHandleSlots {
-				.Some(slots) => {
-					if idx >= slots.Len() { return false }
-					match gGcHandleGens {
-						.Some(gens) => {
-							if idx >= gens.Len() || gens[idx] != gen { return false }
-							match slots[idx] {
-								.Some(_) => true
-								.None => false
-							}
-						}
-						.None => false
-					}
-				}
-				.None => false
+		if idx < 0 || idx >= 0xFFFFFFFF || gen == 0 { return false }
+		let valid = box false
+		WithGcHandleTable(false, (tbl) => {
+			if idx >= tbl.slots.Len() || idx >= tbl.gens.Len() || tbl.gens[idx] != gen {
+				return
 			}
-		}
+			if let .Some(_) = tbl.slots[idx] {
+				*valid = true
+			}
+		})
+		*valid
 	}
 
 	/// Resolves this handle back to `^T`, returning `.None` if freed, stale, or of another type.
@@ -224,20 +173,14 @@ def GcHandle {
 		if self.raw == 0 { return Option[^T].None }
 		let idx = ((self.raw & 0xFFFFFFFF) as I64) - 1
 		let gen = ((self.raw >> 32) & 0xFFFFFFFF) as U32
-		if idx < 0 || gen == 0 { return Option[^T].None }
-		var found: ?dyn Any = .None
-		unsafe {
-			GcHandleAcquire()
-			if let .Some(slots) = gGcHandleSlots {
-				if let .Some(gens) = gGcHandleGens {
-					if idx < slots.Len() && idx < gens.Len() && gens[idx] == gen {
-						found = slots[idx]
-					}
-				}
+		if idx < 0 || idx >= 0xFFFFFFFF || gen == 0 { return Option[^T].None }
+		let foundRef: ^?dyn Any = box .None
+		WithGcHandleTable(false, (tbl) => {
+			if idx < tbl.slots.Len() && idx < tbl.gens.Len() && tbl.gens[idx] == gen {
+				*foundRef = tbl.slots[idx]
 			}
-			GcHandleRelease()
-		}
-		match found {
+		})
+		match *foundRef {
 			.Some(d) => d.Downcast[T]()
 			.None => Option[^T].None
 		}
@@ -249,37 +192,34 @@ def GcHandle {
 		if self.raw == 0 { return false }
 		let idx = ((self.raw & 0xFFFFFFFF) as I64) - 1
 		let gen = ((self.raw >> 32) & 0xFFFFFFFF) as U32
-		if idx < 0 || gen == 0 { return false }
-		unsafe {
-			GcHandleAcquire()
-			defer { GcHandleRelease() }
-			if let .Some(slots) = gGcHandleSlots {
-				if let .Some(gens) = gGcHandleGens {
-					if idx < slots.Len() && idx < gens.Len() && gens[idx] == gen {
-						if let .Some(_) = slots[idx] {
-							slots[idx] = .None
-							var nextGen = gen + 1
-							if nextGen == 0 { nextGen = 1 }
-							gens[idx] = nextGen
-							if let .Some(freeList) = gGcHandleFree {
-								freeList.Push(idx)
-							}
-							gGcHandleActive -= 1
-							return true
-						}
-					}
+		if idx < 0 || idx >= 0xFFFFFFFF || gen == 0 { return false }
+		let freed = box false
+		WithGcHandleTable(false, (tbl) => {
+			if idx < tbl.slots.Len() && idx < tbl.gens.Len() && tbl.gens[idx] == gen {
+				if let .Some(_) = tbl.slots[idx] {
+					tbl.slots[idx] = .None
+					var nextGen = gen + 1
+					if nextGen == 0 { nextGen = 1 }
+					tbl.gens[idx] = nextGen
+					tbl.free.Push(idx)
+					_ = gGcHandleActive.FetchSub(1)
+					*freed = true
 				}
 			}
-			false
-		}
+		})
+		*freed
 	}
 
 	/// Returns the number of currently active (unfreed) GC handles.
 	pub fun ActiveCount() -> I64 {
-		unsafe {
-			GcHandleAcquire()
-			defer { GcHandleRelease() }
-			gGcHandleActive
-		}
+		gGcHandleActive.Load()
+	}
+}
+
+def GcHandle: Close {
+	/// Releases this handle so the GC can reclaim the underlying object and clears the local handle value.
+	pub fun Close(var self) {
+		_ = self.Free()
+		self.raw = 0 as U64
 	}
 }

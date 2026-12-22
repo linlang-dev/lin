@@ -8,6 +8,7 @@
 //! `Clear()`), while `Writer.Write` accepts a read-only `Slice[U8]`.
 
 const DEFAULT_BUF_SIZE: I64 = 4096
+const COPY_BUF_SIZE: I64 = 32768
 const I64_MAX: I64 = 9223372036854775807
 
 /// Classification of an I/O failure.
@@ -56,6 +57,36 @@ def IoErrorKind: ToString {
 	}
 }
 
+def IoErrorKind: Hash {
+	/// Returns a 64-bit hash of this I/O error kind.
+	@NoGC
+	pub fun Hash(self) -> U64 {
+		let tag: U64 = match self {
+			.NotFound => 0
+			.PermissionDenied => 1
+			.AlreadyExists => 2
+			.InvalidInput => 3
+			.UnexpectedEof => 4
+			.WriteZero => 5
+			.Interrupted => 6
+			.TimedOut => 7
+			.ConnectionRefused => 8
+			.ConnectionReset => 9
+			.BrokenPipe => 10
+			.WouldBlock => 11
+			.NotADirectory => 12
+			.IsADirectory => 13
+			.DirectoryNotEmpty => 14
+			.Unsupported => 15
+			.Other => 16
+		}
+		var x: U64 = tag + 1
+		x = (x ^ (x >> 33)) * 0x517cc1b727220a95
+		x = (x ^ (x >> 29)) * 0x4cf5ad432745937f
+		x ^ (x >> 31)
+	}
+}
+
 /// Structured I/O error carrying a machine-matchable `kind` and a human-readable `message`.
 pub struct IoError {
 	pub kind: IoErrorKind
@@ -99,6 +130,23 @@ pub trait Writer {
 	fun Write(var self, data: Slice[U8]) -> I64 ! IoError
 }
 
+/// A sink that buffers output and supports explicit flushing.
+pub trait Flush {
+	fun Flush(var self) -> Unit ! IoError
+}
+
+/// Reference point for seeking within a stream.
+pub enum SeekFrom {
+	Start(I64)
+	Current(I64)
+	End(I64)
+}
+
+/// A stream whose read/write cursor can be repositioned.
+pub trait Seeker {
+	fun Seek(var self, pos: SeekFrom) -> I64 ! IoError
+}
+
 /// Reads all remaining bytes from `r` until EOF and returns them as a `List[U8]`.
 ///
 /// - Returns `.Err(e)` if the underlying `Read` fails (except `.Interrupted`, which is retried).
@@ -127,7 +175,8 @@ pub fun ReadAll[R](var r: R) -> List[U8] ! IoError where R: Reader {
 /// - Returns `.Err(e)` if the underlying `Read` fails.
 pub fun ReadAllString[R](var r: R) -> String ! IoError where R: Reader {
 	let bytes = try ReadAll(var r)
-	.Ok(BytesToString(bytes, 0, bytes.Len()))
+	if bytes.Len() == 0 { return .Ok("") }
+	.Ok(String.FromBytes(bytes[0..bytes.Len()]))
 }
 
 /// Reads exactly `n` bytes from `r` and appends them to `buf`.
@@ -197,11 +246,11 @@ pub fun WriteString[W](var w: W, s: String) -> Unit ! IoError where W: Writer {
 /// - Returns `IoErrorKind.Other` if the cumulative byte count would overflow `I64`.
 /// - Retries automatically on `IoErrorKind.Interrupted`.
 pub fun Copy[W, R](var dst: W, var src: R) -> I64 ! IoError where W: Writer, R: Reader {
-	let buf: List[U8] = []
+	let buf = List[U8].WithCapacity(COPY_BUF_SIZE)
 	var total: I64 = 0
 	for true {
 		buf.Clear()
-		let n = match src.Read(buf, DEFAULT_BUF_SIZE) {
+		let n = match src.Read(buf, COPY_BUF_SIZE) {
 			.Ok(got) => got
 			.Err(e) => {
 				if e.kind == .Interrupted { continue }
@@ -215,8 +264,7 @@ pub fun Copy[W, R](var dst: W, var src: R) -> I64 ! IoError where W: Writer, R: 
 		if n > I64_MAX - total {
 			return .Err(IoError.New(.Other, "io: copy byte count overflow"))
 		}
-		let chunk = BytesToString(buf, 0, n)
-		try WriteAll(var dst, chunk.Bytes())
+		try WriteAll(var dst, buf[0..n])
 		total += n
 	}
 	.Ok(total)
@@ -260,6 +308,52 @@ def Discard: Writer {
 	}
 }
 
+/// A `Reader` adapter that reads at most `limit` bytes from an underlying reader.
+pub struct LimitReader[R] {
+	inner: R
+	remaining: I64
+}
+
+def[R] LimitReader[R] where R: Reader {
+	/// Creates a `LimitReader` that reads at most `limit` bytes from `inner`.
+	///
+	/// Negative `limit` values are clamped to `0`.
+	pub fun New(inner: R, limit: I64) -> LimitReader[R] {
+		let rem = if limit < 0 { 0 } else { limit }
+		LimitReader{ inner: inner; remaining: rem }
+	}
+
+	/// Returns the number of bytes remaining before this reader yields EOF.
+	pub fun Remaining(self) -> I64 {
+		self.remaining
+	}
+
+	/// Unwraps this `LimitReader`, returning the underlying reader.
+	pub fun IntoInner(self) -> R {
+		self.inner
+	}
+}
+
+def[R] LimitReader[R]: Reader where R: Reader {
+	/// Reads up to `min(max, Remaining())` bytes from the underlying reader.
+	pub fun Read(var self, buf: List[U8], max: I64) -> I64 ! IoError {
+		if max < 0 {
+			return .Err(IoError.New(.InvalidInput, "io: negative read limit"))
+		}
+		if max == 0 || self.remaining <= 0 {
+			return .Ok(0)
+		}
+		let cap = if max < self.remaining { max } else { self.remaining }
+		let before = buf.Len()
+		let n = try self.inner.Read(buf, cap)
+		if n < 0 || n > cap || buf.Len() - before < n {
+			return .Err(IoError.New(.Other, "io: reader returned invalid byte count"))
+		}
+		self.remaining -= n
+		.Ok(n)
+	}
+}
+
 /// Wraps a `Reader` with an in-memory read buffer to amortize small reads.
 pub struct BufReader[R] {
 	inner: R
@@ -281,10 +375,15 @@ def[R] BufReader[R] where R: Reader {
 		let cap = if capacity <= 0 { 1 } else { capacity }
 		BufReader{
 			inner: inner
-			buf: []
+			buf: List[U8].WithCapacity(cap)
 			pos: 0
 			chunkSize: cap
 		}
+	}
+
+	/// Unwraps this `BufReader`, returning the underlying reader (any buffered unread bytes are discarded).
+	pub fun IntoInner(self) -> R {
+		self.inner
 	}
 
 	/// Returns the number of unread bytes currently buffered in memory.
@@ -295,11 +394,25 @@ def[R] BufReader[R] where R: Reader {
 	fun Fill(var self) -> I64 ! IoError {
 		self.buf.Clear()
 		self.pos = 0
-		let n = try self.inner.Read(self.buf, self.chunkSize)
-		if n < 0 || n > self.buf.Len() {
-			return .Err(IoError.New(.Other, "io: reader returned invalid byte count"))
+		for true {
+			match self.inner.Read(self.buf, self.chunkSize) {
+				.Ok(n) => {
+					if n < 0 || n > self.buf.Len() {
+						return .Err(IoError.New(.Other, "io: reader returned invalid byte count"))
+					}
+					return .Ok(n)
+				}
+				.Err(e) => {
+					if e.kind == .Interrupted {
+						self.buf.Clear()
+						continue
+					}
+					self.buf.Clear()
+					return .Err(e)
+				}
+			}
 		}
-		.Ok(n)
+		.Ok(0)
 	}
 
 	/// Reads a single byte from the buffered stream, returning `.None` at EOF.
@@ -310,45 +423,131 @@ def[R] BufReader[R] where R: Reader {
 		}
 		let b = self.buf[self.pos]
 		self.pos += 1
+		if self.pos == self.buf.Len() {
+			self.buf.Clear()
+			self.pos = 0
+		}
 		.Ok(.Some(b))
 	}
 
-	/// Reads the next line up to `\n`, stripping trailing `\n` or `\r\n`.
-	///
-	/// Returns `.Ok(.None)` when already at EOF with no buffered bytes remaining.
-	pub fun ReadLine(var self) -> ?String ! IoError {
+	fun ReadLineCore(var self, hasLimit: Bool, maxBytes: I64) -> ?String ! IoError {
+		if hasLimit && maxBytes < 0 {
+			return .Err(IoError.New(.InvalidInput, "io: negative line limit"))
+		}
 		let sb = StringBuilder.New()
+		var totalLen: I64 = 0
 		var any = false
+		var sawNewline = false
 		for true {
 			if self.pos >= self.buf.Len() {
 				let n = try self.Fill()
 				if n == 0 { break }
 			}
-			let b = self.buf[self.pos]
-			self.pos += 1
+			let start = self.pos
+			let end = self.buf.Len()
+			var i = start
+			var foundNl = false
+			for i < end {
+				if self.buf[i] == b'\n' {
+					foundNl = true
+					break
+				}
+				i += 1
+			}
+			let chunkLen = i - start
+			if hasLimit {
+				let contentLen = if foundNl && chunkLen > 0 && self.buf[i - 1] == b'\r' {
+					chunkLen - 1
+				} else {
+					chunkLen
+				}
+				if contentLen > maxBytes - totalLen {
+					return .Err(IoError.New(.Other, "io: line exceeds maximum length"))
+				}
+			}
+			if foundNl {
+				sawNewline = true
+				if !any {
+					let lineEnd = if i > start && self.buf[i - 1] == b'\r' { i - 1 } else { i }
+					let res = if lineEnd == start { "" } else { String.FromBytes(self.buf[start..lineEnd]) }
+					self.pos = i + 1
+					if self.pos == end {
+						self.buf.Clear()
+						self.pos = 0
+					}
+					return .Ok(.Some(res))
+				}
+				if chunkLen > 0 {
+					sb.Append(String.FromBytes(self.buf[start..i]))
+				}
+				self.pos = i + 1
+				if self.pos == end {
+					self.buf.Clear()
+					self.pos = 0
+				}
+				break
+			}
 			any = true
-			if b == b'\n' { break }
-			sb.AppendByte(b)
+			totalLen += chunkLen
+			if chunkLen > 0 {
+				sb.Append(String.FromBytes(self.buf[start..i]))
+			}
+			self.buf.Clear()
+			self.pos = 0
 		}
-		if !any {
+		if !any && !sawNewline {
 			return .Ok(.None)
 		}
 		let line = sb.Build()
-		if line.Len() > 0 && line.ByteAt(line.Len() - 1) == b'\r' {
+		if sawNewline && line.Len() > 0 && line.ByteAt(line.Len() - 1) == b'\r' {
 			return .Ok(.Some(line.Slice(0, line.Len() - 1)))
 		}
 		.Ok(.Some(line))
 	}
+
+	/// Reads the next line up to `\n`, stripping trailing `\n` or `\r\n`.
+	///
+	/// Preserves standalone `\r` at EOF (only strips `\r` immediately preceding `\n`).
+	/// Returns `.Ok(.None)` when already at EOF with no buffered bytes remaining.
+	pub fun ReadLine(var self) -> ?String ! IoError {
+		self.ReadLineCore(false, 0)
+	}
+
+	/// Reads the next line up to `\n`, failing with `IoErrorKind.Other` if the line exceeds `maxBytes`.
+	///
+	/// Returns `IoErrorKind.InvalidInput` if `maxBytes < 0`.
+	pub fun ReadLineLimit(var self, maxBytes: I64) -> ?String ! IoError {
+		self.ReadLineCore(true, maxBytes)
+	}
 }
 
 def[R] BufReader[R]: Reader where R: Reader {
-	/// Reads up to `max` bytes from the buffer (refilling once when empty) and appends to `buf`.
+	/// Reads up to `max` bytes from the buffer (bypassing when empty and `max >= capacity`) and appends to `buf`.
 	pub fun Read(var self, buf: List[U8], max: I64) -> I64 ! IoError {
 		if max < 0 {
 			return .Err(IoError.New(.InvalidInput, "io: negative read limit"))
 		}
 		if max == 0 { return .Ok(0) }
 		if self.pos >= self.buf.Len() {
+			self.buf.Clear()
+			self.pos = 0
+			if max >= self.chunkSize {
+				for true {
+					let before = buf.Len()
+					match self.inner.Read(buf, max) {
+						.Ok(n) => {
+							if n < 0 || n > max || buf.Len() - before < n {
+								return .Err(IoError.New(.Other, "io: reader returned invalid byte count"))
+							}
+							return .Ok(n)
+						}
+						.Err(e) => {
+							if e.kind == .Interrupted { continue }
+							return .Err(e)
+						}
+					}
+				}
+			}
 			let n = try self.Fill()
 			if n == 0 { return .Ok(0) }
 		}
@@ -364,107 +563,136 @@ def[R] BufReader[R]: Reader where R: Reader {
 	}
 }
 
-/// Wraps a `Writer` with an in-memory 4 KiB write buffer to amortize small writes.
+/// Wraps a `Writer` with an in-memory write buffer to amortize small writes.
 ///
-/// Because Lin has no automatic `Drop`, callers must call `Flush()` explicitly
-/// before discarding the `BufWriter`.
+/// Because Lin has no automatic `Drop`, callers must call `Flush()` or `IntoInner()`
+/// explicitly before discarding the `BufWriter`.
 pub struct BufWriter[W] {
 	inner: W
-	buf: ^Array[U8, 4096]
-	len: I64
+	buf: List[U8]
+	start: I64
+	cap: I64
 }
 
 def[W] BufWriter[W] where W: Writer {
-	/// Creates a `BufWriter` with a 4 KiB buffer.
+	/// Creates a `BufWriter` with the default 4 KiB buffer.
 	pub fun New(inner: W) -> BufWriter[W] {
+		BufWriter[W].WithCapacity(inner, DEFAULT_BUF_SIZE)
+	}
+
+	/// Creates a `BufWriter` with a custom buffer size in bytes.
+	///
+	/// Non-positive `cap` values are clamped to `1`.
+	pub fun WithCapacity(inner: W, cap: I64) -> BufWriter[W] {
+		let c = if cap <= 0 { 1 } else { cap }
 		BufWriter{
 			inner: inner
-			buf: box Array.Zero()
-			len: 0
+			buf: List[U8].WithCapacity(c)
+			start: 0
+			cap: c
 		}
 	}
 
 	/// Returns the number of bytes currently queued in the buffer.
 	pub fun Buffered(self) -> I64 {
-		self.len
+		self.buf.Len() - self.start
 	}
 
-	/// Flushes all buffered bytes to the underlying writer.
-	///
-	/// On partial failure, remaining unwritten bytes stay buffered.
-	pub fun Flush(var self) -> Unit ! IoError {
+	/// Flushes any buffered bytes and returns the underlying writer.
+	pub fun IntoInner(var self) -> W ! IoError {
+		try self.Flush()
+		.Ok(self.inner)
+	}
+
+	/// Appends a single byte to the buffer, flushing first if full.
+	pub fun WriteByte(var self, b: U8) -> Unit ! IoError {
+		if self.buf.Len() - self.start >= self.cap {
+			try self.Flush()
+		}
+		self.buf.Push(b)
+		.Ok(.())
+	}
+
+	/// Writes all bytes of `s` through the buffered writer.
+	pub fun WriteString(var self, s: String) -> Unit ! IoError {
+		let data = s.Bytes()
 		var pos: I64 = 0
-		let slice = (*self.buf).AsSlice()
-		for pos < self.len {
-			let chunk = slice[pos..self.len]
-			match self.inner.Write(chunk) {
+		let total = data.Len()
+		for pos < total {
+			let chunk = data[pos..total]
+			match self.Write(chunk) {
 				.Ok(n) => {
 					if n == 0 {
-						self.Compact(pos)
-						return .Err(IoError.New(.WriteZero, "io: failed to flush buffer"))
+						return .Err(IoError.New(.WriteZero, "io: failed to write whole string"))
 					}
-					if n < 0 || n > self.len - pos {
-						self.Compact(pos)
+					if n < 0 || n > total - pos {
 						return .Err(IoError.New(.Other, "io: writer returned invalid byte count"))
 					}
 					pos += n
 				}
 				.Err(e) => {
 					if e.kind == .Interrupted { continue }
-					self.Compact(pos)
 					return .Err(e)
 				}
 			}
 		}
-		self.len = 0
-		.Ok(.())
-	}
-
-	fun Compact(var self, written: I64) {
-		if written <= 0 { return }
-		let rem = self.len - written
-		var i: I64 = 0
-		for i < rem {
-			(*self.buf)[i] = (*self.buf)[written + i]
-			i += 1
-		}
-		self.len = rem
-	}
-
-	/// Appends a single byte to the buffer, flushing first if full.
-	pub fun WriteByte(var self, b: U8) -> Unit ! IoError {
-		if self.len == DEFAULT_BUF_SIZE {
-			try self.Flush()
-		}
-		(*self.buf)[self.len] = b
-		self.len += 1
 		.Ok(.())
 	}
 }
 
-def[W] BufWriter[W]: Writer where W: Writer {
+def[W] BufWriter[W]: Writer, Flush where W: Writer {
 	/// Writes `data` into the buffer, flushing or bypassing the buffer for large writes.
 	pub fun Write(var self, data: Slice[U8]) -> I64 ! IoError {
 		let n = data.Len()
 		if n == 0 { return .Ok(0) }
-		let space = DEFAULT_BUF_SIZE - self.len
+		let space = self.cap - (self.buf.Len() - self.start)
 		if n > space {
 			try self.Flush()
-			if n >= DEFAULT_BUF_SIZE {
-				return self.inner.Write(data)
+			if n >= self.cap {
+				for true {
+					match self.inner.Write(data) {
+						.Ok(wrote) => return .Ok(wrote)
+						.Err(e) => {
+							if e.kind == .Interrupted { continue }
+							return .Err(e)
+						}
+					}
+				}
 			}
 		}
-		var i: I64 = 0
-		for i < n {
-			(*self.buf)[self.len + i] = data[i]
-			i += 1
-		}
-		self.len += n
+		self.buf.AppendSlice(data)
 		.Ok(n)
 	}
-}
 
-fun BytesToString(bytes: List[U8], start: I64, len: I64) -> String {
-	if len <= 0 { return "" }
-	String.FromBytes(bytes[start..start + len])
+	/// Flushes all buffered bytes to the underlying writer.
+	///
+	/// On partial failure, remaining unwritten bytes stay buffered.
+	pub fun Flush(var self) -> Unit ! IoError {
+		var pos = self.start
+		let end = self.buf.Len()
+		for pos < end {
+			let chunk = self.buf[pos..end]
+			match self.inner.Write(chunk) {
+				.Ok(n) => {
+					if n == 0 {
+						self.start = pos
+						return .Err(IoError.New(.WriteZero, "io: failed to flush buffer"))
+					}
+					if n < 0 || n > end - pos {
+						self.start = pos
+						return .Err(IoError.New(.Other, "io: writer returned invalid byte count"))
+					}
+					pos += n
+				}
+				.Err(e) => {
+					if e.kind == .Interrupted { continue }
+					self.start = pos
+					return .Err(e)
+				}
+			}
+		}
+		self.buf.Clear()
+		self.start = 0
+		.Ok(.())
+	}
 }

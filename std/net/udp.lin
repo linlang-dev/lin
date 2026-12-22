@@ -1,0 +1,234 @@
+//! IPv4/IPv6 UDP socket backed by the runtime async Netpoller (IOCP on Windows, epoll/kqueue on Unix).
+
+@file:When(BuildTarget.HAS_NET)
+
+import core.atomic
+import core.ffi
+import std.io
+import std.time
+
+/// IPv4/IPv6 UDP socket backed by the runtime async Netpoller.
+pub struct UdpSocket {
+	inner: ^SocketInner
+}
+
+def UdpSocket {
+	/// Binds a UDP socket to `addr` (pass port `0` for an ephemeral port).
+	///
+	/// Binding `"::"` enables dual-stack (`IPV6_V6ONLY = 0`) by default where supported.
+	pub fun Bind(addr: SocketAddr) -> UdpSocket ! io.IoError {
+		if !EnsureNetInit() {
+			return .Err(io.IoError.New(.Other, "net: network initialization failed"))
+		}
+		let isV6 = addr.ip.IsV6()
+		var fdOwned = RawUdpSocket(isV6)
+		if fdOwned == -1 {
+			return .Err(io.IoError.New(.Other, "net: failed to create udp socket"))
+		}
+		defer {
+			if fdOwned != -1 {
+				RawClose(fdOwned)
+			}
+		}
+		if isV6 && addr.ip.IsUnspecified() {
+			_ = RawSetV6Only(fdOwned, false)
+		}
+		var sa = SockAddrStorage{ raw: Array[U64, 16].Zero() }
+		let saLen = EncodeSockAddr(addr, unsafe &sa)
+		let brc = RawBind(fdOwned, unsafe ((&sa) as *ffi.CVoid), saLen)
+		if brc != 0 {
+			return .Err(MapNetRcToIoError(brc, "udp bind timed out", "udp bind failed"))
+		}
+		let local = RawLocalAddr(fdOwned) ?? addr
+		let pd = RawOpenUdpPoll(fdOwned)
+		if pd == .None {
+			return .Err(io.IoError.New(.Other, "net: failed to register udp socket"))
+		}
+		let inner = NewSocketInner(fdOwned, pd, local, .None, isV6, false)
+		fdOwned = -1
+		.Ok(UdpSocket{ inner: inner })
+	}
+
+	/// Returns the local `SocketAddr` this socket is bound to.
+	pub fun LocalAddr(self) -> SocketAddr ! io.IoError {
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: udp socket is closed"))
+		}
+		defer { ReleaseSocketIo(self.inner) }
+		match RawLocalAddr(ioh.0) {
+			.Some(a) => .Ok(a)
+			.None => .Ok((*self.inner).localAddr)
+		}
+	}
+
+	/// Returns the connected remote `SocketAddr`, if `Connect` has been called.
+	pub fun PeerAddr(self) -> SocketAddr ! io.IoError {
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: udp socket is closed"))
+		}
+		defer { ReleaseSocketIo(self.inner) }
+		match RawPeerAddr(ioh.0) {
+			.Some(a) => .Ok(a)
+			.None => match (*self.inner).peerAddr {
+				.Some(p) => .Ok(p)
+				.None => .Err(io.IoError.New(.Other, "net: udp socket is not connected"))
+			}
+		}
+	}
+
+	/// Returns the bound local UDP port (`0` if closed).
+	pub fun Port(self) -> U16 {
+		if IsSocketClosed(self.inner) { return 0u16 }
+		(*self.inner).localAddr.port
+	}
+
+	/// Sets the receive timeout (`Duration.Zero()` or negative disables the timeout).
+	pub fun SetReadTimeout(var self, d: time.Duration) {
+		(*self.inner).readTimeoutNs.Store(DurationToTimeoutNs(d))
+	}
+
+	/// Sets the send timeout (`Duration.Zero()` or negative disables the timeout).
+	pub fun SetWriteTimeout(var self, d: time.Duration) {
+		(*self.inner).writeTimeoutNs.Store(DurationToTimeoutNs(d))
+	}
+
+	/// Connects this UDP socket to a default remote `SocketAddr`, enabling `Send` / `Recv`.
+	pub fun Connect(var self, addr: SocketAddr) -> Unit ! io.IoError {
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: udp socket is closed"))
+		}
+		defer { ReleaseSocketIo(self.inner) }
+		var sa = SockAddrStorage{ raw: Array[U64, 16].Zero() }
+		let mapped = MapAddrForSocket((*self.inner).isV6, addr)
+		let saLen = EncodeSockAddr(mapped, unsafe &sa)
+		let rc = RawConnectBlocking(ioh.0, unsafe ((&sa) as *ffi.CVoid), saLen)
+		if rc != 0 {
+			return .Err(MapNetRcToIoError(rc, "udp connect timed out", "udp connect failed"))
+		}
+		(*self.inner).peerAddr = .Some(mapped)
+		(*self.inner).connected.Store(true)
+		.Ok(.())
+	}
+
+	/// Zero-copy send on a connected UDP socket.
+	pub fun Send(var self, data: Slice[U8]) -> I64 ! io.IoError {
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: udp socket is closed"))
+		}
+		defer { ReleaseSocketIo(self.inner) }
+		if !(*self.inner).connected.Load() {
+			return .Err(io.IoError.New(.InvalidInput, "net: udp socket is not connected"))
+		}
+		let n = data.Len()
+		if n == 0 { return .Ok(0) }
+		let timeoutNs = (*self.inner).writeTimeoutNs.Load()
+		let sent = fixed (data) {
+			RawUdpSend(ioh.0, ioh.1, unsafe data.AsPtr(), n, timeoutNs)
+		}
+		if sent < 0 {
+			return .Err(MapNetRcToIoError(sent, "udp send timed out", "udp send failed"))
+		}
+		.Ok(sent)
+	}
+
+	/// Receives a datagram on a connected UDP socket directly into `buf`.
+	pub fun Recv(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		if max < 0 {
+			return .Err(io.IoError.New(.InvalidInput, "net: negative read limit"))
+		}
+		if max == 0 { return .Ok(0) }
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: udp socket is closed"))
+		}
+		defer { ReleaseSocketIo(self.inner) }
+		if !(*self.inner).connected.Load() {
+			return .Err(io.IoError.New(.InvalidInput, "net: udp socket is not connected"))
+		}
+		let cap = if max > 65536 { 65536 } else { max }
+		buf.Reserve(cap)
+		let oldLen = buf.Len()
+		let timeoutNs = (*self.inner).readTimeoutNs.Load()
+		let got = fixed (buf) {
+			RawUdpRecv(ioh.0, ioh.1, unsafe (buf.AsPtr() + oldLen), cap, timeoutNs)
+		}
+		if got < 0 {
+			return .Err(MapNetRcToIoError(got, "udp recv timed out", "udp recv failed"))
+		}
+		if got > 0 {
+			unsafe buf.SetLen(oldLen + got)
+		}
+		.Ok(got)
+	}
+
+	/// Zero-copy send of `data` to `addr`.
+	pub fun SendTo(var self, data: Slice[U8], addr: SocketAddr) -> I64 ! io.IoError {
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: udp socket is closed"))
+		}
+		defer { ReleaseSocketIo(self.inner) }
+		var sa = SockAddrStorage{ raw: Array[U64, 16].Zero() }
+		let saLen = EncodeSockAddr(MapAddrForSocket((*self.inner).isV6, addr), unsafe &sa)
+		let timeoutNs = (*self.inner).writeTimeoutNs.Load()
+		let sent = fixed (data) {
+			RawUdpSendTo(ioh.0, ioh.1, unsafe data.AsPtr(), data.Len(), unsafe ((&sa) as *ffi.CVoid), saLen, timeoutNs)
+		}
+		if sent < 0 {
+			return .Err(MapNetRcToIoError(sent, "udp sendto timed out", "udp sendto failed"))
+		}
+		.Ok(sent)
+	}
+
+	/// Receives the next UDP datagram directly into `buf`, returning byte count and sender `SocketAddr`.
+	pub fun RecvFrom(var self, buf: List[U8], max: I64) -> UdpRecvMeta ! io.IoError {
+		if max < 0 {
+			return .Err(io.IoError.New(.InvalidInput, "net: negative read limit"))
+		}
+		if max == 0 {
+			return .Ok(UdpRecvMeta{ n: 0; from: SocketAddr.New(IpAddr.UnspecifiedV4(), 0u16) })
+		}
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: udp socket is closed"))
+		}
+		defer { ReleaseSocketIo(self.inner) }
+		let cap = if max > 65536 { 65536 } else { max }
+		var fromSa = SockAddrStorage{ raw: Array[U64, 16].Zero() }
+		buf.Reserve(cap)
+		let oldLen = buf.Len()
+		let timeoutNs = (*self.inner).readTimeoutNs.Load()
+		let got = fixed (buf) {
+			RawUdpRecvFrom(ioh.0, ioh.1, unsafe (buf.AsPtr() + oldLen), cap, unsafe &fromSa, timeoutNs)
+		}
+		if got < 0 {
+			return .Err(MapNetRcToIoError(got, "udp recvfrom timed out", "udp recvfrom failed"))
+		}
+		if got > 0 {
+			unsafe buf.SetLen(oldLen + got)
+		}
+		let sender = DecodeSockAddr(unsafe &fromSa) ?? SocketAddr.New(IpAddr.UnspecifiedV4(), 0u16)
+		.Ok(UdpRecvMeta{ n: got; from: sender })
+	}
+}
+
+def UdpSocket: io.Reader, io.Writer, Close {
+	/// Reads up to `max` bytes from a connected UDP socket into `buf`.
+	pub fun Read(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		self.Recv(buf, max)
+	}
+
+	/// Writes `data` to a connected UDP socket.
+	pub fun Write(var self, data: Slice[U8]) -> I64 ! io.IoError {
+		self.Send(data)
+	}
+
+	/// Closes the underlying OS socket descriptor and releases its Netpoller descriptor (idempotent).
+	pub fun Close(var self) {
+		CloseSocketInner(self.inner)
+	}
+}

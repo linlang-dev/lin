@@ -185,7 +185,7 @@ export const chapters = [
           h: "Functions, Visibility & Imports",
           blocks: [
             { p: "Functions are declared with <code>fun</code>. Omit <code>-> Type</code> when a function doesn't return a meaningful value (its return type is <code>Unit</code>). Mark declarations with <code>pub</code> to export them to other packages; anything without <code>pub</code> is package-private." },
-            { code: "lin", title: "imports_demo.lin", src: "// 1. Import a module and call items via its short name (path.Path)\nimport std.path\n\n// 2. Import with a custom alias\nimport std.fs as fs\n\n// 3. Import specific symbols directly into scope\nimport core.math { AbsI64; ClampI64 }\n\npub fun Main() -> I64 {\n\tlet p = path.Path.New(\"src\").Join(\"main.lin\").ToString()\n\tlet isDir = fs.IsDirectory(p)\n\tlet v = ClampI64(AbsI64(-42), 0, 100)\n\tPrintln(\"${p} isDir=${isDir}, v=${v}\")\n\t0\n}" }
+            { code: "lin", title: "imports_demo.lin", src: "// 1. Import a module and call items via its short name (path.Path)\nimport std.path\n\n// 2. Import with a custom alias\nimport std.fs as fs\n\n// 3. Import specific symbols directly into scope\nimport core.math { AbsI64; ClampI64 }\n\npub fun Main() -> I64 {\n\tlet p = path.Path.New(\"src\").Join(\"main.lin\").ToString()\n\tlet isDir = fs.IsDir(p)\n\tlet v = ClampI64(AbsI64(-42), 0, 100)\n\tPrintln(\"${p} isDir=${isDir}, v=${v}\")\n\t0\n}" }
           ]
         }
       ]
@@ -249,7 +249,7 @@ export const chapters = [
           h: "函数、可见性与模块导入",
           blocks: [
             { p: "函数使用 <code>fun</code> 定义；不需要返回值时直接省略 <code>-> 类型</code>（默认为 <code>Unit</code>）。加上 <code>pub</code> 即可被其他包访问，不加 <code>pub</code> 则仅在当前包内可见。" },
-            { code: "lin", title: "imports_demo.lin", src: "// 1. 导入模块，默认用末段名调用（path.Path）\nimport std.path\n\n// 2. 导入并起别名\nimport std.fs as fs\n\n// 3. 按需导入指定符号，直接裸名调用\nimport core.math { AbsI64; ClampI64 }\n\npub fun Main() -> I64 {\n\tlet p = path.Path.New(\"src\").Join(\"main.lin\").ToString()\n\tlet isDir = fs.IsDirectory(p)\n\tlet v = ClampI64(AbsI64(-42), 0, 100)\n\tPrintln(\"${p} isDir=${isDir}, v=${v}\")\n\t0\n}" }
+            { code: "lin", title: "imports_demo.lin", src: "// 1. 导入模块，默认用末段名调用（path.Path）\nimport std.path\n\n// 2. 导入并起别名\nimport std.fs as fs\n\n// 3. 按需导入指定符号，直接裸名调用\nimport core.math { AbsI64; ClampI64 }\n\npub fun Main() -> I64 {\n\tlet p = path.Path.New(\"src\").Join(\"main.lin\").ToString()\n\tlet isDir = fs.IsDir(p)\n\tlet v = ClampI64(AbsI64(-42), 0, 100)\n\tPrintln(\"${p} isDir=${isDir}, v=${v}\")\n\t0\n}" }
           ]
         }
       ]
@@ -463,7 +463,7 @@ export const chapters = [
           h: "Non-Blocking Networking with std.net",
           blocks: [
             { p: "<code>std.net</code> integrates with Lin's runtime poller, so writing straightforward synchronous-looking code inside <code>spawn { ... }</code> automatically yields while waiting on sockets:" },
-            { code: "lin", title: "tcp_echo.lin", src: "import std.net\n\npub fun Main() -> I64 {\n\tlet listener = match net.TcpListener.Listen(\"127.0.0.1\", 8080) {\n\t\t.Ok(l) => l\n\t\t.Err(e) => { Println(\"listen failed: ${e}\"); return 1 }\n\t}\n\tPrintln(\"Echo server listening on 127.0.0.1:8080\")\n\tfor {\n\t\tif let .Ok(conn) = listener.Accept() {\n\t\t\t_ = spawn {\n\t\t\t\tvar c = conn\n\t\t\t\tdefer { c.Close() }\n\t\t\t\tif let .Ok(msg) = c.Recv(4096) {\n\t\t\t\t\t_ = c.Send(msg)\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\t0\n}" }
+            { code: "lin", title: "tcp_echo.lin", src: "import std.io\nimport std.net\n\npub fun Main() -> I64 {\n\tlet addr = net.SocketAddr.Parse(\"127.0.0.1:8080\") ?? net.SocketAddr.New(net.IpAddr.LocalhostV4(), 8080u16)\n\tvar listener = match net.TcpListener.Listen(addr) {\n\t\t.Ok(l) => l\n\t\t.Err(e) => { Println(\"listen failed: ${e}\"); return 1 }\n\t}\n\tdefer { listener.Close() }\n\tPrintln(\"Echo server listening on 127.0.0.1:8080\")\n\tfor {\n\t\tif let .Ok(conn) = listener.Accept() {\n\t\t\t_ = spawn {\n\t\t\t\tvar c = conn\n\t\t\t\tdefer { c.Close() }\n\t\t\t\tlet buf: List[U8] = []\n\t\t\t\tif let .Ok(n) = c.Read(buf, 4096) {\n\t\t\t\t\tif n > 0 {\n\t\t\t\t\t\t_ = io.WriteAll(var c, buf[0..n])\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\t0\n}" }
           ]
         }
       ]
@@ -497,7 +497,7 @@ export const chapters = [
           h: "基于 std.net 的非阻塞网络编程",
           blocks: [
             { p: "<code>std.net</code> 已接入运行时事件轮询器。你在 <code>spawn { ... }</code> 里按直观的同步方式读写 Socket，底层会在等待网络 I/O 时自动让出调度，不会阻塞整个进程：" },
-            { code: "lin", title: "tcp_echo.lin", src: "import std.net\n\npub fun Main() -> I64 {\n\tlet listener = match net.TcpListener.Listen(\"127.0.0.1\", 8080) {\n\t\t.Ok(l) => l\n\t\t.Err(e) => { Println(\"监听端口失败: ${e}\"); return 1 }\n\t}\n\tPrintln(\"Echo 服务已启动: 127.0.0.1:8080\")\n\tfor {\n\t\tif let .Ok(conn) = listener.Accept() {\n\t\t\t_ = spawn {\n\t\t\t\tvar c = conn\n\t\t\t\tdefer { c.Close() }\n\t\t\t\tif let .Ok(msg) = c.Recv(4096) {\n\t\t\t\t\t_ = c.Send(msg)\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\t0\n}" }
+            { code: "lin", title: "tcp_echo.lin", src: "import std.io\nimport std.net\n\npub fun Main() -> I64 {\n\tlet addr = net.SocketAddr.Parse(\"127.0.0.1:8080\") ?? net.SocketAddr.New(net.IpAddr.LocalhostV4(), 8080u16)\n\tvar listener = match net.TcpListener.Listen(addr) {\n\t\t.Ok(l) => l\n\t\t.Err(e) => { Println(\"监听端口失败: ${e}\"); return 1 }\n\t}\n\tdefer { listener.Close() }\n\tPrintln(\"Echo 服务已启动: 127.0.0.1:8080\")\n\tfor {\n\t\tif let .Ok(conn) = listener.Accept() {\n\t\t\t_ = spawn {\n\t\t\t\tvar c = conn\n\t\t\t\tdefer { c.Close() }\n\t\t\t\tlet buf: List[U8] = []\n\t\t\t\tif let .Ok(n) = c.Read(buf, 4096) {\n\t\t\t\t\tif n > 0 {\n\t\t\t\t\t\t_ = io.WriteAll(var c, buf[0..n])\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\t0\n}" }
           ]
         }
       ]
@@ -547,7 +547,7 @@ export const chapters = [
               "<code>@file:Unsafe</code> / <code>unsafe = true</code>: Marks a low-level file or HAL package as implicitly <code>unsafe</code> inside its bodies without weakening the external safety contract of its <code>pub</code> API.",
               "<code>@PanicHandler</code>: Registers a single global no-GC panic hook (invoked on bare-metal panics before hardware trap, and on uncaught panics in hosted apps)."
             ]},
-            { code: "lin", title: "nogc_math.lin", src: "import core.math\nimport core.fmt\n\n@NoGC\npub fun SmoothStep(edge0: F64, edge1: F64, x: F64) -> F64 {\n\tlet t = math.Clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)\n\tt * t * (3.0 - 2.0 * t)\n}\n\n@NoGC\npub fun FormatTag(id: I64) -> fmt.FixedBuf {\n\tvar buf = fmt.FixedBuf.New()\n\tfmt.WriteStr(var buf, \"id=\")\n\tfmt.WriteI64(var buf, id)\n\tbuf\n}" },
+            { code: "lin", title: "nogc_math.lin", src: "import core.math\nimport core.fmt\n\n@NoGC\npub fun SmoothStep(edge0: F64, edge1: F64, x: F64) -> F64 {\n\tlet t = math.Clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)\n\tt * t * (3.0 - 2.0 * t)\n}\n\n@NoGC\npub fun FormatTag(id: I64) -> fmt.FixedBuf {\n\tvar buf = fmt.FixedBuf.New()\n\tfmt.WriteString(var buf, \"id=\")\n\tfmt.WriteI64(var buf, id)\n\tbuf\n}" },
             { callout: "note", html: "<strong>core vs. std:</strong> <code>core.*</code> (<code>core.math</code>, <code>core.mem</code>, <code>core.bits</code>, <code>core.fmt</code>) is 100% <code>bare = true</code> with zero OS or runtime dependency; <code>std.*</code> provides OS, filesystem, JSON, networking, and concurrency facilities." }
           ]
         }
@@ -594,7 +594,7 @@ export const chapters = [
               "<code>@file:Unsafe</code> / <code>unsafe = true</code>：让底层驱动或 HAL 包内部免写重复 <code>unsafe { ... }</code>，同时保持对外 <code>pub</code> API 安全契约不变。",
               "<code>@PanicHandler</code>：注册全局唯一的无 GC 崩溃接管函数（裸跑模式在硬件 trap 前触发；有运行时模式在未捕获 <code>panic</code> 退出前触发）。"
             ]},
-            { code: "lin", title: "nogc_math.lin", src: "import core.math\nimport core.fmt\n\n@NoGC\npub fun SmoothStep(edge0: F64, edge1: F64, x: F64) -> F64 {\n\tlet t = math.Clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)\n\tt * t * (3.0 - 2.0 * t)\n}\n\n@NoGC\npub fun FormatTag(id: I64) -> fmt.FixedBuf {\n\tvar buf = fmt.FixedBuf.New()\n\tfmt.WriteStr(var buf, \"id=\")\n\tfmt.WriteI64(var buf, id)\n\tbuf\n}" },
+            { code: "lin", title: "nogc_math.lin", src: "import core.math\nimport core.fmt\n\n@NoGC\npub fun SmoothStep(edge0: F64, edge1: F64, x: F64) -> F64 {\n\tlet t = math.Clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)\n\tt * t * (3.0 - 2.0 * t)\n}\n\n@NoGC\npub fun FormatTag(id: I64) -> fmt.FixedBuf {\n\tvar buf = fmt.FixedBuf.New()\n\tfmt.WriteString(var buf, \"id=\")\n\tfmt.WriteI64(var buf, id)\n\tbuf\n}" },
             { callout: "note", html: "<strong>core 与 std 的分层：</strong><code>core.*</code>（<code>core.math</code>、<code>core.mem</code>、<code>core.bits</code>、<code>core.fmt</code>）100% 为 <code>bare = true</code>、零 OS/运行时依赖；<code>std.*</code> 提供文件、网络、JSON、并发与测试等完整应用级标准库能力。" }
           ]
         }
@@ -1083,7 +1083,7 @@ export const chapters = [
           h: "Loading Patches, UI Reload Hooks & --watch",
           blocks: [
             { p: "Use <code>std.hot</code> to apply patches at runtime, refresh UI via <code>OnReload</code>, or roll back instantly with <code>RevertAll</code>:" },
-            { code: "lin", title: "main.lin", src: "import std.hot\n\npub fun Main() -> I64 {\n\thot.OnReload((rep: ^hot.HotReport) => {\n\t\tPrintln(\"UI refreshed for patch #${rep.patchId}\")\n\t})\n\t_ = hot.LoadPatchFile(\"fix_v1.lbc\")\n\t// Roll back to original AOT code if needed:\n\thot.RevertAll()\n\t0\n}" },
+            { code: "lin", title: "main.lin", src: "import std.hot\n\npub fun Main() -> I64 {\n\thot.OnReload((rep: hot.HotReport) => {\n\t\tPrintln(\"UI refreshed for patch #${rep.patchId}\")\n\t})\n\t_ = hot.LoadPatchFile(\"fix_v1.lbc\")\n\t// Roll back to original AOT code if needed:\n\thot.RevertAll()\n\t0\n}" },
             { p: "During local development, run <code>lin run --hot-update --watch .</code> to automatically compile delta patches on file save and trigger <code>hot.OnReload</code> without restarting your process." }
           ]
         },
@@ -1118,7 +1118,7 @@ export const chapters = [
           h: "运行时加载、UI 刷新钩子与 --watch",
           blocks: [
             { p: "通过 <code>std.hot</code> 可在运行时安全加载补丁、注册 <code>OnReload</code> 回调刷新界面，或随时用 <code>RevertAll</code> 一键回滚：" },
-            { code: "lin", title: "main.lin", src: "import std.hot\n\npub fun Main() -> I64 {\n\thot.OnReload((rep: ^hot.HotReport) => {\n\t\tPrintln(\"UI 已刷新 -> patch #${rep.patchId}\")\n\t})\n\t_ = hot.LoadPatchFile(\"fix_v1.lbc\")\n\t// 如需回滚至原始 AOT 代码：\n\thot.RevertAll()\n\t0\n}" },
+            { code: "lin", title: "main.lin", src: "import std.hot\n\npub fun Main() -> I64 {\n\thot.OnReload((rep: hot.HotReport) => {\n\t\tPrintln(\"UI 已刷新 -> patch #${rep.patchId}\")\n\t})\n\t_ = hot.LoadPatchFile(\"fix_v1.lbc\")\n\t// 如需回滚至原始 AOT 代码：\n\thot.RevertAll()\n\t0\n}" },
             { p: "开发阶段可直接运行 <code>lin run --hot-update --watch .</code>，保存代码时自动增量生成补丁并通知运行中的进程热重载、触发 <code>hot.OnReload</code> 刷新 UI。" }
           ]
         },

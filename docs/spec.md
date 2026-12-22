@@ -1,6 +1,6 @@
 # Lin 语言规范
 
-> **状态**：草稿（对应 Lin `0.16.0-dev`）· **权威版本**：中文（本文件）· **英文镜像**：[spec.en.md](spec.en.md)  
+> **状态**：草稿（对应 Lin `0.20.0-dev`）· **权威版本**：中文（本文件）· **英文镜像**：[spec.en.md](spec.en.md)  
 > **相关文档**：[设计决策与否决记录](decisions.md) · [编译器架构](architecture.md) · [路线图](roadmap.md)
 
 本规范定义 Lin 编程语言的词法、语法与静态/运行时语义。它作为编译器实现、标准库契约、官方文档以及外部工具（语法解析器、格式化器、LSP 与静态分析器）的单一参考源。设计取舍与被否决方案见 [decisions.md](decisions.md)；编译器内部实现与后端优化细节见 [architecture.md](architecture.md)。
@@ -22,7 +22,7 @@ Lin 是一门静态类型、声明式、局部可判定的应用级编程语言�
 - **必须（must） / 禁止（must not）**：强制规则；违反即构成编译期错误或未定义行为。
 - **允许（may）**：可选行为。
 - **未定义行为（UB）**：仅可能由 `unsafe` 代码或违反运行时前置条件触发，编译器不保证任何特定结果。
-- **实现说明**：正文中的引用块标注当前 `0.16.0-dev` 参考编译器的具体行为或已知偏差，供实现对齐与排查使用。
+- **实现说明**：正文中的引用块标注当前 `0.20.0-dev` 参考编译器的具体行为或已知偏差，供实现对齐与排查使用。
 
 ### 1.3 EBNF 文法记法
 
@@ -154,7 +154,7 @@ int_suffix  = "i8" | "i16" | "i32" | "i64" | "isize"
 - 十进制整数（无 `.` / `e` / `E`）允许附加 `f32` / `f64` 后缀（如 `1f32`），此时提升为浮点字面量；非十进制整数不可附加浮点后缀。
 - 无后缀整数字面量默认推导为 `I64`；在具有明确整数期望类型时按目标类型值域适配并进行编译期溢出校验。
 
-> **实现说明（0.16.0-dev）**：`0b` / `0o` 在词法期检查 `U64` 溢出；`0x` 在词法期保留原始文本并在语义/降级期检查。
+> **实现说明（0.20.0-dev）**：`0b` / `0o` 在词法期检查 `U64` 溢出；`0x` 在词法期保留原始文本并在语义/降级期检查。
 
 #### 2.7.2 浮点字面量
 
@@ -251,17 +251,21 @@ ImportItem  = ident [ "as" ident ] .
 - 局部作用域优先于模块级作用域与导入作用域。
 - 局部 `let` / `var` / `const` 允许遮蔽外层局部变量与形参；同一 `let` 解构模式内禁止重复绑定同名变量。
 
-> **实现说明（0.16.0-dev）**：当前语义检查器存在以下实现特点：  
+> **实现说明（0.20.0-dev）**：当前语义检查器存在以下实现特点：  
 > 1. 同一块内允许再次 `let`/`var`/`const` 同名变量（`let`/`const` 遮蔽 `var` 时会移除可变性；退出 `{ ... }` 块与 `for ... in` 循环时会恢复外层绑定与可变性）。  
 > 2. 模块级除 `def Type` / `def Type: Trait`（`SEM062`）与 `enum(Int)` 判别值（`SEM075`）外，其余同名顶层声明当前直接覆盖而不报重复定义错误。
 
-### 3.6 命名约定
+### 3.6 命名与接收者约定
 
 命名按语法角色分层，不随 `pub` 改变大小写：
 
 - **类型、`trait`、`enum` 变体、函数与方法**：`PascalCase`（底层私有 `@Extern` C 符号桩除外）。
 - **`struct` 字段、形参、局部变量、函数值绑定**：`camelCase`。
 - **常量 `const`**：`SCREAMING_SNAKE_CASE`。
+- **缩写词规则**：公共符号中的缩写词统一使用 `PascalCase`（如 `Fs`、`Os`、`Io`、`Ip`、`Url`、`Utf8`、`Ascii`、`Http`、`Tcp`、`Udp`、`Dns`、`Gc`、`Cpu`、`Crc`、`Sha`、`Fnv`、`Irq`、`Eof`、`Wasi`、`Ios`、`Ohos`）；仅 C ABI 标量前缀 `C*`（`CChar`、`CInt`、`CVoid`、`CFunc`、`CStr`）与编译器内建 `BuildTarget.*` / `TargetOS`（`.MacOS`、`.FreeBSD`）例外。
+- **方法接收者约定（`self` vs `var self`）**：
+  - 只读方法以及持有 GC 堆句柄且不修改外层句柄自身字段的类型（如 `List.Push`、`Map.Set`、`std.sync.{Once, Lazy, WaitGroup, RwLock}`）使用 `self`。
+  - 原位修改值字段、移动游标、写入底层缓冲、执行状态切换/幂等关闭，或原地内嵌原子单元的值类型（如 `Close.Close`、`List.Pop`、`List.Set`、`io.Reader.Read`、`io.Writer.Write`、`std.bytes.Buffer` 读写与 `core.sync.{SpinLock, OnceFlag}`）使用 `var self`。
 
 ---
 
@@ -296,7 +300,7 @@ PrimaryType = TypeName [ "[" TypeArgList "]" ]
 - **浮点**：`F32`（IEEE-754 单精度）、`F64`（IEEE-754 双精度）。
 - **字符**：`Char`（32 位 Unicode 标量值）。
 - **单元类型**：`Unit`（唯一值 `.()` / `.{}`）。
-- **平台 C ABI 整数**（`std.ffi`）：`CVoid`、`CChar`、`CShort`、`CUShort`、`CInt`、`CUInt`、`CLong`、`CULong`、`CLongLong`、`CULongLong`、`CSize`、`CSSize`（按目标 ABI LLP64/LP64 映射原生宽度）。
+- **平台 C ABI 整数**（`core.ffi`）：`CVoid`、`CChar`、`CShort`、`CUShort`、`CInt`、`CUInt`、`CLong`、`CULong`、`CLongLong`、`CULongLong`、`CSize`、`CSSize`（按目标 ABI LLP64/LP64 映射原生宽度）。
 
 ### 4.3 `String`
 
@@ -351,7 +355,7 @@ TupleVariant = "(" [ Type { "," Type } [ "," ] ] ")" .
 
 | 类型 | 布局大小（64 位） | `None` 编码 | FFI-safe |
 |---|---|---|---|
-| `?*T` / `?ffi.CFunc[F]` | 8 字节 | 空指针 `0` | 是 |
+| `?*T` / `?core.ffi.CFunc[F]` | 8 字节 | 空指针 `0` | 是 |
 | `?^T` / 托管容器句柄 | 8 字节 | 空指针 `0` | 否 |
 | `?String` / `?Slice[T]` | 16 字节 | `len = -1` | 否 |
 | `?dyn Trait` | 16 字节 | `vtable` 空指针 `0`（`data` 置空） | 否 |
@@ -363,8 +367,8 @@ TupleVariant = "(" [ Type { "," Type } [ "," ] ] ")" .
 ### 4.8 引用、指针与函数类型
 
 - **GC 托管引用 `^T`**：指向 GC 托管堆对象的非空引用，由 `box Expr` 创建。支持 1 层自动解引用（`StripRef`）读写字段与调用方法；禁止用户写 `def ^T`，禁止对 `^T` 做指针算术。
-- **非托管裸指针 `*T`**：非空裸指针（可空写 `?*T`），GC 不扫描，`*T` 本身零方法。`*Unit` / `*ffi.CVoid` 对应 C `void*`。
-- **C 函数指针 `ffi.CFunc[F]`**：由 `ffi.CFunc.Of(MyFn)` 构造，可空写 `?ffi.CFunc[F]`，调用必须在 `unsafe` 内。
+- **非托管裸指针 `*T`**：非空裸指针（可空写 `?*T`），GC 不扫描，`*T` 本身零方法。`*Unit` / `*core.ffi.CVoid` 对应 C `void*`。
+- **C 函数指针 `core.ffi.CFunc[F]`**：由 `core.ffi.CFunc.Of(MyFn)` 构造，可空写 `?core.ffi.CFunc[F]`，调用必须在 `unsafe` 内（另有 `Addr(self) -> USize` 与编译期 `\0` 字面量 `core.ffi.CStr(s)`）。
 - **函数与闭包类型**：`(P1, P2) -> Ret`（形参可带 `var` 修饰，如 `(var I64) -> Unit`，与非 `var` 签名严格区分）。闭包由 GC 自动托管捕获环境，与普通函数共享同一函数类型。
 
 ### 4.9 `trait` 与 `dyn Trait`
@@ -424,7 +428,7 @@ Lin 仅允许以下受控隐式转换：
 | 整数（`<Int>`） | `Bool` | **禁止** | 显式写 `x != 0`（`SEM050`） |
 | `Char` | 整数（`<Int>`） | `c as T` | 按 `U32` 读取 Unicode 标量值并截断/零扩展（如 `U32`、`I64`、`U8`） |
 | `U8` | `Char` | `b as Char` | `0..255` 恒为合法 Unicode 标量 |
-| 其他整数 | `Char` | `Char.FromCode(n)` | 禁止 `as`（`SEM050`）；返回 `?Char`（`std.strings`） |
+| `U32`（或其他整数先 `as U32`） | `Char` | `Char.FromCode(n)` | 禁止 `as`（`SEM050`）；返回 `?Char`（`std.strings`） |
 | 无载荷 `enum` | 整数（`<Int>`） | `e as T` | 读取判别值并按补码截断/扩展（如 `U32`、`I64`） |
 | 整数（`<Int>`） | `?enum(Int)` | `E.FromRaw(n)` | 禁止 `as`；安全校验返回 `?E` |
 | 带载荷 `enum` / `struct` | 整数（`<Int>`） | **禁止** | 使用 `match` 或读取字段（`SEM050`） |
@@ -437,10 +441,10 @@ Lin 仅允许以下受控隐式转换：
 | 左值（栈变量/字段/定长数组元素） | `*T` | `unsafe &x` | 零分配取物理地址，仅在调用栈帧有效 |
 | `^T` / `String` / `List[T]` / `Slice[T]` | `*...` | `fixed (x) { unsafe x.AsPtr() }` | 托管对象与切片须同时位于 `fixed` 与 `unsafe` 内 |
 | `Array[T, N]` | `Slice[T]` | `arr.AsSlice()` | 零拷贝值视图，满足 `@NoGC` |
-| `String` | `*U8`（`\0` 结尾） | `unsafe ffi.ToCString(s)` | 堆分配拷贝并追加 `\0`，需 `unsafe Free` |
-| `*U8` / `*CChar` | `String` | `unsafe ffi.StringFromC(p)` | 拷贝至 GC 托管 `String` |
+| `String` | `?*U8`（`\0` 结尾） | `std.ffi.ToCString(s)` | 堆分配拷贝并追加 `\0`（含 `\0` 或 OOM 返回 `.None`），需 `unsafe std.alloc.Free` |
+| `*U8` / `*CChar` | `String` | `unsafe std.ffi.StringFromC(p)` | 拷贝至 GC 托管 `String` |
 | 标量 | `String` | `x.ToString()` / `I64ToString` | 无隐式 `ToString` |
-| `String` | `I64` / `U64` / `F64` | `I64.Parse(s)` 等 | 返回 `?T`（`std.strings`） |
+| `String` | `I64` / `U64` / `F64` | `I64.Parse(s)` 等 | 严格解析返回 `?T`（`std.strings`，不做隐式 `Trim()`） |
 
 ### 5.4 `?.`、`?[i]`、`??` 与 `try`
 
@@ -458,7 +462,7 @@ Lin 仅允许以下受控隐式转换：
 |---|---|---|---|
 | `const` | 顶层、`def` 块、局部 | 编译期常量 | 须为编译期标量或 `String`（带 `@Embed` 时省略 `=`）；局部整数 `const` 须为常量初始化（`SEM072`） |
 | `let` | 局部 | 运行期不可变 | 禁止重赋值与写入值类型字段/元素（`SEM016`）；禁止 `let _ = expr`（`SEM070`）；支持不可失败解构 `let .(a, b)` / `let .{ x }` / `let [a, b]`（仅限 `Array[T, N]`） |
-| `let` | 模块顶层 | 不可重绑定 | 仅允许并发安全同步类型（`core.atomic.*`、`Mutex[T]`、`Channel[T]`、`SpinLock`、`OnceFlag`、`Once[T]`、`WaitGroup` 及仅由其组成的 `struct`，否则报 `SEM047`） |
+| `let` | 模块顶层 | 不可重绑定 | 仅允许并发安全同步类型（`core.atomic.*`、`Mutex[T]`、`Channel[T]`、`SpinLock`、`OnceFlag`、`Once[T]`、`Lazy[T]`、`WaitGroup`、`RwLock[T]` 及仅由其组成的 `struct`，否则报 `SEM047`） |
 | `var` | 局部 | 运行期可变 | **模块顶层禁止裸 `var`** |
 | `unsafe var` | 模块顶层 | 运行期可变 | 读写必须在 `unsafe` 内（`SEM040`）；可附加 `@ThreadLocal` |
 
@@ -677,7 +681,7 @@ SelectArm  = "_" Block
 ### 9.4 原子操作与数据竞争边界
 
 - `core.atomic` 提供 `Bool`、`I32`、`U32`、`I64`、`U64`、`Ptr[T]` 与 `Fence()`，支持内部可变性与跨线程同步。
-- 模块顶层安全全局懒初始化使用 `std.sync.Once[T]`；普通全局可变状态必须声明为 `unsafe var`（或加 `@ThreadLocal` 隔离到单协程/线程）。
+- 模块顶层安全全局懒初始化使用 `std.sync.Once[T]` / `Lazy[T]`（方法接收者为 `self`）；`@NoGC`/裸机多核场景使用 `core.sync.{SpinLock, OnceFlag}`（内嵌原地原子单元，变更方法与 `OnceFlag.Abort` 保持 `var self`，严禁构造后按值拷贝，推荐 `TryBegin` 后立即 `defer { once.Abort() }`）；普通全局可变状态必须声明为 `unsafe var`（或加 `@ThreadLocal` 隔离到单协程/线程）。
 - 多个并发任务在无同步（通道、`Mutex`、`SpinLock`、原子操作）的情况下对同一内存位置同时访问且至少一方为写入，构成数据竞争；在 `unsafe` 或共享可变裸内存中触发数据竞争属于未定义行为。
 
 ---
@@ -714,7 +718,7 @@ SelectArm  = "_" Block
 - `@Extern("symbol", lib: "...")` 声明外部 C 符号与可选系统链接库；默认隐含 `@NoGC` 与调用点 `unsafe`。
 - `@Export("symbol")` 导出 C 可见符号（符号名须为纯 ASCII 字符）；禁止用于泛型函数、`def` 方法、无函数体函数，且禁止与 `@Extern` 共用（`SEM060`）。
 - `@ReprC` 应用于 `struct`（要求全部字段 FFI-safe）与无载荷 `enum(Int)`（要求显式声明整数底层类型），否则报 `SEM042`。
-- **FFI-safe 类型**：固定宽整数/`ISize`/`USize`/`std.ffi` C 整数、`F32`/`F64`、`Bool`、`Unit`/`CVoid`、`*T`、`?*T`、`CFunc[F]`、`?CFunc[F]`、`@ReprC struct`、`@ReprC enum(Int)`、以及元素为 FFI-safe 的 `Array[T, N]`。非 FFI-safe 类型出现在 `@Extern`/`@Export` 签名、C 变参或导出全局中报 `SEM043`。
+- **FFI-safe 类型**：固定宽整数/`ISize`/`USize`/`core.ffi` C 整数、`F32`/`F64`、`Bool`、`Unit`/`CVoid`、`*T`、`?*T`、`CFunc[F]`、`?CFunc[F]`、`@ReprC struct`、`@ReprC enum(Int)`（如 `std.ffi.GcHandle`）、以及元素为 FFI-safe 的 `Array[T, N]`。非 FFI-safe 类型出现在 `@Extern`/`@Export` 签名、C 变参或导出全局中报 `SEM043`。
 
 ### 10.4 内嵌汇编与裸机布局原语
 
@@ -722,14 +726,14 @@ SelectArm  = "_" Block
 - `SizeOf[T]()` 与 `AlignOf[T]()` 为安全、`@NoGC` 的编译期布局原语。
 - `VolatileRead` / `VolatileWrite` 提供易失访存原语（须在 `unsafe` 内调用）。
 - `@Align(N)`（`N` 为正 2 的幂，`SEM065`）控制 `struct` 与全局变量对齐；`@Section(".name")`（须以 `.` 开头，`SEM065`）控制段放置；`@Used` 禁止 DCE 裁剪未直接引用的函数/方法/全局变量；`@Packed` 取消 `struct` 字段间 padding 并将默认对齐设为 1（对其未对齐字段取址后通过常规裸指针直接解引用属于 UB，须改用 `core.mem.ReadUnaligned`/`WriteUnaligned`）；`@Union` 声明无标签联合体 `struct`（所有字段偏移为 0、禁止包含 GC 指针或零字段 `SEM042`、字面量最多初始化 1 个字段、不支持 `==`/`!=`、读取字段须在 `unsafe` 内 `SEM040`，写入字段安全）；`@Interrupt("vector")`（`vector` 为 `String`，如 `@Interrupt("SysTick")`、`@Interrupt("IRQ0")`）声明无参无返回且隐含 `@NoGC` 的中断处理函数（`SEM066`）。
-- `core.mem` 提供 `unsafe` 底层原语：`Uninit[T]()`（跳过栈槽清零，禁止含 GC 指针的类型 `SEM041`，读取未写字节属 UB）、`BitCast[To, From](val)`（编译期校验 `To` 与 `From` 等宽 `SEM010`）、`ReadUnaligned[T](ptr)` 与 `WriteUnaligned[T](ptr, val)`（按字节读写，适用于未对齐地址或 `@Packed` 字段）。
+- `core.mem`（零导入叶子模块）提供 `Copy`/`Move`/`Set`/`Zero`/`Equal`（基于 8 字节 `U64` 字循环）、`CheckedAlignUp`/`IsPowerOfTwo`，以及 `unsafe` 底层原语：`Uninit[T]()`（跳过栈槽清零，禁止含 GC 指针的类型 `SEM041`，读取未写字节属 UB）、`BitCast[To, From](val)`（编译期校验 `To` 与 `From` 等宽 `SEM010`）、`ReadUnaligned[T](ptr)` 与 `WriteUnaligned[T](ptr, val)`（按字节读写，适用于未对齐地址或 `@Packed` 字段）。
 - 内建 `Unreachable()` 须在 `unsafe` 内调用（`SEM040`），语义上视为发散表达式（可满足 `@NoReturn` 与分支收敛），降级为 `IrTerm.Unreachable`；实际执行到 `Unreachable()` 属于 UB。
 
 ### 10.5 `@NoGC` 与 `bare` 无运行时模式
 
 - **`@NoGC`（`SEM041`）**：函数/方法级 `@NoGC` 与文件级 `@file:NoGC`（`@Bare`、`@PanicHandler`、`@Interrupt`、`@Naked`、`@Extern` 自动隐含）禁止在函数体内触发 GC 堆分配或调用未标 `@NoGC` 的函数/方法：
   - 禁止：`box`、闭包、`spawn`、字符串内插、字符串 `+`、GC 集合/映射字面量（`List`/`Set`/`Map`）、`dyn Trait` 装箱、以及 `I64ToString` / `StringBuilder` / `Mutex.New` / `List.Push` / `Map.Set` / `Set.Add` / `Seq` / `String.Chars` 等分配 API。
-  - 允许：值类型 `?T` / `T ! E`、`try`、`match`、`defer`、`recover`、`Array[T, N]`、`Slice[T]` 字面量、`b"..."`、静态泛型 `[T]`、`*T` 与 `std.alloc`。
+  - 允许：值类型 `?T` / `T ! E`、`try`、`match`、`defer`、`recover`、`Array[T, N]`、`Slice[T]` 字面量、`b"..."`、静态泛型 `[T]`、`*T`、`core.*`（含 `core.ffi`、`core.alloc`、`core.sort`）与 `std.alloc` 的 `@NoGC` 辅助函数。
 - **`bare` 模式**：包级 `bare = true` / CLI `--bare`（以及 `none` / `freestanding` 裸机目标）自动隐含 `@NoGC`，不链接 GC 与调度器；语义期禁用依赖运行时的 `Print`/`Println`/`Assert`（`SEM065`），禁止依赖非 `bare` 外部包（`PKG010`，`core.*` 自动放行）。
 
 ---
@@ -809,7 +813,7 @@ AttrArg  = [ ident ":" ] Expr .
 `@Embed("path")` 或 `@Embed("path", optional: true)` 用于顶层 `const`（省略 `=` 初始值）。路径相对当前源文件，禁止空路径、绝对路径与 `..` 越界（`SEM065`）；受 `@When` 裁剪的分支不读盘。
 
 - **单文件**：绑定至 `String` 或 `Slice[U8]`（直接落只读 `.rodata`，全模式含 `bare` 通用）。
-- **目录 / glob**：绑定至 `core.embed.FS`（如 `@Embed("assets/**/*.txt")`），零 GC 只读索引块。
+- **目录 / glob**：绑定至 `core.embed.Fs`（如 `@Embed("assets/**/*.txt")`），基于 `.rodata` 只读 LEF2 二进制索引块，零 GC（提供 `Len`/`IsEmpty`/`Has`/`Get`/`GetString`/`PathBytesAt`）。
 
 ### 11.5 Source Generator 契约
 
@@ -836,13 +840,22 @@ AttrArg  = [ ident ":" ] Expr .
 - **越界访问**：`Array`、`Slice`、`List`、`String` 的安全下标与切片越界触发运行时 `lin_panic` 展开。
 - **浮点运算**：遵循 IEEE-754 语义（`F32` / `F64`）。
 
-### 12.3 标准库核心契约（概要）
+### 12.3 核心与标准库契约（概要）
 
-以下类型由 `core` / `std` 提供并直接与语言语法联动（详细 API 见在线 API 文档）：
+以下类型与模块由 `core` / `std` 提供并直接与语言语法联动（详细 API 见在线 API 文档）：
 
-- `List[T]`、`Map[K, V]`、`Set[T]`（轻量值句柄、引用语义；键类型需满足 `Eq` + `Hash`）
-- `Iter[T]`、`Seq[T]`、`MutSeq[T]`、`Close`、`ToString`、`Eq`、`Ord`、`Hash`
-- `core.atomic.*`、`core.arch`、`core.mmio`、`core.embed.FS`、`std.alloc`（`Allocator`、`Alloc`/`TryAlloc`/`Free`）、`std.sync`、`std.ffi`、`std.testing`
+- **语言联动核心类型**：`List[T]`、`Map[K, V]`、`Set[T]`（轻量值句柄、引用语义；键类型需满足 `Eq` + `Hash`）、`StringBuilder`、`Seq[T]`、`MutListView[T]`、`Iter[T]`、`ReadSeq[T]`、`MutSeq[T]: ReadSeq[T]`、`Close`、`ToString`、`Eq`、`Ord`、`Hash`（`Ordering`/`TargetOS`/`TargetArch`/`BuildMode` 实现 `@NoGC Hash`）。
+- **`core.*`（零 OS、零 GC、支持 `--bare` 与 WASM）**：
+  - `core.ffi`（`CChar`..`CVoid`、`CFunc[F]`、`CStr`）、`core.alloc`（`Allocator`、`FixedBufferAllocator`、`TryAllocOne`/`TryAllocArray`/`FreeOne`/`FreeArray`）、`core.sort`（无闭包 `@NoGC` 迭代 Introsort 与二分查找：`IsSorted*`/`BinarySearch*` 基于 `ReadSeq[T]`，`Sort*`/`Reverse` 基于 `MutSeq[T]`）。
+  - `core.embed.Fs`（`@Embed` 只读 LEF2 归档）、`core.bits`（SWAR 位计数、LE/BE 字节序读写与 `Checked*`/`Saturating*` 算术）、`core.math`（统一 IEEE-754 `@NoGC` `ParseF64`/`FormatF64` 与防 WASM32 Trap 数学函数）、`core.mem`、`core.fmt`（`ByteWriter`、`FixedBuf` 与 `WriteString`）、`core.sync`（`SpinLock`、`OnceFlag`，保持 `var self` + `Abort(var self)`）、`core.atomic`、`core.arch`、`core.mmio`（8/16/32/64 位 `Reg*`/`RoReg*`/`WoReg*`，`FromAddr`）、`core.buf`（`RingBuf`、`FixedVec[T]: MutSeq[T]`）、`core.simd`（运算符 Trait）与 `core.hint`。
+- **`std.*`（应用级标准库；只读字节入参统一 `Slice[U8]`，长度/索引统一 `I64`，结构化错误取代 `! String` 与哨兵值；`0.20.0` 已移除 `std.cli` 与 `std.log`）**：
+  - `std.prelude`：`List.Pop(var self) -> ?T`、`List.{AsSlice, Cap}`、`*.IsEmpty()`、`{List, Map, Set, StringBuilder}.{WithCapacity, Reserve, Clear}`、`StringBuilder.AppendSlice(Slice[U8])`、`String.FromBytes(Slice[U8])`、`String.Chars()`、`Mutex.With[R](self, (^T) -> R) -> R`（已移除 `SortRange`）。
+  - `std.strings`：`Char.FromCode(U32) -> ?Char`；标量严格 `Parse(String) -> ?T`（不做隐式 `Trim()`）；`IndexOf`/`LastIndexOf -> ?I64`、`ToAsciiLower`/`ToAsciiUpper`、`String.Join(Slice[String], sep)`、`Split("")` 按 UTF-8 码点切分。
+  - `std.io` & `std.bytes`：`IoError`/`IoErrorKind: Hash`、`Reader`/`Writer`/`Flush`/`Seeker`/`SeekFrom`、`BufReader`/`BufWriter`/`LimitReader`；`std.bytes` 提供 `Slice[U8]` 对称算法与基于 `core.mem.Move` 自动压缩的 `Buffer: io.Reader, io.Writer, fmt.ByteWriter, ToString`。
+  - `std.runtime`：按能力位拆分为 `gc.lin`（`HAS_GC`：`GcCollect()`、`GcStats: ToString`、`ReadGcStats()`、堆剖析）与 `sched.lin`（`HAS_THREADS`：`Yield`/`Blocking`/`DumpTasks`/`WaitSlot: Close`/CPU 剖析）；已移除 `CollectCpuProfile`。
+  - `std.fs`、`std.os` & `std.process`：`std.fs` 提供 `ReadBytes`/`WriteBytes(path, Slice[U8])`/`IsDir`/`Lstat`/`File.{Seek, Sync, ReadAllString, WriteString -> Unit ! IoError}` 与不跟随符号链接的 `RemoveAll`；`std.os` 提供 `HostOs`/`TempDir`/`Executable`/`ReadStdinLine -> ?String ! IoError`、`Stdin`/`Stdout`/`Stderr`（`Flush`，已移除 `RunCmd`）；`std.process` 提供 `Command.{EnvRemove, EnvClear}` 与 `Output.IsSuccess`。
+  - `std.net` & `std.http`：`std.net` 统一 `! io.IoError`、`time.Duration`、`FooWith(opts)`、`Shutdown`/`LocalAddr`/`PeerAddr` 与 Windows UDP IOCP / 纯 Lin DNS；`std.http` 收敛为纯 HTTP/1.1 栈（无 `curl` 与 pprof），提供 `HttpError`、`Transport`/`HttpTransport`、`Request`/`Response`（`Header`/`SetHeader`/`RemoveHeader`）、`ResponseStream: io.Reader, Close` 与并发 Keep-Alive `Server`（`Bind`/`Serve`/`Close`）。
+  - `std.json`、`std.encoding`、`std.hash`、`std.rand`、`std.sync`、`std.time`、`std.ffi`、`std.alloc`、`std.testing`、`std.hot`：`std.json` 采用 `JsonValue.Obj(Map[String, JsonValue])`、`JsonError` 与严格默认值（`allowDuplicateKeys: false`、`maxDepth: 128`）及 `ParseWith`/`StringifyWith`/`TryStringifyWith`；`std.encoding` 提供 `EncodingError`、严格 RFC 4648 Base64 与 RFC 3986 URL + `FormUrl*`；`std.hash` 提供 `@NoGC` `Fnv1a64`/`Crc32` 与 `Sha256(Slice[U8]) -> Array[U8, 32]`/`Sha256Hasher`；`std.rand` 拆分 `@NoGC` `Rng`（`FromSeed`/`NextRange`）与 `AppendRandomBytes`；`std.sync` 提供 `Once`/`Lazy`/`WaitGroup`/`RwLock[T]`（方法用 `self`，Guard 关闭用 `var self`）；`std.time`（`Duration`/`Instant`/`SystemTime: Hash` 与 `Channel`/`Receiver.RecvTimeout(Duration)`）；`std.ffi`（`ToCString -> ?*U8`、`GcHandle` `FromRaw`/`ToRaw`/`Close`）；`std.alloc`（`SystemAllocator`/`ArenaAllocator`/`PoolAllocator: core.alloc.Allocator`、`TryAllocUninit`）；`std.testing`（`AssertOk`/`AssertErr`/`AssertSome`/`AssertNone`）；`std.hot`（基于 `runtime/hot/` RCU VM 的热更门面，`OnReload((HotReport) -> Unit)`）。
 
 ---
 

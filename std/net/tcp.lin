@@ -1,0 +1,309 @@
+//! TCP stream and listener backed by the runtime async Netpoller.
+
+@file:When(BuildTarget.HAS_NET)
+
+import core.atomic
+import core.ffi
+import std.io
+import std.time
+
+/// A connected TCP stream backed by the runtime async Netpoller.
+pub struct TcpStream {
+	inner: ^SocketInner
+}
+
+fun OpenAcceptedTcpStream(fd: I64, isV6: Bool) -> TcpStream ! io.IoError {
+	var fdOwned = fd
+	defer {
+		if fdOwned != -1 {
+			RawClose(fdOwned)
+		}
+	}
+	let pd = RawOpenStreamPoll(fdOwned)
+	if pd == .None {
+		return .Err(io.IoError.New(.Other, "net: failed to register tcp stream"))
+	}
+	let local = RawLocalAddr(fdOwned) ?? SocketAddr.New(if isV6 { IpAddr.UnspecifiedV6() } else { IpAddr.UnspecifiedV4() }, 0u16)
+	let peer = RawPeerAddr(fdOwned)
+	let inner = NewSocketInner(fdOwned, pd, local, peer, isV6, true)
+	fdOwned = -1
+	.Ok(TcpStream{ inner: inner })
+}
+
+def TcpStream {
+	/// Connects to a remote `SocketAddr` over TCP with default options.
+	pub fun Connect(addr: SocketAddr) -> TcpStream ! io.IoError {
+		TcpStream.ConnectWith(addr, ConnectOptions{})
+	}
+
+	/// Connects to a remote `SocketAddr` over TCP with explicit `ConnectOptions`.
+	pub fun ConnectWith(addr: SocketAddr, opts: ConnectOptions) -> TcpStream ! io.IoError {
+		if !EnsureNetInit() {
+			return .Err(io.IoError.New(.Other, "net: network initialization failed"))
+		}
+		let isV6 = addr.ip.IsV6()
+		var fdOwned = RawTcpSocket(isV6)
+		if fdOwned == -1 {
+			return .Err(io.IoError.New(.Other, "net: failed to create tcp socket"))
+		}
+		defer {
+			if fdOwned != -1 {
+				RawClose(fdOwned)
+			}
+		}
+		var sa = SockAddrStorage{ raw: Array[U64, 16].Zero() }
+		let saLen = EncodeSockAddr(addr, unsafe &sa)
+		var pd: ?*ffi.CVoid = .None
+		let rc = RawConnectTcp(fdOwned, unsafe ((&sa) as *ffi.CVoid), saLen, opts.timeout, unsafe &pd)
+		if rc != 0 {
+			return .Err(MapNetRcToIoError(rc, "tcp connect timed out", "tcp connect failed"))
+		}
+		if opts.noDelay {
+			_ = RawSetNoDelay(fdOwned, true)
+		}
+		if opts.keepAlive {
+			_ = RawSetKeepAlive(fdOwned, true)
+		}
+		let local = RawLocalAddr(fdOwned) ?? SocketAddr.New(if isV6 { IpAddr.UnspecifiedV6() } else { IpAddr.UnspecifiedV4() }, 0u16)
+		let peer = RawPeerAddr(fdOwned) ?? addr
+		let inner = NewSocketInner(fdOwned, pd, local, .Some(peer), isV6, true)
+		fdOwned = -1
+		.Ok(TcpStream{ inner: inner })
+	}
+
+	/// Sets the receive timeout (`Duration.Zero()` or negative disables the timeout).
+	pub fun SetReadTimeout(var self, d: time.Duration) {
+		(*self.inner).readTimeoutNs.Store(DurationToTimeoutNs(d))
+	}
+
+	/// Sets the send timeout (`Duration.Zero()` or negative disables the timeout).
+	pub fun SetWriteTimeout(var self, d: time.Duration) {
+		(*self.inner).writeTimeoutNs.Store(DurationToTimeoutNs(d))
+	}
+
+	/// Enables or disables `TCP_NODELAY` (Nagle's algorithm) on this TCP socket.
+	pub fun SetNoDelay(var self, enabled: Bool) -> Unit ! io.IoError {
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: socket is closed"))
+		}
+		defer { ReleaseSocketIo(self.inner) }
+		if !RawSetNoDelay(ioh.0, enabled) {
+			return .Err(io.IoError.New(.Other, "net: failed to set TCP_NODELAY"))
+		}
+		.Ok(.())
+	}
+
+	/// Enables or disables `SO_KEEPALIVE` on this TCP socket.
+	pub fun SetKeepAlive(var self, enabled: Bool) -> Unit ! io.IoError {
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: socket is closed"))
+		}
+		defer { ReleaseSocketIo(self.inner) }
+		if !RawSetKeepAlive(ioh.0, enabled) {
+			return .Err(io.IoError.New(.Other, "net: failed to set SO_KEEPALIVE"))
+		}
+		.Ok(.())
+	}
+
+	/// Shuts down the read, write, or both halves of this TCP connection.
+	pub fun Shutdown(var self, how: ShutdownHow) -> Unit ! io.IoError {
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: socket is closed"))
+		}
+		defer { ReleaseSocketIo(self.inner) }
+		let rc = RawShutdown(ioh.0, how)
+		if rc != 0 {
+			return .Err(MapNetRcToIoError(rc, "tcp shutdown timed out", "tcp shutdown failed"))
+		}
+		.Ok(.())
+	}
+
+	/// Returns the local `SocketAddr` this stream is bound to.
+	pub fun LocalAddr(self) -> SocketAddr ! io.IoError {
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: socket is closed"))
+		}
+		defer { ReleaseSocketIo(self.inner) }
+		match RawLocalAddr(ioh.0) {
+			.Some(a) => .Ok(a)
+			.None => .Err(io.IoError.New(.Other, "net: failed to query local address"))
+		}
+	}
+
+	/// Returns the remote `SocketAddr` this stream is connected to.
+	pub fun PeerAddr(self) -> SocketAddr ! io.IoError {
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: socket is closed"))
+		}
+		defer { ReleaseSocketIo(self.inner) }
+		match RawPeerAddr(ioh.0) {
+			.Some(a) => .Ok(a)
+			.None => .Err(io.IoError.New(.Other, "net: failed to query peer address"))
+		}
+	}
+}
+
+def TcpStream: io.Reader, io.Writer, Close {
+	/// Reads up to `max` bytes directly into `buf` without intermediate `String` allocation.
+	///
+	/// Returns `.Ok(0)` on clean EOF or when `max == 0`. Returns `InvalidInput` if `max < 0`,
+	/// `TimedOut` on read timeout, or a mapped `IoErrorKind` if the receive fails.
+	pub fun Read(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		if max < 0 {
+			return .Err(io.IoError.New(.InvalidInput, "net: negative read limit"))
+		}
+		if max == 0 { return .Ok(0) }
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: socket is closed"))
+		}
+		defer { ReleaseSocketIo(self.inner) }
+		let cap = if max > 65536 { 65536 } else { max }
+		buf.Reserve(cap)
+		let oldLen = buf.Len()
+		let timeoutNs = (*self.inner).readTimeoutNs.Load()
+		let got = fixed (buf) {
+			RawRecv(ioh.0, ioh.1, unsafe (buf.AsPtr() + oldLen), cap, timeoutNs)
+		}
+		if got < 0 {
+			return .Err(MapNetRcToIoError(got, "tcp recv timed out", "tcp recv failed"))
+		}
+		if got > 0 {
+			unsafe buf.SetLen(oldLen + got)
+		}
+		.Ok(got)
+	}
+
+	/// Zero-copy write of `data` directly to the TCP socket, returning bytes written.
+	pub fun Write(var self, data: Slice[U8]) -> I64 ! io.IoError {
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: socket is closed"))
+		}
+		defer { ReleaseSocketIo(self.inner) }
+		let n = data.Len()
+		if n == 0 { return .Ok(0) }
+		let timeoutNs = (*self.inner).writeTimeoutNs.Load()
+		let sent = fixed (data) {
+			RawSend(ioh.0, ioh.1, unsafe data.AsPtr(), n, timeoutNs)
+		}
+		if sent < 0 {
+			return .Err(MapNetRcToIoError(sent, "tcp send timed out", "tcp send failed"))
+		}
+		.Ok(sent)
+	}
+
+	/// Closes the TCP stream and releases its Netpoller descriptor (idempotent).
+	pub fun Close(var self) {
+		CloseSocketInner(self.inner)
+	}
+}
+
+/// A TCP socket server listening for incoming connections (IPv4 or IPv6 / dual-stack).
+pub struct TcpListener {
+	inner: ^SocketInner
+}
+
+def TcpListener {
+	/// Binds and listens on `addr` with default `ListenOptions`.
+	///
+	/// Binding `"::"` enables dual-stack (`IPV6_V6ONLY = 0`) by default.
+	pub fun Listen(addr: SocketAddr) -> TcpListener ! io.IoError {
+		TcpListener.ListenWith(addr, ListenOptions{})
+	}
+
+	/// Binds and listens on `addr` with explicit `ListenOptions`.
+	pub fun ListenWith(addr: SocketAddr, opts: ListenOptions) -> TcpListener ! io.IoError {
+		if !EnsureNetInit() {
+			return .Err(io.IoError.New(.Other, "net: network initialization failed"))
+		}
+		if opts.backlog <= 0 {
+			return .Err(io.IoError.New(.InvalidInput, "net: listener backlog must be positive"))
+		}
+		let isV6 = addr.ip.IsV6()
+		var fdOwned = RawTcpSocket(isV6)
+		if fdOwned == -1 {
+			return .Err(io.IoError.New(.Other, "net: failed to create tcp socket"))
+		}
+		defer {
+			if fdOwned != -1 {
+				RawClose(fdOwned)
+			}
+		}
+		if opts.reuseAddr {
+			if !RawSetReuseAddr(fdOwned, true) {
+				return .Err(io.IoError.New(.Other, "net: failed to configure SO_REUSEADDR"))
+			}
+		}
+		if isV6 {
+			if opts.v6Only {
+				_ = RawSetV6Only(fdOwned, true)
+			} else if addr.ip.IsUnspecified() {
+				_ = RawSetV6Only(fdOwned, false)
+			}
+		}
+		var sa = SockAddrStorage{ raw: Array[U64, 16].Zero() }
+		let saLen = EncodeSockAddr(addr, unsafe &sa)
+		let brc = RawBind(fdOwned, unsafe ((&sa) as *ffi.CVoid), saLen)
+		if brc != 0 {
+			return .Err(MapNetRcToIoError(brc, "tcp bind timed out", "tcp bind failed"))
+		}
+		let lrc = RawListen(fdOwned, opts.backlog)
+		if lrc != 0 {
+			return .Err(MapNetRcToIoError(lrc, "tcp listen timed out", "tcp listen failed"))
+		}
+		let local = RawLocalAddr(fdOwned) ?? addr
+		let pd = RawOpenListenerPoll(fdOwned)
+		if pd == .None {
+			return .Err(io.IoError.New(.Other, "net: failed to register tcp listener"))
+		}
+		let inner = NewSocketInner(fdOwned, pd, local, .None, isV6, false)
+		fdOwned = -1
+		.Ok(TcpListener{ inner: inner })
+	}
+
+	/// Returns the local `SocketAddr` this listener is bound to.
+	pub fun LocalAddr(self) -> SocketAddr ! io.IoError {
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: tcp listener is closed"))
+		}
+		defer { ReleaseSocketIo(self.inner) }
+		match RawLocalAddr(ioh.0) {
+			.Some(a) => .Ok(a)
+			.None => .Ok((*self.inner).localAddr)
+		}
+	}
+
+	/// Returns the bound local TCP port (`0` if closed).
+	pub fun Port(self) -> U16 {
+		if IsSocketClosed(self.inner) { return 0u16 }
+		(*self.inner).localAddr.port
+	}
+
+	/// Accepts the next incoming TCP connection, parking the coroutine until ready.
+	pub fun Accept(self) -> TcpStream ! io.IoError {
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: tcp listener is closed"))
+		}
+		defer { ReleaseSocketIo(self.inner) }
+		let client = RawAccept(ioh.0, ioh.1, (*self.inner).isV6)
+		if client < 0 {
+			return .Err(MapNetRcToIoError(client, "tcp accept timed out", "tcp accept failed"))
+		}
+		OpenAcceptedTcpStream(client, (*self.inner).isV6)
+	}
+}
+
+def TcpListener: Close {
+	/// Closes the underlying OS socket descriptor (idempotent).
+	pub fun Close(var self) {
+		CloseSocketInner(self.inner)
+	}
+}

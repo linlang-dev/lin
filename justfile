@@ -188,9 +188,9 @@ test-all: build
         '	if command -v "$q" >/dev/null 2>&1 || command -v "${q}-static" >/dev/null 2>&1; then', \
         '		echo "--- Tier 3 QEMU: $t ---"', \
         '		if [ -d "$sys" ]; then', \
-        '			./.lin/bin/lin test --target "$t" --no-cache tests core/math core/simd core/mem core/bits std/sync std/strings std/json std/sort std/ffi', \
+        '			./.lin/bin/lin test --target "$t" --no-cache tests core/math core/simd core/mem core/bits std/sync std/strings std/json core/sort std/ffi', \
         '		else', \
-        '			./.lin/bin/lin test --target "$t" --no-cache tests core/math core/simd core/mem core/bits std/sync std/strings std/json std/sort', \
+        '			./.lin/bin/lin test --target "$t" --no-cache tests core/math core/simd core/mem core/bits std/sync std/strings std/json core/sort', \
         '		fi', \
         '	else', \
         '		echo "--- Tier 3 skip ($q not installed): $t ---"', \
@@ -257,9 +257,9 @@ test-all: build
     	if command -v "$q" >/dev/null 2>&1 || command -v "${q}-static" >/dev/null 2>&1; then
     		echo "--- Tier 3 QEMU: $t ---"
     		if [ -d "$sys" ]; then
-    			./.lin/bin/lin test --target "$t" --no-cache tests core/math core/simd core/mem core/bits std/sync std/strings std/json std/sort std/ffi
+    			./.lin/bin/lin test --target "$t" --no-cache tests core/math core/simd core/mem core/bits std/sync std/strings std/json core/sort std/ffi
     		else
-    			./.lin/bin/lin test --target "$t" --no-cache tests core/math core/simd core/mem core/bits std/sync std/strings std/json std/sort
+    			./.lin/bin/lin test --target "$t" --no-cache tests core/math core/simd core/mem core/bits std/sync std/strings std/json core/sort
     		fi
     	else
     		echo "--- Tier 3 skip ($q not installed): $t ---"
@@ -367,7 +367,7 @@ package-vscode version="" out_dir=".lin/bin":
 # 将自举 Lin 编译器直接编译为无服务器浏览器 Playground 使用的 site/lin-compiler.wasm 与 site/vfs.json
 build-playground-wasm: build
     {{lin}} build --target wasm32-none compiler -o site/lin-compiler.wasm
-    node -e "const fs=require('fs');const paths=['runtime/types.lin','runtime/containers.lin','runtime/strings.lin','runtime/wasm/wasm_shim.lin','core/atomic/atomic.lin','std/ffi/ffi.lin','std/strings/strings.lin','std/json/json.lin','std/path/path.lin'];const vfs={};for(const p of paths){vfs[p]=fs.readFileSync(p,'utf8').replace(/\r/g,'');}fs.writeFileSync('site/vfs.json',JSON.stringify(vfs),'utf8');console.log('built site/vfs.json ('+paths.length+' files)');"
+    node -e "const fs=require('fs');const paths=['runtime/types.lin','runtime/containers.lin','runtime/strings.lin','runtime/wasm/wasm_shim.lin','core/atomic/atomic.lin','core/bits/bits.lin','core/ffi/ffi.lin','core/math/math.lin','core/math/float_conv.lin','core/mem/mem.lin','std/strings/strings.lin','std/json/json.lin','std/path/path.lin'];const vfs={};for(const p of paths){vfs[p]=fs.readFileSync(p,'utf8').replace(/\r/g,'');}fs.writeFileSync('site/vfs.json',JSON.stringify(vfs),'utf8');console.log('built site/vfs.json ('+paths.length+' files)');"
 
 # 预览官网，传入包索引目录可联调两个 Pages 站点（just preview-site 8080 ../packages）。
 [script("node")]

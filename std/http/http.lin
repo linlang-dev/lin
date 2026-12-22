@@ -1,18 +1,319 @@
-//! Lightweight HTTP/1.1 & HTTPS client and concurrent server built on `std.net`.
+//! Pure HTTP/1.1 client, streaming reader, and concurrent Keep-Alive server built on `std.net`.
 //!
 //! Requires `BuildTarget.HAS_NET` (not available on `wasm32-wasi` Preview1).
 
 @file:When(BuildTarget.HAS_NET)
 
-import core.atomic
-import std.fs
+import core.mem
+import std.io
 import std.net
-import std.os
-import std.process
-import std.runtime
 import std.time
 
-/// Parsed HTTP/1.1 request.
+const DEFAULT_MAX_HEADER_BYTES: I64 = 65536
+const DEFAULT_MAX_BODY_BYTES: I64 = 16777216
+const I64_MAX: I64 = 9223372036854775807
+
+/// Classification of an HTTP/1.1 client, server, or framing error.
+pub enum HttpErrorKind {
+	Io
+	InvalidUrl
+	InvalidMethod
+	InvalidHeader
+	InvalidStatusLine
+	MalformedChunked
+	RequestSmuggling
+	HeaderTooLarge
+	BodyTooLarge
+	UnsupportedScheme
+	Transport
+}
+
+def HttpErrorKind: ToString {
+	/// Returns the canonical lowercase name of this HTTP error kind.
+	pub fun ToString(self) -> String {
+		match self {
+			.Io => "io"
+			.InvalidUrl => "invalid url"
+			.InvalidMethod => "invalid method"
+			.InvalidHeader => "invalid header"
+			.InvalidStatusLine => "invalid status line"
+			.MalformedChunked => "malformed chunked"
+			.RequestSmuggling => "request smuggling"
+			.HeaderTooLarge => "header too large"
+			.BodyTooLarge => "body too large"
+			.UnsupportedScheme => "unsupported scheme"
+			.Transport => "transport"
+		}
+	}
+}
+
+/// Structured HTTP/1.1 error carrying a machine-matchable `kind`, message, and optional `io.IoErrorKind`.
+pub struct HttpError {
+	pub kind: HttpErrorKind
+	pub message: String
+	pub ioKind: ?io.IoErrorKind
+}
+
+def HttpError {
+	/// Creates a new `HttpError` with `kind` and `message`.
+	pub fun New(kind: HttpErrorKind, message: String) -> HttpError {
+		HttpError{ kind: kind; message: message; ioKind: .None }
+	}
+
+	/// Wraps an `io.IoError` into `HttpErrorKind.Io`.
+	pub fun FromIo(err: io.IoError) -> HttpError {
+		HttpError{ kind: .Io; message: err.ToString(); ioKind: .Some(err.kind) }
+	}
+}
+
+def HttpError: ToString {
+	/// Formats this HTTP error as a human-readable message.
+	pub fun ToString(self) -> String {
+		if self.message.Len() == 0 {
+			return self.kind.ToString()
+		}
+		self.message
+	}
+}
+
+/// Pluggable HTTP round-trip transport (enables custom TLS or mock transports).
+pub trait Transport {
+	fun RoundTrip(var self, req: Request) -> Response ! HttpError
+}
+
+/// Options for HTTP client requests (`SendWith`, `OpenStreamWith`).
+pub struct ClientOptions {
+	pub connectTimeout: time.Duration = time.Duration.FromSeconds(10)
+	pub readTimeout: time.Duration = time.Duration.FromSeconds(30)
+	pub writeTimeout: time.Duration = time.Duration.FromSeconds(30)
+	pub maxHeaderBytes: I64 = DEFAULT_MAX_HEADER_BYTES
+	pub maxBodyBytes: I64 = DEFAULT_MAX_BODY_BYTES
+}
+
+/// Default plain-TCP HTTP/1.1 `Transport`.
+pub struct HttpTransport {
+	pub opts: ClientOptions = ClientOptions{}
+}
+
+def HttpTransport {
+	/// Creates an `HttpTransport` with default `ClientOptions`.
+	pub fun New() -> HttpTransport {
+		HttpTransport{ opts: ClientOptions{} }
+	}
+
+	/// Creates an `HttpTransport` with explicit `ClientOptions`.
+	pub fun WithOptions(opts: ClientOptions) -> HttpTransport {
+		HttpTransport{ opts: opts }
+	}
+}
+
+def HttpTransport: Transport {
+	/// Executes `req` over HTTP/1.1 TCP according to `self.opts`.
+	pub fun RoundTrip(var self, req: Request) -> Response ! HttpError {
+		SendWith(req, self.opts)
+	}
+}
+
+/// Options for configuring `Server.Bind`.
+pub struct ServerOptions {
+	pub readTimeout: time.Duration = time.Duration.FromSeconds(30)
+	pub writeTimeout: time.Duration = time.Duration.FromSeconds(30)
+	pub maxHeaderBytes: I64 = DEFAULT_MAX_HEADER_BYTES
+	pub maxBodyBytes: I64 = DEFAULT_MAX_BODY_BYTES
+	pub maxKeepAliveRequests: I64 = 100
+	pub listenOptions: net.ListenOptions = net.ListenOptions{}
+}
+
+// --- Validation & Parsing Helpers ---
+
+fun AsciiLower(b: U8) -> U8 {
+	if b >= b'A' && b <= b'Z' { b + 32u8 } else { b }
+}
+
+fun AsciiEqCI(a: String, b: String) -> Bool {
+	if a.Len() != b.Len() { return false }
+	var i = 0
+	for i < a.Len() {
+		if AsciiLower(a.ByteAt(i)) != AsciiLower(b.ByteAt(i)) { return false }
+		i += 1
+	}
+	true
+}
+
+fun IsTokenChar(b: U8) -> Bool {
+	if b >= b'a' && b <= b'z' { return true }
+	if b >= b'A' && b <= b'Z' { return true }
+	if b >= b'0' && b <= b'9' { return true }
+	b == b'!' || b == b'#' || b == b'$' || b == b'%' || b == b'&' || b == b'\'' ||
+		b == b'*' || b == b'+' || b == b'-' || b == b'.' || b == b'^' || b == b'_' ||
+		b == b'`' || b == b'|' || b == b'~'
+}
+
+fun IsValidToken(s: String) -> Bool {
+	let n = s.Len()
+	if n == 0 { return false }
+	var i = 0
+	for i < n {
+		if !IsTokenChar(s.ByteAt(i)) { return false }
+		i += 1
+	}
+	true
+}
+
+fun IsValidHeaderValue(s: String) -> Bool {
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == 0u8 || b == b'\r' || b == b'\n' || b == 0x7Fu8 { return false }
+		if b < 0x20u8 && b != b'\t' { return false }
+		i += 1
+	}
+	true
+}
+
+fun IsValidRequestTarget(s: String) -> Bool {
+	let n = s.Len()
+	if n == 0 { return false }
+	var i = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b <= 0x20u8 || b == 0x7Fu8 { return false }
+		i += 1
+	}
+	true
+}
+
+fun TrimOws(s: String) -> String {
+	var a = 0
+	var b = s.Len()
+	for a < b && (s.ByteAt(a) == b' ' || s.ByteAt(a) == b'\t') { a += 1 }
+	for b > a && (s.ByteAt(b - 1) == b' ' || s.ByteAt(b - 1) == b'\t') { b -= 1 }
+	s.Slice(a, b)
+}
+
+fun ParseStrictDecI64(s: String) -> ?I64 {
+	let n = s.Len()
+	if n == 0 { return .None }
+	var acc: I64 = 0
+	var i = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b < b'0' || b > b'9' { return .None }
+		let d = (b - b'0') as I64
+		if acc > (I64_MAX - d) / 10 { return .None }
+		acc = acc * 10 + d
+		i += 1
+	}
+	.Some(acc)
+}
+
+fun ParseChunkSizeHex(line: String) -> ?I64 {
+	let n = line.Len()
+	if n == 0 { return .None }
+	var semi = n
+	var i = 0
+	for i < n {
+		let b = line.ByteAt(i)
+		if b == 0u8 || b == b'\r' || b == b'\n' { return .None }
+		if b == b';' { semi = i; break }
+		i += 1
+	}
+	let sizePart = TrimOws(line.Slice(0, semi))
+	if sizePart.Len() == 0 { return .None }
+	var acc: I64 = 0
+	var k = 0
+	for k < sizePart.Len() {
+		let c = sizePart.ByteAt(k)
+		var d: I64 = -1
+		if c >= b'0' && c <= b'9' {
+			d = (c - b'0') as I64
+		} else if c >= b'a' && c <= b'f' {
+			d = 10 + ((c - b'a') as I64)
+		} else if c >= b'A' && c <= b'F' {
+			d = 10 + ((c - b'A') as I64)
+		} else {
+			return .None
+		}
+		if acc > (I64_MAX - d) / 16 { return .None }
+		acc = acc * 16 + d
+		k += 1
+	}
+	.Some(acc)
+}
+
+fun MapGetHeaderCI(headers: Map[String, String], name: String) -> ?String {
+	for k, v in headers {
+		if AsciiEqCI(k, name) { return .Some(v) }
+	}
+	.None
+}
+
+fun MapAppendHeaderCI(headers: Map[String, String], name: String, val: String) {
+	var existingKey = ""
+	var existingVal = ""
+	var found = false
+	for hk, hv in headers {
+		if AsciiEqCI(hk, name) {
+			existingKey = hk
+			existingVal = hv
+			found = true
+			break
+		}
+	}
+	if found {
+		headers.Set(existingKey, existingVal + ", " + val)
+	} else {
+		headers.Set(name, val)
+	}
+}
+
+fun MapSetHeaderCI(headers: Map[String, String], name: String, val: String) -> Unit ! HttpError {
+	if !IsValidToken(name) {
+		return .Err(HttpError.New(.InvalidHeader, "http: invalid header name"))
+	}
+	if !IsValidHeaderValue(val) {
+		return .Err(HttpError.New(.InvalidHeader, "http: invalid header value"))
+	}
+	let toRemove: List[String] = []
+	for k, _ in headers {
+		if AsciiEqCI(k, name) && k != name {
+			toRemove.Push(k)
+		}
+	}
+	for rk in toRemove {
+		_ = headers.Delete(rk)
+	}
+	headers.Set(name, val)
+	.Ok(.())
+}
+
+fun MapRemoveHeaderCI(headers: Map[String, String], name: String) {
+	let toRemove: List[String] = []
+	for k, _ in headers {
+		if AsciiEqCI(k, name) {
+			toRemove.Push(k)
+		}
+	}
+	for rk in toRemove {
+		_ = headers.Delete(rk)
+	}
+}
+
+fun ValidateHeaderMap(headers: Map[String, String]) -> Unit ! HttpError {
+	for k, v in headers {
+		if !IsValidToken(k) {
+			return .Err(HttpError.New(.InvalidHeader, "http: invalid header name: " + k))
+		}
+		if !IsValidHeaderValue(v) {
+			return .Err(HttpError.New(.InvalidHeader, "http: invalid header value for: " + k))
+		}
+	}
+	.Ok(.())
+}
+
+// --- Request & Response ---
+
+/// HTTP/1.1 request.
 pub struct Request {
 	pub method: String
 	pub path: String
@@ -26,19 +327,33 @@ def Request {
 		Request{ method: method; path: path; headers: [:]; body: "" }
 	}
 
-	/// Sets header `key: val` and returns the request for chaining.
-	pub fun WithHeader(self, key: String, val: String) -> Request {
-		self.headers.Set(key, val)
-		self
+	/// Looks up a header value case-insensitively.
+	pub fun Header(self, name: String) -> ?String {
+		MapGetHeaderCI(self.headers, name)
 	}
 
-	/// Sets the request body and returns a request copy with that body.
+	/// Sets header `name: val` case-insensitively, rejecting CR, LF, NUL, or invalid names.
+	pub fun SetHeader(var self, name: String, val: String) -> Unit ! HttpError {
+		MapSetHeaderCI(self.headers, name, val)
+	}
+
+	/// Removes all headers matching `name` case-insensitively.
+	pub fun RemoveHeader(var self, name: String) {
+		MapRemoveHeaderCI(self.headers, name)
+	}
+
+	/// Sets the request body in place.
+	pub fun SetBody(var self, body: String) {
+		self.body = body
+	}
+
+	/// Returns a copy of this request with `body`.
 	pub fun WithBody(self, body: String) -> Request {
 		Request{ method: self.method; path: self.path; headers: self.headers; body: body }
 	}
 }
 
-/// HTTP/1.1 response returned by handlers or received from `Get` / `Post`.
+/// HTTP/1.1 response returned by handlers or client calls.
 pub struct Response {
 	pub status: I64
 	pub statusText: String
@@ -71,33 +386,45 @@ def Response {
 		Response.New(404, "Not Found", body)
 	}
 
-	/// Returns true if `headers` already contains a header matching `name` (ASCII case-insensitive).
-	fun HasHeaderCI(self, name: String) -> Bool {
-		let n = name.Len()
-		for k, _ in self.headers {
-			if k.Len() != n { continue }
-			var eq = true
-			var i = 0
-			for i < n {
-				var a = k.ByteAt(i)
-				var b = name.ByteAt(i)
-				if a >= b'A' && a <= b'Z' { a += 32 }
-				if b >= b'A' && b <= b'Z' { b += 32 }
-				if a != b { eq = false; break }
-				i += 1
-			}
-			if eq { return true }
+	/// Looks up a header value case-insensitively.
+	pub fun Header(self, name: String) -> ?String {
+		MapGetHeaderCI(self.headers, name)
+	}
+
+	/// Sets header `name: val` case-insensitively, rejecting CR, LF, NUL, or invalid names.
+	pub fun SetHeader(var self, name: String, val: String) -> Unit ! HttpError {
+		MapSetHeaderCI(self.headers, name, val)
+	}
+
+	/// Removes all headers matching `name` case-insensitively.
+	pub fun RemoveHeader(var self, name: String) {
+		MapRemoveHeaderCI(self.headers, name)
+	}
+
+	/// Sets the response body in place.
+	pub fun SetBody(var self, body: String) {
+		self.body = body
+	}
+
+	/// Returns a copy of this response with `body`.
+	pub fun WithBody(self, body: String) -> Response {
+		Response{ status: self.status; statusText: self.statusText; headers: self.headers; body: body }
+	}
+
+	/// Serializes this response into HTTP/1.1 wire format with `Connection: close`.
+	pub fun Format(self) -> String ! HttpError {
+		self.FormatWithBody(true, false)
+	}
+
+	/// Serializes this response into HTTP/1.1 wire format, validating status/headers and handling `HEAD` and Keep-Alive.
+	pub fun FormatWithBody(self, includeBody: Bool, keepAlive: Bool) -> String ! HttpError {
+		if self.status < 100 || self.status > 599 {
+			return .Err(HttpError.New(.InvalidStatusLine, "http: invalid status code"))
 		}
-		false
-	}
-
-	/// Serializes this response into HTTP/1.1 wire format (RFC 9110 §8.6 compliant).
-	pub fun Format(self) -> String {
-		self.FormatWithBody(true)
-	}
-
-	/// Serializes this response into HTTP/1.1 wire format, omitting the message body when `includeBody` is `false` (e.g. `HEAD`).
-	pub fun FormatWithBody(self, includeBody: Bool) -> String {
+		if !IsValidHeaderValue(self.statusText) {
+			return .Err(HttpError.New(.InvalidStatusLine, "http: invalid reason phrase"))
+		}
+		try ValidateHeaderMap(self.headers)
 		let noBodyStatus = self.status == 204 || self.status == 304 || (self.status >= 100 && self.status < 200)
 		let sb = StringBuilder.New()
 		sb.Append("HTTP/1.1 ")
@@ -111,447 +438,606 @@ def Response {
 			sb.Append(v)
 			sb.Append("\r\n")
 		}
-		if !noBodyStatus && !self.HasHeaderCI("Content-Length") {
+		if !noBodyStatus && self.Header("Content-Length").IsNone() && self.Header("Transfer-Encoding").IsNone() {
 			sb.Append("Content-Length: ")
 			sb.AppendI64(self.body.Len())
 			sb.Append("\r\n")
 		}
-		sb.Append("Connection: close\r\n\r\n")
+		if self.Header("Connection").IsNone() {
+			if keepAlive {
+				sb.Append("Connection: keep-alive\r\n")
+			} else {
+				sb.Append("Connection: close\r\n")
+			}
+		}
+		sb.Append("\r\n")
 		if includeBody && !noBodyStatus {
 			sb.Append(self.body)
 		}
-		sb.Build()
+		.Ok(sb.Build())
 	}
 }
 
-fun HttpFindSub(s: String, needle: String) -> I64 {
-	let n = needle.Len()
-	if n == 0 || n > s.Len() { return -1 }
-	var i = 0
-	let limit = s.Len() - n
-	for i <= limit {
-		var ok = true
-		var j = 0
-		for j < n {
-			if s.ByteAt(i + j) != needle.ByteAt(j) {
-				ok = false
-				break
-			}
-			j += 1
+// --- URL Parsing ---
+
+/// Parsed HTTP/HTTPS URL components.
+pub struct ParsedUrl {
+	pub scheme: String
+	pub host: String
+	pub port: U16
+	pub path: String
+}
+
+/// Parses an `http://` or `https://` URL into scheme, host, port, and request-target path+query.
+pub fun ParseUrl(url: String) -> ParsedUrl ! HttpError {
+	let n = url.Len()
+	if n == 0 {
+		return .Err(HttpError.New(.InvalidUrl, "http: empty URL"))
+	}
+	var ci = 0
+	for ci < n {
+		let b = url.ByteAt(ci)
+		if b <= 0x20u8 || b == 0x7Fu8 {
+			return .Err(HttpError.New(.InvalidUrl, "http: URL contains invalid control or whitespace character"))
 		}
-		if ok { return i }
-		i += 1
+		ci += 1
 	}
-	-1
-}
+	var scheme = ""
+	var rest = ""
+	var defaultPort = 80u16
+	if url.StartsWith("https://") {
+		scheme = "https"
+		rest = url.Slice(8, n)
+		defaultPort = 443u16
+	} else if url.StartsWith("http://") {
+		scheme = "http"
+		rest = url.Slice(7, n)
+		defaultPort = 80u16
+	} else {
+		return .Err(HttpError.New(.UnsupportedScheme, "http: unsupported URL scheme (expected http:// or https://)"))
+	}
 
-fun HttpTrim(s: String) -> String {
-	var a = 0
-	var b = s.Len()
-	for a < b {
-		let c = s.ByteAt(a)
-		if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' { a += 1 } else { break }
-	}
-	for b > a {
-		let c = s.ByteAt(b - 1)
-		if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' { b -= 1 } else { break }
-	}
-	s.Slice(a, b)
-}
-
-fun HttpParseInt(s: String) -> I64 {
-	let t = HttpTrim(s)
-	var acc: I64 = 0
+	let rn = rest.Len()
+	var authEnd = rn
+	var fragPos = rn
 	var i = 0
-	for i < t.Len() {
-		let c = t.ByteAt(i)
-		if c < b'0' || c > b'9' { break }
-		acc = acc * 10 + ((c - b'0') as I64)
+	for i < rn {
+		let b = rest.ByteAt(i)
+		if authEnd == rn && (b == b'/' || b == b'?' || b == b'#') {
+			authEnd = i
+		}
+		if b == b'#' {
+			fragPos = i
+			break
+		}
 		i += 1
 	}
-	acc
+	let authority = rest.Slice(0, authEnd)
+	if authority.Len() == 0 {
+		return .Err(HttpError.New(.InvalidUrl, "http: empty host in URL"))
+	}
+	let reqPath = if authEnd >= fragPos {
+		"/"
+	} else if rest.ByteAt(authEnd) == b'?' {
+		"/" + rest.Slice(authEnd, fragPos)
+	} else {
+		rest.Slice(authEnd, fragPos)
+	}
+
+	// Reject userinfo '@' in authority to avoid URL confusion attacks
+	var ui = 0
+	for ui < authority.Len() {
+		if authority.ByteAt(ui) == b'@' {
+			return .Err(HttpError.New(.InvalidUrl, "http: userinfo not allowed in URL authority"))
+		}
+		ui += 1
+	}
+
+	var host = ""
+	var port = defaultPort
+	if authority.ByteAt(0) == b'[' {
+		var closeIdx = -1
+		var bi = 1
+		for bi < authority.Len() {
+			if authority.ByteAt(bi) == b']' { closeIdx = bi; break }
+			bi += 1
+		}
+		if closeIdx <= 1 {
+			return .Err(HttpError.New(.InvalidUrl, "http: malformed IPv6 bracket in URL"))
+		}
+		let inner = authority.Slice(1, closeIdx)
+		match net.IpAddr.Parse(inner) {
+			.Some(ip) => {
+				if !ip.IsV6() {
+					return .Err(HttpError.New(.InvalidUrl, "http: bracketed host must be IPv6"))
+				}
+			}
+			.None => return .Err(HttpError.New(.InvalidUrl, "http: invalid IPv6 host in URL"))
+		}
+		host = inner
+		if closeIdx + 1 < authority.Len() {
+			if authority.ByteAt(closeIdx + 1) != b':' {
+				return .Err(HttpError.New(.InvalidUrl, "http: invalid authority after IPv6 host"))
+			}
+			let pStr = authority.Slice(closeIdx + 2, authority.Len())
+			let pVal = match ParseStrictDecI64(pStr) {
+				.Some(v) => v
+				.None => return .Err(HttpError.New(.InvalidUrl, "http: invalid port in URL"))
+			}
+			if pVal <= 0 || pVal > 65535 {
+				return .Err(HttpError.New(.InvalidUrl, "http: port out of range in URL"))
+			}
+			port = pVal as U16
+		}
+	} else {
+		var colon = -1
+		var k = 0
+		for k < authority.Len() {
+			if authority.ByteAt(k) == b':' {
+				if colon >= 0 {
+					return .Err(HttpError.New(.InvalidUrl, "http: unbracketed IPv6 or multiple colons in URL host"))
+				}
+				colon = k
+			}
+			k += 1
+		}
+		host = if colon >= 0 { authority.Slice(0, colon) } else { authority }
+		if host.Len() == 0 {
+			return .Err(HttpError.New(.InvalidUrl, "http: empty host in URL"))
+		}
+		if colon >= 0 {
+			let pStr = authority.Slice(colon + 1, authority.Len())
+			let pVal = match ParseStrictDecI64(pStr) {
+				.Some(v) => v
+				.None => return .Err(HttpError.New(.InvalidUrl, "http: invalid port in URL"))
+			}
+			if pVal <= 0 || pVal > 65535 {
+				return .Err(HttpError.New(.InvalidUrl, "http: port out of range in URL"))
+			}
+			port = pVal as U16
+		}
+	}
+	.Ok(ParsedUrl{ scheme: scheme; host: host; port: port; path: reqPath })
 }
 
-fun HttpParseHeaders(head: String, startPos: I64) -> Map[String, String] {
-	let hdrs: Map[String, String] = [:]
-	var pos = startPos
-	for pos < head.Len() {
-		var nl = pos
-		for nl < head.Len() && head.ByteAt(nl) != b'\n' { nl += 1 }
-		let line = HttpTrim(head.Slice(pos, nl))
-		pos = nl + 1
-		if line.Len() == 0 { continue }
+// --- Strict HTTP/1.1 Framing State Machine over io.BufReader ---
+
+struct SliceReader {
+	data: Slice[U8]
+	pos: I64
+}
+
+def SliceReader: io.Reader {
+	pub fun Read(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		if max < 0 {
+			return .Err(io.IoError.New(.InvalidInput, "http: negative read limit"))
+		}
+		let rem = self.data.Len() - self.pos
+		if max == 0 || rem <= 0 { return .Ok(0) }
+		let take = if max < rem { max } else { rem }
+		buf.AppendSlice(self.data[self.pos..self.pos + take])
+		self.pos += take
+		.Ok(take)
+	}
+}
+
+struct FramingHeaderInfo {
+	startLine: String
+	headers: Map[String, String]
+	hasContentLength: Bool
+	contentLength: I64
+	isChunked: Bool
+	keepAlive: Bool
+}
+
+fun ReadStrictCrlfLine[R](var br: io.BufReader[R], maxBytes: I64, tooLargeKind: HttpErrorKind, invalidKind: HttpErrorKind, allowEofAtStart: Bool) -> ?String ! HttpError where R: io.Reader {
+	let buf: List[U8] = []
+	for true {
+		let bOpt = match br.ReadByte() {
+			.Ok(o) => o
+			.Err(e) => return .Err(HttpError.FromIo(e))
+		}
+		let b = match bOpt {
+			.Some(v) => v
+			.None => {
+				if buf.Len() == 0 && allowEofAtStart {
+					return .Ok(.None)
+				}
+				return .Err(HttpError.New(invalidKind, "http: unexpected EOF while reading line"))
+			}
+		}
+		if b == 0u8 {
+			return .Err(HttpError.New(invalidKind, "http: NUL byte in line"))
+		}
+		if b == b'\n' {
+			return .Err(HttpError.New(invalidKind, "http: bare LF without CR"))
+		}
+		if b == b'\r' {
+			let nextOpt = match br.ReadByte() {
+				.Ok(o) => o
+				.Err(e) => return .Err(HttpError.FromIo(e))
+			}
+			match nextOpt {
+				.Some(nb) => {
+					if nb != b'\n' {
+						return .Err(HttpError.New(invalidKind, "http: bare CR without LF"))
+					}
+					return .Ok(.Some(if buf.Len() == 0 { "" } else { String.FromBytes(buf.AsSlice()) }))
+				}
+				.None => return .Err(HttpError.New(invalidKind, "http: unexpected EOF after CR"))
+			}
+		}
+		if buf.Len() + 2 >= maxBytes {
+			return .Err(HttpError.New(tooLargeKind, "http: line exceeds header limit"))
+		}
+		buf.Push(b)
+	}
+	.Ok(.None)
+}
+
+fun ReadExactBytesFromBufReader[R](var br: io.BufReader[R], count: I64, out: List[U8], eofKind: HttpErrorKind) -> Unit ! HttpError where R: io.Reader {
+	var rem = count
+	for rem > 0 {
+		let before = out.Len()
+		match br.Read(out, rem) {
+			.Ok(got) => {
+				if got == 0 {
+					return .Err(HttpError.New(eofKind, "http: unexpected EOF in body"))
+				}
+				rem -= got
+				if out.Len() - before != got {
+					return .Err(HttpError.New(.Io, "http: inconsistent read length"))
+				}
+			}
+			.Err(e) => {
+				if e.kind == .Interrupted { continue }
+				return .Err(HttpError.FromIo(e))
+			}
+		}
+	}
+	.Ok(.())
+}
+
+fun ReadHeadersBlock[R](var br: io.BufReader[R], maxHeaderBytes: I64, startLineKind: HttpErrorKind, allowEofAtStart: Bool, defaultKeepAlive11: Bool) -> ?FramingHeaderInfo ! HttpError where R: io.Reader {
+	var budget = if maxHeaderBytes > 0 { maxHeaderBytes } else { DEFAULT_MAX_HEADER_BYTES }
+	let firstOpt = try ReadStrictCrlfLine(var br, budget, .HeaderTooLarge, startLineKind, allowEofAtStart)
+	let startLine = match firstOpt {
+		.Some(l) => l
+		.None => return .Ok(.None)
+	}
+	budget -= startLine.Len() + 2
+	if budget <= 0 {
+		return .Err(HttpError.New(.HeaderTooLarge, "http: header block exceeds limit"))
+	}
+	let headers: Map[String, String] = [:]
+	var hasCL = false
+	var clVal: I64 = 0
+	var hasTE = false
+	var isChunked = false
+	var connHeader = ""
+
+	for true {
+		let lineOpt = try ReadStrictCrlfLine(var br, budget, .HeaderTooLarge, .InvalidHeader, false)
+		let line = match lineOpt {
+			.Some(l) => l
+			.None => return .Err(HttpError.New(.InvalidHeader, "http: unexpected EOF in headers"))
+		}
+		budget -= line.Len() + 2
+		if line.Len() == 0 { break }
+		if budget <= 0 {
+			return .Err(HttpError.New(.HeaderTooLarge, "http: header block exceeds limit"))
+		}
+		if line.ByteAt(0) == b' ' || line.ByteAt(0) == b'\t' {
+			return .Err(HttpError.New(.InvalidHeader, "http: obsolete header line folding rejected"))
+		}
 		var col = -1
 		var ci = 0
 		for ci < line.Len() {
 			if line.ByteAt(ci) == b':' { col = ci; break }
 			ci += 1
 		}
-		if col > 0 {
-			let k = HttpTrim(line.Slice(0, col))
-			let v = HttpTrim(line.Slice(col + 1, line.Len()))
-			hdrs.Set(k, v)
+		if col <= 0 {
+			return .Err(HttpError.New(.InvalidHeader, "http: malformed header line"))
 		}
-	}
-	hdrs
-}
-
-/// Parses a raw HTTP/1.1 request message into a `Request`.
-pub fun ParseRequest(raw: String) -> Request ! String {
-	let sep = HttpFindSub(raw, "\r\n\r\n")
-	let head = if sep >= 0 { raw.Slice(0, sep) } else { raw }
-	let body = if sep >= 0 { raw.Slice(sep + 4, raw.Len()) } else { "" }
-	var lineEnd = 0
-	for lineEnd < head.Len() && head.ByteAt(lineEnd) != b'\n' { lineEnd += 1 }
-	let firstLine = HttpTrim(head.Slice(0, lineEnd))
-	var sp1 = -1
-	var sp2 = -1
-	var i = 0
-	for i < firstLine.Len() {
-		if firstLine.ByteAt(i) == b' ' {
-			if sp1 < 0 { sp1 = i } else if sp2 < 0 { sp2 = i; break }
+		let k = line.Slice(0, col)
+		if !IsValidToken(k) {
+			return .Err(HttpError.New(.InvalidHeader, "http: invalid header name"))
 		}
-		i += 1
-	}
-	if sp1 <= 0 { return .Err("http: invalid request line") }
-	let method = firstLine.Slice(0, sp1)
-	let pathEnd = if sp2 > sp1 { sp2 } else { firstLine.Len() }
-	let path = HttpTrim(firstLine.Slice(sp1 + 1, pathEnd))
-	let hdrs = HttpParseHeaders(head, lineEnd + 1)
-	.Ok(Request{ method: method; path: path; headers: hdrs; body: body })
-}
-
-fun HttpGetHeaderCI(hdrs: Map[String, String], name: String) -> String {
-	let n = name.Len()
-	for k, v in hdrs {
-		if k.Len() != n { continue }
-		var eq = true
-		var i = 0
-		for i < n {
-			var a = k.ByteAt(i)
-			var b = name.ByteAt(i)
-			if a >= b'A' && a <= b'Z' { a += 32 }
-			if b >= b'A' && b <= b'Z' { b += 32 }
-			if a != b { eq = false; break }
-			i += 1
+		let v = TrimOws(line.Slice(col + 1, line.Len()))
+		if !IsValidHeaderValue(v) {
+			return .Err(HttpError.New(.InvalidHeader, "http: invalid header value"))
 		}
-		if eq { return v }
-	}
-	""
-}
-
-fun HttpIsChunked(hdrs: Map[String, String]) -> Bool {
-	let te = HttpGetHeaderCI(hdrs, "Transfer-Encoding")
-	if te == "" { return false }
-	let low = StringBuilder.New()
-	var i = 0
-	for i < te.Len() {
-		var b = te.ByteAt(i)
-		if b >= b'A' && b <= b'Z' { b += 32 }
-		low.AppendByte(b)
-		i += 1
-	}
-	low.Build().Contains("chunked")
-}
-
-fun HttpParseHex(s: String) -> I64 {
-	let t = HttpTrim(s)
-	var acc: I64 = 0
-	var i = 0
-	for i < t.Len() {
-		let c = t.ByteAt(i)
-		if c == b';' { break }
-		if c >= b'0' && c <= b'9' {
-			acc = (acc << 4) | ((c - b'0') as I64)
-		} else if c >= b'a' && c <= b'f' {
-			acc = (acc << 4) | (10 + ((c - b'a') as I64))
-		} else if c >= b'A' && c <= b'F' {
-			acc = (acc << 4) | (10 + ((c - b'A') as I64))
+		if AsciiEqCI(k, "Content-Length") {
+			if hasTE {
+				return .Err(HttpError.New(.RequestSmuggling, "http: simultaneous Content-Length and Transfer-Encoding rejected"))
+			}
+			let parsed = match ParseStrictDecI64(v) {
+				.Some(pv) => pv
+				.None => return .Err(HttpError.New(.InvalidHeader, "http: invalid Content-Length"))
+			}
+			if hasCL && parsed != clVal {
+				return .Err(HttpError.New(.RequestSmuggling, "http: conflicting duplicate Content-Length headers"))
+			}
+			if !hasCL {
+				hasCL = true
+				clVal = parsed
+				headers.Set(k, v)
+			}
+		} else if AsciiEqCI(k, "Transfer-Encoding") {
+			if hasCL {
+				return .Err(HttpError.New(.RequestSmuggling, "http: simultaneous Content-Length and Transfer-Encoding rejected"))
+			}
+			if hasTE {
+				return .Err(HttpError.New(.RequestSmuggling, "http: duplicate Transfer-Encoding headers rejected"))
+			}
+			if !AsciiEqCI(v, "chunked") {
+				return .Err(HttpError.New(.RequestSmuggling, "http: unsupported Transfer-Encoding: " + v))
+			}
+			hasTE = true
+			isChunked = true
+			headers.Set(k, v)
 		} else {
-			break
-		}
-		i += 1
-	}
-	acc
-}
-
-/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body into raw payload bytes.
-pub fun DecodeChunked(raw: String) -> String {
-	let sb = StringBuilder.New()
-	var pos = 0
-	let n = raw.Len()
-	for pos < n {
-		let crlf = HttpFindSub(raw.Slice(pos, n), "\r\n")
-		if crlf < 0 { break }
-		let szLine = raw.Slice(pos, pos + crlf)
-		let sz = HttpParseHex(szLine)
-		pos = pos + crlf + 2
-		if sz <= 0 { break }
-		let end = if pos + sz <= n { pos + sz } else { n }
-		sb.Append(raw.Slice(pos, end))
-		pos = end
-		if pos + 2 <= n && raw.ByteAt(pos) == b'\r' && raw.ByteAt(pos + 1) == b'\n' {
-			pos += 2
+			if AsciiEqCI(k, "Connection") {
+				connHeader = v
+			}
+			MapAppendHeaderCI(headers, k, v)
 		}
 	}
-	sb.Build()
+	var ka = defaultKeepAlive11
+	if connHeader != "" {
+		if AsciiEqCI(connHeader, "close") {
+			ka = false
+		} else if AsciiEqCI(connHeader, "keep-alive") {
+			ka = true
+		}
+	}
+	.Ok(.Some(FramingHeaderInfo{
+		startLine: startLine
+		headers: headers
+		hasContentLength: hasCL
+		contentLength: clVal
+		isChunked: isChunked
+		keepAlive: ka
+	}))
 }
 
-/// Parses a raw HTTP/1.1 response message into a `Response`.
-pub fun ParseResponse(raw: String) -> Response ! String {
-	let sep = HttpFindSub(raw, "\r\n\r\n")
-	let head = if sep >= 0 { raw.Slice(0, sep) } else { raw }
-	var body = if sep >= 0 { raw.Slice(sep + 4, raw.Len()) } else { "" }
-	var lineEnd = 0
-	for lineEnd < head.Len() && head.ByteAt(lineEnd) != b'\n' { lineEnd += 1 }
-	let firstLine = HttpTrim(head.Slice(0, lineEnd))
+fun ReadChunkedFromBufReader[R](var br: io.BufReader[R], maxBodyBytes: I64) -> List[U8] ! HttpError where R: io.Reader {
+	let out: List[U8] = []
+	let limit = if maxBodyBytes > 0 { maxBodyBytes } else { DEFAULT_MAX_BODY_BYTES }
+	for true {
+		let sizeLineOpt = try ReadStrictCrlfLine(var br, 4096, .MalformedChunked, .MalformedChunked, false)
+		let sizeLine = match sizeLineOpt {
+			.Some(l) => l
+			.None => return .Err(HttpError.New(.MalformedChunked, "http: unexpected EOF in chunk size"))
+		}
+		let sz = match ParseChunkSizeHex(sizeLine) {
+			.Some(v) => v
+			.None => return .Err(HttpError.New(.MalformedChunked, "http: invalid chunk size"))
+		}
+		if sz == 0 {
+			// Consume trailer lines up to final empty CRLF line
+			var trailerBudget: I64 = 16384
+			for true {
+				let trOpt = try ReadStrictCrlfLine(var br, trailerBudget, .HeaderTooLarge, .MalformedChunked, false)
+				let tr = match trOpt {
+					.Some(l) => l
+					.None => return .Err(HttpError.New(.MalformedChunked, "http: unexpected EOF in chunk trailer"))
+				}
+				trailerBudget -= tr.Len() + 2
+				if tr.Len() == 0 { break }
+			}
+			return .Ok(out)
+		}
+		if sz > limit - out.Len() {
+			return .Err(HttpError.New(.BodyTooLarge, "http: chunked body exceeds maximum size"))
+		}
+		try ReadExactBytesFromBufReader(var br, sz, out, .MalformedChunked)
+		// Require CRLF terminating each chunk payload
+		let cr = match br.ReadByte() {
+			.Ok(o) => o
+			.Err(e) => return .Err(HttpError.FromIo(e))
+		}
+		let lf = match br.ReadByte() {
+			.Ok(o) => o
+			.Err(e) => return .Err(HttpError.FromIo(e))
+		}
+		if cr != .Some(b'\r') || lf != .Some(b'\n') {
+			return .Err(HttpError.New(.MalformedChunked, "http: missing CRLF after chunk payload"))
+		}
+	}
+	.Ok(out)
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` byte stream into raw payload bytes.
+pub fun DecodeChunked(data: Slice[U8]) -> List[U8] ! HttpError {
+	var br = io.BufReader[SliceReader].New(SliceReader{ data: data; pos: 0 })
+	ReadChunkedFromBufReader(var br, DEFAULT_MAX_BODY_BYTES)
+}
+
+fun ParseRequestLineStrict(line: String) -> struct(String, String, Bool) ! HttpError {
 	var sp1 = -1
 	var sp2 = -1
 	var i = 0
-	for i < firstLine.Len() {
-		if firstLine.ByteAt(i) == b' ' {
-			if sp1 < 0 { sp1 = i } else if sp2 < 0 { sp2 = i; break }
+	for i < line.Len() {
+		if line.ByteAt(i) == b' ' {
+			if sp1 < 0 {
+				sp1 = i
+			} else if sp2 < 0 {
+				sp2 = i
+			} else {
+				return .Err(HttpError.New(.InvalidMethod, "http: extra space in request line"))
+			}
 		}
 		i += 1
 	}
-	if sp1 <= 0 { return .Err("http: invalid status line") }
-	let codeEnd = if sp2 > sp1 { sp2 } else { firstLine.Len() }
-	let status = HttpParseInt(firstLine.Slice(sp1 + 1, codeEnd))
-	let statusText = if sp2 > sp1 { HttpTrim(firstLine.Slice(sp2 + 1, firstLine.Len())) } else { "" }
-	let hdrs = HttpParseHeaders(head, lineEnd + 1)
-	if HttpIsChunked(hdrs) {
-		body = DecodeChunked(body)
+	if sp1 <= 0 || sp2 <= sp1 + 1 || sp2 + 1 >= line.Len() {
+		return .Err(HttpError.New(.InvalidMethod, "http: invalid HTTP/1.1 request line"))
 	}
-	.Ok(Response{ status: status; statusText: statusText; headers: hdrs; body: body })
+	let method = line.Slice(0, sp1)
+	if !IsValidToken(method) {
+		return .Err(HttpError.New(.InvalidMethod, "http: invalid HTTP method"))
+	}
+	let path = line.Slice(sp1 + 1, sp2)
+	if !IsValidRequestTarget(path) {
+		return .Err(HttpError.New(.InvalidUrl, "http: invalid request target"))
+	}
+	let ver = line.Slice(sp2 + 1, line.Len())
+	if ver == "HTTP/1.1" {
+		return .Ok(.(method, path, true))
+	}
+	if ver == "HTTP/1.0" {
+		return .Ok(.(method, path, false))
+	}
+	.Err(HttpError.New(.InvalidMethod, "http: unsupported HTTP version: " + ver))
 }
 
-fun HttpFindCrlf2Bytes(buf: List[U8], from: I64) -> I64 {
-	let n = buf.Len()
-	var i = if from > 0 { from } else { 0 }
-	for i + 3 < n {
-		if buf[i] == b'\r' && buf[i + 1] == b'\n' && buf[i + 2] == b'\r' && buf[i + 3] == b'\n' {
-			return i
+fun ParseStatusLineStrict(line: String) -> struct(I64, String, Bool) ! HttpError {
+	if line.Len() < 12 || !line.StartsWith("HTTP/1.") {
+		return .Err(HttpError.New(.InvalidStatusLine, "http: invalid status line"))
+	}
+	let minor = line.ByteAt(7)
+	if (minor != b'1' && minor != b'0') || line.ByteAt(8) != b' ' {
+		return .Err(HttpError.New(.InvalidStatusLine, "http: invalid HTTP version in status line"))
+	}
+	let is11 = minor == b'1'
+	let codeStr = line.Slice(9, 12)
+	let code = match ParseStrictDecI64(codeStr) {
+		.Some(v) => v
+		.None => return .Err(HttpError.New(.InvalidStatusLine, "http: invalid status code"))
+	}
+	if code < 100 || code > 599 {
+		return .Err(HttpError.New(.InvalidStatusLine, "http: status code out of range"))
+	}
+	var statusText = ""
+	if line.Len() > 12 {
+		if line.ByteAt(12) != b' ' {
+			return .Err(HttpError.New(.InvalidStatusLine, "http: missing space after status code"))
 		}
-		i += 1
-	}
-	-1
-}
-
-fun HttpFindChunkEndBytes(buf: List[U8], from: I64) -> I64 {
-	let n = buf.Len()
-	var i = if from > 0 { from } else { 0 }
-	for i + 4 < n {
-		if buf[i] == b'0' && buf[i + 1] == b'\r' && buf[i + 2] == b'\n' && buf[i + 3] == b'\r' && buf[i + 4] == b'\n' {
-			return i
+		statusText = line.Slice(13, line.Len())
+		if !IsValidHeaderValue(statusText) {
+			return .Err(HttpError.New(.InvalidStatusLine, "http: invalid status reason phrase"))
 		}
-		i += 1
 	}
-	-1
+	.Ok(.(code, statusText, is11))
 }
 
-fun HttpReadAll(var conn: net.TcpStream) -> String {
-	conn.SetReadTimeoutMs(3000)
-	let buf: List[U8] = []
-	var headerParsed = false
-	var bodyStart = 0
-	var hasContentLength = false
-	var contentLen = 0
-	var isChunked = false
-	for {
-		let prevLen = buf.Len()
-		match conn.Read(buf, 8192) {
-			.Ok(got) => {
-				if got == 0 { break }
-				if !headerParsed {
-					let scanFrom = if prevLen >= 3 { prevLen - 3 } else { 0 }
-					let sep = HttpFindCrlf2Bytes(buf, scanFrom)
-					if sep >= 0 {
-						headerParsed = true
-						bodyStart = sep + 4
-						let head = String.FromBytes(buf[0..sep])
-						var le = 0
-						for le < head.Len() && head.ByteAt(le) != b'\n' { le += 1 }
-						let hdrs = HttpParseHeaders(head, le + 1)
-						let clVal = HttpGetHeaderCI(hdrs, "Content-Length")
-						if clVal != "" {
-							hasContentLength = true
-							contentLen = HttpParseInt(clVal)
-						} else if HttpIsChunked(hdrs) {
-							isChunked = true
-						} else if !head.StartsWith("HTTP/") {
-							break
+fun ReadRequestFromBufReader[R](var br: io.BufReader[R], maxHeaderBytes: I64, maxBodyBytes: I64, allowEof: Bool) -> ?struct(Request, Bool) ! HttpError where R: io.Reader {
+	let headOpt = try ReadHeadersBlock(var br, maxHeaderBytes, .InvalidMethod, allowEof, true)
+	let head = match headOpt {
+		.Some(h) => h
+		.None => return .Ok(.None)
+	}
+	let rl = try ParseRequestLineStrict(head.startLine)
+	let method = rl.0
+	let path = rl.1
+	let is11 = rl.2
+	var ka = head.keepAlive
+	if !is11 {
+		let conn = MapGetHeaderCI(head.headers, "Connection") ?? ""
+		ka = AsciiEqCI(conn, "keep-alive")
+	}
+	let maxBody = if maxBodyBytes > 0 { maxBodyBytes } else { DEFAULT_MAX_BODY_BYTES }
+	let bodyBytes: List[U8] = []
+	if head.isChunked {
+		let decoded = try ReadChunkedFromBufReader(var br, maxBody)
+		for b in decoded { bodyBytes.Push(b) }
+	} else if head.hasContentLength {
+		if head.contentLength > maxBody {
+			return .Err(HttpError.New(.BodyTooLarge, "http: request body exceeds maximum size"))
+		}
+		try ReadExactBytesFromBufReader(var br, head.contentLength, bodyBytes, .Io)
+	}
+	let bodyStr = if bodyBytes.Len() == 0 { "" } else { String.FromBytes(bodyBytes.AsSlice()) }
+	.Ok(.Some(.(Request{ method: method; path: path; headers: head.headers; body: bodyStr }, ka)))
+}
+
+fun ReadResponseFromBufReader[R](var br: io.BufReader[R], reqMethod: String, maxHeaderBytes: I64, maxBodyBytes: I64, readUntilEofIfNoLen: Bool) -> Response ! HttpError where R: io.Reader {
+	let headOpt = try ReadHeadersBlock(var br, maxHeaderBytes, .InvalidStatusLine, false, true)
+	let head = match headOpt {
+		.Some(h) => h
+		.None => return .Err(HttpError.New(.InvalidStatusLine, "http: empty response"))
+	}
+	let sl = try ParseStatusLineStrict(head.startLine)
+	let status = sl.0
+	let statusText = sl.1
+	let maxBody = if maxBodyBytes > 0 { maxBodyBytes } else { DEFAULT_MAX_BODY_BYTES }
+	let noBody = status == 204 || status == 304 || (status >= 100 && status < 200) || reqMethod == "HEAD"
+
+	let bodyBytes: List[U8] = []
+	if !noBody {
+		if head.isChunked {
+			let decoded = try ReadChunkedFromBufReader(var br, maxBody)
+			for b in decoded { bodyBytes.Push(b) }
+		} else if head.hasContentLength {
+			if head.contentLength > maxBody {
+				return .Err(HttpError.New(.BodyTooLarge, "http: response body exceeds maximum size"))
+			}
+			try ReadExactBytesFromBufReader(var br, head.contentLength, bodyBytes, .Io)
+		} else if readUntilEofIfNoLen {
+			for true {
+				let before = bodyBytes.Len()
+				match br.Read(bodyBytes, 8192) {
+					.Ok(got) => {
+						if got == 0 { break }
+						if bodyBytes.Len() > maxBody {
+							return .Err(HttpError.New(.BodyTooLarge, "http: response body exceeds maximum size"))
 						}
+						_ = before
 					}
-				}
-				if headerParsed {
-					if hasContentLength {
-						if buf.Len() - bodyStart >= contentLen { break }
-					} else if isChunked {
-						let scanFrom = if prevLen - 4 > bodyStart { prevLen - 4 } else { bodyStart }
-						if HttpFindChunkEndBytes(buf, scanFrom) >= 0 { break }
+					.Err(e) => {
+						if e.kind == .Interrupted { continue }
+						return .Err(HttpError.FromIo(e))
 					}
 				}
 			}
-			.Err(_) => { break }
 		}
 	}
-	if buf.Len() == 0 { return "" }
-	String.FromBytes(buf[0..buf.Len()])
+	let bodyStr = if bodyBytes.Len() == 0 { "" } else { String.FromBytes(bodyBytes.AsSlice()) }
+	.Ok(Response{ status: status; statusText: statusText; headers: head.headers; body: bodyStr })
 }
 
-/// Parsed HTTP/HTTPS URL components.
-pub struct ParsedUrl {
-	pub scheme: String
-	pub host: String
-	pub port: I64
-	pub path: String
+/// Parses a raw HTTP/1.1 request message into a `Request` using the strict framing state machine.
+pub fun ParseRequest(raw: String) -> Request ! HttpError {
+	var br = io.BufReader[SliceReader].New(SliceReader{ data: raw.Bytes(); pos: 0 })
+	match try ReadRequestFromBufReader(var br, DEFAULT_MAX_HEADER_BYTES, DEFAULT_MAX_BODY_BYTES, false) {
+		.Some(pair) => .Ok(pair.0)
+		.None => .Err(HttpError.New(.InvalidMethod, "http: empty request"))
+	}
 }
 
-/// Parses an `http://` or `https://` URL into scheme, host, port, and path.
-pub fun ParseUrl(url: String) -> ParsedUrl ! String {
-	var scheme = ""
-	var rest = ""
-	var defaultPort = 80
-	if url.StartsWith("https://") {
-		scheme = "https"
-		rest = url.Slice(8, url.Len())
-		defaultPort = 443
-	} else if url.StartsWith("http://") {
-		scheme = "http"
-		rest = url.Slice(7, url.Len())
-		defaultPort = 80
-	} else {
-		return .Err("http: unsupported URL scheme (expected http:// or https://)")
-	}
-	var slash = rest.Len()
-	var i = 0
-	for i < rest.Len() {
-		if rest.ByteAt(i) == b'/' {
-			slash = i
-			break
-		}
-		i += 1
-	}
-	let authority = rest.Slice(0, slash)
-	if authority.Len() == 0 {
-		return .Err("http: empty host in URL")
-	}
-	let reqPath = if slash < rest.Len() { rest.Slice(slash, rest.Len()) } else { "/" }
-	var colon = -1
-	var ci = 0
-	for ci < authority.Len() {
-		if authority.ByteAt(ci) == b':' { colon = ci; break }
-		ci += 1
-	}
-	let host = if colon >= 0 { authority.Slice(0, colon) } else { authority }
-	let port = if colon >= 0 { HttpParseInt(authority.Slice(colon + 1, authority.Len())) } else { defaultPort }
-	if port <= 0 || port > 65535 {
-		return .Err("http: invalid port in URL")
-	}
-	.Ok(ParsedUrl{ scheme: scheme; host: host; port: port; path: reqPath })
+/// Parses a raw HTTP/1.1 response message into a `Response` using the strict framing state machine.
+pub fun ParseResponse(raw: String) -> Response ! HttpError {
+	var br = io.BufReader[SliceReader].New(SliceReader{ data: raw.Bytes(); pos: 0 })
+	ReadResponseFromBufReader(var br, "GET", DEFAULT_MAX_HEADER_BYTES, DEFAULT_MAX_BODY_BYTES, true)
 }
 
-unsafe var gHttpsTmpSeq: atomic.I64 = atomic.I64.New(0)
+// --- Client Implementation ---
 
-fun NextHttpsTmpTag() -> String {
-	let seq = unsafe gHttpsTmpSeq.FetchAdd(1)
-	I64ToString(time.NowNanos()) + "_" + I64ToString(seq)
+fun FormatHostHeader(host: String, port: U16, defaultPort: U16) -> String {
+	let h = if host.Contains(":") { "[" + host + "]" } else { host }
+	if port == defaultPort { h } else { h + ":" + I64ToString(port as I64) }
 }
 
-fun HttpEscapeQuotes(s: String) -> String {
-	let sb = StringBuilder.New()
-	var i = 0
-	for i < s.Len() {
-		let b = s.ByteAt(i)
-		if b == b'"' {
-			sb.Append("\\\"")
-		} else {
-			sb.AppendByte(b)
-		}
-		i += 1
+fun BuildWireRequest(method: String, path: String, hostHeader: String, headers: Map[String, String], body: String) -> String ! HttpError {
+	if !IsValidToken(method) {
+		return .Err(HttpError.New(.InvalidMethod, "http: invalid HTTP method"))
 	}
-	sb.Build()
-}
-
-fun HttpsTmpDir() -> String {
-	var t = os.Env("TEMP")
-	if t == "" { t = os.Env("TMP") }
-	if t == "" { t = os.Env("TMPDIR") }
-	if t != "" {
-		let dir = t + "/lin_https_tmp"
-		if (match fs.EnsureDir(dir) { .Ok(_) => true; .Err(_) => false }) {
-			return dir
-		}
+	let reqPath = if path == "" { "/" } else { path }
+	if !IsValidRequestTarget(reqPath) {
+		return .Err(HttpError.New(.InvalidUrl, "http: invalid request target"))
 	}
-	_ = fs.EnsureDir(".lin/tmp")
-	".lin/tmp"
-}
-
-fun HttpsCurlRequestWithHeaders(method: String, url: String, headers: Map[String, String], body: String) -> Response ! String {
-	let tmpDir = HttpsTmpDir()
-	let tag = NextHttpsTmpTag()
-	let outPath = tmpDir + "/lin_https_resp_" + tag + ".tmp"
-	let bodyPath = tmpDir + "/lin_https_body_" + tag + ".tmp"
-	var cmd = process.Command.New("curl")
-	cmd.Arg("-sS")
-	cmd.Arg("-i")
-	cmd.Arg("-L")
-	cmd.Arg("-X")
-	cmd.Arg(method)
-	cmd.Arg("-o")
-	cmd.Arg(outPath)
-	for k, v in headers {
-		cmd.Arg("-H")
-		cmd.Arg(k + ": " + v)
+	if !IsValidHeaderValue(hostHeader) {
+		return .Err(HttpError.New(.InvalidHeader, "http: invalid Host header"))
 	}
-	if body != "" {
-		_ = fs.WriteText(bodyPath, body)
-		cmd.Arg("--data-binary")
-		cmd.Arg("@" + bodyPath)
-	}
-	cmd.Arg("--")
-	cmd.Arg(url)
-	let rc = match cmd.Status() {
-		.Ok(code) => code
-		.Err(_) => -1
-	}
-	if body != "" { _ = fs.Remove(bodyPath) }
-	if rc != 0 {
-		_ = fs.Remove(outPath)
-		return .Err("https: TLS transport request failed (exit " + I64ToString(rc) + ")")
-	}
-	let raw = (fs.ReadText(outPath).Ok() ?? "")
-	_ = fs.Remove(outPath)
-	// Handle redirect header chains: find the final HTTP status block before body
-	var start = 0
-	for {
-		let nextSep = HttpFindSub(raw.Slice(start, raw.Len()), "\r\n\r\n")
-		if nextSep < 0 { break }
-		let after = start + nextSep + 4
-		if after + 5 <= raw.Len() && raw.Slice(after, after + 5) == "HTTP/" {
-			start = after
-			continue
-		}
-		break
-	}
-	ParseResponse(raw.Slice(start, raw.Len()))
-}
-
-fun HttpsCurlRequest(method: String, url: String, contentType: String, body: String) -> Response ! String {
-	let hdrs: Map[String, String] = [:]
-	if contentType != "" { hdrs.Set("Content-Type", contentType) }
-	HttpsCurlRequestWithHeaders(method, url, hdrs, body)
-}
-
-fun BuildHttpWireRequest(method: String, path: String, host: String, headers: Map[String, String], body: String) -> String {
+	try ValidateHeaderMap(headers)
 	let sb = StringBuilder.New()
 	sb.Append(method)
 	sb.Append(" ")
-	sb.Append(if path == "" { "/" } else { path })
+	sb.Append(reqPath)
 	sb.Append(" HTTP/1.1\r\n")
-	if HttpGetHeaderCI(headers, "Host") == "" {
+	if MapGetHeaderCI(headers, "Host").IsNone() {
 		sb.Append("Host: ")
-		sb.Append(host)
+		sb.Append(hostHeader)
 		sb.Append("\r\n")
 	}
 	for k, v in headers {
@@ -560,212 +1046,382 @@ fun BuildHttpWireRequest(method: String, path: String, host: String, headers: Ma
 		sb.Append(v)
 		sb.Append("\r\n")
 	}
-	if body.Len() > 0 && HttpGetHeaderCI(headers, "Content-Length") == "" {
+	if body.Len() > 0 && MapGetHeaderCI(headers, "Content-Length").IsNone() && MapGetHeaderCI(headers, "Transfer-Encoding").IsNone() {
 		sb.Append("Content-Length: ")
 		sb.AppendI64(body.Len())
 		sb.Append("\r\n")
 	}
-	if HttpGetHeaderCI(headers, "Connection") == "" {
+	if MapGetHeaderCI(headers, "Connection").IsNone() {
 		sb.Append("Connection: close\r\n")
 	}
 	sb.Append("\r\n")
 	if body.Len() > 0 {
 		sb.Append(body)
 	}
-	sb.Build()
+	.Ok(sb.Build())
 }
 
-/// Sends an HTTP or HTTPS request with arbitrary `method`, `headers`, and `body`.
-pub fun SendRequest(method: String, url: String, headers: Map[String, String], body: String) -> Response ! String {
-	let u = try ParseUrl(url)
-	if u.scheme == "https" {
-		return HttpsCurlRequestWithHeaders(method, url, headers, body)
+fun ConnectForRequest(req: Request, opts: ClientOptions) -> struct(net.TcpStream, String, String) ! HttpError {
+	if !IsValidToken(req.method) {
+		return .Err(HttpError.New(.InvalidMethod, "http: invalid HTTP method"))
 	}
-	let ip = try net.ResolveHost(u.host)
-	var conn = try net.TcpStream.Connect(ip, u.port)
-	defer { conn.Close() }
-	let wire = BuildHttpWireRequest(method, u.path, u.host, headers, body)
-	try conn.SendAll(wire)
-	let raw = HttpReadAll(var conn)
-	ParseResponse(raw)
+	var host = ""
+	var port = 80u16
+	var wirePath = req.path
+	var hostHeader = ""
+
+	if req.path.StartsWith("http://") || req.path.StartsWith("https://") {
+		let u = try ParseUrl(req.path)
+		if u.scheme != "http" {
+			return .Err(HttpError.New(.UnsupportedScheme, "http: https:// requires a custom TLS Transport"))
+		}
+		host = u.host
+		port = u.port
+		wirePath = u.path
+		hostHeader = FormatHostHeader(u.host, u.port, 80u16)
+	} else {
+		if req.path.Contains("://") {
+			return .Err(HttpError.New(.UnsupportedScheme, "http: unsupported URL scheme"))
+		}
+		let hVal = match req.Header("Host") {
+			.Some(v) => v
+			.None => return .Err(HttpError.New(.InvalidUrl, "http: relative request path requires full URL or Host header"))
+		}
+		let parsedAuth = try ParseUrl("http://" + hVal + "/")
+		host = parsedAuth.host
+		port = parsedAuth.port
+		hostHeader = hVal
+		if wirePath == "" { wirePath = "/" }
+	}
+
+	let addrs = match net.Resolve(host) {
+		.Ok(xs) => xs
+		.Err(e) => return .Err(HttpError.FromIo(e))
+	}
+	var lastIoErr: ?io.IoError = .None
+	for ip in addrs {
+		let sa = net.SocketAddr.New(ip, port)
+		match net.TcpStream.ConnectWith(sa, net.ConnectOptions{ timeout: opts.connectTimeout; noDelay: true; keepAlive: false }) {
+			.Ok(s) => {
+				var conn = s
+				conn.SetReadTimeout(opts.readTimeout)
+				conn.SetWriteTimeout(opts.writeTimeout)
+				return .Ok(.(conn, wirePath, hostHeader))
+			}
+			.Err(e) => { lastIoErr = .Some(e) }
+		}
+	}
+	match lastIoErr {
+		.Some(e) => .Err(HttpError.FromIo(e))
+		.None => .Err(HttpError.New(.Io, "http: failed to connect to " + host))
+	}
 }
 
-/// Streaming HTTP/1.1 response reader (supports chunked transfer encoding and SSE line reading).
+/// Sends an HTTP/1.1 `Request` with default `ClientOptions`.
+pub fun Send(req: Request) -> Response ! HttpError {
+	SendWith(req, ClientOptions{})
+}
+
+/// Sends an HTTP/1.1 `Request` with explicit `ClientOptions`.
+pub fun SendWith(req: Request, opts: ClientOptions) -> Response ! HttpError {
+	let target = try ConnectForRequest(req, opts)
+	var conn = target.0
+	defer { conn.Close() }
+	let wire = try BuildWireRequest(req.method, target.1, target.2, req.headers, req.body)
+	match io.WriteAll[net.TcpStream](var conn, wire.Bytes()) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(HttpError.FromIo(e))
+	}
+	var br = io.BufReader[net.TcpStream].New(conn)
+	ReadResponseFromBufReader(var br, req.method, opts.maxHeaderBytes, opts.maxBodyBytes, true)
+}
+
+/// Sends an HTTP/1.1 `GET` request to a full `http://` URL.
+pub fun Get(url: String) -> Response ! HttpError {
+	Send(Request.New("GET", url))
+}
+
+/// Sends an HTTP/1.1 `POST` request with `contentType` and `body` to a full `http://` URL.
+pub fun Post(url: String, contentType: String, body: String) -> Response ! HttpError {
+	var req = Request.New("POST", url).WithBody(body)
+	if contentType != "" {
+		try req.SetHeader("Content-Type", contentType)
+	}
+	Send(req)
+}
+
+// --- Streaming Client Response (io.Reader + Close + O(N) ReadLine) ---
+
+/// Streaming HTTP/1.1 response reader implementing `std.io.Reader` and `Close`.
 pub struct ResponseStream {
 	pub status: I64
 	pub statusText: String
 	pub headers: Map[String, String]
 	conn: net.TcpStream
-	buf: String
-	lineBuf: String
+	br: io.BufReader[net.TcpStream]
 	isChunked: Bool
+	hasContentLength: Bool
+	remainingBody: I64
+	chunkState: I64 // 0=need size line, 1=in chunk payload, 2=need chunk CRLF, 3=done
+	chunkRem: I64
+	maxBodyBytes: I64
+	totalRead: I64
+	lineBuf: List[U8]
+	linePos: I64
 	eof: Bool
 }
 
 /// Opens a streaming HTTP/1.1 request and returns headers immediately for incremental body reading.
-pub fun OpenStream(method: String, url: String, headers: Map[String, String], body: String) -> ResponseStream ! String {
-	let u = try ParseUrl(url)
-	if u.scheme != "http" {
-		return .Err("http: OpenStream currently supports http:// URLs")
+pub fun OpenStream(req: Request) -> ResponseStream ! HttpError {
+	OpenStreamWith(req, ClientOptions{})
+}
+
+/// Opens a streaming HTTP/1.1 request with explicit `ClientOptions`.
+pub fun OpenStreamWith(req: Request, opts: ClientOptions) -> ResponseStream ! HttpError {
+	let target = try ConnectForRequest(req, opts)
+	var conn = target.0
+	var closeOnErr = true
+	defer {
+		if closeOnErr { conn.Close() }
 	}
-	let ip = try net.ResolveHost(u.host)
-	var conn = try net.TcpStream.Connect(ip, u.port)
-	conn.SetReadTimeoutMs(10000)
-	let wire = BuildHttpWireRequest(method, u.path, u.host, headers, body)
-	match conn.SendAll(wire) {
+	let wire = try BuildWireRequest(req.method, target.1, target.2, req.headers, req.body)
+	match io.WriteAll[net.TcpStream](var conn, wire.Bytes()) {
 		.Ok(_) => {}
-		.Err(e) => {
-			conn.Close()
-			return .Err(e)
-		}
+		.Err(e) => return .Err(HttpError.FromIo(e))
 	}
-	let sb = StringBuilder.New()
-	var headRaw = ""
-	var leftover = ""
-	var foundHead = false
-	for {
-		match conn.Recv(4096) {
-			.Ok(chunk) => {
-				if chunk.Len() == 0 { break }
-				sb.Append(chunk)
-				let cur = sb.Build()
-				let sep = HttpFindSub(cur, "\r\n\r\n")
-				if sep >= 0 {
-					headRaw = cur.Slice(0, sep)
-					leftover = cur.Slice(sep + 4, cur.Len())
-					foundHead = true
-					break
-				}
-			}
-			.Err(e) => {
-				conn.Close()
-				return .Err(e)
-			}
-		}
+	var br = io.BufReader[net.TcpStream].New(conn)
+	let headOpt = try ReadHeadersBlock(var br, opts.maxHeaderBytes, .InvalidStatusLine, false, true)
+	let head = match headOpt {
+		.Some(h) => h
+		.None => return .Err(HttpError.New(.InvalidStatusLine, "http: incomplete response headers"))
 	}
-	if !foundHead {
-		conn.Close()
-		return .Err("http: incomplete response headers")
-	}
-	let parsed = match ParseResponse(headRaw + "\r\n\r\n") {
-		.Ok(r) => r
-		.Err(e) => {
-			conn.Close()
-			return .Err(e)
-		}
-	}
+	let sl = try ParseStatusLineStrict(head.startLine)
+	let status = sl.0
+	let statusText = sl.1
+	let noBody = status == 204 || status == 304 || (status >= 100 && status < 200) || req.method == "HEAD"
+	closeOnErr = false
 	.Ok(ResponseStream{
-		status: parsed.status
-		statusText: parsed.statusText
-		headers: parsed.headers
+		status: status
+		statusText: statusText
+		headers: head.headers
 		conn: conn
-		buf: leftover
-		lineBuf: ""
-		isChunked: HttpIsChunked(parsed.headers)
-		eof: false
+		br: br
+		isChunked: if noBody { false } else { head.isChunked }
+		hasContentLength: if noBody { false } else { head.hasContentLength }
+		remainingBody: if noBody { 0 } else { head.contentLength }
+		chunkState: if noBody { 3 } else { 0 }
+		chunkRem: 0
+		maxBodyBytes: if opts.maxBodyBytes > 0 { opts.maxBodyBytes } else { DEFAULT_MAX_BODY_BYTES }
+		totalRead: 0
+		lineBuf: []
+		linePos: 0
+		eof: noBody
 	})
 }
 
 def ResponseStream {
-	/// Reads the next chunk of decoded response body bytes (`""` on clean EOF).
-	pub fun ReadChunk(var self, maxBytes: I64) -> String ! String {
-		if self.eof { return .Ok("") }
-		let cap = if maxBytes > 0 { maxBytes } else { 4096 }
-		if !self.isChunked {
-			if self.buf.Len() > 0 {
-				let take = if self.buf.Len() > cap { cap } else { self.buf.Len() }
-				let out = self.buf.Slice(0, take)
-				self.buf = self.buf.Slice(take, self.buf.Len())
-				return .Ok(out)
-			}
-			match self.conn.Recv(cap) {
-				.Ok(chunk) => {
-					if chunk.Len() == 0 { self.eof = true }
-					return .Ok(chunk)
-				}
-				.Err(e) => {
-					self.eof = true
-					return .Err(e)
-				}
-			}
-		}
-		// Chunked transfer decoding: read one chunk at a time
-		for {
-			let crlf = HttpFindSub(self.buf, "\r\n")
-			if crlf >= 0 {
-				let sz = HttpParseHex(self.buf.Slice(0, crlf))
-				if sz <= 0 {
-					self.eof = true
-					self.buf = ""
-					return .Ok("")
-				}
-				let needTotal = crlf + 2 + sz + 2
-				if self.buf.Len() >= needTotal {
-					let data = self.buf.Slice(crlf + 2, crlf + 2 + sz)
-					self.buf = self.buf.Slice(needTotal, self.buf.Len())
-					return .Ok(data)
-				}
-			}
-			match self.conn.Recv(4096) {
-				.Ok(more) => {
-					if more.Len() == 0 {
-						self.eof = true
-						return .Ok("")
-					}
-					self.buf = self.buf + more
-				}
-				.Err(e) => {
-					self.eof = true
-					return .Err(e)
-				}
-			}
-		}
-		.Ok("")
+	/// Looks up a response header case-insensitively.
+	pub fun Header(self, name: String) -> ?String {
+		MapGetHeaderCI(self.headers, name)
 	}
 
-	/// Reads the next `\n`-delimited line from the stream (strips trailing `\r\n`), returning `.None` on EOF.
-	pub fun ReadLine(var self) -> ?String {
-		for {
+	fun ReadRawBody(var self, out: List[U8], max: I64) -> I64 ! HttpError {
+		if max < 0 {
+			return .Err(HttpError.New(.Io, "http: negative read limit"))
+		}
+		if max == 0 || self.eof { return .Ok(0) }
+		if self.isChunked {
+			for true {
+				if self.chunkState == 3 {
+					self.eof = true
+					return .Ok(0)
+				}
+				if self.chunkState == 0 {
+					let sizeLineOpt = try ReadStrictCrlfLine(var self.br, 4096, .MalformedChunked, .MalformedChunked, false)
+					let sizeLine = match sizeLineOpt {
+						.Some(l) => l
+						.None => return .Err(HttpError.New(.MalformedChunked, "http: unexpected EOF in chunk size"))
+					}
+					let sz = match ParseChunkSizeHex(sizeLine) {
+						.Some(v) => v
+						.None => return .Err(HttpError.New(.MalformedChunked, "http: invalid chunk size"))
+					}
+					if sz == 0 {
+						var trailerBudget: I64 = 16384
+						for true {
+							let trOpt = try ReadStrictCrlfLine(var self.br, trailerBudget, .HeaderTooLarge, .MalformedChunked, false)
+							let tr = match trOpt {
+								.Some(l) => l
+								.None => return .Err(HttpError.New(.MalformedChunked, "http: unexpected EOF in chunk trailer"))
+							}
+							trailerBudget -= tr.Len() + 2
+							if tr.Len() == 0 { break }
+						}
+						self.chunkState = 3
+						self.eof = true
+						return .Ok(0)
+					}
+					if sz > self.maxBodyBytes - self.totalRead {
+						return .Err(HttpError.New(.BodyTooLarge, "http: streaming body exceeds maximum size"))
+					}
+					self.chunkRem = sz
+					self.chunkState = 1
+				}
+				if self.chunkState == 1 {
+					let want = if max < self.chunkRem { max } else { self.chunkRem }
+					let got = match self.br.Read(out, want) {
+						.Ok(n) => n
+						.Err(e) => {
+							if e.kind == .Interrupted { continue }
+							return .Err(HttpError.FromIo(e))
+						}
+					}
+					if got == 0 {
+						return .Err(HttpError.New(.MalformedChunked, "http: unexpected EOF inside chunk payload"))
+					}
+					self.chunkRem -= got
+					self.totalRead += got
+					if self.chunkRem == 0 {
+						self.chunkState = 2
+						let cr = match self.br.ReadByte() { .Ok(o) => o; .Err(e) => return .Err(HttpError.FromIo(e)) }
+						let lf = match self.br.ReadByte() { .Ok(o) => o; .Err(e) => return .Err(HttpError.FromIo(e)) }
+						if cr != .Some(b'\r') || lf != .Some(b'\n') {
+							return .Err(HttpError.New(.MalformedChunked, "http: missing CRLF after chunk payload"))
+						}
+						self.chunkState = 0
+					}
+					return .Ok(got)
+				}
+			}
+			return .Ok(0)
+		}
+		if self.hasContentLength {
+			if self.remainingBody <= 0 {
+				self.eof = true
+				return .Ok(0)
+			}
+			let want = if max < self.remainingBody { max } else { self.remainingBody }
+			for true {
+				match self.br.Read(out, want) {
+					.Ok(got) => {
+						if got == 0 {
+							return .Err(HttpError.FromIo(io.IoError.New(.UnexpectedEof, "http: unexpected EOF before Content-Length")))
+						}
+						if got > self.maxBodyBytes - self.totalRead {
+							return .Err(HttpError.New(.BodyTooLarge, "http: streaming body exceeds maximum size"))
+						}
+						self.remainingBody -= got
+						self.totalRead += got
+						if self.remainingBody == 0 { self.eof = true }
+						return .Ok(got)
+					}
+					.Err(e) => {
+						if e.kind == .Interrupted { continue }
+						return .Err(HttpError.FromIo(e))
+					}
+				}
+			}
+		}
+		// Close-delimited body
+		for true {
+			match self.br.Read(out, max) {
+				.Ok(got) => {
+					if got == 0 {
+						self.eof = true
+						return .Ok(0)
+					}
+					if got > self.maxBodyBytes - self.totalRead {
+						return .Err(HttpError.New(.BodyTooLarge, "http: streaming body exceeds maximum size"))
+					}
+					self.totalRead += got
+					return .Ok(got)
+				}
+				.Err(e) => {
+					if e.kind == .Interrupted { continue }
+					return .Err(HttpError.FromIo(e))
+				}
+			}
+		}
+		.Ok(0)
+	}
+
+	/// Reads the next `\n`-delimited line from the decoded body (strips trailing `\r\n`), returning `.None` on EOF.
+	///
+	/// Uses O(N) amortized `core.mem.Move` buffer compaction rather than quadratic string concatenation.
+	pub fun ReadLine(var self) -> ?String ! HttpError {
+		for true {
+			var i = self.linePos
+			let n = self.lineBuf.Len()
 			var nl = -1
-			var i = 0
-			for i < self.lineBuf.Len() {
-				if self.lineBuf.ByteAt(i) == b'\n' { nl = i; break }
+			for i < n {
+				if self.lineBuf[i] == b'\n' { nl = i; break }
 				i += 1
 			}
 			if nl >= 0 {
 				var end = nl
-				if end > 0 && self.lineBuf.ByteAt(end - 1) == b'\r' { end -= 1 }
-				let out = self.lineBuf.Slice(0, end)
-				self.lineBuf = self.lineBuf.Slice(nl + 1, self.lineBuf.Len())
-				return .Some(out)
-			}
-			match self.ReadChunk(4096) {
-				.Ok(chunk) => {
-					if chunk.Len() == 0 {
-						if self.lineBuf.Len() > 0 {
-							let rest = self.lineBuf
-							self.lineBuf = ""
-							return .Some(rest)
+				if end > self.linePos && self.lineBuf[end - 1] == b'\r' {
+					end -= 1
+				}
+				let out = if end == self.linePos { "" } else { String.FromBytes(self.lineBuf[self.linePos..end]) }
+				self.linePos = nl + 1
+				if self.linePos >= self.lineBuf.Len() {
+					self.lineBuf.Clear()
+					self.linePos = 0
+				} else if self.linePos >= 4096 && self.linePos * 2 >= self.lineBuf.Len() {
+					let rem = self.lineBuf.Len() - self.linePos
+					fixed (self.lineBuf) {
+						unsafe {
+							let p = self.lineBuf.AsPtr()
+							mem.Move(p, p + self.linePos, rem)
 						}
-						return .None
 					}
-					self.lineBuf = self.lineBuf + chunk
+					unsafe { self.lineBuf.SetLen(rem) }
+					self.linePos = 0
 				}
-				.Err(_) => {
-					if self.lineBuf.Len() > 0 {
-						let rest = self.lineBuf
-						self.lineBuf = ""
-						return .Some(rest)
-					}
-					return .None
+				return .Ok(.Some(out))
+			}
+			let got = try self.ReadRawBody(self.lineBuf, 4096)
+			if got == 0 {
+				if self.linePos < self.lineBuf.Len() {
+					let rest = String.FromBytes(self.lineBuf[self.linePos..self.lineBuf.Len()])
+					self.lineBuf.Clear()
+					self.linePos = 0
+					return .Ok(.Some(rest))
 				}
+				return .Ok(.None)
 			}
 		}
-		.None
+		.Ok(.None)
 	}
 }
 
-def ResponseStream: Close {
+def ResponseStream: io.Reader, Close {
+	/// Reads up to `max` decoded body bytes into `buf`.
+	pub fun Read(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		if max < 0 {
+			return .Err(io.IoError.New(.InvalidInput, "http: negative read limit"))
+		}
+		if max == 0 { return .Ok(0) }
+		if self.linePos < self.lineBuf.Len() {
+			let avail = self.lineBuf.Len() - self.linePos
+			let take = if max < avail { max } else { avail }
+			buf.AppendSlice(self.lineBuf[self.linePos..self.linePos + take])
+			self.linePos += take
+			if self.linePos >= self.lineBuf.Len() {
+				self.lineBuf.Clear()
+				self.linePos = 0
+			}
+			return .Ok(take)
+		}
+		match self.ReadRawBody(buf, max) {
+			.Ok(n) => .Ok(n)
+			.Err(e) => {
+				let kind = e.ioKind ?? .Other
+				.Err(io.IoError.New(kind, e.ToString()))
+			}
+		}
+	}
+
 	/// Closes the underlying TCP connection.
 	pub fun Close(var self) {
 		self.conn.Close()
@@ -773,205 +1429,124 @@ def ResponseStream: Close {
 	}
 }
 
-/// Sends an HTTP or HTTPS `GET` request to a full URL (resolving DNS for `http://` and using system TLS for `https://`).
-pub fun GetUrl(url: String) -> Response ! String {
-	let u = try ParseUrl(url)
-	if u.scheme == "https" {
-		return HttpsCurlRequest("GET", url, "", "")
+// --- Concurrent Keep-Alive HTTP/1.1 Server ---
+
+/// Concurrent HTTP/1.1 server supporting Keep-Alive, timeouts, and per-connection panic isolation.
+pub struct Server {
+	listener: net.TcpListener
+	localAddr: net.SocketAddr
+	opts: ServerOptions
+}
+
+fun ErrorStatusForFraming(err: HttpError) -> Response {
+	match err.kind {
+		.HeaderTooLarge => Response.New(431, "Request Header Fields Too Large", err.ToString() + "\n")
+		.BodyTooLarge => Response.New(413, "Payload Too Large", err.ToString() + "\n")
+		_ => Response.New(400, "Bad Request", err.ToString() + "\n")
 	}
-	let ip = try net.ResolveHost(u.host)
-	var conn = try net.TcpStream.Connect(ip, u.port)
-	defer { conn.Close() }
-	let wire = "GET " + u.path + " HTTP/1.1\r\nHost: " + u.host + "\r\nConnection: close\r\n\r\n"
-	_ = try conn.Send(wire)
-	let raw = HttpReadAll(var conn)
-	ParseResponse(raw)
 }
 
-/// Sends an HTTP or HTTPS `POST` request to a full URL.
-pub fun PostUrl(url: String, contentType: String, body: String) -> Response ! String {
-	let u = try ParseUrl(url)
-	if u.scheme == "https" {
-		return HttpsCurlRequest("POST", url, contentType, body)
+fun ServeConnection(var conn: net.TcpStream, opts: ServerOptions, handler: (Request) -> Response) {
+	defer { conn.Close() }
+	conn.SetReadTimeout(opts.readTimeout)
+	conn.SetWriteTimeout(opts.writeTimeout)
+	_ = conn.SetNoDelay(true)
+
+	var br = io.BufReader[net.TcpStream].New(conn)
+	let maxReqs = if opts.maxKeepAliveRequests > 0 { opts.maxKeepAliveRequests } else { 1 }
+	var count = 0
+	for count < maxReqs {
+		let parsedOpt = match ReadRequestFromBufReader(var br, opts.maxHeaderBytes, opts.maxBodyBytes, true) {
+			.Ok(r) => r
+			.Err(e) => {
+				// Do not send 400 on read timeout or transport disconnect
+				if e.kind != .Io {
+					if let .Ok(wire) = ErrorStatusForFraming(e).FormatWithBody(true, false) {
+						_ = io.WriteAll[net.TcpStream](var conn, wire.Bytes())
+					}
+				}
+				return
+			}
+		}
+		let pair = match parsedOpt {
+			.Some(p) => p
+			.None => return // clean EOF before next request
+		}
+		let req = pair.0
+		let wantKeepAlive = pair.1 && (count + 1 < maxReqs)
+		let hRes = recover {
+			handler(req)
+		}
+		let resp = match hRes {
+			.Ok(r) => r
+			.Err(msg) => Response.New(500, "Internal Server Error", "internal error: " + msg + "\n")
+		}
+		let keepAlive = wantKeepAlive && !(resp.Header("Connection").IsSome() && AsciiEqCI(resp.Header("Connection") ?? "", "close"))
+		let wire = match resp.FormatWithBody(req.method != "HEAD", keepAlive) {
+			.Ok(w) => w
+			.Err(_) => "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+		}
+		match io.WriteAll[net.TcpStream](var conn, wire.Bytes()) {
+			.Ok(_) => {}
+			.Err(_) => return
+		}
+		if !keepAlive { return }
+		count += 1
 	}
-	let ip = try net.ResolveHost(u.host)
-	var conn = try net.TcpStream.Connect(ip, u.port)
-	defer { conn.Close() }
-	let sb = StringBuilder.New()
-	sb.Append("POST ")
-	sb.Append(u.path)
-	sb.Append(" HTTP/1.1\r\nHost: ")
-	sb.Append(u.host)
-	sb.Append("\r\nContent-Type: ")
-	sb.Append(contentType)
-	sb.Append("\r\nContent-Length: ")
-	sb.AppendI64(body.Len())
-	sb.Append("\r\nConnection: close\r\n\r\n")
-	sb.Append(body)
-	_ = try conn.Send(sb.Build())
-	let raw = HttpReadAll(var conn)
-	ParseResponse(raw)
 }
 
-/// Sends an HTTP/1.1 `GET` request to `host:port` and returns the parsed `Response`.
-pub fun Get(host: String, port: I64, path: String) -> Response ! String {
-	var conn = try net.TcpStream.Connect(host, port)
-	defer { conn.Close() }
-	let reqPath = if path == "" { "/" } else { path }
-	let wire = "GET " + reqPath + " HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n\r\n"
-	_ = try conn.Send(wire)
-	let raw = HttpReadAll(var conn)
-	ParseResponse(raw)
-}
+def Server {
+	/// Binds and starts listening for HTTP/1.1 connections on `addr` with `opts`.
+	pub fun Bind(addr: net.SocketAddr, opts: ServerOptions) -> Server ! HttpError {
+		let ln = match net.TcpListener.ListenWith(addr, opts.listenOptions) {
+			.Ok(l) => l
+			.Err(e) => return .Err(HttpError.FromIo(e))
+		}
+		let local = match ln.LocalAddr() {
+			.Ok(a) => a
+			.Err(_) => addr
+		}
+		.Ok(Server{ listener: ln; localAddr: local; opts: opts })
+	}
 
-/// Sends an HTTP/1.1 `POST` request with `contentType` and `body` to `host:port`.
-pub fun Post(host: String, port: I64, path: String, contentType: String, body: String) -> Response ! String {
-	var conn = try net.TcpStream.Connect(host, port)
-	defer { conn.Close() }
-	let reqPath = if path == "" { "/" } else { path }
-	let sb = StringBuilder.New()
-	sb.Append("POST ")
-	sb.Append(reqPath)
-	sb.Append(" HTTP/1.1\r\nHost: ")
-	sb.Append(host)
-	sb.Append("\r\nContent-Type: ")
-	sb.Append(contentType)
-	sb.Append("\r\nContent-Length: ")
-	sb.AppendI64(body.Len())
-	sb.Append("\r\nConnection: close\r\n\r\n")
-	sb.Append(body)
-	_ = try conn.Send(sb.Build())
-	let raw = HttpReadAll(var conn)
-	ParseResponse(raw)
-}
+	/// Returns the bound local `SocketAddr`.
+	pub fun LocalAddr(self) -> net.SocketAddr {
+		self.localAddr
+	}
 
-/// Accepts and serves a single HTTP/1.1 connection on `listener`.
-pub fun ServeOne(listener: net.TcpListener, handler: (Request) -> Response) -> Unit ! String {
-	var conn = try listener.Accept()
-	defer { conn.Close() }
-	let raw = HttpReadAll(var conn)
-	let req = try ParseRequest(raw)
-	let resp = handler(req)
-	_ = try conn.Send(resp.FormatWithBody(req.method != "HEAD"))
-	.Ok(.())
-}
+	/// Accepts and serves a single connection (including Keep-Alive requests on that connection).
+	pub fun ServeOne(self, handler: (Request) -> Response) -> Unit ! HttpError {
+		let conn = match self.listener.Accept() {
+			.Ok(c) => c
+			.Err(e) => return .Err(HttpError.FromIo(e))
+		}
+		var c = conn
+		ServeConnection(var c, self.opts, handler)
+		.Ok(.())
+	}
 
-/// Starts a concurrent HTTP/1.1 server on `host:port`, spawning a lightweight task per connection.
-pub fun Serve(host: String, port: I64, handler: (Request) -> Response) -> Unit ! String {
-	var listener = try net.TcpListener.Listen(host, port)
-	defer { listener.Close() }
-	for {
-		let conn = try listener.Accept()
-		_ = spawn {
-			var c = conn
-			defer { c.Close() }
-			if let .Ok(raw) = c.Recv(16384) {
-				if let .Ok(req) = ParseRequest(raw) {
-					let resp = handler(req)
-					_ = c.Send(resp.FormatWithBody(req.method != "HEAD"))
+	/// Accepts incoming connections in a loop, spawning a panic-isolated task per connection.
+	pub fun Serve(self, handler: (Request) -> Response) -> Unit ! HttpError {
+		for true {
+			let conn = match self.listener.Accept() {
+				.Ok(c) => c
+				.Err(e) => return .Err(HttpError.FromIo(e))
+			}
+			let opts = self.opts
+			_ = spawn {
+				var c = conn
+				_ = recover {
+					ServeConnection(var c, opts, handler)
 				}
 			}
 		}
+		.Ok(.())
 	}
-	.Ok(.())
 }
 
-fun ProfileQueryParam(query: String, key: String) -> String {
-	if query == "" { return "" }
-	let prefix = key + "="
-	var start = 0
-	let n = query.Len()
-	for start <= n {
-		var end = start
-		for end < n && query.ByteAt(end) != b'&' {
-			end += 1
-		}
-		let part = query.Slice(start, end)
-		if part.StartsWith(prefix) {
-			return part.Slice(prefix.Len(), part.Len())
-		}
-		start = end + 1
+def Server: Close {
+	/// Closes the underlying TCP listener (idempotent).
+	pub fun Close(var self) {
+		self.listener.Close()
 	}
-	""
-}
-
-fun ProfileParsePositiveInt(s: String, fallback: I64) -> I64 {
-	if s == "" { return fallback }
-	var acc: I64 = 0
-	var i = 0
-	for i < s.Len() {
-		let c = s.ByteAt(i)
-		if c < b'0' || c > b'9' { return fallback }
-		acc = acc * 10 + ((c - b'0') as I64)
-		if acc > 300000 { return 300000 }
-		i += 1
-	}
-	if acc <= 0 { fallback } else { acc }
-}
-
-/// Built-in HTTP handler serving live runtime profiles under `/debug/profile/...`:
-/// - `GET /debug/profile/` — endpoint index
-/// - `GET /debug/profile/cpu?seconds=10` (or `?ms=500`) — folded CPU stacks
-/// - `GET /debug/profile/heap` (plus `/start`, `/stop`, `/reset`) — folded heap allocation profile
-/// - `GET /debug/profile/gc` — GC and heap allocation counters
-/// - `GET /debug/profile/tasks` — live coroutine snapshot
-pub fun HandleProfile(req: Request) -> Response {
-	let qPos = HttpFindSub(req.path, "?")
-	let route = if qPos >= 0 { req.path.Slice(0, qPos) } else { req.path }
-	let query = if qPos >= 0 { req.path.Slice(qPos + 1, req.path.Len()) } else { "" }
-	if route == "/debug/profile" || route == "/debug/profile/" {
-		let idx = "Lin Runtime Profile Endpoints:\n" +
-			"  /debug/profile/cpu?seconds=10   (or ?ms=500)  CPU folded stacks\n" +
-			"  /debug/profile/heap                           Heap allocation folded stacks\n" +
-			"  /debug/profile/heap/start                     Enable dynamic heap profiling\n" +
-			"  /debug/profile/heap/stop                      Disable dynamic heap profiling\n" +
-			"  /debug/profile/heap/reset                     Clear recorded heap samples\n" +
-			"  /debug/profile/gc                             GC and memory statistics\n" +
-			"  /debug/profile/tasks                          Active coroutine snapshot\n"
-		return Response.Ok(idx)
-	}
-	if route == "/debug/profile/cpu" {
-		let msStr = ProfileQueryParam(query, "ms")
-		let secStr = ProfileQueryParam(query, "seconds")
-		let durationMs = if msStr != "" {
-			ProfileParsePositiveInt(msStr, 1000)
-		} else if secStr != "" {
-			let secs = ProfileParsePositiveInt(secStr, 10)
-			let scaled = secs * 1000
-			if scaled > 300000 { 300000 } else { scaled }
-		} else {
-			10000
-		}
-		return match runtime.CollectCpuProfile(durationMs) {
-			.Ok(body) => Response.Ok(body)
-			.Err(msg) => Response.New(409, "Conflict", msg + "\n")
-		}
-	}
-	if route == "/debug/profile/heap" {
-		return Response.Ok(runtime.HeapProfile())
-	}
-	if route == "/debug/profile/heap/start" {
-		runtime.StartHeapProfile()
-		return Response.Ok("heap profile started\n")
-	}
-	if route == "/debug/profile/heap/stop" {
-		runtime.StopHeapProfile()
-		return Response.Ok("heap profile stopped\n")
-	}
-	if route == "/debug/profile/heap/reset" {
-		runtime.ResetHeapProfile()
-		return Response.Ok("heap profile reset\n")
-	}
-	if route == "/debug/profile/gc" {
-		return Response.Ok(runtime.ReadGcStats().Format())
-	}
-	if route == "/debug/profile/tasks" {
-		return Response.Ok(runtime.DumpTasks())
-	}
-	Response.NotFound("unknown profile endpoint: " + route + "\n")
-}
-
-/// Starts a dedicated HTTP profile server on `host:port` (typically `"127.0.0.1"`).
-pub fun ServeProfile(host: String, port: I64) -> Unit ! String {
-	Serve(host, port, HandleProfile)
 }

@@ -3,9 +3,11 @@
 import std.runtime
 
 /// Pure-Lin register-based `.lbc` bytecode virtual machine.
-/// Executes `LbcModule` directly with zero JIT and zero native code generation.
+/// Executes `LbcModule` directly on virtual `mem: List[U8]` with zero JIT and zero runtime `@Export` symbols.
 /// Supports local bytecode calls, host AOT callback thunks, closures, patch-new globals,
 /// dynamic interface dispatch, defer stack, and panic/recover.
+
+const VM_VT_MAGIC: I64 = 0x4C485654
 
 pub struct HotClosure {
 	pub funcIdx: I64
@@ -21,15 +23,277 @@ pub struct HotDynBox {
 pub struct HotVm {
 	pub mod: LbcModule
 	pub mem: List[U8]                       // byte-addressable virtual memory (slots + heap + patch globals)
-	pub globalAddrs: List[I64]              // globalIdx -> address in mem (or negative/host index)
+	pub globalAddrs: List[I64]              // globalIdx -> address in mem
+	pub stringAddrs: List[I64]              // stringPoolIdx -> address of 16-byte { dataAddr, len } in mem
 	pub hostGlobalAddrs: Map[I64, I64]      // baselineIdx -> host raw pointer address (when embedded in AOT)
 	pub aotHandlers: Map[String, (List[I64]) -> I64]
 	pub closures: List[HotClosure]
 	pub dynBoxes: List[HotDynBox]
 	pub dynVtables: Map[String, List[I64]]  // "ConcreteType::IfaceName" -> method bcFuncIdx list
+	pub dynVtMemAddrs: Map[String, I64]     // "ConcreteType::IfaceName" -> vtable address in mem
 	pub lastPanic: String
 	pub hasPanicked: Bool
 	pub stepCount: I64
+}
+
+fun VmBitsToF64(bits: I64) -> F64 {
+	unsafe {
+		var b: I64 = bits
+		*(&b as *F64)
+	}
+}
+
+fun VmF64ToBits(v: F64) -> I64 {
+	unsafe {
+		var f: F64 = v
+		*(&f as *I64)
+	}
+}
+
+fun VmBitsToF32(bits: I64) -> F32 {
+	unsafe {
+		var b: U32 = (bits & 0xFFFFFFFF) as U32
+		*(&b as *F32)
+	}
+}
+
+fun VmF32ToBits(v: F32) -> I64 {
+	unsafe {
+		var f: F32 = v
+		(*(&f as *U32)) as I64
+	}
+}
+
+fun VmParseHexDigit(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
+	if b >= b'a' && b <= b'f' { return (b - b'a') as I64 + 10 }
+	if b >= b'A' && b <= b'F' { return (b - b'A') as I64 + 10 }
+	-1
+}
+
+fun VmParseTypeIdStr(s: String) -> I64 {
+	if s.Len() == 0 { return 0 }
+	var neg = false
+	var i = 0
+	if s.ByteAt(0) == b'-' {
+		neg = true
+		i = 1
+	}
+	var res: U64 = 0 as U64
+	var base: U64 = 10 as U64
+	if i + 2 <= s.Len() && s.ByteAt(i) == b'0' {
+		let b1 = s.ByteAt(i + 1)
+		if b1 == b'x' || b1 == b'X' {
+			base = 16 as U64
+			i += 2
+		}
+	}
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'_' { i += 1; continue }
+		let d = if base == (16 as U64) {
+			VmParseHexDigit(b)
+		} else if b >= b'0' && b <= b'9' {
+			(b - b'0') as I64
+		} else {
+			-1
+		}
+		if d < 0 { break }
+		res = res * base + (d as U64)
+		i += 1
+	}
+	let out = res as I64
+	if neg { 0 - out } else { out }
+}
+
+fun VmSplitPipeFirst(s: String) -> struct(String, String) {
+	var i = 0
+	for i < s.Len() {
+		if s.ByteAt(i) == b'|' {
+			return .(s.Slice(0, i), s.Slice(i + 1, s.Len()))
+		}
+		i += 1
+	}
+	.(s, "")
+}
+
+fun VmFnv1aTypeId(nm: String) -> I64 {
+	var h: U64 = 14695981039346656037 as U64
+	var i = 0
+	for i < nm.Len() {
+		h = (h ^ (nm.ByteAt(i) as U64)) * (1099511628211 as U64)
+		i += 1
+	}
+	h as I64
+}
+
+fun VmParseFloatBits(s: String, isF32: Bool) -> I64 {
+	if s == "nan" || s == "NaN" || s == "+nan" || s == "+NaN" {
+		return if isF32 { 0x7FC00000 } else { 0x7FF8000000000000 }
+	}
+	if s == "-nan" || s == "-NaN" {
+		return if isF32 { 0xFFC00000 } else { -2251799813685248 }
+	}
+	if s == "inf" || s == "+inf" || s == "Inf" || s == "+Inf" || s == "Infinity" || s == "+Infinity" {
+		return if isF32 { 0x7F800000 } else { 0x7FF0000000000000 }
+	}
+	if s == "-inf" || s == "-Inf" || s == "-Infinity" {
+		return if isF32 { 0xFF800000 } else { -4503599627370496 }
+	}
+	var i = 0
+	var neg = false
+	if i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'-' { neg = true; i += 1 } else if b == b'+' { i += 1 }
+	}
+	var val: F64 = 0.0
+	var sigDigits: I64 = 0
+	var exp10: I64 = 0
+	var seenNonZero = false
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'_' { i += 1; continue }
+		if b >= b'0' && b <= b'9' {
+			let d = (b - b'0') as I64
+			if d != 0 || seenNonZero {
+				seenNonZero = true
+				if sigDigits < 19 {
+					val = val * 10.0 + (d as F64)
+					sigDigits += 1
+				} else {
+					exp10 += 1
+				}
+			}
+			i += 1
+		} else {
+			break
+		}
+	}
+	if i < s.Len() && s.ByteAt(i) == b'.' {
+		i += 1
+		for i < s.Len() {
+			let b = s.ByteAt(i)
+			if b == b'_' { i += 1; continue }
+			if b >= b'0' && b <= b'9' {
+				let d = (b - b'0') as I64
+				if d != 0 || seenNonZero {
+					seenNonZero = true
+					if sigDigits < 19 {
+						val = val * 10.0 + (d as F64)
+						sigDigits += 1
+						exp10 -= 1
+					}
+				} else {
+					exp10 -= 1
+				}
+				i += 1
+			} else {
+				break
+			}
+		}
+	}
+	if i < s.Len() && (s.ByteAt(i) == b'e' || s.ByteAt(i) == b'E') {
+		i += 1
+		var eneg = false
+		if i < s.Len() {
+			let eb = s.ByteAt(i)
+			if eb == b'-' { eneg = true; i += 1 } else if eb == b'+' { i += 1 }
+		}
+		var eval: I64 = 0
+		for i < s.Len() {
+			let eb = s.ByteAt(i)
+			if eb == b'_' { i += 1; continue }
+			if eb >= b'0' && eb <= b'9' {
+				if eval < 1000000 { eval = eval * 10 + ((eb - b'0') as I64) }
+				i += 1
+			} else {
+				break
+			}
+		}
+		if eneg { exp10 -= eval } else { exp10 += eval }
+	}
+	if val == 0.0 {
+		if neg {
+			return if isF32 { -2147483648 } else { (-9223372036854775807) - 1 }
+		}
+		return 0
+	}
+	var rem = if exp10 < 0 { 0 - exp10 } else { exp10 }
+	for rem > 0 {
+		let step = if rem > 300 { 300 } else { rem }
+		var p = step
+		var pow10: F64 = 1.0
+		var base10: F64 = 10.0
+		for p > 0 {
+			if (p & 1) != 0 { pow10 = pow10 * base10 }
+			base10 = base10 * base10
+			p = p >> 1
+		}
+		if exp10 < 0 { val = val / pow10 } else { val = val * pow10 }
+		rem -= step
+	}
+	if neg { val = 0.0 - val }
+	if isF32 { return VmF32ToBits(val as F32) }
+	VmF64ToBits(val)
+}
+
+fun VmIsUnsignedKind(k: I64) -> Bool {
+	k == LBC_KIND_U8 || k == LBC_KIND_U16 || k == LBC_KIND_U32 || k == LBC_KIND_U64 || k == LBC_KIND_PTR || k == LBC_KIND_BOOL
+}
+
+fun VmMaskUnsigned(v: I64, k: I64) -> U64 {
+	let u = v as U64
+	if k == LBC_KIND_BOOL { return if v != 0 { 1 as U64 } else { 0 as U64 } }
+	if k == LBC_KIND_U8 { return u & (0xFF as U64) }
+	if k == LBC_KIND_U16 { return u & (0xFFFF as U64) }
+	if k == LBC_KIND_U32 { return u & (0xFFFFFFFF as U64) }
+	u
+}
+
+fun VmSignExtend(v: I64, k: I64) -> I64 {
+	if k == LBC_KIND_I8 { return (v << 56) >> 56 }
+	if k == LBC_KIND_I16 { return (v << 48) >> 48 }
+	if k == LBC_KIND_I32 { return (v << 32) >> 32 }
+	v
+}
+
+fun VmWrapKind(v: I64, k: I64) -> I64 {
+	if k == LBC_KIND_BOOL { return if v != 0 { 1 } else { 0 } }
+	if k == LBC_KIND_U8 { return v & 0xFF }
+	if k == LBC_KIND_U16 { return v & 0xFFFF }
+	if k == LBC_KIND_U32 { return v & 0xFFFFFFFF }
+	if k == LBC_KIND_I8 { return (v << 56) >> 56 }
+	if k == LBC_KIND_I16 { return (v << 48) >> 48 }
+	if k == LBC_KIND_I32 { return (v << 32) >> 32 }
+	v
+}
+
+fun VmShiftMask(k: I64) -> U64 {
+	if k == LBC_KIND_I8 || k == LBC_KIND_U8 { return 7 as U64 }
+	if k == LBC_KIND_I16 || k == LBC_KIND_U16 { return 15 as U64 }
+	if k == LBC_KIND_I32 || k == LBC_KIND_U32 { return 31 as U64 }
+	63 as U64
+}
+
+fun VmPushZeroAligned(mem: List[U8], size: I64) -> I64 {
+	let sz = if size > 0 { ((size + 7) / 8) * 8 } else { 8 }
+	let addr = mem.Len()
+	var i = 0
+	for i < sz {
+		mem.Push(0 as U8)
+		i += 1
+	}
+	addr
+}
+
+fun VmWriteIntDirect(mem: List[U8], addr: I64, size: I64, val: I64) {
+	if addr < 0 || addr + size > mem.Len() { return }
+	let n = if size > 8 { 8 } else if size <= 0 { 1 } else { size }
+	var i = 0
+	for i < n {
+		mem[addr + i] = ((val >> (i * 8)) & 0xFF) as U8
+		i += 1
+	}
 }
 
 def HotVm {
@@ -44,14 +308,8 @@ def HotVm {
 
 		let gAddrs: List[I64] = []
 		for g in mod.globals {
-			let addr = mem.Len()
 			let sz = if g.size > 0 { ((g.size + 7) / 8) * 8 } else { 8 }
-			var k = 0
-			for k < sz {
-				mem.Push(0 as U8)
-				k += 1
-			}
-			// Write initial bytes or integer value (little-endian)
+			let addr = VmPushZeroAligned(mem, sz)
 			if g.initBytes.Len() > 0 {
 				var bi = 0
 				for bi < g.initBytes.Len() && bi < sz {
@@ -59,19 +317,43 @@ def HotVm {
 					bi += 1
 				}
 			} else if g.initInt != 0 && sz >= 8 {
-				var bi = 0
-				for bi < 8 {
-					mem[addr + bi] = ((g.initInt >> (bi * 8)) & 0xFF) as U8
-					bi += 1
-				}
+				VmWriteIntDirect(mem, addr, 8, g.initInt)
 			}
 			gAddrs.Push(addr)
 		}
 
+		// Materialize string pool entries into virtual memory as 16-byte { dataAddr, len } headers
+		let sAddrs: List[I64] = []
+		for s in mod.strings {
+			let dataAddr = VmPushZeroAligned(mem, s.Len() + 1)
+			var si = 0
+			for si < s.Len() {
+				mem[dataAddr + si] = s.ByteAt(si)
+				si += 1
+			}
+			let hdrAddr = VmPushZeroAligned(mem, 16)
+			VmWriteIntDirect(mem, hdrAddr, 8, dataAddr)
+			VmWriteIntDirect(mem, hdrAddr + 8, 8, s.Len())
+			sAddrs.Push(hdrAddr)
+		}
+
 		let vtables: Map[String, List[I64]] = [:]
+		let vtMemAddrs: Map[String, I64] = [:]
 		for pt in mod.patchTypes {
 			if pt.ifaceName != "" {
-				vtables.Set(pt.name + "::" + pt.ifaceName, pt.methodBcFuncs)
+				let key = pt.name + "::" + pt.ifaceName
+				vtables.Set(key, pt.methodBcFuncs)
+				let vtSz = 24 + pt.methodBcFuncs.Len() * 8
+				let vtAddr = VmPushZeroAligned(mem, vtSz)
+				VmWriteIntDirect(mem, vtAddr, 8, VmFnv1aTypeId(pt.name))
+				VmWriteIntDirect(mem, vtAddr + 8, 8, VM_VT_MAGIC)
+				VmWriteIntDirect(mem, vtAddr + 16, 8, pt.methodBcFuncs.Len())
+				var mi = 0
+				for mi < pt.methodBcFuncs.Len() {
+					VmWriteIntDirect(mem, vtAddr + 24 + mi * 8, 8, pt.methodBcFuncs[mi])
+					mi += 1
+				}
+				vtMemAddrs.Set(key, vtAddr)
 			}
 		}
 
@@ -79,11 +361,13 @@ def HotVm {
 			mod: mod
 			mem: mem
 			globalAddrs: gAddrs
+			stringAddrs: sAddrs
 			hostGlobalAddrs: [:]
 			aotHandlers: [:]
 			closures: []
 			dynBoxes: []
 			dynVtables: vtables
+			dynVtMemAddrs: vtMemAddrs
 			lastPanic: ""
 			hasPanicked: false
 			stepCount: 0
@@ -95,19 +379,12 @@ def HotVm {
 	}
 
 	pub fun AllocBytes(var self, size: I64) -> I64 {
-		let sz = if size > 0 { ((size + 7) / 8) * 8 } else { 8 }
-		let addr = self.mem.Len()
-		var i = 0
-		for i < sz {
-			self.mem.Push(0 as U8)
-			i += 1
-		}
-		addr
+		VmPushZeroAligned(self.mem, size)
 	}
 
 	pub fun ReadMemInt(self, addr: I64, size: I64) -> I64 {
-		if addr < 0 || addr + size > self.mem.Len() { return 0 }
 		let n = if size > 8 { 8 } else if size <= 0 { 1 } else { size }
+		if addr < 0 || addr + n > self.mem.Len() { return 0 }
 		var v: U64 = 0 as U64
 		var i = 0
 		for i < n {
@@ -118,13 +395,50 @@ def HotVm {
 	}
 
 	pub fun WriteMemInt(var self, addr: I64, size: I64, val: I64) {
-		if addr < 0 || addr + size > self.mem.Len() { return }
 		let n = if size > 8 { 8 } else if size <= 0 { 1 } else { size }
+		if addr < 0 || addr + n > self.mem.Len() { return }
 		var i = 0
 		for i < n {
 			self.mem[addr + i] = ((val >> (i * 8)) & 0xFF) as U8
 			i += 1
 		}
+	}
+
+	fun AllocStringHdrInMem(var self, s: String) -> I64 {
+		let dataAddr = self.AllocBytes(s.Len() + 1)
+		var i = 0
+		for i < s.Len() {
+			self.mem[dataAddr + i] = s.ByteAt(i)
+			i += 1
+		}
+		let hdrAddr = self.AllocBytes(16)
+		self.WriteMemInt(hdrAddr, 8, dataAddr)
+		self.WriteMemInt(hdrAddr + 8, 8, s.Len())
+		hdrAddr
+	}
+
+	fun ReadStringFromMem(self, addr: I64) -> String {
+		if addr >= 0 && addr < 16 {
+			return "hotvm panic"
+		}
+		if addr < 0 || addr + 16 > self.mem.Len() {
+			if addr >= 0 && addr < self.mod.strings.Len() {
+				return self.mod.strings[addr]
+			}
+			return "hotvm panic"
+		}
+		let dataAddr = self.ReadMemInt(addr, 8)
+		let slen = self.ReadMemInt(addr + 8, 8)
+		if dataAddr < 16 || slen < 0 || dataAddr + slen > self.mem.Len() {
+			return ""
+		}
+		let sb = StringBuilder.New()
+		var i = 0
+		for i < slen {
+			sb.AppendByte(self.mem[dataAddr + i])
+			i += 1
+		}
+		sb.Build()
 	}
 
 	pub fun FindFuncIdx(self, name: String) -> I64 {
@@ -165,7 +479,15 @@ def HotVm {
 			let sid = fn.paramSlotIds[pi]
 			if sid >= 0 && sid < slotAddrs.Len() {
 				let psz = if fn.paramSizes[pi] > 0 { fn.paramSizes[pi] } else { 8 }
-				self.WriteMemInt(slotAddrs[sid], psz, args[pi])
+				if psz > 8 && args[pi] >= 16 && args[pi] + psz <= self.mem.Len() {
+					var ci = 0
+					for ci < psz {
+						self.mem[slotAddrs[sid] + ci] = self.mem[args[pi] + ci]
+						ci += 1
+					}
+				} else {
+					self.WriteMemInt(slotAddrs[sid], psz, args[pi])
+				}
 			}
 			pi += 1
 		}
@@ -178,12 +500,26 @@ def HotVm {
 			vi += 1
 		}
 
-		// Map block id -> index in fn.blocks
+		// Map block id -> index in fn.blocks (dense fast table + fallback map)
 		let blkMap: Map[I64, I64] = [:]
+		var maxBid = -1
 		var bi = 0
 		for bi < fn.blocks.Len() {
-			blkMap.Set(fn.blocks[bi].id, bi)
+			let bid = fn.blocks[bi].id
+			blkMap.Set(bid, bi)
+			if bid > maxBid { maxBid = bid }
 			bi += 1
+		}
+		let blkById: List[I64] = []
+		if maxBid >= 0 && maxBid <= 4096 {
+			var zi = 0
+			for zi <= maxBid { blkById.Push(-1); zi += 1 }
+			bi = 0
+			for bi < fn.blocks.Len() {
+				let bid = fn.blocks[bi].id
+				if bid >= 0 && bid <= maxBid { blkById[bid] = bi }
+				bi += 1
+			}
 		}
 
 		if fn.blocks.Len() == 0 {
@@ -195,6 +531,9 @@ def HotVm {
 
 		var curBlkIdx = 0
 		for true {
+			if curBlkIdx < 0 || curBlkIdx >= fn.blocks.Len() {
+				return .Err("hotvm: invalid block target in " + fn.name)
+			}
 			let blk = fn.blocks[curBlkIdx]
 			var pc = 0
 			var jumped = false
@@ -208,11 +547,20 @@ def HotVm {
 
 				if op == LBC_OP_CONST_INT || op == LBC_OP_CONST_BOOL {
 					if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = ins.a }
+				} else if op == LBC_OP_CONST_FLOAT {
+					if ins.dst >= 0 && ins.dst < vregs.Len() && ins.a >= 0 && ins.a < self.mod.strings.Len() {
+						vregs[ins.dst] = VmParseFloatBits(self.mod.strings[ins.a], ins.b == LBC_KIND_F32)
+					}
 				} else if op == LBC_OP_CONST_NULL {
 					if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = 0 }
 				} else if op == LBC_OP_CONST_STR || op == LBC_OP_CONST_BYTES {
-					// Store string pool index as tagged handle
-					if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = ins.a }
+					if ins.dst >= 0 && ins.dst < vregs.Len() {
+						if ins.a >= 0 && ins.a < self.stringAddrs.Len() {
+							vregs[ins.dst] = self.stringAddrs[ins.a]
+						} else {
+							vregs[ins.dst] = ins.a
+						}
+					}
 				} else if op == LBC_OP_SLOT_ADDR {
 					if ins.dst >= 0 && ins.dst < vregs.Len() && ins.a >= 0 && ins.a < slotAddrs.Len() {
 						vregs[ins.dst] = slotAddrs[ins.a]
@@ -223,35 +571,38 @@ def HotVm {
 					}
 				} else if op == LBC_OP_FUNC_ADDR {
 					if ins.dst >= 0 && ins.dst < vregs.Len() {
-						vregs[ins.dst] = ins.a
+						vregs[ins.dst] = if ins.b == 0 { 0 - (ins.a + 1) } else { ins.a }
 					}
 				} else if op == LBC_OP_FIELD_ADDR {
+					if ins.a < 0 || ins.a >= vregs.Len() { return .Err("hotvm: vreg out of bounds") }
 					let base = vregs[ins.a]
 					if ins.dst >= 0 && ins.dst < vregs.Len() {
 						vregs[ins.dst] = base + ins.b
 					}
 				} else if op == LBC_OP_INDEX_ADDR {
+					if ins.a < 0 || ins.a >= vregs.Len() || ins.b < 0 || ins.b >= vregs.Len() { return .Err("hotvm: vreg out of bounds") }
 					let base = vregs[ins.a]
 					let idx = vregs[ins.b]
 					if ins.dst >= 0 && ins.dst < vregs.Len() {
 						vregs[ins.dst] = base + idx * ins.c
 					}
 				} else if op == LBC_OP_LOAD {
+					if ins.a < 0 || ins.a >= vregs.Len() { return .Err("hotvm: vreg out of bounds") }
 					let addr = vregs[ins.a] + ins.b
 					let sz = if ins.d > 0 { ins.d } else { 8 }
 					if ins.dst >= 0 && ins.dst < vregs.Len() {
 						if sz > 8 {
-							// Aggregate value: represent as pointer to its bytes
 							vregs[ins.dst] = addr
 						} else {
 							vregs[ins.dst] = self.ReadMemInt(addr, sz)
 						}
 					}
 				} else if op == LBC_OP_STORE {
+					if ins.a < 0 || ins.a >= vregs.Len() || ins.c < 0 || ins.c >= vregs.Len() { return .Err("hotvm: vreg out of bounds") }
 					let addr = vregs[ins.a] + ins.b
 					let val = vregs[ins.c]
 					let sz = if ins.d > 0 { ins.d } else { 8 }
-					if sz > 8 && val >= 16 && val + sz <= self.mem.Len() {
+					if sz > 8 && val >= 16 && val + sz <= self.mem.Len() && addr >= 16 && addr + sz <= self.mem.Len() {
 						var ci = 0
 						for ci < sz {
 							self.mem[addr + ci] = self.mem[val + ci]
@@ -261,6 +612,7 @@ def HotVm {
 						self.WriteMemInt(addr, sz, val)
 					}
 				} else if op == LBC_OP_COPY_MEM {
+					if ins.a < 0 || ins.a >= vregs.Len() || ins.b < 0 || ins.b >= vregs.Len() { return .Err("hotvm: vreg out of bounds") }
 					let dstA = vregs[ins.a]
 					let srcA = vregs[ins.b]
 					let sz = ins.c
@@ -272,6 +624,7 @@ def HotVm {
 						}
 					}
 				} else if op == LBC_OP_ZERO_MEM {
+					if ins.a < 0 || ins.a >= vregs.Len() { return .Err("hotvm: vreg out of bounds") }
 					let dstA = vregs[ins.a]
 					let sz = ins.b
 					if dstA >= 0 && dstA + sz <= self.mem.Len() {
@@ -285,47 +638,188 @@ def HotVm {
 					let addr = self.AllocBytes(ins.a)
 					if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = addr }
 				} else if op == LBC_OP_MOVE {
+					if ins.a < 0 || ins.a >= vregs.Len() { return .Err("hotvm: vreg out of bounds") }
 					if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = vregs[ins.a] }
 				} else if op == LBC_OP_CAST {
+					if ins.a < 0 || ins.a >= vregs.Len() { return .Err("hotvm: vreg out of bounds") }
 					let v = vregs[ins.a]
+					let fk = ins.b
 					let tk = ins.c
-					let res = if tk == LBC_KIND_BOOL {
-						if v != 0 { 1 } else { 0 }
-					} else if tk == LBC_KIND_U8 {
-						v & 0xFF
-					} else if tk == LBC_KIND_U16 {
-						v & 0xFFFF
-					} else if tk == LBC_KIND_U32 {
-						v & 0xFFFFFFFF
-					} else {
-						v
+					var res = v
+					if fk == LBC_KIND_F32 && tk == LBC_KIND_F64 {
+						res = VmF64ToBits(VmBitsToF32(v) as F64)
+					} else if fk == LBC_KIND_F64 && tk == LBC_KIND_F32 {
+						res = VmF32ToBits(VmBitsToF64(v) as F32)
+					} else if (fk == LBC_KIND_F32 || fk == LBC_KIND_F64) && tk != LBC_KIND_F32 && tk != LBC_KIND_F64 {
+						let fv = if fk == LBC_KIND_F32 { VmBitsToF32(v) as F64 } else { VmBitsToF64(v) }
+						if VmIsUnsignedKind(tk) {
+							res = (fv as U64) as I64
+						} else {
+							res = fv as I64
+						}
+					} else if (tk == LBC_KIND_F32 || tk == LBC_KIND_F64) && fk != LBC_KIND_F32 && fk != LBC_KIND_F64 {
+						let fv = if VmIsUnsignedKind(fk) { VmMaskUnsigned(v, fk) as F64 } else { VmSignExtend(v, fk) as F64 }
+						res = if tk == LBC_KIND_F32 { VmF32ToBits(fv as F32) } else { VmF64ToBits(fv) }
+					}
+					if tk != LBC_KIND_F32 && tk != LBC_KIND_F64 {
+						res = VmWrapKind(res, tk)
 					}
 					if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = res }
 				} else if op == LBC_OP_UNARY_OP {
+					if ins.b < 0 || ins.b >= vregs.Len() { return .Err("hotvm: vreg out of bounds") }
 					let v = vregs[ins.b]
-					let res = if ins.a == LBC_UN_NEG {
-						0 - v
+					let res = if ins.a == LBC_UN_NEG && ins.c == LBC_KIND_F32 {
+						VmF32ToBits((0.0 as F32) - VmBitsToF32(v))
+					} else if ins.a == LBC_UN_NEG && ins.c == LBC_KIND_F64 {
+						VmF64ToBits(0.0 - VmBitsToF64(v))
+					} else if ins.a == LBC_UN_NEG {
+						VmWrapKind(0 - v, ins.c)
 					} else if ins.a == LBC_UN_NOT {
 						if v == 0 { 1 } else { 0 }
 					} else {
-						-1 - v
+						VmWrapKind(-1 - v, ins.c)
 					}
 					if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = res }
 				} else if op == LBC_OP_BIN_OP {
+					if ins.b < 0 || ins.b >= vregs.Len() || ins.c < 0 || ins.c >= vregs.Len() { return .Err("hotvm: vreg out of bounds") }
 					let l = vregs[ins.b]
 					let r = vregs[ins.c]
 					var res = 0
-					if ins.a == LBC_BIN_ADD { res = l + r } else if ins.a == LBC_BIN_SUB { res = l - r } else if ins.a == LBC_BIN_MUL { res = l * r } else if ins.a == LBC_BIN_DIV { res = if r != 0 { l / r } else { 0 } } else if ins.a == LBC_BIN_MOD { res = if r != 0 { l % r } else { 0 } } else if ins.a == LBC_BIN_AND { res = l & r } else if ins.a == LBC_BIN_OR { res = l | r } else if ins.a == LBC_BIN_XOR { res = l ^ r } else if ins.a == LBC_BIN_SHL { res = l << r } else if ins.a == LBC_BIN_SHR { res = l >> r } else if ins.a == LBC_BIN_LAND { res = if l != 0 && r != 0 { 1 } else { 0 } } else { res = if l != 0 || r != 0 { 1 } else { 0 } }
+					if ins.d == LBC_KIND_F32 {
+						let fl = VmBitsToF32(l); let fr = VmBitsToF32(r)
+						let fo = if ins.a == LBC_BIN_ADD { fl + fr } else if ins.a == LBC_BIN_SUB { fl - fr } else if ins.a == LBC_BIN_MUL { fl * fr } else if ins.a == LBC_BIN_DIV { fl / fr } else { 0.0 as F32 }
+						res = VmF32ToBits(fo)
+					} else if ins.d == LBC_KIND_F64 {
+						let fl = VmBitsToF64(l); let fr = VmBitsToF64(r)
+						let fo = if ins.a == LBC_BIN_ADD { fl + fr } else if ins.a == LBC_BIN_SUB { fl - fr } else if ins.a == LBC_BIN_MUL { fl * fr } else if ins.a == LBC_BIN_DIV { fl / fr } else { 0.0 }
+						res = VmF64ToBits(fo)
+					} else if VmIsUnsignedKind(ins.d) {
+						let ul = VmMaskUnsigned(l, ins.d)
+						let ur = VmMaskUnsigned(r, ins.d)
+						let sh = ur & VmShiftMask(ins.d)
+						var ures: U64 = 0 as U64
+						if ins.a == LBC_BIN_ADD {
+							ures = ul + ur
+						} else if ins.a == LBC_BIN_SUB {
+							ures = ul - ur
+						} else if ins.a == LBC_BIN_MUL {
+							ures = ul * ur
+						} else if ins.a == LBC_BIN_DIV {
+							if ur == (0 as U64) {
+								self.lastPanic = "integer divide by zero"
+								self.hasPanicked = true
+								self.RunDefersUntil(deferFuncs, deferEnvs, 0)
+								return .Ok(0)
+							}
+							ures = ul / ur
+						} else if ins.a == LBC_BIN_MOD {
+							if ur == (0 as U64) {
+								self.lastPanic = "integer divide by zero"
+								self.hasPanicked = true
+								self.RunDefersUntil(deferFuncs, deferEnvs, 0)
+								return .Ok(0)
+							}
+							ures = ul % ur
+						} else if ins.a == LBC_BIN_AND {
+							ures = ul & ur
+						} else if ins.a == LBC_BIN_OR {
+							ures = ul | ur
+						} else if ins.a == LBC_BIN_XOR {
+							ures = ul ^ ur
+						} else if ins.a == LBC_BIN_SHL {
+							ures = ul << sh
+						} else if ins.a == LBC_BIN_SHR {
+							ures = ul >> sh
+						} else if ins.a == LBC_BIN_LAND {
+							ures = if ul != (0 as U64) && ur != (0 as U64) { 1 as U64 } else { 0 as U64 }
+						} else {
+							ures = if ul != (0 as U64) || ur != (0 as U64) { 1 as U64 } else { 0 as U64 }
+						}
+						res = VmWrapKind(ures as I64, ins.d)
+					} else {
+						let sl = VmSignExtend(l, ins.d)
+						let sr = VmSignExtend(r, ins.d)
+						let sh = (sr as U64) & VmShiftMask(ins.d)
+						var sres: I64 = 0
+						if ins.a == LBC_BIN_ADD {
+							sres = sl + sr
+						} else if ins.a == LBC_BIN_SUB {
+							sres = sl - sr
+						} else if ins.a == LBC_BIN_MUL {
+							sres = sl * sr
+						} else if ins.a == LBC_BIN_DIV {
+							if sr == 0 {
+								self.lastPanic = "integer divide by zero"
+								self.hasPanicked = true
+								self.RunDefersUntil(deferFuncs, deferEnvs, 0)
+								return .Ok(0)
+							}
+							let i64Min = (-9223372036854775807) - 1
+							if ins.d == LBC_KIND_I64 && sl == i64Min && sr == -1 {
+								sres = i64Min
+							} else if ins.d == LBC_KIND_I32 && sl == -2147483648 && sr == -1 {
+								sres = -2147483648
+							} else {
+								sres = sl / sr
+							}
+						} else if ins.a == LBC_BIN_MOD {
+							if sr == 0 {
+								self.lastPanic = "integer divide by zero"
+								self.hasPanicked = true
+								self.RunDefersUntil(deferFuncs, deferEnvs, 0)
+								return .Ok(0)
+							}
+							let i64Min = (-9223372036854775807) - 1
+							if ins.d == LBC_KIND_I64 && sl == i64Min && sr == -1 {
+								sres = 0
+							} else if ins.d == LBC_KIND_I32 && sl == -2147483648 && sr == -1 {
+								sres = 0
+							} else {
+								sres = sl % sr
+							}
+						} else if ins.a == LBC_BIN_AND {
+							sres = sl & sr
+						} else if ins.a == LBC_BIN_OR {
+							sres = sl | sr
+						} else if ins.a == LBC_BIN_XOR {
+							sres = sl ^ sr
+						} else if ins.a == LBC_BIN_SHL {
+							sres = sl << (sh as I64)
+						} else if ins.a == LBC_BIN_SHR {
+							sres = sl >> (sh as I64)
+						} else if ins.a == LBC_BIN_LAND {
+							sres = if sl != 0 && sr != 0 { 1 } else { 0 }
+						} else {
+							sres = if sl != 0 || sr != 0 { 1 } else { 0 }
+						}
+						res = VmWrapKind(sres, ins.d)
+					}
 					if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = res }
 				} else if op == LBC_OP_CMP {
+					if ins.b < 0 || ins.b >= vregs.Len() || ins.c < 0 || ins.c >= vregs.Len() { return .Err("hotvm: vreg out of bounds") }
 					let l = vregs[ins.b]
 					let r = vregs[ins.c]
 					var bres = false
-					if ins.a == LBC_CMP_EQ { bres = l == r } else if ins.a == LBC_CMP_NE { bres = l != r } else if ins.a == LBC_CMP_LT { bres = l < r } else if ins.a == LBC_CMP_LE { bres = l <= r } else if ins.a == LBC_CMP_GT { bres = l > r } else { bres = l >= r }
+					if ins.d == LBC_KIND_F32 {
+						let fl = VmBitsToF32(l); let fr = VmBitsToF32(r)
+						if ins.a == LBC_CMP_EQ { bres = fl == fr } else if ins.a == LBC_CMP_NE { bres = fl != fr } else if ins.a == LBC_CMP_LT { bres = fl < fr } else if ins.a == LBC_CMP_LE { bres = fl <= fr } else if ins.a == LBC_CMP_GT { bres = fl > fr } else { bres = fl >= fr }
+					} else if ins.d == LBC_KIND_F64 {
+						let fl = VmBitsToF64(l); let fr = VmBitsToF64(r)
+						if ins.a == LBC_CMP_EQ { bres = fl == fr } else if ins.a == LBC_CMP_NE { bres = fl != fr } else if ins.a == LBC_CMP_LT { bres = fl < fr } else if ins.a == LBC_CMP_LE { bres = fl <= fr } else if ins.a == LBC_CMP_GT { bres = fl > fr } else { bres = fl >= fr }
+					} else if VmIsUnsignedKind(ins.d) {
+						let ul = VmMaskUnsigned(l, ins.d)
+						let ur = VmMaskUnsigned(r, ins.d)
+						if ins.a == LBC_CMP_EQ { bres = ul == ur } else if ins.a == LBC_CMP_NE { bres = ul != ur } else if ins.a == LBC_CMP_LT { bres = ul < ur } else if ins.a == LBC_CMP_LE { bres = ul <= ur } else if ins.a == LBC_CMP_GT { bres = ul > ur } else { bres = ul >= ur }
+					} else {
+						let sl = VmSignExtend(l, ins.d)
+						let sr = VmSignExtend(r, ins.d)
+						if ins.a == LBC_CMP_EQ { bres = sl == sr } else if ins.a == LBC_CMP_NE { bres = sl != sr } else if ins.a == LBC_CMP_LT { bres = sl < sr } else if ins.a == LBC_CMP_LE { bres = sl <= sr } else if ins.a == LBC_CMP_GT { bres = sl > sr } else { bres = sl >= sr }
+					}
 					if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = if bres { 1 } else { 0 } }
 				} else if op == LBC_OP_CALL_LOCAL {
 					let cargs: List[I64] = []
 					for ar in ins.extra {
+						if ar < 0 || ar >= vregs.Len() { return .Err("hotvm: vreg out of bounds") }
 						cargs.Push(vregs[ar])
 					}
 					let cres = try self.CallFunc(ins.a, cargs)
@@ -337,6 +831,7 @@ def HotVm {
 				} else if op == LBC_OP_CALL_AOT {
 					let cargs: List[I64] = []
 					for ar in ins.extra {
+						if ar < 0 || ar >= vregs.Len() { return .Err("hotvm: vreg out of bounds") }
 						cargs.Push(vregs[ar])
 					}
 					var cres = 0
@@ -349,69 +844,211 @@ def HotVm {
 					}
 					if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = cres }
 				} else if op == LBC_OP_MAKE_CLOSURE {
-					let cid = self.closures.Len()
-					self.closures.Push(HotClosure{
-						funcIdx: ins.a
-						isAot: ins.c != 0
-						envAddr: vregs[ins.b]
-					})
-					if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = cid }
+					if ins.b >= vregs.Len() { return .Err("hotvm: vreg out of bounds") }
+					let envAddr = if ins.b >= 0 { vregs[ins.b] } else { 0 }
+					let clAddr = self.AllocBytes(16)
+					self.WriteMemInt(clAddr, 8, if ins.c == 0 { 0 - (ins.a + 1) } else { ins.a })
+					self.WriteMemInt(clAddr + 8, 8, envAddr)
+					self.closures.Push(HotClosure{ funcIdx: ins.a; isAot: ins.c != 0; envAddr: envAddr })
+					if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = clAddr }
 				} else if op == LBC_OP_CALL_INDIRECT {
-					let cid = vregs[ins.a]
-					let cargs: List[I64] = []
-					if cid >= 0 && cid < self.closures.Len() {
-						let cl = self.closures[cid]
-						cargs.Push(cl.envAddr)
-						for ar in ins.extra { cargs.Push(vregs[ar]) }
-						let cres = try self.CallFunc(cl.funcIdx, cargs)
-						if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = cres }
+					if ins.a < 0 || ins.a >= vregs.Len() { return .Err("hotvm: vreg out of bounds") }
+					let fv = vregs[ins.a]
+					var cres = 0
+					if fv >= 16 && fv + 16 <= self.mem.Len() {
+						let fnTag = self.ReadMemInt(fv, 8)
+						let envAddr = self.ReadMemInt(fv + 8, 8)
+						let cargs: List[I64] = [envAddr]
+						for ar in ins.extra {
+							if ar < 0 || ar >= vregs.Len() { return .Err("hotvm: vreg out of bounds") }
+							cargs.Push(vregs[ar])
+						}
+						if fnTag < 0 {
+							cres = try self.CallFunc((0 - fnTag) - 1, cargs)
+							if self.hasPanicked {
+								self.RunDefersUntil(deferFuncs, deferEnvs, 0)
+								return .Ok(0)
+							}
+						}
+					} else if fv >= 0 && fv < self.closures.Len() {
+						let cl = self.closures[fv]
+						let cargs: List[I64] = [cl.envAddr]
+						for ar in ins.extra {
+							if ar < 0 || ar >= vregs.Len() { return .Err("hotvm: vreg out of bounds") }
+							cargs.Push(vregs[ar])
+						}
+						cres = try self.CallFunc(cl.funcIdx, cargs)
+						if self.hasPanicked {
+							self.RunDefersUntil(deferFuncs, deferEnvs, 0)
+							return .Ok(0)
+						}
 					}
+					if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = cres }
 				} else if op == LBC_OP_MAKE_DYN_BOX {
-					let bid = self.dynBoxes.Len()
-					let vtKey = if ins.b >= 0 && ins.b < self.mod.strings.Len() { self.mod.strings[ins.b] } else { "" }
+					if ins.a < 0 || ins.a >= vregs.Len() { return .Err("hotvm: vreg out of bounds") }
+					let rawKey = if ins.b >= 0 && ins.b < self.mod.strings.Len() { self.mod.strings[ins.b] } else { "" }
+					let parts = VmSplitPipeFirst(rawKey)
+					let vtKey = parts.0
+					let tidHex = parts.1
+					var vtAddr = self.dynVtMemAddrs.GetOr(vtKey, 0)
+					if vtAddr == 0 {
+						let tid = if tidHex != "" { VmParseTypeIdStr(tidHex) } else { VmFnv1aTypeId(vtKey) }
+						vtAddr = self.AllocBytes(24)
+						self.WriteMemInt(vtAddr, 8, tid)
+						self.WriteMemInt(vtAddr + 8, 8, VM_VT_MAGIC)
+						self.WriteMemInt(vtAddr + 16, 8, 0)
+						self.dynVtMemAddrs.Set(vtKey, vtAddr)
+					}
+					let boxAddr = self.AllocBytes(16)
+					self.WriteMemInt(boxAddr, 8, vregs[ins.a])
+					self.WriteMemInt(boxAddr + 8, 8, vtAddr)
 					self.dynBoxes.Push(HotDynBox{ typeName: vtKey; valAddr: vregs[ins.a] })
-					if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = bid }
+					if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = boxAddr }
+				} else if op == LBC_OP_DYN_IS_TYPE {
+					if ins.a < 0 || ins.a >= vregs.Len() { return .Err("hotvm: vreg out of bounds") }
+					let boxAddr = vregs[ins.a]
+					let expId = if ins.b >= 0 && ins.b < self.mod.strings.Len() { VmParseTypeIdStr(self.mod.strings[ins.b]) } else { 0 }
+					var matched = 0
+					if boxAddr >= 16 && boxAddr + 16 <= self.mem.Len() {
+						let vtAddr = self.ReadMemInt(boxAddr + 8, 8)
+						if vtAddr >= 16 && vtAddr + 8 <= self.mem.Len() && self.ReadMemInt(vtAddr, 8) == expId {
+							matched = 1
+						}
+					}
+					if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = matched }
+				} else if op == LBC_OP_DYN_DOWNCAST {
+					if ins.a < 0 || ins.a >= vregs.Len() { return .Err("hotvm: vreg out of bounds") }
+					let boxAddr = vregs[ins.a]
+					let expId = if ins.b >= 0 && ins.b < self.mod.strings.Len() { VmParseTypeIdStr(self.mod.strings[ins.b]) } else { 0 }
+					var outPtr = 0
+					if boxAddr >= 16 && boxAddr + 16 <= self.mem.Len() {
+						let vtAddr = self.ReadMemInt(boxAddr + 8, 8)
+						if vtAddr >= 16 && vtAddr + 8 <= self.mem.Len() && self.ReadMemInt(vtAddr, 8) == expId {
+							outPtr = self.ReadMemInt(boxAddr, 8)
+						}
+					}
+					if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = outPtr }
 				} else if op == LBC_OP_CALL_DYN {
-					let bid = vregs[ins.a]
-					if bid >= 0 && bid < self.dynBoxes.Len() {
-						let bx = self.dynBoxes[bid]
+					if ins.a < 0 || ins.a >= vregs.Len() { return .Err("hotvm: vreg out of bounds") }
+					let boxAddr = vregs[ins.a]
+					if boxAddr >= 16 && boxAddr + 16 <= self.mem.Len() {
+						let dataPtr = self.ReadMemInt(boxAddr, 8)
+						let vtAddr = self.ReadMemInt(boxAddr + 8, 8)
+						if vtAddr >= 16 && vtAddr + 24 <= self.mem.Len() && self.ReadMemInt(vtAddr + 8, 8) == VM_VT_MAGIC {
+							let cnt = self.ReadMemInt(vtAddr + 16, 8)
+							if ins.b >= 0 && ins.b < cnt {
+								let mBc = self.ReadMemInt(vtAddr + 24 + ins.b * 8, 8)
+								if mBc >= 0 {
+									let cargs: List[I64] = [dataPtr]
+									for ar in ins.extra {
+										if ar < 0 || ar >= vregs.Len() { return .Err("hotvm: vreg out of bounds") }
+										cargs.Push(vregs[ar])
+									}
+									let cres = try self.CallFunc(mBc, cargs)
+									if self.hasPanicked {
+										self.RunDefersUntil(deferFuncs, deferEnvs, 0)
+										return .Ok(0)
+									}
+									if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = cres }
+								} else if mBc <= -2 {
+									let impIdx = (0 - mBc) - 2
+									if impIdx >= 0 && impIdx < self.mod.aotImports.Len() {
+										let sym = self.mod.aotImports[impIdx].name
+										let cargs: List[I64] = [dataPtr]
+										for ar in ins.extra {
+											if ar < 0 || ar >= vregs.Len() { return .Err("hotvm: vreg out of bounds") }
+											cargs.Push(vregs[ar])
+										}
+										var cres = 0
+										match self.aotHandlers.Get(sym) {
+											.Some(h) => { cres = h(cargs) }
+											.None => {}
+										}
+										if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = cres }
+									}
+								}
+							}
+						}
+					} else if boxAddr >= 0 && boxAddr < self.dynBoxes.Len() {
+						let bx = self.dynBoxes[boxAddr]
 						if self.dynVtables.Has(bx.typeName) {
 							let mlist = self.dynVtables.GetOr(bx.typeName, [])
 							if ins.b >= 0 && ins.b < mlist.Len() {
 								let cargs: List[I64] = [bx.valAddr]
 								for ar in ins.extra { cargs.Push(vregs[ar]) }
 								let cres = try self.CallFunc(mlist[ins.b], cargs)
+								if self.hasPanicked {
+									self.RunDefersUntil(deferFuncs, deferEnvs, 0)
+									return .Ok(0)
+								}
 								if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = cres }
 							}
 						}
 					}
 				} else if op == LBC_OP_SAFEPOINT {
-					// Cooperative safepoint check (yields to native scheduler when embedded)
 					runtime.Yield()
 				} else if op == LBC_OP_DEFER_MARK {
 					if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = deferFuncs.Len() }
 				} else if op == LBC_OP_DEFER_PUSH {
 					deferFuncs.Push(ins.a)
-					deferEnvs.Push(vregs[ins.b])
+					let envA = if ins.b >= 0 && ins.b < vregs.Len() { vregs[ins.b] } else { 0 }
+					deferEnvs.Push(envA)
 				} else if op == LBC_OP_DEFER_RUN_UNTIL {
+					if ins.a < 0 || ins.a >= vregs.Len() { return .Err("hotvm: vreg out of bounds") }
 					self.RunDefersUntil(deferFuncs, deferEnvs, vregs[ins.a])
 				} else if op == LBC_OP_PANIC {
-					let sIdx = vregs[ins.a]
-					self.lastPanic = if sIdx >= 0 && sIdx < self.mod.strings.Len() { self.mod.strings[sIdx] } else { "hotvm panic" }
+					if ins.a < 0 || ins.a >= vregs.Len() { return .Err("hotvm: vreg out of bounds") }
+					self.lastPanic = self.ReadStringFromMem(vregs[ins.a])
 					self.hasPanicked = true
 					self.RunDefersUntil(deferFuncs, deferEnvs, 0)
 					return .Ok(0)
+				} else if op == LBC_OP_RECOVER_CALL {
+					let savedPanicked = self.hasPanicked
+					let savedPanic = self.lastPanic
+					self.hasPanicked = false
+					self.lastPanic = ""
+					let envVal = if ins.b >= 0 && ins.b < vregs.Len() { vregs[ins.b] } else { 0 }
+					let okRes = try self.CallFunc(ins.a, [envVal])
+					let paySz = if ins.d > 16 { ins.d } else { 16 }
+					let resAddr = self.AllocBytes(8 + paySz)
+					if self.hasPanicked {
+						let errStr = self.lastPanic
+						self.hasPanicked = savedPanicked
+						self.lastPanic = savedPanic
+						self.WriteMemInt(resAddr, 4, 1)
+						let hdrAddr = self.AllocStringHdrInMem(errStr)
+						self.WriteMemInt(resAddr + 8, 8, self.ReadMemInt(hdrAddr, 8))
+						self.WriteMemInt(resAddr + 16, 8, self.ReadMemInt(hdrAddr + 8, 8))
+					} else {
+						self.hasPanicked = savedPanicked
+						self.lastPanic = savedPanic
+						self.WriteMemInt(resAddr, 4, 0)
+						if ins.c != LBC_KIND_VOID && ins.d > 0 {
+							if ins.d > 8 && okRes >= 16 && okRes + ins.d <= self.mem.Len() {
+								var ci = 0
+								for ci < ins.d {
+									self.mem[resAddr + 8 + ci] = self.mem[okRes + ci]
+									ci += 1
+								}
+							} else {
+								self.WriteMemInt(resAddr + 8, ins.d, okRes)
+							}
+						}
+					}
+					if ins.dst >= 0 && ins.dst < vregs.Len() { vregs[ins.dst] = resAddr }
 				} else if op == LBC_OP_BR {
-					curBlkIdx = blkMap.GetOr(ins.a, 0)
+					curBlkIdx = if ins.a >= 0 && ins.a < blkById.Len() { blkById[ins.a] } else { blkMap.GetOr(ins.a, -1) }
 					jumped = true
 					break
 				} else if op == LBC_OP_COND_BR {
+					if ins.a < 0 || ins.a >= vregs.Len() { return .Err("hotvm: vreg out of bounds") }
 					let cond = vregs[ins.a]
 					let target = if cond != 0 { ins.b } else { ins.c }
-					curBlkIdx = blkMap.GetOr(target, 0)
+					curBlkIdx = if target >= 0 && target < blkById.Len() { blkById[target] } else { blkMap.GetOr(target, -1) }
 					jumped = true
 					break
 				} else if op == LBC_OP_SWITCH {
+					if ins.a < 0 || ins.a >= vregs.Len() { return .Err("hotvm: vreg out of bounds") }
 					let sv = vregs[ins.a]
 					var target = ins.b
 					var ei = 0
@@ -422,7 +1059,7 @@ def HotVm {
 						}
 						ei += 2
 					}
-					curBlkIdx = blkMap.GetOr(target, 0)
+					curBlkIdx = if target >= 0 && target < blkById.Len() { blkById[target] } else { blkMap.GetOr(target, -1) }
 					jumped = true
 					break
 				} else if op == LBC_OP_RET {
@@ -446,8 +1083,10 @@ def HotVm {
 
 	fun RunDefersUntil(var self, deferFuncs: List[I64], deferEnvs: List[I64], mark: I64) {
 		for deferFuncs.Len() > mark {
-			let fIdx = deferFuncs.Pop()
-			let envA = deferEnvs.Pop()
+			let fIdx = deferFuncs[deferFuncs.Len() - 1]
+			_ = deferFuncs.Pop()
+			let envA = deferEnvs[deferEnvs.Len() - 1]
+			_ = deferEnvs.Pop()
 			if fIdx >= 0 {
 				let savedPanic = self.hasPanicked
 				self.hasPanicked = false

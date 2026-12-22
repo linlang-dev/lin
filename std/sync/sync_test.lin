@@ -78,3 +78,289 @@ fun TestWaitGroupConcurrentTasks(t: ^testing.Test) {
 	wg.Wait()
 	t.Equal((*total).Load(), 100)
 }
+
+@Test
+fun TestOnceLetBindingFastReadAndPanicRecovery(t: ^testing.Test) {
+	let once = Once[I64].New()
+	let failRes = recover {
+		once.GetOrInit(() => {
+			panic("init-failed")
+			0
+		})
+	}
+	let panicked = match failRes {
+		.Ok(_) => false
+		.Err(msg) => msg.Contains("init-failed")
+	}
+	t.Assert(panicked)
+	t.Assert(!once.IsInitialized())
+
+	// Must remain unlocked and retryable after recovered init panic
+	t.Equal(once.GetOrInit(() => 123), 123)
+	t.Assert(once.IsInitialized())
+	t.Equal(once.Get() ?? -1, 123)
+	t.Equal(once.GetOrInit(() => 456), 123)
+
+	let lz = Lazy[String].New(() => "imm-lazy")
+	t.Assert(!lz.IsInitialized())
+	t.Equal(lz.Get(), "imm-lazy")
+	t.Assert(lz.IsInitialized())
+	t.Equal(lz.Get(), "imm-lazy")
+}
+
+@Test
+fun TestWaitGroupMultiWaiterBroadcastAndReuse(t: ^testing.Test) {
+	let wg = WaitGroup.New()
+
+	// Negative delta must panic BEFORE mutating count and leave WaitGroup valid
+	let negRes = recover {
+		wg.Add(-1)
+		0
+	}
+	let gotNegPanic = match negRes {
+		.Ok(_) => false
+		.Err(msg) => msg.Contains("negative counter")
+	}
+	t.Assert(gotNegPanic)
+	wg.Wait()
+
+	// Generation 1: 4 concurrent waiters woken by generational Channel.Close broadcast
+	let ready = Channel[I64].New(4)
+	let released = box atomic.I64.New(0)
+	wg.Add(2)
+	var wi = 0
+	for wi < 4 {
+		let w = wg
+		let r = ready
+		let rel = released
+		_ = spawn {
+			_ = r <- 1
+			w.Wait()
+			_ = (*rel).FetchAdd(1)
+		}
+		wi += 1
+	}
+	var ri = 0
+	for ri < 4 {
+		_ = <-ready
+		ri += 1
+	}
+	wg.Done()
+	t.Equal((*released).Load(), 0)
+	wg.Done()
+	wg.Wait()
+
+	// Wait until all 4 waiters observe wakeup (Wait() returns)
+	let pauseCh = Channel[I64].New(1)
+	for (*released).Load() < 4 {
+		_ = pauseCh.RecvTimeoutMs(1)
+	}
+	t.Equal((*released).Load(), 4)
+
+	// Generation 2: reuse WaitGroup cleanly after 0 -> >0 transition
+	let gen2Sum = box atomic.I64.New(0)
+	wg.Add(3)
+	var ti = 0
+	for ti < 3 {
+		let w = wg
+		let s = gen2Sum
+		let addV = ti + 10
+		_ = spawn {
+			_ = (*s).FetchAdd(addV)
+			w.Done()
+		}
+		ti += 1
+	}
+	wg.Wait()
+	t.Equal((*gen2Sum).Load(), 33)
+}
+
+struct RwPair {
+	pub a: I64
+	pub b: I64
+}
+
+@Test
+fun TestRwLockConcurrentReadersAndExclusiveWriters(t: ^testing.Test) {
+	let rw = RwLock.New(RwPair{ a: 1; b: 1 })
+
+	t.Run("basic_guards", (st) => {
+		// 1. Multiple concurrent readers can hold Read() simultaneously; TryWrite() fails while read-locked
+		var r1 = rw.Read()
+		var r2 = rw.Read()
+		st.Equal((*r1.Get()).a, 1)
+		st.Equal((*r2.Get()).b, 1)
+		st.Assert(rw.TryWrite().IsNone(), "TryWrite must return None while readers hold lock")
+
+		// Double Close/Unlock on copied guard must be idempotent
+		var r1Copy = r1
+		r1.Close()
+		r1Copy.Close()
+		st.Assert(rw.TryWrite().IsNone(), "TryWrite must still return None while r2 holds read lock")
+		r2.Unlock()
+
+		// 2. Exclusive TryWrite succeeds once all readers release; TryRead/TryWrite fail while write-locked
+		if let .Some(wgGuard) = rw.TryWrite() {
+			var wg = wgGuard
+			defer { wg.Close() }
+			st.Assert(rw.TryRead().IsNone(), "TryRead must return None while write-locked")
+			st.Assert(rw.TryWrite().IsNone(), "TryWrite must return None while write-locked")
+			(*wg.Get()).a = 10
+			(*wg.Get()).b = 10
+		} else {
+			st.Fail("TryWrite should succeed when unlocked")
+		}
+	})
+
+	t.Run("parallel_readers", (st) => {
+		// 3. True parallel reader overlap: 4 readers enter simultaneously before any exits
+		let entered = box atomic.I64.New(0)
+		let gate = Channel[Unit].New(0)
+		let readerTasks: List[Task[I64]] = []
+		var ri = 0
+		for ri < 4 {
+			let l = rw
+			let ent = entered
+			let g = gate
+			readerTasks.Push(spawn {
+				l.WithRead((p) => {
+					_ = (*ent).FetchAdd(1)
+					_ = <-g
+					(*p).a + (*p).b
+				})
+			})
+			ri += 1
+		}
+		let spinPause = Channel[I64].New(1)
+		for (*entered).Load() < 4 {
+			_ = spinPause.RecvTimeoutMs(1)
+		}
+		var gc = gate
+		gc.Close()
+		var rSum = 0
+		for rt in readerTasks {
+			rSum += rt.Join()
+		}
+		st.Equal(rSum, 80)
+	})
+
+	t.Run("writer_preference", (st) => {
+		// 4. Writer preference: queued writer blocks new TryRead, then wakes queued readers after write finishes
+		var holdRead = rw.Read()
+		let writerStarted = Channel[Unit].New(1)
+		let writerDone = Channel[Unit].New(1)
+		let wTask = spawn {
+			_ = writerStarted.TrySend(.())
+			rw.WithWrite((p) => {
+				(*p).a = 55
+				(*p).b = 55
+			})
+			_ = writerDone.TrySend(.())
+			0
+		}
+		_ = <-writerStarted
+		let spinPause = Channel[I64].New(1)
+		_ = spinPause.RecvTimeoutMs(10)
+		// While writer is queued behind holdRead, TryRead must return None (writer preference)
+		st.Assert(rw.TryRead().IsNone(), "TryRead must yield to queued writer")
+		let queuedReader = spawn {
+			rw.WithRead((p) => (*p).a)
+		}
+		_ = spinPause.RecvTimeoutMs(10)
+		holdRead.Close()
+		_ = <-writerDone
+		_ = wTask.Join()
+		st.Equal(queuedReader.Join(), 55)
+		st.Equal(rw.WithRead((p) => (*p).a), 55)
+	})
+
+	t.Run("stress", (st) => {
+		// 5. Concurrent multi-writer + multi-reader stress verifying invariant (a == b)
+		let stressTasks: List[Task[Bool]] = []
+		var wi = 0
+		for wi < 4 {
+			let l = rw
+			stressTasks.Push(spawn {
+				var k = 0
+				for k < 50 {
+					l.WithWrite((p) => {
+						(*p).a += 1
+						(*p).b += 1
+					})
+					k += 1
+				}
+				true
+			})
+			wi += 1
+		}
+		var si = 0
+		for si < 4 {
+			let l = rw
+			stressTasks.Push(spawn {
+				var ok = true
+				var k = 0
+				for k < 100 {
+					let same = l.WithRead((p) => (*p).a == (*p).b)
+					if !same { ok = false }
+					k += 1
+				}
+				ok
+			})
+			si += 1
+		}
+		for stk in stressTasks {
+			st.Assert(stk.Join(), "RwLock invariant a == b violated")
+		}
+		st.Equal(rw.WithRead((p) => (*p).a), 255)
+		st.Equal(rw.WithRead((p) => (*p).b), 255)
+	})
+}
+
+@Test
+fun TestRwLockPanicRecoveryUnlock(t: ^testing.Test) {
+	let rw = RwLock.New(100)
+
+	let wPanic = recover {
+		rw.WithWrite((p) => {
+			*p = 200
+			panic("write-panic")
+		})
+	}
+	t.Assert(wPanic.IsErr())
+
+	// Write lock must have been released on panic
+	let rPanic = recover {
+		rw.WithRead((p) => {
+			let v = *p
+			if v == 200 {
+				panic("read-panic")
+			}
+			v
+		})
+	}
+	t.Assert(rPanic.IsErr())
+
+	// Read lock must have been released on panic, allowing exclusive write
+	let res = rw.WithWrite((p) => {
+		*p += 23
+		"val=" + I64ToString(*p)
+	})
+	t.Equal(res, "val=223")
+	t.Equal(rw.WithRead((p) => *p), 223)
+}
+
+let gDetachedTestWg = WaitGroup.New()
+
+@Test
+fun TestSpawnDetachedZeroCaptureWaitGroup(t: ^testing.Test) {
+	gDetachedTestWg.Add(4)
+	var i = 0
+	for i < 4 {
+		_ = spawn {
+			gDetachedTestWg.Done()
+		}
+		i += 1
+	}
+	gDetachedTestWg.Wait()
+	t.Assert(true)
+}

@@ -1,6 +1,6 @@
 # The Lin Programming Language Specification
 
-> **Status**: Draft (Lin `0.16.0-dev`) · **Authoritative**: [spec.md](spec.md) (Chinese) · **English Mirror**: This document  
+> **Status**: Draft (Lin `0.20.0-dev`) · **Authoritative**: [spec.md](spec.md) (Chinese) · **English Mirror**: This document  
 > **Related**: [Design Decisions & Rationale](decisions.md) · [Compiler Architecture](architecture.md) · [Roadmap](roadmap.md)
 
 This specification defines the lexical structure, grammar, and static and runtime semantics of the Lin programming language. It serves as the single reference for compiler implementations, standard library contracts, official documentation, and external tooling (parsers, formatters, LSP servers, and static analyzers). Design rationale and rejected alternatives live in [decisions.md](decisions.md); compiler internals and backend optimizations live in [architecture.md](architecture.md).
@@ -22,7 +22,7 @@ Lin is a statically typed, declarative, locally decidable application-level prog
 - **must / must not**: Mandatory rules; violations are compile-time errors or undefined behavior.
 - **may**: Optional behavior.
 - **Undefined behavior (UB)**: Triggered only by `unsafe` code or violated runtime preconditions; the compiler makes no guarantee about the result.
-- **Implementation note**: Callout blocks document notable behavior or known divergences in the `0.16.0-dev` reference compiler.
+- **Implementation note**: Callout blocks document notable behavior or known divergences in the `0.20.0-dev` reference compiler.
 
 ### 1.3 EBNF Notation
 
@@ -154,7 +154,7 @@ int_suffix  = "i8" | "i16" | "i32" | "i64" | "isize"
 - Decimal integers without `.`, `e`, or `E` may carry `f32` or `f64` (e.g., `1f32`), promoting them to float literals. Non-decimal integers cannot take float suffixes.
 - Unsuffixed integer literals default to `I64`; when an explicit integer expected type is present, they adapt to the target type with compile-time range checking.
 
-> **Implementation note (0.16.0-dev)**: `0b` and `0o` check `U64` overflow during lexing; `0x` retains raw text and is checked during semantic analysis/lowering.
+> **Implementation note (0.20.0-dev)**: `0b` and `0o` check `U64` overflow during lexing; `0x` retains raw text and is checked during semantic analysis/lowering.
 
 #### 2.7.2 Floating-Point Literals
 
@@ -251,17 +251,21 @@ A package is defined by `lin.toml`:
 - Local scope takes precedence over module and imported scopes.
 - Local `let`, `var`, and `const` may shadow outer locals and parameters. Duplicate binding names within a single `let` destructuring pattern are forbidden.
 
-> **Implementation note (0.16.0-dev)**:  
+> **Implementation note (0.20.0-dev)**:  
 > 1. Re-declaring `let`/`var`/`const` with the same name in the same block is currently permitted (`let`/`const` shadowing `var` removes mutability; exiting `{ ... }` blocks and `for ... in` loops restores outer bindings and mutability).  
 > 2. At module scope, aside from `def Type` / `def Type: Trait` (`SEM062`) and `enum(Int)` discriminants (`SEM075`), duplicate top-level declarations currently overwrite entries without an explicit error.
 
-### 3.6 Naming Conventions
+### 3.6 Naming and Receiver Conventions
 
 Casing follows syntactic role and does not change with `pub`:
 
 - **Types, `trait`s, `enum` variants, functions, and methods**: `PascalCase` (except private `@Extern` C symbol stubs).
 - **`struct` fields, parameters, local variables, and function-value bindings**: `camelCase`.
 - **Constants (`const`)**: `SCREAMING_SNAKE_CASE`.
+- **Acronyms and abbreviations**: Public identifiers use `PascalCase` for abbreviations (`Fs`, `Os`, `Io`, `Ip`, `Url`, `Utf8`, `Ascii`, `Http`, `Tcp`, `Udp`, `Dns`, `Gc`, `Cpu`, `Crc`, `Sha`, `Fnv`, `Irq`, `Eof`, `Wasi`, `Ios`, `Ohos`), except C ABI scalar prefixes `C*` (`CChar`, `CInt`, `CVoid`, `CFunc`, `CStr`) and compiler-builtin `BuildTarget.*` / `TargetOS` (`.MacOS`, `.FreeBSD`).
+- **Receiver convention (`self` vs `var self`)**:
+  - Read-only methods and GC heap-handle types whose outer handle fields are not reassigned (`List.Push`, `Map.Set`, `std.sync.{Once, Lazy, WaitGroup, RwLock}`) take `self`.
+  - Methods that mutate value fields in place, advance cursors, write to backing buffers, perform state transitions/idempotent close, or operate on value types embedding atomic cells in place (`Close.Close`, `List.Pop`, `List.Set`, `io.Reader.Read`, `io.Writer.Write`, `std.bytes.Buffer` I/O, and `core.sync.{SpinLock, OnceFlag}`) take `var self`.
 
 ---
 
@@ -296,7 +300,7 @@ Thus `?T ! E` parses as `(?T) ! E`, `T ! ?E` as `T ! (?E)`, and `(A) -> B ! C` a
 - **Floating-point**: `F32` (IEEE-754 binary32), `F64` (IEEE-754 binary64).
 - **Character**: `Char` (32-bit Unicode scalar value).
 - **Unit**: `Unit` (sole value `.()` / `.{}`).
-- **C ABI types** (`std.ffi`): `CVoid`, `CChar`, `CShort`, `CUShort`, `CInt`, `CUInt`, `CLong`, `CULong`, `CLongLong`, `CULongLong`, `CSize`, `CSSize` (mapped to native target ABI width).
+- **C ABI types** (`core.ffi`): `CVoid`, `CChar`, `CShort`, `CUShort`, `CInt`, `CUInt`, `CLong`, `CULong`, `CLongLong`, `CULongLong`, `CSize`, `CSSize` (mapped to native target ABI width).
 
 ### 4.3 `String`
 
@@ -351,7 +355,7 @@ TupleVariant = "(" [ Type { "," Type } [ "," ] ] ")" .
 
 | Type | Size (64-bit) | `None` Encoding | FFI-safe |
 |---|---|---|---|
-| `?*T` / `?ffi.CFunc[F]` | 8 bytes | Null pointer `0` | Yes |
+| `?*T` / `?core.ffi.CFunc[F]` | 8 bytes | Null pointer `0` | Yes |
 | `?^T` / managed container handles | 8 bytes | Null pointer `0` | No |
 | `?String` / `?Slice[T]` | 16 bytes | `len = -1` | No |
 | `?dyn Trait` | 16 bytes | Null `vtable` pointer `0` (`data` zeroed) | No |
@@ -363,8 +367,8 @@ TupleVariant = "(" [ Type { "," Type } [ "," ] ] ")" .
 ### 4.8 References, Pointers, and Function Types
 
 - **GC-managed reference `^T`**: Non-null reference to a GC heap object created via `box Expr`. Supports single-level automatic dereferencing (`StripRef`) for field access and method calls. `def ^T` and pointer arithmetic are forbidden.
-- **Unmanaged raw pointer `*T`**: Non-null raw pointer (nullable form `?*T`), never scanned by GC, with zero methods. `*Unit` and `*ffi.CVoid` correspond to C `void*`.
-- **C function pointer `ffi.CFunc[F]`**: Constructed via `ffi.CFunc.Of(MyFn)`, nullable form `?ffi.CFunc[F]`, invoked inside `unsafe`.
+- **Unmanaged raw pointer `*T`**: Non-null raw pointer (nullable form `?*T`), never scanned by GC, with zero methods. `*Unit` and `*core.ffi.CVoid` correspond to C `void*`.
+- **C function pointer `core.ffi.CFunc[F]`**: Constructed via `core.ffi.CFunc.Of(MyFn)`, nullable form `?core.ffi.CFunc[F]`, invoked inside `unsafe` (also provides `Addr(self) -> USize` and compile-time NUL-terminated literal `core.ffi.CStr(s)`).
 - **Function and closure types**: `(P1, P2) -> Ret`. Parameters may carry `var` (e.g., `(var I64) -> Unit`), distinct from non-`var` signatures. Closures are GC-managed and share the same function type.
 
 ### 4.9 `trait` and `dyn Trait`
@@ -424,7 +428,7 @@ Every valid `expr as T` is a pure value or bit-pattern conversion; it **never ac
 | Integer (`<Int>`) | `Bool` | **Forbidden** | Write `x != 0` (`SEM050`) |
 | `Char` | Integer (`<Int>`) | `c as T` | Reads `U32` Unicode scalar value and truncates/zero-extends (e.g. `U32`, `I64`, `U8`) |
 | `U8` | `Char` | `b as Char` | `0..255` are always valid Unicode scalars |
-| Other integers | `Char` | `Char.FromCode(n)` | `as` forbidden (`SEM050`); returns `?Char` (`std.strings`) |
+| `U32` (or integer cast `as U32`) | `Char` | `Char.FromCode(n)` | `as` forbidden (`SEM050`); returns `?Char` (`std.strings`) |
 | Fieldless `enum` | Integer (`<Int>`) | `e as T` | Extracts discriminant with two's-complement truncation/extension (e.g. `U32`, `I64`) |
 | Integer (`<Int>`) | `?enum(Int)` | `E.FromRaw(n)` | `as` forbidden; checked constructor returning `?E` |
 | Payload `enum` / `struct` | Integer (`<Int>`) | **Forbidden** | Use `match` or field access (`SEM050`) |
@@ -437,10 +441,10 @@ Every valid `expr as T` is a pure value or bit-pattern conversion; it **never ac
 | Lvalue (stack var/field/array element) | `*T` | `unsafe &x` | Zero-allocation address, valid for current stack frame only |
 | `^T` / `String` / `List[T]` / `Slice[T]` | `*...` | `fixed (x) { unsafe x.AsPtr() }` | Managed objects and slices require both `fixed` and `unsafe` |
 | `Array[T, N]` | `Slice[T]` | `arr.AsSlice()` | Zero-copy view, `@NoGC`-safe |
-| `String` | `*U8` (NUL-terminated) | `unsafe ffi.ToCString(s)` | Heap-allocated copy with `\0`; requires `unsafe Free` |
-| `*U8` / `*CChar` | `String` | `unsafe ffi.StringFromC(p)` | Copies into GC-managed `String` |
+| `String` | `?*U8` (NUL-terminated) | `std.ffi.ToCString(s)` | Heap-allocated copy with `\0` (`.None` on `\0` or OOM); free with `unsafe std.alloc.Free` |
+| `*U8` / `*CChar` | `String` | `unsafe std.ffi.StringFromC(p)` | Copies into GC-managed `String` |
 | Scalar | `String` | `x.ToString()` / `I64ToString` | No implicit `ToString` |
-| `String` | `I64` / `U64` / `F64` | `I64.Parse(s)`, etc. | Returns `?T` (`std.strings`) |
+| `String` | `I64` / `U64` / `F64` | `I64.Parse(s)`, etc. | Strict parse returning `?T` (`std.strings`, no implicit `Trim()`) |
 
 ### 5.4 `?.`, `?[i]`, `??`, and `try`
 
@@ -458,7 +462,7 @@ Every valid `expr as T` is a pure value or bit-pattern conversion; it **never ac
 |---|---|---|---|
 | `const` | Top-level, `def`, local | Compile-time constant | Scalar or `String` (omit `=` with `@Embed`); local integer `const` requires constant initializer (`SEM072`) |
 | `let` | Local | Runtime immutable | Forbids reassignment and mutating value fields/elements (`SEM016`); `let _ = expr` forbidden (`SEM070`); supports irrefutable destructuring `let .(a, b)` / `let .{ x }` / `let [a, b]` (`Array[T, N]` only) |
-| `let` | Module top-level | Non-rebindable | Thread-safe sync types only (`core.atomic.*`, `Mutex[T]`, `Channel[T]`, `SpinLock`, `OnceFlag`, `Once[T]`, `WaitGroup`, or structs thereof; otherwise `SEM047`) |
+| `let` | Module top-level | Non-rebindable | Thread-safe sync types only (`core.atomic.*`, `Mutex[T]`, `Channel[T]`, `SpinLock`, `OnceFlag`, `Once[T]`, `Lazy[T]`, `WaitGroup`, `RwLock[T]`, or structs thereof; otherwise `SEM047`) |
 | `var` | Local | Runtime mutable | **Bare `var` forbidden at module top level** |
 | `unsafe var` | Module top-level | Runtime mutable | Read/write requires `unsafe` (`SEM040`); accepts `@ThreadLocal` |
 
@@ -677,7 +681,7 @@ SelectArm  = "_" Block
 ### 9.4 Atomics and Data Races
 
 - `core.atomic` provides `Bool`, `I32`, `U32`, `I64`, `U64`, `Ptr[T]`, and `Fence()` with interior mutability and cross-thread synchronization.
-- Safe lazy global initialization uses `std.sync.Once[T]`; ordinary mutable global state must be `unsafe var` (optionally `@ThreadLocal`).
+- Safe lazy global initialization uses `std.sync.Once[T]` / `Lazy[T]` (`self` receiver); `@NoGC`/bare-metal multi-core contexts use `core.sync.{SpinLock, OnceFlag}` (in-place atomic value structs whose mutating methods and `OnceFlag.Abort` take `var self` — never copy by value after construction, and pair `TryBegin()` with `defer { once.Abort() }`); ordinary mutable global state must be `unsafe var` (optionally `@ThreadLocal`).
 - Concurrent unsynchronized accesses to the same memory location where at least one is a write constitute a data race; data races in `unsafe` or shared mutable raw memory are undefined behavior.
 
 ---
@@ -714,7 +718,7 @@ The following trigger undefined behavior (only reachable when `unsafe` operation
 - `@Extern("symbol", lib: "...")` declares an external C symbol and optional library; implies `@NoGC` and caller-side `unsafe`.
 - `@Export("symbol")` exports a C-visible symbol (the symbol name must be pure ASCII); forbidden on generic functions, `def` methods, bodyless functions, or combined with `@Extern` (`SEM060`).
 - `@ReprC` applies to `struct` (all fields must be FFI-safe) and fieldless `enum(Int)` (must declare an integer base type); otherwise `SEM042`.
-- **FFI-safe types**: fixed-width integers/`ISize`/`USize`/`std.ffi` C integers, `F32`/`F64`, `Bool`, `Unit`/`CVoid`, `*T`, `?*T`, `CFunc[F]`, `?CFunc[F]`, `@ReprC struct`, `@ReprC enum(Int)`, and `Array[T, N]` of FFI-safe elements. Non-FFI-safe types in `@Extern`/`@Export` signatures, C varargs, or exported globals report `SEM043`.
+- **FFI-safe types**: fixed-width integers/`ISize`/`USize`/`core.ffi` C integers, `F32`/`F64`, `Bool`, `Unit`/`CVoid`, `*T`, `?*T`, `CFunc[F]`, `?CFunc[F]`, `@ReprC struct`, `@ReprC enum(Int)` (e.g., `std.ffi.GcHandle`), and `Array[T, N]` of FFI-safe elements. Non-FFI-safe types in `@Extern`/`@Export` signatures, C varargs, or exported globals report `SEM043`.
 
 ### 10.4 Inline Assembly and Low-Level Primitives
 
@@ -722,14 +726,14 @@ The following trigger undefined behavior (only reachable when `unsafe` operation
 - `SizeOf[T]()` and `AlignOf[T]()` are safe, `@NoGC` compile-time layout primitives.
 - `VolatileRead` / `VolatileWrite` perform volatile memory access (require `unsafe`).
 - `@Align(N)` (`N` positive power of 2, `SEM065`) sets alignment; `@Section(".name")` (must start with `.`, `SEM065`) places symbols in a section; `@Used` prevents DCE pruning of unreferenced functions/methods/globals; `@Packed` removes inter-field padding and sets default alignment to 1 (dereferencing a raw pointer taken to an unaligned field is UB; use `core.mem.ReadUnaligned`/`WriteUnaligned`); `@Union` defines an untagged union `struct` (all fields at offset 0, forbids GC pointers or empty structs `SEM042`, literal initializes at most 1 field, no `==`/`!=`, reading a field requires `unsafe` `SEM040`, writing is safe); `@Interrupt("vector")` (`String`, e.g., `@Interrupt("SysTick")`, `@Interrupt("IRQ0")`) marks a `() -> Unit` interrupt handler implying `@NoGC` (`SEM066`).
-- `core.mem` provides `unsafe` low-level primitives: `Uninit[T]()` (skips stack zeroing; rejects types containing GC pointers `SEM041`; reading unwritten bytes is UB), `BitCast[To, From](val)` (compile-time equal-size check `SEM010`), `ReadUnaligned[T](ptr)`, and `WriteUnaligned[T](ptr, val)` (byte-wise load/store for unaligned addresses or `@Packed` fields).
+- `core.mem` (a zero-import leaf module) provides `Copy`/`Move`/`Set`/`Zero`/`Equal` (8-byte `U64` word loops), `CheckedAlignUp`/`IsPowerOfTwo`, and `unsafe` low-level primitives: `Uninit[T]()` (skips stack zeroing; rejects types containing GC pointers `SEM041`; reading unwritten bytes is UB), `BitCast[To, From](val)` (compile-time equal-size check `SEM010`), `ReadUnaligned[T](ptr)`, and `WriteUnaligned[T](ptr, val)` (byte-wise load/store for unaligned addresses or `@Packed` fields).
 - Builtin `Unreachable()` must be called inside `unsafe` (`SEM040`), diverges semantically (satisfies `@NoReturn` and branch convergence), and lowers to `IrTerm.Unreachable`; executing it at runtime is UB.
 
 ### 10.5 `@NoGC` and `bare` Mode
 
 - **`@NoGC` (`SEM041`)**: Function/method `@NoGC` and `@file:NoGC` (implied by `@Bare`, `@PanicHandler`, `@Interrupt`, `@Naked`, `@Extern`) forbid GC heap allocations and calling non-`@NoGC` functions/methods:
   - Forbidden: `box`, closures, `spawn`, string interpolation, string `+`, GC collection/map literals (`List`/`Set`/`Map`), `dyn Trait` boxing, and allocating APIs (`I64ToString`, `StringBuilder`, `Mutex.New`, `List.Push`, `Map.Set`, `Set.Add`, `Seq`, `String.Chars`, etc.).
-  - Allowed: value types `?T` / `T ! E`, `try`, `match`, `defer`, `recover`, `Array[T, N]`, `Slice[T]` literals, `b"..."`, static generics `[T]`, `*T`, and `std.alloc`.
+  - Allowed: value types `?T` / `T ! E`, `try`, `match`, `defer`, `recover`, `Array[T, N]`, `Slice[T]` literals, `b"..."`, static generics `[T]`, `*T`, `core.*` (including `core.ffi`, `core.alloc`, `core.sort`), and `@NoGC` helpers in `std.alloc`.
 - **`bare` mode**: Package `bare = true` / CLI `--bare` (and `none` / `freestanding` targets) implies `@NoGC`, omits GC and scheduler linking, disables runtime builtins `Print`/`Println`/`Assert` (`SEM065`), and forbids depending on non-`bare` external packages (`PKG010`; `core.*` is always allowed).
 
 ---
@@ -809,7 +813,7 @@ AttrArg  = [ ident ":" ] Expr .
 `@Embed("path")` or `@Embed("path", optional: true)` attaches to a top-level `const` (omitting `=`). Paths are relative to the source file; empty, absolute, and `..` paths are rejected (`SEM065`). Pruned `@When` branches are not read from disk.
 
 - **Single file**: binds to `String` or `Slice[U8]` (placed in `.rodata`; works in `bare` mode).
-- **Directory / glob**: binds to `core.embed.FS` (e.g., `@Embed("assets/**/*.txt")`), a zero-GC read-only index block.
+- **Directory / glob**: binds to `core.embed.Fs` (e.g., `@Embed("assets/**/*.txt")`), a zero-GC read-only LEF2 binary archive in `.rodata` (`Len`/`IsEmpty`/`Has`/`Get`/`GetString`/`PathBytesAt`).
 
 ### 11.5 Source Generator Contract
 
@@ -836,13 +840,22 @@ Code generation runs as standalone pure-Lin subprocesses registered under `[[gen
 - **Bounds checks**: Out-of-bounds indexing or slicing on `Array`, `Slice`, `List`, and `String` triggers `lin_panic`.
 - **Floating-point**: Follows IEEE-754 (`F32` / `F64`).
 
-### 12.3 Core Standard Library Contracts (Summary)
+### 12.3 Core and Standard Library Contracts (Summary)
 
-The following types from `core` / `std` integrate directly with language syntax (see the online API Docs for full APIs):
+The following types and packages from `core` / `std` integrate directly with language syntax (see the online API Docs for full APIs):
 
-- `List[T]`, `Map[K, V]`, `Set[T]` (lightweight value handles with reference semantics; keys require `Eq` + `Hash`)
-- `Iter[T]`, `Seq[T]`, `MutSeq[T]`, `Close`, `ToString`, `Eq`, `Ord`, `Hash`
-- `core.atomic.*`, `core.arch`, `core.mmio`, `core.embed.FS`, `std.alloc` (`Allocator`, `Alloc`/`TryAlloc`/`Free`), `std.sync`, `std.ffi`, `std.testing`
+- **Language-integrated core types**: `List[T]`, `Map[K, V]`, `Set[T]` (lightweight value handles with reference semantics; keys require `Eq` + `Hash`), `StringBuilder`, `Seq[T]`, `MutListView[T]`, `Iter[T]`, `ReadSeq[T]`, `MutSeq[T]: ReadSeq[T]`, `Close`, `ToString`, `Eq`, `Ord`, `Hash` (`Ordering`/`TargetOS`/`TargetArch`/`BuildMode` implement `@NoGC Hash`).
+- **`core.*` (zero-OS, zero-GC, `--bare` and WASM compatible)**:
+  - `core.ffi` (`CChar`..`CVoid`, `CFunc[F]`, `CStr`), `core.alloc` (`Allocator`, `FixedBufferAllocator`, `TryAllocOne`/`TryAllocArray`/`FreeOne`/`FreeArray`), `core.sort` (closure-free `@NoGC` iterative Introsort and binary search: `IsSorted*`/`BinarySearch*` over `ReadSeq[T]`, `Sort*`/`Reverse` over `MutSeq[T]`, replacing removed `std.prelude.SortRange`).
+  - `core.embed.Fs` (`@Embed` read-only LEF2 archive), `core.bits` (SWAR bit counts, LE/BE endian read/write, `Checked*`/`Saturating*` integer arithmetic), `core.math` (unified `@NoGC` IEEE-754 `ParseF64`/`FormatF64` kernel and WASM32-trap-safe math functions), `core.mem`, `core.fmt` (`ByteWriter`, `FixedBuf`, and `WriteString` replacing `WriteStr`), `core.sync` (`SpinLock`, `OnceFlag`, keeping `var self` + `Abort(var self)`), `core.atomic`, `core.arch`, `core.mmio` (8/16/32/64-bit `Reg*`/`RoReg*`/`WoReg*`, `FromAddr`), `core.buf` (`RingBuf`, `FixedVec[T]: MutSeq[T]`), `core.simd` (operator traits), and `core.hint`.
+- **`std.*` (application-level standard library; read-only byte inputs take `Slice[U8]`, lengths/indices use `I64`, structured errors replace `! String` and sentinels; `std.cli` and `std.log` removed in `0.20.0`)**:
+  - `std.prelude`: `List.Pop(var self) -> ?T`, `List.{AsSlice, Cap}`, `*.IsEmpty()`, `{List, Map, Set, StringBuilder}.{WithCapacity, Reserve, Clear}`, `StringBuilder.AppendSlice(Slice[U8])`, `String.FromBytes(Slice[U8])`, `String.Chars()`, `Mutex.With[R](self, (^T) -> R) -> R` (`SortRange` removed).
+  - `std.strings`: `Char.FromCode(U32) -> ?Char`; strict scalar `Parse(String) -> ?T` (no implicit `Trim()`); `IndexOf`/`LastIndexOf -> ?I64`, `ToAsciiLower`/`ToAsciiUpper`, `String.Join(Slice[String], sep)`, `Split("")` by UTF-8 codepoints.
+  - `std.io` & `std.bytes`: `IoError`/`IoErrorKind: Hash`, `Reader`/`Writer`/`Flush`/`Seeker`/`SeekFrom`, `BufReader`/`BufWriter`/`LimitReader`; `std.bytes` provides symmetric `Slice[U8]` algorithms and an auto-compacting `Buffer: io.Reader, io.Writer, fmt.ByteWriter, ToString` backed by `core.mem.Move`.
+  - `std.runtime`: split by capability bit into `gc.lin` (`HAS_GC`: `GcCollect()`, `GcStats: ToString`, `ReadGcStats()`, heap profiling) and `sched.lin` (`HAS_THREADS`: `Yield`, `Blocking`, `DumpTasks`, `WaitSlot: Close`, CPU profiling); `CollectCpuProfile` removed.
+  - `std.fs`, `std.os` & `std.process`: `std.fs` provides `ReadBytes`, `WriteBytes(path, Slice[U8])`, `IsDir`, `Lstat`, `File.{Seek, Sync, ReadAllString, WriteString -> Unit ! IoError}`, and non-symlink-following `RemoveAll`; `std.os` provides `HostOs`, `TempDir`, `Executable`, `ReadStdinLine -> ?String ! IoError`, `Stdin`/`Stdout`/`Stderr` (`Flush`, `RunCmd` removed); `std.process` provides `Command.{EnvRemove, EnvClear}` and `Output.IsSuccess`.
+  - `std.net` & `std.http`: `std.net` unifies `! io.IoError`, `time.Duration`, `FooWith(opts)`, `Shutdown`/`LocalAddr`/`PeerAddr`, Windows UDP IOCP, and pure-Lin DNS; `std.http` is a pure HTTP/1.1 stack (no `curl` or pprof) providing `HttpError`, `Transport`/`HttpTransport`, `Request`/`Response` (`Header`/`SetHeader`/`RemoveHeader`), `ResponseStream: io.Reader, Close`, and concurrent Keep-Alive `Server` (`Bind`/`Serve`/`Close`).
+  - `std.json`, `std.encoding`, `std.hash`, `std.rand`, `std.sync`, `std.time`, `std.ffi`, `std.alloc`, `std.testing`, `std.hot`: `std.json` uses `JsonValue.Obj(Map[String, JsonValue])`, `JsonError`, strict defaults (`allowDuplicateKeys: false`, `maxDepth: 128`), and `ParseWith`/`StringifyWith`/`TryStringifyWith`; `std.encoding` provides `EncodingError`, strict RFC 4648 Base64, and RFC 3986 URL + `FormUrl*`; `std.hash` provides `@NoGC` `Fnv1a64`/`Crc32` and `Sha256(Slice[U8]) -> Array[U8, 32]`/`Sha256Hasher`; `std.rand` separates `@NoGC` `Rng` (`FromSeed`/`NextRange`) from `AppendRandomBytes`; `std.sync` provides `Once`/`Lazy`/`WaitGroup`/`RwLock[T]` (`self` receivers; guards take `var self` on `Unlock`/`Close`); `std.time` (`Duration`/`Instant`/`SystemTime: Hash` and `Channel`/`Receiver.RecvTimeout(Duration)`); `std.ffi` (`ToCString -> ?*U8`, `GcHandle` `FromRaw`/`ToRaw`/`Close`); `std.alloc` (`SystemAllocator`/`ArenaAllocator`/`PoolAllocator: core.alloc.Allocator`, `TryAllocUninit`); `std.testing` (`AssertOk`/`AssertErr`/`AssertSome`/`AssertNone`); `std.hot` (`runtime/hot/` RCU VM facade, `OnReload((HotReport) -> Unit)`).
 
 ---
 

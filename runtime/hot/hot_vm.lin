@@ -1,0 +1,1694 @@
+//! Lock-free RCU snapshot manager, bytecode VM interpreter, and `@Export` C ABI hooks
+//! for `.lbc` hot-update patches.
+//!
+//! Isolated from `LoadPureRuntimeFiles` (`isRuntimeMode = false`).
+
+@file:When(BuildTarget.HAS_GC)
+
+import core.atomic
+import core.mem
+import core.ffi
+
+const HOT_VT_MAGIC: I64 = 0x4C485654 // "LHVT"
+const HOT_MAX_STEPS: I64 = 50000000
+
+@When(BuildTarget.POINTER_WIDTH < 64)
+const HOT_PTR_SIZE: I64 = 4
+
+@When(BuildTarget.POINTER_WIDTH >= 64)
+const HOT_PTR_SIZE: I64 = 8
+
+@ReprC
+struct RtHotString {
+	pub data: ?*U8
+	pub len: I64
+}
+
+@Extern("lin_gc_pin_global_root")
+unsafe fun lin_gc_pin_global_root(ptr: *CVoid)
+
+@Extern("lin_rt_gc_alloc_bytes")
+unsafe fun lin_rt_gc_alloc_bytes(sz: CSize) -> *CVoid
+
+@When(BuildTarget.HAS_THREADS)
+@Extern("lin_sched_yield")
+unsafe fun lin_hot_sched_yield()
+
+@When(!BuildTarget.HAS_THREADS)
+fun lin_hot_sched_yield() {}
+
+// --- Baseline Metadata Tables (populated at startup by `--hot-update`) ---
+
+unsafe var gHotAbiHashPtr: ?*U8 = .None
+unsafe var gHotAbiHashLen: I64 = 0
+unsafe var gHotPatchTablePtr: ?*U64 = .None
+unsafe var gHotFuncCount: I64 = 0
+unsafe var gHotAotAddrsPtr: ?*U64 = .None
+unsafe var gHotAotCount: I64 = 0
+unsafe var gHotGlobalAddrsPtr: ?*U64 = .None
+unsafe var gHotGlobalCount: I64 = 0
+
+// --- Immutable RCU Module Snapshot + Single Pinned HotStateBox Root ---
+
+struct HotModuleSnapshot {
+	pub hasModule: Bool
+	pub patchId: U64
+	pub mod: RtLbcModule
+	pub funcIdToBcIdx: Map[I64, I64]
+	pub patchMem: List[U8]
+	pub globalMemAddrs: List[I64]
+	pub globalIsHost: List[Bool]
+	pub rtStrings: List[RtHotString]
+	pub rtStringsPtr: I64
+	pub vtableStore: List[List[I64]]
+	pub vtableAddrs: List[I64]
+}
+
+struct HotStateBox {
+	pub activeSnap: ^HotModuleSnapshot
+	pub snapPtr: atomic.Ptr[HotModuleSnapshot]
+	pub retiredSnaps: List[^HotModuleSnapshot]
+	pub cReloadCb: ?ffi.CFunc[(U64, I64) -> Unit]
+}
+
+fun EmptySnapshot() -> HotModuleSnapshot {
+	HotModuleSnapshot{
+		hasModule: false
+		patchId: 0 as U64
+		mod: RtLbcModule{
+			patchId: 0 as U64
+			baselineAbiHash: ""
+			strings: []
+			aotImports: []
+			globals: []
+			patchTypes: []
+			funcs: []
+		}
+		funcIdToBcIdx: [:]
+		patchMem: []
+		globalMemAddrs: []
+		globalIsHost: []
+		rtStrings: []
+		rtStringsPtr: 0
+		vtableStore: []
+		vtableAddrs: []
+	}
+}
+
+unsafe var gHotStateInit: atomic.I64 = atomic.I64.New(0)
+unsafe var gHotStatePtr: atomic.Ptr[HotStateBox] = atomic.Ptr[HotStateBox].Null()
+unsafe var gHotActiveDispatchers: atomic.I64 = atomic.I64.New(0)
+
+@When(BuildTarget.HAS_THREADS)
+let gHotWriterLock: Mutex[Bool] = Mutex[Bool].New(false)
+
+@When(BuildTarget.HAS_THREADS)
+fun WithHotWriterLock(f: () -> Unit) {
+	gHotWriterLock.With((_) => {
+		f()
+	})
+}
+
+@When(!BuildTarget.HAS_THREADS)
+fun WithHotWriterLock(f: () -> Unit) {
+	f()
+}
+
+fun HotState() -> *HotStateBox {
+	unsafe {
+		if gHotStateInit.Load() == 2 {
+			if let .Some(raw) = gHotStatePtr.Load() {
+				return raw
+			}
+		}
+		if gHotStateInit.CompareExchange(0, 1) {
+			let snap = box EmptySnapshot()
+			var snapRaw: ?*HotModuleSnapshot = .None
+			fixed (snap) {
+				snapRaw = .Some(snap.AsPtr())
+			}
+			var initSnapPtr: atomic.Ptr[HotModuleSnapshot] = atomic.Ptr.Null()
+			initSnapPtr.Store(snapRaw)
+			let b = box HotStateBox{
+				activeSnap: snap
+				snapPtr: initSnapPtr
+				retiredSnaps: []
+				cReloadCb: .None
+			}
+			fixed (b) {
+				let raw = b.AsPtr()
+				lin_gc_pin_global_root((raw as *CVoid))
+				gHotStatePtr.Store(.Some(raw))
+			}
+			atomic.Fence()
+			gHotStateInit.Store(2)
+			match gHotStatePtr.Load() {
+				.Some(raw) => return raw
+				.None => panic("hot: failed to initialize state")
+			}
+		}
+		for gHotStateInit.Load() != 2 {
+			lin_hot_sched_yield()
+		}
+		match gHotStatePtr.Load() {
+			.Some(raw) => raw
+			.None => panic("hot: state initialization failed")
+		}
+	}
+}
+
+// --- Native Baseline Registration ---
+
+@Export("lin_hot_register_baseline_desc")
+unsafe fun LinHotRegisterBaselineDesc(desc: ?*U64) {
+	if let .Some(d) = desc {
+		unsafe {
+			let abiRaw = *(d + 0)
+			let abiPtr: ?*U8 = if abiRaw != (0 as U64) { .Some((abiRaw as USize) as *U8) } else { .None }
+			let abiLen = (*(d + 1)) as I64
+			let patchRaw = *(d + 2)
+			let patchTbl: ?*U64 = if patchRaw != (0 as U64) { .Some((patchRaw as USize) as *U64) } else { .None }
+			let hotCnt = (*(d + 3)) as I64
+			let aotRaw = *(d + 4)
+			let aotTbl: ?*U64 = if aotRaw != (0 as U64) { .Some((aotRaw as USize) as *U64) } else { .None }
+			let aotCnt = (*(d + 5)) as I64
+			let globRaw = *(d + 6)
+			let globTbl: ?*U64 = if globRaw != (0 as U64) { .Some((globRaw as USize) as *U64) } else { .None }
+			let globCnt = (*(d + 7)) as I64
+			LinHotRegisterBaseline(abiPtr, abiLen, patchTbl, hotCnt, aotTbl, aotCnt, globTbl, globCnt)
+		}
+	}
+}
+
+@Export("lin_hot_register_baseline")
+unsafe fun LinHotRegisterBaseline(abiHashPtr: ?*U8, abiHashLen: I64, patchTable: ?*U64, hotCount: I64, aotAddrs: ?*U64, aotCount: I64, globAddrs: ?*U64, globCount: I64) {
+	unsafe {
+		gHotAbiHashPtr = abiHashPtr
+		gHotAbiHashLen = abiHashLen
+		gHotPatchTablePtr = patchTable
+		gHotFuncCount = hotCount
+		gHotAotAddrsPtr = aotAddrs
+		gHotAotCount = aotCount
+		gHotGlobalAddrsPtr = globAddrs
+		gHotGlobalCount = globCount
+		atomic.Fence()
+	}
+}
+
+fun MatchesBaselineAbiHash(candidate: String) -> Bool {
+	unsafe {
+		if gHotAbiHashLen <= 0 || candidate.Len() == 0 {
+			return false
+		}
+		let abiPtr = match gHotAbiHashPtr {
+			.Some(p) => p
+			.None => return false
+		}
+		if candidate.Len() != gHotAbiHashLen {
+			return false
+		}
+		var i = 0
+		for i < gHotAbiHashLen {
+			if candidate.ByteAt(i) != *(abiPtr + i) {
+				return false
+			}
+			i += 1
+		}
+		true
+	}
+}
+
+// --- Memory & GC Allocation Helpers ---
+
+fun AllocGcBytes(size: I64) -> I64 {
+	let sz = if size > 0 { ((size + 7) / 8) * 8 } else { 8 }
+	unsafe {
+		let p = lin_rt_gc_alloc_bytes(sz as CSize)
+		if (p as USize) != (0 as USize) {
+			mem.Zero(p as *U8, sz)
+		}
+		(p as USize) as I64
+	}
+}
+
+fun AllocStringBytes(s: String) -> *U8 {
+	unsafe {
+		let n = s.Len()
+		let p = lin_rt_gc_alloc_bytes((n + 1) as CSize) as *U8
+		if n > 0 {
+			fixed (s) {
+				mem.Copy(p, s.AsPtr(), n)
+			}
+		}
+		*(p + n) = 0 as U8
+		p
+	}
+}
+
+fun ReadAnyMem(addr: I64, size: I64) -> I64 {
+	if (addr as USize) == (0 as USize) { return 0 }
+	let n = if size > 8 { 8 } else if size <= 0 { 1 } else { size }
+	unsafe {
+		let p = (addr as USize) as *U8
+		var v: U64 = 0 as U64
+		var i = 0
+		for i < n {
+			v = v | ((*(p + i) as U64) << ((i * 8) as U64))
+			i += 1
+		}
+		v as I64
+	}
+}
+
+fun WriteAnyMem(addr: I64, size: I64, val: I64) {
+	if (addr as USize) == (0 as USize) { return }
+	let n = if size > 8 { 8 } else if size <= 0 { 1 } else { size }
+	unsafe {
+		let p = (addr as USize) as *U8
+		var i = 0
+		for i < n {
+			*(p + i) = ((val >> (i * 8)) & 0xFF) as U8
+			i += 1
+		}
+	}
+}
+
+fun CopyAnyMem(dstAddr: I64, srcAddr: I64, size: I64) {
+	if size <= 0 || (dstAddr as USize) == (0 as USize) || (srcAddr as USize) == (0 as USize) { return }
+	unsafe {
+		mem.Copy((dstAddr as USize) as *U8, (srcAddr as USize) as *U8, size)
+	}
+}
+
+fun ZeroAnyMem(dstAddr: I64, size: I64) {
+	if size <= 0 || (dstAddr as USize) == (0 as USize) { return }
+	unsafe {
+		mem.Zero((dstAddr as USize) as *U8, size)
+	}
+}
+
+fun ExtractStringAt(snap: *HotModuleSnapshot, addr: I64) -> String {
+	if (addr as USize) == (0 as USize) { return "hot: panic" }
+	unsafe {
+		if addr >= 0 && addr < (*snap).mod.strings.Len() {
+			return (*snap).mod.strings[addr]
+		}
+		let dataPtrRaw = ReadAnyMem(addr, HOT_PTR_SIZE)
+		let slen = ReadAnyMem(addr + 8, 8)
+		if (dataPtrRaw as USize) == (0 as USize) || slen <= 0 || slen > 16777216 {
+			return ""
+		}
+		let p = (dataPtrRaw as USize) as *U8
+		let sb = StringBuilder.New()
+		var i = 0
+		for i < slen {
+			sb.AppendByte(*(p + i))
+			i += 1
+		}
+		sb.Build()
+	}
+}
+
+// --- Static Zero-JIT AOT Invoke Thunk (0..16 args + Float ABI) ---
+
+fun InvokeAotIntArgs(addr: U64, args: List[I64]) -> I64 {
+	unsafe {
+		let n = args.Len()
+		let u = addr as USize
+		if n == 0 {
+			let f = u as ffi.CFunc[() -> I64]
+			return f()
+		} else if n == 1 {
+			let f = u as ffi.CFunc[(I64) -> I64]
+			return f(args[0])
+		} else if n == 2 {
+			let f = u as ffi.CFunc[(I64, I64) -> I64]
+			return f(args[0], args[1])
+		} else if n == 3 {
+			let f = u as ffi.CFunc[(I64, I64, I64) -> I64]
+			return f(args[0], args[1], args[2])
+		} else if n == 4 {
+			let f = u as ffi.CFunc[(I64, I64, I64, I64) -> I64]
+			return f(args[0], args[1], args[2], args[3])
+		} else if n == 5 {
+			let f = u as ffi.CFunc[(I64, I64, I64, I64, I64) -> I64]
+			return f(args[0], args[1], args[2], args[3], args[4])
+		} else if n == 6 {
+			let f = u as ffi.CFunc[(I64, I64, I64, I64, I64, I64) -> I64]
+			return f(args[0], args[1], args[2], args[3], args[4], args[5])
+		} else if n == 7 {
+			let f = u as ffi.CFunc[(I64, I64, I64, I64, I64, I64, I64) -> I64]
+			return f(args[0], args[1], args[2], args[3], args[4], args[5], args[6])
+		} else if n == 8 {
+			let f = u as ffi.CFunc[(I64, I64, I64, I64, I64, I64, I64, I64) -> I64]
+			return f(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7])
+		} else if n == 9 {
+			let f = u as ffi.CFunc[(I64, I64, I64, I64, I64, I64, I64, I64, I64) -> I64]
+			return f(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8])
+		} else if n == 10 {
+			let f = u as ffi.CFunc[(I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> I64]
+			return f(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8], args[9])
+		} else if n == 11 {
+			let f = u as ffi.CFunc[(I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> I64]
+			return f(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8], args[9], args[10])
+		} else if n == 12 {
+			let f = u as ffi.CFunc[(I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> I64]
+			return f(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8], args[9], args[10], args[11])
+		} else if n == 13 {
+			let f = u as ffi.CFunc[(I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> I64]
+			return f(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8], args[9], args[10], args[11], args[12])
+		} else if n == 14 {
+			let f = u as ffi.CFunc[(I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> I64]
+			return f(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8], args[9], args[10], args[11], args[12], args[13])
+		} else if n == 15 {
+			let f = u as ffi.CFunc[(I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> I64]
+			return f(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8], args[9], args[10], args[11], args[12], args[13], args[14])
+		} else if n == 16 {
+			let f = u as ffi.CFunc[(I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> I64]
+			return f(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8], args[9], args[10], args[11], args[12], args[13], args[14], args[15])
+		}
+		0
+	}
+}
+
+@When(BuildTarget.ARCH == .Wasm32 || BuildTarget.ARCH == .Js)
+fun InvokeAotPtr(addr: U64, args: List[I64], paramMask: I64, retKind: I64) -> I64 {
+	_ = paramMask; _ = retKind
+	InvokeAotIntArgs(addr, args)
+}
+
+@When(BuildTarget.ARCH == .RiscV64 || BuildTarget.ARCH == .LoongArch64)
+fun HotFloatArg64(v: I64, code: I64) -> F64 {
+	if code == 2 {
+		return HotBitsToF64(v | -4294967296)
+	}
+	HotBitsToF64(v)
+}
+
+@When(BuildTarget.ARCH != .RiscV64 && BuildTarget.ARCH != .LoongArch64)
+fun HotFloatArg64(v: I64, code: I64) -> F64 {
+	_ = code
+	HotBitsToF64(v)
+}
+
+@When(BuildTarget.ARCH != .Wasm32 && BuildTarget.ARCH != .Js)
+fun InvokeAotIntArgsRetFloat(u: USize, args: List[I64], isF64: Bool) -> I64 {
+	unsafe {
+		let n = args.Len()
+		let a0 = if n > 0 { args[0] } else { 0 }
+		let a1 = if n > 1 { args[1] } else { 0 }
+		let a2 = if n > 2 { args[2] } else { 0 }
+		let a3 = if n > 3 { args[3] } else { 0 }
+		let a4 = if n > 4 { args[4] } else { 0 }
+		let a5 = if n > 5 { args[5] } else { 0 }
+		let a6 = if n > 6 { args[6] } else { 0 }
+		let a7 = if n > 7 { args[7] } else { 0 }
+		let a8 = if n > 8 { args[8] } else { 0 }
+		let a9 = if n > 9 { args[9] } else { 0 }
+		let a10 = if n > 10 { args[10] } else { 0 }
+		let a11 = if n > 11 { args[11] } else { 0 }
+		let a12 = if n > 12 { args[12] } else { 0 }
+		let a13 = if n > 13 { args[13] } else { 0 }
+		let a14 = if n > 14 { args[14] } else { 0 }
+		let a15 = if n > 15 { args[15] } else { 0 }
+		if isF64 {
+			if n == 0 { return HotF64ToBits((u as ffi.CFunc[() -> F64])()) }
+			if n == 1 { return HotF64ToBits((u as ffi.CFunc[(I64) -> F64])(a0)) }
+			if n == 2 { return HotF64ToBits((u as ffi.CFunc[(I64, I64) -> F64])(a0, a1)) }
+			if n == 3 { return HotF64ToBits((u as ffi.CFunc[(I64, I64, I64) -> F64])(a0, a1, a2)) }
+			if n == 4 { return HotF64ToBits((u as ffi.CFunc[(I64, I64, I64, I64) -> F64])(a0, a1, a2, a3)) }
+			return HotF64ToBits((u as ffi.CFunc[(I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F64])(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15))
+		} else {
+			if n == 0 { return HotF32ToBits((u as ffi.CFunc[() -> F32])()) }
+			if n == 1 { return HotF32ToBits((u as ffi.CFunc[(I64) -> F32])(a0)) }
+			if n == 2 { return HotF32ToBits((u as ffi.CFunc[(I64, I64) -> F32])(a0, a1)) }
+			if n == 3 { return HotF32ToBits((u as ffi.CFunc[(I64, I64, I64) -> F32])(a0, a1, a2)) }
+			if n == 4 { return HotF32ToBits((u as ffi.CFunc[(I64, I64, I64, I64) -> F32])(a0, a1, a2, a3)) }
+			return HotF32ToBits((u as ffi.CFunc[(I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F32])(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15))
+		}
+	}
+}
+
+@When(BuildTarget.ARCH != .Wasm32 && BuildTarget.ARCH != .Js)
+fun InvokeAotFloatMask0to3(u: USize, args: List[I64], paramMask: I64, retKind: I64) -> I64 {
+	unsafe {
+		let n = args.Len()
+		let a0 = if n > 0 { args[0] } else { 0 }
+		let a1 = if n > 1 { args[1] } else { 0 }
+		let a2 = if n > 2 { args[2] } else { 0 }
+		let a3 = if n > 3 { args[3] } else { 0 }
+		let a4 = if n > 4 { args[4] } else { 0 }
+		let a5 = if n > 5 { args[5] } else { 0 }
+		let a6 = if n > 6 { args[6] } else { 0 }
+		let a7 = if n > 7 { args[7] } else { 0 }
+		let a8 = if n > 8 { args[8] } else { 0 }
+		let a9 = if n > 9 { args[9] } else { 0 }
+		let a10 = if n > 10 { args[10] } else { 0 }
+		let a11 = if n > 11 { args[11] } else { 0 }
+		let a12 = if n > 12 { args[12] } else { 0 }
+		let a13 = if n > 13 { args[13] } else { 0 }
+		let a14 = if n > 14 { args[14] } else { 0 }
+		let a15 = if n > 15 { args[15] } else { 0 }
+		let p0 = paramMask & 3
+		let p1 = (paramMask >> 2) & 3
+		let p2 = (paramMask >> 4) & 3
+		let p3 = (paramMask >> 6) & 3
+		let d0 = HotFloatArg64(a0, p0)
+		let d1 = HotFloatArg64(a1, p1)
+		let d2 = HotFloatArg64(a2, p2)
+		let d3 = HotFloatArg64(a3, p3)
+		let m4 = (if p0 != 0 { 1 } else { 0 }) | (if p1 != 0 { 2 } else { 0 }) | (if p2 != 0 { 4 } else { 0 }) | (if p3 != 0 { 8 } else { 0 })
+		let retF64 = retKind == KIND_F64
+		let retF32 = retKind == KIND_F32
+		if m4 == 1 {
+			if retF64 { return HotF64ToBits((u as ffi.CFunc[(F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F64])(d0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)) }
+			if retF32 { return HotF32ToBits((u as ffi.CFunc[(F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F32])(d0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)) }
+			return (u as ffi.CFunc[(F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> I64])(d0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)
+		} else if m4 == 2 {
+			if retF64 { return HotF64ToBits((u as ffi.CFunc[(I64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F64])(a0, d1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)) }
+			if retF32 { return HotF32ToBits((u as ffi.CFunc[(I64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F32])(a0, d1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)) }
+			return (u as ffi.CFunc[(I64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> I64])(a0, d1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)
+		} else if m4 == 3 {
+			if retF64 { return HotF64ToBits((u as ffi.CFunc[(F64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F64])(d0, d1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)) }
+			if retF32 { return HotF32ToBits((u as ffi.CFunc[(F64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F32])(d0, d1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)) }
+			return (u as ffi.CFunc[(F64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> I64])(d0, d1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)
+		} else if m4 == 4 {
+			if retF64 { return HotF64ToBits((u as ffi.CFunc[(I64, I64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F64])(a0, a1, d2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)) }
+			if retF32 { return HotF32ToBits((u as ffi.CFunc[(I64, I64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F32])(a0, a1, d2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)) }
+			return (u as ffi.CFunc[(I64, I64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> I64])(a0, a1, d2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)
+		} else if m4 == 5 {
+			if retF64 { return HotF64ToBits((u as ffi.CFunc[(F64, I64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F64])(d0, a1, d2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)) }
+			if retF32 { return HotF32ToBits((u as ffi.CFunc[(F64, I64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F32])(d0, a1, d2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)) }
+			return (u as ffi.CFunc[(F64, I64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> I64])(d0, a1, d2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)
+		} else if m4 == 6 {
+			if retF64 { return HotF64ToBits((u as ffi.CFunc[(I64, F64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F64])(a0, d1, d2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)) }
+			if retF32 { return HotF32ToBits((u as ffi.CFunc[(I64, F64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F32])(a0, d1, d2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)) }
+			return (u as ffi.CFunc[(I64, F64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> I64])(a0, d1, d2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)
+		} else if m4 == 7 {
+			if retF64 { return HotF64ToBits((u as ffi.CFunc[(F64, F64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F64])(d0, d1, d2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)) }
+			if retF32 { return HotF32ToBits((u as ffi.CFunc[(F64, F64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F32])(d0, d1, d2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)) }
+			return (u as ffi.CFunc[(F64, F64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> I64])(d0, d1, d2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)
+		} else if m4 == 8 {
+			if retF64 { return HotF64ToBits((u as ffi.CFunc[(I64, I64, I64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F64])(a0, a1, a2, d3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)) }
+			if retF32 { return HotF32ToBits((u as ffi.CFunc[(I64, I64, I64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F32])(a0, a1, a2, d3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)) }
+			return (u as ffi.CFunc[(I64, I64, I64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> I64])(a0, a1, a2, d3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)
+		} else if m4 == 9 {
+			if retF64 { return HotF64ToBits((u as ffi.CFunc[(F64, I64, I64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F64])(d0, a1, a2, d3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)) }
+			if retF32 { return HotF32ToBits((u as ffi.CFunc[(F64, I64, I64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F32])(d0, a1, a2, d3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)) }
+			return (u as ffi.CFunc[(F64, I64, I64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> I64])(d0, a1, a2, d3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)
+		} else if m4 == 10 {
+			if retF64 { return HotF64ToBits((u as ffi.CFunc[(I64, F64, I64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F64])(a0, d1, a2, d3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)) }
+			if retF32 { return HotF32ToBits((u as ffi.CFunc[(I64, F64, I64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F32])(a0, d1, a2, d3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)) }
+			return (u as ffi.CFunc[(I64, F64, I64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> I64])(a0, d1, a2, d3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)
+		} else if m4 == 11 {
+			if retF64 { return HotF64ToBits((u as ffi.CFunc[(F64, F64, I64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F64])(d0, d1, a2, d3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)) }
+			if retF32 { return HotF32ToBits((u as ffi.CFunc[(F64, F64, I64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F32])(d0, d1, a2, d3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)) }
+			return (u as ffi.CFunc[(F64, F64, I64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> I64])(d0, d1, a2, d3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)
+		} else if m4 == 12 {
+			if retF64 { return HotF64ToBits((u as ffi.CFunc[(I64, I64, F64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F64])(a0, a1, d2, d3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)) }
+			if retF32 { return HotF32ToBits((u as ffi.CFunc[(I64, I64, F64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F32])(a0, a1, d2, d3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)) }
+			return (u as ffi.CFunc[(I64, I64, F64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> I64])(a0, a1, d2, d3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)
+		} else if m4 == 13 {
+			if retF64 { return HotF64ToBits((u as ffi.CFunc[(F64, I64, F64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F64])(d0, a1, d2, d3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)) }
+			if retF32 { return HotF32ToBits((u as ffi.CFunc[(F64, I64, F64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F32])(d0, a1, d2, d3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)) }
+			return (u as ffi.CFunc[(F64, I64, F64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> I64])(d0, a1, d2, d3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)
+		} else if m4 == 14 {
+			if retF64 { return HotF64ToBits((u as ffi.CFunc[(I64, F64, F64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F64])(a0, d1, d2, d3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)) }
+			if retF32 { return HotF32ToBits((u as ffi.CFunc[(I64, F64, F64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F32])(a0, d1, d2, d3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)) }
+			return (u as ffi.CFunc[(I64, F64, F64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> I64])(a0, d1, d2, d3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)
+		} else if m4 == 15 {
+			if retF64 { return HotF64ToBits((u as ffi.CFunc[(F64, F64, F64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F64])(d0, d1, d2, d3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)) }
+			if retF32 { return HotF32ToBits((u as ffi.CFunc[(F64, F64, F64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> F32])(d0, d1, d2, d3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)) }
+			return (u as ffi.CFunc[(F64, F64, F64, F64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64) -> I64])(d0, d1, d2, d3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)
+		}
+		0
+	}
+}
+
+@When(BuildTarget.ARCH != .Wasm32 && BuildTarget.ARCH != .Js)
+fun InvokeAotPtr(addr: U64, args: List[I64], paramMask: I64, retKind: I64) -> I64 {
+	if paramMask == 0 {
+		if retKind == KIND_F64 { return InvokeAotIntArgsRetFloat(addr as USize, args, true) }
+		if retKind == KIND_F32 { return InvokeAotIntArgsRetFloat(addr as USize, args, false) }
+		return InvokeAotIntArgs(addr, args)
+	}
+	unsafe {
+		let u = addr as USize
+		let n = args.Len()
+		let p0 = paramMask & 3
+		let p1 = (paramMask >> 2) & 3
+		let retF64 = retKind == KIND_F64
+		let retF32 = retKind == KIND_F32
+
+		if n == 0 {
+			if retF64 { return HotF64ToBits((u as ffi.CFunc[() -> F64])()) }
+			if retF32 { return HotF32ToBits((u as ffi.CFunc[() -> F32])()) }
+			return (u as ffi.CFunc[() -> I64])()
+		}
+		if n == 1 {
+			let a0 = args[0]
+			if p0 == 1 {
+				let d0 = HotBitsToF64(a0)
+				if retF64 { return HotF64ToBits((u as ffi.CFunc[(F64) -> F64])(d0)) }
+				if retF32 { return HotF32ToBits((u as ffi.CFunc[(F64) -> F32])(d0)) }
+				return (u as ffi.CFunc[(F64) -> I64])(d0)
+			} else if p0 == 2 {
+				let f0 = HotBitsToF32(a0)
+				if retF64 { return HotF64ToBits((u as ffi.CFunc[(F32) -> F64])(f0)) }
+				if retF32 { return HotF32ToBits((u as ffi.CFunc[(F32) -> F32])(f0)) }
+				return (u as ffi.CFunc[(F32) -> I64])(f0)
+			} else {
+				if retF64 { return HotF64ToBits((u as ffi.CFunc[(I64) -> F64])(a0)) }
+				if retF32 { return HotF32ToBits((u as ffi.CFunc[(I64) -> F32])(a0)) }
+				return (u as ffi.CFunc[(I64) -> I64])(a0)
+			}
+		}
+		if n == 2 {
+			let a0 = args[0]; let a1 = args[1]
+			if p0 == 0 && p1 == 0 {
+				if retF64 { return HotF64ToBits((u as ffi.CFunc[(I64, I64) -> F64])(a0, a1)) }
+				if retF32 { return HotF32ToBits((u as ffi.CFunc[(I64, I64) -> F32])(a0, a1)) }
+				return (u as ffi.CFunc[(I64, I64) -> I64])(a0, a1)
+			} else if p0 == 1 && p1 == 1 {
+				let d0 = HotBitsToF64(a0); let d1 = HotBitsToF64(a1)
+				if retF64 { return HotF64ToBits((u as ffi.CFunc[(F64, F64) -> F64])(d0, d1)) }
+				if retF32 { return HotF32ToBits((u as ffi.CFunc[(F64, F64) -> F32])(d0, d1)) }
+				return (u as ffi.CFunc[(F64, F64) -> I64])(d0, d1)
+			} else if p0 == 2 && p1 == 2 {
+				let f0 = HotBitsToF32(a0); let f1 = HotBitsToF32(a1)
+				if retF64 { return HotF64ToBits((u as ffi.CFunc[(F32, F32) -> F64])(f0, f1)) }
+				if retF32 { return HotF32ToBits((u as ffi.CFunc[(F32, F32) -> F32])(f0, f1)) }
+				return (u as ffi.CFunc[(F32, F32) -> I64])(f0, f1)
+			} else if p0 == 0 && p1 == 1 {
+				let d1 = HotBitsToF64(a1)
+				if retF64 { return HotF64ToBits((u as ffi.CFunc[(I64, F64) -> F64])(a0, d1)) }
+				if retF32 { return HotF32ToBits((u as ffi.CFunc[(I64, F64) -> F32])(a0, d1)) }
+				return (u as ffi.CFunc[(I64, F64) -> I64])(a0, d1)
+			} else if p0 == 1 && p1 == 0 {
+				let d0 = HotBitsToF64(a0)
+				if retF64 { return HotF64ToBits((u as ffi.CFunc[(F64, I64) -> F64])(d0, a1)) }
+				if retF32 { return HotF32ToBits((u as ffi.CFunc[(F64, I64) -> F32])(d0, a1)) }
+				return (u as ffi.CFunc[(F64, I64) -> I64])(d0, a1)
+			} else if p0 == 0 && p1 == 2 {
+				let f1 = HotBitsToF32(a1)
+				if retF64 { return HotF64ToBits((u as ffi.CFunc[(I64, F32) -> F64])(a0, f1)) }
+				if retF32 { return HotF32ToBits((u as ffi.CFunc[(I64, F32) -> F32])(a0, f1)) }
+				return (u as ffi.CFunc[(I64, F32) -> I64])(a0, f1)
+			} else if p0 == 2 && p1 == 0 {
+				let f0 = HotBitsToF32(a0)
+				if retF64 { return HotF64ToBits((u as ffi.CFunc[(F32, I64) -> F64])(f0, a1)) }
+				if retF32 { return HotF32ToBits((u as ffi.CFunc[(F32, I64) -> F32])(f0, a1)) }
+				return (u as ffi.CFunc[(F32, I64) -> I64])(f0, a1)
+			} else if p0 == 1 && p1 == 2 {
+				let d0 = HotBitsToF64(a0); let f1 = HotBitsToF32(a1)
+				if retF64 { return HotF64ToBits((u as ffi.CFunc[(F64, F32) -> F64])(d0, f1)) }
+				if retF32 { return HotF32ToBits((u as ffi.CFunc[(F64, F32) -> F32])(d0, f1)) }
+				return (u as ffi.CFunc[(F64, F32) -> I64])(d0, f1)
+			} else {
+				let f0 = HotBitsToF32(a0); let d1 = HotBitsToF64(a1)
+				if retF64 { return HotF64ToBits((u as ffi.CFunc[(F32, F64) -> F64])(f0, d1)) }
+				if retF32 { return HotF32ToBits((u as ffi.CFunc[(F32, F64) -> F32])(f0, d1)) }
+				return (u as ffi.CFunc[(F32, F64) -> I64])(f0, d1)
+			}
+		}
+		if n >= 3 && n <= 16 {
+			if (paramMask & 255) != 0 && ((paramMask >> 8) == 0 || BuildTarget.OS == .Windows) {
+				return InvokeAotFloatMask0to3(u, args, paramMask, retKind)
+			}
+			// Fallback for >4 float args on non-Windows SysV/ARM64/RISC-V/LoongArch64
+			if (paramMask & 255) == 0 {
+				if retF64 { return InvokeAotIntArgsRetFloat(u, args, true) }
+				if retF32 { return InvokeAotIntArgsRetFloat(u, args, false) }
+			} else {
+				// All-float 5..8 args fast path
+				let allF = ((paramMask & 3) != 0) && (((paramMask >> 2) & 3) != 0) && (((paramMask >> 4) & 3) != 0) && (((paramMask >> 6) & 3) != 0)
+				if allF && n == 5 && ((paramMask >> 8) & 3) != 0 {
+					let d0 = HotFloatArg64(args[0], paramMask & 3)
+					let d1 = HotFloatArg64(args[1], (paramMask >> 2) & 3)
+					let d2 = HotFloatArg64(args[2], (paramMask >> 4) & 3)
+					let d3 = HotFloatArg64(args[3], (paramMask >> 6) & 3)
+					let d4 = HotFloatArg64(args[4], (paramMask >> 8) & 3)
+					if retF64 { return HotF64ToBits((u as ffi.CFunc[(F64, F64, F64, F64, F64) -> F64])(d0, d1, d2, d3, d4)) }
+					if retF32 { return HotF32ToBits((u as ffi.CFunc[(F64, F64, F64, F64, F64) -> F32])(d0, d1, d2, d3, d4)) }
+					return (u as ffi.CFunc[(F64, F64, F64, F64, F64) -> I64])(d0, d1, d2, d3, d4)
+				}
+				if allF && n == 6 && ((paramMask >> 8) & 3) != 0 && ((paramMask >> 10) & 3) != 0 {
+					let d0 = HotFloatArg64(args[0], paramMask & 3)
+					let d1 = HotFloatArg64(args[1], (paramMask >> 2) & 3)
+					let d2 = HotFloatArg64(args[2], (paramMask >> 4) & 3)
+					let d3 = HotFloatArg64(args[3], (paramMask >> 6) & 3)
+					let d4 = HotFloatArg64(args[4], (paramMask >> 8) & 3)
+					let d5 = HotFloatArg64(args[5], (paramMask >> 10) & 3)
+					if retF64 { return HotF64ToBits((u as ffi.CFunc[(F64, F64, F64, F64, F64, F64) -> F64])(d0, d1, d2, d3, d4, d5)) }
+					if retF32 { return HotF32ToBits((u as ffi.CFunc[(F64, F64, F64, F64, F64, F64) -> F32])(d0, d1, d2, d3, d4, d5)) }
+					return (u as ffi.CFunc[(F64, F64, F64, F64, F64, F64) -> I64])(d0, d1, d2, d3, d4, d5)
+				}
+				if (paramMask & 255) != 0 {
+					return InvokeAotFloatMask0to3(u, args, paramMask, retKind)
+				}
+			}
+		}
+		InvokeAotIntArgs(addr, args)
+	}
+}
+
+fun InvokeAotByIdx(aotIdx: I64, args: List[I64], paramMask: I64, retKind: I64) -> I64 {
+	unsafe {
+		if aotIdx < 0 || aotIdx >= gHotAotCount {
+			panic("hotvm: unresolved AOT import index " + I64ToString(aotIdx))
+		}
+		let aotPtr = match gHotAotAddrsPtr {
+			.Some(p) => p
+			.None => panic("hotvm: baseline AOT table not registered")
+		}
+		let addr = *(aotPtr + aotIdx)
+		if addr == (0 as U64) {
+			panic("hotvm: null AOT address for index " + I64ToString(aotIdx))
+		}
+		InvokeAotPtr(addr, args, paramMask, retKind)
+	}
+}
+
+// --- Integer Width / Sign / Unsigned Helpers ---
+
+@Inline
+fun HotIsUnsignedKind(k: I64) -> Bool {
+	k == KIND_U8 || k == KIND_U16 || k == KIND_U32 || k == KIND_U64 || k == KIND_PTR || k == KIND_BOOL
+}
+
+@Inline
+fun HotMaskUnsigned(v: I64, k: I64) -> U64 {
+	let u = v as U64
+	if k == KIND_BOOL { return if v != 0 { 1 as U64 } else { 0 as U64 } }
+	if k == KIND_U8 { return u & (0xFF as U64) }
+	if k == KIND_U16 { return u & (0xFFFF as U64) }
+	if k == KIND_U32 { return u & (0xFFFFFFFF as U64) }
+	u
+}
+
+@Inline
+fun HotSignExtend(v: I64, k: I64) -> I64 {
+	if k == KIND_I8 { return (v << 56) >> 56 }
+	if k == KIND_I16 { return (v << 48) >> 48 }
+	if k == KIND_I32 { return (v << 32) >> 32 }
+	v
+}
+
+@Inline
+fun HotWrapKind(v: I64, k: I64) -> I64 {
+	if k == KIND_BOOL { return if v != 0 { 1 } else { 0 } }
+	if k == KIND_U8 { return v & 0xFF }
+	if k == KIND_U16 { return v & 0xFFFF }
+	if k == KIND_U32 { return v & 0xFFFFFFFF }
+	if k == KIND_I8 { return (v << 56) >> 56 }
+	if k == KIND_I16 { return (v << 48) >> 48 }
+	if k == KIND_I32 { return (v << 32) >> 32 }
+	v
+}
+
+@Inline
+fun HotShiftMask(k: I64) -> U64 {
+	if k == KIND_I8 || k == KIND_U8 { return 7 as U64 }
+	if k == KIND_I16 || k == KIND_U16 { return 15 as U64 }
+	if k == KIND_I32 || k == KIND_U32 { return 31 as U64 }
+	63 as U64
+}
+
+@Inline
+fun ReadVReg(vregs: List[I64], idx: I64) -> I64 {
+	if idx < 0 || idx >= vregs.Len() {
+		panic("hotvm: vreg read index out of bounds")
+	}
+	vregs[idx]
+}
+
+@Inline
+fun WriteVReg(vregs: List[I64], idx: I64, val: I64) {
+	if idx < 0 { return }
+	if idx >= vregs.Len() {
+		panic("hotvm: vreg write index out of bounds")
+	}
+	vregs[idx] = val
+}
+
+// --- Pure-Lin Bytecode Interpreter Execution ---
+
+fun RunHotDefersUntil(snap: *HotModuleSnapshot, deferFuncs: List[I64], deferEnvs: List[I64], mark: I64) {
+	let target = if mark < 0 { 0 } else { mark }
+	for deferFuncs.Len() > target {
+		let df = deferFuncs[deferFuncs.Len() - 1]
+		_ = deferFuncs.Pop()
+		let de = deferEnvs[deferEnvs.Len() - 1]
+		_ = deferEnvs.Pop()
+		if df >= 0 {
+			_ = ExecBcFunc(snap, df, [de])
+		}
+	}
+}
+
+fun ExecBcFunc(snap: *HotModuleSnapshot, funcIdx: I64, args: List[I64]) -> I64 {
+	unsafe {
+	if !(*snap).hasModule || funcIdx < 0 || funcIdx >= (*snap).mod.funcs.Len() {
+		return 0
+	}
+	let fn = (*snap).mod.funcs[funcIdx]
+	if fn.blocks.Len() == 0 { return 0 }
+
+	let frameSize = if fn.slotBytes > 0 { ((fn.slotBytes + 7) / 8) * 8 } else { 8 }
+	var stackFrame: Array[U8, 4096] = mem.Uninit[Array[U8, 4096]]()
+	let useHeap = frameSize > 4096
+	let heapFrame: List[U8] = if useHeap { List[U8].WithCapacity(frameSize) } else { [] }
+	if !useHeap {
+		mem.Zero(stackFrame.AsPtr(), frameSize)
+	}
+
+	fixed (heapFrame) {
+	if useHeap {
+		heapFrame.SetLen(frameSize)
+		mem.Zero(heapFrame.AsPtr(), frameSize)
+	}
+	let frameBase: I64 = if useHeap {
+		(heapFrame.AsPtr() as USize) as I64
+	} else {
+		((&stackFrame) as USize) as I64
+	}
+
+	let slotAddrs: List[I64] = List[I64].WithCapacity(fn.slots.Len())
+	var si = 0
+	for si < fn.slots.Len() {
+		slotAddrs.Push(frameBase + fn.slots[si].offset)
+		si += 1
+	}
+	var pi = 0
+	for pi < fn.paramCount && pi < args.Len() {
+		let sid = fn.paramSlotIds[pi]
+		if sid >= 0 && sid < slotAddrs.Len() {
+			let psz = if fn.paramSizes[pi] > 0 { fn.paramSizes[pi] } else { 8 }
+			if psz > 8 {
+				CopyAnyMem(slotAddrs[sid], args[pi], psz)
+			} else {
+				WriteAnyMem(slotAddrs[sid], psz, args[pi])
+			}
+		}
+		pi += 1
+	}
+
+	let vregCount = fn.numVregs + 4
+	let vregs: List[I64] = List[I64].WithCapacity(vregCount)
+	var vi = 0
+	for vi < vregCount {
+		vregs.Push(0)
+		vi += 1
+	}
+
+	let deferFuncs: List[I64] = []
+	let deferEnvs: List[I64] = []
+	defer {
+		RunHotDefersUntil(snap, deferFuncs, deferEnvs, 0)
+	}
+
+	let stringsLen = (*snap).mod.strings.Len()
+	let rtStringsBase = (*snap).rtStringsPtr
+	let gAddrs = (*snap).globalMemAddrs
+	let vtableAddrs = (*snap).vtableAddrs
+
+	var curBlkIdx = 0
+	var steps = 0
+
+	for true {
+		if curBlkIdx < 0 || curBlkIdx >= fn.blocks.Len() {
+			panic("hotvm: invalid block jump target in " + fn.name)
+		}
+		let blk = fn.blocks[curBlkIdx]
+		var pc = 0
+		var jumped = false
+		for pc < blk.insts.Len() {
+			let ins = blk.insts[pc]
+			steps += 1
+			if steps > HOT_MAX_STEPS {
+				panic("hotvm: step limit exceeded in " + fn.name)
+			}
+			let op = ins.op
+
+			if op == OP_CONST_INT || op == OP_CONST_BOOL {
+				WriteVReg(vregs, ins.dst, ins.a)
+			} else if op == OP_CONST_FLOAT {
+				WriteVReg(vregs, ins.dst, ins.preVal)
+			} else if op == OP_CONST_NULL {
+				WriteVReg(vregs, ins.dst, 0)
+			} else if op == OP_CONST_STR || op == OP_CONST_BYTES {
+				if ins.a >= 0 && ins.a < stringsLen && (rtStringsBase as USize) != (0 as USize) {
+					let entryPtr = (rtStringsBase as USize) + ((ins.a * SizeOf[RtHotString]()) as USize)
+					WriteVReg(vregs, ins.dst, entryPtr as I64)
+				} else {
+					WriteVReg(vregs, ins.dst, 0)
+				}
+			} else if op == OP_SLOT_ADDR {
+				if ins.a < 0 || ins.a >= slotAddrs.Len() {
+					panic("hotvm: slot index out of bounds")
+				}
+				WriteVReg(vregs, ins.dst, slotAddrs[ins.a])
+			} else if op == OP_GLOBAL_ADDR {
+				if ins.a < 0 || ins.a >= gAddrs.Len() {
+					panic("hotvm: global index out of bounds")
+				}
+				WriteVReg(vregs, ins.dst, gAddrs[ins.a])
+			} else if op == OP_FUNC_ADDR {
+				if ins.b != 0 {
+					var fAddr: I64 = 0
+					if ins.a >= 0 && ins.a < (*snap).mod.aotImports.Len() {
+						let aotIdx = (*snap).mod.aotImports[ins.a].aotIdx
+						if aotIdx >= 0 && aotIdx < gHotAotCount {
+							if let .Some(ap) = gHotAotAddrsPtr {
+								fAddr = ((*(ap + aotIdx)) as USize) as I64
+							}
+						}
+					}
+					WriteVReg(vregs, ins.dst, fAddr)
+				} else {
+					WriteVReg(vregs, ins.dst, 0 - (ins.a + 1))
+				}
+			} else if op == OP_FIELD_ADDR {
+				WriteVReg(vregs, ins.dst, ReadVReg(vregs, ins.a) + ins.b)
+			} else if op == OP_INDEX_ADDR {
+				WriteVReg(vregs, ins.dst, ReadVReg(vregs, ins.a) + ReadVReg(vregs, ins.b) * ins.c)
+			} else if op == OP_LOAD {
+				let addr = ReadVReg(vregs, ins.a) + ins.b
+				let sz = if ins.d > 0 { ins.d } else { 8 }
+				WriteVReg(vregs, ins.dst, if sz > 8 { addr } else { ReadAnyMem(addr, sz) })
+			} else if op == OP_STORE {
+				let addr = ReadVReg(vregs, ins.a) + ins.b
+				let val = ReadVReg(vregs, ins.c)
+				let sz = if ins.d > 0 { ins.d } else { 8 }
+				if sz > 8 {
+					CopyAnyMem(addr, val, sz)
+				} else {
+					WriteAnyMem(addr, sz, val)
+				}
+			} else if op == OP_COPY_MEM {
+				CopyAnyMem(ReadVReg(vregs, ins.a), ReadVReg(vregs, ins.b), ins.c)
+			} else if op == OP_ZERO_MEM {
+				ZeroAnyMem(ReadVReg(vregs, ins.a), ins.b)
+			} else if op == OP_GC_ALLOC {
+				WriteVReg(vregs, ins.dst, AllocGcBytes(ins.a))
+			} else if op == OP_MOVE {
+				WriteVReg(vregs, ins.dst, ReadVReg(vregs, ins.a))
+			} else if op == OP_CAST {
+				let v = ReadVReg(vregs, ins.a)
+				let fk = ins.b
+				let tk = ins.c
+				var res = v
+				if fk == KIND_F32 && tk == KIND_F64 {
+					res = HotF64ToBits(HotBitsToF32(v) as F64)
+				} else if fk == KIND_F64 && tk == KIND_F32 {
+					res = HotF32ToBits(HotBitsToF64(v) as F32)
+				} else if (fk == KIND_F32 || fk == KIND_F64) && tk != KIND_F32 && tk != KIND_F64 {
+					let fv = if fk == KIND_F32 { HotBitsToF32(v) as F64 } else { HotBitsToF64(v) }
+					if HotIsUnsignedKind(tk) {
+						res = (fv as U64) as I64
+					} else {
+						res = fv as I64
+					}
+				} else if (tk == KIND_F32 || tk == KIND_F64) && fk != KIND_F32 && fk != KIND_F64 {
+					let fv = if HotIsUnsignedKind(fk) { HotMaskUnsigned(v, fk) as F64 } else { HotSignExtend(v, fk) as F64 }
+					res = if tk == KIND_F32 { HotF32ToBits(fv as F32) } else { HotF64ToBits(fv) }
+				}
+				if tk != KIND_F32 && tk != KIND_F64 {
+					res = HotWrapKind(res, tk)
+				}
+				WriteVReg(vregs, ins.dst, res)
+			} else if op == OP_UNARY_OP {
+				let v = ReadVReg(vregs, ins.b)
+				let res = if ins.a == UN_NEG && ins.c == KIND_F32 {
+					HotF32ToBits((0.0 as F32) - HotBitsToF32(v))
+				} else if ins.a == UN_NEG && ins.c == KIND_F64 {
+					HotF64ToBits(0.0 - HotBitsToF64(v))
+				} else if ins.a == UN_NEG {
+					HotWrapKind(0 - v, ins.c)
+				} else if ins.a == UN_NOT {
+					if v == 0 { 1 } else { 0 }
+				} else {
+					HotWrapKind(-1 - v, ins.c)
+				}
+				WriteVReg(vregs, ins.dst, res)
+			} else if op == OP_BIN_OP {
+				let l = ReadVReg(vregs, ins.b)
+				let r = ReadVReg(vregs, ins.c)
+				var res = 0
+				if ins.d == KIND_F32 {
+					let fl = HotBitsToF32(l); let fr = HotBitsToF32(r)
+					let fo = if ins.a == BIN_ADD { fl + fr } else if ins.a == BIN_SUB { fl - fr } else if ins.a == BIN_MUL { fl * fr } else if ins.a == BIN_DIV { fl / fr } else { 0.0 as F32 }
+					res = HotF32ToBits(fo)
+				} else if ins.d == KIND_F64 {
+					let fl = HotBitsToF64(l); let fr = HotBitsToF64(r)
+					let fo = if ins.a == BIN_ADD { fl + fr } else if ins.a == BIN_SUB { fl - fr } else if ins.a == BIN_MUL { fl * fr } else if ins.a == BIN_DIV { fl / fr } else { 0.0 }
+					res = HotF64ToBits(fo)
+				} else if HotIsUnsignedKind(ins.d) {
+					let ul = HotMaskUnsigned(l, ins.d)
+					let ur = HotMaskUnsigned(r, ins.d)
+					let sh = ur & HotShiftMask(ins.d)
+					var ures: U64 = 0 as U64
+					if ins.a == BIN_ADD {
+						ures = ul + ur
+					} else if ins.a == BIN_SUB {
+						ures = ul - ur
+					} else if ins.a == BIN_MUL {
+						ures = ul * ur
+					} else if ins.a == BIN_DIV {
+						if ur == (0 as U64) { panic("integer divide by zero") }
+						ures = ul / ur
+					} else if ins.a == BIN_MOD {
+						if ur == (0 as U64) { panic("integer divide by zero") }
+						ures = ul % ur
+					} else if ins.a == BIN_AND {
+						ures = ul & ur
+					} else if ins.a == BIN_OR {
+						ures = ul | ur
+					} else if ins.a == BIN_XOR {
+						ures = ul ^ ur
+					} else if ins.a == BIN_SHL {
+						ures = ul << sh
+					} else if ins.a == BIN_SHR {
+						ures = ul >> sh
+					} else if ins.a == BIN_LAND {
+						ures = if ul != (0 as U64) && ur != (0 as U64) { 1 as U64 } else { 0 as U64 }
+					} else {
+						ures = if ul != (0 as U64) || ur != (0 as U64) { 1 as U64 } else { 0 as U64 }
+					}
+					res = HotWrapKind(ures as I64, ins.d)
+				} else {
+					let sl = HotSignExtend(l, ins.d)
+					let sr = HotSignExtend(r, ins.d)
+					let sh = (sr as U64) & HotShiftMask(ins.d)
+					var sres: I64 = 0
+					if ins.a == BIN_ADD {
+						sres = sl + sr
+					} else if ins.a == BIN_SUB {
+						sres = sl - sr
+					} else if ins.a == BIN_MUL {
+						sres = sl * sr
+					} else if ins.a == BIN_DIV {
+						if sr == 0 { panic("integer divide by zero") }
+						let i64Min = (-9223372036854775807) - 1
+						if ins.d == KIND_I64 && sl == i64Min && sr == -1 {
+							sres = i64Min
+						} else if ins.d == KIND_I32 && sl == -2147483648 && sr == -1 {
+							sres = -2147483648
+						} else {
+							sres = sl / sr
+						}
+					} else if ins.a == BIN_MOD {
+						if sr == 0 { panic("integer divide by zero") }
+						let i64Min = (-9223372036854775807) - 1
+						if ins.d == KIND_I64 && sl == i64Min && sr == -1 {
+							sres = 0
+						} else if ins.d == KIND_I32 && sl == -2147483648 && sr == -1 {
+							sres = 0
+						} else {
+							sres = sl % sr
+						}
+					} else if ins.a == BIN_AND {
+						sres = sl & sr
+					} else if ins.a == BIN_OR {
+						sres = sl | sr
+					} else if ins.a == BIN_XOR {
+						sres = sl ^ sr
+					} else if ins.a == BIN_SHL {
+						sres = sl << (sh as I64)
+					} else if ins.a == BIN_SHR {
+						sres = sl >> (sh as I64)
+					} else if ins.a == BIN_LAND {
+						sres = if sl != 0 && sr != 0 { 1 } else { 0 }
+					} else {
+						sres = if sl != 0 || sr != 0 { 1 } else { 0 }
+					}
+					res = HotWrapKind(sres, ins.d)
+				}
+				WriteVReg(vregs, ins.dst, res)
+			} else if op == OP_CMP {
+				let l = ReadVReg(vregs, ins.b)
+				let r = ReadVReg(vregs, ins.c)
+				var bres = false
+				if ins.d == KIND_F32 {
+					let fl = HotBitsToF32(l); let fr = HotBitsToF32(r)
+					if ins.a == CMP_EQ { bres = fl == fr } else if ins.a == CMP_NE { bres = fl != fr } else if ins.a == CMP_LT { bres = fl < fr } else if ins.a == CMP_LE { bres = fl <= fr } else if ins.a == CMP_GT { bres = fl > fr } else { bres = fl >= fr }
+				} else if ins.d == KIND_F64 {
+					let fl = HotBitsToF64(l); let fr = HotBitsToF64(r)
+					if ins.a == CMP_EQ { bres = fl == fr } else if ins.a == CMP_NE { bres = fl != fr } else if ins.a == CMP_LT { bres = fl < fr } else if ins.a == CMP_LE { bres = fl <= fr } else if ins.a == CMP_GT { bres = fl > fr } else { bres = fl >= fr }
+				} else if HotIsUnsignedKind(ins.d) {
+					let ul = HotMaskUnsigned(l, ins.d)
+					let ur = HotMaskUnsigned(r, ins.d)
+					if ins.a == CMP_EQ { bres = ul == ur } else if ins.a == CMP_NE { bres = ul != ur } else if ins.a == CMP_LT { bres = ul < ur } else if ins.a == CMP_LE { bres = ul <= ur } else if ins.a == CMP_GT { bres = ul > ur } else { bres = ul >= ur }
+				} else {
+					let sl = HotSignExtend(l, ins.d)
+					let sr = HotSignExtend(r, ins.d)
+					if ins.a == CMP_EQ { bres = sl == sr } else if ins.a == CMP_NE { bres = sl != sr } else if ins.a == CMP_LT { bres = sl < sr } else if ins.a == CMP_LE { bres = sl <= sr } else if ins.a == CMP_GT { bres = sl > sr } else { bres = sl >= sr }
+				}
+				WriteVReg(vregs, ins.dst, if bres { 1 } else { 0 })
+			} else if op == OP_CALL_LOCAL {
+				let cargs: List[I64] = List[I64].WithCapacity(ins.extra.Len())
+				for ar in ins.extra { cargs.Push(ReadVReg(vregs, ar)) }
+				let cres = ExecBcFunc(snap, ins.a, cargs)
+				WriteVReg(vregs, ins.dst, cres)
+			} else if op == OP_CALL_AOT {
+				let cargs: List[I64] = List[I64].WithCapacity(ins.extra.Len())
+				for ar in ins.extra { cargs.Push(ReadVReg(vregs, ar)) }
+				var cres = 0
+				if ins.a >= 0 && ins.a < (*snap).mod.aotImports.Len() {
+					let aotIdx = (*snap).mod.aotImports[ins.a].aotIdx
+					let pMask = ins.d >> 1
+					cres = InvokeAotByIdx(aotIdx, cargs, pMask, ins.b)
+				}
+				WriteVReg(vregs, ins.dst, cres)
+			} else if op == OP_MAKE_CLOSURE {
+				let clAddr = AllocGcBytes(16)
+				var fnVal = 0 - (ins.a + 1)
+				if ins.c != 0 {
+					fnVal = 0
+					if ins.a >= 0 && ins.a < (*snap).mod.aotImports.Len() {
+						let aotIdx = (*snap).mod.aotImports[ins.a].aotIdx
+						if aotIdx >= 0 && aotIdx < gHotAotCount {
+							if let .Some(ap) = gHotAotAddrsPtr {
+								fnVal = ((*(ap + aotIdx)) as USize) as I64
+							}
+						}
+					}
+				}
+				let envAddr = if ins.b >= 0 { ReadVReg(vregs, ins.b) } else { 0 }
+				WriteAnyMem(clAddr, 8, fnVal)
+				WriteAnyMem(clAddr + 8, 8, envAddr)
+				WriteVReg(vregs, ins.dst, clAddr)
+			} else if op == OP_CALL_INDIRECT {
+				let fv = ReadVReg(vregs, ins.a)
+				var cres = 0
+				if ins.d != 0 {
+					// Raw CFunc pointer call
+					if fv != 0 {
+						let cargs: List[I64] = List[I64].WithCapacity(ins.extra.Len())
+						for ar in ins.extra { cargs.Push(ReadVReg(vregs, ar)) }
+						cres = InvokeAotPtr(fv as U64, cargs, 0, ins.b)
+					}
+				} else if fv != 0 {
+					let fnVal = ReadAnyMem(fv, 8)
+					let envAddr = ReadAnyMem(fv + 8, 8)
+					let cargs: List[I64] = List[I64].WithCapacity(ins.extra.Len() + 1)
+					cargs.Push(envAddr)
+					for ar in ins.extra { cargs.Push(ReadVReg(vregs, ar)) }
+					if fnVal < 0 {
+						cres = ExecBcFunc(snap, (0 - fnVal) - 1, cargs)
+					} else if fnVal != 0 {
+						cres = InvokeAotPtr(fnVal as U64, cargs, 0, ins.b)
+					}
+				}
+				WriteVReg(vregs, ins.dst, cres)
+			} else if op == OP_MAKE_DYN_BOX {
+				let boxAddr = AllocGcBytes(16)
+				let dataPtr = ReadVReg(vregs, ins.a)
+				var vtAddr: I64 = 0
+				if ins.d >= 0 && ins.d < vtableAddrs.Len() {
+					vtAddr = vtableAddrs[ins.d]
+				} else {
+					// Type with no trait methods (e.g. `dyn Any`): allocate minimal [typeId, magic, 0] vtable
+					vtAddr = AllocGcBytes(24)
+					WriteAnyMem(vtAddr, 8, ins.preVal)
+					WriteAnyMem(vtAddr + 8, 8, HOT_VT_MAGIC)
+					WriteAnyMem(vtAddr + 16, 8, 0)
+				}
+				WriteAnyMem(boxAddr, 8, dataPtr)
+				WriteAnyMem(boxAddr + 8, 8, vtAddr)
+				WriteVReg(vregs, ins.dst, boxAddr)
+			} else if op == OP_DYN_IS_TYPE {
+				let boxAddr = ReadVReg(vregs, ins.a)
+				var matched = 0
+				if boxAddr != 0 {
+					let vtAddr = ReadAnyMem(boxAddr + 8, 8)
+					if vtAddr != 0 && ReadAnyMem(vtAddr, 8) == ins.preVal {
+						matched = 1
+					}
+				}
+				WriteVReg(vregs, ins.dst, matched)
+			} else if op == OP_DYN_DOWNCAST {
+				let boxAddr = ReadVReg(vregs, ins.a)
+				var outPtr = 0
+				if boxAddr != 0 {
+					let vtAddr = ReadAnyMem(boxAddr + 8, 8)
+					if vtAddr != 0 && ReadAnyMem(vtAddr, 8) == ins.preVal {
+						outPtr = ReadAnyMem(boxAddr, 8)
+					}
+				}
+				WriteVReg(vregs, ins.dst, outPtr)
+			} else if op == OP_CALL_DYN {
+				let boxAddr = ReadVReg(vregs, ins.a)
+				var cres = 0
+				if boxAddr != 0 {
+					let dataPtr = ReadAnyMem(boxAddr, 8)
+					let vtAddr = ReadAnyMem(boxAddr + 8, 8)
+					if vtAddr != 0 {
+						let cargs: List[I64] = List[I64].WithCapacity(ins.extra.Len() + 1)
+						cargs.Push(dataPtr)
+						for ar in ins.extra { cargs.Push(ReadVReg(vregs, ar)) }
+						let tag = ReadAnyMem(vtAddr + 8, 8)
+						if tag == HOT_VT_MAGIC {
+							let cnt = ReadAnyMem(vtAddr + 16, 8)
+							if ins.b >= 0 && ins.b < cnt {
+								let mBc = ReadAnyMem(vtAddr + 24 + ins.b * 8, 8)
+								if mBc >= 0 {
+									cres = ExecBcFunc(snap, mBc, cargs)
+								} else if mBc <= -2 {
+									let impIdx = (0 - mBc) - 2
+									if impIdx >= 0 && impIdx < (*snap).mod.aotImports.Len() {
+										let aotIdx = (*snap).mod.aotImports[impIdx].aotIdx
+										cres = InvokeAotByIdx(aotIdx, cargs, 0, ins.c)
+									}
+								}
+							}
+						} else {
+							let fnAddr = ReadAnyMem(vtAddr + 16 + ins.b * 8, 8)
+							if fnAddr != 0 {
+								cres = InvokeAotPtr(fnAddr as U64, cargs, 0, ins.c)
+							}
+						}
+					}
+				}
+				WriteVReg(vregs, ins.dst, cres)
+			} else if op == OP_SAFEPOINT {
+				lin_hot_sched_yield()
+			} else if op == OP_DEFER_MARK {
+				WriteVReg(vregs, ins.dst, deferFuncs.Len())
+			} else if op == OP_DEFER_PUSH {
+				deferFuncs.Push(ins.a)
+				let envVal = if ins.b >= 0 { ReadVReg(vregs, ins.b) } else { 0 }
+				deferEnvs.Push(envVal)
+			} else if op == OP_DEFER_RUN_UNTIL {
+				RunHotDefersUntil(snap, deferFuncs, deferEnvs, ReadVReg(vregs, ins.a))
+			} else if op == OP_PANIC {
+				let msg = ExtractStringAt(snap, ReadVReg(vregs, ins.a))
+				panic(msg)
+			} else if op == OP_RECOVER_CALL {
+				var okRes: I64 = 0
+				let envVal = if ins.b >= 0 && ins.b < vregs.Len() { vregs[ins.b] } else { 0 }
+				let rec = recover {
+					okRes = ExecBcFunc(snap, ins.a, [envVal])
+				}
+				let paySz = if ins.d > 16 { ins.d } else { 16 }
+				let resAddr = AllocGcBytes(8 + paySz)
+				match rec {
+					.Ok(_) => {
+						WriteAnyMem(resAddr, 4, 0)
+						if ins.c != KIND_VOID && ins.d > 0 {
+							if ins.d > 8 {
+								CopyAnyMem(resAddr + 8, okRes, ins.d)
+							} else {
+								WriteAnyMem(resAddr + 8, ins.d, okRes)
+							}
+						}
+					}
+					.Err(errMsg) => {
+						WriteAnyMem(resAddr, 4, 1)
+						let errData = AllocStringBytes(errMsg)
+						WriteAnyMem(resAddr + 8, HOT_PTR_SIZE, (errData as USize) as I64)
+						WriteAnyMem(resAddr + 16, 8, errMsg.Len())
+					}
+				}
+				WriteVReg(vregs, ins.dst, resAddr)
+			} else if op == OP_BR {
+				curBlkIdx = ins.preVal
+				jumped = true
+				break
+			} else if op == OP_COND_BR {
+				curBlkIdx = if ReadVReg(vregs, ins.a) != 0 { ins.preVal } else { ins.d }
+				jumped = true
+				break
+			} else if op == OP_SWITCH {
+				let sv = ReadVReg(vregs, ins.a)
+				var targetIdx = ins.preVal
+				var ei = 0
+				for ei + 1 < ins.extra.Len() {
+					if ins.extra[ei] == sv {
+						targetIdx = ins.extra[ei + 1]
+						break
+					}
+					ei += 2
+				}
+				curBlkIdx = targetIdx
+				jumped = true
+				break
+			} else if op == OP_RET {
+				if ins.a != 0 && ins.b >= 0 {
+					return ReadVReg(vregs, ins.b)
+				}
+				return 0
+			} else if op == OP_UNREACHABLE {
+				panic("hotvm: reached unreachable instruction in " + fn.name)
+			}
+			pc += 1
+		}
+		if !jumped { break }
+	}
+	0
+	}
+	}
+}
+
+// --- Universal AOT -> Interpreter Dispatch Entrypoint (Lock-Free RCU) ---
+
+@Export("lin_hot_dispatch")
+unsafe fun LinHotDispatch(funcId: I64, argsPtr: *I64, argCount: I64) -> I64 {
+	let st = HotState()
+	unsafe {
+		_ = gHotActiveDispatchers.FetchAdd(1)
+		defer { _ = gHotActiveDispatchers.FetchSub(1) }
+		let snapOpt = (*st).snapPtr.Load()
+		let snap = match snapOpt {
+			.Some(p) => p
+			.None => return 0
+		}
+		if !(*snap).hasModule || !(*snap).funcIdToBcIdx.Has(funcId) {
+			return 0
+		}
+		let bcIdx = (*snap).funcIdToBcIdx.GetOr(funcId, -1)
+		let args: List[I64] = List[I64].WithCapacity(if argCount > 0 { argCount } else { 0 })
+		var i = 0
+		for i < argCount {
+			args.Push(*(argsPtr + i))
+			i += 1
+		}
+		ExecBcFunc(snap, bcIdx, args)
+	}
+}
+
+// --- Snapshot Creation & RCU Writer Swap ---
+
+struct HotApplyResult {
+	pub ok: Bool
+	pub errCode: I32
+	pub errMsg: String
+	pub patchId: U64
+	pub patchedFuncs: I64
+	pub addedFuncs: I64
+	pub addedGlobals: I64
+	pub registeredTypes: I64
+}
+
+fun ApplyPatchPtr(dataPtr: *U8, dataLen: I64) -> HotApplyResult {
+	let mod = match unsafe { DecodeRtLbcPtr(dataPtr, dataLen) } {
+		.Ok(m) => m
+		.Err(e) => {
+			return HotApplyResult{
+				ok: false
+				errCode: e.code
+				errMsg: e.message
+				patchId: 0 as U64
+				patchedFuncs: 0
+				addedFuncs: 0
+				addedGlobals: 0
+				registeredTypes: 0
+			}
+		}
+	}
+	if !MatchesBaselineAbiHash(mod.baselineAbiHash) {
+		return HotApplyResult{
+			ok: false
+			errCode: HOT_ERR_ABI_MISMATCH
+			errMsg: "hot: baseline ABI hash mismatch (patch does not match running binary)"
+			patchId: 0 as U64
+			patchedFuncs: 0
+			addedFuncs: 0
+			addedGlobals: 0
+			registeredTypes: 0
+		}
+	}
+	unsafe {
+		for imp in mod.aotImports {
+			if imp.aotIdx < 0 || imp.aotIdx >= gHotAotCount {
+				return HotApplyResult{
+					ok: false
+					errCode: HOT_ERR_ABI_MISMATCH
+					errMsg: "hot: unresolved baseline AOT symbol `" + imp.name + "` (aotIdx=" + I64ToString(imp.aotIdx) + ")"
+					patchId: 0 as U64
+					patchedFuncs: 0
+					addedFuncs: 0
+					addedGlobals: 0
+					registeredTypes: 0
+				}
+			}
+		}
+	}
+
+	let st = HotState()
+	let reloadCbBox: ^?ffi.CFunc[(U64, I64) -> Unit] = box .None
+	let outBox = box HotApplyResult{
+		ok: true
+		errCode: HOT_ERR_OK
+		errMsg: ""
+		patchId: mod.patchId
+		patchedFuncs: 0
+		addedFuncs: 0
+		addedGlobals: 0
+		registeredTypes: 0
+	}
+
+	WithHotWriterLock(() => {
+		unsafe {
+			// Compute total patch-local global bytes so patchMem never reallocates
+			var totalPatchGlobBytes: I64 = 16
+			for g in mod.globals {
+				if g.baselineIdx >= 0 && g.baselineIdx < gHotGlobalCount {
+					if let .Some(_) = gHotGlobalAddrsPtr {
+						continue
+					}
+				}
+				let sz = if g.size > 0 { ((g.size + 7) / 8) * 8 } else { 8 }
+				totalPatchGlobBytes += sz
+			}
+			let patchMem: List[U8] = List[U8].WithCapacity(totalPatchGlobBytes)
+			patchMem.SetLen(totalPatchGlobBytes)
+
+			let gAddrs: List[I64] = List[I64].WithCapacity(mod.globals.Len())
+			let gIsHost: List[Bool] = List[Bool].WithCapacity(mod.globals.Len())
+			var addedGlobals = 0
+			fixed (patchMem) {
+				mem.Zero(patchMem.AsPtr(), totalPatchGlobBytes)
+				let patchBase = (patchMem.AsPtr() as USize) as I64
+				var patchOff: I64 = 16
+				for g in mod.globals {
+					if g.baselineIdx >= 0 && g.baselineIdx < gHotGlobalCount {
+						if let .Some(gPtr) = gHotGlobalAddrsPtr {
+							let hostAddr = ((*(gPtr + g.baselineIdx)) as USize) as I64
+							gAddrs.Push(hostAddr)
+							gIsHost.Push(true)
+							continue
+						}
+					}
+					let sz = if g.size > 0 { ((g.size + 7) / 8) * 8 } else { 8 }
+					let vmAddr = patchBase + patchOff
+					patchOff += sz
+					if g.initBytes.Len() > 0 {
+						var bi = 0
+						for bi < g.initBytes.Len() && bi < g.size {
+							WriteAnyMem(vmAddr + bi, 1, g.initBytes[bi] as I64)
+							bi += 1
+						}
+					} else if g.initInt != 0 {
+						WriteAnyMem(vmAddr, if g.size >= 8 { 8 } else { g.size }, g.initInt)
+					}
+					gAddrs.Push(vmAddr)
+					gIsHost.Push(false)
+					addedGlobals += 1
+				}
+			}
+
+			// Materialize immutable RtHotString pool for OP_CONST_STR / OP_CONST_BYTES
+			let rtStrings: List[RtHotString] = List[RtHotString].WithCapacity(mod.strings.Len())
+			for s in mod.strings {
+				if s.Len() > 0 {
+					fixed (s) {
+						rtStrings.Push(RtHotString{ data: .Some(s.AsPtr()); len: s.Len() })
+					}
+				} else {
+					rtStrings.Push(RtHotString{ data: .None; len: 0 })
+				}
+			}
+			var rtStringsPtr: I64 = 0
+			if rtStrings.Len() > 0 {
+				fixed (rtStrings) {
+					rtStringsPtr = (rtStrings.AsPtr() as USize) as I64
+				}
+			}
+
+			// Materialize immutable vtable arrays for OP_MAKE_DYN_BOX / OP_CALL_DYN
+			let vtableStore: List[List[I64]] = List[List[I64]].WithCapacity(mod.patchTypes.Len())
+			let vtableAddrs: List[I64] = List[I64].WithCapacity(mod.patchTypes.Len())
+			var regTypes = 0
+			for pt in mod.patchTypes {
+				var allAot = pt.methodBcFuncs.Len() > 0
+				for mf in pt.methodBcFuncs {
+					if mf >= -1 {
+						allAot = false
+						break
+					}
+				}
+				var builtNative = false
+				let row: List[I64] = List[I64].WithCapacity(3 + pt.methodBcFuncs.Len())
+				if allAot {
+					if let .Some(aotPtr) = gHotAotAddrsPtr {
+						row.Push(pt.typeId)
+						row.Push(0)
+						var okAll = true
+						for mf in pt.methodBcFuncs {
+							let impIdx = (0 - mf) - 2
+							if impIdx >= 0 && impIdx < mod.aotImports.Len() {
+								let aotIdx = mod.aotImports[impIdx].aotIdx
+								if aotIdx >= 0 && aotIdx < gHotAotCount {
+									let addr = *(aotPtr + aotIdx)
+									row.Push((addr as USize) as I64)
+								} else {
+									okAll = false
+									break
+								}
+							} else {
+								okAll = false
+								break
+							}
+						}
+						if okAll {
+							builtNative = true
+						} else {
+							row.SetLen(0)
+						}
+					}
+				}
+				if !builtNative {
+					row.Push(pt.typeId)
+					row.Push(HOT_VT_MAGIC)
+					row.Push(pt.methodBcFuncs.Len())
+					for mf in pt.methodBcFuncs {
+						row.Push(mf)
+					}
+				}
+				var rAddr: I64 = 0
+				fixed (row) {
+					rAddr = (row.AsPtr() as USize) as I64
+				}
+				vtableStore.Push(row)
+				vtableAddrs.Push(rAddr)
+				if pt.ifaceName != "" {
+					regTypes += 1
+				}
+			}
+
+			let fMap: Map[I64, I64] = [:]
+			var patchedFuncs = 0
+			var addedFuncs = 0
+			var fi = 0
+			for fi < mod.funcs.Len() {
+				let f = mod.funcs[fi]
+				if f.targetFuncId >= 0 {
+					fMap.Set(f.targetFuncId, fi)
+					patchedFuncs += 1
+				} else {
+					addedFuncs += 1
+				}
+				fi += 1
+			}
+
+			let newSnap = box HotModuleSnapshot{
+				hasModule: true
+				patchId: mod.patchId
+				mod: mod
+				funcIdToBcIdx: fMap
+				patchMem: patchMem
+				globalMemAddrs: gAddrs
+				globalIsHost: gIsHost
+				rtStrings: rtStrings
+				rtStringsPtr: rtStringsPtr
+				vtableStore: vtableStore
+				vtableAddrs: vtableAddrs
+			}
+
+			// Retire previous snapshot safely without leaking global GC pins
+			let prevSnap = (*st).activeSnap
+			if (*prevSnap).hasModule {
+				(*st).retiredSnaps.Push(prevSnap)
+			}
+			(*st).activeSnap = newSnap
+			atomic.Fence()
+			fixed (newSnap) {
+				(*st).snapPtr.Store(.Some(newSnap.AsPtr()))
+			}
+			atomic.Fence()
+
+			// Flip native patch dispatch table entries atomically
+			if let .Some(pt) = gHotPatchTablePtr {
+				var ci = 0
+				for ci < gHotFuncCount {
+					let wanted: U64 = if fMap.Has(ci) { 1 as U64 } else { 0 as U64 }
+					*(pt + ci) = wanted
+					ci += 1
+				}
+			}
+			atomic.Fence()
+
+			// Reclaim retired snapshots once no dispatcher is reading an older snapshot
+			if gHotActiveDispatchers.Load() == 0 && (*st).retiredSnaps.Len() > 0 {
+				(*st).retiredSnaps.Clear()
+			}
+
+			(*outBox).patchedFuncs = patchedFuncs
+			(*outBox).addedFuncs = addedFuncs
+			(*outBox).addedGlobals = addedGlobals
+			(*outBox).registeredTypes = regTypes
+			*reloadCbBox = (*st).cReloadCb
+		}
+	})
+
+	unsafe {
+		if let .Some(ccb) = *reloadCbBox {
+			ccb((*outBox).patchId, (*outBox).patchedFuncs)
+		}
+	}
+
+	*outBox
+}
+
+// --- Internal @Export C ABI & `std.hot` Bridge Functions (non-`pub`) ---
+
+@Export("lin_hot_load_patch")
+unsafe fun LinHotLoadPatchC(data: ?*U8, len: I64) -> I32 {
+	if len <= 0 { return -1 as I32 }
+	let ptr = match data {
+		.Some(p) => p
+		.None => return -1 as I32
+	}
+	let res = ApplyPatchPtr(ptr, len)
+	if res.ok { 0 as I32 } else { -2 as I32 }
+}
+
+@Export("lin_hot_load_patch_bridge")
+unsafe fun LinHotLoadPatchBridge(
+	dataPtr: ?*U8,
+	dataLen: I64,
+	outPatchId: *U64,
+	outPatchedFuncs: *I64,
+	outAddedFuncs: *I64,
+	outAddedGlobals: *I64,
+	outRegTypes: *I64,
+	outErrBuf: ?*U8,
+	outErrCap: I64,
+	outErrLen: *I64
+) -> I32 {
+	unsafe {
+		*outErrLen = 0
+		if dataLen <= 0 {
+			let msg = "hot: empty .lbc patch payload"
+			let n = if outErrCap > 0 && msg.Len() > outErrCap { outErrCap } else { msg.Len() }
+			if let .Some(eb) = outErrBuf {
+				if n > 0 {
+					fixed (msg) { mem.Copy(eb, msg.AsPtr(), n) }
+					*outErrLen = n
+				}
+			}
+			return HOT_ERR_INVALID_INPUT
+		}
+		let ptr = match dataPtr {
+			.Some(p) => p
+			.None => {
+				let msg = "hot: null .lbc patch pointer"
+				let n = if outErrCap > 0 && msg.Len() > outErrCap { outErrCap } else { msg.Len() }
+				if let .Some(eb) = outErrBuf {
+					if n > 0 {
+						fixed (msg) { mem.Copy(eb, msg.AsPtr(), n) }
+						*outErrLen = n
+					}
+				}
+				return HOT_ERR_INVALID_INPUT
+			}
+		}
+		let res = ApplyPatchPtr(ptr, dataLen)
+		if res.ok {
+			*outPatchId = res.patchId
+			*outPatchedFuncs = res.patchedFuncs
+			*outAddedFuncs = res.addedFuncs
+			*outAddedGlobals = res.addedGlobals
+			*outRegTypes = res.registeredTypes
+			return HOT_ERR_OK
+		}
+		if let .Some(eb) = outErrBuf {
+			if outErrCap > 0 && res.errMsg.Len() > 0 {
+				let n = if res.errMsg.Len() > outErrCap { outErrCap } else { res.errMsg.Len() }
+				fixed (res.errMsg) {
+					mem.Copy(eb, res.errMsg.AsPtr(), n)
+				}
+				*outErrLen = n
+			}
+		}
+		res.errCode
+	}
+}
+
+@Export("lin_hot_revert_all")
+fun LinHotRevertAllC() {
+	let st = HotState()
+	WithHotWriterLock(() => {
+		unsafe {
+			if let .Some(pt) = gHotPatchTablePtr {
+				var i = 0
+				for i < gHotFuncCount {
+					*(pt + i) = 0 as U64
+					i += 1
+				}
+			}
+			atomic.Fence()
+			let emptySnap = box EmptySnapshot()
+			let prevSnap = (*st).activeSnap
+			if (*prevSnap).hasModule {
+				(*st).retiredSnaps.Push(prevSnap)
+			}
+			(*st).activeSnap = emptySnap
+			atomic.Fence()
+			fixed (emptySnap) {
+				(*st).snapPtr.Store(.Some(emptySnap.AsPtr()))
+			}
+			atomic.Fence()
+			if gHotActiveDispatchers.Load() == 0 && (*st).retiredSnaps.Len() > 0 {
+				(*st).retiredSnaps.Clear()
+			}
+		}
+	})
+}
+
+@Export("lin_hot_active_patch_id")
+fun LinHotActivePatchIdC() -> U64 {
+	let st = HotState()
+	unsafe {
+		_ = gHotActiveDispatchers.FetchAdd(1)
+		defer { _ = gHotActiveDispatchers.FetchSub(1) }
+		match (*st).snapPtr.Load() {
+			.Some(p) => (*p).patchId
+			.None => 0 as U64
+		}
+	}
+}
+
+@Export("lin_hot_is_patched")
+fun LinHotIsPatchedC(funcId: I64) -> Bool {
+	let st = HotState()
+	unsafe {
+		_ = gHotActiveDispatchers.FetchAdd(1)
+		defer { _ = gHotActiveDispatchers.FetchSub(1) }
+		match (*st).snapPtr.Load() {
+			.Some(p) => (*p).hasModule && (*p).funcIdToBcIdx.Has(funcId)
+			.None => false
+		}
+	}
+}
+
+@Export("lin_hot_set_on_reload")
+unsafe fun LinHotSetOnReloadC(cb: ?ffi.CFunc[(U64, I64) -> Unit]) {
+	let st = HotState()
+	WithHotWriterLock(() => {
+		unsafe {
+			(*st).cReloadCb = cb
+		}
+	})
+}

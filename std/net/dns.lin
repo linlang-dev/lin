@@ -1,0 +1,628 @@
+//! DNS resolution: native `getaddrinfo` (under `runtime.Blocking`) and pure-Lin RFC 1035 UDP DNS.
+
+@file:When(BuildTarget.HAS_NET)
+
+import core.ffi
+import std.alloc
+import std.ffi as sffi
+import std.io
+import std.rand
+import std.runtime
+import std.time
+
+/// Configuration options for `ResolveWith`.
+pub struct ResolveOptions {
+	pub server: ?SocketAddr = .None
+	pub timeout: time.Duration = time.Duration.FromSeconds(3)
+	pub preferV6: Bool = false
+}
+
+fun DnsHasNul(s: String) -> Bool {
+	var i = 0
+	for i < s.Len() {
+		if s.ByteAt(i) == 0u8 { return true }
+		i += 1
+	}
+	false
+}
+
+fun AsciiLower(b: U8) -> U8 {
+	if b >= b'A' && b <= b'Z' { b + 32u8 } else { b }
+}
+
+fun AsciiEqCI(a: String, b: String) -> Bool {
+	if a.Len() != b.Len() { return false }
+	var i = 0
+	for i < a.Len() {
+		if AsciiLower(a.ByteAt(i)) != AsciiLower(b.ByteAt(i)) { return false }
+		i += 1
+	}
+	true
+}
+
+fun ParseIpLiteralHost(host: String) -> ?IpAddr {
+	let n = host.Len()
+	if n >= 2 && host.ByteAt(0) == b'[' && host.ByteAt(n - 1) == b']' {
+		let inner = host.Slice(1, n - 1)
+		if let .Some(b) = ParseIPv6Bytes(inner) {
+			return .Some(IpAddr.V6(b))
+		}
+		return .None
+	}
+	IpAddr.Parse(host)
+}
+
+fun AddUniqueIp(list: List[IpAddr], ip: IpAddr) {
+	for existing in list {
+		if existing.Eq(ip) { return }
+	}
+	list.Push(ip)
+}
+
+fun OrderAddrsByPref(addrs: List[IpAddr], preferV6: Bool) -> List[IpAddr] {
+	let out: List[IpAddr] = []
+	for a in addrs {
+		if a.IsV6() == preferV6 { AddUniqueIp(out, a) }
+	}
+	for a in addrs {
+		if a.IsV6() != preferV6 { AddUniqueIp(out, a) }
+	}
+	out
+}
+
+// --- Native getaddrinfo (Windows & non-Linux Unix) ---
+
+@When(BuildTarget.OS == .Windows)
+@ReprC
+struct WinAddrInfo {
+	pub aiFlags: ffi.CInt
+	pub aiFamily: ffi.CInt
+	pub aiSockType: ffi.CInt
+	pub aiProtocol: ffi.CInt
+	pub aiAddrLen: ffi.CSize
+	pub aiCanonName: ?*ffi.CChar
+	pub aiAddr: ?*SockAddrStorage
+	pub aiNext: ?*WinAddrInfo
+}
+
+@When(BuildTarget.OS == .Windows)
+@Extern("getaddrinfo", lib: "ws2_32")
+unsafe fun win_getaddrinfo(node: *ffi.CChar, service: ?*ffi.CChar, hints: *WinAddrInfo, res: *?*WinAddrInfo) -> ffi.CInt
+
+@When(BuildTarget.OS == .Windows)
+@Extern("freeaddrinfo", lib: "ws2_32")
+unsafe fun win_freeaddrinfo(res: *WinAddrInfo)
+
+@When(BuildTarget.IS_UNIX && BuildTarget.OS != .Linux)
+@ReprC
+struct UnixAddrInfo {
+	pub aiFlags: ffi.CInt
+	pub aiFamily: ffi.CInt
+	pub aiSockType: ffi.CInt
+	pub aiProtocol: ffi.CInt
+	pub aiAddrLen: U32
+	pub aiAddr: ?*SockAddrStorage
+	pub aiCanonName: ?*ffi.CChar
+	pub aiNext: ?*UnixAddrInfo
+}
+
+@When(BuildTarget.IS_UNIX && BuildTarget.OS != .Linux)
+@Extern("getaddrinfo", lib: "c")
+unsafe fun unix_getaddrinfo(node: *ffi.CChar, service: ?*ffi.CChar, hints: *UnixAddrInfo, res: *?*UnixAddrInfo) -> ffi.CInt
+
+@When(BuildTarget.IS_UNIX && BuildTarget.OS != .Linux)
+@Extern("freeaddrinfo", lib: "c")
+unsafe fun unix_freeaddrinfo(res: *UnixAddrInfo)
+
+@When(BuildTarget.OS == .Windows)
+fun ResolveSystemNative(host: String, preferV6: Bool) -> List[IpAddr] ! io.IoError {
+	if !EnsureNetInit() {
+		return .Err(io.IoError.New(.Other, "dns: network initialization failed"))
+	}
+	let chost = match sffi.ToCString(host) {
+		.Some(p) => p
+		.None => return .Err(io.IoError.New(.InvalidInput, "dns: invalid hostname"))
+	}
+	defer unsafe { alloc.Free(chost) }
+	var hints = WinAddrInfo{
+		aiFlags: 0 as ffi.CInt
+		aiFamily: 0 as ffi.CInt
+		aiSockType: 1 as ffi.CInt
+		aiProtocol: 0 as ffi.CInt
+		aiAddrLen: 0 as ffi.CSize
+		aiCanonName: .None
+		aiAddr: .None
+		aiNext: .None
+	}
+	var res: ?*WinAddrInfo = .None
+	let hintsPtr = unsafe &hints
+	let resPtr = unsafe &res
+	let rc = runtime.Blocking(() => {
+		unsafe win_getaddrinfo(chost as *ffi.CChar, .None, hintsPtr, resPtr) as I64
+	})
+	if let .Some(head) = res {
+		defer unsafe { win_freeaddrinfo(head) }
+		if rc != 0 {
+			return .Err(io.IoError.New(.NotFound, "dns: getaddrinfo failed for " + host))
+		}
+		let raw: List[IpAddr] = []
+		var cur: ?*WinAddrInfo = .Some(head)
+		for true {
+			let node = match cur {
+				.Some(p) => p
+				.None => break
+			}
+			if let .Some(sa) = unsafe { (*node).aiAddr } {
+				if let .Some(sockAddr) = DecodeSockAddr(sa) {
+					AddUniqueIp(raw, sockAddr.ip)
+				}
+			}
+			cur = unsafe { (*node).aiNext }
+		}
+		if raw.Len() == 0 {
+			return .Err(io.IoError.New(.NotFound, "dns: no addresses found for " + host))
+		}
+		return .Ok(OrderAddrsByPref(raw, preferV6))
+	}
+	.Err(io.IoError.New(.NotFound, "dns: getaddrinfo failed for " + host))
+}
+
+@When(BuildTarget.IS_UNIX && BuildTarget.OS != .Linux)
+fun ResolveSystemNative(host: String, preferV6: Bool) -> List[IpAddr] ! io.IoError {
+	let chost = match sffi.ToCString(host) {
+		.Some(p) => p
+		.None => return .Err(io.IoError.New(.InvalidInput, "dns: invalid hostname"))
+	}
+	defer unsafe { alloc.Free(chost) }
+	var hints = UnixAddrInfo{
+		aiFlags: 0 as ffi.CInt
+		aiFamily: 0 as ffi.CInt
+		aiSockType: 1 as ffi.CInt
+		aiProtocol: 0 as ffi.CInt
+		aiAddrLen: 0 as U32
+		aiAddr: .None
+		aiCanonName: .None
+		aiNext: .None
+	}
+	var res: ?*UnixAddrInfo = .None
+	let hintsPtr = unsafe &hints
+	let resPtr = unsafe &res
+	let rc = runtime.Blocking(() => {
+		unsafe unix_getaddrinfo(chost as *ffi.CChar, .None, hintsPtr, resPtr) as I64
+	})
+	if let .Some(head) = res {
+		defer unsafe { unix_freeaddrinfo(head) }
+		if rc != 0 {
+			return .Err(io.IoError.New(.NotFound, "dns: getaddrinfo failed for " + host))
+		}
+		let raw: List[IpAddr] = []
+		var cur: ?*UnixAddrInfo = .Some(head)
+		for true {
+			let node = match cur {
+				.Some(p) => p
+				.None => break
+			}
+			if let .Some(sa) = unsafe { (*node).aiAddr } {
+				if let .Some(sockAddr) = DecodeSockAddr(sa) {
+					AddUniqueIp(raw, sockAddr.ip)
+				}
+			}
+			cur = unsafe { (*node).aiNext }
+		}
+		if raw.Len() == 0 {
+			return .Err(io.IoError.New(.NotFound, "dns: no addresses found for " + host))
+		}
+		return .Ok(OrderAddrsByPref(raw, preferV6))
+	}
+	.Err(io.IoError.New(.NotFound, "dns: getaddrinfo failed for " + host))
+}
+
+// --- Linux pure-syscall /etc/hosts + /etc/resolv.conf reader (zero std.fs dependency) ---
+
+@When(BuildTarget.OS == .Linux)
+@Extern("fopen", lib: "c")
+unsafe fun dns_fopen(path: *ffi.CChar, mode: *ffi.CChar) -> ?*ffi.CVoid
+
+@When(BuildTarget.OS == .Linux)
+@Extern("fread", lib: "c")
+unsafe fun dns_fread(buf: *ffi.CVoid, size: ffi.CSize, count: ffi.CSize, fp: *ffi.CVoid) -> ffi.CSize
+
+@When(BuildTarget.OS == .Linux)
+@Extern("fclose", lib: "c")
+unsafe fun dns_fclose(fp: *ffi.CVoid) -> ffi.CInt
+
+@When(BuildTarget.OS == .Linux)
+fun ReadSmallEtcFile(path: *ffi.CChar) -> String {
+	let fpOpt = unsafe { dns_fopen(path, ffi.CStr("r")) }
+	let fp = match fpOpt {
+		.Some(f) => f
+		.None => return ""
+	}
+	defer unsafe { _ = dns_fclose(fp) }
+	let out: List[U8] = []
+	var chunk = Array[U8, 4096].Zero()
+	let maxBytes: I64 = 262144
+	for out.Len() < maxBytes {
+		let got = (unsafe { dns_fread(chunk.AsPtr() as *ffi.CVoid, 1 as ffi.CSize, 4096 as ffi.CSize, fp) }) as I64
+		if got <= 0 { break }
+		out.AppendSlice(chunk.AsSlice()[0..got])
+	}
+	if out.Len() == 0 { return "" }
+	String.FromBytes(out.AsSlice())
+}
+
+@When(BuildTarget.OS == .Linux)
+fun LookupEtcHosts(host: String, preferV6: Bool) -> List[IpAddr] {
+	let text = ReadSmallEtcFile(ffi.CStr("/etc/hosts"))
+	let found: List[IpAddr] = []
+	var pos = 0
+	let n = text.Len()
+	for pos < n {
+		var nl = pos
+		for nl < n && text.ByteAt(nl) != b'\n' { nl += 1 }
+		var lineEnd = nl
+		var ci = pos
+		for ci < lineEnd {
+			if text.ByteAt(ci) == b'#' { lineEnd = ci; break }
+			ci += 1
+		}
+		var p = pos
+		for p < lineEnd && (text.ByteAt(p) == b' ' || text.ByteAt(p) == b'\t' || text.ByteAt(p) == b'\r') { p += 1 }
+		if p < lineEnd {
+			var ipEnd = p
+			for ipEnd < lineEnd && text.ByteAt(ipEnd) != b' ' && text.ByteAt(ipEnd) != b'\t' && text.ByteAt(ipEnd) != b'\r' { ipEnd += 1 }
+			let ipStr = text.Slice(p, ipEnd)
+			if let .Some(ip) = IpAddr.Parse(ipStr) {
+				var tp = ipEnd
+				for tp < lineEnd {
+					for tp < lineEnd && (text.ByteAt(tp) == b' ' || text.ByteAt(tp) == b'\t' || text.ByteAt(tp) == b'\r') { tp += 1 }
+					if tp >= lineEnd { break }
+					var te = tp
+					for te < lineEnd && text.ByteAt(te) != b' ' && text.ByteAt(te) != b'\t' && text.ByteAt(te) != b'\r' { te += 1 }
+					let tok = text.Slice(tp, te)
+					if AsciiEqCI(tok, host) {
+						AddUniqueIp(found, ip)
+						break
+					}
+					tp = te
+				}
+			}
+		}
+		pos = nl + 1
+	}
+	if found.Len() > 0 {
+		return OrderAddrsByPref(found, preferV6)
+	}
+	found
+}
+
+@When(BuildTarget.OS == .Linux)
+fun DefaultDnsServers() -> List[SocketAddr] {
+	let text = ReadSmallEtcFile(ffi.CStr("/etc/resolv.conf"))
+	let servers: List[SocketAddr] = []
+	var pos = 0
+	let n = text.Len()
+	for pos < n {
+		var nl = pos
+		for nl < n && text.ByteAt(nl) != b'\n' { nl += 1 }
+		var lineEnd = nl
+		var ci = pos
+		for ci < lineEnd {
+			let b = text.ByteAt(ci)
+			if b == b'#' || b == b';' { lineEnd = ci; break }
+			ci += 1
+		}
+		var p = pos
+		for p < lineEnd && (text.ByteAt(p) == b' ' || text.ByteAt(p) == b'\t' || text.ByteAt(p) == b'\r') { p += 1 }
+		if lineEnd - p >= 11 && text.Slice(p, p + 10) == "nameserver" {
+			let sep = text.ByteAt(p + 10)
+			if sep == b' ' || sep == b'\t' {
+				p += 11
+				for p < lineEnd && (text.ByteAt(p) == b' ' || text.ByteAt(p) == b'\t') { p += 1 }
+				var e = p
+				for e < lineEnd && text.ByteAt(e) != b' ' && text.ByteAt(e) != b'\t' && text.ByteAt(e) != b'\r' { e += 1 }
+				let ipStr = text.Slice(p, e)
+				if let .Some(ip) = IpAddr.Parse(ipStr) {
+					servers.Push(SocketAddr.New(ip, 53u16))
+					if servers.Len() >= 3 { break }
+				}
+			}
+		}
+		pos = nl + 1
+	}
+	if servers.Len() == 0 {
+		servers.Push(SocketAddr.New(IpAddr.FromV4(1u8, 1u8, 1u8, 1u8), 53u16))
+	}
+	servers
+}
+
+@When(BuildTarget.OS == .Linux)
+fun ResolveSystemNative(host: String, preferV6: Bool) -> List[IpAddr] ! io.IoError {
+	let hostsMatches = LookupEtcHosts(host, preferV6)
+	if hostsMatches.Len() > 0 {
+		return .Ok(hostsMatches)
+	}
+	if AsciiEqCI(host, "localhost") {
+		let lh = if preferV6 {
+			[IpAddr.LocalhostV6(), IpAddr.LocalhostV4()]
+		} else {
+			[IpAddr.LocalhostV4(), IpAddr.LocalhostV6()]
+		}
+		return .Ok(lh)
+	}
+	let servers = DefaultDnsServers()
+	var lastErr = io.IoError.New(.NotFound, "dns: resolution failed for " + host)
+	for srv in servers {
+		match ResolveViaServer(host, srv, time.Duration.FromSeconds(3), preferV6) {
+			.Ok(addrs) => return .Ok(addrs)
+			.Err(e) => { lastErr = e }
+		}
+	}
+	.Err(lastErr)
+}
+
+// --- Pure-Lin RFC 1035 UDP DNS ---
+
+/// Builds a standard RFC 1035 DNS query packet for `host` with transaction ID `txId` and record type `qtype` (`1` = A, `28` = AAAA).
+pub fun BuildDnsQuery(host: String, txId: U16, qtype: U16) -> List[U8] ! io.IoError {
+	if DnsHasNul(host) {
+		return .Err(io.IoError.New(.InvalidInput, "dns: hostname contains NUL"))
+	}
+	var trimmed = host
+	if trimmed.Len() > 1 && trimmed.ByteAt(trimmed.Len() - 1) == b'.' {
+		trimmed = trimmed.Slice(0, trimmed.Len() - 1)
+	}
+	let n = trimmed.Len()
+	if n == 0 || n > 253 {
+		return .Err(io.IoError.New(.InvalidInput, "dns: invalid hostname length"))
+	}
+	let pkt = List[U8].WithCapacity(18 + n)
+	let idI = txId as I64
+	let qtI = qtype as I64
+	// 12-byte DNS header: ID, Flags=0x0100 (RD=1), QDCOUNT=1, AN/NS/AR=0
+	pkt.Push(((idI >> 8) & 255) as U8)
+	pkt.Push((idI & 255) as U8)
+	pkt.Push(1u8)
+	pkt.Push(0u8)
+	pkt.Push(0u8)
+	pkt.Push(1u8)
+	var z = 0
+	for z < 6 { pkt.Push(0u8); z += 1 }
+	// QNAME labels (strict 1..=63 validation)
+	var pos = 0
+	for pos < n {
+		var dot = pos
+		for dot < n && trimmed.ByteAt(dot) != b'.' {
+			let ch = trimmed.ByteAt(dot)
+			if ch <= b' ' {
+				return .Err(io.IoError.New(.InvalidInput, "dns: invalid character in hostname"))
+			}
+			dot += 1
+		}
+		let segLen = dot - pos
+		if segLen <= 0 || segLen > 63 {
+			return .Err(io.IoError.New(.InvalidInput, "dns: invalid label length"))
+		}
+		pkt.Push(segLen as U8)
+		var k = pos
+		for k < dot {
+			pkt.Push(trimmed.ByteAt(k))
+			k += 1
+		}
+		if dot == n { break }
+		pos = dot + 1
+		if pos == n {
+			return .Err(io.IoError.New(.InvalidInput, "dns: trailing dot after empty label"))
+		}
+	}
+	pkt.Push(0u8) // root label
+	// QTYPE, QCLASS = 1 (IN)
+	pkt.Push(((qtI >> 8) & 255) as U8)
+	pkt.Push((qtI & 255) as U8)
+	pkt.Push(0u8)
+	pkt.Push(1u8)
+	.Ok(pkt)
+}
+
+fun DnsSkipName(pkt: Slice[U8], startOff: I64) -> ?I64 {
+	var off = startOff
+	let n = pkt.Len()
+	var steps = 0
+	for off < n && steps < 128 {
+		let b = pkt[off] as I64
+		if b == 0 { return .Some(off + 1) }
+		if (b & 0xC0) == 0xC0 {
+			if off + 1 >= n { return .None }
+			return .Some(off + 2)
+		}
+		if (b & 0xC0) != 0 || b > 63 {
+			return .None
+		}
+		let next = off + 1 + b
+		if next > n { return .None }
+		off = next
+		steps += 1
+	}
+	.None
+}
+
+/// Parses and validates an RFC 1035 DNS response packet against `expectedTxId`, returning A/AAAA addresses.
+pub fun ParseDnsResponse(pkt: Slice[U8], expectedTxId: U16) -> List[IpAddr] ! io.IoError {
+	let n = pkt.Len()
+	if n < 12 {
+		return .Err(io.IoError.New(.InvalidInput, "dns: truncated response header"))
+	}
+	let respId = (((pkt[0] as I64) << 8) | (pkt[1] as I64)) as U16
+	if respId != expectedTxId {
+		return .Err(io.IoError.New(.InvalidInput, "dns: transaction ID mismatch"))
+	}
+	if (pkt[2] & 0x80u8) == 0u8 {
+		return .Err(io.IoError.New(.InvalidInput, "dns: packet is not a response (QR=0)"))
+	}
+	let rcode = (pkt[3] & 0x0Fu8) as I64
+	if rcode == 3 {
+		return .Err(io.IoError.New(.NotFound, "dns: host not found (NXDOMAIN)"))
+	}
+	if rcode != 0 {
+		return .Err(io.IoError.New(.Other, "dns: server error rcode=" + I64ToString(rcode)))
+	}
+	let qdCount = ((pkt[4] as I64) << 8) | (pkt[5] as I64)
+	let anCount = ((pkt[6] as I64) << 8) | (pkt[7] as I64)
+	if anCount <= 0 {
+		return .Err(io.IoError.New(.NotFound, "dns: no answer records"))
+	}
+	var off = 12
+	var qi = 0
+	for qi < qdCount {
+		off = match DnsSkipName(pkt, off) {
+			.Some(next) => next
+			.None => return .Err(io.IoError.New(.InvalidInput, "dns: malformed question name"))
+		}
+		if off + 4 > n {
+			return .Err(io.IoError.New(.InvalidInput, "dns: truncated question section"))
+		}
+		off += 4
+		qi += 1
+	}
+	let out: List[IpAddr] = []
+	var ai = 0
+	for ai < anCount {
+		off = match DnsSkipName(pkt, off) {
+			.Some(next) => next
+			.None => return .Err(io.IoError.New(.InvalidInput, "dns: malformed answer name"))
+		}
+		if off + 10 > n {
+			return .Err(io.IoError.New(.InvalidInput, "dns: truncated answer header"))
+		}
+		let rtype = ((pkt[off] as I64) << 8) | (pkt[off + 1] as I64)
+		let rclass = ((pkt[off + 2] as I64) << 8) | (pkt[off + 3] as I64)
+		let rdlen = ((pkt[off + 8] as I64) << 8) | (pkt[off + 9] as I64)
+		off += 10
+		if off + rdlen > n {
+			return .Err(io.IoError.New(.InvalidInput, "dns: truncated answer rdata"))
+		}
+		if rclass == 1 && rtype == 1 && rdlen == 4 {
+			var v4 = Array[U8, 4].Zero()
+			v4[0] = pkt[off]
+			v4[1] = pkt[off + 1]
+			v4[2] = pkt[off + 2]
+			v4[3] = pkt[off + 3]
+			AddUniqueIp(out, IpAddr.V4(v4))
+		} else if rclass == 1 && rtype == 28 && rdlen == 16 {
+			var v6 = Array[U8, 16].Zero()
+			var bi = 0
+			for bi < 16 {
+				v6[bi] = pkt[off + bi]
+				bi += 1
+			}
+			AddUniqueIp(out, IpAddr.V6(v6))
+		}
+		off += rdlen
+		ai += 1
+	}
+	if out.Len() == 0 {
+		return .Err(io.IoError.New(.NotFound, "dns: no A/AAAA records found"))
+	}
+	.Ok(out)
+}
+
+fun GenerateDnsTxId() -> U16 {
+	match rand.RandomU64() {
+		.Ok(v) => ((v ^ (v >> 16)) & 0xFFFFu64) as U16
+		.Err(_) => {
+			var rng = rand.Rng.New()
+			(rng.NextU64() & 0xFFFFu64) as U16
+		}
+	}
+}
+
+fun QueryDnsRecord(host: String, qtype: U16, server: SocketAddr, timeout: time.Duration) -> List[IpAddr] ! io.IoError {
+	let bindIp = if server.ip.IsV6() { IpAddr.UnspecifiedV6() } else { IpAddr.UnspecifiedV4() }
+	var sock = try UdpSocket.Bind(SocketAddr.New(bindIp, 0u16))
+	defer { sock.Close() }
+	let effTimeout = if timeout.AsNanos() > 0 { timeout } else { time.Duration.FromSeconds(3) }
+	sock.SetReadTimeout(effTimeout)
+	sock.SetWriteTimeout(effTimeout)
+
+	let txId = GenerateDnsTxId()
+	let query = try BuildDnsQuery(host, txId, qtype)
+	_ = try sock.SendTo(query.AsSlice(), server)
+
+	let deadlineNs = time.NowNanos() + effTimeout.AsNanos()
+	let rx: List[U8] = []
+	for true {
+		rx.Clear()
+		let meta = try sock.RecvFrom(rx, 2048)
+		// Validate source endpoint matches the queried DNS server
+		if meta.from.ip.Eq(server.ip) && meta.from.port == server.port {
+			let resp = rx[0..meta.n]
+			// Ignore mismatched txId / non-responses from stray packets until timeout
+			if resp.Len() >= 12 {
+				let gotId = (((resp[0] as I64) << 8) | (resp[1] as I64)) as U16
+				if gotId == txId && (resp[2] & 0x80u8) != 0u8 {
+					return ParseDnsResponse(resp, txId)
+				}
+			}
+		}
+		let rem = deadlineNs - time.NowNanos()
+		if rem <= 0 {
+			return .Err(io.IoError.New(.TimedOut, "dns: query timed out"))
+		}
+		sock.SetReadTimeout(time.Duration.FromNanos(rem))
+	}
+	.Err(io.IoError.New(.TimedOut, "dns: query timed out"))
+}
+
+fun ResolveViaServer(host: String, server: SocketAddr, timeout: time.Duration, preferV6: Bool) -> List[IpAddr] ! io.IoError {
+	let out: List[IpAddr] = []
+	var lastErr: ?io.IoError = .None
+	let firstType = if preferV6 { 28u16 } else { 1u16 }
+	let secondType = if preferV6 { 1u16 } else { 28u16 }
+	match QueryDnsRecord(host, firstType, server, timeout) {
+		.Ok(addrs) => { for a in addrs { AddUniqueIp(out, a) } }
+		.Err(e) => { lastErr = .Some(e) }
+	}
+	match QueryDnsRecord(host, secondType, server, timeout) {
+		.Ok(addrs) => { for a in addrs { AddUniqueIp(out, a) } }
+		.Err(e) => {
+			if lastErr.IsNone() { lastErr = .Some(e) }
+		}
+	}
+	if out.Len() > 0 {
+		return .Ok(out)
+	}
+	match lastErr {
+		.Some(e) => .Err(e)
+		.None => .Err(io.IoError.New(.NotFound, "dns: no records found"))
+	}
+}
+
+/// Resolves `host` to a list of IP addresses using the system resolver.
+pub fun Resolve(host: String) -> List[IpAddr] ! io.IoError {
+	ResolveWith(host, ResolveOptions{})
+}
+
+/// Resolves `host` to a list of IP addresses using explicit `ResolveOptions`.
+pub fun ResolveWith(host: String, opts: ResolveOptions) -> List[IpAddr] ! io.IoError {
+	if DnsHasNul(host) {
+		return .Err(io.IoError.New(.InvalidInput, "dns: hostname contains NUL"))
+	}
+	if host.Len() == 0 {
+		return .Err(io.IoError.New(.InvalidInput, "dns: empty hostname"))
+	}
+	if let .Some(ip) = ParseIpLiteralHost(host) {
+		return .Ok([ip])
+	}
+	if let .Some(srv) = opts.server {
+		if AsciiEqCI(host, "localhost") {
+			let lh = if opts.preferV6 {
+				[IpAddr.LocalhostV6(), IpAddr.LocalhostV4()]
+			} else {
+				[IpAddr.LocalhostV4(), IpAddr.LocalhostV6()]
+			}
+			return .Ok(lh)
+		}
+		return ResolveViaServer(host, srv, opts.timeout, opts.preferV6)
+	}
+	ResolveSystemNative(host, opts.preferV6)
+}

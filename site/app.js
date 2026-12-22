@@ -112,11 +112,10 @@ pub fun Main() -> I64 {
     let scores = ["lin": 100, "wasm": 99]
     let score = scores.GetOr("lin", 0)
     let words = "hello,lin,wasm".Split(",")
-    let joined = String.Join(words, " | ").ToUpper()
-    let jv = json.JsonValue.Parse("{\\"lang\\":\\"Lin\\"}")
-    let lang = match *jv.Get("lang") {
-        .Str(s) => s
-        _ => "?"
+    let joined = String.Join(words.AsSlice(), " | ").ToAsciiUpper()
+    let lang = match json.Parse("{\\"lang\\":\\"Lin\\"}") {
+        .Ok(jv) => jv.GetStr("lang") ?? "?"
+        .Err(e) => e.ToString()
     }
     let p = path.Path.New("src/app").Join("main.lin").ToString()
     Println("sum=\${sum}, lin=\${score}")

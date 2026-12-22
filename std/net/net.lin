@@ -1,19 +1,152 @@
-//! Cross-platform IPv4/IPv6 TCP, UDP, and pure-Lin RFC 1035 DNS networking.
+//! Cross-platform IPv4/IPv6 TCP, UDP, and DNS networking.
 //!
 //! Requires `BuildTarget.HAS_NET` (not available on `wasm32-wasi` Preview1).
 
 @file:When(BuildTarget.HAS_NET)
 
-import core.mem
-import std.alloc
-import std.ffi
-import std.fs
+import core.atomic
+import core.ffi
 import std.io
+import std.runtime
 import std.time
+
+const NET_I32_MAX: I64 = 2147483647
+const SOCK_CLOSING_BIT: I64 = 0x4000000000000000 // 1 << 62
+const SOCK_ACTIVE_MASK: I64 = 0x3FFFFFFFFFFFFFFF
+
+/// Shutdown direction for `TcpStream.Shutdown`.
+pub enum ShutdownHow {
+	Read
+	Write
+	Both
+}
+
+/// Configuration options for `TcpStream.ConnectWith`.
+pub struct ConnectOptions {
+	pub timeout: time.Duration = time.Duration.Zero()
+	pub noDelay: Bool = false
+	pub keepAlive: Bool = false
+}
+
+/// Configuration options for `TcpListener.ListenWith`.
+pub struct ListenOptions {
+	pub backlog: I64 = 128
+	pub reuseAddr: Bool = true
+	pub v6Only: Bool = false
+}
+
+/// Metadata returned by `UdpSocket.RecvFrom`: byte count read and sender `SocketAddr`.
+pub struct UdpRecvMeta {
+	pub n: I64
+	pub from: SocketAddr
+}
+
+struct SocketInner {
+	pub ioState: atomic.I64
+	pub fd: atomic.I64
+	pub pollDesc: ?*ffi.CVoid
+	pub localAddr: SocketAddr
+	pub peerAddr: ?SocketAddr
+	pub isV6: Bool
+	pub connected: atomic.Bool
+	pub readTimeoutNs: atomic.I64
+	pub writeTimeoutNs: atomic.I64
+}
 
 @ReprC
 struct SockAddrStorage {
 	raw: Array[U64, 16]
+}
+
+fun NewSocketInner(fd: I64, pd: ?*ffi.CVoid, local: SocketAddr, peer: ?SocketAddr, isV6: Bool, connected: Bool) -> ^SocketInner {
+	box SocketInner{
+		ioState: atomic.I64.New(0)
+		fd: atomic.I64.New(fd)
+		pollDesc: pd
+		localAddr: local
+		peerAddr: peer
+		isV6: isV6
+		connected: atomic.Bool.New(connected)
+		readTimeoutNs: atomic.I64.New(0)
+		writeTimeoutNs: atomic.I64.New(0)
+	}
+}
+
+fun IsSocketClosed(inner: ^SocketInner) -> Bool {
+	((*inner).ioState.Load() & SOCK_CLOSING_BIT) != 0 || (*inner).fd.Load() == -1
+}
+
+fun TryAcquireSocketIo(inner: ^SocketInner) -> ?struct(I64, ?*ffi.CVoid) {
+	for true {
+		let st = (*inner).ioState.Load()
+		if (st & SOCK_CLOSING_BIT) != 0 {
+			return .None
+		}
+		if (*inner).ioState.CompareExchange(st, st + 1) {
+			let fd = (*inner).fd.Load()
+			if fd == -1 {
+				_ = (*inner).ioState.FetchSub(1)
+				return .None
+			}
+			return .Some(.(fd, (*inner).pollDesc))
+		}
+	}
+	.None
+}
+
+fun ReleaseSocketIo(inner: ^SocketInner) {
+	_ = (*inner).ioState.FetchSub(1)
+}
+
+fun CloseSocketInner(inner: ^SocketInner) {
+	var wonClose = false
+	for true {
+		let st = (*inner).ioState.Load()
+		if (st & SOCK_CLOSING_BIT) != 0 {
+			return
+		}
+		if (*inner).ioState.CompareExchange(st, st | SOCK_CLOSING_BIT) {
+			wonClose = true
+			break
+		}
+	}
+	if !wonClose { return }
+
+	let fd = (*inner).fd.Load()
+	let pd = (*inner).pollDesc
+	if fd != -1 {
+		RawUnblockSocket(fd, pd)
+		var iters: I64 = 0
+		for ((*inner).ioState.Load() & SOCK_ACTIVE_MASK) != 0 {
+			if iters < 64 {
+				runtime.Yield()
+			} else {
+				RawUnblockSocket(fd, pd)
+				time.SleepMillis(1)
+			}
+			iters += 1
+		}
+	}
+	let oldFd = (*inner).fd.Swap(-1)
+	(*inner).pollDesc = .None
+	if oldFd != -1 {
+		RawClosePoll(pd)
+		RawClose(oldFd)
+	}
+}
+
+fun DurationToTimeoutNs(d: time.Duration) -> I64 {
+	let ns = d.AsNanos()
+	if ns <= 0 { 0 } else { ns }
+}
+
+fun DurationToTimeoutMs(d: time.Duration) -> I64 {
+	let ns = d.AsNanos()
+	if ns <= 0 { return 0 }
+	var ms = ns / 1000000
+	if (ns % 1000000) != 0 { ms += 1 }
+	if ms > NET_I32_MAX { return NET_I32_MAX }
+	ms
 }
 
 fun AfInet6() -> I64 {
@@ -53,6 +186,7 @@ fun EncodeSockAddr(addr: SocketAddr, outBuf: *SockAddrStorage) -> I64 {
 		p64[3] = 0 as U64
 		let b = outBuf as *U8
 		let hasLen = HasSockAddrLen()
+		let portI = addr.port as I64
 		match addr.ip {
 			.V4(octs) => {
 				if hasLen {
@@ -62,8 +196,8 @@ fun EncodeSockAddr(addr: SocketAddr, outBuf: *SockAddrStorage) -> I64 {
 					b[0] = 2 as U8
 					b[1] = 0 as U8
 				}
-				b[2] = ((addr.port >> 8) & 255) as U8
-				b[3] = (addr.port & 255) as U8
+				b[2] = ((portI >> 8) & 255) as U8
+				b[3] = (portI & 255) as U8
 				b[4] = octs[0]
 				b[5] = octs[1]
 				b[6] = octs[2]
@@ -79,8 +213,8 @@ fun EncodeSockAddr(addr: SocketAddr, outBuf: *SockAddrStorage) -> I64 {
 					b[0] = (af6 & 255) as U8
 					b[1] = ((af6 >> 8) & 255) as U8
 				}
-				b[2] = ((addr.port >> 8) & 255) as U8
-				b[3] = (addr.port & 255) as U8
+				b[2] = ((portI >> 8) & 255) as U8
+				b[3] = (portI & 255) as U8
 				var i = 0
 				for i < 16 {
 					b[8 + i] = bytes[i]
@@ -100,7 +234,7 @@ fun DecodeSockAddr(buf: *SockAddrStorage) -> ?SocketAddr {
 		} else {
 			(b[0] as I64) | ((b[1] as I64) << 8)
 		}
-		let port = ((b[2] as I64) << 8) | (b[3] as I64)
+		let port = (((b[2] as I64) << 8) | (b[3] as I64)) as U16
 		if family == 2 {
 			var octs = Array[U8, 4].Zero()
 			octs[0] = b[4]
@@ -126,1593 +260,10 @@ fun MapNetRcToIoError(rc: I64, timeoutMsg: String, failMsg: String) -> io.IoErro
 	if rc == -2 { return io.IoError.New(.TimedOut, timeoutMsg) }
 	if rc == -3 { return io.IoError.New(.ConnectionReset, failMsg) }
 	if rc == -4 { return io.IoError.New(.ConnectionRefused, failMsg) }
+	if rc == -5 { return io.IoError.New(.BrokenPipe, failMsg) }
+	if rc == -6 { return io.IoError.New(.Interrupted, failMsg) }
+	if rc == -7 { return io.IoError.New(.PermissionDenied, failMsg) }
+	if rc == -8 { return io.IoError.New(.Other, failMsg + ": address already in use") }
+	if rc == -9 { return io.IoError.New(.InvalidInput, failMsg) }
 	io.IoError.New(.Other, failMsg)
-}
-
-// --- Windows WinSock2 Bindings ---
-
-@When(BuildTarget.OS == .Windows)
-@ReprC
-struct WSAData {
-	raw: Array[U64, 64]
-}
-
-@When(BuildTarget.OS == .Windows)
-unsafe var gWsaReady: Bool = false
-
-@When(BuildTarget.OS == .Windows)
-@Extern("WSAStartup", lib: "ws2_32")
-fun win_wsa_startup(ver: U16, data: *ffi.CVoid) -> ffi.CInt
-
-@Extern("lin_sched_enter_blocking")
-fun rt_enter_blocking()
-
-@Extern("lin_sched_exit_blocking")
-fun rt_exit_blocking()
-
-@When(BuildTarget.OS == .Windows)
-@Extern("WSASocketW", lib: "ws2_32")
-fun win_wsa_socket(af: ffi.CInt, typ: ffi.CInt, proto: ffi.CInt, info: ?*ffi.CVoid, grp: U32, flags: U32) -> USize
-
-@When(BuildTarget.OS == .Windows)
-@Extern("lin_netpoll_win_open")
-fun win_netpoll_open(s: I64) -> ?*ffi.CVoid
-
-@When(BuildTarget.OS == .Windows)
-@Extern("lin_netpoll_win_accept")
-fun win_netpoll_accept(listener: I64, client: I64, acceptPtr: *ffi.CVoid) -> I64
-
-@When(BuildTarget.OS == .Windows)
-@Extern("lin_netpoll_win_recv")
-fun win_netpoll_recv(s: I64, buf: *U8, len: I64, timeoutNs: I64) -> I64
-
-@When(BuildTarget.OS == .Windows)
-@Extern("lin_netpoll_win_send")
-fun win_netpoll_send(s: I64, buf: *U8, len: I64, timeoutNs: I64) -> I64
-
-@When(BuildTarget.OS == .Windows)
-@Extern("socket", lib: "ws2_32")
-fun win_socket(af: ffi.CInt, typ: ffi.CInt, proto: ffi.CInt) -> USize
-
-@When(BuildTarget.OS == .Windows)
-@Extern("bind", lib: "ws2_32")
-fun win_bind(s: USize, addr: *ffi.CVoid, namelen: ffi.CInt) -> ffi.CInt
-
-@When(BuildTarget.OS == .Windows)
-@Extern("listen", lib: "ws2_32")
-fun win_listen(s: USize, backlog: ffi.CInt) -> ffi.CInt
-
-@When(BuildTarget.OS == .Windows)
-@Extern("WSAIoctl", lib: "ws2_32")
-fun win_wsa_ioctl(s: USize, code: U32, input: *ffi.CVoid, inputSize: U32, output: *ffi.CVoid, outputSize: U32, written: *U32, ov: ?*ffi.CVoid, cb: ?*ffi.CVoid) -> ffi.CInt
-
-@When(BuildTarget.OS == .Windows)
-@Extern("setsockopt", lib: "ws2_32")
-fun win_setsockopt(s: USize, level: ffi.CInt, opt: ffi.CInt, value: *ffi.CVoid, len: ffi.CInt) -> ffi.CInt
-
-@When(BuildTarget.OS == .Windows)
-@Extern("connect", lib: "ws2_32")
-fun win_connect(s: USize, addr: *ffi.CVoid, namelen: ffi.CInt) -> ffi.CInt
-
-@When(BuildTarget.OS == .Windows)
-@Extern("ioctlsocket", lib: "ws2_32")
-fun win_ioctlsocket(s: USize, cmd: U32, argp: *U32) -> ffi.CInt
-
-@When(BuildTarget.OS == .Windows)
-@Extern("WSAGetLastError", lib: "ws2_32")
-fun win_wsa_get_last_error() -> ffi.CInt
-
-@When(BuildTarget.OS == .Windows)
-@Extern("select", lib: "ws2_32")
-fun win_select(nfds: ffi.CInt, readfds: ?*ffi.CVoid, writefds: ?*ffi.CVoid, exceptfds: ?*ffi.CVoid, timeout: *ffi.CVoid) -> ffi.CInt
-
-@When(BuildTarget.OS == .Windows)
-@Extern("getsockopt", lib: "ws2_32")
-fun win_getsockopt(s: USize, level: ffi.CInt, opt: ffi.CInt, value: *ffi.CVoid, len: *ffi.CInt) -> ffi.CInt
-
-@When(BuildTarget.OS == .Windows)
-@ReprC
-struct WinFdSet1 {
-	fdCount: U32
-	fd0: USize
-}
-
-@When(BuildTarget.OS == .Windows)
-@ReprC
-struct WinTimeval {
-	tvSec: I32
-	tvUsec: I32
-}
-
-@When(BuildTarget.OS == .Windows)
-@Extern("closesocket", lib: "ws2_32")
-fun win_closesocket(s: USize) -> ffi.CInt
-
-@When(BuildTarget.OS == .Windows)
-@Extern("getsockname", lib: "ws2_32")
-fun win_getsockname(s: USize, addr: *ffi.CVoid, namelen: *ffi.CInt) -> ffi.CInt
-
-@When(BuildTarget.OS == .Windows)
-@Extern("send", lib: "ws2_32")
-fun win_send(s: USize, buf: *U8, len: ffi.CInt, flags: ffi.CInt) -> ffi.CInt
-
-@When(BuildTarget.OS == .Windows)
-@Extern("recv", lib: "ws2_32")
-fun win_recv(s: USize, buf: *U8, len: ffi.CInt, flags: ffi.CInt) -> ffi.CInt
-
-@When(BuildTarget.OS == .Windows)
-@Extern("sendto", lib: "ws2_32")
-fun win_sendto(s: USize, buf: *U8, len: ffi.CInt, flags: ffi.CInt, addr: *ffi.CVoid, tolen: ffi.CInt) -> ffi.CInt
-
-@When(BuildTarget.OS == .Windows)
-@Extern("recvfrom", lib: "ws2_32")
-fun win_recvfrom(s: USize, buf: *U8, len: ffi.CInt, flags: ffi.CInt, addr: *ffi.CVoid, fromlen: *ffi.CInt) -> ffi.CInt
-
-@When(BuildTarget.IS_UNIX)
-@Extern("sendto")
-fun posix_sendto(fd: ffi.CInt, buf: *U8, len: ffi.CSize, flags: ffi.CInt, addr: *ffi.CVoid, tolen: U32) -> ffi.CSSize
-
-@When(BuildTarget.IS_UNIX)
-@Extern("recvfrom")
-fun posix_recvfrom(fd: ffi.CInt, buf: *U8, len: ffi.CSize, flags: ffi.CInt, addr: *ffi.CVoid, fromlen: *U32) -> ffi.CSSize
-
-@When(BuildTarget.OS == .Windows)
-fun EnsureNetInit() -> Bool {
-	unsafe {
-		if gWsaReady { return true }
-		var wsa = WSAData{ raw: Array[U64, 64].Zero() }
-		let rc = win_wsa_startup(514 as U16, ((&wsa) as *ffi.CVoid))
-		if (rc as I64) == 0 {
-			gWsaReady = true
-			return true
-		}
-		false
-	}
-}
-
-@When(BuildTarget.OS == .Windows)
-fun WinMapErrorCode(e: I64) -> I64 {
-	if e == 10060 || e == 10035 { return -2 } // WSAETIMEDOUT | WSAEWOULDBLOCK
-	if e == 10054 { return -3 } // WSAECONNRESET
-	if e == 10061 { return -4 } // WSAECONNREFUSED
-	-1
-}
-
-@When(BuildTarget.OS == .Windows)
-fun RawTcpSocket(isV6: Bool) -> I64 {
-	let af = if isV6 { AfInet6() } else { 2 }
-	// WSA_FLAG_OVERLAPPED = 1
-	let s = unsafe win_wsa_socket(af as ffi.CInt, 1 as ffi.CInt, 6 as ffi.CInt, .None, 0 as U32, 1 as U32)
-	s as I64
-}
-
-@When(BuildTarget.OS == .Windows)
-fun RawUdpSocket(isV6: Bool) -> I64 {
-	let af = if isV6 { AfInet6() } else { 2 }
-	let s = unsafe win_socket(af as ffi.CInt, 2 as ffi.CInt, 17 as ffi.CInt)
-	s as I64
-}
-
-@When(BuildTarget.OS == .Windows)
-fun RawOpenStreamPoll(h: I64) -> ?*ffi.CVoid {
-	unsafe win_netpoll_open(h)
-}
-
-@When(BuildTarget.OS == .Windows)
-fun RawOpenUdpPoll(h: I64) -> ?*ffi.CVoid {
-	_ = h
-	.None
-}
-
-@When(BuildTarget.OS == .Windows)
-fun RawOpenListenerPoll(h: I64) -> ?*ffi.CVoid {
-	// Look up WSAID_ACCEPTEX once on the listener's Winsock provider.
-	let getExtensionFunctionPointer = 0xC8000006 as U32
-	var guid: Array[U32, 4] = [0xb5367df1, 0x11cfcbac, 0x8000ca95, 0x92a1485f]
-	var acceptPtr: ?*ffi.CVoid = .None
-	var written = 0 as U32
-	unsafe {
-		let rc = win_wsa_ioctl(h as USize, getExtensionFunctionPointer, guid.AsPtr() as *ffi.CVoid, 16 as U32, (&acceptPtr) as *ffi.CVoid, SizeOf[USize]() as U32, &written, .None, .None)
-		if rc != 0 || written != SizeOf[USize]() as U32 || acceptPtr == .None { return .None }
-		if win_netpoll_open(h) == .None { return .None }
-	}
-	acceptPtr
-}
-
-@When(BuildTarget.OS == .Windows)
-fun RawClosePoll(pd: ?*ffi.CVoid) {
-	_ = pd
-}
-
-@When(BuildTarget.OS == .Windows)
-fun PrepareTcpListener(h: I64) -> Bool {
-	// Winsock's SO_REUSEADDR also permits binding over an active listener.
-	_ = h
-	true
-}
-
-@When(BuildTarget.OS == .Windows)
-fun RawSetV6Only(h: I64, enabled: Bool) -> Bool {
-	if h == -1 { return false }
-	var flag = (if enabled { 1 } else { 0 }) as ffi.CInt
-	// IPPROTO_IPV6 = 41, IPV6_V6ONLY = 27 on Windows
-	(unsafe win_setsockopt(h as USize, 41 as ffi.CInt, 27 as ffi.CInt, (&flag) as *ffi.CVoid, SizeOf[ffi.CInt]() as ffi.CInt)) == (0 as ffi.CInt)
-}
-
-@When(BuildTarget.OS == .Windows)
-fun RawBind(h: I64, addr: *ffi.CVoid, len: I64) -> I64 {
-	(unsafe win_bind(h as USize, addr, len as ffi.CInt)) as I64
-}
-
-@When(BuildTarget.OS == .Windows)
-fun RawListen(h: I64, backlog: I64) -> I64 {
-	(unsafe win_listen(h as USize, backlog as ffi.CInt)) as I64
-}
-
-@When(BuildTarget.OS == .Windows)
-fun RawAccept(h: I64, pd: ?*ffi.CVoid, isV6: Bool) -> I64 {
-	let acceptPtr = match pd { .Some(p) => p; .None => return -1 }
-	let client = RawTcpSocket(isV6)
-	if client == -1 { return -1 }
-	// A blocking accept on worker 0 can strand the main task until the next client connects.
-	if (unsafe win_netpoll_accept(h, client, acceptPtr)) != 0 {
-		RawClose(client)
-		return -1
-	}
-	let updateAcceptContext = 0x700b as ffi.CInt
-	var listener = h as USize
-	let rc = unsafe win_setsockopt(client as USize, 0xffff as ffi.CInt, updateAcceptContext, (&listener) as *ffi.CVoid, SizeOf[USize]() as ffi.CInt)
-	if rc != 0 {
-		RawClose(client)
-		return -1
-	}
-	client
-}
-
-@When(BuildTarget.OS == .Windows)
-fun RawConnect(h: I64, addr: *ffi.CVoid, len: I64) -> I64 {
-	unsafe rt_enter_blocking()
-	defer { unsafe rt_exit_blocking() }
-	(unsafe win_connect(h as USize, addr, len as ffi.CInt)) as I64
-}
-
-@When(BuildTarget.OS == .Windows)
-fun RawConnectTimeoutMs(h: I64, addr: *ffi.CVoid, len: I64, timeoutMs: I64) -> I64 {
-	if timeoutMs <= 0 {
-		return RawConnect(h, addr, len)
-	}
-	unsafe rt_enter_blocking()
-	defer { unsafe rt_exit_blocking() }
-	let fionbio = 0x8004667E as U32
-	var nonBlock = 1 as U32
-	if (unsafe win_ioctlsocket(h as USize, fionbio, &nonBlock)) != 0 {
-		return -1
-	}
-	var blocking = 0 as U32
-	let rc = (unsafe win_connect(h as USize, addr, len as ffi.CInt)) as I64
-	if rc == 0 {
-		_ = unsafe win_ioctlsocket(h as USize, fionbio, &blocking)
-		return 0
-	}
-	let err = (unsafe win_wsa_get_last_error()) as I64
-	if err != 0 && err != 10035 && err != 10036 { // WSAEWOULDBLOCK | WSAEINPROGRESS (0 if TLS clobbered LastError)
-		_ = unsafe win_ioctlsocket(h as USize, fionbio, &blocking)
-		return -1
-	}
-	var wfds = WinFdSet1{ fdCount: 1 as U32; fd0: h as USize }
-	var efds = WinFdSet1{ fdCount: 1 as U32; fd0: h as USize }
-	var tv = WinTimeval{
-		tvSec: (timeoutMs / 1000) as I32
-		tvUsec: ((timeoutMs % 1000) * 1000) as I32
-	}
-	let sel = (unsafe win_select(0 as ffi.CInt, .None, .Some((&wfds) as *ffi.CVoid), .Some((&efds) as *ffi.CVoid), (&tv) as *ffi.CVoid)) as I64
-	if sel == 0 {
-		_ = unsafe win_ioctlsocket(h as USize, fionbio, &blocking)
-		return -2 // timeout
-	}
-	if sel < 0 {
-		_ = unsafe win_ioctlsocket(h as USize, fionbio, &blocking)
-		return -1
-	}
-	var soErr = 0 as ffi.CInt
-	var soLen = SizeOf[ffi.CInt]() as ffi.CInt
-	let gsrc = (unsafe win_getsockopt(h as USize, 0xFFFF as ffi.CInt, 0x1007 as ffi.CInt, (&soErr) as *ffi.CVoid, &soLen)) as I64
-	_ = unsafe win_ioctlsocket(h as USize, fionbio, &blocking)
-	if gsrc != 0 || (soErr as I64) != 0 || (efds.fdCount as I64) != 0 {
-		return -1
-	}
-	0
-}
-
-@When(BuildTarget.OS == .Windows)
-fun RawSend(h: I64, pd: ?*ffi.CVoid, buf: *U8, len: I64, timeoutNs: I64) -> I64 {
-	_ = pd
-	unsafe win_netpoll_send(h, buf, len, timeoutNs)
-}
-
-@When(BuildTarget.OS == .Windows)
-fun RawRecv(h: I64, pd: ?*ffi.CVoid, buf: *U8, len: I64, timeoutNs: I64) -> I64 {
-	_ = pd
-	unsafe win_netpoll_recv(h, buf, len, timeoutNs)
-}
-
-@When(BuildTarget.OS == .Windows)
-fun RawUdpSend(h: I64, pd: ?*ffi.CVoid, buf: *U8, len: I64, timeoutNs: I64) -> I64 {
-	_ = pd; _ = timeoutNs
-	unsafe {
-		rt_enter_blocking()
-		let n = win_send(h as USize, buf, len as ffi.CInt, 0 as ffi.CInt) as I64
-		let err = if n < 0 { win_wsa_get_last_error() as I64 } else { 0 }
-		rt_exit_blocking()
-		if n < 0 { return WinMapErrorCode(err) }
-		n
-	}
-}
-
-@When(BuildTarget.OS == .Windows)
-fun RawUdpRecv(h: I64, pd: ?*ffi.CVoid, buf: *U8, len: I64, timeoutNs: I64) -> I64 {
-	_ = pd; _ = timeoutNs
-	unsafe {
-		rt_enter_blocking()
-		let n = win_recv(h as USize, buf, len as ffi.CInt, 0 as ffi.CInt) as I64
-		let err = if n < 0 { win_wsa_get_last_error() as I64 } else { 0 }
-		rt_exit_blocking()
-		if n < 0 { return WinMapErrorCode(err) }
-		n
-	}
-}
-
-@When(BuildTarget.OS == .Windows)
-fun RawUdpSendTo(h: I64, pd: ?*ffi.CVoid, buf: *U8, len: I64, addr: *ffi.CVoid, addrLen: I64, timeoutNs: I64) -> I64 {
-	_ = pd; _ = timeoutNs
-	unsafe {
-		rt_enter_blocking()
-		let n = win_sendto(h as USize, buf, len as ffi.CInt, 0 as ffi.CInt, addr, addrLen as ffi.CInt) as I64
-		let err = if n < 0 { win_wsa_get_last_error() as I64 } else { 0 }
-		rt_exit_blocking()
-		if n < 0 { return WinMapErrorCode(err) }
-		n
-	}
-}
-
-@When(BuildTarget.OS == .Windows)
-fun RawUdpRecvFrom(h: I64, pd: ?*ffi.CVoid, buf: *U8, len: I64, outSa: *SockAddrStorage, timeoutNs: I64) -> I64 {
-	_ = pd; _ = timeoutNs
-	unsafe {
-		var alen: ffi.CInt = SizeOf[SockAddrStorage]() as ffi.CInt
-		rt_enter_blocking()
-		let n = win_recvfrom(h as USize, buf, len as ffi.CInt, 0 as ffi.CInt, (outSa as *ffi.CVoid), &alen) as I64
-		let err = if n < 0 { win_wsa_get_last_error() as I64 } else { 0 }
-		rt_exit_blocking()
-		if n < 0 { return WinMapErrorCode(err) }
-		n
-	}
-}
-
-@When(BuildTarget.OS == .Windows)
-fun RawClose(h: I64) {
-	if h != -1 {
-		unsafe win_closesocket(h as USize)
-	}
-}
-
-@When(BuildTarget.OS == .Windows)
-fun RawSetNoDelay(h: I64, enabled: Bool) -> Bool {
-	if h == -1 { return false }
-	var flag = (if enabled { 1 } else { 0 }) as ffi.CInt
-	(unsafe win_setsockopt(h as USize, 6 as ffi.CInt, 1 as ffi.CInt, (&flag) as *ffi.CVoid, SizeOf[ffi.CInt]() as ffi.CInt)) == (0 as ffi.CInt)
-}
-
-@When(BuildTarget.OS == .Windows)
-fun RawLocalPort(h: I64) -> I64 {
-	var sa = SockAddrStorage{ raw: Array[U64, 16].Zero() }
-	var slen: ffi.CInt = SizeOf[SockAddrStorage]() as ffi.CInt
-	let rc = unsafe win_getsockname(h as USize, ((&sa) as *ffi.CVoid), &slen)
-	if (rc as I64) != 0 { return 0 }
-	match DecodeSockAddr(unsafe &sa) {
-		.Some(a) => a.port
-		.None => 0
-	}
-}
-
-@When(BuildTarget.OS == .Windows)
-fun RawSetSockTimeoutMs(h: I64, isRead: Bool, ms: I64) -> Bool {
-	let opt: I32 = if isRead { 0x1006i32 } else { 0x1005i32 }
-	var tv: U32 = (if ms > 0 { ms } else { 0 }) as U32
-	unsafe win_setsockopt(h as USize, 0xffff as ffi.CInt, opt as ffi.CInt, (&tv) as *ffi.CVoid, SizeOf[U32]() as ffi.CInt) == 0
-}
-
-// --- POSIX (Linux / macOS / FreeBSD / Android / iOS / OHOS) Socket Bindings ---
-
-@When(BuildTarget.IS_UNIX)
-@Extern("socket")
-fun unix_socket(af: ffi.CInt, typ: ffi.CInt, proto: ffi.CInt) -> ffi.CInt
-
-@When(BuildTarget.IS_UNIX)
-@Extern("setsockopt")
-fun unix_setsockopt(fd: ffi.CInt, level: ffi.CInt, name: ffi.CInt, value: *ffi.CVoid, len: U32) -> ffi.CInt
-
-@When(BuildTarget.IS_UNIX)
-@Extern("bind")
-fun unix_bind(fd: ffi.CInt, addr: *ffi.CVoid, namelen: U32) -> ffi.CInt
-
-@When(BuildTarget.IS_UNIX)
-@Extern("listen")
-fun unix_listen(fd: ffi.CInt, backlog: ffi.CInt) -> ffi.CInt
-
-@When(BuildTarget.IS_UNIX)
-@Extern("accept")
-fun unix_accept(fd: ffi.CInt, addr: ?*ffi.CVoid, addrlen: ?*U32) -> ffi.CInt
-
-@When(BuildTarget.IS_UNIX)
-@Extern("connect")
-fun unix_connect(fd: ffi.CInt, addr: *ffi.CVoid, namelen: U32) -> ffi.CInt
-
-@When(BuildTarget.IS_UNIX)
-@Extern("fcntl")
-fun unix_fcntl(fd: ffi.CInt, cmd: ffi.CInt, ...) -> ffi.CInt
-
-@When(BuildTarget.IS_UNIX)
-@Extern("poll")
-fun unix_poll(fds: *ffi.CVoid, nfds: U64, timeoutMs: ffi.CInt) -> ffi.CInt
-
-@When(BuildTarget.IS_UNIX)
-@Extern("getsockopt")
-fun unix_getsockopt(fd: ffi.CInt, level: ffi.CInt, opt: ffi.CInt, value: *ffi.CVoid, len: *U32) -> ffi.CInt
-
-@When(BuildTarget.IS_UNIX)
-@ReprC
-struct UnixPollFd {
-	fd: I32
-	events: I16
-	revents: I16
-}
-
-@When(BuildTarget.IS_UNIX)
-@Extern("send")
-fun unix_send(fd: ffi.CInt, buf: *U8, len: ffi.CSize, flags: ffi.CInt) -> ffi.CSSize
-
-@When(BuildTarget.IS_UNIX)
-@Extern("recv")
-fun unix_recv(fd: ffi.CInt, buf: *U8, len: ffi.CSize, flags: ffi.CInt) -> ffi.CSSize
-
-@When(BuildTarget.IS_UNIX)
-@Extern("close")
-fun unix_close(fd: ffi.CInt) -> ffi.CInt
-
-@When(BuildTarget.IS_UNIX)
-@Extern("getsockname")
-fun unix_getsockname(fd: ffi.CInt, addr: *ffi.CVoid, addrlen: *U32) -> ffi.CInt
-
-@When(BuildTarget.OS == .Linux)
-@Extern("__errno_location", lib: "c")
-fun linux_errno_loc() -> *ffi.CInt
-
-@When(BuildTarget.OS == .Ohos)
-@Extern("__errno_location", lib: "c")
-fun ohos_errno_loc() -> *ffi.CInt
-
-@When(BuildTarget.OS == .Android)
-@Extern("__errno", lib: "c")
-fun android_errno_loc() -> *ffi.CInt
-
-@When(BuildTarget.OS == .MacOS)
-@Extern("__error", lib: "c")
-fun darwin_errno_loc() -> *ffi.CInt
-
-@When(BuildTarget.OS == .Ios || BuildTarget.OS == .IosSim || BuildTarget.OS == .FreeBSD)
-@Extern("__error", lib: "c")
-fun ios_errno_loc() -> *ffi.CInt
-
-@When(BuildTarget.IS_UNIX)
-@Extern("lin_netpoll_unix_open")
-fun unix_netpoll_open(fd: I64) -> ?*ffi.CVoid
-
-@When(BuildTarget.IS_UNIX)
-@Extern("lin_netpoll_unix_arm")
-fun unix_netpoll_arm(pd: *ffi.CVoid, isWrite: I64)
-
-@When(BuildTarget.IS_UNIX)
-@Extern("lin_netpoll_unix_wait")
-fun unix_netpoll_wait(pd: *ffi.CVoid, isWrite: I64, timeoutNs: I64) -> I64
-
-@When(BuildTarget.IS_UNIX)
-@Extern("lin_netpoll_unix_close")
-fun unix_netpoll_close(pd: *ffi.CVoid)
-
-@When(BuildTarget.IS_UNIX)
-fun EnsureNetInit() -> Bool {
-	true
-}
-
-@When(BuildTarget.OS == .Linux)
-fun UnixLastErrno() -> I64 {
-	unsafe { (*(linux_errno_loc())) as I64 }
-}
-
-@When(BuildTarget.OS == .Ohos)
-fun UnixLastErrno() -> I64 {
-	unsafe { (*(ohos_errno_loc())) as I64 }
-}
-
-@When(BuildTarget.OS == .Android)
-fun UnixLastErrno() -> I64 {
-	unsafe { (*(android_errno_loc())) as I64 }
-}
-
-@When(BuildTarget.OS == .MacOS)
-fun UnixLastErrno() -> I64 {
-	unsafe { (*(darwin_errno_loc())) as I64 }
-}
-
-@When(BuildTarget.OS == .Ios || BuildTarget.OS == .IosSim || BuildTarget.OS == .FreeBSD)
-fun UnixLastErrno() -> I64 {
-	unsafe { (*(ios_errno_loc())) as I64 }
-}
-
-@When(BuildTarget.IS_UNIX)
-fun UnixIsWouldBlock(err: I64) -> Bool {
-	if HasSockAddrLen() {
-		return err == 35 || err == 4 // EAGAIN(35) | EINTR(4) on BSD/macOS/iOS
-	}
-	err == 11 || err == 4 // EAGAIN(11) | EINTR(4) on Linux/Android/OHOS
-}
-
-@When(BuildTarget.IS_UNIX)
-fun UnixMapErrnoCode(err: I64) -> I64 {
-	if HasSockAddrLen() {
-		if err == 54 { return -3 } // ECONNRESET
-		if err == 61 { return -4 } // ECONNREFUSED
-		if err == 60 { return -2 } // ETIMEDOUT
-	} else {
-		if err == 104 { return -3 } // ECONNRESET
-		if err == 111 { return -4 } // ECONNREFUSED
-		if err == 110 { return -2 } // ETIMEDOUT
-	}
-	-1
-}
-
-@When(BuildTarget.IS_UNIX)
-fun RawTcpSocket(isV6: Bool) -> I64 {
-	let af = if isV6 { AfInet6() } else { 2 }
-	(unsafe unix_socket(af as ffi.CInt, 1 as ffi.CInt, 6 as ffi.CInt)) as I64
-}
-
-@When(BuildTarget.IS_UNIX)
-fun RawUdpSocket(isV6: Bool) -> I64 {
-	let af = if isV6 { AfInet6() } else { 2 }
-	(unsafe unix_socket(af as ffi.CInt, 2 as ffi.CInt, 17 as ffi.CInt)) as I64
-}
-
-@When(BuildTarget.IS_UNIX)
-fun PrepareTcpListener(h: I64) -> Bool {
-	let bsd = HasSockAddrLen()
-	let level = if bsd { 0xFFFF } else { 1 }
-	let reuseAddr = if bsd { 4 } else { 2 }
-	var on = 1 as ffi.CInt
-	unsafe unix_setsockopt(h as ffi.CInt, level as ffi.CInt, reuseAddr as ffi.CInt, (&on) as *ffi.CVoid, SizeOf[ffi.CInt]() as U32) == 0
-}
-
-@When(BuildTarget.IS_UNIX)
-fun RawSetV6Only(h: I64, enabled: Bool) -> Bool {
-	if h < 0 { return false }
-	let opt = if HasSockAddrLen() { 27 } else { 26 } // IPV6_V6ONLY: 27 on BSD/Darwin, 26 on Linux/Android/OHOS
-	var flag = (if enabled { 1 } else { 0 }) as ffi.CInt
-	(unsafe unix_setsockopt(h as ffi.CInt, 41 as ffi.CInt, opt as ffi.CInt, (&flag) as *ffi.CVoid, SizeOf[ffi.CInt]() as U32)) == (0 as ffi.CInt)
-}
-
-@When(BuildTarget.IS_UNIX)
-fun RawBind(h: I64, addr: *ffi.CVoid, len: I64) -> I64 {
-	(unsafe unix_bind(h as ffi.CInt, addr, len as U32)) as I64
-}
-
-@When(BuildTarget.IS_UNIX)
-fun RawListen(h: I64, backlog: I64) -> I64 {
-	(unsafe unix_listen(h as ffi.CInt, backlog as ffi.CInt)) as I64
-}
-
-@When(BuildTarget.IS_UNIX)
-fun RawOpenStreamPoll(h: I64) -> ?*ffi.CVoid {
-	unsafe unix_netpoll_open(h)
-}
-
-@When(BuildTarget.IS_UNIX)
-fun RawOpenUdpPoll(h: I64) -> ?*ffi.CVoid {
-	unsafe unix_netpoll_open(h)
-}
-
-@When(BuildTarget.IS_UNIX)
-fun RawOpenListenerPoll(h: I64) -> ?*ffi.CVoid {
-	unsafe unix_netpoll_open(h)
-}
-
-@When(BuildTarget.IS_UNIX)
-fun RawClosePoll(pd: ?*ffi.CVoid) {
-	if let .Some(p) = pd {
-		unsafe unix_netpoll_close(p)
-	}
-}
-
-@When(BuildTarget.IS_UNIX)
-fun RawAccept(h: I64, pd: ?*ffi.CVoid, isV6: Bool) -> I64 {
-	_ = isV6
-	let p = match pd {
-		.Some(v) => v
-		.None => return -1
-	}
-	for true {
-		unsafe unix_netpoll_arm(p, 0)
-		let c = (unsafe unix_accept(h as ffi.CInt, .None, .None)) as I64
-		if c >= 0 { return c }
-		if !UnixIsWouldBlock(UnixLastErrno()) { return -1 }
-		if (unsafe unix_netpoll_wait(p, 0, 0)) != 0 { return -1 }
-	}
-	-1
-}
-
-@When(BuildTarget.IS_UNIX)
-fun RawConnect(h: I64, addr: *ffi.CVoid, len: I64) -> I64 {
-	unsafe rt_enter_blocking()
-	defer { unsafe rt_exit_blocking() }
-	(unsafe unix_connect(h as ffi.CInt, addr, len as U32)) as I64
-}
-
-@When(BuildTarget.IS_UNIX)
-fun RawConnectTimeoutMs(h: I64, addr: *ffi.CVoid, len: I64, timeoutMs: I64) -> I64 {
-	if timeoutMs <= 0 {
-		return RawConnect(h, addr, len)
-	}
-	unsafe rt_enter_blocking()
-	defer { unsafe rt_exit_blocking() }
-	let isDarwinOrBsd = HasSockAddrLen()
-	let oNonBlock = if isDarwinOrBsd { 0x4 } else { 0x800 }
-	let eInProgress = if isDarwinOrBsd { 36 } else { 115 }
-	let solSocket = if isDarwinOrBsd { 0xFFFF } else { 1 }
-	let soError = if isDarwinOrBsd { 0x1007 } else { 4 }
-
-	let origFlags = (unsafe unix_fcntl(h as ffi.CInt, 3 as ffi.CInt, 0 as ffi.CInt)) as I64
-	if origFlags < 0 { return -1 }
-	if (unsafe unix_fcntl(h as ffi.CInt, 4 as ffi.CInt, (origFlags | oNonBlock) as ffi.CInt)) < 0 {
-		return -1
-	}
-	let rc = (unsafe unix_connect(h as ffi.CInt, addr, len as U32)) as I64
-	if rc == 0 {
-		_ = unsafe unix_fcntl(h as ffi.CInt, 4 as ffi.CInt, origFlags as ffi.CInt)
-		return 0
-	}
-	let err = UnixLastErrno()
-	if err != eInProgress && !UnixIsWouldBlock(err) {
-		_ = unsafe unix_fcntl(h as ffi.CInt, 4 as ffi.CInt, origFlags as ffi.CInt)
-		return -1
-	}
-	var pfd = UnixPollFd{ fd: h as I32; events: 4 as I16; revents: 0 as I16 } // POLLOUT = 4
-	var prc: I64 = -1
-	for true {
-		prc = (unsafe unix_poll((&pfd) as *ffi.CVoid, 1 as U64, timeoutMs as ffi.CInt)) as I64
-		if prc < 0 && UnixLastErrno() == 4 { continue } // retry EINTR
-		break
-	}
-	if prc == 0 {
-		_ = unsafe unix_fcntl(h as ffi.CInt, 4 as ffi.CInt, origFlags as ffi.CInt)
-		return -2 // timeout
-	}
-	if prc < 0 {
-		_ = unsafe unix_fcntl(h as ffi.CInt, 4 as ffi.CInt, origFlags as ffi.CInt)
-		return -1
-	}
-	var soErr = 0 as ffi.CInt
-	var soLen = SizeOf[ffi.CInt]() as U32
-	let gsrc = (unsafe unix_getsockopt(h as ffi.CInt, solSocket as ffi.CInt, soError as ffi.CInt, (&soErr) as *ffi.CVoid, &soLen)) as I64
-	_ = unsafe unix_fcntl(h as ffi.CInt, 4 as ffi.CInt, origFlags as ffi.CInt)
-	if gsrc != 0 || (soErr as I64) != 0 {
-		return -1
-	}
-	0
-}
-
-@When(BuildTarget.IS_UNIX)
-fun RawSend(h: I64, pd: ?*ffi.CVoid, buf: *U8, len: I64, timeoutNs: I64) -> I64 {
-	let p = match pd {
-		.Some(v) => v
-		.None => return -1
-	}
-	for true {
-		unsafe unix_netpoll_arm(p, 1)
-		let r = (unsafe unix_send(h as ffi.CInt, buf, len as ffi.CSize, 0 as ffi.CInt)) as I64
-		if r >= 0 { return r }
-		let err = UnixLastErrno()
-		if !UnixIsWouldBlock(err) { return UnixMapErrnoCode(err) }
-		let wr = unsafe unix_netpoll_wait(p, 1, timeoutNs)
-		if wr == 1 { return -2 }
-		if wr != 0 { return -1 }
-	}
-	-1
-}
-
-@When(BuildTarget.IS_UNIX)
-fun RawRecv(h: I64, pd: ?*ffi.CVoid, buf: *U8, len: I64, timeoutNs: I64) -> I64 {
-	let p = match pd {
-		.Some(v) => v
-		.None => return -1
-	}
-	for true {
-		unsafe unix_netpoll_arm(p, 0)
-		let r = (unsafe unix_recv(h as ffi.CInt, buf, len as ffi.CSize, 0 as ffi.CInt)) as I64
-		if r >= 0 { return r }
-		let err = UnixLastErrno()
-		if !UnixIsWouldBlock(err) { return UnixMapErrnoCode(err) }
-		let wr = unsafe unix_netpoll_wait(p, 0, timeoutNs)
-		if wr == 1 { return -2 }
-		if wr != 0 { return -1 }
-	}
-	-1
-}
-
-@When(BuildTarget.IS_UNIX)
-fun RawUdpSend(h: I64, pd: ?*ffi.CVoid, buf: *U8, len: I64, timeoutNs: I64) -> I64 {
-	RawSend(h, pd, buf, len, timeoutNs)
-}
-
-@When(BuildTarget.IS_UNIX)
-fun RawUdpRecv(h: I64, pd: ?*ffi.CVoid, buf: *U8, len: I64, timeoutNs: I64) -> I64 {
-	RawRecv(h, pd, buf, len, timeoutNs)
-}
-
-@When(BuildTarget.IS_UNIX)
-fun RawUdpSendTo(h: I64, pd: ?*ffi.CVoid, buf: *U8, len: I64, addr: *ffi.CVoid, addrLen: I64, timeoutNs: I64) -> I64 {
-	let p = match pd {
-		.Some(v) => v
-		.None => return -1
-	}
-	for true {
-		unsafe unix_netpoll_arm(p, 1)
-		let r = (unsafe posix_sendto(h as ffi.CInt, buf, len as ffi.CSize, 0 as ffi.CInt, addr, addrLen as U32)) as I64
-		if r >= 0 { return r }
-		let err = UnixLastErrno()
-		if !UnixIsWouldBlock(err) { return UnixMapErrnoCode(err) }
-		let wr = unsafe unix_netpoll_wait(p, 1, timeoutNs)
-		if wr == 1 { return -2 }
-		if wr != 0 { return -1 }
-	}
-	-1
-}
-
-@When(BuildTarget.IS_UNIX)
-fun RawUdpRecvFrom(h: I64, pd: ?*ffi.CVoid, buf: *U8, len: I64, outSa: *SockAddrStorage, timeoutNs: I64) -> I64 {
-	let p = match pd {
-		.Some(v) => v
-		.None => return -1
-	}
-	for true {
-		unsafe unix_netpoll_arm(p, 0)
-		var alen: U32 = SizeOf[SockAddrStorage]() as U32
-		let r = (unsafe posix_recvfrom(h as ffi.CInt, buf, len as ffi.CSize, 0 as ffi.CInt, (outSa as *ffi.CVoid), &alen)) as I64
-		if r >= 0 { return r }
-		let err = UnixLastErrno()
-		if !UnixIsWouldBlock(err) { return UnixMapErrnoCode(err) }
-		let wr = unsafe unix_netpoll_wait(p, 0, timeoutNs)
-		if wr == 1 { return -2 }
-		if wr != 0 { return -1 }
-	}
-	-1
-}
-
-@When(BuildTarget.IS_UNIX)
-fun RawClose(h: I64) {
-	if h >= 0 {
-		unsafe unix_close(h as ffi.CInt)
-	}
-}
-
-@When(BuildTarget.IS_UNIX)
-fun RawSetNoDelay(h: I64, enabled: Bool) -> Bool {
-	if h < 0 { return false }
-	var flag = (if enabled { 1 } else { 0 }) as ffi.CInt
-	(unsafe unix_setsockopt(h as ffi.CInt, 6 as ffi.CInt, 1 as ffi.CInt, (&flag) as *ffi.CVoid, SizeOf[ffi.CInt]() as U32)) == (0 as ffi.CInt)
-}
-
-@When(BuildTarget.IS_UNIX)
-fun RawLocalPort(h: I64) -> I64 {
-	var sa = SockAddrStorage{ raw: Array[U64, 16].Zero() }
-	var slen: U32 = SizeOf[SockAddrStorage]() as U32
-	let rc = unsafe unix_getsockname(h as ffi.CInt, ((&sa) as *ffi.CVoid), &slen)
-	if (rc as I64) != 0 { return 0 }
-	match DecodeSockAddr(unsafe &sa) {
-		.Some(a) => a.port
-		.None => 0
-	}
-}
-
-@When(BuildTarget.IS_UNIX)
-fun RawSetSockTimeoutMs(h: I64, isRead: Bool, ms: I64) -> Bool {
-	// Unix sockets use non-blocking netpoller deadlines rather than blocking SO_RCVTIMEO.
-	_ = h; _ = isRead; _ = ms
-	true
-}
-
-// --- High-Level TCP API ---
-
-/// A connected TCP stream backed by the runtime async Netpoller.
-pub struct TcpStream {
-	handle: I64
-	pollDesc: ?*ffi.CVoid
-	readTimeoutNs: I64
-	writeTimeoutNs: I64
-}
-
-fun OpenTcpStream(fd: I64) -> TcpStream ! String {
-	let pd = RawOpenStreamPoll(fd)
-	if pd == .None {
-		RawClose(fd)
-		return .Err("failed to register tcp stream")
-	}
-	.Ok(TcpStream{ handle: fd; pollDesc: pd; readTimeoutNs: 0; writeTimeoutNs: 0 })
-}
-
-def TcpStream {
-	/// Connects to a remote IPv4 or IPv6 `host` and `port` over TCP.
-	pub fun Connect(host: String, port: I64) -> TcpStream ! String {
-		TcpStream.ConnectTimeoutMs(host, port, 0)
-	}
-
-	/// Connects to a remote `SocketAddr` over TCP.
-	pub fun ConnectAddr(addr: SocketAddr) -> TcpStream ! String {
-		TcpStream.ConnectAddrTimeoutMs(addr, 0)
-	}
-
-	/// Connects to a remote `SocketAddr` over TCP with a timeout in milliseconds (`<= 0` disables timeout).
-	pub fun ConnectAddrTimeoutMs(addr: SocketAddr, timeoutMs: I64) -> TcpStream ! String {
-		if !EnsureNetInit() {
-			return .Err("network initialization failed")
-		}
-		let fd = RawTcpSocket(addr.ip.IsV6())
-		if fd == -1 {
-			return .Err("failed to create tcp socket")
-		}
-		var sa = SockAddrStorage{ raw: Array[U64, 16].Zero() }
-		let saLen = EncodeSockAddr(addr, unsafe &sa)
-		let rc = RawConnectTimeoutMs(fd, unsafe ((&sa) as *ffi.CVoid), saLen, timeoutMs)
-		if rc != 0 {
-			RawClose(fd)
-			if rc == -2 {
-				return .Err("tcp connect timed out")
-			}
-			return .Err("tcp connect failed")
-		}
-		OpenTcpStream(fd)
-	}
-
-	/// Connects to a remote IPv4 or IPv6 `host` and `port` over TCP with a timeout in milliseconds (`<= 0` disables timeout).
-	pub fun ConnectTimeoutMs(host: String, port: I64, timeoutMs: I64) -> TcpStream ! String {
-		let addr = match SocketAddr.Parse(host, port) {
-			.Some(a) => a
-			.None => return .Err("invalid host address: " + host)
-		}
-		TcpStream.ConnectAddrTimeoutMs(addr, timeoutMs)
-	}
-
-	/// Connects to a remote IPv4 or IPv6 `host` and `port` over TCP with a `time.Duration` timeout.
-	pub fun ConnectTimeout(host: String, port: I64, timeout: time.Duration) -> TcpStream ! String {
-		let ms = if timeout.AsNanos() > 0 { (timeout.AsNanos() + 999999) / 1000000 } else { 0 }
-		TcpStream.ConnectTimeoutMs(host, port, ms)
-	}
-
-	/// Sets the receive timeout (`Duration.Zero()` or negative disables the timeout).
-	pub fun SetReadTimeout(var self, d: time.Duration) {
-		self.readTimeoutNs = if d.AsNanos() > 0 { d.AsNanos() } else { 0 }
-	}
-
-	/// Sets the send timeout (`Duration.Zero()` or negative disables the timeout).
-	pub fun SetWriteTimeout(var self, d: time.Duration) {
-		self.writeTimeoutNs = if d.AsNanos() > 0 { d.AsNanos() } else { 0 }
-	}
-
-	/// Sets the receive timeout in milliseconds (`0` disables the timeout).
-	pub fun SetReadTimeoutMs(var self, ms: I64) {
-		self.readTimeoutNs = if ms > 0 { ms * 1000000 } else { 0 }
-	}
-
-	/// Sets the send timeout in milliseconds (`0` disables the timeout).
-	pub fun SetWriteTimeoutMs(var self, ms: I64) {
-		self.writeTimeoutNs = if ms > 0 { ms * 1000000 } else { 0 }
-	}
-
-	/// Enables or disables `TCP_NODELAY` (Nagle's algorithm) on this TCP socket.
-	pub fun SetNoDelay(self, enabled: Bool) -> Bool {
-		RawSetNoDelay(self.handle, enabled)
-	}
-
-	/// Sends `data` over the TCP connection, returning the number of bytes written.
-	pub fun Send(self, data: String) -> I64 ! String {
-		if self.handle == -1 {
-			return .Err("socket is closed")
-		}
-		if data.Len() == 0 { return .Ok(0) }
-		let sent = fixed (data) {
-			RawSend(self.handle, self.pollDesc, unsafe data.AsPtr(), data.Len(), self.writeTimeoutNs)
-		}
-		if sent == -2 {
-			return .Err("tcp send timed out")
-		}
-		if sent < 0 {
-			return .Err("tcp send failed")
-		}
-		.Ok(sent)
-	}
-
-	/// Loops `Send` until all bytes in `data` are written or an error occurs.
-	pub fun SendAll(self, data: String) -> Unit ! String {
-		var off = 0
-		let total = data.Len()
-		for off < total {
-			let chunk = if off == 0 { data } else { data.Slice(off, total) }
-			let sent = try self.Send(chunk)
-			if sent <= 0 {
-				return .Err("tcp send failed")
-			}
-			off += sent
-		}
-		.Ok({})
-	}
-
-	/// Loops zero-copy `Write` until all bytes in `data` are written or an error occurs.
-	pub fun WriteAll(var self, data: Slice[U8]) -> Unit ! io.IoError {
-		var off = 0
-		let total = data.Len()
-		for off < total {
-			let chunk = if off == 0 { data } else { data[off..total] }
-			let sent = try self.Write(chunk)
-			if sent <= 0 {
-				return .Err(io.IoError.New(.WriteZero, "tcp write returned 0 bytes"))
-			}
-			off += sent
-		}
-		.Ok({})
-	}
-
-	/// Receives up to `maxBytes` from the TCP connection (`""` on clean EOF).
-	pub fun Recv(self, maxBytes: I64) -> String ! String {
-		if maxBytes <= 0 { return .Ok("") }
-		if maxBytes <= 4096 {
-			var buf = unsafe mem.Uninit[Array[U8, 4096]]()
-			let got = RawRecv(self.handle, self.pollDesc, unsafe buf.AsPtr(), maxBytes, self.readTimeoutNs)
-			if got == -2 { return .Err("tcp recv timed out") }
-			if got < 0 { return .Err("tcp recv failed") }
-			if got == 0 { return .Ok("") }
-			return .Ok(unsafe ffi.StringFromBytes(buf.AsPtr(), got))
-		}
-		let heap = unsafe alloc.Alloc[U8](maxBytes)
-		let got = RawRecv(self.handle, self.pollDesc, heap, maxBytes, self.readTimeoutNs)
-		if got < 0 {
-			unsafe alloc.Free(heap)
-			if got == -2 { return .Err("tcp recv timed out") }
-			return .Err("tcp recv failed")
-		}
-		let out = if got == 0 { "" } else { unsafe ffi.StringFromBytes(heap, got) }
-		unsafe alloc.Free(heap)
-		.Ok(out)
-	}
-}
-
-def TcpStream: io.Reader, io.Writer, Close {
-	/// Reads up to `max` bytes directly into `buf` without intermediate `String` allocation.
-	///
-	/// Returns `.Ok(0)` on clean EOF or when `max == 0`. Returns `InvalidInput` if `max < 0`,
-	/// `TimedOut` on read timeout, or `Other` if the socket is closed or the receive fails.
-	pub fun Read(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
-		if max < 0 {
-			return .Err(io.IoError.New(.InvalidInput, "net: negative read limit"))
-		}
-		if max == 0 { return .Ok(0) }
-		if self.handle == -1 {
-			return .Err(io.IoError.New(.Other, "net: socket is closed"))
-		}
-		let cap = if max > 65536 { 65536 } else { max }
-		buf.Reserve(cap)
-		let oldLen = buf.Len()
-		let got = fixed (buf) {
-			RawRecv(self.handle, self.pollDesc, unsafe (buf.AsPtr() + oldLen), cap, self.readTimeoutNs)
-		}
-		if got < 0 {
-			return .Err(MapNetRcToIoError(got, "tcp recv timed out", "tcp recv failed"))
-		}
-		if got > 0 {
-			unsafe buf.SetLen(oldLen + got)
-		}
-		.Ok(got)
-	}
-
-	/// Zero-copy write of `data` directly to the TCP socket, returning bytes written.
-	pub fun Write(var self, data: Slice[U8]) -> I64 ! io.IoError {
-		if self.handle == -1 {
-			return .Err(io.IoError.New(.Other, "net: socket is closed"))
-		}
-		let n = data.Len()
-		if n == 0 { return .Ok(0) }
-		let sent = fixed (data) {
-			RawSend(self.handle, self.pollDesc, unsafe data.AsPtr(), n, self.writeTimeoutNs)
-		}
-		if sent < 0 {
-			return .Err(MapNetRcToIoError(sent, "tcp send timed out", "tcp send failed"))
-		}
-		.Ok(sent)
-	}
-
-	/// Closes the TCP stream and releases its Netpoller descriptor.
-	pub fun Close(var self) {
-		if self.handle != -1 {
-			RawClosePoll(self.pollDesc)
-			self.pollDesc = .None
-			RawClose(self.handle)
-			self.handle = -1
-		}
-	}
-}
-
-/// A TCP socket server listening for incoming connections (IPv4 or IPv6 / dual-stack).
-pub struct TcpListener {
-	handle: I64
-	port: I64
-	isV6: Bool
-	pollDesc: ?*ffi.CVoid
-}
-
-def TcpListener {
-	/// Binds and listens on IPv4 or IPv6 `host` and `port` (pass `0` for an ephemeral port).
-	/// Binding `"::"` enables dual-stack (`IPV6_V6ONLY = 0`) by default where supported.
-	pub fun Listen(host: String, port: I64) -> TcpListener ! String {
-		let addr = match SocketAddr.Parse(host, port) {
-			.Some(a) => a
-			.None => return .Err("invalid host address: " + host)
-		}
-		TcpListener.ListenAddr(addr)
-	}
-
-	/// Binds and listens on a `SocketAddr`.
-	pub fun ListenAddr(addr: SocketAddr) -> TcpListener ! String {
-		if !EnsureNetInit() {
-			return .Err("network initialization failed")
-		}
-		let isV6 = addr.ip.IsV6()
-		let fd = RawTcpSocket(isV6)
-		if fd == -1 {
-			return .Err("failed to create tcp socket")
-		}
-		if !PrepareTcpListener(fd) {
-			RawClose(fd)
-			return .Err("failed to configure tcp listener")
-		}
-		if isV6 && addr.ip.IsUnspecified() {
-			_ = RawSetV6Only(fd, false)
-		}
-		var sa = SockAddrStorage{ raw: Array[U64, 16].Zero() }
-		let saLen = EncodeSockAddr(addr, unsafe &sa)
-		if RawBind(fd, unsafe ((&sa) as *ffi.CVoid), saLen) != 0 {
-			RawClose(fd)
-			return .Err("tcp bind failed")
-		}
-		if RawListen(fd, 128) != 0 {
-			RawClose(fd)
-			return .Err("tcp listen failed")
-		}
-		let actualPort = RawLocalPort(fd)
-		let pd = RawOpenListenerPoll(fd)
-		if pd == .None {
-			RawClose(fd)
-			return .Err("failed to register tcp listener")
-		}
-		.Ok(TcpListener{ handle: fd; port: actualPort; isV6: isV6; pollDesc: pd })
-	}
-
-	/// Returns the actual bound local TCP port.
-	pub fun Port(self) -> I64 {
-		self.port
-	}
-
-	/// Accepts the next incoming TCP connection, parking the coroutine until ready.
-	pub fun Accept(self) -> TcpStream ! String {
-		let client = RawAccept(self.handle, self.pollDesc, self.isV6)
-		if client == -1 {
-			return .Err("tcp accept failed")
-		}
-		OpenTcpStream(client)
-	}
-}
-
-def TcpListener: Close {
-	/// Closes the underlying OS socket descriptor (idempotent).
-	pub fun Close(var self) {
-		if self.handle != -1 {
-			RawClosePoll(self.pollDesc)
-			self.pollDesc = .None
-			RawClose(self.handle)
-			self.handle = -1
-		}
-	}
-}
-
-// --- UDP Socket & Pure-Lin RFC 1035 DNS Resolver ---
-
-/// A received UDP datagram along with its remote IPv4/IPv6 address and port.
-pub struct UdpPacket {
-	pub data: String
-	pub host: String
-	pub port: I64
-}
-
-/// Metadata returned by `UdpSocket.RecvFromInto`: byte count written and sender `SocketAddr`.
-pub struct UdpRecvMeta {
-	pub n: I64
-	pub from: SocketAddr
-}
-
-/// IPv4/IPv6 UDP socket backed by the runtime async Netpoller on Unix.
-pub struct UdpSocket {
-	handle: I64
-	port: I64
-	isV6: Bool
-	connected: Bool
-	pollDesc: ?*ffi.CVoid
-	readTimeoutNs: I64
-	writeTimeoutNs: I64
-}
-
-def UdpSocket {
-	/// Binds a UDP socket to IPv4 or IPv6 `host` and `port` (pass `0` for an ephemeral port).
-	/// Binding `"::"` enables dual-stack (`IPV6_V6ONLY = 0`) by default where supported.
-	pub fun Bind(host: String, port: I64) -> UdpSocket ! String {
-		let addr = match SocketAddr.Parse(host, port) {
-			.Some(a) => a
-			.None => return .Err("invalid host address: " + host)
-		}
-		UdpSocket.BindAddr(addr)
-	}
-
-	/// Binds a UDP socket to a `SocketAddr`.
-	pub fun BindAddr(addr: SocketAddr) -> UdpSocket ! String {
-		if !EnsureNetInit() {
-			return .Err("network initialization failed")
-		}
-		let isV6 = addr.ip.IsV6()
-		let fd = RawUdpSocket(isV6)
-		if fd == -1 {
-			return .Err("failed to create udp socket")
-		}
-		if isV6 && addr.ip.IsUnspecified() {
-			_ = RawSetV6Only(fd, false)
-		}
-		var sa = SockAddrStorage{ raw: Array[U64, 16].Zero() }
-		let saLen = EncodeSockAddr(addr, unsafe &sa)
-		if RawBind(fd, unsafe ((&sa) as *ffi.CVoid), saLen) != 0 {
-			RawClose(fd)
-			return .Err("udp bind failed")
-		}
-		let actualPort = RawLocalPort(fd)
-		let pd = RawOpenUdpPoll(fd)
-		if BuildTarget.IS_UNIX && pd == .None {
-			RawClose(fd)
-			return .Err("failed to register udp socket")
-		}
-		.Ok(UdpSocket{
-			handle: fd
-			port: actualPort
-			isV6: isV6
-			connected: false
-			pollDesc: pd
-			readTimeoutNs: 0
-			writeTimeoutNs: 0
-		})
-	}
-
-	/// Returns the actual bound local UDP port.
-	pub fun Port(self) -> I64 { self.port }
-
-	/// Sets the receive timeout (`Duration.Zero()` or negative disables the timeout).
-	pub fun SetReadTimeout(var self, d: time.Duration) {
-		self.readTimeoutNs = if d.AsNanos() > 0 { d.AsNanos() } else { 0 }
-		let ms = if self.readTimeoutNs > 0 { (self.readTimeoutNs + 999999) / 1000000 } else { 0 }
-		if self.handle != -1 {
-			_ = RawSetSockTimeoutMs(self.handle, true, ms)
-		}
-	}
-
-	/// Sets the send timeout (`Duration.Zero()` or negative disables the timeout).
-	pub fun SetWriteTimeout(var self, d: time.Duration) {
-		self.writeTimeoutNs = if d.AsNanos() > 0 { d.AsNanos() } else { 0 }
-		let ms = if self.writeTimeoutNs > 0 { (self.writeTimeoutNs + 999999) / 1000000 } else { 0 }
-		if self.handle != -1 {
-			_ = RawSetSockTimeoutMs(self.handle, false, ms)
-		}
-	}
-
-	/// Sets the receive timeout in milliseconds (`0` disables the timeout).
-	pub fun SetReadTimeoutMs(var self, ms: I64) {
-		self.readTimeoutNs = if ms > 0 { ms * 1000000 } else { 0 }
-		if self.handle != -1 {
-			_ = RawSetSockTimeoutMs(self.handle, true, if ms > 0 { ms } else { 0 })
-		}
-	}
-
-	/// Sets the send timeout in milliseconds (`0` disables the timeout).
-	pub fun SetWriteTimeoutMs(var self, ms: I64) {
-		self.writeTimeoutNs = if ms > 0 { ms * 1000000 } else { 0 }
-		if self.handle != -1 {
-			_ = RawSetSockTimeoutMs(self.handle, false, if ms > 0 { ms } else { 0 })
-		}
-	}
-
-	/// Connects this UDP socket to a default remote `host:port`, enabling `SendBytes`/`RecvInto`.
-	pub fun Connect(var self, host: String, port: I64) -> Unit ! io.IoError {
-		let addr = match SocketAddr.Parse(host, port) {
-			.Some(a) => a
-			.None => return .Err(io.IoError.New(.InvalidInput, "invalid host address: " + host))
-		}
-		self.ConnectAddr(addr)
-	}
-
-	/// Connects this UDP socket to a default remote `SocketAddr`.
-	pub fun ConnectAddr(var self, addr: SocketAddr) -> Unit ! io.IoError {
-		if self.handle == -1 {
-			return .Err(io.IoError.New(.Other, "udp socket is closed"))
-		}
-		var sa = SockAddrStorage{ raw: Array[U64, 16].Zero() }
-		let saLen = EncodeSockAddr(MapAddrForSocket(self.isV6, addr), unsafe &sa)
-		let rc = RawConnect(self.handle, unsafe ((&sa) as *ffi.CVoid), saLen)
-		if rc != 0 {
-			return .Err(io.IoError.New(.Other, "udp connect failed"))
-		}
-		self.connected = true
-		.Ok({})
-	}
-
-	/// Zero-copy send on a connected UDP socket.
-	pub fun SendBytes(self, data: Slice[U8]) -> I64 ! io.IoError {
-		if self.handle == -1 {
-			return .Err(io.IoError.New(.Other, "udp socket is closed"))
-		}
-		if !self.connected {
-			return .Err(io.IoError.New(.InvalidInput, "udp socket is not connected"))
-		}
-		let n = data.Len()
-		if n == 0 { return .Ok(0) }
-		let sent = fixed (data) {
-			RawUdpSend(self.handle, self.pollDesc, unsafe data.AsPtr(), n, self.writeTimeoutNs)
-		}
-		if sent < 0 {
-			return .Err(MapNetRcToIoError(sent, "udp send timed out", "udp send failed"))
-		}
-		.Ok(sent)
-	}
-
-	/// Receives a datagram on a connected UDP socket directly into `buf` without intermediate `String` allocation.
-	pub fun RecvInto(self, buf: List[U8], max: I64) -> I64 ! io.IoError {
-		if max < 0 {
-			return .Err(io.IoError.New(.InvalidInput, "net: negative read limit"))
-		}
-		if max == 0 { return .Ok(0) }
-		if self.handle == -1 {
-			return .Err(io.IoError.New(.Other, "udp socket is closed"))
-		}
-		if !self.connected {
-			return .Err(io.IoError.New(.InvalidInput, "udp socket is not connected"))
-		}
-		let cap = if max > 65536 { 65536 } else { max }
-		buf.Reserve(cap)
-		let oldLen = buf.Len()
-		let got = fixed (buf) {
-			RawUdpRecv(self.handle, self.pollDesc, unsafe (buf.AsPtr() + oldLen), cap, self.readTimeoutNs)
-		}
-		if got < 0 {
-			return .Err(MapNetRcToIoError(got, "udp recv timed out", "udp recv failed"))
-		}
-		if got > 0 {
-			unsafe buf.SetLen(oldLen + got)
-		}
-		.Ok(got)
-	}
-
-	/// Zero-copy send of `data` to a pre-parsed `SocketAddr` (avoids repeated address parsing).
-	pub fun SendToAddr(self, data: Slice[U8], addr: SocketAddr) -> I64 ! io.IoError {
-		if self.handle == -1 {
-			return .Err(io.IoError.New(.Other, "udp socket is closed"))
-		}
-		var sa = SockAddrStorage{ raw: Array[U64, 16].Zero() }
-		let saLen = EncodeSockAddr(MapAddrForSocket(self.isV6, addr), unsafe &sa)
-		let sent = fixed (data) {
-			RawUdpSendTo(self.handle, self.pollDesc, unsafe data.AsPtr(), data.Len(), unsafe ((&sa) as *ffi.CVoid), saLen, self.writeTimeoutNs)
-		}
-		if sent < 0 {
-			return .Err(MapNetRcToIoError(sent, "udp sendto timed out", "udp sendto failed"))
-		}
-		.Ok(sent)
-	}
-
-	/// Receives the next UDP datagram directly into caller-supplied `buf`, returning byte count and sender `SocketAddr`.
-	pub fun RecvFromInto(self, buf: List[U8], max: I64) -> UdpRecvMeta ! io.IoError {
-		if max < 0 {
-			return .Err(io.IoError.New(.InvalidInput, "net: negative read limit"))
-		}
-		if self.handle == -1 {
-			return .Err(io.IoError.New(.Other, "udp socket is closed"))
-		}
-		let cap = if max > 65536 { 65536 } else if max > 0 { max } else { 4096 }
-		var fromSa = SockAddrStorage{ raw: Array[U64, 16].Zero() }
-		buf.Reserve(cap)
-		let oldLen = buf.Len()
-		let got = fixed (buf) {
-			RawUdpRecvFrom(self.handle, self.pollDesc, unsafe (buf.AsPtr() + oldLen), cap, unsafe &fromSa, self.readTimeoutNs)
-		}
-		if got < 0 {
-			return .Err(MapNetRcToIoError(got, "udp recvfrom timed out", "udp recvfrom failed"))
-		}
-		if got > 0 {
-			unsafe buf.SetLen(oldLen + got)
-		}
-		let sender = DecodeSockAddr(unsafe &fromSa) ?? SocketAddr.New(IpAddr.UnspecifiedV4(), 0)
-		.Ok(UdpRecvMeta{ n: got; from: sender })
-	}
-
-	/// Sends a datagram to IPv4 or IPv6 `host:port`.
-	pub fun SendTo(self, data: String, host: String, port: I64) -> I64 ! String {
-		if self.handle == -1 {
-			return .Err("udp socket is closed")
-		}
-		let addr = match SocketAddr.Parse(host, port) {
-			.Some(a) => a
-			.None => return .Err("invalid host address: " + host)
-		}
-		var sa = SockAddrStorage{ raw: Array[U64, 16].Zero() }
-		let saLen = EncodeSockAddr(MapAddrForSocket(self.isV6, addr), unsafe &sa)
-		let sent = fixed (data) {
-			RawUdpSendTo(self.handle, self.pollDesc, unsafe data.AsPtr(), data.Len(), unsafe ((&sa) as *ffi.CVoid), saLen, self.writeTimeoutNs)
-		}
-		if sent == -2 { return .Err("udp sendto timed out") }
-		if sent < 0 { return .Err("udp sendto failed") }
-		.Ok(sent)
-	}
-
-	/// Receives the next UDP datagram (up to `maxBytes`), returning payload and sender address.
-	pub fun RecvFrom(self, maxBytes: I64) -> UdpPacket ! String {
-		if self.handle == -1 {
-			return .Err("udp socket is closed")
-		}
-		let cap = if maxBytes > 0 { maxBytes } else { 4096 }
-		var fromSa = SockAddrStorage{ raw: Array[U64, 16].Zero() }
-		var payload = ""
-		if cap <= 4096 {
-			var tmp = unsafe mem.Uninit[Array[U8, 4096]]()
-			let got = RawUdpRecvFrom(self.handle, self.pollDesc, unsafe tmp.AsPtr(), cap, unsafe &fromSa, self.readTimeoutNs)
-			if got == -2 { return .Err("udp recvfrom timed out") }
-			if got < 0 { return .Err("udp recvfrom failed") }
-			if got > 0 {
-				payload = unsafe ffi.StringFromBytes(tmp.AsPtr(), got)
-			}
-		} else {
-			let heap = unsafe alloc.Alloc[U8](cap)
-			let got = RawUdpRecvFrom(self.handle, self.pollDesc, heap, cap, unsafe &fromSa, self.readTimeoutNs)
-			if got < 0 {
-				unsafe alloc.Free(heap)
-				if got == -2 { return .Err("udp recvfrom timed out") }
-				return .Err("udp recvfrom failed")
-			}
-			if got > 0 {
-				payload = unsafe ffi.StringFromBytes(heap, got)
-			}
-			unsafe alloc.Free(heap)
-		}
-		let sender = DecodeSockAddr(unsafe &fromSa) ?? SocketAddr.New(IpAddr.UnspecifiedV4(), 0)
-		.Ok(UdpPacket{
-			data: payload
-			host: sender.ip.ToString()
-			port: sender.port
-		})
-	}
-}
-
-def UdpSocket: Close {
-	/// Closes the underlying OS socket descriptor and releases its Netpoller descriptor (idempotent).
-	pub fun Close(var self) {
-		if self.handle != -1 {
-			RawClosePoll(self.pollDesc)
-			self.pollDesc = .None
-			RawClose(self.handle)
-			self.handle = -1
-			self.connected = false
-		}
-	}
-}
-
-/// Builds a standard RFC 1035 DNS query packet for `host` with transaction ID `txId` and record type `qtype` (`1` = A, `28` = AAAA).
-pub fun BuildDnsQueryType(host: String, txId: I64, qtype: I64) -> String {
-	let sb = StringBuilder.New()
-	// 12-byte DNS header: ID, Flags=0x0100 (RD=1), QDCOUNT=1, AN/NS/AR=0
-	sb.AppendByte(((txId >> 8) & 255) as U8)
-	sb.AppendByte((txId & 255) as U8)
-	sb.AppendByte(1 as U8)
-	sb.AppendByte(0 as U8)
-	sb.AppendByte(0 as U8)
-	sb.AppendByte(1 as U8)
-	var z = 0
-	for z < 6 { sb.AppendByte(0 as U8); z += 1 }
-	// QNAME labels
-	var pos = 0
-	for pos < host.Len() {
-		var dot = pos
-		for dot < host.Len() && host.ByteAt(dot) != b'.' { dot += 1 }
-		let segLen = dot - pos
-		if segLen > 0 {
-			sb.AppendByte((segLen & 63) as U8)
-			var k = pos
-			for k < dot {
-				sb.AppendByte(host.ByteAt(k))
-				k += 1
-			}
-		}
-		pos = dot + 1
-	}
-	sb.AppendByte(0 as U8) // root label
-	// QTYPE, QCLASS = 1 (IN)
-	sb.AppendByte(((qtype >> 8) & 255) as U8)
-	sb.AppendByte((qtype & 255) as U8)
-	sb.AppendByte(0 as U8)
-	sb.AppendByte(1 as U8)
-	sb.Build()
-}
-
-/// Builds a standard RFC 1035 DNS A-record query packet for `host` with transaction ID `txId`.
-pub fun BuildDnsQuery(host: String, txId: I64) -> String {
-	BuildDnsQueryType(host, txId, 1)
-}
-
-fun DnsSkipName(pkt: String, startOff: I64) -> I64 {
-	var off = startOff
-	for off < pkt.Len() {
-		let b = pkt.ByteAt(off) as I64
-		if b == 0 { return off + 1 }
-		if (b & 0xC0) == 0xC0 { return off + 2 }
-		off += 1 + b
-	}
-	pkt.Len()
-}
-
-/// Parses an RFC 1035 DNS response packet and returns all IPv4 (A) and IPv6 (AAAA) answer addresses.
-pub fun ParseDnsResponseAddrs(pkt: String) -> List[IpAddr] ! String {
-	if pkt.Len() < 12 { return .Err("dns: truncated response header") }
-	let qdCount = ((pkt.ByteAt(4) as I64) << 8) | (pkt.ByteAt(5) as I64)
-	let anCount = ((pkt.ByteAt(6) as I64) << 8) | (pkt.ByteAt(7) as I64)
-	if anCount <= 0 { return .Err("dns: no answer records") }
-	var off = 12
-	var qi = 0
-	for qi < qdCount {
-		off = DnsSkipName(pkt, off) + 4
-		qi += 1
-	}
-	let out: List[IpAddr] = []
-	var ai = 0
-	for ai < anCount && off + 10 <= pkt.Len() {
-		off = DnsSkipName(pkt, off)
-		if off + 10 > pkt.Len() { break }
-		let rtype = ((pkt.ByteAt(off) as I64) << 8) | (pkt.ByteAt(off + 1) as I64)
-		let rdlen = ((pkt.ByteAt(off + 8) as I64) << 8) | (pkt.ByteAt(off + 9) as I64)
-		off += 10
-		if rtype == 1 && rdlen == 4 && off + 4 <= pkt.Len() {
-			var v4 = Array[U8, 4].Zero()
-			v4[0] = pkt.ByteAt(off)
-			v4[1] = pkt.ByteAt(off + 1)
-			v4[2] = pkt.ByteAt(off + 2)
-			v4[3] = pkt.ByteAt(off + 3)
-			out.Push(IpAddr.V4(v4))
-		} else if rtype == 28 && rdlen == 16 && off + 16 <= pkt.Len() {
-			var v6 = Array[U8, 16].Zero()
-			var bi = 0
-			for bi < 16 {
-				v6[bi] = pkt.ByteAt(off + bi)
-				bi += 1
-			}
-			out.Push(IpAddr.V6(v6))
-		}
-		off += rdlen
-		ai += 1
-	}
-	if out.Len() == 0 {
-		return .Err("dns: no A/AAAA record found")
-	}
-	.Ok(out)
-}
-
-/// Parses an RFC 1035 DNS response packet and returns the first IPv4 A-record or IPv6 AAAA-record string.
-pub fun ParseDnsResponse(pkt: String) -> String ! String {
-	let addrs = try ParseDnsResponseAddrs(pkt)
-	.Ok(addrs[0].ToString())
-}
-
-fun DefaultDnsServer() -> String {
-	let resolv = (fs.ReadText("/etc/resolv.conf").Ok() ?? "")
-	var pos = 0
-	for pos < resolv.Len() {
-		var nl = pos
-		for nl < resolv.Len() && resolv.ByteAt(nl) != b'\n' { nl += 1 }
-		let line = resolv.Slice(pos, nl)
-		pos = nl + 1
-		if line.StartsWith("nameserver ") {
-			var p = 11
-			for p < line.Len() && (line.ByteAt(p) == b' ' || line.ByteAt(p) == b'\t') { p += 1 }
-			var e = p
-			for e < line.Len() && line.ByteAt(e) != b' ' && line.ByteAt(e) != b'\t' && line.ByteAt(e) != b'\r' { e += 1 }
-			let ip = line.Slice(p, e)
-			if let .Some(_) = IpAddr.Parse(ip) {
-				return ip
-			}
-		}
-	}
-	"1.1.1.1"
-}
-
-fun QueryDnsRecord(host: String, qtype: I64, dnsServer: String, dnsPort: I64) -> List[IpAddr] ! String {
-	let bindHost = match IpAddr.Parse(dnsServer) {
-		.Some(ip) => if ip.IsV6() { "::" } else { "0.0.0.0" }
-		.None => return .Err("invalid dns server address: " + dnsServer)
-	}
-	var sock = try UdpSocket.Bind(bindHost, 0)
-	defer { sock.Close() }
-	sock.SetReadTimeoutMs(3000)
-	let q = BuildDnsQueryType(host, 0x1234 + qtype, qtype)
-	_ = try sock.SendTo(q, dnsServer, dnsPort)
-	let resp = try sock.RecvFrom(1024)
-	ParseDnsResponseAddrs(resp.data)
-}
-
-/// Resolves a hostname to an IPv4 string using an explicit DNS server `dnsServer:dnsPort`.
-pub fun ResolveHostWithServer(host: String, dnsServer: String, dnsPort: I64) -> String ! String {
-	if host == "localhost" { return .Ok("127.0.0.1") }
-	if let .Some(ip) = IpAddr.Parse(host) { return .Ok(ip.ToString()) }
-	let addrs = try QueryDnsRecord(host, 1, dnsServer, dnsPort)
-	.Ok(addrs[0].ToString())
-}
-
-/// Resolves a hostname to an IPv6 string (AAAA record) using an explicit DNS server `dnsServer:dnsPort`.
-pub fun ResolveHost6WithServer(host: String, dnsServer: String, dnsPort: I64) -> String ! String {
-	if host == "localhost" { return .Ok("::1") }
-	if let .Some(ip) = IpAddr.Parse(host) { return .Ok(ip.ToString()) }
-	let addrs = try QueryDnsRecord(host, 28, dnsServer, dnsPort)
-	.Ok(addrs[0].ToString())
-}
-
-/// Resolves a hostname to all IPv4 (A) and IPv6 (AAAA) addresses using an explicit DNS server `dnsServer:dnsPort`.
-pub fun ResolveHostAllWithServer(host: String, dnsServer: String, dnsPort: I64) -> List[IpAddr] ! String {
-	if host == "localhost" {
-		return .Ok([IpAddr.LocalhostV4(), IpAddr.LocalhostV6()])
-	}
-	if let .Some(ip) = IpAddr.Parse(host) {
-		return .Ok([ip])
-	}
-	let out: List[IpAddr] = []
-	var lastErr = ""
-	match QueryDnsRecord(host, 1, dnsServer, dnsPort) {
-		.Ok(v4s) => { for a in v4s { out.Push(a) } }
-		.Err(e) => { lastErr = e }
-	}
-	match QueryDnsRecord(host, 28, dnsServer, dnsPort) {
-		.Ok(v6s) => { for a in v6s { out.Push(a) } }
-		.Err(e) => { if lastErr == "" { lastErr = e } }
-	}
-	if out.Len() == 0 {
-		return .Err(if lastErr != "" { lastErr } else { "dns: no records found" })
-	}
-	.Ok(out)
-}
-
-/// Resolves a hostname to an IPv4 address string (handles IP literals, `localhost`, and RFC 1035 UDP DNS).
-pub fun ResolveHost(host: String) -> String ! String {
-	ResolveHostWithServer(host, DefaultDnsServer(), 53)
-}
-
-/// Resolves a hostname to an IPv6 address string (handles IP literals, `localhost`, and RFC 1035 AAAA DNS).
-pub fun ResolveHost6(host: String) -> String ! String {
-	ResolveHost6WithServer(host, DefaultDnsServer(), 53)
-}
-
-/// Resolves a hostname to all IPv4 and IPv6 addresses (A + AAAA).
-pub fun ResolveHostAll(host: String) -> List[IpAddr] ! String {
-	ResolveHostAllWithServer(host, DefaultDnsServer(), 53)
 }

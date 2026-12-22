@@ -1,7 +1,16 @@
 @file:When(BuildTarget.OS == .Windows)
 
+import core.ffi { CChar; CInt; CVoid }
 import std.alloc
 import std.io
+
+const WIN_I32_MAX: I64 = 2147483647
+
+@Extern("lin_sched_enter_blocking")
+unsafe fun ProcEnterBlocking()
+
+@Extern("lin_sched_exit_blocking")
+unsafe fun ProcExitBlocking()
 
 @ReprC
 struct WinSecurityAttributes {
@@ -79,159 +88,258 @@ unsafe fun ProcFreeEnvStringsW(block: *U16) -> CInt
 @Extern("CompareStringOrdinal", lib: "kernel32")
 unsafe fun ProcCompareStringOrdinal(s1: *U16, len1: CInt, s2: *U16, len2: CInt, ignoreCase: CInt) -> CInt
 
-fun ToWide(s: String) -> *U16 {
-	if s.Len() == 0 {
+let gWinSpawnLock: Mutex[Bool] = Mutex[Bool].New(false)
+
+fun ToWide(s: String) -> *U16 ! io.IoError {
+	let n = s.Len()
+	if n > WIN_I32_MAX {
+		return .Err(io.IoError.New(.InvalidInput, "process: string exceeds Windows I32 length limit"))
+	}
+	if n == 0 {
 		let p = unsafe { alloc.Alloc[U16](1) }
 		unsafe { *p = 0 as U16 }
-		return p
+		return .Ok(p)
 	}
 	fixed (s) {
-		let needed = unsafe { ProcMbToWide(65001 as U32, 0 as U32, s.AsPtr() as *CChar, s.Len() as CInt, .None, 0 as CInt) } as I64
+		let needed = unsafe { ProcMbToWide(65001 as U32, 0 as U32, s.AsPtr() as *CChar, n as CInt, .None, 0 as CInt) } as I64
+		if needed <= 0 {
+			return .Err(io.IoError.New(.InvalidInput, "process: MultiByteToWideChar size query failed"))
+		}
 		let p = unsafe { alloc.Alloc[U16](needed + 1) }
-		_ = unsafe { ProcMbToWide(65001 as U32, 0 as U32, s.AsPtr() as *CChar, s.Len() as CInt, .Some(p), needed as CInt) }
-		unsafe { p[needed] = 0 as U16 }
-		p
+		let written = unsafe { ProcMbToWide(65001 as U32, 0 as U32, s.AsPtr() as *CChar, n as CInt, .Some(p), needed as CInt) } as I64
+		if written <= 0 {
+			unsafe { alloc.Free(p) }
+			return .Err(io.IoError.New(.InvalidInput, "process: MultiByteToWideChar conversion failed"))
+		}
+		unsafe { p[written] = 0 as U16 }
+		.Ok(p)
 	}
 }
 
-fun AppendWide(out: List[U16], s: String) {
-	if s.Len() > 0 {
-		fixed (s) {
-			let needed = unsafe { ProcMbToWide(65001 as U32, 0 as U32, s.AsPtr() as *CChar, s.Len() as CInt, .None, 0 as CInt) } as I64
-			if needed > 0 {
-				let tmp = unsafe { alloc.Alloc[U16](needed) }
-				_ = unsafe { ProcMbToWide(65001 as U32, 0 as U32, s.AsPtr() as *CChar, s.Len() as CInt, .Some(tmp), needed as CInt) }
-				var i: I64 = 0
-				for i < needed {
-					out.Push(unsafe { tmp[i] })
-					i += 1
-				}
-				unsafe { alloc.Free(tmp) }
+fun AppendWideNoNul(out: List[U16], s: String) -> Unit ! io.IoError {
+	let n = s.Len()
+	if n > WIN_I32_MAX {
+		return .Err(io.IoError.New(.InvalidInput, "process: string exceeds Windows I32 length limit"))
+	}
+	if n == 0 {
+		return .Ok(.())
+	}
+	fixed (s) {
+		let needed = unsafe { ProcMbToWide(65001 as U32, 0 as U32, s.AsPtr() as *CChar, n as CInt, .None, 0 as CInt) } as I64
+		if needed <= 0 {
+			return .Err(io.IoError.New(.InvalidInput, "process: MultiByteToWideChar size query failed"))
+		}
+		if needed <= 256 {
+			var stackBuf: Array[U16, 256] = Array.Zero()
+			let written = unsafe { ProcMbToWide(65001 as U32, 0 as U32, s.AsPtr() as *CChar, n as CInt, .Some(stackBuf.AsPtr()), needed as CInt) } as I64
+			if written <= 0 {
+				return .Err(io.IoError.New(.InvalidInput, "process: MultiByteToWideChar conversion failed"))
+			}
+			out.AppendSlice(stackBuf[0..written])
+		} else {
+			let tmp = unsafe { alloc.Alloc[U16](needed) }
+			defer { unsafe { alloc.Free(tmp) } }
+			let written = unsafe { ProcMbToWide(65001 as U32, 0 as U32, s.AsPtr() as *CChar, n as CInt, .Some(tmp), needed as CInt) } as I64
+			if written <= 0 {
+				return .Err(io.IoError.New(.InvalidInput, "process: MultiByteToWideChar conversion failed"))
+			}
+			out.Reserve(written)
+			var i: I64 = 0
+			for i < written {
+				out.Push(unsafe { tmp[i] })
+				i += 1
 			}
 		}
 	}
-	out.Push(0 as U16)
-}
-
-fun WideStrLen(p: *U16) -> I64 {
-	var n: I64 = 0
-	for unsafe { p[n] } != (0 as U16) { n += 1 }
-	n
+	.Ok(.())
 }
 
 fun WideEntryKeyLen(ptr: *U16, len: I64) -> I64 {
-	var i: I64 = 0
+	var i: I64 = if len > 0 && unsafe { ptr[0] } == (61 as U16) { 1 } else { 0 }
 	for i < len {
 		if unsafe { ptr[i] } == (61 as U16) {
 			return i
 		}
 		i += 1
 	}
+	len
+}
+
+struct WinEnvEntry {
+	pub buf: List[U16]
+	pub keyLen: I64
+	pub order: I64
+}
+
+fun CompareWinEnvKeyCI(a: WinEnvEntry, b: WinEnvEntry) -> CInt {
+	if a.keyLen == 0 && b.keyLen == 0 { return 2 as CInt }
+	fixed (a.buf) {
+		fixed (b.buf) {
+			unsafe {
+				ProcCompareStringOrdinal(a.buf.AsPtr(), a.keyLen as CInt, b.buf.AsPtr(), b.keyLen as CInt, 1 as CInt)
+			}
+		}
+	}
+}
+
+fun CompareWinEnvEntry(a: WinEnvEntry, b: WinEnvEntry) -> I64 {
+	let cmp = CompareWinEnvKeyCI(a, b)
+	if cmp == (1 as CInt) { return -1 }
+	if cmp == (3 as CInt) { return 1 }
+	if a.order < b.order { return -1 }
+	if a.order > b.order { return 1 }
 	0
 }
 
-fun BuildWinEnvBlock(keys: List[String], vals: List[String]) -> ?*CVoid {
-	if keys.Len() == 0 { return .None }
-	let kCount = keys.Len()
-	let wideKeys = unsafe { alloc.Alloc[*U16](kCount) }
-	let keyLens = unsafe { alloc.Alloc[I64](kCount) }
-	var ki: I64 = 0
-	for ki < kCount {
-		let wk = ToWide(keys[ki])
-		unsafe {
-			wideKeys[ki] = wk
-			keyLens[ki] = WideStrLen(wk)
-		}
-		ki += 1
+fun SortWinEnvEntries(entries: List[WinEnvEntry]) {
+	let n = entries.Len()
+	if n <= 1 { return }
+	let scratch = List[WinEnvEntry].WithCapacity(n)
+	var k: I64 = 0
+	for k < n {
+		scratch.Push(entries[k])
+		k += 1
 	}
-	defer {
-		var di: I64 = 0
-		for di < kCount {
-			unsafe { alloc.Free(wideKeys[di]) }
-			di += 1
-		}
-		unsafe {
-			alloc.Free(wideKeys)
-			alloc.Free(keyLens)
-		}
-	}
-	let entries: List[List[U16]] = []
-	if let .Some(raw) = unsafe { ProcGetEnvStringsW() } {
-		var off: I64 = 0
-		for true {
-			let cur = unsafe { raw + off }
-			if unsafe { *cur } == (0 as U16) { break }
-			var elen: I64 = 0
-			for unsafe { cur[elen] } != (0 as U16) { elen += 1 }
-			let eqIdx = WideEntryKeyLen(cur, elen)
-			var overridden = false
-			if eqIdx > 0 {
-				var oi: I64 = 0
-				for oi < kCount {
-					if unsafe { ProcCompareStringOrdinal(cur, eqIdx as CInt, wideKeys[oi], keyLens[oi] as CInt, 1 as CInt) } == (2 as CInt) {
-						overridden = true
-						break
-					}
-					oi += 1
+	var width: I64 = 1
+	for width < n {
+		var left: I64 = 0
+		for left < n {
+			var mid = left + width
+			if mid > n { mid = n }
+			var right = left + width * 2
+			if right > n { right = n }
+			var i = left
+			var j = mid
+			var out = left
+			for i < mid && j < right {
+				if CompareWinEnvEntry(entries[i], entries[j]) <= 0 {
+					scratch[out] = entries[i]
+					i += 1
+				} else {
+					scratch[out] = entries[j]
+					j += 1
 				}
+				out += 1
 			}
-			if !overridden {
-				let ent: List[U16] = []
+			for i < mid {
+				scratch[out] = entries[i]
+				i += 1
+				out += 1
+			}
+			for j < right {
+				scratch[out] = entries[j]
+				j += 1
+				out += 1
+			}
+			left += width * 2
+		}
+		var cp: I64 = 0
+		for cp < n {
+			entries[cp] = scratch[cp]
+			cp += 1
+		}
+		width *= 2
+	}
+}
+
+fun BuildWinEnvBlock(keys: List[String], vals: List[String], envClear: Bool, envRemoved: List[String]) -> ?*CVoid ! io.IoError {
+	if !envClear && keys.Len() == 0 && envRemoved.Len() == 0 { return .Ok(.None) }
+	if envClear && keys.Len() == 0 {
+		let emptyOut = unsafe { alloc.Alloc[U16](2) }
+		unsafe {
+			emptyOut[0] = 0 as U16
+			emptyOut[1] = 0 as U16
+		}
+		return .Ok(.Some(emptyOut as *CVoid))
+	}
+	let removedEntries: List[WinEnvEntry] = []
+	var ri: I64 = 0
+	for ri < envRemoved.Len() {
+		let rk: List[U16] = []
+		try AppendWideNoNul(rk, envRemoved[ri])
+		removedEntries.Push(WinEnvEntry{ buf: rk; keyLen: rk.Len(); order: ri })
+		ri += 1
+	}
+	let entries: List[WinEnvEntry] = []
+	var orderCounter: I64 = 0
+	if !envClear {
+		if let .Some(raw) = unsafe { ProcGetEnvStringsW() } {
+			defer { _ = unsafe { ProcFreeEnvStringsW(raw) } }
+			var off: I64 = 0
+			for true {
+				let cur = unsafe { raw + off }
+				if unsafe { *cur } == (0 as U16) { break }
+				var elen: I64 = 0
+				for unsafe { cur[elen] } != (0 as U16) { elen += 1 }
+				let eqIdx = WideEntryKeyLen(cur, elen)
+				let ent = List[U16].WithCapacity(elen)
 				var i: I64 = 0
 				for i < elen {
 					ent.Push(unsafe { cur[i] })
 					i += 1
 				}
-				entries.Push(ent)
+				let cand = WinEnvEntry{ buf: ent; keyLen: eqIdx; order: orderCounter }
+				var isRemoved = false
+				var rj: I64 = 0
+				for rj < removedEntries.Len() {
+					if cand.keyLen > 0 && CompareWinEnvKeyCI(cand, removedEntries[rj]) == (2 as CInt) {
+						isRemoved = true
+						break
+					}
+					rj += 1
+				}
+				if !isRemoved {
+					entries.Push(cand)
+					orderCounter += 1
+				}
+				off += elen + 1
 			}
-			off += elen + 1
 		}
-		_ = unsafe { ProcFreeEnvStringsW(raw) }
 	}
 	var i: I64 = 0
 	for i < keys.Len() {
 		let ent: List[U16] = []
-		AppendWide(ent, keys[i] + "=" + vals[i])
-		if ent.Len() > 0 { _ = ent.Pop() }
-		entries.Push(ent)
+		try AppendWideNoNul(ent, keys[i])
+		let kLen = ent.Len()
+		ent.Push(61 as U16)
+		try AppendWideNoNul(ent, vals[i])
+		entries.Push(WinEnvEntry{ buf: ent; keyLen: kLen; order: orderCounter })
+		orderCounter += 1
 		i += 1
 	}
+
 	// CreateProcessW requires environment blocks sorted case-insensitively by key (Unicode ordinal).
-	var si: I64 = 1
-	for si < entries.Len() {
-		let curEnt = entries[si]
-		var sj = si - 1
-		for sj >= 0 {
-			let prevEnt = entries[sj]
-			let cmp = fixed (prevEnt) {
-				fixed (curEnt) {
-					unsafe {
-						let pl = WideEntryKeyLen(prevEnt.AsPtr(), prevEnt.Len())
-						let cl = WideEntryKeyLen(curEnt.AsPtr(), curEnt.Len())
-						ProcCompareStringOrdinal(prevEnt.AsPtr(), pl as CInt, curEnt.AsPtr(), cl as CInt, 1 as CInt)
-					}
-				}
-			}
-			if cmp <= (2 as CInt) { break }
-			entries[sj + 1] = prevEnt
-			sj -= 1
+	SortWinEnvEntries(entries)
+
+	let deduped: List[WinEnvEntry] = List[WinEnvEntry].WithCapacity(entries.Len())
+	var totalU16: I64 = 1 // trailing NUL terminator
+	var di: I64 = 0
+	for di < entries.Len() {
+		let curEnt = entries[di]
+		if di + 1 < entries.Len() && curEnt.keyLen > 0 && CompareWinEnvKeyCI(curEnt, entries[di + 1]) == (2 as CInt) {
+			di += 1
+			continue
 		}
-		entries[sj + 1] = curEnt
-		si += 1
+		deduped.Push(curEnt)
+		totalU16 += curEnt.buf.Len() + 1
+		di += 1
 	}
-	let block: List[U16] = []
-	for ent in entries {
-		for ch in ent { block.Push(ch) }
-		block.Push(0 as U16)
+
+	let out = unsafe { alloc.Alloc[U16](totalU16) }
+	var pos: I64 = 0
+	for ent in deduped {
+		let b = ent.buf
+		var j: I64 = 0
+		for j < b.Len() {
+			unsafe { out[pos] = b[j] }
+			pos += 1
+			j += 1
+		}
+		unsafe { out[pos] = 0 as U16 }
+		pos += 1
 	}
-	block.Push(0 as U16)
-	let out = unsafe { alloc.Alloc[U16](block.Len()) }
-	var j: I64 = 0
-	for j < block.Len() {
-		unsafe { out[j] = block[j] }
-		j += 1
-	}
-	.Some(out as *CVoid)
+	unsafe { out[pos] = 0 as U16 }
+	.Ok(.Some(out as *CVoid))
 }
 
 fun QuoteWinArg(arg: String) -> String {
@@ -285,15 +393,20 @@ fun QuoteWinArg(arg: String) -> String {
 fun ReadHandleAll(rawHandle: I64) -> String {
 	if rawHandle == 0 { return "" }
 	let h = rawHandle as *CVoid
+	defer { _ = unsafe { ProcCloseHandle(h) } }
 	let out: List[U8] = []
 	var buf: Array[U8, 4096] = Array.Zero()
 	for true {
 		var got: U32 = 0 as U32
-		let ok = unsafe { ProcReadFile(h, buf.AsPtr(), 4096 as U32, &got, .None) }
+		var ok: CInt = 0 as CInt
+		unsafe {
+			ProcEnterBlocking()
+			defer { ProcExitBlocking() }
+			ok = ProcReadFile(h, buf.AsPtr(), 4096 as U32, &got, .None)
+		}
 		if ok == (0 as CInt) || got == (0 as U32) { break }
 		out.AppendSlice(buf[0..(got as I64)])
 	}
-	_ = unsafe { ProcCloseHandle(h) }
 	if out.Len() == 0 { return "" }
 	String.FromBytes(out[0..out.Len()])
 }
@@ -310,81 +423,153 @@ fun NormalizeWinProgram(program: String) -> String {
 	sb.Build()
 }
 
-fun PlatformRun(program: String, args: List[String], cwd: ?String, envKeys: List[String], envVals: List[String], capture: Bool) -> Output ! io.IoError {
+struct WinSpawnState {
+	pub hProcess: ?*CVoid
+	pub hThread: ?*CVoid
+	pub outRead: ?*CVoid
+	pub errRead: ?*CVoid
+	pub pipeErr: I64
+	pub failed: Bool
+	pub winErr: U32
+}
+
+fun PlatformRun(program: String, args: List[String], cwd: ?String, envKeys: List[String], envVals: List[String], envClear: Bool, envRemoved: List[String], capture: Bool) -> Output ! io.IoError {
 	let cmdSb = StringBuilder.New()
 	cmdSb.Append(QuoteWinArg(NormalizeWinProgram(program)))
 	for a in args {
 		cmdSb.AppendByte(b' ')
 		cmdSb.Append(QuoteWinArg(a))
 	}
-	let wcmd = ToWide(cmdSb.Build())
+	let wcmd = try ToWide(cmdSb.Build())
 	defer { unsafe { alloc.Free(wcmd) } }
 
 	var wcwd: ?*U16 = .None
 	if let .Some(dir) = cwd {
-		wcwd = .Some(ToWide(dir))
+		wcwd = .Some(try ToWide(dir))
 	}
 	defer {
 		if let .Some(p) = wcwd { unsafe { alloc.Free(p) } }
 	}
 
-	let envBlock = BuildWinEnvBlock(envKeys, envVals)
+	let envBlock = try BuildWinEnvBlock(envKeys, envVals, envClear, envRemoved)
 	defer {
 		if let .Some(eb) = envBlock { unsafe { alloc.Free(eb) } }
 	}
 
-	var outRead: ?*CVoid = .None
-	var outWrite: ?*CVoid = .None
-	var errRead: ?*CVoid = .None
-	var errWrite: ?*CVoid = .None
-
-	var si = WinStartupInfoW{
-		cb: SizeOf[WinStartupInfoW]() as U32
-		lpReserved: .None; lpDesktop: .None; lpTitle: .None
-		dwX: 0 as U32; dwY: 0 as U32; dwXSize: 0 as U32; dwYSize: 0 as U32
-		dwXCountChars: 0 as U32; dwYCountChars: 0 as U32; dwFillAttribute: 0 as U32
-		dwFlags: 0 as U32; wShowWindow: 0 as U16; cbReserved2: 0 as U16
-		lpReserved2: .None
-		hStdInput: .None; hStdOutput: .None; hStdError: .None
+	let stRef = box WinSpawnState{
+		hProcess: .None; hThread: .None; outRead: .None; errRead: .None
+		pipeErr: 0; failed: false; winErr: 0 as U32
 	}
 
-	var inherit: CInt = 0 as CInt
-	if capture {
-		var sa = WinSecurityAttributes{
-			nLength: SizeOf[WinSecurityAttributes]() as U32
-			lpSecurityDescriptor: .None
-			bInheritHandle: 1 as CInt
+	gWinSpawnLock.With((_) => {
+		var outRead: ?*CVoid = .None
+		var outWrite: ?*CVoid = .None
+		var errRead: ?*CVoid = .None
+		var errWrite: ?*CVoid = .None
+
+		var si = WinStartupInfoW{
+			cb: SizeOf[WinStartupInfoW]() as U32
+			lpReserved: .None; lpDesktop: .None; lpTitle: .None
+			dwX: 0 as U32; dwY: 0 as U32; dwXSize: 0 as U32; dwYSize: 0 as U32
+			dwXCountChars: 0 as U32; dwYCountChars: 0 as U32; dwFillAttribute: 0 as U32
+			dwFlags: 0 as U32; wShowWindow: 0 as U16; cbReserved2: 0 as U16
+			lpReserved2: .None
+			hStdInput: .None; hStdOutput: .None; hStdError: .None
 		}
-		if unsafe { ProcCreatePipe(&outRead, &outWrite, &sa, 0 as U32) } == (0 as CInt) {
-			return .Err(io.IoError.New(.Other, "process: failed to create stdout pipe"))
+
+		var inherit: CInt = 0 as CInt
+		if capture {
+			var sa = WinSecurityAttributes{
+				nLength: SizeOf[WinSecurityAttributes]() as U32
+				lpSecurityDescriptor: .None
+				bInheritHandle: 1 as CInt
+			}
+			if unsafe { ProcCreatePipe(&outRead, &outWrite, &sa, 0 as U32) } == (0 as CInt) {
+				stRef.pipeErr = 1
+				return
+			}
+			if unsafe { ProcCreatePipe(&errRead, &errWrite, &sa, 0 as U32) } == (0 as CInt) {
+				if let .Some(h) = outRead { _ = unsafe { ProcCloseHandle(h) } }
+				if let .Some(h) = outWrite { _ = unsafe { ProcCloseHandle(h) } }
+				stRef.pipeErr = 2
+				return
+			}
+			if let .Some(h) = outRead {
+				if unsafe { ProcSetHandleInfo(h, 1 as U32, 0 as U32) } == (0 as CInt) {
+					if let .Some(hw) = outWrite { _ = unsafe { ProcCloseHandle(hw) } }
+					if let .Some(hr) = errRead { _ = unsafe { ProcCloseHandle(hr) } }
+					if let .Some(ew) = errWrite { _ = unsafe { ProcCloseHandle(ew) } }
+					_ = unsafe { ProcCloseHandle(h) }
+					stRef.pipeErr = 1
+					return
+				}
+			}
+			if let .Some(h) = errRead {
+				if unsafe { ProcSetHandleInfo(h, 1 as U32, 0 as U32) } == (0 as CInt) {
+					if let .Some(hr) = outRead { _ = unsafe { ProcCloseHandle(hr) } }
+					if let .Some(hw) = outWrite { _ = unsafe { ProcCloseHandle(hw) } }
+					if let .Some(ew) = errWrite { _ = unsafe { ProcCloseHandle(ew) } }
+					_ = unsafe { ProcCloseHandle(h) }
+					stRef.pipeErr = 2
+					return
+				}
+			}
+			si.dwFlags = 0x100 as U32 // STARTF_USESTDHANDLES
+			si.hStdInput = unsafe { ProcGetStdHandle((-10) as I32) }
+			si.hStdOutput = outWrite
+			si.hStdError = errWrite
+			inherit = 1 as CInt
 		}
-		if unsafe { ProcCreatePipe(&errRead, &errWrite, &sa, 0 as U32) } == (0 as CInt) {
+
+		var pi = WinProcessInformation{
+			hProcess: .None; hThread: .None; dwProcessId: 0 as U32; dwThreadId: 0 as U32
+		}
+		let flags: U32 = if envBlock != .None { 0x00000400 as U32 } else { 0 as U32 }
+		let created = unsafe { ProcCreateProcessW(.None, wcmd, .None, .None, inherit, flags, envBlock, wcwd, &si, &pi) }
+
+		if let .Some(h) = outWrite { _ = unsafe { ProcCloseHandle(h) } }
+		if let .Some(h) = errWrite { _ = unsafe { ProcCloseHandle(h) } }
+
+		if created == (0 as CInt) {
+			stRef.winErr = unsafe { ProcGetLastError() }
 			if let .Some(h) = outRead { _ = unsafe { ProcCloseHandle(h) } }
-			if let .Some(h) = outWrite { _ = unsafe { ProcCloseHandle(h) } }
-			return .Err(io.IoError.New(.Other, "process: failed to create stderr pipe"))
+			if let .Some(h) = errRead { _ = unsafe { ProcCloseHandle(h) } }
+			if let .Some(hp) = pi.hProcess { _ = unsafe { ProcCloseHandle(hp) } }
+			if let .Some(ht) = pi.hThread { _ = unsafe { ProcCloseHandle(ht) } }
+			stRef.failed = true
+			return
 		}
-		if let .Some(h) = outRead { _ = unsafe { ProcSetHandleInfo(h, 1 as U32, 0 as U32) } }
-		if let .Some(h) = errRead { _ = unsafe { ProcSetHandleInfo(h, 1 as U32, 0 as U32) } }
-		si.dwFlags = 0x100 as U32 // STARTF_USESTDHANDLES
-		si.hStdInput = unsafe { ProcGetStdHandle((-10) as I32) }
-		si.hStdOutput = outWrite
-		si.hStdError = errWrite
-		inherit = 1 as CInt
+
+		stRef.hProcess = pi.hProcess
+		stRef.hThread = pi.hThread
+		stRef.outRead = outRead
+		stRef.errRead = errRead
+	})
+
+	defer {
+		if let .Some(hp) = stRef.hProcess { _ = unsafe { ProcCloseHandle(hp) } }
+		if let .Some(ht) = stRef.hThread { _ = unsafe { ProcCloseHandle(ht) } }
 	}
 
-	var pi = WinProcessInformation{
-		hProcess: .None; hThread: .None; dwProcessId: 0 as U32; dwThreadId: 0 as U32
+	var outReadOpen = capture && stRef.outRead != .None
+	var errReadOpen = capture && stRef.errRead != .None
+	defer {
+		if outReadOpen {
+			if let .Some(h) = stRef.outRead { _ = unsafe { ProcCloseHandle(h) } }
+		}
+		if errReadOpen {
+			if let .Some(h) = stRef.errRead { _ = unsafe { ProcCloseHandle(h) } }
+		}
 	}
-	let flags: U32 = if envBlock != .None { 0x00000400 as U32 } else { 0 as U32 }
-	let created = unsafe { ProcCreateProcessW(.None, wcmd, .None, .None, inherit, flags, envBlock, wcwd, &si, &pi) }
 
-	if let .Some(h) = outWrite { _ = unsafe { ProcCloseHandle(h) } }
-	if let .Some(h) = errWrite { _ = unsafe { ProcCloseHandle(h) } }
-
-	if created == (0 as CInt) {
-		let err = unsafe { ProcGetLastError() }
-		if let .Some(h) = outRead { _ = unsafe { ProcCloseHandle(h) } }
-		if let .Some(h) = errRead { _ = unsafe { ProcCloseHandle(h) } }
+	if stRef.pipeErr == 1 {
+		return .Err(io.IoError.New(.Other, "process: failed to create stdout pipe"))
+	}
+	if stRef.pipeErr == 2 {
+		return .Err(io.IoError.New(.Other, "process: failed to create stderr pipe"))
+	}
+	if stRef.failed {
+		let err = stRef.winErr
 		let kind: io.IoErrorKind = if err == (2 as U32) || err == (3 as U32) { .NotFound } else { .Other }
 		return .Err(io.IoError.New(kind, "process: failed to start " + program))
 	}
@@ -392,22 +577,24 @@ fun PlatformRun(program: String, args: List[String], cwd: ?String, envKeys: List
 	var stdoutStr = ""
 	var stderrStr = ""
 	if capture {
-		let outH = match outRead { .Some(h) => h as I64; .None => 0 }
-		let errH = match errRead { .Some(h) => h as I64; .None => 0 }
+		let outH = match stRef.outRead { .Some(h) => h as I64; .None => 0 }
+		let errH = match stRef.errRead { .Some(h) => h as I64; .None => 0 }
 		let tOut = spawn ReadHandleAll(outH)
+		outReadOpen = false
 		let tErr = spawn ReadHandleAll(errH)
+		errReadOpen = false
 		stdoutStr = tOut.Join()
 		stderrStr = tErr.Join()
 	}
 
 	var code: U32 = 0 as U32
-	if let .Some(hp) = pi.hProcess {
-		_ = unsafe { ProcWaitForSingle(hp, 0xFFFFFFFF as U32) }
+	if let .Some(hp) = stRef.hProcess {
+		unsafe {
+			ProcEnterBlocking()
+			defer { ProcExitBlocking() }
+			_ = ProcWaitForSingle(hp, 0xFFFFFFFF as U32)
+		}
 		_ = unsafe { ProcGetExitCode(hp, &code) }
-		_ = unsafe { ProcCloseHandle(hp) }
-	}
-	if let .Some(ht) = pi.hThread {
-		_ = unsafe { ProcCloseHandle(ht) }
 	}
 	.Ok(Output{ status: code as I64; stdout: stdoutStr; stderr: stderrStr })
 }

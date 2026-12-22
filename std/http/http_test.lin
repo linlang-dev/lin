@@ -1,321 +1,359 @@
 @file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
 
-import std.testing
+import std.io
 import std.net
+import std.testing
+import std.time
+
+struct MockTransport {
+	pub calls: I64
+}
+
+def MockTransport: Transport {
+	pub fun RoundTrip(var self, req: Request) -> Response ! HttpError {
+		self.calls += 1
+		.Ok(Response.Ok("mock:" + req.method + ":" + req.path))
+	}
+}
+
+fun SendViaTransport[T](var tr: T, req: Request) -> Response ! HttpError where T: Transport {
+	tr.RoundTrip(req)
+}
 
 @Test
-fun TestHttpParseRequestAndResponse(t: ^testing.Test) {
-	let rawReq = "POST /api/ping HTTP/1.1\r\nHost: localhost\r\nX-Token: abc\r\n\r\nhello"
+fun TestHttpParseRequestResponseAndHeaders(t: ^testing.Test) {
+	let rawReq = "POST /api/ping HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nX-Token: abc\r\n\r\nhello"
 	match ParseRequest(rawReq) {
 		.Ok(req) => {
 			t.Equal(req.method, "POST")
 			t.Equal(req.path, "/api/ping")
-			t.Equal(req.headers.GetOr("X-Token", ""), "abc")
+			t.Equal(req.Header("x-token") ?? "", "abc")
 			t.Equal(req.body, "hello")
 		}
-		.Err(e) => t.Fail("ParseRequest failed: " + e)
+		.Err(e) => t.Fail("ParseRequest failed: " + e.ToString())
 	}
 
-	let wire = Response.Json("{\"ok\":true}").Format()
+	let wire = match Response.Json("{\"ok\":true}").Format() {
+		.Ok(w) => w
+		.Err(e) => { t.Fail("Format failed: " + e.ToString()); return }
+	}
 	match ParseResponse(wire) {
 		.Ok(resp) => {
 			t.Equal(resp.status, 200)
 			t.Equal(resp.statusText, "OK")
-			t.Equal(resp.headers.GetOr("Content-Type", ""), "application/json; charset=utf-8")
+			t.Equal(resp.Header("content-type") ?? "", "application/json; charset=utf-8")
 			t.Equal(resp.body, "{\"ok\":true}")
 		}
-		.Err(e) => t.Fail("ParseResponse failed: " + e)
+		.Err(e) => t.Fail("ParseResponse failed: " + e.ToString())
+	}
+
+	// Case-insensitive SetHeader / RemoveHeader & CRLF injection rejection
+	var req = Request.New("GET", "/")
+	match req.SetHeader("X-Custom", "v1") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match req.SetHeader("x-custom", "v2") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	t.Equal(req.Header("X-CUSTOM") ?? "", "v2")
+	t.Equal(req.headers.Len(), 1)
+	req.RemoveHeader("X-CUSTOM")
+	t.Assert(req.Header("x-custom").IsNone())
+
+	match req.SetHeader("X-Bad", "ok\r\nEvil: 1") {
+		.Ok(_) => t.Fail("expected InvalidHeader for CRLF injection")
+		.Err(e) => t.Assert(e.kind == .InvalidHeader)
+	}
+	match req.SetHeader("Bad Name", "val") {
+		.Ok(_) => t.Fail("expected InvalidHeader for space in header name")
+		.Err(e) => t.Assert(e.kind == .InvalidHeader)
+	}
+
+	// Merging repeated headers with differing casing must not create duplicate keys
+	let dupCaseReq = "GET / HTTP/1.1\r\nHost: localhost\r\nX-Foo: 1\r\nx-foo: 2\r\nX-FOO: 3\r\n\r\n"
+	match ParseRequest(dupCaseReq) {
+		.Ok(r) => {
+			t.Equal(r.Header("x-foo") ?? "", "1, 2, 3")
+			t.Equal(r.headers.Len(), 2)
+		}
+		.Err(e) => t.Fail("ParseRequest duplicate CI header failed: " + e.ToString())
 	}
 }
 
 @Test
-fun TestHttpLoopbackGetAndPost(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
-		.Ok(l) => l
-		.Err(e) => { t.Fail("Listen failed: " + e); return }
-	}
-	defer { listener.Close() }
-	let port = listener.Port()
-
-	let srv = spawn {
-		_ = ServeOne(listener, (req: Request) => {
-			if req.path == "/hello" {
-				Response.Ok("hi from lin http")
-			} else {
-				Response.NotFound("nope")
-			}
-		})
-		_ = ServeOne(listener, (req: Request) => {
-			Response.Json("{\"echo\":\"" + req.body + "\"}")
-		})
+fun TestHttpStrictSecuritySmugglingAndChunked(t: ^testing.Test) {
+	// 1. Reject simultaneous Content-Length and Transfer-Encoding (CL.TE smuggling)
+	let clTe = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+	match ParseRequest(clTe) {
+		.Ok(_) => t.Fail("expected RequestSmuggling for CL+TE")
+		.Err(e) => t.Assert(e.kind == .RequestSmuggling, "expected RequestSmuggling, got: " + e.ToString())
 	}
 
-	match Get("127.0.0.1", port, "/hello") {
-		.Ok(r) => {
-			t.Equal(r.status, 200)
-			t.Equal(r.body, "hi from lin http")
-		}
-		.Err(e) => t.Fail("Get failed: " + e)
+	// 2. Reject conflicting duplicate Content-Length
+	let clCl = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello"
+	match ParseRequest(clCl) {
+		.Ok(_) => t.Fail("expected RequestSmuggling for duplicate conflicting CL")
+		.Err(e) => t.Assert(e.kind == .RequestSmuggling)
 	}
 
-	match Post("127.0.0.1", port, "/echo", "text/plain", "lin-http") {
-		.Ok(r) => {
-			t.Equal(r.status, 200)
-			t.Equal(r.body, "{\"echo\":\"lin-http\"}")
-		}
-		.Err(e) => t.Fail("Post failed: " + e)
+	// 3. Reject space before ':' in header name
+	let spaceHdr = "GET / HTTP/1.1\r\nHost: x\r\nContent-Length : 5\r\n\r\n"
+	match ParseRequest(spaceHdr) {
+		.Ok(_) => t.Fail("expected InvalidHeader for space before colon")
+		.Err(e) => t.Assert(e.kind == .InvalidHeader)
 	}
-	srv.Join()
+
+	// 4. Reject bare LF / bare CR in request line or headers
+	let bareCr = "GET / HTTP/1.1\r\nHost: x\rEvil: 1\r\n\r\n"
+	match ParseRequest(bareCr) {
+		.Ok(_) => t.Fail("expected InvalidHeader for bare CR")
+		.Err(e) => t.Assert(e.kind == .InvalidHeader)
+	}
+
+	// 5. Reject chunked hex overflow & malformed chunked framing
+	match DecodeChunked("fffffffffffffffff\r\nabc\r\n0\r\n\r\n".Bytes()) {
+		.Ok(_) => t.Fail("expected MalformedChunked on hex overflow")
+		.Err(e) => t.Assert(e.kind == .MalformedChunked)
+	}
+	match DecodeChunked("5\r\nhelloXX0\r\n\r\n".Bytes()) {
+		.Ok(_) => t.Fail("expected MalformedChunked on missing chunk CRLF")
+		.Err(e) => t.Assert(e.kind == .MalformedChunked)
+	}
+	match DecodeChunked("5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Tr: 1\r\n\r\n".Bytes()) {
+		.Ok(bs) => t.Equal(String.FromBytes(bs.AsSlice()), "hello world")
+		.Err(e) => t.Fail("DecodeChunked valid failed: " + e.ToString())
+	}
+
+	// 6. Reject Content-Length overflow
+	let clOv = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 99999999999999999999999\r\n\r\n"
+	match ParseRequest(clOv) {
+		.Ok(_) => t.Fail("expected InvalidHeader on CL overflow")
+		.Err(e) => t.Assert(e.kind == .InvalidHeader)
+	}
 }
 
 @Test
-fun TestParseUrlAndGetUrlLoopback(t: ^testing.Test) {
-	match ParseUrl("https://linlang-dev.github.io/packages/config.json") {
+fun TestHttpUrlParsingIpv6QueryAndFragment(t: ^testing.Test) {
+	match ParseUrl("https://linlang-dev.github.io/packages/config.json?v=1#top") {
 		.Ok(u) => {
 			t.Equal(u.scheme, "https")
 			t.Equal(u.host, "linlang-dev.github.io")
-			t.Equal(u.port, 443)
-			t.Equal(u.path, "/packages/config.json")
+			t.Equal(u.port as I64, 443)
+			t.Equal(u.path, "/packages/config.json?v=1")
 		}
-		.Err(e) => t.Fail("ParseUrl https failed: " + e)
+		.Err(e) => t.Fail("ParseUrl https failed: " + e.ToString())
 	}
-	match ParseUrl("http://localhost:9000/ping") {
+	match ParseUrl("http://[::1]:9000/ping?a=1#frag") {
 		.Ok(u) => {
 			t.Equal(u.scheme, "http")
-			t.Equal(u.host, "localhost")
-			t.Equal(u.port, 9000)
-			t.Equal(u.path, "/ping")
+			t.Equal(u.host, "::1")
+			t.Equal(u.port as I64, 9000)
+			t.Equal(u.path, "/ping?a=1")
 		}
-		.Err(e) => t.Fail("ParseUrl http failed: " + e)
+		.Err(e) => t.Fail("ParseUrl ipv6 failed: " + e.ToString())
 	}
-	let bad = match ParseUrl("ftp://example.com") { .Err(_) => true; .Ok(_) => false }
-	t.Assert(bad)
-
-	// Loopback GetUrl using hostname "localhost" -> ResolveHost -> TCP
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
-		.Ok(l) => l
-		.Err(e) => { t.Fail("Listen failed: " + e); return }
-	}
-	defer { listener.Close() }
-	let port = listener.Port()
-	let srv = spawn {
-		_ = ServeOne(listener, (req: Request) => Response.Ok("url:" + req.path))
-	}
-	match GetUrl("http://localhost:" + I64ToString(port) + "/test-url") {
-		.Ok(r) => {
-			t.Equal(r.status, 200)
-			t.Equal(r.body, "url:/test-url")
+	match ParseUrl("http://[::1]?q=2") {
+		.Ok(u) => {
+			t.Equal(u.host, "::1")
+			t.Equal(u.port as I64, 80)
+			t.Equal(u.path, "/?q=2")
 		}
-		.Err(e) => t.Fail("GetUrl failed: " + e)
+		.Err(e) => t.Fail("ParseUrl ipv6 query failed: " + e.ToString())
 	}
-	srv.Join()
+	match ParseUrl("ftp://example.com") {
+		.Ok(_) => t.Fail("expected UnsupportedScheme")
+		.Err(e) => t.Assert(e.kind == .UnsupportedScheme)
+	}
+	match ParseUrl("http://[127.0.0.1]/") {
+		.Ok(_) => t.Fail("expected InvalidUrl for bracketed IPv4")
+		.Err(e) => t.Assert(e.kind == .InvalidUrl)
+	}
+	match ParseUrl("http://example.com:70000/") {
+		.Ok(_) => t.Fail("expected InvalidUrl for port > 65535")
+		.Err(e) => t.Assert(e.kind == .InvalidUrl)
+	}
+	match Get("https://example.com/") {
+		.Ok(_) => t.Fail("expected UnsupportedScheme for plain https without custom Transport")
+		.Err(e) => t.Assert(e.kind == .UnsupportedScheme)
+	}
 }
 
 @Test
-fun TestResponseFormatContentLengthAndHead(t: ^testing.Test) {
-	// Explicit Content-Length must not be duplicated (case-insensitive)
-	let head = Response.Ok("")
-	head.headers.Set("Content-Length", "3")
-	let fHead = head.Format()
+fun TestHttpResponseFormatContentLengthAndHead(t: ^testing.Test) {
+	var head = Response.Ok("")
+	_ = head.SetHeader("Content-Length", "3")
+	let fHead = match head.Format() { .Ok(s) => s; .Err(e) => { t.Fail(e.ToString()); return } }
 	t.Assert(fHead.Contains("Content-Length: 3\r\n"))
 	t.Assert(!fHead.Contains("Content-Length: 0\r\n"))
 
-	let lowerCl = Response.Ok("")
-	lowerCl.headers.Set("content-length", "9")
-	let fLower = lowerCl.Format()
-	t.Assert(fLower.Contains("content-length: 9\r\n"))
-	t.Assert(!fLower.Contains("Content-Length: 0\r\n"))
-
-	// 204 No Content must omit Content-Length and body (RFC 9110 §8.6)
 	let empty = Response.New(204, "No Content", "")
-	let f204 = empty.Format()
+	let f204 = match empty.Format() { .Ok(s) => s; .Err(e) => { t.Fail(e.ToString()); return } }
 	t.Assert(!f204.Contains("Content-Length:"))
 
-	// FormatWithBody(false) keeps Content-Length from body size but omits body bytes (HEAD)
 	let full = Response.Ok("abc")
-	let headWire = full.FormatWithBody(false)
+	let headWire = match full.FormatWithBody(false, true) { .Ok(s) => s; .Err(e) => { t.Fail(e.ToString()); return } }
 	t.Assert(headWire.Contains("Content-Length: 3\r\n"))
+	t.Assert(headWire.Contains("Connection: keep-alive\r\n"))
 	t.Assert(headWire.EndsWith("\r\n\r\n"))
 }
 
 @Test
-fun TestHttpProfileEndpointsLoopback(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
-		.Ok(l) => l
-		.Err(e) => { t.Fail("Listen failed: " + e); return }
+fun TestHttpServerKeepAlivePanicIsolationAndTransport(t: ^testing.Test) {
+	var srv = match Server.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16), ServerOptions{
+		readTimeout: time.Duration.FromSeconds(5)
+		writeTimeout: time.Duration.FromSeconds(5)
+		maxHeaderBytes: 8192
+		maxBodyBytes: 65536
+		maxKeepAliveRequests: 10
+	}) {
+		.Ok(s) => s
+		.Err(e) => { t.Fail("Server.Bind failed: " + e.ToString()); return }
 	}
-	defer { listener.Close() }
-	let port = listener.Port()
+	defer { srv.Close() }
+	let addr = srv.LocalAddr()
+	let baseUrl = "http://" + addr.ToString()
 
-	let srv = spawn {
-		var i = 0
-		for i < 6 {
-			_ = ServeOne(listener, HandleProfile)
-			i += 1
-		}
+	// 1. Keep-Alive multiple requests over a single TCP connection
+	let kaSrv = spawn {
+		_ = srv.ServeOne((req: Request) => {
+			if req.path == "/panic" {
+				panic("handler boom")
+			}
+			if req.path == "/hello" {
+				return Response.Ok("hi:" + (req.Header("X-Req") ?? ""))
+			}
+			Response.Json("{\"echo\":\"" + req.body + "\"}")
+		})
 	}
+	var rawConn = match net.TcpStream.Connect(addr) {
+		.Ok(c) => c
+		.Err(e) => { t.Fail(e.ToString()); return }
+	}
+	let pipelined = "GET /hello HTTP/1.1\r\nHost: localhost\r\nX-Req: 1\r\n\r\n" +
+		"POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc"
+	match io.WriteAll[net.TcpStream](var rawConn, pipelined.Bytes()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	let allBytes = match io.ReadAll[net.TcpStream](var rawConn) {
+		.Ok(b) => String.FromBytes(b.AsSlice())
+		.Err(e) => { t.Fail(e.ToString()); "" }
+	}
+	rawConn.Close()
+	kaSrv.Join()
+	t.Assert(allBytes.Contains("hi:1"))
+	t.Assert(allBytes.Contains("{\"echo\":\"abc\"}"))
 
-	// 1. Index endpoint
-	match Get("127.0.0.1", port, "/debug/profile/") {
+	// 2. Get, Post, and per-connection panic isolation (returns 500 without crashing server)
+	let loopSrv = spawn {
+		_ = srv.Serve((req: Request) => {
+			if req.path == "/panic" {
+				panic("isolated boom")
+			}
+			if req.path == "/get" {
+				return Response.Ok("get-ok")
+			}
+			Response.Ok("post:" + req.body)
+		})
+	}
+	match Get(baseUrl + "/get") {
 		.Ok(r) => {
 			t.Equal(r.status, 200)
-			t.Assert(r.body.Contains("/debug/profile/cpu"))
-			t.Assert(r.body.Contains("/debug/profile/gc"))
+			t.Equal(r.body, "get-ok")
 		}
-		.Err(e) => t.Fail("GET /debug/profile/ failed: " + e)
+		.Err(e) => t.Fail("Get failed: " + e.ToString())
 	}
-
-	// 2. GC stats endpoint
-	match Get("127.0.0.1", port, "/debug/profile/gc") {
+	match Get(baseUrl + "/panic") {
+		.Ok(r) => t.Equal(r.status, 500)
+		.Err(e) => t.Fail("Panic endpoint failed: " + e.ToString())
+	}
+	match Post(baseUrl + "/post", "text/plain", "body123") {
 		.Ok(r) => {
 			t.Equal(r.status, 200)
-			t.Assert(r.body.Contains("total_alloc_bytes="))
-			t.Assert(r.body.Contains("gc_cycles="))
+			t.Equal(r.body, "post:body123")
 		}
-		.Err(e) => t.Fail("GET /debug/profile/gc failed: " + e)
+		.Err(e) => t.Fail("Post after panic failed: " + e.ToString())
 	}
+	srv.Close()
+	_ = loopSrv.Join()
 
-	// 3. Tasks snapshot endpoint
-	match Get("127.0.0.1", port, "/debug/profile/tasks") {
+	// 3. Transport trait
+	var mock = MockTransport{ calls: 0 }
+	match SendViaTransport(var mock, Request.New("DELETE", "http://example.com/item")) {
 		.Ok(r) => {
-			t.Equal(r.status, 200)
-			t.Assert(r.body.Contains("task #0"))
+			t.Equal(r.body, "mock:DELETE:http://example.com/item")
+			t.Equal(mock.calls, 1)
 		}
-		.Err(e) => t.Fail("GET /debug/profile/tasks failed: " + e)
+		.Err(e) => t.Fail(e.ToString())
 	}
-
-	// 4. Dynamic heap start + dump
-	match Get("127.0.0.1", port, "/debug/profile/heap/start") {
-		.Ok(r) => t.Equal(r.status, 200)
-		.Err(e) => t.Fail("GET /debug/profile/heap/start failed: " + e)
-	}
-	match Get("127.0.0.1", port, "/debug/profile/heap") {
-		.Ok(r) => {
-			t.Equal(r.status, 200)
-			t.Assert(r.body.Contains("lin_heap;"))
-		}
-		.Err(e) => t.Fail("GET /debug/profile/heap failed: " + e)
-	}
-
-	// 5. Short CPU profile over HTTP (?ms=20)
-	match Get("127.0.0.1", port, "/debug/profile/cpu?ms=20") {
-		.Ok(r) => t.Equal(r.status, 200)
-		.Err(e) => t.Fail("GET /debug/profile/cpu?ms=20 failed: " + e)
-	}
-
-	srv.Join()
 }
 
 @Test
-fun TestHttpCustomMethodHeadersChunkedAndStream(t: ^testing.Test) {
-	// 1. Chunked decoding via ParseResponse & DecodeChunked
-	let chunkedWire = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
-	match ParseResponse(chunkedWire) {
-		.Ok(r) => {
-			t.Equal(r.status, 200)
-			t.Equal(r.body, "hello world")
-		}
-		.Err(e) => t.Fail("ParseResponse chunked failed: " + e)
-	}
-
-	// 2. Unique HTTPS temp tag generation
-	let tag1 = NextHttpsTmpTag()
-	let tag2 = NextHttpsTmpTag()
-	t.NotEqual(tag1, tag2)
-
-	// 3. SendRequest with custom PUT method and custom Authorization header
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+fun TestHttpResponseStreamReaderAndReadLine(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
-		.Err(e) => { t.Fail("Listen failed: " + e); return }
+		.Err(e) => { t.Fail(e.ToString()); return }
 	}
 	defer { listener.Close() }
-	let port = listener.Port()
-	let srv = spawn {
-		_ = ServeOne(listener, (req: Request) => {
-			let auth = req.headers.GetOr("Authorization", "")
-			Response.Ok(req.method + "|" + auth + "|" + req.body)
-		})
+	let addr = match listener.LocalAddr() {
+		.Ok(a) => a
+		.Err(e) => { t.Fail(e.ToString()); return }
 	}
-	let hdrs: Map[String, String] = [:]
-	hdrs.Set("Authorization", "Bearer tok123")
-	hdrs.Set("X-Amz-Date", "20261220T000000Z")
-	match SendRequest("PUT", "http://127.0.0.1:" + I64ToString(port) + "/obj", hdrs, "payload") {
-		.Ok(r) => {
-			t.Equal(r.status, 200)
-			t.Equal(r.body, "PUT|Bearer tok123|payload")
-		}
-		.Err(e) => t.Fail("SendRequest PUT failed: " + e)
-	}
-	srv.Join()
 
-	// 4. OpenStream + ReadLine over chunked SSE response
+	// 1. Chunked SSE ReadLine
 	let sseSrv = spawn {
 		if let .Ok(s) = listener.Accept() {
 			var conn = s
 			defer { conn.Close() }
-			_ = conn.Recv(4096)
+			let tmp: List[U8] = []
+			_ = conn.Read(tmp, 4096)
 			let sseResp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\nd\r\ndata: hello\n\n\r\n9\r\ndata: 2\n\n\r\n0\r\n\r\n"
-			_ = conn.Send(sseResp)
+			_ = io.WriteAll[net.TcpStream](var conn, sseResp.Bytes())
 		}
 	}
-	match OpenStream("GET", "http://127.0.0.1:" + I64ToString(port) + "/sse", [:], "") {
+	match OpenStream(Request.New("GET", "http://" + addr.ToString() + "/sse")) {
 		.Ok(st) => {
 			var stream = st
 			defer { stream.Close() }
 			t.Equal(stream.status, 200)
-			t.Equal(stream.ReadLine() ?? "", "data: hello")
-			t.Equal(stream.ReadLine() ?? "", "")
-			t.Equal(stream.ReadLine() ?? "", "data: 2")
-			t.Equal(stream.ReadLine() ?? "", "")
-			t.Equal(stream.ReadLine(), .None)
+			t.Equal(stream.Header("content-type") ?? "", "text/event-stream")
+			t.Equal((stream.ReadLine().Ok() ?? .None) ?? "", "data: hello")
+			t.Equal((stream.ReadLine().Ok() ?? .None) ?? "", "")
+			t.Equal((stream.ReadLine().Ok() ?? .None) ?? "", "data: 2")
+			t.Equal((stream.ReadLine().Ok() ?? .None) ?? "", "")
+			match stream.ReadLine() {
+				.Ok(opt) => t.Assert(opt.IsNone())
+				.Err(e) => t.Fail("ReadLine EOF failed: " + e.ToString())
+			}
 		}
-		.Err(e) => t.Fail("OpenStream failed: " + e)
+		.Err(e) => t.Fail("OpenStream SSE failed: " + e.ToString())
 	}
 	sseSrv.Join()
-}
 
-def net.TcpListener {
-	fun Describe(self) -> String {
-		"listener:" + I64ToString(self.Port())
-	}
-}
-
-@Test
-fun TestNetCrossModuleExtensionAndLoopback(t: ^testing.Test) {
-	var ln = match net.TcpListener.Listen("127.0.0.1", 0) {
-		.Ok(l) => l
-		.Err(e) => {
-			t.Error("cross-mod Listen failed: " + e)
-			return
+	// 2. ResponseStream as io.Reader via io.ReadAll
+	let ioSrv = spawn {
+		if let .Ok(s) = listener.Accept() {
+			var conn = s
+			defer { conn.Close() }
+			let tmp: List[U8] = []
+			_ = conn.Read(tmp, 4096)
+			let resp = "HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nstream-body"
+			_ = io.WriteAll[net.TcpStream](var conn, resp.Bytes())
 		}
 	}
-	t.Assert(ln.Describe().StartsWith("listener:"))
-	var c = match net.TcpStream.Connect("127.0.0.1", ln.Port()) {
-		.Ok(s) => s
-		.Err(e) => {
-			ln.Close()
-			t.Error("cross-mod Connect failed: " + e)
-			return
+	match OpenStream(Request.New("GET", "http://" + addr.ToString() + "/raw")) {
+		.Ok(st) => {
+			var stream = st
+			defer { stream.Close() }
+			let bodyBytes = match io.ReadAll[ResponseStream](var stream) {
+				.Ok(bs) => bs
+				.Err(e) => { t.Fail("io.ReadAll[ResponseStream] failed: " + e.ToString()); List[U8].New() }
+			}
+			t.Equal(String.FromBytes(bodyBytes.AsSlice()), "stream-body")
 		}
+		.Err(e) => t.Fail("OpenStream raw failed: " + e.ToString())
 	}
-	var s = match ln.Accept() {
-		.Ok(acc) => acc
-		.Err(e) => {
-			c.Close()
-			ln.Close()
-			t.Error("Accept failed: " + e)
-			return
-		}
-	}
-	match c.Send("hi") {
-		.Ok(sent) => t.Equal(sent, 2)
-		.Err(e) => t.Error(e)
-	}
-	match s.Recv(16) {
-		.Ok(msg) => t.Equal(msg, "hi")
-		.Err(e) => t.Error(e)
-	}
-	c.Close()
-	s.Close()
-	ln.Close()
+	ioSrv.Join()
 }
