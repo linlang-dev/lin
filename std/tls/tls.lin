@@ -250,6 +250,9 @@ def TrafficCipher {
 	}
 
 	fun Seal(var self, innerPlaintext: Slice[U8], aad: Slice[U8]) -> List[U8] ! io.IoError {
+		if self.seq == 0xffffffffffffffffu64 {
+			return .Err(io.IoError.New(.Other, "tls: write sequence number exhausted"))
+		}
 		let nonce = self.NextNonce()
 		match self.aes {
 			.Some(a) => {
@@ -273,6 +276,9 @@ def TrafficCipher {
 	}
 
 	fun Open(var self, ciphertext: Slice[U8], aad: Slice[U8]) -> List[U8] ! io.IoError {
+		if self.seq == 0xffffffffffffffffu64 {
+			return .Err(io.IoError.New(.Other, "tls: read sequence number exhausted"))
+		}
 		let nonce = self.NextNonce()
 		match self.aes {
 			.Some(a) => {
@@ -502,9 +508,16 @@ fun ReadExactTcp(var tcp: net.TcpStream, dst: List[U8], count: I64) -> Unit ! io
 	let target = dst.Len() + count
 	for dst.Len() < target {
 		let need = target - dst.Len()
-		let n = try tcp.Read(dst, need)
-		if n == 0 {
-			return .Err(io.IoError.New(.UnexpectedEof, "tls: unexpected EOF from peer"))
+		match tcp.Read(dst, need) {
+			.Ok(n) => {
+				if n == 0 {
+					return .Err(io.IoError.New(.UnexpectedEof, "tls: unexpected EOF from peer"))
+				}
+			}
+			.Err(e) => {
+				if e.kind == .Interrupted { continue }
+				return .Err(e)
+			}
 		}
 	}
 	.Ok(.())
@@ -513,11 +526,18 @@ fun ReadExactTcp(var tcp: net.TcpStream, dst: List[U8], count: I64) -> Unit ! io
 fun WriteAllTcp(var tcp: net.TcpStream, data: Slice[U8]) -> Unit ! io.IoError {
 	var off: I64 = 0
 	for off < data.Len() {
-		let n = try tcp.Write(data[off..data.Len()])
-		if n <= 0 {
-			return .Err(io.IoError.New(.WriteZero, "tls: short write to TCP stream"))
+		match tcp.Write(data[off..data.Len()]) {
+			.Ok(n) => {
+				if n <= 0 {
+					return .Err(io.IoError.New(.WriteZero, "tls: short write to TCP stream"))
+				}
+				off += n
+			}
+			.Err(e) => {
+				if e.kind == .Interrupted { continue }
+				return .Err(e)
+			}
 		}
-		off += n
 	}
 	.Ok(.())
 }
@@ -574,21 +594,26 @@ def TlsStream {
 			if rtype == TLS_RECORD_CCS {
 				continue
 			}
-			if rtype == TLS_RECORD_APP_DATA && self.readCipher.active {
-				let pt = try self.readCipher.Open(payload.AsSlice(), hdr.AsSlice())
-				// Strip trailing zero padding to locate inner content type
-				var end = pt.Len() - 1
-				for end >= 0 && pt[end] == 0u8 {
-					end -= 1
+			if self.readCipher.active {
+				if rtype == TLS_RECORD_APP_DATA {
+					let pt = try self.readCipher.Open(payload.AsSlice(), hdr.AsSlice())
+					// Strip trailing zero padding to locate inner content type
+					var end = pt.Len() - 1
+					for end >= 0 && pt[end] == 0u8 {
+						end -= 1
+					}
+					if end < 0 {
+						return .Err(io.IoError.New(.InvalidInput, "tls: empty TLSInnerPlaintext"))
+					}
+					let innerType = pt[end]
+					let out = List[U8].WithCapacity(end)
+					var i: I64 = 0
+					for i < end { out.Push(pt[i]); i += 1 }
+					return .Ok(RawRecord{ contentType: innerType; payload: out })
 				}
-				if end < 0 {
-					return .Err(io.IoError.New(.InvalidInput, "tls: empty TLSInnerPlaintext"))
+				if rtype == TLS_RECORD_HANDSHAKE {
+					return .Err(io.IoError.New(.InvalidInput, "tls: unexpected plaintext handshake record after encryption enabled"))
 				}
-				let innerType = pt[end]
-				let out = List[U8].WithCapacity(end)
-				var i: I64 = 0
-				for i < end { out.Push(pt[i]); i += 1 }
-				return .Ok(RawRecord{ contentType: innerType; payload: out })
 			}
 			return .Ok(RawRecord{ contentType: rtype; payload: payload })
 		}
@@ -602,6 +627,9 @@ def TlsStream {
 				let mlen = ((self.hsBuf[self.hsPos + 1] as I64) << 16) |
 					((self.hsBuf[self.hsPos + 2] as I64) << 8) |
 					(self.hsBuf[self.hsPos + 3] as I64)
+				if mlen > 262144 {
+					return .Err(io.IoError.New(.InvalidInput, "tls: handshake message exceeds 256 KiB limit"))
+				}
 				let total = 4 + mlen
 				if avail >= total {
 					let msg = List[U8].WithCapacity(total)
@@ -968,24 +996,35 @@ def TlsStream: io.Reader {
 					PushSlice(self.appBuf, rec.payload.AsSlice())
 				}
 			} else if rec.contentType == TLS_RECORD_HANDSHAKE {
-				// Post-handshake messages (NewSessionTicket / KeyUpdate)
-				if rec.payload.Len() >= 5 && rec.payload[0] == TLS_HS_KEY_UPDATE {
-					let reqUpd = rec.payload[4]
-					// Update server read traffic secret per RFC 8446 §7.2
-					let hLen = if self.readCipher.isSha384 { 48 } else { 32 }
-					let nextReadSec = try TlsHkdfExpandLabel(self.readCipher.trafficSecret.AsSlice(), "traffic upd", b"", hLen, self.readCipher.isSha384)
-					self.readCipher.Zeroize()
-					self.readCipher = try TrafficCipher.FromSecret(nextReadSec.AsSlice(), self.cipherSuite)
-					crypto.Zeroize(nextReadSec.AsSlice())
-					if reqUpd == 1u8 {
-						// RFC 8446 §4.6.3: reply with KeyUpdate(update_not_requested) under old write key, then rotate write key
-						var kuReply: Array[U8, 5] = [TLS_HS_KEY_UPDATE, 0u8, 0u8, 1u8, 0u8]
-						try self.WriteEncryptedRecord(TLS_RECORD_HANDSHAKE, kuReply.AsSlice())
-						let nextWriteSec = try TlsHkdfExpandLabel(self.writeCipher.trafficSecret.AsSlice(), "traffic upd", b"", hLen, self.writeCipher.isSha384)
-						self.writeCipher.Zeroize()
-						self.writeCipher = try TrafficCipher.FromSecret(nextWriteSec.AsSlice(), self.cipherSuite)
-						crypto.Zeroize(nextWriteSec.AsSlice())
+				// Post-handshake messages (may be coalesced in one record: NewSessionTicket / KeyUpdate)
+				var hp: I64 = 0
+				for hp + 4 <= rec.payload.Len() {
+					let hmType = rec.payload[hp]
+					let hmLen = ((rec.payload[hp + 1] as I64) << 16) |
+						((rec.payload[hp + 2] as I64) << 8) |
+						(rec.payload[hp + 3] as I64)
+					if hp + 4 + hmLen > rec.payload.Len() {
+						break
 					}
+					if hmType == TLS_HS_KEY_UPDATE && hmLen >= 1 {
+						let reqUpd = rec.payload[hp + 4]
+						// Update server read traffic secret per RFC 8446 §7.2
+						let hLen = if self.readCipher.isSha384 { 48 } else { 32 }
+						let nextReadSec = try TlsHkdfExpandLabel(self.readCipher.trafficSecret.AsSlice(), "traffic upd", b"", hLen, self.readCipher.isSha384)
+						self.readCipher.Zeroize()
+						self.readCipher = try TrafficCipher.FromSecret(nextReadSec.AsSlice(), self.cipherSuite)
+						crypto.Zeroize(nextReadSec.AsSlice())
+						if reqUpd == 1u8 {
+							// RFC 8446 §4.6.3: reply with KeyUpdate(update_not_requested) under old write key, then rotate write key
+							var kuReply: Array[U8, 5] = [TLS_HS_KEY_UPDATE, 0u8, 0u8, 1u8, 0u8]
+							try self.WriteEncryptedRecord(TLS_RECORD_HANDSHAKE, kuReply.AsSlice())
+							let nextWriteSec = try TlsHkdfExpandLabel(self.writeCipher.trafficSecret.AsSlice(), "traffic upd", b"", hLen, self.writeCipher.isSha384)
+							self.writeCipher.Zeroize()
+							self.writeCipher = try TrafficCipher.FromSecret(nextWriteSec.AsSlice(), self.cipherSuite)
+							crypto.Zeroize(nextWriteSec.AsSlice())
+						}
+					}
+					hp += 4 + hmLen
 				}
 			} else if rec.contentType == TLS_RECORD_ALERT {
 				if rec.payload.Len() >= 2 && rec.payload[1] == 0u8 {
