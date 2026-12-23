@@ -22,6 +22,25 @@ pub struct RsaPublicKey {
 	pub e: List[U8]
 }
 
+/// RSA private key `(n, e, d)` in big-endian unsigned byte representation.
+pub struct RsaPrivateKey {
+	pub n: List[U8]
+	pub e: List[U8]
+	pub d: List[U8]
+}
+
+def RsaPrivateKey {
+	/// Returns the corresponding RSA public key `(n, e)`.
+	pub fun PublicKey(self) -> RsaPublicKey {
+		RsaPublicKey{ n: self.n; e: self.e }
+	}
+
+	/// Overwrites the private exponent bytes with zero.
+	pub fun Zeroize(var self) {
+		Zeroize(self.d.AsSlice())
+	}
+}
+
 fun RsaRawVerify(pubKey: RsaPublicKey, sig: Slice[U8]) -> ?List[U8] {
 	let nBig = BigUint.FromBytesBE(pubKey.n.AsSlice())
 	let eBig = BigUint.FromBytesBE(pubKey.e.AsSlice())
@@ -223,4 +242,118 @@ pub fun RsaVerifyPssSha256(pubKey: RsaPublicKey, message: Slice[U8], sig: Slice[
 pub fun RsaVerifyPssSha384(pubKey: RsaPublicKey, message: Slice[U8], sig: Slice[U8]) -> Bool {
 	let d = Sha384(message)
 	RsaVerifyPssCommon(pubKey, d.AsSlice(), sig, true)
+}
+
+/// Signs `message` using RSASSA-PSS with SHA-256 (RFC 8017 §8.1.1, salt length = 32)
+/// and RSA multiplicative blinding + post-sign verification (Bellcore fault check).
+///
+/// `salt` must be 32 random bytes (e.g. from `std.rand.RandomBytes(32)`).
+/// `blindingSeed` should be 32 fresh random bytes for timing-attack blinding (if empty,
+/// a deterministic fallback seed derived from `(d, EM)` is used).
+pub fun RsaSignPssSha256(privKey: RsaPrivateKey, message: Slice[U8], salt: Slice[U8], blindingSeed: Slice[U8]) -> List[U8] ! CryptoError {
+	if salt.Len() != 32 {
+		return .Err(CryptoError.New(.InvalidInput, "crypto/rsa: RSASSA-PSS-SHA256 salt must be 32 bytes"))
+	}
+	let nBig = BigUint.FromBytesBE(privKey.n.AsSlice())
+	let eBig = BigUint.FromBytesBE(privKey.e.AsSlice())
+	let dBig = BigUint.FromBytesBE(privKey.d.AsSlice())
+	if nBig.IsZero() || !nBig.GetBit(0) || eBig.Cmp(BigUint.FromU64(3u64)) < 0 || !eBig.GetBit(0) || dBig.IsZero() || dBig.Cmp(nBig) >= 0 {
+		return .Err(CryptoError.New(.InvalidInput, "crypto/rsa: invalid RSA private key parameters"))
+	}
+	let modBits = nBig.BitLen()
+	if modBits < 1024 || modBits > 8192 {
+		return .Err(CryptoError.New(.InvalidKeyLength, "crypto/rsa: RSA modulus must be between 1024 and 8192 bits"))
+	}
+	let k = (modBits + 7) / 8
+	let emBits = modBits - 1
+	let emLen = (emBits + 7) / 8
+	let hLen: I64 = 32
+	let sLen: I64 = 32
+	if emLen < hLen + sLen + 2 {
+		return .Err(CryptoError.New(.InvalidKeyLength, "crypto/rsa: RSA modulus too small for PSS-SHA256"))
+	}
+
+	// EMSA-PSS-ENCODE (RFC 8017 §9.1.1)
+	let mHash = Sha256(message)
+	var zeros8: Array[U8, 8] = Array.Zero()
+	var hh = hash.Sha256Hasher.New()
+	hh.Update(zeros8.AsSlice())
+	hh.Update(mHash.AsSlice())
+	hh.Update(salt)
+	let h = hh.Finish()
+
+	let dbLen = emLen - hLen - 1
+	let psLen = dbLen - sLen - 1
+	let db = List[U8].WithCapacity(dbLen)
+	var i: I64 = 0
+	for i < psLen { db.Push(0u8); i += 1 }
+	db.Push(0x01u8)
+	i = 0
+	for i < sLen { db.Push(salt[i]); i += 1 }
+
+	let dbMask = Mgf1Sha256(h.AsSlice(), dbLen)
+	let em = List[U8].WithCapacity(emLen)
+	i = 0
+	for i < dbLen {
+		em.Push(db[i] ^ dbMask[i])
+		i += 1
+	}
+	let topZeroBits = 8 * emLen - emBits
+	if topZeroBits > 0 {
+		em[0] &= (0xffu8 >> (topZeroBits as U8))
+	}
+	i = 0
+	for i < hLen { em.Push(h[i]); i += 1 }
+	em.Push(0xbcu8)
+
+	let mBig = BigUint.FromBytesBE(em.AsSlice())
+	if mBig.Cmp(nBig) >= 0 {
+		return .Err(CryptoError.New(.InvalidInput, "crypto/rsa: encoded message out of range"))
+	}
+
+	// Derive invertible blinding factor r in [2, n - 2]
+	let seedKey = List[U8].WithCapacity(privKey.d.Len() + blindingSeed.Len() + 1)
+	for b in privKey.d { seedKey.Push(b) }
+	for b in blindingSeed { seedKey.Push(b) }
+	let ctx = MontCtx.New(nBig)
+	var rBig = BigUint.Zero()
+	var rInv = BigUint.Zero()
+	var gotBlind = false
+	var attempt: I64 = 0
+	for attempt < 16 {
+		let tagBuf = List[U8].WithCapacity(em.Len() + 1)
+		tagBuf.Push(attempt as U8)
+		for b in em { tagBuf.Push(b) }
+		let prk = HmacSha256(seedKey.AsSlice(), tagBuf.AsSlice())
+		let rBytes = Mgf1Sha256(prk.AsSlice(), k)
+		let cand = BigUint.FromBytesBE(rBytes.AsSlice()).Mod(nBig)
+		if cand.Cmp(BigUint.FromU64(2u64)) >= 0 {
+			match cand.ModInv(nBig) {
+				.Some(inv) => {
+					rBig = cand
+					rInv = inv
+					gotBlind = true
+					break
+				}
+				.None => {}
+			}
+		}
+		attempt += 1
+	}
+	Zeroize(seedKey.AsSlice())
+	if !gotBlind {
+		return .Err(CryptoError.New(.InvalidInput, "crypto/rsa: failed to derive blinding factor"))
+	}
+
+	// Blinded signature: s = ((m * r^e mod n)^d mod n) * r^(-1) mod n
+	let rPowE = ctx.ModPow(rBig, eBig)
+	let mBlinded = ctx.FromMont(ctx.Mul(ctx.ToMont(mBig), ctx.ToMont(rPowE)))
+	let sBlinded = ctx.ModPowConstTime(mBlinded, dBig, modBits)
+	let sBig = ctx.FromMont(ctx.Mul(ctx.ToMont(sBlinded), ctx.ToMont(rInv)))
+
+	// Verify s^e == m (mod n) to defend against fault attacks
+	if ctx.ModPow(sBig, eBig).Cmp(mBig) != 0 {
+		return .Err(CryptoError.New(.InvalidSignature, "crypto/rsa: signature self-check failed"))
+	}
+	.Ok(sBig.ToBytesBE(k))
 }

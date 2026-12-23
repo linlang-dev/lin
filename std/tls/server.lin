@@ -1,0 +1,623 @@
+//! Minimal single-certificate RFC 8446 TLS 1.3 server handshake (`std.tls`).
+//!
+//! Supports `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, and
+//! `TLS_CHACHA20_POLY1305_SHA256` with X25519 key exchange (including
+//! HelloRetryRequest), ALPN negotiation, SNI extraction, and Ed25519 /
+//! ECDSA P-256 / RSA-PSS-SHA256 server certificates.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.crypto
+import std.io
+import std.net
+import std.rand
+
+const TLS_ALERT_UNEXPECTED_MESSAGE: U8 = 10u8
+const TLS_ALERT_HANDSHAKE_FAILURE: U8 = 40u8
+const TLS_ALERT_DECODE_ERROR: U8 = 50u8
+const TLS_ALERT_DECRYPT_ERROR: U8 = 51u8
+const TLS_ALERT_PROTOCOL_VERSION: U8 = 70u8
+const TLS_ALERT_MISSING_EXTENSION: U8 = 109u8
+
+/// Server configuration for accepting a minimal single-certificate TLS 1.3 connection.
+pub struct TlsServerConfig {
+	/// DER-encoded leaf certificate followed by optional intermediate certificates.
+	pub certChainDer: List[List[U8]] = []
+	/// Server private key matching the leaf certificate (Ed25519, ECDSA P-256, or RSA).
+	pub privateKey: ?crypto.PrivateKey = .None
+	/// Supported ALPN protocols in server preference order (e.g. `["http/1.1"]`).
+	pub alpn: List[String] = []
+}
+
+def TlsServerConfig {
+	/// Builds a `TlsServerConfig` from PEM-encoded certificate chain and private key bytes.
+	pub fun FromPem(certChainPem: Slice[U8], privateKeyPem: Slice[U8]) -> TlsServerConfig ! io.IoError {
+		let certs = crypto.PemDecodeAll(certChainPem, "CERTIFICATE")
+		if certs.Len() == 0 {
+			return .Err(io.IoError.New(.InvalidInput, "tls: no CERTIFICATE block found in PEM"))
+		}
+		let pk = match crypto.PrivateKey.ParsePem(privateKeyPem) {
+			.Ok(k) => k
+			.Err(e) => return .Err(io.IoError.New(.InvalidInput, e.message))
+		}
+		.Ok(TlsServerConfig{
+			certChainDer: certs
+			privateKey: .Some(pk)
+			alpn: []
+		})
+	}
+}
+
+struct ParsedClientHello {
+	sessionId: List[U8]
+	cipherSuites: List[U16]
+	hasTls13: Bool
+	serverName: String
+	alpn: List[String]
+	sigAlgs: List[U16]
+	supportsX25519: Bool
+	hasX25519Share: Bool
+	x25519Pub: Array[U8, 32]
+}
+
+fun ParseClientHello(msg: Slice[U8]) -> ParsedClientHello ! io.IoError {
+	if msg.Len() < 42 || msg[0] != TLS_HS_CLIENT_HELLO {
+		return .Err(io.IoError.New(.InvalidInput, "tls: expected ClientHello"))
+	}
+	var pos: I64 = 4 + 2 + 32 // header + legacy_version + random
+	let sidLen = msg[pos] as I64
+	pos += 1
+	if sidLen > 32 || pos + sidLen + 2 > msg.Len() {
+		return .Err(io.IoError.New(.InvalidInput, "tls: truncated ClientHello session_id"))
+	}
+	let sessionId = List[U8].WithCapacity(sidLen)
+	var i: I64 = 0
+	for i < sidLen {
+		sessionId.Push(msg[pos + i])
+		i += 1
+	}
+	pos += sidLen
+
+	let csLen = ((msg[pos] as I64) << 8) | (msg[pos + 1] as I64)
+	pos += 2
+	if csLen < 2 || (csLen & 1) != 0 || pos + csLen + 1 > msg.Len() {
+		return .Err(io.IoError.New(.InvalidInput, "tls: invalid ClientHello cipher_suites"))
+	}
+	let cipherSuites = List[U16].WithCapacity(csLen / 2)
+	i = 0
+	for i < csLen {
+		let s = (((msg[pos + i] as U16) << 8u16) | (msg[pos + i + 1] as U16))
+		cipherSuites.Push(s)
+		i += 2
+	}
+	pos += csLen
+
+	let compLen = msg[pos] as I64
+	pos += 1
+	if compLen < 1 || pos + compLen + 2 > msg.Len() {
+		return .Err(io.IoError.New(.InvalidInput, "tls: invalid ClientHello compression_methods"))
+	}
+	var hasNullComp = false
+	i = 0
+	for i < compLen {
+		if msg[pos + i] == 0u8 { hasNullComp = true }
+		i += 1
+	}
+	if !hasNullComp {
+		return .Err(io.IoError.New(.InvalidInput, "tls: ClientHello missing null compression method"))
+	}
+	pos += compLen
+
+	let extsLen = ((msg[pos] as I64) << 8) | (msg[pos + 1] as I64)
+	pos += 2
+	if pos + extsLen != msg.Len() {
+		return .Err(io.IoError.New(.InvalidInput, "tls: malformed ClientHello extensions length"))
+	}
+	let extsEnd = pos + extsLen
+
+	var hasTls13 = false
+	var serverName = ""
+	let alpn: List[String] = []
+	let sigAlgs: List[U16] = []
+	var supportsX25519 = false
+	var hasX25519Share = false
+	var x25519Pub: Array[U8, 32] = Array.Zero()
+
+	for pos + 4 <= extsEnd {
+		let etype = (((msg[pos] as U16) << 8u16) | (msg[pos + 1] as U16))
+		let elen = ((msg[pos + 2] as I64) << 8) | (msg[pos + 3] as I64)
+		pos += 4
+		if pos + elen > extsEnd {
+			return .Err(io.IoError.New(.InvalidInput, "tls: truncated ClientHello extension"))
+		}
+		if etype == 0x002bu16 && elen >= 3 {
+			// supported_versions
+			let vLen = msg[pos] as I64
+			if 1 + vLen == elen && (vLen & 1) == 0 {
+				var vp = pos + 1
+				for vp + 2 <= pos + elen {
+					let v = (((msg[vp] as U16) << 8u16) | (msg[vp + 1] as U16))
+					if v == 0x0304u16 { hasTls13 = true }
+					vp += 2
+				}
+			}
+		} else if etype == 0x0000u16 && elen >= 5 {
+			// server_name (SNI)
+			let listLen = ((msg[pos] as I64) << 8) | (msg[pos + 1] as I64)
+			var sp = pos + 2
+			let sEnd = pos + 2 + listLen
+			if sEnd <= pos + elen {
+				for sp + 3 <= sEnd {
+					let nt = msg[sp]
+					let nLen = ((msg[sp + 1] as I64) << 8) | (msg[sp + 2] as I64)
+					sp += 3
+					if sp + nLen > sEnd { break }
+					if nt == 0u8 && serverName == "" && nLen > 0 {
+						serverName = String.FromBytes(msg[sp..sp + nLen])
+					}
+					sp += nLen
+				}
+			}
+		} else if etype == 0x0010u16 && elen >= 3 {
+			// application_layer_protocol_negotiation (ALPN)
+			let listLen = ((msg[pos] as I64) << 8) | (msg[pos + 1] as I64)
+			var ap = pos + 2
+			let aEnd = pos + 2 + listLen
+			if aEnd <= pos + elen {
+				for ap + 1 <= aEnd {
+					let pLen = msg[ap] as I64
+					ap += 1
+					if pLen == 0 || ap + pLen > aEnd { break }
+					alpn.Push(String.FromBytes(msg[ap..ap + pLen]))
+					ap += pLen
+				}
+			}
+		} else if etype == 0x000du16 && elen >= 4 {
+			// signature_algorithms
+			let listLen = ((msg[pos] as I64) << 8) | (msg[pos + 1] as I64)
+			if 2 + listLen == elen && (listLen & 1) == 0 {
+				var sp = pos + 2
+				for sp + 2 <= pos + elen {
+					sigAlgs.Push((((msg[sp] as U16) << 8u16) | (msg[sp + 1] as U16)))
+					sp += 2
+				}
+			}
+		} else if etype == 0x000au16 && elen >= 4 {
+			// supported_groups
+			let listLen = ((msg[pos] as I64) << 8) | (msg[pos + 1] as I64)
+			if 2 + listLen == elen && (listLen & 1) == 0 {
+				var gp = pos + 2
+				for gp + 2 <= pos + elen {
+					let grp = (((msg[gp] as U16) << 8u16) | (msg[gp + 1] as U16))
+					if grp == 0x001du16 { supportsX25519 = true }
+					gp += 2
+				}
+			}
+		} else if etype == 0x0033u16 && elen >= 2 {
+			// key_share
+			let ksLen = ((msg[pos] as I64) << 8) | (msg[pos + 1] as I64)
+			var kp = pos + 2
+			let kEnd = pos + 2 + ksLen
+			if kEnd <= pos + elen {
+				for kp + 4 <= kEnd {
+					let grp = (((msg[kp] as U16) << 8u16) | (msg[kp + 1] as U16))
+					let kLen = ((msg[kp + 2] as I64) << 8) | (msg[kp + 3] as I64)
+					kp += 4
+					if kp + kLen > kEnd { break }
+					if grp == 0x001du16 && kLen == 32 && !hasX25519Share {
+						var ki: I64 = 0
+						for ki < 32 { x25519Pub[ki] = msg[kp + ki]; ki += 1 }
+						hasX25519Share = true
+					}
+					kp += kLen
+				}
+			}
+		}
+		pos += elen
+	}
+
+	.Ok(ParsedClientHello{
+		sessionId: sessionId
+		cipherSuites: cipherSuites
+		hasTls13: hasTls13
+		serverName: serverName
+		alpn: alpn
+		sigAlgs: sigAlgs
+		supportsX25519: supportsX25519
+		hasX25519Share: hasX25519Share
+		x25519Pub: x25519Pub
+	})
+}
+
+fun ClientOffersSuite(suites: List[U16], target: U16) -> Bool {
+	for s in suites {
+		if s == target { return true }
+	}
+	false
+}
+
+fun NegotiateServerCipherSuite(clientSuites: List[U16]) -> U16 {
+	if ClientOffersSuite(clientSuites, TLS_CIPHER_AES_128_GCM_SHA256) { return TLS_CIPHER_AES_128_GCM_SHA256 }
+	if ClientOffersSuite(clientSuites, TLS_CIPHER_CHACHA20_POLY1305_SHA256) { return TLS_CIPHER_CHACHA20_POLY1305_SHA256 }
+	if ClientOffersSuite(clientSuites, TLS_CIPHER_AES_256_GCM_SHA384) { return TLS_CIPHER_AES_256_GCM_SHA384 }
+	0u16
+}
+
+fun NegotiateServerAlpn(serverAlpn: List[String], clientAlpn: List[String]) -> String {
+	for s in serverAlpn {
+		for c in clientAlpn {
+			if s == c { return s }
+		}
+	}
+	""
+}
+
+fun ClientOffersSigAlg(sigAlgs: List[U16], scheme: U16) -> Bool {
+	for a in sigAlgs {
+		if a == scheme { return true }
+	}
+	false
+}
+
+fun ChooseServerSigScheme(pk: crypto.PrivateKey, clientSigAlgs: List[U16]) -> U16 {
+	match pk {
+		.Ed25519(_) => {
+			if clientSigAlgs.Len() == 0 || ClientOffersSigAlg(clientSigAlgs, 0x0807u16) { 0x0807u16 } else { 0u16 }
+		}
+		.EcP256(_) => {
+			if clientSigAlgs.Len() == 0 || ClientOffersSigAlg(clientSigAlgs, 0x0403u16) { 0x0403u16 } else { 0u16 }
+		}
+		.Rsa(_) => {
+			if clientSigAlgs.Len() == 0 || ClientOffersSigAlg(clientSigAlgs, 0x0804u16) {
+				0x0804u16
+			} else if ClientOffersSigAlg(clientSigAlgs, 0x0809u16) {
+				0x0809u16
+			} else {
+				0u16
+			}
+		}
+	}
+}
+
+fun SignServerCertVerify(pk: crypto.PrivateKey, transcriptHash: Slice[U8]) -> List[U8] ! io.IoError {
+	let ctxStr = "TLS 1.3, server CertificateVerify"
+	let msg = List[U8].WithCapacity(64 + ctxStr.Len() + 1 + transcriptHash.Len())
+	var i: I64 = 0
+	for i < 64 { msg.Push(0x20u8); i += 1 }
+	i = 0
+	for i < ctxStr.Len() { msg.Push(ctxStr.ByteAt(i)); i += 1 }
+	msg.Push(0x00u8)
+	PushSlice(msg, transcriptHash)
+
+	match pk {
+		.Ed25519(seed) => {
+			let sig64 = crypto.Ed25519Sign(seed, msg.AsSlice())
+			let out = List[U8].WithCapacity(64)
+			for b in sig64 { out.Push(b) }
+			.Ok(out)
+		}
+		.EcP256(d) => {
+			match crypto.EcdsaP256SignSha256(d.AsSlice(), msg.AsSlice()) {
+				.Ok(derSig) => .Ok(derSig)
+				.Err(e) => .Err(io.IoError.New(.Other, e.message))
+			}
+		}
+		.Rsa(rk) => {
+			let salt = try rand.RandomBytes(32)
+			let blind = try rand.RandomBytes(32)
+			let res = crypto.RsaSignPssSha256(rk, msg.AsSlice(), salt.AsSlice(), blind.AsSlice())
+			crypto.Zeroize(salt.AsSlice())
+			crypto.Zeroize(blind.AsSlice())
+			match res {
+				.Ok(sig) => .Ok(sig)
+				.Err(e) => .Err(io.IoError.New(.Other, e.message))
+			}
+		}
+	}
+}
+
+fun BuildServerHelloMsg(random32: Slice[U8], sessionId: Slice[U8], suite: U16, isHrr: Bool, serverPub: Array[U8, 32]) -> List[U8] {
+	let exts = List[U8].WithCapacity(48)
+	// supported_versions (0x002b): 0x0304
+	PushU16BE(exts, 0x002bu16)
+	PushU16BE(exts, 2u16)
+	PushU16BE(exts, 0x0304u16)
+	// key_share (0x0033)
+	PushU16BE(exts, 0x0033u16)
+	if isHrr {
+		PushU16BE(exts, 2u16)
+		PushU16BE(exts, 0x001du16) // selected_group = x25519
+	} else {
+		PushU16BE(exts, 36u16)
+		PushU16BE(exts, 0x001du16)
+		PushU16BE(exts, 32u16)
+		PushSlice(exts, serverPub.AsSlice())
+	}
+
+	let body = List[U8].WithCapacity(2 + 32 + 1 + sessionId.Len() + 2 + 1 + 2 + exts.Len())
+	PushU16BE(body, 0x0303u16) // legacy_version = TLS 1.2
+	PushSlice(body, random32)
+	body.Push(sessionId.Len() as U8)
+	PushSlice(body, sessionId)
+	PushU16BE(body, suite)
+	body.Push(0u8) // legacy_compression_method
+	PushU16BE(body, exts.Len() as U16)
+	PushSlice(body, exts.AsSlice())
+
+	let msg = List[U8].WithCapacity(4 + body.Len())
+	msg.Push(TLS_HS_SERVER_HELLO)
+	PushU24BE(msg, body.Len())
+	PushSlice(msg, body.AsSlice())
+	msg
+}
+
+fun BuildEncryptedExtensionsMsg(negotiatedAlpn: String) -> List[U8] {
+	let exts = List[U8].WithCapacity(32)
+	if negotiatedAlpn != "" {
+		let pLen = negotiatedAlpn.Len()
+		PushU16BE(exts, 0x0010u16)
+		PushU16BE(exts, (3 + pLen) as U16)
+		PushU16BE(exts, (1 + pLen) as U16)
+		exts.Push(pLen as U8)
+		var i: I64 = 0
+		for i < pLen {
+			exts.Push(negotiatedAlpn.ByteAt(i))
+			i += 1
+		}
+	}
+	let msg = List[U8].WithCapacity(6 + exts.Len())
+	msg.Push(TLS_HS_ENCRYPTED_EXTENSIONS)
+	PushU24BE(msg, 2 + exts.Len())
+	PushU16BE(msg, exts.Len() as U16)
+	PushSlice(msg, exts.AsSlice())
+	msg
+}
+
+fun BuildServerCertificateMsg(certChainDer: List[List[U8]]) -> List[U8] {
+	let entries = List[U8].WithCapacity(1024)
+	for cert in certChainDer {
+		PushU24BE(entries, cert.Len())
+		PushSlice(entries, cert.AsSlice())
+		PushU16BE(entries, 0u16) // empty entry extensions
+	}
+	let bodyLen = 1 + 3 + entries.Len()
+	let msg = List[U8].WithCapacity(4 + bodyLen)
+	msg.Push(TLS_HS_CERTIFICATE)
+	PushU24BE(msg, bodyLen)
+	msg.Push(0u8) // empty certificate_request_context
+	PushU24BE(msg, entries.Len())
+	PushSlice(msg, entries.AsSlice())
+	msg
+}
+
+fun SendFatalAlertBestEffort(var st: TlsStream, desc: U8) {
+	var alert: Array[U8, 2] = [2u8, desc]
+	if st.writeCipher.active {
+		_ = st.WriteEncryptedRecord(TLS_RECORD_ALERT, alert.AsSlice())
+	} else {
+		_ = st.WritePlainRecord(TLS_RECORD_ALERT, alert.AsSlice())
+	}
+}
+
+def TlsStream {
+	/// Performs a minimal single-certificate TLS 1.3 server handshake over an accepted `net.TcpStream`.
+	pub fun AcceptWith(tcp: net.TcpStream, config: TlsServerConfig) -> TlsStream ! io.IoError {
+		if config.certChainDer.Len() == 0 {
+			return .Err(io.IoError.New(.InvalidInput, "tls: server config requires at least one certificate"))
+		}
+		let pk = match config.privateKey {
+			.Some(k) => k
+			.None => return .Err(io.IoError.New(.InvalidInput, "tls: server config requires a privateKey"))
+		}
+
+		var st = TlsStream{
+			tcp: tcp
+			readCipher: TrafficCipher.Inactive()
+			writeCipher: TrafficCipher.Inactive()
+			hsBuf: []
+			hsPos: 0
+			appBuf: []
+			appPos: 0
+			eof: false
+			closed: false
+			serverName: ""
+			negotiatedAlpn: ""
+			cipherSuite: 0u16
+		}
+
+		var cleanupOnErr = true
+		defer {
+			if cleanupOnErr {
+				st.readCipher.Zeroize()
+				st.writeCipher.Zeroize()
+			}
+		}
+
+		// 1. Read and validate ClientHello1
+		let ch1Msg = try st.ReadHandshakeMsg()
+		var ch = match ParseClientHello(ch1Msg.AsSlice()) {
+			.Ok(c) => c
+			.Err(e) => {
+				SendFatalAlertBestEffort(var st, TLS_ALERT_DECODE_ERROR)
+				return .Err(e)
+			}
+		}
+		if !ch.hasTls13 {
+			SendFatalAlertBestEffort(var st, TLS_ALERT_PROTOCOL_VERSION)
+			return .Err(io.IoError.New(.Unsupported, "tls: client does not support TLS 1.3"))
+		}
+		let suite = NegotiateServerCipherSuite(ch.cipherSuites)
+		if suite == 0u16 {
+			SendFatalAlertBestEffort(var st, TLS_ALERT_HANDSHAKE_FAILURE)
+			return .Err(io.IoError.New(.Unsupported, "tls: no shared TLS 1.3 cipher suite"))
+		}
+		let sigScheme = ChooseServerSigScheme(pk, ch.sigAlgs)
+		if sigScheme == 0u16 {
+			SendFatalAlertBestEffort(var st, TLS_ALERT_HANDSHAKE_FAILURE)
+			return .Err(io.IoError.New(.Unsupported, "tls: client does not support server certificate signature scheme"))
+		}
+		let isSha384 = suite == TLS_CIPHER_AES_256_GCM_SHA384
+		let hLen = if isSha384 { 48 } else { 32 }
+
+		var transcript = TlsTranscript.New()
+		transcript.Update(ch1Msg.AsSlice())
+		var sentCcs = false
+
+		// 2. If client omitted X25519 key_share but supports X25519, issue one HelloRetryRequest (RFC 8446 §4.1.4)
+		if !ch.hasX25519Share {
+			if !ch.supportsX25519 {
+				SendFatalAlertBestEffort(var st, TLS_ALERT_HANDSHAKE_FAILURE)
+				return .Err(io.IoError.New(.Unsupported, "tls: client does not support X25519 key exchange"))
+			}
+			let ch1Hash = transcript.CurrentHash(isSha384)
+			transcript = TlsTranscript.New()
+			let msgHash = List[U8].WithCapacity(4 + ch1Hash.Len())
+			msgHash.Push(0xfeu8)
+			PushU24BE(msgHash, ch1Hash.Len())
+			PushSlice(msgHash, ch1Hash.AsSlice())
+			transcript.Update(msgHash.AsSlice())
+
+			let dummyPub: Array[U8, 32] = Array.Zero()
+			let hrrMsg = BuildServerHelloMsg(TLS_HRR_RANDOM.AsSlice(), ch.sessionId.AsSlice(), suite, true, dummyPub)
+			transcript.Update(hrrMsg.AsSlice())
+			try st.WritePlainRecord(TLS_RECORD_HANDSHAKE, hrrMsg.AsSlice())
+			if ch.sessionId.Len() > 0 {
+				var ccs: Array[U8, 1] = [1u8]
+				try st.WritePlainRecord(TLS_RECORD_CCS, ccs.AsSlice())
+				sentCcs = true
+			}
+
+			let ch2Msg = try st.ReadHandshakeMsg()
+			let ch2 = match ParseClientHello(ch2Msg.AsSlice()) {
+				.Ok(c) => c
+				.Err(e) => {
+					SendFatalAlertBestEffort(var st, TLS_ALERT_DECODE_ERROR)
+					return .Err(e)
+				}
+			}
+			if !ch2.hasTls13 || !ch2.hasX25519Share || !ClientOffersSuite(ch2.cipherSuites, suite) {
+				SendFatalAlertBestEffort(var st, TLS_ALERT_HANDSHAKE_FAILURE)
+				return .Err(io.IoError.New(.InvalidInput, "tls: ClientHello2 did not satisfy HelloRetryRequest"))
+			}
+			transcript.Update(ch2Msg.AsSlice())
+			ch = ch2
+		}
+
+		st.cipherSuite = suite
+		st.serverName = ch.serverName
+		st.negotiatedAlpn = NegotiateServerAlpn(config.alpn, ch.alpn)
+
+		// 3. Generate ephemeral X25519 server keypair and compute shared secret
+		let serverRand = try rand.RandomBytes(32)
+		let privList = try rand.RandomBytes(32)
+		var serverPriv: Array[U8, 32] = Array.Zero()
+		var i: I64 = 0
+		for i < 32 { serverPriv[i] = privList[i]; i += 1 }
+		crypto.Zeroize(privList.AsSlice())
+		let serverPub = crypto.X25519Basepoint(serverPriv)
+		var sharedArr = match crypto.X25519(serverPriv, ch.x25519Pub) {
+			.Ok(s) => s
+			.Err(e) => {
+				crypto.Zeroize(serverPriv.AsSlice())
+				SendFatalAlertBestEffort(var st, TLS_ALERT_HANDSHAKE_FAILURE)
+				return .Err(io.IoError.New(.Other, e.message))
+			}
+		}
+		crypto.Zeroize(serverPriv.AsSlice())
+
+		// 4. Send ServerHello (+ middlebox compatibility CCS if session_id non-empty)
+		let shMsg = BuildServerHelloMsg(serverRand.AsSlice(), ch.sessionId.AsSlice(), suite, false, serverPub)
+		transcript.Update(shMsg.AsSlice())
+		try st.WritePlainRecord(TLS_RECORD_HANDSHAKE, shMsg.AsSlice())
+		if !sentCcs && ch.sessionId.Len() > 0 {
+			var ccs: Array[U8, 1] = [1u8]
+			try st.WritePlainRecord(TLS_RECORD_CCS, ccs.AsSlice())
+		}
+
+		// 5. Derive handshake traffic secrets (RFC 8446 §7.1)
+		let zeroHash = List[U8].WithCapacity(hLen)
+		i = 0
+		for i < hLen { zeroHash.Push(0u8); i += 1 }
+
+		let earlySecret = TlsHkdfExtract(b"", zeroHash.AsSlice(), isSha384)
+		let emptyHash = TlsEmptyHash(isSha384)
+		let derived1 = try TlsDeriveSecret(earlySecret.AsSlice(), "derived", emptyHash.AsSlice(), isSha384)
+		let hsSecret = TlsHkdfExtract(derived1.AsSlice(), sharedArr.AsSlice(), isSha384)
+		crypto.Zeroize(sharedArr.AsSlice())
+		let chShHash = transcript.CurrentHash(isSha384)
+		let cHsSecret = try TlsDeriveSecret(hsSecret.AsSlice(), "c hs traffic", chShHash.AsSlice(), isSha384)
+		let sHsSecret = try TlsDeriveSecret(hsSecret.AsSlice(), "s hs traffic", chShHash.AsSlice(), isSha384)
+
+		st.readCipher = try TrafficCipher.FromSecret(cHsSecret.AsSlice(), suite)
+		st.writeCipher = try TrafficCipher.FromSecret(sHsSecret.AsSlice(), suite)
+
+		// 6. Send EncryptedExtensions, Certificate, CertificateVerify, Finished
+		let eeMsg = BuildEncryptedExtensionsMsg(st.negotiatedAlpn)
+		transcript.Update(eeMsg.AsSlice())
+		try st.WriteEncryptedRecord(TLS_RECORD_HANDSHAKE, eeMsg.AsSlice())
+
+		let certMsg = BuildServerCertificateMsg(config.certChainDer)
+		transcript.Update(certMsg.AsSlice())
+		try st.WriteEncryptedRecord(TLS_RECORD_HANDSHAKE, certMsg.AsSlice())
+
+		let preCvHash = transcript.CurrentHash(isSha384)
+		let sigBytes = try SignServerCertVerify(pk, preCvHash.AsSlice())
+		let cvMsg = List[U8].WithCapacity(8 + sigBytes.Len())
+		cvMsg.Push(TLS_HS_CERTIFICATE_VERIFY)
+		PushU24BE(cvMsg, 4 + sigBytes.Len())
+		PushU16BE(cvMsg, sigScheme)
+		PushU16BE(cvMsg, sigBytes.Len() as U16)
+		PushSlice(cvMsg, sigBytes.AsSlice())
+		transcript.Update(cvMsg.AsSlice())
+		try st.WriteEncryptedRecord(TLS_RECORD_HANDSHAKE, cvMsg.AsSlice())
+
+		let preFinHash = transcript.CurrentHash(isSha384)
+		let sFinKey = try TlsHkdfExpandLabel(sHsSecret.AsSlice(), "finished", b"", hLen, isSha384)
+		let sVerifyData = TlsHmac(sFinKey.AsSlice(), preFinHash.AsSlice(), isSha384)
+		let sFinMsg = List[U8].WithCapacity(4 + hLen)
+		sFinMsg.Push(TLS_HS_FINISHED)
+		PushU24BE(sFinMsg, hLen)
+		PushSlice(sFinMsg, sVerifyData.AsSlice())
+		transcript.Update(sFinMsg.AsSlice())
+		try st.WriteEncryptedRecord(TLS_RECORD_HANDSHAKE, sFinMsg.AsSlice())
+
+		// 7. Derive application traffic secrets (from transcript up to Server Finished)
+		let sfHash = transcript.CurrentHash(isSha384)
+		let derived2 = try TlsDeriveSecret(hsSecret.AsSlice(), "derived", emptyHash.AsSlice(), isSha384)
+		let masterSecret = TlsHkdfExtract(derived2.AsSlice(), zeroHash.AsSlice(), isSha384)
+		let cApSecret = try TlsDeriveSecret(masterSecret.AsSlice(), "c ap traffic", sfHash.AsSlice(), isSha384)
+		let sApSecret = try TlsDeriveSecret(masterSecret.AsSlice(), "s ap traffic", sfHash.AsSlice(), isSha384)
+
+		// 8. Read and verify client Finished
+		let cFinMsg = try st.ReadHandshakeMsg()
+		if cFinMsg.Len() != 4 + hLen || cFinMsg[0] != TLS_HS_FINISHED {
+			SendFatalAlertBestEffort(var st, TLS_ALERT_UNEXPECTED_MESSAGE)
+			return .Err(io.IoError.New(.InvalidInput, "tls: expected client Finished"))
+		}
+		let cFinKey = try TlsHkdfExpandLabel(cHsSecret.AsSlice(), "finished", b"", hLen, isSha384)
+		let expectedClientVerify = TlsHmac(cFinKey.AsSlice(), sfHash.AsSlice(), isSha384)
+		if !crypto.ConstantTimeEq(cFinMsg.AsSlice()[4..4 + hLen], expectedClientVerify.AsSlice()) {
+			SendFatalAlertBestEffort(var st, TLS_ALERT_DECRYPT_ERROR)
+			return .Err(io.IoError.New(.PermissionDenied, "tls: client Finished MAC mismatch"))
+		}
+
+		// 9. Switch to application traffic keys and zeroize handshake secrets
+		st.readCipher.Zeroize()
+		st.writeCipher.Zeroize()
+		st.readCipher = try TrafficCipher.FromSecret(cApSecret.AsSlice(), suite)
+		st.writeCipher = try TrafficCipher.FromSecret(sApSecret.AsSlice(), suite)
+
+		crypto.Zeroize(earlySecret.AsSlice())
+		crypto.Zeroize(hsSecret.AsSlice())
+		crypto.Zeroize(cHsSecret.AsSlice())
+		crypto.Zeroize(sHsSecret.AsSlice())
+		crypto.Zeroize(sFinKey.AsSlice())
+		crypto.Zeroize(cFinKey.AsSlice())
+		crypto.Zeroize(masterSecret.AsSlice())
+		crypto.Zeroize(cApSecret.AsSlice())
+		crypto.Zeroize(sApSecret.AsSlice())
+		cleanupOnErr = false
+
+		.Ok(st)
+	}
+}
