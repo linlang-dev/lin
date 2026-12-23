@@ -16,7 +16,7 @@
 - [ ] **包级 IR 增量编译缓存**：复用 `LINIR003` 二进制编解码，将构建缓存从整产物级下沉到用户包与 `std/*` 依赖包级 IR 粒度，仅重编变更包及其下游依赖，保障大型多包工程秒级迭代
 - [ ] **调试符号与性能剖析深化（PDB / DWARF / `--strip` & `lin profile`）**：在现有 DWARF v4 与 folded 剖析基础上，补齐 Windows 原生 `.pdb` 伴随符号（支持交叉编译直接输出）与复合类型/泛型 DWARF 调试体验；新增 `--strip` 与外置调试符号拆分支持（发瘦身包 + 归档离线符号）；提供统一 `lin profile` 入口（CPU 采样 + GC 分配统计，导出标准 `pprof`）
 - [x] **现代服务标准库底座补齐**：`std.http` 补齐 SSE 流式读写（`SseReader`/`SseWriter`）、Keep-Alive `Client` 连接池、HTTP Upgrade/Hijack 钩子（`ResponseWriter.Hijack`）与原生 HTTPS 服务端（`ServerOptions.tlsConfig`）；`std.tls` 补齐动态读写超时（`SetReadTimeout`/`SetWriteTimeout`）与极简单证书 TLS 1.3 服务端（`AcceptWith`/`FromPem`，配套 `std.crypto` PKCS#8/SEC1/PKCS#1 私钥解析与 RFC 6979 P-256 / 盲化 RSA-PSS 签名）；`regex` / `log` / `WebSocket` / 高级 TLS 网关特性按库分层规范归属 `grove` 与社区生态
-- [ ] **内建数值类型扩展（`I128` / `U128` & IEEE 754 `F16`）**：新增 128 位整数（`I128`/`U128`，64 位后端下沉 `ADC`/`MUL`/`UMULH` + 按需零 GC 乘除 helper，裸机与宿主机语义一致）与 IEEE 754 `binary16` 半精度浮点（`F16`，ARM64 原生 `FP16` / x86_64 `F16C` 硬件转换 + 按需零 GC 软回退）；`@Extern`/`@Export` C FFI 边界严格仅放行标准 C 类型，禁止直接暴露 `I128`/`U128`/`F16`（`BF16`/`F128` 留由库层实现）
+- [x] **内建数值类型扩展（`I128` / `U128` & IEEE 754 `F16`）**：新增 128 位整数（`I128`/`U128`，16B `{lo, hi}` 零 GC 布局、x86_64 `MUL` / ARM64 `UMULH` 硬件加速 + 按需零 GC 乘除/移位/格式化 helper，裸机与宿主机语义一致）与 IEEE 754 `binary16` 半精度浮点（`F16`，ARM64 基线 `FCVT` / x86-64-v3 `F16C` 硬件转换 + 单次舍入零 GC 软回退）；`@Extern`/`@Export` C FFI 边界严格仅放行标准 C 类型，禁止直接暴露 `I128`/`U128`/`F16`（`BF16`/`F128` 留由库层实现）
 
 ---
 
