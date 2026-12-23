@@ -34,6 +34,13 @@ const TLS_CIPHER_CHACHA20_POLY1305_SHA256: U16 = 0x1303u16
 
 const TLS_MAX_PLAINTEXT_RECORD: I64 = 16384
 
+const TLS_HRR_RANDOM: Array[U8, 32] = [
+	0xcfu8, 0x21u8, 0xadu8, 0x74u8, 0xe5u8, 0x9au8, 0x61u8, 0x11u8,
+	0xbeu8, 0x1du8, 0x8cu8, 0x02u8, 0x1eu8, 0x65u8, 0xb8u8, 0x91u8,
+	0xc2u8, 0xa2u8, 0x11u8, 0x16u8, 0x7au8, 0xbbu8, 0x8cu8, 0x5eu8,
+	0x07u8, 0x9eu8, 0x09u8, 0xe2u8, 0xc8u8, 0xa8u8, 0x33u8, 0x9cu8
+]
+
 /// Client configuration for establishing a TLS 1.3 connection.
 pub struct TlsConfig {
 	pub serverName: String = ""
@@ -350,8 +357,8 @@ fun BuildClientHello(serverName: String, alpn: List[String], clientRandom: Slice
 
 	// Extensions
 	let exts = List[U8].WithCapacity(160)
-	// 1. server_name (0x0000)
-	if serverName.Len() > 0 {
+	// 1. server_name (0x0000) — RFC 6066 §3 forbids IP literals in SNI
+	if serverName.Len() > 0 && net.IpAddr.Parse(serverName).IsNone() {
 		let sniLen = serverName.Len()
 		PushU16BE(exts, 0x0000u16)
 		PushU16BE(exts, (sniLen + 5) as U16)
@@ -659,6 +666,10 @@ def TlsStream {
 			crypto.Zeroize(clientPriv.AsSlice())
 			return .Err(io.IoError.New(.InvalidInput, "tls: expected ServerHello"))
 		}
+		if crypto.ConstantTimeEq(shMsg.AsSlice()[6..38], TLS_HRR_RANDOM.AsSlice()) {
+			crypto.Zeroize(clientPriv.AsSlice())
+			return .Err(io.IoError.New(.Unsupported, "tls: server requested HelloRetryRequest (unsupported key share group)"))
+		}
 		transcript.Update(shMsg.AsSlice())
 
 		var pos: I64 = 4 + 2 + 32 // header + legacy_version + random
@@ -713,7 +724,7 @@ def TlsStream {
 		}
 
 		// Compute X25519 shared secret and derive handshake traffic keys
-		let sharedArr = match crypto.X25519(clientPriv, serverPub) {
+		var sharedArr = match crypto.X25519(clientPriv, serverPub) {
 			.Ok(s) => s
 			.Err(e) => {
 				crypto.Zeroize(clientPriv.AsSlice())
@@ -731,9 +742,18 @@ def TlsStream {
 		let emptyHash = TlsEmptyHash(isSha384)
 		let derived1 = try TlsDeriveSecret(earlySecret.AsSlice(), "derived", emptyHash.AsSlice(), isSha384)
 		let hsSecret = TlsHkdfExtract(derived1.AsSlice(), sharedArr.AsSlice(), isSha384)
+		crypto.Zeroize(sharedArr.AsSlice())
 		let chShHash = transcript.CurrentHash(isSha384)
 		let cHsSecret = try TlsDeriveSecret(hsSecret.AsSlice(), "c hs traffic", chShHash.AsSlice(), isSha384)
 		let sHsSecret = try TlsDeriveSecret(hsSecret.AsSlice(), "s hs traffic", chShHash.AsSlice(), isSha384)
+
+		var cleanupOnErr = true
+		defer {
+			if cleanupOnErr {
+				st.readCipher.Zeroize()
+				st.writeCipher.Zeroize()
+			}
+		}
 
 		st.readCipher = try TrafficCipher.FromSecret(sHsSecret.AsSlice(), suite)
 		st.writeCipher = try TrafficCipher.FromSecret(cHsSecret.AsSlice(), suite)
@@ -868,6 +888,7 @@ def TlsStream {
 		crypto.Zeroize(masterSecret.AsSlice())
 		crypto.Zeroize(cApSecret.AsSlice())
 		crypto.Zeroize(sApSecret.AsSlice())
+		cleanupOnErr = false
 
 		.Ok(st)
 	}
@@ -884,9 +905,15 @@ def TlsStream {
 				ips[0]
 			}
 		}
-		let tcp = try net.TcpStream.Connect(net.SocketAddr.New(ip, port))
+		var tcp = try net.TcpStream.Connect(net.SocketAddr.New(ip, port))
 		let cfg = TlsConfig{ serverName: host }
-		TlsStream.ConnectWith(tcp, cfg)
+		match TlsStream.ConnectWith(tcp, cfg) {
+			.Ok(s) => .Ok(s)
+			.Err(e) => {
+				tcp.Close()
+				.Err(e)
+			}
+		}
 	}
 
 	/// Sends a TLS `close_notify` alert, zeroizes session keys, and closes the underlying TCP stream.
@@ -943,12 +970,22 @@ def TlsStream: io.Reader {
 			} else if rec.contentType == TLS_RECORD_HANDSHAKE {
 				// Post-handshake messages (NewSessionTicket / KeyUpdate)
 				if rec.payload.Len() >= 5 && rec.payload[0] == TLS_HS_KEY_UPDATE {
+					let reqUpd = rec.payload[4]
 					// Update server read traffic secret per RFC 8446 §7.2
 					let hLen = if self.readCipher.isSha384 { 48 } else { 32 }
-					let nextSec = try TlsHkdfExpandLabel(self.readCipher.trafficSecret.AsSlice(), "traffic upd", b"", hLen, self.readCipher.isSha384)
+					let nextReadSec = try TlsHkdfExpandLabel(self.readCipher.trafficSecret.AsSlice(), "traffic upd", b"", hLen, self.readCipher.isSha384)
 					self.readCipher.Zeroize()
-					self.readCipher = try TrafficCipher.FromSecret(nextSec.AsSlice(), self.cipherSuite)
-					crypto.Zeroize(nextSec.AsSlice())
+					self.readCipher = try TrafficCipher.FromSecret(nextReadSec.AsSlice(), self.cipherSuite)
+					crypto.Zeroize(nextReadSec.AsSlice())
+					if reqUpd == 1u8 {
+						// RFC 8446 §4.6.3: reply with KeyUpdate(update_not_requested) under old write key, then rotate write key
+						var kuReply: Array[U8, 5] = [TLS_HS_KEY_UPDATE, 0u8, 0u8, 1u8, 0u8]
+						try self.WriteEncryptedRecord(TLS_RECORD_HANDSHAKE, kuReply.AsSlice())
+						let nextWriteSec = try TlsHkdfExpandLabel(self.writeCipher.trafficSecret.AsSlice(), "traffic upd", b"", hLen, self.writeCipher.isSha384)
+						self.writeCipher.Zeroize()
+						self.writeCipher = try TrafficCipher.FromSecret(nextWriteSec.AsSlice(), self.cipherSuite)
+						crypto.Zeroize(nextWriteSec.AsSlice())
+					}
 				}
 			} else if rec.contentType == TLS_RECORD_ALERT {
 				if rec.payload.Len() >= 2 && rec.payload[1] == 0u8 {
