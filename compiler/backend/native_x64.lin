@@ -3947,17 +3947,6 @@ def NatLinker {
 
 	fun EmitX64InlineAsm(var self, plan: NatFuncPlan, tmpl: String, ops: List[ir.IrAsmOperand], clobCsv: String) {
 		let clobSet = SplitCsvTokens(clobCsv)
-		// Save any explicitly clobbered callee-saved GPRs
-		let savedCallee: List[I64] = []
-		let calleeRegs: Array[I64, 7] = [REG_RBX, REG_RSI, REG_RDI, REG_R12, REG_R13, REG_R14, REG_R15]
-		for cr in calleeRegs {
-			let nm64 = X64GprName(cr)
-			let nm32 = X64Gpr32Name(cr)
-			if clobSet.Has(nm64) || clobSet.Has(nm32) {
-				savedCallee.Push(cr)
-				self.assem.PushR(cr)
-			}
-		}
 
 		// Assign distinct caller-saved GPRs to operands, avoiding explicitly clobbered regs
 		let pool: Array[I64, 7] = [REG_RAX, REG_RCX, REG_RDX, REG_R8, REG_R9, REG_R10, REG_R11]
@@ -3983,14 +3972,51 @@ def NatLinker {
 			regMap.Set(op.name, X64GprName(assigned))
 		}
 
-		// Cycle-free input loading: push input values in order, pop into assigned GPRs in reverse
+		// Save any explicitly clobbered callee-saved GPRs
+		let savedCallee: List[I64] = []
+		let calleeRegs: Array[I64, 7] = [REG_RBX, REG_RSI, REG_RDI, REG_R12, REG_R13, REG_R14, REG_R15]
+		for cr in calleeRegs {
+			let nm64 = X64GprName(cr)
+			let nm32 = X64Gpr32Name(cr)
+			if clobSet.Has(nm64) || clobSet.Has(nm32) {
+				savedCallee.Push(cr)
+				self.assem.PushR(cr)
+			}
+		}
+
+		// Two-pass cycle-free input loading:
+		// Pass 1 pushes register-resident GPR inputs directly (no scratch clobber),
+		// Pass 2 loads & pushes spilled/other inputs via REG_RAX,
+		// Pass 3 pops in reverse into assigned opRegs.
 		let inIdx: List[I64] = []
 		var oi = 0
 		for oi < ops.Len() {
-			if ops[oi].vreg >= 0 {
-				let r = self.LoadVRegToGpr(plan, ops[oi].vreg, REG_RAX)
-				self.assem.PushR(r)
-				inIdx.Push(oi)
+			let vr = ops[oi].vreg
+			if vr >= 0 && vr < plan.vregLocs.Len() {
+				let loc = plan.vregLocs[vr]
+				if !loc.isAgg && !loc.isFloat && loc.reg >= 0 {
+					self.assem.PushR(loc.reg)
+					inIdx.Push(oi)
+				}
+			}
+			oi += 1
+		}
+		oi = 0
+		for oi < ops.Len() {
+			let vr = ops[oi].vreg
+			if vr >= 0 {
+				var alreadyPushed = false
+				if vr < plan.vregLocs.Len() {
+					let loc = plan.vregLocs[vr]
+					if !loc.isAgg && !loc.isFloat && loc.reg >= 0 {
+						alreadyPushed = true
+					}
+				}
+				if !alreadyPushed {
+					let r = self.LoadVRegToGpr(plan, vr, REG_RAX)
+					self.assem.PushR(r)
+					inIdx.Push(oi)
+				}
 			}
 			oi += 1
 		}
@@ -4013,13 +4039,44 @@ def NatLinker {
 			}
 		}
 
-		// Write back output/inout operands (save all outputs via push/pop to avoid clobbering)
+		// Restore saved callee-saved clobber regs BEFORE output writeback so PopR
+		// cannot overwrite an outVreg allocated to a callee-saved register.
+		var si = savedCallee.Len() - 1
+		for si >= 0 {
+			self.assem.PopR(savedCallee[si])
+			si -= 1
+		}
+
+		// Write back output/inout operands: push any REG_RAX-allocated outVreg FIRST
+		// so it is popped LAST (earlier PopR(REG_RAX) cannot clobber it).
 		let outIdx: List[I64] = []
 		oi = 0
 		for oi < ops.Len() {
-			if ops[oi].outVreg >= 0 {
-				self.assem.PushR(opRegs[oi])
-				outIdx.Push(oi)
+			let ov = ops[oi].outVreg
+			if ov >= 0 && ov < plan.vregLocs.Len() {
+				let loc = plan.vregLocs[ov]
+				if !loc.isAgg && !loc.isFloat && loc.reg == REG_RAX {
+					self.assem.PushR(opRegs[oi])
+					outIdx.Push(oi)
+				}
+			}
+			oi += 1
+		}
+		oi = 0
+		for oi < ops.Len() {
+			let ov = ops[oi].outVreg
+			if ov >= 0 {
+				var isRaxOut = false
+				if ov < plan.vregLocs.Len() {
+					let loc = plan.vregLocs[ov]
+					if !loc.isAgg && !loc.isFloat && loc.reg == REG_RAX {
+						isRaxOut = true
+					}
+				}
+				if !isRaxOut {
+					self.assem.PushR(opRegs[oi])
+					outIdx.Push(oi)
+				}
 			}
 			oi += 1
 		}
@@ -4028,13 +4085,6 @@ def NatLinker {
 			self.assem.PopR(REG_RAX)
 			self.StoreGprToVReg(plan, ops[outIdx[qi]].outVreg, REG_RAX)
 			qi -= 1
-		}
-
-		// Restore saved callee-saved clobber regs in reverse
-		var si = savedCallee.Len() - 1
-		for si >= 0 {
-			self.assem.PopR(savedCallee[si])
-			si -= 1
 		}
 	}
 
@@ -4154,17 +4204,21 @@ def NatLinker {
 				match ParseAsmImm(a1) {
 					.Some(imm) => {
 						if mn == "mov" { self.assem.MovRI64(r0, imm); return true }
-						if mn == "add" { self.assem.AddRI32(r0, imm); return true }
-						if mn == "sub" { self.assem.SubRI32(r0, imm); return true }
-						if mn == "and" { self.assem.AluRI32(4, r0, imm); return true }
-						if mn == "or" { self.assem.AluRI32(1, r0, imm); return true }
-						if mn == "xor" { self.assem.AluRI32(6, r0, imm); return true }
-						if mn == "cmp" { self.assem.AluRI32(7, r0, imm); return true }
-						if mn == "shl" { self.assem.ShiftRI(4, r0, imm); return true }
-						if mn == "shr" { self.assem.ShiftRI(5, r0, imm); return true }
-						if mn == "sar" { self.assem.ShiftRI(7, r0, imm); return true }
-						if mn == "rol" { self.assem.ShiftRI(0, r0, imm); return true }
-						if mn == "ror" { self.assem.ShiftRI(1, r0, imm); return true }
+						if imm >= -2147483648 && imm <= 2147483647 {
+							if mn == "add" { self.assem.AddRI32(r0, imm); return true }
+							if mn == "sub" { self.assem.SubRI32(r0, imm); return true }
+							if mn == "and" { self.assem.AluRI32(4, r0, imm); return true }
+							if mn == "or" { self.assem.AluRI32(1, r0, imm); return true }
+							if mn == "xor" { self.assem.AluRI32(6, r0, imm); return true }
+							if mn == "cmp" { self.assem.AluRI32(7, r0, imm); return true }
+						}
+						if imm >= 0 && imm <= 63 {
+							if mn == "shl" { self.assem.ShiftRI(4, r0, imm); return true }
+							if mn == "shr" { self.assem.ShiftRI(5, r0, imm); return true }
+							if mn == "sar" { self.assem.ShiftRI(7, r0, imm); return true }
+							if mn == "rol" { self.assem.ShiftRI(0, r0, imm); return true }
+							if mn == "ror" { self.assem.ShiftRI(1, r0, imm); return true }
+						}
 					}
 					.None => {}
 				}
@@ -8976,6 +9030,8 @@ fun ParseRvGprName(s: String) -> I64 {
 	if s == "zero" || s == "x0" { return 0 }
 	if s == "ra" || s == "x1" { return 1 }
 	if s == "sp" || s == "x2" { return 2 }
+	if s == "s0" || s == "fp" { return 8 }
+	if s == "s1" { return 9 }
 	if s == "t0" { return 5 }
 	if s == "t1" { return 6 }
 	if s == "t2" { return 7 }
@@ -8987,6 +9043,10 @@ fun ParseRvGprName(s: String) -> I64 {
 		let v = ParseRawAsmInt(s.Slice(1, 2))
 		if v >= 0 && v <= 7 { return 10 + v }
 	}
+	if s.StartsWith("s") && s.Len() >= 2 && s.Len() <= 3 {
+		let v = ParseRawAsmInt(s.Slice(1, s.Len()))
+		if v >= 2 && v <= 11 { return 16 + v }
+	}
 	if s.StartsWith("x") && s.Len() >= 2 && s.Len() <= 3 {
 		let v = ParseRawAsmInt(s.Slice(1, s.Len()))
 		if v >= 0 && v <= 31 { return v }
@@ -8997,6 +9057,10 @@ fun ParseRvGprName(s: String) -> I64 {
 fun ParseLaGprName(raw: String) -> I64 {
 	let s = if raw.StartsWith("$") { raw.Slice(1, raw.Len()) } else { raw }
 	if s == "zero" || s == "r0" { return LA_ZERO }
+	if s == "ra" { return 1 }
+	if s == "tp" { return 2 }
+	if s == "sp" { return 3 }
+	if s == "fp" { return 22 }
 	if s == "t0" { return LA_T0 }
 	if s == "t1" { return LA_T1 }
 	if s == "t2" { return LA_T2 }
@@ -9009,6 +9073,10 @@ fun ParseLaGprName(raw: String) -> I64 {
 	if s.StartsWith("a") && s.Len() == 2 {
 		let v = ParseRawAsmInt(s.Slice(1, 2))
 		if v >= 0 && v <= 7 { return 4 + v }
+	}
+	if s.StartsWith("s") && s.Len() == 2 {
+		let v = ParseRawAsmInt(s.Slice(1, 2))
+		if v >= 0 && v <= 8 { return 23 + v }
 	}
 	if s.StartsWith("r") && s.Len() >= 2 && s.Len() <= 3 {
 		let v = ParseRawAsmInt(s.Slice(1, s.Len()))
