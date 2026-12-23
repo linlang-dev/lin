@@ -1030,6 +1030,12 @@ def X64Asm {
 		self.code.Emit8(0xC0 | ((dstYmm & 7) << 3) | (srcXmm & 7))
 	}
 
+	fun VmovqXmmFromGpr(var self, dstXmm: I64, srcGpr: I64) {
+		self.EmitVex3(1, 1, 0, 1, dstXmm, 0, srcGpr)
+		self.code.Emit8(0x6E)
+		self.code.Emit8(0xC0 | ((dstXmm & 7) << 3) | (srcGpr & 7))
+	}
+
 	fun Vzeroupper(var self) {
 		self.code.Emit8(0xC5); self.code.Emit8(0xF8); self.code.Emit8(0x77)
 	}
@@ -1526,6 +1532,7 @@ struct NatFuncPlan {
 	pub vregIsGcPtr: List[Bool]
 	pub gcLiveVRegs: List[I64]
 	pub slotAddrCnt: List[I64]
+	pub usesYmm: Bool
 }
 
 fun NatHasClobberInRange(clobbers: List[I64], loExclusive: I64, hiInclusive: I64) -> Bool {
@@ -2297,7 +2304,7 @@ fun PlanFunctionFrameAndRegs(fn: ^ir.IrFunc, prog: ^ir.IrProgram, tlsOffsets: Ma
 	let xmmCallerSysVLeaf: Slice[I64] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
 	let xmmCallerSysVCall: Slice[I64] = [8, 9, 10, 11, 12, 13, 14, 15]
 	let xmmCallerWinLeaf: Slice[I64] = [2, 3, 4, 5]
-	let xmmCallerWinCall: Slice[I64] = [2, 3, 4, 5]
+	let xmmCallerWinCall: Slice[I64] = [4, 5]
 	let xmmCallerSysV = if clobbers.Len() == 0 { xmmCallerSysVLeaf } else { xmmCallerSysVCall }
 	let xmmCallerWin = if clobbers.Len() == 0 { xmmCallerWinLeaf } else { xmmCallerWinCall }
 	let xmmCalleeSysV: Slice[I64] = []
@@ -2418,9 +2425,16 @@ fun PlanFunctionFrameAndRegs(fn: ^ir.IrFunc, prog: ^ir.IrProgram, tlsOffsets: Ma
 
 			let crossesCall = hasClobber
 			let isYmm32 = locs[iv.vreg].size == 32
+			// `canXmmSimd` vregs are never passed to or returned from non-inlined calls, so when
+			// `!crossesCall` they cannot collide with ABI float argument registers (XMM2..3 / XMM2..7).
+			let effXmmCallerPool = if canXmmSimd[iv.vreg] {
+				if isSysV { xmmCallerSysVLeaf } else { xmmCallerWinLeaf }
+			} else {
+				xmmCallerPool
+			}
 			var freeXmm = -1
 			if !crossesCall {
-				for candidate in xmmCallerPool {
+				for candidate in effXmmCallerPool {
 					if (activeXmmMask & (1 << candidate)) == 0 { freeXmm = candidate; break }
 				}
 			}
@@ -2811,6 +2825,37 @@ fun PlanFunctionFrameAndRegs(fn: ^ir.IrFunc, prog: ^ir.IrProgram, tlsOffsets: Ma
 			si += 1
 		}
 	}
+	var usesYmm = false
+	if hasAvx2 {
+		var yvi = 0
+		for yvi < nV {
+			if canXmmSimd[yvi] && fn.vregs[yvi].size == 32 {
+				usesYmm = true
+				break
+			}
+			yvi += 1
+		}
+		if !usesYmm {
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.Load(d, _, _, _, sz) | .RawLoad(d, _, _, _, sz) | .GcLoad(d, _, _, _, sz) => {
+							if sz == 32 && d >= 0 && d < nV && locs[d].isAgg { usesYmm = true }
+						}
+						.Store(_, _, s, _, sz) | .RawStore(_, _, s, _, sz) | .GcStore(_, _, s, _, sz) => {
+							if sz == 32 && s >= 0 && s < nV && locs[s].isAgg { usesYmm = true }
+						}
+						.CallDirect(_, fnSym, _, _, _) => {
+							if X64IsSimd32Op(X64MatchSimdOp(fnSym, fn.name)) { usesYmm = true }
+						}
+						_ => {}
+					}
+					if usesYmm { break }
+				}
+				if usesYmm { break }
+			}
+		}
+	}
 	let totalFrame = NatAlignUp(stackCursor + maxOutArgs + 16, 16)
 	NatFuncPlan{
 		vregLocs: locs
@@ -2835,6 +2880,7 @@ fun PlanFunctionFrameAndRegs(fn: ^ir.IrFunc, prog: ^ir.IrProgram, tlsOffsets: Ma
 		vregIsGcPtr: vregIsGcPtr
 		gcLiveVRegs: gcLiveVRegs
 		slotAddrCnt: slotAddrCnt
+		usesYmm: usesYmm
 	}
 }
 
@@ -2879,7 +2925,6 @@ struct NatLinker {
 	pub hasReach: Bool = false
 	pub reachFuncs: Set[String] = []
 	pub reachGlobals: Set[String] = []
-	pub curFnUsesYmm: Bool = false
 	pub reachVtables: Set[String] = []
 }
 
@@ -3056,7 +3101,6 @@ def NatLinker {
 	}
 
 	fun LoadSimd32ToYmm(var self, plan: NatFuncPlan, v: I64, scratchYmm: I64) -> I64 {
-		self.curFnUsesYmm = true
 		let loc = plan.vregLocs[v]
 		if loc.reg >= 0 { return loc.reg }
 		self.assem.VmovupsYmmLoad(scratchYmm, REG_RBP, loc.spillOff)
@@ -3064,7 +3108,6 @@ def NatLinker {
 	}
 
 	fun StoreYmmToSimd32(var self, plan: NatFuncPlan, d: I64, srcYmm: I64) {
-		self.curFnUsesYmm = true
 		let loc = plan.vregLocs[d]
 		if loc.reg >= 0 {
 			self.assem.VmovapsYmmRR(loc.reg, srcYmm)
@@ -3409,7 +3452,6 @@ def NatLinker {
 		let nLoc = plan.vregLocs.Len()
 		if X64IsSimd32Op(op) {
 			let isAgg32 = (v: I64) => v >= 0 && v < nLoc && plan.vregLocs[v].isAgg && plan.vregLocs[v].size == 32
-			self.curFnUsesYmm = true
 			if op.EndsWith("_Zero") {
 				if args.Len() != 0 || !isAgg32(d) { return false }
 				let dReg = plan.vregLocs[d].reg
@@ -3433,11 +3475,11 @@ def NatLinker {
 					self.assem.VbroadcastYmm(0x19, dstY, sx)
 				} else if op == "I32x8_Splat" {
 					let gReg = self.LoadVRegToGpr(plan, args[0], REG_RAX)
-					self.assem.MovqXmmFromGpr(dstY, gReg)
+					self.assem.VmovqXmmFromGpr(dstY, gReg)
 					self.assem.VbroadcastYmm(0x58, dstY, dstY)
 				} else if op == "U8x32_Splat" {
 					let gReg = self.LoadVRegToGpr(plan, args[0], REG_RAX)
-					self.assem.MovqXmmFromGpr(dstY, gReg)
+					self.assem.VmovqXmmFromGpr(dstY, gReg)
 					self.assem.VbroadcastYmm(0x78, dstY, dstY)
 				} else {
 					return false
@@ -4522,7 +4564,6 @@ def NatLinker {
 		let sz = if szIn > 0 { szIn } else { 1 }
 		if loc.isAgg {
 			if sz == 32 && X64HasAvx2Baseline() {
-				self.curFnUsesYmm = true
 				if loc.reg >= 0 {
 					self.assem.VmovupsYmmLoad(loc.reg, addrGpr, off)
 				} else {
@@ -4573,7 +4614,6 @@ def NatLinker {
 		let sz = if szIn > 0 { szIn } else { 1 }
 		if loc.isAgg {
 			if sz == 32 && X64HasAvx2Baseline() {
-				self.curFnUsesYmm = true
 				if loc.reg >= 0 {
 					self.assem.VmovupsYmmStore(addrGpr, off, loc.reg)
 				} else {
@@ -4906,7 +4946,6 @@ def NatLinker {
 		if !fn.isBodyLowered || fn.blocks.Len() == 0 { return }
 		if self.definedSyms.Has(fn.name) { return }
 		self.definedSyms.Add(fn.name)
-		self.curFnUsesYmm = false
 		let fnStart = self.assem.code.Len()
 		self.fnAddrs.Set(fn.name, fnStart)
 		let saveRegs = plan.saveRegs
@@ -6346,7 +6385,7 @@ def NatLinker {
 								}
 							}
 							self.PassCallArgsWithAbi(plan, args, false, useSret, tmpSretOff, -1, calleeIsSysV, crossSaveOff)
-							if self.curFnUsesYmm { self.assem.Vzeroupper() }
+							if plan.usesYmm { self.assem.Vzeroupper() }
 							self.assem.CallRel32(fnSym)
 							self.RecordCallSite(fn, prog, plan, funcIdx, pos, self.assem.code.Len())
 							if needCrossSave {
@@ -6406,6 +6445,7 @@ def NatLinker {
 							}
 						}
 						self.PassCallArgsWithAbi(plan, args, isVarArg, useSret, tmpSretOff, -1, calleeIsSysV, crossSaveOff)
+						if plan.usesYmm { self.assem.Vzeroupper() }
 						let isBlkSym = !isCrossAbi && !isVarArg && !useSret && args.Len() <= 6 && self.allFuncs.Has("lin_nat_gc_enter_blocking") && NatIsBlockingExternSym(sym, fn.name)
 						if isBlkSym {
 							let blkSym = self.RequireBlockingWrapper(sym, lib)
@@ -6440,6 +6480,7 @@ def NatLinker {
 							self.LoadVRegForced(plan, fv, REG_RAX)
 							self.assem.MovRR(REG_R11, REG_RAX)
 							self.PassCallArgs(plan, args, false, useSret, tmpSretOff, -1)
+							if plan.usesYmm { self.assem.Vzeroupper() }
 							self.assem.CallReg(REG_R11)
 							self.RecordCallSite(fn, prog, plan, funcIdx, pos, self.assem.code.Len())
 						} else {
@@ -6448,6 +6489,7 @@ def NatLinker {
 							self.PassCallArgs(plan, args, false, useSret, tmpSretOff, REG_R11)
 							self.assem.LeaRM(REG_R10, REG_RBP, plan.vregLocs[fv].spillOff)
 							self.assem.LoadMem(REG_RAX, REG_R10, 0, 8, false)
+							if plan.usesYmm { self.assem.Vzeroupper() }
 							self.assem.CallReg(REG_RAX)
 							self.RecordCallSite(fn, prog, plan, funcIdx, pos, self.assem.code.Len())
 						}
@@ -6479,6 +6521,7 @@ def NatLinker {
 						self.assem.LoadMem(REG_R10, REG_R10, 8, 8, false)
 						// vtable layout: [typeId(8), descPtr(8), method0(8), method1(8)...]
 						self.assem.LoadMem(REG_RAX, REG_R10, 16 + slotIdx * 8, 8, false)
+						if plan.usesYmm { self.assem.Vzeroupper() }
 						self.assem.CallReg(REG_RAX)
 						self.RecordCallSite(fn, prog, plan, funcIdx, pos, self.assem.code.Len())
 						if d >= 0 && !useSret {
@@ -6486,6 +6529,7 @@ def NatLinker {
 						}
 					}
 					.GcAlloc(d, sz, descSym) => {
+						if plan.usesYmm { self.assem.Vzeroupper() }
 						if descSym != "" {
 							self.assem.LeaRip(self.ArgReg(0), descSym, 0)
 							self.assem.CallRel32("lin_gc_alloc")
@@ -6497,6 +6541,7 @@ def NatLinker {
 						self.StoreGprToVReg(plan, d, REG_RAX)
 					}
 					.DeferMark(d) => {
+						if plan.usesYmm { self.assem.Vzeroupper() }
 						self.assem.CallRel32("lin_defer_mark")
 						self.RecordCallSite(fn, prog, plan, funcIdx, pos, self.assem.code.Len())
 						self.StoreGprToVReg(plan, d, REG_RAX)
@@ -6506,11 +6551,13 @@ def NatLinker {
 						self.assem.XorR32(self.ArgReg(1), self.ArgReg(1))
 						self.LoadVRegForced(plan, envR, self.ArgReg(2))
 						self.assem.MovRI64(self.ArgReg(3), envSz)
+						if plan.usesYmm { self.assem.Vzeroupper() }
 						self.assem.CallRel32("lin_defer_push")
 						self.RecordCallSite(fn, prog, plan, funcIdx, pos, self.assem.code.Len())
 					}
 					.DeferRunUntil(mr) => {
 						self.LoadVRegForced(plan, mr, self.ArgReg(0))
+						if plan.usesYmm { self.assem.Vzeroupper() }
 						self.assem.CallRel32("lin_defer_run_until")
 						self.RecordCallSite(fn, prog, plan, funcIdx, pos, self.assem.code.Len())
 					}
@@ -6580,6 +6627,7 @@ def NatLinker {
 						self.assem.LeaRip(self.ArgReg(0), "lin_nat_recover_tramp", 0)
 						self.assem.MovRR(self.ArgReg(1), REG_R11)
 						self.assem.MovRR(self.ArgReg(2), REG_RAX)
+						if plan.usesYmm { self.assem.Vzeroupper() }
 						self.assem.CallRel32("lin_recover_run")
 						self.RecordCallSite(fn, prog, plan, funcIdx, pos, self.assem.code.Len())
 						self.assem.TestRR(REG_RAX, REG_RAX)
@@ -6831,7 +6879,7 @@ def NatLinker {
 						self.assem.XorR32(REG_RAX, REG_RAX)
 					}
 					// Epilogue
-					if self.curFnUsesYmm {
+					if plan.usesYmm {
 						self.assem.Vzeroupper()
 					}
 					var esi = 0
