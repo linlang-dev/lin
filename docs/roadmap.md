@@ -15,7 +15,8 @@
 - [ ] **`--opt speed` / `--opt size` 中端优化管线升级**：保持 `--opt default` 亚秒级编译不变；扩展 `--opt speed` / `--opt size` 优化能力，落地逃逸分析（未逃逸 `box`/闭包栈上分配）、标量替换（SROA）、循环不变量外提（LICM）、边界检查消除（BCE）与全局寄存器分配升级
 - [ ] **包级 IR 增量编译缓存**：复用 `LINIR003` 二进制编解码，将构建缓存从整产物级下沉到用户包与 `std/*` 依赖包级 IR 粒度，仅重编变更包及其下游依赖，保障大型多包工程秒级迭代
 - [ ] **调试符号与性能剖析深化（PDB / DWARF & `lin profile`）**：在现有 DWARF v4 与 folded 剖析基础上，补齐 Windows PDB 符号与复合类型/泛型 DWARF 调试体验；提供统一 `lin profile` 入口（CPU 采样 + GC 分配统计，导出标准 `pprof`）
-- [ ] **现代服务标准库高频刚需补齐**：`std.http` 补齐 SSE 流式读写、Client 连接池与 WebSocket；新增纯 Lin 线性时间 `std.regex` 与轻量结构化日志 `std.log`
+- [ ] **现代服务标准库底座补齐**：`std.http` 补齐 SSE 流式读写、Client 连接池与 HTTP Upgrade/Hijack 钩子；`std.tls` 补齐动态读写超时（`SetReadTimeout`/`SetWriteTimeout`）与极简单证书 TLS 1.3 服务端（`AcceptWith`，配套 `std.crypto` PKCS#8 私钥解析与安全签名）；`regex` / `log` / `WebSocket` / 高级 TLS 网关特性按库分层规范归属 `grove` 与社区生态
+- [ ] **内建数值类型扩展（`I128` / `U128` & IEEE 754 `F16`）**：新增 128 位整数（`I128`/`U128`，64 位后端下沉 `ADC`/`MUL`/`UMULH` + 按需零 GC 乘除 helper，裸机与宿主机语义一致）与 IEEE 754 `binary16` 半精度浮点（`F16`，ARM64 原生 `FP16` / x86_64 `F16C` 硬件转换 + 按需零 GC 软回退）；`@Extern`/`@Export` C FFI 边界严格仅放行标准 C 类型，禁止直接暴露 `I128`/`U128`/`F16`（`BF16`/`F128` 留由库层实现）
 
 ---
 
