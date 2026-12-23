@@ -722,7 +722,7 @@ SelectArm  = "_" Block
 
 ### 10.4 内嵌汇编与裸机布局原语
 
-- 内嵌汇编使用独立硬关键字语法 `asm [(...)] { ... }`（`Phase 1` 支持 `asm { ... }` 与 `asm("memory") { ... }`；`{ ... }` 为花括号平衡原始文本，换行或 `;` 分隔，支持 `//` 注释，默认 `volatile`，须在 `unsafe` 内 `SEM040`，满足 `@NoGC`，跨平台 `@When` 分支中的非目标架构语法不触发词法错误；按受控指令表直接发射原生机器码，含 `nop`/`pause`/`yield`/`mfence`/`dmb`/`dsb`/`isb`/`fence`/`wfi`/`wfe`/`cpsid i`/`cpsie i`/`cli`/`sti`/`ebreak`/`bkpt`/`mret`/`ret`/`bx lr`、空屏障及 `.byte`/`.hword`/`.word` 原始编码；不支持的汇编文本在编译期报错）。
+- 内嵌汇编使用独立硬关键字语法 `asm [(items...)] { ... }`：`{ ... }` 为花括号平衡原始文本，换行或 `;` 分隔，支持 `//` 注释，默认 `volatile`，须在 `unsafe` 内（`SEM040`），满足 `@NoGC`，跨平台 `@When` 分支中的非目标架构语法不触发词法错误。括号内支持逗号分隔的操作数（输入 `x`、读写 `var x`、输出 `out x`，须为整数/`Bool`/`Char`/指针类型，读写与输出须为 `var` 可变绑定 `SEM016`，在模板中以 `${x}` 占位符绑定至物理寄存器）、clobber 字符串（`"memory"`、`"cc"` 与架构寄存器名）以及选项 `.Pure`（不可与 `"memory"` 组合 `SEM044`）与 `.NoReturn`（发散表达式，可满足 `@NoReturn` 函数）。按受控指令表直接发射原生机器码（含屏障/系统指令、x86_64/ARM64/RV64/LA64 常用寄存器与访存指令及 `.byte`/`.hword`/`.word` 原始编码；不支持的汇编文本在编译期报 `BE002`）。
 - `SizeOf[T]()` 与 `AlignOf[T]()` 为安全、`@NoGC` 的编译期布局原语。
 - `core.mem.VolatileRead` / `core.mem.VolatileWrite` 提供易失访存原语（须在 `unsafe` 内调用）。
 - `@Align(N)`（`N` 为正 2 的幂，`SEM065`）控制 `struct` 与全局变量对齐；`@Section(".name")`（须以 `.` 开头，`SEM065`）控制段放置；`@Used` 禁止 DCE 裁剪未直接引用的函数/方法/全局变量；`@Packed` 取消 `struct` 字段间 padding 并将默认对齐设为 1（对其未对齐字段取址后通过常规裸指针直接解引用属于 UB，须改用 `core.mem.ReadUnaligned`/`WriteUnaligned`）；`@Union` 声明无标签联合体 `struct`（所有字段偏移为 0、禁止包含 GC 指针或零字段 `SEM042`、字面量最多初始化 1 个字段、不支持 `==`/`!=`、读取字段须在 `unsafe` 内 `SEM040`，写入字段安全）；`@Interrupt("vector")`（`vector` 为 `String`，如 `@Interrupt("SysTick")`、`@Interrupt("IRQ0")`）声明无参无返回且隐含 `@NoGC` 的中断处理函数（`SEM066`）。

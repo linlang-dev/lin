@@ -1748,6 +1748,15 @@ fun PlanFunctionFrameAndRegs(fn: ^ir.IrFunc, prog: ^ir.IrProgram, tlsOffsets: Ma
 					RecordIntervalUse(starts, ends, ex, pos)
 					RecordIntervalUse(starts, ends, d, pos)
 				}
+				.InlineAsm(_, ops, clobCsv, _) => {
+					for op in ops {
+						if op.vreg >= 0 { RecordIntervalUse(starts, ends, op.vreg, pos) }
+						if op.outVreg >= 0 { RecordIntervalUse(starts, ends, op.outVreg, pos) }
+					}
+					if ops.Len() > 0 || (clobCsv != "" && clobCsv != "memory") {
+						clobbers.Push(pos)
+					}
+				}
 				_ => {}
 			}
 			pos += 1
@@ -3936,6 +3945,234 @@ def NatLinker {
 		self.assem.LoadMem(dstGpr, REG_RBP, loc.spillOff, sz, ir.IrKindIsSigned(loc.kind))
 	}
 
+	fun EmitX64InlineAsm(var self, plan: NatFuncPlan, tmpl: String, ops: List[ir.IrAsmOperand], clobCsv: String) {
+		let clobSet = SplitCsvTokens(clobCsv)
+		// Save any explicitly clobbered callee-saved GPRs
+		let savedCallee: List[I64] = []
+		let calleeRegs: Array[I64, 7] = [REG_RBX, REG_RSI, REG_RDI, REG_R12, REG_R13, REG_R14, REG_R15]
+		for cr in calleeRegs {
+			let nm64 = X64GprName(cr)
+			let nm32 = X64Gpr32Name(cr)
+			if clobSet.Has(nm64) || clobSet.Has(nm32) {
+				savedCallee.Push(cr)
+				self.assem.PushR(cr)
+			}
+		}
+
+		// Assign distinct caller-saved GPRs to operands, avoiding explicitly clobbered regs
+		let pool: Array[I64, 7] = [REG_RAX, REG_RCX, REG_RDX, REG_R8, REG_R9, REG_R10, REG_R11]
+		let opRegs: List[I64] = []
+		let regMap: Map[String, String] = [:]
+		let usedPool: Set[I64] = Set.New()
+		for op in ops {
+			var assigned = -1
+			for cand in pool {
+				if usedPool.Has(cand) { continue }
+				let nm64 = X64GprName(cand)
+				let nm32 = X64Gpr32Name(cand)
+				if clobSet.Has(nm64) || clobSet.Has(nm32) { continue }
+				assigned = cand
+				break
+			}
+			if assigned < 0 {
+				self.errors.Push(diag.NewDiag(.BE002, "native_x64: too many inline asm operands/clobbers (max 7 GPRs)"))
+				return
+			}
+			usedPool.Add(assigned)
+			opRegs.Push(assigned)
+			regMap.Set(op.name, X64GprName(assigned))
+		}
+
+		// Cycle-free input loading: push input values in order, pop into assigned GPRs in reverse
+		let inIdx: List[I64] = []
+		var oi = 0
+		for oi < ops.Len() {
+			if ops[oi].vreg >= 0 {
+				let r = self.LoadVRegToGpr(plan, ops[oi].vreg, REG_RAX)
+				self.assem.PushR(r)
+				inIdx.Push(oi)
+			}
+			oi += 1
+		}
+		var pi = inIdx.Len() - 1
+		for pi >= 0 {
+			self.assem.PopR(opRegs[inIdx[pi]])
+			pi -= 1
+		}
+
+		// Emit each ;-separated statement with ${name} expanded
+		let stmts = SplitAsmStatements(tmpl)
+		for rawStmt in stmts {
+			let expanded = ExpandAsmPlaceholders(rawStmt, regMap)
+			let m = NormalizeAsmMnemonic(expanded)
+			if m == "" {
+				continue
+			}
+			if !self.EmitX64SingleAsmStmt(m, rawStmt) {
+				self.errors.Push(diag.NewDiag(.BE002, "native_x64: unsupported inline asm instruction '" + rawStmt + "'"))
+			}
+		}
+
+		// Write back output/inout operands (save all outputs via push/pop to avoid clobbering)
+		let outIdx: List[I64] = []
+		oi = 0
+		for oi < ops.Len() {
+			if ops[oi].outVreg >= 0 {
+				self.assem.PushR(opRegs[oi])
+				outIdx.Push(oi)
+			}
+			oi += 1
+		}
+		var qi = outIdx.Len() - 1
+		for qi >= 0 {
+			self.assem.PopR(REG_RAX)
+			self.StoreGprToVReg(plan, ops[outIdx[qi]].outVreg, REG_RAX)
+			qi -= 1
+		}
+
+		// Restore saved callee-saved clobber regs in reverse
+		var si = savedCallee.Len() - 1
+		for si >= 0 {
+			self.assem.PopR(savedCallee[si])
+			si -= 1
+		}
+	}
+
+	fun EmitX64SingleAsmStmt(var self, m: String, rawStmt: String) -> Bool {
+		_ = rawStmt
+		if m == "nop" { self.assem.code.Emit8(0x90); return true }
+		if m == "pause" { self.assem.code.Emit8(0xF3); self.assem.code.Emit8(0x90); return true }
+		if m == "mfence" { self.assem.Mfence(); return true }
+		if m == "sfence" { self.assem.code.Emit8(0x0F); self.assem.code.Emit8(0xAE); self.assem.code.Emit8(0xF8); return true }
+		if m == "lfence" { self.assem.code.Emit8(0x0F); self.assem.code.Emit8(0xAE); self.assem.code.Emit8(0xE8); return true }
+		if m == "hlt" { self.assem.code.Emit8(0xF4); return true }
+		if m == "cli" { self.assem.code.Emit8(0xFA); return true }
+		if m == "sti" { self.assem.code.Emit8(0xFB); return true }
+		if m == "int3" { self.assem.code.Emit8(0xCC); return true }
+		if m == "ud2" { self.assem.code.Emit8(0x0F); self.assem.code.Emit8(0x0B); return true }
+		if m == "ret" { self.assem.code.Emit8(0xC3); return true }
+		if m == "rdtsc" { self.assem.code.Emit8(0x0F); self.assem.code.Emit8(0x31); return true }
+		if m == "cpuid" { self.assem.code.Emit8(0x0F); self.assem.code.Emit8(0xA2); return true }
+		if m == "syscall" { self.assem.code.Emit8(0x0F); self.assem.code.Emit8(0x05); return true }
+		let rawRc = TryEmitRawAsmDirective(m, var self.assem.code, 1)
+		if rawRc == 1 { return true }
+		if rawRc == -1 { return false }
+
+		let parsed = ParseAsmStmt(m)
+		let mn = parsed.mnemonic
+		let args = parsed.args
+		if args.Len() == 1 {
+			let r = ParseX64GprName(args[0])
+			if r >= 0 {
+				if mn == "neg" { self.assem.NegR(r); return true }
+				if mn == "not" { self.assem.NotR(r); return true }
+				if mn == "inc" { self.assem.AddRI32(r, 1); return true }
+				if mn == "dec" { self.assem.SubRI32(r, 1); return true }
+				if mn == "bswap" {
+					self.assem.EmitRex(true, 0, 0, r, false)
+					self.assem.code.Emit8(0x0F)
+					self.assem.code.Emit8(0xC8 | (r & 7))
+					return true
+				}
+				if mn == "push" { self.assem.PushR(r); return true }
+				if mn == "pop" { self.assem.PopR(r); return true }
+			}
+			return false
+		}
+		if args.Len() == 2 {
+			let a0 = args[0]
+			let a1 = args[1]
+			// Memory load/store: mov dst, [base] / mov [base], src
+			if mn == "mov" && a1.StartsWith("[") && a1.EndsWith("]") {
+				let dst = ParseX64GprName(a0)
+				let base = ParseX64GprName(a1.Slice(1, a1.Len() - 1))
+				if dst >= 0 && base >= 0 {
+					self.assem.LoadMem(dst, base, 0, 8, false)
+					return true
+				}
+				return false
+			}
+			if mn == "mov" && a0.StartsWith("[") && a0.EndsWith("]") {
+				let base = ParseX64GprName(a0.Slice(1, a0.Len() - 1))
+				let src = ParseX64GprName(a1)
+				if base >= 0 && src >= 0 {
+					self.assem.StoreMem(base, 0, src, 8)
+					return true
+				}
+				return false
+			}
+			let r0 = ParseX64GprName(a0)
+			let r1 = ParseX64GprName(a1)
+			if r0 >= 0 && r1 >= 0 {
+				if mn == "mov" { self.assem.MovRR(r0, r1); return true }
+				if mn == "add" { self.assem.AddRR(r0, r1); return true }
+				if mn == "sub" { self.assem.SubRR(r0, r1); return true }
+				if mn == "and" { self.assem.AndRR(r0, r1); return true }
+				if mn == "or" { self.assem.OrRR(r0, r1); return true }
+				if mn == "xor" { self.assem.XorRR(r0, r1); return true }
+				if mn == "cmp" { self.assem.CmpRR(r0, r1); return true }
+				if mn == "test" { self.assem.TestRR(r0, r1); return true }
+				if mn == "imul" { self.assem.ImulRR(r0, r1); return true }
+				if mn == "xchg" {
+					self.assem.EmitRex(true, r0, 0, r1, false)
+					self.assem.code.Emit8(0x87)
+					self.assem.code.Emit8(0xC0 | ((r0 & 7) << 3) | (r1 & 7))
+					return true
+				}
+				if mn == "popcnt" {
+					self.assem.code.Emit8(0xF3)
+					self.assem.EmitRex(true, r0, 0, r1, false)
+					self.assem.code.Emit8(0x0F); self.assem.code.Emit8(0xB8)
+					self.assem.code.Emit8(0xC0 | ((r0 & 7) << 3) | (r1 & 7))
+					return true
+				}
+				if mn == "lzcnt" {
+					self.assem.code.Emit8(0xF3)
+					self.assem.EmitRex(true, r0, 0, r1, false)
+					self.assem.code.Emit8(0x0F); self.assem.code.Emit8(0xBD)
+					self.assem.code.Emit8(0xC0 | ((r0 & 7) << 3) | (r1 & 7))
+					return true
+				}
+				if mn == "tzcnt" {
+					self.assem.code.Emit8(0xF3)
+					self.assem.EmitRex(true, r0, 0, r1, false)
+					self.assem.code.Emit8(0x0F); self.assem.code.Emit8(0xBC)
+					self.assem.code.Emit8(0xC0 | ((r0 & 7) << 3) | (r1 & 7))
+					return true
+				}
+				return false
+			}
+			if r0 >= 0 && a1 == "cl" {
+				if mn == "shl" { self.assem.ShiftCL(4, r0); return true }
+				if mn == "shr" { self.assem.ShiftCL(5, r0); return true }
+				if mn == "sar" { self.assem.ShiftCL(7, r0); return true }
+				if mn == "rol" { self.assem.ShiftCL(0, r0); return true }
+				if mn == "ror" { self.assem.ShiftCL(1, r0); return true }
+				return false
+			}
+			if r0 >= 0 {
+				match ParseAsmImm(a1) {
+					.Some(imm) => {
+						if mn == "mov" { self.assem.MovRI64(r0, imm); return true }
+						if mn == "add" { self.assem.AddRI32(r0, imm); return true }
+						if mn == "sub" { self.assem.SubRI32(r0, imm); return true }
+						if mn == "and" { self.assem.AluRI32(4, r0, imm); return true }
+						if mn == "or" { self.assem.AluRI32(1, r0, imm); return true }
+						if mn == "xor" { self.assem.AluRI32(6, r0, imm); return true }
+						if mn == "cmp" { self.assem.AluRI32(7, r0, imm); return true }
+						if mn == "shl" { self.assem.ShiftRI(4, r0, imm); return true }
+						if mn == "shr" { self.assem.ShiftRI(5, r0, imm); return true }
+						if mn == "sar" { self.assem.ShiftRI(7, r0, imm); return true }
+						if mn == "rol" { self.assem.ShiftRI(0, r0, imm); return true }
+						if mn == "ror" { self.assem.ShiftRI(1, r0, imm); return true }
+					}
+					.None => {}
+				}
+			}
+		}
+		false
+	}
+
 	fun StoreGprToVReg(var self, plan: NatFuncPlan, vreg: I64, srcGpr: I64) {
 		if vreg < 0 || vreg >= plan.vregLocs.Len() { return }
 		let loc = plan.vregLocs[vreg]
@@ -6051,44 +6288,8 @@ def NatLinker {
 							self.RecordCallSite(fn, prog, plan, funcIdx, pos, spRetOff)
 						}
 					}
-					.InlineAsm(tmpl, _) => {
-						let m = NormalizeAsmMnemonic(tmpl)
-						if m == "" {
-							// pure compiler barrier
-						} else if m == "nop" {
-							self.assem.code.Emit8(0x90)
-						} else if m == "pause" {
-							self.assem.code.Emit8(0xF3)
-							self.assem.code.Emit8(0x90)
-						} else if m == "mfence" {
-							self.assem.Mfence()
-						} else if m == "sfence" {
-							self.assem.code.Emit8(0x0F)
-							self.assem.code.Emit8(0xAE)
-							self.assem.code.Emit8(0xF8)
-						} else if m == "lfence" {
-							self.assem.code.Emit8(0x0F)
-							self.assem.code.Emit8(0xAE)
-							self.assem.code.Emit8(0xE8)
-						} else if m == "hlt" {
-							self.assem.code.Emit8(0xF4)
-						} else if m == "cli" {
-							self.assem.code.Emit8(0xFA)
-						} else if m == "sti" {
-							self.assem.code.Emit8(0xFB)
-						} else if m == "int3" {
-							self.assem.code.Emit8(0xCC)
-						} else if m == "ud2" {
-							self.assem.code.Emit8(0x0F)
-							self.assem.code.Emit8(0x0B)
-						} else if m == "ret" {
-							self.assem.code.Emit8(0xC3)
-						} else {
-							let rawRc = TryEmitRawAsmDirective(m, var self.assem.code, 1)
-							if rawRc != 1 {
-								self.errors.Push(diag.NewDiag(.BE002, "native_x64: unsupported inline asm instruction '" + tmpl + "'"))
-							}
-						}
+					.InlineAsm(tmpl, ops, clobCsv, _) => {
+						self.EmitX64InlineAsm(plan, tmpl, ops, clobCsv)
 					}
 					_ => {}
 				}
@@ -8601,6 +8802,219 @@ fun NormalizeAsmMnemonic(raw: String) -> String {
 	let s = sb.Build()
 	if s.EndsWith(" ") { return s.Slice(0, s.Len() - 1) }
 	s
+}
+
+struct ParsedAsmStmt {
+	mnemonic: String
+	args: List[String]
+}
+
+fun SplitAsmStatements(code: String) -> List[String] {
+	let out: List[String] = []
+	let n = code.Len()
+	var s = 0
+	for s < n {
+		var semi = s
+		for semi < n && code.ByteAt(semi) != b';' { semi += 1 }
+		var a = s
+		var b = semi
+		for a < b && (code.ByteAt(a) == b' ' || code.ByteAt(a) == b'\t' || code.ByteAt(a) == b'\r' || code.ByteAt(a) == b'\n') { a += 1 }
+		for b > a && (code.ByteAt(b - 1) == b' ' || code.ByteAt(b - 1) == b'\t' || code.ByteAt(b - 1) == b'\r' || code.ByteAt(b - 1) == b'\n') { b -= 1 }
+		if b > a { out.Push(code.Slice(a, b)) }
+		s = semi + 1
+	}
+	out
+}
+
+fun SplitCsvTokens(csv: String) -> Set[String] {
+	let out: Set[String] = Set.New()
+	let n = csv.Len()
+	var s = 0
+	for s < n {
+		var c = s
+		for c < n && csv.ByteAt(c) != b',' { c += 1 }
+		if c > s { out.Add(csv.Slice(s, c)) }
+		s = c + 1
+	}
+	out
+}
+
+fun ExpandAsmPlaceholders(stmt: String, regMap: Map[String, String]) -> String {
+	if !stmt.Contains("\${") { return stmt }
+	let sb = StringBuilder.New()
+	let n = stmt.Len()
+	var i = 0
+	for i < n {
+		if i + 2 < n && stmt.ByteAt(i) == b'$' && stmt.ByteAt(i + 1) == b'{' {
+			let start = i + 2
+			var end = start
+			for end < n && stmt.ByteAt(end) != b'}' { end += 1 }
+			if end < n && stmt.ByteAt(end) == b'}' {
+				let nm = stmt.Slice(start, end)
+				sb.Append(regMap.GetOr(nm, nm))
+				i = end + 1
+				continue
+			}
+		}
+		sb.AppendByte(stmt.ByteAt(i))
+		i += 1
+	}
+	sb.Build()
+}
+
+fun ParseAsmStmt(norm: String) -> ParsedAsmStmt {
+	let n = norm.Len()
+	var sp = 0
+	for sp < n && norm.ByteAt(sp) != b' ' { sp += 1 }
+	let mn = norm.Slice(0, sp)
+	let args: List[String] = []
+	if sp < n {
+		var pos = sp + 1
+		var depth = 0
+		var start = pos
+		for pos <= n {
+			let atEnd = pos == n
+			if !atEnd {
+				let b = norm.ByteAt(pos)
+				if b == b'[' { depth += 1 } else if b == b']' && depth > 0 { depth -= 1 }
+			}
+			if atEnd || (depth == 0 && norm.ByteAt(pos) == b',') {
+				var a = start
+				var b = pos
+				for a < b && norm.ByteAt(a) == b' ' { a += 1 }
+				for b > a && norm.ByteAt(b - 1) == b' ' { b -= 1 }
+				if b > a { args.Push(norm.Slice(a, b)) }
+				start = pos + 1
+			}
+			pos += 1
+		}
+	}
+	ParsedAsmStmt{ mnemonic: mn; args: args }
+}
+
+fun ParseAsmImm(raw: String) -> ?I64 {
+	var s = raw
+	if s.StartsWith("#") { s = s.Slice(1, s.Len()) }
+	var neg = false
+	if s.StartsWith("-") {
+		neg = true
+		s = s.Slice(1, s.Len())
+	}
+	let v = ParseRawAsmInt(s)
+	if v < 0 { return .None }
+	if neg { .Some(0 - v) } else { .Some(v) }
+}
+
+fun X64GprName(r: I64) -> String {
+	if r == REG_RAX { return "rax" }
+	if r == REG_RCX { return "rcx" }
+	if r == REG_RDX { return "rdx" }
+	if r == REG_RBX { return "rbx" }
+	if r == REG_RSP { return "rsp" }
+	if r == REG_RBP { return "rbp" }
+	if r == REG_RSI { return "rsi" }
+	if r == REG_RDI { return "rdi" }
+	if r == REG_R8 { return "r8" }
+	if r == REG_R9 { return "r9" }
+	if r == REG_R10 { return "r10" }
+	if r == REG_R11 { return "r11" }
+	if r == REG_R12 { return "r12" }
+	if r == REG_R13 { return "r13" }
+	if r == REG_R14 { return "r14" }
+	if r == REG_R15 { return "r15" }
+	""
+}
+
+fun X64Gpr32Name(r: I64) -> String {
+	if r == REG_RAX { return "eax" }
+	if r == REG_RCX { return "ecx" }
+	if r == REG_RDX { return "edx" }
+	if r == REG_RBX { return "ebx" }
+	if r == REG_RSI { return "esi" }
+	if r == REG_RDI { return "edi" }
+	if r == REG_R8 { return "r8d" }
+	if r == REG_R9 { return "r9d" }
+	if r == REG_R10 { return "r10d" }
+	if r == REG_R11 { return "r11d" }
+	if r == REG_R12 { return "r12d" }
+	if r == REG_R13 { return "r13d" }
+	if r == REG_R14 { return "r14d" }
+	if r == REG_R15 { return "r15d" }
+	""
+}
+
+fun ParseX64GprName(s: String) -> I64 {
+	if s == "rax" || s == "eax" { return REG_RAX }
+	if s == "rcx" || s == "ecx" { return REG_RCX }
+	if s == "rdx" || s == "edx" { return REG_RDX }
+	if s == "rbx" || s == "ebx" { return REG_RBX }
+	if s == "rsp" || s == "esp" { return REG_RSP }
+	if s == "rbp" || s == "ebp" { return REG_RBP }
+	if s == "rsi" || s == "esi" { return REG_RSI }
+	if s == "rdi" || s == "edi" { return REG_RDI }
+	if s == "r8" || s == "r8d" { return REG_R8 }
+	if s == "r9" || s == "r9d" { return REG_R9 }
+	if s == "r10" || s == "r10d" { return REG_R10 }
+	if s == "r11" || s == "r11d" { return REG_R11 }
+	if s == "r12" || s == "r12d" { return REG_R12 }
+	if s == "r13" || s == "r13d" { return REG_R13 }
+	if s == "r14" || s == "r14d" { return REG_R14 }
+	if s == "r15" || s == "r15d" { return REG_R15 }
+	-1
+}
+
+fun ParseArm64GprName(s: String) -> I64 {
+	if s == "xzr" || s == "wzr" { return 31 }
+	if (s.StartsWith("x") || s.StartsWith("w")) && s.Len() >= 2 && s.Len() <= 3 {
+		let v = ParseRawAsmInt(s.Slice(1, s.Len()))
+		if v >= 0 && v <= 30 { return v }
+	}
+	-1
+}
+
+fun ParseRvGprName(s: String) -> I64 {
+	if s == "zero" || s == "x0" { return 0 }
+	if s == "ra" || s == "x1" { return 1 }
+	if s == "sp" || s == "x2" { return 2 }
+	if s == "t0" { return 5 }
+	if s == "t1" { return 6 }
+	if s == "t2" { return 7 }
+	if s == "t3" { return 28 }
+	if s == "t4" { return 29 }
+	if s == "t5" { return 30 }
+	if s == "t6" { return 31 }
+	if s.StartsWith("a") && s.Len() == 2 {
+		let v = ParseRawAsmInt(s.Slice(1, 2))
+		if v >= 0 && v <= 7 { return 10 + v }
+	}
+	if s.StartsWith("x") && s.Len() >= 2 && s.Len() <= 3 {
+		let v = ParseRawAsmInt(s.Slice(1, s.Len()))
+		if v >= 0 && v <= 31 { return v }
+	}
+	-1
+}
+
+fun ParseLaGprName(raw: String) -> I64 {
+	let s = if raw.StartsWith("$") { raw.Slice(1, raw.Len()) } else { raw }
+	if s == "zero" || s == "r0" { return LA_ZERO }
+	if s == "t0" { return LA_T0 }
+	if s == "t1" { return LA_T1 }
+	if s == "t2" { return LA_T2 }
+	if s == "t3" { return LA_T3 }
+	if s == "t4" { return LA_T4 }
+	if s == "t5" { return LA_T5 }
+	if s == "t6" { return LA_T6 }
+	if s == "t7" { return LA_T7 }
+	if s == "t8" { return LA_T8 }
+	if s.StartsWith("a") && s.Len() == 2 {
+		let v = ParseRawAsmInt(s.Slice(1, 2))
+		if v >= 0 && v <= 7 { return 4 + v }
+	}
+	if s.StartsWith("r") && s.Len() >= 2 && s.Len() <= 3 {
+		let v = ParseRawAsmInt(s.Slice(1, s.Len()))
+		if v >= 0 && v <= 31 { return v }
+	}
+	-1
 }
 
 fun ParseRawAsmInt(tok: String) -> I64 {

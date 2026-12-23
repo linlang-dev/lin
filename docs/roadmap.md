@@ -116,7 +116,7 @@
 ## 后续规划
 
 - [x] 包版本约束与依赖求解增强：支持复合区间约束（如 `>=1.2.0, <1.5.0`）、排除/跳过指定坏版本（如 `!=1.2.4`）、跨主版本（如 `^1.0.0 || ^2.0.0`），以及多包菱形依赖冲突的交集/回溯求解（如 PubGrub 或 MVS）
-- [ ] 内嵌汇编独立语法 `asm [(...)] { ... }` 与 `@Naked`：**Phase 1 + `@Naked` 已完成（[x]）**——`asm` 升级为硬关键字（后端 `.asm` 已重命名为 `.assem`）；支持 `asm { ... }` 与 `asm("memory") { ... }` 花括号平衡原始文本块（换行/`;` 分隔、`//` 注释、默认 `volatile`、须在 `unsafe` 内、跨平台 `@When` 分支不触发词法报错、复用受控指令表与 `.byte`/`.hword`/`.word`），已迁移 `core.arch`；`@Naked`（隐含 `@NoGC`/`@Unsafe`、零序言/尾声/隐式 `ret`、仅允许单 `asm { ... }` 块，可组合 `@Section`）。**Phase 2 待做**：`${x}` 占位符、操作数（`x`/`var x`/`out x` 接入寄存器分配器）、完整 clobber（`"cc"`/`"rcx"`）、选项 `.Pure`/`.NoReturn`
+- [x] 内嵌汇编独立语法 `asm [(...)] { ... }` 与 `@Naked`：Phase 1 + `@Naked`（`asm` 硬关键字、花括号平衡原始文本块、受控指令表与 `.byte`/`.hword`/`.word`、迁移 `core.arch`、`@Naked` 零序言/尾声）；Phase 2（`${x}` 占位符、`x`/`var x`/`out x` 寄存器操作数分配与防循环覆盖加载、`"memory"`/`"cc"`/架构寄存器 clobber、callee-saved 自动保存恢复、`.Pure`/`.NoReturn` 选项，以及 x86_64/ARM64/RV64/LA64 寄存器与访存指令编码）
 - [x] 高价值底层逃生舱补齐：`@Packed`（取消 `struct` 字段间 padding）、`@Used`（禁止 DCE 裁剪未直接引用的全局/函数符号）、`@Union`（无标签联合体，读取字段须在 `unsafe` 内）、`core.mem.Uninit[T]()`（跳过大栈缓冲清零，`unsafe` 且仅限不含 GC 指针的纯值类型）、`core.mem.ReadUnaligned`/`WriteUnaligned` 与 `core.mem.BitCast[To, From]`（编译期校验等宽按位重解释）
 - [ ] 按需底层提示与属性：`@Weak`（[x] 弱符号，裸机 ELF `STB_WEAK`）、`@Cold`（[x] 冷路径提示，与 `@Inline` 对称）、`unsafe Unreachable()`（[x]）；`@Extern(..., abi: "...")` 跨 ABI 调用约定（如 `win64`/`sysv64`，涉及寄存器分配器按调用点 clobber 集与 `CFunc`/shadow 栈帧重构，留待独立批次）
 - [x] 诊断体系统一（纯英文 + 稳定分层诊断码）：补齐 `LEX` / `SYN` / `BE` / `IR` / `PKG` 诊断码前缀并统一为 `error[CODE]: <English message>`，将 `syntax` / `sem` / `manifest` 报错全部切换为纯英文（消除中英混杂），更新 `spec.md` / `spec.en.md` 附录与测试断言
