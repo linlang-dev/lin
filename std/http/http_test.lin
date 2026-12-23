@@ -1,9 +1,11 @@
 @file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
 
+import std.crypto
 import std.io
 import std.net
 import std.testing
 import std.time
+import std.tls
 
 struct MockTransport {
 	pub calls: I64
@@ -356,4 +358,308 @@ fun TestHttpResponseStreamReaderAndReadLine(t: ^testing.Test) {
 		.Err(e) => t.Fail("OpenStream raw failed: " + e.ToString())
 	}
 	ioSrv.Join()
+}
+
+@Test
+fun TestHttpClientPoolReuseAndStaleRetry(t: ^testing.Test) {
+	var srv = match Server.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16), ServerOptions{ maxKeepAliveRequests: 10 }) {
+		.Ok(s) => s
+		.Err(e) => { t.Fail("Server.Bind failed: " + e.ToString()); return }
+	}
+	defer { srv.Close() }
+	let baseUrl = "http://" + srv.LocalAddr().ToString()
+
+	// ServeOne accepts ONLY ONE TCP connection; 3 sequential requests succeeding proves Keep-Alive pooling!
+	let oneSrv = spawn {
+		_ = srv.ServeOne((req) => {
+			if req.path == "/close" {
+				var r = Response.Ok("bye")
+				_ = r.SetHeader("Connection", "close")
+				return r
+			}
+			Response.Ok("ok:" + req.path)
+		})
+	}
+
+	var cli = Client.New()
+	defer { cli.Close() }
+	match cli.Get(baseUrl + "/r1") {
+		.Ok(r) => { t.Equal(r.status, 200); t.Equal(r.body, "ok:/r1") }
+		.Err(e) => t.Fail("r1 failed: " + e.ToString())
+	}
+	t.Equal(cli.IdleCount(), 1, "expected 1 idle pooled connection after r1")
+	match cli.Get(baseUrl + "/r2") {
+		.Ok(r) => { t.Equal(r.status, 200); t.Equal(r.body, "ok:/r2") }
+		.Err(e) => t.Fail("r2 failed: " + e.ToString())
+	}
+	t.Equal(cli.IdleCount(), 1, "expected same 1 pooled connection after r2")
+	match cli.Get(baseUrl + "/close") {
+		.Ok(r) => { t.Equal(r.status, 200); t.Equal(r.body, "bye") }
+		.Err(e) => t.Fail("close failed: " + e.ToString())
+	}
+	t.Equal(cli.IdleCount(), 0, "Connection: close response must not return conn to pool")
+	_ = oneSrv.Join()
+
+	// Stale pooled connection auto-retry: first connection drops after 1 req, second accepts fresh retry
+	let retrySrv = spawn {
+		if let .Ok(s1) = srv.listener.Accept() {
+			var c1 = s1
+			let tmp: List[U8] = []
+			_ = c1.Read(tmp, 4096)
+			// Claim keep-alive then immediately close the socket so pooled conn becomes stale
+			let r1 = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nfirst"
+			_ = io.WriteAll[net.TcpStream](var c1, r1.Bytes())
+			c1.Close()
+		}
+		_ = srv.ServeOne((req) => Response.Ok("fresh:" + req.path))
+	}
+	match cli.Get(baseUrl + "/stale1") {
+		.Ok(r) => t.Equal(r.body, "first")
+		.Err(e) => t.Fail("stale1 failed: " + e.ToString())
+	}
+	t.Equal(cli.IdleCount(), 1)
+	// Next GET reuses the now-closed socket, detects EOF/reset, and transparently retries on a fresh socket
+	match cli.Get(baseUrl + "/stale2") {
+		.Ok(r) => t.Equal(r.body, "fresh:/stale2")
+		.Err(e) => t.Fail("stale2 retry failed: " + e.ToString())
+	}
+	cli.CloseIdle()
+	t.Equal(cli.IdleCount(), 0)
+	_ = retrySrv.Join()
+}
+
+@Test
+fun TestHttpSseStreamingReadWrite(t: ^testing.Test) {
+	var srv = match Server.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16), ServerOptions{}) {
+		.Ok(s) => s
+		.Err(e) => { t.Fail("Server.Bind failed: " + e.ToString()); return }
+	}
+	defer { srv.Close() }
+	let url = "http://" + srv.LocalAddr().ToString() + "/events"
+
+	let sseSrv = spawn {
+		_ = srv.ServeOneWithWriter((req, rw) => {
+			if req.path != "/events" {
+				_ = (*rw).WriteResponse(Response.NotFound("nope"))
+				return
+			}
+			var sse = match (*rw).BeginSse() {
+				.Ok(w) => w
+				.Err(_) => return
+			}
+			_ = sse.WriteComment("heartbeat")
+			_ = sse.WriteEvent(SseEvent{
+				event: "token"
+				id: "42"
+				retryMs: 1500
+				data: "line1\nline2"
+			})
+			_ = sse.WriteData("[DONE]")
+			sse.Close()
+		})
+	}
+
+	var reader = match OpenSse(Request.New("GET", url)) {
+		.Ok(r) => r
+		.Err(e) => { t.Fail("OpenSse failed: " + e.ToString()); _ = sseSrv.Join(); return }
+	}
+	defer { reader.Close() }
+	t.Equal(reader.Status(), 200)
+	t.Equal(reader.Header("content-type") ?? "", "text/event-stream")
+
+	match reader.Next() {
+		.Ok(.Some(ev)) => {
+			t.Equal(ev.event, "token")
+			t.Equal(ev.id, "42")
+			t.Equal(ev.retryMs, 1500)
+			t.Equal(ev.data, "line1\nline2")
+		}
+		.Ok(.None) => t.Fail("expected first SSE event")
+		.Err(e) => t.Fail("SSE Next 1 failed: " + e.ToString())
+	}
+	match reader.Next() {
+		.Ok(.Some(ev)) => {
+			t.Equal(ev.event, "")
+			t.Equal(ev.id, "42")
+			t.Equal(ev.data, "[DONE]")
+		}
+		.Ok(.None) => t.Fail("expected second SSE event")
+		.Err(e) => t.Fail("SSE Next 2 failed: " + e.ToString())
+	}
+	match reader.Next() {
+		.Ok(opt) => t.Assert(opt.IsNone(), "expected clean EOF after last SSE event")
+		.Err(e) => t.Fail("SSE Next EOF failed: " + e.ToString())
+	}
+	_ = sseSrv.Join()
+}
+
+@Test
+fun TestHttpUpgradeHijackRawConn(t: ^testing.Test) {
+	var srv = match Server.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16), ServerOptions{}) {
+		.Ok(s) => s
+		.Err(e) => { t.Fail("Server.Bind failed: " + e.ToString()); return }
+	}
+	defer { srv.Close() }
+	let addr = srv.LocalAddr()
+
+	let upgSrv = spawn {
+		_ = srv.ServeOneWithWriter((req, rw) => {
+			if (req.Header("Upgrade") ?? "") != "echo" {
+				_ = (*rw).WriteResponse(Response.New(400, "Bad Request", "expected Upgrade: echo"))
+				return
+			}
+			let hdrs: Map[String, String] = [:]
+			hdrs.Set("Connection", "Upgrade")
+			hdrs.Set("Upgrade", "echo")
+			if let .Err(_) = (*rw).WriteHeader(101, "Switching Protocols", hdrs) { return }
+			let pair = match (*rw).Hijack() {
+				.Ok(p) => p
+				.Err(_) => return
+			}
+			var rawConn = pair.0
+			let buf = pair.1
+			defer { rawConn.Close() }
+			for buf.Len() < 16 {
+				match rawConn.Read(buf, 64) {
+					.Ok(n) => { if n == 0 { break } }
+					.Err(_) => break
+				}
+			}
+			let reply = "HIJACKED:" + String.FromBytes(buf.AsSlice())
+			_ = io.WriteAll[Conn](var rawConn, reply.Bytes())
+		})
+	}
+
+	var tcp = match net.TcpStream.Connect(addr) {
+		.Ok(s) => s
+		.Err(e) => { t.Fail("Connect failed: " + e.ToString()); _ = upgSrv.Join(); return }
+	}
+	defer { tcp.Close() }
+	// Send HTTP Upgrade request AND immediately pipeline 16 raw bytes in the same write to test unread preservation!
+	let reqWire = "GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\nhello-raw-duplex"
+	_ = io.WriteAll[net.TcpStream](var tcp, reqWire.Bytes())
+	let respBytes = match io.ReadAll[net.TcpStream](var tcp) {
+		.Ok(bs) => bs
+		.Err(e) => { t.Fail("ReadAll hijack failed: " + e.ToString()); List[U8].New() }
+	}
+	let respText = String.FromBytes(respBytes.AsSlice())
+	t.Assert(respText.StartsWith("HTTP/1.1 101 Switching Protocols\r\n"), "expected 101 Switching Protocols")
+	t.Assert(respText.Contains("\r\n\r\nHIJACKED:hello-raw-duplex"), "expected hijacked raw duplex echo with unread bytes preserved")
+	_ = upgSrv.Join()
+}
+
+fun TestHttpDerWrap(tag: U8, body: Slice[U8]) -> List[U8] {
+	let n = body.Len()
+	let out = List[U8].WithCapacity(n + 5)
+	out.Push(tag)
+	if n < 128 {
+		out.Push(n as U8)
+	} else if n < 256 {
+		out.Push(0x81u8); out.Push(n as U8)
+	} else {
+		out.Push(0x82u8); out.Push(((n >> 8) & 0xff) as U8); out.Push((n & 0xff) as U8)
+	}
+	for b in body { out.Push(b) }
+	out
+}
+
+fun TestHttpSelfSignedEd25519Cert(seed: Array[U8, 32]) -> List[U8] {
+	let pubKey = crypto.Ed25519PublicKey(seed)
+	let edAlg = TestHttpDerWrap(0x30u8, TestHttpDerWrap(0x06u8, b"\x2b\x65\x70").AsSlice())
+	let ver = TestHttpDerWrap(0xa0u8, TestHttpDerWrap(0x02u8, b"\x02").AsSlice())
+	let serial = TestHttpDerWrap(0x02u8, b"\x01")
+	let cnAtv = List[U8].WithCapacity(24)
+	for b in TestHttpDerWrap(0x06u8, b"\x55\x04\x03") { cnAtv.Push(b) }
+	for b in TestHttpDerWrap(0x0cu8, b"localhost") { cnAtv.Push(b) }
+	let name = TestHttpDerWrap(0x30u8, TestHttpDerWrap(0x31u8, TestHttpDerWrap(0x30u8, cnAtv.AsSlice()).AsSlice()).AsSlice())
+	let valBody = List[U8].WithCapacity(32)
+	for b in TestHttpDerWrap(0x17u8, b"200101000000Z") { valBody.Push(b) }
+	for b in TestHttpDerWrap(0x17u8, b"350101000000Z") { valBody.Push(b) }
+	let validity = TestHttpDerWrap(0x30u8, valBody.AsSlice())
+	let pkBits = List[U8].WithCapacity(33)
+	pkBits.Push(0u8)
+	for b in pubKey { pkBits.Push(b) }
+	let spkiBody = List[U8].WithCapacity(48)
+	for b in edAlg { spkiBody.Push(b) }
+	for b in TestHttpDerWrap(0x03u8, pkBits.AsSlice()) { spkiBody.Push(b) }
+	let spki = TestHttpDerWrap(0x30u8, spkiBody.AsSlice())
+	let bcExtBody = List[U8].WithCapacity(24)
+	for b in TestHttpDerWrap(0x06u8, b"\x55\x1d\x13") { bcExtBody.Push(b) }
+	for b in TestHttpDerWrap(0x04u8, TestHttpDerWrap(0x30u8, TestHttpDerWrap(0x01u8, b"\xff").AsSlice()).AsSlice()) { bcExtBody.Push(b) }
+	let sanExtBody = List[U8].WithCapacity(32)
+	for b in TestHttpDerWrap(0x06u8, b"\x55\x1d\x11") { sanExtBody.Push(b) }
+	for b in TestHttpDerWrap(0x04u8, TestHttpDerWrap(0x30u8, TestHttpDerWrap(0x82u8, b"localhost").AsSlice()).AsSlice()) { sanExtBody.Push(b) }
+	let extsList = List[U8].WithCapacity(64)
+	for b in TestHttpDerWrap(0x30u8, bcExtBody.AsSlice()) { extsList.Push(b) }
+	for b in TestHttpDerWrap(0x30u8, sanExtBody.AsSlice()) { extsList.Push(b) }
+	let exts = TestHttpDerWrap(0xa3u8, TestHttpDerWrap(0x30u8, extsList.AsSlice()).AsSlice())
+	let tbsBody = List[U8].WithCapacity(256)
+	for b in ver { tbsBody.Push(b) }
+	for b in serial { tbsBody.Push(b) }
+	for b in edAlg { tbsBody.Push(b) }
+	for b in name { tbsBody.Push(b) }
+	for b in validity { tbsBody.Push(b) }
+	for b in name { tbsBody.Push(b) }
+	for b in spki { tbsBody.Push(b) }
+	for b in exts { tbsBody.Push(b) }
+	let tbs = TestHttpDerWrap(0x30u8, tbsBody.AsSlice())
+	let sig = crypto.Ed25519Sign(seed, tbs.AsSlice())
+	let sigBits = List[U8].WithCapacity(65)
+	sigBits.Push(0u8)
+	for b in sig { sigBits.Push(b) }
+	let certBody = List[U8].WithCapacity(tbs.Len() + 96)
+	for b in tbs { certBody.Push(b) }
+	for b in edAlg { certBody.Push(b) }
+	for b in TestHttpDerWrap(0x03u8, sigBits.AsSlice()) { certBody.Push(b) }
+	TestHttpDerWrap(0x30u8, certBody.AsSlice())
+}
+
+@Test
+fun TestHttpsServerAndPooledHttpsClient(t: ^testing.Test) {
+	var seed: Array[U8, 32] = Array.Zero()
+	seed[0] = 0x71u8; seed[31] = 0x82u8
+	let certDer = TestHttpSelfSignedEd25519Cert(seed)
+	let rootCert = match crypto.X509Cert.ParseDer(certDer.AsSlice()) {
+		.Ok(c) => c
+		.Err(e) => { t.Fail("ParseDer failed: " + e.message); return }
+	}
+	let tlsSrvCfg = tls.TlsServerConfig{
+		certChainDer: [certDer]
+		privateKey: .Some(.Ed25519(seed))
+		alpn: ["http/1.1"]
+	}
+	var srv = match Server.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16), ServerOptions{
+		maxKeepAliveRequests: 5
+		tlsConfig: .Some(tlsSrvCfg)
+	}) {
+		.Ok(s) => s
+		.Err(e) => { t.Fail("HTTPS Server.Bind failed: " + e.ToString()); return }
+	}
+	defer { srv.Close() }
+	let baseUrl = "https://" + srv.LocalAddr().ToString()
+
+	// ServeOne accepts 1 TLS 1.3 connection; 2 sequential HTTPS requests prove TLS 1.3 server + HTTPS pooling!
+	let httpsSrv = spawn {
+		_ = srv.ServeOne((req) => Response.Ok("https:" + req.path))
+	}
+	let cliOpts = ClientOptions{
+		tlsConfig: .Some(tls.TlsConfig{
+			serverName: "localhost"
+			alpn: ["http/1.1"]
+			customRoots: [rootCert]
+		})
+	}
+	var cli = Client.WithOptions(cliOpts)
+	defer { cli.Close() }
+	match cli.Get(baseUrl + "/one") {
+		.Ok(r) => { t.Equal(r.status, 200); t.Equal(r.body, "https:/one") }
+		.Err(e) => t.Fail("HTTPS /one failed: " + e.ToString())
+	}
+	t.Equal(cli.IdleCount(), 1)
+	match cli.Get(baseUrl + "/two") {
+		.Ok(r) => { t.Equal(r.status, 200); t.Equal(r.body, "https:/two") }
+		.Err(e) => t.Fail("HTTPS /two failed: " + e.ToString())
+	}
+	cli.Close()
+	_ = httpsSrv.Join()
 }

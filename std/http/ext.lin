@@ -1,0 +1,765 @@
+//! HTTP/1.1 streaming extensions: SSE (`SseReader`/`SseWriter`), connection hijacking
+//! (`ResponseWriter`/`Conn` for WebSocket or custom upgrades), and pooled Keep-Alive `Client`.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.io
+import std.net
+import std.time
+
+// --- Raw Upgraded / Hijacked Connection ---
+
+/// Raw TCP or TLS 1.3 connection transferred out of `Server` via `ResponseWriter.Hijack()`.
+pub struct Conn {
+	inner: HttpConn
+}
+
+def Conn {
+	/// Sets the receive timeout on the underlying TCP or TLS connection.
+	pub fun SetReadTimeout(var self, d: time.Duration) {
+		self.inner.SetReadTimeout(d)
+	}
+
+	/// Sets the send timeout on the underlying TCP or TLS connection.
+	pub fun SetWriteTimeout(var self, d: time.Duration) {
+		self.inner.SetWriteTimeout(d)
+	}
+}
+
+def Conn: io.Reader, io.Writer, Close {
+	/// Reads bytes from the underlying TCP or TLS connection.
+	pub fun Read(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		self.inner.Read(buf, max)
+	}
+
+	/// Writes bytes to the underlying TCP or TLS connection.
+	pub fun Write(var self, data: Slice[U8]) -> I64 ! io.IoError {
+		self.inner.Write(data)
+	}
+
+	/// Closes the underlying TCP or TLS connection.
+	pub fun Close(var self) {
+		self.inner.Close()
+	}
+}
+
+// --- Server-Sent Events (WHATWG EventSource) ---
+
+/// Single Server-Sent Event frame (`text/event-stream`).
+pub struct SseEvent {
+	pub event: String = ""
+	pub data: String = ""
+	pub id: String = ""
+	pub retryMs: I64 = -1
+}
+
+/// Server-side SSE stream writer created via `ResponseWriter.BeginSse()`.
+pub struct SseWriter {
+	conn: HttpConn
+	closed: Bool
+}
+
+fun SseContainsNewline(s: String) -> Bool {
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == 10u8 || b == 13u8 { return true }
+		i += 1
+	}
+	false
+}
+
+def SseWriter {
+	/// Serializes and flushes a single `SseEvent` frame immediately to the client.
+	pub fun WriteEvent(var self, ev: SseEvent) -> Unit ! io.IoError {
+		if self.closed {
+			return .Err(io.IoError.New(.BrokenPipe, "http/sse: writer is closed"))
+		}
+		if SseContainsNewline(ev.event) || SseContainsNewline(ev.id) {
+			return .Err(io.IoError.New(.InvalidInput, "http/sse: event or id field must not contain CR/LF"))
+		}
+		let sb = StringBuilder.WithCapacity(ev.data.Len() + ev.event.Len() + ev.id.Len() + 32)
+		if ev.event.Len() > 0 {
+			sb.Append("event: ")
+			sb.Append(ev.event)
+			sb.Append("\n")
+		}
+		if ev.id.Len() > 0 {
+			sb.Append("id: ")
+			sb.Append(ev.id)
+			sb.Append("\n")
+		}
+		if ev.retryMs >= 0 {
+			sb.Append("retry: ")
+			sb.AppendI64(ev.retryMs)
+			sb.Append("\n")
+		}
+		// Split multi-line data into separate `data:` lines per WHATWG EventSource spec
+		let d = ev.data
+		let n = d.Len()
+		if n == 0 {
+			sb.Append("data:\n")
+		} else {
+			var start: I64 = 0
+			var i: I64 = 0
+			for i < n {
+				let b = d.ByteAt(i)
+				if b == 10u8 || b == 13u8 {
+					sb.Append("data: ")
+					sb.Append(d[start..i])
+					sb.Append("\n")
+					if b == 13u8 && i + 1 < n && d.ByteAt(i + 1) == 10u8 {
+						i += 1
+					}
+					start = i + 1
+				}
+				i += 1
+			}
+			sb.Append("data: ")
+			sb.Append(d[start..n])
+			sb.Append("\n")
+		}
+		sb.Append("\n")
+		let wire = sb.Build()
+		io.WriteAll[HttpConn](var self.conn, wire.Bytes())
+	}
+
+	/// Convenience helper that writes a `data`-only SSE event.
+	pub fun WriteData(var self, data: String) -> Unit ! io.IoError {
+		self.WriteEvent(SseEvent{ data: data })
+	}
+
+	/// Writes an SSE comment heartbeat (`: <comment>\n\n`).
+	pub fun WriteComment(var self, comment: String) -> Unit ! io.IoError {
+		if self.closed {
+			return .Err(io.IoError.New(.BrokenPipe, "http/sse: writer is closed"))
+		}
+		if SseContainsNewline(comment) {
+			return .Err(io.IoError.New(.InvalidInput, "http/sse: comment must not contain CR/LF"))
+		}
+		let wire = ": " + comment + "\n\n"
+		io.WriteAll[HttpConn](var self.conn, wire.Bytes())
+	}
+}
+
+def SseWriter: Close {
+	/// Marks the SSE writer closed and closes the underlying connection.
+	pub fun Close(var self) {
+		if self.closed { return }
+		self.closed = true
+		self.conn.Close()
+	}
+}
+
+/// Client-side Server-Sent Events stream reader implementing the WHATWG EventSource framing spec.
+pub struct SseReader {
+	stream: ResponseStream
+	lastEventId: String
+}
+
+fun ParseAsciiNonNegI64(s: String) -> ?I64 {
+	if s.Len() == 0 { return .None }
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b < 48u8 || b > 57u8 { return .None }
+		let d = (b - 48u8) as I64
+		if acc > (I64_MAX - d) / 10 { return .None }
+		acc = acc * 10 + d
+		i += 1
+	}
+	.Some(acc)
+}
+
+fun ContainsNulByte(s: String) -> Bool {
+	var i: I64 = 0
+	for i < s.Len() {
+		if s.ByteAt(i) == 0u8 { return true }
+		i += 1
+	}
+	false
+}
+
+def SseReader {
+	/// Wraps an already-opened `ResponseStream` as an `SseReader`.
+	pub fun FromStream(stream: ResponseStream) -> SseReader {
+		SseReader{ stream: stream; lastEventId: "" }
+	}
+
+	/// Returns the HTTP response status code.
+	pub fun Status(self) -> I64 {
+		self.stream.status
+	}
+
+	/// Looks up an HTTP response header case-insensitively.
+	pub fun Header(self, name: String) -> ?String {
+		self.stream.Header(name)
+	}
+
+	/// Returns the most recently seen `id:` value.
+	pub fun LastEventId(self) -> String {
+		self.lastEventId
+	}
+
+	/// Reads the next complete `SseEvent`, returning `.None` on clean stream EOF.
+	pub fun Next(var self) -> ?SseEvent ! HttpError {
+		var evName = ""
+		let dataLines: List[String] = []
+		var hasData = false
+		var retryMs: I64 = -1
+
+		for true {
+			let lineOpt = try self.stream.ReadLine()
+			let line = match lineOpt {
+				.Some(l) => l
+				.None => return .Ok(.None)
+			}
+			if line.Len() == 0 {
+				if hasData {
+					let sb = StringBuilder.WithCapacity(64)
+					var di: I64 = 0
+					for di < dataLines.Len() {
+						if di > 0 { sb.Append("\n") }
+						sb.Append(dataLines[di])
+						di += 1
+					}
+					return .Ok(.Some(SseEvent{
+						event: evName
+						data: sb.Build()
+						id: self.lastEventId
+						retryMs: retryMs
+					}))
+				}
+				// Reset partial non-data fields on blank line
+				evName = ""
+				retryMs = -1
+				continue
+			}
+			if line.ByteAt(0) == b':' {
+				continue
+			}
+			var colonIdx: I64 = -1
+			var i: I64 = 0
+			for i < line.Len() {
+				if line.ByteAt(i) == b':' {
+					colonIdx = i
+					break
+				}
+				i += 1
+			}
+			let field = if colonIdx >= 0 { line[0..colonIdx] } else { line }
+			var val = ""
+			if colonIdx >= 0 {
+				var vStart = colonIdx + 1
+				if vStart < line.Len() && line.ByteAt(vStart) == b' ' {
+					vStart += 1
+				}
+				val = line[vStart..line.Len()]
+			}
+			if field == "data" {
+				dataLines.Push(val)
+				hasData = true
+			} else if field == "event" {
+				evName = val
+			} else if field == "id" {
+				if !ContainsNulByte(val) {
+					self.lastEventId = val
+				}
+			} else if field == "retry" {
+				if let .Some(ms) = ParseAsciiNonNegI64(val) {
+					retryMs = ms
+				}
+			}
+		}
+		.Ok(.None)
+	}
+}
+
+def SseReader: Close {
+	/// Closes the underlying HTTP/HTTPS stream.
+	pub fun Close(var self) {
+		self.stream.Close()
+	}
+}
+
+/// Opens a Server-Sent Events stream with default `ClientOptions`.
+pub fun OpenSse(req: Request) -> SseReader ! HttpError {
+	OpenSseWith(req, ClientOptions{})
+}
+
+/// Opens a Server-Sent Events stream with explicit `ClientOptions`.
+pub fun OpenSseWith(req: Request, opts: ClientOptions) -> SseReader ! HttpError {
+	var r = req
+	if r.Header("Accept").IsNone() {
+		try r.SetHeader("Accept", "text/event-stream")
+	}
+	let stream = try OpenStreamWith(r, opts)
+	.Ok(SseReader.FromStream(stream))
+}
+
+// --- Low-Level Server ResponseWriter (Streaming / SSE / Upgrade Hijack) ---
+
+/// Low-level HTTP/1.1 server response writer supporting regular responses,
+/// SSE streaming (`BeginSse`), and raw connection hijacking (`Hijack`).
+pub struct ResponseWriter {
+	conn: HttpConn
+	br: ^io.BufReader[HttpConn]
+	reqMethod: String
+	wantKeepAlive: Bool
+	headersWritten: Bool
+	keepAliveOk: Bool
+	hijacked: Bool
+	sseStarted: Bool
+}
+
+def ResponseWriter {
+	/// Writes an HTTP/1.1 status line and custom headers directly to the connection.
+	/// Suitable for streaming responses or `101 Switching Protocols` before calling `Hijack()`.
+	pub fun WriteHeader(var self, status: I64, reason: String, headers: Map[String, String]) -> Unit ! HttpError {
+		if self.hijacked {
+			return .Err(HttpError.New(.Transport, "http: connection already hijacked"))
+		}
+		if self.headersWritten {
+			return .Err(HttpError.New(.Transport, "http: response headers already written"))
+		}
+		if status < 100 || status > 599 {
+			return .Err(HttpError.New(.InvalidStatusLine, "http: status code must be 100..599"))
+		}
+		if !IsValidHeaderValue(reason) {
+			return .Err(HttpError.New(.InvalidStatusLine, "http: invalid reason phrase"))
+		}
+		try ValidateHeaderMap(headers)
+
+		let sb = StringBuilder.WithCapacity(128 + headers.Len() * 32)
+		sb.Append("HTTP/1.1 ")
+		sb.AppendI64(status)
+		sb.Append(" ")
+		sb.Append(reason)
+		sb.Append("\r\n")
+		for k, v in headers {
+			sb.Append(k)
+			sb.Append(": ")
+			sb.Append(v)
+			sb.Append("\r\n")
+		}
+		sb.Append("\r\n")
+		let wire = sb.Build()
+		match io.WriteAll[HttpConn](var self.conn, wire.Bytes()) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(HttpError.FromIo(e))
+		}
+		self.headersWritten = true
+		self.keepAliveOk = false
+		.Ok(.())
+	}
+
+	/// Writes a complete buffered `Response`, preserving Keep-Alive when negotiated.
+	pub fun WriteResponse(var self, resp: Response) -> Unit ! HttpError {
+		if self.hijacked {
+			return .Err(HttpError.New(.Transport, "http: connection already hijacked"))
+		}
+		if self.headersWritten {
+			return .Err(HttpError.New(.Transport, "http: response headers already written"))
+		}
+		let keepAlive = self.wantKeepAlive && !(resp.Header("Connection").IsSome() && AsciiEqCI(resp.Header("Connection") ?? "", "close"))
+		let wire = try resp.FormatWithBody(self.reqMethod != "HEAD", keepAlive)
+		match io.WriteAll[HttpConn](var self.conn, wire.Bytes()) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(HttpError.FromIo(e))
+		}
+		self.headersWritten = true
+		self.keepAliveOk = keepAlive
+		.Ok(.())
+	}
+
+	/// Sends SSE headers (`200 OK`, `Content-Type: text/event-stream`, `Cache-Control: no-cache`,
+	/// `Connection: close`) and returns an `SseWriter` bound to this connection.
+	pub fun BeginSse(var self) -> SseWriter ! HttpError {
+		let hdrs: Map[String, String] = [:]
+		hdrs.Set("Content-Type", "text/event-stream")
+		hdrs.Set("Cache-Control", "no-cache")
+		hdrs.Set("Connection", "close")
+		try self.WriteHeader(200, "OK", hdrs)
+		self.sseStarted = true
+		.Ok(SseWriter{ conn: self.conn; closed: false })
+	}
+
+	/// Transfers ownership of the underlying raw TCP or TLS connection and any unread
+	/// buffered bytes from the HTTP parser to the caller (e.g., for WebSocket Upgrade).
+	/// After `Hijack()` succeeds, `Server` will not close the connection or read further requests.
+	pub fun Hijack(var self) -> struct(Conn, List[U8]) ! HttpError {
+		if self.hijacked {
+			return .Err(HttpError.New(.Transport, "http: connection already hijacked"))
+		}
+		if self.sseStarted {
+			return .Err(HttpError.New(.Transport, "http: cannot hijack after BeginSse"))
+		}
+		let unread: List[U8] = []
+		let buffered = (*self.br).Buffered()
+		if buffered > 0 {
+			_ = (*self.br).Read(unread, buffered)
+		}
+		self.hijacked = true
+		self.keepAliveOk = false
+		.Ok(.(Conn{ inner: self.conn }, unread))
+	}
+}
+
+def ResponseWriter: io.Writer {
+	/// Writes raw body bytes directly to the connection (auto-writing `200 OK` headers if needed).
+	pub fun Write(var self, data: Slice[U8]) -> I64 ! io.IoError {
+		if self.hijacked {
+			return .Err(io.IoError.New(.BrokenPipe, "http: connection already hijacked"))
+		}
+		if !self.headersWritten {
+			let hdrs: Map[String, String] = [:]
+			hdrs.Set("Connection", "close")
+			match self.WriteHeader(200, "OK", hdrs) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(io.IoError.New(e.ioKind ?? .Other, e.ToString()))
+			}
+		}
+		self.conn.Write(data)
+	}
+}
+
+fun ServeConnectionWithWriter(var tcp: net.TcpStream, opts: ServerOptions, handler: (Request, ^ResponseWriter) -> Unit) {
+	var conn = match AcceptServerHttpConn(var tcp, opts) {
+		.Some(c) => c
+		.None => return
+	}
+	var ownsConn = true
+	defer {
+		if ownsConn {
+			conn.Close()
+		}
+	}
+
+	let br = box io.BufReader[HttpConn].New(conn)
+	let maxReqs = if opts.maxKeepAliveRequests > 0 { opts.maxKeepAliveRequests } else { 1 }
+	var count = 0
+	for count < maxReqs {
+		let parsedOpt = match ReadRequestFromBufReader(var *br, opts.maxHeaderBytes, opts.maxBodyBytes, true) {
+			.Ok(r) => r
+			.Err(e) => {
+				if e.kind != .Io {
+					if let .Ok(wire) = ErrorStatusForFraming(e).FormatWithBody(true, false) {
+						_ = io.WriteAll[HttpConn](var conn, wire.Bytes())
+					}
+				}
+				return
+			}
+		}
+		let pair = match parsedOpt {
+			.Some(p) => p
+			.None => return
+		}
+		let req = pair.0
+		let wantKeepAlive = pair.1 && (count + 1 < maxReqs)
+		let rw = box ResponseWriter{
+			conn: conn
+			br: br
+			reqMethod: req.method
+			wantKeepAlive: wantKeepAlive
+			headersWritten: false
+			keepAliveOk: false
+			hijacked: false
+			sseStarted: false
+		}
+		let hRes = recover {
+			handler(req, rw)
+		}
+		if (*rw).hijacked {
+			ownsConn = false
+			return
+		}
+		match hRes {
+			.Ok(_) => {
+				if !(*rw).headersWritten {
+					_ = (*rw).WriteResponse(Response.New(204, "No Content", ""))
+				}
+			}
+			.Err(msg) => {
+				if !(*rw).headersWritten {
+					_ = (*rw).WriteResponse(Response.New(500, "Internal Server Error", "internal error: " + msg + "\n"))
+				}
+				return
+			}
+		}
+		if !(*rw).keepAliveOk { return }
+		count += 1
+	}
+}
+
+def Server {
+	/// Accepts and serves a single connection using a low-level `ResponseWriter` handler
+	/// (supports SSE streaming and `Hijack()` connection upgrades).
+	pub fun ServeOneWithWriter(self, handler: (Request, ^ResponseWriter) -> Unit) -> Unit ! HttpError {
+		let conn = match self.listener.Accept() {
+			.Ok(c) => c
+			.Err(e) => return .Err(HttpError.FromIo(e))
+		}
+		var c = conn
+		ServeConnectionWithWriter(var c, self.opts, handler)
+		.Ok(.())
+	}
+
+	/// Accepts incoming connections in a loop, spawning a panic-isolated task per connection
+	/// using a low-level `ResponseWriter` handler.
+	pub fun ServeWithWriter(self, handler: (Request, ^ResponseWriter) -> Unit) -> Unit ! HttpError {
+		for true {
+			let conn = match self.listener.Accept() {
+				.Ok(c) => c
+				.Err(e) => return .Err(HttpError.FromIo(e))
+			}
+			let opts = self.opts
+			_ = spawn {
+				var c = conn
+				_ = recover {
+					ServeConnectionWithWriter(var c, opts, handler)
+				}
+			}
+		}
+		.Ok(.())
+	}
+}
+
+// --- Pooled HTTP/1.1 & HTTPS Client ---
+
+struct PooledConn {
+	conn: HttpConn
+	br: ^io.BufReader[HttpConn]
+	lastUsed: time.Instant
+}
+
+struct ClientPoolState {
+	idle: Map[String, List[PooledConn]]
+	closed: Bool
+}
+
+/// Reusable, thread-safe HTTP/1.1 & HTTPS (TLS 1.3) client with per-host Keep-Alive connection pooling.
+pub struct Client {
+	pub opts: ClientOptions
+	pool: Mutex[ClientPoolState]
+}
+
+fun IsIdempotentMethod(m: String) -> Bool {
+	m == "GET" || m == "HEAD" || m == "OPTIONS" || m == "PUT" || m == "DELETE"
+}
+
+def Client {
+	/// Creates a pooled HTTP/HTTPS `Client` with default `ClientOptions`.
+	pub fun New() -> Client {
+		Client.WithOptions(ClientOptions{})
+	}
+
+	/// Creates a pooled HTTP/HTTPS `Client` with explicit `ClientOptions`.
+	pub fun WithOptions(opts: ClientOptions) -> Client {
+		let state = Mutex[ClientPoolState].New(ClientPoolState{
+			idle: [:]
+			closed: false
+		})
+		Client{ opts: opts; pool: state }
+	}
+
+	fun AcquirePooled(self, key: String) -> ?PooledConn {
+		let idleTimeoutNs = self.opts.idleTimeout.AsNanos()
+		let expired: List[HttpConn] = []
+		let picked: ?PooledConn = self.pool.With[?PooledConn]((st) => {
+			if (*st).closed {
+				return Option[PooledConn].None
+			}
+			let bucket = match (*st).idle.Get(key) {
+				.Some(b) => b
+				.None => return Option[PooledConn].None
+			}
+			let now = time.Instant.Now()
+			for bucket.Len() > 0 {
+				match bucket.Pop() {
+					.Some(pc) => {
+						let ageNs = now.DurationSince(pc.lastUsed).AsNanos()
+						if idleTimeoutNs > 0 && ageNs > idleTimeoutNs {
+							expired.Push(pc.conn)
+							continue
+						}
+						return Option[PooledConn].Some(pc)
+					}
+					.None => break
+				}
+			}
+			Option[PooledConn].None
+		})
+		for c in expired {
+			var dead = c
+			dead.Close()
+		}
+		picked
+	}
+
+	fun ReleasePooled(self, key: String, pc: PooledConn) {
+		let maxPerHost = self.opts.maxIdlePerHost
+		if maxPerHost <= 0 {
+			var dead = pc.conn
+			dead.Close()
+			return
+		}
+		let kept = self.pool.With((st) => {
+			if (*st).closed {
+				return false
+			}
+			let bucket = match (*st).idle.Get(key) {
+				.Some(b) => b
+				.None => {
+					let nb: List[PooledConn] = []
+					(*st).idle.Set(key, nb)
+					nb
+				}
+			}
+			if bucket.Len() >= maxPerHost {
+				return false
+			}
+			var saved = pc
+			saved.lastUsed = time.Instant.Now()
+			bucket.Push(saved)
+			true
+		})
+		if !kept {
+			var dead = pc.conn
+			dead.Close()
+		}
+	}
+
+	/// Returns the current number of idle Keep-Alive connections held in the pool.
+	pub fun IdleCount(self) -> I64 {
+		self.pool.With((st) => {
+			var total: I64 = 0
+			for _, bucket in (*st).idle {
+				total += bucket.Len()
+			}
+			total
+		})
+	}
+
+	/// Closes and removes all currently idle connections from the pool.
+	pub fun CloseIdle(self) {
+		let toClose: List[HttpConn] = []
+		self.pool.With((st) => {
+			for _, bucket in (*st).idle {
+				for pc in bucket {
+					toClose.Push(pc.conn)
+				}
+				bucket.Clear()
+			}
+		})
+		for c in toClose {
+			var cc = c
+			cc.Close()
+		}
+	}
+
+	/// Executes `req` using a pooled Keep-Alive connection when available, automatically
+	/// retrying once on a fresh connection if a reused idle connection was closed by the server.
+	pub fun Send(self, req: Request) -> Response ! HttpError {
+		let tgt = try ResolveRequestTarget(req)
+		let wantKeepAlive = !(req.Header("Connection").IsSome() && AsciiEqCI(req.Header("Connection") ?? "", "close"))
+		let wire = try BuildWireRequestWithKeepAlive(req.method, tgt.wirePath, tgt.hostHeader, req.headers, req.body, wantKeepAlive)
+
+		var attempt: I64 = 0
+		for attempt < 2 {
+			var fromPool = false
+			var pc = PooledConn{
+				conn: HttpConn{ tcp: .None; tlsConn: .None }
+				br: box io.BufReader[HttpConn].New(HttpConn{ tcp: .None; tlsConn: .None })
+				lastUsed: time.Instant.Now()
+			}
+			if attempt == 0 && wantKeepAlive {
+				if let .Some(reused) = self.AcquirePooled(tgt.poolKey) {
+					pc = reused
+					fromPool = true
+				}
+			}
+			if !fromPool {
+				let fresh = try DialHttpConn(tgt.host, tgt.port, tgt.isHttps, self.opts)
+				pc = PooledConn{
+					conn: fresh
+					br: box io.BufReader[HttpConn].New(fresh)
+					lastUsed: time.Instant.Now()
+				}
+			} else {
+				pc.conn.SetReadTimeout(self.opts.readTimeout)
+				pc.conn.SetWriteTimeout(self.opts.writeTimeout)
+			}
+
+			let wRes = io.WriteAll[HttpConn](var pc.conn, wire.Bytes())
+			match wRes {
+				.Ok(_) => {}
+				.Err(e) => {
+					pc.conn.Close()
+					if fromPool && attempt == 0 {
+						attempt += 1
+						continue
+					}
+					return .Err(HttpError.FromIo(e))
+				}
+			}
+
+			let rRes = ReadResponseWithKeepAlive(var *pc.br, req.method, self.opts.maxHeaderBytes, self.opts.maxBodyBytes, true)
+			match rRes {
+				.Ok(pair) => {
+					let resp = pair.0
+					let canReuse = wantKeepAlive && pair.1 && (*pc.br).Buffered() == 0
+					if canReuse {
+						self.ReleasePooled(tgt.poolKey, pc)
+					} else {
+						pc.conn.Close()
+					}
+					return .Ok(resp)
+				}
+				.Err(e) => {
+					pc.conn.Close()
+					if fromPool && attempt == 0 && IsIdempotentMethod(req.method) && (e.kind == .Io || e.kind == .InvalidStatusLine) {
+						attempt += 1
+						continue
+					}
+					return .Err(e)
+				}
+			}
+		}
+		.Err(HttpError.New(.Io, "http: exhausted connection attempts"))
+	}
+
+	/// Sends a pooled HTTP/HTTPS `GET` request.
+	pub fun Get(self, url: String) -> Response ! HttpError {
+		self.Send(Request.New("GET", url))
+	}
+
+	/// Sends a pooled HTTP/HTTPS `POST` request.
+	pub fun Post(self, url: String, contentType: String, body: String) -> Response ! HttpError {
+		var req = Request.New("POST", url).WithBody(body)
+		if contentType != "" {
+			try req.SetHeader("Content-Type", contentType)
+		}
+		self.Send(req)
+	}
+
+	/// Opens a streaming Server-Sent Events connection using this client's `ClientOptions`.
+	pub fun OpenSse(self, req: Request) -> SseReader ! HttpError {
+		OpenSseWith(req, self.opts)
+	}
+}
+
+def Client: Transport, Close {
+	/// Executes `req` via the pooled client (implements `Transport`).
+	pub fun RoundTrip(var self, req: Request) -> Response ! HttpError {
+		self.Send(req)
+	}
+
+	/// Marks the pool closed and closes all idle connections.
+	pub fun Close(var self) {
+		self.pool.With((st) => {
+			(*st).closed = true
+		})
+		self.CloseIdle()
+	}
+}
