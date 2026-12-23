@@ -443,7 +443,7 @@ Lin 仅允许以下受控隐式转换：
 | `Array[T, N]` | `Slice[T]` | `arr.AsSlice()` | 零拷贝值视图，满足 `@NoGC` |
 | `String` | `?*U8`（`\0` 结尾） | `std.ffi.ToCString(s)` | 堆分配拷贝并追加 `\0`（含 `\0` 或 OOM 返回 `.None`），需 `unsafe std.alloc.Free` |
 | `*U8` / `*CChar` | `String` | `unsafe std.ffi.StringFromC(p)` | 拷贝至 GC 托管 `String` |
-| 标量 | `String` | `x.ToString()` / `I64ToString` | 无隐式 `ToString` |
+| 标量 | `String` | `x.ToString()` / `"${x}"` / `DebugString(x)` | 无隐式 `ToString`（`I64ToString` 已废弃） |
 | `String` | `I64` / `U64` / `F64` | `I64.Parse(s)` 等 | 严格解析返回 `?T`（`std.strings`，不做隐式 `Trim()`） |
 
 ### 5.4 `?.`、`?[i]`、`??` 与 `try`
@@ -694,7 +694,7 @@ SelectArm  = "_" Block
 - 文件级 `@file:Unsafe`、函数级 `@Unsafe` 与包级 `lin.toml` `unsafe = true` 令内部函数体默认处于 `unsafe` 上下文，**不改变对外 API 的安全契约**（调用 `pub fun` 仍安全，调用 `pub unsafe fun` 仍须显式 `unsafe`）。
 - **`unsafe fun`（及 `pub unsafe fun`）** 声明带有前置契约的不安全函数：调用点必须在 `unsafe` 内；**其函数体内部不会自动开启 `unsafe`**，仍须显式使用 `unsafe` 包裹具体危险操作。
 - 以下操作必须在 `unsafe` 内执行（否则报 `SEM040`）：
-  - 调用 `unsafe fun`、`@Extern` 函数、`CFunc[F]` 值，以及 `asm` / `VolatileRead` / `VolatileWrite` / `Char.FromCodeUnchecked`；
+  - 调用 `unsafe fun`、`@Extern` 函数、`CFunc[F]` 值，以及 `asm` / `core.mem.VolatileRead` / `core.mem.VolatileWrite` / `core.hint.Unreachable` / `Char.FromCodeUnchecked`；
   - 读写模块顶层 `unsafe var`；
   - 一元取址 `&lvalue`（禁止对顶层函数使用，亦禁止绕过 `fixed` 对托管堆对象字段/元素取址）；
   - 裸指针解引用 `*p`、自动解引用 `p.field` / `p.Method()`、下标 `p[i]`、指针算术 `p + n` / `p - n` / `p1 - p2 -> ISize`（禁止用于 `*Unit` / `*CVoid`）；
@@ -724,15 +724,15 @@ SelectArm  = "_" Block
 
 - 内嵌汇编使用独立硬关键字语法 `asm [(...)] { ... }`（`Phase 1` 支持 `asm { ... }` 与 `asm("memory") { ... }`；`{ ... }` 为花括号平衡原始文本，换行或 `;` 分隔，支持 `//` 注释，默认 `volatile`，须在 `unsafe` 内 `SEM040`，满足 `@NoGC`，跨平台 `@When` 分支中的非目标架构语法不触发词法错误；按受控指令表直接发射原生机器码，含 `nop`/`pause`/`yield`/`mfence`/`dmb`/`dsb`/`isb`/`fence`/`wfi`/`wfe`/`cpsid i`/`cpsie i`/`cli`/`sti`/`ebreak`/`bkpt`/`mret`/`ret`/`bx lr`、空屏障及 `.byte`/`.hword`/`.word` 原始编码；不支持的汇编文本在编译期报错）。
 - `SizeOf[T]()` 与 `AlignOf[T]()` 为安全、`@NoGC` 的编译期布局原语。
-- `VolatileRead` / `VolatileWrite` 提供易失访存原语（须在 `unsafe` 内调用）。
+- `core.mem.VolatileRead` / `core.mem.VolatileWrite` 提供易失访存原语（须在 `unsafe` 内调用）。
 - `@Align(N)`（`N` 为正 2 的幂，`SEM065`）控制 `struct` 与全局变量对齐；`@Section(".name")`（须以 `.` 开头，`SEM065`）控制段放置；`@Used` 禁止 DCE 裁剪未直接引用的函数/方法/全局变量；`@Packed` 取消 `struct` 字段间 padding 并将默认对齐设为 1（对其未对齐字段取址后通过常规裸指针直接解引用属于 UB，须改用 `core.mem.ReadUnaligned`/`WriteUnaligned`）；`@Union` 声明无标签联合体 `struct`（所有字段偏移为 0、禁止包含 GC 指针或零字段 `SEM042`、字面量最多初始化 1 个字段、不支持 `==`/`!=`、读取字段须在 `unsafe` 内 `SEM040`，写入字段安全）；`@Interrupt("vector")`（`vector` 为 `String`，如 `@Interrupt("SysTick")`、`@Interrupt("IRQ0")`）声明无参无返回且隐含 `@NoGC` 的中断处理函数（`SEM066`）。
 - `core.mem`（零导入叶子模块）提供 `Copy`/`Move`/`Set`/`Zero`/`Equal`（基于 8 字节 `U64` 字循环）、`CheckedAlignUp`/`IsPowerOfTwo`，以及 `unsafe` 底层原语：`Uninit[T]()`（跳过栈槽清零，禁止含 GC 指针的类型 `SEM041`，读取未写字节属 UB）、`BitCast[To, From](val)`（编译期校验 `To` 与 `From` 等宽 `SEM010`）、`ReadUnaligned[T](ptr)` 与 `WriteUnaligned[T](ptr, val)`（按字节读写，适用于未对齐地址或 `@Packed` 字段）。
-- 内建 `Unreachable()` 须在 `unsafe` 内调用（`SEM040`），语义上视为发散表达式（可满足 `@NoReturn` 与分支收敛），降级为 `IrTerm.Unreachable`；实际执行到 `Unreachable()` 属于 UB。
+- `core.hint.Unreachable()` 须在 `unsafe` 内调用（`SEM040`），语义上视为发散表达式（可满足 `@NoReturn` 与分支收敛），降级为 `IrTerm.Unreachable`；实际执行到 `Unreachable()` 属于 UB。
 
 ### 10.5 `@NoGC` 与 `bare` 无运行时模式
 
 - **`@NoGC`（`SEM041`）**：函数/方法级 `@NoGC` 与文件级 `@file:NoGC`（`@Bare`、`@PanicHandler`、`@Interrupt`、`@Naked`、`@Extern` 自动隐含）禁止在函数体内触发 GC 堆分配或调用未标 `@NoGC` 的函数/方法：
-  - 禁止：`box`、闭包、`spawn`、字符串内插、字符串 `+`、GC 集合/映射字面量（`List`/`Set`/`Map`）、`dyn Trait` 装箱、以及 `I64ToString` / `StringBuilder` / `Mutex.New` / `List.Push` / `Map.Set` / `Set.Add` / `Seq` / `String.Chars` 等分配 API。
+  - 禁止：`box`、闭包、`spawn`、字符串内插、字符串 `+`、GC 集合/映射字面量（`List`/`Set`/`Map`）、`dyn Trait` 装箱、以及 `DebugString` / `I64ToString`（已废弃） / `StringBuilder` / `Mutex.New` / `List.Push` / `Map.Set` / `Set.Add` / `Seq` / `String.Chars` 等分配 API。
   - 允许：值类型 `?T` / `T ! E`、`try`、`match`、`defer`、`recover`、`Array[T, N]`、`Slice[T]` 字面量、`b"..."`、静态泛型 `[T]`、`*T`、`core.*`（含 `core.ffi`、`core.alloc`、`core.sort`）与 `std.alloc` 的 `@NoGC` 辅助函数。
 - **`bare` 模式**：包级 `bare = true` / CLI `--bare`（以及 `none` / `freestanding` 裸机目标）自动隐含 `@NoGC`，不链接 GC 与调度器；语义期禁用依赖运行时的 `Print`/`Println`/`Assert`（`SEM065`），禁止依赖非 `bare` 外部包（`PKG010`，`core.*` 自动放行）。
 

@@ -443,7 +443,7 @@ Every valid `expr as T` is a pure value or bit-pattern conversion; it **never ac
 | `Array[T, N]` | `Slice[T]` | `arr.AsSlice()` | Zero-copy view, `@NoGC`-safe |
 | `String` | `?*U8` (NUL-terminated) | `std.ffi.ToCString(s)` | Heap-allocated copy with `\0` (`.None` on `\0` or OOM); free with `unsafe std.alloc.Free` |
 | `*U8` / `*CChar` | `String` | `unsafe std.ffi.StringFromC(p)` | Copies into GC-managed `String` |
-| Scalar | `String` | `x.ToString()` / `I64ToString` | No implicit `ToString` |
+| Scalar | `String` | `x.ToString()` / `"${x}"` / `DebugString(x)` | No implicit `ToString` (`I64ToString` deprecated) |
 | `String` | `I64` / `U64` / `F64` | `I64.Parse(s)`, etc. | Strict parse returning `?T` (`std.strings`, no implicit `Trim()`) |
 
 ### 5.4 `?.`, `?[i]`, `??`, and `try`
@@ -694,7 +694,7 @@ SelectArm  = "_" Block
 - `@file:Unsafe`, `@Unsafe`, and package-level `lin.toml` `unsafe = true` place function bodies inside an unsafe context by default **without altering the external API contract** (`pub fun` remains safe to call; `pub unsafe fun` still requires `unsafe` at the call site).
 - **`unsafe fun` (and `pub unsafe fun`)** declares an unsafe function with caller preconditions: call sites must be inside `unsafe`, while **the body itself is NOT automatically `unsafe`** — hazardous operations inside must still be wrapped explicitly.
 - The following require `unsafe` (`SEM040`):
-  - Calling `unsafe fun`, `@Extern` functions, `CFunc[F]` values, or `asm` / `VolatileRead` / `VolatileWrite` / `Char.FromCodeUnchecked`;
+  - Calling `unsafe fun`, `@Extern` functions, `CFunc[F]` values, or `asm` / `core.mem.VolatileRead` / `core.mem.VolatileWrite` / `core.hint.Unreachable` / `Char.FromCodeUnchecked`;
   - Reading or writing module-level `unsafe var`;
   - Unary address-of `&lvalue` (forbidden on top-level functions and on managed heap object fields/elements bypassing `fixed`);
   - Raw pointer dereference `*p`, auto-deref `p.field` / `p.Method()`, indexing `p[i]`, pointer arithmetic `p + n` / `p - n` / `p1 - p2 -> ISize` (forbidden on `*Unit` / `*CVoid`);
@@ -724,15 +724,15 @@ The following trigger undefined behavior (only reachable when `unsafe` operation
 
 - Inline assembly uses the standalone hard-keyword syntax `asm [(...)] { ... }` (`Phase 1` supports `asm { ... }` and `asm("memory") { ... }`; `{ ... }` is a brace-balanced raw text block, newline or `;` separated, supports `//` comments, defaults to `volatile`, requires `unsafe` `SEM040`, `@NoGC`-safe, and does not trigger lexer errors on foreign-arch syntax inside inactive `@When` branches; emits native instructions from the controlled table including `nop`/`pause`/`yield`/`mfence`/`dmb`/`dsb`/`isb`/`fence`/`wfi`/`wfe`/`cpsid i`/`cpsie i`/`cli`/`sti`/`ebreak`/`bkpt`/`mret`/`ret`/`bx lr`, empty barrier, and raw `.byte`/`.hword`/`.word`; unsupported text is a compile error).
 - `SizeOf[T]()` and `AlignOf[T]()` are safe, `@NoGC` compile-time layout primitives.
-- `VolatileRead` / `VolatileWrite` perform volatile memory access (require `unsafe`).
+- `core.mem.VolatileRead` / `core.mem.VolatileWrite` perform volatile memory access (require `unsafe`).
 - `@Align(N)` (`N` positive power of 2, `SEM065`) sets alignment; `@Section(".name")` (must start with `.`, `SEM065`) places symbols in a section; `@Used` prevents DCE pruning of unreferenced functions/methods/globals; `@Packed` removes inter-field padding and sets default alignment to 1 (dereferencing a raw pointer taken to an unaligned field is UB; use `core.mem.ReadUnaligned`/`WriteUnaligned`); `@Union` defines an untagged union `struct` (all fields at offset 0, forbids GC pointers or empty structs `SEM042`, literal initializes at most 1 field, no `==`/`!=`, reading a field requires `unsafe` `SEM040`, writing is safe); `@Interrupt("vector")` (`String`, e.g., `@Interrupt("SysTick")`, `@Interrupt("IRQ0")`) marks a `() -> Unit` interrupt handler implying `@NoGC` (`SEM066`).
 - `core.mem` (a zero-import leaf module) provides `Copy`/`Move`/`Set`/`Zero`/`Equal` (8-byte `U64` word loops), `CheckedAlignUp`/`IsPowerOfTwo`, and `unsafe` low-level primitives: `Uninit[T]()` (skips stack zeroing; rejects types containing GC pointers `SEM041`; reading unwritten bytes is UB), `BitCast[To, From](val)` (compile-time equal-size check `SEM010`), `ReadUnaligned[T](ptr)`, and `WriteUnaligned[T](ptr, val)` (byte-wise load/store for unaligned addresses or `@Packed` fields).
-- Builtin `Unreachable()` must be called inside `unsafe` (`SEM040`), diverges semantically (satisfies `@NoReturn` and branch convergence), and lowers to `IrTerm.Unreachable`; executing it at runtime is UB.
+- `core.hint.Unreachable()` must be called inside `unsafe` (`SEM040`), diverges semantically (satisfies `@NoReturn` and branch convergence), and lowers to `IrTerm.Unreachable`; executing it at runtime is UB.
 
 ### 10.5 `@NoGC` and `bare` Mode
 
 - **`@NoGC` (`SEM041`)**: Function/method `@NoGC` and `@file:NoGC` (implied by `@Bare`, `@PanicHandler`, `@Interrupt`, `@Naked`, `@Extern`) forbid GC heap allocations and calling non-`@NoGC` functions/methods:
-  - Forbidden: `box`, closures, `spawn`, string interpolation, string `+`, GC collection/map literals (`List`/`Set`/`Map`), `dyn Trait` boxing, and allocating APIs (`I64ToString`, `StringBuilder`, `Mutex.New`, `List.Push`, `Map.Set`, `Set.Add`, `Seq`, `String.Chars`, etc.).
+  - Forbidden: `box`, closures, `spawn`, string interpolation, string `+`, GC collection/map literals (`List`/`Set`/`Map`), `dyn Trait` boxing, and allocating APIs (`DebugString`, deprecated `I64ToString`, `StringBuilder`, `Mutex.New`, `List.Push`, `Map.Set`, `Set.Add`, `Seq`, `String.Chars`, etc.).
   - Allowed: value types `?T` / `T ! E`, `try`, `match`, `defer`, `recover`, `Array[T, N]`, `Slice[T]` literals, `b"..."`, static generics `[T]`, `*T`, `core.*` (including `core.ffi`, `core.alloc`, `core.sort`), and `@NoGC` helpers in `std.alloc`.
 - **`bare` mode**: Package `bare = true` / CLI `--bare` (and `none` / `freestanding` targets) implies `@NoGC`, omits GC and scheduler linking, disables runtime builtins `Print`/`Println`/`Assert` (`SEM065`), and forbids depending on non-`bare` external packages (`PKG010`; `core.*` is always allowed).
 
