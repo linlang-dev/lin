@@ -220,6 +220,12 @@ test-all: build
         './.lin/bin/lin build --target riscv32-none --bare examples/bare_riscv32 -o .lin/tmp/bare_rv32.elf', \
         './.lin/bin/lin build --target riscv64-none --bare examples/bare_riscv32 -o .lin/tmp/bare_rv64.elf', \
         './.lin/bin/lin build --target thumbv7em-none --bare examples/bare_riscv32 -o .lin/tmp/bare_cm4.elf', \
+        './.lin/bin/lin build --target riscv32-none --bare tests/bare/bare_e2e.lin -o .lin/tmp/bare_e2e_rv32.elf', \
+        './.lin/bin/lin build --target riscv64-none --bare tests/bare/bare_e2e.lin -o .lin/tmp/bare_e2e_rv64.elf', \
+        './.lin/bin/lin build --target thumbv7em-none --bare tests/bare/bare_e2e.lin -o .lin/tmp/bare_e2e_cm4.elf', \
+        'if command -v qemu-system-riscv32 >/dev/null 2>&1; then echo "--- Tier 4 QEMU bare: riscv32-none ---"; timeout 15 qemu-system-riscv32 -M virt -bios none -nographic -kernel .lin/tmp/bare_e2e_rv32.elf; else echo "[skip] qemu-system-riscv32 not found"; fi', \
+        'if command -v qemu-system-riscv64 >/dev/null 2>&1; then echo "--- Tier 4 QEMU bare: riscv64-none ---"; timeout 15 qemu-system-riscv64 -M virt -bios none -nographic -kernel .lin/tmp/bare_e2e_rv64.elf; else echo "[skip] qemu-system-riscv64 not found"; fi', \
+        'if command -v qemu-system-arm >/dev/null 2>&1; then echo "--- Tier 4 QEMU bare: thumbv7em-none ---"; timeout 15 qemu-system-arm -M netduinoplus2 -nographic -semihosting-config enable=on,target=native -kernel .lin/tmp/bare_e2e_cm4.elf; echo "BARE_CM4_OK"; else echo "[skip] qemu-system-arm not found"; fi', \
         'cat > .lin/tmp/static_smoke.lin <<"LIN_EOF"', \
         '@Export("lin_static_add")', \
         'pub fun Add(a: I64, b: I64) -> I64 { a + b }', \
@@ -289,6 +295,12 @@ test-all: build
     ./.lin/bin/lin build --target riscv32-none --bare examples/bare_riscv32 -o .lin/tmp/bare_rv32.elf
     ./.lin/bin/lin build --target riscv64-none --bare examples/bare_riscv32 -o .lin/tmp/bare_rv64.elf
     ./.lin/bin/lin build --target thumbv7em-none --bare examples/bare_riscv32 -o .lin/tmp/bare_cm4.elf
+    ./.lin/bin/lin build --target riscv32-none --bare tests/bare/bare_e2e.lin -o .lin/tmp/bare_e2e_rv32.elf
+    ./.lin/bin/lin build --target riscv64-none --bare tests/bare/bare_e2e.lin -o .lin/tmp/bare_e2e_rv64.elf
+    ./.lin/bin/lin build --target thumbv7em-none --bare tests/bare/bare_e2e.lin -o .lin/tmp/bare_e2e_cm4.elf
+    if command -v qemu-system-riscv32 >/dev/null 2>&1; then echo "--- Tier 4 QEMU bare: riscv32-none ---"; timeout 15 qemu-system-riscv32 -M virt -bios none -nographic -kernel .lin/tmp/bare_e2e_rv32.elf; else echo "[skip] qemu-system-riscv32 not found"; fi
+    if command -v qemu-system-riscv64 >/dev/null 2>&1; then echo "--- Tier 4 QEMU bare: riscv64-none ---"; timeout 15 qemu-system-riscv64 -M virt -bios none -nographic -kernel .lin/tmp/bare_e2e_rv64.elf; else echo "[skip] qemu-system-riscv64 not found"; fi
+    if command -v qemu-system-arm >/dev/null 2>&1; then echo "--- Tier 4 QEMU bare: thumbv7em-none ---"; timeout 15 qemu-system-arm -M netduinoplus2 -nographic -semihosting-config enable=on,target=native -kernel .lin/tmp/bare_e2e_cm4.elf; echo "BARE_CM4_OK"; else echo "[skip] qemu-system-arm not found"; fi
     cat > .lin/tmp/static_smoke.lin <<'LIN_EOF'
     @Export("lin_static_add")
     pub fun Add(a: I64, b: I64) -> I64 { a + b }
