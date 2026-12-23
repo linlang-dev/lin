@@ -155,6 +155,7 @@ def SseWriter: Close {
 pub struct SseReader {
 	stream: ResponseStream
 	lastEventId: String
+	firstLine: Bool
 }
 
 fun ParseAsciiNonNegI64(s: String) -> ?I64 {
@@ -184,7 +185,7 @@ fun ContainsNulByte(s: String) -> Bool {
 def SseReader {
 	/// Wraps an already-opened `ResponseStream` as an `SseReader`.
 	pub fun FromStream(stream: ResponseStream) -> SseReader {
-		SseReader{ stream: stream; lastEventId: "" }
+		SseReader{ stream: stream; lastEventId: ""; firstLine: true }
 	}
 
 	/// Returns the HTTP response status code.
@@ -211,9 +212,15 @@ def SseReader {
 
 		for true {
 			let lineOpt = try self.stream.ReadLine()
-			let line = match lineOpt {
+			var line = match lineOpt {
 				.Some(l) => l
 				.None => return .Ok(.None)
+			}
+			if self.firstLine {
+				self.firstLine = false
+				if line.Len() >= 3 && line.ByteAt(0) == 0xefu8 && line.ByteAt(1) == 0xbbu8 && line.ByteAt(2) == 0xbfu8 {
+					line = line[3..line.Len()]
+				}
 			}
 			if line.Len() == 0 {
 				if hasData {
@@ -578,6 +585,9 @@ def Client {
 			for bucket.Len() > 0 {
 				match bucket.Pop() {
 					.Some(pc) => {
+						if bucket.Len() == 0 {
+							_ = (*st).idle.Delete(key)
+						}
 						let ageNs = now.DurationSince(pc.lastUsed).AsNanos()
 						if idleTimeoutNs > 0 && ageNs > idleTimeoutNs {
 							expired.Push(pc.conn)
@@ -587,6 +597,9 @@ def Client {
 					}
 					.None => break
 				}
+			}
+			if bucket.Len() == 0 {
+				_ = (*st).idle.Delete(key)
 			}
 			Option[PooledConn].None
 		})
@@ -649,8 +662,8 @@ def Client {
 				for pc in bucket {
 					toClose.Push(pc.conn)
 				}
-				bucket.Clear()
 			}
+			(*st).idle = [:]
 		})
 		for c in toClose {
 			var cc = c
@@ -659,7 +672,8 @@ def Client {
 	}
 
 	/// Executes `req` using a pooled Keep-Alive connection when available, automatically
-	/// retrying once on a fresh connection if a reused idle connection was closed by the server.
+	/// retrying once on a fresh connection for idempotent requests if a reused idle connection
+	/// was closed by the server.
 	pub fun Send(self, req: Request) -> Response ! HttpError {
 		let tgt = try ResolveRequestTarget(req)
 		let wantKeepAlive = !(req.Header("Connection").IsSome() && AsciiEqCI(req.Header("Connection") ?? "", "close"))
@@ -668,25 +682,22 @@ def Client {
 		var attempt: I64 = 0
 		for attempt < 2 {
 			var fromPool = false
-			var pc = PooledConn{
-				conn: HttpConn{ tcp: .None; tlsConn: .None }
-				br: box io.BufReader[HttpConn].New(HttpConn{ tcp: .None; tlsConn: .None })
-				lastUsed: time.Instant.Now()
-			}
-			if attempt == 0 && wantKeepAlive {
-				if let .Some(reused) = self.AcquirePooled(tgt.poolKey) {
-					pc = reused
+			let reusedOpt = if attempt == 0 && wantKeepAlive { self.AcquirePooled(tgt.poolKey) } else { .None }
+			var pc = match reusedOpt {
+				.Some(reused) => {
 					fromPool = true
+					reused
+				}
+				.None => {
+					let fresh = try DialHttpConn(tgt.host, tgt.port, tgt.isHttps, self.opts)
+					PooledConn{
+						conn: fresh
+						br: box io.BufReader[HttpConn].New(fresh)
+						lastUsed: time.Instant.Now()
+					}
 				}
 			}
-			if !fromPool {
-				let fresh = try DialHttpConn(tgt.host, tgt.port, tgt.isHttps, self.opts)
-				pc = PooledConn{
-					conn: fresh
-					br: box io.BufReader[HttpConn].New(fresh)
-					lastUsed: time.Instant.Now()
-				}
-			} else {
+			if fromPool {
 				pc.conn.SetReadTimeout(self.opts.readTimeout)
 				pc.conn.SetWriteTimeout(self.opts.writeTimeout)
 			}
@@ -696,7 +707,7 @@ def Client {
 				.Ok(_) => {}
 				.Err(e) => {
 					pc.conn.Close()
-					if fromPool && attempt == 0 {
+					if fromPool && attempt == 0 && IsIdempotentMethod(req.method) {
 						attempt += 1
 						continue
 					}
