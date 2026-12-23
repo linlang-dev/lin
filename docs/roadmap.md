@@ -10,7 +10,7 @@
 
 目标：破除新语言在 Coding Agent 中的冷启动与幻觉门槛，深化 `--opt speed` / `--opt size` 后端性能、大工程包级增量编译、可调试性与现代服务标准库能力。
 
-- [ ] **AI-Native 工具链与机器可读闭环**：`lin check` / `lin build` / `lin test` / `lin bench` 统一支持 `--format json`（精确 span、稳定诊断码与结构化修复建议）；基于 `prelude.lin` 与 `core`/`std` 源码自动生成浓缩版 `llms.txt`（零漂移）；内置轻量 `lin mcp`（stdio JSON-RPC MCP Server，暴露 `check` / `test` / `inspect` / `doc` / `targets`）
+- [x] **AI-Native 工具链与机器可读闭环**：`lin check` / `lin build` / `lin test` / `lin bench` / `lin targets` 统一支持 `--format json`（精确 span、稳定诊断码与结构化修复建议）；基于 `prelude.lin` 与 `core`/`std` 源码自动生成浓缩版 `llms.txt`（`lin doc --format llms`，零漂移）；内置轻量 `lin mcp`（stdio JSON-RPC 2.0 MCP Server，暴露 `lin_check` / `lin_test` / `lin_inspect` / `lin_doc` / `lin_targets` / `lin_llms`）
 - [ ] **静态安全护栏与自动修复（`lin audit` & `lin fix`）**：`lin audit` 扫描并输出工程与依赖的 `unsafe` 块、`@Extern` 符号与 `no_libc` 边界审计报告；`lin fix` 一键自动修复机械性告警（未使用导入/变量、可简写模式等）
 - [ ] **`--opt speed` / `--opt size` 中端优化管线升级**：保持 `--opt default` 亚秒级编译不变；扩展 `--opt speed` / `--opt size` 优化能力，落地逃逸分析（未逃逸 `box`/闭包栈上分配）、标量替换（SROA）、循环不变量外提（LICM）、边界检查消除（BCE）与全局寄存器分配升级
 - [ ] **包级 IR 增量编译缓存**：复用 `LINIR003` 二进制编解码，将构建缓存从整产物级下沉到用户包与 `std/*` 依赖包级 IR 粒度，仅重编变更包及其下游依赖，保障大型多包工程秒级迭代
