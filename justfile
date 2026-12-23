@@ -120,9 +120,10 @@ run target: _ensure-bin
 fmt file: _ensure-bin
     {{lin}} fmt -w {{file}}
 
-# 生成官网与离线 API 文档（core + std -> site/docs/）
+# 生成官网与离线 API 文档（core + std -> site/docs/，并同步 site/spec/*.md 供本地 preview-site 预览）
 docs: _ensure-bin
     {{lin}} doc core std --format html --home-url ../index.html -o site/docs
+    node -e "const fs=require('fs');fs.copyFileSync('docs/spec.md','site/spec/spec.zh-CN.md');fs.copyFileSync('docs/spec.en.md','site/spec/spec.en.md');"
 
 # 纯 Native 自举不动点校验（零外部 gcc/linker）：stage1 == stage2 且通过 lin test
 [windows]

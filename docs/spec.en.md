@@ -1,6 +1,6 @@
 # The Lin Programming Language Specification
 
-> **Status**: Draft (Lin `0.20.0`) · **Authoritative**: [spec.md](spec.md) (Chinese) · **English Mirror**: This document  
+> **Status**: Draft (Lin `0.21.0`) · **Authoritative**: [spec.md](spec.md) (Chinese) · **English Mirror**: This document  
 > **Related**: [Design Decisions & Rationale](decisions.md) · [Compiler Architecture](architecture.md) · [Roadmap](roadmap.md)
 
 This specification defines the lexical structure, grammar, and static and runtime semantics of the Lin programming language. It serves as the single reference for compiler implementations, standard library contracts, official documentation, and external tooling (parsers, formatters, LSP servers, and static analyzers). Design rationale and rejected alternatives live in [decisions.md](decisions.md); compiler internals and backend optimizations live in [architecture.md](architecture.md).
@@ -22,7 +22,7 @@ Lin is a statically typed, declarative, locally decidable application-level prog
 - **must / must not**: Mandatory rules; violations are compile-time errors or undefined behavior.
 - **may**: Optional behavior.
 - **Undefined behavior (UB)**: Triggered only by `unsafe` code or violated runtime preconditions; the compiler makes no guarantee about the result.
-- **Implementation note**: Callout blocks document notable behavior or known divergences in the `0.20.0` reference compiler.
+- **Implementation note**: Callout blocks document notable behavior or known divergences in the `0.21.0` reference compiler.
 
 ### 1.3 EBNF Notation
 
@@ -145,16 +145,16 @@ dec_lit     = dec_digit { dec_digit | "_" } .
 bin_lit     = "0b" bin_digits .
 oct_lit     = "0o" oct_digits .
 hex_lit     = "0x" hex_digits .
-int_suffix  = "i8" | "i16" | "i32" | "i64" | "isize"
-            | "u8" | "u16" | "u32" | "u64" | "usize" .
+int_suffix  = "i8" | "i16" | "i32" | "i64" | "i128" | "isize"
+            | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" .
 ```
 
 - Radix prefixes are **strictly lowercase** (`0B`, `0O`, `0X` are lex errors).
 - `0b`, `0o`, and `0x` require at least one valid digit; `_` separators may appear inside digit runs and are ignored.
-- Decimal integers without `.`, `e`, or `E` may carry `f32` or `f64` (e.g., `1f32`), promoting them to float literals. Non-decimal integers cannot take float suffixes.
+- Decimal integers without `.`, `e`, or `E` may carry `f16`, `f32`, or `f64` (e.g., `1f16`, `1f32`), promoting them to float literals. Non-decimal integers cannot take float suffixes.
 - Unsuffixed integer literals default to `I64`; when an explicit integer expected type is present, they adapt to the target type with compile-time range checking.
 
-> **Implementation note (0.20.0)**: `0b` and `0o` check `U64` overflow during lexing; `0x` retains raw text and is checked during semantic analysis/lowering.
+> **Implementation note (0.21.0)**: `0b` and `0o` check `U128` (128-bit) overflow during lexing; `0x` and decimal literals retain raw text and are range-checked up to 128-bit during semantic analysis/lowering.
 
 #### 2.7.2 Floating-Point Literals
 
@@ -165,7 +165,7 @@ dec_float     = dec_lit "." dec_digits [ dec_exponent ]
 dec_exponent  = ( "e" | "E" ) [ "+" | "-" ] dec_digits .
 hex_float     = "0x" hex_digits [ "." hex_digits ] bin_exponent .
 bin_exponent  = ( "p" | "P" ) [ "+" | "-" ] dec_digits .
-float_suffix  = "f32" | "f64" .
+float_suffix  = "f16" | "f32" | "f64" .
 ```
 
 - A decimal point `.` must be followed immediately by a digit, so `1.` lexes as `1` `.` and `1..2` lexes as `1` `..` `2`.
@@ -295,9 +295,9 @@ Thus `?T ! E` parses as `(?T) ! E`, `T ! ?E` as `T ! (?E)`, and `(A) -> B ! C` a
 ### 4.2 Primitive Scalars and `Unit`
 
 - **Boolean**: `Bool` (`true`, `false`).
-- **Signed integers**: `I8`, `I16`, `I32`, `I64`, `ISize` (pointer width, 32 or 64 bits); each provides built-in associated constants `MIN` and `MAX` (e.g. `I64.MAX`, `ISize.MIN`).
-- **Unsigned integers**: `U8`, `U16`, `U32`, `U64`, `USize` (pointer width, 32 or 64 bits); each provides built-in associated constants `MIN` and `MAX` (e.g. `U64.MAX`, `USize.MAX`).
-- **Floating-point**: `F32` (IEEE-754 binary32), `F64` (IEEE-754 binary64); each provides built-in associated constants `MIN`, `MAX`, and `EPSILON`.
+- **Signed integers**: `I8`, `I16`, `I32`, `I64`, `I128` (16 bytes, 8-byte aligned; provides `@NoGC` `FromParts(lo: U64, hi: I64) -> I128`, `Low() -> U64`, `High() -> I64`), `ISize` (pointer width, 32 or 64 bits); each provides built-in associated constants `MIN` and `MAX` (e.g. `I64.MAX`, `I128.MIN`, `ISize.MIN`).
+- **Unsigned integers**: `U8`, `U16`, `U32`, `U64`, `U128` (16 bytes, 8-byte aligned; provides `@NoGC` `FromParts(lo: U64, hi: U64) -> U128`, `Low() -> U64`, `High() -> U64`), `USize` (pointer width, 32 or 64 bits); each provides built-in associated constants `MIN` and `MAX` (e.g. `U64.MAX`, `U128.MAX`, `USize.MAX`).
+- **Floating-point**: `F16` (IEEE-754 binary16 half-precision, 2 bytes; provides `@NoGC` `FromBits(U16) -> F16` and `ToBits() -> U16`), `F32` (IEEE-754 binary32), `F64` (IEEE-754 binary64); each provides built-in associated constants `MIN`, `MAX`, and `EPSILON`.
 - **Character**: `Char` (32-bit Unicode scalar value).
 - **Unit**: `Unit` (sole value `.()` / `.{}`).
 - **C ABI types** (`core.ffi`): `CVoid`, `CChar`, `CShort`, `CUShort`, `CInt`, `CUInt`, `CLong`, `CULong`, `CLongLong`, `CULongLong`, `CSize`, `CSSize` (mapped to native target ABI width).
@@ -339,7 +339,7 @@ TupleVariant = "(" [ Type { "," Type } [ "," ] ] ")" .
 ```
 
 - Supports unit variants (`Quit`), tuple variants (`Resize(I64, I64)`), and struct variants (`Click { x: I64; y: I64 = 0 }`, with optional defaults).
-- **Fieldless integer-backed enums**: `enum(U32) FileMode { Read = 1; Write = 2 }`. Discriminants auto-increment from `0` and must be compile-time constants within range and unique (`SEM075`). Generic parameters and payloads are forbidden when a base type is specified. Extract via `mode as U32`; construct safely via the compiler-generated `E.FromRaw(n: Int) -> ?E`.
+- **Fieldless integer-backed enums**: `enum(U32) FileMode { Read = 1; Write = 2 }`. The underlying integer type must be 64-bit or smaller (`enum(I128)` and `enum(U128)` are rejected with `SEM075`). Discriminants auto-increment from `0` and must be compile-time constants within range and unique (`SEM075`). Generic parameters and payloads are forbidden when a base type is specified. Extract via `mode as U32`; construct safely via the compiler-generated `E.FromRaw(n: Int) -> ?E`.
 - Enums whose payloads all support equality automatically support `==` and `!=`.
 
 ### 4.6 Arrays `Array[T, N]` and Slices `Slice[T]`
@@ -423,7 +423,7 @@ Every valid `expr as T` is a pure value or bit-pattern conversion; it **never ac
 
 | Source | Target | Form | Notes |
 |---|---|---|---|
-| Numeric scalar (fixed-width int / `ISize` / `USize` / C int / `F32` / `F64`) | Numeric scalar | `x as T` | Two's-complement truncation/extension and IEEE-754 rounding |
+| Numeric scalar (fixed-width int incl. `I128`/`U128` / `ISize` / `USize` / C int / `F16` / `F32` / `F64`) | Numeric scalar | `x as T` | Two's-complement truncation/extension and single-rounded IEEE-754 rounding (`F64 <-> F16` without double rounding) |
 | `Bool` | Integer (`<Int>`) | `b as T` | `false -> 0`, `true -> 1` (any integer type, e.g. `I64`, `U8`) |
 | Integer (`<Int>`) | `Bool` | **Forbidden** | Write `x != 0` (`SEM050`) |
 | `Char` | Integer (`<Int>`) | `c as T` | Reads `U32` Unicode scalar value and truncates/zero-extends (e.g. `U32`, `I64`, `U8`) |
@@ -715,15 +715,15 @@ The following trigger undefined behavior (only reachable when `unsafe` operation
 
 ### 10.3 C FFI and FFI-Safe Types
 
-- `@Extern("symbol", lib: "...")` declares an external C symbol and optional library; implies `@NoGC` and caller-side `unsafe`.
-- `@Export("symbol")` exports a C-visible symbol (the symbol name must be pure ASCII); forbidden on generic functions, `def` methods, bodyless functions, or combined with `@Extern` (`SEM060`).
-- `@ReprC` applies to `struct` (all fields must be FFI-safe) and fieldless `enum(Int)` (must declare an integer base type); otherwise `SEM042`.
-- **FFI-safe types**: fixed-width integers/`ISize`/`USize`/`core.ffi` C integers, `F32`/`F64`, `Bool`, `Unit`/`CVoid`, `*T`, `?*T`, `CFunc[F]`, `?CFunc[F]`, `@ReprC struct`, `@ReprC enum(Int)` (e.g., `std.ffi.GcHandle`), and `Array[T, N]` of FFI-safe elements. Non-FFI-safe types in `@Extern`/`@Export` signatures, C varargs, or exported globals report `SEM043`.
+- `@Extern("symbol", lib: "...", abi: "...")` declares an external C symbol, optional library, and optional calling convention (`abi` accepts `""` / `"c"` for the target's default C ABI, and `"win64"` / `"sysv64"` for cross-ABI calls on `x86_64`; unknown `abi` reports `SEM044`, `"win64"` / `"sysv64"` on non-`x86_64` reports `SEM065`); implies `@NoGC` and caller-side `unsafe`.
+- `@Export("symbol", abi: "...")` exports a C-visible symbol (the symbol name must be pure ASCII; `abi` follows the same rules as `@Extern`); forbidden on generic functions, `def` methods, bodyless functions, or combined with `@Extern` (`SEM060`).
+- `@ReprC` applies to `struct` (all fields must be FFI-safe) and fieldless `enum(Int)` (must declare a 64-bit or smaller integer base type); otherwise `SEM042`.
+- **FFI-safe types**: 64-bit or smaller fixed-width integers (`I8`–`I64`, `U8`–`U64`)/`ISize`/`USize`/`core.ffi` C integers, `F32`/`F64`, `Bool`, `Unit`/`CVoid`, `*T`, `?*T`, `CFunc[F]`, `?CFunc[F]`, `@ReprC struct`, `@ReprC enum(Int)` (e.g., `std.ffi.GcHandle`), and `Array[T, N]` of FFI-safe elements. **`F16`, `I128`, and `U128` are NOT FFI-safe** (C compilers and platforms do not agree on register ABIs for `_Float16`/`__fp16` and `__int128`): pass `U16` bits (`ToBits`/`FromBits`), a `@ReprC struct { lo: U64; hi: U64 }` (`FromParts`/`Low`/`High`), or pointers `*F16`/`*I128`/`*U128` across FFI boundaries. Non-FFI-safe types in `@Extern`/`@Export` signatures, C varargs, or exported globals report `SEM043` (`SEM042` inside `@ReprC struct`).
 
 ### 10.4 Inline Assembly and Low-Level Primitives
 
-- Inline assembly uses the standalone hard-keyword syntax `asm [(items...)] { ... }`: `{ ... }` is a brace-balanced raw text block, newline or `;` separated, supports `//` comments, defaults to `volatile`, requires `unsafe` (`SEM040`), is `@NoGC`-safe, and does not trigger lexer errors on foreign-arch syntax inside inactive `@When` branches. Parenthesized items support comma-separated operands (input `x`, in-out `var x`, output `out x`; integer/`Bool`/`Char`/pointer types; `var`/`out` require mutable bindings `SEM016`; referenced as `${x}` in the body and allocated to physical registers), clobber strings (`"memory"`, `"cc"`, and architecture register names), and options `.Pure` (cannot combine with `"memory"`, `SEM044`) and `.NoReturn` (diverging expression satisfying `@NoReturn`). Native machine code is emitted directly from the controlled instruction table (barriers/system ops, x86_64/ARM64/RV64/LA64 register & memory ops, and raw `.byte`/`.hword`/`.word`; unsupported text reports `BE002`).
-- `SizeOf[T]()` and `AlignOf[T]()` are safe, `@NoGC` compile-time layout primitives.
+- Inline assembly uses the standalone hard-keyword syntax `asm [(items...)] { ... }`: `{ ... }` is a brace-balanced raw text block, newline or `;` separated, supports `//` comments, defaults to `volatile`, requires `unsafe` (`SEM040`), is `@NoGC`-safe, and does not trigger lexer errors on foreign-arch syntax inside inactive `@When` branches. Parenthesized items support comma-separated operands (input `x`, in-out `var x`, output `out x`; integer/`Bool`/`Char`/pointer/`CFunc` types; `var`/`out` require mutable bindings `SEM016`; referenced as `${x}` in the body and allocated to physical registers), clobber strings (`"memory"`, `"cc"`, and architecture register names), and options `.Pure` (cannot combine with `"memory"`, `SEM044`) and `.NoReturn` (diverging expression satisfying `@NoReturn`). Native machine code is emitted directly from the controlled instruction table (barriers/system ops, x86_64/ARM64/RV64/LA64 register, shift, timer & memory ops, and raw `.byte`/`.hword`/`.word`; MCU bare-metal backends `riscv32-none`/`riscv64-none`/`thumbv7em-none` currently support operand-free ops and raw directives; unsupported text or operands report `BE002`).
+- `SizeOf[T]()`, `AlignOf[T]()`, `OffsetOf[T]("field") -> I64`, and `TypeId[T]() -> U64` are safe, `@NoGC` compile-time layout and type-identity primitives (`TypeName[T]() -> String` returns the human-readable type name).
 - `core.mem.VolatileRead` / `core.mem.VolatileWrite` perform volatile memory access (require `unsafe`).
 - `@Align(N)` (`N` positive power of 2, `SEM065`) sets alignment; `@Section(".name")` (must start with `.`, `SEM065`) places symbols in a section; `@Used` prevents DCE pruning of unreferenced functions/methods/globals; `@Packed` removes inter-field padding and sets default alignment to 1 (dereferencing a raw pointer taken to an unaligned field is UB; use `core.mem.ReadUnaligned`/`WriteUnaligned`); `@Union` defines an untagged union `struct` (all fields at offset 0, forbids GC pointers or empty structs `SEM042`, literal initializes at most 1 field, no `==`/`!=`, reading a field requires `unsafe` `SEM040`, writing is safe); `@Interrupt("vector")` (`String`, e.g., `@Interrupt("SysTick")`, `@Interrupt("IRQ0")`) marks a `() -> Unit` interrupt handler implying `@NoGC` (`SEM066`).
 - `core.mem` (a zero-import leaf module) provides `Copy`/`Move`/`Set`/`Zero`/`Equal` (8-byte `U64` word loops), `CheckedAlignUp`/`IsPowerOfTwo`, and `unsafe` low-level primitives: `Uninit[T]()` (skips stack zeroing; rejects types containing GC pointers `SEM041`; reading unwritten bytes is UB), `BitCast[To, From](val)` (compile-time equal-size check `SEM010`), `ReadUnaligned[T](ptr)`, and `WriteUnaligned[T](ptr, val)` (byte-wise load/store for unaligned addresses or `@Packed` fields).
@@ -734,7 +734,7 @@ The following trigger undefined behavior (only reachable when `unsafe` operation
 - **`@NoGC` (`SEM041`)**: Function/method `@NoGC` and `@file:NoGC` (implied by `@Bare`, `@PanicHandler`, `@Interrupt`, `@Naked`, `@Extern`) forbid GC heap allocations and calling non-`@NoGC` functions/methods:
   - Forbidden: `box`, closures, `spawn`, string interpolation, string `+`, GC collection/map literals (`List`/`Set`/`Map`), `dyn Trait` boxing, and allocating APIs (`DebugString`, deprecated `I64ToString`, `StringBuilder`, `Mutex.New`, `List.Push`, `Map.Set`, `Set.Add`, `Seq`, `String.Chars`, etc.).
   - Allowed: value types `?T` / `T ! E`, `try`, `match`, `defer`, `recover`, `Array[T, N]`, `Slice[T]` literals, `b"..."`, static generics `[T]`, `*T`, `core.*` (including `core.ffi`, `core.alloc`, `core.sort`), and `@NoGC` helpers in `std.alloc`.
-- **`bare` mode**: Package `bare = true` / CLI `--bare` (and `none` / `freestanding` targets) implies `@NoGC`, omits GC and scheduler linking, disables runtime builtins `Print`/`Println`/`Assert` (`SEM065`), and forbids depending on non-`bare` external packages (`PKG010`; `core.*` is always allowed).
+- **`bare` mode**: Package `bare = true` / CLI `--bare` (and `*-none` / `freestanding` bare-metal and `*-uefi` firmware targets) implies `@NoGC`, omits GC and scheduler linking, disables runtime builtins `Print`/`Println`/`Assert` (`SEM065`), and forbids depending on non-`bare` external packages (`PKG010`; `core.*` is always allowed).
 
 ---
 
@@ -755,7 +755,7 @@ AttrArg  = [ ident ":" ] Expr .
 - Annotating a `struct` with `@Attribute` defines a custom attribute (`Attribute` is a built-in `struct` with optional fields `targets: Slice[AttrTarget] = [.All]` and `allowMultiple: Bool = false`, e.g., `@Attribute(targets: [.Func])`). Custom attribute fields must be compile-time constant scalars, `String`, fieldless `enum`, or slices thereof (`SEM045`); field defaults distinguish optional fields.
 - `AttrTarget` variants: `All`, `Struct`, `Enum`, `Trait`, `Def`, `Func`, `Method`, `Field`, `Const`, `GlobalVar`, `TypeAlias`, `Param`.
 
-### 11.2 Built-in Attributes (21)
+### 11.2 Built-in Attributes (29)
 
 | Attribute | Targets | Repeatable | Description |
 |---|---|:---:|---|
@@ -772,8 +772,8 @@ AttrArg  = [ ident ":" ] Expr .
 | `@TailRec` | `Func`, `Method` | No | Guaranteed self-tail-recursion: statically requires all self-calls to be in tail position with no `var` parameters or `defer`/`recover` (otherwise `SEM066`), and unconditionally lowers them to an O(1)-stack loop in IR even under `--opt=none` |
 | `@Weak` | `Func`, `Method`, `GlobalVar` | No | Weak symbol (emits `STB_WEAK` in bare-metal ELF32/ELF64 `.symtab`, ELF64 `.dynsym`, and `.a` archives; metadata-only on PE/Mach-O/WASM/JS) |
 | `@Deprecated(message: String = "")` | `Struct`, `Enum`, `Trait`, `Func`, `Method`, `Field`, `Const`, `GlobalVar`, `TypeAlias` | No | Marks deprecated; references emit `WARN003` |
-| `@Export(symbol: String = "")` | `Func`, `Method`, `GlobalVar` | No | Exports a C ABI symbol (`SEM060`) |
-| `@Extern(symbol: String = "", lib: String = "")` | `Func`, `Method`, `GlobalVar` | No | Declares external C symbol and library; implies `@NoGC` and caller `unsafe` |
+| `@Export(symbol: String = "", abi: String = "")` | `Func`, `Method`, `GlobalVar` | No | Exports a C ABI symbol with optional `"c"` / `"win64"` / `"sysv64"` calling convention (`SEM060` / `SEM044` / `SEM065`) |
+| `@Extern(symbol: String = "", lib: String = "", abi: String = "")` | `Func`, `Method`, `GlobalVar` | No | Declares external C symbol, library, and optional calling convention; implies `@NoGC` and caller `unsafe` |
 | `@ThreadLocal` | `GlobalVar` | No | Module-level `unsafe var` only (`SEM046`) |
 | `@Interrupt(vector: String = "")` | `Func` | No | Bare-metal interrupt handler (`() -> Unit`); implies `@NoGC` (`SEM066`) |
 | `@Naked` | `Func`, `Method` | No | Naked function (implies `@NoGC` and `@Unsafe`, zero prologue/epilogue/implicit `ret`, single `asm { ... }` body only `SEM066`, composable with `@Section`) |
@@ -786,6 +786,7 @@ AttrArg  = [ ident ":" ] Expr .
 | `@When(cond: Bool)` | `Struct`, `Enum`, `Trait`, `Def`, `Func`, `Method`, `Const`, `GlobalVar`, `TypeAlias` (and `@file:`) | **Yes** | Conditional compilation pruning |
 | `@ReprC` | `Struct`, `Enum` | No | C ABI compatible layout (`SEM042`) |
 | `@Intrinsic` | `Struct`, `Enum`, `Func`, `Method` | No | Compiler intrinsic; restricted to `core`/`std` (`SEM078`) |
+| `@Derive(traits: Slice[DeriveTrait])` | `Struct`, `Enum` | No | Automatically derives `.Ord` and/or `.ToString` (`SEM061` if any field or variant payload lacks the trait) |
 | `@Serialize` | `Struct`, `Enum` | No | Serialization Source Generator marker |
 
 ### 11.3 Conditional Compilation (`@When` and `BuildTarget`)
@@ -796,7 +797,7 @@ AttrArg  = [ ident ":" ] Expr .
 
 | Constant | Type | Values / Description |
 |---|---|---|
-| `BuildTarget.OS` | `TargetOS` | `.Windows`, `.Linux`, `.MacOS`, `.FreeBSD`, `.Android`, `.Ohos`, `.Ios`, `.IosSim`, `.Wasi`, `.Freestanding` |
+| `BuildTarget.OS` | `TargetOS` | `.Windows`, `.Linux`, `.MacOS`, `.FreeBSD`, `.Android`, `.Ohos`, `.Ios`, `.IosSim`, `.Wasi`, `.Uefi`, `.Freestanding` |
 | `BuildTarget.ARCH` | `TargetArch` | `.X86_64`, `.AArch64`, `.Wasm32`, `.RiscV32`, `.RiscV64`, `.LoongArch64`, `.Thumbv7em`, `.Js` |
 | `BuildTarget.MODE` | `BuildMode` | `.Normal` (regular build), `.Test` (test), `.Bench` (benchmark) |
 | `BuildTarget.IS_UNIX` | `Bool` | Whether the target is Unix-like |
@@ -830,7 +831,7 @@ Code generation runs as standalone pure-Lin subprocesses registered under `[[gen
 
 - The entry point for hosted and desktop `bare` programs is `pub fun Main() -> I64` (or `pub fun Main()`, exiting with code `0`; bare-metal targets permit `pub fun Main()`).
 - In `bare` mode, `Main` runs as a plain synchronous function rather than a coroutine `Task`.
-- **Custom `_start` entry (`bare` mode only)**: Under `bare = true` / `--bare` / `*-none` / `*-freestanding` targets, user code may take over the program entry point with `@Export("_start")` (typically combined with `@Naked`, or as a regular `@NoGC` function). Defining `Main()` is then optional (defining both `@Export("_start")` and `Main()` remains valid, leaving it to `_start` whether or when to call `Main`). Native and bare-metal backends skip emitting the built-in `_start` / `Reset_Handler` bootstrap stub and point the artifact entry (`e_entry` / `AddressOfEntryPoint` / `LC_MAIN` / Cortex-M Reset Vector with Thumb bit `| 1`) directly to the user `_start`. Defining `@Export("_start")` outside `bare` mode is rejected at semantic analysis with `SEM060`.
+- **Custom `_start` and UEFI `efi_main` entry (`bare` mode only)**: Under `bare = true` / `--bare` / `*-none` / `*-uefi` targets, user code may take over the program entry point with `@Export("_start")` (typically combined with `@Naked`, or as a regular `@NoGC` function); on `*-uefi` targets (`x86_64-uefi`, `aarch64-uefi`, `riscv64-uefi`, `loongarch64-uefi`), user code may also define `@Export("efi_main") pub fun EfiMain(imageHandle: *CVoid, systemTable: *CVoid) -> USize` directly as the PE32+ EFI Application `AddressOfEntryPoint`. Defining `Main()` is then optional (defining both remains valid). Native and bare-metal backends skip emitting the built-in `_start` / `Reset_Handler` bootstrap stub and point the artifact entry (`e_entry` / `AddressOfEntryPoint` / `LC_MAIN` / Cortex-M Reset Vector with Thumb bit `| 1`) directly to the user entry. Defining `@Export("_start")` outside `bare` mode is rejected at semantic analysis with `SEM060`.
 - On normal return, all pending `defer`s execute. An uncaught `panic` invokes the global `@PanicHandler` if registered (not invoked when caught by `recover`); `bare` mode defaults to a hardware trap (`ud2` / `brk #0` / `unreachable` / `ebreak`).
 
 ### 12.2 Integer Overflow, Division by Zero, and Bounds
@@ -838,7 +839,7 @@ Code generation runs as standalone pure-Lin subprocesses registered under `[[gen
 - **Integer arithmetic overflow**: Signed and unsigned `+`, `-`, `*`, and unary `-` use **two's-complement wrapping** semantics at runtime without panicking. Unsuffixed integer literals are range-checked at compile time (`SEM010`).
 - **Integer division and remainder**: Integer `/` **truncates toward zero**, and `%` is the **remainder** whose sign matches the dividend (e.g., `-7 / 3 == -2`, `-7 % 3 == -1`, `7 % -3 == 1`). Signed minimum `T.MIN / -1` and `T.MIN % -1` wrap to `T.MIN` and `0` across all targets without trapping. Dividing or taking remainder by `0` triggers runtime `lin_panic` unwinding (`bare` traps or calls `@PanicHandler`).
 - **Bounds checks**: Out-of-bounds indexing or slicing on `Array`, `Slice`, `List`, and `String` triggers `lin_panic`.
-- **Floating-point**: Follows IEEE-754 (`F32` / `F64`).
+- **Floating-point**: Follows IEEE-754 (`F16` / `F32` / `F64`).
 
 ### 12.3 Core and Standard Library Contracts (Summary)
 
@@ -847,14 +848,14 @@ The following types and packages from `core` / `std` integrate directly with lan
 - **Language-integrated core types**: `List[T]`, `Map[K, V]`, `Set[T]` (lightweight value handles with reference semantics; keys require `Eq` + `Hash`), `StringBuilder`, `Seq[T]`, `MutListView[T]`, `Iter[T]`, `ReadSeq[T]`, `MutSeq[T]: ReadSeq[T]`, `Close`, `ToString`, `Eq`, `Ord`, `Hash` (`Ordering`/`TargetOS`/`TargetArch`/`BuildMode` implement `@NoGC Hash`).
 - **`core.*` (zero-OS, zero-GC, `--bare` and WASM compatible)**:
   - `core.ffi` (`CChar`..`CVoid`, `CFunc[F]`, `CStr`), `core.alloc` (`Allocator`, `FixedBufferAllocator`, `TryAllocOne`/`TryAllocArray`/`FreeOne`/`FreeArray`), `core.sort` (closure-free `@NoGC` iterative Introsort and binary search: `IsSorted*`/`BinarySearch*` over `ReadSeq[T]`, `Sort*`/`Reverse` over `MutSeq[T]`, replacing removed `std.prelude.SortRange`).
-  - `core.embed.Fs` (`@Embed` read-only LEF2 archive), `core.bits` (SWAR bit counts and LE/BE endian read/write), `core.math` (unified `@NoGC` IEEE-754 `ParseF64`/`FormatF64` kernel, WASM32-trap-safe math functions, and `I64`/`U64`/`USize` `Checked*`/`Saturating*` extension methods), `core.mem`, `core.fmt` (`ByteWriter`, `FixedBuf`, and `WriteString` replacing `WriteStr`), `core.sync` (`SpinLock`, `OnceFlag`, keeping `var self` + `Abort(var self)`), `core.atomic`, `core.arch`, `core.mmio` (8/16/32/64-bit `Reg*`/`RoReg*`/`WoReg*`, `FromAddr`), `core.buf` (`RingBuf`, `FixedVec[T]: MutSeq[T]`), `core.simd` (operator traits), and `core.hint`.
+  - `core.embed.Fs` (`@Embed` read-only LEF2 archive), `core.bits` (SWAR bit counts and LE/BE endian read/write), `core.math` (unified `@NoGC` IEEE-754 `ParseF64`/`FormatF64` kernel, WASM32-trap-safe math functions, and `I64`/`U64`/`USize` `Checked*`/`Saturating*` extension methods), `core.mem`, `core.fmt` (`ByteWriter`, `FixedBuf`, and `WriteString` replacing `WriteStr`), `core.sync` (`SpinLock`, `OnceFlag`, keeping `var self` + `Abort(var self)`), `core.atomic`, `core.arch`, `core.cpu` (zero-GC CPU feature detection `CpuFeature` / `Has`, short-circuited at compile time under `--cpu`), `core.mmio` (8/16/32/64-bit `Reg*`/`RoReg*`/`WoReg*`, `FromAddr`), `core.buf` (`RingBuf`, `FixedVec[T]: MutSeq[T]`), `core.simd` (128-bit and 256-bit vectors and operator traits), and `core.hint`.
 - **`std.*` (application-level standard library; read-only byte inputs take `Slice[U8]`, lengths/indices use `I64`, structured errors replace `! String` and sentinels; `std.cli` and `std.log` removed in `0.20.0`)**:
   - `std.prelude`: `List.Pop(var self) -> ?T`, `List.{AsSlice, Cap}`, `*.IsEmpty()`, `{List, Map, Set, StringBuilder}.{WithCapacity, Reserve, Clear}`, `StringBuilder.AppendSlice(Slice[U8])`, `String.FromBytes(Slice[U8])`, `String.Chars()`, `Mutex.With[R](self, (^T) -> R) -> R` (`SortRange` removed).
   - `std.strings`: `Char.FromCode(U32) -> ?Char`; strict scalar `Parse(String) -> ?T` (no implicit `Trim()`); `IndexOf`/`LastIndexOf -> ?I64`, `ToAsciiLower`/`ToAsciiUpper`, `String.Join(Slice[String], sep)`, `Split("")` by UTF-8 codepoints.
   - `std.io` & `std.bytes`: `IoError`/`IoErrorKind: Hash`, `Reader`/`Writer`/`Flush`/`Seeker`/`SeekFrom`, `BufReader`/`BufWriter`/`LimitReader`; `std.bytes` provides `def Slice[U8]` extension algorithms (symmetric with `std.strings`, while slice equality uses native value-semantic `Slice[T]` `==`/`Eq`), `bytes.Join`, and an auto-compacting `Buffer: io.Reader, io.Writer, fmt.ByteWriter, ToString` backed by `core.mem.Move`.
   - `std.runtime`: split by capability bit into `gc.lin` (`HAS_GC`: `GcCollect()`, `GcStats: ToString`, `ReadGcStats()`, heap profiling) and `sched.lin` (`HAS_THREADS`: `Yield`, `Blocking`, `DumpTasks`, `WaitSlot: Close`, CPU profiling); `CollectCpuProfile` removed.
   - `std.fs`, `std.os` & `std.process`: `std.fs` provides `ReadBytes`, `WriteBytes(path, Slice[U8])`, `IsDir`, `Lstat`, `ReadLink`, `File.{Seek, Sync, ReadAllString, WriteString -> Unit ! IoError}`, and non-symlink-following `RemoveAll`; `std.os` provides `HostOs`, `TempDir`, `Executable`, `ReadStdinLine -> ?String ! IoError`, `Stdin`/`Stdout`/`Stderr` (`Flush`, `RunCmd` removed); `std.process` provides `Command.{EnvRemove, EnvClear}` and `Output.IsSuccess`.
-  - `std.net` & `std.http`: `std.net` unifies `! io.IoError`, `time.Duration`, `FooWith(opts)`, `Shutdown`/`LocalAddr`/`PeerAddr`, Windows UDP IOCP, and pure-Lin DNS; `std.http` is a pure HTTP/1.1 stack (no `curl` or pprof) providing `HttpError`, `Transport`/`HttpTransport`, `Request`/`Response` (`Header`/`SetHeader`/`RemoveHeader`), `ResponseStream: io.Reader, Close`, and concurrent Keep-Alive `Server` (`Bind`/`Serve`/`Close`).
+  - `std.crypto`, `std.tls`, `std.net` & `std.http`: `std.crypto` provides pure-Lin modern cryptography (SHA-256/384/512, HMAC/HKDF, AES-128/256-GCM, ChaCha20-Poly1305, X25519, Ed25519, ECDSA P-256/P-384, RSA PKCS#1 v1.5 & PSS, ASN.1 DER/PEM, PKCS#8 v1/v2 private key parsing, X.509 chain verification, and `@NoGC` `ConstantTimeEq`/`Zeroize`); `std.tls` provides a zero-dependency RFC 8446 TLS 1.3 client and minimal single-certificate server (`TlsStream.Connect`/`ConnectWith`, `TlsServerConfig.FromPem` + `TlsStream.AcceptWith`, OS root store `LoadSystemRoots`, bidirectional `KeyUpdate`, and dynamic `SetReadTimeout`/`SetWriteTimeout`); `std.net` unifies `! io.IoError`, `time.Duration`, `FooWith(opts)`, `Shutdown`/`LocalAddr`/`PeerAddr`, Windows UDP IOCP, and pure-Lin DNS; `std.http` provides a pure-Lin HTTP/1.1 and native HTTPS (TLS 1.3) client/server stack (`HttpError`, `Transport`/`HttpTransport`, pooled Keep-Alive `Client`, `Request`/`Response`, WHATWG SSE streaming `OpenSse`/`SseReader` and `ResponseWriter.BeginSse`/`SseWriter`, and streaming/upgrade hooks `Server.ServeWithWriter` + `ResponseWriter.Hijack`).
   - `std.json`, `std.encoding`, `std.hash`, `std.rand`, `std.sync`, `std.time`, `std.ffi`, `std.alloc`, `std.testing`, `std.hot`: `std.json` uses `JsonValue.Obj(Map[String, JsonValue])`, `JsonError`, strict defaults (`allowDuplicateKeys: false`, `maxDepth: 128`), and `ParseWith`/`StringifyWith`/`TryStringifyWith`; `std.encoding` provides `EncodingError`, strict RFC 4648 Base64, and RFC 3986 URL + `FormUrl*`; `std.hash` provides `@NoGC` `Fnv1a64`/`Crc32` and `Sha256(Slice[U8]) -> Array[U8, 32]`/`Sha256Hasher`; `std.rand` separates `@NoGC` `Rng` (`FromSeed`/`NextRange`) from `AppendRandomBytes`; `std.sync` provides `Once`/`Lazy`/`WaitGroup`/`RwLock[T]` (`self` receivers; guards take `var self` on `Unlock`/`Close`); `std.time` (`Duration`/`Instant`/`SystemTime: Hash` and `Channel`/`Receiver.RecvTimeout(Duration)`); `std.ffi` (`ToCString -> ?*U8`, `GcHandle` `FromRaw`/`ToRaw`/`Close`); `std.alloc` (`SystemAllocator`/`ArenaAllocator`/`PoolAllocator: core.alloc.Allocator`, `TryAllocUninit`); `std.testing` (`AssertOk`/`AssertErr`/`AssertSome`/`AssertNone`); `std.hot` (`runtime/hot/` RCU VM facade, `OnReload((HotReport) -> Unit)`).
 
 ---
@@ -954,7 +955,7 @@ All compiler diagnostics use pure English messages with layered diagnostic codes
 | `LEX002` | Unterminated block comment `/* ...` |
 | `LEX003` | Numeric literal radix prefix must be lowercase `0b` / `0o` / `0x` |
 | `LEX004` | Invalid numeric literal, digit, or exponent |
-| `LEX005` | Binary or octal integer literal overflows 64-bit integer |
+| `LEX005` | Binary or octal integer literal overflows 128-bit integer |
 | `LEX006` | Invalid numeric literal suffix |
 | `LEX007` | Invalid or unknown escape sequence (`\x`, `\u{...}`, etc.) |
 | `LEX008` | Unterminated string, multiline string, interpolation, char, or byte literal |
@@ -992,8 +993,8 @@ All compiler diagnostics use pure English messages with layered diagnostic codes
 | `SEM040` | Missing `unsafe` boundary or `fixed` scope (including `&` bypassing `fixed` on managed heap objects) |
 | `SEM041` | `@NoGC` violation |
 | `SEM042` | `@ReprC` or `@Union` violation |
-| `SEM043` | Non-FFI-safe type in `@Extern`, `@Export`, or C varargs |
-| `SEM044` | `asm` / `CStr` argument must be a string literal |
+| `SEM043` | Non-FFI-safe type in `@Extern`, `@Export`, or C varargs (including `F16` / `I128` / `U128`) |
+| `SEM044` | Non-literal `CStr`, invalid `asm` operand/placeholder/clobber/option, or unknown `@Extern`/`@Export` `abi` |
 | `SEM045` | `@Attribute` field type is not a compile-time constant scalar, `String`, fieldless `enum`, or slice thereof |
 | `SEM046` | Undefined or unmarked `@Attribute`, or invalid `@ThreadLocal` placement |
 | `SEM047` | Invalid attribute argument, or module-level `let` is not a thread-safe sync type |
@@ -1010,12 +1011,12 @@ All compiler diagnostics use pure English messages with layered diagnostic codes
 | `SEM058` | Variadic parameter or `...expr` spread error |
 | `SEM059` | Missing container generic/length parameter or target type context |
 | `SEM060` | Invalid `@Export`, or empty `select` / multiple `_` arms |
-| `SEM061` | Unsatisfied `where` trait bound, or undeclared type parameter / undefined trait |
+| `SEM061` | Unsatisfied `where` or `@Derive` trait bound, or undeclared type parameter / undefined trait |
 | `SEM062` | Duplicate `def Type` in same file, duplicate `def Type: Trait` globally, or duplicate method name on the same type |
 | `SEM063` | Invalid `?.`/`?[` (requires `Option`) or `??` (requires `Option` or `Result`) |
 | `SEM064` | Invalid `try`, or invalid `@PanicHandler` |
-| `SEM065` | Target capability gate (`@When`-pruned, missing `HAS_THREADS`, `bare` builtin), `@Embed` error, cyclic `type` alias, invalid `@Align`/`@Section` |
-| `SEM066` | `def` on type alias forbidden, or invalid `@Interrupt` |
+| `SEM065` | Target capability gate (`@When`-pruned, missing `HAS_THREADS`, `bare` builtin, non-`x86_64` cross-ABI), `@Embed` error, cyclic `type` alias, invalid `@Align`/`@Section` |
+| `SEM066` | `def` on type alias forbidden, or invalid `@Interrupt` / `@Naked` / `@TailRec` |
 | `SEM067` | Undefined loop label in `break`/`continue` |
 | `SEM068` | Attribute cannot be applied to target declaration kind |
 | `SEM069` | Duplicate attribute where `allowMultiple == false` |
@@ -1024,7 +1025,7 @@ All compiler diagnostics use pure English messages with layered diagnostic codes
 | `SEM072` | Non-constant or negative `Array[T, N]` length, or non-constant local integer `const` |
 | `SEM073` | Trait inheritance or implementation error (cycle, missing method, signature mismatch, etc.) |
 | `SEM074` | Closure or `spawn` cannot capture outer `var` parameter |
-| `SEM075` | Invalid `enum(Int)` (generic, non-integer base, payload, non-constant/out-of-range/duplicate discriminant) |
+| `SEM075` | Invalid `enum(Int)` (generic, non-`<=64`-bit integer base, payload, non-constant/out-of-range/duplicate discriminant) |
 | `SEM076` | Non-exhaustive `match` |
 | `SEM077` | Stack-origin or parameter `Slice[T]` escape violation |
 | `SEM078` | `@Intrinsic` used outside `core`/`std` |

@@ -1,6 +1,6 @@
 # Lin 语言规范
 
-> **状态**：草稿（对应 Lin `0.20.0`）· **权威版本**：中文（本文件）· **英文镜像**：[spec.en.md](spec.en.md)  
+> **状态**：草稿（对应 Lin `0.21.0`）· **权威版本**：中文（本文件）· **英文镜像**：[spec.en.md](spec.en.md)  
 > **相关文档**：[设计决策与否决记录](decisions.md) · [编译器架构](architecture.md) · [路线图](roadmap.md)
 
 本规范定义 Lin 编程语言的词法、语法与静态/运行时语义。它作为编译器实现、标准库契约、官方文档以及外部工具（语法解析器、格式化器、LSP 与静态分析器）的单一参考源。设计取舍与被否决方案见 [decisions.md](decisions.md)；编译器内部实现与后端优化细节见 [architecture.md](architecture.md)。
@@ -22,7 +22,7 @@ Lin 是一门静态类型、声明式、局部可判定的应用级编程语言�
 - **必须（must） / 禁止（must not）**：强制规则；违反即构成编译期错误或未定义行为。
 - **允许（may）**：可选行为。
 - **未定义行为（UB）**：仅可能由 `unsafe` 代码或违反运行时前置条件触发，编译器不保证任何特定结果。
-- **实现说明**：正文中的引用块标注当前 `0.20.0` 参考编译器的具体行为或已知偏差，供实现对齐与排查使用。
+- **实现说明**：正文中的引用块标注当前 `0.21.0` 参考编译器的具体行为或已知偏差，供实现对齐与排查使用。
 
 ### 1.3 EBNF 文法记法
 
@@ -145,16 +145,16 @@ dec_lit     = dec_digit { dec_digit | "_" } .
 bin_lit     = "0b" bin_digits .
 oct_lit     = "0o" oct_digits .
 hex_lit     = "0x" hex_digits .
-int_suffix  = "i8" | "i16" | "i32" | "i64" | "isize"
-            | "u8" | "u16" | "u32" | "u64" | "usize" .
+int_suffix  = "i8" | "i16" | "i32" | "i64" | "i128" | "isize"
+            | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" .
 ```
 
 - 进制前缀**严格小写**（`0B`、`0O`、`0X` 为词法错误）。
 - `0b` / `0o` / `0x` 后必须至少包含 1 位有效数字；`_` 可作为视觉分隔符出现于数字序列内并在求值时忽略。
-- 十进制整数（无 `.` / `e` / `E`）允许附加 `f32` / `f64` 后缀（如 `1f32`），此时提升为浮点字面量；非十进制整数不可附加浮点后缀。
+- 十进制整数（无 `.` / `e` / `E`）允许附加 `f16` / `f32` / `f64` 后缀（如 `1f16`、`1f32`），此时提升为浮点字面量；非十进制整数不可附加浮点后缀。
 - 无后缀整数字面量默认推导为 `I64`；在具有明确整数期望类型时按目标类型值域适配并进行编译期溢出校验。
 
-> **实现说明（0.20.0）**：`0b` / `0o` 在词法期检查 `U64` 溢出；`0x` 在词法期保留原始文本并在语义/降级期检查。
+> **实现说明（0.21.0）**：`0b` / `0o` 在词法期检查 `U128`（128 位）溢出；`0x` 与十进制字面量在词法期保留原始文本并在语义/降级期按目标类型做最高 128 位的值域校验。
 
 #### 2.7.2 浮点字面量
 
@@ -165,7 +165,7 @@ dec_float     = dec_lit "." dec_digits [ dec_exponent ]
 dec_exponent  = ( "e" | "E" ) [ "+" | "-" ] dec_digits .
 hex_float     = "0x" hex_digits [ "." hex_digits ] bin_exponent .
 bin_exponent  = ( "p" | "P" ) [ "+" | "-" ] dec_digits .
-float_suffix  = "f32" | "f64" .
+float_suffix  = "f16" | "f32" | "f64" .
 ```
 
 - 小数点 `.` 后必须紧跟数字，因此 `1.` 切分为 `1` 与 `.`，`1..2` 切分为 `1`、`..`、`2`。
@@ -295,9 +295,9 @@ PrimaryType = TypeName [ "[" TypeArgList "]" ]
 ### 4.2 基础标量与 `Unit`
 
 - **布尔**：`Bool`（`true` / `false`）。
-- **有符号整数**：`I8`、`I16`、`I32`、`I64`、`ISize`（指针宽度，32 或 64 位）；均内建关联常量 `MIN`、`MAX`（如 `I64.MAX`、`ISize.MIN`）。
-- **无符号整数**：`U8`、`U16`、`U32`、`U64`、`USize`（指针宽度，32 或 64 位）；均内建关联常量 `MIN`、`MAX`（如 `U64.MAX`、`USize.MAX`）。
-- **浮点**：`F32`（IEEE-754 单精度）、`F64`（IEEE-754 双精度）；均内建关联常量 `MIN`、`MAX`、`EPSILON`。
+- **有符号整数**：`I8`、`I16`、`I32`、`I64`、`I128`（16 字节、8 字节对齐，提供 `@NoGC` `FromParts(lo: U64, hi: I64) -> I128`、`Low() -> U64`、`High() -> I64`）、`ISize`（指针宽度，32 或 64 位）；均内建关联常量 `MIN`、`MAX`（如 `I64.MAX`、`I128.MIN`、`ISize.MIN`）。
+- **无符号整数**：`U8`、`U16`、`U32`、`U64`、`U128`（16 字节、8 字节对齐，提供 `@NoGC` `FromParts(lo: U64, hi: U64) -> U128`、`Low() -> U64`、`High() -> U64`）、`USize`（指针宽度，32 或 64 位）；均内建关联常量 `MIN`、`MAX`（如 `U64.MAX`、`U128.MAX`、`USize.MAX`）。
+- **浮点**：`F16`（IEEE-754 半精度 binary16，2 字节，提供 `@NoGC` `FromBits(U16) -> F16` 与 `ToBits() -> U16`）、`F32`（IEEE-754 单精度）、`F64`（IEEE-754 双精度）；均内建关联常量 `MIN`、`MAX`、`EPSILON`。
 - **字符**：`Char`（32 位 Unicode 标量值）。
 - **单元类型**：`Unit`（唯一值 `.()` / `.{}`）。
 - **平台 C ABI 整数**（`core.ffi`）：`CVoid`、`CChar`、`CShort`、`CUShort`、`CInt`、`CUInt`、`CLong`、`CULong`、`CLongLong`、`CULongLong`、`CSize`、`CSSize`（按目标 ABI LLP64/LP64 映射原生宽度）。
@@ -339,7 +339,7 @@ TupleVariant = "(" [ Type { "," Type } [ "," ] ] ")" .
 ```
 
 - 支持无载荷变体（`Quit`）、位置载荷变体（`Resize(I64, I64)`）与具名载荷变体（`Click { x: I64; y: I64 = 0 }`，支持默认值）。
-- **无载荷底层整数枚举**：`enum(U32) FileMode { Read = 1; Write = 2 }`。判别值默认从 `0` 自增，须为编译期常量且无越界/重复（否则报 `SEM075`）；带底层类型时禁止声明泛型参数或载荷。读取底层整数使用 `mode as U32`；编译器自动生成安全构造 `E.FromRaw(n: Int) -> ?E`。
+- **无载荷底层整数枚举**：`enum(U32) FileMode { Read = 1; Write = 2 }`。底层类型须为 64 位及以内的整数类型（`enum(I128)` 与 `enum(U128)` 被拒绝，报 `SEM075`）。判别值默认从 `0` 自增，须为编译期常量且无越界/重复（否则报 `SEM075`）；带底层类型时禁止声明泛型参数或载荷。读取底层整数使用 `mode as U32`；编译器自动生成安全构造 `E.FromRaw(n: Int) -> ?E`。
 - 所有载荷均可比较的 `enum` 默认支持 `==` / `!=`。
 
 ### 4.6 数组 `Array[T, N]` 与切片 `Slice[T]`
@@ -423,7 +423,7 @@ Lin 仅允许以下受控隐式转换：
 
 | 源类型 | 目标类型 | 转换方式 | 约束与说明 |
 |---|---|---|---|
-| 数值标量（固定宽整数 / `ISize` / `USize` / C 整数 / `F32` / `F64`） | 数值标量 | `x as T` | 二进制补码截断/扩展与 IEEE-754 浮点舍入 |
+| 数值标量（固定宽整数含 `I128`/`U128` / `ISize` / `USize` / C 整数 / `F16` / `F32` / `F64`） | 数值标量 | `x as T` | 二进制补码截断/扩展与 IEEE-754 单次舍入（`F64 <-> F16` 无二次舍入） |
 | `Bool` | 整数（`<Int>`） | `b as T` | `false -> 0`、`true -> 1`（任意整数类型，如 `I64`、`U8`） |
 | 整数（`<Int>`） | `Bool` | **禁止** | 显式写 `x != 0`（`SEM050`） |
 | `Char` | 整数（`<Int>`） | `c as T` | 按 `U32` 读取 Unicode 标量值并截断/零扩展（如 `U32`、`I64`、`U8`） |
@@ -715,15 +715,15 @@ SelectArm  = "_" Block
 
 ### 10.3 C FFI 与 FFI-safe 类型
 
-- `@Extern("symbol", lib: "...")` 声明外部 C 符号与可选系统链接库；默认隐含 `@NoGC` 与调用点 `unsafe`。
-- `@Export("symbol")` 导出 C 可见符号（符号名须为纯 ASCII 字符）；禁止用于泛型函数、`def` 方法、无函数体函数，且禁止与 `@Extern` 共用（`SEM060`）。
-- `@ReprC` 应用于 `struct`（要求全部字段 FFI-safe）与无载荷 `enum(Int)`（要求显式声明整数底层类型），否则报 `SEM042`。
-- **FFI-safe 类型**：固定宽整数/`ISize`/`USize`/`core.ffi` C 整数、`F32`/`F64`、`Bool`、`Unit`/`CVoid`、`*T`、`?*T`、`CFunc[F]`、`?CFunc[F]`、`@ReprC struct`、`@ReprC enum(Int)`（如 `std.ffi.GcHandle`）、以及元素为 FFI-safe 的 `Array[T, N]`。非 FFI-safe 类型出现在 `@Extern`/`@Export` 签名、C 变参或导出全局中报 `SEM043`。
+- `@Extern("symbol", lib: "...", abi: "...")` 声明外部 C 符号、可选系统链接库与可选调用约定（`abi` 支持 `""` / `"c"` 默认目标 C ABI，以及 `x86_64` 下的跨 ABI `"win64"` / `"sysv64"`；未知 `abi` 报 `SEM044`，非 `x86_64` 使用 `"win64"` / `"sysv64"` 报 `SEM065`）；默认隐含 `@NoGC` 与调用点 `unsafe`。
+- `@Export("symbol", abi: "...")` 导出 C 可见符号（符号名须为纯 ASCII 字符，`abi` 规则同 `@Extern`）；禁止用于泛型函数、`def` 方法、无函数体函数，且禁止与 `@Extern` 共用（`SEM060`）。
+- `@ReprC` 应用于 `struct`（要求全部字段 FFI-safe）与无载荷 `enum(Int)`（要求显式声明 64 位及以内整数底层类型），否则报 `SEM042`。
+- **FFI-safe 类型**：64 位及以内固定宽整数（`I8`–`I64`、`U8`–`U64`）/`ISize`/`USize`/`core.ffi` C 整数、`F32`/`F64`、`Bool`、`Unit`/`CVoid`、`*T`、`?*T`、`CFunc[F]`、`?CFunc[F]`、`@ReprC struct`、`@ReprC enum(Int)`（如 `std.ffi.GcHandle`）、以及元素为 FFI-safe 的 `Array[T, N]`。**`F16`、`I128` 与 `U128` 不属于 FFI-safe 类型**（因各 C 编译器与平台对 `_Float16`/`__fp16` 与 `__int128` 的寄存器传递约定不统一）：跨 FFI 边界须显式转换为 `U16` 位模式（`ToBits`/`FromBits`）、`@ReprC struct { lo: U64; hi: U64 }`（`FromParts`/`Low`/`High`）或传指针 `*F16`/`*I128`/`*U128`。非 FFI-safe 类型出现在 `@Extern`/`@Export` 签名、C 变参或导出全局中报 `SEM043`（置于 `@ReprC struct` 字段报 `SEM042`）。
 
 ### 10.4 内嵌汇编与裸机布局原语
 
-- 内嵌汇编使用独立硬关键字语法 `asm [(items...)] { ... }`：`{ ... }` 为花括号平衡原始文本，换行或 `;` 分隔，支持 `//` 注释，默认 `volatile`，须在 `unsafe` 内（`SEM040`），满足 `@NoGC`，跨平台 `@When` 分支中的非目标架构语法不触发词法错误。括号内支持逗号分隔的操作数（输入 `x`、读写 `var x`、输出 `out x`，须为整数/`Bool`/`Char`/指针类型，读写与输出须为 `var` 可变绑定 `SEM016`，在模板中以 `${x}` 占位符绑定至物理寄存器）、clobber 字符串（`"memory"`、`"cc"` 与架构寄存器名）以及选项 `.Pure`（不可与 `"memory"` 组合 `SEM044`）与 `.NoReturn`（发散表达式，可满足 `@NoReturn` 函数）。按受控指令表直接发射原生机器码（含屏障/系统指令、x86_64/ARM64/RV64/LA64 常用寄存器与访存指令及 `.byte`/`.hword`/`.word` 原始编码；不支持的汇编文本在编译期报 `BE002`）。
-- `SizeOf[T]()` 与 `AlignOf[T]()` 为安全、`@NoGC` 的编译期布局原语。
+- 内嵌汇编使用独立硬关键字语法 `asm [(items...)] { ... }`：`{ ... }` 为花括号平衡原始文本，换行或 `;` 分隔，支持 `//` 注释，默认 `volatile`，须在 `unsafe` 内（`SEM040`），满足 `@NoGC`，跨平台 `@When` 分支中的非目标架构语法不触发词法错误。括号内支持逗号分隔的操作数（输入 `x`、读写 `var x`、输出 `out x`，须为整数/`Bool`/`Char`/指针/`CFunc` 类型，读写与输出须为 `var` 可变绑定 `SEM016`，在模板中以 `${x}` 占位符绑定至物理寄存器）、clobber 字符串（`"memory"`、`"cc"` 与架构寄存器名）以及选项 `.Pure`（不可与 `"memory"` 组合 `SEM044`）与 `.NoReturn`（发散表达式，可满足 `@NoReturn` 函数）。按受控指令表直接发射原生机器码（含屏障/系统指令、x86_64/ARM64/RV64/LA64 常用寄存器、移位、计时与访存指令及 `.byte`/`.hword`/`.word` 原始编码；MCU 裸机后端 `riscv32-none`/`riscv64-none`/`thumbv7em-none` 当前支持无寄存器操作数的指令与原始编码；不支持的汇编文本或操作数在编译期报 `BE002`）。
+- `SizeOf[T]()`、`AlignOf[T]()`、`OffsetOf[T]("field") -> I64` 与 `TypeId[T]() -> U64` 为安全、`@NoGC` 的编译期布局与类型标识原语（`TypeName[T]() -> String` 返回类型名称字符串）。
 - `core.mem.VolatileRead` / `core.mem.VolatileWrite` 提供易失访存原语（须在 `unsafe` 内调用）。
 - `@Align(N)`（`N` 为正 2 的幂，`SEM065`）控制 `struct` 与全局变量对齐；`@Section(".name")`（须以 `.` 开头，`SEM065`）控制段放置；`@Used` 禁止 DCE 裁剪未直接引用的函数/方法/全局变量；`@Packed` 取消 `struct` 字段间 padding 并将默认对齐设为 1（对其未对齐字段取址后通过常规裸指针直接解引用属于 UB，须改用 `core.mem.ReadUnaligned`/`WriteUnaligned`）；`@Union` 声明无标签联合体 `struct`（所有字段偏移为 0、禁止包含 GC 指针或零字段 `SEM042`、字面量最多初始化 1 个字段、不支持 `==`/`!=`、读取字段须在 `unsafe` 内 `SEM040`，写入字段安全）；`@Interrupt("vector")`（`vector` 为 `String`，如 `@Interrupt("SysTick")`、`@Interrupt("IRQ0")`）声明无参无返回且隐含 `@NoGC` 的中断处理函数（`SEM066`）。
 - `core.mem`（零导入叶子模块）提供 `Copy`/`Move`/`Set`/`Zero`/`Equal`（基于 8 字节 `U64` 字循环）、`CheckedAlignUp`/`IsPowerOfTwo`，以及 `unsafe` 底层原语：`Uninit[T]()`（跳过栈槽清零，禁止含 GC 指针的类型 `SEM041`，读取未写字节属 UB）、`BitCast[To, From](val)`（编译期校验 `To` 与 `From` 等宽 `SEM010`）、`ReadUnaligned[T](ptr)` 与 `WriteUnaligned[T](ptr, val)`（按字节读写，适用于未对齐地址或 `@Packed` 字段）。
@@ -734,7 +734,7 @@ SelectArm  = "_" Block
 - **`@NoGC`（`SEM041`）**：函数/方法级 `@NoGC` 与文件级 `@file:NoGC`（`@Bare`、`@PanicHandler`、`@Interrupt`、`@Naked`、`@Extern` 自动隐含）禁止在函数体内触发 GC 堆分配或调用未标 `@NoGC` 的函数/方法：
   - 禁止：`box`、闭包、`spawn`、字符串内插、字符串 `+`、GC 集合/映射字面量（`List`/`Set`/`Map`）、`dyn Trait` 装箱、以及 `DebugString` / `I64ToString`（已废弃） / `StringBuilder` / `Mutex.New` / `List.Push` / `Map.Set` / `Set.Add` / `Seq` / `String.Chars` 等分配 API。
   - 允许：值类型 `?T` / `T ! E`、`try`、`match`、`defer`、`recover`、`Array[T, N]`、`Slice[T]` 字面量、`b"..."`、静态泛型 `[T]`、`*T`、`core.*`（含 `core.ffi`、`core.alloc`、`core.sort`）与 `std.alloc` 的 `@NoGC` 辅助函数。
-- **`bare` 模式**：包级 `bare = true` / CLI `--bare`（以及 `none` / `freestanding` 裸机目标）自动隐含 `@NoGC`，不链接 GC 与调度器；语义期禁用依赖运行时的 `Print`/`Println`/`Assert`（`SEM065`），禁止依赖非 `bare` 外部包（`PKG010`，`core.*` 自动放行）。
+- **`bare` 模式**：包级 `bare = true` / CLI `--bare`（以及 `*-none` / `freestanding` 裸机与 `*-uefi` 固件目标）自动隐含 `@NoGC`，不链接 GC 与调度器；语义期禁用依赖运行时的 `Print`/`Println`/`Assert`（`SEM065`），禁止依赖非 `bare` 外部包（`PKG010`，`core.*` 自动放行）。
 
 ---
 
@@ -755,7 +755,7 @@ AttrArg  = [ ident ":" ] Expr .
 - 使用 `@Attribute` 标注 `struct` 可定义自定义注解（`Attribute` 为内置 `struct`，可选字段 `targets: Slice[AttrTarget] = [.All]`、`allowMultiple: Bool = false`，例如 `@Attribute(targets: [.Func])`）；自定义注解的字段仅允许编译期常量标量、`String`、无载荷 `enum` 或上述类型的常量切片（`SEM045`），支持字段默认值区分必填/可选。
 - `AttrTarget` 枚举成员：`All`、`Struct`、`Enum`、`Trait`、`Def`、`Func`、`Method`、`Field`、`Const`、`GlobalVar`、`TypeAlias`、`Param`。
 
-### 11.2 内置注解清单（21 个）
+### 11.2 内置注解清单（29 个）
 
 | 注解 | 允许目标 | 可重复 | 说明 |
 |---|---|:---:|---|
@@ -772,8 +772,8 @@ AttrArg  = [ ident ":" ] Expr .
 | `@TailRec` | `Func`, `Method` | 否 | 强制自尾递归优化：语义期校验全部自调用均在尾位置且不含 `var` 参数与 `defer`/`recover`（否则报 `SEM066`），即使 `--opt=none` 也在 IR 阶段消除为 O(1) 栈空间循环 |
 | `@Weak` | `Func`, `Method`, `GlobalVar` | 否 | 弱符号（ELF32/ELF64 裸机 `.symtab`、ELF64 `.dynsym` 与静态库 `.a` 发射 `STB_WEAK`；PE/Mach-O/WASM/JS 当前保留为元数据） |
 | `@Deprecated(message: String = "")` | `Struct`, `Enum`, `Trait`, `Func`, `Method`, `Field`, `Const`, `GlobalVar`, `TypeAlias` | 否 | 废弃标记，引用时触发 `WARN003` |
-| `@Export(symbol: String = "")` | `Func`, `Method`, `GlobalVar` | 否 | 导出 C ABI 符号（`SEM060`） |
-| `@Extern(symbol: String = "", lib: String = "")` | `Func`, `Method`, `GlobalVar` | 否 | 声明外部 C 符号与链接库，隐含 `@NoGC` 与调用点 `unsafe` |
+| `@Export(symbol: String = "", abi: String = "")` | `Func`, `Method`, `GlobalVar` | 否 | 导出 C ABI 符号，可选 `"c"` / `"win64"` / `"sysv64"` 调用约定（`SEM060` / `SEM044` / `SEM065`） |
+| `@Extern(symbol: String = "", lib: String = "", abi: String = "")` | `Func`, `Method`, `GlobalVar` | 否 | 声明外部 C 符号、链接库与可选调用约定，隐含 `@NoGC` 与调用点 `unsafe` |
 | `@ThreadLocal` | `GlobalVar` | 否 | 仅限模块顶层 `unsafe var`（`SEM046`） |
 | `@Interrupt(vector: String = "")` | `Func` | 否 | 裸机中断处理函数（`() -> Unit`），隐含 `@NoGC`（`SEM066`） |
 | `@Naked` | `Func`, `Method` | 否 | 裸函数（隐含 `@NoGC` 与 `@Unsafe`、零序言/尾声/隐式 `ret`、仅允许单 `asm { ... }` 块 `SEM066`，可组合 `@Section`） |
@@ -786,6 +786,7 @@ AttrArg  = [ ident ":" ] Expr .
 | `@When(cond: Bool)` | `Struct`, `Enum`, `Trait`, `Def`, `Func`, `Method`, `Const`, `GlobalVar`, `TypeAlias`（及 `@file:`） | **是** | 条件编译剪枝 |
 | `@ReprC` | `Struct`, `Enum` | 否 | C ABI 兼容布局（`SEM042`） |
 | `@Intrinsic` | `Struct`, `Enum`, `Func`, `Method` | 否 | 编译器内建声明，仅限 `core`/`std`（`SEM078`） |
+| `@Derive(traits: Slice[DeriveTrait])` | `Struct`, `Enum` | 否 | 编译期自动派生 `.Ord` 与/或 `.ToString`（字段或载荷不满足对应 Trait 时报 `SEM061`） |
 | `@Serialize` | `Struct`, `Enum` | 否 | 序列化 Source Generator 标记 |
 
 ### 11.3 条件编译 `@When` 与 `BuildTarget`
@@ -796,7 +797,7 @@ AttrArg  = [ ident ":" ] Expr .
 
 | 常量 | 类型 | 可选值 / 说明 |
 |---|---|---|
-| `BuildTarget.OS` | `TargetOS` | `.Windows`、`.Linux`、`.MacOS`、`.FreeBSD`、`.Android`、`.Ohos`、`.Ios`、`.IosSim`、`.Wasi`、`.Freestanding` |
+| `BuildTarget.OS` | `TargetOS` | `.Windows`、`.Linux`、`.MacOS`、`.FreeBSD`、`.Android`、`.Ohos`、`.Ios`、`.IosSim`、`.Wasi`、`.Uefi`、`.Freestanding` |
 | `BuildTarget.ARCH` | `TargetArch` | `.X86_64`、`.AArch64`、`.Wasm32`、`.RiscV32`、`.RiscV64`、`.LoongArch64`、`.Thumbv7em`、`.Js` |
 | `BuildTarget.MODE` | `BuildMode` | `.Normal`（普通构建）、`.Test`（测试）、`.Bench`（基准测试） |
 | `BuildTarget.IS_UNIX` | `Bool` | 是否为类 Unix 目标 |
@@ -830,7 +831,7 @@ AttrArg  = [ ident ":" ] Expr .
 
 - 普通有运行时程序与桌面 `bare` 程序的入口为 `pub fun Main() -> I64`（或无返回值的 `pub fun Main()`，按退出码 `0` 终止；裸机目标允许 `pub fun Main()`）。
 - `bare` 模式下 `Main` 退化为普通同步函数而非协程 `Task`。
-- **自定义 `_start` 入口（仅限 `bare` 模式）**：在 `bare = true` / `--bare` / `*-none` / `*-freestanding` 目标下，允许用户通过 `@Export("_start")`（通常配合 `@Naked`，也允许普通 `@NoGC` 函数）接管程序入口点；此时不再强制要求定义 `Main()`（若同时定义了 `Main()` 也保持合法，由用户 `_start` 自行决定是否调用）。后端会跳过内置 `_start` / `Reset_Handler` 引导桩，直接将产物入口（ELF `e_entry` / PE `AddressOfEntryPoint` / Mach-O `LC_MAIN` / Cortex-M Reset Vector 含 Thumb 位 `| 1`）指向用户 `_start`。在非 `bare` 模式下定义 `@Export("_start")` 会在语义期报 `SEM060`。
+- **自定义 `_start` 与 UEFI `efi_main` 入口（仅限 `bare` 模式）**：在 `bare = true` / `--bare` / `*-none` / `*-uefi` 目标下，允许用户通过 `@Export("_start")`（通常配合 `@Naked`，也允许普通 `@NoGC` 函数）接管程序入口点；在 `*-uefi` 目标（`x86_64-uefi` / `aarch64-uefi` / `riscv64-uefi` / `loongarch64-uefi`）下，还支持定义 `@Export("efi_main") pub fun EfiMain(imageHandle: *CVoid, systemTable: *CVoid) -> USize` 直接作为 PE32+ EFI Application 的 `AddressOfEntryPoint`。此时不再强制要求定义 `Main()`（若同时定义了 `Main()` 也保持合法）。后端会跳过内置 `_start` / `Reset_Handler` 引导桩，直接将产物入口（ELF `e_entry` / PE `AddressOfEntryPoint` / Mach-O `LC_MAIN` / Cortex-M Reset Vector 含 Thumb 位 `| 1`）指向用户入口。在非 `bare` 模式下定义 `@Export("_start")` 会在语义期报 `SEM060`。
 - 正常返回后执行所有挂起 `defer`；未捕获 `panic` 在终止前触发全局唯一的 `@PanicHandler`（若已注册；`recover` 捕获时不触发）。`bare` 模式默认触发目标硬件 trap（`ud2` / `brk #0` / `unreachable` / `ebreak`）。
 
 ### 12.2 整数溢出、除零与越界
@@ -838,7 +839,7 @@ AttrArg  = [ ident ":" ] Expr .
 - **整数算术溢出**：有符号与无符号整数的 `+`、`-`、`*` 及一元 `-` 在运行期采用**二进制补码回绕（wrapping）**语义，不触发运行时 panic；无后缀整数字面量在编译期进行目标值域溢出校验（`SEM010`）。
 - **整数除法与取余**：整数 `/` 采用**向零截断**（truncated division），`%` 为**取余（remainder）**且余数符号与被除数一致（如 `-7 / 3 == -2`、`-7 % 3 == -1`、`7 % -3 == 1`）。有符号最小值的 `T.MIN / -1` 与 `T.MIN % -1` 在全平台按补码回绕语义分别返回 `T.MIN` 与 `0`（不触发硬件或 VM trap）。除数为 `0` 时触发运行时 `lin_panic` 展开（`bare` 模式触发 trap 或 `@PanicHandler`）。
 - **越界访问**：`Array`、`Slice`、`List`、`String` 的安全下标与切片越界触发运行时 `lin_panic` 展开。
-- **浮点运算**：遵循 IEEE-754 语义（`F32` / `F64`）。
+- **浮点运算**：遵循 IEEE-754 语义（`F16` / `F32` / `F64`）。
 
 ### 12.3 核心与标准库契约（概要）
 
@@ -847,14 +848,14 @@ AttrArg  = [ ident ":" ] Expr .
 - **语言联动核心类型**：`List[T]`、`Map[K, V]`、`Set[T]`（轻量值句柄、引用语义；键类型需满足 `Eq` + `Hash`）、`StringBuilder`、`Seq[T]`、`MutListView[T]`、`Iter[T]`、`ReadSeq[T]`、`MutSeq[T]: ReadSeq[T]`、`Close`、`ToString`、`Eq`、`Ord`、`Hash`（`Ordering`/`TargetOS`/`TargetArch`/`BuildMode` 实现 `@NoGC Hash`）。
 - **`core.*`（零 OS、零 GC、支持 `--bare` 与 WASM）**：
   - `core.ffi`（`CChar`..`CVoid`、`CFunc[F]`、`CStr`）、`core.alloc`（`Allocator`、`FixedBufferAllocator`、`TryAllocOne`/`TryAllocArray`/`FreeOne`/`FreeArray`）、`core.sort`（无闭包 `@NoGC` 迭代 Introsort 与二分查找：`IsSorted*`/`BinarySearch*` 基于 `ReadSeq[T]`，`Sort*`/`Reverse` 基于 `MutSeq[T]`）。
-  - `core.embed.Fs`（`@Embed` 只读 LEF2 归档）、`core.bits`（SWAR 位计数与 LE/BE 字节序读写）、`core.math`（统一 IEEE-754 `@NoGC` `ParseF64`/`FormatF64`、防 WASM32 Trap 数学函数及 `I64`/`U64`/`USize` `Checked*`/`Saturating*` 扩展方法）、`core.mem`、`core.fmt`（`ByteWriter`、`FixedBuf` 与 `WriteString`）、`core.sync`（`SpinLock`、`OnceFlag`，保持 `var self` + `Abort(var self)`）、`core.atomic`、`core.arch`、`core.mmio`（8/16/32/64 位 `Reg*`/`RoReg*`/`WoReg*`，`FromAddr`）、`core.buf`（`RingBuf`、`FixedVec[T]: MutSeq[T]`）、`core.simd`（运算符 Trait）与 `core.hint`。
+  - `core.embed.Fs`（`@Embed` 只读 LEF2 归档）、`core.bits`（SWAR 位计数与 LE/BE 字节序读写）、`core.math`（统一 IEEE-754 `@NoGC` `ParseF64`/`FormatF64`、防 WASM32 Trap 数学函数及 `I64`/`U64`/`USize` `Checked*`/`Saturating*` 扩展方法）、`core.mem`、`core.fmt`（`ByteWriter`、`FixedBuf` 与 `WriteString`）、`core.sync`（`SpinLock`、`OnceFlag`，保持 `var self` + `Abort(var self)`）、`core.atomic`、`core.arch`、`core.cpu`（零 GC CPU 指令集特性探测 `CpuFeature` / `Has`，配合 `--cpu` 编译期短路）、`core.mmio`（8/16/32/64 位 `Reg*`/`RoReg*`/`WoReg*`，`FromAddr`）、`core.buf`（`RingBuf`、`FixedVec[T]: MutSeq[T]`）、`core.simd`（128 位与 256 位向量及运算符 Trait）与 `core.hint`。
 - **`std.*`（应用级标准库；只读字节入参统一 `Slice[U8]`，长度/索引统一 `I64`，结构化错误取代 `! String` 与哨兵值；`0.20.0` 已移除 `std.cli` 与 `std.log`）**：
   - `std.prelude`：`List.Pop(var self) -> ?T`、`List.{AsSlice, Cap}`、`*.IsEmpty()`、`{List, Map, Set, StringBuilder}.{WithCapacity, Reserve, Clear}`、`StringBuilder.AppendSlice(Slice[U8])`、`String.FromBytes(Slice[U8])`、`String.Chars()`、`Mutex.With[R](self, (^T) -> R) -> R`（已移除 `SortRange`）。
   - `std.strings`：`Char.FromCode(U32) -> ?Char`；标量严格 `Parse(String) -> ?T`（不做隐式 `Trim()`）；`IndexOf`/`LastIndexOf -> ?I64`、`ToAsciiLower`/`ToAsciiUpper`、`String.Join(Slice[String], sep)`、`Split("")` 按 UTF-8 码点切分。
   - `std.io` & `std.bytes`：`IoError`/`IoErrorKind: Hash`、`Reader`/`Writer`/`Flush`/`Seeker`/`SeekFrom`、`BufReader`/`BufWriter`/`LimitReader`；`std.bytes` 提供 `def Slice[U8]` 扩展算法（与 `std.strings` 对称，切片判等由原生 `Slice[T]` 值语义 `==`/`Eq` 承担）、`bytes.Join` 与基于 `core.mem.Move` 自动压缩的 `Buffer: io.Reader, io.Writer, fmt.ByteWriter, ToString`。
   - `std.runtime`：按能力位拆分为 `gc.lin`（`HAS_GC`：`GcCollect()`、`GcStats: ToString`、`ReadGcStats()`、堆剖析）与 `sched.lin`（`HAS_THREADS`：`Yield`/`Blocking`/`DumpTasks`/`WaitSlot: Close`/CPU 剖析）；已移除 `CollectCpuProfile`。
   - `std.fs`、`std.os` & `std.process`：`std.fs` 提供 `ReadBytes`/`WriteBytes(path, Slice[U8])`/`IsDir`/`Lstat`/`ReadLink`/`File.{Seek, Sync, ReadAllString, WriteString -> Unit ! IoError}` 与不跟随符号链接的 `RemoveAll`；`std.os` 提供 `HostOs`/`TempDir`/`Executable`/`ReadStdinLine -> ?String ! IoError`、`Stdin`/`Stdout`/`Stderr`（`Flush`，已移除 `RunCmd`）；`std.process` 提供 `Command.{EnvRemove, EnvClear}` 与 `Output.IsSuccess`。
-  - `std.net` & `std.http`：`std.net` 统一 `! io.IoError`、`time.Duration`、`FooWith(opts)`、`Shutdown`/`LocalAddr`/`PeerAddr` 与 Windows UDP IOCP / 纯 Lin DNS；`std.http` 收敛为纯 HTTP/1.1 栈（无 `curl` 与 pprof），提供 `HttpError`、`Transport`/`HttpTransport`、`Request`/`Response`（`Header`/`SetHeader`/`RemoveHeader`）、`ResponseStream: io.Reader, Close` 与并发 Keep-Alive `Server`（`Bind`/`Serve`/`Close`）。
+  - `std.crypto`、`std.tls`、`std.net` & `std.http`：`std.crypto` 提供纯 Lin 现代密码学底座（SHA-256/384/512、HMAC/HKDF、AES-128/256-GCM、ChaCha20-Poly1305、X25519、Ed25519、ECDSA P-256/P-384、RSA PKCS#1 v1.5 与 PSS、ASN.1 DER/PEM、PKCS#8 v1/v2 私钥解析、X.509 证书链校验及 `@NoGC` `ConstantTimeEq`/`Zeroize`）；`std.tls` 提供零外部依赖 RFC 8446 TLS 1.3 客户端与极简单证书服务端（`TlsStream.Connect`/`ConnectWith`、`TlsServerConfig.FromPem` + `TlsStream.AcceptWith`、系统根证书库 `LoadSystemRoots`、双向 `KeyUpdate` 及动态 `SetReadTimeout`/`SetWriteTimeout`）；`std.net` 统一 `! io.IoError`、`time.Duration`、`FooWith(opts)`、`Shutdown`/`LocalAddr`/`PeerAddr` 与 Windows UDP IOCP / 纯 Lin DNS；`std.http` 提供纯 Lin HTTP/1.1 与原生 HTTPS（TLS 1.3）客户端/服务端栈（`HttpError`、`Transport`/`HttpTransport`、带连接池的 Keep-Alive `Client`、`Request`/`Response`、WHATWG SSE 流式读写 `OpenSse`/`SseReader` 与 `ResponseWriter.BeginSse`/`SseWriter`、以及支持流式响应与协议升级接管的 `Server.ServeWithWriter` + `ResponseWriter.Hijack`）。
   - `std.json`、`std.encoding`、`std.hash`、`std.rand`、`std.sync`、`std.time`、`std.ffi`、`std.alloc`、`std.testing`、`std.hot`：`std.json` 采用 `JsonValue.Obj(Map[String, JsonValue])`、`JsonError` 与严格默认值（`allowDuplicateKeys: false`、`maxDepth: 128`）及 `ParseWith`/`StringifyWith`/`TryStringifyWith`；`std.encoding` 提供 `EncodingError`、严格 RFC 4648 Base64 与 RFC 3986 URL + `FormUrl*`；`std.hash` 提供 `@NoGC` `Fnv1a64`/`Crc32` 与 `Sha256(Slice[U8]) -> Array[U8, 32]`/`Sha256Hasher`；`std.rand` 拆分 `@NoGC` `Rng`（`FromSeed`/`NextRange`）与 `AppendRandomBytes`；`std.sync` 提供 `Once`/`Lazy`/`WaitGroup`/`RwLock[T]`（方法用 `self`，Guard 关闭用 `var self`）；`std.time`（`Duration`/`Instant`/`SystemTime: Hash` 与 `Channel`/`Receiver.RecvTimeout(Duration)`）；`std.ffi`（`ToCString -> ?*U8`、`GcHandle` `FromRaw`/`ToRaw`/`Close`）；`std.alloc`（`SystemAllocator`/`ArenaAllocator`/`PoolAllocator: core.alloc.Allocator`、`TryAllocUninit`）；`std.testing`（`AssertOk`/`AssertErr`/`AssertSome`/`AssertNone`）；`std.hot`（基于 `runtime/hot/` RCU VM 的热更门面，`OnReload((HotReport) -> Unit)`）。
 
 ---
@@ -954,7 +955,7 @@ AttrArg       = [ ident ":" ] Expr .
 | `LEX002` | 未闭合的块注释 `/* ...` |
 | `LEX003` | 数值字面量进制前缀未使用小写 `0b` / `0o` / `0x` |
 | `LEX004` | 非法数值字面量、数字或指数 |
-| `LEX005` | 二进制/八进制整数字面量溢出 64 位 |
+| `LEX005` | 二进制/八进制整数字面量溢出 128 位 |
 | `LEX006` | 非法数值字面量后缀 |
 | `LEX007` | 非法或未知转义序列（`\x`、`\u{...}` 等） |
 | `LEX008` | 未闭合的字符串、多行字符串、内插、字符或字节字面量 |
@@ -992,8 +993,8 @@ AttrArg       = [ ident ":" ] Expr .
 | `SEM040` | 缺少 `unsafe` 边界或 `fixed` 作用域（含对托管堆绕过 `fixed` 取址） |
 | `SEM041` | 违反 `@NoGC` 约束 |
 | `SEM042` | 违反 `@ReprC` 或 `@Union` 约束 |
-| `SEM043` | `@Extern` / `@Export` / C 变参中出现非 FFI-safe 类型 |
-| `SEM044` | `asm` / `CStr` 实参必须为字符串字面量 |
+| `SEM043` | `@Extern` / `@Export` / C 变参中出现非 FFI-safe 类型（含 `F16` / `I128` / `U128`） |
+| `SEM044` | `CStr` 非字符串字面量、非法 `asm` 操作数/占位符/clobber/选项或未知 `@Extern`/`@Export` `abi` |
 | `SEM045` | `@Attribute` 字段类型非编译期常量标量/`String`/无载荷 `enum`/其切片 |
 | `SEM046` | 未定义或未标 `@Attribute` 的注解，或 `@ThreadLocal` 位置非法 |
 | `SEM047` | 注解实参非法，或模块顶层 `let` 非并发安全同步类型 |
@@ -1010,12 +1011,12 @@ AttrArg       = [ ident ":" ] Expr .
 | `SEM058` | 可变参数或 `...expr` 展开错误 |
 | `SEM059` | 缺少容器泛型/长度参数或目标类型上下文 |
 | `SEM060` | 非法 `@Export`，或 `select` 为空/含多个 `_` 分支 |
-| `SEM061` | 不满足 `where` Trait 约束，或引用未声明类型参数/Trait |
+| `SEM061` | 不满足 `where` 或 `@Derive` Trait 约束，或引用未声明类型参数/Trait |
 | `SEM062` | 同文件重复 `def Type`、全局重复 `def Type: Trait` 或同一类型重复定义同名方法 |
 | `SEM063` | 非法 `?.`/`?[`（需 `Option`）或 `??`（需 `Option`/`Result`） |
 | `SEM064` | 非法 `try`，或非法 `@PanicHandler` |
-| `SEM065` | 目标能力门禁（`@When` 裁剪、缺 `HAS_THREADS`、`bare` 禁用内建）、`@Embed` 错误、循环 `type` 别名、非法 `@Align`/`@Section` |
-| `SEM066` | 禁止 `def` 类型别名，或非法 `@Interrupt` |
+| `SEM065` | 目标能力门禁（`@When` 裁剪、缺 `HAS_THREADS`、`bare` 禁用内建、非 `x86_64` 跨 ABI）、`@Embed` 错误、循环 `type` 别名、非法 `@Align`/`@Section` |
+| `SEM066` | 禁止 `def` 类型别名，或非法 `@Interrupt` / `@Naked` / `@TailRec` |
 | `SEM067` | `break`/`continue` 引用未定义循环标签 |
 | `SEM068` | 注解不可应用于当前声明目标 |
 | `SEM069` | 不可重复注解被重复使用 |
@@ -1024,7 +1025,7 @@ AttrArg       = [ ident ":" ] Expr .
 | `SEM072` | 非常量或负的 `Array[T, N]` 长度，或非常量局部整数 `const` |
 | `SEM073` | Trait 继承或实现错误（循环继承、缺失方法、签名不匹配等） |
 | `SEM074` | 闭包或 `spawn` 禁止捕获外层 `var` 形参 |
-| `SEM075` | 非法 `enum(Int)`（泛型、非整数底层、带载荷、非常量/越界/重复判别值） |
+| `SEM075` | 非法 `enum(Int)`（泛型、非 `<=64` 位整数底层、带载荷、非常量/越界/重复判别值） |
 | `SEM076` | `match` 未穷尽 |
 | `SEM077` | 栈源或形参 `Slice[T]` 逃逸违规 |
 | `SEM078` | 在 `core`/`std` 之外使用 `@Intrinsic` |

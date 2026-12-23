@@ -14,7 +14,7 @@ export const chapters = [
           blocks: [
             { p: "Lin is a statically typed language with a self-hosted compiler. You can <a href=\"../index.html#playground\">run a sample in your browser</a> before installing the toolchain." },
             { ul: [
-              "The compiler and linker support <a href=\"#cli-packages/cross-compile\">22 targets</a>. Use <code>lin targets</code> to see what each one supports.",
+              "The compiler and linker support <a href=\"#cli-packages/cross-compile\">29 targets</a>. Use <code>lin targets</code> to see what each one supports.",
               "Use <a href=\"#concurrency\">lightweight tasks</a> for a web service or <a href=\"#hot-update-and-packages\">patch a running game</a> without restarting it.",
               "Optional values, typed errors and exhaustive <code>match</code> help catch mistakes at compile time. For low-level work, see <a href=\"#unsafe-ffi-nogc\">C interop and bare-metal programming</a>."
             ]}
@@ -76,7 +76,7 @@ export const chapters = [
           blocks: [
             { p: "Lin 是一门静态类型的编程语言，编译器本身也用 Lin 编写。安装之前，你可以先在<a href=\"../index.html#playground\">浏览器里运行示例</a>。" },
             { ul: [
-              "内置编译器和链接器支持 <a href=\"#cli-packages/cross-compile\">22 个编译目标</a>。运行 <code>lin targets</code> 可查看各目标的能力。",
+              "内置编译器和链接器支持 <a href=\"#cli-packages/cross-compile\">29 个编译目标</a>。运行 <code>lin targets</code> 可查看各目标的能力。",
               "开发后端服务时，可以用<a href=\"#concurrency\">轻量协程</a>处理并发请求。开发游戏时，可以通过<a href=\"#hot-update-and-packages\">热更新</a>在线调整游戏逻辑。",
               "可空类型、显式错误和穷尽匹配能在编译时发现常见问题。需要访问底层接口时，可以参考 <a href=\"#unsafe-ffi-nogc\">C 互操作与裸机编程</a>。"
             ]}
@@ -157,9 +157,9 @@ export const chapters = [
             { p: "Every value in Lin has a concrete, fixed-size type so your code behaves identically across Windows, Linux, macOS, and WASM32:" },
             { table: [
               ["Category", "Types", "Notes"],
-              ["Signed integers", "<code>I8</code>, <code>I16</code>, <code>I32</code>, <code>I64</code>, <code>ISize</code>", "Integer literals default to <code>I64</code>"],
-              ["Unsigned integers", "<code>U8</code>, <code>U16</code>, <code>U32</code>, <code>U64</code>, <code>USize</code>", "Use <code>U8</code> for raw bytes (e.g. <code>b'A'</code>)"],
-              ["Floating point", "<code>F32</code>, <code>F64</code>", "Float literals default to <code>F64</code>"],
+              ["Signed integers", "<code>I8</code>, <code>I16</code>, <code>I32</code>, <code>I64</code>, <code>I128</code>, <code>ISize</code>", "Integer literals default to <code>I64</code> (<code>i8</code>..<code>i128</code> suffixes)"],
+              ["Unsigned integers", "<code>U8</code>, <code>U16</code>, <code>U32</code>, <code>U64</code>, <code>U128</code>, <code>USize</code>", "Use <code>U8</code> for raw bytes (e.g. <code>b'A'</code>); <code>u8</code>..<code>u128</code> suffixes"],
+              ["Floating point", "<code>F16</code>, <code>F32</code>, <code>F64</code>", "Float literals default to <code>F64</code> (<code>f16</code>, <code>f32</code>, <code>f64</code> suffixes)"],
               ["Logic & Text", "<code>Bool</code>, <code>Char</code>, <code>String</code>, <code>Unit</code>", "<code>String</code> is UTF-8 immutable text; <code>Unit</code> is \"no value\""]
             ]},
             { p: "Lin <strong>never silently converts</strong> between different numeric types (for example, adding an <code>I64</code> and an <code>F64</code> is a compile error). Use explicit <code>as</code> casts when you intend to convert:" },
@@ -221,9 +221,9 @@ export const chapters = [
             { p: "Lin 的每个数值类型都有固定位宽，保证同一份代码在 Windows、Linux、macOS 和 WASM32 上表现完全一致：" },
             { table: [
               ["分类", "类型名", "说明"],
-              ["有符号整数", "<code>I8</code>、<code>I16</code>、<code>I32</code>、<code>I64</code>、<code>ISize</code>", "整数字面量默认为 <code>I64</code>"],
-              ["无符号整数", "<code>U8</code>、<code>U16</code>、<code>U32</code>、<code>U64</code>、<code>USize</code>", "单个字节常用 <code>U8</code>（如 <code>b'A'</code>）"],
-              ["浮点数", "<code>F32</code>、<code>F64</code>", "浮点字面量默认为 <code>F64</code>"],
+              ["有符号整数", "<code>I8</code>、<code>I16</code>、<code>I32</code>、<code>I64</code>、<code>I128</code>、<code>ISize</code>", "整数字面量默认为 <code>I64</code>（支持 <code>i8</code>..<code>i128</code> 后缀）"],
+              ["无符号整数", "<code>U8</code>、<code>U16</code>、<code>U32</code>、<code>U64</code>、<code>U128</code>、<code>USize</code>", "单字节常用 <code>U8</code>（如 <code>b'A'</code>）；支持 <code>u8</code>..<code>u128</code> 后缀"],
+              ["浮点数", "<code>F16</code>、<code>F32</code>、<code>F64</code>", "浮点字面量默认为 <code>F64</code>（支持 <code>f16</code>、<code>f32</code>、<code>f64</code> 后缀）"],
               ["逻辑与文本", "<code>Bool</code>、<code>Char</code>、<code>String</code>、<code>Unit</code>", "<code>String</code> 为不可变 UTF-8；<code>Unit</code> 表示无返回值"]
             ]},
             { p: "Lin <strong>不会悄悄做隐式数值转换</strong>（比如直接把 <code>I64</code> 和 <code>F64</code> 相加会报错，避免精度静默丢失）。需要转换时，用 <code>as</code> 明确写出即可：" },
@@ -466,9 +466,9 @@ export const chapters = [
         },
         {
           id: "networking",
-          h: "Non-Blocking Networking with std.net",
+          h: "Non-Blocking Networking, TLS 1.3 & HTTPS",
           blocks: [
-            { p: "<code>std.net</code> integrates with Lin's runtime poller, so writing straightforward synchronous-looking code inside <code>spawn { ... }</code> automatically yields while waiting on sockets:" },
+            { p: "<code>std.net</code> integrates with Lin's runtime poller, so writing straightforward synchronous-looking code inside <code>spawn { ... }</code> automatically yields while waiting on sockets. On top of <code>std.net</code>, <code>std.crypto</code> and <code>std.tls</code> provide a zero-dependency TLS 1.3 client &amp; server, and <code>std.http</code> provides HTTP/1.1 + native HTTPS client/server, a pooled Keep-Alive <code>Client</code>, WHATWG SSE streaming (<code>OpenSse</code> / <code>BeginSse</code>), and <code>ResponseWriter.Hijack</code> protocol upgrades:" },
             { code: "lin", title: "tcp_echo.lin", src: "import std.io\nimport std.net\n\npub fun Main() -> I64 {\n\tlet addr = net.SocketAddr.Parse(\"127.0.0.1:8080\") ?? net.SocketAddr.New(net.IpAddr.LocalhostV4(), 8080u16)\n\tvar listener = match net.TcpListener.Listen(addr) {\n\t\t.Ok(l) => l\n\t\t.Err(e) => { Println(\"listen failed: ${e}\"); return 1 }\n\t}\n\tdefer { listener.Close() }\n\tPrintln(\"Echo server listening on 127.0.0.1:8080\")\n\tfor {\n\t\tif let .Ok(conn) = listener.Accept() {\n\t\t\t_ = spawn {\n\t\t\t\tvar c = conn\n\t\t\t\tdefer { c.Close() }\n\t\t\t\tlet buf: List[U8] = []\n\t\t\t\tif let .Ok(n) = c.Read(buf, 4096) {\n\t\t\t\t\tif n > 0 {\n\t\t\t\t\t\t_ = io.WriteAll(var c, buf[0..n])\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\t0\n}" }
           ]
         }
@@ -500,9 +500,9 @@ export const chapters = [
         },
         {
           id: "networking",
-          h: "基于 std.net 的非阻塞网络编程",
+          h: "基于 std.net / std.tls / std.http 的非阻塞网络编程",
           blocks: [
-            { p: "<code>std.net</code> 已接入运行时事件轮询器。你在 <code>spawn { ... }</code> 里按直观的同步方式读写 Socket，底层会在等待网络 I/O 时自动让出调度，不会阻塞整个进程：" },
+            { p: "<code>std.net</code> 已接入运行时事件轮询器。你在 <code>spawn { ... }</code> 里按直观的同步方式读写 Socket，底层会在等待网络 I/O 时自动让出调度；在此之上，<code>std.crypto</code> 与 <code>std.tls</code> 提供零外部依赖的 TLS 1.3 客户端与服务端，<code>std.http</code> 提供 HTTP/1.1 与原生 HTTPS 客户端/服务端、Keep-Alive 连接池 <code>Client</code>、SSE 流式读写（<code>OpenSse</code> / <code>BeginSse</code>）及 <code>ResponseWriter.Hijack</code> 协议升级：" },
             { code: "lin", title: "tcp_echo.lin", src: "import std.io\nimport std.net\n\npub fun Main() -> I64 {\n\tlet addr = net.SocketAddr.Parse(\"127.0.0.1:8080\") ?? net.SocketAddr.New(net.IpAddr.LocalhostV4(), 8080u16)\n\tvar listener = match net.TcpListener.Listen(addr) {\n\t\t.Ok(l) => l\n\t\t.Err(e) => { Println(\"监听端口失败: ${e}\"); return 1 }\n\t}\n\tdefer { listener.Close() }\n\tPrintln(\"Echo 服务已启动: 127.0.0.1:8080\")\n\tfor {\n\t\tif let .Ok(conn) = listener.Accept() {\n\t\t\t_ = spawn {\n\t\t\t\tvar c = conn\n\t\t\t\tdefer { c.Close() }\n\t\t\t\tlet buf: List[U8] = []\n\t\t\t\tif let .Ok(n) = c.Read(buf, 4096) {\n\t\t\t\t\tif n > 0 {\n\t\t\t\t\t\t_ = io.WriteAll(var c, buf[0..n])\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\t0\n}" }
           ]
         }
@@ -514,7 +514,7 @@ export const chapters = [
     num: "06",
     en: {
       title: "Unsafe, C FFI & Bare-Metal Core",
-      lead: "Drop down to raw pointers, interoperate with C libraries (shared or static), target 22 platforms with @When, and write allocation-free @NoGC or bare-metal code.",
+      lead: "Drop down to raw pointers, interoperate with C libraries (shared or static), target 29 platforms with @When, and write allocation-free @NoGC, UEFI, or bare-metal code.",
       sections: [
         {
           id: "unsafe-pointers",
@@ -529,7 +529,7 @@ export const chapters = [
           id: "c-ffi",
           h: "Calling C Libraries (@Extern & fixed)",
           blocks: [
-            { p: "Declare external C functions with <code>@Extern(\"symbol\")</code> (optionally specifying <code>lib: \"...\"</code>). If you pass the address of a GC-managed object into C, wrap it with <code>fixed (obj) { ... }</code> so the GC keeps it alive while C uses its <code>*T</code> pointer:" },
+            { p: "Declare external C functions with <code>@Extern(\"symbol\")</code> (optionally specifying <code>lib: \"...\"</code> and cross-ABI <code>abi: \"c\" | \"win64\" | \"sysv64\"</code> on x86_64; <code>@Export</code> accepts <code>abi</code> too). Note that <code>F16</code>, <code>I128</code>, and <code>U128</code> are gated at C FFI boundaries (<code>SEM043</code>) — pass <code>U16</code> bits, a <code>@ReprC struct</code>, or pointers instead. If you pass the address of a GC-managed object into C, wrap it with <code>fixed (obj) { ... }</code> so the GC keeps it alive while C uses its <code>*T</code> pointer:" },
             { code: "lin", title: "ffi_demo.lin", src: "@Extern(\"puts\")\nfun c_puts(s: *U8) -> I32\n\n@Extern(\"write_buf\")\nfun c_write_buf(ptr: *U8, len: USize) -> I32\n\npub fun SendPinned(data: ^Array[U8, 256]) {\n\tfixed (data) {\n\t\tunsafe {\n\t\t\t_ = c_write_buf(data.AsPtr() as *U8, 256)\n\t\t}\n\t}\n}" },
             { callout: "tip", html: "<strong>Exporting Lin as a C library:</strong> Pass <code>--shared</code> (<code>.dll</code> / <code>.so</code> / <code>.dylib</code>) or <code>--static</code> (<code>.a</code> / <code>.lib</code>) to <code>lin build</code> — including for Android, OpenHarmony, and iOS — so C, C++, Swift, Kotlin/JNI, Python, or C# can link directly." }
           ]
@@ -549,7 +549,8 @@ export const chapters = [
             { p: "Lin separates <strong>allocation-free code</strong> from <strong>no-runtime bare-metal builds</strong> cleanly:" },
             { ul: [
               "<code>@NoGC</code> / <code>@file:NoGC</code>: Statically forbids GC heap allocations (<code>box</code>, closures, GC collections, string concat/interpolation, <code>spawn</code>) inside a function or file. Great for game-engine hot loops and audio DSP inside normal apps.",
-              "<code>bare = true</code> (in <code>lin.toml</code>) or <code>--bare</code> (CLI): Skips linking the GC, scheduler, and runtime entirely, forbids runtime-dependent <code>Print</code>/<code>Println</code> (<code>SEM065</code>), and compiles <code>Main()</code> as a direct synchronous entry point.",
+              "<code>bare = true</code> (in <code>lin.toml</code>) or <code>--bare</code> (CLI): Skips linking the GC, scheduler, and runtime entirely, forbids runtime-dependent <code>Print</code>/<code>Println</code> (<code>SEM065</code>), and compiles <code>Main()</code> (or custom <code>@Export(\"_start\")</code> / UEFI <code>@Export(\"efi_main\")</code>) directly for MCUs, 64-bit OS kernels, and UEFI apps.",
+              "<code>asm</code> &amp; low-level attributes: Controlled inline assembly <code>asm(x, out y, \"memory\") { ... }</code> (with <code>.byte</code>/<code>.hword</code>/<code>.word</code>), plus <code>@Naked</code>, <code>@Interrupt</code>, <code>@Section</code>, <code>@Align</code>, <code>@Packed</code>, <code>@Union</code>, <code>@Weak</code>, and <code>@Cold</code>.",
               "<code>@file:Unsafe</code> / <code>unsafe = true</code>: Marks a low-level file or HAL package as implicitly <code>unsafe</code> inside its bodies without weakening the external safety contract of its <code>pub</code> API.",
               "<code>@PanicHandler</code>: Registers a single global no-GC panic hook (invoked on bare-metal panics before hardware trap, and on uncaught panics in hosted apps)."
             ]},
@@ -576,7 +577,7 @@ export const chapters = [
           id: "c-ffi",
           h: "调用 C 库（@Extern 与 fixed）",
           blocks: [
-            { p: "通过 <code>@Extern(\"符号名\")</code>（可选 <code>lib: \"...\"</code>）声明外部 C 函数。如果你需要把 GC 管理的堆对象地址传给 C，务必用 <code>fixed (obj) { ... }</code> 固定该对象，确保在 C 函数执行期间 GC 不会提前回收它：" },
+            { p: "通过 <code>@Extern(\"符号名\")</code>（可选 <code>lib: \"...\"</code> 以及 x86_64 跨调用约定 <code>abi: \"c\" | \"win64\" | \"sysv64\"</code>；<code>@Export</code> 同样支持 <code>abi</code>）声明外部 C 函数。注意 <code>F16</code>、<code>I128</code>、<code>U128</code> 不直接跨越 C FFI 值边界（<code>SEM043</code>），请用 <code>U16</code> 位模式、<code>@ReprC struct</code> 或指针传递。如果你需要把 GC 管理的堆对象地址传给 C，务必用 <code>fixed (obj) { ... }</code> 固定该对象，确保在 C 函数执行期间 GC 不会提前回收它：" },
             { code: "lin", title: "ffi_demo.lin", src: "@Extern(\"puts\")\nfun c_puts(s: *U8) -> I32\n\n@Extern(\"write_buf\")\nfun c_write_buf(ptr: *U8, len: USize) -> I32\n\npub fun SendPinned(data: ^Array[U8, 256]) {\n\tfixed (data) {\n\t\tunsafe {\n\t\t\t_ = c_write_buf(data.AsPtr() as *U8, 256)\n\t\t}\n\t}\n}" },
             { callout: "tip", html: "<strong>将 Lin 编译为 C 动态库或静态库：</strong>给 <code>lin build</code> 加上 <code>--shared</code>（<code>.dll</code> / <code>.so</code> / <code>.dylib</code>）或 <code>--static</code>（<code>.a</code> / <code>.lib</code>），同样适用于 Android / OpenHarmony / iOS，可直接供 C / C++ / Swift / Kotlin(JNI) / Python / C# 链接调用。" }
           ]
@@ -596,7 +597,8 @@ export const chapters = [
             { p: "Lin 将<strong>「禁止 GC 分配」</strong>与<strong>「无运行时裸跑」</strong>清晰分层：" },
             { ul: [
               "<code>@NoGC</code> / <code>@file:NoGC</code>：在编译期静态禁止堆分配（<code>box</code>、闭包、GC 集合、字符串拼接/内插、<code>spawn</code>），适合普通应用里的游戏热点循环与音频 DSP。",
-              "<code>bare = true</code>（<code>lin.toml</code>）或 <code>--bare</code>（CLI）：彻底剥离 GC、调度器与运行时，语义期禁用 <code>Print</code>/<code>Println</code>（<code>SEM065</code>），<code>Main()</code> 退化为纯同步入口；支持 <code>lin init --bare</code> 一键建工程。",
+              "<code>bare = true</code>（<code>lin.toml</code>）或 <code>--bare</code>（CLI）：彻底剥离 GC、调度器与运行时，语义期禁用 <code>Print</code>/<code>Println</code>（<code>SEM065</code>），支持 <code>Main()</code>、自定义 <code>@Export(\"_start\")</code> 或 UEFI <code>@Export(\"efi_main\")</code> 直出 MCU 固件、64 位内核与 UEFI 应用。",
+              "<code>asm</code> 与底层属性：受控内嵌汇编 <code>asm(x, out y, \"memory\") { ... }</code>（支持寄存器操作数与 <code>.byte</code>/<code>.hword</code>/<code>.word</code>），配合 <code>@Naked</code>、<code>@Interrupt</code>、<code>@Section</code>、<code>@Align</code>、<code>@Packed</code>、<code>@Union</code>、<code>@Weak</code> 与 <code>@Cold</code>。",
               "<code>@file:Unsafe</code> / <code>unsafe = true</code>：让底层驱动或 HAL 包内部免写重复 <code>unsafe { ... }</code>，同时保持对外 <code>pub</code> API 安全契约不变。",
               "<code>@PanicHandler</code>：注册全局唯一的无 GC 崩溃接管函数（裸跑模式在硬件 trap 前触发；有运行时模式在未捕获 <code>panic</code> 退出前触发）。"
             ]},
@@ -632,18 +634,20 @@ export const chapters = [
               ["<code>lin fetch [dir]</code>", "Fetch dependencies using lin.lock first", "<code>lin fetch</code>"],
               ["<code>lin update [dir]</code>", "Refresh pins within the declared constraints", "<code>lin update</code>"],
               ["<code>lin publish [dir]</code>", "Check a package and push its version tag. --dry-run only checks", "<code>lin publish --dry-run</code>"],
-              ["<code>lin check [target]</code>", "Fast type-check without generating binaries", "<code>lin check --deny-warnings</code>"],
-              ["<code>lin build [target]</code>", "Compile native executable, <code>--shared</code>, or <code>--static</code> library", "<code>lin build . -o app</code>"],
+              ["<code>lin check [target]</code>", "Fast type-check without generating binaries (supports <code>--format json</code>)", "<code>lin check --deny-warnings</code>"],
+              ["<code>lin build [target]</code>", "Compile native executable, <code>--shared</code>, or <code>--static</code> library (supports <code>--cpu</code>, <code>--opt</code>, <code>--format json</code>)", "<code>lin build . -o app</code>"],
               ["<code>lin run [target] [-- args...]</code>", "Compile and execute immediately (host, <code>--target js</code>, or <code>wasm32-wasi</code>)", "<code>lin run main.lin -- --port 8080</code>"],
               ["<code>lin patch --baseline &lt;meta&gt;</code>", "Generate zero-JIT <code>.lbc</code> hot-update delta patch", "<code>lin patch --baseline base.linmeta</code>"],
-              ["<code>lin test [target]</code>", "Run <code>@Test</code> unit tests in parallel with caching (supports <code>wasm32-wasi</code> &amp; <code>js</code>)", "<code>lin test -v</code>"],
+              ["<code>lin test [target]</code>", "Run <code>@Test</code> unit tests in parallel with caching (supports <code>wasm32-wasi</code>, <code>js</code>, <code>--format json</code>)", "<code>lin test -v</code>"],
               ["<code>lin bench [target]</code>", "Run <code>@Bench</code> microbenchmarks", "<code>lin bench --save base</code>"],
               ["<code>lin fmt [--check] [-w] &lt;path&gt;</code>", "Format Lin source files/directories or check in CI", "<code>lin fmt --check .</code>"],
-              ["<code>lin doc [target]</code>", "Generate offline HTML or Markdown API docs", "<code>lin doc std -o docs</code>"],
+              ["<code>lin doc [target]</code>", "Generate offline HTML, Markdown, or LLM (<code>--format llms</code>) API docs", "<code>lin doc std -o docs</code>"],
+              ["<code>lin inspect [target]</code>", "Export read-only semantic JSON snapshot for tools &amp; AI agents", "<code>lin inspect --format json</code>"],
               ["<code>lin gen &lt;target&gt;</code>", "Run source generators (e.g. <code>@Serialize</code>)", "<code>lin gen src -o gen.lin</code>"],
-              ["<code>lin targets [--json]</code>", "List all 22 built-in targets, formats &amp; capability bits", "<code>lin targets</code>"],
+              ["<code>lin targets [--json]</code>", "List all 29 built-in targets, formats &amp; capability bits", "<code>lin targets</code>"],
               ["<code>lin clean [--all]</code>", "Clean build/test cache (<code>.lin/cache</code>, <code>.lin/tmp</code>, <code>.lin/doc</code>)", "<code>lin clean</code>"],
               ["<code>lin lsp</code>", "Start stdio JSON-RPC Language Server (used by VS Code)", "<code>lin lsp</code>"],
+              ["<code>lin mcp</code>", "Start stdio JSON-RPC Model Context Protocol server for AI agents", "<code>lin mcp</code>"],
               ["<code>lin version</code>", "Print compiler version and host target", "<code>lin version</code>"]
             ]}
           ]
@@ -661,7 +665,7 @@ export const chapters = [
           id: "cross-compile",
           h: "Cross-Compilation & Multi-Target Builds",
           blocks: [
-            { p: "Because Lin emits PE64, ELF64, Mach-O 64, WASM32, ES Module JS, and bare-metal ELF32/<code>.bin</code> directly with its own built-in linker (including <code>.a</code>/<code>.lib</code> archivers and Apple Ad-hoc signing), you can cross-compile from <em>any</em> host OS to <em>any</em> of 22 supported targets with zero external SDKs (run <code>lin targets</code> to inspect):" },
+            { p: "Because Lin emits PE64/PE32+, ELF32/ELF64, Mach-O 64, WASM32, ES Module JS, and bare-metal <code>.bin</code>/<code>.hex</code>/<code>.uf2</code> directly with its own built-in linker (including <code>.a</code>/<code>.lib</code> archivers and Apple Ad-hoc signing), you can cross-compile from <em>any</em> host OS to <em>any</em> of 29 supported targets with zero external SDKs (run <code>lin targets</code> to inspect):" },
             { table: [
               ["Target String", "Output Format", "Platform &amp; Notes"],
               ["<code>x86_64-windows</code> / <code>aarch64-windows</code>", "PE64 (<code>.exe</code> / <code>.dll</code> / <code>.lib</code>)", "Windows x86_64 &amp; ARM64 (COFF static libs)"],
@@ -673,6 +677,8 @@ export const chapters = [
               ["<code>aarch64-ios</code> / <code>aarch64-iossim</code>", "Mach-O 64 <code>.dylib</code> / <code>.a</code>", "iOS &amp; iOS Simulator (<code>@rpath</code> + <code>__.SYMDEF</code>, zero Xcode)"],
               ["<code>wasm32-wasi</code> / <code>wasm32-none</code>", "WebAssembly (<code>.wasm</code>)", "WASI Preview1 &amp; bare-mode browser modules (whole-program DCE)"],
               ["<code>js</code> / <code>js-web</code> / <code>js-none</code>", "ES Module (<code>.mjs</code>)", "Standalone JS module with WASM32-isomorphic ABI (Node.js &amp; browsers)"],
+              ["<code>x86_64-uefi</code> / <code>aarch64-uefi</code> / <code>riscv64-uefi</code> / <code>loongarch64-uefi</code>", "PE32+ (<code>.efi</code>)", "64-bit UEFI applications (<code>@Export(\"efi_main\")</code>, zero external linker)"],
+              ["<code>x86_64-none</code> / <code>aarch64-none</code> / <code>loongarch64-none</code>", "ELF64 (<code>.elf</code>)", "64-bit freestanding OS kernels (<code>@Export(\"_start\")</code>)"],
               ["<code>riscv32-none</code> / <code>riscv64-none</code> / <code>thumbv7em-none</code>", "ELF32/64 (<code>.elf</code>) / <code>.bin</code> / <code>.hex</code> / <code>.uf2</code>", "Bare-metal RISC-V 32/64 &amp; ARM Cortex-M MCUs"]
             ]},
             { code: "bash", title: "Cross-compiling desktop, mobile, web & MCU targets", src: "# Default zero-libc static Linux executable from Windows or macOS:\nlin build . --target x86_64-linux\n\n# Mobile native libraries with zero NDK / Xcode:\nlin build mylib --target aarch64-android --shared\nlin build mylib --target aarch64-ios --static\n\n# Bare-metal MCU firmware:\nlin build fw --target thumbv7em-none --bare\n\n# Build multiple targets in one command (comma-separated):\nlin build . --target x86_64-windows,x86_64-linux,aarch64-macos" },
@@ -718,7 +724,7 @@ export const chapters = [
           id: "fmt-doc-gen",
           h: "Formatter (fmt), Docs (doc) & Codegen (gen)",
           blocks: [
-            { code: "bash", title: "Formatting, documentation, and source generation", src: "# Format files or entire directories in place, or verify in CI with --check\nlin fmt -w src\nlin fmt --check .\n\n# Inspect all 22 targets & capabilities, or clean build/test cache\nlin targets\nlin clean\n\n# Generate a searchable 3-column HTML API doc site from /// doc comments\nlin doc src -o docs_out\n# Or Markdown API docs:\nlin doc src --format md -o docs_md\n\n# Preview or emit generated code for @Serialize structs\nlin gen src -o src/generated.gen.lin" }
+            { code: "bash", title: "Formatting, documentation, AI tooling, and source generation", src: "# Format files or entire directories in place, or verify in CI with --check\nlin fmt -w src\nlin fmt --check .\n\n# Inspect all 29 targets & capabilities, or clean build/test cache\nlin targets\nlin clean\n\n# Generate searchable HTML, Markdown, or compact LLM reference docs\nlin doc src -o docs_out\nlin doc src --format md -o docs_md\nlin doc --format llms -o llms.txt\n\n# Machine-readable JSON envelopes & built-in MCP server for AI coding agents\nlin check --format json\nlin inspect --format json\nlin mcp\n\n# Preview or emit generated code for @Serialize structs\nlin gen src -o src/generated.gen.lin" }
           ]
         }
       ]
@@ -745,18 +751,20 @@ export const chapters = [
               ["<code>lin fetch [dir]</code>", "优先使用 lin.lock 拉取依赖", "<code>lin fetch</code>"],
               ["<code>lin update [dir]</code>", "在约束允许的范围内更新锁定版本", "<code>lin update</code>"],
               ["<code>lin publish [dir]</code>", "检查包并推送版本标签，--dry-run 只检查", "<code>lin publish --dry-run</code>"],
-              ["<code>lin check [目标]</code>", "快速类型检查，不生成二进制", "<code>lin check --deny-warnings</code>"],
-              ["<code>lin build [目标]</code>", "编译为原生可执行文件、<code>--shared</code> 动态库或 <code>--static</code> 静态库", "<code>lin build . -o app</code>"],
+              ["<code>lin check [目标]</code>", "快速类型检查，不生成二进制（支持 <code>--format json</code>）", "<code>lin check --deny-warnings</code>"],
+              ["<code>lin build [目标]</code>", "编译为原生可执行文件、<code>--shared</code> 动态库或 <code>--static</code> 静态库（支持 <code>--cpu</code>、<code>--opt</code>、<code>--format json</code>）", "<code>lin build . -o app</code>"],
               ["<code>lin run [目标] [-- 参数...]</code>", "编译并立即运行（支持宿主、<code>--target js</code> 与 <code>wasm32-wasi</code>）", "<code>lin run main.lin -- --port 8080</code>"],
               ["<code>lin patch --baseline &lt;meta&gt;</code>", "生成零 JIT <code>.lbc</code> 热更新差量字节码补丁", "<code>lin patch --baseline base.linmeta</code>"],
-              ["<code>lin test [目标]</code>", "并行运行 <code>@Test</code> 单元测试（带缓存，支持 <code>wasm32-wasi</code> 与 <code>js</code>）", "<code>lin test -v</code>"],
+              ["<code>lin test [目标]</code>", "并行运行 <code>@Test</code> 单元测试（带缓存，支持 <code>wasm32-wasi</code>、<code>js</code>、<code>--format json</code>）", "<code>lin test -v</code>"],
               ["<code>lin bench [目标]</code>", "运行 <code>@Bench</code> 性能基准测试", "<code>lin bench --save base</code>"],
               ["<code>lin fmt [--check] [-w] &lt;路径&gt;</code>", "格式化文件/目录或执行 CI 格式校验", "<code>lin fmt --check .</code>"],
-              ["<code>lin doc [目标]</code>", "生成离线 HTML 或 Markdown API 文档", "<code>lin doc std -o docs</code>"],
+              ["<code>lin doc [目标]</code>", "生成离线 HTML、Markdown 或 LLM（<code>--format llms</code>）API 文档", "<code>lin doc std -o docs</code>"],
+              ["<code>lin inspect [目标]</code>", "导出只读语义快照 JSON（供外部工具与 AI Agent 消费）", "<code>lin inspect --format json</code>"],
               ["<code>lin gen &lt;目标&gt;</code>", "运行源码生成器（如 <code>@Serialize</code>）", "<code>lin gen src -o gen.lin</code>"],
-              ["<code>lin targets [--json]</code>", "列出全部 22 个内置编译目标、格式与能力位", "<code>lin targets</code>"],
+              ["<code>lin targets [--json]</code>", "列出全部 29 个内置编译目标、格式与能力位", "<code>lin targets</code>"],
               ["<code>lin clean [--all]</code>", "清理构建与测试缓存（<code>.lin/cache</code>、<code>.lin/tmp</code>、<code>.lin/doc</code>）", "<code>lin clean</code>"],
               ["<code>lin lsp</code>", "启动 stdio JSON-RPC 语言服务（供 VS Code 调用）", "<code>lin lsp</code>"],
+              ["<code>lin mcp</code>", "启动 stdio JSON-RPC MCP 服务（供 AI 编码 Agent 调用）", "<code>lin mcp</code>"],
               ["<code>lin version</code>", "查看当前编译器版本与宿主目标", "<code>lin version</code>"]
             ]}
           ]
@@ -774,7 +782,7 @@ export const chapters = [
           id: "cross-compile",
           h: "零外部工具链交叉编译与多目标构建",
           blocks: [
-            { p: "因为 Lin 内置了 PE64、ELF64、Mach-O 64、WASM32、ES Module JS 与裸机 ELF32/<code>.bin</code> 纯原生链接器（含 <code>.a</code>/<code>.lib</code> 归档器与 Apple Ad-hoc 签名），你可以在<strong>任意操作系统</strong>上零外部 SDK 直出 22 个平台产物（运行 <code>lin targets</code> 查看完整列表）：" },
+            { p: "因为 Lin 内置了 PE64/PE32+、ELF32/ELF64、Mach-O 64、WASM32、ES Module JS 与裸机 <code>.bin</code>/<code>.hex</code>/<code>.uf2</code> 纯原生链接器（含 <code>.a</code>/<code>.lib</code> 归档器与 Apple Ad-hoc 签名），你可以在<strong>任意操作系统</strong>上零外部 SDK 直出 29 个平台产物（运行 <code>lin targets</code> 查看完整列表）：" },
             { table: [
               ["目标标识（--target）", "产物格式", "适用平台与特性"],
               ["<code>x86_64-windows</code> / <code>aarch64-windows</code>", "PE64（<code>.exe</code> / <code>.dll</code> / <code>.lib</code>）", "Windows x86_64 与 ARM64（COFF 静态库）"],
@@ -786,6 +794,8 @@ export const chapters = [
               ["<code>aarch64-ios</code> / <code>aarch64-iossim</code>", "Mach-O 64 <code>.dylib</code> / <code>.a</code>", "iOS 与模拟器（<code>@rpath</code> + <code>__.SYMDEF</code>，零 Xcode）"],
               ["<code>wasm32-wasi</code> / <code>wasm32-none</code>", "WebAssembly（<code>.wasm</code>）", "WASI Preview1 与浏览器 bare 裸跑模块（全程序 DCE 瘦身）"],
               ["<code>js</code> / <code>js-web</code> / <code>js-none</code>", "ES Module（<code>.mjs</code>）", "独立 JS 模块，与 WASM32 同构 ABI（Node.js 与浏览器直跑）"],
+              ["<code>x86_64-uefi</code> / <code>aarch64-uefi</code> / <code>riscv64-uefi</code> / <code>loongarch64-uefi</code>", "PE32+（<code>.efi</code>）", "4 架构 64 位 UEFI 应用（<code>@Export(\"efi_main\")</code>，零外部链接器）"],
+              ["<code>x86_64-none</code> / <code>aarch64-none</code> / <code>loongarch64-none</code>", "ELF64（<code>.elf</code>）", "64 位无宿主裸机内核（<code>@Export(\"_start\")</code>）"],
               ["<code>riscv32-none</code> / <code>riscv64-none</code> / <code>thumbv7em-none</code>", "ELF32/64（<code>.elf</code>）/ <code>.bin</code> / <code>.hex</code> / <code>.uf2</code>", "RISC-V 32/64 与 ARM Cortex-M 单片机裸机固件"]
             ]},
             { code: "bash", title: "桌面、移动端、Web 与单片机一键交叉编译", src: "# 在 Windows / macOS 上直出默认零 libc 静态 Linux 二进制：\nlin build . --target x86_64-linux\n\n# 无需 NDK / Xcode，直出移动端原生库：\nlin build mylib --target aarch64-android --shared\nlin build mylib --target aarch64-ios --static\n\n# 直出单片机裸机固件：\nlin build fw --target thumbv7em-none --bare\n\n# 逗号分隔，一条命令同时编译多个平台：\nlin build . --target x86_64-windows,x86_64-linux,aarch64-macos" },
@@ -831,7 +841,7 @@ export const chapters = [
           id: "fmt-doc-gen",
           h: "格式化（fmt）、文档生成（doc）与代码生成（gen）",
           blocks: [
-            { code: "bash", title: "常用辅助命令", src: "# 格式化文件或整个目录（-w 原地覆写，--check 用于 CI 校验）\nlin fmt -w src\nlin fmt --check .\n\n# 查看全部 22 个编译目标与能力位，或清理构建/测试缓存\nlin targets\nlin clean\n\n# 根据 /// 文档注释生成带全局搜索的三栏式离线 HTML API 文档\nlin doc src -o docs_out\n# 或输出为 Markdown：\nlin doc src --format md -o docs_md\n\n# 为标注了 @Serialize 的结构体生成序列化源码\nlin gen src -o src/generated.gen.lin" }
+            { code: "bash", title: "常用辅助与 AI 工具链命令", src: "# 格式化文件或整个目录（-w 原地覆写，--check 用于 CI 校验）\nlin fmt -w src\nlin fmt --check .\n\n# 查看全部 29 个编译目标与能力位，或清理构建/测试缓存\nlin targets\nlin clean\n\n# 生成三栏式离线 HTML、Markdown 或紧凑 LLM 参考文档\nlin doc src -o docs_out\nlin doc src --format md -o docs_md\nlin doc --format llms -o llms.txt\n\n# 统一机器可读 JSON 输出与内置 MCP 服务（供 AI 编码 Agent 调用）\nlin check --format json\nlin inspect --format json\nlin mcp\n\n# 为标注了 @Serialize 的结构体生成序列化源码\nlin gen src -o src/generated.gen.lin" }
           ]
         }
       ]
@@ -950,7 +960,7 @@ export const chapters = [
           id: "vscode-extension",
           h: "Installing the Lin VS Code Extension",
           blocks: [
-            { p: "The official Lin extension has zero external npm dependencies and talks directly to the built-in <code>lin lsp</code> server. It provides syntax highlighting, live error squiggles, hover type signatures, go-to-definition, document formatting, and a workspace test runner." },
+            { p: "The official Lin extension has zero external npm dependencies and talks directly to the built-in <code>lin lsp</code> server. It provides syntax highlighting, live error squiggles, hover type signatures, go-to-definition, find all references, cross-file symbol rename, document formatting, and a workspace test runner." },
             { ol: [
               `Download <code>lin-&lt;ver&gt;-vscode.vsix</code> from <a href="${repo}/releases/latest" target="_blank" rel="noopener">GitHub Releases</a> (it is also bundled inside the release archive under <code>editors/</code>).`,
               "Install it from the terminal — or open VS Code, press <code>Ctrl+Shift+P</code>, and run <code>Extensions: Install from VSIX...</code>:"
@@ -1018,7 +1028,7 @@ export const chapters = [
           id: "vscode-extension",
           h: "安装与配置 Lin VS Code 插件",
           blocks: [
-            { p: "官方 VS Code 插件零外部 npm 依赖，直接连接内置的 <code>lin lsp</code> 语言服务器，开箱提供语法高亮、实时错误波浪线、悬停类型签名提示、跨文件跳转定义、保存自动格式化以及工作区一键测试。" },
+            { p: "官方 VS Code 插件零外部 npm 依赖，直接连接内置的 <code>lin lsp</code> 语言服务器，开箱提供语法高亮、实时错误波浪线、悬停类型签名提示、跨文件跳转定义、查找全部引用、跨文件重命名、保存自动格式化以及工作区一键测试。" },
             { ol: [
               `从 <a href="${repo}/releases/latest" target="_blank" rel="noopener">GitHub Releases</a> 下载 <code>lin-&lt;ver&gt;-vscode.vsix</code>（发行压缩包的 <code>editors/</code> 目录内也附带了同一文件）。`,
               "在终端执行安装命令——或者在 VS Code 里按 <code>Ctrl+Shift+P</code>，搜索并执行 <code>Extensions: Install from VSIX...</code> 选择该文件："

@@ -1,6 +1,6 @@
 # Lin 编译器架构
 
-Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一采用零外部工具链（零 gcc / 外部 linker / `codesign`）的原生后端：**Windows x86_64 / ARM64 Native PE64**、**Linux / FreeBSD / Android / OHOS x86_64 / ARM64 / RISC-V 64 / LoongArch64 Native ELF64**（`x86_64-linux` / `aarch64-linux` / `riscv64-linux` / `loongarch64-linux` 默认零 libc 纯 syscall 静态 ELF64，并支持 `no_libc = true` / `--no-libc` 门禁）、**macOS / iOS / iOS Simulator ARM64 Native Mach-O 64**、**WASM32 Native**、**JavaScript（ES Module `.mjs`）**、**RISC-V 32（RV32IM）** 与 **ARM Cortex-M（`thumbv7em-none` Thumb-2）** 裸机 ELF32 / raw `.bin`，全平台支持可执行文件、`--shared` / `shared = true` 动态库（`.dll`/`.so`/`.dylib`）与 `--static` / `static = true` 静态库（`.a`/`.lib`）直出。冷启动自举采用上一版官方 Release 原生二进制（经 SHA-256 校验，支持 `LIN_STAGE0` 离线覆盖）。
+Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一采用零外部工具链（零 gcc / 外部 linker / `codesign`）的 **29 目标**原生后端：**Windows x86_64 / ARM64 Native PE64**、**Linux / FreeBSD / Android / OHOS x86_64 / ARM64 / RISC-V 64 / LoongArch64 Native ELF64**（`x86_64-linux` / `aarch64-linux` / `riscv64-linux` / `loongarch64-linux` 默认零 libc 纯 syscall 静态 ELF64，并支持 `no_libc = true` / `--no-libc` 门禁）、**macOS / iOS / iOS Simulator ARM64 Native Mach-O 64**、**WASM32 Native**、**JavaScript（ES Module `.mjs`）**、**4 架构 64 位 UEFI（`x86_64`/`aarch64`/`riscv64`/`loongarch64-uefi` PE32+ `.efi`）**、**64 位裸机内核 ELF64（`x86_64`/`aarch64`/`riscv64`/`loongarch64-none`）**、**RISC-V 32（RV32IM）** 与 **ARM Cortex-M（`thumbv7em-none` Thumb-2）** 裸机 ELF32 / raw `.bin`，全平台支持可执行文件、`--shared` / `shared = true` 动态库（`.dll`/`.so`/`.dylib`）与 `--static` / `static = true` 静态库（`.a`/`.lib`）直出。冷启动自举采用上一版官方 Release 原生二进制（经 SHA-256 校验，支持 `LIN_STAGE0` 离线覆盖）。
 
 ## 编译管线
 
@@ -29,10 +29,10 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 
 | 路径 | 职责 |
 | --- | --- |
-| `compiler/` | 单包（`compiler/lin.toml`）分层自举编译器：`main.lin`（CLI 入口）、`wasm_playground.lin`（WASM32 浏览器入口）及 10 个单向依赖子模块：`diag/`（零依赖结构化 `Diagnostic`、`DiagCode`、紧凑 `Span` 与 JSON/文本格式化）、`target/`、`manifest/`（清单、SemVer、索引与 Git 锁定，宿主端负责发布）、`dwarf/`、`syntax/`、`sem/`、`ir/`、`hot/`（`.lbc` 字节码、基线快照、离线测试 VM 与 ABI 校验）、`backend/`、`tools/`（`fmt`、`doc`、`gen`、`lsp`） |
-| `core/` | 纯 Lin 无 GC / 零 OS 基础库（`core/lin.toml`，`bare = true`：`core.prelude`、`core.ffi`、`core.alloc`、`core.sort`、`core.math`、`core.mem`、`core.bits`、`core.simd`、`core.fmt`、`core.buf`、`core.embed`、`core.arch`、`core.atomic`、`core.mmio`、`core.sync`、`core.hint`） |
+| `compiler/` | 单包（`compiler/lin.toml`）分层自举编译器：`main.lin`（CLI 入口）、`wasm_playground.lin`（WASM32 浏览器入口）及 10 个单向依赖子模块：`diag/`（零依赖结构化 `Diagnostic`、`DiagCode`、紧凑 `Span` 与 JSON/文本格式化）、`target/`、`manifest/`（清单、SemVer、索引与 Git 锁定，宿主端负责发布）、`dwarf/`、`syntax/`、`sem/`、`ir/`、`hot/`（`.lbc` 字节码、基线快照、离线测试 VM 与 ABI 校验）、`backend/`、`tools/`（`fmt`、`doc`、`gen`、`lsp`、`inspect`、`llms`、`mcp`） |
+| `core/` | 纯 Lin 无 GC / 零 OS 基础库（`core/lin.toml`，`bare = true`：`core.prelude`、`core.ffi`、`core.alloc`、`core.sort`、`core.math`、`core.mem`、`core.bits`、`core.simd`、`core.fmt`、`core.buf`、`core.embed`、`core.arch`、`core.cpu`、`core.atomic`、`core.mmio`、`core.sync`、`core.hint`） |
 | `runtime/` | 纯 Lin 核心运行时（`runtime/*.lin` + `runtime/native/*.lin` + `runtime/wasm/*.lin`，以及仅在 `--hot-update` 时并入用户 IR 的 `runtime/hot/*.lin` RCU 字节码 VM） |
-| `std/` | 纯 Lin 标准库模块（`std/lin.toml`：`std.prelude`、`std.io`、`std.bytes`、`std.strings`、`std.path`、`std.fs`、`std.os`、`std.process`、`std.net`、`std.http`、`std.json`、`std.encoding`、`std.hash`、`std.rand`、`std.sync`、`std.time`、`std.runtime`、`std.ffi`、`std.alloc`、`std.hot`、`std.gen`、`std.testing`） |
+| `std/` | 纯 Lin 标准库模块（`std/lin.toml`：`std.prelude`、`std.io`、`std.bytes`、`std.strings`、`std.path`、`std.fs`、`std.os`、`std.process`、`std.crypto`、`std.tls`、`std.net`、`std.http`、`std.json`、`std.encoding`、`std.hash`、`std.rand`、`std.sync`、`std.time`、`std.runtime`、`std.ffi`、`std.alloc`、`std.hot`、`std.gen`、`std.testing`） |
 | `tests/` | 端到端核心语言回归测试套件（由 `lin test tests` 驱动） |
 
 ## 并发三色 GC、M:N 调度器与 `bare` 无运行时架构
@@ -96,7 +96,7 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | **分支安全** | 超长条件分支松弛（防短跳位移溢出） | ✅ | ✅ | ✅ | ✅（`B` ±128MB） | —（结构化） | —（结构化） | ✅（`Bcc.W`） | ✅（`JAL`） | ✅（`JAL`） |
 | **硬件指令** | 浮点 `Sqrt` 硬件指令降级 | ✅ | ✅ | ✅ | ✅ | ✅ | `Math.sqrt` ✅ | ⬜ | ⬜ | ⬜ |
 | **硬件位运算** | `Clz`/`Ctz`/`Popcnt`/`Rotl`/`Rotr`/`SwapBytes32`·`64` 单指令发射 | ✅ | ✅ | ⬜ | ⬜ | ✅（无 `bswap`） | ⬜ | ⬜ | ⬜ | ⬜ |
-| **便携 SIMD** | `core.simd`（`F32x4`/`F64x2`/`I32x4`/`U8x16` 含 `EqMask`）硬件 128-bit 向量内建（未接入平台自动回退标量） | ✅（SSE2 + XMM 直配） | ✅（NEON + `Q16–Q23` 直配） | ⬜ | ⬜ | ✅（SIMD128 + `v128` 直配） | ⬜ | ⬜ | ⬜ | ⬜ |
+| **便携 SIMD** | `core.simd` 128-bit（`F32x4`/`F64x2`/`I32x4`/`U8x16`）与 256-bit（`F32x8`/`F64x4`/`I32x8`/`U8x32`）硬件向量内建（未接入平台自动回退） | ✅（SSE2 XMM + `x86-64-v3` AVX2 YMM 直配） | ✅（NEON + `Q16–Q23` 直配） | ⬜ | ⬜ | ✅（SIMD128 + `v128` 直配） | ⬜ | ⬜ | ⬜ | ⬜ |
 | **底层原语** | 原子操作与内存屏障（`AtomicOp`/`Fence`，x64 SeqCst `xchg` + TSO 无栅栏读） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | **底层原语** | 内联汇编（`asm {}`） | ✅ | ✅ | ✅ | ✅ | — | — | ✅ | ✅ | ✅ |
 | **浮点回退** | 无 FPU 软浮点切换（`SoftFloat`） | — | — | — | — | — | — | ✅ | ✅ | ✅ |
@@ -105,7 +105,7 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | **零开销路径** | `@NoGC` 免 GC Safepoint / 精确栈图跳过 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | **系统与裸机** | Linux 零 libc 纯 syscall（`--no-libc`） | ✅ | ✅ | ✅ | ✅ | — | — | — | — | — |
 | **系统与裸机** | `@Interrupt` 中断向量 / `@PanicHandler` 异常接管 | Panic | Panic | Panic | Panic | Panic | Panic | ✅ | ✅ | ✅ |
-| **ABI 与产物** | 输出形态 | exe/dll/so/dylib/lib/a | exe/dll/so/dylib/lib/a | elf/so/a | elf/so/a | `.wasm` | `.mjs` | `.elf`/`.bin`/`.hex` | `.elf`/`.bin`/`.hex` | `.elf`/`.bin`/`.hex`/`.a` |
+| **ABI 与产物** | 输出形态 | exe/dll/so/dylib/lib/a/efi/elf | exe/dll/so/dylib/lib/a/efi/elf | elf/so/a/efi | elf/so/a/efi | `.wasm` | `.mjs` | `.elf`/`.bin`/`.hex` | `.elf`/`.bin`/`.hex` | `.elf`/`.bin`/`.hex`/`.a` |
 | **FFI 与动态链接** | `CFunc` 回调 + 外部动态库导入 / `RPATH` | ✅ | ✅ | ✅ | ✅ | 宿主导入 | `globalThis`/ESM | `CFunc` | `CFunc` | `CFunc` |
 | **确定性输出** | 零时间戳/零随机 UUID/有序布局（自举 `stage1 == stage2` 不动点基线） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | **调试与回溯** | DWARF 行号表 / Panic 源行栈回溯 | ✅ | ✅ | ✅ | ✅ | ⬜ | ⬜ | ✅（`.debug_line`） | ✅（`.debug_line`） | ✅（`.debug_line`） |
@@ -116,15 +116,15 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 
 > **门禁与软实现铁律**：`Has*()` 仅在对应实现真正落地后才置 `true`；**只对语义等价的纯计算或单线程锁做软实现**（如 `soft-float`、单线程 `Once`/`Lazy`/`Mutex`），**不为缺失的 OS 能力提供虚假运行时桩**（如内存假文件系统或把 `spawn` 退化为同步执行），缺失能力一律由编译期 `SEM065` 拦截。
 
-| 能力 / 模块 | 对应 `BuildTarget` | 完整 OS（Win/Linux/macOS/BSD/Android/OHOS/iOS） | `wasm32-wasi`（WASI p1） | `js-none` / `wasm32-none` | 裸机（RV32/RV64-none/Cortex-M） |
+| 能力 / 模块 | 对应 `BuildTarget` | 完整 OS（Win/Linux/macOS/BSD/Android/OHOS/iOS） | `wasm32-wasi`（WASI p1） | `js-none` / `wasm32-none` | 裸机与 UEFI（`*-none` / Cortex-M / `*-uefi`） |
 | --- | --- | :---: | :---: | :---: | :---: |
-| **零依赖核心库**（`core.*`：alloc/arch/atomic/bits/buf/embed/ffi/fmt/hint/math/mem/mmio/prelude/simd/sort/sync） | 无需门禁 | ✅ | ✅ | ✅ | ✅ |
+| **零依赖核心库**（`core.*`：alloc/arch/atomic/bits/buf/cpu/embed/ffi/fmt/hint/math/mem/mmio/prelude/simd/sort/sync） | 无需门禁 | ✅ | ✅ | ✅ | ✅ |
 | **最小宿主约定**（`Println` / `std.time` / 非加密 `std.rand` `Rng`） | 无需门禁 | ✅ | ✅ | ✅（`std.time` 宿主时钟） | —（`Rng.FromSeed` 可用于 `--bare`） |
 | **托管堆与 GC**（`^T` / `String` / 容器 / `box` / `fixed`） | `HAS_GC` | ✅ | ✅ | ✅ | — |
-| **纯 GC 通用库**（`alloc`/`bytes`/`encoding`/`ffi`/`hash`/`io`/`json`/`path`/`strings`/`testing`/`prelude`） | `HAS_GC` | ✅ | ✅ | ✅ | — |
+| **纯 GC 通用库**（`alloc`/`bytes`/`crypto`/`encoding`/`ffi`/`hash`/`io`/`json`/`path`/`strings`/`testing`/`prelude`） | `HAS_GC` | ✅ | ✅ | ✅ | — |
 | **本地文件系统**（`std.fs` / `std.gen` / `hot_io`） | `HAS_FS` | ✅ | ✅（WASI p1 `fs_wasi.lin`） | — | — |
 | **进程与环境**（`std.os` / `std.process`） | `HAS_PROCESS` | ✅ | 部分（`os_wasi.lin`，无 `std.process`） | — | — |
-| **原生 Socket 与 HTTP**（`std.net` TCP/UDP/纯 Lin DNS / `std.http` 纯 HTTP/1.1） | `HAS_NET` | ✅ | —（WASI p1 无） | — | — |
+| **原生 Socket、TLS 1.3 与 HTTP/HTTPS**（`std.net` / `std.tls` / `std.http`） | `HAS_NET` | ✅ | —（WASI p1 无） | — | — |
 | **OS 线程与 M:N 调度器**（`spawn`/`select`/`Channel`） | `HAS_THREADS` | ✅ | — | — | — |
 | **GC 控制与堆剖析**（`std.runtime` `gc.lin`：`GcCollect`/`ReadGcStats`/`HeapProfile`） | `HAS_GC` | ✅ | ✅ | ✅ | — |
 | **调度器与任务观测**（`std.runtime` `sched.lin`：`DumpTasks`/`Yield`/`WaitSlot`/`Blocking`） | `HAS_THREADS` | ✅ | — | — | — |
