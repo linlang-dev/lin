@@ -1,4 +1,4 @@
-//! Pure HTTP/1.1 client, streaming reader, and concurrent Keep-Alive server built on `std.net`.
+//! Pure HTTP/1.1 & HTTPS (TLS 1.3) client, streaming reader, and concurrent Keep-Alive server built on `std.net` and `std.tls`.
 //!
 //! Requires `BuildTarget.HAS_NET` (not available on `wasm32-wasi` Preview1).
 
@@ -8,6 +8,7 @@ import core.mem
 import std.io
 import std.net
 import std.time
+import std.tls
 
 const DEFAULT_MAX_HEADER_BYTES: I64 = 65536
 const DEFAULT_MAX_BODY_BYTES: I64 = 16777216
@@ -88,9 +89,10 @@ pub struct ClientOptions {
 	pub writeTimeout: time.Duration = time.Duration.FromSeconds(30)
 	pub maxHeaderBytes: I64 = DEFAULT_MAX_HEADER_BYTES
 	pub maxBodyBytes: I64 = DEFAULT_MAX_BODY_BYTES
+	pub tlsConfig: ?tls.TlsConfig = .None
 }
 
-/// Default plain-TCP HTTP/1.1 `Transport`.
+/// Default HTTP/HTTPS (TLS 1.3) `Transport`.
 pub struct HttpTransport {
 	pub opts: ClientOptions = ClientOptions{}
 }
@@ -1062,24 +1064,80 @@ fun BuildWireRequest(method: String, path: String, hostHeader: String, headers: 
 	.Ok(sb.Build())
 }
 
-fun ConnectForRequest(req: Request, opts: ClientOptions) -> struct(net.TcpStream, String, String) ! HttpError {
+struct HttpConn {
+	tcp: ?net.TcpStream
+	tlsConn: ?^tls.TlsStream
+}
+
+def HttpConn {
+	fun Close(var self) {
+		match self.tlsConn {
+			.Some(t) => (*t).Close()
+			.None => {}
+		}
+		match self.tcp {
+			.Some(s) => {
+				var sc = s
+				sc.Close()
+			}
+			.None => {}
+		}
+	}
+}
+
+def HttpConn: io.Reader {
+	pub fun Read(var self, buf: List[U8], maxBytes: I64) -> I64 ! io.IoError {
+		match self.tlsConn {
+			.Some(t) => { return (*t).Read(buf, maxBytes) }
+			.None => {}
+		}
+		match self.tcp {
+			.Some(s) => {
+				var sc = s
+				return sc.Read(buf, maxBytes)
+			}
+			.None => .Ok(0)
+		}
+	}
+}
+
+def HttpConn: io.Writer {
+	pub fun Write(var self, data: Slice[U8]) -> I64 ! io.IoError {
+		match self.tlsConn {
+			.Some(t) => { return (*t).Write(data) }
+			.None => {}
+		}
+		match self.tcp {
+			.Some(s) => {
+				var sc = s
+				return sc.Write(data)
+			}
+			.None => .Ok(0)
+		}
+	}
+}
+
+fun ConnectForRequest(req: Request, opts: ClientOptions) -> struct(HttpConn, String, String) ! HttpError {
 	if !IsValidToken(req.method) {
 		return .Err(HttpError.New(.InvalidMethod, "http: invalid HTTP method"))
 	}
 	var host = ""
 	var port = 80u16
+	var isHttps = false
 	var wirePath = req.path
 	var hostHeader = ""
 
 	if req.path.StartsWith("http://") || req.path.StartsWith("https://") {
 		let u = try ParseUrl(req.path)
-		if u.scheme != "http" {
-			return .Err(HttpError.New(.UnsupportedScheme, "http: https:// requires a custom TLS Transport"))
+		if u.scheme != "http" && u.scheme != "https" {
+			return .Err(HttpError.New(.UnsupportedScheme, "http: unsupported URL scheme"))
 		}
+		isHttps = u.scheme == "https"
 		host = u.host
 		port = u.port
 		wirePath = u.path
-		hostHeader = FormatHostHeader(u.host, u.port, 80u16)
+		let defPort = if isHttps { 443u16 } else { 80u16 }
+		hostHeader = FormatHostHeader(u.host, u.port, defPort)
 	} else {
 		if req.path.Contains("://") {
 			return .Err(HttpError.New(.UnsupportedScheme, "http: unsupported URL scheme"))
@@ -1107,7 +1165,28 @@ fun ConnectForRequest(req: Request, opts: ClientOptions) -> struct(net.TcpStream
 				var conn = s
 				conn.SetReadTimeout(opts.readTimeout)
 				conn.SetWriteTimeout(opts.writeTimeout)
-				return .Ok(.(conn, wirePath, hostHeader))
+				if isHttps {
+					var cfg = match opts.tlsConfig {
+						.Some(c) => c
+						.None => tls.TlsConfig{}
+					}
+					if cfg.serverName.Len() == 0 {
+						cfg.serverName = host
+					}
+					if cfg.alpn.Len() == 0 {
+						cfg.alpn = ["http/1.1"]
+					}
+					match tls.TlsStream.ConnectWith(conn, cfg) {
+						.Ok(ts) => {
+							return .Ok(.(HttpConn{ tcp: .None; tlsConn: .Some(box ts) }, wirePath, hostHeader))
+						}
+						.Err(e) => {
+							conn.Close()
+							return .Err(HttpError.FromIo(e))
+						}
+					}
+				}
+				return .Ok(.(HttpConn{ tcp: .Some(conn); tlsConn: .None }, wirePath, hostHeader))
 			}
 			.Err(e) => { lastIoErr = .Some(e) }
 		}
@@ -1118,31 +1197,31 @@ fun ConnectForRequest(req: Request, opts: ClientOptions) -> struct(net.TcpStream
 	}
 }
 
-/// Sends an HTTP/1.1 `Request` with default `ClientOptions`.
+/// Sends an HTTP/HTTPS `Request` with default `ClientOptions`.
 pub fun Send(req: Request) -> Response ! HttpError {
 	SendWith(req, ClientOptions{})
 }
 
-/// Sends an HTTP/1.1 `Request` with explicit `ClientOptions`.
+/// Sends an HTTP/HTTPS `Request` with explicit `ClientOptions`.
 pub fun SendWith(req: Request, opts: ClientOptions) -> Response ! HttpError {
 	let target = try ConnectForRequest(req, opts)
 	var conn = target.0
 	defer { conn.Close() }
 	let wire = try BuildWireRequest(req.method, target.1, target.2, req.headers, req.body)
-	match io.WriteAll[net.TcpStream](var conn, wire.Bytes()) {
+	match io.WriteAll[HttpConn](var conn, wire.Bytes()) {
 		.Ok(_) => {}
 		.Err(e) => return .Err(HttpError.FromIo(e))
 	}
-	var br = io.BufReader[net.TcpStream].New(conn)
+	var br = io.BufReader[HttpConn].New(conn)
 	ReadResponseFromBufReader(var br, req.method, opts.maxHeaderBytes, opts.maxBodyBytes, true)
 }
 
-/// Sends an HTTP/1.1 `GET` request to a full `http://` URL.
+/// Sends an HTTP/HTTPS `GET` request to a full `http://` or `https://` URL.
 pub fun Get(url: String) -> Response ! HttpError {
 	Send(Request.New("GET", url))
 }
 
-/// Sends an HTTP/1.1 `POST` request with `contentType` and `body` to a full `http://` URL.
+/// Sends an HTTP/HTTPS `POST` request with `contentType` and `body` to a full `http://` or `https://` URL.
 pub fun Post(url: String, contentType: String, body: String) -> Response ! HttpError {
 	var req = Request.New("POST", url).WithBody(body)
 	if contentType != "" {
@@ -1158,8 +1237,8 @@ pub struct ResponseStream {
 	pub status: I64
 	pub statusText: String
 	pub headers: Map[String, String]
-	conn: net.TcpStream
-	br: io.BufReader[net.TcpStream]
+	conn: HttpConn
+	br: io.BufReader[HttpConn]
 	isChunked: Bool
 	hasContentLength: Bool
 	remainingBody: I64
@@ -1172,12 +1251,12 @@ pub struct ResponseStream {
 	eof: Bool
 }
 
-/// Opens a streaming HTTP/1.1 request and returns headers immediately for incremental body reading.
+/// Opens a streaming HTTP/HTTPS request and returns headers immediately for incremental body reading.
 pub fun OpenStream(req: Request) -> ResponseStream ! HttpError {
 	OpenStreamWith(req, ClientOptions{})
 }
 
-/// Opens a streaming HTTP/1.1 request with explicit `ClientOptions`.
+/// Opens a streaming HTTP/HTTPS request with explicit `ClientOptions`.
 pub fun OpenStreamWith(req: Request, opts: ClientOptions) -> ResponseStream ! HttpError {
 	let target = try ConnectForRequest(req, opts)
 	var conn = target.0
@@ -1186,11 +1265,11 @@ pub fun OpenStreamWith(req: Request, opts: ClientOptions) -> ResponseStream ! Ht
 		if closeOnErr { conn.Close() }
 	}
 	let wire = try BuildWireRequest(req.method, target.1, target.2, req.headers, req.body)
-	match io.WriteAll[net.TcpStream](var conn, wire.Bytes()) {
+	match io.WriteAll[HttpConn](var conn, wire.Bytes()) {
 		.Ok(_) => {}
 		.Err(e) => return .Err(HttpError.FromIo(e))
 	}
-	var br = io.BufReader[net.TcpStream].New(conn)
+	var br = io.BufReader[HttpConn].New(conn)
 	let headOpt = try ReadHeadersBlock(var br, opts.maxHeaderBytes, .InvalidStatusLine, false, true)
 	let head = match headOpt {
 		.Some(h) => h
