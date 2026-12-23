@@ -188,9 +188,9 @@ test-all: build
         '	if command -v "$q" >/dev/null 2>&1 || command -v "${q}-static" >/dev/null 2>&1; then', \
         '		echo "--- Tier 3 QEMU: $t ---"', \
         '		if [ -d "$sys" ]; then', \
-        '			./.lin/bin/lin test --target "$t" --no-cache tests core/math core/simd core/mem core/bits std/sync std/strings std/json core/sort std/ffi', \
+        '			./.lin/bin/lin test --target "$t" --no-cache tests core/math core/simd core/mem core/bits core/sync std/sync std/strings std/json core/sort std/ffi', \
         '		else', \
-        '			./.lin/bin/lin test --target "$t" --no-cache tests core/math core/simd core/mem core/bits std/sync std/strings std/json core/sort', \
+        '			./.lin/bin/lin test --target "$t" --no-cache tests core/math core/simd core/mem core/bits core/sync std/sync std/strings std/json core/sort', \
         '		fi', \
         '	else', \
         '		echo "--- Tier 3 skip ($q not installed): $t ---"', \
@@ -274,9 +274,9 @@ test-all: build
     	if command -v "$q" >/dev/null 2>&1 || command -v "${q}-static" >/dev/null 2>&1; then
     		echo "--- Tier 3 QEMU: $t ---"
     		if [ -d "$sys" ]; then
-    			./.lin/bin/lin test --target "$t" --no-cache tests core/math core/simd core/mem core/bits std/sync std/strings std/json core/sort std/ffi
+    			./.lin/bin/lin test --target "$t" --no-cache tests core/math core/simd core/mem core/bits core/sync std/sync std/strings std/json core/sort std/ffi
     		else
-    			./.lin/bin/lin test --target "$t" --no-cache tests core/math core/simd core/mem core/bits std/sync std/strings std/json core/sort
+    			./.lin/bin/lin test --target "$t" --no-cache tests core/math core/simd core/mem core/bits core/sync std/sync std/strings std/json core/sort
     		fi
     	else
     		echo "--- Tier 3 skip ($q not installed): $t ---"
