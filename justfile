@@ -302,6 +302,8 @@ test-all: build
     ./.lin/bin/lin build --target thumbv7em-none --bare examples/bare_riscv32 -o .lin/tmp/bare_cm4.elf
     ./.lin/bin/lin build --target x86_64-uefi examples/uefi_hello -o .lin/tmp/uefi_x64.efi
     ./.lin/bin/lin build --target aarch64-uefi examples/uefi_hello -o .lin/tmp/uefi_arm64.efi
+    ./.lin/bin/lin build --target riscv64-uefi examples/uefi_hello -o .lin/tmp/uefi_rv64.efi
+    ./.lin/bin/lin build --target loongarch64-uefi examples/uefi_hello -o .lin/tmp/uefi_la64.efi
     ./.lin/bin/lin build --target x86_64-none tests/bare/bare64_kernel.lin -o .lin/tmp/bare64_x64.elf
     ./.lin/bin/lin build --target aarch64-none tests/bare/bare64_kernel.lin -o .lin/tmp/bare64_arm64.elf
     ./.lin/bin/lin build --target loongarch64-none tests/bare/bare64_kernel.lin -o .lin/tmp/bare64_la64.elf
