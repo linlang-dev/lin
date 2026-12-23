@@ -193,22 +193,194 @@ const keywords = new Set((
   "select return break continue defer spawn box fixed unsafe panic recover try where self Self dyn asm true false"
 ).split(" "));
 
+const asmRegisters = /^(?:\$(?:r(?:[0-9]|[12][0-9]|3[01])|zero|ra|tp|sp|a[0-7]|t[0-8]|u0|fp|s[0-8]|f(?:[0-9]|[12][0-9]|3[01])|vr(?:[0-9]|[12][0-9]|3[01])|xr(?:[0-9]|[12][0-9]|3[01]))|%?(?:r[abcd]x|e[abcd]x|[abcd][xlh]|r(?:si|di|bp|sp|ip)|e(?:si|di|bp|sp|ip)|(?:si|di|bp|sp)l|r(?:8|9|1[0-5])[dwb]?|[xyz]mm(?:[0-9]|[12][0-9]|3[01])|k[0-7]|cr[02348]|dr[0-7]|[cdefgs]s|eflags|rflags|[xw](?:[0-9]|[12][0-9]|30)|xzr|wzr|sp|wsp|lr|fp|pc|[bhsdqv](?:[0-9]|[12][0-9]|3[01])(?:\.(?:16b|8b|8h|4h|4s|2s|2d|1d|1q|b|h|s|d))?|nzcv|fpsr|fpcr|zero|ra|gp|tp|t[0-6]|s(?:[0-9]|1[01])|a[0-7]|ft(?:[0-9]|1[01])|fs(?:[0-9]|1[01])|fa[0-7]|f(?:[0-9]|[12][0-9]|3[01])))$/;
+
+const asmDirectives = /^\.(?:byte|hword|2byte|short|word|4byte|long|quad|8byte|dword|ascii|asciz|string|align|balign|p2align|globl|global|section|text|data|rodata|bss|intel_syntax|att_syntax|option|insn)$/;
+
 export function escapeHtml(text) {
   return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
 
-export function highlightLin(source) {
-  const tokens = /\/\/[^\n]*|"(?:\\.|[^"\\\n])*"?|@[a-zA-Z_][\w:]*|\b\d[\w.]*|[a-zA-Z_]\w*|->|=>|<-|[<>&]/g;
+function spanTok(kind, text) {
+  return `<span class="tok-${kind}">${escapeHtml(text)}</span>`;
+}
+
+function highlightAsmHeader(headerSrc) {
+  const re = /\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\\n])*"?|\.(?:Pure|NoReturn)\b|\b(?:var|out)\b|[A-Za-z_]\w*|[<>&"]/g;
+  return headerSrc.replace(re, token => {
+    if (token.startsWith("//") || token.startsWith("/*")) return spanTok("comment", token);
+    if (token.startsWith('"')) return spanTok("string", token);
+    if (token === ".Pure" || token === ".NoReturn") return spanTok("attribute", token);
+    if (token === "var" || token === "out") return spanTok("keyword", token);
+    if (/^[A-Za-z_]/.test(token)) return spanTok("interp", token);
+    return escapeHtml(token);
+  });
+}
+
+function highlightAsmBody(bodySrc) {
+  const out = [];
+  let expectMnemonic = true;
+  const re = /\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\\n])*"?|\$\{\s*[A-Za-z_]\w*\s*\}|\n|;|(?:[A-Za-z_.][A-Za-z0-9_.$]*|\d+):|\b\d+[bf]\b|\.[A-Za-z_][\w.]*|\$[A-Za-z0-9_]+|%[A-Za-z0-9_]+|#?-?(?:0[xX][0-9A-Fa-f_]+|0[bB][01_]+|0[oO][0-7_]+|\d+)\b|[A-Za-z_][\w.]*|[<>&"]/g;
+  let last = 0;
+  for (const m of bodySrc.matchAll(re)) {
+    const idx = m.index;
+    const tok = m[0];
+    if (idx > last) out.push(escapeHtml(bodySrc.slice(last, idx)));
+    last = idx + tok.length;
+    if (tok === "\n" || tok === ";") {
+      out.push(escapeHtml(tok));
+      expectMnemonic = true;
+    } else if (tok.startsWith("//") || tok.startsWith("/*")) {
+      out.push(spanTok("comment", tok));
+    } else if (tok.startsWith('"')) {
+      out.push(spanTok("string", tok));
+      expectMnemonic = false;
+    } else if (tok.startsWith("${")) {
+      const inner = tok.slice(2, -1);
+      out.push(spanTok("keyword", "${") + spanTok("interp", inner) + spanTok("keyword", "}"));
+      expectMnemonic = false;
+    } else if (tok.endsWith(":")) {
+      out.push(spanTok("label", tok.slice(0, -1)) + ":");
+      expectMnemonic = true;
+    } else if (/^\d+[bf]$/.test(tok)) {
+      out.push(spanTok("label", tok));
+      expectMnemonic = false;
+    } else if (asmDirectives.test(tok)) {
+      out.push(spanTok("directive", tok));
+      expectMnemonic = false;
+    } else if (asmRegisters.test(tok)) {
+      out.push(spanTok("register", tok));
+      expectMnemonic = false;
+    } else if (/^#?-?\d/.test(tok) || tok.startsWith("#0") || tok.startsWith("#-")) {
+      out.push(spanTok("number", tok));
+      expectMnemonic = false;
+    } else if (/^[A-Za-z_]/.test(tok)) {
+      if (expectMnemonic) {
+        out.push(spanTok("function", tok));
+        expectMnemonic = false;
+      } else {
+        out.push(escapeHtml(tok));
+      }
+    } else {
+      out.push(escapeHtml(tok));
+    }
+  }
+  if (last < bodySrc.length) out.push(escapeHtml(bodySrc.slice(last)));
+  return out.join("");
+}
+
+function findMatchingDelim(src, openIdx, openCh, closeCh) {
+  let depth = 1;
+  let i = openIdx + 1;
+  while (i < src.length && depth > 0) {
+    const ch = src[i];
+    if (ch === "/" && src[i + 1] === "/") {
+      i += 2;
+      while (i < src.length && src[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && src[i + 1] === "*") {
+      i += 2;
+      while (i + 1 < src.length && !(src[i] === "*" && src[i + 1] === "/")) i += 1;
+      i += 2;
+      continue;
+    }
+    if (ch === '"') {
+      i += 1;
+      while (i < src.length) {
+        if (src[i] === "\\") { i += 2; continue; }
+        if (src[i] === '"') { i += 1; break; }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === openCh) depth += 1;
+    else if (ch === closeCh) depth -= 1;
+    i += 1;
+  }
+  return depth === 0 ? i - 1 : -1;
+}
+
+function highlightNormalLin(source) {
+  const tokens = /\/\/[^\n]*|\/\*[\s\S]*?\*\/|#+"""[\s\S]*?"""#+|"""[\s\S]*?"""|b?#+"[\s\S]*?"#+|b?"(?:\\.|[^"\\\n])*"?|b?'(?:\\.|[^'\\\n])*'?|@[a-zA-Z_][\w:]*|\b0[xX][0-9A-Fa-f_]+(?:\.[0-9A-Fa-f_]+)?(?:[pP][+-]?[0-9_]+)?[A-Za-z0-9]*|\b\d[\w.]*|[a-zA-Z_]\w*|->|=>|<-|[<>&]/g;
   return source.replace(tokens, (token, index) => {
     let kind;
-    if (token.startsWith("//")) kind = "comment";
-    else if (token.startsWith('"')) kind = "string";
+    if (token.startsWith("//") || token.startsWith("/*")) kind = "comment";
+    else if (token.startsWith('"') || token.startsWith('b"') || token.startsWith("#") || token.startsWith("b#") || token.startsWith("'") || token.startsWith("b'")) kind = "string";
     else if (token.startsWith("@")) kind = "attribute";
     else if (/^\d/.test(token)) kind = "number";
     else if (keywords.has(token)) kind = "keyword";
     else if (source[index + token.length] === "(") kind = "function";
     else if (/^[A-Z]/.test(token)) kind = "type";
     else return escapeHtml(token);
-    return `<span class="tok-${kind}">${escapeHtml(token)}</span>`;
+    return spanTok(kind, token);
   });
+}
+
+export function highlightLin(source) {
+  if (!/\basm\b/.test(source)) return highlightNormalLin(source);
+  const out = [];
+  const skipRe = /\/\/[^\n]*|\/\*[\s\S]*?\*\/|#+"""[\s\S]*?"""#+|"""[\s\S]*?"""|b?#+"[\s\S]*?"#+|b?"(?:\\.|[^"\\\n])*"?|b?'(?:\\.|[^'\\\n])*'?|\basm\b/g;
+  let emitPos = 0;
+  let scanPos = 0;
+  while (scanPos < source.length) {
+    skipRe.lastIndex = scanPos;
+    const m = skipRe.exec(source);
+    if (!m) break;
+    if (m[0] !== "asm") {
+      scanPos = m.index + m[0].length;
+      continue;
+    }
+    const asmIdx = m.index;
+    let cur = asmIdx + 3;
+    while (cur < source.length && /\s/.test(source[cur])) cur += 1;
+    let hdrOpen = -1;
+    let hdrClose = -1;
+    if (source[cur] === "(") {
+      hdrOpen = cur;
+      hdrClose = findMatchingDelim(source, hdrOpen, "(", ")");
+      if (hdrClose < 0) {
+        scanPos = cur + 1;
+        continue;
+      }
+      cur = hdrClose + 1;
+      while (cur < source.length && /\s/.test(source[cur])) cur += 1;
+    }
+    if (source[cur] !== "{") {
+      if (hdrOpen >= 0) {
+        out.push(highlightNormalLin(source.slice(emitPos, asmIdx)));
+        out.push(spanTok("keyword", "asm"));
+        out.push(escapeHtml(source.slice(asmIdx + 3, hdrOpen + 1)));
+        out.push(highlightAsmHeader(source.slice(hdrOpen + 1, hdrClose)));
+        out.push(")");
+        emitPos = hdrClose + 1;
+        scanPos = emitPos;
+        continue;
+      }
+      scanPos = asmIdx + 3;
+      continue;
+    }
+    const bodyOpen = cur;
+    const bodyClose = findMatchingDelim(source, bodyOpen, "{", "}");
+    if (bodyClose < 0) {
+      scanPos = bodyOpen + 1;
+      continue;
+    }
+    out.push(highlightNormalLin(source.slice(emitPos, asmIdx)));
+    out.push(spanTok("keyword", "asm"));
+    if (hdrOpen >= 0) {
+      out.push(escapeHtml(source.slice(asmIdx + 3, hdrOpen + 1)));
+      out.push(highlightAsmHeader(source.slice(hdrOpen + 1, hdrClose)));
+      out.push(")");
+      out.push(escapeHtml(source.slice(hdrClose + 1, bodyOpen + 1)));
+    } else {
+      out.push(escapeHtml(source.slice(asmIdx + 3, bodyOpen + 1)));
+    }
+    out.push(highlightAsmBody(source.slice(bodyOpen + 1, bodyClose)));
+    out.push("}");
+    emitPos = bodyClose + 1;
+    scanPos = emitPos;
+  }
+  if (emitPos < source.length) out.push(highlightNormalLin(source.slice(emitPos)));
+  return out.join("");
 }

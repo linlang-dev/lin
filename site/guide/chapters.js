@@ -554,7 +554,7 @@ export const chapters = [
               "<code>@file:Unsafe</code> / <code>unsafe = true</code>: Marks a low-level file or HAL package as implicitly <code>unsafe</code> inside its bodies without weakening the external safety contract of its <code>pub</code> API.",
               "<code>@PanicHandler</code>: Registers a single global no-GC panic hook (invoked on bare-metal panics before hardware trap, and on uncaught panics in hosted apps)."
             ]},
-            { code: "lin", title: "nogc_math.lin", src: "import core.math\nimport core.fmt\n\n@NoGC\npub fun SmoothStep(edge0: F64, edge1: F64, x: F64) -> F64 {\n\tlet t = math.Clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)\n\tt * t * (3.0 - 2.0 * t)\n}\n\n@NoGC\npub fun FormatTag(id: I64) -> fmt.FixedBuf {\n\tvar buf = fmt.FixedBuf.New()\n\tfmt.WriteString(var buf, \"id=\")\n\tfmt.WriteI64(var buf, id)\n\tbuf\n}" },
+            { code: "lin", title: "nogc_math.lin", src: "import core.math\nimport core.fmt\n\n@NoGC\npub fun SmoothStep(edge0: F64, edge1: F64, x: F64) -> F64 {\n\tlet t = math.Clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)\n\tt * t * (3.0 - 2.0 * t)\n}\n\n@NoGC\npub fun FormatTag(id: I64) -> fmt.FixedBuf {\n\tvar buf = fmt.FixedBuf.New()\n\tfmt.WriteString(var buf, \"id=\")\n\tfmt.WriteI64(var buf, id)\n\tbuf\n}\n\n@When(BuildTarget.ARCH == .X86_64)\n@NoGC\npub fun AddAsm(a: I64, step: I64) -> I64 {\n\tvar acc = a\n\tunsafe {\n\t\tasm(var acc, step, \"cc\", .Pure) {\n\t\t\tadd ${acc}, ${step}\n\t\t}\n\t}\n\tacc\n}" },
             { callout: "note", html: "<strong>core vs. std:</strong> <code>core.*</code> (<code>core.math</code>, <code>core.mem</code>, <code>core.bits</code>, <code>core.fmt</code>) is 100% <code>bare = true</code> with zero OS or runtime dependency; <code>std.*</code> provides OS, filesystem, JSON, networking, and concurrency facilities." }
           ]
         }
@@ -602,7 +602,7 @@ export const chapters = [
               "<code>@file:Unsafe</code> / <code>unsafe = true</code>：让底层驱动或 HAL 包内部免写重复 <code>unsafe { ... }</code>，同时保持对外 <code>pub</code> API 安全契约不变。",
               "<code>@PanicHandler</code>：注册全局唯一的无 GC 崩溃接管函数（裸跑模式在硬件 trap 前触发；有运行时模式在未捕获 <code>panic</code> 退出前触发）。"
             ]},
-            { code: "lin", title: "nogc_math.lin", src: "import core.math\nimport core.fmt\n\n@NoGC\npub fun SmoothStep(edge0: F64, edge1: F64, x: F64) -> F64 {\n\tlet t = math.Clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)\n\tt * t * (3.0 - 2.0 * t)\n}\n\n@NoGC\npub fun FormatTag(id: I64) -> fmt.FixedBuf {\n\tvar buf = fmt.FixedBuf.New()\n\tfmt.WriteString(var buf, \"id=\")\n\tfmt.WriteI64(var buf, id)\n\tbuf\n}" },
+            { code: "lin", title: "nogc_math.lin", src: "import core.math\nimport core.fmt\n\n@NoGC\npub fun SmoothStep(edge0: F64, edge1: F64, x: F64) -> F64 {\n\tlet t = math.Clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)\n\tt * t * (3.0 - 2.0 * t)\n}\n\n@NoGC\npub fun FormatTag(id: I64) -> fmt.FixedBuf {\n\tvar buf = fmt.FixedBuf.New()\n\tfmt.WriteString(var buf, \"id=\")\n\tfmt.WriteI64(var buf, id)\n\tbuf\n}\n\n@When(BuildTarget.ARCH == .X86_64)\n@NoGC\npub fun AddAsm(a: I64, step: I64) -> I64 {\n\tvar acc = a\n\tunsafe {\n\t\tasm(var acc, step, \"cc\", .Pure) {\n\t\t\tadd ${acc}, ${step}\n\t\t}\n\t}\n\tacc\n}" },
             { callout: "note", html: "<strong>core 与 std 的分层：</strong><code>core.*</code>（<code>core.math</code>、<code>core.mem</code>、<code>core.bits</code>、<code>core.fmt</code>）100% 为 <code>bare = true</code>、零 OS/运行时依赖；<code>std.*</code> 提供文件、网络、JSON、并发与测试等完整应用级标准库能力。" }
           ]
         }
