@@ -6,6 +6,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+const BIN_NAME = process.platform === 'win32' ? 'lin.exe' : 'lin';
+
 function resolveWorkspaceRoot(uri) {
 	if (uri) {
 		const folder = vscode.workspace.getWorkspaceFolder(uri);
@@ -20,6 +22,16 @@ function resolveWorkspaceRoot(uri) {
 	return undefined;
 }
 
+// Resolve symlinks to real paths: `lin lsp` locates `std/` and `core/` relative to
+// its own binary location, so launching through a symlink on PATH would otherwise miss std/core.
+function canonicalize(exe) {
+	try {
+		return fs.realpathSync(exe);
+	} catch (_) {
+		return exe;
+	}
+}
+
 function findOnPath(binName) {
 	const pathEnv = process.env.PATH || process.env.Path || '';
 	for (const dir of pathEnv.split(path.delimiter)) {
@@ -32,20 +44,49 @@ function findOnPath(binName) {
 	return '';
 }
 
+function workspaceCandidateDirs(root) {
+	const dirs = [];
+	if (!root) {
+		return dirs;
+	}
+	dirs.push(root);
+	try {
+		for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
+			if (ent.isDirectory() && !ent.name.startsWith('.') && ent.name !== 'node_modules') {
+				dirs.push(path.join(root, ent.name));
+			}
+		}
+	} catch (_) {
+		// Ignore unreadable workspace roots.
+	}
+	let parent = path.dirname(root);
+	for (let depth = 0; depth < 3 && parent && parent !== path.dirname(parent); depth++) {
+		dirs.push(path.join(parent, 'lin'));
+		parent = path.dirname(parent);
+	}
+	return dirs;
+}
+
 function resolveLinExecutable(uri) {
 	const cfg = vscode.workspace.getConfiguration('lin', uri);
 	const configured = (cfg.get('executablePath') || '').trim();
 	if (configured.length > 0) {
-		return configured;
+		return canonicalize(configured);
 	}
-	const binName = process.platform === 'win32' ? 'lin.exe' : 'lin';
-	if (findOnPath(binName)) {
-		return 'lin';
+	const onPath = findOnPath(BIN_NAME);
+	if (onPath) {
+		return canonicalize(onPath);
 	}
 	const linHome = (process.env.LIN_HOME || '').trim() || path.join(os.homedir(), '.lin');
-	const homeBin = path.join(linHome, 'bin', binName);
+	const homeBin = path.join(linHome, 'bin', BIN_NAME);
 	if (fs.existsSync(homeBin)) {
-		return homeBin;
+		return canonicalize(homeBin);
+	}
+	for (const dir of workspaceCandidateDirs(resolveWorkspaceRoot(uri))) {
+		const localBin = path.join(dir, '.lin', 'bin', BIN_NAME);
+		if (fs.existsSync(localBin)) {
+			return canonicalize(localBin);
+		}
 	}
 	return 'lin';
 }
@@ -59,30 +100,49 @@ class LinLspClient {
 		this.pending = new Map();
 		this.buffer = Buffer.alloc(0);
 		this.ready = false;
+		this.starting = null;
 	}
 
-	async start(exe, cwd) {
-		if (this.proc) {
-			return;
+	start(exe, cwd) {
+		if (this.ready) {
+			return Promise.resolve();
 		}
+		if (this.starting) {
+			return this.starting;
+		}
+		this.starting = this._start(exe, cwd).finally(() => {
+			this.starting = null;
+		});
+		return this.starting;
+	}
+
+	async _start(exe, cwd) {
 		this.output.appendLine(`Starting Lin LSP: ${exe} lsp (cwd=${cwd || ''})`);
-		this.proc = cp.spawn(exe, ['lsp'], { cwd, stdio: ['pipe', 'pipe', 'pipe'] });
-		this.proc.stdout.on('data', (chunk) => this._onData(chunk));
-		this.proc.stderr.on('data', (chunk) => {
+		const proc = cp.spawn(exe, ['lsp'], { cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+		this.proc = proc;
+		this.buffer = Buffer.alloc(0);
+		proc.stdout.on('data', (chunk) => {
+			if (this.proc === proc) {
+				this._onData(chunk);
+			}
+		});
+		proc.stderr.on('data', (chunk) => {
 			this.output.append(chunk.toString('utf8'));
 		});
-		this.proc.on('exit', (code) => {
-			this.output.appendLine(`Lin LSP exited with code ${code}`);
+		const fail = (reason) => {
+			if (this.proc !== proc) {
+				return;
+			}
+			this.output.appendLine(`Lin LSP stopped: ${reason}`);
 			this.ready = false;
 			this.proc = null;
 			for (const [, p] of this.pending) {
-				p.reject(new Error('Lin LSP exited'));
+				p.reject(new Error(`Lin LSP ${reason}`));
 			}
 			this.pending.clear();
-		});
-		this.proc.on('error', (err) => {
-			this.output.appendLine(`Lin LSP error: ${err.message}`);
-		});
+		};
+		proc.on('exit', (code) => fail(`exited with code ${code}`));
+		proc.on('error', (err) => fail(`failed to start: ${err.message}`));
 
 		await this.request('initialize', {
 			processId: process.pid,
@@ -161,12 +221,7 @@ class LinLspClient {
 		if (msg.method === 'textDocument/publishDiagnostics' && msg.params) {
 			const uri = vscode.Uri.parse(msg.params.uri);
 			const list = (msg.params.diagnostics || []).map((d) => {
-				const range = new vscode.Range(
-					d.range.start.line,
-					d.range.start.character,
-					d.range.end.line,
-					d.range.end.character
-				);
+				const range = toRange(d.range);
 				const sev = d.severity === 2
 					? vscode.DiagnosticSeverity.Warning
 					: d.severity === 3
@@ -188,16 +243,10 @@ class LinLspClient {
 					if (tags.length > 0) diag.tags = tags;
 				}
 				if (Array.isArray(d.relatedInformation) && d.relatedInformation.length > 0) {
-					diag.relatedInformation = d.relatedInformation.map((ri) => {
-						const r = ri.location.range;
-						return new vscode.DiagnosticRelatedInformation(
-							new vscode.Location(
-								vscode.Uri.parse(ri.location.uri),
-								new vscode.Range(r.start.line, r.start.character, r.end.line, r.end.character)
-							),
-							ri.message
-						);
-					});
+					diag.relatedInformation = d.relatedInformation.map((ri) => new vscode.DiagnosticRelatedInformation(
+						new vscode.Location(vscode.Uri.parse(ri.location.uri), toRange(ri.location.range)),
+						ri.message
+					));
 				}
 				return diag;
 			});
@@ -220,14 +269,16 @@ class LinLspClient {
 			this.proc = null;
 		}
 		this.ready = false;
+		this.buffer = Buffer.alloc(0);
 	}
 }
 
 let lspClient = null;
+let lspStartFailed = false;
 
 async function ensureLsp(uri, output, diagnostics) {
 	const cfg = vscode.workspace.getConfiguration('lin', uri);
-	if (!cfg.get('lsp.enable', true)) {
+	if (!cfg.get('lsp.enable', true) || lspStartFailed) {
 		return null;
 	}
 	if (!lspClient) {
@@ -239,15 +290,49 @@ async function ensureLsp(uri, output, diagnostics) {
 		try {
 			await lspClient.start(exe, root);
 		} catch (err) {
-			output.appendLine(`Failed to start Lin LSP: ${err.message}`);
+			if (!lspStartFailed) {
+				lspStartFailed = true;
+				output.appendLine(`Failed to start Lin LSP: ${err.message}`);
+				vscode.window.showWarningMessage(
+					`Lin language server could not start (${exe} lsp). Install Lin or set "lin.executablePath".`,
+					'Open Settings',
+					'Show Log'
+				).then((choice) => {
+					if (choice === 'Open Settings') {
+						vscode.commands.executeCommand('workbench.action.openSettings', 'lin.executablePath');
+					} else if (choice === 'Show Log') {
+						output.show(true);
+					}
+				});
+			}
 			return null;
 		}
 	}
 	return lspClient;
 }
 
+async function restartLsp(output, diagnostics, syncOpen) {
+	if (lspClient) {
+		await lspClient.stop();
+		lspClient = null;
+	}
+	lspStartFailed = false;
+	diagnostics.clear();
+	for (const doc of vscode.workspace.textDocuments) {
+		syncOpen(doc);
+	}
+}
+
 function isSupportedLspDocument(doc) {
 	return !!doc && doc.languageId === 'lin' && (doc.uri.scheme === 'file' || doc.uri.scheme === 'untitled');
+}
+
+function toPosition(position) {
+	return { line: position.line, character: position.character };
+}
+
+function toRange(range) {
+	return new vscode.Range(range.start.line, range.start.character, range.end.line, range.end.character);
 }
 
 function activate(context) {
@@ -307,6 +392,13 @@ function activate(context) {
 					textDocument: { uri: doc.uri.toString() }
 				});
 			}
+		}),
+		vscode.workspace.onDidChangeConfiguration(async (ev) => {
+			if (!ev.affectsConfiguration('lin')) return;
+			await restartLsp(output, diagnostics, syncOpen);
+		}),
+		vscode.commands.registerCommand('lin.restartLanguageServer', async () => {
+			await restartLsp(output, diagnostics, syncOpen);
 		})
 	);
 
@@ -329,24 +421,13 @@ function activate(context) {
 					if (!Array.isArray(edits)) {
 						return [];
 					}
-					return edits.map((e) => {
-						const range = new vscode.Range(
-							e.range.start.line,
-							e.range.start.character,
-							e.range.end.line,
-							e.range.end.character
-						);
-						return vscode.TextEdit.replace(range, e.newText);
-					});
+					return edits.map((e) => vscode.TextEdit.replace(toRange(e.range), e.newText));
 				} catch (err) {
 					output.appendLine(`formatting failed: ${err.message}`);
 					return [];
 				}
 			}
-		})
-	);
-
-	context.subscriptions.push(
+		}),
 		vscode.languages.registerHoverProvider(linSelector, {
 			async provideHover(document, position) {
 				const client = await ensureLsp(document.uri, output, diagnostics);
@@ -354,7 +435,7 @@ function activate(context) {
 				try {
 					const res = await client.request('textDocument/hover', {
 						textDocument: { uri: document.uri.toString() },
-						position: { line: position.line, character: position.character }
+						position: toPosition(position)
 					});
 					if (!res || !res.contents) return null;
 					const value = typeof res.contents === 'string' ? res.contents : res.contents.value;
@@ -363,10 +444,7 @@ function activate(context) {
 					return null;
 				}
 			}
-		})
-	);
-
-	context.subscriptions.push(
+		}),
 		vscode.languages.registerDefinitionProvider(linSelector, {
 			async provideDefinition(document, position) {
 				const client = await ensureLsp(document.uri, output, diagnostics);
@@ -374,31 +452,78 @@ function activate(context) {
 				try {
 					const res = await client.request('textDocument/definition', {
 						textDocument: { uri: document.uri.toString() },
-						position: { line: position.line, character: position.character }
+						position: toPosition(position)
 					});
-					if (!res || !res.uri || !res.range) return null;
-					const range = new vscode.Range(
-						res.range.start.line,
-						res.range.start.character,
-						res.range.end.line,
-						res.range.end.character
-					);
-					return new vscode.Location(vscode.Uri.parse(res.uri), range);
+					const list = Array.isArray(res) ? res : (res ? [res] : []);
+					const locations = list
+						.filter((r) => r && r.uri && r.range)
+						.map((r) => new vscode.Location(vscode.Uri.parse(r.uri), toRange(r.range)));
+					return locations.length > 0 ? locations : null;
 				} catch (_) {
 					return null;
 				}
 			}
-		})
-	);
-
-	context.subscriptions.push(
+		}),
+		vscode.languages.registerReferenceProvider(linSelector, {
+			async provideReferences(document, position, ctx) {
+				const client = await ensureLsp(document.uri, output, diagnostics);
+				if (!client) return [];
+				try {
+					const res = await client.request('textDocument/references', {
+						textDocument: { uri: document.uri.toString() },
+						position: toPosition(position),
+						context: { includeDeclaration: ctx.includeDeclaration }
+					});
+					if (!Array.isArray(res)) return [];
+					return res
+						.filter((r) => r && r.uri && r.range)
+						.map((r) => new vscode.Location(vscode.Uri.parse(r.uri), toRange(r.range)));
+				} catch (_) {
+					return [];
+				}
+			}
+		}),
+		vscode.languages.registerRenameProvider(linSelector, {
+			async provideRenameEdits(document, position, newName) {
+				const client = await ensureLsp(document.uri, output, diagnostics);
+				if (!client) return null;
+				const res = await client.request('textDocument/rename', {
+					textDocument: { uri: document.uri.toString() },
+					position: toPosition(position),
+					newName
+				});
+				if (!res || !res.changes) return null;
+				const edit = new vscode.WorkspaceEdit();
+				for (const [uri, edits] of Object.entries(res.changes)) {
+					for (const e of edits) {
+						edit.replace(vscode.Uri.parse(uri), toRange(e.range), e.newText);
+					}
+				}
+				return edit;
+			},
+			prepareRename: async (document, position) => {
+				const client = await ensureLsp(document.uri, output, diagnostics);
+				if (!client) return null;
+				try {
+					const res = await client.request('textDocument/prepareRename', {
+						textDocument: { uri: document.uri.toString() },
+						position: toPosition(position)
+					});
+					if (!res || !res.range) return null;
+					return { range: toRange(res.range), placeholder: res.placeholder };
+				} catch (_) {
+					return null;
+				}
+			}
+		}),
 		vscode.languages.registerDocumentSymbolProvider(linSelector, {
 			async provideDocumentSymbols(document) {
 				const client = await ensureLsp(document.uri, output, diagnostics);
 				if (!client) return [];
 				const toSym = (s) => {
-					const r = new vscode.Range(s.range.start.line, s.range.start.character, s.range.end.line, s.range.end.character);
-					const ds = new vscode.DocumentSymbol(s.name, s.detail || '', s.kind || vscode.SymbolKind.Function, r, r);
+					const r = toRange(s.range);
+					const sel = s.selectionRange ? toRange(s.selectionRange) : r;
+					const ds = new vscode.DocumentSymbol(s.name, s.detail || '', s.kind || vscode.SymbolKind.Function, r, sel);
 					if (Array.isArray(s.children)) {
 						ds.children = s.children.map(toSym);
 					}
@@ -421,7 +546,7 @@ function activate(context) {
 				try {
 					const res = await client.request('textDocument/completion', {
 						textDocument: { uri: document.uri.toString() },
-						position: { line: position.line, character: position.character }
+						position: toPosition(position)
 					});
 					if (!Array.isArray(res)) return [];
 					return res.map((it) => {
