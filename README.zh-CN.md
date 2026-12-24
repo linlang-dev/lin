@@ -46,7 +46,7 @@ struct Health {
 
 fun Handle(req: http.Request) -> http.Response {
 	match req.path {
-		"/health" => http.Response.Json(Health{ status: "ok"; version: "0.21.1" }.ToJson())
+		"/health" => http.Response.Json(Health{ status: "ok"; version: "0.21.2" }.ToJson())
 		_ => http.Response.Ok("Hello from Lin!")
 	}
 }
