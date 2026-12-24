@@ -712,15 +712,21 @@ fun TraceStringBuilder(raw: *CVoid) {
 @NoGC
 fun TraceList(raw: *CVoid) {
 	unsafe {
-		let l = *(raw as *RtList)
-		if let .Some(d) = l.data {
+		let lp = raw as *RtList
+		// Acquire len BEFORE reading data pointer so concurrent LinListEnsure/Push
+		// (which publishes new data before incrementing cap/len) can never expose
+		// an old smaller buffer paired with a newer larger len.
+		let len = LinNatAtomicLoadI64(&(*lp).len)
+		if let .Some(d) = (*lp).data {
 			GcMarkPtr(d)
-			if l.elemKind != ELEM_RAW {
+			let ek = (*lp).elemKind
+			if ek != ELEM_RAW && len > 0 {
 				let arr = (d as *U8)
-				let esz = l.elemSize as I64
+				let esz = (*lp).elemSize as I64
+				let ed = (*lp).elemDesc
 				var i = 0
-				for i < l.len {
-					GcMarkElem(arr + esz * i, l.elemKind, l.elemDesc)
+				for i < len {
+					GcMarkElem(arr + esz * i, ek, ed)
 					i += 1
 				}
 			}
@@ -731,25 +737,36 @@ fun TraceList(raw: *CVoid) {
 @NoGC
 fun TraceMap(raw: *CVoid) {
 	unsafe {
-		let m = *(raw as *RtMap)
-		if let .Some(st) = m.states { GcMarkPtr((st as *CVoid)) }
-		if let .Some(ks) = m.keys { GcMarkPtr((ks as *CVoid)) }
-		if let .Some(vs) = m.vals { GcMarkPtr((vs as *CVoid)) }
-		if let .Some(states) = m.states {
-			if m.keyKind != ELEM_RAW || m.valKind != ELEM_RAW {
-				let ksz = m.keySize as I64
-				let vsz = m.valSize as I64
+		let mp = raw as *RtMap
+		// Acquire cap BEFORE reading states/keys/vals so concurrent MapRehash
+		// (which publishes new buffers before releasing new cap) can never expose
+		// old smaller buffers paired with a newer larger cap.
+		let cap = LinNatAtomicLoadI64(&(*mp).cap)
+		let stOpt = (*mp).states
+		let ksOpt = (*mp).keys
+		let vsOpt = (*mp).vals
+		if let .Some(st) = stOpt { GcMarkPtr((st as *CVoid)) }
+		if let .Some(ks) = ksOpt { GcMarkPtr((ks as *CVoid)) }
+		if let .Some(vs) = vsOpt { GcMarkPtr((vs as *CVoid)) }
+		if let .Some(states) = stOpt {
+			let kk = (*mp).keyKind
+			let vk = (*mp).valKind
+			if (kk != ELEM_RAW || vk != ELEM_RAW) && cap > 0 {
+				let ksz = (*mp).keySize as I64
+				let vsz = (*mp).valSize as I64
+				let kd = (*mp).keyDesc
+				let vd = (*mp).valDesc
 				var i = 0
-				for i < m.cap {
+				for i < cap {
 					if states[i] == 1 as U8 {
-						if m.keyKind != ELEM_RAW {
-							if let .Some(keys) = m.keys {
-								GcMarkElem(keys + ksz * i, m.keyKind, m.keyDesc)
+						if kk != ELEM_RAW {
+							if let .Some(keys) = ksOpt {
+								GcMarkElem(keys + ksz * i, kk, kd)
 							}
 						}
-						if m.valKind != ELEM_RAW {
-							if let .Some(vals) = m.vals {
-								GcMarkElem(vals + vsz * i, m.valKind, m.valDesc)
+						if vk != ELEM_RAW {
+							if let .Some(vals) = vsOpt {
+								GcMarkElem(vals + vsz * i, vk, vd)
 							}
 						}
 					}
@@ -1259,6 +1276,30 @@ fun GcWbListIfActive(lPtr: *RtList, elemPtr: *CVoid) {
 }
 
 @NoGC
+fun GcWbListRangeIfActive(lPtr: *RtList, base: *U8, count: I64) {
+	unsafe {
+		if LinNatAtomicLoadI64(&gGcBlackAlloc) != 0 {
+			if ((lPtr as I64) == 0) || ((base as I64) == 0) || count <= 0 { return }
+			let ek = (*lPtr).elemKind
+			if ek != ELEM_RAW {
+				let esz = (*lPtr).elemSize as I64
+				let ed = (*lPtr).elemDesc
+				var i = 0
+				for i < count {
+					GcMarkElem(base + esz * i, ek, ed)
+					i += 1
+				}
+			}
+		}
+	}
+}
+
+@NoGC
+fun GcPublishI64(ptr: *I64, val: I64) {
+	unsafe LinNatAtomicStoreI64(ptr, val)
+}
+
+@NoGC
 @Export("lin_gc_wb_chan")
 pub fun LinGcWriteBarrierChan(chPtr: *RtChannel, elemPtr: *CVoid) {
 	unsafe {
@@ -1493,16 +1534,26 @@ fun UnlinkClassSpan(span: *RtGcSpan, sc: I64) {
 	}
 }
 
+unsafe var gEventsInitState: I64 = 0
+
 @NoGC
 fun EnsureEventsInit() {
 	unsafe {
-		match gStwResumeEvent {
-			.None => { gStwResumeEvent = NatOsEventCreate(true, true) }
-			.Some(_) => {}
+		if LinNatAtomicLoadI64(&gEventsInitState) == 2 { return }
+		if LinNatAtomicCasI64(&gEventsInitState, 0, 1) {
+			match gStwResumeEvent {
+				.None => { gStwResumeEvent = NatOsEventCreate(true, true) }
+				.Some(_) => {}
+			}
+			match gBgWakeEvent {
+				.None => { gBgWakeEvent = NatOsEventCreate(false, false) }
+				.Some(_) => {}
+			}
+			LinNatAtomicStoreI64(&gEventsInitState, 2)
+			return
 		}
-		match gBgWakeEvent {
-			.None => { gBgWakeEvent = NatOsEventCreate(false, false) }
-			.Some(_) => {}
+		for LinNatAtomicLoadI64(&gEventsInitState) != 2 {
+			NatOsYield()
 		}
 	}
 }
@@ -1552,9 +1603,7 @@ fun SafepointParkCb(regsPtr: *U64, callerRbp: U64, callerRetPc: U64) {
 		if (*th).inGcStop != 0 { return }
 		(*th).inGcStop = 1
 		SaveCapturedContextToThread(th, regsPtr, callerRbp, callerRetPc)
-		if LinNatAtomicLoadI64(&gStwPhaseKind) == 1 {
-			DeferMarkGcEntries()
-		}
+		DeferMarkGcEntries()
 		LinNatAtomicStoreI64(&(*th).status, TH_STOPPED)
 		for LinNatAtomicLoadI64(&gStwRequested) != 0 {
 			if let .Some(ev) = gStwResumeEvent {
@@ -3157,6 +3206,7 @@ pub fun LinGcShutdown() {
 		CpuProfFlush()
 		if let .Some(ev) = gStwResumeEvent { NatOsEventClose(ev); gStwResumeEvent = .None }
 		if let .Some(ev) = gBgWakeEvent { NatOsEventClose(ev); gBgWakeEvent = .None }
+		LinNatAtomicStoreI64(&gEventsInitState, 0)
 		var thOpt = gThreadList
 		for true {
 			let th = match thOpt {
