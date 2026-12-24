@@ -1,5 +1,9 @@
 # Change Log
 
+## 0.21.3
+
+- 同步 Lin 0.21.3：支持泛型类型参数静态 Trait 方法调用、内建容器条件 Trait 实现、泛型结构体泛型方法单态化，以及 `std.json` 流式 `Encoder`/`Decoder`
+
 ## 0.21.2
 
 - 同步 Lin 0.21.2：修复 `#85`（ARM64/RV64/LA64 `fixed` 钉住存活与 `@NoGC` 多步分配 STW 临时根）、`#73` 浅克隆缓存 `--update-shallow`、`#88` 同包跨文件重复函数语义检查、`#89` `lin fmt` 结构体字段注释就地保留与 `#90` Unix `std.net` 原子 `errno` 捕获
