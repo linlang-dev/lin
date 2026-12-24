@@ -162,6 +162,25 @@ fun AesEncryptBlockSoft(roundKeys: Array[U8, 240], nr: I64, block: Array[U8, 16]
 	s
 }
 
+@Inline
+@NoGC
+fun AesEncryptBlockHw(rkp: *U8, nr: I64, var s: Array[U8, 16]) {
+	unsafe {
+		let sp = s.AsPtr()
+		mem.WriteUnaligned[U64](sp as *U64, mem.ReadUnaligned[U64](sp as *U64) ^ mem.ReadUnaligned[U64](rkp as *U64))
+		mem.WriteUnaligned[U64](
+			(sp + 8) as *U64,
+			mem.ReadUnaligned[U64]((sp + 8) as *U64) ^ mem.ReadUnaligned[U64]((rkp + 8) as *U64)
+		)
+		var r: I64 = 1
+		for r < nr {
+			cpu.AesEncRound(sp, rkp + r * 16, sp)
+			r += 1
+		}
+		cpu.AesEncLastRound(sp, rkp + nr * 16, sp)
+	}
+}
+
 /// Encrypts a single 16-byte block using hardware AES-NI / ARMv8 AES when available,
 /// falling back to `AesEncryptBlockSoft` otherwise.
 @NoGC
@@ -169,21 +188,8 @@ fun AesEncryptBlock(roundKeys: Array[U8, 240], nr: I64, block: Array[U8, 16]) ->
 	if (BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64) && cpu.Has(.Aes) {
 		var s = block
 		var rk = roundKeys
-		var i: I64 = 0
-		for i < 16 {
-			s[i] ^= rk[i]
-			i += 1
-		}
-		unsafe {
-			let sp = s.AsPtr()
-			let rkp = rk.AsPtr()
-			var r: I64 = 1
-			for r < nr {
-				cpu.AesEncRound(sp, rkp + r * 16, sp)
-				r += 1
-			}
-			cpu.AesEncLastRound(sp, rkp + nr * 16, sp)
-		}
+		let rkp = unsafe { rk.AsPtr() }
+		AesEncryptBlockHw(rkp, nr, var s)
 		return s
 	}
 	AesEncryptBlockSoft(roundKeys, nr, block)
@@ -209,21 +215,20 @@ fun GhashMulRev(var yLo: U64, var yHi: U64, hLo: U64, hHi: U64) {
 	let aHi = yHi
 	var p00Lo: U64 = 0u64
 	var p00Hi: U64 = 0u64
-	var p01Lo: U64 = 0u64
-	var p01Hi: U64 = 0u64
-	var p10Lo: U64 = 0u64
-	var p10Hi: U64 = 0u64
 	var p11Lo: U64 = 0u64
 	var p11Hi: U64 = 0u64
+	var pmidLo: U64 = 0u64
+	var pmidHi: U64 = 0u64
 	unsafe {
 		cpu.Clmul64(aLo, hLo, &p00Lo, &p00Hi)
-		cpu.Clmul64(aLo, hHi, &p01Lo, &p01Hi)
-		cpu.Clmul64(aHi, hLo, &p10Lo, &p10Hi)
 		cpu.Clmul64(aHi, hHi, &p11Lo, &p11Hi)
+		cpu.Clmul64(aLo ^ aHi, hLo ^ hHi, &pmidLo, &pmidHi)
 	}
+	let midLo = pmidLo ^ p00Lo ^ p11Lo
+	let midHi = pmidHi ^ p00Hi ^ p11Hi
 	let p0 = p00Lo
-	let p1 = p00Hi ^ p01Lo ^ p10Lo
-	let p2 = p11Lo ^ p01Hi ^ p10Hi
+	let p1 = p00Hi ^ midLo
+	let p2 = p11Lo ^ midHi
 	let p3 = p11Hi
 
 	// Reduce upper 128 bits (p3:p2) modulo x^128 + x^7 + x^2 + x + 1
@@ -355,9 +360,15 @@ def AesGcm {
 		self.nr = 0
 	}
 
-	/// Encrypts `plaintext` with 12-byte `nonce` and associated data `aad`.
-	/// Returns `ciphertext || 16-byte tag`.
-	pub fun Seal(self, nonce: Slice[U8], plaintext: Slice[U8], aad: Slice[U8]) -> List[U8] ! CryptoError {
+	/// Encrypts `plaintext` with 12-byte `nonce` and associated data `aad`,
+	/// appending `ciphertext || 16-byte tag` directly into `dst`.
+	pub fun SealInto(
+		self,
+		dst: List[U8],
+		nonce: Slice[U8],
+		plaintext: Slice[U8],
+		aad: Slice[U8]
+	) -> Unit ! CryptoError {
 		if nonce.Len() != 12 {
 			return .Err(CryptoError.New(.InvalidNonceLength, "crypto: AES-GCM nonce must be 12 bytes"))
 		}
@@ -373,38 +384,84 @@ def AesGcm {
 		}
 		j0[15] = 1u8
 
-		let out = List[U8].WithCapacity(n + 16)
+		let startLen = dst.Len()
+		dst.Reserve(n + 16)
+		let hasAes = (BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64) && cpu.Has(.Aes)
+		var rkCopy = self.roundKeys
+		let rkp = unsafe { rkCopy.AsPtr() }
 		var ctr = j0
 		var ctrVal: U32 = 1u32
 		var off: I64 = 0
+		var chunk: Array[U8, 256] = unsafe mem.Uninit[Array[U8, 256]]()
+		var chunkPos: I64 = 0
 		for off < n {
 			ctrVal += 1u32
 			ctr[12] = (ctrVal >> 24u32) as U8
 			ctr[13] = (ctrVal >> 16u32) as U8
 			ctr[14] = (ctrVal >> 8u32) as U8
 			ctr[15] = ctrVal as U8
-			let ks = AesEncryptBlock(self.roundKeys, self.nr, ctr)
-			let take = if n - off < 16 { n - off } else { 16 }
-			var j: I64 = 0
-			for j < take {
-				out.Push(plaintext[off + j] ^ ks[j])
-				j += 1
+			var ks = ctr
+			if hasAes {
+				AesEncryptBlockHw(rkp, self.nr, var ks)
+			} else {
+				ks = AesEncryptBlockSoft(rkCopy, self.nr, ctr)
 			}
-			off += take
+			let rem = n - off
+			if rem >= 16 {
+				fixed (plaintext) {
+					unsafe {
+						let sp = plaintext.AsPtr() + off
+						let kp = ks.AsPtr()
+						let dp = chunk.AsPtr() + chunkPos
+						mem.WriteUnaligned[U64](
+							dp as *U64,
+							mem.ReadUnaligned[U64](sp as *U64) ^ mem.ReadUnaligned[U64](kp as *U64)
+						)
+						mem.WriteUnaligned[U64](
+							(dp + 8) as *U64,
+							mem.ReadUnaligned[U64]((sp + 8) as *U64) ^ mem.ReadUnaligned[U64]((kp + 8) as *U64)
+						)
+					}
+				}
+				chunkPos += 16
+				off += 16
+			} else {
+				var j: I64 = 0
+				for j < rem {
+					chunk[chunkPos + j] = plaintext[off + j] ^ ks[j]
+					j += 1
+				}
+				chunkPos += rem
+				off += rem
+			}
+			if chunkPos >= 256 || off >= n {
+				dst.AppendSlice(chunk.AsSlice()[0..chunkPos])
+				chunkPos = 0
+			}
 		}
 
-		let tag = self.ComputeTag(j0, aad, out.AsSlice())
-		i = 0
-		for i < 16 {
-			out.Push(tag[i])
-			i += 1
-		}
+		let tag = self.ComputeTag(j0, aad, dst.AsSlice()[startLen..startLen + n])
+		dst.AppendSlice(tag.AsSlice())
+		.Ok(.())
+	}
+
+	/// Encrypts `plaintext` with 12-byte `nonce` and associated data `aad`.
+	/// Returns `ciphertext || 16-byte tag`.
+	pub fun Seal(self, nonce: Slice[U8], plaintext: Slice[U8], aad: Slice[U8]) -> List[U8] ! CryptoError {
+		let out = List[U8].WithCapacity(plaintext.Len() + 16)
+		try self.SealInto(out, nonce, plaintext, aad)
 		.Ok(out)
 	}
 
-	/// Authenticates and decrypts `ciphertextAndTag` (`ciphertext || 16-byte tag`) with 12-byte `nonce` and `aad`.
-	/// Returns `CryptoErrorKind.AuthenticationFailed` if tag verification fails.
-	pub fun Open(self, nonce: Slice[U8], ciphertextAndTag: Slice[U8], aad: Slice[U8]) -> List[U8] ! CryptoError {
+	/// Authenticates and decrypts `ciphertextAndTag` (`ciphertext || 16-byte tag`) with 12-byte `nonce` and `aad`,
+	/// appending plaintext directly into `dst` only after tag verification succeeds.
+	pub fun OpenInto(
+		self,
+		dst: List[U8],
+		nonce: Slice[U8],
+		ciphertextAndTag: Slice[U8],
+		aad: Slice[U8]
+	) -> Unit ! CryptoError {
 		if nonce.Len() != 12 {
 			return .Err(CryptoError.New(.InvalidNonceLength, "crypto: AES-GCM nonce must be 12 bytes"))
 		}
@@ -430,25 +487,73 @@ def AesGcm {
 			return .Err(CryptoError.New(.AuthenticationFailed, "crypto: AES-GCM tag verification failed"))
 		}
 
-		let out = List[U8].WithCapacity(ctLen)
+		dst.Reserve(ctLen)
+		let hasAes = (BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64) && cpu.Has(.Aes)
+		var rkCopy = self.roundKeys
+		let rkp = unsafe { rkCopy.AsPtr() }
 		var ctr = j0
 		var ctrVal: U32 = 1u32
 		var off: I64 = 0
+		var chunk: Array[U8, 256] = unsafe mem.Uninit[Array[U8, 256]]()
+		var chunkPos: I64 = 0
 		for off < ctLen {
 			ctrVal += 1u32
 			ctr[12] = (ctrVal >> 24u32) as U8
 			ctr[13] = (ctrVal >> 16u32) as U8
 			ctr[14] = (ctrVal >> 8u32) as U8
 			ctr[15] = ctrVal as U8
-			let ks = AesEncryptBlock(self.roundKeys, self.nr, ctr)
-			let take = if ctLen - off < 16 { ctLen - off } else { 16 }
-			var j: I64 = 0
-			for j < take {
-				out.Push(ct[off + j] ^ ks[j])
-				j += 1
+			var ks = ctr
+			if hasAes {
+				AesEncryptBlockHw(rkp, self.nr, var ks)
+			} else {
+				ks = AesEncryptBlockSoft(rkCopy, self.nr, ctr)
 			}
-			off += take
+			let rem = ctLen - off
+			if rem >= 16 {
+				fixed (ct) {
+					unsafe {
+						let sp = ct.AsPtr() + off
+						let kp = ks.AsPtr()
+						let dp = chunk.AsPtr() + chunkPos
+						mem.WriteUnaligned[U64](
+							dp as *U64,
+							mem.ReadUnaligned[U64](sp as *U64) ^ mem.ReadUnaligned[U64](kp as *U64)
+						)
+						mem.WriteUnaligned[U64](
+							(dp + 8) as *U64,
+							mem.ReadUnaligned[U64]((sp + 8) as *U64) ^ mem.ReadUnaligned[U64]((kp + 8) as *U64)
+						)
+					}
+				}
+				chunkPos += 16
+				off += 16
+			} else {
+				var j: I64 = 0
+				for j < rem {
+					chunk[chunkPos + j] = ct[off + j] ^ ks[j]
+					j += 1
+				}
+				chunkPos += rem
+				off += rem
+			}
+			if chunkPos >= 256 || off >= ctLen {
+				dst.AppendSlice(chunk.AsSlice()[0..chunkPos])
+				chunkPos = 0
+			}
 		}
+		.Ok(.())
+	}
+
+	/// Authenticates and decrypts `ciphertextAndTag` (`ciphertext || 16-byte tag`) with 12-byte `nonce` and `aad`.
+	/// Returns `CryptoErrorKind.AuthenticationFailed` if tag verification fails.
+	pub fun Open(self, nonce: Slice[U8], ciphertextAndTag: Slice[U8], aad: Slice[U8]) -> List[U8] ! CryptoError {
+		let cap = if ciphertextAndTag.Len() > 16 {
+			ciphertextAndTag.Len() - 16
+		} else {
+			0
+		}
+		let out = List[U8].WithCapacity(cap)
+		try self.OpenInto(out, nonce, ciphertextAndTag, aad)
 		.Ok(out)
 	}
 }
