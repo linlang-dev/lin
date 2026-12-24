@@ -125,24 +125,39 @@ fun ReadRegistryWithErr(projectDir: String, url: String, file: String) -> Regist
 	let full = base + "/" + file
 	if RemoteRegistry(url) {
 		let protocols = if url.StartsWith("https://") { "=https" } else { "=http,https" }
-		let args = ["-q", "-fsSL", "--max-time", "30", "--proto", protocols, "--", full]
-		var cmd = process.Command.New("curl")
-		for arg in args {
-			if !SafeArgument(arg) {
-				return RegistryReadResult{ text: ""; err: "unsafe registry URL argument" }
+		var attempt = 0
+		var lastErr = ""
+		for attempt < 2 {
+			var cmd = process.Command.New("curl")
+			let args: List[String] = if attempt == 0 {
+				["-q", "-fsSL", "--connect-timeout", "10", "--max-time", "30", "--proto", protocols, "--", full]
+			} else {
+				["-q", "-fsSL", "--http1.1", "--connect-timeout", "10", "--max-time", "30", "--proto", protocols, "--", full]
 			}
-			cmd.Arg(arg)
-		}
-		match cmd.Output() {
-			.Ok(o) => {
-				if o.status == 0 {
-					RegistryReadResult{ text: o.stdout; err: "" }
-				} else {
-					RegistryReadResult{ text: ""; err: FormatToolErr("curl", o.status, o.stderr) }
+			for arg in args {
+				if !SafeArgument(arg) {
+					return RegistryReadResult{ text: ""; err: "unsafe registry URL argument" }
 				}
+				cmd.Arg(arg)
 			}
-			.Err(e) => RegistryReadResult{ text: ""; err: "failed to run curl: " + e.ToString() }
+			match cmd.Output() {
+				.Ok(o) => {
+					if o.status == 0 {
+						return RegistryReadResult{ text: o.stdout; err: "" }
+					}
+					lastErr = FormatToolErr("curl", o.status, o.stderr)
+					// Retry once with --http1.1 on HTTP/2 framing / transient recv errors (exit 16, 56, 92)
+					if attempt == 0 && (o.status == 16 || o.status == 56 || o.status == 92 || lastErr.Contains("HTTP2") || lastErr.Contains("HTTP/2")) {
+						time.SleepMillis(300)
+						attempt += 1
+						continue
+					}
+					return RegistryReadResult{ text: ""; err: lastErr }
+				}
+				.Err(e) => return RegistryReadResult{ text: ""; err: "failed to run curl: " + e.ToString() }
+			}
 		}
+		RegistryReadResult{ text: ""; err: lastErr }
 	} else {
 		let localPath = if full.StartsWith("/") || full.StartsWith("\\") || full.Len() >= 2 && full.ByteAt(1) == b':' {
 			full
@@ -338,22 +353,82 @@ pub fun PkgCacheRootDir() -> String {
 	""
 }
 
-/// Ensures an immutable `(git, rev)` checkout exists in `$LIN_HOME/cache/pkg/` and returns its path (or `""` on failure).
-pub fun EnsureGlobalPkgSource(pkgId: String, git: String, rev: String) -> String {
+/// Builds the `$LIN_HOME/cache/pkg` path for an immutable `(pkgId, git, rev)` checkout.
+fun GlobalPkgCacheDir(pkgId: String, git: String, rev: String) -> String {
 	if !ValidCommit(rev) || !SafeArgument(git) { return "" }
 	let root = PkgCacheRootDir()
 	if root == "" || !SafeArgument(root) { return "" }
 	let bucket = IndexBucketPath(pkgId)
-	let cacheDir = if bucket != "" {
-		root + "/" + bucket + "/" + rev
-	} else {
-		let h = hash.Sha256Hex(git.Bytes())
-		let key = if h.Len() >= 16 { h.Slice(0, 16) } else { h }
-		root + "/_git/" + key + "/" + rev
+	if bucket != "" {
+		return root + "/" + bucket + "/" + rev
 	}
+	let h = hash.Sha256Hex(git.Bytes())
+	let key = if h.Len() >= 16 { h.Slice(0, 16) } else { h }
+	root + "/_git/" + key + "/" + rev
+}
+
+/// Returns true if `(pkgId, git, rev)` is already populated in `$LIN_HOME/cache/pkg`.
+pub fun IsGlobalPkgCached(pkgId: String, git: String, rev: String) -> Bool {
+	let cacheDir = GlobalPkgCacheDir(pkgId, git, rev)
+	if cacheDir == "" { return false }
+	let marker = cacheDir + "/.lin_cached_rev"
+	fs.IsDir(cacheDir) && (fs.ReadText(marker).Ok() ?? "").Trim() == rev
+}
+
+/// Runs `git fetch` with short low-speed timeout, shallow single-commit fetch, and automatic HTTP/1.1 retry fallback.
+fun GitFetchResilient(gitDir: String, src: String, ref: String) -> Bool {
+	if !SafeArgument(gitDir) || !SafeArgument(src) || !SafeArgument(ref) { return false }
+	if !RemoteRegistry(src) {
+		return RunTool("git", ["--git-dir=" + gitDir, "fetch", "--quiet", "--no-tags", "--", src, ref], "")
+	}
+	let isSha = ValidCommit(ref)
+	var attempt = 0
+	for attempt < 3 {
+		var cmd = process.Command.New("git")
+		cmd.Arg("-c")
+		cmd.Arg("http.lowSpeedLimit=1024")
+		cmd.Arg("-c")
+		cmd.Arg("http.lowSpeedTime=15")
+		if attempt >= 1 {
+			cmd.Arg("-c")
+			cmd.Arg("http.version=HTTP/1.1")
+		}
+		cmd.Arg("--git-dir=" + gitDir)
+		cmd.Arg("fetch")
+		cmd.Arg("--quiet")
+		cmd.Arg("--no-tags")
+		if isSha && attempt < 2 {
+			cmd.Arg("--depth=1")
+		}
+		cmd.Arg("--")
+		cmd.Arg(src)
+		cmd.Arg(ref)
+		match cmd.Output() {
+			.Ok(o) => {
+				if o.status == 0 { return true }
+			}
+			.Err(_) => return false
+		}
+		attempt += 1
+		if attempt < 3 {
+			time.SleepMillis(400)
+		}
+	}
+	false
+}
+
+/// Ensures an immutable `(git, rev)` checkout exists in `$LIN_HOME/cache/pkg/` and returns its path (or `""` on failure).
+pub fun EnsureGlobalPkgSource(pkgId: String, git: String, rev: String) -> String {
+	let cacheDir = GlobalPkgCacheDir(pkgId, git, rev)
+	if cacheDir == "" { return "" }
 	let marker = cacheDir + "/.lin_cached_rev"
 	if fs.IsDir(cacheDir) && (fs.ReadText(marker).Ok() ?? "").Trim() == rev {
 		return cacheDir
+	}
+	if RemoteRegistry(git) {
+		let label = if pkgId != "" { pkgId } else { git }
+		let shortRev = if rev.Len() > 10 { rev.Slice(0, 10) } else { rev }
+		Println("fetching " + label + " (" + shortRev + ")...")
 	}
 	let parentDir = DirOfPath(cacheDir)
 	_ = fs.EnsureDir(parentDir)
@@ -363,7 +438,7 @@ pub fun EnsureGlobalPkgSource(pkgId: String, git: String, rev: String) -> String
 		return ""
 	}
 	let tmpGit = tmpDir + "/.git"
-	if !RunTool("git", ["--git-dir=" + tmpGit, "fetch", "--quiet", "--no-tags", "--", git, rev], "") {
+	if !GitFetchResilient(tmpGit, git, rev) {
 		RemoveDirRecursive(tmpDir)
 		return ""
 	}
@@ -392,6 +467,53 @@ pub fun EnsureGlobalPkgSource(pkgId: String, git: String, rev: String) -> String
 	}
 }
 
+/// Pre-warms `$LIN_HOME/cache/pkg` in parallel (up to 4 concurrent workers) for uncached remote commits.
+fun PrewarmGlobalPkgCache(preSolved: Map[String, IndexEntry], lock: Map[String, LockEntry]) {
+	let pkgIds: List[String] = []
+	let gits: List[String] = []
+	let revs: List[String] = []
+	let seen: Set[String] = []
+	for _, e in preSolved {
+		if e.path != "" || !RemoteRegistry(e.git) || !ValidCommit(e.rev) { continue }
+		let k = e.git + "@" + e.rev
+		if seen.Has(k) || IsGlobalPkgCached(e.name, e.git, e.rev) { continue }
+		seen.Add(k)
+		pkgIds.Push(e.name)
+		gits.Push(e.git)
+		revs.Push(e.rev)
+	}
+	for _, le in lock {
+		if !RemoteRegistry(le.git) || !ValidCommit(le.rev) { continue }
+		let k = le.git + "@" + le.rev
+		if seen.Has(k) || IsGlobalPkgCached(le.pkg, le.git, le.rev) { continue }
+		seen.Add(k)
+		pkgIds.Push(le.pkg)
+		gits.Push(le.git)
+		revs.Push(le.rev)
+	}
+	let total = revs.Len()
+	if total < 2 { return }
+	let nWorkers = if total < 4 { total } else { 4 }
+	let tasks: List[Task[I64]] = []
+	var w = 0
+	for w < nWorkers {
+		let wid = w
+		let tk = spawn {
+			var idx = wid
+			for idx < total {
+				_ = EnsureGlobalPkgSource(pkgIds[idx], gits[idx], revs[idx])
+				idx += nWorkers
+			}
+			0
+		}
+		tasks.Push(tk)
+		w += 1
+	}
+	for tk in tasks {
+		_ = tk.Join()
+	}
+}
+
 // Fetch only the requested ref, detach at the selected commit and use Git's own
 // detached HEAD for a warm checkout. Never follow stale origin or local branches.
 fun Checkout(dir: String, name: String, git: String, ref: String) -> String {
@@ -415,7 +537,7 @@ fun CheckoutWithPkg(dir: String, name: String, pkgId: String, git: String, ref: 
 			fetchSrc = cached
 		}
 	}
-	if !RunTool("git", ["--git-dir=" + gitDir, "fetch", "--quiet", "--no-tags", "--", fetchSrc, ref], "") { return "" }
+	if !GitFetchResilient(gitDir, fetchSrc, ref) { return "" }
 	if !RunTool("git", ["-C", repo, "checkout", "--quiet", "--detach", "FETCH_HEAD", "--"], "") { return "" }
 	let rev = (fs.ReadText(gitDir + "/HEAD").Ok() ?? "").Trim()
 	if !ValidCommit(rev) || ValidCommit(ref) && rev != ref { return "" }
@@ -620,6 +742,7 @@ fun ResolveDependenciesFiltered(dir: String, m: Manifest, spec: target.TargetSpe
 	} else {
 		[:]
 	}
+	PrewarmGlobalPkgCache(preSolved, lock)
 	let rootPathNames: Set[String] = []
 	for d0 in pending {
 		if d0.path != "" { rootPathNames.Add(d0.name) }
