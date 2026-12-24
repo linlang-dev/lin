@@ -719,6 +719,7 @@ SelectArm  = "_" Block
 - `@Export("symbol", abi: "...")` 导出 C 可见符号（符号名须为纯 ASCII 字符，`abi` 规则同 `@Extern`）；禁止用于泛型函数、`def` 方法、无函数体函数，且禁止与 `@Extern` 共用（`SEM060`）。
 - `@ReprC` 应用于 `struct`（要求全部字段 FFI-safe）与无载荷 `enum(Int)`（要求显式声明 64 位及以内整数底层类型），否则报 `SEM042`。
 - **FFI-safe 类型**：64 位及以内固定宽整数（`I8`–`I64`、`U8`–`U64`）/`ISize`/`USize`/`core.ffi` C 整数、`F32`/`F64`、`Bool`、`Unit`/`CVoid`、`*T`、`?*T`、`CFunc[F]`、`?CFunc[F]`、`@ReprC struct`、`@ReprC enum(Int)`（如 `std.ffi.GcHandle`）、以及元素为 FFI-safe 的 `Array[T, N]`。**`F16`、`I128` 与 `U128` 不属于 FFI-safe 类型**（因各 C 编译器与平台对 `_Float16`/`__fp16` 与 `__int128` 的寄存器传递约定不统一）：跨 FFI 边界须显式转换为 `U16` 位模式（`ToBits`/`FromBits`）、`@ReprC struct { lo: U64; hi: U64 }`（`FromParts`/`Low`/`High`）或传指针 `*F16`/`*I128`/`*U128`。非 FFI-safe 类型出现在 `@Extern`/`@Export` 签名、C 变参或导出全局中报 `SEM043`（置于 `@ReprC struct` 字段报 `SEM042`）。
+- **C 变参调用约定（Apple ARM64 / AAPCS64 注意事项）**：在 `aarch64-macos` / `aarch64-ios` 上，Apple AAPCS64 规定 C 变参函数（如 POSIX `open(const char *path, int oflag, ...)`、`fcntl`、`ioctl`、`printf`）在最后一个固定形参之后的**全部变参均通过栈传递，而不使用寄存器 `x2..x7`**。**禁止**将 C 变参函数指针强转为非变参 `CFunc[F]` 调用（例如通过 `dlsym` 强转为 `CFunc[(*U8, CInt, CUInt) -> CInt]` 调用 `open(..., O_CREAT, mode)` 会把 `mode` 放入 `w2`，导致被调函数读取未初始化栈字节）；调用 C 变参函数应使用显式带 `, ...` 的 `@Extern` 声明（编译器按目标 ABI 自动处理 Apple ARM64 栈传参），或改用非变参等价接口 / 固定参数 C 封装。
 
 ### 10.4 内嵌汇编与裸机布局原语
 
