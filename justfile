@@ -1,15 +1,15 @@
 set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
 
 lin_org := "linlang-dev"
-bootstrap_ver := "0.21.0"
+bootstrap_ver := "0.21.1"
 bootstrap_base_url := "https://github.com/" + lin_org + "/lin/releases/download/" + bootstrap_ver
-bootstrap_sha_win_x64 := "4897e85360391a3885f63306490d88a3385ebe20891bdb63eaffa283fbd40476"
-bootstrap_sha_win_arm64 := "42eecd418d4e0586bab9374c0bf95349d0b67ec3e63c4ddc832012b7f061ff63"
-bootstrap_sha_linux_x64 := "fc544e75a069e55fc19f8db8ebb969d42926ec7b51eaa95b6a55ee6d6dfac704"
-bootstrap_sha_linux_arm64 := "485298d9bad2e286b3ab97c42af60201d348221b9af6f4feacf51daeb7321753"
-bootstrap_sha_linux_rv64 := "4461fea5e89a25d6f35c8b0003d7299a19aee096fabc163ee33aa2105b5e06cf"
-bootstrap_sha_linux_la64 := "41189b87061b2f45a8e4a7991fba7df3e09376e857ed9db267eddaed9ed56900"
-bootstrap_sha_macos_arm64 := "84b40f3a59ef5ccadbd3cd6af7a0a48253c39f6c2fb243818d10fe3556dd6ab5"
+bootstrap_sha_win_x64 := "5d410d661d4a2e33c455b8bb89aa5bcb38e2014b133dee3e85939a6e798c03b1"
+bootstrap_sha_win_arm64 := "2a1d05af31dc56a004e631eb2287682605d88c5ec828e0201d43d0c7f88db0ec"
+bootstrap_sha_linux_x64 := "2d3a9492b2eefe0e5c1c04c183ff0faf3dd5b5d7cccee73d5dc9f944dabd82bd"
+bootstrap_sha_linux_arm64 := "fdedfc1d9c9f982b336d04d5a38e33b51dd85204e941c1b09ed932ae808fb1fa"
+bootstrap_sha_linux_rv64 := "7b9f3ce2c7a7a37684cc4d14bd75a6f1911cd5585fb30b1f05feaeb436f9508b"
+bootstrap_sha_linux_la64 := "2468ddd0624025ae3f99e732f4a02b1f7bc18c6cbebe059bcfb3540b7e4a6aad"
+bootstrap_sha_macos_arm64 := "70a4cb06f0f0d53499435e83a87071387885194324b1178a19c731ee603a19c8"
 
 lin := if os() == "windows" { "./.lin/bin/lin.exe" } else { "./.lin/bin/lin" }
 export TMP := join(justfile_directory(), ".lin", "tmp")
@@ -35,7 +35,7 @@ _ensure-bin:
 # 获取并校验用于冷启动的官方 stage0 原生编译器（缓存于 .lin/bootstrap/，支持 LIN_STAGE0 离线覆盖）
 [windows]
 stage0:
-    $ErrorActionPreference = 'Stop'; \
+    $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; \
     $ver = '{{bootstrap_ver}}'; $dir = ".lin\bootstrap\$ver"; $bin = "$dir\lin.exe"; \
     if ($env:LIN_STAGE0 -and (Test-Path $env:LIN_STAGE0)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null; Copy-Item $env:LIN_STAGE0 $bin -Force; exit 0 }; \
     if (Test-Path $bin) { exit 0 }; \
