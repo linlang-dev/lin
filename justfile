@@ -162,10 +162,27 @@ bootstrap: build
 test-all: build
     $ErrorActionPreference = 'Stop'; \
     New-Item -ItemType Directory -Force -Path .lin\tmp, .lin\bin | Out-Null; \
-    Write-Output '=== [Tier 1a] Stage2 self-bootstrap + Linux/WASM32-none compiler builds ==='; \
-    & .\.lin\bin\lin.exe build compiler --no-cache -o .lin\tmp\lin_stage2.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
-    & .\.lin\bin\lin.exe build --target x86_64-linux compiler -o .lin\bin\lin; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
-    & .\.lin\bin\lin.exe build --target wasm32-none compiler -o .lin\tmp\playground_test.wasm; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+    Write-Output '=== [Tier 1a] Stage2 self-bootstrap + Linux/WASM32-none compiler builds (parallel) ==='; \
+    $t1aJobs = @( \
+        @{ name = 'stage2'; args = @('build', 'compiler', '--no-cache', '-o', '.lin\tmp\lin_stage2.exe') }, \
+        @{ name = 'linux';  args = @('build', '--target', 'x86_64-linux', 'compiler', '-o', '.lin\bin\lin') }, \
+        @{ name = 'wasm32'; args = @('build', '--target', 'wasm32-none', 'compiler', '-o', '.lin\tmp\playground_test.wasm') } \
+    ); \
+    $t1aProcs = @(); \
+    foreach ($j in $t1aJobs) { \
+        $out = ".lin\tmp\t1a_$($j.name).out"; $err = ".lin\tmp\t1a_$($j.name).err"; \
+        $p = Start-Process -FilePath '.\.lin\bin\lin.exe' -ArgumentList $j.args -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err; \
+        $null = $p.Handle; \
+        $t1aProcs += @{ name = $j.name; proc = $p; out = $out; err = $err } \
+    }; \
+    $t1aFail = 0; \
+    foreach ($item in $t1aProcs) { \
+        $item.proc.WaitForExit(); \
+        if (Test-Path $item.out) { Get-Content $item.out | Write-Output }; \
+        if (Test-Path $item.err) { Get-Content $item.err | Write-Output }; \
+        if ($item.proc.ExitCode -ne 0) { $t1aFail = $item.proc.ExitCode } \
+    }; \
+    if ($t1aFail -ne 0) { exit $t1aFail }; \
     Write-Output '=== [Tier 1b] Windows x86_64 full test suite ==='; \
     & .\.lin\bin\lin.exe test --no-cache; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
     Write-Output '=== [Tier 2a] JS full test suite ==='; \
@@ -179,25 +196,48 @@ test-all: build
         'export PATH="$HOME/.local/bin:$PATH"', \
         ('cd "' + $wslDir + '"'), \
         'chmod +x .lin/bin/lin', \
+        'run_pool() {', \
+        '	local max_j="$1"; shift', \
+        '	local pids=() logs=() rc=0 idx=0', \
+        '	for cmd in "$@"; do', \
+        '		idx=$((idx + 1))', \
+        '		local lf=".lin/tmp/pool_${idx}.log"', \
+        '		bash -c "$cmd" >"$lf" 2>&1 &', \
+        '		pids+=($!); logs+=("$lf")', \
+        '		if [ "${#pids[@]}" -ge "$max_j" ]; then', \
+        '			for i in "${!pids[@]}"; do', \
+        '				if ! wait "${pids[$i]}"; then rc=1; fi', \
+        '				cat "${logs[$i]}"', \
+        '			done', \
+        '			pids=(); logs=()', \
+        '		fi', \
+        '	done', \
+        '	for i in "${!pids[@]}"; do', \
+        '		if ! wait "${pids[$i]}"; then rc=1; fi', \
+        '		cat "${logs[$i]}"', \
+        '	done', \
+        '	return "$rc"', \
+        '}', \
         'echo "=== [Tier 1c] WSL Linux x86_64 full test suite ==="', \
         './.lin/bin/lin test --no-cache', \
         'echo "=== [Tier 2b] WSL wasm32-wasi full test suite ==="', \
         './.lin/bin/lin test --target wasm32-wasi --no-cache tests core std', \
-        'echo "=== [Tier 3] WSL QEMU cross-arch core E2E ==="', \
+        'echo "=== [Tier 3] WSL QEMU cross-arch core E2E (parallel) ==="', \
+        't3_cmds=()', \
         'for entry in "aarch64-linux:qemu-aarch64:/usr/aarch64-linux-gnu" "riscv64-linux:qemu-riscv64:/usr/riscv64-linux-gnu" "loongarch64-linux:qemu-loongarch64:/usr/loongarch64-linux-gnu"; do', \
         '	IFS=":" read -r t q sys <<< "$entry"', \
         '	if command -v "$q" >/dev/null 2>&1 || command -v "${q}-static" >/dev/null 2>&1; then', \
-        '		echo "--- Tier 3 QEMU: $t ---"', \
         '		if [ -d "$sys" ]; then', \
-        '			./.lin/bin/lin test --target "$t" --no-cache tests core/math core/simd core/mem core/bits core/sync std/sync std/strings std/json core/sort std/ffi', \
+        '			t3_cmds+=("echo \"--- Tier 3 QEMU: $t ---\" && ./.lin/bin/lin test --target \"$t\" --no-cache tests core/math core/simd core/mem core/bits core/sync std/sync std/strings std/json core/sort std/ffi")', \
         '		else', \
-        '			./.lin/bin/lin test --target "$t" --no-cache tests core/math core/simd core/mem core/bits core/sync std/sync std/strings std/json core/sort', \
+        '			t3_cmds+=("echo \"--- Tier 3 QEMU: $t ---\" && ./.lin/bin/lin test --target \"$t\" --no-cache tests core/math core/simd core/mem core/bits core/sync std/sync std/strings std/json core/sort")', \
         '		fi', \
         '	else', \
         '		echo "--- Tier 3 skip ($q not installed): $t ---"', \
         '	fi', \
         'done', \
-        'echo "=== [Tier 4] Mobile / multi-OS / bare-metal cross-build gate ==="', \
+        'if [ "${#t3_cmds[@]}" -gt 0 ]; then run_pool 3 "${t3_cmds[@]}"; fi', \
+        'echo "=== [Tier 4] Mobile / multi-OS / bare-metal cross-build gate (parallel) ==="', \
         'cat > .lin/tmp/cross_smoke.lin <<"LIN_EOF"', \
         'import core.math', \
         'import std.strings', \
@@ -212,42 +252,44 @@ test-all: build
         '	Println("ok len=" + I64ToString(xs.Len()) + " f=" + s + " sq=" + r.ToString())', \
         '}', \
         'LIN_EOF', \
-        './.lin/bin/lin build --target aarch64-android --shared examples/mobile_lib -o .lin/tmp/libmobile_android.so', \
-        './.lin/bin/lin build --target aarch64-ios --static examples/mobile_lib -o .lin/tmp/libmobile_ios.a', \
-        './.lin/bin/lin build --target aarch64-ohos --shared examples/mobile_lib -o .lin/tmp/libmobile_ohos.so', \
-        './.lin/bin/lin build --target x86_64-freebsd .lin/tmp/cross_smoke.lin -o .lin/tmp/smoke_freebsd', \
-        './.lin/bin/lin build --target aarch64-macos .lin/tmp/cross_smoke.lin -o .lin/tmp/smoke_macos', \
-        './.lin/bin/lin build --target aarch64-windows .lin/tmp/cross_smoke.lin -o .lin/tmp/smoke_win_arm64.exe', \
-        './.lin/bin/lin build --target riscv32-none --bare examples/bare_riscv32 -o .lin/tmp/bare_rv32.elf', \
-        './.lin/bin/lin build --target riscv64-none --bare examples/bare_riscv32 -o .lin/tmp/bare_rv64.elf', \
-        './.lin/bin/lin build --target thumbv7em-none --bare examples/bare_riscv32 -o .lin/tmp/bare_cm4.elf', \
-        './.lin/bin/lin build --target x86_64-uefi examples/uefi_hello -o .lin/tmp/uefi_x64.efi', \
-        './.lin/bin/lin build --target aarch64-uefi examples/uefi_hello -o .lin/tmp/uefi_arm64.efi', \
-        './.lin/bin/lin build --target riscv64-uefi examples/uefi_hello -o .lin/tmp/uefi_rv64.efi', \
-        './.lin/bin/lin build --target loongarch64-uefi examples/uefi_hello -o .lin/tmp/uefi_la64.efi', \
-        './.lin/bin/lin build --target x86_64-none tests/bare/bare64_kernel.lin -o .lin/tmp/bare64_x64.elf', \
-        './.lin/bin/lin build --target aarch64-none tests/bare/bare64_kernel.lin -o .lin/tmp/bare64_arm64.elf', \
-        './.lin/bin/lin build --target loongarch64-none tests/bare/bare64_kernel.lin -o .lin/tmp/bare64_la64.elf', \
-        './.lin/bin/lin build --target riscv32-none --bare tests/bare/bare_e2e.lin -o .lin/tmp/bare_e2e_rv32.elf', \
-        './.lin/bin/lin build --target riscv64-none --bare tests/bare/bare_e2e.lin -o .lin/tmp/bare_e2e_rv64.elf', \
-        './.lin/bin/lin build --target thumbv7em-none --bare tests/bare/bare_e2e.lin -o .lin/tmp/bare_e2e_cm4.elf', \
-        'if command -v qemu-system-riscv32 >/dev/null 2>&1; then echo "--- Tier 4 QEMU bare: riscv32-none ---"; timeout 15 qemu-system-riscv32 -M virt -bios none -nographic -kernel .lin/tmp/bare_e2e_rv32.elf; else echo "[skip] qemu-system-riscv32 not found"; fi', \
-        'if command -v qemu-system-riscv64 >/dev/null 2>&1; then echo "--- Tier 4 QEMU bare: riscv64-none ---"; timeout 15 qemu-system-riscv64 -M virt -bios none -nographic -kernel .lin/tmp/bare_e2e_rv64.elf; else echo "[skip] qemu-system-riscv64 not found"; fi', \
-        'if command -v qemu-system-arm >/dev/null 2>&1; then echo "--- Tier 4 QEMU bare: thumbv7em-none ---"; timeout 15 qemu-system-arm -M netduinoplus2 -nographic -semihosting-config enable=on,target=native -kernel .lin/tmp/bare_e2e_cm4.elf; echo "BARE_CM4_OK"; else echo "[skip] qemu-system-arm not found"; fi', \
-        'if command -v qemu-system-aarch64 >/dev/null 2>&1 && [ -f /usr/share/qemu-efi-aarch64/QEMU_EFI.fd ]; then echo "--- Tier 4 QEMU UEFI: aarch64-uefi ---"; rm -rf /tmp/lin_uefi_esp_arm64 && mkdir -p /tmp/lin_uefi_esp_arm64/EFI/BOOT && cp .lin/tmp/uefi_arm64.efi /tmp/lin_uefi_esp_arm64/EFI/BOOT/BOOTAA64.EFI; (timeout -k 2 10 qemu-system-aarch64 -M virt -cpu cortex-a57 -m 256M -nographic -monitor none -bios /usr/share/qemu-efi-aarch64/QEMU_EFI.fd -drive file=fat:rw:/tmp/lin_uefi_esp_arm64,format=raw -net none </dev/null >/tmp/lin_uefi_arm64.log 2>&1 || true); grep -a -q "Hello from Lin UEFI!" /tmp/lin_uefi_arm64.log && echo "UEFI_ARM64_OK"; else echo "[skip] qemu-system-aarch64 / QEMU_EFI.fd not found"; fi', \
-        'OVMF_FW=""; if [ -f /usr/share/ovmf/OVMF.fd ]; then OVMF_FW=/usr/share/ovmf/OVMF.fd; elif [ -f /usr/share/OVMF/OVMF_CODE.fd ]; then OVMF_FW=/usr/share/OVMF/OVMF_CODE.fd; fi; if command -v qemu-system-x86_64 >/dev/null 2>&1 && [ -n "$OVMF_FW" ]; then echo "--- Tier 4 QEMU UEFI: x86_64-uefi ---"; rm -rf /tmp/lin_uefi_esp_x64 && mkdir -p /tmp/lin_uefi_esp_x64/EFI/BOOT && cp .lin/tmp/uefi_x64.efi /tmp/lin_uefi_esp_x64/EFI/BOOT/BOOTX64.EFI; (timeout -k 2 10 qemu-system-x86_64 -m 256M -nographic -monitor none -bios "$OVMF_FW" -drive file=fat:rw:/tmp/lin_uefi_esp_x64,format=raw -net none </dev/null >/tmp/lin_uefi_x64.log 2>&1 || true); grep -a -q "Hello from Lin UEFI!" /tmp/lin_uefi_x64.log && echo "UEFI_X64_OK"; else echo "[skip] qemu-system-x86_64 / OVMF.fd not found"; fi', \
-        'if command -v qemu-system-riscv64 >/dev/null 2>&1 && [ -f /usr/share/qemu-efi-riscv64/RISCV_VIRT_CODE.fd ]; then echo "--- Tier 4 QEMU UEFI: riscv64-uefi ---"; rm -rf /tmp/lin_uefi_esp_rv64 && mkdir -p /tmp/lin_uefi_esp_rv64/EFI/BOOT && cp .lin/tmp/uefi_rv64.efi /tmp/lin_uefi_esp_rv64/EFI/BOOT/BOOTRISCV64.EFI; (timeout -k 2 15 qemu-system-riscv64 -M virt -m 256M -nographic -monitor none -drive if=pflash,format=raw,unit=0,file=/usr/share/qemu-efi-riscv64/RISCV_VIRT_CODE.fd,readonly=on -drive if=none,id=hd0,file=fat:rw:/tmp/lin_uefi_esp_rv64,format=raw -device virtio-blk-device,drive=hd0 -net none </dev/null >/tmp/lin_uefi_rv64.log 2>&1 || true); grep -a -q "Hello from Lin UEFI!" /tmp/lin_uefi_rv64.log && echo "UEFI_RV64_OK"; else echo "[skip] qemu-system-riscv64 / RISCV_VIRT_CODE.fd not found"; fi', \
-        'if command -v qemu-system-loongarch64 >/dev/null 2>&1 && [ -f /usr/share/qemu-efi-loongarch64/QEMU_EFI.fd ]; then echo "--- Tier 4 QEMU UEFI: loongarch64-uefi ---"; rm -rf /tmp/lin_uefi_esp_la64 && mkdir -p /tmp/lin_uefi_esp_la64/EFI/BOOT && cp .lin/tmp/uefi_la64.efi /tmp/lin_uefi_esp_la64/EFI/BOOT/BOOTLOONGARCH64.EFI; (timeout -k 2 15 qemu-system-loongarch64 -M virt -m 256M -nographic -monitor none -bios /usr/share/qemu-efi-loongarch64/QEMU_EFI.fd -drive file=fat:rw:/tmp/lin_uefi_esp_la64,format=raw -net none </dev/null >/tmp/lin_uefi_la64.log 2>&1 || true); grep -a -q "Hello from Lin UEFI!" /tmp/lin_uefi_la64.log && echo "UEFI_LA64_OK"; else echo "[skip] qemu-system-loongarch64 / QEMU_EFI.fd not found"; fi', \
         'cat > .lin/tmp/static_smoke.lin <<"LIN_EOF"', \
         '@Export("lin_static_add")', \
         'pub fun Add(a: I64, b: I64) -> I64 { a + b }', \
         'LIN_EOF', \
-        './.lin/bin/lin build --target x86_64-linux --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_x64.a', \
-        './.lin/bin/lin build --target x86_64-windows --static .lin/tmp/static_smoke.lin -o .lin/tmp/smoke_win.lib', \
-        './.lin/bin/lin build --target aarch64-ios --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_ios.a', \
-        './.lin/bin/lin build --target aarch64-ohos --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_ohos.a', \
-        './.lin/bin/lin build --target riscv64-linux --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_rv64.a', \
-        './.lin/bin/lin build --target loongarch64-linux --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_la64.a', \
+        'run_pool 8 \', \
+        '	"./.lin/bin/lin build --target aarch64-android --shared examples/mobile_lib -o .lin/tmp/libmobile_android.so" \', \
+        '	"./.lin/bin/lin build --target aarch64-ios --static examples/mobile_lib -o .lin/tmp/libmobile_ios.a" \', \
+        '	"./.lin/bin/lin build --target aarch64-ohos --shared examples/mobile_lib -o .lin/tmp/libmobile_ohos.so" \', \
+        '	"./.lin/bin/lin build --target x86_64-freebsd .lin/tmp/cross_smoke.lin -o .lin/tmp/smoke_freebsd" \', \
+        '	"./.lin/bin/lin build --target aarch64-macos .lin/tmp/cross_smoke.lin -o .lin/tmp/smoke_macos" \', \
+        '	"./.lin/bin/lin build --target aarch64-windows .lin/tmp/cross_smoke.lin -o .lin/tmp/smoke_win_arm64.exe" \', \
+        '	"./.lin/bin/lin build --target riscv32-none --bare examples/bare_riscv32 -o .lin/tmp/bare_rv32.elf" \', \
+        '	"./.lin/bin/lin build --target riscv64-none --bare examples/bare_riscv32 -o .lin/tmp/bare_rv64.elf" \', \
+        '	"./.lin/bin/lin build --target thumbv7em-none --bare examples/bare_riscv32 -o .lin/tmp/bare_cm4.elf" \', \
+        '	"./.lin/bin/lin build --target x86_64-uefi examples/uefi_hello -o .lin/tmp/uefi_x64.efi" \', \
+        '	"./.lin/bin/lin build --target aarch64-uefi examples/uefi_hello -o .lin/tmp/uefi_arm64.efi" \', \
+        '	"./.lin/bin/lin build --target riscv64-uefi examples/uefi_hello -o .lin/tmp/uefi_rv64.efi" \', \
+        '	"./.lin/bin/lin build --target loongarch64-uefi examples/uefi_hello -o .lin/tmp/uefi_la64.efi" \', \
+        '	"./.lin/bin/lin build --target x86_64-none tests/bare/bare64_kernel.lin -o .lin/tmp/bare64_x64.elf" \', \
+        '	"./.lin/bin/lin build --target aarch64-none tests/bare/bare64_kernel.lin -o .lin/tmp/bare64_arm64.elf" \', \
+        '	"./.lin/bin/lin build --target loongarch64-none tests/bare/bare64_kernel.lin -o .lin/tmp/bare64_la64.elf" \', \
+        '	"./.lin/bin/lin build --target riscv32-none --bare tests/bare/bare_e2e.lin -o .lin/tmp/bare_e2e_rv32.elf" \', \
+        '	"./.lin/bin/lin build --target riscv64-none --bare tests/bare/bare_e2e.lin -o .lin/tmp/bare_e2e_rv64.elf" \', \
+        '	"./.lin/bin/lin build --target thumbv7em-none --bare tests/bare/bare_e2e.lin -o .lin/tmp/bare_e2e_cm4.elf" \', \
+        '	"./.lin/bin/lin build --target x86_64-linux --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_x64.a" \', \
+        '	"./.lin/bin/lin build --target x86_64-windows --static .lin/tmp/static_smoke.lin -o .lin/tmp/smoke_win.lib" \', \
+        '	"./.lin/bin/lin build --target aarch64-ios --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_ios.a" \', \
+        '	"./.lin/bin/lin build --target aarch64-ohos --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_ohos.a" \', \
+        '	"./.lin/bin/lin build --target riscv64-linux --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_rv64.a" \', \
+        '	"./.lin/bin/lin build --target loongarch64-linux --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_la64.a"', \
+        'run_pool 7 \', \
+        '	"if command -v qemu-system-riscv32 >/dev/null 2>&1; then echo \"--- Tier 4 QEMU bare: riscv32-none ---\"; timeout 15 qemu-system-riscv32 -M virt -bios none -nographic -kernel .lin/tmp/bare_e2e_rv32.elf; else echo \"[skip] qemu-system-riscv32 not found\"; fi" \', \
+        '	"if command -v qemu-system-riscv64 >/dev/null 2>&1; then echo \"--- Tier 4 QEMU bare: riscv64-none ---\"; timeout 15 qemu-system-riscv64 -M virt -bios none -nographic -kernel .lin/tmp/bare_e2e_rv64.elf; else echo \"[skip] qemu-system-riscv64 not found\"; fi" \', \
+        '	"if command -v qemu-system-arm >/dev/null 2>&1; then echo \"--- Tier 4 QEMU bare: thumbv7em-none ---\"; timeout 15 qemu-system-arm -M netduinoplus2 -nographic -semihosting-config enable=on,target=native -kernel .lin/tmp/bare_e2e_cm4.elf; echo BARE_CM4_OK; else echo \"[skip] qemu-system-arm not found\"; fi" \', \
+        '	"if command -v qemu-system-aarch64 >/dev/null 2>&1 && [ -f /usr/share/qemu-efi-aarch64/QEMU_EFI.fd ]; then echo \"--- Tier 4 QEMU UEFI: aarch64-uefi ---\"; rm -rf /tmp/lin_uefi_esp_arm64 && mkdir -p /tmp/lin_uefi_esp_arm64/EFI/BOOT && cp .lin/tmp/uefi_arm64.efi /tmp/lin_uefi_esp_arm64/EFI/BOOT/BOOTAA64.EFI; (timeout -k 2 10 qemu-system-aarch64 -M virt -cpu cortex-a57 -m 256M -nographic -monitor none -bios /usr/share/qemu-efi-aarch64/QEMU_EFI.fd -drive file=fat:rw:/tmp/lin_uefi_esp_arm64,format=raw -net none </dev/null >/tmp/lin_uefi_arm64.log 2>&1 || true); grep -a -q \"Hello from Lin UEFI!\" /tmp/lin_uefi_arm64.log && echo UEFI_ARM64_OK; else echo \"[skip] qemu-system-aarch64 / QEMU_EFI.fd not found\"; fi" \', \
+        '	"OVMF_FW=\"\"; if [ -f /usr/share/ovmf/OVMF.fd ]; then OVMF_FW=/usr/share/ovmf/OVMF.fd; elif [ -f /usr/share/OVMF/OVMF_CODE.fd ]; then OVMF_FW=/usr/share/OVMF/OVMF_CODE.fd; fi; if command -v qemu-system-x86_64 >/dev/null 2>&1 && [ -n \"\$OVMF_FW\" ]; then echo \"--- Tier 4 QEMU UEFI: x86_64-uefi ---\"; rm -rf /tmp/lin_uefi_esp_x64 && mkdir -p /tmp/lin_uefi_esp_x64/EFI/BOOT && cp .lin/tmp/uefi_x64.efi /tmp/lin_uefi_esp_x64/EFI/BOOT/BOOTX64.EFI; (timeout -k 2 10 qemu-system-x86_64 -m 256M -nographic -monitor none -bios \"\$OVMF_FW\" -drive file=fat:rw:/tmp/lin_uefi_esp_x64,format=raw -net none </dev/null >/tmp/lin_uefi_x64.log 2>&1 || true); grep -a -q \"Hello from Lin UEFI!\" /tmp/lin_uefi_x64.log && echo UEFI_X64_OK; else echo \"[skip] qemu-system-x86_64 / OVMF.fd not found\"; fi" \', \
+        '	"if command -v qemu-system-riscv64 >/dev/null 2>&1 && [ -f /usr/share/qemu-efi-riscv64/RISCV_VIRT_CODE.fd ]; then echo \"--- Tier 4 QEMU UEFI: riscv64-uefi ---\"; rm -rf /tmp/lin_uefi_esp_rv64 && mkdir -p /tmp/lin_uefi_esp_rv64/EFI/BOOT && cp .lin/tmp/uefi_rv64.efi /tmp/lin_uefi_esp_rv64/EFI/BOOT/BOOTRISCV64.EFI; (timeout -k 2 15 qemu-system-riscv64 -M virt -m 256M -nographic -monitor none -drive if=pflash,format=raw,unit=0,file=/usr/share/qemu-efi-riscv64/RISCV_VIRT_CODE.fd,readonly=on -drive if=none,id=hd0,file=fat:rw:/tmp/lin_uefi_esp_rv64,format=raw -device virtio-blk-device,drive=hd0 -net none </dev/null >/tmp/lin_uefi_rv64.log 2>&1 || true); grep -a -q \"Hello from Lin UEFI!\" /tmp/lin_uefi_rv64.log && echo UEFI_RV64_OK; else echo \"[skip] qemu-system-riscv64 / RISCV_VIRT_CODE.fd not found\"; fi" \', \
+        '	"if command -v qemu-system-loongarch64 >/dev/null 2>&1 && [ -f /usr/share/qemu-efi-loongarch64/QEMU_EFI.fd ]; then echo \"--- Tier 4 QEMU UEFI: loongarch64-uefi ---\"; rm -rf /tmp/lin_uefi_esp_la64 && mkdir -p /tmp/lin_uefi_esp_la64/EFI/BOOT && cp .lin/tmp/uefi_la64.efi /tmp/lin_uefi_esp_la64/EFI/BOOT/BOOTLOONGARCH64.EFI; (timeout -k 2 15 qemu-system-loongarch64 -M virt -m 256M -nographic -monitor none -bios /usr/share/qemu-efi-loongarch64/QEMU_EFI.fd -drive file=fat:rw:/tmp/lin_uefi_esp_la64,format=raw -net none </dev/null >/tmp/lin_uefi_la64.log 2>&1 || true); grep -a -q \"Hello from Lin UEFI!\" /tmp/lin_uefi_la64.log && echo UEFI_LA64_OK; else echo \"[skip] qemu-system-loongarch64 / QEMU_EFI.fd not found\"; fi"', \
         'echo "=== ALL PLATFORM TESTS PASSED ==="' \
     ) -join "`n"; \
     [System.IO.File]::WriteAllText($shPath, $sh + "`n", (New-Object System.Text.UTF8Encoding($false))); \
@@ -260,30 +302,54 @@ test-all: build
     set -euo pipefail
     export PATH="$HOME/.local/bin:$PATH"
     mkdir -p .lin/tmp
-    echo "=== [Tier 1a] Stage2 self-bootstrap + WASM32-none compiler build ==="
-    ./.lin/bin/lin build compiler --no-cache -o .lin/tmp/lin_stage2
-    ./.lin/bin/lin build --target wasm32-none compiler -o .lin/tmp/playground_test.wasm
+    run_pool() {
+    	local max_j="$1"; shift
+    	local pids=() logs=() rc=0 idx=0
+    	for cmd in "$@"; do
+    		idx=$((idx + 1))
+    		local lf=".lin/tmp/pool_${idx}.log"
+    		bash -c "$cmd" >"$lf" 2>&1 &
+    		pids+=($!); logs+=("$lf")
+    		if [ "${#pids[@]}" -ge "$max_j" ]; then
+    			for i in "${!pids[@]}"; do
+    				if ! wait "${pids[$i]}"; then rc=1; fi
+    				cat "${logs[$i]}"
+    			done
+    			pids=(); logs=()
+    		fi
+    	done
+    	for i in "${!pids[@]}"; do
+    		if ! wait "${pids[$i]}"; then rc=1; fi
+    		cat "${logs[$i]}"
+    	done
+    	return "$rc"
+    }
+    echo "=== [Tier 1a] Stage2 self-bootstrap + WASM32-none compiler build (parallel) ==="
+    run_pool 2 \
+    	"./.lin/bin/lin build compiler --no-cache -o .lin/tmp/lin_stage2" \
+    	"./.lin/bin/lin build --target wasm32-none compiler -o .lin/tmp/playground_test.wasm"
     echo "=== [Tier 1b] Native full test suite ==="
     ./.lin/bin/lin test --no-cache
     echo "=== [Tier 2a] JS full test suite ==="
     ./.lin/bin/lin test --target js --no-cache tests core std
     echo "=== [Tier 2b] wasm32-wasi full test suite ==="
     ./.lin/bin/lin test --target wasm32-wasi --no-cache tests core std
-    echo "=== [Tier 3] QEMU cross-arch core E2E ==="
+    echo "=== [Tier 3] QEMU cross-arch core E2E (parallel) ==="
+    t3_cmds=()
     for entry in "aarch64-linux:qemu-aarch64:/usr/aarch64-linux-gnu" "riscv64-linux:qemu-riscv64:/usr/riscv64-linux-gnu" "loongarch64-linux:qemu-loongarch64:/usr/loongarch64-linux-gnu"; do
     	IFS=':' read -r t q sys <<< "$entry"
     	if command -v "$q" >/dev/null 2>&1 || command -v "${q}-static" >/dev/null 2>&1; then
-    		echo "--- Tier 3 QEMU: $t ---"
     		if [ -d "$sys" ]; then
-    			./.lin/bin/lin test --target "$t" --no-cache tests core/math core/simd core/mem core/bits core/sync std/sync std/strings std/json core/sort std/ffi
+    			t3_cmds+=("echo \"--- Tier 3 QEMU: $t ---\" && ./.lin/bin/lin test --target \"$t\" --no-cache tests core/math core/simd core/mem core/bits core/sync std/sync std/strings std/json core/sort std/ffi")
     		else
-    			./.lin/bin/lin test --target "$t" --no-cache tests core/math core/simd core/mem core/bits core/sync std/sync std/strings std/json core/sort
+    			t3_cmds+=("echo \"--- Tier 3 QEMU: $t ---\" && ./.lin/bin/lin test --target \"$t\" --no-cache tests core/math core/simd core/mem core/bits core/sync std/sync std/strings std/json core/sort")
     		fi
     	else
     		echo "--- Tier 3 skip ($q not installed): $t ---"
     	fi
     done
-    echo "=== [Tier 4] Mobile / multi-OS / bare-metal cross-build gate ==="
+    if [ "${#t3_cmds[@]}" -gt 0 ]; then run_pool 3 "${t3_cmds[@]}"; fi
+    echo "=== [Tier 4] Mobile / multi-OS / bare-metal cross-build gate (parallel) ==="
     cat > .lin/tmp/cross_smoke.lin <<'LIN_EOF'
     import core.math
     import std.strings
@@ -298,42 +364,44 @@ test-all: build
     	Println("ok len=" + I64ToString(xs.Len()) + " f=" + s + " sq=" + r.ToString())
     }
     LIN_EOF
-    ./.lin/bin/lin build --target aarch64-android --shared examples/mobile_lib -o .lin/tmp/libmobile_android.so
-    ./.lin/bin/lin build --target aarch64-ios --static examples/mobile_lib -o .lin/tmp/libmobile_ios.a
-    ./.lin/bin/lin build --target aarch64-ohos --shared examples/mobile_lib -o .lin/tmp/libmobile_ohos.so
-    ./.lin/bin/lin build --target x86_64-freebsd .lin/tmp/cross_smoke.lin -o .lin/tmp/smoke_freebsd
-    ./.lin/bin/lin build --target aarch64-macos .lin/tmp/cross_smoke.lin -o .lin/tmp/smoke_macos
-    ./.lin/bin/lin build --target aarch64-windows .lin/tmp/cross_smoke.lin -o .lin/tmp/smoke_win_arm64.exe
-    ./.lin/bin/lin build --target riscv32-none --bare examples/bare_riscv32 -o .lin/tmp/bare_rv32.elf
-    ./.lin/bin/lin build --target riscv64-none --bare examples/bare_riscv32 -o .lin/tmp/bare_rv64.elf
-    ./.lin/bin/lin build --target thumbv7em-none --bare examples/bare_riscv32 -o .lin/tmp/bare_cm4.elf
-    ./.lin/bin/lin build --target x86_64-uefi examples/uefi_hello -o .lin/tmp/uefi_x64.efi
-    ./.lin/bin/lin build --target aarch64-uefi examples/uefi_hello -o .lin/tmp/uefi_arm64.efi
-    ./.lin/bin/lin build --target riscv64-uefi examples/uefi_hello -o .lin/tmp/uefi_rv64.efi
-    ./.lin/bin/lin build --target loongarch64-uefi examples/uefi_hello -o .lin/tmp/uefi_la64.efi
-    ./.lin/bin/lin build --target x86_64-none tests/bare/bare64_kernel.lin -o .lin/tmp/bare64_x64.elf
-    ./.lin/bin/lin build --target aarch64-none tests/bare/bare64_kernel.lin -o .lin/tmp/bare64_arm64.elf
-    ./.lin/bin/lin build --target loongarch64-none tests/bare/bare64_kernel.lin -o .lin/tmp/bare64_la64.elf
-    ./.lin/bin/lin build --target riscv32-none --bare tests/bare/bare_e2e.lin -o .lin/tmp/bare_e2e_rv32.elf
-    ./.lin/bin/lin build --target riscv64-none --bare tests/bare/bare_e2e.lin -o .lin/tmp/bare_e2e_rv64.elf
-    ./.lin/bin/lin build --target thumbv7em-none --bare tests/bare/bare_e2e.lin -o .lin/tmp/bare_e2e_cm4.elf
-    if command -v qemu-system-riscv32 >/dev/null 2>&1; then echo "--- Tier 4 QEMU bare: riscv32-none ---"; timeout 15 qemu-system-riscv32 -M virt -bios none -nographic -kernel .lin/tmp/bare_e2e_rv32.elf; else echo "[skip] qemu-system-riscv32 not found"; fi
-    if command -v qemu-system-riscv64 >/dev/null 2>&1; then echo "--- Tier 4 QEMU bare: riscv64-none ---"; timeout 15 qemu-system-riscv64 -M virt -bios none -nographic -kernel .lin/tmp/bare_e2e_rv64.elf; else echo "[skip] qemu-system-riscv64 not found"; fi
-    if command -v qemu-system-arm >/dev/null 2>&1; then echo "--- Tier 4 QEMU bare: thumbv7em-none ---"; timeout 15 qemu-system-arm -M netduinoplus2 -nographic -semihosting-config enable=on,target=native -kernel .lin/tmp/bare_e2e_cm4.elf; echo "BARE_CM4_OK"; else echo "[skip] qemu-system-arm not found"; fi
-    if command -v qemu-system-aarch64 >/dev/null 2>&1 && [ -f /usr/share/qemu-efi-aarch64/QEMU_EFI.fd ]; then echo "--- Tier 4 QEMU UEFI: aarch64-uefi ---"; rm -rf /tmp/lin_uefi_esp_arm64 && mkdir -p /tmp/lin_uefi_esp_arm64/EFI/BOOT && cp .lin/tmp/uefi_arm64.efi /tmp/lin_uefi_esp_arm64/EFI/BOOT/BOOTAA64.EFI; (timeout -k 2 10 qemu-system-aarch64 -M virt -cpu cortex-a57 -m 256M -nographic -monitor none -bios /usr/share/qemu-efi-aarch64/QEMU_EFI.fd -drive file=fat:rw:/tmp/lin_uefi_esp_arm64,format=raw -net none </dev/null >/tmp/lin_uefi_arm64.log 2>&1 || true); grep -a -q "Hello from Lin UEFI!" /tmp/lin_uefi_arm64.log && echo "UEFI_ARM64_OK"; else echo "[skip] qemu-system-aarch64 / QEMU_EFI.fd not found"; fi
-    OVMF_FW=""; if [ -f /usr/share/ovmf/OVMF.fd ]; then OVMF_FW=/usr/share/ovmf/OVMF.fd; elif [ -f /usr/share/OVMF/OVMF_CODE.fd ]; then OVMF_FW=/usr/share/OVMF/OVMF_CODE.fd; fi; if command -v qemu-system-x86_64 >/dev/null 2>&1 && [ -n "$OVMF_FW" ]; then echo "--- Tier 4 QEMU UEFI: x86_64-uefi ---"; rm -rf /tmp/lin_uefi_esp_x64 && mkdir -p /tmp/lin_uefi_esp_x64/EFI/BOOT && cp .lin/tmp/uefi_x64.efi /tmp/lin_uefi_esp_x64/EFI/BOOT/BOOTX64.EFI; (timeout -k 2 10 qemu-system-x86_64 -m 256M -nographic -monitor none -bios "$OVMF_FW" -drive file=fat:rw:/tmp/lin_uefi_esp_x64,format=raw -net none </dev/null >/tmp/lin_uefi_x64.log 2>&1 || true); grep -a -q "Hello from Lin UEFI!" /tmp/lin_uefi_x64.log && echo "UEFI_X64_OK"; else echo "[skip] qemu-system-x86_64 / OVMF.fd not found"; fi
-    if command -v qemu-system-riscv64 >/dev/null 2>&1 && [ -f /usr/share/qemu-efi-riscv64/RISCV_VIRT_CODE.fd ]; then echo "--- Tier 4 QEMU UEFI: riscv64-uefi ---"; rm -rf /tmp/lin_uefi_esp_rv64 && mkdir -p /tmp/lin_uefi_esp_rv64/EFI/BOOT && cp .lin/tmp/uefi_rv64.efi /tmp/lin_uefi_esp_rv64/EFI/BOOT/BOOTRISCV64.EFI; (timeout -k 2 15 qemu-system-riscv64 -M virt -m 256M -nographic -monitor none -drive if=pflash,format=raw,unit=0,file=/usr/share/qemu-efi-riscv64/RISCV_VIRT_CODE.fd,readonly=on -drive if=none,id=hd0,file=fat:rw:/tmp/lin_uefi_esp_rv64,format=raw -device virtio-blk-device,drive=hd0 -net none </dev/null >/tmp/lin_uefi_rv64.log 2>&1 || true); grep -a -q "Hello from Lin UEFI!" /tmp/lin_uefi_rv64.log && echo "UEFI_RV64_OK"; else echo "[skip] qemu-system-riscv64 / RISCV_VIRT_CODE.fd not found"; fi
-    if command -v qemu-system-loongarch64 >/dev/null 2>&1 && [ -f /usr/share/qemu-efi-loongarch64/QEMU_EFI.fd ]; then echo "--- Tier 4 QEMU UEFI: loongarch64-uefi ---"; rm -rf /tmp/lin_uefi_esp_la64 && mkdir -p /tmp/lin_uefi_esp_la64/EFI/BOOT && cp .lin/tmp/uefi_la64.efi /tmp/lin_uefi_esp_la64/EFI/BOOT/BOOTLOONGARCH64.EFI; (timeout -k 2 15 qemu-system-loongarch64 -M virt -m 256M -nographic -monitor none -bios /usr/share/qemu-efi-loongarch64/QEMU_EFI.fd -drive file=fat:rw:/tmp/lin_uefi_esp_la64,format=raw -net none </dev/null >/tmp/lin_uefi_la64.log 2>&1 || true); grep -a -q "Hello from Lin UEFI!" /tmp/lin_uefi_la64.log && echo "UEFI_LA64_OK"; else echo "[skip] qemu-system-loongarch64 / QEMU_EFI.fd not found"; fi
     cat > .lin/tmp/static_smoke.lin <<'LIN_EOF'
     @Export("lin_static_add")
     pub fun Add(a: I64, b: I64) -> I64 { a + b }
     LIN_EOF
-    ./.lin/bin/lin build --target x86_64-linux --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_x64.a
-    ./.lin/bin/lin build --target x86_64-windows --static .lin/tmp/static_smoke.lin -o .lin/tmp/smoke_win.lib
-    ./.lin/bin/lin build --target aarch64-ios --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_ios.a
-    ./.lin/bin/lin build --target aarch64-ohos --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_ohos.a
-    ./.lin/bin/lin build --target riscv64-linux --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_rv64.a
-    ./.lin/bin/lin build --target loongarch64-linux --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_la64.a
+    run_pool 8 \
+    	"./.lin/bin/lin build --target aarch64-android --shared examples/mobile_lib -o .lin/tmp/libmobile_android.so" \
+    	"./.lin/bin/lin build --target aarch64-ios --static examples/mobile_lib -o .lin/tmp/libmobile_ios.a" \
+    	"./.lin/bin/lin build --target aarch64-ohos --shared examples/mobile_lib -o .lin/tmp/libmobile_ohos.so" \
+    	"./.lin/bin/lin build --target x86_64-freebsd .lin/tmp/cross_smoke.lin -o .lin/tmp/smoke_freebsd" \
+    	"./.lin/bin/lin build --target aarch64-macos .lin/tmp/cross_smoke.lin -o .lin/tmp/smoke_macos" \
+    	"./.lin/bin/lin build --target aarch64-windows .lin/tmp/cross_smoke.lin -o .lin/tmp/smoke_win_arm64.exe" \
+    	"./.lin/bin/lin build --target riscv32-none --bare examples/bare_riscv32 -o .lin/tmp/bare_rv32.elf" \
+    	"./.lin/bin/lin build --target riscv64-none --bare examples/bare_riscv32 -o .lin/tmp/bare_rv64.elf" \
+    	"./.lin/bin/lin build --target thumbv7em-none --bare examples/bare_riscv32 -o .lin/tmp/bare_cm4.elf" \
+    	"./.lin/bin/lin build --target x86_64-uefi examples/uefi_hello -o .lin/tmp/uefi_x64.efi" \
+    	"./.lin/bin/lin build --target aarch64-uefi examples/uefi_hello -o .lin/tmp/uefi_arm64.efi" \
+    	"./.lin/bin/lin build --target riscv64-uefi examples/uefi_hello -o .lin/tmp/uefi_rv64.efi" \
+    	"./.lin/bin/lin build --target loongarch64-uefi examples/uefi_hello -o .lin/tmp/uefi_la64.efi" \
+    	"./.lin/bin/lin build --target x86_64-none tests/bare/bare64_kernel.lin -o .lin/tmp/bare64_x64.elf" \
+    	"./.lin/bin/lin build --target aarch64-none tests/bare/bare64_kernel.lin -o .lin/tmp/bare64_arm64.elf" \
+    	"./.lin/bin/lin build --target loongarch64-none tests/bare/bare64_kernel.lin -o .lin/tmp/bare64_la64.elf" \
+    	"./.lin/bin/lin build --target riscv32-none --bare tests/bare/bare_e2e.lin -o .lin/tmp/bare_e2e_rv32.elf" \
+    	"./.lin/bin/lin build --target riscv64-none --bare tests/bare/bare_e2e.lin -o .lin/tmp/bare_e2e_rv64.elf" \
+    	"./.lin/bin/lin build --target thumbv7em-none --bare tests/bare/bare_e2e.lin -o .lin/tmp/bare_e2e_cm4.elf" \
+    	"./.lin/bin/lin build --target x86_64-linux --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_x64.a" \
+    	"./.lin/bin/lin build --target x86_64-windows --static .lin/tmp/static_smoke.lin -o .lin/tmp/smoke_win.lib" \
+    	"./.lin/bin/lin build --target aarch64-ios --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_ios.a" \
+    	"./.lin/bin/lin build --target aarch64-ohos --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_ohos.a" \
+    	"./.lin/bin/lin build --target riscv64-linux --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_rv64.a" \
+    	"./.lin/bin/lin build --target loongarch64-linux --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_la64.a"
+    run_pool 7 \
+    	'if command -v qemu-system-riscv32 >/dev/null 2>&1; then echo "--- Tier 4 QEMU bare: riscv32-none ---"; timeout 15 qemu-system-riscv32 -M virt -bios none -nographic -kernel .lin/tmp/bare_e2e_rv32.elf; else echo "[skip] qemu-system-riscv32 not found"; fi' \
+    	'if command -v qemu-system-riscv64 >/dev/null 2>&1; then echo "--- Tier 4 QEMU bare: riscv64-none ---"; timeout 15 qemu-system-riscv64 -M virt -bios none -nographic -kernel .lin/tmp/bare_e2e_rv64.elf; else echo "[skip] qemu-system-riscv64 not found"; fi' \
+    	'if command -v qemu-system-arm >/dev/null 2>&1; then echo "--- Tier 4 QEMU bare: thumbv7em-none ---"; timeout 15 qemu-system-arm -M netduinoplus2 -nographic -semihosting-config enable=on,target=native -kernel .lin/tmp/bare_e2e_cm4.elf; echo BARE_CM4_OK; else echo "[skip] qemu-system-arm not found"; fi' \
+    	'if command -v qemu-system-aarch64 >/dev/null 2>&1 && [ -f /usr/share/qemu-efi-aarch64/QEMU_EFI.fd ]; then echo "--- Tier 4 QEMU UEFI: aarch64-uefi ---"; rm -rf /tmp/lin_uefi_esp_arm64 && mkdir -p /tmp/lin_uefi_esp_arm64/EFI/BOOT && cp .lin/tmp/uefi_arm64.efi /tmp/lin_uefi_esp_arm64/EFI/BOOT/BOOTAA64.EFI; (timeout -k 2 10 qemu-system-aarch64 -M virt -cpu cortex-a57 -m 256M -nographic -monitor none -bios /usr/share/qemu-efi-aarch64/QEMU_EFI.fd -drive file=fat:rw:/tmp/lin_uefi_esp_arm64,format=raw -net none </dev/null >/tmp/lin_uefi_arm64.log 2>&1 || true); grep -a -q "Hello from Lin UEFI!" /tmp/lin_uefi_arm64.log && echo UEFI_ARM64_OK; else echo "[skip] qemu-system-aarch64 / QEMU_EFI.fd not found"; fi' \
+    	'OVMF_FW=""; if [ -f /usr/share/ovmf/OVMF.fd ]; then OVMF_FW=/usr/share/ovmf/OVMF.fd; elif [ -f /usr/share/OVMF/OVMF_CODE.fd ]; then OVMF_FW=/usr/share/OVMF/OVMF_CODE.fd; fi; if command -v qemu-system-x86_64 >/dev/null 2>&1 && [ -n "$OVMF_FW" ]; then echo "--- Tier 4 QEMU UEFI: x86_64-uefi ---"; rm -rf /tmp/lin_uefi_esp_x64 && mkdir -p /tmp/lin_uefi_esp_x64/EFI/BOOT && cp .lin/tmp/uefi_x64.efi /tmp/lin_uefi_esp_x64/EFI/BOOT/BOOTX64.EFI; (timeout -k 2 10 qemu-system-x86_64 -m 256M -nographic -monitor none -bios "$OVMF_FW" -drive file=fat:rw:/tmp/lin_uefi_esp_x64,format=raw -net none </dev/null >/tmp/lin_uefi_x64.log 2>&1 || true); grep -a -q "Hello from Lin UEFI!" /tmp/lin_uefi_x64.log && echo UEFI_X64_OK; else echo "[skip] qemu-system-x86_64 / OVMF.fd not found"; fi' \
+    	'if command -v qemu-system-riscv64 >/dev/null 2>&1 && [ -f /usr/share/qemu-efi-riscv64/RISCV_VIRT_CODE.fd ]; then echo "--- Tier 4 QEMU UEFI: riscv64-uefi ---"; rm -rf /tmp/lin_uefi_esp_rv64 && mkdir -p /tmp/lin_uefi_esp_rv64/EFI/BOOT && cp .lin/tmp/uefi_rv64.efi /tmp/lin_uefi_esp_rv64/EFI/BOOT/BOOTRISCV64.EFI; (timeout -k 2 15 qemu-system-riscv64 -M virt -m 256M -nographic -monitor none -drive if=pflash,format=raw,unit=0,file=/usr/share/qemu-efi-riscv64/RISCV_VIRT_CODE.fd,readonly=on -drive if=none,id=hd0,file=fat:rw:/tmp/lin_uefi_esp_rv64,format=raw -device virtio-blk-device,drive=hd0 -net none </dev/null >/tmp/lin_uefi_rv64.log 2>&1 || true); grep -a -q "Hello from Lin UEFI!" /tmp/lin_uefi_rv64.log && echo UEFI_RV64_OK; else echo "[skip] qemu-system-riscv64 / RISCV_VIRT_CODE.fd not found"; fi' \
+    	'if command -v qemu-system-loongarch64 >/dev/null 2>&1 && [ -f /usr/share/qemu-efi-loongarch64/QEMU_EFI.fd ]; then echo "--- Tier 4 QEMU UEFI: loongarch64-uefi ---"; rm -rf /tmp/lin_uefi_esp_la64 && mkdir -p /tmp/lin_uefi_esp_la64/EFI/BOOT && cp .lin/tmp/uefi_la64.efi /tmp/lin_uefi_esp_la64/EFI/BOOT/BOOTLOONGARCH64.EFI; (timeout -k 2 15 qemu-system-loongarch64 -M virt -m 256M -nographic -monitor none -bios /usr/share/qemu-efi-loongarch64/QEMU_EFI.fd -drive file=fat:rw:/tmp/lin_uefi_esp_la64,format=raw -net none </dev/null >/tmp/lin_uefi_la64.log 2>&1 || true); grep -a -q "Hello from Lin UEFI!" /tmp/lin_uefi_la64.log && echo UEFI_LA64_OK; else echo "[skip] qemu-system-loongarch64 / QEMU_EFI.fd not found"; fi'
     echo "=== ALL PLATFORM TESTS PASSED ==="
 
 # 打包 .vsix 并通过编辑器 CLI 安装扩展（默认 code，可传 cursor / code-insiders 等）
