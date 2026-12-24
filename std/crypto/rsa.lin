@@ -41,70 +41,273 @@ def RsaPrivateKey {
 	}
 }
 
-fun RsaRawVerify(pubKey: RsaPublicKey, sig: Slice[U8]) -> ?List[U8] {
-	let nBig = BigUint.FromBytesBE(pubKey.n.AsSlice())
-	let eBig = BigUint.FromBytesBE(pubKey.e.AsSlice())
-	if nBig.IsZero() || !nBig.GetBit(0) || eBig.Cmp(BigUint.FromU64(3u64)) < 0 || !eBig.GetBit(0) {
-		return .None
+// ── Stack-allocated 64-bit limb CIOS Montgomery engine for RSA verify (up to 8192-bit, @NoGC) ──
+
+@NoGC
+fun RsaLimbCmp(a: Array[U64, 128], b: Array[U64, 128], nLimbs: I64) -> I64 {
+	var i = nLimbs - 1
+	for i >= 0 {
+		if a[i] < b[i] { return -1 }
+		if a[i] > b[i] { return 1 }
+		i -= 1
 	}
-	let modBits = nBig.BitLen()
-	// Enforce >= 1024-bit and <= 8192-bit RSA modulus for safety
+	0
+}
+
+@NoGC
+fun RsaLimbSubInPlace(var a: Array[U64, 128], b: Array[U64, 128], nLimbs: I64) {
+	var borrow: U128 = 0u128
+	var i: I64 = 0
+	for i < nLimbs {
+		let av = a[i] as U128
+		let bv = (b[i] as U128) + borrow
+		if av >= bv {
+			a[i] = (av - bv) as U64
+			borrow = 0u128
+		} else {
+			a[i] = ((1u128 << 64u128) + av - bv) as U64
+			borrow = 1u128
+		}
+		i += 1
+	}
+}
+
+@NoGC
+fun RsaLimbDoubleMod(var a: Array[U64, 128], m: Array[U64, 128], nLimbs: I64) {
+	var carry: U64 = 0u64
+	var i: I64 = 0
+	for i < nLimbs {
+		let nextCarry = a[i] >> 63u64
+		a[i] = (a[i] << 1u64) | carry
+		carry = nextCarry
+		i += 1
+	}
+	if carry != 0u64 || RsaLimbCmp(a, m, nLimbs) >= 0 {
+		RsaLimbSubInPlace(var a, m, nLimbs)
+	}
+}
+
+@NoGC
+fun RsaMontN0(m0: U64) -> U64 {
+	// Newton-Raphson for -m0^(-1) mod 2^64 (6 iterations)
+	var inv: U64 = 1u64
+	var i: I64 = 0
+	for i < 6 {
+		inv = inv * (2u64 - m0 * inv)
+		i += 1
+	}
+	0u64 - inv
+}
+
+@NoGC
+fun RsaMontMul(a: Array[U64, 128], b: Array[U64, 128], m: Array[U64, 128], n0: U64, nLimbs: I64) -> Array[U64, 128] {
+	var t: Array[U64, 130] = Array.Zero()
+	var i: I64 = 0
+	for i < nLimbs {
+		let ai = a[i] as U128
+		var carry: U128 = 0u128
+		var j: I64 = 0
+		for j < nLimbs {
+			let s = (t[j] as U128) + ai * (b[j] as U128) + carry
+			t[j] = s as U64
+			carry = s >> 64u128
+			j += 1
+		}
+		let sTop = (t[nLimbs] as U128) + carry
+		t[nLimbs] = sTop as U64
+		t[nLimbs + 1] = (sTop >> 64u128) as U64
+
+		let u = (t[0] * n0) as U128
+		let c0 = (t[0] as U128) + u * (m[0] as U128)
+		var rcarry = c0 >> 64u128
+		j = 1
+		for j < nLimbs {
+			let s = (t[j] as U128) + u * (m[j] as U128) + rcarry
+			t[j - 1] = s as U64
+			rcarry = s >> 64u128
+			j += 1
+		}
+		let rTop = (t[nLimbs] as U128) + rcarry
+		t[nLimbs - 1] = rTop as U64
+		t[nLimbs] = t[nLimbs + 1] + ((rTop >> 64u128) as U64)
+		i += 1
+	}
+	var out: Array[U64, 128] = Array.Zero()
+	i = 0
+	for i < nLimbs {
+		out[i] = t[i]
+		i += 1
+	}
+	if t[nLimbs] != 0u64 || RsaLimbCmp(out, m, nLimbs) >= 0 {
+		RsaLimbSubInPlace(var out, m, nLimbs)
+	}
+	out
+}
+
+@NoGC
+fun RsaBytesToLimbs(s: Slice[U8], var out: Array[U64, 128]) -> I64 {
+	var start: I64 = 0
+	for start < s.Len() && s[start] == 0u8 {
+		start += 1
+	}
+	let effLen = s.Len() - start
+	if effLen == 0 { return 0 }
+	if effLen > 1024 { return -1 }
+	var i: I64 = 0
+	for i < effLen {
+		let b = s[s.Len() - 1 - i] as U64
+		out[i >> 3] = out[i >> 3] | (b << (((i & 7) * 8) as U64))
+		i += 1
+	}
+	(effLen + 7) / 8
+}
+
+@NoGC
+fun RsaBitLen(a: Array[U64, 128], nLimbs: I64) -> I64 {
+	var i = nLimbs - 1
+	for i >= 0 && a[i] == 0u64 {
+		i -= 1
+	}
+	if i < 0 { return 0 }
+	var top = a[i]
+	var bits: I64 = 0
+	for top != 0u64 {
+		bits += 1
+		top = top >> 1u64
+	}
+	i * 64 + bits
+}
+
+@NoGC
+fun RsaRawVerifyStack(pubN: Slice[U8], pubE: Slice[U8], sig: Slice[U8], var outEm: Array[U8, 1024]) -> struct(Bool, I64, I64) {
+	var nLimbsArr: Array[U64, 128] = Array.Zero()
+	let nLimbs = RsaBytesToLimbs(pubN, var nLimbsArr)
+	if nLimbs <= 0 || (nLimbsArr[0] & 1u64) == 0u64 {
+		return .(false, 0, 0)
+	}
+	let modBits = RsaBitLen(nLimbsArr, nLimbs)
 	if modBits < 1024 || modBits > 8192 {
-		return .None
+		return .(false, 0, 0)
 	}
 	let k = (modBits + 7) / 8
 	if sig.Len() != k {
-		return .None
+		return .(false, 0, 0)
 	}
-	let sBig = BigUint.FromBytesBE(sig)
-	if sBig.Cmp(nBig) >= 0 {
-		return .None
+	var eLimbsArr: Array[U64, 128] = Array.Zero()
+	let eLimbs = RsaBytesToLimbs(pubE, var eLimbsArr)
+	if eLimbs <= 0 || (eLimbsArr[0] & 1u64) == 0u64 || (eLimbs == 1 && eLimbsArr[0] < 3u64) {
+		return .(false, 0, 0)
 	}
-	let ctx = MontCtx.New(nBig)
-	let mBig = ctx.ModPow(sBig, eBig)
-	.Some(mBig.ToBytesBE(k))
+	var sLimbsArr: Array[U64, 128] = Array.Zero()
+	let sLimbs = RsaBytesToLimbs(sig, var sLimbsArr)
+	if sLimbs < 0 || sLimbs > nLimbs || RsaLimbCmp(sLimbsArr, nLimbsArr, nLimbs) >= 0 {
+		return .(false, 0, 0)
+	}
+
+	let n0 = RsaMontN0(nLimbsArr[0])
+	// Compute R mod n = 2^(64*nLimbs) mod n in <= 64 stack doublings
+	var rMod: Array[U64, 128] = Array.Zero()
+	let topBit = modBits - 1
+	rMod[topBit >> 6] = 1u64 << ((topBit & 63) as U64)
+	var sh = 64 * nLimbs - topBit
+	for sh > 0 {
+		RsaLimbDoubleMod(var rMod, nLimbsArr, nLimbs)
+		sh -= 1
+	}
+	// Compute R * 2^64 mod n in 64 stack doublings, then R^2 mod n = R * 2^(64*nLimbs) via <= 7 MontMuls
+	var rStep = rMod
+	sh = 64
+	for sh > 0 {
+		RsaLimbDoubleMod(var rStep, nLimbsArr, nLimbs)
+		sh -= 1
+	}
+	var r2Mod = rMod // R * 2^0
+	var pow2 = rStep // R * 2^64
+	var rem = nLimbs
+	for rem > 0 {
+		if (rem & 1) != 0 {
+			r2Mod = RsaMontMul(r2Mod, pow2, nLimbsArr, n0, nLimbs)
+		}
+		rem = rem >> 1
+		if rem > 0 {
+			pow2 = RsaMontMul(pow2, pow2, nLimbsArr, n0, nLimbs)
+		}
+	}
+
+	// Montgomery modular exponentiation: m = s^e mod n
+	let baseM = RsaMontMul(sLimbsArr, r2Mod, nLimbsArr, n0, nLimbs)
+	var acc = rMod
+	let eBits = RsaBitLen(eLimbsArr, eLimbs)
+	var bi = eBits - 1
+	for bi >= 0 {
+		acc = RsaMontMul(acc, acc, nLimbsArr, n0, nLimbs)
+		if ((eLimbsArr[bi >> 6] >> ((bi & 63) as U64)) & 1u64) != 0u64 {
+			acc = RsaMontMul(acc, baseM, nLimbsArr, n0, nLimbs)
+		}
+		bi -= 1
+	}
+	var oneArr: Array[U64, 128] = Array.Zero()
+	oneArr[0] = 1u64
+	let mLimbs = RsaMontMul(acc, oneArr, nLimbsArr, n0, nLimbs)
+
+	// Encode mLimbs to big-endian k bytes in outEm[0..k]
+	var oi: I64 = 0
+	for oi < k {
+		let idx = k - 1 - oi
+		let lIdx = idx >> 3
+		let bVal: U8 = if lIdx < nLimbs { ((mLimbs[lIdx] >> (((idx & 7) * 8) as U64)) & 0xffu64) as U8 } else { 0u8 }
+		outEm[oi] = bVal
+		oi += 1
+	}
+	.(true, k, modBits)
 }
 
+@NoGC
 fun RsaVerifyPkcs1v15Digest(pubKey: RsaPublicKey, digest: Slice[U8], prefix: Slice[U8], sig: Slice[U8]) -> Bool {
-	let em = match RsaRawVerify(pubKey, sig) {
-		.Some(v) => v
-		.None => { return false }
-	}
-	let k = em.Len()
+	var em: Array[U8, 1024] = Array.Zero()
+	let .(ok, k, _) = RsaRawVerifyStack(pubKey.n.AsSlice(), pubKey.e.AsSlice(), sig, var em)
+	if !ok { return false }
 	let tLen = prefix.Len() + digest.Len()
 	if k < tLen + 11 {
 		return false
 	}
-	let expected = List[U8].WithCapacity(k)
-	expected.Push(0x00u8)
-	expected.Push(0x01u8)
+	var expected: Array[U8, 1024] = Array.Zero()
+	expected[0] = 0x00u8
+	expected[1] = 0x01u8
 	let psLen = k - tLen - 3
+	var pos: I64 = 2
 	var i: I64 = 0
 	for i < psLen {
-		expected.Push(0xffu8)
+		expected[pos] = 0xffu8
+		pos += 1
 		i += 1
 	}
-	expected.Push(0x00u8)
+	expected[pos] = 0x00u8
+	pos += 1
 	i = 0
 	for i < prefix.Len() {
-		expected.Push(prefix[i])
+		expected[pos] = prefix[i]
+		pos += 1
 		i += 1
 	}
 	i = 0
 	for i < digest.Len() {
-		expected.Push(digest[i])
+		expected[pos] = digest[i]
+		pos += 1
 		i += 1
 	}
-	ConstantTimeEq(em.AsSlice(), expected.AsSlice())
+	ConstantTimeEq(em.AsSlice()[0..k], expected.AsSlice()[0..k])
 }
 
-/// Verifies an RSASSA-PKCS1-v1_5 SHA-256 signature over `message`.
+/// Verifies an RSASSA-PKCS1-v1_5 SHA-256 signature over `message` (`@NoGC`, 0 heap allocs).
+@NoGC
 pub fun RsaVerifyPkcs1v15Sha256(pubKey: RsaPublicKey, message: Slice[U8], sig: Slice[U8]) -> Bool {
 	let digest = Sha256(message)
 	RsaVerifyPkcs1v15Digest(pubKey, digest.AsSlice(), DIGEST_INFO_SHA256.AsSlice(), sig)
 }
 
-/// Verifies an RSASSA-PKCS1-v1_5 SHA-384 signature over `message`.
+/// Verifies an RSASSA-PKCS1-v1_5 SHA-384 signature over `message` (`@NoGC`, 0 heap allocs).
+@NoGC
 pub fun RsaVerifyPkcs1v15Sha384(pubKey: RsaPublicKey, message: Slice[U8], sig: Slice[U8]) -> Bool {
 	let digest = Sha384(message)
 	RsaVerifyPkcs1v15Digest(pubKey, digest.AsSlice(), DIGEST_INFO_SHA384.AsSlice(), sig)
@@ -154,21 +357,57 @@ fun Mgf1Sha384(seed: Slice[U8], maskLen: I64) -> List[U8] {
 	out
 }
 
+@NoGC
+fun Mgf1XorStack(seed: Slice[U8], var db: Array[U8, 1024], dbLen: I64, isSha384: Bool) {
+	var ctr: U32 = 0u32
+	var ctrBuf: Array[U8, 4] = Array.Zero()
+	var pos: I64 = 0
+	for pos < dbLen {
+		unsafe { bits.WriteU32BE(ctrBuf.AsPtr(), 0, ctr) }
+		if isSha384 {
+			var h = Sha384Hasher.New()
+			h.Update(seed)
+			h.Update(ctrBuf.AsSlice())
+			let d = h.Finish()
+			let rem = dbLen - pos
+			let take = if rem < 48 { rem } else { 48 }
+			var i: I64 = 0
+			for i < take {
+				db[pos + i] = db[pos + i] ^ d[i]
+				i += 1
+			}
+			pos += take
+		} else {
+			var h = hash.Sha256Hasher.New()
+			h.Update(seed)
+			h.Update(ctrBuf.AsSlice())
+			let d = h.Finish()
+			let rem = dbLen - pos
+			let take = if rem < 32 { rem } else { 32 }
+			var i: I64 = 0
+			for i < take {
+				db[pos + i] = db[pos + i] ^ d[i]
+				i += 1
+			}
+			pos += take
+		}
+		ctr += 1u32
+	}
+}
+
+@NoGC
 fun RsaVerifyPssCommon(pubKey: RsaPublicKey, mHash: Slice[U8], sig: Slice[U8], isSha384: Bool) -> Bool {
-	let nBig = BigUint.FromBytesBE(pubKey.n.AsSlice())
-	let modBits = nBig.BitLen()
+	var emFull: Array[U8, 1024] = Array.Zero()
+	let .(ok, k, modBits) = RsaRawVerifyStack(pubKey.n.AsSlice(), pubKey.e.AsSlice(), sig, var emFull)
+	if !ok { return false }
 	let emBits = modBits - 1
 	let emLen = (emBits + 7) / 8
-	let emFull = match RsaRawVerify(pubKey, sig) {
-		.Some(v) => v
-		.None => { return false }
-	}
 	// If emLen < k (when modBits % 8 == 1), leading byte of emFull must be 0
 	var emOff: I64 = 0
-	if emFull.Len() == emLen + 1 {
+	if k == emLen + 1 {
 		if emFull[0] != 0u8 { return false }
 		emOff = 1
-	} else if emFull.Len() != emLen {
+	} else if k != emLen {
 		return false
 	}
 
@@ -191,13 +430,13 @@ fun RsaVerifyPssCommon(pubKey: RsaPublicKey, mHash: Slice[U8], sig: Slice[U8], i
 		}
 	}
 
-	let dbMask = if isSha384 { Mgf1Sha384(hSlice, dbLen) } else { Mgf1Sha256(hSlice, dbLen) }
-	let db = List[U8].WithCapacity(dbLen)
+	var db: Array[U8, 1024] = Array.Zero()
 	var i: I64 = 0
 	for i < dbLen {
-		db.Push(emFull[emOff + i] ^ dbMask[i])
+		db[i] = emFull[emOff + i]
 		i += 1
 	}
+	Mgf1XorStack(hSlice, var db, dbLen, isSha384)
 	if topZeroBits > 0 {
 		db[0] &= (0xffu8 >> (topZeroBits as U8))
 	}
@@ -232,13 +471,15 @@ fun RsaVerifyPssCommon(pubKey: RsaPublicKey, mHash: Slice[U8], sig: Slice[U8], i
 	}
 }
 
-/// Verifies an RSASSA-PSS SHA-256 signature (salt length = 32) over `message`.
+/// Verifies an RSASSA-PSS SHA-256 signature (salt length = 32) over `message` (`@NoGC`, 0 heap allocs).
+@NoGC
 pub fun RsaVerifyPssSha256(pubKey: RsaPublicKey, message: Slice[U8], sig: Slice[U8]) -> Bool {
 	let d = Sha256(message)
 	RsaVerifyPssCommon(pubKey, d.AsSlice(), sig, false)
 }
 
-/// Verifies an RSASSA-PSS SHA-384 signature (salt length = 48) over `message`.
+/// Verifies an RSASSA-PSS SHA-384 signature (salt length = 48) over `message` (`@NoGC`, 0 heap allocs).
+@NoGC
 pub fun RsaVerifyPssSha384(pubKey: RsaPublicKey, message: Slice[U8], sig: Slice[U8]) -> Bool {
 	let d = Sha384(message)
 	RsaVerifyPssCommon(pubKey, d.AsSlice(), sig, true)
