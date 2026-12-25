@@ -115,6 +115,8 @@ struct RtNatWorker {
 	pub pendingParkState: I64
 	pub pendingUnlockPtr: ?*I64
 	pub pendingExitCoro: ?*RtNatCoro
+	pub syscallState: I64
+	pub syscallStartNs: I64
 }
 
 @ReprC
@@ -211,11 +213,19 @@ unsafe var gWorker0: RtNatWorker = RtNatWorker{
 	pendingParkState: 0
 	pendingUnlockPtr: .None
 	pendingExitCoro: .None
+	syscallState: 0
+	syscallStartNs: 0
 }
 
 unsafe var gSchedInited: I64 = 0
 
 unsafe var gSchedShutdown: I64 = 0
+
+unsafe var gInSyscallWorkers: I64 = 0
+
+unsafe var gSysmonHandle: ?*CVoid = .None
+
+unsafe var gSysmonStopEvent: ?*CVoid = .None
 
 unsafe var gSchedInitLock: I64 = 0
 
@@ -796,6 +806,126 @@ fun EnsureWorkerForUnownedRunQ() {
 		LinNatAtomicStoreI64(&gTotalWorkers, curTotal + 1)
 		SchedSpinUnlock(&gRunQOwnerLock)
 		(*wm).osHandle = NatOsSpawnSchedWorker(wm)
+	}
+}
+
+@NoGC
+fun SchedHasRunnableWork() -> Bool {
+	unsafe {
+		if LinNatAtomicLoadI64(&gGlobalRunQCount) > 0 || LinNatAtomicLoadI64(&gMainReadyFlag) != 0 {
+			return true
+		}
+		let np = gNumRunQs
+		var i: I64 = 0
+		for i < np {
+			let rq = &gRunQs[i] as *RtNatRunQ
+			if LinNatAtomicLoadI64(&(*rq).head) != LinNatAtomicLoadI64(&(*rq).tail) {
+				return true
+			}
+			i += 1
+		}
+		false
+	}
+}
+
+@NoGC
+@Export("lin_sched_enter_syscall_fast")
+pub fun LinSchedEnterSyscallFast() {
+	unsafe {
+		if LinNatAtomicLoadI64(&gSchedInited) == 0 {
+			return
+		}
+		if let .Some(m) = gTlsCurWorker {
+			if (*m).runqIdx >= 0 && LinNatAtomicLoadI64(&(*m).isParked) == 0 {
+				if let .Some(_) = (*m).curCoro {
+					if LinNatAtomicCasI64(&(*m).syscallState, 0, 1) {
+						LinNatAtomicStoreI64(&(*m).syscallStartNs, LinOsNowNanos())
+						_ = SchedAtomicAddI64(&gInSyscallWorkers, 1)
+					}
+				}
+			}
+		}
+	}
+}
+
+@NoGC
+@Export("lin_sched_exit_syscall_fast")
+pub fun LinSchedExitSyscallFast() {
+	unsafe {
+		if LinNatAtomicLoadI64(&gSchedInited) == 0 {
+			return
+		}
+		if let .Some(m) = gTlsCurWorker {
+			if LinNatAtomicCasI64(&(*m).syscallState, 1, 0) {
+				_ = SchedAtomicAddI64(&gInSyscallWorkers, -1)
+				return
+			}
+			for LinNatAtomicLoadI64(&(*m).syscallState) == 2 {
+				NatOsYield()
+			}
+			if LinNatAtomicCasI64(&(*m).syscallState, 3, 0) {
+				if (*m).runqIdx < 0 {
+					let rq = AcquireFreeRunQ((*m).id)
+					if rq >= 0 {
+						(*m).runqIdx = rq
+					}
+				}
+			}
+		}
+	}
+}
+
+@NoGC
+fun SysmonThreadEntry(arg: ?*CVoid) -> U32 {
+	unsafe {
+		_ = arg
+		for LinNatAtomicLoadI64(&gSchedShutdown) == 0 {
+			if LinNatAtomicLoadI64(&gInSyscallWorkers) <= 0 {
+				if let .Some(ev) = gSysmonStopEvent {
+					NatOsEventWaitMs(ev, 10 as U32)
+				} else {
+					NatOsSleepNsFallback(10000000)
+				}
+				continue
+			}
+			let now = LinOsNowNanos()
+			let hasWork = SchedHasRunnableWork()
+			let nw = LinNatAtomicLoadI64(&gTotalWorkers)
+			var i: I64 = 0
+			for i < nw {
+				if let .Some(m) = gWorkers[i] {
+					if LinNatAtomicLoadI64(&(*m).syscallState) == 1 {
+						let startNs = LinNatAtomicLoadI64(&(*m).syscallStartNs)
+						let elapsed = if startNs > 0 && now > startNs { now - startNs } else { 0 }
+						let hasRunNext = match (*m).runnext {
+							.Some(_) => true
+							.None => false
+						}
+						if elapsed >= 10000000 || (elapsed >= 500000 && (hasWork || hasRunNext)) {
+							if LinNatAtomicCasI64(&(*m).syscallState, 1, 2) {
+								_ = SchedAtomicAddI64(&gInSyscallWorkers, -1)
+								if let .Some(rn) = (*m).runnext {
+									(*m).runnext = .None
+									PushGlobalRunQ(rn)
+								}
+								let oldRq = ReleaseRunQ(m)
+								LinNatAtomicStoreI64(&(*m).syscallState, 3)
+								if oldRq >= 0 {
+									EnsureWorkerForUnownedRunQ()
+								}
+							}
+						}
+					}
+				}
+				i += 1
+			}
+			if let .Some(ev) = gSysmonStopEvent {
+				NatOsEventWaitMs(ev, 1 as U32)
+			} else {
+				NatOsSleepNsFallback(1000000)
+			}
+		}
+		0 as U32
 	}
 }
 
@@ -1966,6 +2096,8 @@ fun EnsureSchedStarted() {
 			mi += 1
 		}
 
+		gSysmonStopEvent = NatOsEventCreate(true, false)
+		gSysmonHandle = NatOsSpawnSysmon()
 		LinNatAtomicStoreI64(&gSchedInited, 1)
 		SchedSpinUnlock(&gSchedInitLock)
 	}
@@ -2253,6 +2385,17 @@ pub fun LinNatSchedShutdown() {
 	unsafe {
 		if LinNatAtomicLoadI64(&gSchedInited) != 0 {
 			LinNatAtomicStoreI64(&gSchedShutdown, 1)
+			if let .Some(ev) = gSysmonStopEvent {
+				NatOsEventSet(ev)
+			}
+			if let .Some(h) = gSysmonHandle {
+				NatOsJoinAndCloseThread(h, 5000 as U32)
+				gSysmonHandle = .None
+			}
+			if let .Some(ev) = gSysmonStopEvent {
+				NatOsEventClose(ev)
+				gSysmonStopEvent = .None
+			}
 			NatNetpollWake()
 			let nw = LinNatAtomicLoadI64(&gTotalWorkers)
 			var i: I64 = 1
