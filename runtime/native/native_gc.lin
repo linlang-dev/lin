@@ -276,6 +276,8 @@ struct RtNatThread {
 	pub savedRetPc: U64
 	pub savedRegs: Array[U64, 7]
 	pub localSpans: Array[?*RtGcSpan, 50]
+	pub localFreeSpans: ?*RtGcSpan
+	pub localFreeCount: I64
 	pub localAllocBytes: I64
 	pub localAllocCount: I64
 	pub wbLen: I64
@@ -2747,6 +2749,18 @@ fun SweepAllSpansLocked() {
 				(*cth).localSpans[lci] = .None
 				lci += 1
 			}
+			var lfs = (*cth).localFreeSpans
+			for true {
+				let sp = match lfs {
+					.Some(p) => p
+					.None => break
+				}
+				lfs = (*sp).classNext
+				(*sp).classNext = gFreeSpans
+				gFreeSpans = .Some(sp)
+			}
+			(*cth).localFreeSpans = .None
+			(*cth).localFreeCount = 0
 			cthOpt = (*cth).next
 		}
 		SpinUnlockRaw(&gThreadListLock)
@@ -2894,6 +2908,7 @@ fun WaitAndScanAllOtherThreads(selfTh: ?*RtNatThread, phaseKind: I64) {
 		// Phase 2: unlink exited threads and scan stack roots under the held gThreadListLock.
 		var prevTh: ?*RtNatThread = .None
 		var thOpt = gThreadList
+		var orphanedFree: ?*RtGcSpan = .None
 		for true {
 			let th = match thOpt {
 				.Some(p) => p
@@ -2914,6 +2929,18 @@ fun WaitAndScanAllOtherThreads(selfTh: ?*RtNatThread, phaseKind: I64) {
 				} else {
 					gThreadList = nxt
 				}
+				var lfs = (*th).localFreeSpans
+				for true {
+					let sp = match lfs {
+						.Some(p) => p
+						.None => break
+					}
+					lfs = (*sp).classNext
+					(*sp).classNext = orphanedFree
+					orphanedFree = .Some(sp)
+				}
+				(*th).localFreeSpans = .None
+				(*th).localFreeCount = 0
 				FlushThreadWbBuf(th)
 				NatOsCloseThreadHandle(th)
 				c_free(th as *CVoid)
@@ -2927,6 +2954,20 @@ fun WaitAndScanAllOtherThreads(selfTh: ?*RtNatThread, phaseKind: I64) {
 			thOpt = nxt
 		}
 		SpinUnlockRaw(&gThreadListLock)
+		if let .Some(_) = orphanedFree {
+			AcquireAllocLockWithSafepoint()
+			var lfs = orphanedFree
+			for true {
+				let sp = match lfs {
+					.Some(p) => p
+					.None => break
+				}
+				lfs = (*sp).classNext
+				(*sp).classNext = gFreeSpans
+				gFreeSpans = .Some(sp)
+			}
+			SpinUnlockRaw(&gGcAllocLock)
+		}
 	}
 }
 
@@ -3255,6 +3296,62 @@ fun RefillFreeSpans() {
 }
 
 @NoGC
+fun PrepareSpanForClassLocal(sp: *RtGcSpan, sc: I64, noScan: Bool) {
+	unsafe {
+		let esz = ClassElemSize(sc)
+		let ne = NAT_PAGE_SIZE / esz
+		let cIdx = sc * 2 + (if noScan { 1 } else { 0 })
+		if noScan {
+			if let .Some(ds) = (*sp).descs {
+				c_free(ds as *CVoid)
+				(*sp).descs = .None
+				(*sp).descCap = 0
+			}
+		} else {
+			let needAlloc = match (*sp).descs {
+				.None => true
+				.Some(_) => ne > (*sp).descCap
+			}
+			if needAlloc {
+				let prev: ?*CVoid = match (*sp).descs {
+					.Some(p) => .Some(p as *CVoid)
+					.None => .None
+				}
+				let nd = match c_realloc(prev, (ne * SizeOf[*RtTypeDesc]()) as CSize) {
+					.Some(p) => p as **RtTypeDesc
+					.None => {
+						OomAbort()
+						return
+					}
+				}
+				(*sp).descs = .Some(nd)
+				(*sp).descCap = ne
+			}
+			if let .Some(ds) = (*sp).descs {
+				_ = c_memset(ds as *CVoid, 0 as CInt, (ne * SizeOf[*RtTypeDesc]()) as CSize)
+			}
+		}
+		(*sp).elemSize = esz
+		(*sp).elemShift = ElemShiftFor(esz)
+		(*sp).numElems = ne
+		(*sp).freeCount = ne
+		(*sp).bumpCursor = 0
+		(*sp).allocCursor = 0
+		(*sp).sizeClass = cIdx as I32
+		var w: I64 = 0
+		for w < 8 {
+			(*sp).allocBits[w] = 0 as U64
+			(*sp).markBits[w] = 0 as U64
+			w += 1
+		}
+		(*sp).freshBlackSpan = LinNatAtomicLoadI64(&gGcBlackAlloc) != 0
+		(*sp).classNext = .None
+		(*sp).inClassList = false
+		(*sp).isFreeSpan = false
+	}
+}
+
+@NoGC
 fun PrepareSpanForClass(sp: *RtGcSpan, sc: I64, noScan: Bool) {
 	unsafe {
 		let esz = ClassElemSize(sc)
@@ -3505,6 +3602,22 @@ fun GcAllocRaw(desc: *RtTypeDesc, payloadSize: CSize) -> *CVoid {
 					}
 					(*th).localSpans[cIdx] = .None
 				}
+				if gStwRequested == 0 {
+					if let .Some(f) = (*th).localFreeSpans {
+						(*th).localFreeSpans = (*f).classNext
+						(*th).localFreeCount -= 1
+						(*f).classNext = .None
+						PrepareSpanForClassLocal(f, sc, noScan)
+						if let .Some(outPtr) = SpanAllocSlot(f, desc) {
+							if (*f).freeCount > 0 {
+								(*th).localSpans[cIdx] = .Some(f)
+							}
+							(*th).localAllocBytes += (*f).elemSize
+							(*th).localAllocCount += 1
+							return outPtr
+						}
+					}
+				}
 			}
 		}
 
@@ -3594,6 +3707,24 @@ fun GcAllocRaw(desc: *RtTypeDesc, payloadSize: CSize) -> *CVoid {
 				gFreeSpans = (*f).classNext
 				(*f).classNext = .None
 				PrepareSpanForClass(f, sc, noScan)
+				if gHeapProfEnabled == 0 {
+					if let .Some(th) = gTlsSelfThread {
+						for (*th).localFreeCount < 4 {
+							match gFreeSpans {
+								.None => RefillFreeSpans()
+								.Some(_) => {}
+							}
+							let extra = match gFreeSpans {
+								.Some(ep) => ep
+								.None => break
+							}
+							gFreeSpans = (*extra).classNext
+							(*extra).classNext = (*th).localFreeSpans
+							(*th).localFreeSpans = .Some(extra)
+							(*th).localFreeCount += 1
+						}
+					}
+				}
 				f
 			}
 		}
