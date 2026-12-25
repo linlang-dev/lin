@@ -1,8 +1,9 @@
 set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
 
 lin_org := "linlang-dev"
+bootstrap_repo := "lin"
 bootstrap_ver := "0.21.3"
-bootstrap_base_url := "https://github.com/" + lin_org + "/lin/releases/download/" + bootstrap_ver
+bootstrap_base_url := "https://github.com/" + lin_org + "/" + bootstrap_repo + "/releases/download/" + bootstrap_ver
 bootstrap_sha_win_x64 := "6d44fbdc7fb2c2b344bd64d0687bf951efa883f6c6549adbdf4be280b8ac5b26"
 bootstrap_sha_win_arm64 := "091231476e3296ace4e000d0caf8821ac3e1b72e7b7430ab8c1c0b21c58f1921"
 bootstrap_sha_linux_x64 := "6392d42a05feef4b8b7eaf7f4986c5d11aef29fff18023bb9b9fe9d60b8f73a7"
@@ -156,6 +157,201 @@ bootstrap: build
     if [ -z "$h1" ] || [ "$h1" != "$h2" ]; then echo "native bootstrap fixed-point mismatch (stage1=$h1 != stage2=$h2)!" >&2; exit 1; fi
     ./.lin/bin/lin-native-stage2 test
     echo 'Native bootstrap fixed-point OK (lin-native-stage1 == lin-native-stage2)'
+
+# 基于当前提交构建全 7 平台最小 stage0 快照，上传至 linlang-dev/bootstrap 并回填 Justfile（`just bump-stage0 dry-run` 仅本地演练）
+[windows]
+bump-stage0 mode="publish" tag="auto": bootstrap
+    $ErrorActionPreference = 'Stop'; \
+    $mode = '{{mode}}'; \
+    if ($mode -ne 'publish' -and $mode -ne 'dry-run') { throw "invalid mode '$mode': expected 'publish' or 'dry-run'" }; \
+    $dryRun = ($mode -eq 'dry-run'); \
+    $shortSha = (git rev-parse --short HEAD).Trim(); \
+    $fullSha = (git rev-parse HEAD).Trim(); \
+    $tag = '{{tag}}'; if (-not $tag -or $tag -eq 'auto') { $tag = "stage0-$(Get-Date -Format 'yyyyMMdd')-$shortSha" }; \
+    $stageRoot = (Resolve-Path .lin\tmp).Path + "\stage0_bump_$tag"; \
+    if (Test-Path $stageRoot) { Remove-Item -Recurse -Force $stageRoot }; \
+    New-Item -ItemType Directory -Force -Path "$stageRoot\dist" | Out-Null; \
+    $targets = @( \
+        @{ target = 'x86_64-windows';    osarch = 'windows-x86_64';    ext = 'zip';    bin = 'lin.exe'; key = 'bootstrap_sha_win_x64' }, \
+        @{ target = 'aarch64-windows';   osarch = 'windows-aarch64';   ext = 'zip';    bin = 'lin.exe'; key = 'bootstrap_sha_win_arm64' }, \
+        @{ target = 'x86_64-linux';      osarch = 'linux-x86_64';      ext = 'tar.gz'; bin = 'lin';     key = 'bootstrap_sha_linux_x64' }, \
+        @{ target = 'aarch64-linux';     osarch = 'linux-aarch64';     ext = 'tar.gz'; bin = 'lin';     key = 'bootstrap_sha_linux_arm64' }, \
+        @{ target = 'riscv64-linux';     osarch = 'linux-riscv64';     ext = 'tar.gz'; bin = 'lin';     key = 'bootstrap_sha_linux_rv64' }, \
+        @{ target = 'loongarch64-linux'; osarch = 'linux-loongarch64'; ext = 'tar.gz'; bin = 'lin';     key = 'bootstrap_sha_linux_la64' }, \
+        @{ target = 'aarch64-macos';     osarch = 'macos-aarch64';     ext = 'tar.gz'; bin = 'lin';     key = 'bootstrap_sha_macos_arm64' } \
+    ); \
+    Write-Output "=== Building 7-platform stage0 snapshot: $tag (commit $shortSha) ==="; \
+    $prevMaxProcs = $env:LIN_MAXPROCS; if (-not $prevMaxProcs) { $env:LIN_MAXPROCS = '2' }; \
+    $stage2 = (Resolve-Path '.lin\bin\lin-native-stage2.exe').Path; \
+    $isHostArm64 = ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -eq 'Arm64'); \
+    $hostTarget = if ($isHostArm64) { 'aarch64-windows' } else { 'x86_64-windows' }; \
+    $queue = [System.Collections.Queue]::new(); \
+    foreach ($t in $targets) { \
+        $pkg = "lin-$tag-$($t.osarch)"; \
+        $binDir = "$stageRoot\pkg\$pkg\bin"; \
+        New-Item -ItemType Directory -Force -Path $binDir | Out-Null; \
+        $outBin = "$binDir\$($t.bin)"; \
+        if ($t.target -eq $hostTarget) { \
+            Copy-Item $stage2 $outBin -Force; \
+            Write-Output "  [reuse] $($t.target) -> $outBin" \
+        } else { \
+            $queue.Enqueue(@{ target = $t.target; outBin = $outBin; out = "$stageRoot\build_$($t.target).out"; err = "$stageRoot\build_$($t.target).err" }) \
+        } \
+    }; \
+    try { \
+        $running = [System.Collections.ArrayList]::new(); \
+        $fail = 0; \
+        while ($queue.Count -gt 0 -or $running.Count -gt 0) { \
+            while ($queue.Count -gt 0 -and $running.Count -lt 3) { \
+                $job = $queue.Dequeue(); \
+                $p = Start-Process -FilePath $stage2 -ArgumentList @('build', 'compiler', '--target', $job.target, '--no-cache', '-o', $job.outBin) -NoNewWindow -PassThru -RedirectStandardOutput $job.out -RedirectStandardError $job.err; \
+                $null = $p.Handle; \
+                $null = $running.Add(@{ job = $job; proc = $p }) \
+            }; \
+            $doneAny = $false; \
+            for ($i = $running.Count - 1; $i -ge 0; $i--) { \
+                $item = $running[$i]; \
+                if ($item.proc.HasExited) { \
+                    $item.proc.WaitForExit(); \
+                    if ($item.proc.ExitCode -ne 0) { \
+                        Write-Output "  [FAIL] $($item.job.target)"; \
+                        if (Test-Path $item.job.out) { Get-Content $item.job.out | Write-Output }; \
+                        if (Test-Path $item.job.err) { Get-Content $item.job.err | Write-Output }; \
+                        $fail = $item.proc.ExitCode \
+                    } else { \
+                        Write-Output "  [ok]    $($item.job.target)" \
+                    }; \
+                    $running.RemoveAt($i); $doneAny = $true \
+                } \
+            }; \
+            if (-not $doneAny -and $running.Count -gt 0) { Start-Sleep -Milliseconds 50 } \
+        }; \
+        if ($fail -ne 0) { exit $fail } \
+    } finally { \
+        if ($null -eq $prevMaxProcs) { Remove-Item Env:\LIN_MAXPROCS -ErrorAction SilentlyContinue } else { $env:LIN_MAXPROCS = $prevMaxProcs } \
+    }; \
+    & "$stageRoot\pkg\lin-$tag-$(if ($isHostArm64) { 'windows-aarch64' } else { 'windows-x86_64' })\bin\lin.exe" version; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+    if (Get-Command wsl.exe -ErrorAction SilentlyContinue) { \
+        $wslLinuxBin = (wsl.exe wslpath -a (("$stageRoot\pkg\lin-$tag-linux-x86_64\bin\lin") -replace '\\', '/')).Trim(); \
+        wsl.exe bash -c "chmod +x '$wslLinuxBin' && '$wslLinuxBin' version"; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } \
+    }; \
+    Add-Type -AssemblyName System.IO.Compression.FileSystem; \
+    $shaAlg = [System.Security.Cryptography.SHA256]::Create(); \
+    $hashes = @{}; $sumLines = @(); $assets = @(); \
+    foreach ($t in $targets) { \
+        $pkg = "lin-$tag-$($t.osarch)"; \
+        $archiveName = "$pkg.$($t.ext)"; \
+        $archivePath = "$stageRoot\dist\$archiveName"; \
+        if ($t.ext -eq 'zip') { \
+            [System.IO.Compression.ZipFile]::CreateFromDirectory("$stageRoot\pkg\$pkg", $archivePath, [System.IO.Compression.CompressionLevel]::Optimal, $true) \
+        } else { \
+            & tar -C "$stageRoot\pkg" -czf $archivePath $pkg; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } \
+        }; \
+        $h = [System.BitConverter]::ToString($shaAlg.ComputeHash([System.IO.File]::ReadAllBytes($archivePath))).Replace('-', '').ToLower(); \
+        $hashes[$t.key] = $h; \
+        $sumLines += "$h  $archiveName"; \
+        $assets += $archivePath; \
+        $mb = [Math]::Round((Get-Item $archivePath).Length / 1MB, 2); \
+        Write-Output ("  {0,-42} {1,6} MB  {2}" -f $archiveName, $mb, $h) \
+    }; \
+    $sumFile = "$stageRoot\dist\SHA256SUMS.txt"; \
+    [System.IO.File]::WriteAllText($sumFile, ($sumLines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false))); \
+    $assets += $sumFile; \
+    if ($dryRun) { Write-Output "Dry-run complete: $stageRoot\dist (not uploaded, Justfile unchanged)"; exit 0 }; \
+    $notes = "Stage0 bootstrap snapshot built from {{lin_org}}/lin@$fullSha"; \
+    & gh release create $tag @assets -R "{{lin_org}}/bootstrap" --title "Lin Stage0 $tag" --notes $notes; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+    $jf = [System.IO.File]::ReadAllText((Resolve-Path 'justfile').Path); \
+    $jf = [regex]::Replace($jf, '(?m)^bootstrap_repo := "[^"]*"$', 'bootstrap_repo := "bootstrap"'); \
+    $jf = [regex]::Replace($jf, '(?m)^bootstrap_ver := "[^"]*"$', "bootstrap_ver := `"$tag`""); \
+    foreach ($k in $hashes.Keys) { \
+        $jf = [regex]::Replace($jf, "(?m)^$k := `"[^`"]*`"$", "$k := `"$($hashes[$k])`"") \
+    }; \
+    [System.IO.File]::WriteAllText((Resolve-Path 'justfile').Path, $jf.Replace("`r`n", "`n"), (New-Object System.Text.UTF8Encoding($false))); \
+    Write-Output "Published {{lin_org}}/bootstrap@$tag and updated justfile. Run 'just bootstrap' to verify clean stage0 download."
+
+[unix]
+bump-stage0 mode="publish" tag="auto": bootstrap
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mode="{{mode}}"
+    if [ "$mode" != "publish" ] && [ "$mode" != "dry-run" ]; then
+        echo "invalid mode '$mode': expected 'publish' or 'dry-run'" >&2; exit 1
+    fi
+    short_sha="$(git rev-parse --short HEAD)"
+    full_sha="$(git rev-parse HEAD)"
+    tag="{{tag}}"
+    if [ -z "$tag" ] || [ "$tag" = "auto" ]; then tag="stage0-$(date +%Y%m%d)-${short_sha}"; fi
+    dry_run="$([ "$mode" = "dry-run" ] && echo true || echo false)"
+    stage_root="$(pwd)/.lin/tmp/stage0_bump_${tag}"
+    rm -rf "$stage_root"
+    mkdir -p "$stage_root/dist"
+    stage2="$(pwd)/.lin/bin/lin-native-stage2"
+    echo "=== Building 7-platform stage0 snapshot: ${tag} (commit ${short_sha}) ==="
+    entries=(
+        "x86_64-windows:windows-x86_64:zip:lin.exe:bootstrap_sha_win_x64"
+        "aarch64-windows:windows-aarch64:zip:lin.exe:bootstrap_sha_win_arm64"
+        "x86_64-linux:linux-x86_64:tar.gz:lin:bootstrap_sha_linux_x64"
+        "aarch64-linux:linux-aarch64:tar.gz:lin:bootstrap_sha_linux_arm64"
+        "riscv64-linux:linux-riscv64:tar.gz:lin:bootstrap_sha_linux_rv64"
+        "loongarch64-linux:linux-loongarch64:tar.gz:lin:bootstrap_sha_linux_la64"
+        "aarch64-macos:macos-aarch64:tar.gz:lin:bootstrap_sha_macos_arm64"
+    )
+    for e in "${entries[@]}"; do
+        IFS=':' read -r target osarch ext bin key <<< "$e"
+        pkg="lin-${tag}-${osarch}"
+        mkdir -p "${stage_root}/pkg/${pkg}/bin"
+        "$stage2" build compiler --target "$target" --no-cache -o "${stage_root}/pkg/${pkg}/bin/${bin}"
+        if [ "$bin" = "lin" ]; then chmod +x "${stage_root}/pkg/${pkg}/bin/${bin}"; fi
+        echo "  [ok] ${target}"
+    done
+    sum_file="${stage_root}/dist/SHA256SUMS.txt"
+    : > "$sum_file"
+    assets=()
+    declare -A hashes=()
+    for e in "${entries[@]}"; do
+        IFS=':' read -r target osarch ext bin key <<< "$e"
+        pkg="lin-${tag}-${osarch}"
+        archive="${pkg}.${ext}"
+        out="${stage_root}/dist/${archive}"
+        if [ "$ext" = "zip" ]; then
+            (cd "${stage_root}/pkg" && zip -q -r "$out" "$pkg")
+        else
+            tar -C "${stage_root}/pkg" -czf "$out" "$pkg"
+        fi
+        if command -v sha256sum >/dev/null 2>&1; then h="$(sha256sum "$out" | awk '{print $1}')"; else h="$(shasum -a 256 "$out" | awk '{print $1}')"; fi
+        hashes["$key"]="$h"
+        printf '%s  %s\n' "$h" "$archive" >> "$sum_file"
+        assets+=("$out")
+        echo "  ${archive}  ${h}"
+    done
+    assets+=("$sum_file")
+    if [ "$dry_run" = "true" ] || [ "$dry_run" = "1" ]; then
+        echo "Dry-run complete: ${stage_root}/dist (not uploaded, Justfile unchanged)"
+        exit 0
+    fi
+    gh release create "$tag" "${assets[@]}" -R "{{lin_org}}/bootstrap" --title "Lin Stage0 ${tag}" --notes "Stage0 bootstrap snapshot built from {{lin_org}}/lin@${full_sha}"
+    python3 - "$tag" "${hashes[bootstrap_sha_win_x64]}" "${hashes[bootstrap_sha_win_arm64]}" "${hashes[bootstrap_sha_linux_x64]}" "${hashes[bootstrap_sha_linux_arm64]}" "${hashes[bootstrap_sha_linux_rv64]}" "${hashes[bootstrap_sha_linux_la64]}" "${hashes[bootstrap_sha_macos_arm64]}" <<'PY'
+    import re, sys
+    tag, wx64, wa64, lx64, la64, lrv, llo, ma64 = sys.argv[1:]
+    with open('justfile', 'r', encoding='utf-8') as f:
+        s = f.read()
+    updates = {
+        'bootstrap_repo': 'bootstrap',
+        'bootstrap_ver': tag,
+        'bootstrap_sha_win_x64': wx64,
+        'bootstrap_sha_win_arm64': wa64,
+        'bootstrap_sha_linux_x64': lx64,
+        'bootstrap_sha_linux_arm64': la64,
+        'bootstrap_sha_linux_rv64': lrv,
+        'bootstrap_sha_linux_la64': llo,
+        'bootstrap_sha_macos_arm64': ma64,
+    }
+    for k, v in updates.items():
+        s = re.sub(rf'(?m)^{k} := "[^"]*"$', f'{k} := "{v}"', s)
+    with open('justfile', 'w', encoding='utf-8', newline='\n') as f:
+        f.write(s)
+    PY
+    echo "Published {{lin_org}}/bootstrap@${tag} and updated justfile. Run 'just bootstrap' to verify clean stage0 download."
 
 # 分层全平台测试矩阵（Tier 1 宿主机全量 + Tier 2 沙箱 VM 全量 + Tier 3 跨架构 QEMU 核心 E2E + Tier 4 无宿主机交叉构建）
 [windows]
