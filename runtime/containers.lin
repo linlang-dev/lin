@@ -113,21 +113,30 @@ pub fun LinListSetLen(lPtr: *RtList, newLen: I64) {
 			) as I64
 			LinPanic(RtStrLit(p, n))
 		}
-		(*lPtr).len = newLen
+		let oldLen = (*lPtr).len
+		if newLen != oldLen {
+			let esz = (*lPtr).elemSize as I64
+			if let .Some(base) = (*lPtr).data {
+				if newLen < oldLen {
+					// Yuasa deletion barrier for shrunk tail slots.
+					GcWbListRangeIfActive(lPtr, base as *U8 + esz * newLen, oldLen - newLen)
+				} else {
+					// Dijkstra barrier for newly exposed slots (e.g., after raw AsPtr writes).
+					GcWbListRangeIfActive(lPtr, base as *U8 + esz * oldLen, newLen - oldLen)
+				}
+			}
+		}
+		GcPublishI64(&(*lPtr).len, newLen)
 	}
 }
 
+/// Unified write-barrier-enforcing List append path for element ranges and pushes.
 @NoGC
-@Export("lin_list_append_raw")
-pub fun LinListAppendRaw(lPtr: *RtList, srcData: ?*CVoid, count: I64) {
+fun ListWriteRange(lPtr: *RtList, srcPtr: *CVoid, count: I64) {
 	if count <= 0 {
 		return
 	}
 	unsafe {
-		let srcPtr = match srcData {
-			.Some(p) => p
-			.None => return
-		}
 		let curLen = (*lPtr).len
 		LinListEnsure(lPtr, curLen + count)
 		let l = *lPtr
@@ -142,6 +151,19 @@ pub fun LinListAppendRaw(lPtr: *RtList, srcData: ?*CVoid, count: I64) {
 }
 
 @NoGC
+@Export("lin_list_append_raw")
+pub fun LinListAppendRaw(lPtr: *RtList, srcData: ?*CVoid, count: I64) {
+	if count <= 0 {
+		return
+	}
+	let srcPtr = match srcData {
+		.Some(p) => p
+		.None => return
+	}
+	ListWriteRange(lPtr, srcPtr, count)
+}
+
+@NoGC
 @Export("lin_list_append_list")
 pub fun LinListAppendList(dstPtr: *RtList, srcPtr: *RtList) {
 	unsafe {
@@ -149,17 +171,8 @@ pub fun LinListAppendList(dstPtr: *RtList, srcPtr: *RtList) {
 		if count <= 0 {
 			return
 		}
-		let curLen = (*dstPtr).len
-		LinListEnsure(dstPtr, curLen + count)
-		let l = *dstPtr
-		let esz = l.elemSize as I64
-		if let .Some(dstBase) = l.data {
-			if let .Some(srcBase) = (*srcPtr).data {
-				let dstU8 = dstBase as *U8 + esz * curLen
-				_ = c_memcpy(dstU8 as *CVoid, srcBase, (esz * count) as CSize)
-				GcWbListRangeIfActive(dstPtr, dstU8, count)
-				GcPublishI64(&(*dstPtr).len, curLen + count)
-			}
+		if let .Some(srcBase) = (*srcPtr).data {
+			ListWriteRange(dstPtr, srcBase, count)
 		}
 	}
 }
@@ -429,6 +442,16 @@ fun MapRehash(mPtr: *RtMap, newCap: I64) {
 				}
 			}
 		}
+		// Shade old backing buffers before publishing new ones so concurrent TraceMap cannot miss them.
+		if let .Some(oldStates) = old.states {
+			GcMarkRawIfActive(oldStates as *CVoid)
+		}
+		if let .Some(oldKeys) = old.keys {
+			GcMarkRawIfActive(oldKeys as *CVoid)
+		}
+		if let .Some(oldVals) = old.vals {
+			GcMarkRawIfActive(oldVals as *CVoid)
+		}
 		// Publish buffers before updating cap so concurrent TraceMap never reads past buffer end.
 		(*mPtr).states = tmp.states
 		(*mPtr).keys = tmp.keys
@@ -437,6 +460,51 @@ fun MapRehash(mPtr: *RtMap, newCap: I64) {
 		GcPublishI64(&(*mPtr).cap, tmp.cap)
 		GcPopTempRoots(pushed)
 		gGcInhibit -= 1 as CInt
+	}
+}
+
+/// Unified write-barrier-enforcing Map slot write path (insert & overwrite).
+@NoGC
+fun MapWriteSlot(mPtr: *RtMap, slot: I64, key: ?*CVoid, val: ?*CVoid, isOverwrite: Bool) {
+	unsafe {
+		let m = *mPtr
+		let ksz = m.keySize as I64
+		let vsz = m.valSize as I64
+		if isOverwrite {
+			if let .Some(vals) = m.vals {
+				if vsz > 0 {
+					GcWbMapIfActive(mPtr, .None, .Some((vals + vsz * slot) as *CVoid))
+					GcWbMapIfActive(mPtr, .None, val)
+				}
+				if let .Some(vPtr) = val {
+					if vsz == 8 {
+						*((vals + 8 * slot) as *I64) = *(vPtr as *I64)
+					} else if vsz > 0 {
+						_ = c_memcpy((vals + vsz * slot) as *CVoid, vPtr, m.valSize)
+					}
+				}
+			}
+			return
+		}
+		if let .Some(kPtr) = key {
+			if let .Some(keys) = m.keys {
+				_ = c_memcpy((keys + ksz * slot) as *CVoid, kPtr, m.keySize)
+			}
+		}
+		if let .Some(vPtr) = val {
+			if let .Some(vals) = m.vals {
+				if vsz == 8 {
+					*((vals + 8 * slot) as *I64) = *(vPtr as *I64)
+				} else if vsz > 0 {
+					_ = c_memcpy((vals + vsz * slot) as *CVoid, vPtr, m.valSize)
+				}
+			}
+		}
+		GcWbMapIfActive(mPtr, key, val)
+		if let .Some(states) = m.states {
+			states[slot] = 1 as U8
+		}
+		GcPublishI64(&(*mPtr).len, m.len + 1)
 	}
 }
 
@@ -463,7 +531,6 @@ pub fun LinMapSet(mPtr: *RtMap, key: *CVoid, val: ?*CVoid) {
 		let mask = (m.cap - 1) as U64
 		let idx = m.hash.Call(key) & mask
 		let ksz = m.keySize as I64
-		let vsz = m.valSize as I64
 		var firstTomb = -1
 		var step = 0
 		for step < m.cap {
@@ -471,19 +538,7 @@ pub fun LinMapSet(mPtr: *RtMap, key: *CVoid, val: ?*CVoid) {
 			let st = states[slot]
 			if st == 0 as U8 {
 				let dst = if firstTomb >= 0 { firstTomb } else { slot }
-				_ = c_memcpy((keys + ksz * dst) as *CVoid, key, m.keySize)
-				if let .Some(vPtr) = val {
-					if let .Some(vals) = m.vals {
-						if vsz == 8 {
-							*((vals + 8 * dst) as *I64) = *(vPtr as *I64)
-						} else if vsz > 0 {
-							c_memcpy((vals + vsz * dst) as *CVoid, vPtr, m.valSize)
-						}
-					}
-				}
-				GcWbMapIfActive(mPtr, .Some(key), val)
-				states[dst] = 1 as U8
-				(*mPtr).len = m.len + 1
+				MapWriteSlot(mPtr, dst, .Some(key), val, false)
 				return
 			}
 			if st == 2 as U8 {
@@ -494,35 +549,13 @@ pub fun LinMapSet(mPtr: *RtMap, key: *CVoid, val: ?*CVoid) {
 				continue
 			}
 			if m.eq.Call((keys + ksz * slot) as *CVoid, key) {
-				if let .Some(vals) = m.vals {
-					if vsz > 0 {
-						GcWbMapIfActive(mPtr, .None, .Some((vals + vsz * slot) as *CVoid))
-						GcWbMapIfActive(mPtr, .None, val)
-					}
-					if let .Some(vPtr) = val {
-						if vsz == 8 {
-							*((vals + 8 * slot) as *I64) = *(vPtr as *I64)
-						} else if vsz > 0 {
-							c_memcpy((vals + vsz * slot) as *CVoid, vPtr, m.valSize)
-						}
-					}
-				}
+				MapWriteSlot(mPtr, slot, .None, val, true)
 				return
 			}
 			step += 1
 		}
 		if firstTomb >= 0 {
-			_ = c_memcpy((keys + ksz * firstTomb) as *CVoid, key, m.keySize)
-			if let .Some(vPtr) = val {
-				if let .Some(vals) = m.vals {
-					if vsz > 0 {
-						c_memcpy((vals + vsz * firstTomb) as *CVoid, vPtr, m.valSize)
-					}
-				}
-			}
-			GcWbMapIfActive(mPtr, .Some(key), val)
-			states[firstTomb] = 1 as U8
-			(*mPtr).len = m.len + 1
+			MapWriteSlot(mPtr, firstTomb, .Some(key), val, false)
 			MapRehash(mPtr, m.cap)
 		}
 	}
@@ -673,6 +706,8 @@ pub fun LinMapClear(mPtr: *RtMap) {
 		}
 		let m = *mPtr
 		if m.cap > 0 {
+			// Yuasa deletion barrier before zeroing live key/value slots during concurrent mark.
+			GcWbMapAllIfActive(mPtr)
 			if let .Some(states) = m.states {
 				_ = c_memset(states as *CVoid, 0 as CInt, m.cap as CSize)
 			}
@@ -689,7 +724,7 @@ pub fun LinMapClear(mPtr: *RtMap) {
 				}
 			}
 		}
-		(*mPtr).len = 0
+		GcPublishI64(&(*mPtr).len, 0)
 	}
 }
 
