@@ -36,9 +36,11 @@
 
 ```lin
 import std.http
+import std.json
 import std.net
+import std.serde
 
-@Serialize
+@serde.Serializable
 struct Health {
 	pub status: String
 	pub version: String
@@ -46,7 +48,7 @@ struct Health {
 
 fun Handle(req: http.Request) -> http.Response {
 	match req.path {
-		"/health" => http.Response.Json(Health{ status: "ok"; version: "0.21.3" }.ToJson())
+		"/health" => http.Response.Json(json.Encode(Health{ status: "ok"; version: "0.21.3" }).Ok() ?? "{}")
 		_ => http.Response.Ok("Hello from Lin!")
 	}
 }
@@ -70,7 +72,7 @@ pub fun Main() -> I64 {
 
 - **零 JIT 混合热更新（`--hot-update`）**：默认 0 性能开销；在 `lin.toml` 中按包声明 `hot_update = true` 后，使用 `lin build --hot-update --emit-meta base.linmeta` 构建原生基线，通过 `lin patch --baseline base.linmeta -o fix.lbc` 自动执行 ABI 静态校验并产出带 SHA-256 校验的 KB 级差量 `.lbc` 补丁；运行时通过 `std.hot`（`LoadPatch` / `OnReload` / `RevertAll`）或 C FFI 加载，开发期支持 `lin run --hot-update --watch` 秒级热重载。
 - **值语义 + 并发三色 GC**：小结构体默认栈拷贝，托管堆分配显式写 `box`；内置精确栈图与混合写屏障的三色并发标记清除 GC，无借用检查器心智负担。
-- **简洁现代的类型系统**：可空 `?T`、显式错误流 `T ! E`（`try` / `?.` / `??`）、穷尽 `match`、`trait` 与动态分发 `dyn Trait`、声明处单次检查泛型 `[T]`、闭包、硬件加速扩展标量（`F16`、`I128`、`U128`）、`@Derive(.Ord, .ToString)`、`@Serialize` 无反射代码生成与 `defer`。
+- **简洁现代的类型系统**：可空 `?T`、显式错误流 `T ! E`（`try` / `?.` / `??`）、穷尽 `match`、`trait` 与动态分发 `dyn Trait`、声明处单次检查泛型 `[T]`、闭包、硬件加速扩展标量（`F16`、`I128`、`U128`）、`@Derive(.Ord, .ToString)`、`@serde.Serializable` 无反射代码生成与 `defer`。
 - **高速 M:N 协程并发**：轻量协程（`spawn -> Task[T]`）、高速 `Channel[T]`（`runnext` 直传 + 批量 Work-Stealing）、多路 `select`、定时器及原生异步 Netpoller（`IOCP` / `epoll` / `kqueue`）。
 - **零外部工具链 29 目标交叉编译**：单二进制直出 **Windows（x64/ARM64）/ Linux（x64/ARM64/RISC-V 64/LoongArch64 默认零 libc 静态单文件，支持 `no_libc = true` 门禁）/ FreeBSD（x64/ARM64）/ macOS ARM64 / Android（ARM64/x64 16KB 对齐）/ OHOS（ARM64/RISC-V 64/LoongArch64）/ iOS & 模拟器 / WASM32（`wasm32-wasi`/`wasm32-none`）/ JavaScript ES Module（`js`）/ 4 架构 64 位 UEFI（`x64`/`ARM64`/`RISC-V 64`/`LoongArch64-uefi` `.efi`）/ 64 位裸机内核（`x64`/`ARM64`/`RISC-V 64`/`LoongArch64-none` `.elf`）/ RISC-V 32 裸机 / ARM Cortex-M**，全平台接入共享 IR 可达性 DCE 瘦身。
 - **显式底层逃生舱与 `bare` 模式**：`unsafe`、`@file:Unsafe`、`*T`（`Ptr[T]`）、`fixed`、`@NoGC`、内联 `asm`（Phase 2 寄存器操作数、clobber、`.byte`/`.hword`/`.word`）、`@Embed`（分级编译期资源嵌入与零 GC `core.embed.Fs`）、并发安全模块级 `let` 全局声明、`bare = true` / `--bare`（`--soft-float`、`--size-report`、`[memory]` Flash/RAM 门禁、真 `.bss`、`@Naked`/`@Interrupt`/`@Section`/`@Align`/`@Weak`/`@Cold`/`@PanicHandler`、直出 `.efi`/`.elf`/`.bin`/`.hex`/`.uf2`）、跨 ABI `@Extern` / `@Export`（`abi: "c"|"win64"|"sysv64"`）、`@ReprC`，以及零 OS 依赖的 `core` 基础库（`core.ffi`、`core.alloc`、`core.sort`、`core.atomic`、`core.sync`、`core.buf`、`core.arch`、`core.cpu`、`core.mmio`、`core.fmt`、`core.embed`、`core.math`、`core.mem`、`core.bits`、`core.simd`、`core.hint`）。

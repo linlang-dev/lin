@@ -36,9 +36,11 @@ With **zero external `gcc`, `clang`, NDK, Xcode, or system linker**, a single `l
 
 ```lin
 import std.http
+import std.json
 import std.net
+import std.serde
 
-@Serialize
+@serde.Serializable
 struct Health {
 	pub status: String
 	pub version: String
@@ -46,7 +48,7 @@ struct Health {
 
 fun Handle(req: http.Request) -> http.Response {
 	match req.path {
-		"/health" => http.Response.Json(Health{ status: "ok"; version: "0.21.3" }.ToJson())
+		"/health" => http.Response.Json(json.Encode(Health{ status: "ok"; version: "0.21.3" }).Ok() ?? "{}")
 		_ => http.Response.Ok("Hello from Lin!")
 	}
 }
@@ -70,7 +72,7 @@ pub fun Main() -> I64 {
 
 - **Zero-JIT Hybrid Hot Update (`--hot-update`)**: Zero overhead on normal builds; opt in per package via `hot_update = true` in `lin.toml`, build the baseline with `lin build --hot-update --emit-meta base.linmeta`, and generate ABI-verified, SHA-256-checked KB-sized `.lbc` delta patches with `lin patch --baseline base.linmeta -o fix.lbc`. Load or roll back live via `std.hot` (`LoadPatch` / `OnReload` / `RevertAll`) or C FFI, and use `lin run --hot-update --watch` for instant reload during development.
 - **Value Semantics + Concurrent Tri-Color GC**: Small structs copy by value on the stack; opt into GC heap allocation explicitly with `box`. Backed by a concurrent tri-color mark-sweep GC with precise stack maps and hybrid write barriers — no borrow-checker friction.
-- **Ergonomic Type System**: Nullable `?T`, typed error flows `T ! E` (`try` / `?.` / `??`), exhaustive `match`, traits & dynamic dispatch `dyn Trait`, declaration-site generics `[T]`, closures, hardware-accelerated extended scalars (`F16`, `I128`, `U128`), `@Derive(.Ord, .ToString)`, reflection-free `@Serialize` codegen, and `defer`.
+- **Ergonomic Type System**: Nullable `?T`, typed error flows `T ! E` (`try` / `?.` / `??`), exhaustive `match`, traits & dynamic dispatch `dyn Trait`, declaration-site generics `[T]`, closures, hardware-accelerated extended scalars (`F16`, `I128`, `U128`), `@Derive(.Ord, .ToString)`, reflection-free `@serde.Serializable` codegen, and `defer`.
 - **Fast M:N Coroutine Concurrency**: Lightweight coroutines (`spawn -> Task[T]`), high-throughput `Channel[T]` (`runnext` handoff + batch work-stealing), multi-way `select`, timers, and native async Netpoller (`IOCP` / `epoll` / `kqueue`).
 - **Zero-Toolchain 29-Target Cross-Compilation**: One binary targets **Windows (x64/ARM64)**, **Linux (x64/ARM64/RISC-V 64/LoongArch64 default zero-libc static ELF64 with `no_libc = true` CI gate)**, **FreeBSD (x64/ARM64)**, **macOS ARM64**, **Android (ARM64/x64, 16KB aligned)**, **OHOS (ARM64/RISC-V 64/LoongArch64)**, **iOS & Simulator**, **WASM32 (`wasm32-wasi`/`wasm32-none`)**, **JavaScript ES Module (`js`)**, **64-bit UEFI (`x64`/`ARM64`/`RISC-V 64`/`LoongArch64` `.efi`)**, **64-bit freestanding kernels (`x64`/`ARM64`/`RISC-V 64`/`LoongArch64-none` `.elf`)**, **RISC-V 32 bare-metal**, and **ARM Cortex-M** — with whole-program reachability DCE across all targets.
 - **Explicit Low-Level Escape Hatch & `bare` Mode**: `unsafe`, `@file:Unsafe`, `*T` (`Ptr[T]`), `fixed`, `@NoGC`, inline `asm` (Phase 2 register operands, clobbers, `.byte`/`.hword`/`.word`), `@Embed` (compile-time file/directory embedding + zero-GC `core.embed.Fs`), thread-safe module-level `let` globals, `bare = true` / `--bare` (`--soft-float`, `--size-report`, `[memory]` Flash/RAM checks, `SHT_NOBITS` `.bss`, `@Naked`/`@Interrupt`/`@Section`/`@Align`/`@Weak`/`@Cold`/`@PanicHandler`, `.efi`/`.elf`/`.bin`/`.hex`/`.uf2`), cross-ABI `@Extern`/`@Export` (`abi: "c"|"win64"|"sysv64"`), `@ReprC`, and the zero-OS `core` library (`core.ffi`, `core.alloc`, `core.sort`, `core.atomic`, `core.sync`, `core.buf`, `core.arch`, `core.cpu`, `core.mmio`, `core.fmt`, `core.embed`, `core.math`, `core.mem`, `core.bits`, `core.simd`, `core.hint`).

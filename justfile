@@ -228,9 +228,9 @@ test-all: build
         '	IFS=":" read -r t q sys <<< "$entry"', \
         '	if command -v "$q" >/dev/null 2>&1 || command -v "${q}-static" >/dev/null 2>&1; then', \
         '		if [ -d "$sys" ]; then', \
-        '			t3_cmds+=("echo \"--- Tier 3 QEMU: $t ---\" && ./.lin/bin/lin test --target \"$t\" --no-cache tests core/math core/simd core/mem core/bits core/sync std/sync std/strings std/json core/sort std/ffi")', \
+        '			t3_cmds+=("echo \"--- Tier 3 QEMU: $t ---\" && ./.lin/bin/lin test --target \"$t\" --no-cache tests core/math core/simd core/mem core/bits core/sync std/sync std/strings std/serde std/json core/sort std/ffi")', \
         '		else', \
-        '			t3_cmds+=("echo \"--- Tier 3 QEMU: $t ---\" && ./.lin/bin/lin test --target \"$t\" --no-cache tests core/math core/simd core/mem core/bits core/sync std/sync std/strings std/json core/sort")', \
+        '			t3_cmds+=("echo \"--- Tier 3 QEMU: $t ---\" && ./.lin/bin/lin test --target \"$t\" --no-cache tests core/math core/simd core/mem core/bits core/sync std/sync std/strings std/serde std/json core/sort")', \
         '		fi', \
         '	else', \
         '		echo "--- Tier 3 skip ($q not installed): $t ---"', \
@@ -340,9 +340,9 @@ test-all: build
     	IFS=':' read -r t q sys <<< "$entry"
     	if command -v "$q" >/dev/null 2>&1 || command -v "${q}-static" >/dev/null 2>&1; then
     		if [ -d "$sys" ]; then
-    			t3_cmds+=("echo \"--- Tier 3 QEMU: $t ---\" && ./.lin/bin/lin test --target \"$t\" --no-cache tests core/math core/simd core/mem core/bits core/sync std/sync std/strings std/json core/sort std/ffi")
+    			t3_cmds+=("echo \"--- Tier 3 QEMU: $t ---\" && ./.lin/bin/lin test --target \"$t\" --no-cache tests core/math core/simd core/mem core/bits core/sync std/sync std/strings std/serde std/json core/sort std/ffi")
     		else
-    			t3_cmds+=("echo \"--- Tier 3 QEMU: $t ---\" && ./.lin/bin/lin test --target \"$t\" --no-cache tests core/math core/simd core/mem core/bits core/sync std/sync std/strings std/json core/sort")
+    			t3_cmds+=("echo \"--- Tier 3 QEMU: $t ---\" && ./.lin/bin/lin test --target \"$t\" --no-cache tests core/math core/simd core/mem core/bits core/sync std/sync std/strings std/serde std/json core/sort")
     		fi
     	else
     		echo "--- Tier 3 skip ($q not installed): $t ---"

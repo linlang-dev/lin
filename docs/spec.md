@@ -788,7 +788,7 @@ AttrArg  = [ ident ":" ] Expr .
 | `@ReprC` | `Struct`, `Enum` | 否 | C ABI 兼容布局（`SEM042`） |
 | `@Intrinsic` | `Struct`, `Enum`, `Func`, `Method` | 否 | 编译器内建声明，仅限 `core`/`std`（`SEM078`） |
 | `@Derive(traits: Slice[DeriveTrait])` | `Struct`, `Enum` | 否 | 编译期自动派生 `.Ord` 与/或 `.ToString`（字段或载荷不满足对应 Trait 时报 `SEM061`） |
-| `@Serialize` | `Struct`, `Enum` | 否 | 序列化 Source Generator 标记 |
+| `@serde.Serializable(renameAll: Naming = .None, denyUnknown: Bool = false)` | `Struct`, `Enum` | 否 | `std.serde` 序列化 Source Generator 标记（生成目标模块内 `serde.Serialize`/`Deserialize`，配合 `@serde.Field`） |
 
 ### 11.3 条件编译 `@When` 与 `BuildTarget`
 

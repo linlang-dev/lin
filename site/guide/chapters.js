@@ -643,7 +643,7 @@ export const chapters = [
               ["<code>lin fmt [--check] [-w] &lt;path&gt;</code>", "Format Lin source files/directories or check in CI", "<code>lin fmt --check .</code>"],
               ["<code>lin doc [target]</code>", "Generate offline HTML, Markdown, or LLM (<code>--format llms</code>) API docs", "<code>lin doc std -o docs</code>"],
               ["<code>lin inspect [target]</code>", "Export read-only semantic JSON snapshot for tools &amp; AI agents", "<code>lin inspect --format json</code>"],
-              ["<code>lin gen &lt;target&gt;</code>", "Run source generators (e.g. <code>@Serialize</code>)", "<code>lin gen src -o gen.lin</code>"],
+              ["<code>lin gen &lt;target&gt;</code>", "Run source generators (e.g. <code>@serde.Serializable</code>)", "<code>lin gen src -o gen.lin</code>"],
               ["<code>lin targets [--json]</code>", "List all 29 built-in targets, formats &amp; capability bits", "<code>lin targets</code>"],
               ["<code>lin clean [--all]</code>", "Clean build/test cache (<code>.lin/cache</code>, <code>.lin/tmp</code>, <code>.lin/doc</code>)", "<code>lin clean</code>"],
               ["<code>lin lsp</code>", "Start stdio JSON-RPC Language Server (used by VS Code)", "<code>lin lsp</code>"],
@@ -724,7 +724,7 @@ export const chapters = [
           id: "fmt-doc-gen",
           h: "Formatter (fmt), Docs (doc) & Codegen (gen)",
           blocks: [
-            { code: "bash", title: "Formatting, documentation, AI tooling, and source generation", src: "# Format files or entire directories in place, or verify in CI with --check\nlin fmt -w src\nlin fmt --check .\n\n# Inspect all 29 targets & capabilities, or clean build/test cache\nlin targets\nlin clean\n\n# Generate searchable HTML, Markdown, or compact LLM reference docs\nlin doc src -o docs_out\nlin doc src --format md -o docs_md\nlin doc --format llms -o llms.txt\n\n# Machine-readable JSON envelopes & built-in MCP server for AI coding agents\nlin check --format json\nlin inspect --format json\nlin mcp\n\n# Preview or emit generated code for @Serialize structs\nlin gen src -o src/generated.gen.lin" }
+            { code: "bash", title: "Formatting, documentation, AI tooling, and source generation", src: "# Format files or entire directories in place, or verify in CI with --check\nlin fmt -w src\nlin fmt --check .\n\n# Inspect all 29 targets & capabilities, or clean build/test cache\nlin targets\nlin clean\n\n# Generate searchable HTML, Markdown, or compact LLM reference docs\nlin doc src -o docs_out\nlin doc src --format md -o docs_md\nlin doc --format llms -o llms.txt\n\n# Machine-readable JSON envelopes & built-in MCP server for AI coding agents\nlin check --format json\nlin inspect --format json\nlin mcp\n\n# Preview or emit generated code for @serde.Serializable structs\nlin gen src -o src/generated.gen.lin" }
           ]
         }
       ]
@@ -760,7 +760,7 @@ export const chapters = [
               ["<code>lin fmt [--check] [-w] &lt;路径&gt;</code>", "格式化文件/目录或执行 CI 格式校验", "<code>lin fmt --check .</code>"],
               ["<code>lin doc [目标]</code>", "生成离线 HTML、Markdown 或 LLM（<code>--format llms</code>）API 文档", "<code>lin doc std -o docs</code>"],
               ["<code>lin inspect [目标]</code>", "导出只读语义快照 JSON（供外部工具与 AI Agent 消费）", "<code>lin inspect --format json</code>"],
-              ["<code>lin gen &lt;目标&gt;</code>", "运行源码生成器（如 <code>@Serialize</code>）", "<code>lin gen src -o gen.lin</code>"],
+              ["<code>lin gen &lt;目标&gt;</code>", "运行源码生成器（如 <code>@serde.Serializable</code>）", "<code>lin gen src -o gen.lin</code>"],
               ["<code>lin targets [--json]</code>", "列出全部 29 个内置编译目标、格式与能力位", "<code>lin targets</code>"],
               ["<code>lin clean [--all]</code>", "清理构建与测试缓存（<code>.lin/cache</code>、<code>.lin/tmp</code>、<code>.lin/doc</code>）", "<code>lin clean</code>"],
               ["<code>lin lsp</code>", "启动 stdio JSON-RPC 语言服务（供 VS Code 调用）", "<code>lin lsp</code>"],
@@ -841,7 +841,7 @@ export const chapters = [
           id: "fmt-doc-gen",
           h: "格式化（fmt）、文档生成（doc）与代码生成（gen）",
           blocks: [
-            { code: "bash", title: "常用辅助与 AI 工具链命令", src: "# 格式化文件或整个目录（-w 原地覆写，--check 用于 CI 校验）\nlin fmt -w src\nlin fmt --check .\n\n# 查看全部 29 个编译目标与能力位，或清理构建/测试缓存\nlin targets\nlin clean\n\n# 生成三栏式离线 HTML、Markdown 或紧凑 LLM 参考文档\nlin doc src -o docs_out\nlin doc src --format md -o docs_md\nlin doc --format llms -o llms.txt\n\n# 统一机器可读 JSON 输出与内置 MCP 服务（供 AI 编码 Agent 调用）\nlin check --format json\nlin inspect --format json\nlin mcp\n\n# 为标注了 @Serialize 的结构体生成序列化源码\nlin gen src -o src/generated.gen.lin" }
+            { code: "bash", title: "常用辅助与 AI 工具链命令", src: "# 格式化文件或整个目录（-w 原地覆写，--check 用于 CI 校验）\nlin fmt -w src\nlin fmt --check .\n\n# 查看全部 29 个编译目标与能力位，或清理构建/测试缓存\nlin targets\nlin clean\n\n# 生成三栏式离线 HTML、Markdown 或紧凑 LLM 参考文档\nlin doc src -o docs_out\nlin doc src --format md -o docs_md\nlin doc --format llms -o llms.txt\n\n# 统一机器可读 JSON 输出与内置 MCP 服务（供 AI 编码 Agent 调用）\nlin check --format json\nlin inspect --format json\nlin mcp\n\n# 为标注了 @serde.Serializable 的结构体生成序列化源码\nlin gen src -o src/generated.gen.lin" }
           ]
         }
       ]

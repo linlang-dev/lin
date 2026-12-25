@@ -787,7 +787,7 @@ AttrArg  = [ ident ":" ] Expr .
 | `@ReprC` | `Struct`, `Enum` | No | C ABI compatible layout (`SEM042`) |
 | `@Intrinsic` | `Struct`, `Enum`, `Func`, `Method` | No | Compiler intrinsic; restricted to `core`/`std` (`SEM078`) |
 | `@Derive(traits: Slice[DeriveTrait])` | `Struct`, `Enum` | No | Automatically derives `.Ord` and/or `.ToString` (`SEM061` if any field or variant payload lacks the trait) |
-| `@Serialize` | `Struct`, `Enum` | No | Serialization Source Generator marker |
+| `@serde.Serializable(renameAll: Naming = .None, denyUnknown: Bool = false)` | `Struct`, `Enum` | No | `std.serde` serialization Source Generator marker (emits in-module `serde.Serialize`/`Deserialize`, paired with `@serde.Field`) |
 
 ### 11.3 Conditional Compilation (`@When` and `BuildTarget`)
 
