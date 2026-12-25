@@ -771,7 +771,7 @@ AttrArg  = [ ident ":" ] Expr .
 | `@Cold` | `Func`, `Method` | No | Cold-path hint (suppresses inlining by default, symmetric to `@Inline`) |
 | `@TailRec` | `Func`, `Method` | No | Guaranteed self-tail-recursion: statically requires all self-calls to be in tail position with no `var` parameters or `defer`/`recover` (otherwise `SEM066`), and unconditionally lowers them to an O(1)-stack loop in IR even under `--opt=none` |
 | `@Weak` | `Func`, `Method`, `GlobalVar` | No | Weak symbol (emits `STB_WEAK` in bare-metal ELF32/ELF64 `.symtab`, ELF64 `.dynsym`, and `.a` archives; metadata-only on PE/Mach-O/WASM/JS) |
-| `@Deprecated(message: String = "")` | `Struct`, `Enum`, `Trait`, `Func`, `Method`, `Field`, `Const`, `GlobalVar`, `TypeAlias` | No | Marks deprecated; references emit `WARN003` |
+| `@Deprecated(message: String = "", replace: String = "", since: String = "", errorSince: String = "", level: DeprecationLevel = .Warning)` | `Struct`, `Enum`, `Trait`, `Func`, `Method`, `Field`, `Const`, `GlobalVar`, `TypeAlias` | No | Marks deprecated: emits `WARN003` (with migration `help` from `replace`), or escalates to compile error `SEM079` when `level: .Error` or declaring package/stdlib version reaches `errorSince` (SemVer validated) |
 | `@Export(symbol: String = "", abi: String = "")` | `Func`, `Method`, `GlobalVar` | No | Exports a C ABI symbol with optional `"c"` / `"win64"` / `"sysv64"` calling convention (`SEM060` / `SEM044` / `SEM065`) |
 | `@Extern(symbol: String = "", lib: String = "", abi: String = "")` | `Func`, `Method`, `GlobalVar` | No | Declares external C symbol, library, and optional calling convention; implies `@NoGC` and caller `unsafe` |
 | `@ThreadLocal` | `GlobalVar` | No | Module-level `unsafe var` only (`SEM046`) |
@@ -1029,6 +1029,7 @@ All compiler diagnostics use pure English messages with layered diagnostic codes
 | `SEM076` | Non-exhaustive `match` |
 | `SEM077` | Stack-origin or parameter `Slice[T]` escape violation |
 | `SEM078` | `@Intrinsic` used outside `core`/`std` |
+| `SEM079` | Reference to a `@Deprecated` item escalated to an error (`level: .Error` or reached `errorSince`) |
 
 ### Appendix B.2: Warnings (`WARN0xx`) and Package Errors (`PKG0xx`)
 

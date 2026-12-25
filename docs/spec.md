@@ -772,7 +772,7 @@ AttrArg  = [ ident ":" ] Expr .
 | `@Cold` | `Func`, `Method` | 否 | 冷路径提示（默认抑制内联，与 `@Inline` 对称） |
 | `@TailRec` | `Func`, `Method` | 否 | 强制自尾递归优化：语义期校验全部自调用均在尾位置且不含 `var` 参数与 `defer`/`recover`（否则报 `SEM066`），即使 `--opt=none` 也在 IR 阶段消除为 O(1) 栈空间循环 |
 | `@Weak` | `Func`, `Method`, `GlobalVar` | 否 | 弱符号（ELF32/ELF64 裸机 `.symtab`、ELF64 `.dynsym` 与静态库 `.a` 发射 `STB_WEAK`；PE/Mach-O/WASM/JS 当前保留为元数据） |
-| `@Deprecated(message: String = "")` | `Struct`, `Enum`, `Trait`, `Func`, `Method`, `Field`, `Const`, `GlobalVar`, `TypeAlias` | 否 | 废弃标记，引用时触发 `WARN003` |
+| `@Deprecated(message: String = "", replace: String = "", since: String = "", errorSince: String = "", level: DeprecationLevel = .Warning)` | `Struct`, `Enum`, `Trait`, `Func`, `Method`, `Field`, `Const`, `GlobalVar`, `TypeAlias` | 否 | 废弃标记：默认触发 `WARN003`（附迁移建议 `help`），若 `level: .Error` 或声明包/标准库版本达到 `errorSince`（SemVer 校验）则升级为编译错误 `SEM079` |
 | `@Export(symbol: String = "", abi: String = "")` | `Func`, `Method`, `GlobalVar` | 否 | 导出 C ABI 符号，可选 `"c"` / `"win64"` / `"sysv64"` 调用约定（`SEM060` / `SEM044` / `SEM065`） |
 | `@Extern(symbol: String = "", lib: String = "", abi: String = "")` | `Func`, `Method`, `GlobalVar` | 否 | 声明外部 C 符号、链接库与可选调用约定，隐含 `@NoGC` 与调用点 `unsafe` |
 | `@ThreadLocal` | `GlobalVar` | 否 | 仅限模块顶层 `unsafe var`（`SEM046`） |
@@ -1030,6 +1030,7 @@ AttrArg       = [ ident ":" ] Expr .
 | `SEM076` | `match` 未穷尽 |
 | `SEM077` | 栈源或形参 `Slice[T]` 逃逸违规 |
 | `SEM078` | 在 `core`/`std` 之外使用 `@Intrinsic` |
+| `SEM079` | 引用了已升级为错误的 `@Deprecated` 项（`level: .Error` 或达到 `errorSince`） |
 
 ### 附录 B.2：警告（`WARN0xx`）与包管理（`PKG0xx`）
 
