@@ -85,23 +85,32 @@ struct RtNatCoro {
 	pub userTlsBuf: ?*U8
 	pub raceId: I64
 	pub raceHistory: RtSlice
+	pub lastScannedSeq: I64
 }
 
 const RUNQ_CAP: I64 = 256
 const RUNQ_MASK: I64 = 255
 
 @ReprC
-struct RtNatRunQ {
+struct RtNatP {
 	pub id: I64
 	pub head: I64
 	pub tail: I64
 	pub buf: Array[?*RtNatCoro, 256]
+	// Per-P GC mcache (exclusively owned by the M attached to this P, or flushed in STW)
+	pub localSpans: Array[?*RtGcSpan, 50]
+	pub localFreeSpans: ?*RtGcSpan
+	pub localFreeCount: I64
+	pub localAllocBytes: I64
+	pub localAllocCount: I64
+	pub padCache: Array[I64, 7]
 }
 
 @ReprC
 struct RtNatWorker {
 	pub id: I64
 	pub runqIdx: I64
+	pub gcThread: ?*RtNatThread
 	pub osHandle: ?*CVoid
 	pub parkEvent: ?*CVoid
 	pub isParked: I64
@@ -195,11 +204,13 @@ unsafe var gMainCoro: RtNatCoro = RtNatCoro{
 	userTlsBuf: .None
 	raceId: 0
 	raceHistory: RtSlice{ data: .None; len: 0 }
+	lastScannedSeq: 0
 }
 
 unsafe var gWorker0: RtNatWorker = RtNatWorker{
 	id: 0
 	runqIdx: 0
+	gcThread: .None
 	osHandle: .None
 	parkEvent: .None
 	isParked: 0
@@ -251,7 +262,7 @@ unsafe var gMainReadyCoro: ?*RtNatCoro = .None
 
 unsafe var gMainReadyFlag: I64 = 0
 
-unsafe var gRunQs: Array[RtNatRunQ, 8] = Array.Zero()
+unsafe var gRunQs: Array[RtNatP, 8] = Array.Zero()
 
 unsafe var gRunQOwnerLock: I64 = 0
 
@@ -401,7 +412,7 @@ fun PushGlobalRunQBatch(bHead: *RtNatCoro, bTail: *RtNatCoro, bCount: I64) {
 @NoGC
 fun PushLocalRunQ(runqIdx: I64, g: *RtNatCoro) {
 	unsafe {
-		let p = &gRunQs[runqIdx] as *RtNatRunQ
+		let p = &gRunQs[runqIdx] as *RtNatP
 		for true {
 			let h = LinNatAtomicLoadI64(&(*p).head)
 			let t = (*p).tail
@@ -466,7 +477,7 @@ fun PushLocalRunQBatch(runqIdx: I64, bHead: *RtNatCoro, bTail: *RtNatCoro, bCoun
 @NoGC
 fun PopLocalRunQ(runqIdx: I64) -> ?*RtNatCoro {
 	unsafe {
-		let p = &gRunQs[runqIdx] as *RtNatRunQ
+		let p = &gRunQs[runqIdx] as *RtNatP
 		for true {
 			let h = LinNatAtomicLoadI64(&(*p).head)
 			let t = (*p).tail
@@ -489,7 +500,7 @@ fun StealFromOtherRunQ(myIdx: I64) -> ?*RtNatCoro {
 		var step: I64 = 1
 		for step < np {
 			let tidx = (myIdx + step) % np
-			let p = &gRunQs[tidx] as *RtNatRunQ
+			let p = &gRunQs[tidx] as *RtNatP
 			for true {
 				let h = LinNatAtomicLoadI64(&(*p).head)
 				let t = LinNatAtomicLoadI64(&(*p).tail)
@@ -702,7 +713,7 @@ fun AcquireFreeRunQ(workerId: I64) -> I64 {
 		let np = gNumRunQs
 		var i: I64 = 0
 		for i < np {
-			if gRunQOwner[i] < 0 {
+			if gRunQOwner[i] == -1 {
 				gRunQOwner[i] = workerId
 				RtUnlock(&gRunQOwnerLock)
 				return i
@@ -758,7 +769,7 @@ fun EnsureWorkerForUnownedRunQ() {
 		var freeRq: I64 = -1
 		var pi: I64 = 0
 		for pi < gNumRunQs {
-			if gRunQOwner[pi] < 0 {
+			if gRunQOwner[pi] == -1 {
 				freeRq = pi
 				gRunQOwner[pi] = curTotal
 				break
@@ -794,13 +805,25 @@ fun SchedHasRunnableWork() -> Bool {
 		let np = gNumRunQs
 		var i: I64 = 0
 		for i < np {
-			let rq = &gRunQs[i] as *RtNatRunQ
+			let rq = &gRunQs[i] as *RtNatP
 			if LinNatAtomicLoadI64(&(*rq).head) != LinNatAtomicLoadI64(&(*rq).tail) {
 				return true
 			}
 			i += 1
 		}
 		false
+	}
+}
+
+@NoGC
+fun SchedSyncTlsP(m: *RtNatWorker) {
+	unsafe {
+		let idx = (*m).runqIdx
+		if idx >= 0 && idx < MAX_SCHED_RUNQS {
+			gTlsCurP = .Some(&gRunQs[idx] as *RtNatP)
+		} else {
+			gTlsCurP = .None
+		}
 	}
 }
 
@@ -815,11 +838,15 @@ pub fun LinSchedEnterSyscallFast() {
 			if (*m).runqIdx >= 0 && LinNatAtomicLoadI64(&(*m).isParked) == 0 {
 				if let .Some(_) = (*m).curCoro {
 					if LinNatAtomicLoadI64(&(*m).syscallState) == 0 {
+						// Detach TLS mcache pointer BEFORE exposing this M to Sysmon handoff.
+						gTlsCurP = .None
 						// Publish timestamp BEFORE flipping syscallState 0 -> 1 (CAS acts as release barrier)
 						// so sysmon never observes a stale timestamp from a previous syscall.
 						LinNatAtomicStoreI64(&(*m).syscallStartNs, LinOsNowNanos())
 						if LinNatAtomicCasI64(&(*m).syscallState, 0, 1) {
 							_ = SchedAtomicAddI64(&gInSyscallWorkers, 1)
+						} else {
+							SchedSyncTlsP(m)
 						}
 					}
 				}
@@ -838,6 +865,7 @@ pub fun LinSchedExitSyscallFast() {
 		if let .Some(m) = gTlsCurWorker {
 			if LinNatAtomicCasI64(&(*m).syscallState, 1, 0) {
 				_ = SchedAtomicAddI64(&gInSyscallWorkers, -1)
+				SchedSyncTlsP(m)
 				return
 			}
 			for LinNatAtomicLoadI64(&(*m).syscallState) == 2 {
@@ -850,6 +878,7 @@ pub fun LinSchedExitSyscallFast() {
 						(*m).runqIdx = rq
 					}
 				}
+				SchedSyncTlsP(m)
 			}
 		}
 	}
@@ -947,6 +976,7 @@ pub fun LinSchedEnterBlocking() {
 				}
 				WakeIdleWorker()
 			}
+			gTlsCurP = .None
 			let oldRq = ReleaseRunQ(m)
 			if oldRq >= 0 {
 				EnsureWorkerForUnownedRunQ()
@@ -969,6 +999,7 @@ pub fun LinSchedExitBlocking() {
 					(*m).runqIdx = rq
 				}
 			}
+			SchedSyncTlsP(m)
 		}
 	}
 }
@@ -1662,6 +1693,7 @@ fun FindRunnableCoro(m: *RtNatWorker) -> ?*RtNatCoro {
 			let rq = AcquireFreeRunQ((*m).id)
 			if rq >= 0 {
 				(*m).runqIdx = rq
+				SchedSyncTlsP(m)
 			}
 		}
 		if (*m).runqIdx >= 0 {
@@ -1786,7 +1818,9 @@ fun WorkerLoop(m: *RtNatWorker) {
 					WorkerUnparkSelf(m)
 					continue
 				}
+				let parkTh = GcEnterWorkerParked()
 				NatOsEventWaitMs(ev, waitMs as U32)
+				GcExitWorkerParked(parkTh)
 				WorkerUnparkSelf(m)
 			} else {
 				WorkerUnparkSelf(m)
@@ -1845,6 +1879,7 @@ fun NatParkOnLock(unlockPtr: ?*I64, stateAfter: I64) {
 				}
 				_ = LinNatAtomicCasI64(&(*m).syscallState, 3, 0)
 			}
+			SchedSyncTlsP(m)
 		}
 		(*m).pendingParkCoro = .Some(g)
 		(*m).pendingParkState = stateAfter
@@ -1967,7 +2002,23 @@ fun WorkerThreadEntry(arg: ?*CVoid) -> U32 {
 		gTlsCurWorker = .Some(m)
 		gTlsCurCoro = .None
 		LinNatGcEnsureThread()
+		if let .Some(th) = gTlsSelfThread {
+			(*m).gcThread = .Some(th)
+			(*th).worker = .Some(m)
+		}
+		SchedSyncTlsP(m)
 		WorkerLoop(m)
+		// Cleanly detach P, worker link, and Unix pthread destructor BEFORE marking thread exited
+		// so an in-flight STW#2 can free `th` without racing with pthread TLS destruction.
+		gTlsCurP = .None
+		_ = ReleaseRunQ(m)
+		if let .Some(th) = gTlsSelfThread {
+			(*th).worker = .None
+			(*m).gcThread = .None
+			NatOsUnregisterSelfThread()
+			gTlsSelfThread = .None
+			LinNatAtomicStoreI64(&(*th).status, TH_EXITED)
+		}
 		0 as U32
 	}
 }
@@ -2059,13 +2110,26 @@ fun EnsureSchedStarted() {
 		let nPs = SchedResolveMaxProcs()
 		gNumRunQs = nPs
 
+		// Preserve any per-P mcache spans already allocated on P[0] by the main thread before
+		// scheduler initialization; only reset runq metadata and buffers.
+		var mainOwnsP0 = true
+		let mainPRaw = LinNatAtomicLoadI64(&gMainPThreadRaw)
+		if mainPRaw != 0 {
+			if let .Some(st) = gTlsSelfThread {
+				if mainPRaw != st as I64 {
+					mainOwnsP0 = false
+				}
+			}
+		}
 		var pi: I64 = 0
 		for pi < nPs {
-			gRunQs[pi] = RtNatRunQ{
-				id: pi
-				head: 0
-				tail: 0
-				buf: Array.Zero()
+			gRunQs[pi].id = pi
+			gRunQs[pi].head = 0
+			gRunQs[pi].tail = 0
+			var bi: I64 = 0
+			for bi < RUNQ_CAP {
+				gRunQs[pi].buf[bi] = .None
+				bi += 1
 			}
 			gRunQOwner[pi] = pi
 			pi += 1
@@ -2077,7 +2141,17 @@ fun EnsureSchedStarted() {
 
 		let w0 = &gWorker0
 		(*w0).id = 0
-		(*w0).runqIdx = 0
+		if mainOwnsP0 {
+			(*w0).runqIdx = 0
+		} else {
+			gRunQOwner[0] = -2
+			(*w0).runqIdx = -1
+		}
+		if let .Some(st) = gTlsSelfThread {
+			(*w0).gcThread = .Some(st)
+			(*st).worker = .Some(w0)
+		}
+		SchedSyncTlsP(w0)
 		(*w0).parkEvent = NatOsEventCreate(false, false)
 		(*w0).isParked = 0
 		let w0Stk = match NatOsAllocVm(CORO_STACK_SIZE as CSize) {
@@ -2425,6 +2499,8 @@ pub fun LinNatGcWalkCoros() {
 			return
 		}
 		RtLock(&gAllCorosLock, RANK_ALL_COROS)
+		let scanSeq = gStwScanSeq
+		let schedReady = LinNatAtomicLoadI64(&gSchedInited) != 0
 		var gOpt = gAllCorosList
 		for true {
 			let g = match gOpt {
@@ -2444,6 +2520,14 @@ pub fun LinNatGcWalkCoros() {
 				}
 				DeferMarkCoroEntries(g)
 				if st == CORO_RUNNABLE || st == CORO_WAITING {
+					if (*g).lastScannedSeq == scanSeq {
+						RtLockAbort(
+							CStr("FATAL: GC double-scanned parked coro (status=%lld, seq=%lld)\n"),
+							st,
+							scanSeq
+						)
+					}
+					(*g).lastScannedSeq = scanSeq
 					var regs: Array[U64, 7] = Array.Zero()
 					regs[0] = (*g).ctx[0] // RBX
 					regs[1] = (*g).ctx[4] // R12
@@ -2453,6 +2537,14 @@ pub fun LinNatGcWalkCoros() {
 					regs[5] = (*g).ctx[3] // RSI
 					regs[6] = (*g).ctx[2] // RDI
 					LinNatGcWalkCtx(regs.AsPtr(), (*g).ctx[1], (*g).ctx[9])
+				} else if st == CORO_RUNNING && schedReady {
+					if (*g).lastScannedSeq != scanSeq {
+						RtLockAbort(
+							CStr("FATAL: GC missed scanning CORO_RUNNING coro (isMain=%lld, seq=%lld)\n"),
+							(*g).isMainCoro,
+							scanSeq
+						)
+					}
 				}
 			}
 			gOpt = (*g).nextAll

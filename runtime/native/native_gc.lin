@@ -258,6 +258,8 @@ const TH_STOPPED: I64 = 2
 
 const TH_EXITED: I64 = 3
 
+const TH_PARKED: I64 = 4
+
 const GC_IDLE: I64 = 0
 
 const GC_STARTING: I64 = 1
@@ -300,11 +302,8 @@ struct RtNatThread {
 	pub savedRbp: U64
 	pub savedRetPc: U64
 	pub savedRegs: Array[U64, 7]
-	pub localSpans: Array[?*RtGcSpan, 50]
-	pub localFreeSpans: ?*RtGcSpan
-	pub localFreeCount: I64
-	pub localAllocBytes: I64
-	pub localAllocCount: I64
+	pub worker: ?*RtNatWorker
+	pub lastScannedSeq: I64
 	pub wbLen: I64
 	pub wbBuf: Array[*CVoid, 256]
 	pub rtRootLen: I64
@@ -315,7 +314,14 @@ struct RtNatThread {
 unsafe var gTlsSelfThread: ?*RtNatThread = .None
 
 @ThreadLocal
+unsafe var gTlsCurP: ?*RtNatP = .None
+
+@ThreadLocal
 unsafe var gTlsIsGcWorker: I64 = 0
+
+unsafe var gMainPThreadRaw: I64 = 0
+
+unsafe var gStwScanSeq: I64 = 0
 
 @ThreadLocal
 unsafe var gTlsLockDepth: I64 = 0
@@ -1260,6 +1266,64 @@ fun GcExitBlockingManual(thOpt: ?*RtNatThread) {
 }
 
 @NoGC
+fun GcEnterWorkerParked() -> ?*RtNatThread {
+	unsafe {
+		if gTlsIsGcWorker != 0 {
+			return .None
+		}
+		if gTlsLockDepth > 0 {
+			RtLockAbort(
+				CStr("FATAL: GcEnterWorkerParked while holding runtime lock (depth=%lld, topRank=%lld)\n"),
+				gTlsLockDepth,
+				gTlsLockRanks[gTlsLockStackLen - 1]
+			)
+		}
+		let th = match gTlsSelfThread {
+			.Some(p) => p
+			.None => return .None
+		}
+		if (*th).inGcStop != 0 || LinNatAtomicLoadI64(&(*th).status) != TH_RUNNING {
+			return .None
+		}
+		(*th).savedRbp = 0 as U64
+		(*th).savedRetPc = 0 as U64
+		LinNatAtomicStoreI64(&(*th).status, TH_PARKED)
+		.Some(th)
+	}
+}
+
+@NoGC
+fun GcExitWorkerParked(thOpt: ?*RtNatThread) {
+	unsafe {
+		let th = match thOpt {
+			.Some(p) => p
+			.None => return
+		}
+		if (*th).inGcStop != 0 {
+			return
+		}
+		// Full-barrier CAS (StoreLoad) paired with RequestStwAndWakePoller's CAS on gStwRequested
+		// prevents reordering status=TH_RUNNING past load(gStwRequested).
+		if !LinNatAtomicCasI64(&(*th).status, TH_PARKED, TH_RUNNING) {
+			LinNatAtomicStoreI64(&(*th).status, TH_RUNNING)
+		}
+		if LinNatAtomicLoadI64(&gStwRequested) != 0 {
+			(*th).inGcStop = 1
+			LinNatAtomicStoreI64(&(*th).status, TH_STOPPED)
+			for LinNatAtomicLoadI64(&gStwRequested) != 0 {
+				if let .Some(ev) = gStwResumeEvent {
+					NatOsEventWaitMs(ev, 5 as U32)
+				} else {
+					NatOsYield()
+				}
+			}
+			LinNatAtomicStoreI64(&(*th).status, TH_RUNNING)
+			(*th).inGcStop = 0
+		}
+	}
+}
+
+@NoGC
 fun ElemShiftFor(sz: I64) -> I32 {
 	if sz > 0 && (sz & sz - 1) == 0 {
 		CtzU64(sz as U64) as I32
@@ -2053,6 +2117,11 @@ fun EnsureThreadRegistered() -> ?*RtNatThread {
 		gThreadList = .Some(th)
 		RtUnlock(&gThreadListLock)
 		gTlsSelfThread = .Some(th)
+		// Attach P[0] to the initial main thread so single-threaded programs (which never
+		// invoke EnsureSchedStarted) still get lock-free per-P mcache allocation.
+		if LinNatAtomicLoadI64(&gSchedInited) == 0 && LinNatAtomicCasI64(&gMainPThreadRaw, 0, th as I64) {
+			gTlsCurP = .Some(&gRunQs[0] as *RtNatP)
+		}
 		.Some(th)
 	}
 }
@@ -2869,9 +2938,12 @@ pub fun LinProfGcStats(out: *I64) {
 		RtLock(&gGcAllocLock, RANK_GC_ALLOC)
 		var localBytes: I64 = 0
 		var localCount: I64 = 0
-		if let .Some(th) = gTlsSelfThread {
-			localBytes = (*th).localAllocBytes
-			localCount = (*th).localAllocCount
+		var pi: I64 = 0
+		for pi < MAX_SCHED_RUNQS {
+			let p = &gRunQs[pi] as *RtNatP
+			localBytes += LinNatAtomicLoadI64(&(*p).localAllocBytes)
+			localCount += LinNatAtomicLoadI64(&(*p).localAllocCount)
+			pi += 1
 		}
 		*(out + 0) = gGcLiveBytes as I64
 		*(out + 1) = gGcLiveCount as I64
@@ -2944,37 +3016,32 @@ fun SweepAllSpansLocked() {
 		// stale shadow-table entries on freed addresses never false-positive on reuse.
 		LinRaceSync()
 		let tSweep0 = LinOsNowNanos()
-		RtLock(&gThreadListLock, RANK_THREAD_LIST)
-		var cthOpt = gThreadList
-		for true {
-			let cth = match cthOpt {
-				.Some(p) => p
-				.None => break
-			}
-			gGcTotalAllocBytes += (*cth).localAllocBytes
-			gGcTotalAllocCount += (*cth).localAllocCount
-			(*cth).localAllocBytes = 0
-			(*cth).localAllocCount = 0
+		var pi: I64 = 0
+		for pi < MAX_SCHED_RUNQS {
+			let p = &gRunQs[pi] as *RtNatP
+			gGcTotalAllocBytes += (*p).localAllocBytes
+			gGcTotalAllocCount += (*p).localAllocCount
+			(*p).localAllocBytes = 0
+			(*p).localAllocCount = 0
 			var lci: I64 = 0
 			for lci < 50 {
-				(*cth).localSpans[lci] = .None
+				(*p).localSpans[lci] = .None
 				lci += 1
 			}
-			var lfs = (*cth).localFreeSpans
+			var lfs = (*p).localFreeSpans
 			for true {
 				let sp = match lfs {
-					.Some(p) => p
+					.Some(spPtr) => spPtr
 					.None => break
 				}
 				lfs = (*sp).classNext
 				(*sp).classNext = gFreeSpans
 				gFreeSpans = .Some(sp)
 			}
-			(*cth).localFreeSpans = .None
-			(*cth).localFreeCount = 0
-			cthOpt = (*cth).next
+			(*p).localFreeSpans = .None
+			(*p).localFreeCount = 0
+			pi += 1
 		}
-		RtUnlock(&gThreadListLock)
 		var prev: ?*RtGcSpan = .None
 		var curOpt = gAllSpans
 		var keptBytes: I64 = 0
@@ -3062,7 +3129,7 @@ fun SweepAllSpansLocked() {
 @NoGC
 fun WaitAndScanAllOtherThreads(selfTh: ?*RtNatThread, phaseKind: I64) {
 	unsafe {
-		// Phase 1: wait for all registered threads to reach TH_STOPPED / TH_SYSCALL / TH_EXITED
+		// Phase 1: wait for all registered threads to reach TH_STOPPED / TH_SYSCALL / TH_PARKED / TH_EXITED
 		// without holding gThreadListLock across NatOsYield(), avoiding lock inversion with
 		// EnsureThreadRegistered(). Exit loop with gThreadListLock held for Phase 2.
 		for true {
@@ -3082,7 +3149,8 @@ fun WaitAndScanAllOtherThreads(selfTh: ?*RtNatThread, phaseKind: I64) {
 					}
 				}
 				let st = LinNatAtomicLoadI64(&(*th).status)
-				if st != TH_STOPPED && st != TH_SYSCALL && st != TH_EXITED && !NatOsCheckThreadExited(th) {
+				if st != TH_STOPPED && st != TH_SYSCALL && st != TH_PARKED && st != TH_EXITED &&
+						!NatOsCheckThreadExited(th) {
 					allReady = false
 					break
 				}
@@ -3094,10 +3162,10 @@ fun WaitAndScanAllOtherThreads(selfTh: ?*RtNatThread, phaseKind: I64) {
 			RtUnlock(&gThreadListLock)
 			NatOsYield()
 		}
-		// Phase 2: unlink exited threads and scan stack roots under the held gThreadListLock.
+		// Phase 2: unlink exited threads, verify TH_PARKED idle workers, and single-scan live stacks.
+		let scanSeq = gStwScanSeq
 		var prevTh: ?*RtNatThread = .None
 		var thOpt = gThreadList
-		var orphanedFree: ?*RtGcSpan = .None
 		for true {
 			let th = match thOpt {
 				.Some(p) => p
@@ -3118,46 +3186,73 @@ fun WaitAndScanAllOtherThreads(selfTh: ?*RtNatThread, phaseKind: I64) {
 				} else {
 					gThreadList = nxt
 				}
-				var lfs = (*th).localFreeSpans
-				for true {
-					let sp = match lfs {
-						.Some(p) => p
-						.None => break
+				// Release reserved P[0] if an external main-P host thread exited.
+				if LinNatAtomicLoadI64(&gMainPThreadRaw) == th as I64 {
+					_ = LinNatAtomicCasI64(&gMainPThreadRaw, th as I64, 0)
+					RtLock(&gRunQOwnerLock, RANK_RUNQ_OWNER)
+					if gRunQOwner[0] == -2 {
+						gRunQOwner[0] = -1
 					}
-					lfs = (*sp).classNext
-					(*sp).classNext = orphanedFree
-					orphanedFree = .Some(sp)
+					RtUnlock(&gRunQOwnerLock)
 				}
-				(*th).localFreeSpans = .None
-				(*th).localFreeCount = 0
+				// Detach worker link and retire gMainCoro if a shared-lib host thread exits.
+				if let .Some(w) = (*th).worker {
+					(*w).gcThread = .None
+					(*th).worker = .None
+					if let .Some(cg) = (*w).curCoro {
+						if (*cg).isMainCoro != 0 {
+							(*w).curCoro = .None
+							LinNatAtomicStoreI64(&(*cg).status, CORO_DEAD)
+						}
+					}
+				}
 				FlushThreadWbBuf(th)
 				NatOsCloseThreadHandle(th)
 				c_free(th as *CVoid)
 				thOpt = nxt
 				continue
 			}
+			if st == TH_PARKED {
+				if let .Some(w) = (*th).worker {
+					if let .Some(_) = (*w).curCoro {
+						RtLockAbort(
+							CStr("FATAL: TH_PARKED worker %lld has active curCoro during STW (seq=%lld)\n"),
+							(*w).id,
+							scanSeq
+						)
+					}
+				}
+				prevTh = .Some(th)
+				thOpt = nxt
+				continue
+			}
 			if phaseKind == 1 {
+				if (*th).lastScannedSeq == scanSeq {
+					RtLockAbort(
+						CStr("FATAL: GC double-scanned thread tid=%lld (seq=%lld)\n"),
+						(*th).tid as I64,
+						scanSeq
+					)
+				}
+				(*th).lastScannedSeq = scanSeq
+				if let .Some(w) = (*th).worker {
+					if let .Some(cg) = (*w).curCoro {
+						if (*cg).lastScannedSeq == scanSeq {
+							RtLockAbort(
+								CStr("FATAL: GC double-scanned running coro on worker %lld (seq=%lld)\n"),
+								(*w).id,
+								scanSeq
+							)
+						}
+						(*cg).lastScannedSeq = scanSeq
+					}
+				}
 				GcWalkStackRoots(&(*th).savedRegs[0], (*th).savedRbp, (*th).savedRetPc)
 			}
 			prevTh = .Some(th)
 			thOpt = nxt
 		}
 		RtUnlock(&gThreadListLock)
-		if let .Some(_) = orphanedFree {
-			// Already inside STW (all other mutators stopped); return orphaned free spans under Layer-0 lock.
-			RtLock(&gGcAllocLock, RANK_GC_ALLOC)
-			var lfs = orphanedFree
-			for true {
-				let sp = match lfs {
-					.Some(p) => p
-					.None => break
-				}
-				lfs = (*sp).classNext
-				(*sp).classNext = gFreeSpans
-				gFreeSpans = .Some(sp)
-			}
-			RtUnlock(&gGcAllocLock)
-		}
 	}
 }
 
@@ -3206,6 +3301,30 @@ fun RequestStwAndWakePoller() {
 }
 
 @NoGC
+fun StampSelfScanned(selfTh: ?*RtNatThread, scanSeq: I64) {
+	unsafe {
+		if let .Some(st) = selfTh {
+			if (*st).lastScannedSeq == scanSeq {
+				RtLockAbort(CStr("FATAL: GC double-scanned self thread (seq=%lld)\n"), scanSeq, 0)
+			}
+			(*st).lastScannedSeq = scanSeq
+			if let .Some(w) = (*st).worker {
+				if let .Some(cg) = (*w).curCoro {
+					if (*cg).lastScannedSeq == scanSeq {
+						RtLockAbort(
+							CStr("FATAL: GC double-scanned running coro on self worker %lld (seq=%lld)\n"),
+							(*w).id,
+							scanSeq
+						)
+					}
+					(*cg).lastScannedSeq = scanSeq
+				}
+			}
+		}
+	}
+}
+
+@NoGC
 fun StwSyncCollectCb(regsPtr: *U64, startRbp: U64, startRetPc: U64) {
 	unsafe {
 		let selfTh = gTlsSelfThread
@@ -3221,6 +3340,8 @@ fun StwSyncCollectCb(regsPtr: *U64, startRbp: U64, startRetPc: U64) {
 		LinNatAtomicStoreI64(&gStwPhaseKind, 1)
 		RequestStwAndWakePoller()
 
+		gStwScanSeq += 1
+		StampSelfScanned(selfTh, gStwScanSeq)
 		GcWalkStackRoots(regsPtr, startRbp, startRetPc)
 		DeferMarkGcEntries()
 		WaitAndScanAllOtherThreads(selfTh, 1)
@@ -3261,6 +3382,8 @@ fun StwStartConcurrentCb(regsPtr: *U64, startRbp: U64, startRetPc: U64) {
 		// a black object and store a white pointer into it before __lin_gc_wb_enabled == 1.
 		RequestStwAndWakePoller()
 
+		gStwScanSeq += 1
+		StampSelfScanned(selfTh, gStwScanSeq)
 		GcWalkStackRoots(regsPtr, startRbp, startRetPc)
 		DeferMarkGcEntries()
 		WaitAndScanAllOtherThreads(selfTh, 1)
@@ -3297,6 +3420,7 @@ fun StwMarkTerminationAndSweep() {
 		LinNatAtomicStoreI64(&gStwPhaseKind, 2)
 		RequestStwAndWakePoller()
 
+		gStwScanSeq += 1
 		WaitAndScanAllOtherThreads(.None, 1)
 		FlushAllThreadsWbBufs()
 		LinNatGcWalkCoros()
@@ -3705,17 +3829,17 @@ fun GcMaybeTriggerBeforeAlloc(estBytes: I64) {
 		if psz <= 0 {
 			psz = 1
 		}
-		if let .Some(th) = gTlsSelfThread {
-			if (*th).localAllocBytes >= 65536 || (psz >= 16384 && (*th).localAllocBytes > 0) {
-				let ab = (*th).localAllocBytes
-				let ac = (*th).localAllocCount
-				(*th).localAllocBytes = 0
-				(*th).localAllocCount = 0
+		if let .Some(p) = gTlsCurP {
+			if (*p).localAllocBytes >= 65536 || (psz >= 16384 && (*p).localAllocBytes > 0) {
+				let ab = (*p).localAllocBytes
+				let ac = (*p).localAllocCount
 				RtLock(&gGcAllocLock, RANK_GC_ALLOC)
 				gGcLiveBytes = (gGcLiveBytes as I64 + ab) as CSize
 				gGcLiveCount = (gGcLiveCount as I64 + ac) as CSize
 				gGcTotalAllocBytes += ab
 				gGcTotalAllocCount += ac
+				(*p).localAllocBytes = 0
+				(*p).localAllocCount = 0
 				RtUnlock(&gGcAllocLock)
 			}
 		}
@@ -3751,23 +3875,23 @@ fun GcAllocRaw(desc: *RtTypeDesc, payloadSize: CSize) -> *CVoid {
 		if psz <= 0 {
 			psz = 1
 		}
-		// Fast path: thread-local mcache allocation with zero FFI / lock overhead
+		// Fast path: per-P mcache allocation with zero FFI / lock overhead
 		if gHeapProfEnabled == 0 && psz <= 256 && gStwRequested == 0 {
-			if let .Some(th) = gTlsSelfThread {
-				if (*th).localAllocBytes < 65536 {
+			if let .Some(p) = gTlsCurP {
+				if (*p).localAllocBytes < 65536 {
 					let sc = SizeClassFor(psz)
 					if sc >= 0 {
 						let noScan = !DescNeedsScan(desc)
 						let cIdx = sc * 2 + (if noScan { 1 } else { 0 })
-						if let .Some(lsp) = (*th).localSpans[cIdx] {
+						if let .Some(lsp) = (*p).localSpans[cIdx] {
 							if (*lsp).freeCount > 0 {
 								if let .Some(outPtr) = SpanAllocSlot(lsp, desc) {
-									(*th).localAllocBytes += (*lsp).elemSize
-									(*th).localAllocCount += 1
+									(*p).localAllocBytes += (*lsp).elemSize
+									(*p).localAllocCount += 1
 									return outPtr
 								}
 							}
-							(*th).localSpans[cIdx] = .None
+							(*p).localSpans[cIdx] = .None
 						}
 					}
 				}
@@ -3777,31 +3901,31 @@ fun GcAllocRaw(desc: *RtTypeDesc, payloadSize: CSize) -> *CVoid {
 
 		let sc = SizeClassFor(psz)
 		if sc >= 0 && gHeapProfEnabled == 0 {
-			if let .Some(th) = gTlsSelfThread {
+			if let .Some(p) = gTlsCurP {
 				let noScan = !DescNeedsScan(desc)
 				let cIdx = sc * 2 + (if noScan { 1 } else { 0 })
-				if let .Some(lsp) = (*th).localSpans[cIdx] {
+				if let .Some(lsp) = (*p).localSpans[cIdx] {
 					if (*lsp).freeCount > 0 {
 						if let .Some(outPtr) = SpanAllocSlot(lsp, desc) {
-							(*th).localAllocBytes += (*lsp).elemSize
-							(*th).localAllocCount += 1
+							(*p).localAllocBytes += (*lsp).elemSize
+							(*p).localAllocCount += 1
 							return outPtr
 						}
 					}
-					(*th).localSpans[cIdx] = .None
+					(*p).localSpans[cIdx] = .None
 				}
 				if gStwRequested == 0 {
-					if let .Some(f) = (*th).localFreeSpans {
-						(*th).localFreeSpans = (*f).classNext
-						(*th).localFreeCount -= 1
+					if let .Some(f) = (*p).localFreeSpans {
+						(*p).localFreeSpans = (*f).classNext
+						(*p).localFreeCount -= 1
 						(*f).classNext = .None
 						PrepareSpanForClassLocal(f, sc, noScan)
 						if let .Some(outPtr) = SpanAllocSlot(f, desc) {
 							if (*f).freeCount > 0 {
-								(*th).localSpans[cIdx] = .Some(f)
+								(*p).localSpans[cIdx] = .Some(f)
 							}
-							(*th).localAllocBytes += (*f).elemSize
-							(*th).localAllocCount += 1
+							(*p).localAllocBytes += (*f).elemSize
+							(*p).localAllocCount += 1
 							return outPtr
 						}
 					}
@@ -3897,8 +4021,8 @@ fun GcAllocRaw(desc: *RtTypeDesc, payloadSize: CSize) -> *CVoid {
 				(*f).classNext = .None
 				PrepareSpanForClass(f, sc, noScan)
 				if gHeapProfEnabled == 0 {
-					if let .Some(th) = gTlsSelfThread {
-						for (*th).localFreeCount < 4 {
+					if let .Some(p) = gTlsCurP {
+						for (*p).localFreeCount < 4 {
 							match gFreeSpans {
 								.None => RefillFreeSpans()
 								.Some(_) => {}
@@ -3908,9 +4032,9 @@ fun GcAllocRaw(desc: *RtTypeDesc, payloadSize: CSize) -> *CVoid {
 								.None => break
 							}
 							gFreeSpans = (*extra).classNext
-							(*extra).classNext = (*th).localFreeSpans
-							(*th).localFreeSpans = .Some(extra)
-							(*th).localFreeCount += 1
+							(*extra).classNext = (*p).localFreeSpans
+							(*p).localFreeSpans = .Some(extra)
+							(*p).localFreeCount += 1
 						}
 					}
 				}
@@ -3925,12 +4049,12 @@ fun GcAllocRaw(desc: *RtTypeDesc, payloadSize: CSize) -> *CVoid {
 			}
 		}
 		if gHeapProfEnabled == 0 {
-			if let .Some(th) = gTlsSelfThread {
+			if let .Some(p) = gTlsCurP {
 				UnlinkClassSpan(sp, cIdx)
 				if (*sp).freeCount > 0 {
-					(*th).localSpans[cIdx] = .Some(sp)
+					(*p).localSpans[cIdx] = .Some(sp)
 				} else {
-					(*th).localSpans[cIdx] = .None
+					(*p).localSpans[cIdx] = .None
 				}
 			} else if (*sp).freeCount <= 0 {
 				UnlinkClassSpan(sp, cIdx)
@@ -3961,8 +4085,8 @@ pub fun LinGcAlloc(desc: *RtTypeDesc) -> *CVoid {
 			sz = 1
 		}
 		if gHeapProfEnabled == 0 && sz <= 128 && gStwRequested == 0 {
-			if let .Some(th) = gTlsSelfThread {
-				if (*th).localAllocBytes < 65536 {
+			if let .Some(p) = gTlsCurP {
+				if (*p).localAllocBytes < 65536 {
 					let sc = (sz - 1) >> 4
 					let noScan = (*desc).ptrCount as I64 == 0 &&
 						(match (*desc).trace {
@@ -3970,7 +4094,7 @@ pub fun LinGcAlloc(desc: *RtTypeDesc) -> *CVoid {
 						_ => false
 					})
 					let cIdx = sc * 2 + (if noScan { 1 } else { 0 })
-					if let .Some(lsp) = (*th).localSpans[cIdx] {
+					if let .Some(lsp) = (*p).localSpans[cIdx] {
 						let bIdx = (*lsp).bumpCursor
 						if bIdx < (*lsp).numElems {
 							(*lsp).bumpCursor = bIdx + 1
@@ -4007,8 +4131,8 @@ pub fun LinGcAlloc(desc: *RtTypeDesc) -> *CVoid {
 							} else {
 								(*lsp).allocBits[w] = (*lsp).allocBits[w] | bitMask
 							}
-							(*th).localAllocBytes += esz
-							(*th).localAllocCount += 1
+							(*p).localAllocBytes += esz
+							(*p).localAllocCount += 1
 							return ptr
 						}
 					}
@@ -4084,6 +4208,22 @@ pub fun LinGcShutdown() {
 		}
 		gThreadList = .None
 		gTlsSelfThread = .None
+		gTlsCurP = .None
+		LinNatAtomicStoreI64(&gMainPThreadRaw, 0)
+		var rpi: I64 = 0
+		for rpi < MAX_SCHED_RUNQS {
+			let rp = &gRunQs[rpi] as *RtNatP
+			var lci: I64 = 0
+			for lci < 50 {
+				(*rp).localSpans[lci] = .None
+				lci += 1
+			}
+			(*rp).localFreeSpans = .None
+			(*rp).localFreeCount = 0
+			(*rp).localAllocBytes = 0
+			(*rp).localAllocCount = 0
+			rpi += 1
+		}
 		var spOpt = gAllSpans
 		for true {
 			let sp = match spOpt {
