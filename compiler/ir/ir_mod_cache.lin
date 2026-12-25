@@ -1,0 +1,1525 @@
+// Module-level incremental IR cache (.lir, magic LINIR006):
+// - Dual-fingerprint invalidation: Global API Hash (all decls/types/consts/traits/generic templates,
+//   excluding non-generic function bodies) + per-module Body Hash (raw source + @Embed files).
+// - Symbolic layout ID serialization so cached IrFuncs remain valid even when layout IDs shift.
+// - Pure in-memory codec + hasher (OS/FS I/O is isolated in ir_host_io.lin / ir_host_no_io.lin).
+
+import std.hash
+import syntax
+import sem
+
+const MOD_IR_MAGIC_0: U8 = 76 // 'L'
+const MOD_IR_MAGIC_1: U8 = 73 // 'I'
+const MOD_IR_MAGIC_2: U8 = 78 // 'N'
+const MOD_IR_MAGIC_3: U8 = 73 // 'I'
+const MOD_IR_MAGIC_4: U8 = 82 // 'R'
+const MOD_IR_MAGIC_5: U8 = 48 // '0'
+const MOD_IR_MAGIC_6: U8 = 48 // '0'
+const MOD_IR_MAGIC_7: U8 = 54 // '6'
+
+struct IrModHasher {
+	pub inner: hash.FastHasher128
+}
+
+def IrModHasher {
+	pub fun New() -> IrModHasher {
+		IrModHasher{ inner: hash.FastHasher128.New() }
+	}
+
+	pub fun FeedU8(var self, b: U8) {
+		self.inner.FeedU8(b)
+	}
+
+	pub fun FeedI64(var self, x: I64) {
+		self.inner.FeedI64(x)
+	}
+
+	pub fun FeedBool(var self, b: Bool) {
+		self.inner.FeedBool(b)
+	}
+
+	pub fun FeedStr(var self, s: String) {
+		self.inner.FeedStr(s)
+	}
+
+	pub fun FeedStrList(var self, xs: List[String]) {
+		self.inner.FeedStrList(xs)
+	}
+
+	pub fun Hex(self) -> String {
+		self.inner.Hex()
+	}
+}
+
+fun IrHashTypeNode(var h: IrModHasher, t: ^syntax.TypeNode) {
+	match *t {
+		.Named(nm, args) => {
+			h.FeedU8(1u8)
+			h.FeedStr(nm)
+			h.FeedI64(args.Len())
+			for a in args {
+				IrHashTypeNode(var h, a)
+			}
+		}
+		.Ref(inner) => {
+			h.FeedU8(2u8)
+			IrHashTypeNode(var h, inner)
+		}
+		.Ptr(inner) => {
+			h.FeedU8(3u8)
+			IrHashTypeNode(var h, inner)
+		}
+		.Optional(inner) => {
+			h.FeedU8(4u8)
+			IrHashTypeNode(var h, inner)
+		}
+		.Result(okT, errT) => {
+			h.FeedU8(5u8)
+			IrHashTypeNode(var h, okT)
+			IrHashTypeNode(var h, errT)
+		}
+		.Dyn(nm, args) => {
+			h.FeedU8(6u8)
+			h.FeedStr(nm)
+			h.FeedI64(args.Len())
+			for a in args {
+				IrHashTypeNode(var h, a)
+			}
+		}
+		.Func(ps, vs, rt) => {
+			h.FeedU8(7u8)
+			h.FeedI64(ps.Len())
+			for p in ps {
+				IrHashTypeNode(var h, p)
+			}
+			h.FeedI64(vs.Len())
+			for v in vs {
+				h.FeedBool(v)
+			}
+			IrHashTypeNode(var h, rt)
+		}
+		.AnonStruct(isN, nms, ts) => {
+			h.FeedU8(8u8)
+			h.FeedBool(isN)
+			h.FeedStrList(nms)
+			h.FeedI64(ts.Len())
+			for ft in ts {
+				IrHashTypeNode(var h, ft)
+			}
+		}
+		.ConstExpr(ex) => {
+			h.FeedU8(9u8)
+			IrHashExpr(var h, ex)
+		}
+	}
+}
+
+fun IrHashAttrs(var h: IrModHasher, attrs: List[syntax.AttrNode]) {
+	h.FeedI64(attrs.Len())
+	for a in attrs {
+		h.FeedStr(a.modAlias)
+		h.FeedStr(a.name)
+		h.FeedI64(a.args.Len())
+		for arg in a.args {
+			h.FeedStr(arg.name)
+			IrHashExpr(var h, arg.value)
+		}
+	}
+}
+
+fun IrHashPattern(var h: IrModHasher, p: ^syntax.PatternNode) {
+	match *p {
+		.Wildcard => h.FeedU8(1u8)
+		.Ident(nm) => {
+			h.FeedU8(2u8)
+			h.FeedStr(nm)
+		}
+		.Lit(ex) => {
+			h.FeedU8(3u8)
+			IrHashExpr(var h, ex)
+		}
+		.Variant(en, vn, sub) => {
+			h.FeedU8(4u8)
+			h.FeedStr(en)
+			h.FeedStr(vn)
+			h.FeedI64(sub.Len())
+			for s in sub {
+				IrHashPattern(var h, s)
+			}
+		}
+		.VariantNamed(en, vn, nms, sub) => {
+			h.FeedU8(5u8)
+			h.FeedStr(en)
+			h.FeedStr(vn)
+			h.FeedStrList(nms)
+			h.FeedI64(sub.Len())
+			for s in sub {
+				IrHashPattern(var h, s)
+			}
+		}
+		.Tuple(sub, rest) => {
+			h.FeedU8(6u8)
+			h.FeedBool(rest)
+			h.FeedI64(sub.Len())
+			for s in sub {
+				IrHashPattern(var h, s)
+			}
+		}
+		.Struct(nms, sub, rest) => {
+			h.FeedU8(7u8)
+			h.FeedBool(rest)
+			h.FeedStrList(nms)
+			h.FeedI64(sub.Len())
+			for s in sub {
+				IrHashPattern(var h, s)
+			}
+		}
+		.Seq(sub, hasR, rName) => {
+			h.FeedU8(8u8)
+			h.FeedBool(hasR)
+			h.FeedStr(rName)
+			h.FeedI64(sub.Len())
+			for s in sub {
+				IrHashPattern(var h, s)
+			}
+		}
+		.Or(sub) => {
+			h.FeedU8(9u8)
+			h.FeedI64(sub.Len())
+			for s in sub {
+				IrHashPattern(var h, s)
+			}
+		}
+	}
+}
+
+fun IrHashStmt(var h: IrModHasher, st: ^syntax.StmtNode) {
+	match *st {
+		.Binding(isVar, nm, hasT, t, val) => {
+			h.FeedU8(1u8)
+			h.FeedBool(isVar)
+			h.FeedStr(nm)
+			h.FeedBool(hasT)
+			if hasT {
+				IrHashTypeNode(var h, t)
+			}
+			IrHashExpr(var h, val)
+		}
+		.Destruct(pat, val) => {
+			h.FeedU8(2u8)
+			IrHashPattern(var h, pat)
+			IrHashExpr(var h, val)
+		}
+		.Const(nm, hasT, t, val) => {
+			h.FeedU8(3u8)
+			h.FeedStr(nm)
+			h.FeedBool(hasT)
+			if hasT {
+				IrHashTypeNode(var h, t)
+			}
+			IrHashExpr(var h, val)
+		}
+		.Discard(ex) => {
+			h.FeedU8(4u8)
+			IrHashExpr(var h, ex)
+		}
+		.Assign(op, lhs, rhs) => {
+			h.FeedU8(5u8)
+			h.FeedStr(op)
+			IrHashExpr(var h, lhs)
+			IrHashExpr(var h, rhs)
+		}
+		.Return(hasV, ex) => {
+			h.FeedU8(6u8)
+			h.FeedBool(hasV)
+			if hasV {
+				IrHashExpr(var h, ex)
+			}
+		}
+		.Break(lbl) => {
+			h.FeedU8(7u8)
+			h.FeedStr(lbl)
+		}
+		.Continue(lbl) => {
+			h.FeedU8(8u8)
+			h.FeedStr(lbl)
+		}
+		.Defer(ex) => {
+			h.FeedU8(9u8)
+			IrHashExpr(var h, ex)
+		}
+		.Expr(ex) => {
+			h.FeedU8(10u8)
+			IrHashExpr(var h, ex)
+		}
+		.LineMark(_, _) => {
+			// Line numbers do not affect semantic API of generic templates/consts
+		}
+	}
+}
+
+fun IrHashExpr(var h: IrModHasher, e: ^syntax.ExprNode) {
+	match (*e).kind {
+		.IntLit(a, b, c) => {
+			h.FeedU8(1u8)
+			h.FeedStr(a)
+			h.FeedStr(b)
+			h.FeedStr(c)
+		}
+		.FloatLit(a, b, c) => {
+			h.FeedU8(2u8)
+			h.FeedStr(a)
+			h.FeedStr(b)
+			h.FeedStr(c)
+		}
+		.StrLit(s) => {
+			h.FeedU8(3u8)
+			h.FeedStr(s)
+		}
+		.ByteLit(a, b) => {
+			h.FeedU8(4u8)
+			h.FeedStr(a)
+			h.FeedStr(b)
+		}
+		.ByteStrLit(a, b) => {
+			h.FeedU8(5u8)
+			h.FeedStr(a)
+			h.FeedStr(b)
+		}
+		.StrInterp(parts, exprs) => {
+			h.FeedU8(6u8)
+			h.FeedStrList(parts)
+			h.FeedI64(exprs.Len())
+			for x in exprs {
+				IrHashExpr(var h, x)
+			}
+		}
+		.CharLit(s) => {
+			h.FeedU8(7u8)
+			h.FeedStr(s)
+		}
+		.BoolLit(b) => {
+			h.FeedU8(8u8)
+			h.FeedBool(b)
+		}
+		.Ident(nm) => {
+			h.FeedU8(9u8)
+			h.FeedStr(nm)
+		}
+		.Unary(op, x) => {
+			h.FeedU8(10u8)
+			h.FeedStr(op)
+			IrHashExpr(var h, x)
+		}
+		.Binary(op, l, r) => {
+			h.FeedU8(11u8)
+			h.FeedStr(op)
+			IrHashExpr(var h, l)
+			IrHashExpr(var h, r)
+		}
+		.Cast(x, t) => {
+			h.FeedU8(12u8)
+			IrHashExpr(var h, x)
+			IrHashTypeNode(var h, t)
+		}
+		.Field(x, m) => {
+			h.FeedU8(13u8)
+			IrHashExpr(var h, x)
+			h.FeedStr(m)
+		}
+		.OptField(x, m) => {
+			h.FeedU8(14u8)
+			IrHashExpr(var h, x)
+			h.FeedStr(m)
+		}
+		.GenericRef(x, ts) => {
+			h.FeedU8(15u8)
+			IrHashExpr(var h, x)
+			h.FeedI64(ts.Len())
+			for t in ts {
+				IrHashTypeNode(var h, t)
+			}
+		}
+		.Index(a, b) => {
+			h.FeedU8(16u8)
+			IrHashExpr(var h, a)
+			IrHashExpr(var h, b)
+		}
+		.OptIndex(a, b) => {
+			h.FeedU8(17u8)
+			IrHashExpr(var h, a)
+			IrHashExpr(var h, b)
+		}
+		.Slice(b, hs, s, he, en, inc) => {
+			h.FeedU8(18u8)
+			IrHashExpr(var h, b)
+			h.FeedBool(hs)
+			if hs {
+				IrHashExpr(var h, s)
+			}
+			h.FeedBool(he)
+			if he {
+				IrHashExpr(var h, en)
+			}
+			h.FeedBool(inc)
+		}
+		.OptSlice(b, hs, s, he, en, inc) => {
+			h.FeedU8(19u8)
+			IrHashExpr(var h, b)
+			h.FeedBool(hs)
+			if hs {
+				IrHashExpr(var h, s)
+			}
+			h.FeedBool(he)
+			if he {
+				IrHashExpr(var h, en)
+			}
+			h.FeedBool(inc)
+		}
+		.NullCoalesce(a, b) => {
+			h.FeedU8(20u8)
+			IrHashExpr(var h, a)
+			IrHashExpr(var h, b)
+		}
+		.Try(x) => {
+			h.FeedU8(21u8)
+			IrHashExpr(var h, x)
+		}
+		.Return(hv, x) => {
+			h.FeedU8(22u8)
+			h.FeedBool(hv)
+			if hv {
+				IrHashExpr(var h, x)
+			}
+		}
+		.Break(lbl) => {
+			h.FeedU8(23u8)
+			h.FeedStr(lbl)
+		}
+		.Continue(lbl) => {
+			h.FeedU8(24u8)
+			h.FeedStr(lbl)
+		}
+		.Call(cal, ts, args) => {
+			h.FeedU8(25u8)
+			IrHashExpr(var h, cal)
+			h.FeedI64(ts.Len())
+			for t in ts {
+				IrHashTypeNode(var h, t)
+			}
+			h.FeedI64(args.Len())
+			for a in args {
+				IrHashExpr(var h, a)
+			}
+		}
+		.StructLit(nm, ts, flds) => {
+			h.FeedU8(26u8)
+			h.FeedStr(nm)
+			h.FeedI64(ts.Len())
+			for t in ts {
+				IrHashTypeNode(var h, t)
+			}
+			h.FeedI64(flds.Len())
+			for fl in flds {
+				h.FeedStr(fl.name)
+				IrHashExpr(var h, fl.value)
+			}
+		}
+		.VariantStructLit(en, vn, ts, flds) => {
+			h.FeedU8(27u8)
+			h.FeedStr(en)
+			h.FeedStr(vn)
+			h.FeedI64(ts.Len())
+			for t in ts {
+				IrHashTypeNode(var h, t)
+			}
+			h.FeedI64(flds.Len())
+			for fl in flds {
+				h.FeedStr(fl.name)
+				IrHashExpr(var h, fl.value)
+			}
+		}
+		.ImplicitVariant(vn, posArgs, flds, isStruct) => {
+			h.FeedU8(28u8)
+			h.FeedStr(vn)
+			h.FeedBool(isStruct)
+			h.FeedI64(posArgs.Len())
+			for a in posArgs {
+				IrHashExpr(var h, a)
+			}
+			h.FeedI64(flds.Len())
+			for fl in flds {
+				h.FeedStr(fl.name)
+				IrHashExpr(var h, fl.value)
+			}
+		}
+		.ListLit(xs) => {
+			h.FeedU8(29u8)
+			h.FeedI64(xs.Len())
+			for x in xs {
+				IrHashExpr(var h, x)
+			}
+		}
+		.MapLit(ks, vs) => {
+			h.FeedU8(30u8)
+			h.FeedI64(ks.Len())
+			for k in ks {
+				IrHashExpr(var h, k)
+			}
+			h.FeedI64(vs.Len())
+			for v in vs {
+				IrHashExpr(var h, v)
+			}
+		}
+		.Block(stmts, hasTail, tail) => {
+			h.FeedU8(31u8)
+			h.FeedI64(stmts.Len())
+			for st in stmts {
+				IrHashStmt(var h, st)
+			}
+			h.FeedBool(hasTail)
+			if hasTail {
+				IrHashExpr(var h, tail)
+			}
+		}
+		.If(c, tb, hasE, eb) => {
+			h.FeedU8(32u8)
+			IrHashExpr(var h, c)
+			IrHashExpr(var h, tb)
+			h.FeedBool(hasE)
+			if hasE {
+				IrHashExpr(var h, eb)
+			}
+		}
+		.IfLet(pat, scr, tb, hasE, eb) => {
+			h.FeedU8(33u8)
+			IrHashPattern(var h, pat)
+			IrHashExpr(var h, scr)
+			IrHashExpr(var h, tb)
+			h.FeedBool(hasE)
+			if hasE {
+				IrHashExpr(var h, eb)
+			}
+		}
+		.For(lbl, v1, v2, isIn, iter, hasStep, step, body) => {
+			h.FeedU8(34u8)
+			h.FeedStr(lbl)
+			h.FeedStr(v1)
+			h.FeedStr(v2)
+			h.FeedBool(isIn)
+			IrHashExpr(var h, iter)
+			h.FeedBool(hasStep)
+			if hasStep {
+				IrHashExpr(var h, step)
+			}
+			IrHashExpr(var h, body)
+		}
+		.ForLet(lbl, pat, iter, body) => {
+			h.FeedU8(35u8)
+			h.FeedStr(lbl)
+			IrHashPattern(var h, pat)
+			IrHashExpr(var h, iter)
+			IrHashExpr(var h, body)
+		}
+		.Match(scr, arms) => {
+			h.FeedU8(36u8)
+			IrHashExpr(var h, scr)
+			h.FeedI64(arms.Len())
+			for arm in arms {
+				IrHashPattern(var h, arm.pat)
+				h.FeedBool(arm.hasGuard)
+				if arm.hasGuard {
+					IrHashExpr(var h, arm.guard)
+				}
+				IrHashExpr(var h, arm.body)
+			}
+		}
+		.Select(arms) => {
+			h.FeedU8(37u8)
+			h.FeedI64(arms.Len())
+			for arm in arms {
+				h.FeedI64(arm.kind)
+				h.FeedBool(arm.hasBind)
+				if arm.hasBind {
+					IrHashPattern(var h, arm.pat)
+				}
+				IrHashExpr(var h, arm.chan)
+				h.FeedBool(arm.hasVal)
+				if arm.hasVal {
+					IrHashExpr(var h, arm.val)
+				}
+				h.FeedBool(arm.hasGuard)
+				if arm.hasGuard {
+					IrHashExpr(var h, arm.guard)
+				}
+				IrHashExpr(var h, arm.body)
+			}
+		}
+		.Lambda(ps, body) => {
+			h.FeedU8(38u8)
+			h.FeedI64(ps.Len())
+			for p in ps {
+				h.FeedStr(p.name)
+				h.FeedBool(p.hasType)
+				if p.hasType {
+					IrHashTypeNode(var h, p.typ)
+				}
+				h.FeedBool(p.isVar)
+			}
+			IrHashExpr(var h, body)
+		}
+		.Unsafe(x) => {
+			h.FeedU8(39u8)
+			IrHashExpr(var h, x)
+		}
+		.Asm(code, ops, clob, isPure, isNoRet) => {
+			h.FeedU8(40u8)
+			h.FeedStr(code)
+			h.FeedI64(ops.Len())
+			for op in ops {
+				h.FeedStr(op.name)
+				h.FeedI64(op.mode)
+			}
+			h.FeedStrList(clob)
+			h.FeedBool(isPure)
+			h.FeedBool(isNoRet)
+		}
+		.Pin(xs, body) => {
+			h.FeedU8(41u8)
+			h.FeedI64(xs.Len())
+			for x in xs {
+				IrHashExpr(var h, x)
+			}
+			IrHashExpr(var h, body)
+		}
+		.Panic(x) => {
+			h.FeedU8(42u8)
+			IrHashExpr(var h, x)
+		}
+		.Recover(x) => {
+			h.FeedU8(43u8)
+			IrHashExpr(var h, x)
+		}
+		.Spawn(x) => {
+			h.FeedU8(44u8)
+			IrHashExpr(var h, x)
+		}
+		.VarArg(x) => {
+			h.FeedU8(45u8)
+			IrHashExpr(var h, x)
+		}
+		.Spread(x) => {
+			h.FeedU8(46u8)
+			IrHashExpr(var h, x)
+		}
+		.AnonStructLit(isN, posArgs, flds) => {
+			h.FeedU8(47u8)
+			h.FeedBool(isN)
+			h.FeedI64(posArgs.Len())
+			for a in posArgs {
+				IrHashExpr(var h, a)
+			}
+			h.FeedI64(flds.Len())
+			for fl in flds {
+				h.FeedStr(fl.name)
+				IrHashExpr(var h, fl.value)
+			}
+		}
+	}
+}
+
+fun IrHashWhereBounds(var h: IrModHasher, wbs: List[syntax.WhereBoundNode]) {
+	h.FeedI64(wbs.Len())
+	for wb in wbs {
+		h.FeedStr(wb.typeParam)
+		h.FeedStrList(wb.traits)
+		h.FeedI64(wb.traitRefs.Len())
+		for tr in wb.traitRefs {
+			h.FeedStr(tr.name)
+			h.FeedI64(tr.typeArgs.Len())
+			for ta in tr.typeArgs {
+				IrHashTypeNode(var h, ta)
+			}
+		}
+	}
+}
+
+fun IrHashFuncSig(var h: IrModHasher, f: syntax.FuncDeclNode, hashBody: Bool) {
+	IrHashAttrs(var h, f.attrs)
+	h.FeedI64(f.vis)
+	h.FeedBool(f.isUnsafe)
+	h.FeedStr(f.name)
+	h.FeedStrList(f.typeParams)
+	IrHashWhereBounds(var h, f.whereBounds)
+	h.FeedI64(f.params.Len())
+	for p in f.params {
+		h.FeedStr(p.name)
+		h.FeedBool(p.hasType)
+		if p.hasType {
+			IrHashTypeNode(var h, p.typ)
+		}
+		h.FeedBool(p.isVar)
+		h.FeedBool(p.isSelf)
+		h.FeedBool(p.isVariadic)
+	}
+	h.FeedBool(f.isCVarArgs)
+	h.FeedBool(f.hasRet)
+	if f.hasRet {
+		IrHashTypeNode(var h, f.retType)
+	}
+	h.FeedBool(f.hasBody)
+	if hashBody && f.hasBody {
+		IrHashExpr(var h, f.body)
+	}
+}
+
+fun IrHashDeclApi(var h: IrModHasher, d: ^syntax.DeclNode) {
+	match *d {
+		.Import(p, alias, items, itemAliases) => {
+			h.FeedU8(1u8)
+			h.FeedStr(p)
+			h.FeedStr(alias)
+			h.FeedStrList(items)
+			h.FeedStrList(itemAliases)
+		}
+		.Const(attrs, vis, nm, hasT, t, val) => {
+			h.FeedU8(2u8)
+			IrHashAttrs(var h, attrs)
+			h.FeedI64(vis)
+			h.FeedStr(nm)
+			h.FeedBool(hasT)
+			if hasT {
+				IrHashTypeNode(var h, t)
+			}
+			IrHashExpr(var h, val)
+		}
+		.GlobalVar(attrs, vis, nm, isSafeLet, t, _, isExt) => {
+			h.FeedU8(3u8)
+			IrHashAttrs(var h, attrs)
+			h.FeedI64(vis)
+			h.FeedStr(nm)
+			h.FeedBool(isSafeLet)
+			IrHashTypeNode(var h, t)
+			h.FeedBool(isExt)
+		}
+		.Struct(attrs, vis, nm, tps, flds) => {
+			h.FeedU8(4u8)
+			IrHashAttrs(var h, attrs)
+			h.FeedI64(vis)
+			h.FeedStr(nm)
+			h.FeedStrList(tps)
+			h.FeedI64(flds.Len())
+			for fl in flds {
+				IrHashAttrs(var h, fl.attrs)
+				h.FeedI64(fl.vis)
+				h.FeedBool(fl.isLet)
+				h.FeedStr(fl.name)
+				IrHashTypeNode(var h, fl.typ)
+				h.FeedBool(fl.hasDefault)
+				if fl.hasDefault {
+					IrHashExpr(var h, fl.defaultVal)
+				}
+			}
+		}
+		.Enum(attrs, vis, nm, tps, hasBase, baseT, vars) => {
+			h.FeedU8(5u8)
+			IrHashAttrs(var h, attrs)
+			h.FeedI64(vis)
+			h.FeedStr(nm)
+			h.FeedStrList(tps)
+			h.FeedBool(hasBase)
+			if hasBase {
+				IrHashTypeNode(var h, baseT)
+			}
+			h.FeedI64(vars.Len())
+			for v in vars {
+				IrHashAttrs(var h, v.attrs)
+				h.FeedStr(v.name)
+				h.FeedBool(v.isNamed)
+				h.FeedI64(v.fields.Len())
+				for ft in v.fields {
+					IrHashTypeNode(var h, ft)
+				}
+				h.FeedI64(v.namedFields.Len())
+				for nf in v.namedFields {
+					IrHashAttrs(var h, nf.attrs)
+					h.FeedStr(nf.name)
+					IrHashTypeNode(var h, nf.typ)
+				}
+				h.FeedBool(v.hasDisc)
+				if v.hasDisc {
+					IrHashExpr(var h, v.discExpr)
+				}
+			}
+		}
+		.Trait(attrs, vis, nm, tps, supers, wbs, methods) => {
+			h.FeedU8(6u8)
+			IrHashAttrs(var h, attrs)
+			h.FeedI64(vis)
+			h.FeedStr(nm)
+			h.FeedStrList(tps)
+			h.FeedI64(supers.Len())
+			for sr in supers {
+				h.FeedStr(sr.name)
+				h.FeedI64(sr.typeArgs.Len())
+				for ta in sr.typeArgs {
+					IrHashTypeNode(var h, ta)
+				}
+			}
+			IrHashWhereBounds(var h, wbs)
+			h.FeedI64(methods.Len())
+			for m in methods {
+				// Trait default method bodies may be synthesized into implementing modules
+				IrHashFuncSig(var h, m, true)
+			}
+		}
+		.Def(attrs, tps, wbs, traits, target, targs, methods, consts) => {
+			h.FeedU8(7u8)
+			IrHashAttrs(var h, attrs)
+			h.FeedStrList(tps)
+			IrHashWhereBounds(var h, wbs)
+			h.FeedI64(traits.Len())
+			for tr in traits {
+				h.FeedStr(tr.name)
+				h.FeedI64(tr.typeArgs.Len())
+				for ta in tr.typeArgs {
+					IrHashTypeNode(var h, ta)
+				}
+			}
+			h.FeedStr(target)
+			h.FeedI64(targs.Len())
+			for ta in targs {
+				IrHashTypeNode(var h, ta)
+			}
+			let isGenericDef = tps.Len() > 0
+			h.FeedI64(methods.Len())
+			for m in methods {
+				IrHashFuncSig(var h, m, isGenericDef || m.typeParams.Len() > 0)
+			}
+			h.FeedI64(consts.Len())
+			for c in consts {
+				IrHashAttrs(var h, c.attrs)
+				h.FeedI64(c.vis)
+				h.FeedStr(c.name)
+				h.FeedBool(c.hasType)
+				if c.hasType {
+					IrHashTypeNode(var h, c.typ)
+				}
+				IrHashExpr(var h, c.value)
+			}
+		}
+		.TypeAlias(attrs, vis, nm, tps, target) => {
+			h.FeedU8(8u8)
+			IrHashAttrs(var h, attrs)
+			h.FeedI64(vis)
+			h.FeedStr(nm)
+			h.FeedStrList(tps)
+			IrHashTypeNode(var h, target)
+		}
+		.Func(f) => {
+			h.FeedU8(9u8)
+			IrHashFuncSig(var h, f, f.typeParams.Len() > 0)
+		}
+		.AttrGroup(attrs, decls) => {
+			h.FeedU8(10u8)
+			IrHashAttrs(var h, attrs)
+			h.FeedI64(decls.Len())
+			for sub in decls {
+				IrHashDeclApi(var h, sub)
+			}
+		}
+	}
+}
+
+/// Computes a deterministic 128-bit fingerprint of all module interfaces, types, constants,
+/// traits, attributes, and generic templates across the program (excluding non-generic function bodies).
+fun ComputeGlobalApiHash(files: List[syntax.FileNode]) -> String {
+	let n = files.Len()
+	let order: List[I64] = List[I64].WithCapacity(n)
+	let keys: List[String] = List[String].WithCapacity(n)
+	var i = 0
+	for i < n {
+		order.Push(i)
+		keys.Push(files[i].modAlias + "\n" + files[i].sourcePath)
+		i += 1
+	}
+	var gap = n / 2
+	for gap > 0 {
+		var gi = gap
+		for gi < n {
+			let cur = order[gi]
+			let curK = keys[cur]
+			var gj = gi
+			for gj >= gap && keys[order[gj - gap]] > curK {
+				order[gj] = order[gj - gap]
+				gj -= gap
+			}
+			order[gj] = cur
+			gi += 1
+		}
+		gap = gap / 2
+	}
+	var h = IrModHasher.New()
+	h.FeedStr("lin-global-api-v1")
+	h.FeedI64(n)
+	for idx in order {
+		let f = files[idx]
+		h.FeedStr(f.modAlias)
+		h.FeedStr(f.pkgName)
+		IrHashAttrs(var h, f.fileAttrs)
+		h.FeedI64(f.decls.Len())
+		for d in f.decls {
+			IrHashDeclApi(var h, d)
+		}
+	}
+	h.Hex()
+}
+
+struct IrCachedFuncShard {
+	pub mangled: String
+	pub func: ^IrFunc
+	pub layoutIds: List[I64]
+	pub layoutTypes: List[String]
+	pub newStrs: List[String]
+	pub newStrSyms: List[String]
+	pub newByteStrs: List[String]
+	pub newByteStrSyms: List[String]
+	pub enqueuedMangled: List[String]
+}
+
+struct IrModCacheEntry {
+	pub modAlias: String
+	pub semCleanMangled: List[String]
+	pub bodyResolvedTypes: List[String]
+	pub funcs: List[^IrCachedFuncShard]
+}
+
+fun IrCollectKindLayoutId(k: IrValKind, prog: ^IrProgram, seen: Set[I64], outIds: List[I64], outTypes: List[String]) {
+	match k {
+		.Aggregate(lid) => {
+			if lid >= 0 && lid < prog.layouts.Len() && !seen.Has(lid) {
+				seen.Add(lid)
+				outIds.Push(lid)
+				outTypes.Push(prog.layouts[lid].linType)
+			}
+		}
+		_ => {}
+	}
+}
+
+fun IrCollectFuncLayoutRefs(fn: ^IrFunc, prog: ^IrProgram, outIds: List[I64], outTypes: List[String]) {
+	let seen: Set[I64] = []
+	IrCollectKindLayoutId(fn.retKind, prog, seen, outIds, outTypes)
+	for p in fn.params {
+		IrCollectKindLayoutId(p.kind, prog, seen, outIds, outTypes)
+	}
+	for sl in fn.slots {
+		if sl.layoutId >= 0 && sl.layoutId < prog.layouts.Len() && !seen.Has(sl.layoutId) {
+			seen.Add(sl.layoutId)
+			outIds.Push(sl.layoutId)
+			outTypes.Push(prog.layouts[sl.layoutId].linType)
+		}
+	}
+	for vr in fn.vregs {
+		IrCollectKindLayoutId(vr.kind, prog, seen, outIds, outTypes)
+	}
+	for blk in fn.blocks {
+		for inst in blk.insts {
+			match inst {
+				.ConstInt(_, _, k) | .ConstFloat(_, _, k) | .ConstNull(_, k) |
+					.Load(_, _, _, k, _) | .Store(_, _, _, k, _) | .GcLoad(_, _, _, k, _) |
+					.GcStore(_, _, _, k, _) | .RawLoad(_, _, _, k, _) | .RawStore(_, _, _, k, _) |
+					.BinOp(_, _, _, _, k) | .Cmp(_, _, _, _, k) | .UnaryOp(_, _, _, k) |
+					.Move(_, _, k, _) | .CallDirect(_, _, _, k, _) |
+					.CallIndirect(_, _, _, k, _, _) | .CallDyn(_, _, _, _, k, _) |
+					.DynDowncast(_, _, _, k, _) | .RecoverCall(_, _, _, k, _) |
+					.AtomicOp(_, _, _, _, _, k) => {
+					IrCollectKindLayoutId(k, prog, seen, outIds, outTypes)
+				}
+				.Cast(_, _, fk, tk) => {
+					IrCollectKindLayoutId(fk, prog, seen, outIds, outTypes)
+					IrCollectKindLayoutId(tk, prog, seen, outIds, outTypes)
+				}
+				.CallExtern(_, _, _, _, aks, rk, _, _) => {
+					for ak in aks {
+						IrCollectKindLayoutId(ak, prog, seen, outIds, outTypes)
+					}
+					IrCollectKindLayoutId(rk, prog, seen, outIds, outTypes)
+				}
+				.InlineAsm(_, ops, _, _) => {
+					for op in ops {
+						IrCollectKindLayoutId(op.kind, prog, seen, outIds, outTypes)
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+}
+
+fun IrRemapKindLayout(k: IrValKind, lidMap: Map[I64, I64]) -> IrValKind {
+	match k {
+		.Aggregate(lid) => IrValKind.Aggregate(lidMap.GetOr(lid, lid))
+		_ => k
+	}
+}
+
+fun IrRemapInstLayouts(inst: IrInst, lidMap: Map[I64, I64]) -> IrInst {
+	match inst {
+		.ConstInt(d, v, k) => IrInst.ConstInt(d, v, IrRemapKindLayout(k, lidMap))
+		.ConstFloat(d, s, k) => IrInst.ConstFloat(d, s, IrRemapKindLayout(k, lidMap))
+		.ConstNull(d, k) => IrInst.ConstNull(d, IrRemapKindLayout(k, lidMap))
+		.Load(d, p, off, k, sz) => IrInst.Load(d, p, off, IrRemapKindLayout(k, lidMap), sz)
+		.Store(p, off, v, k, sz) => IrInst.Store(p, off, v, IrRemapKindLayout(k, lidMap), sz)
+		.GcLoad(d, p, off, k, sz) => IrInst.GcLoad(d, p, off, IrRemapKindLayout(k, lidMap), sz)
+		.GcStore(p, off, v, k, sz) => IrInst.GcStore(p, off, v, IrRemapKindLayout(k, lidMap), sz)
+		.RawLoad(d, p, off, k, sz) => IrInst.RawLoad(d, p, off, IrRemapKindLayout(k, lidMap), sz)
+		.RawStore(p, off, v, k, sz) => IrInst.RawStore(p, off, v, IrRemapKindLayout(k, lidMap), sz)
+		.BinOp(d, op, l, r, k) => IrInst.BinOp(d, op, l, r, IrRemapKindLayout(k, lidMap))
+		.Cmp(d, op, l, r, k) => IrInst.Cmp(d, op, l, r, IrRemapKindLayout(k, lidMap))
+		.UnaryOp(d, op, a, k) => IrInst.UnaryOp(d, op, a, IrRemapKindLayout(k, lidMap))
+		.Cast(d, a, fk, tk) => IrInst.Cast(d, a, IrRemapKindLayout(fk, lidMap), IrRemapKindLayout(tk, lidMap))
+		.Move(d, s, k, sz) => IrInst.Move(d, s, IrRemapKindLayout(k, lidMap), sz)
+		.CallDirect(d, sym, args, rk, rsz) => IrInst.CallDirect(d, sym, args, IrRemapKindLayout(rk, lidMap), rsz)
+		.CallExtern(d, sym, lib, args, aks, rk, rsz, va) => {
+			let naks: List[IrValKind] = List[IrValKind].WithCapacity(aks.Len())
+			for ak in aks {
+				naks.Push(IrRemapKindLayout(ak, lidMap))
+			}
+			IrInst.CallExtern(d, sym, lib, args, naks, IrRemapKindLayout(rk, lidMap), rsz, va)
+		}
+		.CallIndirect(d, fr, args, rk, rsz, isC) => IrInst.CallIndirect(
+			d,
+			fr,
+			args,
+			IrRemapKindLayout(rk, lidMap),
+			rsz,
+			isC
+		)
+		.CallDyn(d, dr, mi, args, rk, rsz) => IrInst.CallDyn(d, dr, mi, args, IrRemapKindLayout(rk, lidMap), rsz)
+		.DynDowncast(d, dr, th, rk, rsz) => IrInst.DynDowncast(d, dr, th, IrRemapKindLayout(rk, lidMap), rsz)
+		.RecoverCall(d, sym, er, rk, rsz) => IrInst.RecoverCall(d, sym, er, IrRemapKindLayout(rk, lidMap), rsz)
+		.AtomicOp(d, op, p, a, b, k) => IrInst.AtomicOp(d, op, p, a, b, IrRemapKindLayout(k, lidMap))
+		.InlineAsm(code, ops, clob, isPure) => {
+			let nops: List[IrAsmOperand] = List[IrAsmOperand].WithCapacity(ops.Len())
+			for op in ops {
+				nops.Push(IrAsmOperand{
+					name: op.name
+					vreg: op.vreg
+					outVreg: op.outVreg
+					mode: op.mode
+					kind: IrRemapKindLayout(op.kind, lidMap)
+				})
+			}
+			IrInst.InlineAsm(code, nops, clob, isPure)
+		}
+		_ => inst
+	}
+}
+
+fun IrRemapFuncLayouts(fn: ^IrFunc, lidMap: Map[I64, I64]) {
+	fn.retKind = IrRemapKindLayout(fn.retKind, lidMap)
+	var pi = 0
+	for pi < fn.params.Len() {
+		var p = fn.params[pi]
+		p.kind = IrRemapKindLayout(p.kind, lidMap)
+		fn.params[pi] = p
+		pi += 1
+	}
+	var si = 0
+	for si < fn.slots.Len() {
+		var sl = fn.slots[si]
+		if sl.layoutId >= 0 {
+			sl.layoutId = lidMap.GetOr(sl.layoutId, sl.layoutId)
+			fn.slots[si] = sl
+		}
+		si += 1
+	}
+	var vi = 0
+	for vi < fn.vregs.Len() {
+		var vr = fn.vregs[vi]
+		match vr.kind {
+			.Aggregate(lid) => {
+				let nl = lidMap.GetOr(lid, lid)
+				if nl != lid {
+					vr.kind = IrValKind.Aggregate(nl)
+					fn.vregs[vi] = vr
+				}
+			}
+			_ => {}
+		}
+		vi += 1
+	}
+	for blk in fn.blocks {
+		var ii = 0
+		let nI = blk.insts.Len()
+		for ii < nI {
+			blk.insts[ii] = IrRemapInstLayouts(blk.insts[ii], lidMap)
+			ii += 1
+		}
+	}
+}
+
+fun IrPostProcessSingleFunc(fn: ^IrFunc, targetArch: String, preserveSimd256: Bool) {
+	let hasBitIntrinsics = targetArch == "x86_64" || targetArch == "aarch64" || targetArch == "wasm32"
+	if targetArch != "riscv32" {
+		for bb in fn.blocks {
+			var ii = 0
+			for ii < bb.insts.Len() {
+				match bb.insts[ii] {
+					.CallDirect(dst, sym, args, rk, _) => {
+						if dst >= 0 && sym == "lin_fn_mod_math_Sqrt" && args.Len() == 1 &&
+								(match rk {
+								.F64 => true
+								_ => false
+							}) {
+							bb.insts[ii] = IrInst.UnaryOp(dst, "sqrt", args[0], .F64)
+						} else if hasBitIntrinsics && dst >= 0 {
+							if (sym == "lin_fn_mod_bits_LeadingZeros64" ||
+									(sym == "lin_fn_LeadingZeros64" && fn.name != sym)) &&
+									args.Len() == 1 {
+								bb.insts[ii] = IrInst.UnaryOp(dst, "clz", args[0], .I64)
+							} else if (sym == "lin_fn_mod_bits_TrailingZeros64" ||
+									(sym == "lin_fn_TrailingZeros64" && fn.name != sym)) &&
+									args.Len() == 1 {
+								bb.insts[ii] = IrInst.UnaryOp(dst, "ctz", args[0], .I64)
+							} else if (sym == "lin_fn_mod_bits_CountOnes64" ||
+									(sym == "lin_fn_CountOnes64" && fn.name != sym)) &&
+									args.Len() == 1 {
+								bb.insts[ii] = IrInst.UnaryOp(dst, "popcnt", args[0], .I64)
+							} else if (sym == "lin_fn_mod_bits_RotateLeft64" ||
+									(sym == "lin_fn_RotateLeft64" && fn.name != sym)) &&
+									args.Len() == 2 {
+								bb.insts[ii] = IrInst.BinOp(dst, "rotl", args[0], args[1], .U64)
+							} else if (sym == "lin_fn_mod_bits_RotateRight64" ||
+									(sym == "lin_fn_RotateRight64" && fn.name != sym)) &&
+									args.Len() == 2 {
+								bb.insts[ii] = IrInst.BinOp(dst, "rotr", args[0], args[1], .U64)
+							} else if (targetArch == "x86_64" || targetArch == "aarch64") &&
+									(sym == "lin_fn_mod_bits_SwapBytes32" ||
+									(sym == "lin_fn_SwapBytes32" && fn.name != sym)) &&
+									args.Len() == 1 {
+								bb.insts[ii] = IrInst.UnaryOp(dst, "bswap32", args[0], .U32)
+							} else if (targetArch == "x86_64" || targetArch == "aarch64") &&
+									(sym == "lin_fn_mod_bits_SwapBytes64" ||
+									(sym == "lin_fn_SwapBytes64" && fn.name != sym)) &&
+									args.Len() == 1 {
+								bb.insts[ii] = IrInst.UnaryOp(dst, "bswap64", args[0], .U64)
+							}
+						}
+					}
+					_ => {}
+				}
+				ii += 1
+			}
+		}
+	}
+	if fn.name.StartsWith("lin_fn_mod_hint_BlackBox") || fn.name.StartsWith("lin_fn_BlackBox") {
+		fn.inlineHint = -1
+	} else if (targetArch == "x86_64" || targetArch == "aarch64") &&
+			(fn.name == "lin_fn_mod_hint_Prefetch" || fn.name == "lin_fn_Prefetch" ||
+			fn.name == "lin_fn_mod_hint_PrefetchWrite" || fn.name == "lin_fn_PrefetchWrite") {
+		fn.inlineHint = -1
+	}
+	if targetArch == "x86_64" || targetArch == "aarch64" || targetArch == "riscv64" || targetArch == "loongarch64" {
+		if fn.name.Contains("__Lin") && fn.name.EndsWith("Raw") {
+			fn.inlineHint = -1
+		}
+	}
+	if targetArch == "x86_64" || targetArch == "aarch64" || targetArch == "wasm32" {
+		var tail = ""
+		if fn.name.StartsWith("lin_m_mod_simd_") {
+			tail = fn.name.Slice(15, fn.name.Len())
+		} else if fn.name.StartsWith("lin_m_") {
+			tail = fn.name.Slice(6, fn.name.Len())
+		}
+		if tail.StartsWith("F32x4_") || tail.StartsWith("F64x2_") ||
+				tail.StartsWith("I32x4_") || tail.StartsWith("U8x16_") {
+			if tail.EndsWith("_Zero") || tail.EndsWith("_Load") || tail.EndsWith("_Store") ||
+					tail.EndsWith("_Add") || tail.EndsWith("_Sub") || tail.EndsWith("_Mul") ||
+					tail.EndsWith("_Div") || tail.EndsWith("_Min") || tail.EndsWith("_Max") ||
+					tail.EndsWith("_Sqrt") || tail.EndsWith("_Fma") || tail.EndsWith("_BitAnd") ||
+					tail.EndsWith("_BitOr") || tail.EndsWith("_BitXor") ||
+					tail.EndsWith("_Splat") || tail.EndsWith("_Sum") || tail.EndsWith("_Dot") ||
+					tail.EndsWith("_EqMask") {
+				fn.inlineHint = -1
+			}
+		} else if preserveSimd256 &&
+				(tail.StartsWith("F32x8_") || tail.StartsWith("F64x4_") ||
+				tail.StartsWith("I32x8_") || tail.StartsWith("U8x32_")) {
+			if tail.EndsWith("_Zero") || tail.EndsWith("_Splat") || tail.EndsWith("_Add") ||
+					tail.EndsWith("_Sub") || tail.EndsWith("_Mul") || tail.EndsWith("_Div") ||
+					tail.EndsWith("_Min") || tail.EndsWith("_Max") || tail.EndsWith("_Sqrt") ||
+					tail.EndsWith("_Fma") || tail.EndsWith("_BitAnd") || tail.EndsWith("_BitOr") ||
+					tail.EndsWith("_BitXor") {
+				fn.inlineHint = -1
+			}
+		}
+	}
+}
+
+fun EncodeIrFuncBinary(var w: IrBinWriter, fn: ^IrFunc) {
+	w.WriteStr(fn.name)
+	w.WriteStr(fn.linName)
+	w.WriteUVar(fn.params.Len() as U64)
+	for p in fn.params {
+		w.WriteStr(p.name)
+		w.WriteStr(p.linType)
+		w.WriteKind(p.kind)
+		w.WriteI64(p.size)
+		w.WriteBool(p.isVar)
+		w.WriteI64(p.slotId)
+	}
+	w.WriteKind(fn.retKind)
+	w.WriteStr(fn.retType)
+	w.WriteI64(fn.retSize)
+	w.WriteUVar(fn.slots.Len() as U64)
+	for sl in fn.slots {
+		w.WriteI64(sl.id)
+		w.WriteStr(sl.name)
+		w.WriteStr(sl.linType)
+		w.WriteI64(sl.layoutId)
+		w.WriteI64(sl.size)
+		w.WriteI64(sl.align)
+		w.WriteBool(sl.isGcRoot)
+		w.WriteBool(sl.isPinned)
+		w.WriteBool(sl.isVarParam)
+	}
+	w.WriteUVar(fn.vregs.Len() as U64)
+	for vr in fn.vregs {
+		w.WriteI64(vr.id)
+		w.WriteKind(vr.kind)
+		w.WriteStr(vr.linType)
+		w.WriteI64(vr.size)
+	}
+	w.WriteUVar(fn.blocks.Len() as U64)
+	for blk in fn.blocks {
+		w.WriteI64(blk.id)
+		w.WriteStr(blk.label)
+		w.WriteUVar(blk.insts.Len() as U64)
+		for inst in blk.insts {
+			w.WriteInst(inst)
+		}
+		w.WriteTerm(blk.term)
+		w.WriteBool(blk.terminated)
+	}
+	w.WriteBool(fn.isNoGC)
+	w.WriteBool(fn.isRuntime)
+	w.WriteBool(fn.isNoReturn)
+	w.WriteBool(fn.isExport)
+	w.WriteBool(fn.isUsed)
+	w.WriteBool(fn.isWeak)
+	w.WriteBool(fn.isCold)
+	w.WriteBool(fn.isNaked)
+	w.WriteBool(fn.isTailRec)
+	w.WriteBool(fn.isEntryMain)
+	w.WriteBool(fn.hasDefer)
+	w.WriteBool(fn.isVarArg)
+	w.WriteBool(fn.isBodyLowered)
+	w.WriteStr(fn.sourceFile)
+	w.WriteI64(fn.sourceLine)
+	w.WriteStr(fn.interruptVec)
+	w.WriteStr(fn.section)
+	w.WriteStr(fn.abi)
+	w.WriteI64(fn.inlineHint)
+	w.WriteI64(fn.exportTokenReg)
+	w.WriteBool(fn.isPreOptimized)
+}
+
+fun DecodeIrFuncBinary(var r: IrBinReader) -> ?^IrFunc {
+	let name = r.ReadStr()
+	let linName = r.ReadStr()
+	let nParams = r.ReadUVar() as I64
+	if r.failed || nParams < 0 {
+		return .None
+	}
+	let params: List[IrParam] = List[IrParam].WithCapacity(nParams)
+	var pi = 0
+	for pi < nParams {
+		let pn = r.ReadStr()
+		let plt = r.ReadStr()
+		let pk = r.ReadKind()
+		let psz = r.ReadI64()
+		let piv = r.ReadBool()
+		let psid = r.ReadI64()
+		if r.failed {
+			return .None
+		}
+		params.Push(IrParam{
+			name: pn
+			linType: plt
+			kind: pk
+			size: psz
+			isVar: piv
+			slotId: psid
+		})
+		pi += 1
+	}
+	let retKind = r.ReadKind()
+	let retType = r.ReadStr()
+	let retSize = r.ReadI64()
+	let nSlots = r.ReadUVar() as I64
+	if r.failed || nSlots < 0 {
+		return .None
+	}
+	let slots: List[IrSlot] = List[IrSlot].WithCapacity(nSlots)
+	var si = 0
+	for si < nSlots {
+		let sid = r.ReadI64()
+		let snm = r.ReadStr()
+		let slt = r.ReadStr()
+		let slid = r.ReadI64()
+		let ssz = r.ReadI64()
+		let sal = r.ReadI64()
+		let sgc = r.ReadBool()
+		let spn = r.ReadBool()
+		let svp = r.ReadBool()
+		if r.failed {
+			return .None
+		}
+		slots.Push(IrSlot{
+			id: sid
+			name: snm
+			linType: slt
+			layoutId: slid
+			size: ssz
+			align: sal
+			isGcRoot: sgc
+			isPinned: spn
+			isVarParam: svp
+		})
+		si += 1
+	}
+	let nVregs = r.ReadUVar() as I64
+	if r.failed || nVregs < 0 {
+		return .None
+	}
+	let vregs: List[IrVReg] = List[IrVReg].WithCapacity(nVregs)
+	var vi = 0
+	for vi < nVregs {
+		let vid = r.ReadI64()
+		let vk = r.ReadKind()
+		let vlt = r.ReadStr()
+		let vsz = r.ReadI64()
+		if r.failed {
+			return .None
+		}
+		vregs.Push(IrVReg{
+			id: vid
+			kind: vk
+			linType: vlt
+			size: vsz
+		})
+		vi += 1
+	}
+	let nBlks = r.ReadUVar() as I64
+	if r.failed || nBlks < 0 {
+		return .None
+	}
+	let blocks: List[^IrBlock] = List[^IrBlock].WithCapacity(nBlks)
+	var bi = 0
+	for bi < nBlks {
+		let bid = r.ReadI64()
+		let blabel = r.ReadStr()
+		let nInsts = r.ReadUVar() as I64
+		if r.failed || nInsts < 0 {
+			return .None
+		}
+		let insts: List[IrInst] = List[IrInst].WithCapacity(nInsts)
+		var ii = 0
+		for ii < nInsts {
+			insts.Push(r.ReadInst())
+			if r.failed {
+				return .None
+			}
+			ii += 1
+		}
+		let term = r.ReadTerm()
+		let terminated = r.ReadBool()
+		if r.failed {
+			return .None
+		}
+		blocks.Push(box IrBlock{
+			id: bid
+			label: blabel
+			insts: insts
+			term: term
+			terminated: terminated
+		})
+		bi += 1
+	}
+	let isNoGC = r.ReadBool()
+	let isRuntime = r.ReadBool()
+	let isNoReturn = r.ReadBool()
+	let isExport = r.ReadBool()
+	let isUsed = r.ReadBool()
+	let isWeak = r.ReadBool()
+	let isCold = r.ReadBool()
+	let isNaked = r.ReadBool()
+	let isTailRec = r.ReadBool()
+	let isEntryMain = r.ReadBool()
+	let hasDefer = r.ReadBool()
+	let isVarArg = r.ReadBool()
+	let isBodyLowered = r.ReadBool()
+	let sourceFile = r.ReadStr()
+	let sourceLine = r.ReadI64()
+	let interruptVec = r.ReadStr()
+	let section = r.ReadStr()
+	let abi = r.ReadStr()
+	let inlineHint = r.ReadI64()
+	let exportTokenReg = r.ReadI64()
+	let isPreOptimized = r.ReadBool()
+	if r.failed {
+		return .None
+	}
+	.Some(box IrFunc{
+		name: name
+		linName: linName
+		params: params
+		retKind: retKind
+		retType: retType
+		retSize: retSize
+		slots: slots
+		vregs: vregs
+		blocks: blocks
+		isNoGC: isNoGC
+		isRuntime: isRuntime
+		isNoReturn: isNoReturn
+		isExport: isExport
+		isUsed: isUsed
+		isWeak: isWeak
+		isCold: isCold
+		isNaked: isNaked
+		isTailRec: isTailRec
+		isEntryMain: isEntryMain
+		hasDefer: hasDefer
+		isVarArg: isVarArg
+		isBodyLowered: isBodyLowered
+		sourceFile: sourceFile
+		sourceLine: sourceLine
+		interruptVec: interruptVec
+		section: section
+		abi: abi
+		inlineHint: inlineHint
+		exportTokenReg: exportTokenReg
+		isPreOptimized: isPreOptimized
+	})
+}
+
+fun EncodeModIrCache(entry: ^IrModCacheEntry) -> List[U8] {
+	var w = IrBinWriter.New()
+	w.WriteU8(MOD_IR_MAGIC_0)
+	w.WriteU8(MOD_IR_MAGIC_1)
+	w.WriteU8(MOD_IR_MAGIC_2)
+	w.WriteU8(MOD_IR_MAGIC_3)
+	w.WriteU8(MOD_IR_MAGIC_4)
+	w.WriteU8(MOD_IR_MAGIC_5)
+	w.WriteU8(MOD_IR_MAGIC_6)
+	w.WriteU8(MOD_IR_MAGIC_7)
+	w.WriteU32LE(0)
+	w.WriteU64LE(0)
+
+	w.WriteStr(entry.modAlias)
+	w.WriteStrList(entry.semCleanMangled)
+	w.WriteStrList(entry.bodyResolvedTypes)
+	w.WriteUVar(entry.funcs.Len() as U64)
+	for sh in entry.funcs {
+		w.WriteStr(sh.mangled)
+		w.WriteI64List(sh.layoutIds)
+		w.WriteStrList(sh.layoutTypes)
+		w.WriteStrList(sh.newStrs)
+		w.WriteStrList(sh.newStrSyms)
+		w.WriteStrList(sh.newByteStrs)
+		w.WriteStrList(sh.newByteStrSyms)
+		w.WriteStrList(sh.enqueuedMangled)
+		EncodeIrFuncBinary(var w, sh.func)
+	}
+
+	let totalLen = w.buf.Len() as U64
+	let csum = IrCodecChecksumBytes(w.buf, 20)
+	w.buf[8] = (totalLen & 255u64) as U8
+	w.buf[9] = ((totalLen >> 8) & 255u64) as U8
+	w.buf[10] = ((totalLen >> 16) & 255u64) as U8
+	w.buf[11] = ((totalLen >> 24) & 255u64) as U8
+	w.buf[12] = (csum & 255u64) as U8
+	w.buf[13] = ((csum >> 8) & 255u64) as U8
+	w.buf[14] = ((csum >> 16) & 255u64) as U8
+	w.buf[15] = ((csum >> 24) & 255u64) as U8
+	w.buf[16] = ((csum >> 32) & 255u64) as U8
+	w.buf[17] = ((csum >> 40) & 255u64) as U8
+	w.buf[18] = ((csum >> 48) & 255u64) as U8
+	w.buf[19] = ((csum >> 56) & 255u64) as U8
+	w.buf
+}
+
+fun DecodeModIrCache(data: String) -> ?^IrModCacheEntry {
+	if data.Len() < 20 {
+		return .None
+	}
+	if data.ByteAt(0) != MOD_IR_MAGIC_0 || data.ByteAt(1) != MOD_IR_MAGIC_1 ||
+			data.ByteAt(2) != MOD_IR_MAGIC_2 || data.ByteAt(3) != MOD_IR_MAGIC_3 ||
+			data.ByteAt(4) != MOD_IR_MAGIC_4 || data.ByteAt(5) != MOD_IR_MAGIC_5 ||
+			data.ByteAt(6) != MOD_IR_MAGIC_6 || data.ByteAt(7) != MOD_IR_MAGIC_7 {
+		return .None
+	}
+	var r = IrBinReader.New(data)
+	r.pos = 8
+	let expectedLen = r.ReadU32LE() as I64
+	let expectedCsum = r.ReadU64LE()
+	if r.failed || expectedLen != data.Len() {
+		return .None
+	}
+	if IrCodecChecksumStr(data, 20) != expectedCsum {
+		return .None
+	}
+
+	let modAlias = r.ReadStr()
+	let semCleanMangled = r.ReadStrList()
+	let bodyResolvedTypes = r.ReadStrList()
+	let nFuncs = r.ReadUVar() as I64
+	if r.failed || nFuncs < 0 {
+		return .None
+	}
+	let funcs: List[^IrCachedFuncShard] = List[^IrCachedFuncShard].WithCapacity(nFuncs)
+	var i = 0
+	for i < nFuncs {
+		let mangled = r.ReadStr()
+		let layoutIds = r.ReadI64List()
+		let layoutTypes = r.ReadStrList()
+		let newStrs = r.ReadStrList()
+		let newStrSyms = r.ReadStrList()
+		let newByteStrs = r.ReadStrList()
+		let newByteStrSyms = r.ReadStrList()
+		let enqueuedMangled = r.ReadStrList()
+		if r.failed || layoutIds.Len() != layoutTypes.Len() ||
+				newStrs.Len() != newStrSyms.Len() || newByteStrs.Len() != newByteStrSyms.Len() {
+			return .None
+		}
+		let fnOpt = DecodeIrFuncBinary(var r)
+		if let .Some(fn) = fnOpt {
+			funcs.Push(box IrCachedFuncShard{
+				mangled: mangled
+				func: fn
+				layoutIds: layoutIds
+				layoutTypes: layoutTypes
+				newStrs: newStrs
+				newStrSyms: newStrSyms
+				newByteStrs: newByteStrs
+				newByteStrSyms: newByteStrSyms
+				enqueuedMangled: enqueuedMangled
+			})
+		} else {
+			return .None
+		}
+		i += 1
+	}
+	if r.failed || r.pos != data.Len() {
+		return .None
+	}
+	.Some(box IrModCacheEntry{
+		modAlias: modAlias
+		semCleanMangled: semCleanMangled
+		bodyResolvedTypes: bodyResolvedTypes
+		funcs: funcs
+	})
+}
