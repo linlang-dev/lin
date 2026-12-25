@@ -163,26 +163,32 @@ test-all: build
     $ErrorActionPreference = 'Stop'; \
     New-Item -ItemType Directory -Force -Path .lin\tmp, .lin\bin | Out-Null; \
     Write-Output '=== [Tier 1a] Stage2 self-bootstrap + Linux/WASM32-none compiler builds (parallel) ==='; \
+    $prevMaxProcs = $env:LIN_MAXPROCS; \
+    if (-not $prevMaxProcs) { $env:LIN_MAXPROCS = '2' }; \
     $t1aJobs = @( \
         @{ name = 'stage2'; args = @('build', 'compiler', '--no-cache', '-o', '.lin\tmp\lin_stage2.exe') }, \
         @{ name = 'linux';  args = @('build', '--target', 'x86_64-linux', 'compiler', '-o', '.lin\bin\lin') }, \
         @{ name = 'wasm32'; args = @('build', '--target', 'wasm32-none', 'compiler', '-o', '.lin\tmp\playground_test.wasm') } \
     ); \
     $t1aProcs = @(); \
-    foreach ($j in $t1aJobs) { \
-        $out = ".lin\tmp\t1a_$($j.name).out"; $err = ".lin\tmp\t1a_$($j.name).err"; \
-        $p = Start-Process -FilePath '.\.lin\bin\lin.exe' -ArgumentList $j.args -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err; \
-        $null = $p.Handle; \
-        $t1aProcs += @{ name = $j.name; proc = $p; out = $out; err = $err } \
+    try { \
+        foreach ($j in $t1aJobs) { \
+            $out = ".lin\tmp\t1a_$($j.name).out"; $err = ".lin\tmp\t1a_$($j.name).err"; \
+            $p = Start-Process -FilePath '.\.lin\bin\lin.exe' -ArgumentList $j.args -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err; \
+            $null = $p.Handle; \
+            $t1aProcs += @{ name = $j.name; proc = $p; out = $out; err = $err } \
+        }; \
+        $t1aFail = 0; \
+        foreach ($item in $t1aProcs) { \
+            $item.proc.WaitForExit(); \
+            if (Test-Path $item.out) { Get-Content $item.out | Write-Output }; \
+            if (Test-Path $item.err) { Get-Content $item.err | Write-Output }; \
+            if ($item.proc.ExitCode -ne 0) { $t1aFail = $item.proc.ExitCode } \
+        }; \
+        if ($t1aFail -ne 0) { exit $t1aFail }; \
+    } finally { \
+        if ($null -eq $prevMaxProcs) { Remove-Item Env:\LIN_MAXPROCS -ErrorAction SilentlyContinue } else { $env:LIN_MAXPROCS = $prevMaxProcs } \
     }; \
-    $t1aFail = 0; \
-    foreach ($item in $t1aProcs) { \
-        $item.proc.WaitForExit(); \
-        if (Test-Path $item.out) { Get-Content $item.out | Write-Output }; \
-        if (Test-Path $item.err) { Get-Content $item.err | Write-Output }; \
-        if ($item.proc.ExitCode -ne 0) { $t1aFail = $item.proc.ExitCode } \
-    }; \
-    if ($t1aFail -ne 0) { exit $t1aFail }; \
     Write-Output '=== [Tier 1b] Windows x86_64 full test suite ==='; \
     & .\.lin\bin\lin.exe test --no-cache; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
     Write-Output '=== [Tier 2a] JS full test suite ==='; \
@@ -228,15 +234,15 @@ test-all: build
         '	IFS=":" read -r t q sys <<< "$entry"', \
         '	if command -v "$q" >/dev/null 2>&1 || command -v "${q}-static" >/dev/null 2>&1; then', \
         '		if [ -d "$sys" ]; then', \
-        '			t3_cmds+=("echo \"--- Tier 3 QEMU: $t ---\" && ./.lin/bin/lin test --target \"$t\" --no-cache tests core/math core/simd core/mem core/bits core/sync std/sync std/strings std/serde std/json core/sort std/ffi")', \
+        '			t3_cmds+=("echo \"--- Tier 3 QEMU: $t ---\" && ./.lin/bin/lin test -j 2 --target \"$t\" --no-cache tests core/math core/simd core/mem core/bits core/sync std/sync std/strings std/serde std/json core/sort std/ffi")', \
         '		else', \
-        '			t3_cmds+=("echo \"--- Tier 3 QEMU: $t ---\" && ./.lin/bin/lin test --target \"$t\" --no-cache tests core/math core/simd core/mem core/bits core/sync std/sync std/strings std/serde std/json core/sort")', \
+        '			t3_cmds+=("echo \"--- Tier 3 QEMU: $t ---\" && ./.lin/bin/lin test -j 2 --target \"$t\" --no-cache tests core/math core/simd core/mem core/bits core/sync std/sync std/strings std/serde std/json core/sort")', \
         '		fi', \
         '	else', \
         '		echo "--- Tier 3 skip ($q not installed): $t ---"', \
         '	fi', \
         'done', \
-        'if [ "${#t3_cmds[@]}" -gt 0 ]; then run_pool 3 "${t3_cmds[@]}"; fi', \
+        'if [ "${#t3_cmds[@]}" -gt 0 ]; then run_pool 2 "${t3_cmds[@]}"; fi', \
         'echo "=== [Tier 4] Mobile / multi-OS / bare-metal cross-build gate (parallel) ==="', \
         'cat > .lin/tmp/cross_smoke.lin <<"LIN_EOF"', \
         'import core.math', \
@@ -256,7 +262,7 @@ test-all: build
         '@Export("lin_static_add")', \
         'pub fun Add(a: I64, b: I64) -> I64 { a + b }', \
         'LIN_EOF', \
-        'run_pool 8 \', \
+        'run_pool 4 \', \
         '	"./.lin/bin/lin build --target aarch64-android --shared examples/mobile_lib -o .lin/tmp/libmobile_android.so" \', \
         '	"./.lin/bin/lin build --target aarch64-ios --static examples/mobile_lib -o .lin/tmp/libmobile_ios.a" \', \
         '	"./.lin/bin/lin build --target aarch64-ohos --shared examples/mobile_lib -o .lin/tmp/libmobile_ohos.so" \', \
@@ -282,7 +288,7 @@ test-all: build
         '	"./.lin/bin/lin build --target aarch64-ohos --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_ohos.a" \', \
         '	"./.lin/bin/lin build --target riscv64-linux --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_rv64.a" \', \
         '	"./.lin/bin/lin build --target loongarch64-linux --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_la64.a"', \
-        'run_pool 7 \', \
+        'run_pool 3 \', \
         '	"if command -v qemu-system-riscv32 >/dev/null 2>&1; then echo \"--- Tier 4 QEMU bare: riscv32-none ---\"; timeout 15 qemu-system-riscv32 -M virt -bios none -nographic -kernel .lin/tmp/bare_e2e_rv32.elf; else echo \"[skip] qemu-system-riscv32 not found\"; fi" \', \
         '	"if command -v qemu-system-riscv64 >/dev/null 2>&1; then echo \"--- Tier 4 QEMU bare: riscv64-none ---\"; timeout 15 qemu-system-riscv64 -M virt -bios none -nographic -kernel .lin/tmp/bare_e2e_rv64.elf; else echo \"[skip] qemu-system-riscv64 not found\"; fi" \', \
         '	"if command -v qemu-system-arm >/dev/null 2>&1; then echo \"--- Tier 4 QEMU bare: thumbv7em-none ---\"; timeout 15 qemu-system-arm -M netduinoplus2 -nographic -semihosting-config enable=on,target=native -kernel .lin/tmp/bare_e2e_cm4.elf; echo BARE_CM4_OK; else echo \"[skip] qemu-system-arm not found\"; fi" \', \
@@ -340,15 +346,15 @@ test-all: build
     	IFS=':' read -r t q sys <<< "$entry"
     	if command -v "$q" >/dev/null 2>&1 || command -v "${q}-static" >/dev/null 2>&1; then
     		if [ -d "$sys" ]; then
-    			t3_cmds+=("echo \"--- Tier 3 QEMU: $t ---\" && ./.lin/bin/lin test --target \"$t\" --no-cache tests core/math core/simd core/mem core/bits core/sync std/sync std/strings std/serde std/json core/sort std/ffi")
+    			t3_cmds+=("echo \"--- Tier 3 QEMU: $t ---\" && ./.lin/bin/lin test -j 2 --target \"$t\" --no-cache tests core/math core/simd core/mem core/bits core/sync std/sync std/strings std/serde std/json core/sort std/ffi")
     		else
-    			t3_cmds+=("echo \"--- Tier 3 QEMU: $t ---\" && ./.lin/bin/lin test --target \"$t\" --no-cache tests core/math core/simd core/mem core/bits core/sync std/sync std/strings std/serde std/json core/sort")
+    			t3_cmds+=("echo \"--- Tier 3 QEMU: $t ---\" && ./.lin/bin/lin test -j 2 --target \"$t\" --no-cache tests core/math core/simd core/mem core/bits core/sync std/sync std/strings std/serde std/json core/sort")
     		fi
     	else
     		echo "--- Tier 3 skip ($q not installed): $t ---"
     	fi
     done
-    if [ "${#t3_cmds[@]}" -gt 0 ]; then run_pool 3 "${t3_cmds[@]}"; fi
+    if [ "${#t3_cmds[@]}" -gt 0 ]; then run_pool 2 "${t3_cmds[@]}"; fi
     echo "=== [Tier 4] Mobile / multi-OS / bare-metal cross-build gate (parallel) ==="
     cat > .lin/tmp/cross_smoke.lin <<'LIN_EOF'
     import core.math
@@ -368,7 +374,7 @@ test-all: build
     @Export("lin_static_add")
     pub fun Add(a: I64, b: I64) -> I64 { a + b }
     LIN_EOF
-    run_pool 8 \
+    run_pool 4 \
     	"./.lin/bin/lin build --target aarch64-android --shared examples/mobile_lib -o .lin/tmp/libmobile_android.so" \
     	"./.lin/bin/lin build --target aarch64-ios --static examples/mobile_lib -o .lin/tmp/libmobile_ios.a" \
     	"./.lin/bin/lin build --target aarch64-ohos --shared examples/mobile_lib -o .lin/tmp/libmobile_ohos.so" \
@@ -394,7 +400,7 @@ test-all: build
     	"./.lin/bin/lin build --target aarch64-ohos --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_ohos.a" \
     	"./.lin/bin/lin build --target riscv64-linux --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_rv64.a" \
     	"./.lin/bin/lin build --target loongarch64-linux --static .lin/tmp/static_smoke.lin -o .lin/tmp/libsmoke_la64.a"
-    run_pool 7 \
+    run_pool 3 \
     	'if command -v qemu-system-riscv32 >/dev/null 2>&1; then echo "--- Tier 4 QEMU bare: riscv32-none ---"; timeout 15 qemu-system-riscv32 -M virt -bios none -nographic -kernel .lin/tmp/bare_e2e_rv32.elf; else echo "[skip] qemu-system-riscv32 not found"; fi' \
     	'if command -v qemu-system-riscv64 >/dev/null 2>&1; then echo "--- Tier 4 QEMU bare: riscv64-none ---"; timeout 15 qemu-system-riscv64 -M virt -bios none -nographic -kernel .lin/tmp/bare_e2e_rv64.elf; else echo "[skip] qemu-system-riscv64 not found"; fi' \
     	'if command -v qemu-system-arm >/dev/null 2>&1; then echo "--- Tier 4 QEMU bare: thumbv7em-none ---"; timeout 15 qemu-system-arm -M netduinoplus2 -nographic -semihosting-config enable=on,target=native -kernel .lin/tmp/bare_e2e_cm4.elf; echo BARE_CM4_OK; else echo "[skip] qemu-system-arm not found"; fi' \

@@ -12,7 +12,7 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
      │  词法、递归下降/Pratt 解析与扁平 AST（token / lexer / ast / parser）
      ▼
   2. Source Gen      (compiler/tools/gen.lin)
-     │  只读消费声明 AST（如 @Serialize），产出标准 .lin 源码并入管线
+     │  只读消费声明 AST（如 @serde.Serializable），产出标准 .lin 源码并入管线
      ▼
   3. Sem & Check     (compiler/sem/)
      │  符号收集、类型推导、泛型单态化、Trait/dyn Trait 解析与语义诊断（CheckAll）
