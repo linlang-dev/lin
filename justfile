@@ -1,16 +1,16 @@
 set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
 
 lin_org := "linlang-dev"
-bootstrap_repo := "lin"
-bootstrap_ver := "0.21.3"
+bootstrap_repo := "bootstrap"
+bootstrap_ver := "stage0-20261226-3d29199"
 bootstrap_base_url := "https://github.com/" + lin_org + "/" + bootstrap_repo + "/releases/download/" + bootstrap_ver
-bootstrap_sha_win_x64 := "6d44fbdc7fb2c2b344bd64d0687bf951efa883f6c6549adbdf4be280b8ac5b26"
-bootstrap_sha_win_arm64 := "091231476e3296ace4e000d0caf8821ac3e1b72e7b7430ab8c1c0b21c58f1921"
-bootstrap_sha_linux_x64 := "6392d42a05feef4b8b7eaf7f4986c5d11aef29fff18023bb9b9fe9d60b8f73a7"
-bootstrap_sha_linux_arm64 := "c8f08ba13bdfa5702427fba198e4d27919f52d8b4c145be1ffa38d43cb735db1"
-bootstrap_sha_linux_rv64 := "6c62d96b0c27c8560946da86d1d4b65a706e082615a2a0acbf2d47f741813040"
-bootstrap_sha_linux_la64 := "0b815cf033209ac8d466af6a7c04e1610f3945d5b1523f09b286cfce16b5e1a8"
-bootstrap_sha_macos_arm64 := "25db8497858ee8fd34cee1879b2248a528daed3e41d4164cc7a0d44fb27ed65d"
+bootstrap_sha_win_x64 := "e822144ed6dacbd877132c98fabf4acb5a037b9dfc0c1746218ea4e98cae1142"
+bootstrap_sha_win_arm64 := "e7b2562fe605870c95bf62c649c616a98c0088a51092895c831cadfc74db2b0f"
+bootstrap_sha_linux_x64 := "58f1c8ca3f8066ff76621ac22553c0335be6fb839fecceb11e9269530054d85b"
+bootstrap_sha_linux_arm64 := "204e1db3f7b8e7a6def721158a51ed0147c0378d09988fae4a57f8bccce50e38"
+bootstrap_sha_linux_rv64 := "478fb7b58d697350b83b45b91c6c30c8a3eb6d3c80d9bfd830b3330c4cf19ef1"
+bootstrap_sha_linux_la64 := "f426549f7fba9080836212cccebbd5e793201e5432b01b0a1f9270f6b869f8c7"
+bootstrap_sha_macos_arm64 := "c637ffd9fb4ae7ea0fcb20938bddc046d8992e9d39a844856201ff21fe4db029"
 
 lin := if os() == "windows" { "./.lin/bin/lin.exe" } else { "./.lin/bin/lin" }
 export TMP := join(justfile_directory(), ".lin", "tmp")
