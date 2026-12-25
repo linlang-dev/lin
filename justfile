@@ -179,11 +179,21 @@ test-all: build
             $t1aProcs += @{ name = $j.name; proc = $p; out = $out; err = $err } \
         }; \
         $t1aFail = 0; \
-        foreach ($item in $t1aProcs) { \
-            $item.proc.WaitForExit(); \
-            if (Test-Path $item.out) { Get-Content $item.out | Write-Output }; \
-            if (Test-Path $item.err) { Get-Content $item.err | Write-Output }; \
-            if ($item.proc.ExitCode -ne 0) { $t1aFail = $item.proc.ExitCode } \
+        $pending = [System.Collections.ArrayList]::new($t1aProcs); \
+        while ($pending.Count -gt 0) { \
+            $doneAny = $false; \
+            for ($i = $pending.Count - 1; $i -ge 0; $i--) { \
+                $item = $pending[$i]; \
+                if ($item.proc.HasExited) { \
+                    $item.proc.WaitForExit(); \
+                    if (Test-Path $item.out) { Get-Content $item.out | Write-Output }; \
+                    if (Test-Path $item.err) { Get-Content $item.err | Write-Output }; \
+                    if ($item.proc.ExitCode -ne 0) { $t1aFail = $item.proc.ExitCode }; \
+                    $pending.RemoveAt($i); \
+                    $doneAny = $true \
+                } \
+            }; \
+            if (-not $doneAny -and $pending.Count -gt 0) { Start-Sleep -Milliseconds 50 } \
         }; \
         if ($t1aFail -ne 0) { exit $t1aFail }; \
     } finally { \
@@ -205,23 +215,39 @@ test-all: build
         'run_pool() {', \
         '	local max_j="$1"; shift', \
         '	if [ -n "${LIN_MAXPROCS:-}" ] && [ "$LIN_MAXPROCS" -gt 0 ] 2>/dev/null && [ "$LIN_MAXPROCS" -lt "$max_j" ]; then max_j="$LIN_MAXPROCS"; fi', \
-        '	local pids=() logs=() rc=0 idx=0', \
-        '	for cmd in "$@"; do', \
-        '		idx=$((idx + 1))', \
-        '		local lf=".lin/tmp/pool_${idx}.log"', \
-        '		bash -c "$cmd" >"$lf" 2>&1 &', \
-        '		pids+=($!); logs+=("$lf")', \
-        '		if [ "${#pids[@]}" -ge "$max_j" ]; then', \
-        '			for i in "${!pids[@]}"; do', \
+        '	local pids=() logs=() dones=() rc=0 idx=0', \
+        '	reap_done() {', \
+        '		local next_pids=() next_logs=() next_dones=() reaped=0 i', \
+        '		for i in "${!pids[@]}"; do', \
+        '			if [ -f "${dones[$i]}" ]; then', \
         '				if ! wait "${pids[$i]}"; then rc=1; fi', \
         '				cat "${logs[$i]}"', \
-        '			done', \
-        '			pids=(); logs=()', \
-        '		fi', \
+        '				rm -f "${dones[$i]}"', \
+        '				reaped=1', \
+        '			else', \
+        '				next_pids+=("${pids[$i]}")', \
+        '				next_logs+=("${logs[$i]}")', \
+        '				next_dones+=("${dones[$i]}")', \
+        '			fi', \
+        '		done', \
+        '		pids=(${next_pids[@]+"${next_pids[@]}"})', \
+        '		logs=(${next_logs[@]+"${next_logs[@]}"})', \
+        '		dones=(${next_dones[@]+"${next_dones[@]}"})', \
+        '		return $((1 - reaped))', \
+        '	}', \
+        '	for cmd in "$@"; do', \
+        '		while [ "${#pids[@]}" -ge "$max_j" ]; do', \
+        '			reap_done || sleep 0.05', \
+        '		done', \
+        '		idx=$((idx + 1))', \
+        '		local lf=".lin/tmp/pool_${idx}.log"', \
+        '		local df=".lin/tmp/pool_${idx}.done"', \
+        '		rm -f "$df"', \
+        '		( ec=0; bash -c "$cmd" >"$lf" 2>&1 || ec=$?; : >"$df"; exit "$ec" ) &', \
+        '		pids+=($!); logs+=("$lf"); dones+=("$df")', \
         '	done', \
-        '	for i in "${!pids[@]}"; do', \
-        '		if ! wait "${pids[$i]}"; then rc=1; fi', \
-        '		cat "${logs[$i]}"', \
+        '	while [ "${#pids[@]}" -gt 0 ]; do', \
+        '		reap_done || sleep 0.05', \
         '	done', \
         '	return "$rc"', \
         '}', \
@@ -312,23 +338,39 @@ test-all: build
     run_pool() {
     	local max_j="$1"; shift
     	if [ -n "${LIN_MAXPROCS:-}" ] && [ "$LIN_MAXPROCS" -gt 0 ] 2>/dev/null && [ "$LIN_MAXPROCS" -lt "$max_j" ]; then max_j="$LIN_MAXPROCS"; fi
-    	local pids=() logs=() rc=0 idx=0
-    	for cmd in "$@"; do
-    		idx=$((idx + 1))
-    		local lf=".lin/tmp/pool_${idx}.log"
-    		bash -c "$cmd" >"$lf" 2>&1 &
-    		pids+=($!); logs+=("$lf")
-    		if [ "${#pids[@]}" -ge "$max_j" ]; then
-    			for i in "${!pids[@]}"; do
+    	local pids=() logs=() dones=() rc=0 idx=0
+    	reap_done() {
+    		local next_pids=() next_logs=() next_dones=() reaped=0 i
+    		for i in "${!pids[@]}"; do
+    			if [ -f "${dones[$i]}" ]; then
     				if ! wait "${pids[$i]}"; then rc=1; fi
     				cat "${logs[$i]}"
-    			done
-    			pids=(); logs=()
-    		fi
+    				rm -f "${dones[$i]}"
+    				reaped=1
+    			else
+    				next_pids+=("${pids[$i]}")
+    				next_logs+=("${logs[$i]}")
+    				next_dones+=("${dones[$i]}")
+    			fi
+    		done
+    		pids=(${next_pids[@]+"${next_pids[@]}"})
+    		logs=(${next_logs[@]+"${next_logs[@]}"})
+    		dones=(${next_dones[@]+"${next_dones[@]}"})
+    		return $((1 - reaped))
+    	}
+    	for cmd in "$@"; do
+    		while [ "${#pids[@]}" -ge "$max_j" ]; do
+    			reap_done || sleep 0.05
+    		done
+    		idx=$((idx + 1))
+    		local lf=".lin/tmp/pool_${idx}.log"
+    		local df=".lin/tmp/pool_${idx}.done"
+    		rm -f "$df"
+    		( ec=0; bash -c "$cmd" >"$lf" 2>&1 || ec=$?; : >"$df"; exit "$ec" ) &
+    		pids+=($!); logs+=("$lf"); dones+=("$df")
     	done
-    	for i in "${!pids[@]}"; do
-    		if ! wait "${pids[$i]}"; then rc=1; fi
-    		cat "${logs[$i]}"
+    	while [ "${#pids[@]}" -gt 0 ]; do
+    		reap_done || sleep 0.05
     	done
     	return "$rc"
     }
