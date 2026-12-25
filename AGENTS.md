@@ -21,7 +21,7 @@ Lin 是一门**编译快、心智简洁、已完成自举的应用级语言**。
 
 在 `std/` 或 `runtime/` 新增外部系统调用前，必须逐项核对：
 
-1. **阻塞判断与 GC STW 安全点**：任何可能阻塞 OS 线程的调用（管道/文件/Socket I/O、进程等待、轮询、休眠、锁等），必须加入 `compiler/backend/backend_common.lin` 的 `NatIsBlockingExternSym` / `NatAllBlockingExternSyms`（四端 `EmitBlockingWrappers` 支持 `<= 6` 参非变参；若超限须同步扩展后端或经运行时薄封装），防止线程停留在 `TH_RUNNING` 拖死后台 GC STW；若会触发 `stage0` 自举编译（如编译器自身调用 `std.process`），需额外确认旧 `stage0` 产物同样不会卡死。
+1. **阻塞判断与 GC STW 安全点**：`std/` 或用户代码中任何可能阻塞 OS 线程的外部调用（管道/文件/Socket I/O、进程等待、DNS 解析、轮询、休眠、锁等），必须显式标注 `@Extern("...", blocking: true)`（四端 `EmitBlockingWrappers` 支持 `<= 6` 参非变参、默认 ABI；超限须经运行时薄封装），防止线程停留在 `TH_RUNNING` 拖死后台 GC STW。`runtime/` 内部受编译器硬防火墙隔离，禁止依赖隐式阻塞包装，必须使用 `@Inline(false)` 配合 `GcCanEnterBlockingManual` + `LinNatGcCaptureAndCollect(CFunc.Of(GcEnterBlockingManualCb))` + `GcExitBlockingManual` 显式管理阻塞态并保持 `gTlsLockDepth == 0`。
 2. **M:N 协程调度配合**：可阻塞操作优先接入异步 netpoller / 定时器；无法异步化时（如子进程管道读写、`waitpid`、`WaitForSingleObject`），必须在阻塞调用外层成对包裹 `lin_sched_enter_blocking()` / `lin_sched_exit_blocking()`（或 `std.runtime.Blocking`），移交当前 Worker 的 RunQ，防止饿死同进程协程或引发管道死锁。
 3. **Linux 零 libc 同步**：新增 Unix `@Extern(..., lib: "c")` 符号时，必须同步在 `runtime/native/native_linux_sys.lin` 补齐 `x86_64` 与 asm-generic（`aarch64`/`riscv64`/`loongarch64`）两套纯 syscall 实现，并将符号加入 `compiler/backend/native_x64.lin` 的 `FindThirdPartyLinuxExtern` 白名单，避免 Linux 默认零 libc 静态产物静默退回动态 `libc.so.6`。
 4. **私有符号前缀防撞名**：`std/` 平台文件中的非 `pub` 辅助函数须带模块前缀（如 `FsWin*`、`Proc*`），防止 `lin test std/<pkg>` 以根模块编译时与 `runtime/*.lin` 同名内部函数静默冲突。

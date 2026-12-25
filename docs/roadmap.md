@@ -20,7 +20,7 @@
 - [x] **内建数值类型扩展（`I128` / `U128` & IEEE 754 `F16`）**：新增 128 位整数（`I128`/`U128`，16B `{lo, hi}` 零 GC 布局、x86_64 `MUL` / ARM64 `UMULH` 硬件加速 + 按需零 GC 乘除/移位/格式化 helper，裸机与宿主机语义一致）与 IEEE 754 `binary16` 半精度浮点（`F16`，ARM64 基线 `FCVT` / x86-64-v3 `F16C` 硬件转换 + 单次舍入零 GC 软回退）；`@Extern`/`@Export` C FFI 边界严格仅放行标准 C 类型，禁止直接暴露 `I128`/`U128`/`F16`（`BF16`/`F128` 留由库层实现）
 - [ ] **`std.serde` 后续收口（待 `stage0` 升级至 ≥ 0.22.0）**：`std.serde` 核心 trait、`std.json` 直连编解码与 `@serde.Serializable`/`@serde.Field` 代码生成已落地；待发版并升级 `stage0` 后，在 `std/serde/impls.lin` 补齐顶层 `def[T, N] Array[T, N]: Serialize/Deserialize where T: ...` 实现与对应单测（并按需收简 `gen.lin` 对普通 `Array[T, N]` 的内联路径）
 - [x] **调度器 `sysmon` 延迟抢 `P`（Go 风格 `handoffp`）**：在现有显式 `runtime.Blocking` 基础上，为任意阻塞 `@Extern`/`CFunc`/跨 DLL FFI 调用增加无锁快路径状态标记与后台监控延迟抢 `P` 移交机制，防止低 `LIN_MAXPROCS` 下未显式包裹 `runtime.Blocking` 的阻塞 FFI 占满全部 `P` 导致协程饥饿
-- [ ] **迁移 `NatIsBlockingExternSym` 至显式 `@Extern(..., blocking: true)`（待 `stage0 >= 0.22.0`）**：待自举基线升级至 `0.22.0+` 后，将 `runtime/` 与 `std/` 中的阻塞 `@Extern` 声明迁移为显式 `@Extern(..., blocking: true)` 并彻底移除后端 `NatIsBlockingExternSym` 隐式符号白名单回退
+- [x] **迁移 `NatIsBlockingExternSym` 至显式 `@Extern(..., blocking: true)`（并升级 `stage0` 至独立快照仓库）**：`runtime/` 已通过编译器硬防火墙与显式阻塞管理解耦，`std/` 全部阻塞 `@Extern` 声明已显式标注 `blocking: true`，后端 `NatIsBlockingExternSym` 隐式符号白名单已彻底移除
 
 ---
 
