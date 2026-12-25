@@ -524,12 +524,11 @@ struct RtGcSpan {
 	pub bumpCursor: I64 // sequential bump index (< numElems for fresh spans)
 	pub allocCursor: I64 // bitmap word hint (0..7)
 	pub descCap: I64
+	pub isFreeSpan: I64 // atomic release/acquire: 1 = free, 0 = active
 	pub sizeClass: I32 // 0..24, or -1 for large span
 	pub numPages: I32 // 1 for normal, >=1 for large
 	pub elemShift: I32 // log2(elemSize) when power of 2, else -1
 	pub inClassList: Bool
-	pub isFreeSpan: Bool
-	pub freshBlackSpan: Bool // claimed empty while gGcBlackAlloc != 0; no concurrent marker can write markBits
 	pub descs: ?**RtTypeDesc
 	pub allocBits: Array[U64, 8]
 	pub markBits: Array[U64, 8]
@@ -1126,7 +1125,7 @@ fun GcMarkPtr(payload: *CVoid) {
 			.Some(s) => s
 			.None => return
 		}
-		if (*span).isFreeSpan {
+		if LinNatAtomicLoadI64(&(*span).isFreeSpan) != 0 {
 			return
 		}
 		if addr < (*span).base || addr >= (*span).limit {
@@ -1145,7 +1144,7 @@ fun GcMarkPtr(payload: *CVoid) {
 		}
 		let w = idx >> 6
 		let bitMask = (1 as U64) << ((idx & 63) as U64)
-		if ((*span).allocBits[w] & bitMask) == 0 as U64 {
+		if ((LinNatAtomicLoadI64(&(*span).allocBits[w] as *I64) as U64) & bitMask) == 0 as U64 {
 			return
 		}
 		if ((*span).markBits[w] & bitMask) != 0 as U64 {
@@ -1190,7 +1189,7 @@ fun GcMarkPtrLocal(payload: *CVoid, localQ: *RtMarkWorkItem, localLen: *I64, las
 			.Some(s) => s
 			.None => return
 		}
-		if (*span).isFreeSpan {
+		if LinNatAtomicLoadI64(&(*span).isFreeSpan) != 0 {
 			return
 		}
 		if addr < (*span).base || addr >= (*span).limit {
@@ -1209,7 +1208,7 @@ fun GcMarkPtrLocal(payload: *CVoid, localQ: *RtMarkWorkItem, localLen: *I64, las
 		}
 		let w = idx >> 6
 		let bitMask = (1 as U64) << ((idx & 63) as U64)
-		if ((*span).allocBits[w] & bitMask) == 0 as U64 {
+		if ((LinNatAtomicLoadI64(&(*span).allocBits[w] as *I64) as U64) & bitMask) == 0 as U64 {
 			return
 		}
 		if ((*span).markBits[w] & bitMask) != 0 as U64 {
@@ -2774,7 +2773,7 @@ fun SweepAllSpansLocked() {
 				.None => break
 			}
 			let nxt = (*cur).next
-			if (*cur).isFreeSpan {
+			if (*cur).isFreeSpan != 0 {
 				prev = .Some(cur)
 				curOpt = nxt
 				continue
@@ -2815,12 +2814,11 @@ fun SweepAllSpansLocked() {
 			}
 			(*cur).freeCount = (*cur).numElems - liveInSpan
 			(*cur).bumpCursor = if liveInSpan == 0 { 0 } else { (*cur).numElems }
-			(*cur).freshBlackSpan = false
 			(*cur).allocCursor = 0
 			let sc = (*cur).sizeClass as I64
 			if liveInSpan == 0 {
 				UnlinkClassSpan(cur, sc)
-				(*cur).isFreeSpan = true
+				LinNatAtomicStoreI64(&(*cur).isFreeSpan, 1)
 				(*cur).classNext = gFreeSpans
 				gFreeSpans = .Some(cur)
 			} else {
@@ -2955,7 +2953,9 @@ fun WaitAndScanAllOtherThreads(selfTh: ?*RtNatThread, phaseKind: I64) {
 		}
 		SpinUnlockRaw(&gThreadListLock)
 		if let .Some(_) = orphanedFree {
-			AcquireAllocLockWithSafepoint()
+			// Already inside STW (all other mutators stopped); acquire raw lock directly
+			// instead of AcquireAllocLockWithSafepoint to avoid re-entering safepoint checks.
+			SpinLockRaw(&gGcAllocLock)
 			var lfs = orphanedFree
 			for true {
 				let sp = match lfs {
@@ -3063,7 +3063,8 @@ fun StwSyncCollectCb(regsPtr: *U64, startRbp: U64, startRetPc: U64) {
 		GcWalkPinnedGlobals()
 		DrainMarkWorklist()
 
-		AcquireAllocLockWithSafepoint()
+		// Already inside STW (all other mutators stopped); acquire raw lock directly.
+		SpinLockRaw(&gGcAllocLock)
 		SweepAllSpansLocked()
 		SpinUnlockRaw(&gGcAllocLock)
 
@@ -3284,7 +3285,7 @@ fun RefillFreeSpans() {
 			(*sp).limit = pAddr + NAT_PAGE_SIZE as U64
 			(*sp).numPages = 1 as I32
 			(*sp).sizeClass = 0 as I32
-			(*sp).isFreeSpan = true
+			LinNatAtomicStoreI64(&(*sp).isFreeSpan, 1)
 			(*sp).next = gAllSpans
 			gAllSpans = .Some(sp)
 			(*sp).classNext = gFreeSpans
@@ -3344,10 +3345,11 @@ fun PrepareSpanForClassLocal(sp: *RtGcSpan, sc: I64, noScan: Bool) {
 			(*sp).markBits[w] = 0 as U64
 			w += 1
 		}
-		(*sp).freshBlackSpan = LinNatAtomicLoadI64(&gGcBlackAlloc) != 0
 		(*sp).classNext = .None
 		(*sp).inClassList = false
-		(*sp).isFreeSpan = false
+		// Release-publish all span metadata (descs, elemSize, numElems, bitmaps) directly
+		// on isFreeSpan (STLR/Fence/Dbar) paired with Acquire load in GcMarkPtr*.
+		LinNatAtomicStoreI64(&(*sp).isFreeSpan, 0)
 	}
 }
 
@@ -3400,8 +3402,7 @@ fun PrepareSpanForClass(sp: *RtGcSpan, sc: I64, noScan: Bool) {
 			(*sp).markBits[w] = 0 as U64
 			w += 1
 		}
-		(*sp).isFreeSpan = false
-		(*sp).freshBlackSpan = gGcBlackAlloc != 0
+		LinNatAtomicStoreI64(&(*sp).isFreeSpan, 0)
 		(*sp).classNext = gClassSpans[cIdx]
 		gClassSpans[cIdx] = .Some(sp)
 		(*sp).inClassList = true
@@ -3445,13 +3446,11 @@ fun SpanAllocSlot(sp: *RtGcSpan, desc: *RtTypeDesc) -> ?*CVoid {
 			let w = bIdx >> 6
 			let bitMask = (1 as U64) << ((bIdx & 63) as U64)
 			if gGcBlackAlloc != 0 {
-				if (*sp).freshBlackSpan {
-					(*sp).markBits[w] = (*sp).markBits[w] | bitMask
-				} else {
-					_ = AtomicMarkBit(&(*sp).markBits[w], bitMask)
-				}
+				_ = AtomicMarkBit(&(*sp).markBits[w], bitMask)
+				LinNatAtomicStoreI64(&(*sp).allocBits[w] as *I64, ((*sp).allocBits[w] | bitMask) as I64)
+			} else {
+				(*sp).allocBits[w] = (*sp).allocBits[w] | bitMask
 			}
-			(*sp).allocBits[w] = (*sp).allocBits[w] | bitMask
 			return .Some(ptr)
 		}
 		let nWords = (ne + 63) >> 6
@@ -3494,8 +3493,10 @@ fun SpanAllocSlot(sp: *RtGcSpan, desc: *RtTypeDesc) -> ?*CVoid {
 				}
 				if gGcBlackAlloc != 0 {
 					_ = AtomicMarkBit(&(*sp).markBits[w], bitMask)
+					LinNatAtomicStoreI64(&(*sp).allocBits[w] as *I64, ((*sp).allocBits[w] | bitMask) as I64)
+				} else {
+					(*sp).allocBits[w] = (*sp).allocBits[w] | bitMask
 				}
-				(*sp).allocBits[w] = (*sp).allocBits[w] | bitMask
 				(*sp).freeCount -= 1
 				(*sp).allocCursor = w
 				return .Some(ptr)
@@ -3813,13 +3814,11 @@ pub fun LinGcAlloc(desc: *RtTypeDesc) -> *CVoid {
 							let w = bIdx >> 6
 							let bitMask = (1 as U64) << ((bIdx & 63) as U64)
 							if gGcBlackAlloc != 0 {
-								if (*lsp).freshBlackSpan {
-									(*lsp).markBits[w] = (*lsp).markBits[w] | bitMask
-								} else {
-									_ = AtomicMarkBit(&(*lsp).markBits[w], bitMask)
-								}
+								_ = AtomicMarkBit(&(*lsp).markBits[w], bitMask)
+								LinNatAtomicStoreI64(&(*lsp).allocBits[w] as *I64, ((*lsp).allocBits[w] | bitMask) as I64)
+							} else {
+								(*lsp).allocBits[w] = (*lsp).allocBits[w] | bitMask
 							}
-							(*lsp).allocBits[w] = (*lsp).allocBits[w] | bitMask
 							(*th).localAllocBytes += esz
 							(*th).localAllocCount += 1
 							return ptr
