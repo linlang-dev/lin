@@ -204,6 +204,7 @@ test-all: build
         'chmod +x .lin/bin/lin', \
         'run_pool() {', \
         '	local max_j="$1"; shift', \
+        '	if [ -n "${LIN_MAXPROCS:-}" ] && [ "$LIN_MAXPROCS" -gt 0 ] 2>/dev/null && [ "$LIN_MAXPROCS" -lt "$max_j" ]; then max_j="$LIN_MAXPROCS"; fi', \
         '	local pids=() logs=() rc=0 idx=0', \
         '	for cmd in "$@"; do', \
         '		idx=$((idx + 1))', \
@@ -310,6 +311,7 @@ test-all: build
     mkdir -p .lin/tmp
     run_pool() {
     	local max_j="$1"; shift
+    	if [ -n "${LIN_MAXPROCS:-}" ] && [ "$LIN_MAXPROCS" -gt 0 ] 2>/dev/null && [ "$LIN_MAXPROCS" -lt "$max_j" ]; then max_j="$LIN_MAXPROCS"; fi
     	local pids=() logs=() rc=0 idx=0
     	for cmd in "$@"; do
     		idx=$((idx + 1))
