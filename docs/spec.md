@@ -715,7 +715,7 @@ SelectArm  = "_" Block
 
 ### 10.3 C FFI 与 FFI-safe 类型
 
-- `@Extern("symbol", lib: "...", abi: "...")` 声明外部 C 符号、可选系统链接库与可选调用约定（`abi` 支持 `""` / `"c"` 默认目标 C ABI，以及 `x86_64` 下的跨 ABI `"win64"` / `"sysv64"`；未知 `abi` 报 `SEM044`，非 `x86_64` 使用 `"win64"` / `"sysv64"` 报 `SEM065`）；默认隐含 `@NoGC` 与调用点 `unsafe`。
+- `@Extern("symbol", lib: "...", abi: "...", blocking: false)` 声明外部 C 符号、可选系统链接库、可选调用约定（`abi` 支持 `""` / `"c"` 默认目标 C ABI，以及 `x86_64` 下的跨 ABI `"win64"` / `"sysv64"`；未知 `abi` 报 `SEM044`，非 `x86_64` 使用 `"win64"` / `"sysv64"` 报 `SEM065`）与可选阻塞标记（`blocking: true` 自动在调用外围包一层 `lin_nat_gc_enter_blocking`/`exit_blocking` 以免阻塞 STW 与饥饿 `P`，`blocking: false` 显式关闭；仅可用于函数/方法，置于 `GlobalVar` 报 `SEM047`）；默认隐含 `@NoGC` 与调用点 `unsafe`。
 - `@Export("symbol", abi: "...")` 导出 C 可见符号（符号名须为纯 ASCII 字符，`abi` 规则同 `@Extern`）；禁止用于泛型函数、`def` 方法、无函数体函数，且禁止与 `@Extern` 共用（`SEM060`）。
 - `@ReprC` 应用于 `struct`（要求全部字段 FFI-safe）与无载荷 `enum(Int)`（要求显式声明 64 位及以内整数底层类型），否则报 `SEM042`。
 - **FFI-safe 类型**：64 位及以内固定宽整数（`I8`–`I64`、`U8`–`U64`）/`ISize`/`USize`/`core.ffi` C 整数、`F32`/`F64`、`Bool`、`Unit`/`CVoid`、`*T`、`?*T`、`CFunc[F]`、`?CFunc[F]`、`@ReprC struct`、`@ReprC enum(Int)`（如 `std.ffi.GcHandle`）、以及元素为 FFI-safe 的 `Array[T, N]`。**`F16`、`I128` 与 `U128` 不属于 FFI-safe 类型**（因各 C 编译器与平台对 `_Float16`/`__fp16` 与 `__int128` 的寄存器传递约定不统一）：跨 FFI 边界须显式转换为 `U16` 位模式（`ToBits`/`FromBits`）、`@ReprC struct { lo: U64; hi: U64 }`（`FromParts`/`Low`/`High`）或传指针 `*F16`/`*I128`/`*U128`。非 FFI-safe 类型出现在 `@Extern`/`@Export` 签名、C 变参或导出全局中报 `SEM043`（置于 `@ReprC struct` 字段报 `SEM042`）。
@@ -774,7 +774,7 @@ AttrArg  = [ ident ":" ] Expr .
 | `@Weak` | `Func`, `Method`, `GlobalVar` | 否 | 弱符号（ELF32/ELF64 裸机 `.symtab`、ELF64 `.dynsym` 与静态库 `.a` 发射 `STB_WEAK`；PE/Mach-O/WASM/JS 当前保留为元数据） |
 | `@Deprecated(message: String = "", replace: String = "", since: String = "", errorSince: String = "", level: DeprecationLevel = .Warning)` | `Struct`, `Enum`, `Trait`, `Func`, `Method`, `Field`, `Const`, `GlobalVar`, `TypeAlias` | 否 | 废弃标记：默认触发 `WARN003`（附迁移建议 `help`），若 `level: .Error` 或声明包/标准库版本达到 `errorSince`（SemVer 校验）则升级为编译错误 `SEM079` |
 | `@Export(symbol: String = "", abi: String = "")` | `Func`, `Method`, `GlobalVar` | 否 | 导出 C ABI 符号，可选 `"c"` / `"win64"` / `"sysv64"` 调用约定（`SEM060` / `SEM044` / `SEM065`） |
-| `@Extern(symbol: String = "", lib: String = "", abi: String = "")` | `Func`, `Method`, `GlobalVar` | 否 | 声明外部 C 符号、链接库与可选调用约定，隐含 `@NoGC` 与调用点 `unsafe` |
+| `@Extern(symbol: String = "", lib: String = "", abi: String = "", blocking: Bool = false)` | `Func`, `Method`, `GlobalVar` | 否 | 声明外部 C 符号、链接库、可选调用约定与可选阻塞标记（`blocking: true` 仅限函数/方法），隐含 `@NoGC` 与调用点 `unsafe` |
 | `@ThreadLocal` | `GlobalVar` | 否 | 仅限模块顶层 `unsafe var`（`SEM046`） |
 | `@Interrupt(vector: String = "")` | `Func` | 否 | 裸机中断处理函数（`() -> Unit`），隐含 `@NoGC`（`SEM066`） |
 | `@Naked` | `Func`, `Method` | 否 | 裸函数（隐含 `@NoGC` 与 `@Unsafe`、零序言/尾声/隐式 `ret`、仅允许单 `asm { ... }` 块 `SEM066`，可组合 `@Section`） |

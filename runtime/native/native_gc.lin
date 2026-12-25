@@ -278,7 +278,6 @@ struct RtNatThread {
 	pub localSpans: Array[?*RtGcSpan, 50]
 	pub localAllocBytes: I64
 	pub localAllocCount: I64
-	pub deferExitBlocking: I64
 	pub wbLen: I64
 	pub wbBuf: Array[*CVoid, 256]
 	pub rtRootLen: I64
@@ -986,6 +985,16 @@ fun GcMarkElem(elem: *U8, kind: CInt, desc: ?*RtTypeDesc) {
 	}
 }
 
+/// Two-layer lock discipline for precise GC:
+/// - Layer 0 (Leaf Lock — `SpinLockRaw`): protects O(1) pure in-memory state inside `@NoGC`, GC,
+///   write-barrier, instrumentation, and STW/bootstrap paths where safepoint polling is forbidden
+///   (no GC stack maps exist in `@NoGC` frames). Never allocate, block, or nest with Layer 1.
+/// - Layer 0-Safe (`AcquireSpinLockWithSafepoint`): mutator-entry locks where the caller frame has
+///   a valid GC stack map and no unrooted heap pointers live in `@NoGC` frames (e.g., `gCpuProfLock`
+///   start/stop/dump, `gPlatStdoutLock`). Skips GC workers, unregistered threads, and `inGcStop != 0`.
+/// - Layer 1 (Blocking Primitives): MUST call `LinNatGcCaptureAndCollect(CFunc.Of(GcEnterBlockingManualCb))`
+///   *directly* inside the frame that remains live during blocking (never inside a helper that returns!),
+///   and ALWAYS exit via `GcExitBlockingManual` *after* releasing any OS mutex/spinlock.
 @NoGC
 fun SpinLockRaw(lockPtr: *I64) {
 	unsafe {
@@ -1000,7 +1009,11 @@ fun AcquireSpinLockWithSafepoint(lockPtr: *I64) {
 	unsafe {
 		for !LinNatAtomicCasI64(lockPtr, 0, 1) {
 			if gTlsIsGcWorker == 0 && LinNatAtomicLoadI64(&gStwRequested) != 0 {
-				LinNatSafepointPoll()
+				if let .Some(th) = gTlsSelfThread {
+					if (*th).inGcStop == 0 {
+						LinNatSafepointPoll()
+					}
+				}
 			}
 			NatOsYield()
 		}
@@ -1008,12 +1021,11 @@ fun AcquireSpinLockWithSafepoint(lockPtr: *I64) {
 }
 
 @NoGC
-fun GcCanDeferExitBlocking() -> ?*RtNatThread {
+fun GcCanEnterBlockingManual() -> ?*RtNatThread {
 	unsafe {
 		if gTlsIsGcWorker == 0 {
 			if let .Some(th) = gTlsSelfThread {
-				if (*th).inGcStop == 0 && (*th).deferExitBlocking == 0 &&
-						LinNatAtomicLoadI64(&(*th).status) == TH_RUNNING {
+				if (*th).inGcStop == 0 && LinNatAtomicLoadI64(&(*th).status) == TH_RUNNING {
 					return .Some(th)
 				}
 			}
@@ -1023,29 +1035,14 @@ fun GcCanDeferExitBlocking() -> ?*RtNatThread {
 }
 
 @NoGC
-fun GcEnterDeferredBlockingCb(regsPtr: *U64, callerRbp: U64, callerRetPc: U64) {
-	unsafe {
-		if gTlsIsGcWorker != 0 {
-			return
-		}
-		let th = match gTlsSelfThread {
-			.Some(p) => p
-			.None => return
-		}
-		if (*th).inGcStop != 0 || (*th).deferExitBlocking != 0 || LinNatAtomicLoadI64(&(*th).status) != TH_RUNNING {
-			return
-		}
-		SaveCapturedContextToThread(th, regsPtr, callerRbp, callerRetPc)
-		(*th).deferExitBlocking = 1
-		LinNatAtomicStoreI64(&(*th).status, TH_SYSCALL)
-	}
+fun GcEnterBlockingManualCb(regsPtr: *U64, callerRbp: U64, callerRetPc: U64) {
+	LinNatGcEnterBlocking(regsPtr, callerRbp, callerRetPc)
 }
 
 @NoGC
-fun GcDeferExitBlockingEnd(thOpt: ?*RtNatThread) {
+fun GcExitBlockingManual(thOpt: ?*RtNatThread) {
 	unsafe {
 		if let .Some(th) = thOpt {
-			(*th).deferExitBlocking = 0
 			if LinNatAtomicLoadI64(&(*th).status) == TH_SYSCALL {
 				LinNatGcExitBlocking()
 			}
@@ -1795,7 +1792,6 @@ fun EnsureThreadRegistered() -> ?*RtNatThread {
 		NatOsRegisterSelfThread(th)
 		(*th).status = TH_RUNNING
 		(*th).inGcStop = 0
-		(*th).deferExitBlocking = 0
 		SpinLockRaw(&gThreadListLock)
 		(*th).next = gThreadList
 		gThreadList = .Some(th)
@@ -2365,7 +2361,7 @@ pub fun LinNatGcExitBlocking() {
 				return
 			}
 		}
-		if (*th).inGcStop != 0 || (*th).deferExitBlocking != 0 {
+		if (*th).inGcStop != 0 {
 			NatOsRestoreLastError(savedErr)
 			return
 		}
