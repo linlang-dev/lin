@@ -11,7 +11,7 @@
 目标：破除新语言在 Coding Agent 中的冷启动与幻觉门槛，深化 `--opt speed` / `--opt size` 后端性能、大工程包级增量编译、可调试性与现代服务标准库能力。
 
 - [x] **AI-Native 工具链与机器可读闭环**：`lin check` / `lin build` / `lin test` / `lin bench` / `lin targets` 统一支持 `--format json`（精确 span、稳定诊断码与结构化修复建议）；基于 `prelude.lin` 与 `core`/`std` 源码自动生成浓缩版 `llms.txt`（`lin doc --format llms`，零漂移）；内置轻量 `lin mcp`（stdio JSON-RPC 2.0 MCP Server，暴露 `lin_check` / `lin_test` / `lin_inspect` / `lin_doc` / `lin_targets` / `lin_llms`）
-- [ ] **静态安全护栏与自动修复（`lin audit` & `lin fix`）**：`lin audit` 扫描并输出工程与依赖的 `unsafe` 块、`@Extern` 符号与 `no_libc` 边界审计报告；`lin fix` 一键自动修复机械性告警（未使用导入/变量、可简写模式等）
+- [ ] **静态安全护栏与自动修复（`lin audit` & `lin fix`）**：已完成 `core.audit`（`@audit.NoAlloc`、`@audit.NoBlocking`、`@audit.NoUnsafe`、`@audit.Trust`）与 `lin audit`（`unsafe`/`@Extern`/`no_libc`/能力边界报告、单态化 IR 调用图最短路径 BFS 审计、`lin.toml` `[audit]` 门禁与 `--format json`）；待完成 `lin fix` 一键自动修复机械性告警（未使用导入/变量、可简写模式等）
 - [ ] **`--opt speed` / `--opt size` 中端优化管线升级**：保持 `--opt default` 亚秒级编译不变；扩展 `--opt speed` / `--opt size` 优化能力，落地逃逸分析（未逃逸 `box`/闭包栈上分配）、标量替换（SROA）、循环不变量外提（LICM）、边界检查消除（BCE）与全局寄存器分配升级
 - [x] **模块级增量编译缓存与独立编译演进（2A → 2A+ → 2B）**：已完成 2B 终局模块级独立 DAG 编译（动态就绪队列 + `sem` 导出 AST 签名与依赖图 `.lgraph` 快路径），原生四架构（`x86_64`/`aarch64`/`riscv64`/`loongarch64`）输出 `.lmod` 可重定位目标码模块，`wasm32`/`js` 输出 `.lmir` IR 模块，全面接入 `lin build` / `lin test` / `lin bench`，并收口至全局内容寻址 CAS 缓存（`LIN_CACHE_DIR` / OS `lin-build/{mod,runtime,build,test,gen}` + OS Temp）
 - [x] **去项目内 `.lin/deps` 副本（直连全局只读包缓存）**：已完成全局内容寻址构建缓存（`LIN_CACHE_DIR` / OS `lin-build/{mod,runtime,build,test,gen}` + OS Temp）与多托管源隔离（`$LIN_HOME/cache/pkg/<host>/<owner>/<repo>/<rev>`），并改造 `manifest` / `lin.lock` / `lin tree` / `LSP` 依赖解析直接引用只读的 `$LIN_HOME/cache/pkg/...` 源码树，彻底消除项目目录下的 `.lin/deps/` 副本拷贝

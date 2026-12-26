@@ -1,0 +1,434 @@
+//! Monomorphized IR call-graph audit pass for `core.audit` (`@audit.NoAlloc`, `@audit.NoBlocking`, `@audit.NoUnsafe`).
+//!
+//! Pure (zero host-OS dependencies) so `compiler` continues to target `wasm32-none`.
+
+import diag
+
+pub struct IrAuditOptions {
+	pub checkNoAlloc: Bool = true
+	pub checkNoBlocking: Bool = true
+	pub checkNoUnsafeTransitive: Bool = true
+	pub unsafeFuncSyms: Set[String] = []
+}
+
+struct IrAuditEdge {
+	pub target: String
+	pub line: I64
+}
+
+struct IrAuditNodeInfo {
+	pub fnIdx: I64
+	pub name: String
+	pub displayName: String
+	pub sourceFile: String
+	pub sourceLine: I64
+	pub pkgName: String
+	pub isCoreOrStd: Bool
+	pub auditFlags: I64
+	pub directAllocReason: String
+	pub directAllocLine: I64
+	pub directBlockReason: String
+	pub directBlockLine: I64
+	pub edges: List[IrAuditEdge]
+}
+
+fun AuditIsAllocRuntimeSym(sym: String) -> Bool {
+	if sym.StartsWith("lin_gc_alloc") || sym.StartsWith("lin_box_") ||
+			sym.StartsWith("lin_list_new") || sym.StartsWith("lin_list_push") ||
+			sym.StartsWith("lin_list_reserve") || sym.StartsWith("lin_list_grow") ||
+			sym.StartsWith("lin_list_clone") || sym.StartsWith("lin_map_new") ||
+			sym.StartsWith("lin_map_set") || sym.StartsWith("lin_map_reserve") ||
+			sym.StartsWith("lin_set_new") || sym.StartsWith("lin_set_add") ||
+			sym.StartsWith("lin_str_concat") || sym.StartsWith("lin_str_from") ||
+			sym.StartsWith("lin_str_clone") || sym.StartsWith("lin_sb_") ||
+			sym.StartsWith("lin_chan_new") || sym.StartsWith("lin_spawn") ||
+			sym.StartsWith("lin_alloc_") {
+		return true
+	}
+	sym.EndsWith("_TryAlloc") || sym.EndsWith("_TryAllocUninit") || sym.EndsWith("_Alloc") ||
+		sym.EndsWith("_TryAllocOne") || sym.EndsWith("_TryAllocArray") ||
+		sym.EndsWith("_TryAllocSlice") || sym.EndsWith("_Realloc") ||
+		sym.EndsWith("_SystemAllocator_Alloc") || sym.EndsWith("_ArenaAllocator_TryNew") ||
+		sym.EndsWith("_ArenaAllocator_Alloc")
+}
+
+fun AuditIsAllocExternSym(sym: String) -> Bool {
+	match sym {
+		"malloc" | "calloc" | "realloc" | "aligned_alloc" | "_aligned_malloc" | "HeapAlloc" |
+			"HeapReAlloc" | "VirtualAlloc" | "mmap" => true
+		_ => false
+	}
+}
+
+fun AuditIsPureExternSym(sym: String) -> Bool {
+	match sym {
+		"memcpy" | "memmove" | "memset" | "memcmp" | "strlen" | "sqrt" | "sqrtf" | "sin" |
+			"sinf" | "cos" | "cosf" | "tan" | "tanf" | "atan2" | "atan2f" | "floor" | "floorf" |
+			"ceil" | "ceilf" | "fabs" | "fabsf" | "pow" | "powf" | "exp" | "expf" | "log" | "logf" |
+			"fma" | "fmaf" => true
+		_ => false
+	}
+}
+
+fun AuditIsBlockingRuntimeSym(sym: String) -> Bool {
+	sym.StartsWith("__nat_blk_") || sym.StartsWith("lin_chan_send") ||
+		sym.StartsWith("lin_chan_recv") || sym == "lin_chan_select" ||
+		sym.StartsWith("lin_time_sleep") || sym.StartsWith("lin_mutex_lock") ||
+		sym.StartsWith("lin_rwlock_rlock") || sym.StartsWith("lin_rwlock_wlock") ||
+		sym.StartsWith("lin_condvar_wait") || sym.StartsWith("lin_thread_join") ||
+		sym.StartsWith("lin_os_wait")
+}
+
+fun AuditIsCoreOrStdFunc(fn: ^IrFunc) -> Bool {
+	if fn.isRuntime {
+		return true
+	}
+	if fn.pkgName == "core" || fn.pkgName == "std" {
+		return true
+	}
+	let p = fn.sourceFile
+	p.StartsWith("core/") || p.StartsWith("core\\") || p.StartsWith("std/") ||
+		p.StartsWith("std\\") || p.StartsWith("runtime/") || p.StartsWith("runtime\\") ||
+		p.Contains("/core/") || p.Contains(#"\core\"#) || p.Contains("/std/") ||
+		p.Contains(#"\std\"#) || p.Contains("/runtime/") || p.Contains(#"\runtime\"#)
+}
+
+fun AuditFuncDisplayName(fn: ^IrFunc) -> String {
+	if fn.linName != "" {
+		fn.linName
+	} else {
+		fn.name
+	}
+}
+
+fun AuditFormatChain(
+	nodes: List[^IrAuditNodeInfo],
+	parents: List[I64],
+	parentLines: List[I64],
+	hitIdx: I64,
+	reason: String,
+	reasonLine: I64,
+) -> String {
+	let rev: List[I64] = []
+	var cur = hitIdx
+	for cur >= 0 {
+		rev.Push(cur)
+		cur = parents[cur]
+	}
+	let sb = StringBuilder.New()
+	var ri = rev.Len() - 1
+	var step: I64 = 0
+	for ri >= 0 {
+		let ni = rev[ri]
+		let nd = nodes[ni]
+		let ln = if step == 0 {
+			nd.sourceLine
+		} else if nd.sourceLine > 0 {
+			nd.sourceLine
+		} else {
+			parentLines[ni]
+		}
+		if step > 0 {
+			sb.Append("\n  -> ")
+		} else {
+			sb.Append("\n  ")
+		}
+		if nd.sourceFile != "" {
+			sb.Append(nd.sourceFile)
+			if ln > 0 {
+				sb.Append(":")
+				sb.Append(ln.ToString())
+			}
+			sb.Append(": ")
+		}
+		sb.Append(nd.displayName)
+		if ri == 0 && reason != "" {
+			sb.Append(" (")
+			if reasonLine > 0 && nd.sourceLine != reasonLine {
+				sb.Append("line ")
+				sb.Append(reasonLine.ToString())
+				sb.Append(": ")
+			}
+			sb.Append(reason)
+			sb.Append(")")
+		}
+		ri -= 1
+		step += 1
+	}
+	sb.Build()
+}
+
+/// Runs shortest-path call-graph BFS audits for `@audit.NoAlloc`, `@audit.NoBlocking`, and
+/// `@audit.NoUnsafe(transitive: true)` over a lowered `IrProgram`.
+pub fun RunIrCallGraphAudit(prog: ^IrProgram, opts: IrAuditOptions) -> List[diag.Diagnostic] {
+	let diags: List[diag.Diagnostic] = []
+	let nodes: List[^IrAuditNodeInfo] = []
+	let nodeByName: Map[String, I64] = [:]
+
+	for fn in prog.funcs {
+		if !fn.isBodyLowered {
+			continue
+		}
+		let idx = nodes.Len()
+		var curLine: I64 = fn.sourceLine
+		var allocReason = ""
+		var allocLine: I64 = 0
+		var blockReason = ""
+		var blockLine: I64 = 0
+		let edges: List[IrAuditEdge] = []
+		let seenEdge: Set[String] = []
+		for blk in fn.blocks {
+			for inst in blk.insts {
+				match inst {
+					.Safepoint(ln) => {
+						if ln > 0 {
+							curLine = ln
+						}
+					}
+					.GcAlloc(_, _, _) => {
+						if allocReason == "" {
+							allocReason = "GcAlloc (heap allocation)"
+							allocLine = curLine
+						}
+					}
+					.MakeClosure(_, _, envReg) => {
+						if envReg >= 0 && allocReason == "" {
+							allocReason = "MakeClosure (heap-allocated closure environment)"
+							allocLine = curLine
+						}
+					}
+					.CallDirect(_, sym, _, _, _) => {
+						if allocReason == "" && AuditIsAllocRuntimeSym(sym) {
+							allocReason = "calls allocator " + sym
+							allocLine = curLine
+						}
+						if blockReason == "" && AuditIsBlockingRuntimeSym(sym) {
+							blockReason = "calls blocking primitive " + sym
+							blockLine = curLine
+						}
+						if !seenEdge.Has(sym) {
+							seenEdge.Add(sym)
+							edges.Push(IrAuditEdge{ target: sym; line: curLine })
+						}
+					}
+					.CallExtern(_, sym, _, _, _, _, _, _) => {
+						var exFlags: I64 = 0
+						var exBlocking: I64 = -1
+						let eid = prog.externBySym.GetOr(sym, -1)
+						if eid >= 0 && eid < prog.externs.Len() {
+							let ex = prog.externs[eid]
+							exFlags = ex.auditFlags
+							exBlocking = ex.blockingMode
+						}
+						let trustNoAlloc = (exFlags & IR_AUDIT_TRUST_NO_ALLOC) != 0
+						let trustNoBlock = (exFlags & IR_AUDIT_TRUST_NO_BLOCKING) != 0
+						if allocReason == "" && !trustNoAlloc {
+							if AuditIsAllocExternSym(sym) {
+								allocReason = "calls extern allocator " + sym
+								allocLine = curLine
+							} else if !AuditIsPureExternSym(sym) {
+								allocReason = "calls unverified @Extern \"" + sym +
+									#"" (annotate with @audit.Trust(noAlloc: true, reason: "...") if allocation-free)"#
+								allocLine = curLine
+							}
+						}
+						if blockReason == "" && exBlocking == 1 && !trustNoBlock {
+							blockReason = "calls @Extern(\"" + sym + "\", blocking: true)"
+							blockLine = curLine
+						}
+					}
+					.CallIndirect(_, _, _, _, _, _) => {
+						if allocReason == "" {
+							allocReason = "indirect call (cannot statically prove allocation-free)"
+							allocLine = curLine
+						}
+						if blockReason == "" {
+							blockReason = "indirect call (cannot statically prove non-blocking)"
+							blockLine = curLine
+						}
+					}
+					.CallDyn(_, _, _, _, _, _) => {
+						if allocReason == "" {
+							allocReason = "dynamic dispatch call (cannot statically prove allocation-free)"
+							allocLine = curLine
+						}
+						if blockReason == "" {
+							blockReason = "dynamic dispatch call (cannot statically prove non-blocking)"
+							blockLine = curLine
+						}
+					}
+					_ => {}
+				}
+			}
+		}
+		let nd = box IrAuditNodeInfo{
+			fnIdx: idx
+			name: fn.name
+			displayName: AuditFuncDisplayName(fn)
+			sourceFile: fn.sourceFile
+			sourceLine: fn.sourceLine
+			pkgName: fn.pkgName
+			isCoreOrStd: AuditIsCoreOrStdFunc(fn)
+			auditFlags: fn.auditFlags
+			directAllocReason: allocReason
+			directAllocLine: allocLine
+			directBlockReason: blockReason
+			directBlockLine: blockLine
+			edges: edges
+		}
+		nodeByName.Set(fn.name, idx)
+		nodes.Push(nd)
+	}
+
+	let nNodes = nodes.Len()
+	var rootIdx: I64 = 0
+	for rootIdx < nNodes {
+		let root = nodes[rootIdx]
+		// 1. @audit.NoAlloc BFS
+		if opts.checkNoAlloc && (root.auditFlags & IR_AUDIT_NO_ALLOC) != 0 {
+			let visited: List[Bool] = List[Bool].WithCapacity(nNodes)
+			let parents: List[I64] = List[I64].WithCapacity(nNodes)
+			let parentLines: List[I64] = List[I64].WithCapacity(nNodes)
+			var vi: I64 = 0
+			for vi < nNodes {
+				visited.Push(false)
+				parents.Push(-1)
+				parentLines.Push(0)
+				vi += 1
+			}
+			let queue: List[I64] = [rootIdx]
+			visited[rootIdx] = true
+			var qi: I64 = 0
+			for qi < queue.Len() {
+				let cur = queue[qi]
+				qi += 1
+				let nd = nodes[cur]
+				if cur != rootIdx && (nd.auditFlags & IR_AUDIT_TRUST_NO_ALLOC) != 0 {
+					continue
+				}
+				if nd.directAllocReason != "" {
+					let msg = "@audit.NoAlloc function `" + root.displayName + "` reaches allocation:" + AuditFormatChain(
+						nodes,
+						parents,
+						parentLines,
+						cur,
+						nd.directAllocReason,
+						nd.directAllocLine,
+					)
+					var d = diag.NewDiagAt(.AUD001, root.sourceFile, diag.PackSpan(root.sourceLine, 1, 1), msg)
+					diags.Push(d)
+					break
+				}
+				for ed in nd.edges {
+					let ti = nodeByName.GetOr(ed.target, -1)
+					if ti >= 0 && !visited[ti] {
+						visited[ti] = true
+						parents[ti] = cur
+						parentLines[ti] = ed.line
+						queue.Push(ti)
+					}
+				}
+			}
+		}
+
+		// 2. @audit.NoBlocking BFS
+		if opts.checkNoBlocking && (root.auditFlags & IR_AUDIT_NO_BLOCKING) != 0 {
+			let visited: List[Bool] = List[Bool].WithCapacity(nNodes)
+			let parents: List[I64] = List[I64].WithCapacity(nNodes)
+			let parentLines: List[I64] = List[I64].WithCapacity(nNodes)
+			var vi: I64 = 0
+			for vi < nNodes {
+				visited.Push(false)
+				parents.Push(-1)
+				parentLines.Push(0)
+				vi += 1
+			}
+			let queue: List[I64] = [rootIdx]
+			visited[rootIdx] = true
+			var qi: I64 = 0
+			for qi < queue.Len() {
+				let cur = queue[qi]
+				qi += 1
+				let nd = nodes[cur]
+				if cur != rootIdx && (nd.auditFlags & IR_AUDIT_TRUST_NO_BLOCKING) != 0 {
+					continue
+				}
+				if nd.directBlockReason != "" {
+					let msg = "@audit.NoBlocking function `" + root.displayName + "` reaches blocking operation:" + AuditFormatChain(
+						nodes,
+						parents,
+						parentLines,
+						cur,
+						nd.directBlockReason,
+						nd.directBlockLine,
+					)
+					var d = diag.NewDiagAt(.AUD002, root.sourceFile, diag.PackSpan(root.sourceLine, 1, 1), msg)
+					diags.Push(d)
+					break
+				}
+				for ed in nd.edges {
+					let ti = nodeByName.GetOr(ed.target, -1)
+					if ti >= 0 && !visited[ti] {
+						visited[ti] = true
+						parents[ti] = cur
+						parentLines[ti] = ed.line
+						queue.Push(ti)
+					}
+				}
+			}
+		}
+
+		// 3. @audit.NoUnsafe(transitive: true) BFS (excludes core/std/runtime trust roots)
+		if opts.checkNoUnsafeTransitive && (root.auditFlags & IR_AUDIT_NO_UNSAFE_TRANSITIVE) != 0 {
+			let visited: List[Bool] = List[Bool].WithCapacity(nNodes)
+			let parents: List[I64] = List[I64].WithCapacity(nNodes)
+			let parentLines: List[I64] = List[I64].WithCapacity(nNodes)
+			var vi: I64 = 0
+			for vi < nNodes {
+				visited.Push(false)
+				parents.Push(-1)
+				parentLines.Push(0)
+				vi += 1
+			}
+			let queue: List[I64] = [rootIdx]
+			visited[rootIdx] = true
+			var qi: I64 = 0
+			for qi < queue.Len() {
+				let cur = queue[qi]
+				qi += 1
+				let nd = nodes[cur]
+				if cur != rootIdx && nd.isCoreOrStd {
+					continue
+				}
+				let locKey = nd.sourceFile + ":" + nd.sourceLine.ToString()
+				if cur != rootIdx && (opts.unsafeFuncSyms.Has(nd.name) || opts.unsafeFuncSyms.Has(locKey)) {
+					let msg = "@audit.NoUnsafe(transitive: true) function `" + root.displayName +
+						"` reaches unsafe code:" + AuditFormatChain(
+						nodes,
+						parents,
+						parentLines,
+						cur,
+						"uses unsafe or @Extern",
+						nd.sourceLine,
+					)
+					var d = diag.NewDiagAt(.AUD003, root.sourceFile, diag.PackSpan(root.sourceLine, 1, 1), msg)
+					diags.Push(d)
+					break
+				}
+				for ed in nd.edges {
+					let ti = nodeByName.GetOr(ed.target, -1)
+					if ti >= 0 && !visited[ti] {
+						visited[ti] = true
+						parents[ti] = cur
+						parentLines[ti] = ed.line
+						queue.Push(ti)
+					}
+				}
+			}
+		}
+
+		rootIdx += 1
+	}
+
+	diags
+}

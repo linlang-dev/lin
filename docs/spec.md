@@ -789,6 +789,10 @@ AttrArg  = [ ident ":" ] Expr .
 | `@Intrinsic` | `Struct`, `Enum`, `Func`, `Method` | 否 | 编译器内建声明，仅限 `core`/`std`（`SEM078`） |
 | `@Derive(traits: Slice[DeriveTrait])` | `Struct`, `Enum` | 否 | 编译期自动派生 `.Ord` 与/或 `.ToString`（字段或载荷不满足对应 Trait 时报 `SEM061`） |
 | `@serde.Serializable(renameAll: Naming = .None, denyUnknown: Bool = false)` | `Struct`, `Enum` | 否 | `std.serde` 序列化 Source Generator 标记（生成目标模块内 `serde.Serialize`/`Deserialize`，配合 `@serde.Field`） |
+| `@audit.NoAlloc` | `Func`, `Method` | 否 | `core.audit` / `lin audit` 调用图审计契约：禁止可达 GC/非托管堆分配及未背书 `@Extern` / 间接调用（`AUD001`，不参与签名染色） |
+| `@audit.NoBlocking` | `Func`, `Method` | 否 | `core.audit` / `lin audit` 调用图审计契约：禁止可达阻塞原语及 `@Extern(..., blocking: true)`（`AUD002`） |
+| `@audit.NoUnsafe(transitive: Bool = false)` | `Func`, `Method` | 否 | `core.audit` / `lin audit` 契约：禁止自身（及 `transitive: true` 时的非 `core`/`std` 可达函数）包含 `unsafe` / `@Extern`（`AUD003`） |
+| `@audit.Trust(noAlloc: Bool = false, noBlocking: Bool = false, reason: String = "")` | `Func`, `Method` | 否 | `core.audit` 显式背书边界（计入 `lin audit` 报告清单；空 `reason` 报警告 `AUD005`） |
 
 ### 11.3 条件编译 `@When` 与 `BuildTarget`
 

@@ -1,0 +1,1056 @@
+@file:When(BuildTarget.HAS_THREADS)
+
+import diag
+import syntax
+import target
+import manifest
+import sem
+import ir
+
+pub struct AuditUnsafeSite {
+	pub pkg: String
+	pub kind: String // "unsafe_block" | "unsafe_func" | "unsafe_var" | "extern"
+	pub name: String
+	pub file: String
+	pub line: I64
+}
+
+pub struct AuditPkgUnsafeSummary {
+	pub pkg: String
+	pub unsafeBlocks: I64 = 0
+	pub unsafeFuncs: I64 = 0
+	pub unsafeVars: I64 = 0
+	pub externs: I64 = 0
+}
+
+pub struct AuditExternEntry {
+	pub sym: String
+	pub lib: String
+	pub abi: String
+	pub blocking: Bool
+	pub file: String
+	pub line: I64
+	pub pkg: String
+	pub trustNoAlloc: Bool = false
+	pub trustNoBlocking: Bool = false
+	pub trustReason: String = ""
+}
+
+pub struct AuditTrustEntry {
+	pub target: String
+	pub file: String
+	pub line: I64
+	pub pkg: String
+	pub noAlloc: Bool
+	pub noBlocking: Bool
+	pub reason: String
+}
+
+pub struct AuditPkgCaps {
+	pub pkg: String
+	pub hasFs: Bool = false
+	pub hasNet: Bool = false
+	pub hasProcess: Bool = false
+	pub hasThreads: Bool = false
+	pub hasGc: Bool = false
+}
+
+pub struct AuditResult {
+	pub ok: Bool
+	pub target: String
+	pub failOn: String
+	pub unsafeSummary: List[AuditPkgUnsafeSummary] = []
+	pub unsafeSites: List[AuditUnsafeSite] = []
+	pub externs: List[AuditExternEntry] = []
+	pub thirdPartyExterns: List[AuditExternEntry] = []
+	pub trusts: List[AuditTrustEntry] = []
+	pub capabilities: List[AuditPkgCaps] = []
+	pub diagnostics: List[diag.Diagnostic] = []
+	pub errorCount: I64 = 0
+	pub warningCount: I64 = 0
+}
+
+fun AuditIsCoreOrStdPath(p: String, pkg: String) -> Bool {
+	if pkg == "core" || pkg == "std" {
+		return true
+	}
+	p.StartsWith("core/") || p.StartsWith("core\\") || p.StartsWith("std/") ||
+		p.StartsWith("std\\") || p.StartsWith("runtime/") || p.StartsWith("runtime\\") ||
+		p.Contains("/core/") || p.Contains(#"\core\"#) || p.Contains("/std/") ||
+		p.Contains(#"\std\"#) || p.Contains("/runtime/") || p.Contains(#"\runtime\"#)
+}
+
+fun AuditGlobMatch(pat: String, s: String) -> Bool {
+	let pLen = pat.Len()
+	let sLen = s.Len()
+	var pi: I64 = 0
+	var si: I64 = 0
+	var starIdx: I64 = -1
+	var matchIdx: I64 = 0
+	for si < sLen {
+		if pi < pLen && pat.ByteAt(pi) == s.ByteAt(si) {
+			pi += 1
+			si += 1
+		} else if pi < pLen && pat.ByteAt(pi) == b'*' {
+			starIdx = pi
+			matchIdx = si
+			pi += 1
+		} else if starIdx >= 0 {
+			pi = starIdx + 1
+			matchIdx += 1
+			si = matchIdx
+		} else {
+			return false
+		}
+	}
+	for pi < pLen && pat.ByteAt(pi) == b'*' {
+		pi += 1
+	}
+	pi == pLen
+}
+
+fun AuditPkgDisplayName(f: syntax.FileNode) -> String {
+	if f.pkgName != "" && f.pkgName != "_root_" {
+		return f.pkgName
+	}
+	"<root>"
+}
+
+fun AuditCollectAuditAliases(f: syntax.FileNode) -> Set[String] {
+	let aliases: Set[String] = []
+	if f.modAlias == "audit" && f.pkgName == "core" {
+		aliases.Add("audit")
+	}
+	for d in f.decls {
+		match *d {
+			.Import(impPath, alias, _, _) => {
+				if impPath == "core.audit" || impPath == "core/audit" {
+					if alias != "" {
+						aliases.Add(alias)
+					} else {
+						aliases.Add("audit")
+					}
+				}
+			}
+			_ => {}
+		}
+	}
+	aliases
+}
+
+struct AuditParsedAttrs {
+	pub hasNoAlloc: Bool = false
+	pub hasNoBlocking: Bool = false
+	pub hasNoUnsafe: Bool = false
+	pub noUnsafeTransitive: Bool = false
+	pub hasTrust: Bool = false
+	pub trustNoAlloc: Bool = false
+	pub trustNoBlocking: Bool = false
+	pub trustReason: String = ""
+	pub trustLine: I64 = 0
+}
+
+fun AuditParseAttrs(attrs: List[syntax.AttrNode], aliases: Set[String]) -> AuditParsedAttrs {
+	var out = AuditParsedAttrs{}
+	for a in attrs {
+		if a.modAlias == "" || !aliases.Has(a.modAlias) {
+			continue
+		}
+		if a.name == "NoAlloc" {
+			out.hasNoAlloc = true
+		} else if a.name == "NoBlocking" {
+			out.hasNoBlocking = true
+		} else if a.name == "NoUnsafe" {
+			out.hasNoUnsafe = true
+			var ai: I64 = 0
+			for arg in a.args {
+				if arg.name == "transitive" || (arg.name == "" && ai == 0) {
+					match (*arg.value).kind {
+						.BoolLit(bv) => {
+							if bv {
+								out.noUnsafeTransitive = true
+							}
+						}
+						_ => {}
+					}
+				}
+				ai += 1
+			}
+		} else if a.name == "Trust" {
+			out.hasTrust = true
+			out.trustLine = a.line
+			var ai: I64 = 0
+			for arg in a.args {
+				if arg.name == "noAlloc" || (arg.name == "" && ai == 0) {
+					match (*arg.value).kind {
+						.BoolLit(bv) => {
+							out.trustNoAlloc = bv
+						}
+						_ => {}
+					}
+				} else if arg.name == "noBlocking" || (arg.name == "" && ai == 1) {
+					match (*arg.value).kind {
+						.BoolLit(bv) => {
+							out.trustNoBlocking = bv
+						}
+						_ => {}
+					}
+				} else if arg.name == "reason" || (arg.name == "" && ai == 2) {
+					match (*arg.value).kind {
+						.StrLit(sv) => {
+							out.trustReason = sv
+						}
+						_ => {}
+					}
+				}
+				ai += 1
+			}
+		}
+	}
+	out
+}
+
+struct AuditExprScan {
+	pub unsafeLines: List[I64]
+	pub usesBox: Bool = false
+	pub usesThreads: Bool = false
+}
+
+fun AuditScanExpr(e: ^syntax.ExprNode, out: ^AuditExprScan) {
+	match (*e).kind {
+		.Unsafe(inner) => {
+			let ln = diag.SpanLine((*e).span)
+			out.unsafeLines.Push(ln)
+			AuditScanExpr(inner, out)
+		}
+		.Asm(_, _, _, _, _) => {
+			out.unsafeLines.Push(diag.SpanLine((*e).span))
+		}
+		.Spawn(inner) => {
+			out.usesThreads = true
+			AuditScanExpr(inner, out)
+		}
+		.Unary(op, sub) => {
+			if op == "box" {
+				out.usesBox = true
+			}
+			AuditScanExpr(sub, out)
+		}
+		.Binary(_, l, r) => {
+			AuditScanExpr(l, out)
+			AuditScanExpr(r, out)
+		}
+		.Cast(sub, _) => AuditScanExpr(sub, out)
+		.Field(sub, _) | .OptField(sub, _) | .GenericRef(sub, _) | .Try(sub) | .Panic(sub) |
+			.Recover(sub) | .VarArg(sub) | .Spread(sub) => {
+			AuditScanExpr(sub, out)
+		}
+		.Index(b, idx) | .OptIndex(b, idx) | .NullCoalesce(b, idx) => {
+			AuditScanExpr(b, out)
+			AuditScanExpr(idx, out)
+		}
+		.Slice(b, hs, s, he, en, hst) => {
+			AuditScanExpr(b, out)
+			if hs {
+				AuditScanExpr(s, out)
+			}
+			if he {
+				AuditScanExpr(en, out)
+			}
+			_ = hst
+		}
+		.OptSlice(b, hs, s, he, en, hst) => {
+			AuditScanExpr(b, out)
+			if hs {
+				AuditScanExpr(s, out)
+			}
+			if he {
+				AuditScanExpr(en, out)
+			}
+			_ = hst
+		}
+		.Return(hasV, v) => {
+			if hasV {
+				AuditScanExpr(v, out)
+			}
+		}
+		.StrInterp(_, exprs) => {
+			for se in exprs {
+				AuditScanExpr(se, out)
+			}
+		}
+		.Call(callee, _, args) => {
+			AuditScanExpr(callee, out)
+			for ae in args {
+				AuditScanExpr(ae, out)
+			}
+		}
+		.StructLit(_, _, flds) => {
+			for fl in flds {
+				AuditScanExpr(fl.value, out)
+			}
+		}
+		.VariantStructLit(_, _, _, flds) => {
+			for fl in flds {
+				AuditScanExpr(fl.value, out)
+			}
+		}
+		.ImplicitVariant(_, args, flds, _) => {
+			for ae in args {
+				AuditScanExpr(ae, out)
+			}
+			for fl in flds {
+				AuditScanExpr(fl.value, out)
+			}
+		}
+		.AnonStructLit(_, posArgs, flds) => {
+			for ae in posArgs {
+				AuditScanExpr(ae, out)
+			}
+			for fl in flds {
+				AuditScanExpr(fl.value, out)
+			}
+		}
+		.ListLit(elems) => {
+			for el in elems {
+				AuditScanExpr(el, out)
+			}
+		}
+		.MapLit(ks, vs) => {
+			for k in ks {
+				AuditScanExpr(k, out)
+			}
+			for v in vs {
+				AuditScanExpr(v, out)
+			}
+		}
+		.Block(stmts, hasTail, tail) => {
+			for st in stmts {
+				AuditScanStmt(st, out)
+			}
+			if hasTail {
+				AuditScanExpr(tail, out)
+			}
+		}
+		.If(c, th, hasEl, el) => {
+			AuditScanExpr(c, out)
+			AuditScanExpr(th, out)
+			if hasEl {
+				AuditScanExpr(el, out)
+			}
+		}
+		.IfLet(_, sc, th, hasEl, el) => {
+			AuditScanExpr(sc, out)
+			AuditScanExpr(th, out)
+			if hasEl {
+				AuditScanExpr(el, out)
+			}
+		}
+		.For(_, _, _, hasCond, cond, hasStep, step, body) => {
+			if hasCond {
+				AuditScanExpr(cond, out)
+			}
+			if hasStep {
+				AuditScanExpr(step, out)
+			}
+			AuditScanExpr(body, out)
+		}
+		.ForLet(_, _, iter, body) => {
+			AuditScanExpr(iter, out)
+			AuditScanExpr(body, out)
+		}
+		.Match(sc, arms) => {
+			AuditScanExpr(sc, out)
+			for arm in arms {
+				if arm.hasGuard {
+					AuditScanExpr(arm.guard, out)
+				}
+				AuditScanExpr(arm.body, out)
+			}
+		}
+		.Select(arms) => {
+			out.usesThreads = true
+			for arm in arms {
+				if arm.kind != 0 {
+					AuditScanExpr(arm.chan, out)
+				}
+				if arm.hasVal {
+					AuditScanExpr(arm.val, out)
+				}
+				if arm.hasGuard {
+					AuditScanExpr(arm.guard, out)
+				}
+				AuditScanExpr(arm.body, out)
+			}
+		}
+		.Lambda(_, body) => {
+			AuditScanExpr(body, out)
+		}
+		.Pin(exprs, body) => {
+			for pe in exprs {
+				AuditScanExpr(pe, out)
+			}
+			AuditScanExpr(body, out)
+		}
+		_ => {}
+	}
+}
+
+fun AuditScanStmt(st: ^syntax.StmtNode, out: ^AuditExprScan) {
+	match *st {
+		.Binding(_, _, _, _, rhs) => AuditScanExpr(rhs, out)
+		.Destruct(_, rhs) => AuditScanExpr(rhs, out)
+		.Const(_, _, _, rhs) => AuditScanExpr(rhs, out)
+		.Discard(e) => AuditScanExpr(e, out)
+		.Assign(_, lhs, rhs) => {
+			AuditScanExpr(lhs, out)
+			AuditScanExpr(rhs, out)
+		}
+		.Return(hasV, v) => {
+			if hasV {
+				AuditScanExpr(v, out)
+			}
+		}
+		.Defer(e) => AuditScanExpr(e, out)
+		.Expr(e) => AuditScanExpr(e, out)
+		_ => {}
+	}
+}
+
+fun EnsurePkgSummary(list: List[AuditPkgUnsafeSummary], idxMap: Map[String, I64], pkg: String) -> I64 {
+	if idxMap.Has(pkg) {
+		return idxMap.GetOr(pkg, 0)
+	}
+	let idx = list.Len()
+	idxMap.Set(pkg, idx)
+	list.Push(AuditPkgUnsafeSummary{ pkg: pkg })
+	idx
+}
+
+fun EnsurePkgCaps(list: List[AuditPkgCaps], idxMap: Map[String, I64], pkg: String) -> I64 {
+	if idxMap.Has(pkg) {
+		return idxMap.GetOr(pkg, 0)
+	}
+	let idx = list.Len()
+	idxMap.Set(pkg, idx)
+	list.Push(AuditPkgCaps{ pkg: pkg })
+	idx
+}
+
+fun AuditCheckFuncDecl(
+	fn: syntax.FuncDeclNode,
+	filePath: String,
+	pkg: String,
+	isCoreStd: Bool,
+	aliases: Set[String],
+	fileNoUnsafe: Bool,
+	checkNoUnsafe: Bool,
+	unsafeSummary: List[AuditPkgUnsafeSummary],
+	unsafePkgIdx: Map[String, I64],
+	unsafeSites: List[AuditUnsafeSite],
+	externs: List[AuditExternEntry],
+	thirdPartyExterns: List[AuditExternEntry],
+	trusts: List[AuditTrustEntry],
+	caps: List[AuditPkgCaps],
+	capPkgIdx: Map[String, I64],
+	unsafeFuncKeys: Set[String],
+	diags: List[diag.Diagnostic],
+) {
+	let pa = AuditParseAttrs(fn.attrs, aliases)
+	let isExt = sem.HasExternAttr(fn.attrs)
+	if pa.hasTrust {
+		trusts.Push(AuditTrustEntry{
+			target: fn.name
+			file: filePath
+			line: if pa.trustLine > 0 {
+				pa.trustLine
+			} else {
+				fn.line
+			}
+			pkg: pkg
+			noAlloc: pa.trustNoAlloc
+			noBlocking: pa.trustNoBlocking
+			reason: pa.trustReason
+		})
+		if pa.trustReason.Trim() == "" {
+			let trLn = if pa.trustLine > 0 {
+				pa.trustLine
+			} else {
+				fn.line
+			}
+			diags.Push(diag.NewDiagAt(
+				.AUD005,
+				filePath,
+				diag.PackSpan(trLn, 1, 1),
+				"@audit.Trust on `" + fn.name + "` should specify a non-empty reason",
+			))
+		}
+	}
+
+	let sumIdx = EnsurePkgSummary(unsafeSummary, unsafePkgIdx, pkg)
+	let capIdx = EnsurePkgCaps(caps, capPkgIdx, pkg)
+	var fnHasUnsafe = false
+	var firstUnsafeLine: I64 = fn.line
+
+	if isExt {
+		let sym = sem.ExternSymbolName(fn.attrs, fn.name)
+		let lib = sem.ExternLibName(fn.attrs)
+		let abi = sem.ExternAbiName(fn.attrs)
+		let blk = sem.ExternBlockingMode(fn.attrs) == 1
+		let exEntry = AuditExternEntry{
+			sym: sym
+			lib: lib
+			abi: abi
+			blocking: blk
+			file: filePath
+			line: fn.line
+			pkg: pkg
+			trustNoAlloc: pa.trustNoAlloc
+			trustNoBlocking: pa.trustNoBlocking
+			trustReason: pa.trustReason
+		}
+		externs.Push(exEntry)
+		if !isCoreStd {
+			thirdPartyExterns.Push(exEntry)
+		}
+		unsafeSummary[sumIdx].externs += 1
+		unsafeSites.Push(AuditUnsafeSite{
+			pkg: pkg
+			kind: "extern"
+			name: sym
+			file: filePath
+			line: fn.line
+		})
+		fnHasUnsafe = true
+	} else if fn.isUnsafe {
+		unsafeSummary[sumIdx].unsafeFuncs += 1
+		unsafeSites.Push(AuditUnsafeSite{
+			pkg: pkg
+			kind: "unsafe_func"
+			name: fn.name
+			file: filePath
+			line: fn.line
+		})
+		fnHasUnsafe = true
+	}
+
+	if fn.hasBody {
+		let scan = box AuditExprScan{ unsafeLines: [] }
+		AuditScanExpr(fn.body, scan)
+		if scan.usesBox {
+			caps[capIdx].hasGc = true
+		}
+		if scan.usesThreads {
+			caps[capIdx].hasThreads = true
+		}
+		for uln in scan.unsafeLines {
+			let effLn = if uln > 0 { uln } else { fn.line }
+			unsafeSummary[sumIdx].unsafeBlocks += 1
+			unsafeSites.Push(AuditUnsafeSite{
+				pkg: pkg
+				kind: "unsafe_block"
+				name: fn.name
+				file: filePath
+				line: effLn
+			})
+			if !fnHasUnsafe {
+				fnHasUnsafe = true
+				firstUnsafeLine = effLn
+			}
+		}
+	}
+
+	if fnHasUnsafe {
+		unsafeFuncKeys.Add(filePath + ":" + fn.line.ToString())
+	}
+
+	if checkNoUnsafe && (pa.hasNoUnsafe || fileNoUnsafe) && fnHasUnsafe {
+		let reason = if isExt {
+			"is declared @Extern"
+		} else if fn.isUnsafe {
+			"is declared unsafe"
+		} else {
+			"contains an unsafe or asm block"
+		}
+		let tag = if fileNoUnsafe && !pa.hasNoUnsafe {
+			"@file:audit.NoUnsafe"
+		} else {
+			"@audit.NoUnsafe"
+		}
+		diags.Push(diag.NewDiagAt(
+			.AUD003,
+			filePath,
+			diag.PackSpan(firstUnsafeLine, 1, 1),
+			tag + " violation in `" + fn.name + "`: " + reason,
+		))
+	}
+}
+
+/// Runs the full `lin audit` analysis (AST boundaries, `[audit]` policy, and IR call-graph BFS).
+pub fun RunProjectAudit(
+	files: List[syntax.FileNode],
+	m: manifest.Manifest,
+	spec: target.TargetSpec,
+	sess: ^ir.CompileSession,
+	failOnOverride: String,
+) -> AuditResult {
+	let unsafeSummary: List[AuditPkgUnsafeSummary] = []
+	let unsafePkgIdx: Map[String, I64] = [:]
+	let unsafeSites: List[AuditUnsafeSite] = []
+	let externs: List[AuditExternEntry] = []
+	let thirdPartyExterns: List[AuditExternEntry] = []
+	let trusts: List[AuditTrustEntry] = []
+	let caps: List[AuditPkgCaps] = []
+	let capPkgIdx: Map[String, I64] = [:]
+	let unsafeFuncKeys: Set[String] = []
+	let diags: List[diag.Diagnostic] = []
+
+	for f in files {
+		let pkg = AuditPkgDisplayName(f)
+		let fp = f.sourcePath
+		let isCoreStd = AuditIsCoreOrStdPath(fp, f.pkgName)
+		let aliases = AuditCollectAuditAliases(f)
+		let filePa = AuditParseAttrs(f.fileAttrs, aliases)
+		let sumIdx = EnsurePkgSummary(unsafeSummary, unsafePkgIdx, pkg)
+		let capIdx = EnsurePkgCaps(caps, capPkgIdx, pkg)
+
+		for d in f.decls {
+			match *d {
+				.Import(impPath, _, _, _) => {
+					if impPath == "std.fs" || impPath.StartsWith("std.fs.") {
+						caps[capIdx].hasFs = true
+					} else if impPath == "std.net" || impPath.StartsWith("std.net.") ||
+							impPath == "std.http" || impPath.StartsWith("std.http.") ||
+							impPath == "std.tls" || impPath.StartsWith("std.tls.") {
+						caps[capIdx].hasNet = true
+					} else if impPath == "std.process" || impPath.StartsWith("std.process.") {
+						caps[capIdx].hasProcess = true
+					} else if impPath == "std.sync" || impPath.StartsWith("std.sync.") {
+						caps[capIdx].hasThreads = true
+					}
+				}
+				.GlobalVar(attrs, _, name, _, _, val, isSafeLet) => {
+					if !isSafeLet {
+						let ln = diag.SpanLine((*val).span)
+						unsafeSummary[sumIdx].unsafeVars += 1
+						unsafeSites.Push(AuditUnsafeSite{
+							pkg: pkg
+							kind: "unsafe_var"
+							name: name
+							file: fp
+							line: ln
+						})
+						if m.audit.checkNoUnsafe && filePa.hasNoUnsafe {
+							diags.Push(diag.NewDiagAt(
+								.AUD003,
+								fp,
+								diag.PackSpan(ln, 1, 1),
+								"@file:audit.NoUnsafe violation: unsafe var `" + name + "`",
+							))
+						}
+					}
+					if sem.HasExternAttr(attrs) {
+						let sym = sem.ExternSymbolName(attrs, name)
+						let exEntry = AuditExternEntry{
+							sym: sym
+							lib: sem.ExternLibName(attrs)
+							abi: sem.ExternAbiName(attrs)
+							blocking: false
+							file: fp
+							line: diag.SpanLine((*val).span)
+							pkg: pkg
+						}
+						externs.Push(exEntry)
+						if !isCoreStd {
+							thirdPartyExterns.Push(exEntry)
+						}
+						unsafeSummary[sumIdx].externs += 1
+					}
+				}
+				.Func(fn) => {
+					AuditCheckFuncDecl(
+						fn,
+						fp,
+						pkg,
+						isCoreStd,
+						aliases,
+						filePa.hasNoUnsafe,
+						m.audit.checkNoUnsafe,
+						unsafeSummary,
+						unsafePkgIdx,
+						unsafeSites,
+						externs,
+						thirdPartyExterns,
+						trusts,
+						caps,
+						capPkgIdx,
+						unsafeFuncKeys,
+						diags,
+					)
+				}
+				.Def(_, _, _, _, _, _, methods, _) => {
+					for mt in methods {
+						AuditCheckFuncDecl(
+							mt,
+							fp,
+							pkg,
+							isCoreStd,
+							aliases,
+							filePa.hasNoUnsafe,
+							m.audit.checkNoUnsafe,
+							unsafeSummary,
+							unsafePkgIdx,
+							unsafeSites,
+							externs,
+							thirdPartyExterns,
+							trusts,
+							caps,
+							capPkgIdx,
+							unsafeFuncKeys,
+							diags,
+						)
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+
+	// [audit] policy checks
+	for denyPkg in m.audit.denyUnsafeDeps {
+		if unsafePkgIdx.Has(denyPkg) {
+			let s = unsafeSummary[unsafePkgIdx.GetOr(denyPkg, 0)]
+			if s.unsafeBlocks > 0 || s.unsafeFuncs > 0 || s.unsafeVars > 0 || s.externs > 0 {
+				diags.Push(diag.NewDiag(.AUD004, "policy deny_unsafe_deps violated by package `" + denyPkg +
+					"` (unsafe_blocks=" + s.unsafeBlocks.ToString() + ", unsafe_funcs=" +
+					s.unsafeFuncs.ToString() + ", unsafe_vars=" + s.unsafeVars.ToString() +
+					", externs=" + s.externs.ToString() + ")"))
+			}
+		}
+	}
+	if m.audit.allowExtern.Len() > 0 {
+		for ex in thirdPartyExterns {
+			var allowed = false
+			for pat in m.audit.allowExtern {
+				if AuditGlobMatch(pat, ex.sym) {
+					allowed = true
+					break
+				}
+			}
+			if !allowed {
+				diags.Push(diag.NewDiagAt(
+					.AUD004,
+					ex.file,
+					diag.PackSpan(ex.line, 1, 1),
+					"policy allow_extern rejected @Extern(\"" + ex.sym + "\") in `" + ex.pkg + "`",
+				))
+			}
+		}
+	}
+
+	// IR call-graph BFS audit
+	let auditSess = ir.CloneCompileSession(sess)
+	auditSess.auditMode = true
+	auditSess.targetOS = spec.OsName()
+	auditSess.targetArch = spec.ArchName()
+	let prog = ir.LowerProgramToIRWithSession(files, false, false, "", false, auditSess)
+	if prog.errors.Len() > 0 {
+		for pe in prog.errors {
+			diags.Push(pe)
+		}
+	} else {
+		let irDiags = ir.RunIrCallGraphAudit(prog, ir.IrAuditOptions{
+			checkNoAlloc: m.audit.checkNoAlloc
+			checkNoBlocking: m.audit.checkNoBlocking
+			checkNoUnsafeTransitive: m.audit.checkNoUnsafe
+			unsafeFuncSyms: unsafeFuncKeys
+		})
+		for id in irDiags {
+			diags.Push(id)
+		}
+	}
+
+	var errCount: I64 = 0
+	var warnCount: I64 = 0
+	for d in diags {
+		match d.severity {
+			.Warning => {
+				warnCount += 1
+			}
+			_ => {
+				errCount += 1
+			}
+		}
+	}
+	let failOn = if failOnOverride != "" {
+		failOnOverride
+	} else if m.audit.failOn != "" {
+		m.audit.failOn
+	} else {
+		"error"
+	}
+	let ok = match failOn {
+		"none" => true
+		"warning" => errCount == 0 && warnCount == 0
+		_ => errCount == 0
+	}
+	AuditResult{
+		ok: ok
+		target: spec.ShortName()
+		failOn: failOn
+		unsafeSummary: unsafeSummary
+		unsafeSites: unsafeSites
+		externs: externs
+		thirdPartyExterns: thirdPartyExterns
+		trusts: trusts
+		capabilities: caps
+		diagnostics: diags
+		errorCount: errCount
+		warningCount: warnCount
+	}
+}
+
+pub fun FormatAuditText(res: AuditResult) -> String {
+	let sb = StringBuilder.New()
+	sb.Append("lin audit (" + res.target + ")\n")
+	sb.Append("\nUnsafe summary:\n")
+	var anyUnsafe = false
+	for s in res.unsafeSummary {
+		if s.unsafeBlocks == 0 && s.unsafeFuncs == 0 && s.unsafeVars == 0 && s.externs == 0 {
+			continue
+		}
+		anyUnsafe = true
+		sb.Append("  " + s.pkg + ": unsafe_blocks=" + s.unsafeBlocks.ToString() + ", unsafe_funcs=" +
+			s.unsafeFuncs.ToString() + ", unsafe_vars=" + s.unsafeVars.ToString() + ", externs=" +
+			s.externs.ToString() + "\n")
+	}
+	if !anyUnsafe {
+		sb.Append("  (none)\n")
+	}
+
+	sb.Append("\n@Extern symbols (" + res.externs.Len().ToString() + ", third-party=" +
+		res.thirdPartyExterns.Len().ToString() + "):\n")
+	if res.externs.Len() == 0 {
+		sb.Append("  (none)\n")
+	} else {
+		for ex in res.externs {
+			sb.Append("  " + ex.sym)
+			if ex.lib != "" {
+				sb.Append(" (lib: " + ex.lib + ")")
+			}
+			if ex.blocking {
+				sb.Append(" [blocking]")
+			}
+			if ex.trustNoAlloc {
+				sb.Append(" [trust:noAlloc]")
+			}
+			if ex.trustNoBlocking {
+				sb.Append(" [trust:noBlocking]")
+			}
+			sb.Append("  " + ex.pkg + " " + ex.file)
+			if ex.line > 0 {
+				sb.Append(":" + ex.line.ToString())
+			}
+			sb.Append("\n")
+		}
+	}
+
+	sb.Append("\nCapabilities:\n")
+	var anyCap = false
+	for c in res.capabilities {
+		if !c.hasFs && !c.hasNet && !c.hasProcess && !c.hasThreads && !c.hasGc {
+			continue
+		}
+		anyCap = true
+		sb.Append("  " + c.pkg + ":")
+		if c.hasFs {
+			sb.Append(" HAS_FS")
+		}
+		if c.hasNet {
+			sb.Append(" HAS_NET")
+		}
+		if c.hasProcess {
+			sb.Append(" HAS_PROCESS")
+		}
+		if c.hasThreads {
+			sb.Append(" HAS_THREADS")
+		}
+		if c.hasGc {
+			sb.Append(" HAS_GC")
+		}
+		sb.Append("\n")
+	}
+	if !anyCap {
+		sb.Append("  (none)\n")
+	}
+
+	if res.trusts.Len() > 0 {
+		sb.Append("\n@audit.Trust attestations (" + res.trusts.Len().ToString() + "):\n")
+		for tr in res.trusts {
+			sb.Append("  " + tr.target + " [")
+			if tr.noAlloc {
+				sb.Append("noAlloc")
+			}
+			if tr.noAlloc && tr.noBlocking {
+				sb.Append(", ")
+			}
+			if tr.noBlocking {
+				sb.Append("noBlocking")
+			}
+			sb.Append("] ")
+			if tr.reason != "" {
+				sb.Append("\"" + tr.reason + "\" ")
+			}
+			sb.Append(tr.file)
+			if tr.line > 0 {
+				sb.Append(":" + tr.line.ToString())
+			}
+			sb.Append("\n")
+		}
+	}
+
+	if res.diagnostics.Len() > 0 {
+		sb.Append("\nDiagnostics:\n")
+		for d in res.diagnostics {
+			sb.Append(d.FormatPlain() + "\n")
+		}
+	}
+	sb.Append("\nResult: " + (if res.ok { "ok" } else { "failed" }) + " (errors=" +
+		res.errorCount.ToString() + ", warnings=" + res.warningCount.ToString() + ", fail_on=" +
+		res.failOn + ")\n")
+	sb.Build()
+}
+
+pub fun FormatAuditJson(res: AuditResult) -> String {
+	let sb = StringBuilder.New()
+	sb.Append(#"{"ok":"#)
+	sb.Append(if res.ok { "true" } else { "false" })
+	sb.Append(#","command":"audit","target":""#)
+	sb.Append(diag.EscapeJson(res.target))
+	sb.Append(#"","fail_on":""#)
+	sb.Append(diag.EscapeJson(res.failOn))
+	sb.Append(#"","errors":"#)
+	sb.Append(res.errorCount.ToString())
+	sb.Append(#","warnings":"#)
+	sb.Append(res.warningCount.ToString())
+	sb.Append(#","unsafe_summary":["#)
+	var i: I64 = 0
+	for s in res.unsafeSummary {
+		if i > 0 {
+			sb.Append(",")
+		}
+		sb.Append(#"{"pkg":""#)
+		sb.Append(diag.EscapeJson(s.pkg))
+		sb.Append(#"","unsafe_blocks":"#)
+		sb.Append(s.unsafeBlocks.ToString())
+		sb.Append(#","unsafe_funcs":"#)
+		sb.Append(s.unsafeFuncs.ToString())
+		sb.Append(#","unsafe_vars":"#)
+		sb.Append(s.unsafeVars.ToString())
+		sb.Append(#","externs":"#)
+		sb.Append(s.externs.ToString())
+		sb.Append("}")
+		i += 1
+	}
+	sb.Append(#"],"externs":["#)
+	i = 0
+	for ex in res.externs {
+		if i > 0 {
+			sb.Append(",")
+		}
+		sb.Append(#"{"sym":""#)
+		sb.Append(diag.EscapeJson(ex.sym))
+		sb.Append(#"","lib":""#)
+		sb.Append(diag.EscapeJson(ex.lib))
+		sb.Append(#"","abi":""#)
+		sb.Append(diag.EscapeJson(ex.abi))
+		sb.Append(#"","blocking":"#)
+		sb.Append(if ex.blocking { "true" } else { "false" })
+		sb.Append(#","pkg":""#)
+		sb.Append(diag.EscapeJson(ex.pkg))
+		sb.Append(#"","file":""#)
+		sb.Append(diag.EscapeJson(ex.file))
+		sb.Append(#"","line":"#)
+		sb.Append(ex.line.ToString())
+		sb.Append(#","trust_no_alloc":"#)
+		sb.Append(if ex.trustNoAlloc { "true" } else { "false" })
+		sb.Append(#","trust_no_blocking":"#)
+		sb.Append(if ex.trustNoBlocking { "true" } else { "false" })
+		sb.Append(#","trust_reason":""#)
+		sb.Append(diag.EscapeJson(ex.trustReason))
+		sb.Append("\"}")
+		i += 1
+	}
+	sb.Append(#"],"no_libc_blockers":["#)
+	i = 0
+	for ex in res.thirdPartyExterns {
+		if i > 0 {
+			sb.Append(",")
+		}
+		sb.Append(#"{"sym":""#)
+		sb.Append(diag.EscapeJson(ex.sym))
+		sb.Append(#"","pkg":""#)
+		sb.Append(diag.EscapeJson(ex.pkg))
+		sb.Append(#"","file":""#)
+		sb.Append(diag.EscapeJson(ex.file))
+		sb.Append(#"","line":"#)
+		sb.Append(ex.line.ToString())
+		sb.Append("}")
+		i += 1
+	}
+	sb.Append(#"],"trusts":["#)
+	i = 0
+	for tr in res.trusts {
+		if i > 0 {
+			sb.Append(",")
+		}
+		sb.Append(#"{"target":""#)
+		sb.Append(diag.EscapeJson(tr.target))
+		sb.Append(#"","pkg":""#)
+		sb.Append(diag.EscapeJson(tr.pkg))
+		sb.Append(#"","file":""#)
+		sb.Append(diag.EscapeJson(tr.file))
+		sb.Append(#"","line":"#)
+		sb.Append(tr.line.ToString())
+		sb.Append(#","no_alloc":"#)
+		sb.Append(if tr.noAlloc { "true" } else { "false" })
+		sb.Append(#","no_blocking":"#)
+		sb.Append(if tr.noBlocking { "true" } else { "false" })
+		sb.Append(#","reason":""#)
+		sb.Append(diag.EscapeJson(tr.reason))
+		sb.Append("\"}")
+		i += 1
+	}
+	sb.Append(#"],"capabilities":["#)
+	i = 0
+	for c in res.capabilities {
+		if i > 0 {
+			sb.Append(",")
+		}
+		sb.Append(#"{"pkg":""#)
+		sb.Append(diag.EscapeJson(c.pkg))
+		sb.Append(#"","HAS_FS":"#)
+		sb.Append(if c.hasFs { "true" } else { "false" })
+		sb.Append(#","HAS_NET":"#)
+		sb.Append(if c.hasNet { "true" } else { "false" })
+		sb.Append(#","HAS_PROCESS":"#)
+		sb.Append(if c.hasProcess { "true" } else { "false" })
+		sb.Append(#","HAS_THREADS":"#)
+		sb.Append(if c.hasThreads { "true" } else { "false" })
+		sb.Append(#","HAS_GC":"#)
+		sb.Append(if c.hasGc { "true" } else { "false" })
+		sb.Append("}")
+		i += 1
+	}
+	sb.Append(#"],"diagnostics":["#)
+	i = 0
+	for d in res.diagnostics {
+		if i > 0 {
+			sb.Append(",")
+		}
+		sb.Append(d.ToJson())
+		i += 1
+	}
+	sb.Append("]}")
+	sb.Build()
+}

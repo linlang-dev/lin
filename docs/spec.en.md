@@ -788,6 +788,10 @@ AttrArg  = [ ident ":" ] Expr .
 | `@Intrinsic` | `Struct`, `Enum`, `Func`, `Method` | No | Compiler intrinsic; restricted to `core`/`std` (`SEM078`) |
 | `@Derive(traits: Slice[DeriveTrait])` | `Struct`, `Enum` | No | Automatically derives `.Ord` and/or `.ToString` (`SEM061` if any field or variant payload lacks the trait) |
 | `@serde.Serializable(renameAll: Naming = .None, denyUnknown: Bool = false)` | `Struct`, `Enum` | No | `std.serde` serialization Source Generator marker (emits in-module `serde.Serialize`/`Deserialize`, paired with `@serde.Field`) |
+| `@audit.NoAlloc` | `Func`, `Method` | No | `core.audit` / `lin audit` call-graph contract: forbids reachable GC/unmanaged allocations and unverified `@Extern` or indirect calls (`AUD001`, no signature coloring) |
+| `@audit.NoBlocking` | `Func`, `Method` | No | `core.audit` / `lin audit` call-graph contract: forbids reachable blocking primitives and `@Extern(..., blocking: true)` (`AUD002`) |
+| `@audit.NoUnsafe(transitive: Bool = false)` | `Func`, `Method` | No | `core.audit` / `lin audit` contract: forbids `unsafe` / `@Extern` in the function (and non-`core`/`std` callees when `transitive: true`) (`AUD003`) |
+| `@audit.Trust(noAlloc: Bool = false, noBlocking: Bool = false, reason: String = "")` | `Func`, `Method` | No | `core.audit` explicit attestation boundary (listed in `lin audit` reports; empty `reason` warns `AUD005`) |
 
 ### 11.3 Conditional Compilation (`@When` and `BuildTarget`)
 

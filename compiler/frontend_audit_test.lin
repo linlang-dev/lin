@@ -1,0 +1,235 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
+
+import std.fs
+import std.process
+import std.testing
+import diag
+import target
+import manifest
+import ir
+import driver
+
+fun AuditDiagSummary(diags: List[diag.Diagnostic]) -> String {
+	let sb = StringBuilder.New()
+	for d in diags {
+		sb.Append(d.FormatPlain())
+		sb.Append("\n")
+	}
+	sb.Build()
+}
+
+fun HasDiagCode(diags: List[diag.Diagnostic], code: String) -> Bool {
+	for d in diags {
+		if d.code.Code() == code {
+			return true
+		}
+	}
+	false
+}
+
+@Test
+fun TestAuditNoAllocNoBlockingAndTrust(t: ^testing.Test) {
+	let dir = t.TempDir() + "/audit_basic"
+	_ = fs.EnsureDir(dir)
+	let srcPath = dir + "/app.lin"
+	let src = """
+		import core.audit
+		import core.audit as aud
+		import core.sort
+
+		@Extern("custom_alloc_free_c_fn")
+		@audit.Trust(noAlloc: true, reason: "verified pure C helper")
+		unsafe fun TrustedPureC(x: I64) -> I64
+
+		@Extern("custom_blocking_c_fn", blocking: true)
+		unsafe fun RawBlockingC(x: I64) -> I64
+
+		@Extern("custom_untrusted_c_fn")
+		unsafe fun UntrustedC(x: I64) -> I64
+
+		@Extern("custom_empty_reason")
+		@audit.Trust(noAlloc: true, reason: "")
+		unsafe fun EmptyReasonTrust(x: I64) -> I64
+
+		fun LeafAlloc(x: I64) -> I64 {
+			let b = box x
+			*b
+		}
+
+		fun MidAlloc(x: I64) -> I64 {
+			LeafAlloc(x) + 1
+		}
+
+		@audit.NoAlloc
+		fun BadAllocEntry(x: I64) -> I64 {
+			MidAlloc(x)
+		}
+
+		@audit.NoAlloc
+		fun BadUntrustedExtern(x: I64) -> I64 {
+			unsafe UntrustedC(x)
+		}
+
+		@audit.NoAlloc
+		fun GoodNoAlloc(x: I64) -> I64 {
+			var arr: Array[I64, 4] = [4, 2, 3, 1]
+			sort.Sort(var arr)
+			arr[0] + unsafe TrustedPureC(x)
+		}
+
+		@audit.Trust(noAlloc: true, reason: "caller audited")
+		fun TrustedWrapper(x: I64) -> I64 {
+			LeafAlloc(x)
+		}
+
+		@aud.NoAlloc
+		fun GoodAliasTrusted(x: I64) -> I64 {
+			TrustedWrapper(x)
+		}
+
+		fun MidBlock(x: I64) -> I64 {
+			unsafe RawBlockingC(x)
+		}
+
+		@audit.NoBlocking
+		fun BadBlockEntry(x: I64) -> I64 {
+			MidBlock(x)
+		}
+
+		@audit.NoBlocking
+		fun GoodNoBlocking(x: I64) -> I64 {
+			x * 2
+		}
+
+		pub fun Main() -> I64 {
+			GoodNoAlloc(1) + GoodAliasTrusted(2) + GoodNoBlocking(3) +
+				BadAllocEntry(4) + BadUntrustedExtern(5) + BadBlockEntry(6) +
+				unsafe EmptyReasonTrust(7)
+		}
+		"""
+	_ = fs.WriteText(srcPath, src)
+
+	let spec = target.HostTargetSpec()
+	let sess = ir.NewCompileSessionForTarget(spec.OsName(), spec.ArchName())
+	sess.auditMode = true
+	let ds = driver.NewDiagSession(false)
+	let files = driver.LoadAndParseEntryWithStdForSession(srcPath, dir, [:], false, "", sess, ds)
+	let res = driver.RunProjectAudit(files, manifest.EmptyManifest(), spec, sess, "")
+	let dump = AuditDiagSummary(res.diagnostics)
+
+	t.Assert(!res.ok, "expected audit failure, got ok:\n" + dump)
+	t.Assert(HasDiagCode(res.diagnostics, "AUD001"), "expected AUD001:\n" + dump)
+	t.Assert(HasDiagCode(res.diagnostics, "AUD002"), "expected AUD002:\n" + dump)
+	t.Assert(HasDiagCode(res.diagnostics, "AUD005"), "expected AUD005 warning for empty reason:\n" + dump)
+	t.Assert(dump.Contains("BadAllocEntry") && dump.Contains("MidAlloc") && dump.Contains("LeafAlloc"), dump)
+	t.Assert(dump.Contains("BadUntrustedExtern") && dump.Contains("custom_untrusted_c_fn"), dump)
+	t.Assert(dump.Contains("BadBlockEntry") && dump.Contains("MidBlock") && dump.Contains("custom_blocking_c_fn"), dump)
+	t.Assert(!dump.Contains("`GoodNoAlloc`"), "GoodNoAlloc must pass:\n" + dump)
+	t.Assert(!dump.Contains("`GoodAliasTrusted`"), "GoodAliasTrusted must pass:\n" + dump)
+	t.Assert(!dump.Contains("`GoodNoBlocking`"), "GoodNoBlocking must pass:\n" + dump)
+	t.Assert(res.trusts.Len() >= 3, "expected at least 3 @audit.Trust entries")
+}
+
+@Test
+fun TestAuditNoUnsafeAndManifestPolicy(t: ^testing.Test) {
+	let dir = t.TempDir() + "/audit_policy"
+	let depDir = dir + "/dep_math"
+	_ = fs.EnsureDir(dir + "/src")
+	_ = fs.EnsureDir(depDir + "/src")
+
+	let depToml = #"[package]\#nname = "dep_math""#
+	let depSrc = "pub fun DirtyUnsafe(x: I64) -> I64 {\n\tunsafe { x + 1 }\n}"
+	_ = fs.WriteText(depDir + "/lin.toml", depToml)
+	_ = fs.WriteText(depDir + "/src/lib.lin", depSrc)
+
+	let appToml = """
+		[package]
+		name = "app"
+
+		[dependencies]
+		dep_math = "./dep_math"
+
+		[audit]
+		deny_unsafe_deps = ["dep_math"]
+		allow_extern = ["allowed_*"]
+		check_no_alloc = true
+		check_no_blocking = true
+		check_no_unsafe = true
+		fail_on = "error"
+		"""
+	let appSrc = """
+		import core.audit
+		import dep_math
+
+		@Extern("allowed_sym")
+		unsafe fun OkExt(x: I64) -> I64
+
+		@Extern("forbidden_sym")
+		unsafe fun BadExt(x: I64) -> I64
+
+		@audit.NoUnsafe
+		fun LocalBadUnsafe(x: I64) -> I64 {
+			unsafe { x + 2 }
+		}
+
+		@audit.NoUnsafe(transitive: true)
+		fun TransitiveBadUnsafe(x: I64) -> I64 {
+			dep_math.DirtyUnsafe(x)
+		}
+
+		@audit.NoUnsafe(transitive: false)
+		fun LocalOkCallsDep(x: I64) -> I64 {
+			dep_math.DirtyUnsafe(x)
+		}
+
+		pub fun Main() -> I64 {
+			LocalBadUnsafe(1) + TransitiveBadUnsafe(2) + LocalOkCallsDep(3) +
+				unsafe OkExt(4) + unsafe BadExt(5)
+		}
+		"""
+	_ = fs.WriteText(dir + "/lin.toml", appToml)
+	_ = fs.WriteText(dir + "/src/main.lin", appSrc)
+
+	let m = manifest.LoadManifest(dir)
+	let spec = target.HostTargetSpec()
+	let sess = ir.NewCompileSessionForTarget(spec.OsName(), spec.ArchName())
+	sess.auditMode = true
+	let ds = driver.NewDiagSession(false)
+	let files = driver.LoadAndParseEntryWithStdForSession(dir + "/src", dir, m.DepsForTarget(spec), false, "", sess, ds)
+	let res = driver.RunProjectAudit(files, m, spec, sess, "")
+	let dump = AuditDiagSummary(res.diagnostics)
+
+	t.Assert(!res.ok, "expected policy & NoUnsafe failures:\n" + dump)
+	t.Assert(HasDiagCode(res.diagnostics, "AUD003"), "expected AUD003:\n" + dump)
+	t.Assert(HasDiagCode(res.diagnostics, "AUD004"), "expected AUD004:\n" + dump)
+	t.Assert(dump.Contains("LocalBadUnsafe"), dump)
+	t.Assert(dump.Contains("TransitiveBadUnsafe") && dump.Contains("DirtyUnsafe"), dump)
+	t.Assert(!dump.Contains("LocalOkCallsDep"), "LocalOkCallsDep should pass non-transitive NoUnsafe:\n" + dump)
+	t.Assert(dump.Contains("deny_unsafe_deps") && dump.Contains("dep_math"), dump)
+	t.Assert(dump.Contains("allow_extern") && dump.Contains("forbidden_sym"), dump)
+	t.Assert(!dump.Contains("allowed_sym"), "allowed_sym must be permitted:\n" + dump)
+
+	let jsonOut = driver.FormatAuditJson(res)
+	t.Assert(jsonOut.Contains(#""command":"audit""#) && jsonOut.Contains(#""unsafe_summary":["#), jsonOut)
+	t.Assert(jsonOut.Contains(#""no_libc_blockers":["#) && jsonOut.Contains(#""capabilities":["#), jsonOut)
+
+	// Verify CLI `lin audit --format json` exits 1 on violations and prints valid envelope
+	let linExe = ".lin/bin/lin" + spec.ExeSuffix()
+	if fs.Exists(linExe) {
+		var cmd = process.Command.New(linExe)
+		cmd.Arg("audit")
+		cmd.Arg("--format")
+		cmd.Arg("json")
+		cmd.Arg(dir)
+		match cmd.Output() {
+			.Ok(out) => {
+				t.Equal(out.status, 1, "expected exit code 1 from lin audit")
+				t.Assert(
+					out.stdout.Contains(#""ok":false"#) && out.stdout.Contains(#""command":"audit""#),
+					"CLI audit JSON: " + out.stdout,
+				)
+			}
+			.Err(e) => t.Fail("CLI audit failed to run: " + e.ToString())
+		}
+	}
+}
