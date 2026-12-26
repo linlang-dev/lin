@@ -1,0 +1,284 @@
+@file:When(BuildTarget.HAS_THREADS)
+
+// Standalone `lin fuzz` subcommand: coverage-guided fuzzing, minimization, and corpus replay.
+
+import std.fs
+import std.process
+import target
+import manifest
+import ir
+import backend
+import driver
+
+fun RunFuzzTarget(
+	ctx: manifest.TargetContext,
+	filter: String,
+	rtDirArg: String,
+	stdDirArg: String,
+	spec: target.TargetSpec,
+	timeMs: I64,
+	runs: I64,
+	seedStr: String,
+	maxLen: I64,
+	replayOnly: Bool,
+	inputFile: String,
+	listOnly: Bool,
+	skipIfEmpty: Bool,
+	sess: ^ir.CompileSession,
+	ds: ^driver.DiagSession,
+) -> I64 {
+	let fuzzSess = sess.WithBuildMode("fuzz")
+		.WithFuzzMode(true)
+		.WithTarget(spec.OsName(), spec.ArchName())
+	let pkgDir = if fs.IsDir(ctx.entry) {
+		ctx.entry
+	} else {
+		manifest.DirOfPath(ctx.entry)
+	}
+	if !replayOnly {
+		fuzzSess.coverMode = true
+		fuzzSess.coverPkgDir = driver.CanonicalAbsPath(pkgDir)
+	}
+	ir.MergeBuildParams(fuzzSess, ctx.manifest.params, sess.buildParams, sess.cliBuildParamKeys)
+	let preRes = driver.RunProjectGenerators(ctx, "pre", stdDirArg, rtDirArg, "", false)
+	if !preRes.ok {
+		return 1
+	}
+	let deps = driver.MergePreGenDeps(ctx, driver.RequireManifestDepsWithDiag(ctx.projectDir, ctx.manifest, spec, ds))
+	let files = driver.LoadAndParseEntryWithStdForSession(
+		ctx.entry,
+		ctx.projectDir,
+		deps,
+		true,
+		stdDirArg,
+		fuzzSess,
+		ds,
+	)
+	if !driver.ApplySemGenerators(ctx, files, deps, stdDirArg, rtDirArg, spec.OsName(), spec.ArchName(), false) {
+		return 1
+	}
+	let dispName = FormatTestTargetDisplay(ctx)
+	if listOnly {
+		let names = driver.ListMatchingAttrFuncs(files, "Fuzz", filter)
+		let prefix = manifest.PathToModDisplay(dispName)
+		for nm in names {
+			Println(prefix + "." + nm)
+		}
+		return 0
+	}
+	if !driver.HasMatchingAttrFunc(files, "Fuzz", filter) {
+		if skipIfEmpty {
+			return 0
+		}
+		Println("0 fuzz targets found")
+		return 0
+	}
+	let host = target.HostTargetSpec()
+	if !spec.SameAs(host) {
+		Println("error: cannot run cross-compiled fuzz binary (" + spec.ShortName() + ") on host (" + host.ShortName() + ")")
+		return 1
+	}
+	let rtFiles = driver.LoadPureRuntimeFilesForProject(rtDirArg, ctx.projectDir)
+	let tStart = unsafe { main_now_nanos() }
+	let stem = driver.TestArtifactStem(ctx, "fuzz_" + filter, tStart)
+	let outExe = stem + spec.ExeSuffix()
+	let emptyHot: Set[String] = []
+	let hotCfg = box backend.HotBuildConfig{ enabled: false; hotFilePaths: emptyHot; metaOutPath: "" }
+	let natErrs = backend.CompileNativeWithSession(
+		files,
+		rtFiles,
+		outExe,
+		false,
+		false,
+		filter,
+		spec,
+		false,
+		false,
+		false,
+		hotCfg,
+		fuzzSess,
+	)
+	if natErrs.Len() > 0 {
+		if fs.Exists(outExe) {
+			driver.RemoveTestArtifact(outExe)
+		}
+		_ = fs.Remove(manifest.DirOfPath(outExe))
+		for ne in natErrs {
+			driver.PrintRichDiagTo(ds, ne, files)
+		}
+		return 1
+	}
+	let testTmpRoot = MakeTestTmpRoot(outExe)
+	defer {
+		driver.RemoveTestArtifact(outExe)
+		_ = fs.RemoveAll(testTmpRoot)
+		_ = fs.Remove(manifest.DirOfPath(outExe))
+	}
+	var cmd = process.Command.New(driver.ToExecPath(outExe))
+	cmd.Env("LIN_TEST_TMP_ROOT", testTmpRoot)
+	cmd.Env("LIN_FUZZ_MODE", if replayOnly { "replay" } else { "fuzz" })
+	cmd.Env("LIN_FUZZ_IN_TEST", "0")
+	cmd.Env("LIN_FUZZ_CORPUS_DIR", pkgDir + "/testdata/fuzz")
+	cmd.Env("LIN_FUZZ_TIME_MS", timeMs.ToString())
+	cmd.Env("LIN_FUZZ_RUNS", runs.ToString())
+	cmd.Env("LIN_FUZZ_MAX_LEN", maxLen.ToString())
+	cmd.Env("LIN_FUZZ_SEED", seedStr)
+	cmd.Env("LIN_FUZZ_INPUT", inputFile)
+	match cmd.Status() {
+		.Ok(rc) => rc
+		.Err(_) => 1
+	}
+}
+
+fun RunFuzzCmd(args: List[String], ds: ^driver.DiagSession) -> I64 {
+	let sess = ir.NewCompileSession()
+	let rawTargets: List[String] = []
+	var filter = ""
+	var rtDirArg = ""
+	var stdDirArg = ""
+	var spec = target.HostTargetSpec()
+	let cliParams: Map[String, String] = [:]
+	let cliKeys: List[String] = []
+	var timeMs: I64 = 30000
+	var runs: I64 = 0
+	var seedStr = ""
+	var maxLen: I64 = 4096
+	var replayOnly = false
+	var inputFile = ""
+	var listOnly = false
+	var i = 2
+	for i < args.Len() {
+		if (args[i] == "-f" || args[i] == "--filter") && i + 1 < args.Len() {
+			filter = args[i + 1]
+			i += 2
+		} else if args[i] == "--time" && i + 1 < args.Len() {
+			timeMs = ParseBenchDurationMs(args[i + 1], 30000)
+			i += 2
+		} else if args[i].StartsWith("--time=") {
+			timeMs = ParseBenchDurationMs(args[i].Slice(7, args[i].Len()), 30000)
+			i += 1
+		} else if args[i] == "--runs" && i + 1 < args.Len() {
+			runs = driver.ParsePositiveInt(args[i + 1], 0)
+			i += 2
+		} else if args[i].StartsWith("--runs=") {
+			runs = driver.ParsePositiveInt(args[i].Slice(7, args[i].Len()), 0)
+			i += 1
+		} else if args[i] == "--seed" && i + 1 < args.Len() {
+			seedStr = args[i + 1]
+			i += 2
+		} else if args[i].StartsWith("--seed=") {
+			seedStr = args[i].Slice(7, args[i].Len())
+			i += 1
+		} else if args[i] == "--max-len" && i + 1 < args.Len() {
+			maxLen = driver.ParsePositiveInt(args[i + 1], 4096)
+			i += 2
+		} else if args[i].StartsWith("--max-len=") {
+			maxLen = driver.ParsePositiveInt(args[i].Slice(10, args[i].Len()), 4096)
+			i += 1
+		} else if args[i] == "--replay" {
+			replayOnly = true
+			i += 1
+		} else if args[i] == "--input" && i + 1 < args.Len() {
+			inputFile = args[i + 1]
+			replayOnly = true
+			i += 2
+		} else if args[i].StartsWith("--input=") {
+			inputFile = args[i].Slice(8, args[i].Len())
+			replayOnly = true
+			i += 1
+		} else if args[i] == "--list" {
+			listOnly = true
+			i += 1
+		} else if args[i] == "--no-cache" {
+			i += 1
+		} else if args[i] == "-P" || args[i] == "--param" ||
+				(args[i].StartsWith("-P") && args[i].Len() > 2) || args[i].StartsWith("--param=") {
+			let .(bpNext, bpErr) = ParseBuildParamFlag(args, i, cliParams, cliKeys)
+			if bpErr != "" {
+				Println("lin fuzz: " + bpErr)
+				return 2
+			}
+			i = bpNext
+		} else if args[i] == "--opt" && i + 1 < args.Len() {
+			match ir.ParseOptMode(args[i + 1]) {
+				.Some(m) => {
+					sess.optMode = m
+				}
+				.None => {
+					Println("lin fuzz: invalid --opt mode '" + args[i + 1] + "'")
+					return 2
+				}
+			}
+			i += 2
+		} else if args[i].StartsWith("--opt=") {
+			let mv = args[i].Slice(6, args[i].Len())
+			match ir.ParseOptMode(mv) {
+				.Some(m) => {
+					sess.optMode = m
+				}
+				.None => {
+					Println("lin fuzz: invalid --opt mode '" + mv + "'")
+					return 2
+				}
+			}
+			i += 1
+		} else if args[i] == "--runtime" && i + 1 < args.Len() {
+			rtDirArg = args[i + 1]
+			i += 2
+		} else if args[i] == "--std" && i + 1 < args.Len() {
+			stdDirArg = args[i + 1]
+			i += 2
+		} else if args[i] == "--target" && i + 1 < args.Len() {
+			if let .Some(parsed) = target.ParseTargetSpec(args[i + 1]) {
+				spec = parsed
+			} else {
+				Println("lin fuzz: unsupported --target " + args[i + 1])
+				return 2
+			}
+			i += 2
+		} else if args[i].StartsWith("-") {
+			Println("lin fuzz: unknown option '" + args[i] + "'")
+			return 2
+		} else {
+			rawTargets.Push(args[i])
+			i += 1
+		}
+	}
+	ir.MergeBuildParams(sess, [:], cliParams, cliKeys)
+	let jobSpecs: List[TestJobSpec] = if rawTargets.Len() == 0 {
+		[TestJobSpec{ ctx: manifest.ResolveTargetContext("."); filter: filter }]
+	} else {
+		let out: List[TestJobSpec] = []
+		for rt in rawTargets {
+			let .(tgt, subFilter) = SplitTargetAndTestFilter(rt)
+			let effFilter = if subFilter != "" { subFilter } else { filter }
+			out.Push(TestJobSpec{ ctx: manifest.ResolveTargetContext(tgt); filter: effFilter })
+		}
+		out
+	}
+	var failRc: I64 = 0
+	let skipEmpty = jobSpecs.Len() > 1
+	for jb in jobSpecs {
+		let rc = RunFuzzTarget(
+			jb.ctx,
+			jb.filter,
+			rtDirArg,
+			stdDirArg,
+			spec,
+			timeMs,
+			runs,
+			seedStr,
+			maxLen,
+			replayOnly,
+			inputFile,
+			listOnly,
+			skipEmpty,
+			sess,
+			ds,
+		)
+		if rc != 0 && failRc == 0 {
+			failRc = rc
+		}
+	}
+	failRc
+}

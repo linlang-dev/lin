@@ -765,6 +765,7 @@ AttrArg  = [ ident ":" ] Expr .
 | `@Attribute(targets, allowMultiple)` | `Struct` | 否 | 定义自定义注解类型 |
 | `@Test` | `Func` | 否 | 标记测试函数（无参或 `^testing.Test`） |
 | `@Bench` | `Func` | 否 | 标记基准测试函数（无参或 `^testing.Bench`） |
+| `@Fuzz` | `Func` | 否 | 标记模糊测试函数（`^testing.Fuzz`；`lin test` 默认重放种子，`lin fuzz` 覆盖率引导模糊测试） |
 | `@NoGC` | `Func`, `Method`（及 `@file:`） | 否 | 禁止 GC 堆分配 |
 | `@Bare` | `Func`, `Method`（及 `@file:`） | 否 | 裸跑无运行时，隐含 `@NoGC` |
 | `@Unsafe` | `Func`, `Method`（及 `@file:`） | 否 | 函数体默认处于 `unsafe` 上下文 |

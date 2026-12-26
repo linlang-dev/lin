@@ -1,0 +1,331 @@
+//! Shared machine-independent IR basic-block coverage instrumentation pass.
+//!
+//! Used by both `lin test --cover` (line/function coverage & LCOV) and `lin fuzz`
+//! (AFL-style edge/block hit-bucket coverage feedback).
+//! Pure (zero host-OS dependencies) so `compiler` continues to target `wasm32-none`.
+
+fun CovNormPath(raw: String) -> String {
+	if raw == "" {
+		return ""
+	}
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	let n = raw.Len()
+	for i < n {
+		let ch = raw.ByteAt(i)
+		if ch == b'\\' {
+			sb.Append("/")
+		} else {
+			sb.AppendByte(ch)
+		}
+		i += 1
+	}
+	var out = sb.Build()
+	// Strip leading "./"
+	for out.StartsWith("./") {
+		out = out.Slice(2, out.Len())
+	}
+	out
+}
+
+fun CovNormDir(raw: String) -> String {
+	var p = CovNormPath(raw)
+	if p == "" {
+		return ""
+	}
+	if !p.EndsWith("/") {
+		p = p + "/"
+	}
+	p
+}
+
+fun CovPathKey(raw: String) -> String {
+	let p = CovNormPath(raw)
+	if p.Len() >= 2 && p.ByteAt(1) == b':' {
+		let c = p.ByteAt(0)
+		if c >= b'A' && c <= b'Z' {
+			let sb = StringBuilder.New()
+			sb.AppendByte((c as I64 + 32) as U8)
+			sb.Append(p.Slice(1, p.Len()))
+			return sb.Build()
+		}
+	}
+	p
+}
+
+fun CovMatchesPkgDir(normFile: String, normPkgDir: String) -> Bool {
+	if normPkgDir == "" {
+		return true
+	}
+	let fKey = CovPathKey(normFile)
+	let dKey = CovPathKey(normPkgDir)
+	if fKey.StartsWith(dKey) {
+		return true
+	}
+	let fIsAbs = fKey.StartsWith("/") || (fKey.Len() >= 2 && fKey.ByteAt(1) == b':')
+	if !fIsAbs {
+		var i: I64 = 0
+		let n = fKey.Len()
+		for i < n {
+			if fKey.ByteAt(i) == b'/' {
+				let pfx = fKey.Slice(0, i + 1)
+				if dKey == pfx || dKey.EndsWith("/" + pfx) {
+					return true
+				}
+			}
+			i += 1
+		}
+	}
+	false
+}
+
+fun CovIsSyntheticOrRuntime(fn: ^IrFunc) -> Bool {
+	if !fn.isBodyLowered || fn.isRuntime || fn.isNaked || fn.isEntryMain {
+		return true
+	}
+	if fn.name.StartsWith("lin_nat_") || fn.name.StartsWith("lin_cov_") ||
+			fn.name.StartsWith("lin_test_") || fn.name.StartsWith("lin_bench_") ||
+			fn.name.StartsWith("lin_fuzz_") || fn.name.StartsWith("lin_gc_") ||
+			fn.name.StartsWith("lin_race_") {
+		return true
+	}
+	if fn.name.StartsWith("__lin_") && !fn.name.StartsWith("__lin_closure_") &&
+			!fn.name.StartsWith("__lin_spawn_fn_") {
+		return true
+	}
+	false
+}
+
+fun CovIsExcludedFile(normFile: String) -> Bool {
+	if normFile == "" {
+		return true
+	}
+	if normFile.Contains("/runtime/") || normFile.StartsWith("runtime/") {
+		return true
+	}
+	false
+}
+
+fun CovCollectBlockLines(fn: ^IrFunc, blk: ^IrBlock, isEntryBlock: Bool) -> List[I64] {
+	let seen: Set[I64] = []
+	let out: List[I64] = []
+	for ln in blk.sourceLines {
+		if ln > 0 && !seen.Has(ln) {
+			seen.Add(ln)
+			out.Push(ln)
+		}
+	}
+	if out.Len() == 0 {
+		for inst in blk.insts {
+			match inst {
+				.Safepoint(ln) => {
+					if ln > 0 && !seen.Has(ln) {
+						seen.Add(ln)
+						out.Push(ln)
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+	if out.Len() == 0 && isEntryBlock && fn.sourceLine > 0 {
+		out.Push(fn.sourceLine)
+	}
+	out
+}
+
+fun CovAllocVReg(fn: ^IrFunc, kind: IrValKind, linType: String, size: I64) -> I64 {
+	let id = fn.vregs.Len()
+	fn.vregs.Push(IrVReg{
+		id: id
+		kind: kind
+		linType: linType
+		size: size
+	})
+	id
+}
+
+fun CovPrependBlockCounter(fn: ^IrFunc, blk: ^IrBlock, covId: I64) {
+	let baseReg = CovAllocVReg(fn, .Ptr, "*I64", 8)
+	let idxReg = CovAllocVReg(fn, .I64, "I64", 8)
+	let ptrReg = CovAllocVReg(fn, .Ptr, "*I64", 8)
+	let curReg = CovAllocVReg(fn, .I64, "I64", 8)
+	let oneReg = CovAllocVReg(fn, .I64, "I64", 8)
+	let incReg = CovAllocVReg(fn, .I64, "I64", 8)
+	let out: List[IrInst] = List[IrInst].WithCapacity(blk.insts.Len() + 7)
+	out.Push(IrInst.GlobalAddr(baseReg, "__lin_cov_counters"))
+	out.Push(IrInst.ConstInt(idxReg, covId, .I64))
+	out.Push(IrInst.IndexAddr(ptrReg, baseReg, idxReg, 8))
+	out.Push(IrInst.Load(curReg, ptrReg, 0, .I64, 8))
+	out.Push(IrInst.ConstInt(oneReg, 1, .I64))
+	out.Push(IrInst.BinOp(incReg, "+", curReg, oneReg, .I64))
+	out.Push(IrInst.Store(ptrReg, 0, incReg, .I64, 8))
+	for inst in blk.insts {
+		out.Push(inst)
+	}
+	blk.insts = out
+}
+
+fun CovInstrumentPass(
+	prog: ^IrProgram,
+	normPkgDir: String,
+	allowTestFiles: Bool,
+	entrySkipSet: Set[String],
+	var metaSb: StringBuilder,
+) -> I64 {
+	let fuzzMode = prog.session.fuzzMode
+	var covCount: I64 = 0
+	for fn in prog.funcs {
+		if CovIsSyntheticOrRuntime(fn) {
+			continue
+		}
+		if entrySkipSet.Has(fn.name) {
+			continue
+		}
+		let normFile = CovNormPath(fn.sourceFile)
+		if CovIsExcludedFile(normFile) {
+			continue
+		}
+		if !allowTestFiles && normFile.EndsWith("_test.lin") {
+			continue
+		}
+		// Prefer root-package check when available; fall back to directory matching.
+		if fn.modAlias != "" {
+			continue
+		}
+		if normPkgDir != "" && !CovMatchesPkgDir(normFile, normPkgDir) {
+			continue
+		}
+		// Skip std.testing helper frames during fuzz/coverage instrumentation.
+		if normFile.Contains("/std/testing/") || normFile.StartsWith("std/testing/") {
+			continue
+		}
+		let dispName = if fn.linName != "" {
+			fn.linName
+		} else {
+			fn.name
+		}
+		var bi: I64 = 0
+		for blk in fn.blocks {
+			let lines = CovCollectBlockLines(fn, blk, bi == 0)
+			if !fuzzMode && lines.Len() == 0 {
+				bi += 1
+				continue
+			}
+			let covId = covCount
+			covCount += 1
+			metaSb.Append(normFile)
+			metaSb.Append("\t")
+			metaSb.Append(dispName)
+			metaSb.Append("\t")
+			metaSb.Append(fn.sourceLine.ToString())
+			metaSb.Append("\t")
+			var li: I64 = 0
+			for ln in lines {
+				if li > 0 {
+					metaSb.Append(",")
+				}
+				metaSb.Append(ln.ToString())
+				li += 1
+			}
+			metaSb.Append("\n")
+			CovPrependBlockCounter(fn, blk, covId)
+			bi += 1
+		}
+	}
+	covCount
+}
+
+fun InstrumentIrCoverage(prog: ^IrProgram) {
+	if !prog.session.coverMode {
+		return
+	}
+	if prog.globalBySym.Has("__lin_cov_counters") {
+		return
+	}
+	let normPkgDir = CovNormDir(prog.session.coverPkgDir)
+	let entrySkipSet: Set[String] = []
+	for te in prog.testEntries {
+		entrySkipSet.Add(te)
+	}
+	for fe in prog.fuzzEntries {
+		entrySkipSet.Add(fe)
+	}
+	var metaSb = StringBuilder.New()
+	var covCount = CovInstrumentPass(prog, normPkgDir, false, entrySkipSet, var metaSb)
+	// Fallback for single-file fuzz targets whose helper code lives in *_test.lin.
+	if covCount == 0 && prog.session.fuzzMode {
+		covCount = CovInstrumentPass(prog, normPkgDir, true, entrySkipSet, var metaSb)
+	}
+	let metaStr = metaSb.Build()
+	let i64Lid = prog.layoutByType.GetOr("I64", 0)
+	let cntSize = if covCount > 0 { covCount * 8 } else { 8 }
+	let cntGid = prog.globals.Len()
+	prog.globalBySym.Set("__lin_cov_counters", cntGid)
+	prog.globals.Push(IrGlobal{
+		id: cntGid
+		sym: "__lin_cov_counters"
+		linType: "I64"
+		layoutId: i64Lid
+		kind: 2
+		strVal: ""
+		hexVal: ""
+		intVal: 0
+		size: cntSize
+		align: 8
+		isThreadLocal: false
+		isExport: false
+		isExtern: false
+		isConst: false
+		isUsed: true
+	})
+	let metaGid = prog.globals.Len()
+	prog.globalBySym.Set("__lin_cov_meta_str", metaGid)
+	prog.globals.Push(IrGlobal{
+		id: metaGid
+		sym: "__lin_cov_meta_str"
+		linType: "*U8"
+		layoutId: 0
+		kind: 1
+		strVal: metaStr
+		hexVal: ""
+		intVal: metaStr.Len()
+		size: metaStr.Len() + 1
+		align: 1
+		isThreadLocal: false
+		isExport: false
+		isExtern: false
+		isConst: true
+		isUsed: true
+	})
+	// Prepend lin_cov_register(&__lin_cov_counters, covCount, &__lin_cov_meta_str)
+	// to the synthesized test/fuzz entry main.
+	let mainName = if prog.funcByName.Has("__lin_fuzz_main") {
+		"__lin_fuzz_main"
+	} else if prog.funcByName.Has("__lin_test_main") {
+		"__lin_test_main"
+	} else {
+		""
+	}
+	if mainName != "" {
+		let mIdx = prog.funcByName.GetOr(mainName, -1)
+		if mIdx >= 0 && mIdx < prog.funcs.Len() {
+			let mFn = prog.funcs[mIdx]
+			if mFn.blocks.Len() > 0 {
+				let entryBlk = mFn.blocks[0]
+				let cntPtr = CovAllocVReg(mFn, .Ptr, "*I64", 8)
+				let cntVal = CovAllocVReg(mFn, .I64, "I64", 8)
+				let metaPtr = CovAllocVReg(mFn, .Ptr, "*CChar", 8)
+				let newInsts: List[IrInst] = List[IrInst].WithCapacity(entryBlk.insts.Len() + 4)
+				newInsts.Push(IrInst.GlobalAddr(cntPtr, "__lin_cov_counters"))
+				newInsts.Push(IrInst.ConstInt(cntVal, covCount, .I64))
+				newInsts.Push(IrInst.GlobalAddr(metaPtr, "__lin_cov_meta_str"))
+				newInsts.Push(IrInst.CallDirect(-1, "lin_cov_register", [cntPtr, cntVal, metaPtr], .Void, 0))
+				for inst in entryBlk.insts {
+					newInsts.Push(inst)
+				}
+				entryBlk.insts = newInsts
+			}
+		}
+	}
+}

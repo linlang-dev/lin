@@ -764,6 +764,7 @@ AttrArg  = [ ident ":" ] Expr .
 | `@Attribute(targets, allowMultiple)` | `Struct` | No | Defines a custom attribute type |
 | `@Test` | `Func` | No | Marks a test function (`()` or `^testing.Test`) |
 | `@Bench` | `Func` | No | Marks a benchmark function (`()` or `^testing.Bench`) |
+| `@Fuzz` | `Func` | No | Marks a fuzz target function (`^testing.Fuzz`; `lin test` replays seeds by default, `lin fuzz` runs coverage-guided fuzzing) |
 | `@NoGC` | `Func`, `Method` (and `@file:`) | No | Forbids GC heap allocation |
 | `@Bare` | `Func`, `Method` (and `@file:`) | No | Runtime-free mode; implies `@NoGC` |
 | `@Unsafe` | `Func`, `Method` (and `@file:`) | No | Body defaults to `unsafe` context |
