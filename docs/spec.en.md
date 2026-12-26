@@ -784,6 +784,7 @@ AttrArg  = [ ident ":" ] Expr .
 | `@Union` | `Struct` | No | Untagged union (forbids GC pointers `SEM042`, reading fields requires `unsafe` `SEM040`) |
 | `@Embed(path: String, optional: Bool = false)` | `Const` | No | Compile-time asset embedding (`SEM065`) |
 | `@BuildParam(name: String)` | `Const` | No | Compile-time build parameter injection (`CLI -P/--param` > `lin.toml [params]` > code default; omit `=` to mark required, `SEM065`) |
+| `@Suppress(codes: Slice[String])` | `Struct`, `Enum`, `Trait`, `Def`, `Func`, `Method`, `Const`, `GlobalVar`, `TypeAlias` (and `@file:`) | **Yes** | Locally suppresses the listed warning diagnostic codes (only warning-severity codes such as `WARN001`–`WARN006` and `AUD005`; error or unknown codes report `SEM047`) |
 | `@When(cond: Bool)` | `Struct`, `Enum`, `Trait`, `Def`, `Func`, `Method`, `Const`, `GlobalVar`, `TypeAlias` (and `@file:`) | **Yes** | Conditional compilation pruning |
 | `@ReprC` | `Struct`, `Enum` | No | C ABI compatible layout (`SEM042`) |
 | `@Intrinsic` | `Struct`, `Enum`, `Func`, `Method` | No | Compiler intrinsic; restricted to `core`/`std` (`SEM078`) |
