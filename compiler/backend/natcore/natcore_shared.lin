@@ -1,0 +1,1560 @@
+@file:When(BuildTarget.HAS_THREADS)
+
+// Shared native backend primitives: binary buffers, relocations, GC stack maps, linear scan helpers,
+// inline asm parsers, runtime IR disk cache, and linker input container.
+
+import core.ffi { CVoid }
+import diag
+import dwarf
+import ir
+import manifest
+import std.fs
+import std.hash
+import std.os
+import std.process
+import std.time
+import syntax
+import target
+
+pub fun NatMarkExecutableIfUnixHost(outExe: String) {
+	if os.HostOs() != "windows" {
+		var cmd = process.Command.New("chmod")
+		cmd.Arg("+x")
+		cmd.Arg(outExe)
+		_ = cmd.Status()
+	}
+}
+
+pub const IMAGE_BASE: I64 = 0x140000000
+
+pub const ELF_IMAGE_BASE: I64 = 0x400000
+
+/// Relocation entry emitted by x86_64 codegen or data sections.
+pub struct NatReloc {
+	pub sec: I64 // 0 = .text, 1 = .rdata, 2 = .data
+	pub off: I64 // byte offset within section
+	pub sym: String // target symbol (fn, global, or "__imp_<extern>")
+	pub isAbs64: Bool // false = rel32 (RIP-relative), true = abs64 (ImageBase + rva)
+	pub addend: I64
+}
+
+pub struct NatSelectBranchInfo {
+	pub ok: Bool = false
+	pub mergeBlk: I64 = -1
+	pub dstV: I64 = -1
+	pub isConst: Bool = false
+	pub srcV: I64 = -1
+	pub imm: I64 = 0
+}
+
+pub fun NatComputeBlockPredCounts(fn: ^ir.IrFunc) -> List[I64] {
+	let n = fn.blocks.Len()
+	let preds: List[I64] = []
+	var i = 0
+	for i < n {
+		preds.Push(0)
+		i += 1
+	}
+	if n > 0 {
+		preds[0] = 1
+	}
+	for blk in fn.blocks {
+		match blk.term {
+			.Br(t) => {
+				if t >= 0 && t < n {
+					preds[t] = preds[t] + 1
+				}
+			}
+			.CondBr(_, tb, eb) => {
+				if tb >= 0 && tb < n {
+					preds[tb] = preds[tb] + 1
+				}
+				if eb >= 0 && eb < n {
+					preds[eb] = preds[eb] + 1
+				}
+			}
+			.Switch(_, _, targets, defB) => {
+				for t in targets {
+					if t >= 0 && t < n {
+						preds[t] = preds[t] + 1
+					}
+				}
+				if defB >= 0 && defB < n {
+					preds[defB] = preds[defB] + 1
+				}
+			}
+			_ => {}
+		}
+	}
+	preds
+}
+
+pub fun NatKindIsSelectScalar(k: ir.IrValKind) -> Bool {
+	if ir.IrKindIsFloat(k) {
+		return false
+	}
+	match k {
+		.Void => false
+		.Aggregate(_) => false
+		_ => true
+	}
+}
+
+pub fun NatAnalyzeSelectBranch(fn: ^ir.IrFunc, blkIdx: I64, blkEndPos: I64, vEnds: List[I64]) -> NatSelectBranchInfo {
+	let empty = NatSelectBranchInfo{}
+	if blkIdx < 0 || blkIdx >= fn.blocks.Len() {
+		return empty
+	}
+	let blk = fn.blocks[blkIdx]
+	var mergeBlk = -1
+	match blk.term {
+		.Br(t) => {
+			mergeBlk = t
+		}
+		_ => {
+			return empty
+		}
+	}
+	if mergeBlk < 0 || mergeBlk >= fn.blocks.Len() {
+		return empty
+	}
+	let nI = blk.insts.Len()
+	if nI == 1 {
+		match blk.insts[0] {
+			.Move(d, s, k, _) => {
+				if d >= 0 && s >= 0 && NatKindIsSelectScalar(k) {
+					return NatSelectBranchInfo{
+						ok: true
+						mergeBlk: mergeBlk
+						dstV: d
+						isConst: false
+						srcV: s
+						imm: 0
+					}
+				}
+			}
+			.ConstInt(d, imm, k) => {
+				if d >= 0 && NatKindIsSelectScalar(k) {
+					return NatSelectBranchInfo{
+						ok: true
+						mergeBlk: mergeBlk
+						dstV: d
+						isConst: true
+						srcV: -1
+						imm: imm
+					}
+				}
+			}
+			.ConstBool(d, bv) => {
+				if d >= 0 {
+					return NatSelectBranchInfo{
+						ok: true
+						mergeBlk: mergeBlk
+						dstV: d
+						isConst: true
+						srcV: -1
+						imm: if bv { 1 } else { 0 }
+					}
+				}
+			}
+			_ => {}
+		}
+		return empty
+	}
+	if nI == 2 {
+		var tmpV = -1
+		var imm: I64 = 0
+		match blk.insts[0] {
+			.ConstInt(td, cv, tk) => {
+				if td >= 0 && NatKindIsSelectScalar(tk) {
+					tmpV = td
+					imm = cv
+				}
+			}
+			.ConstBool(td, bv) => {
+				if td >= 0 {
+					tmpV = td
+					imm = if bv { 1 } else { 0 }
+				}
+			}
+			_ => {}
+		}
+		if tmpV >= 0 && tmpV < vEnds.Len() && vEnds[tmpV] <= blkEndPos {
+			match blk.insts[1] {
+				.Move(d, s, k, _) => {
+					if d >= 0 && s == tmpV && NatKindIsSelectScalar(k) {
+						return NatSelectBranchInfo{
+							ok: true
+							mergeBlk: mergeBlk
+							dstV: d
+							isConst: true
+							srcV: -1
+							imm: imm
+						}
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+	empty
+}
+
+@Extern("lin_list_append_bytes")
+pub fun nat_list_append_bytes(dst: List[U8], src: *U8, n: I64)
+
+pub fun NatAppendU8List(dst: List[U8], src: List[U8], count: I64) {
+	let n = if count < src.Len() { count } else { src.Len() }
+	if n <= 0 {
+		return
+	}
+	fixed (src) {
+		unsafe {
+			nat_list_append_bytes(dst, src.AsPtr(), n)
+		}
+	}
+}
+
+pub struct NatBuf {
+	pub bytes: List[U8]
+}
+
+def NatBuf {
+	pub fun New() -> NatBuf {
+		NatBuf{ bytes: [] }
+	}
+
+	pub fun Len(self) -> I64 {
+		self.bytes.Len()
+	}
+
+	pub fun Emit8(var self, b: I64) {
+		self.bytes.Push((b & 0xFF) as U8)
+	}
+
+	pub fun Emit16LE(var self, v: I64) {
+		self.Emit8(v)
+		self.Emit8(v >> 8)
+	}
+
+	pub fun Emit32LE(var self, v: I64) {
+		self.Emit8(v)
+		self.Emit8(v >> 8)
+		self.Emit8(v >> 16)
+		self.Emit8(v >> 24)
+	}
+
+	pub fun Emit64LE(var self, v: I64) {
+		self.Emit32LE(v)
+		self.Emit32LE(v >> 32)
+	}
+
+	pub fun EmitBytes(var self, s: String) {
+		let n = s.Len()
+		if n <= 0 {
+			return
+		}
+		fixed (s) {
+			unsafe {
+				nat_list_append_bytes(self.bytes, s.AsPtr(), n)
+			}
+		}
+	}
+
+	pub fun EmitCStr(var self, s: String) {
+		self.EmitBytes(s)
+		self.Emit8(0)
+	}
+
+	pub fun AppendU8List(var self, src: List[U8], count: I64) {
+		NatAppendU8List(self.bytes, src, count)
+	}
+
+	pub fun EmitZeros(var self, n: I64) {
+		var i = 0
+		for i < n {
+			self.Emit8(0)
+			i += 1
+		}
+	}
+
+	pub fun AlignTo(var self, align: I64, padByte: I64) {
+		if align <= 1 {
+			return
+		}
+		for self.bytes.Len() % align != 0 {
+			self.Emit8(padByte)
+		}
+	}
+
+	pub fun Patch16LE(var self, off: I64, v: I64) {
+		self.bytes[off] = (v & 0xFF) as U8
+		self.bytes[off + 1] = ((v >> 8) & 0xFF) as U8
+	}
+
+	pub fun Patch32LE(var self, off: I64, v: I64) {
+		self.bytes[off] = (v & 0xFF) as U8
+		self.bytes[off + 1] = ((v >> 8) & 0xFF) as U8
+		self.bytes[off + 2] = ((v >> 16) & 0xFF) as U8
+		self.bytes[off + 3] = ((v >> 24) & 0xFF) as U8
+	}
+
+	pub fun Patch64LE(var self, off: I64, v: I64) {
+		self.Patch32LE(off, v)
+		self.Patch32LE(off + 4, v >> 32)
+	}
+
+	pub fun ReadI64LE(self, off: I64) -> I64 {
+		var res: U64 = 0
+		var i = 7
+		for i >= 0 {
+			res = (res << 8) | (self.bytes[off + i] as U64)
+			i -= 1
+		}
+		res as I64
+	}
+}
+
+pub struct X64MagicDivResult {
+	pub magic: U64
+	pub shift: I64
+	pub addFlag: Bool
+}
+
+/// Computes Granlund-Montgomery / Hacker's Delight (Fig. 10-1) 64-bit signed magic multiplier for `d >= 3`.
+pub fun X64ComputeMagicDivS64(dIn: I64) -> X64MagicDivResult {
+	let ad = dIn as U64
+	let t: U64 = 0x8000000000000000
+	let anc = t - 1 - t % ad
+	var p: I64 = 63
+	var q1 = t / anc
+	var r1 = t - q1 * anc
+	var q2 = t / ad
+	var r2 = t - q2 * ad
+	for {
+		p += 1
+		q1 = q1 << 1
+		r1 = r1 << 1
+		if r1 >= anc {
+			q1 += 1
+			r1 -= anc
+		}
+		q2 = q2 << 1
+		r2 = r2 << 1
+		if r2 >= ad {
+			q2 += 1
+			r2 -= ad
+		}
+		let delta = ad - r2
+		if !(q1 < delta || (q1 == delta && r1 == 0)) {
+			break
+		}
+	}
+	let magic = q2 + 1
+	let needAdd = magic as I64 < 0
+	X64MagicDivResult{ magic: magic; shift: p - 64; addFlag: needAdd }
+}
+
+/// Computes Granlund-Montgomery / Hacker's Delight (Fig. 10-2) 64-bit unsigned magic multiplier for `d >= 3`.
+pub fun X64ComputeMagicDivU64(d: U64) -> X64MagicDivResult {
+	let maxU64: U64 = 0xFFFFFFFFFFFFFFFF
+	let hiBit: U64 = 0x8000000000000000
+	let maxI64U: U64 = 0x7FFFFFFFFFFFFFFF
+	let rem = (0 - d) % d
+	let nc = maxU64 - rem
+	var p: I64 = 63
+	var q1 = hiBit / nc
+	var r1 = hiBit - q1 * nc
+	var q2 = maxI64U / d
+	var r2 = maxI64U - q2 * d
+	var addFlag = false
+	for {
+		p += 1
+		if r1 >= nc - r1 {
+			q1 = (q1 << 1) + 1
+			r1 = (r1 << 1) - nc
+		} else {
+			q1 = q1 << 1
+			r1 = r1 << 1
+		}
+		if r2 + 1 >= d - r2 {
+			if q2 >= maxI64U {
+				addFlag = true
+			}
+			q2 = (q2 << 1) + 1
+			r2 = (r2 << 1) + 1 - d
+		} else {
+			if q2 >= hiBit {
+				addFlag = true
+			}
+			q2 = q2 << 1
+			r2 = (r2 << 1) + 1
+		}
+		let delta = d - 1 - r2
+		if !(p < 128 && (q1 < delta || (q1 == delta && r1 == 0))) {
+			break
+		}
+	}
+	X64MagicDivResult{ magic: q2 + 1; shift: p - 64; addFlag: addFlag }
+}
+
+pub fun X64IsSimd32Op(op: String) -> Bool {
+	op.StartsWith("F32x8_") || op.StartsWith("F64x4_") || op.StartsWith("I32x8_") || op.StartsWith("U8x32_")
+}
+
+pub fun X64MatchSimdOp(sym: String, curFnName: String) -> String {
+	if sym == curFnName {
+		return ""
+	}
+	var tail = ""
+	if sym.StartsWith("lin_m_mod_simd_") {
+		tail = sym.Slice(15, sym.Len())
+	} else if sym.StartsWith("lin_m_") {
+		tail = sym.Slice(6, sym.Len())
+	} else {
+		return ""
+	}
+	if tail == "F32x4_Zero" || tail == "F32x4_Load" || tail == "F32x4_Store" ||
+			tail == "F32x4_Splat" || tail == "F32x4_Sum" || tail == "F32x4_Dot" ||
+			tail == "F32x4_Add" || tail == "F32x4_Sub" || tail == "F32x4_Mul" ||
+			tail == "F32x4_Div" || tail == "F32x4_Min" || tail == "F32x4_Max" ||
+			tail == "F32x4_Sqrt" || tail == "F32x4_Fma" || tail == "F64x2_Zero" ||
+			tail == "F64x2_Load" || tail == "F64x2_Store" || tail == "F64x2_Splat" ||
+			tail == "F64x2_Sum" || tail == "F64x2_Dot" || tail == "F64x2_Add" ||
+			tail == "F64x2_Sub" || tail == "F64x2_Mul" || tail == "F64x2_Div" ||
+			tail == "F64x2_Min" || tail == "F64x2_Max" || tail == "F64x2_Sqrt" ||
+			tail == "F64x2_Fma" || tail == "I32x4_Zero" || tail == "I32x4_Load" ||
+			tail == "I32x4_Store" || tail == "I32x4_Splat" || tail == "I32x4_Add" ||
+			tail == "I32x4_Sub" || tail == "I32x4_BitAnd" || tail == "I32x4_BitOr" ||
+			tail == "I32x4_BitXor" || tail == "U8x16_Zero" || tail == "U8x16_Load" ||
+			tail == "U8x16_Store" || tail == "U8x16_Splat" || tail == "U8x16_EqMask" ||
+			tail == "U8x16_Add" || tail == "U8x16_Sub" || tail == "U8x16_BitAnd" ||
+			tail == "U8x16_BitOr" || tail == "U8x16_BitXor" || tail == "U8x16_Min" ||
+			tail == "U8x16_Max" {
+		return tail
+	}
+	if X64HasAvx2Baseline() {
+		if tail == "F32x8_Zero" || tail == "F32x8_Splat" || tail == "F32x8_Add" ||
+				tail == "F32x8_Sub" || tail == "F32x8_Mul" || tail == "F32x8_Div" ||
+				tail == "F32x8_Min" || tail == "F32x8_Max" || tail == "F32x8_Sqrt" ||
+				tail == "F32x8_Fma" || tail == "F64x4_Zero" || tail == "F64x4_Splat" ||
+				tail == "F64x4_Add" || tail == "F64x4_Sub" || tail == "F64x4_Mul" ||
+				tail == "F64x4_Div" || tail == "F64x4_Min" || tail == "F64x4_Max" ||
+				tail == "F64x4_Sqrt" || tail == "F64x4_Fma" || tail == "I32x8_Zero" ||
+				tail == "I32x8_Splat" || tail == "I32x8_Add" || tail == "I32x8_Sub" ||
+				tail == "I32x8_BitAnd" || tail == "I32x8_BitOr" || tail == "I32x8_BitXor" ||
+				tail == "U8x32_Zero" || tail == "U8x32_Splat" || tail == "U8x32_Add" ||
+				tail == "U8x32_Sub" || tail == "U8x32_Min" || tail == "U8x32_Max" ||
+				tail == "U8x32_BitAnd" || tail == "U8x32_BitOr" || tail == "U8x32_BitXor" {
+			return tail
+		}
+	}
+	""
+}
+
+pub struct NatSpillSlot {
+	pub off: I64
+	pub size: I64
+	pub endPos: I64
+}
+
+pub struct NatFrameSlotRec {
+	pub off: I64
+	pub size: I64
+	pub align: I64
+	pub endPos: I64
+	pub isGcRoot: Bool
+	pub layoutId: I64
+}
+
+pub struct NatSlotInterval {
+	pub sid: I64
+	pub startPos: I64
+	pub endPos: I64
+}
+
+pub fun NatMergeVRegSlot(vregSlot: List[I64], slotFullLife: List[Bool], dst: I64, srcSlot: I64) -> Bool {
+	if dst < 0 || dst >= vregSlot.Len() {
+		return false
+	}
+	let cur = vregSlot[dst]
+	if srcSlot == -2 {
+		if cur >= 0 && cur < slotFullLife.Len() {
+			slotFullLife[cur] = true
+		}
+		if cur != -2 {
+			vregSlot[dst] = -2
+			return true
+		}
+		return false
+	}
+	if srcSlot < 0 || srcSlot >= slotFullLife.Len() {
+		return false
+	}
+	if cur == -1 {
+		vregSlot[dst] = srcSlot
+		return true
+	}
+	if cur == -2 {
+		if !slotFullLife[srcSlot] {
+			slotFullLife[srcSlot] = true
+		}
+		return false
+	}
+	if cur != srcSlot {
+		slotFullLife[cur] = true
+		slotFullLife[srcSlot] = true
+		vregSlot[dst] = -2
+		return true
+	}
+	false
+}
+
+pub fun NatTouchSlotVReg(
+	vregSlot: List[I64],
+	slotStarts: List[I64],
+	slotEnds: List[I64],
+	slotFullLife: List[Bool],
+	v: I64,
+	pos: I64,
+	escapes: Bool
+) {
+	if v < 0 || v >= vregSlot.Len() {
+		return
+	}
+	let sid = vregSlot[v]
+	if sid < 0 || sid >= slotStarts.Len() {
+		return
+	}
+	RecordIntervalUse(slotStarts, slotEnds, sid, pos)
+	if escapes {
+		slotFullLife[sid] = true
+	}
+}
+
+pub struct NatStackFuncRec {
+	pub startOff: I64
+	pub endOff: I64
+	pub saveRegsPacked: I64
+	pub ptrOffs: List[I64]
+	pub traceSym: String
+}
+
+pub struct NatStackAggItem {
+	pub off: I64
+	pub traceSym: String
+}
+
+pub struct NatStackSiteRec {
+	pub retOff: I64
+	pub funcIdx: I64
+	pub liveRegMask: I64
+	pub extraPtrs: List[I64]
+	pub extraAggs: List[NatStackAggItem]
+}
+
+pub fun NatHasClobberInRange(clobbers: List[I64], loExclusive: I64, hiInclusive: I64) -> Bool {
+	if clobbers.Len() == 0 || hiInclusive <= loExclusive {
+		return false
+	}
+	var l = 0
+	var r = clobbers.Len()
+	for l < r {
+		let m = (l + r) / 2
+		if clobbers[m] <= loExclusive {
+			l = m + 1
+		} else {
+			r = m
+		}
+	}
+	l < clobbers.Len() && clobbers[l] <= hiInclusive
+}
+
+pub fun NatAllocSpillSlot(
+	var cursorRef: I64,
+	activeSpills: List[NatSpillSlot],
+	freeSpills: List[NatSpillSlot],
+	needSz: I64,
+	startPos: I64,
+	endPos: I64
+) -> I64 {
+	var bestIdx = -1
+	var bestSize = 0
+	var fi = freeSpills.Len() - 1
+	var checks = 0
+	for fi >= 0 && checks < 256 {
+		let fs = freeSpills[fi]
+		if fs.endPos < startPos && fs.size >= needSz && fs.size <= needSz * 2 + 16 {
+			if bestIdx < 0 || fs.size < bestSize {
+				bestIdx = fi
+				bestSize = fs.size
+				if bestSize == needSz {
+					break
+				}
+			}
+		}
+		fi -= 1
+		checks += 1
+	}
+	var off: I64 = 0
+	var actualSz = needSz
+	if bestIdx >= 0 {
+		off = freeSpills[bestIdx].off
+		actualSz = freeSpills[bestIdx].size
+		let last = freeSpills.Len() - 1
+		if bestIdx != last {
+			freeSpills[bestIdx] = freeSpills[last]
+		}
+		_ = freeSpills.Pop()
+	} else {
+		cursorRef = NatAlignUp(cursorRef + needSz, 8)
+		off = 0 - cursorRef
+	}
+	activeSpills.Push(NatSpillSlot{ off: off; size: actualSz; endPos: endPos })
+	off
+}
+
+pub fun CanonicalLibNameForSpec(spec: target.TargetSpec, lib: String, sym: String) -> String {
+	if spec.IsWindows() {
+		return CanonicalDllName(lib, sym)
+	}
+	if spec.IsApple() {
+		if lib != "" {
+			let l = NatAsciiLower(lib)
+			if l == "c" || l == "libc" || l == "system" || l == "libsystem" ||
+					l == "pthread" || l == "libpthread" || l == "dl" || l == "libdl" || l == "m" ||
+					l == "libm" {
+				return "/usr/lib/libSystem.B.dylib"
+			}
+			if lib.Contains("/") || lib.StartsWith("@") || l.EndsWith(".dylib") {
+				return lib
+			}
+			if l.StartsWith("lib") {
+				return "@rpath/" + lib + ".dylib"
+			}
+			return "@rpath/lib" + lib + ".dylib"
+		}
+		return "/usr/lib/libSystem.B.dylib"
+	}
+	if spec.IsFreeBSD() {
+		if lib != "" {
+			let l = NatAsciiLower(lib)
+			if l == "c" || l == "libc" || l == "libc.so.6" || l == "libc.so.7" || l == "dl" || l == "libdl" {
+				return "libc.so.7"
+			}
+			if l == "pthread" || l == "libpthread" || l == "thr" || l == "libthr" {
+				return "libthr.so.3"
+			}
+			if l == "m" || l == "libm" || l == "libm.so.6" {
+				return "libm.so.5"
+			}
+			if l.StartsWith("lib") && l.Contains(".so") {
+				return lib
+			}
+			return "lib" + lib + ".so"
+		}
+		if sym.StartsWith("pthread_") {
+			return "libthr.so.3"
+		}
+		return "libc.so.7"
+	}
+	if spec.IsAndroid() {
+		if lib != "" {
+			let l = NatAsciiLower(lib)
+			if l == "c" || l == "libc" || l == "libc.so" || l == "libc.so.6" ||
+					l == "pthread" || l == "libpthread" || l == "libpthread.so.0" || l == "dl" ||
+					l == "libdl" || l == "libdl.so.2" || l == "rt" || l == "librt" {
+				return "libc.so"
+			}
+			if l == "m" || l == "libm" || l == "libm.so" || l == "libm.so.6" {
+				return "libm.so"
+			}
+			if l.StartsWith("lib") && l.Contains(".so") {
+				return lib
+			}
+			return "lib" + lib + ".so"
+		}
+		return "libc.so"
+	}
+	if spec.IsOhos() {
+		if lib != "" {
+			let l = NatAsciiLower(lib)
+			if l == "c" || l == "libc" || l == "libc.so" || l == "libc.so.6" ||
+					l == "pthread" || l == "libpthread" || l == "libpthread.so.0" || l == "dl" ||
+					l == "libdl" || l == "libdl.so.2" || l == "rt" || l == "librt" || l == "m" ||
+					l == "libm" || l == "libm.so" || l == "libm.so.6" {
+				return "libc.so"
+			}
+			if l.StartsWith("lib") && l.Contains(".so") {
+				return lib
+			}
+			return "lib" + lib + ".so"
+		}
+		return "libc.so"
+	}
+	CanonicalLibName(true, lib, sym)
+}
+
+pub fun NatSortIndicesByKey(indices: List[I64], keys: List[I64]) {
+	let n = indices.Len()
+	if n <= 1 {
+		return
+	}
+	let tmp: List[I64] = []
+	var ti = 0
+	for ti < n {
+		tmp.Push(0)
+		ti += 1
+	}
+	var width = 1
+	for width < n {
+		var left = 0
+		for left < n {
+			let mid = if left + width < n { left + width } else { n }
+			let right = if left + width * 2 < n {
+				left + width * 2
+			} else {
+				n
+			}
+			var i = left
+			var j = mid
+			var k = left
+			for i < mid && j < right {
+				if keys[indices[i]] <= keys[indices[j]] {
+					tmp[k] = indices[i]
+					i += 1
+				} else {
+					tmp[k] = indices[j]
+					j += 1
+				}
+				k += 1
+			}
+			for i < mid {
+				tmp[k] = indices[i]
+				i += 1
+				k += 1
+			}
+			for j < right {
+				tmp[k] = indices[j]
+				j += 1
+				k += 1
+			}
+			var ci = left
+			for ci < right {
+				indices[ci] = tmp[ci]
+				ci += 1
+			}
+			left += width * 2
+		}
+		width *= 2
+	}
+}
+
+pub fun FindThirdPartyLinuxExtern(userIr: ^ir.IrProgram) -> String {
+	for ext in userIr.externs {
+		let s = ext.sym
+		if s.StartsWith("lin_") {
+			continue
+		}
+		let knownLib = ext.lib == "" || ext.lib == "c" || ext.lib == "libc" || ext.lib == "libc.so.6" ||
+			ext.lib == "pthread" || ext.lib == "libpthread.so.0"
+		let knownSym = s == "memcpy" || s == "memset" || s == "memcmp" || s == "strlen" || s == "mmap" ||
+			s == "munmap" || s == "mprotect" || s == "calloc" || s == "realloc" || s == "free" ||
+			s == "exit" || s == "_exit" || s == "abort" || s == "atexit" || s == "clock_gettime" ||
+			s == "usleep" || s == "sched_yield" || s == "sysconf" || s == "getenv" ||
+			s == "setenv" || s == "unsetenv" || s == "getcwd" || s == "chdir" || s == "rename" ||
+			s == "access" || s == "stat" || s == "lstat" || s == "readlink" || s == "pipe" ||
+			s == "dup2" || s == "fork" || s == "execv" || s == "execve" || s == "waitpid" ||
+			s == "system" || s == "read" || s == "write" || s == "close" || s == "fcntl" ||
+			s == "mkdir" || s == "remove" || s == "fopen" || s == "fread" || s == "fwrite" ||
+			s == "fseek" || s == "ftell" || s == "fclose" || s == "fflush" || s == "fileno" ||
+			s == "fsync" || s == "ferror" || s == "clearerr" || s == "opendir" || s == "readdir" ||
+			s == "closedir" || s == "socket" || s == "setsockopt" || s == "getsockopt" ||
+			s == "bind" || s == "listen" || s == "accept" || s == "connect" || s == "recv" ||
+			s == "send" || s == "sendto" || s == "recvfrom" || s == "getsockname" ||
+			s == "getpeername" || s == "shutdown" || s == "epoll_create1" || s == "epoll_ctl" ||
+			s == "epoll_wait" || s == "eventfd" || s == "__errno_location" || s == "printf" ||
+			s == "snprintf" || s.StartsWith("pthread_")
+		if !knownLib || !knownSym {
+			return s
+		}
+	}
+	""
+}
+
+/// Normalizes an inline assembly mnemonic: trims whitespace, collapses internal whitespace, and lowercases ASCII.
+pub fun NormalizeAsmMnemonic(raw: String) -> String {
+	let sb = StringBuilder.New()
+	var i = 0
+	var inSpace = true
+	for i < raw.Len() {
+		let b = raw.ByteAt(i)
+		if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
+			if !inSpace {
+				sb.Append(" ")
+				inSpace = true
+			}
+		} else {
+			if b >= b'A' && b <= b'Z' {
+				sb.AppendByte((b - b'A' + b'a') as U8)
+			} else {
+				sb.Append(raw.Slice(i, i + 1))
+			}
+			inSpace = false
+		}
+		i += 1
+	}
+	let s = sb.Build()
+	if s.EndsWith(" ") {
+		return s.Slice(0, s.Len() - 1)
+	}
+	s
+}
+
+pub struct ParsedAsmStmt {
+	pub mnemonic: String
+	pub args: List[String]
+}
+
+pub fun SplitAsmStatements(code: String) -> List[String] {
+	let out: List[String] = []
+	let n = code.Len()
+	var s = 0
+	for s < n {
+		var semi = s
+		for semi < n && code.ByteAt(semi) != b';' {
+			semi += 1
+		}
+		var a = s
+		var b = semi
+		for a < b &&
+				(code.ByteAt(a) == b' ' || code.ByteAt(a) == b'\t' || code.ByteAt(a) == b'\r' || code.ByteAt(a) == b'\n') {
+			a += 1
+		}
+		for b > a &&
+				(code.ByteAt(b - 1) == b' ' || code.ByteAt(b - 1) == b'\t' ||
+				code.ByteAt(b - 1) == b'\r' || code.ByteAt(b - 1) == b'\n') {
+			b -= 1
+		}
+		if b > a {
+			out.Push(code.Slice(a, b))
+		}
+		s = semi + 1
+	}
+	out
+}
+
+pub fun SplitCsvTokens(csv: String) -> Set[String] {
+	let out: Set[String] = Set.New()
+	let n = csv.Len()
+	var s = 0
+	for s < n {
+		var c = s
+		for c < n && csv.ByteAt(c) != b',' {
+			c += 1
+		}
+		if c > s {
+			out.Add(csv.Slice(s, c))
+		}
+		s = c + 1
+	}
+	out
+}
+
+pub fun ExpandAsmPlaceholders(stmt: String, regMap: Map[String, String]) -> String {
+	if !stmt.Contains("\${") {
+		return stmt
+	}
+	let sb = StringBuilder.New()
+	let n = stmt.Len()
+	var i = 0
+	for i < n {
+		if i + 2 < n && stmt.ByteAt(i) == b'$' && stmt.ByteAt(i + 1) == b'{' {
+			let start = i + 2
+			var end = start
+			for end < n && stmt.ByteAt(end) != b'}' {
+				end += 1
+			}
+			if end < n && stmt.ByteAt(end) == b'}' {
+				let nm = stmt.Slice(start, end)
+				sb.Append(regMap.GetOr(nm, nm))
+				i = end + 1
+				continue
+			}
+		}
+		sb.AppendByte(stmt.ByteAt(i))
+		i += 1
+	}
+	sb.Build()
+}
+
+pub fun ParseAsmStmt(norm: String) -> ParsedAsmStmt {
+	let n = norm.Len()
+	var sp = 0
+	for sp < n && norm.ByteAt(sp) != b' ' {
+		sp += 1
+	}
+	let mn = norm.Slice(0, sp)
+	let args: List[String] = []
+	if sp < n {
+		var pos = sp + 1
+		var depth = 0
+		var start = pos
+		for pos <= n {
+			let atEnd = pos == n
+			if !atEnd {
+				let b = norm.ByteAt(pos)
+				if b == b'[' {
+					depth += 1
+				} else if b == b']' && depth > 0 {
+					depth -= 1
+				}
+			}
+			if atEnd || (depth == 0 && norm.ByteAt(pos) == b',') {
+				var a = start
+				var b = pos
+				for a < b && norm.ByteAt(a) == b' ' {
+					a += 1
+				}
+				for b > a && norm.ByteAt(b - 1) == b' ' {
+					b -= 1
+				}
+				if b > a {
+					args.Push(norm.Slice(a, b))
+				}
+				start = pos + 1
+			}
+			pos += 1
+		}
+	}
+	ParsedAsmStmt{ mnemonic: mn; args: args }
+}
+
+pub fun ParseAsmImm(raw: String) -> ?I64 {
+	var s = raw
+	if s.StartsWith("#") {
+		s = s.Slice(1, s.Len())
+	}
+	var neg = false
+	if s.StartsWith("-") {
+		neg = true
+		s = s.Slice(1, s.Len())
+	}
+	let v = ParseRawAsmInt(s)
+	if v < 0 {
+		return .None
+	}
+	if neg { .Some(0 - v) } else { .Some(v) }
+}
+
+pub fun ParseArm64GprName(s: String) -> I64 {
+	if s == "xzr" || s == "wzr" {
+		return 31
+	}
+	if (s.StartsWith("x") || s.StartsWith("w")) && s.Len() >= 2 && s.Len() <= 3 {
+		let v = ParseRawAsmInt(s.Slice(1, s.Len()))
+		if v >= 0 && v <= 30 {
+			return v
+		}
+	}
+	-1
+}
+
+pub fun ParseRvGprName(s: String) -> I64 {
+	if s == "zero" || s == "x0" {
+		return 0
+	}
+	if s == "ra" || s == "x1" {
+		return 1
+	}
+	if s == "sp" || s == "x2" {
+		return 2
+	}
+	if s == "s0" || s == "fp" {
+		return 8
+	}
+	if s == "s1" {
+		return 9
+	}
+	if s == "t0" {
+		return 5
+	}
+	if s == "t1" {
+		return 6
+	}
+	if s == "t2" {
+		return 7
+	}
+	if s == "t3" {
+		return 28
+	}
+	if s == "t4" {
+		return 29
+	}
+	if s == "t5" {
+		return 30
+	}
+	if s == "t6" {
+		return 31
+	}
+	if s.StartsWith("a") && s.Len() == 2 {
+		let v = ParseRawAsmInt(s.Slice(1, 2))
+		if v >= 0 && v <= 7 {
+			return 10 + v
+		}
+	}
+	if s.StartsWith("s") && s.Len() >= 2 && s.Len() <= 3 {
+		let v = ParseRawAsmInt(s.Slice(1, s.Len()))
+		if v >= 2 && v <= 11 {
+			return 16 + v
+		}
+	}
+	if s.StartsWith("x") && s.Len() >= 2 && s.Len() <= 3 {
+		let v = ParseRawAsmInt(s.Slice(1, s.Len()))
+		if v >= 0 && v <= 31 {
+			return v
+		}
+	}
+	-1
+}
+
+pub fun ParseRawAsmInt(tok: String) -> I64 {
+	var a = 0
+	var b = tok.Len()
+	for a < b && tok.ByteAt(a) == b' ' {
+		a += 1
+	}
+	for b > a && tok.ByteAt(b - 1) == b' ' {
+		b -= 1
+	}
+	if a >= b {
+		return -1
+	}
+	let s = tok.Slice(a, b)
+	var v: I64 = 0
+	if s.StartsWith("0x") && s.Len() > 2 {
+		var i = 2
+		for i < s.Len() {
+			let c = s.ByteAt(i)
+			var d: I64 = -1
+			if c >= b'0' && c <= b'9' {
+				d = (c - b'0') as I64
+			} else if c >= b'a' && c <= b'f' {
+				d = 10 + (c - b'a') as I64
+			}
+			if d < 0 {
+				return -1
+			}
+			v = (v << 4) | d
+			i += 1
+		}
+		return v
+	}
+	var i = 0
+	for i < s.Len() {
+		let c = s.ByteAt(i)
+		if c < b'0' || c > b'9' {
+			return -1
+		}
+		v = v * 10 + (c - b'0') as I64
+		i += 1
+	}
+	v
+}
+
+/// Parses `.byte`, `.hword`, or `.word` raw machine-code directives into `buf`.
+/// Returns `1` if emitted, `0` if not a directive, or `-1` if malformed / misaligned for `minAlign`.
+pub fun TryEmitRawAsmDirective(m: String, var buf: NatBuf, minAlign: I64) -> I64 {
+	var width = 0
+	var rest = ""
+	if m.StartsWith(".byte ") {
+		width = 1
+		rest = m.Slice(6, m.Len())
+	} else if m.StartsWith(".hword ") {
+		width = 2
+		rest = m.Slice(7, m.Len())
+	} else if m.StartsWith(".word ") {
+		width = 4
+		rest = m.Slice(6, m.Len())
+	} else {
+		return 0
+	}
+	let vals: List[I64] = []
+	var pos = 0
+	for pos <= rest.Len() {
+		var comma = pos
+		for comma < rest.Len() && rest.ByteAt(comma) != b',' {
+			comma += 1
+		}
+		let v = ParseRawAsmInt(rest.Slice(pos, comma))
+		if v < 0 {
+			return -1
+		}
+		vals.Push(v)
+		pos = comma + 1
+	}
+	if vals.Len() == 0 {
+		return -1
+	}
+	if minAlign > 1 && vals.Len() * width % minAlign != 0 {
+		return -1
+	}
+	for v in vals {
+		if width == 1 {
+			buf.Emit8(v & 0xFF)
+		} else if width == 2 {
+			buf.Emit16LE(v & 0xFFFF)
+		} else {
+			buf.Emit32LE(v)
+		}
+	}
+	1
+}
+
+pub fun ResolveRuntimeRootDir(rtFilesIn: List[syntax.FileNode]) -> String {
+	for rf in rtFilesIn {
+		let p = rf.sourcePath
+		if p != "" {
+			let d = manifest.DirOfPath(p)
+			if d != "" && d != "." && d != "/" {
+				return d
+			}
+		}
+	}
+	"runtime"
+}
+
+@Extern("lin_gc_register_global_ptr_slot")
+pub fun nat_gc_register_global_ptr_slot(slotAddr: *CVoid)
+
+pub struct CachedNativeRtIr {
+	pub prog: ^ir.IrProgram
+	pub useLinuxSyscall: Bool
+}
+
+unsafe var gNatRtIrCacheInit: Bool = false
+
+unsafe var gNatRtIrCache: ?Map[String, ^CachedNativeRtIr] = .None
+
+unsafe var gNatSelfExeHashInit: Bool = false
+
+unsafe var gNatSelfExeHash: String = ""
+
+pub struct RtIrHasher {
+	pub inner: hash.FastHasher128
+}
+
+def RtIrHasher {
+	pub fun New() -> RtIrHasher {
+		RtIrHasher{ inner: hash.FastHasher128.New() }
+	}
+
+	pub fun FeedStr(var self, s: String) {
+		self.inner.FeedStr(s)
+	}
+
+	pub fun Hex(self) -> String {
+		self.inner.Hex()
+	}
+}
+
+pub fun NatGetSelfExeHash() -> String {
+	let sharedSig = ir.GetModCacheCompilerSig()
+	if sharedSig.Len() > 0 {
+		return sharedSig
+	}
+	unsafe {
+		if gNatSelfExeHashInit {
+			return gNatSelfExeHash
+		}
+	}
+	var out = ""
+	let args = os.Args()
+	if args.Len() > 0 {
+		let p = args[0]
+		var tryPath = p
+		var openRes = fs.File.Open(tryPath)
+		let okFirst = match openRes {
+			.Ok(_) => true
+			.Err(_) => false
+		}
+		if !okFirst && os.Env("OS") == "Windows_NT" && !p.EndsWith(".exe") {
+			tryPath = p + ".exe"
+			openRes = fs.File.Open(tryPath)
+		}
+		if let .Ok(f0) = openRes {
+			var f = f0
+			defer f.Close()
+			var h = hash.FastHasher128.New()
+			let buf: List[U8] = List[U8].WithCapacity(65536)
+			var total: I64 = 0
+			for {
+				buf.Clear()
+				let n = match f.Read(buf, 65536) {
+					.Ok(v) => v
+					.Err(_) => 0
+				}
+				if n <= 0 {
+					break
+				}
+				total += n
+				h.FeedBytes(buf.AsSlice()[0..n])
+			}
+			if total > 0 {
+				h.FeedI64(total)
+				out = h.Hex()
+			}
+		}
+	}
+	unsafe {
+		gNatSelfExeHash = out
+		gNatSelfExeHashInit = true
+	}
+	out
+}
+
+/// Lists native runtime `.lin` files under `<rtRoot>/native` in deterministic lexicographical order,
+/// excluding dotfiles and `*_test.lin`, and including `native_linux_sys.lin` only when `includeLinuxSys` is true.
+pub fun ListNativeRuntimePaths(rtRoot: String, includeLinuxSys: Bool) -> List[String] {
+	let out: List[String] = []
+	if rtRoot == "" {
+		return out
+	}
+	let natDir = rtRoot + "/native"
+	let names = match fs.ListEntries(natDir) {
+		.Ok(xs) => xs
+		.Err(_) => return out
+	}
+	let filtered: List[String] = []
+	for name in names {
+		if !name.EndsWith(".lin") || name.StartsWith(".") || name.EndsWith("_test.lin") {
+			continue
+		}
+		if name == "native_linux_sys.lin" && !includeLinuxSys {
+			continue
+		}
+		if fs.IsDir(natDir + "/" + name) {
+			continue
+		}
+		filtered.Push(name)
+	}
+	var i: I64 = 1
+	for i < filtered.Len() {
+		let cur = filtered[i]
+		var j = i - 1
+		for j >= 0 && filtered[j] > cur {
+			filtered[j + 1] = filtered[j]
+			j -= 1
+		}
+		filtered[j + 1] = cur
+		i += 1
+	}
+	out.Reserve(filtered.Len())
+	for name in filtered {
+		out.Push(natDir + "/" + name)
+	}
+	out
+}
+
+pub fun LoadOrBuildNativeRtIr(
+	rtFilesIn: List[syntax.FileNode],
+	rtRoot: String,
+	rtOS: String,
+	tArch: String,
+	wantLinuxSyscall: Bool,
+	errs: List[diag.Diagnostic]
+) -> CachedNativeRtIr {
+	if rtFilesIn.Len() == 0 {
+		return CachedNativeRtIr{ prog: ir.NewEmptyIrProgram(); useLinuxSyscall: false }
+	}
+	let optName = ir.OptModeName(ir.GetOptMode())
+	let raceFlag = if ir.IsRaceDetectMode() { "1" } else { "0" }
+	let hotNoInlFlag = if ir.IsHotNoInlineMode() { "1" } else { "0" }
+	let rtCacheKey = rtRoot + "|" + rtOS + "|" + tArch + "|" + (if wantLinuxSyscall { "1" } else { "0" }) + "|" +
+		optName + "|" + raceFlag + "|" + hotNoInlFlag + "|" + rtFilesIn.Len().ToString()
+	unsafe {
+		if !gNatRtIrCacheInit {
+			gNatRtIrCacheInit = true
+			nat_gc_register_global_ptr_slot(&gNatRtIrCache as *CVoid)
+			gNatRtIrCache = .Some([:])
+		}
+		if let .Some(cm) = gNatRtIrCache {
+			match cm.Get(rtCacheKey) {
+				.Some(cached) => return *cached
+				.None => {}
+			}
+		}
+	}
+
+	let extraPaths = ListNativeRuntimePaths(rtRoot, wantLinuxSyscall)
+	let extraCount = extraPaths.Len()
+	let extraSrcs = List[String].WithCapacity(extraCount)
+	var useLinuxSyscall = false
+	for ep in extraPaths {
+		let src = fs.ReadText(ep).Ok() ?? ""
+		if wantLinuxSyscall && ep.EndsWith("/native_linux_sys.lin") && !src.IsEmpty() {
+			useLinuxSyscall = true
+		}
+		extraSrcs.Push(src)
+	}
+
+	// Disk cache lookup (shared across processes & OS backends)
+	var diskCachePath = ""
+	if os.Env("LIN_NO_RT_CACHE") != "1" && rtRoot != "" {
+		let selfHash = NatGetSelfExeHash()
+		if selfHash != "" {
+			var canDiskCache = true
+			var dh = RtIrHasher.New()
+			dh.FeedStr("lin-rt-ir-v4")
+			dh.FeedStr(manifest.LIN_VERSION)
+			dh.FeedStr(selfHash)
+			dh.FeedStr(rtOS)
+			dh.FeedStr(tArch)
+			dh.FeedStr(if useLinuxSyscall { "1" } else { "0" })
+			dh.FeedStr(optName)
+			dh.FeedStr(raceFlag)
+			dh.FeedStr(hotNoInlFlag)
+			for rf in rtFilesIn {
+				if rf.sourcePath == "" {
+					canDiskCache = false
+					break
+				}
+				dh.FeedStr(rf.sourcePath)
+				dh.FeedStr(fs.ReadText(rf.sourcePath).Ok() ?? "")
+			}
+			if canDiskCache {
+				var ei = 0
+				for ei < extraCount {
+					dh.FeedStr(extraPaths[ei])
+					dh.FeedStr(extraSrcs[ei])
+					ei += 1
+				}
+				let rtIrCacheDir = if manifest.DefaultLinHome() != "" {
+					manifest.DefaultLinHome() + "/cache/rt_ir"
+				} else {
+					".lin/cache/rt_ir"
+				}
+				diskCachePath = rtIrCacheDir + "/" + dh.Hex() + ".ir"
+				let cachedBytes = fs.ReadText(diskCachePath).Ok() ?? ""
+				if cachedBytes.Len() >= 20 {
+					if let .Some(decoded) = ir.DecodeIrProgram(cachedBytes) {
+						for df in decoded.funcs {
+							df.isRuntime = true
+						}
+						ValidateRuntimeNoGcInvariant(decoded, errs)
+						if errs.Len() > 0 {
+							return CachedNativeRtIr{ prog: decoded; useLinuxSyscall: false }
+						}
+						let res = CachedNativeRtIr{ prog: decoded; useLinuxSyscall: useLinuxSyscall }
+						unsafe {
+							if let .Some(cm) = gNatRtIrCache {
+								cm.Set(rtCacheKey, box res)
+							}
+						}
+						return res
+					}
+				}
+			}
+		}
+	}
+
+	let rtFiles = List[syntax.FileNode].WithCapacity(rtFilesIn.Len() + extraCount)
+	for rf in rtFilesIn {
+		rtFiles.Push(rf)
+	}
+	let extraParsed = List[?^syntax.ParseResult].WithCapacity(extraCount)
+	var initIdx = 0
+	for initIdx < extraCount {
+		extraParsed.Push(.None)
+		initIdx += 1
+	}
+	let pTasks = List[Task[I64]].WithCapacity(extraCount)
+	var pi = 0
+	for pi < extraCount {
+		let idx = pi
+		let src = extraSrcs[idx]
+		if !src.IsEmpty() {
+			let tk = spawn {
+				extraParsed[idx] = .Some(box syntax.ParseSource(src))
+				0
+			}
+			pTasks.Push(tk)
+		}
+		pi += 1
+	}
+	for tk in pTasks {
+		_ = tk.Join()
+	}
+	pi = 0
+	for pi < extraCount {
+		if let .Some(pr) = extraParsed[pi] {
+			if pr.errors.Len() > 0 {
+				for e in pr.errors {
+					errs.Push(e.WithFile(extraPaths[pi]))
+				}
+				return CachedNativeRtIr{ prog: ir.NewEmptyIrProgram(); useLinuxSyscall: false }
+			}
+			rtFiles.Push(pr.file)
+		}
+		pi += 1
+	}
+	let rtIr = ir.LowerProgramToIRForTarget(rtFiles, false, false, "", true, rtOS, tArch)
+	if rtIr.errors.Len() > 0 {
+		for e in rtIr.errors {
+			errs.Push(e)
+		}
+		return CachedNativeRtIr{ prog: rtIr; useLinuxSyscall: false }
+	}
+	IsolateRuntimeInternalSymbols(rtIr, "__lin_rt_int_")
+	ValidateRuntimeNoGcInvariant(rtIr, errs)
+	if errs.Len() > 0 {
+		return CachedNativeRtIr{ prog: rtIr; useLinuxSyscall: false }
+	}
+	if diskCachePath != "" {
+		let enc = ir.EncodeIrProgram(rtIr)
+		if enc.Len() >= 20 {
+			let rtIrDir = manifest.DirOfPath(diskCachePath)
+			if rtIrDir != "." {
+				_ = fs.EnsureDir(rtIrDir)
+			}
+			let tmpPath = diskCachePath + ".tmp." + time.NowNanos().ToString()
+			match fs.WriteBytes(tmpPath, enc.AsSlice()) {
+				.Ok(_) => {
+					match fs.Rename(tmpPath, diskCachePath) {
+						.Ok(_) => {}
+						.Err(_) => {
+							_ = fs.Remove(tmpPath)
+						}
+					}
+				}
+				.Err(_) => {
+					_ = fs.Remove(tmpPath)
+				}
+			}
+		}
+	}
+	let res = CachedNativeRtIr{ prog: rtIr; useLinuxSyscall: useLinuxSyscall }
+	unsafe {
+		if let .Some(cm) = gNatRtIrCache {
+			cm.Set(rtCacheKey, box res)
+		}
+	}
+	res
+}
+
+/// Architecture-neutral section & symbol container consumed by PE64 / ELF64 / COFF linkers.
+pub struct NatLinkInput {
+	pub target: target.TargetSpec
+	pub code: NatBuf
+	pub relocs: List[NatReloc] = []
+	pub archRelocs: List[NatArchReloc] = []
+	pub rdata: NatBuf
+	pub data: NatBuf
+	pub fnAddrs: Map[String, I64]
+	pub rdataAddrs: Map[String, I64]
+	pub dataAddrs: Map[String, I64]
+	pub externLibs: Map[String, String]
+	pub usedExterns: List[String]
+	pub errors: List[diag.Diagnostic]
+	pub isShared: Bool = false
+	pub sharedName: String = ""
+	pub exportSyms: List[String] = []
+	pub weakSyms: Set[String] = []
+	pub debugFuncs: List[dwarf.DwarfFuncRec] = []
+}
+
+pub fun X64HasAvx2Baseline() -> Bool {
+	(ir.GetCpuBaselineMaskForArch("x86_64") & 0xFFu64) == 0xFFu64
+}
+
+pub fun NatAsciiLower(s: String) -> String {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b >= b'A' && b <= b'Z' {
+			sb.AppendByte(b + 32)
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+pub fun CanonicalLibName(isLinux: Bool, lib: String, sym: String) -> String {
+	if isLinux {
+		if lib != "" {
+			let l = NatAsciiLower(lib)
+			if l == "c" || l == "libc" || l == "libc.so.6" {
+				return "libc.so.6"
+			}
+			if l == "pthread" || l == "libpthread" || l == "libpthread.so.0" {
+				return "libpthread.so.0"
+			}
+			if l == "m" || l == "libm" || l == "libm.so.6" {
+				return "libm.so.6"
+			}
+			if l == "dl" || l == "libdl" || l == "libdl.so.2" {
+				return "libdl.so.2"
+			}
+			if l.StartsWith("lib") && l.Contains(".so") {
+				return lib
+			}
+			return "lib" + lib + ".so"
+		}
+		if sym.StartsWith("pthread_") {
+			return "libpthread.so.0"
+		}
+		return "libc.so.6"
+	}
+	CanonicalDllName(lib, sym)
+}
+
+pub fun CanonicalDllName(lib: String, sym: String) -> String {
+	if lib != "" {
+		let l = NatAsciiLower(lib)
+		if l.EndsWith(".dll") {
+			return l
+		}
+		if l == "msvcrt" || l == "c" {
+			return "ucrtbase.dll"
+		}
+		return l + ".dll"
+	}
+	if sym == "ExitProcess" || sym == "GetStdHandle" || sym == "WriteFile" ||
+			sym == "ReadFile" || sym == "GetConsoleMode" || sym == "WriteConsoleW" ||
+			sym == "MultiByteToWideChar" || sym == "SetConsoleCP" || sym == "SetConsoleOutputCP" ||
+			sym == "GetConsoleCP" || sym == "GetConsoleOutputCP" ||
+			sym == "QueryPerformanceCounter" || sym == "QueryPerformanceFrequency" ||
+			sym == "CreateDirectoryA" || sym == "GetFileAttributesA" || sym == "RemoveDirectoryA" ||
+			sym == "FindFirstFileA" || sym == "FindNextFileA" || sym == "FindClose" ||
+			sym == "CreateThread" || sym == "WaitForSingleObject" || sym == "CloseHandle" ||
+			sym == "InitializeSRWLock" || sym == "AcquireSRWLockExclusive" ||
+			sym == "ReleaseSRWLockExclusive" || sym == "InitializeConditionVariable" ||
+			sym == "SleepConditionVariableSRW" || sym == "WakeConditionVariable" ||
+			sym == "WakeAllConditionVariable" || sym == "TlsAlloc" || sym == "TlsFree" ||
+			sym == "TlsGetValue" || sym == "TlsSetValue" || sym == "GetCommandLineA" ||
+			sym == "GetTickCount" {
+		return "kernel32.dll"
+	}
+	"ucrtbase.dll"
+}
+
+pub const ARM64_REL_BL26: I64 = 1
+pub const ARM64_REL_ADRP_ADD: I64 = 2
+pub const ARM64_REL_ABS64: I64 = 3
+pub const RV64_REL_PCREL: I64 = 2
+pub const RV64_REL_ABS64: I64 = 3
+pub const RV64_REL_CALL: I64 = 4
+pub const LA64_REL_PCREL: I64 = 2
+pub const LA64_REL_ABS64: I64 = 3
+pub const LA64_REL_CALL: I64 = 4
+
+pub struct NatArchReloc {
+	pub off: I64
+	pub sym: String
+	pub addend: I64
+	pub kind: I64
+	pub sec: I64
+}

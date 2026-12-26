@@ -1,0 +1,2194 @@
+// Stage 2B Compact Export AST Stripper & Binary Codec (magic LINAST01):
+// - Strips non-generic function/method bodies to empty stubs (`isExternStub = true`) while
+//   preserving all types, signatures, traits (with default bodies), consts, generic templates,
+//   and attributes needed for 100% faithful cross-module type checking and monomorphization.
+// - Pure in-memory codec (works on all targets including wasm32-none).
+
+import std.hash
+
+@When(BuildTarget.ARCH != .Js && BuildTarget.ARCH != .Wasm32) {
+	@Extern("lin_list_append_bytes")
+	fun AstListAppendBytesRaw(dst: List[U8], src: *U8, n: I64)
+
+	fun AstAppendStrBytes(dst: List[U8], s: String) {
+		let n = s.Len()
+		if n <= 0 {
+			return
+		}
+		fixed (s) {
+			unsafe {
+				AstListAppendBytesRaw(dst, s.AsPtr(), n)
+			}
+		}
+	}
+}
+
+@When(BuildTarget.ARCH == .Js || BuildTarget.ARCH == .Wasm32)
+fun AstAppendStrBytes(dst: List[U8], s: String) {
+	let n = s.Len()
+	var i = 0
+	for i < n {
+		dst.Push(s.ByteAt(i))
+		i += 1
+	}
+}
+
+const AST_CODEC_MAGIC_0: U8 = 76 // 'L'
+const AST_CODEC_MAGIC_1: U8 = 73 // 'I'
+const AST_CODEC_MAGIC_2: U8 = 78 // 'N'
+const AST_CODEC_MAGIC_3: U8 = 65 // 'A'
+const AST_CODEC_MAGIC_4: U8 = 83 // 'S'
+const AST_CODEC_MAGIC_5: U8 = 84 // 'T'
+const AST_CODEC_MAGIC_6: U8 = 48 // '0'
+const AST_CODEC_MAGIC_7: U8 = 49 // '1'
+
+fun StripFuncForLmodExport(fd: FuncDeclNode, keepBody: Bool) -> FuncDeclNode {
+	if keepBody || !fd.hasBody {
+		return fd
+	}
+	FuncDeclNode{
+		attrs: fd.attrs
+		vis: fd.vis
+		isUnsafe: fd.isUnsafe
+		name: fd.name
+		line: fd.line
+		typeParams: fd.typeParams
+		whereBounds: fd.whereBounds
+		params: fd.params
+		isCVarArgs: fd.isCVarArgs
+		hasRet: fd.hasRet
+		retType: fd.retType
+		hasBody: fd.hasBody
+		body: DummyExpr()
+		col: fd.col
+		isExternStub: true
+	}
+}
+
+fun StripDeclForLmodExport(d: ^DeclNode) -> ^DeclNode {
+	match *d {
+		.Import(p, a, syms, aliases) => box DeclNode.Import(p, a, syms, aliases)
+		.Const(attrs, vis, nm, ht, ty, val) => box DeclNode.Const(attrs, vis, nm, ht, ty, val)
+		.GlobalVar(attrs, vis, nm, ht, ty, initExpr, isUns) => {
+			if ht {
+				box DeclNode.GlobalVar(attrs, vis, nm, ht, ty, DummyExpr(), isUns)
+			} else {
+				box DeclNode.GlobalVar(attrs, vis, nm, ht, ty, initExpr, isUns)
+			}
+		}
+		.Struct(attrs, vis, nm, tps, fields) => box DeclNode.Struct(attrs, vis, nm, tps, fields)
+		.Enum(attrs, vis, nm, tps, hasBacking, backingTy, variants) => {
+			box DeclNode.Enum(attrs, vis, nm, tps, hasBacking, backingTy, variants)
+		}
+		.Trait(attrs, vis, nm, tps, supers, bounds, methods) => {
+			// Keep trait default method bodies so downstream implementors inherit them faithfully
+			box DeclNode.Trait(attrs, vis, nm, tps, supers, bounds, methods)
+		}
+		.Def(attrs, tps, bounds, traits, targetTy, targetArgs, methods, consts) => {
+			let keepAll = tps.Len() > 0
+			let outMethods: List[FuncDeclNode] = List[FuncDeclNode].WithCapacity(methods.Len())
+			for m in methods {
+				let keepM = keepAll || m.typeParams.Len() > 0
+				outMethods.Push(StripFuncForLmodExport(m, keepM))
+			}
+			box DeclNode.Def(attrs, tps, bounds, traits, targetTy, targetArgs, outMethods, consts)
+		}
+		.TypeAlias(attrs, vis, nm, tps, ty) => box DeclNode.TypeAlias(attrs, vis, nm, tps, ty)
+		.Func(fd) => {
+			let keepF = fd.typeParams.Len() > 0
+			box DeclNode.Func(StripFuncForLmodExport(fd, keepF))
+		}
+		.AttrGroup(attrs, inner) => {
+			let outInner: List[^DeclNode] = List[^DeclNode].WithCapacity(inner.Len())
+			for id in inner {
+				outInner.Push(StripDeclForLmodExport(id))
+			}
+			box DeclNode.AttrGroup(attrs, outInner)
+		}
+	}
+}
+
+/// Strips non-generic function bodies and typed global initializers from a `FileNode` for `.lmod` export.
+pub fun StripFileForLmodExport(file: FileNode) -> FileNode {
+	let outDecls: List[^DeclNode] = List[^DeclNode].WithCapacity(file.decls.Len())
+	for d in file.decls {
+		outDecls.Push(StripDeclForLmodExport(d))
+	}
+	FileNode{
+		modAlias: file.modAlias
+		decls: outDecls
+		fileDoc: ""
+		docs: []
+		pkgName: file.pkgName
+		pkgVersion: file.pkgVersion
+		fileAttrs: file.fileAttrs
+		fmtDecls: []
+		sourcePath: file.sourcePath
+		declLines: file.declLines
+		isExternStub: true
+	}
+}
+
+struct AstBinWriter {
+	pub buf: List[U8]
+	pub stripLocs: Bool
+}
+
+def AstBinWriter {
+	fun New(cap: I64, stripLocs: Bool) -> AstBinWriter {
+		AstBinWriter{ buf: List[U8].WithCapacity(cap); stripLocs: stripLocs }
+	}
+
+	fun WriteU8(var self, b: U8) {
+		self.buf.Push(b)
+	}
+
+	fun WriteBool(var self, b: Bool) {
+		self.buf.Push(if b { 1u8 } else { 0u8 })
+	}
+
+	fun WriteUVar(var self, v0: U64) {
+		var v = v0
+		for v >= 0x80u64 {
+			self.buf.Push(((v & 0x7Fu64) | 0x80u64) as U8)
+			v = v >> 7u64
+		}
+		self.buf.Push((v & 0x7Fu64) as U8)
+	}
+
+	fun WriteI64(var self, x: I64) {
+		let u = ((x << 1) ^ (x >> 63)) as U64
+		self.WriteUVar(u)
+	}
+
+	fun WriteLoc(var self, x: I64) {
+		self.WriteI64(if self.stripLocs { 0 } else { x })
+	}
+
+	fun WriteStr(var self, s: String) {
+		self.WriteUVar(s.Len() as U64)
+		AstAppendStrBytes(self.buf, s)
+	}
+
+	fun WriteStrList(var self, xs: List[String]) {
+		self.WriteUVar(xs.Len() as U64)
+		for s in xs {
+			self.WriteStr(s)
+		}
+	}
+
+	fun WriteBoolList(var self, xs: List[Bool]) {
+		self.WriteUVar(xs.Len() as U64)
+		for b in xs {
+			self.WriteBool(b)
+		}
+	}
+
+	fun WriteType(var self, t: ^TypeNode) {
+		match *t {
+			.Named(nm, args) => {
+				self.WriteU8(0u8)
+				self.WriteStr(nm)
+				self.WriteTypeList(args)
+			}
+			.Ref(inner) => {
+				self.WriteU8(1u8)
+				self.WriteType(inner)
+			}
+			.Ptr(inner) => {
+				self.WriteU8(2u8)
+				self.WriteType(inner)
+			}
+			.Optional(inner) => {
+				self.WriteU8(3u8)
+				self.WriteType(inner)
+			}
+			.Result(okT, errT) => {
+				self.WriteU8(4u8)
+				self.WriteType(okT)
+				self.WriteType(errT)
+			}
+			.Dyn(nm, args) => {
+				self.WriteU8(5u8)
+				self.WriteStr(nm)
+				self.WriteTypeList(args)
+			}
+			.Func(ps, vars, retT) => {
+				self.WriteU8(6u8)
+				self.WriteTypeList(ps)
+				self.WriteBoolList(vars)
+				self.WriteType(retT)
+			}
+			.AnonStruct(isTup, names, tys) => {
+				self.WriteU8(7u8)
+				self.WriteBool(isTup)
+				self.WriteStrList(names)
+				self.WriteTypeList(tys)
+			}
+			.ConstExpr(e) => {
+				self.WriteU8(8u8)
+				self.WriteExpr(e)
+			}
+		}
+	}
+
+	fun WriteTypeList(var self, xs: List[^TypeNode]) {
+		self.WriteUVar(xs.Len() as U64)
+		for x in xs {
+			self.WriteType(x)
+		}
+	}
+
+	fun WriteParam(var self, p: ParamNode) {
+		self.WriteStr(p.name)
+		self.WriteBool(p.hasType)
+		if p.hasType {
+			self.WriteType(p.typ)
+		}
+		self.WriteBool(p.isVar)
+		self.WriteBool(p.isSelf)
+		self.WriteBool(p.isVariadic)
+	}
+
+	fun WriteParamList(var self, xs: List[ParamNode]) {
+		self.WriteUVar(xs.Len() as U64)
+		for x in xs {
+			self.WriteParam(x)
+		}
+	}
+
+	fun WriteAttr(var self, a: AttrNode) {
+		self.WriteStr(a.modAlias)
+		self.WriteStr(a.name)
+		self.WriteLoc(a.line)
+		self.WriteLoc(a.col)
+		self.WriteUVar(a.args.Len() as U64)
+		for arg in a.args {
+			self.WriteStr(arg.name)
+			self.WriteExpr(arg.value)
+		}
+	}
+
+	fun WriteAttrList(var self, xs: List[AttrNode]) {
+		self.WriteUVar(xs.Len() as U64)
+		for a in xs {
+			self.WriteAttr(a)
+		}
+	}
+
+	fun WriteFieldDecl(var self, f: FieldDeclNode) {
+		self.WriteAttrList(f.attrs)
+		self.WriteI64(f.vis)
+		self.WriteBool(f.isLet)
+		self.WriteStr(f.name)
+		self.WriteType(f.typ)
+		self.WriteBool(f.hasDefault)
+		if f.hasDefault {
+			self.WriteExpr(f.defaultVal)
+		}
+		self.WriteLoc(f.line)
+		self.WriteLoc(f.col)
+	}
+
+	fun WriteFieldDeclList(var self, xs: List[FieldDeclNode]) {
+		self.WriteUVar(xs.Len() as U64)
+		for f in xs {
+			self.WriteFieldDecl(f)
+		}
+	}
+
+	fun WriteFieldInitList(var self, xs: List[FieldInitNode]) {
+		self.WriteUVar(xs.Len() as U64)
+		for fi in xs {
+			self.WriteStr(fi.name)
+			self.WriteExpr(fi.value)
+		}
+	}
+
+	fun WriteVariantDecl(var self, v: VariantDeclNode) {
+		self.WriteStr(v.name)
+		self.WriteBool(v.isNamed)
+		self.WriteTypeList(v.fields)
+		self.WriteFieldDeclList(v.namedFields)
+		self.WriteBool(v.hasDisc)
+		if v.hasDisc {
+			self.WriteExpr(v.discExpr)
+		}
+		self.WriteAttrList(v.attrs)
+	}
+
+	fun WritePattern(var self, p: ^PatternNode) {
+		match *p {
+			.Wildcard => self.WriteU8(0u8)
+			.Ident(nm) => {
+				self.WriteU8(1u8)
+				self.WriteStr(nm)
+			}
+			.Lit(e) => {
+				self.WriteU8(2u8)
+				self.WriteExpr(e)
+			}
+			.Variant(en, vn, ps) => {
+				self.WriteU8(3u8)
+				self.WriteStr(en)
+				self.WriteStr(vn)
+				self.WritePatternList(ps)
+			}
+			.VariantNamed(en, vn, fns, ps) => {
+				self.WriteU8(4u8)
+				self.WriteStr(en)
+				self.WriteStr(vn)
+				self.WriteStrList(fns)
+				self.WritePatternList(ps)
+			}
+			.Tuple(ps, hasRest) => {
+				self.WriteU8(5u8)
+				self.WritePatternList(ps)
+				self.WriteBool(hasRest)
+			}
+			.Struct(fns, ps, hasRest) => {
+				self.WriteU8(6u8)
+				self.WriteStrList(fns)
+				self.WritePatternList(ps)
+				self.WriteBool(hasRest)
+			}
+			.Seq(ps, hasRest, restNm) => {
+				self.WriteU8(7u8)
+				self.WritePatternList(ps)
+				self.WriteBool(hasRest)
+				self.WriteStr(restNm)
+			}
+			.Or(ps) => {
+				self.WriteU8(8u8)
+				self.WritePatternList(ps)
+			}
+		}
+	}
+
+	fun WritePatternList(var self, xs: List[^PatternNode]) {
+		self.WriteUVar(xs.Len() as U64)
+		for p in xs {
+			self.WritePattern(p)
+		}
+	}
+
+	fun WriteExpr(var self, e: ^ExprNode) {
+		self.WriteLoc(e.span)
+		match e.kind {
+			.IntLit(raw, suf, base) => {
+				self.WriteU8(0u8)
+				self.WriteStr(raw)
+				self.WriteStr(suf)
+				self.WriteStr(base)
+			}
+			.FloatLit(raw, suf, base) => {
+				self.WriteU8(1u8)
+				self.WriteStr(raw)
+				self.WriteStr(suf)
+				self.WriteStr(base)
+			}
+			.StrLit(s) => {
+				self.WriteU8(2u8)
+				self.WriteStr(s)
+			}
+			.ByteLit(a, b) => {
+				self.WriteU8(3u8)
+				self.WriteStr(a)
+				self.WriteStr(b)
+			}
+			.ByteStrLit(a, b) => {
+				self.WriteU8(4u8)
+				self.WriteStr(a)
+				self.WriteStr(b)
+			}
+			.StrInterp(parts, exprs) => {
+				self.WriteU8(5u8)
+				self.WriteStrList(parts)
+				self.WriteExprList(exprs)
+			}
+			.CharLit(s) => {
+				self.WriteU8(6u8)
+				self.WriteStr(s)
+			}
+			.BoolLit(b) => {
+				self.WriteU8(7u8)
+				self.WriteBool(b)
+			}
+			.Ident(nm) => {
+				self.WriteU8(8u8)
+				self.WriteStr(nm)
+			}
+			.Unary(op, inner) => {
+				self.WriteU8(9u8)
+				self.WriteStr(op)
+				self.WriteExpr(inner)
+			}
+			.Binary(op, l, r) => {
+				self.WriteU8(10u8)
+				self.WriteStr(op)
+				self.WriteExpr(l)
+				self.WriteExpr(r)
+			}
+			.Cast(inner, ty) => {
+				self.WriteU8(11u8)
+				self.WriteExpr(inner)
+				self.WriteType(ty)
+			}
+			.Field(base, nm) => {
+				self.WriteU8(12u8)
+				self.WriteExpr(base)
+				self.WriteStr(nm)
+			}
+			.OptField(base, nm) => {
+				self.WriteU8(13u8)
+				self.WriteExpr(base)
+				self.WriteStr(nm)
+			}
+			.GenericRef(base, targs) => {
+				self.WriteU8(14u8)
+				self.WriteExpr(base)
+				self.WriteTypeList(targs)
+			}
+			.Index(base, idx) => {
+				self.WriteU8(15u8)
+				self.WriteExpr(base)
+				self.WriteExpr(idx)
+			}
+			.OptIndex(base, idx) => {
+				self.WriteU8(16u8)
+				self.WriteExpr(base)
+				self.WriteExpr(idx)
+			}
+			.Slice(base, hs, s, he, en, inc) => {
+				self.WriteU8(17u8)
+				self.WriteExpr(base)
+				self.WriteBool(hs)
+				if hs {
+					self.WriteExpr(s)
+				}
+				self.WriteBool(he)
+				if he {
+					self.WriteExpr(en)
+				}
+				self.WriteBool(inc)
+			}
+			.OptSlice(base, hs, s, he, en, inc) => {
+				self.WriteU8(18u8)
+				self.WriteExpr(base)
+				self.WriteBool(hs)
+				if hs {
+					self.WriteExpr(s)
+				}
+				self.WriteBool(he)
+				if he {
+					self.WriteExpr(en)
+				}
+				self.WriteBool(inc)
+			}
+			.NullCoalesce(l, r) => {
+				self.WriteU8(19u8)
+				self.WriteExpr(l)
+				self.WriteExpr(r)
+			}
+			.Try(inner) => {
+				self.WriteU8(20u8)
+				self.WriteExpr(inner)
+			}
+			.Return(hv, val) => {
+				self.WriteU8(21u8)
+				self.WriteBool(hv)
+				if hv {
+					self.WriteExpr(val)
+				}
+			}
+			.Break(lbl) => {
+				self.WriteU8(22u8)
+				self.WriteStr(lbl)
+			}
+			.Continue(lbl) => {
+				self.WriteU8(23u8)
+				self.WriteStr(lbl)
+			}
+			.Call(callee, targs, args) => {
+				self.WriteU8(24u8)
+				self.WriteExpr(callee)
+				self.WriteTypeList(targs)
+				self.WriteExprList(args)
+			}
+			.StructLit(nm, targs, fis) => {
+				self.WriteU8(25u8)
+				self.WriteStr(nm)
+				self.WriteTypeList(targs)
+				self.WriteFieldInitList(fis)
+			}
+			.VariantStructLit(en, vn, targs, fis) => {
+				self.WriteU8(26u8)
+				self.WriteStr(en)
+				self.WriteStr(vn)
+				self.WriteTypeList(targs)
+				self.WriteFieldInitList(fis)
+			}
+			.ImplicitVariant(vn, args, fis, isNamed) => {
+				self.WriteU8(27u8)
+				self.WriteStr(vn)
+				self.WriteExprList(args)
+				self.WriteFieldInitList(fis)
+				self.WriteBool(isNamed)
+			}
+			.ListLit(xs) => {
+				self.WriteU8(28u8)
+				self.WriteExprList(xs)
+			}
+			.MapLit(ks, vs) => {
+				self.WriteU8(29u8)
+				self.WriteExprList(ks)
+				self.WriteExprList(vs)
+			}
+			.Block(stmts, ht, tail) => {
+				self.WriteU8(30u8)
+				self.WriteStmtList(stmts)
+				self.WriteBool(ht)
+				if ht {
+					self.WriteExpr(tail)
+				}
+			}
+			.If(cond, thenE, he, elseE) => {
+				self.WriteU8(31u8)
+				self.WriteExpr(cond)
+				self.WriteExpr(thenE)
+				self.WriteBool(he)
+				if he {
+					self.WriteExpr(elseE)
+				}
+			}
+			.IfLet(pat, scrut, thenE, he, elseE) => {
+				self.WriteU8(32u8)
+				self.WritePattern(pat)
+				self.WriteExpr(scrut)
+				self.WriteExpr(thenE)
+				self.WriteBool(he)
+				if he {
+					self.WriteExpr(elseE)
+				}
+			}
+			.For(lbl, v1, v2, hi, iterE, hc, condE, bodyE) => {
+				self.WriteU8(33u8)
+				self.WriteStr(lbl)
+				self.WriteStr(v1)
+				self.WriteStr(v2)
+				self.WriteBool(hi)
+				if hi {
+					self.WriteExpr(iterE)
+				}
+				self.WriteBool(hc)
+				if hc {
+					self.WriteExpr(condE)
+				}
+				self.WriteExpr(bodyE)
+			}
+			.ForLet(lbl, pat, iterE, bodyE) => {
+				self.WriteU8(34u8)
+				self.WriteStr(lbl)
+				self.WritePattern(pat)
+				self.WriteExpr(iterE)
+				self.WriteExpr(bodyE)
+			}
+			.Match(scrut, arms) => {
+				self.WriteU8(35u8)
+				self.WriteExpr(scrut)
+				self.WriteUVar(arms.Len() as U64)
+				for arm in arms {
+					self.WritePattern(arm.pat)
+					self.WriteBool(arm.hasGuard)
+					if arm.hasGuard {
+						self.WriteExpr(arm.guard)
+					}
+					self.WriteExpr(arm.body)
+					self.WriteLoc(arm.line)
+				}
+			}
+			.Select(arms) => {
+				self.WriteU8(36u8)
+				self.WriteUVar(arms.Len() as U64)
+				for arm in arms {
+					self.WriteI64(arm.kind)
+					self.WriteBool(arm.hasBind)
+					if arm.hasBind {
+						self.WritePattern(arm.pat)
+					}
+					if arm.kind != 0 {
+						self.WriteExpr(arm.chan)
+					}
+					self.WriteBool(arm.hasVal)
+					if arm.hasVal {
+						self.WriteExpr(arm.val)
+					}
+					self.WriteBool(arm.hasGuard)
+					if arm.hasGuard {
+						self.WriteExpr(arm.guard)
+					}
+					self.WriteExpr(arm.body)
+					self.WriteLoc(arm.line)
+				}
+			}
+			.Lambda(ps, body) => {
+				self.WriteU8(37u8)
+				self.WriteParamList(ps)
+				self.WriteExpr(body)
+			}
+			.Unsafe(inner) => {
+				self.WriteU8(38u8)
+				self.WriteExpr(inner)
+			}
+			.Asm(tmpl, ops, clobs, isVol, isIntel) => {
+				self.WriteU8(39u8)
+				self.WriteStr(tmpl)
+				self.WriteUVar(ops.Len() as U64)
+				for op in ops {
+					self.WriteStr(op.name)
+					self.WriteI64(op.mode)
+					self.WriteLoc(op.span)
+				}
+				self.WriteStrList(clobs)
+				self.WriteBool(isVol)
+				self.WriteBool(isIntel)
+			}
+			.Pin(vars, body) => {
+				self.WriteU8(40u8)
+				self.WriteExprList(vars)
+				self.WriteExpr(body)
+			}
+			.Panic(inner) => {
+				self.WriteU8(41u8)
+				self.WriteExpr(inner)
+			}
+			.Recover(inner) => {
+				self.WriteU8(42u8)
+				self.WriteExpr(inner)
+			}
+			.Spawn(inner) => {
+				self.WriteU8(43u8)
+				self.WriteExpr(inner)
+			}
+			.VarArg(inner) => {
+				self.WriteU8(44u8)
+				self.WriteExpr(inner)
+			}
+			.Spread(inner) => {
+				self.WriteU8(45u8)
+				self.WriteExpr(inner)
+			}
+			.AnonStructLit(isTup, args, fis) => {
+				self.WriteU8(46u8)
+				self.WriteBool(isTup)
+				self.WriteExprList(args)
+				self.WriteFieldInitList(fis)
+			}
+		}
+	}
+
+	fun WriteExprList(var self, xs: List[^ExprNode]) {
+		self.WriteUVar(xs.Len() as U64)
+		for x in xs {
+			self.WriteExpr(x)
+		}
+	}
+
+	fun WriteStmt(var self, s: ^StmtNode) {
+		match *s {
+			.Binding(isVar, nm, ht, ty, initE) => {
+				self.WriteU8(0u8)
+				self.WriteBool(isVar)
+				self.WriteStr(nm)
+				self.WriteBool(ht)
+				if ht {
+					self.WriteType(ty)
+				}
+				self.WriteExpr(initE)
+			}
+			.Destruct(pat, initE) => {
+				self.WriteU8(1u8)
+				self.WritePattern(pat)
+				self.WriteExpr(initE)
+			}
+			.Const(nm, ht, ty, initE) => {
+				self.WriteU8(2u8)
+				self.WriteStr(nm)
+				self.WriteBool(ht)
+				if ht {
+					self.WriteType(ty)
+				}
+				self.WriteExpr(initE)
+			}
+			.Discard(e) => {
+				self.WriteU8(3u8)
+				self.WriteExpr(e)
+			}
+			.Assign(op, l, r) => {
+				self.WriteU8(4u8)
+				self.WriteStr(op)
+				self.WriteExpr(l)
+				self.WriteExpr(r)
+			}
+			.Return(hv, val) => {
+				self.WriteU8(5u8)
+				self.WriteBool(hv)
+				if hv {
+					self.WriteExpr(val)
+				}
+			}
+			.Break(lbl) => {
+				self.WriteU8(6u8)
+				self.WriteStr(lbl)
+			}
+			.Continue(lbl) => {
+				self.WriteU8(7u8)
+				self.WriteStr(lbl)
+			}
+			.Defer(e) => {
+				self.WriteU8(8u8)
+				self.WriteExpr(e)
+			}
+			.Expr(e) => {
+				self.WriteU8(9u8)
+				self.WriteExpr(e)
+			}
+			.LineMark(ln, col) => {
+				self.WriteU8(10u8)
+				self.WriteLoc(ln)
+				self.WriteLoc(col)
+			}
+		}
+	}
+
+	fun WriteStmtList(var self, xs: List[^StmtNode]) {
+		if self.stripLocs {
+			var cnt: U64 = 0u64
+			for s in xs {
+				match *s {
+					.LineMark(_, _) => {}
+					_ => {
+						cnt += 1u64
+					}
+				}
+			}
+			self.WriteUVar(cnt)
+			for s in xs {
+				match *s {
+					.LineMark(_, _) => {}
+					_ => self.WriteStmt(s)
+				}
+			}
+		} else {
+			self.WriteUVar(xs.Len() as U64)
+			for s in xs {
+				self.WriteStmt(s)
+			}
+		}
+	}
+
+	fun WriteTraitRef(var self, tr: TraitRefNode) {
+		self.WriteStr(tr.name)
+		self.WriteTypeList(tr.typeArgs)
+	}
+
+	fun WriteTraitRefList(var self, xs: List[TraitRefNode]) {
+		self.WriteUVar(xs.Len() as U64)
+		for x in xs {
+			self.WriteTraitRef(x)
+		}
+	}
+
+	fun WriteWhereBoundList(var self, xs: List[WhereBoundNode]) {
+		self.WriteUVar(xs.Len() as U64)
+		for wb in xs {
+			self.WriteStr(wb.typeParam)
+			self.WriteStrList(wb.traits)
+			self.WriteTraitRefList(wb.traitRefs)
+		}
+	}
+
+	fun WriteFuncDecl(var self, fd: FuncDeclNode) {
+		self.WriteAttrList(fd.attrs)
+		self.WriteI64(fd.vis)
+		self.WriteBool(fd.isUnsafe)
+		self.WriteStr(fd.name)
+		self.WriteLoc(fd.line)
+		self.WriteLoc(fd.col)
+		self.WriteStrList(fd.typeParams)
+		self.WriteWhereBoundList(fd.whereBounds)
+		self.WriteParamList(fd.params)
+		self.WriteBool(fd.isCVarArgs)
+		self.WriteBool(fd.hasRet)
+		if fd.hasRet {
+			self.WriteType(fd.retType)
+		}
+		self.WriteBool(fd.hasBody)
+		self.WriteBool(fd.isExternStub)
+		if fd.hasBody && !fd.isExternStub {
+			self.WriteExpr(fd.body)
+		}
+	}
+
+	fun WriteConstDecl(var self, cd: ConstDeclNode) {
+		self.WriteAttrList(cd.attrs)
+		self.WriteI64(cd.vis)
+		self.WriteStr(cd.name)
+		self.WriteLoc(cd.line)
+		self.WriteLoc(cd.col)
+		self.WriteBool(cd.hasType)
+		if cd.hasType {
+			self.WriteType(cd.typ)
+		}
+		self.WriteExpr(cd.value)
+	}
+
+	fun WriteDecl(var self, d: ^DeclNode) {
+		match *d {
+			.Import(p, a, syms, aliases) => {
+				self.WriteU8(0u8)
+				self.WriteStr(p)
+				self.WriteStr(a)
+				self.WriteStrList(syms)
+				self.WriteStrList(aliases)
+			}
+			.Const(attrs, vis, nm, ht, ty, val) => {
+				self.WriteU8(1u8)
+				self.WriteAttrList(attrs)
+				self.WriteI64(vis)
+				self.WriteStr(nm)
+				self.WriteBool(ht)
+				if ht {
+					self.WriteType(ty)
+				}
+				self.WriteExpr(val)
+			}
+			.GlobalVar(attrs, vis, nm, ht, ty, initE, isUns) => {
+				self.WriteU8(2u8)
+				self.WriteAttrList(attrs)
+				self.WriteI64(vis)
+				self.WriteStr(nm)
+				self.WriteBool(ht)
+				if ht {
+					self.WriteType(ty)
+				} else {
+					self.WriteExpr(initE)
+				}
+				self.WriteBool(isUns)
+			}
+			.Struct(attrs, vis, nm, tps, fields) => {
+				self.WriteU8(3u8)
+				self.WriteAttrList(attrs)
+				self.WriteI64(vis)
+				self.WriteStr(nm)
+				self.WriteStrList(tps)
+				self.WriteFieldDeclList(fields)
+			}
+			.Enum(attrs, vis, nm, tps, hasBacking, backingTy, variants) => {
+				self.WriteU8(4u8)
+				self.WriteAttrList(attrs)
+				self.WriteI64(vis)
+				self.WriteStr(nm)
+				self.WriteStrList(tps)
+				self.WriteBool(hasBacking)
+				if hasBacking {
+					self.WriteType(backingTy)
+				}
+				self.WriteUVar(variants.Len() as U64)
+				for v in variants {
+					self.WriteVariantDecl(v)
+				}
+			}
+			.Trait(attrs, vis, nm, tps, supers, bounds, methods) => {
+				self.WriteU8(5u8)
+				self.WriteAttrList(attrs)
+				self.WriteI64(vis)
+				self.WriteStr(nm)
+				self.WriteStrList(tps)
+				self.WriteTraitRefList(supers)
+				self.WriteWhereBoundList(bounds)
+				self.WriteUVar(methods.Len() as U64)
+				for m in methods {
+					self.WriteFuncDecl(m)
+				}
+			}
+			.Def(attrs, tps, bounds, traits, targetTy, targetArgs, methods, consts) => {
+				self.WriteU8(6u8)
+				self.WriteAttrList(attrs)
+				self.WriteStrList(tps)
+				self.WriteWhereBoundList(bounds)
+				self.WriteTraitRefList(traits)
+				self.WriteStr(targetTy)
+				self.WriteTypeList(targetArgs)
+				self.WriteUVar(methods.Len() as U64)
+				for m in methods {
+					self.WriteFuncDecl(m)
+				}
+				self.WriteUVar(consts.Len() as U64)
+				for c in consts {
+					self.WriteConstDecl(c)
+				}
+			}
+			.TypeAlias(attrs, vis, nm, tps, ty) => {
+				self.WriteU8(7u8)
+				self.WriteAttrList(attrs)
+				self.WriteI64(vis)
+				self.WriteStr(nm)
+				self.WriteStrList(tps)
+				self.WriteType(ty)
+			}
+			.Func(fd) => {
+				self.WriteU8(8u8)
+				self.WriteFuncDecl(fd)
+			}
+			.AttrGroup(attrs, inner) => {
+				self.WriteU8(9u8)
+				self.WriteAttrList(attrs)
+				self.WriteUVar(inner.Len() as U64)
+				for id in inner {
+					self.WriteDecl(id)
+				}
+			}
+		}
+	}
+
+	fun WriteFile(var self, f: FileNode) {
+		self.WriteStr(f.modAlias)
+		self.WriteStr(f.pkgName)
+		self.WriteStr(f.pkgVersion)
+		self.WriteAttrList(f.fileAttrs)
+		self.WriteStr(f.sourcePath)
+		self.WriteBool(f.isExternStub)
+		self.WriteUVar(f.decls.Len() as U64)
+		for d in f.decls {
+			self.WriteDecl(d)
+		}
+		if self.stripLocs {
+			self.WriteUVar(0u64)
+		} else {
+			self.WriteUVar(f.declLines.Len() as U64)
+			for ln in f.declLines {
+				self.WriteI64(ln)
+			}
+		}
+	}
+}
+
+struct AstBinReader {
+	pub data: String
+	pub pos: I64
+	pub failed: Bool
+}
+
+def AstBinReader {
+	fun New(data: String, startPos: I64) -> AstBinReader {
+		AstBinReader{ data: data; pos: startPos; failed: false }
+	}
+
+	fun ReadU8(var self) -> U8 {
+		if self.failed || self.pos >= self.data.Len() {
+			self.failed = true
+			return 0u8
+		}
+		let b = self.data.ByteAt(self.pos)
+		self.pos += 1
+		b
+	}
+
+	fun ReadBool(var self) -> Bool {
+		self.ReadU8() != 0u8
+	}
+
+	fun ReadUVar(var self) -> U64 {
+		var shift: U64 = 0u64
+		var res: U64 = 0u64
+		for {
+			let b = self.ReadU8()
+			if self.failed {
+				return 0u64
+			}
+			res = res | (((b & 0x7Fu8) as U64) << shift)
+			if (b & 0x80u8) == 0u8 {
+				return res
+			}
+			shift += 7u64
+			if shift >= 64u64 {
+				self.failed = true
+				return 0u64
+			}
+		}
+		0u64
+	}
+
+	fun ReadI64(var self) -> I64 {
+		let u = self.ReadUVar()
+		((u >> 1u64) ^ 0u64 - (u & 1u64)) as I64
+	}
+
+	fun ReadStr(var self) -> String {
+		let n = self.ReadUVar() as I64
+		if self.failed || n < 0 || self.pos + n > self.data.Len() {
+			self.failed = true
+			return ""
+		}
+		let s = self.data.Slice(self.pos, self.pos + n)
+		self.pos += n
+		s
+	}
+
+	fun ReadStrList(var self) -> List[String] {
+		let n = self.ReadUVar() as I64
+		if self.failed || n < 0 {
+			self.failed = true
+			return []
+		}
+		let out: List[String] = List[String].WithCapacity(n)
+		var i = 0
+		for i < n {
+			out.Push(self.ReadStr())
+			if self.failed {
+				return out
+			}
+			i += 1
+		}
+		out
+	}
+
+	fun ReadBoolList(var self) -> List[Bool] {
+		let n = self.ReadUVar() as I64
+		if self.failed || n < 0 {
+			self.failed = true
+			return []
+		}
+		let out: List[Bool] = List[Bool].WithCapacity(n)
+		var i = 0
+		for i < n {
+			out.Push(self.ReadBool())
+			if self.failed {
+				return out
+			}
+			i += 1
+		}
+		out
+	}
+
+	fun ReadType(var self) -> ^TypeNode {
+		let tag = self.ReadU8()
+		if self.failed {
+			return DummyType()
+		}
+		match tag {
+			0u8 => {
+				let nm = self.ReadStr()
+				let args = self.ReadTypeList()
+				box TypeNode.Named(nm, args)
+			}
+			1u8 => box TypeNode.Ref(self.ReadType())
+			2u8 => box TypeNode.Ptr(self.ReadType())
+			3u8 => box TypeNode.Optional(self.ReadType())
+			4u8 => {
+				let a = self.ReadType()
+				let b = self.ReadType()
+				box TypeNode.Result(a, b)
+			}
+			5u8 => {
+				let nm = self.ReadStr()
+				let args = self.ReadTypeList()
+				box TypeNode.Dyn(nm, args)
+			}
+			6u8 => {
+				let ps = self.ReadTypeList()
+				let vs = self.ReadBoolList()
+				let rt = self.ReadType()
+				box TypeNode.Func(ps, vs, rt)
+			}
+			7u8 => {
+				let isTup = self.ReadBool()
+				let names = self.ReadStrList()
+				let tys = self.ReadTypeList()
+				box TypeNode.AnonStruct(isTup, names, tys)
+			}
+			8u8 => box TypeNode.ConstExpr(self.ReadExpr())
+			_ => {
+				self.failed = true
+				DummyType()
+			}
+		}
+	}
+
+	fun ReadTypeList(var self) -> List[^TypeNode] {
+		let n = self.ReadUVar() as I64
+		if self.failed || n < 0 {
+			self.failed = true
+			return []
+		}
+		let out: List[^TypeNode] = List[^TypeNode].WithCapacity(n)
+		var i = 0
+		for i < n {
+			out.Push(self.ReadType())
+			if self.failed {
+				return out
+			}
+			i += 1
+		}
+		out
+	}
+
+	fun ReadParam(var self) -> ParamNode {
+		let name = self.ReadStr()
+		let hasType = self.ReadBool()
+		let typ = if hasType {
+			self.ReadType()
+		} else {
+			DummyType()
+		}
+		let isVar = self.ReadBool()
+		let isSelf = self.ReadBool()
+		let isVariadic = self.ReadBool()
+		ParamNode{
+			name: name
+			hasType: hasType
+			typ: typ
+			isVar: isVar
+			isSelf: isSelf
+			isVariadic: isVariadic
+		}
+	}
+
+	fun ReadParamList(var self) -> List[ParamNode] {
+		let n = self.ReadUVar() as I64
+		if self.failed || n < 0 {
+			self.failed = true
+			return []
+		}
+		let out: List[ParamNode] = List[ParamNode].WithCapacity(n)
+		var i = 0
+		for i < n {
+			out.Push(self.ReadParam())
+			if self.failed {
+				return out
+			}
+			i += 1
+		}
+		out
+	}
+
+	fun ReadAttr(var self) -> AttrNode {
+		let modAlias = self.ReadStr()
+		let name = self.ReadStr()
+		let line = self.ReadI64()
+		let col = self.ReadI64()
+		let nArgs = self.ReadUVar() as I64
+		let args: List[AttrArgNode] = if nArgs > 0 {
+			List[AttrArgNode].WithCapacity(nArgs)
+		} else {
+			[]
+		}
+		var i = 0
+		for i < nArgs {
+			let an = self.ReadStr()
+			let av = self.ReadExpr()
+			if self.failed {
+				break
+			}
+			args.Push(AttrArgNode{ name: an; value: av })
+			i += 1
+		}
+		AttrNode{
+			modAlias: modAlias
+			name: name
+			line: line
+			args: args
+			col: col
+		}
+	}
+
+	fun ReadAttrList(var self) -> List[AttrNode] {
+		let n = self.ReadUVar() as I64
+		if self.failed || n < 0 {
+			self.failed = true
+			return []
+		}
+		let out: List[AttrNode] = List[AttrNode].WithCapacity(n)
+		var i = 0
+		for i < n {
+			out.Push(self.ReadAttr())
+			if self.failed {
+				return out
+			}
+			i += 1
+		}
+		out
+	}
+
+	fun ReadFieldDecl(var self) -> FieldDeclNode {
+		let attrs = self.ReadAttrList()
+		let vis = self.ReadI64()
+		let isLet = self.ReadBool()
+		let name = self.ReadStr()
+		let typ = self.ReadType()
+		let hasDefault = self.ReadBool()
+		let defaultVal = if hasDefault {
+			self.ReadExpr()
+		} else {
+			DummyExpr()
+		}
+		let line = self.ReadI64()
+		let col = self.ReadI64()
+		FieldDeclNode{
+			attrs: attrs
+			vis: vis
+			isLet: isLet
+			name: name
+			typ: typ
+			hasDefault: hasDefault
+			defaultVal: defaultVal
+			line: line
+			col: col
+		}
+	}
+
+	fun ReadFieldDeclList(var self) -> List[FieldDeclNode] {
+		let n = self.ReadUVar() as I64
+		if self.failed || n < 0 {
+			self.failed = true
+			return []
+		}
+		let out: List[FieldDeclNode] = List[FieldDeclNode].WithCapacity(n)
+		var i = 0
+		for i < n {
+			out.Push(self.ReadFieldDecl())
+			if self.failed {
+				return out
+			}
+			i += 1
+		}
+		out
+	}
+
+	fun ReadFieldInitList(var self) -> List[FieldInitNode] {
+		let n = self.ReadUVar() as I64
+		if self.failed || n < 0 {
+			self.failed = true
+			return []
+		}
+		let out: List[FieldInitNode] = List[FieldInitNode].WithCapacity(n)
+		var i = 0
+		for i < n {
+			let nm = self.ReadStr()
+			let v = self.ReadExpr()
+			if self.failed {
+				return out
+			}
+			out.Push(FieldInitNode{ name: nm; value: v })
+			i += 1
+		}
+		out
+	}
+
+	fun ReadVariantDecl(var self) -> VariantDeclNode {
+		let name = self.ReadStr()
+		let isNamed = self.ReadBool()
+		let fields = self.ReadTypeList()
+		let namedFields = self.ReadFieldDeclList()
+		let hasDisc = self.ReadBool()
+		let discExpr = if hasDisc {
+			self.ReadExpr()
+		} else {
+			DummyExpr()
+		}
+		let attrs = self.ReadAttrList()
+		VariantDeclNode{
+			name: name
+			isNamed: isNamed
+			fields: fields
+			namedFields: namedFields
+			hasDisc: hasDisc
+			discExpr: discExpr
+			attrs: attrs
+		}
+	}
+
+	fun ReadPattern(var self) -> ^PatternNode {
+		let tag = self.ReadU8()
+		if self.failed {
+			return box PatternNode.Wildcard
+		}
+		match tag {
+			0u8 => box PatternNode.Wildcard
+			1u8 => box PatternNode.Ident(self.ReadStr())
+			2u8 => box PatternNode.Lit(self.ReadExpr())
+			3u8 => {
+				let en = self.ReadStr()
+				let vn = self.ReadStr()
+				let ps = self.ReadPatternList()
+				box PatternNode.Variant(en, vn, ps)
+			}
+			4u8 => {
+				let en = self.ReadStr()
+				let vn = self.ReadStr()
+				let fns = self.ReadStrList()
+				let ps = self.ReadPatternList()
+				box PatternNode.VariantNamed(en, vn, fns, ps)
+			}
+			5u8 => {
+				let ps = self.ReadPatternList()
+				let hr = self.ReadBool()
+				box PatternNode.Tuple(ps, hr)
+			}
+			6u8 => {
+				let fns = self.ReadStrList()
+				let ps = self.ReadPatternList()
+				let hr = self.ReadBool()
+				box PatternNode.Struct(fns, ps, hr)
+			}
+			7u8 => {
+				let ps = self.ReadPatternList()
+				let hr = self.ReadBool()
+				let rnm = self.ReadStr()
+				box PatternNode.Seq(ps, hr, rnm)
+			}
+			8u8 => box PatternNode.Or(self.ReadPatternList())
+			_ => {
+				self.failed = true
+				box PatternNode.Wildcard
+			}
+		}
+	}
+
+	fun ReadPatternList(var self) -> List[^PatternNode] {
+		let n = self.ReadUVar() as I64
+		if self.failed || n < 0 {
+			self.failed = true
+			return []
+		}
+		let out: List[^PatternNode] = List[^PatternNode].WithCapacity(n)
+		var i = 0
+		for i < n {
+			out.Push(self.ReadPattern())
+			if self.failed {
+				return out
+			}
+			i += 1
+		}
+		out
+	}
+
+	fun ReadExpr(var self) -> ^ExprNode {
+		let span = self.ReadI64()
+		let tag = self.ReadU8()
+		if self.failed {
+			return DummyExpr()
+		}
+		let k: ExprKind = match tag {
+			0u8 => {
+				let a = self.ReadStr()
+				let b = self.ReadStr()
+				let c = self.ReadStr()
+				ExprKind.IntLit(a, b, c)
+			}
+			1u8 => {
+				let a = self.ReadStr()
+				let b = self.ReadStr()
+				let c = self.ReadStr()
+				ExprKind.FloatLit(a, b, c)
+			}
+			2u8 => ExprKind.StrLit(self.ReadStr())
+			3u8 => {
+				let a = self.ReadStr()
+				let b = self.ReadStr()
+				ExprKind.ByteLit(a, b)
+			}
+			4u8 => {
+				let a = self.ReadStr()
+				let b = self.ReadStr()
+				ExprKind.ByteStrLit(a, b)
+			}
+			5u8 => {
+				let ps = self.ReadStrList()
+				let es = self.ReadExprList()
+				ExprKind.StrInterp(ps, es)
+			}
+			6u8 => ExprKind.CharLit(self.ReadStr())
+			7u8 => ExprKind.BoolLit(self.ReadBool())
+			8u8 => ExprKind.Ident(self.ReadStr())
+			9u8 => {
+				let op = self.ReadStr()
+				let inner = self.ReadExpr()
+				ExprKind.Unary(op, inner)
+			}
+			10u8 => {
+				let op = self.ReadStr()
+				let l = self.ReadExpr()
+				let r = self.ReadExpr()
+				ExprKind.Binary(op, l, r)
+			}
+			11u8 => {
+				let inner = self.ReadExpr()
+				let ty = self.ReadType()
+				ExprKind.Cast(inner, ty)
+			}
+			12u8 => {
+				let base = self.ReadExpr()
+				let nm = self.ReadStr()
+				ExprKind.Field(base, nm)
+			}
+			13u8 => {
+				let base = self.ReadExpr()
+				let nm = self.ReadStr()
+				ExprKind.OptField(base, nm)
+			}
+			14u8 => {
+				let base = self.ReadExpr()
+				let targs = self.ReadTypeList()
+				ExprKind.GenericRef(base, targs)
+			}
+			15u8 => {
+				let base = self.ReadExpr()
+				let idx = self.ReadExpr()
+				ExprKind.Index(base, idx)
+			}
+			16u8 => {
+				let base = self.ReadExpr()
+				let idx = self.ReadExpr()
+				ExprKind.OptIndex(base, idx)
+			}
+			17u8 => {
+				let base = self.ReadExpr()
+				let hs = self.ReadBool()
+				let s = if hs { self.ReadExpr() } else { DummyExpr() }
+				let he = self.ReadBool()
+				let en = if he { self.ReadExpr() } else { DummyExpr() }
+				let inc = self.ReadBool()
+				ExprKind.Slice(base, hs, s, he, en, inc)
+			}
+			18u8 => {
+				let base = self.ReadExpr()
+				let hs = self.ReadBool()
+				let s = if hs { self.ReadExpr() } else { DummyExpr() }
+				let he = self.ReadBool()
+				let en = if he { self.ReadExpr() } else { DummyExpr() }
+				let inc = self.ReadBool()
+				ExprKind.OptSlice(base, hs, s, he, en, inc)
+			}
+			19u8 => {
+				let l = self.ReadExpr()
+				let r = self.ReadExpr()
+				ExprKind.NullCoalesce(l, r)
+			}
+			20u8 => ExprKind.Try(self.ReadExpr())
+			21u8 => {
+				let hv = self.ReadBool()
+				let v = if hv { self.ReadExpr() } else { DummyExpr() }
+				ExprKind.Return(hv, v)
+			}
+			22u8 => ExprKind.Break(self.ReadStr())
+			23u8 => ExprKind.Continue(self.ReadStr())
+			24u8 => {
+				let callee = self.ReadExpr()
+				let targs = self.ReadTypeList()
+				let args = self.ReadExprList()
+				ExprKind.Call(callee, targs, args)
+			}
+			25u8 => {
+				let nm = self.ReadStr()
+				let targs = self.ReadTypeList()
+				let fis = self.ReadFieldInitList()
+				ExprKind.StructLit(nm, targs, fis)
+			}
+			26u8 => {
+				let en = self.ReadStr()
+				let vn = self.ReadStr()
+				let targs = self.ReadTypeList()
+				let fis = self.ReadFieldInitList()
+				ExprKind.VariantStructLit(en, vn, targs, fis)
+			}
+			27u8 => {
+				let vn = self.ReadStr()
+				let args = self.ReadExprList()
+				let fis = self.ReadFieldInitList()
+				let isNamed = self.ReadBool()
+				ExprKind.ImplicitVariant(vn, args, fis, isNamed)
+			}
+			28u8 => ExprKind.ListLit(self.ReadExprList())
+			29u8 => {
+				let ks = self.ReadExprList()
+				let vs = self.ReadExprList()
+				ExprKind.MapLit(ks, vs)
+			}
+			30u8 => {
+				let stmts = self.ReadStmtList()
+				let ht = self.ReadBool()
+				let tail = if ht { self.ReadExpr() } else { DummyExpr() }
+				ExprKind.Block(stmts, ht, tail)
+			}
+			31u8 => {
+				let cond = self.ReadExpr()
+				let thenE = self.ReadExpr()
+				let he = self.ReadBool()
+				let elseE = if he { self.ReadExpr() } else { DummyExpr() }
+				ExprKind.If(cond, thenE, he, elseE)
+			}
+			32u8 => {
+				let pat = self.ReadPattern()
+				let scrut = self.ReadExpr()
+				let thenE = self.ReadExpr()
+				let he = self.ReadBool()
+				let elseE = if he { self.ReadExpr() } else { DummyExpr() }
+				ExprKind.IfLet(pat, scrut, thenE, he, elseE)
+			}
+			33u8 => {
+				let lbl = self.ReadStr()
+				let v1 = self.ReadStr()
+				let v2 = self.ReadStr()
+				let hi = self.ReadBool()
+				let iterE = if hi { self.ReadExpr() } else { DummyExpr() }
+				let hc = self.ReadBool()
+				let condE = if hc { self.ReadExpr() } else { DummyExpr() }
+				let bodyE = self.ReadExpr()
+				ExprKind.For(lbl, v1, v2, hi, iterE, hc, condE, bodyE)
+			}
+			34u8 => {
+				let lbl = self.ReadStr()
+				let pat = self.ReadPattern()
+				let iterE = self.ReadExpr()
+				let bodyE = self.ReadExpr()
+				ExprKind.ForLet(lbl, pat, iterE, bodyE)
+			}
+			35u8 => {
+				let scrut = self.ReadExpr()
+				let nArms = self.ReadUVar() as I64
+				let arms: List[MatchArmNode] = if nArms > 0 {
+					List[MatchArmNode].WithCapacity(nArms)
+				} else {
+					[]
+				}
+				var i = 0
+				for i < nArms {
+					let pat = self.ReadPattern()
+					let hg = self.ReadBool()
+					let g = if hg { self.ReadExpr() } else { DummyExpr() }
+					let b = self.ReadExpr()
+					let ln = self.ReadI64()
+					if self.failed {
+						break
+					}
+					arms.Push(MatchArmNode{
+						pat: pat
+						hasGuard: hg
+						guard: g
+						body: b
+						line: ln
+					})
+					i += 1
+				}
+				ExprKind.Match(scrut, arms)
+			}
+			36u8 => {
+				let nArms = self.ReadUVar() as I64
+				let arms: List[SelectArmNode] = if nArms > 0 {
+					List[SelectArmNode].WithCapacity(nArms)
+				} else {
+					[]
+				}
+				var i = 0
+				for i < nArms {
+					let kind = self.ReadI64()
+					let hb = self.ReadBool()
+					let pat = if hb {
+						self.ReadPattern()
+					} else {
+						box PatternNode.Wildcard
+					}
+					let ch = if kind != 0 {
+						self.ReadExpr()
+					} else {
+						DummyExpr()
+					}
+					let hv = self.ReadBool()
+					let val = if hv { self.ReadExpr() } else { DummyExpr() }
+					let hg = self.ReadBool()
+					let g = if hg { self.ReadExpr() } else { DummyExpr() }
+					let b = self.ReadExpr()
+					let ln = self.ReadI64()
+					if self.failed {
+						break
+					}
+					arms.Push(SelectArmNode{
+						kind: kind
+						hasBind: hb
+						pat: pat
+						chan: ch
+						hasVal: hv
+						val: val
+						hasGuard: hg
+						guard: g
+						body: b
+						line: ln
+					})
+					i += 1
+				}
+				ExprKind.Select(arms)
+			}
+			37u8 => {
+				let ps = self.ReadParamList()
+				let body = self.ReadExpr()
+				ExprKind.Lambda(ps, body)
+			}
+			38u8 => ExprKind.Unsafe(self.ReadExpr())
+			39u8 => {
+				let tmpl = self.ReadStr()
+				let nOps = self.ReadUVar() as I64
+				let ops: List[AsmOperand] = if nOps > 0 {
+					List[AsmOperand].WithCapacity(nOps)
+				} else {
+					[]
+				}
+				var i = 0
+				for i < nOps {
+					let nm = self.ReadStr()
+					let md = self.ReadI64()
+					let sp = self.ReadI64()
+					if self.failed {
+						break
+					}
+					ops.Push(AsmOperand{ name: nm; mode: md; span: sp })
+					i += 1
+				}
+				let clobs = self.ReadStrList()
+				let isVol = self.ReadBool()
+				let isIntel = self.ReadBool()
+				ExprKind.Asm(tmpl, ops, clobs, isVol, isIntel)
+			}
+			40u8 => {
+				let vs = self.ReadExprList()
+				let body = self.ReadExpr()
+				ExprKind.Pin(vs, body)
+			}
+			41u8 => ExprKind.Panic(self.ReadExpr())
+			42u8 => ExprKind.Recover(self.ReadExpr())
+			43u8 => ExprKind.Spawn(self.ReadExpr())
+			44u8 => ExprKind.VarArg(self.ReadExpr())
+			45u8 => ExprKind.Spread(self.ReadExpr())
+			46u8 => {
+				let isTup = self.ReadBool()
+				let args = self.ReadExprList()
+				let fis = self.ReadFieldInitList()
+				ExprKind.AnonStructLit(isTup, args, fis)
+			}
+			_ => {
+				self.failed = true
+				ExprKind.BoolLit(false)
+			}
+		}
+		box ExprNode{ kind: k; span: span }
+	}
+
+	fun ReadExprList(var self) -> List[^ExprNode] {
+		let n = self.ReadUVar() as I64
+		if self.failed || n < 0 {
+			self.failed = true
+			return []
+		}
+		let out: List[^ExprNode] = List[^ExprNode].WithCapacity(n)
+		var i = 0
+		for i < n {
+			out.Push(self.ReadExpr())
+			if self.failed {
+				return out
+			}
+			i += 1
+		}
+		out
+	}
+
+	fun ReadStmt(var self) -> ^StmtNode {
+		let tag = self.ReadU8()
+		if self.failed {
+			return box StmtNode.Expr(DummyExpr())
+		}
+		match tag {
+			0u8 => {
+				let isVar = self.ReadBool()
+				let nm = self.ReadStr()
+				let ht = self.ReadBool()
+				let ty = if ht { self.ReadType() } else { DummyType() }
+				let ie = self.ReadExpr()
+				box StmtNode.Binding(isVar, nm, ht, ty, ie)
+			}
+			1u8 => {
+				let pat = self.ReadPattern()
+				let ie = self.ReadExpr()
+				box StmtNode.Destruct(pat, ie)
+			}
+			2u8 => {
+				let nm = self.ReadStr()
+				let ht = self.ReadBool()
+				let ty = if ht { self.ReadType() } else { DummyType() }
+				let ie = self.ReadExpr()
+				box StmtNode.Const(nm, ht, ty, ie)
+			}
+			3u8 => box StmtNode.Discard(self.ReadExpr())
+			4u8 => {
+				let op = self.ReadStr()
+				let l = self.ReadExpr()
+				let r = self.ReadExpr()
+				box StmtNode.Assign(op, l, r)
+			}
+			5u8 => {
+				let hv = self.ReadBool()
+				let v = if hv { self.ReadExpr() } else { DummyExpr() }
+				box StmtNode.Return(hv, v)
+			}
+			6u8 => box StmtNode.Break(self.ReadStr())
+			7u8 => box StmtNode.Continue(self.ReadStr())
+			8u8 => box StmtNode.Defer(self.ReadExpr())
+			9u8 => box StmtNode.Expr(self.ReadExpr())
+			10u8 => {
+				let ln = self.ReadI64()
+				let col = self.ReadI64()
+				box StmtNode.LineMark(ln, col)
+			}
+			_ => {
+				self.failed = true
+				box StmtNode.Expr(DummyExpr())
+			}
+		}
+	}
+
+	fun ReadStmtList(var self) -> List[^StmtNode] {
+		let n = self.ReadUVar() as I64
+		if self.failed || n < 0 {
+			self.failed = true
+			return []
+		}
+		let out: List[^StmtNode] = List[^StmtNode].WithCapacity(n)
+		var i = 0
+		for i < n {
+			out.Push(self.ReadStmt())
+			if self.failed {
+				return out
+			}
+			i += 1
+		}
+		out
+	}
+
+	fun ReadTraitRef(var self) -> TraitRefNode {
+		let nm = self.ReadStr()
+		let args = self.ReadTypeList()
+		TraitRefNode{ name: nm; typeArgs: args }
+	}
+
+	fun ReadTraitRefList(var self) -> List[TraitRefNode] {
+		let n = self.ReadUVar() as I64
+		if self.failed || n < 0 {
+			self.failed = true
+			return []
+		}
+		let out: List[TraitRefNode] = List[TraitRefNode].WithCapacity(n)
+		var i = 0
+		for i < n {
+			out.Push(self.ReadTraitRef())
+			if self.failed {
+				return out
+			}
+			i += 1
+		}
+		out
+	}
+
+	fun ReadWhereBoundList(var self) -> List[WhereBoundNode] {
+		let n = self.ReadUVar() as I64
+		if self.failed || n < 0 {
+			self.failed = true
+			return []
+		}
+		let out: List[WhereBoundNode] = List[WhereBoundNode].WithCapacity(n)
+		var i = 0
+		for i < n {
+			let tp = self.ReadStr()
+			let ts = self.ReadStrList()
+			let trs = self.ReadTraitRefList()
+			if self.failed {
+				return out
+			}
+			out.Push(WhereBoundNode{ typeParam: tp; traits: ts; traitRefs: trs })
+			i += 1
+		}
+		out
+	}
+
+	fun ReadFuncDecl(var self) -> FuncDeclNode {
+		let attrs = self.ReadAttrList()
+		let vis = self.ReadI64()
+		let isUnsafe = self.ReadBool()
+		let name = self.ReadStr()
+		let line = self.ReadI64()
+		let col = self.ReadI64()
+		let typeParams = self.ReadStrList()
+		let whereBounds = self.ReadWhereBoundList()
+		let params = self.ReadParamList()
+		let isCVarArgs = self.ReadBool()
+		let hasRet = self.ReadBool()
+		let retType = if hasRet { self.ReadType() } else { DummyType() }
+		let hasBody = self.ReadBool()
+		let isExternStub = self.ReadBool()
+		let body = if hasBody && !isExternStub {
+			self.ReadExpr()
+		} else {
+			DummyExpr()
+		}
+		FuncDeclNode{
+			attrs: attrs
+			vis: vis
+			isUnsafe: isUnsafe
+			name: name
+			line: line
+			typeParams: typeParams
+			whereBounds: whereBounds
+			params: params
+			isCVarArgs: isCVarArgs
+			hasRet: hasRet
+			retType: retType
+			hasBody: hasBody
+			body: body
+			col: col
+			isExternStub: isExternStub
+		}
+	}
+
+	fun ReadConstDecl(var self) -> ConstDeclNode {
+		let attrs = self.ReadAttrList()
+		let vis = self.ReadI64()
+		let name = self.ReadStr()
+		let line = self.ReadI64()
+		let col = self.ReadI64()
+		let hasType = self.ReadBool()
+		let typ = if hasType {
+			self.ReadType()
+		} else {
+			DummyType()
+		}
+		let value = self.ReadExpr()
+		ConstDeclNode{
+			attrs: attrs
+			vis: vis
+			name: name
+			line: line
+			hasType: hasType
+			typ: typ
+			value: value
+			col: col
+		}
+	}
+
+	fun ReadDecl(var self) -> ^DeclNode {
+		let tag = self.ReadU8()
+		if self.failed {
+			return box DeclNode.Import("", "", [], [])
+		}
+		match tag {
+			0u8 => {
+				let p = self.ReadStr()
+				let a = self.ReadStr()
+				let syms = self.ReadStrList()
+				let aliases = self.ReadStrList()
+				box DeclNode.Import(p, a, syms, aliases)
+			}
+			1u8 => {
+				let attrs = self.ReadAttrList()
+				let vis = self.ReadI64()
+				let nm = self.ReadStr()
+				let ht = self.ReadBool()
+				let ty = if ht { self.ReadType() } else { DummyType() }
+				let val = self.ReadExpr()
+				box DeclNode.Const(attrs, vis, nm, ht, ty, val)
+			}
+			2u8 => {
+				let attrs = self.ReadAttrList()
+				let vis = self.ReadI64()
+				let nm = self.ReadStr()
+				let ht = self.ReadBool()
+				let ty = if ht { self.ReadType() } else { DummyType() }
+				let initE = if ht { DummyExpr() } else { self.ReadExpr() }
+				let isUns = self.ReadBool()
+				box DeclNode.GlobalVar(attrs, vis, nm, ht, ty, initE, isUns)
+			}
+			3u8 => {
+				let attrs = self.ReadAttrList()
+				let vis = self.ReadI64()
+				let nm = self.ReadStr()
+				let tps = self.ReadStrList()
+				let fields = self.ReadFieldDeclList()
+				box DeclNode.Struct(attrs, vis, nm, tps, fields)
+			}
+			4u8 => {
+				let attrs = self.ReadAttrList()
+				let vis = self.ReadI64()
+				let nm = self.ReadStr()
+				let tps = self.ReadStrList()
+				let hb = self.ReadBool()
+				let bty = if hb { self.ReadType() } else { DummyType() }
+				let nVars = self.ReadUVar() as I64
+				let vars: List[VariantDeclNode] = if nVars > 0 {
+					List[VariantDeclNode].WithCapacity(nVars)
+				} else {
+					[]
+				}
+				var i = 0
+				for i < nVars {
+					vars.Push(self.ReadVariantDecl())
+					if self.failed {
+						break
+					}
+					i += 1
+				}
+				box DeclNode.Enum(attrs, vis, nm, tps, hb, bty, vars)
+			}
+			5u8 => {
+				let attrs = self.ReadAttrList()
+				let vis = self.ReadI64()
+				let nm = self.ReadStr()
+				let tps = self.ReadStrList()
+				let supers = self.ReadTraitRefList()
+				let bounds = self.ReadWhereBoundList()
+				let nM = self.ReadUVar() as I64
+				let methods: List[FuncDeclNode] = if nM > 0 {
+					List[FuncDeclNode].WithCapacity(nM)
+				} else {
+					[]
+				}
+				var i = 0
+				for i < nM {
+					methods.Push(self.ReadFuncDecl())
+					if self.failed {
+						break
+					}
+					i += 1
+				}
+				box DeclNode.Trait(attrs, vis, nm, tps, supers, bounds, methods)
+			}
+			6u8 => {
+				let attrs = self.ReadAttrList()
+				let tps = self.ReadStrList()
+				let bounds = self.ReadWhereBoundList()
+				let traits = self.ReadTraitRefList()
+				let targetTy = self.ReadStr()
+				let targetArgs = self.ReadTypeList()
+				let nM = self.ReadUVar() as I64
+				let methods: List[FuncDeclNode] = if nM > 0 {
+					List[FuncDeclNode].WithCapacity(nM)
+				} else {
+					[]
+				}
+				var i = 0
+				for i < nM {
+					methods.Push(self.ReadFuncDecl())
+					if self.failed {
+						break
+					}
+					i += 1
+				}
+				let nC = self.ReadUVar() as I64
+				let consts: List[ConstDeclNode] = if nC > 0 {
+					List[ConstDeclNode].WithCapacity(nC)
+				} else {
+					[]
+				}
+				i = 0
+				for i < nC {
+					consts.Push(self.ReadConstDecl())
+					if self.failed {
+						break
+					}
+					i += 1
+				}
+				box DeclNode.Def(attrs, tps, bounds, traits, targetTy, targetArgs, methods, consts)
+			}
+			7u8 => {
+				let attrs = self.ReadAttrList()
+				let vis = self.ReadI64()
+				let nm = self.ReadStr()
+				let tps = self.ReadStrList()
+				let ty = self.ReadType()
+				box DeclNode.TypeAlias(attrs, vis, nm, tps, ty)
+			}
+			8u8 => box DeclNode.Func(self.ReadFuncDecl())
+			9u8 => {
+				let attrs = self.ReadAttrList()
+				let nI = self.ReadUVar() as I64
+				let inner: List[^DeclNode] = if nI > 0 {
+					List[^DeclNode].WithCapacity(nI)
+				} else {
+					[]
+				}
+				var i = 0
+				for i < nI {
+					inner.Push(self.ReadDecl())
+					if self.failed {
+						break
+					}
+					i += 1
+				}
+				box DeclNode.AttrGroup(attrs, inner)
+			}
+			_ => {
+				self.failed = true
+				box DeclNode.Import("", "", [], [])
+			}
+		}
+	}
+
+	fun ReadFile(var self) -> FileNode {
+		let modAlias = self.ReadStr()
+		let pkgName = self.ReadStr()
+		let pkgVersion = self.ReadStr()
+		let fileAttrs = self.ReadAttrList()
+		let sourcePath = self.ReadStr()
+		let isExternStub = self.ReadBool()
+		let nD = self.ReadUVar() as I64
+		let decls: List[^DeclNode] = if nD > 0 {
+			List[^DeclNode].WithCapacity(nD)
+		} else {
+			[]
+		}
+		var i = 0
+		for i < nD {
+			decls.Push(self.ReadDecl())
+			if self.failed {
+				break
+			}
+			i += 1
+		}
+		let nL = self.ReadUVar() as I64
+		let declLines: List[I64] = if nL > 0 {
+			List[I64].WithCapacity(nL)
+		} else {
+			[]
+		}
+		i = 0
+		for i < nL {
+			declLines.Push(self.ReadI64())
+			if self.failed {
+				break
+			}
+			i += 1
+		}
+		FileNode{
+			modAlias: modAlias
+			decls: decls
+			fileDoc: ""
+			docs: []
+			pkgName: pkgName
+			pkgVersion: pkgVersion
+			fileAttrs: fileAttrs
+			fmtDecls: []
+			sourcePath: sourcePath
+			declLines: declLines
+			isExternStub: isExternStub
+		}
+	}
+}
+
+fun EncodeFilesInternal(files: List[FileNode], stripLocs: Bool) -> List[U8] {
+	var w = AstBinWriter.New(4096, stripLocs)
+	w.WriteU8(AST_CODEC_MAGIC_0)
+	w.WriteU8(AST_CODEC_MAGIC_1)
+	w.WriteU8(AST_CODEC_MAGIC_2)
+	w.WriteU8(AST_CODEC_MAGIC_3)
+	w.WriteU8(AST_CODEC_MAGIC_4)
+	w.WriteU8(AST_CODEC_MAGIC_5)
+	w.WriteU8(AST_CODEC_MAGIC_6)
+	w.WriteU8(AST_CODEC_MAGIC_7)
+	var z = 0
+	for z < 12 {
+		w.WriteU8(0u8)
+		z += 1
+	}
+	w.WriteUVar(files.Len() as U64)
+	for f in files {
+		w.WriteFile(f)
+	}
+	let payLen = (w.buf.Len() - 20) as U64
+	let csum = hash.FastHash64(w.buf.AsSlice()[20..w.buf.Len()])
+	w.buf[8] = (payLen & 0xFFu64) as U8
+	w.buf[9] = ((payLen >> 8u64) & 0xFFu64) as U8
+	w.buf[10] = ((payLen >> 16u64) & 0xFFu64) as U8
+	w.buf[11] = ((payLen >> 24u64) & 0xFFu64) as U8
+	var ci = 0
+	for ci < 8 {
+		w.buf[12 + ci] = ((csum >> ((ci * 8) as U64)) & 0xFFu64) as U8
+		ci += 1
+	}
+	w.buf
+}
+
+/// Encodes stripped export `FileNode`s for a module into a compact binary payload (LINAST01).
+pub fun EncodeStrippedFiles(files: List[FileNode]) -> List[U8] {
+	EncodeFilesInternal(files, false)
+}
+
+/// Computes a location-insensitive 128-bit API hash of stripped module files so editing
+/// non-generic function bodies or inserting lines never invalidates downstream `.lmod` caches.
+pub fun ComputeLmodApiHash(strippedFiles: List[FileNode]) -> String {
+	let canon = EncodeFilesInternal(strippedFiles, true)
+	var h = hash.FastHasher128.New()
+	h.FeedStr("LINAST01_API")
+	h.FeedBytes(canon.AsSlice())
+	h.Hex()
+}
+
+/// Decodes a LINAST01 binary payload back into stripped `FileNode`s.
+pub fun DecodeStrippedFiles(bytes: List[U8]) -> ?List[FileNode] {
+	if bytes.Len() < 20 {
+		return .None
+	}
+	DecodeStrippedFilesFromStr(String.FromBytes(bytes))
+}
+
+pub fun DecodeStrippedFilesFromStr(raw: String) -> ?List[FileNode] {
+	let n = raw.Len()
+	if n < 20 {
+		return .None
+	}
+	if raw.ByteAt(0) != AST_CODEC_MAGIC_0 || raw.ByteAt(1) != AST_CODEC_MAGIC_1 ||
+			raw.ByteAt(2) != AST_CODEC_MAGIC_2 || raw.ByteAt(3) != AST_CODEC_MAGIC_3 ||
+			raw.ByteAt(4) != AST_CODEC_MAGIC_4 || raw.ByteAt(5) != AST_CODEC_MAGIC_5 ||
+			raw.ByteAt(6) != AST_CODEC_MAGIC_6 || raw.ByteAt(7) != AST_CODEC_MAGIC_7 {
+		return .None
+	}
+	let payLen = (raw.ByteAt(8) as U64) | ((raw.ByteAt(9) as U64) << 8u64) |
+		((raw.ByteAt(10) as U64) << 16u64) | ((raw.ByteAt(11) as U64) << 24u64)
+	if payLen as I64 + 20 != n {
+		return .None
+	}
+	var wantCsum: U64 = 0u64
+	var ci = 0
+	for ci < 8 {
+		wantCsum = wantCsum | ((raw.ByteAt(12 + ci) as U64) << ((ci * 8) as U64))
+		ci += 1
+	}
+	let gotCsum = hash.FastHash64StrRange(raw, 20, n)
+	if gotCsum != wantCsum {
+		return .None
+	}
+	var r = AstBinReader.New(raw, 20)
+	let nF = r.ReadUVar() as I64
+	if r.failed || nF < 0 {
+		return .None
+	}
+	let out: List[FileNode] = List[FileNode].WithCapacity(nF)
+	var i = 0
+	for i < nF {
+		out.Push(r.ReadFile())
+		if r.failed {
+			return .None
+		}
+		i += 1
+	}
+	if r.pos != n {
+		return .None
+	}
+	.Some(out)
+}

@@ -1,0 +1,844 @@
+@file:When(BuildTarget.HAS_THREADS)
+
+// Stage 2B x86_64 relocatable module object (.lmod) emitter, COMDAT merger,
+// precompiled runtime.lmod cache, and fast O(N) final executable linker.
+
+import diag
+import dwarf
+import ir
+import manifest
+import std.fs
+import std.hash
+import std.os
+import std.time
+import syntax
+import target
+import backend.natcore { BackFsEnsureDir; BackFsReadText; BackOsEnv; CanonicalLibNameForSpec; DecodeNatLmodObj; EncodeNatLmodObj; ListNativeRuntimePaths; LoadOrBuildNativeRtIr; NatAlignUp; NatBuf; NatGetSelfExeHash; NatLinkInput; NatLmodBssSym; NatLmodExternMeta; NatLmodObj; NatLmodSymDef; NatLmodTlsSym; NatMarkExecutableIfUnixHost; NatReloc; NatStackFuncRec; NatStackSiteRec; RELOC_SEC_DATA; RELOC_SEC_RDATA; RELOC_SEC_TEXT; RELOC_SEC_TLS_OFF32; SaveNatLmodObjAtomic; nat_gc_register_global_ptr_slot }
+import backend.linker { LinkCOFFStaticLib; LinkELF64Exe; LinkELF64StaticLib; LinkPE64Exe }
+
+unsafe var gX64RtLmodCacheInit: Bool = false
+unsafe var gX64RtLmodCache: ?Map[String, ^NatLmodObj] = .None
+
+fun LmodIsComdatFnSym(sym: String) -> Bool {
+	sym.StartsWith("__lin_ftrace_") || sym.StartsWith("__lin_fnwrap_") ||
+		sym.StartsWith("lin_gm_") || sym.StartsWith("lin_gfn_") || sym.StartsWith("__lin_eqval_") ||
+		sym.StartsWith("__lin_trace_") || sym.StartsWith("__lin_clone_") ||
+		sym.StartsWith("__lin_drop_")
+}
+
+fun LmodIsComdatRdataSym(sym: String) -> Bool {
+	sym.StartsWith("__lin_str_") || sym.StartsWith("__lin_bstr_") ||
+		sym.StartsWith("__lin_tdesc_") || sym.StartsWith("__tdn_") || sym.StartsWith("__tdo_") ||
+		sym.StartsWith("__lin_vtbl_") || sym.StartsWith("__lin_vt_")
+}
+
+/// Returns the canonical set of assembly core-stub symbols emitted by `EmitNativeCoreStubs`
+/// so `.lmod` compilation resolves calls to them directly (`CallRel32`) instead of via `__imp_*`.
+pub fun X64CoreStubSyms(spec: target.TargetSpec, useLinuxSyscall: Bool) -> Set[String] {
+	let syms: Set[String] = [
+		"__lin_text_base",
+		"_start",
+		"__lin_tls_get",
+		"__lin_nat_panic_div0",
+		"__lin_nat_panic_mod0",
+		"lin_nat_setjmp",
+		"lin_nat_longjmp",
+		"lin_nat_ctx_switch",
+		"lin_nat_coro_tramp",
+		"lin_nat_coro_tramp_addr",
+		"lin_nat_recover_tramp",
+		"lin_user_panic_hook",
+		"lin_panic",
+		"lin_nat_text_base",
+		"lin_nat_text_end",
+		"lin_nat_rdata_base",
+		"lin_nat_stack_funcs",
+		"lin_nat_stack_func_count",
+		"lin_nat_stack_sites",
+		"lin_nat_stack_site_count",
+		"lin_nat_debug_funcs",
+		"lin_nat_debug_func_count",
+		"lin_nat_gc_capture_and_collect",
+		"lin_nat_set_gc_flags",
+		"lin_nat_atomic_load_i64",
+		"lin_nat_atomic_store_i64",
+		"lin_nat_atomic_cas_i64",
+		"lin_nat_tls_base",
+		"lin_nat_user_tls_off",
+		"lin_nat_user_tls_size",
+		"lin_nat_user_tls_init",
+		"lin_str_len",
+		"lin_str_eq",
+		"lin_list_len",
+		"lin_list_clear",
+		"lin_plat_test_active",
+		"lin_plat_try_recover_unwind",
+		"lin_plat_recover_longjmp",
+		"lin_test_fail",
+		"lin_recover_run",
+		"lin_nat_safepoint_poll",
+		"lin_gc_wb",
+		"lin_gc_wb_struct",
+		"lin_gc_wb_str",
+		"lin_gc_wb_map",
+		"lin_gc_wb_chan",
+		"lin_gc_register_global_ptr_slot",
+		"lin_gc_register_global_trace_slot",
+		"lin_nat_gc_enter_blocking",
+		"lin_nat_gc_exit_blocking",
+		"lin_nat_coro_entry",
+		"lin_nat_gc_walk_coros",
+		"lin_nat_sched_shutdown"
+	]
+	if !spec.IsLinuxLike() {
+		syms.Add("printf")
+		syms.Add("snprintf")
+		syms.Add("atexit")
+		syms.Add("_dllmain")
+	} else {
+		syms.Add("__lin_crt_main")
+		syms.Add("__lin_so_init")
+		syms.Add("__lin_so_fini")
+		if useLinuxSyscall {
+			syms.Add("lin_sys_syscall1")
+			syms.Add("lin_sys_syscall2")
+			syms.Add("lin_sys_syscall3")
+			syms.Add("lin_sys_syscall4")
+			syms.Add("lin_sys_syscall6")
+			syms.Add("lin_sys_envp")
+			syms.Add("lin_sys_tls_base")
+			syms.Add("__errno_location")
+			syms.Add("lin_sys_clone_thread")
+			syms.Add("snprintf")
+			syms.Add("printf")
+		}
+	}
+	syms
+}
+
+/// Emits a lowered & optimized IrProgram (runtime or single module) into a relocatable `NatLmodObj`.
+pub fun EmitIrProgramToLmodObj(
+	prog: ^ir.IrProgram,
+	spec: target.TargetSpec,
+	modKey: String,
+	apiHash: String,
+	contentHash: String,
+	isShared: Bool,
+	noLibc: Bool,
+	useLinuxSyscall: Bool,
+	preDefSyms: Set[String],
+	importedCanGc: Map[String, Bool],
+	importedFuncAbis: Map[String, String],
+	importedTlsSyms: Set[String],
+	exportAstBytes: List[U8],
+	errs: List[diag.Diagnostic]
+) -> ^NatLmodObj {
+	var lk = NatLinker.NewForSpec(spec)
+	lk.lmodMode = true
+	lk.isShared = isShared
+	lk.noLibc = noLibc
+	lk.useLinuxSyscall = useLinuxSyscall
+	lk.panicHandlerSym = prog.panicHandlerSym
+	let localDefSyms: Set[String] = []
+	for fn in prog.funcs {
+		if fn.isBodyLowered && fn.blocks.Len() > 0 && !preDefSyms.Has(fn.name) {
+			localDefSyms.Add(fn.name)
+		}
+	}
+	let effPreDef: Set[String] = []
+	for s in X64CoreStubSyms(spec, useLinuxSyscall) {
+		if !localDefSyms.Has(s) {
+			effPreDef.Add(s)
+		}
+	}
+	for s in preDefSyms {
+		effPreDef.Add(s)
+	}
+	lk.preDefinedSyms = effPreDef
+	lk.importedFuncAbis = importedFuncAbis
+
+	// Seed imported TLS symbols (offset 0 placeholder; real offset patched at link time via RELOC_SEC_TLS_OFF32)
+	for tsym in importedTlsSyms {
+		lk.tlsOffsets.Set(tsym, 0)
+	}
+
+	var modInitSym = ""
+	var modTlsInitSym = ""
+	var entryMainSym = ""
+	var entryRetNonVoid = false
+	for fn in prog.funcs {
+		if fn.isEntryMain {
+			entryMainSym = fn.name
+			entryRetNonVoid = match fn.retKind {
+				.Void => false
+				_ => true
+			}
+		}
+		if fn.isBodyLowered && fn.blocks.Len() > 0 && !preDefSyms.Has(fn.name) {
+			lk.allFuncs.Set(fn.name, fn)
+			if fn.name == "__lin_user_init_globals" || fn.name.StartsWith("__lin_mod_init_") {
+				modInitSym = fn.name
+			} else if fn.name == "__lin_user_tls_init" || fn.name.StartsWith("__lin_mod_tls_init_") {
+				modTlsInitSym = fn.name
+			}
+		}
+	}
+
+	lk.ComputeCanTriggerGcWithSeed(importedCanGc)
+	// Keep regPairRetFuncs empty in cross-module .lmod mode for 100% cross-module ABI soundness
+	lk.regPairRetFuncs = []
+	lk.EmitProgramDataAndFuncs(prog)
+
+	for le in lk.errors {
+		errs.Push(le)
+	}
+
+	let fnMetaByName: Map[String, ^ir.IrFunc] = [:]
+	for fn in prog.funcs {
+		fnMetaByName.Set(fn.name, fn)
+	}
+
+	let fnKeys = lk.fnAddrs.Keys()
+	fnKeys.Sort()
+	let fnSyms: List[NatLmodSymDef] = List[NatLmodSymDef].WithCapacity(fnKeys.Len())
+	let canGcSyms: List[String] = []
+	let canGcVals: List[Bool] = []
+	let funcAbiSyms: List[String] = []
+	let funcAbiVals: List[String] = []
+	for sym in fnKeys {
+		var isExp = false
+		var isWk = false
+		if let .Some(f) = fnMetaByName.Get(sym) {
+			isExp = f.isExport
+			isWk = f.isWeak
+			if f.abi != "" {
+				funcAbiSyms.Push(sym)
+				funcAbiVals.Push(f.abi)
+			}
+			let cg = if f.isNoGC {
+				false
+			} else {
+				lk.canTriggerGc.GetOr(sym, true)
+			}
+			canGcSyms.Push(sym)
+			canGcVals.Push(cg)
+		}
+		fnSyms.Push(NatLmodSymDef{
+			sym: sym
+			off: lk.fnAddrs.GetOr(sym, 0)
+			isExport: isExp
+			isWeak: isWk
+			isComdat: LmodIsComdatFnSym(sym)
+		})
+	}
+
+	let rdataKeys = lk.rdataAddrs.Keys()
+	rdataKeys.Sort()
+	let rdataSyms: List[NatLmodSymDef] = List[NatLmodSymDef].WithCapacity(rdataKeys.Len())
+	for sym in rdataKeys {
+		rdataSyms.Push(NatLmodSymDef{
+			sym: sym
+			off: lk.rdataAddrs.GetOr(sym, 0)
+			isExport: false
+			isWeak: false
+			isComdat: LmodIsComdatRdataSym(sym)
+		})
+	}
+
+	let dataKeys = lk.dataAddrs.Keys()
+	dataKeys.Sort()
+	let dataSyms: List[NatLmodSymDef] = List[NatLmodSymDef].WithCapacity(dataKeys.Len())
+	for sym in dataKeys {
+		dataSyms.Push(NatLmodSymDef{
+			sym: sym
+			off: lk.dataAddrs.GetOr(sym, 0)
+			isExport: false
+			isWeak: false
+			isComdat: false
+		})
+	}
+
+	let ueLibs: List[String] = List[String].WithCapacity(lk.usedExterns.Len())
+	for sym in lk.usedExterns {
+		ueLibs.Push(lk.externLibs.GetOr(sym, ""))
+	}
+	let bwLibs: List[String] = List[String].WithCapacity(lk.blockingWrappers.Len())
+	for sym in lk.blockingWrappers {
+		bwLibs.Push(lk.externLibs.GetOr(sym, ""))
+	}
+	let extMetas: List[NatLmodExternMeta] = List[NatLmodExternMeta].WithCapacity(prog.externs.Len())
+	for ext in prog.externs {
+		extMetas.Push(NatLmodExternMeta{
+			sym: ext.sym
+			lib: ext.lib
+			abi: ext.abi
+			blockingMode: ext.blockingMode
+		})
+	}
+
+	box NatLmodObj{
+		modKey: modKey
+		apiHash: apiHash
+		contentHash: contentHash
+		targetShort: spec.ShortName()
+		useLinuxSyscall: useLinuxSyscall
+		codeBytes: lk.assem.code.bytes
+		rdataBytes: lk.rdata.bytes
+		dataBytes: lk.data.bytes
+		bssGlobals: lk.lmodBssGlobals
+		tlsGlobals: lk.lmodTlsGlobals
+		fnSyms: fnSyms
+		rdataSyms: rdataSyms
+		dataSyms: dataSyms
+		relocs: lk.assem.relocs
+		stackFuncs: lk.stackFuncs
+		stackSites: lk.stackSites
+		debugFuncs: lk.debugFuncs
+		usedExterns: lk.usedExterns
+		usedExternLibs: ueLibs
+		blockingWrappers: lk.blockingWrappers
+		blockingWrapperLibs: bwLibs
+		externMetas: extMetas
+		canTriggerGcSyms: canGcSyms
+		canTriggerGcVals: canGcVals
+		regPairRetSyms: []
+		funcAbiSyms: funcAbiSyms
+		funcAbiVals: funcAbiVals
+		modInitSym: modInitSym
+		modTlsInitSym: modTlsInitSym
+		entryMainSym: entryMainSym
+		entryRetNonVoid: entryRetNonVoid
+		panicHandlerSym: lk.panicHandlerSym
+		exportAstBytes: exportAstBytes
+	}
+}
+
+def NatLinker {
+	/// Merges a precompiled `.lmod` object into this linker with COMDAT deduplication and TLS_OFF32 patching.
+	fun MergeLmodObj(var self, obj: ^NatLmodObj, isStatic: Bool) {
+		self.assem.code.AlignTo(16, 0xCC)
+		self.rdata.AlignTo(8, 0)
+		self.data.AlignTo(8, 0)
+
+		let codeBase = self.assem.code.Len()
+		let rdataBase = self.rdata.Len()
+		let dataBase = self.data.Len()
+
+		if obj.codeBytes.Len() > 0 {
+			self.assem.code.AppendU8List(obj.codeBytes, obj.codeBytes.Len())
+		}
+		if obj.rdataBytes.Len() > 0 {
+			self.rdata.AppendU8List(obj.rdataBytes, obj.rdataBytes.Len())
+		}
+		if obj.dataBytes.Len() > 0 {
+			self.data.AppendU8List(obj.dataBytes, obj.dataBytes.Len())
+		}
+
+		for sd in obj.fnSyms {
+			if !self.fnAddrs.Has(sd.sym) {
+				self.fnAddrs.Set(sd.sym, codeBase + sd.off)
+				self.definedSyms.Add(sd.sym)
+			}
+			if (self.isShared || isStatic) && sd.isExport {
+				self.exportSyms.Push(sd.sym)
+				if sd.isWeak {
+					self.weakSyms.Add(sd.sym)
+				}
+			}
+		}
+		for sd in obj.rdataSyms {
+			if !self.rdataAddrs.Has(sd.sym) {
+				self.rdataAddrs.Set(sd.sym, rdataBase + sd.off)
+			}
+		}
+		for sd in obj.dataSyms {
+			if !self.dataAddrs.Has(sd.sym) {
+				self.dataAddrs.Set(sd.sym, dataBase + sd.off)
+			}
+		}
+		for b in obj.bssGlobals {
+			self.deferredBssGlobals.Push(b)
+		}
+
+		for r in obj.relocs {
+			if r.sec == RELOC_SEC_TEXT {
+				self.assem.relocs.Push(NatReloc{
+					sec: RELOC_SEC_TEXT
+					off: codeBase + r.off
+					sym: r.sym
+					isAbs64: r.isAbs64
+					addend: r.addend
+				})
+			} else if r.sec == RELOC_SEC_RDATA {
+				self.assem.relocs.Push(NatReloc{
+					sec: RELOC_SEC_RDATA
+					off: rdataBase + r.off
+					sym: r.sym
+					isAbs64: r.isAbs64
+					addend: r.addend
+				})
+			} else if r.sec == RELOC_SEC_DATA {
+				self.assem.relocs.Push(NatReloc{
+					sec: RELOC_SEC_DATA
+					off: dataBase + r.off
+					sym: r.sym
+					isAbs64: r.isAbs64
+					addend: r.addend
+				})
+			} else if r.sec == RELOC_SEC_TLS_OFF32 {
+				let toff = self.tlsOffsets.GetOr(r.sym, 0) + r.addend
+				self.assem.code.Patch32LE(codeBase + r.off, toff)
+			}
+		}
+
+		let sfBase = self.stackFuncs.Len()
+		for sf in obj.stackFuncs {
+			self.stackFuncs.Push(NatStackFuncRec{
+				startOff: codeBase + sf.startOff
+				endOff: codeBase + sf.endOff
+				saveRegsPacked: sf.saveRegsPacked
+				ptrOffs: sf.ptrOffs
+				traceSym: sf.traceSym
+			})
+		}
+		for ss in obj.stackSites {
+			self.stackSites.Push(NatStackSiteRec{
+				retOff: codeBase + ss.retOff
+				funcIdx: sfBase + ss.funcIdx
+				liveRegMask: ss.liveRegMask
+				extraPtrs: ss.extraPtrs
+				extraAggs: ss.extraAggs
+			})
+		}
+		for df in obj.debugFuncs {
+			var dfCopy = df
+			dfCopy.startOff += codeBase
+			dfCopy.endOff += codeBase
+			self.debugFuncs.Push(dfCopy)
+		}
+
+		var ui = 0
+		for ui < obj.usedExterns.Len() {
+			let sym = obj.usedExterns[ui]
+			let lib = if ui < obj.usedExternLibs.Len() {
+				obj.usedExternLibs[ui]
+			} else {
+				""
+			}
+			_ = self.RequireExtern(sym, lib)
+			ui += 1
+		}
+		var bi = 0
+		for bi < obj.blockingWrappers.Len() {
+			let sym = obj.blockingWrappers[bi]
+			let lib = if bi < obj.blockingWrapperLibs.Len() {
+				obj.blockingWrapperLibs[bi]
+			} else {
+				""
+			}
+			_ = self.RequireBlockingWrapper(sym, lib)
+			bi += 1
+		}
+		if obj.panicHandlerSym != "" && self.panicHandlerSym == "" {
+			self.panicHandlerSym = obj.panicHandlerSym
+		}
+	}
+
+	/// Emits a zero-arg dispatcher function that calls each init symbol in deterministic topological order.
+	fun EmitInitDispatcher(var self, symName: String, targets: List[String]) {
+		if targets.Len() == 0 || self.fnAddrs.Has(symName) {
+			return
+		}
+		self.assem.code.AlignTo(16, 0xCC)
+		self.fnAddrs.Set(symName, self.assem.code.Len())
+		self.definedSyms.Add(symName)
+		self.assem.PushR(REG_RBP)
+		self.assem.MovRR(REG_RBP, REG_RSP)
+		self.assem.SubRI32(REG_RSP, 32)
+		for t in targets {
+			self.assem.CallRel32(t)
+		}
+		self.assem.AddRI32(REG_RSP, 32)
+		self.assem.PopR(REG_RBP)
+		self.assem.Ret()
+	}
+}
+
+/// Loads or compiles the x86_64 native runtime as a precompiled relocatable `runtime.lmod` object.
+pub fun LoadOrBuildX64RuntimeLmod(
+	rtFilesIn: List[syntax.FileNode],
+	rtFilePaths: List[String],
+	rtRoot: String,
+	spec: target.TargetSpec,
+	isShared: Bool,
+	noLibc: Bool,
+	wantLinuxSyscall: Bool,
+	errs: List[diag.Diagnostic]
+) -> ?^NatLmodObj {
+	if rtFilesIn.Len() == 0 && rtFilePaths.Len() == 0 {
+		return .None
+	}
+	let tOS = spec.OsName()
+	let tArch = spec.ArchName()
+	let rtOS = if spec.IsOhos() {
+		"linux"
+	} else if spec.IsIos() || spec.IsFreeBSD() {
+		"macos"
+	} else {
+		tOS
+	}
+	let optName = ir.OptModeName(ir.GetOptMode())
+	let raceFlag = if ir.IsRaceDetectMode() { "1" } else { "0" }
+	let cpuMask = ir.GetCpuBaselineMaskForArch("x86_64")
+	let selfHash = NatGetSelfExeHash()
+	let extraPaths = ListNativeRuntimePaths(rtRoot, wantLinuxSyscall)
+
+	var useLinuxSyscall = false
+	var h = hash.FastHasher128.New()
+	h.FeedStr("LINMOD01_RT_X64_v2")
+	h.FeedStr(manifest.LIN_VERSION)
+	h.FeedStr(selfHash)
+	h.FeedStr(spec.ShortName())
+	h.FeedBool(isShared)
+	h.FeedBool(noLibc)
+	h.FeedBool(wantLinuxSyscall)
+	h.FeedU64(cpuMask)
+	h.FeedStr(optName)
+	h.FeedStr(raceFlag)
+
+	var canDiskCache = selfHash != "" && rtRoot != "" && BackOsEnv("LIN_NO_RT_CACHE") != "1" &&
+		BackOsEnv("LIN_CACHE") != "0"
+	let basePaths: List[String] = if rtFilePaths.Len() > 0 {
+		rtFilePaths
+	} else {
+		let ps: List[String] = []
+		for rf in rtFilesIn {
+			ps.Push(rf.sourcePath)
+		}
+		ps
+	}
+	for bp in basePaths {
+		if bp == "" {
+			canDiskCache = false
+			break
+		}
+		h.FeedStr(bp)
+		h.FeedStr(BackFsReadText(bp))
+	}
+	for ep in extraPaths {
+		let src = BackFsReadText(ep)
+		if wantLinuxSyscall && ep.EndsWith("/native_linux_sys.lin") && !src.IsEmpty() {
+			useLinuxSyscall = true
+		}
+		h.FeedStr(ep)
+		h.FeedStr(src)
+	}
+	h.FeedBool(useLinuxSyscall)
+	let cacheKey = h.Hex()
+
+	unsafe {
+		if !gX64RtLmodCacheInit {
+			gX64RtLmodCacheInit = true
+			nat_gc_register_global_ptr_slot(&gX64RtLmodCache as *CVoid)
+			gX64RtLmodCache = .Some([:])
+		}
+		if let .Some(cm) = gX64RtLmodCache {
+			if let .Some(cached) = cm.Get(cacheKey) {
+				return .Some(cached)
+			}
+		}
+	}
+
+	var diskPath = ""
+	if canDiskCache {
+		let lmodDir = if ir.GetModCacheRoot() != "" {
+			ir.GetModCacheRoot() + "/lmod"
+		} else if manifest.DefaultLinHome() != "" {
+			manifest.DefaultLinHome() + "/cache/lmod"
+		} else {
+			".lin/cache/lmod"
+		}
+		diskPath = lmodDir + "/rt_" + spec.ShortName() + "_" + cacheKey + ".lmod"
+		let raw = BackFsReadText(diskPath)
+		if raw.Len() >= 20 {
+			if let .Some(obj) = DecodeNatLmodObj(raw) {
+				unsafe {
+					if let .Some(cm) = gX64RtLmodCache {
+						cm.Set(cacheKey, obj)
+					}
+				}
+				return .Some(obj)
+			}
+		}
+	}
+
+	// Cache miss: parse base runtime files on demand if not already parsed
+	var parsedRt = rtFilesIn
+	if parsedRt.Len() == 0 && rtFilePaths.Len() > 0 {
+		parsedRt = List[syntax.FileNode].WithCapacity(rtFilePaths.Len())
+		for bp in rtFilePaths {
+			let src = BackFsReadText(bp)
+			if src != "" {
+				var pr = syntax.ParseSource(src)
+				pr.file.sourcePath = bp
+				parsedRt.Push(pr.file)
+			}
+		}
+	}
+
+	let rtRes = LoadOrBuildNativeRtIr(parsedRt, rtRoot, rtOS, tArch, wantLinuxSyscall, errs)
+	if errs.Len() > 0 {
+		return .None
+	}
+	let emptyPreDef: Set[String] = []
+	let emptyCanGc: Map[String, Bool] = [:]
+	let emptyAbis: Map[String, String] = [:]
+	let emptyTls: Set[String] = []
+	let rtObj = EmitIrProgramToLmodObj(
+		rtRes.prog,
+		spec,
+		"__runtime",
+		cacheKey,
+		cacheKey,
+		isShared,
+		noLibc,
+		rtRes.useLinuxSyscall,
+		emptyPreDef,
+		emptyCanGc,
+		emptyAbis,
+		emptyTls,
+		[],
+		errs
+	)
+	if errs.Len() > 0 {
+		return .None
+	}
+	if diskPath != "" {
+		let dir = manifest.DirOfPath(diskPath)
+		if dir != "." {
+			BackFsEnsureDir(dir)
+		}
+		_ = SaveNatLmodObjAtomic(diskPath, rtObj)
+	}
+	unsafe {
+		if let .Some(cm) = gX64RtLmodCache {
+			cm.Set(cacheKey, rtObj)
+		}
+	}
+	.Some(rtObj)
+}
+
+/// Links precompiled `runtime.lmod` + topologically ordered user module `.lmod` objects into a standalone PE64/ELF64 binary.
+pub fun LinkX64LmodObjsToExe(
+	rtObjOpt: ?^NatLmodObj,
+	modObjs: List[^NatLmodObj],
+	spec: target.TargetSpec,
+	outExe: String,
+	isShared: Bool,
+	isStatic: Bool,
+	noLibc: Bool,
+	useLinuxSyscall: Bool,
+	errs: List[diag.Diagnostic]
+) -> List[diag.Diagnostic] {
+	let timing = ir.IsTimingsMode()
+	let t0 = if timing { time.NowNanos() } else { 0 }
+
+	var lk = NatLinker.NewForSpec(spec)
+	lk.isShared = isShared
+	lk.noLibc = noLibc
+	lk.useLinuxSyscall = useLinuxSyscall
+	lk.sharedName = manifest.BaseNameOf(outExe)
+
+	// 1. Finalize global TLS layout (runtime first, then user modules in topological order)
+	if let .Some(rtObj) = rtObjOpt {
+		for tg in rtObj.tlsGlobals {
+			if !lk.tlsOffsets.Has(tg.sym) {
+				let off = NatAlignUp(lk.tlsTotalSize, if tg.align > 1 { tg.align } else { 1 })
+				lk.tlsOffsets.Set(tg.sym, off)
+				lk.tlsTotalSize = off + (if tg.size > 0 { tg.size } else { 8 })
+			}
+		}
+	}
+	lk.userTlsOff = lk.tlsTotalSize
+	for mo in modObjs {
+		for tg in mo.tlsGlobals {
+			if !lk.tlsOffsets.Has(tg.sym) {
+				let off = NatAlignUp(lk.tlsTotalSize, if tg.align > 1 { tg.align } else { 1 })
+				lk.tlsOffsets.Set(tg.sym, off)
+				lk.tlsTotalSize = off + (if tg.size > 0 { tg.size } else { 8 })
+			}
+		}
+	}
+	lk.userTlsSize = lk.tlsTotalSize - lk.userTlsOff
+
+	// 2. Collect all pre-defined function symbols, entry point, panic handler, and module init hooks
+	let modInits: List[String] = []
+	let modTlsInits: List[String] = []
+	var entrySym = ""
+	var entryRetNonVoid = false
+	var hasDirectUserInit = false
+	var hasDirectUserTlsInit = false
+
+	if let .Some(rtObj) = rtObjOpt {
+		for sd in rtObj.fnSyms {
+			lk.preDefinedSyms.Add(sd.sym)
+		}
+	}
+	for mo in modObjs {
+		for sd in mo.fnSyms {
+			lk.preDefinedSyms.Add(sd.sym)
+		}
+		if mo.modInitSym == "__lin_user_init_globals" {
+			hasDirectUserInit = true
+		} else if mo.modInitSym != "" {
+			modInits.Push(mo.modInitSym)
+		}
+		if mo.modTlsInitSym == "__lin_user_tls_init" {
+			hasDirectUserTlsInit = true
+		} else if mo.modTlsInitSym != "" {
+			modTlsInits.Push(mo.modTlsInitSym)
+		}
+		if mo.entryMainSym != "" {
+			entrySym = mo.entryMainSym
+			entryRetNonVoid = mo.entryRetNonVoid
+		}
+		if mo.panicHandlerSym != "" && lk.panicHandlerSym == "" {
+			lk.panicHandlerSym = mo.panicHandlerSym
+		}
+	}
+	if !hasDirectUserInit && modInits.Len() > 0 {
+		lk.preDefinedSyms.Add("__lin_user_init_globals")
+	}
+	if !hasDirectUserTlsInit && modTlsInits.Len() > 0 {
+		lk.preDefinedSyms.Add("__lin_user_tls_init")
+	}
+
+	// Pre-reserve exact section & metadata capacities across all .lmod objects to eliminate reallocation churn
+	var estCode: I64 = 4096
+	var estRdata: I64 = 4096
+	var estData: I64 = 4096
+	var estRelocs: I64 = 1024
+	var estSf: I64 = 64
+	var estSs: I64 = 256
+	var estDf: I64 = 64
+	if let .Some(rtObj) = rtObjOpt {
+		estCode += rtObj.codeBytes.Len() + 16
+		estRdata += rtObj.rdataBytes.Len() + 8
+		estData += rtObj.dataBytes.Len() + 8
+		estRelocs += rtObj.relocs.Len()
+		estSf += rtObj.stackFuncs.Len()
+		estSs += rtObj.stackSites.Len()
+		estDf += rtObj.debugFuncs.Len()
+	}
+	for mo in modObjs {
+		estCode += mo.codeBytes.Len() + 16
+		estRdata += mo.rdataBytes.Len() + 8
+		estData += mo.dataBytes.Len() + 8
+		estRelocs += mo.relocs.Len()
+		estSf += mo.stackFuncs.Len()
+		estSs += mo.stackSites.Len()
+		estDf += mo.debugFuncs.Len()
+	}
+	lk.assem.code.bytes = List[U8].WithCapacity(estCode)
+	lk.rdata.bytes = List[U8].WithCapacity(estRdata)
+	lk.data.bytes = List[U8].WithCapacity(estData)
+	lk.assem.relocs = List[NatReloc].WithCapacity(estRelocs)
+	lk.stackFuncs = List[NatStackFuncRec].WithCapacity(estSf)
+	lk.stackSites = List[NatStackSiteRec].WithCapacity(estSs)
+	lk.debugFuncs = List[dwarf.DwarfFuncRec].WithCapacity(estDf)
+
+	// 3. Emit entry/core stubs, merge runtime + user .lmod objects with COMDAT dedup, emit init dispatchers & .bss
+	if !isStatic ||
+			(match rtObjOpt {
+			.Some(_) => true
+			.None => false
+		}) {
+		lk.EmitNativeCoreStubs(entrySym, entryRetNonVoid)
+	}
+	let tAfterStubs = if timing { time.NowNanos() } else { 0 }
+
+	if let .Some(rtObj) = rtObjOpt {
+		lk.MergeLmodObj(rtObj, isStatic)
+	}
+	for mo in modObjs {
+		lk.MergeLmodObj(mo, isStatic)
+	}
+	if !hasDirectUserInit && modInits.Len() > 0 {
+		lk.EmitInitDispatcher("__lin_user_init_globals", modInits)
+	}
+	if !hasDirectUserTlsInit && modTlsInits.Len() > 0 {
+		lk.EmitInitDispatcher("__lin_user_tls_init", modTlsInits)
+	}
+	lk.EmitDeferredBssGlobals()
+	lk.EmitBlockingWrappers()
+	lk.EmitStackMapTables()
+	let tAfterMerge = if timing { time.NowNanos() } else { 0 }
+
+	// 4. Final PE64 / ELF64 linking
+	var linkIn = NatLinkInput{
+		target: lk.target
+		code: lk.assem.code
+		relocs: lk.assem.relocs
+		rdata: lk.rdata
+		data: lk.data
+		fnAddrs: lk.fnAddrs
+		rdataAddrs: lk.rdataAddrs
+		dataAddrs: lk.dataAddrs
+		externLibs: lk.externLibs
+		usedExterns: lk.usedExterns
+		errors: lk.errors
+		isShared: lk.isShared
+		sharedName: lk.sharedName
+		exportSyms: lk.exportSyms
+		weakSyms: lk.weakSyms
+		debugFuncs: lk.debugFuncs
+	}
+	let exeBytes = if isStatic {
+		match linkIn.target.Format() {
+			.PE64 => LinkCOFFStaticLib(var linkIn)
+			.ELF64 => LinkELF64StaticLib(var linkIn)
+			_ => {
+				linkIn.errors.Push(diag.NewDiag(.BE009, "lmod_x64: no static lib emitter for target " + linkIn.target.ShortName()))
+				let empty: List[U8] = []
+				empty
+			}
+		}
+	} else {
+		match linkIn.target.Format() {
+			.PE64 => LinkPE64Exe(var linkIn)
+			.ELF64 => LinkELF64Exe(var linkIn)
+			_ => {
+				linkIn.errors.Push(diag.NewDiag(.BE009, "lmod_x64: no native linker implemented for target " + linkIn.target.ShortName()))
+				let empty: List[U8] = []
+				empty
+			}
+		}
+	}
+	let tAfterLink = if timing { time.NowNanos() } else { 0 }
+	if timing {
+		Println("[timing:lmod-link] stubs=" + ((tAfterStubs - t0) / 1000000).ToString() + "ms merge=" +
+			((tAfterMerge - tAfterStubs) / 1000000).ToString() + "ms link=" +
+			((tAfterLink - tAfterMerge) / 1000000).ToString() + "ms mods=" +
+			modObjs.Len().ToString())
+	}
+	for le in lk.errors {
+		errs.Push(le)
+	}
+	if errs.Len() > 0 {
+		return errs
+	}
+
+	let outDir = manifest.DirOfPath(outExe)
+	if outDir != "." {
+		_ = fs.EnsureDir(outDir)
+	}
+	if !(match fs.WriteBytes(outExe, exeBytes.AsSlice()) {
+			.Ok(_) => true
+			.Err(_) => false
+		}) {
+		errs.Push(diag.NewDiag(.BE004, "lmod_x64: failed to write native executable " + outExe))
+	} else if lk.IsLinux() && !isShared && !isStatic {
+		NatMarkExecutableIfUnixHost(outExe)
+	}
+	errs
+}

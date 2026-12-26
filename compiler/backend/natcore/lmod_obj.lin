@@ -1,0 +1,827 @@
+@file:When(BuildTarget.HAS_THREADS)
+
+// Stage 2B module-level relocatable object format (.lmod, magic LINMOD01):
+// - Architecture-neutral container stored in compiler/backend/natcore so x64/arm64/rv64/la64
+//   can share one binary object codec, runtime.lmod cache, and COMDAT-aware linker merger.
+// - Relocations support .text (sec=0), .rdata (sec=1), .data (sec=2), and link-time TLS_OFF32 (sec=3).
+
+import core.atomic
+import dwarf
+import std.hash
+
+pub const LMOD_MAGIC_0: U8 = 76 // 'L'
+pub const LMOD_MAGIC_1: U8 = 73 // 'I'
+pub const LMOD_MAGIC_2: U8 = 78 // 'N'
+pub const LMOD_MAGIC_3: U8 = 77 // 'M'
+pub const LMOD_MAGIC_4: U8 = 79 // 'O'
+pub const LMOD_MAGIC_5: U8 = 68 // 'D'
+pub const LMOD_MAGIC_6: U8 = 48 // '0'
+pub const LMOD_MAGIC_7: U8 = 49 // '1'
+
+pub const RELOC_SEC_TEXT: I64 = 0
+pub const RELOC_SEC_RDATA: I64 = 1
+pub const RELOC_SEC_DATA: I64 = 2
+pub const RELOC_SEC_TLS_OFF32: I64 = 3
+
+pub struct NatLmodSymDef {
+	pub sym: String
+	pub off: I64
+	pub isExport: Bool = false
+	pub isWeak: Bool = false
+	pub isComdat: Bool = false
+}
+
+pub struct NatLmodBssSym {
+	pub sym: String
+	pub size: I64
+	pub align: I64
+}
+
+pub struct NatLmodTlsSym {
+	pub sym: String
+	pub size: I64
+	pub align: I64
+}
+
+pub struct NatLmodExternMeta {
+	pub sym: String
+	pub lib: String
+	pub abi: String = ""
+	pub blockingMode: I64 = -1
+}
+
+/// Self-contained compiled module object (`.lmod`) ready for O(N) COMDAT linking.
+pub struct NatLmodObj {
+	pub modKey: String = ""
+	pub apiHash: String = ""
+	pub contentHash: String = ""
+	pub targetShort: String = ""
+	pub useLinuxSyscall: Bool = false
+	pub codeBytes: List[U8] = []
+	pub rdataBytes: List[U8] = []
+	pub dataBytes: List[U8] = []
+	pub bssGlobals: List[NatLmodBssSym] = []
+	pub tlsGlobals: List[NatLmodTlsSym] = []
+	pub fnSyms: List[NatLmodSymDef] = []
+	pub rdataSyms: List[NatLmodSymDef] = []
+	pub dataSyms: List[NatLmodSymDef] = []
+	pub relocs: List[NatReloc] = []
+	pub stackFuncs: List[NatStackFuncRec] = []
+	pub stackSites: List[NatStackSiteRec] = []
+	pub debugFuncs: List[dwarf.DwarfFuncRec] = []
+	pub usedExterns: List[String] = []
+	pub usedExternLibs: List[String] = []
+	pub blockingWrappers: List[String] = []
+	pub blockingWrapperLibs: List[String] = []
+	pub externMetas: List[NatLmodExternMeta] = []
+	pub canTriggerGcSyms: List[String] = []
+	pub canTriggerGcVals: List[Bool] = []
+	pub regPairRetSyms: List[String] = []
+	pub funcAbiSyms: List[String] = []
+	pub funcAbiVals: List[String] = []
+	pub modInitSym: String = ""
+	pub modTlsInitSym: String = ""
+	pub entryMainSym: String = ""
+	pub entryRetNonVoid: Bool = false
+	pub panicHandlerSym: String = ""
+	pub exportAstBytes: List[U8] = []
+}
+
+struct LmodBinWriter {
+	pub buf: List[U8]
+}
+
+def LmodBinWriter {
+	fun New(cap: I64) -> LmodBinWriter {
+		LmodBinWriter{ buf: List[U8].WithCapacity(cap) }
+	}
+
+	fun WriteU8(var self, b: U8) {
+		self.buf.Push(b)
+	}
+
+	fun WriteBool(var self, b: Bool) {
+		self.buf.Push(if b { 1u8 } else { 0u8 })
+	}
+
+	fun WriteUVar(var self, v0: U64) {
+		var v = v0
+		for v >= 0x80u64 {
+			self.buf.Push(((v & 0x7Fu64) | 0x80u64) as U8)
+			v = v >> 7u64
+		}
+		self.buf.Push((v & 0x7Fu64) as U8)
+	}
+
+	fun WriteI64(var self, x: I64) {
+		let u = ((x << 1) ^ (x >> 63)) as U64
+		self.WriteUVar(u)
+	}
+
+	fun WriteStr(var self, s: String) {
+		let n = s.Len()
+		self.WriteUVar(n as U64)
+		if n > 0 {
+			fixed (s) {
+				unsafe {
+					nat_list_append_bytes(self.buf, s.AsPtr(), n)
+				}
+			}
+		}
+	}
+
+	fun WriteBytes(var self, xs: List[U8]) {
+		let n = xs.Len()
+		self.WriteUVar(n as U64)
+		if n > 0 {
+			NatAppendU8List(self.buf, xs, n)
+		}
+	}
+
+	fun WriteI64List(var self, xs: List[I64]) {
+		self.WriteUVar(xs.Len() as U64)
+		for x in xs {
+			self.WriteI64(x)
+		}
+	}
+
+	fun WriteSymDefs(var self, xs: List[NatLmodSymDef]) {
+		self.WriteUVar(xs.Len() as U64)
+		for sd in xs {
+			self.WriteStr(sd.sym)
+			self.WriteI64(sd.off)
+			let flags = (if sd.isExport { 1u8 } else { 0u8 }) | (if sd.isWeak { 2u8 } else { 0u8 }) |
+				(if sd.isComdat { 4u8 } else { 0u8 })
+			self.WriteU8(flags)
+		}
+	}
+}
+
+struct LmodBinReader {
+	pub data: String
+	pub pos: I64
+	pub failed: Bool
+}
+
+def LmodBinReader {
+	fun New(data: String, startPos: I64) -> LmodBinReader {
+		LmodBinReader{ data: data; pos: startPos; failed: false }
+	}
+
+	fun ReadU8(var self) -> U8 {
+		if self.failed || self.pos >= self.data.Len() {
+			self.failed = true
+			return 0u8
+		}
+		let b = self.data.ByteAt(self.pos)
+		self.pos += 1
+		b
+	}
+
+	fun ReadBool(var self) -> Bool {
+		self.ReadU8() != 0u8
+	}
+
+	fun ReadUVar(var self) -> U64 {
+		var res: U64 = 0u64
+		var shift: U64 = 0u64
+		for {
+			if self.failed || self.pos >= self.data.Len() || shift >= 64u64 {
+				self.failed = true
+				return 0u64
+			}
+			let b = self.data.ByteAt(self.pos)
+			self.pos += 1
+			res = res | (((b & 0x7Fu8) as U64) << shift)
+			if (b & 0x80u8) == 0u8 {
+				return res
+			}
+			shift += 7u64
+		}
+		0u64
+	}
+
+	fun ReadI64(var self) -> I64 {
+		let u = self.ReadUVar()
+		((u >> 1u64) as I64) ^ 0 - (u & 1u64) as I64
+	}
+
+	fun ReadStr(var self) -> String {
+		let n = self.ReadUVar() as I64
+		if self.failed || n < 0 || self.pos + n > self.data.Len() {
+			self.failed = true
+			return ""
+		}
+		let s = self.data.Slice(self.pos, self.pos + n)
+		self.pos += n
+		s
+	}
+
+	fun ReadBytes(var self) -> List[U8] {
+		let n = self.ReadUVar() as I64
+		if self.failed || n < 0 || self.pos + n > self.data.Len() {
+			self.failed = true
+			return []
+		}
+		let out: List[U8] = List[U8].WithCapacity(n)
+		if n > 0 {
+			let d = self.data
+			let base = self.pos
+			fixed (d) {
+				unsafe {
+					nat_list_append_bytes(out, d.AsPtr() + base, n)
+				}
+			}
+		}
+		self.pos += n
+		out
+	}
+
+	fun ReadI64List(var self) -> List[I64] {
+		let n = self.ReadUVar() as I64
+		if self.failed || n < 0 {
+			self.failed = true
+			return []
+		}
+		let out: List[I64] = List[I64].WithCapacity(n)
+		var i = 0
+		for i < n {
+			out.Push(self.ReadI64())
+			if self.failed {
+				return out
+			}
+			i += 1
+		}
+		out
+	}
+
+	fun ReadSymDefs(var self) -> List[NatLmodSymDef] {
+		let n = self.ReadUVar() as I64
+		if self.failed || n < 0 {
+			self.failed = true
+			return []
+		}
+		let out: List[NatLmodSymDef] = List[NatLmodSymDef].WithCapacity(n)
+		var i = 0
+		for i < n {
+			let sym = self.ReadStr()
+			let off = self.ReadI64()
+			let flags = self.ReadU8()
+			if self.failed {
+				return out
+			}
+			out.Push(NatLmodSymDef{
+				sym: sym
+				off: off
+				isExport: (flags & 1u8) != 0u8
+				isWeak: (flags & 2u8) != 0u8
+				isComdat: (flags & 4u8) != 0u8
+			})
+			i += 1
+		}
+		out
+	}
+}
+
+pub fun EncodeNatLmodObj(obj: ^NatLmodObj) -> List[U8] {
+	let estCap = 256 + obj.codeBytes.Len() + obj.rdataBytes.Len() + obj.dataBytes.Len() +
+		obj.exportAstBytes.Len() + obj.relocs.Len() * 24
+	var w = LmodBinWriter.New(estCap)
+	// 20-byte header: 8B magic ("LINMOD01") + 4B payloadLen LE + 8B FastHash64 LE
+	w.WriteU8(LMOD_MAGIC_0)
+	w.WriteU8(LMOD_MAGIC_1)
+	w.WriteU8(LMOD_MAGIC_2)
+	w.WriteU8(LMOD_MAGIC_3)
+	w.WriteU8(LMOD_MAGIC_4)
+	w.WriteU8(LMOD_MAGIC_5)
+	w.WriteU8(LMOD_MAGIC_6)
+	w.WriteU8(LMOD_MAGIC_7)
+	var z = 0
+	for z < 12 {
+		w.WriteU8(0u8)
+		z += 1
+	}
+
+	w.WriteStr(obj.modKey)
+	w.WriteStr(obj.apiHash)
+	w.WriteStr(obj.contentHash)
+	w.WriteStr(obj.targetShort)
+	w.WriteBool(obj.useLinuxSyscall)
+	w.WriteBytes(obj.exportAstBytes)
+
+	w.WriteBytes(obj.codeBytes)
+	w.WriteBytes(obj.rdataBytes)
+	w.WriteBytes(obj.dataBytes)
+
+	w.WriteUVar(obj.bssGlobals.Len() as U64)
+	for bg in obj.bssGlobals {
+		w.WriteStr(bg.sym)
+		w.WriteI64(bg.size)
+		w.WriteI64(bg.align)
+	}
+
+	w.WriteUVar(obj.tlsGlobals.Len() as U64)
+	for tg in obj.tlsGlobals {
+		w.WriteStr(tg.sym)
+		w.WriteI64(tg.size)
+		w.WriteI64(tg.align)
+	}
+
+	w.WriteSymDefs(obj.fnSyms)
+	w.WriteSymDefs(obj.rdataSyms)
+	w.WriteSymDefs(obj.dataSyms)
+
+	w.WriteUVar(obj.relocs.Len() as U64)
+	for rel in obj.relocs {
+		w.WriteI64(rel.sec)
+		w.WriteI64(rel.off)
+		w.WriteStr(rel.sym)
+		w.WriteBool(rel.isAbs64)
+		w.WriteI64(rel.addend)
+	}
+
+	w.WriteUVar(obj.stackFuncs.Len() as U64)
+	for sf in obj.stackFuncs {
+		w.WriteI64(sf.startOff)
+		w.WriteI64(sf.endOff)
+		w.WriteI64(sf.saveRegsPacked)
+		w.WriteI64List(sf.ptrOffs)
+		w.WriteStr(sf.traceSym)
+	}
+
+	w.WriteUVar(obj.stackSites.Len() as U64)
+	for ss in obj.stackSites {
+		w.WriteI64(ss.retOff)
+		w.WriteI64(ss.funcIdx)
+		w.WriteI64(ss.liveRegMask)
+		w.WriteI64List(ss.extraPtrs)
+		w.WriteUVar(ss.extraAggs.Len() as U64)
+		for ag in ss.extraAggs {
+			w.WriteI64(ag.off)
+			w.WriteStr(ag.traceSym)
+		}
+	}
+
+	w.WriteUVar(obj.debugFuncs.Len() as U64)
+	for df in obj.debugFuncs {
+		w.WriteI64(df.startOff)
+		w.WriteI64(df.endOff)
+		w.WriteI64(df.line)
+		w.WriteStr(df.name)
+		w.WriteStr(df.file)
+		w.WriteUVar(df.vars.Len() as U64)
+		for dv in df.vars {
+			w.WriteStr(dv.name)
+			w.WriteStr(dv.typeName)
+			w.WriteI64(dv.frameOff)
+			w.WriteI64(dv.size)
+			w.WriteBool(dv.isParam)
+		}
+	}
+
+	w.WriteUVar(obj.usedExterns.Len() as U64)
+	var ui = 0
+	for ui < obj.usedExterns.Len() {
+		w.WriteStr(obj.usedExterns[ui])
+		w.WriteStr(obj.usedExternLibs[ui])
+		ui += 1
+	}
+
+	w.WriteUVar(obj.blockingWrappers.Len() as U64)
+	var bi = 0
+	for bi < obj.blockingWrappers.Len() {
+		w.WriteStr(obj.blockingWrappers[bi])
+		w.WriteStr(obj.blockingWrapperLibs[bi])
+		bi += 1
+	}
+
+	w.WriteUVar(obj.externMetas.Len() as U64)
+	for em in obj.externMetas {
+		w.WriteStr(em.sym)
+		w.WriteStr(em.lib)
+		w.WriteStr(em.abi)
+		w.WriteI64(em.blockingMode)
+	}
+
+	w.WriteUVar(obj.canTriggerGcSyms.Len() as U64)
+	var gi = 0
+	for gi < obj.canTriggerGcSyms.Len() {
+		w.WriteStr(obj.canTriggerGcSyms[gi])
+		w.WriteBool(obj.canTriggerGcVals[gi])
+		gi += 1
+	}
+
+	w.WriteUVar(obj.regPairRetSyms.Len() as U64)
+	for rs in obj.regPairRetSyms {
+		w.WriteStr(rs)
+	}
+
+	w.WriteUVar(obj.funcAbiSyms.Len() as U64)
+	var ai = 0
+	for ai < obj.funcAbiSyms.Len() {
+		w.WriteStr(obj.funcAbiSyms[ai])
+		w.WriteStr(obj.funcAbiVals[ai])
+		ai += 1
+	}
+
+	w.WriteStr(obj.modInitSym)
+	w.WriteStr(obj.modTlsInitSym)
+	w.WriteStr(obj.entryMainSym)
+	w.WriteBool(obj.entryRetNonVoid)
+	w.WriteStr(obj.panicHandlerSym)
+
+	let payLen = (w.buf.Len() - 20) as U64
+	let csum = hash.FastHash64(w.buf.AsSlice()[20..w.buf.Len()])
+	w.buf[8] = (payLen & 0xFFu64) as U8
+	w.buf[9] = ((payLen >> 8u64) & 0xFFu64) as U8
+	w.buf[10] = ((payLen >> 16u64) & 0xFFu64) as U8
+	w.buf[11] = ((payLen >> 24u64) & 0xFFu64) as U8
+	var ci = 0
+	for ci < 8 {
+		w.buf[12 + ci] = ((csum >> ((ci * 8) as U64)) & 0xFFu64) as U8
+		ci += 1
+	}
+	w.buf
+}
+
+pub fun DecodeNatLmodObj(raw: String) -> ?^NatLmodObj {
+	if raw.Len() < 20 {
+		return .None
+	}
+	if raw.ByteAt(0) != LMOD_MAGIC_0 || raw.ByteAt(1) != LMOD_MAGIC_1 ||
+			raw.ByteAt(2) != LMOD_MAGIC_2 || raw.ByteAt(3) != LMOD_MAGIC_3 ||
+			raw.ByteAt(4) != LMOD_MAGIC_4 || raw.ByteAt(5) != LMOD_MAGIC_5 ||
+			raw.ByteAt(6) != LMOD_MAGIC_6 || raw.ByteAt(7) != LMOD_MAGIC_7 {
+		return .None
+	}
+	let payLen = (raw.ByteAt(8) as I64) | ((raw.ByteAt(9) as I64) << 8) | ((raw.ByteAt(10) as I64) << 16) |
+		((raw.ByteAt(11) as I64) << 24)
+	if payLen != raw.Len() - 20 {
+		return .None
+	}
+	var wantCsum: U64 = 0u64
+	var ci = 0
+	for ci < 8 {
+		wantCsum = wantCsum | ((raw.ByteAt(12 + ci) as U64) << ((ci * 8) as U64))
+		ci += 1
+	}
+	if hash.FastHash64StrRange(raw, 20, raw.Len()) != wantCsum {
+		return .None
+	}
+
+	var r = LmodBinReader.New(raw, 20)
+	let modKey = r.ReadStr()
+	let apiHash = r.ReadStr()
+	let contentHash = r.ReadStr()
+	let targetShort = r.ReadStr()
+	let useLinuxSyscall = r.ReadBool()
+	let exportAstBytes = r.ReadBytes()
+
+	let codeBytes = r.ReadBytes()
+	let rdataBytes = r.ReadBytes()
+	let dataBytes = r.ReadBytes()
+
+	let nBss = r.ReadUVar() as I64
+	if r.failed || nBss < 0 {
+		return .None
+	}
+	let bssGlobals: List[NatLmodBssSym] = List[NatLmodBssSym].WithCapacity(nBss)
+	var bi = 0
+	for bi < nBss {
+		let s = r.ReadStr()
+		let sz = r.ReadI64()
+		let al = r.ReadI64()
+		if r.failed {
+			return .None
+		}
+		bssGlobals.Push(NatLmodBssSym{ sym: s; size: sz; align: al })
+		bi += 1
+	}
+
+	let nTls = r.ReadUVar() as I64
+	if r.failed || nTls < 0 {
+		return .None
+	}
+	let tlsGlobals: List[NatLmodTlsSym] = List[NatLmodTlsSym].WithCapacity(nTls)
+	var ti = 0
+	for ti < nTls {
+		let s = r.ReadStr()
+		let sz = r.ReadI64()
+		let al = r.ReadI64()
+		if r.failed {
+			return .None
+		}
+		tlsGlobals.Push(NatLmodTlsSym{ sym: s; size: sz; align: al })
+		ti += 1
+	}
+
+	let fnSyms = r.ReadSymDefs()
+	let rdataSyms = r.ReadSymDefs()
+	let dataSyms = r.ReadSymDefs()
+
+	let nRel = r.ReadUVar() as I64
+	if r.failed || nRel < 0 {
+		return .None
+	}
+	let relocs: List[NatReloc] = List[NatReloc].WithCapacity(nRel)
+	var ri = 0
+	for ri < nRel {
+		let sec = r.ReadI64()
+		let off = r.ReadI64()
+		let sym = r.ReadStr()
+		let isAbs64 = r.ReadBool()
+		let addend = r.ReadI64()
+		if r.failed {
+			return .None
+		}
+		relocs.Push(NatReloc{
+			sec: sec
+			off: off
+			sym: sym
+			isAbs64: isAbs64
+			addend: addend
+		})
+		ri += 1
+	}
+
+	let nSf = r.ReadUVar() as I64
+	if r.failed || nSf < 0 {
+		return .None
+	}
+	let stackFuncs: List[NatStackFuncRec] = List[NatStackFuncRec].WithCapacity(nSf)
+	var sfi = 0
+	for sfi < nSf {
+		let startOff = r.ReadI64()
+		let endOff = r.ReadI64()
+		let saveRegsPacked = r.ReadI64()
+		let ptrOffs = r.ReadI64List()
+		let traceSym = r.ReadStr()
+		if r.failed {
+			return .None
+		}
+		stackFuncs.Push(NatStackFuncRec{
+			startOff: startOff
+			endOff: endOff
+			saveRegsPacked: saveRegsPacked
+			ptrOffs: ptrOffs
+			traceSym: traceSym
+		})
+		sfi += 1
+	}
+
+	let nSs = r.ReadUVar() as I64
+	if r.failed || nSs < 0 {
+		return .None
+	}
+	let stackSites: List[NatStackSiteRec] = List[NatStackSiteRec].WithCapacity(nSs)
+	var ssi = 0
+	for ssi < nSs {
+		let retOff = r.ReadI64()
+		let funcIdx = r.ReadI64()
+		let liveRegMask = r.ReadI64()
+		let extraPtrs = r.ReadI64List()
+		let nAg = r.ReadUVar() as I64
+		if r.failed || nAg < 0 {
+			return .None
+		}
+		let extraAggs: List[NatStackAggItem] = List[NatStackAggItem].WithCapacity(nAg)
+		var ai = 0
+		for ai < nAg {
+			let aoff = r.ReadI64()
+			let asym = r.ReadStr()
+			if r.failed {
+				return .None
+			}
+			extraAggs.Push(NatStackAggItem{ off: aoff; traceSym: asym })
+			ai += 1
+		}
+		stackSites.Push(NatStackSiteRec{
+			retOff: retOff
+			funcIdx: funcIdx
+			liveRegMask: liveRegMask
+			extraPtrs: extraPtrs
+			extraAggs: extraAggs
+		})
+		ssi += 1
+	}
+
+	let nDf = r.ReadUVar() as I64
+	if r.failed || nDf < 0 {
+		return .None
+	}
+	let debugFuncs: List[dwarf.DwarfFuncRec] = List[dwarf.DwarfFuncRec].WithCapacity(nDf)
+	var dfi = 0
+	for dfi < nDf {
+		let dStart = r.ReadI64()
+		let dEnd = r.ReadI64()
+		let dLine = r.ReadI64()
+		let dName = r.ReadStr()
+		let dFile = r.ReadStr()
+		let nDv = r.ReadUVar() as I64
+		if r.failed || nDv < 0 {
+			return .None
+		}
+		let vars: List[dwarf.DwarfVarRec] = List[dwarf.DwarfVarRec].WithCapacity(nDv)
+		var dvi = 0
+		for dvi < nDv {
+			let vName = r.ReadStr()
+			let vType = r.ReadStr()
+			let vOff = r.ReadI64()
+			let vSz = r.ReadI64()
+			let vParam = r.ReadBool()
+			if r.failed {
+				return .None
+			}
+			vars.Push(dwarf.NewDwarfVarRec(vName, vType, vOff, vSz, vParam))
+			dvi += 1
+		}
+		debugFuncs.Push(dwarf.NewDwarfFuncRec(dStart, dEnd, dLine, dName, dFile, vars))
+		dfi += 1
+	}
+
+	let nUe = r.ReadUVar() as I64
+	if r.failed || nUe < 0 {
+		return .None
+	}
+	let usedExterns: List[String] = List[String].WithCapacity(nUe)
+	let usedExternLibs: List[String] = List[String].WithCapacity(nUe)
+	var ui = 0
+	for ui < nUe {
+		usedExterns.Push(r.ReadStr())
+		usedExternLibs.Push(r.ReadStr())
+		if r.failed {
+			return .None
+		}
+		ui += 1
+	}
+
+	let nBw = r.ReadUVar() as I64
+	if r.failed || nBw < 0 {
+		return .None
+	}
+	let blockingWrappers: List[String] = List[String].WithCapacity(nBw)
+	let blockingWrapperLibs: List[String] = List[String].WithCapacity(nBw)
+	var bwi = 0
+	for bwi < nBw {
+		blockingWrappers.Push(r.ReadStr())
+		blockingWrapperLibs.Push(r.ReadStr())
+		if r.failed {
+			return .None
+		}
+		bwi += 1
+	}
+
+	let nEm = r.ReadUVar() as I64
+	if r.failed || nEm < 0 {
+		return .None
+	}
+	let externMetas: List[NatLmodExternMeta] = List[NatLmodExternMeta].WithCapacity(nEm)
+	var emi = 0
+	for emi < nEm {
+		let esym = r.ReadStr()
+		let elib = r.ReadStr()
+		let eabi = r.ReadStr()
+		let eblk = r.ReadI64()
+		if r.failed {
+			return .None
+		}
+		externMetas.Push(NatLmodExternMeta{
+			sym: esym
+			lib: elib
+			abi: eabi
+			blockingMode: eblk
+		})
+		emi += 1
+	}
+
+	let nGc = r.ReadUVar() as I64
+	if r.failed || nGc < 0 {
+		return .None
+	}
+	let canTriggerGcSyms: List[String] = List[String].WithCapacity(nGc)
+	let canTriggerGcVals: List[Bool] = List[Bool].WithCapacity(nGc)
+	var gi = 0
+	for gi < nGc {
+		canTriggerGcSyms.Push(r.ReadStr())
+		canTriggerGcVals.Push(r.ReadBool())
+		if r.failed {
+			return .None
+		}
+		gi += 1
+	}
+
+	let nRp = r.ReadUVar() as I64
+	if r.failed || nRp < 0 {
+		return .None
+	}
+	let regPairRetSyms: List[String] = List[String].WithCapacity(nRp)
+	var rpi = 0
+	for rpi < nRp {
+		regPairRetSyms.Push(r.ReadStr())
+		if r.failed {
+			return .None
+		}
+		rpi += 1
+	}
+
+	let nFa = r.ReadUVar() as I64
+	if r.failed || nFa < 0 {
+		return .None
+	}
+	let funcAbiSyms: List[String] = List[String].WithCapacity(nFa)
+	let funcAbiVals: List[String] = List[String].WithCapacity(nFa)
+	var fai = 0
+	for fai < nFa {
+		funcAbiSyms.Push(r.ReadStr())
+		funcAbiVals.Push(r.ReadStr())
+		if r.failed {
+			return .None
+		}
+		fai += 1
+	}
+
+	let modInitSym = r.ReadStr()
+	let modTlsInitSym = r.ReadStr()
+	let entryMainSym = r.ReadStr()
+	let entryRetNonVoid = r.ReadBool()
+	let panicHandlerSym = r.ReadStr()
+	if r.failed {
+		return .None
+	}
+
+	.Some(box NatLmodObj{
+		modKey: modKey
+		apiHash: apiHash
+		contentHash: contentHash
+		targetShort: targetShort
+		useLinuxSyscall: useLinuxSyscall
+		codeBytes: codeBytes
+		rdataBytes: rdataBytes
+		dataBytes: dataBytes
+		bssGlobals: bssGlobals
+		tlsGlobals: tlsGlobals
+		fnSyms: fnSyms
+		rdataSyms: rdataSyms
+		dataSyms: dataSyms
+		relocs: relocs
+		stackFuncs: stackFuncs
+		stackSites: stackSites
+		debugFuncs: debugFuncs
+		usedExterns: usedExterns
+		usedExternLibs: usedExternLibs
+		blockingWrappers: blockingWrappers
+		blockingWrapperLibs: blockingWrapperLibs
+		externMetas: externMetas
+		canTriggerGcSyms: canTriggerGcSyms
+		canTriggerGcVals: canTriggerGcVals
+		regPairRetSyms: regPairRetSyms
+		funcAbiSyms: funcAbiSyms
+		funcAbiVals: funcAbiVals
+		modInitSym: modInitSym
+		modTlsInitSym: modTlsInitSym
+		entryMainSym: entryMainSym
+		entryRetNonVoid: entryRetNonVoid
+		panicHandlerSym: panicHandlerSym
+		exportAstBytes: exportAstBytes
+	})
+}
+
+pub fun LoadNatLmodObjsParallel(paths: List[String], outObjs: List[?^NatLmodObj]) {
+	let n = paths.Len()
+	if n == 0 {
+		return
+	}
+	let maxW = NatBackendWorkers(0)
+	let nWorkers = if n < maxW { n } else { maxW }
+	let nextIdx = box atomic.I64.New(0)
+	let tasks: List[Task[I64]] = []
+	var w = 0
+	for w < nWorkers {
+		let tk = spawn {
+			for {
+				let i = nextIdx.FetchAdd(1)
+				if i >= n {
+					break
+				}
+				let raw = BackFsReadText(paths[i])
+				if raw.Len() >= 20 {
+					outObjs[i] = DecodeNatLmodObj(raw)
+				}
+			}
+			0
+		}
+		tasks.Push(tk)
+		w += 1
+	}
+	for tk in tasks {
+		_ = tk.Join()
+	}
+}
+
+pub fun SaveNatLmodObjAtomic(path: String, obj: ^NatLmodObj) -> Bool {
+	let bytes = EncodeNatLmodObj(obj)
+	if bytes.Len() < 20 {
+		return false
+	}
+	BackFsWriteBytesAtomic(path, bytes)
+}
