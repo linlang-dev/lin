@@ -602,7 +602,7 @@ fun CollectTransitiveDeps(nodeIdx: I64, nodes: List[LmodGraphNode]) -> List[I64]
 }
 
 /// Attempts a fast Stage 2B per-module incremental build across all 64-bit native architectures
-/// (`x86_64`, `aarch64`, `riscv64`, `loongarch64`).
+/// (`x86_64`, `aarch64`, `riscv64`, `loongarch64`) as well as `wasm32` and `js`.
 /// Returns `.DoneOk`, `.DoneErr`, or `.Fallback` (delegating to the whole-program pipeline).
 pub fun TryBuildLmodIncremental(
 	ctx: manifest.TargetContext,
@@ -617,12 +617,15 @@ pub fun TryBuildLmodIncremental(
 	noLibc: Bool,
 	sizeReport: Bool,
 	isBareBuild: Bool,
-	noGenerate: Bool
+	noGenerate: Bool,
+	emitSourceMap: Bool
 ) -> LmodBuildOutcome {
-	let archSupported = match spec.arch {
+	let isIrModArch = spec.arch == .Wasm32 || spec.arch == .Js
+	let archSupported = isIrModArch ||
+		(match spec.arch {
 		.X86_64 | .AArch64 | .RiscV64 | .LoongArch64 => true
 		_ => false
-	}
+	})
 	if !archSupported || noCache || hotUpdate || isStatic || isShared || noLibc ||
 			sizeReport || isBareBuild || spec.IsBareTarget() || ir.IsRaceDetectMode() ||
 			ir.IsInlineReport() {
@@ -647,6 +650,12 @@ pub fun TryBuildLmodIncremental(
 		return .Fallback
 	}
 	let rtFilePaths = manifest.ResolveInputFiles(rtRoot, false)
+	if isIrModArch {
+		let shimPath = rtRoot + "/wasm/wasm_shim.lin"
+		if fs.Exists(shimPath) {
+			rtFilePaths.Push(shimPath)
+		}
+	}
 	if rtFilePaths.Len() == 0 {
 		return .Fallback
 	}
@@ -658,8 +667,21 @@ pub fun TryBuildLmodIncremental(
 	let buildCacheDir = cacheRoot + "/build"
 	_ = fs.EnsureDir(lmodDir)
 	let optName = ir.OptModeName(ir.GetOptMode())
-	let cpuMask = ir.GetCpuBaselineMaskForArch(spec.ArchName())
-	let wantLinuxSyscall = spec.IsLinux() && os.Env("LIN_USE_LIBC") != "1"
+	let cpuMask = if isIrModArch {
+		0u64
+	} else {
+		ir.GetCpuBaselineMaskForArch(spec.ArchName())
+	}
+	let wantLinuxSyscall = !isIrModArch && spec.IsLinux() && os.Env("LIN_USE_LIBC") != "1"
+	let skipBinCacheCopy = spec.arch == .Js && emitSourceMap
+	if spec.arch == .Js {
+		backend.SetJsSourceMap(emitSourceMap)
+	}
+	defer {
+		if spec.arch == .Js {
+			backend.SetJsSourceMap(false)
+		}
+	}
 
 	var gkH = hash.FastHasher128.New()
 	gkH.FeedStr("LINLGR01_KEY")
@@ -783,8 +805,8 @@ pub fun TryBuildLmodIncremental(
 
 		if allDirsOk {
 			// Zero source changes -> check fast build cache copy immediately!
-			if !anySrcDirty && fg.lastBinCachePath != "" && fs.Exists(fg.lastBinCachePath) &&
-					CopyFileStreaming(fg.lastBinCachePath, curOut) {
+			if !anySrcDirty && !skipBinCacheCopy && fg.lastBinCachePath != "" &&
+					fs.Exists(fg.lastBinCachePath) && CopyFileStreaming(fg.lastBinCachePath, curOut) {
 				if spec.IsLinuxLike() && os.HostOs() != "windows" {
 					var ch = process.Command.New("chmod")
 					ch.Arg("+x")
@@ -1128,7 +1150,8 @@ pub fun TryBuildLmodIncremental(
 			}
 			depIndices.Sort()
 			let modTag = ComputeLmodModTag(firstF.modAlias, dir)
-			let lmodPath = lmodDir + "/m_" + spec.ShortName() + "_" + modTag + ".lmod"
+			let lmodExt = if isIrModArch { ".lmir" } else { ".lmod" }
+			let lmodPath = lmodDir + "/m_" + spec.ShortName() + "_" + modTag + lmodExt
 			nodes.Push(LmodGraphNode{
 				modAlias: firstF.modAlias
 				modTag: modTag
@@ -1201,6 +1224,369 @@ pub fun TryBuildLmodIncremental(
 	}
 
 	let nMods = graph.nodes.Len()
+
+	// Branch cleanly for IR-module targets (`wasm32` / `js`) using `.lmir` caches + O(N) IR link
+	if isIrModArch {
+		let rtErrs: List[diag.Diagnostic] = []
+		let rtIrObjOpt = backend.LoadOrBuildIrRuntimeLmod(rtFilePaths, rtRoot, spec, rtErrs)
+		if rtErrs.Len() > 0 {
+			for e in rtErrs {
+				PrintRichDiag(e, [])
+			}
+			return .DoneErr
+		}
+		let rtIrObj = match rtIrObjOpt {
+			.Some(o) => o
+			.None => return .Fallback
+		}
+		graph.useLinuxSyscall = false
+
+		let wantContentHashes: List[String] = List[String].WithCapacity(nMods)
+		let loadPaths: List[String] = List[String].WithCapacity(nMods)
+		let irModObjs: List[?^backend.IrLmodObj] = List[?^backend.IrLmodObj].WithCapacity(nMods)
+		var i = 0
+		for i < nMods {
+			let nd = graph.nodes[i]
+			let ch = ComputeLmodContentHash(
+				compilerSig,
+				spec.ShortName(),
+				optName,
+				cpuMask,
+				false,
+				nd.modAlias,
+				newSrcHashes[i],
+				nd.depIndices,
+				newApiHashes
+			)
+			wantContentHashes.Push(ch)
+			loadPaths.Push(nd.lmodPath)
+			irModObjs.Push(.None)
+			i += 1
+		}
+		backend.LoadIrLmodObjsParallel(loadPaths, irModObjs)
+
+		var cacheHits = 0
+		var needCompileCount = 0
+		i = 0
+		for i < nMods {
+			var hit = false
+			if let .Some(obj) = irModObjs[i] {
+				if obj.contentHash == wantContentHashes[i] && obj.exportAstBytes.Len() > 0 {
+					hit = true
+				}
+			}
+			if hit {
+				dirtyCompile[i] = false
+				cacheHits += 1
+			} else {
+				dirtyCompile[i] = true
+				irModObjs[i] = .None
+				needCompileCount += 1
+			}
+			i += 1
+		}
+
+		let tAfterLoad = if timing { time.NowNanos() } else { 0 }
+
+		i = 0
+		for i < nMods {
+			if dirtyCompile[i] && parsedModFiles[i].Len() == 0 {
+				let nd = graph.nodes[i]
+				let slots = ParseFilesBatch(nd.activePaths)
+				let mFiles: List[syntax.FileNode] = []
+				let mStripped: List[syntax.FileNode] = []
+				var pi = 0
+				for pi < nd.activePaths.Len() {
+					let slot = slots[pi]
+					if slot.srcEmpty {
+						PrintRichDiag(diag.NewDiag(.PKG009, "empty or unreadable file " + nd.activePaths[pi]), [])
+						return .DoneErr
+					}
+					if slot.res.errors.Len() > 0 {
+						for err in slot.res.errors {
+							PrintRichDiag(err.WithFile(nd.activePaths[pi]), [])
+						}
+						return .DoneErr
+					}
+					var rf = slot.res.file
+					rf.modAlias = nd.modAlias
+					rf.pkgName = nd.pkgName
+					rf.pkgVersion = nd.pkgVersion
+					rf.sourcePath = nd.activePaths[pi]
+					if nd.hasBare && !sem.FileAttrsMentionBuildMode(rf.fileAttrs) &&
+							!sem.HasAttrName(rf.fileAttrs, "Bare") {
+						rf.fileAttrs.Push(syntax.AttrNode{
+							modAlias: ""
+							name: "Bare"
+							args: []
+							line: 1
+						})
+					}
+					if nd.hasAllowUnsafe && !sem.HasAttrName(rf.fileAttrs, "Unsafe") {
+						rf.fileAttrs.Push(syntax.AttrNode{
+							modAlias: ""
+							name: "Unsafe"
+							args: []
+							line: 1
+						})
+					}
+					if nd.remapImpPaths.Len() > 0 {
+						ApplySavedImportRemaps(rf, nd.remapImpPaths, nd.remapOldAliases, nd.remapNewAliases)
+					}
+					mFiles.Push(rf)
+					mStripped.Push(syntax.StripFileForLmodExport(rf))
+					pi += 1
+				}
+				parsedModFiles[i] = mFiles
+				strippedModFiles[i] = mStripped
+			}
+			i += 1
+		}
+
+		let decodedExportCache: List[?^List[syntax.FileNode]] = List[?^List[syntax.FileNode]].WithCapacity(nMods)
+		var maxLevel = 0
+		i = 0
+		for i < nMods {
+			decodedExportCache.Push(.None)
+			if graph.nodes[i].level > maxLevel {
+				maxLevel = graph.nodes[i].level
+			}
+			i += 1
+		}
+
+		var curLevel = 0
+		for curLevel <= maxLevel {
+			let levelDirty: List[I64] = []
+			i = 0
+			for i < nMods {
+				if dirtyCompile[i] && graph.nodes[i].level == curLevel {
+					levelDirty.Push(i)
+				}
+				i += 1
+			}
+			if levelDirty.Len() > 0 {
+				let needDecode: Set[I64] = []
+				for mIdx in levelDirty {
+					for depIdx in CollectTransitiveDeps(mIdx, graph.nodes) {
+						if match decodedExportCache[depIdx] {
+								.None => true
+								.Some(_) => false
+							} {
+							needDecode.Add(depIdx)
+						}
+					}
+				}
+				if needDecode.Len() > 0 {
+					let decList: List[I64] = []
+					for dIdx in needDecode {
+						decList.Push(dIdx)
+					}
+					let nDecW = LmodWorkers(decList.Len())
+					if nDecW <= 1 || decList.Len() <= 2 {
+						for dIdx in decList {
+							if strippedModFiles[dIdx].Len() > 0 {
+								decodedExportCache[dIdx] = .Some(box strippedModFiles[dIdx])
+							} else if let .Some(dObj) = irModObjs[dIdx] {
+								if let .Some(df) = syntax.DecodeStrippedFiles(dObj.exportAstBytes) {
+									decodedExportCache[dIdx] = .Some(box df)
+								}
+							}
+						}
+					} else {
+						let decTasks: List[Task[I64]] = List[Task[I64]].WithCapacity(nDecW)
+						var dw = 0
+						for dw < nDecW {
+							let dwid = dw
+							let dtk = spawn {
+								var k = dwid
+								for k < decList.Len() {
+									let dIdx = decList[k]
+									if strippedModFiles[dIdx].Len() > 0 {
+										decodedExportCache[dIdx] = .Some(box strippedModFiles[dIdx])
+									} else if let .Some(dObj) = irModObjs[dIdx] {
+										if let .Some(df) = syntax.DecodeStrippedFiles(dObj.exportAstBytes) {
+											decodedExportCache[dIdx] = .Some(box df)
+										}
+									}
+									k += nDecW
+								}
+								0
+							}
+							decTasks.Push(dtk)
+							dw += 1
+						}
+						for dtk in decTasks {
+							_ = dtk.Join()
+						}
+					}
+				}
+
+				let lvlErrs: List[List[diag.Diagnostic]] = List[List[diag.Diagnostic]].WithCapacity(levelDirty.Len())
+				var li = 0
+				for li < levelDirty.Len() {
+					lvlErrs.Push([])
+					li += 1
+				}
+				let nCompW = LmodWorkers(levelDirty.Len())
+				let compTasks: List[Task[I64]] = List[Task[I64]].WithCapacity(nCompW)
+				var cw = 0
+				for cw < nCompW {
+					let cwid = cw
+					let ctk = spawn {
+						var pos = cwid
+						for pos < levelDirty.Len() {
+							let mIdx = levelDirty[pos]
+							let nd = graph.nodes[mIdx]
+							let transDeps = CollectTransitiveDeps(mIdx, graph.nodes)
+							let filesForMod: List[syntax.FileNode] = []
+							let depDefinedSyms: Set[String] = []
+							var depMissing = false
+							for dIdx in transDeps {
+								if let .Some(dfPtr) = decodedExportCache[dIdx] {
+									for df in *dfPtr {
+										filesForMod.Push(df)
+									}
+								} else {
+									depMissing = true
+									break
+								}
+								if let .Some(dObj) = irModObjs[dIdx] {
+									for s in dObj.definedFnSyms {
+										depDefinedSyms.Add(s)
+									}
+									for s in dObj.definedGlobalSyms {
+										depDefinedSyms.Add(s)
+									}
+								}
+							}
+							if depMissing {
+								lvlErrs[pos].Push(diag.NewDiag(.BE009, "lmir: missing decoded dependency AST for module " + nd.modAlias))
+								pos += nCompW
+								continue
+							}
+							for mf in parsedModFiles[mIdx] {
+								filesForMod.Push(mf)
+							}
+
+							let prog = ir.LowerModuleToIRForTarget(
+								filesForMod,
+								nd.modAlias,
+								nd.modTag,
+								depDefinedSyms,
+								spec.OsName(),
+								spec.ArchName()
+							)
+							if prog.errors.Len() > 0 {
+								for pe in prog.errors {
+									lvlErrs[pos].Push(pe)
+								}
+								pos += nCompW
+								continue
+							}
+
+							let postStripped: List[syntax.FileNode] = List[syntax.FileNode].WithCapacity(parsedModFiles[mIdx].Len())
+							for pf in parsedModFiles[mIdx] {
+								postStripped.Push(syntax.StripFileForLmodExport(pf))
+							}
+							strippedModFiles[mIdx] = postStripped
+							let expAstBytes = syntax.EncodeStrippedFiles(postStripped)
+							let obj = backend.BuildIrLmodObj(
+								prog,
+								spec.ShortName(),
+								nd.modAlias,
+								newApiHashes[mIdx],
+								wantContentHashes[mIdx],
+								false,
+								expAstBytes
+							)
+							irModObjs[mIdx] = .Some(obj)
+							_ = backend.SaveIrLmodObjAtomic(nd.lmodPath, obj)
+							pos += nCompW
+						}
+						0
+					}
+
+					compTasks.Push(ctk)
+					cw += 1
+				}
+				for ctk in compTasks {
+					_ = ctk.Join()
+				}
+
+				var anyLvlErr = false
+				li = 0
+				for li < levelDirty.Len() {
+					if lvlErrs[li].Len() > 0 {
+						anyLvlErr = true
+						let mIdx = levelDirty[li]
+						for err in lvlErrs[li] {
+							PrintRichDiag(err, parsedModFiles[mIdx])
+						}
+					}
+					li += 1
+				}
+				if anyLvlErr {
+					return .DoneErr
+				}
+			}
+			curLevel += 1
+		}
+
+		let tAfterCompile = if timing { time.NowNanos() } else { 0 }
+
+		let finalMods: List[^backend.IrLmodObj] = List[^backend.IrLmodObj].WithCapacity(nMods)
+		i = 0
+		for i < nMods {
+			match irModObjs[i] {
+				.Some(obj) => finalMods.Push(obj)
+				.None => return .Fallback
+			}
+			i += 1
+		}
+		let linkErrs: List[diag.Diagnostic] = []
+		_ = backend.LinkIrLmodObjsToOutput(.Some(rtIrObj), finalMods, spec, curOut, linkErrs)
+		if linkErrs.Len() > 0 {
+			for le in linkErrs {
+				PrintRichDiag(le, [])
+			}
+			return .DoneErr
+		}
+
+		let tAfterLink = if timing { time.NowNanos() } else { 0 }
+
+		var buildSigH = hash.FastHasher128.New()
+		buildSigH.FeedStr("LMIR_BIN_v1")
+		buildSigH.FeedStr(rtIrObj.contentHash)
+		i = 0
+		for i < nMods {
+			graph.nodes[i].sourceHash = newSrcHashes[i]
+			graph.nodes[i].apiHash = newApiHashes[i]
+			graph.nodes[i].contentHash = wantContentHashes[i]
+			buildSigH.FeedStr(wantContentHashes[i])
+			i += 1
+		}
+		if !skipBinCacheCopy {
+			_ = fs.EnsureDir(buildCacheDir)
+			let binCachePath = buildCacheDir + "/lmir_" + buildSigH.Hex64() + ".bin"
+			if CopyFileStreaming(curOut, binCachePath) {
+				graph.lastBinCachePath = binCachePath
+			}
+		} else {
+			graph.lastBinCachePath = ""
+		}
+		SaveLmodGraphAtomic(graphPath, graph)
+
+		if timing {
+			Println("[timing:lmod] total=" + ((time.NowNanos() - tStart) / 1000000).ToString() +
+				"ms scan=" + ((tAfterScan - tStart) / 1000000).ToString() + "ms load=" +
+				((tAfterLoad - tAfterScan) / 1000000).ToString() + "ms compile=" +
+				((tAfterCompile - tAfterLoad) / 1000000).ToString() + "ms link=" +
+				((tAfterLink - tAfterCompile) / 1000000).ToString() + "ms mods=" +
+				nMods.ToString() + " hit=" + cacheHits.ToString() + " dirty=" +
+				needCompileCount.ToString() + " fastPath=" + (if graphReady { "1" } else { "0" }))
+		}
+		return .DoneOk
+	}
 
 	// Step 3: Load precompiled runtime.lmod (no runtime parsing on warm hit!)
 	let rtErrs: List[diag.Diagnostic] = []

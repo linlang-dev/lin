@@ -1,0 +1,471 @@
+@file:When(BuildTarget.HAS_THREADS)
+
+// Stage 2B module-level IR object cache (.lmir, magic LINMIR01) for non-native linear-memory
+// backends (`wasm32`, `js`):
+// - Caches each module's post-sem, post-lower, post-opt `IrProgram` + stripped export AST so
+//   incremental builds skip parse/sem/irLower/irOpt for all unchanged modules and run in parallel
+//   across topological DAG levels.
+// - At link time, merges runtime.lmir + all user module .lmir objects in O(N) with COMDAT
+//   deduplication and synthesizes `__lin_user_init_globals` in topological order before emitting
+//   the final `.wasm` or `.mjs` artifact (preserving whole-program reachability DCE).
+
+import core.atomic
+import diag
+import ir
+import std.hash
+
+pub const LMIR_MAGIC_0: U8 = 76 // 'L'
+pub const LMIR_MAGIC_1: U8 = 73 // 'I'
+pub const LMIR_MAGIC_2: U8 = 78 // 'N'
+pub const LMIR_MAGIC_3: U8 = 77 // 'M'
+pub const LMIR_MAGIC_4: U8 = 73 // 'I'
+pub const LMIR_MAGIC_5: U8 = 82 // 'R'
+pub const LMIR_MAGIC_6: U8 = 48 // '0'
+pub const LMIR_MAGIC_7: U8 = 49 // '1'
+
+/// Self-contained compiled IR module object (`.lmir`) for Stage 2B `wasm32`/`js` incremental builds.
+pub struct IrLmodObj {
+	pub modAlias: String = ""
+	pub apiHash: String = ""
+	pub contentHash: String = ""
+	pub targetShort: String = ""
+	pub isRuntime: Bool = false
+	pub modInitSym: String = ""
+	pub modTlsInitSym: String = ""
+	pub entryMainSym: String = ""
+	pub definedFnSyms: List[String] = []
+	pub definedGlobalSyms: List[String] = []
+	pub exportAstBytes: List[U8] = []
+	pub irProg: ^ir.IrProgram
+}
+
+/// Output of merging `runtime.lmir` + all user `.lmir` objects into a single `IrProgram`.
+pub struct IrMergedLinkResult {
+	pub prog: ^ir.IrProgram
+	pub rtFuncNames: Set[String]
+	pub rtDefinedSyms: Set[String]
+	pub hasFullRuntime: Bool
+}
+
+pub fun BuildIrLmodObj(
+	prog: ^ir.IrProgram,
+	targetShort: String,
+	modAlias: String,
+	apiHash: String,
+	contentHash: String,
+	isRuntime: Bool,
+	exportAstBytes: List[U8]
+) -> ^IrLmodObj {
+	var modInitSym = ""
+	var modTlsInitSym = ""
+	var entryMainSym = ""
+	let definedFnSyms: List[String] = []
+	let definedGlobalSyms: List[String] = []
+
+	for fn in prog.funcs {
+		if fn.isEntryMain {
+			entryMainSym = fn.name
+		}
+		if fn.isBodyLowered {
+			definedFnSyms.Push(fn.name)
+			if !isRuntime {
+				if fn.name == "__lin_user_init_globals" || fn.name.StartsWith("__lin_mod_init_") {
+					modInitSym = fn.name
+				} else if fn.name == "__lin_user_tls_init" || fn.name.StartsWith("__lin_mod_tls_init_") {
+					modTlsInitSym = fn.name
+				}
+			}
+		}
+	}
+	for g in prog.globals {
+		if !g.isExtern {
+			definedGlobalSyms.Push(g.sym)
+		}
+	}
+
+	box IrLmodObj{
+		modAlias: modAlias
+		apiHash: apiHash
+		contentHash: contentHash
+		targetShort: targetShort
+		isRuntime: isRuntime
+		modInitSym: modInitSym
+		modTlsInitSym: modTlsInitSym
+		entryMainSym: entryMainSym
+		definedFnSyms: definedFnSyms
+		definedGlobalSyms: definedGlobalSyms
+		exportAstBytes: exportAstBytes
+		irProg: prog
+	}
+}
+
+pub fun EncodeIrLmodObj(obj: ^IrLmodObj) -> List[U8] {
+	let irBytes = ir.EncodeIrProgram(obj.irProg)
+	let estCap = 256 + obj.exportAstBytes.Len() + irBytes.Len() +
+		(obj.definedFnSyms.Len() + obj.definedGlobalSyms.Len()) * 24
+	var w = LmodBinWriter.New(estCap)
+	// 20-byte header: 8B magic ("LINMIR01") + 4B payloadLen LE + 8B FastHash64 LE
+	w.WriteU8(LMIR_MAGIC_0)
+	w.WriteU8(LMIR_MAGIC_1)
+	w.WriteU8(LMIR_MAGIC_2)
+	w.WriteU8(LMIR_MAGIC_3)
+	w.WriteU8(LMIR_MAGIC_4)
+	w.WriteU8(LMIR_MAGIC_5)
+	w.WriteU8(LMIR_MAGIC_6)
+	w.WriteU8(LMIR_MAGIC_7)
+	var z = 0
+	for z < 12 {
+		w.WriteU8(0u8)
+		z += 1
+	}
+
+	w.WriteStr(obj.modAlias)
+	w.WriteStr(obj.apiHash)
+	w.WriteStr(obj.contentHash)
+	w.WriteStr(obj.targetShort)
+	w.WriteBool(obj.isRuntime)
+	w.WriteStr(obj.modInitSym)
+	w.WriteStr(obj.modTlsInitSym)
+	w.WriteStr(obj.entryMainSym)
+
+	w.WriteUVar(obj.definedFnSyms.Len() as U64)
+	for s in obj.definedFnSyms {
+		w.WriteStr(s)
+	}
+	w.WriteUVar(obj.definedGlobalSyms.Len() as U64)
+	for s in obj.definedGlobalSyms {
+		w.WriteStr(s)
+	}
+	w.WriteBytes(obj.exportAstBytes)
+	w.WriteBytes(irBytes)
+
+	let payLen = (w.buf.Len() - 20) as U64
+	let csum = hash.FastHash64(w.buf.AsSlice()[20..w.buf.Len()])
+	w.buf[8] = (payLen & 0xFFu64) as U8
+	w.buf[9] = ((payLen >> 8u64) & 0xFFu64) as U8
+	w.buf[10] = ((payLen >> 16u64) & 0xFFu64) as U8
+	w.buf[11] = ((payLen >> 24u64) & 0xFFu64) as U8
+	var ci = 0
+	for ci < 8 {
+		w.buf[12 + ci] = ((csum >> ((ci * 8) as U64)) & 0xFFu64) as U8
+		ci += 1
+	}
+	w.buf
+}
+
+pub fun DecodeIrLmodObj(raw: String) -> ?^IrLmodObj {
+	if raw.Len() < 20 {
+		return .None
+	}
+	if raw.ByteAt(0) != LMIR_MAGIC_0 || raw.ByteAt(1) != LMIR_MAGIC_1 ||
+			raw.ByteAt(2) != LMIR_MAGIC_2 || raw.ByteAt(3) != LMIR_MAGIC_3 ||
+			raw.ByteAt(4) != LMIR_MAGIC_4 || raw.ByteAt(5) != LMIR_MAGIC_5 ||
+			raw.ByteAt(6) != LMIR_MAGIC_6 || raw.ByteAt(7) != LMIR_MAGIC_7 {
+		return .None
+	}
+	let payLen = (raw.ByteAt(8) as I64) | ((raw.ByteAt(9) as I64) << 8) | ((raw.ByteAt(10) as I64) << 16) |
+		((raw.ByteAt(11) as I64) << 24)
+	if payLen != raw.Len() - 20 {
+		return .None
+	}
+	var wantCsum: U64 = 0u64
+	var ci = 0
+	for ci < 8 {
+		wantCsum = wantCsum | ((raw.ByteAt(12 + ci) as U64) << ((ci * 8) as U64))
+		ci += 1
+	}
+	let gotCsum = hash.FastHash64StrRange(raw, 20, raw.Len())
+	if gotCsum != wantCsum {
+		return .None
+	}
+
+	var r = LmodBinReader.New(raw, 20)
+	let modAlias = r.ReadStr()
+	let apiHash = r.ReadStr()
+	let contentHash = r.ReadStr()
+	let targetShort = r.ReadStr()
+	let isRuntime = r.ReadBool()
+	let modInitSym = r.ReadStr()
+	let modTlsInitSym = r.ReadStr()
+	let entryMainSym = r.ReadStr()
+
+	let nFns = r.ReadUVar() as I64
+	let definedFnSyms: List[String] = List[String].WithCapacity(if nFns > 0 { nFns } else { 0 })
+	var i = 0
+	for i < nFns && !r.failed {
+		definedFnSyms.Push(r.ReadStr())
+		i += 1
+	}
+	let nGlobs = r.ReadUVar() as I64
+	let definedGlobalSyms: List[String] = List[String].WithCapacity(if nGlobs > 0 { nGlobs } else { 0 })
+	i = 0
+	for i < nGlobs && !r.failed {
+		definedGlobalSyms.Push(r.ReadStr())
+		i += 1
+	}
+	let exportAstBytes = r.ReadBytes()
+	let irStr = r.ReadStr()
+	if r.failed {
+		return .None
+	}
+	let prog = match ir.DecodeIrProgram(irStr) {
+		.Some(p) => p
+		.None => return .None
+	}
+
+	.Some(box IrLmodObj{
+		modAlias: modAlias
+		apiHash: apiHash
+		contentHash: contentHash
+		targetShort: targetShort
+		isRuntime: isRuntime
+		modInitSym: modInitSym
+		modTlsInitSym: modTlsInitSym
+		entryMainSym: entryMainSym
+		definedFnSyms: definedFnSyms
+		definedGlobalSyms: definedGlobalSyms
+		exportAstBytes: exportAstBytes
+		irProg: prog
+	})
+}
+
+pub fun LoadIrLmodObj(path: String) -> ?^IrLmodObj {
+	let raw = BackFsReadText(path)
+	if raw.Len() < 20 {
+		return .None
+	}
+	DecodeIrLmodObj(raw)
+}
+
+pub fun LoadIrLmodObjsParallel(paths: List[String], outObjs: List[?^IrLmodObj]) {
+	let n = paths.Len()
+	if n == 0 {
+		return
+	}
+	let maxW = NatBackendWorkers(0)
+	let nWorkers = if n < maxW { n } else { maxW }
+	let nextIdx = box atomic.I64.New(0)
+	let tasks: List[Task[I64]] = []
+	var w = 0
+	for w < nWorkers {
+		let tk = spawn {
+			for {
+				let i = nextIdx.FetchAdd(1)
+				if i >= n {
+					break
+				}
+				let raw = BackFsReadText(paths[i])
+				if raw.Len() >= 20 {
+					outObjs[i] = DecodeIrLmodObj(raw)
+				}
+			}
+			0
+		}
+		tasks.Push(tk)
+		w += 1
+	}
+	for tk in tasks {
+		_ = tk.Join()
+	}
+}
+
+pub fun SaveIrLmodObjAtomic(path: String, obj: ^IrLmodObj) -> Bool {
+	let bytes = EncodeIrLmodObj(obj)
+	if bytes.Len() < 20 {
+		return false
+	}
+	BackFsWriteBytesAtomic(path, bytes)
+}
+
+/// Merges `rtObj` (optional pure-Lin runtime `.lmir`) and topologically ordered user `modObjs`
+/// into one `IrProgram`, deduplicating COMDAT symbols and synthesizing `__lin_user_init_globals`.
+pub fun MergeIrLmodObjs(
+	rtObj: ?^IrLmodObj,
+	modObjs: List[^IrLmodObj],
+	targetArch: String,
+	errs: List[diag.Diagnostic]
+) -> IrMergedLinkResult {
+	let merged = box ir.IrProgram{
+		layouts: []
+		layoutByType: [:]
+		globals: []
+		globalBySym: [:]
+		externs: []
+		externBySym: [:]
+		vtables: []
+		vtableByKey: [:]
+		funcs: []
+		funcByName: [:]
+		strPool: [:]
+		byteStrPool: [:]
+		testEntries: []
+		benchEntries: []
+		hasMain: false
+		panicHandlerSym: ""
+		testMode: false
+		benchMode: false
+		targetArch: targetArch
+		errors: []
+	}
+
+	let modInits: List[String] = []
+	let modTlsInits: List[String] = []
+	var hasDirectUserInit = false
+
+	for mo in modObjs {
+		let mp = mo.irProg
+		if mp.hasMain {
+			merged.hasMain = true
+		}
+		if mp.panicHandlerSym != "" && merged.panicHandlerSym == "" {
+			merged.panicHandlerSym = mp.panicHandlerSym
+		}
+		if mo.modInitSym == "__lin_user_init_globals" {
+			hasDirectUserInit = true
+		} else if mo.modInitSym != "" {
+			modInits.Push(mo.modInitSym)
+		}
+		if mo.modTlsInitSym != "" {
+			modTlsInits.Push(mo.modTlsInitSym)
+		}
+
+		// Merge globals: concrete definition overrides extern placeholder; COMDAT keeps first concrete def
+		for g in mp.globals {
+			if merged.globalBySym.Has(g.sym) {
+				let idx = merged.globalBySym.GetOr(g.sym, -1)
+				if idx >= 0 && idx < merged.globals.Len() {
+					let prev = merged.globals[idx]
+					if (prev.isExtern && !g.isExtern) || (prev.isWeak && !g.isWeak && !g.isExtern) {
+						merged.globals[idx] = g
+					}
+				}
+			} else {
+				merged.globalBySym.Set(g.sym, merged.globals.Len())
+				merged.globals.Push(g)
+			}
+		}
+
+		// Merge externs
+		for ex in mp.externs {
+			if !merged.externBySym.Has(ex.sym) {
+				merged.externBySym.Set(ex.sym, merged.externs.Len())
+				merged.externs.Push(ex)
+			}
+		}
+
+		// Merge vtables
+		for vt in mp.vtables {
+			if !merged.vtableByKey.Has(vt.sym) {
+				merged.vtableByKey.Set(vt.sym, merged.vtables.Len())
+				merged.vtables.Push(vt)
+			}
+		}
+
+		// Merge funcs: lowered body overrides unlowered decl; non-weak overrides weak; first lowered COMDAT wins
+		for fn in mp.funcs {
+			if merged.funcByName.Has(fn.name) {
+				let idx = merged.funcByName.GetOr(fn.name, -1)
+				if idx >= 0 && idx < merged.funcs.Len() {
+					let prev = merged.funcs[idx]
+					if (!prev.isBodyLowered && fn.isBodyLowered) || (prev.isWeak && !fn.isWeak && fn.isBodyLowered) {
+						merged.funcs[idx] = fn
+					}
+				}
+			} else {
+				merged.funcByName.Set(fn.name, merged.funcs.Len())
+				merged.funcs.Push(fn)
+			}
+		}
+	}
+
+	// Synthesize `__lin_user_init_globals` dispatcher calling all per-module global & TLS inits in DAG order
+	if !hasDirectUserInit && (modInits.Len() > 0 || modTlsInits.Len() > 0) {
+		let callInsts: List[ir.IrInst] = []
+		for sym in modInits {
+			callInsts.Push(ir.IrInst.CallDirect(-1, sym, [], .Void, 0))
+		}
+		for sym in modTlsInits {
+			callInsts.Push(ir.IrInst.CallDirect(-1, sym, [], .Void, 0))
+		}
+		let initBlk = box ir.IrBlock{
+			id: 0
+			label: "entry"
+			insts: callInsts
+			term: ir.IrTerm.Ret(false, -1)
+			terminated: true
+		}
+		let initFn = box ir.IrFunc{
+			name: "__lin_user_init_globals"
+			linName: "__lin_user_init_globals"
+			params: []
+			retKind: .Void
+			retType: "Unit"
+			retSize: 0
+			slots: []
+			vregs: []
+			blocks: [initBlk]
+			isNoGC: false
+			isNoReturn: false
+			isExport: false
+			isEntryMain: false
+			hasDefer: false
+			isVarArg: false
+			isBodyLowered: true
+		}
+		merged.funcByName.Set(initFn.name, merged.funcs.Len())
+		merged.funcs.Push(initFn)
+	}
+
+	let rtFuncNames: Set[String] = []
+	let rtDefinedSyms: Set[String] = []
+	var hasFullRuntime = false
+	if let .Some(ro) = rtObj {
+		hasFullRuntime = true
+		let rtIr = ro.irProg
+		CheckDuplicateIrSymbols(rtIr, merged, true, errs)
+		if errs.Len() > 0 {
+			return IrMergedLinkResult{
+				prog: merged
+				rtFuncNames: rtFuncNames
+				rtDefinedSyms: rtDefinedSyms
+				hasFullRuntime: hasFullRuntime
+			}
+		}
+		for g in rtIr.globals {
+			if !merged.globalBySym.Has(g.sym) {
+				merged.globalBySym.Set(g.sym, merged.globals.Len())
+				merged.globals.Push(g)
+			}
+		}
+		for fn in rtIr.funcs {
+			if !fn.isBodyLowered {
+				continue
+			}
+			rtDefinedSyms.Add(fn.name)
+			if merged.funcByName.Has(fn.name) {
+				let idx = merged.funcByName.GetOr(fn.name, -1)
+				if idx >= 0 && idx < merged.funcs.Len() && !merged.funcs[idx].isBodyLowered {
+					rtFuncNames.Add(fn.name)
+					merged.funcs[idx] = fn
+				}
+			} else {
+				rtFuncNames.Add(fn.name)
+				merged.funcByName.Set(fn.name, merged.funcs.Len())
+				merged.funcs.Push(fn)
+			}
+		}
+		for ext in rtIr.externs {
+			if !merged.externBySym.Has(ext.sym) {
+				merged.externBySym.Set(ext.sym, merged.externs.Len())
+				merged.externs.Push(ext)
+			}
+		}
+	}
+
+	IrMergedLinkResult{
+		prog: merged
+		rtFuncNames: rtFuncNames
+		rtDefinedSyms: rtDefinedSyms
+		hasFullRuntime: hasFullRuntime
+	}
+}

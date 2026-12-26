@@ -22,6 +22,7 @@ import target
 pub type Rv32MemLayout = natcore.Rv32MemLayout
 pub type CortexMMemLayout = natcore.CortexMMemLayout
 pub type NatLmodObj = natcore.NatLmodObj
+pub type IrLmodObj = natcore.IrLmodObj
 
 pub fun DecodeNatLmodObj(raw: String) -> ?^NatLmodObj {
 	natcore.DecodeNatLmodObj(raw)
@@ -35,8 +36,30 @@ pub fun SaveNatLmodObjAtomic(path: String, obj: ^NatLmodObj) -> Bool {
 	natcore.SaveNatLmodObjAtomic(path, obj)
 }
 
+pub fun BuildIrLmodObj(
+	prog: ^ir.IrProgram,
+	targetShort: String,
+	modAlias: String,
+	apiHash: String,
+	contentHash: String,
+	isRuntime: Bool,
+	exportAstBytes: List[U8]
+) -> ^IrLmodObj {
+	natcore.BuildIrLmodObj(prog, targetShort, modAlias, apiHash, contentHash, isRuntime, exportAstBytes)
+}
+
+pub fun LoadIrLmodObjsParallel(paths: List[String], outObjs: List[?^IrLmodObj]) {
+	natcore.LoadIrLmodObjsParallel(paths, outObjs)
+}
+
+pub fun SaveIrLmodObjAtomic(path: String, obj: ^IrLmodObj) -> Bool {
+	natcore.SaveIrLmodObjAtomic(path, obj)
+}
+
 unsafe var gRtLmodCache: ?Map[String, ^NatLmodObj] = .None
 unsafe var gRtLmodCacheInit: Bool = false
+unsafe var gRtIrLmodCache: ?Map[String, ^IrLmodObj] = .None
+unsafe var gRtIrLmodCacheInit: Bool = false
 
 pub fun LoadOrBuildRuntimeLmod(
 	rtFilesIn: List[syntax.FileNode],
@@ -357,6 +380,212 @@ pub fun LinkLmodObjsToExe(
 			errs
 		)
 	}
+}
+
+/// Loads or builds the cached pure-Lin runtime `.lmir` object for `wasm32` / `js` Stage 2B builds.
+pub fun LoadOrBuildIrRuntimeLmod(
+	rtFilePaths: List[String],
+	rtRoot: String,
+	spec: target.TargetSpec,
+	errs: List[diag.Diagnostic]
+) -> ?^IrLmodObj {
+	if rtFilePaths.Len() == 0 {
+		return .None
+	}
+	let tOS = spec.OsName()
+	let tArch = spec.ArchName()
+	let optName = ir.OptModeName(ir.GetOptMode())
+	let selfHash = natcore.NatGetSelfExeHash()
+	let shimPath = rtRoot + "/wasm/wasm_shim.lin"
+
+	var h = hash.FastHasher128.New()
+	h.FeedStr("LINMIR01_RT_v1")
+	h.FeedStr(manifest.LIN_VERSION)
+	h.FeedStr(selfHash)
+	h.FeedStr(spec.ShortName())
+	h.FeedStr(optName)
+
+	let allPaths: List[String] = []
+	for p in rtFilePaths {
+		allPaths.Push(p)
+	}
+	var hasShimInList = false
+	for p in allPaths {
+		if p == shimPath {
+			hasShimInList = true
+			break
+		}
+	}
+	if !hasShimInList {
+		allPaths.Push(shimPath)
+	}
+
+	let rtSrcs: List[String] = []
+	var canDiskCache = selfHash != "" && rtRoot != "" && natcore.BackOsEnv("LIN_NO_RT_CACHE") != "1" &&
+		natcore.BackOsEnv("LIN_CACHE") != "0"
+	for p in allPaths {
+		let src = natcore.BackFsReadText(p)
+		if src.Len() == 0 {
+			if p == shimPath {
+				return .None
+			}
+			continue
+		}
+		h.FeedStr(p)
+		h.FeedStr(src)
+		rtSrcs.Push(src)
+	}
+	if rtSrcs.Len() == 0 {
+		return .None
+	}
+	let key = h.Hex()
+
+	let memHit: ?^IrLmodObj = unsafe {
+		if !gRtIrLmodCacheInit {
+			gRtIrLmodCacheInit = true
+			natcore.nat_gc_register_global_ptr_slot(&gRtIrLmodCache as *CVoid)
+			gRtIrLmodCache = .Some([:])
+		}
+		if let .Some(m) = gRtIrLmodCache {
+			m.Get(key)
+		} else {
+			.None
+		}
+	}
+	if let .Some(hit) = memHit {
+		return .Some(hit)
+	}
+
+	let cacheDir = if ir.GetModCacheRoot() != "" {
+		ir.GetModCacheRoot() + "/lmod"
+	} else if manifest.DefaultLinHome() != "" {
+		manifest.DefaultLinHome() + "/cache/lmod"
+	} else {
+		".lin/cache/lmod"
+	}
+	let cachePath = if canDiskCache && cacheDir != "" {
+		cacheDir + "/rt_ir_" + spec.ShortName() + "_" + key + ".lmir"
+	} else {
+		""
+	}
+	if cachePath != "" {
+		if let .Some(diskHit) = natcore.LoadIrLmodObj(cachePath) {
+			if diskHit.contentHash == key && diskHit.targetShort == spec.ShortName() {
+				unsafe {
+					if let .Some(m) = gRtIrLmodCache {
+						m.Set(key, diskHit)
+					}
+				}
+				return .Some(diskHit)
+			}
+		}
+	}
+
+	// Cold miss: parse runtime files + wasm_shim.lin and lower once
+	let rtFiles: List[syntax.FileNode] = []
+	var pi = 0
+	for p in allPaths {
+		let src = natcore.BackFsReadText(p)
+		if src.Len() == 0 {
+			pi += 1
+			continue
+		}
+		let pr = syntax.ParseSource(src)
+		if pr.errors.Len() > 0 {
+			for e in pr.errors {
+				errs.Push(e.WithFile(p))
+			}
+			return .None
+		}
+		var rf = pr.file
+		rf.sourcePath = p
+		if p == shimPath || !natcore.WasmShouldSkipRuntimeFile(rf) {
+			rtFiles.Push(rf)
+		}
+		pi += 1
+	}
+	let rtIr = ir.LowerProgramToIRForTarget(rtFiles, false, false, "", true, tOS, tArch)
+	if rtIr.errors.Len() > 0 {
+		for e in rtIr.errors {
+			errs.Push(e)
+		}
+		return .None
+	}
+	natcore.IsolateRuntimeInternalSymbols(rtIr, "__lin_rt_int_")
+	let obj = natcore.BuildIrLmodObj(rtIr, spec.ShortName(), "__runtime", key, key, true, [])
+	if cachePath != "" {
+		_ = natcore.SaveIrLmodObjAtomic(cachePath, obj)
+	}
+	unsafe {
+		if !gRtIrLmodCacheInit {
+			gRtIrLmodCache = .Some([:])
+			gRtIrLmodCacheInit = true
+		}
+		if let .Some(m) = gRtIrLmodCache {
+			m.Set(key, obj)
+		}
+	}
+	.Some(obj)
+}
+
+/// Merges cached `runtime.lmir` + user module `.lmir` objects and emits final `.wasm` or `.mjs`.
+pub fun LinkIrLmodObjsToOutput(
+	rtObjOpt: ?^IrLmodObj,
+	modObjs: List[^IrLmodObj],
+	spec: target.TargetSpec,
+	outPath: String,
+	errs: List[diag.Diagnostic]
+) -> List[diag.Diagnostic] {
+	let mergedRes = natcore.MergeIrLmodObjs(rtObjOpt, modObjs, spec.ArchName(), errs)
+	if errs.Len() > 0 {
+		return errs
+	}
+	let emptyHot: Set[String] = []
+	match spec.arch {
+		.Wasm32 => {
+			let res = wasm.EmitMergedIrProgramToWasmBytes(
+				mergedRes.prog,
+				mergedRes.rtFuncNames,
+				mergedRes.rtDefinedSyms,
+				mergedRes.hasFullRuntime,
+				spec,
+				false,
+				emptyHot,
+				""
+			)
+			for e in res.errors {
+				errs.Push(e)
+			}
+			if errs.Len() > 0 {
+				return errs
+			}
+			let outDir = manifest.DirOfPath(outPath)
+			if outDir != "." {
+				_ = natcore.BackFsEnsureDir(outDir)
+			}
+			if !natcore.BackFsWriteBytes(outPath, res.bytes) {
+				errs.Push(diag.NewDiag(.BE004, "wasm32: failed to write " + outPath))
+			}
+		}
+		.Js => {
+			let jsErrs = js.EmitMergedIrProgramToJsFile(
+				mergedRes.prog,
+				mergedRes.rtFuncNames,
+				outPath,
+				spec,
+				false,
+				emptyHot,
+				""
+			)
+			for e in jsErrs {
+				errs.Push(e)
+			}
+		}
+		_ => {
+			errs.Push(diag.NewDiag(.BE009, "unsupported IR lmod target: " + spec.ShortName()))
+		}
+	}
+	errs
 }
 
 pub fun LinkX64LmodObjsToExe(
