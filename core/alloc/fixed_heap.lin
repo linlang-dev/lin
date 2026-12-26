@@ -1,0 +1,565 @@
+//! Zero-OS, zero-GC coalescing segregated free-list heap allocator over a caller-provided buffer.
+//!
+//! Pairs with `FixedBufferAllocator`: where `FixedBufferAllocator` only bumps forward,
+//! `FixedHeapAllocator` supports arbitrary `Alloc` / `Free` / in-place `Realloc`,
+//! O(1) bidirectional coalescing via boundary tags, and arbitrary power-of-2 alignments.
+@file:NoGC
+
+import core.bits
+import core.ffi
+import core.math
+import core.mem
+
+const FH_ALIGN: USize = 16 as USize
+const FH_HEADER_SZ: USize = 16 as USize
+const FH_MIN_BLOCK: USize = 48 as USize
+const FH_SIZE_MASK: U64 = ~15u64
+const FH_FLAG_USED: U64 = 1u64
+const FH_FLAG_PREV_FREE: U64 = 2u64
+const FH_FLAG_REDIRECT: U64 = 4u64
+const FH_NUM_BUCKETS: I64 = 24
+
+@NoGC
+fun FhBucketIndex(sz: USize) -> I64 {
+	var b: I64 = 0
+	if sz <= 48 as USize {
+		b = 0
+	} else if sz <= 64 as USize {
+		b = 1
+	} else if sz <= 80 as USize {
+		b = 2
+	} else if sz <= 96 as USize {
+		b = 3
+	} else if sz <= 128 as USize {
+		b = 4
+	} else {
+		let lz = bits.LeadingZeros64(sz as U64)
+		let msb = 63 - lz
+		b = msb - 2
+		if b < 5 {
+			b = 5
+		}
+		if b >= FH_NUM_BUCKETS {
+			b = FH_NUM_BUCKETS - 1
+		}
+	}
+	b
+}
+
+@NoGC
+unsafe fun FhHeaderSize(blk: USize) -> USize {
+	unsafe {
+		let h = blk as *U64
+		(h[0] & FH_SIZE_MASK) as USize
+	}
+}
+
+@NoGC
+unsafe fun FhIsUsed(blk: USize) -> Bool {
+	unsafe {
+		let h = blk as *U64
+		(h[0] & FH_FLAG_USED) != 0u64
+	}
+}
+
+@NoGC
+unsafe fun FhPrevIsFree(blk: USize) -> Bool {
+	unsafe {
+		let h = blk as *U64
+		(h[0] & FH_FLAG_PREV_FREE) != 0u64
+	}
+}
+
+@NoGC
+unsafe fun FhSetHeader(blk: USize, sz: USize, flags: U64) {
+	unsafe {
+		let h = blk as *U64
+		h[0] = ((sz as U64) & FH_SIZE_MASK) | flags
+		h[1] = 0u64
+	}
+}
+
+@NoGC
+unsafe fun FhWriteFooter(blk: USize, sz: USize) {
+	unsafe {
+		let ftr = (blk + sz - 8 as USize) as *U64
+		ftr[0] = sz as U64
+	}
+}
+
+@NoGC
+unsafe fun FhReadPrevSize(blk: USize) -> USize {
+	unsafe {
+		let ftr = (blk - 8 as USize) as *U64
+		ftr[0] as USize
+	}
+}
+
+@NoGC
+unsafe fun FhGetPrevPtr(blk: USize) -> USize {
+	unsafe {
+		let p = (blk + 16 as USize) as *U64
+		p[0] as USize
+	}
+}
+
+@NoGC
+unsafe fun FhSetPrevPtr(blk: USize, prev: USize) {
+	unsafe {
+		let p = (blk + 16 as USize) as *U64
+		p[0] = prev as U64
+	}
+}
+
+@NoGC
+unsafe fun FhGetNextPtr(blk: USize) -> USize {
+	unsafe {
+		let p = (blk + 24 as USize) as *U64
+		p[0] as USize
+	}
+}
+
+@NoGC
+unsafe fun FhSetNextPtr(blk: USize, next: USize) {
+	unsafe {
+		let p = (blk + 24 as USize) as *U64
+		p[0] = next as U64
+	}
+}
+
+@NoGC
+unsafe fun FhResolveHeader(ptr: USize) -> USize {
+	unsafe {
+		let hdrAddr = ptr - FH_HEADER_SZ
+		let h = hdrAddr as *U64
+		if (h[0] & FH_FLAG_REDIRECT) != 0u64 {
+			return h[1] as USize
+		}
+		hdrAddr
+	}
+}
+
+/// General-purpose coalescing segregated free-list allocator over a caller-provided fixed byte buffer.
+pub struct FixedHeapAllocator {
+	baseAddr: USize
+	endAddr: USize
+	capBytes: I64
+	usedBytes: I64
+	nonEmptyMask: U64
+	buckets: Array[U64, 24]
+}
+
+def FixedHeapAllocator {
+	/// Creates a `FixedHeapAllocator` over `buf[0..capBytes]`.
+	@NoGC
+	pub unsafe fun New(buf: *U8, capBytes: I64) -> FixedHeapAllocator {
+		unsafe FixedHeapAllocator.FromPtr(buf, capBytes)
+	}
+
+	/// Creates a `FixedHeapAllocator` over `buf[0..capBytes]`.
+	@NoGC
+	pub unsafe fun FromPtr(buf: *U8, capBytes: I64) -> FixedHeapAllocator {
+		var fh = FixedHeapAllocator{
+			baseAddr: 0 as USize
+			endAddr: 0 as USize
+			capBytes: 0
+			usedBytes: 0
+			nonEmptyMask: 0u64
+			buckets: Array[U64, 24].Zero()
+		}
+		if buf as USize == 0 as USize || capBytes <= 0 || !FitsUSize(capBytes) {
+			return fh
+		}
+		let rawStart = buf as USize
+		let rawEnd = match rawStart.CheckedAdd(capBytes as USize) {
+			.Some(v) => v
+			.None => return fh
+		}
+		let alignedStart = match mem.CheckedAlignUp(rawStart, FH_ALIGN) {
+			.Some(v) => v
+			.None => return fh
+		}
+		if alignedStart >= rawEnd {
+			return fh
+		}
+		let usable = rawEnd - alignedStart & ~(FH_ALIGN - 1 as USize)
+		if usable < FH_MIN_BLOCK {
+			return fh
+		}
+		fh.baseAddr = alignedStart
+		fh.endAddr = alignedStart + usable
+		fh.capBytes = usable as I64
+		fh.Reset()
+		fh
+	}
+
+	@NoGC
+	unsafe fun InsertFreeBlock(var self, blk: USize, sz: USize) {
+		unsafe {
+			FhSetHeader(blk, sz, 0u64)
+			FhWriteFooter(blk, sz)
+			let nextBlk = blk + sz
+			if nextBlk < self.endAddr {
+				let nh = nextBlk as *U64
+				nh[0] = nh[0] | FH_FLAG_PREV_FREE
+			}
+			let bi = FhBucketIndex(sz)
+			let oldHead = self.buckets[bi] as USize
+			FhSetPrevPtr(blk, 0 as USize)
+			FhSetNextPtr(blk, oldHead)
+			if oldHead != 0 as USize {
+				FhSetPrevPtr(oldHead, blk)
+			}
+			self.buckets[bi] = blk as U64
+			self.nonEmptyMask = self.nonEmptyMask | (1u64 << (bi as U64))
+		}
+	}
+
+	@NoGC
+	unsafe fun RemoveFreeBlock(var self, blk: USize, sz: USize) {
+		unsafe {
+			let bi = FhBucketIndex(sz)
+			let prev = FhGetPrevPtr(blk)
+			let next = FhGetNextPtr(blk)
+			if prev != 0 as USize {
+				FhSetNextPtr(prev, next)
+			} else {
+				self.buckets[bi] = next as U64
+				if next == 0 as USize {
+					self.nonEmptyMask = self.nonEmptyMask & ~(1u64 << (bi as U64))
+				}
+			}
+			if next != 0 as USize {
+				FhSetPrevPtr(next, prev)
+			}
+			let nextBlk = blk + sz
+			if nextBlk < self.endAddr {
+				let nh = nextBlk as *U64
+				nh[0] = nh[0] & ~FH_FLAG_PREV_FREE
+			}
+		}
+	}
+
+	@NoGC
+	unsafe fun FindFreeBlock(self, need: USize, effAlign: USize) -> USize {
+		let startBi = FhBucketIndex(need)
+		var mask = self.nonEmptyMask & (~0u64 << (startBi as U64))
+		for mask != 0u64 {
+			let bi = bits.TrailingZeros64(mask)
+			var cur = self.buckets[bi] as USize
+			for cur != 0 as USize {
+				let csz = unsafe FhHeaderSize(cur)
+				if csz >= need {
+					if effAlign <= FH_ALIGN {
+						return cur
+					}
+					let cand = cur + FH_HEADER_SZ
+					if let .Some(aligned) = mem.CheckedAlignUp(cand, effAlign) {
+						let pad = aligned - cand
+						if let .Some(reqTotal) = need.CheckedAdd(pad) {
+							if csz >= reqTotal {
+								return cur
+							}
+						}
+					}
+				}
+				cur = unsafe FhGetNextPtr(cur)
+			}
+			mask = mask & mask - 1u64
+		}
+		0 as USize
+	}
+
+	/// Resets the entire heap to a single free block in O(1).
+	@NoGC
+	pub fun Reset(var self) {
+		var i: I64 = 0
+		for i < FH_NUM_BUCKETS {
+			self.buckets[i] = 0u64
+			i += 1
+		}
+		self.nonEmptyMask = 0u64
+		self.usedBytes = 0
+		if self.endAddr > self.baseAddr {
+			unsafe {
+				self.InsertFreeBlock(self.baseAddr, self.endAddr - self.baseAddr)
+			}
+		}
+	}
+
+	/// Returns the number of bytes currently held by allocated blocks (including headers).
+	@NoGC
+	pub fun Used(self) -> I64 {
+		self.usedBytes
+	}
+
+	/// Returns the total usable heap capacity in bytes.
+	@NoGC
+	pub fun Cap(self) -> I64 {
+		self.capBytes
+	}
+
+	/// Returns the remaining free bytes (excluding fragmentation).
+	@NoGC
+	pub fun Remaining(self) -> I64 {
+		self.capBytes - self.usedBytes
+	}
+}
+
+def FixedHeapAllocator: Allocator {
+	@NoGC
+	pub unsafe fun Alloc(var self, size: I64, align: I64) -> ?*ffi.CVoid {
+		if self.baseAddr == 0 as USize || size < 0 || !mem.IsPowerOfTwo(align) {
+			return .None
+		}
+		if !FitsUSize(size) || !FitsUSize(align) {
+			return .None
+		}
+		let effSize = MaxI64(size, 1) as USize
+		let effAlign = if align as USize > FH_ALIGN {
+			align as USize
+		} else {
+			FH_ALIGN
+		}
+		let rawNeed = match effSize.CheckedAdd(FH_HEADER_SZ) {
+			.Some(v) => v
+			.None => return .None
+		}
+		let alignedNeed = match mem.CheckedAlignUp(rawNeed, FH_ALIGN) {
+			.Some(v) => v
+			.None => return .None
+		}
+		let need = if alignedNeed < FH_MIN_BLOCK {
+			FH_MIN_BLOCK
+		} else {
+			alignedNeed
+		}
+		unsafe {
+			var blk = self.FindFreeBlock(need, effAlign)
+			if blk == 0 as USize {
+				return .None
+			}
+			var blkSz = FhHeaderSize(blk)
+			self.RemoveFreeBlock(blk, blkSz)
+
+			var payloadAddr = blk + FH_HEADER_SZ
+			if effAlign > FH_ALIGN {
+				let alignedPayload = match mem.CheckedAlignUp(payloadAddr, effAlign) {
+					.Some(v) => v
+					.None => {
+						self.InsertFreeBlock(blk, blkSz)
+						return .None
+					}
+				}
+				let frontSlack = alignedPayload - FH_HEADER_SZ - blk
+				if frontSlack >= FH_MIN_BLOCK {
+					self.InsertFreeBlock(blk, frontSlack)
+					blk = alignedPayload - FH_HEADER_SZ
+					blkSz = blkSz - frontSlack
+					payloadAddr = alignedPayload
+				} else {
+					payloadAddr = alignedPayload
+					let redir = (payloadAddr - FH_HEADER_SZ) as *U64
+					redir[0] = FH_FLAG_REDIRECT
+					redir[1] = blk as U64
+				}
+			}
+
+			let usedNeedRaw = payloadAddr - blk + effSize
+			let usedNeedAl = match mem.CheckedAlignUp(usedNeedRaw, FH_ALIGN) {
+				.Some(v) => v
+				.None => {
+					self.InsertFreeBlock(blk, blkSz)
+					return .None
+				}
+			}
+			let effUsed = if usedNeedAl < FH_MIN_BLOCK {
+				FH_MIN_BLOCK
+			} else {
+				usedNeedAl
+			}
+			let rem = if blkSz > effUsed {
+				blkSz - effUsed
+			} else {
+				0 as USize
+			}
+			let prevFree = if FhPrevIsFree(blk) {
+				FH_FLAG_PREV_FREE
+			} else {
+				0u64
+			}
+			if rem >= FH_MIN_BLOCK {
+				FhSetHeader(blk, effUsed, FH_FLAG_USED | prevFree)
+				self.InsertFreeBlock(blk + effUsed, rem)
+				self.usedBytes += effUsed as I64
+			} else {
+				FhSetHeader(blk, blkSz, FH_FLAG_USED | prevFree)
+				let nextBlk = blk + blkSz
+				if nextBlk < self.endAddr {
+					let nh = nextBlk as *U64
+					nh[0] = nh[0] & ~FH_FLAG_PREV_FREE
+				}
+				self.usedBytes += blkSz as I64
+			}
+			if payloadAddr != blk + FH_HEADER_SZ {
+				let redir = (payloadAddr - FH_HEADER_SZ) as *U64
+				redir[0] = FH_FLAG_REDIRECT
+				redir[1] = blk as U64
+			}
+			.Some(payloadAddr as *ffi.CVoid)
+		}
+	}
+
+	@NoGC
+	pub unsafe fun Realloc(var self, ptr: ?*ffi.CVoid, oldSize: I64, newSize: I64, align: I64) -> ?*ffi.CVoid {
+		if newSize < 0 || !mem.IsPowerOfTwo(align) {
+			return .None
+		}
+		let cur = match ptr {
+			.Some(p) => p
+			.None => return unsafe self.Alloc(newSize, align)
+		}
+		if newSize == 0 {
+			unsafe self.Free(cur, oldSize, align)
+			return .None
+		}
+		if !FitsUSize(newSize) {
+			return .None
+		}
+		let payloadAddr = cur as USize
+		unsafe {
+			let blk = FhResolveHeader(payloadAddr)
+			let curBlkSz = FhHeaderSize(blk)
+			let curEnd = blk + curBlkSz
+			let hdrOff = payloadAddr - blk
+			let curAvail = curBlkSz - hdrOff
+			let effNew = MaxI64(newSize, 1) as USize
+			let effAlign = if align as USize > FH_ALIGN {
+				align as USize
+			} else {
+				FH_ALIGN
+			}
+			if (payloadAddr & effAlign - 1 as USize) == 0 as USize {
+				let needRaw = match hdrOff.CheckedAdd(effNew) {
+					.Some(v) => v
+					.None => return .None
+				}
+				let needAl = match mem.CheckedAlignUp(needRaw, FH_ALIGN) {
+					.Some(v) => v
+					.None => return .None
+				}
+				let needBlk = if needAl < FH_MIN_BLOCK {
+					FH_MIN_BLOCK
+				} else {
+					needAl
+				}
+				if needBlk <= curBlkSz {
+					let rem = curBlkSz - needBlk
+					if rem >= FH_MIN_BLOCK {
+						let prevFree = if FhPrevIsFree(blk) {
+							FH_FLAG_PREV_FREE
+						} else {
+							0u64
+						}
+						FhSetHeader(blk, needBlk, FH_FLAG_USED | prevFree)
+						var tailBlk = blk + needBlk
+						var tailSz = rem
+						if curEnd < self.endAddr && !FhIsUsed(curEnd) {
+							let nSz = FhHeaderSize(curEnd)
+							self.RemoveFreeBlock(curEnd, nSz)
+							tailSz = tailSz + nSz
+						}
+						self.InsertFreeBlock(tailBlk, tailSz)
+						self.usedBytes -= rem as I64
+					}
+					return .Some(cur)
+				}
+				// Try in-place expansion into adjacent next free block
+				if curEnd < self.endAddr && !FhIsUsed(curEnd) {
+					let nSz = FhHeaderSize(curEnd)
+					let mergedSz = curBlkSz + nSz
+					if mergedSz >= needBlk {
+						self.RemoveFreeBlock(curEnd, nSz)
+						let prevFree = if FhPrevIsFree(blk) {
+							FH_FLAG_PREV_FREE
+						} else {
+							0u64
+						}
+						let rem = mergedSz - needBlk
+						if rem >= FH_MIN_BLOCK {
+							FhSetHeader(blk, needBlk, FH_FLAG_USED | prevFree)
+							self.InsertFreeBlock(blk + needBlk, rem)
+							self.usedBytes += (needBlk - curBlkSz) as I64
+						} else {
+							FhSetHeader(blk, mergedSz, FH_FLAG_USED | prevFree)
+							let afterMerged = blk + mergedSz
+							if afterMerged < self.endAddr {
+								let nh = afterMerged as *U64
+								nh[0] = nh[0] & ~FH_FLAG_PREV_FREE
+							}
+							self.usedBytes += nSz as I64
+						}
+						return .Some(cur)
+					}
+				}
+			}
+			let nextPtr = match self.Alloc(newSize, align) {
+				.Some(p) => p
+				.None => return .None
+			}
+			let copyLim = if oldSize > 0 && oldSize as USize < curAvail {
+				oldSize as USize
+			} else {
+				curAvail
+			}
+			let copyN = if copyLim < effNew { copyLim } else { effNew }
+			if copyN > 0 as USize {
+				mem.Copy(nextPtr as *U8, cur as *U8, copyN as I64)
+			}
+			self.Free(cur, oldSize, align)
+			.Some(nextPtr)
+		}
+	}
+
+	@NoGC
+	pub unsafe fun Free(var self, ptr: *ffi.CVoid, size: I64, align: I64) {
+		_ = size
+		_ = align
+		if self.baseAddr == 0 as USize || ptr as USize == 0 as USize {
+			return
+		}
+		let payloadAddr = ptr as USize
+		if payloadAddr < self.baseAddr + FH_HEADER_SZ || payloadAddr >= self.endAddr {
+			return
+		}
+		unsafe {
+			var blk = FhResolveHeader(payloadAddr)
+			if blk < self.baseAddr || blk >= self.endAddr {
+				return
+			}
+			if !FhIsUsed(blk) {
+				return
+			}
+			var sz = FhHeaderSize(blk)
+			self.usedBytes -= sz as I64
+			// Coalesce with next physical block if free
+			let nextBlk = blk + sz
+			if nextBlk < self.endAddr && !FhIsUsed(nextBlk) {
+				let nSz = FhHeaderSize(nextBlk)
+				self.RemoveFreeBlock(nextBlk, nSz)
+				sz = sz + nSz
+			}
+			// Coalesce with previous physical block if free
+			if FhPrevIsFree(blk) {
+				let pSz = FhReadPrevSize(blk)
+				let prevBlk = blk - pSz
+				if prevBlk >= self.baseAddr && !FhIsUsed(prevBlk) {
+					self.RemoveFreeBlock(prevBlk, pSz)
+					blk = prevBlk
+					sz = sz + pSz
+				}
+			}
+			self.InsertFreeBlock(blk, sz)
+		}
+	}
+}

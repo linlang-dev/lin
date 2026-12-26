@@ -1,0 +1,652 @@
+//! Pure Lin streamlined mimalloc (`GeneralAllocator` default engine for native targets).
+//!
+//! Architecture:
+//! - 64KB aligned segments (`SEG_SIZE = 65536`): `ptr & ~0xFFFF` finds the segment header in O(1)
+//!   with zero global PageMap lookups.
+//! - Size-class segregated segments (25 classes, 16B .. 16384B) with per-thread lock-free
+//!   `localFree` lists and virgin bump pointer.
+//! - Lock-free atomic CAS cross-thread `threadFree` list drained in a single atomic swap when
+//!   a segment's `localFree` empties (zero mutex contention, zero cross-thread hoarding).
+//! - Native arbitrary power-of-2 alignment (no extra `align + 8` wrapper overhead).
+//! - Backed directly by OS VM pages (`NatOsAllocAligned64KVm` / `NatOsFreeVm`), zero libc `malloc`/`free`.
+//! - Exports the 4 `@Weak` global hooks (`__lin_global_alloc`, `__lin_global_alloc_zeroed`,
+//!   `__lin_global_realloc`, `__lin_global_free`), cleanly overridable by user `@GlobalAllocator`.
+@file:NoGC
+@file:When(BuildTarget.HAS_THREADS)
+
+const ALLOC_SEG_SIZE: I64 = 65536
+const ALLOC_SEG_MASK: U64 = ~65535u64
+const ALLOC_NUM_CLASSES: I64 = 25
+const ALLOC_MAX_SMALL: I64 = 16384
+const ALLOC_MIN_HDR: I64 = 128
+
+const ALLOC_MAGIC_SMALL: U64 = 0x4C494E5345473031u64
+const ALLOC_MAGIC_LARGE: U64 = 0x4C494E4C52473031u64
+const ALLOC_MAGIC_HUGE: U64 = 0x4C494E4855473031u64
+
+@ReprC
+struct AllocSegment {
+	pub magic: U64
+	pub ownerTid: I64
+	pub sizeClass: I64
+	pub blockSize: I64
+	pub usedCount: I64
+	pub bumpNext: I64
+	pub bumpEnd: I64
+	pub localFree: I64
+	pub threadFree: I64
+	pub nextSeg: I64
+	pub prevSeg: I64
+	pub vmBytes: I64
+	pub usableCap: I64
+	pub pad0: I64
+	pub pad1: I64
+}
+
+@ReprC
+struct AllocThreadHeap {
+	pub tid: I64
+	pub heads: Array[I64, 25]
+}
+
+unsafe var gAllocNextTid: I64 = 1
+
+@ThreadLocal
+unsafe var gTlsAllocHeap: I64 = 0
+
+@NoGC
+unsafe fun AllocAtomicXchgI64(ptr: *I64, val: I64) -> I64 {
+	unsafe {
+		var cur = LinNatAtomicLoadI64(ptr)
+		for {
+			if LinNatAtomicCasI64(ptr, cur, val) {
+				return cur
+			}
+			cur = LinNatAtomicLoadI64(ptr)
+		}
+		0
+	}
+}
+
+@NoGC
+unsafe fun AllocNextTid() -> I64 {
+	unsafe {
+		var cur = LinNatAtomicLoadI64(&gAllocNextTid)
+		for {
+			let next = cur + 1
+			if LinNatAtomicCasI64(&gAllocNextTid, cur, next) {
+				return cur
+			}
+			cur = LinNatAtomicLoadI64(&gAllocNextTid)
+		}
+		1
+	}
+}
+
+@Inline
+@NoGC
+fun AllocClassSize(sc: I64) -> I64 {
+	match sc {
+		0 => 16
+		1 => 32
+		2 => 48
+		3 => 64
+		4 => 80
+		5 => 96
+		6 => 112
+		7 => 128
+		8 => 160
+		9 => 192
+		10 => 224
+		11 => 256
+		12 => 320
+		13 => 384
+		14 => 448
+		15 => 512
+		16 => 640
+		17 => 768
+		18 => 1024
+		19 => 1536
+		20 => 2048
+		21 => 3072
+		22 => 4096
+		23 => 8192
+		_ => 16384
+	}
+}
+
+@Inline
+@NoGC
+fun AllocAlignUp(val: I64, align: I64) -> I64 {
+	let m = align - 1
+	val + m & ~m
+}
+
+@Inline
+@NoGC
+fun AllocSizeToClassFast(effSize: I64) -> I64 {
+	if effSize <= 128 {
+		return (effSize - 1) >> 4
+	}
+	if effSize <= 256 {
+		return 8 + ((effSize - 129) >> 5)
+	}
+	if effSize <= 512 {
+		return 12 + ((effSize - 257) >> 6)
+	}
+	if effSize <= 768 {
+		return 16 + ((effSize - 513) >> 7)
+	}
+	if effSize <= 1024 {
+		return 18
+	}
+	if effSize <= 1536 {
+		return 19
+	}
+	if effSize <= 2048 {
+		return 20
+	}
+	if effSize <= 3072 {
+		return 21
+	}
+	if effSize <= 4096 {
+		return 22
+	}
+	if effSize <= 8192 {
+		return 23
+	}
+	24
+}
+
+@Inline
+@NoGC
+fun AllocPickClass(size: I64, align: I64) -> I64 {
+	let effSize = if size > 0 { size } else { 1 }
+	let effAlign = if align > 1 { align } else { 1 }
+	if effSize > ALLOC_MAX_SMALL || effAlign > 16384 {
+		return -1
+	}
+	if effAlign <= 16 {
+		return AllocSizeToClassFast(effSize)
+	}
+	let req = if effSize < effAlign {
+		effAlign
+	} else {
+		effSize
+	}
+	var sc = AllocSizeToClassFast(req)
+	let mask = effAlign - 1
+	for sc < ALLOC_NUM_CLASSES {
+		if (AllocClassSize(sc) & mask) == 0 {
+			return sc
+		}
+		sc += 1
+	}
+	-1
+}
+
+@NoGC
+fun AllocClassBumpStart(blockSize: I64) -> I64 {
+	// Largest power-of-2 factor dividing blockSize guarantees every block offset is aligned to it.
+	let pow2 = blockSize & 0 - blockSize
+	let start = AllocAlignUp(ALLOC_MIN_HDR, pow2)
+	if start < ALLOC_MIN_HDR {
+		ALLOC_MIN_HDR
+	} else {
+		start
+	}
+}
+
+@NoGC
+unsafe fun AllocZeroBytes(ptr: I64, len: I64) {
+	if ptr == 0 || len <= 0 {
+		return
+	}
+	unsafe {
+		var p = ptr
+		var rem = len
+		for rem >= 8 {
+			*(p as *U64) = 0u64
+			p += 8
+			rem -= 8
+		}
+		for rem > 0 {
+			*(p as *U8) = 0u8
+			p += 1
+			rem -= 1
+		}
+	}
+}
+
+@NoGC
+unsafe fun AllocCopyBytes(dst: I64, src: I64, len: I64) {
+	if dst == 0 || src == 0 || len <= 0 || dst == src {
+		return
+	}
+	unsafe {
+		var d = dst
+		var s = src
+		var rem = len
+		for rem >= 8 {
+			*(d as *U64) = *(s as *U64)
+			d += 8
+			s += 8
+			rem -= 8
+		}
+		for rem > 0 {
+			*(d as *U8) = *(s as *U8)
+			d += 1
+			s += 1
+			rem -= 1
+		}
+	}
+}
+
+@NoGC
+unsafe fun AllocGetThreadHeap() -> I64 {
+	unsafe {
+		var hp = gTlsAllocHeap
+		if hp != 0 {
+			return hp
+		}
+		let vm = match NatOsAllocAligned64KVm(ALLOC_SEG_SIZE as CSize) {
+			.Some(p) => p as I64
+			.None => return 0
+		}
+		let h = vm as *AllocThreadHeap
+		(*h).tid = AllocNextTid()
+		var i: I64 = 0
+		for i < ALLOC_NUM_CLASSES {
+			(*h).heads[i] = 0
+			i += 1
+		}
+		gTlsAllocHeap = vm
+		vm
+	}
+}
+
+@NoGC
+unsafe fun AllocNewSmallSegment(heapAddr: I64, sc: I64) -> I64 {
+	unsafe {
+		let h = heapAddr as *AllocThreadHeap
+		let vm = match NatOsAllocAligned64KVm(ALLOC_SEG_SIZE as CSize) {
+			.Some(p) => p as I64
+			.None => return 0
+		}
+		let bs = AllocClassSize(sc)
+		let bStart = AllocClassBumpStart(bs)
+		let seg = vm as *AllocSegment
+		(*seg).magic = ALLOC_MAGIC_SMALL
+		(*seg).ownerTid = (*h).tid
+		(*seg).sizeClass = sc
+		(*seg).blockSize = bs
+		(*seg).usedCount = 0
+		(*seg).bumpNext = bStart
+		(*seg).bumpEnd = ALLOC_SEG_SIZE
+		(*seg).localFree = 0
+		(*seg).threadFree = 0
+		let oldHead = (*h).heads[sc]
+		(*seg).nextSeg = oldHead
+		(*seg).prevSeg = 0
+		if oldHead != 0 {
+			(*(oldHead as *AllocSegment)).prevSeg = vm
+		}
+		(*h).heads[sc] = vm
+		(*seg).vmBytes = ALLOC_SEG_SIZE
+		(*seg).usableCap = bs
+		vm
+	}
+}
+
+@NoGC
+unsafe fun AllocDrainThreadFree(segAddr: I64) -> I64 {
+	unsafe {
+		let seg = segAddr as *AllocSegment
+		let batch = AllocAtomicXchgI64(&(*seg).threadFree, 0)
+		if batch == 0 {
+			return 0
+		}
+		var drained: I64 = 0
+		var tail = batch
+		for {
+			drained += 1
+			let nxt = *(tail as *I64)
+			if nxt == 0 {
+				break
+			}
+			tail = nxt
+		}
+		*(tail as *I64) = (*seg).localFree
+		(*seg).localFree = batch
+		(*seg).usedCount -= drained
+		drained
+	}
+}
+
+@Inline
+@NoGC
+unsafe fun AllocFromSegment(segAddr: I64, zeroOut: Bool) -> I64 {
+	unsafe {
+		let seg = segAddr as *AllocSegment
+		if (*seg).localFree != 0 {
+			let p = (*seg).localFree
+			(*seg).localFree = *(p as *I64)
+			(*seg).usedCount += 1
+			if zeroOut {
+				AllocZeroBytes(p, (*seg).blockSize)
+			}
+			return p
+		}
+		if (*seg).bumpNext + (*seg).blockSize <= (*seg).bumpEnd {
+			let p = segAddr + (*seg).bumpNext
+			(*seg).bumpNext += (*seg).blockSize
+			(*seg).usedCount += 1
+			// Freshly mapped OS pages are already zero-initialized.
+			return p
+		}
+		0
+	}
+}
+
+@NoGC
+unsafe fun AllocLarge(size: I64, align: I64) -> I64 {
+	unsafe {
+		let effSize = if size > 0 { size } else { 1 }
+		let effAlign = if align > 16 { align } else { 16 }
+		if effAlign >= ALLOC_SEG_SIZE {
+			let vmBytes = effSize + effAlign + ALLOC_SEG_SIZE
+			let raw = match NatOsAllocAligned64KVm(vmBytes as CSize) {
+				.Some(p) => p as I64
+				.None => return 0
+			}
+			let payload = AllocAlignUp(raw + 64, effAlign)
+			*((payload - 32) as *U64) = ALLOC_MAGIC_HUGE
+			*((payload - 24) as *I64) = raw + vmBytes - payload
+			*((payload - 16) as *I64) = vmBytes
+			*((payload - 8) as *I64) = raw
+			return payload
+		}
+		let payloadOff = AllocAlignUp(ALLOC_MIN_HDR, effAlign)
+		let totalRaw = payloadOff + effSize
+		let vmBytes = AllocAlignUp(totalRaw, 4096)
+		let vm = match NatOsAllocAligned64KVm(vmBytes as CSize) {
+			.Some(p) => p as I64
+			.None => return 0
+		}
+		let seg = vm as *AllocSegment
+		(*seg).magic = ALLOC_MAGIC_LARGE
+		(*seg).ownerTid = 0
+		(*seg).sizeClass = -1
+		(*seg).blockSize = vmBytes - payloadOff
+		(*seg).vmBytes = vmBytes
+		(*seg).usableCap = vmBytes - payloadOff
+		vm + payloadOff
+	}
+}
+
+@NoGC
+unsafe fun AllocCore(size: I64, align: I64, zeroOut: Bool) -> I64 {
+	if size < 0 || align <= 0 || (align & align - 1) != 0 {
+		return 0
+	}
+	let sc = AllocPickClass(size, align)
+	if sc < 0 {
+		return unsafe AllocLarge(size, align)
+	}
+	unsafe {
+		let heapAddr = AllocGetThreadHeap()
+		if heapAddr == 0 {
+			return AllocLarge(size, align)
+		}
+		let h = heapAddr as *AllocThreadHeap
+		let head = (*h).heads[sc]
+		if head != 0 {
+			let p = AllocFromSegment(head, zeroOut)
+			if p != 0 {
+				return p
+			}
+		}
+		// Slow path: drain threadFree & scan existing segments, move productive segment to head.
+		var cur = head
+		for cur != 0 {
+			let nxt = (*(cur as *AllocSegment)).nextSeg
+			_ = AllocDrainThreadFree(cur)
+			let p = AllocFromSegment(cur, zeroOut)
+			if p != 0 {
+				if cur != head {
+					let cSeg = cur as *AllocSegment
+					let prevS = cSeg.prevSeg
+					let nextS = cSeg.nextSeg
+					if prevS != 0 {
+						(*(prevS as *AllocSegment)).nextSeg = nextS
+					}
+					if nextS != 0 {
+						(*(nextS as *AllocSegment)).prevSeg = prevS
+					}
+					cSeg.prevSeg = 0
+					cSeg.nextSeg = head
+					if head != 0 {
+						(*(head as *AllocSegment)).prevSeg = cur
+					}
+					(*h).heads[sc] = cur
+				}
+				return p
+			}
+			cur = nxt
+		}
+		let fresh = AllocNewSmallSegment(heapAddr, sc)
+		if fresh == 0 {
+			return 0
+		}
+		AllocFromSegment(fresh, zeroOut)
+	}
+}
+
+@NoGC
+unsafe fun AllocUsableSize(ptr: I64) -> I64 {
+	if ptr == 0 {
+		return 0
+	}
+	unsafe {
+		if ((ptr as U64) & 0xFFFFu64) == 0u64 {
+			if *((ptr - 32) as *U64) == ALLOC_MAGIC_HUGE {
+				return *((ptr - 24) as *I64)
+			}
+			return 0
+		}
+		let seg = ((ptr as U64) & ALLOC_SEG_MASK) as *AllocSegment
+		if (*seg).magic == ALLOC_MAGIC_SMALL || (*seg).magic == ALLOC_MAGIC_LARGE {
+			return (*seg).usableCap
+		}
+		0
+	}
+}
+
+@NoGC
+unsafe fun AllocReleaseEmptySpareSegment(curHeap: I64, segAddr: I64) {
+	unsafe {
+		let seg = segAddr as *AllocSegment
+		let h = curHeap as *AllocThreadHeap
+		let sc = (*seg).sizeClass
+		let prevS = (*seg).prevSeg
+		let nextS = (*seg).nextSeg
+		if prevS != 0 {
+			(*(prevS as *AllocSegment)).nextSeg = nextS
+		}
+		if nextS != 0 {
+			(*(nextS as *AllocSegment)).prevSeg = prevS
+		}
+		// Re-check threadFree after unlinking to be safe against concurrent remote frees.
+		if LinNatAtomicLoadI64(&(*seg).threadFree) == 0 {
+			NatOsFreeVm(segAddr as *CVoid, ALLOC_SEG_SIZE as CSize)
+		} else {
+			(*seg).prevSeg = 0
+			let oldHead = (*h).heads[sc]
+			(*seg).nextSeg = oldHead
+			if oldHead != 0 {
+				(*(oldHead as *AllocSegment)).prevSeg = segAddr
+			}
+			(*h).heads[sc] = segAddr
+		}
+	}
+}
+
+@NoGC
+unsafe fun AllocFreeCore(ptr: I64) {
+	if ptr == 0 {
+		return
+	}
+	unsafe {
+		if ((ptr as U64) & 0xFFFFu64) == 0u64 {
+			if *((ptr - 32) as *U64) == ALLOC_MAGIC_HUGE {
+				let vmBytes = *((ptr - 16) as *I64)
+				let vmBase = *((ptr - 8) as *I64)
+				NatOsFreeVm(vmBase as *CVoid, vmBytes as CSize)
+			}
+			return
+		}
+		let segAddr = ((ptr as U64) & ALLOC_SEG_MASK) as I64
+		let seg = segAddr as *AllocSegment
+		if (*seg).magic == ALLOC_MAGIC_LARGE {
+			NatOsFreeVm(segAddr as *CVoid, (*seg).vmBytes as CSize)
+			return
+		}
+		if (*seg).magic != ALLOC_MAGIC_SMALL {
+			return
+		}
+		let curHeap = gTlsAllocHeap
+		if curHeap != 0 && (*(curHeap as *AllocThreadHeap)).tid == (*seg).ownerTid {
+			*(ptr as *I64) = (*seg).localFree
+			(*seg).localFree = ptr
+			let uc = (*seg).usedCount - 1
+			(*seg).usedCount = uc
+			// Release completely empty non-head spare segment back to the OS.
+			if uc == 0 && (*(curHeap as *AllocThreadHeap)).heads[(*seg).sizeClass] != segAddr {
+				AllocReleaseEmptySpareSegment(curHeap, segAddr)
+			}
+			return
+		}
+		// Cross-thread free: single lock-free CAS push to owner segment's threadFree list.
+		var oldTf = LinNatAtomicLoadI64(&(*seg).threadFree)
+		for {
+			*(ptr as *I64) = oldTf
+			if LinNatAtomicCasI64(&(*seg).threadFree, oldTf, ptr) {
+				return
+			}
+			oldTf = LinNatAtomicLoadI64(&(*seg).threadFree)
+		}
+	}
+}
+
+@Weak
+@NoGC
+@Export("__lin_global_alloc")
+pub fun LinDefaultGlobalAlloc(size: I64, align: I64) -> ?*CVoid {
+	unsafe {
+		if size > 0 && size <= ALLOC_MAX_SMALL && align > 0 && align <= 16 && (align & align - 1) == 0 {
+			let heapAddr = gTlsAllocHeap
+			if heapAddr != 0 {
+				let sc = AllocSizeToClassFast(size)
+				let head = (*(heapAddr as *AllocThreadHeap)).heads[sc]
+				if head != 0 {
+					let seg = head as *AllocSegment
+					let lf = (*seg).localFree
+					if lf != 0 {
+						(*seg).localFree = *(lf as *I64)
+						(*seg).usedCount += 1
+						return .Some(lf as *CVoid)
+					}
+					let bn = (*seg).bumpNext
+					let bs = (*seg).blockSize
+					if bn + bs <= (*seg).bumpEnd {
+						(*seg).bumpNext = bn + bs
+						(*seg).usedCount += 1
+						return .Some((head + bn) as *CVoid)
+					}
+				}
+			}
+		}
+		let p = AllocCore(size, align, false)
+		if p == 0 {
+			return .None
+		}
+		.Some(p as *CVoid)
+	}
+}
+
+@Weak
+@NoGC
+@Export("__lin_global_alloc_zeroed")
+pub fun LinDefaultGlobalAllocZeroed(size: I64, align: I64) -> ?*CVoid {
+	let p = unsafe AllocCore(size, align, true)
+	if p == 0 {
+		return .None
+	}
+	.Some(p as *CVoid)
+}
+
+@Weak
+@NoGC
+@Export("__lin_global_realloc")
+pub fun LinDefaultGlobalRealloc(ptr: ?*CVoid, oldSize: I64, newSize: I64, align: I64) -> ?*CVoid {
+	let cur = match ptr {
+		.Some(p) => p as I64
+		.None => return LinDefaultGlobalAlloc(newSize, align)
+	}
+	if newSize < 0 || align <= 0 || (align & align - 1) != 0 {
+		return .None
+	}
+	if newSize == 0 {
+		unsafe AllocFreeCore(cur)
+		return .None
+	}
+	let oldCap = unsafe AllocUsableSize(cur)
+	if oldCap > 0 && newSize <= oldCap && (cur & align - 1) == 0 {
+		return .Some(cur as *CVoid)
+	}
+	let next = unsafe AllocCore(newSize, align, false)
+	if next == 0 {
+		return .None
+	}
+	let copyLim = if oldSize > 0 && oldSize < oldCap {
+		oldSize
+	} else {
+		oldCap
+	}
+	let copyN = if copyLim < newSize { copyLim } else { newSize }
+	if copyN > 0 {
+		unsafe AllocCopyBytes(next, cur, copyN)
+	}
+	unsafe AllocFreeCore(cur)
+	.Some(next as *CVoid)
+}
+
+@Weak
+@NoGC
+@Export("__lin_global_free")
+pub fun LinDefaultGlobalFree(ptr: *CVoid, size: I64, align: I64) {
+	_ = size
+	_ = align
+	unsafe {
+		let p = ptr as I64
+		if p != 0 && ((p as U64) & 0xFFFFu64) != 0u64 {
+			let segAddr = ((p as U64) & ALLOC_SEG_MASK) as I64
+			let seg = segAddr as *AllocSegment
+			if (*seg).magic == ALLOC_MAGIC_SMALL {
+				let curHeap = gTlsAllocHeap
+				if curHeap != 0 && (*(curHeap as *AllocThreadHeap)).tid == (*seg).ownerTid {
+					*(p as *I64) = (*seg).localFree
+					(*seg).localFree = p
+					let uc = (*seg).usedCount - 1
+					(*seg).usedCount = uc
+					if uc != 0 || (*(curHeap as *AllocThreadHeap)).heads[(*seg).sizeClass] == segAddr {
+						return
+					}
+					AllocReleaseEmptySpareSegment(curHeap, segAddr)
+					return
+				}
+			}
+		}
+		AllocFreeCore(p)
+	}
+}

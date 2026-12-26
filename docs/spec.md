@@ -786,6 +786,7 @@ AttrArg  = [ ident ":" ] Expr .
 | `@Embed(path: String, optional: Bool = false)` | `Const` | 否 | 编译期资源嵌入（`SEM065`） |
 | `@BuildParam(name: String)` | `Const` | 否 | 编译期参数注入（`CLI -P/--param` > `lin.toml [params]` > 代码默认值；省略 `=` 时必填，`SEM065`） |
 | `@Suppress(codes: Slice[String])` | `Struct`, `Enum`, `Trait`, `Def`, `Func`, `Method`, `Const`, `GlobalVar`, `TypeAlias`（及 `@file:`） | **是** | 局部抑制指定警告码（仅接受 Warning 级诊断码如 `WARN001`–`WARN006`、`AUD005`，传 Error 码或未知码报 `SEM047`） |
+| `@GlobalAllocator` | `GlobalVar` | 否 | 指定全局非托管分配器（类型须实现 `core.alloc.Allocator` 且方法全为 `@NoGC`，最多声明一处，`SEM064`；链接期以强符号覆写默认 `@Weak` 实现） |
 | `@When(cond: Bool)` | `Struct`, `Enum`, `Trait`, `Def`, `Func`, `Method`, `Const`, `GlobalVar`, `TypeAlias`（及 `@file:`） | **是** | 条件编译剪枝 |
 | `@ReprC` | `Struct`, `Enum` | 否 | C ABI 兼容布局（`SEM042`） |
 | `@Intrinsic` | `Struct`, `Enum`, `Func`, `Method` | 否 | 编译器内建声明，仅限 `core`/`std`（`SEM078`） |

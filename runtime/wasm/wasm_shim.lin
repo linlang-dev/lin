@@ -1295,3 +1295,199 @@ pub fun WasmTaskJoinVal(t: *WasmTask, outRes: *CVoid) {
 		}
 	}
 }
+
+// --- Default @Weak global allocator for WASM32/JS (coalescing free-list over wasm_alloc) ---
+
+const WASM_GA_HDR: I64 = 16
+const WASM_GA_MIN_BLK: I64 = 32
+const WASM_GA_FLAG_USED: I64 = 1
+const WASM_GA_FLAG_REDIR: I64 = 2
+
+unsafe var gWasmGaFreeHead: I64 = 0
+
+@NoGC
+fun WasmGaAlignUp(v: I64, a: I64) -> I64 {
+	let m = a - 1
+	v + m & ~m
+}
+
+@NoGC
+unsafe fun WasmGaResolveHdr(ptr: I64) -> I64 {
+	unsafe {
+		let h = (ptr - WASM_GA_HDR) as *I64
+		if (h[0] & WASM_GA_FLAG_REDIR) != 0 {
+			return h[1]
+		}
+		ptr - WASM_GA_HDR
+	}
+}
+
+@NoGC
+unsafe fun WasmGaInsertFree(blk: I64, sz: I64) {
+	unsafe {
+		let h = blk as *I64
+		h[0] = sz & ~15
+		h[1] = 0
+		*((blk + WASM_GA_HDR) as *I64) = gWasmGaFreeHead
+		gWasmGaFreeHead = blk
+	}
+}
+
+@NoGC
+unsafe fun WasmGaAllocCore(size: I64, align: I64) -> I64 {
+	if size < 0 || align <= 0 || (align & align - 1) != 0 {
+		return 0
+	}
+	let effSize = if size > 0 { size } else { 1 }
+	let effAlign = if align > 16 { align } else { 16 }
+	let need = WasmGaAlignUp(WASM_GA_HDR + effSize, 16)
+	let minNeed = if need < WASM_GA_MIN_BLK {
+		WASM_GA_MIN_BLK
+	} else {
+		need
+	}
+	unsafe {
+		var prev: I64 = 0
+		var cur = gWasmGaFreeHead
+		for cur != 0 {
+			let ch = cur as *I64
+			let csz = ch[0] & ~15
+			let nxt = *((cur + WASM_GA_HDR) as *I64)
+			let payloadCand = cur + WASM_GA_HDR
+			let payloadAl = WasmGaAlignUp(payloadCand, effAlign)
+			let reqWithPad = payloadAl - cur + effSize
+			let effReq = WasmGaAlignUp(reqWithPad, 16)
+			let finalReq = if effReq < minNeed { minNeed } else { effReq }
+			if csz >= finalReq {
+				// Remove from free list
+				if prev == 0 {
+					gWasmGaFreeHead = nxt
+				} else {
+					*((prev + WASM_GA_HDR) as *I64) = nxt
+				}
+				let rem = csz - finalReq
+				if rem >= WASM_GA_MIN_BLK && payloadAl == payloadCand {
+					ch[0] = finalReq | WASM_GA_FLAG_USED
+					ch[1] = 0
+					WasmGaInsertFree(cur + finalReq, rem)
+				} else {
+					ch[0] = csz | WASM_GA_FLAG_USED
+					ch[1] = 0
+				}
+				if payloadAl != payloadCand {
+					let rh = (payloadAl - WASM_GA_HDR) as *I64
+					rh[0] = WASM_GA_FLAG_REDIR
+					rh[1] = cur
+				}
+				return payloadAl
+			}
+			prev = cur
+			cur = nxt
+		}
+		// Allocate a fresh aligned chunk from wasm_alloc
+		let pad = if effAlign > 16 { effAlign } else { 0 }
+		let rawSz = WasmGaAlignUp(WASM_GA_HDR + effSize + pad, 16)
+		let allocSz = if rawSz < WASM_GA_MIN_BLK {
+			WASM_GA_MIN_BLK
+		} else {
+			rawSz
+		}
+		let raw = wasm_alloc(allocSz) as I64
+		if raw == 0 {
+			return 0
+		}
+		let payload = WasmGaAlignUp(raw + WASM_GA_HDR, effAlign)
+		let rh0 = raw as *I64
+		rh0[0] = allocSz | WASM_GA_FLAG_USED
+		rh0[1] = 0
+		if payload != raw + WASM_GA_HDR {
+			let rh = (payload - WASM_GA_HDR) as *I64
+			rh[0] = WASM_GA_FLAG_REDIR
+			rh[1] = raw
+		}
+		payload
+	}
+}
+
+@Weak
+@NoGC
+@Export("__lin_global_alloc")
+pub fun WasmGlobalAlloc(size: I64, align: I64) -> ?*CVoid {
+	let p = unsafe WasmGaAllocCore(size, align)
+	if p == 0 {
+		return .None
+	}
+	.Some(p as *CVoid)
+}
+
+@Weak
+@NoGC
+@Export("__lin_global_alloc_zeroed")
+pub fun WasmGlobalAllocZeroed(size: I64, align: I64) -> ?*CVoid {
+	let p = unsafe WasmGaAllocCore(size, align)
+	if p == 0 {
+		return .None
+	}
+	if size > 0 {
+		unsafe wasm_memset(p as *CVoid, 0 as I32, size)
+	}
+	.Some(p as *CVoid)
+}
+
+@Weak
+@NoGC
+@Export("__lin_global_realloc")
+pub fun WasmGlobalRealloc(ptr: ?*CVoid, oldSize: I64, newSize: I64, align: I64) -> ?*CVoid {
+	let cur = match ptr {
+		.Some(p) => p as I64
+		.None => return WasmGlobalAlloc(newSize, align)
+	}
+	if newSize < 0 || align <= 0 || (align & align - 1) != 0 {
+		return .None
+	}
+	if newSize == 0 {
+		unsafe WasmGlobalFree(cur as *CVoid, oldSize, align)
+		return .None
+	}
+	let blk = unsafe WasmGaResolveHdr(cur)
+	let curSz = unsafe (*(blk as *I64) & ~15)
+	let avail = curSz - (cur - blk)
+	if newSize <= avail && (cur & align - 1) == 0 {
+		return .Some(cur as *CVoid)
+	}
+	let next = unsafe WasmGaAllocCore(newSize, align)
+	if next == 0 {
+		return .None
+	}
+	let copyLim = if oldSize > 0 && oldSize < avail {
+		oldSize
+	} else {
+		avail
+	}
+	let copyN = if copyLim < newSize { copyLim } else { newSize }
+	if copyN > 0 {
+		unsafe wasm_memcpy(next as *CVoid, cur as *CVoid, copyN)
+	}
+	unsafe WasmGlobalFree(cur as *CVoid, oldSize, align)
+	.Some(next as *CVoid)
+}
+
+@Weak
+@NoGC
+@Export("__lin_global_free")
+pub fun WasmGlobalFree(ptr: *CVoid, size: I64, align: I64) {
+	_ = size
+	_ = align
+	if unsafe (ptr as I64 == 0) {
+		return
+	}
+	unsafe {
+		let blk = WasmGaResolveHdr(ptr as I64)
+		let h = blk as *I64
+		if (h[0] & WASM_GA_FLAG_USED) == 0 {
+			return
+		}
+		let sz = h[0] & ~15
+		WasmGaInsertFree(blk, sz)
+	}
+}

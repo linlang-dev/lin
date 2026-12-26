@@ -1,0 +1,189 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
+
+import std.fs
+import std.process
+import std.testing
+import diag
+import target
+import manifest
+import sem
+import ir
+import driver
+
+fun GaHasCode(diags: List[diag.Diagnostic], code: String) -> Bool {
+	for d in diags {
+		if d.code.Code() == code {
+			return true
+		}
+	}
+	false
+}
+
+fun GaSummary(diags: List[diag.Diagnostic]) -> String {
+	let sb = StringBuilder.New()
+	for d in diags {
+		sb.Append(d.FormatPlain())
+		sb.Append("\n")
+	}
+	sb.Build()
+}
+
+@Test
+fun TestGlobalAllocatorSemDiagnosticsAndAudit(t: ^testing.Test) {
+	let spec = target.HostTargetSpec()
+	let sess = ir.NewCompileSessionForTarget(spec.OsName(), spec.ArchName())
+	let ds = driver.NewDiagSession(false)
+
+	// 1. Duplicate, non-Allocator, and @ThreadLocal/@Extern errors
+	let badDir = t.TempDir() + "/ga_bad"
+	_ = fs.EnsureDir(badDir)
+	let badSrc = """
+		import core.alloc
+		import core.atomic
+
+		struct NotAnAlloc {
+			x: atomic.AtomicI64
+		}
+
+		@GlobalAllocator
+		let A1: NotAnAlloc = NotAnAlloc{ x: atomic.AtomicI64.New(0) }
+
+		@GlobalAllocator
+		@ThreadLocal
+		unsafe var A2: alloc.Global = alloc.Global.New()
+
+		@GlobalAllocator
+		let A3: alloc.Global = alloc.Global.New()
+
+		pub fun Main() {
+			unsafe {
+				let p = alloc.TryAlloc[String](1)
+				_ = p
+				let bad = alloc.TryAllocUninit[String](1)
+				_ = bad
+			}
+		}
+		"""
+	let badPath = badDir + "/app.lin"
+	_ = fs.WriteText(badPath, badSrc)
+	let files = driver.LoadAndParseEntryWithStdForSession(badPath, badDir, [:], false, "", sess, ds)
+	let env = sem.BuildTypeEnvWithConfig(files, sess.SemBuildConfig())
+	env.CheckAll()
+	t.Assert(GaHasCode(env.errors, "SEM064"), GaSummary(env.errors))
+	t.Assert(GaHasCode(env.errors, "SEM041"), GaSummary(env.errors))
+
+	// 2. @audit.NoAlloc detects core.alloc.Global / TryAlloc
+	let audDir = t.TempDir() + "/ga_audit"
+	_ = fs.EnsureDir(audDir + "/src")
+	_ = fs.WriteText(audDir + "/lin.toml", #"[package]\#nname = "ga_aud"\#nentry = "src"\#n"#)
+	let audSrc = """
+		import core.alloc
+		import core.audit
+
+		@audit.NoAlloc
+		pub fun BadNoAlloc() {
+			unsafe {
+				if let .Some(p) = alloc.AllocBytes(32, 16) {
+					alloc.FreeBytes(p, 32, 16)
+				}
+			}
+		}
+
+		pub fun Main() {
+			BadNoAlloc()
+		}
+		"""
+	_ = fs.WriteText(audDir + "/src/main.lin", audSrc)
+	let aSess = ir.NewCompileSessionForTarget(spec.OsName(), spec.ArchName())
+	aSess.auditMode = true
+	let ctx = manifest.ResolveTargetContext(audDir)
+	let aFiles = driver.LoadAndParseEntryWithStdForSession(ctx.entry, ctx.projectDir, [:], false, "", aSess, ds)
+	let aRes = driver.RunProjectAudit(aFiles, ctx.manifest, spec, aSess, "")
+	t.Assert(GaHasCode(aRes.diagnostics, "AUD001"), GaSummary(aRes.diagnostics))
+}
+
+@Test
+fun TestGlobalAllocatorOverrideE2E(t: ^testing.Test) {
+	let dir = t.TempDir() + "/ga_e2e"
+	_ = fs.EnsureDir(dir + "/src")
+	_ = fs.WriteText(dir + "/lin.toml", #"[package]\#nname = "ga_e2e"\#nentry = "src"\#n"#)
+	let src = """
+		import core.alloc
+		import core.atomic
+		import core.ffi
+
+		struct CountingAlloc {
+			inner: alloc.FixedHeapAllocator
+			allocCount: atomic.I64
+			freeCount: atomic.I64
+		}
+
+		unsafe var gHeapBuf: Array[U8, 4096] = Array[U8, 4096].Zero()
+
+		@GlobalAllocator
+		unsafe var gAlloc: CountingAlloc = CountingAlloc{
+			inner: unsafe alloc.FixedHeapAllocator.FromPtr(gHeapBuf.AsPtr(), gHeapBuf.Len())
+			allocCount: atomic.I64.New(0)
+			freeCount: atomic.I64.New(0)
+		}
+
+		def CountingAlloc: alloc.Allocator {
+			@NoGC
+			pub unsafe fun Alloc(var self, size: I64, align: I64) -> ?*ffi.CVoid {
+				_ = self.allocCount.FetchAdd(1)
+				unsafe self.inner.Alloc(size, align)
+			}
+
+			@NoGC
+			pub unsafe fun Free(var self, ptr: *ffi.CVoid, size: I64, align: I64) {
+				_ = self.freeCount.FetchAdd(1)
+				unsafe self.inner.Free(ptr, size, align)
+			}
+		}
+
+		pub fun Main() {
+			unsafe {
+				let p = alloc.Alloc[I64](4)
+				p[0] = 11
+				p[3] = 31
+				let sum = p[0] + p[3]
+				alloc.Free(p)
+				let ac = gAlloc.allocCount.Load()
+				let fc = gAlloc.freeCount.Load()
+				Println(sum.ToString() + ":" + ac.ToString() + ":" + fc.ToString())
+			}
+		}
+		"""
+	_ = fs.WriteText(dir + "/src/main.lin", src)
+	let outExe = dir + "/ga_e2e" + target.HostTargetSpec().ExeSuffix()
+	let linExe = target.HostTargetSpec().ExeSuffix()
+	let selfExe = if linExe == ".exe" {
+		".lin/bin/lin.exe"
+	} else {
+		".lin/bin/lin"
+	}
+	var cmd = process.Command.New(selfExe)
+	cmd.Arg("build")
+	cmd.Arg(dir)
+	cmd.Arg("-o")
+	cmd.Arg(outExe)
+	match cmd.Output() {
+		.Ok(res) => {
+			t.Equal(res.status, 0, "build failed: " + res.stdout + "\n" + res.stderr)
+		}
+		.Err(e) => {
+			t.Fail("failed to spawn lin build: " + e.ToString())
+			return
+		}
+	}
+	var runCmd = process.Command.New(outExe)
+	match runCmd.Output() {
+		.Ok(rres) => {
+			t.Equal(rres.status, 0, "run failed: " + rres.stderr)
+			t.Equal(rres.stdout.Trim(), "42:1:1", "expected custom @GlobalAllocator to handle alloc/free")
+		}
+		.Err(e) => {
+			t.Fail("failed to run ga_e2e: " + e.ToString())
+		}
+	}
+}
