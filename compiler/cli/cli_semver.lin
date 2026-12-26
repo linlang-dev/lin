@@ -1,0 +1,325 @@
+@file:When(BuildTarget.HAS_THREADS)
+
+// `lin semver-check` subcommand: API breaking-change detection between semantic snapshots.
+
+import std.fs
+import std.process
+import manifest
+import target
+import sem
+import ir
+import tools
+import driver
+
+fun SemverNormSlashes(p: String) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	let n = p.Len()
+	for i < n {
+		let b = p.ByteAt(i)
+		if b == b'\\' {
+			sb.AppendByte(b'/')
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	var out = sb.Build()
+	for out.Len() > 1 && out.EndsWith("/") {
+		out = out.Slice(0, out.Len() - 1)
+	}
+	out
+}
+
+fun SemverFindLatestPrevTag(dir: String, curVer: String) -> String {
+	var cmd = process.Command.New("git")
+	cmd.Arg("-C")
+	cmd.Arg(dir)
+	cmd.Arg("tag")
+	cmd.Arg("--list")
+	let out = match cmd.Output() {
+		.Ok(r) => if r.status == 0 {
+			r.stdout
+		} else {
+			return ""
+		}
+		.Err(_) => return ""
+	}
+	var best = ""
+	for raw in out.Split("\n") {
+		let tag = raw.Trim()
+		if tag == "" || !manifest.IsValidSemVer(tag) {
+			continue
+		}
+		if curVer != "" && manifest.IsValidSemVer(curVer) {
+			match manifest.CompareSemVer(tag, curVer) {
+				.Some(c) => if c >= 0 {
+					continue
+				}
+				.None => continue
+			}
+		}
+		if best == "" {
+			best = tag
+		} else {
+			match manifest.CompareSemVer(tag, best) {
+				.Some(c) => if c > 0 {
+					best = tag
+				}
+				.None => {}
+			}
+		}
+	}
+	best
+}
+
+fun SemverCleanupWorktree(projDir: String, tmpDir: String) {
+	var rmCmd = process.Command.New("git")
+	rmCmd.Arg("-C")
+	rmCmd.Arg(projDir)
+	rmCmd.Arg("worktree")
+	rmCmd.Arg("remove")
+	rmCmd.Arg("--force")
+	rmCmd.Arg(tmpDir)
+	_ = rmCmd.Output()
+	_ = fs.RemoveAll(tmpDir)
+}
+
+fun SemverCaptureRevSnapshot(
+	selfExe: String,
+	projDir: String,
+	entry: String,
+	rev: String,
+	stdDirArg: String,
+) -> struct(Bool, String, String, String) {
+	let tmpRoot = projDir + "/.lin/tmp"
+	_ = fs.EnsureDir(tmpRoot)
+	let tmpDir = tmpRoot + "/semver_wt_" + (unsafe { main_now_nanos() }).ToString()
+
+	var addCmd = process.Command.New("git")
+	addCmd.Arg("-C")
+	addCmd.Arg(projDir)
+	addCmd.Arg("worktree")
+	addCmd.Arg("add")
+	addCmd.Arg("--detach")
+	addCmd.Arg(tmpDir)
+	addCmd.Arg(rev)
+	match addCmd.Output() {
+		.Ok(res) => {
+			if res.status != 0 {
+				_ = fs.RemoveAll(tmpDir)
+				let msg = if res.stderr.Trim() != "" {
+					res.stderr.Trim()
+				} else {
+					res.stdout.Trim()
+				}
+				return .(false, "", "", "failed to checkout git ref '" + rev + "': " + msg)
+			}
+		}
+		.Err(e) => {
+			_ = fs.RemoveAll(tmpDir)
+			return .(false, "", "", "failed to invoke git worktree add: " + e.ToString())
+		}
+	}
+	defer SemverCleanupWorktree(projDir, tmpDir)
+
+	let absProj = SemverNormSlashes(driver.CanonicalAbsPath(projDir))
+	let absEntry = SemverNormSlashes(driver.CanonicalAbsPath(entry))
+	var tmpEntry = tmpDir
+	if absEntry != absProj && absEntry.StartsWith(absProj + "/") {
+		let rel = absEntry.Slice(absProj.Len() + 1, absEntry.Len())
+		tmpEntry = tmpDir + "/" + rel
+	}
+
+	let revVer = if manifest.IsValidSemVer(rev) {
+		rev
+	} else {
+		manifest.LoadManifest(tmpDir).version
+	}
+
+	var inspCmd = process.Command.New(selfExe)
+	inspCmd.Arg("inspect")
+	inspCmd.Arg(tmpEntry)
+	inspCmd.Arg("--format")
+	inspCmd.Arg("json")
+	if stdDirArg != "" {
+		inspCmd.Arg("--std")
+		inspCmd.Arg(stdDirArg)
+	}
+	match inspCmd.Output() {
+		.Ok(res) => {
+			if res.status != 0 {
+				let msg = if res.stderr.Trim() != "" {
+					res.stderr.Trim()
+				} else {
+					res.stdout.Trim()
+				}
+				return .(false, "", revVer, "failed to inspect baseline ref '" + rev + "': " + msg)
+			}
+			.(true, res.stdout, revVer, "")
+		}
+		.Err(e) => .(false, "", revVer, "failed to run lin inspect on baseline ref '" + rev + "': " + e.ToString())
+	}
+}
+
+fun RunSemverCheckCmd(args: List[String], ds: ^driver.DiagSession) -> I64 {
+	var rawTarget = ""
+	var baselinePath = ""
+	var revArg = ""
+	var oldVer = ""
+	var newVer = ""
+	var stdDirArg = ""
+	var formatArg = "text"
+	var cliBare = false
+	let cliParams: Map[String, String] = [:]
+	let cliKeys: List[String] = []
+	var spec = target.HostTargetSpec()
+	var badTarget = ""
+
+	var i: I64 = 2
+	for i < args.Len() {
+		let .(bpNext, bpErr) = ParseBuildParamFlag(args, i, cliParams, cliKeys)
+		if bpErr != "" {
+			Println("lin semver-check: " + bpErr)
+			return 2
+		}
+		if bpNext > i {
+			i = bpNext
+			continue
+		}
+		if args[i] == "--baseline" && i + 1 < args.Len() {
+			baselinePath = args[i + 1]
+			i += 2
+		} else if args[i].StartsWith("--baseline=") {
+			baselinePath = args[i].Slice(11, args[i].Len())
+			i += 1
+		} else if args[i] == "--rev" && i + 1 < args.Len() {
+			revArg = args[i + 1]
+			i += 2
+		} else if args[i].StartsWith("--rev=") {
+			revArg = args[i].Slice(6, args[i].Len())
+			i += 1
+		} else if args[i] == "--old-version" && i + 1 < args.Len() {
+			oldVer = args[i + 1]
+			i += 2
+		} else if args[i].StartsWith("--old-version=") {
+			oldVer = args[i].Slice(14, args[i].Len())
+			i += 1
+		} else if args[i] == "--new-version" && i + 1 < args.Len() {
+			newVer = args[i + 1]
+			i += 2
+		} else if args[i].StartsWith("--new-version=") {
+			newVer = args[i].Slice(14, args[i].Len())
+			i += 1
+		} else if args[i] == "--std" && i + 1 < args.Len() {
+			stdDirArg = args[i + 1]
+			i += 2
+		} else if args[i] == "--format" && i + 1 < args.Len() {
+			formatArg = args[i + 1]
+			i += 2
+		} else if args[i].StartsWith("--format=") {
+			formatArg = args[i].Slice(9, args[i].Len())
+			i += 1
+		} else if args[i] == "--bare" {
+			cliBare = true
+			i += 1
+		} else if args[i] == "--target" && i + 1 < args.Len() {
+			if let .Some(parsed) = target.ParseTargetSpec(args[i + 1]) {
+				spec = parsed
+			} else if badTarget == "" {
+				badTarget = args[i + 1]
+			}
+			i += 2
+		} else if args[i].StartsWith("-") {
+			Println("lin semver-check: unknown option '" + args[i] + "'")
+			return 2
+		} else if rawTarget == "" {
+			rawTarget = args[i]
+			i += 1
+		} else {
+			Println("lin semver-check: unexpected argument '" + args[i] + "'")
+			return 2
+		}
+	}
+
+	if formatArg != "text" && formatArg != "json" {
+		Println("lin semver-check: unsupported --format " + formatArg + " (supported: text, json)")
+		return 2
+	}
+	if badTarget != "" {
+		Println("lin semver-check: unsupported --target " + badTarget)
+		return 2
+	}
+
+	let ctx = manifest.ResolveTargetContext(rawTarget)
+	if ctx.entry == "" {
+		Println("lin semver-check: no input file or lin.toml found for target '" + rawTarget + "'")
+		return 2
+	}
+	if newVer == "" && ctx.manifest.version != "" {
+		newVer = ctx.manifest.version
+	}
+
+	var oldJson = ""
+	if baselinePath != "" {
+		match fs.ReadText(baselinePath) {
+			.Ok(s) => oldJson = s
+			.Err(e) => {
+				Println("lin semver-check: cannot read baseline '" + baselinePath + "': " + e.ToString())
+				return 2
+			}
+		}
+	} else {
+		var effRev = revArg
+		if effRev == "" {
+			effRev = SemverFindLatestPrevTag(ctx.projectDir, newVer)
+		}
+		if effRev == "" {
+			Println("lin semver-check: missing baseline (pass --baseline <snapshot.json> or --rev <git-ref>)")
+			return 2
+		}
+		let selfExe = driver.ResolveSelfExecPath(args[0])
+		let .(okCap, capJson, capVer, capErr) = SemverCaptureRevSnapshot(selfExe, ctx.projectDir, ctx.entry, effRev, stdDirArg)
+		if !okCap {
+			Println("lin semver-check: " + capErr)
+			return 2
+		}
+		oldJson = capJson
+		if oldVer == "" {
+			oldVer = capVer
+		}
+	}
+
+	let effBare = cliBare || spec.IsBareTarget()
+	let deps = driver.MergePreGenDeps(ctx, driver.RequireManifestDepsWithDiag(ctx.projectDir, ctx.manifest, spec, ds))
+	let sess = ir.NewCompileSessionForTarget(spec.OsName(), spec.ArchName())
+	sess.bareMode = effBare
+	ir.MergeBuildParams(sess, ctx.manifest.params, cliParams, cliKeys)
+	let files = driver.LoadAndParseEntryWithStdForSession(ctx.entry, ctx.projectDir, deps, false, stdDirArg, sess, ds)
+	let env = sem.BuildTypeEnvWithConfig(files, sess.SemBuildConfig())
+	env.CheckAll()
+	if env.errors.Len() > 0 {
+		for e in env.errors {
+			driver.PrintRichDiagTo(ds, e, files)
+		}
+		return 1
+	}
+
+	let newJson = tools.BuildSemanticSnapshotJson(files, env, ctx.projectDir)
+	let report = tools.DiffSemanticSnapshots(oldJson, newJson)
+	if report.parseError != "" {
+		if formatArg == "json" {
+			Println(tools.FormatSemverDiffJson(report, oldVer, newVer, false, report.parseError))
+		} else {
+			Println(tools.FormatSemverDiffText(report, oldVer, newVer, report.parseError))
+		}
+		return 2
+	}
+	let .(ok, verdictMsg) = tools.CheckSemverBumpAllowed(oldVer, newVer, report.breaking.Len() > 0, report.minor.Len() > 0)
+	if formatArg == "json" {
+		Println(tools.FormatSemverDiffJson(report, oldVer, newVer, ok, verdictMsg))
+	} else {
+		Println(tools.FormatSemverDiffText(report, oldVer, newVer, verdictMsg))
+	}
+	if ok { 0 } else { 1 }
+}
