@@ -1,0 +1,319 @@
+//! Unix Domain Socket stream and listener (`AF_UNIX`, `SOCK_STREAM`) backed by the runtime async Netpoller.
+
+@file:When(BuildTarget.HAS_NET)
+
+import core.atomic
+import core.ffi
+import std.fs
+import std.io
+import std.time
+
+/// Configuration options for `UnixListener.ListenWith`.
+pub struct UnixListenOptions {
+	pub backlog: I64 = 128
+	pub unlinkOnClose: Bool = true
+}
+
+/// A connected Unix Domain Socket stream backed by the runtime async Netpoller.
+pub struct UnixStream {
+	inner: ^SocketInner
+	localPath: String
+	peerPath: String
+}
+
+fun OpenAcceptedUnixStream(fd: I64, localHint: String) -> UnixStream ! io.IoError {
+	var fdOwned = fd
+	defer {
+		if fdOwned != -1 {
+			RawClose(fdOwned)
+		}
+	}
+	let pd = RawOpenStreamPoll(fdOwned)
+	if pd == .None {
+		return .Err(io.IoError.New(.Other, "net: failed to register unix stream"))
+	}
+	let localPath = RawUnixLocalAddr(fdOwned) ?? localHint
+	let peerPath = RawUnixPeerAddr(fdOwned) ?? ""
+	let inner = NewSocketInner(
+		fdOwned,
+		pd,
+		SocketAddr.New(IpAddr.UnspecifiedV4(), 0u16),
+		.None,
+		false,
+		true,
+	)
+	fdOwned = -1
+	.Ok(UnixStream{ inner: inner; localPath: localPath; peerPath: peerPath })
+}
+
+def UnixStream {
+	/// Connects to a Unix Domain Socket listening at `path`.
+	pub fun Connect(path: String) -> UnixStream ! io.IoError {
+		UnixStream.ConnectTimeout(path, time.Duration.Zero())
+	}
+
+	/// Connects to a Unix Domain Socket listening at `path` with an explicit timeout.
+	pub fun ConnectTimeout(path: String, timeout: time.Duration) -> UnixStream ! io.IoError {
+		if !EnsureNetInit() {
+			return .Err(io.IoError.New(.Other, "net: network initialization failed"))
+		}
+		var sa = SockAddrStorage{ raw: Array[U64, 16].Zero() }
+		let saLen = try EncodeUnixAddr(path, unsafe &sa)
+		var fdOwned = RawUnixSocket()
+		if fdOwned == -1 {
+			return .Err(io.IoError.New(.Other, "net: failed to create unix socket"))
+		}
+		defer {
+			if fdOwned != -1 {
+				RawClose(fdOwned)
+			}
+		}
+		var pd: ?*ffi.CVoid = .None
+		let rc = RawConnectUnix(fdOwned, unsafe &sa as *ffi.CVoid, saLen, timeout, unsafe &pd)
+		if rc != 0 {
+			return .Err(MapNetRcToIoError(rc, "unix connect timed out", "unix connect failed"))
+		}
+		let localPath = RawUnixLocalAddr(fdOwned) ?? ""
+		let peerPath = RawUnixPeerAddr(fdOwned) ?? path
+		let inner = NewSocketInner(
+			fdOwned,
+			pd,
+			SocketAddr.New(IpAddr.UnspecifiedV4(), 0u16),
+			.None,
+			false,
+			true,
+		)
+		fdOwned = -1
+		.Ok(UnixStream{ inner: inner; localPath: localPath; peerPath: peerPath })
+	}
+
+	/// Sets the receive timeout (`Duration.Zero()` or negative disables the timeout).
+	pub fun SetReadTimeout(var self, d: time.Duration) {
+		(*self.inner).readTimeoutNs.Store(DurationToTimeoutNs(d))
+	}
+
+	/// Sets the send timeout (`Duration.Zero()` or negative disables the timeout).
+	pub fun SetWriteTimeout(var self, d: time.Duration) {
+		(*self.inner).writeTimeoutNs.Store(DurationToTimeoutNs(d))
+	}
+
+	/// Shuts down the read, write, or both halves of this Unix socket connection.
+	pub fun Shutdown(var self, how: ShutdownHow) -> Unit ! io.IoError {
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: socket is closed"))
+		}
+		defer {
+			ReleaseSocketIo(self.inner)
+		}
+		let rc = RawShutdown(ioh.0, how)
+		if rc != 0 {
+			return .Err(MapNetRcToIoError(rc, "unix shutdown timed out", "unix shutdown failed"))
+		}
+		.Ok(.())
+	}
+
+	/// Returns the local socket path (empty string for unnamed sockets).
+	pub fun LocalAddr(self) -> String ! io.IoError {
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: socket is closed"))
+		}
+		defer {
+			ReleaseSocketIo(self.inner)
+		}
+		match RawUnixLocalAddr(ioh.0) {
+			.Some(p) => .Ok(p)
+			.None => .Ok(self.localPath)
+		}
+	}
+
+	/// Returns the peer socket path (empty string if unnamed).
+	pub fun PeerAddr(self) -> String ! io.IoError {
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: socket is closed"))
+		}
+		defer {
+			ReleaseSocketIo(self.inner)
+		}
+		match RawUnixPeerAddr(ioh.0) {
+			.Some(p) => .Ok(p)
+			.None => .Ok(self.peerPath)
+		}
+	}
+}
+
+def UnixStream: io.Reader, io.Writer, Close {
+	/// Reads up to `max` bytes directly into `buf` (`0` on clean EOF or `max == 0`).
+	pub fun Read(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		if max < 0 {
+			return .Err(io.IoError.New(.InvalidInput, "net: negative read limit"))
+		}
+		if max == 0 {
+			return .Ok(0)
+		}
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: socket is closed"))
+		}
+		let cap = if max > 65536 { 65536 } else { max }
+		buf.Reserve(cap)
+		let oldLen = buf.Len()
+		let timeoutNs = (*self.inner).readTimeoutNs.Load()
+		let got = fixed (buf) {
+			RawRecv(ioh.0, ioh.1, unsafe (buf.AsPtr() + oldLen), cap, timeoutNs)
+		}
+		ReleaseSocketIo(self.inner)
+		if got < 0 {
+			return .Err(MapNetRcToIoError(got, "unix recv timed out", "unix recv failed"))
+		}
+		if got > 0 {
+			unsafe buf.SetLen(oldLen + got)
+		}
+		.Ok(got)
+	}
+
+	/// Zero-copy write of `data` directly to the Unix socket, returning bytes written.
+	pub fun Write(var self, data: Slice[U8]) -> I64 ! io.IoError {
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: socket is closed"))
+		}
+		let n = data.Len()
+		if n == 0 {
+			ReleaseSocketIo(self.inner)
+			return .Ok(0)
+		}
+		let timeoutNs = (*self.inner).writeTimeoutNs.Load()
+		let sent = fixed (data) { RawSend(ioh.0, ioh.1, unsafe data.AsPtr(), n, timeoutNs) }
+		ReleaseSocketIo(self.inner)
+		if sent < 0 {
+			return .Err(MapNetRcToIoError(sent, "unix send timed out", "unix send failed"))
+		}
+		.Ok(sent)
+	}
+
+	/// Closes the Unix stream and releases its Netpoller descriptor (idempotent).
+	pub fun Close(var self) {
+		CloseSocketInner(self.inner)
+	}
+}
+
+/// A Unix Domain Socket server listening for incoming `UnixStream` connections.
+pub struct UnixListener {
+	inner: ^SocketInner
+	path: String
+	unlinkOnClose: ^atomic.Bool
+	unlinked: ^atomic.Bool
+}
+
+def UnixListener {
+	/// Binds and listens on filesystem socket `path` with default `UnixListenOptions` (`unlinkOnClose: true`).
+	pub fun Listen(path: String) -> UnixListener ! io.IoError {
+		UnixListener.ListenWith(path, UnixListenOptions{})
+	}
+
+	/// Binds and listens on filesystem socket `path` with explicit `UnixListenOptions`.
+	pub fun ListenWith(path: String, opts: UnixListenOptions) -> UnixListener ! io.IoError {
+		if !EnsureNetInit() {
+			return .Err(io.IoError.New(.Other, "net: network initialization failed"))
+		}
+		if opts.backlog <= 0 {
+			return .Err(io.IoError.New(.InvalidInput, "net: listener backlog must be positive"))
+		}
+		var sa = SockAddrStorage{ raw: Array[U64, 16].Zero() }
+		let saLen = try EncodeUnixAddr(path, unsafe &sa)
+		var fdOwned = RawUnixSocket()
+		if fdOwned == -1 {
+			return .Err(io.IoError.New(.Other, "net: failed to create unix socket"))
+		}
+		defer {
+			if fdOwned != -1 {
+				RawClose(fdOwned)
+			}
+		}
+		let brc = RawBind(fdOwned, unsafe &sa as *ffi.CVoid, saLen)
+		if brc != 0 {
+			return .Err(MapNetRcToIoError(brc, "unix bind timed out", "unix bind failed"))
+		}
+		var boundOwned = true
+		defer {
+			if boundOwned && fdOwned != -1 {
+				RawClose(fdOwned)
+				fdOwned = -1
+				_ = fs.Remove(path)
+			}
+		}
+		let lrc = RawListen(fdOwned, opts.backlog)
+		if lrc != 0 {
+			return .Err(MapNetRcToIoError(lrc, "unix listen timed out", "unix listen failed"))
+		}
+		let pd = RawOpenListenerPoll(fdOwned)
+		if pd == .None {
+			return .Err(io.IoError.New(.Other, "net: failed to register unix listener"))
+		}
+		let inner = NewSocketInner(
+			fdOwned,
+			pd,
+			SocketAddr.New(IpAddr.UnspecifiedV4(), 0u16),
+			.None,
+			false,
+			false,
+		)
+		fdOwned = -1
+		boundOwned = false
+		.Ok(UnixListener{
+			inner: inner
+			path: path
+			unlinkOnClose: box atomic.Bool.New(opts.unlinkOnClose)
+			unlinked: box atomic.Bool.New(false)
+		})
+	}
+
+	/// Controls whether `Close()` unlinks the socket file path (default `true`).
+	pub fun SetUnlinkOnClose(var self, enabled: Bool) {
+		(*self.unlinkOnClose).Store(enabled)
+	}
+
+	/// Returns the bound filesystem socket path.
+	pub fun LocalAddr(self) -> String ! io.IoError {
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: unix listener is closed"))
+		}
+		defer {
+			ReleaseSocketIo(self.inner)
+		}
+		match RawUnixLocalAddr(ioh.0) {
+			.Some(p) => if p.Len() > 0 { .Ok(p) } else { .Ok(self.path) }
+			.None => .Ok(self.path)
+		}
+	}
+
+	/// Accepts the next incoming Unix Domain Socket connection, parking the coroutine until ready.
+	pub fun Accept(self) -> UnixStream ! io.IoError {
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: unix listener is closed"))
+		}
+		defer {
+			ReleaseSocketIo(self.inner)
+		}
+		let client = RawAcceptUnix(ioh.0, ioh.1)
+		if client < 0 {
+			return .Err(MapNetRcToIoError(client, "unix accept timed out", "unix accept failed"))
+		}
+		OpenAcceptedUnixStream(client, self.path)
+	}
+}
+
+def UnixListener: Close {
+	/// Closes the underlying OS socket descriptor and unlinks the socket file if `unlinkOnClose` is enabled (idempotent).
+	pub fun Close(var self) {
+		CloseSocketInner(self.inner)
+		if (*self.unlinkOnClose).Load() && (*self.unlinked).CompareExchange(false, true) {
+			_ = fs.Remove(self.path)
+		}
+	}
+}

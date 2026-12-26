@@ -1,6 +1,7 @@
 @file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
 
 import std.bytes
+import std.fs
 import std.io
 import std.testing
 import std.time
@@ -1108,4 +1109,201 @@ fun TestIssue90ConcurrentTcpReadNoSpuriousTimeout(t: ^testing.Test) {
 	_ = gcTask.Join()
 	t.Equal(cliBad, 0, "issue #90: client TcpStream.Read with readTimeoutNs==0 must not spuriously time out")
 	t.Equal(srvBad, 0, "issue #90: server TcpStream.Read with readTimeoutNs==0 must not spuriously time out")
+}
+
+@Test
+fun TestUnixDomainSocketEchoTimeoutAndUnlink(t: ^testing.Test) {
+	// 1. Invalid path checks
+	match UnixListener.Listen("") {
+		.Ok(l0) => {
+			var l = l0
+			l.Close()
+			t.Error("empty unix path must fail")
+		}
+		.Err(e) => t.Assert(e.kind == .InvalidInput)
+	}
+	match UnixStream.Connect("bad\0path.sock") {
+		.Ok(s0) => {
+			var s = s0
+			s.Close()
+			t.Error("NUL unix path must fail")
+		}
+		.Err(e) => t.Assert(e.kind == .InvalidInput)
+	}
+	let longSb = StringBuilder.WithCapacity(120)
+	var li = 0
+	for li < 120 {
+		longSb.AppendByte(b'a')
+		li += 1
+	}
+	match UnixListener.Listen(longSb.Build()) {
+		.Ok(l0) => {
+			var l = l0
+			l.Close()
+			t.Error("overlong unix path must fail")
+		}
+		.Err(e) => t.Assert(e.kind == .InvalidInput)
+	}
+
+	// 2. Echo + concurrent clients + Shutdown(.Write) EOF + default unlinkOnClose=true
+	let dir = t.TempDir()
+	let sockPath = dir + "/echo.sock"
+	_ = fs.Remove(sockPath)
+	var ln = match UnixListener.Listen(sockPath) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("UnixListener.Listen failed: " + e.ToString())
+			return
+		}
+	}
+	let local = t.AssertOk(ln.LocalAddr())
+	t.Assert(local.Len() > 0)
+	t.Assert(fs.Exists(sockPath), "unix socket file must exist after Listen")
+
+	let nClients: I64 = 4
+	let srvTask = spawn {
+		var okCnt: I64 = 0
+		var i: I64 = 0
+		for i < nClients {
+			let s = match ln.Accept() {
+				.Ok(c) => c
+				.Err(_) => break
+			}
+			let worker = spawn {
+				var conn = s
+				defer {
+					conn.Close()
+				}
+				let buf: List[U8] = []
+				for true {
+					buf.Clear()
+					match conn.Read(buf, 4096) {
+						.Ok(n) => {
+							if n == 0 {
+								return 1
+							}
+							match io.WriteAll[UnixStream](var conn, buf[0..n]) {
+								.Ok(_) => {}
+								.Err(_) => return 0
+							}
+						}
+						.Err(_) => return 0
+					}
+				}
+				1
+			}
+			okCnt += worker.Join()
+			i += 1
+		}
+		okCnt
+	}
+
+	let cliTasks: List[Task[Bool]] = []
+	var ci: I64 = 0
+	for ci < nClients {
+		let idx = ci
+		cliTasks.Push(spawn {
+			var cli = match UnixStream.Connect(sockPath) {
+				.Ok(s) => s
+				.Err(_) => return false
+			}
+			defer {
+				cli.Close()
+			}
+			let msg = "unix-ipc-msg-" + idx.ToString()
+			let msgBytes = msg.Bytes()
+			match io.WriteAll[UnixStream](var cli, msgBytes) {
+				.Ok(_) => {}
+				.Err(_) => return false
+			}
+			match cli.Shutdown(.Write) {
+				.Ok(_) => {}
+				.Err(_) => return false
+			}
+			let rx: List[U8] = []
+			for true {
+				match cli.Read(rx, 4096) {
+					.Ok(n) => {
+						if n == 0 {
+							break
+						}
+					}
+					.Err(_) => return false
+				}
+			}
+			String.FromBytes(rx.AsSlice()) == msg
+		})
+		ci += 1
+	}
+
+	var cliOk: I64 = 0
+	for ct in cliTasks {
+		if ct.Join() {
+			cliOk += 1
+		}
+	}
+	t.Equal(cliOk, nClients)
+	t.Equal(srvTask.Join(), nClients)
+
+	ln.Close()
+	t.Assert(!fs.Exists(sockPath), "UnixListener.Close with default unlinkOnClose=true must remove socket file")
+
+	// 3. Read timeout returns TimedOut + closing listener wakes blocked Accept()
+	let sockPath2 = dir + "/keep.sock"
+	_ = fs.Remove(sockPath2)
+	var ln2 = match UnixListener.ListenWith(sockPath2, UnixListenOptions{ backlog: 16; unlinkOnClose: false }) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("UnixListener.ListenWith failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		ln2.Close()
+		_ = fs.Remove(sockPath2)
+	}
+	let acceptTask = spawn {
+		match ln2.Accept() {
+			.Ok(s0) => {
+				var s = s0
+				s.SetReadTimeout(time.Duration.FromMillis(80))
+				let buf: List[U8] = []
+				let timedOut = match s.Read(buf, 64) {
+					.Ok(_) => false
+					.Err(e) => e.kind == .TimedOut
+				}
+				s.Close()
+				timedOut
+			}
+			.Err(_) => false
+		}
+	}
+	var cli2 = t.AssertOk(UnixStream.Connect(sockPath2))
+	t.Assert(acceptTask.Join(), "UnixStream.Read must time out with TimedOut")
+	cli2.Close()
+
+	// Closing listener wakes blocked Accept()
+	let blockedAccept = spawn {
+		match ln2.Accept() {
+			.Ok(s0) => {
+				var s = s0
+				s.Close()
+				false
+			}
+			.Err(_) => true
+		}
+	}
+	time.SleepMillis(30)
+	ln2.Close()
+	t.Assert(blockedAccept.Join(), "closing UnixListener must wake blocked Accept()")
+	t.Assert(fs.Exists(sockPath2), "unlinkOnClose=false must keep socket file after Close()")
+
+	// Test SetUnlinkOnClose toggle
+	let sockPath3 = dir + "/toggle.sock"
+	_ = fs.Remove(sockPath3)
+	var ln3 = t.AssertOk(UnixListener.Listen(sockPath3))
+	ln3.SetUnlinkOnClose(false)
+	ln3.Close()
+	t.Assert(fs.Exists(sockPath3), "SetUnlinkOnClose(false) must keep socket file")
+	_ = fs.Remove(sockPath3)
 }

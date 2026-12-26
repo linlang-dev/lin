@@ -6,7 +6,9 @@
 
 @file:When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS)
 
+import core.atomic
 import std.io
+import std.runtime
 
 fun HasNulByte(s: String) -> Bool {
 	var i: I64 = 0
@@ -85,6 +87,430 @@ fun ValidateCommand(
 	.Ok(.())
 }
 
+/// Describes what to do with a standard I/O stream for a child process.
+pub enum Stdio {
+	Inherit
+	Piped
+	Null
+}
+
+struct PipeInner {
+	pub fd: atomic.I64
+}
+
+fun NewPipeInner(fd: I64) -> ^PipeInner {
+	box PipeInner{ fd: atomic.I64.New(fd) }
+}
+
+fun ClosePipeInner(inner: ^PipeInner) {
+	let fd = (*inner).fd.Swap(-1)
+	if fd != -1 {
+		PlatformClosePipe(fd)
+	}
+}
+
+fun ReadRawPipeAll(inner: ^PipeInner) -> String {
+	defer {
+		ClosePipeInner(inner)
+	}
+	let out: List[U8] = []
+	for true {
+		let fd = (*inner).fd.Load()
+		if fd == -1 {
+			break
+		}
+		let oldLen = out.Len()
+		out.Reserve(4096)
+		let gotRes = fixed (out) {
+			PlatformReadPipe(fd, unsafe (out.AsPtr() + oldLen), 4096)
+		}
+		match gotRes {
+			.Ok(got) => {
+				if got <= 0 {
+					break
+				}
+				unsafe {
+					out.SetLen(oldLen + got)
+				}
+			}
+			.Err(_) => break
+		}
+	}
+	if out.IsEmpty() {
+		return ""
+	}
+	String.FromBytes(out.AsSlice())
+}
+
+/// Handle to a child process's standard input pipe.
+pub struct ChildStdin {
+	inner: ^PipeInner
+}
+
+def ChildStdin: io.Writer, Close {
+	/// Writes bytes to the child process's stdin pipe.
+	pub fun Write(var self, data: Slice[U8]) -> I64 ! io.IoError {
+		let n = data.Len()
+		if n == 0 {
+			return .Ok(0)
+		}
+		let fd = (*self.inner).fd.Load()
+		if fd == -1 {
+			return .Err(io.IoError.New(.BrokenPipe, "process: stdin pipe is closed"))
+		}
+		fixed (data) {
+			PlatformWritePipe(fd, unsafe data.AsPtr(), n)
+		}
+	}
+
+	/// Closes the stdin pipe (signaling EOF to the child process). Idempotent.
+	pub fun Close(var self) {
+		ClosePipeInner(self.inner)
+	}
+}
+
+/// Handle to a child process's standard output pipe.
+pub struct ChildStdout {
+	inner: ^PipeInner
+}
+
+def ChildStdout: io.Reader, Close {
+	/// Reads up to `max` bytes from the child process's stdout pipe (`0` on EOF).
+	pub fun Read(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		if max < 0 {
+			return .Err(io.IoError.New(.InvalidInput, "process: negative read limit"))
+		}
+		if max == 0 {
+			return .Ok(0)
+		}
+		let fd = (*self.inner).fd.Load()
+		if fd == -1 {
+			return .Ok(0)
+		}
+		let cap = if max > 65536 { 65536 } else { max }
+		buf.Reserve(cap)
+		let oldLen = buf.Len()
+		let got = try fixed (buf) {
+			PlatformReadPipe(fd, unsafe (buf.AsPtr() + oldLen), cap)
+		}
+		if got > 0 {
+			unsafe {
+				buf.SetLen(oldLen + got)
+			}
+		}
+		.Ok(got)
+	}
+
+	/// Closes the stdout pipe (idempotent).
+	pub fun Close(var self) {
+		ClosePipeInner(self.inner)
+	}
+}
+
+/// Handle to a child process's standard error pipe.
+pub struct ChildStderr {
+	inner: ^PipeInner
+}
+
+def ChildStderr: io.Reader, Close {
+	/// Reads up to `max` bytes from the child process's stderr pipe (`0` on EOF).
+	pub fun Read(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		if max < 0 {
+			return .Err(io.IoError.New(.InvalidInput, "process: negative read limit"))
+		}
+		if max == 0 {
+			return .Ok(0)
+		}
+		let fd = (*self.inner).fd.Load()
+		if fd == -1 {
+			return .Ok(0)
+		}
+		let cap = if max > 65536 { 65536 } else { max }
+		buf.Reserve(cap)
+		let oldLen = buf.Len()
+		let got = try fixed (buf) {
+			PlatformReadPipe(fd, unsafe (buf.AsPtr() + oldLen), cap)
+		}
+		if got > 0 {
+			unsafe {
+				buf.SetLen(oldLen + got)
+			}
+		}
+		.Ok(got)
+	}
+
+	/// Closes the stderr pipe (idempotent).
+	pub fun Close(var self) {
+		ClosePipeInner(self.inner)
+	}
+}
+
+struct ChildState {
+	pub handle: I64
+	pub reaped: Bool
+	pub closed: Bool
+	pub exitStatus: I64
+	pub activeOps: I64
+	pub stdin: ?ChildStdin
+	pub stdout: ?ChildStdout
+	pub stderr: ?ChildStderr
+}
+
+struct ChildInner {
+	pub pid: I64
+	pub waitLock: Mutex[Bool]
+	pub stateLock: Mutex[ChildState]
+}
+
+fun NewChild(pid: I64, handle: I64, inFd: I64, outFd: I64, errFd: I64) -> Child {
+	let stdinOpt: ?ChildStdin = if inFd != -1 {
+		.Some(ChildStdin{ inner: NewPipeInner(inFd) })
+	} else {
+		.None
+	}
+	let stdoutOpt: ?ChildStdout = if outFd != -1 {
+		.Some(ChildStdout{ inner: NewPipeInner(outFd) })
+	} else {
+		.None
+	}
+	let stderrOpt: ?ChildStderr = if errFd != -1 {
+		.Some(ChildStderr{ inner: NewPipeInner(errFd) })
+	} else {
+		.None
+	}
+	Child{
+		inner: box ChildInner{
+			pid: pid
+			waitLock: Mutex[Bool].New(false)
+			stateLock: Mutex[ChildState].New(ChildState{
+				handle: handle
+				reaped: false
+				closed: false
+				exitStatus: 0
+				activeOps: 0
+				stdin: stdinOpt
+				stdout: stdoutOpt
+				stderr: stderrOpt
+			})
+		}
+	}
+}
+
+/// Handle to a running or completed child process spawned via `Command.Spawn`.
+pub struct Child {
+	inner: ^ChildInner
+}
+
+def Child {
+	/// Returns the OS process identifier of the child process.
+	pub fun Pid(self) -> I64 {
+		(*self.inner).pid
+	}
+
+	/// Takes ownership of the child's piped stdin handle (returns `.None` if not piped or already taken).
+	pub fun TakeStdin(var self) -> ?ChildStdin {
+		(*self.inner).stateLock.With((st) => {
+			let res = st.stdin
+			st.stdin = .None
+			res
+		})
+	}
+
+	/// Takes ownership of the child's piped stdout handle (returns `.None` if not piped or already taken).
+	pub fun TakeStdout(var self) -> ?ChildStdout {
+		(*self.inner).stateLock.With((st) => {
+			let res = st.stdout
+			st.stdout = .None
+			res
+		})
+	}
+
+	/// Takes ownership of the child's piped stderr handle (returns `.None` if not piped or already taken).
+	pub fun TakeStderr(var self) -> ?ChildStderr {
+		(*self.inner).stateLock.With((st) => {
+			let res = st.stderr
+			st.stderr = .None
+			res
+		})
+	}
+
+	/// Polls the child process without blocking.
+	///
+	/// Returns `.Ok(.Some(status))` if the child has exited, or `.Ok(.None)` if it is still running.
+	pub fun TryWait(var self) -> ?I64 ! io.IoError {
+		let inner = self.inner
+		let h = (*inner).stateLock.With((st) => {
+			if st.reaped {
+				return -2
+			}
+			if st.handle == -1 {
+				return -1
+			}
+			st.activeOps += 1
+			st.handle
+		})
+		if h == -2 {
+			let code = (*inner).stateLock.With((st) => st.exitStatus)
+			return .Ok(.Some(code))
+		}
+		if h == -1 {
+			return .Err(io.IoError.New(.Other, "process: child handle is closed"))
+		}
+		let res = PlatformTryWaitProcess(h)
+		let relHandle = (*inner).stateLock.With((st) => {
+			st.activeOps -= 1
+			match res {
+				.Ok(opt) => {
+					if let .Some(code) = opt {
+						st.reaped = true
+						st.exitStatus = code
+					}
+				}
+				.Err(_) => {}
+			}
+			if (st.reaped || st.closed) && st.activeOps == 0 && st.handle != -1 {
+				let old = st.handle
+				st.handle = -1
+				return old
+			}
+			-1
+		})
+		if relHandle != -1 {
+			PlatformReleaseProcessHandle(relHandle)
+		}
+		res
+	}
+
+	/// Waits for the child process to exit and returns its exit status (idempotent).
+	///
+	/// Closes any untaken stdin pipe first so children waiting on stdin EOF do not deadlock.
+	/// On Unix, processes terminated by signal `S` report `128 + S`.
+	pub fun Wait(var self) -> I64 ! io.IoError {
+		let staleStdin = self.TakeStdin()
+		if let .Some(s) = staleStdin {
+			var sin = s
+			sin.Close()
+		}
+		let inner = self.inner
+		(*inner).waitLock.With((_) => {
+			let h = (*inner).stateLock.With((st) => {
+				if st.reaped {
+					return -2
+				}
+				if st.handle == -1 {
+					return -1
+				}
+				st.activeOps += 1
+				st.handle
+			})
+			if h == -2 {
+				let code = (*inner).stateLock.With((st) => st.exitStatus)
+				return .Ok(code)
+			}
+			if h == -1 {
+				return .Err(io.IoError.New(.Other, "process: child handle is closed"))
+			}
+			let res = PlatformWaitProcess(h)
+			let relHandle = (*inner).stateLock.With((st) => {
+				st.activeOps -= 1
+				match res {
+					.Ok(code) => {
+						st.reaped = true
+						st.exitStatus = code
+					}
+					.Err(_) => {}
+				}
+				if (st.reaped || st.closed) && st.activeOps == 0 && st.handle != -1 {
+					let old = st.handle
+					st.handle = -1
+					return old
+				}
+				-1
+			})
+			if relHandle != -1 {
+				PlatformReleaseProcessHandle(relHandle)
+			}
+			res
+		})
+	}
+
+	/// Forces the child process to exit (`SIGKILL` on Unix, `TerminateProcess` on Windows).
+	///
+	/// Safe to call concurrently with `Wait()`. Idempotent if the child has already exited or been reaped.
+	pub fun Kill(var self) -> Unit ! io.IoError {
+		let inner = self.inner
+		let h = (*inner).stateLock.With((st) => {
+			if st.reaped || st.handle == -1 {
+				return -1
+			}
+			st.activeOps += 1
+			st.handle
+		})
+		if h == -1 {
+			return .Ok(.())
+		}
+		let res = PlatformKillProcess(h)
+		let relHandle = (*inner).stateLock.With((st) => {
+			st.activeOps -= 1
+			if (st.reaped || st.closed) && st.activeOps == 0 && st.handle != -1 {
+				let old = st.handle
+				st.handle = -1
+				return old
+			}
+			-1
+		})
+		if relHandle != -1 {
+			PlatformReleaseProcessHandle(relHandle)
+		}
+		res
+	}
+}
+
+struct ChildCloseResult {
+	pub inOpt: ?ChildStdin
+	pub outOpt: ?ChildStdout
+	pub errOpt: ?ChildStderr
+	pub relHandle: I64
+}
+
+def Child: Close {
+	/// Closes any untaken stdio pipes and releases the OS process handle when idle (does not kill the child).
+	pub fun Close(var self) {
+		let cr = (*self.inner).stateLock.With((st) => {
+			st.closed = true
+			let inOpt = st.stdin
+			let outOpt = st.stdout
+			let errOpt = st.stderr
+			st.stdin = .None
+			st.stdout = .None
+			st.stderr = .None
+			let relHandle = if st.activeOps == 0 && st.handle != -1 {
+				let old = st.handle
+				st.handle = -1
+				old
+			} else {
+				-1
+			}
+			ChildCloseResult{ inOpt: inOpt; outOpt: outOpt; errOpt: errOpt; relHandle: relHandle }
+		})
+		if let .Some(x) = cr.inOpt {
+			var s = x
+			s.Close()
+		}
+		if let .Some(x) = cr.outOpt {
+			var s = x
+			s.Close()
+		}
+		if let .Some(x) = cr.errOpt {
+			var s = x
+			s.Close()
+		}
+		if cr.relHandle != -1 {
+			PlatformReleaseProcessHandle(cr.relHandle)
+		}
+	}
+}
+
 /// Captured exit status and standard output streams from a completed child process.
 pub struct Output {
 	pub status: I64
@@ -108,6 +534,9 @@ pub struct Command {
 	envVals: List[String]
 	envClear: Bool
 	envRemoved: List[String]
+	stdinCfg: Stdio
+	stdoutCfg: Stdio
+	stderrCfg: Stdio
 }
 
 def Command {
@@ -121,6 +550,9 @@ def Command {
 			envVals: []
 			envClear: false
 			envRemoved: []
+			stdinCfg: .Inherit
+			stdoutCfg: .Inherit
+			stderrCfg: .Inherit
 		}
 	}
 
@@ -200,13 +632,25 @@ def Command {
 		self.envRemoved = []
 	}
 
-	/// Executes the command inheriting stdin/stdout/stderr and returns its exit status.
-	///
-	/// - On Unix, processes terminated by signal `S` report `128 + S`.
-	/// - Returns `IoErrorKind.InvalidInput` if `program` is empty, or `NotFound`/`Other` if launch fails.
-	pub fun Status(self) -> I64 ! io.IoError {
+	/// Configures the child process's standard input stream (default `Stdio.Inherit`).
+	pub fun Stdin(var self, cfg: Stdio) {
+		self.stdinCfg = cfg
+	}
+
+	/// Configures the child process's standard output stream (default `Stdio.Inherit`).
+	pub fun Stdout(var self, cfg: Stdio) {
+		self.stdoutCfg = cfg
+	}
+
+	/// Configures the child process's standard error stream (default `Stdio.Inherit`).
+	pub fun Stderr(var self, cfg: Stdio) {
+		self.stderrCfg = cfg
+	}
+
+	/// Spawns the command as a child process without waiting for it to exit.
+	pub fun Spawn(self) -> Child ! io.IoError {
 		try ValidateCommand(self.program, self.args, self.cwd, self.envKeys, self.envVals, self.envRemoved)
-		let out = try PlatformRun(
+		PlatformSpawn(
 			self.program,
 			self.args,
 			self.cwd,
@@ -214,9 +658,22 @@ def Command {
 			self.envVals,
 			self.envClear,
 			self.envRemoved,
-			false,
+			self.stdinCfg,
+			self.stdoutCfg,
+			self.stderrCfg,
 		)
-		.Ok(out.status)
+	}
+
+	/// Executes the command inheriting configured stdio streams and returns its exit status.
+	///
+	/// - On Unix, processes terminated by signal `S` report `128 + S`.
+	/// - Returns `IoErrorKind.InvalidInput` if `program` is empty, or `NotFound`/`Other` if launch fails.
+	pub fun Status(self) -> I64 ! io.IoError {
+		var child = try self.Spawn()
+		defer {
+			child.Close()
+		}
+		child.Wait()
 	}
 
 	/// Executes the command, capturing stdout and stderr concurrently, and returns `Output`.
@@ -224,6 +681,40 @@ def Command {
 	/// - Returns `IoErrorKind.InvalidInput` if `program` is empty, or `NotFound`/`Other` if launch fails.
 	pub fun Output(self) -> Output ! io.IoError {
 		try ValidateCommand(self.program, self.args, self.cwd, self.envKeys, self.envVals, self.envRemoved)
-		PlatformRun(self.program, self.args, self.cwd, self.envKeys, self.envVals, self.envClear, self.envRemoved, true)
+		var child = try PlatformSpawn(
+			self.program,
+			self.args,
+			self.cwd,
+			self.envKeys,
+			self.envVals,
+			self.envClear,
+			self.envRemoved,
+			self.stdinCfg,
+			.Piped,
+			.Piped,
+		)
+		defer {
+			child.Close()
+		}
+		let outPipe = child.TakeStdout()
+		let errPipe = child.TakeStderr()
+		let tOut = match outPipe {
+			.Some(p) => Option[Task[String]].Some(spawn ReadRawPipeAll(p.inner))
+			.None => Option[Task[String]].None
+		}
+		let tErr = match errPipe {
+			.Some(p) => Option[Task[String]].Some(spawn ReadRawPipeAll(p.inner))
+			.None => Option[Task[String]].None
+		}
+		let stdoutStr = match tOut {
+			.Some(t) => t.Join()
+			.None => ""
+		}
+		let stderrStr = match tErr {
+			.Some(t) => t.Join()
+			.None => ""
+		}
+		let status = try child.Wait()
+		.Ok(Output{ status: status; stdout: stdoutStr; stderr: stderrStr })
 	}
 }
