@@ -784,6 +784,7 @@ AttrArg  = [ ident ":" ] Expr .
 | `@Packed` | `Struct` | 否 | 取消字段间 padding（对齐为 1；未对齐字段读写须用 `ReadUnaligned`/`WriteUnaligned`） |
 | `@Union` | `Struct` | 否 | 无标签联合体（禁止 GC 指针 `SEM042`，读取字段须 `unsafe` `SEM040`） |
 | `@Embed(path: String, optional: Bool = false)` | `Const` | 否 | 编译期资源嵌入（`SEM065`） |
+| `@BuildParam(name: String)` | `Const` | 否 | 编译期参数注入（`CLI -P/--param` > `lin.toml [params]` > 代码默认值；省略 `=` 时必填，`SEM065`） |
 | `@When(cond: Bool)` | `Struct`, `Enum`, `Trait`, `Def`, `Func`, `Method`, `Const`, `GlobalVar`, `TypeAlias`（及 `@file:`） | **是** | 条件编译剪枝 |
 | `@ReprC` | `Struct`, `Enum` | 否 | C ABI 兼容布局（`SEM042`） |
 | `@Intrinsic` | `Struct`, `Enum`, `Func`, `Method` | 否 | 编译器内建声明，仅限 `core`/`std`（`SEM078`） |
@@ -813,8 +814,13 @@ AttrArg  = [ ident ":" ] Expr .
 | `BuildTarget.HAS_PROCESS` | `Bool` | 能力位：是否具备进程 / 环境变量 |
 | `BuildTarget.HAS_NET` | `Bool` | 能力位：是否具备网络套接字 |
 | `BuildTarget.HAS_THREADS` | `Bool` | 能力位：是否具备多线程 |
+| `BuildTarget.Param(name: String)` | `String` | 读取编译期参数字符串值（未传为 `""`，可参与 `@When` 比较） |
+| `BuildTarget.ParamBool(name: String)` | `Bool` | 读取编译期布尔参数（`true`/`1` 为真，未传或 `false`/`0` 为假） |
+| `BuildTarget.ParamInt(name: String)` | `I64` | 读取编译期整型参数（未传为 `0`，可参与 `@When` 比较） |
 
-### 11.4 编译期资源嵌入 `@Embed`
+### 11.4 编译期资源嵌入 `@Embed` 与构建参数 `@BuildParam`
+
+`@BuildParam("key")` 用于顶层 `const`（支持 `String`、`Bool` 及 `I8`/`I16`/`I32`/`I64`/`ISize`/`U8`/`U16`/`U32`/`U64`/`USize`），优先级为 **`CLI -P/--param` > `lin.toml [params]` > 代码默认值**；省略 `=` 初始值表示必填项（未提供或类型/范围非法报 `SEM065`）。CLI 通过 `-P k=v`、`-Pk=v`、`-P flag`（省略 `=v` 等价 `=true`）、`--param k=v`、`--param=k=v` 传入；未被任何 `@BuildParam` 或 `BuildTarget.Param*` 消费的 CLI 参数发出 `WARN006`。`lin.toml` 可在 `[params]` 段声明默认值（字符串、布尔与带 `_` 分隔的整数）。
 
 `@Embed("path")` 或 `@Embed("path", optional: true)` 用于顶层 `const`（省略 `=` 初始值）。路径相对当前源文件，禁止空路径、绝对路径与 `..` 越界（`SEM065`）；受 `@When` 裁剪的分支不读盘。
 
@@ -1045,6 +1051,7 @@ AttrArg       = [ ident ":" ] Expr .
 | `WARN003` | 引用了 `@Deprecated` 项 |
 | `WARN004` | 未使用的 `import` 或选择性导入项（可由 `lin fix` 自动移除） |
 | `WARN005` | 从未修改的 `var` 局部变量（可由 `lin fix` 自动改为 `let`） |
+| `WARN006` | 通过 `-P`/`--param` 传入但未被任何 `@BuildParam` 或 `BuildTarget.Param*` 消费的构建参数 |
 | `PKG001` | `lin.toml` 依赖错误 |
 | `PKG002` | 无效 Git 依赖 |
 | `PKG003` | 无法检出依赖版本/引用 |

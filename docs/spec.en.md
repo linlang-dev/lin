@@ -783,6 +783,7 @@ AttrArg  = [ ident ":" ] Expr .
 | `@Packed` | `Struct` | No | Removes inter-field padding (align 1; use `ReadUnaligned`/`WriteUnaligned` for unaligned fields) |
 | `@Union` | `Struct` | No | Untagged union (forbids GC pointers `SEM042`, reading fields requires `unsafe` `SEM040`) |
 | `@Embed(path: String, optional: Bool = false)` | `Const` | No | Compile-time asset embedding (`SEM065`) |
+| `@BuildParam(name: String)` | `Const` | No | Compile-time build parameter injection (`CLI -P/--param` > `lin.toml [params]` > code default; omit `=` to mark required, `SEM065`) |
 | `@When(cond: Bool)` | `Struct`, `Enum`, `Trait`, `Def`, `Func`, `Method`, `Const`, `GlobalVar`, `TypeAlias` (and `@file:`) | **Yes** | Conditional compilation pruning |
 | `@ReprC` | `Struct`, `Enum` | No | C ABI compatible layout (`SEM042`) |
 | `@Intrinsic` | `Struct`, `Enum`, `Func`, `Method` | No | Compiler intrinsic; restricted to `core`/`std` (`SEM078`) |
@@ -812,8 +813,13 @@ AttrArg  = [ ident ":" ] Expr .
 | `BuildTarget.HAS_PROCESS` | `Bool` | Capability bit: process / environment available |
 | `BuildTarget.HAS_NET` | `Bool` | Capability bit: network sockets available |
 | `BuildTarget.HAS_THREADS` | `Bool` | Capability bit: multithreading available |
+| `BuildTarget.Param(name: String)` | `String` | Reads a compile-time parameter as `String` (`""` if unset; usable in `@When`) |
+| `BuildTarget.ParamBool(name: String)` | `Bool` | Reads a compile-time parameter as `Bool` (`true`/`1` is true; unset/`false`/`0` is false) |
+| `BuildTarget.ParamInt(name: String)` | `I64` | Reads a compile-time parameter as `I64` (`0` if unset; usable in `@When`) |
 
-### 11.4 Compile-Time Asset Embedding (`@Embed`)
+### 11.4 Compile-Time Asset Embedding (`@Embed`) and Build Parameters (`@BuildParam`)
+
+`@BuildParam("key")` attaches to a top-level `const` (`String`, `Bool`, or `I8`/`I16`/`I32`/`I64`/`ISize`/`U8`/`U16`/`U32`/`U64`/`USize`) with precedence **`CLI -P/--param` > `lin.toml [params]` > code default**. Omitting `=` marks the parameter required (missing or invalid/out-of-range values report `SEM065`). Pass parameters on the CLI via `-P k=v`, `-Pk=v`, `-P flag` (defaults to `true`), `--param k=v`, or `--param=k=v`. Unused CLI parameters emit `WARN006`. Defaults may be declared in `lin.toml` under `[params]` (strings, booleans, and integers with optional `_` separators).
 
 `@Embed("path")` or `@Embed("path", optional: true)` attaches to a top-level `const` (omitting `=`). Paths are relative to the source file; empty, absolute, and `..` paths are rejected (`SEM065`). Pruned `@When` branches are not read from disk.
 
@@ -1044,6 +1050,7 @@ All compiler diagnostics use pure English messages with layered diagnostic codes
 | `WARN003` | Reference to a `@Deprecated` item |
 | `WARN004` | Unused `import` or selective import item (auto-fixable via `lin fix`) |
 | `WARN005` | Never-mutated `var` local variable (auto-fixable to `let` via `lin fix`) |
+| `WARN006` | Build parameter passed via `-P`/`--param` not referenced by any `@BuildParam` or `BuildTarget.Param*` |
 | `PKG001` | Dependency error in `lin.toml` |
 | `PKG002` | Invalid Git dependency |
 | `PKG003` | Cannot checkout dependency version/ref |
