@@ -69,6 +69,10 @@ async function execute(module) {
         new DataView(memory.buffer).setBigUint64(ptr, BigInt(Math.floor(ms * 1e6)), true);
         return 0;
       },
+      random_get(ptr, len) {
+        crypto.getRandomValues(new Uint8Array(memory.buffer, ptr, len));
+        return 0;
+      },
       proc_exit(code) {
         exitCode = code;
         throw exit;

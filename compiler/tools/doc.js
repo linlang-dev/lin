@@ -8,6 +8,7 @@
   const input = document.getElementById("cmd-in");
   const results = document.getElementById("cmd-list");
   const notice = document.getElementById("copyStatus");
+  const docRoot = window.LIN_DOC_ROOT || "";
   let timer;
   let selected = 0;
 
@@ -96,7 +97,7 @@
     results.replaceChildren();
     for (const { item } of hits.slice(0, 30)) {
       const link = document.createElement("a");
-      link.href = item.h;
+      link.href = docRoot + item.h;
       const kind = document.createElement("span");
       kind.className = "kind-badge kb-" + item.k;
       kind.textContent = item.k;
@@ -139,12 +140,100 @@
     }
   });
 
+  // Auto-link known type names inside API signatures without noisy underlines.
+  (() => {
+    const typeMap = new Map();
+    for (const entry of window.LIN_SEARCH_INDEX) {
+      if (entry.k !== "struct" && entry.k !== "enum" && entry.k !== "trait" && entry.k !== "type") continue;
+      const list = typeMap.get(entry.n) || [];
+      list.push(entry);
+      typeMap.set(entry.n, list);
+    }
+    const crumbLinks = document.querySelectorAll(".crumb a, .crumb .sym-mod");
+    let currentMod = "";
+    if (crumbLinks.length >= 2) {
+      currentMod = crumbLinks[1].textContent.trim();
+    }
+    const pageTitle = document.querySelector(".page-title")?.textContent.trim() || "";
+
+    for (const codeEl of document.querySelectorAll(".sig-bar code, .decl-wrap code")) {
+      const isDeclBlock = Boolean(codeEl.closest(".decl-wrap"));
+      for (const span of codeEl.querySelectorAll("span.ty")) {
+        const name = span.textContent.trim();
+        if (!name || name.length <= 1) continue;
+        // Do not link the declaration's own title on its own type page.
+        if (isDeclBlock && name === pageTitle) {
+          const prev = span.previousElementSibling;
+          if (prev && prev.classList.contains("kw") && /^(struct|enum|trait|type)$/.test(prev.textContent.trim())) {
+            continue;
+          }
+        }
+        const candidates = typeMap.get(name);
+        if (!candidates || !candidates.length) continue;
+        let target = candidates.find(c => c.m === currentMod);
+        if (!target) {
+          target = candidates.find(c => c.m === "core.prelude")
+            || candidates.find(c => c.m === "std.prelude")
+            || (candidates.length === 1 ? candidates[0] : candidates.find(c => c.m.startsWith("core.")))
+            || null;
+        }
+        if (!target) continue;
+        const link = document.createElement("a");
+        link.className = "ty sym-link";
+        link.href = docRoot + target.h;
+        link.textContent = name;
+        link.title = target.d ? `${target.m}::${target.n} — ${target.d}` : `${target.m}::${target.n}`;
+        span.replaceWith(link);
+      }
+    }
+  })();
+
+  // Source viewer: support #L10 and #L10-L25 line highlighting and Shift+click range selection.
+  const srcList = document.querySelector(".src-lines");
+  if (srcList) {
+    let anchorLine = null;
+    function applyLineHighlight(scroll) {
+      for (const el of srcList.querySelectorAll("li.line-hl")) el.classList.remove("line-hl");
+      const m = location.hash.match(/^#L(\d+)(?:-L?(\d+))?$/);
+      if (!m) return;
+      let start = Number(m[1]);
+      let end = m[2] ? Number(m[2]) : start;
+      if (start > end) [start, end] = [end, start];
+      anchorLine = start;
+      for (let ln = start; ln <= end; ln += 1) {
+        const li = document.getElementById("L" + ln);
+        if (li) li.classList.add("line-hl");
+      }
+      if (scroll) {
+        document.getElementById("L" + start)?.scrollIntoView({ block: "center", behavior: "instant" });
+      }
+    }
+    applyLineHighlight(true);
+    window.addEventListener("hashchange", () => applyLineHighlight(false));
+    srcList.addEventListener("click", event => {
+      const a = event.target.closest("a.ln");
+      if (!a) return;
+      const num = Number(a.textContent);
+      if (!num) return;
+      if (event.shiftKey && anchorLine) {
+        event.preventDefault();
+        const lo = Math.min(anchorLine, num);
+        const hi = Math.max(anchorLine, num);
+        history.replaceState(null, "", `#L${lo}-L${hi}`);
+        applyLineHighlight(false);
+      } else {
+        anchorLine = num;
+      }
+    });
+  }
+
   // Progressive-enhancement version switcher (reads ./versions.json or ../versions.json on hosted Pages).
   if (location.protocol !== "file:") {
     (async () => {
       let data = null;
-      let prefix = "./";
-      for (const candidate of ["./", "../"]) {
+      let prefix = docRoot || "./";
+      const candidates = docRoot ? [docRoot, docRoot + "../"] : ["./", "../"];
+      for (const candidate of candidates) {
         try {
           const res = await fetch(candidate + "versions.json");
           if (res.ok) {
@@ -163,9 +252,11 @@
 
       const parts = location.pathname.split("/").filter(Boolean);
       const last = parts[parts.length - 1] || "";
-      const page = last.endsWith(".html") ? last : "index.html";
-      const parentSeg = last.endsWith(".html") ? parts[parts.length - 2] : last;
-      const current = prefix === "../" && data.versions.some(v => v.id === parentSeg) ? parentSeg : "dev";
+      const isSrcPage = Boolean(docRoot);
+      const page = isSrcPage ? "src/" + last : (last.endsWith(".html") ? last : "index.html");
+      const parentSeg = isSrcPage ? parts[parts.length - 3] : (last.endsWith(".html") ? parts[parts.length - 2] : last);
+      const isArchived = (docRoot ? prefix === docRoot + "../" : prefix === "../") && data.versions.some(v => v.id === parentSeg);
+      const current = isArchived ? parentSeg : "dev";
       const base = new URL(prefix, location.href);
 
       const wrap = document.createElement("div");

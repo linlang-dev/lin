@@ -1,4 +1,6 @@
-import { mountSite, release, repo, setupInstaller, t, icon, highlightLin } from "./site.js";
+import { mountSite, release, repo, setupInstaller, t, icon, escapeHtml, highlightLin } from "./site.js";
+import { attachLinAutocomplete } from "./lin-autocomplete.js";
+import { attachCtrlInspect } from "./lin-inspector.js";
 import { renderProjects } from "./showcase/showcase.js";
 
 function setupDownloads() {
@@ -158,7 +160,16 @@ pub fun Main() -> I64 {
   }
 ];
 
-const preset = document.getElementById("pgPreset");
+const presetPicker = document.getElementById("pgPresetPicker");
+const presetBtn = document.getElementById("pgPresetBtn");
+const presetLabel = document.getElementById("pgPresetLabel");
+const presetMenu = document.getElementById("pgPresetMenu");
+const playgroundEl = document.querySelector(".playground");
+const panes = document.getElementById("pgPanes");
+const splitter = document.getElementById("pgSplitter");
+const expandBtn = document.getElementById("pgExpandBtn");
+const shareBtn = document.getElementById("pgShareBtn");
+const cursorEl = document.getElementById("pgCursor");
 const editor = document.getElementById("pgEditor");
 const highlight = document.getElementById("pgHighlight");
 const gutter = document.getElementById("pgGutter");
@@ -218,7 +229,7 @@ function renderResult() {
   metrics.classList.toggle("shortcut", phase !== "done");
   metrics.textContent = phase === "done"
     ? `exit ${exitCode} · ${t("编译", "compile")} ${compileMs} ms · ${t("运行", "run")} ${runMs} ms`
-    : (/Mac/.test(navigator.platform) ? "⌘" : "Ctrl") + " + Enter " + t("运行 · Esc 移至输出", "run · Esc focus output");
+    : (/Mac/.test(navigator.platform) ? "⌘" : "Ctrl") + " + Enter " + t("运行 · Ctrl+Space 补全 · Ctrl+点击查定义", "run · Ctrl+Space complete · Ctrl+Click inspect");
 }
 
 function finish(data) {
@@ -262,44 +273,224 @@ function execute() {
   }
 }
 
+let customExample = null;
+let selectedPreset = 0;
+let focusedPreset = 0;
+
+function allExamples() {
+  return customExample ? [...examples, customExample] : examples;
+}
+
+function activeExample() {
+  return allExamples()[selectedPreset] || examples[0];
+}
+
+function renderPresetMenu() {
+  const list = allExamples();
+  presetLabel.textContent = t(...activeExample().name);
+  presetMenu.innerHTML = list.map((ex, i) => `
+    <button class="preset-option${i === focusedPreset ? " is-focused" : ""}" type="button" role="option" aria-selected="${i === selectedPreset}" data-idx="${i}">
+      <span>${escapeHtml(t(...ex.name))}</span>
+      <svg class="icon preset-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 13l4 4L19 7"/></svg>
+    </button>
+  `).join("");
+}
+
+function openPresetMenu() {
+  focusedPreset = selectedPreset;
+  renderPresetMenu();
+  presetMenu.hidden = false;
+  presetBtn.setAttribute("aria-expanded", "true");
+  presetMenu.querySelector(`[data-idx="${focusedPreset}"]`)?.scrollIntoView({ block: "nearest" });
+}
+
+function closePresetMenu() {
+  presetMenu.hidden = true;
+  presetBtn.setAttribute("aria-expanded", "false");
+}
+
+function selectPreset(idx) {
+  selectedPreset = idx;
+  closePresetMenu();
+  renderPresetMenu();
+  loadExample();
+}
+
+presetBtn.addEventListener("click", () => {
+  if (presetMenu.hidden) openPresetMenu();
+  else closePresetMenu();
+});
+
+presetMenu.addEventListener("click", event => {
+  const opt = event.target.closest(".preset-option");
+  if (!opt) return;
+  selectPreset(Number(opt.dataset.idx));
+  presetBtn.focus();
+});
+
+presetBtn.addEventListener("keydown", event => {
+  const count = allExamples().length;
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    event.preventDefault();
+    if (presetMenu.hidden) {
+      openPresetMenu();
+    } else {
+      focusedPreset = (focusedPreset + (event.key === "ArrowDown" ? 1 : -1) + count) % count;
+      renderPresetMenu();
+    }
+  } else if (event.key === "Enter" || event.key === " ") {
+    if (!presetMenu.hidden) {
+      event.preventDefault();
+      selectPreset(focusedPreset);
+    }
+  } else if (event.key === "Escape" && !presetMenu.hidden) {
+    event.preventDefault();
+    closePresetMenu();
+  }
+});
+
+document.addEventListener("click", event => {
+  if (!presetMenu.hidden && !presetPicker.contains(event.target)) closePresetMenu();
+});
+
 function updateTopic() {
-  const example = examples[preset.selectedIndex];
+  const example = activeExample();
   learn.href = `guide/index.html#${example.guide}`;
   learn.querySelector("span").textContent = t(...example.topic);
 }
 
 function loadExample() {
   if (busy) stop();
-  editor.value = drafts.get(preset.selectedIndex) ?? examples[preset.selectedIndex].code;
+  const example = activeExample();
+  editor.value = drafts.get(selectedPreset) ?? example.code;
   editor.scrollTop = editor.scrollLeft = 0;
   updateCode();
+  updateCursor();
   updateTopic();
   finish({ phase: "ready" });
 }
 
-preset.addEventListener("change", loadExample);
+function consumePlaygroundHandoff() {
+  let handoff = null;
+  try {
+    const raw = sessionStorage.getItem("lin-pg-handoff");
+    if (raw) {
+      sessionStorage.removeItem("lin-pg-handoff");
+      handoff = JSON.parse(raw);
+    }
+  } catch { /* ignore */ }
+  const urlCode = new URL(location.href).searchParams.get("code");
+  if (!handoff && urlCode) {
+    handoff = { code: urlCode, title: "", guide: "getting-started/hello-world" };
+  }
+  if (!handoff || !handoff.code) return false;
+  const label = handoff.title ? handoff.title : t("手册示例", "Guide example");
+  customExample = {
+    name: [`手册 · ${label}`, `Guide · ${label}`],
+    guide: handoff.guide || "getting-started/hello-world",
+    topic: [handoff.title || "返回手册章节", handoff.title || "Back to Guide section"],
+    code: handoff.code
+  };
+  selectedPreset = examples.length;
+  return true;
+}
+
 document.getElementById("pgResetBtn").addEventListener("click", () => {
-  drafts.delete(preset.selectedIndex);
+  drafts.delete(selectedPreset);
   loadExample();
 });
 function onEdit() {
-  drafts.set(preset.selectedIndex, editor.value);
+  drafts.set(selectedPreset, editor.value);
   updateCode();
+  updateCursor();
   if (!busy && result.phase !== "ready") finish({ phase: "ready" });
 }
+function updateCursor() {
+  if (!cursorEl) return;
+  const before = editor.value.slice(0, editor.selectionStart);
+  const lines = before.split("\n");
+  cursorEl.textContent = `Ln ${lines.length}, Col ${lines[lines.length - 1].length + 1}`;
+}
+
+function setFullscreen(open) {
+  playgroundEl.classList.toggle("is-fullscreen", open);
+  document.documentElement.classList.toggle("pg-lock", open);
+  expandBtn.setAttribute("aria-pressed", String(open));
+  expandBtn.title = open ? t("退出全屏 (Esc)", "Exit fullscreen (Esc)") : t("全屏编辑", "Toggle fullscreen");
+  expandBtn.innerHTML = open
+    ? `<span class="visually-hidden">${t("退出全屏", "Exit fullscreen")}</span><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M10 14l-7 7"/></svg>`
+    : `<span class="visually-hidden">${t("全屏编辑", "Toggle fullscreen")}</span><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>`;
+  if (open) editor.focus();
+}
+
+expandBtn?.addEventListener("click", () => setFullscreen(!playgroundEl.classList.contains("is-fullscreen")));
+
+shareBtn?.addEventListener("click", async () => {
+  const url = new URL(location.href);
+  url.searchParams.set("code", editor.value);
+  url.hash = "playground";
+  const notice = document.querySelector(".notice");
+  try {
+    await navigator.clipboard.writeText(url.href);
+    if (notice) {
+      notice.textContent = t("已复制代码分享链接", "Share link copied");
+      setTimeout(() => { if (notice.textContent === t("已复制代码分享链接", "Share link copied")) notice.textContent = ""; }, 1800);
+    }
+  } catch {
+    if (notice) notice.textContent = t("无法访问剪贴板，请手动复制地址", "Clipboard unavailable.");
+  }
+});
+
+// Draggable splitter between editor and console panes.
+if (splitter && panes) {
+  let dragging = false;
+  function setSplitPct(pct) {
+    const clamped = Math.max(38, Math.min(82, pct));
+    panes.style.setProperty("--pg-split", `${clamped.toFixed(1)}%`);
+  }
+  splitter.addEventListener("pointerdown", event => {
+    dragging = true;
+    splitter.classList.add("is-dragging");
+    splitter.setPointerCapture(event.pointerId);
+  });
+  splitter.addEventListener("pointermove", event => {
+    if (!dragging) return;
+    const rect = panes.getBoundingClientRect();
+    setSplitPct(((event.clientX - rect.left) / rect.width) * 100);
+  });
+  const endDrag = () => {
+    if (!dragging) return;
+    dragging = false;
+    splitter.classList.remove("is-dragging");
+  };
+  splitter.addEventListener("pointerup", endDrag);
+  splitter.addEventListener("pointercancel", endDrag);
+  splitter.addEventListener("dblclick", () => setSplitPct(65));
+  splitter.addEventListener("keydown", event => {
+    const cur = parseFloat(getComputedStyle(panes).getPropertyValue("--pg-split")) || 65;
+    if (event.key === "ArrowLeft") { event.preventDefault(); setSplitPct(cur - 4); }
+    else if (event.key === "ArrowRight") { event.preventDefault(); setSplitPct(cur + 4); }
+  });
+}
+
 editor.addEventListener("input", onEdit);
 editor.addEventListener("scroll", syncScroll);
+editor.addEventListener("click", updateCursor);
+editor.addEventListener("keyup", updateCursor);
+attachLinAutocomplete(editor);
+attachCtrlInspect(editor, highlight);
 editor.addEventListener("keydown", event => {
   if (event.isComposing) return;
   if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
     event.preventDefault();
     execute();
   } else if (event.key === "Escape") {
-    output.focus();
-  } else if (event.key === "Tab" && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
-    event.preventDefault();
-    editor.setRangeText("\t", editor.selectionStart, editor.selectionEnd, "end");
-    onEdit();
+    if (playgroundEl.classList.contains("is-fullscreen")) {
+      event.preventDefault();
+      setFullscreen(false);
+    } else {
+      output.focus();
+    }
   }
 });
 run.addEventListener("click", () => busy ? stop() : execute());
@@ -307,11 +498,19 @@ run.addEventListener("click", () => busy ? stop() : execute());
 setupDownloads();
 const groveCode = document.getElementById("groveCode");
 groveCode.innerHTML = highlightLin(groveCode.textContent);
-for (const example of examples) preset.add(new Option(t(...example.name)));
+const hasHandoff = consumePlaygroundHandoff();
+renderPresetMenu();
 loadExample();
+if (hasHandoff) {
+  document.getElementById("playground")?.scrollIntoView({ behavior: "instant" });
+}
 mountSite("home", () => {
-  examples.forEach((example, i) => { preset.options[i].text = t(...example.name); });
+  renderPresetMenu();
   updateTopic();
   renderResult();
+  for (const el of document.querySelectorAll("[data-en-title]")) {
+    el.dataset.zhTitle ??= el.title;
+    el.title = t(el.dataset.zhTitle, el.dataset.enTitle);
+  }
   renderProjects(document.getElementById("projects"), "featured");
 });
