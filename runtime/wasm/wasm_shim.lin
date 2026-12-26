@@ -27,6 +27,9 @@ unsafe fun wasm_stack_ptr() -> I32
 @Extern("__wasm_stack_top")
 unsafe fun wasm_stack_top() -> I32
 
+@Extern("__wasm_set_gc_wb")
+unsafe fun wasm_set_gc_wb(v: I32)
+
 // --- Segregated free-list libc allocator (unmanaged, separate from GC spans) ---
 
 @ReprC
@@ -322,6 +325,16 @@ const WASM_GC_FLAG_ALLOC: U32 = 1u32
 const WASM_GC_FLAG_MARKED: U32 = 2u32
 const WASM_GC_NCLASSES: I64 = 15
 const WASM_GC_MIN_THRESHOLD: I64 = 2097152
+const WASM_GC_DEFAULT_STEP_BYTES: I64 = 65536
+const WASM_GC_DEBT_TRIGGER: I64 = 4096
+
+const WASM_GC_PHASE_IDLE: I32 = 0 as I32
+const WASM_GC_PHASE_MARK: I32 = 1 as I32
+const WASM_GC_PHASE_SWEEP: I32 = 2 as I32
+
+const WASM_GC_SPAN_FREE_LARGE: U32 = 0u32
+const WASM_GC_SPAN_INUSE_LARGE: U32 = 1u32
+const WASM_GC_SPAN_SMALL: U32 = 2u32
 
 @ReprC
 struct RtWasmGcHdr {
@@ -337,7 +350,11 @@ struct RtWasmSpan {
 	pub objStride: U32
 	pub nPages: U32
 	pub sizeClass: I32
+	pub state: U32
+	pub sweepGen: U32
+	pub prevAll: ?*RtWasmSpan
 	pub nextAll: ?*RtWasmSpan
+	pub prevFree: ?*RtWasmSpan
 	pub nextFree: ?*RtWasmSpan
 }
 
@@ -350,6 +367,16 @@ struct RtWasmGlobalTraceSlot {
 unsafe var gGcInhibit: CInt = 0
 unsafe var gGcInCollect: Bool = false
 unsafe var gGcDescsInited: Bool = false
+
+unsafe var gGcPhase: I32 = 0 as I32
+unsafe var gGcBlackAlloc: Bool = false
+unsafe var gGcAutoEnabled: Bool = true
+unsafe var gGcPausePct: I64 = 200
+unsafe var gGcStepMulPct: I64 = 200
+unsafe var gGcCycleGen: U32 = 1u32
+unsafe var gSweepCursor: ?*RtWasmSpan = .None
+unsafe var gGcAllocDebt: I64 = 0
+unsafe var gGcCycleStartNs: I64 = 0
 
 unsafe var gSpanSlabCur: U32 = 0u32
 unsafe var gSpanSlabEnd: U32 = 0u32
@@ -532,22 +559,95 @@ fun WasmPageMapSetRange(baseAddr: U32, nPages: I64, span: *RtWasmSpan) {
 }
 
 @NoGC
-fun WasmGcFindHdr(addr: U32) -> ?*RtWasmGcHdr {
+fun WasmSpanLinkAllHead(sp: *RtWasmSpan) {
+	unsafe {
+		(*sp).prevAll = .None
+		(*sp).nextAll = gAllSpans
+		if let .Some(old) = gAllSpans {
+			(*old).prevAll = .Some(sp)
+		}
+		gAllSpans = .Some(sp)
+	}
+}
+
+@NoGC
+fun WasmSpanUnlinkAll(sp: *RtWasmSpan) {
+	unsafe {
+		let prevOpt = (*sp).prevAll
+		let nextOpt = (*sp).nextAll
+		match prevOpt {
+			.Some(p) => (*p).nextAll = nextOpt
+			.None => gAllSpans = nextOpt
+		}
+		if let .Some(n) = nextOpt {
+			(*n).prevAll = prevOpt
+		}
+		(*sp).prevAll = .None
+		(*sp).nextAll = .None
+	}
+}
+
+@NoGC
+fun WasmSpanLinkFreeLargeHead(sp: *RtWasmSpan) {
+	unsafe {
+		(*sp).prevFree = .None
+		(*sp).nextFree = gFreeLargeSpans
+		if let .Some(old) = gFreeLargeSpans {
+			(*old).prevFree = .Some(sp)
+		}
+		gFreeLargeSpans = .Some(sp)
+	}
+}
+
+@NoGC
+fun WasmSpanUnlinkFreeLarge(sp: *RtWasmSpan) {
+	unsafe {
+		let prevOpt = (*sp).prevFree
+		let nextOpt = (*sp).nextFree
+		match prevOpt {
+			.Some(p) => (*p).nextFree = nextOpt
+			.None => gFreeLargeSpans = nextOpt
+		}
+		if let .Some(n) = nextOpt {
+			(*n).prevFree = prevOpt
+		}
+		(*sp).prevFree = .None
+		(*sp).nextFree = .None
+	}
+}
+
+@NoGC
+fun WasmGcSpanAtPage(pi: I64) -> ?*RtWasmSpan {
+	unsafe {
+		if pi < 0 || pi >= gPageMapCap {
+			return .None
+		}
+		match gPageMap {
+			.Some(arr) => *(arr + pi)
+			.None => .None
+		}
+	}
+}
+
+@NoGC
+fun WasmGcSpanOfAddr(addr: U32) -> ?*RtWasmSpan {
 	unsafe {
 		if addr < gGcHeapMin || addr >= gGcHeapMax {
 			return .None
 		}
-		let pi = (addr >> WASM_GC_PAGE_SHIFT) as I64
-		if pi >= gPageMapCap {
-			return .None
-		}
-		let arr = match gPageMap {
-			.Some(p) => p
-			.None => return .None
-		}
-		let span = match *(arr + pi) {
+		WasmGcSpanAtPage((addr >> WASM_GC_PAGE_SHIFT) as I64)
+	}
+}
+
+@NoGC
+fun WasmGcFindHdr(addr: U32) -> ?*RtWasmGcHdr {
+	unsafe {
+		let span = match WasmGcSpanOfAddr(addr) {
 			.Some(s) => s
 			.None => return .None
+		}
+		if (*span).state == WASM_GC_SPAN_FREE_LARGE {
+			return .None
 		}
 		let sbase = (*span).base
 		if (*span).sizeClass < 0 as I32 {
@@ -714,9 +814,153 @@ fun WasmTraceMap(raw: *CVoid) {
 }
 
 @NoGC
-fun WasmGcDrainMarkStack() {
+fun WasmGcFreeLargeSpan(sp: *RtWasmSpan) {
 	unsafe {
-		for gMarkStackLen > 0 {
+		let pageSzU = WASM_GC_PAGE_SIZE as U32
+		var cur = sp
+		let hdr = (*cur).base as *RtWasmGcHdr
+		(*hdr).flags = 0u32
+		(*hdr).desc = .None
+		(*hdr).size = 0u32
+		(*hdr).nextFree = .None
+		(*cur).state = WASM_GC_SPAN_FREE_LARGE
+
+		// Coalesce left neighbor if free large and physically contiguous
+		let startPage = ((*cur).base >> WASM_GC_PAGE_SHIFT) as I64
+		if startPage > 0 {
+			if let .Some(left) = WasmGcSpanAtPage(startPage - 1) {
+				if (*left).state == WASM_GC_SPAN_FREE_LARGE &&
+						(*left).base + (*left).nPages * pageSzU == (*cur).base {
+					WasmSpanUnlinkFreeLarge(left)
+					WasmSpanUnlinkAll(cur)
+					let oldBase = (*cur).base
+					let oldPages = (*cur).nPages
+					(*left).nPages = (*left).nPages + oldPages
+					WasmPageMapSetRange(oldBase, oldPages as I64, left)
+					WasmFree(cur as *CVoid)
+					cur = left
+				}
+			}
+		}
+
+		// Coalesce right neighbor if free large and physically contiguous
+		let endPage = ((*cur).base >> WASM_GC_PAGE_SHIFT) as I64 + (*cur).nPages as I64
+		if endPage < gPageMapCap {
+			if let .Some(right) = WasmGcSpanAtPage(endPage) {
+				if (*right).state == WASM_GC_SPAN_FREE_LARGE &&
+						(*cur).base + (*cur).nPages * pageSzU == (*right).base {
+					match gSweepCursor {
+						.Some(sc) => {
+							if sc as U32 == right as U32 {
+								gSweepCursor = (*right).nextAll
+							}
+						}
+						.None => {}
+					}
+					WasmSpanUnlinkFreeLarge(right)
+					WasmSpanUnlinkAll(right)
+					let rBase = (*right).base
+					let rPages = (*right).nPages
+					(*cur).nPages = (*cur).nPages + rPages
+					WasmPageMapSetRange(rBase, rPages as I64, cur)
+					WasmFree(right as *CVoid)
+				}
+			}
+		}
+
+		WasmSpanLinkFreeLargeHead(cur)
+	}
+}
+
+@NoGC
+fun WasmGcTakeOnePageFromFreeLarge() -> U32 {
+	unsafe {
+		let sp = match gFreeLargeSpans {
+			.Some(s) => s
+			.None => return 0u32
+		}
+		if (*sp).nPages > 1u32 {
+			let remPages = (*sp).nPages - 1u32
+			(*sp).nPages = remPages
+			return (*sp).base + remPages * (WASM_GC_PAGE_SIZE as U32)
+		}
+		match gSweepCursor {
+			.Some(sc) => {
+				if sc as U32 == sp as U32 {
+					gSweepCursor = (*sp).nextAll
+				}
+			}
+			.None => {}
+		}
+		WasmSpanUnlinkFreeLarge(sp)
+		WasmSpanUnlinkAll(sp)
+		let addr = (*sp).base
+		WasmFree(sp as *CVoid)
+		addr
+	}
+}
+
+@NoGC
+fun WasmGcAllocLargeSpan(needPages: I64) -> *RtWasmSpan {
+	unsafe {
+		let needU = needPages as U32
+		var curOpt = gFreeLargeSpans
+		var bestOpt: ?*RtWasmSpan = .None
+		var bestPages: U32 = 0xFFFFFFFFu32
+		for {
+			let cur = match curOpt {
+				.Some(s) => s
+				.None => break
+			}
+			let cp = (*cur).nPages
+			if cp >= needU && cp < bestPages {
+				bestOpt = .Some(cur)
+				bestPages = cp
+				if cp == needU {
+					break
+				}
+			}
+			curOpt = (*cur).nextFree
+		}
+		if let .Some(best) = bestOpt {
+			WasmSpanUnlinkFreeLarge(best)
+			if (*best).nPages > needU {
+				let remPages = (*best).nPages - needU
+				let remBase = (*best).base + needU * (WASM_GC_PAGE_SIZE as U32)
+				let rem = WasmCalloc(1 as CSize, SizeOf[RtWasmSpan]() as CSize) as *RtWasmSpan
+				(*rem).base = remBase
+				(*rem).objStride = 0u32
+				(*rem).nPages = remPages
+				(*rem).sizeClass = -1 as I32
+				(*rem).state = WASM_GC_SPAN_FREE_LARGE
+				(*rem).sweepGen = gGcCycleGen
+				WasmSpanLinkAllHead(rem)
+				WasmPageMapSetRange(remBase, remPages as I64, rem)
+				WasmSpanLinkFreeLargeHead(rem)
+				(*best).nPages = needU
+			}
+			(*best).state = WASM_GC_SPAN_INUSE_LARGE
+			return best
+		}
+		let base = WasmAllocAlignedPages(needPages)
+		let nsp = WasmCalloc(1 as CSize, SizeOf[RtWasmSpan]() as CSize) as *RtWasmSpan
+		(*nsp).base = base
+		(*nsp).objStride = 0u32
+		(*nsp).nPages = needU
+		(*nsp).sizeClass = -1 as I32
+		(*nsp).state = WASM_GC_SPAN_INUSE_LARGE
+		(*nsp).sweepGen = gGcCycleGen
+		WasmSpanLinkAllHead(nsp)
+		WasmPageMapSetRange(base, needPages, nsp)
+		nsp
+	}
+}
+
+@NoGC
+fun WasmGcDrainMarkBudget(budget: I64) -> I64 {
+	unsafe {
+		var done: I64 = 0
+		for gMarkStackLen > 0 && done < budget {
 			gMarkStackLen -= 1
 			let ms = match gMarkStack {
 				.Some(p) => p
@@ -724,6 +968,8 @@ fun WasmGcDrainMarkStack() {
 			}
 			let hdrAddr = *(ms + gMarkStackLen)
 			let hdr = hdrAddr as *RtWasmGcHdr
+			let sz = (*hdr).size as I64
+			done += if sz > 32 { sz } else { 32 }
 			let payload = (hdrAddr + 16u32) as *U8
 			if let .Some(descPtr) = (*hdr).desc {
 				let d = *descPtr
@@ -741,293 +987,22 @@ fun WasmGcDrainMarkStack() {
 				}
 			}
 		}
+		done
 	}
 }
 
 @NoGC
-fun WasmGcSweep() {
+fun WasmGcDrainMarkStack() {
 	unsafe {
-		var ci = 0
-		for ci < WASM_GC_NCLASSES {
-			gFreeLists[ci] = .None
-			ci += 1
-		}
-		gFreeLargeSpans = .None
-		gGcLiveBytes = 0
-		gGcLiveCount = 0
-
-		var spOpt = gAllSpans
-		for {
-			let sp = match spOpt {
-				.Some(s) => s
-				.None => break
-			}
-			let sbase = (*sp).base
-			let cls = (*sp).sizeClass
-			if cls < 0 as I32 {
-				let hdr = sbase as *RtWasmGcHdr
-				let fl = (*hdr).flags
-				if (fl & WASM_GC_FLAG_ALLOC) != 0u32 && (fl & WASM_GC_FLAG_MARKED) != 0u32 {
-					(*hdr).flags = fl & (0xFFFFFFFFu32 - WASM_GC_FLAG_MARKED)
-					gGcLiveBytes += (*hdr).size as I64
-					gGcLiveCount += 1
-				} else {
-					(*hdr).flags = 0u32
-					(*hdr).desc = .None
-					(*sp).nextFree = gFreeLargeSpans
-					gFreeLargeSpans = .Some(sp)
-				}
-			} else {
-				let stride = (*sp).objStride
-				let clsI = cls as I64
-				var off: U32 = 0u32
-				let pageSzU = WASM_GC_PAGE_SIZE as U32
-				for off + stride <= pageSzU {
-					let hdr = (sbase + off) as *RtWasmGcHdr
-					let fl = (*hdr).flags
-					if (fl & WASM_GC_FLAG_ALLOC) != 0u32 && (fl & WASM_GC_FLAG_MARKED) != 0u32 {
-						(*hdr).flags = fl & (0xFFFFFFFFu32 - WASM_GC_FLAG_MARKED)
-						gGcLiveBytes += (*hdr).size as I64
-						gGcLiveCount += 1
-					} else {
-						(*hdr).flags = 0u32
-						(*hdr).desc = .None
-						(*hdr).nextFree = gFreeLists[clsI]
-						gFreeLists[clsI] = .Some(hdr)
-					}
-					off += stride
-				}
-			}
-			spOpt = (*sp).nextAll
+		for gMarkStackLen > 0 {
+			_ = WasmGcDrainMarkBudget(0x7FFFFFFF)
 		}
 	}
 }
 
 @NoGC
-fun WasmGcAllocCore(desc: ?*RtTypeDesc, sizeIn: I64) -> *CVoid {
+fun WasmGcScanRoots() {
 	unsafe {
-		WasmGcEnsureDescs()
-		let sz = if sizeIn > 0 { sizeIn } else { 8 }
-		if !gGcInCollect && gGcInhibit == 0 as CInt && gGcLiveBytes + sz >= gGcThreshold {
-			WasmGcCollect()
-		}
-		let cls = WasmGcClassIdx(sz)
-		var hdr: *RtWasmGcHdr = 0 as *RtWasmGcHdr
-		if cls >= 0 as I32 {
-			let ci = cls as I64
-			match gFreeLists[ci] {
-				.Some(h) => {
-					gFreeLists[ci] = (*h).nextFree
-					hdr = h
-				}
-				.None => {
-					let stride = WasmGcClassStride(cls)
-					let base = WasmAllocAlignedPages(1)
-					let sp = WasmCalloc(1 as CSize, SizeOf[RtWasmSpan]() as CSize) as *RtWasmSpan
-					(*sp).base = base
-					(*sp).objStride = stride
-					(*sp).nPages = 1u32
-					(*sp).sizeClass = cls
-					(*sp).nextAll = gAllSpans
-					(*sp).nextFree = .None
-					gAllSpans = .Some(sp)
-					WasmPageMapSetRange(base, 1, sp)
-					// Carve slots [1..N) onto free list; return slot 0 directly
-					let pageSzU = WASM_GC_PAGE_SIZE as U32
-					var off = stride
-					for off + stride <= pageSzU {
-						let sh = (base + off) as *RtWasmGcHdr
-						(*sh).flags = 0u32
-						(*sh).desc = .None
-						(*sh).nextFree = gFreeLists[ci]
-						gFreeLists[ci] = .Some(sh)
-						off += stride
-					}
-					hdr = base as *RtWasmGcHdr
-				}
-			}
-		} else {
-			let needPages = (sz + WASM_GC_HDR_SIZE + WASM_GC_PAGE_SIZE - 1) / WASM_GC_PAGE_SIZE
-			let needU = needPages as U32
-			var prevOpt: ?*RtWasmSpan = .None
-			var curOpt = gFreeLargeSpans
-			var bestOpt: ?*RtWasmSpan = .None
-			var bestPrevOpt: ?*RtWasmSpan = .None
-			var bestPages: U32 = 0xFFFFFFFFu32
-			for {
-				let cur = match curOpt {
-					.Some(s) => s
-					.None => break
-				}
-				let cp = (*cur).nPages
-				if cp >= needU && cp <= needU * 2u32 && cp < bestPages {
-					bestOpt = .Some(cur)
-					bestPrevOpt = prevOpt
-					bestPages = cp
-				}
-				prevOpt = .Some(cur)
-				curOpt = (*cur).nextFree
-			}
-			let sp: *RtWasmSpan = match bestOpt {
-				.Some(best) => {
-					match bestPrevOpt {
-						.Some(bp) => (*bp).nextFree = (*best).nextFree
-						.None => gFreeLargeSpans = (*best).nextFree
-					}
-					(*best).nextFree = .None
-					best
-				}
-				.None => {
-					let base = WasmAllocAlignedPages(needPages)
-					let nsp = WasmCalloc(1 as CSize, SizeOf[RtWasmSpan]() as CSize) as *RtWasmSpan
-					(*nsp).base = base
-					(*nsp).objStride = 0u32
-					(*nsp).nPages = needU
-					(*nsp).sizeClass = -1 as I32
-					(*nsp).nextAll = gAllSpans
-					(*nsp).nextFree = .None
-					gAllSpans = .Some(nsp)
-					WasmPageMapSetRange(base, needPages, nsp)
-					nsp
-				}
-			}
-			hdr = (*sp).base as *RtWasmGcHdr
-		}
-		let payload = (hdr as *U8 + 16) as *CVoid
-		wasm_memset(payload, 0, sz)
-		(*hdr).nextFree = .None
-		(*hdr).desc = desc
-		(*hdr).size = sz as U32
-		(*hdr).flags = WASM_GC_FLAG_ALLOC
-		gGcLiveBytes += sz
-		gGcLiveCount += 1
-		gGcTotalAllocBytes += sz
-		gGcTotalAllocCount += 1
-		payload
-	}
-}
-
-@NoGC
-pub fun GcAllocRaw(desc: *RtTypeDesc, size: CSize) -> *CVoid {
-	unsafe WasmGcAllocCore(.Some(desc), size as I64)
-}
-
-@NoGC
-@Export("lin_gc_alloc")
-pub fun WasmGcAlloc(size: CSize, desc: *RtTypeDesc) -> *CVoid {
-	unsafe {
-		let dOpt: ?*RtTypeDesc = if desc as I64 != 0 { .Some(desc) } else { .None }
-		WasmGcAllocCore(dOpt, size as I64)
-	}
-}
-
-@NoGC
-@Export("lin_gc_alloc_traced")
-pub fun WasmGcAllocTraced(size: CSize, desc: *RtTypeDesc) -> *CVoid {
-	WasmGcAlloc(size, desc)
-}
-
-@NoGC
-@Export("lin_rt_gc_alloc_bytes")
-pub fun WasmRtGcAllocBytes(sz: CSize) -> *CVoid {
-	GcAllocRaw(unsafe &gRawBytesDesc, sz)
-}
-
-@NoGC
-fun GcMarkRawIfActive(ptr: *CVoid) {
-	_ = ptr
-}
-
-@NoGC
-fun GcWbMapIfActive(mPtr: *RtMap, keyPtr: ?*CVoid, valPtr: ?*CVoid) {
-	_ = mPtr
-	_ = keyPtr
-	_ = valPtr
-}
-
-@NoGC
-fun GcWbMapOverwriteIfActive(mPtr: *RtMap, oldValPtr: *CVoid, newValPtr: ?*CVoid) {
-	_ = mPtr
-	_ = oldValPtr
-	_ = newValPtr
-}
-
-@NoGC
-fun GcWbMapAllIfActive(mPtr: *RtMap) {
-	_ = mPtr
-}
-
-@NoGC
-fun GcWbListRangeIfActive(lPtr: *RtList, base: *U8, count: I64) {
-	_ = lPtr
-	_ = base
-	_ = count
-}
-
-@NoGC
-fun GcPublishI64(ptr: *I64, val: I64) {
-	unsafe {
-		*ptr = val
-	}
-}
-
-@NoGC
-fun GcPushTempRoot(ptr: *CVoid) {
-	unsafe {
-		if gTempRootTop < 256 {
-			gTempRoots[gTempRootTop] = .Some(ptr)
-			gTempRootTop += 1
-		}
-	}
-}
-
-@NoGC
-fun GcPopTempRoots(count: I64) {
-	unsafe {
-		gTempRootTop -= count
-		if gTempRootTop < 0 {
-			gTempRootTop = 0
-		}
-	}
-}
-
-@NoGC
-@Export("lin_gc_mark")
-pub fun WasmGcMark(ptr: *CVoid) {
-	unsafe WasmGcMarkMaybePtr(ptr as U32)
-}
-
-@NoGC
-@Export("lin_gc_trace_str")
-pub fun WasmGcTraceStr(s: *RtString) {
-	unsafe {
-		if s as I64 != 0 && (*s).data as I64 != 0 {
-			WasmGcMarkMaybePtr((*s).data as U32)
-		}
-	}
-}
-
-@NoGC
-fun GcMaybeTriggerBeforeAlloc(estBytes: I64) {
-	unsafe {
-		if !gGcInCollect && gGcInhibit == 0 as CInt && gGcLiveBytes + estBytes >= gGcThreshold {
-			WasmGcCollect()
-		}
-	}
-}
-
-@NoGC
-@Export("lin_gc_collect")
-pub fun WasmGcCollect() {
-	unsafe {
-		if gGcInCollect || gGcInhibit != 0 as CInt {
-			return
-		}
-		WasmGcEnsureDescs()
-		gGcInCollect = true
-		let t0 = wasm_clock_nanos()
-		gMarkStackLen = 0
-
 		// 1. Conservative shadow-stack scan [sp .. stackTop)
 		let sp = wasm_stack_ptr() as U32
 		let top = wasm_stack_top() as U32
@@ -1096,32 +1071,602 @@ pub fun WasmGcCollect() {
 			}
 			ti += 1
 		}
+	}
+}
 
-		// 7. Drain mark stack & sweep
-		WasmGcDrainMarkStack()
-		WasmGcSweep()
+@NoGC
+fun WasmGcSweepOneSpan(sp: *RtWasmSpan) -> I64 {
+	unsafe {
+		(*sp).sweepGen = gGcCycleGen
+		let st = (*sp).state
+		if st == WASM_GC_SPAN_FREE_LARGE {
+			return 256
+		}
+		let sbase = (*sp).base
+		if st == WASM_GC_SPAN_INUSE_LARGE {
+			let hdr = sbase as *RtWasmGcHdr
+			let fl = (*hdr).flags
+			if (fl & WASM_GC_FLAG_ALLOC) != 0u32 && (fl & WASM_GC_FLAG_MARKED) != 0u32 {
+				(*hdr).flags = fl & (0xFFFFFFFFu32 - WASM_GC_FLAG_MARKED)
+			} else if (fl & WASM_GC_FLAG_ALLOC) != 0u32 {
+				let deadSz = (*hdr).size as I64
+				gGcLiveBytes -= deadSz
+				if gGcLiveBytes < 0 {
+					gGcLiveBytes = 0
+				}
+				gGcLiveCount -= 1
+				if gGcLiveCount < 0 {
+					gGcLiveCount = 0
+				}
+				WasmGcFreeLargeSpan(sp)
+			} else {
+				WasmGcFreeLargeSpan(sp)
+			}
+			return WASM_GC_PAGE_SIZE
+		}
+		let stride = (*sp).objStride
+		let clsI = (*sp).sizeClass as I64
+		var off: U32 = 0u32
+		let pageSzU = WASM_GC_PAGE_SIZE as U32
+		for off + stride <= pageSzU {
+			let hdr = (sbase + off) as *RtWasmGcHdr
+			let fl = (*hdr).flags
+			if (fl & WASM_GC_FLAG_ALLOC) != 0u32 {
+				if (fl & WASM_GC_FLAG_MARKED) != 0u32 {
+					(*hdr).flags = fl & (0xFFFFFFFFu32 - WASM_GC_FLAG_MARKED)
+				} else {
+					let deadSz = (*hdr).size as I64
+					gGcLiveBytes -= deadSz
+					if gGcLiveBytes < 0 {
+						gGcLiveBytes = 0
+					}
+					gGcLiveCount -= 1
+					if gGcLiveCount < 0 {
+						gGcLiveCount = 0
+					}
+					(*hdr).flags = 0u32
+					(*hdr).desc = .None
+					(*hdr).nextFree = gFreeLists[clsI]
+					gFreeLists[clsI] = .Some(hdr)
+				}
+			}
+			off += stride
+		}
+		WASM_GC_PAGE_SIZE
+	}
+}
+
+@NoGC
+fun WasmGcStartCycle() {
+	unsafe {
+		WasmGcEnsureDescs()
+		gGcCycleStartNs = wasm_clock_nanos()
+		gMarkStackLen = 0
+		gGcAllocDebt = 0
+		gGcPhase = WASM_GC_PHASE_MARK
+		gGcBlackAlloc = true
+		wasm_set_gc_wb(1 as I32)
+		WasmGcScanRoots()
+	}
+}
+
+@NoGC
+fun WasmGcStepInternal(workBytes: I64) -> Bool {
+	unsafe {
+		if gGcInCollect {
+			return false
+		}
+		WasmGcEnsureDescs()
+		let budget = if workBytes > 0 { workBytes } else { WASM_GC_DEFAULT_STEP_BYTES }
+		gGcInCollect = true
+		let t0 = wasm_clock_nanos()
+		var done: I64 = 0
+		var finished = false
+
+		if gGcPhase == WASM_GC_PHASE_IDLE {
+			WasmGcStartCycle()
+		}
+
+		if gGcPhase == WASM_GC_PHASE_MARK {
+			done += WasmGcDrainMarkBudget(budget)
+			if gMarkStackLen == 0 {
+				// Atomic remark on single thread: re-scan roots, drain final gray objects, turn off WB
+				WasmGcScanRoots()
+				WasmGcDrainMarkStack()
+				gGcBlackAlloc = false
+				wasm_set_gc_wb(0 as I32)
+				gGcCycleGen = gGcCycleGen + 1u32
+				if gGcCycleGen == 0u32 {
+					gGcCycleGen = 1u32
+				}
+				gSweepCursor = gAllSpans
+				gGcPhase = WASM_GC_PHASE_SWEEP
+			}
+		}
+
+		if gGcPhase == WASM_GC_PHASE_SWEEP {
+			for done < budget {
+				let sp = match gSweepCursor {
+					.Some(s) => s
+					.None => break
+				}
+				gSweepCursor = (*sp).nextAll
+				done += WasmGcSweepOneSpan(sp)
+			}
+			if gSweepCursor == .None {
+				gGcPhase = WASM_GC_PHASE_IDLE
+				gGcCycles += 1
+				let nextThresh = (gGcLiveBytes * gGcPausePct) / 100
+				gGcThreshold = if nextThresh > WASM_GC_MIN_THRESHOLD {
+					nextThresh
+				} else {
+					WASM_GC_MIN_THRESHOLD
+				}
+				gGcAllocDebt = 0
+				finished = true
+			}
+		}
 
 		let dt = wasm_clock_nanos() - t0
-		gGcCycles += 1
 		if dt > 0 {
 			gGcLastPauseNs = dt
 			gGcTotalPauseNs += dt
 		}
-		let nextThresh = gGcLiveBytes * 2
-		gGcThreshold = if nextThresh > WASM_GC_MIN_THRESHOLD {
-			nextThresh
-		} else {
-			WASM_GC_MIN_THRESHOLD
-		}
 		gGcInCollect = false
+		finished
+	}
+}
+
+@NoGC
+fun WasmGcAutoAssist(sz: I64) {
+	unsafe {
+		if gGcInCollect || gGcInhibit != 0 as CInt || !gGcAutoEnabled {
+			return
+		}
+		if gGcPhase == WASM_GC_PHASE_IDLE {
+			if gGcLiveBytes + sz >= gGcThreshold {
+				let initWork = (sz * gGcStepMulPct) / 100
+				let stepWork = if initWork > WASM_GC_DEFAULT_STEP_BYTES {
+					initWork
+				} else {
+					WASM_GC_DEFAULT_STEP_BYTES
+				}
+				_ = WasmGcStepInternal(stepWork)
+			}
+			return
+		}
+		let addDebt = (sz * gGcStepMulPct) / 100
+		gGcAllocDebt += if addDebt > 0 { addDebt } else { sz }
+		if gGcAllocDebt >= WASM_GC_DEBT_TRIGGER || sz >= WASM_GC_DEBT_TRIGGER {
+			let work = gGcAllocDebt
+			gGcAllocDebt = 0
+			_ = WasmGcStepInternal(work)
+		}
+		// Safety valve: if allocations outrun incremental GC by 2x threshold, finish current cycle
+		if gGcPhase != WASM_GC_PHASE_IDLE && gGcLiveBytes + sz >= gGcThreshold * 2 {
+			for gGcPhase != WASM_GC_PHASE_IDLE {
+				if WasmGcStepInternal(1048576) {
+					break
+				}
+			}
+		}
+	}
+}
+
+@NoGC
+fun WasmGcAllocCore(desc: ?*RtTypeDesc, sizeIn: I64) -> *CVoid {
+	unsafe {
+		WasmGcEnsureDescs()
+		let sz = if sizeIn > 0 { sizeIn } else { 8 }
+		WasmGcAutoAssist(sz)
+		let cls = WasmGcClassIdx(sz)
+		var hdr: *RtWasmGcHdr = 0 as *RtWasmGcHdr
+		var allocSpan: ?*RtWasmSpan = .None
+		if cls >= 0 as I32 {
+			let ci = cls as I64
+			match gFreeLists[ci] {
+				.Some(h) => {
+					gFreeLists[ci] = (*h).nextFree
+					hdr = h
+					allocSpan = WasmGcSpanOfAddr(h as U32)
+				}
+				.None => {
+					let stride = WasmGcClassStride(cls)
+					let reusedBase = WasmGcTakeOnePageFromFreeLarge()
+					let base = if reusedBase != 0u32 { reusedBase } else { WasmAllocAlignedPages(1) }
+					let sp = WasmCalloc(1 as CSize, SizeOf[RtWasmSpan]() as CSize) as *RtWasmSpan
+					(*sp).base = base
+					(*sp).objStride = stride
+					(*sp).nPages = 1u32
+					(*sp).sizeClass = cls
+					(*sp).state = WASM_GC_SPAN_SMALL
+					(*sp).sweepGen = gGcCycleGen
+					WasmSpanLinkAllHead(sp)
+					WasmPageMapSetRange(base, 1, sp)
+					// Carve slots [1..N) onto free list; return slot 0 directly
+					let pageSzU = WASM_GC_PAGE_SIZE as U32
+					var off = stride
+					for off + stride <= pageSzU {
+						let sh = (base + off) as *RtWasmGcHdr
+						(*sh).flags = 0u32
+						(*sh).desc = .None
+						(*sh).nextFree = gFreeLists[ci]
+						gFreeLists[ci] = .Some(sh)
+						off += stride
+					}
+					hdr = base as *RtWasmGcHdr
+					allocSpan = .Some(sp)
+				}
+			}
+		} else {
+			let needPages = (sz + WASM_GC_HDR_SIZE + WASM_GC_PAGE_SIZE - 1) / WASM_GC_PAGE_SIZE
+			let sp = WasmGcAllocLargeSpan(needPages)
+			hdr = (*sp).base as *RtWasmGcHdr
+			allocSpan = .Some(sp)
+		}
+		let payload = (hdr as *U8 + 16) as *CVoid
+		wasm_memset(payload, 0, sz)
+		let markBlack = gGcBlackAlloc || (match allocSpan {
+			.Some(sp) => gGcPhase == WASM_GC_PHASE_SWEEP && (*sp).sweepGen != gGcCycleGen
+			.None => false
+		})
+		(*hdr).nextFree = .None
+		(*hdr).desc = desc
+		(*hdr).size = sz as U32
+		(*hdr).flags = if markBlack {
+			WASM_GC_FLAG_ALLOC | WASM_GC_FLAG_MARKED
+		} else {
+			WASM_GC_FLAG_ALLOC
+		}
+		gGcLiveBytes += sz
+		gGcLiveCount += 1
+		gGcTotalAllocBytes += sz
+		gGcTotalAllocCount += 1
+		payload
+	}
+}
+
+@NoGC
+pub fun GcAllocRaw(desc: *RtTypeDesc, size: CSize) -> *CVoid {
+	unsafe WasmGcAllocCore(.Some(desc), size as I64)
+}
+
+@NoGC
+@Export("lin_gc_alloc")
+pub fun WasmGcAlloc(size: CSize, desc: *RtTypeDesc) -> *CVoid {
+	unsafe {
+		let dOpt: ?*RtTypeDesc = if desc as I64 != 0 { .Some(desc) } else { .None }
+		WasmGcAllocCore(dOpt, size as I64)
+	}
+}
+
+@NoGC
+@Export("lin_gc_alloc_traced")
+pub fun WasmGcAllocTraced(size: CSize, desc: *RtTypeDesc) -> *CVoid {
+	WasmGcAlloc(size, desc)
+}
+
+@NoGC
+@Export("lin_rt_gc_alloc_bytes")
+pub fun WasmRtGcAllocBytes(sz: CSize) -> *CVoid {
+	GcAllocRaw(unsafe &gRawBytesDesc, sz)
+}
+
+@NoGC
+fun GcMarkRawIfActive(ptr: *CVoid) {
+	unsafe {
+		if gGcBlackAlloc && ptr as I64 != 0 {
+			WasmGcMarkMaybePtr(ptr as U32)
+		}
+	}
+}
+
+@NoGC
+fun GcWbMapIfActive(mPtr: *RtMap, keyPtr: ?*CVoid, valPtr: ?*CVoid) {
+	unsafe {
+		if gGcBlackAlloc {
+			WasmGcWbMap(mPtr, keyPtr, valPtr)
+		}
+	}
+}
+
+@NoGC
+fun GcWbMapOverwriteIfActive(mPtr: *RtMap, oldValPtr: *CVoid, newValPtr: ?*CVoid) {
+	unsafe {
+		if gGcBlackAlloc && mPtr as I64 != 0 && (*mPtr).valKind != ELEM_RAW {
+			WasmGcWbMap(mPtr, .None, .Some(oldValPtr))
+			WasmGcWbMap(mPtr, .None, newValPtr)
+		}
+	}
+}
+
+@NoGC
+fun GcWbMapAllIfActive(mPtr: *RtMap) {
+	unsafe {
+		if !gGcBlackAlloc || mPtr as I64 == 0 {
+			return
+		}
+		let m = *mPtr
+		if m.keyKind == ELEM_RAW && m.valKind == ELEM_RAW {
+			return
+		}
+		let states = match m.states {
+			.Some(p) => p
+			.None => return
+		}
+		let keys = match m.keys {
+			.Some(p) => p
+			.None => return
+		}
+		let ksz = m.keySize as I64
+		let vsz = m.valSize as I64
+		var i: I64 = 0
+		for i < m.cap {
+			if states[i] == 1 as U8 {
+				let kp = (keys + ksz * i) as *CVoid
+				let vp: ?*CVoid = if vsz > 0 {
+					match m.vals {
+						.Some(vs) => .Some((vs + vsz * i) as *CVoid)
+						.None => .None
+					}
+				} else {
+					.None
+				}
+				WasmGcWbMap(mPtr, .Some(kp), vp)
+			}
+			i += 1
+		}
+	}
+}
+
+@NoGC
+fun GcWbListIfActive(lPtr: *RtList, elemPtr: *CVoid) {
+	unsafe {
+		if gGcBlackAlloc && lPtr as I64 != 0 && elemPtr as I64 != 0 {
+			let l = *lPtr
+			if l.elemKind != ELEM_RAW {
+				WasmGcMarkElem(elemPtr as *U8, l.elemKind, l.elemDesc)
+			}
+		}
+	}
+}
+
+@NoGC
+fun GcWbListRangeIfActive(lPtr: *RtList, base: *U8, count: I64) {
+	unsafe {
+		if gGcBlackAlloc && lPtr as I64 != 0 && base as I64 != 0 && count > 0 {
+			let ek = (*lPtr).elemKind
+			if ek != ELEM_RAW {
+				let esz = (*lPtr).elemSize as I64
+				let ed = (*lPtr).elemDesc
+				var i = 0
+				for i < count {
+					WasmGcMarkElem(base + esz * i, ek, ed)
+					i += 1
+				}
+			}
+		}
+	}
+}
+
+@NoGC
+fun GcPublishI64(ptr: *I64, val: I64) {
+	unsafe {
+		*ptr = val
+	}
+}
+
+@NoGC
+fun GcPushTempRoot(ptr: *CVoid) {
+	unsafe {
+		if gTempRootTop < 256 {
+			gTempRoots[gTempRootTop] = .Some(ptr)
+			gTempRootTop += 1
+		}
+	}
+}
+
+@NoGC
+fun GcPopTempRoots(count: I64) {
+	unsafe {
+		gTempRootTop -= count
+		if gTempRootTop < 0 {
+			gTempRootTop = 0
+		}
+	}
+}
+
+@NoGC
+@Export("lin_gc_mark")
+pub fun WasmGcMark(ptr: *CVoid) {
+	unsafe WasmGcMarkMaybePtr(ptr as U32)
+}
+
+@NoGC
+@Export("lin_gc_trace_str")
+pub fun WasmGcTraceStr(s: *RtString) {
+	unsafe {
+		if s as I64 != 0 && (*s).data as I64 != 0 {
+			WasmGcMarkMaybePtr((*s).data as U32)
+		}
+	}
+}
+
+@NoGC
+fun GcMaybeTriggerBeforeAlloc(estBytes: I64) {
+	unsafe {
+		let sz = if estBytes > 0 { estBytes } else { 1 }
+		WasmGcAutoAssist(sz)
+	}
+}
+
+@NoGC
+@Export("lin_gc_collect")
+pub fun WasmGcCollect() {
+	unsafe {
+		if gGcInCollect || gGcInhibit != 0 as CInt {
+			return
+		}
+		if gGcPhase == WASM_GC_PHASE_IDLE {
+			WasmGcStartCycle()
+		}
+		for gGcPhase != WASM_GC_PHASE_IDLE {
+			if WasmGcStepInternal(1048576) {
+				break
+			}
+		}
+	}
+}
+
+@NoGC
+@Export("lin_gc_step")
+pub fun WasmGcStep(workBytes: I64) -> Bool {
+	unsafe {
+		if gGcInCollect || gGcInhibit != 0 as CInt {
+			return false
+		}
+		WasmGcStepInternal(workBytes)
+	}
+}
+
+@NoGC
+@Export("lin_gc_stop")
+pub fun WasmGcStop() {
+	unsafe {
+		gGcAutoEnabled = false
+	}
+}
+
+@NoGC
+@Export("lin_gc_restart")
+pub fun WasmGcRestart() {
+	unsafe {
+		gGcAutoEnabled = true
+	}
+}
+
+@NoGC
+@Export("lin_gc_set_pause")
+pub fun WasmGcSetPause(pct: I64) {
+	unsafe {
+		var p = pct
+		if p < 105 {
+			p = 105
+		} else if p > 10000 {
+			p = 10000
+		}
+		gGcPausePct = p
+		if gGcPhase == WASM_GC_PHASE_IDLE {
+			let nextThresh = (gGcLiveBytes * p) / 100
+			gGcThreshold = if nextThresh > WASM_GC_MIN_THRESHOLD {
+				nextThresh
+			} else {
+				WASM_GC_MIN_THRESHOLD
+			}
+		}
+	}
+}
+
+@NoGC
+@Export("lin_gc_set_step_mul")
+pub fun WasmGcSetStepMul(pct: I64) {
+	unsafe {
+		var p = pct
+		if p < 50 {
+			p = 50
+		} else if p > 10000 {
+			p = 10000
+		}
+		gGcStepMulPct = p
+	}
+}
+
+@NoGC
+@Export("lin_gc_wb")
+pub fun WasmGcWb(slot: **CVoid, newVal: *CVoid) {
+	unsafe {
+		if !gGcBlackAlloc {
+			return
+		}
+		if slot as I64 != 0 {
+			let oldVal = *slot
+			if oldVal as I64 != 0 {
+				WasmGcMarkMaybePtr(oldVal as U32)
+			}
+		}
+		if newVal as I64 != 0 {
+			WasmGcMarkMaybePtr(newVal as U32)
+		}
+	}
+}
+
+@NoGC
+@Export("lin_gc_wb_str")
+pub fun WasmGcWbStr(oldSlot: *CVoid, newSrc: *CVoid) {
+	unsafe {
+		if !gGcBlackAlloc {
+			return
+		}
+		if oldSlot as I64 != 0 {
+			WasmGcTraceStr(oldSlot as *RtString)
+		}
+		if newSrc as I64 != 0 {
+			WasmGcTraceStr(newSrc as *RtString)
+		}
+	}
+}
+
+@NoGC
+@Export("lin_gc_wb_struct")
+pub fun WasmGcWbStruct(oldSlot: *CVoid, newSrc: *CVoid, desc: *RtTypeDesc) {
+	unsafe {
+		if !gGcBlackAlloc {
+			return
+		}
+		let dOpt: ?*RtTypeDesc = if desc as I64 != 0 { .Some(desc) } else { .None }
+		if oldSlot as I64 != 0 {
+			WasmGcMarkElem(oldSlot as *U8, ELEM_STRUCT, dOpt)
+		}
+		if newSrc as I64 != 0 {
+			WasmGcMarkElem(newSrc as *U8, ELEM_STRUCT, dOpt)
+		}
+	}
+}
+
+@NoGC
+@Export("lin_gc_wb_map")
+pub fun WasmGcWbMap(mPtr: *RtMap, keyPtr: ?*CVoid, valPtr: ?*CVoid) {
+	unsafe {
+		if !gGcBlackAlloc || mPtr as I64 == 0 {
+			return
+		}
+		let m = *mPtr
+		if m.keyKind != ELEM_RAW {
+			if let .Some(kp) = keyPtr {
+				WasmGcMarkElem(kp as *U8, m.keyKind, m.keyDesc)
+			}
+		}
+		if m.valKind != ELEM_RAW {
+			if let .Some(vp) = valPtr {
+				WasmGcMarkElem(vp as *U8, m.valKind, m.valDesc)
+			}
+		}
 	}
 }
 
 @NoGC
 @Export("lin_gc_write_barrier")
 pub fun WasmGcWriteBarrier(slot: *CVoid, val: *CVoid) {
-	_ = slot
-	_ = val
+	unsafe {
+		if !gGcBlackAlloc {
+			return
+		}
+		if slot as I64 != 0 {
+			WasmGcWb(slot as **CVoid, val)
+		} else if val as I64 != 0 {
+			WasmGcMarkMaybePtr(val as U32)
+		}
+	}
 }
 
 @NoGC
@@ -1287,7 +1832,7 @@ pub fun WasmListLen(lPtr: *RtList) -> I64 {
 pub fun WasmListClear(lPtr: *RtList) {
 	unsafe {
 		if !(lPtr as I64 == 0) {
-			(*lPtr).len = 0
+			LinListSetLen(lPtr, 0)
 		}
 	}
 }
@@ -1298,6 +1843,7 @@ pub fun WasmListPushPtr(lPtr: *RtList, elem: *CVoid) {
 	unsafe {
 		let need = (*lPtr).len + 1
 		LinListEnsure(lPtr, need)
+		GcWbListIfActive(lPtr, elem)
 		let esz = (*lPtr).elemSize as I64
 		if !(elem as I64 == 0) {
 			if let .Some(dPtr) = (*lPtr).data {
