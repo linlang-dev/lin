@@ -18,6 +18,7 @@ const fileNameEl = document.getElementById("tourFileName");
 const dirtyBadgeEl = document.getElementById("tourDirtyBadge");
 const resetBtn = document.getElementById("tourResetBtn");
 const pgBtn = document.getElementById("tourPgBtn");
+const expandBtn = document.getElementById("tourExpandBtn");
 const noRunPill = document.getElementById("tourNoRunPill");
 const runBtn = document.getElementById("tourRunBtn");
 const gutter = document.getElementById("tourGutter");
@@ -418,6 +419,7 @@ function loadLesson(idx, pushHash = true) {
   }
   document.title = `${t(lesson.title.zh, lesson.title.en)} · ${t("Lin 互动教程", "Tour of Lin")}`;
   shell.classList.toggle("is-milestone", isMilestone);
+  if (isMilestone && shell.classList.contains("is-fullscreen")) setFullscreen(false);
   if (!isMilestone) {
     fileNameEl.textContent = lesson.file || `${lesson.id}.lin`;
     const saved = getValidDraft(lesson);
@@ -534,6 +536,23 @@ catalog.addEventListener("click", event => {
   }
 });
 
+function setFullscreen(on) {
+  shell.classList.toggle("is-fullscreen", on);
+  if (!expandBtn) return;
+  expandBtn.setAttribute("aria-pressed", String(on));
+  expandBtn.title = on ? t("退出全屏 (Esc)", "Exit fullscreen (Esc)") : t("全屏模式", "Toggle fullscreen");
+  const path = expandBtn.querySelector("path");
+  if (path) {
+    path.setAttribute("d", on
+      ? "M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"
+      : "M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7");
+  }
+}
+
+expandBtn?.addEventListener("click", () => {
+  setFullscreen(!shell.classList.contains("is-fullscreen"));
+});
+
 prevBtn.addEventListener("click", () => goTo(currentIdx - 1));
 nextBtn.addEventListener("click", () => goTo(currentIdx + 1));
 runBtn.addEventListener("click", execute);
@@ -585,6 +604,11 @@ editor.addEventListener("keydown", event => {
 
 document.addEventListener("keydown", event => {
   if (catalog.open || event.isComposing) return;
+  if (event.key === "Escape" && shell.classList.contains("is-fullscreen")) {
+    event.preventDefault();
+    setFullscreen(false);
+    return;
+  }
   if (event.altKey && event.key === "ArrowLeft" && currentIdx > 0) {
     event.preventDefault();
     goTo(currentIdx - 1);
@@ -653,6 +677,7 @@ mountSite("tour", () => {
     document.title = `${t(lesson.title.zh, lesson.title.en)} · ${t("Lin 互动教程", "Tour of Lin")}`;
     updateDirtyBadge();
     updateStepCount();
+    setFullscreen(shell.classList.contains("is-fullscreen"));
     renderLessonBody();
     renderResult();
   }
