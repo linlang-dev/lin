@@ -1,0 +1,1534 @@
+import sem
+
+// Open-coded defer optimization pass (Go 1.14 / 1.13 hybrid):
+// - Plan B (no-panic): removes all runtime calls; uses either unconditional inline cleanup
+//   or a stack U64 bitmap; clears `fn.hasDefer` so small helpers can be inlined.
+// - Plan A (may-panic, compatible with setjmp/longjmp): registers a single stack-allocated
+//   `RtDeferFrame` on entry (`lin_defer_frame_push`), records defers with a bit OR and
+//   env pointer store (zero runtime calls), runs LIFO inline cleanup on normal returns
+//   with a 2-instruction inline unlink, and synthesizes a cold panic thunk for unwinding.
+// - Loop defers and >64 defers fall back to the existing `deferBuf` runtime stack.
+
+struct DeferSite {
+	pub blk: I64
+	pub instIdx: I64
+	pub thunkSym: String
+	pub envReg: I64
+	pub envSize: I64
+	pub envSlot: I64
+	pub bitIdx: I64
+	pub envIdx: I64
+}
+
+struct DeferMarkSite {
+	pub blk: I64
+	pub instIdx: I64
+	pub reg: I64
+}
+
+struct DeferRunSite {
+	pub blk: I64
+	pub instIdx: I64
+	pub markReg: I64
+}
+
+fun DeferIsSafeNoPanicRuntime(sym: String) -> Bool {
+	sym == "lin_list_len" || sym == "lin_list_clear" || sym == "lin_str_len" ||
+		sym == "lin_str_eq" || sym == "lin_map_len" || sym == "lin_set_len" ||
+		sym == "lin_os_now_nanos" || sym == "lin_rt_gc_inhibit_get" ||
+		sym == "lin_rt_gc_inhibit_set" || sym == "lin_gc_export_enter" ||
+		sym == "lin_gc_export_leave" || sym == "lin_defer_frame_push"
+}
+
+fun DeferIsIntKind(k: IrValKind) -> Bool {
+	match k {
+		.I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 | .U64 => true
+		_ => false
+	}
+}
+
+fun DeferBuildConstIntMap(fn: ^IrFunc) -> Map[I64, I64] {
+	let m: Map[I64, I64] = [:]
+	for blk in fn.blocks {
+		for inst in blk.insts {
+			match inst {
+				.ConstInt(d, v, _) => m.Set(d, v)
+				_ => {}
+			}
+		}
+	}
+	m
+}
+
+fun DeferInstMayPanic(
+	inst: IrInst,
+	funcByName: Map[String, I64],
+	mayPanic: Set[String],
+	constInts: Map[I64, I64],
+	ignoreDeferOps: Bool,
+) -> Bool {
+	match inst {
+		.Panic(_) => true
+		.BinOp(_, op, _, rhs, k) => {
+			if (op == "/" || op == "%") && DeferIsIntKind(k) {
+				if constInts.Has(rhs) {
+					let rv = constInts.GetOr(rhs, 0)
+					// Safe if known positive (neither 0 nor -1 overflow for MIN / -1)
+					if rv > 0 {
+						return false
+					}
+				}
+				return true
+			}
+			false
+		}
+		.CallIndirect(_, _, _, _, _, _) => true
+		.CallDyn(_, _, _, _, _, _) => true
+		.CallExtern(_, _, _, _, _, _, _, _) => true
+		.InlineAsm(_, _, _, _) => true
+		.RecoverCall(_, _, _, _, _) => true
+		.DeferRunUntil(_) => !ignoreDeferOps
+		.CallDirect(_, sym, _, _, _) => {
+			if ignoreDeferOps && sym == "lin_defer_frame_push" {
+				return false
+			}
+			if funcByName.Has(sym) {
+				return mayPanic.Has(sym)
+			}
+			!DeferIsSafeNoPanicRuntime(sym)
+		}
+		_ => false
+	}
+}
+
+fun DeferComputeMayPanic(prog: ^IrProgram, origLen: I64) -> Set[String] {
+	let mayPanic: Set[String] = []
+	let directCallees: List[List[String]] = []
+	var fi = 0
+	for fi < origLen {
+		let fn = prog.funcs[fi]
+		let callees: List[String] = []
+		let constInts = DeferBuildConstIntMap(fn)
+		var direct = false
+		if !fn.isBodyLowered {
+			direct = !DeferIsSafeNoPanicRuntime(fn.name)
+		} else {
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.CallDirect(_, sym, _, _, _) => {
+							if prog.funcByName.Has(sym) {
+								callees.Push(sym)
+							} else if !DeferIsSafeNoPanicRuntime(sym) {
+								direct = true
+							}
+						}
+						_ => {
+							if DeferInstMayPanic(inst, prog.funcByName, mayPanic, constInts, false) {
+								direct = true
+							}
+						}
+					}
+				}
+			}
+		}
+		if direct {
+			mayPanic.Add(fn.name)
+		}
+		directCallees.Push(callees)
+		fi += 1
+	}
+	var changed = true
+	for changed {
+		changed = false
+		fi = 0
+		for fi < origLen {
+			let fnName = prog.funcs[fi].name
+			if !mayPanic.Has(fnName) {
+				for cs in directCallees[fi] {
+					if mayPanic.Has(cs) {
+						mayPanic.Add(fnName)
+						changed = true
+						break
+					}
+				}
+			}
+			fi += 1
+		}
+	}
+	mayPanic
+}
+
+fun DeferTermSuccs(t: IrTerm, nBlks: I64) -> List[I64] {
+	let out: List[I64] = []
+	match t {
+		.Br(b) => {
+			if b >= 0 && b < nBlks {
+				out.Push(b)
+			}
+		}
+		.CondBr(_, tb, eb) => {
+			if tb >= 0 && tb < nBlks {
+				out.Push(tb)
+			}
+			if eb >= 0 && eb < nBlks && eb != tb {
+				out.Push(eb)
+			}
+		}
+		.Switch(_, _, cbs, db) => {
+			for cb in cbs {
+				if cb >= 0 && cb < nBlks {
+					var dup = false
+					for prev in out {
+						if prev == cb {
+							dup = true
+							break
+						}
+					}
+					if !dup {
+						out.Push(cb)
+					}
+				}
+			}
+			if db >= 0 && db < nBlks {
+				var dup = false
+				for prev in out {
+					if prev == db {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					out.Push(db)
+				}
+			}
+		}
+		_ => {}
+	}
+	out
+}
+
+fun DeferReachableFrom(starts: List[I64], succs: List[List[I64]], nBlks: I64) -> List[Bool] {
+	let vis = IrNewBoolList(nBlks, false)
+	let q: List[I64] = []
+	for s in starts {
+		if s >= 0 && s < nBlks && !vis[s] {
+			vis[s] = true
+			q.Push(s)
+		}
+	}
+	var head = 0
+	for head < q.Len() {
+		let b = q[head]
+		head += 1
+		for nb in succs[b] {
+			if !vis[nb] {
+				vis[nb] = true
+				q.Push(nb)
+			}
+		}
+	}
+	vis
+}
+
+// Iterative reverse postorder topological ordering for acyclic reachable blocks.
+// Returns topoPos[b] in 0..nBlks-1 (smaller = earlier in topological order).
+fun DeferComputeTopoPos(succs: List[List[I64]], nBlks: I64) -> List[I64] {
+	let state = IrNewI64List(nBlks, 0) // 0=unvisited, 1=visiting, 2=done
+	let post: List[I64] = []
+	var start = 0
+	for start < nBlks {
+		if state[start] != 0 {
+			start += 1
+			continue
+		}
+		let stackBlk: List[I64] = [start]
+		let stackIdx: List[I64] = [0]
+		state[start] = 1
+		for stackBlk.Len() > 0 {
+			let top = stackBlk.Len() - 1
+			let b = stackBlk[top]
+			let si = stackIdx[top]
+			if si < succs[b].Len() {
+				stackIdx[top] = si + 1
+				let nb = succs[b][si]
+				if nb >= 0 && nb < nBlks && state[nb] == 0 {
+					state[nb] = 1
+					stackBlk.Push(nb)
+					stackIdx.Push(0)
+				}
+			} else {
+				state[b] = 2
+				post.Push(b)
+				_ = stackBlk.Pop()
+				_ = stackIdx.Pop()
+			}
+		}
+		start += 1
+	}
+	let pos = IrNewI64List(nBlks, 0)
+	let plen = post.Len()
+	var i = 0
+	for i < plen {
+		pos[post[plen - 1 - i]] = i
+		i += 1
+	}
+	pos
+}
+
+// Iterative dominator computation using bitsets? Use simple parent/intersect algorithm on RPO!
+fun DeferComputeDominators(succs: List[List[I64]], preds: List[List[I64]], nBlks: I64) -> List[List[Bool]] {
+	let dom: List[List[Bool]] = []
+	var b = 0
+	for b < nBlks {
+		if b == 0 {
+			let row = IrNewBoolList(nBlks, false)
+			row[0] = true
+			dom.Push(row)
+		} else {
+			dom.Push(IrNewBoolList(nBlks, true))
+		}
+		b += 1
+	}
+	let reach = DeferReachableFrom([0], succs, nBlks)
+	var changed = true
+	for changed {
+		changed = false
+		b = 1
+		for b < nBlks {
+			if !reach[b] {
+				b += 1
+				continue
+			}
+			let newDom = IrNewBoolList(nBlks, true)
+			var hasPred = false
+			for p in preds[b] {
+				if !reach[p] {
+					continue
+				}
+				hasPred = true
+				var k = 0
+				for k < nBlks {
+					if !dom[p][k] {
+						newDom[k] = false
+					}
+					k += 1
+				}
+			}
+			if !hasPred {
+				var k = 0
+				for k < nBlks {
+					newDom[k] = false
+					k += 1
+				}
+			}
+			newDom[b] = true
+			var k = 0
+			for k < nBlks {
+				if newDom[k] != dom[b][k] {
+					dom[b][k] = newDom[k]
+					changed = true
+				}
+				k += 1
+			}
+			b += 1
+		}
+	}
+	dom
+}
+
+fun DeferInstUsesVReg(inst: IrInst, target: I64) -> Bool {
+	match inst {
+		.Load(_, a, _, _, _) | .GcLoad(_, a, _, _, _) | .RawLoad(_, a, _, _, _) |
+			.FieldAddr(_, a, _) | .ZeroMem(a, _) | .PinEnter(a) | .PinExit(a) |
+			.DeferRunUntil(a) | .Panic(a) => a == target
+		.Store(a, _, s, _, _) | .GcStore(a, _, s, _, _) | .RawStore(a, _, s, _, _) |
+			.CopyMem(a, s, _) | .IndexAddr(_, a, s, _) | .BinOp(_, _, a, s, _) |
+			.Cmp(_, _, a, s, _) => a == target || s == target
+		.UnaryOp(_, _, a, _) | .Cast(_, a, _, _) | .Move(_, a, _, _) |
+			.MakeClosure(_, _, a) | .MakeDynBox(_, a, _) | .DynIsType(_, a, _) |
+			.DynDowncast(_, a, _, _, _) | .DeferPush(_, a, _) |
+			.RecoverCall(_, _, a, _, _) => a == target
+		.AtomicOp(_, _, p, v, e, _) => p == target || v == target || e == target
+		.CallDirect(_, _, args, _, _) | .CallExtern(_, _, _, args, _, _, _, _) => {
+			for a in args {
+				if a == target {
+					return true
+				}
+			}
+			false
+		}
+		.CallIndirect(_, f, args, _, _, _) | .CallDyn(_, f, _, args, _, _) => {
+			if f == target {
+				return true
+			}
+			for a in args {
+				if a == target {
+					return true
+				}
+			}
+			false
+		}
+		.InlineAsm(_, ops, _, _) => {
+			for op in ops {
+				if op.vreg == target {
+					return true
+				}
+			}
+			false
+		}
+		_ => false
+	}
+}
+
+fun DeferTermUsesVReg(t: IrTerm, target: I64) -> Bool {
+	match t {
+		.CondBr(c, _, _) => c == target
+		.Switch(v, _, _, _) => v == target
+		.Ret(hr, v) => hr && v == target
+		_ => false
+	}
+}
+
+fun DeferFindSlotAddrDef(fn: ^IrFunc, vreg: I64) -> I64 {
+	var sid = -1
+	var count = 0
+	for blk in fn.blocks {
+		for inst in blk.insts {
+			let d = IrInstDefVReg(inst)
+			if d == vreg {
+				count += 1
+				match inst {
+					.SlotAddr(_, s) => sid = s
+					_ => return -1
+				}
+			}
+		}
+	}
+	if count == 1 && sid >= 0 && sid < fn.slots.Len() {
+		return sid
+	}
+	-1
+}
+
+fun DeferNewVReg(fn: ^IrFunc, kind: IrValKind, linType: String, size: I64) -> I64 {
+	let id = fn.vregs.Len()
+	fn.vregs.Push(IrVReg{
+		id: id
+		kind: kind
+		linType: linType
+		size: size
+	})
+	id
+}
+
+fun DeferEnsureLayout(prog: ^IrProgram, name: String, kind: IrValKind, size: I64, align: I64) -> I64 {
+	if prog.layoutByType.Has(name) {
+		return prog.layoutByType.GetOr(name, -1)
+	}
+	let lid = prog.layouts.Len()
+	prog.layouts.Push(box IrTypeLayout{
+		id: lid
+		linType: name
+		key: sem.TypeKeyStr(name)
+		kind: kind
+		size: size
+		align: align
+		isManagedPtr: false
+		isAggregate: match kind {
+			.Aggregate(_) => true
+			_ => false
+		}
+		isEnum: false
+		hasBaseEnum: false
+		isArray: false
+		elemType: ""
+		arrayLen: 0
+		elemStride: 0
+		fields: []
+		variants: []
+		gcPtrOffsets: []
+		payloadOffset: 0
+		descSym: ""
+		traceSym: ""
+	})
+	prog.layoutByType.Set(name, lid)
+	lid
+}
+
+fun DeferEnsureAggLayout(prog: ^IrProgram, name: String, size: I64, align: I64) -> I64 {
+	if prog.layoutByType.Has(name) {
+		return prog.layoutByType.GetOr(name, -1)
+	}
+	let lid = prog.layouts.Len()
+	prog.layouts.Push(box IrTypeLayout{
+		id: lid
+		linType: name
+		key: sem.TypeKeyStr(name)
+		kind: .Aggregate(lid)
+		size: size
+		align: align
+		isManagedPtr: false
+		isAggregate: true
+		isEnum: false
+		hasBaseEnum: false
+		isArray: false
+		elemType: ""
+		arrayLen: 0
+		elemStride: 0
+		fields: []
+		variants: []
+		gcPtrOffsets: []
+		payloadOffset: 0
+		descSym: ""
+		traceSym: ""
+	})
+	prog.layoutByType.Set(name, lid)
+	lid
+}
+
+fun DeferMarkThunkInlineHint(prog: ^IrProgram, thunkSym: String) {
+	if !prog.funcByName.Has(thunkSym) {
+		return
+	}
+	let tid = prog.funcByName.GetOr(thunkSym, -1)
+	if tid < 0 || tid >= prog.funcs.Len() {
+		return
+	}
+	let tf = prog.funcs[tid]
+	if tf.blocks.Len() <= 6 && tf.vregs.Len() <= 80 && !tf.hasDefer && tf.inlineHint == 0 {
+		tf.inlineHint = 1
+	}
+}
+
+fun DeferBitMask(idx: I64) -> I64 {
+	(1u64 << (idx as U64)) as I64
+}
+
+fun DeferBitClearMask(idx: I64) -> I64 {
+	(~(1u64 << (idx as U64))) as I64
+}
+
+fun DeferNewBlock(fn: ^IrFunc, label: String) -> I64 {
+	let id = fn.blocks.Len()
+	fn.blocks.Push(box IrBlock{
+		id: id
+		label: label
+		insts: []
+		term: IrTerm.Unset
+		terminated: false
+	})
+	id
+}
+
+fun DeferEmitClearBit(fn: ^IrFunc, blk: ^IrBlock, frameSlot: I64, bitIdx: I64, ptrSize: I64) {
+	let fa = DeferNewVReg(fn, .Ptr, "*CVoid", ptrSize)
+	let oldBits = DeferNewVReg(fn, .U64, "U64", 8)
+	let clrMask = DeferNewVReg(fn, .U64, "U64", 8)
+	let newBits = DeferNewVReg(fn, .U64, "U64", 8)
+	blk.insts.Push(IrInst.SlotAddr(fa, frameSlot))
+	blk.insts.Push(IrInst.RawLoad(oldBits, fa, 0, .U64, 8))
+	blk.insts.Push(IrInst.ConstInt(clrMask, DeferBitClearMask(bitIdx), .U64))
+	blk.insts.Push(IrInst.BinOp(newBits, "&", oldBits, clrMask, .U64))
+	blk.insts.Push(IrInst.RawStore(fa, 0, newBits, .U64, 8))
+}
+
+fun DeferEmitThunkCall(fn: ^IrFunc, blk: ^IrBlock, site: DeferSite, ptrSize: I64) {
+	let envPtr = DeferNewVReg(fn, .Ptr, "*CVoid", ptrSize)
+	if site.envSlot >= 0 {
+		blk.insts.Push(IrInst.SlotAddr(envPtr, site.envSlot))
+	} else {
+		blk.insts.Push(IrInst.ConstNull(envPtr, .Ptr))
+	}
+	blk.insts.Push(IrInst.CallDirect(-1, site.thunkSym, [envPtr], .Void, 0))
+}
+
+fun DeferSynthesizePanicFn(
+	prog: ^IrProgram,
+	fn: ^IrFunc,
+	sites: List[DeferSite],
+	headerSize: I64,
+	ptrSize: I64,
+) -> String {
+	let pName = "__lin_defer_panic_" + fn.name
+	let ptrLayId = DeferEnsureLayout(prog, "*CVoid", .Ptr, ptrSize, ptrSize)
+	let pf = box IrFunc{
+		name: pName
+		linName: pName
+		params: [IrParam{
+			name: "__frame"
+			linType: "*CVoid"
+			kind: .Ptr
+			size: ptrSize
+			isVar: false
+			slotId: 0
+		}]
+		retKind: .Void
+		retType: "Unit"
+		retSize: 0
+		slots: [IrSlot{
+			id: 0
+			name: "__frame"
+			linType: "*CVoid"
+			layoutId: ptrLayId
+			size: ptrSize
+			align: ptrSize
+			isGcRoot: false
+			isPinned: false
+			isVarParam: false
+		}]
+		vregs: []
+		blocks: []
+		isNoGC: fn.isNoGC
+		isNoReturn: false
+		isExport: false
+		isEntryMain: false
+		hasDefer: false
+		isVarArg: false
+		isCold: true
+		inlineHint: -1
+		isBodyLowered: true
+	}
+	let entryId = DeferNewBlock(pf, "entry")
+	let frameAddr = DeferNewVReg(pf, .Ptr, "*CVoid", ptrSize)
+	let framePtr = DeferNewVReg(pf, .Ptr, "*CVoid", ptrSize)
+	pf.blocks[entryId].insts.Push(IrInst.SlotAddr(frameAddr, 0))
+	pf.blocks[entryId].insts.Push(IrInst.Load(framePtr, frameAddr, 0, .Ptr, ptrSize))
+
+	var curId = entryId
+	var i = sites.Len() - 1
+	for i >= 0 {
+		let st = sites[i]
+		let runId = DeferNewBlock(pf, "dp_run_" + i.ToString())
+		let nextId = DeferNewBlock(pf, "dp_next_" + i.ToString())
+
+		let curBlk = pf.blocks[curId]
+		let bits = DeferNewVReg(pf, .U64, "U64", 8)
+		let mask = DeferNewVReg(pf, .U64, "U64", 8)
+		let masked = DeferNewVReg(pf, .U64, "U64", 8)
+		let zero = DeferNewVReg(pf, .U64, "U64", 8)
+		let cond = DeferNewVReg(pf, .Bool, "Bool", 1)
+		curBlk.insts.Push(IrInst.RawLoad(bits, framePtr, 0, .U64, 8))
+		curBlk.insts.Push(IrInst.ConstInt(mask, DeferBitMask(st.bitIdx), .U64))
+		curBlk.insts.Push(IrInst.BinOp(masked, "&", bits, mask, .U64))
+		curBlk.insts.Push(IrInst.ConstInt(zero, 0, .U64))
+		curBlk.insts.Push(IrInst.Cmp(cond, "!=", masked, zero, .U64))
+		curBlk.term = IrTerm.CondBr(cond, runId, nextId)
+		curBlk.terminated = true
+
+		let runBlk = pf.blocks[runId]
+		let clrMask = DeferNewVReg(pf, .U64, "U64", 8)
+		let cleared = DeferNewVReg(pf, .U64, "U64", 8)
+		runBlk.insts.Push(IrInst.ConstInt(clrMask, DeferBitClearMask(st.bitIdx), .U64))
+		runBlk.insts.Push(IrInst.BinOp(cleared, "&", bits, clrMask, .U64))
+		runBlk.insts.Push(IrInst.RawStore(framePtr, 0, cleared, .U64, 8))
+		let envPtr = DeferNewVReg(pf, .Ptr, "*CVoid", ptrSize)
+		if st.envIdx >= 0 {
+			let envOff = headerSize + st.envIdx * ptrSize
+			runBlk.insts.Push(IrInst.RawLoad(envPtr, framePtr, envOff, .Ptr, ptrSize))
+		} else {
+			runBlk.insts.Push(IrInst.ConstNull(envPtr, .Ptr))
+		}
+		runBlk.insts.Push(IrInst.CallDirect(-1, st.thunkSym, [envPtr], .Void, 0))
+		runBlk.term = IrTerm.Br(nextId)
+		runBlk.terminated = true
+
+		curId = nextId
+		i -= 1
+	}
+	pf.blocks[curId].term = IrTerm.Ret(false, -1)
+	pf.blocks[curId].terminated = true
+
+	let fid = prog.funcs.Len()
+	prog.funcByName.Set(pName, fid)
+	prog.funcs.Push(pf)
+	pName
+}
+
+fun DeferStripDeadOps(fn: ^IrFunc) {
+	for blk in fn.blocks {
+		let kept: List[IrInst] = []
+		for inst in blk.insts {
+			match inst {
+				.DeferMark(_) | .DeferRunUntil(_) => {}
+				_ => kept.Push(inst)
+			}
+		}
+		blk.insts = kept
+	}
+	fn.hasDefer = false
+}
+
+pub fun OptimizeOpenCodedDefers(prog: ^IrProgram) {
+	if prog.session.hotNoInline {
+		return
+	}
+	let ptrSize = if prog.targetArch == "wasm32" || prog.targetArch == "riscv32" ||
+			prog.targetArch == "thumbv7m" {
+		4
+	} else {
+		8
+	}
+	let allowPlanA = prog.session.targetOS != "none" && !prog.session.bareMode
+	let origLen = prog.funcs.Len()
+	let mayPanic = DeferComputeMayPanic(prog, origLen)
+	let modified: List[^IrFunc] = []
+
+	var fi = 0
+	for fi < origLen {
+		let fn = prog.funcs[fi]
+		if !fn.isBodyLowered || fn.blocks.Len() == 0 {
+			fi += 1
+			continue
+		}
+		let marks: List[DeferMarkSite] = []
+		let pushes: List[DeferSite] = []
+		let runs: List[DeferRunSite] = []
+		let nBlks = fn.blocks.Len()
+		var bi = 0
+		for bi < nBlks {
+			let blk = fn.blocks[bi]
+			var ii = 0
+			for ii < blk.insts.Len() {
+				match blk.insts[ii] {
+					.DeferMark(d) => {
+						marks.Push(DeferMarkSite{ blk: bi; instIdx: ii; reg: d })
+					}
+					.DeferPush(sym, envR, envSz) => {
+						pushes.Push(DeferSite{
+							blk: bi
+							instIdx: ii
+							thunkSym: sym
+							envReg: envR
+							envSize: envSz
+							envSlot: -1
+							bitIdx: -1
+							envIdx: -1
+						})
+					}
+					.DeferRunUntil(mr) => {
+						runs.Push(DeferRunSite{ blk: bi; instIdx: ii; markReg: mr })
+					}
+					_ => {}
+				}
+				ii += 1
+			}
+			bi += 1
+		}
+		if marks.Len() == 0 && pushes.Len() == 0 && runs.Len() == 0 {
+			fi += 1
+			continue
+		}
+		if pushes.Len() == 0 {
+			// Check no non-defer instruction uses any mark vreg before stripping.
+			var markUsed = false
+			for m in marks {
+				for blk in fn.blocks {
+					for inst in blk.insts {
+						match inst {
+							.DeferRunUntil(_) => {}
+							_ => {
+								if DeferInstUsesVReg(inst, m.reg) {
+									markUsed = true
+									break
+								}
+							}
+						}
+					}
+					if markUsed || DeferTermUsesVReg(blk.term, m.reg) {
+						markUsed = true
+						break
+					}
+				}
+			}
+			if !markUsed {
+				DeferStripDeadOps(fn)
+				modified.Push(fn)
+			}
+			fi += 1
+			continue
+		}
+		if pushes.Len() > 64 {
+			fi += 1
+			continue
+		}
+
+		// Find function-entry DeferMark in block 0.
+		var funcMarkIdx = -1
+		var mi = 0
+		for mi < marks.Len() {
+			if marks[mi].blk == 0 {
+				if funcMarkIdx < 0 {
+					funcMarkIdx = mi
+				}
+			}
+			mi += 1
+		}
+		if funcMarkIdx < 0 {
+			fi += 1
+			continue
+		}
+		let funcMark = marks[funcMarkIdx]
+		let funcMarkReg = funcMark.reg
+
+		// Ensure no non-DeferRunUntil instruction uses any mark register.
+		var badMarkUse = false
+		for m in marks {
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.DeferRunUntil(_) => {}
+						_ => {
+							if DeferInstUsesVReg(inst, m.reg) {
+								badMarkUse = true
+								break
+							}
+						}
+					}
+				}
+				if badMarkUse || DeferTermUsesVReg(blk.term, m.reg) {
+					badMarkUse = true
+					break
+				}
+			}
+			if badMarkUse {
+				break
+			}
+		}
+		if badMarkUse {
+			fi += 1
+			continue
+		}
+
+		// Build CFG succs/preds.
+		let succs: List[List[I64]] = []
+		let preds: List[List[I64]] = []
+		bi = 0
+		for bi < nBlks {
+			preds.Push([])
+			bi += 1
+		}
+		bi = 0
+		for bi < nBlks {
+			let s = DeferTermSuccs(fn.blocks[bi].term, nBlks)
+			for nb in s {
+				preds[nb].Push(bi)
+			}
+			succs.Push(s)
+			bi += 1
+		}
+
+		// Validate mark lookup helper.
+		let markBlkByReg: Map[I64, I64] = [:]
+		for m in marks {
+			markBlkByReg.Set(m.reg, m.blk)
+		}
+
+		// Validate all DeferRunUntil sites.
+		var eligible = true
+		let retRunByBlk = IrNewI64List(nBlks, -1)
+		let retBlks: List[I64] = []
+		for r in runs {
+			if r.markReg == funcMarkReg {
+				let isRet = match fn.blocks[r.blk].term {
+					.Ret(_, _) => true
+					_ => false
+				}
+				if !isRet || retRunByBlk[r.blk] >= 0 {
+					eligible = false
+					break
+				}
+				for p in pushes {
+					if p.blk == r.blk && p.instIdx > r.instIdx {
+						eligible = false
+						break
+					}
+				}
+				if !eligible {
+					break
+				}
+				retRunByBlk[r.blk] = r.instIdx
+				retBlks.Push(r.blk)
+			} else {
+				// Loop mark: only safe to drop if no DeferPush is between mark and run.
+				if !markBlkByReg.Has(r.markReg) {
+					eligible = false
+					break
+				}
+				let mBlk = markBlkByReg.GetOr(r.markReg, -1)
+				let reachFromM = DeferReachableFrom([mBlk], succs, nBlks)
+				for p in pushes {
+					if reachFromM[p.blk] {
+						if p.blk == r.blk && p.instIdx < r.instIdx {
+							eligible = false
+							break
+						}
+						let reachFromP = DeferReachableFrom(succs[p.blk], succs, nBlks)
+						if reachFromP[r.blk] {
+							eligible = false
+							break
+						}
+					}
+				}
+				if !eligible {
+					break
+				}
+			}
+		}
+		if !eligible || retBlks.Len() == 0 {
+			fi += 1
+			continue
+		}
+
+		// Check no DeferPush is inside a loop.
+		for p in pushes {
+			let reachAfterP = DeferReachableFrom(succs[p.blk], succs, nBlks)
+			if reachAfterP[p.blk] {
+				eligible = false
+				break
+			}
+		}
+		if !eligible {
+			fi += 1
+			continue
+		}
+
+		// Check every Ret block reachable from a DeferPush has a DeferRunUntil(funcMarkReg).
+		let reachFromPush: List[List[Bool]] = []
+		var pi = 0
+		for pi < pushes.Len() {
+			let p = pushes[pi]
+			let rfp = DeferReachableFrom(succs[p.blk], succs, nBlks)
+			rfp[p.blk] = true
+			bi = 0
+			for bi < nBlks {
+				if rfp[bi] {
+					let isRet = match fn.blocks[bi].term {
+						.Ret(_, _) => true
+						_ => false
+					}
+					if isRet && retRunByBlk[bi] < 0 {
+						eligible = false
+						break
+					}
+				}
+				bi += 1
+			}
+			if !eligible {
+				break
+			}
+			reachFromPush.Push(rfp)
+			pi += 1
+		}
+		if !eligible {
+			fi += 1
+			continue
+		}
+
+		// Validate envSlot and thunk symbols for every DeferPush.
+		let sites: List[DeferSite] = []
+		for p in pushes {
+			if !prog.funcByName.Has(p.thunkSym) {
+				eligible = false
+				break
+			}
+			let tid = prog.funcByName.GetOr(p.thunkSym, -1)
+			if tid < 0 || tid >= prog.funcs.Len() || prog.funcs[tid].params.Len() != 1 {
+				eligible = false
+				break
+			}
+			var eslot = -1
+			if p.envSize > 0 {
+				eslot = DeferFindSlotAddrDef(fn, p.envReg)
+				if eslot < 0 {
+					eligible = false
+					break
+				}
+			}
+			sites.Push(DeferSite{
+				blk: p.blk
+				instIdx: p.instIdx
+				thunkSym: p.thunkSym
+				envReg: p.envReg
+				envSize: p.envSize
+				envSlot: eslot
+				bitIdx: -1
+				envIdx: -1
+			})
+		}
+		if !eligible {
+			fi += 1
+			continue
+		}
+
+		// Sort sites by (topoPos[blk], instIdx) and assign bitIdx 0..k-1.
+		let topoPos = DeferComputeTopoPos(succs, nBlks)
+		let order: List[I64] = []
+		pi = 0
+		for pi < sites.Len() {
+			order.Push(pi)
+			pi += 1
+		}
+		// Insertion sort (k <= 64).
+		var oi = 1
+		for oi < order.Len() {
+			let cur = order[oi]
+			let curT = topoPos[sites[cur].blk]
+			let curI = sites[cur].instIdx
+			var oj = oi - 1
+			for oj >= 0 {
+				let prev = order[oj]
+				let prevT = topoPos[sites[prev].blk]
+				let prevI = sites[prev].instIdx
+				if prevT > curT || (prevT == curT && prevI > curI) {
+					order[oj + 1] = prev
+					oj -= 1
+				} else {
+					break
+				}
+			}
+			order[oj + 1] = cur
+			oi += 1
+		}
+		let ordered: List[DeferSite] = []
+		let orderedReach: List[List[Bool]] = []
+		var bit = 0
+		for idx in order {
+			var st = sites[idx]
+			st.bitIdx = bit
+			ordered.Push(st)
+			orderedReach.Push(reachFromPush[idx])
+			bit += 1
+		}
+		let k = ordered.Len()
+
+		// Compute dominators and classify (retBlk, deferIdx): 0=never, 1=cond, 2=always.
+		let dom = DeferComputeDominators(succs, preds, nBlks)
+		let siteModeAtRet: List[List[I64]] = []
+		let siteEverCond = IrNewBoolList(k, false)
+		var anyCond = false
+		var rIdx = 0
+		for rIdx < retBlks.Len() {
+			let rb = retBlks[rIdx]
+			let runPos = retRunByBlk[rb]
+			let modes: List[I64] = []
+			var si = 0
+			for si < k {
+				let st = ordered[si]
+				var mode: I64 = 0
+				if orderedReach[si][rb] {
+					if st.blk == rb {
+						if st.instIdx < runPos {
+							mode = 2
+						} else {
+							mode = 0
+						}
+					} else if dom[rb][st.blk] {
+						mode = 2
+					} else {
+						mode = 1
+						siteEverCond[si] = true
+						anyCond = true
+					}
+				}
+				modes.Push(mode)
+				si += 1
+			}
+			siteModeAtRet.Push(modes)
+			rIdx += 1
+		}
+
+		// Determine if any mayPanic instruction is reachable AFTER any DeferPush,
+		// or if k >= 2 and any thunk_i (i >= 1) mayPanic.
+		let constInts = DeferBuildConstIntMap(fn)
+		let blkMayPanic = IrNewBoolList(nBlks, false)
+		bi = 0
+		for bi < nBlks {
+			for inst in fn.blocks[bi].insts {
+				if DeferInstMayPanic(inst, prog.funcByName, mayPanic, constInts, true) {
+					blkMayPanic[bi] = true
+					break
+				}
+			}
+			bi += 1
+		}
+		var needPlanA = false
+		var si = 0
+		for si < k {
+			let st = ordered[si]
+			if si >= 1 && mayPanic.Has(st.thunkSym) {
+				needPlanA = true
+				break
+			}
+			// Check instructions in st.blk after st.instIdx.
+			var ii = st.instIdx + 1
+			let dBlk = fn.blocks[st.blk]
+			for ii < dBlk.insts.Len() {
+				if DeferInstMayPanic(dBlk.insts[ii], prog.funcByName, mayPanic, constInts, true) {
+					needPlanA = true
+					break
+				}
+				ii += 1
+			}
+			if needPlanA {
+				break
+			}
+			// Check all blocks reachable from succs[st.blk].
+			let rSucc = DeferReachableFrom(succs[st.blk], succs, nBlks)
+			bi = 0
+			for bi < nBlks {
+				if rSucc[bi] && blkMayPanic[bi] {
+					needPlanA = true
+					break
+				}
+				bi += 1
+			}
+			if needPlanA {
+				break
+			}
+			si += 1
+		}
+
+		if needPlanA && !allowPlanA {
+			fi += 1
+			continue
+		}
+
+		// Map (blk, instIdx) -> index in `ordered` for fast push rewriting.
+		let pushAtKey: Map[I64, I64] = [:]
+		si = 0
+		for si < k {
+			pushAtKey.Set(IrPackPairKey(ordered[si].blk, ordered[si].instIdx), si)
+			si += 1
+		}
+
+		if !needPlanA {
+			// --- Plan B: Full Open-Coded (zero runtime calls, no frame link) ---
+			var bitsSlot = -1
+			if anyCond {
+				let u64LayId = DeferEnsureLayout(prog, "U64", .U64, 8, 8)
+				bitsSlot = fn.slots.Len()
+				fn.slots.Push(IrSlot{
+					id: bitsSlot
+					name: "__defer_bits_" + bitsSlot.ToString()
+					linType: "U64"
+					layoutId: u64LayId
+					size: 8
+					align: 8
+					isGcRoot: false
+					isPinned: false
+					isVarParam: false
+				})
+			}
+
+			// Pass 1: rewrite DeferMark/DeferPush and remove dead loop DeferMark/DeferRunUntil.
+			bi = 0
+			for bi < nBlks {
+				let blk = fn.blocks[bi]
+				let out: List[IrInst] = []
+				var ii = 0
+				for ii < blk.insts.Len() {
+					let inst = blk.insts[ii]
+					match inst {
+						.DeferMark(mr) => {
+							if mr == funcMarkReg && bitsSlot >= 0 {
+								let z = DeferNewVReg(fn, .U64, "U64", 8)
+								let ba = DeferNewVReg(fn, .Ptr, "*CVoid", ptrSize)
+								out.Push(IrInst.ConstInt(z, 0, .U64))
+								out.Push(IrInst.SlotAddr(ba, bitsSlot))
+								out.Push(IrInst.Store(ba, 0, z, .U64, 8))
+							}
+						}
+						.DeferPush(_, _, _) => {
+							let pkey = IrPackPairKey(bi, ii)
+							if pushAtKey.Has(pkey) {
+								let oi2 = pushAtKey.GetOr(pkey, -1)
+								if oi2 >= 0 && siteEverCond[oi2] {
+									let ba = DeferNewVReg(fn, .Ptr, "*CVoid", ptrSize)
+									let oldB = DeferNewVReg(fn, .U64, "U64", 8)
+									let m = DeferNewVReg(fn, .U64, "U64", 8)
+									let newB = DeferNewVReg(fn, .U64, "U64", 8)
+									out.Push(IrInst.SlotAddr(ba, bitsSlot))
+									out.Push(IrInst.Load(oldB, ba, 0, .U64, 8))
+									out.Push(IrInst.ConstInt(m, DeferBitMask(ordered[oi2].bitIdx), .U64))
+									out.Push(IrInst.BinOp(newB, "|", oldB, m, .U64))
+									out.Push(IrInst.Store(ba, 0, newB, .U64, 8))
+								}
+							}
+						}
+						.DeferRunUntil(mr) => {
+							if mr == funcMarkReg {
+								out.Push(inst) // sentinel for Pass 2
+							}
+						}
+						_ => out.Push(inst)
+					}
+					ii += 1
+				}
+				blk.insts = out
+				bi += 1
+			}
+
+			// Pass 2: split each Ret block at DeferRunUntil(funcMarkReg) and inline LIFO cleanup.
+			rIdx = 0
+			for rIdx < retBlks.Len() {
+				let rb = retBlks[rIdx]
+				let modes = siteModeAtRet[rIdx]
+				let rBlk = fn.blocks[rb]
+				var splitAt = -1
+				var ii = 0
+				for ii < rBlk.insts.Len() {
+					match rBlk.insts[ii] {
+						.DeferRunUntil(mr) => {
+							if mr == funcMarkReg {
+								splitAt = ii
+								break
+							}
+						}
+						_ => {}
+					}
+					ii += 1
+				}
+				if splitAt >= 0 {
+					let prefix: List[IrInst] = []
+					let suffix: List[IrInst] = []
+					ii = 0
+					for ii < rBlk.insts.Len() {
+						if ii < splitAt {
+							prefix.Push(rBlk.insts[ii])
+						} else if ii > splitAt {
+							suffix.Push(rBlk.insts[ii])
+						}
+						ii += 1
+					}
+					let afterId = DeferNewBlock(fn, "defer_ret_" + rb.ToString())
+					fn.blocks[afterId].insts = suffix
+					fn.blocks[afterId].term = rBlk.term
+					fn.blocks[afterId].terminated = rBlk.terminated
+					rBlk.insts = prefix
+					rBlk.term = IrTerm.Unset
+					rBlk.terminated = false
+
+					var anyCondAtRet = false
+					var ciCheck = 0
+					for ciCheck < k {
+						if modes[ciCheck] == 1 {
+							anyCondAtRet = true
+							break
+						}
+						ciCheck += 1
+					}
+					var hoistedBits = -1
+					if anyCondAtRet {
+						let ba = DeferNewVReg(fn, .Ptr, "*CVoid", ptrSize)
+						hoistedBits = DeferNewVReg(fn, .U64, "U64", 8)
+						fn.blocks[rb].insts.Push(IrInst.SlotAddr(ba, bitsSlot))
+						fn.blocks[rb].insts.Push(IrInst.Load(hoistedBits, ba, 0, .U64, 8))
+					}
+
+					var curId = rb
+					var ci = k - 1
+					for ci >= 0 {
+						let mode = modes[ci]
+						let st = ordered[ci]
+						if mode == 2 {
+							DeferEmitThunkCall(fn, fn.blocks[curId], st, ptrSize)
+						} else if mode == 1 {
+							let runId = DeferNewBlock(fn, "defer_run_" + rb.ToString() + "_" + ci.ToString())
+							let nextId = DeferNewBlock(fn, "defer_nxt_" + rb.ToString() + "_" + ci.ToString())
+							let curBlk = fn.blocks[curId]
+							let m = DeferNewVReg(fn, .U64, "U64", 8)
+							let mv = DeferNewVReg(fn, .U64, "U64", 8)
+							let z = DeferNewVReg(fn, .U64, "U64", 8)
+							let cnd = DeferNewVReg(fn, .Bool, "Bool", 1)
+							curBlk.insts.Push(IrInst.ConstInt(m, DeferBitMask(st.bitIdx), .U64))
+							curBlk.insts.Push(IrInst.BinOp(mv, "&", hoistedBits, m, .U64))
+							curBlk.insts.Push(IrInst.ConstInt(z, 0, .U64))
+							curBlk.insts.Push(IrInst.Cmp(cnd, "!=", mv, z, .U64))
+							curBlk.term = IrTerm.CondBr(cnd, runId, nextId)
+							curBlk.terminated = true
+
+							DeferEmitThunkCall(fn, fn.blocks[runId], st, ptrSize)
+							fn.blocks[runId].term = IrTerm.Br(nextId)
+							fn.blocks[runId].terminated = true
+							curId = nextId
+						}
+						ci -= 1
+					}
+					fn.blocks[curId].term = IrTerm.Br(afterId)
+					fn.blocks[curId].terminated = true
+				}
+				rIdx += 1
+			}
+			fn.hasDefer = false
+			for st in ordered {
+				DeferMarkThunkInlineHint(prog, st.thunkSym)
+			}
+			modified.Push(fn)
+		} else {
+			// --- Plan A: Hybrid Open-Coded + Stack Frame Single-Node ---
+			let headerSize = IrAlignUp(8 + 3 * ptrSize, 8)
+			var nEnvs = 0
+			si = 0
+			for si < k {
+				if ordered[si].envSlot >= 0 {
+					var st = ordered[si]
+					st.envIdx = nEnvs
+					ordered[si] = st
+					nEnvs += 1
+				}
+				si += 1
+			}
+			let frameSize = IrAlignUp(headerSize + nEnvs * ptrSize, 8)
+			let frameLayName = "__defer_frame_" + frameSize.ToString()
+			let frameLayId = DeferEnsureAggLayout(prog, frameLayName, frameSize, 8)
+			let frameSlot = fn.slots.Len()
+			fn.slots.Push(IrSlot{
+				id: frameSlot
+				name: "__defer_frame_s_" + frameSlot.ToString()
+				linType: frameLayName
+				layoutId: frameLayId
+				size: frameSize
+				align: 8
+				isGcRoot: false
+				isPinned: false
+				isVarParam: false
+			})
+
+			let panicSym = DeferSynthesizePanicFn(prog, fn, ordered, headerSize, ptrSize)
+			let headSlotPtrReg = DeferNewVReg(fn, .Ptr, "*CVoid", ptrSize)
+
+			// Compute statically known frame.bits masks at each DeferPush so we can emit a single store.
+			let siteConstKnown = IrNewBoolList(k, false)
+			let siteConstMask: List[U64] = []
+			si = 0
+			for si < k {
+				let st = ordered[si]
+				let db = st.blk
+				let pos = st.instIdx
+				var known = true
+				var cmask: U64 = 1u64 << (st.bitIdx as U64)
+				var jj = 0
+				for jj < si {
+					let pj = ordered[jj]
+					if (pj.blk == db && pj.instIdx < pos) || (pj.blk != db && dom[db][pj.blk]) {
+						cmask = cmask | (1u64 << (pj.bitIdx as U64))
+					} else if !orderedReach[jj][db] {
+						// pj cannot reach db -> bit is definitely 0
+					} else {
+						known = false
+						break
+					}
+					jj += 1
+				}
+				siteConstKnown[si] = known
+				siteConstMask.Push(cmask)
+				si += 1
+			}
+
+			// Pass 1: rewrite DeferMark/DeferPush and remove dead loop DeferMark/DeferRunUntil.
+			bi = 0
+			for bi < nBlks {
+				let blk = fn.blocks[bi]
+				let out: List[IrInst] = []
+				var ii = 0
+				for ii < blk.insts.Len() {
+					let inst = blk.insts[ii]
+					match inst {
+						.DeferMark(mr) => {
+							if mr == funcMarkReg {
+								let fa = DeferNewVReg(fn, .Ptr, "*CVoid", ptrSize)
+								let pa = DeferNewVReg(fn, .Ptr, "*CVoid", ptrSize)
+								out.Push(IrInst.SlotAddr(fa, frameSlot))
+								out.Push(IrInst.FuncAddr(pa, panicSym))
+								out.Push(IrInst.CallDirect(headSlotPtrReg, "lin_defer_frame_push", [fa, pa], .Ptr, ptrSize))
+							}
+						}
+						.DeferPush(_, _, _) => {
+							let pkey = IrPackPairKey(bi, ii)
+							if pushAtKey.Has(pkey) {
+								let oi2 = pushAtKey.GetOr(pkey, -1)
+								if oi2 >= 0 {
+									let st = ordered[oi2]
+									let fa = DeferNewVReg(fn, .Ptr, "*CVoid", ptrSize)
+									out.Push(IrInst.SlotAddr(fa, frameSlot))
+									if st.envSlot >= 0 {
+										let ea = DeferNewVReg(fn, .Ptr, "*CVoid", ptrSize)
+										out.Push(IrInst.SlotAddr(ea, st.envSlot))
+										out.Push(IrInst.RawStore(fa, headerSize + st.envIdx * ptrSize, ea, .Ptr, ptrSize))
+									}
+									if siteConstKnown[oi2] {
+										let cm = DeferNewVReg(fn, .U64, "U64", 8)
+										out.Push(IrInst.ConstInt(cm, siteConstMask[oi2] as I64, .U64))
+										out.Push(IrInst.RawStore(fa, 0, cm, .U64, 8))
+									} else {
+										let oldB = DeferNewVReg(fn, .U64, "U64", 8)
+										let m = DeferNewVReg(fn, .U64, "U64", 8)
+										let newB = DeferNewVReg(fn, .U64, "U64", 8)
+										out.Push(IrInst.RawLoad(oldB, fa, 0, .U64, 8))
+										out.Push(IrInst.ConstInt(m, DeferBitMask(st.bitIdx), .U64))
+										out.Push(IrInst.BinOp(newB, "|", oldB, m, .U64))
+										out.Push(IrInst.RawStore(fa, 0, newB, .U64, 8))
+									}
+								}
+							}
+						}
+						.DeferRunUntil(mr) => {
+							if mr == funcMarkReg {
+								out.Push(inst) // sentinel for Pass 2
+							}
+						}
+						_ => out.Push(inst)
+					}
+					ii += 1
+				}
+				blk.insts = out
+				bi += 1
+			}
+
+			// Pass 2: split each Ret block at DeferRunUntil(funcMarkReg), emit LIFO cleanup + inline unlink.
+			rIdx = 0
+			for rIdx < retBlks.Len() {
+				let rb = retBlks[rIdx]
+				let modes = siteModeAtRet[rIdx]
+				let rBlk = fn.blocks[rb]
+				var splitAt = -1
+				var ii = 0
+				for ii < rBlk.insts.Len() {
+					match rBlk.insts[ii] {
+						.DeferRunUntil(mr) => {
+							if mr == funcMarkReg {
+								splitAt = ii
+								break
+							}
+						}
+						_ => {}
+					}
+					ii += 1
+				}
+				if splitAt >= 0 {
+					let prefix: List[IrInst] = []
+					let suffix: List[IrInst] = []
+					ii = 0
+					for ii < rBlk.insts.Len() {
+						if ii < splitAt {
+							prefix.Push(rBlk.insts[ii])
+						} else if ii > splitAt {
+							suffix.Push(rBlk.insts[ii])
+						}
+						ii += 1
+					}
+					let afterId = DeferNewBlock(fn, "defer_ret_" + rb.ToString())
+					fn.blocks[afterId].insts = suffix
+					fn.blocks[afterId].term = rBlk.term
+					fn.blocks[afterId].terminated = rBlk.terminated
+					rBlk.insts = prefix
+					rBlk.term = IrTerm.Unset
+					rBlk.terminated = false
+
+					var anyEarlierMayPanic = false
+					var piPanic = 0
+					for piPanic < k {
+						if mayPanic.Has(ordered[piPanic].thunkSym) {
+							anyEarlierMayPanic = true
+							break
+						}
+						piPanic += 1
+					}
+					var anyCondAtRet = false
+					var ciCheck = 0
+					for ciCheck < k {
+						if modes[ciCheck] == 1 {
+							anyCondAtRet = true
+							break
+						}
+						ciCheck += 1
+					}
+					var hoistedBits = -1
+					if !anyEarlierMayPanic && anyCondAtRet {
+						let faHoist = DeferNewVReg(fn, .Ptr, "*CVoid", ptrSize)
+						hoistedBits = DeferNewVReg(fn, .U64, "U64", 8)
+						fn.blocks[rb].insts.Push(IrInst.SlotAddr(faHoist, frameSlot))
+						fn.blocks[rb].insts.Push(IrInst.RawLoad(hoistedBits, faHoist, 0, .U64, 8))
+					}
+					var curId = rb
+					var ci = k - 1
+					for ci >= 0 {
+						let mode = modes[ci]
+						let st = ordered[ci]
+						var needClearBit = false
+						if anyEarlierMayPanic {
+							var jj = 0
+							for jj <= ci {
+								if mayPanic.Has(ordered[jj].thunkSym) {
+									needClearBit = true
+									break
+								}
+								jj += 1
+							}
+						}
+						if mode == 2 {
+							if needClearBit {
+								DeferEmitClearBit(fn, fn.blocks[curId], frameSlot, st.bitIdx, ptrSize)
+							}
+							DeferEmitThunkCall(fn, fn.blocks[curId], st, ptrSize)
+						} else if mode == 1 {
+							let runId = DeferNewBlock(fn, "defer_run_" + rb.ToString() + "_" + ci.ToString())
+							let nextId = DeferNewBlock(fn, "defer_nxt_" + rb.ToString() + "_" + ci.ToString())
+							let curBlk = fn.blocks[curId]
+							let bv = if hoistedBits >= 0 {
+								hoistedBits
+							} else {
+								let fa = DeferNewVReg(fn, .Ptr, "*CVoid", ptrSize)
+								let loaded = DeferNewVReg(fn, .U64, "U64", 8)
+								curBlk.insts.Push(IrInst.SlotAddr(fa, frameSlot))
+								curBlk.insts.Push(IrInst.RawLoad(loaded, fa, 0, .U64, 8))
+								loaded
+							}
+							let m = DeferNewVReg(fn, .U64, "U64", 8)
+							let mv = DeferNewVReg(fn, .U64, "U64", 8)
+							let z = DeferNewVReg(fn, .U64, "U64", 8)
+							let cnd = DeferNewVReg(fn, .Bool, "Bool", 1)
+							curBlk.insts.Push(IrInst.ConstInt(m, DeferBitMask(st.bitIdx), .U64))
+							curBlk.insts.Push(IrInst.BinOp(mv, "&", bv, m, .U64))
+							curBlk.insts.Push(IrInst.ConstInt(z, 0, .U64))
+							curBlk.insts.Push(IrInst.Cmp(cnd, "!=", mv, z, .U64))
+							curBlk.term = IrTerm.CondBr(cnd, runId, nextId)
+							curBlk.terminated = true
+
+							if needClearBit {
+								DeferEmitClearBit(fn, fn.blocks[runId], frameSlot, st.bitIdx, ptrSize)
+							}
+							DeferEmitThunkCall(fn, fn.blocks[runId], st, ptrSize)
+							fn.blocks[runId].term = IrTerm.Br(nextId)
+							fn.blocks[runId].terminated = true
+							curId = nextId
+						}
+						ci -= 1
+					}
+					// Inline frame pop (2 memory ops, zero calls):
+					let popBlk = fn.blocks[curId]
+					let faPop = DeferNewVReg(fn, .Ptr, "*CVoid", ptrSize)
+					let prevFrame = DeferNewVReg(fn, .Ptr, "*CVoid", ptrSize)
+					popBlk.insts.Push(IrInst.SlotAddr(faPop, frameSlot))
+					popBlk.insts.Push(IrInst.RawLoad(prevFrame, faPop, 8, .Ptr, ptrSize))
+					popBlk.insts.Push(IrInst.RawStore(headSlotPtrReg, 0, prevFrame, .Ptr, ptrSize))
+					popBlk.term = IrTerm.Br(afterId)
+					popBlk.terminated = true
+				}
+				rIdx += 1
+			}
+			for st in ordered {
+				DeferMarkThunkInlineHint(prog, st.thunkSym)
+			}
+			modified.Push(fn)
+		}
+		fi += 1
+	}
+
+	if modified.Len() > 0 {
+		let allowSimd32 = prog.targetArch == "x86_64" &&
+			(prog.session.CpuBaselineForArch("x86_64") & 0xFFu64) == 0xFFu64
+		OptimizeIrFuncsParallel(modified, allowSimd32, !prog.session.raceDetect, .None)
+	}
+}
