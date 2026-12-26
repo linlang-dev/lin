@@ -20,8 +20,61 @@ export LIN_TOOLCHAIN := "local"
 default:
     @just --list
 
-# 提交前终检与 CI 门禁：零外部工具链自举不动点校验（stage1 == stage2）+ stage2 全量测试
-check: bootstrap
+# 提交前终检与 CI 门禁：静态卫生检查 + 零外部工具链自举不动点校验（stage1 == stage2）+ stage2 全量测试
+check: hygiene bootstrap
+
+# 静态卫生门禁：禁止源码/测试中硬编码本机或 worktree 绝对路径
+[windows]
+hygiene:
+    $ErrorActionPreference = 'Stop'; \
+    $root = (Get-Location).Path.TrimEnd('\','/') + [System.IO.Path]::DirectorySeparatorChar; \
+    $r1 = 'lin-wt[/\\]'; \
+    $r2 = '/mnt/[a-z]/|/home/[a-zA-Z0-9_.-]+/|/Users/[a-zA-Z0-9_.-]+/|[A-Za-z]:[/\\](Lin|Users)[/\\]|[A-Za-z]:[/\\][^"'' ]*\.lin[/\\]bin[/\\]lin(\.exe)?'; \
+    $allow = @('compiler/manifest/manifest_test.lin', 'std/path/path_test.lin'); \
+    $bad = 0; \
+    foreach ($dir in @('compiler', 'tests', 'core', 'std', 'runtime')) { \
+        if (-not (Test-Path $dir)) { continue }; \
+        foreach ($f in (Get-ChildItem -Path $dir -Recurse -File -Filter '*.lin' | Sort-Object FullName)) { \
+            $rel = $f.FullName.Substring($root.Length).Replace('\','/'); \
+            $skipR2 = ($allow -contains $rel); \
+            $lines = [System.IO.File]::ReadAllLines($f.FullName); \
+            for ($i = 0; $i -lt $lines.Length; $i++) { \
+                $line = $lines[$i]; \
+                if ([regex]::IsMatch($line, $r1) -or (-not $skipR2 -and [regex]::IsMatch($line, $r2))) { \
+                    Write-Output ("$rel" + ':' + ($i + 1) + ':' + $line); \
+                    $bad = 1 \
+                } \
+            } \
+        } \
+    }; \
+    if ($bad -ne 0) { \
+        Write-Output 'error: hardcoded local/worktree paths found; use TestLinExe() in compiler/frontend_test_helpers_test.lin for CLI E2E tests.'; \
+        exit 1 \
+    }; \
+    Write-Output 'Hygiene OK (no hardcoded local paths)'
+
+[unix]
+hygiene:
+    #!/usr/bin/env sh
+    set -eu
+    r1='lin-wt[/\\]'
+    r2='/mnt/[a-z]/|/home/[a-zA-Z0-9_.-]+/|/Users/[a-zA-Z0-9_.-]+/|[A-Za-z]:[/\\](Lin|Users)[/\\]|[A-Za-z]:[/\\][^"'"'"' ]*\.lin[/\\]bin[/\\]lin(\.exe)?'
+    bad=0
+    hits="$(find compiler tests core std runtime -type f -name '*.lin' -exec grep -nE "$r1" {} + 2>/dev/null || true)"
+    if [ -n "$hits" ]; then
+        printf '%s\n' "$hits" >&2
+        bad=1
+    fi
+    hits="$(find compiler tests core std runtime -type f -name '*.lin' ! -path 'compiler/manifest/manifest_test.lin' ! -path 'std/path/path_test.lin' -exec grep -nE "$r2" {} + 2>/dev/null || true)"
+    if [ -n "$hits" ]; then
+        printf '%s\n' "$hits" >&2
+        bad=1
+    fi
+    if [ "$bad" -ne 0 ]; then
+        echo "error: hardcoded local/worktree paths found; use TestLinExe() in compiler/frontend_test_helpers_test.lin for CLI E2E tests." >&2
+        exit 1
+    fi
+    echo "Hygiene OK (no hardcoded local paths)"
 
 [windows]
 _ensure-bin:
@@ -357,7 +410,7 @@ bump-stage0 mode="publish" tag="auto": bootstrap
 
 # 分层全平台测试矩阵（Tier 1 宿主机全量 + Tier 2 沙箱 VM 全量 + Tier 3 跨架构 QEMU 核心 E2E + Tier 4 无宿主机交叉构建）
 [windows]
-test-all: build
+test-all: hygiene build
     $ErrorActionPreference = 'Stop'; \
     New-Item -ItemType Directory -Force -Path .lin\tmp, .lin\bin | Out-Null; \
     if (-not $env:LIN_VERIFY_IR) { $env:LIN_VERIFY_IR = '1' }; \
@@ -530,7 +583,7 @@ test-all: build
     wsl.exe bash "$wslSh"; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 [unix]
-test-all: build
+test-all: hygiene build
     #!/usr/bin/env bash
     set -euo pipefail
     export PATH="$HOME/.local/bin:$PATH"
