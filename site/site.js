@@ -46,6 +46,7 @@ root.dataset.theme = preference("lin-doc-theme")
 export const t = (zh, en) => language === "zh" ? zh : en;
 
 const links = [
+  ["tour", "tour/index.html", "互动教程", "Tour"],
   ["guide", "guide/index.html", "使用手册", "Guide"],
   ["spec", "spec/index.html", "语言规范", "Spec"],
   ["docs", "docs/index.html", "API 文档", "API Docs"],
@@ -143,7 +144,8 @@ function setupCopy() {
 
 export function mountSite(page, render) {
   document.querySelector(".site-header").innerHTML = header(page);
-  document.querySelector(".site-footer").innerHTML = footer();
+  const footerEl = document.querySelector(".site-footer");
+  if (footerEl) footerEl.innerHTML = footer();
   setupMenu();
   setupCopy();
 
@@ -301,20 +303,174 @@ function findMatchingDelim(src, openIdx, openCh, closeCh) {
   return depth === 0 ? i - 1 : -1;
 }
 
+function highlightNonStringLin(chunk) {
+  const tokens = /@[a-zA-Z_][\w:]*|\b0[xX][0-9A-Fa-f_]+(?:\.[0-9A-Fa-f_]+)?(?:[pP][+-]?[0-9_]+)?[A-Za-z0-9]*|\b\d[\w.]*|[a-zA-Z_]\w*|->|=>|<-|[<>&]/g;
+  let out = "";
+  let last = 0;
+  for (const m of chunk.matchAll(tokens)) {
+    const idx = m.index;
+    const token = m[0];
+    if (idx > last) out += escapeHtml(chunk.slice(last, idx));
+    last = idx + token.length;
+    if (token.startsWith("@")) out += spanTok("attribute", token);
+    else if (/^\d/.test(token)) out += spanTok("number", token);
+    else if (keywords.has(token)) out += spanTok("keyword", token);
+    else if (chunk[idx + token.length] === "(") out += spanTok("function", token);
+    else if (/^[A-Z]/.test(token)) out += spanTok("type", token);
+    else out += escapeHtml(token);
+  }
+  if (last < chunk.length) out += escapeHtml(chunk.slice(last));
+  return out;
+}
+
+function matchHashes(src, pos, count) {
+  if (pos + count > src.length) return false;
+  for (let k = 0; k < count; k += 1) {
+    if (src[pos + k] !== "#") return false;
+  }
+  return true;
+}
+
+function scanAndHighlightString(source, startIdx) {
+  const n = source.length;
+  let pos = startIdx;
+  let isByte = false;
+  if (source[pos] === "b" && (source[pos + 1] === '"' || source[pos + 1] === "#")) {
+    isByte = true;
+    pos += 1;
+  }
+  let hashes = 0;
+  while (pos + hashes < n && source[pos + hashes] === "#") hashes += 1;
+  if (pos + hashes >= n || source[pos + hashes] !== '"') return null;
+
+  pos += hashes;
+  const isTriple = !isByte && source[pos + 1] === '"' && source[pos + 2] === '"';
+  pos += isTriple ? 3 : 1;
+
+  let out = "";
+  let segStart = startIdx;
+
+  while (pos < n) {
+    const ch = source[pos];
+
+    // Escape sequence: `\` + `hashes` `#` + next char
+    if (ch === "\\" && matchHashes(source, pos + 1, hashes)) {
+      pos += 1 + hashes;
+      if (pos < n) pos += 1;
+      continue;
+    }
+
+    // Closing delimiter
+    if (isTriple) {
+      if (ch === '"' && source[pos + 1] === '"' && source[pos + 2] === '"' && matchHashes(source, pos + 3, hashes)) {
+        pos += 3 + hashes;
+        out += spanTok("string", source.slice(segStart, pos));
+        return { html: out, end: pos };
+      }
+    } else if (ch === '"' && matchHashes(source, pos + 1, hashes)) {
+      pos += 1 + hashes;
+      out += spanTok("string", source.slice(segStart, pos));
+      return { html: out, end: pos };
+    } else if (hashes === 0 && ch === "\n") {
+      // Unterminated single-line string ends at newline while typing.
+      out += spanTok("string", source.slice(segStart, pos));
+      return { html: out, end: pos };
+    }
+
+    // String interpolation: `$` + `hashes` `#` + `{expr}` (non-byte strings only)
+    if (!isByte && ch === "$" && matchHashes(source, pos + 1, hashes) && source[pos + 1 + hashes] === "{") {
+      const openBrace = pos + 1 + hashes;
+      const closeBrace = findMatchingDelim(source, openBrace, "{", "}");
+      if (closeBrace >= 0) {
+        if (pos > segStart) out += spanTok("string", source.slice(segStart, pos));
+        out += spanTok("interp", source.slice(pos, openBrace + 1));
+        out += highlightNormalLin(source.slice(openBrace + 1, closeBrace));
+        out += spanTok("interp", "}");
+        pos = closeBrace + 1;
+        segStart = pos;
+        continue;
+      }
+    }
+
+    pos += 1;
+  }
+
+  out += spanTok("string", source.slice(segStart, pos));
+  return { html: out, end: pos };
+}
+
 function highlightNormalLin(source) {
-  const tokens = /\/\/[^\n]*|\/\*[\s\S]*?\*\/|#+"""[\s\S]*?"""#+|"""[\s\S]*?"""|b?#+"[\s\S]*?"#+|b?"(?:\\.|[^"\\\n])*"?|b?'(?:\\.|[^'\\\n])*'?|@[a-zA-Z_][\w:]*|\b0[xX][0-9A-Fa-f_]+(?:\.[0-9A-Fa-f_]+)?(?:[pP][+-]?[0-9_]+)?[A-Za-z0-9]*|\b\d[\w.]*|[a-zA-Z_]\w*|->|=>|<-|[<>&]/g;
-  return source.replace(tokens, (token, index) => {
-    let kind;
-    if (token.startsWith("//") || token.startsWith("/*")) kind = "comment";
-    else if (token.startsWith('"') || token.startsWith('b"') || token.startsWith("#") || token.startsWith("b#") || token.startsWith("'") || token.startsWith("b'")) kind = "string";
-    else if (token.startsWith("@")) kind = "attribute";
-    else if (/^\d/.test(token)) kind = "number";
-    else if (keywords.has(token)) kind = "keyword";
-    else if (source[index + token.length] === "(") kind = "function";
-    else if (/^[A-Z]/.test(token)) kind = "type";
-    else return escapeHtml(token);
-    return spanTok(kind, token);
-  });
+  const n = source.length;
+  let out = "";
+  let plainStart = 0;
+  let i = 0;
+
+  const flushPlain = end => {
+    if (end > plainStart) out += highlightNonStringLin(source.slice(plainStart, end));
+  };
+
+  while (i < n) {
+    const ch = source[i];
+
+    // Line comment
+    if (ch === "/" && source[i + 1] === "/") {
+      flushPlain(i);
+      let end = i + 2;
+      while (end < n && source[end] !== "\n") end += 1;
+      out += spanTok("comment", source.slice(i, end));
+      i = end;
+      plainStart = i;
+      continue;
+    }
+
+    // Block comment
+    if (ch === "/" && source[i + 1] === "*") {
+      flushPlain(i);
+      let end = i + 2;
+      while (end + 1 < n && !(source[end] === "*" && source[end + 1] === "/")) end += 1;
+      end = end + 1 < n ? end + 2 : n;
+      out += spanTok("comment", source.slice(i, end));
+      i = end;
+      plainStart = i;
+      continue;
+    }
+
+    // Char or byte literal
+    if (ch === "'" || (ch === "b" && source[i + 1] === "'" && (i === 0 || !/[A-Za-z0-9_]/.test(source[i - 1])))) {
+      flushPlain(i);
+      let end = ch === "b" ? i + 2 : i + 1;
+      while (end < n && source[end] !== "\n") {
+        if (source[end] === "\\") { end += 2; continue; }
+        end += 1;
+        if (source[end - 1] === "'") break;
+      }
+      out += spanTok("string", source.slice(i, end));
+      i = end;
+      plainStart = i;
+      continue;
+    }
+
+    // String, raw string, triple-quoted string, or byte string
+    if (
+      ch === '"' ||
+      ch === "#" ||
+      (ch === "b" && (source[i + 1] === '"' || source[i + 1] === "#") && (i === 0 || !/[A-Za-z0-9_]/.test(source[i - 1])))
+    ) {
+      const str = scanAndHighlightString(source, i);
+      if (str) {
+        flushPlain(i);
+        out += str.html;
+        i = str.end;
+        plainStart = i;
+        continue;
+      }
+    }
+
+    i += 1;
+  }
+
+  flushPlain(n);
+  return out;
 }
 
 export function highlightLin(source) {
