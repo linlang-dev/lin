@@ -1,0 +1,209 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
+
+import std.fs
+import std.process
+import std.testing
+import diag
+import target
+import sem
+import ir
+import tools
+import driver
+
+fun FixDiagSummary(diags: List[diag.Diagnostic]) -> String {
+	let sb = StringBuilder.New()
+	for d in diags {
+		sb.Append(d.FormatPlain())
+		sb.Append("\n")
+	}
+	sb.Build()
+}
+
+fun FixHasCode(diags: List[diag.Diagnostic], code: String) -> Bool {
+	for d in diags {
+		if d.code.Code() == code {
+			return true
+		}
+	}
+	false
+}
+
+@Test
+fun TestFixAllSixRulesAndSafeGuards(t: ^testing.Test) {
+	let dir = t.TempDir() + "/fix_rules"
+	_ = fs.EnsureDir(dir)
+	let srcPath = dir + "/app.lin"
+	let src = """
+		import core.audit
+		import core.bits
+		import std.strings
+		import core.math { Abs; Clamp }
+
+		@Deprecated(replace: "NewAdd", message: "use NewAdd")
+		fun OldAdd(a: I64, b: I64) -> I64 {
+			a + b
+		}
+
+		fun NewAdd(a: I64, b: I64) -> I64 {
+			a + b
+		}
+
+		fun ComputeValue() -> I64 {
+			42
+		}
+
+		@audit.NoAlloc
+		pub fun KeepAuditAttr(x: I64) -> I64 {
+			let s = " hi "
+			let trimmed = s.Trim()
+			let unusedLocal = 10
+			var unmutVar = x + 1
+			var mutVar = 0
+			mutVar += 2
+			ComputeValue()
+			let renamed = OldAdd(unmutVar, mutVar)
+			Abs(-renamed) + trimmed.Len()
+		}
+
+		fun UnreachDemo(x: I64) -> I64 {
+			return x + 1
+			let dead = 99
+		}
+		"""
+	_ = fs.WriteText(srcPath, src)
+
+	let spec = target.HostTargetSpec()
+	let sess = ir.NewCompileSessionForTarget(spec.OsName(), spec.ArchName())
+	let ds = driver.NewDiagSession(false)
+	let files = driver.LoadAndParseEntryWithStdForSession(srcPath, dir, [:], false, "", sess, ds)
+
+	// 1. Check initial warnings & false-positive guards
+	let env = sem.BuildTypeEnvWithConfig(files, sess.SemBuildConfig())
+	env.CheckAll()
+	let allD: List[diag.Diagnostic] = []
+	for e in env.errors {
+		allD.Push(e)
+	}
+	for w in env.warnings {
+		allD.Push(w)
+	}
+	let dump = FixDiagSummary(allD)
+	t.Assert(FixHasCode(allD, "WARN004"), "expected WARN004 for unused core.bits/Clamp:\n" + dump)
+	t.Assert(FixHasCode(allD, "WARN002"), "expected WARN002 for unusedLocal:\n" + dump)
+	t.Assert(FixHasCode(allD, "WARN005"), "expected WARN005 for unmutVar:\n" + dump)
+	t.Assert(FixHasCode(allD, "SEM071"), "expected SEM071 for ComputeValue():\n" + dump)
+	t.Assert(FixHasCode(allD, "WARN003"), "expected WARN003 for OldAdd:\n" + dump)
+	t.Assert(FixHasCode(allD, "WARN001"), "expected WARN001 for unreachable dead stmt:\n" + dump)
+	t.Assert(!dump.Contains(#""core.audit""#), "core.audit used by @audit.NoAlloc must not be flagged:\n" + dump)
+	t.Assert(!dump.Contains(#""std.strings""#), "std.strings used by .Trim() must not be flagged:\n" + dump)
+	t.Assert(!dump.Contains(#""unmutVar" (prefix"#), "unmutVar is used, should be WARN005 not WARN002")
+	t.Assert(!dump.Contains(#"variable "mutVar""#), "mutVar is mutated via +=, must not trigger WARN005:\n" + dump)
+
+	// 2. AttachFixesToDiags exposes machine-readable JSON fixes
+	let rawMap: Map[String, String] = [:]
+	rawMap.Set(srcPath, src)
+	tools.AttachFixesToDiags(rawMap, allD)
+	var sawJsonFixes = false
+	for d in allD {
+		if d.fixes.Len() > 0 && d.ToJson().Contains(#""fixes":["#) {
+			sawJsonFixes = true
+			break
+		}
+	}
+	t.Assert(sawJsonFixes, "expected Diagnostic.ToJson() to include machine-readable fixes")
+
+	// 3. Dry-run Safe mode: must NOT modify disk, must NOT remove WARN001 unreachable line
+	let dryRep = driver.RunProjectFix(files, spec, sess, driver.FixOptions{ dryRun: true })
+	t.Assert(dryRep.filesChanged == 1, "expected 1 changed file in dry-run")
+	let onDiskAfterDry = fs.ReadText(srcPath).Ok() ?? ""
+	t.Equal(onDiskAfterDry, src, "dry-run must not write to disk")
+	t.Assert(
+		dryRep.files[0].diff.Contains("-import core.bits"),
+		"diff should remove core.bits:\n" + dryRep.files[0].diff,
+	)
+	t.Assert(dryRep.files[0].diff.Contains("_unusedLocal"), "diff should prefix _unusedLocal:\n" + dryRep.files[0].diff)
+	t.Assert(
+		dryRep.files[0].diff.Contains("let unmutVar"),
+		"diff should change var unmutVar -> let:\n" + dryRep.files[0].diff,
+	)
+	t.Assert(
+		dryRep.files[0].diff.Contains("_ = ComputeValue()"),
+		"diff should discard ComputeValue():\n" + dryRep.files[0].diff,
+	)
+	t.Assert(
+		dryRep.files[0].diff.Contains("NewAdd(unmutVar, mutVar)"),
+		"diff should rename OldAdd -> NewAdd:\n" + dryRep.files[0].diff,
+	)
+	t.Assert(
+		dryRep.files[0].diff.Contains("+\tlet _dead = 99"),
+		"safe mode must keep unreachable WARN001 stmt (only WARN002 prefix):\n" + dryRep.files[0].diff,
+	)
+
+	// 4. Check mode returns ok=false when fixable issues exist
+	let chkRep = driver.RunProjectFix(files, spec, sess, driver.FixOptions{ checkOnly: true })
+	t.Assert(!chkRep.ok, "expected checkOnly ok=false when fixes exist")
+
+	// 5. Apply mode WITH --unsafe writes clean fixed file
+	let applyRep = driver.RunProjectFix(files, spec, sess, driver.FixOptions{ allowUnsafe: true })
+	t.Assert(applyRep.ok && applyRep.filesChanged == 1, "expected apply success")
+	let fixedSrc = fs.ReadText(srcPath).Ok() ?? ""
+	t.Assert(!fixedSrc.Contains("import core.bits"), "core.bits should be removed")
+	t.Assert(!fixedSrc.Contains("Clamp"), "unused selective import Clamp should be removed")
+	t.Assert(fixedSrc.Contains("import core.math { Abs }"), "used selective import Abs must stay:\n" + fixedSrc)
+	t.Assert(fixedSrc.Contains("let _unusedLocal = 10"), "unused local should be prefixed:\n" + fixedSrc)
+	t.Assert(fixedSrc.Contains("let unmutVar = x + 1"), "redundant var should become let:\n" + fixedSrc)
+	t.Assert(fixedSrc.Contains("var mutVar = 0"), "mutated var must stay var:\n" + fixedSrc)
+	t.Assert(fixedSrc.Contains("_ = ComputeValue()"), "SEM071 should insert _ = :\n" + fixedSrc)
+	t.Assert(fixedSrc.Contains("NewAdd(unmutVar, mutVar)"), "WARN003 should rename OldAdd -> NewAdd:\n" + fixedSrc)
+	t.Assert(!fixedSrc.Contains("let dead = 99"), "--unsafe should remove unreachable stmt:\n" + fixedSrc)
+
+	// 6. Verify CLI `lin fix --check --format json` reports clean after apply
+	let linExe = ".lin/bin/lin" + spec.ExeSuffix()
+	if fs.Exists(linExe) {
+		var cmd = process.Command.New(linExe)
+		cmd.Arg("fix")
+		cmd.Arg("--check")
+		cmd.Arg("--format")
+		cmd.Arg("json")
+		cmd.Arg(srcPath)
+		match cmd.Output() {
+			.Ok(out) => {
+				t.Assert(out.stdout.Contains(#""command":"fix""#), "CLI fix JSON: " + out.stdout)
+			}
+			.Err(e) => t.Fail("CLI fix failed: " + e.ToString())
+		}
+	}
+}
+
+@Test
+fun TestFixWhenProtectedImportAndVarMutGuards(t: ^testing.Test) {
+	let dir = t.TempDir() + "/fix_when"
+	_ = fs.EnsureDir(dir)
+	let srcPath = dir + "/when_guard.lin"
+	let src = """
+		import core.bits
+
+		@When(BuildTarget.OS == .FreeBSD)
+		fun OnlyFreeBsd() -> I64 {
+			bits.PopCount64(7u64) as I64
+		}
+
+		pub fun Main() -> I64 {
+			var p = 0
+			unsafe {
+				let _ptr = &p
+			}
+			p
+		}
+		"""
+	_ = fs.WriteText(srcPath, src)
+	let spec = target.TargetSpecFromStrings("windows", "x86_64")
+	let sess = ir.NewCompileSessionForTarget(spec.OsName(), spec.ArchName())
+	let ds = driver.NewDiagSession(false)
+	let files = driver.LoadAndParseEntryWithStdForSession(srcPath, dir, [:], false, "", sess, ds)
+	let env = sem.BuildTypeEnvWithConfig(files, sess.SemBuildConfig())
+	env.CheckAll()
+	let dump = FixDiagSummary(env.warnings)
+	t.Assert(!dump.Contains("WARN004"), "file with pruned @When must not report WARN004:\n" + dump)
+	t.Assert(!dump.Contains("WARN005"), "var taken via &p must not report WARN005:\n" + dump)
+}

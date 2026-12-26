@@ -1,0 +1,750 @@
+//! Pure text-edit and auto-fix engine for `lin fix`, `lin check --format json`, and LSP quick fixes.
+//!
+//! Zero host-OS dependencies so `compiler` continues to target `wasm32-none`.
+
+import diag
+
+pub struct FixApplyResult {
+	pub newSrc: String
+	pub appliedCount: I64
+	pub skippedOverlaps: I64
+}
+
+fun FixIsIdentStart(b: U8) -> Bool {
+	(b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || b == b'_'
+}
+
+fun FixIsIdentChar(b: U8) -> Bool {
+	FixIsIdentStart(b) || (b >= b'0' && b <= b'9')
+}
+
+fun FixIsPureIdent(s: String) -> Bool {
+	if s.Len() == 0 || !FixIsIdentStart(s.ByteAt(0)) {
+		return false
+	}
+	var i: I64 = 1
+	for i < s.Len() {
+		if !FixIsIdentChar(s.ByteAt(i)) {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun FixIndexOf(s: String, sub: String) -> I64 {
+	s.IndexOf(sub) ?? -1
+}
+
+fun FixExtractBetween(s: String, prefix: String, suffix: String) -> String {
+	var start: I64 = 0
+	if prefix != "" {
+		let idx = FixIndexOf(s, prefix)
+		if idx < 0 {
+			return ""
+		}
+		start = idx + prefix.Len()
+	}
+	let tail = s.Slice(start, s.Len())
+	if suffix == "" {
+		return tail
+	}
+	let end = FixIndexOf(tail, suffix)
+	if end < 0 {
+		return ""
+	}
+	tail.Slice(0, end)
+}
+
+fun FixSplitLines(src: String, outStarts: List[I64], outTexts: List[String]) {
+	let n = src.Len()
+	var pos: I64 = 0
+	for true {
+		outStarts.Push(pos)
+		var end = pos
+		for end < n && src.ByteAt(end) != b'\n' {
+			end += 1
+		}
+		var textEnd = end
+		if textEnd > pos && src.ByteAt(textEnd - 1) == b'\r' {
+			textEnd -= 1
+		}
+		outTexts.Push(src.Slice(pos, textEnd))
+		if end >= n {
+			break
+		}
+		pos = end + 1
+	}
+}
+
+fun FixLineColToByteOff(lineStarts: List[I64], srcLen: I64, line: I64, col: I64) -> I64 {
+	if line <= 0 {
+		return 0
+	}
+	let li = line - 1
+	if li >= lineStarts.Len() {
+		return srcLen
+	}
+	let c = if col > 0 { col - 1 } else { 0 }
+	let off = lineStarts[li] + c
+	if off < 0 {
+		0
+	} else if off > srcLen {
+		srcLen
+	} else {
+		off
+	}
+}
+
+fun FixFindKeywordThenIdent(line: String, kw: String, ident: String) -> I64 {
+	let n = line.Len()
+	var i: I64 = 0
+	var inStr = false
+	for i < n {
+		let b = line.ByteAt(i)
+		if inStr {
+			if b == b'\\' && i + 1 < n {
+				i += 2
+				continue
+			}
+			if b == b'"' {
+				inStr = false
+			}
+			i += 1
+			continue
+		}
+		if b == b'/' && i + 1 < n && line.ByteAt(i + 1) == b'/' {
+			break
+		}
+		if b == b'"' {
+			inStr = true
+			i += 1
+			continue
+		}
+		if FixIsIdentStart(b) {
+			var j = i + 1
+			for j < n && FixIsIdentChar(line.ByteAt(j)) {
+				j += 1
+			}
+			let tok = line.Slice(i, j)
+			if tok == kw {
+				var k = j
+				for k < n && (line.ByteAt(k) == b' ' || line.ByteAt(k) == b'\t') {
+					k += 1
+				}
+				if k < n && FixIsIdentStart(line.ByteAt(k)) {
+					var m = k + 1
+					for m < n && FixIsIdentChar(line.ByteAt(m)) {
+						m += 1
+					}
+					if line.Slice(k, m) == ident {
+						return i
+					}
+				}
+			}
+			i = j
+		} else {
+			i += 1
+		}
+	}
+	-1
+}
+
+fun FixFindIdentOffset(line: String, ident: String, preferCol: I64) -> I64 {
+	let n = line.Len()
+	var i: I64 = 0
+	var inStr = false
+	var best: I64 = -1
+	var bestDist: I64 = 1000000000
+	let prefOff = if preferCol > 0 { preferCol - 1 } else { 0 }
+	for i < n {
+		let b = line.ByteAt(i)
+		if inStr {
+			if b == b'\\' && i + 1 < n {
+				i += 2
+				continue
+			}
+			if b == b'"' {
+				inStr = false
+			}
+			i += 1
+			continue
+		}
+		if b == b'/' && i + 1 < n && line.ByteAt(i + 1) == b'/' {
+			break
+		}
+		if b == b'"' {
+			inStr = true
+			i += 1
+			continue
+		}
+		if FixIsIdentStart(b) {
+			var j = i + 1
+			for j < n && FixIsIdentChar(line.ByteAt(j)) {
+				j += 1
+			}
+			if line.Slice(i, j) == ident {
+				if preferCol <= 0 {
+					return i
+				}
+				let dist = if i >= prefOff {
+					i - prefOff
+				} else {
+					prefOff - i
+				}
+				if dist < bestDist {
+					bestDist = dist
+					best = i
+				}
+			}
+			i = j
+		} else {
+			i += 1
+		}
+	}
+	best
+}
+
+fun FixDefaultImportAlias(impPath: String) -> String {
+	var lastDot: I64 = -1
+	var i: I64 = 0
+	for i < impPath.Len() {
+		if impPath.ByteAt(i) == b'.' || impPath.ByteAt(i) == b'/' {
+			lastDot = i
+		}
+		i += 1
+	}
+	if lastDot >= 0 && lastDot + 1 < impPath.Len() {
+		return impPath.Slice(lastDot + 1, impPath.Len())
+	}
+	impPath
+}
+
+fun FixFullLineDeleteEdit(filePath: String, lineIdx0: I64, lineTexts: List[String]) -> diag.TextEdit {
+	let ln1 = lineIdx0 + 1
+	if lineIdx0 + 1 < lineTexts.Len() {
+		return diag.TextEdit{
+			file: filePath
+			startLine: ln1
+			startCol: 1
+			endLine: ln1 + 1
+			endCol: 1
+			newText: ""
+		}
+	}
+	diag.TextEdit{
+		file: filePath
+		startLine: ln1
+		startCol: 1
+		endLine: ln1
+		endCol: lineTexts[lineIdx0].Len() + 1
+		newText: ""
+	}
+}
+
+fun FixRemoveSelectiveImportItem(
+	filePath: String,
+	lineTexts: List[String],
+	impPath: String,
+	localNm: String,
+) -> ?diag.TextEdit {
+	var li: I64 = 0
+	for li < lineTexts.Len() {
+		let tr = lineTexts[li].Trim()
+		if !tr.StartsWith("import " + impPath) {
+			li += 1
+			continue
+		}
+		let braceOpen = FixIndexOf(lineTexts[li], "{")
+		if braceOpen < 0 {
+			li += 1
+			continue
+		}
+		let braceClose = FixIndexOf(lineTexts[li], "}")
+		if braceClose > braceOpen {
+			// Single-line selective import: `import m { A; B }`
+			let inner = lineTexts[li].Slice(braceOpen + 1, braceClose)
+			let rawParts = inner.Split(";")
+			let parts: List[String] = []
+			for rp in rawParts {
+				for cp in rp.Split(",") {
+					let t = cp.Trim()
+					if t != "" {
+						parts.Push(t)
+					}
+				}
+			}
+			let kept: List[String] = []
+			var found = false
+			for pt in parts {
+				var itemLocal = pt
+				let asIdx = FixIndexOf(pt, " as ")
+				if asIdx >= 0 {
+					itemLocal = pt.Slice(asIdx + 4, pt.Len()).Trim()
+				}
+				if !found && itemLocal == localNm {
+					found = true
+				} else {
+					kept.Push(pt)
+				}
+			}
+			if !found {
+				li += 1
+				continue
+			}
+			if kept.Len() == 0 {
+				return .Some(FixFullLineDeleteEdit(filePath, li, lineTexts))
+			}
+			let sb = StringBuilder.New()
+			var ki: I64 = 0
+			for kp in kept {
+				if ki > 0 {
+					sb.Append("; ")
+				}
+				sb.Append(kp)
+				ki += 1
+			}
+			return .Some(diag.TextEdit{
+				file: filePath
+				startLine: li + 1
+				startCol: braceOpen + 2
+				endLine: li + 1
+				endCol: braceClose + 1
+				newText: " " + sb.Build() + " "
+			})
+		}
+		// Multi-line selective import block
+		var endLi = li + 1
+		var matchLi: I64 = -1
+		var totalItems: I64 = 0
+		for endLi < lineTexts.Len() {
+			let itr = lineTexts[endLi].Trim()
+			if itr.StartsWith("}") {
+				break
+			}
+			if itr != "" && !itr.StartsWith("//") {
+				var cleaned = itr
+				if cleaned.EndsWith(",") || cleaned.EndsWith(";") {
+					cleaned = cleaned.Slice(0, cleaned.Len() - 1).Trim()
+				}
+				var itemLocal = cleaned
+				let asIdx = FixIndexOf(cleaned, " as ")
+				if asIdx >= 0 {
+					itemLocal = cleaned.Slice(asIdx + 4, cleaned.Len()).Trim()
+				}
+				if cleaned != "" {
+					totalItems += 1
+					if matchLi < 0 && itemLocal == localNm {
+						matchLi = endLi
+					}
+				}
+			}
+			endLi += 1
+		}
+		if matchLi >= 0 && endLi < lineTexts.Len() {
+			if totalItems <= 1 {
+				return .Some(diag.TextEdit{
+					file: filePath
+					startLine: li + 1
+					startCol: 1
+					endLine: if endLi + 1 < lineTexts.Len() {
+						endLi + 2
+					} else {
+						endLi + 1
+					}
+					endCol: if endLi + 1 < lineTexts.Len() {
+						1
+					} else {
+						lineTexts[endLi].Len() + 1
+					}
+					newText: ""
+				})
+			}
+			return .Some(FixFullLineDeleteEdit(filePath, matchLi, lineTexts))
+		}
+		li += 1
+	}
+	.None
+}
+
+fun FixIsBalancedBraces(line: String) -> Bool {
+	var depth: I64 = 0
+	var inStr = false
+	var i: I64 = 0
+	let n = line.Len()
+	for i < n {
+		let b = line.ByteAt(i)
+		if inStr {
+			if b == b'\\' && i + 1 < n {
+				i += 2
+				continue
+			}
+			if b == b'"' {
+				inStr = false
+			}
+			i += 1
+			continue
+		}
+		if b == b'/' && i + 1 < n && line.ByteAt(i + 1) == b'/' {
+			break
+		}
+		if b == b'"' {
+			inStr = true
+		} else if b == b'{' {
+			depth += 1
+		} else if b == b'}' {
+			depth -= 1
+			if depth < 0 {
+				return false
+			}
+		}
+		i += 1
+	}
+	depth == 0
+}
+
+/// Computes safe (and optionally unsafe) `DiagFix` entries for a single file's diagnostics.
+pub fun ComputeFixesForSource(
+	filePath: String,
+	src: String,
+	diags: List[diag.Diagnostic],
+	allowUnsafe: Bool,
+	onlyCodes: Set[String],
+) -> List[diag.DiagFix] {
+	let fixes: List[diag.DiagFix] = []
+	let lineStarts: List[I64] = []
+	let lineTexts: List[String] = []
+	FixSplitLines(src, lineStarts, lineTexts)
+	let filterByCode = onlyCodes.Len() > 0
+
+	// Track multi-item selective import edits per import statement so multiple unused items coalesce cleanly
+	let selRemovedByLine: Map[String, Set[String]] = [:]
+
+	for d in diags {
+		let codeStr = d.code.Code()
+		if filterByCode && !onlyCodes.Has(codeStr) {
+			continue
+		}
+		if d.file != "" && filePath != "" && d.file != filePath {
+			continue
+		}
+		let ln = diag.SpanLine(d.span)
+		let col = diag.SpanCol(d.span)
+
+		if codeStr == "WARN004" {
+			if d.msg.StartsWith("unused import \"") {
+				let impPath = FixExtractBetween(d.msg, "unused import \"", "\"")
+				let wantAlias = FixExtractBetween(d.msg, "(alias \"", "\")")
+				var li: I64 = 0
+				for li < lineTexts.Len() {
+					let tr = lineTexts[li].Trim()
+					if tr.StartsWith("import " + impPath) && FixIndexOf(tr, "{") < 0 {
+						let rest = tr.Slice(7 + impPath.Len(), tr.Len()).Trim()
+						var gotAlias = FixDefaultImportAlias(impPath)
+						if rest.StartsWith("as ") {
+							gotAlias = rest.Slice(3, rest.Len()).Trim()
+						}
+						if rest == "" || rest.StartsWith("as ") || rest.StartsWith("//") {
+							if wantAlias == "" || gotAlias == wantAlias {
+								fixes.Push(diag.DiagFix{
+									title: "remove unused import \"" + impPath + "\""
+									safe: true
+									edits: [FixFullLineDeleteEdit(filePath, li, lineTexts)]
+								})
+								break
+							}
+						}
+					}
+					li += 1
+				}
+			} else if d.msg.StartsWith("unused selective import \"") {
+				let localNm = FixExtractBetween(d.msg, "unused selective import \"", "\"")
+				let impPath = FixExtractBetween(d.msg, "from \"", "\"")
+				if localNm != "" && impPath != "" {
+					let key = impPath + "|" + localNm
+					if !selRemovedByLine.Has(key) {
+						selRemovedByLine.Set(key, [])
+						if let .Some(ed) = FixRemoveSelectiveImportItem(filePath, lineTexts, impPath, localNm) {
+							fixes.Push(diag.DiagFix{
+								title: "remove unused selective import \"" + localNm + #"" from ""# + impPath + "\""
+								safe: true
+								edits: [ed]
+							})
+						}
+					}
+				}
+			}
+		} else if codeStr == "WARN002" {
+			let varNm = FixExtractBetween(d.msg, "unused local variable \"", "\"")
+			if varNm != "" && !varNm.StartsWith("_") && ln >= 1 && ln <= lineTexts.Len() {
+				let line = lineTexts[ln - 1]
+				var kwPos = FixFindKeywordThenIdent(line, "let", varNm)
+				var kwLen: I64 = 3
+				if kwPos < 0 {
+					kwPos = FixFindKeywordThenIdent(line, "var", varNm)
+					kwLen = 3
+				}
+				if kwPos >= 0 {
+					var idPos = kwPos + kwLen
+					for idPos < line.Len() && (line.ByteAt(idPos) == b' ' || line.ByteAt(idPos) == b'\t') {
+						idPos += 1
+					}
+					fixes.Push(diag.DiagFix{
+						title: "prefix unused variable \"" + varNm + "\" with '_'"
+						safe: true
+						edits: [
+							diag.TextEdit{
+								file: filePath
+								startLine: ln
+								startCol: idPos + 1
+								endLine: ln
+								endCol: idPos + 1
+								newText: "_"
+							},
+						]
+					})
+				}
+			}
+		} else if codeStr == "WARN005" {
+			let varNm = FixExtractBetween(d.msg, "variable \"", "\"")
+			if varNm != "" && ln >= 1 && ln <= lineTexts.Len() {
+				let line = lineTexts[ln - 1]
+				let kwPos = FixFindKeywordThenIdent(line, "var", varNm)
+				if kwPos >= 0 {
+					fixes.Push(diag.DiagFix{
+						title: "change redundant 'var' to 'let' for \"" + varNm + "\""
+						safe: true
+						edits: [
+							diag.TextEdit{
+								file: filePath
+								startLine: ln
+								startCol: kwPos + 1
+								endLine: ln
+								endCol: kwPos + 4
+								newText: "let"
+							},
+						]
+					})
+				}
+			}
+		} else if codeStr == "SEM071" {
+			if ln >= 1 && ln <= lineTexts.Len() {
+				let line = lineTexts[ln - 1]
+				let tr = line.Trim()
+				if tr != "" && !tr.StartsWith("let ") && !tr.StartsWith("var ") &&
+						!tr.StartsWith("return") && !tr.StartsWith("_ =") && !tr.StartsWith("}") &&
+						!tr.StartsWith("//") {
+					var indent: I64 = 0
+					for indent < line.Len() && (line.ByteAt(indent) == b' ' || line.ByteAt(indent) == b'\t') {
+						indent += 1
+					}
+					fixes.Push(diag.DiagFix{
+						title: "discard unused expression result with '_ = '"
+						safe: true
+						edits: [
+							diag.TextEdit{
+								file: filePath
+								startLine: ln
+								startCol: indent + 1
+								endLine: ln
+								endCol: indent + 1
+								newText: "_ = "
+							},
+						]
+					})
+				}
+			}
+		} else if codeStr == "WARN003" {
+			if d.help.StartsWith("replace with `") && d.help.EndsWith("`") && ln >= 1 && ln <= lineTexts.Len() {
+				let newSym = d.help.Slice(14, d.help.Len() - 1).Trim()
+				if FixIsPureIdent(newSym) {
+					let oldRaw = FixExtractBetween(d.msg, "\"", "\"")
+					var oldShort = oldRaw
+					let dotIdx = FixIndexOf(oldRaw, ".")
+					if dotIdx >= 0 {
+						oldShort = oldRaw.Slice(dotIdx + 1, oldRaw.Len())
+					}
+					if FixIsPureIdent(oldShort) && oldShort != newSym {
+						let line = lineTexts[ln - 1]
+						let off = FixFindIdentOffset(line, oldShort, col)
+						if off >= 0 {
+							fixes.Push(diag.DiagFix{
+								title: "replace deprecated \"" + oldShort + #"" with ""# + newSym + "\""
+								safe: true
+								edits: [
+									diag.TextEdit{
+										file: filePath
+										startLine: ln
+										startCol: off + 1
+										endLine: ln
+										endCol: off + 1 + oldShort.Len()
+										newText: newSym
+									},
+								]
+							})
+						}
+					}
+				}
+			}
+		} else if codeStr == "WARN001" && allowUnsafe {
+			if ln >= 1 && ln <= lineTexts.Len() {
+				let line = lineTexts[ln - 1]
+				let tr = line.Trim()
+				if tr != "" && !tr.StartsWith("}") && !tr.StartsWith("//") && FixIsBalancedBraces(line) {
+					fixes.Push(diag.DiagFix{
+						title: "remove unreachable statement"
+						safe: false
+						edits: [FixFullLineDeleteEdit(filePath, ln - 1, lineTexts)]
+					})
+				}
+			}
+		}
+	}
+	fixes
+}
+
+/// Applies non-overlapping `TextEdit`s to `src` in descending byte-offset order.
+pub fun ApplyTextEdits(src: String, edits: List[diag.TextEdit]) -> FixApplyResult {
+	if edits.Len() == 0 {
+		return FixApplyResult{ newSrc: src; appliedCount: 0; skippedOverlaps: 0 }
+	}
+	let lineStarts: List[I64] = []
+	let lineTexts: List[String] = []
+	FixSplitLines(src, lineStarts, lineTexts)
+	let n = src.Len()
+
+	let starts: List[I64] = []
+	let ends: List[I64] = []
+	let texts: List[String] = []
+	for ed in edits {
+		let sOff = FixLineColToByteOff(lineStarts, n, ed.startLine, ed.startCol)
+		let eOff = FixLineColToByteOff(lineStarts, n, ed.endLine, ed.endCol)
+		if eOff >= sOff {
+			starts.Push(sOff)
+			ends.Push(eOff)
+			texts.Push(ed.newText)
+		}
+	}
+	// Sort descending by (startOff, endOff)
+	var i: I64 = 0
+	for i < starts.Len() {
+		var best = i
+		var j = i + 1
+		for j < starts.Len() {
+			if starts[j] > starts[best] || (starts[j] == starts[best] && ends[j] > ends[best]) {
+				best = j
+			}
+			j += 1
+		}
+		if best != i {
+			let ts = starts[i]
+			starts[i] = starts[best]
+			starts[best] = ts
+			let te = ends[i]
+			ends[i] = ends[best]
+			ends[best] = te
+			let tt = texts[i]
+			texts[i] = texts[best]
+			texts[best] = tt
+		}
+		i += 1
+	}
+
+	var cur = src
+	var lastStart: I64 = n + 1
+	var applied: I64 = 0
+	var skipped: I64 = 0
+	i = 0
+	for i < starts.Len() {
+		let s = starts[i]
+		let e = ends[i]
+		if e > lastStart {
+			skipped += 1
+			i += 1
+			continue
+		}
+		cur = cur.Slice(0, s) + texts[i] + cur.Slice(e, cur.Len())
+		lastStart = s
+		applied += 1
+		i += 1
+	}
+	FixApplyResult{ newSrc: cur; appliedCount: applied; skippedOverlaps: skipped }
+}
+
+/// Formats a compact unified diff between `oldSrc` and `newSrc`.
+pub fun FormatUnifiedDiff(filePath: String, oldSrc: String, newSrc: String) -> String {
+	if oldSrc == newSrc {
+		return ""
+	}
+	let oStarts: List[I64] = []
+	let oLines: List[String] = []
+	let nStarts: List[I64] = []
+	let nLines: List[String] = []
+	FixSplitLines(oldSrc, oStarts, oLines)
+	FixSplitLines(newSrc, nStarts, nLines)
+	var prefix: I64 = 0
+	for prefix < oLines.Len() && prefix < nLines.Len() && oLines[prefix] == nLines[prefix] {
+		prefix += 1
+	}
+	var oEnd = oLines.Len()
+	var nEnd = nLines.Len()
+	for oEnd > prefix && nEnd > prefix && oLines[oEnd - 1] == nLines[nEnd - 1] {
+		oEnd -= 1
+		nEnd -= 1
+	}
+	let ctxStart = if prefix > 2 { prefix - 2 } else { 0 }
+	let oCtxEnd = if oEnd + 2 < oLines.Len() {
+		oEnd + 2
+	} else {
+		oLines.Len()
+	}
+	let nCtxEnd = if nEnd + 2 < nLines.Len() {
+		nEnd + 2
+	} else {
+		nLines.Len()
+	}
+	let sb = StringBuilder.New()
+	sb.Append("--- a/" + filePath + "\n")
+	sb.Append("+++ b/" + filePath + "\n")
+	sb.Append("@@ -" + (ctxStart + 1).ToString() + "," + (oCtxEnd - ctxStart).ToString() + " +" +
+		(ctxStart + 1).ToString() + "," + (nCtxEnd - ctxStart).ToString() + " @@\n")
+	var k = ctxStart
+	for k < prefix {
+		sb.Append(" " + oLines[k] + "\n")
+		k += 1
+	}
+	k = prefix
+	for k < oEnd {
+		sb.Append("-" + oLines[k] + "\n")
+		k += 1
+	}
+	k = prefix
+	for k < nEnd {
+		sb.Append("+" + nLines[k] + "\n")
+		k += 1
+	}
+	k = oEnd
+	for k < oCtxEnd {
+		sb.Append(" " + oLines[k] + "\n")
+		k += 1
+	}
+	sb.Build()
+}
+
+/// Attaches safe machine-readable `DiagFix` entries to matching diagnostics for JSON / LSP consumers.
+pub fun AttachFixesToDiags(rawSources: Map[String, String], diags: List[diag.Diagnostic]) {
+	let emptyOnly: Set[String] = []
+	var i: I64 = 0
+	for i < diags.Len() {
+		let fp = diags[i].file
+		if fp != "" && rawSources.Has(fp) {
+			let fxs = ComputeFixesForSource(fp, rawSources.GetOr(fp, ""), [diags[i]], false, emptyOnly)
+			if fxs.Len() > 0 {
+				var copyD = diags[i]
+				copyD.fixes = fxs
+				diags[i] = copyD
+			}
+		}
+		i += 1
+	}
+}

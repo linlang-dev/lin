@@ -1,0 +1,327 @@
+@file:When(BuildTarget.HAS_THREADS)
+
+import std.fs
+import diag
+import syntax
+import target
+import manifest
+import sem
+import ir
+import tools
+
+pub struct FixOptions {
+	pub dryRun: Bool = false
+	pub checkOnly: Bool = false
+	pub allowUnsafe: Bool = false
+	pub noFmt: Bool = false
+	pub onlyCodes: Set[String] = []
+	pub maxRounds: I64 = 4
+}
+
+pub struct FixFileSummary {
+	pub file: String
+	pub appliedFixes: I64
+	pub rolledBack: Bool
+	pub diff: String
+	pub codes: List[String]
+}
+
+pub struct FixReport {
+	pub ok: Bool
+	pub target: String
+	pub dryRun: Bool
+	pub checkOnly: Bool
+	pub filesChanged: I64
+	pub totalApplied: I64
+	pub rounds: I64
+	pub files: List[FixFileSummary]
+	pub remainingDiags: List[diag.Diagnostic]
+}
+
+fun FixCollectFileDiags(fp: String, all: List[diag.Diagnostic]) -> List[diag.Diagnostic] {
+	let out: List[diag.Diagnostic] = []
+	for d in all {
+		if d.file == fp {
+			out.Push(d)
+		}
+	}
+	out
+}
+
+/// Runs multi-round auto-fix with verify-after-fix safety rollback on root files.
+pub fun RunProjectFix(
+	files: List[syntax.FileNode],
+	spec: target.TargetSpec,
+	sess: ^ir.CompileSession,
+	opts: FixOptions,
+) -> FixReport {
+	let rootIdxList: List[I64] = []
+	let rootPaths: List[String] = []
+	let origSources: Map[String, String] = [:]
+	let curSources: Map[String, String] = [:]
+	let appliedByFile: Map[String, I64] = [:]
+	let rolledBackFiles: Set[String] = []
+	let codesByFile: Map[String, List[String]] = [:]
+
+	let curFiles: List[syntax.FileNode] = List[syntax.FileNode].WithCapacity(files.Len())
+	var fi: I64 = 0
+	for f in files {
+		curFiles.Push(f)
+		if f.modAlias == "" && f.sourcePath != "" {
+			if let .Ok(raw) = fs.ReadText(f.sourcePath) {
+				rootIdxList.Push(fi)
+				rootPaths.Push(f.sourcePath)
+				origSources.Set(f.sourcePath, raw)
+				curSources.Set(f.sourcePath, raw)
+				appliedByFile.Set(f.sourcePath, 0)
+				codesByFile.Set(f.sourcePath, [])
+			}
+		}
+		fi += 1
+	}
+
+	let maxR = if opts.maxRounds > 0 {
+		opts.maxRounds
+	} else {
+		4
+	}
+	var round: I64 = 0
+	var lastDiags: List[diag.Diagnostic] = []
+	for round < maxR {
+		round += 1
+		let env = sem.BuildTypeEnvWithConfig(curFiles, sess.SemBuildConfig())
+		env.CheckAll()
+		let beforeErrCount = env.errors.Len()
+		let combined: List[diag.Diagnostic] = []
+		for e in env.errors {
+			combined.Push(e)
+		}
+		for w in env.warnings {
+			combined.Push(w)
+		}
+		lastDiags = combined
+
+		var anyRoundChange = false
+		var ri: I64 = 0
+		for ri < rootPaths.Len() {
+			let fp = rootPaths[ri]
+			if rolledBackFiles.Has(fp) {
+				ri += 1
+				continue
+			}
+			let curSrc = curSources.GetOr(fp, "")
+			let fDiags = FixCollectFileDiags(fp, combined)
+			let fxs = tools.ComputeFixesForSource(fp, curSrc, fDiags, opts.allowUnsafe, opts.onlyCodes)
+			if fxs.Len() == 0 {
+				ri += 1
+				continue
+			}
+			let allEdits: List[diag.TextEdit] = []
+			let fxCodes: List[String] = []
+			for fx in fxs {
+				for ed in fx.edits {
+					allEdits.Push(ed)
+				}
+			}
+			let res = tools.ApplyTextEdits(curSrc, allEdits)
+			if res.appliedCount == 0 || res.newSrc == curSrc {
+				ri += 1
+				continue
+			}
+			var nextSrc = res.newSrc
+			if !opts.noFmt {
+				let fmtRes = tools.TryFormatSource(nextSrc)
+				if fmtRes.ok {
+					nextSrc = fmtRes.formatted
+				}
+			}
+			let parseRes = syntax.ParseSource(nextSrc)
+			if parseRes.errors.Len() > 0 {
+				rolledBackFiles.Add(fp)
+				ri += 1
+				continue
+			}
+			var newFn = parseRes.file
+			newFn.modAlias = ""
+			newFn.pkgName = curFiles[rootIdxList[ri]].pkgName
+			newFn.pkgVersion = curFiles[rootIdxList[ri]].pkgVersion
+			newFn.sourcePath = fp
+			let savedFn = curFiles[rootIdxList[ri]]
+			curFiles[rootIdxList[ri]] = newFn
+
+			// Verify-after-fix: roll back immediately if candidate introduces new errors
+			let vEnv = sem.BuildTypeEnvWithConfig(curFiles, sess.SemBuildConfig())
+			vEnv.CheckAll()
+			if vEnv.errors.Len() > beforeErrCount {
+				curFiles[rootIdxList[ri]] = savedFn
+				rolledBackFiles.Add(fp)
+				ri += 1
+				continue
+			}
+
+			curSources.Set(fp, nextSrc)
+			appliedByFile.Set(fp, appliedByFile.GetOr(fp, 0) + res.appliedCount)
+			let existingCodes = codesByFile.GetOr(fp, [])
+			for fd in fDiags {
+				let cs = fd.code.Code()
+				if opts.onlyCodes.Len() == 0 || opts.onlyCodes.Has(cs) {
+					var seen = false
+					for ec in existingCodes {
+						if ec == cs {
+							seen = true
+							break
+						}
+					}
+					if !seen {
+						existingCodes.Push(cs)
+					}
+				}
+			}
+			codesByFile.Set(fp, existingCodes)
+			_ = fxCodes
+			anyRoundChange = true
+			ri += 1
+		}
+		if !anyRoundChange {
+			break
+		}
+	}
+
+	// Re-check final state for accurate remainingDiags
+	let finalEnv = sem.BuildTypeEnvWithConfig(curFiles, sess.SemBuildConfig())
+	finalEnv.CheckAll()
+	let rem: List[diag.Diagnostic] = []
+	for e in finalEnv.errors {
+		rem.Push(e)
+	}
+	for w in finalEnv.warnings {
+		rem.Push(w)
+	}
+	_ = lastDiags
+
+	let summaries: List[FixFileSummary] = []
+	var filesChanged: I64 = 0
+	var totalApplied: I64 = 0
+	for fp in rootPaths {
+		let origS = origSources.GetOr(fp, "")
+		let curS = curSources.GetOr(fp, "")
+		let rb = rolledBackFiles.Has(fp)
+		let cnt = appliedByFile.GetOr(fp, 0)
+		if curS != origS {
+			filesChanged += 1
+			totalApplied += cnt
+			if !opts.dryRun && !opts.checkOnly {
+				_ = fs.WriteText(fp, curS)
+			}
+			summaries.Push(FixFileSummary{
+				file: fp
+				appliedFixes: cnt
+				rolledBack: rb
+				diff: tools.FormatUnifiedDiff(fp, origS, curS)
+				codes: codesByFile.GetOr(fp, [])
+			})
+		} else if rb {
+			summaries.Push(FixFileSummary{
+				file: fp
+				appliedFixes: 0
+				rolledBack: true
+				diff: ""
+				codes: codesByFile.GetOr(fp, [])
+			})
+		}
+	}
+	let ok = if opts.checkOnly {
+		filesChanged == 0
+	} else {
+		true
+	}
+	FixReport{
+		ok: ok
+		target: spec.ShortName()
+		dryRun: opts.dryRun
+		checkOnly: opts.checkOnly
+		filesChanged: filesChanged
+		totalApplied: totalApplied
+		rounds: round
+		files: summaries
+		remainingDiags: rem
+	}
+}
+
+pub fun FormatFixText(rep: FixReport, showDiff: Bool) -> String {
+	let sb = StringBuilder.New()
+	let mode = if rep.checkOnly {
+		"check"
+	} else if rep.dryRun {
+		"dry-run"
+	} else {
+		"applied"
+	}
+	for fsSum in rep.files {
+		if fsSum.rolledBack && fsSum.appliedFixes == 0 {
+			sb.Append("lin fix: rolled back " + fsSum.file + " (fix would introduce errors)\n")
+		} else {
+			sb.Append("lin fix (" + mode + "): " + fsSum.file + " (" + fsSum.appliedFixes.ToString() + " edit(s))\n")
+			if showDiff && fsSum.diff != "" {
+				sb.Append(fsSum.diff)
+			}
+		}
+	}
+	if rep.filesChanged == 0 {
+		sb.Append("lin fix: no fixes to apply (" + rep.target + ")\n")
+	} else {
+		sb.Append("lin fix: " + rep.totalApplied.ToString() + " edit(s) across " +
+			rep.filesChanged.ToString() + " file(s) in " + rep.rounds.ToString() + " round(s)\n")
+	}
+	sb.Build()
+}
+
+pub fun FormatFixJson(rep: FixReport) -> String {
+	let sb = StringBuilder.New()
+	sb.Append(#"{"ok":"#)
+	sb.Append(if rep.ok { "true" } else { "false" })
+	sb.Append(#","command":"fix","target":""#)
+	sb.Append(diag.EscapeJson(rep.target))
+	sb.Append(#"","dry_run":"#)
+	sb.Append(if rep.dryRun { "true" } else { "false" })
+	sb.Append(#","check":"#)
+	sb.Append(if rep.checkOnly { "true" } else { "false" })
+	sb.Append(#","files_changed":"#)
+	sb.Append(rep.filesChanged.ToString())
+	sb.Append(#","total_applied":"#)
+	sb.Append(rep.totalApplied.ToString())
+	sb.Append(#","rounds":"#)
+	sb.Append(rep.rounds.ToString())
+	sb.Append(#","files":["#)
+	var fi: I64 = 0
+	for fsSum in rep.files {
+		if fi > 0 {
+			sb.Append(",")
+		}
+		sb.Append(#"{"file":""#)
+		sb.Append(diag.EscapeJson(fsSum.file))
+		sb.Append(#"","applied":"#)
+		sb.Append(fsSum.appliedFixes.ToString())
+		sb.Append(#"","rolled_back":"#)
+		sb.Append(if fsSum.rolledBack { "true" } else { "false" })
+		sb.Append(#"","codes":["#)
+		var ci: I64 = 0
+		for cd in fsSum.codes {
+			if ci > 0 {
+				sb.Append(",")
+			}
+			sb.Append("\"")
+			sb.Append(diag.EscapeJson(cd))
+			sb.Append("\"")
+			ci += 1
+		}
+		sb.Append(#"],"diff":""#)
+		sb.Append(diag.EscapeJson(fsSum.diff))
+		sb.Append("\"}")
+		fi += 1
+	}
+	sb.Append(#"],"remaining_diagnostics":"#)
+	sb.Append(diag.FormatDiagsJsonArray(rep.remainingDiags))
+	sb.Append("}")
+	sb.Build()
+}

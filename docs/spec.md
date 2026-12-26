@@ -1043,6 +1043,8 @@ AttrArg       = [ ident ":" ] Expr .
 | `WARN001` | 发散语句之后的不可达代码 |
 | `WARN002` | 未使用的局部变量 |
 | `WARN003` | 引用了 `@Deprecated` 项 |
+| `WARN004` | 未使用的 `import` 或选择性导入项（可由 `lin fix` 自动移除） |
+| `WARN005` | 从未修改的 `var` 局部变量（可由 `lin fix` 自动改为 `let`） |
 | `PKG001` | `lin.toml` 依赖错误 |
 | `PKG002` | 无效 Git 依赖 |
 | `PKG003` | 无法检出依赖版本/引用 |

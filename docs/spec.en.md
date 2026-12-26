@@ -1042,6 +1042,8 @@ All compiler diagnostics use pure English messages with layered diagnostic codes
 | `WARN001` | Unreachable code after diverging statement |
 | `WARN002` | Unused local variable |
 | `WARN003` | Reference to a `@Deprecated` item |
+| `WARN004` | Unused `import` or selective import item (auto-fixable via `lin fix`) |
+| `WARN005` | Never-mutated `var` local variable (auto-fixable to `let` via `lin fix`) |
 | `PKG001` | Dependency error in `lin.toml` |
 | `PKG002` | Invalid Git dependency |
 | `PKG003` | Cannot checkout dependency version/ref |
