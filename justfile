@@ -130,6 +130,7 @@ docs: _ensure-bin
 [windows]
 bootstrap: build
     $ErrorActionPreference = 'Stop'; New-Item -ItemType Directory -Force -Path .lin\tmp, .lin\bin | Out-Null; \
+    if (-not $env:LIN_VERIFY_IR) { $env:LIN_VERIFY_IR = '1' }; \
     & .\.lin\bin\lin.exe build compiler --no-cache -o .lin/bin/lin-native-stage1.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
     & .\.lin\bin\lin-native-stage1.exe build compiler --no-cache -o .lin/bin/lin-native-stage2.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
     $sha = [System.Security.Cryptography.SHA256]::Create(); \
@@ -144,6 +145,7 @@ bootstrap: build
 bootstrap: build
     #!/usr/bin/env sh
     set -eu
+    export LIN_VERIFY_IR="${LIN_VERIFY_IR:-1}"
     ./.lin/bin/lin build compiler --no-cache -o .lin/bin/lin-native-stage1
     ./.lin/bin/lin-native-stage1 build compiler --no-cache -o .lin/bin/lin-native-stage2
     if command -v sha256sum >/dev/null 2>&1; then
@@ -358,6 +360,7 @@ bump-stage0 mode="publish" tag="auto": bootstrap
 test-all: build
     $ErrorActionPreference = 'Stop'; \
     New-Item -ItemType Directory -Force -Path .lin\tmp, .lin\bin | Out-Null; \
+    if (-not $env:LIN_VERIFY_IR) { $env:LIN_VERIFY_IR = '1' }; \
     Write-Output '=== [Tier 1a] Stage2 self-bootstrap + Linux/WASM32-none compiler builds (parallel) ==='; \
     $prevMaxProcs = $env:LIN_MAXPROCS; \
     if (-not $prevMaxProcs) { $env:LIN_MAXPROCS = '2' }; \
@@ -406,6 +409,7 @@ test-all: build
         '#!/usr/bin/env bash', \
         'set -euo pipefail', \
         'export PATH="$HOME/.local/bin:$PATH"', \
+        'export LIN_VERIFY_IR="${LIN_VERIFY_IR:-1}"', \
         ('cd "' + $wslDir + '"'), \
         'chmod +x .lin/bin/lin', \
         'run_pool() {', \
@@ -530,6 +534,7 @@ test-all: build
     #!/usr/bin/env bash
     set -euo pipefail
     export PATH="$HOME/.local/bin:$PATH"
+    export LIN_VERIFY_IR="${LIN_VERIFY_IR:-1}"
     mkdir -p .lin/tmp
     run_pool() {
     	local max_j="$1"; shift
