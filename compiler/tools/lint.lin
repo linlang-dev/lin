@@ -1,0 +1,1296 @@
+//! Pure-Lin static defect and idiom linter (`lin lint`, `LINT001..LINT010`).
+//! Zero host-OS dependencies so `compiler` continues to target `wasm32-none`.
+
+import diag
+import syntax
+import sem
+
+pub struct LintOptions {
+	pub category: String = ""
+	pub onlyCodes: Set[String] = []
+	pub includeTests: Bool = false
+}
+
+pub struct LintResult {
+	pub diags: List[diag.Diagnostic] = []
+	pub checkedFiles: I64 = 0
+}
+
+pub fun LintRuleCategory(code: diag.DiagCode) -> String {
+	match code {
+		.LINT001 | .LINT002 | .LINT007 => "correctness"
+		.LINT003 | .LINT004 | .LINT005 | .LINT006 | .LINT008 => "suspicious"
+		.LINT009 | .LINT010 => "style"
+		_ => ""
+	}
+}
+
+pub fun LintRuleSummary(code: diag.DiagCode) -> String {
+	match code {
+		.LINT001 => "self-comparison or redundant binary operation"
+		.LINT002 => "duplicate condition or identical if/else branch bodies"
+		.LINT003 => "unnecessary unsafe block containing no unsafe operations"
+		.LINT004 => "defer inside a loop runs on function exit, not per iteration"
+		.LINT005 => "constant boolean condition or redundant literal logical operand"
+		.LINT006 => "exact floating-point equality comparison"
+		.LINT007 => "useless comparison of unsigned integer with 0"
+		.LINT008 => "Result error silently swallowed in empty Err handler"
+		.LINT009 => "redundant boolean comparison or expression"
+		.LINT010 => "Option match or if-let simplifiable to '??'"
+		_ => ""
+	}
+}
+
+fun LintIsUnsignedType(raw: String) -> Bool {
+	let t = sem.StripRef(raw)
+	t == "U8" || t == "U16" || t == "U32" || t == "U64" || t == "U128" || t == "USize"
+}
+
+fun LintIsResultType(raw: String) -> Bool {
+	let t = sem.StripRef(raw)
+	t.StartsWith("Result[") || t.StartsWith("Result__")
+}
+
+fun LintIsOptionType(raw: String) -> Bool {
+	let t = sem.StripRef(raw)
+	t.StartsWith("Option[") || t.StartsWith("Option__") || t.StartsWith("?")
+}
+
+fun LintIsZeroIntLit(e: ^syntax.ExprNode) -> Bool {
+	match (*e).kind {
+		.IntLit(_, v, _) => v == "0" || v == "0u" || v == "0x0" || v == "0b0" || v == "0o0"
+		_ => false
+	}
+}
+
+fun LintIsZeroFloatLit(e: ^syntax.ExprNode) -> Bool {
+	match (*e).kind {
+		.FloatLit(_, v, _) => {
+			if v == "0.0" || v == "0.0f32" || v == "0.0f64" || v == "0.0f16" || v == "0." || v == "0" {
+				return true
+			}
+			// Check all digits before exponent are '0' or '.'.
+			var i: I64 = 0
+			let n = v.Len()
+			var sawDigit = false
+			for i < n {
+				let b = v.ByteAt(i)
+				if b == b'e' || b == b'E' || b == b'f' || b == b'F' {
+					break
+				}
+				if b == b'0' {
+					sawDigit = true
+				} else if b != b'.' && b != b'_' {
+					return false
+				}
+				i += 1
+			}
+			sawDigit
+		}
+		.Unary("-", inner) => LintIsZeroFloatLit(inner)
+		_ => false
+	}
+}
+
+fun LintBoolLitVal(e: ^syntax.ExprNode) -> ?Bool {
+	match (*e).kind {
+		.BoolLit(v) => .Some(v)
+		.Block(stmts, hasTail, tail) => {
+			if stmts.Len() == 0 && hasTail {
+				return LintBoolLitVal(tail)
+			}
+			.None
+		}
+		_ => .None
+	}
+}
+
+fun LintIsEmptyBlock(e: ^syntax.ExprNode) -> Bool {
+	match (*e).kind {
+		.Block(stmts, hasTail, _) => {
+			if hasTail {
+				return false
+			}
+			for st in stmts {
+				match *st {
+					.LineMark(_, _) => {}
+					_ => return false
+				}
+			}
+			true
+		}
+		_ => false
+	}
+}
+
+fun LintSingleTailExpr(e: ^syntax.ExprNode) -> ?^syntax.ExprNode {
+	match (*e).kind {
+		.Block(stmts, hasTail, tail) => {
+			if !hasTail {
+				return .None
+			}
+			for st in stmts {
+				match *st {
+					.LineMark(_, _) => {}
+					_ => return .None
+				}
+			}
+			LintSingleTailExpr(tail)
+		}
+		_ => .Some(e)
+	}
+}
+
+fun LintIdentName(e: ^syntax.ExprNode) -> String {
+	match LintSingleTailExpr(e) {
+		.Some(inner) => {
+			match (*inner).kind {
+				.Ident(nm) => nm
+				_ => ""
+			}
+		}
+		.None => ""
+	}
+}
+
+fun LintExprIsSimpleNoCtrl(e: ^syntax.ExprNode) -> Bool {
+	match (*e).kind {
+		.IntLit(_, _, _) | .FloatLit(_, _, _) | .StrLit(_) | .ByteLit(_, _) |
+			.ByteStrLit(_, _) | .CharLit(_) | .BoolLit(_) | .Ident(_) => true
+		.Unary(_, sub) => LintExprIsSimpleNoCtrl(sub)
+		.Binary(_, l, r) => LintExprIsSimpleNoCtrl(l) && LintExprIsSimpleNoCtrl(r)
+		.Field(b, _) | .OptField(b, _) => LintExprIsSimpleNoCtrl(b)
+		.Call(c, _, args) => {
+			if !LintExprIsSimpleNoCtrl(c) {
+				return false
+			}
+			for a in args {
+				if !LintExprIsSimpleNoCtrl(a) {
+					return false
+				}
+			}
+			true
+		}
+		.ImplicitVariant(_, args, _, _) => {
+			for a in args {
+				if !LintExprIsSimpleNoCtrl(a) {
+					return false
+				}
+			}
+			true
+		}
+		.Block(stmts, hasTail, tail) => {
+			if !hasTail {
+				return false
+			}
+			for st in stmts {
+				match *st {
+					.LineMark(_, _) => {}
+					_ => return false
+				}
+			}
+			LintExprIsSimpleNoCtrl(tail)
+		}
+		_ => false
+	}
+}
+
+fun LintExprIsPure(e: ^syntax.ExprNode) -> Bool {
+	match (*e).kind {
+		.IntLit(_, _, _) | .FloatLit(_, _, _) | .StrLit(_) | .ByteLit(_, _) |
+			.ByteStrLit(_, _) | .CharLit(_) | .BoolLit(_) | .Ident(_) => true
+		.Unary(op, sub) => op != "*" && LintExprIsPure(sub)
+		.Binary(_, l, r) => LintExprIsPure(l) && LintExprIsPure(r)
+		.Cast(sub, _) => LintExprIsPure(sub)
+		.Field(b, _) | .OptField(b, _) => LintExprIsPure(b)
+		.Index(b, idx) | .OptIndex(b, idx) => LintExprIsPure(b) && LintExprIsPure(idx)
+		.NullCoalesce(l, r) => LintExprIsPure(l) && LintExprIsPure(r)
+		.Block(stmts, hasTail, tail) => {
+			if !hasTail {
+				return false
+			}
+			for st in stmts {
+				match *st {
+					.LineMark(_, _) => {}
+					_ => return false
+				}
+			}
+			LintExprIsPure(tail)
+		}
+		_ => false
+	}
+}
+
+fun LintTypeNodeEq(a: ^syntax.TypeNode, b: ^syntax.TypeNode) -> Bool {
+	sem.TypeNodeToStr(a) == sem.TypeNodeToStr(b)
+}
+
+fun LintExprEq(a: ^syntax.ExprNode, b: ^syntax.ExprNode) -> Bool {
+	match (*a).kind {
+		.IntLit(_, va, ta) => {
+			match (*b).kind {
+				.IntLit(_, vb, tb) => va == vb && ta == tb
+				_ => false
+			}
+		}
+		.FloatLit(_, va, ta) => {
+			match (*b).kind {
+				.FloatLit(_, vb, tb) => va == vb && ta == tb
+				_ => false
+			}
+		}
+		.StrLit(va) => {
+			match (*b).kind {
+				.StrLit(vb) => va == vb
+				_ => false
+			}
+		}
+		.ByteLit(_, va) => {
+			match (*b).kind {
+				.ByteLit(_, vb) => va == vb
+				_ => false
+			}
+		}
+		.CharLit(va) => {
+			match (*b).kind {
+				.CharLit(vb) => va == vb
+				_ => false
+			}
+		}
+		.BoolLit(va) => {
+			match (*b).kind {
+				.BoolLit(vb) => va == vb
+				_ => false
+			}
+		}
+		.Ident(va) => {
+			match (*b).kind {
+				.Ident(vb) => va == vb
+				_ => false
+			}
+		}
+		.Unary(oa, sa) => {
+			match (*b).kind {
+				.Unary(ob, sb) => oa == ob && LintExprEq(sa, sb)
+				_ => false
+			}
+		}
+		.Binary(oa, la, ra) => {
+			match (*b).kind {
+				.Binary(ob, lb, rb) => oa == ob && LintExprEq(la, lb) && LintExprEq(ra, rb)
+				_ => false
+			}
+		}
+		.Cast(sa, ta) => {
+			match (*b).kind {
+				.Cast(sb, tb) => LintTypeNodeEq(ta, tb) && LintExprEq(sa, sb)
+				_ => false
+			}
+		}
+		.Field(ba, fa) => {
+			match (*b).kind {
+				.Field(bb, fb) => fa == fb && LintExprEq(ba, bb)
+				_ => false
+			}
+		}
+		.OptField(ba, fa) => {
+			match (*b).kind {
+				.OptField(bb, fb) => fa == fb && LintExprEq(ba, bb)
+				_ => false
+			}
+		}
+		.Index(ba, ia) => {
+			match (*b).kind {
+				.Index(bb, ib) => LintExprEq(ba, bb) && LintExprEq(ia, ib)
+				_ => false
+			}
+		}
+		.Call(ca, taa, aa) => {
+			match (*b).kind {
+				.Call(cb, tab, ab) => {
+					if !LintExprEq(ca, cb) || aa.Len() != ab.Len() || taa.Len() != tab.Len() {
+						return false
+					}
+					var i: I64 = 0
+					for i < aa.Len() {
+						if !LintExprEq(aa[i], ab[i]) {
+							return false
+						}
+						i += 1
+					}
+					true
+				}
+				_ => false
+			}
+		}
+		.Return(ha, va) => {
+			match (*b).kind {
+				.Return(hb, vb) => ha == hb && (!ha || LintExprEq(va, vb))
+				_ => false
+			}
+		}
+		.Break(la) => {
+			match (*b).kind {
+				.Break(lb) => la == lb
+				_ => false
+			}
+		}
+		.Continue(la) => {
+			match (*b).kind {
+				.Continue(lb) => la == lb
+				_ => false
+			}
+		}
+		.Block(sa, ha, ta) => {
+			match (*b).kind {
+				.Block(sb, hb, tb) => {
+					if ha != hb || (ha && !LintExprEq(ta, tb)) {
+						return false
+					}
+					let na: List[^syntax.StmtNode] = []
+					let nb: List[^syntax.StmtNode] = []
+					for s in sa {
+						match *s {
+							.LineMark(_, _) => {}
+							_ => na.Push(s)
+						}
+					}
+					for s in sb {
+						match *s {
+							.LineMark(_, _) => {}
+							_ => nb.Push(s)
+						}
+					}
+					if na.Len() != nb.Len() {
+						return false
+					}
+					var i: I64 = 0
+					for i < na.Len() {
+						if !LintStmtEq(na[i], nb[i]) {
+							return false
+						}
+						i += 1
+					}
+					true
+				}
+				_ => false
+			}
+		}
+		_ => false
+	}
+}
+
+fun LintStmtEq(a: ^syntax.StmtNode, b: ^syntax.StmtNode) -> Bool {
+	match *a {
+		.Expr(ea) => {
+			match *b {
+				.Expr(eb) => LintExprEq(ea, eb)
+				_ => false
+			}
+		}
+		.Discard(ea) => {
+			match *b {
+				.Discard(eb) => LintExprEq(ea, eb)
+				_ => false
+			}
+		}
+		.Assign(oa, la, ra) => {
+			match *b {
+				.Assign(ob, lb, rb) => oa == ob && LintExprEq(la, lb) && LintExprEq(ra, rb)
+				_ => false
+			}
+		}
+		.Return(ha, va) => {
+			match *b {
+				.Return(hb, vb) => ha == hb && (!ha || LintExprEq(va, vb))
+				_ => false
+			}
+		}
+		.Break(la) => {
+			match *b {
+				.Break(lb) => la == lb
+				_ => false
+			}
+		}
+		.Continue(la) => {
+			match *b {
+				.Continue(lb) => la == lb
+				_ => false
+			}
+		}
+		_ => false
+	}
+}
+
+fun LintIsUnsafeFuncName(nm: String) -> Bool {
+	match nm {
+		"AsPtr" | "FromPtr" | "FromRawParts" | "Alloc" | "AllocZeroed" | "Realloc" | "Free" |
+			"TryAlloc" | "TryAllocUninit" | "TryAllocOne" | "TryAllocArray" | "FreeOne" |
+			"FreeArray" | "FreeBytes" | "Copy" | "Move" | "Set" | "Zero" | "Transmute" | "Call" |
+			"Read" | "Write" | "Offset" | "Add" | "Sub" | "Cast" => true
+		_ => false
+	}
+}
+
+fun LintExprHasUnsafeOp(e: ^syntax.ExprNode, env: ^sem.TypeEnv, locals: Map[String, String]) -> Bool {
+	match (*e).kind {
+		.Asm(_, _, _, _, _) | .Pin(_, _) | .Unsafe(_) => true
+		.Unary(op, sub) => {
+			if op == "*" {
+				return true
+			}
+			LintExprHasUnsafeOp(sub, env, locals)
+		}
+		.Binary(_, l, r) => LintExprHasUnsafeOp(l, env, locals) || LintExprHasUnsafeOp(r, env, locals)
+		.Cast(sub, tnode) => {
+			let tt = sem.TypeNodeToStr(tnode)
+			let st = env.ResolveTypeStr(env.InferExpr(sub, locals))
+			if sem.IsPtrType(tt) || sem.IsPtrType(st) {
+				return true
+			}
+			LintExprHasUnsafeOp(sub, env, locals)
+		}
+		.Field(b, _) | .OptField(b, _) => {
+			let bt = env.ResolveTypeStr(env.InferExpr(b, locals))
+			if sem.IsPtrType(bt) {
+				return true
+			}
+			LintExprHasUnsafeOp(b, env, locals)
+		}
+		.Index(b, idx) | .OptIndex(b, idx) => {
+			let bt = env.ResolveTypeStr(env.InferExpr(b, locals))
+			if sem.IsPtrType(bt) {
+				return true
+			}
+			LintExprHasUnsafeOp(b, env, locals) || LintExprHasUnsafeOp(idx, env, locals)
+		}
+		.Ident(nm) => {
+			if env.globalVars.Has(nm) || env.globalVarCNames.Has(nm) {
+				return true
+			}
+			false
+		}
+		.Call(callee, _, args) => {
+			// Be conservative for calls: only prove safe when callee is positively known safe.
+			match (*callee).kind {
+				.Ident(fnName) => {
+					if fnName == "Print" || fnName == "Println" || fnName == "Eprint" || fnName == "Eprintln" {
+						// Safe builtins
+					} else if let .Some(fm) = env.funcs.Get(fnName) {
+						if fm.decl.isUnsafe || sem.HasExternAttr(fm.decl.attrs) ||
+								sem.HasAttrName(fm.decl.attrs, "Unsafe") {
+							return true
+						}
+					} else {
+						return true
+					}
+				}
+				.Field(recv, mname) => {
+					if LintIsUnsafeFuncName(mname) {
+						return true
+					}
+					let rt = sem.StripRef(env.ResolveTypeStr(env.InferExpr(recv, locals)))
+					let fm = env.LookupMethodOrExt(rt, mname, false)
+					if fm.name == "" || fm.decl.isUnsafe || sem.HasExternAttr(fm.decl.attrs) ||
+							sem.HasAttrName(fm.decl.attrs, "Unsafe") {
+						return true
+					}
+					if LintExprHasUnsafeOp(recv, env, locals) {
+						return true
+					}
+				}
+				_ => return true
+			}
+			for a in args {
+				if LintExprHasUnsafeOp(a, env, locals) {
+					return true
+				}
+			}
+			false
+		}
+		.Block(stmts, hasTail, tail) => {
+			for st in stmts {
+				if LintStmtHasUnsafeOp(st, env, locals) {
+					return true
+				}
+			}
+			hasTail && LintExprHasUnsafeOp(tail, env, locals)
+		}
+		.If(c, t, hasE, el) => {
+			LintExprHasUnsafeOp(c, env, locals) || LintExprHasUnsafeOp(t, env, locals) ||
+				(hasE && LintExprHasUnsafeOp(el, env, locals))
+		}
+		.IfLet(_, sc, t, hasE, el) => {
+			LintExprHasUnsafeOp(sc, env, locals) || LintExprHasUnsafeOp(t, env, locals) ||
+				(hasE && LintExprHasUnsafeOp(el, env, locals))
+		}
+		.For(_, _, _, _, seq, hasG, g, body) => {
+			LintExprHasUnsafeOp(seq, env, locals) ||
+				(hasG && LintExprHasUnsafeOp(g, env, locals)) ||
+				LintExprHasUnsafeOp(body, env, locals)
+		}
+		.ForLet(_, _, seq, body) => {
+			LintExprHasUnsafeOp(seq, env, locals) || LintExprHasUnsafeOp(body, env, locals)
+		}
+		.Match(sc, arms) => {
+			if LintExprHasUnsafeOp(sc, env, locals) {
+				return true
+			}
+			for arm in arms {
+				if (arm.hasGuard && LintExprHasUnsafeOp(arm.guard, env, locals)) ||
+						LintExprHasUnsafeOp(arm.body, env, locals) {
+					return true
+				}
+			}
+			false
+		}
+		.ListLit(items) => {
+			for it in items {
+				if LintExprHasUnsafeOp(it, env, locals) {
+					return true
+				}
+			}
+			false
+		}
+		.StructLit(_, _, finits) | .VariantStructLit(_, _, _, finits) => {
+			for fi in finits {
+				if LintExprHasUnsafeOp(fi.value, env, locals) {
+					return true
+				}
+			}
+			false
+		}
+		.Return(hasV, v) => hasV && LintExprHasUnsafeOp(v, env, locals)
+		.NullCoalesce(l, r) => LintExprHasUnsafeOp(l, env, locals) || LintExprHasUnsafeOp(r, env, locals)
+		.Try(sub) | .Panic(sub) | .Recover(sub) | .Spawn(sub) | .VarArg(sub) | .Spread(sub) => {
+			LintExprHasUnsafeOp(sub, env, locals)
+		}
+		.StrInterp(_, exprs) => {
+			for ex in exprs {
+				if LintExprHasUnsafeOp(ex, env, locals) {
+					return true
+				}
+			}
+			false
+		}
+		_ => false
+	}
+}
+
+fun LintStmtHasUnsafeOp(st: ^syntax.StmtNode, env: ^sem.TypeEnv, locals: Map[String, String]) -> Bool {
+	match *st {
+		.Binding(_, _, _, _, val) | .Destruct(_, val) | .Const(_, _, _, val) | .Discard(val) |
+			.Defer(val) | .Expr(val) => LintExprHasUnsafeOp(val, env, locals)
+		.Assign(_, l, r) => LintExprHasUnsafeOp(l, env, locals) || LintExprHasUnsafeOp(r, env, locals)
+		.Return(hasV, v) => hasV && LintExprHasUnsafeOp(v, env, locals)
+		_ => false
+	}
+}
+
+struct LintCtx {
+	pub env: ^sem.TypeEnv
+	pub opts: LintOptions
+	pub file: String
+	pub curLine: I64
+	pub inUnsafeFn: Bool
+	pub inLoopDepth: I64
+	pub suppressed: Set[String]
+	pub diags: List[diag.Diagnostic]
+}
+
+fun LintEmit(var ctx: LintCtx, code: diag.DiagCode, span: I64, msg: String, help: String) {
+	let cstr = code.Code()
+	if ctx.suppressed.Has(cstr) {
+		return
+	}
+	if ctx.opts.onlyCodes.Len() > 0 && !ctx.opts.onlyCodes.Has(cstr) {
+		return
+	}
+	if ctx.opts.category != "" && LintRuleCategory(code) != ctx.opts.category {
+		return
+	}
+	let effSpan = if span > 0 {
+		span
+	} else if ctx.curLine > 0 {
+		diag.PackSpan(ctx.curLine, 1, 1)
+	} else {
+		0
+	}
+	var d = diag.NewDiagAt(code, ctx.file, effSpan, msg)
+	d.severity = .Warning
+	d.help = help
+	ctx.diags.Push(d)
+}
+
+fun LintCheckExpr(var ctx: LintCtx, e: ^syntax.ExprNode, locals: Map[String, String]) {
+	if (*e).span > 0 {
+		let ln = diag.SpanLine((*e).span)
+		if ln > 0 {
+			ctx.curLine = ln
+		}
+	}
+	match (*e).kind {
+		.Binary(op, l, r) => {
+			// LINT001: self-comparison / redundant binary op
+			if (op == "==" || op == "!=" || op == "-" || op == "^" || op == "&&" || op == "||") &&
+					LintExprEq(l, r) && LintExprIsPure(l) {
+				let lt = ctx.env.ResolveTypeStr(ctx.env.InferExpr(l, locals))
+				let isFloatIdiom = (op == "!=" || op == "-") && sem.IsFloatType(lt)
+				if !isFloatIdiom {
+					LintEmit(
+						var ctx,
+						.LINT001,
+						(*e).span,
+						"redundant binary operation '" + op + "' with identical operands",
+						"verify operands were not duplicated by mistake",
+					)
+				}
+			}
+			// LINT005: constant boolean operand with && / ||
+			if op == "&&" {
+				if LintBoolLitVal(l) == .Some(false) || LintBoolLitVal(r) == .Some(false) {
+					LintEmit(
+						var ctx,
+						.LINT005,
+						(*e).span,
+						"logical '&&' with constant 'false' always evaluates to false",
+						"simplify the redundant condition",
+					)
+				}
+			} else if op == "||" {
+				if LintBoolLitVal(l) == .Some(true) || LintBoolLitVal(r) == .Some(true) {
+					LintEmit(
+						var ctx,
+						.LINT005,
+						(*e).span,
+						"logical '||' with constant 'true' always evaluates to true",
+						"simplify the redundant condition",
+					)
+				}
+			}
+			// LINT006: exact floating-point equality comparison (skip NaN check x != x and zero)
+			if (op == "==" || op == "!=") && !LintExprEq(l, r) && !LintIsZeroFloatLit(l) && !LintIsZeroFloatLit(r) {
+				let lt = ctx.env.ResolveTypeStr(ctx.env.InferExpr(l, locals))
+				let rt = ctx.env.ResolveTypeStr(ctx.env.InferExpr(r, locals))
+				if sem.IsFloatType(lt) || sem.IsFloatType(rt) {
+					LintEmit(
+						var ctx,
+						.LINT006,
+						(*e).span,
+						"exact floating-point comparison with '" + op + "'",
+						#"consider comparing fabs(a - b) < epsilon, or suppress with @Suppress(["LINT006"])"#,
+					)
+				}
+			}
+			// LINT007: useless unsigned integer comparison with 0
+			if op == "<" || op == ">=" {
+				if LintIsZeroIntLit(r) {
+					let lt = ctx.env.ResolveTypeStr(ctx.env.InferExpr(l, locals))
+					if LintIsUnsignedType(lt) {
+						let outcome = if op == "<" {
+							"always false"
+						} else {
+							"always true"
+						}
+						LintEmit(
+							var ctx,
+							.LINT007,
+							(*e).span,
+							"unsigned comparison '" + op + " 0' is " + outcome,
+							"remove or fix the comparison against 0",
+						)
+					}
+				}
+			} else if op == ">" || op == "<=" {
+				if LintIsZeroIntLit(l) {
+					let rt = ctx.env.ResolveTypeStr(ctx.env.InferExpr(r, locals))
+					if LintIsUnsignedType(rt) {
+						let outcome = if op == ">" {
+							"always false"
+						} else {
+							"always true"
+						}
+						LintEmit(
+							var ctx,
+							.LINT007,
+							(*e).span,
+							"unsigned comparison '0 " + op + " x' is " + outcome,
+							"remove or fix the comparison against 0",
+						)
+					}
+				}
+			}
+			// LINT009: redundant bool comparison (x == true / x == false / x != true / x != false)
+			if op == "==" || op == "!=" {
+				if LintBoolLitVal(r).IsSome() || LintBoolLitVal(l).IsSome() {
+					let lt = ctx.env.ResolveTypeStr(ctx.env.InferExpr(l, locals))
+					let rt = ctx.env.ResolveTypeStr(ctx.env.InferExpr(r, locals))
+					if lt == "Bool" && rt == "Bool" {
+						LintEmit(
+							var ctx,
+							.LINT009,
+							(*e).span,
+							"redundant boolean comparison with literal '" + op + "'",
+							"simplify directly to 'cond' or '!cond'",
+						)
+					}
+				}
+			}
+			LintCheckExpr(var ctx, l, locals)
+			LintCheckExpr(var ctx, r, locals)
+		}
+		.Unary(op, sub) => {
+			if op == "!" {
+				match (*sub).kind {
+					.Unary("!", _) => {
+						LintEmit(var ctx, .LINT009, (*e).span, "redundant double negation '!(!x)'", "remove double '!'")
+					}
+					_ => {}
+				}
+			}
+			LintCheckExpr(var ctx, sub, locals)
+		}
+		.Unsafe(body) => {
+			if !ctx.inUnsafeFn && !LintExprHasUnsafeOp(body, ctx.env, locals) {
+				LintEmit(
+					var ctx,
+					.LINT003,
+					(*e).span,
+					"unnecessary 'unsafe' block contains no unsafe operations",
+					"remove redundant 'unsafe' wrapper",
+				)
+			}
+			LintCheckExpr(var ctx, body, locals)
+		}
+		.If(cond, thenBr, hasElse, elseBr) => {
+			// LINT005: constant boolean condition
+			if let .Some(bv) = LintBoolLitVal(cond) {
+				LintEmit(
+					var ctx,
+					.LINT005,
+					(*cond).span,
+					"constant condition 'if " + (if bv { "true" } else { "false" }) + "'",
+					"remove the redundant branch",
+				)
+			}
+			// LINT002: duplicate condition in if / else-if chain & identical if/else body
+			let seenConds: List[^syntax.ExprNode] = [cond]
+			var curHasElse = hasElse
+			var curElse = elseBr
+			var isSimpleIfElse = hasElse
+			for curHasElse {
+				match (*curElse).kind {
+					.If(nextCond, nextThen, nextHasElse, nextElse) => {
+						isSimpleIfElse = false
+						if LintExprIsPure(nextCond) {
+							for sc in seenConds {
+								if LintExprEq(sc, nextCond) {
+									LintEmit(
+										var ctx,
+										.LINT002,
+										(*nextCond).span,
+										"duplicate condition in 'if / else if' chain",
+										"remove or fix the duplicated branch condition",
+									)
+									break
+								}
+							}
+						}
+						seenConds.Push(nextCond)
+						_ = nextThen
+						curHasElse = nextHasElse
+						curElse = nextElse
+					}
+					_ => break
+				}
+			}
+			if isSimpleIfElse && !LintIsEmptyBlock(thenBr) && LintExprEq(thenBr, elseBr) {
+				LintEmit(
+					var ctx,
+					.LINT002,
+					(*e).span,
+					"'if' and 'else' branches have identical bodies",
+					"remove the redundant branch or fix the copy-paste mistake",
+				)
+			}
+			// LINT009: if cond { true } else { false } or vice versa
+			if isSimpleIfElse {
+				if let .Some(tv) = LintBoolLitVal(thenBr) {
+					if let .Some(ev) = LintBoolLitVal(elseBr) {
+						if tv != ev {
+							LintEmit(var ctx, .LINT009, (*e).span, "redundant 'if' returning boolean literals", if tv {
+								"simplify to 'cond'"
+							} else {
+								"simplify to '!cond'"
+							})
+						}
+					}
+				}
+			}
+			LintCheckExpr(var ctx, cond, locals)
+			LintCheckExpr(var ctx, thenBr, locals)
+			if hasElse {
+				LintCheckExpr(var ctx, elseBr, locals)
+			}
+		}
+		.IfLet(pat, scrut, thenBr, hasElse, elseBr) => {
+			let st = ctx.env.ResolveTypeStr(ctx.env.InferExpr(scrut, locals))
+			// LINT008: empty `if let .Err(_) = res {}`
+			if !hasElse && LintIsResultType(st) && LintIsEmptyBlock(thenBr) {
+				match *pat {
+					.Variant(_, vname, _) => {
+						if vname == "Err" {
+							LintEmit(
+								var ctx,
+								.LINT008,
+								(*e).span,
+								"Result error is silently swallowed in empty 'if let .Err'",
+								"handle or explicitly log the error",
+							)
+						}
+					}
+					_ => {}
+				}
+			}
+			// LINT010: if let .Some(v) = opt { v } else { fallback }
+			if hasElse && LintIsOptionType(st) && LintExprIsSimpleNoCtrl(elseBr) {
+				match *pat {
+					.Variant(_, vname, subPats) => {
+						if vname == "Some" && subPats.Len() == 1 {
+							match *subPats[0] {
+								.Ident(bindNm) => {
+									if bindNm != "_" && LintIdentName(thenBr) == bindNm {
+										LintEmit(
+											var ctx,
+											.LINT010,
+											(*e).span,
+											"'if let .Some(" + bindNm + ")' can be simplified with '??'",
+											"use 'opt ?? fallback'",
+										)
+									}
+								}
+								_ => {}
+							}
+						}
+					}
+					_ => {}
+				}
+			}
+			LintCheckExpr(var ctx, scrut, locals)
+			LintCheckExpr(var ctx, thenBr, locals)
+			if hasElse {
+				LintCheckExpr(var ctx, elseBr, locals)
+			}
+		}
+		.Match(scrut, arms) => {
+			let st = ctx.env.ResolveTypeStr(ctx.env.InferExpr(scrut, locals))
+			// LINT008: empty `.Err(_) => {}` arm on Result
+			if LintIsResultType(st) {
+				for arm in arms {
+					if !arm.hasGuard && LintIsEmptyBlock(arm.body) {
+						match *arm.pat {
+							.Variant(_, vname, _) => {
+								if vname == "Err" {
+									LintEmit(
+										var ctx,
+										.LINT008,
+										diag.PackSpan(arm.line, 1, 1),
+										"Result error is silently swallowed in empty '.Err' match arm",
+										"handle or explicitly log the error",
+									)
+								}
+							}
+							_ => {}
+						}
+					}
+				}
+			}
+			// LINT010: match opt { .Some(v) => v; .None => fallback }
+			if LintIsOptionType(st) && arms.Len() == 2 {
+				var someBind = ""
+				var noneFallback: ?^syntax.ExprNode = .None
+				for arm in arms {
+					if arm.hasGuard {
+						someBind = ""
+						noneFallback = .None
+						break
+					}
+					match *arm.pat {
+						.Variant(_, vname, subPats) => {
+							if vname == "Some" && subPats.Len() == 1 {
+								match *subPats[0] {
+									.Ident(bn) => {
+										if bn != "_" && LintIdentName(arm.body) == bn {
+											someBind = bn
+										}
+									}
+									_ => {}
+								}
+							} else if vname == "None" && subPats.Len() == 0 {
+								if LintExprIsSimpleNoCtrl(arm.body) {
+									noneFallback = .Some(arm.body)
+								}
+							}
+						}
+						_ => {}
+					}
+				}
+				if someBind != "" && noneFallback.IsSome() {
+					LintEmit(
+						var ctx,
+						.LINT010,
+						(*e).span,
+						"'match' returning .Some(" + someBind + ") or fallback can be simplified with '??'",
+						"use 'opt ?? fallback'",
+					)
+				}
+			}
+			LintCheckExpr(var ctx, scrut, locals)
+			for arm in arms {
+				if arm.hasGuard {
+					LintCheckExpr(var ctx, arm.guard, locals)
+				}
+				LintCheckExpr(var ctx, arm.body, locals)
+			}
+		}
+		.For(_, _, _, _, seq, hasG, g, body) => {
+			LintCheckExpr(var ctx, seq, locals)
+			if hasG {
+				LintCheckExpr(var ctx, g, locals)
+			}
+			let savedLoop = ctx.inLoopDepth
+			ctx.inLoopDepth += 1
+			LintCheckExpr(var ctx, body, locals)
+			ctx.inLoopDepth = savedLoop
+		}
+		.ForLet(_, _, seq, body) => {
+			LintCheckExpr(var ctx, seq, locals)
+			let savedLoop = ctx.inLoopDepth
+			ctx.inLoopDepth += 1
+			LintCheckExpr(var ctx, body, locals)
+			ctx.inLoopDepth = savedLoop
+		}
+		.Lambda(params, body) => {
+			let innerLocals: Map[String, String] = [:]
+			for k, v in locals {
+				innerLocals.Set(k, v)
+			}
+			for p in params {
+				if p.hasType {
+					innerLocals.Set(p.name, ctx.env.ResolveTypeStr(sem.TypeNodeToStr(p.typ)))
+				}
+			}
+			let savedLoop = ctx.inLoopDepth
+			let savedUnsafe = ctx.inUnsafeFn
+			ctx.inLoopDepth = 0
+			ctx.inUnsafeFn = false
+			LintCheckExpr(var ctx, body, innerLocals)
+			ctx.inLoopDepth = savedLoop
+			ctx.inUnsafeFn = savedUnsafe
+		}
+		.Block(stmts, hasTail, tail) => {
+			let innerLocals: Map[String, String] = [:]
+			for k, v in locals {
+				innerLocals.Set(k, v)
+			}
+			for st in stmts {
+				LintCheckStmt(var ctx, st, innerLocals)
+			}
+			if hasTail {
+				LintCheckExpr(var ctx, tail, innerLocals)
+			}
+		}
+		.Call(callee, _, args) => {
+			LintCheckExpr(var ctx, callee, locals)
+			for a in args {
+				LintCheckExpr(var ctx, a, locals)
+			}
+		}
+		.Field(b, _) | .OptField(b, _) | .Cast(b, _) | .Try(b) | .Panic(b) | .Recover(b) |
+			.Spawn(b) | .VarArg(b) | .Spread(b) => LintCheckExpr(var ctx, b, locals)
+		.Index(b, idx) | .OptIndex(b, idx) | .NullCoalesce(b, idx) => {
+			LintCheckExpr(var ctx, b, locals)
+			LintCheckExpr(var ctx, idx, locals)
+		}
+		.ListLit(items) => {
+			for it in items {
+				LintCheckExpr(var ctx, it, locals)
+			}
+		}
+		.MapLit(ks, vs) => {
+			for k in ks {
+				LintCheckExpr(var ctx, k, locals)
+			}
+			for v in vs {
+				LintCheckExpr(var ctx, v, locals)
+			}
+		}
+		.StructLit(_, _, finits) | .VariantStructLit(_, _, _, finits) => {
+			for fi in finits {
+				LintCheckExpr(var ctx, fi.value, locals)
+			}
+		}
+		.ImplicitVariant(_, args, finits, _) => {
+			for a in args {
+				LintCheckExpr(var ctx, a, locals)
+			}
+			for fi in finits {
+				LintCheckExpr(var ctx, fi.value, locals)
+			}
+		}
+		.StrInterp(_, exprs) => {
+			for ex in exprs {
+				LintCheckExpr(var ctx, ex, locals)
+			}
+		}
+		.Return(hasV, v) => {
+			if hasV {
+				LintCheckExpr(var ctx, v, locals)
+			}
+		}
+		.Pin(exprs, body) => {
+			for ex in exprs {
+				LintCheckExpr(var ctx, ex, locals)
+			}
+			LintCheckExpr(var ctx, body, locals)
+		}
+		.Select(arms) => {
+			for arm in arms {
+				if arm.hasGuard {
+					LintCheckExpr(var ctx, arm.guard, locals)
+				}
+				LintCheckExpr(var ctx, arm.body, locals)
+			}
+		}
+		_ => {}
+	}
+}
+
+fun LintCheckStmt(var ctx: LintCtx, st: ^syntax.StmtNode, locals: Map[String, String]) {
+	match *st {
+		.LineMark(ln, _) => {
+			if ln > 0 {
+				ctx.curLine = ln
+			}
+		}
+		.Binding(_, nm, hasType, tnode, val) => {
+			LintCheckExpr(var ctx, val, locals)
+			if nm != "_" && nm != "" {
+				let bt = if hasType {
+					ctx.env.ResolveTypeStr(sem.TypeNodeToStr(tnode))
+				} else {
+					ctx.env.ResolveTypeStr(ctx.env.InferExpr(val, locals))
+				}
+				locals.Set(nm, bt)
+			}
+		}
+		.Const(nm, hasType, tnode, val) => {
+			LintCheckExpr(var ctx, val, locals)
+			if nm != "_" && nm != "" {
+				let bt = if hasType {
+					ctx.env.ResolveTypeStr(sem.TypeNodeToStr(tnode))
+				} else {
+					ctx.env.ResolveTypeStr(ctx.env.InferExpr(val, locals))
+				}
+				locals.Set(nm, bt)
+			}
+		}
+		.Destruct(_, val) | .Discard(val) | .Expr(val) => LintCheckExpr(var ctx, val, locals)
+		.Assign(_, l, r) => {
+			LintCheckExpr(var ctx, l, locals)
+			LintCheckExpr(var ctx, r, locals)
+		}
+		.Return(hasV, v) => {
+			if hasV {
+				LintCheckExpr(var ctx, v, locals)
+			}
+		}
+		.Defer(body) => {
+			if ctx.inLoopDepth > 0 {
+				LintEmit(
+					var ctx,
+					.LINT004,
+					(*body).span,
+					"'defer' inside a loop runs on function exit, not per iteration",
+					"extract the loop body into a helper function or clean up explicitly at end of iteration",
+				)
+			}
+			LintCheckExpr(var ctx, body, locals)
+		}
+		_ => {}
+	}
+}
+
+fun LintMergeSuppressed(base: Set[String], extra: List[syntax.AttrNode]) -> Set[String] {
+	let out: Set[String] = []
+	for c in base {
+		out.Add(c)
+	}
+	for c in sem.CollectSuppressedCodes(extra) {
+		out.Add(c)
+	}
+	out
+}
+
+fun LintCheckFunc(
+	fd: syntax.FuncDeclNode,
+	selfType: String,
+	filePath: String,
+	parentSuppressed: Set[String],
+	fileUnsafe: Bool,
+	env: ^sem.TypeEnv,
+	opts: LintOptions,
+	outDiags: List[diag.Diagnostic],
+) {
+	if !fd.hasBody {
+		return
+	}
+	let fnSup = LintMergeSuppressed(parentSuppressed, fd.attrs)
+	let locals: Map[String, String] = [:]
+	for p in fd.params {
+		if p.isSelf && selfType != "" {
+			locals.Set("self", selfType)
+		} else if p.hasType {
+			locals.Set(p.name, env.ResolveTypeStr(sem.TypeNodeToStr(p.typ)))
+		}
+	}
+	let isUnsafeFn = fileUnsafe || fd.isUnsafe || sem.HasAttrName(fd.attrs, "Unsafe")
+	var ctx = LintCtx{
+		env: env
+		opts: opts
+		file: filePath
+		curLine: fd.line
+		inUnsafeFn: isUnsafeFn
+		inLoopDepth: 0
+		suppressed: fnSup
+		diags: outDiags
+	}
+	LintCheckExpr(var ctx, fd.body, locals)
+}
+
+fun LintCheckDecl(
+	d: ^syntax.DeclNode,
+	filePath: String,
+	parentSuppressed: Set[String],
+	fileUnsafe: Bool,
+	env: ^sem.TypeEnv,
+	opts: LintOptions,
+	outDiags: List[diag.Diagnostic],
+) {
+	match *d {
+		.Func(fd) => LintCheckFunc(fd, "", filePath, parentSuppressed, fileUnsafe, env, opts, outDiags)
+		.Def(attrs, _, _, _, targetName, _, methods, _) => {
+			let defSup = LintMergeSuppressed(parentSuppressed, attrs)
+			let defUnsafe = fileUnsafe || sem.HasAttrName(attrs, "Unsafe")
+			let selfT = env.ResolveTypeStr(targetName)
+			for m in methods {
+				LintCheckFunc(m, selfT, filePath, defSup, defUnsafe, env, opts, outDiags)
+			}
+		}
+		.AttrGroup(attrs, innerDecls) => {
+			let grpSup = LintMergeSuppressed(parentSuppressed, attrs)
+			let grpUnsafe = fileUnsafe || sem.HasAttrName(attrs, "Unsafe")
+			for id in innerDecls {
+				LintCheckDecl(id, filePath, grpSup, grpUnsafe, env, opts, outDiags)
+			}
+		}
+		_ => {}
+	}
+}
+
+/// Runs V1 static defect and idiom checks (`LINT001..LINT010`) on root-package files.
+pub fun RunLint(files: List[syntax.FileNode], env: ^sem.TypeEnv, opts: LintOptions) -> LintResult {
+	let diags: List[diag.Diagnostic] = []
+	var checkedFiles: I64 = 0
+	for f in files {
+		if f.modAlias != "" {
+			continue
+		}
+		let sp = f.sourcePath
+		if !opts.includeTests && (sp.EndsWith("_test.lin") || sp.EndsWith("_bench.lin")) {
+			continue
+		}
+		checkedFiles += 1
+		let fileSup = sem.CollectSuppressedCodes(f.fileAttrs)
+		let fileUnsafe = sem.HasAttrName(f.fileAttrs, "Unsafe")
+		for d in f.decls {
+			LintCheckDecl(d, sp, fileSup, fileUnsafe, env, opts, diags)
+		}
+	}
+	LintResult{ diags: diags; checkedFiles: checkedFiles }
+}
+
+pub fun FormatLintJson(res: LintResult, targetName: String, ok: Bool) -> String {
+	let sb = StringBuilder.New()
+	sb.Append(#"{"ok":"#)
+	sb.Append(if ok { "true" } else { "false" })
+	sb.Append(#","command":"lint","target":""#)
+	sb.Append(diag.EscapeJson(targetName))
+	sb.Append(#"","checkedFiles":"#)
+	sb.AppendI64(res.checkedFiles)
+	sb.Append(#","warnings":"#)
+	sb.AppendI64(res.diags.Len())
+	sb.Append(#","diagnostics":"#)
+	sb.Append(diag.FormatDiagsJsonArray(res.diags))
+	sb.Append("}")
+	sb.Build()
+}
+
+pub fun FormatLintSarif(res: LintResult, version: String) -> String {
+	let seenRules: Set[String] = []
+	let ruleList: List[diag.DiagCode] = []
+	for d in res.diags {
+		let cs = d.code.Code()
+		if !seenRules.Has(cs) {
+			seenRules.Add(cs)
+			ruleList.Push(d.code)
+		}
+	}
+	let sb = StringBuilder.New()
+	sb.Append(#"{"$schema":"https://json.schemastore.org/sarif-2.1.0.json","version":"2.1.0","runs":[{"tool":{"driver":{"name":"lin lint","version":""#)
+	sb.Append(diag.EscapeJson(version))
+	sb.Append(#"","rules":["#)
+	var ri: I64 = 0
+	for rc in ruleList {
+		if ri > 0 {
+			sb.Append(",")
+		}
+		sb.Append(#"{"id":""#)
+		sb.Append(diag.EscapeJson(rc.Code()))
+		sb.Append(#"","shortDescription":{"text":""#)
+		sb.Append(diag.EscapeJson(LintRuleSummary(rc)))
+		sb.Append("\"}}")
+		ri += 1
+	}
+	sb.Append(#"]}},"results":["#)
+	var di: I64 = 0
+	for d in res.diags {
+		if di > 0 {
+			sb.Append(",")
+		}
+		let ln = if diag.SpanLine(d.span) > 0 {
+			diag.SpanLine(d.span)
+		} else {
+			1
+		}
+		let col = if diag.SpanCol(d.span) > 0 {
+			diag.SpanCol(d.span)
+		} else {
+			1
+		}
+		sb.Append(#"{"ruleId":""#)
+		sb.Append(diag.EscapeJson(d.code.Code()))
+		sb.Append(#"","level":"warning","message":{"text":""#)
+		sb.Append(diag.EscapeJson(d.msg))
+		sb.Append(#""},"locations":[{"physicalLocation":{"artifactLocation":{"uri":""#)
+		sb.Append(diag.EscapeJson(d.file))
+		sb.Append(#""},"region":{"startLine":"#)
+		sb.AppendI64(ln)
+		sb.Append(#","startColumn":"#)
+		sb.AppendI64(col)
+		sb.Append("}}]}")
+		di += 1
+	}
+	sb.Append("]}]}")
+	sb.Build()
+}
