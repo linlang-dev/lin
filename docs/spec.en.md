@@ -78,6 +78,8 @@ ident_cont  = ident_start | "0" … "9" | unicode_xid_continue .
 
 Non-ASCII code points follow **Unicode UAX #31** (`XID_Start` and `XID_Continue` from Unicode 15.0.0), rejecting invalid UTF-8, surrogates, full-width punctuation, zero-width/bidi control characters, and emoji. Identifiers are compared by raw code points (no NFC/NFKC normalization), are case-sensitive, and must not be reserved keywords.
 
+**Escaped identifiers**: A valid identifier may be wrapped in backticks (e.g. `` `match` ``, `` `in` ``, `` `true` ``) to use a name that collides with a reserved keyword (such as Protobuf / JSON / FFI fields and parameters). An escaped identifier lexes as a normal `ident` (whose text excludes the backticks), must satisfy the same ASCII / Unicode XID rules, cannot be empty or contain newlines/whitespace, and may not escape `self`, `Self`, or `_` (otherwise `LEX001`). `lin fmt` adds backticks around reserved words automatically and strips redundant backticks from ordinary identifiers.
+
 ### 2.4 Keywords
 
 **Reserved keywords (30)** — cannot be used as identifiers anywhere:

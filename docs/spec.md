@@ -78,6 +78,8 @@ ident_cont  = ident_start | "0" … "9" | unicode_xid_continue .
 
 非 ASCII 部分遵循 **Unicode UAX #31**（Unicode 15.0.0 的 `XID_Start` 与 `XID_Continue` 派生属性），拒绝非法 UTF-8、代理区码点、全角标点、零宽字符、双向控制符及 emoji；标识符按码点直接比较（不做 NFC/NFKC 规范化），区分大小写，且不得与保留关键字相同。
 
+**转义标识符**：可使用反引号包裹合法标识符（如 `` `match` ``、`` `in` ``、`` `true` ``），以便在与保留关键字同名的场景（如 Protobuf / JSON / FFI 字段与参数）中直接使用。转义标识符在词法上产出普通 `ident`（值不含反引号），内部须满足相同的 ASCII / Unicode XID 规则，禁止为空、包含换行或空白，且禁止转义 `self`、`Self`、`_`（违者报 `LEX001`）。`lin fmt` 会为保留关键字自动补反引号，并移除普通标识符上多余的反引号。
+
 ### 2.4 关键字
 
 **保留关键字（30 个）**，任何位置均不可作为标识符：
