@@ -9,6 +9,7 @@
 //   and COMDAT-links precompiled runtime.lmod + module .lmod objects in O(N).
 
 import backend
+import core.atomic
 import diag
 import ir
 import manifest
@@ -43,6 +44,7 @@ struct LmodGraphNode {
 	pub allDirPaths: List[String]
 	pub activePaths: List[String]
 	pub rawImportPaths: List[String]
+	pub canonImpPaths: List[String]
 	pub depIndices: List[I64]
 	pub level: I64
 	pub sourceHash: String
@@ -70,7 +72,7 @@ const LGR_MAGIC_3: U8 = 76 // 'L'
 const LGR_MAGIC_4: U8 = 71 // 'G'
 const LGR_MAGIC_5: U8 = 82 // 'R'
 const LGR_MAGIC_6: U8 = 48 // '0'
-const LGR_MAGIC_7: U8 = 50 // '2'
+const LGR_MAGIC_7: U8 = 51 // '3'
 
 struct LgrWriter {
 	pub buf: List[U8]
@@ -265,6 +267,7 @@ fun EncodeLmodGraph(g: LmodGraph) -> List[U8] {
 		w.WriteStrList(nd.allDirPaths)
 		w.WriteStrList(nd.activePaths)
 		w.WriteStrList(nd.rawImportPaths)
+		w.WriteStrList(nd.canonImpPaths)
 		w.WriteI64List(nd.depIndices)
 		w.WriteI64(nd.level)
 		w.WriteStr(nd.sourceHash)
@@ -342,6 +345,7 @@ fun DecodeLmodGraph(raw: String) -> ?LmodGraph {
 			allDirPaths: r.ReadStrList()
 			activePaths: r.ReadStrList()
 			rawImportPaths: r.ReadStrList()
+			canonImpPaths: r.ReadStrList()
 			depIndices: r.ReadI64List()
 			level: r.ReadI64()
 			sourceHash: r.ReadStr()
@@ -371,29 +375,43 @@ fun DecodeLmodGraph(raw: String) -> ?LmodGraph {
 	})
 }
 
+let gGraphWriteSeq = atomic.I64.New(0)
+
 fun SaveLmodGraphAtomic(path: String, g: LmodGraph) {
 	let dir = manifest.DirOfPath(path)
 	if dir != "." {
 		_ = fs.EnsureDir(dir)
 	}
 	let data = EncodeLmodGraph(g)
-	let tmpPath = path + ".tmp." + time.NowNanos().ToString()
+	var stackAnchor: I64 = 0
+	let salt = unsafe { ((&stackAnchor as I64) >> 4) & 0xFFFFF }
+	let seq = gGraphWriteSeq.FetchAdd(1)
+	let tmpPath = path + ".tmp." + time.NowNanos().ToString() + "." + salt.ToString() + "." + seq.ToString()
 	match fs.WriteBytes(tmpPath, data.AsSlice()) {
 		.Ok(_) => {
-			match fs.Rename(tmpPath, path) {
-				.Ok(_) => {}
-				.Err(_) => {
-					_ = fs.Remove(path)
-					match fs.Rename(tmpPath, path) {
-						.Ok(_) => {}
-						.Err(_) => {
-							_ = fs.Remove(tmpPath)
+			var renamed = false
+			var attempt = 0
+			for attempt < 4 {
+				match fs.Rename(tmpPath, path) {
+					.Ok(_) => {
+						renamed = true
+						break
+					}
+					.Err(_) => {
+						attempt += 1
+						if attempt < 4 {
+							time.SleepMillis(2)
 						}
 					}
 				}
 			}
+			if !renamed {
+				_ = fs.Remove(tmpPath)
+			}
 		}
-		.Err(_) => {}
+		.Err(_) => {
+			_ = fs.Remove(tmpPath)
+		}
 	}
 }
 
@@ -523,11 +541,12 @@ fun ComputeLmodContentHash(
 	useLinuxSyscall: Bool,
 	modAlias: String,
 	sourceHash: String,
+	rawImportPaths: List[String],
 	depIndices: List[I64],
 	apiHashes: List[String]
 ) -> String {
 	var h = hash.FastHasher128.New()
-	h.FeedStr("LINMOD01_CONTENT_v4")
+	h.FeedStr("LINMOD01_CONTENT_v5")
 	h.FeedStr(compilerSig)
 	h.FeedStr(specShort)
 	h.FeedStr(optName)
@@ -535,12 +554,40 @@ fun ComputeLmodContentHash(
 	h.FeedBool(useLinuxSyscall)
 	h.FeedStr(modAlias)
 	h.FeedStr(sourceHash)
-	h.FeedI64(depIndices.Len())
+	h.FeedI64(rawImportPaths.Len())
+	for ip in rawImportPaths {
+		h.FeedStr(ip)
+	}
+	let depHashes: List[String] = List[String].WithCapacity(depIndices.Len())
 	for di in depIndices {
-		h.FeedI64(di)
-		h.FeedStr(apiHashes[di])
+		depHashes.Push(apiHashes[di])
+	}
+	depHashes.Sort()
+	h.FeedI64(depHashes.Len())
+	for dh in depHashes {
+		h.FeedStr(dh)
 	}
 	h.Hex()
+}
+
+fun MakeCanonImportStubFile(modAlias: String, canonImpPaths: List[String]) -> syntax.FileNode {
+	let decls: List[^syntax.DeclNode] = List[^syntax.DeclNode].WithCapacity(canonImpPaths.Len())
+	for ip in canonImpPaths {
+		decls.Push(box syntax.DeclNode.Import(ip, modAlias, [], []))
+	}
+	syntax.FileNode{
+		modAlias: modAlias
+		decls: decls
+		fileDoc: ""
+		docs: []
+		pkgName: ""
+		pkgVersion: ""
+		fileAttrs: []
+		fmtDecls: []
+		sourcePath: ""
+		declLines: []
+		isExternStub: true
+	}
 }
 
 fun ExtractRawImportPathsFromFiles(files: List[syntax.FileNode]) -> List[String] {
@@ -620,6 +667,93 @@ pub fun TryBuildLmodIncremental(
 	noGenerate: Bool,
 	emitSourceMap: Bool
 ) -> LmodBuildOutcome {
+	TryBuildLmodIncrementalImpl(
+		ctx,
+		spec,
+		curOut,
+		stdDirArg,
+		rtDirArg,
+		noCache,
+		hotUpdate,
+		isStatic,
+		isShared,
+		noLibc,
+		sizeReport,
+		isBareBuild,
+		noGenerate,
+		emitSourceMap,
+		[],
+		false,
+		false,
+		""
+	)
+}
+
+/// Attempts a Stage 2B per-module incremental build for `lin test` / `lin bench`, reusing
+/// precompiled dependency `.lmod` / `.lmir` caches across packages and only compiling dirty modules.
+pub fun TryBuildLmodForTest(
+	ctx: manifest.TargetContext,
+	spec: target.TargetSpec,
+	curOut: String,
+	files: List[syntax.FileNode],
+	rtDirArg: String,
+	testMode: Bool,
+	benchMode: Bool,
+	testFilter: String
+) -> LmodBuildOutcome {
+	if files.Len() == 0 {
+		return .Fallback
+	}
+	TryBuildLmodIncrementalImpl(
+		ctx,
+		spec,
+		curOut,
+		"",
+		rtDirArg,
+		false,
+		false,
+		false,
+		false,
+		false,
+		false,
+		false,
+		true,
+		false,
+		files,
+		testMode,
+		benchMode,
+		testFilter
+	)
+}
+
+fun TryBuildLmodIncrementalImpl(
+	ctx: manifest.TargetContext,
+	spec: target.TargetSpec,
+	curOut: String,
+	stdDirArg: String,
+	rtDirArg: String,
+	noCache: Bool,
+	hotUpdate: Bool,
+	isStatic: Bool,
+	isShared: Bool,
+	noLibc: Bool,
+	sizeReport: Bool,
+	isBareBuild: Bool,
+	noGenerate: Bool,
+	emitSourceMap: Bool,
+	preParsedFiles: List[syntax.FileNode],
+	testMode: Bool,
+	benchMode: Bool,
+	testFilter: String
+) -> LmodBuildOutcome {
+	let isTestOrBench = testMode || benchMode
+	let buildModeTag = if benchMode {
+		"bench"
+	} else if testMode {
+		"test"
+	} else {
+		"norm"
+	}
 	let isIrModArch = spec.arch == .Wasm32 || spec.arch == .Js
 	let archSupported = isIrModArch ||
 		(match spec.arch {
@@ -637,7 +771,14 @@ pub fun TryBuildLmodIncremental(
 	if ctx.manifest.found && ctx.manifest.generators.Len() > 0 && !noGenerate {
 		return .Fallback
 	}
-	let cacheRoot = LinProjectCacheRoot(ctx)
+	let rawCacheRoot = LinProjectCacheRoot(ctx)
+	let cacheRoot = if rawCacheRoot != "" {
+		rawCacheRoot
+	} else if isTestOrBench && manifest.DefaultLinHome() != "" {
+		manifest.DefaultLinHome() + "/cache"
+	} else {
+		""
+	}
 	if cacheRoot == "" {
 		return .Fallback
 	}
@@ -704,7 +845,7 @@ pub fun TryBuildLmodIncremental(
 
 	// Step 1: Try Fast Path via cached .lgraph (skips parsing all unchanged modules!)
 	var fastGraphOpt: ?LmodGraph = .None
-	if fs.Exists(graphPath) {
+	if !isTestOrBench && preParsedFiles.Len() == 0 && fs.Exists(graphPath) {
 		if let .Ok(rawG) = fs.ReadText(graphPath) {
 			if let .Some(g) = DecodeLmodGraph(rawG) {
 				if g.compilerSig == compilerSig && g.targetShort == spec.ShortName() &&
@@ -938,16 +1079,20 @@ pub fun TryBuildLmodIncremental(
 		newSrcHashes.Clear()
 		newApiHashes.Clear()
 
-		let deps = RequireManifestDeps(ctx.projectDir, ctx.manifest, spec)
-		let allFiles = LoadAndParseEntryWithStdForTarget(
-			ctx.entry,
-			ctx.projectDir,
-			deps,
-			false,
-			stdDirArg,
-			spec.OsName(),
-			spec.ArchName()
-		)
+		let allFiles = if preParsedFiles.Len() > 0 {
+			preParsedFiles
+		} else {
+			let deps = RequireManifestDeps(ctx.projectDir, ctx.manifest, spec)
+			LoadAndParseEntryWithStdForTarget(
+				ctx.entry,
+				ctx.projectDir,
+				deps,
+				false,
+				stdDirArg,
+				spec.OsName(),
+				spec.ArchName()
+			)
+		}
 		// Group files by modAlias; bail out if any file is synthetic (source-generated)
 		let aliasOrder: List[String] = []
 		let aliasToIdx: Map[String, I64] = [:]
@@ -968,12 +1113,13 @@ pub fun TryBuildLmodIncremental(
 			rawGroups[idx].Push(f)
 		}
 		let nMods = aliasOrder.Len()
-		if nMods == 0 {
+		if nMods == 0 || (isTestOrBench && nMods < 2) {
 			return .Fallback
 		}
 
-		// Map import paths to canonical modAlias
+		// Map import paths to canonical modAlias (and reverse map for isolated module link-alias resolution)
 		let impPathToAlias: Map[String, String] = [:]
+		let aliasToCanonImps: Map[String, List[String]] = [:]
 		for f in allFiles {
 			for d in f.decls {
 				match *d {
@@ -985,6 +1131,9 @@ pub fun TryBuildLmodIncremental(
 						}
 						if aliasToIdx.Has(a) && !impPathToAlias.Has(impPath) {
 							impPathToAlias.Set(impPath, a)
+							let cl = aliasToCanonImps.GetOr(a, [])
+							cl.Push(impPath)
+							aliasToCanonImps.Set(a, cl)
 						}
 					}
 					_ => {}
@@ -1151,7 +1300,16 @@ pub fun TryBuildLmodIncremental(
 			depIndices.Sort()
 			let modTag = ComputeLmodModTag(firstF.modAlias, dir)
 			let lmodExt = if isIrModArch { ".lmir" } else { ".lmod" }
-			let lmodPath = lmodDir + "/m_" + spec.ShortName() + "_" + modTag + lmodExt
+			let lmodPath = if !isTestOrBench {
+				lmodDir + "/m_" + spec.ShortName() + "_" + modTag + lmodExt
+			} else if firstF.modAlias != "" {
+				lmodDir + "/m_" + spec.ShortName() + "_" + modTag + "_" + buildModeTag + lmodExt
+			} else {
+				let rootTag = ComputeLmodModTag(buildModeTag + ":" + testFilter + ":" + ctx.entry, dir)
+				lmodDir + "/t_" + spec.ShortName() + "_" + rootTag + lmodExt
+			}
+			let canonImps = aliasToCanonImps.GetOr(firstF.modAlias, [])
+			canonImps.Sort()
 			nodes.Push(LmodGraphNode{
 				modAlias: firstF.modAlias
 				modTag: modTag
@@ -1167,6 +1325,7 @@ pub fun TryBuildLmodIncremental(
 				allDirPaths: allDirPaths
 				activePaths: activePaths
 				rawImportPaths: ExtractRawImportPathsFromFiles(mFiles)
+				canonImpPaths: canonImps
 				depIndices: depIndices
 				level: maxDepLvl + 1
 				sourceHash: ""
@@ -1247,14 +1406,22 @@ pub fun TryBuildLmodIncremental(
 		var i = 0
 		for i < nMods {
 			let nd = graph.nodes[i]
+			let hashAlias = if !isTestOrBench {
+				nd.modAlias
+			} else if nd.modAlias == "" {
+				buildModeTag + "|" + testFilter + "|" + ctx.entry
+			} else {
+				nd.modAlias + "|" + buildModeTag
+			}
 			let ch = ComputeLmodContentHash(
 				compilerSig,
 				spec.ShortName(),
 				optName,
 				cpuMask,
 				false,
-				nd.modAlias,
+				hashAlias,
 				newSrcHashes[i],
+				nd.rawImportPaths,
 				nd.depIndices,
 				newApiHashes
 			)
@@ -1384,7 +1551,7 @@ pub fun TryBuildLmodIncremental(
 					let nDecW = LmodWorkers(decList.Len())
 					if nDecW <= 1 || decList.Len() <= 2 {
 						for dIdx in decList {
-							if strippedModFiles[dIdx].Len() > 0 {
+							if dirtyCompile[dIdx] && strippedModFiles[dIdx].Len() > 0 {
 								decodedExportCache[dIdx] = .Some(box strippedModFiles[dIdx])
 							} else if let .Some(dObj) = irModObjs[dIdx] {
 								if let .Some(df) = syntax.DecodeStrippedFiles(dObj.exportAstBytes) {
@@ -1401,7 +1568,7 @@ pub fun TryBuildLmodIncremental(
 								var k = dwid
 								for k < decList.Len() {
 									let dIdx = decList[k]
-									if strippedModFiles[dIdx].Len() > 0 {
+									if dirtyCompile[dIdx] && strippedModFiles[dIdx].Len() > 0 {
 										decodedExportCache[dIdx] = .Some(box strippedModFiles[dIdx])
 									} else if let .Some(dObj) = irModObjs[dIdx] {
 										if let .Some(df) = syntax.DecodeStrippedFiles(dObj.exportAstBytes) {
@@ -1450,6 +1617,10 @@ pub fun TryBuildLmodIncremental(
 									depMissing = true
 									break
 								}
+								let dNd = graph.nodes[dIdx]
+								if dNd.modAlias != "" && dNd.canonImpPaths.Len() > 0 {
+									filesForMod.Push(MakeCanonImportStubFile(dNd.modAlias, dNd.canonImpPaths))
+								}
 								if let .Some(dObj) = irModObjs[dIdx] {
 									for s in dObj.definedFnSyms {
 										depDefinedSyms.Add(s)
@@ -1468,13 +1639,16 @@ pub fun TryBuildLmodIncremental(
 								filesForMod.Push(mf)
 							}
 
-							let prog = ir.LowerModuleToIRForTarget(
+							let prog = ir.LowerModuleToIRForTargetEx(
 								filesForMod,
 								nd.modAlias,
 								nd.modTag,
 								depDefinedSyms,
 								spec.OsName(),
-								spec.ArchName()
+								spec.ArchName(),
+								testMode,
+								benchMode,
+								testFilter
 							)
 							if prog.errors.Len() > 0 {
 								for pe in prog.errors {
@@ -1554,27 +1728,29 @@ pub fun TryBuildLmodIncremental(
 
 		let tAfterLink = if timing { time.NowNanos() } else { 0 }
 
-		var buildSigH = hash.FastHasher128.New()
-		buildSigH.FeedStr("LMIR_BIN_v1")
-		buildSigH.FeedStr(rtIrObj.contentHash)
-		i = 0
-		for i < nMods {
-			graph.nodes[i].sourceHash = newSrcHashes[i]
-			graph.nodes[i].apiHash = newApiHashes[i]
-			graph.nodes[i].contentHash = wantContentHashes[i]
-			buildSigH.FeedStr(wantContentHashes[i])
-			i += 1
-		}
-		if !skipBinCacheCopy {
-			_ = fs.EnsureDir(buildCacheDir)
-			let binCachePath = buildCacheDir + "/lmir_" + buildSigH.Hex64() + ".bin"
-			if CopyFileStreaming(curOut, binCachePath) {
-				graph.lastBinCachePath = binCachePath
+		if !isTestOrBench {
+			var buildSigH = hash.FastHasher128.New()
+			buildSigH.FeedStr("LMIR_BIN_v1")
+			buildSigH.FeedStr(rtIrObj.contentHash)
+			i = 0
+			for i < nMods {
+				graph.nodes[i].sourceHash = newSrcHashes[i]
+				graph.nodes[i].apiHash = newApiHashes[i]
+				graph.nodes[i].contentHash = wantContentHashes[i]
+				buildSigH.FeedStr(wantContentHashes[i])
+				i += 1
 			}
-		} else {
-			graph.lastBinCachePath = ""
+			if !skipBinCacheCopy {
+				_ = fs.EnsureDir(buildCacheDir)
+				let binCachePath = buildCacheDir + "/lmir_" + buildSigH.Hex64() + ".bin"
+				if CopyFileStreaming(curOut, binCachePath) {
+					graph.lastBinCachePath = binCachePath
+				}
+			} else {
+				graph.lastBinCachePath = ""
+			}
+			SaveLmodGraphAtomic(graphPath, graph)
 		}
-		SaveLmodGraphAtomic(graphPath, graph)
 
 		if timing {
 			Println("[timing:lmod] total=" + ((time.NowNanos() - tStart) / 1000000).ToString() +
@@ -1611,14 +1787,22 @@ pub fun TryBuildLmodIncremental(
 	var i = 0
 	for i < nMods {
 		let nd = graph.nodes[i]
+		let hashAlias = if !isTestOrBench {
+			nd.modAlias
+		} else if nd.modAlias == "" {
+			buildModeTag + "|" + testFilter + "|" + ctx.entry
+		} else {
+			nd.modAlias + "|" + buildModeTag
+		}
 		let ch = ComputeLmodContentHash(
 			compilerSig,
 			spec.ShortName(),
 			optName,
 			cpuMask,
 			useLinuxSyscall,
-			nd.modAlias,
+			hashAlias,
 			newSrcHashes[i],
+			nd.rawImportPaths,
 			nd.depIndices,
 			newApiHashes
 		)
@@ -1773,7 +1957,7 @@ pub fun TryBuildLmodIncremental(
 				let nDecW = LmodWorkers(decList.Len())
 				if nDecW <= 1 || decList.Len() <= 2 {
 					for dIdx in decList {
-						if strippedModFiles[dIdx].Len() > 0 {
+						if dirtyCompile[dIdx] && strippedModFiles[dIdx].Len() > 0 {
 							decodedExportCache[dIdx] = .Some(box strippedModFiles[dIdx])
 						} else if let .Some(dObj) = modObjs[dIdx] {
 							if let .Some(df) = syntax.DecodeStrippedFiles(dObj.exportAstBytes) {
@@ -1790,7 +1974,7 @@ pub fun TryBuildLmodIncremental(
 							var k = dwid
 							for k < decList.Len() {
 								let dIdx = decList[k]
-								if strippedModFiles[dIdx].Len() > 0 {
+								if dirtyCompile[dIdx] && strippedModFiles[dIdx].Len() > 0 {
 									decodedExportCache[dIdx] = .Some(box strippedModFiles[dIdx])
 								} else if let .Some(dObj) = modObjs[dIdx] {
 									if let .Some(df) = syntax.DecodeStrippedFiles(dObj.exportAstBytes) {
@@ -1858,6 +2042,10 @@ pub fun TryBuildLmodIncremental(
 								depMissing = true
 								break
 							}
+							let dNd = graph.nodes[dIdx]
+							if dNd.modAlias != "" && dNd.canonImpPaths.Len() > 0 {
+								filesForMod.Push(MakeCanonImportStubFile(dNd.modAlias, dNd.canonImpPaths))
+							}
 							if let .Some(dObj) = modObjs[dIdx] {
 								for sd in dObj.fnSyms {
 									depDefinedSyms.Add(sd.sym)
@@ -1890,13 +2078,16 @@ pub fun TryBuildLmodIncremental(
 							filesForMod.Push(mf)
 						}
 
-						let prog = ir.LowerModuleToIRForTarget(
+						let prog = ir.LowerModuleToIRForTargetEx(
 							filesForMod,
 							nd.modAlias,
 							nd.modTag,
 							depDefinedSyms,
 							spec.OsName(),
-							spec.ArchName()
+							spec.ArchName(),
+							testMode,
+							benchMode,
+							testFilter
 						)
 						if prog.errors.Len() > 0 {
 							for pe in prog.errors {
@@ -1982,13 +2173,24 @@ pub fun TryBuildLmodIncremental(
 		i += 1
 	}
 
-	// On Linux syscall mode, verify no user module introduced a third-party C extern not in runtime.lmod
-	if useLinuxSyscall {
-		for mo in finalMods {
-			for ue in mo.usedExterns {
-				if !rtFnSyms.Has(ue) && !ue.StartsWith("lin_") && !ue.StartsWith("__lin_") {
-					return .Fallback
-				}
+	// Fall back to whole-program DCE when a module references optional hot-update VM hooks
+	// (e.g. `lin_hot_*` in `std/hot`) that are not linked unless `--hot-update` is enabled.
+	let allDefSyms: Set[String] = []
+	for s in rtFnSyms {
+		allDefSyms.Add(s)
+	}
+	for mo in finalMods {
+		for sd in mo.fnSyms {
+			allDefSyms.Add(sd.sym)
+		}
+	}
+	for mo in finalMods {
+		for ue in mo.usedExterns {
+			if ue.StartsWith("lin_hot_") && !allDefSyms.Has(ue) {
+				return .Fallback
+			}
+			if useLinuxSyscall && !rtFnSyms.Has(ue) && !ue.StartsWith("lin_") && !ue.StartsWith("__lin_") {
+				return .Fallback
 			}
 		}
 	}
@@ -2005,23 +2207,25 @@ pub fun TryBuildLmodIncremental(
 	let tAfterLink = if timing { time.NowNanos() } else { 0 }
 
 	// Step 8: Persist updated .lgraph and copy output into build cache for instant no-op rebuilds
-	var buildSigH = hash.FastHasher128.New()
-	buildSigH.FeedStr("LMOD_BIN_v1")
-	buildSigH.FeedStr(rtObj.contentHash)
-	i = 0
-	for i < nMods {
-		graph.nodes[i].sourceHash = newSrcHashes[i]
-		graph.nodes[i].apiHash = newApiHashes[i]
-		graph.nodes[i].contentHash = wantContentHashes[i]
-		buildSigH.FeedStr(wantContentHashes[i])
-		i += 1
+	if !isTestOrBench {
+		var buildSigH = hash.FastHasher128.New()
+		buildSigH.FeedStr("LMOD_BIN_v1")
+		buildSigH.FeedStr(rtObj.contentHash)
+		i = 0
+		for i < nMods {
+			graph.nodes[i].sourceHash = newSrcHashes[i]
+			graph.nodes[i].apiHash = newApiHashes[i]
+			graph.nodes[i].contentHash = wantContentHashes[i]
+			buildSigH.FeedStr(wantContentHashes[i])
+			i += 1
+		}
+		_ = fs.EnsureDir(buildCacheDir)
+		let binCachePath = buildCacheDir + "/lmod_" + buildSigH.Hex64() + ".bin"
+		if CopyFileStreaming(curOut, binCachePath) {
+			graph.lastBinCachePath = binCachePath
+		}
+		SaveLmodGraphAtomic(graphPath, graph)
 	}
-	_ = fs.EnsureDir(buildCacheDir)
-	let binCachePath = buildCacheDir + "/lmod_" + buildSigH.Hex64() + ".bin"
-	if CopyFileStreaming(curOut, binCachePath) {
-		graph.lastBinCachePath = binCachePath
-	}
-	SaveLmodGraphAtomic(graphPath, graph)
 
 	if timing {
 		Println("[timing:lmod] total=" + ((time.NowNanos() - tStart) / 1000000).ToString() +
