@@ -1,0 +1,432 @@
+//! Pure Lin runtime unmanaged memory checker (`--memcheck`):
+//! canary redzones, poison filling, delayed quarantine for UAF/double-free,
+//! size/align validation, and leak reporting.
+//! Calls `LinDefaultGlobalAlloc` / `LinDefaultGlobalFree` directly to avoid recursion.
+@file:NoGC
+@file:When(BuildTarget.HAS_THREADS)
+
+const MC_REDZONE: I64 = 16
+const MC_HDR_SIZE: I64 = 64
+const MC_CANARY: U8 = 0xA5u8
+const MC_ALLOC_POISON: U8 = 0xCCu8
+const MC_FREE_POISON: U8 = 0xDDu8
+const MC_MAGIC_LIVE: U64 = 0x4C494E4D434C4956u64
+const MC_MAGIC_QUAR: U64 = 0x4C494E4D43515541u64
+const MC_QUAR_CAP: I64 = 128
+
+@ReprC
+struct McAllocHeader {
+	pub magic: U64
+	pub userSize: I64
+	pub userAlign: I64
+	pub rawBase: I64
+	pub rawSize: I64
+	pub rawAlign: I64
+	pub prev: I64
+	pub next: I64
+}
+
+unsafe var gMcLock: I64 = 0
+
+unsafe var gMcEnabled: Bool = false
+
+unsafe var gMcLiveHead: I64 = 0
+
+unsafe var gMcLiveCount: I64 = 0
+
+unsafe var gMcLiveBytes: I64 = 0
+
+unsafe var gMcQuar: Array[I64, 128] = Array.Zero()
+
+unsafe var gMcQuarHead: I64 = 0
+
+unsafe var gMcQuarLen: I64 = 0
+
+@NoGC
+unsafe fun McAcquire() {
+	unsafe {
+		for !LinNatAtomicCasI64(&gMcLock, 0, 1) {
+			NatOsYield()
+		}
+	}
+}
+
+@NoGC
+unsafe fun McRelease() {
+	unsafe {
+		LinNatAtomicStoreI64(&gMcLock, 0)
+	}
+}
+
+@NoGC
+fun McAlignUp(val: I64, align: I64) -> I64 {
+	let rem = align - 1
+	val + rem & ~rem
+}
+
+@NoGC
+unsafe fun McFill(ptr: *U8, len: I64, val: U8) {
+	unsafe {
+		var i: I64 = 0
+		for i < len {
+			ptr[i] = val
+			i += 1
+		}
+	}
+}
+
+@NoGC
+unsafe fun McCheckBytes(ptr: *U8, len: I64, expected: U8) -> Bool {
+	unsafe {
+		var i: I64 = 0
+		for i < len {
+			if ptr[i] != expected {
+				return false
+			}
+			i += 1
+		}
+		true
+	}
+}
+
+@NoGC
+unsafe fun McPanic(msg: *CChar) {
+	unsafe {
+		let len = c_strlen(msg) as I64
+		LinPanic(RtStrLit(msg, len))
+	}
+}
+
+@NoGC
+unsafe fun McLinkLiveLocked(payloadAddr: I64, hdr: *McAllocHeader) {
+	unsafe {
+		(*hdr).prev = 0
+		(*hdr).next = gMcLiveHead
+		if gMcLiveHead != 0 {
+			let oldHeadHdr = (gMcLiveHead - MC_REDZONE - MC_HDR_SIZE) as *McAllocHeader
+			(*oldHeadHdr).prev = payloadAddr
+		}
+		gMcLiveHead = payloadAddr
+		gMcLiveCount += 1
+		gMcLiveBytes += (*hdr).userSize
+	}
+}
+
+@NoGC
+unsafe fun McUnlinkLiveLocked(payloadAddr: I64, hdr: *McAllocHeader) {
+	unsafe {
+		let p = (*hdr).prev
+		let n = (*hdr).next
+		if p != 0 {
+			let pHdr = (p - MC_REDZONE - MC_HDR_SIZE) as *McAllocHeader
+			(*pHdr).next = n
+		} else if gMcLiveHead == payloadAddr {
+			gMcLiveHead = n
+		}
+		if n != 0 {
+			let nHdr = (n - MC_REDZONE - MC_HDR_SIZE) as *McAllocHeader
+			(*nHdr).prev = p
+		}
+		(*hdr).prev = 0
+		(*hdr).next = 0
+		gMcLiveCount -= 1
+		gMcLiveBytes -= (*hdr).userSize
+	}
+}
+
+@NoGC
+unsafe fun McCheckRedzonesLocked(payloadAddr: I64, hdr: *McAllocHeader) -> I64 {
+	unsafe {
+		let front = (payloadAddr - MC_REDZONE) as *U8
+		if !McCheckBytes(front, MC_REDZONE, MC_CANARY) {
+			return 1
+		}
+		let back = (payloadAddr + (*hdr).userSize) as *U8
+		if !McCheckBytes(back, MC_REDZONE, MC_CANARY) {
+			return 2
+		}
+		0
+	}
+}
+
+@NoGC
+unsafe fun McEvictOneLocked() -> I64 {
+	unsafe {
+		if gMcQuarLen <= 0 {
+			return 0
+		}
+		let payloadAddr = gMcQuar[gMcQuarHead]
+		gMcQuar[gMcQuarHead] = 0
+		gMcQuarHead = (gMcQuarHead + 1) % MC_QUAR_CAP
+		gMcQuarLen -= 1
+		if payloadAddr == 0 {
+			return 0
+		}
+		let hdr = (payloadAddr - MC_REDZONE - MC_HDR_SIZE) as *McAllocHeader
+		if (*hdr).magic != MC_MAGIC_QUAR {
+			return 0
+		}
+		var uaf = 0
+		if (*hdr).userSize > 0 && !McCheckBytes(payloadAddr as *U8, (*hdr).userSize, MC_FREE_POISON) {
+			uaf = 1
+		}
+		(*hdr).magic = 0u64
+		let rb = (*hdr).rawBase
+		let rs = (*hdr).rawSize
+		let ra = (*hdr).rawAlign
+		LinDefaultGlobalFree(rb as *CVoid, rs, ra)
+		uaf
+	}
+}
+
+@NoGC
+@Export("lin_memcheck_enable")
+pub fun NatMemcheckEnable() {
+	unsafe {
+		gMcEnabled = true
+	}
+}
+
+@NoGC
+@Export("lin_memcheck_alloc")
+pub fun NatMemcheckAlloc(size: I64, align: I64) -> ?*CVoid {
+	unsafe {
+		if size < 0 || align <= 0 || (align & align - 1) != 0 {
+			return .None
+		}
+		let effAlign = if align > 16 { align } else { 16 }
+		let frontBytes = McAlignUp(MC_HDR_SIZE + MC_REDZONE, effAlign)
+		let totalSize = frontBytes + size + MC_REDZONE
+		let rawPtr = match LinDefaultGlobalAlloc(totalSize, effAlign) {
+			.Some(p) => p
+			.None => return .None
+		}
+		let rawBase = rawPtr as I64
+		let payloadAddr = rawBase + frontBytes
+		let hdr = (payloadAddr - MC_REDZONE - MC_HDR_SIZE) as *McAllocHeader
+		(*hdr).magic = MC_MAGIC_LIVE
+		(*hdr).userSize = size
+		(*hdr).userAlign = align
+		(*hdr).rawBase = rawBase
+		(*hdr).rawSize = totalSize
+		(*hdr).rawAlign = effAlign
+		(*hdr).prev = 0
+		(*hdr).next = 0
+		McFill((payloadAddr - MC_REDZONE) as *U8, MC_REDZONE, MC_CANARY)
+		if size > 0 {
+			McFill(payloadAddr as *U8, size, MC_ALLOC_POISON)
+		}
+		McFill((payloadAddr + size) as *U8, MC_REDZONE, MC_CANARY)
+		McAcquire()
+		McLinkLiveLocked(payloadAddr, hdr)
+		McRelease()
+		.Some(payloadAddr as *CVoid)
+	}
+}
+
+@NoGC
+@Export("lin_memcheck_alloc_zeroed")
+pub fun NatMemcheckAllocZeroed(size: I64, align: I64) -> ?*CVoid {
+	unsafe {
+		let p = match NatMemcheckAlloc(size, align) {
+			.Some(ptr) => ptr
+			.None => return .None
+		}
+		if size > 0 {
+			_ = c_memset(p, 0 as CInt, size as CSize)
+		}
+		.Some(p)
+	}
+}
+
+@NoGC
+@Export("lin_memcheck_free")
+pub fun NatMemcheckFree(ptr: *CVoid, size: I64, align: I64) {
+	unsafe {
+		let payloadAddr = ptr as I64
+		if payloadAddr == 0 {
+			return
+		}
+		if payloadAddr < 4096 {
+			McPanic(CStr("memcheck: invalid pointer passed to free"))
+			return
+		}
+		let hdr = (payloadAddr - MC_REDZONE - MC_HDR_SIZE) as *McAllocHeader
+		if (*hdr).magic == MC_MAGIC_QUAR {
+			McPanic(CStr("memcheck: double-free detected"))
+			return
+		}
+		if (*hdr).magic != MC_MAGIC_LIVE {
+			McPanic(CStr("memcheck: invalid or unowned pointer passed to free"))
+			return
+		}
+		let userSize = (*hdr).userSize
+		let userAlign = (*hdr).userAlign
+		if size != 0 && size != userSize {
+			McPanic(CStr("memcheck: free size mismatch"))
+			return
+		}
+		if align != 0 && align != userAlign {
+			McPanic(CStr("memcheck: free alignment mismatch"))
+			return
+		}
+		let rzErr = McCheckRedzonesLocked(payloadAddr, hdr)
+		if rzErr == 1 {
+			McPanic(CStr("memcheck: heap buffer underflow (front redzone corrupted)"))
+			return
+		}
+		if rzErr == 2 {
+			McPanic(CStr("memcheck: heap buffer overflow (back redzone corrupted)"))
+			return
+		}
+		McAcquire()
+		if (*hdr).magic == MC_MAGIC_QUAR {
+			McRelease()
+			McPanic(CStr("memcheck: double-free detected"))
+			return
+		}
+		McUnlinkLiveLocked(payloadAddr, hdr)
+		(*hdr).magic = MC_MAGIC_QUAR
+		if userSize > 0 {
+			McFill(payloadAddr as *U8, userSize, MC_FREE_POISON)
+		}
+		var uaf = 0
+		if gMcQuarLen >= MC_QUAR_CAP {
+			uaf = McEvictOneLocked()
+		}
+		let tail = (gMcQuarHead + gMcQuarLen) % MC_QUAR_CAP
+		gMcQuar[tail] = payloadAddr
+		gMcQuarLen += 1
+		McRelease()
+		if uaf != 0 {
+			McPanic(CStr("memcheck: use-after-free detected in quarantined block"))
+		}
+	}
+}
+
+@NoGC
+@Export("lin_memcheck_realloc")
+pub fun NatMemcheckRealloc(ptr: ?*CVoid, oldSize: I64, newSize: I64, align: I64) -> ?*CVoid {
+	unsafe {
+		let cur = match ptr {
+			.Some(p) => p
+			.None => return NatMemcheckAlloc(newSize, align)
+		}
+		if newSize < 0 {
+			return .None
+		}
+		if newSize == 0 {
+			NatMemcheckFree(cur, oldSize, align)
+			return .None
+		}
+		let payloadAddr = cur as I64
+		let hdr = (payloadAddr - MC_REDZONE - MC_HDR_SIZE) as *McAllocHeader
+		if (*hdr).magic == MC_MAGIC_QUAR {
+			McPanic(CStr("memcheck: realloc on freed pointer (use-after-free)"))
+			return .None
+		}
+		if (*hdr).magic != MC_MAGIC_LIVE {
+			McPanic(CStr("memcheck: invalid pointer passed to realloc"))
+			return .None
+		}
+		let rzErr = McCheckRedzonesLocked(payloadAddr, hdr)
+		if rzErr == 1 {
+			McPanic(CStr("memcheck: heap buffer underflow during realloc"))
+			return .None
+		}
+		if rzErr == 2 {
+			McPanic(CStr("memcheck: heap buffer overflow during realloc"))
+			return .None
+		}
+		let origSize = (*hdr).userSize
+		let origAlign = (*hdr).userAlign
+		let nextPtr = match NatMemcheckAlloc(newSize, align) {
+			.Some(p) => p
+			.None => return .None
+		}
+		let copyN = if origSize < newSize {
+			origSize
+		} else {
+			newSize
+		}
+		if copyN > 0 {
+			_ = c_memcpy(nextPtr, cur, copyN as CSize)
+		}
+		NatMemcheckFree(cur, origSize, origAlign)
+		.Some(nextPtr)
+	}
+}
+
+@NoGC
+@Export("lin_memcheck_check_all")
+pub fun NatMemcheckCheckAll() -> I64 {
+	unsafe {
+		if !gMcEnabled {
+			return 0
+		}
+		var errCode = 0
+		McAcquire()
+		var cur = gMcLiveHead
+		for cur != 0 {
+			let hdr = (cur - MC_REDZONE - MC_HDR_SIZE) as *McAllocHeader
+			if (*hdr).magic == MC_MAGIC_LIVE {
+				let rz = McCheckRedzonesLocked(cur, hdr)
+				if rz != 0 {
+					errCode = rz
+					break
+				}
+			}
+			cur = (*hdr).next
+		}
+		if errCode == 0 {
+			var q: I64 = 0
+			for q < gMcQuarLen {
+				let slot = (gMcQuarHead + q) % MC_QUAR_CAP
+				let pa = gMcQuar[slot]
+				if pa != 0 {
+					let hdr = (pa - MC_REDZONE - MC_HDR_SIZE) as *McAllocHeader
+					if (*hdr).magic == MC_MAGIC_QUAR && (*hdr).userSize > 0 {
+						if !McCheckBytes(pa as *U8, (*hdr).userSize, MC_FREE_POISON) {
+							errCode = 3
+							break
+						}
+					}
+				}
+				q += 1
+			}
+		}
+		McRelease()
+		if errCode == 1 {
+			McPanic(CStr("memcheck: heap buffer underflow (front redzone corrupted)"))
+		} else if errCode == 2 {
+			McPanic(CStr("memcheck: heap buffer overflow (back redzone corrupted)"))
+		} else if errCode == 3 {
+			McPanic(CStr("memcheck: use-after-free detected in quarantined block"))
+		}
+		errCode
+	}
+}
+
+@NoGC
+@Export("lin_memcheck_finish")
+pub fun NatMemcheckFinish() {
+	unsafe {
+		if !gMcEnabled {
+			return
+		}
+		_ = NatMemcheckCheckAll()
+		McAcquire()
+		let leaks = gMcLiveCount
+		let leakBytes = gMcLiveBytes
+		McRelease()
+		if leaks > 0 {
+			_ = c_printf(
+				CStr("memcheck: detected %lld leaked allocation(s) (%lld bytes)\n"),
+				leaks as CLongLong,
+				leakBytes as CLongLong,
+			)
+			_ = plat_fflush(.None)
+			LinOsExit(1)
+		}
+	}
+}

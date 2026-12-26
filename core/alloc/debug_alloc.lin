@@ -1,0 +1,519 @@
+//! Pure-Lin `@NoGC` debugging allocator (`DebugAllocator`) with canary redzones,
+//! poison filling, delayed quarantine for UAF/double-free detection, size/align checks,
+//! and active-allocation leak tracking.
+@file:NoGC
+
+import core.ffi
+import core.math
+import core.mem
+
+const DBG_REDZONE: I64 = 16
+const DBG_HDR_SIZE: I64 = 64
+const DBG_CANARY: U8 = 0xA5u8
+const DBG_ALLOC_POISON: U8 = 0xCCu8
+const DBG_FREE_POISON: U8 = 0xDDu8
+const DBG_MAGIC_LIVE: U64 = 0x4C4442474C495645u64
+const DBG_MAGIC_QUAR: U64 = 0x4C44424751554152u64
+const DBG_QUAR_CAP: I64 = 64
+
+pub const DBG_ERR_NONE: I64 = 0
+pub const DBG_ERR_DOUBLE_FREE: I64 = 1
+pub const DBG_ERR_UNDERFLOW: I64 = 2
+pub const DBG_ERR_OVERFLOW: I64 = 3
+pub const DBG_ERR_UAF: I64 = 4
+pub const DBG_ERR_SIZE_MISMATCH: I64 = 5
+pub const DBG_ERR_ALIGN_MISMATCH: I64 = 6
+pub const DBG_ERR_INVALID_FREE: I64 = 7
+
+@ReprC
+struct DbgAllocHeader {
+	pub magic: U64
+	pub userSize: I64
+	pub userAlign: I64
+	pub rawBase: USize
+	pub rawSize: I64
+	pub rawAlign: I64
+	pub liveIdx: I64
+	pub pad0: I64
+}
+
+@NoGC
+fun DbgAlignUp(val: I64, align: I64) -> ?I64 {
+	let rem = align - 1
+	let sum = match val.CheckedAdd(rem) {
+		.Some(v) => v
+		.None => return .None
+	}
+	.Some(sum & ~rem)
+}
+
+@NoGC
+unsafe fun DbgFill(ptr: *U8, len: I64, val: U8) {
+	unsafe {
+		var i: I64 = 0
+		for i < len {
+			ptr[i] = val
+			i += 1
+		}
+	}
+}
+
+@NoGC
+unsafe fun DbgCheckByte(ptr: *U8, len: I64, expected: U8) -> Bool {
+	unsafe {
+		var i: I64 = 0
+		for i < len {
+			if ptr[i] != expected {
+				return false
+			}
+			i += 1
+		}
+		true
+	}
+}
+
+@NoGC
+fun DbgErrorMsg(code: I64) -> String {
+	match code {
+		DBG_ERR_DOUBLE_FREE => "DebugAllocator: double-free detected"
+		DBG_ERR_UNDERFLOW => "DebugAllocator: heap buffer underflow (front redzone corrupted)"
+		DBG_ERR_OVERFLOW => "DebugAllocator: heap buffer overflow (back redzone corrupted)"
+		DBG_ERR_UAF => "DebugAllocator: use-after-free detected in quarantined block"
+		DBG_ERR_SIZE_MISMATCH => "DebugAllocator: Free/Realloc size mismatch"
+		DBG_ERR_ALIGN_MISMATCH => "DebugAllocator: Free/Realloc alignment mismatch"
+		DBG_ERR_INVALID_FREE => "DebugAllocator: invalid or unowned pointer passed to Free/Realloc"
+		_ => "DebugAllocator: memory safety violation"
+	}
+}
+
+/// Debugging wrapper around `core.alloc.Global` that detects heap buffer underflows/overflows,
+/// double-frees, use-after-free writes, size/align mismatches, and memory leaks.
+///
+/// ```lin
+/// var dbg = alloc.DebugAllocator.New()
+/// defer dbg.Close()
+/// unsafe {
+///     let p = dbg.Alloc(32, 8)
+///     if let .Some(ptr) = p {
+///         dbg.Free(ptr, 32, 8)
+///     } else {
+///         panic "DebugAllocator.Alloc failed"
+///     }
+/// }
+/// if dbg.HasLeaks() {
+///     panic "unexpected leak"
+/// }
+/// ```
+pub struct DebugAllocator {
+	livePtrs: ?*USize
+	liveLen: I64
+	liveCap: I64
+	quar: Array[USize, 64]
+	quarHead: I64
+	quarLen: I64
+	liveCount: I64
+	liveBytes: I64
+	totalAllocs: I64
+	errorCount: I64
+	lastError: I64
+	panicOnError: Bool
+}
+
+def DebugAllocator {
+	/// Creates a `DebugAllocator` that panics immediately on any detected memory error.
+	@NoGC
+	pub fun New() -> DebugAllocator {
+		DebugAllocator{
+			livePtrs: .None
+			liveLen: 0
+			liveCap: 0
+			quar: Array.Zero()
+			quarHead: 0
+			quarLen: 0
+			liveCount: 0
+			liveBytes: 0
+			totalAllocs: 0
+			errorCount: 0
+			lastError: DBG_ERR_NONE
+			panicOnError: true
+		}
+	}
+
+	/// Creates a `DebugAllocator` that records detected errors without panicking (useful in tests).
+	@NoGC
+	pub fun NewNonFatal() -> DebugAllocator {
+		DebugAllocator{
+			livePtrs: .None
+			liveLen: 0
+			liveCap: 0
+			quar: Array.Zero()
+			quarHead: 0
+			quarLen: 0
+			liveCount: 0
+			liveBytes: 0
+			totalAllocs: 0
+			errorCount: 0
+			lastError: DBG_ERR_NONE
+			panicOnError: false
+		}
+	}
+
+	/// Returns the number of currently unfreed allocations.
+	@NoGC
+	pub fun LiveCount(self) -> I64 {
+		self.liveCount
+	}
+
+	/// Returns the total user byte count of currently unfreed allocations.
+	@NoGC
+	pub fun LiveBytes(self) -> I64 {
+		self.liveBytes
+	}
+
+	/// Returns `true` if any allocation remains unfreed.
+	@NoGC
+	pub fun HasLeaks(self) -> Bool {
+		self.liveCount > 0
+	}
+
+	/// Returns the total number of detected memory safety errors.
+	@NoGC
+	pub fun ErrorCount(self) -> I64 {
+		self.errorCount
+	}
+
+	/// Returns the most recent `DBG_ERR_*` code recorded.
+	@NoGC
+	pub fun LastError(self) -> I64 {
+		self.lastError
+	}
+
+	/// Returns the total number of successful allocations made through this allocator.
+	@NoGC
+	pub fun TotalAllocs(self) -> I64 {
+		self.totalAllocs
+	}
+
+	@NoGC
+	fun RecordError(var self, code: I64) {
+		self.errorCount += 1
+		self.lastError = code
+		if self.panicOnError {
+			panic DbgErrorMsg(code)
+		}
+	}
+
+	@NoGC
+	unsafe fun PushLive(var self, hdrAddr: USize) -> I64 {
+		unsafe {
+			if self.liveLen >= self.liveCap {
+				let newCap = if self.liveCap == 0 {
+					32
+				} else {
+					self.liveCap * 2
+				}
+				let newBytes = newCap * 8
+				var g = Global.New()
+				let newBuf = match g.Alloc(newBytes, 8) {
+					.Some(p) => p as *USize
+					.None => return -1
+				}
+				if let .Some(oldBuf) = self.livePtrs {
+					var i: I64 = 0
+					for i < self.liveLen {
+						newBuf[i] = oldBuf[i]
+						i += 1
+					}
+					g.Free(oldBuf as *ffi.CVoid, self.liveCap * 8, 8)
+				}
+				self.livePtrs = .Some(newBuf)
+				self.liveCap = newCap
+			}
+			let idx = self.liveLen
+			if let .Some(buf) = self.livePtrs {
+				buf[idx] = hdrAddr
+			}
+			self.liveLen = idx + 1
+			idx
+		}
+	}
+
+	@NoGC
+	unsafe fun RemoveLive(var self, idx: I64) {
+		unsafe {
+			if idx < 0 || idx >= self.liveLen {
+				return
+			}
+			let buf = match self.livePtrs {
+				.Some(p) => p
+				.None => return
+			}
+			let last = self.liveLen - 1
+			if idx != last {
+				let moved = buf[last]
+				buf[idx] = moved
+				let movedHdr = moved as *DbgAllocHeader
+				(*movedHdr).liveIdx = idx
+			}
+			self.liveLen = last
+		}
+	}
+
+	@NoGC
+	unsafe fun CheckHdrRedzones(var self, hdr: *DbgAllocHeader, payloadAddr: USize) -> Bool {
+		unsafe {
+			var ok = true
+			let frontPtr = (payloadAddr - DBG_REDZONE as USize) as *U8
+			if !DbgCheckByte(frontPtr, DBG_REDZONE, DBG_CANARY) {
+				self.RecordError(DBG_ERR_UNDERFLOW)
+				ok = false
+			}
+			let backPtr = (payloadAddr + (*hdr).userSize as USize) as *U8
+			if !DbgCheckByte(backPtr, DBG_REDZONE, DBG_CANARY) {
+				self.RecordError(DBG_ERR_OVERFLOW)
+				ok = false
+			}
+			ok
+		}
+	}
+
+	@NoGC
+	unsafe fun EvictOneQuarantine(var self) {
+		if self.quarLen <= 0 {
+			return
+		}
+		let payloadAddr = self.quar[self.quarHead]
+		self.quar[self.quarHead] = 0 as USize
+		self.quarHead = (self.quarHead + 1) % DBG_QUAR_CAP
+		self.quarLen -= 1
+		if payloadAddr == 0 as USize {
+			return
+		}
+		unsafe {
+			let hdr = (payloadAddr - DBG_REDZONE as USize - DBG_HDR_SIZE as USize) as *DbgAllocHeader
+			if (*hdr).magic == DBG_MAGIC_QUAR {
+				if (*hdr).userSize > 0 && !DbgCheckByte(payloadAddr as *U8, (*hdr).userSize, DBG_FREE_POISON) {
+					self.RecordError(DBG_ERR_UAF)
+				}
+				(*hdr).magic = 0u64
+				var g = Global.New()
+				g.Free((*hdr).rawBase as *ffi.CVoid, (*hdr).rawSize, (*hdr).rawAlign)
+			}
+		}
+	}
+
+	/// Scans all live redzones and all quarantined payload poison bytes, returning the error count delta.
+	@NoGC
+	pub fun CheckAll(var self) -> I64 {
+		let before = self.errorCount
+		unsafe {
+			if let .Some(buf) = self.livePtrs {
+				var i: I64 = 0
+				for i < self.liveLen {
+					let payloadAddr = buf[i]
+					let hdr = (payloadAddr - DBG_REDZONE as USize - DBG_HDR_SIZE as USize) as *DbgAllocHeader
+					if (*hdr).magic == DBG_MAGIC_LIVE {
+						_ = self.CheckHdrRedzones(hdr, payloadAddr)
+					}
+					i += 1
+				}
+			}
+			var q: I64 = 0
+			for q < self.quarLen {
+				let slot = (self.quarHead + q) % DBG_QUAR_CAP
+				let payloadAddr = self.quar[slot]
+				if payloadAddr != 0 as USize {
+					let hdr = (payloadAddr - DBG_REDZONE as USize - DBG_HDR_SIZE as USize) as *DbgAllocHeader
+					if (*hdr).magic == DBG_MAGIC_QUAR && (*hdr).userSize > 0 {
+						if !DbgCheckByte(payloadAddr as *U8, (*hdr).userSize, DBG_FREE_POISON) {
+							self.RecordError(DBG_ERR_UAF)
+						}
+					}
+				}
+				q += 1
+			}
+		}
+		self.errorCount - before
+	}
+
+	/// Validates all redzones/quarantine entries and panics if any error or unfreed allocation exists.
+	@NoGC
+	pub fun AssertNoLeaks(var self) {
+		_ = self.CheckAll()
+		if self.errorCount > 0 {
+			panic DbgErrorMsg(self.lastError)
+		}
+		if self.liveCount > 0 {
+			panic "DebugAllocator: memory leak detected"
+		}
+	}
+
+	/// Flushes and checks the quarantine ring and frees internal tracking metadata.
+	@NoGC
+	pub fun Close(var self) {
+		unsafe {
+			for self.quarLen > 0 {
+				self.EvictOneQuarantine()
+			}
+			if let .Some(buf) = self.livePtrs {
+				var g = Global.New()
+				g.Free(buf as *ffi.CVoid, self.liveCap * 8, 8)
+				self.livePtrs = .None
+				self.liveCap = 0
+				self.liveLen = 0
+			}
+		}
+	}
+}
+
+def DebugAllocator: Allocator {
+	@NoGC
+	pub unsafe fun Alloc(var self, size: I64, align: I64) -> ?*ffi.CVoid {
+		if !FitsUSize(size) || !FitsUSize(align) || !mem.IsPowerOfTwo(align) {
+			return .None
+		}
+		let effAlign = MaxI64(align, 16)
+		let frontBytes = match DbgAlignUp(DBG_HDR_SIZE + DBG_REDZONE, effAlign) {
+			.Some(v) => v
+			.None => return .None
+		}
+		let withUser = match frontBytes.CheckedAdd(size) {
+			.Some(v) => v
+			.None => return .None
+		}
+		let totalSize = match withUser.CheckedAdd(DBG_REDZONE) {
+			.Some(v) => v
+			.None => return .None
+		}
+		var g = Global.New()
+		let rawPtr = match unsafe g.Alloc(totalSize, effAlign) {
+			.Some(p) => p
+			.None => return .None
+		}
+		unsafe {
+			let rawBase = rawPtr as USize
+			let payloadAddr = rawBase + frontBytes as USize
+			let hdr = (payloadAddr - DBG_REDZONE as USize - DBG_HDR_SIZE as USize) as *DbgAllocHeader
+			let idx = self.PushLive(payloadAddr)
+			if idx < 0 {
+				g.Free(rawPtr, totalSize, effAlign)
+				return .None
+			}
+			(*hdr).magic = DBG_MAGIC_LIVE
+			(*hdr).userSize = size
+			(*hdr).userAlign = align
+			(*hdr).rawBase = rawBase
+			(*hdr).rawSize = totalSize
+			(*hdr).rawAlign = effAlign
+			(*hdr).liveIdx = idx
+			(*hdr).pad0 = 0
+			DbgFill((payloadAddr - DBG_REDZONE as USize) as *U8, DBG_REDZONE, DBG_CANARY)
+			if size > 0 {
+				DbgFill(payloadAddr as *U8, size, DBG_ALLOC_POISON)
+			}
+			DbgFill((payloadAddr + size as USize) as *U8, DBG_REDZONE, DBG_CANARY)
+			self.liveCount += 1
+			self.liveBytes += size
+			self.totalAllocs += 1
+			.Some(payloadAddr as *ffi.CVoid)
+		}
+	}
+
+	@NoGC
+	pub unsafe fun AllocZeroed(var self, size: I64, align: I64) -> ?*ffi.CVoid {
+		unsafe {
+			let p = match self.Alloc(size, align) {
+				.Some(ptr) => ptr
+				.None => return .None
+			}
+			if size > 0 {
+				mem.Zero(p as *U8, size)
+			}
+			.Some(p)
+		}
+	}
+
+	@NoGC
+	pub unsafe fun Realloc(var self, ptr: ?*ffi.CVoid, oldSize: I64, newSize: I64, align: I64) -> ?*ffi.CVoid {
+		let cur = match ptr {
+			.Some(p) => p
+			.None => return unsafe self.Alloc(newSize, align)
+		}
+		if newSize < 0 || !FitsUSize(newSize) || !mem.IsPowerOfTwo(align) {
+			return .None
+		}
+		if newSize == 0 {
+			unsafe self.Free(cur, oldSize, align)
+			return .None
+		}
+		unsafe {
+			let payloadAddr = cur as USize
+			let hdr = (payloadAddr - DBG_REDZONE as USize - DBG_HDR_SIZE as USize) as *DbgAllocHeader
+			if (*hdr).magic == DBG_MAGIC_QUAR {
+				self.RecordError(DBG_ERR_DOUBLE_FREE)
+				return .None
+			}
+			if (*hdr).magic != DBG_MAGIC_LIVE {
+				self.RecordError(DBG_ERR_INVALID_FREE)
+				return .None
+			}
+			if oldSize != (*hdr).userSize {
+				self.RecordError(DBG_ERR_SIZE_MISMATCH)
+			}
+			if align != (*hdr).userAlign {
+				self.RecordError(DBG_ERR_ALIGN_MISMATCH)
+			}
+			_ = self.CheckHdrRedzones(hdr, payloadAddr)
+			let nextPtr = match self.Alloc(newSize, align) {
+				.Some(p) => p
+				.None => return .None
+			}
+			let copyN = if oldSize < newSize { oldSize } else { newSize }
+			if copyN > 0 {
+				mem.Copy(nextPtr as *U8, cur as *U8, copyN)
+			}
+			self.Free(cur, (*hdr).userSize, (*hdr).userAlign)
+			.Some(nextPtr)
+		}
+	}
+
+	@NoGC
+	pub unsafe fun Free(var self, ptr: *ffi.CVoid, size: I64, align: I64) {
+		let payloadAddr = ptr as USize
+		if payloadAddr == 0 as USize {
+			return
+		}
+		unsafe {
+			let hdr = (payloadAddr - DBG_REDZONE as USize - DBG_HDR_SIZE as USize) as *DbgAllocHeader
+			if (*hdr).magic == DBG_MAGIC_QUAR {
+				self.RecordError(DBG_ERR_DOUBLE_FREE)
+				return
+			}
+			if (*hdr).magic != DBG_MAGIC_LIVE {
+				self.RecordError(DBG_ERR_INVALID_FREE)
+				return
+			}
+			if size != (*hdr).userSize {
+				self.RecordError(DBG_ERR_SIZE_MISMATCH)
+			}
+			if align != (*hdr).userAlign {
+				self.RecordError(DBG_ERR_ALIGN_MISMATCH)
+			}
+			_ = self.CheckHdrRedzones(hdr, payloadAddr)
+			self.RemoveLive((*hdr).liveIdx)
+			(*hdr).liveIdx = -1
+			self.liveCount -= 1
+			self.liveBytes -= (*hdr).userSize
+			(*hdr).magic = DBG_MAGIC_QUAR
+			if (*hdr).userSize > 0 {
+				DbgFill(payloadAddr as *U8, (*hdr).userSize, DBG_FREE_POISON)
+			}
+			if self.quarLen >= DBG_QUAR_CAP {
+				self.EvictOneQuarantine()
+			}
+			let tail = (self.quarHead + self.quarLen) % DBG_QUAR_CAP
+			self.quar[tail] = payloadAddr
+			self.quarLen += 1
+		}
+	}
+}
