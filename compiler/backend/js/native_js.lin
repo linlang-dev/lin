@@ -313,16 +313,25 @@ def JsEmitter {
 		}
 	}
 
-	fun ComputeVRegSlots(self, fn: ^ir.IrFunc, vregAggOff: List[I64]) -> struct(List[I64], List[Bool]) {
+	fun ComputeVRegSlots(
+		self,
+		fn: ^ir.IrFunc,
+		vregAggOff: List[I64],
+		frameSizeIn: I64,
+	) -> struct(List[I64], List[Bool], List[I64], I64) {
+		var frameSize = frameSizeIn
 		let nv = fn.vregs.Len()
 		let firstPos: List[I64] = List[I64].WithCapacity(nv)
 		let lastPos: List[I64] = List[I64].WithCapacity(nv)
 		let vregSlot: List[I64] = List[I64].WithCapacity(nv)
+		let vregRefOff: List[I64] = List[I64].WithCapacity(nv)
+		let callPositions: List[I64] = []
 		var i = 0
 		for i < nv {
 			firstPos.Push(-1)
 			lastPos.Push(-1)
 			vregSlot.Push(-1)
+			vregRefOff.Push(-1)
 			i += 1
 		}
 		let touch = (v: I64, pos: I64) => {
@@ -414,18 +423,21 @@ def JsEmitter {
 						touch(d, pos)
 					}
 					.CallDirect(d, _, args, _, _) => {
+						callPositions.Push(pos)
 						for a in args {
 							touch(a, pos)
 						}
 						touch(d, pos)
 					}
 					.CallExtern(d, _, _, args, _, _, _, _) => {
+						callPositions.Push(pos)
 						for a in args {
 							touch(a, pos)
 						}
 						touch(d, pos)
 					}
 					.CallIndirect(d, fnV, args, _, _, _) => {
+						callPositions.Push(pos)
 						touch(fnV, pos)
 						for a in args {
 							touch(a, pos)
@@ -433,6 +445,7 @@ def JsEmitter {
 						touch(d, pos)
 					}
 					.CallDyn(d, dynV, _, args, _, _) => {
+						callPositions.Push(pos)
 						touch(dynV, pos)
 						for a in args {
 							touch(a, pos)
@@ -455,14 +468,21 @@ def JsEmitter {
 						touch(v, pos)
 						touch(d, pos)
 					}
-					.GcAlloc(d, _, _) => touch(d, pos)
+					.GcAlloc(d, _, _) => {
+						callPositions.Push(pos)
+						touch(d, pos)
+					}
 					.PinEnter(v) => touch(v, pos)
 					.PinExit(v) => touch(v, pos)
 					.Safepoint(_) => {}
 					.DeferPush(_, envV, _) => touch(envV, pos)
 					.DeferMark(d) => touch(d, pos)
-					.DeferRunUntil(m) => touch(m, pos)
+					.DeferRunUntil(m) => {
+						callPositions.Push(pos)
+						touch(m, pos)
+					}
 					.RecoverCall(d, _, envV, _, _) => {
+						callPositions.Push(pos)
 						touch(envV, pos)
 						touch(d, pos)
 					}
@@ -569,7 +589,65 @@ def JsEmitter {
 				vregSlot[v] = nid
 			}
 		}
-		.(vregSlot, slotIsBig)
+		// Pool 4-byte shadow-stack mirror slots for live .Ref / .Ptr vregs crossing calls or allocs
+		if self.definedSyms.Has("lin_gc_alloc") && callPositions.Len() > 0 && !fn.isNoGC {
+			let refActEnds: List[I64] = []
+			let refActOffs: List[I64] = []
+			let refFreeOffs: List[I64] = []
+			for rv in order {
+				let rk = fn.vregs[rv].kind
+				let isRefOrPtr = match rk {
+					.Ref | .Ptr => true
+					_ => false
+				}
+				if !isRefOrPtr || vregAggOff[rv] >= 0 || JsIsBig(rk) {
+					continue
+				}
+				let st = firstPos[rv]
+				let en = lastPos[rv]
+				var crosses = false
+				for cp in callPositions {
+					if cp > st && cp <= en {
+						crosses = true
+						break
+					}
+				}
+				if !crosses {
+					continue
+				}
+				var rw = 0
+				var rr = 0
+				for rr < refActEnds.Len() {
+					if refActEnds[rr] < st {
+						refFreeOffs.Push(refActOffs[rr])
+					} else {
+						if rw != rr {
+							refActEnds[rw] = refActEnds[rr]
+							refActOffs[rw] = refActOffs[rr]
+						}
+						rw += 1
+					}
+					rr += 1
+				}
+				for refActEnds.Len() > rw {
+					_ = refActEnds.Pop()
+					_ = refActOffs.Pop()
+				}
+				var roff = 0
+				if refFreeOffs.Len() > 0 {
+					roff = refFreeOffs[refFreeOffs.Len() - 1]
+					_ = refFreeOffs.Pop()
+				} else {
+					frameSize = natcore.NatAlignUp(frameSize, 4)
+					roff = frameSize
+					frameSize += 4
+				}
+				vregRefOff[rv] = roff
+				refActEnds.Push(en)
+				refActOffs.Push(roff)
+			}
+		}
+		.(vregSlot, slotIsBig, vregRefOff, frameSize)
 	}
 
 	fun EmitIrFunc(var self, var out: StringBuilder, fn: ^ir.IrFunc) {
@@ -700,15 +778,17 @@ def JsEmitter {
 			}
 		}
 
+		// Compute compressed scalar vreg JS locals and GC shadow-stack mirror slots before allocating __fp
+		let .(vregSlot, slotIsBig, vregRefOff, effFrameSize) = self.ComputeVRegSlots(fn, vregAggOff, frameSize)
+		frameSize = natcore.NatAlignUp(effFrameSize, 16)
+		self.curVRegSlot = vregSlot
 		if frameSize > 0 {
 			out.Append("const __fp=__sp-")
 			out.Append(frameSize.ToString())
-			out.Append(";__sp=__fp;\n")
+			out.Append(";__sp=__fp;__u8.fill(0,__fp,__fp+")
+			out.Append(frameSize.ToString())
+			out.Append(");\n")
 		}
-
-		// Declare compressed scalar vreg JS locals (live-interval slot reuse)
-		let .(vregSlot, slotIsBig) = self.ComputeVRegSlots(fn, vregAggOff)
-		self.curVRegSlot = vregSlot
 		if slotIsBig.Len() > 0 {
 			out.Append("let ")
 			var si = 0
@@ -785,6 +865,15 @@ def JsEmitter {
 					}
 					var instSb = StringBuilder.New()
 					self.EmitIrInst(var instSb, fn, inst, slotOffs, vregAggOff)
+					let defV = ir.IrInstDefVReg(inst)
+					if defV >= 0 && defV < vregRefOff.Len() && vregRefOff[defV] >= 0 &&
+							defV < vregSlot.Len() && vregSlot[defV] >= 0 {
+						instSb.Append("__st32(__fp+")
+						instSb.Append(vregRefOff[defV].ToString())
+						instSb.Append(",v")
+						instSb.Append(vregSlot[defV].ToString())
+						instSb.Append(");\n")
+					}
 					let instText = instSb.Build()
 					if instText.Len() > 0 {
 						let nLines = JsCountNewlines(instText)
@@ -798,6 +887,15 @@ def JsEmitter {
 					}
 				} else {
 					self.EmitIrInst(var out, fn, inst, slotOffs, vregAggOff)
+					let defV = ir.IrInstDefVReg(inst)
+					if defV >= 0 && defV < vregRefOff.Len() && vregRefOff[defV] >= 0 &&
+							defV < vregSlot.Len() && vregSlot[defV] >= 0 {
+						out.Append("__st32(__fp+")
+						out.Append(vregRefOff[defV].ToString())
+						out.Append(",v")
+						out.Append(vregSlot[defV].ToString())
+						out.Append(");\n")
+					}
 				}
 			}
 			if trackSm {
@@ -1280,8 +1378,12 @@ def JsEmitter {
 				if d < 0 || d >= fn.vregs.Len() || vregAggOff[d] >= 0 {
 					return
 				}
-				if descSym != "" && self.definedSyms.Has("lin_gc_alloc") {
-					let dAddr = self.dataAddrs.GetOr(descSym, 0)
+				if self.definedSyms.Has("lin_gc_alloc") {
+					let dAddr = if descSym != "" {
+						self.dataAddrs.GetOr(descSym, 0)
+					} else {
+						0
+					}
 					out.Append(self.VRegName(d))
 					out.Append("=")
 					out.Append(JsIdent("lin_gc_alloc"))
@@ -1299,7 +1401,9 @@ def JsEmitter {
 			}
 			.CallDirect(d, fnSym, args, rk, _) => {
 				if fnSym == "lin_gc_register_global_ptr_slot" || fnSym == "lin_gc_register_global_trace_slot" {
-					return
+					if !self.definedSyms.Has(fnSym) {
+						return
+					}
 				}
 				let callSret = JsIsAgg(rk)
 				let sretDst = if callSret {
@@ -1444,7 +1548,8 @@ def JsEmitter {
 				let isBuiltin = sym == "__wasm_alloc" || sym == "__wasm_memcpy" || sym == "__wasm_memset" ||
 					sym == "__wasm_write_stdout" || sym == "__wasm_proc_exit" ||
 					sym == "__wasm_clock_nanos" || sym == "__wasm_wall_clock_nanos" ||
-					sym == "__wasm_random_bytes" || sym == "__wasm_trap"
+					sym == "__wasm_random_bytes" || sym == "__wasm_trap" ||
+					sym == "__wasm_stack_ptr" || sym == "__wasm_stack_top"
 				let isHostExtern = !isBuiltin && !self.definedSyms.Has(sym)
 				let callTarget = if isBuiltin {
 					sym
@@ -2134,9 +2239,9 @@ pub fun EmitMergedIrProgramToJsFile(
 		}
 	}
 
-	// 2. Layout static data globals
+	// 2. Layout static data globals (defer RtTypeDesc kind == 5 until after non-desc globals)
 	for g in prog.globals {
-		if g.isExtern || em.dataAddrs.Has(g.sym) {
+		if g.isExtern || g.kind == 5 || em.dataAddrs.Has(g.sym) {
 			continue
 		}
 		let al = if g.align > 1 { g.align } else { 8 }
@@ -2180,6 +2285,47 @@ pub fun EmitMergedIrProgramToJsFile(
 				zi += 1
 			}
 		}
+	}
+
+	// 2b. Emit 32-bit RtTypeDesc globals: [name(4), size(4), ptrCount(4), ptrOffsets(4), traceFuncIdx(4)]
+	for g in prog.globals {
+		if g.isExtern || g.kind != 5 || em.dataAddrs.Has(g.sym) {
+			continue
+		}
+		let nameAddr = JS_DATA_BASE + em.data.Len()
+		var nsi = 0
+		for nsi < g.strVal.Len() {
+			em.data.bytes.Push(g.strVal.ByteAt(nsi))
+			nsi += 1
+		}
+		em.data.Emit8(0)
+		var ptrCount = 0
+		var offsAddr = 0
+		var traceIdx = 0
+		if g.layoutId >= 0 && g.layoutId < prog.layouts.Len() {
+			let lay = prog.layouts[g.layoutId]
+			if lay.descSym == g.sym {
+				ptrCount = lay.gcPtrOffsets.Len()
+				if ptrCount > 0 {
+					em.data.AlignTo(4)
+					offsAddr = JS_DATA_BASE + em.data.Len()
+					for goff in lay.gcPtrOffsets {
+						em.data.Emit32LE(goff)
+					}
+				}
+				if lay.traceSym != "" {
+					traceIdx = em.funcIdxBySym.GetOr(lay.traceSym, 0)
+				}
+			}
+		}
+		em.data.AlignTo(4)
+		let tdAddr = JS_DATA_BASE + em.data.Len()
+		em.dataAddrs.Set(g.sym, tdAddr)
+		em.data.Emit32LE(nameAddr)
+		em.data.Emit32LE(g.size)
+		em.data.Emit32LE(ptrCount)
+		em.data.Emit32LE(offsAddr)
+		em.data.Emit32LE(traceIdx)
 	}
 
 	// 3. Emit vtables: [typeId(8), descPtr(4), methodFuncIdx0(4)...]
@@ -2386,6 +2532,10 @@ pub fun EmitMergedIrProgramToJsFile(
 	sb.Append("function __wasm_alloc(sz){const n=Math.max(16,(Number(sz)+15)&~15);__grow(__heap+n);const p=__heap;__heap+=n;__u8.fill(0,p,p+n);return p;}\n")
 	sb.Append("function __wasm_memcpy(d,s,n){const dn=Number(d),sn=Number(s),ln=Number(n);if(ln>0)__u8.copyWithin(dn,sn,sn+ln);}\n")
 	sb.Append("function __wasm_memset(d,v,n){const dn=Number(d),ln=Number(n);if(ln>0)__u8.fill(Number(v)&255,dn,dn+ln);}\n")
+	sb.Append("function __wasm_stack_ptr(){return __sp;}\n")
+	sb.Append("function __wasm_stack_top(){return ")
+	sb.Append(stackTop.ToString())
+	sb.Append(";}\n")
 	sb.Append("let __outBuf='';\n")
 	sb.Append(#"function __wasm_write_stdout(p,l,nl){const s=__td.decode(__u8.subarray(Number(p),Number(p)+Number(l)))+(nl?'\n':'');if(typeof globalThis.__lin_write==='function'){globalThis.__lin_write(s);return;}if(typeof process!=='undefined'&&process.stdout&&process.stdout.write){process.stdout.write(s);}else{__outBuf+=s;const parts=__outBuf.split('\n');__outBuf=parts.pop();for(const line of parts)console.log(line);}}\#n"#)
 	sb.Append("function __wasm_proc_exit(c){if(typeof process!=='undefined'&&process.exit){process.exit(Number(c));}throw new Error('lin exit '+c);}\n")

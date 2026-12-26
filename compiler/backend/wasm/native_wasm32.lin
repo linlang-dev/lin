@@ -99,6 +99,7 @@ struct WasmEmitter {
 	pub hotFuncIds: Map[String, I64] = [:]
 	pub hotPatchTableAddr: I64 = 0
 	pub startFuncIdx: I64 = -1
+	pub hasFullRuntime: Bool = false
 }
 
 fun WasmSigKey(params: List[I64], results: List[I64]) -> String {
@@ -505,6 +506,21 @@ def WasmEmitter {
 		trBody.Emit8(0x00) // unreachable
 		trBody.Emit8(0x0B)
 		self.SetDefinedBody("__wasm_trap", trBody)
+
+		// 3e2. __wasm_stack_ptr() -> i32 & __wasm_stack_top() -> i32 (shadow-stack GC scan bounds)
+		var spBody = natcore.WasmBuf.New()
+		spBody.EmitU32Leb(0)
+		spBody.Emit8(0x23) // global.get 0 (__sp)
+		spBody.EmitU32Leb(0)
+		spBody.Emit8(0x0B)
+		self.SetDefinedBody("__wasm_stack_ptr", spBody)
+
+		var stBody = natcore.WasmBuf.New()
+		stBody.EmitU32Leb(0)
+		stBody.Emit8(0x41) // i32.const WASM_STACK_TOP
+		stBody.EmitI32Leb(WASM_STACK_TOP)
+		stBody.Emit8(0x0B)
+		self.SetDefinedBody("__wasm_stack_top", stBody)
 
 		// 3f. lin_user_panic_hook(msg: i64) -> void
 		var phBody = natcore.WasmBuf.New()
@@ -1458,6 +1474,7 @@ def WasmEmitter {
 		let nV = fn.vregs.Len()
 		let vStarts: List[I64] = []
 		let vEnds: List[I64] = []
+		let callPositions: List[I64] = []
 		var vi = 0
 		for vi < nV {
 			vStarts.Push(-1)
@@ -1557,18 +1574,21 @@ def WasmEmitter {
 						natcore.RecordIntervalUse(vStarts, vEnds, d, lpos)
 					}
 					.CallDirect(d, _, args, _, _) => {
+						callPositions.Push(lpos)
 						for a in args {
 							natcore.RecordIntervalUse(vStarts, vEnds, a, lpos)
 						}
 						natcore.RecordIntervalUse(vStarts, vEnds, d, lpos)
 					}
 					.CallExtern(d, _, _, args, _, _, _, _) => {
+						callPositions.Push(lpos)
 						for a in args {
 							natcore.RecordIntervalUse(vStarts, vEnds, a, lpos)
 						}
 						natcore.RecordIntervalUse(vStarts, vEnds, d, lpos)
 					}
 					.CallIndirect(d, fv, args, _, _, _) => {
+						callPositions.Push(lpos)
 						natcore.RecordIntervalUse(vStarts, vEnds, fv, lpos)
 						for a in args {
 							natcore.RecordIntervalUse(vStarts, vEnds, a, lpos)
@@ -1576,6 +1596,7 @@ def WasmEmitter {
 						natcore.RecordIntervalUse(vStarts, vEnds, d, lpos)
 					}
 					.CallDyn(d, dv, _, args, _, _) => {
+						callPositions.Push(lpos)
 						natcore.RecordIntervalUse(vStarts, vEnds, dv, lpos)
 						for a in args {
 							natcore.RecordIntervalUse(vStarts, vEnds, a, lpos)
@@ -1598,13 +1619,20 @@ def WasmEmitter {
 						natcore.RecordIntervalUse(vStarts, vEnds, dv, lpos)
 						natcore.RecordIntervalUse(vStarts, vEnds, d, lpos)
 					}
-					.GcAlloc(d, _, _) => natcore.RecordIntervalUse(vStarts, vEnds, d, lpos)
+					.GcAlloc(d, _, _) => {
+						callPositions.Push(lpos)
+						natcore.RecordIntervalUse(vStarts, vEnds, d, lpos)
+					}
 					.PinEnter(r) => natcore.RecordIntervalUse(vStarts, vEnds, r, lpos)
 					.PinExit(r) => natcore.RecordIntervalUse(vStarts, vEnds, r, lpos)
 					.DeferPush(_, envR, _) => natcore.RecordIntervalUse(vStarts, vEnds, envR, lpos)
 					.DeferMark(d) => natcore.RecordIntervalUse(vStarts, vEnds, d, lpos)
-					.DeferRunUntil(mr) => natcore.RecordIntervalUse(vStarts, vEnds, mr, lpos)
+					.DeferRunUntil(mr) => {
+						callPositions.Push(lpos)
+						natcore.RecordIntervalUse(vStarts, vEnds, mr, lpos)
+					}
 					.RecoverCall(d, _, envR, _, _) => {
+						callPositions.Push(lpos)
 						natcore.RecordIntervalUse(vStarts, vEnds, envR, lpos)
 						natcore.RecordIntervalUse(vStarts, vEnds, d, lpos)
 					}
@@ -2283,6 +2311,71 @@ def WasmEmitter {
 			actWts.Push(wt)
 		}
 
+		// Shadow-stack mirror slots for live .Ref / .Ptr scalar vregs crossing any call or alloc
+		let vregRefOff: List[I64] = List[I64].WithCapacity(nV)
+		vi = 0
+		for vi < nV {
+			vregRefOff.Push(-1)
+			vi += 1
+		}
+		if self.hasFullRuntime && callPositions.Len() > 0 && !fn.isNoGC {
+			let refActEnds: List[I64] = []
+			let refActOffs: List[I64] = []
+			let refFreeOffs: List[I64] = []
+			for rv in scalarVRegs {
+				let rk = fn.vregs[rv].kind
+				let isRefOrPtr = match rk {
+					.Ref | .Ptr => true
+					_ => false
+				}
+				if !isRefOrPtr || vregAggOff[rv] >= 0 || vStarts[rv] < 0 {
+					continue
+				}
+				let st = vStarts[rv]
+				let en = vEnds[rv]
+				var crosses = false
+				for cp in callPositions {
+					if cp > st && cp <= en {
+						crosses = true
+						break
+					}
+				}
+				if !crosses {
+					continue
+				}
+				var raw = 0
+				var rar = 0
+				for rar < refActEnds.Len() {
+					if refActEnds[rar] < st {
+						refFreeOffs.Push(refActOffs[rar])
+					} else {
+						if raw != rar {
+							refActEnds[raw] = refActEnds[rar]
+							refActOffs[raw] = refActOffs[rar]
+						}
+						raw += 1
+					}
+					rar += 1
+				}
+				for refActEnds.Len() > raw {
+					_ = refActEnds.Pop()
+					_ = refActOffs.Pop()
+				}
+				var roff = 0
+				if refFreeOffs.Len() > 0 {
+					roff = refFreeOffs[refFreeOffs.Len() - 1]
+					_ = refFreeOffs.Pop()
+				} else {
+					frameSize = natcore.NatAlignUp(frameSize, 4)
+					roff = frameSize
+					frameSize += 4
+				}
+				vregRefOff[rv] = roff
+				refActEnds.Push(en)
+				refActOffs.Push(roff)
+			}
+		}
+
 		frameSize = natcore.NatAlignUp(frameSize, 16)
 		let needFrame = frameSize > 0
 		if needFrame && !hasFrame {
@@ -2425,13 +2518,13 @@ def WasmEmitter {
 			body.EmitU32Leb(frameBaseIdx)
 			body.Emit8(0x24) // global.set 0
 			body.EmitU32Leb(0)
-			if slotsFrameSize > 0 {
+			if frameSize > 0 {
 				body.Emit8(0x20)
 				body.EmitU32Leb(frameBaseIdx)
 				body.Emit8(0x41)
 				body.EmitI32Leb(0)
 				body.Emit8(0x41)
-				body.EmitI32Leb(slotsFrameSize)
+				body.EmitI32Leb(frameSize)
 				body.Emit8(0xFC) // memory.fill 0
 				body.EmitU32Leb(11)
 				body.Emit8(0x00)
@@ -2529,6 +2622,17 @@ def WasmEmitter {
 					tmpI64Idx,
 					tmpI32Idx,
 				)
+				let defV = ir.IrInstDefVReg(inst)
+				if defV >= 0 && defV < vregRefOff.Len() && vregRefOff[defV] >= 0 &&
+						vregLocalIdx[defV] >= 0 {
+					body.Emit8(0x20) // local.get frameBaseIdx
+					body.EmitU32Leb(frameBaseIdx)
+					body.Emit8(0x20) // local.get vregLocalIdx[defV]
+					body.EmitU32Leb(vregLocalIdx[defV])
+					body.Emit8(0x36) // i32.store align=2 offset=vregRefOff[defV]
+					body.EmitU32Leb(2)
+					body.EmitU32Leb(vregRefOff[defV])
+				}
 			}
 			self.EmitIrTerm(
 				var body,
@@ -3521,13 +3625,36 @@ def WasmEmitter {
 					body.EmitLocalSet(vregLocalIdx[d])
 				}
 			}
-			.GcAlloc(d, sz, _) => {
+			.GcAlloc(d, sz, descSym) => {
 				if d >= 0 && vregLocalIdx[d] >= 0 {
-					body.Emit8(0x42)
-					body.EmitI64Leb(if sz > 0 { sz } else { 8 })
-					body.Emit8(0x10)
-					body.EmitU32Leb(self.funcIdxBySym.GetOr("__wasm_alloc", 0))
-					body.EmitLocalSet(vregLocalIdx[d])
+					let allocSz = if sz > 0 { sz } else { 8 }
+					if self.hasFullRuntime && self.funcIdxBySym.Has("lin_gc_alloc") {
+						let fidx = self.funcIdxBySym.GetOr("lin_gc_alloc", 0)
+						let sig = self.FuncSigOf(fidx)
+						if sig.params.Len() >= 2 && sig.params[0] == WASM_T_I32 {
+							body.Emit8(0x41)
+							body.EmitI32Leb(allocSz)
+						} else {
+							body.Emit8(0x42)
+							body.EmitI64Leb(allocSz)
+						}
+						let dAddr = if descSym != "" {
+							self.dataAddrs.GetOr(descSym, 0)
+						} else {
+							0
+						}
+						body.Emit8(0x41)
+						body.EmitI32Leb(dAddr)
+						body.Emit8(0x10)
+						body.EmitU32Leb(fidx)
+						body.EmitLocalSet(vregLocalIdx[d])
+					} else {
+						body.Emit8(0x42)
+						body.EmitI64Leb(allocSz)
+						body.Emit8(0x10)
+						body.EmitU32Leb(self.funcIdxBySym.GetOr("__wasm_alloc", 0))
+						body.EmitLocalSet(vregLocalIdx[d])
+					}
 				}
 			}
 			.CallDirect(d, fnSym, args, rk, _) => {
@@ -5110,7 +5237,8 @@ fun WasmMapRuntimeSym(sym: String) -> String {
 fun WasmIsLowLevelBuiltin(sym: String) -> Bool {
 	sym == "__wasm_alloc" || sym == "__wasm_memcpy" || sym == "__wasm_memset" ||
 		sym == "__wasm_write_stdout" || sym == "__wasm_proc_exit" || sym == "__wasm_clock_nanos" ||
-		sym == "__wasm_trap" || sym == "lin_user_panic_hook"
+		sym == "__wasm_trap" || sym == "__wasm_stack_ptr" || sym == "__wasm_stack_top" ||
+		sym == "lin_user_panic_hook"
 }
 
 fun WasmIsBuiltinRuntimeSym(sym: String) -> Bool {
@@ -5359,6 +5487,7 @@ pub fun EmitMergedIrProgramToWasmBytes(
 		_ => false
 	}
 	var em = WasmEmitter.New(isWasi, prog)
+	em.hasFullRuntime = hasFullRuntime
 
 	// 1. Register WASI imports (only for wasm32-wasi)
 	if isWasi {
@@ -5461,6 +5590,8 @@ pub fun EmitMergedIrProgramToWasmBytes(
 	_ = em.ReserveDefinedFunc("__wasm_proc_exit", "", [WASM_T_I32], [])
 	_ = em.ReserveDefinedFunc("__wasm_clock_nanos", "", [], [WASM_T_I64])
 	_ = em.ReserveDefinedFunc("__wasm_trap", "", [], [])
+	_ = em.ReserveDefinedFunc("__wasm_stack_ptr", "", [], [WASM_T_I32])
+	_ = em.ReserveDefinedFunc("__wasm_stack_top", "", [], [WASM_T_I32])
 	_ = em.ReserveDefinedFunc("lin_user_panic_hook", "", [WASM_T_I32], [])
 	if !hasFullRuntime {
 		_ = em.ReserveDefinedFunc("lin_gc_alloc", "", [WASM_T_I64, WASM_T_I32], [WASM_T_I32])
@@ -5485,9 +5616,9 @@ pub fun EmitMergedIrProgramToWasmBytes(
 		_ = em.ReserveDefinedFunc("lin_sb_build", "", [WASM_T_I32, WASM_T_I32], [])
 	}
 
-	// 4. Layout static globals in linear memory
+	// 4. Layout static globals in linear memory (defer RtTypeDesc kind == 5 until functions are reserved)
 	for g in prog.globals {
-		if g.isExtern {
+		if g.isExtern || g.kind == 5 {
 			continue
 		}
 		em.data.AlignTo(if g.align > 8 { g.align } else { 8 })
@@ -5575,6 +5706,47 @@ pub fun EmitMergedIrProgramToWasmBytes(
 			em.panicHandlerHasParam = fn.params.Len() > 0
 		}
 		_ = em.ReserveDefinedFunc(fn.name, expName, ps, rs)
+	}
+
+	// Emit 32-bit RtTypeDesc globals: [name(4), size(4), ptrCount(4), ptrOffsets(4), traceFuncIdx(4)]
+	for g in prog.globals {
+		if g.isExtern || g.kind != 5 || em.dataAddrs.Has(g.sym) {
+			continue
+		}
+		let nameAddr = WASM_DATA_BASE + em.data.Len()
+		var nsi = 0
+		for nsi < g.strVal.Len() {
+			em.data.bytes.Push(g.strVal.ByteAt(nsi))
+			nsi += 1
+		}
+		em.data.Emit8(0)
+		var ptrCount = 0
+		var offsAddr = 0
+		var traceIdx = 0
+		if g.layoutId >= 0 && g.layoutId < prog.layouts.Len() {
+			let lay = prog.layouts[g.layoutId]
+			if lay.descSym == g.sym {
+				ptrCount = lay.gcPtrOffsets.Len()
+				if ptrCount > 0 {
+					em.data.AlignTo(4)
+					offsAddr = WASM_DATA_BASE + em.data.Len()
+					for goff in lay.gcPtrOffsets {
+						em.data.Emit32LE(goff)
+					}
+				}
+				if lay.traceSym != "" {
+					traceIdx = em.funcIdxBySym.GetOr(lay.traceSym, 0)
+				}
+			}
+		}
+		em.data.AlignTo(4)
+		let tdAddr = WASM_DATA_BASE + em.data.Len()
+		em.dataAddrs.Set(g.sym, tdAddr)
+		em.data.Emit32LE(nameAddr)
+		em.data.Emit32LE(g.size)
+		em.data.Emit32LE(ptrCount)
+		em.data.Emit32LE(offsAddr)
+		em.data.Emit32LE(traceIdx)
 	}
 
 	// Emit vtables: [typeId(8), descPtr(4), methodFuncIdx0(4)...]

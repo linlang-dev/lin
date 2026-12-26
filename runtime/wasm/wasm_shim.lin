@@ -21,29 +21,157 @@ unsafe fun wasm_clock_nanos() -> I64
 @Extern("__wasm_trap")
 unsafe fun wasm_trap()
 
-// --- libc memory primitives backed by WASM linear memory ---
+@Extern("__wasm_stack_ptr")
+unsafe fun wasm_stack_ptr() -> I32
+
+@Extern("__wasm_stack_top")
+unsafe fun wasm_stack_top() -> I32
+
+// --- Segregated free-list libc allocator (unmanaged, separate from GC spans) ---
+
+@ReprC
+struct RtWasmMallocHdr {
+	pub size: U32
+	pub classIdx: I32
+	pub next: ?*RtWasmMallocHdr
+	pub pad: U32
+}
+
+const WASM_MALLOC_NCLASSES: I64 = 13
+
+unsafe var gMallocFreeLists: Array[?*RtWasmMallocHdr, 13] = Array.Zero()
+unsafe var gMallocLargeFree: ?*RtWasmMallocHdr = .None
+
+@NoGC
+fun WasmMallocClassIdx(sz: I64) -> I32 {
+	if sz <= 16 { return 0 as I32 }
+	if sz <= 32 { return 1 as I32 }
+	if sz <= 64 { return 2 as I32 }
+	if sz <= 128 { return 3 as I32 }
+	if sz <= 256 { return 4 as I32 }
+	if sz <= 512 { return 5 as I32 }
+	if sz <= 1024 { return 6 as I32 }
+	if sz <= 2048 { return 7 as I32 }
+	if sz <= 4096 { return 8 as I32 }
+	if sz <= 8192 { return 9 as I32 }
+	if sz <= 16384 { return 10 as I32 }
+	if sz <= 32768 { return 11 as I32 }
+	if sz <= 65536 { return 12 as I32 }
+	-1 as I32
+}
+
+@NoGC
+fun WasmMallocClassSize(cls: I32) -> I64 {
+	let c = cls as I64
+	if c == 0 { return 16 }
+	if c == 1 { return 32 }
+	if c == 2 { return 64 }
+	if c == 3 { return 128 }
+	if c == 4 { return 256 }
+	if c == 5 { return 512 }
+	if c == 6 { return 1024 }
+	if c == 7 { return 2048 }
+	if c == 8 { return 4096 }
+	if c == 9 { return 8192 }
+	if c == 10 { return 16384 }
+	if c == 11 { return 32768 }
+	65536
+}
 
 @NoGC
 @Export("lin_gc_pin_global_root")
-pub fun WasmGcPinGlobalRoot(ptr: *CVoid) {}
-
-@NoGC
-@Export("calloc")
-pub fun WasmCalloc(count: CSize, size: CSize) -> *CVoid {
+pub fun WasmGcPinGlobalRoot(ptr: *CVoid) {
 	unsafe {
-		let total = count as I64 * size as I64
-		let n = if total > 0 { total } else { 8 }
-		// Store allocation size in an 8-byte header so realloc knows old size.
-		let raw = wasm_alloc(n + 8)
-		*(raw as *I64) = n
-		(raw as *U8 + 8) as *CVoid
+		if ptr as I64 == 0 {
+			return
+		}
+		if gPinnedRootLen >= gPinnedRootCap {
+			let ncap = if gPinnedRootCap > 0 { gPinnedRootCap * 2 } else { 32 }
+			let prev: *CVoid = match gPinnedRoots {
+				.Some(p) => p as *CVoid
+				.None => 0 as *CVoid
+			}
+			let nbuf = WasmRealloc(prev, (ncap * 4) as CSize) as **CVoid
+			gPinnedRoots = .Some(nbuf)
+			gPinnedRootCap = ncap
+		}
+		if let .Some(arr) = gPinnedRoots {
+			*(arr + gPinnedRootLen) = ptr
+			gPinnedRootLen += 1
+		}
 	}
 }
 
 @NoGC
 @Export("malloc")
 pub fun WasmMalloc(size: CSize) -> *CVoid {
-	WasmCalloc(1 as CSize, size)
+	unsafe {
+		let needRaw = size as I64
+		let need = if needRaw > 0 { (needRaw + 15) & -16 } else { 16 }
+		let cls = WasmMallocClassIdx(need)
+		if cls >= 0 as I32 {
+			let ci = cls as I64
+			if let .Some(hdr) = gMallocFreeLists[ci] {
+				gMallocFreeLists[ci] = (*hdr).next
+				(*hdr).next = .None
+				return (hdr as *U8 + 16) as *CVoid
+			}
+			let allocSz = WasmMallocClassSize(cls)
+			let raw = wasm_alloc(16 + allocSz) as *RtWasmMallocHdr
+			(*raw).size = allocSz as U32
+			(*raw).classIdx = cls
+			(*raw).next = .None
+			(*raw).pad = 0u32
+			return (raw as *U8 + 16) as *CVoid
+		}
+		// Large block: best-fit reuse from gMallocLargeFree if size <= 2x need
+		var prevOpt: ?*RtWasmMallocHdr = .None
+		var curOpt = gMallocLargeFree
+		var bestOpt: ?*RtWasmMallocHdr = .None
+		var bestPrevOpt: ?*RtWasmMallocHdr = .None
+		var bestSz: U32 = 0xFFFFFFFFu32
+		let needU = need as U32
+		for {
+			let cur = match curOpt {
+				.Some(p) => p
+				.None => break
+			}
+			let csz = (*cur).size
+			if csz >= needU && csz <= needU * 2u32 && csz < bestSz {
+				bestOpt = .Some(cur)
+				bestPrevOpt = prevOpt
+				bestSz = csz
+			}
+			prevOpt = .Some(cur)
+			curOpt = (*cur).next
+		}
+		if let .Some(best) = bestOpt {
+			match bestPrevOpt {
+				.Some(bp) => (*bp).next = (*best).next
+				.None => gMallocLargeFree = (*best).next
+			}
+			(*best).next = .None
+			return (best as *U8 + 16) as *CVoid
+		}
+		let raw = wasm_alloc(16 + need) as *RtWasmMallocHdr
+		(*raw).size = needU
+		(*raw).classIdx = -1 as I32
+		(*raw).next = .None
+		(*raw).pad = 0u32
+		(raw as *U8 + 16) as *CVoid
+	}
+}
+
+@NoGC
+@Export("calloc")
+pub fun WasmCalloc(count: CSize, size: CSize) -> *CVoid {
+	unsafe {
+		let total = count as I64 * size as I64
+		let n = if total > 0 { total } else { 16 }
+		let p = WasmMalloc(n as CSize)
+		wasm_memset(p, 0, n)
+		p
+	}
 }
 
 @NoGC
@@ -53,15 +181,17 @@ pub fun WasmRealloc(ptr: *CVoid, size: CSize) -> *CVoid {
 		if ptr as I64 == 0 {
 			return WasmCalloc(1 as CSize, size)
 		}
-		let newN = if size as I64 > 0 { size as I64 } else { 8 }
-		let oldN = *((ptr as *U8 - 8) as *I64)
+		let newN = if size as I64 > 0 { size as I64 } else { 16 }
+		let hdr = (ptr as *U8 - 16) as *RtWasmMallocHdr
+		let oldN = (*hdr).size as I64
 		if newN <= oldN {
 			return ptr
 		}
-		let dst = WasmCalloc(1 as CSize, newN as CSize)
+		let dst = WasmMalloc(newN as CSize)
 		if oldN > 0 {
 			wasm_memcpy(dst, ptr, oldN)
 		}
+		WasmFree(ptr)
 		dst
 	}
 }
@@ -69,7 +199,21 @@ pub fun WasmRealloc(ptr: *CVoid, size: CSize) -> *CVoid {
 @NoGC
 @Export("free")
 pub fun WasmFree(ptr: *CVoid) {
-	_ = ptr
+	unsafe {
+		if ptr as I64 == 0 {
+			return
+		}
+		let hdr = (ptr as *U8 - 16) as *RtWasmMallocHdr
+		let cls = (*hdr).classIdx
+		if cls >= 0 as I32 && (cls as I64) < WASM_MALLOC_NCLASSES {
+			let ci = cls as I64
+			(*hdr).next = gMallocFreeLists[ci]
+			gMallocFreeLists[ci] = .Some(hdr)
+		} else {
+			(*hdr).next = gMallocLargeFree
+			gMallocLargeFree = .Some(hdr)
+		}
+	}
 }
 
 @NoGC
@@ -169,26 +313,101 @@ pub fun WasmExit(code: CInt) {
 	unsafe wasm_proc_exit(code as I32)
 }
 
-// --- GC & Bump Allocator hooks ---
+// --- Single-threaded Mark-Sweep GC (precise heap + conservative shadow-stack) ---
+
+const WASM_GC_PAGE_SIZE: I64 = 8192
+const WASM_GC_PAGE_SHIFT: U32 = 13u32
+const WASM_GC_HDR_SIZE: I64 = 16
+const WASM_GC_FLAG_ALLOC: U32 = 1u32
+const WASM_GC_FLAG_MARKED: U32 = 2u32
+const WASM_GC_NCLASSES: I64 = 15
+const WASM_GC_MIN_THRESHOLD: I64 = 2097152
+
+@ReprC
+struct RtWasmGcHdr {
+	pub nextFree: ?*RtWasmGcHdr
+	pub desc: ?*RtTypeDesc
+	pub size: U32
+	pub flags: U32
+}
+
+@ReprC
+struct RtWasmSpan {
+	pub base: U32
+	pub objStride: U32
+	pub nPages: U32
+	pub sizeClass: I32
+	pub nextAll: ?*RtWasmSpan
+	pub nextFree: ?*RtWasmSpan
+}
+
+@ReprC
+struct RtWasmGlobalTraceSlot {
+	pub slot: *CVoid
+	pub trace: CFunc[(*CVoid) -> Unit]
+}
 
 unsafe var gGcInhibit: CInt = 0
+unsafe var gGcInCollect: Bool = false
+unsafe var gGcDescsInited: Bool = false
+
+unsafe var gSpanSlabCur: U32 = 0u32
+unsafe var gSpanSlabEnd: U32 = 0u32
+
+unsafe var gPageMap: ?*?*RtWasmSpan = .None
+unsafe var gPageMapCap: I64 = 0
+unsafe var gGcHeapMin: U32 = 0xFFFFFFFFu32
+unsafe var gGcHeapMax: U32 = 0u32
+
+unsafe var gAllSpans: ?*RtWasmSpan = .None
+unsafe var gFreeLargeSpans: ?*RtWasmSpan = .None
+unsafe var gFreeLists: Array[?*RtWasmGcHdr, 15] = Array.Zero()
+
+unsafe var gMarkStack: ?*U32 = .None
+unsafe var gMarkStackLen: I64 = 0
+unsafe var gMarkStackCap: I64 = 0
+
+unsafe var gGlobalPtrSlots: ?***CVoid = .None
+unsafe var gGlobalPtrSlotLen: I64 = 0
+unsafe var gGlobalPtrSlotCap: I64 = 0
+
+unsafe var gGlobalTraceSlots: ?*RtWasmGlobalTraceSlot = .None
+unsafe var gGlobalTraceSlotLen: I64 = 0
+unsafe var gGlobalTraceSlotCap: I64 = 0
+
+unsafe var gPinnedRoots: ?**CVoid = .None
+unsafe var gPinnedRootLen: I64 = 0
+unsafe var gPinnedRootCap: I64 = 0
+
+unsafe var gTempRoots: Array[?*CVoid, 256] = Array.Zero()
+unsafe var gTempRootTop: I64 = 0
+
+unsafe var gGcLiveBytes: I64 = 0
+unsafe var gGcLiveCount: I64 = 0
+unsafe var gGcTotalAllocBytes: I64 = 0
+unsafe var gGcTotalAllocCount: I64 = 0
+unsafe var gGcCycles: I64 = 0
+unsafe var gGcThreshold: I64 = WASM_GC_MIN_THRESHOLD
+unsafe var gGcTotalPauseNs: I64 = 0
+unsafe var gGcLastPauseNs: I64 = 0
+
 unsafe var gListDesc: RtTypeDesc = RtTypeDesc{
 	name: CStr("List")
-	size: 0 as CSize
+	size: SizeOf[RtList]() as CSize
 	ptrCount: 0 as CSize
 	ptrOffsets: .None
 	trace: .None
 }
 unsafe var gMapDesc: RtTypeDesc = RtTypeDesc{
 	name: CStr("Map")
-	size: 0 as CSize
+	size: SizeOf[RtMap]() as CSize
 	ptrCount: 0 as CSize
 	ptrOffsets: .None
 	trace: .None
 }
 unsafe var gSbDesc: RtTypeDesc = RtTypeDesc{
 	name: CStr("StringBuilder")
-	size: 0 as CSize
+	size: SizeOf[RtStringBuilder]() as CSize
 	ptrCount: 0 as CSize
 	ptrOffsets: .None
 	trace: .None
@@ -202,23 +421,510 @@ unsafe var gRawBytesDesc: RtTypeDesc = RtTypeDesc{
 }
 
 @NoGC
+fun WasmGcClassIdx(sz: I64) -> I32 {
+	if sz <= 16 { return 0 as I32 }
+	if sz <= 32 { return 1 as I32 }
+	if sz <= 48 { return 2 as I32 }
+	if sz <= 64 { return 3 as I32 }
+	if sz <= 96 { return 4 as I32 }
+	if sz <= 128 { return 5 as I32 }
+	if sz <= 192 { return 6 as I32 }
+	if sz <= 256 { return 7 as I32 }
+	if sz <= 384 { return 8 as I32 }
+	if sz <= 512 { return 9 as I32 }
+	if sz <= 768 { return 10 as I32 }
+	if sz <= 1024 { return 11 as I32 }
+	if sz <= 1536 { return 12 as I32 }
+	if sz <= 2048 { return 13 as I32 }
+	if sz <= 4080 { return 14 as I32 }
+	-1 as I32
+}
+
+@NoGC
+fun WasmGcClassStride(cls: I32) -> U32 {
+	let c = cls as I64
+	if c == 0 { return 32u32 }
+	if c == 1 { return 48u32 }
+	if c == 2 { return 64u32 }
+	if c == 3 { return 80u32 }
+	if c == 4 { return 112u32 }
+	if c == 5 { return 144u32 }
+	if c == 6 { return 208u32 }
+	if c == 7 { return 272u32 }
+	if c == 8 { return 400u32 }
+	if c == 9 { return 528u32 }
+	if c == 10 { return 784u32 }
+	if c == 11 { return 1040u32 }
+	if c == 12 { return 1552u32 }
+	if c == 13 { return 2064u32 }
+	4096u32
+}
+
+@NoGC
+fun WasmGcEnsureDescs() {
+	unsafe {
+		if !gGcDescsInited {
+			gGcDescsInited = true
+			gSbDesc.trace = .Some(CFunc.Of(WasmTraceStringBuilder))
+			gListDesc.trace = .Some(CFunc.Of(WasmTraceList))
+			gMapDesc.trace = .Some(CFunc.Of(WasmTraceMap))
+		}
+	}
+}
+
+@NoGC
+fun WasmAllocAlignedPages(nPages: I64) -> U32 {
+	unsafe {
+		let need = (nPages * WASM_GC_PAGE_SIZE) as U32
+		if gSpanSlabEnd <= gSpanSlabCur || (gSpanSlabEnd - gSpanSlabCur) < need {
+			let chunk: I64 = if nPages * WASM_GC_PAGE_SIZE > 65536 {
+				nPages * WASM_GC_PAGE_SIZE
+			} else {
+				65536
+			}
+			let raw = wasm_alloc(chunk + WASM_GC_PAGE_SIZE) as U32
+			let mask = (WASM_GC_PAGE_SIZE - 1) as U32
+			let aligned = (raw + mask) & (0xFFFFFFFFu32 - mask)
+			gSpanSlabCur = aligned
+			gSpanSlabEnd = aligned + (chunk as U32)
+		}
+		let base = gSpanSlabCur
+		gSpanSlabCur = base + need
+		base
+	}
+}
+
+@NoGC
+fun WasmPageMapSetRange(baseAddr: U32, nPages: I64, span: *RtWasmSpan) {
+	unsafe {
+		let startPage = (baseAddr >> WASM_GC_PAGE_SHIFT) as I64
+		let endPage = startPage + nPages
+		if endPage > gPageMapCap {
+			var ncap = if gPageMapCap > 0 { gPageMapCap * 2 } else { 8192 }
+			for ncap < endPage {
+				ncap *= 2
+			}
+			let newArr = WasmCalloc(ncap as CSize, 4 as CSize) as *?*RtWasmSpan
+			if let .Some(oldArr) = gPageMap {
+				if gPageMapCap > 0 {
+					wasm_memcpy(newArr as *CVoid, oldArr as *CVoid, gPageMapCap * 4)
+				}
+				WasmFree(oldArr as *CVoid)
+			}
+			gPageMap = .Some(newArr)
+			gPageMapCap = ncap
+		}
+		if let .Some(arr) = gPageMap {
+			var pi: I64 = 0
+			for pi < nPages {
+				*(arr + startPage + pi) = .Some(span)
+				pi += 1
+			}
+		}
+		let endAddr = baseAddr + (nPages * WASM_GC_PAGE_SIZE) as U32
+		if baseAddr < gGcHeapMin {
+			gGcHeapMin = baseAddr
+		}
+		if endAddr > gGcHeapMax {
+			gGcHeapMax = endAddr
+		}
+	}
+}
+
+@NoGC
+fun WasmGcFindHdr(addr: U32) -> ?*RtWasmGcHdr {
+	unsafe {
+		if addr < gGcHeapMin || addr >= gGcHeapMax {
+			return .None
+		}
+		let pi = (addr >> WASM_GC_PAGE_SHIFT) as I64
+		if pi >= gPageMapCap {
+			return .None
+		}
+		let arr = match gPageMap {
+			.Some(p) => p
+			.None => return .None
+		}
+		let span = match *(arr + pi) {
+			.Some(s) => s
+			.None => return .None
+		}
+		let sbase = (*span).base
+		if (*span).sizeClass < 0 as I32 {
+			let hdr = sbase as *RtWasmGcHdr
+			if ((*hdr).flags & WASM_GC_FLAG_ALLOC) == 0u32 {
+				return .None
+			}
+			let pStart = sbase + 16u32
+			let pEnd = pStart + (*hdr).size
+			if addr >= pStart && addr < pEnd {
+				return .Some(hdr)
+			}
+			return .None
+		}
+		let stride = (*span).objStride
+		let slotIdx = (addr - sbase) / stride
+		let hdrAddr = sbase + slotIdx * stride
+		let hdr = hdrAddr as *RtWasmGcHdr
+		if ((*hdr).flags & WASM_GC_FLAG_ALLOC) == 0u32 {
+			return .None
+		}
+		let pStart = hdrAddr + 16u32
+		let pEnd = pStart + (*hdr).size
+		if addr >= pStart && addr < pEnd {
+			return .Some(hdr)
+		}
+		.None
+	}
+}
+
+@NoGC
+fun WasmGcMarkMaybePtr(addr: U32) {
+	unsafe {
+		if let .Some(hdr) = WasmGcFindHdr(addr) {
+			let fl = (*hdr).flags
+			if (fl & WASM_GC_FLAG_MARKED) != 0u32 {
+				return
+			}
+			(*hdr).flags = fl | WASM_GC_FLAG_MARKED
+			if gMarkStackLen >= gMarkStackCap {
+				let ncap = if gMarkStackCap > 0 { gMarkStackCap * 2 } else { 1024 }
+				let prev: *CVoid = match gMarkStack {
+					.Some(p) => p as *CVoid
+					.None => 0 as *CVoid
+				}
+				let nbuf = WasmRealloc(prev, (ncap * 4) as CSize) as *U32
+				gMarkStack = .Some(nbuf)
+				gMarkStackCap = ncap
+			}
+			if let .Some(ms) = gMarkStack {
+				*(ms + gMarkStackLen) = hdr as U32
+				gMarkStackLen += 1
+			}
+		}
+	}
+}
+
+@NoGC
+fun WasmGcMarkElem(elem: *U8, kind: CInt, desc: ?*RtTypeDesc) {
+	unsafe {
+		if kind == ELEM_PTR {
+			WasmGcMarkMaybePtr(*(elem as *U32))
+		} else if kind == ELEM_STR {
+			let dataPtr = *(elem as *U32)
+			if dataPtr != 0u32 {
+				WasmGcMarkMaybePtr(dataPtr)
+			}
+		} else if kind == ELEM_STRUCT {
+			if let .Some(descPtr) = desc {
+				let d = *descPtr
+				if let .Some(tr) = d.trace {
+					tr.Call(elem as *CVoid)
+				}
+				if let .Some(offs) = d.ptrOffsets {
+					var i = 0
+					let pcnt = d.ptrCount as I64
+					for i < pcnt {
+						let off = offs[i] as I64
+						WasmGcMarkMaybePtr(*((elem + off) as *U32))
+						i += 1
+					}
+				}
+			}
+		}
+	}
+}
+
+@NoGC
+fun WasmTraceStringBuilder(raw: *CVoid) {
+	unsafe {
+		let sb = *(raw as *RtStringBuilder)
+		if let .Some(d) = sb.data {
+			WasmGcMarkMaybePtr(d as U32)
+		}
+	}
+}
+
+@NoGC
+fun WasmTraceList(raw: *CVoid) {
+	unsafe {
+		let lp = raw as *RtList
+		let len = (*lp).len
+		if let .Some(d) = (*lp).data {
+			WasmGcMarkMaybePtr(d as U32)
+			let ek = (*lp).elemKind
+			if ek != ELEM_RAW && len > 0 {
+				let arr = d as *U8
+				let esz = (*lp).elemSize as I64
+				let ed = (*lp).elemDesc
+				var i = 0
+				for i < len {
+					WasmGcMarkElem(arr + esz * i, ek, ed)
+					i += 1
+				}
+			}
+		}
+	}
+}
+
+@NoGC
+fun WasmTraceMap(raw: *CVoid) {
+	unsafe {
+		let mp = raw as *RtMap
+		let cap = (*mp).cap
+		let stOpt = (*mp).states
+		let ksOpt = (*mp).keys
+		let vsOpt = (*mp).vals
+		if let .Some(st) = stOpt {
+			WasmGcMarkMaybePtr(st as U32)
+		}
+		if let .Some(ks) = ksOpt {
+			WasmGcMarkMaybePtr(ks as U32)
+		}
+		if let .Some(vs) = vsOpt {
+			WasmGcMarkMaybePtr(vs as U32)
+		}
+		if let .Some(states) = stOpt {
+			let kk = (*mp).keyKind
+			let vk = (*mp).valKind
+			if (kk != ELEM_RAW || vk != ELEM_RAW) && cap > 0 {
+				let ksz = (*mp).keySize as I64
+				let vsz = (*mp).valSize as I64
+				let kd = (*mp).keyDesc
+				let vd = (*mp).valDesc
+				var i = 0
+				for i < cap {
+					if states[i] == 1 as U8 {
+						if kk != ELEM_RAW {
+							if let .Some(keys) = ksOpt {
+								WasmGcMarkElem(keys + ksz * i, kk, kd)
+							}
+						}
+						if vk != ELEM_RAW {
+							if let .Some(vals) = vsOpt {
+								WasmGcMarkElem(vals + vsz * i, vk, vd)
+							}
+						}
+					}
+					i += 1
+				}
+			}
+		}
+	}
+}
+
+@NoGC
+fun WasmGcDrainMarkStack() {
+	unsafe {
+		for gMarkStackLen > 0 {
+			gMarkStackLen -= 1
+			let ms = match gMarkStack {
+				.Some(p) => p
+				.None => break
+			}
+			let hdrAddr = *(ms + gMarkStackLen)
+			let hdr = hdrAddr as *RtWasmGcHdr
+			let payload = (hdrAddr + 16u32) as *U8
+			if let .Some(descPtr) = (*hdr).desc {
+				let d = *descPtr
+				if let .Some(tr) = d.trace {
+					tr.Call(payload as *CVoid)
+				}
+				if let .Some(offs) = d.ptrOffsets {
+					var i = 0
+					let pcnt = d.ptrCount as I64
+					for i < pcnt {
+						let off = offs[i] as I64
+						WasmGcMarkMaybePtr(*((payload + off) as *U32))
+						i += 1
+					}
+				}
+			}
+		}
+	}
+}
+
+@NoGC
+fun WasmGcSweep() {
+	unsafe {
+		var ci = 0
+		for ci < WASM_GC_NCLASSES {
+			gFreeLists[ci] = .None
+			ci += 1
+		}
+		gFreeLargeSpans = .None
+		gGcLiveBytes = 0
+		gGcLiveCount = 0
+
+		var spOpt = gAllSpans
+		for {
+			let sp = match spOpt {
+				.Some(s) => s
+				.None => break
+			}
+			let sbase = (*sp).base
+			let cls = (*sp).sizeClass
+			if cls < 0 as I32 {
+				let hdr = sbase as *RtWasmGcHdr
+				let fl = (*hdr).flags
+				if (fl & WASM_GC_FLAG_ALLOC) != 0u32 && (fl & WASM_GC_FLAG_MARKED) != 0u32 {
+					(*hdr).flags = fl & (0xFFFFFFFFu32 - WASM_GC_FLAG_MARKED)
+					gGcLiveBytes += (*hdr).size as I64
+					gGcLiveCount += 1
+				} else {
+					(*hdr).flags = 0u32
+					(*hdr).desc = .None
+					(*sp).nextFree = gFreeLargeSpans
+					gFreeLargeSpans = .Some(sp)
+				}
+			} else {
+				let stride = (*sp).objStride
+				let clsI = cls as I64
+				var off: U32 = 0u32
+				let pageSzU = WASM_GC_PAGE_SIZE as U32
+				for off + stride <= pageSzU {
+					let hdr = (sbase + off) as *RtWasmGcHdr
+					let fl = (*hdr).flags
+					if (fl & WASM_GC_FLAG_ALLOC) != 0u32 && (fl & WASM_GC_FLAG_MARKED) != 0u32 {
+						(*hdr).flags = fl & (0xFFFFFFFFu32 - WASM_GC_FLAG_MARKED)
+						gGcLiveBytes += (*hdr).size as I64
+						gGcLiveCount += 1
+					} else {
+						(*hdr).flags = 0u32
+						(*hdr).desc = .None
+						(*hdr).nextFree = gFreeLists[clsI]
+						gFreeLists[clsI] = .Some(hdr)
+					}
+					off += stride
+				}
+			}
+			spOpt = (*sp).nextAll
+		}
+	}
+}
+
+@NoGC
+fun WasmGcAllocCore(desc: ?*RtTypeDesc, sizeIn: I64) -> *CVoid {
+	unsafe {
+		WasmGcEnsureDescs()
+		let sz = if sizeIn > 0 { sizeIn } else { 8 }
+		if !gGcInCollect && gGcInhibit == 0 as CInt && gGcLiveBytes + sz >= gGcThreshold {
+			WasmGcCollect()
+		}
+		let cls = WasmGcClassIdx(sz)
+		var hdr: *RtWasmGcHdr = 0 as *RtWasmGcHdr
+		if cls >= 0 as I32 {
+			let ci = cls as I64
+			match gFreeLists[ci] {
+				.Some(h) => {
+					gFreeLists[ci] = (*h).nextFree
+					hdr = h
+				}
+				.None => {
+					let stride = WasmGcClassStride(cls)
+					let base = WasmAllocAlignedPages(1)
+					let sp = WasmCalloc(1 as CSize, SizeOf[RtWasmSpan]() as CSize) as *RtWasmSpan
+					(*sp).base = base
+					(*sp).objStride = stride
+					(*sp).nPages = 1u32
+					(*sp).sizeClass = cls
+					(*sp).nextAll = gAllSpans
+					(*sp).nextFree = .None
+					gAllSpans = .Some(sp)
+					WasmPageMapSetRange(base, 1, sp)
+					// Carve slots [1..N) onto free list; return slot 0 directly
+					let pageSzU = WASM_GC_PAGE_SIZE as U32
+					var off = stride
+					for off + stride <= pageSzU {
+						let sh = (base + off) as *RtWasmGcHdr
+						(*sh).flags = 0u32
+						(*sh).desc = .None
+						(*sh).nextFree = gFreeLists[ci]
+						gFreeLists[ci] = .Some(sh)
+						off += stride
+					}
+					hdr = base as *RtWasmGcHdr
+				}
+			}
+		} else {
+			let needPages = (sz + WASM_GC_HDR_SIZE + WASM_GC_PAGE_SIZE - 1) / WASM_GC_PAGE_SIZE
+			let needU = needPages as U32
+			var prevOpt: ?*RtWasmSpan = .None
+			var curOpt = gFreeLargeSpans
+			var bestOpt: ?*RtWasmSpan = .None
+			var bestPrevOpt: ?*RtWasmSpan = .None
+			var bestPages: U32 = 0xFFFFFFFFu32
+			for {
+				let cur = match curOpt {
+					.Some(s) => s
+					.None => break
+				}
+				let cp = (*cur).nPages
+				if cp >= needU && cp <= needU * 2u32 && cp < bestPages {
+					bestOpt = .Some(cur)
+					bestPrevOpt = prevOpt
+					bestPages = cp
+				}
+				prevOpt = .Some(cur)
+				curOpt = (*cur).nextFree
+			}
+			let sp: *RtWasmSpan = match bestOpt {
+				.Some(best) => {
+					match bestPrevOpt {
+						.Some(bp) => (*bp).nextFree = (*best).nextFree
+						.None => gFreeLargeSpans = (*best).nextFree
+					}
+					(*best).nextFree = .None
+					best
+				}
+				.None => {
+					let base = WasmAllocAlignedPages(needPages)
+					let nsp = WasmCalloc(1 as CSize, SizeOf[RtWasmSpan]() as CSize) as *RtWasmSpan
+					(*nsp).base = base
+					(*nsp).objStride = 0u32
+					(*nsp).nPages = needU
+					(*nsp).sizeClass = -1 as I32
+					(*nsp).nextAll = gAllSpans
+					(*nsp).nextFree = .None
+					gAllSpans = .Some(nsp)
+					WasmPageMapSetRange(base, needPages, nsp)
+					nsp
+				}
+			}
+			hdr = (*sp).base as *RtWasmGcHdr
+		}
+		let payload = (hdr as *U8 + 16) as *CVoid
+		wasm_memset(payload, 0, sz)
+		(*hdr).nextFree = .None
+		(*hdr).desc = desc
+		(*hdr).size = sz as U32
+		(*hdr).flags = WASM_GC_FLAG_ALLOC
+		gGcLiveBytes += sz
+		gGcLiveCount += 1
+		gGcTotalAllocBytes += sz
+		gGcTotalAllocCount += 1
+		payload
+	}
+}
+
+@NoGC
 pub fun GcAllocRaw(desc: *RtTypeDesc, size: CSize) -> *CVoid {
-	_ = desc
-	unsafe wasm_alloc(size as I64)
+	unsafe WasmGcAllocCore(.Some(desc), size as I64)
 }
 
 @NoGC
 @Export("lin_gc_alloc")
 pub fun WasmGcAlloc(size: CSize, desc: *RtTypeDesc) -> *CVoid {
-	_ = desc
-	unsafe wasm_alloc(size as I64)
+	unsafe {
+		let dOpt: ?*RtTypeDesc = if desc as I64 != 0 { .Some(desc) } else { .None }
+		WasmGcAllocCore(dOpt, size as I64)
+	}
 }
 
 @NoGC
 @Export("lin_gc_alloc_traced")
 pub fun WasmGcAllocTraced(size: CSize, desc: *RtTypeDesc) -> *CVoid {
-	_ = desc
-	unsafe wasm_alloc(size as I64)
+	WasmGcAlloc(size, desc)
 }
 
 @NoGC
@@ -267,34 +973,149 @@ fun GcPublishI64(ptr: *I64, val: I64) {
 
 @NoGC
 fun GcPushTempRoot(ptr: *CVoid) {
-	_ = ptr
+	unsafe {
+		if gTempRootTop < 256 {
+			gTempRoots[gTempRootTop] = .Some(ptr)
+			gTempRootTop += 1
+		}
+	}
 }
 
 @NoGC
 fun GcPopTempRoots(count: I64) {
-	_ = count
+	unsafe {
+		gTempRootTop -= count
+		if gTempRootTop < 0 {
+			gTempRootTop = 0
+		}
+	}
 }
 
 @NoGC
 @Export("lin_gc_mark")
 pub fun WasmGcMark(ptr: *CVoid) {
-	_ = ptr
+	unsafe WasmGcMarkMaybePtr(ptr as U32)
 }
 
 @NoGC
 @Export("lin_gc_trace_str")
 pub fun WasmGcTraceStr(s: *RtString) {
-	_ = s
+	unsafe {
+		if s as I64 != 0 && (*s).data as I64 != 0 {
+			WasmGcMarkMaybePtr((*s).data as U32)
+		}
+	}
 }
 
 @NoGC
 fun GcMaybeTriggerBeforeAlloc(estBytes: I64) {
-	_ = estBytes
+	unsafe {
+		if !gGcInCollect && gGcInhibit == 0 as CInt && gGcLiveBytes + estBytes >= gGcThreshold {
+			WasmGcCollect()
+		}
+	}
 }
 
 @NoGC
 @Export("lin_gc_collect")
-pub fun WasmGcCollect() {}
+pub fun WasmGcCollect() {
+	unsafe {
+		if gGcInCollect || gGcInhibit != 0 as CInt {
+			return
+		}
+		WasmGcEnsureDescs()
+		gGcInCollect = true
+		let t0 = wasm_clock_nanos()
+		gMarkStackLen = 0
+
+		// 1. Conservative shadow-stack scan [sp .. stackTop)
+		let sp = wasm_stack_ptr() as U32
+		let top = wasm_stack_top() as U32
+		if sp > 0u32 && top > sp && (top - sp) <= 16777216u32 {
+			var p = (sp + 3u32) & 0xFFFFFFFCu32
+			for p + 4u32 <= top {
+				WasmGcMarkMaybePtr(*(p as *U32))
+				p += 4u32
+			}
+		}
+
+		// 2. Fallback defer arena scan
+		if gWasmDeferUsed > 0 {
+			let dBase = &gWasmDeferArena as *U8
+			var di: I64 = 0
+			for di + 4 <= gWasmDeferUsed {
+				WasmGcMarkMaybePtr(*((dBase + di) as *U32))
+				di += 4
+			}
+		}
+
+		// 3. Global pointer roots
+		if let .Some(arr) = gGlobalPtrSlots {
+			var gi: I64 = 0
+			for gi < gGlobalPtrSlotLen {
+				let slot = *(arr + gi)
+				if slot as I64 != 0 {
+					let p = *slot
+					if p as I64 != 0 {
+						WasmGcMarkMaybePtr(p as U32)
+					}
+				}
+				gi += 1
+			}
+		}
+
+		// 4. Global traced aggregate roots
+		if let .Some(arr) = gGlobalTraceSlots {
+			var gi: I64 = 0
+			for gi < gGlobalTraceSlotLen {
+				let entry = *(arr + gi)
+				if entry.slot as I64 != 0 {
+					entry.trace.Call(entry.slot)
+				}
+				gi += 1
+			}
+		}
+
+		// 5. Pinned global roots
+		if let .Some(arr) = gPinnedRoots {
+			var gi: I64 = 0
+			for gi < gPinnedRootLen {
+				let p = *(arr + gi)
+				if p as I64 != 0 {
+					WasmGcMarkMaybePtr(p as U32)
+				}
+				gi += 1
+			}
+		}
+
+		// 6. Temporary runtime roots
+		var ti: I64 = 0
+		for ti < gTempRootTop {
+			if let .Some(p) = gTempRoots[ti] {
+				WasmGcMarkMaybePtr(p as U32)
+			}
+			ti += 1
+		}
+
+		// 7. Drain mark stack & sweep
+		WasmGcDrainMarkStack()
+		WasmGcSweep()
+
+		let dt = wasm_clock_nanos() - t0
+		gGcCycles += 1
+		if dt > 0 {
+			gGcLastPauseNs = dt
+			gGcTotalPauseNs += dt
+		}
+		let nextThresh = gGcLiveBytes * 2
+		gGcThreshold = if nextThresh > WASM_GC_MIN_THRESHOLD {
+			nextThresh
+		} else {
+			WASM_GC_MIN_THRESHOLD
+		}
+		gGcInCollect = false
+	}
+}
 
 @NoGC
 @Export("lin_gc_write_barrier")
@@ -304,15 +1125,81 @@ pub fun WasmGcWriteBarrier(slot: *CVoid, val: *CVoid) {
 }
 
 @NoGC
+@Export("lin_gc_register_global_ptr_slot")
+pub fun WasmGcRegisterGlobalPtrSlot(slot: **CVoid) {
+	unsafe {
+		if slot as I64 == 0 {
+			return
+		}
+		if gGlobalPtrSlotLen >= gGlobalPtrSlotCap {
+			let ncap = if gGlobalPtrSlotCap > 0 { gGlobalPtrSlotCap * 2 } else { 64 }
+			let prev: *CVoid = match gGlobalPtrSlots {
+				.Some(p) => p as *CVoid
+				.None => 0 as *CVoid
+			}
+			let nbuf = WasmRealloc(prev, (ncap * 4) as CSize) as ***CVoid
+			gGlobalPtrSlots = .Some(nbuf)
+			gGlobalPtrSlotCap = ncap
+		}
+		if let .Some(arr) = gGlobalPtrSlots {
+			*(arr + gGlobalPtrSlotLen) = slot
+			gGlobalPtrSlotLen += 1
+		}
+	}
+}
+
+@NoGC
 @Export("lin_gc_add_global_root")
 pub fun WasmGcAddGlobalRoot(slot: **CVoid) {
-	_ = slot
+	WasmGcRegisterGlobalPtrSlot(slot)
+}
+
+@NoGC
+@Export("lin_gc_register_global_trace_slot")
+pub fun WasmGcRegisterGlobalTraceSlot(slot: *CVoid, trace: CFunc[(*CVoid) -> Unit]) {
+	unsafe {
+		if slot as I64 == 0 {
+			return
+		}
+		if gGlobalTraceSlotLen >= gGlobalTraceSlotCap {
+			let ncap = if gGlobalTraceSlotCap > 0 { gGlobalTraceSlotCap * 2 } else { 64 }
+			let prev: *CVoid = match gGlobalTraceSlots {
+				.Some(p) => p as *CVoid
+				.None => 0 as *CVoid
+			}
+			let nbuf = WasmRealloc(prev, (ncap * SizeOf[RtWasmGlobalTraceSlot]()) as CSize) as *RtWasmGlobalTraceSlot
+			gGlobalTraceSlots = .Some(nbuf)
+			gGlobalTraceSlotCap = ncap
+		}
+		if let .Some(arr) = gGlobalTraceSlots {
+			*(arr + gGlobalTraceSlotLen) = RtWasmGlobalTraceSlot{ slot: slot; trace: trace }
+			gGlobalTraceSlotLen += 1
+		}
+	}
 }
 
 @NoGC
 @Export("lin_gc_register_type")
 pub fun WasmGcRegisterType(desc: *RtTypeDesc) {
 	_ = desc
+}
+
+@NoGC
+@Export("lin_prof_gc_stats")
+pub fun WasmProfGcStats(out: *I64) {
+	unsafe {
+		if out as I64 == 0 {
+			return
+		}
+		out[0] = gGcLiveBytes
+		out[1] = gGcLiveCount
+		out[2] = gGcTotalAllocBytes
+		out[3] = gGcTotalAllocCount
+		out[4] = gGcCycles
+		out[5] = gGcThreshold
+		out[6] = gGcTotalPauseNs
+		out[7] = gGcLastPauseNs
+	}
 }
 
 // --- Core String / List inline shims ---
