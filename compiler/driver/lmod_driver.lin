@@ -666,6 +666,8 @@ pub fun TryBuildLmodIncremental(
 	isBareBuild: Bool,
 	noGenerate: Bool,
 	emitSourceMap: Bool,
+	sess: ^ir.CompileSession,
+	ds: ^DiagSession,
 ) -> LmodBuildOutcome {
 	TryBuildLmodIncrementalImpl(
 		ctx,
@@ -686,6 +688,8 @@ pub fun TryBuildLmodIncremental(
 		false,
 		false,
 		"",
+		sess,
+		ds,
 	)
 }
 
@@ -743,6 +747,8 @@ pub fun TryBuildLmodForTest(
 	testMode: Bool,
 	benchMode: Bool,
 	testFilter: String,
+	sess: ^ir.CompileSession,
+	ds: ^DiagSession,
 ) -> LmodBuildOutcome {
 	if files.Len() == 0 {
 		return .Fallback
@@ -766,6 +772,8 @@ pub fun TryBuildLmodForTest(
 		testMode,
 		benchMode,
 		testFilter,
+		sess,
+		ds,
 	)
 }
 
@@ -788,6 +796,8 @@ fun TryBuildLmodIncrementalImpl(
 	testMode: Bool,
 	benchMode: Bool,
 	testFilter: String,
+	sess: ^ir.CompileSession,
+	ds: ^DiagSession,
 ) -> LmodBuildOutcome {
 	let isTestOrBench = testMode || benchMode
 	let buildModeTag = if benchMode {
@@ -804,8 +814,7 @@ fun TryBuildLmodIncrementalImpl(
 		_ => false
 	})
 	if !archSupported || noCache || hotUpdate || isStatic || isShared || noLibc ||
-			sizeReport || isBareBuild || spec.IsBareTarget() || ir.IsRaceDetectMode() ||
-			ir.IsInlineReport() {
+			sizeReport || isBareBuild || spec.IsBareTarget() || sess.raceDetect || sess.inlineReport {
 		return .Fallback
 	}
 	if os.Env("LIN_CACHE") == "0" || os.Env("LIN_LMOD") == "0" {
@@ -837,7 +846,22 @@ fun TryBuildLmodIncrementalImpl(
 		return .Fallback
 	}
 
-	let timing = ir.IsTimingsMode()
+	let effBuildMode = if benchMode {
+		"bench"
+	} else if testMode {
+		"test"
+	} else {
+		"normal"
+	}
+	let effSess = ir.CloneCompileSession(sess)
+	effSess.targetOS = spec.OsName()
+	effSess.targetArch = spec.ArchName()
+	effSess.buildMode = effBuildMode
+	effSess.bareMode = isBareBuild
+	effSess.modCacheRoot = cacheRoot
+	effSess.modCacheCompilerSig = compilerSig
+
+	let timing = effSess.IsTimings()
 	let tStart = if timing { time.NowNanos() } else { 0 }
 
 	let lmodDir = cacheRoot + "/mod"
@@ -845,21 +869,16 @@ fun TryBuildLmodIncrementalImpl(
 	let buildCacheDir = cacheRoot + "/build"
 	_ = fs.EnsureDir(lmodDir)
 	_ = fs.EnsureDir(graphsDir)
-	let optName = ir.OptModeName(ir.GetOptMode())
+	let optName = ir.OptModeName(sess.optMode)
 	let cpuMask = if isIrModArch {
 		0u64
 	} else {
-		ir.GetCpuBaselineMaskForArch(spec.ArchName())
+		sess.CpuBaselineForArch(spec.ArchName())
 	}
 	let wantLinuxSyscall = !isIrModArch && spec.IsLinux() && os.Env("LIN_USE_LIBC") != "1"
 	let skipBinCacheCopy = spec.arch == .Js && emitSourceMap
 	if spec.arch == .Js {
-		backend.SetJsSourceMap(emitSourceMap)
-	}
-	defer {
-		if spec.arch == .Js {
-			backend.SetJsSourceMap(false)
-		}
+		effSess.jsSourceMap = emitSourceMap
 	}
 
 	let absEntry = CanonicalAbsPath(ctx.entry)
@@ -879,12 +898,6 @@ fun TryBuildLmodIncrementalImpl(
 	gkH.FeedStr(absStdDir)
 	gkH.FeedStr(absRtRoot)
 	let graphPath = graphsDir + "/g_" + gkH.Hex64() + ".lgraph"
-
-	// Set mod cache config so runtime.lmod reuses the same cache root and compiler signature
-	ir.SetModCacheConfig(cacheRoot, compilerSig)
-	defer {
-		ir.SetModCacheConfig("", "")
-	}
 
 	// Step 1: Try Fast Path via cached .lgraph (skips parsing all unchanged modules!)
 	var fastGraphOpt: ?LmodGraph = .None
@@ -1029,12 +1042,16 @@ fun TryBuildLmodIncrementalImpl(
 					for pi < nd.activePaths.Len() {
 						let slot = slots[pi]
 						if slot.srcEmpty {
-							PrintRichDiag(diag.NewDiag(.PKG009, "empty or unreadable file " + nd.activePaths[pi]), [])
+							PrintRichDiagTo(
+								ds,
+								diag.NewDiag(.PKG009, "empty or unreadable file " + nd.activePaths[pi]),
+								[],
+							)
 							return .DoneErr
 						}
 						if slot.res.errors.Len() > 0 {
 							for err in slot.res.errors {
-								PrintRichDiag(err.WithFile(nd.activePaths[pi]), [])
+								PrintRichDiagTo(ds, err.WithFile(nd.activePaths[pi]), [])
 							}
 							return .DoneErr
 						}
@@ -1060,7 +1077,14 @@ fun TryBuildLmodIncrementalImpl(
 								line: 1
 							})
 						}
-						if !sem.MatchesFileWhenAttrs(rf.fileAttrs, rf.modAlias, spec.OsName(), spec.ArchName()) {
+						if !sem.MatchesFileWhenAttrsWithMode(
+								rf.fileAttrs,
+								rf.modAlias,
+								spec.OsName(),
+								spec.ArchName(),
+								effBuildMode,
+								isBareBuild,
+							) {
 							fastImportsOk = false
 							break
 						}
@@ -1125,16 +1149,8 @@ fun TryBuildLmodIncrementalImpl(
 		let allFiles = if preParsedFiles.Len() > 0 {
 			preParsedFiles
 		} else {
-			let deps = RequireManifestDeps(ctx.projectDir, ctx.manifest, spec)
-			LoadAndParseEntryWithStdForTarget(
-				ctx.entry,
-				ctx.projectDir,
-				deps,
-				false,
-				stdDirArg,
-				spec.OsName(),
-				spec.ArchName(),
-			)
+			let deps = RequireManifestDepsWithDiag(ctx.projectDir, ctx.manifest, spec, ds)
+			LoadAndParseEntryWithStdForSession(ctx.entry, ctx.projectDir, deps, false, stdDirArg, effSess, ds)
 		}
 		// Group files by modAlias; bail out if any file is synthetic (source-generated)
 		let aliasOrder: List[String] = []
@@ -1144,7 +1160,14 @@ fun TryBuildLmodIncrementalImpl(
 			if f.sourcePath == "" {
 				return .Fallback
 			}
-			if !sem.MatchesFileWhenAttrs(f.fileAttrs, f.modAlias, spec.OsName(), spec.ArchName()) {
+			if !sem.MatchesFileWhenAttrsWithMode(
+					f.fileAttrs,
+					f.modAlias,
+					spec.OsName(),
+					spec.ArchName(),
+					effBuildMode,
+					isBareBuild,
+				) {
 				continue
 			}
 			if !aliasToIdx.Has(f.modAlias) {
@@ -1430,10 +1453,10 @@ fun TryBuildLmodIncrementalImpl(
 	// Branch cleanly for IR-module targets (`wasm32` / `js`) using `.lmir` caches + O(N) IR link
 	if isIrModArch {
 		let rtErrs: List[diag.Diagnostic] = []
-		let rtIrObjOpt = backend.LoadOrBuildIrRuntimeLmod(rtFilePaths, rtRoot, spec, rtErrs)
+		let rtIrObjOpt = backend.LoadOrBuildIrRuntimeLmod(rtFilePaths, rtRoot, spec, effSess, rtErrs)
 		if rtErrs.Len() > 0 {
 			for e in rtErrs {
-				PrintRichDiag(e, [])
+				PrintRichDiagTo(ds, e, [])
 			}
 			return .DoneErr
 		}
@@ -1510,12 +1533,12 @@ fun TryBuildLmodIncrementalImpl(
 				for pi < nd.activePaths.Len() {
 					let slot = slots[pi]
 					if slot.srcEmpty {
-						PrintRichDiag(diag.NewDiag(.PKG009, "empty or unreadable file " + nd.activePaths[pi]), [])
+						PrintRichDiagTo(ds, diag.NewDiag(.PKG009, "empty or unreadable file " + nd.activePaths[pi]), [])
 						return .DoneErr
 					}
 					if slot.res.errors.Len() > 0 {
 						for err in slot.res.errors {
-							PrintRichDiag(err.WithFile(nd.activePaths[pi]), [])
+							PrintRichDiagTo(ds, err.WithFile(nd.activePaths[pi]), [])
 						}
 						return .DoneErr
 					}
@@ -1715,6 +1738,7 @@ fun TryBuildLmodIncrementalImpl(
 								testMode,
 								benchMode,
 								testFilter,
+								effSess,
 							)
 							if prog.errors.Len() > 0 {
 								for pe in prog.errors {
@@ -1794,7 +1818,7 @@ fun TryBuildLmodIncrementalImpl(
 				if modErrs[i].Len() > 0 {
 					anyErr = true
 					for err in modErrs[i] {
-						PrintRichDiag(err, parsedModFiles[i])
+						PrintRichDiagTo(ds, err, parsedModFiles[i])
 					}
 				}
 				i += 1
@@ -1834,10 +1858,10 @@ fun TryBuildLmodIncrementalImpl(
 			}
 		}
 		let linkErrs: List[diag.Diagnostic] = []
-		_ = backend.LinkIrLmodObjsToOutput(.Some(rtIrObj), finalMods, spec, curOut, linkErrs)
+		_ = backend.LinkIrLmodObjsToOutput(.Some(rtIrObj), finalMods, spec, curOut, effSess, linkErrs)
 		if linkErrs.Len() > 0 {
 			for le in linkErrs {
-				PrintRichDiag(le, [])
+				PrintRichDiagTo(ds, le, [])
 			}
 			return .DoneErr
 		}
@@ -1882,10 +1906,20 @@ fun TryBuildLmodIncrementalImpl(
 
 	// Step 3: Load precompiled runtime.lmod (no runtime parsing on warm hit!)
 	let rtErrs: List[diag.Diagnostic] = []
-	let rtObjOpt = backend.LoadOrBuildRuntimeLmod([], rtFilePaths, rtRoot, spec, false, false, wantLinuxSyscall, rtErrs)
+	let rtObjOpt = backend.LoadOrBuildRuntimeLmod(
+		[],
+		rtFilePaths,
+		rtRoot,
+		spec,
+		false,
+		false,
+		wantLinuxSyscall,
+		effSess,
+		rtErrs,
+	)
 	if rtErrs.Len() > 0 {
 		for e in rtErrs {
-			PrintRichDiag(e, [])
+			PrintRichDiagTo(ds, e, [])
 		}
 		return .DoneErr
 	}
@@ -1965,12 +1999,12 @@ fun TryBuildLmodIncrementalImpl(
 			for pi < nd.activePaths.Len() {
 				let slot = slots[pi]
 				if slot.srcEmpty {
-					PrintRichDiag(diag.NewDiag(.PKG009, "empty or unreadable file " + nd.activePaths[pi]), [])
+					PrintRichDiagTo(ds, diag.NewDiag(.PKG009, "empty or unreadable file " + nd.activePaths[pi]), [])
 					return .DoneErr
 				}
 				if slot.res.errors.Len() > 0 {
 					for err in slot.res.errors {
-						PrintRichDiag(err.WithFile(nd.activePaths[pi]), [])
+						PrintRichDiagTo(ds, err.WithFile(nd.activePaths[pi]), [])
 					}
 					return .DoneErr
 				}
@@ -2226,6 +2260,7 @@ fun TryBuildLmodIncrementalImpl(
 							testMode,
 							benchMode,
 							testFilter,
+							effSess,
 						)
 						if prog.errors.Len() > 0 {
 							for pe in prog.errors {
@@ -2319,7 +2354,7 @@ fun TryBuildLmodIncrementalImpl(
 			if modErrs[i].Len() > 0 {
 				anyErr = true
 				for err in modErrs[i] {
-					PrintRichDiag(err, parsedModFiles[i])
+					PrintRichDiagTo(ds, err, parsedModFiles[i])
 				}
 			}
 			i += 1
@@ -2365,10 +2400,21 @@ fun TryBuildLmodIncrementalImpl(
 	}
 
 	let linkErrs: List[diag.Diagnostic] = []
-	_ = backend.LinkLmodObjsToExe(.Some(rtObj), finalMods, spec, curOut, false, false, false, useLinuxSyscall, linkErrs)
+	_ = backend.LinkLmodObjsToExe(
+		.Some(rtObj),
+		finalMods,
+		spec,
+		curOut,
+		false,
+		false,
+		false,
+		useLinuxSyscall,
+		effSess,
+		linkErrs,
+	)
 	if linkErrs.Len() > 0 {
 		for le in linkErrs {
-			PrintRichDiag(le, [])
+			PrintRichDiagTo(ds, le, [])
 		}
 		return .DoneErr
 	}
