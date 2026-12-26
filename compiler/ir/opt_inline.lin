@@ -1,4 +1,5 @@
 import core.atomic
+import sem
 import std.runtime
 
 fun IrMapInlineVReg(vMap: List[I64], v: I64) -> I64 {
@@ -376,7 +377,8 @@ fun RunInlineSmallLeafPass(
 	maxTotalVregs: I64
 ) {
 	let n = funcs.Len()
-	if n < 32 {
+	let maxW = sem.InnerWorkerLimit()
+	if maxW <= 1 || n < 32 {
 		var fi = 0
 		for fi < n {
 			if InlineSmallLeafIntoCaller(funcs[fi], funcs, leafMap, maxCallerVregs, maxTotalVregs) {
@@ -386,8 +388,6 @@ fun RunInlineSmallLeafPass(
 		}
 		return
 	}
-	let mp = runtime.MaxProcs()
-	let maxW = if mp < 1 { 1 } else { mp }
 	let nWorkers = if n < maxW { n } else { maxW }
 	let nextIdx = box atomic.I64.New(0)
 	let tasks: List[Task[I64]] = []
@@ -413,7 +413,7 @@ fun RunInlineSmallLeafPass(
 	}
 }
 
-fun InlineSmallLeafFuncs(prog: ^IrProgram, optMode: IrOptMode) {
+fun InlineSmallLeafFuncs(prog: ^IrProgram, optMode: IrOptMode) -> Bool {
 	let isSpeed = match optMode {
 		.Speed => true
 		_ => false
@@ -431,7 +431,7 @@ fun InlineSmallLeafFuncs(prog: ^IrProgram, optMode: IrOptMode) {
 		fi += 1
 	}
 	if leafMap.Len() == 0 {
-		return
+		return false
 	}
 
 	// A caller that inlines a call cannot itself be in this round's leaf set.
@@ -445,8 +445,12 @@ fun InlineSmallLeafFuncs(prog: ^IrProgram, optMode: IrOptMode) {
 		}
 		fi += 1
 	}
+	if changed.Len() == 0 {
+		return false
+	}
 	let allowSimd32 = prog.targetArch == "x86_64" && (GetCpuBaselineMaskForArch("x86_64") & 0xFFu64) == 0xFFu64
 	OptimizeIrFuncsParallel(changed, allowSimd32)
+	true
 }
 
 fun IrIsInlineableSmall(fn: ^IrFunc) -> Bool {
@@ -659,7 +663,17 @@ pub fun IsInlineReport() -> Bool {
 	unsafe gInlineReport
 }
 
-fun InlineSmallMultiBlockFuncs(prog: ^IrProgram, optMode: IrOptMode) {
+fun IrMarkLoopSpan(inLoop: List[Bool], t: I64, cur: I64, nOrigBlks: I64) {
+	if t >= 0 && t <= cur && cur < nOrigBlks {
+		var lk = t
+		for lk <= cur {
+			inLoop[lk] = true
+			lk += 1
+		}
+	}
+}
+
+fun InlineSmallMultiBlockFuncs(prog: ^IrProgram, optMode: IrOptMode) -> Bool {
 	let isSpeed = match optMode {
 		.Speed => true
 		_ => false
@@ -669,20 +683,9 @@ fun InlineSmallMultiBlockFuncs(prog: ^IrProgram, optMode: IrOptMode) {
 		_ => false
 	}
 	let reportInline = IsInlineReport()
-	let baseRounds = if isSpeed {
-		3
-	} else if isSize {
-		1
-	} else {
-		2
-	}
-	let maxRounds = if isSpeed {
-		6
-	} else if isSize {
-		1
-	} else {
-		5
-	}
+	let baseRounds = if isSpeed { 3 } else { 1 }
+	let maxRounds = if isSpeed { 6 } else { 1 }
+	var anyInlinedAll = false
 	var round = 0
 	let timing = IsTimingsMode() && prog.funcs.Len() > 200
 	for round < maxRounds {
@@ -747,7 +750,7 @@ fun InlineSmallMultiBlockFuncs(prog: ^IrProgram, optMode: IrOptMode) {
 			fi += 1
 		}
 		if candMap.Len() == 0 {
-			return
+			return anyInlinedAll
 		}
 
 		var anyInlined = false
@@ -760,10 +763,31 @@ fun InlineSmallMultiBlockFuncs(prog: ^IrProgram, optMode: IrOptMode) {
 			if !caller.isBodyLowered || caller.vregs.Len() > maxCallerVregs || caller.blocks.Len() > maxCallerBlks {
 				continue
 			}
+			// Fast pre-check: skip allocating loop metadata for callers with zero candidate calls
+			var hasCandCall = false
+			for pblk in caller.blocks {
+				for pinst in pblk.insts {
+					match pinst {
+						.CallDirect(_, sym, _, _, _) => {
+							if sym != caller.name && candMap.Has(sym) {
+								hasCandCall = true
+								break
+							}
+						}
+						_ => {}
+					}
+				}
+				if hasCandCall {
+					break
+				}
+			}
+			if !hasCandCall {
+				continue
+			}
 			let isLargeCaller = caller.blocks.Len() > 250 || caller.vregs.Len() > 3500
 			// Mark blocks inside natural loop backedge spans [target..src] so hot loop call sites get dedicated budget
-			var inLoop: List[Bool] = []
 			let nOrigBlks = caller.blocks.Len()
+			var inLoop: List[Bool] = List[Bool].WithCapacity(nOrigBlks)
 			var lbi = 0
 			for lbi < nOrigBlks {
 				inLoop.Push(false)
@@ -771,26 +795,17 @@ fun InlineSmallMultiBlockFuncs(prog: ^IrProgram, optMode: IrOptMode) {
 			}
 			lbi = 0
 			for lbi < nOrigBlks {
-				let markSpan = (t: I64, cur: I64) => {
-					if t >= 0 && t <= cur && cur < nOrigBlks {
-						var lk = t
-						for lk <= cur {
-							inLoop[lk] = true
-							lk += 1
-						}
-					}
-				}
 				match caller.blocks[lbi].term {
-					.Br(t) => markSpan(t, lbi)
+					.Br(t) => IrMarkLoopSpan(inLoop, t, lbi, nOrigBlks)
 					.CondBr(_, tb, eb) => {
-						markSpan(tb, lbi)
-						markSpan(eb, lbi)
+						IrMarkLoopSpan(inLoop, tb, lbi, nOrigBlks)
+						IrMarkLoopSpan(inLoop, eb, lbi, nOrigBlks)
 					}
 					.Switch(_, _, cbs, db) => {
 						for cb in cbs {
-							markSpan(cb, lbi)
+							IrMarkLoopSpan(inLoop, cb, lbi, nOrigBlks)
 						}
-						markSpan(db, lbi)
+						IrMarkLoopSpan(inLoop, db, lbi, nOrigBlks)
 					}
 					_ => {}
 				}
@@ -1232,6 +1247,7 @@ fun InlineSmallMultiBlockFuncs(prog: ^IrProgram, optMode: IrOptMode) {
 			}
 			break
 		}
+		anyInlinedAll = true
 		OptimizeIrFuncsParallel(
 			changed,
 			prog.targetArch == "x86_64" && (GetCpuBaselineMaskForArch("x86_64") & 0xFFu64) == 0xFFu64
@@ -1299,4 +1315,5 @@ fun InlineSmallMultiBlockFuncs(prog: ^IrProgram, optMode: IrOptMode) {
 			}
 		}
 	}
+	anyInlinedAll
 }
