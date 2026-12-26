@@ -1,0 +1,449 @@
+@file:When(BuildTarget.HAS_THREADS)
+
+import ir
+
+/// Architecture-independent IR liveness and local stack-slot provenance summary for a single function.
+/// Shared across x64, arm64, rv64, and la64 frame/register planners so adding a new `IrInst` only
+/// requires updating one place.
+pub struct NatFuncLiveness {
+	pub vStarts: List[I64]
+	pub vEnds: List[I64]
+	pub vFirstDef: List[I64]
+	pub blkStartPos: List[I64]
+	pub blkEndPos: List[I64]
+	pub backStarts: List[I64]
+	pub backEnds: List[I64]
+	pub slotUsed: List[Bool]
+	pub slotAddrCnt: List[I64]
+	pub slotStarts: List[I64]
+	pub slotEnds: List[I64]
+	pub slotFullLife: List[Bool]
+	pub vregSlot: List[I64]
+	pub vregNotGcBase: List[Bool]
+	pub varParamAddrVRegs: List[Bool]
+	pub totalPos: I64
+}
+
+/// Computes vreg/slot live intervals, slot-address provenance, backward loop edges, and optional
+/// loop back-edge vreg interval extension for `fn`.
+///
+/// - `conservativeCallEscape`: when `true`, any `.Ptr` arg (or any `CallExtern` arg) forces its
+///   backing slot to full-function lifetime; when `false`, only calls whose return type can alias
+///   a passed pointer (`.Ptr` or `.Aggregate(_)`) trigger full-function slot escape.
+/// - `extendVRegsForBackEdges`: when `true`, extends `vStarts`/`vEnds` to a fixed point across all
+///   detected backward CFG edges.
+pub fun NatComputeFuncLiveness(
+	fn: ^ir.IrFunc,
+	conservativeCallEscape: Bool,
+	extendVRegsForBackEdges: Bool
+) -> NatFuncLiveness {
+	let nv = fn.vregs.Len()
+	let nSlots = fn.slots.Len()
+
+	let vStarts: List[I64] = List[I64].WithCapacity(nv)
+	let vEnds: List[I64] = List[I64].WithCapacity(nv)
+	let vFirstDef: List[I64] = List[I64].WithCapacity(nv)
+	let vregSlot: List[I64] = List[I64].WithCapacity(nv)
+	let vregNotGcBase: List[Bool] = List[Bool].WithCapacity(nv)
+	let varParamAddrVRegs: List[Bool] = List[Bool].WithCapacity(nv)
+	var vi = 0
+	for vi < nv {
+		vStarts.Push(-1)
+		vEnds.Push(-1)
+		vFirstDef.Push(-1)
+		vregSlot.Push(-1)
+		vregNotGcBase.Push(false)
+		varParamAddrVRegs.Push(false)
+		vi += 1
+	}
+
+	let slotUsed: List[Bool] = List[Bool].WithCapacity(nSlots)
+	let slotAddrCnt: List[I64] = List[I64].WithCapacity(nSlots)
+	let slotStarts: List[I64] = List[I64].WithCapacity(nSlots)
+	let slotEnds: List[I64] = List[I64].WithCapacity(nSlots)
+	let slotFullLife: List[Bool] = List[Bool].WithCapacity(nSlots)
+	var si = 0
+	for si < nSlots {
+		slotUsed.Push(false)
+		slotAddrCnt.Push(0)
+		slotStarts.Push(-1)
+		slotEnds.Push(-1)
+		let slInit = fn.slots[si]
+		slotFullLife.Push(slInit.isPinned || slInit.isVarParam)
+		si += 1
+	}
+	for prm in fn.params {
+		if prm.slotId >= 0 && prm.slotId < nSlots {
+			slotUsed[prm.slotId] = true
+			slotAddrCnt[prm.slotId] = 2
+			slotFullLife[prm.slotId] = true
+		}
+	}
+
+	let blkStartPos: List[I64] = List[I64].WithCapacity(fn.blocks.Len())
+	let blkEndPos: List[I64] = List[I64].WithCapacity(fn.blocks.Len())
+	var pos = 0
+	for blk in fn.blocks {
+		blkStartPos.Push(pos)
+		for inst in blk.insts {
+			let defV = ir.IrInstDefVReg(inst)
+			if defV >= 0 && defV < nv && vFirstDef[defV] < 0 {
+				vFirstDef[defV] = pos
+			}
+			match inst {
+				.ConstInt(d, _, _) | .ConstFloat(d, _, _) | .ConstBool(d, _) |
+					.ConstStr(d, _, _) | .ConstSliceBytes(d, _, _) | .ConstNull(d, _) |
+					.ZeroMem(d, _) | .GcAlloc(d, _, _) | .DeferMark(d) => {
+					RecordIntervalUse(vStarts, vEnds, d, pos)
+				}
+				.SlotAddr(d, sid) => {
+					RecordIntervalUse(vStarts, vEnds, d, pos)
+					if sid >= 0 && sid < nSlots {
+						slotUsed[sid] = true
+						slotAddrCnt[sid] = slotAddrCnt[sid] + 1
+						RecordIntervalUse(slotStarts, slotEnds, sid, pos)
+						_ = NatMergeVRegSlot(vregSlot, slotFullLife, d, sid)
+					}
+					if d >= 0 && d < nv {
+						vregNotGcBase[d] = true
+						if sid >= 0 && sid < nSlots && fn.slots[sid].isVarParam {
+							varParamAddrVRegs[d] = true
+						}
+					}
+				}
+				.GlobalAddr(d, _) | .FuncAddr(d, _) => {
+					RecordIntervalUse(vStarts, vEnds, d, pos)
+					if d >= 0 && d < nv {
+						vregNotGcBase[d] = true
+					}
+				}
+				.FieldAddr(d, b, _) => {
+					RecordIntervalUse(vStarts, vEnds, b, pos)
+					RecordIntervalUse(vStarts, vEnds, d, pos)
+					if d >= 0 && d < nv {
+						vregNotGcBase[d] = true
+					}
+				}
+				.IndexAddr(d, b, ix, _) => {
+					RecordIntervalUse(vStarts, vEnds, b, pos)
+					RecordIntervalUse(vStarts, vEnds, ix, pos)
+					RecordIntervalUse(vStarts, vEnds, d, pos)
+					if d >= 0 && d < nv {
+						vregNotGcBase[d] = true
+					}
+				}
+				.Load(d, a, _, _, _) | .GcLoad(d, a, _, _, _) | .RawLoad(d, a, _, _, _) => {
+					RecordIntervalUse(vStarts, vEnds, a, pos)
+					RecordIntervalUse(vStarts, vEnds, d, pos)
+				}
+				.Store(a, _, s, _, _) | .GcStore(a, _, s, _, _) | .RawStore(a, _, s, _, _) => {
+					RecordIntervalUse(vStarts, vEnds, a, pos)
+					RecordIntervalUse(vStarts, vEnds, s, pos)
+				}
+				.CopyMem(d, s, _) => {
+					RecordIntervalUse(vStarts, vEnds, d, pos)
+					RecordIntervalUse(vStarts, vEnds, s, pos)
+				}
+				.BinOp(d, _, l, r, _) | .Cmp(d, _, l, r, _) => {
+					RecordIntervalUse(vStarts, vEnds, l, pos)
+					RecordIntervalUse(vStarts, vEnds, r, pos)
+					RecordIntervalUse(vStarts, vEnds, d, pos)
+				}
+				.UnaryOp(d, _, s, _) | .Cast(d, s, _, _) | .Move(d, s, _, _) |
+					.MakeClosure(d, _, s) | .MakeDynBox(d, s, _) | .DynIsType(d, s, _) |
+					.DynDowncast(d, s, _, _, _) | .RecoverCall(d, _, s, _, _) => {
+					RecordIntervalUse(vStarts, vEnds, s, pos)
+					RecordIntervalUse(vStarts, vEnds, d, pos)
+				}
+				.CallDirect(d, _, args, _, _) | .CallExtern(d, _, _, args, _, _, _, _) => {
+					for a in args {
+						RecordIntervalUse(vStarts, vEnds, a, pos)
+					}
+					RecordIntervalUse(vStarts, vEnds, d, pos)
+				}
+				.CallIndirect(d, fv, args, _, _, _) | .CallDyn(d, fv, _, args, _, _) => {
+					RecordIntervalUse(vStarts, vEnds, fv, pos)
+					for a in args {
+						RecordIntervalUse(vStarts, vEnds, a, pos)
+					}
+					RecordIntervalUse(vStarts, vEnds, d, pos)
+				}
+				.PinEnter(r) | .PinExit(r) | .DeferPush(_, r, _) | .DeferRunUntil(r) | .Panic(r) => {
+					RecordIntervalUse(vStarts, vEnds, r, pos)
+				}
+				.AtomicOp(d, _, p, v, ex, _) => {
+					RecordIntervalUse(vStarts, vEnds, p, pos)
+					RecordIntervalUse(vStarts, vEnds, v, pos)
+					RecordIntervalUse(vStarts, vEnds, ex, pos)
+					RecordIntervalUse(vStarts, vEnds, d, pos)
+				}
+				.InlineAsm(_, ops, _, _) => {
+					for op in ops {
+						if op.vreg >= 0 {
+							RecordIntervalUse(vStarts, vEnds, op.vreg, pos)
+						}
+						if op.outVreg >= 0 {
+							RecordIntervalUse(vStarts, vEnds, op.outVreg, pos)
+						}
+					}
+				}
+				_ => {}
+			}
+			pos += 1
+		}
+		match blk.term {
+			.CondBr(c, _, _) => RecordIntervalUse(vStarts, vEnds, c, pos)
+			.Switch(v, _, _, _) => RecordIntervalUse(vStarts, vEnds, v, pos)
+			.Ret(hv, v) => {
+				if hv {
+					RecordIntervalUse(vStarts, vEnds, v, pos)
+				}
+			}
+			_ => {}
+		}
+		blkEndPos.Push(pos)
+		pos += 1
+	}
+
+	// Pass 2: Propagate slot-address provenance and non-GC-base / var-param address flags
+	var propChanged = true
+	for propChanged {
+		propChanged = false
+		for blk in fn.blocks {
+			for inst in blk.insts {
+				match inst {
+					.Load(d, a, _, _, _) => {
+						if d >= 0 && d < nv && a >= 0 && a < nv && varParamAddrVRegs[a] && !vregNotGcBase[d] {
+							vregNotGcBase[d] = true
+							propChanged = true
+						}
+					}
+					.Move(d, s, _, _) | .Cast(d, s, _, _) => {
+						if d >= 0 && d < nv && s >= 0 && s < nv {
+							if varParamAddrVRegs[s] && !varParamAddrVRegs[d] {
+								varParamAddrVRegs[d] = true
+								propChanged = true
+							}
+							if vregNotGcBase[s] && !vregNotGcBase[d] {
+								vregNotGcBase[d] = true
+								propChanged = true
+							}
+							if NatMergeVRegSlot(vregSlot, slotFullLife, d, vregSlot[s]) {
+								propChanged = true
+							}
+						}
+					}
+					.FieldAddr(d, b, _) | .IndexAddr(d, b, _, _) => {
+						if d >= 0 && d < nv && b >= 0 && b < nv {
+							if NatMergeVRegSlot(vregSlot, slotFullLife, d, vregSlot[b]) {
+								propChanged = true
+							}
+						}
+					}
+					_ => {}
+				}
+			}
+		}
+	}
+
+	// Pass 3: Touch local slot live intervals at all memory/call/escape uses
+	var spos = 0
+	for blk in fn.blocks {
+		for inst in blk.insts {
+			match inst {
+				.Load(_, a, _, _, _) | .GcLoad(_, a, _, _, _) | .RawLoad(_, a, _, _, _) |
+					.ZeroMem(a, _) | .FieldAddr(_, a, _) | .UnaryOp(_, _, a, _) |
+					.Cast(_, a, _, _) | .Move(_, a, _, _) | .PinEnter(a) | .PinExit(a) |
+					.RecoverCall(_, _, a, _, _) => {
+					NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, a, spos, false)
+				}
+				.Store(a, _, s, _, _) | .GcStore(a, _, s, _, _) | .RawStore(a, _, s, _, _) => {
+					NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, a, spos, false)
+					NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, s, spos, true)
+				}
+				.CopyMem(a, b, _) | .IndexAddr(_, a, b, _) | .BinOp(_, _, a, b, _) | .Cmp(_, _, a, b, _) => {
+					NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, a, spos, false)
+					NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, b, spos, false)
+				}
+				.CallDirect(d, _, args, rk, _) => {
+					let retMayAlias = conservativeCallEscape ||
+						(d >= 0 &&
+						(match rk {
+						.Ptr => true
+						.Aggregate(_) => true
+						_ => false
+					}))
+					for a in args {
+						let esc = retMayAlias && a >= 0 && a < nv &&
+							(match fn.vregs[a].kind {
+							.Ptr => true
+							_ => false
+						})
+						NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, a, spos, esc)
+					}
+				}
+				.CallExtern(d, _, _, args, _, rk, _, _) => {
+					let retMayAlias = d >= 0 &&
+						(match rk {
+						.Ptr => true
+						.Aggregate(_) => true
+						_ => false
+					})
+					for a in args {
+						let esc = conservativeCallEscape ||
+							(retMayAlias && a >= 0 && a < nv &&
+							(match fn.vregs[a].kind {
+							.Ptr => true
+							_ => false
+						}))
+						NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, a, spos, esc)
+					}
+				}
+				.CallIndirect(d, fp, args, rk, _, isCFunc) => {
+					let retMayAlias = conservativeCallEscape ||
+						(d >= 0 &&
+						(match rk {
+						.Ptr => true
+						.Aggregate(_) => true
+						_ => false
+					}))
+					NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, fp, spos, false)
+					for a in args {
+						let esc = (conservativeCallEscape && isCFunc) ||
+							(retMayAlias && a >= 0 && a < nv &&
+							(match fn.vregs[a].kind {
+							.Ptr => true
+							_ => false
+						}))
+						NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, a, spos, esc)
+					}
+				}
+				.CallDyn(d, fat, _, args, rk, _) => {
+					let retMayAlias = conservativeCallEscape ||
+						(d >= 0 &&
+						(match rk {
+						.Ptr => true
+						.Aggregate(_) => true
+						_ => false
+					}))
+					NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, fat, spos, false)
+					for a in args {
+						let esc = retMayAlias && a >= 0 && a < nv &&
+							(match fn.vregs[a].kind {
+							.Ptr => true
+							_ => false
+						})
+						NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, a, spos, esc)
+					}
+				}
+				.DeferPush(_, envR, _) => {
+					NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, envR, spos, true)
+				}
+				.AtomicOp(_, _, p, v, ex, _) => {
+					NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, p, spos, false)
+					NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, v, spos, false)
+					NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, ex, spos, false)
+				}
+				_ => {}
+			}
+			spos += 1
+		}
+		match blk.term {
+			.CondBr(c, _, _) => NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, c, spos, false)
+			.Switch(v, _, _, _) => NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, v, spos, false)
+			.Ret(hv, v) => {
+				if hv {
+					NatTouchSlotVReg(vregSlot, slotStarts, slotEnds, slotFullLife, v, spos, true)
+				}
+			}
+			_ => {}
+		}
+		spos += 1
+	}
+
+	// Pass 4: Collect backward CFG edges and optionally extend vreg intervals to fixed point
+	let backStarts: List[I64] = []
+	let backEnds: List[I64] = []
+	var bbi = 0
+	for bbi < fn.blocks.Len() {
+		let bEnd = blkEndPos[bbi]
+		let targets: List[I64] = []
+		match fn.blocks[bbi].term {
+			.Br(t) => targets.Push(t)
+			.CondBr(_, t1, t2) => {
+				targets.Push(t1)
+				targets.Push(t2)
+			}
+			.Switch(_, _, ts, dB) => {
+				for t in ts {
+					targets.Push(t)
+				}
+				targets.Push(dB)
+			}
+			_ => {}
+		}
+		for t in targets {
+			if t >= 0 && t < blkStartPos.Len() && blkStartPos[t] <= bEnd {
+				backStarts.Push(blkStartPos[t])
+				backEnds.Push(bEnd)
+			}
+		}
+		bbi += 1
+	}
+
+	if extendVRegsForBackEdges && backStarts.Len() > 0 {
+		let useBeforeDef: List[Bool] = List[Bool].WithCapacity(nv)
+		var k = 0
+		for k < nv {
+			useBeforeDef.Push(vStarts[k] >= 0 && vFirstDef[k] > vStarts[k])
+			k += 1
+		}
+		var vChanged = true
+		for vChanged {
+			vChanged = false
+			var bi = 0
+			for bi < backStarts.Len() {
+				let loopStart = backStarts[bi]
+				let bEnd = backEnds[bi]
+				k = 0
+				for k < nv {
+					if vStarts[k] >= 0 {
+						if vStarts[k] <= loopStart {
+							if vEnds[k] >= loopStart && vEnds[k] < bEnd {
+								vEnds[k] = bEnd
+								vChanged = true
+							}
+						} else if vStarts[k] <= bEnd && useBeforeDef[k] {
+							vStarts[k] = loopStart
+							if vEnds[k] < bEnd {
+								vEnds[k] = bEnd
+							}
+							vChanged = true
+						}
+					}
+					k += 1
+				}
+				bi += 1
+			}
+		}
+	}
+
+	NatFuncLiveness{
+		vStarts: vStarts
+		vEnds: vEnds
+		vFirstDef: vFirstDef
+		blkStartPos: blkStartPos
+		blkEndPos: blkEndPos
+		backStarts: backStarts
+		backEnds: backEnds
+		slotUsed: slotUsed
+		slotAddrCnt: slotAddrCnt
+		slotStarts: slotStarts
+		slotEnds: slotEnds
+		slotFullLife: slotFullLife
+		vregSlot: vregSlot
+		vregNotGcBase: vregNotGcBase
+		varParamAddrVRegs: varParamAddrVRegs
+		totalPos: pos
+	}
+}

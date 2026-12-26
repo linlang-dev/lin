@@ -1,0 +1,1234 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
+
+import core.ffi
+import diag
+import std.testing
+import std.fs
+import syntax
+import sem
+
+@Test
+fun TestRuntimePrerequisitesSemAndIr(t: ^testing.Test) {
+	let ffiParse = syntax.ParseSource(fs.ReadText("core/ffi/ffi.lin").Ok() ?? "")
+	t.Equal(ffiParse.errors.Len(), 0)
+	var ffiFile = ffiParse.file
+	ffiFile.modAlias = "ffi"
+	ffiFile.pkgName = "core"
+	ffiFile.sourcePath = "core/ffi/ffi.lin"
+
+	let atomicParse = syntax.ParseSource(fs.ReadText("core/atomic/atomic.lin").Ok() ?? "")
+	t.Equal(atomicParse.errors.Len(), 0)
+	var atomicFile = atomicParse.file
+	atomicFile.modAlias = "atomic"
+	atomicFile.pkgName = "core"
+	atomicFile.sourcePath = "core/atomic/atomic.lin"
+
+	let src = """
+		import core.atomic
+		import core.ffi
+
+		@ThreadLocal
+		@Export("rt_tls_slot")
+		unsafe var tlsVal: I64 = 10
+
+		unsafe var gCounter: atomic.I64 = atomic.I64.New(0)
+
+		@ReprC
+		struct CbHolder {
+			cb: ffi.CFunc[(I64) -> I64]
+		}
+
+		@NoGC
+		@Export("rt_double")
+		fun DoubleNoGC(x: I64) -> I64 {
+			x * 2
+		}
+
+		@NoGC
+		fun ApplyHolder(h: CbHolder, v: I64) -> I64 {
+			unsafe {
+				let c1 = h.cb.Call(v)
+				let fnPtr = ffi.CFunc.Of(DoubleNoGC)
+				let c2 = fnPtr(v + 1)
+				let prev = gCounter.FetchAdd(1)
+				atomic.Fence()
+				tlsVal += prev
+				c1 + c2 + tlsVal
+			}
+		}
+		"""
+	let parseRes = syntax.ParseSource(src)
+	t.Equal(parseRes.errors.Len(), 0)
+	let files: List[syntax.FileNode] = []
+	files.Push(ffiFile)
+	files.Push(atomicFile)
+	files.Push(parseRes.file)
+	let env = sem.BuildTypeEnv(files)
+	env.CheckAll()
+	if env.errors.Len() > 0 {
+		t.Log("unexpected sem error: " + env.errors[0].FormatPlain())
+	}
+	t.Equal(env.errors.Len(), 0)
+
+	let irNormal = LowerProgramToIR(files, false, false, "", false)
+	t.Equal(irNormal.errors.Len(), 0)
+	t.Assert(irNormal.funcByName.Has("rt_double"), "exported @Export function rt_double in IR")
+	t.Assert(irNormal.globalBySym.Has("rt_tls_slot"), "exported @ThreadLocal global rt_tls_slot in IR")
+
+	let noRtSrc = """
+		import core.ffi
+
+		@ThreadLocal
+		unsafe var tlsTicks: I64 = 1
+
+		unsafe var gSlots: Array[I64, 4] = Array.Zero()
+
+		@Extern("strlen")
+		unsafe fun c_strlen(s: *ffi.CChar) -> ffi.CSize
+
+		@NoGC
+		@Export("rt_raw_calc")
+		fun RawCalc(a: I64, b: I64) -> I64 {
+			unsafe {
+				var slot: Array[I64, 1] = Array.Zero()
+				let p = slot.AsPtr()
+				*p = a / b + tlsTicks + gSlots[0] + (c_strlen(ffi.CStr("ok")) as I64)
+				*p
+			}
+		}
+		"""
+	let nrFiles: List[syntax.FileNode] = []
+	nrFiles.Push(ffiFile)
+	nrFiles.Push(atomicFile)
+	nrFiles.Push(syntax.ParseSource(noRtSrc).file)
+	let nrEnv = sem.BuildTypeEnv(nrFiles)
+	nrEnv.CheckAll()
+	t.Equal(nrEnv.errors.Len(), 0)
+	let irNoRt = LowerProgramToIR(nrFiles, false, false, "", true)
+	t.Equal(irNoRt.errors.Len(), 0)
+	t.Assert(irNoRt.funcByName.Has("rt_raw_calc"), "expected rt_raw_calc in IR")
+
+	// Negative diagnostics
+	let badSrc = """
+		import core.atomic
+		import core.ffi
+
+		@ThreadLocal
+		fun BadTLS() {}
+
+		@Export("bad_gen")
+		fun BadGen[T](x: T) -> T { x }
+
+		@Export("bad_str")
+		fun BadStr(s: String) -> I64 { 0 }
+
+		let gSafeTicks = atomic.I64.New(0)
+		let gBadScalar: I64 = 0
+
+		fun BadCall() {
+			let f = ffi.CFunc.Of(BadStr)
+			_ = f(1)
+			let a = atomic.I64.New(0)
+			a.Store(1)
+			gSafeTicks.Store(2)
+			gSafeTicks = atomic.I64.New(3)
+		}
+		"""
+	let badFiles: List[syntax.FileNode] = []
+	badFiles.Push(ffiFile)
+	badFiles.Push(atomicFile)
+	badFiles.Push(syntax.ParseSource(badSrc).file)
+	let badEnv = sem.BuildTypeEnv(badFiles)
+	badEnv.CheckAll()
+	let joined = StringBuilder.New()
+	for err in badEnv.errors {
+		joined.Append(err.FormatPlain() + "\n")
+	}
+	let jstr = joined.Build()
+	t.Assert(jstr.Contains("SEM046"), "ThreadLocal on fun rejected: " + jstr)
+	t.Assert(jstr.Contains("SEM060"), "Export on generic rejected: " + jstr)
+	t.Assert(jstr.Contains("SEM043"), "Export non-FFI-safe rejected: " + jstr)
+	t.Assert(jstr.Contains("SEM040"), "CFunc call outside unsafe rejected: " + jstr)
+	t.Assert(jstr.Contains("SEM016"), "Global let reassignment rejected: " + jstr)
+	t.Assert(jstr.Contains("SEM047"), "Non-thread-safe global let rejected: " + jstr)
+
+	// Missing std.ffi import must reject bare CFunc / CStr
+	let noImportSrc = """
+		fun NeedFfi() {
+			let f: ?CFunc[(I64) -> I64] = .None
+			_ = f
+			let s = CStr("abc")
+			_ = s
+		}
+		"""
+	let niFiles: List[syntax.FileNode] = []
+	niFiles.Push(syntax.ParseSource(noImportSrc).file)
+	let niEnv = sem.BuildTypeEnv(niFiles)
+	niEnv.CheckAll()
+	let niSb = StringBuilder.New()
+	for er in niEnv.errors {
+		niSb.Append(er.FormatPlain() + "\n")
+	}
+	let niErrs = niSb.Build()
+	t.Assert(
+		niErrs.Contains("error[SEM015]") && niErrs.Contains("CFunc") && niErrs.Contains("CStr"),
+		"expected SEM015 for bare CFunc/CStr without std.ffi: " + niErrs
+	)
+}
+
+@Test
+fun TestReachabilityDcePrunesDeadCode(t: ^testing.Test) {
+	let src = """
+		trait DeadShow {
+			fun Show(self) -> String
+		}
+
+		struct LiveItem {
+			pub v: I64
+		}
+
+		struct DeadItem {
+			pub v: I64
+		}
+
+		def DeadItem: DeadShow {
+			fun Show(self) -> String { "dead" }
+		}
+
+		fun DeadGeneric[T](x: T) -> T { x }
+
+		fun DeadHelper(x: I64) -> I64 { DeadGeneric(x) + 1 }
+
+		fun LiveHelper(item: LiveItem) -> I64 { item.v * 2 }
+
+		fun DeadBoxer() -> String {
+			let d: dyn DeadShow = DeadItem{ v: 1 } as dyn DeadShow
+			d.Show()
+		}
+
+		@Export("kept_export_fn")
+		fun KeptExport(x: I64) -> I64 { x + 3 }
+
+		fun Main() {
+			let item = LiveItem{ v: 21 }
+			Println((LiveHelper(item)).ToString())
+		}
+		"""
+	let parseRes = syntax.ParseSource(src)
+	t.Equal(parseRes.errors.Len(), 0)
+	let files: List[syntax.FileNode] = []
+	files.Push(parseRes.file)
+	let prog = LowerProgramToIR(files, false, false, "", false)
+	t.Equal(prog.errors.Len(), 0)
+	t.Assert(prog.funcByName.Has("lin_fn_Main"), "Main must remain")
+	t.Assert(prog.funcByName.Has("lin_fn_LiveHelper"), "LiveHelper must remain")
+	t.Assert(prog.funcByName.Has("kept_export_fn"), "@Export root must remain")
+	t.Assert(!prog.funcByName.Has("lin_fn_DeadHelper"), "DeadHelper must be pruned")
+	t.Assert(!prog.funcByName.Has("lin_fn_DeadBoxer"), "DeadBoxer must be pruned")
+}
+
+@Test
+fun TestIrOptConstFoldInlineAndUnreachable(t: ^testing.Test) {
+	let src = """
+		fun AddOne(x: I64) -> I64 {
+			x + 1
+		}
+
+		fun Compute(n: I64) -> I64 {
+			let c = (2 + 3) * 4
+			let a = AddOne(n)
+			let b = a * 8 + 0
+			if 10 > 3 {
+				b + c
+			} else {
+				999
+			}
+		}
+
+		pub fun Main() -> I64 {
+			Compute(5)
+		}
+		"""
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0)
+	let files: List[syntax.FileNode] = [pr.file]
+	let irProg = LowerProgramToIR(files, false, false, "", false)
+	t.Equal(irProg.errors.Len(), 0)
+	let vErrs = ValidateIR(irProg)
+	t.Equal(vErrs.Len(), 0)
+
+	var foundCompute = false
+	var hasCallDirect = false
+	var hasShift = false
+	var hasConst20 = false
+	var hasCondBr = false
+	for fn in irProg.funcs {
+		if fn.linName == "Compute" {
+			foundCompute = true
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.CallDirect(_, _, _, _, _) => {
+							hasCallDirect = true
+						}
+						.BinOp(_, op, _, _, _) => {
+							if op == "<<" {
+								hasShift = true
+							}
+						}
+						.ConstInt(_, v, _) => {
+							if v == 20 {
+								hasConst20 = true
+							}
+						}
+						_ => {}
+					}
+				}
+				match blk.term {
+					.CondBr(_, _, _) => {
+						hasCondBr = true
+					}
+					_ => {}
+				}
+			}
+		}
+	}
+	t.Assert(foundCompute, "expected Compute function in IR")
+	t.Assert(!hasCallDirect, "expected AddOne leaf call to be inlined into Compute")
+	t.Assert(hasShift, "expected * 8 to be strength-reduced to << 3")
+	t.Assert(hasConst20, "expected (2 + 3) * 4 to be constant-folded to 20")
+	t.Assert(!hasCondBr, "expected constant 10 > 3 CondBr to be folded to Br")
+}
+
+@Test
+fun TestIrOptAggregateSroaAndOptionFold(t: ^testing.Test) {
+	let src = """
+		@NoGC
+		fun WrapOpt(x: I64) -> ?I64 {
+			.Some(x + 1)
+		}
+
+		@NoGC
+		fun SumOpt(n: I64) -> I64 {
+			var acc: I64 = 0
+			var i: I64 = 0
+			for i < n {
+				match WrapOpt(i) {
+					.Some(v) => { acc += v }
+					.None => {}
+				}
+				i += 1
+			}
+			acc
+		}
+
+		pub fun Main() -> I64 {
+			SumOpt(10)
+		}
+		"""
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0)
+	let files: List[syntax.FileNode] = [pr.file]
+	let irProg = LowerProgramToIR(files, false, false, "", false)
+	t.Equal(irProg.errors.Len(), 0)
+	let vErrs = ValidateIR(irProg)
+	t.Equal(vErrs.Len(), 0)
+
+	var foundSum = false
+	var hasCallDirect = false
+	var hasZeroMem = false
+	var hasAggLoadOrStore = false
+	for fn in irProg.funcs {
+		if fn.linName == "SumOpt" {
+			foundSum = true
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.CallDirect(_, _, _, _, _) => {
+							hasCallDirect = true
+						}
+						.ZeroMem(_, _) => {
+							hasZeroMem = true
+						}
+						.Load(_, _, _, lk, _) => {
+							match lk {
+								.Aggregate(_) => {
+									hasAggLoadOrStore = true
+								}
+								_ => {}
+							}
+						}
+						.Store(_, _, _, sk, _) => {
+							match sk {
+								.Aggregate(_) => {
+									hasAggLoadOrStore = true
+								}
+								_ => {}
+							}
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+	}
+	t.Assert(foundSum, "expected SumOpt function in IR")
+	t.Assert(!hasCallDirect, "expected WrapOpt to be inlined into SumOpt")
+	t.Assert(!hasZeroMem, "expected SROA to eliminate Option ZeroMem in SumOpt")
+	t.Assert(!hasAggLoadOrStore, "expected SROA to eliminate aggregate Load/Store in SumOpt")
+
+	// Verify --opt=none skips IR optimization & inlining cleanly
+	t.Assert(
+		match ParseOptMode("default") {
+			.Some(.Default) => true
+			_ => false
+		},
+		"parse default"
+	)
+	t.Assert(
+		match ParseOptMode("speed") {
+			.Some(.Speed) => true
+			_ => false
+		},
+		"parse speed"
+	)
+	t.Assert(
+		match ParseOptMode("size") {
+			.Some(.Size) => true
+			_ => false
+		},
+		"parse size"
+	)
+	t.Assert(
+		match ParseOptMode("none") {
+			.Some(.None) => true
+			_ => false
+		},
+		"parse none"
+	)
+	t.Assert(
+		match ParseOptMode("release") {
+			.None => true
+			_ => false
+		},
+		"reject release"
+	)
+	SetOptMode(.None)
+	let irNone = LowerProgramToIR(files, false, false, "", false)
+	SetOptMode(.Default)
+	var noneHasCall = false
+	for fn in irNone.funcs {
+		if fn.linName == "SumOpt" {
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.CallDirect(_, _, _, _, _) => {
+							noneHasCall = true
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+	}
+	t.Assert(noneHasCall, "expected --opt=none to keep WrapOpt CallDirect uninlined")
+}
+
+@Test
+fun TestIrOptBceAndLicm(t: ^testing.Test) {
+	let src = """
+		fun SumList(xs: List[I64]) -> I64 {
+			var acc: I64 = 0
+			var i: I64 = 0
+			for i < xs.Len() {
+				acc += xs[i]
+				i += 1
+			}
+			acc
+		}
+
+		fun FixedZero(x: I64) -> I64 {
+			var buf: Array[I64, 8] = Array.Zero()
+			buf[0] = x
+			buf[0]
+		}
+
+		pub fun Main() -> I64 {
+			let xs: List[I64] = [1, 2, 3, 4]
+			SumList(xs) + FixedZero(5)
+		}
+		"""
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0)
+	let files: List[syntax.FileNode] = [pr.file]
+	let irProg = LowerProgramToIR(files, false, false, "", false)
+	t.Equal(irProg.errors.Len(), 0)
+	let vErrs = ValidateIR(irProg)
+	t.Equal(vErrs.Len(), 0)
+
+	var foundSum = false
+	var sumHasBoundsCheck = false
+	var lenInEntryBlock = false
+	var foundFixed = false
+	var fixedHasBoundsCheck = false
+	for fn in irProg.funcs {
+		if fn.linName == "SumList" {
+			foundSum = true
+			var bi = 0
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.CallDirect(_, sym, _, _, _) => {
+							if sym == "lin_list_check_bounds" {
+								sumHasBoundsCheck = true
+							}
+							if sym == "lin_list_len" && bi == 0 {
+								lenInEntryBlock = true
+							}
+						}
+						_ => {}
+					}
+				}
+				bi += 1
+			}
+		} else if fn.linName == "FixedZero" {
+			foundFixed = true
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.CallDirect(_, sym, _, _, _) => {
+							if sym == "lin_list_check_bounds" {
+								fixedHasBoundsCheck = true
+							}
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+	}
+	t.Assert(foundSum, "expected SumList in IR")
+	t.Assert(!sumHasBoundsCheck, "expected BCE to eliminate loop bounds check in SumList")
+	t.Assert(lenInEntryBlock, "expected LICM to hoist lin_list_len into loop preheader")
+	t.Assert(foundFixed, "expected FixedZero in IR")
+	t.Assert(!fixedHasBoundsCheck, "expected BCE to eliminate constant-index Array bounds check")
+}
+
+@Test
+fun TestIrOptInlineAggLvnAndLicm(t: ^testing.Test) {
+	let src = """
+		struct Handle { pub id: I64 }
+		struct Vec2 { pub x: I64; pub y: I64 }
+
+		@NoGC
+		@Inline
+		fun L0(h: Handle) -> I64 { h.id + 1 }
+
+		@NoGC
+		@Inline
+		fun L1(h: Handle) -> I64 { L0(h) + 2 }
+
+		@NoGC
+		@Inline
+		fun L2(h: Handle) -> I64 { L1(h) + 3 }
+
+		@NoGC
+		@Inline
+		fun L3(h: Handle) -> I64 { L2(h) + 4 }
+
+		@NoGC
+		fun DeepHandleCall(h: Handle) -> I64 {
+			L3(h)
+		}
+
+		@NoGC
+		@Inline
+		fun GetHandle(ok: Bool, h: Handle) -> ?Handle {
+			if ok { .Some(h) } else { .None }
+		}
+
+		@NoGC
+		fun UnpackHandle(ok: Bool, h: Handle) -> I64 {
+			match GetHandle(ok, h) {
+				.Some(v) => v.id
+				.None => 0
+			}
+		}
+
+		@NoGC
+		fun DupFieldLoad(p: ^Vec2) -> I64 {
+			p.x + p.x
+		}
+
+		@NoGC
+		fun WriteLoopWithParam(dst: ^Vec2, n: I64, scale: I64) -> I64 {
+			var i: I64 = 0
+			for i < n {
+				dst.x = scale + i
+				i += 1
+			}
+			dst.x
+		}
+
+		pub fun Main() -> I64 {
+			let h = Handle{ id: 7 }
+			let v = box Vec2{ x: 3; y: 4 }
+			DeepHandleCall(h) + UnpackHandle(true, h) + DupFieldLoad(v) + WriteLoopWithParam(v, 5, 10)
+		}
+		"""
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0)
+	let files: List[syntax.FileNode] = [pr.file]
+	let irProg = LowerProgramToIR(files, false, false, "", false)
+	t.Equal(irProg.errors.Len(), 0)
+	let vErrs = ValidateIR(irProg)
+	t.Equal(vErrs.Len(), 0)
+
+	var foundDeep = false
+	var deepCalls = 0
+	var foundUnpack = false
+	var unpackCalls = 0
+	var unpackAggOps = 0
+	var foundDup = false
+	var dupPtrLoads = 0
+	var foundLoop = false
+	var loopScaleInPre = false
+	for fn in irProg.funcs {
+		if fn.linName == "DeepHandleCall" {
+			foundDeep = true
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.CallDirect(_, _, _, _, _) => {
+							deepCalls += 1
+						}
+						_ => {}
+					}
+				}
+			}
+		} else if fn.linName == "UnpackHandle" {
+			foundUnpack = true
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.CallDirect(_, _, _, _, _) => {
+							unpackCalls += 1
+						}
+						.Load(_, _, _, lk, lsz) => {
+							if lsz > 8 &&
+									(match lk {
+									.Aggregate(_) => true
+									_ => false
+								}) {
+								unpackAggOps += 1
+							}
+						}
+						.Store(_, _, _, sk, ssz) => {
+							if ssz > 8 &&
+									(match sk {
+									.Aggregate(_) => true
+									_ => false
+								}) {
+								unpackAggOps += 1
+							}
+						}
+						_ => {}
+					}
+				}
+			}
+		} else if fn.linName == "DupFieldLoad" {
+			foundDup = true
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.GcLoad(_, _, _, _, _) => {
+							dupPtrLoads += 1
+						}
+						_ => {}
+					}
+				}
+			}
+		} else if fn.linName == "WriteLoopWithParam" {
+			foundLoop = true
+			if fn.blocks.Len() > 0 && fn.params.Len() >= 3 {
+				let scaleSlot = fn.params[2].slotId
+				for inst in fn.blocks[0].insts {
+					match inst {
+						.SlotAddr(_, sid) => {
+							if sid == scaleSlot {
+								loopScaleInPre = true
+							}
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+	}
+	t.Assert(foundDeep && deepCalls == 0, "expected 4-level @Inline Handle wrapper chain to penetrate to 0 calls")
+	t.Assert(foundUnpack && unpackCalls == 0, "expected @Inline ?Handle getter to inline cleanly")
+	t.Assert(
+		unpackAggOps == 0,
+		"expected multi-block ?Handle SROA to eliminate >8B aggregate Load/Store in UnpackHandle"
+	)
+	t.Assert(foundDup && dupPtrLoads <= 1, "expected LVN to eliminate duplicate field load in DupFieldLoad")
+	t.Assert(foundLoop && loopScaleInPre, "expected LICM to hoist read-only param scale out of writing loop")
+}
+
+@Test
+fun TestTailRecDiagnosticsAndOptNoneIR(t: ^testing.Test) {
+	// 1. Valid @TailRec: if-expr, match-expr, explicit return, method, generic
+	let okSrc = """
+		@TailRec
+		fun SumIf(n: I64, acc: I64) -> I64 {
+			if n <= 0 { acc } else { SumIf(n - 1, acc + n) }
+		}
+
+		@TailRec
+		fun SumMatch(n: I64, acc: I64) -> I64 {
+			match n {
+				0 => acc
+				_ => SumMatch(n - 1, acc + n)
+			}
+		}
+
+		struct Counter { step: I64 }
+		def Counter {
+			@TailRec
+			fun CountDown(self, n: I64, acc: I64) -> I64 {
+				if n <= 0 { return acc }
+				self.CountDown(n - self.step, acc + 1)
+			}
+		}
+
+		@TailRec
+		fun LastVal[T](n: I64, v: T) -> T {
+			if n <= 0 { v } else { LastVal[T](n - 1, v) }
+		}
+
+		@TailRec
+		fun WithUnit(u: Unit, n: I64) -> I64 {
+			if n <= 0 { 0 } else { WithUnit(u, n - 1) }
+		}
+
+		pub fun Main() -> I64 {
+			let c = Counter{ step: 1 }
+			SumIf(10, 0) + SumMatch(10, 0) + c.CountDown(10, 0) + LastVal[I64](10, 1) + WithUnit({}, 10)
+		}
+		"""
+	let okPr = syntax.ParseSource(okSrc)
+	t.Assert(okPr.errors.Len() == 0, "okPr: " + diag.JoinDiags(okPr.errors, "\n"))
+	let okEnv = sem.BuildTypeEnv([okPr.file])
+	okEnv.CheckAll()
+	t.Assert(okEnv.errors.Len() == 0, "okEnv: " + diag.JoinDiags(okEnv.errors, "\n"))
+
+	// 2. Non-tail recursive call (1 + Bad(n - 1)) -> SEM066
+	let p1 = syntax.ParseSource("""
+		@TailRec
+		fun Bad(n: I64) -> I64 {
+			if n <= 0 { 0 } else { 1 + Bad(n - 1) }
+		}
+
+		""")
+	t.Assert(p1.errors.Len() == 0)
+	let e1 = sem.BuildTypeEnv([p1.file])
+	e1.CheckAll()
+	t.Assert(diag.JoinDiags(e1.errors, "\n").Contains("SEM066"), "expected SEM066 for non-tail call")
+
+	// 3. No self-call at all -> SEM066
+	let p2 = syntax.ParseSource("@TailRec\nfun NotRec(n: I64) -> I64 { n + 1 }\n")
+	t.Assert(p2.errors.Len() == 0)
+	let e2 = sem.BuildTypeEnv([p2.file])
+	e2.CheckAll()
+	t.Assert(diag.JoinDiags(e2.errors, "\n").Contains("SEM066"), "expected SEM066 for missing self-call")
+
+	// 4. Contains defer -> SEM066
+	let p3 = syntax.ParseSource("""
+		@TailRec
+		fun WithDefer(n: I64) -> I64 {
+			defer { _ = n }
+			if n <= 0 { 0 } else { WithDefer(n - 1) }
+		}
+
+		""")
+	t.Assert(p3.errors.Len() == 0)
+	let e3 = sem.BuildTypeEnv([p3.file])
+	e3.CheckAll()
+	t.Assert(diag.JoinDiags(e3.errors, "\n").Contains("SEM066"), "expected SEM066 for defer in @TailRec")
+
+	// 5. Contains recover -> SEM066
+	let p4 = syntax.ParseSource("""
+		@TailRec
+		fun WithRecover(n: I64) -> I64 {
+			_ = recover { 1 }
+			if n <= 0 { 0 } else { WithRecover(n - 1) }
+		}
+
+		""")
+	t.Assert(p4.errors.Len() == 0)
+	let e4 = sem.BuildTypeEnv([p4.file])
+	e4.CheckAll()
+	t.Assert(diag.JoinDiags(e4.errors, "\n").Contains("SEM066"), "expected SEM066 for recover in @TailRec")
+
+	// 6. Self-call inside fixed block (both tail expr and explicit return) -> SEM066
+	let p5 = syntax.ParseSource("""
+		@TailRec
+		fun WithFixed(s: String, n: I64) -> I64 {
+			if n <= 0 { 0 } else { fixed (s) { WithFixed(s, n - 1) } }
+		}
+
+		""")
+	t.Assert(p5.errors.Len() == 0)
+	let e5 = sem.BuildTypeEnv([p5.file])
+	e5.CheckAll()
+	t.Assert(diag.JoinDiags(e5.errors, "\n").Contains("SEM066"), "expected SEM066 for fixed in @TailRec")
+
+	let p5b = syntax.ParseSource("""
+		@TailRec
+		fun WithFixedRet(s: String, n: I64) -> I64 {
+			if n <= 0 { return 0 }
+			fixed (s) { return WithFixedRet(s, n - 1) }
+		}
+
+		""")
+	t.Assert(p5b.errors.Len() == 0)
+	let e5b = sem.BuildTypeEnv([p5b.file])
+	e5b.CheckAll()
+	t.Assert(diag.JoinDiags(e5b.errors, "\n").Contains("SEM066"), "expected SEM066 for return inside fixed in @TailRec")
+
+	// 7. var parameter on @TailRec -> SEM066
+	let p6 = syntax.ParseSource("""
+		@TailRec
+		fun WithVar(var x: I64, n: I64) -> I64 {
+			if n <= 0 { x } else { x += 1; WithVar(var x, n - 1) }
+		}
+
+		""")
+	t.Assert(p6.errors.Len() == 0)
+	let e6 = sem.BuildTypeEnv([p6.file])
+	e6.CheckAll()
+	t.Assert(diag.JoinDiags(e6.errors, "\n").Contains("SEM066"), "expected SEM066 for var param in @TailRec")
+
+	// 8. Non-tail self-call inside generic def[T] method -> SEM066
+	let p7 = syntax.ParseSource("""
+		struct Box[T] { v: T }
+		def[T] Box[T] {
+			@TailRec
+			fun Bad(self, n: I64) -> I64 {
+				if n <= 0 { 0 } else { 1 + self.Bad(n - 1) }
+			}
+		}
+
+		""")
+	t.Assert(p7.errors.Len() == 0)
+	let e7 = sem.BuildTypeEnv([p7.file])
+	e7.CheckAll()
+	t.Assert(
+		diag.JoinDiags(e7.errors, "\n").Contains("SEM066"),
+		"expected SEM066 for non-tail call in generic def[T] method"
+	)
+
+	// 9. Verify @TailRec eliminates self-calls in IR even under --opt=none
+	let prevOpt = GetOptMode()
+	SetOptMode(.None)
+	let prog = LowerProgramToIRForTarget([okPr.file], false, false, "", true, "linux", "x86_64")
+	OptimizeIrProgram(prog)
+	SetOptMode(prevOpt)
+	t.Equal(prog.errors.Len(), 0)
+	var checkedFns = 0
+	for fn in prog.funcs {
+		if fn.linName == "SumIf" || fn.linName == "SumMatch" || fn.linName == "CountDown" ||
+				fn.linName == "WithUnit" {
+			t.Assert(fn.isTailRec, fn.linName + " must have isTailRec=true")
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.CallDirect(_, sym, _, _, _) => {
+							t.Assert(
+								sym != fn.name,
+								"@TailRec self-call was not eliminated in " + fn.linName + " under --opt=none"
+							)
+						}
+						_ => {}
+					}
+				}
+			}
+			checkedFns += 1
+		}
+	}
+	t.Equal(checkedFns, 4)
+}
+
+@Test
+fun TestIrOptCompactSlotsCfgLvnAndParamEscape(t: ^testing.Test) {
+	let src = """
+		struct Pair {
+			a: I64 = 0
+			b: I64 = 0
+		}
+
+		unsafe var table: Array[Pair, 16] = Array.Zero()
+
+		@NoGC
+		@Inline
+		fun Step1(x: I64) -> I64 {
+			var t1 = x + 1
+			var t2 = t1 * 2
+			t2
+		}
+
+		@NoGC
+		@Inline
+		fun Step2(x: I64) -> I64 {
+			let v = Step1(x)
+			if true { v + 3 } else { 999 }
+		}
+
+		@NoGC
+		fun CompactAndLvn(idx: I64) -> I64 {
+			unsafe {
+				let i = idx & 15
+				let s = Step2(i)
+				table[i].a + table[i].b + s
+			}
+		}
+
+		@Inline(false)
+		fun SumPairBox(p: ^Pair) -> I64 {
+			p.a + p.b
+		}
+
+		fun UseNonEscapingBox(x: I64) -> I64 {
+			let p = box Pair{ a: x; b: x + 5 }
+			SumPairBox(p)
+		}
+
+		@NoGC
+		fun BaseOptGetter(x: I64) -> ?I64 {
+			if x < 0 { return .None }
+			if x == 1 { return .Some(10) }
+			if x == 2 { return .Some(20) }
+			.Some(x + 3)
+		}
+
+		@NoGC
+		@Inline
+		fun ForwardOptGetter(x: I64) -> ?I64 {
+			BaseOptGetter(x)
+		}
+
+		@NoGC
+		fun LoopCallsForwardedGetter(n: I64) -> I64 {
+			var acc: I64 = 0
+			var i: I64 = 0
+			for i < n {
+				acc += ForwardOptGetter(i) ?? -1
+				i += 1
+			}
+			acc
+		}
+
+		pub fun Main() -> I64 {
+			CompactAndLvn(3) + UseNonEscapingBox(7) + LoopCallsForwardedGetter(10)
+		}
+		"""
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0, if pr.errors.Len() > 0 {
+		pr.errors[0].FormatPlain()
+	} else {
+		""
+	})
+	let irProg = LowerProgramToIR([pr.file], false, false, "", false)
+	t.Equal(irProg.errors.Len(), 0)
+	let vErrs = ValidateIR(irProg)
+	t.Equal(vErrs.Len(), 0, if vErrs.Len() > 0 {
+		vErrs[0].FormatPlain()
+	} else {
+		""
+	})
+
+	var foundCompact = false
+	var compactBlocks = 999
+	var compactSlots = 999
+	var gaCount = 0
+	var iaCount = 0
+	var foundEscape = false
+	var escapeGcAllocs = 999
+	var compactInlSlots = 0
+	var foundLoopFwd = false
+	var loopFwdCalls = 0
+	for fn in irProg.funcs {
+		if fn.linName == "LoopCallsForwardedGetter" {
+			foundLoopFwd = true
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.CallDirect(_, _, _, _, _) => {
+							loopFwdCalls += 1
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+		if fn.linName == "CompactAndLvn" {
+			foundCompact = true
+			compactBlocks = fn.blocks.Len()
+			compactSlots = fn.slots.Len()
+			for sl in fn.slots {
+				if sl.name.Contains("__inl_") {
+					compactInlSlots += 1
+				}
+			}
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.GlobalAddr(_, sym) => {
+							if sym.Contains("table") {
+								gaCount += 1
+							}
+						}
+						.IndexAddr(_, _, _, _) => {
+							iaCount += 1
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+		if fn.linName == "UseNonEscapingBox" {
+			foundEscape = true
+			escapeGcAllocs = 0
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.GcAlloc(_, _, _) => {
+							escapeGcAllocs += 1
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+	}
+	t.Assert(foundCompact, "expected CompactAndLvn in IR")
+	t.Equal(compactBlocks, 1, "expected inlined linear blocks + dead branch to compact to 1 block")
+	t.Assert(
+		compactSlots <= 3 && compactInlSlots == 0,
+		"expected promoted inlined temp slots to be compacted out of fn.slots, got total=" +
+			compactSlots.ToString() + " inl=" + compactInlSlots.ToString()
+	)
+	t.Assert(gaCount == 1, "expected GlobalAddr(table) to be deduplicated by LVN, got gaCount=" + gaCount.ToString() +
+		" iaCount=" + iaCount.ToString())
+	t.Assert(iaCount == 1, "expected IndexAddr(table, i) to be deduplicated by LVN, got gaCount=" +
+		gaCount.ToString() + " iaCount=" + iaCount.ToString())
+	t.Assert(foundEscape, "expected UseNonEscapingBox in IR")
+	t.Assert(
+		escapeGcAllocs == 0,
+		"expected Phase 2 interprocedural escape analysis to stack-allocate box Pair, got " + escapeGcAllocs.ToString()
+	)
+	t.Assert(
+		foundLoopFwd && loopFwdCalls == 0,
+		"expected forwarded non-@Inline getter to inline into hot loop, got calls=" + loopFwdCalls.ToString()
+	)
+}
+
+@Test
+fun TestUninitZeroCopyAndUnsignedRangeFoldIR(t: ^testing.Test) {
+	let src = """
+		@Intrinsic
+		@NoGC
+		unsafe fun Uninit[T]() -> T
+
+		fun MakeBuf(k: I64) -> I64 {
+			var buf = unsafe Uninit[Array[U8, 64]]()
+			buf[0] = k as U8
+			buf[0] as I64
+		}
+
+		fun InRange(x: I64) -> I64 {
+			if x <= 0 || x > 8192 { return 0 }
+			1
+		}
+
+		pub fun Main() -> I64 {
+			MakeBuf(7) + InRange(42)
+		}
+		"""
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0, if pr.errors.Len() > 0 {
+		pr.errors[0].FormatPlain()
+	} else {
+		""
+	})
+	var f = pr.file
+	f.pkgName = "core"
+	let irProg = LowerProgramToIR([f], false, false, "", false)
+	t.Equal(irProg.errors.Len(), 0, if irProg.errors.Len() > 0 {
+		irProg.errors[0].FormatPlain()
+	} else {
+		""
+	})
+	let vErrs = ValidateIR(irProg)
+	t.Equal(vErrs.Len(), 0, if vErrs.Len() > 0 {
+		vErrs[0].FormatPlain()
+	} else {
+		""
+	})
+
+	var foundBuf = false
+	var uninitTempSlots = 0
+	var zeroMems = 0
+	var foundRange = false
+	var hasU64Cmp = false
+	var rangeBlocks = 999
+	for fn in irProg.funcs {
+		if fn.linName == "MakeBuf" {
+			foundBuf = true
+			for sl in fn.slots {
+				if sl.name.StartsWith("__uninit_") {
+					uninitTempSlots += 1
+				}
+			}
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.ZeroMem(_, _) => {
+							zeroMems += 1
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+		if fn.linName == "InRange" {
+			foundRange = true
+			rangeBlocks = fn.blocks.Len()
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.Cmp(_, op, _, _, k) => {
+							if op == ">=" &&
+									(match k {
+									.U64 => true
+									_ => false
+								}) {
+								hasU64Cmp = true
+							}
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+	}
+	t.Assert(foundBuf, "expected MakeBuf in IR")
+	t.Equal(uninitTempSlots, 0, "Uninit[Array[U8,64]]() must not create __uninit_ temp slot")
+	t.Equal(zeroMems, 0, "Uninit[Array[U8,64]]() must not emit ZeroMem")
+	t.Assert(foundRange, "expected InRange in IR")
+	t.Assert(hasU64Cmp, "expected x <= 0 || x > 8192 to fold to unsigned U64 Cmp")
+	t.Assert(rangeBlocks <= 3, "expected folded InRange to have <= 3 blocks, got " + rangeBlocks.ToString())
+}
+
+@Test
+fun TestLowerBlockingExternCallsPass(t: ^testing.Test) {
+	let src = """
+		@Extern("c_blk_read", blocking: true)
+		unsafe fun BlkRead(fd: I32, n: I64) -> I64
+
+		@Extern("c_fast_op", blocking: false)
+		unsafe fun FastOp(x: I64) -> I64
+
+		fun NormalCaller(fd: I32, n: I64) -> I64 {
+			let a = unsafe { BlkRead(fd, n) }
+			let b = unsafe { FastOp(a) }
+			a + b
+		}
+
+		@NoGC
+		fun NoGcCaller(fd: I32, n: I64) -> I64 {
+			unsafe { BlkRead(fd, n) }
+		}
+
+		fun Main() -> I64 {
+			NormalCaller(1i32, 2) + NoGcCaller(1i32, 2)
+		}
+		"""
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0)
+	let prog = LowerProgramToIR([pr.file], false, false, "", false)
+	t.Equal(prog.errors.Len(), 0)
+	LowerBlockingExternCalls(prog)
+	let valErrs = ValidateIR(prog)
+	t.Equal(valErrs.Len(), 0)
+
+	var foundWrapper = false
+	var wrapperHasEnter = false
+	var wrapperHasExtern = false
+	var wrapperHasExit = false
+	var normalCallsWrapper = false
+	var normalCallsFastExtern = false
+	var noGcCallsRawExtern = false
+	for fn in prog.funcs {
+		if fn.name == "__nat_blk_c_blk_read" {
+			foundWrapper = true
+			t.Assert(fn.isWeak, "blocking wrapper must be weak for COMDAT dedup")
+			t.Assert(!fn.isNoGC, "blocking wrapper must not be @NoGC")
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.CallDirect(_, sym, _, _, _) => {
+							if sym == "__lin_gc_enter_blocking_capture" {
+								wrapperHasEnter = true
+							} else if sym == "lin_nat_gc_exit_blocking" {
+								wrapperHasExit = true
+							}
+						}
+						.CallExtern(_, sym, _, _, _, _, _, _) => {
+							if sym == "c_blk_read" {
+								wrapperHasExtern = true
+							}
+						}
+						_ => {}
+					}
+				}
+			}
+		} else if fn.linName == "NormalCaller" {
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.CallDirect(_, sym, _, _, _) => {
+							if sym == "__nat_blk_c_blk_read" {
+								normalCallsWrapper = true
+							}
+						}
+						.CallExtern(_, sym, _, _, _, _, _, _) => {
+							if sym == "c_fast_op" {
+								normalCallsFastExtern = true
+							}
+						}
+						_ => {}
+					}
+				}
+			}
+		} else if fn.linName == "NoGcCaller" {
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.CallExtern(_, sym, _, _, _, _, _, _) => {
+							if sym == "c_blk_read" {
+								noGcCallsRawExtern = true
+							}
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+	}
+	t.Assert(foundWrapper, "expected synthesized __nat_blk_c_blk_read wrapper")
+	t.Assert(wrapperHasEnter && wrapperHasExtern && wrapperHasExit, "wrapper must bracket extern with enter/exit")
+	t.Assert(normalCallsWrapper, "NormalCaller must call __nat_blk_c_blk_read")
+	t.Assert(normalCallsFastExtern, "non-blocking c_fast_op must stay CallExtern")
+	t.Assert(noGcCallsRawExtern, "@NoGC caller must not wrap blocking extern")
+}

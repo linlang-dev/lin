@@ -1,0 +1,267 @@
+/// Decides whether an `@Extern` call should be wrapped with blocking GC enter/exit hooks.
+/// Only explicit `@Extern(..., blocking: true)` (`blockingMode == 1`) is wrapped.
+pub fun IrShouldWrapBlockingExtern(blockingMode: I64) -> Bool {
+	blockingMode == 1
+}
+
+fun IrBlockingKindTag(k: IrValKind) -> String {
+	match k {
+		.Void => "v"
+		.Bool => "b"
+		.I8 => "i8"
+		.I16 => "i16"
+		.I32 => "i32"
+		.I64 => "i64"
+		.U8 => "u8"
+		.U16 => "u16"
+		.U32 => "u32"
+		.U64 => "u64"
+		.F32 => "f32"
+		.F64 => "f64"
+		.Ref => "ref"
+		.Ptr => "ptr"
+		.Aggregate(lid) => "agg" + lid.ToString()
+	}
+}
+
+/// Lowers `@Extern(..., blocking: true)` `CallExtern` sites in non-`@NoGC` functions into calls to
+/// synthesized weak IR wrapper functions (`__nat_blk_<sym>`) that bracket the extern call with
+/// `__lin_gc_enter_blocking_capture()` and `lin_nat_gc_exit_blocking()`.
+///
+/// This replaces per-architecture hand-written ABI assembly thunks across x64, arm64, rv64, and la64:
+/// argument passing, stack arguments, float/sret returns, and callee-saved unwinding all flow through
+/// standard IR lowering and register allocation.
+pub fun LowerBlockingExternCalls(prog: ^IrProgram) {
+	var hasAnyBlocking = false
+	for ex in prog.externs {
+		if IrShouldWrapBlockingExtern(ex.blockingMode) {
+			hasAnyBlocking = true
+			break
+		}
+	}
+	if !hasAnyBlocking {
+		return
+	}
+
+	let sigToWrapper: Map[String, String] = [:]
+	let symWrapperCount: Map[String, I64] = [:]
+	let origFnCount = prog.funcs.Len()
+	var fi = 0
+	for fi < origFnCount {
+		let fn = prog.funcs[fi]
+		if fn.isNoGC || !fn.isBodyLowered || fn.blocks.Len() == 0 || fn.name.StartsWith("__nat_blk_") {
+			fi += 1
+			continue
+		}
+		for blk in fn.blocks {
+			var ii = 0
+			for ii < blk.insts.Len() {
+				match blk.insts[ii] {
+					.CallExtern(d, sym, lib, args, argKinds, rk, rsz, isVarArg) => {
+						if !isVarArg && !prog.funcByName.Has(sym) {
+							let eid = prog.externBySym.GetOr(sym, -1)
+							if eid >= 0 && eid < prog.externs.Len() {
+								let ex = prog.externs[eid]
+								if ex.abi == "" && IrShouldWrapBlockingExtern(ex.blockingMode) {
+									let effArgKinds: List[IrValKind] = []
+									let effArgSizes: List[I64] = []
+									let effArgTypes: List[String] = []
+									let sigSb = StringBuilder.New()
+									sigSb.Append(sym)
+									sigSb.Append("|")
+									var ai = 0
+									for ai < args.Len() {
+										let av = args[ai]
+										var ak = if ai < argKinds.Len() {
+											argKinds[ai]
+										} else if av >= 0 && av < fn.vregs.Len() {
+											fn.vregs[av].kind
+										} else {
+											IrValKind.I64
+										}
+										var asz: I64 = 8
+										var atype = "I64"
+										if av >= 0 && av < fn.vregs.Len() {
+											if fn.vregs[av].size > 0 {
+												asz = fn.vregs[av].size
+											}
+											if fn.vregs[av].linType != "" {
+												atype = fn.vregs[av].linType
+											}
+										}
+										effArgKinds.Push(ak)
+										effArgSizes.Push(asz)
+										effArgTypes.Push(atype)
+										if ai > 0 {
+											sigSb.Append(",")
+										}
+										sigSb.Append(IrBlockingKindTag(ak))
+										sigSb.Append(":")
+										sigSb.Append(asz.ToString())
+										ai += 1
+									}
+									let isVoid = match rk {
+										.Void => true
+										_ => false
+									}
+									var effRetSize = rsz
+									var effRetType = "Unit"
+									if !isVoid {
+										if d >= 0 && d < fn.vregs.Len() {
+											if effRetSize <= 0 && fn.vregs[d].size > 0 {
+												effRetSize = fn.vregs[d].size
+											}
+											if fn.vregs[d].linType != "" {
+												effRetType = fn.vregs[d].linType
+											}
+										}
+										if effRetSize <= 0 {
+											effRetSize = 8
+										}
+									}
+									sigSb.Append("->")
+									sigSb.Append(IrBlockingKindTag(rk))
+									sigSb.Append(":")
+									sigSb.Append(effRetSize.ToString())
+									let sigKey = sigSb.Build()
+
+									var wSym = sigToWrapper.GetOr(sigKey, "")
+									if wSym == "" {
+										let prevCnt = symWrapperCount.GetOr(sym, 0)
+										symWrapperCount.Set(sym, prevCnt + 1)
+										wSym = if prevCnt == 0 {
+											"__nat_blk_" + sym
+										} else {
+											"__nat_blk_" + sym + "__" + prevCnt.ToString()
+										}
+										sigToWrapper.Set(sigKey, wSym)
+
+										let wParams: List[IrParam] = []
+										let wSlots: List[IrSlot] = []
+										let wVRegs: List[IrVReg] = []
+										let wInsts: List[IrInst] = []
+										let callArgs: List[I64] = []
+
+										// 1. Capture caller/wrapper frame & enter TH_SYSCALL before blocking call
+										wInsts.Push(.CallDirect(-1, "__lin_gc_enter_blocking_capture", [], .Void, 0))
+
+										// 2. Load each incoming parameter slot into a vreg for CallExtern
+										var pi = 0
+										for pi < effArgKinds.Len() {
+											let pk = effArgKinds[pi]
+											let psz = effArgSizes[pi]
+											let ptype = effArgTypes[pi]
+											let pLid = prog.layoutByType.GetOr(ptype, -1)
+											let isGc = match pk {
+												.Ref => true
+												_ => false
+											}
+											let pName = "p" + pi.ToString()
+											wSlots.Push(IrSlot{
+												id: pi
+												name: pName
+												linType: ptype
+												layoutId: pLid
+												size: psz
+												align: 8
+												isGcRoot: isGc
+												isPinned: false
+												isVarParam: false
+											})
+											wParams.Push(IrParam{
+												name: pName
+												linType: ptype
+												kind: pk
+												size: psz
+												isVar: false
+												slotId: pi
+											})
+											let addrV = wVRegs.Len()
+											wVRegs.Push(IrVReg{
+												id: addrV
+												kind: .Ptr
+												linType: "*U8"
+												size: 8
+											})
+											wInsts.Push(.SlotAddr(addrV, pi))
+											let valV = wVRegs.Len()
+											wVRegs.Push(IrVReg{
+												id: valV
+												kind: pk
+												linType: ptype
+												size: psz
+											})
+											wInsts.Push(.Load(valV, addrV, 0, pk, psz))
+											callArgs.Push(valV)
+											pi += 1
+										}
+
+										// 3. Call the real C extern using standard target C ABI
+										var retV: I64 = -1
+										if !isVoid {
+											retV = wVRegs.Len()
+											wVRegs.Push(IrVReg{
+												id: retV
+												kind: rk
+												linType: effRetType
+												size: effRetSize
+											})
+										}
+										wInsts.Push(.CallExtern(retV, sym, lib, callArgs, effArgKinds, rk, effRetSize, false))
+
+										// 4. Exit TH_SYSCALL (preserving Win32 LastError and keeping `retV` live across call)
+										wInsts.Push(.CallDirect(-1, "lin_nat_gc_exit_blocking", [], .Void, 0))
+
+										let entryBlk = box IrBlock{
+											id: 0
+											label: "entry"
+											insts: wInsts
+											term: if !isVoid {
+												IrTerm.Ret(true, retV)
+											} else {
+												IrTerm.Ret(false, -1)
+											}
+											terminated: true
+										}
+										let wFn = box IrFunc{
+											name: wSym
+											linName: wSym
+											params: wParams
+											retKind: rk
+											retType: effRetType
+											retSize: effRetSize
+											slots: wSlots
+											vregs: wVRegs
+											blocks: [entryBlk]
+											isNoGC: false
+											isRuntime: false
+											isNoReturn: false
+											isExport: false
+											isUsed: false
+											isWeak: true
+											isCold: false
+											isNaked: false
+											isTailRec: false
+											isEntryMain: false
+											hasDefer: false
+											isVarArg: false
+											isBodyLowered: true
+											isPreOptimized: true
+										}
+										let wIdx = prog.funcs.Len()
+										prog.funcs.Push(wFn)
+										prog.funcByName.Set(wSym, wIdx)
+									}
+									blk.insts[ii] = .CallDirect(d, wSym, args, rk, effRetSize)
+								}
+							}
+						}
+					}
+					_ => {}
+				}
+				ii += 1
+			}
+		}
+		fi += 1
+	}
+}
