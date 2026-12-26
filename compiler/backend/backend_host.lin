@@ -14,6 +14,8 @@ import backend.wasm
 import backend.x64
 import diag
 import ir
+import manifest
+import std.hash
 import syntax
 import target
 
@@ -31,6 +33,174 @@ pub fun LoadNatLmodObjsParallel(paths: List[String], outObjs: List[?^NatLmodObj]
 
 pub fun SaveNatLmodObjAtomic(path: String, obj: ^NatLmodObj) -> Bool {
 	natcore.SaveNatLmodObjAtomic(path, obj)
+}
+
+unsafe var gRtLmodCache: ?Map[String, ^NatLmodObj] = .None
+unsafe var gRtLmodCacheInit: Bool = false
+
+pub fun LoadOrBuildRuntimeLmod(
+	rtFilesIn: List[syntax.FileNode],
+	rtFilePaths: List[String],
+	rtRoot: String,
+	spec: target.TargetSpec,
+	isShared: Bool,
+	noLibc: Bool,
+	wantLinuxSyscall: Bool,
+	errs: List[diag.Diagnostic]
+) -> ?^NatLmodObj {
+	if spec.arch == .X86_64 {
+		return x64.LoadOrBuildX64RuntimeLmod(rtFilesIn, rtFilePaths, rtRoot, spec, isShared, noLibc, wantLinuxSyscall, errs)
+	}
+	if rtFilesIn.Len() == 0 && rtFilePaths.Len() == 0 {
+		return .None
+	}
+	let tOS = spec.OsName()
+	let tArch = spec.ArchName()
+	let rtOS = if spec.IsOhos() {
+		"linux"
+	} else if spec.IsIos() || spec.IsFreeBSD() {
+		"macos"
+	} else {
+		tOS
+	}
+	let optName = ir.OptModeName(ir.GetOptMode())
+	let raceFlag = if ir.IsRaceDetectMode() { "1" } else { "0" }
+	let cpuMask = ir.GetCpuBaselineMaskForArch(tArch)
+	let selfHash = natcore.NatGetSelfExeHash()
+	let extraPaths = natcore.ListNativeRuntimePaths(rtRoot, wantLinuxSyscall)
+
+	var useLinuxSyscall = false
+	var h = hash.FastHasher128.New()
+	h.FeedStr("LINMOD02_RT_v4")
+	h.FeedStr(manifest.LIN_VERSION)
+	h.FeedStr(selfHash)
+	h.FeedStr(spec.ShortName())
+	h.FeedBool(isShared)
+	h.FeedBool(noLibc)
+	h.FeedBool(wantLinuxSyscall)
+	h.FeedU64(cpuMask)
+	h.FeedStr(optName)
+	h.FeedStr(raceFlag)
+
+	var canDiskCache = selfHash != "" && rtRoot != "" && natcore.BackOsEnv("LIN_NO_RT_CACHE") != "1" &&
+		natcore.BackOsEnv("LIN_CACHE") != "0"
+	let basePaths: List[String] = if rtFilePaths.Len() > 0 {
+		rtFilePaths
+	} else {
+		let ps: List[String] = []
+		for rf in rtFilesIn {
+			ps.Push(rf.sourcePath)
+		}
+		ps
+	}
+	for bp in basePaths {
+		if bp == "" {
+			canDiskCache = false
+			break
+		}
+		h.FeedStr(bp)
+		h.FeedStr(natcore.BackFsReadText(bp))
+	}
+	for ep in extraPaths {
+		let src = natcore.BackFsReadText(ep)
+		if wantLinuxSyscall && ep.EndsWith("/native_linux_sys.lin") && !src.IsEmpty() {
+			useLinuxSyscall = true
+		}
+		h.FeedStr(ep)
+		h.FeedStr(src)
+	}
+	h.FeedBool(useLinuxSyscall)
+	let cacheKey = h.Hex()
+
+	unsafe {
+		if !gRtLmodCacheInit {
+			gRtLmodCacheInit = true
+			natcore.nat_gc_register_global_ptr_slot(&gRtLmodCache as *CVoid)
+			gRtLmodCache = .Some([:])
+		}
+		if let .Some(cm) = gRtLmodCache {
+			if let .Some(cached) = cm.Get(cacheKey) {
+				return .Some(cached)
+			}
+		}
+	}
+
+	var diskPath = ""
+	if canDiskCache {
+		let lmodDir = if ir.GetModCacheRoot() != "" {
+			ir.GetModCacheRoot() + "/lmod"
+		} else if manifest.DefaultLinHome() != "" {
+			manifest.DefaultLinHome() + "/cache/lmod"
+		} else {
+			".lin/cache/lmod"
+		}
+		diskPath = lmodDir + "/rt_" + spec.ShortName() + "_" + cacheKey + ".lmod"
+		let raw = natcore.BackFsReadText(diskPath)
+		if raw.Len() >= 20 {
+			if let .Some(obj) = natcore.DecodeNatLmodObj(raw) {
+				unsafe {
+					if let .Some(cm) = gRtLmodCache {
+						cm.Set(cacheKey, obj)
+					}
+				}
+				return .Some(obj)
+			}
+		}
+	}
+
+	var parsedRt = rtFilesIn
+	if parsedRt.Len() == 0 && rtFilePaths.Len() > 0 {
+		parsedRt = List[syntax.FileNode].WithCapacity(rtFilePaths.Len())
+		for bp in rtFilePaths {
+			let src = natcore.BackFsReadText(bp)
+			if src != "" {
+				var pr = syntax.ParseSource(src)
+				pr.file.sourcePath = bp
+				parsedRt.Push(pr.file)
+			}
+		}
+	}
+
+	let rtRes = natcore.LoadOrBuildNativeRtIr(parsedRt, rtRoot, rtOS, tArch, wantLinuxSyscall, errs)
+	if errs.Len() > 0 {
+		return .None
+	}
+	let emptyPreDef: Set[String] = []
+	let emptyCanGc: Map[String, Bool] = [:]
+	let emptyAbis: Map[String, String] = [:]
+	let emptyTls: Set[String] = []
+	let rtObj = EmitIrProgramToLmodObj(
+		rtRes.prog,
+		spec,
+		"__runtime",
+		cacheKey,
+		cacheKey,
+		isShared,
+		noLibc,
+		rtRes.useLinuxSyscall,
+		emptyPreDef,
+		emptyCanGc,
+		emptyAbis,
+		emptyTls,
+		[],
+		errs
+	)
+	if errs.Len() > 0 {
+		return .None
+	}
+	if diskPath != "" {
+		let dir = manifest.DirOfPath(diskPath)
+		if dir != "." {
+			natcore.BackFsEnsureDir(dir)
+		}
+		_ = natcore.SaveNatLmodObjAtomic(diskPath, rtObj)
+	}
+	unsafe {
+		if let .Some(cm) = gRtLmodCache {
+			cm.Set(cacheKey, rtObj)
+		}
+	}
+	.Some(rtObj)
 }
 
 pub fun LoadOrBuildX64RuntimeLmod(
@@ -62,22 +232,131 @@ pub fun EmitIrProgramToLmodObj(
 	exportAstBytes: List[U8],
 	errs: List[diag.Diagnostic]
 ) -> ^NatLmodObj {
-	x64.EmitIrProgramToLmodObj(
-		prog,
-		spec,
-		modKey,
-		apiHash,
-		contentHash,
-		isShared,
-		noLibc,
-		useLinuxSyscall,
-		preDefSyms,
-		importedCanGc,
-		importedFuncAbis,
-		importedTlsSyms,
-		exportAstBytes,
-		errs
-	)
+	match spec.arch {
+		.AArch64 => arm64.EmitArm64IrProgramToLmodObj(
+			prog,
+			spec,
+			modKey,
+			apiHash,
+			contentHash,
+			isShared,
+			noLibc,
+			useLinuxSyscall,
+			preDefSyms,
+			importedCanGc,
+			importedFuncAbis,
+			importedTlsSyms,
+			exportAstBytes,
+			errs
+		)
+		.RiscV64 => rv64.EmitRv64IrProgramToLmodObj(
+			prog,
+			spec,
+			modKey,
+			apiHash,
+			contentHash,
+			isShared,
+			noLibc,
+			useLinuxSyscall,
+			preDefSyms,
+			importedCanGc,
+			importedFuncAbis,
+			importedTlsSyms,
+			exportAstBytes,
+			errs
+		)
+		.LoongArch64 => la64.EmitLa64IrProgramToLmodObj(
+			prog,
+			spec,
+			modKey,
+			apiHash,
+			contentHash,
+			isShared,
+			noLibc,
+			useLinuxSyscall,
+			preDefSyms,
+			importedCanGc,
+			importedFuncAbis,
+			importedTlsSyms,
+			exportAstBytes,
+			errs
+		)
+		_ => x64.EmitIrProgramToLmodObj(
+			prog,
+			spec,
+			modKey,
+			apiHash,
+			contentHash,
+			isShared,
+			noLibc,
+			useLinuxSyscall,
+			preDefSyms,
+			importedCanGc,
+			importedFuncAbis,
+			importedTlsSyms,
+			exportAstBytes,
+			errs
+		)
+	}
+}
+
+pub fun LinkLmodObjsToExe(
+	rtObjOpt: ?^NatLmodObj,
+	modObjs: List[^NatLmodObj],
+	spec: target.TargetSpec,
+	outExe: String,
+	isShared: Bool,
+	isStatic: Bool,
+	noLibc: Bool,
+	useLinuxSyscall: Bool,
+	errs: List[diag.Diagnostic]
+) -> List[diag.Diagnostic] {
+	match spec.arch {
+		.AArch64 => arm64.LinkArm64LmodObjsToExe(
+			rtObjOpt,
+			modObjs,
+			spec,
+			outExe,
+			isShared,
+			isStatic,
+			noLibc,
+			useLinuxSyscall,
+			errs
+		)
+		.RiscV64 => rv64.LinkRv64LmodObjsToExe(
+			rtObjOpt,
+			modObjs,
+			spec,
+			outExe,
+			isShared,
+			isStatic,
+			noLibc,
+			useLinuxSyscall,
+			errs
+		)
+		.LoongArch64 => la64.LinkLa64LmodObjsToExe(
+			rtObjOpt,
+			modObjs,
+			spec,
+			outExe,
+			isShared,
+			isStatic,
+			noLibc,
+			useLinuxSyscall,
+			errs
+		)
+		_ => x64.LinkX64LmodObjsToExe(
+			rtObjOpt,
+			modObjs,
+			spec,
+			outExe,
+			isShared,
+			isStatic,
+			noLibc,
+			useLinuxSyscall,
+			errs
+		)
+	}
 }
 
 pub fun LinkX64LmodObjsToExe(
