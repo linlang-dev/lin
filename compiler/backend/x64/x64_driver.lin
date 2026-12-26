@@ -1,0 +1,1436 @@
+@file:When(BuildTarget.HAS_THREADS)
+
+import diag
+import std.os
+import std.fs
+import std.time
+import syntax
+import target
+import ir
+import manifest
+import hot
+import backend.natcore
+import backend.linker
+
+def NatLinker {
+	fun EmitProgramDataAndFuncs(var self, prog: ^ir.IrProgram) {
+		for ext in prog.externs {
+			if !self.HasFuncSym(ext.sym) && !self.externLibs.Has(ext.sym) {
+				self.externLibs.Set(ext.sym, natcore.CanonicalLibNameForSpec(self.target, ext.lib, ext.sym))
+			}
+		}
+		// Materialize globals deterministically (non-zero .data first, pure-zero tail globals last for .bss trimming)
+		let zeroDataGlobals: List[ir.IrGlobal] = []
+		for g in prog.globals {
+			if g.isExtern {
+				continue
+			}
+			if self.hasReach && !g.isExport && !g.isThreadLocal && !self.reachGlobals.Has(g.sym) {
+				continue
+			}
+			if g.isThreadLocal {
+				if !self.tlsOffsets.Has(g.sym) {
+					let al = if g.align > 1 { g.align } else { 1 }
+					let sz = if g.size > 0 { g.size } else { 8 }
+					if self.lmodMode {
+						self.tlsOffsets.Set(g.sym, 0)
+						self.lmodTlsGlobals.Push(natcore.NatLmodTlsSym{ sym: g.sym; size: sz; align: al })
+					} else {
+						let off = natcore.NatAlignUp(self.tlsTotalSize, al)
+						self.tlsOffsets.Set(g.sym, off)
+						self.tlsTotalSize = off + sz
+					}
+				}
+				continue
+			}
+			if g.kind == 1 {
+				if !self.rdataAddrs.Has(g.sym) {
+					self.rdataAddrs.Set(g.sym, self.rdata.Len())
+					self.rdata.EmitCStr(g.strVal)
+				}
+			} else if g.kind == 6 {
+				if !self.rdataAddrs.Has(g.sym) {
+					self.rdataAddrs.Set(g.sym, self.rdata.Len())
+					var hi = 0
+					for hi + 1 < g.hexVal.Len() {
+						let b = ir.IrHexByteVal(g.hexVal.ByteAt(hi)) * 16 + ir.IrHexByteVal(g.hexVal.ByteAt(hi + 1))
+						self.rdata.Emit8(b)
+						hi += 2
+					}
+					self.rdata.Emit8(0)
+				}
+			} else if g.kind == 5 {
+				// RtTypeDesc { name: Ptr(8), size: I64(8), ptrCount: I64(8), ptrOffsets: Ptr(8), trace: Ptr(8) }
+				if !self.rdataAddrs.Has(g.sym) {
+					self.rdata.AlignTo(8, 0)
+					let nameOff = self.rdata.Len()
+					let nameSym = "__tdn_" + g.sym
+					self.rdataAddrs.Set(nameSym, nameOff)
+					self.rdata.EmitCStr(g.strVal)
+					var ptrCount = 0
+					var offsSym = ""
+					var traceFnSym = ""
+					if g.layoutId >= 0 && g.layoutId < prog.layouts.Len() {
+						let lay = prog.layouts[g.layoutId]
+						ptrCount = lay.gcPtrOffsets.Len()
+						if ptrCount > 0 {
+							self.rdata.AlignTo(8, 0)
+							offsSym = "__tdo_" + g.sym
+							self.rdataAddrs.Set(offsSym, self.rdata.Len())
+							for goff in lay.gcPtrOffsets {
+								self.rdata.Emit64LE(goff)
+							}
+						}
+						traceFnSym = lay.traceSym
+					}
+					self.rdata.AlignTo(8, 0)
+					let tdOff = self.rdata.Len()
+					self.rdataAddrs.Set(g.sym, tdOff)
+					let nOff = self.rdata.Len()
+					self.rdata.Emit64LE(0)
+					self.assem.relocs.Push(natcore.NatReloc{
+						sec: 1
+						off: nOff
+						sym: nameSym
+						isAbs64: true
+						addend: 0
+					})
+					self.rdata.Emit64LE(g.size)
+					self.rdata.Emit64LE(ptrCount)
+					let pOffPos = self.rdata.Len()
+					self.rdata.Emit64LE(0)
+					if offsSym != "" {
+						self.assem.relocs.Push(natcore.NatReloc{
+							sec: 1
+							off: pOffPos
+							sym: offsSym
+							isAbs64: true
+							addend: 0
+						})
+					}
+					let trPos = self.rdata.Len()
+					self.rdata.Emit64LE(0)
+					if traceFnSym != "" && self.HasFuncSym(traceFnSym) {
+						self.assem.relocs.Push(natcore.NatReloc{
+							sec: 1
+							off: trPos
+							sym: traceFnSym
+							isAbs64: true
+							addend: 0
+						})
+					}
+				}
+			} else if g.isConst && g.initBytes.Len() > 0 {
+				if !self.rdataAddrs.Has(g.sym) {
+					self.rdata.AlignTo(if g.align > 1 { g.align } else { 8 }, 0)
+					self.rdataAddrs.Set(g.sym, self.rdata.Len())
+					for b in g.initBytes {
+						self.rdata.Emit8(b as I64)
+					}
+					let sz = if g.size > 0 {
+						g.size
+					} else {
+						g.initBytes.Len()
+					}
+					if g.initBytes.Len() < sz {
+						self.rdata.EmitZeros(sz - g.initBytes.Len())
+					}
+				}
+			} else {
+				if !self.dataAddrs.Has(g.sym) {
+					if g.initBytes.Len() == 0 && g.intVal == 0 {
+						zeroDataGlobals.Push(g)
+					} else {
+						self.data.AlignTo(if g.align > 1 { g.align } else { 8 }, 0)
+						self.dataAddrs.Set(g.sym, self.data.Len())
+						let sz = if g.size > 0 { g.size } else { 8 }
+						if g.initBytes.Len() > 0 {
+							for b in g.initBytes {
+								self.data.Emit8(b as I64)
+							}
+							if g.initBytes.Len() < sz {
+								self.data.EmitZeros(sz - g.initBytes.Len())
+							}
+						} else if g.intVal != 0 && sz == 8 {
+							self.data.Emit64LE(g.intVal)
+						} else {
+							self.data.EmitZeros(sz)
+						}
+					}
+				}
+			}
+		}
+		for g in zeroDataGlobals {
+			if !self.dataAddrs.Has(g.sym) {
+				let al = if g.align > 1 { g.align } else { 8 }
+				let sz = if g.size > 0 { g.size } else { 8 }
+				if self.lmodMode {
+					self.lmodBssGlobals.Push(natcore.NatLmodBssSym{ sym: g.sym; size: sz; align: al })
+				} else {
+					self.data.AlignTo(al, 0)
+					self.dataAddrs.Set(g.sym, self.data.Len())
+					self.data.EmitZeros(sz)
+				}
+			}
+		}
+
+		// Vtables: [typeId(8), descPtr(8), method0(8)...]
+		for vt in prog.vtables {
+			if self.hasReach && !self.reachVtables.Has(vt.sym) {
+				continue
+			}
+			if !self.rdataAddrs.Has(vt.sym) {
+				self.rdata.AlignTo(8, 0)
+				let vOff = self.rdata.Len()
+				self.rdataAddrs.Set(vt.sym, vOff)
+				self.rdata.Emit64LE(ir.IrParseIntDigits(vt.typeIdHex))
+				let dOff = self.rdata.Len()
+				self.rdata.Emit64LE(0)
+				if vt.targetDescSym != "" {
+					self.assem.relocs.Push(natcore.NatReloc{
+						sec: 1
+						off: dOff
+						sym: vt.targetDescSym
+						isAbs64: true
+						addend: 0
+					})
+				}
+				for mSym in vt.methodSyms {
+					let mOff = self.rdata.Len()
+					self.rdata.Emit64LE(0)
+					if mSym != "" {
+						self.assem.relocs.Push(natcore.NatReloc{
+							sec: 1
+							off: mOff
+							sym: mSym
+							isAbs64: true
+							addend: 0
+						})
+					}
+				}
+			}
+		}
+
+		var emitNs: I64 = 0
+		var slowFn = ""
+		var slowNs: I64 = 0
+		let doTime = ir.IsTimingsMode()
+		let nF = prog.funcs.Len()
+		if nF >= 32 {
+			self.assem.code.AlignTo(16, 0xCC)
+			let plans: List[?^NatFuncPlan] = []
+			let canGcs: List[Bool] = []
+			let shouldEmit: List[Bool] = []
+			let seenNames: Set[String] = []
+			var fi = 0
+			for fi < nF {
+				let fn = prog.funcs[fi]
+				let ok = fn.isBodyLowered && fn.blocks.Len() > 0 && !self.definedSyms.Has(fn.name) &&
+					!(self.lmodMode && self.preDefinedSyms.Has(fn.name)) &&
+					!seenNames.Has(fn.name) && (!self.hasReach || self.reachFuncs.Has(fn.name))
+				if ok {
+					seenNames.Add(fn.name)
+				}
+				shouldEmit.Push(ok)
+				canGcs.Push(if fn.isNoGC {
+					false
+				} else {
+					self.canTriggerGc.GetOr(fn.name, true)
+				})
+				plans.Push(.None)
+				fi += 1
+			}
+			let tlsMap = self.tlsOffsets
+			let isSysV = self.IsSysV()
+			let roRegPairRet = self.regPairRetFuncs
+			let funcs = prog.funcs
+			let nWorkers = natcore.NatBackendWorkers(12)
+			// Sort work indices by descending block count and snake-distribute across workers to eliminate large-function tail latency
+			let workOrder: List[I64] = []
+			let workKeys: List[I64] = []
+			fi = 0
+			for fi < nF {
+				workKeys.Push(0 - funcs[fi].blocks.Len())
+				if shouldEmit[fi] {
+					workOrder.Push(fi)
+				}
+				fi += 1
+			}
+			natcore.NatSortIndicesByKey(workOrder, workKeys)
+			let spec = self.target
+			let roRdataAddrs = self.rdataAddrs
+			let roDataAddrs = self.dataAddrs
+			let roAllFuncs = self.allFuncs
+			let roCanGc = self.canTriggerGc
+			let roPreDef: Set[String] = if self.preDefinedSyms.Len() == 0 {
+				self.definedSyms
+			} else {
+				let merged: Set[String] = []
+				for s in self.definedSyms {
+					merged.Add(s)
+				}
+				for s in self.preDefinedSyms {
+					merged.Add(s)
+				}
+				merged
+			}
+			let roLmodMode = self.lmodMode
+			let roImpAbis = self.importedFuncAbis
+			let roHotIds = self.hotFuncIds
+			let roIsShared = self.isShared
+			let roNoLibc = self.noLibc
+			let roUseLinuxSys = self.useLinuxSyscall
+			let roSharedName = self.sharedName
+			let roPanicSym = self.panicHandlerSym
+			let roHotMode = self.hotUpdateMode
+			let cacheRoot = ir.GetModCacheRoot()
+			let compilerSig = ir.GetModCacheCompilerSig()
+			let useObjCache = !roLmodMode && !roHotMode && cacheRoot != "" && compilerSig != "" &&
+				natcore.BackOsEnv("LIN_CACHE") != "0"
+
+			if useObjCache {
+				let tObj0 = if doTime { time.NowNanos() } else { 0 }
+				let objDir = cacheRoot + "/obj"
+				let cpuMask = ir.GetCpuBaselineMaskForArch("x86_64")
+				let specShort = spec.ShortName()
+				let bundleIdxByKey: Map[String, I64] = [:]
+				let bundlePaths: List[String] = []
+				let fnBundleIdx: List[I64] = []
+				let fnHashes: List[String] = []
+				let objShards: List[?^NatObjFuncShard] = []
+				let rawErrShards: List[?^NatLinker] = []
+				fi = 0
+				for fi < nF {
+					fnHashes.Push("")
+					objShards.Push(.None)
+					rawErrShards.Push(.None)
+					if shouldEmit[fi] {
+						let bKey = X64ObjBundleFileName(
+							specShort,
+							roIsShared,
+							roNoLibc,
+							roUseLinuxSys,
+							cpuMask,
+							X64ObjDirKey(funcs[fi].sourceFile)
+						)
+						var bIdx = bundleIdxByKey.GetOr(bKey, -1)
+						if bIdx < 0 {
+							bIdx = bundlePaths.Len()
+							bundleIdxByKey.Set(bKey, bIdx)
+							bundlePaths.Push(objDir + "/" + bKey)
+						}
+						fnBundleIdx.Push(bIdx)
+					} else {
+						fnBundleIdx.Push(-1)
+					}
+					fi += 1
+				}
+				let nBundles = bundlePaths.Len()
+				let loadedBundles: List[Map[String, ^NatObjFuncShard]] = []
+				var bi = 0
+				for bi < nBundles {
+					loadedBundles.Push([:])
+					bi += 1
+				}
+				X64LoadObjBundlesParallel(bundlePaths, loadedBundles)
+				let tAfterLoad = if doTime { time.NowNanos() } else { 0 }
+
+				let baseH = X64ComputeProgBaseHash(
+					compilerSig,
+					spec,
+					roIsShared,
+					roNoLibc,
+					roUseLinuxSys,
+					cpuMask,
+					roAllFuncs
+				)
+				let hashBuckets: List[List[I64]] = []
+				var w = 0
+				for w < nWorkers {
+					hashBuckets.Push([])
+					w += 1
+				}
+				var wi = 0
+				for wi < workOrder.Len() {
+					let band = wi / nWorkers
+					let rem = wi % nWorkers
+					let targetW = if (band & 1) == 0 {
+						rem
+					} else {
+						nWorkers - 1 - rem
+					}
+					hashBuckets[targetW].Push(workOrder[wi])
+					wi += 1
+				}
+				let hashTasks: List[Task[I64]] = []
+				w = 0
+				for w < nWorkers {
+					let myList = hashBuckets[w]
+					let tk = spawn {
+						for idx in myList {
+							fnHashes[idx] = X64HashFuncObjKey(
+								baseH,
+								funcs[idx],
+								prog,
+								canGcs[idx],
+								roRegPairRet,
+								roAllFuncs,
+								roPreDef,
+								tlsMap
+							)
+						}
+						0
+					}
+					hashTasks.Push(tk)
+					w += 1
+				}
+				for tk in hashTasks {
+					_ = tk.Join()
+				}
+				let tAfterHash = if doTime { time.NowNanos() } else { 0 }
+
+				let missOrder: List[I64] = []
+				var hitCount = 0
+				for idx in workOrder {
+					let bIdx = fnBundleIdx[idx]
+					let fn = funcs[idx]
+					let wantH = fnHashes[idx]
+					var hit = false
+					if bIdx >= 0 {
+						if let .Some(cached) = loadedBundles[bIdx].Get(fn.name) {
+							if cached.contentHash == wantH {
+								objShards[idx] = .Some(cached)
+								hitCount += 1
+								hit = true
+							}
+						}
+					}
+					if !hit {
+						missOrder.Push(idx)
+					}
+				}
+
+				if missOrder.Len() > 0 {
+					let missBuckets: List[List[I64]] = []
+					w = 0
+					for w < nWorkers {
+						missBuckets.Push([])
+						w += 1
+					}
+					wi = 0
+					for wi < missOrder.Len() {
+						let band = wi / nWorkers
+						let rem = wi % nWorkers
+						let targetW = if (band & 1) == 0 {
+							rem
+						} else {
+							nWorkers - 1 - rem
+						}
+						missBuckets[targetW].Push(missOrder[wi])
+						wi += 1
+					}
+					let missTasks: List[Task[I64]] = []
+					w = 0
+					for w < nWorkers {
+						let myList = missBuckets[w]
+						let tk = spawn {
+							for idx in myList {
+								let fn = funcs[idx]
+								let pl = PlanFunctionFrameAndRegs(
+									fn,
+									prog,
+									tlsMap,
+									canGcs[idx],
+									isSysV,
+									roRegPairRet.Has(fn.name)
+								)
+								let hasFt = !fn.isNoGC && canGcs[idx] && pl.gcTraceSlotOffs.Len() > 0
+								var sh = NatLinker{
+									target: spec
+									assem: X64Asm.New()
+									rdata: natcore.NatBuf.New()
+									data: natcore.NatBuf.New()
+									fnAddrs: [:]
+									rdataAddrs: roRdataAddrs
+									dataAddrs: roDataAddrs
+									tlsOffsets: tlsMap
+									tlsTotalSize: 0
+									userTlsOff: 0
+									userTlsSize: 0
+									externLibs: [:]
+									usedExterns: []
+									usedExternSet: []
+									definedSyms: []
+									preDefinedSyms: roPreDef
+									allFuncs: roAllFuncs
+									canTriggerGc: roCanGc
+									regPairRetFuncs: roRegPairRet
+									stackFuncs: []
+									stackSites: []
+									blockingWrappers: []
+									blockingWrapperSet: []
+									errors: []
+									traceHelperSeq: 0
+									isShared: roIsShared
+									noLibc: roNoLibc
+									useLinuxSyscall: roUseLinuxSys
+									sharedName: roSharedName
+									panicHandlerSym: roPanicSym
+									hotUpdateMode: false
+									hotFuncIds: roHotIds
+								}
+								sh.EmitIrFuncWithPlan(fn, prog, pl, canGcs[idx])
+								if sh.errors.Len() > 0 {
+									rawErrShards[idx] = .Some(box sh)
+								} else {
+									let ueLibs: List[String] = List[String].WithCapacity(sh.usedExterns.Len())
+									for sym in sh.usedExterns {
+										ueLibs.Push(sh.externLibs.GetOr(sym, ""))
+									}
+									let bwLibs: List[String] = List[String].WithCapacity(sh.blockingWrappers.Len())
+									for sym in sh.blockingWrappers {
+										bwLibs.Push(sh.externLibs.GetOr(sym, ""))
+									}
+									objShards[idx] = .Some(box NatObjFuncShard{
+										funcName: fn.name
+										contentHash: fnHashes[idx]
+										codeBytes: sh.assem.code.bytes
+										relocs: sh.assem.relocs
+										fnAddrOff: sh.fnAddrs.GetOr(fn.name, 0)
+										hasFtrace: hasFt
+										ftraceAddrOff: if hasFt {
+											sh.fnAddrs.GetOr("__lin_ftrace_" + fn.name, 0)
+										} else {
+											0
+										}
+										stackFuncs: sh.stackFuncs
+										stackSites: sh.stackSites
+										debugFuncs: sh.debugFuncs
+										usedExterns: sh.usedExterns
+										usedExternLibs: ueLibs
+										blockingWrappers: sh.blockingWrappers
+										blockingWrapperLibs: bwLibs
+									})
+								}
+							}
+							0
+						}
+						missTasks.Push(tk)
+						w += 1
+					}
+					for tk in missTasks {
+						_ = tk.Join()
+					}
+				}
+				let tAfterEmit = if doTime { time.NowNanos() } else { 0 }
+
+				// Merge cached & freshly emitted shards in exact deterministic function order
+				fi = 0
+				for fi < nF {
+					if let .Some(os) = objShards[fi] {
+						let fn = prog.funcs[fi]
+						let ftSym = if os.hasFtrace {
+							"__lin_ftrace_" + fn.name
+						} else {
+							""
+						}
+						let baseOff = self.assem.code.Len()
+						let nB = os.codeBytes.Len()
+						self.assem.code.AppendU8List(os.codeBytes, nB)
+						for rel in os.relocs {
+							self.assem.relocs.Push(natcore.NatReloc{
+								sec: rel.sec
+								off: rel.off + baseOff
+								sym: rel.sym
+								isAbs64: rel.isAbs64
+								addend: rel.addend
+							})
+						}
+						self.definedSyms.Add(fn.name)
+						self.fnAddrs.Set(fn.name, baseOff + os.fnAddrOff)
+						if os.hasFtrace {
+							self.definedSyms.Add(ftSym)
+							self.fnAddrs.Set(ftSym, baseOff + os.ftraceAddrOff)
+						}
+						let newFuncIdx = self.stackFuncs.Len()
+						for sf in os.stackFuncs {
+							self.stackFuncs.Push(natcore.NatStackFuncRec{
+								startOff: sf.startOff + baseOff
+								endOff: sf.endOff + baseOff
+								saveRegsPacked: sf.saveRegsPacked
+								ptrOffs: sf.ptrOffs
+								traceSym: sf.traceSym
+							})
+						}
+						for ss in os.stackSites {
+							self.stackSites.Push(natcore.NatStackSiteRec{
+								retOff: ss.retOff + baseOff
+								funcIdx: newFuncIdx
+								liveRegMask: ss.liveRegMask
+								extraPtrs: ss.extraPtrs
+								extraAggs: ss.extraAggs
+							})
+						}
+						for df in os.debugFuncs {
+							var dfCopy = df
+							dfCopy.startOff += baseOff
+							dfCopy.endOff += baseOff
+							self.debugFuncs.Push(dfCopy)
+						}
+						var ui = 0
+						for ui < os.usedExterns.Len() {
+							_ = self.RequireExtern(os.usedExterns[ui], os.usedExternLibs[ui])
+							ui += 1
+						}
+						var bwi = 0
+						for bwi < os.blockingWrappers.Len() {
+							_ = self.RequireBlockingWrapper(os.blockingWrappers[bwi], os.blockingWrapperLibs[bwi])
+							bwi += 1
+						}
+					} else if let .Some(sh) = rawErrShards[fi] {
+						for err in sh.errors {
+							self.errors.Push(err)
+						}
+					}
+					fi += 1
+				}
+
+				// Persist ONLY bundles that had at least one cache miss
+				let dirtyBundleSet: Set[I64] = []
+				let dirtyBundleOrder: List[I64] = []
+				for idx in missOrder {
+					if let .Some(os) = objShards[idx] {
+						let bIdx = fnBundleIdx[idx]
+						if bIdx >= 0 {
+							loadedBundles[bIdx].Set(os.funcName, os)
+							if !dirtyBundleSet.Has(bIdx) {
+								dirtyBundleSet.Add(bIdx)
+								dirtyBundleOrder.Push(bIdx)
+							}
+						}
+					}
+				}
+				if dirtyBundleOrder.Len() > 0 {
+					_ = natcore.BackFsEnsureDir(objDir)
+					let activeNamesByBundle: Map[I64, Set[String]] = [:]
+					for idx in workOrder {
+						let bIdx = fnBundleIdx[idx]
+						if dirtyBundleSet.Has(bIdx) {
+							if !activeNamesByBundle.Has(bIdx) {
+								activeNamesByBundle.Set(bIdx, [])
+							}
+							if let .Some(aset) = activeNamesByBundle.Get(bIdx) {
+								aset.Add(funcs[idx].name)
+							}
+						}
+					}
+					let savePaths: List[String] = []
+					let saveLists: List[List[^NatObjFuncShard]] = []
+					for bIdx in dirtyBundleOrder {
+						let bm = loadedBundles[bIdx]
+						let slist: List[^NatObjFuncShard] = []
+						let activeCount = if let .Some(aset) = activeNamesByBundle.Get(bIdx) {
+							aset.Len()
+						} else {
+							0
+						}
+						let trimStale = bm.Len() > activeCount + X64_OBJ_MAX_STALE_EXTRA
+						for k, v in bm {
+							if !trimStale {
+								slist.Push(v)
+							} else if let .Some(aset) = activeNamesByBundle.Get(bIdx) {
+								if aset.Has(k) {
+									slist.Push(v)
+								}
+							}
+						}
+						savePaths.Push(bundlePaths[bIdx])
+						saveLists.Push(slist)
+					}
+					X64SaveObjBundlesParallel(savePaths, saveLists)
+				}
+				let tAfterSave = if doTime { time.NowNanos() } else { 0 }
+				if doTime {
+					emitNs = tAfterSave - tObj0
+					Println("[timing:lobj-cache] funcs=" + workOrder.Len().ToString() + " hit=" +
+						hitCount.ToString() + " miss=" + missOrder.Len().ToString() + " bundles=" +
+						nBundles.ToString() + " dirty=" + dirtyBundleOrder.Len().ToString() +
+						" load=" + ((tAfterLoad - tObj0) / 1000000).ToString() + "ms" + " hash=" +
+						((tAfterHash - tAfterLoad) / 1000000).ToString() + "ms" + " emit=" +
+						((tAfterEmit - tAfterHash) / 1000000).ToString() + "ms" + " save=" +
+						((tAfterSave - tAfterEmit) / 1000000).ToString() + "ms")
+				}
+			} else {
+				let workerBuckets: List[List[I64]] = []
+				var w = 0
+				for w < nWorkers {
+					workerBuckets.Push([])
+					w += 1
+				}
+				var wi = 0
+				for wi < workOrder.Len() {
+					let band = wi / nWorkers
+					let rem = wi % nWorkers
+					let targetW = if (band & 1) == 0 {
+						rem
+					} else {
+						nWorkers - 1 - rem
+					}
+					workerBuckets[targetW].Push(workOrder[wi])
+					wi += 1
+				}
+				let tasks: List[Task[I64]] = []
+				w = 0
+				for w < nWorkers {
+					let myList = workerBuckets[w]
+					let tk = spawn {
+						for idx in myList {
+							plans[idx] = .Some(box PlanFunctionFrameAndRegs(
+								funcs[idx],
+								prog,
+								tlsMap,
+								canGcs[idx],
+								isSysV,
+								roRegPairRet.Has(funcs[idx].name)
+							))
+						}
+						0
+					}
+					tasks.Push(tk)
+					w += 1
+				}
+				for tk in tasks {
+					_ = tk.Join()
+				}
+
+				// Assign deterministic ftrace helper sequence numbers before parallel codegen
+				let ftraceSeqs: List[I64] = []
+				let shards: List[?^NatLinker] = []
+				fi = 0
+				for fi < nF {
+					shards.Push(.None)
+					if let .Some(pl) = plans[fi] {
+						let fn = prog.funcs[fi]
+						if !fn.isNoGC && canGcs[fi] && pl.gcTraceSlotOffs.Len() > 0 {
+							ftraceSeqs.Push(self.traceHelperSeq)
+							self.traceHelperSeq += 1
+						} else {
+							ftraceSeqs.Push(-1)
+						}
+					} else {
+						ftraceSeqs.Push(-1)
+					}
+					fi += 1
+				}
+
+				let tEmit0 = if doTime { time.NowNanos() } else { 0 }
+				let emitTasks: List[Task[I64]] = []
+				w = 0
+				for w < nWorkers {
+					let myList = workerBuckets[w]
+					let tk = spawn {
+						for idx in myList {
+							if let .Some(pl) = plans[idx] {
+								var sh = NatLinker{
+									target: spec
+									assem: X64Asm.New()
+									rdata: natcore.NatBuf.New()
+									data: natcore.NatBuf.New()
+									fnAddrs: [:]
+									rdataAddrs: roRdataAddrs
+									dataAddrs: roDataAddrs
+									tlsOffsets: tlsMap
+									tlsTotalSize: 0
+									userTlsOff: 0
+									userTlsSize: 0
+									externLibs: [:]
+									usedExterns: []
+									usedExternSet: []
+									definedSyms: []
+									preDefinedSyms: roPreDef
+									allFuncs: roAllFuncs
+									canTriggerGc: roCanGc
+									regPairRetFuncs: roRegPairRet
+									stackFuncs: []
+									stackSites: []
+									blockingWrappers: []
+									blockingWrapperSet: []
+									errors: []
+									traceHelperSeq: if ftraceSeqs[idx] >= 0 {
+										ftraceSeqs[idx]
+									} else {
+										0
+									}
+									isShared: roIsShared
+									noLibc: roNoLibc
+									useLinuxSyscall: roUseLinuxSys
+									sharedName: roSharedName
+									panicHandlerSym: roPanicSym
+									hotUpdateMode: roHotMode
+									hotFuncIds: roHotIds
+									lmodMode: roLmodMode
+									importedFuncAbis: roImpAbis
+								}
+								sh.EmitIrFuncWithPlan(funcs[idx], prog, *pl, canGcs[idx])
+								shards[idx] = .Some(box sh)
+							}
+						}
+						0
+					}
+					emitTasks.Push(tk)
+					w += 1
+				}
+				for tk in emitTasks {
+					_ = tk.Join()
+				}
+
+				// Merge emitted function shards in deterministic sequential order
+				fi = 0
+				for fi < nF {
+					if let .Some(sh) = shards[fi] {
+						let fn = prog.funcs[fi]
+						let baseOff = self.assem.code.Len()
+						let shBytes = sh.assem.code.bytes
+						let nB = shBytes.Len()
+						self.assem.code.AppendU8List(shBytes, nB)
+						for rel in sh.assem.relocs {
+							self.assem.relocs.Push(natcore.NatReloc{
+								sec: rel.sec
+								off: rel.off + baseOff
+								sym: rel.sym
+								isAbs64: rel.isAbs64
+								addend: rel.addend
+							})
+						}
+						self.definedSyms.Add(fn.name)
+						self.fnAddrs.Set(fn.name, baseOff + sh.fnAddrs.GetOr(fn.name, 0))
+						if ftraceSeqs[fi] >= 0 {
+							let ftSym = "__lin_ftrace_" + fn.name
+							self.definedSyms.Add(ftSym)
+							self.fnAddrs.Set(ftSym, baseOff + sh.fnAddrs.GetOr(ftSym, 0))
+						}
+						let newFuncIdx = self.stackFuncs.Len()
+						for sf in sh.stackFuncs {
+							self.stackFuncs.Push(natcore.NatStackFuncRec{
+								startOff: sf.startOff + baseOff
+								endOff: sf.endOff + baseOff
+								saveRegsPacked: sf.saveRegsPacked
+								ptrOffs: sf.ptrOffs
+								traceSym: sf.traceSym
+							})
+						}
+						for ss in sh.stackSites {
+							self.stackSites.Push(natcore.NatStackSiteRec{
+								retOff: ss.retOff + baseOff
+								funcIdx: newFuncIdx
+								liveRegMask: ss.liveRegMask
+								extraPtrs: ss.extraPtrs
+								extraAggs: ss.extraAggs
+							})
+						}
+						for df in sh.debugFuncs {
+							var dfCopy = df
+							dfCopy.startOff += baseOff
+							dfCopy.endOff += baseOff
+							self.debugFuncs.Push(dfCopy)
+						}
+						for sym in sh.usedExterns {
+							_ = self.RequireExtern(sym, sh.externLibs.GetOr(sym, ""))
+						}
+						for sym in sh.blockingWrappers {
+							_ = self.RequireBlockingWrapper(sym, sh.externLibs.GetOr(sym, ""))
+						}
+						for err in sh.errors {
+							self.errors.Push(err)
+						}
+					}
+					fi += 1
+				}
+				if doTime {
+					emitNs = time.NowNanos() - tEmit0
+				}
+			}
+		} else {
+			for fn in prog.funcs {
+				if self.hasReach && !self.reachFuncs.Has(fn.name) {
+					continue
+				}
+				if self.lmodMode && self.preDefinedSyms.Has(fn.name) {
+					continue
+				}
+				let t0 = if doTime { time.NowNanos() } else { 0 }
+				self.EmitIrFunc(fn, prog)
+				if doTime {
+					let dt = time.NowNanos() - t0
+					emitNs += dt
+					if dt > slowNs {
+						slowNs = dt
+						slowFn = fn.name
+					}
+				}
+			}
+		}
+		if doTime && emitNs > 100000000 {
+			Println("[timing:x64-funcs] total=" + (emitNs / 1000000).ToString() + "ms slowest=" +
+				slowFn + "(" + (slowNs / 1000000).ToString() + "ms) nFuncs=" +
+				prog.funcs.Len().ToString())
+		}
+	}
+
+	fun EmitStackMapTables(var self) {
+		let emptyAggs: List[List[natcore.NatStackAggItem]] = []
+		natcore.NatEmitStackMapTables(
+			var self.rdata,
+			self.fnAddrs,
+			self.rdataAddrs,
+			self.assem.code.Len(),
+			self.stackFuncs,
+			self.stackSites,
+			emptyAggs,
+			false,
+			self.debugFuncs,
+			true
+		)
+	}
+}
+
+/// Compiles Lin AST + optional pure-Lin runtime AST directly into a standalone PE64 or ELF64 binary without calling gcc/ld.
+pub fun CompileNativePE64(
+	files: List[syntax.FileNode],
+	rtFilesIn: List[syntax.FileNode],
+	outExe: String,
+	testMode: Bool,
+	benchMode: Bool,
+	filter: String
+) -> List[diag.Diagnostic] {
+	CompileNativeForSpec(files, rtFilesIn, outExe, testMode, benchMode, filter, target.NewTargetSpec(.X86_64, .Windows))
+}
+
+/// Compiles Lin AST + optional pure-Lin runtime AST for `targetOS` ("windows" | "linux") + `targetArch` ("x86_64").
+pub fun CompileNativeForTarget(
+	files: List[syntax.FileNode],
+	rtFilesIn: List[syntax.FileNode],
+	outExe: String,
+	testMode: Bool,
+	benchMode: Bool,
+	filter: String,
+	targetOS: String,
+	targetArch: String
+) -> List[diag.Diagnostic] {
+	CompileNativeForSpec(
+		files,
+		rtFilesIn,
+		outExe,
+		testMode,
+		benchMode,
+		filter,
+		target.TargetSpecFromStrings(targetOS, targetArch)
+	)
+}
+
+/// Compiles Lin AST + optional pure-Lin runtime AST for a strongly-typed `target.TargetSpec`.
+pub fun CompileNativeForSpec(
+	files: List[syntax.FileNode],
+	rtFilesIn: List[syntax.FileNode],
+	outExe: String,
+	testMode: Bool,
+	benchMode: Bool,
+	filter: String,
+	spec: target.TargetSpec
+) -> List[diag.Diagnostic] {
+	CompileNativeForSpecWithMode(files, rtFilesIn, outExe, testMode, benchMode, filter, spec, false, false, false)
+}
+
+pub fun CompileNativeSharedForSpec(
+	files: List[syntax.FileNode],
+	rtFilesIn: List[syntax.FileNode],
+	outLib: String,
+	spec: target.TargetSpec
+) -> List[diag.Diagnostic] {
+	CompileNativeForSpecWithMode(files, rtFilesIn, outLib, false, false, "", spec, true, false, false)
+}
+
+pub fun CompileNativeStaticForSpec(
+	files: List[syntax.FileNode],
+	rtFilesIn: List[syntax.FileNode],
+	outLib: String,
+	spec: target.TargetSpec
+) -> List[diag.Diagnostic] {
+	CompileNativeForSpecWithMode(files, rtFilesIn, outLib, false, false, "", spec, false, true, false)
+}
+
+pub fun CompileNativeNoLibcForSpec(
+	files: List[syntax.FileNode],
+	rtFilesIn: List[syntax.FileNode],
+	outExe: String,
+	spec: target.TargetSpec
+) -> List[diag.Diagnostic] {
+	CompileNativeForSpecWithMode(files, rtFilesIn, outExe, false, false, "", spec, false, false, true)
+}
+
+pub fun CompileNativeHotUpdateForSpec(
+	files: List[syntax.FileNode],
+	rtFilesIn: List[syntax.FileNode],
+	outExe: String,
+	spec: target.TargetSpec,
+	isShared: Bool,
+	isStatic: Bool,
+	noLibc: Bool,
+	hotFilePaths: Set[String],
+	metaOutPath: String
+) -> List[diag.Diagnostic] {
+	let cfg = box natcore.HotBuildConfig{ enabled: true; hotFilePaths: hotFilePaths; metaOutPath: metaOutPath }
+	CompileNativeForSpecFull(files, rtFilesIn, outExe, false, false, "", spec, isShared, isStatic, noLibc, cfg)
+}
+
+fun CompileNativeForSpecWithMode(
+	files: List[syntax.FileNode],
+	rtFilesIn: List[syntax.FileNode],
+	outExe: String,
+	testMode: Bool,
+	benchMode: Bool,
+	filter: String,
+	spec: target.TargetSpec,
+	isShared: Bool,
+	isStatic: Bool,
+	noLibc: Bool
+) -> List[diag.Diagnostic] {
+	let emptyHot: Set[String] = []
+	let cfg = box natcore.HotBuildConfig{ enabled: false; hotFilePaths: emptyHot; metaOutPath: "" }
+	CompileNativeForSpecFull(
+		files,
+		rtFilesIn,
+		outExe,
+		testMode,
+		benchMode,
+		filter,
+		spec,
+		isShared,
+		isStatic,
+		noLibc,
+		cfg
+	)
+}
+
+fun CompileNativeForSpecFull(
+	files: List[syntax.FileNode],
+	rtFilesIn: List[syntax.FileNode],
+	outExe: String,
+	testMode: Bool,
+	benchMode: Bool,
+	filter: String,
+	spec: target.TargetSpec,
+	isShared: Bool,
+	isStatic: Bool,
+	noLibc: Bool,
+	hotCfg: ^natcore.HotBuildConfig
+) -> List[diag.Diagnostic] {
+	let hotUpdate = hotCfg.enabled
+	let hotFilePaths = hotCfg.hotFilePaths
+	let metaOutPath = hotCfg.metaOutPath
+	let tOS = spec.OsName()
+	let tArch = spec.ArchName()
+	let errs: List[diag.Diagnostic] = []
+	if !spec.SupportsNativeX64() {
+		errs.Push(diag.NewDiag(
+			.BE009,
+			"native_x64: unsupported native target " + spec.ShortName() + " (supported: x86_64-windows, x86_64-linux)"
+		))
+		return errs
+	}
+	let timing = ir.IsTimingsMode()
+	let tStart = if timing { time.NowNanos() } else { 0 }
+	let effFiles = natcore.AppendHotRuntimeFiles(files, rtFilesIn, hotUpdate, errs)
+	if errs.Len() > 0 {
+		return errs
+	}
+	let userNoRt = !testMode && !benchMode && rtFilesIn.Len() == 0
+	if hotUpdate {
+		ir.SetHotNoInlineMode(true)
+	}
+	let userIr = ir.LowerProgramToIRForTarget(effFiles, testMode, benchMode, filter, userNoRt, tOS, tArch)
+	if hotUpdate {
+		ir.SetHotNoInlineMode(false)
+	}
+	let tAfterUserIr = if timing { time.NowNanos() } else { 0 }
+	if userIr.errors.Len() > 0 {
+		for e in userIr.errors {
+			errs.Push(e)
+		}
+		return errs
+	}
+
+	let rtRoot = natcore.ResolveRuntimeRootDir(rtFilesIn)
+
+	// Detect if user code imports any C symbol outside our pure-Lin Linux syscall runtime
+	let firstThirdPartySym = if spec.IsLinux() && !isShared && !isStatic {
+		natcore.FindThirdPartyLinuxExtern(userIr)
+	} else {
+		""
+	}
+	let userHasThirdPartyExtern = firstThirdPartySym != ""
+	if noLibc && userHasThirdPartyExtern {
+		errs.Push(diag.NewDiag(
+			.BE003,
+			"no_libc: cannot link external C symbol '" + firstThirdPartySym +
+				"' when no_libc = true / --no-libc is enabled"
+		))
+		return errs
+	}
+	let wantLinuxSyscall = spec.IsLinux() && !isShared && !isStatic && rtFilesIn.Len() > 0 &&
+		!userHasThirdPartyExtern && (noLibc || os.Env("LIN_USE_LIBC") != "1")
+	let rtOS = if spec.IsOhos() {
+		"linux"
+	} else if spec.IsIos() || spec.IsFreeBSD() {
+		"macos"
+	} else {
+		tOS
+	}
+	let tryRtLmod = !hotUpdate && !isStatic && !natcore.IsSizeReportEnabled() && rtFilesIn.Len() > 0 &&
+		natcore.BackOsEnv("LIN_CACHE") != "0"
+	var rtLmodOpt: ?^natcore.NatLmodObj = .None
+	var rtIr = ir.NewEmptyIrProgram()
+	var useLinuxSyscall = false
+	if tryRtLmod {
+		rtLmodOpt = LoadOrBuildX64RuntimeLmod(rtFilesIn, [], rtRoot, spec, isShared, noLibc, wantLinuxSyscall, errs)
+		if errs.Len() > 0 {
+			return errs
+		}
+		if let .Some(rtObj) = rtLmodOpt {
+			useLinuxSyscall = rtObj.useLinuxSyscall
+		}
+	} else {
+		let rtRes = natcore.LoadOrBuildNativeRtIr(rtFilesIn, rtRoot, rtOS, tArch, wantLinuxSyscall, errs)
+		if errs.Len() > 0 {
+			return errs
+		}
+		rtIr = rtRes.prog
+		useLinuxSyscall = rtRes.useLinuxSyscall
+	}
+
+	var lk = NatLinker.NewForSpec(spec)
+	lk.useLinuxSyscall = useLinuxSyscall
+	let hasRtLmod = match rtLmodOpt {
+		.Some(_) => true
+		.None => false
+	}
+	if !hotUpdate {
+		let osExtraRoots: List[String] = [
+			"lin_panic", "lin_set_args", "lin_nat_init_args", "lin_gc_shutdown",
+			"lin_gc_export_leave", "lin_rt_gc_inhibit_set", "lin_nat_longjmp", "lin_sys_vsnprintf",
+			"lin_sys_vprintf", "lin_nat_dump_backtrace", "calloc", "memcmp", "exit"
+		]
+		let reach = ir.ComputeIrReachable(
+			userIr,
+			if !hasRtLmod && rtFilesIn.Len() > 0 {
+				.Some(rtIr)
+			} else {
+				.None
+			},
+			[],
+			osExtraRoots
+		)
+		lk.hasReach = true
+		lk.reachFuncs = reach.funcs
+		lk.reachGlobals = reach.globals
+		lk.reachVtables = reach.vtables
+	}
+	let rtCanGcSeed: Map[String, Bool] = [:]
+	if let .Some(rtObj) = rtLmodOpt {
+		let rtDefined: Set[String] = []
+		for sd in rtObj.fnSyms {
+			lk.preDefinedSyms.Add(sd.sym)
+			rtDefined.Add(sd.sym)
+		}
+		var gi = 0
+		for gi < rtObj.canTriggerGcSyms.Len() {
+			rtCanGcSeed.Set(rtObj.canTriggerGcSyms[gi], rtObj.canTriggerGcVals[gi])
+			gi += 1
+		}
+		var ai = 0
+		for ai < rtObj.funcAbiSyms.Len() {
+			lk.importedFuncAbis.Set(rtObj.funcAbiSyms[ai], rtObj.funcAbiVals[ai])
+			ai += 1
+		}
+		let seenUser: Set[String] = []
+		for fn in userIr.funcs {
+			if !fn.isBodyLowered || fn.blocks.Len() == 0 {
+				continue
+			}
+			if seenUser.Has(fn.name) {
+				errs.Push(diag.NewDiag(.BE001, "duplicate symbol definition: " + fn.name))
+			} else {
+				seenUser.Add(fn.name)
+				if rtDefined.Has(fn.name) && !fn.isWeak {
+					errs.Push(diag.NewDiag(.BE001, "duplicate symbol definition: " + fn.name))
+				}
+			}
+		}
+		if errs.Len() > 0 {
+			return errs
+		}
+	} else {
+		natcore.CheckDuplicateIrSymbols(rtIr, userIr, rtFilesIn.Len() > 0, errs)
+		if errs.Len() > 0 {
+			return errs
+		}
+		if rtFilesIn.Len() > 0 {
+			for fn in rtIr.funcs {
+				if !lk.hasReach || lk.reachFuncs.Has(fn.name) {
+					lk.allFuncs.Set(fn.name, fn)
+				}
+			}
+		}
+	}
+	for fn in userIr.funcs {
+		if !lk.hasReach || lk.reachFuncs.Has(fn.name) {
+			lk.allFuncs.Set(fn.name, fn)
+		}
+		if (isShared || isStatic) && fn.isExport {
+			lk.exportSyms.Push(fn.name)
+			if fn.isWeak {
+				lk.weakSyms.Add(fn.name)
+			}
+		}
+	}
+	lk.isShared = isShared
+	lk.noLibc = (noLibc && !useLinuxSyscall) || spec.os == .Freestanding ||
+		(spec.IsLinux() && rtFilesIn.Len() == 0 && !isShared && !isStatic && userIr.externs.Len() == 0)
+	lk.sharedName = manifest.BaseNameOf(outExe)
+	lk.panicHandlerSym = userIr.panicHandlerSym
+
+	var entrySym = ""
+	var entryRetNonVoid = false
+	for fn in userIr.funcs {
+		if fn.isEntryMain {
+			entrySym = fn.name
+			entryRetNonVoid = match fn.retKind {
+				.Void => false
+				_ => true
+			}
+			break
+		}
+	}
+
+	// Register TLS layout across runtime + user BEFORE codegen so TLS offsets are finalized
+	if let .Some(rtObj) = rtLmodOpt {
+		for tg in rtObj.tlsGlobals {
+			if !lk.tlsOffsets.Has(tg.sym) {
+				let off = natcore.NatAlignUp(lk.tlsTotalSize, if tg.align > 1 { tg.align } else { 1 })
+				lk.tlsOffsets.Set(tg.sym, off)
+				lk.tlsTotalSize = off + (if tg.size > 0 { tg.size } else { 8 })
+			}
+		}
+	} else {
+		for g in rtIr.globals {
+			if g.isThreadLocal && !lk.tlsOffsets.Has(g.sym) {
+				let off = natcore.NatAlignUp(lk.tlsTotalSize, if g.align > 1 { g.align } else { 1 })
+				lk.tlsOffsets.Set(g.sym, off)
+				lk.tlsTotalSize = off + (if g.size > 0 { g.size } else { 8 })
+			}
+		}
+	}
+	lk.userTlsOff = lk.tlsTotalSize
+	for g in userIr.globals {
+		if g.isThreadLocal && !lk.tlsOffsets.Has(g.sym) {
+			let off = natcore.NatAlignUp(lk.tlsTotalSize, if g.align > 1 { g.align } else { 1 })
+			lk.tlsOffsets.Set(g.sym, off)
+			lk.tlsTotalSize = off + (if g.size > 0 { g.size } else { 8 })
+		}
+	}
+	lk.userTlsSize = lk.tlsTotalSize - lk.userTlsOff
+
+	// Optional --hot-update baseline metadata & prologue registration
+	var hotMeta = hot.EmptyBaselineMeta(spec.ShortName())
+	if hotUpdate {
+		let hotFuncNames: Set[String] = []
+		for fn in userIr.funcs {
+			if !fn.isBodyLowered || fn.isEntryMain || fn.isNoGC {
+				continue
+			}
+			if fn.name.StartsWith("__lin_") || fn.name.StartsWith("lin_hot_") ||
+					fn.name.StartsWith("mod_std_") || fn.name.Contains("mod___hot_rt_") ||
+					fn.name.Contains("mod_core_") {
+				continue
+			}
+			if hotFilePaths.Len() == 0 || hotFilePaths.Has(fn.sourceFile) {
+				hotFuncNames.Add(fn.name)
+			}
+		}
+		hotMeta = hot.BuildBaselineMeta(userIr, spec.ShortName(), hotFuncNames)
+		hotMeta = hot.AppendRuntimeAotSyms(hotMeta, rtIr)
+		lk.hotUpdateMode = true
+		lk.hotFuncCount = hotMeta.hotFuncs.Len()
+		lk.hotFuncIds = [:]
+		for hf in hotMeta.hotFuncs {
+			lk.hotFuncIds.Set(hf.name, hf.funcId)
+		}
+		if metaOutPath != "" {
+			let metaDir = manifest.DirOfPath(metaOutPath)
+			if metaDir != "." {
+				_ = fs.EnsureDir(metaDir)
+			}
+			if !(match fs.WriteText(metaOutPath, hot.EncodeBaselineMetaJson(hotMeta)) {
+					.Ok(_) => true
+					.Err(_) => false
+				}) {
+				errs.Push(diag.NewDiag(.BE004, "hot-update: failed to write baseline metadata " + metaOutPath))
+				return errs
+			}
+		}
+	}
+
+	let tBeforeCodegen = if timing { time.NowNanos() } else { 0 }
+	if hasRtLmod {
+		lk.ComputeCanTriggerGcWithSeed(rtCanGcSeed)
+	} else {
+		lk.ComputeCanTriggerGc()
+	}
+	lk.ComputeRegPairRetFuncs(userIr, rtIr, isStatic)
+	let tAfterGc = if timing { time.NowNanos() } else { 0 }
+	if !isStatic || rtFilesIn.Len() > 0 {
+		lk.EmitNativeCoreStubs(entrySym, entryRetNonVoid)
+	}
+	let tAfterStubs = if timing { time.NowNanos() } else { 0 }
+	if let .Some(rtObj) = rtLmodOpt {
+		lk.MergeLmodObj(rtObj, isStatic)
+	} else if rtFilesIn.Len() > 0 {
+		lk.EmitProgramDataAndFuncs(rtIr)
+	}
+	let tAfterRtCg = if timing { time.NowNanos() } else { 0 }
+	lk.EmitProgramDataAndFuncs(userIr)
+	if hasRtLmod {
+		lk.EmitDeferredBssGlobals()
+	}
+	if hotUpdate {
+		lk.EmitHotBaselineTables(hotMeta)
+	}
+	if natcore.IsSizeReportEnabled() {
+		let addrs: List[I64] = []
+		let names: List[String] = []
+		for nm, off in lk.fnAddrs {
+			if nm == "__lin_text_base" {
+				continue
+			}
+			addrs.Push(off)
+			names.Push(nm)
+		}
+		// Sort by offset ascending to derive per-function byte sizes
+		var si = 0
+		for si < addrs.Len() {
+			var minIdx = si
+			var sj = si + 1
+			for sj < addrs.Len() {
+				if addrs[sj] < addrs[minIdx] {
+					minIdx = sj
+				}
+				sj += 1
+			}
+			if minIdx != si {
+				let ta = addrs[si]
+				addrs[si] = addrs[minIdx]
+				addrs[minIdx] = ta
+				let tn = names[si]
+				names[si] = names[minIdx]
+				names[minIdx] = tn
+			}
+			si += 1
+		}
+		let fnStats: List[natcore.BareFuncStat] = []
+		let totalCode = lk.assem.code.Len()
+		si = 0
+		for si < addrs.Len() {
+			let nextOff = if si + 1 < addrs.Len() {
+				addrs[si + 1]
+			} else {
+				totalCode
+			}
+			let sz = if nextOff > addrs[si] {
+				nextOff - addrs[si]
+			} else {
+				0
+			}
+			fnStats.Push(natcore.BareFuncStat{
+				name: names[si]
+				codeSize: sz
+				frameSize: 0
+				isIrq: false
+			})
+			si += 1
+		}
+		natcore.SetLastBareDetailReport(natcore.FormatNativeSizeReport(spec.ShortName(), totalCode, lk.rdata.Len(), lk.data.Len(), fnStats))
+	}
+	let tAfterCodegen = if timing { time.NowNanos() } else { 0 }
+
+	lk.EmitBlockingWrappers()
+	lk.EmitStackMapTables()
+	var linkIn = natcore.NatLinkInput{
+		target: lk.target
+		code: lk.assem.code
+		relocs: lk.assem.relocs
+		rdata: lk.rdata
+		data: lk.data
+		fnAddrs: lk.fnAddrs
+		rdataAddrs: lk.rdataAddrs
+		dataAddrs: lk.dataAddrs
+		externLibs: lk.externLibs
+		usedExterns: lk.usedExterns
+		errors: lk.errors
+		isShared: lk.isShared
+		sharedName: lk.sharedName
+		exportSyms: lk.exportSyms
+		weakSyms: lk.weakSyms
+		debugFuncs: lk.debugFuncs
+	}
+	let exeBytes = if isStatic {
+		match linkIn.target.Format() {
+			.PE64 => linker.LinkCOFFStaticLib(var linkIn)
+			.ELF64 => linker.LinkELF64StaticLib(var linkIn)
+			_ => {
+				linkIn.errors.Push(diag.NewDiag(.BE009, "native_x64: no static lib emitter for target " + linkIn.target.ShortName()))
+				let empty: List[U8] = []
+				empty
+			}
+		}
+	} else {
+		match linkIn.target.Format() {
+			.PE64 => linker.LinkPE64Exe(var linkIn)
+			.ELF64 => linker.LinkELF64Exe(var linkIn)
+			_ => {
+				linkIn.errors.Push(diag.NewDiag(.BE009, "native_x64: no native linker implemented for target " + linkIn.target.ShortName()))
+				let empty: List[U8] = []
+				empty
+			}
+		}
+	}
+	let tAfterLink = if timing { time.NowNanos() } else { 0 }
+	if timing {
+		Println("[timing:x64] userIr=" + ((tAfterUserIr - tStart) / 1000000).ToString() + "ms rtIr=" +
+			((tBeforeCodegen - tAfterUserIr) / 1000000).ToString() + "ms canGc=" +
+			((tAfterGc - tBeforeCodegen) / 1000000).ToString() + "ms stubs=" +
+			((tAfterStubs - tAfterGc) / 1000000).ToString() + "ms rtCg=" +
+			((tAfterRtCg - tAfterStubs) / 1000000).ToString() + "ms userCg=" +
+			((tAfterCodegen - tAfterRtCg) / 1000000).ToString() + "ms link=" +
+			((tAfterLink - tAfterCodegen) / 1000000).ToString() + "ms")
+	}
+	for le in lk.errors {
+		errs.Push(le)
+	}
+	if errs.Len() > 0 {
+		return errs
+	}
+
+	let outDir = manifest.DirOfPath(outExe)
+	if outDir != "." {
+		_ = fs.EnsureDir(outDir)
+	}
+	if !(match fs.WriteBytes(outExe, exeBytes.AsSlice()) {
+			.Ok(_) => true
+			.Err(_) => false
+		}) {
+		errs.Push(diag.NewDiag(.BE004, "native_x64: failed to write native executable " + outExe))
+	} else if lk.IsLinux() && !isShared && !isStatic {
+		natcore.NatMarkExecutableIfUnixHost(outExe)
+	}
+	errs
+}

@@ -1,0 +1,1326 @@
+@file:When(BuildTarget.HAS_THREADS)
+
+import std.os
+import std.fs
+import std.process
+import std.runtime
+import diag
+import target
+import manifest
+import sem
+import ir
+import backend
+import driver
+
+fun DefaultTestJobs() -> I64 {
+	let envProcs = os.Env("LIN_MAXPROCS")
+	if envProcs != "" {
+		let v = driver.ParsePositiveInt(envProcs, 0)
+		if v > 0 {
+			return v
+		}
+	}
+	let cpus = runtime.NumCpu()
+	let half = cpus / 2
+	if half < 1 {
+		1
+	} else if half > 4 {
+		4
+	} else {
+		half
+	}
+}
+
+@Extern("lin_os_now_nanos")
+fun main_now_nanos() -> I64
+
+struct TestJobSpec {
+	pub ctx: manifest.TargetContext
+	pub filter: String
+}
+
+fun PadRight(s: String, width: I64) -> String {
+	if s.Len() >= width {
+		return s
+	}
+	let sb = StringBuilder.New()
+	sb.Append(s)
+	var i = s.Len()
+	for i < width {
+		sb.Append(" ")
+		i += 1
+	}
+	sb.Build()
+}
+
+fun FormatDurationSecs(ns: I64) -> String {
+	let ms = if ns > 0 { ns / 1000000 } else { 0 }
+	let secs = ms / 1000
+	let centis = ms % 1000 / 10
+	let cStr = if centis < 10 {
+		"0" + centis.ToString()
+	} else {
+		centis.ToString()
+	}
+	secs.ToString() + "." + cStr + "s"
+}
+
+fun TrimTrailingNewlines(s: String) -> String {
+	var end = s.Len()
+	for end > 0 {
+		let b = s.ByteAt(end - 1)
+		if b == b'\n' || b == b'\r' {
+			end -= 1
+		} else {
+			break
+		}
+	}
+	s.Slice(0, end)
+}
+
+fun SplitLastOutputLine(raw: String) -> struct(String, String) {
+	let trimmed = TrimTrailingNewlines(raw)
+	if trimmed.Len() == 0 {
+		return .("", "")
+	}
+	var lastNl = -1
+	var i = trimmed.Len() - 1
+	for i >= 0 {
+		if trimmed.ByteAt(i) == b'\n' {
+			lastNl = i
+			break
+		}
+		i -= 1
+	}
+	if lastNl < 0 {
+		return .("", trimmed)
+	}
+	let body = TrimTrailingNewlines(trimmed.Slice(0, lastNl))
+	let last = TrimTrailingNewlines(trimmed.Slice(lastNl + 1, trimmed.Len()))
+	.(body, last)
+}
+
+fun SplitTargetAndTestFilter(raw: String) -> struct(String, String) {
+	if raw == "..." || raw.EndsWith("/...") || raw.EndsWith("\\...") {
+		return .(raw, "")
+	}
+	if raw.EndsWith(".lin") || raw.Contains("/") || raw.Contains("\\") || fs.IsDir(raw) {
+		return .(raw, "")
+	}
+	let fullDir = manifest.ImportRelDir(raw)
+	if fs.IsDir(fullDir) {
+		return .(fullDir, "")
+	}
+	var lastDot = -1
+	var i = 0
+	for i < raw.Len() {
+		if raw.ByteAt(i) == b'.' {
+			lastDot = i
+		}
+		i += 1
+	}
+	if lastDot > 0 && lastDot + 1 < raw.Len() {
+		let modDir = manifest.ImportRelDir(raw.Slice(0, lastDot))
+		if fs.IsDir(modDir) {
+			return .(modDir, raw.Slice(lastDot + 1, raw.Len()))
+		}
+	}
+	.(raw, "")
+}
+
+fun DirHasDirectLinFiles(dir: String) -> Bool {
+	if !fs.IsDir(dir) {
+		return false
+	}
+	for ent in match fs.ListEntries(dir) {
+		.Ok(_v) => _v
+		.Err(_) => List[String].New()
+	} {
+		if ent.EndsWith(".lin") && !manifest.IsIgnoredEntryName(ent) {
+			let full = if dir == "." { ent } else { dir + "/" + ent }
+			if !fs.IsDir(full) {
+				return true
+			}
+		}
+	}
+	false
+}
+
+fun AppendPrefixTestTargets(prefix: String, effFilter: String, out: List[TestJobSpec]) {
+	let rootCtx = manifest.ResolveTargetContext("")
+	var matchedWs = false
+	if rootCtx.manifest.found && rootCtx.manifest.members.Len() > 0 {
+		let wsTargets: List[manifest.TargetContext] = []
+		manifest.CollectWorkspaceTargets(rootCtx.projectDir, rootCtx.manifest, wsTargets)
+		for mctx in wsTargets {
+			if prefix == "" || mctx.entry == prefix || mctx.entry.StartsWith(prefix + "/") ||
+					mctx.entry.StartsWith(prefix + "\\") {
+				out.Push(TestJobSpec{ ctx: mctx; filter: effFilter })
+				matchedWs = true
+			}
+		}
+	}
+	if !matchedWs {
+		let scanDir = if prefix == "" { "." } else { prefix }
+		let subTargets: List[manifest.TargetContext] = []
+		manifest.CollectDirTestTargets(scanDir, subTargets)
+		for sc in subTargets {
+			out.Push(TestJobSpec{ ctx: sc; filter: effFilter })
+		}
+	}
+}
+
+fun ExpandTestJobSpecs(rawTargets: List[String], globalFilter: String) -> List[TestJobSpec] {
+	let out: List[TestJobSpec] = []
+	if rawTargets.Len() == 0 {
+		let rootCtx = manifest.ResolveTargetContext("")
+		if rootCtx.manifest.found && rootCtx.manifest.members.Len() > 0 {
+			let wsTargets: List[manifest.TargetContext] = []
+			manifest.CollectWorkspaceTargets(rootCtx.projectDir, rootCtx.manifest, wsTargets)
+			for mctx in wsTargets {
+				out.Push(TestJobSpec{ ctx: mctx; filter: globalFilter })
+			}
+		} else if rootCtx.entry != "" {
+			if fs.IsDir(rootCtx.entry) {
+				let subTargets: List[manifest.TargetContext] = []
+				manifest.CollectDirTestTargets(rootCtx.entry, subTargets)
+				for sc in subTargets {
+					out.Push(TestJobSpec{ ctx: sc; filter: globalFilter })
+				}
+			} else {
+				out.Push(TestJobSpec{ ctx: rootCtx; filter: globalFilter })
+			}
+		}
+		return out
+	}
+	for raw in rawTargets {
+		let pair = SplitTargetAndTestFilter(raw)
+		let pathPart = pair.0
+		let effFilter = if pair.1 != "" { pair.1 } else { globalFilter }
+		if pathPart == "..." || pathPart.EndsWith("/...") || pathPart.EndsWith("\\...") {
+			let prefix = if pathPart == "..." {
+				""
+			} else {
+				pathPart.Slice(0, pathPart.Len() - 4)
+			}
+			AppendPrefixTestTargets(prefix, effFilter, out)
+		} else {
+			let ctx = manifest.ResolveTargetContext(pathPart)
+			if ctx.manifest.found && ctx.manifest.members.Len() > 0 {
+				let wsTargets: List[manifest.TargetContext] = []
+				manifest.CollectWorkspaceTargets(ctx.projectDir, ctx.manifest, wsTargets)
+				for mctx in wsTargets {
+					out.Push(TestJobSpec{ ctx: mctx; filter: effFilter })
+				}
+			} else if ctx.entry != "" {
+				if fs.IsDir(ctx.entry) && !DirHasDirectLinFiles(ctx.entry) {
+					AppendPrefixTestTargets(ctx.entry, effFilter, out)
+				} else {
+					out.Push(TestJobSpec{ ctx: ctx; filter: effFilter })
+				}
+			}
+		}
+	}
+	out
+}
+
+fun CombineProcessOutput(out: process.Output) -> String {
+	if out.stderr.Len() == 0 {
+		return out.stdout
+	}
+	if out.stdout.Len() == 0 {
+		return out.stderr
+	}
+	if out.stdout.EndsWith("\n") {
+		return out.stdout + out.stderr
+	}
+	out.stdout + "\n" + out.stderr
+}
+
+pub fun SplitTestOutputSummary(stdoutText: String, stderrText: String) -> struct(String, String, Bool) {
+	let outParts = SplitLastOutputLine(stdoutText)
+	let lastLine = outParts.1
+	let hasSummary = lastLine.Contains("passed") || lastLine.Contains("tests found")
+	let outBody = if hasSummary {
+		outParts.0
+	} else {
+		TrimTrailingNewlines(stdoutText)
+	}
+	let errBody = TrimTrailingNewlines(stderrText)
+	let body = if outBody.Len() == 0 {
+		errBody
+	} else if errBody.Len() == 0 {
+		outBody
+	} else {
+		outBody + "\n" + errBody
+	}
+	.(body, lastLine, hasSummary)
+}
+
+fun MakeTestTmpRoot(outExe: String) -> String {
+	let base = manifest.BaseNameOf(manifest.DirOfPath(outExe))
+	let tag = if base.StartsWith("target_") && base.Len() >= 15 {
+		base.Slice(7, 15) + "_"
+	} else if base.Len() >= 8 {
+		base.Slice(0, 8) + "_"
+	} else {
+		""
+	}
+	".lin/tmp/tr_" + tag + (unsafe { main_now_nanos() }).ToString()
+}
+
+struct WsTestDone {
+	pub idx: I64
+	pub rc: I64
+	pub output: String
+}
+
+fun RunWorkspaceTestsParallel(
+	wsJobs: List[TestJobSpec],
+	rtDirArg: String,
+	stdDirArg: String,
+	spec: target.TargetSpec,
+	noCache: Bool,
+	verbose: Bool,
+	failFast: Bool,
+	jobs: I64
+) -> I64 {
+	let args = os.Args()
+	if args.Len() == 0 {
+		return 1
+	}
+	let selfExe = driver.ResolveSelfExecPath(args[0])
+	let tAll0 = unsafe { main_now_nanos() }
+	let totalJobs = wsJobs.Len()
+	let sem: Channel[I64] = Channel.New(jobs)
+	let doneCh: Channel[WsTestDone] = Channel.New(totalJobs)
+	let stopFlag = Mutex[Bool].New(false)
+	let tasks: List[Task[I64]] = []
+	var idx = 0
+	for job in wsJobs {
+		let curIdx = idx
+		let entry = job.ctx.entry
+		let filter = job.filter
+		var cmd = process.Command.New(selfExe)
+		cmd.Arg("test")
+		cmd.Arg(entry)
+		cmd.Arg("--target")
+		cmd.Arg(spec.ShortName())
+		cmd.Arg("-j")
+		cmd.Arg("1")
+		cmd.Arg("--skip-empty")
+		cmd.Arg("--single-package")
+		if noCache {
+			cmd.Arg("--no-cache")
+		}
+		if ir.IsRaceDetectMode() {
+			cmd.Arg("--race")
+		}
+		let curOpt = ir.OptModeName(ir.GetOptMode())
+		if curOpt != "default" {
+			cmd.Arg("--opt=" + curOpt)
+		}
+		let curCpu = ir.CpuBaselineName(ir.GetCpuBaselineMask())
+		if curCpu != "baseline" {
+			cmd.Arg("--cpu=" + curCpu)
+		}
+		if verbose {
+			cmd.Arg("-v")
+		}
+		if filter != "" {
+			cmd.Arg("-f")
+			cmd.Arg(filter)
+		}
+		if rtDirArg != "" {
+			cmd.Arg("--runtime")
+			cmd.Arg(rtDirArg)
+		}
+		if stdDirArg != "" {
+			cmd.Arg("--std")
+			cmd.Arg(stdDirArg)
+		}
+		let childMaxProcs = if driver.ParsePositiveInt(os.Env("LIN_MAXPROCS"), 0) == 1 {
+			"1"
+		} else {
+			"2"
+		}
+		cmd.Env("LIN_MAXPROCS", childMaxProcs)
+		let jobCmd = cmd
+		let tk = spawn {
+			_ = sem <- 1
+			if failFast && stopFlag.Get() {
+				_ = <-sem
+				_ = doneCh <- WsTestDone{ idx: curIdx; rc: -999; output: "" }
+				return -999
+			}
+			var rc: I64 = 1
+			var output = ""
+			match jobCmd.Output() {
+				.Ok(res) => {
+					rc = res.status
+					output = CombineProcessOutput(res)
+				}
+				.Err(_) => {
+					rc = 1
+				}
+			}
+			if rc != 0 && failFast {
+				stopFlag.Set(true)
+			}
+			_ = <-sem
+			_ = doneCh <- WsTestDone{ idx: curIdx; rc: rc; output: output }
+			rc
+		}
+		tasks.Push(tk)
+		idx += 1
+	}
+	var failRc: I64 = 0
+	var okPkgs: I64 = 0
+	var failPkgs: I64 = 0
+	var received = 0
+	for received < totalJobs {
+		if let .Some(done) = <-doneCh {
+			let rc = done.rc
+			if rc != -999 {
+				let out = done.output
+				if out.Len() > 0 {
+					if out.EndsWith("\n") {
+						Print(out)
+					} else {
+						Println(out)
+					}
+					os.FlushStdout()
+					if rc == 0 {
+						okPkgs += 1
+					} else {
+						failPkgs += 1
+					}
+				} else if rc != 0 {
+					let entryName = if done.idx >= 0 && done.idx < wsJobs.Len() {
+						wsJobs[done.idx].ctx.entry
+					} else {
+						"unknown"
+					}
+					Println("FAIL  " + PadRight(entryName, 16) + " (exit " + rc.ToString() + ")")
+					os.FlushStdout()
+					failPkgs += 1
+				}
+				if rc != 0 && failRc == 0 {
+					failRc = rc
+				}
+			}
+		}
+		received += 1
+	}
+	for tk in tasks {
+		_ = tk.Join()
+	}
+	let totalPkgs = okPkgs + failPkgs
+	if totalPkgs > 1 {
+		let totalDt = unsafe { main_now_nanos() } - tAll0
+		Println("---")
+		Println("Total: " + totalPkgs.ToString() + " packages (" + okPkgs.ToString() + " ok, " +
+			failPkgs.ToString() + " failed) in " + FormatDurationSecs(totalDt))
+	}
+	failRc
+}
+
+pub fun FormatTestTargetDisplay(ctx: manifest.TargetContext) -> String {
+	if ctx.manifest.found && ctx.manifest.name != "" && ctx.manifest.entry != "" && ctx.manifest.entry != "." {
+		let entryPath = manifest.JoinRel(ctx.projectDir, ctx.manifest.entry)
+		if ctx.entry == entryPath {
+			return ctx.manifest.name
+		}
+		if ctx.entry.StartsWith(entryPath + "/") {
+			return ctx.manifest.name + "/" + ctx.entry.Slice(entryPath.Len() + 1, ctx.entry.Len())
+		}
+	}
+	ctx.entry
+}
+
+fun RunTestOrBenchTarget(
+	ctx: manifest.TargetContext,
+	isBench: Bool,
+	filter: String,
+	rtDirArg: String,
+	stdDirArg: String,
+	skipIfEmpty: Bool,
+	spec: target.TargetSpec,
+	noCache: Bool,
+	verbose: Bool,
+	listOnly: Bool
+) -> I64 {
+	let prevMode = sem.EffectiveBuildMode()
+	sem.SetEffectiveBuildMode(if isBench { "bench" } else { "test" })
+	defer {
+		sem.SetEffectiveBuildMode(prevMode)
+	}
+	let preRes = driver.RunProjectGenerators(ctx, "pre", stdDirArg, rtDirArg, "", false)
+	if !preRes.ok {
+		return 1
+	}
+	let deps = driver.MergePreGenDeps(ctx, driver.RequireManifestDeps(ctx.projectDir, ctx.manifest, spec))
+	let files = driver.LoadAndParseEntryWithStdForTarget(
+		ctx.entry,
+		ctx.projectDir,
+		deps,
+		true,
+		stdDirArg,
+		spec.OsName(),
+		spec.ArchName()
+	)
+	if !driver.ApplySemGenerators(ctx, files, deps, stdDirArg, rtDirArg, spec.OsName(), spec.ArchName(), false) {
+		return 1
+	}
+	let dispName = FormatTestTargetDisplay(ctx)
+	let attrName = if isBench { "Bench" } else { "Test" }
+	if listOnly {
+		let names = driver.ListMatchingAttrFuncs(files, attrName, filter)
+		let prefix = manifest.PathToModDisplay(dispName)
+		for nm in names {
+			Println(prefix + "." + nm)
+		}
+		return 0
+	}
+	if skipIfEmpty && !driver.HasMatchingAttrFunc(files, attrName, filter) {
+		return 0
+	}
+	let host = target.HostTargetSpec()
+	let qemuRunner = driver.ResolveLinuxQemuRunner(host, spec)
+	if !spec.SameAs(host) && !(spec.arch == .Wasm32 && spec.os == .Wasi) && spec.arch != .Js &&
+			qemuRunner.bin == "" {
+		Println("error: cannot run cross-compiled native tests (" + spec.ShortName() + ") on host (" + host.ShortName() + ")")
+		return 1
+	}
+	let rtFiles = driver.LoadPureRuntimeFilesForProject(rtDirArg, ctx.projectDir)
+	let testCacheDir = if driver.LinProjectCacheRoot(ctx) != "" {
+		driver.LinProjectCacheRoot(ctx) + "/test"
+	} else {
+		""
+	}
+	var cachePath = ""
+	if !isBench && !noCache && !verbose && testCacheDir != "" {
+		let cacheKey = driver.ComputeTestCacheKey(ctx, filter, spec, files, rtFiles, rtDirArg)
+		if cacheKey != "" {
+			cachePath = testCacheDir + "/" + cacheKey + ".ok"
+			let cachedSummary = TrimTrailingNewlines(fs.ReadText(cachePath).Ok() ?? "")
+			if cachedSummary.Len() > 0 {
+				let label = if cachedSummary == "ok" {
+					"cached"
+				} else {
+					cachedSummary + ", cached"
+				}
+				Println("ok    " + PadRight(dispName, 16) + " (" + label + ")")
+				return 0
+			}
+		}
+	}
+	let tStart = unsafe { main_now_nanos() }
+	let stem = driver.TestArtifactStem(ctx, filter, tStart)
+	let outExe = stem + spec.ExeSuffix()
+	let runnerJs = stem + "_wasi.mjs"
+	let natErrs = match spec.arch {
+		.AArch64 => backend.CompileNativeArm64Full(files, rtFiles, outExe, !isBench, isBench, filter, spec)
+		.RiscV64 => backend.CompileNativeRiscV64Full(files, rtFiles, outExe, !isBench, isBench, filter, spec)
+		.LoongArch64 => backend.CompileNativeLoongArch64Full(files, rtFiles, outExe, !isBench, isBench, filter, spec)
+		.Wasm32 => backend.CompileNativeWasm32Test(files, rtFiles, outExe, !isBench, filter, spec)
+		.Js => backend.CompileNativeJsTest(files, rtFiles, outExe, !isBench, filter, spec)
+		_ => backend.CompileNativeForSpec(files, rtFiles, outExe, !isBench, isBench, filter, spec)
+	}
+	if natErrs.Len() > 0 {
+		if fs.Exists(outExe) {
+			driver.RemoveTestArtifact(outExe)
+		}
+		_ = fs.Remove(manifest.DirOfPath(outExe))
+		for ne in natErrs {
+			driver.PrintRichDiag(ne, files)
+		}
+		return 1
+	}
+	let testTmpRoot = MakeTestTmpRoot(outExe)
+	defer {
+		driver.RemoveTestArtifact(outExe)
+		if spec.arch == .Wasm32 {
+			driver.RemoveTestArtifact(runnerJs)
+		}
+		_ = fs.RemoveAll(testTmpRoot)
+		_ = fs.Remove(manifest.DirOfPath(outExe))
+	}
+	var cmd = if spec.arch == .Wasm32 {
+		_ = fs.WriteText(runnerJs, """
+			import fs from 'node:fs';
+			import { WASI } from 'node:wasi';
+			const wasi = new WASI({ version: 'preview1', args: process.argv.slice(2), env: process.env, preopens: { '.': '.' } });
+			const mod = await WebAssembly.compile(fs.readFileSync(process.argv[2]));
+			const inst = await WebAssembly.instantiate(mod, { wasi_snapshot_preview1: wasi.wasiImport });
+			const rc = wasi.start(inst);
+			process.exitCode = rc || 0;
+
+			""")
+		var c = process.Command.New("node")
+		c.Arg("--no-warnings")
+		c.Arg(driver.ToExecPath(runnerJs))
+		c.Arg(driver.ToExecPath(outExe))
+		c
+	} else if spec.arch == .Js {
+		var c = process.Command.New("node")
+		c.Arg(driver.ToExecPath(outExe))
+		c
+	} else if qemuRunner.bin != "" {
+		var c = process.Command.New(qemuRunner.bin)
+		if qemuRunner.sysroot != "" {
+			c.Arg("-L")
+			c.Arg(qemuRunner.sysroot)
+		}
+		c.Arg(driver.ToExecPath(outExe))
+		c
+	} else {
+		process.Command.New(driver.ToExecPath(outExe))
+	}
+	cmd.Env("LIN_TEST_TMP_ROOT", testTmpRoot)
+	if isBench {
+		let runRc = match cmd.Status() {
+			.Ok(rc) => rc
+			.Err(_) => 1
+		}
+		return runRc
+	}
+	if verbose && !skipIfEmpty {
+		let runRc = match cmd.Status() {
+			.Ok(rc) => rc
+			.Err(_) => 1
+		}
+		let dt = unsafe { main_now_nanos() } - tStart
+		if runRc == 0 {
+			Println("ok    " + PadRight(dispName, 16) + " (" + FormatDurationSecs(dt) + ")")
+		} else {
+			Println("FAIL  " + PadRight(ctx.entry, 16) + " (exit " + runRc.ToString() + ", " + FormatDurationSecs(dt) + ")")
+		}
+		return runRc
+	}
+	if !verbose {
+		cmd.Arg("--quiet")
+	}
+	var runRc: I64 = 1
+	var rawStdout = ""
+	var rawStderr = ""
+	match cmd.Output() {
+		.Ok(res) => {
+			runRc = res.status
+			rawStdout = res.stdout
+			rawStderr = res.stderr
+		}
+		.Err(_) => {
+			runRc = 1
+		}
+	}
+	let dt = unsafe { main_now_nanos() } - tStart
+	let .(body, lastLine, hasSummary) = SplitTestOutputSummary(rawStdout, rawStderr)
+	let summaryText = if hasSummary {
+		lastLine
+	} else if runRc == 0 {
+		"passed"
+	} else {
+		"exit " + runRc.ToString()
+	}
+	if runRc == 0 {
+		if verbose && body.Len() > 0 {
+			Println(body)
+		}
+		Println("ok    " + PadRight(dispName, 16) + " (" + summaryText + ", " + FormatDurationSecs(dt) + ")")
+		if !noCache && cachePath != "" && testCacheDir != "" {
+			_ = fs.EnsureDir(testCacheDir)
+			_ = fs.WriteText(cachePath, summaryText + "\n")
+		}
+	} else {
+		Println("FAIL  " + PadRight(ctx.entry, 16) + " (" + summaryText + ", " + FormatDurationSecs(dt) + ")")
+		if body.Len() > 0 {
+			Println(body)
+		} else if !hasSummary && lastLine.Len() > 0 {
+			Println(lastLine)
+		}
+	}
+	runRc
+}
+
+struct TestPkgJsonResult {
+	pub pkg: String
+	pub ok: Bool
+	pub cached: Bool
+	pub durationMs: I64
+	pub summary: String
+	pub output: String
+	pub diags: List[diag.Diagnostic]
+}
+
+fun RunTestJsonWorkspace(
+	jobSpecs: List[TestJobSpec],
+	rtDirArg: String,
+	stdDirArg: String,
+	spec: target.TargetSpec,
+	noCache: Bool,
+	failFast: Bool,
+	skipEmptySingle: Bool,
+	listOnly: Bool
+) -> I64 {
+	let prevMode = sem.EffectiveBuildMode()
+	sem.SetEffectiveBuildMode("test")
+	defer {
+		sem.SetEffectiveBuildMode(prevMode)
+	}
+
+	if listOnly {
+		driver.BeginJsonEnvelopeForTarget("test", spec.ShortName())
+		let listed: List[String] = []
+		for jb in jobSpecs {
+			let preRes = driver.RunProjectGenerators(jb.ctx, "pre", stdDirArg, rtDirArg, "", false)
+			if !preRes.ok {
+				let diags = driver.EndJsonEnvelope()
+				Println(#"{"ok":false,"command":"test","target":""# +
+					diag.EscapeJson(spec.ShortName()) + #"","tests":[],"diagnostics":"# +
+					diag.FormatDiagsJsonArray(diags) + "}")
+				return 1
+			}
+			let deps = driver.MergePreGenDeps(
+				jb.ctx,
+				driver.RequireManifestDeps(jb.ctx.projectDir, jb.ctx.manifest, spec)
+			)
+			let files = driver.LoadAndParseEntryWithStdForTarget(
+				jb.ctx.entry,
+				jb.ctx.projectDir,
+				deps,
+				true,
+				stdDirArg,
+				spec.OsName(),
+				spec.ArchName()
+			)
+			if !driver.ApplySemGenerators(
+					jb.ctx,
+					files,
+					deps,
+					stdDirArg,
+					rtDirArg,
+					spec.OsName(),
+					spec.ArchName(),
+					false
+				) {
+				let diags = driver.EndJsonEnvelope()
+				Println(#"{"ok":false,"command":"test","target":""# +
+					diag.EscapeJson(spec.ShortName()) + #"","tests":[],"diagnostics":"# +
+					diag.FormatDiagsJsonArray(diags) + "}")
+				return 1
+			}
+			let dispName = FormatTestTargetDisplay(jb.ctx)
+			let prefix = manifest.PathToModDisplay(dispName)
+			for nm in driver.ListMatchingAttrFuncs(files, "Test", jb.filter) {
+				listed.Push(prefix + "." + nm)
+			}
+		}
+		let diags = driver.EndJsonEnvelope()
+		let sb = StringBuilder.New()
+		sb.Append(#"{"ok":true,"command":"test","target":""#)
+		sb.Append(diag.EscapeJson(spec.ShortName()))
+		sb.Append(#"","tests":["#)
+		var li: I64 = 0
+		for tname in listed {
+			if li > 0 {
+				sb.Append(",")
+			}
+			sb.Append("\"")
+			sb.Append(diag.EscapeJson(tname))
+			sb.Append("\"")
+			li += 1
+		}
+		sb.Append(#"],"diagnostics":"#)
+		sb.Append(diag.FormatDiagsJsonArray(diags))
+		sb.Append("}")
+		Println(sb.Build())
+		return 0
+	}
+
+	let host = target.HostTargetSpec()
+	let qemuRunner = driver.ResolveLinuxQemuRunner(host, spec)
+	if !spec.SameAs(host) && !(spec.arch == .Wasm32 && spec.os == .Wasi) && spec.arch != .Js &&
+			qemuRunner.bin == "" {
+		let d = diag.NewDiag(
+			.BE010,
+			"cannot run cross-compiled native tests (" + spec.ShortName() + ") on host (" + host.ShortName() + ")"
+		)
+		Println(#"{"ok":false,"command":"test","target":""# + diag.EscapeJson(spec.ShortName()) +
+			#"","total":0,"passed":0,"failed":1,"durationMs":0,"packages":[],"diagnostics":"# +
+			diag.FormatDiagsJsonArray([d]) + "}")
+		return 1
+	}
+
+	let tAll0 = unsafe { main_now_nanos() }
+	let multiPkg = jobSpecs.Len() > 1
+	let pkgResults: List[TestPkgJsonResult] = []
+	let topDiags: List[diag.Diagnostic] = []
+	var passedPkgs: I64 = 0
+	var failedPkgs: I64 = 0
+
+	for jb in jobSpecs {
+		let skipEmpty = if multiPkg { true } else { skipEmptySingle }
+		let dispName = FormatTestTargetDisplay(jb.ctx)
+		let tPkg0 = unsafe { main_now_nanos() }
+		driver.BeginJsonEnvelopeForTarget("test", spec.ShortName())
+		let preRes = driver.RunProjectGenerators(jb.ctx, "pre", stdDirArg, rtDirArg, "", false)
+		if !preRes.ok {
+			let pdiags = driver.EndJsonEnvelope()
+			for d in pdiags {
+				topDiags.Push(d)
+			}
+			failedPkgs += 1
+			pkgResults.Push(TestPkgJsonResult{
+				pkg: dispName
+				ok: false
+				cached: false
+				durationMs: (unsafe { main_now_nanos() } - tPkg0) / 1000000
+				summary: "pre-generator failed"
+				output: ""
+				diags: pdiags
+			})
+			if failFast {
+				break
+			}
+			continue
+		}
+		let deps = driver.MergePreGenDeps(jb.ctx, driver.RequireManifestDeps(jb.ctx.projectDir, jb.ctx.manifest, spec))
+		let files = driver.LoadAndParseEntryWithStdForTarget(
+			jb.ctx.entry,
+			jb.ctx.projectDir,
+			deps,
+			true,
+			stdDirArg,
+			spec.OsName(),
+			spec.ArchName()
+		)
+		if !driver.ApplySemGenerators(
+				jb.ctx,
+				files,
+				deps,
+				stdDirArg,
+				rtDirArg,
+				spec.OsName(),
+				spec.ArchName(),
+				false
+			) {
+			let pdiags = driver.EndJsonEnvelope()
+			for d in pdiags {
+				topDiags.Push(d)
+			}
+			failedPkgs += 1
+			pkgResults.Push(TestPkgJsonResult{
+				pkg: dispName
+				ok: false
+				cached: false
+				durationMs: (unsafe { main_now_nanos() } - tPkg0) / 1000000
+				summary: "sem-generator failed"
+				output: ""
+				diags: pdiags
+			})
+			if failFast {
+				break
+			}
+			continue
+		}
+		if skipEmpty && !driver.HasMatchingAttrFunc(files, "Test", jb.filter) {
+			_ = driver.EndJsonEnvelope()
+			continue
+		}
+		let rtFiles = driver.LoadPureRuntimeFilesForProject(rtDirArg, jb.ctx.projectDir)
+		let testCacheDir = if driver.LinProjectCacheRoot(jb.ctx) != "" {
+			driver.LinProjectCacheRoot(jb.ctx) + "/test"
+		} else {
+			""
+		}
+		var cachePath = ""
+		var hitCache = false
+		if !noCache && testCacheDir != "" {
+			let cacheKey = driver.ComputeTestCacheKey(jb.ctx, jb.filter, spec, files, rtFiles, rtDirArg)
+			if cacheKey != "" {
+				cachePath = testCacheDir + "/" + cacheKey + ".ok"
+				let cachedSummary = TrimTrailingNewlines(fs.ReadText(cachePath).Ok() ?? "")
+				if cachedSummary.Len() > 0 {
+					let pdiags = driver.EndJsonEnvelope()
+					passedPkgs += 1
+					pkgResults.Push(TestPkgJsonResult{
+						pkg: dispName
+						ok: true
+						cached: true
+						durationMs: 0
+						summary: cachedSummary
+						output: ""
+						diags: pdiags
+					})
+					hitCache = true
+				}
+			}
+		}
+		if hitCache {
+			continue
+		}
+
+		let stem = driver.TestArtifactStem(jb.ctx, jb.filter, tPkg0)
+		let outExe = stem + spec.ExeSuffix()
+		let runnerJs = stem + "_wasi.mjs"
+		let natErrs = match spec.arch {
+			.AArch64 => backend.CompileNativeArm64Full(files, rtFiles, outExe, true, false, jb.filter, spec)
+			.RiscV64 => backend.CompileNativeRiscV64Full(files, rtFiles, outExe, true, false, jb.filter, spec)
+			.LoongArch64 => backend.CompileNativeLoongArch64Full(files, rtFiles, outExe, true, false, jb.filter, spec)
+			.Wasm32 => backend.CompileNativeWasm32Test(files, rtFiles, outExe, true, jb.filter, spec)
+			.Js => backend.CompileNativeJsTest(files, rtFiles, outExe, true, jb.filter, spec)
+			_ => backend.CompileNativeForSpec(files, rtFiles, outExe, true, false, jb.filter, spec)
+		}
+		if natErrs.Len() > 0 {
+			if fs.Exists(outExe) {
+				driver.RemoveTestArtifact(outExe)
+			}
+			_ = fs.Remove(manifest.DirOfPath(outExe))
+			for ne in natErrs {
+				driver.PrintRichDiag(ne, files)
+			}
+			let pdiags = driver.EndJsonEnvelope()
+			for d in pdiags {
+				topDiags.Push(d)
+			}
+			failedPkgs += 1
+			pkgResults.Push(TestPkgJsonResult{
+				pkg: dispName
+				ok: false
+				cached: false
+				durationMs: (unsafe { main_now_nanos() } - tPkg0) / 1000000
+				summary: "compile failed"
+				output: ""
+				diags: pdiags
+			})
+			if failFast {
+				break
+			}
+			continue
+		}
+		let pdiags = driver.EndJsonEnvelope()
+		var cmd = if spec.arch == .Wasm32 {
+			_ = fs.WriteText(runnerJs, """
+				import fs from 'node:fs';
+				import { WASI } from 'node:wasi';
+				const wasi = new WASI({ version: 'preview1', args: process.argv.slice(2), env: process.env, preopens: { '.': '.' } });
+				const mod = await WebAssembly.compile(fs.readFileSync(process.argv[2]));
+				const inst = await WebAssembly.instantiate(mod, { wasi_snapshot_preview1: wasi.wasiImport });
+				const rc = wasi.start(inst);
+				process.exitCode = rc || 0;
+
+				""")
+			var c = process.Command.New("node")
+			c.Arg("--no-warnings")
+			c.Arg(driver.ToExecPath(runnerJs))
+			c.Arg(driver.ToExecPath(outExe))
+			c
+		} else if spec.arch == .Js {
+			var c = process.Command.New("node")
+			c.Arg(driver.ToExecPath(outExe))
+			c
+		} else if qemuRunner.bin != "" {
+			var c = process.Command.New(qemuRunner.bin)
+			if qemuRunner.sysroot != "" {
+				c.Arg("-L")
+				c.Arg(qemuRunner.sysroot)
+			}
+			c.Arg(driver.ToExecPath(outExe))
+			c
+		} else {
+			process.Command.New(driver.ToExecPath(outExe))
+		}
+		let testTmpRoot = MakeTestTmpRoot(outExe)
+		cmd.Env("LIN_TEST_TMP_ROOT", testTmpRoot)
+		cmd.Arg("--quiet")
+		var runRc: I64 = 1
+		var rawStdout = ""
+		var rawStderr = ""
+		match cmd.Output() {
+			.Ok(res) => {
+				runRc = res.status
+				rawStdout = res.stdout
+				rawStderr = res.stderr
+			}
+			.Err(_) => {
+				runRc = 1
+			}
+		}
+		driver.RemoveTestArtifact(outExe)
+		if spec.arch == .Wasm32 {
+			driver.RemoveTestArtifact(runnerJs)
+		}
+		_ = fs.RemoveAll(testTmpRoot)
+		_ = fs.Remove(manifest.DirOfPath(outExe))
+
+		let dtMs = (unsafe { main_now_nanos() } - tPkg0) / 1000000
+		let .(body, lastLine, hasSummary) = SplitTestOutputSummary(rawStdout, rawStderr)
+		let summaryText = if hasSummary {
+			lastLine
+		} else if runRc == 0 {
+			"passed"
+		} else {
+			"exit " + runRc.ToString()
+		}
+		if runRc == 0 {
+			passedPkgs += 1
+			if !noCache && cachePath != "" && testCacheDir != "" {
+				_ = fs.EnsureDir(testCacheDir)
+				_ = fs.WriteText(cachePath, summaryText + "\n")
+			}
+			pkgResults.Push(TestPkgJsonResult{
+				pkg: dispName
+				ok: true
+				cached: false
+				durationMs: dtMs
+				summary: summaryText
+				output: body
+				diags: pdiags
+			})
+		} else {
+			failedPkgs += 1
+			let outText = if body.Len() > 0 {
+				body
+			} else if !hasSummary && lastLine.Len() > 0 {
+				lastLine
+			} else {
+				""
+			}
+			pkgResults.Push(TestPkgJsonResult{
+				pkg: dispName
+				ok: false
+				cached: false
+				durationMs: dtMs
+				summary: summaryText
+				output: outText
+				diags: pdiags
+			})
+			if failFast {
+				break
+			}
+		}
+	}
+
+	let totalMs = (unsafe { main_now_nanos() } - tAll0) / 1000000
+	let allOk = failedPkgs == 0
+	let sb = StringBuilder.New()
+	sb.Append(#"{"ok":"#)
+	sb.Append(if allOk { "true" } else { "false" })
+	sb.Append(#","command":"test","target":""#)
+	sb.Append(diag.EscapeJson(spec.ShortName()))
+	sb.Append(#"","total":"#)
+	sb.AppendI64(passedPkgs + failedPkgs)
+	sb.Append(#","passed":"#)
+	sb.AppendI64(passedPkgs)
+	sb.Append(#","failed":"#)
+	sb.AppendI64(failedPkgs)
+	sb.Append(#","durationMs":"#)
+	sb.AppendI64(totalMs)
+	sb.Append(#","packages":["#)
+	var pi: I64 = 0
+	for pr in pkgResults {
+		if pi > 0 {
+			sb.Append(",")
+		}
+		sb.Append(#"{"package":""#)
+		sb.Append(diag.EscapeJson(pr.pkg))
+		sb.Append(#"","ok":"#)
+		sb.Append(if pr.ok { "true" } else { "false" })
+		sb.Append(#","cached":"#)
+		sb.Append(if pr.cached { "true" } else { "false" })
+		sb.Append(#","durationMs":"#)
+		sb.AppendI64(pr.durationMs)
+		sb.Append(#","summary":""#)
+		sb.Append(diag.EscapeJson(pr.summary))
+		sb.Append(#"","output":""#)
+		sb.Append(diag.EscapeJson(pr.output))
+		sb.Append(#"","diagnostics":"#)
+		sb.Append(diag.FormatDiagsJsonArray(pr.diags))
+		sb.Append("}")
+		pi += 1
+	}
+	sb.Append(#"],"diagnostics":"#)
+	sb.Append(diag.FormatDiagsJsonArray(topDiags))
+	sb.Append("}")
+	Println(sb.Build())
+	if allOk { 0 } else { 1 }
+}
+
+fun RunTestOrBenchCmd(args: List[String], cmd: String) -> I64 {
+	let isBench = cmd == "bench"
+	let rawTargets: List[String] = []
+	var filter = ""
+	var rtDirArg = ""
+	var stdDirArg = ""
+	var spec = target.HostTargetSpec()
+	var badTestTarget = ""
+	var jobs: I64 = DefaultTestJobs()
+	var noCache = false
+	var noGenerate = false
+	var sizeReport = false
+	var softFloat = false
+	var skipEmpty = false
+	var singlePackage = false
+	var verbose = false
+	var listOnly = false
+	var failFast = false
+	var benchSamples: I64 = 10
+	var benchWarmupMs: I64 = 50
+	var benchTimeMs: I64 = 250
+	var benchFormat = "table"
+	var benchSave = ""
+	var benchCompare = ""
+	var i = 2
+	for i < args.Len() {
+		if (args[i] == "-f" || args[i] == "--filter") && i + 1 < args.Len() {
+			filter = args[i + 1]
+			i += 2
+		} else if (args[i] == "-j" || args[i] == "--jobs") && i + 1 < args.Len() {
+			jobs = driver.ParsePositiveInt(args[i + 1], jobs)
+			i += 2
+		} else if args[i] == "--samples" && i + 1 < args.Len() {
+			benchSamples = driver.ParsePositiveInt(args[i + 1], 10)
+			i += 2
+		} else if args[i] == "--warmup" && i + 1 < args.Len() {
+			benchWarmupMs = ParseBenchDurationMs(args[i + 1], 50)
+			i += 2
+		} else if args[i] == "--time" && i + 1 < args.Len() {
+			benchTimeMs = ParseBenchDurationMs(args[i + 1], 250)
+			i += 2
+		} else if args[i] == "--format" && i + 1 < args.Len() {
+			benchFormat = args[i + 1]
+			i += 2
+		} else if args[i].StartsWith("--format=") {
+			benchFormat = args[i].Slice(9, args[i].Len())
+			i += 1
+		} else if args[i] == "--save" && i + 1 < args.Len() {
+			benchSave = args[i + 1]
+			i += 2
+		} else if args[i] == "--compare" && i + 1 < args.Len() {
+			benchCompare = args[i + 1]
+			i += 2
+		} else if args[i] == "--no-cache" || args[i] == "-count=1" {
+			noCache = true
+			i += 1
+		} else if args[i] == "--opt" && i + 1 < args.Len() {
+			match ir.ParseOptMode(args[i + 1]) {
+				.Some(m) => ir.SetOptMode(m)
+				.None => {
+					Println("lin " + cmd + ": invalid --opt mode '" + args[i + 1] + "' (expected default, speed, size, or none)")
+					return 2
+				}
+			}
+			i += 2
+		} else if args[i].StartsWith("--opt=") {
+			let mv = args[i].Slice(6, args[i].Len())
+			match ir.ParseOptMode(mv) {
+				.Some(m) => ir.SetOptMode(m)
+				.None => {
+					Println("lin " + cmd + ": invalid --opt mode '" + mv + "' (expected default, speed, size, or none)")
+					return 2
+				}
+			}
+			i += 1
+		} else if args[i] == "--cpu" && i + 1 < args.Len() {
+			match ir.ParseCpuBaseline(args[i + 1]) {
+				.Some(mask) => {
+					ir.SetCpuBaselineMask(mask)
+					noCache = true
+				}
+				.None => {
+					Println("lin " + cmd + ": invalid --cpu profile '" + args[i + 1] +
+						"' (expected baseline, x86-64-v2, x86-64-v3, armv8.1-a, or armv8.2-a-crypto)")
+					return 2
+				}
+			}
+			i += 2
+		} else if args[i].StartsWith("--cpu=") {
+			let cv = args[i].Slice(6, args[i].Len())
+			match ir.ParseCpuBaseline(cv) {
+				.Some(mask) => {
+					ir.SetCpuBaselineMask(mask)
+					noCache = true
+				}
+				.None => {
+					Println("lin " + cmd + ": invalid --cpu profile '" + cv +
+						"' (expected baseline, x86-64-v2, x86-64-v3, armv8.1-a, or armv8.2-a-crypto)")
+					return 2
+				}
+			}
+			i += 1
+		} else if args[i] == "--race" {
+			ir.SetRaceDetectMode(true)
+			noCache = true
+			i += 1
+		} else if args[i] == "--cpuprofile" && i + 1 < args.Len() {
+			_ = os.SetEnv("LIN_CPUPROF", args[i + 1])
+			noCache = true
+			i += 2
+		} else if args[i].StartsWith("--cpuprofile=") {
+			_ = os.SetEnv("LIN_CPUPROF", args[i].Slice(13, args[i].Len()))
+			noCache = true
+			i += 1
+		} else if args[i] == "--heapprofile" && i + 1 < args.Len() {
+			_ = os.SetEnv("LIN_HEAPPROF", args[i + 1])
+			noCache = true
+			i += 2
+		} else if args[i].StartsWith("--heapprofile=") {
+			_ = os.SetEnv("LIN_HEAPPROF", args[i].Slice(14, args[i].Len()))
+			noCache = true
+			i += 1
+		} else if args[i] == "-v" || args[i] == "--verbose" {
+			verbose = true
+			i += 1
+		} else if args[i] == "--list" {
+			listOnly = true
+			i += 1
+		} else if args[i] == "--fail-fast" {
+			failFast = true
+			i += 1
+		} else if args[i] == "--skip-empty" {
+			skipEmpty = true
+			i += 1
+		} else if args[i] == "--single-package" {
+			singlePackage = true
+			i += 1
+		} else if args[i] == "--runtime" && i + 1 < args.Len() {
+			rtDirArg = args[i + 1]
+			i += 2
+		} else if args[i] == "--std" && i + 1 < args.Len() {
+			stdDirArg = args[i + 1]
+			i += 2
+		} else if args[i] == "--target" && i + 1 < args.Len() {
+			if let .Some(parsed) = target.ParseTargetSpec(args[i + 1]) {
+				spec = parsed
+			} else if badTestTarget == "" {
+				badTestTarget = args[i + 1]
+			}
+			i += 2
+		} else if args[i].StartsWith("-") {
+			Println("lin " + cmd + ": unknown option '" + args[i] + "'")
+			return 2
+		} else {
+			rawTargets.Push(args[i])
+			i += 1
+		}
+	}
+	let jobSpecs: List[TestJobSpec] = if singlePackage && rawTargets.Len() == 1 {
+		[TestJobSpec{ ctx: manifest.ResolveTargetContext(rawTargets[0]); filter: filter }]
+	} else {
+		ExpandTestJobSpecs(rawTargets, filter)
+	}
+	if !isBench && benchFormat != "table" && benchFormat != "text" && benchFormat != "json" {
+		Println("lin test: unsupported --format " + benchFormat + " (supported: text, json)")
+		return 2
+	}
+	if badTestTarget != "" {
+		let msg = "unsupported --target " + badTestTarget + " (expected <arch>-<os>, e.g. x86_64-windows, x86_64-linux)"
+		if !isBench && benchFormat == "json" {
+			let d = diag.NewDiag(.PKG009, msg)
+			Println(#"{"ok":false,"command":"test","target":""# + diag.EscapeJson(badTestTarget) +
+				#"","total":0,"passed":0,"failed":1,"durationMs":0,"packages":[],"diagnostics":"# +
+				diag.FormatDiagsJsonArray([d]) + "}")
+		} else {
+			Println("lin " + cmd + ": " + msg)
+		}
+		return 2
+	}
+	if jobSpecs.Len() == 0 {
+		if !isBench && benchFormat == "json" {
+			let d = diag.NewDiag(.PKG009, "no test targets found")
+			Println(#"{"ok":false,"command":"test","target":""# + diag.EscapeJson(spec.ShortName()) +
+				#"","total":0,"passed":0,"failed":0,"durationMs":0,"packages":[],"diagnostics":"# +
+				diag.FormatDiagsJsonArray([d]) + "}")
+			return 2
+		}
+		Println("Usage: lin " + cmd +
+			" [path | mod.Test | dir/...] [--target <arch>-<os>] [--runtime <dir>] [--std <dir>] [-f <filter>] [-v] [-j <n>] [--list] [--fail-fast] [--no-cache] [--format text|json]")
+		return 2
+	}
+	if !isBench && benchFormat == "json" {
+		return RunTestJsonWorkspace(jobSpecs, rtDirArg, stdDirArg, spec, noCache, failFast, skipEmpty, listOnly)
+	}
+	if listOnly {
+		for jb in jobSpecs {
+			let rc = RunTestOrBenchTarget(
+				jb.ctx,
+				isBench,
+				jb.filter,
+				rtDirArg,
+				stdDirArg,
+				true,
+				spec,
+				noCache,
+				verbose,
+				true
+			)
+			if rc != 0 {
+				return rc
+			}
+		}
+		return 0
+	}
+	if isBench {
+		let bcfg = BenchConfig{
+			samples: benchSamples
+			warmupMs: benchWarmupMs
+			timeMs: benchTimeMs
+			format: benchFormat
+			saveName: benchSave
+			compareName: benchCompare
+		}
+		return RunBenchWorkspace(jobSpecs, rtDirArg, stdDirArg, spec, bcfg, skipEmpty)
+	}
+	if !isBench && jobs > 1 && jobSpecs.Len() > 1 {
+		return RunWorkspaceTestsParallel(jobSpecs, rtDirArg, stdDirArg, spec, noCache, verbose, failFast, jobs)
+	}
+	if jobSpecs.Len() > 1 {
+		let tAll0 = unsafe { main_now_nanos() }
+		var failRc: I64 = 0
+		var okPkgs: I64 = 0
+		var failPkgs: I64 = 0
+		for jb in jobSpecs {
+			let rc = RunTestOrBenchTarget(
+				jb.ctx,
+				isBench,
+				jb.filter,
+				rtDirArg,
+				stdDirArg,
+				true,
+				spec,
+				noCache,
+				verbose,
+				false
+			)
+			if rc == 0 {
+				okPkgs += 1
+			} else {
+				failPkgs += 1
+				if failRc == 0 {
+					failRc = rc
+				}
+				if failFast {
+					break
+				}
+			}
+		}
+		let totalDt = unsafe { main_now_nanos() } - tAll0
+		Println("---")
+		Println("Total: " + (okPkgs + failPkgs).ToString() + " packages (" + okPkgs.ToString() +
+			" ok, " + failPkgs.ToString() + " failed) in " + FormatDurationSecs(totalDt))
+		return failRc
+	}
+	return RunTestOrBenchTarget(
+		jobSpecs[0].ctx,
+		isBench,
+		jobSpecs[0].filter,
+		rtDirArg,
+		stdDirArg,
+		skipEmpty,
+		spec,
+		noCache,
+		verbose,
+		false
+	)
+}

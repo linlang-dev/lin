@@ -1,0 +1,2417 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
+
+import core.ffi
+import diag
+import std.testing
+import std.fs
+import std.os
+import syntax
+import target
+import manifest
+import sem { BuildTypeEnv }
+import ir { LowerProgramToIR; SetRaceDetectMode }
+import backend
+import hot
+import tools
+import driver
+import cli { SplitTestOutputSummary }
+
+@Test
+fun TestEdgeNegativeDiagnosticsRegression(t: ^testing.Test) {
+	let badSrc = #"""
+		trait EdgeDiagT {
+			fun Valid(self) -> I64
+		}
+
+		struct EdgeDiagS {
+			v: I64
+		}
+
+		def EdgeDiagS: EdgeDiagT {
+			fun Valid(self) -> I64 { self.v }
+		}
+
+		enum EdgeDiagE {
+			A
+			B
+		}
+
+		fun MutArg(var x: I64) { x += 1 }
+		fun RetInt() -> I64 { 1 }
+
+		@NoGC
+		fun BadNoGC() -> String {
+			let n = 1
+			"bad=${n}"
+		}
+
+		fun BadMethods() {
+			let m: Map[String, I64] = [:]
+			_ = m.Remove("a")
+			let s: Set[I64] = []
+			_ = s.Remove(1)
+			let xs: List[I64] = [1, 2]
+			_ = xs.Foo()
+			let sl = xs[0..1]
+			_ = sl.Foo()
+			let arr: Array[I64, 2] = [1, 2]
+			_ = arr.Foo()
+			let mu = Mutex[I64].New(0)
+			_ = mu.Foo()
+			let str = "hi"
+			_ = str.Foo()
+			let sb = StringBuilder.New()
+			_ = sb.AppendFoo()
+			let d: dyn EdgeDiagT = EdgeDiagS{ v: 1 } as dyn EdgeDiagT
+			_ = d.Missing()
+			let num: I64 = 42
+			_ = num.Foo()
+			_ = List[I64].Foo()
+			_ = str.length
+			_ = xs.size
+			let imm = 10
+			MutArg(var imm)
+			let _ = RetInt()
+			RetInt()
+			let e = EdgeDiagE.A
+			let _v = match e {
+				.A => 1
+			}
+		}
+
+		fun BadGeneric[T](x: T) -> I64 where T: EdgeDiagT {
+			x.NoSuchMethod()
+		}
+		"""#
+	let pr = syntax.ParseSource(badSrc)
+	t.Equal(pr.errors.Len(), 0)
+	var f = pr.file
+	f.sourcePath = "virtual_edge_diag.lin"
+	let files: List[syntax.FileNode] = [f]
+	let env = BuildTypeEnv(files)
+	env.CheckAll()
+
+	var sem015Count = 0
+	var sem019Count = 0
+	var hasSem016 = false
+	var hasSem041 = false
+	var hasSem070 = false
+	var hasSem071 = false
+	var hasSem076 = false
+	var hasGenericFile = false
+	for er in env.errors {
+		if er.Contains("SEM015") {
+			sem015Count += 1
+		}
+		if er.Contains("SEM019") {
+			sem019Count += 1
+		}
+		if er.Contains("SEM016") {
+			hasSem016 = true
+		}
+		if er.Contains("SEM041") {
+			hasSem041 = true
+		}
+		if er.Contains("SEM070") {
+			hasSem070 = true
+		}
+		if er.Contains("SEM071") {
+			hasSem071 = true
+		}
+		if er.Contains("SEM076") {
+			hasSem076 = true
+		}
+		if er.Contains("virtual_edge_diag.lin") && er.Contains("NoSuchMethod") {
+			hasGenericFile = true
+		}
+	}
+	t.Assert(sem015Count >= 12, "expected >= 12 SEM015 errors for unknown methods, got ${sem015Count}")
+	t.Assert(sem019Count >= 2, "expected >= 2 SEM019 errors for built-in field access, got ${sem019Count}")
+	t.Assert(hasSem016, "expected SEM016 for immutable var arg")
+	t.Assert(hasSem041, "expected SEM041 for @NoGC interpolation")
+	t.Assert(hasSem070, "expected SEM070 for let _ =")
+	t.Assert(hasSem071, "expected SEM071 for discarded non-Unit call")
+	t.Assert(hasSem076, "expected SEM076 for non-exhaustive match")
+	t.Assert(hasGenericFile, "expected generic template error to report virtual_edge_diag.lin")
+
+	let context = syntax.ParseSource("""
+		fun Invalid[T](ops: List[(I64) -> I64], nums: List[I64], v: T) -> ?T {
+			_ = ops[0]("wrong")
+			_ = ops[0]()
+			_ = nums[0](1)
+			let source: () -> String ! String = () => .Ok(3)
+			let pair: ?T = .Some(v, v)
+			.Some("wrong")
+		}
+		""")
+	t.Equal(context.errors.Len(), 0)
+	let invalid = BuildTypeEnv([context.file])
+	invalid.CheckAll()
+	var arity = 0
+	var mismatch = 0
+	for err in invalid.errors {
+		if err.Contains("SEM026") {
+			arity += 1
+		}
+		if err.Contains("SEM010") {
+			mismatch += 1
+		}
+	}
+	t.Equal(arity, 3)
+	t.Equal(mismatch, 3)
+}
+
+@Test
+fun TestRealWorldIssuesRegression(t: ^testing.Test) {
+	// 1. Passing integer literal to F64 param must emit SEM010 (not silently output 0)
+	let f64Src = """
+		fun Half(x: F64) -> F64 { x / 2.0 }
+		fun Main() {
+			let _a = Half(10)
+		}
+		"""
+	let pr1 = syntax.ParseSource(f64Src)
+	t.Equal(pr1.errors.Len(), 0)
+	let env1 = BuildTypeEnv([pr1.file])
+	env1.CheckAll()
+	var hasSem010 = false
+	for er in env1.errors {
+		if er.Contains("SEM010") {
+			hasSem010 = true
+		}
+	}
+	t.Assert(hasSem010, "expected SEM010 when passing I64 literal to F64 param")
+
+	// 2. Direct call to ffi.CFunc local must not trigger false WARN002
+	let cfuncSrc = """
+		fun Double(x: I64) -> I64 { x * 2 }
+		fun Main() -> I64 {
+			let twice: CFunc[(I64) -> I64] = CFunc[(I64) -> I64].Of(Double)
+			unsafe twice(21)
+		}
+		"""
+	let pr2 = syntax.ParseSource(cfuncSrc)
+	t.Equal(pr2.errors.Len(), 0)
+	let env2 = BuildTypeEnv([pr2.file])
+	env2.isRuntimeMode = true
+	env2.CheckAll()
+	var hasWarn002 = false
+	for w in env2.warnings {
+		if w.Contains("WARN002") {
+			hasWarn002 = true
+		}
+	}
+	t.Assert(!hasWarn002, "expected no WARN002 when calling CFunc local directly")
+
+	// 3. `lin init` template generates `t: ^testing.Test` (not `t: *testing.Test`)
+	let tmpDir = ".lin/tmp/test_init_tpl_ref"
+	_ = fs.EnsureDir(tmpDir)
+	t.Assert(manifest.InitProject(tmpDir, "demo"), "InitProject should succeed")
+	let tplTest = fs.ReadText(tmpDir + "/src/main_test.lin").Ok() ?? ""
+	t.Assert(tplTest.Contains("t: ^testing.Test"), "expected ^testing.Test in bin init template")
+	t.Assert(!tplTest.Contains("t: *testing.Test"), "must not emit *testing.Test in bin init template")
+	_ = fs.Remove(tmpDir + "/src/main_test.lin")
+	_ = fs.Remove(tmpDir + "/src/main.lin")
+	_ = fs.Remove(tmpDir + "/src")
+	_ = fs.Remove(tmpDir + "/lin.toml")
+	_ = fs.Remove(tmpDir)
+
+	// 4. Selective imports inside a dependency module must be preserved when loaded by root
+	let libSrc = "pub const MAGIC: I64 = 100\npub fun Left() -> I64 { 20 }"
+	let pairSrc = "import src.lib { Left; MAGIC }\npub fun Sum() -> I64 { Left() + MAGIC }"
+	let mainSelSrc = "import src.pair\nfun Main() -> I64 { pair.Sum() }"
+	let pLib = syntax.ParseSource(libSrc)
+	let pPair = syntax.ParseSource(pairSrc)
+	let pMainSel = syntax.ParseSource(mainSelSrc)
+	t.Assert(pLib.errors.Len() == 0, "pLib parse errs")
+	t.Assert(pPair.errors.Len() == 0, "pPair parse errs")
+	t.Assert(pMainSel.errors.Len() == 0, "pMainSel parse errs")
+	var fLib = pLib.file
+	fLib.modAlias = "lib"
+	var fPair = pPair.file
+	fPair.modAlias = "pair"
+	let fMainSel = pMainSel.file
+	let selFiles: List[syntax.FileNode] = [fLib, fPair, fMainSel]
+	let envSel = BuildTypeEnv(selFiles)
+	envSel.CheckAll()
+	t.Assert(envSel.errors.Len() == 0, "envSel errs: " + (if envSel.errors.Len() > 0 {
+		envSel.errors[0].FormatPlain()
+	} else {
+		""
+	}))
+	let irSel = LowerProgramToIR(selFiles, false, false, "", false)
+	t.Assert(irSel.errors.Len() == 0, "irSel errs: " + (if irSel.errors.Len() > 0 {
+		irSel.errors[0].FormatPlain()
+	} else {
+		""
+	}))
+
+	// 5. @file:When + @file:Unsafe must not falsely trigger SEM068 on GlobalVar or Struct
+	let fileAttrSrc = """
+		@file:When(BuildTarget.OS == .Windows)
+		@file:Unsafe
+
+		unsafe var gCount: I64 = 0
+		struct Box { v: I64 }
+		fun Inc() -> I64 {
+			gCount += 1
+			gCount
+		}
+		"""
+	let prFa = syntax.ParseSource(fileAttrSrc)
+	t.Assert(prFa.errors.Len() == 0, "prFa parse errs: " + (if prFa.errors.Len() > 0 {
+		prFa.errors[0].FormatPlain()
+	} else {
+		""
+	}))
+	let envFa = BuildTypeEnv([prFa.file])
+	envFa.CheckAll()
+	var hasSem068 = false
+	for er in envFa.errors {
+		if er.Contains("SEM068") {
+			hasSem068 = true
+		}
+	}
+	t.Assert(!hasSem068, "expected no SEM068 for @file:When + @file:Unsafe with GlobalVar/Struct")
+
+	// 6. Cross-module const referencing sibling consts evaluates in defining module's scope
+	let rateSrc = """
+		internal const RATE: I64 = 51200
+		internal const COUNT: I64 = 1024
+		internal const BIN: I64 = RATE / COUNT
+		"""
+	let rateMainSrc = """
+		import src.rate
+		const ARR_LEN: I64 = rate.BIN
+		fun Main() -> I64 {
+			let a: Array[I64, rate.BIN] = Array.Zero()
+			a[0] + rate.BIN + ARR_LEN
+		}
+		"""
+	let pRate = syntax.ParseSource(rateSrc)
+	let pRateMain = syntax.ParseSource(rateMainSrc)
+	t.Assert(pRate.errors.Len() == 0, "pRate parse errs")
+	t.Assert(pRateMain.errors.Len() == 0, "pRateMain parse errs")
+	var fRate = pRate.file
+	fRate.modAlias = "rate"
+	let rateFiles: List[syntax.FileNode] = [fRate, pRateMain.file]
+	let envRate = BuildTypeEnv(rateFiles)
+	envRate.CheckAll()
+	t.Assert(envRate.errors.Len() == 0, "envRate errs: " + (if envRate.errors.Len() > 0 {
+		envRate.errors[0].FormatPlain()
+	} else {
+		""
+	}))
+	let evBin = envRate.EvalConstI64Ast(envRate.constExprs.GetOr("ARR_LEN", syntax.DummyExpr()), [])
+	t.Assert(evBin.ok, "expected cross-module rate.BIN to fold at compile time")
+	t.Equal(evBin.val, 50)
+	let irRate = LowerProgramToIR(rateFiles, false, false, "", false)
+	t.Assert(irRate.errors.Len() == 0, "irRate errs: " + (if irRate.errors.Len() > 0 {
+		irRate.errors[0].FormatPlain()
+	} else {
+		""
+	}))
+
+	// 7. `lin fmt` must not emit internal `__lin_embed_placeholder` for @Embed consts
+	let embedSrc = #"@Embed("assets/data.bin")\#nconst DATA: Slice[U8]"#
+	let fmtEmbed = tools.FormatSource(embedSrc)
+	t.Assert(fmtEmbed.Contains(#"@Embed("assets/data.bin")"#), "expected @Embed attr preserved")
+	t.Assert(fmtEmbed.Contains("const DATA: Slice[U8]"), "expected @Embed const signature preserved")
+	t.Assert(
+		!fmtEmbed.Contains("__lin_embed_placeholder"),
+		"lin fmt must not emit __lin_embed_placeholder: " + fmtEmbed
+	)
+}
+
+struct Core01Point {
+	x: I64
+	y: I64
+}
+
+@Test
+fun TestCoreReportBatchARegressions(t: ^testing.Test) {
+	// CORE-01: Test.Equal / Test.NotEqual compare Option[T] and structs by value (not stack pointer address)
+	let ox: ?I64 = .Some(1500)
+	t.Equal(ox, .Some(1500))
+	t.Equal(.Some(1500), ox)
+	t.NotEqual(ox, .None)
+	let p1 = Core01Point{ x: 3; y: 4 }
+	let p2 = Core01Point{ x: 3; y: 4 }
+	let p3 = Core01Point{ x: 3; y: 5 }
+	t.Equal(p1, p2)
+	t.NotEqual(p1, p3)
+
+	// CORE-02: Custom struct Option shadows built-in Option and must fail in typecheck (SEM060)
+	let optShadowSrc = "pub struct Option { pub number: I64 }\n"
+	let optShadowPr = syntax.ParseSource(optShadowSrc)
+	t.Equal(optShadowPr.errors.Len(), 0)
+	let optShadowEnv = BuildTypeEnv([optShadowPr.file])
+	optShadowEnv.CheckAll()
+	let optShadowErrs = diag.JoinDiags(optShadowEnv.errors, "\n")
+	t.Assert(
+		optShadowErrs.Contains("error[SEM060]") && optShadowErrs.Contains("Option"),
+		"expected SEM060 for shadowing Option: " + optShadowErrs
+	)
+
+	// CORE-03: Unit function tail match on temporary generic method call must preserve block locals
+	let core03Src = """
+		pub trait Terminal {
+			fun Read(var self) -> I64
+		}
+		pub struct MockTerminal {}
+		def MockTerminal: Terminal {
+			pub fun Read(var self) -> I64 { 0 }
+		}
+		pub enum PromptError { Empty }
+		pub struct SelectPrompt { label: String }
+		def SelectPrompt {
+			pub fun New(label: String, items: List[String]) -> SelectPrompt {
+				_ = items
+				SelectPrompt{ label: label }
+			}
+			pub fun Run[T](self, var term: T) -> I64 ! PromptError where T: Terminal {
+				_ = term.Read()
+				.Ok(0)
+			}
+		}
+		pub fun Main() {
+			let empty: List[String] = []
+			var term3 = MockTerminal{}
+			match SelectPrompt.New("Empty", empty).Run(var term3) {
+				.Ok(_) => {}
+				.Err(_) => {}
+			}
+		}
+		"""
+	let c03Pr = syntax.ParseSource(core03Src)
+	t.Equal(c03Pr.errors.Len(), 0)
+	let c03Env = BuildTypeEnv([c03Pr.file])
+	c03Env.CheckAll()
+	t.Equal(c03Env.errors.Len(), 0, if c03Env.errors.Len() > 0 {
+		c03Env.errors[0].FormatPlain()
+	} else {
+		""
+	})
+
+	// CORE-04: Mutating captured outer var inside closure reports SEM016 with box hint; box mutation succeeds
+	let core04BadSrc = """
+		fun Run(cb: () -> Unit) { cb() }
+		pub fun Main() {
+			var s = ""
+			Run(() => { s = "hi" })
+			_ = s
+		}
+		"""
+	let c04BadPr = syntax.ParseSource(core04BadSrc)
+	t.Equal(c04BadPr.errors.Len(), 0)
+	let c04BadEnv = BuildTypeEnv([c04BadPr.file])
+	c04BadEnv.CheckAll()
+	let c04BadErrs = diag.JoinDiags(c04BadEnv.errors, "\n")
+	t.Assert(
+		c04BadErrs.Contains("error[SEM016]") && c04BadErrs.Contains("box"),
+		"expected SEM016 with box hint for captured outer var assign: " + c04BadErrs
+	)
+
+	let core04OkSrc = """
+		fun Run(cb: () -> Unit) { cb() }
+		pub fun Main() {
+			let s = box ""
+			Run(() => { *s = "hi" })
+			_ = *s
+		}
+		"""
+	let c04OkPr = syntax.ParseSource(core04OkSrc)
+	t.Equal(c04OkPr.errors.Len(), 0)
+	let c04OkEnv = BuildTypeEnv([c04OkPr.file])
+	c04OkEnv.CheckAll()
+	t.Equal(c04OkEnv.errors.Len(), 0, if c04OkEnv.errors.Len() > 0 {
+		c04OkEnv.errors[0].FormatPlain()
+	} else {
+		""
+	})
+
+	// CORE-08: Indented multiline `.Method(...)` chain parses as member call while same-indent `.Ok(v)` stays tail expr
+	let core08Src = """
+		struct Builder { val: I64 }
+		def Builder {
+			pub fun New() -> Builder { Builder{ val: 0 } }
+			pub fun Add(self, n: I64) -> Builder { Builder{ val: self.val + n } }
+		}
+		pub fun BuildOk() -> I64 ! String {
+			let b = Builder.New()
+				.Add(10)
+				.Add(32)
+			.Ok(b.val)
+		}
+		"""
+	let c08Pr = syntax.ParseSource(core08Src)
+	t.Equal(c08Pr.errors.Len(), 0)
+	let c08Env = BuildTypeEnv([c08Pr.file])
+	c08Env.CheckAll()
+	t.Equal(c08Env.errors.Len(), 0, if c08Env.errors.Len() > 0 {
+		c08Env.errors[0].FormatPlain()
+	} else {
+		""
+	})
+
+	// CORE-09: Cross-file 'defined here' note uses callee's source file path (not caller's)
+	let rawPr = syntax.ParseSource("""
+		pub struct Api {}
+		def Api {
+			pub fun Foo(self, a: I32) {}
+		}
+
+		""")
+	t.Equal(rawPr.errors.Len(), 0)
+	var rawFile = rawPr.file
+	rawFile.sourcePath = "src/raw.lin"
+	let callerPr = syntax.ParseSource("pub fun Main() {\n\tlet api = Api{}\n\tapi.Foo(\"bad\")\n}\n")
+	t.Equal(callerPr.errors.Len(), 0)
+	var callerFile = callerPr.file
+	callerFile.sourcePath = "src/llama.lin"
+	let c09Env = BuildTypeEnv([rawFile, callerFile])
+	c09Env.CheckAll()
+	t.Assert(c09Env.errors.Len() > 0, "expected SEM010 for arg mismatch")
+	let c09Plain = c09Env.errors[0].FormatPlain()
+	t.Assert(c09Plain.Contains("src/raw.lin:3:"), "defined-here note must cite src/raw.lin, got: " + c09Plain)
+	t.Assert(!c09Plain.Contains("note: src/llama.lin:3:"), "defined-here note must not cite caller file: " + c09Plain)
+
+	// CORE-11: fmt idempotence for match followed by defer { ... }
+	let c11Src = """
+		fun F(opt: ?I64) {
+			var c = match opt {
+				.Some(v) => v
+				.None => 0
+			}
+			defer { _ = c }
+		}
+
+		"""
+	let c11Fr1 = tools.TryFormatSource(c11Src)
+	t.Assert(c11Fr1.ok, "CORE-11 fmt pass 1")
+	let c11Fr2 = tools.TryFormatSource(c11Fr1.formatted)
+	t.Assert(c11Fr2.ok, "CORE-11 fmt pass 2")
+	t.Equal(c11Fr2.formatted, c11Fr1.formatted)
+}
+
+@Test
+fun TestIssue7_9_12_18SemRegressions(t: ^testing.Test) {
+	// #7: Parallel readOnlyShard sem check (34+ functions) must not corrupt shared resolve cache
+	let sb7 = StringBuilder.New()
+	sb7.Append("pub struct MyErr { pub code: I64 }\n")
+	for i in 0..36 {
+		sb7.Append("pub fun Fn" + i.ToString() + """
+			(x: I64) -> ?MyErr {
+				if x < 0 { return .Some(MyErr{ code: x }) }
+				.None
+			}
+
+			""")
+	}
+	let p7 = syntax.ParseSource(sb7.Build())
+	t.Equal(p7.errors.Len(), 0)
+	let e7 = BuildTypeEnv([p7.file])
+	e7.CheckAll()
+	t.Equal(e7.errors.Len(), 0, if e7.errors.Len() > 0 {
+		e7.errors[0].FormatPlain()
+	} else {
+		""
+	})
+
+	// #9: Map[K, V] index assignment gives clear SEM010 message without cascading `expected I64`
+	let p9 = syntax.ParseSource("""
+		fun BadMapIndex() {
+			var m: Map[String, String] = [:]
+			m["k"] = "v"
+		}
+
+		""")
+	t.Equal(p9.errors.Len(), 0)
+	let e9 = BuildTypeEnv([p9.file])
+	e9.CheckAll()
+	let errs9 = diag.JoinDiags(e9.errors, "\n")
+	t.Assert(errs9.Contains("error[SEM010]") && errs9.Contains("m.Set(k, v)"), "#9 clear Map index error: " + errs9)
+	t.Assert(!errs9.Contains("expected I64"), "#9 must not cascade expected I64: " + errs9)
+
+	// #12: Same-name generic factory method `Boxed.New(v)` + multi-file generic method diagnostic filename
+	let p12a = syntax.ParseSource("""
+		pub struct Boxed[T] { pub v: T }
+		def[T] Boxed[T] {
+			pub fun New(v: T) -> Boxed[T] { Boxed[T]{ v: v } }
+		}
+
+		""")
+	let p12b = syntax.ParseSource("""
+		pub struct Store {}
+		def Store {
+			pub fun Boxed[T](self, v: T) -> Boxed[T] { Boxed.New(v) }
+		}
+
+		""")
+	t.Equal(p12a.errors.Len(), 0)
+	t.Equal(p12b.errors.Len(), 0)
+	var f12a = p12a.file
+	f12a.sourcePath = "src/a.lin"
+	var f12b = p12b.file
+	f12b.sourcePath = "src/b.lin"
+	let e12Ok = BuildTypeEnv([f12a, f12b])
+	e12Ok.CheckAll()
+	t.Equal(e12Ok.errors.Len(), 0, if e12Ok.errors.Len() > 0 {
+		e12Ok.errors[0].FormatPlain()
+	} else {
+		""
+	})
+
+	let p12Bad = syntax.ParseSource("""
+		pub struct Store {}
+		def Store {
+			pub fun Bad[T](self, v: T) -> I64 { "nope" }
+		}
+
+		""")
+	var f12Bad = p12Bad.file
+	f12Bad.sourcePath = "src/b.lin"
+	let e12Bad = BuildTypeEnv([f12a, f12Bad])
+	e12Bad.CheckAll()
+	t.Assert(e12Bad.errors.Len() > 0, "#12 expected return type error")
+	let diag12 = e12Bad.errors[0].FormatPlain()
+	t.Assert(diag12.Contains("src/b.lin:3:"), "#12 diagnostic must report src/b.lin:3:, got: " + diag12)
+
+	// #18: Selective import of sibling module types inside an imported package (modAlias != "")
+	let p18Types = syntax.ParseSource("""
+		pub struct Item { pub v: I64 }
+		pub struct Wrap[T] { pub inner: T }
+		pub enum Mode { Fast; Slow }
+
+		""")
+	let p18Use = syntax.ParseSource("""
+		import sub { Item; Wrap; Mode }
+		pub fun Make(v: I64) -> Wrap[Item] {
+			let m: Mode = .Fast
+			_ = m
+			Wrap[Item]{ inner: Item{ v: v } }
+		}
+
+		""")
+	t.Equal(p18Types.errors.Len(), 0)
+	t.Equal(p18Use.errors.Len(), 0)
+	var f18Sub = p18Types.file
+	f18Sub.modAlias = "sub"
+	f18Sub.pkgName = "dep"
+	var f18Use = p18Use.file
+	f18Use.modAlias = "dep"
+	f18Use.pkgName = "dep"
+	let p18Main = syntax.ParseSource("import dep\npub fun Main() -> I64 { dep.Make(42).inner.v }\n")
+	t.Equal(p18Main.errors.Len(), 0)
+	let e18 = BuildTypeEnv([f18Sub, f18Use, p18Main.file])
+	e18.CheckAll()
+	t.Equal(e18.errors.Len(), 0, if e18.errors.Len() > 0 {
+		e18.errors[0].FormatPlain()
+	} else {
+		""
+	})
+}
+
+@Test
+fun TestLinLineAuditRegressions(t: ^testing.Test) {
+	// #1: Multi-file generic struct def[S] RoomEngine[S] instantiated in earlier file (test file order)
+	let fTestFirst = syntax.ParseSource("""
+		struct DummyBoss {
+			hp: I64
+		}
+
+		pub fun UseEngine() -> I64 {
+			let eng = RoomEngine[DummyBoss].New(DummyBoss{ hp: 100 })
+			eng.Bind(42)
+		}
+		""").file
+	let fDefLater = syntax.ParseSource("""
+		pub struct RoomEngine[S] {
+			pub state: S
+		}
+
+		def[S] RoomEngine[S] {
+			pub fun New(s: S) -> RoomEngine[S] {
+				RoomEngine[S]{ state: s }
+			}
+			pub fun Bind(self, v: I64) -> I64 {
+				v
+			}
+		}
+		""").file
+	let e1 = sem.BuildTypeEnv([fTestFirst, fDefLater])
+	e1.CheckAll()
+	t.Equal(e1.errors.Len(), 0, if e1.errors.Len() > 0 {
+		e1.errors[0].FormatPlain()
+	} else {
+		""
+	})
+
+	// #1b: Missing [S] on `def RoomEngine[S]` emits clear SEM066 guidance
+	let fMissingTp = syntax.ParseSource("""
+		pub struct Boxed[S] { pub v: S }
+		def Boxed[S] {
+			pub fun Get(self) -> S { self.v }
+		}
+		""").file
+	let e1b = sem.BuildTypeEnv([fMissingTp])
+	e1b.CheckAll()
+	let errs1b = diag.JoinDiags(e1b.errors, "\n")
+	t.Assert(
+		errs1b.Contains("SEM066") && errs1b.Contains("def[S] Boxed[S]"),
+		"missing def[S] should emit SEM066: " + errs1b
+	)
+
+	// #2 & #6: Pointer receiver ^T calling generic method with explicit type arg AND inferred from untyped closure return
+	let src26 = """
+		struct Client {}
+		def Client {
+			pub fun GetDel(self, k: String) -> ?String { .Some(k) }
+		}
+		struct ConnPool {
+			c: Client
+		}
+		def ConnPool {
+			pub fun WithClient[T](self, f: (^Client) -> T) -> T {
+				let p = box self.c
+				f(p)
+			}
+		}
+		struct Service {
+			pool: ^ConnPool
+		}
+		def Service {
+			pub fun ExplicitCall(self) -> Bool {
+				self.pool.WithClient[Bool]((c) => {
+					_ = c.GetDel("k")
+					true
+				})
+			}
+			pub fun InferredCall(self) -> ?String {
+				self.pool.WithClient((c) => c.GetDel("k1"))
+			}
+		}
+		"""
+	let p26 = syntax.ParseSource(src26)
+	t.Equal(p26.errors.Len(), 0)
+	let e26 = sem.BuildTypeEnv([p26.file])
+	e26.CheckAll()
+	t.Equal(e26.errors.Len(), 0, if e26.errors.Len() > 0 {
+		e26.errors[0].FormatPlain()
+	} else {
+		""
+	})
+
+	// #3: RewriteFileImportAlias rewrites types/exprs while respecting local variable shadowing
+	var fAlias = syntax.ParseSource("""
+		import mongo
+		pub fun Run(c: mongo.Client) -> I64 {
+			let a = mongo.Ping(c)
+			let mongo = 99
+			a + mongo
+		}
+		""").file
+	syntax.RewriteFileImportAlias(fAlias, "mongo", "mongo__m1")
+	var fExt = syntax.ParseSource("pub struct Client {}\npub fun Ping(c: Client) -> I64 { 1 }").file
+	fExt.modAlias = "mongo__m1"
+	// Update import declaration alias just like ResolveAndLoadImportsForFiles does
+	fAlias.decls[0] = box syntax.DeclNode.Import("mongo", "mongo__m1", [], [])
+	let e3 = sem.BuildTypeEnv([fAlias, fExt])
+	e3.CheckAll()
+	t.Equal(e3.errors.Len(), 0, if e3.errors.Len() > 0 {
+		e3.errors[0].FormatPlain()
+	} else {
+		""
+	})
+
+	// #5: Primitive .ToString() works natively without importing std.strings (Issue #37)
+	let p5 = syntax.ParseSource("pub fun Main() { let x: I64 = 1; let s: String = x.ToString(); _ = s }\n")
+	let e5 = sem.BuildTypeEnv([p5.file])
+	e5.CheckAll()
+	t.Equal(e5.errors.Len(), 0, if e5.errors.Len() > 0 {
+		e5.errors[0].FormatPlain()
+	} else {
+		""
+	})
+
+	// #7: box .None, Mutex[?I64].New(.Some(1)), Mutex[Map[I64, String]].New([:])
+	let p7 = syntax.ParseSource("""
+		pub fun CheckCtx() {
+			let x: ^?I64 = box .None
+			let m1 = Mutex[?I64].New(.Some(7))
+			let m2 = Mutex[Map[I64, String]].New([:])
+			_ = x
+			_ = m1
+			_ = m2
+		}
+		""")
+	t.Equal(p7.errors.Len(), 0)
+	let e7 = sem.BuildTypeEnv([p7.file])
+	e7.CheckAll()
+	t.Equal(e7.errors.Len(), 0, if e7.errors.Len() > 0 {
+		e7.errors[0].FormatPlain()
+	} else {
+		""
+	})
+
+	// #8: Error recovery suppresses cascading "type I64 has no method/field" noise
+	let p8 = syntax.ParseSource("""
+		pub fun NoCascade() {
+			let m = MissingCtor()
+			let a = m.Foo()
+			let b = a.bar
+			_ = b.Baz()
+		}
+		""")
+	let e8 = sem.BuildTypeEnv([p8.file])
+	e8.CheckAll()
+	let errs8 = diag.JoinDiags(e8.errors, "\n")
+	t.Assert(e8.errors.Len() == 1, "expected only 1 root error, got " + e8.errors.Len().ToString() + ": " + errs8)
+	t.Assert(!errs8.Contains(#"type "I64""#), "should not cascade I64 errors: " + errs8)
+
+	// #9 & #10: Multiline function parameter list + match arm single-line discard/assign
+	let p910 = syntax.ParseSource("""
+		pub fun MultiParam(
+			a: I64,
+			b: I64
+		) -> I64 {
+			var out = 0
+			let opt: ?I64 = .Some(a + b)
+			match opt {
+				.Some(v) => out = v
+				.None => _ = a
+			}
+			out
+		}
+		""")
+	t.Equal(p910.errors.Len(), 0, if p910.errors.Len() > 0 {
+		p910.errors[0].FormatPlain()
+	} else {
+		""
+	})
+	let e910 = sem.BuildTypeEnv([p910.file])
+	e910.CheckAll()
+	t.Equal(e910.errors.Len(), 0, if e910.errors.Len() > 0 {
+		e910.errors[0].FormatPlain()
+	} else {
+		""
+	})
+
+	// #14: IR testMode only collects @Test functions from root package (fm.modAlias == "")
+	var fRootTest = syntax.ParseSource("import dep\n@Test\nfun TestRootOnly() {\n\t_ = dep.Helper()\n}").file
+	var fDepTest = syntax.ParseSource("""
+		pub fun Helper() -> I64 { 1 }
+		@Test
+		fun TestInExternalDep() {}
+		""").file
+	fDepTest.modAlias = "dep"
+	let e14 = sem.BuildTypeEnv([fRootTest, fDepTest])
+	e14.CheckAll()
+	t.Equal(e14.errors.Len(), 0)
+	let ir14 = ir.LowerProgramToIR([fRootTest, fDepTest], true, false, "", false)
+	t.Assert(ir14.testEntries.Len() == 1, "expected 1 testEntry, got " + ir14.testEntries.Len().ToString())
+	t.Assert(
+		ir14.testEntries[0].Contains("TestRootOnly"),
+		"only root @Test should be collected: " + ir14.testEntries[0]
+	)
+
+	// Board 0.19.2 #1: Imported module with struct global variable initializer must resolve curModAlias in SynthesizeGlobalInits
+	var fStats = syntax.ParseSource("""
+		pub struct Counts {
+			pub f1: I64 = 7
+			pub f2: I64 = 11
+		}
+		unsafe var counts: Counts = Counts{}
+		pub fun Read() -> I64 { unsafe { counts.f1 + counts.f2 } }
+		""").file
+	fStats.modAlias = "stats"
+	let fMainStats = syntax.ParseSource("import stats\npub fun Main() -> I32 { stats.Read() as I32 }").file
+	let irStats = ir.LowerProgramToIR([fMainStats, fStats], false, false, "", false)
+	var hasInitFn = false
+	var initHasValidLayout = false
+	for fn in irStats.funcs {
+		if fn.name == "__lin_user_init_globals" {
+			hasInitFn = true
+			for b in fn.blocks {
+				for inst in b.insts {
+					match inst {
+						.RawStore(_, _, _, _, sz) => {
+							if sz == 16 {
+								initHasValidLayout = true
+							}
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+	}
+	t.Assert(
+		hasInitFn && initHasValidLayout,
+		"imported module struct global init must lower with valid 16-byte struct store"
+	)
+
+	// Issue #24: Module-level global Mutex.New on wasm32-wasi must fail in sem with SEM065 (not leak to backend BE001)
+	let p24 = syntax.ParseSource("let g: Mutex[?I64] = Mutex[?I64].New(.None)\npub fun Main() -> I64 { 0 }\n")
+	t.Equal(p24.errors.Len(), 0)
+	let e24 = sem.BuildTypeEnvForTarget([p24.file], "wasi", "wasm32")
+	e24.CheckAll()
+	let errs24 = diag.JoinDiags(e24.errors, "\n")
+	t.Assert(
+		errs24.Contains("SEM065") && errs24.Contains("HAS_THREADS"),
+		"module-level Mutex.New on wasm32 must report SEM065: " + errs24
+	)
+}
+
+@Test
+fun TestIssues35To40Regressions(t: ^testing.Test) {
+	// Issue #39: lin fmt must preserve comments after multiline string interpolation with closing quote
+	let fmtSrc = #"""
+		// c1
+		/// Doc for f.
+		fun f(uri: String) -> String {
+			let doc = """
+				"${uri}" and "${uri}"
+				"""
+			/* block c2 */
+			// c2
+			doc
+		}
+		// c3
+
+		"""#
+	let formatted = tools.FormatSource(fmtSrc)
+	t.Assert(formatted.Contains("// c1"), "expected // c1 preserved: " + formatted)
+	t.Assert(formatted.Contains("/// Doc for f."), "expected /// Doc preserved: " + formatted)
+	t.Assert(formatted.Contains("/* block c2 */"), "expected /* block c2 */ preserved: " + formatted)
+	t.Assert(formatted.Contains("// c2"), "expected // c2 preserved: " + formatted)
+	t.Assert(formatted.Contains("// c3"), "expected // c3 preserved: " + formatted)
+	t.Equal(tools.FormatSource(formatted), formatted, "multiline interp fmt must be idempotent")
+
+	// Issue #36: root unaliased import dep_a must not shadow dep_b's aliased import + local param named dep_a
+	let dir36 = t.TempDir()
+	_ = fs.EnsureDir(dir36 + "/dep_a/src")
+	_ = fs.EnsureDir(dir36 + "/dep_b/src")
+	_ = fs.EnsureDir(dir36 + "/app/src/sub")
+	_ = fs.WriteText(dir36 + "/dep_a/lin.toml", #"[package]\#nname = "dep_a"\#nversion = "0.1.0"\#nentry = "src"\#n"#)
+	_ = fs.WriteText(dir36 + "/dep_a/src/lib.lin", """
+		pub const OFFSET: I64 = 10
+		pub fun Helper(x: List[U8]) -> I64 { x.Len() + OFFSET }
+
+		""")
+	_ = fs.WriteText(dir36 + "/dep_b/lin.toml", """
+		[package]
+		name = "dep_b"
+		version = "0.1.0"
+		entry = "src"
+
+		[dependencies]
+		dep_a = { path = "../dep_a" }
+
+		""")
+	_ = fs.WriteText(dir36 + "/dep_b/src/lib.lin", """
+		import dep_a as myalias
+		pub fun Use(dep_a: List[U8]) -> I64 { myalias.Helper(dep_a) }
+
+		""")
+	_ = fs.WriteText(dir36 + "/app/lin.toml", """
+		[package]
+		name = "app"
+		version = "0.1.0"
+		entry = "src"
+
+		[dependencies]
+		dep_a = { path = "../dep_a" }
+		dep_b = { path = "../dep_b" }
+
+		""")
+	_ = fs.WriteText(dir36 + "/app/src/sub/a.lin", "import dep_a\npub fun FromA() -> I64 { dep_a.OFFSET }\n")
+	_ = fs.WriteText(
+		dir36 + "/app/src/sub/b.lin",
+		"import dep_b\npub fun Main() -> I64 { dep_b.Use([1u8, 2u8]) + FromA() }\n"
+	)
+	let files36 = driver.LoadAndParseEntryWithStd(dir36 + "/app/src/sub", dir36 + "/app", [:], false, "")
+	let env36 = BuildTypeEnv(files36)
+	env36.CheckAll()
+	t.Equal(env36.errors.Len(), 0, "issue #36 should typecheck cleanly: " + (if env36.errors.Len() > 0 {
+		env36.errors[0].FormatPlain()
+	} else {
+		""
+	}))
+
+	// Issue #40: aliased std.testing import must synthesize and run @Test functions (not 0 tests found)
+	let dir40 = t.TempDir()
+	_ = fs.EnsureDir(dir40 + "/src")
+	_ = fs.WriteText(dir40 + "/lin.toml", """
+		[package]
+		name = "aliased_testing"
+		version = "0.1.0"
+		entry = "src"
+
+		""")
+	_ = fs.WriteText(dir40 + "/src/alias_test.lin", """
+		@file:When(BuildTarget.IS_TEST)
+		import std.testing as stdtest
+
+		@Test
+		fun TestAliased(t: ^stdtest.Test) {
+			t.Equal(1, 1)
+			t.Run("sub", (st: ^stdtest.Test) => {
+				st.Equal(2, 2)
+			})
+		}
+
+		""")
+	let files40 = driver.LoadAndParseEntryWithStd(dir40 + "/src", dir40, [:], true, "")
+	let ir40 = LowerProgramToIR(files40, true, false, "", false)
+	t.Equal(ir40.errors.Len(), 0, "issue #40 IR errors")
+	var hasRunCtx = false
+	for fn in ir40.funcs {
+		if fn.name == "__lin_test_main" {
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.CallDirect(_, sym, _, _, _) => {
+							if sym == "lin_test_run_ctx" {
+								hasRunCtx = true
+							}
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+	}
+	t.Assert(hasRunCtx, "issue #40: __lin_test_main must emit lin_test_run_ctx for ^stdtest.Test")
+
+	// Issue #37: primitive ToString trait, primitive local trait impl, and compile-time rejection of dyn->dyn Downcast/Is
+	let badDynSrc = """
+		struct Boxed { v: I64 }
+		def Boxed: ToString {
+			pub fun ToString(self) -> String { "boxed" }
+		}
+		pub fun Main() -> I64 {
+			let b = Boxed{ v: 7 }
+			let d: dyn Any = b as dyn Any
+			_ = d.Downcast[dyn ToString]()
+			_ = d.Is[dyn ToString]()
+			0
+		}
+		"""
+	let bdPr = syntax.ParseSource(badDynSrc)
+	t.Equal(bdPr.errors.Len(), 0)
+	let bdEnv = BuildTypeEnv([bdPr.file])
+	bdEnv.CheckAll()
+	var sem050Cnt = 0
+	for er in bdEnv.errors {
+		if er.Contains("SEM050") {
+			sem050Cnt += 1
+		}
+	}
+	t.Equal(sem050Cnt, 2, "issue #37: Downcast[dyn ...] and Is[dyn ...] must both fail with SEM050")
+
+	let missingTraitSrc = """
+		trait FmtEmpty { fun Fmt(self) -> String }
+		def I64: FmtEmpty {}
+		pub fun Main() -> I64 { 0 }
+		"""
+	let mtPr = syntax.ParseSource(missingTraitSrc)
+	t.Equal(mtPr.errors.Len(), 0)
+	let mtEnv = BuildTypeEnv([mtPr.file])
+	mtEnv.CheckAll()
+	var hasSem073 = false
+	for er in mtEnv.errors {
+		if er.Contains("SEM073") {
+			hasSem073 = true
+		}
+	}
+	t.Assert(hasSem073, "issue #37: empty def I64: FmtEmpty {} must fail with SEM073")
+
+	// E2E native execution for #37 (primitive ToString + local def I64: Fmt + dyn Fmt + dyn ToString)
+	let e2e37Src = """
+		trait Fmt { fun Fmt(self) -> String }
+		def I64: Fmt {
+			pub fun Fmt(self) -> String { "i64:" + self.ToString() }
+		}
+		fun ShowStr[T](a: T) -> String where T: ToString { a.ToString() }
+		fun ShowFmt[T](a: T) -> String where T: Fmt { a.Fmt() }
+		pub fun Main() -> I64 {
+			if ShowStr(42) != "42" { return 1 }
+			if ShowStr("ok") != "ok" { return 2 }
+			if ShowStr(true) != "true" { return 3 }
+			if ShowStr('Z') != "Z" { return 4 }
+			let dt: dyn ToString = 99 as dyn ToString
+			if dt.ToString() != "99" { return 5 }
+			if (7).Fmt() != "i64:7" { return 6 }
+			if ShowFmt(8) != "i64:8" { return 7 }
+			let df: dyn Fmt = 11 as dyn Fmt
+			if df.Fmt() != "i64:11" { return 8 }
+			0
+		}
+		"""
+	let pr37 = syntax.ParseSource(e2e37Src)
+	t.Equal(pr37.errors.Len(), 0)
+	let spec = target.HostTargetSpec()
+	let rtFiles = driver.LoadPureRuntimeFiles("")
+	let tmp37 = t.TempDir()
+	let exe37 = tmp37 + "/issue37" + spec.ExeSuffix()
+	let errs37 = if spec.arch == .AArch64 {
+		backend.CompileNativeArm64Full([pr37.file], rtFiles, exe37, false, false, "", spec)
+	} else {
+		backend.CompileNativeForSpec([pr37.file], rtFiles, exe37, false, false, "", spec)
+	}
+	t.Equal(errs37.Len(), 0, "issue #37 compile: " + (if errs37.Len() > 0 {
+		errs37[0].FormatPlain()
+	} else {
+		""
+	}))
+	t.Equal(RunShellCmd(driver.ToExecPath(exe37)), 0, "issue #37 native E2E must return 0")
+
+	// Issue #35: --race mode must instrument AtomicOp with lin_race_sync and pass spinlock E2E without exit 66
+	let dir35 = t.TempDir()
+	_ = fs.EnsureDir(dir35 + "/src")
+	_ = fs.WriteText(dir35 + "/lin.toml", """
+		[package]
+		name = "race_atomic"
+		version = "0.1.0"
+		entry = "src"
+
+		""")
+	_ = fs.WriteText(dir35 + "/src/main.lin", """
+		import core.atomic
+		unsafe var lock: atomic.Bool = atomic.Bool.New(false)
+		unsafe var counter: I64 = 0
+		fun Bump() {
+			for true {
+				var got = false
+				unsafe { got = lock.CompareExchange(false, true) }
+				if got { break }
+			}
+			unsafe { counter = counter + 1 }
+			unsafe { lock.Store(false) }
+		}
+		pub fun Main() -> I64 {
+			let tasks: List[Task[Unit]] = []
+			var i = 0
+			for i < 4 {
+				tasks.Push(spawn {
+					var j = 0
+					for j < 50 {
+						Bump()
+						j += 1
+					}
+				})
+				i += 1
+			}
+			for tk in tasks { tk.Join() }
+			if unsafe counter != 200 { return 1 }
+			0
+		}
+
+		""")
+	let files35 = driver.LoadAndParseEntryWithStd(dir35 + "/src", dir35, [:], false, "")
+	ir.SetRaceDetectMode(true)
+	let exe35 = dir35 + "/race35" + spec.ExeSuffix()
+	let errs35 = if spec.arch == .AArch64 {
+		backend.CompileNativeArm64Full(files35, rtFiles, exe35, false, false, "", spec)
+	} else {
+		backend.CompileNativeForSpec(files35, rtFiles, exe35, false, false, "", spec)
+	}
+	ir.SetRaceDetectMode(false)
+	t.Equal(errs35.Len(), 0, "issue #35 compile: " + (if errs35.Len() > 0 {
+		errs35[0].FormatPlain()
+	} else {
+		""
+	}))
+	t.Equal(RunShellCmd(driver.ToExecPath(exe35)), 0, "issue #35 --race atomic spinlock must exit 0 (not 66)")
+}
+
+@Test
+fun TestWave1ASemRegressions(t: ^testing.Test) {
+	// 1. Selective imports in @file:When-gated files must be skipped on non-matching targets
+	//    (prevents std.ffi vs core.ffi SEM032 collision when std.fs has gated platform files).
+	var fStdFfi = syntax.ParseSource("pub fun HandleCount() -> I64 { 0 }\n").file
+	fStdFfi.modAlias = "ffi"
+	fStdFfi.pkgName = "std"
+	var fFsWin = syntax.ParseSource("""
+		@file:When(BuildTarget.OS == .Windows)
+		pub fun Exists(p: String) -> Bool { p.Len() > 0 }
+
+		""").file
+	fFsWin.modAlias = "fs"
+	fFsWin.pkgName = "std"
+	var fFsUnix = syntax.ParseSource("""
+		@file:When(BuildTarget.OS == .Linux)
+		import core.ffi { CChar; CVoid }
+		pub fun Exists(p: String) -> Bool { p.Len() > 0 }
+
+		""").file
+	fFsUnix.modAlias = "fs"
+	fFsUnix.pkgName = "std"
+	let fUser1 = syntax.ParseSource("""
+		import std.ffi
+		import std.fs
+		pub fun Main() -> I64 {
+			_ = fs.Exists(".")
+			ffi.HandleCount()
+		}
+
+		""").file
+	let env1 = sem.BuildTypeEnvForTarget([fUser1, fStdFfi, fFsWin, fFsUnix], "windows", "x86_64")
+	env1.CheckAll()
+	t.Assert(
+		env1.errors.Len() == 0,
+		"gated selective import must not trigger SEM032: " + diag.JoinDiags(env1.errors, "\n")
+	)
+
+	// 2. Map.{Get,Delete,Set,GetOr} and Set.{Add,Has,Delete} must reject mismatched key/value/element types (SEM010).
+	let pr2 = syntax.ParseSource("""
+		pub fun Main() -> I64 {
+			let m: Map[I32, String] = [:]
+			let stack: List[I32] = [1i32]
+			let id = stack.Pop()
+			_ = m.Get(id)
+			_ = m.Delete(id)
+			_ = m.Has(id)
+			m.Set(id, 42i64)
+			_ = m.GetOr(id, 42i64)
+			let s: Set[I32] = []
+			_ = s.Add(id)
+			_ = s.Has(id)
+			_ = s.Delete(id)
+			0
+		}
+		""")
+	t.Assert(pr2.errors.Len() == 0, "pr2 parse: " + diag.JoinDiags(pr2.errors, "\n"))
+	let env2 = sem.BuildTypeEnv([pr2.file])
+	env2.CheckAll()
+	var sem010Count = 0
+	for er in env2.errors {
+		if er.Contains("SEM010") {
+			sem010Count += 1
+		}
+	}
+	t.Equal(sem010Count, 10, "expected 10 SEM010 errors for Map/Set type mismatches, got " + sem010Count.ToString() +
+		": " + diag.JoinDiags(env2.errors, "\n"))
+
+	// 3. Undefined function call on a partially-gated module (e.g. std.fs with IS_WINDOWS + IS_UNIX files)
+	//    must report SEM015 in sem instead of silently passing to IR lowering.
+	let fUser3 = syntax.ParseSource("""
+		import std.fs
+		pub fun Main() -> I64 {
+			_ = fs.IsDirectory(".")
+			0
+		}
+
+		""").file
+	let env3 = sem.BuildTypeEnvForTarget([fUser3, fFsWin, fFsUnix], "windows", "x86_64")
+	env3.CheckAll()
+	let errs3 = diag.JoinDiags(env3.errors, "\n")
+	t.Assert(
+		errs3.Contains("SEM015") && errs3.Contains("IsDirectory"),
+		"expected SEM015 for fs.IsDirectory, got: " + errs3
+	)
+}
+
+@Test
+fun TestWave1BSemContainerAndGeneratorDedupRegressions(t: ^testing.Test) {
+	// 1. Builtin container/primitive methods must reject mismatched argument types with SEM010
+	//    (notably List[T].Set(idx, ?T) which previously silently corrupted memory).
+	let prBad = syntax.ParseSource("""
+		pub fun Main() -> I64 {
+			let xs: List[I64] = [10, 20]
+			let last = xs.Pop()
+			xs.Set(0, last)
+			xs.Set("0", 1)
+			xs.Push(last)
+			_ = xs.Get("0")
+			xs.Swap("0", 1)
+			xs.UpdateAt("0", (var v: I64) => { v += 1 })
+			_ = xs.SubMut("0", 1)
+			var arr: Array[I64, 2] = [1, 2]
+			arr.Set(0, last)
+			_ = arr.Get("0")
+			arr.Swap(0, "1")
+			let sl = xs.AsSlice()
+			_ = sl.Get("0")
+			let mu = Mutex[I64].New(0)
+			mu.Set(last)
+			let ch = Channel[I64].New(1)
+			_ = ch.TrySend(last)
+			let .(tx, _) = ch.Split()
+			_ = tx.TrySend(last)
+			let sb = StringBuilder.New()
+			sb.Append(42)
+			_ = "abc".ByteAt("0")
+			0
+		}
+		""")
+	t.Assert(prBad.errors.Len() == 0, "prBad parse: " + diag.JoinDiags(prBad.errors, "\n"))
+	let envBad = sem.BuildTypeEnv([prBad.file])
+	envBad.CheckAll()
+	var sem010Count = 0
+	for er in envBad.errors {
+		if er.Contains("SEM010") {
+			sem010Count += 1
+		}
+	}
+	t.Equal(sem010Count, 16, "expected 16 SEM010 errors for builtin container arg mismatches, got " +
+		sem010Count.ToString() + ": " + diag.JoinDiags(envBad.errors, "\n"))
+
+	// Positive sanity check: unwrapped values and matching types must pass cleanly.
+	let prOk = syntax.ParseSource("""
+		pub fun Main() -> I64 {
+			let xs: List[I64] = [10, 20]
+			if let .Some(last) = xs.Pop() {
+				xs.Set(0, last)
+			}
+			var arr: Array[I64, 2] = [1, 2]
+			arr.Set(0, 42)
+			arr.Swap(0, 1)
+			let mu = Mutex[I64].New(0)
+			mu.Set(7)
+			xs[0] + arr[1] + mu.Get()
+		}
+		""")
+	t.Assert(prOk.errors.Len() == 0, "prOk parse: " + diag.JoinDiags(prOk.errors, "\n"))
+	let envOk = sem.BuildTypeEnv([prOk.file])
+	envOk.CheckAll()
+	t.Assert(envOk.errors.Len() == 0, "valid builtin container calls must pass: " + diag.JoinDiags(envOk.errors, "\n"))
+
+	// 2. ResolveAndLoadImportsForFiles(startIdx > 0) (used by ApplySemGenerators) must reuse
+	//    already-loaded stdlib modules by import path instead of reloading them as strings__m1 / math__m2.
+	let dedupDir = ".lin/tmp/sem_gen_dedup_test"
+	_ = fs.EnsureDir(dedupDir + "/src")
+	_ = fs.EnsureDir(dedupDir + "/.lin/gen/demo")
+	t.Assert(match fs.WriteText(dedupDir + "/lin.toml", """
+		[package]
+		name = "sem_gen_dedup_test"
+		version = "0.1.0"
+		entry = "src"
+
+		""") {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+	t.Assert(match fs.WriteText(dedupDir + "/src/main.lin", """
+		import std.strings
+		pub fun Main() -> I64 {
+			let s = "  hi  ".Trim()
+			GenLen(s)
+		}
+
+		""") {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+	let genPath = dedupDir + "/.lin/gen/demo/gen.lin"
+	t.Assert(match fs.WriteText(genPath, """
+		import std.strings
+		pub fun GenLen(s: String) -> I64 {
+			s.Trim().Len()
+		}
+
+		""") {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+
+	let spec = target.HostTargetSpec()
+	let ctx = manifest.ResolveTargetContext(dedupDir)
+	let emptyDeps: Map[String, String] = [:]
+	let files = driver.LoadAndParseEntryWithStd(ctx.entry, ctx.projectDir, emptyDeps, false, "")
+	let startIdx = files.Len()
+	t.Assert(driver.AppendSemGenFiles(files, [genPath]), "AppendSemGenFiles must succeed")
+	driver.ResolveAndLoadImportsForFiles(
+		files,
+		startIdx,
+		ctx.entry,
+		ctx.projectDir,
+		ctx.manifest,
+		"sem_gen_dedup_test",
+		emptyDeps,
+		"",
+		spec.OsName(),
+		spec.ArchName()
+	)
+
+	for f in files {
+		t.Assert(
+			!f.modAlias.Contains("__m"),
+			"sem-gen import must reuse existing stdlib alias without duplicate module: " + f.modAlias
+		)
+	}
+	let envGen = sem.BuildTypeEnvForTarget(files, spec.OsName(), spec.ArchName())
+	envGen.CheckAll()
+	t.Assert(
+		envGen.errors.Len() == 0,
+		"sem-gen reusing std.strings must not trigger SEM051: " + diag.JoinDiags(envGen.errors, "\n")
+	)
+}
+
+@Test
+fun TestIssues51And53Regressions(t: ^testing.Test) {
+	// Issue #51: RewriteFileImportAlias must rewrite module-qualified StructLit (parsed as VariantStructLit)
+	// and Variant/VariantNamed patterns when en == oldAlias (not only when en starts with "oldAlias.").
+	let aliasSrc = """
+		import std.http
+
+		pub fun MakeResp() -> http.Response {
+			http.Response{ status: 200; body: "ok"; headers: [:] }
+		}
+		"""
+	let prAlias = syntax.ParseSource(aliasSrc)
+	t.Equal(prAlias.errors.Len(), 0)
+	syntax.RewriteFileImportAlias(prAlias.file, "http", "http__m1")
+	var sawRewrittenLit = false
+	for d in prAlias.file.decls {
+		match *d {
+			.Func(fd) => {
+				match (*fd.body).kind {
+					.Block(_, true, tail) => {
+						match (*tail).kind {
+							.VariantStructLit(en, vn, _, _) => {
+								t.Equal(en, "http__m1")
+								t.Equal(vn, "Response")
+								sawRewrittenLit = true
+							}
+							_ => {}
+						}
+					}
+					_ => {}
+				}
+			}
+			_ => {}
+		}
+	}
+	t.Assert(sawRewrittenLit, "expected VariantStructLit(http, Response) to be rewritten to http__m1")
+
+	// Issue #53: Direct/mutual self-recursive value-type enums & structs must report SEM065 instead of silent corruption,
+	// while indirect recursion via ^T / List[T] must remain valid.
+	let recBadSrc = """
+		enum DirectRecEnum {
+			Leaf(I64)
+			Wrap(DirectRecEnum)
+		}
+		struct DirectRecStruct {
+			next: DirectRecStruct
+		}
+		struct MutualA {
+			b: MutualB
+		}
+		struct MutualB {
+			a: MutualA
+		}
+		enum IndirectOkEnum {
+			Leaf(I64)
+			Wrap(^IndirectOkEnum)
+			Many(List[IndirectOkEnum])
+		}
+		"""
+	let prRec = syntax.ParseSource(recBadSrc)
+	t.Equal(prRec.errors.Len(), 0)
+	let envRec = sem.BuildTypeEnv([prRec.file])
+	envRec.CheckAll()
+	let recErrs = diag.JoinDiags(envRec.errors, "\n")
+	t.Assert(
+		recErrs.Contains("DirectRecEnum") && recErrs.Contains("SEM065"),
+		"DirectRecEnum must report SEM065: " + recErrs
+	)
+	t.Assert(
+		recErrs.Contains("DirectRecStruct") && recErrs.Contains("SEM065"),
+		"DirectRecStruct must report SEM065: " + recErrs
+	)
+	t.Assert(recErrs.Contains("MutualA") && recErrs.Contains("SEM065"), "MutualA must report SEM065: " + recErrs)
+	t.Assert(!recErrs.Contains("IndirectOkEnum"), "IndirectOkEnum via ^T / List[T] must NOT report error: " + recErrs)
+
+	// Newly instantiated generic structs/enums during body checking must also be validated
+	// for infinite-size value recursion (SEM065) and @Derive field trait bounds (SEM061).
+	let genInstBadSrc = """
+		struct PlainNoOrd { x: I64 }
+		@Derive(.Ord)
+		struct GenOrdPair[A, B] { a: A; b: B }
+		enum BadGenRec[T] {
+			Leaf(T)
+			Wrap(BadGenRec[T])
+		}
+		fun TriggerInst() {
+			let p = GenOrdPair[PlainNoOrd, I64]{ a: PlainNoOrd{ x: 1 }; b: 2 }
+			let r = BadGenRec[I64].Leaf(1)
+			_ = p
+			_ = r
+		}
+		"""
+	let prGenBad = syntax.ParseSource(genInstBadSrc)
+	t.Equal(prGenBad.errors.Len(), 0)
+	let envGenBad = sem.BuildTypeEnv([prGenBad.file])
+	envGenBad.CheckAll()
+	let genBadErrs = diag.JoinDiags(envGenBad.errors, "\n")
+	t.Assert(
+		genBadErrs.Contains("SEM061") && genBadErrs.Contains("GenOrdPair"),
+		"instantiated @Derive(.Ord) generic with non-Ord field must report SEM061: " + genBadErrs
+	)
+	t.Assert(
+		genBadErrs.Contains("SEM065") && genBadErrs.Contains("BadGenRec"),
+		"instantiated direct-recursive generic enum must report SEM065: " + genBadErrs
+	)
+
+	// Uninstantiated generic template with a non-hashable fixed field must NOT satisfy Hash
+	let genHashBadSrc = """
+		struct BadGenHashHolder[T] {
+			v: T
+			items: List[I64]
+		}
+		fun NeedHash[K](k: K) -> U64 where K: Hash {
+			k.Hash()
+		}
+		fun TryHashHolder[T](h: BadGenHashHolder[T]) -> U64 where T: Hash {
+			NeedHash(h)
+		}
+		"""
+	let prGenHash = syntax.ParseSource(genHashBadSrc)
+	t.Equal(prGenHash.errors.Len(), 0)
+	let envGenHash = sem.BuildTypeEnv([prGenHash.file])
+	envGenHash.CheckAll()
+	let genHashErrs = diag.JoinDiags(envGenHash.errors, "\n")
+	t.Assert(
+		genHashErrs.Contains("SEM061"),
+		"generic template with non-hashable fixed field must not auto-satisfy Hash: " + genHashErrs
+	)
+}
+
+@Test
+fun TestIssue54VariadicFixedArgTypeCheck(t: ^testing.Test) {
+	let testModPr = syntax.ParseSource(fs.ReadText("std/testing/testing.lin").Ok() ?? "")
+	t.Equal(testModPr.errors.Len(), 0)
+	var testModF = testModPr.file
+	testModF.modAlias = "testing"
+	testModF.pkgName = "std"
+	testModF.sourcePath = "std/testing/testing.lin"
+
+	let badSrc = """
+		import std.testing
+
+		fun MakeRes(ok: Bool) -> I64 ! String {
+			if ok { return .Ok(0) }
+			.Err("failed")
+		}
+
+		fun VarLog(level: I64, parts: ...String) {
+			_ = level
+			_ = parts
+		}
+
+		@Extern("c_var_demo")
+		unsafe fun CVarDemo(tag: I64, ...)
+
+		struct NoEqBox54 {
+			cb: () -> Unit
+		}
+
+		fun BadCalls(t: ^testing.Test) {
+			let r = MakeRes(true)
+			t.Equal(r, 0)
+			t.Equal(0, r)
+			t.NotEqual(r, 0)
+			t.Assert(123)
+			VarLog("bad", "ok")
+			unsafe { CVarDemo("bad_tag", 1) }
+			let nb = NoEqBox54{ cb: () => {} }
+			t.Equal(nb, nb)
+		}
+		"""
+	let prBad = syntax.ParseSource(badSrc)
+	t.Equal(prBad.errors.Len(), 0)
+	let envBad = sem.BuildTypeEnv([testModF, prBad.file])
+	envBad.CheckAll()
+	var sem010Count = 0
+	var sem061Count = 0
+	for er in envBad.errors {
+		if er.Contains("SEM010") {
+			sem010Count += 1
+		}
+		if er.Contains("SEM061") {
+			sem061Count += 1
+		}
+	}
+	t.Equal(
+		sem010Count,
+		6,
+		"expected 6 SEM010 errors for mismatched fixed args in variadic/cvar calls, got: " + diag.JoinDiags(envBad.errors, "\n")
+	)
+	t.Assert(
+		sem061Count >= 1,
+		"expected SEM061 error for non-Eq type in Test.Equal, got: " + diag.JoinDiags(envBad.errors, "\n")
+	)
+
+	let okSrc = """
+		import std.testing
+
+		fun MakeResOk() -> I64 ! String { .Ok(0) }
+		fun VarLogOk(level: I64, parts: ...String) { _ = level; _ = parts }
+
+		fun GoodCalls(t: ^testing.Test) {
+			let r = MakeResOk()
+			t.Equal(1, 1)
+			t.Equal(r, .Ok(0))
+			t.NotEqual(r, .Err("x"))
+			t.Assert(true, "ok")
+			VarLogOk(1, "a", "b")
+		}
+		"""
+	let prOk = syntax.ParseSource(okSrc)
+	t.Equal(prOk.errors.Len(), 0)
+	let envOk = sem.BuildTypeEnv([testModF, prOk.file])
+	envOk.CheckAll()
+	t.Equal(envOk.errors.Len(), 0, "valid variadic calls must pass: " + diag.JoinDiags(envOk.errors, "\n"))
+
+	// Explicit enum variant constructor must validate payload arity (SEM026) and types (SEM010)
+	let enumBadSrc = """
+		enum Ev54 {
+			Pair(I64, String)
+		}
+		fun BadEnumCtor() {
+			let a = Ev54.Pair(1, 2.0)
+			let b = Ev54.Pair(1)
+			_ = a
+			_ = b
+		}
+		"""
+	let prEv = syntax.ParseSource(enumBadSrc)
+	t.Equal(prEv.errors.Len(), 0)
+	let envEv = sem.BuildTypeEnv([prEv.file])
+	envEv.CheckAll()
+	let evErrs = diag.JoinDiags(envEv.errors, "\n")
+	t.Assert(evErrs.Contains("SEM010"), "mismatched explicit enum payload must report SEM010: " + evErrs)
+	t.Assert(evErrs.Contains("SEM026"), "wrong arity explicit enum payload must report SEM026: " + evErrs)
+}
+
+@Test
+fun TestIssues56_58_60_62_63_65Regressions(t: ^testing.Test) {
+	// Issue #56: calling a nonexistent method on ^Slot[T] inside a generic closure must report SEM015 in sem (not IR001)
+	let src56 = """
+		pub struct Slot[T] {
+			pub data: List[T]
+		}
+		def[T] Slot[T] {
+			pub fun Insert(var self, v: T) { self.data.Push(v) }
+		}
+		pub fun Register[T](slot: ^Slot[T]) -> () -> Unit {
+			() => {
+				_ = slot.MissingRemove(1)
+			}
+		}
+		pub fun ReadBadField[T](slot: ^Slot[T]) -> I64 {
+			slot.missingField
+		}
+		"""
+	let pr56 = syntax.ParseSource(src56)
+	t.Equal(pr56.errors.Len(), 0)
+	let env56 = sem.BuildTypeEnv([pr56.file])
+	env56.CheckAll()
+	let errs56 = diag.JoinDiags(env56.errors, "\n")
+	t.Assert(
+		errs56.Contains("SEM015"),
+		"issue #56: missing method on ^Slot[T] in generic closure must report SEM015: " + errs56
+	)
+	t.Assert(
+		errs56.Contains("SEM019"),
+		"issue #56: missing field on ^Slot[T] in generic function must report SEM019: " + errs56
+	)
+
+	// Issue #63: accessing a field directly on an unwrapped Result (T ! E) or Option (?T) must report SEM019
+	let src63 = """
+		struct Addr {
+			pub port: U16
+		}
+		fun GetAddr() -> Addr ! String {
+			.Ok(Addr{ port: 8080u16 })
+		}
+		fun GetOpt() -> ?Addr {
+			.Some(Addr{ port: 80u16 })
+		}
+		fun BadResultField() -> I64 {
+			let local = GetAddr()
+			local.port as I64
+		}
+		fun BadOptionField() -> I64 {
+			let opt = GetOpt()
+			opt.port as I64
+		}
+		"""
+	let pr63 = syntax.ParseSource(src63)
+	t.Equal(pr63.errors.Len(), 0)
+	let env63 = sem.BuildTypeEnv([pr63.file])
+	env63.CheckAll()
+	let errs63 = diag.JoinDiags(env63.errors, "\n")
+	t.Assert(
+		errs63.Contains("SEM019") && errs63.Contains("Result"),
+		"issue #63: unwrapped Result field access must report SEM019: " + errs63
+	)
+	t.Assert(errs63.Contains("Option"), "issue #63: unwrapped Option field access must report SEM019: " + errs63)
+
+	// Issue #65: cross-package pub const enum must preserve mod_<pkg>_<Enum> type in downstream callers
+	let tuiPr = syntax.ParseSource("""
+		pub enum Color {
+			Rgb(U8, U8, U8)
+		}
+		def Color {
+			pub fun ToHex(self) -> String { "#0ea5e9" }
+		}
+		pub fun ColorEq(a: Color, b: Color) -> Bool { true }
+		pub const COLOR_PRIMARY: Color = .Rgb(14u8, 165u8, 233u8)
+		pub const COLOR_ACCENT: Color = .Rgb(99u8, 102u8, 241u8)
+		""")
+	t.Equal(tuiPr.errors.Len(), 0)
+	var tuiFile = tuiPr.file
+	tuiFile.modAlias = "tui"
+	tuiFile.pkgName = "tui"
+	let app65Pr = syntax.ParseSource("""
+		pub fun UseColors() -> Bool {
+			let h = tui.COLOR_PRIMARY.ToHex()
+			tui.ColorEq(tui.COLOR_PRIMARY, tui.COLOR_ACCENT) && h.Len() > 0
+		}
+		""")
+	t.Equal(app65Pr.errors.Len(), 0)
+	let env65 = sem.BuildTypeEnv([tuiFile, app65Pr.file])
+	env65.CheckAll()
+	t.Equal(
+		env65.errors.Len(),
+		0,
+		"issue #65: cross-module pub const enum failed: " + diag.JoinDiags(env65.errors, "\n")
+	)
+
+	// Issue #60: pub type Alias = dep.Struct static method call inside imported module and downstream caller
+	let gkPr = syntax.ParseSource("""
+		pub struct CodeWriter {
+			pub n: I64
+		}
+		def CodeWriter {
+			pub fun New() -> CodeWriter { CodeWriter{ n: 1 } }
+		}
+		""")
+	t.Equal(gkPr.errors.Len(), 0)
+	var gkFile = gkPr.file
+	gkFile.modAlias = "gen_kit"
+	gkFile.pkgName = "gen_kit"
+	let drvPr = syntax.ParseSource("""
+		pub type CodeWriter = gen_kit.CodeWriter
+		pub fun MakeWriter() -> CodeWriter {
+			CodeWriter.New()
+		}
+		""")
+	t.Equal(drvPr.errors.Len(), 0)
+	var drvFile = drvPr.file
+	drvFile.modAlias = "derive"
+	drvFile.pkgName = "derive"
+	let app60Pr = syntax.ParseSource("""
+		pub fun Main() -> I64 {
+			let w1 = derive.MakeWriter()
+			let w2 = derive.CodeWriter.New()
+			w1.n + w2.n
+		}
+		""")
+	t.Equal(app60Pr.errors.Len(), 0)
+	let env60 = sem.BuildTypeEnv([gkFile, drvFile, app60Pr.file])
+	env60.CheckAll()
+	t.Equal(
+		env60.errors.Len(),
+		0,
+		"issue #60: module type alias static method call failed: " + diag.JoinDiags(env60.errors, "\n")
+	)
+
+	// Issue #62: const Array[U32, N] indexing must lower directly via .rodata GlobalAddr without stack slot copy
+	let pr62 = syntax.ParseSource("""
+		const TBL: Array[U32, 4] = [10u32, 20u32, 30u32, 40u32]
+		pub fun Lookup(i: I64) -> U32 {
+			TBL[i]
+		}
+		""")
+	t.Equal(pr62.errors.Len(), 0)
+	let env62 = sem.BuildTypeEnv([pr62.file])
+	env62.CheckAll()
+	t.Equal(env62.errors.Len(), 0)
+	let ir62 = ir.LowerProgramToIRForTarget([pr62.file], false, false, "", false, "linux", "x86_64")
+	t.Equal(ir62.errors.Len(), 0)
+	var sawRodataAddr = false
+	var sawArrIdxSlot = false
+	for fn in ir62.funcs {
+		if fn.linName == "Lookup" {
+			for sl in fn.slots {
+				if sl.name.StartsWith("__arr_idx_") || sl.name.StartsWith("__ctmp_") {
+					sawArrIdxSlot = true
+				}
+			}
+			for bb in fn.blocks {
+				for inst in bb.insts {
+					match inst {
+						.GlobalAddr(_, sym) => {
+							if sym == "lin_g_TBL" {
+								sawRodataAddr = true
+							}
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+	}
+	t.Assert(sawRodataAddr, "issue #62: const Array[U32, 4] indexing must use .rodata GlobalAddr")
+	t.Assert(!sawArrIdxSlot, "issue #62: const Array[U32, 4] indexing must not copy array onto a stack slot")
+
+	// Issue #58: SplitTestOutputSummary must preserve stdout summary line even when @Test writes to stderr
+	let .(body58, last58, has58) = SplitTestOutputSummary("2 passed\n", "noisy line\n")
+	t.Assert(has58, "issue #58: stdout summary must be detected despite stderr output")
+	t.Equal(last58, "2 passed")
+	t.Equal(body58, "noisy line")
+
+	// Parallel sem/IR shard race regression: multiple functions concurrently registering CFunc.Of(...)
+	// and boxing distinct builtin types to `dyn ToString` must abort read-only shards and record every symbol deterministically.
+	let sbPar = StringBuilder.New()
+	sbPar.Append("import core.ffi { CFunc }\n")
+	sbPar.Append("fun FmtDyn(v: dyn ToString) -> String { v.ToString() }\n")
+	var pi = 0
+	for pi < 16 {
+		let s = pi.ToString()
+		sbPar.Append("fun Cb" + s + "(x: I64) -> I64 { x + " + s + " }\n")
+		sbPar.Append("pub fun Use" + s + "() -> String {\n")
+		sbPar.Append("\tlet fp: CFunc[(I64) -> I64] = CFunc.Of(Cb" + s + ")\n")
+		sbPar.Append("\tlet r = unsafe { fp.Call(" + s + ") }\n")
+		sbPar.Append("\tFmtDyn(r as dyn ToString) + FmtDyn((r as U16) as dyn ToString) + FmtDyn(true as dyn ToString)\n")
+		sbPar.Append("}\n")
+		pi += 1
+	}
+	let parPath = t.TempDir() + "/par_cfunc.lin"
+	_ = fs.WriteText(parPath, sbPar.Build())
+	let mergedPar = driver.LoadAndParseEntryWithStd(parPath, "", [:], false, "")
+	let envPar = sem.BuildTypeEnv(mergedPar)
+	envPar.CheckAll()
+	t.Equal(
+		envPar.errors.Len(),
+		0,
+		"parallel CFunc.Of + dyn ToString sem failed: " + diag.JoinDiags(envPar.errors, "\n")
+	)
+	pi = 0
+	for pi < 16 {
+		t.Assert(
+			envPar.cfuncTargetSyms.Has("lin_fn_Cb" + pi.ToString()),
+			"missing cfuncTargetSyms for Cb" + pi.ToString()
+		)
+		pi += 1
+	}
+	let irPar = ir.LowerProgramToIRForTarget(mergedPar, false, false, "", false, "linux", "x86_64")
+	t.Equal(irPar.errors.Len(), 0, "parallel CFunc.Of + dyn ToString IR failed: " + diag.JoinDiags(irPar.errors, "\n"))
+}
+
+@Test
+fun TestIssues67To70Regressions(t: ^testing.Test) {
+	// Issue #67: BuildTarget.HAS_NET / HAS_FS / HAS_PROCESS / HAS_THREADS must evaluate to false under --bare
+	let prevBare = sem.IsEffectiveBareMode()
+	sem.SetEffectiveBareMode(true)
+	t.Assert(!sem.TargetHasGC("linux", "x86_64"), "issue #67: TargetHasGC must be false under --bare")
+	t.Assert(!sem.TargetHasFS("linux", "x86_64"), "issue #67: TargetHasFS must be false under --bare")
+	t.Assert(!sem.TargetHasProcess("linux", "x86_64"), "issue #67: TargetHasProcess must be false under --bare")
+	t.Assert(!sem.TargetHasNet("linux", "x86_64"), "issue #67: TargetHasNet must be false under --bare")
+	t.Assert(!sem.TargetHasThreads("linux", "x86_64"), "issue #67: TargetHasThreads must be false under --bare")
+	let barePr = syntax.ParseSource("@file:When(BuildTarget.HAS_NET)\npub fun NetStub() -> I64 { 0 }\n")
+	t.Equal(barePr.errors.Len(), 0)
+	t.Assert(
+		!sem.MatchesWhenAttrs(barePr.file.fileAttrs, "linux", "x86_64"),
+		"issue #67: @file:When(BuildTarget.HAS_NET) must be pruned under --bare"
+	)
+	sem.SetEffectiveBareMode(prevBare)
+
+	// Issue #69: passing parameter Slice[U8] alongside a non-slice var parameter (like net.TcpStream) must NOT trigger SEM077,
+	// while passing it alongside a slice-holding var parameter MUST still trigger SEM077.
+	let ok69Src = """
+		struct FakeStream { fd: I64 }
+		trait FakeWriter { fun Write(var self, data: Slice[U8]) -> I64 }
+		def FakeStream: FakeWriter {
+			fun Write(var self, data: Slice[U8]) -> I64 { data.Len() }
+		}
+		fun WriteAll[W](var w: W, data: Slice[U8]) -> I64 where W: FakeWriter {
+			w.Write(data)
+		}
+		pub fun SendAll(var tcp: FakeStream, data: Slice[U8]) -> I64 {
+			WriteAll[FakeStream](var tcp, data)
+		}
+		"""
+	let pr69Ok = syntax.ParseSource(ok69Src)
+	t.Equal(pr69Ok.errors.Len(), 0)
+	let env69Ok = sem.BuildTypeEnv([pr69Ok.file])
+	env69Ok.CheckAll()
+	t.Equal(
+		env69Ok.errors.Len(),
+		0,
+		"issue #69: var FakeStream must not trigger SEM077: " + diag.JoinDiags(env69Ok.errors, "\n")
+	)
+
+	let bad69Src = """
+		fun SaveSlice(var dst: Slice[U8], data: Slice[U8]) { dst = data }
+		pub fun EscapeParam(var out: Slice[U8], data: Slice[U8]) {
+			SaveSlice(var out, data)
+		}
+		"""
+	let pr69Bad = syntax.ParseSource(bad69Src)
+	t.Equal(pr69Bad.errors.Len(), 0)
+	let env69Bad = sem.BuildTypeEnv([pr69Bad.file])
+	env69Bad.CheckAll()
+	t.Assert(
+		diag.JoinDiags(env69Bad.errors, "\n").Contains("SEM077"),
+		"issue #69: var Slice[U8] sink must still trigger SEM077"
+	)
+
+	let bad69NestedSrc = """
+		struct Wrapper69 { items: List[Slice[U8]] }
+		fun SaveNested(var w: Wrapper69, data: Slice[U8]) { w.items.Push(data) }
+		pub fun EscapeNested(var w: Wrapper69, data: Slice[U8]) {
+			SaveNested(var w, data)
+		}
+		"""
+	let pr69Nested = syntax.ParseSource(bad69NestedSrc)
+	t.Equal(pr69Nested.errors.Len(), 0)
+	let env69Nested = sem.BuildTypeEnv([pr69Nested.file])
+	env69Nested.CheckAll()
+	t.Assert(
+		diag.JoinDiags(env69Nested.errors, "\n").Contains("SEM077"),
+		"issue #69: struct wrapping List[Slice[U8]] must still trigger SEM077"
+	)
+
+	// Issue #70: hyphenated package name ("lin-audit") must normalize to "lin_audit" for both [[bin]] and submodule imports
+	let pkg70 = t.TempDir() + "/lin-audit"
+	_ = fs.EnsureDir(pkg70 + "/src/sub")
+	_ = fs.EnsureDir(pkg70 + "/cmd/lin-audit")
+	_ = fs.WriteText(pkg70 + "/lin.toml", """
+		[package]
+		name = "lin-audit"
+		version = "0.1.0"
+		entry = "src"
+
+		[[bin]]
+		name = "lin-audit"
+		entry = "cmd/lin-audit"
+
+		""")
+	_ = fs.WriteText(pkg70 + "/src/sub/helper.lin", "pub fun Bonus() -> I64 { 2 }\n")
+	_ = fs.WriteText(pkg70 + "/src/lib.lin", "import lin_audit.sub\npub fun Answer() -> I64 { 40 + sub.Bonus() }\n")
+	_ = fs.WriteText(pkg70 + "/cmd/lin-audit/main.lin", "import lin_audit\npub fun Main() -> I64 { lin_audit.Answer() }\n")
+	let spec = target.HostTargetSpec()
+	let files70 = driver.LoadAndParseEntryWithStdForTarget(
+		pkg70 + "/cmd/lin-audit/main.lin",
+		pkg70,
+		[:],
+		false,
+		"",
+		spec.OsName(),
+		spec.ArchName()
+	)
+	let ir70 = ir.LowerProgramToIRForTarget(files70, false, false, "", false, spec.OsName(), spec.ArchName())
+	t.Equal(
+		ir70.errors.Len(),
+		0,
+		"issue #70: import lin_audit inside [[bin]] of package lin-audit failed: " + diag.JoinDiags(ir70.errors, "\n")
+	)
+
+	// Issue #72: SEM049 inside generic `def[W] ... where W: io.Writer` must report the user file path, not std/io/io.lin
+	let dir72 = t.TempDir() + "/issue72"
+	_ = fs.EnsureDir(dir72)
+	let file72 = dir72 + "/my_writer.lin"
+	let src72 = """
+		import std.io
+
+		pub enum MyErr72 { BadInput }
+		pub struct MyWriter72[W] { inner: W }
+
+		def[W] MyWriter72[W] where W: io.Writer {
+			pub fun Fail(self) -> Unit ! MyErr72 {
+				.Err(.DoesNotExist)
+			}
+		}
+		"""
+	_ = fs.WriteText(file72, src72)
+	let files72 = driver.LoadAndParseEntryWithStdForTarget(
+		file72,
+		dir72,
+		[:],
+		false,
+		"",
+		spec.OsName(),
+		spec.ArchName()
+	)
+	let env72 = sem.BuildTypeEnv(files72)
+	env72.CheckAll()
+	var saw72 = false
+	for e in env72.errors {
+		if e.code == .SEM049 {
+			saw72 = true
+			t.Assert(e.file.EndsWith("my_writer.lin"), "issue #72: SEM049 must report my_writer.lin, got: " + e.file)
+			t.Assert(!e.file.Contains("std/io/io.lin"), "issue #72: SEM049 must not leak std/io/io.lin")
+		}
+	}
+	t.Assert(saw72, "issue #72: expected SEM049 diagnostic")
+
+	// Issue #76: Slice[T].ToList() and safe F32/F64 FromBits/ToBits E2E
+	let dir76 = t.TempDir() + "/issue76"
+	_ = fs.EnsureDir(dir76)
+	let file76 = dir76 + "/main.lin"
+	let src76 = """
+		@NoGC
+		fun CheckFloatBits() -> Bool {
+			let f32b: U32 = (1.5f32).ToBits()
+			let f32r: F32 = F32.FromBits(f32b)
+			let f64b: U64 = (-2.25).ToBits()
+			let f64r: F64 = F64.FromBits(f64b)
+			f32b == 0x3FC00000u32 && f32r == 1.5f32 && f64b == 0xC002000000000000u64 && f64r == -2.25
+		}
+		pub fun Main() -> I64 {
+			if !CheckFloatBits() { return 1 }
+			let raw: Slice[U8] = b"lin76"
+			let bytes: List[U8] = raw.ToList()
+			if bytes.Len() != 5 || bytes[0] != b'l' || bytes[4] != b'6' { return 2 }
+			var arr: Array[I64, 3] = [10, 20, 30]
+			let nums: List[I64] = arr.AsSlice().ToList()
+			if nums.Len() != 3 || nums[0] + nums[1] + nums[2] != 60 { return 3 }
+			0
+		}
+		"""
+	_ = fs.WriteText(file76, src76)
+	let files76 = driver.LoadAndParseEntryWithStdForTarget(
+		file76,
+		dir76,
+		[:],
+		false,
+		"",
+		spec.OsName(),
+		spec.ArchName()
+	)
+	let rtFiles76 = driver.LoadPureRuntimeFiles("")
+	let out76 = dir76 + "/app76" + spec.ExeSuffix()
+	let errs76 = match spec.arch {
+		.AArch64 => backend.CompileNativeArm64Full(files76, rtFiles76, out76, false, false, "", spec)
+		.RiscV64 => backend.CompileNativeRiscV64Full(files76, rtFiles76, out76, false, false, "", spec)
+		.LoongArch64 => backend.CompileNativeLoongArch64Full(files76, rtFiles76, out76, false, false, "", spec)
+		_ => backend.CompileNativeForSpec(files76, rtFiles76, out76, false, false, "", spec)
+	}
+	t.Equal(errs76.Len(), 0, "issue #76 compile failed: " + diag.JoinDiags(errs76, "\n"))
+	t.Equal(RunProg(driver.ToExecPath(out76), []), 0, "issue #76 runtime check failed")
+
+	// Issue #78: ARM64 & x86_64 Android --shared with std.fs must emit neither __libc_start_main nor __libc_init,
+	// while Android executables with std.fs must use bionic __libc_init (never glibc __libc_start_main).
+	let dir78 = t.TempDir() + "/issue78"
+	_ = fs.EnsureDir(dir78)
+	let file78 = dir78 + "/lib78.lin"
+	let src78 = """
+		import std.fs
+		@Export("check_exists78")
+		pub fun CheckExists78() -> I32 {
+			if fs.Exists("/tmp") { 1 } else { 0 }
+		}
+		pub fun Main() -> I64 { CheckExists78() as I64 }
+		"""
+	_ = fs.WriteText(file78, src78)
+	let rtFiles78 = driver.LoadPureRuntimeFiles("")
+	let a64Spec = target.NewTargetSpec(.AArch64, .Android)
+	let a64Files = driver.LoadAndParseEntryWithStdForTarget(
+		file78,
+		dir78,
+		[:],
+		false,
+		"",
+		a64Spec.OsName(),
+		a64Spec.ArchName()
+	)
+	let a64So = dir78 + "/lib78_arm64.so"
+	let a64SoErrs = backend.CompileNativeArm64Shared(a64Files, rtFiles78, a64So, a64Spec)
+	t.Equal(a64SoErrs.Len(), 0, "issue #78 arm64-android --shared failed: " + diag.JoinDiags(a64SoErrs, "\n"))
+	let a64SoBytes = fs.ReadText(a64So).Ok() ?? ""
+	t.Assert(
+		!a64SoBytes.Contains("__libc_start_main"),
+		"issue #78: aarch64-android --shared must not contain __libc_start_main"
+	)
+	t.Assert(!a64SoBytes.Contains("__libc_init"), "issue #78: aarch64-android --shared must not contain __libc_init")
+
+	let a64Exe = dir78 + "/exe78_arm64"
+	let a64ExeErrs = backend.CompileNativeArm64Full(a64Files, rtFiles78, a64Exe, false, false, "", a64Spec)
+	t.Equal(a64ExeErrs.Len(), 0, "issue #78 arm64-android exe failed: " + diag.JoinDiags(a64ExeErrs, "\n"))
+	let a64ExeBytes = fs.ReadText(a64Exe).Ok() ?? ""
+	t.Assert(
+		!a64ExeBytes.Contains("__libc_start_main"),
+		"issue #78: aarch64-android exe must not contain __libc_start_main"
+	)
+	t.Assert(a64ExeBytes.Contains("__libc_init"), "issue #78: aarch64-android exe must use bionic __libc_init")
+
+	let x64Spec = target.NewTargetSpec(.X86_64, .Android)
+	let x64Files = driver.LoadAndParseEntryWithStdForTarget(
+		file78,
+		dir78,
+		[:],
+		false,
+		"",
+		x64Spec.OsName(),
+		x64Spec.ArchName()
+	)
+	let x64So = dir78 + "/lib78_x64.so"
+	let x64SoErrs = backend.CompileNativeSharedForSpec(x64Files, rtFiles78, x64So, x64Spec)
+	t.Equal(x64SoErrs.Len(), 0, "issue #78 x86_64-android --shared failed: " + diag.JoinDiags(x64SoErrs, "\n"))
+	let x64SoBytes = fs.ReadText(x64So).Ok() ?? ""
+	t.Assert(
+		!x64SoBytes.Contains("__libc_start_main"),
+		"issue #78: x86_64-android --shared must not contain __libc_start_main"
+	)
+	t.Assert(!x64SoBytes.Contains("__libc_init"), "issue #78: x86_64-android --shared must not contain __libc_init")
+
+	let x64Exe = dir78 + "/exe78_x64"
+	let x64ExeErrs = backend.CompileNativeForSpec(x64Files, rtFiles78, x64Exe, false, false, "", x64Spec)
+	t.Equal(x64ExeErrs.Len(), 0, "issue #78 x86_64-android exe failed: " + diag.JoinDiags(x64ExeErrs, "\n"))
+	let x64ExeBytes = fs.ReadText(x64Exe).Ok() ?? ""
+	t.Assert(
+		!x64ExeBytes.Contains("__libc_start_main"),
+		"issue #78: x86_64-android exe must not contain __libc_start_main"
+	)
+	t.Assert(x64ExeBytes.Contains("__libc_init"), "issue #78: x86_64-android exe must use bionic __libc_init")
+
+	// Issue #82: --size-report on aarch64-macos (Mach-O 64) must emit a non-empty size report
+	let macSpec = target.NewTargetSpec(.AArch64, .MacOS)
+	let macSrc = """
+		fun Helper82(x: I64) -> I64 { x * 2 + 1 }
+		pub fun Main() -> I64 { Helper82(21) }
+
+		"""
+	let macPath = t.TempDir() + "/size82.lin"
+	_ = fs.WriteText(macPath, macSrc)
+	let macFiles = driver.LoadAndParseEntryWithStdForTarget(
+		macPath,
+		t.TempDir(),
+		[:],
+		false,
+		"",
+		macSpec.OsName(),
+		macSpec.ArchName()
+	)
+	let macOut = t.TempDir() + "/size82_macos"
+	backend.SetSizeReportEnabled(true)
+	let macErrs = backend.CompileNativeArm64Full(macFiles, rtFiles78, macOut, false, false, "", macSpec)
+	backend.SetSizeReportEnabled(false)
+	t.Equal(macErrs.Len(), 0, "issue #82 aarch64-macos compile failed: " + diag.JoinDiags(macErrs, "\n"))
+	let macRep = backend.TakeLastBareDetailReport()
+	t.Assert(
+		macRep.Contains("Native code size report (aarch64-macos):") && macRep.Contains("Sections: .text="),
+		"issue #82: aarch64-macos --size-report must include target & sections, got: " + macRep
+	)
+
+	// Issue #81: --hot-update patched functions taking String & multi-word value struct params must execute cleanly without SIGSEGV
+	let dir81 = t.TempDir() + "/issue81"
+	_ = fs.EnsureDir(dir81)
+	let src81Path = dir81 + "/hot81.lin"
+	let v1Src81 = """
+		import std.hot
+		import std.os
+
+		struct OrderCtx81 {
+			a: I64
+			b: I64
+			c: I64
+			d: I64
+			e: I64
+		}
+
+		fun HotStrHash(s: String, seed: I64) -> I64 {
+			s.Len() + seed
+		}
+
+		fun HotEvalRule(ctx: OrderCtx81) -> I64 {
+			ctx.a + ctx.b + ctx.c + ctx.d + ctx.e
+		}
+
+		pub fun Main() -> I64 {
+			let args = os.Args()
+			if args.Len() < 2 { return 10 }
+			let ctx = OrderCtx81{ a: 1; b: 2; c: 3; d: 4; e: 5 }
+			if HotStrHash("hello", 10) != 15 { return 11 }
+			if HotEvalRule(ctx) != 15 { return 12 }
+			match hot.LoadPatchFile(args[1]) {
+				.Ok(_) => {}
+				.Err(_) => { return 13 }
+			}
+			if HotStrHash("hello", 10) != 105 { return 14 }
+			if HotEvalRule(ctx) != 150 { return 15 }
+			0
+		}
+		"""
+	let v2Src81 = """
+		import std.hot
+		import std.os
+
+		struct OrderCtx81 {
+			a: I64
+			b: I64
+			c: I64
+			d: I64
+			e: I64
+		}
+
+		fun HotStrHash(s: String, seed: I64) -> I64 {
+			s.Len() * 19 + seed
+		}
+
+		fun HotEvalRule(ctx: OrderCtx81) -> I64 {
+			(ctx.a + ctx.b + ctx.c + ctx.d + ctx.e) * 10
+		}
+
+		pub fun Main() -> I64 {
+			let args = os.Args()
+			if args.Len() < 2 { return 10 }
+			let ctx = OrderCtx81{ a: 1; b: 2; c: 3; d: 4; e: 5 }
+			if HotStrHash("hello", 10) != 15 { return 11 }
+			if HotEvalRule(ctx) != 15 { return 12 }
+			match hot.LoadPatchFile(args[1]) {
+				.Ok(_) => {}
+				.Err(_) => { return 13 }
+			}
+			if HotStrHash("hello", 10) != 105 { return 14 }
+			if HotEvalRule(ctx) != 150 { return 15 }
+			0
+		}
+		"""
+	_ = fs.WriteText(src81Path, v1Src81)
+	let out81 = dir81 + "/hot81" + spec.ExeSuffix()
+	let meta81 = dir81 + "/hot81.linmeta"
+	let patch81 = dir81 + "/hot81.lbc"
+	let files81V1 = driver.LoadAndParseEntryWithStd(src81Path, dir81, [:], false, "")
+	let hotFiles81: Set[String] = []
+	hotFiles81.Add(src81Path)
+	let errs81 = match spec.arch {
+		.AArch64 => backend.CompileNativeArm64HotUpdate(
+			files81V1,
+			rtFiles78,
+			out81,
+			spec,
+			false,
+			false,
+			false,
+			hotFiles81,
+			meta81
+		)
+		.RiscV64 => backend.CompileNativeRiscV64HotUpdate(
+			files81V1,
+			rtFiles78,
+			out81,
+			spec,
+			false,
+			false,
+			false,
+			hotFiles81,
+			meta81
+		)
+		.LoongArch64 => backend.CompileNativeLoongArch64HotUpdate(
+			files81V1,
+			rtFiles78,
+			out81,
+			spec,
+			false,
+			false,
+			false,
+			hotFiles81,
+			meta81
+		)
+		_ => backend.CompileNativeHotUpdateForSpec(
+			files81V1,
+			rtFiles78,
+			out81,
+			spec,
+			false,
+			false,
+			false,
+			hotFiles81,
+			meta81
+		)
+	}
+	t.Equal(errs81.Len(), 0, "issue #81 v1 compile failed: " + diag.JoinDiags(errs81, "\n"))
+
+	_ = fs.WriteText(src81Path, v2Src81)
+	let baseMeta81 = match hot.DecodeBaselineMetaJson(fs.ReadText(meta81).Ok() ?? "") {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("issue #81 DecodeMeta: " + e)
+			return
+		}
+	}
+	let files81V2 = driver.LoadAndParseEntryWithStd(src81Path, dir81, [:], false, "")
+	driver.LoadHotRuntimeIntoFiles(files81V2, "", "", spec.OsName(), spec.ArchName())
+	ir.SetHotNoInlineMode(true)
+	let candIr81 = ir.LowerProgramToIRForTarget(files81V2, false, false, "", false, spec.OsName(), spec.ArchName())
+	ir.SetHotNoInlineMode(false)
+	t.Equal(candIr81.errors.Len(), 0, "issue #81 v2 IR failed: " + diag.JoinDiags(candIr81.errors, "\n"))
+	let candHot81: Set[String] = []
+	for fn in candIr81.funcs {
+		if !fn.isBodyLowered || fn.isEntryMain || fn.isNoGC {
+			continue
+		}
+		if fn.name.StartsWith("__lin_") || fn.name.StartsWith("lin_hot_") ||
+				fn.name.StartsWith("mod_std_") || fn.name.Contains("mod___hot_rt_") ||
+				fn.name.Contains("mod_core_") {
+			continue
+		}
+		if hotFiles81.Has(fn.sourceFile) {
+			candHot81.Add(fn.name)
+		}
+	}
+	let candMeta81 = hot.BuildBaselineMeta(candIr81, spec.ShortName(), candHot81)
+	t.Equal(hot.CheckPatchAbi(baseMeta81, candMeta81).Len(), 0)
+	let changed81 = hot.DiffChangedHotFuncs(baseMeta81, candMeta81)
+	t.Assert(changed81.Len() >= 2, "issue #81: HotStrHash and HotEvalRule must be changed")
+	let hotIds81: Map[String, I64] = [:]
+	for bhf in baseMeta81.hotFuncs {
+		hotIds81.Set(bhf.name, bhf.funcId)
+	}
+	let aotIds81: Map[String, I64] = [:]
+	for ba in baseMeta81.aotSyms {
+		aotIds81.Set(ba.name, ba.aotIdx)
+	}
+	let sigIds81: Map[String, I64] = [:]
+	var si81 = 0
+	for th in baseMeta81.thunks {
+		sigIds81.Set(th, si81)
+		si81 += 1
+	}
+	let globIds81: Map[String, I64] = [:]
+	for bg in baseMeta81.globals {
+		globIds81.Set(bg.name, bg.globalIdx)
+	}
+	let lbc81 = hot.EncodeLbc(hot.CompileIrToLbc(candIr81, changed81, hotIds81, aotIds81, sigIds81, globIds81, baseMeta81.abiHash, 1 as U64))
+	t.Assert(
+		match fs.WriteBytes(patch81, lbc81.AsSlice()) {
+			.Ok(_) => true
+			.Err(_) => false
+		},
+		"write issue #81 .lbc patch"
+	)
+	t.Equal(
+		RunProg(driver.ToExecPath(out81), [driver.ToExecPath(patch81)]),
+		0,
+		"issue #81: patched String & struct param functions must run without SIGSEGV"
+	)
+
+	// Issue #74 (Option A): --bare module importing a hybrid non-bare external dependency
+	// prunes @file:When(BuildTarget.HAS_GC) files and allows pure @NoGC subsets while rejecting GC usage.
+	let dir74 = t.TempDir() + "/issue74"
+	let dep74 = dir74 + "/hybrid_can"
+	let app74 = dir74 + "/edge_bare"
+	_ = fs.EnsureDir(dep74 + "/src")
+	_ = fs.EnsureDir(app74 + "/src")
+	_ = fs.WriteText(dep74 + "/lin.toml", """
+		[package]
+		name = "hybrid-can"
+		version = "0.1.0"
+		entry = "src"
+		""")
+	_ = fs.WriteText(dep74 + "/src/codec.lin", "@NoGC\npub fun DecodeSignal(x: I64) -> I64 { x * 2 + 1 }")
+	_ = fs.WriteText(
+		dep74 + "/src/hosted.lin",
+		"@file:When(BuildTarget.HAS_GC)\npub fun HostedOnly() -> List[I64] { [1, 2, 3] }"
+	)
+	_ = fs.WriteText(app74 + "/lin.toml", """
+		[package]
+		name = "edge-bare"
+		version = "0.1.0"
+		entry = "src"
+		bare = true
+
+		[dependencies]
+		hybrid_can = { path = "../hybrid_can" }
+		""")
+	_ = fs.WriteText(app74 + "/src/main.lin", """
+		import hybrid_can
+		@NoGC
+		pub fun Entry(v: I64) -> I64 { hybrid_can.DecodeSignal(v) }
+		""")
+	let deps74: Map[String, String] = [:]
+	deps74.Set("hybrid_can", "../hybrid_can")
+	let prevBare74 = sem.IsEffectiveBareMode()
+	sem.SetEffectiveBareMode(true)
+	let files74 = driver.LoadAndParseEntryWithStdForTarget(
+		app74 + "/src/main.lin",
+		app74,
+		deps74,
+		false,
+		"",
+		spec.OsName(),
+		spec.ArchName()
+	)
+	let env74 = sem.BuildTypeEnvForTarget(files74, spec.OsName(), spec.ArchName())
+	env74.CheckAll()
+	sem.SetEffectiveBareMode(prevBare74)
+	t.Equal(
+		env74.errors.Len(),
+		0,
+		"issue #74: bare package importing @NoGC subset of hybrid dep failed: " + diag.JoinDiags(env74.errors, "\n")
+	)
+
+	// Negative case for #74: unguarded GC allocation inside hybrid dep must still be rejected in bare mode.
+	let dep74Bad = dir74 + "/hybrid_bad"
+	let app74Bad = dir74 + "/edge_bare_bad"
+	_ = fs.EnsureDir(dep74Bad + "/src")
+	_ = fs.EnsureDir(app74Bad + "/src")
+	_ = fs.WriteText(dep74Bad + "/lin.toml", """
+		[package]
+		name = "hybrid-bad"
+		version = "0.1.0"
+		entry = "src"
+		""")
+	_ = fs.WriteText(dep74Bad + "/src/leak.lin", "pub fun BadAlloc() -> List[I64] { [1, 2, 3] }")
+	_ = fs.WriteText(app74Bad + "/lin.toml", """
+		[package]
+		name = "edge-bare-bad"
+		version = "0.1.0"
+		entry = "src"
+		bare = true
+
+		[dependencies]
+		hybrid_bad = { path = "../hybrid_bad" }
+		""")
+	_ = fs.WriteText(
+		app74Bad + "/src/main.lin",
+		"import hybrid_bad\npub fun Entry() -> I64 { hybrid_bad.BadAlloc().Len() }"
+	)
+	let deps74Bad: Map[String, String] = [:]
+	deps74Bad.Set("hybrid_bad", "../hybrid_bad")
+	sem.SetEffectiveBareMode(true)
+	let files74Bad = driver.LoadAndParseEntryWithStdForTarget(
+		app74Bad + "/src/main.lin",
+		app74Bad,
+		deps74Bad,
+		false,
+		"",
+		spec.OsName(),
+		spec.ArchName()
+	)
+	let env74Bad = sem.BuildTypeEnvForTarget(files74Bad, spec.OsName(), spec.ArchName())
+	env74Bad.CheckAll()
+	sem.SetEffectiveBareMode(prevBare74)
+	t.Assert(env74Bad.errors.Len() > 0, "issue #74: unguarded GC code in hybrid dep must be rejected in bare mode")
+}
+
+@Test
+fun TestIssue88DuplicateFunctionAcrossSiblingFiles(t: ^testing.Test) {
+	let dir = t.TempDir()
+	_ = fs.EnsureDir(dir + "/src")
+	_ = fs.WriteText(dir + "/src/a.lin", "pub fun ToPascalCase(s: String) -> String { s }\n")
+	_ = fs.WriteText(dir + "/src/b.lin", "pub fun ToPascalCase(s: String) -> String { s }\n")
+	let spec = target.HostTargetSpec()
+	let files = driver.LoadAndParseEntryWithStdForTarget(
+		dir + "/src",
+		dir,
+		[:],
+		false,
+		"",
+		spec.OsName(),
+		spec.ArchName()
+	)
+	let env = sem.BuildTypeEnvForTarget(files, spec.OsName(), spec.ArchName())
+	env.CheckAll()
+	let joined = diag.JoinDiags(env.errors, "\n")
+	t.Assert(
+		joined.Contains("SEM062") && joined.Contains("ToPascalCase"),
+		"issue #88: expected SEM062 duplicate function, got: " + joined
+	)
+}

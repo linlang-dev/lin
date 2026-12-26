@@ -1,0 +1,1246 @@
+@file:When(BuildTarget.HAS_THREADS)
+
+import ir
+import backend.natcore
+
+const REG_RAX: I64 = 0
+const REG_RCX: I64 = 1
+const REG_RDX: I64 = 2
+const REG_RBX: I64 = 3
+const REG_RSP: I64 = 4
+const REG_RBP: I64 = 5
+const REG_RSI: I64 = 6
+const REG_RDI: I64 = 7
+const REG_R8: I64 = 8
+const REG_R9: I64 = 9
+const REG_R10: I64 = 10
+const REG_R11: I64 = 11
+const REG_R12: I64 = 12
+const REG_R13: I64 = 13
+const REG_R14: I64 = 14
+const REG_R15: I64 = 15
+
+/// Physical location assigned by Linear Scan for each virtual register.
+struct NatVRegLoc {
+	pub reg: I64 // >= 0 physical GPR/XMM, -1 if spilled or aggregate
+	pub isFloat: Bool
+	pub isAgg: Bool
+	pub spillOff: I64 // negative RBP offset if spilled or aggregate
+	pub size: I64
+	pub kind: ir.IrValKind
+}
+
+struct NatInterval {
+	pub vreg: I64
+	pub startPos: I64
+	pub endPos: I64
+	pub isFloat: Bool
+	pub isAgg: Bool
+	pub physReg: I64
+	pub spillOff: I64
+}
+
+struct NatJumpPatch {
+	pub patchOff: I64
+	pub targetBlock: I64
+}
+
+struct NatJumpTable {
+	pub leaPatchOff: I64
+	pub targets: List[I64]
+}
+
+/// X86_64 encoder targeting Win64 ABI.
+struct X64Asm {
+	pub code: natcore.NatBuf
+	pub relocs: List[natcore.NatReloc]
+}
+
+def X64Asm {
+	fun New() -> X64Asm {
+		X64Asm{ code: natcore.NatBuf.New(); relocs: [] }
+	}
+
+	fun EmitRex(var self, w: Bool, reg: I64, idx: I64, rm: I64, forceRex: Bool) {
+		var rex = 0x40
+		if w {
+			rex = rex | 8
+		}
+		if (reg & 8) != 0 {
+			rex = rex | 4
+		}
+		if (idx & 8) != 0 {
+			rex = rex | 2
+		}
+		if (rm & 8) != 0 {
+			rex = rex | 1
+		}
+		if rex != 0x40 || forceRex {
+			self.code.Emit8(rex)
+		}
+	}
+
+	fun EmitModRMDisp(var self, reg: I64, base: I64, disp: I64) {
+		let r = reg & 7
+		let b = base & 7
+		if disp == 0 && b != 5 {
+			self.code.Emit8((0 << 6) | (r << 3) | b)
+			if b == 4 {
+				self.code.Emit8(0x24)
+			}
+			return
+		}
+		if disp >= -128 && disp <= 127 {
+			self.code.Emit8((1 << 6) | (r << 3) | b)
+			if b == 4 {
+				self.code.Emit8(0x24)
+			}
+			self.code.Emit8(disp)
+			return
+		}
+		self.code.Emit8((2 << 6) | (r << 3) | b)
+		if b == 4 {
+			self.code.Emit8(0x24)
+		}
+		self.code.Emit32LE(disp)
+	}
+
+	fun PushR(var self, r: I64) {
+		if (r & 8) != 0 {
+			self.code.Emit8(0x41)
+		}
+		self.code.Emit8(0x50 + (r & 7))
+	}
+
+	fun PopR(var self, r: I64) {
+		if (r & 8) != 0 {
+			self.code.Emit8(0x41)
+		}
+		self.code.Emit8(0x58 + (r & 7))
+	}
+
+	fun Ret(var self) {
+		self.code.Emit8(0xC3)
+	}
+
+	fun Int3(var self) {
+		self.code.Emit8(0xCC)
+	}
+
+	fun Nop(var self) {
+		self.code.Emit8(0x90)
+	}
+
+	fun MovRR(var self, dst: I64, src: I64) {
+		if dst == src {
+			return
+		}
+		self.EmitRex(true, src, 0, dst, false)
+		self.code.Emit8(0x89)
+		self.code.Emit8(0xC0 | ((src & 7) << 3) | (dst & 7))
+	}
+
+	fun MovRI64(var self, dst: I64, imm: I64) {
+		if imm == 0 {
+			self.XorR32(dst, dst)
+			return
+		}
+		self.MovRI64NoFlags(dst, imm)
+	}
+
+	fun MovRI64NoFlags(var self, dst: I64, imm: I64) {
+		if imm >= 0 && imm <= 0x7FFFFFFF {
+			if (dst & 8) != 0 {
+				self.code.Emit8(0x41)
+			}
+			self.code.Emit8(0xB8 + (dst & 7))
+			self.code.Emit32LE(imm)
+			return
+		}
+		if imm >= -2147483648 && imm <= 2147483647 {
+			self.EmitRex(true, 0, 0, dst, false)
+			self.code.Emit8(0xC7)
+			self.code.Emit8(0xC0 | (dst & 7))
+			self.code.Emit32LE(imm)
+			return
+		}
+		self.EmitRex(true, 0, 0, dst, false)
+		self.code.Emit8(0xB8 + (dst & 7))
+		self.code.Emit64LE(imm)
+	}
+
+	fun CmovccRR(var self, cc: I64, dst: I64, src: I64) {
+		self.EmitRex(true, dst, 0, src, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0x40 | (cc & 15))
+		self.code.Emit8(0xC0 | ((dst & 7) << 3) | (src & 7))
+	}
+
+	fun XorR32(var self, dst: I64, src: I64) {
+		self.EmitRex(false, src, 0, dst, false)
+		self.code.Emit8(0x31)
+		self.code.Emit8(0xC0 | ((src & 7) << 3) | (dst & 7))
+	}
+
+	fun LeaRM(var self, dst: I64, base: I64, disp: I64) {
+		self.EmitRex(true, dst, 0, base, false)
+		self.code.Emit8(0x8D)
+		self.EmitModRMDisp(dst, base, disp)
+	}
+
+	fun LeaRip(var self, dst: I64, sym: String, addend: I64) {
+		self.EmitRex(true, dst, 0, 0, false)
+		self.code.Emit8(0x8D)
+		self.code.Emit8(((dst & 7) << 3) | 5)
+		let patchOff = self.code.Len()
+		self.code.Emit32LE(0)
+		self.relocs.Push(natcore.NatReloc{
+			sec: 0
+			off: patchOff
+			sym: sym
+			isAbs64: false
+			addend: addend
+		})
+	}
+
+	fun MovRipLoad(var self, dst: I64, sym: String) {
+		self.EmitRex(true, dst, 0, 0, false)
+		self.code.Emit8(0x8B)
+		self.code.Emit8(((dst & 7) << 3) | 5)
+		let patchOff = self.code.Len()
+		self.code.Emit32LE(0)
+		self.relocs.Push(natcore.NatReloc{
+			sec: 0
+			off: patchOff
+			sym: sym
+			isAbs64: false
+			addend: 0
+		})
+	}
+
+	fun MovRipStore32(var self, sym: String, src: I64) {
+		self.EmitRex(false, src, 0, 0, false)
+		self.code.Emit8(0x89)
+		self.code.Emit8(((src & 7) << 3) | 5)
+		let patchOff = self.code.Len()
+		self.code.Emit32LE(0)
+		self.relocs.Push(natcore.NatReloc{
+			sec: 0
+			off: patchOff
+			sym: sym
+			isAbs64: false
+			addend: 0
+		})
+	}
+
+	fun MovRipLoad32(var self, dst: I64, sym: String) {
+		self.EmitRex(false, dst, 0, 0, false)
+		self.code.Emit8(0x8B)
+		self.code.Emit8(((dst & 7) << 3) | 5)
+		let patchOff = self.code.Len()
+		self.code.Emit32LE(0)
+		self.relocs.Push(natcore.NatReloc{
+			sec: 0
+			off: patchOff
+			sym: sym
+			isAbs64: false
+			addend: 0
+		})
+	}
+
+	/// Loads 1/2/4/8 bytes from `[base + disp]` with sign/zero extension.
+	fun LoadMem(var self, dst: I64, base: I64, disp: I64, sz: I64, isSigned: Bool) {
+		if sz == 1 {
+			self.EmitRex(isSigned, dst, 0, base, dst >= 4 || base >= 8)
+			self.code.Emit8(0x0F)
+			self.code.Emit8(if isSigned { 0xBE } else { 0xB6 })
+			self.EmitModRMDisp(dst, base, disp)
+			return
+		}
+		if sz == 2 {
+			self.EmitRex(isSigned, dst, 0, base, false)
+			self.code.Emit8(0x0F)
+			self.code.Emit8(if isSigned { 0xBF } else { 0xB7 })
+			self.EmitModRMDisp(dst, base, disp)
+			return
+		}
+		if sz == 4 {
+			if isSigned {
+				self.EmitRex(true, dst, 0, base, false)
+				self.code.Emit8(0x63)
+			} else {
+				self.EmitRex(false, dst, 0, base, false)
+				self.code.Emit8(0x8B)
+			}
+			self.EmitModRMDisp(dst, base, disp)
+			return
+		}
+		self.EmitRex(true, dst, 0, base, false)
+		self.code.Emit8(0x8B)
+		self.EmitModRMDisp(dst, base, disp)
+	}
+
+	/// Stores 1/2/4/8 bytes from `src` to `[base + disp]`.
+	fun StoreMem(var self, base: I64, disp: I64, src: I64, sz: I64) {
+		if sz == 1 {
+			self.EmitRex(false, src, 0, base, src >= 4)
+			self.code.Emit8(0x88)
+			self.EmitModRMDisp(src, base, disp)
+			return
+		}
+		if sz == 2 {
+			self.code.Emit8(0x66)
+			self.EmitRex(false, src, 0, base, false)
+			self.code.Emit8(0x89)
+			self.EmitModRMDisp(src, base, disp)
+			return
+		}
+		if sz == 4 {
+			self.EmitRex(false, src, 0, base, false)
+			self.code.Emit8(0x89)
+			self.EmitModRMDisp(src, base, disp)
+			return
+		}
+		self.EmitRex(true, src, 0, base, false)
+		self.code.Emit8(0x89)
+		self.EmitModRMDisp(src, base, disp)
+	}
+
+	fun EmitModRMSib(var self, reg: I64, base: I64, idx: I64, scaleBits: I64, disp: I64) {
+		let r = reg & 7
+		let b = base & 7
+		let ix = idx & 7
+		let sib = ((scaleBits & 3) << 6) | (ix << 3) | b
+		if disp == 0 && b != 5 {
+			self.code.Emit8((0 << 6) | (r << 3) | 4)
+			self.code.Emit8(sib)
+			return
+		}
+		if disp >= -128 && disp <= 127 {
+			self.code.Emit8((1 << 6) | (r << 3) | 4)
+			self.code.Emit8(sib)
+			self.code.Emit8(disp)
+			return
+		}
+		self.code.Emit8((2 << 6) | (r << 3) | 4)
+		self.code.Emit8(sib)
+		self.code.Emit32LE(disp)
+	}
+
+	fun LeaRMSib(var self, dst: I64, base: I64, idx: I64, scaleBits: I64, disp: I64) {
+		self.EmitRex(true, dst, idx, base, false)
+		self.code.Emit8(0x8D)
+		self.EmitModRMSib(dst, base, idx, scaleBits, disp)
+	}
+
+	/// Loads 1/2/4/8 bytes from `[base + idx*scale + disp]` with sign/zero extension.
+	fun LoadMemSib(var self, dst: I64, base: I64, idx: I64, scaleBits: I64, disp: I64, sz: I64, isSigned: Bool) {
+		if sz == 1 {
+			self.EmitRex(isSigned, dst, idx, base, dst >= 4 || base >= 8 || idx >= 8)
+			self.code.Emit8(0x0F)
+			self.code.Emit8(if isSigned { 0xBE } else { 0xB6 })
+			self.EmitModRMSib(dst, base, idx, scaleBits, disp)
+			return
+		}
+		if sz == 2 {
+			self.EmitRex(isSigned, dst, idx, base, false)
+			self.code.Emit8(0x0F)
+			self.code.Emit8(if isSigned { 0xBF } else { 0xB7 })
+			self.EmitModRMSib(dst, base, idx, scaleBits, disp)
+			return
+		}
+		if sz == 4 {
+			if isSigned {
+				self.EmitRex(true, dst, idx, base, false)
+				self.code.Emit8(0x63)
+			} else {
+				self.EmitRex(false, dst, idx, base, false)
+				self.code.Emit8(0x8B)
+			}
+			self.EmitModRMSib(dst, base, idx, scaleBits, disp)
+			return
+		}
+		self.EmitRex(true, dst, idx, base, false)
+		self.code.Emit8(0x8B)
+		self.EmitModRMSib(dst, base, idx, scaleBits, disp)
+	}
+
+	/// Stores 1/2/4/8 bytes from `src` to `[base + idx*scale + disp]`.
+	fun StoreMemSib(var self, base: I64, idx: I64, scaleBits: I64, disp: I64, src: I64, sz: I64) {
+		if sz == 1 {
+			self.EmitRex(false, src, idx, base, src >= 4)
+			self.code.Emit8(0x88)
+			self.EmitModRMSib(src, base, idx, scaleBits, disp)
+			return
+		}
+		if sz == 2 {
+			self.code.Emit8(0x66)
+			self.EmitRex(false, src, idx, base, false)
+			self.code.Emit8(0x89)
+			self.EmitModRMSib(src, base, idx, scaleBits, disp)
+			return
+		}
+		if sz == 4 {
+			self.EmitRex(false, src, idx, base, false)
+			self.code.Emit8(0x89)
+			self.EmitModRMSib(src, base, idx, scaleBits, disp)
+			return
+		}
+		self.EmitRex(true, src, idx, base, false)
+		self.code.Emit8(0x89)
+		self.EmitModRMSib(src, base, idx, scaleBits, disp)
+	}
+
+	fun MovsdLoadSib(var self, dstXmm: I64, base: I64, idx: I64, scaleBits: I64, disp: I64) {
+		self.code.Emit8(0xF2)
+		self.EmitRex(false, dstXmm, idx, base, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0x10)
+		self.EmitModRMSib(dstXmm, base, idx, scaleBits, disp)
+	}
+
+	fun MovssLoadSib(var self, dstXmm: I64, base: I64, idx: I64, scaleBits: I64, disp: I64) {
+		self.code.Emit8(0xF3)
+		self.EmitRex(false, dstXmm, idx, base, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0x10)
+		self.EmitModRMSib(dstXmm, base, idx, scaleBits, disp)
+	}
+
+	fun MovsdStoreSib(var self, base: I64, idx: I64, scaleBits: I64, disp: I64, srcXmm: I64) {
+		self.code.Emit8(0xF2)
+		self.EmitRex(false, srcXmm, idx, base, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0x11)
+		self.EmitModRMSib(srcXmm, base, idx, scaleBits, disp)
+	}
+
+	fun MovssStoreSib(var self, base: I64, idx: I64, scaleBits: I64, disp: I64, srcXmm: I64) {
+		self.code.Emit8(0xF3)
+		self.EmitRex(false, srcXmm, idx, base, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0x11)
+		self.EmitModRMSib(srcXmm, base, idx, scaleBits, disp)
+	}
+
+	fun AluRR(var self, opc: I64, dst: I64, src: I64) {
+		self.EmitRex(true, src, 0, dst, false)
+		self.code.Emit8(opc)
+		self.code.Emit8(0xC0 | ((src & 7) << 3) | (dst & 7))
+	}
+
+	fun AluRI32(var self, ext: I64, dst: I64, imm: I64) {
+		self.EmitRex(true, 0, 0, dst, false)
+		if imm >= -128 && imm <= 127 {
+			self.code.Emit8(0x83)
+			self.code.Emit8(0xC0 | (ext << 3) | (dst & 7))
+			self.code.Emit8(imm)
+			return
+		}
+		self.code.Emit8(0x81)
+		self.code.Emit8(0xC0 | (ext << 3) | (dst & 7))
+		self.code.Emit32LE(imm)
+	}
+
+	fun AddRR(var self, dst: I64, src: I64) {
+		self.AluRR(0x01, dst, src)
+	}
+
+	fun SubRR(var self, dst: I64, src: I64) {
+		self.AluRR(0x29, dst, src)
+	}
+
+	fun AndRR(var self, dst: I64, src: I64) {
+		self.AluRR(0x21, dst, src)
+	}
+
+	fun OrRR(var self, dst: I64, src: I64) {
+		self.AluRR(0x09, dst, src)
+	}
+
+	fun XorRR(var self, dst: I64, src: I64) {
+		self.AluRR(0x31, dst, src)
+	}
+
+	fun CmpRR(var self, a: I64, b: I64) {
+		self.AluRR(0x39, a, b)
+	}
+
+	fun TestRR(var self, a: I64, b: I64) {
+		self.EmitRex(true, b, 0, a, false)
+		self.code.Emit8(0x85)
+		self.code.Emit8(0xC0 | ((b & 7) << 3) | (a & 7))
+	}
+
+	fun AddRI32(var self, dst: I64, imm: I64) {
+		if imm == 0 {
+			return
+		}
+		self.AluRI32(0, dst, imm)
+	}
+
+	/// Always emits 7-byte `add dst, imm32` (REX.W 81 /0) with a link-time TLS_OFF32 relocation.
+	fun AddRI32Reloc(var self, dst: I64, sym: String) {
+		self.EmitRex(true, 0, 0, dst, false)
+		self.code.Emit8(0x81)
+		self.code.Emit8(0xC0 | (dst & 7))
+		let off = self.code.Len()
+		self.code.Emit32LE(0)
+		self.relocs.Push(natcore.NatReloc{
+			sec: natcore.RELOC_SEC_TLS_OFF32
+			off: off
+			sym: sym
+			isAbs64: false
+			addend: 0
+		})
+	}
+
+	fun SubRI32(var self, dst: I64, imm: I64) {
+		if imm == 0 {
+			return
+		}
+		self.AluRI32(5, dst, imm)
+	}
+
+	fun CmpRI32(var self, reg: I64, imm: I64) {
+		if imm == 0 {
+			self.TestRR(reg, reg)
+			return
+		}
+		self.AluRI32(7, reg, imm)
+	}
+
+	fun ImulRR(var self, dst: I64, src: I64) {
+		self.EmitRex(true, dst, 0, src, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0xAF)
+		self.code.Emit8(0xC0 | ((dst & 7) << 3) | (src & 7))
+	}
+
+	fun ImulRRI32(var self, dst: I64, src: I64, imm: I64) {
+		if src != REG_RSP {
+			if imm == 3 {
+				self.LeaRMSib(dst, src, src, 1, 0)
+				return
+			} else if imm == 5 {
+				self.LeaRMSib(dst, src, src, 2, 0)
+				return
+			} else if imm == 9 {
+				self.LeaRMSib(dst, src, src, 3, 0)
+				return
+			}
+		}
+		self.EmitRex(true, dst, 0, src, false)
+		if imm >= -128 && imm <= 127 {
+			self.code.Emit8(0x6B)
+			self.code.Emit8(0xC0 | ((dst & 7) << 3) | (src & 7))
+			self.code.Emit8(imm)
+			return
+		}
+		self.code.Emit8(0x69)
+		self.code.Emit8(0xC0 | ((dst & 7) << 3) | (src & 7))
+		self.code.Emit32LE(imm)
+	}
+
+	fun NegR(var self, r: I64) {
+		self.EmitRex(true, 0, 0, r, false)
+		self.code.Emit8(0xF7)
+		self.code.Emit8(0xD8 | (r & 7))
+	}
+
+	fun NotR(var self, r: I64) {
+		self.EmitRex(true, 0, 0, r, false)
+		self.code.Emit8(0xF7)
+		self.code.Emit8(0xD0 | (r & 7))
+	}
+
+	fun Cqo(var self) {
+		self.code.Emit8(0x48)
+		self.code.Emit8(0x99)
+	}
+
+	fun IdivR(var self, r: I64) {
+		self.EmitRex(true, 0, 0, r, false)
+		self.code.Emit8(0xF7)
+		self.code.Emit8(0xF8 | (r & 7))
+	}
+
+	fun DivR(var self, r: I64) {
+		self.EmitRex(true, 0, 0, r, false)
+		self.code.Emit8(0xF7)
+		self.code.Emit8(0xF0 | (r & 7))
+	}
+
+	/// Unsigned 128-bit widening multiply: `RDX:RAX = RAX * r64`.
+	fun MulR(var self, r: I64) {
+		self.EmitRex(true, 0, 0, r, false)
+		self.code.Emit8(0xF7)
+		self.code.Emit8(0xE0 | (r & 7))
+	}
+
+	/// Signed 128-bit widening multiply: `RDX:RAX = RAX * r64`.
+	fun ImulR(var self, r: I64) {
+		self.EmitRex(true, 0, 0, r, false)
+		self.code.Emit8(0xF7)
+		self.code.Emit8(0xE8 | (r & 7))
+	}
+
+	fun ShiftCL(var self, ext: I64, dst: I64) {
+		self.EmitRex(true, 0, 0, dst, false)
+		self.code.Emit8(0xD3)
+		self.code.Emit8(0xC0 | (ext << 3) | (dst & 7))
+	}
+
+	fun ShiftRI(var self, ext: I64, dst: I64, imm: I64) {
+		if imm == 0 {
+			return
+		}
+		self.EmitRex(true, 0, 0, dst, false)
+		self.code.Emit8(0xC1)
+		self.code.Emit8(0xC0 | (ext << 3) | (dst & 7))
+		self.code.Emit8(imm & 63)
+	}
+
+	/// Emits `setcc r8` + zero-extend to 64 bits.
+	fun Setcc(var self, cc: I64, dst: I64) {
+		self.EmitRex(false, 0, 0, dst, dst >= 4)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0x90 + cc)
+		self.code.Emit8(0xC0 | (dst & 7))
+		self.EmitRex(false, dst, 0, dst, dst >= 4)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0xB6)
+		self.code.Emit8(0xC0 | ((dst & 7) << 3) | (dst & 7))
+	}
+
+	fun JmpRel32Placeholder(var self) -> I64 {
+		self.code.Emit8(0xE9)
+		let p = self.code.Len()
+		self.code.Emit32LE(0)
+		p
+	}
+
+	fun JccRel32Placeholder(var self, cc: I64) -> I64 {
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0x80 + cc)
+		let p = self.code.Len()
+		self.code.Emit32LE(0)
+		p
+	}
+
+	fun JmpRipInd(var self, sym: String) {
+		self.code.Emit8(0xFF)
+		self.code.Emit8(0x25)
+		let p = self.code.Len()
+		self.code.Emit32LE(0)
+		self.relocs.Push(natcore.NatReloc{
+			sec: 0
+			off: p
+			sym: sym
+			isAbs64: false
+			addend: 0
+		})
+	}
+
+	fun CallRel32(var self, sym: String) {
+		self.code.Emit8(0xE8)
+		let p = self.code.Len()
+		self.code.Emit32LE(0)
+		self.relocs.Push(natcore.NatReloc{
+			sec: 0
+			off: p
+			sym: sym
+			isAbs64: false
+			addend: 0
+		})
+	}
+
+	fun CallRipInd(var self, sym: String) {
+		self.code.Emit8(0xFF)
+		self.code.Emit8(0x15)
+		let p = self.code.Len()
+		self.code.Emit32LE(0)
+		self.relocs.Push(natcore.NatReloc{
+			sec: 0
+			off: p
+			sym: sym
+			isAbs64: false
+			addend: 0
+		})
+	}
+
+	fun CallReg(var self, r: I64) {
+		if (r & 8) != 0 {
+			self.code.Emit8(0x41)
+		}
+		self.code.Emit8(0xFF)
+		self.code.Emit8(0xD0 | (r & 7))
+	}
+
+	// Scalar SSE2 (64-bit / 32-bit float) helpers
+	fun MovqXmmFromGpr(var self, xmm: I64, gpr: I64) {
+		self.code.Emit8(0x66)
+		self.EmitRex(true, xmm, 0, gpr, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0x6E)
+		self.code.Emit8(0xC0 | ((xmm & 7) << 3) | (gpr & 7))
+	}
+
+	fun MovqGprFromXmm(var self, gpr: I64, xmm: I64) {
+		self.code.Emit8(0x66)
+		self.EmitRex(true, xmm, 0, gpr, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0x7E)
+		self.code.Emit8(0xC0 | ((xmm & 7) << 3) | (gpr & 7))
+	}
+
+	fun SseOpRR(var self, pfx: I64, opc: I64, dst: I64, src: I64) {
+		self.code.Emit8(pfx)
+		self.EmitRex(false, dst, 0, src, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(opc)
+		self.code.Emit8(0xC0 | ((dst & 7) << 3) | (src & 7))
+	}
+
+	fun SseOpNoPfxRR(var self, opc: I64, dst: I64, src: I64) {
+		self.EmitRex(false, dst, 0, src, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(opc)
+		self.code.Emit8(0xC0 | ((dst & 7) << 3) | (src & 7))
+	}
+
+	fun ShufpsRR(var self, dst: I64, src: I64, imm8: I64) {
+		self.EmitRex(false, dst, 0, src, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0xC6)
+		self.code.Emit8(0xC0 | ((dst & 7) << 3) | (src & 7))
+		self.code.Emit8(imm8 & 0xFF)
+	}
+
+	fun PshufdRR(var self, dst: I64, src: I64, imm8: I64) {
+		self.code.Emit8(0x66)
+		self.EmitRex(false, dst, 0, src, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0x70)
+		self.code.Emit8(0xC0 | ((dst & 7) << 3) | (src & 7))
+		self.code.Emit8(imm8 & 0xFF)
+	}
+
+	fun Cvtsi2sd(var self, dstXmm: I64, srcGpr: I64) {
+		self.code.Emit8(0xF2)
+		self.EmitRex(true, dstXmm, 0, srcGpr, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0x2A)
+		self.code.Emit8(0xC0 | ((dstXmm & 7) << 3) | (srcGpr & 7))
+	}
+
+	fun Cvttsd2si(var self, dstGpr: I64, srcXmm: I64) {
+		self.code.Emit8(0xF2)
+		self.EmitRex(true, dstGpr, 0, srcXmm, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0x2C)
+		self.code.Emit8(0xC0 | ((dstGpr & 7) << 3) | (srcXmm & 7))
+	}
+
+	fun Ucomisd(var self, aXmm: I64, bXmm: I64) {
+		self.code.Emit8(0x66)
+		self.EmitRex(false, aXmm, 0, bXmm, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0x2E)
+		self.code.Emit8(0xC0 | ((aXmm & 7) << 3) | (bXmm & 7))
+	}
+
+	fun Ucomiss(var self, aXmm: I64, bXmm: I64) {
+		self.EmitRex(false, aXmm, 0, bXmm, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0x2E)
+		self.code.Emit8(0xC0 | ((aXmm & 7) << 3) | (bXmm & 7))
+	}
+
+	fun MovsdLoad(var self, dstXmm: I64, base: I64, disp: I64) {
+		self.code.Emit8(0xF2)
+		self.EmitRex(false, dstXmm, 0, base, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0x10)
+		self.EmitModRMDisp(dstXmm, base, disp)
+	}
+
+	fun MovssLoad(var self, dstXmm: I64, base: I64, disp: I64) {
+		self.code.Emit8(0xF3)
+		self.EmitRex(false, dstXmm, 0, base, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0x10)
+		self.EmitModRMDisp(dstXmm, base, disp)
+	}
+
+	fun MovsdStore(var self, base: I64, disp: I64, srcXmm: I64) {
+		self.code.Emit8(0xF2)
+		self.EmitRex(false, srcXmm, 0, base, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0x11)
+		self.EmitModRMDisp(srcXmm, base, disp)
+	}
+
+	fun MovssStore(var self, base: I64, disp: I64, srcXmm: I64) {
+		self.code.Emit8(0xF3)
+		self.EmitRex(false, srcXmm, 0, base, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0x11)
+		self.EmitModRMDisp(srcXmm, base, disp)
+	}
+
+	fun MovsdRR(var self, dstXmm: I64, srcXmm: I64) {
+		if dstXmm == srcXmm {
+			return
+		}
+		// Use movapd (66 0F 28) instead of movsd reg-reg to break upper-64b false dependencies (0-cycle rename)
+		self.SseOpRR(0x66, 0x28, dstXmm, srcXmm)
+	}
+
+	fun MovssRR(var self, dstXmm: I64, srcXmm: I64) {
+		if dstXmm == srcXmm {
+			return
+		}
+		// Use movaps (0F 28) instead of movss reg-reg to break upper-96b false dependencies (0-cycle rename)
+		self.EmitRex(false, dstXmm, 0, srcXmm, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0x28)
+		self.code.Emit8(0xC0 | ((dstXmm & 7) << 3) | (srcXmm & 7))
+	}
+
+	fun PmovmskbRR(var self, dstGpr: I64, srcXmm: I64) {
+		self.code.Emit8(0x66)
+		self.EmitRex(false, dstGpr, 0, srcXmm, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0xD7)
+		self.code.Emit8(0xC0 | ((dstGpr & 7) << 3) | (srcXmm & 7))
+	}
+
+	fun XorpsRR(var self, dstXmm: I64, srcXmm: I64) {
+		self.EmitRex(false, dstXmm, 0, srcXmm, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0x57)
+		self.code.Emit8(0xC0 | ((dstXmm & 7) << 3) | (srcXmm & 7))
+	}
+
+	fun XorpsXmm0(var self) {
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0x57)
+		self.code.Emit8(0xC0)
+	}
+
+	fun MovupsLoad(var self, dstXmm: I64, base: I64, disp: I64) {
+		self.EmitRex(false, dstXmm, 0, base, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0x10)
+		self.EmitModRMDisp(dstXmm, base, disp)
+	}
+
+	fun MovupsStore(var self, base: I64, disp: I64, srcXmm: I64) {
+		self.EmitRex(false, srcXmm, 0, base, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0x11)
+		self.EmitModRMDisp(srcXmm, base, disp)
+	}
+
+	fun EmitVex3(var self, m: I64, w: I64, l: I64, pp: I64, reg: I64, vvvv: I64, rm: I64) {
+		let rBit = if (reg & 8) == 0 { 1 } else { 0 }
+		let bBit = if (rm & 8) == 0 { 1 } else { 0 }
+		self.code.Emit8(0xC4)
+		self.code.Emit8((rBit << 7) | (1 << 6) | (bBit << 5) | (m & 0x1F))
+		self.code.Emit8(((w & 1) << 7) | ((~vvvv & 0xF) << 3) | ((l & 1) << 2) | (pp & 3))
+	}
+
+	fun VmovupsYmmLoad(var self, dstYmm: I64, base: I64, disp: I64) {
+		self.EmitVex3(1, 0, 1, 0, dstYmm, 0, base)
+		self.code.Emit8(0x10)
+		self.EmitModRMDisp(dstYmm, base, disp)
+	}
+
+	fun VmovupsYmmStore(var self, base: I64, disp: I64, srcYmm: I64) {
+		self.EmitVex3(1, 0, 1, 0, srcYmm, 0, base)
+		self.code.Emit8(0x11)
+		self.EmitModRMDisp(srcYmm, base, disp)
+	}
+
+	fun VmovapsYmmRR(var self, dstYmm: I64, srcYmm: I64) {
+		if dstYmm == srcYmm {
+			return
+		}
+		self.EmitVex3(1, 0, 1, 0, dstYmm, 0, srcYmm)
+		self.code.Emit8(0x28)
+		self.code.Emit8(0xC0 | ((dstYmm & 7) << 3) | (srcYmm & 7))
+	}
+
+	fun VxorpsYmmRR(var self, dstYmm: I64, src1Ymm: I64, src2Ymm: I64) {
+		self.EmitVex3(1, 0, 1, 0, dstYmm, src1Ymm, src2Ymm)
+		self.code.Emit8(0x57)
+		self.code.Emit8(0xC0 | ((dstYmm & 7) << 3) | (src2Ymm & 7))
+	}
+
+	fun Vavx2BinOpRR(var self, pp: I64, opc: I64, dstYmm: I64, src1Ymm: I64, src2Ymm: I64) {
+		self.EmitVex3(1, 0, 1, pp, dstYmm, src1Ymm, src2Ymm)
+		self.code.Emit8(opc)
+		self.code.Emit8(0xC0 | ((dstYmm & 7) << 3) | (src2Ymm & 7))
+	}
+
+	fun VsqrtYmm(var self, pp: I64, dstYmm: I64, srcYmm: I64) {
+		self.EmitVex3(1, 0, 1, pp, dstYmm, 0, srcYmm)
+		self.code.Emit8(0x51)
+		self.code.Emit8(0xC0 | ((dstYmm & 7) << 3) | (srcYmm & 7))
+	}
+
+	fun Vfmadd213Ymm(var self, w: I64, dstYmm: I64, bYmm: I64, cYmm: I64) {
+		self.EmitVex3(2, w, 1, 1, dstYmm, bYmm, cYmm)
+		self.code.Emit8(0xA8)
+		self.code.Emit8(0xC0 | ((dstYmm & 7) << 3) | (cYmm & 7))
+	}
+
+	fun VbroadcastYmm(var self, opc: I64, dstYmm: I64, srcXmm: I64) {
+		self.EmitVex3(2, 0, 1, 1, dstYmm, 0, srcXmm)
+		self.code.Emit8(opc)
+		self.code.Emit8(0xC0 | ((dstYmm & 7) << 3) | (srcXmm & 7))
+	}
+
+	fun VmovqXmmFromGpr(var self, dstXmm: I64, srcGpr: I64) {
+		self.EmitVex3(1, 1, 0, 1, dstXmm, 0, srcGpr)
+		self.code.Emit8(0x6E)
+		self.code.Emit8(0xC0 | ((dstXmm & 7) << 3) | (srcGpr & 7))
+	}
+
+	fun Vzeroupper(var self) {
+		self.code.Emit8(0xC5)
+		self.code.Emit8(0xF8)
+		self.code.Emit8(0x77)
+	}
+
+	fun Cvtsi2ss(var self, dstXmm: I64, srcGpr: I64) {
+		self.code.Emit8(0xF3)
+		self.EmitRex(true, dstXmm, 0, srcGpr, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0x2A)
+		self.code.Emit8(0xC0 | ((dstXmm & 7) << 3) | (srcGpr & 7))
+	}
+
+	fun Cvttss2si(var self, dstGpr: I64, srcXmm: I64) {
+		self.code.Emit8(0xF3)
+		self.EmitRex(true, dstGpr, 0, srcXmm, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0x2C)
+		self.code.Emit8(0xC0 | ((dstGpr & 7) << 3) | (srcXmm & 7))
+	}
+
+	fun Cvtss2sd(var self, dstXmm: I64, srcXmm: I64) {
+		self.code.Emit8(0xF3)
+		self.EmitRex(false, dstXmm, 0, srcXmm, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0x5A)
+		self.code.Emit8(0xC0 | ((dstXmm & 7) << 3) | (srcXmm & 7))
+	}
+
+	fun Cvtsd2ss(var self, dstXmm: I64, srcXmm: I64) {
+		self.code.Emit8(0xF2)
+		self.EmitRex(false, dstXmm, 0, srcXmm, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0x5A)
+		self.code.Emit8(0xC0 | ((dstXmm & 7) << 3) | (srcXmm & 7))
+	}
+
+	fun MovdquStoreXmm(var self, base: I64, disp: I64, xmm: I64) {
+		self.code.Emit8(0xF3)
+		self.EmitRex(false, xmm, 0, base, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0x7F)
+		self.EmitModRMDisp(xmm, base, disp)
+	}
+
+	fun MovdquLoadXmm(var self, xmm: I64, base: I64, disp: I64) {
+		self.code.Emit8(0xF3)
+		self.EmitRex(false, xmm, 0, base, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0x6F)
+		self.EmitModRMDisp(xmm, base, disp)
+	}
+
+	fun LockXchgMemReg(var self, ptrReg: I64, valReg: I64) {
+		self.EmitRex(true, valReg, 0, ptrReg, false)
+		self.code.Emit8(0x87)
+		self.EmitModRMDisp(valReg, ptrReg, 0)
+	}
+
+	fun LockCmpxchgMemReg(var self, ptrReg: I64, newReg: I64) {
+		self.code.Emit8(0xF0)
+		self.EmitRex(true, newReg, 0, ptrReg, false)
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0xB1)
+		self.EmitModRMDisp(newReg, ptrReg, 0)
+	}
+
+	fun Mfence(var self) {
+		self.code.Emit8(0x0F)
+		self.code.Emit8(0xAE)
+		self.code.Emit8(0xF0)
+	}
+
+	/// Copies `sizeBytes` from `[srcReg]` to `[dstReg]` using a non-aliasing scratch register.
+	fun EmitCopyMemRegs(var self, dstReg: I64, srcRegIn: I64, sizeBytes: I64) {
+		if sizeBytes <= 0 || dstReg == srcRegIn {
+			return
+		}
+		if sizeBytes > 256 {
+			self.PushR(REG_RDI)
+			self.PushR(REG_RSI)
+			self.PushR(REG_RCX)
+			self.PushR(srcRegIn)
+			self.PushR(dstReg)
+			self.PopR(REG_RDI)
+			self.PopR(REG_RSI)
+			self.MovRI64(REG_RCX, sizeBytes)
+			self.code.Emit8(0xFC) // CLD
+			self.code.Emit8(0xF3) // REP
+			self.code.Emit8(0xA4) // MOVSB
+			self.PopR(REG_RCX)
+			self.PopR(REG_RSI)
+			self.PopR(REG_RDI)
+			return
+		}
+		var off = 0
+		if sizeBytes >= 16 {
+			for off + 16 <= sizeBytes {
+				self.MovupsLoad(0, srcRegIn, off)
+				self.MovupsStore(dstReg, off, 0)
+				off += 16
+			}
+			if off >= sizeBytes {
+				return
+			}
+		}
+		var srcReg = srcRegIn
+		var tmp = REG_RAX
+		if dstReg == REG_RAX || srcReg == REG_RAX {
+			if dstReg != REG_R10 && srcReg != REG_R10 {
+				tmp = REG_R10
+			} else {
+				// Both RAX and R10 cannot be dst/src simultaneously unless dst==R10,src==RAX or vice versa
+				if dstReg == REG_R10 {
+					self.MovRR(REG_R11, srcReg)
+					srcReg = REG_R11
+					tmp = REG_RAX
+				} else {
+					self.MovRR(REG_R11, dstReg)
+					// unreachable with current callers since dst is always R11
+				}
+			}
+		}
+		for off + 8 <= sizeBytes {
+			self.LoadMem(tmp, srcReg, off, 8, false)
+			self.StoreMem(dstReg, off, tmp, 8)
+			off += 8
+		}
+		for off + 4 <= sizeBytes {
+			self.LoadMem(tmp, srcReg, off, 4, false)
+			self.StoreMem(dstReg, off, tmp, 4)
+			off += 4
+		}
+		for off < sizeBytes {
+			self.LoadMem(tmp, srcReg, off, 1, false)
+			self.StoreMem(dstReg, off, tmp, 1)
+			off += 1
+		}
+	}
+
+	fun EmitZeroMemReg(var self, dstReg: I64, sizeBytes: I64) {
+		if sizeBytes <= 0 {
+			return
+		}
+		if sizeBytes > 256 {
+			self.PushR(REG_RDI)
+			self.PushR(REG_RCX)
+			self.PushR(REG_RAX)
+			self.MovRR(REG_RDI, dstReg)
+			self.MovRI64(REG_RCX, sizeBytes)
+			self.XorR32(REG_RAX, REG_RAX)
+			self.code.Emit8(0xFC) // CLD
+			self.code.Emit8(0xF3) // REP
+			self.code.Emit8(0xAA) // STOSB
+			self.PopR(REG_RAX)
+			self.PopR(REG_RCX)
+			self.PopR(REG_RDI)
+			return
+		}
+		var off = 0
+		if sizeBytes >= 16 {
+			self.XorpsXmm0()
+			for off + 16 <= sizeBytes {
+				self.MovupsStore(dstReg, off, 0)
+				off += 16
+			}
+			if off >= sizeBytes {
+				return
+			}
+		}
+		self.XorR32(REG_RAX, REG_RAX)
+		for off + 8 <= sizeBytes {
+			self.StoreMem(dstReg, off, REG_RAX, 8)
+			off += 8
+		}
+		for off + 4 <= sizeBytes {
+			self.StoreMem(dstReg, off, REG_RAX, 4)
+			off += 4
+		}
+		for off < sizeBytes {
+			self.StoreMem(dstReg, off, REG_RAX, 1)
+			off += 1
+		}
+	}
+}
+
+fun X64GprName(r: I64) -> String {
+	if r == REG_RAX {
+		return "rax"
+	}
+	if r == REG_RCX {
+		return "rcx"
+	}
+	if r == REG_RDX {
+		return "rdx"
+	}
+	if r == REG_RBX {
+		return "rbx"
+	}
+	if r == REG_RSP {
+		return "rsp"
+	}
+	if r == REG_RBP {
+		return "rbp"
+	}
+	if r == REG_RSI {
+		return "rsi"
+	}
+	if r == REG_RDI {
+		return "rdi"
+	}
+	if r == REG_R8 {
+		return "r8"
+	}
+	if r == REG_R9 {
+		return "r9"
+	}
+	if r == REG_R10 {
+		return "r10"
+	}
+	if r == REG_R11 {
+		return "r11"
+	}
+	if r == REG_R12 {
+		return "r12"
+	}
+	if r == REG_R13 {
+		return "r13"
+	}
+	if r == REG_R14 {
+		return "r14"
+	}
+	if r == REG_R15 {
+		return "r15"
+	}
+	""
+}
+
+fun X64Gpr32Name(r: I64) -> String {
+	if r == REG_RAX {
+		return "eax"
+	}
+	if r == REG_RCX {
+		return "ecx"
+	}
+	if r == REG_RDX {
+		return "edx"
+	}
+	if r == REG_RBX {
+		return "ebx"
+	}
+	if r == REG_RSI {
+		return "esi"
+	}
+	if r == REG_RDI {
+		return "edi"
+	}
+	if r == REG_R8 {
+		return "r8d"
+	}
+	if r == REG_R9 {
+		return "r9d"
+	}
+	if r == REG_R10 {
+		return "r10d"
+	}
+	if r == REG_R11 {
+		return "r11d"
+	}
+	if r == REG_R12 {
+		return "r12d"
+	}
+	if r == REG_R13 {
+		return "r13d"
+	}
+	if r == REG_R14 {
+		return "r14d"
+	}
+	if r == REG_R15 {
+		return "r15d"
+	}
+	""
+}
+
+fun ParseX64GprName(s: String) -> I64 {
+	if s == "rax" || s == "eax" {
+		return REG_RAX
+	}
+	if s == "rcx" || s == "ecx" {
+		return REG_RCX
+	}
+	if s == "rdx" || s == "edx" {
+		return REG_RDX
+	}
+	if s == "rbx" || s == "ebx" {
+		return REG_RBX
+	}
+	if s == "rsp" || s == "esp" {
+		return REG_RSP
+	}
+	if s == "rbp" || s == "ebp" {
+		return REG_RBP
+	}
+	if s == "rsi" || s == "esi" {
+		return REG_RSI
+	}
+	if s == "rdi" || s == "edi" {
+		return REG_RDI
+	}
+	if s == "r8" || s == "r8d" {
+		return REG_R8
+	}
+	if s == "r9" || s == "r9d" {
+		return REG_R9
+	}
+	if s == "r10" || s == "r10d" {
+		return REG_R10
+	}
+	if s == "r11" || s == "r11d" {
+		return REG_R11
+	}
+	if s == "r12" || s == "r12d" {
+		return REG_R12
+	}
+	if s == "r13" || s == "r13d" {
+		return REG_R13
+	}
+	if s == "r14" || s == "r14d" {
+		return REG_R14
+	}
+	if s == "r15" || s == "r15d" {
+		return REG_R15
+	}
+	-1
+}

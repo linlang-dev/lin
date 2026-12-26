@@ -1,0 +1,1259 @@
+@file:When(BuildTarget.HAS_THREADS)
+
+import std.os
+import std.fs
+import std.path
+import std.runtime
+import std.time
+import diag
+import syntax
+import target
+import manifest
+import sem
+import backend
+import tools
+
+pub fun ParseSimpleInt(s: String) -> I64 {
+	var v: I64 = 0
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b >= b'0' && b <= b'9' {
+			v = v * 10 + (b - b'0') as I64
+		}
+		i += 1
+	}
+	v
+}
+
+pub fun CollectHotPackageFiles(ctx: manifest.TargetContext, files: List[syntax.FileNode]) -> Set[String] {
+	let out: Set[String] = []
+	let pkgCache: Map[String, Bool] = [:]
+	for f in files {
+		let p = f.sourcePath
+		if p == "" {
+			continue
+		}
+		if p.StartsWith("std/") || p.StartsWith("std\\") || p.StartsWith("core/") ||
+				p.StartsWith("core\\") || p.StartsWith("runtime/") || p.StartsWith("runtime\\") {
+			continue
+		}
+		let dir = manifest.DirOfPath(p)
+		if pkgCache.Has(dir) {
+			if pkgCache.GetOr(dir, false) {
+				out.Add(p)
+			}
+			continue
+		}
+		let enc = manifest.FindEnclosingPackage(dir)
+		var isHot = false
+		if enc.manifest.found {
+			isHot = enc.manifest.hotUpdate
+		} else if !ctx.manifest.found {
+			// Single-file `--hot-update` build without lin.toml
+			isHot = true
+		}
+		pkgCache.Set(dir, isHot)
+		if isHot {
+			out.Add(p)
+		}
+	}
+	out
+}
+
+pub fun PathSep() -> String {
+	if os.Env("OS") == "Windows_NT" {
+		return "\\"
+	}
+	"/"
+}
+
+pub fun ExeSuffix() -> String {
+	target.HostTargetSpec().ExeSuffix()
+}
+
+pub fun AppendParsedTargets(raw: String, out: List[target.TargetSpec]) -> String {
+	var pos = 0
+	for pos <= raw.Len() {
+		var end = pos
+		for end < raw.Len() && raw.ByteAt(end) != b',' {
+			end += 1
+		}
+		let item = manifest.TrimSpaces(raw.Slice(pos, end))
+		if item != "" {
+			if let .Some(tr) = target.ParseTargetSpec(item) {
+				var dup = false
+				for ex in out {
+					if ex.SameAs(tr) {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					out.Push(tr)
+				}
+			} else {
+				return item
+			}
+		}
+		if end >= raw.Len() {
+			break
+		}
+		pos = end + 1
+	}
+	""
+}
+
+pub fun ToExecPath(p: String) -> String {
+	if os.Env("OS") != "Windows_NT" {
+		if p != "" && !p.Contains("/") {
+			return "./" + p
+		}
+		return p
+	}
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < p.Len() {
+		if p.ByteAt(i) == b'/' {
+			sb.Append("\\")
+		} else {
+			sb.Append(p.Slice(i, i + 1))
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+pub fun FindInUnixPath(name: String) -> String {
+	if name == "" {
+		return ""
+	}
+	let pathEnv = os.Env("PATH")
+	if pathEnv == "" {
+		return ""
+	}
+	var pos = 0
+	for pos <= pathEnv.Len() {
+		var end = pos
+		for end < pathEnv.Len() && pathEnv.ByteAt(end) != b':' {
+			end += 1
+		}
+		let dir = pathEnv.Slice(pos, end)
+		if dir != "" {
+			let cand = manifest.JoinRel(dir, name)
+			if fs.Exists(cand) && !fs.IsDir(cand) {
+				return cand
+			}
+		}
+		if end >= pathEnv.Len() {
+			break
+		}
+		pos = end + 1
+	}
+	""
+}
+
+pub struct QemuRunner {
+	pub bin: String = ""
+	pub sysroot: String = ""
+}
+
+pub fun ResolveLinuxQemuRunner(host: target.TargetSpec, spec: target.TargetSpec) -> QemuRunner {
+	if host.os != .Linux || spec.os != .Linux || spec.SameAs(host) {
+		return QemuRunner{}
+	}
+	let qemuBin = match spec.arch {
+		.AArch64 => "qemu-aarch64"
+		.RiscV64 => "qemu-riscv64"
+		.LoongArch64 => "qemu-loongarch64"
+		.X86_64 => "qemu-x86_64"
+		_ => ""
+	}
+	if qemuBin == "" {
+		return QemuRunner{}
+	}
+	var resolved = FindInUnixPath(qemuBin)
+	if resolved == "" {
+		resolved = FindInUnixPath(qemuBin + "-static")
+	}
+	if resolved == "" {
+		return QemuRunner{}
+	}
+	let sysrootCand = match spec.arch {
+		.AArch64 => "/usr/aarch64-linux-gnu"
+		.RiscV64 => "/usr/riscv64-linux-gnu"
+		.LoongArch64 => "/usr/loongarch64-linux-gnu"
+		.X86_64 => "/usr/x86_64-linux-gnu"
+		_ => ""
+	}
+	let sysroot = if os.Env("QEMU_LD_PREFIX") == "" && sysrootCand != "" && fs.IsDir(sysrootCand) {
+		sysrootCand
+	} else {
+		""
+	}
+	QemuRunner{ bin: resolved; sysroot: sysroot }
+}
+
+pub fun ResolveSelfExecPath(argv0: String) -> String {
+	if os.Env("OS") == "Windows_NT" {
+		return ToExecPath(argv0)
+	}
+	if argv0 != "" && !argv0.Contains("/") {
+		let localCand = "./" + argv0
+		if fs.Exists(localCand) && !fs.IsDir(localCand) {
+			return localCand
+		}
+		return argv0
+	}
+	argv0
+}
+
+pub fun StripExt(p: String) -> String {
+	if p.EndsWith(".lin") {
+		return p.Slice(0, p.Len() - 4)
+	}
+	p
+}
+
+pub fun CheckPureRuntimeCandidate(cand: String) -> String {
+	if cand == "" {
+		return ""
+	}
+	if (fs.ReadText(cand + "/types.lin").Ok() ?? "").Len() > 0 {
+		return cand
+	}
+	""
+}
+
+pub fun FindPureRuntimeDirForProject(explicitDir: String, projectDir: String) -> String {
+	if explicitDir != "" {
+		let hit = CheckPureRuntimeCandidate(explicitDir)
+		if hit != "" {
+			return hit
+		}
+		let msg = "invalid pure Lin runtime directory: " + explicitDir
+		if IsJsonEnvelopeActive() {
+			PrintRichDiag(diag.NewDiag(.PKG009, msg), [])
+			FlushJsonErrorAndExit(1)
+		}
+		Println("error: " + msg)
+		os.Exit(1)
+	}
+	let envDir = os.Env("LIN_RUNTIME_DIR")
+	if envDir != "" {
+		let hit = CheckPureRuntimeCandidate(envDir)
+		if hit != "" {
+			return hit
+		}
+	}
+	let sysRoot = manifest.ResolveLinSysroot(projectDir, projectDir)
+	if sysRoot != "" {
+		let rtCand = manifest.JoinRel(sysRoot, "runtime")
+		let hit = CheckPureRuntimeCandidate(rtCand)
+		if hit != "" {
+			return hit
+		}
+	}
+	let envSys = os.Env("LIN_SYSROOT").Trim()
+	let msg = if envSys != "" && !fs.IsDir(envSys) {
+		"LIN_SYSROOT=\"" + envSys + "\" does not exist"
+	} else {
+		"cannot locate Lin runtime directory for Lin " + manifest.LIN_VERSION +
+			" (set LIN_RUNTIME_DIR / LIN_SYSROOT or pass --runtime <dir>)"
+	}
+	if IsJsonEnvelopeActive() {
+		PrintRichDiag(diag.NewDiag(.PKG009, msg), [])
+		FlushJsonErrorAndExit(1)
+	}
+	Println("error: " + msg)
+	os.Exit(1)
+}
+
+pub fun FindPureRuntimeDir(explicitDir: String) -> String {
+	FindPureRuntimeDirForProject(explicitDir, "")
+}
+
+pub fun StdSubRelPath(impPath: String) -> String {
+	if impPath == "std" {
+		return "."
+	}
+	if impPath.StartsWith("std.") {
+		return manifest.ImportRelDir(impPath.Slice(4, impPath.Len()))
+	}
+	manifest.ImportRelDir(impPath)
+}
+
+pub fun FindStdRootDir(explicitStdDir: String) -> String {
+	if explicitStdDir != "" {
+		return explicitStdDir
+	}
+	let envStd = os.Env("LIN_STD_DIR")
+	if envStd != "" && fs.IsDir(envStd) {
+		return envStd
+	}
+	""
+}
+
+pub fun HasMatchingAttrFunc(files: List[syntax.FileNode], attrName: String, filter: String) -> Bool {
+	for f in files {
+		if f.modAlias != "" {
+			continue
+		}
+		for d in f.decls {
+			match *d {
+				.Func(fd) => {
+					if sem.HasAttrName(fd.attrs, attrName) {
+						if filter == "" || fd.name.Contains(filter) {
+							return true
+						}
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+	false
+}
+
+pub fun LinHostTempRoot() -> String {
+	var base = ""
+	if os.HostOs() == "windows" {
+		base = os.Env("TEMP")
+		if base == "" {
+			base = os.Env("TMP")
+		}
+		if base == "" {
+			base = os.Env("USERPROFILE") + "/.lin/tmp"
+		}
+	} else {
+		base = os.Env("TMPDIR")
+		if base == "" {
+			base = "/tmp"
+		}
+	}
+	path.Path.New(base).Join("lin_tmp").AsString()
+}
+
+pub fun LinProjectTmpRoot(ctx: manifest.TargetContext) -> String {
+	if ctx.manifest.found && ctx.projectDir != "" {
+		return manifest.JoinRel(ctx.projectDir, ".lin/tmp")
+	}
+	LinHostTempRoot()
+}
+
+pub fun LinProjectCacheRoot(ctx: manifest.TargetContext) -> String {
+	if ctx.manifest.found && ctx.projectDir != "" {
+		return manifest.JoinRel(ctx.projectDir, ".lin/cache")
+	}
+	""
+}
+
+pub fun TempWorkDir(ctx: manifest.TargetContext) -> String {
+	// The launcher passes this path to the host shell. Keep it short and
+	// independent of spaces, separators and other characters in the project path.
+	var key = TestHasher.New()
+	key.FeedStr(ctx.entry)
+	let tmpDir = LinProjectTmpRoot(ctx) + "/target_" + key.Hex()
+	_ = fs.EnsureDir(tmpDir)
+	tmpDir
+}
+
+// 同包的不同筛选器可并行编译。可执行文件、运行日志和 WASI 启动脚本必须属于同一次任务。
+pub fun TestArtifactStem(ctx: manifest.TargetContext, filter: String, startNs: I64) -> String {
+	var key = TestHasher.New()
+	key.FeedStr(filter)
+	key.FeedStr(startNs.ToString())
+	TempWorkDir(ctx) + "/test_" + key.Hex()
+}
+
+pub fun RemoveTestArtifact(path: String) {
+	if match fs.Remove(path) {
+			.Ok(_) => true
+			.Err(_) => false
+		} {
+		return
+	}
+	// Windows can still hold an executable or its redirected log briefly after process exit.
+	if BuildTarget.OS == .Windows {
+		var delay = 1
+		for delay <= 512 {
+			time.SleepMillis(delay)
+			if match fs.Remove(path) {
+					.Ok(_) => true
+					.Err(_) => false
+				} {
+				return
+			}
+			delay *= 2
+		}
+	}
+	if fs.Exists(path) {
+		os.WriteStderr("warning: cannot remove test artifact " + path + "\n")
+	}
+}
+
+pub fun LoadHotRuntimeIntoFiles(
+	files: List[syntax.FileNode],
+	rtDirArg: String,
+	stdDirArg: String,
+	targetOS: String,
+	targetArch: String
+) {
+	if backend.HotFilesAlreadyHaveExport(files, "lin_hot_dispatch") {
+		return
+	}
+	for f in files {
+		if f.modAlias == "__hot_rt" {
+			return
+		}
+	}
+	var projHint = ""
+	if files.Len() > 0 && files[0].sourcePath != "" {
+		projHint = manifest.DirOfPath(files[0].sourcePath)
+	}
+	let hotDir = FindPureRuntimeDirForProject(rtDirArg, projHint) + "/hot"
+	if !fs.IsDir(hotDir) {
+		return
+	}
+	let hotPaths = manifest.ResolveInputFiles(hotDir, false)
+	if hotPaths.Len() == 0 {
+		return
+	}
+	let parsedSlots = ParseFilesBatch(hotPaths)
+	let startIdx = files.Len()
+	var pi = 0
+	for pi < hotPaths.Len() {
+		let hp = hotPaths[pi]
+		let slot = parsedSlots[pi]
+		pi += 1
+		if slot.srcEmpty {
+			continue
+		}
+		if slot.res.errors.Len() > 0 {
+			for err in slot.res.errors {
+				PrintRichDiag(err.WithFile(hp), [])
+			}
+			FlushJsonErrorAndExit(1)
+		}
+		let rf = slot.res.file
+		if !sem.MatchesWhenAttrs(rf.fileAttrs, targetOS, targetArch) {
+			continue
+		}
+		files.Push(syntax.FileNode{
+			modAlias: "__hot_rt"
+			decls: rf.decls
+			fileDoc: rf.fileDoc
+			docs: rf.docs
+			pkgName: "hot_rt"
+			fileAttrs: rf.fileAttrs
+			fmtDecls: rf.fmtDecls
+			sourcePath: hp
+			declLines: rf.declLines
+		})
+	}
+	if files.Len() > startIdx {
+		let emptyDeps: Map[String, String] = [:]
+		let emptyMan = manifest.LoadManifest("")
+		ResolveAndLoadImportsForFiles(
+			files,
+			startIdx,
+			hotDir,
+			hotDir,
+			emptyMan,
+			"hot_rt",
+			emptyDeps,
+			stdDirArg,
+			targetOS,
+			targetArch
+		)
+	}
+}
+
+pub fun LoadPureRuntimeFilesForProject(rtDirArg: String, projectDir: String) -> List[syntax.FileNode] {
+	LoadAndParseEntry(FindPureRuntimeDirForProject(rtDirArg, projectDir), false)
+}
+
+pub fun LoadPureRuntimeFiles(rtDirArg: String) -> List[syntax.FileNode] {
+	LoadPureRuntimeFilesForProject(rtDirArg, "")
+}
+
+pub fun ListMatchingAttrFuncs(files: List[syntax.FileNode], attrName: String, filter: String) -> List[String] {
+	let out: List[String] = []
+	for f in files {
+		for d in f.decls {
+			match *d {
+				.Func(fn) => {
+					if sem.HasAttrName(fn.attrs, attrName) {
+						if filter == "" || fn.name.Contains(filter) {
+							out.Push(fn.name)
+						}
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+	out
+}
+
+pub fun ParsePositiveInt(s: String, fallback: I64) -> I64 {
+	if s.Len() == 0 {
+		return fallback
+	}
+	var v: I64 = 0
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b < b'0' || b > b'9' {
+			return fallback
+		}
+		v = v * 10 + (b - b'0') as I64
+		i += 1
+	}
+	if v <= 0 {
+		return fallback
+	}
+	v
+}
+
+pub fun LoadAndParseEntry(entry: String, includeTests: Bool) -> List[syntax.FileNode] {
+	let emptyDeps: Map[String, String] = [:]
+	LoadAndParseEntryWithStd(entry, "", emptyDeps, includeTests, "")
+}
+
+pub fun LoadAndParseEntryWithDeps(
+	entry: String,
+	projectDir: String,
+	deps: Map[String, String],
+	includeTests: Bool
+) -> List[syntax.FileNode] {
+	LoadAndParseEntryWithStd(entry, projectDir, deps, includeTests, "")
+}
+
+pub fun TryAppendModuleFiles(
+	candBase: String,
+	curPkg: String,
+	fallbackExternalPkg: String,
+	depFiles: List[String],
+	var depPkg: String
+) -> Bool {
+	if fs.IsDir(candBase) {
+		let enc = manifest.FindEnclosingPackage(candBase)
+		if enc.manifest.found && enc.manifest.name != "" {
+			depPkg = enc.manifest.name
+		} else if fallbackExternalPkg != "" {
+			depPkg = fallbackExternalPkg
+		} else {
+			depPkg = curPkg
+		}
+		for f in manifest.ResolveInputFiles(candBase, false) {
+			depFiles.Push(f)
+		}
+		return depFiles.Len() > 0
+	}
+	let candFile = candBase + ".lin"
+	if (fs.ReadText(candFile).Ok() ?? "").Len() > 0 {
+		let enc = manifest.FindEnclosingPackage(manifest.DirOfPath(candFile))
+		if enc.manifest.found && enc.manifest.name != "" {
+			depPkg = enc.manifest.name
+		} else if fallbackExternalPkg != "" {
+			depPkg = fallbackExternalPkg
+		} else {
+			depPkg = curPkg
+		}
+		depFiles.Push(candFile)
+		return true
+	}
+	false
+}
+
+pub struct ParsedFileSlot {
+	pub idx: I64
+	pub srcEmpty: Bool
+	pub res: syntax.ParseResult
+}
+
+pub fun ParseFilesBatch(paths: List[String]) -> List[^ParsedFileSlot] {
+	let n = paths.Len()
+	let slots: List[^ParsedFileSlot] = []
+	if n == 0 {
+		return slots
+	}
+	var i = 0
+	if n < 2 {
+		for i < n {
+			let src = fs.ReadText(paths[i]).Ok() ?? ""
+			if src.Len() > 0 {
+				slots.Push(box ParsedFileSlot{ idx: i; srcEmpty: false; res: syntax.ParseSource(src) })
+			} else {
+				slots.Push(box ParsedFileSlot{
+					idx: i
+					srcEmpty: true
+					res: syntax.ParseResult{
+						file: syntax.FileNode{
+							modAlias: ""
+							decls: []
+							fileDoc: ""
+							docs: []
+							pkgName: ""
+							fileAttrs: []
+							fmtDecls: []
+							sourcePath: ""
+						}
+						errors: []
+					}
+				})
+			}
+			i += 1
+		}
+		return slots
+	}
+	for i < n {
+		slots.Push(box ParsedFileSlot{
+			idx: i
+			srcEmpty: true
+			res: syntax.ParseResult{
+				file: syntax.FileNode{
+					modAlias: ""
+					decls: []
+					fileDoc: ""
+					docs: []
+					pkgName: ""
+					fileAttrs: []
+					fmtDecls: []
+					sourcePath: ""
+				}
+				errors: []
+			}
+		})
+		i += 1
+	}
+	let mp = runtime.MaxProcs()
+	let maxW = if mp < 1 {
+		1
+	} else if mp > 6 {
+		6
+	} else {
+		mp
+	}
+	let nWorkers = if n < maxW { n } else { maxW }
+	let tasks: List[Task[I64]] = []
+	var w = 0
+	for w < nWorkers {
+		let wid = w
+		let tk = spawn {
+			var idx = wid
+			for idx < n {
+				let src = fs.ReadText(paths[idx]).Ok() ?? ""
+				if src.Len() > 0 {
+					slots[idx] = box ParsedFileSlot{ idx: idx; srcEmpty: false; res: syntax.ParseSource(src) }
+				}
+				idx += nWorkers
+			}
+			0
+		}
+		tasks.Push(tk)
+		w += 1
+	}
+	for tk in tasks {
+		_ = tk.Join()
+	}
+	slots
+}
+
+unsafe var gCliBareMode: Bool = false
+
+pub fun SetCliBareMode(v: Bool) {
+	unsafe {
+		gCliBareMode = v
+	}
+	sem.SetEffectiveBareMode(v)
+}
+
+pub fun CliBareMode() -> Bool {
+	unsafe {
+		gCliBareMode
+	}
+}
+
+pub fun LoadAndParseEntryWithStd(
+	entry: String,
+	projectDir: String,
+	deps: Map[String, String],
+	includeTests: Bool,
+	explicitStdDir: String
+) -> List[syntax.FileNode] {
+	LoadAndParseEntryWithStdForTarget(entry, projectDir, deps, includeTests, explicitStdDir, os.HostOs(), os.HostArch())
+}
+
+pub fun LoadAndParseEntryWithStdForTarget(
+	entry: String,
+	projectDir: String,
+	deps: Map[String, String],
+	includeTests: Bool,
+	explicitStdDir: String,
+	targetOS: String,
+	targetArch: String
+) -> List[syntax.FileNode] {
+	let paths = manifest.ResolveInputFiles(entry, includeTests)
+	if paths.Len() == 0 {
+		if IsJsonEnvelopeActive() {
+			PrintRichDiag(diag.NewDiag(.PKG009, "no .lin files found in " + entry), [])
+			FlushJsonErrorAndExit(1)
+		}
+		Println("error: no .lin files found in " + entry)
+		os.Exit(1)
+	}
+	let baseDir = if fs.IsDir(entry) {
+		entry
+	} else {
+		manifest.DirOfPath(entry)
+	}
+	let encStart = if projectDir != "" && projectDir != "." {
+		projectDir
+	} else {
+		baseDir
+	}
+	let encRoot = manifest.FindEnclosingPackage(encStart)
+	let rootManifest = if encRoot.manifest.found {
+		encRoot.manifest
+	} else {
+		manifest.LoadManifest(projectDir)
+	}
+	let effectivePkgDir = if encRoot.manifest.found {
+		encRoot.pkgDir
+	} else {
+		projectDir
+	}
+	let effectiveDeps = if deps.Len() > 0 {
+		deps
+	} else {
+		RequireManifestDeps(effectivePkgDir, rootManifest, target.HostTargetSpec())
+	}
+	let rootPkg = if rootManifest.found && rootManifest.name != "" {
+		rootManifest.name.Replace("-", "_")
+	} else {
+		"_root_"
+	}
+	let prevMode = sem.EffectiveBuildMode()
+	if includeTests && prevMode == "normal" {
+		sem.SetEffectiveBuildMode("test")
+	}
+	defer {
+		sem.SetEffectiveBuildMode(prevMode)
+	}
+	let out: List[syntax.FileNode] = []
+	let curHostOS = targetOS
+	let curHostArch = targetArch
+	let parsedSlots = ParseFilesBatch(paths)
+	var pi = 0
+	for pi < paths.Len() {
+		let path = paths[pi]
+		let slot = parsedSlots[pi]
+		if slot.srcEmpty {
+			if IsJsonEnvelopeActive() {
+				PrintRichDiag(diag.NewDiag(.PKG009, "empty or unreadable file " + path), [])
+				FlushJsonErrorAndExit(1)
+			}
+			Println("error: empty or unreadable file " + path)
+			os.Exit(1)
+		}
+		let res = slot.res
+		if res.errors.Len() > 0 {
+			for err in res.errors {
+				PrintRichDiag(err.WithFile(path), [])
+			}
+			FlushJsonErrorAndExit(1)
+		}
+		var rf = res.file
+		let bm = sem.EffectiveBuildMode()
+		let effBare = CliBareMode() || (rootManifest.bare && bm != "test" && bm != "bench")
+		sem.SetEffectiveBareMode(effBare)
+		if (sem.FileAttrsMentionBuildMode(rf.fileAttrs) || effBare) &&
+				!sem.MatchesWhenAttrs(rf.fileAttrs, curHostOS, curHostArch) {
+			pi += 1
+			continue
+		}
+		rf.pkgName = rootPkg
+		rf.pkgVersion = if rootManifest.found {
+			rootManifest.version
+		} else {
+			""
+		}
+		rf.sourcePath = path
+		if (rootManifest.bare || CliBareMode()) &&
+				!sem.FileAttrsMentionBuildMode(rf.fileAttrs) &&
+				!sem.HasAttrName(rf.fileAttrs, "Bare") {
+			rf.fileAttrs.Push(syntax.AttrNode{
+				modAlias: ""
+				name: "Bare"
+				args: []
+				line: 1
+			})
+		}
+		if rootManifest.allowUnsafe && !sem.HasAttrName(rf.fileAttrs, "Unsafe") {
+			rf.fileAttrs.Push(syntax.AttrNode{
+				modAlias: ""
+				name: "Unsafe"
+				args: []
+				line: 1
+			})
+		}
+		out.Push(rf)
+		pi += 1
+	}
+	ResolveAndLoadImportsForFiles(
+		out,
+		0,
+		baseDir,
+		effectivePkgDir,
+		rootManifest,
+		rootPkg,
+		effectiveDeps,
+		explicitStdDir,
+		curHostOS,
+		curHostArch
+	)
+	let genStart = out.Len()
+	let finalOut = tools.ApplySourceGeneratorsForTarget(out, curHostOS, curHostArch)
+	if finalOut.Len() > genStart {
+		ResolveAndLoadImportsForFiles(
+			finalOut,
+			genStart,
+			baseDir,
+			effectivePkgDir,
+			rootManifest,
+			rootPkg,
+			effectiveDeps,
+			explicitStdDir,
+			curHostOS,
+			curHostArch
+		)
+	}
+	finalOut
+}
+
+pub fun ResolveAndLoadImportsForFiles(
+	out: List[syntax.FileNode],
+	startIdx: I64,
+	baseDir: String,
+	effectivePkgDir: String,
+	rootManifest: manifest.Manifest,
+	rootPkg: String,
+	effectiveDeps: Map[String, String],
+	explicitStdDir: String,
+	curHostOS: String,
+	curHostArch: String
+) {
+	let seenAliasImp: Map[String, String] = [:]
+	let seenImpToAlias: Map[String, String] = [:]
+	var collisionSeq: I64 = 0
+	if startIdx > 0 {
+		let loadedAliases: Set[String] = Set[String].New()
+		var li = 0
+		for li < startIdx && li < out.Len() {
+			if out[li].modAlias != "" {
+				loadedAliases.Add(out[li].modAlias)
+			}
+			li += 1
+		}
+		var si = 0
+		for si < startIdx && si < out.Len() {
+			let sf = out[si]
+			si += 1
+			if !sem.MatchesWhenAttrs(sf.fileAttrs, curHostOS, curHostArch) {
+				continue
+			}
+			for d in sf.decls {
+				match *d {
+					.Import(impPath, aliasRaw, _, _) => {
+						let alias = if aliasRaw != "" {
+							aliasRaw
+						} else {
+							manifest.DefaultImportAlias(impPath)
+						}
+						if !seenAliasImp.Has(alias) {
+							seenAliasImp.Set(alias, impPath)
+						}
+						if loadedAliases.Has(alias) {
+							seenImpToAlias.Set(impPath, alias)
+						} else if !seenImpToAlias.Has(impPath) {
+							seenImpToAlias.Set(impPath, alias)
+						}
+					}
+					_ => {}
+				}
+			}
+		}
+		var fi2 = 0
+		for fi2 < startIdx && fi2 < out.Len() {
+			let ma = out[fi2].modAlias
+			if ma != "" && !seenAliasImp.Has(ma) {
+				seenAliasImp.Set(ma, ma)
+				if !seenImpToAlias.Has(ma) {
+					seenImpToAlias.Set(ma, ma)
+				}
+			}
+			fi2 += 1
+		}
+	}
+	var fi = startIdx
+	for fi < out.Len() {
+		let waveEnd = out.Len()
+		let wavePaths: List[String] = []
+		let waveAliases: List[String] = []
+		let wavePkgs: List[String] = []
+		let waveVersions: List[String] = []
+		let waveBares: List[Bool] = []
+		let waveUnsafes: List[Bool] = []
+		for fi < waveEnd {
+			let curFile = out[fi]
+			fi += 1
+			if !sem.MatchesFileWhenAttrs(curFile.fileAttrs, curFile.modAlias, curHostOS, curHostArch) {
+				continue
+			}
+			let remapOlds: List[String] = []
+			let remapNews: List[String] = []
+			for d in curFile.decls {
+				match *d {
+					.Import(impPath, aliasRaw, selSyms, selAliases) => {
+						let alias = if aliasRaw != "" {
+							aliasRaw
+						} else {
+							manifest.DefaultImportAlias(impPath)
+						}
+						if seenImpToAlias.Has(impPath) {
+							let existingAlias = seenImpToAlias.GetOr(impPath, alias)
+							if existingAlias != alias {
+								var linkAlias = alias
+								if seenAliasImp.Has(linkAlias) && seenAliasImp.GetOr(linkAlias, "") != impPath {
+									for true {
+										collisionSeq += 1
+										linkAlias = alias + "__m" + collisionSeq.ToString()
+										if !seenAliasImp.Has(linkAlias) {
+											break
+										}
+									}
+									*d = syntax.DeclNode.Import(impPath, linkAlias, selSyms, selAliases)
+									remapOlds.Push(alias)
+									remapNews.Push(linkAlias)
+								}
+								seenAliasImp.Set(linkAlias, impPath)
+							}
+						} else {
+							var effAlias = alias
+							if seenAliasImp.Has(effAlias) {
+								for true {
+									collisionSeq += 1
+									effAlias = alias + "__m" + collisionSeq.ToString()
+									if !seenAliasImp.Has(effAlias) {
+										break
+									}
+								}
+								*d = syntax.DeclNode.Import(impPath, effAlias, selSyms, selAliases)
+								remapOlds.Push(alias)
+								remapNews.Push(effAlias)
+							}
+							seenAliasImp.Set(effAlias, impPath)
+							seenImpToAlias.Set(impPath, effAlias)
+							let relDir = manifest.ImportRelDir(impPath)
+							let depFiles: List[String] = []
+							var depPkg = curFile.pkgName
+							var dotPos = -1
+							var di = 0
+							for di < impPath.Len() {
+								if impPath.ByteAt(di) == b'.' {
+									dotPos = di
+									break
+								}
+								di += 1
+							}
+							let firstSeg = if dotPos > 0 {
+								impPath.Slice(0, dotPos)
+							} else {
+								""
+							}
+							let restPath = if dotPos > 0 {
+								impPath.Slice(dotPos + 1, impPath.Len())
+							} else {
+								""
+							}
+							let isStdImp = impPath == "std" || firstSeg == "std"
+							let isCoreImp = impPath == "core" || firstSeg == "core"
+							var depBare = isCoreImp ||
+								(!isStdImp &&
+								(sem.HasAttrName(curFile.fileAttrs, "Bare") || sem.IsEffectiveBareMode()))
+							var depAllowUnsafe = false
+							var depVersion = if isStdImp || isCoreImp {
+								manifest.LIN_VERSION
+							} else {
+								""
+							}
+							let stdOverride = if isStdImp {
+								FindStdRootDir(explicitStdDir)
+							} else {
+								""
+							}
+							if stdOverride != "" {
+								let subRel = StdSubRelPath(impPath)
+								let stdCand = if subRel == "." {
+									stdOverride
+								} else {
+									manifest.JoinRel(stdOverride, subRel)
+								}
+								_ = TryAppendModuleFiles(stdCand, curFile.pkgName, "std", depFiles, var depPkg)
+							}
+							var resolvedSysRoot = ""
+							if depFiles.Len() == 0 && (isStdImp || isCoreImp) {
+								let fallbackPkg = if isCoreImp { "core" } else { "std" }
+								resolvedSysRoot = manifest.ResolveLinSysroot(baseDir, effectivePkgDir)
+								if resolvedSysRoot != "" {
+									_ = TryAppendModuleFiles(
+										manifest.JoinRel(resolvedSysRoot, relDir),
+										curFile.pkgName,
+										fallbackPkg,
+										depFiles,
+										var depPkg
+									)
+								}
+							}
+							if depFiles.Len() == 0 && !isStdImp && !isCoreImp {
+								var depKey = ""
+								var depSubRel = ""
+								if effectiveDeps.Has(impPath) {
+									depKey = impPath
+								} else if firstSeg != "" && effectiveDeps.Has(firstSeg) {
+									depKey = firstSeg
+									depSubRel = manifest.ImportRelDir(restPath)
+								}
+								if depKey != "" {
+									let depRoot = manifest.JoinRel(effectivePkgDir, effectiveDeps.GetOr(depKey, ""))
+									let dm = manifest.LoadManifest(depRoot)
+									if dm.found && dm.bare {
+										depBare = true
+									}
+									if dm.found && dm.allowUnsafe {
+										depAllowUnsafe = true
+									}
+									if dm.found && dm.version != "" {
+										depVersion = dm.version
+									}
+									let fbDep = if dm.found && dm.name != "" {
+										dm.name
+									} else {
+										"dep:" + depKey
+									}
+									if depSubRel != "" {
+										var foundInEntry = false
+										if dm.found && dm.entry != "" && dm.entry != "." {
+											let entrySub = manifest.JoinRel(
+												manifest.JoinRel(depRoot, dm.entry),
+												depSubRel
+											)
+											foundInEntry = TryAppendModuleFiles(entrySub, curFile.pkgName, fbDep, depFiles, var depPkg)
+										}
+										if !foundInEntry {
+											_ = TryAppendModuleFiles(
+												manifest.JoinRel(depRoot, depSubRel),
+												curFile.pkgName,
+												fbDep,
+												depFiles,
+												var depPkg
+											)
+										}
+									} else {
+										let depTarget = if dm.found && dm.entry != "" {
+											manifest.JoinRel(depRoot, dm.entry)
+										} else {
+											depRoot
+										}
+										_ = TryAppendModuleFiles(depTarget, curFile.pkgName, fbDep, depFiles, var depPkg)
+									}
+								}
+							}
+							if depFiles.Len() == 0 && !isStdImp && !isCoreImp &&
+									rootPkg != "_root_" &&
+									(impPath == rootPkg || (firstSeg == rootPkg && restPath != "")) {
+								if rootManifest.allowUnsafe {
+									depAllowUnsafe = true
+								}
+								if rootManifest.found && rootManifest.version != "" {
+									depVersion = rootManifest.version
+								}
+								if impPath == rootPkg {
+									let rootEntryDir = if rootManifest.found && rootManifest.entry != "" {
+										manifest.JoinRel(effectivePkgDir, rootManifest.entry)
+									} else {
+										effectivePkgDir
+									}
+									_ = TryAppendModuleFiles(rootEntryDir, curFile.pkgName, "", depFiles, var depPkg)
+								} else {
+									let subDir = manifest.ImportRelDir(restPath)
+									var foundInEntry = false
+									if rootManifest.found && rootManifest.entry != "" && rootManifest.entry != "." {
+										let entrySub = manifest.JoinRel(
+											manifest.JoinRel(effectivePkgDir, rootManifest.entry),
+											subDir
+										)
+										foundInEntry = TryAppendModuleFiles(entrySub, curFile.pkgName, "", depFiles, var depPkg)
+									}
+									if !foundInEntry {
+										_ = TryAppendModuleFiles(
+											manifest.JoinRel(effectivePkgDir, subDir),
+											curFile.pkgName,
+											"",
+											depFiles,
+											var depPkg
+										)
+									}
+								}
+							}
+							if depFiles.Len() == 0 && !isStdImp && !isCoreImp {
+								if !TryAppendModuleFiles(
+										manifest.JoinRel(baseDir, relDir),
+										curFile.pkgName,
+										"",
+										depFiles,
+										var depPkg
+									) {
+									if effectivePkgDir == "" ||
+											!TryAppendModuleFiles(
+											manifest.JoinRel(effectivePkgDir, relDir),
+											curFile.pkgName,
+											"",
+											depFiles,
+											var depPkg
+										) {
+										_ = TryAppendModuleFiles(relDir, curFile.pkgName, "", depFiles, var depPkg)
+									}
+								}
+							}
+							if depFiles.Len() == 0 {
+								if isStdImp || isCoreImp {
+									let envSys = os.Env("LIN_SYSROOT").Trim()
+									if resolvedSysRoot != "" {
+										PrintRichDiag(
+											diag.NewDiag(.PKG009, "failed to load standard module " + impPath +
+												" (not found in sysroot " + resolvedSysRoot + ")"),
+											[]
+										)
+									} else if envSys != "" && !fs.IsDir(envSys) {
+										PrintRichDiag(
+											diag.NewDiag(.PKG009, "failed to load standard module " + impPath +
+												" (LIN_SYSROOT=\"" + envSys + "\" does not exist)"),
+											[]
+										)
+									} else {
+										PrintRichDiag(
+											diag.NewDiag(.PKG009, "failed to load standard module " + impPath +
+												" (missing sysroot for Lin " +
+												manifest.LIN_VERSION +
+												"; set LIN_SYSROOT or install matching toolchain)"),
+											[]
+										)
+									}
+								} else {
+									PrintRichDiag(
+										diag.NewDiag(.PKG009, "failed to load imported module " + impPath),
+										[]
+									)
+								}
+								FlushJsonErrorAndExit(1)
+							}
+							if depVersion == "" && curFile.pkgVersion != "" {
+								depVersion = curFile.pkgVersion
+							}
+							for dp in depFiles {
+								wavePaths.Push(dp)
+								waveAliases.Push(effAlias)
+								wavePkgs.Push(depPkg)
+								waveVersions.Push(depVersion)
+								waveBares.Push(depBare)
+								waveUnsafes.Push(depAllowUnsafe)
+							}
+						}
+					}
+					_ => {}
+				}
+			}
+			if remapOlds.Len() == 1 {
+				syntax.RewriteFileImportAlias(curFile, remapOlds[0], remapNews[0])
+			} else if remapOlds.Len() > 1 {
+				var rk = 0
+				for rk < remapOlds.Len() {
+					syntax.RewriteFileImportAlias(curFile, remapOlds[rk], "__lin_imp_tmp_" + rk.ToString())
+					rk += 1
+				}
+				rk = 0
+				for rk < remapOlds.Len() {
+					syntax.RewriteFileImportAlias(curFile, "__lin_imp_tmp_" + rk.ToString(), remapNews[rk])
+					rk += 1
+				}
+			}
+		}
+		if wavePaths.Len() > 0 {
+			let waveSlots = ParseFilesBatch(wavePaths)
+			var wsi = 0
+			for wsi < wavePaths.Len() {
+				let depPath = wavePaths[wsi]
+				let depRes = waveSlots[wsi].res
+				let alias = waveAliases[wsi]
+				let depPkg = wavePkgs[wsi]
+				let depVersion = waveVersions[wsi]
+				let depBare = waveBares[wsi]
+				let depAllowUnsafe = waveUnsafes[wsi]
+				wsi += 1
+				if depRes.errors.Len() > 0 {
+					for err in depRes.errors {
+						PrintRichDiag(err.WithFile(depPath), [])
+					}
+					FlushJsonErrorAndExit(1)
+				}
+				if !sem.MatchesFileWhenAttrs(depRes.file.fileAttrs, alias, curHostOS, curHostArch) {
+					continue
+				}
+				let depAttrs = depRes.file.fileAttrs
+				if depBare && !sem.HasAttrName(depAttrs, "Bare") {
+					depAttrs.Push(syntax.AttrNode{
+						modAlias: ""
+						name: "Bare"
+						args: []
+						line: 1
+					})
+				}
+				if depAllowUnsafe && !sem.HasAttrName(depAttrs, "Unsafe") {
+					depAttrs.Push(syntax.AttrNode{
+						modAlias: ""
+						name: "Unsafe"
+						args: []
+						line: 1
+					})
+				}
+				out.Push(syntax.FileNode{
+					modAlias: alias
+					decls: depRes.file.decls
+					fileDoc: depRes.file.fileDoc
+					docs: depRes.file.docs
+					pkgName: depPkg
+					pkgVersion: depVersion
+					fileAttrs: depAttrs
+					sourcePath: depPath
+					declLines: depRes.file.declLines
+				})
+			}
+		}
+	}
+}
+
+pub fun RequireManifestDeps(dir: String, m: manifest.Manifest, spec: target.TargetSpec) -> Map[String, String] {
+	match manifest.ResolveManifestDeps(dir, m, spec, false) {
+		.Some(paths) => paths
+		.None => {
+			if IsJsonEnvelopeActive() {
+				PrintRichDiag(diag.NewDiag(.PKG009, "failed to resolve manifest dependencies in " + dir), [])
+				FlushJsonErrorAndExit(1)
+			}
+			os.Exit(1)
+		}
+	}
+}

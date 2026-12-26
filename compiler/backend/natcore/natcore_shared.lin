@@ -1558,3 +1558,380 @@ pub struct NatArchReloc {
 	pub kind: I64
 	pub sec: I64
 }
+
+/// Computes transitive `canTriggerGc` map across `allFuncs`, optionally seeded with precompiled
+/// dependency/runtime `seedCanGc` flags (shared across x64/arm64/rv64/la64 and `.lmod` builds).
+pub fun NatComputeCanTriggerGc(allFuncs: Map[String, ^ir.IrFunc], seedCanGc: Map[String, Bool]) -> Map[String, Bool] {
+	let canTriggerGc: Map[String, Bool] = [:]
+	for sk, sv in seedCanGc {
+		canTriggerGc.Set(sk, sv)
+	}
+	let directEdges: Map[String, List[String]] = [:]
+	let funcNames: List[String] = []
+	let changedQueue: List[String] = []
+	let inQueue: Set[String] = []
+	for name in allFuncs.Keys() {
+		funcNames.Push(name)
+	}
+	funcNames.Sort()
+	for name in funcNames {
+		match allFuncs.Get(name) {
+			.Some(fn) => {
+				var direct = false
+				let callees: List[String] = []
+				for blk in fn.blocks {
+					for inst in blk.insts {
+						match inst {
+							.GcAlloc(_, _, _) => {
+								direct = true
+							}
+							.CallIndirect(_, _, _, _, _, _) => {
+								direct = true
+							}
+							.CallDyn(_, _, _, _, _, _) => {
+								direct = true
+							}
+							.RecoverCall(_, _, _, _, _) => {
+								direct = true
+							}
+							.Panic(_) => {}
+							.Safepoint(arg) => {
+								if arg == 0 {
+									direct = true
+								}
+							}
+							.DeferPush(sym, _, _) => {
+								if sym != "" {
+									if !allFuncs.Has(sym) && seedCanGc.GetOr(sym, false) {
+										direct = true
+									} else {
+										callees.Push(sym)
+									}
+								}
+							}
+							.DeferRunUntil(_) => {
+								direct = true
+							}
+							.CallDirect(_, fnSym, _, _, _) => {
+								if fnSym == "lin_gc_alloc" ||
+										fnSym == "lin_rt_gc_alloc_bytes" ||
+										fnSym == "lin_gc_collect" || fnSym == "lin_gc_maybe_collect" {
+									direct = true
+								} else if fnSym != "lin_panic" && fnSym != "lin_os_exit" &&
+										fnSym != "lin_test_fail" && fnSym != "lin_plat_test_fail" &&
+										fnSym != "lin_assert" && fnSym != "lin_assert_eq_i64" {
+									if !allFuncs.Has(fnSym) && seedCanGc.GetOr(fnSym, false) {
+										direct = true
+									} else {
+										callees.Push(fnSym)
+									}
+								}
+							}
+							.CallExtern(_, sym, _, _, _, _, _, _) => {
+								if sym == "lin_gc_alloc" || sym == "lin_rt_gc_alloc_bytes" ||
+										sym == "lin_gc_collect" || sym == "lin_gc_maybe_collect" ||
+										sym == "lin_recover_run" ||
+										sym == "lin_plat_try_recover_unwind" {
+									direct = true
+								} else if sym != "lin_panic" && sym != "lin_os_exit" &&
+										sym != "lin_test_fail" && sym != "lin_plat_test_fail" &&
+										sym != "lin_assert" && sym != "lin_assert_eq_i64" {
+									if allFuncs.Has(sym) {
+										callees.Push(sym)
+									} else if seedCanGc.GetOr(sym, false) {
+										direct = true
+									}
+								}
+							}
+							_ => {}
+						}
+					}
+				}
+				canTriggerGc.Set(name, direct)
+				directEdges.Set(name, callees)
+				if direct {
+					changedQueue.Push(name)
+					inQueue.Add(name)
+				}
+			}
+			.None => {}
+		}
+	}
+	let callers: Map[String, List[String]] = [:]
+	for callerName in funcNames {
+		let cs = directEdges.GetOr(callerName, [])
+		for callee in cs {
+			var rev = callers.GetOr(callee, [])
+			rev.Push(callerName)
+			callers.Set(callee, rev)
+		}
+	}
+	var qi = 0
+	for qi < changedQueue.Len() {
+		let cur = changedQueue[qi]
+		qi += 1
+		let cs = callers.GetOr(cur, [])
+		for caller in cs {
+			if !canTriggerGc.GetOr(caller, false) {
+				canTriggerGc.Set(caller, true)
+				if !inQueue.Has(caller) {
+					inQueue.Add(caller)
+					changedQueue.Push(caller)
+				}
+			}
+		}
+	}
+	canTriggerGc
+}
+
+/// Emits GC StackMap tables (`__lin_stack_funcs`, `__lin_stack_sites`, counts) and PC-to-line debug
+/// tables (`__lin_debug_funcs`, `__lin_debug_func_count`) into `.rdata` (shared across x64/arm64/rv64/la64).
+pub fun NatEmitStackMapTables(
+	var rdata: NatBuf,
+	fnAddrs: Map[String, I64],
+	rdataAddrs: Map[String, I64],
+	codeLen: I64,
+	stackFuncs: List[NatStackFuncRec],
+	stackSites: List[NatStackSiteRec],
+	stackFuncAggs: List[List[NatStackAggItem]],
+	usePerFuncAggs: Bool,
+	debugFuncs: List[dwarf.DwarfFuncRec],
+	dbgLineFirst: Bool
+) {
+	fnAddrs.Set("__lin_text_end", codeLen)
+	let nFuncs = stackFuncs.Len()
+	let fOrder: List[I64] = List[I64].WithCapacity(nFuncs)
+	let fKeys: List[I64] = List[I64].WithCapacity(nFuncs)
+	var fi = 0
+	for fi < nFuncs {
+		fOrder.Push(fi)
+		fKeys.Push(stackFuncs[fi].startOff)
+		fi += 1
+	}
+	NatSortIndicesByKey(fOrder, fKeys)
+	let fNewIdx: List[I64] = List[I64].WithCapacity(nFuncs)
+	fi = 0
+	for fi < nFuncs {
+		fNewIdx.Push(0)
+		fi += 1
+	}
+	fi = 0
+	for fi < nFuncs {
+		fNewIdx[fOrder[fi]] = fi
+		fi += 1
+	}
+
+	let fPtrOffRels: List[I64] = List[I64].WithCapacity(nFuncs)
+	fi = 0
+	for fi < nFuncs {
+		let sf = stackFuncs[fOrder[fi]]
+		if sf.ptrOffs.Len() > 0 {
+			rdata.AlignTo(4, 0)
+			fPtrOffRels.Push(rdata.Len())
+			for off in sf.ptrOffs {
+				rdata.Emit32LE(off)
+			}
+		} else {
+			fPtrOffRels.Push(0)
+		}
+		fi += 1
+	}
+
+	rdata.AlignTo(8, 0)
+	rdataAddrs.Set("__lin_stack_funcs", rdata.Len())
+	fi = 0
+	for fi < nFuncs {
+		let sf = stackFuncs[fOrder[fi]]
+		let trRel = if sf.traceSym != "" {
+			fnAddrs.GetOr(sf.traceSym, 0)
+		} else {
+			0
+		}
+		rdata.Emit32LE(sf.startOff)
+		rdata.Emit32LE(sf.endOff)
+		rdata.Emit64LE(sf.saveRegsPacked)
+		rdata.Emit32LE(sf.ptrOffs.Len())
+		rdata.Emit32LE(fPtrOffRels[fi])
+		rdata.Emit32LE(trRel)
+		rdata.Emit32LE(0)
+		fi += 1
+	}
+
+	let nSites = stackSites.Len()
+	let sOrder: List[I64] = List[I64].WithCapacity(nSites)
+	let sKeys: List[I64] = List[I64].WithCapacity(nSites)
+	var si = 0
+	for si < nSites {
+		sOrder.Push(si)
+		sKeys.Push(stackSites[si].retOff)
+		si += 1
+	}
+	NatSortIndicesByKey(sOrder, sKeys)
+
+	if usePerFuncAggs {
+		let fEaRels: List[I64] = List[I64].WithCapacity(nFuncs)
+		let fEaCnts: List[I64] = List[I64].WithCapacity(nFuncs)
+		let emptyAggs: List[NatStackAggItem] = []
+		fi = 0
+		for fi < nFuncs {
+			let origIdx = fOrder[fi]
+			let aggs = if origIdx < stackFuncAggs.Len() {
+				stackFuncAggs[origIdx]
+			} else {
+				emptyAggs
+			}
+			fEaCnts.Push(aggs.Len())
+			if aggs.Len() > 0 {
+				rdata.AlignTo(4, 0)
+				fEaRels.Push(rdata.Len())
+				for ag in aggs {
+					rdata.Emit32LE(ag.off)
+					rdata.Emit32LE(fnAddrs.GetOr(ag.traceSym, 0))
+				}
+			} else {
+				fEaRels.Push(0)
+			}
+			fi += 1
+		}
+		rdata.AlignTo(8, 0)
+		rdataAddrs.Set("__lin_stack_sites", rdata.Len())
+		si = 0
+		for si < nSites {
+			let ss = stackSites[sOrder[si]]
+			let mappedFi = if ss.funcIdx >= 0 && ss.funcIdx < nFuncs {
+				fNewIdx[ss.funcIdx]
+			} else {
+				0
+			}
+			let eaCnt = if mappedFi >= 0 && mappedFi < fEaCnts.Len() {
+				fEaCnts[mappedFi]
+			} else {
+				0
+			}
+			let eaRel = if mappedFi >= 0 && mappedFi < fEaRels.Len() {
+				fEaRels[mappedFi]
+			} else {
+				0
+			}
+			rdata.Emit32LE(ss.retOff)
+			rdata.Emit32LE(mappedFi)
+			rdata.Emit32LE(ss.liveRegMask)
+			rdata.Emit16LE(0)
+			rdata.Emit16LE(eaCnt)
+			rdata.Emit32LE(0)
+			rdata.Emit32LE(eaRel)
+			si += 1
+		}
+	} else {
+		let sEpRels: List[I64] = List[I64].WithCapacity(nSites)
+		let sEaRels: List[I64] = List[I64].WithCapacity(nSites)
+		si = 0
+		for si < nSites {
+			let ss = stackSites[sOrder[si]]
+			if ss.extraPtrs.Len() > 0 {
+				rdata.AlignTo(4, 0)
+				sEpRels.Push(rdata.Len())
+				for off in ss.extraPtrs {
+					rdata.Emit32LE(off)
+				}
+			} else {
+				sEpRels.Push(0)
+			}
+			if ss.extraAggs.Len() > 0 {
+				rdata.AlignTo(4, 0)
+				sEaRels.Push(rdata.Len())
+				for ag in ss.extraAggs {
+					rdata.Emit32LE(ag.off)
+					rdata.Emit32LE(fnAddrs.GetOr(ag.traceSym, 0))
+				}
+			} else {
+				sEaRels.Push(0)
+			}
+			si += 1
+		}
+		rdata.AlignTo(8, 0)
+		rdataAddrs.Set("__lin_stack_sites", rdata.Len())
+		si = 0
+		for si < nSites {
+			let ss = stackSites[sOrder[si]]
+			let mappedFi = if ss.funcIdx >= 0 && ss.funcIdx < nFuncs {
+				fNewIdx[ss.funcIdx]
+			} else {
+				0
+			}
+			rdata.Emit32LE(ss.retOff)
+			rdata.Emit32LE(mappedFi)
+			rdata.Emit32LE(ss.liveRegMask)
+			rdata.Emit16LE(ss.extraPtrs.Len())
+			rdata.Emit16LE(ss.extraAggs.Len())
+			rdata.Emit32LE(sEpRels[si])
+			rdata.Emit32LE(sEaRels[si])
+			si += 1
+		}
+	}
+
+	rdata.AlignTo(8, 0)
+	rdataAddrs.Set("__lin_stack_func_count", rdata.Len())
+	rdata.Emit64LE(nFuncs)
+	rdataAddrs.Set("__lin_stack_site_count", rdata.Len())
+	rdata.Emit64LE(nSites)
+
+	let nDbg = debugFuncs.Len()
+	let dOrder: List[I64] = List[I64].WithCapacity(nDbg)
+	let dKeys: List[I64] = List[I64].WithCapacity(nDbg)
+	var di = 0
+	for di < nDbg {
+		dOrder.Push(di)
+		dKeys.Push(debugFuncs[di].startOff)
+		di += 1
+	}
+	NatSortIndicesByKey(dOrder, dKeys)
+	let dbgStrOffs: Map[String, I64] = [:]
+	let dNameRels: List[I64] = List[I64].WithCapacity(nDbg)
+	let dFileRels: List[I64] = List[I64].WithCapacity(nDbg)
+	di = 0
+	for di < nDbg {
+		let df = debugFuncs[dOrder[di]]
+		if df.name != "" {
+			if !dbgStrOffs.Has(df.name) {
+				dbgStrOffs.Set(df.name, rdata.Len())
+				rdata.EmitCStr(df.name)
+			}
+			dNameRels.Push(dbgStrOffs.GetOr(df.name, 0))
+		} else {
+			dNameRels.Push(0)
+		}
+		if df.file != "" {
+			if !dbgStrOffs.Has(df.file) {
+				dbgStrOffs.Set(df.file, rdata.Len())
+				rdata.EmitCStr(df.file)
+			}
+			dFileRels.Push(dbgStrOffs.GetOr(df.file, 0))
+		} else {
+			dFileRels.Push(0)
+		}
+		di += 1
+	}
+	rdata.AlignTo(8, 0)
+	rdataAddrs.Set("__lin_debug_funcs", rdata.Len())
+	di = 0
+	for di < nDbg {
+		let df = debugFuncs[dOrder[di]]
+		rdata.Emit32LE(df.startOff)
+		rdata.Emit32LE(df.endOff)
+		if dbgLineFirst {
+			rdata.Emit32LE(df.line)
+			rdata.Emit32LE(dNameRels[di])
+			rdata.Emit32LE(dFileRels[di])
+		} else {
+			rdata.Emit32LE(dNameRels[di])
+			rdata.Emit32LE(dFileRels[di])
+			rdata.Emit32LE(df.line)
+		}
+		rdata.Emit32LE(0)
+		di += 1
+	}
+	rdata.AlignTo(8, 0)
+	rdataAddrs.Set("__lin_debug_func_count", rdata.Len())
+	rdata.Emit64LE(nDbg)
+}

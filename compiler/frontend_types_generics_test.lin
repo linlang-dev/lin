@@ -1,0 +1,2926 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
+
+import core.ffi
+import diag
+import std.testing
+import std.alloc
+import std.fs
+import std.ffi as sffi
+import syntax
+import target
+import manifest
+import sem { BuildTypeEnv }
+import ir { LowerProgramToIR; ValidateIR }
+import backend
+import hot
+import tools
+import driver
+import cli { FormatTestTargetDisplay }
+
+@Test
+fun TestOpsWhereBoundsEqAndDynDowncastSemAndFmt(t: ^testing.Test) {
+	// 1. Format preserves where clauses cleanly
+	let rawFmt = """
+		fun Same[T](a: T, b: T) -> Bool where T: Eq & Hash {
+			a == b
+		}
+
+		"""
+	let formatted = tools.FormatSource(rawFmt)
+	t.Assert(formatted.Contains("fun Same[T](a: T, b: T) -> Bool where T: Eq & Hash"), "fmt where: " + formatted)
+
+	// 2. Operator & where bound diagnostics caught at semantic check
+	let badOpsSrc = """
+		struct OpaqueBox {
+			cb: () -> Unit
+		}
+
+		fun UnconstrainedEq[T](a: T, b: T) -> Bool {
+			a == b
+		}
+
+		fun NeedEq[T](a: T, b: T) -> Bool where T: Eq {
+			a == b
+		}
+
+		fun BadOps() {
+			let a = "hi" - 1
+			let b = !42
+			let c = ~true
+			let d = 1 == "hi"
+			let e = NeedEq(OpaqueBox{ cb: () => {} }, OpaqueBox{ cb: () => {} })
+			var x: I64 = 1
+			x = "bad"
+			_ = a
+			_ = b
+			_ = c
+			_ = d
+			_ = e
+		}
+		"""
+	let pr = syntax.ParseSource(badOpsSrc)
+	t.Equal(pr.errors.Len(), 0)
+	let atomicPr = syntax.ParseSource(fs.ReadText("core/atomic/atomic.lin").Ok() ?? "")
+	var atomicF = atomicPr.file
+	atomicF.modAlias = "atomic"
+	atomicF.pkgName = "core"
+	atomicF.sourcePath = "core/atomic/atomic.lin"
+	let files: List[syntax.FileNode] = []
+	files.Push(atomicF)
+	files.Push(pr.file)
+	let env = BuildTypeEnv(files)
+	env.CheckAll()
+	let sb = StringBuilder.New()
+	for er in env.errors {
+		sb.Append(er.FormatPlain() + "\n")
+	}
+	let errs = sb.Build()
+	t.Assert(errs.Contains(#"arithmetic operator "-""#), "bad sub: " + errs)
+	t.Assert(errs.Contains("logical not '!'"), "bad not: " + errs)
+	t.Assert(errs.Contains("bitwise not '~'"), "bad bitnot: " + errs)
+	t.Assert(errs.Contains(#"comparison operator "==""#), "bad eq types: " + errs)
+	t.Assert(errs.Contains("assignment type mismatch"), "bad assign: " + errs)
+	t.Assert(errs.Contains("does not implement Eq"), "unconstrained generic eq: " + errs)
+	t.Assert(errs.Contains("error[SEM061]"), "call-site unsatisfied where Eq: " + errs)
+
+	// 3. Single-occurrence rules for `def Target` (per file) and `def Target: Trait` (global)
+	let dupOnSrc = """
+		trait Marker {
+			fun Mark(self) -> I64
+		}
+
+		struct Boxed {
+			pub v: I64
+		}
+
+		def Boxed {
+			fun First(self) -> I64 { self.v }
+		}
+
+		def Boxed {
+			fun Second(self) -> I64 { self.v + 1 }
+		}
+
+		def Boxed: Marker {
+			fun Mark(self) -> I64 { 1 }
+		}
+
+		def Boxed: Marker {
+			fun Mark(self) -> I64 { 2 }
+		}
+		"""
+	let dupPr = syntax.ParseSource(dupOnSrc)
+	t.Equal(dupPr.errors.Len(), 0)
+	let dupFiles: List[syntax.FileNode] = []
+	dupFiles.Push(dupPr.file)
+	let dupEnv = BuildTypeEnv(dupFiles)
+	dupEnv.CheckAll()
+	var sem062Count = 0
+	for er in dupEnv.errors {
+		if er.Contains("SEM062") {
+			sem062Count += 1
+		}
+	}
+	t.Equal(sem062Count, 2)
+}
+
+@Test
+fun TestOptionalResultSugarSemFmtAndDiagnostics(t: ^testing.Test) {
+	// 1. Parser + fmt round-trip for ?T, ??T, T ! E, ?User ! Err, ?., ?[i], ?[a..b], ??, try, return expr
+	let rawFmt = """
+		fun F(a: ?*I64, b: ??I64) -> ?String ! I64 {
+			let x = try a
+			let y = b ?? return .Err(x)
+			.Ok(y?.ToString())
+		}
+
+		"""
+	let formatted = tools.FormatSource(rawFmt)
+	t.Assert(formatted.Contains("a: ?*I64"), "fmt ?*I64: " + formatted)
+	t.Assert(formatted.Contains("b: ??I64"), "fmt ??I64: " + formatted)
+	t.Assert(formatted.Contains("-> ?String ! I64"), "fmt ?T ! E: " + formatted)
+	t.Assert(formatted.Contains("try a"), "fmt try: " + formatted)
+	t.Assert(formatted.Contains("?? return .Err(x)"), "fmt ?? return: " + formatted)
+	t.Assert(formatted.Contains("y?.ToString()"), "fmt ?.: " + formatted)
+
+	// 2. Semantic diagnostics (SEM063, SEM064, SEM055)
+	let badSrc = """
+		struct Plain { pub v: I64 }
+		fun BadOpt(p: Plain, x: I64) -> ?I64 {
+			let a = p?.v
+			let b = x?[0]
+			let c = x ?? 1
+			let d = try x
+			_ = .(a, b, c, d)
+			.None
+		}
+		fun BadTryMismatch(r: I64 ! Bool) -> I64 ! String {
+			let v = try r
+			.Ok(v)
+		}
+		fun BadTryInDefer(x: ?I64) -> ?I64 {
+			defer {
+				_ = try x
+			}
+			x
+		}
+		"""
+	let pr = syntax.ParseSource(badSrc)
+	t.Equal(pr.errors.Len(), 0)
+	let atomicPr = syntax.ParseSource(fs.ReadText("core/atomic/atomic.lin").Ok() ?? "")
+	var atomicF = atomicPr.file
+	atomicF.modAlias = "atomic"
+	atomicF.pkgName = "core"
+	atomicF.sourcePath = "core/atomic/atomic.lin"
+	let files: List[syntax.FileNode] = []
+	files.Push(atomicF)
+	files.Push(pr.file)
+	let env = BuildTypeEnv(files)
+	env.CheckAll()
+	let sb = StringBuilder.New()
+	for er in env.errors {
+		sb.Append(er.FormatPlain() + "\n")
+	}
+	let errs = sb.Build()
+	t.Assert(errs.Contains("error[SEM063]"), "expected SEM063: " + errs)
+	t.Assert(errs.Contains("error[SEM064]"), "expected SEM064: " + errs)
+	t.Assert(errs.Contains("error[SEM055]"), "expected SEM055: " + errs)
+}
+
+@Test
+fun TestBatch2GenericsTraitsFuncVarOpsAndEnumIntSemFmt(t: ^testing.Test) {
+	// 1. Valid Batch 2A + 2B + 2C formatting and semantic acceptance
+	let okSrc = """
+		@ReprC
+		enum(U16) FilePerm {
+			Read = 1 << 0
+			Write = 1 << 1
+			Auto
+		}
+
+		struct RecNode[T] {
+			pub val: T
+			pub next: ?*RecNode[T]
+		}
+
+		trait Combiner[U] {
+			fun Combine(self, other: U) -> U
+			fun CombineTwice(self, other: U) -> U {
+				self.Combine(other)
+			}
+		}
+
+		struct Acc {
+			pub base: I64
+		}
+
+		def[T] RecNode[T] {
+			fun CastWith[R](self, f: (T) -> R) -> R {
+				f(self.val)
+			}
+		}
+
+		def Acc: Combiner[I64] {
+			fun Combine(self, other: I64) -> I64 {
+				self.base + other
+			}
+		}
+
+		def Acc: Ord {
+			fun Cmp(self, other: Self) -> Ordering {
+				if self.base < other.base { return .Less }
+				if self.base > other.base { return .Greater }
+				.Equal
+			}
+		}
+
+		def Acc: Add {
+			fun Add(self, other: Self) -> Self {
+				Acc{ base: self.base + other.base }
+			}
+		}
+
+		def Acc: Neg {
+			fun Neg(self) -> Self {
+				Acc{ base: -self.base }
+			}
+		}
+
+		fun IdFn[T](x: T) -> T { x }
+
+		fun RunMut(var n: I64, cb: (var I64) -> Unit) {
+			cb(var n)
+		}
+
+		fun MaxByOrd[T](a: T, b: T) -> T where T: Ord {
+			if a > b { a } else { b }
+		}
+
+		fun TestAll(var v: I64) -> Bool {
+			let idI64: (I64) -> I64 = IdFn[I64]
+			_ = idI64(7)
+			let a1 = Acc{ base: 10 }
+			let a2 = Acc{ base: 20 }
+			var a3 = a1 + a2
+			a3 += -a1
+			_ = a3.CombineTwice(5)
+			let m = MaxByOrd(a1, a2)
+			_ = m < a2
+			let rn = RecNode[I64]{ val: v; next: .None }
+			_ = rn.CastWith[I64] { x => x + 1 }
+			var mutN = v
+			RunMut(var mutN) { var x => x += 3 }
+			let perm = FilePerm.Auto
+			let raw = perm as U16
+			let back = FilePerm.FromRaw(raw)
+			_ = back
+			true
+		}
+		"""
+	let okPr = syntax.ParseSource(okSrc)
+	let okPrSb = StringBuilder.New()
+	for er in okPr.errors {
+		okPrSb.Append(er.FormatPlain() + "\n")
+	}
+	t.Assert(okPr.errors.Len() == 0, okPrSb.Build())
+	let okFiles: List[syntax.FileNode] = []
+	okFiles.Push(okPr.file)
+	let okEnv = BuildTypeEnv(okFiles)
+	okEnv.CheckAll()
+	let okSb = StringBuilder.New()
+	for er in okEnv.errors {
+		okSb.Append(er.FormatPlain() + "\n")
+	}
+	t.Assert(okEnv.errors.Len() == 0, okSb.Build())
+
+	let formatted = tools.FormatSource(okSrc)
+	t.Assert(formatted.Contains("enum(U16) FilePerm {"))
+	t.Assert(formatted.Contains("Write = 1 << 1"))
+	t.Assert(formatted.Contains("cb: (var I64) -> Unit"))
+	t.Equal(tools.FormatSource(formatted), formatted)
+
+	// 2. Reject `where` on struct/enum at parse time
+	let badWhereStruct = syntax.ParseSource("struct BadBox[T] where T: Eq { v: T }\n")
+	t.Assert(badWhereStruct.errors.Len() > 0, "expected parse error for where on struct")
+	let badWhereEnum = syntax.ParseSource("enum BadOpt[T] where T: Eq { Some(T); None }\n")
+	t.Assert(badWhereEnum.errors.Len() > 0, "expected parse error for where on enum")
+
+	// 3. Semantic diagnostics: SEM073 (missing/mismatch trait impl), SEM074 (var capture), SEM056/SEM010 (Func var), SEM050 (dyn Ord / raw cast to enum), SEM042 (@ReprC non-Int enum), SEM075 (bad enum(Int))
+	let badSrc = """
+		trait TwoMethods {
+			fun ReqA(self) -> I64
+			fun ReqB(self, x: String) -> Bool
+		}
+
+		struct MissingImpl { x: I64 }
+		def MissingImpl: TwoMethods {
+			fun ReqA(self) -> I64 { self.x }
+		}
+
+		struct WrongSig { x: I64 }
+		def WrongSig: TwoMethods {
+			fun ReqA(var self) -> I64 { self.x }
+			fun ReqB(self, x: I64) -> Bool { true }
+		}
+
+		struct DummyOrd { v: I64 }
+		def DummyOrd: Ord {
+			fun Cmp(self, other: Self) -> Ordering { .Equal }
+		}
+
+		@ReprC
+		enum NotBacked { A; B }
+
+		enum(U8) BadDiscs {
+			TooBig = 300
+			DupA = 1
+			DupB = 1
+		}
+
+		fun BadClosuresAndCasts(var p: I64) {
+			let cap = () => p + 1
+			_ = cap
+			let fVar: (var I64) -> Unit = (x) => {}
+			_ = fVar
+			var loc = 1
+			let fMut: (var I64) -> Unit = (var x) => { x += 1 }
+			fMut(loc)
+			let o = DummyOrd{ v: 1 }
+			let d = o as dyn Ord
+			_ = d
+			let badCast = 1 as BadDiscs
+			_ = badCast
+		}
+		"""
+	let badPr = syntax.ParseSource(badSrc)
+	let badPrSb = StringBuilder.New()
+	for er in badPr.errors {
+		badPrSb.Append(er.FormatPlain() + "\n")
+	}
+	t.Assert(badPr.errors.Len() == 0, badPrSb.Build())
+	let badFiles: List[syntax.FileNode] = []
+	badFiles.Push(badPr.file)
+	let badEnv = BuildTypeEnv(badFiles)
+	badEnv.CheckAll()
+	let errSb = StringBuilder.New()
+	for er in badEnv.errors {
+		errSb.Append(er.FormatPlain() + "\n")
+	}
+	let errs = errSb.Build()
+	t.Assert(errs.Contains("error[SEM073]"), "expected SEM073: " + errs)
+	t.Assert(errs.Contains("error[SEM074]"), "expected SEM074: " + errs)
+	t.Assert(errs.Contains("error[SEM056]"), "expected SEM056: " + errs)
+	t.Assert(errs.Contains("error[SEM010]"), "expected SEM010: " + errs)
+	t.Assert(errs.Contains("error[SEM050]"), "expected SEM050: " + errs)
+	t.Assert(errs.Contains("error[SEM042]"), "expected SEM042: " + errs)
+	t.Assert(errs.Contains("error[SEM075]"), "expected SEM075: " + errs)
+}
+
+@Test
+fun TestBatch4AHashSortMutSeqAndPreludeSemFmt(t: ^testing.Test) {
+	let okSrc = """
+		struct HashKey4A {
+			pub tag: String
+			pub id: I64
+		}
+		def HashKey4A: Eq {
+			pub fun Eq(self, other: HashKey4A) -> Bool {
+				self.tag == other.tag && self.id == other.id
+			}
+		}
+		def HashKey4A: Hash {
+			pub fun Hash(self) -> U64 {
+				(self.id as U64) ^ (self.tag.Len() as U64)
+			}
+		}
+		struct Score4A {
+			pub val: I64
+		}
+		def Score4A: Ord {
+			pub fun Cmp(self, other: Score4A) -> Ordering {
+				if self.val < other.val { return .Less }
+				if self.val > other.val { return .Greater }
+				.Equal
+			}
+		}
+		fun UseAll4A(var xs: List[Score4A], mp: Map[HashKey4A, I32], text: String) -> I64 {
+			xs.Sort()
+			let gotOpt = xs.Get(0)
+			_ = gotOpt
+			xs.Set(0, Score4A{ val: 9 })
+			xs.Swap(0, 0)
+			xs.UpdateAt(0, (var s) => { s.val += 1 })
+			let keys = mp.Keys()
+			let vals = mp.Values()
+			_ = vals
+			let _sum = xs.Seq().Map[I64]((s) => s.val).Filter((v) => v > 0).Take(2).Skip(0).Fold[I64](0, (a, b) => a + b)
+			let _set = xs.Seq().Map[I64]((s) => s.val).ToSet()
+			let _enum = xs.Enumerate().ToList()
+			let _chars = text.Chars().ToList()
+			let _sub = xs.SubMut(0, xs.Len())
+			var arr: Array[I64, 3] = [3, 1, 2]
+			keys.Len() + arr[0]
+		}
+		"""
+	let okPr = syntax.ParseSource(okSrc)
+	t.Assert(okPr.errors.Len() == 0, "Batch 4A okSrc parse errors")
+	let okFiles: List[syntax.FileNode] = []
+	okFiles.Push(okPr.file)
+	let okEnv = BuildTypeEnv(okFiles)
+	okEnv.CheckAll()
+	let okErrSb = StringBuilder.New()
+	for er in okEnv.errors {
+		okErrSb.Append(er.FormatPlain() + "\n")
+	}
+	t.Equal(okEnv.errors.Len(), 0, "Batch 4A okSrc sem errors: " + okErrSb.Build())
+
+	let badSrc = """
+		struct NoHashOrOrd4A {
+			pub items: List[I64]
+		}
+		fun BadContainers4A() {
+			let m1 = Map[NoHashOrOrd4A, I64].New()
+			_ = m1
+			let s1 = Set[NoHashOrOrd4A].New()
+			_ = s1
+			let xs = List[NoHashOrOrd4A].New()
+			xs.Sort()
+			let seq = xs.Seq()
+			_ = seq.ToSet()
+			let arr: Array[I64, 2] = [1, 2]
+			arr.Set(0, 9)
+		}
+		"""
+	let badPr = syntax.ParseSource(badSrc)
+	t.Assert(badPr.errors.Len() == 0)
+	let badFiles: List[syntax.FileNode] = []
+	badFiles.Push(badPr.file)
+	let badEnv = BuildTypeEnv(badFiles)
+	badEnv.CheckAll()
+	let badSb = StringBuilder.New()
+	for er in badEnv.errors {
+		badSb.Append(er.FormatPlain() + "\n")
+	}
+	let badErrs = badSb.Build()
+	t.Assert(badErrs.Contains("error[SEM010]"), "expected SEM010 for non-Hash/non-Ord: " + badErrs)
+	t.Assert(badErrs.Contains("error[SEM061]"), "expected SEM061 for Seq[NoHash].ToSet: " + badErrs)
+	t.Assert(badErrs.Contains("error[SEM016]"), "expected SEM016 for immutable Array.Set: " + badErrs)
+}
+
+@Test
+fun MultiTraitDefSupertraitsAndWhereAmpersandSemFmt(t: ^testing.Test) {
+	// 1. Format preserves trait inheritance, multi-trait def, and `where T: A & B`
+	let fmtSrc = """
+		trait Base {
+			fun Id(self) -> I64
+		}
+		trait Mid: Base {
+			fun Tag(self) -> String
+		}
+		trait Sub[T]: Mid, Iter[T] where T: Eq & Hash {
+			fun Extra(self) -> T
+		}
+		struct Node { id: I64 }
+		def Node: Base, Mid {
+			fun Id(self) -> I64 { self.id }
+			fun Tag(self) -> String { "node" }
+		}
+		"""
+	let fmted = tools.FormatSource(fmtSrc)
+	t.Assert(fmted.Contains("trait Mid: Base {"), "fmt supertrait: " + fmted)
+	t.Assert(
+		fmted.Contains("trait Sub[T]: Mid, Iter[T] where T: Eq & Hash {"),
+		"fmt generic supertrait + where &: " + fmted
+	)
+	t.Assert(fmted.Contains("def Node: Base, Mid {"), "fmt multi-trait def: " + fmted)
+
+	// Old `+` separator in where clause is rejected cleanly
+	let oldPlus = syntax.ParseSource("fun Old[T](a: T) -> Bool where T: Eq + Hash { true }\n")
+	t.Assert(oldPlus.errors.Len() > 0, "expected parse error for deprecated '+' in where clause")
+
+	// 2. Semantic check: transitive bounds (`Ord: Eq`, `Sub: Mid: Base`), `dyn Sub` inherited call & vtable C
+	let goodSrc = """
+		trait Named {
+			fun Name(self) -> String
+		}
+		trait Tagged {
+			fun Tag(self) -> String
+		}
+		trait Card: Named, Tagged {
+			fun Title(self) -> String {
+				"[" + self.Tag() + "] " + self.Name()
+			}
+		}
+		trait PrintableOrd: Ord {
+			fun Label(self) -> String
+		}
+		struct User {
+			pub name: String
+			pub rank: I64
+		}
+		def User: Named, Tagged, Card {
+			pub fun Name(self) -> String { self.name }
+			pub fun Tag(self) -> String { "user" }
+		}
+		struct Box[T] {
+			val: T
+		}
+		def[T] Box[T]: Named, Tagged {
+			fun Name(self) -> String { "box" }
+			fun Tag(self) -> String { "gen" }
+		}
+		fun UseOrdEq[T](a: T, b: T) -> Bool where T: Ord {
+			a == b || a < b
+		}
+		fun UseWhereAmp[T](a: T, b: T) -> Bool where T: Named & Eq {
+			a == b && a.Name().Len() > 0
+		}
+		fun UseCardBound[T](x: T) -> String where T: Card {
+			x.Name() + ":" + x.Tag() + ":" + x.Title()
+		}
+		fun UseDynCard(u: User) -> String {
+			let d = u as dyn Card
+			d.Name() + "|" + d.Title()
+		}
+		fun Main() {
+			let u = User{ name: "lin"; rank: 1 }
+			let b = Box[I64]{ val: 7 }
+			_ = UseOrdEq(1, 2)
+			_ = UseWhereAmp(u, u)
+			_ = UseCardBound(u)
+			_ = UseDynCard(u)
+			_ = b.Name()
+		}
+		"""
+	let goodPr = syntax.ParseSource(goodSrc)
+	t.Equal(goodPr.errors.Len(), 0)
+	let goodFiles: List[syntax.FileNode] = []
+	goodFiles.Push(goodPr.file)
+	let goodEnv = BuildTypeEnv(goodFiles)
+	goodEnv.CheckAll()
+	t.Equal(goodEnv.errors.Len(), 0)
+	let goodIr = LowerProgramToIR(goodFiles, false, false, "", false)
+	t.Equal(goodIr.errors.Len(), 0)
+	t.Assert(goodIr.vtableByKey.Has("Card::User"), "expected flattened dyn Card vtable in IR")
+
+	// 3. Diagnostics: cycle, missing supertrait impl, duplicate trait in def, dyn Self via supertrait
+	let badSrc = """
+		trait CycA: CycB {
+			fun A(self) -> I64
+		}
+		trait CycB: CycA {
+			fun B(self) -> I64
+		}
+		trait GenCycA[T]: GenCycB[T] {
+			fun Ga(self) -> T
+		}
+		trait GenCycB[T]: GenCycA[T] {
+			fun Gb(self) -> T
+		}
+		trait NeedNamed {
+			fun Name(self) -> String
+		}
+		trait SubCard: NeedNamed {
+			fun Sub(self) -> I64
+		}
+		struct MissingSuper { v: I64 }
+		def MissingSuper: SubCard {
+			fun Sub(self) -> I64 { self.v }
+		}
+		trait DupA { fun Fa(self) -> I64 }
+		trait DupB { fun Fb(self) -> I64 }
+		struct DupTarget { x: I64 }
+		def DupTarget: DupA, DupA {
+			fun Fa(self) -> I64 { self.x }
+		}
+		def DupTarget: DupB {}
+		def DupTarget: DupB {
+			fun Fb(self) -> I64 { self.x }
+		}
+		trait SuperEq: Eq {
+			fun Mark(self) -> I64
+		}
+		struct FooEq { v: I64 }
+		def FooEq: SuperEq {
+			fun Mark(self) -> I64 { self.v }
+		}
+		fun BadDyn(f: FooEq) {
+			let d = f as dyn SuperEq
+			_ = d
+		}
+		"""
+	let badPr = syntax.ParseSource(badSrc)
+	t.Equal(badPr.errors.Len(), 0)
+	let badFiles: List[syntax.FileNode] = []
+	badFiles.Push(badPr.file)
+	let badEnv = BuildTypeEnv(badFiles)
+	badEnv.CheckAll()
+	let badSb = StringBuilder.New()
+	for er in badEnv.errors {
+		badSb.Append(er.FormatPlain() + "\n")
+	}
+	let badErrs = badSb.Build()
+	t.Assert(badErrs.Contains("cyclic inheritance"), "expected supertrait cycle error: " + badErrs)
+	t.Assert(badErrs.Contains("must also implement supertrait"), "expected missing supertrait error: " + badErrs)
+	t.Assert(badErrs.Contains("error[SEM062]"), "expected SEM062 duplicate trait in multi/split def: " + badErrs)
+	t.Assert(badErrs.Contains("error[SEM050]"), "expected SEM050 for dyn SuperEq inheriting Self-taking Eq: " + badErrs)
+}
+
+@Test
+fun TestStdAndRuntimeOverrideResolution(t: ^testing.Test) {
+	t.Assert(driver.FindPureRuntimeDir("runtime") == "runtime", "expected runtime -> runtime")
+
+	let dir = t.TempDir()
+	let customStd = dir + "/alt_std"
+	_ = fs.EnsureDir(customStd)
+	_ = fs.EnsureDir(customStd + "/demo")
+	_ = fs.WriteText(customStd + "/demo/demo.lin", "pub fun CustomMagic() -> I64 { 4242 }\n")
+	let entryFile = dir + "/app.lin"
+	_ = fs.WriteText(entryFile, "import std.demo\nfun Main() -> I64 { demo.CustomMagic() }\n")
+
+	let files = driver.LoadAndParseEntryWithStd(entryFile, dir, [:], false, customStd)
+	let env = BuildTypeEnv(files)
+	env.CheckAll()
+	t.Assert(env.errors.Len() == 0, "expected custom --std override to typecheck cleanly")
+
+	_ = fs.Remove(entryFile)
+	_ = fs.Remove(customStd + "/demo/demo.lin")
+
+	// Ordinary user/library project with local core/ and std/ folders must NOT hijack `import std.*` / `import core.*`
+	let appDir = dir + "/user_app"
+	_ = fs.EnsureDir(appDir + "/std/time")
+	_ = fs.EnsureDir(appDir + "/core/math")
+	_ = fs.WriteText(appDir + "/std/time/time.lin", "pub fun Hijacked() -> I64 { -1 }\n")
+	_ = fs.WriteText(appDir + "/core/math/math.lin", "pub fun Hijacked() -> I64 { -1 }\n")
+	let appEntry = appDir + "/main.lin"
+	_ = fs.WriteText(appEntry, """
+		import std.time
+		import core.math
+		fun Main() -> I64 { _ = time.NowNanos(); math.AbsI64(-7) }
+
+		""")
+	let appFiles = driver.LoadAndParseEntryWithStd(appEntry, appDir, [:], false, "")
+	let appEnv = BuildTypeEnv(appFiles)
+	appEnv.CheckAll()
+	t.Assert(appEnv.errors.Len() == 0, "user project local std/ and core/ folders must not hijack std.time / core.math")
+}
+
+@Test
+fun TestPackageBoundaryAndPrefixDepsVisibility(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let pkgA = dir + "/pkga"
+	let pkgASub = pkgA + "/sub"
+	let pkgB = dir + "/pkgb"
+	_ = fs.EnsureDir(pkgA)
+	_ = fs.EnsureDir(pkgASub)
+	_ = fs.EnsureDir(pkgB)
+
+	_ = fs.WriteText(pkgA + "/lin.toml", #"[package]\#nname = "pkga"\#nversion = "0.1.0"\#nentry = "."\#n"#)
+	_ = fs.WriteText(pkgASub + "/sub.lin", "internal fun Secret() -> I64 { 7 }\npub fun PubVal() -> I64 { 42 }\n")
+	_ = fs.WriteText(pkgA + "/main.lin", "import pkga.sub\nfun Main() -> I64 { sub.Secret() + sub.PubVal() }\n")
+
+	_ = fs.WriteText(pkgB + "/lin.toml", """
+		[package]
+		name = "pkgb"
+		version = "0.1.0"
+		entry = "."
+
+		[dependencies]
+		pkga = { path = "../pkga" }
+
+		""")
+	_ = fs.WriteText(pkgB + "/ok.lin", "import pkga.sub\nfun UsePub() -> I64 { sub.PubVal() }\n")
+	_ = fs.WriteText(pkgB + "/bad.lin", "import pkga.sub\nfun UsePriv() -> I64 { sub.Secret() }\n")
+
+	let samePkgFiles = driver.LoadAndParseEntryWithStd(pkgA + "/main.lin", pkgA, [:], false, "")
+	let sameEnv = BuildTypeEnv(samePkgFiles)
+	sameEnv.CheckAll()
+	t.Assert(sameEnv.errors.Len() == 0, "expected same-package internal access to succeed")
+
+	let crossOkFiles = driver.LoadAndParseEntryWithStd(pkgB + "/ok.lin", pkgB, [:], false, "")
+	let crossOkEnv = BuildTypeEnv(crossOkFiles)
+	crossOkEnv.CheckAll()
+	t.Assert(crossOkEnv.errors.Len() == 0, "expected cross-package pub access via prefix dep to succeed")
+
+	let crossBadFiles = driver.LoadAndParseEntryWithStd(pkgB + "/bad.lin", pkgB, [:], false, "")
+	let crossBadEnv = BuildTypeEnv(crossBadFiles)
+	crossBadEnv.CheckAll()
+	var hasSem031 = false
+	for err in crossBadEnv.errors {
+		if err.Contains("SEM031") {
+			hasSem031 = true
+		}
+	}
+	t.Assert(hasSem031, "expected SEM031 for cross-package internal access")
+
+	_ = fs.Remove(pkgA + "/lin.toml")
+	_ = fs.Remove(pkgASub + "/sub.lin")
+	_ = fs.Remove(pkgA + "/main.lin")
+	_ = fs.Remove(pkgB + "/lin.toml")
+	_ = fs.Remove(pkgB + "/ok.lin")
+	_ = fs.Remove(pkgB + "/bad.lin")
+}
+
+@Test
+fun TestIntrinsicAndNonConstructibleStructLitChecks(t: ^testing.Test) {
+	// 1. Built-in / @Intrinsic types and undefined types must not be constructed via StructLit
+	let badLitSrc = """
+		fun Main() {
+			let a = I64{}
+			let b = String{}
+			let c = List[I64]{}
+			let d = NoSuchStruct{}
+			_ = a; _ = b; _ = c; _ = d
+		}
+		"""
+	let pr1 = syntax.ParseSource(badLitSrc)
+	t.Equal(pr1.errors.Len(), 0)
+	let env1 = BuildTypeEnv([pr1.file])
+	env1.CheckAll()
+	let sb1 = StringBuilder.New()
+	for e in env1.errors {
+		sb1.Append(e.FormatPlain() + "\n")
+	}
+	let errs1 = sb1.Build()
+	t.Assert(errs1.Contains(#"type "I64" is not a constructible struct"#), "expected I64{} error: " + errs1)
+	t.Assert(errs1.Contains(#"type "String" is not a constructible struct"#), "expected String{} error: " + errs1)
+	t.Assert(errs1.Contains(#"type "List[I64]" is not a constructible struct"#), "expected List[I64]{} error: " + errs1)
+	t.Assert(
+		errs1.Contains(#"type "NoSuchStruct" is not a constructible struct"#),
+		"expected NoSuchStruct{} error: " + errs1
+	)
+
+	// 2. @Intrinsic in user code (struct, enum, fun, method) must report SEM078
+	let badIntrSrc = """
+		@Intrinsic
+		pub struct FakePrim {}
+
+		@Intrinsic
+		pub enum FakeEnum { A }
+
+		@Intrinsic
+		pub fun FakeFn() -> I64 { 0 }
+
+		struct Normal {}
+		def Normal {
+			@Intrinsic
+			pub fun FakeMeth(self) -> I64 { 0 }
+		}
+		"""
+	let pr2 = syntax.ParseSource(badIntrSrc)
+	t.Equal(pr2.errors.Len(), 0)
+	let env2 = BuildTypeEnv([pr2.file])
+	env2.CheckAll()
+	var sem078Cnt = 0
+	for e in env2.errors {
+		if e.Contains("error[SEM078]") {
+			sem078Cnt += 1
+		}
+	}
+	t.Equal(sem078Cnt, 4, "expected 4 SEM078 errors for user @Intrinsic struct/enum/fun/method")
+}
+
+@Test
+fun TestStructEnumLitAndUndefinedTypeChecks(t: ^testing.Test) {
+	let src = """
+		struct Pt {
+			pub x: I64
+			pub y: I64
+			pub z: I64 = 0
+		}
+
+		enum Shape {
+			UnitVar
+			Rect { w: I64; h: I64 }
+		}
+
+		struct BadFieldStruct {
+			pub f: MissingFieldType
+		}
+
+		fun BadSig(a: MissingParamType) -> MissingRetType {
+			_ = a
+			let p1 = Pt{ x: 1; typo: 2; y: 3 }
+			let p2 = Pt{ x: 1; x: 2; y: 3 }
+			let p3 = Pt{ x: 1 }
+			let s1 = NoEnum.A{ w: 1 }
+			let s2 = Shape.NoVar{ w: 1 }
+			let s3 = Shape.UnitVar{ w: 1 }
+			let s4 = Shape.Rect{ w: 1; extra: 2; h: 3 }
+			let s5 = Shape.Rect{ w: 1; w: 2; h: 3 }
+			let s6 = Shape.Rect{ w: 1 }
+			let s7 = Shape.Rect{ w: "bad"; h: 2 }
+			let g: MissingLocalType = 0
+			_ = p1; _ = p2; _ = p3; _ = s1; _ = s2; _ = s3; _ = s4; _ = s5; _ = s6; _ = s7; _ = g
+		}
+		"""
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0)
+	let env = BuildTypeEnv([pr.file])
+	env.CheckAll()
+	let sb = StringBuilder.New()
+	for e in env.errors {
+		sb.Append(e.FormatPlain() + "\n")
+	}
+	let errs = sb.Build()
+	t.Assert(errs.Contains(#"struct "Pt" has no field "typo""#), "expected unknown struct field error: " + errs)
+	t.Assert(
+		errs.Contains(#"duplicate field initializer "x" in struct "Pt""#),
+		"expected dup struct field error: " + errs
+	)
+	t.Assert(
+		errs.Contains(#"struct "Pt" is missing required field "y""#),
+		"expected missing struct field error: " + errs
+	)
+	t.Assert(errs.Contains(#"undefined enum or struct "NoEnum""#), "expected unknown enum error: " + errs)
+	t.Assert(errs.Contains(#"enum "Shape" has no variant "NoVar""#), "expected unknown variant error: " + errs)
+	t.Assert(
+		errs.Contains(#"enum variant "Shape.UnitVar" is not a named-field variant"#),
+		"expected non-named variant error: " + errs
+	)
+	t.Assert(
+		errs.Contains(#"enum variant "Shape.Rect" has no field "extra""#),
+		"expected unknown variant field error: " + errs
+	)
+	t.Assert(
+		errs.Contains(#"duplicate field initializer "w" in enum variant "Shape.Rect""#),
+		"expected dup variant field error: " + errs
+	)
+	t.Assert(
+		errs.Contains(#"enum variant "Shape.Rect" is missing required field "h""#),
+		"expected missing variant field error: " + errs
+	)
+	t.Assert(errs.Contains(#"enum variant field "w" type mismatch"#), "expected variant field type error: " + errs)
+	t.Assert(
+		errs.Contains(#"undefined type "MissingFieldType""#),
+		"expected undefined struct field type error: " + errs
+	)
+	t.Assert(errs.Contains(#"undefined type "MissingParamType""#), "expected undefined param type error: " + errs)
+	t.Assert(errs.Contains(#"undefined type "MissingRetType""#), "expected undefined ret type error: " + errs)
+	t.Assert(errs.Contains(#"undefined type "MissingLocalType""#), "expected undefined local type error: " + errs)
+}
+
+@Test
+fun TestInlineAndDeprecatedAttributes(t: ^testing.Test) {
+	let src = """
+		@Deprecated("use NewPoint instead")
+		struct OldPoint {
+			pub x: I64
+		}
+
+		@Deprecated("use NewAdd instead")
+		fun OldAdd(a: I64, b: I64) -> I64 {
+			a + b
+		}
+
+		@Inline(false)
+		fun NeverInlineLeaf(x: I64) -> I64 {
+			x + 1
+		}
+
+		@Inline
+		fun ForceInlineLeaf(x: I64) -> I64 {
+			x + 2
+		}
+
+		pub fun Main() -> I64 {
+			let p = OldPoint{ x: 10 }
+			let r1 = OldAdd(p.x, 5)
+			let r2 = NeverInlineLeaf(r1)
+			ForceInlineLeaf(r2)
+		}
+		"""
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0)
+	let env = sem.BuildTypeEnv([pr.file])
+	env.CheckAll()
+	t.Equal(env.errors.Len(), 0)
+	var hasOldPointWarn = false
+	var hasOldAddWarn = false
+	for w in env.warnings {
+		if w.Contains("WARN003") && w.Contains("OldPoint") && w.Contains("use NewPoint instead") {
+			hasOldPointWarn = true
+		}
+		if w.Contains("WARN003") && w.Contains("OldAdd") && w.Contains("use NewAdd instead") {
+			hasOldAddWarn = true
+		}
+	}
+	t.Assert(hasOldPointWarn, "expected WARN003 for deprecated struct OldPoint")
+	t.Assert(hasOldAddWarn, "expected WARN003 for deprecated function OldAdd")
+
+	let irProg = LowerProgramToIR([pr.file], false, false, "", false)
+	t.Equal(irProg.errors.Len(), 0)
+	var mainCallsNever = false
+	var mainCallsForce = false
+	var sawNeverHint = false
+	var sawForceHint = false
+	for fn in irProg.funcs {
+		if fn.linName == "NeverInlineLeaf" {
+			t.Equal(fn.inlineHint, -1)
+			sawNeverHint = true
+		}
+		if fn.linName == "ForceInlineLeaf" {
+			t.Equal(fn.inlineHint, 1)
+			sawForceHint = true
+		}
+		if fn.isEntryMain {
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.CallDirect(_, sym, _, _, _) => {
+							if sym.Contains("NeverInlineLeaf") {
+								mainCallsNever = true
+							}
+							if sym.Contains("ForceInlineLeaf") {
+								mainCallsForce = true
+							}
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+	}
+	t.Assert(sawNeverHint && sawForceHint, "expected IR funcs for NeverInlineLeaf and ForceInlineLeaf")
+	t.Assert(mainCallsNever, "@Inline(false) function must not be inlined into Main")
+	t.Assert(!mainCallsForce, "@Inline function must be inlined into Main")
+}
+
+@Test
+fun TestOffsetOfSemanticDiagnostics(t: ^testing.Test) {
+	let badFieldSrc = #"struct Pos { x: I32; y: I64 }\#npub fun Main() -> I64 { OffsetOf[Pos]("z") }"#
+	let pr1 = syntax.ParseSource(badFieldSrc)
+	t.Equal(pr1.errors.Len(), 0)
+	let env1 = BuildTypeEnv([pr1.file])
+	env1.CheckAll()
+	var sawMissingField = false
+	for er in env1.errors {
+		if er.Contains("SEM010") && er.Contains("z") {
+			sawMissingField = true
+		}
+	}
+	t.Assert(sawMissingField, "OffsetOf must reject unknown struct field")
+
+	let badTypeSrc = #"pub fun Main() -> I64 { OffsetOf[I64]("x") }"#
+	let pr2 = syntax.ParseSource(badTypeSrc)
+	t.Equal(pr2.errors.Len(), 0)
+	let env2 = BuildTypeEnv([pr2.file])
+	env2.CheckAll()
+	var sawNonStruct = false
+	for er in env2.errors {
+		if er.Contains("SEM010") && er.Contains("struct") {
+			sawNonStruct = true
+		}
+	}
+	t.Assert(sawNonStruct, "OffsetOf must reject non-struct type argument")
+
+	let badArgSrc = """
+		struct Pos { x: I32 }
+		pub fun Main() -> I64 {
+			let f = "x"
+			OffsetOf[Pos](f)
+		}
+		"""
+	let pr3 = syntax.ParseSource(badArgSrc)
+	t.Equal(pr3.errors.Len(), 0)
+	let env3 = BuildTypeEnv([pr3.file])
+	env3.CheckAll()
+	var sawNonLit = false
+	for er in env3.errors {
+		if er.Contains("SEM010") && er.Contains("literal") {
+			sawNonLit = true
+		}
+	}
+	t.Assert(sawNonLit, "OffsetOf must reject non-literal field name")
+}
+
+@When(BuildTarget.OS == .Windows && BuildTarget.ARCH == .X86_64) {
+	@Extern("LoadLibraryA")
+	fun win_test_load_library(name: *ffi.CChar) -> USize
+
+	@Extern("GetProcAddress")
+	fun win_test_get_proc(modHandle: USize, name: *ffi.CChar) -> USize
+
+	@Extern("FreeLibrary")
+	fun win_test_free_library(modHandle: USize) -> I32
+
+	@Test
+	fun TestWindowsDllHostInteropLifecycle(t: ^testing.Test) {
+		let tmpDir = ".lin/tmp/dll_host_interop_test"
+		_ = fs.EnsureDir(tmpDir)
+		let srcPath = tmpDir + "/guest.lin"
+		let outDll = tmpDir + "/guest_host_test.dll"
+		let dllSrc = """
+			import core.ffi
+			import std.ffi as sffi
+			import std.runtime
+
+			struct GuestNode {
+				val: I64
+				tag: String
+			}
+
+			@Export("guest_create")
+			pub fun GuestCreate(v: I64) -> U64 {
+				let n = box GuestNode{ val: v; tag: "dll-node" }
+				sffi.GcHandle.New(n).ToRaw()
+			}
+
+			@Export("guest_read")
+			pub fun GuestRead(raw: U64) -> I64 {
+				runtime.GcCollect()
+				match sffi.GcHandle.FromRaw(raw).Get[GuestNode]() {
+					.Some(n) => n.val + n.tag.Len()
+					.None => -1
+				}
+			}
+
+			@Export("guest_free")
+			pub fun GuestFree(raw: U64) -> I64 {
+				if sffi.GcHandle.FromRaw(raw).Free() { 1 } else { 0 }
+			}
+
+			@Export("guest_safe_div")
+			pub fun GuestSafeDiv(a: I64, b: I64) -> I64 {
+				let res = recover {
+					if b == 0 { panic("guest-div0") }
+					a / b
+				}
+				match res {
+					.Ok(v) => v
+					.Err(_) => -777
+				}
+			}
+
+			let gGuestCh: Channel[I64] = Channel[I64].New(1)
+
+			@Export("guest_chan_send")
+			pub fun GuestChanSend(v: I64) -> I64 {
+				match gGuestCh <- v {
+					.Ok(_) => 1
+					.Err(_) => 0
+				}
+			}
+
+			@Export("guest_chan_recv")
+			pub fun GuestChanRecv() -> I64 {
+				select {
+					let v = <-gGuestCh { v ?? -1 }
+				}
+			}
+			"""
+		t.Assert(
+			match fs.WriteText(srcPath, dllSrc) {
+				.Ok(_) => true
+				.Err(_) => false
+			},
+			"write guest DLL source"
+		)
+		let rtFiles = driver.LoadPureRuntimeFiles("")
+		let emptyDeps: Map[String, String] = [:]
+		let files = driver.LoadAndParseEntryWithStd(srcPath, tmpDir, emptyDeps, false, "")
+		let errs = backend.CompileNativeSharedForSpec(files, rtFiles, outDll, target.HostTargetSpec())
+		let errSb = StringBuilder.New()
+		for e in errs {
+			errSb.Append(e.FormatPlain() + "\n")
+		}
+		t.Assert(errs.Len() == 0, errSb.Build())
+
+		// Load -> call from main + worker thread -> FreeLibrary (DLL_PROCESS_DETACH) -> reload -> call -> FreeLibrary
+		var round = 0
+		for round < 2 {
+			let dllCStr = match sffi.ToCString(outDll) {
+				.Some(p) => p
+				.None => {
+					t.Fail("ToCString failed")
+					return
+				}
+			}
+			let hMod = unsafe win_test_load_library(dllCStr as *ffi.CChar)
+			unsafe alloc.Free(dllCStr)
+			t.Assert(hMod != 0, "LoadLibraryA must succeed on round " + round.ToString())
+
+			let pCreate = unsafe win_test_get_proc(hMod, ffi.CStr("guest_create"))
+			let pRead = unsafe win_test_get_proc(hMod, ffi.CStr("guest_read"))
+			let pFree = unsafe win_test_get_proc(hMod, ffi.CStr("guest_free"))
+			let pDiv = unsafe win_test_get_proc(hMod, ffi.CStr("guest_safe_div"))
+			let pSend = unsafe win_test_get_proc(hMod, ffi.CStr("guest_chan_send"))
+			let pRecv = unsafe win_test_get_proc(hMod, ffi.CStr("guest_chan_recv"))
+			t.Assert(
+				pCreate != 0 && pRead != 0 && pFree != 0 && pDiv != 0 && pSend != 0 && pRecv != 0,
+				"GetProcAddress must resolve all exports"
+			)
+
+			let fnCreate = pCreate as ffi.CFunc[(I64) -> U64]
+			let fnRead = pRead as ffi.CFunc[(U64) -> I64]
+			let fnFree = pFree as ffi.CFunc[(U64) -> I64]
+			let fnDiv = pDiv as ffi.CFunc[(I64, I64) -> I64]
+			let fnSend = pSend as ffi.CFunc[(I64) -> I64]
+			let fnRecv = pRecv as ffi.CFunc[() -> I64]
+
+			let dOk = unsafe fnDiv(84, 2)
+			t.Equal(dOk, 42, "guest_safe_div(84, 2) on round " + round.ToString())
+			let dZero = unsafe fnDiv(84, 0)
+			t.Equal(dZero, -777, "guest_safe_div(84, 0) on round " + round.ToString())
+			let h1 = unsafe fnCreate(100 + round)
+			t.Assert(h1 != 0, "guest_create returned 0 on round " + round.ToString())
+			t.Equal(unsafe fnRead(h1), 108 + round)
+
+			// Call into the DLL concurrently from multiple OS worker threads while the loader thread
+			// blocks in host Join(), ensuring DLL_PROCESS_ATTACH left the loader thread in TH_SYSCALL.
+			let expectedRound = 108 + round
+			let tasks: List[Task[I64]] = []
+			var wi = 0
+			for wi < 4 {
+				let wid = wi
+				tasks.Push(spawn {
+					var ok = true
+					for iter in 0..25 {
+						let h2 = unsafe fnCreate(200 + wid + iter)
+						let r1 = unsafe fnRead(h1)
+						let r2 = unsafe fnRead(h2)
+						let f2 = unsafe fnFree(h2)
+						if r1 != expectedRound || r2 != 208 + wid + iter || f2 != 1 {
+							ok = false
+						}
+						if (wid & 1) == 0 {
+							if unsafe fnSend(1000 + iter) != 1 {
+								ok = false
+							}
+						} else {
+							let rv = unsafe fnRecv()
+							if rv < 1000 || rv >= 1025 {
+								ok = false
+							}
+						}
+					}
+					let d0 = unsafe fnDiv(10, 0)
+					if ok && d0 == -777 { 1 } else { 0 }
+				})
+				wi += 1
+			}
+			for wt in tasks {
+				t.Equal(wt.Join(), 1, "external worker thread DLL calls must succeed")
+			}
+
+			t.Equal(unsafe fnFree(h1), 1)
+			t.Equal(unsafe fnFree(h1), 0)
+			t.Equal(unsafe fnRead(h1), -1)
+
+			let freed = unsafe win_test_free_library(hMod)
+			t.Assert(freed != 0, "FreeLibrary must succeed and run DLL_PROCESS_DETACH cleanly")
+			round += 1
+		}
+		_ = fs.Remove(outDll)
+		_ = fs.Remove(srcPath)
+	}
+
+	@Test
+	fun TestWindowsDllHotUpdateHostInterop(t: ^testing.Test) {
+		let tmpDir = ".lin/tmp/dll_hot_interop_test"
+		_ = fs.EnsureDir(tmpDir)
+		let srcPath = tmpDir + "/guest_hot.lin"
+		let outDll = tmpDir + "/guest_hot.dll"
+		let metaPath = tmpDir + "/guest_hot.linmeta"
+
+		let v1Src = """
+			import std.hot
+
+			@Export("host_calc")
+			pub fun HostCalc(x: I64) -> I64 {
+				x * 2
+			}
+
+			@Export("host_touch_hot")
+			pub fun HostTouchHot() -> U64 {
+				hot.ActivePatchId()
+			}
+			"""
+		t.Assert(
+			match fs.WriteText(srcPath, v1Src) {
+				.Ok(_) => true
+				.Err(_) => false
+			},
+			"write v1 hot DLL source"
+		)
+		let spec = target.HostTargetSpec()
+		let rtFiles = driver.LoadPureRuntimeFiles("")
+		let emptyDeps: Map[String, String] = [:]
+		let filesV1 = driver.LoadAndParseEntryWithStd(srcPath, tmpDir, emptyDeps, false, "")
+		let hotFiles: Set[String] = []
+		hotFiles.Add(srcPath)
+		let errs = backend.CompileNativeHotUpdateForSpec(
+			filesV1,
+			rtFiles,
+			outDll,
+			spec,
+			true,
+			false,
+			false,
+			hotFiles,
+			metaPath
+		)
+		let errSb = StringBuilder.New()
+		for e in errs {
+			errSb.Append(e.FormatPlain() + "\n")
+		}
+		t.Assert(errs.Len() == 0, errSb.Build())
+
+		// Build v2 .lbc patch against v1 baseline .linmeta
+		let v2Src = """
+			import std.hot
+
+			@Export("host_calc")
+			pub fun HostCalc(x: I64) -> I64 {
+				x * 3 + 5
+			}
+
+			@Export("host_touch_hot")
+			pub fun HostTouchHot() -> U64 {
+				hot.ActivePatchId()
+			}
+			"""
+		t.Assert(
+			match fs.WriteText(srcPath, v2Src) {
+				.Ok(_) => true
+				.Err(_) => false
+			},
+			"write v2 hot DLL source"
+		)
+		let baseMeta = match hot.DecodeBaselineMetaJson(fs.ReadText(metaPath).Ok() ?? "") {
+			.Ok(m) => m
+			.Err(e) => {
+				t.Assert(false, "DecodeMeta failed: " + e)
+				return
+			}
+		}
+		let filesV2 = driver.LoadAndParseEntryWithStd(srcPath, tmpDir, emptyDeps, false, "")
+		driver.LoadHotRuntimeIntoFiles(filesV2, "", "", spec.OsName(), spec.ArchName())
+		ir.SetHotNoInlineMode(true)
+		let candIr = ir.LowerProgramToIRForTarget(filesV2, false, false, "", false, spec.OsName(), spec.ArchName())
+		ir.SetHotNoInlineMode(false)
+		t.Equal(candIr.errors.Len(), 0)
+		let candHotNames: Set[String] = []
+		for fn in candIr.funcs {
+			if !fn.isBodyLowered || fn.isEntryMain || fn.isNoGC {
+				continue
+			}
+			if fn.name.StartsWith("__lin_") || fn.name.StartsWith("lin_hot_") ||
+					fn.name.StartsWith("mod_std_") || fn.name.Contains("mod___hot_rt_") ||
+					fn.name.Contains("mod_core_") {
+				continue
+			}
+			if hotFiles.Has(fn.sourceFile) {
+				candHotNames.Add(fn.name)
+			}
+		}
+		let candMeta = hot.BuildBaselineMeta(candIr, spec.ShortName(), candHotNames)
+		t.Equal(hot.CheckPatchAbi(baseMeta, candMeta).Len(), 0)
+		let changed = hot.DiffChangedHotFuncs(baseMeta, candMeta)
+		t.Assert(changed.Len() >= 1, "HostCalc must be detected as changed")
+
+		let hotIds: Map[String, I64] = [:]
+		for bhf in baseMeta.hotFuncs {
+			hotIds.Set(bhf.name, bhf.funcId)
+		}
+		let aotIds: Map[String, I64] = [:]
+		for ba in baseMeta.aotSyms {
+			aotIds.Set(ba.name, ba.aotIdx)
+		}
+		let sigIds: Map[String, I64] = [:]
+		var si = 0
+		for th in baseMeta.thunks {
+			sigIds.Set(th, si)
+			si += 1
+		}
+		let globIds: Map[String, I64] = [:]
+		for bg in baseMeta.globals {
+			globIds.Set(bg.name, bg.globalIdx)
+		}
+
+		let lbcMod = hot.CompileIrToLbc(candIr, changed, hotIds, aotIds, sigIds, globIds, baseMeta.abiHash, 1 as U64)
+		let lbcBytes = hot.EncodeLbc(lbcMod)
+		t.Assert(lbcBytes.Len() > 0, "encoded .lbc patch must be non-empty")
+
+		// Load DLL, cache function pointers BEFORE hot-update, test concurrent worker + live patch + revert
+		let dllCStr = match sffi.ToCString(outDll) {
+			.Some(p) => p
+			.None => {
+				t.Fail("ToCString failed")
+				return
+			}
+		}
+		let hMod = unsafe win_test_load_library(dllCStr as *ffi.CChar)
+		unsafe alloc.Free(dllCStr)
+		t.Assert(hMod != 0, "LoadLibraryA for hot-update DLL must succeed")
+
+		let pCalc = unsafe win_test_get_proc(hMod, ffi.CStr("host_calc"))
+		let pLoadPatch = unsafe win_test_get_proc(hMod, ffi.CStr("lin_hot_load_patch"))
+		let pRevertAll = unsafe win_test_get_proc(hMod, ffi.CStr("lin_hot_revert_all"))
+		let pActiveId = unsafe win_test_get_proc(hMod, ffi.CStr("lin_hot_active_patch_id"))
+		t.Assert(
+			pCalc != 0 && pLoadPatch != 0 && pRevertAll != 0 && pActiveId != 0,
+			"hot-update DLL must export host_calc and lin_hot_* C APIs"
+		)
+
+		let fnCalc = pCalc as ffi.CFunc[(I64) -> I64]
+		let fnLoadPatch = pLoadPatch as ffi.CFunc[(?*U8, I64) -> I32]
+		let fnRevertAll = pRevertAll as ffi.CFunc[() -> Unit]
+		let fnActiveId = pActiveId as ffi.CFunc[() -> U64]
+
+		// 1. Baseline v1 via cached function pointer
+		t.Equal(unsafe fnCalc(10), 20)
+		t.Equal(unsafe fnActiveId() as I64, 0)
+
+		// 2. Copy patch bytes to unmanaged buffer & apply while external worker calls pre-cached fnCalc
+		let rawBuf = unsafe alloc.Alloc[U8](lbcBytes.Len())
+		unsafe {
+			var bi = 0
+			for bi < lbcBytes.Len() {
+				*(rawBuf + bi) = lbcBytes[bi]
+				bi += 1
+			}
+		}
+
+		let worker = spawn {
+			var ok = 1
+			var wi = 0
+			for wi < 200 {
+				let r = unsafe fnCalc(10)
+				if r != 20 && r != 35 {
+					ok = 0
+					break
+				}
+				wi += 1
+			}
+			ok
+		}
+
+		let rc = unsafe fnLoadPatch(.Some(rawBuf), lbcBytes.Len())
+		t.Equal(rc as I64, 0, "lin_hot_load_patch must succeed (rc=0)")
+		t.Equal(worker.Join(), 1, "concurrent worker calls during hot-update must never crash or observe torn values")
+
+		// 3. Exact same pre-cached function pointer now executes v2 logic!
+		t.Equal(unsafe fnCalc(10), 35)
+		t.Equal(unsafe fnActiveId() as I64, 1)
+
+		// 4. RevertAll restores v1 logic through the exact same function pointer!
+		unsafe fnRevertAll()
+		t.Equal(unsafe fnCalc(10), 20)
+		t.Equal(unsafe fnActiveId() as I64, 0)
+
+		unsafe alloc.Free(rawBuf)
+		t.Assert(unsafe win_test_free_library(hMod) != 0, "FreeLibrary for hot-update DLL must succeed")
+		_ = fs.Remove(outDll)
+		_ = fs.Remove(metaPath)
+		_ = fs.Remove(srcPath)
+	}
+}
+
+@Test
+fun TestWhenExcludedImportsAndCrossModNestedDefaults(t: ^testing.Test) {
+	// 1. @file:When excluded file must NOT pull in its imported module on non-matching targets
+	let condDir = ".lin/tmp/when_import_prune_test"
+	_ = fs.EnsureDir(condDir + "/src")
+	t.Assert(match fs.WriteText(condDir + "/src/win_only.lin", """
+		@file:When(BuildTarget.OS == .Windows)
+		import nonexistent_win_dep
+		pub fun Main() -> I64 { 1 }
+
+		""") {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+	t.Assert(match fs.WriteText(
+		condDir + "/src/wasm_only.lin",
+		"@file:When(BuildTarget.ARCH == .Wasm32)\npub fun Main() -> I64 { 0 }\n"
+	) {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+	let emptyDeps: Map[String, String] = [:]
+	let wasmFiles = driver.LoadAndParseEntryWithStdForTarget(
+		condDir + "/src",
+		condDir,
+		emptyDeps,
+		false,
+		"",
+		"none",
+		"wasm32"
+	)
+	t.Equal(wasmFiles.Len(), 2, "excluded win_only.lin must not load nonexistent_win_dep on wasm32-none")
+
+	// 2. Cross-module nested struct default value (Arena LA-01) must resolve in defining module
+	let modDir = ".lin/tmp/cross_mod_default_test"
+	_ = fs.EnsureDir(modDir + "/model")
+	_ = fs.EnsureDir(modDir + "/adapter")
+	t.Assert(match fs.WriteText(modDir + "/adapter/export.lin", """
+		import model
+		pub type Point = model.Input
+		pub type Wrapped[T] = model.Row[T]
+
+		""") {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+	let typesSrc = """
+		pub struct Input {
+			pub x: I64 = 3
+			pub y: I64 = 7
+		}
+
+		pub struct Row[T] { pub value: T }
+		pub struct Draft[T] { pub value: T }
+		def[T] Draft[T] {
+			pub fun Read(self) -> Row[T] { Row[T]{ value: self.value } }
+		}
+
+		pub struct Pilot {
+			pub input: Input = Input{}
+		}
+
+		pub fun MakePilot() -> Pilot {
+			Pilot{}
+		}
+		"""
+	let mainSrc = """
+		import model
+		import adapter
+
+		fun Read[T](draft: model.Draft[T]) -> model.Row[T] {
+			let row: model.Row[T] = draft.Read()
+			adapter.Wrapped[T]{ value: row.value }
+		}
+
+		pub fun Main() -> I64 {
+			let point = adapter.Point{ x: 21 }
+			let draft = model.Draft[I64]{ value: point.x }
+			let row = model.Row[I64]{ value: 21 }
+			let wrapped = adapter.Wrapped[I64]{ value: 21 }
+			if Read[I64](draft).value != row.value || wrapped.value != row.value || point.y != 7 { return 2 }
+			let a = model.MakePilot()
+			let b = model.Pilot{}
+			if a.input.x == 3 && a.input.y == 7 && b.input.x == 3 && b.input.y == 7 { return 0 }
+			1
+		}
+		"""
+	t.Assert(match fs.WriteText(modDir + "/model/types.lin", typesSrc) {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+	let formatted = tools.FormatSource(mainSrc)
+	t.Assert(formatted.Contains("model.Row[I64]{ value: 21 }"), formatted)
+	t.Equal(tools.FormatSource(formatted), formatted)
+	t.Assert(match fs.WriteText(modDir + "/main.lin", formatted) {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+	let spec = target.HostTargetSpec()
+	let mFiles = driver.LoadAndParseEntryWithStdForTarget(
+		modDir + "/main.lin",
+		modDir,
+		emptyDeps,
+		false,
+		"",
+		spec.OsName(),
+		spec.ArchName()
+	)
+	let rtFiles = driver.LoadPureRuntimeFiles("")
+	let outExe = modDir + "/repro_nested" + spec.ExeSuffix()
+	let errs = match spec.arch {
+		.AArch64 => backend.CompileNativeArm64Full(mFiles, rtFiles, outExe, false, false, "", spec)
+		.RiscV64 => backend.CompileNativeRiscV64Full(mFiles, rtFiles, outExe, false, false, "", spec)
+		.LoongArch64 => backend.CompileNativeLoongArch64Full(mFiles, rtFiles, outExe, false, false, "", spec)
+		_ => backend.CompileNativeForSpec(mFiles, rtFiles, outExe, false, false, "", spec)
+	}
+	t.Equal(errs.Len(), 0)
+	t.Equal(
+		RunProg(driver.ToExecPath(outExe), []),
+		0,
+		"cross-module nested struct default must initialize input.x == 3 without crashing"
+	)
+}
+
+@Test
+fun TestPackageRootEntryNamespaceResolution(t: ^testing.Test) {
+	let rootDir = ".lin/tmp/pkg_entry_ns_test"
+	let libDir = rootDir + "/mylib"
+	let appDir = rootDir + "/myapp"
+	_ = fs.EnsureDir(libDir + "/src/math")
+	_ = fs.EnsureDir(appDir + "/src/model")
+
+	t.Assert(match fs.WriteText(libDir + "/lin.toml", #"[package]\#nname = "mylib"\#nentry = "src"\#n"#) {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+	t.Assert(match fs.WriteText(libDir + "/src/math/calc.lin", "pub fun AddTen(x: I64) -> I64 { x + 10 }\n") {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+
+	t.Assert(match fs.WriteText(appDir + "/lin.toml", """
+		[package]
+		name = "myapp"
+		entry = "src"
+
+		[dependencies]
+		mylib = "../mylib"
+
+		""") {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+	t.Assert(match fs.WriteText(appDir + "/src/model/item.lin", "pub fun BaseVal() -> I64 { 32 }\n") {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+	t.Assert(match fs.WriteText(appDir + "/src/main.lin", """
+		import myapp.model
+		import mylib.math
+
+		pub fun Main() -> I64 {
+			math.AddTen(model.BaseVal())
+		}
+
+		""") {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+
+	let ctx = manifest.ResolveTargetContext(appDir)
+	t.Equal(FormatTestTargetDisplay(ctx), "myapp")
+	let subCtx = manifest.ResolveTargetContext(appDir + "/src/model")
+	t.Equal(FormatTestTargetDisplay(subCtx), "myapp/model")
+
+	let spec = target.HostTargetSpec()
+	let deps = driver.RequireManifestDeps(ctx.projectDir, ctx.manifest, spec)
+	let files = driver.LoadAndParseEntryWithStdForTarget(
+		ctx.entry,
+		ctx.projectDir,
+		deps,
+		false,
+		"",
+		spec.OsName(),
+		spec.ArchName()
+	)
+	let rtFiles = driver.LoadPureRuntimeFiles("")
+	let outExe = appDir + "/app" + spec.ExeSuffix()
+	let errs = match spec.arch {
+		.AArch64 => backend.CompileNativeArm64Full(files, rtFiles, outExe, false, false, "", spec)
+		.RiscV64 => backend.CompileNativeRiscV64Full(files, rtFiles, outExe, false, false, "", spec)
+		.LoongArch64 => backend.CompileNativeLoongArch64Full(files, rtFiles, outExe, false, false, "", spec)
+		_ => backend.CompileNativeForSpec(files, rtFiles, outExe, false, false, "", spec)
+	}
+	t.Equal(errs.Len(), 0)
+	t.Equal(RunProg(driver.ToExecPath(outExe), []), 42)
+}
+
+@Test
+fun TestCrossModuleGenericCallInference(t: ^testing.Test) {
+	let root = ".lin/tmp/xmod_gen_infer_test"
+	_ = fs.EnsureDir(root + "/model")
+	t.Assert(match fs.WriteText(root + "/model/model.lin", """
+		pub struct Row[T] { pub val: T }
+		pub fun Read[T](r: Row[T]) -> T { r.val }
+		pub fun ReadRef[T](r: ^Row[T]) -> T { r.val }
+		pub fun ReadList[T](rs: List[Row[T]]) -> T { rs[0].val }
+
+		""") {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+	t.Assert(match fs.WriteText(root + "/main.lin", """
+		import model
+
+		pub fun Main() -> I64 {
+			let r = model.Row[String]{ val: "hello" }
+			let rb = box model.Row[String]{ val: "hello" }
+			let a = model.Read(r)
+			let b = model.ReadRef(rb)
+			let rs: List[model.Row[String]] = [r]
+			let c = model.ReadList(rs)
+			if a == "hello" && b == "hello" && c == "hello" { 0 } else { 1 }
+		}
+
+		""") {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+	let emptyDeps: Map[String, String] = [:]
+	let spec = target.HostTargetSpec()
+	let files = driver.LoadAndParseEntryWithStdForTarget(
+		root + "/main.lin",
+		root,
+		emptyDeps,
+		false,
+		"",
+		spec.OsName(),
+		spec.ArchName()
+	)
+	let rtFiles = driver.LoadPureRuntimeFiles("")
+	let outExe = root + "/app" + spec.ExeSuffix()
+	let errs = match spec.arch {
+		.AArch64 => backend.CompileNativeArm64Full(files, rtFiles, outExe, false, false, "", spec)
+		.RiscV64 => backend.CompileNativeRiscV64Full(files, rtFiles, outExe, false, false, "", spec)
+		.LoongArch64 => backend.CompileNativeLoongArch64Full(files, rtFiles, outExe, false, false, "", spec)
+		_ => backend.CompileNativeForSpec(files, rtFiles, outExe, false, false, "", spec)
+	}
+	t.Equal(errs.Len(), 0)
+	t.Equal(RunProg(driver.ToExecPath(outExe), []), 0)
+}
+
+@Test
+fun TestSpecAuditSemanticFixes(t: ^testing.Test) {
+	let root = ".lin/tmp/spec_audit_sem_test"
+	_ = fs.EnsureDir(root)
+	let emptyDeps: Map[String, String] = [:]
+	let spec = target.HostTargetSpec()
+
+	// 1. let shadowing var removes mutability; block exit restores outer var mutability
+	let shadowBad = "pub fun Main() {\n\tvar x = 1\n\tlet x = 2\n\tx = 3\n}\n"
+	t.Assert(match fs.WriteText(root + "/shadow_bad.lin", shadowBad) {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+	let f1 = driver.LoadAndParseEntryWithStdForTarget(
+		root + "/shadow_bad.lin",
+		root,
+		emptyDeps,
+		false,
+		"",
+		spec.OsName(),
+		spec.ArchName()
+	)
+	let ir1 = ir.LowerProgramToIRForTarget(f1, false, false, "", false, spec.OsName(), spec.ArchName())
+	t.Assert(ir1.errors.Len() >= 1, "let shadowing var must disallow reassignment")
+
+	// 2. Block-scoped let does not leak outside `{ ... }`
+	let leakBad = """
+		pub fun Main() {
+			{ let inner = 1; _ = inner }
+			_ = inner
+		}
+
+		"""
+	t.Assert(match fs.WriteText(root + "/leak_bad.lin", leakBad) {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+	let f2 = driver.LoadAndParseEntryWithStdForTarget(
+		root + "/leak_bad.lin",
+		root,
+		emptyDeps,
+		false,
+		"",
+		spec.OsName(),
+		spec.ArchName()
+	)
+	let ir2 = ir.LowerProgramToIRForTarget(f2, false, false, "", false, spec.OsName(), spec.ArchName())
+	t.Assert(ir2.errors.Len() >= 1, "inner block let must not leak to outer scope")
+
+	// 3. for ... in variable does not leak outside loop
+	let forBad = """
+		pub fun Main() {
+			for item in 0..3 { _ = item }
+			_ = item
+		}
+
+		"""
+	t.Assert(match fs.WriteText(root + "/for_bad.lin", forBad) {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+	let f3 = driver.LoadAndParseEntryWithStdForTarget(
+		root + "/for_bad.lin",
+		root,
+		emptyDeps,
+		false,
+		"",
+		spec.OsName(),
+		spec.ArchName()
+	)
+	let ir3 = ir.LowerProgramToIRForTarget(f3, false, false, "", false, spec.OsName(), spec.ArchName())
+	t.Assert(ir3.errors.Len() >= 1, "for-in variable must not leak outside loop")
+
+	// 4. Module-level safe let cannot be passed to var parameter
+	let globBad = """
+		let g = Mutex[I64].New(0)
+		fun Take(var m: Mutex[I64]) { _ = m }
+		pub fun Main() { Take(var g) }
+
+		"""
+	t.Assert(match fs.WriteText(root + "/glob_bad.lin", globBad) {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+	let f4 = driver.LoadAndParseEntryWithStdForTarget(
+		root + "/glob_bad.lin",
+		root,
+		emptyDeps,
+		false,
+		"",
+		spec.OsName(),
+		spec.ArchName()
+	)
+	let ir4 = ir.LowerProgramToIRForTarget(f4, false, false, "", false, spec.OsName(), spec.ArchName())
+	t.Assert(ir4.errors.Len() >= 1, "module-level let must not be passed to var param")
+
+	// 5. @Align on GlobalVar and @Section on Const are validated
+	let attrBad = """
+		@Align(3)
+		unsafe var gA: I64 = 0
+		@Section("nodot")
+		const C: I64 = 1
+		pub fun Main() {}
+
+		"""
+	t.Assert(match fs.WriteText(root + "/attr_bad.lin", attrBad) {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+	let f5 = driver.LoadAndParseEntryWithStdForTarget(
+		root + "/attr_bad.lin",
+		root,
+		emptyDeps,
+		false,
+		"",
+		spec.OsName(),
+		spec.ArchName()
+	)
+	let ir5 = ir.LowerProgramToIRForTarget(f5, false, false, "", false, spec.OsName(), spec.ArchName())
+	t.Assert(ir5.errors.Len() >= 2, "expected @Align and @Section validation errors on GlobalVar/Const")
+
+	// 6. @NoGC allows zero-copy ^T -> dyn Trait
+	let nogcOk = """
+		trait Greet { fun Id(self) -> I64 }
+		struct S { v: I64 }
+		def S: Greet { fun Id(self) -> I64 { self.v } }
+		@NoGC
+		fun Use(s: ^S) -> dyn Greet { s }
+		pub fun Main() { _ = Use(box S{ v: 1 }) }
+
+		"""
+	t.Assert(match fs.WriteText(root + "/nogc_ok.lin", nogcOk) {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+	let f6 = driver.LoadAndParseEntryWithStdForTarget(
+		root + "/nogc_ok.lin",
+		root,
+		emptyDeps,
+		false,
+		"",
+		spec.OsName(),
+		spec.ArchName()
+	)
+	let ir6 = ir.LowerProgramToIRForTarget(f6, false, false, "", false, spec.OsName(), spec.ArchName())
+	t.Equal(ir6.errors.Len(), 0, "@NoGC must allow ^T -> dyn Trait without SEM041")
+
+	// 7. Implicit dyn conversion rejects non-object-safe trait (Self param)
+	let dynBad = """
+		trait Eq2 { fun Same(self, other: Self) -> Bool }
+		struct P { x: I64 }
+		def P: Eq2 { fun Same(self, other: P) -> Bool { self.x == other.x } }
+		fun F(d: dyn Eq2) { _ = d }
+		pub fun Main() { F(box P{ x: 1 }) }
+
+		"""
+	t.Assert(match fs.WriteText(root + "/dyn_bad.lin", dynBad) {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+	let f7 = driver.LoadAndParseEntryWithStdForTarget(
+		root + "/dyn_bad.lin",
+		root,
+		emptyDeps,
+		false,
+		"",
+		spec.OsName(),
+		spec.ArchName()
+	)
+	let ir7 = ir.LowerProgramToIRForTarget(f7, false, false, "", false, spec.OsName(), spec.ArchName())
+	t.Assert(ir7.errors.Len() >= 1, "implicit dyn conversion must reject trait with Self param")
+}
+
+@Test
+fun TestStrictNumericCompatibility(t: ^testing.Test) {
+	let root = ".lin/tmp/strict_num_test"
+	_ = fs.EnsureDir(root)
+	let emptyDeps: Map[String, String] = [:]
+	let spec = target.HostTargetSpec()
+
+	// Valid unsuffixed integer/float literals and literal expressions
+	let okSrc = """
+		pub fun Main() {
+			let a: U8 = 42
+			let b: U8 = 1 + 2
+			let c = a + 1
+			let d: F32 = 1.5
+			let e: F32 = -1.5 + 0.5
+			let f = d * 2.0
+			let g: U32 = 0
+			_ = b; _ = c; _ = e; _ = f; _ = g
+		}
+
+		"""
+	t.Assert(match fs.WriteText(root + "/ok.lin", okSrc) {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+	let fOk = driver.LoadAndParseEntryWithStdForTarget(
+		root + "/ok.lin",
+		root,
+		emptyDeps,
+		false,
+		"",
+		spec.OsName(),
+		spec.ArchName()
+	)
+	let irOk = ir.LowerProgramToIRForTarget(fOk, false, false, "", false, spec.OsName(), spec.ArchName())
+	t.Equal(irOk.errors.Len(), 0, "unsuffixed literals must adapt to target integer/float types")
+
+	// Reject implicit I64 -> U8, F64 -> F32, mixed I64 + U32, and out-of-range U8 literal
+	let badCases: List[String] = [
+		"pub fun Main() { let x: I64 = 10; let y: U8 = x; _ = y }\n",
+		"pub fun Main() { let x: F64 = 1.5; let y: F32 = x; _ = y }\n",
+		"pub fun Main() { let x: I64 = 10; let y: U32 = 1; _ = x + y }\n",
+		"pub fun Main() { let y: U8 = 300; _ = y }\n"
+	]
+	var ci = 0
+	for bc in badCases {
+		let p = root + "/bad_" + ci.ToString() + ".lin"
+		t.Assert(match fs.WriteText(p, bc) {
+			.Ok(_) => true
+			.Err(_) => false
+		})
+		let fb = driver.LoadAndParseEntryWithStdForTarget(p, root, emptyDeps, false, "", spec.OsName(), spec.ArchName())
+		let irb = ir.LowerProgramToIRForTarget(fb, false, false, "", false, spec.OsName(), spec.ArchName())
+		t.Assert(irb.errors.Len() >= 1, "expected strict numeric error for case " + ci.ToString())
+		ci += 1
+	}
+}
+
+@Test
+fun TestDuplicateMethodNameReportsSEM062(t: ^testing.Test) {
+	let src1 = """
+		trait ConvertTo[Out] { fun Convert(self) -> Out }
+		struct Box { v: I64 }
+		def Box: ConvertTo[I64] {
+			fun Convert(self) -> I64 { self.v }
+		}
+		def Box: ConvertTo[String] {
+			fun Convert(self) -> String { "x" }
+		}
+
+		"""
+	let pr1 = syntax.ParseSource(src1)
+	t.Equal(pr1.errors.Len(), 0)
+	let env1 = sem.BuildTypeEnv([pr1.file])
+	env1.CheckAll()
+	let j1 = diag.JoinDiags(env1.errors, "\n")
+	t.Assert(j1.Contains("SEM062") && j1.Contains(#"duplicate method "Convert""#), "j1=" + j1)
+	t.Assert(j1.Contains("note:") && j1.Contains(#"previous definition of "Convert" here"#), "j1=" + j1)
+
+	let src2 = """
+		struct Dup { v: I64 }
+		def Dup {
+			fun Foo(self) -> I64 { 1 }
+			fun Foo(self) -> I64 { 2 }
+		}
+
+		"""
+	let pr2 = syntax.ParseSource(src2)
+	t.Equal(pr2.errors.Len(), 0)
+	let env2 = sem.BuildTypeEnv([pr2.file])
+	env2.CheckAll()
+	let j2 = diag.JoinDiags(env2.errors, "\n")
+	t.Assert(j2.Contains("SEM062") && j2.Contains(#"duplicate method "Foo""#), "j2=" + j2)
+
+	let src3 = """
+		trait ConvertTo[Out] { fun Convert(self) -> Out }
+		struct Wrap[T] { v: T }
+		def[T] Wrap[T]: ConvertTo[I64] {
+			fun Convert(self) -> I64 { 1 }
+		}
+		def[T] Wrap[T]: ConvertTo[String] {
+			fun Convert(self) -> String { "x" }
+		}
+		fun Use(w: Wrap[Bool]) { _ = w }
+
+		"""
+	let pr3 = syntax.ParseSource(src3)
+	t.Equal(pr3.errors.Len(), 0)
+	let env3 = sem.BuildTypeEnv([pr3.file])
+	env3.CheckAll()
+	let j3 = diag.JoinDiags(env3.errors, "\n")
+	t.Assert(j3.Contains("SEM062") && j3.Contains(#"duplicate method "Convert""#), "j3=" + j3)
+}
+
+@Test
+fun TestBareCustomStartSemValidation(t: ^testing.Test) {
+	// 1. Non-bare mode must reject @Export("_start") with SEM060
+	let nonBareSrc = "@Naked\n@Export(\"_start\")\npub fun Entry() {\n\tasm { nop }\n}"
+	let pBad = syntax.ParseSource(nonBareSrc)
+	t.Equal(pBad.errors.Len(), 0)
+	let eBad = sem.BuildTypeEnvForTarget([pBad.file], "linux", "x86_64")
+	eBad.CheckAll()
+	let errsBad = diag.JoinDiags(eBad.errors, "\n")
+	t.Assert(
+		errsBad.Contains("error[SEM060]") && errsBad.Contains("_start"),
+		#"non-bare @Export("_start") must fail with SEM060: "# + errsBad
+	)
+
+	// 1b. Function-level @Bare alone in a non-bare build must STILL reject @Export("_start")
+	let funcBareOnlySrc = """
+		@Bare
+		@Naked
+		@Export("_start")
+		pub fun Entry() {
+			asm { nop }
+		}
+		"""
+	let pFuncBare = syntax.ParseSource(funcBareOnlySrc)
+	t.Equal(pFuncBare.errors.Len(), 0)
+	let eFuncBare = sem.BuildTypeEnvForTarget([pFuncBare.file], "linux", "x86_64")
+	eFuncBare.CheckAll()
+	let errsFuncBare = diag.JoinDiags(eFuncBare.errors, "\n")
+	t.Assert(
+		errsFuncBare.Contains("error[SEM060]") && errsFuncBare.Contains("_start"),
+		"function-level @Bare without bare build must still fail with SEM060: " + errsFuncBare
+	)
+
+	// 2. Bare mode (@file:Bare) allows @Export("_start") without Main() and also alongside Main()
+	let bareOnlyStartSrc = """
+		@file:Bare
+
+		@Naked
+		@Export("_start")
+		pub fun Entry() {
+			asm { nop }
+		}
+		"""
+	let pBare1 = syntax.ParseSource(bareOnlyStartSrc)
+	t.Equal(pBare1.errors.Len(), 0)
+	let eBare1 = sem.BuildTypeEnvForTarget([pBare1.file], "linux", "x86_64")
+	eBare1.CheckAll()
+	t.Equal(eBare1.errors.Len(), 0, if eBare1.errors.Len() > 0 {
+		eBare1.errors[0].FormatPlain()
+	} else {
+		""
+	})
+
+	let bareWithMainSrc = """
+		@file:Bare
+
+		@NoGC
+		@Export("_start")
+		pub fun Entry() {
+			_ = Main()
+		}
+
+		pub fun Main() -> I64 { 0 }
+		"""
+	let pBare2 = syntax.ParseSource(bareWithMainSrc)
+	t.Equal(pBare2.errors.Len(), 0)
+	let eBare2 = sem.BuildTypeEnvForTarget([pBare2.file], "linux", "x86_64")
+	eBare2.CheckAll()
+	t.Equal(eBare2.errors.Len(), 0, if eBare2.errors.Len() > 0 {
+		eBare2.errors[0].FormatPlain()
+	} else {
+		""
+	})
+
+	// 3. Bare-metal target (*-none / *-freestanding) allows @Export("_start") even without @file:Bare
+	let pNone = syntax.ParseSource(nonBareSrc)
+	t.Equal(pNone.errors.Len(), 0)
+	let eNone = sem.BuildTypeEnvForTarget([pNone.file], "none", "riscv32")
+	eNone.CheckAll()
+	t.Equal(eNone.errors.Len(), 0, if eNone.errors.Len() > 0 {
+		eNone.errors[0].FormatPlain()
+	} else {
+		""
+	})
+}
+
+@Test
+fun TestSemListSetLen(t: ^testing.Test) {
+	// 1. Allowed on non-GC-pointer List[U8] inside unsafe (including @NoGC)
+	let okSrc = """
+		@NoGC
+		fun Shrink(xs: List[U8]) {
+			unsafe xs.SetLen(0)
+		}
+		fun Main() {
+			let xs: List[U8] = []
+			xs.Reserve(8)
+			unsafe xs.SetLen(4)
+			Shrink(xs)
+		}
+		"""
+	let okPr = syntax.ParseSource(okSrc)
+	t.Equal(okPr.errors.Len(), 0)
+	let okIr = LowerProgramToIR([okPr.file], false, false, "", false)
+	t.Equal(okIr.errors.Len(), 0, if okIr.errors.Len() > 0 {
+		okIr.errors[0].FormatPlain()
+	} else {
+		""
+	})
+	let okVal = ValidateIR(okIr)
+	t.Equal(okVal.Len(), 0, if okVal.Len() > 0 {
+		okVal[0].FormatPlain()
+	} else {
+		""
+	})
+
+	// 2. Rejected outside unsafe (SEM040)
+	let noUnsafePr = syntax.ParseSource("fun F(xs: List[U8]) { xs.SetLen(0) }")
+	let noUnsafeErrs = LowerProgramToIR([noUnsafePr.file], false, false, "", false).errors
+	t.Assert(
+		noUnsafeErrs.Len() > 0 && noUnsafeErrs[0].FormatPlain().Contains("SEM040"),
+		"expected SEM040 outside unsafe"
+	)
+
+	// 3. Rejected on GC-pointer element types (SEM041)
+	let gcElemPr = syntax.ParseSource("fun F(xs: List[String]) { unsafe xs.SetLen(0) }")
+	let gcElemErrs = LowerProgramToIR([gcElemPr.file], false, false, "", false).errors
+	t.Assert(
+		gcElemErrs.Len() > 0 && gcElemErrs[0].FormatPlain().Contains("SEM041"),
+		"expected SEM041 for List[String].SetLen"
+	)
+
+	// 4. Rejected on unconstrained generic type parameter T (SEM041)
+	let genElemPr = syntax.ParseSource("fun F[T](xs: List[T]) { unsafe xs.SetLen(0) }")
+	let genElemErrs = LowerProgramToIR([genElemPr.file], false, false, "", false).errors
+	t.Assert(
+		genElemErrs.Len() > 0 && genElemErrs[0].FormatPlain().Contains("SEM041"),
+		"expected SEM041 for generic List[T].SetLen"
+	)
+}
+
+@Test
+fun TestSemStringIndexAndSlice(t: ^testing.Test) {
+	// 1. Valid String indexing (U8), slicing (String), and optional forms
+	let okSrc = """
+		fun UseStr(s: String, os: ?String) -> U8 {
+			let a: String = s[1..4]
+			let b: String = s[1..=3]
+			let c: String = s[..2]
+			let d: String = s[2..]
+			let e: String = s[..]
+			let ob: ?U8 = os?[0]
+			let os2: ?String = os?[1..3]
+			_ = a
+			_ = b
+			_ = c
+			_ = d
+			_ = e
+			_ = ob
+			_ = os2
+			s[0]
+		}
+		"""
+	let okPr = syntax.ParseSource(okSrc)
+	t.Equal(okPr.errors.Len(), 0)
+	let okIr = LowerProgramToIR([okPr.file], false, false, "", false)
+	t.Equal(okIr.errors.Len(), 0, if okIr.errors.Len() > 0 {
+		okIr.errors[0].FormatPlain()
+	} else {
+		""
+	})
+	let okVal = ValidateIR(okIr)
+	t.Equal(okVal.Len(), 0, if okVal.Len() > 0 {
+		okVal[0].FormatPlain()
+	} else {
+		""
+	})
+
+	// 2. Mutating String element is forbidden (SEM016)
+	let mutPr = syntax.ParseSource(#"fun F() { var s = "abc"; s[0] = b'x' }"#)
+	let mutErrs = LowerProgramToIR([mutPr.file], false, false, "", false).errors
+	t.Assert(
+		mutErrs.Len() > 0 && mutErrs[0].FormatPlain().Contains("SEM016"),
+		"expected SEM016 for String element mutation"
+	)
+
+	// 3. Taking raw address &s[0] without fixed is forbidden (SEM040)
+	let addrPr = syntax.ParseSource("fun F(s: String) { unsafe { let _ = &s[0] } }")
+	let addrErrs = LowerProgramToIR([addrPr.file], false, false, "", false).errors
+	t.Assert(addrErrs.Len() > 0 && addrErrs[0].FormatPlain().Contains("SEM040"), "expected SEM040 for &s[0]")
+}
+
+@Test
+fun TestW2M1IntrinsicsAndDiagnostics(t: ^testing.Test) {
+	// 1. Direct construction of embed.Fs{ raw: ... } outside core.embed is rejected (SEM031),
+	//    and Seq.nextFn is private (SEM031).
+	let embedSrc = "pub struct Fs { raw: Slice[U8] }"
+	let embedPr = syntax.ParseSource(embedSrc)
+	t.Assert(embedPr.errors.Len() == 0, "embedPr: " + embedPr.errors.Len().ToString())
+	var embedFile = embedPr.file
+	embedFile.modAlias = "embed"
+	embedFile.pkgName = "core"
+	let userEmbedPr = syntax.ParseSource("""
+		import core.embed
+		fun Bad() {
+			_ = embed.Fs{ raw: b"abc" }
+		}
+		""")
+	t.Assert(userEmbedPr.errors.Len() == 0, "userEmbedPr: " + userEmbedPr.errors.Len().ToString())
+	let env1 = BuildTypeEnv([embedFile, userEmbedPr.file])
+	env1.CheckAll()
+	let sb1 = StringBuilder.New()
+	for e in env1.errors {
+		sb1.Append(e.FormatPlain() + "\n")
+	}
+	let errs1 = sb1.Build()
+	t.Assert(
+		errs1.Contains("SEM031") && errs1.Contains("non-public fields"),
+		"expected SEM031 for embed.Fs raw: " + errs1
+	)
+	var nextFnPriv = false
+	if let .Some(seqPtr) = env1.genericStructs.Get("Seq") {
+		for fl in (*seqPtr).fields {
+			if fl.name == "nextFn" && fl.vis == syntax.VIS_PRIVATE {
+				nextFnPriv = true
+			}
+		}
+	}
+	t.Assert(nextFnPriv, "expected BuiltinPreludeSource Seq.nextFn to be private")
+	let stdPrelPr = syntax.ParseSource(fs.ReadText("std/prelude/prelude.lin").Ok() ?? "")
+	t.Assert(stdPrelPr.errors.Len() == 0, "stdPrelPr: " + (if stdPrelPr.errors.Len() > 0 {
+		stdPrelPr.errors[0].FormatPlain()
+	} else {
+		""
+	}))
+	var stdNextFnPriv = false
+	for d in stdPrelPr.file.decls {
+		match *d {
+			.Struct(_, _, sName, _, fields) => {
+				if sName == "Seq" {
+					for f in fields {
+						if f.name == "nextFn" && f.vis == syntax.VIS_PRIVATE {
+							stdNextFnPriv = true
+						}
+					}
+				}
+			}
+			_ => {}
+		}
+	}
+	t.Assert(stdNextFnPriv, "expected std/prelude Seq.nextFn to be private")
+
+	// 2. ReadSeq/MutSeq, 0.20.0 prelude intrinsics, Option/Result helpers, and DisableIrqSave/RestoreIrq
+	let archPr = syntax.ParseSource("""
+		@Intrinsic
+		@NoGC
+		pub unsafe fun DisableIrqSave() -> USize
+		@Intrinsic
+		@NoGC
+		pub unsafe fun RestoreIrq(state: USize)
+		""")
+	t.Assert(archPr.errors.Len() == 0, "archPr parse")
+	var archFile = archPr.file
+	archFile.modAlias = "arch"
+	archFile.pkgName = "core"
+	let okSrc = """
+		import core.arch
+		fun SumSeq[S](xs: S) -> I64 where S: ReadSeq[I64] {
+			var total = 0
+			var i = 0
+			for i < xs.Len() {
+				total += (xs.Get(i) ?? 0)
+				i += 1
+			}
+			total
+		}
+		fun Exercise(m: Mutex[I64], sb: StringBuilder, xs: List[I64], mp: Map[String, I64], st: Set[String], opt: ?I64, res: I64 ! String) -> I64 {
+			let a = SumSeq(xs)
+			let b = xs.IsEmpty()
+			let c = xs.Cap()
+			let sl = xs.AsSlice()
+			sb.Reserve(16)
+			sb.AppendSlice(b"ok")
+			let sbEmpty = sb.IsEmpty()
+			sb.Clear()
+			mp.Reserve(8)
+			let mpEmpty = mp.IsEmpty()
+			mp.Clear()
+			st.Reserve(8)
+			let stEmpty = st.IsEmpty()
+			st.Clear()
+			let v = m.With((p: ^I64) => { *p = *p + 1; *p })
+			let maybeMsg: ?String = m.With((p) => {
+				if *p > 0 { return .Some("pos") }
+				.None
+			})
+			_ = maybeMsg
+			let okOpt = opt.IsSome() && !opt.IsNone()
+			let okRes = res.IsOk() && !res.IsErr()
+			let errVal = res.Err()
+			_ = errVal
+			unsafe {
+				let flags = arch.DisableIrqSave()
+				arch.RestoreIrq(flags)
+			}
+			if b || sbEmpty || mpEmpty || stEmpty || !okOpt || !okRes { return a + c + sl.Len() + v }
+			0
+		}
+		"""
+	let okPr = syntax.ParseSource(okSrc)
+	t.Assert(okPr.errors.Len() == 0, "okPr: " + (if okPr.errors.Len() > 0 {
+		okPr.errors[0].FormatPlain()
+	} else {
+		""
+	}))
+	let okIr = LowerProgramToIR([archFile, okPr.file], false, false, "", false)
+	t.Assert(okIr.errors.Len() == 0, "okIr: " + (if okIr.errors.Len() > 0 {
+		okIr.errors[0].FormatPlain()
+	} else {
+		""
+	}))
+	let okVal = ValidateIR(okIr)
+	t.Assert(okVal.Len() == 0, "okVal: " + (if okVal.Len() > 0 {
+		okVal[0].FormatPlain()
+	} else {
+		""
+	}))
+
+	// 3. DisableIrqSave / RestoreIrq outside unsafe -> SEM040
+	let irqBadPr = syntax.ParseSource("""
+		import core.arch { DisableIrqSave; RestoreIrq }
+		fun F() {
+			let st = DisableIrqSave()
+			RestoreIrq(st)
+		}
+		""")
+	t.Assert(irqBadPr.errors.Len() == 0, "irqBadPr parse: " + (if irqBadPr.errors.Len() > 0 {
+		irqBadPr.errors[0].FormatPlain()
+	} else {
+		""
+	}))
+	let irqBadErrs = LowerProgramToIR([archFile, irqBadPr.file], false, false, "", false).errors
+	t.Assert(
+		irqBadErrs.Len() >= 2 && irqBadErrs[0].FormatPlain().Contains("SEM040"),
+		"expected SEM040 for IRQ intrinsics outside unsafe"
+	)
+
+	// 4. ReadSeq[I64] satisfied by Array[I64, 3] and Slice[U8]
+	let seqSrc = """
+		fun FirstOrZero[S](xs: S) -> I64 where S: ReadSeq[I64] { xs.Get(0) ?? 0 }
+		fun Main() -> I64 {
+			let arr: Array[I64, 3] = [7, 8, 9]
+			let s: String = "abc"
+			if s.IsEmpty() || b"xy".IsEmpty() { return 0 }
+			FirstOrZero(arr)
+		}
+		"""
+	let seqPr = syntax.ParseSource(seqSrc)
+	t.Assert(seqPr.errors.Len() == 0, "seqPr: " + (if seqPr.errors.Len() > 0 {
+		seqPr.errors[0].FormatPlain()
+	} else {
+		""
+	}))
+	let seqIr = LowerProgramToIR([seqPr.file], false, false, "", false)
+	t.Assert(seqIr.errors.Len() == 0, "seqIr: " + (if seqIr.errors.Len() > 0 {
+		seqIr.errors[0].FormatPlain()
+	} else {
+		""
+	}))
+
+	// 5. Native runtime E2E for 0.20.0 @Intrinsics & runtime/containers.lin
+	let e2eSrc = """
+		fun SumReadSeq[S](xs: S) -> I64 where S: ReadSeq[I64] {
+			var sum = 0
+			var i = 0
+			for i < xs.Len() {
+				sum += (xs.Get(i) ?? 0)
+				i += 1
+			}
+			sum
+		}
+		fun BumpSeq[S](var xs: S) where S: MutSeq[I64] {
+			if xs.Len() > 0 {
+				let cur = xs.Get(0) ?? 0
+				xs.Set(0, cur + 1)
+			}
+		}
+		pub fun Main() -> I64 {
+			var xs: List[I64] = []
+			if !xs.IsEmpty() { return 1 }
+			xs.Reserve(8)
+			if xs.Cap() < 8 { return 2 }
+			xs.Push(10); xs.Push(20)
+			BumpSeq(var xs)
+			if SumReadSeq(xs) != 31 { return 3 }
+			let sl = xs.AsSlice()
+			if sl.Len() != 2 || sl[0] != 11 || sl.IsEmpty() { return 4 }
+			if xs.Seq().Count() != 2 { return 20 }
+
+			var arr: Array[I64, 3] = [1, 2, 3]
+			BumpSeq(var arr)
+			if SumReadSeq(arr) != 7 { return 5 }
+
+			let sb = StringBuilder.WithCapacity(16)
+			if !sb.IsEmpty() { return 6 }
+			sb.Reserve(64)
+			sb.AppendSlice(b"hello")
+			if sb.IsEmpty() || sb.Len() != 5 || sb.Build() != "hello" { return 7 }
+			sb.Clear()
+			if !sb.IsEmpty() || sb.Len() != 0 { return 8 }
+
+			let mp = Map[String, I64].WithCapacity(16)
+			if !mp.IsEmpty() { return 9 }
+			mp.Reserve(32)
+			mp.Set("a", 7)
+			if mp.IsEmpty() || (mp.Get("a") ?? 0) != 7 { return 10 }
+			mp.Clear()
+			if !mp.IsEmpty() || mp.Len() != 0 { return 11 }
+
+			let st = Set[String].WithCapacity(16)
+			if !st.IsEmpty() { return 12 }
+			st.Reserve(32)
+			_ = st.Add("k")
+			if st.IsEmpty() || !st.Has("k") { return 13 }
+			st.Clear()
+			if !st.IsEmpty() || st.Len() != 0 { return 14 }
+
+			let m = Mutex.New(40)
+			let mv = m.With((p: ^I64) => { *p = *p + 2; *p })
+			if mv != 42 { return 15 }
+
+			let o1: ?I64 = .Some(9)
+			let o2: ?I64 = .None
+			if !o1.IsSome() || o1.IsNone() || o2.IsSome() || !o2.IsNone() { return 16 }
+
+			let r1: I64 ! String = .Ok(3)
+			let r2: I64 ! String = .Err("bad")
+			if !r1.IsOk() || r1.IsErr() || r2.IsOk() || !r2.IsErr() { return 17 }
+			if (r2.Err() ?? "") != "bad" { return 18 }
+
+			let emptyStr = ""
+			let emptySl: Slice[U8] = []
+			if !emptyStr.IsEmpty() || "z".IsEmpty() || !emptySl.IsEmpty() { return 19 }
+
+			42
+		}
+		"""
+	let e2ePr = syntax.ParseSource(e2eSrc)
+	t.Assert(e2ePr.errors.Len() == 0, "e2ePr: " + (if e2ePr.errors.Len() > 0 {
+		e2ePr.errors[0].FormatPlain()
+	} else {
+		""
+	}))
+	let spec = target.HostTargetSpec()
+	let rtFiles = driver.LoadPureRuntimeFiles("")
+	let base = ".lin/tmp/w2m1_e2e_rt"
+	_ = fs.EnsureDir(base)
+	let outExe = base + "/w2m1_e2e" + spec.ExeSuffix()
+	let e2eErrs = if spec.arch == .AArch64 {
+		backend.CompileNativeArm64Full([e2ePr.file], rtFiles, outExe, false, false, "", spec)
+	} else {
+		backend.CompileNativeForSpec([e2ePr.file], rtFiles, outExe, false, false, "", spec)
+	}
+	t.Assert(e2eErrs.Len() == 0, "e2e compile: " + (if e2eErrs.Len() > 0 {
+		e2eErrs[0].FormatPlain()
+	} else {
+		""
+	}))
+	let rc = RunShellCmd(driver.ToExecPath(outExe))
+	_ = fs.RemoveAll(base)
+	t.Equal(rc, 42)
+}
+
+@Test
+fun TestSliceEqSemAndBareIr(t: ^testing.Test) {
+	// 1. Unbounded generic Slice[T] and Slice[@Union] must reject == and .Eq
+	let badGenericSrc = "fun BadEq[T](a: Slice[T], b: Slice[T]) -> Bool {\n\ta == b\n}"
+	let bgPr = syntax.ParseSource(badGenericSrc)
+	t.Equal(bgPr.errors.Len(), 0)
+	let bgEnv = BuildTypeEnv([bgPr.file])
+	bgEnv.CheckAll()
+	var hasSem010Gen = false
+	for er in bgEnv.errors {
+		if er.Contains("SEM010") {
+			hasSem010Gen = true
+		}
+	}
+	t.Assert(hasSem010Gen, "unbounded Slice[T] == Slice[T] must fail with SEM010")
+
+	let badUnionSrc = """
+		@Union
+		struct RawBits {
+			pub i: I64
+			pub f: F64
+		}
+
+		fun BadUnionSlice(a: Slice[RawBits], b: Slice[RawBits]) -> Bool {
+			a == b
+		}
+		"""
+	let buPr = syntax.ParseSource(badUnionSrc)
+	t.Equal(buPr.errors.Len(), 0)
+	let buEnv = BuildTypeEnv([buPr.file])
+	buEnv.CheckAll()
+	var hasSem010Union = false
+	for er in buEnv.errors {
+		if er.Contains("SEM010") {
+			hasSem010Union = true
+		}
+	}
+	t.Assert(hasSem010Union, "Slice[@Union] == Slice[@Union] must fail with SEM010")
+
+	// 2. Non-bare Slice[U8] == Slice[U8] uses lin_str_eq fast path; --bare uses pure-IR __lin_eqval_
+	let eqSrc = """
+		@NoGC
+		pub fun BytesSame(a: Slice[U8], b: Slice[U8]) -> Bool {
+			a == b
+		}
+
+		pub fun Main() -> I64 {
+			if BytesSame(b"ab", b"cd") { 1 } else { 0 }
+		}
+		"""
+	let eqPr = syntax.ParseSource(eqSrc)
+	t.Equal(eqPr.errors.Len(), 0)
+
+	let normIr = LowerProgramToIR([eqPr.file], false, false, "", false)
+	t.Equal(normIr.errors.Len(), 0)
+	t.Equal(ValidateIR(normIr).Len(), 0)
+	var normUsesStrEq = false
+	for fn in normIr.funcs {
+		for blk in fn.blocks {
+			for inst in blk.insts {
+				match inst {
+					.CallDirect(_, sym, _, _, _) => {
+						if sym == "lin_str_eq" {
+							normUsesStrEq = true
+						}
+					}
+					_ => {}
+				}
+			}
+		}
+	}
+	t.Assert(normUsesStrEq, "expected non-bare Slice[U8] == to use lin_str_eq fast path")
+
+	let bareIr = LowerProgramToIR([eqPr.file], false, true, "", false)
+	t.Equal(bareIr.errors.Len(), 0)
+	t.Equal(ValidateIR(bareIr).Len(), 0)
+	var bareUsesStrEq = false
+	var bareHasValEq = false
+	for fn in bareIr.funcs {
+		if fn.name.StartsWith("__lin_eqval_") {
+			bareHasValEq = true
+		}
+		for blk in fn.blocks {
+			for inst in blk.insts {
+				match inst {
+					.CallDirect(_, sym, _, _, _) => {
+						if sym == "lin_str_eq" {
+							bareUsesStrEq = true
+						}
+					}
+					_ => {}
+				}
+			}
+		}
+	}
+	t.Assert(!bareUsesStrEq, "bare-metal Slice[U8] == must not depend on lin_str_eq")
+	t.Assert(bareHasValEq, "bare-metal Slice[U8] == must lower to pure-IR __lin_eqval_ helper")
+}
+
+@Test
+fun TestAutoHashDebugStringAndDeriveDiagnostics(t: ^testing.Test) {
+	// 1. Custom Eq without custom Hash must NOT auto-satisfy Hash (preserving a == b => Hash(a) == Hash(b))
+	let customEqSrc = """
+		struct CustomEqOnly {
+			x: I64
+		}
+		def CustomEqOnly: Eq {
+			fun Eq(self, other: CustomEqOnly) -> Bool { self.x == other.x }
+		}
+		fun BadHash(k: CustomEqOnly) -> U64 {
+			let m: Map[CustomEqOnly, I64] = [:]
+			_ = m
+			k.Hash()
+		}
+		"""
+	let pr1 = syntax.ParseSource(customEqSrc)
+	t.Equal(pr1.errors.Len(), 0)
+	let env1 = sem.BuildTypeEnv([pr1.file])
+	env1.CheckAll()
+	let errs1 = diag.JoinDiags(env1.errors, "\n")
+	t.Assert(errs1.Contains("SEM015") || errs1.Contains("SEM061"), "custom Eq without Hash must be rejected: " + errs1)
+
+	// 2. @Derive(.Ord) / @Derive(.ToString) reject non-conforming fields & @Union; DebugString rejects wrong arity
+	let badDeriveSrc = """
+		struct NoTraits {
+			x: I64
+		}
+		@Derive(.Ord)
+		struct BadOrd {
+			n: NoTraits
+		}
+		@Derive(.ToString)
+		struct BadStr {
+			n: NoTraits
+		}
+		@Union
+		@Derive(.Ord)
+		struct BadUnion {
+			a: I64
+			b: F64
+		}
+		fun BadDbg() -> String {
+			let a = DebugString()
+			let b = DebugString(1, 2)
+			a + b
+		}
+		"""
+	let pr2 = syntax.ParseSource(badDeriveSrc)
+	t.Equal(pr2.errors.Len(), 0)
+	let env2 = sem.BuildTypeEnv([pr2.file])
+	env2.CheckAll()
+	let errs2 = diag.JoinDiags(env2.errors, "\n")
+	t.Assert(errs2.Contains("SEM061"), "non-Ord / non-ToString field in @Derive must report SEM061: " + errs2)
+	t.Assert(errs2.Contains("SEM065"), "@Derive on @Union must report SEM065: " + errs2)
+	t.Assert(errs2.Contains("SEM026"), "DebugString wrong arity must report SEM026: " + errs2)
+}
+
+@Test
+fun TestExtendedNumericSemanticRegressions(t: ^testing.Test) {
+	// 1. Valid boundary literals (I128.MIN, I128.MAX, U128.MAX) and dual-untyped 128-bit arithmetic must pass
+	let okSrc = """
+		fun Main() {
+			let a: I128 = -170141183460469231731687303715884105728i128
+			let b: I128 = 170141183460469231731687303715884105727i128
+			let c: U128 = 340282366920938463463374607431768211455u128
+			let d: I128 = -100_000_000_000_000_000_000
+			let e: I128 = 100_000_000_000_000_000_000 + 1
+			let f: U128 = (1u128) + 100_000_000_000_000_000_000
+			_ = a; _ = b; _ = c; _ = d; _ = e; _ = f
+		}
+		"""
+	let okPr = syntax.ParseSource(okSrc)
+	t.Equal(okPr.errors.Len(), 0)
+	let okEnv = sem.BuildTypeEnvForTarget([okPr.file], "linux", "x86_64")
+	okEnv.CheckAll()
+	t.Equal(okEnv.errors.Len(), 0, diag.JoinDiags(okEnv.errors, "\n"))
+
+	// 2. Overflow literals must be rejected with SEM010 (including default I64 and explicit I64)
+	let ovfCases = [
+		"fun Main() { let x = 100_000_000_000_000_000_000; _ = x }",
+		"fun Main() { let x: I64 = 100_000_000_000_000_000_000; _ = x }",
+		"fun Main() { let x: U64 = 18446744073709551616; _ = x }",
+		"fun Main() { let x: U64 = 0b1_0000000000000000000000000000000000000000000000000000000000000000; _ = x }",
+		"fun Main() { let x: U128 = 0x1_0000_0000_0000_0000_0000_0000_0000_0000u128; _ = x }",
+		"fun Main() { let x: I128 = 170141183460469231731687303715884105728i128; _ = x }"
+	]
+	for src in ovfCases {
+		let pr = syntax.ParseSource(src)
+		t.Equal(pr.errors.Len(), 0)
+		let env = sem.BuildTypeEnvForTarget([pr.file], "linux", "x86_64")
+		env.CheckAll()
+		let errs = diag.JoinDiags(env.errors, "\n")
+		t.Assert(errs.Contains("SEM010"), "expected SEM010 overflow for: " + src + " got: " + errs)
+	}
+
+	// 2b. >64-bit U128 constant must not wrap to 1 when used as Array length
+	let arrBigSrc = """
+		const BIG_LEN: U128 = 18446744073709551617u128
+		fun Main() {
+			let a: Array[U8, BIG_LEN] = [0u8]
+			_ = a
+		}
+		"""
+	let arrBigPr = syntax.ParseSource(arrBigSrc)
+	t.Equal(arrBigPr.errors.Len(), 0)
+	let arrBigEnv = sem.BuildTypeEnvForTarget([arrBigPr.file], "linux", "x86_64")
+	arrBigEnv.CheckAll()
+	let arrBigErrs = diag.JoinDiags(arrBigEnv.errors, "\n")
+	t.Assert(arrBigErrs.Contains("SEM072"), "Array[U8, BIG_LEN] must report SEM072, not wrap to 1: " + arrBigErrs)
+
+	// 3. enum(I128) / enum(U128) must be rejected with SEM075 (and cannot bypass C FFI gate)
+	let enumBadSrc = """
+		@ReprC
+		enum(I128) BadBigEnum {
+			A = 1
+		}
+		@Extern("C")
+		fun c_take_big(e: BadBigEnum) -> I32
+		fun Main() { _ = BadBigEnum.A }
+		"""
+	let enumPr = syntax.ParseSource(enumBadSrc)
+	t.Equal(enumPr.errors.Len(), 0)
+	let enumEnv = sem.BuildTypeEnvForTarget([enumPr.file], "linux", "x86_64")
+	enumEnv.CheckAll()
+	let enumErrs = diag.JoinDiags(enumEnv.errors, "\n")
+	t.Assert(enumErrs.Contains("SEM075"), "enum(I128) must report SEM075: " + enumErrs)
+	t.Assert(enumErrs.Contains("SEM043"), "@ReprC enum(I128) in @Extern must report SEM043: " + enumErrs)
+
+	// 4. F16 / I128 / U128 must be rejected in @Extern("C") FFI signatures (SEM043)
+	let ffiCases = [
+		#"@Extern("C") fun cf16(x: F16) -> F16\#nfun Main() {}"#,
+		#"@Extern("C") fun ci128(x: I128) -> I128\#nfun Main() {}"#,
+		#"@Extern("C") fun cu128(x: U128) -> U128\#nfun Main() {}"#
+	]
+	for src in ffiCases {
+		let pr = syntax.ParseSource(src)
+		t.Equal(pr.errors.Len(), 0)
+		let env = sem.BuildTypeEnvForTarget([pr.file], "linux", "x86_64")
+		env.CheckAll()
+		let errs = diag.JoinDiags(env.errors, "\n")
+		t.Assert(errs.Contains("SEM043"), "expected SEM043 for: " + src + " got: " + errs)
+	}
+}
+
+@Test
+fun TestStaticTraitAndContainerConditionalBounds(t: ^testing.Test) {
+	// 1. Static trait method param-0 mismatch must report SEM073
+	let badSig = """
+		trait FromInt {
+			fun FromInt(v: I64) -> Self
+		}
+		struct Foo { x: I64 }
+		def Foo: FromInt {
+			fun FromInt(v: String) -> Foo { Foo{ x: 0 } }
+		}
+		"""
+	let pr1 = syntax.ParseSource(badSig)
+	t.Equal(pr1.errors.Len(), 0)
+	let env1 = BuildTypeEnv([pr1.file])
+	env1.CheckAll()
+	let d1 = diag.JoinDiags(env1.errors, "\n")
+	t.Assert(d1.Contains("SEM073"), "expected SEM073 on static trait param 0 mismatch, got: " + d1)
+
+	// 2. Unsatisfied conditional trait bound on built-in List[NonTag] must report SEM061
+	let badList = """
+		trait Tag {
+			fun TagName(self) -> String
+		}
+		def[T] List[T]: Tag where T: Tag {
+			fun TagName(self) -> String { "list" }
+		}
+		struct Plain { x: I64 }
+		fun NeedTag[T](v: T) -> String where T: Tag { v.TagName() }
+		fun UseBad() -> String {
+			let xs: List[Plain] = []
+			NeedTag(xs)
+		}
+		"""
+	let pr2 = syntax.ParseSource(badList)
+	t.Equal(pr2.errors.Len(), 0)
+	let env2 = BuildTypeEnv([pr2.file])
+	env2.CheckAll()
+	let d2 = diag.JoinDiags(env2.errors, "\n")
+	t.Assert(d2.Contains("SEM061"), "expected SEM061 on List[Plain] missing Tag bound, got: " + d2)
+}
+
+@Test
+fun TestEnhancedDeprecatedAttr(t: ^testing.Test) {
+	// 1. Legacy positional message, named replace/since/errorSince, level: .Error, and all newly covered targets
+	let src = """
+		@Deprecated("use NewApi")
+		fun LegacyFn() {}
+
+		@Deprecated(message: "old helper", replace: "NewApi()", since: "0.22.0", errorSince: "0.24.0")
+		fun FutureErrFn() {}
+
+		@Deprecated(message: "removed", replace: "NewApi()", level: .Error)
+		fun ErrorFn() {}
+
+		@Deprecated(message: "use NewCfg", replace: "NewCfg")
+		type OldCfg = I64
+
+		@Deprecated(message: "use NEW_LIMIT", replace: "NEW_LIMIT")
+		const OLD_LIMIT: I64 = 10
+
+		@Deprecated(message: "use gNewVal", replace: "gNewVal")
+		unsafe var gOldVal: I64 = 1
+
+		struct Holder {
+			@Deprecated(message: "use next", replace: "h.next")
+			pub old: I64
+			pub next: I64
+		}
+
+		enum Mode {
+			@Deprecated(message: "use .Fast", replace: "Mode.Fast")
+			Slow
+			@Deprecated(message: "use .Fast", replace: "Mode.Fast")
+			OldPair(I64)
+			@Deprecated(message: "use .Fast", replace: "Mode.Fast")
+			OldNamed {
+				v: I64
+			}
+			Fast
+		}
+
+		@Deprecated(message: "use NewTrait", replace: "NewTrait")
+		trait OldTrait {
+			fun Id(self) -> I64
+		}
+
+		@Deprecated(message: "use NewGenTrait", replace: "NewGenTrait")
+		trait OldGenTrait[T] {
+			fun Get(self) -> T
+		}
+
+		@Deprecated(message: "use Holder", replace: "Holder")
+		type OldHolderAlias = Holder
+
+		@Deprecated(message: "use NewStruct", replace: "NewStruct")
+		struct OldStruct {
+			pub a: I64
+		}
+
+		struct ImplOld {}
+		def ImplOld: OldTrait {
+			fun Id(self) -> I64 { 0 }
+		}
+
+		fun NeedOldTrait[T](x: T) -> I64 where T: OldTrait { x.Id() }
+		fun NeedOldGenTrait[X](x: X) -> I64 where X: OldGenTrait[I64] { x.Get() }
+
+		fun UseAll(c: OldCfg, h: Holder) -> I64 {
+			LegacyFn()
+			FutureErrFn()
+			ErrorFn()
+			let _m = Mode.Slow
+			let _mi: Mode = .Slow
+			let _mp = Mode.OldPair(1)
+			let _mn = Mode.OldNamed{ v: 1 }
+			let _x = OLD_LIMIT + (unsafe { gOldVal }) + h.old + c
+			let _h2 = Holder{ old: 1; next: 2 }
+			let _ha = OldHolderAlias{ old: 1; next: 2 }
+			let _os = OldStruct{ a: 1 }
+			_ = _mi
+			_ = _mp
+			_ = _mn
+			_ = _ha
+			_ = _os
+			_x
+		}
+		"""
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0, "parse errors: " + diag.JoinDiags(pr.errors, "\n"))
+	let env = BuildTypeEnv([pr.file])
+	env.CheckAll()
+
+	let warns = diag.JoinDiags(env.warnings, "\n")
+	let errs = diag.JoinDiags(env.errors, "\n")
+	t.Assert(warns.Contains("WARN003") && warns.Contains("LegacyFn") && warns.Contains("use NewApi"), warns)
+	t.Assert(
+		warns.Contains("FutureErrFn") && warns.Contains("since 0.22.0") &&
+			warns.Contains("0.24.0") && warns.Contains("replace with `NewApi()`"),
+		warns
+	)
+	t.Assert(warns.Contains(#"type alias "OldCfg""#) && warns.Contains("replace with `NewCfg`"), warns)
+	t.Assert(warns.Contains(#"constant "OLD_LIMIT""#) && warns.Contains("replace with `NEW_LIMIT`"), warns)
+	t.Assert(warns.Contains(#"global variable "gOldVal""#) && warns.Contains("replace with `gNewVal`"), warns)
+	t.Assert(warns.Contains(#"field "Holder.old""#) && warns.Contains("replace with `h.next`"), warns)
+	t.Assert(warns.Contains(#"enum variant "Mode.Slow""#) && warns.Contains("replace with `Mode.Fast`"), warns)
+	t.Assert(warns.Contains(#"enum variant "Mode.OldPair""#), warns)
+	t.Assert(warns.Contains(#"enum variant "Mode.OldNamed""#), warns)
+	var slowCount: I64 = 0
+	var oldTraitCount: I64 = 0
+	var oldTraitHasLine = false
+	var oldGenTraitCount: I64 = 0
+	var oldHolderAliasCount: I64 = 0
+	var oldStructCount: I64 = 0
+	for w in env.warnings {
+		if w.msg.Contains(#"enum variant "Mode.Slow""#) {
+			slowCount += 1
+		}
+		if w.msg.Contains(#"trait "OldTrait""#) {
+			oldTraitCount += 1
+			if diag.SpanLine(w.span) > 0 {
+				oldTraitHasLine = true
+			}
+		}
+		if w.msg.Contains(#"trait "OldGenTrait[I64]""#) {
+			oldGenTraitCount += 1
+		}
+		if w.msg.Contains(#"type alias "OldHolderAlias""#) {
+			oldHolderAliasCount += 1
+		}
+		if w.msg.Contains(#"struct "OldStruct""#) {
+			oldStructCount += 1
+		}
+	}
+	t.Assert(slowCount >= 2, "expected both Mode.Slow and implicit .Slow warnings, got: " + warns)
+	t.Assert(oldTraitCount >= 2, "expected both def and where OldTrait warnings, got: " + warns)
+	t.Assert(oldTraitHasLine, "expected def ImplOld: OldTrait warning to include source line, got: " + warns)
+	t.Equal(oldGenTraitCount, 1, "expected 1 OldGenTrait[I64] warning, got: " + warns)
+	t.Equal(oldHolderAliasCount, 1, "expected 1 OldHolderAlias struct-lit warning, got: " + warns)
+	t.Equal(oldStructCount, 1, "expected 1 OldStruct struct-lit warning (no duplicate), got: " + warns)
+	t.Equal(env.errors.Len(), 1, "expected strictly 1 SEM079 error, got: " + errs)
+	t.Assert(
+		errs.Contains("error[SEM079]") && errs.Contains("ErrorFn") && errs.Contains("replace with `NewApi()`"),
+		errs
+	)
+
+	// 2. Version-gated errorSince comparison against declaring package version
+	let verSrc = """
+		@Deprecated(message: "migrated", replace: "v2.Run()", since: "1.0.0", errorSince: "2.0.0")
+		fun OldRun() {}
+
+		fun CallIt() {
+			OldRun()
+		}
+		"""
+	let prBefore = syntax.ParseSource(verSrc)
+	t.Equal(prBefore.errors.Len(), 0)
+	var fBefore = prBefore.file
+	fBefore.pkgName = "mylib"
+	fBefore.pkgVersion = "1.5.0"
+	let envBefore = BuildTypeEnv([fBefore])
+	envBefore.CheckAll()
+	let wBefore = diag.JoinDiags(envBefore.warnings, "\n")
+	t.Equal(envBefore.errors.Len(), 0, "1.5.0 should only warn: " + diag.JoinDiags(envBefore.errors, "\n"))
+	t.Assert(wBefore.Contains("WARN003") && wBefore.Contains("will become an error in 2.0.0"), wBefore)
+
+	let prAt = syntax.ParseSource(verSrc)
+	t.Equal(prAt.errors.Len(), 0)
+	var fAt = prAt.file
+	fAt.pkgName = "mylib"
+	fAt.pkgVersion = "2.0.0"
+	let envAt = BuildTypeEnv([fAt])
+	envAt.CheckAll()
+	let eAt = diag.JoinDiags(envAt.errors, "\n")
+	t.Assert(
+		eAt.Contains("error[SEM079]") && eAt.Contains("disallowed since 2.0.0") &&
+			eAt.Contains("replace with `v2.Run()`"),
+		eAt
+	)
+
+	// 3. Invalid SemVer and errorSince < since -> SEM047 (including trait and enum variant)
+	let badMetaSrc = """
+		@Deprecated(since: "not-a-ver")
+		fun BadSince() {}
+
+		@Deprecated(errorSince: "2.x")
+		fun BadErrorSince() {}
+
+		@Deprecated(since: "2.0.0", errorSince: "1.5.0")
+		fun ReversedVers() {}
+
+		@Deprecated(since: "bad")
+		trait BadTrait {}
+
+		enum BadEnum {
+			@Deprecated(since: "bad")
+			OldVar
+		}
+
+		@Deprecated(since: "bad")
+		enum GenBad[T] {
+			@Deprecated(since: "bad")
+			OldPayload(T)
+		}
+		"""
+	let prBad = syntax.ParseSource(badMetaSrc)
+	t.Equal(prBad.errors.Len(), 0)
+	let envBad = BuildTypeEnv([prBad.file])
+	envBad.CheckAll()
+	var sem047Count: I64 = 0
+	for er in envBad.errors {
+		if er.code == .SEM047 {
+			sem047Count += 1
+		}
+	}
+	t.Equal(sem047Count, 7, "expected 7 SEM047 errors, got: " + diag.JoinDiags(envBad.errors, "\n"))
+
+	// 4. Cross-module selective import of deprecated const and global var
+	let depPr = syntax.ParseSource("""
+		@Deprecated(message: "use NEW_C", replace: "NEW_C", since: "1.0.0", errorSince: "2.0.0")
+		pub const OLD_C: I64 = 7
+
+		@Deprecated(message: "use gNew", replace: "gNew", since: "1.0.0", errorSince: "2.0.0")
+		pub unsafe var gOld: I64 = 3
+		""")
+	t.Equal(depPr.errors.Len(), 0)
+	var depF = depPr.file
+	depF.modAlias = "depmod"
+	depF.pkgName = "depmod"
+	depF.pkgVersion = "2.0.0"
+	let appPr = syntax.ParseSource("""
+		import depmod { OLD_C; gOld }
+		fun Main() -> I64 {
+			OLD_C + (unsafe { gOld })
+		}
+		""")
+	t.Equal(appPr.errors.Len(), 0)
+	var appF = appPr.file
+	appF.pkgName = "app"
+	appF.pkgVersion = "0.1.0"
+	let envSel = BuildTypeEnv([depF, appF])
+	envSel.CheckAll()
+	let selErrs = diag.JoinDiags(envSel.errors, "\n")
+	var sem079Sel: I64 = 0
+	for er in envSel.errors {
+		if er.code == .SEM079 {
+			sem079Sel += 1
+		}
+	}
+	t.Equal(sem079Sel, 2, "expected 2 SEM079 errors for selective imports, got: " + selErrs)
+}

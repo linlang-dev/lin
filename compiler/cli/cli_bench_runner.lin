@@ -1,0 +1,724 @@
+@file:When(BuildTarget.HAS_THREADS)
+
+import std.fs
+import std.process
+import target
+import manifest
+import sem
+import backend
+import driver
+
+struct BenchConfig {
+	pub samples: I64
+	pub warmupMs: I64
+	pub timeMs: I64
+	pub format: String
+	pub saveName: String
+	pub compareName: String
+}
+
+struct BenchRow {
+	pub pkg: String
+	pub name: String
+	pub iters: I64
+	pub samples: I64
+	pub medianNs: F64
+	pub meanNs: F64
+	pub errPct: F64
+	pub minNs: F64
+	pub maxNs: F64
+	pub bytesPerOp: I64
+	pub allocBytes: F64
+	pub allocs: F64
+}
+
+fun ParseBenchDurationMs(s: String, fallback: I64) -> I64 {
+	if s.Len() == 0 {
+		return fallback
+	}
+	var mult: I64 = 1
+	var numPart = s
+	if s.EndsWith("ms") && s.Len() > 2 {
+		numPart = s.Slice(0, s.Len() - 2)
+		mult = 1
+	} else if s.EndsWith("s") && s.Len() > 1 {
+		numPart = s.Slice(0, s.Len() - 1)
+		mult = 1000
+	}
+	var v: I64 = 0
+	var i: I64 = 0
+	for i < numPart.Len() {
+		let b = numPart.ByteAt(i)
+		if b < b'0' || b > b'9' {
+			return fallback
+		}
+		v = v * 10 + (b - b'0') as I64
+		i += 1
+	}
+	v * mult
+}
+
+fun ParseBenchI64Field(s: String) -> I64 {
+	if s.Len() == 0 {
+		return 0
+	}
+	var neg = false
+	var i: I64 = 0
+	if s.ByteAt(0) == b'-' {
+		neg = true
+		i = 1
+	}
+	var v: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b < b'0' || b > b'9' {
+			break
+		}
+		v = v * 10 + (b - b'0') as I64
+		i += 1
+	}
+	if neg { -v } else { v }
+}
+
+fun ParseBenchF64Field(s: String) -> F64 {
+	if s.Len() == 0 {
+		return 0.0
+	}
+	var neg = false
+	var i: I64 = 0
+	if s.ByteAt(0) == b'-' {
+		neg = true
+		i = 1
+	}
+	var intPart: F64 = 0.0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b < b'0' || b > b'9' {
+			break
+		}
+		intPart = intPart * 10.0 + (b - b'0') as F64
+		i += 1
+	}
+	var fracPart: F64 = 0.0
+	if i < s.Len() && s.ByteAt(i) == b'.' {
+		i += 1
+		var scale: F64 = 0.1
+		for i < s.Len() {
+			let b = s.ByteAt(i)
+			if b < b'0' || b > b'9' {
+				break
+			}
+			fracPart += (b - b'0') as F64 * scale
+			scale *= 0.1
+			i += 1
+		}
+	}
+	let res = intPart + fracPart
+	if neg { -res } else { res }
+}
+
+fun FormatBenchF64Fixed(v: F64, decimals: I64) -> String {
+	var neg = false
+	var av = v
+	if av < 0.0 {
+		neg = true
+		av = -av
+	}
+	let scale: I64 = if decimals == 2 {
+		100
+	} else if decimals == 1 {
+		10
+	} else {
+		1
+	}
+	let scaled = (av * scale as F64 + 0.5) as I64
+	let whole = scaled / scale
+	let frac = scaled % scale
+	let prefix = if neg && scaled > 0 { "-" } else { "" }
+	if decimals <= 0 {
+		return prefix + whole.ToString()
+	}
+	if decimals == 1 {
+		return prefix + whole.ToString() + "." + frac.ToString()
+	}
+	let fStr = if frac < 10 {
+		"0" + frac.ToString()
+	} else {
+		frac.ToString()
+	}
+	prefix + whole.ToString() + "." + fStr
+}
+
+fun FormatBenchTime(ns: F64) -> String {
+	if ns < 1000.0 {
+		return FormatBenchF64Fixed(ns, 1) + " ns"
+	}
+	if ns < 1000000.0 {
+		return FormatBenchF64Fixed(ns / 1000.0, 1) + " us"
+	}
+	if ns < 1000000000.0 {
+		return FormatBenchF64Fixed(ns / 1000000.0, 1) + " ms"
+	}
+	FormatBenchF64Fixed(ns / 1000000000.0, 2) + " s"
+}
+
+fun FormatBenchBytes(b: F64) -> String {
+	if b < 0.5 {
+		return "0 B"
+	}
+	if b < 1024.0 {
+		return FormatBenchF64Fixed(b, 0) + " B"
+	}
+	if b < 1048576.0 {
+		return FormatBenchF64Fixed(b / 1024.0, 1) + " KB"
+	}
+	FormatBenchF64Fixed(b / 1048576.0, 1) + " MB"
+}
+
+fun FormatBenchThroughput(bytesPerOp: I64, medianNs: F64) -> String {
+	if bytesPerOp <= 0 || medianNs <= 0.0 {
+		return "-"
+	}
+	let mbPerSec = bytesPerOp as F64 * 1000000000.0 / (1048576.0 * medianNs)
+	if mbPerSec >= 1024.0 {
+		return FormatBenchF64Fixed(mbPerSec / 1024.0, 2) + " GB/s"
+	}
+	FormatBenchF64Fixed(mbPerSec, 1) + " MB/s"
+}
+
+fun FormatBenchDelta(curNs: F64, baseNs: F64) -> String {
+	if baseNs <= 0.0 {
+		return "-"
+	}
+	let pct = (curNs - baseNs) / baseNs * 100.0
+	if pct > 0.05 {
+		return "+" + FormatBenchF64Fixed(pct, 1) + "%"
+	}
+	if pct < -0.05 {
+		return FormatBenchF64Fixed(pct, 1) + "%"
+	}
+	"0.0%"
+}
+
+fun SplitTabFields(line: String) -> List[String] {
+	let out: List[String] = []
+	var start: I64 = 0
+	var i: I64 = 0
+	for i <= line.Len() {
+		if i == line.Len() || line.ByteAt(i) == b'\t' {
+			out.Push(line.Slice(start, i))
+			start = i + 1
+		}
+		i += 1
+	}
+	out
+}
+
+fun JsonEscapeBenchStr(s: String) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'"' {
+			sb.Append(#"\""#)
+		} else if b == b'\\' {
+			sb.Append(#"\\"#)
+		} else if b == b'\n' {
+			sb.Append("\\n")
+		} else if b == b'\r' {
+			sb.Append("\\r")
+		} else if b == b'\t' {
+			sb.Append("\\t")
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun LoadBenchBaseline(name: String) -> Map[String, F64] {
+	let m: Map[String, F64] = [:]
+	if name == "" {
+		return m
+	}
+	let path = ".lin/bench/" + name + ".tsv"
+	let txt = fs.ReadText(path).Ok() ?? ""
+	if txt.Len() == 0 {
+		return m
+	}
+	var start: I64 = 0
+	var i: I64 = 0
+	for i <= txt.Len() {
+		if i == txt.Len() || txt.ByteAt(i) == b'\n' {
+			var end = i
+			if end > start && txt.ByteAt(end - 1) == b'\r' {
+				end -= 1
+			}
+			if end > start {
+				let ln = txt.Slice(start, end)
+				if !ln.StartsWith("#") {
+					let fs = SplitTabFields(ln)
+					if fs.Len() >= 3 {
+						let pkg = fs[0]
+						let nm = fs[1]
+						let med = ParseBenchF64Field(fs[2])
+						m.Set(pkg + "." + nm, med)
+						if !m.Has(nm) {
+							m.Set(nm, med)
+						}
+					}
+				}
+			}
+			start = i + 1
+		}
+		i += 1
+	}
+	m
+}
+
+fun SaveBenchBaseline(name: String, rows: List[^BenchRow], spec: target.TargetSpec) -> String {
+	_ = fs.EnsureDir(".lin/bench")
+	let path = ".lin/bench/" + name + ".tsv"
+	let sb = StringBuilder.New()
+	sb.Append("# lin bench " + manifest.LIN_VERSION + " | " + spec.ShortName() + "\n")
+	for r in rows {
+		sb.Append(r.pkg + "\t" + r.name + "\t" + FormatBenchF64Fixed(r.medianNs, 2) + "\t" +
+			FormatBenchF64Fixed(r.meanNs, 2) + "\t" + FormatBenchF64Fixed(r.errPct, 2) + "\t" +
+			FormatBenchF64Fixed(r.allocBytes, 2) + "\t" + FormatBenchF64Fixed(r.allocs, 2) + "\n")
+	}
+	_ = fs.WriteText(path, sb.Build())
+	path
+}
+
+fun RunBenchWorkspace(
+	jobSpecs: List[TestJobSpec],
+	rtDirArg: String,
+	stdDirArg: String,
+	spec: target.TargetSpec,
+	cfg: BenchConfig,
+	skipEmptySingle: Bool
+) -> I64 {
+	let host = target.HostTargetSpec()
+	if !spec.SameAs(host) {
+		Println("error: cannot run cross-compiled native benchmarks (" + spec.ShortName() +
+			") on host (" + host.ShortName() + ")")
+		return 1
+	}
+	let prevMode = sem.EffectiveBuildMode()
+	sem.SetEffectiveBuildMode("bench")
+	defer {
+		sem.SetEffectiveBuildMode(prevMode)
+	}
+
+	let tAll0 = unsafe { main_now_nanos() }
+	let benchProjDir = if jobSpecs.Len() > 0 {
+		jobSpecs[0].ctx.projectDir
+	} else {
+		""
+	}
+	let rtFiles = driver.LoadPureRuntimeFilesForProject(rtDirArg, benchProjDir)
+	let rows: List[^BenchRow] = []
+	let multiPkg = jobSpecs.Len() > 1
+	let isLiveTable = cfg.format != "md" && cfg.format != "json"
+	let baseline = LoadBenchBaseline(cfg.compareName)
+	let hasCompare = cfg.compareName != "" && baseline.Len() > 0
+	let comparePath = if hasCompare {
+		".lin/bench/" + cfg.compareName + ".tsv"
+	} else {
+		""
+	}
+	let header = "lin bench " + manifest.LIN_VERSION + " | " + spec.ShortName() + " | samples=" +
+		cfg.samples.ToString() + ", warmup=" + cfg.warmupMs.ToString() + "ms, time=" +
+		cfg.timeMs.ToString() + "ms"
+	let liveNameW: I64 = if multiPkg { 42 } else { 32 }
+	let cmpTitle = "vs " + cfg.compareName
+	let liveCmpW: I64 = if driver.BenchDisplayWidth(cmpTitle) + 2 > 10 {
+		driver.BenchDisplayWidth(cmpTitle) + 2
+	} else {
+		10
+	}
+	var liveLineW: I64 = 0
+	var liveHeaderPrinted = false
+
+	if isLiveTable && cfg.compareName != "" && !hasCompare {
+		Println("warning: baseline '" + cfg.compareName + "' not found at .lin/bench/" + cfg.compareName + ".tsv")
+	}
+
+	for jb in jobSpecs {
+		let deps = driver.RequireManifestDeps(jb.ctx.projectDir, jb.ctx.manifest, spec)
+		let files = driver.LoadAndParseEntryWithStd(jb.ctx.entry, jb.ctx.projectDir, deps, true, stdDirArg)
+		let skipEmpty = if multiPkg { true } else { skipEmptySingle }
+		if skipEmpty && !driver.HasMatchingAttrFunc(files, "Bench", jb.filter) {
+			continue
+		}
+		if isLiveTable && !liveHeaderPrinted {
+			Println(header)
+			Println("")
+			let hSb = StringBuilder.New()
+			hSb.Append(driver.BenchPadRight("Benchmark", liveNameW))
+			hSb.Append("  ")
+			hSb.Append(driver.BenchPadLeft("Median", 11))
+			hSb.Append("  ")
+			hSb.Append(driver.BenchPadLeft("+/-", 8))
+			hSb.Append("  ")
+			hSb.Append(driver.BenchPadLeft("Mean", 11))
+			if hasCompare {
+				hSb.Append("  ")
+				hSb.Append(driver.BenchPadLeft(cmpTitle, liveCmpW))
+			}
+			hSb.Append("  ")
+			hSb.Append(driver.BenchPadLeft("Throughput", 12))
+			hSb.Append("  ")
+			hSb.Append(driver.BenchPadLeft("B/op", 10))
+			hSb.Append("  ")
+			hSb.Append(driver.BenchPadLeft("allocs/op", 11))
+			let hdr = hSb.Build()
+			liveLineW = driver.BenchDisplayWidth(hdr)
+			Println(hdr)
+			Println(driver.BenchRepeatStr("-", liveLineW))
+			liveHeaderPrinted = true
+		}
+		let tmpDir = driver.TempWorkDir(jb.ctx)
+		let outExe = tmpDir + "/lin_bench_tmp" + spec.ExeSuffix()
+		let natErrs = match spec.arch {
+			.AArch64 => backend.CompileNativeArm64Full(files, rtFiles, outExe, false, true, jb.filter, spec)
+			.RiscV64 => backend.CompileNativeRiscV64Full(files, rtFiles, outExe, false, true, jb.filter, spec)
+			.LoongArch64 => backend.CompileNativeLoongArch64Full(files, rtFiles, outExe, false, true, jb.filter, spec)
+			_ => backend.CompileNativeForSpec(files, rtFiles, outExe, false, true, jb.filter, spec)
+		}
+		if natErrs.Len() > 0 {
+			for ne in natErrs {
+				driver.PrintRichDiag(ne, files)
+			}
+			return 1
+		}
+		let pkgDisp = manifest.PathToModDisplay(jb.ctx.entry)
+		let runLog = tmpDir + "/lin_bench_run.log"
+		_ = fs.Remove(runLog)
+		var runRc: I64 = 0
+		var rawOut = ""
+		if isLiveTable {
+			var cmd = process.Command.New(driver.ToExecPath(outExe))
+			cmd.Arg("--table")
+			cmd.Arg("--samples")
+			cmd.Arg(cfg.samples.ToString())
+			cmd.Arg("--warmup")
+			cmd.Arg(cfg.warmupMs.ToString())
+			cmd.Arg("--time")
+			cmd.Arg(cfg.timeMs.ToString())
+			cmd.Arg("--name-width")
+			cmd.Arg(liveNameW.ToString())
+			cmd.Arg("--pkg")
+			cmd.Arg(pkgDisp)
+			if multiPkg {
+				cmd.Arg("--prefix")
+				cmd.Arg(pkgDisp + ".")
+			}
+			if hasCompare {
+				cmd.Arg("--compare")
+				cmd.Arg(driver.ToExecPath(comparePath))
+				cmd.Arg("--cmp-width")
+				cmd.Arg(liveCmpW.ToString())
+			}
+			cmd.Arg("--out")
+			cmd.Arg(driver.ToExecPath(runLog))
+			runRc = match cmd.Status() {
+				.Ok(rc) => rc
+				.Err(_) => 1
+			}
+			rawOut = fs.ReadText(runLog).Ok() ?? ""
+			_ = fs.Remove(runLog)
+		} else {
+			var cmd = process.Command.New(driver.ToExecPath(outExe))
+			cmd.Arg("--raw")
+			cmd.Arg("--samples")
+			cmd.Arg(cfg.samples.ToString())
+			cmd.Arg("--warmup")
+			cmd.Arg(cfg.warmupMs.ToString())
+			cmd.Arg("--time")
+			cmd.Arg(cfg.timeMs.ToString())
+			match cmd.Output() {
+				.Ok(res) => {
+					runRc = res.status
+					rawOut = CombineProcessOutput(res)
+				}
+				.Err(_) => {
+					runRc = 1
+				}
+			}
+		}
+		_ = fs.Remove(outExe)
+		if runRc != 0 {
+			if !isLiveTable && rawOut.Len() > 0 {
+				Println(TrimTrailingNewlines(rawOut))
+			}
+			return runRc
+		}
+		var start: I64 = 0
+		var i: I64 = 0
+		for i <= rawOut.Len() {
+			if i == rawOut.Len() || rawOut.ByteAt(i) == b'\n' {
+				var end = i
+				if end > start && rawOut.ByteAt(end - 1) == b'\r' {
+					end -= 1
+				}
+				if end > start {
+					let ln = rawOut.Slice(start, end)
+					if ln.StartsWith("BENCH_DATA\t") {
+						let fs = SplitTabFields(ln)
+						if fs.Len() >= 12 {
+							rows.Push(box BenchRow{
+								pkg: pkgDisp
+								name: fs[1]
+								iters: ParseBenchI64Field(fs[2])
+								samples: ParseBenchI64Field(fs[3])
+								medianNs: ParseBenchF64Field(fs[4])
+								meanNs: ParseBenchF64Field(fs[5])
+								errPct: ParseBenchF64Field(fs[6])
+								minNs: ParseBenchF64Field(fs[7])
+								maxNs: ParseBenchF64Field(fs[8])
+								bytesPerOp: ParseBenchI64Field(fs[9])
+								allocBytes: ParseBenchF64Field(fs[10])
+								allocs: ParseBenchF64Field(fs[11])
+							})
+						}
+					}
+				}
+				start = i + 1
+			}
+			i += 1
+		}
+	}
+
+	let totalDt = unsafe { main_now_nanos() } - tAll0
+	if rows.Len() == 0 {
+		if cfg.format == "json" {
+			Println(#"{"version":""# + manifest.LIN_VERSION + #"","target":""# + spec.ShortName() + #"","benchmarks":[]}"#)
+		} else {
+			if liveHeaderPrinted {
+				Println(driver.BenchRepeatStr("-", liveLineW))
+			}
+			Println("0 benchmarks found")
+		}
+		return 0
+	}
+
+	if !isLiveTable && cfg.compareName != "" && !hasCompare && cfg.format != "json" {
+		Println("warning: baseline '" + cfg.compareName + "' not found at .lin/bench/" + cfg.compareName + ".tsv")
+	}
+	var hasThroughput = false
+	for r in rows {
+		if r.bytesPerOp > 0 {
+			hasThroughput = true
+		}
+	}
+
+	if isLiveTable {
+		Println(driver.BenchRepeatStr("-", liveLineW))
+		let plural = if rows.Len() == 1 {
+			"benchmark"
+		} else {
+			"benchmarks"
+		}
+		Println(rows.Len().ToString() + " " + plural + " finished in " + FormatDurationSecs(totalDt))
+		if cfg.saveName != "" {
+			let savedPath = SaveBenchBaseline(cfg.saveName, rows, spec)
+			Println("Saved baseline: " + savedPath)
+		}
+		return 0
+	}
+
+	if cfg.format == "json" {
+		let sb = StringBuilder.New()
+		sb.Append("{\n")
+		sb.Append(#"  "version": ""# + manifest.LIN_VERSION + "\",\n")
+		sb.Append(#"  "target": ""# + spec.ShortName() + "\",\n")
+		sb.Append(#"  "samples": "# + cfg.samples.ToString() + ",\n")
+		sb.Append(#"  "warmup_ms": "# + cfg.warmupMs.ToString() + ",\n")
+		sb.Append(#"  "time_ms": "# + cfg.timeMs.ToString() + ",\n")
+		sb.Append(#"  "benchmarks": [\#n"#)
+		var ri: I64 = 0
+		for r in rows {
+			let dispName = if multiPkg {
+				r.pkg + "." + r.name
+			} else {
+				r.name
+			}
+			sb.Append(#"    {"name": ""# + JsonEscapeBenchStr(dispName) + "\"")
+			sb.Append(#", "iters": "# + r.iters.ToString())
+			sb.Append(#", "samples": "# + r.samples.ToString())
+			sb.Append(#", "median_ns": "# + FormatBenchF64Fixed(r.medianNs, 2))
+			sb.Append(#", "mean_ns": "# + FormatBenchF64Fixed(r.meanNs, 2))
+			sb.Append(#", "err_pct": "# + FormatBenchF64Fixed(r.errPct, 2))
+			sb.Append(#", "min_ns": "# + FormatBenchF64Fixed(r.minNs, 2))
+			sb.Append(#", "max_ns": "# + FormatBenchF64Fixed(r.maxNs, 2))
+			sb.Append(#", "bytes_per_op": "# + r.bytesPerOp.ToString())
+			sb.Append(#", "alloc_bytes_per_op": "# + FormatBenchF64Fixed(r.allocBytes, 2))
+			sb.Append(#", "allocs_per_op": "# + FormatBenchF64Fixed(r.allocs, 2))
+			if hasCompare {
+				let baseNs = baseline.GetOr(r.pkg + "." + r.name, baseline.GetOr(r.name, 0.0))
+				if baseNs > 0.0 {
+					let pct = (r.medianNs - baseNs) / baseNs * 100.0
+					sb.Append(#", "vs_baseline_pct": "# + FormatBenchF64Fixed(pct, 2))
+				}
+			}
+			sb.Append(if ri + 1 < rows.Len() { "},\n" } else { "}\n" })
+			ri += 1
+		}
+		sb.Append("  ]\n}")
+		Println(sb.Build())
+	} else if cfg.format == "md" {
+		Println("`" + header + "`")
+		Println("")
+		let hSb = StringBuilder.New()
+		let sSb = StringBuilder.New()
+		hSb.Append("| Benchmark | Median | +/- | Mean |")
+		sSb.Append("| :--- | ---: | ---: | ---: |")
+		if hasCompare {
+			hSb.Append(" vs ")
+			hSb.Append(cfg.compareName)
+			hSb.Append(" |")
+			sSb.Append(" ---: |")
+		}
+		if hasThroughput {
+			hSb.Append(" Throughput |")
+			sSb.Append(" ---: |")
+		}
+		hSb.Append(" B/op | allocs/op |")
+		sSb.Append(" ---: | ---: |")
+		Println(hSb.Build())
+		Println(sSb.Build())
+		for r in rows {
+			let dispName = if multiPkg {
+				r.pkg + "." + r.name
+			} else {
+				r.name
+			}
+			let lSb = StringBuilder.New()
+			lSb.Append("| ")
+			lSb.Append(dispName)
+			lSb.Append(" | ")
+			lSb.Append(FormatBenchTime(r.medianNs))
+			lSb.Append(" | ")
+			lSb.Append(FormatBenchF64Fixed(r.errPct, 1))
+			lSb.Append("% | ")
+			lSb.Append(FormatBenchTime(r.meanNs))
+			lSb.Append(" |")
+			if hasCompare {
+				let baseNs = baseline.GetOr(r.pkg + "." + r.name, baseline.GetOr(r.name, 0.0))
+				lSb.Append(" ")
+				lSb.Append(FormatBenchDelta(r.medianNs, baseNs))
+				lSb.Append(" |")
+			}
+			if hasThroughput {
+				lSb.Append(" ")
+				lSb.Append(FormatBenchThroughput(r.bytesPerOp, r.medianNs))
+				lSb.Append(" |")
+			}
+			lSb.Append(" ")
+			lSb.Append(FormatBenchBytes(r.allocBytes))
+			lSb.Append(" | ")
+			lSb.Append(FormatBenchF64Fixed(r.allocs, 0))
+			lSb.Append(" |")
+			Println(lSb.Build())
+		}
+	} else {
+		// Default aligned terminal table
+		Println(header)
+		Println("")
+		var nameW: I64 = 24
+		for r in rows {
+			let dispName = if multiPkg {
+				r.pkg + "." + r.name
+			} else {
+				r.name
+			}
+			let w = driver.BenchDisplayWidth(dispName)
+			if w > nameW {
+				nameW = w
+			}
+		}
+		let medW: I64 = 11
+		let errW: I64 = 8
+		let meanW: I64 = 11
+		let cmpTitle = "vs " + cfg.compareName
+		let cmpW: I64 = if driver.BenchDisplayWidth(cmpTitle) + 2 > 10 {
+			driver.BenchDisplayWidth(cmpTitle) + 2
+		} else {
+			10
+		}
+		let tpW: I64 = 12
+		let bW: I64 = 10
+		let aW: I64 = 11
+
+		let hSb = StringBuilder.New()
+		hSb.Append(driver.BenchPadRight("Benchmark", nameW))
+		hSb.Append("  ")
+		hSb.Append(driver.BenchPadLeft("Median", medW))
+		hSb.Append("  ")
+		hSb.Append(driver.BenchPadLeft("+/-", errW))
+		hSb.Append("  ")
+		hSb.Append(driver.BenchPadLeft("Mean", meanW))
+		if hasCompare {
+			hSb.Append("  ")
+			hSb.Append(driver.BenchPadLeft(cmpTitle, cmpW))
+		}
+		if hasThroughput {
+			hSb.Append("  ")
+			hSb.Append(driver.BenchPadLeft("Throughput", tpW))
+		}
+		hSb.Append("  ")
+		hSb.Append(driver.BenchPadLeft("B/op", bW))
+		hSb.Append("  ")
+		hSb.Append(driver.BenchPadLeft("allocs/op", aW))
+		let hdr = hSb.Build()
+		let lineW = driver.BenchDisplayWidth(hdr)
+		Println(hdr)
+		Println(driver.BenchRepeatStr("-", lineW))
+		for r in rows {
+			let dispName = if multiPkg {
+				r.pkg + "." + r.name
+			} else {
+				r.name
+			}
+			let lSb = StringBuilder.New()
+			lSb.Append(driver.BenchPadRight(dispName, nameW))
+			lSb.Append("  ")
+			lSb.Append(driver.BenchPadLeft(FormatBenchTime(r.medianNs), medW))
+			lSb.Append("  ")
+			lSb.Append(driver.BenchPadLeft(FormatBenchF64Fixed(r.errPct, 1) + "%", errW))
+			lSb.Append("  ")
+			lSb.Append(driver.BenchPadLeft(FormatBenchTime(r.meanNs), meanW))
+			if hasCompare {
+				let baseNs = baseline.GetOr(r.pkg + "." + r.name, baseline.GetOr(r.name, 0.0))
+				lSb.Append("  ")
+				lSb.Append(driver.BenchPadLeft(FormatBenchDelta(r.medianNs, baseNs), cmpW))
+			}
+			if hasThroughput {
+				lSb.Append("  ")
+				lSb.Append(driver.BenchPadLeft(FormatBenchThroughput(r.bytesPerOp, r.medianNs), tpW))
+			}
+			lSb.Append("  ")
+			lSb.Append(driver.BenchPadLeft(FormatBenchBytes(r.allocBytes), bW))
+			lSb.Append("  ")
+			lSb.Append(driver.BenchPadLeft(FormatBenchF64Fixed(r.allocs, 0), aW))
+			Println(lSb.Build())
+		}
+		Println(driver.BenchRepeatStr("-", lineW))
+		let plural = if rows.Len() == 1 {
+			"benchmark"
+		} else {
+			"benchmarks"
+		}
+		Println(rows.Len().ToString() + " " + plural + " finished in " + FormatDurationSecs(totalDt))
+	}
+
+	if cfg.saveName != "" {
+		let savedPath = SaveBenchBaseline(cfg.saveName, rows, spec)
+		if cfg.format != "json" {
+			Println("Saved baseline: " + savedPath)
+		}
+	}
+	0
+}
