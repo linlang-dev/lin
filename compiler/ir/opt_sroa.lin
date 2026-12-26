@@ -474,6 +474,17 @@ fun IrRewriteTerm(term: IrTerm, remap: List[I64]) -> IrTerm {
 	}
 }
 
+fun IrInstMayTriggerGc(inst: IrInst) -> Bool {
+	match inst {
+		.CallDirect(_, _, _, _, _) | .CallExtern(_, _, _, _, _, _, _, _) |
+			.CallIndirect(_, _, _, _, _, _) | .CallDyn(_, _, _, _, _, _) |
+			.GcAlloc(_, _, _) | .Safepoint(_) | .RecoverCall(_, _, _, _, _) |
+			.InlineAsm(_, _, _, _) | .Panic(_) | .DeferRunUntil(_) |
+			.PinEnter(_) | .PinExit(_) => true
+		_ => false
+	}
+}
+
 /// Promotes non-escaping small aggregate slots (Option/Result/struct) via:
 /// 1) Same-block single-def Move propagation (including aggregates),
 /// 2) Write-once temp-slot forwarding (eliminating __tag_tmp_ / __ext_tmp_ copies),
@@ -486,7 +497,7 @@ fun PromoteAggregateSlots(fn: ^IrFunc) {
 
 	var anyCandSlot = false
 	for sl in fn.slots {
-		if (!sl.isGcRoot || fn.isNoGC) && !sl.isPinned && !sl.isVarParam && sl.size > 8 && sl.size <= 64 {
+		if !sl.isPinned && !sl.isVarParam && sl.size > 8 && sl.size <= 64 {
 			anyCandSlot = true
 			break
 		}
@@ -639,8 +650,7 @@ fun PromoteAggregateSlots(fn: ^IrFunc) {
 		si = 0
 		for si < nSlots {
 			let sl = fn.slots[si]
-			slotEsc.Push(sl.isPinned || sl.isVarParam || isParamSlot[si] || (sl.isGcRoot && !fn.isNoGC) ||
-				sl.size <= 0 || sl.size > 64)
+			slotEsc.Push(sl.isPinned || sl.isVarParam || isParamSlot[si] || sl.size <= 0 || sl.size > 64)
 			si += 1
 		}
 		for blk in fn.blocks {
@@ -893,14 +903,21 @@ fun PromoteAggregateSlots(fn: ^IrFunc) {
 								loadVToSrc[s] >= 0 {
 							let sSrc = loadVToSrc[s]
 							let sDst = addrSlot[a]
+							let gcCompat = !fn.slots[sSrc].isGcRoot ||
+								(fn.slots[sDst].isGcRoot && fn.slots[sSrc].layoutId == fn.slots[sDst].layoutId)
 							if sSrc != sDst && !slotEsc[sDst] && !isElideDst[sSrc] &&
 									elideTo[sSrc] < 0 && elideTo[sDst] < 0 && wBlk[sSrc] == bi &&
 									rPos[sSrc] < ii && fn.slots[sSrc].size == ssz &&
-									fn.slots[sDst].size == ssz && dstClaimedBlk[sDst] != bi {
-								// Ensure sDst is neither read nor written between first write to sSrc and this Store
+									fn.slots[sDst].size == ssz && dstClaimedBlk[sDst] != bi && gcCompat {
+								// Ensure sDst is neither read nor written (and no GC op when isGcRoot) between first write to sSrc and this Store
+								let checkGc = fn.slots[sSrc].isGcRoot && !fn.isNoGC
 								var conflict = false
 								var ci = wMinPos[sSrc]
 								for ci < ii {
+									if checkGc && IrInstMayTriggerGc(blk.insts[ci]) {
+										conflict = true
+										break
+									}
 									match blk.insts[ci] {
 										.Load(_, ta, _, _, _) | .RawLoad(_, ta, _, _, _) |
 											.Store(ta, _, _, _, _) | .RawStore(ta, _, _, _, _) |
@@ -984,8 +1001,7 @@ fun PromoteAggregateSlots(fn: ^IrFunc) {
 		si = 0
 		for si < nSlots {
 			let sl = fn.slots[si]
-			let esc = sl.isPinned || sl.isVarParam || isParamSlot[si] || (sl.isGcRoot && !fn.isNoGC) ||
-				sl.size <= 0 || sl.size > 64
+			let esc = sl.isPinned || sl.isVarParam || isParamSlot[si] || sl.size <= 0 || sl.size > 64
 			slotEsc.Push(esc)
 			si += 1
 		}
@@ -1416,7 +1432,9 @@ fun PromoteAggregateSlots(fn: ^IrFunc) {
 							}
 						}
 					}
-					if canFwd && s1 != si && fn.slots[s1].size == fn.slots[si].size {
+					let gcFwdOk = !fn.slots[si].isGcRoot ||
+						(fn.slots[s1].isGcRoot && fn.slots[s1].layoutId == fn.slots[si].layoutId)
+					if canFwd && gcFwdOk && s1 != si && fn.slots[s1].size == fn.slots[si].size {
 						tgt = s1
 						anyFwd = true
 					}
@@ -1545,8 +1563,7 @@ fun PromoteAggregateSlots(fn: ^IrFunc) {
 		si = 0
 		for si < nSlots {
 			let sl = fn.slots[si]
-			let ok = (!sl.isGcRoot || fn.isNoGC) && !sl.isPinned && !sl.isVarParam && !isParamSlot[si] &&
-				sl.size > 0 && sl.size <= 64
+			let ok = !sl.isPinned && !sl.isVarParam && !isParamSlot[si] && sl.size > 0 && sl.size <= 64
 			eligible.Push(ok)
 			si += 1
 		}
@@ -1841,6 +1858,205 @@ fun PromoteAggregateSlots(fn: ^IrFunc) {
 				eligible[addrSlot[vi]] = false
 			}
 			vi += 1
+		}
+
+		// GC soundness gate for Phase 3 SROA: any `isGcRoot` slot in a GC-capable function may only be
+		// scalar-replaced when ZERO GC-triggering instructions can execute between any write and any read.
+		if !fn.isNoGC {
+			var anyGcCand = false
+			si = 0
+			for si < nSlots {
+				if eligible[si] && fieldCnt[si] > 0 && fn.slots[si].isGcRoot {
+					anyGcCand = true
+					break
+				}
+				si += 1
+			}
+			if anyGcCand {
+				let nB = fn.blocks.Len()
+				let blkFirstGc = IrNewI64List(nB, -1)
+				let blkLastGc = IrNewI64List(nB, -1)
+				let blkPreds: List[List[I64]] = []
+				var biGc = 0
+				for biGc < nB {
+					blkPreds.Push([])
+					let blk = fn.blocks[biGc]
+					var ii = 0
+					for ii < blk.insts.Len() {
+						if IrInstMayTriggerGc(blk.insts[ii]) {
+							if blkFirstGc[biGc] < 0 {
+								blkFirstGc[biGc] = ii
+							}
+							blkLastGc[biGc] = ii
+						}
+						ii += 1
+					}
+					biGc += 1
+				}
+				biGc = 0
+				for biGc < nB {
+					match fn.blocks[biGc].term {
+						.Br(tb) => {
+							if tb >= 0 && tb < nB {
+								blkPreds[tb].Push(biGc)
+							}
+						}
+						.CondBr(_, tb, eb) => {
+							if tb >= 0 && tb < nB {
+								blkPreds[tb].Push(biGc)
+							}
+							if eb >= 0 && eb < nB {
+								blkPreds[eb].Push(biGc)
+							}
+						}
+						.Switch(_, _, cbs, db) => {
+							for cb in cbs {
+								if cb >= 0 && cb < nB {
+									blkPreds[cb].Push(biGc)
+								}
+							}
+							if db >= 0 && db < nB {
+								blkPreds[db].Push(biGc)
+							}
+						}
+						_ => {}
+					}
+					biGc += 1
+				}
+
+				si = 0
+				for si < nSlots {
+					if !eligible[si] || fieldCnt[si] == 0 || !fn.slots[si].isGcRoot {
+						si += 1
+						continue
+					}
+					var accBlk = -1
+					var accMulti = false
+					var minPos = 1000000000
+					var maxPos = -1
+					let wBlks: List[I64] = []
+					let rBlks: List[I64] = []
+					let blkMinW = IrNewI64List(nB, 1000000000)
+					let blkMaxR = IrNewI64List(nB, -1)
+					var biS = 0
+					for biS < nB {
+						let blk = fn.blocks[biS]
+						var ii = 0
+						for ii < blk.insts.Len() {
+							var isW = false
+							var isR = false
+							var hit = false
+							match blk.insts[ii] {
+								.ZeroMem(a, _) | .Store(a, _, _, _, _) | .RawStore(a, _, _, _, _) => {
+									if a >= 0 && a < nV && addrSlot[a] == si {
+										isW = true
+										hit = true
+									}
+								}
+								.Load(_, a, _, _, _) | .RawLoad(_, a, _, _, _) => {
+									if a >= 0 && a < nV && addrSlot[a] == si {
+										isR = true
+										hit = true
+									}
+								}
+								_ => {}
+							}
+							if hit {
+								if accBlk < 0 {
+									accBlk = biS
+								} else if accBlk != biS {
+									accMulti = true
+								}
+								if ii < minPos {
+									minPos = ii
+								}
+								if ii > maxPos {
+									maxPos = ii
+								}
+								if isW {
+									if blkMinW[biS] == 1000000000 {
+										wBlks.Push(biS)
+									}
+									if ii < blkMinW[biS] {
+										blkMinW[biS] = ii
+									}
+								}
+								if isR {
+									if blkMaxR[biS] < 0 {
+										rBlks.Push(biS)
+									}
+									if ii > blkMaxR[biS] {
+										blkMaxR[biS] = ii
+									}
+								}
+							}
+							ii += 1
+						}
+						biS += 1
+					}
+					var safeGc = false
+					if !accMulti && accBlk >= 0 {
+						var hasGc = false
+						var ci = minPos
+						for ci <= maxPos {
+							if IrInstMayTriggerGc(fn.blocks[accBlk].insts[ci]) {
+								hasGc = true
+								break
+							}
+							ci += 1
+						}
+						safeGc = !hasGc
+					} else if accMulti && wBlks.Len() > 0 && rBlks.Len() > 0 {
+						safeGc = true
+						for wb in wBlks {
+							if blkLastGc[wb] >= blkMinW[wb] {
+								safeGc = false
+								break
+							}
+						}
+						if safeGc {
+							for rb in rBlks {
+								let preds = blkPreds[rb]
+								if blkMinW[rb] < 1000000000 {
+									if blkFirstGc[rb] >= 0 && blkFirstGc[rb] <= blkMaxR[rb] {
+										for pr in preds {
+											if pr != rb && blkMinW[pr] < 1000000000 {
+												safeGc = false
+												break
+											}
+										}
+									}
+									if !safeGc {
+										break
+									}
+									continue
+								}
+								if blkFirstGc[rb] >= 0 && blkFirstGc[rb] <= blkMaxR[rb] {
+									safeGc = false
+									break
+								}
+								if preds.Len() == 0 {
+									safeGc = false
+									break
+								}
+								for pr in preds {
+									if blkMinW[pr] == 1000000000 {
+										safeGc = false
+										break
+									}
+								}
+								if !safeGc {
+									break
+								}
+							}
+						}
+					}
+					if !safeGc {
+						eligible[si] = false
+					}
+					si += 1
+				}
+			}
 		}
 
 		var anySroa = false
