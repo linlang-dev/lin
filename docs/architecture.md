@@ -132,3 +132,48 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | **热更新**（`runtime/hot/` RCU 快照 VM + `std.hot` 门面与文件监听） | `HAS_GC` / `HAS_FS` / `HAS_THREADS` | ✅ | 部分（文件+内存加载，无 watch） | 部分（内存加载） | — |
 | **无 FPU 软浮点**（`--soft-float`） | — | — | — | — | ✅ |
 | **门禁统一迁移**（`compiler/` 与 `std/` 现有 `@file:When`） | 5 能力位 | ✅ | ✅ | ✅ | — |
+
+## 内部与运行时符号命名规范
+
+Lin 的源码内建、运行时导出与编译器合成符号按架构层次严格划分为 **4 个命名空间**，避免符号冲突并明确编译期/链接期/运行期边界。
+
+### 1. 四大符号命名空间总览
+
+| 前缀 | 命名风格 | 所在层 | 是否进入符号表 | 职责边界与代表示例 |
+| --- | --- | --- | :---: | --- |
+| **`__Lin*`** | 双下划线 + `PascalCase` | `core/`、`std/prelude/` 源码 | 否（编译期消解） | 源码级编译器内建（`@Intrinsic`）：在 IR lowering 阶段直接替换为机器指令或 IR 节点，永不落盘。例：`__LinAesEncRaw`、`__LinAvx2FmaPdRaw`、`__LinPopcnt64Raw`、`__LinCpuIdRaw`、`__LinListSeq`、`__LinHashTag` |
+| **`lin_<subsys>_*`** | 单前缀 + `snake_case` | `runtime/` `@Export` / `core`/`std` `@Extern` | 是（C ABI 函数） | 普通运行时函数库，按子系统分前缀，供编译器 `CallDirect` 与标准库 `@Extern` 调用。例：`lin_gc_alloc`、`lin_sched_yield`、`lin_list_push`、`lin_os_env`、`lin_cov_reset` |
+| **`__lin_*`** | 双下划线 + `snake_case` | 编译器/链接器/汇编/`compiler-rt` 级 | 是（保留符号） | 编译器合成符号、链接器段与启动钩子、软浮点/宽整数/协程汇编桩、编译器直接访存的全局标志及用户可覆写弱钩子（类比 C/LLVM 的 `__cxa_*`、`__aeabi_*`）。例：`__lin_str_*`、`__lin_vtbl_*`、`__lin_td_*`、`__lin_sf_f64_add`、`__lin_gc_safepoint_flag`、`__lin_global_alloc` |
+| **无前缀标准 C ABI** | 标准 C 命名 | `runtime/native/native_linux_sys.lin`、`runtime/wasm/wasm_shim.lin` | 是（零 libc / WASM 兼容） | 仅在无 libc（纯 syscall Linux）或 WASM 环境下故意提供的标准 C / POSIX 符号（如 `memcpy`、`memset`、`malloc`、`free`、`abort`、`mmap`、`pthread_*`），**禁止**用于 Lin 私有辅助函数 |
+
+### 2. `lin_<subsys>_*` 运行时子系统清单
+
+| 类别 | 前缀 | 职责说明 |
+| --- | --- | --- |
+| **容器与字符串** | `lin_str_*`、`lin_sb_*`、`lin_list_*`、`lin_map_*`、`lin_slice_*`、`lin_eq_*`、`lin_hash_*` | 字符串、`StringBuilder`、动态数组、哈希表、切片操作与通用比较/哈希运行时辅助 |
+| **内存与安全检测** | `lin_gc_*`、`lin_raw_*`、`lin_memcheck_*`、`lin_ubsan_*`、`lin_race_*` | 并发 GC 分配/根追踪/回收、底层无托管原始分配、`--memcheck` / `--ubsan` / `--race` 检测桩 |
+| **并发与网络** | `lin_sched_*`、`lin_task_*`、`lin_chan_*`、`lin_mutex_*`、`lin_wait_*`、`lin_netpoll_*` | M:N 协程调度器、任务生成/join、通道、互斥锁、原子三态 `WaitSlot` 与跨平台异步 Netpoller |
+| **OS 与平台支撑** | `lin_os_*`、`lin_fs_*`、`lin_plat_*`、`lin_nat_*`（仅限后端汇编桩）、`lin_sys_*`、`lin_wasm_*` | 进程/环境/退出（含 `lin_os_init_args`、`lin_os_set_args`、`lin_os_set_envp`、`lin_os_environ`）、基础文件 IO、平台抽象 HAL（Win/Unix/WASM）、原生后端发射的汇编/元数据桩桥接（`x64`/`arm64`/`rv64`/`la64` → `runtime/native/*.lin` `@Extern`）、底层系统调用封装与 WASM 格式化/打印辅助（`lin_wasm_fmt_*`、`lin_wasm_print_*`） |
+| **工具链与运行态** | `lin_test_*`、`lin_bench_*`、`lin_fuzz_*`、`lin_cov_*`、`lin_hot_*`、`lin_prof_*`、`lin_assert_*`、`lin_panic_*`、`lin_defer_*`、`lin_recover_*`、`lin_print_*` | `@Test` / `@Bench` / `@Fuzz` / 覆盖率 / 热更新 VM / 剖析 / 断言 / panic / defer / recover 与标准打印 |
+
+### 3. `__lin_*` 编译器/链接器保留前缀清单
+
+1. **编译器合成元信息与辅助函数**：
+   - 字符串与只读数据：`__lin_str_*`、`__lin_bstr_*`、`__lin_ro_sl_*`、`__lin_ubsan_loc_*`
+   - 虚表与类型描述符：`__lin_vt_*`（方法包装）、`__lin_vtbl_*`（虚表数据）、`__lin_td_*`（类型描述符）、`__lin_td_name_*`（类型名）、`__lin_td_offs_*`（字段偏移）
+   - 泛型/派生与控制流合成：`__lin_closure_*`、`__lin_fnwrap_*`、`__lin_defer_fn_*`、`__lin_defer_panic_*`、`__lin_recover_fn_*`、`__lin_spawn_fn_*`、`__lin_clone_*`、`__lin_drop_*`、`__lin_eq_*`、`__lin_eqval_*`、`__lin_cmpval_*`、`__lin_hash_*`、`__lin_hashval_*`、`__lin_dbg_*`、`__lin_tostr_*`、`__lin_serde`
+   - 全局/TLS/初始化与栈图：`__lin_global_*`（模块全局槽）、`__lin_mod_init_*`、`__lin_mod_reg_gc_*`、`__lin_mod_tls_init_*`、`__lin_tls_*`、`__lin_stack_funcs`、`__lin_stack_sites`、`__lin_debug_funcs`、`__lin_cov_counters`、`__lin_cov_meta_str`
+   - 热更新元数据：`__lin_hot_abi_hash_str`、`__lin_hot_aot_addrs`、`__lin_hot_baseline_desc`、`__lin_hot_global_addrs`、`__lin_hot_patch_table`
+2. **链接器段边界与启动入口钩子**：`__lin_text_base`、`__lin_text_end`、`__lin_rdata_base`、`__lin_data_lma`、`__lin_data_len`、`__lin_bss_start`、`__lin_crt_main`、`__lin_test_main`、`__lin_bench_main`、`__lin_fuzz_main`、`__lin_so_init`、`__lin_so_fini`、`__lin_so_inited`、`__lin_rt_init_globals`、`__lin_user_init_globals`、`__lin_user_register_gc_roots`、`__lin_user_tls_init`、`__lin_user_panic_hook`
+3. **软浮点 / 宽整数 / 协程 / 汇编 / WASM `compiler-rt` 垫片**：`__lin_sf_f32_*`、`__lin_sf_f64_*`、`__lin_i128_*`、`__lin_u128_*`、`__lin_f16_to_f32`、`__lin_f32_to_f16`、`__lin_f64_to_f16`、`__lin_f64_to_i128`、`__lin_f64_to_u128`、`__lin_rv32_*`、`__lin_cm_*`、`__lin_wasm_*`（`alloc`/`memcpy`/`memset`/`write_stdout`/`proc_exit`/`clock_nanos`/`trap`/`stack_ptr`/`stack_top`/`set_gc_wb`）、`__lin_coro_start`、`__lin_coro_switch`、`__lin_coro_trampoline`、`__lin_setjmp`、`__lin_longjmp`、`__lin_nat_panic_div0`、`__lin_nat_panic_mod0`、`__lin_div_zero_panic`、`__lin_rem_zero_panic`
+4. **编译器直接访存的运行时全局变量**：`__lin_gc_safepoint_flag`、`__lin_gc_wb_enabled`、`__lin_gc_enter_blocking_capture`、`__lin_linux_envp`、`__lin_sys_envp`、`__lin_main_tls_buf`、`__lin_sys_main_tls_page`
+5. **用户可覆写全局弱钩子**：`__lin_global_alloc`、`__lin_global_alloc_zeroed`、`__lin_global_realloc`、`__lin_global_free`（默认由 `runtime/` 实现，用户通过 `@GlobalAllocator` 替换）
+
+### 4. 新增符号决策策略与注意事项
+
+1. **按层级三选一，禁止混用**：
+   - 在 IR 降级时直接消除、不落符号表的语言/硬件原语 → `__Lin<Action>[Raw]`（`PascalCase`）。
+   - 由 `runtime/` 导出、走标准 C ABI 调用的普通运行时函数 → `lin_<subsys>_<action>`（`snake_case`），优先复用既有子系统前缀。
+   - 编译器/链接器合成的数据与辅助函数、汇编/软浮点/宽整数垫片、编译器直接读写的全局状态标志或用户可覆写弱钩子 → `__lin_<subsys>_<name>`（`snake_case`）。
+2. **禁止新增无前缀的私有导出**：除零 libc / WASM 必需的标准 C / POSIX 兼容符号外，`runtime/` 中的所有 `@Export` 均须带 `lin_` 或 `__lin_` 前缀（如 WASM 内部辅助应使用 `lin_wasm_*` 而非裸 `wasm_*`）。仅在 `runtime/` 包内部互调的函数直接使用普通 Lin 函数调用，**不加 `@Export("lin_*")`**；`@Export("lin_*")` 仅用于跨边界入口（编译器直接发射调用、`core`/`std` `@Extern` 调用、或跨平台链接期多态实现）。
+3. **修改存量符号须评估 `stage0` 与零 libc 链接器影响**：`compiler/backend/*/lmod_*.lin`（特别是 Linux 零 libc 符号识别与死代码裁剪）、`runtime/hot/` 及各平台启动桩直接按前缀/精确符号名匹配；批量重命名存量 `lin_*` / `__lin_*` 前须同步更新四套链接器并评估是否需要 bump `stage0`。为保持 `stage0-20261226-3d29199` 冷启动兼容，当前共保留 **13 条** `TODO(stage0-bump)` 过渡转发导出，待下次 `just bump-stage0` 后统一删除：`runtime/platform.lin`（`lin_set_args`）、`runtime/strings.lin`（`lin_i64_to_str`）、`runtime/native/native_gc.lin`（`lin_rt_gc_inhibit_get`/`set`、`lin_rt_gc_alloc_bytes`、`lin_nat_dump_backtrace`、`lin_nat_safepoint_poll`、`lin_nat_gc_enter_blocking`/`exit_blocking`）、`runtime/native/native_sched.lin`（`lin_nat_coro_entry`、`lin_nat_gc_walk_coros`、`lin_nat_sched_shutdown`）与 `runtime/native/native_shim.lin`（`lin_nat_init_args`）。原 `lin_rt_*` 已全部归并至对应领域子系统；原 `lin_nat_*` 导出也已全部归位，`lin_nat_*` 现专指后端发射的汇编/元数据桩。
