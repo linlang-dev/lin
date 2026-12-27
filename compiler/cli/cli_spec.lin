@@ -1,0 +1,1342 @@
+@file:When(BuildTarget.HAS_THREADS)
+
+// [experimental] `lin spec` subcommand (check / verify / lock).
+// Sidecar `.lins` contract discovery, `.lins.lock` enforcement, L1 sem/audit verification,
+// and L2 in-memory virtual test harness execution with per-contract hard OS timeouts.
+
+import std.fs
+import std.os
+import std.path
+import std.json
+import std.process
+import std.strings
+import std.time
+import diag
+import syntax
+import target
+import manifest
+import sem
+import ir
+import backend
+import tools
+import driver
+
+struct SpecDiscoveredFile {
+	pub absPath: String
+	pub relToPkg: String
+	pub rootDir: String
+	pub isSidecar: Bool
+	pub dirMod: String
+}
+
+struct SpecReportEntry {
+	pub contract: String
+	pub file: String
+	pub line: I64
+	pub level: String
+	pub status: String
+	pub code: String
+	pub message: String = ""
+	pub validCases: I64 = 0
+	pub totalGenerated: I64 = 0
+	pub seed: I64 = 0
+	pub hasCounterexample: Bool = false
+	pub ceArgs: List[String] = []
+	pub ceActual: String = ""
+	pub ceViolated: String = ""
+}
+
+fun SpecNormSlashes(raw: String) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	let n = raw.Len()
+	for i < n {
+		let b = raw.ByteAt(i)
+		if b == b'\\' {
+			sb.AppendByte(b'/')
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	var out = sb.Build()
+	for out.Len() > 1 && out.EndsWith("/") {
+		out = out.Slice(0, out.Len() - 1)
+	}
+	out
+}
+
+fun SpecIsHiddenDir(name: String) -> Bool {
+	name.StartsWith(".") || name == "node_modules" || name == "target"
+}
+
+fun SpecRelFrom(root: String, full: String) -> String {
+	let nr = SpecNormSlashes(root)
+	let nf = SpecNormSlashes(full)
+	if nf == nr {
+		return "."
+	}
+	if nf.StartsWith(nr + "/") {
+		return nf.Slice(nr.Len() + 1, nf.Len())
+	}
+	nf
+}
+
+fun SpecDirToModPath(rootDir: String, fileAbsPath: String) -> String {
+	let rel = SpecRelFrom(rootDir, manifest.DirOfPath(fileAbsPath))
+	if rel == "" || rel == "." {
+		return "."
+	}
+	rel.Replace("/", ".")
+}
+
+fun SpecCollectLinsFilesRec(dir: String, out: List[String]) {
+	if !fs.IsDir(dir) {
+		return
+	}
+	let ents = match fs.ListEntries(dir) {
+		.Ok(xs) => xs
+		.Err(_) => return
+	}
+	ents.Sort()
+	for ent in ents {
+		if ent == "." || ent == ".." || SpecIsHiddenDir(ent) {
+			continue
+		}
+		let child = manifest.JoinRel(dir, ent)
+		if fs.IsDir(child) {
+			SpecCollectLinsFilesRec(child, out)
+		} else if ent.EndsWith(".lins") {
+			out.Push(SpecNormSlashes(child))
+		}
+	}
+}
+
+fun SpecDirHasLinFiles(dir: String) -> Bool {
+	if !fs.IsDir(dir) {
+		return false
+	}
+	let ents = match fs.ListEntries(dir) {
+		.Ok(xs) => xs
+		.Err(_) => return false
+	}
+	for ent in ents {
+		if ent.EndsWith(".lin") && !ent.EndsWith("_test.lin") && !ent.EndsWith("_bench.lin") {
+			let child = manifest.JoinRel(dir, ent)
+			if !fs.IsDir(child) {
+				return true
+			}
+		}
+	}
+	false
+}
+
+fun SpecCollectPackageLins(pkgDir: String, m: manifest.Manifest) -> List[SpecDiscoveredFile] {
+	let out: List[SpecDiscoveredFile] = []
+	let seen: Set[String] = []
+	let entryDir = SpecNormSlashes(driver.CanonicalAbsPath(manifest.JoinRel(pkgDir, if m.entry != "" { m.entry } else { "src" })))
+	let specDirRaw = if m.spec.entry != "" { m.spec.entry } else { "specs" }
+	let specDir = SpecNormSlashes(driver.CanonicalAbsPath(manifest.JoinRel(pkgDir, specDirRaw)))
+	let pkgAbs = SpecNormSlashes(driver.CanonicalAbsPath(pkgDir))
+
+	let sidePaths: List[String] = []
+	SpecCollectLinsFilesRec(entryDir, sidePaths)
+	for p in sidePaths {
+		if !seen.Has(p) {
+			seen.Add(p)
+			out.Push(SpecDiscoveredFile{
+				absPath: p
+				relToPkg: SpecRelFrom(pkgAbs, p)
+				rootDir: entryDir
+				isSidecar: true
+				dirMod: SpecDirToModPath(entryDir, p)
+			})
+		}
+	}
+	if specDir != entryDir && fs.IsDir(specDir) {
+		let extPaths: List[String] = []
+		SpecCollectLinsFilesRec(specDir, extPaths)
+		for p in extPaths {
+			if !seen.Has(p) {
+				seen.Add(p)
+				out.Push(SpecDiscoveredFile{
+					absPath: p
+					relToPkg: SpecRelFrom(pkgAbs, p)
+					rootDir: specDir
+					isSidecar: false
+					dirMod: SpecDirToModPath(specDir, p)
+				})
+			}
+		}
+	}
+	out
+}
+
+fun SpecBuildLockEntries(files: List[SpecDiscoveredFile]) -> List[tools.SpecLockFileEntry] {
+	let out: List[tools.SpecLockFileEntry] = []
+	for f in files {
+		let raw = fs.ReadText(f.absPath).Ok() ?? ""
+		out.Push(tools.SpecLockFileEntry{
+			relPath: f.relToPkg
+			sha256: tools.SpecSha256Str(raw)
+		})
+	}
+	out
+}
+
+fun SpecResolveTargetModule(
+	sf: tools.SpecFile,
+	df: SpecDiscoveredFile,
+	entryDir: String,
+	hasManifest: Bool,
+	pkgName: String,
+	errs: List[diag.Diagnostic],
+) -> String {
+	if !hasManifest {
+		if sf.moduleSpec != "." {
+			errs.Push(diag.NewDiagAt(
+				.SPEC001,
+				df.absPath,
+				diag.PackSpan(sf.headerLine, 1, 1),
+				"single-file mode without lin.toml requires 'spec module .'",
+			))
+		}
+		return "."
+	}
+	if df.isSidecar {
+		if sf.moduleSpec == "." {
+			return df.dirMod
+		}
+		if sf.moduleSpec != df.dirMod {
+			errs.Push(diag.NewDiagAt(
+				.SPEC001,
+				df.absPath,
+				diag.PackSpan(sf.headerLine, 1, 1),
+				"sidecar spec module '" + sf.moduleSpec + "' must match its directory module '" + df.dirMod + "' (or use 'spec module .')",
+			))
+		}
+		return df.dirMod
+	}
+	// External spec tree
+	if sf.moduleSpec == "." {
+		return df.dirMod
+	}
+	// Reject package-name confusion when that module path doesn't exist under entryDir
+	let resolved = sf.moduleSpec
+	if pkgName != "" && (resolved == pkgName || resolved.StartsWith(pkgName + ".")) {
+		let candDir = SpecNormSlashes(manifest.JoinRel(entryDir, manifest.ImportRelDir(resolved)))
+		if !fs.IsDir(candDir) {
+			errs.Push(diag.NewDiagAt(
+				.SPEC001,
+				df.absPath,
+				diag.PackSpan(sf.headerLine, 1, 1),
+				"spec module '" + resolved + "' must be relative to [package].entry and must not include package name '" + pkgName + "'",
+			))
+		}
+	}
+	resolved
+}
+
+fun SpecBuildPolicyRuleSet(ps: tools.SpecPolicySummary) -> driver.PolicyRuleSet {
+	let fnRules: Map[String, driver.FnPolicyOverride] = [:]
+	let fnKeys: Set[String] = []
+	for k, _ in ps.fnForbidCaps {
+		fnKeys.Add(k)
+	}
+	for k, _ in ps.fnAllowCaps {
+		fnKeys.Add(k)
+	}
+	for k, _ in ps.fnForbidCalls {
+		fnKeys.Add(k)
+	}
+	for k, _ in ps.fnAllowCalls {
+		fnKeys.Add(k)
+	}
+	for k, _ in ps.fnForbidImports {
+		fnKeys.Add(k)
+	}
+	for k, _ in ps.fnAllowImports {
+		fnKeys.Add(k)
+	}
+	for k in fnKeys {
+		fnRules.Set(k, driver.FnPolicyOverride{
+			forbidCaps: ps.fnForbidCaps.GetOr(k, [])
+			allowCaps: ps.fnAllowCaps.GetOr(k, [])
+			forbidCalls: ps.fnForbidCalls.GetOr(k, [])
+			allowCalls: ps.fnAllowCalls.GetOr(k, [])
+			forbidImports: ps.fnForbidImports.GetOr(k, [])
+			allowImports: ps.fnAllowImports.GetOr(k, [])
+		})
+	}
+	driver.PolicyRuleSet{
+		moduleForbidCaps: ps.moduleForbidCaps
+		moduleForbidCalls: ps.moduleForbidCalls
+		moduleForbidImports: ps.moduleForbidImports
+		fnRules: fnRules
+		anyFnAllowsFs: ps.anyFnAllowsFs
+		anyFnAllowsNet: ps.anyFnAllowsNet
+		anyFnAllowsProcess: ps.anyFnAllowsProcess
+	}
+}
+
+fun SpecExtractPrefixedLine(text: String, prefix: String, lastOnly: Bool) -> String {
+	var found = ""
+	for raw in text.Split("\n") {
+		let line = raw.Trim()
+		if line.StartsWith(prefix) {
+			let payload = line.Slice(prefix.Len(), line.Len())
+			if !lastOnly {
+				return payload
+			}
+			found = payload
+		}
+	}
+	found
+}
+
+fun SpecRunCaseWithTimeoutWorker(exePath: String, caseIdx: I64, timeoutMs: I64) -> struct(Bool, Bool, String, String) {
+	// Returns (exitedOk, timedOut, stdout, stderr)
+	var cmd = process.Command.New(driver.ToExecPath(exePath))
+	cmd.Env("LIN_SPEC_CASE", caseIdx.ToString())
+	cmd.Stdout(.Piped)
+	cmd.Stderr(.Piped)
+	cmd.Arg("--quiet")
+	var child = match cmd.Spawn() {
+		.Ok(ch) => ch
+		.Err(e) => return .(false, false, "", "failed to spawn spec runner: " + e.ToString())
+	}
+	let outOpt = child.TakeStdout()
+	let errOpt = child.TakeStderr()
+	let outTask = spawn {
+		match outOpt {
+			.Some(s) => {
+				var r = s
+				let buf: List[U8] = []
+				for {
+					let n = r.Read(buf, 4096)
+					match n {
+						.Ok(got) => if got <= 0 { break }
+						.Err(_) => break
+					}
+				}
+				r.Close()
+				String.FromBytes(buf.AsSlice())
+			}
+			.None => ""
+		}
+	}
+	let errTask = spawn {
+		match errOpt {
+			.Some(s) => {
+				var r = s
+				let buf: List[U8] = []
+				for {
+					let n = r.Read(buf, 4096)
+					match n {
+						.Ok(got) => if got <= 0 { break }
+						.Err(_) => break
+					}
+				}
+				r.Close()
+				String.FromBytes(buf.AsSlice())
+			}
+			.None => ""
+		}
+	}
+	let waitCh: Channel[Bool] = Channel.New(1)
+	let waiterCopy = child
+	let waitTask = spawn {
+		var wc = waiterCopy
+		_ = wc.Wait()
+		_ = waitCh <- true
+		0
+	}
+	var timedOut = false
+	match waitCh.RecvTimeout(time.Duration.FromMillis(timeoutMs)) {
+		.Ok(_) => {}
+		.Empty => {
+			timedOut = true
+			_ = child.Kill()
+		}
+		.Closed => {}
+	}
+	_ = waitTask.Join()
+	child.Close()
+	let stdoutText = outTask.Join()
+	let stderrText = errTask.Join()
+	.(true, timedOut, stdoutText, stderrText)
+}
+
+fun SpecRunCaseWithTimeout(exePath: String, caseIdx: I64, timeoutMs: I64) -> struct(Bool, Bool, String, String) {
+	// Run off the main coroutine (pinned to Worker 0) so any free worker can resume RecvTimeout and call Kill().
+	let tk = spawn SpecRunCaseWithTimeoutWorker(exePath, caseIdx, timeoutMs)
+	tk.Join()
+}
+
+fun SpecParseResultJson(rawJson: String, meta: tools.SpecRunCaseMeta) -> SpecReportEntry {
+	let root = match json.Parse(rawJson) {
+		.Ok(v) => v
+		.Err(_) => {
+			return SpecReportEntry{
+				contract: meta.contract
+				file: meta.file
+				line: meta.line
+				level: "L2"
+				status: "failed"
+				code: "SPEC007"
+				message: "failed to parse spec runner output"
+			}
+		}
+	}
+	var hasCe = false
+	let ceArgs: List[String] = []
+	var ceActual = ""
+	var ceViol = ""
+	if let .Some(ce) = root.Get("counterexample") {
+		hasCe = true
+		if let .Some(arr) = ce.GetArr("args") {
+			for item in arr {
+				ceArgs.Push(item.AsStr() ?? item.Stringify())
+			}
+		}
+		ceActual = ce.GetStr("actual") ?? ""
+		ceViol = ce.GetStr("violated") ?? ""
+	}
+	SpecReportEntry{
+		contract: root.GetStr("contract") ?? meta.contract
+		file: root.GetStr("file") ?? meta.file
+		line: root.GetInt("line") ?? meta.line
+		level: root.GetStr("level") ?? "L2"
+		status: root.GetStr("status") ?? "failed"
+		code: root.GetStr("code") ?? ""
+		message: ceViol
+		validCases: root.GetInt("validCases") ?? 0
+		totalGenerated: root.GetInt("totalGenerated") ?? 0
+		seed: root.GetInt("seed") ?? 0
+		hasCounterexample: hasCe
+		ceArgs: ceArgs
+		ceActual: ceActual
+		ceViolated: ceViol
+	}
+}
+
+fun SpecAppendDiagsToReport(diags: List[diag.Diagnostic], level: String, out: List[SpecReportEntry]) {
+	for d in diags {
+		let ln = diag.SpanLine(d.span)
+		out.Push(SpecReportEntry{
+			contract: ""
+			file: d.file
+			line: if ln > 0 { ln } else { 1 }
+			level: level
+			status: "failed"
+			code: d.code.Code()
+			message: d.msg
+		})
+	}
+}
+
+fun SpecFormatJsonReport(specFile: String, lockedHashMatch: Bool, results: List[SpecReportEntry]) -> String {
+	var hasFail = false
+	var hasInconc = false
+	for r in results {
+		if r.status == "failed" {
+			hasFail = true
+		} else if r.status == "inconclusive" {
+			hasInconc = true
+		}
+	}
+	let overall = if hasFail {
+		"failed"
+	} else if hasInconc {
+		"inconclusive"
+	} else {
+		"passed"
+	}
+	let sb = StringBuilder.New()
+	sb.Append(#"{"schemaVersion":1,"experimental":true,"specFile":""#)
+	sb.Append(diag.EscapeJson(specFile))
+	sb.Append(#"","status":""#)
+	sb.Append(overall)
+	sb.Append(#"","lockedHashMatch":"#)
+	sb.Append(if lockedHashMatch { "true" } else { "false" })
+	sb.Append(#","results":["#)
+	var i: I64 = 0
+	for r in results {
+		if i > 0 {
+			sb.Append(",")
+		}
+		sb.Append(#"{"contract":""#)
+		sb.Append(diag.EscapeJson(r.contract))
+		sb.Append(#"","file":""#)
+		sb.Append(diag.EscapeJson(r.file))
+		sb.Append(#"","line":"#)
+		sb.Append(r.line.ToString())
+		sb.Append(#","level":""#)
+		sb.Append(diag.EscapeJson(r.level))
+		sb.Append(#"","status":""#)
+		sb.Append(diag.EscapeJson(r.status))
+		sb.Append(#"","code":""#)
+		sb.Append(diag.EscapeJson(r.code))
+		sb.Append("\"")
+		if r.message != "" && !r.hasCounterexample {
+			sb.Append(#","message":""#)
+			sb.Append(diag.EscapeJson(r.message))
+			sb.Append("\"")
+		}
+		if r.level == "L2" {
+			sb.Append(#","validCases":"#)
+			sb.Append(r.validCases.ToString())
+			sb.Append(#","totalGenerated":"#)
+			sb.Append(r.totalGenerated.ToString())
+			sb.Append(#","seed":"#)
+			sb.Append(r.seed.ToString())
+		}
+		if r.hasCounterexample {
+			sb.Append(#","counterexample":{"args":["#)
+			var ai: I64 = 0
+			for a in r.ceArgs {
+				if ai > 0 {
+					sb.Append(",")
+				}
+				sb.Append("\"")
+				sb.Append(diag.EscapeJson(a))
+				sb.Append("\"")
+				ai += 1
+			}
+			sb.Append(#"],"actual":""#)
+			sb.Append(diag.EscapeJson(r.ceActual))
+			sb.Append(#"","violated":""#)
+			sb.Append(diag.EscapeJson(r.ceViolated))
+			sb.Append("\"}")
+		}
+		sb.Append("}")
+		i += 1
+	}
+	sb.Append("]}")
+	sb.Build()
+}
+
+fun SpecFormatTextReport(specFile: String, lockedHashMatch: Bool, results: List[SpecReportEntry]) -> String {
+	let sb = StringBuilder.New()
+	var failCount: I64 = 0
+	var inconcCount: I64 = 0
+	var passCount: I64 = 0
+	for r in results {
+		if r.status == "failed" {
+			failCount += 1
+			sb.Append("error[" + (if r.code != "" { r.code } else { "SPEC007" }) + "]: ")
+			if r.file != "" {
+				sb.Append(r.file + ":" + r.line.ToString() + ": ")
+			}
+			if r.contract != "" {
+				sb.Append("[" + r.contract + "] ")
+			}
+			if r.hasCounterexample {
+				sb.Append(r.ceViolated)
+				if r.ceArgs.Len() > 0 {
+					sb.Append(" (args: ")
+					var ai: I64 = 0
+					for a in r.ceArgs {
+						if ai > 0 {
+							sb.Append(", ")
+						}
+						sb.Append(a)
+						ai += 1
+					}
+					sb.Append(")")
+				}
+				if r.ceActual != "" {
+					sb.Append(" (actual: " + r.ceActual + ")")
+				}
+			} else {
+				sb.Append(r.message)
+			}
+			sb.Append("\n")
+		} else if r.status == "inconclusive" {
+			inconcCount += 1
+			sb.Append("error[" + (if r.code != "" { r.code } else { "SPEC006" }) + "]: ")
+			if r.file != "" {
+				sb.Append(r.file + ":" + r.line.ToString() + ": ")
+			}
+			if r.contract != "" {
+				sb.Append("[" + r.contract + "] ")
+			}
+			sb.Append(if r.hasCounterexample { r.ceViolated } else { r.message })
+			sb.Append("\n")
+		} else {
+			passCount += 1
+		}
+	}
+	if !lockedHashMatch {
+		sb.Append("lock: mismatch against .lins.lock\n")
+	}
+	let label = if failCount > 0 {
+		"failed"
+	} else if inconcCount > 0 {
+		"inconclusive"
+	} else {
+		"ok"
+	}
+	sb.Append("lin spec [experimental] (" + specFile + "): " + label + " (passed=" + passCount.ToString() + ", failed=" + failCount.ToString() + ", inconclusive=" + inconcCount.ToString() + ")")
+	sb.Build()
+}
+
+fun RunSpecForPackage(
+	subCmd: String,
+	pkgDir: String,
+	m: manifest.Manifest,
+	filterSingleFile: String,
+	specOnly: Bool,
+	stdDirArg: String,
+	rtDirArg: String,
+	spec: target.TargetSpec,
+	hasSeed: Bool,
+	seedArg: I64,
+	hasTimeout: Bool,
+	timeoutArg: I64,
+	keepGenPath: String,
+	allResults: List[SpecReportEntry],
+	outLockedMatch: ^Bool,
+	outPrimaryFile: ^String,
+) {
+	let allDisc = SpecCollectPackageLins(pkgDir, m)
+	if subCmd == "lock" {
+		let lockPath = manifest.JoinRel(pkgDir, ".lins.lock")
+		let entries = SpecBuildLockEntries(allDisc)
+		let lockJson = tools.BuildSpecLockJson(m.spec, entries)
+		if let .Err(e) = fs.WriteText(lockPath, lockJson) {
+			allResults.Push(SpecReportEntry{
+				contract: ""
+				file: lockPath
+				line: 1
+				level: "L1"
+				status: "failed"
+				code: "SPEC008"
+				message: "failed to write .lins.lock: " + e.ToString()
+			})
+			return
+		}
+		allResults.Push(SpecReportEntry{
+			contract: ".lins.lock"
+			file: lockPath
+			line: 1
+			level: "L1"
+			status: "proved"
+			code: ""
+			message: "locked " + entries.Len().ToString() + " spec file(s)"
+		})
+		return
+	}
+
+	// Automatically verify .lins.lock whenever it exists at package root
+	let lockPath = manifest.JoinRel(pkgDir, ".lins.lock")
+	if fs.Exists(lockPath) {
+		let lockText = fs.ReadText(lockPath).Ok() ?? ""
+		let entries = SpecBuildLockEntries(allDisc)
+		let lockErrs = tools.VerifySpecLockJson(lockText, m.spec, entries, lockPath)
+		if lockErrs.Len() > 0 {
+			*outLockedMatch = false
+			SpecAppendDiagsToReport(lockErrs, "L1", allResults)
+		}
+	}
+
+	let entryDir = SpecNormSlashes(driver.CanonicalAbsPath(manifest.JoinRel(pkgDir, if m.entry != "" { m.entry } else { "src" })))
+	let parsedSpecs: List[tools.SpecFile] = []
+	let parsedDisc: List[SpecDiscoveredFile] = []
+	let modGroups: Map[String, List[tools.SpecFile]] = [:]
+	let modOrder: List[String] = []
+	let targetSingleNorm = if filterSingleFile != "" {
+		SpecNormSlashes(driver.CanonicalAbsPath(filterSingleFile))
+	} else {
+		""
+	}
+
+	for df in allDisc {
+		if targetSingleNorm != "" && df.absPath != targetSingleNorm {
+			continue
+		}
+		if *outPrimaryFile == "" {
+			*outPrimaryFile = df.relToPkg
+		}
+		let src = fs.ReadText(df.absPath).Ok() ?? ""
+		let pr = tools.ParseSpecSource(src, df.relToPkg)
+		if pr.errors.Len() > 0 {
+			SpecAppendDiagsToReport(pr.errors, "L1", allResults)
+			continue
+		}
+		let resErrs: List[diag.Diagnostic] = []
+		let modPath = SpecResolveTargetModule(pr.spec, df, entryDir, m.found && m.hasPackage, m.name, resErrs)
+		if resErrs.Len() > 0 {
+			SpecAppendDiagsToReport(resErrs, "L1", allResults)
+			continue
+		}
+		parsedSpecs.Push(pr.spec)
+		parsedDisc.Push(df)
+		if !modGroups.Has(modPath) {
+			modOrder.Push(modPath)
+		}
+		let grp = modGroups.GetOr(modPath, [])
+		grp.Push(pr.spec)
+		modGroups.Set(modPath, grp)
+	}
+
+	if allDisc.Len() == 0 {
+		allResults.Push(SpecReportEntry{
+			contract: ""
+			file: pkgDir
+			line: 1
+			level: "L1"
+			status: "proved"
+			code: ""
+			message: "no .lins files found"
+		})
+		return
+	}
+
+	let effSeed = if hasSeed { seedArg } else { 42019 }
+	let effTimeout = if hasTimeout { timeoutArg } else { m.spec.timeoutMs }
+	let effMinCases = m.spec.minCases
+
+	for modPath in modOrder {
+		let grp = modGroups.GetOr(modPath, [])
+		let mr = tools.MergeModuleSpecs(modPath, grp, m.spec.policies)
+		if mr.errors.Len() > 0 {
+			SpecAppendDiagsToReport(mr.errors, "L1", allResults)
+			continue
+		}
+		let staticErrs = tools.ValidateSpecOnly(mr.merged, m.spec.policies)
+		if staticErrs.Len() > 0 {
+			SpecAppendDiagsToReport(staticErrs, "L1", allResults)
+			continue
+		}
+		if specOnly {
+			allResults.Push(SpecReportEntry{
+				contract: modPath
+				file: if grp.Len() > 0 { grp[0].filePath } else { "" }
+				line: 1
+				level: "L1"
+				status: "proved"
+				code: ""
+			})
+			continue
+		}
+
+		let targetDir = if modPath == "." {
+			entryDir
+		} else {
+			SpecNormSlashes(manifest.JoinRel(entryDir, manifest.ImportRelDir(modPath)))
+		}
+		if !SpecDirHasLinFiles(targetDir) {
+			allResults.Push(SpecReportEntry{
+				contract: modPath
+				file: if grp.Len() > 0 { grp[0].filePath } else { "" }
+				line: 1
+				level: "L1"
+				status: "failed"
+				code: "SPEC002"
+				message: "target module '" + modPath + "' does not exist under '" + entryDir + "'"
+			})
+			continue
+		}
+
+		// Load target module + imports into memory (strictly read-only on user dir)
+		let localDs = driver.NewDiagSession(true)
+		driver.BeginJsonEnvelopeForTarget(localDs, "spec", spec.ShortName())
+		let sess = ir.NewCompileSessionForTarget(spec.OsName(), spec.ArchName())
+		ir.MergeBuildParams(sess, m.params, [:], [])
+		let deps = driver.MergePreGenDeps(
+			manifest.TargetContext{ entry: targetDir; projectDir: pkgDir; manifest: m },
+			driver.RequireManifestDepsWithDiag(pkgDir, m, spec, localDs),
+		)
+		let files = driver.LoadAndParseEntryWithStdForSession(targetDir, pkgDir, deps, false, stdDirArg, sess, localDs)
+		let loadDiags = driver.EndJsonEnvelope(localDs)
+		if loadDiags.Len() > 0 {
+			SpecAppendDiagsToReport(loadDiags, "L1", allResults)
+			continue
+		}
+		let env = sem.BuildTypeEnv(files)
+
+		// L1 policy audit & transitive IO reachability (computed always for PBT gate)
+		let ruleSet = SpecBuildPolicyRuleSet(mr.merged.policySummary)
+		let auditRep = driver.RunPolicyAudit(files, m, spec, sess, ruleSet)
+		var modL1Failed = false
+		if auditRep.errors.Len() > 0 {
+			modL1Failed = true
+			SpecAppendDiagsToReport(auditRep.errors, "L1", allResults)
+		}
+		for pv in auditRep.violations {
+			modL1Failed = true
+			allResults.Push(SpecReportEntry{
+				contract: pv.fnName
+				file: pv.file
+				line: if pv.line > 0 { pv.line } else { 1 }
+				level: "L1"
+				status: "failed"
+				code: "SPEC004"
+				message: pv.detail
+			})
+		}
+
+		// L1 sem reconciliation + typed old(...) + private-field gen check
+		let recErrs = tools.ReconcileSpecWithSem(mr.merged, files, env, auditRep.fnReachesIo)
+		if recErrs.Len() > 0 {
+			modL1Failed = true
+			SpecAppendDiagsToReport(recErrs, "L1", allResults)
+		}
+
+		if subCmd == "check" {
+			if !modL1Failed {
+				allResults.Push(SpecReportEntry{
+					contract: modPath
+					file: if grp.Len() > 0 { grp[0].filePath } else { "" }
+					line: 1
+					level: "L1"
+					status: "proved"
+					code: ""
+				})
+			}
+			continue
+		}
+
+		if modL1Failed {
+			continue
+		}
+
+		// L2 verify: generate in-memory virtual test unit
+		let genRes = tools.GenerateSpecTestUnit(mr.merged, files, env, auditRep.fnReachesIo, effSeed, effMinCases)
+		if genRes.errors.Len() > 0 {
+			SpecAppendDiagsToReport(genRes.errors, "L2", allResults)
+			continue
+		}
+		if keepGenPath != "" {
+			_ = fs.EnsureDir(manifest.DirOfPath(keepGenPath))
+			_ = fs.WriteText(keepGenPath, genRes.source)
+		}
+		var runnableCount: I64 = 0
+		for c in genRes.cases {
+			if c.idx >= 0 {
+				runnableCount += 1
+			} else if c.skippedPbt {
+				allResults.Push(SpecReportEntry{
+					contract: c.contract
+					file: c.file
+					line: c.line
+					level: "L1"
+					status: "proved"
+					code: ""
+					message: c.skipReason
+				})
+			}
+		}
+		if runnableCount == 0 {
+			allResults.Push(SpecReportEntry{
+				contract: modPath
+				file: if grp.Len() > 0 { grp[0].filePath } else { "" }
+				line: 1
+				level: "L1"
+				status: "proved"
+				code: ""
+			})
+			continue
+		}
+
+		// Parse virtual test file in memory and resolve its imports
+		let vParsed = syntax.ParseSource(genRes.source)
+		if vParsed.errors.Len() > 0 {
+			for ve in vParsed.errors {
+				allResults.Push(SpecReportEntry{
+					contract: modPath
+					file: "<virtual:lins>"
+					line: diag.SpanLine(ve.span)
+					level: "L2"
+					status: "failed"
+					code: "SPEC001"
+					message: "generated spec harness syntax error: " + ve.msg
+				})
+			}
+			continue
+		}
+		let rootPkg = if m.found && m.name != "" { m.name.Replace("-", "_") } else { "_root_" }
+		let testFiles: List[syntax.FileNode] = []
+		for f in files {
+			testFiles.Push(f)
+		}
+		let genStart = testFiles.Len()
+		var vf = vParsed.file
+		vf.modAlias = ""
+		vf.pkgName = rootPkg
+		vf.pkgVersion = if m.found { m.version } else { "" }
+		vf.sourcePath = "<virtual:lins>"
+		testFiles.Push(vf)
+		let impDs = driver.NewDiagSession(true)
+		driver.BeginJsonEnvelopeForTarget(impDs, "spec", spec.ShortName())
+		driver.ResolveAndLoadImportsForFilesExWithParams(
+			testFiles,
+			genStart,
+			targetDir,
+			pkgDir,
+			m,
+			rootPkg,
+			deps,
+			stdDirArg,
+			spec.OsName(),
+			spec.ArchName(),
+			"test",
+			false,
+			sess.buildParams,
+			impDs,
+		)
+		let impDiags = driver.EndJsonEnvelope(impDs)
+		if impDiags.Len() > 0 {
+			SpecAppendDiagsToReport(impDiags, "L2", allResults)
+			continue
+		}
+
+		// Compile virtual test unit to host temp dir (modCacheRoot = "" so virtual path is never read from disk)
+		let testSess = sess.WithBuildMode("test").WithTarget(spec.OsName(), spec.ArchName())
+		testSess.modCacheRoot = ""
+		let rtFiles = driver.LoadPureRuntimeFilesForProject(rtDirArg, pkgDir)
+		let tmpRoot = driver.LinHostTempRoot()
+		_ = fs.EnsureDir(tmpRoot)
+		let outExe = tmpRoot + "/lins_run_" + (unsafe { main_now_nanos() }).ToString() + spec.ExeSuffix()
+		defer {
+			if fs.Exists(outExe) {
+				driver.RemoveTestArtifact(outExe)
+			}
+		}
+		let emptyHot: Set[String] = []
+		let hotCfg = box backend.HotBuildConfig{ enabled: false; hotFilePaths: emptyHot; metaOutPath: "" }
+		let natErrs = backend.CompileNativeWithSession(
+			testFiles,
+			rtFiles,
+			outExe,
+			true,
+			false,
+			"__lins_test_dispatch",
+			spec,
+			false,
+			false,
+			false,
+			hotCfg,
+			testSess,
+		)
+		if natErrs.Len() > 0 {
+			for ne in natErrs {
+				allResults.Push(SpecReportEntry{
+					contract: modPath
+					file: if ne.file != "" { ne.file } else { "<virtual:lins>" }
+					line: diag.SpanLine(ne.span)
+					level: "L2"
+					status: "failed"
+					code: "SPEC001"
+					message: "generated spec harness compile error: " + ne.msg
+				})
+			}
+			continue
+		}
+
+		// Run each contract case in a child process with hard OS --timeout
+		for c in genRes.cases {
+			if c.idx < 0 {
+				continue
+			}
+			let .(spawned, timedOut, stdoutText, stderrText) = SpecRunCaseWithTimeout(outExe, c.idx, effTimeout)
+			if !spawned {
+				allResults.Push(SpecReportEntry{
+					contract: c.contract
+					file: c.file
+					line: c.line
+					level: "L2"
+					status: "failed"
+					code: "SPEC007"
+					message: stderrText
+				})
+			} else if timedOut {
+				let lastIn = SpecExtractPrefixedLine(stdoutText, "LINS_LAST_INPUT:", true)
+				let ceArgs: List[String] = if lastIn != "" { [lastIn] } else { [] }
+				allResults.Push(SpecReportEntry{
+					contract: c.contract
+					file: c.file
+					line: c.line
+					level: "L2"
+					status: "failed"
+					code: "SPEC007"
+					seed: effSeed
+					hasCounterexample: true
+					ceArgs: ceArgs
+					ceActual: ""
+					ceViolated: "timeout: exceeded " + effTimeout.ToString() + "ms"
+				})
+			} else {
+				let resLine = SpecExtractPrefixedLine(stdoutText, "LINS_RESULT:", false)
+				if resLine != "" {
+					allResults.Push(SpecParseResultJson(resLine, c))
+				} else {
+					let errMsg = if stderrText.Trim() != "" {
+						stderrText.Trim()
+					} else if stdoutText.Trim() != "" {
+						stdoutText.Trim()
+					} else {
+						"spec harness exited without result"
+					}
+					allResults.Push(SpecReportEntry{
+						contract: c.contract
+						file: c.file
+						line: c.line
+						level: "L2"
+						status: "failed"
+						code: "SPEC007"
+						message: errMsg
+					})
+				}
+			}
+		}
+	}
+}
+
+fun RunSpecSingleFileNoManifest(
+	subCmd: String,
+	specPath: String,
+	specOnly: Bool,
+	stdDirArg: String,
+	rtDirArg: String,
+	spec: target.TargetSpec,
+	hasSeed: Bool,
+	seedArg: I64,
+	hasTimeout: Bool,
+	timeoutArg: I64,
+	keepGenPath: String,
+	allResults: List[SpecReportEntry],
+	outPrimaryFile: ^String,
+) {
+	let absSpec = SpecNormSlashes(driver.CanonicalAbsPath(specPath))
+	let dir = manifest.DirOfPath(absSpec)
+	if *outPrimaryFile == "" {
+		*outPrimaryFile = specPath
+	}
+	if subCmd == "lock" {
+		let lockPath = manifest.JoinRel(dir, ".lins.lock")
+		let raw = fs.ReadText(absSpec).Ok() ?? ""
+		let entries = [tools.SpecLockFileEntry{ relPath: manifest.BaseNameOf(absSpec); sha256: tools.SpecSha256Str(raw) }]
+		_ = fs.WriteText(lockPath, tools.BuildSpecLockJson(manifest.SpecConfig{}, entries))
+		allResults.Push(SpecReportEntry{
+			contract: ".lins.lock"
+			file: lockPath
+			line: 1
+			level: "L1"
+			status: "proved"
+			code: ""
+			message: "locked 1 spec file(s)"
+		})
+		return
+	}
+	let synthM = manifest.Manifest{
+		found: false
+		hasPackage: false
+		hasWorkspace: false
+		bare: false
+		allowUnsafe: false
+		shared: false
+		name: ""
+		version: ""
+		entry: dir
+		deps: [:]
+		depSpecs: [:]
+		members: []
+		targets: []
+		targetDeps: []
+	}
+	let lockDummy = true
+	let src = fs.ReadText(absSpec).Ok() ?? ""
+	let pr = tools.ParseSpecSource(src, specPath)
+	if pr.errors.Len() > 0 {
+		SpecAppendDiagsToReport(pr.errors, "L1", allResults)
+		return
+	}
+	if pr.spec.moduleSpec != "." {
+		allResults.Push(SpecReportEntry{
+			contract: ""
+			file: specPath
+			line: pr.spec.headerLine
+			level: "L1"
+			status: "failed"
+			code: "SPEC001"
+			message: "single-file mode without lin.toml requires 'spec module .'"
+		})
+		return
+	}
+	let mr = tools.MergeModuleSpecs(".", [pr.spec], [:])
+	if mr.errors.Len() > 0 {
+		SpecAppendDiagsToReport(mr.errors, "L1", allResults)
+		return
+	}
+	let staticErrs = tools.ValidateSpecOnly(mr.merged, [:])
+	if staticErrs.Len() > 0 {
+		SpecAppendDiagsToReport(staticErrs, "L1", allResults)
+		return
+	}
+	if specOnly {
+		allResults.Push(SpecReportEntry{
+			contract: "."
+			file: specPath
+			line: 1
+			level: "L1"
+			status: "proved"
+			code: ""
+		})
+		return
+	}
+	_ = lockDummy
+	let lm = box true
+	RunSpecForPackage(
+		subCmd,
+		dir,
+		manifest.Manifest{
+			found: false
+			hasPackage: false
+			hasWorkspace: false
+			bare: false
+			allowUnsafe: false
+			shared: false
+			name: ""
+			version: ""
+			entry: "."
+			deps: [:]
+			depSpecs: [:]
+			members: []
+			targets: []
+			targetDeps: []
+		},
+		specPath,
+		specOnly,
+		stdDirArg,
+		rtDirArg,
+		spec,
+		hasSeed,
+		seedArg,
+		hasTimeout,
+		timeoutArg,
+		keepGenPath,
+		allResults,
+		lm,
+		outPrimaryFile,
+	)
+	_ = synthM
+}
+
+pub fun RunSpecCmd(args: List[String], ds: ^driver.DiagSession) -> I64 {
+	_ = ds
+	if args.Len() < 3 {
+		_ = PrintSubcmdUsage("spec")
+		return 2
+	}
+	let subCmd = args[2]
+	if subCmd != "check" && subCmd != "verify" && subCmd != "lock" {
+		Println("lin spec: unknown subcommand '" + subCmd + "' (expected: check, verify, lock)")
+		_ = PrintSubcmdUsage("spec")
+		return 2
+	}
+	var specOnly = false
+	var formatArg = "text"
+	var stdDirArg = ""
+	var rtDirArg = ""
+	var hasSeed = false
+	var seedArg: I64 = 42019
+	var hasTimeout = false
+	var timeoutArg: I64 = 5000
+	var keepGenPath = ""
+	var rawTarget = ""
+	var spec = target.HostTargetSpec()
+	var badTarget = ""
+
+	var i: I64 = 3
+	for i < args.Len() {
+		let a = args[i]
+		if a == "--spec-only" {
+			specOnly = true
+			i += 1
+		} else if a == "--format" && i + 1 < args.Len() {
+			formatArg = args[i + 1]
+			i += 2
+		} else if a.StartsWith("--format=") {
+			formatArg = a.Slice(9, a.Len())
+			i += 1
+		} else if a == "--seed" && i + 1 < args.Len() {
+			seedArg = driver.ParseSimpleInt(args[i + 1])
+			hasSeed = true
+			i += 2
+		} else if a.StartsWith("--seed=") {
+			seedArg = driver.ParseSimpleInt(a.Slice(7, a.Len()))
+			hasSeed = true
+			i += 1
+		} else if a == "--timeout" && i + 1 < args.Len() {
+			timeoutArg = driver.ParseSimpleInt(args[i + 1])
+			hasTimeout = true
+			i += 2
+		} else if a.StartsWith("--timeout=") {
+			timeoutArg = driver.ParseSimpleInt(a.Slice(10, a.Len()))
+			hasTimeout = true
+			i += 1
+		} else if a == "--keep-gen" && i + 1 < args.Len() {
+			keepGenPath = args[i + 1]
+			i += 2
+		} else if a.StartsWith("--keep-gen=") {
+			keepGenPath = a.Slice(11, a.Len())
+			i += 1
+		} else if a == "--std" && i + 1 < args.Len() {
+			stdDirArg = args[i + 1]
+			i += 2
+		} else if a == "--runtime" && i + 1 < args.Len() {
+			rtDirArg = args[i + 1]
+			i += 2
+		} else if a == "--target" && i + 1 < args.Len() {
+			if let .Some(parsed) = target.ParseTargetSpec(args[i + 1]) {
+				spec = parsed
+			} else if badTarget == "" {
+				badTarget = args[i + 1]
+			}
+			i += 2
+		} else if a.StartsWith("-") {
+			Println("lin spec: unknown option '" + a + "'")
+			return 2
+		} else if rawTarget == "" {
+			rawTarget = a
+			i += 1
+		} else {
+			Println("lin spec: unexpected argument '" + a + "'")
+			return 2
+		}
+	}
+
+	if formatArg != "text" && formatArg != "json" {
+		Println("lin spec: unsupported --format " + formatArg + " (supported: text, json)")
+		return 2
+	}
+	if badTarget != "" {
+		Println("lin spec: unsupported --target " + badTarget)
+		return 2
+	}
+
+	let effTarget = if rawTarget != "" { rawTarget } else { "." }
+	let isFileArg = fs.Exists(effTarget) && !fs.IsDir(effTarget)
+	let startDir = if isFileArg { manifest.DirOfPath(effTarget) } else { effTarget }
+	let rootMan = manifest.LoadManifest(startDir)
+
+	let allResults: List[SpecReportEntry] = []
+	let lockedMatch = box true
+	let primaryFile = box (if isFileArg { effTarget } else { "" })
+
+	if rootMan.found && rootMan.hasWorkspace && rootMan.members.Len() > 0 {
+		for memRel in rootMan.members {
+			let memDir = manifest.JoinRel(startDir, memRel)
+			let mm = manifest.LoadManifest(memDir)
+			if mm.found && mm.hasPackage {
+				RunSpecForPackage(
+					subCmd,
+					memDir,
+					mm,
+					"",
+					specOnly,
+					stdDirArg,
+					rtDirArg,
+					spec,
+					hasSeed,
+					seedArg,
+					hasTimeout,
+					timeoutArg,
+					keepGenPath,
+					allResults,
+					lockedMatch,
+					primaryFile,
+				)
+			}
+		}
+	} else {
+		let enc = manifest.FindEnclosingPackage(startDir)
+		if enc.manifest.found && enc.manifest.hasPackage {
+			let filterFile = if isFileArg && effTarget.EndsWith(".lins") { effTarget } else { "" }
+			RunSpecForPackage(
+				subCmd,
+				enc.pkgDir,
+				enc.manifest,
+				filterFile,
+				specOnly,
+				stdDirArg,
+				rtDirArg,
+				spec,
+				hasSeed,
+				seedArg,
+				hasTimeout,
+				timeoutArg,
+				keepGenPath,
+				allResults,
+				lockedMatch,
+				primaryFile,
+			)
+		} else if isFileArg && effTarget.EndsWith(".lins") {
+			RunSpecSingleFileNoManifest(
+				subCmd,
+				effTarget,
+				specOnly,
+				stdDirArg,
+				rtDirArg,
+				spec,
+				hasSeed,
+				seedArg,
+				hasTimeout,
+				timeoutArg,
+				keepGenPath,
+				allResults,
+				primaryFile,
+			)
+		} else {
+			// Directory without lin.toml: scan direct *.lins in dir
+			let synth = manifest.Manifest{
+				found: false
+				hasPackage: false
+				hasWorkspace: false
+				bare: false
+				allowUnsafe: false
+				shared: false
+				name: ""
+				version: ""
+				entry: "."
+				deps: [:]
+				depSpecs: [:]
+				members: []
+				targets: []
+				targetDeps: []
+			}
+			RunSpecForPackage(
+				subCmd,
+				startDir,
+				synth,
+				"",
+				specOnly,
+				stdDirArg,
+				rtDirArg,
+				spec,
+				hasSeed,
+				seedArg,
+				hasTimeout,
+				timeoutArg,
+				keepGenPath,
+				allResults,
+				lockedMatch,
+				primaryFile,
+			)
+		}
+	}
+
+	if formatArg == "json" {
+		Println(SpecFormatJsonReport(*primaryFile, *lockedMatch, allResults))
+	} else {
+		Println(SpecFormatTextReport(*primaryFile, *lockedMatch, allResults))
+	}
+	for r in allResults {
+		if r.status == "failed" || r.status == "inconclusive" {
+			return 1
+		}
+	}
+	0
+}

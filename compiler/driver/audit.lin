@@ -80,7 +80,7 @@ fun AuditIsCoreOrStdPath(p: String, pkg: String) -> Bool {
 		p.Contains(#"\std\"#) || p.Contains("/runtime/") || p.Contains(#"\runtime\"#)
 }
 
-fun AuditGlobMatch(pat: String, s: String) -> Bool {
+pub fun AuditGlobMatch(pat: String, s: String) -> Bool {
 	let pLen = pat.Len()
 	let sLen = s.Len()
 	var pi: I64 = 0
@@ -1144,4 +1144,644 @@ pub fun FormatAuditSarif(res: AuditResult) -> String {
 	}
 	sb.Append("]}]}")
 	sb.Build()
+}
+
+// ============================================================================
+// Generic In-Process Policy & Transitive IO Reachability Analysis
+// ============================================================================
+
+pub struct FnPolicyOverride {
+	pub forbidCaps: Set[String] = []
+	pub allowCaps: Set[String] = []
+	pub forbidCalls: List[String] = []
+	pub allowCalls: List[String] = []
+	pub forbidImports: List[String] = []
+	pub allowImports: List[String] = []
+}
+
+pub struct PolicyRuleSet {
+	pub moduleForbidCaps: Set[String] = []
+	pub moduleForbidCalls: List[String] = []
+	pub moduleForbidImports: List[String] = []
+	pub fnRules: Map[String, FnPolicyOverride] = [:]
+	pub anyFnAllowsFs: Bool = false
+	pub anyFnAllowsNet: Bool = false
+	pub anyFnAllowsProcess: Bool = false
+}
+
+pub struct PolicyViolation {
+	pub fnName: String
+	pub file: String
+	pub line: I64
+	pub rule: String
+	pub detail: String
+}
+
+pub struct PolicyAuditReport {
+	pub violations: List[PolicyViolation] = []
+	pub fnReachesIo: Map[String, Bool] = [:]
+	pub errors: List[diag.Diagnostic] = []
+}
+
+struct PolicyNodeInfo {
+	pub name: String
+	pub displayName: String
+	pub modAlias: String
+	pub pkgName: String
+	pub sourceFile: String
+	pub sourceLine: I64
+	pub isTargetMod: Bool
+	pub isCoreStd: Bool
+	pub capUnsafe: Bool = false
+	pub capAlloc: Bool = false
+	pub capBlocking: Bool = false
+	pub capFs: Bool = false
+	pub capNet: Bool = false
+	pub capProcess: Bool = false
+	pub capThreads: Bool = false
+	pub capGc: Bool = false
+	pub hasOpaqueIndirect: Bool = false
+	pub hasOpaqueDyn: Bool = false
+	pub edges: List[String] = []
+}
+
+fun PolicyIsAllocSym(sym: String) -> Bool {
+	sym.StartsWith("lin_gc_alloc") || sym.StartsWith("lin_box_") ||
+		sym.StartsWith("lin_list_new") || sym.StartsWith("lin_list_push") ||
+		sym.StartsWith("lin_list_reserve") || sym.StartsWith("lin_list_grow") ||
+		sym.StartsWith("lin_list_clone") || sym.StartsWith("lin_map_new") ||
+		sym.StartsWith("lin_map_set") || sym.StartsWith("lin_set_new") ||
+		sym.StartsWith("lin_set_add") || sym.StartsWith("lin_str_concat") ||
+		sym.StartsWith("lin_str_from") || sym.StartsWith("lin_sb_") ||
+		sym.StartsWith("lin_chan_new") || sym.StartsWith("lin_spawn") ||
+		sym.StartsWith("__lin_global_alloc") || sym == "__lin_global_realloc"
+}
+
+fun PolicyIsBlockingSym(sym: String) -> Bool {
+	sym.StartsWith("__nat_blk_") || sym.StartsWith("lin_chan_send") ||
+		sym.StartsWith("lin_chan_recv") || sym == "lin_chan_select" ||
+		sym.StartsWith("lin_time_sleep") || sym.StartsWith("lin_mutex_lock") ||
+		sym.StartsWith("lin_rwlock_rlock") || sym.StartsWith("lin_rwlock_wlock") ||
+		sym.StartsWith("lin_condvar_wait") || sym.StartsWith("lin_thread_join") ||
+		sym.StartsWith("lin_os_wait")
+}
+
+fun PolicyNormTraitBase(rawT: String) -> String {
+	var s = rawT.Trim()
+	if s.StartsWith("dyn ") {
+		s = s.Slice(4, s.Len()).Trim()
+	}
+	let br = s.IndexOf("[") ?? -1
+	if br >= 0 {
+		s = s.Slice(0, br)
+	}
+	s
+}
+
+fun PolicyQualName(modAlias: String, displayName: String, mangled: String) -> String {
+	if modAlias != "" {
+		if displayName.StartsWith(modAlias + ".") {
+			return displayName
+		}
+		return modAlias + "." + displayName
+	}
+	if displayName != "" {
+		displayName
+	} else {
+		mangled
+	}
+}
+
+fun PolicyCheckNodeCap(nd: ^PolicyNodeInfo, cap: String) -> Bool {
+	match cap {
+		"unsafe" => nd.capUnsafe
+		"alloc" => nd.capAlloc
+		"blocking" => nd.capBlocking
+		"fs" => nd.capFs
+		"net" => nd.capNet
+		"process" => nd.capProcess
+		"threads" => nd.capThreads
+		"gc" => nd.capGc
+		_ => false
+	}
+}
+
+fun PolicyIsCallAllowed(fnRule: FnPolicyOverride, pat: String) -> Bool {
+	for ap in fnRule.allowCalls {
+		if ap == pat {
+			return true
+		}
+	}
+	false
+}
+
+/// Runs in-process IR call-graph policy verification and computes per-function transitive IO reachability.
+pub fun RunPolicyAudit(
+	files: List[syntax.FileNode],
+	m: manifest.Manifest,
+	spec: target.TargetSpec,
+	sess: ^ir.CompileSession,
+	rules: PolicyRuleSet,
+) -> PolicyAuditReport {
+	_ = m
+	let report = PolicyAuditReport{}
+	let modImports: List[struct(String, String, I64)] = []
+	let modAliasToPath: Map[String, String] = [:]
+	let astUnsafeLocs: Set[String] = []
+	let astFnKeys: Map[String, struct(String, I64)] = [:]
+	let astKeyByLoc: Map[String, String] = [:]
+	let modHasFsImp = false
+	var hasFsImp = modHasFsImp
+	var hasNetImp = false
+	var hasProcImp = false
+	var hasThreadsImp = false
+	var firstModFile = ""
+
+	for f in files {
+		if f.modAlias == "" && firstModFile == "" {
+			firstModFile = f.sourcePath
+		}
+		if f.modAlias == "" {
+			for d in f.decls {
+				match *d {
+					.Import(impPath, aliasRaw, _, _) => {
+						let effAlias = if aliasRaw != "" {
+							aliasRaw
+						} else {
+							manifest.DefaultImportAlias(impPath)
+						}
+						modAliasToPath.Set(effAlias, impPath)
+						modImports.Push(.(impPath, f.sourcePath, 1))
+						if impPath == "std.fs" || impPath.StartsWith("std.fs.") {
+							hasFsImp = true
+						} else if impPath == "std.net" || impPath.StartsWith("std.net.") ||
+								impPath == "std.http" || impPath.StartsWith("std.http.") ||
+								impPath == "std.tls" || impPath.StartsWith("std.tls.") {
+							hasNetImp = true
+						} else if impPath == "std.process" || impPath.StartsWith("std.process.") {
+							hasProcImp = true
+						} else if impPath == "std.sync" || impPath.StartsWith("std.sync.") {
+							hasThreadsImp = true
+						}
+					}
+					.Func(fn) => {
+						astFnKeys.Set(fn.name, .(f.sourcePath, fn.line))
+						astKeyByLoc.Set(f.sourcePath + ":" + fn.line.ToString(), fn.name)
+						if sem.HasExternAttr(fn.attrs) || fn.isUnsafe {
+							astUnsafeLocs.Add(f.sourcePath + ":" + fn.line.ToString())
+						} else if fn.hasBody {
+							let scan = box AuditExprScan{ unsafeLines: [] }
+							AuditScanExpr(fn.body, scan)
+							if scan.unsafeLines.Len() > 0 {
+								astUnsafeLocs.Add(f.sourcePath + ":" + fn.line.ToString())
+							}
+						}
+					}
+					.Def(_, _, _, _, tgtName, _, meths, _) => {
+						for mt in meths {
+							astFnKeys.Set(tgtName + "." + mt.name, .(f.sourcePath, mt.line))
+							astKeyByLoc.Set(f.sourcePath + ":" + mt.line.ToString(), tgtName + "." + mt.name)
+							if sem.HasExternAttr(mt.attrs) || mt.isUnsafe {
+								astUnsafeLocs.Add(f.sourcePath + ":" + mt.line.ToString())
+							} else if mt.hasBody {
+								let scan = box AuditExprScan{ unsafeLines: [] }
+								AuditScanExpr(mt.body, scan)
+								if scan.unsafeLines.Len() > 0 {
+									astUnsafeLocs.Add(f.sourcePath + ":" + mt.line.ToString())
+								}
+							}
+						}
+					}
+					_ => {}
+				}
+			}
+		} else {
+			for d in f.decls {
+				match *d {
+					.Import(impPath, aliasRaw, _, _) => {
+						let effAlias = if aliasRaw != "" {
+							aliasRaw
+						} else {
+							manifest.DefaultImportAlias(impPath)
+						}
+						if !modAliasToPath.Has(effAlias) {
+							modAliasToPath.Set(effAlias, impPath)
+						}
+					}
+					.Func(fn) => {
+						if sem.HasExternAttr(fn.attrs) || fn.isUnsafe {
+							astUnsafeLocs.Add(f.sourcePath + ":" + fn.line.ToString())
+						} else if fn.hasBody {
+							let scan = box AuditExprScan{ unsafeLines: [] }
+							AuditScanExpr(fn.body, scan)
+							if scan.unsafeLines.Len() > 0 {
+								astUnsafeLocs.Add(f.sourcePath + ":" + fn.line.ToString())
+							}
+						}
+					}
+					_ => {}
+				}
+			}
+		}
+	}
+
+	// Check module-level import("glob") rules
+	for pat in rules.moduleForbidImports {
+		for imp in modImports {
+			if AuditGlobMatch(pat, imp.0) {
+				report.violations.Push(PolicyViolation{
+					fnName: "<module>"
+					file: imp.1
+					line: imp.2
+					rule: "forbid import(\"" + pat + "\")"
+					detail: "module imports forbidden path '" + imp.0 + "'"
+				})
+			}
+		}
+	}
+
+	// Lower to IR in auditMode (no DCE)
+	let auditSess = ir.CloneCompileSession(sess)
+	auditSess.auditMode = true
+	auditSess.targetOS = spec.OsName()
+	auditSess.targetArch = spec.ArchName()
+	let prog = ir.LowerProgramToIRWithSession(files, false, false, "", false, auditSess)
+	if prog.errors.Len() > 0 {
+		for pe in prog.errors {
+			report.errors.Push(pe)
+		}
+		return report
+	}
+
+	// Index vtables by trait name (exact & base)
+	let vtablesByTrait: Map[String, List[ir.IrVtable]] = [:]
+	for vt in prog.vtables {
+		let fullList = vtablesByTrait.GetOr(vt.traitName, [])
+		fullList.Push(vt)
+		vtablesByTrait.Set(vt.traitName, fullList)
+		let baseTr = PolicyNormTraitBase(vt.traitName)
+		if baseTr != vt.traitName {
+			let bList = vtablesByTrait.GetOr(baseTr, [])
+			bList.Push(vt)
+			vtablesByTrait.Set(baseTr, bList)
+		}
+	}
+
+	let nodes: List[^PolicyNodeInfo] = []
+	let nodeByName: Map[String, I64] = [:]
+	for fn in prog.funcs {
+		if !fn.isBodyLowered {
+			continue
+		}
+		let disp = if fn.linName != "" { fn.linName } else { fn.name }
+		let locKey = fn.sourceFile + ":" + fn.sourceLine.ToString()
+		let isTarget = fn.modAlias == "" && !fn.isRuntime &&
+			!AuditIsCoreOrStdPath(fn.sourceFile, fn.pkgName)
+		let isCS = fn.isRuntime || AuditIsCoreOrStdPath(fn.sourceFile, fn.pkgName)
+		let fp = fn.sourceFile
+		let nd = box PolicyNodeInfo{
+			name: fn.name
+			displayName: disp
+			modAlias: fn.modAlias
+			pkgName: fn.pkgName
+			sourceFile: fp
+			sourceLine: fn.sourceLine
+			isTargetMod: isTarget
+			isCoreStd: isCS
+			capUnsafe: astUnsafeLocs.Has(locKey)
+			capFs: fp.StartsWith("std/fs") || fp.StartsWith("std\\fs") || fp.Contains("/std/fs/") || fp.Contains("\\std\\fs\\")
+			capNet: fp.StartsWith("std/net") || fp.StartsWith("std\\net") || fp.Contains("/std/net/") ||
+				fp.Contains("\\std\\net\\") || fp.StartsWith("std/http") || fp.StartsWith("std\\http") ||
+				fp.Contains("/std/http/") || fp.Contains("\\std\\http\\") || fp.StartsWith("std/tls") ||
+				fp.StartsWith("std\\tls") || fp.Contains("/std/tls/") || fp.Contains("\\std\\tls\\")
+			capProcess: fp.StartsWith("std/process") || fp.StartsWith("std\\process") ||
+				fp.Contains("/std/process/") || fp.Contains("\\std\\process\\")
+			capThreads: fp.StartsWith("std/sync") || fp.StartsWith("std\\sync") ||
+				fp.Contains("/std/sync/") || fp.Contains("\\std\\sync\\")
+			edges: []
+		}
+		let seenEdge: Set[String] = []
+		let vregFnSyms: Map[I64, String] = [:]
+		for blk in fn.blocks {
+			for inst in blk.insts {
+				match inst {
+					.FuncAddr(dst, sym) => {
+						if dst >= 0 && sym != "" {
+							vregFnSyms.Set(dst, sym)
+						}
+					}
+					.MakeClosure(dst, sym, envReg) => {
+						if dst >= 0 && sym != "" {
+							vregFnSyms.Set(dst, sym)
+						}
+						if envReg >= 0 {
+							nd.capAlloc = true
+							nd.capGc = true
+						}
+					}
+					.GcAlloc(_, _, _) => {
+						nd.capAlloc = true
+						nd.capGc = true
+					}
+					.CallDirect(_, sym, _, _, _) => {
+						if PolicyIsAllocSym(sym) {
+							nd.capAlloc = true
+							nd.capGc = true
+						}
+						if PolicyIsBlockingSym(sym) {
+							nd.capBlocking = true
+						}
+						if sym.StartsWith("lin_fs_") || sym == "lin_os_list_dir" || sym == "lin_os_mkdir_all" ||
+								sym == "lin_os_remove" || sym == "lin_os_rename" || sym == "lin_os_stat" {
+							nd.capFs = true
+						} else if sym.StartsWith("lin_net_") || sym.StartsWith("lin_tcp_") || sym.StartsWith("lin_udp_") {
+							nd.capNet = true
+						} else if sym.StartsWith("lin_proc_") || sym.StartsWith("lin_exec_") {
+							nd.capProcess = true
+						} else if sym.StartsWith("lin_spawn") || sym.StartsWith("lin_chan_") || sym.StartsWith("lin_mutex_") || sym.StartsWith("lin_rwlock_") {
+							nd.capThreads = true
+						}
+						if !seenEdge.Has(sym) {
+							seenEdge.Add(sym)
+							nd.edges.Push(sym)
+						}
+					}
+					.CallExtern(_, sym, _, _, _, _, _, _) => {
+						if !nd.isCoreStd {
+							nd.capUnsafe = true
+						}
+						let eid = prog.externBySym.GetOr(sym, -1)
+						if eid >= 0 && eid < prog.externs.Len() {
+							let ex = prog.externs[eid]
+							if ex.blockingMode == 1 {
+								nd.capBlocking = true
+							}
+						}
+						if !seenEdge.Has(sym) {
+							seenEdge.Add(sym)
+							nd.edges.Push(sym)
+						}
+					}
+					.CallIndirect(_, fnReg, _, _, _, isCFunc) => {
+						if isCFunc {
+							nd.hasOpaqueIndirect = true
+						} else if vregFnSyms.Has(fnReg) {
+							let tgt = vregFnSyms.GetOr(fnReg, "")
+							if tgt != "" && !seenEdge.Has(tgt) {
+								seenEdge.Add(tgt)
+								nd.edges.Push(tgt)
+							}
+						} else {
+							nd.hasOpaqueIndirect = true
+						}
+					}
+					.CallDyn(_, dynReg, slotIdx, _, _, _) => {
+						var expanded = false
+						if dynReg >= 0 && dynReg < fn.vregs.Len() {
+							let dType = fn.vregs[dynReg].linType
+							let trBase = PolicyNormTraitBase(dType)
+							let vts = if vtablesByTrait.Has(dType) {
+								vtablesByTrait.GetOr(dType, [])
+							} else {
+								vtablesByTrait.GetOr(trBase, [])
+							}
+							if vts.Len() > 0 {
+								for vt in vts {
+									if slotIdx >= 0 && slotIdx < vt.methodSyms.Len() {
+										let ms = vt.methodSyms[slotIdx]
+										if ms != "" && !seenEdge.Has(ms) {
+											seenEdge.Add(ms)
+											nd.edges.Push(ms)
+										}
+										expanded = true
+									}
+								}
+							}
+						}
+						if !expanded {
+							nd.hasOpaqueDyn = true
+						}
+					}
+					_ => {}
+				}
+			}
+		}
+		nodeByName.Set(fn.name, nodes.Len())
+		nodes.Push(nd)
+	}
+
+	let allCaps: List[String] = ["unsafe", "alloc", "blocking", "fs", "net", "process", "threads", "gc"]
+	var ni: I64 = 0
+	for ni < nodes.Len() {
+		let root = nodes[ni]
+		ni += 1
+		if !root.isTargetMod {
+			continue
+		}
+		let fnKey = astKeyByLoc.GetOr(root.sourceFile + ":" + root.sourceLine.ToString(), root.displayName)
+		let fnRule = rules.fnRules.GetOr(fnKey, FnPolicyOverride{})
+
+		// BFS from root
+		let visited: Set[I64] = []
+		let queue: List[I64] = [ni - 1]
+		visited.Add(ni - 1)
+		let reachCaps: Set[String] = []
+		let reachCallNames: List[String] = []
+		let seenCallName: Set[String] = []
+		var reachOpaque = false
+		var reachIo = false
+		var qi: I64 = 0
+		for qi < queue.Len() {
+			let curIdx = queue[qi]
+			qi += 1
+			let cur = nodes[curIdx]
+			if cur.capFs || cur.capNet || cur.capProcess {
+				reachIo = true
+			}
+			for cap in allCaps {
+				if PolicyCheckNodeCap(cur, cap) {
+					if cap == "unsafe" && curIdx != ni - 1 && cur.isCoreStd {
+						continue
+					}
+					reachCaps.Add(cap)
+				}
+			}
+			if cur.hasOpaqueIndirect || cur.hasOpaqueDyn {
+				reachOpaque = true
+			}
+			if curIdx != ni - 1 {
+				let modImp = if cur.modAlias != "" {
+					modAliasToPath.GetOr(cur.modAlias, cur.modAlias)
+				} else {
+					""
+				}
+				let q1 = PolicyQualName(modImp, cur.displayName, cur.name)
+				if !seenCallName.Has(q1) {
+					seenCallName.Add(q1)
+					reachCallNames.Push(q1)
+				}
+				if cur.displayName != "" && !seenCallName.Has(cur.displayName) {
+					seenCallName.Add(cur.displayName)
+					reachCallNames.Push(cur.displayName)
+				}
+			}
+			for esym in cur.edges {
+				if !seenCallName.Has(esym) {
+					seenCallName.Add(esym)
+					reachCallNames.Push(esym)
+				}
+				let ti = nodeByName.GetOr(esym, -1)
+				if ti >= 0 && !visited.Has(ti) {
+					visited.Add(ti)
+					queue.Push(ti)
+				}
+			}
+		}
+
+		// Record transitive IO reachability regardless of policy rules (PBT safety gate)
+		report.fnReachesIo.Set(fnKey, reachIo)
+
+		// effective_forbid = (module.forbid ∪ fn.forbid) \ fn.allow
+		for cap in allCaps {
+			let forbidden = (rules.moduleForbidCaps.Has(cap) || fnRule.forbidCaps.Has(cap)) &&
+				!fnRule.allowCaps.Has(cap)
+			if !forbidden {
+				continue
+			}
+			var violated = reachCaps.Has(cap)
+			if !violated {
+				if cap == "fs" && !rules.anyFnAllowsFs && hasFsImp && !fnRule.allowCaps.Has("fs") {
+					violated = false
+				} else if cap == "net" && !rules.anyFnAllowsNet && hasNetImp && !fnRule.allowCaps.Has("net") {
+					violated = false
+				} else if cap == "process" && !rules.anyFnAllowsProcess && hasProcImp && !fnRule.allowCaps.Has("process") {
+					violated = false
+				}
+			}
+			if violated {
+				report.violations.Push(PolicyViolation{
+					fnName: fnKey
+					file: root.sourceFile
+					line: root.sourceLine
+					rule: "forbid " + cap
+					detail: "function '" + fnKey + "' transitively reaches forbidden capability '" + cap + "'"
+				})
+			}
+		}
+
+		// call("glob") checks
+		let effCallPats: List[String] = []
+		for p in rules.moduleForbidCalls {
+			if !PolicyIsCallAllowed(fnRule, p) {
+				effCallPats.Push(p)
+			}
+		}
+		for p in fnRule.forbidCalls {
+			if !PolicyIsCallAllowed(fnRule, p) {
+				effCallPats.Push(p)
+			}
+		}
+		for pat in effCallPats {
+			var matchedCall = ""
+			for cn in reachCallNames {
+				if AuditGlobMatch(pat, cn) {
+					matchedCall = cn
+					break
+				}
+			}
+			if matchedCall != "" {
+				report.violations.Push(PolicyViolation{
+					fnName: fnKey
+					file: root.sourceFile
+					line: root.sourceLine
+					rule: "forbid call(\"" + pat + "\")"
+					detail: "function '" + fnKey + "' transitively calls '" + matchedCall + "' matching forbid call(\"" + pat + "\")"
+				})
+			} else if reachOpaque {
+				report.violations.Push(PolicyViolation{
+					fnName: fnKey
+					file: root.sourceFile
+					line: root.sourceLine
+					rule: "forbid call(\"" + pat + "\")"
+					detail: "function '" + fnKey + "' reaches an opaque CFunc/dynamic call that cannot be statically checked against forbid call(\"" + pat + "\")"
+				})
+			}
+		}
+	}
+
+	// Module-level fallback check for capabilities imported without any matching reachable function (when no fn-level allow)
+	if !rules.anyFnAllowsFs && rules.moduleForbidCaps.Has("fs") && hasFsImp {
+		var already = false
+		for v in report.violations {
+			if v.rule == "forbid fs" {
+				already = true
+				break
+			}
+		}
+		if !already {
+			report.violations.Push(PolicyViolation{
+				fnName: "<module>"
+				file: firstModFile
+				line: 1
+				rule: "forbid fs"
+				detail: "module imports std.fs while policy forbids 'fs'"
+			})
+		}
+	}
+	if !rules.anyFnAllowsNet && rules.moduleForbidCaps.Has("net") && hasNetImp {
+		var already = false
+		for v in report.violations {
+			if v.rule == "forbid net" {
+				already = true
+				break
+			}
+		}
+		if !already {
+			report.violations.Push(PolicyViolation{
+				fnName: "<module>"
+				file: firstModFile
+				line: 1
+				rule: "forbid net"
+				detail: "module imports networking module (std.net/std.http/std.tls) while policy forbids 'net'"
+			})
+		}
+	}
+	if !rules.anyFnAllowsProcess && rules.moduleForbidCaps.Has("process") && hasProcImp {
+		var already = false
+		for v in report.violations {
+			if v.rule == "forbid process" {
+				already = true
+				break
+			}
+		}
+		if !already {
+			report.violations.Push(PolicyViolation{
+				fnName: "<module>"
+				file: firstModFile
+				line: 1
+				rule: "forbid process"
+				detail: "module imports std.process while policy forbids 'process'"
+			})
+		}
+	}
+	if rules.moduleForbidCaps.Has("threads") && hasThreadsImp {
+		var already = false
+		for v in report.violations {
+			if v.rule == "forbid threads" {
+				already = true
+				break
+			}
+		}
+		if !already {
+			report.violations.Push(PolicyViolation{
+				fnName: "<module>"
+				file: firstModFile
+				line: 1
+				rule: "forbid threads"
+				detail: "module imports std.sync while policy forbids 'threads'"
+			})
+		}
+	}
+
+	report
 }
