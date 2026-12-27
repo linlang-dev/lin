@@ -46,11 +46,12 @@ root.dataset.theme = preference("lin-doc-theme")
 export const t = (zh, en) => language === "zh" ? zh : en;
 
 const links = [
+  ["ai", "#ai", "AI 协作", "AI tools"],
   ["tour", "tour/index.html", "互动教程", "Tour"],
   ["guide", "guide/index.html", "使用手册", "Guide"],
   ["spec", "spec/index.html", "语言规范", "Spec"],
   ["docs", "docs/index.html", "API 文档", "API Docs"],
-  ["playground", "index.html#playground", "在线运行", "Playground"],
+  ["playground", "#playground", "在线运行", "Playground"],
   ["showcase", "showcase/index.html", "案例展示", "Showcase"],
   ["packages", "../packages/", "包索引", "Packages"],
 ];
@@ -58,7 +59,7 @@ const links = [
 function header(page) {
   const home = page === "home" ? "" : siteUrl("index.html");
   const nav = links.map(([id, path, zh, en]) => {
-    const href = id === "playground" ? home + "#playground" : siteUrl(path);
+    const href = path.startsWith("#") ? home + path : siteUrl(path);
     return `<a href="${href}" ${id === page ? 'aria-current="page"' : ""}>
       <span data-en="${en}">${zh}</span>
     </a>`;
@@ -303,7 +304,14 @@ function findMatchingDelim(src, openIdx, openCh, closeCh) {
   return depth === 0 ? i - 1 : -1;
 }
 
-function highlightNonStringLin(chunk) {
+const specKeywords = new Set([...keywords, "spec", "module", "policy", "forbid", "domain",
+  "requires", "ensures", "invariant", "examples", "machine", "transition"]);
+
+export function highlightSpec(source) {
+  return highlightNormalLin(source, specKeywords);
+}
+
+function highlightNonStringLin(chunk, words) {
   const tokens = /@[a-zA-Z_][\w:]*|\b0[xX][0-9A-Fa-f_]+(?:\.[0-9A-Fa-f_]+)?(?:[pP][+-]?[0-9_]+)?[A-Za-z0-9]*|\b\d[\w.]*|[a-zA-Z_]\w*|->|=>|<-|[<>&]/g;
   let out = "";
   let last = 0;
@@ -314,7 +322,7 @@ function highlightNonStringLin(chunk) {
     last = idx + token.length;
     if (token.startsWith("@")) out += spanTok("attribute", token);
     else if (/^\d/.test(token)) out += spanTok("number", token);
-    else if (keywords.has(token)) out += spanTok("keyword", token);
+    else if (words.has(token)) out += spanTok("keyword", token);
     else if (chunk[idx + token.length] === "(") out += spanTok("function", token);
     else if (/^[A-Z]/.test(token)) out += spanTok("type", token);
     else out += escapeHtml(token);
@@ -399,14 +407,14 @@ function scanAndHighlightString(source, startIdx) {
   return { html: out, end: pos };
 }
 
-function highlightNormalLin(source) {
+function highlightNormalLin(source, words = keywords) {
   const n = source.length;
   let out = "";
   let plainStart = 0;
   let i = 0;
 
   const flushPlain = end => {
-    if (end > plainStart) out += highlightNonStringLin(source.slice(plainStart, end));
+    if (end > plainStart) out += highlightNonStringLin(source.slice(plainStart, end), words);
   };
 
   while (i < n) {

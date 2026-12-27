@@ -1,4 +1,4 @@
-import { mountSite, icon, t, escapeHtml, highlightLin } from "../site.js";
+import { mountSite, icon, t, escapeHtml, highlightLin, highlightSpec } from "../site.js";
 import { attachLinAutocomplete } from "../lin-autocomplete.js";
 import { attachLspDiagnostics } from "../lin-lsp-client.js";
 import {
@@ -337,7 +337,8 @@ function renderBlock(block, id, guideHash) {
     const runInfo = isLin ? classifyLinSnippet(block.src) : { runnable: false };
     const runnable = runInfo.runnable;
     const title = block.title || block.code;
-    const source = isLin ? highlightLin(block.src) : escapeHtml(block.src);
+    const format = isLin ? highlightLin : block.code === "lins" ? highlightSpec : escapeHtml;
+    const source = format(block.src);
     return `<div class="code-card${runnable ? " is-runnable" : ""}" data-lang="${escapeHtml(block.code)}" data-title="${escapeHtml(title)}" data-guide-hash="${escapeHtml(guideHash)}" data-block-id="${id}">
       <div class="code-header">
         <div class="code-title-group">
@@ -405,6 +406,14 @@ function renderChapter(chapter) {
       <span>${c.num}</span>${escapeHtml(c[lang].title)}
     </a></li>`
   ).join("");
+
+  const sidebar = document.querySelector(".guide-sidebar");
+  const activeLink = sidebar.querySelector("[aria-current]");
+  if (activeLink && sidebar.clientHeight) {
+    const bottom = activeLink.offsetTop + activeLink.offsetHeight;
+    if (bottom > sidebar.scrollTop + sidebar.clientHeight) sidebar.scrollTop = bottom - sidebar.clientHeight + 12;
+    else if (activeLink.offsetTop < sidebar.scrollTop) sidebar.scrollTop = activeLink.offsetTop - 12;
+  }
 
   const sectionLinks = sections.map(section =>
     `<a href="#${chapter.id}/${section.id}">${inline(section.h)}</a>`

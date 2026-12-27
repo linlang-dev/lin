@@ -3,6 +3,8 @@ import { attachLinAutocomplete } from "./lin-autocomplete.js";
 import { attachCtrlInspect } from "./lin-inspector.js";
 import { attachLspDiagnostics, formatTextareaWithLsp } from "./lin-lsp-client.js";
 import { renderProjects } from "./showcase/showcase.js";
+import { setupContractDemo } from "./contract-demo.js";
+import { compareProgress } from "./contract-example.js";
 
 function setupDownloads() {
   setupInstaller(document.getElementById("shell"), document.getElementById("installCmd"));
@@ -42,6 +44,13 @@ function setupDownloads() {
   ).join("");
 }
 
+const progressExample = {
+  name: ["进度条边界", "Progress bounds"],
+  guide: "ai-tools/verify",
+  topic: ["根据反例修复", "Fixing a counterexample"],
+  code: compareProgress
+};
+
 const examples = [
   {
     name: ["Hello, Lin!", "Hello, Lin!"],
@@ -53,6 +62,7 @@ const examples = [
     0
 }`
   },
+  progressExample,
   {
     name: ["结构体与函数", "Structs & functions"],
     guide: "types-errors/structs-methods",
@@ -529,10 +539,28 @@ editor.addEventListener("input", onEdit);
 editor.addEventListener("scroll", syncScroll);
 editor.addEventListener("click", updateCursor);
 editor.addEventListener("keyup", updateCursor);
-attachLinAutocomplete(editor);
-attachCtrlInspect(editor, highlight);
-lspDiag = attachLspDiagnostics(editor, highlight, { statusEl: diagStatusEl });
-editor.addEventListener("keydown", event => {
+
+// Reading the homepage should not download the WASM language server and symbol index.
+function enableEditorTools() {
+  if (lspDiag) return;
+  attachLinAutocomplete(editor);
+  attachCtrlInspect(editor, highlight);
+  lspDiag = attachLspDiagnostics(editor, highlight, { statusEl: diagStatusEl });
+  editor.addEventListener("keydown", onEditorKey);
+}
+if ("IntersectionObserver" in window) {
+  const observer = new IntersectionObserver(([entry]) => {
+    if (!entry.isIntersecting) return;
+    observer.disconnect();
+    enableEditorTools();
+  }, { rootMargin: "240px 0px" });
+  observer.observe(playgroundEl);
+  editor.addEventListener("focus", enableEditorTools, { once: true });
+} else {
+  enableEditorTools();
+}
+
+function onEditorKey(event) {
   if (event.isComposing) return;
   if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
     event.preventDefault();
@@ -545,11 +573,16 @@ editor.addEventListener("keydown", event => {
       output.focus();
     }
   }
-});
+}
 run.addEventListener("click", () => busy ? stop() : execute());
 fmtBtn?.addEventListener("click", () => formatTextareaWithLsp(editor));
 
 setupDownloads();
+const renderContractDemo = setupContractDemo();
+document.getElementById("compareProgress").addEventListener("click", () => {
+  selectPreset(examples.indexOf(progressExample));
+  execute();
+});
 const groveCode = document.getElementById("groveCode");
 groveCode.innerHTML = highlightLin(groveCode.textContent);
 const hasHandoff = consumePlaygroundHandoff();
@@ -559,6 +592,7 @@ if (hasHandoff) {
   document.getElementById("playground")?.scrollIntoView({ behavior: "instant" });
 }
 mountSite("home", () => {
+  renderContractDemo();
   renderPresetMenu();
   renderResult();
   lspDiag?.refreshLabels();

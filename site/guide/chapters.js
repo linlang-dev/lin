@@ -1,4 +1,18 @@
 import { installers, repo } from "../site.js";
+import { contract, original, corrected, compareProgress, verifyCommand, failed } from "../contract-example.js";
+
+const mcpConfig = `{
+  "mcpServers": {
+    "lin": {
+      "command": "lin",
+      "args": ["mcp"]
+    }
+  }
+}`;
+
+const initProgress = "lin init --lib progress\ncd progress";
+const lockProgress = "lin spec check\nlin spec lock";
+const failure = JSON.stringify(failed.results[1].counterexample, null, 2);
 
 export const chapters = [
   {
@@ -14,6 +28,7 @@ export const chapters = [
           blocks: [
             { p: "Lin is a statically typed language with a self-hosted compiler. You can <a href=\"../index.html#playground\">run a sample in your browser</a> before installing the toolchain." },
             { ul: [
+              "Connect an AI assistant to <a href=\"#ai-tools/mcp\">Lin’s built-in MCP server</a> and <a href=\"#ai-tools/contract\">check an implementation against a contract</a>.",
               "The compiler and linker support <a href=\"#cli-packages/cross-compile\">29 targets</a>. Use <code>lin targets</code> to see what each one supports.",
               "Use <a href=\"#concurrency\">lightweight tasks</a> for a web service or <a href=\"#hot-update-and-packages\">patch a running game</a> without restarting it.",
               "Optional values, typed errors and exhaustive <code>match</code> help catch mistakes at compile time. For low-level work, see <a href=\"#unsafe-ffi-nogc\">C interop and bare-metal programming</a>."
@@ -76,6 +91,7 @@ export const chapters = [
           blocks: [
             { p: "Lin 是一门静态类型的编程语言，编译器本身也用 Lin 编写。安装之前，你可以先在<a href=\"../index.html#playground\">浏览器里运行示例</a>。" },
             { ul: [
+              "用<a href=\"#ai-tools/mcp\">内置 MCP 服务</a>接入 AI 助手，试试<a href=\"#ai-tools/contract\">用契约验证实现</a>。",
               "内置编译器和链接器支持 <a href=\"#cli-packages/cross-compile\">29 个编译目标</a>。运行 <code>lin targets</code> 可查看各目标的能力。",
               "开发后端服务时，可以用<a href=\"#concurrency\">轻量协程</a>处理并发请求。开发游戏时，可以通过<a href=\"#hot-update-and-packages\">热更新</a>在线调整游戏逻辑。",
               "可空类型、显式错误和穷尽匹配能在编译时发现常见问题。需要访问底层接口时，可以参考 <a href=\"#unsafe-ffi-nogc\">C 互操作与裸机编程</a>。"
@@ -707,6 +723,17 @@ export const chapters = [
           ]
         },
         {
+          id: "dependency-review",
+          h: "Trace dependencies and review API changes",
+          blocks: [
+            { p: "After <a href=\"#cli-packages/manifest-deps\">adding Grove</a>, trace the dependency by its alias. Use <code>lin vendor</code> to copy resolved dependencies into your project for an offline build." },
+            { code: "bash", title: "Trace and vendor dependencies", src: "lin why grove\nlin vendor --locked\nlin build --offline --vendor" },
+            { p: "Use <code>[dev-dependencies]</code> for test tools and <code>[features]</code> to group optional functionality. For a library, save a semantic snapshot before changing the public API. After your edits, compare the package against that snapshot." },
+            { code: "bash", title: "Before editing", src: "lin inspect --format json > baseline.json" },
+            { code: "bash", title: "After editing", src: "lin semver-check --baseline baseline.json" }
+          ]
+        },
+        {
           id: "workspaces",
           h: "Multi-Package Workspaces",
           blocks: [
@@ -824,6 +851,17 @@ export const chapters = [
           ]
         },
         {
+          id: "dependency-review",
+          h: "追溯依赖与检查 API 变更",
+          blocks: [
+            { p: "<a href=\"#cli-packages/manifest-deps\">添加 Grove</a> 后，用别名查看项目通过哪些路径引用了它。要准备离线构建，可用 <code>lin vendor</code> 将已解析的依赖复制到项目中。" },
+            { code: "bash", title: "追溯依赖并离线构建", src: "lin why grove\nlin vendor --locked\nlin build --offline --vendor" },
+            { p: "测试专用工具可放在 <code>[dev-dependencies]</code> 中，可选功能可通过 <code>[features]</code> 分组。维护库时，改动公共 API 前先保存语义快照，改动后对比快照，检查是否引入破坏性变更。" },
+            { code: "bash", title: "修改前保存快照", src: "lin inspect --format json > baseline.json" },
+            { code: "bash", title: "修改后检查兼容性", src: "lin semver-check --baseline baseline.json" }
+          ]
+        },
+        {
           id: "workspaces",
           h: "多包工作区（Workspace）",
           blocks: [
@@ -862,6 +900,22 @@ export const chapters = [
             { code: "lin", title: "math_test.lin", src: "import std.testing\n\n@Test\nfun TestAddition(t: ^testing.Test) {\n\tt.Equal(2 + 2, 4)\n\tt.Assert(10 > 3)\n}" },
             { p: "Run tests across a single file, a package, or an entire workspace. Passed packages are cached automatically so re-running is nearly instant:" },
             { code: "bash", title: "Useful lin test commands", src: "# Run all tests in current package or workspace (parallel + cached)\nlin test\n\n# Show per-test PASS/FAIL timing in real time\nlin test -v\n\n# Run a single package or a single test by module.TestName\nlin test std.path\nlin test std.path.TestPathJoin -v\n\n# Filter tests by substring, list matching tests, or stop on first failure\nlin test -f Parse -v\nlin test --list\nlin test --fail-fast\n\n# Force re-run without cache, or control parallelism (-j)\nlin test --no-cache -j 8" }
+          ]
+        },
+        {
+          id: "test-tools",
+          h: "Coverage, diagnostics and fuzzing",
+          blocks: [
+            { p: "Use <code>t.Snapshot</code> for a saved text result and <code>t.ForAll</code> for a property that should hold across generated inputs. To specify behavior in a separate file, see <a href=\"#ai-tools/contract\">contracts</a>." },
+            { table: [
+              ["Command", "What it checks"],
+              ["<code>lin test --doc</code>", "Lin code blocks in doc comments"],
+              ["<code>lin test --cover</code>", "Line and function coverage"],
+              ["<code>lin test --race</code>", "Data races"],
+              ["<code>lin test --memcheck</code>", "Memory errors and leaks in unmanaged allocations"],
+              ["<code>lin test --ubsan</code>", "Null pointers, misaligned pointers and invalid shifts"],
+              ["<code>lin fuzz --time 10s</code>", "Coverage-guided input mutations for each @Fuzz target"]
+            ]}
           ]
         },
         {
@@ -911,6 +965,22 @@ export const chapters = [
             { code: "lin", title: "math_test.lin", src: "import std.testing\n\n@Test\nfun TestAddition(t: ^testing.Test) {\n\tt.Equal(2 + 2, 4)\n\tt.Assert(10 > 3)\n}" },
             { p: "<code>lin test</code> 默认多核并行执行并带包级缓存，未改动过的测试包会秒级跳过：" },
             { code: "bash", title: "常用 lin test 命令", src: "# 运行当前包或整个 workspace 的全部测试（并行 + 缓存）\nlin test\n\n# 实时流式输出每个用例的 PASS/FAIL 与耗时\nlin test -v\n\n# 只跑某个模块或某单个测试用例（模块.测试名）\nlin test std.path\nlin test std.path.TestPathJoin -v\n\n# 按关键字过滤、仅列出用例、或遇到首个失败立即停止\nlin test -f Parse -v\nlin test --list\nlin test --fail-fast\n\n# 忽略缓存强制重跑，或指定并发数 -j\nlin test --no-cache -j 8" }
+          ]
+        },
+        {
+          id: "test-tools",
+          h: "覆盖率、诊断与模糊测试",
+          blocks: [
+            { p: "可以用 <code>t.Snapshot</code> 比对文本快照，用 <code>t.ForAll</code> 检查生成的输入是否满足同一条性质。需要单独描述行为时，可参考<a href=\"#ai-tools/contract\">契约验证</a>。" },
+            { table: [
+              ["命令", "用途"],
+              ["<code>lin test --doc</code>", "运行文档注释中的 Lin 代码块"],
+              ["<code>lin test --cover</code>", "统计行覆盖率和函数覆盖率"],
+              ["<code>lin test --race</code>", "检测数据竞争"],
+              ["<code>lin test --memcheck</code>", "检测非托管内存的越界、释放后使用和泄漏"],
+              ["<code>lin test --ubsan</code>", "检查空指针、未对齐指针和非法移位"],
+              ["<code>lin fuzz --time 10s</code>", "为每个 @Fuzz 目标执行 10 秒覆盖率引导的模糊测试"]
+            ]}
           ]
         },
         {
@@ -1158,6 +1228,138 @@ export const chapters = [
             { code: "toml", title: "lin.toml", src: "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nentry = \"src\"\ndescription = \"A small Lin library\"\nlicense = \"Apache-2.0\"" },
             { code: "bash", title: "检查和发布", src: "lin publish --dry-run\nlin publish" },
             { p: "两条命令都会检查工作区、远端标签、类型和测试。正式发布使用已有 Git 凭据向 origin 推送与版本同名的标签（例如 <code>0.1.0</code>）。首次发布后按提示提交登记申请。审核通过后，索引每 15 分钟检查新标签，实际收录时间取决于 Actions 排队和 Pages 部署。修复已发布版本时请提升版本号并推送新标签。" }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    id: "ai-tools",
+    num: "11",
+    en: {
+      title: "AI tools and contracts",
+      lead: "Connect an assistant to Lin’s built-in MCP server, inspect project APIs and use a failing input to guide a fix.",
+      sections: [
+        {
+          id: "mcp",
+          h: "Connect with `lin mcp`",
+          blocks: [
+            { p: "<a href=\"#getting-started/install\">Install Lin</a> first. In a client that supports MCP over stdio, set the command to <code>lin</code>, the argument to <code>mcp</code> and the working directory to your project root. The client starts the server locally." },
+            { code: "json", title: "For clients that use mcpServers", src: mcpConfig },
+            { p: "If you already have other servers configured, merge just the <code>lin</code> entry. Use the full path to the executable if your client cannot find it. Once connected, look for these tools in your client." },
+            { table: [
+              ["Task", "MCP tools"],
+              ["Read syntax and APIs from your installed toolchain", "<code>lin_llms</code>, <code>lin_doc</code>"],
+              ["Inspect types, functions and traits in your project", "<code>lin_inspect</code>"],
+              ["Check types and run project tests", "<code>lin_check</code>, <code>lin_test</code>"],
+              ["List supported targets and capabilities", "<code>lin_targets</code>"]
+            ]},
+            { p: "In a trusted project, start with a read-only request." },
+            { code: "text", title: "First prompt for your assistant", src: "Inspect this project with lin_inspect and look up std.json with lin_llms.\nRun lin_check. Summarize any problems and list the files involved.\nLeave the code unchanged." }
+          ]
+        },
+        {
+          id: "contract",
+          h: "Specify the bounds of a progress bar",
+          blocks: [
+            { callout: "tip", html: "Contract verification is optional. You can use MCP to inspect APIs and run tests without a contract. Both <code>lin spec</code> and <code>lin_spec_verify</code> are experimental." },
+            { p: "A progress bar must stay between 0 and 100. Create a library, keep the generated files and add these two files in <code>src</code>." },
+            { code: "bash", title: "Create the project", src: initProgress },
+            { code: "lins", title: "src/progress.lins", src: contract },
+            { p: "<code>policy</code> rules out unsafe operations, file access and networking. <code>domain</code> sets the range of generated inputs. <code>ensures</code> constrains the return value, and <code>examples</code> gives two exact input and output pairs." },
+            { code: "lin", title: "src/progress.lin", src: original },
+            { p: "This first implementation handles only the upper bound. Check the signature and static policy, then record the reviewed contract in a lockfile." },
+            { code: "bash", title: "Run in the progress directory", src: lockProgress },
+            { p: "<code>.lins.lock</code> records contract hashes. Editing a contract while keeping its lockfile triggers <code>SPEC008</code>. Review changes to both files together. Run only checks and verification in CI, and regenerate the lockfile when your team approves a change to the rules." }
+          ]
+        },
+        {
+          id: "verify",
+          h: "Use a counterexample to fix the code",
+          blocks: [
+            { code: "bash", title: "Reproduce with a fixed seed", src: verifyCommand },
+            { p: "Both handwritten examples pass. A generated test supplies <code>-50</code> and gets <code>-50</code> back. That violates the lower bound, so verification fails with <code>SPEC007</code>. An assistant gets the same counterexample over MCP." },
+            { code: "json", title: "lin_spec_verify · counterexample", src: failure },
+            { code: "text", title: "Ask your assistant for a fix", src: "Run lin_spec_verify on this package with seed 42.\nUse the counterexample to fix only src/progress.lin. Keep the contract and lockfile intact.\nVerify again with the same seed. Report the change and the example and generated test counts." },
+            { p: "Check the lower bound first, save the file and rerun the same command." },
+            { code: "lin", title: "src/progress.lin", src: corrected },
+            { code: "bash", title: "Verify again", src: verifyCommand },
+            { p: "This run reports <code>passed</code> and <code>lockedHashMatch</code> is <code>true</code>. Both examples and 500 generated tests pass. The result covers the inputs tested. Add further constraints or tests for other behavior you care about." },
+            { p: "Run the two functions below to compare their output in the browser. Run <code>lin spec verify</code> locally to check the full contract." },
+            { code: "lin", title: "Compare both versions", src: compareProgress }
+          ]
+        },
+        {
+          id: "audit",
+          h: "Review changes with `lin audit`",
+          blocks: [
+            { p: "<code>lin audit</code> independently checks unsafe operations, external symbols and capability boundaries. It also checks declarations such as <code>@audit.NoAlloc</code>, <code>@audit.NoBlocking</code> and <code>@audit.NoUnsafe</code>." },
+            { code: "bash", title: "Check code, preview fixes and export the audit", src: "lin lint\nlin fix --diff\nlin audit --format json" },
+            { p: "An MCP assistant can call <code>lin_audit</code> and pass <code>dry_run: true</code> to <code>lin_fix</code> to preview fixes for supported diagnostics. Logic bugs like the missing lower bound need a change to the implementation guided by the contract." }
+          ]
+        }
+      ]
+    },
+    zh: {
+      title: "AI 协作与契约验证",
+      lead: "接入 Lin 内置的 MCP 服务，让助手从当前项目查接口、运行检查，并根据一条具体的失败输入修复代码。",
+      sections: [
+        {
+          id: "mcp",
+          h: "接入 `lin mcp`",
+          blocks: [
+            { p: "先<a href=\"#getting-started/install\">安装 Lin</a>。对于支持 stdio 的 MCP 客户端，将启动命令设为 <code>lin</code>，参数设为 <code>mcp</code>，工作目录指向项目根目录。客户端会自动启动本地进程。" },
+            { code: "json", title: "使用 mcpServers 格式的客户端", src: mcpConfig },
+            { p: "如果已有其他服务，只需合并 <code>lin</code> 一项。若客户端找不到命令，请改用 Lin 可执行文件的完整路径。连接后，在工具列表中确认以下工具可见。" },
+            { table: [
+              ["要做的事", "MCP 工具"],
+              ["读取当前工具链的语法和模块接口", "<code>lin_llms</code>、<code>lin_doc</code>"],
+              ["查看项目中的类型、函数和 Trait", "<code>lin_inspect</code>"],
+              ["检查类型并运行项目测试", "<code>lin_check</code>、<code>lin_test</code>"],
+              ["查看目标平台和可用能力", "<code>lin_targets</code>"]
+            ]},
+            { p: "在可信项目里，可以先让助手完成一次只读检查。" },
+            { code: "text", title: "发给助手的第一条指令", src: "先用 lin_inspect 查看当前项目，再用 lin_llms 查询 std.json。\n用 lin_check 检查类型，总结问题及对应文件。先不要修改代码。" }
+          ]
+        },
+        {
+          id: "contract",
+          h: "写一份进度条契约",
+          blocks: [
+            { callout: "tip", html: "契约验证是可选的。即使没有契约，AI 助手也可以通过 MCP 查阅接口、运行测试。<code>lin spec</code> 和 <code>lin_spec_verify</code> 仍处于实验阶段。" },
+            { p: "进度条只能显示 0 到 100 之间的值。先创建示例库，保留生成的文件，在 <code>src</code> 里新增下列两个文件。" },
+            { code: "bash", title: "新建项目", src: initProgress },
+            { code: "lins", title: "src/progress.lins", src: contract },
+            { p: "<code>policy</code> 禁用不安全操作、文件和网络访问。<code>domain</code> 指定生成输入的范围，<code>ensures</code> 约束返回值，<code>examples</code> 给出两组确定的输入和输出。" },
+            { code: "lin", title: "src/progress.lin", src: original },
+            { p: "这版实现只处理了上限。先检查签名和静态策略，再把审查过的契约写入锁文件。" },
+            { code: "bash", title: "在 progress 目录执行", src: lockProgress },
+            { p: "<code>.lins.lock</code> 记录契约的哈希。保留原锁文件时，修改契约会触发 <code>SPEC008</code>。将契约和锁文件一起纳入代码审查，CI 中只执行检查与验证。只有团队确认规则变化后才重新生成锁文件。" }
+          ]
+        },
+        {
+          id: "verify",
+          h: "根据反例修复并复验",
+          blocks: [
+            { code: "bash", title: "用固定种子复现", src: verifyCommand },
+            { p: "手写的两个样例都能通过。生成测试用 <code>-50</code> 调用函数，却得到了 <code>-50</code>。这违反了返回值非负的约束，验证以 <code>SPEC007</code> 失败。助手通过 MCP 也能拿到这条反例。" },
+            { code: "json", title: "lin_spec_verify · counterexample", src: failure },
+            { code: "text", title: "让助手按原契约修复", src: "用 lin_spec_verify 验证当前包，seed 设为 42。\n根据反例只修改 src/progress.lin，保留契约和锁文件。\n使用同一种子复验，报告修改内容、样例数和生成测试数。" },
+            { p: "在函数开头补上下限检查，保存后再次执行相同的验证命令。" },
+            { code: "lin", title: "src/progress.lin", src: corrected },
+            { code: "bash", title: "复验", src: verifyCommand },
+            { p: "本次复验结果为 <code>passed</code>，<code>lockedHashMatch</code> 为 <code>true</code>。两个样例和 500 次生成测试均通过。这个结果覆盖本次测试的输入，其他行为仍需通过补充契约或测试来约束。" },
+            { p: "下面可在浏览器里直接比较两版函数。要验证完整契约，请在本地运行 <code>lin spec verify</code>。" },
+            { code: "lin", title: "比较修复前后", src: compareProgress }
+          ]
+        },
+        {
+          id: "audit",
+          h: "在审查中使用 `lin audit`",
+          blocks: [
+            { p: "<code>lin audit</code> 可以独立审查不安全操作、外部符号和能力边界，并检查 <code>@audit.NoAlloc</code>、<code>@audit.NoBlocking</code>、<code>@audit.NoUnsafe</code> 等声明。" },
+            { code: "bash", title: "检查问题、预览修复、导出审计结果", src: "lin lint\nlin fix --diff\nlin audit --format json" },
+            { p: "MCP 助手可以调用 <code>lin_audit</code>，也可以给 <code>lin_fix</code> 传入 <code>dry_run: true</code> 预览可自动修复的诊断。进度条这类业务错误需要结合契约修改实现。" }
           ]
         }
       ]

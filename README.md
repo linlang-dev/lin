@@ -4,100 +4,241 @@
 
 # Lin
 
-**One clean language, across the entire native stack.**
+**You set the rules. AI writes the code. Lin checks it.**
 
 [![Release](https://img.shields.io/github/v/release/linlang-dev/lin?style=flat-square&color=007ACC)](https://github.com/linlang-dev/lin/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/linlang-dev/lin/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/linlang-dev/lin/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
 ![QQ Group](https://img.shields.io/badge/QQ_Group-344360090-29A8FF?style=flat-square)
 
-[**Website & Playground**](https://linlang-dev.github.io/lin/) · [**User Guide**](https://linlang-dev.github.io/lin/guide/) · [**API Docs**](https://linlang-dev.github.io/lin/docs/) · [**Package Index**](https://linlang-dev.github.io/packages/) · [**Awesome Lin**](https://github.com/lin-community/awesome-lin) · [**Releases**](https://github.com/linlang-dev/lin/releases)
+[Website](https://linlang-dev.github.io/lin/?lang=en) · [Playground](https://linlang-dev.github.io/lin/?lang=en#playground) · [Tour](https://linlang-dev.github.io/lin/tour/?lang=en) · [Guide](https://linlang-dev.github.io/lin/guide/?lang=en) · [API docs](https://linlang-dev.github.io/lin/docs/?lang=en) · [Packages](https://linlang-dev.github.io/packages/) · [Releases](https://github.com/linlang-dev/lin/releases)
 
 English | [简体中文](README.zh-CN.md)
 
 </div>
 
----
+**Lin** is a general-purpose native programming language with a self-hosted compiler and a built-in linker. One `lin` binary supports **29 build targets**, from desktop and server applications to mobile libraries, the web and bare-metal firmware. Native builds need no external C toolchain.
 
-**Lin** is a **general-purpose, full-stack native programming language** — fast to compile, ergonomic to write, and 100% self-hosted in Lin.
+Lin’s built-in MCP server (`lin mcp`) lets an AI assistant inspect your project’s APIs, check code and run tests. You write the rules in a `.lins` file. When `lin spec` finds a counterexample, the assistant gets the input that triggered the failure.
 
-With **zero external `gcc`, `clang`, NDK, Xcode, or system linker**, a single `lin` binary cross-compiles directly from memory to **29 targets** as executables, shared libraries (`--shared`), and static libraries (`--static`) — spanning **hot-updatable game clients**, **high-concurrency zero-libc Linux backends** (`x86_64`/`aarch64`/`riscv64`/`loongarch64`), **cross-platform mobile & Web shared libraries** (including WASM32 & ES Module JS), **64-bit UEFI applications & freestanding kernels**, and opt-in **bare-metal embedded firmware**.
+[Build from source](#building-from-source) · [Compare the code before and after the fix](https://linlang-dev.github.io/lin/?lang=en#ai) · [Install the stable release](#install)
 
-## Full-Stack Use Cases
+## Checking AI-generated code with a contract
 
-| Domain | What Lin Brings | Typical Outputs |
-| :--- | :--- | :--- |
-| **Game Clients & Interactive Apps** | Full-speed native AOT + low-pause concurrent tri-color GC; opt into `--hot-update` per package to ship KB-sized zero-JIT `.lbc` bytecode patches via `lin patch` (App Store friendly, `std.hot.OnReload` UI hooks, `--watch` dev live reload) | `.exe` / `.dll` / `.so` / `.dylib` / `.a` + `.lbc` |
-| **High-Concurrency Backends & Cloud** | Work-stealing M:N coroutines, fast `Channel`/`select`, native IOCP/epoll/kqueue netpoller, zero-dependency TLS 1.3 (`std.tls`/`std.crypto`), `std.http` (HTTP/1.1 + HTTPS + SSE + Keep-Alive pool), `std.net`/`std.json`/`std.sync`; Linux `x64`/`ARM64`/`RISC-V 64`/`LoongArch64` default to zero-libc static binaries ready for `FROM scratch` | Static ELF64 / PE64 / Mach-O |
-| **Cross-Platform Mobile, Desktop & Web** | Zero NDK or Xcode — cross-compile from any host to 16KB-aligned Android `.so`, OpenHarmony (`aarch64`/`riscv64`/`loongarch64`), iOS/Simulator `.a`/`.dylib`, Windows/macOS/FreeBSD, WASM32, and ES Module JS (`.mjs`) so protocols & core logic stay 100% shared | 16KB `.so` / `__.SYMDEF` `.a` / `.wasm` / `.mjs` |
-| **Low-Level FFI, UEFI & Bare-Metal** | Zero borrow-checker friction in everyday code; drop into `@NoGC`, `unsafe`, `fixed`, `asm`, cross-ABI `@Extern`/`@Export`, `@Embed`, and `bare = true` whenever you need deterministic hot paths, engine bindings, UEFI apps, OS kernels, or MCU firmware | UEFI `.efi` / Kernel `.elf` / RISC-V & Cortex-M `.elf` / `.bin` / `.hex` / `.uf2` |
+A progress bar must stay between 0 and 100. An assistant writes a `Percent` function that leaves 42 unchanged and caps 120 at 100. **Both examples pass. What happens with a negative input?**
 
-## Quick Taste
+In `src/progress.lins`, the `policy` rules out unsafe operations, file access and networking. The experimental `lin spec` command checks that policy statically, then generates inputs from the `domain` and checks the results against `ensures`.
 
-```lin
-import std.http
-import std.json
-import std.net
-import std.serde
+```lins
+spec module .
 
-@serde.Serializable
-struct Health {
-	pub status: String
-	pub version: String
+policy {
+	forbid unsafe, fs, net
 }
 
-fun Handle(req: http.Request) -> http.Response {
-	match req.path {
-		"/health" => http.Response.Json(json.Encode(Health{ status: "ok"; version: "0.21.3" }).Ok() ?? "{}")
-		_ => http.Response.Ok("Hello from Lin!")
+fun Percent(x: I64) -> I64 {
+	domain {
+		x in -50..=150
 	}
-}
-
-pub fun Main() -> I64 {
-	let addr = net.SocketAddr.New(net.IpAddr.UnspecifiedV4(), 8080u16)
-	var srv = match http.Server.Bind(addr, http.ServerConfig{}) {
-		.Ok(s) => s
-		.Err(e) => { Println("bind error: ${e}"); return 1 }
+	ensures(y) {
+		y >= 0 && y <= 100
 	}
-	defer { srv.Close() }
-	// Each connection runs on a lightweight M:N coroutine with concurrent GC
-	match srv.Serve(Handle) {
-		.Ok(_) => 0
-		.Err(e) => { Println("serve error: ${e}"); 1 }
+	examples {
+		(42) => 42
+		(120) => 100
 	}
 }
 ```
 
-## Key Features
+Running `lin spec verify --seed 42 --format json` reveals that **`Percent(-50)` returns `-50`**. The `lin_spec_verify` MCP tool reports the input, actual result and violated condition to the assistant. The fix is a lower-bound check.
 
-- **Zero-JIT Hybrid Hot Update (`--hot-update`)**: Zero overhead on normal builds; opt in per package via `hot_update = true` in `lin.toml`, build the baseline with `lin build --hot-update --emit-meta base.linmeta`, and generate ABI-verified, SHA-256-checked KB-sized `.lbc` delta patches with `lin patch --baseline base.linmeta -o fix.lbc`. Load or roll back live via `std.hot` (`LoadPatch` / `OnReload` / `RevertAll`) or C FFI, and use `lin run --hot-update --watch` for instant reload during development.
-- **Value Semantics + Concurrent Tri-Color GC**: Small structs copy by value on the stack; opt into GC heap allocation explicitly with `box`. Backed by a concurrent tri-color mark-sweep GC with precise stack maps and hybrid write barriers — no borrow-checker friction.
-- **Ergonomic Type System**: Nullable `?T`, typed error flows `T ! E` (`try` / `?.` / `??`), exhaustive `match`, traits & dynamic dispatch `dyn Trait`, declaration-site generics `[T]`, closures, hardware-accelerated extended scalars (`F16`, `I128`, `U128`), `@Derive(.Ord, .ToString)`, reflection-free `@serde.Serializable` codegen, and `defer`.
-- **Fast M:N Coroutine Concurrency**: Lightweight coroutines (`spawn -> Task[T]`), high-throughput `Channel[T]` (`runnext` handoff + batch work-stealing), multi-way `select`, timers, and native async Netpoller (`IOCP` / `epoll` / `kqueue`).
-- **Zero-Toolchain 29-Target Cross-Compilation**: One binary targets **Windows (x64/ARM64)**, **Linux (x64/ARM64/RISC-V 64/LoongArch64 default zero-libc static ELF64 with `no_libc = true` CI gate)**, **FreeBSD (x64/ARM64)**, **macOS ARM64**, **Android (ARM64/x64, 16KB aligned)**, **OHOS (ARM64/RISC-V 64/LoongArch64)**, **iOS & Simulator**, **WASM32 (`wasm32-wasi`/`wasm32-none`)**, **JavaScript ES Module (`js`)**, **64-bit UEFI (`x64`/`ARM64`/`RISC-V 64`/`LoongArch64` `.efi`)**, **64-bit freestanding kernels (`x64`/`ARM64`/`RISC-V 64`/`LoongArch64-none` `.elf`)**, **RISC-V 32 bare-metal**, and **ARM Cortex-M** — with whole-program reachability DCE across all targets.
-- **Explicit Low-Level Escape Hatch & `bare` Mode**: `unsafe`, `@file:Unsafe`, `*T` (`Ptr[T]`), `fixed`, `@NoGC`, inline `asm` (Phase 2 register operands, clobbers, `.byte`/`.hword`/`.word`), `@Embed` (compile-time file/directory embedding + zero-GC `core.embed.Fs`), thread-safe module-level `let` globals, `bare = true` / `--bare` (`--soft-float`, `--size-report`, `[memory]` Flash/RAM checks, `SHT_NOBITS` `.bss`, `@Naked`/`@Interrupt`/`@Section`/`@Align`/`@Weak`/`@Cold`/`@PanicHandler`, `.efi`/`.elf`/`.bin`/`.hex`/`.uf2`), cross-ABI `@Extern`/`@Export` (`abi: "c"|"win64"|"sysv64"`), `@ReprC`, and the zero-OS `core` library (`core.ffi`, `core.alloc`, `core.sort`, `core.atomic`, `core.sync`, `core.buf`, `core.arch`, `core.cpu`, `core.mmio`, `core.fmt`, `core.embed`, `core.math`, `core.mem`, `core.bits`, `core.simd`, `core.hint`).
-- **Batteries-Included Toolchain & `std` Library**:
-  - `lin build` / `lin run` / `lin patch` — 128-bit content-addressed build cache, 29-target cross-builds (plus `lin run --target js|wasm32-wasi`) & hot-patch tooling
-  - `lin test` / `lin bench` — parallel + cached test runner `(cached)` (supports `--target wasm32-wasi` & `--target js`), multi-sample benchmarks (`Median`, `B/op`, `allocs/op`, `--save` / `--compare`)
-  - `lin init`, `lin targets` and `lin clean` cover project templates, target capabilities and local artifacts.
-  - [Grove](https://github.com/lin-community/grove) extends the bundled `core` and `std` libraries with independently released modules for date calculations, HTTP, CLI tools, configuration and more. Run `lin add lin-community/grove` and [try a module](https://linlang-dev.github.io/lin/#libraries).
-  - Browse the [Lin package index](https://linlang-dev.github.io/packages/) or use `lin search grove` and `lin info lin-community/grove`. Commit `lin.lock` and use `lin fetch` to reproduce dependencies or `lin update` for compatible upgrades. Install commands separately with `lin install owner/name [--bin command]`. Remote packages require Git and curl.
-  - `lin doc` / `lin fmt [--check]` / `lin gen` / `lin lsp` / `lin inspect` / `lin mcp` — offline HTML/Markdown/LLM (`--format llms`) API docs, recursive formatter & CI check, codegen, built-in LSP (with VS Code extension), unified `--format json` machine envelopes, and built-in stdio MCP server for AI coding agents
-  - **Batteries-Included `std`**: `std.hot`, `std.crypto`, `std.tls` (pure-Lin TLS 1.3 client & server), `std.http` (HTTP/1.1 & native HTTPS client/server, Keep-Alive pool, SSE, `Hijack` upgrades), `std.net` (TCP/UDP + pure-Lin DNS), `std.sync` (`Once`, `Lazy`, `WaitGroup`, `RwLock`), `std.json`, `std.bytes`, `std.encoding`, `std.hash`, `std.fs`, `std.path`, `std.process`, `std.time`, `std.rand`, `std.runtime`, `std.testing` (see [`examples/static_server`](examples/static_server))
-  - **Diagnostics & Debugging**: Source-highlighted errors & warnings, PE64/ELF64/Mach-O DWARF v4 (`gdb` / `lldb`), `LIN_GCTRACE=1`, `LIN_HEAPPROF` / `LIN_CPUPROF`, `--race`, and `std.runtime.DumpTasks()`.
+```diff
+ pub fun Percent(x: I64) -> I64 {
++    if x < 0 {
++        return 0
++    }
+     if x > 100 {
+         return 100
+     }
+     x
+ }
+```
+
+With the same seed, **both examples and 500 generated trials pass**. The report still shows `lockedHashMatch` as `true`, confirming that the contract matches the lockfile.
+
+<details>
+<summary>Connect an AI assistant and reproduce the counterexample</summary>
+
+After [installing Lin](#install), create a library. Keep the generated files.
+
+```bash
+lin init --lib progress
+cd progress
+```
+
+Save the contract above as `src/progress.lins` and the initial implementation below as `src/progress.lin`.
+
+```lin
+pub fun Percent(x: I64) -> I64 {
+	if x > 100 {
+		return 100
+	}
+	x
+}
+```
+
+Check the signature and static policy. Once you have reviewed the contract, record its hash in `.lins.lock` and run verification. The final command should fail with `SPEC007`.
+
+```bash
+lin spec check
+lin spec lock
+lin spec verify --seed 42 --format json
+```
+
+The JSON response includes this `counterexample` object.
+
+```json
+{
+  "args": ["-50"],
+  "actual": "-50",
+  "violated": "ensures: ((__actual >= 0) && (__actual <= 100))"
+}
+```
+
+Configure your MCP client to launch `lin mcp` over stdio in the `progress` directory. If your client uses `mcpServers`, merge in the `lin` entry below. Use the absolute path to the `lin` executable for `command` if the client cannot find it.
+
+```json
+{
+  "mcpServers": {
+    "lin": { "command": "lin", "args": ["mcp"] }
+  }
+}
+```
+
+Try this prompt in your assistant.
+
+> Inspect the project with `lin_inspect`. Run `lin_spec_verify` with seed 42. Use the counterexample to fix only `src/progress.lin`. Leave the contract and lockfile unchanged. Verify again with the same seed. Run `lin_audit` and `lin_test`, then report the change and the results.
+
+Lin reports `SPEC008` when the contract hash differs from the one in `.lins.lock`. Review both files together and update the lockfile only after approving a change to the rules. In CI, run `lin spec check` and `lin spec verify`.
+
+</details>
+
+<details>
+<summary>Use the fix in a JSON program and build for Linux, Wasm and JavaScript</summary>
+
+After the fix, add two files to the `progress` project. The compiler generates serialization code for `@serde.Serializable` so `std.json` can encode the struct directly. An assistant can look up the installed `std.json` API with `lin_llms`.
+
+`src/model.lin`
+
+```lin
+import std.serde
+
+@serde.Serializable
+struct Progress {
+	pub percent: I64
+}
+```
+
+`src/main.lin`
+
+```lin
+import std.json
+
+pub fun Main() -> I64 {
+	let progress = Progress{ percent: Percent(120) }
+	match json.Encode(progress) {
+		.Ok(body) => Println(body)
+		.Err(err) => {
+			Println("Encoding failed: ${err}")
+			return 1
+		}
+	}
+	0
+}
+```
+
+`lin run` prints `{"percent":100}` on the host. The three builds use the same source.
+
+```bash
+lin run
+lin build --target aarch64-linux
+lin build --target wasm32-wasi
+lin build --target js
+```
+
+</details>
+
+## Built-in tools
+
+| Task | Tools |
+| --- | --- |
+| Give AI project context | `lin_llms` provides syntax and API references extracted from source. `lin_inspect` lists project types and functions. For an offline reference, run `lin doc --format llms -o llms.txt`. |
+| Edit and build | Use `lin lsp` for editor support, `lin fmt` for formatting and `lin check` for type checking. Optimize builds with `--opt speed` or `--opt size`. |
+| Review changes | Run `lin lint` to catch common defects and `lin fix --diff` to preview fixes. `lin audit` checks unsafe operations, external symbols and constraints such as `@audit.NoAlloc`. |
+| Test behavior | `lin test` supports doc tests, snapshots, property tests and coverage. Use `lin fuzz` to explore edge cases and `--race`, `--memcheck` or `--ubsan` to diagnose runtime errors. |
+| Manage packages | Share `lin.lock` across a workspace, declare development dependencies and features, and use private registries. `lin why` traces dependencies, `lin vendor` prepares offline builds and `lin semver-check` detects breaking API changes. |
+
+[AI tools and contracts](https://linlang-dev.github.io/lin/guide/?lang=en#ai-tools) · [Testing and diagnostics](https://linlang-dev.github.io/lin/guide/?lang=en#testing-diagnostics) · [Package management](https://linlang-dev.github.io/lin/guide/?lang=en#cli-packages)
+
+## What you can build
+
+Lin uses value semantics by default, with generics, traits, exhaustive `match` and explicit error types (`T ! E`). Use `box` for explicit managed allocations and `@NoGC` to restrict allocations in critical functions. The compiler caches builds by module. Run `lin targets` to see the output format and runtime capabilities of each target.
+
+| Use case | Capabilities and examples |
+| --- | --- |
+| Services and CLI tools | M:N tasks, `Channel`, `select` and concurrent GC. Linux builds produce static ELF binaries without libc by default. [HTTP server](examples/http_server) · [Static file server](examples/static_server) |
+| Games and desktop apps | Compile natively for Windows, macOS and FreeBSD. With [hot updates](https://linlang-dev.github.io/lin/guide/?lang=en#hot-update-and-packages) enabled per package, `lin patch` emits `.lbc` patches for changed functions. The runtime verifies and loads them without a JIT. [Shared plugin](examples/shared_plugin) |
+| Mobile and web | Build [shared application logic](examples/mobile_lib) for Android, OpenHarmony and iOS. WebAssembly and JavaScript ES modules support incremental GC. [Try Lin online](https://linlang-dev.github.io/lin/?lang=en#playground) |
+| Systems and firmware | Use `@Extern` and `@Export` for C ABI interop. Build [UEFI applications](examples/uefi_hello) and [bare-metal firmware](examples/bare_riscv32) with `--bare`. |
+
+## From core to Grove
+
+- **[core](core)** supplies memory, atomic and hardware primitives. It runs on bare metal without an OS or a garbage collector.
+- **[std](std)** ships with the compiler and provides cross-platform APIs for files, networking, HTTP, JSON, concurrency and testing.
+- **[Grove](https://lin-community.github.io/grove/)** is a community-maintained extension library written in Lin. It ships independently of the compiler, with modules for dates, configuration, logging and web routing.
+
+Add [Grove](https://github.com/lin-community/grove) from your project root, then use `import grove.datetime as dt` to work with dates.
+
+```bash
+lin add lin-community/grove
+```
+
+Remote packages require Git and curl. Commit `lin.lock` so others can restore dependencies with `lin fetch`. Find more libraries in the [package index](https://linlang-dev.github.io/packages/) and [Awesome Lin](https://github.com/lin-community/awesome-lin).
+
+## Building from Source
+
+Install [just](https://github.com/casey/just) and build the compiler from `main`. If you already have a checkout, run `just build` in the repository root.
+
+```bash
+git clone https://github.com/linlang-dev/lin.git
+cd lin
+just build
+```
+
+`just build` downloads and verifies the bootstrap compiler and caches it in `.lin/bootstrap/`. For offline builds, set `LIN_STAGE0` to a local bootstrap compiler.
+
+From the repository root, prepend `.lin/bin` to `PATH` for the current shell.
+
+- Bash / Zsh / Git Bash — `export PATH="$PWD/.lin/bin:$PATH"`
+- PowerShell — `$env:Path = "$PWD\.lin\bin;$env:Path"`
+- Nushell — `$env.PATH = ($env.PATH | prepend ($env.PWD | path join .lin bin))`
+
+Switch to a directory outside the repository and run `lin version` and `lin spec --help` to confirm you are using the compiler you just built. If Windows and WSL share a checkout, use `lin.exe` explicitly in Git Bash, as in `lin.exe version`.
+
+In the repository root, use `just test` for tests, `just bench` for benchmarks and `just docs` for offline API docs. `just check` compares the stage 1 and stage 2 compiler binaries and runs the full test suite with stage 2.
 
 ## Install
 
-### One-Line Installer (Recommended)
+The installers put the latest stable release in `~/.lin`.
 
-Downloads the latest verified release (with SHA-256 check) into `~/.lin` and configures `PATH` automatically:
+**Linux, macOS, WSL, Git Bash or MSYS2**
 
-**Linux, macOS, WSL or Git Bash on Windows**
 ```bash
 curl -fsSL https://linlang-dev.github.io/lin/install.sh | sh
 ```
 
 **Windows PowerShell**
+
 ```powershell
 irm https://linlang-dev.github.io/lin/install.ps1 | iex
 ```
@@ -108,46 +249,25 @@ irm https://linlang-dev.github.io/lin/install.ps1 | iex
 ^powershell.exe -NoProfile -Command 'irm https://linlang-dev.github.io/lin/install.ps1 | iex'
 ```
 
-Git Bash, MSYS2 and Nushell use the Windows installer. WSL uses the Linux build. Reopen your terminal and run `lin version`.
+Git Bash, MSYS2 and Windows Nushell use the Windows installer. WSL uses the Linux build.
 
-### Manual Download
+[GitHub Releases](https://github.com/linlang-dev/lin/releases/latest) offers prebuilt archives for Windows (x64, ARM64), Linux (x64, ARM64, RISC-V 64, LoongArch64) and macOS (Apple silicon), along with `SHA256SUMS.txt` and the VS Code extension.
 
-Or download a prebuilt archive directly from [GitHub Releases](https://github.com/linlang-dev/lin/releases/latest):
-
-- **Windows x86_64 / ARM64**: `lin-<ver>-windows-x86_64.zip` / `lin-<ver>-windows-aarch64.zip`
-- **Linux x86_64 / ARM64 / RISC-V 64 / LoongArch64**: `lin-<ver>-linux-<arch>.tar.gz`
-- **macOS ARM64**: `lin-<ver>-macos-aarch64.tar.gz`
-- **VS Code Extension**: `lin-<ver>-vscode.vsix`
-
-Verify your installation:
+Reopen your terminal to create and run your first project.
 
 ```bash
-lin --version
-lin targets
-lin run hello.lin
-```
-
-## Building from Source
-
-Lin bootstraps directly from a SHA-256 verified official native Release binary (cached in `.lin/bootstrap/`, with `LIN_STAGE0` override for offline builds) using [`just`](https://github.com/casey/just):
-
-```bash
-just build        # Build .lin/bin/lin using verified stage0 native compiler
-just test         # Run fast parallel + cached tests (e.g. `just test std.path -v`)
-just bench        # Run benchmarks
-just docs         # Generate offline HTML API docs into site/docs/
-just check        # Full CI gate: stage1 == stage2 bootstrap fixed-point + all stage2 tests
+lin version
+lin init world
+cd world
+lin run
+lin test
 ```
 
 ## Documentation
 
-- Language Specification: [docs/spec.en.md](docs/spec.en.md) ([中文](docs/spec.md))
-- Design Decisions & Rationale: [docs/decisions.md](docs/decisions.md)
-- Roadmap & Milestones: [docs/roadmap.md](docs/roadmap.md)
-- Compiler Architecture: [docs/architecture.md](docs/architecture.md)
-- Ecosystem & Missing Packages: [awesome-lin](https://github.com/lin-community/awesome-lin)
-- Contributing Guide: [CONTRIBUTING.md](CONTRIBUTING.md)
-- Engineering Conventions: [AGENTS.md](AGENTS.md)
+- [Interactive tour](https://linlang-dev.github.io/lin/tour/?lang=en) · [User guide](https://linlang-dev.github.io/lin/guide/?lang=en) · [API docs](https://linlang-dev.github.io/lin/docs/?lang=en)
+- [Language specification](docs/spec.en.md) ([中文](docs/spec.md)) · [Design decisions](docs/decisions.md) · [Known limitations](docs/caveats.md)
+- [Compiler architecture](docs/architecture.md) · [Roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md) · [Engineering conventions](AGENTS.md)
 
 ## License
 
