@@ -588,13 +588,13 @@ unsafe var gBgWakeEvent: ?*CVoid = .None
 
 unsafe var gBgThreadHandle: ?*CVoid = .None
 
-unsafe var gBgHelperThreads: Array[?*CVoid, 3] = Array.Zero()
+unsafe var gBgHelperThreads: Array[?*CVoid, 7] = Array.Zero()
 
-unsafe var gBgHelperEvents: Array[?*CVoid, 3] = Array.Zero()
+unsafe var gBgHelperEvents: Array[?*CVoid, 7] = Array.Zero()
 
-unsafe var gBgHelperSleeping: Array[I64, 3] = Array.Zero()
+unsafe var gBgHelperSleeping: Array[I64, 7] = Array.Zero()
 
-unsafe var gBgHelperIds: Array[I64, 3] = Array.Zero()
+unsafe var gBgHelperIds: Array[I64, 7] = Array.Zero()
 
 unsafe var gBgHelperCount: I64 = 0
 
@@ -620,6 +620,12 @@ const NAT_LARGE_POOL_MAX_PAGES: I64 = 64
 const NAT_LARGE_BUCKETS: I64 = 16
 
 const NAT_NUM_CLASSES: I64 = 25
+
+const DESC_MODE_NOSCAN: I64 = 0
+const DESC_MODE_UNIFORM_MASK: I64 = 1
+const DESC_MODE_UNIFORM_DESC: I64 = 2
+const DESC_MODE_PER_SLOT: I64 = 3
+const DESC_MODE_UNIFORM_PENDING: I64 = 4
 
 @ReprC
 struct RtLargeChunk {
@@ -649,13 +655,15 @@ struct RtGcSpan {
 	pub descCap: I64
 	pub isFreeSpan: I64 // atomic release/acquire: 1 = free, 0 = active
 	pub sweepGen: I64
+	pub descMode: I64
+	pub uniformPtrMask: U64
+	pub uniformDesc: ?*RtTypeDesc
 	pub sizeClass: I32 // 0..24, or -1 for large span
 	pub numPages: I32 // 1 for normal, >=1 for large
 	pub elemShift: I32 // log2(elemSize) when power of 2, else -1
 	pub inClassList: Bool
 	pub dirty: Bool
 	pub inLargePool: Bool
-	pub hasScanDescs: Bool
 	pub descs: ?**RtTypeDesc
 	pub allocBits: Array[U64, 8]
 	pub markBits: Array[U64, 8]
@@ -684,7 +692,16 @@ struct RtPageL2 {
 @ReprC
 struct RtMarkWorkItem {
 	pub obj: *CVoid
-	pub desc: *RtTypeDesc
+	pub ptrMask: U64
+	pub desc: ?*RtTypeDesc
+}
+
+@ReprC
+struct RtMarkShard {
+	pub arr: *U8
+	pub esz: I64
+	pub start: I64
+	pub end: I64
 }
 
 @ReprC
@@ -728,6 +745,12 @@ unsafe var gMarkAllBufs: ?*RtMarkBuf = .None
 unsafe var gMarkWorkBuf: ?*RtMarkBuf = .None
 
 unsafe var gMarkActiveWorkers: I64 = 0
+
+unsafe var gMarkShards: ?*RtMarkShard = .None
+
+unsafe var gMarkShardLen: I64 = 0
+
+unsafe var gMarkShardCap: I64 = 0
 
 unsafe var gGcCpuInit: I64 = 0
 
@@ -982,7 +1005,33 @@ fun FreeMarkBufLocked(b: *RtMarkBuf) {
 }
 
 @NoGC
-fun MarkWorkPush(obj: *CVoid, desc: *RtTypeDesc) {
+fun MarkShardPushLocked(arr: *U8, esz: I64, start: I64, end: I64) {
+	unsafe {
+		if gMarkShardLen >= gMarkShardCap {
+			let ncap = if gMarkShardCap > 0 { gMarkShardCap * 2 } else { 64 }
+			let prev: ?*CVoid = match gMarkShards {
+				.Some(p) => .Some(p as *CVoid)
+				.None => .None
+			}
+			let nbuf = match c_realloc(prev, (ncap * SizeOf[RtMarkShard]()) as CSize) {
+				.Some(p) => p as *RtMarkShard
+				.None => {
+					OomAbort()
+					return
+				}
+			}
+			gMarkShards = .Some(nbuf)
+			gMarkShardCap = ncap
+		}
+		if let .Some(sh) = gMarkShards {
+			sh[gMarkShardLen] = RtMarkShard{ arr: arr; esz: esz; start: start; end: end }
+			gMarkShardLen += 1
+		}
+	}
+}
+
+@NoGC
+fun MarkWorkPushItem(obj: *CVoid, ptrMask: U64, desc: ?*RtTypeDesc) {
 	unsafe {
 		let b = match gMarkWorkBuf {
 			.Some(p) => p
@@ -993,7 +1042,7 @@ fun MarkWorkPush(obj: *CVoid, desc: *RtTypeDesc) {
 			}
 		}
 		let c = (*b).count
-		(*b).items[c] = RtMarkWorkItem{ obj: obj; desc: desc }
+		(*b).items[c] = RtMarkWorkItem{ obj: obj; ptrMask: ptrMask; desc: desc }
 		let nc = c + 1
 		(*b).count = nc
 		if nc >= 256 {
@@ -1002,6 +1051,11 @@ fun MarkWorkPush(obj: *CVoid, desc: *RtTypeDesc) {
 			gMarkWorkBuf = .None
 		}
 	}
+}
+
+@NoGC
+fun MarkWorkPush(obj: *CVoid, desc: *RtTypeDesc) {
+	MarkWorkPushItem(obj, 0 as U64, .Some(desc))
 }
 
 unsafe var gRawBytesDesc: RtTypeDesc = RtTypeDesc{
@@ -1085,11 +1139,29 @@ fun TraceList(raw: *CVoid) {
 				let arr = d as *U8
 				let esz = (*lp).elemSize as I64
 				if ek == ELEM_PTR || ek == ELEM_STR {
+					var startIdx: I64 = 0
+					var endIdx: I64 = len
+					if len > 4096 && gBgHelperCount > 0 && LinNatAtomicLoadI64(&gMarkWorkPhase) != 0 {
+						let shardSz = if len / 64 > 4096 { (len + 63) / 64 } else { 4096 }
+						endIdx = shardSz
+						RtLock(&gGcMarkLock, RANK_GC_MARK)
+						var s: I64 = shardSz
+						for s < len {
+							var e = s + shardSz
+							if e > len {
+								e = len
+							}
+							MarkShardPushLocked(arr, esz, s, e)
+							s = e
+						}
+						RtUnlock(&gGcMarkLock)
+						WakeSleepingMarkHelpers(gBgHelperCount)
+					}
 					var outBufOpt: ?*RtMarkBuf = .None
 					var lastPage: U64 = 0 as U64
 					var lastSpan: ?*RtGcSpan = .None
-					var i = 0
-					for i < len {
+					var i: I64 = startIdx
+					for i < endIdx {
 						GcMarkPtrLocalBuf(*((arr + esz * i) as **CVoid), &outBufOpt, &lastPage, &lastSpan)
 						i += 1
 					}
@@ -1537,6 +1609,170 @@ fun ElemShiftFor(sz: I64) -> I32 {
 }
 
 @NoGC
+fun __LinRtAtomicTestAndSetBit64Raw(wordPtr: *U64, bitIdx: I64) -> Bool {
+	AtomicMarkBit(wordPtr, (1 as U64) << (bitIdx as U64))
+}
+
+@NoGC
+fun __LinRtZeroBlocks32Raw(dst: *CVoid, nBlocks32: I64) {
+	unsafe {
+		let wp = dst as *U64
+		var i: I64 = 0
+		for i < nBlocks32 {
+			let base = i << 2
+			wp[base + 0] = 0 as U64
+			wp[base + 1] = 0 as U64
+			wp[base + 2] = 0 as U64
+			wp[base + 3] = 0 as U64
+			i += 1
+		}
+	}
+}
+
+@NoGC
+fun AtomicMarkBitIdx(wordPtr: *U64, bitIdx: I64) -> Bool {
+	if BuildTarget.ARCH == .X86_64 {
+		return __LinRtAtomicTestAndSetBit64Raw(wordPtr, bitIdx)
+	}
+	AtomicMarkBit(wordPtr, (1 as U64) << (bitIdx as U64))
+}
+
+@NoGC
+fun ZeroElemBytes(ptr: *CVoid, esz: I64) {
+	unsafe {
+		if esz == 16 {
+			let wp = ptr as *U64
+			wp[0] = 0 as U64
+			wp[1] = 0 as U64
+		} else if esz == 32 {
+			let wp = ptr as *U64
+			wp[0] = 0 as U64
+			wp[1] = 0 as U64
+			wp[2] = 0 as U64
+			wp[3] = 0 as U64
+		} else if (esz & 31) == 0 {
+			__LinRtZeroBlocks32Raw(ptr, esz >> 5)
+		} else if esz <= 128 && (esz & 7) == 0 {
+			let wp = ptr as *U64
+			let nw = esz >> 3
+			var zi: I64 = 0
+			for zi < nw {
+				wp[zi] = 0 as U64
+				zi += 1
+			}
+		} else if esz <= 256 && (esz & 15) == 0 {
+			__LinRtZeroBlocks32Raw(ptr, esz >> 5)
+			let wp = ptr as *U64
+			let last = esz >> 3
+			wp[last - 2] = 0 as U64
+			wp[last - 1] = 0 as U64
+		} else {
+			_ = c_memset(ptr, 0 as CInt, esz as CSize)
+		}
+	}
+}
+
+@NoGC
+fun ComputeDescPtrMask(desc: *RtTypeDesc) -> U64 {
+	unsafe {
+		if desc as I64 == 0 {
+			return 0 as U64
+		}
+		let d = *desc
+		match d.trace {
+			.Some(_) => return 0 as U64
+			.None => {}
+		}
+		let pcnt = d.ptrCount as I64
+		if pcnt <= 0 {
+			return 0 as U64
+		}
+		let offs = match d.ptrOffsets {
+			.Some(p) => p
+			.None => return 0 as U64
+		}
+		var mask: U64 = 0 as U64
+		var i: I64 = 0
+		for i < pcnt {
+			let off = offs[i] as I64
+			if off < 0 || off >= 512 || (off & 7) != 0 {
+				return 0 as U64
+			}
+			mask = mask | ((1 as U64) << ((off >> 3) as U64))
+			i += 1
+		}
+		mask
+	}
+}
+
+@NoGC
+fun SpanRecordDescSlow(sp: *RtGcSpan, idx: I64, desc: *RtTypeDesc) {
+	unsafe {
+		let dm = (*sp).descMode
+		if dm == DESC_MODE_UNIFORM_PENDING {
+			(*sp).uniformDesc = .Some(desc)
+			let mask = ComputeDescPtrMask(desc)
+			(*sp).uniformPtrMask = mask
+			let nextMode = if mask != 0 as U64 {
+				DESC_MODE_UNIFORM_MASK
+			} else {
+				DESC_MODE_UNIFORM_DESC
+			}
+			LinNatAtomicStoreI64(&(*sp).descMode, nextMode)
+			return
+		}
+		if dm == DESC_MODE_PER_SLOT {
+			if let .Some(ds) = (*sp).descs {
+				ds[idx] = desc
+			}
+			return
+		}
+		if dm == DESC_MODE_UNIFORM_MASK || dm == DESC_MODE_UNIFORM_DESC {
+			let prevOpt = (*sp).uniformDesc
+			if let .Some(prev) = prevOpt {
+				if prev == desc {
+					return
+				}
+			}
+			// Deoptimize homogeneous span to per-slot descriptor array.
+			let ne = (*sp).numElems
+			let needAlloc = match (*sp).descs {
+				.None => true
+				.Some(_) => ne > (*sp).descCap
+			}
+			if needAlloc {
+				let prevRaw: ?*CVoid = match (*sp).descs {
+					.Some(p) => .Some(p as *CVoid)
+					.None => .None
+				}
+				let nd = match c_realloc(prevRaw, (ne * SizeOf[*RtTypeDesc]()) as CSize) {
+					.Some(p) => p as **RtTypeDesc
+					.None => {
+						OomAbort()
+						return
+					}
+				}
+				(*sp).descs = .Some(nd)
+				(*sp).descCap = ne
+			}
+			if let .Some(ds) = (*sp).descs {
+				let fillDesc = match prevOpt {
+					.Some(p) => p
+					.None => desc
+				}
+				var i: I64 = 0
+				for i < ne {
+					ds[i] = fillDesc
+					i += 1
+				}
+				ds[idx] = desc
+			}
+			LinNatAtomicStoreI64(&(*sp).descMode, DESC_MODE_PER_SLOT)
+		}
+	}
+}
+
+@NoGC
 fun AtomicMarkBit(wordPtr: *U64, bitMask: U64) -> Bool {
 	unsafe {
 		let ip = wordPtr as *I64
@@ -1589,7 +1825,8 @@ fun GcMarkPtr(payload: *CVoid) {
 			return
 		}
 		let w = idx >> 6
-		let bitMask = (1 as U64) << ((idx & 63) as U64)
+		let bitIdx = idx & 63
+		let bitMask = (1 as U64) << (bitIdx as U64)
 		if ((*span).markBits[w] & bitMask) != 0 as U64 {
 			return
 		}
@@ -1601,22 +1838,42 @@ fun GcMarkPtr(payload: *CVoid) {
 		if (allocWord & bitMask) == 0 as U64 {
 			return
 		}
-		if !AtomicMarkBit(&(*span).markBits[w], bitMask) {
+		if !AtomicMarkBitIdx(&(*span).markBits[w], bitIdx) {
 			return
 		}
-		if (*span).hasScanDescs {
-			if let .Some(descs) = (*span).descs {
-				let desc = descs[idx]
-				if !(desc as I64 == 0) && DescNeedsScan(desc) {
-					let objBase = if (*span).elemShift >= 0 as I32 {
-						((*span).base + (idx << ((*span).elemShift as I64)) as U64) as *CVoid
-					} else {
-						((*span).base + (idx * (*span).elemSize) as U64) as *CVoid
-					}
-					RtLock(&gGcMarkLock, RANK_GC_MARK)
-					MarkWorkPush(objBase, desc)
-					RtUnlock(&gGcMarkLock)
-				}
+		let dm = if BuildTarget.ARCH == .X86_64 {
+			(*span).descMode
+		} else {
+			LinNatAtomicLoadI64(&(*span).descMode)
+		}
+		if dm == DESC_MODE_NOSCAN || dm == DESC_MODE_UNIFORM_PENDING {
+			return
+		}
+		let objBase = if (*span).elemShift >= 0 as I32 {
+			((*span).base + (idx << ((*span).elemShift as I64)) as U64) as *CVoid
+		} else {
+			((*span).base + (idx * (*span).elemSize) as U64) as *CVoid
+		}
+		if dm == DESC_MODE_UNIFORM_MASK {
+			RtLock(&gGcMarkLock, RANK_GC_MARK)
+			MarkWorkPushItem(objBase, (*span).uniformPtrMask, .None)
+			RtUnlock(&gGcMarkLock)
+			return
+		}
+		if dm == DESC_MODE_UNIFORM_DESC {
+			if let .Some(ud) = (*span).uniformDesc {
+				RtLock(&gGcMarkLock, RANK_GC_MARK)
+				MarkWorkPushItem(objBase, 0 as U64, .Some(ud))
+				RtUnlock(&gGcMarkLock)
+			}
+			return
+		}
+		if let .Some(descs) = (*span).descs {
+			let desc = descs[idx]
+			if !(desc as I64 == 0) && DescNeedsScan(desc) {
+				RtLock(&gGcMarkLock, RANK_GC_MARK)
+				MarkWorkPushItem(objBase, 0 as U64, .Some(desc))
+				RtUnlock(&gGcMarkLock)
 			}
 		}
 	}
@@ -1665,7 +1922,8 @@ fun GcMarkPtrLocalBuf(payload: *CVoid, outBufPtr: *?*RtMarkBuf, lastPage: *U64, 
 			return
 		}
 		let w = idx >> 6
-		let bitMask = (1 as U64) << ((idx & 63) as U64)
+		let bitIdx = idx & 63
+		let bitMask = (1 as U64) << (bitIdx as U64)
 		if ((*span).markBits[w] & bitMask) != 0 as U64 {
 			return
 		}
@@ -1677,45 +1935,66 @@ fun GcMarkPtrLocalBuf(payload: *CVoid, outBufPtr: *?*RtMarkBuf, lastPage: *U64, 
 		if (allocWord & bitMask) == 0 as U64 {
 			return
 		}
-		if !AtomicMarkBit(&(*span).markBits[w], bitMask) {
+		if !AtomicMarkBitIdx(&(*span).markBits[w], bitIdx) {
 			return
 		}
-		if (*span).hasScanDescs {
-			if let .Some(descs) = (*span).descs {
-				let desc = descs[idx]
-				if !(desc as I64 == 0) && DescNeedsScan(desc) {
-					let objBase = if (*span).elemShift >= 0 as I32 {
-						((*span).base + (idx << ((*span).elemShift as I64)) as U64) as *CVoid
-					} else {
-						((*span).base + (idx * (*span).elemSize) as U64) as *CVoid
-					}
-					var b = match *outBufPtr {
-						.Some(p) => p
-						.None => {
-							RtLock(&gGcMarkLock, RANK_GC_MARK)
-							let nb = AllocMarkBufLocked()
-							RtUnlock(&gGcMarkLock)
-							*outBufPtr = .Some(nb)
-							nb
-						}
-					}
-					let c = (*b).count
-					(*b).items[c] = RtMarkWorkItem{ obj: objBase; desc: desc }
-					let nc = c + 1
-					(*b).count = nc
-					if nc >= 256 {
-						// Publish full chunk in O(1) so sleeping helper workers can steal it.
-						RtLock(&gGcMarkLock, RANK_GC_MARK)
-						(*b).next = gMarkFullList
-						gMarkFullList = .Some(b)
-						let fresh = AllocMarkBufLocked()
-						RtUnlock(&gGcMarkLock)
-						*outBufPtr = .Some(fresh)
-						if LinNatAtomicLoadI64(&gMarkWorkPhase) != 0 && gBgHelperCount > 0 {
-							WakeSleepingMarkHelpers(1)
-						}
-					}
-				}
+		let dm = if BuildTarget.ARCH == .X86_64 {
+			(*span).descMode
+		} else {
+			LinNatAtomicLoadI64(&(*span).descMode)
+		}
+		if dm == DESC_MODE_NOSCAN || dm == DESC_MODE_UNIFORM_PENDING {
+			return
+		}
+		var pushMask: U64 = 0 as U64
+		var pushDesc: ?*RtTypeDesc = .None
+		if dm == DESC_MODE_UNIFORM_MASK {
+			pushMask = (*span).uniformPtrMask
+		} else if dm == DESC_MODE_UNIFORM_DESC {
+			pushDesc = (*span).uniformDesc
+			if let .None = pushDesc {
+				return
+			}
+		} else {
+			let descs = match (*span).descs {
+				.Some(p) => p
+				.None => return
+			}
+			let desc = descs[idx]
+			if desc as I64 == 0 || !DescNeedsScan(desc) {
+				return
+			}
+			pushDesc = .Some(desc)
+		}
+		let objBase = if (*span).elemShift >= 0 as I32 {
+			((*span).base + (idx << ((*span).elemShift as I64)) as U64) as *CVoid
+		} else {
+			((*span).base + (idx * (*span).elemSize) as U64) as *CVoid
+		}
+		var b = match *outBufPtr {
+			.Some(p) => p
+			.None => {
+				RtLock(&gGcMarkLock, RANK_GC_MARK)
+				let nb = AllocMarkBufLocked()
+				RtUnlock(&gGcMarkLock)
+				*outBufPtr = .Some(nb)
+				nb
+			}
+		}
+		let c = (*b).count
+		(*b).items[c] = RtMarkWorkItem{ obj: objBase; ptrMask: pushMask; desc: pushDesc }
+		let nc = c + 1
+		(*b).count = nc
+		if nc >= 256 {
+			// Publish full chunk in O(1) so sleeping helper workers can steal it.
+			RtLock(&gGcMarkLock, RANK_GC_MARK)
+			(*b).next = gMarkFullList
+			gMarkFullList = .Some(b)
+			let fresh = AllocMarkBufLocked()
+			RtUnlock(&gGcMarkLock)
+			*outBufPtr = .Some(fresh)
+			if LinNatAtomicLoadI64(&gMarkWorkPhase) != 0 && gBgHelperCount > 0 {
+				WakeSleepingMarkHelpers(1)
 			}
 		}
 	}
@@ -1749,6 +2028,7 @@ fun DrainMarkWorkBatch(maxItems: I64) -> I64 {
 					}
 				}
 				if !swapped {
+					var shardOpt: ?RtMarkShard = .None
 					RtLock(&gGcMarkLock, RANK_GC_MARK)
 					if let .Some(cb) = curBufOpt {
 						FreeMarkBufLocked(cb)
@@ -1765,8 +2045,18 @@ fun DrainMarkWorkBatch(maxItems: I64) -> I64 {
 							(*wb).next = .None
 							curBufOpt = .Some(wb)
 						}
+					} else if maxItems <= 0 && gMarkShardLen > 0 {
+						if let .Some(shs) = gMarkShards {
+							gMarkShardLen -= 1
+							shardOpt = .Some(shs[gMarkShardLen])
+						}
 					}
 					if let .Some(_) = curBufOpt {
+						if !activeHeld {
+							gMarkActiveWorkers += 1
+							activeHeld = true
+						}
+					} else if let .Some(_) = shardOpt {
 						if !activeHeld {
 							gMarkActiveWorkers += 1
 							activeHeld = true
@@ -1787,6 +2077,15 @@ fun DrainMarkWorkBatch(maxItems: I64) -> I64 {
 						}
 					}
 					RtUnlock(&gGcMarkLock)
+					if let .Some(sh) = shardOpt {
+						var si = sh.start
+						for si < sh.end {
+							GcMarkPtrLocalBuf(*((sh.arr + sh.esz * si) as **CVoid), &outBufOpt, &lastPage, &lastSpan)
+							si += 1
+						}
+						processed += 1
+						continue
+					}
 					if let .None = curBufOpt {
 						break
 					}
@@ -1800,18 +2099,28 @@ fun DrainMarkWorkBatch(maxItems: I64) -> I64 {
 				let ni = (*curBuf).count - 1
 				(*curBuf).count = ni
 				let item = (*curBuf).items[ni]
-				let d = *item.desc
-				if let .Some(tr) = d.trace {
-					tr.Call(item.obj)
-				}
-				if let .Some(offs) = d.ptrOffsets {
+				if item.ptrMask != 0 as U64 {
+					var mask = item.ptrMask
 					let base = item.obj as *U8
-					var i = 0
-					let pcnt = d.ptrCount as I64
-					for i < pcnt {
-						let off = offs[i] as I64
-						GcMarkPtrLocalBuf(*((base + off) as **CVoid), &outBufOpt, &lastPage, &lastSpan)
-						i += 1
+					for mask != 0 as U64 {
+						let bit = CtzU64(mask)
+						mask = mask & (mask - 1 as U64)
+						GcMarkPtrLocalBuf(*((base + (bit << 3)) as **CVoid), &outBufOpt, &lastPage, &lastSpan)
+					}
+				} else if let .Some(dp) = item.desc {
+					let d = *dp
+					if let .Some(tr) = d.trace {
+						tr.Call(item.obj)
+					}
+					if let .Some(offs) = d.ptrOffsets {
+						let base = item.obj as *U8
+						var i = 0
+						let pcnt = d.ptrCount as I64
+						for i < pcnt {
+							let off = offs[i] as I64
+							GcMarkPtrLocalBuf(*((base + off) as **CVoid), &outBufOpt, &lastPage, &lastSpan)
+							i += 1
+						}
 					}
 				}
 				processed += 1
@@ -1879,8 +2188,14 @@ fun EnsureBgMarkHelpers() {
 			return
 		}
 		EnsureEventsInit()
+		var targetHelpers = LinSchedNumCpu() - 1
+		if targetHelpers < 1 {
+			targetHelpers = 1
+		} else if targetHelpers > 7 {
+			targetHelpers = 7
+		}
 		var i: I64 = 0
-		for i < 3 {
+		for i < targetHelpers {
 			let ev = match NatOsEventCreate(false, false) {
 				.Some(e) => e
 				.None => break
@@ -1908,7 +2223,7 @@ fun BgGcMarkHelperProc(arg: ?*CVoid) -> U32 {
 			.Some(p) => *(p as *I64)
 			.None => return 0 as U32
 		}
-		if myIdx < 0 || myIdx >= 3 {
+		if myIdx < 0 || myIdx >= 7 {
 			return 0 as U32
 		}
 		gTlsIsGcWorker = 1
@@ -1959,9 +2274,9 @@ fun DrainMarkWorklist() {
 					needWake = true
 				}
 			}
-			if gMarkFullList == .None && gMarkActiveWorkers == 0 {
+			if gMarkFullList == .None && gMarkShardLen == 0 && gMarkActiveWorkers == 0 {
 				done = true
-			} else if gMarkFullList != .None {
+			} else if gMarkFullList != .None || gMarkShardLen > 0 {
 				needWake = true
 			}
 			RtUnlock(&gGcMarkLock)
@@ -1971,7 +2286,7 @@ fun DrainMarkWorklist() {
 			if needWake && gBgHelperCount > 0 {
 				WakeSleepingMarkHelpers(gBgHelperCount)
 			}
-			if gMarkFullList == .None {
+			if gMarkFullList == .None && gMarkShardLen == 0 {
 				NatOsYield()
 			}
 		}
@@ -4379,7 +4694,9 @@ fun AllocSpanStruct() -> *RtGcSpan {
 			(*sp).inClassList = false
 			(*sp).dirty = false
 			(*sp).inLargePool = false
-			(*sp).hasScanDescs = false
+			(*sp).descMode = DESC_MODE_NOSCAN
+			(*sp).uniformPtrMask = 0 as U64
+			(*sp).uniformDesc = .None
 			(*sp).descs = .None
 			var w: I64 = 0
 			for w < 8 {
@@ -4410,7 +4727,9 @@ fun RetireSpanStruct(sp: *RtGcSpan) {
 		LinNatAtomicStoreI64(&(*sp).isFreeSpan, 1)
 		(*sp).inClassList = false
 		(*sp).inLargePool = false
-		(*sp).hasScanDescs = false
+		(*sp).descMode = DESC_MODE_NOSCAN
+		(*sp).uniformPtrMask = 0 as U64
+		(*sp).uniformDesc = .None
 		(*sp).dirty = false
 		(*sp).poolChunk = .None
 		(*sp).smallChunk = .None
@@ -4726,7 +5045,9 @@ fun LargePoolFreeSpan(sp: *RtGcSpan) {
 			(*sp).descs = .None
 		}
 		(*sp).descCap = 0
-		(*sp).hasScanDescs = false
+		(*sp).descMode = DESC_MODE_NOSCAN
+		(*sp).uniformPtrMask = 0 as U64
+		(*sp).uniformDesc = .None
 		(*sp).allocBits[0] = 0 as U64
 		(*sp).markBits[0] = 0 as U64
 		(*sp).dirty = true
@@ -4845,29 +5166,12 @@ fun PrepareSpanForClassLocal(sp: *RtGcSpan, sc: I64, noScan: Bool) {
 		let esz = ClassElemSize(sc)
 		let ne = NAT_PAGE_SIZE / esz
 		let cIdx = sc * 2 + (if noScan { 1 } else { 0 })
+		(*sp).uniformDesc = .None
+		(*sp).uniformPtrMask = 0 as U64
 		if noScan {
-			(*sp).hasScanDescs = false
+			LinNatAtomicStoreI64(&(*sp).descMode, DESC_MODE_NOSCAN)
 		} else {
-			let needAlloc = match (*sp).descs {
-				.None => true
-				.Some(_) => ne > (*sp).descCap
-			}
-			if needAlloc {
-				let prev: ?*CVoid = match (*sp).descs {
-					.Some(p) => .Some(p as *CVoid)
-					.None => .None
-				}
-				let nd = match c_realloc(prev, (ne * SizeOf[*RtTypeDesc]()) as CSize) {
-					.Some(p) => p as **RtTypeDesc
-					.None => {
-						OomAbort()
-						return
-					}
-				}
-				(*sp).descs = .Some(nd)
-				(*sp).descCap = ne
-			}
-			(*sp).hasScanDescs = true
+			LinNatAtomicStoreI64(&(*sp).descMode, DESC_MODE_UNIFORM_PENDING)
 		}
 		(*sp).elemSize = esz
 		(*sp).elemShift = ElemShiftFor(esz)
@@ -4901,37 +5205,35 @@ fun SpanAllocSlot(sp: *RtGcSpan, desc: *RtTypeDesc) -> ?*CVoid {
 			(*sp).freeCount -= 1
 			let esz = (*sp).elemSize
 			let ptr = ((*sp).base + (bIdx * esz) as U64) as *CVoid
-			if esz == 16 {
-				let wp = ptr as *U64
-				wp[0] = 0 as U64
-				wp[1] = 0 as U64
-			} else if esz == 32 {
-				let wp = ptr as *U64
-				wp[0] = 0 as U64
-				wp[1] = 0 as U64
-				wp[2] = 0 as U64
-				wp[3] = 0 as U64
-			} else if esz <= 128 && (esz & 7) == 0 {
-				let wp = ptr as *U64
-				let nw = esz >> 3
-				var zi: I64 = 0
-				for zi < nw {
-					wp[zi] = 0 as U64
-					zi += 1
-				}
-			} else {
-				_ = c_memset(ptr, 0 as CInt, esz as CSize)
-			}
-			if (*sp).hasScanDescs {
-				if let .Some(ds) = (*sp).descs {
-					ds[bIdx] = desc
+			ZeroElemBytes(ptr, esz)
+			let dm = (*sp).descMode
+			if dm != DESC_MODE_NOSCAN {
+				if (dm == DESC_MODE_UNIFORM_MASK || dm == DESC_MODE_UNIFORM_DESC) {
+					let same = match (*sp).uniformDesc {
+						.Some(ud) => ud == desc
+						.None => false
+					}
+					if !same {
+						SpanRecordDescSlow(sp, bIdx, desc)
+					}
+				} else if dm == DESC_MODE_PER_SLOT {
+					if let .Some(ds) = (*sp).descs {
+						ds[bIdx] = desc
+					}
+				} else {
+					SpanRecordDescSlow(sp, bIdx, desc)
 				}
 			}
 			let w = bIdx >> 6
-			let bitMask = (1 as U64) << ((bIdx & 63) as U64)
+			let bitIdx = bIdx & 63
+			let bitMask = (1 as U64) << (bitIdx as U64)
 			if gGcBlackAlloc != 0 {
-				_ = AtomicMarkBit(&(*sp).markBits[w], bitMask)
-				LinNatAtomicStoreI64(&(*sp).allocBits[w] as *I64, ((*sp).allocBits[w] | bitMask) as I64)
+				_ = AtomicMarkBitIdx(&(*sp).markBits[w], bitIdx)
+				if BuildTarget.ARCH == .X86_64 {
+					(*sp).allocBits[w] = (*sp).allocBits[w] | bitMask
+				} else {
+					LinNatAtomicStoreI64(&(*sp).allocBits[w] as *I64, ((*sp).allocBits[w] | bitMask) as I64)
+				}
 			} else {
 				(*sp).allocBits[w] = (*sp).allocBits[w] | bitMask
 			}
@@ -4961,25 +5263,32 @@ fun SpanAllocSlot(sp: *RtGcSpan, desc: *RtTypeDesc) -> ?*CVoid {
 				let bitMask = (1 as U64) << (bit as U64)
 				let esz = (*sp).elemSize
 				let ptr = ((*sp).base + (idx * esz) as U64) as *CVoid
-				if esz <= 128 && (esz & 7) == 0 {
-					let wp = ptr as *U64
-					let nw = esz >> 3
-					var zi: I64 = 0
-					for zi < nw {
-						wp[zi] = 0 as U64
-						zi += 1
-					}
-				} else {
-					_ = c_memset(ptr, 0 as CInt, esz as CSize)
-				}
-				if (*sp).hasScanDescs {
-					if let .Some(ds) = (*sp).descs {
-						ds[idx] = desc
+				ZeroElemBytes(ptr, esz)
+				let dm = (*sp).descMode
+				if dm != DESC_MODE_NOSCAN {
+					if (dm == DESC_MODE_UNIFORM_MASK || dm == DESC_MODE_UNIFORM_DESC) {
+						let same = match (*sp).uniformDesc {
+							.Some(ud) => ud == desc
+							.None => false
+						}
+						if !same {
+							SpanRecordDescSlow(sp, idx, desc)
+						}
+					} else if dm == DESC_MODE_PER_SLOT {
+						if let .Some(ds) = (*sp).descs {
+							ds[idx] = desc
+						}
+					} else {
+						SpanRecordDescSlow(sp, idx, desc)
 					}
 				}
 				if gGcBlackAlloc != 0 {
-					_ = AtomicMarkBit(&(*sp).markBits[w], bitMask)
-					LinNatAtomicStoreI64(&(*sp).allocBits[w] as *I64, ((*sp).allocBits[w] | bitMask) as I64)
+					_ = AtomicMarkBitIdx(&(*sp).markBits[w], bit)
+					if BuildTarget.ARCH == .X86_64 {
+						(*sp).allocBits[w] = (*sp).allocBits[w] | bitMask
+					} else {
+						LinNatAtomicStoreI64(&(*sp).allocBits[w] as *I64, ((*sp).allocBits[w] | bitMask) as I64)
+					}
 				} else {
 					(*sp).allocBits[w] = (*sp).allocBits[w] | bitMask
 				}
@@ -5180,16 +5489,19 @@ fun GcAllocRaw(desc: *RtTypeDesc, payloadSize: CSize) -> *CVoid {
 			(*sp).freeCount = 0
 			(*sp).sizeClass = -1 as I32
 			if DescNeedsScan(desc) {
-				let nd = c_calloc(1 as CSize, SizeOf[*RtTypeDesc]() as CSize) as **RtTypeDesc
-				if nd as I64 == 0 {
-					OomAbort()
+				(*sp).uniformDesc = .Some(desc)
+				let mask = ComputeDescPtrMask(desc)
+				(*sp).uniformPtrMask = mask
+				let dm = if mask != 0 as U64 {
+					DESC_MODE_UNIFORM_MASK
+				} else {
+					DESC_MODE_UNIFORM_DESC
 				}
-				(*sp).descCap = 1
-				(*sp).descs = .Some(nd)
-				(*sp).hasScanDescs = true
-				nd[0] = desc
+				LinNatAtomicStoreI64(&(*sp).descMode, dm)
 			} else {
-				(*sp).hasScanDescs = false
+				(*sp).uniformDesc = .None
+				(*sp).uniformPtrMask = 0 as U64
+				LinNatAtomicStoreI64(&(*sp).descMode, DESC_MODE_NOSCAN)
 			}
 			(*sp).allocBits[0] = 1 as U64
 			(*sp).markBits[0] = if LinNatAtomicLoadI64(&gGcBlackAlloc) != 0 { 1 as U64 } else { 0 as U64 }
@@ -5335,7 +5647,7 @@ pub fun LinGcAlloc(desc: *RtTypeDesc) -> *CVoid {
 		if sz == 0 {
 			sz = 1
 		}
-		if gHeapProfEnabled == 0 && sz <= 256 && gStwRequested == 0 {
+		if (gHeapProfEnabled | gStwRequested) == 0 && sz <= 256 {
 			if let .Some(p) = gTlsCurP {
 				if (*p).localAllocBytes < 131072 {
 					let sc = if sz <= 128 { (sz - 1) >> 4 } else { 8 + ((sz - 129) >> 5) }
@@ -5352,38 +5664,38 @@ pub fun LinGcAlloc(desc: *RtTypeDesc) -> *CVoid {
 							(*lsp).freeCount -= 1
 							let esz = (*lsp).elemSize
 							let ptr = ((*lsp).base + (bIdx * esz) as U64) as *CVoid
-							if esz == 16 {
-								let wp = ptr as *U64
-								wp[0] = 0 as U64
-								wp[1] = 0 as U64
-							} else if esz == 32 {
-								let wp = ptr as *U64
-								wp[0] = 0 as U64
-								wp[1] = 0 as U64
-								wp[2] = 0 as U64
-								wp[3] = 0 as U64
-							} else {
-								let wp = ptr as *U64
-								let nw = esz >> 3
-								var zi: I64 = 0
-								for zi < nw {
-									wp[zi] = 0 as U64
-									zi += 1
-								}
-							}
-							if (*lsp).hasScanDescs {
-								if let .Some(ds) = (*lsp).descs {
-									ds[bIdx] = desc
+							ZeroElemBytes(ptr, esz)
+							let dm = (*lsp).descMode
+							if dm != DESC_MODE_NOSCAN {
+								if (dm == DESC_MODE_UNIFORM_MASK || dm == DESC_MODE_UNIFORM_DESC) {
+									let same = match (*lsp).uniformDesc {
+										.Some(ud) => ud == desc
+										.None => false
+									}
+									if !same {
+										SpanRecordDescSlow(lsp, bIdx, desc)
+									}
+								} else if dm == DESC_MODE_PER_SLOT {
+									if let .Some(ds) = (*lsp).descs {
+										ds[bIdx] = desc
+									}
+								} else {
+									SpanRecordDescSlow(lsp, bIdx, desc)
 								}
 							}
 							let w = bIdx >> 6
-							let bitMask = (1 as U64) << ((bIdx & 63) as U64)
+							let bitIdx = bIdx & 63
+							let bitMask = (1 as U64) << (bitIdx as U64)
 							if gGcBlackAlloc != 0 {
-								_ = AtomicMarkBit(&(*lsp).markBits[w], bitMask)
-								LinNatAtomicStoreI64(
-									&(*lsp).allocBits[w] as *I64,
-									((*lsp).allocBits[w] | bitMask) as I64,
-								)
+								_ = AtomicMarkBitIdx(&(*lsp).markBits[w], bitIdx)
+								if BuildTarget.ARCH == .X86_64 {
+									(*lsp).allocBits[w] = (*lsp).allocBits[w] | bitMask
+								} else {
+									LinNatAtomicStoreI64(
+										&(*lsp).allocBits[w] as *I64,
+										((*lsp).allocBits[w] | bitMask) as I64,
+									)
+								}
 							} else {
 								(*lsp).allocBits[w] = (*lsp).allocBits[w] | bitMask
 							}
@@ -5601,6 +5913,12 @@ pub fun LinGcShutdown() {
 		gMarkFullList = .None
 		gMarkEmptyList = .None
 		gMarkWorkBuf = .None
+		if let .Some(shs) = gMarkShards {
+			c_free(shs as *CVoid)
+			gMarkShards = .None
+		}
+		gMarkShardLen = 0
+		gMarkShardCap = 0
 		gMarkActiveWorkers = 0
 		gGcLiveBytes = 0 as CSize
 		gGcLiveCount = 0 as CSize
