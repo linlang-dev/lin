@@ -9,10 +9,11 @@ let bundle = null;
 let compiler = null;
 let nextRpcId = 1;
 const openDocs = new Map(); // uri -> text
+const docDiags = new Map(); // uri -> Array<Diagnostic>
 
 async function loadBundle() {
   const [wasm, vfs] = await Promise.all(
-    ["lin-compiler.wasm", "vfs.json"].map(name => fetch(name, { cache: "default" }))
+    ["lin-compiler.wasm", "vfs.json"].map(name => fetch(name, { cache: "no-cache" }))
   );
   for (const response of [wasm, vfs]) {
     if (!response.ok) throw new Error(`${response.status} ${new URL(response.url).pathname}`);
@@ -57,11 +58,12 @@ async function ensureCompiler() {
     params: { rootUri: ROOT_URI, capabilities: {} }
   });
   for (const [uri, text] of openDocs.entries()) {
-    callLsp({
+    const msgs = callLsp({
       jsonrpc: "2.0",
       method: "textDocument/didOpen",
       params: { textDocument: { uri, languageId: "lin", version: 1, text } }
     });
+    docDiags.set(uri, extractDiagnostics(msgs) || []);
   }
   return compiler;
 }
@@ -85,7 +87,7 @@ function findRpcResult(messages, id) {
 function syncDoc(uri, text) {
   if (!uri || typeof text !== "string") return null;
   const isOpen = openDocs.has(uri);
-  if (isOpen && openDocs.get(uri) === text) return null;
+  if (isOpen && openDocs.get(uri) === text) return docDiags.get(uri) ?? [];
   openDocs.set(uri, text);
   if (!isOpen) {
     const msgs = callLsp({
@@ -93,7 +95,9 @@ function syncDoc(uri, text) {
       method: "textDocument/didOpen",
       params: { textDocument: { uri, languageId: "lin", version: 1, text } }
     });
-    return extractDiagnostics(msgs);
+    const diags = extractDiagnostics(msgs) || [];
+    docDiags.set(uri, diags);
+    return diags;
   }
   const msgs = callLsp({
     jsonrpc: "2.0",
@@ -103,7 +107,9 @@ function syncDoc(uri, text) {
       contentChanges: [{ text }]
     }
   });
-  return extractDiagnostics(msgs);
+  const diags = extractDiagnostics(msgs) || [];
+  docDiags.set(uri, diags);
+  return diags;
 }
 
 self.onmessage = async ({ data }) => {
@@ -117,6 +123,7 @@ self.onmessage = async ({ data }) => {
     if (op === "close") {
       if (uri && openDocs.has(uri)) {
         openDocs.delete(uri);
+        docDiags.delete(uri);
         callLsp({
           jsonrpc: "2.0",
           method: "textDocument/didClose",
@@ -190,7 +197,9 @@ self.onmessage = async ({ data }) => {
     }
     self.postMessage({ reqId, ok: false, error: `Unknown op: ${op}` });
   } catch (error) {
+    const wasReady = Boolean(compiler);
     compiler = null;
+    if (!wasReady) bundle = null;
     self.postMessage({ reqId, ok: false, error: error.message || String(error) });
   }
 };

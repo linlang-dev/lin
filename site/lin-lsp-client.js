@@ -169,6 +169,10 @@ function hideDiagTooltip() {
   if (diagTooltipEl) diagTooltipEl.hidden = true;
 }
 
+function cleanDiagMessage(raw) {
+  return (raw || "").replace(/^(?:line\s+\d+(?::\d+)?:\s*)?(?:error|warning)(?:\[[^\]]+\])?:\s*/i, "");
+}
+
 function showDiagTooltip(anchorRect, items) {
   if (!items || items.length === 0) {
     hideDiagTooltip();
@@ -180,7 +184,7 @@ function showDiagTooltip(anchorRect, items) {
     const cls = isErr ? "is-error" : "is-warning";
     const label = isErr ? t("错误", "error") : t("警告", "warning");
     const codeHtml = item.code ? `<span class="lin-diag-tip-code">${escapeHtml(item.code)}</span>` : "";
-    const msg = (item.message || "").replace(/^(?:line\s+\d+(?::\d+)?:\s*)?(?:error|warning)(?:\[[^\]]+\])?:\s*/i, "");
+    const msg = cleanDiagMessage(item.message);
     return `<div class="lin-diag-tip-row ${cls}">
       <div class="lin-diag-tip-head">
         <span class="lin-diag-tip-dot" aria-hidden="true"></span>
@@ -200,6 +204,107 @@ function showDiagTooltip(anchorRect, items) {
   if (top + r.height > window.innerHeight - pad) top = Math.max(pad, window.innerHeight - r.height - pad);
   tip.style.left = `${Math.round(left)}px`;
   tip.style.top = `${Math.round(top)}px`;
+}
+
+// Singleton clickable Problems popover anchored to any editor's `.lin-diag-status` badge.
+let diagPanelEl = null;
+let diagPanelOwner = null;
+
+function ensureDiagPanel() {
+  if (diagPanelEl) return diagPanelEl;
+  diagPanelEl = document.createElement("div");
+  diagPanelEl.className = "lin-diag-panel";
+  diagPanelEl.setAttribute("role", "dialog");
+  diagPanelEl.hidden = true;
+  document.body.append(diagPanelEl);
+
+  document.addEventListener("mousedown", event => {
+    if (!diagPanelEl || diagPanelEl.hidden) return;
+    if (diagPanelEl.contains(event.target)) return;
+    if (diagPanelOwner?.statusEl?.contains(event.target)) return;
+    closeDiagPanel();
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape" && diagPanelEl && !diagPanelEl.hidden) {
+      closeDiagPanel();
+    }
+  });
+  return diagPanelEl;
+}
+
+function closeDiagPanel() {
+  if (diagPanelEl) diagPanelEl.hidden = true;
+  if (diagPanelOwner?.statusEl) diagPanelOwner.statusEl.setAttribute("aria-expanded", "false");
+  diagPanelOwner = null;
+}
+
+function jumpTextareaToOffset(ta, offset, line0) {
+  ta.focus();
+  const clamped = Math.max(0, Math.min(offset, ta.value.length));
+  ta.setSelectionRange(clamped, clamped);
+  const lineH = parseFloat(getComputedStyle(ta).lineHeight) || 24;
+  ta.scrollTop = Math.max(0, line0 * lineH - ta.clientHeight * 0.35);
+  ta.dispatchEvent(new Event("scroll"));
+  ta.dispatchEvent(new Event("click"));
+}
+
+function renderDiagPanel(owner, items) {
+  if (!owner?.statusEl || !items.length) {
+    closeDiagPanel();
+    return;
+  }
+  const panel = ensureDiagPanel();
+  diagPanelOwner = owner;
+  owner.statusEl.setAttribute("aria-expanded", "true");
+  const sorted = [...items].sort(
+    (a, b) => (a.severity === "error" ? 0 : 1) - (b.severity === "error" ? 0 : 1) || a.start - b.start
+  );
+  const errs = sorted.filter(x => x.severity === "error").length;
+  const warns = sorted.length - errs;
+  const summary = [];
+  if (errs) summary.push(`${errs} ${t("错误", errs === 1 ? "error" : "errors")}`);
+  if (warns) summary.push(`${warns} ${t("警告", warns === 1 ? "warning" : "warnings")}`);
+
+  panel.innerHTML = `
+    <div class="lin-diag-panel-head">
+      <strong>${t("问题", "Problems")}</strong>
+      <span class="lin-diag-panel-count">${escapeHtml(summary.join(" · "))}</span>
+      <button type="button" class="lin-diag-panel-close" aria-label="${t("关闭", "Close")}">×</button>
+    </div>
+    <div class="lin-diag-panel-list">
+      ${sorted.map((item, idx) => {
+        const isErr = item.severity === "error";
+        const cls = isErr ? "is-error" : "is-warning";
+        const codeHtml = item.code ? `<span class="lin-diag-tip-code">${escapeHtml(item.code)}</span>` : "";
+        return `<button type="button" class="lin-diag-panel-row ${cls}" data-diag-idx="${idx}">
+          <span class="lin-diag-tip-dot" aria-hidden="true"></span>
+          <span class="lin-diag-panel-body">
+            <span class="lin-diag-panel-meta">${codeHtml}<span class="lin-diag-tip-loc">L${item.line}:${item.col}</span></span>
+            <span class="lin-diag-panel-msg">${escapeHtml(cleanDiagMessage(item.message))}</span>
+          </span>
+        </button>`;
+      }).join("")}
+    </div>
+  `;
+  panel.querySelector(".lin-diag-panel-close")?.addEventListener("click", closeDiagPanel);
+  panel.querySelectorAll("[data-diag-idx]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const target = sorted[Number(btn.dataset.diagIdx)];
+      closeDiagPanel();
+      if (target) jumpTextareaToOffset(owner.textarea, target.start, target.line - 1);
+    });
+  });
+
+  panel.hidden = false;
+  const pad = 8;
+  const anchor = owner.statusEl.getBoundingClientRect();
+  const r = panel.getBoundingClientRect();
+  let left = Math.max(pad, Math.min(anchor.left, window.innerWidth - r.width - pad));
+  let top = anchor.top - r.height - 8;
+  if (top < pad) top = anchor.bottom + 8;
+  if (top + r.height > window.innerHeight - pad) top = Math.max(pad, window.innerHeight - r.height - pad);
+  panel.style.left = `${Math.round(left)}px`;
+  panel.style.top = `${Math.round(top)}px`;
 }
 
 // Render a transparent aligned overlay showing wavy red/amber underlines for LSP diagnostics.
@@ -307,36 +412,59 @@ export function attachLspDiagnostics(textarea, highlightEl, options = {}) {
     clearHover();
   };
 
+  const statusEl = options.statusEl;
+  const owner = { textarea, statusEl };
+
+  const togglePanel = () => {
+    if (!statusEl || !latestRanges.length) return;
+    if (diagPanelOwner === owner && diagPanelEl && !diagPanelEl.hidden) {
+      closeDiagPanel();
+    } else {
+      hideDiagTooltip();
+      renderDiagPanel(owner, latestRanges);
+    }
+  };
+
+  const onStatusKeydown = event => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      togglePanel();
+    }
+  };
+
+  if (statusEl) {
+    statusEl.setAttribute("role", "button");
+    statusEl.setAttribute("tabindex", "0");
+    statusEl.setAttribute("aria-expanded", "false");
+    statusEl.addEventListener("click", togglePanel);
+    statusEl.addEventListener("keydown", onStatusKeydown);
+  }
+
   function updateStatus() {
     if (options.onDiagnostics) options.onDiagnostics(latestDiags);
-    const statusEl = options.statusEl;
     if (!statusEl) return;
+    statusEl.classList.remove("is-stale");
     if (!latestDiags.length) {
-      statusEl.textContent = "";
+      statusEl.innerHTML = "";
       statusEl.classList.remove("has-error", "has-warning");
       statusEl.removeAttribute("title");
       statusEl.hidden = true;
+      if (diagPanelOwner === owner) closeDiagPanel();
       return;
     }
     const errs = latestDiags.filter(d => d.severity !== 2);
     const warns = latestDiags.filter(d => d.severity === 2);
-    const caretLine = offsetToLineCol(textarea.value, textarea.selectionStart).line;
-    const onLine = latestDiags.find(d => d?.range?.start?.line === caretLine);
-    const primary = onLine || errs[0] || warns[0];
     const counts = [];
     if (errs.length) counts.push(`${errs.length} ${t("错误", errs.length === 1 ? "error" : "errors")}`);
     if (warns.length) counts.push(`${warns.length} ${t("警告", warns.length === 1 ? "warning" : "warnings")}`);
-    const shortMsg = primary?.message ? primary.message.split("\n")[0].slice(0, 72) : "";
     statusEl.hidden = false;
     statusEl.classList.toggle("has-error", errs.length > 0);
     statusEl.classList.toggle("has-warning", errs.length === 0 && warns.length > 0);
-    statusEl.textContent = onLine && shortMsg
-      ? `L${caretLine + 1}: ${shortMsg}`
-      : `${counts.join(" · ")}${shortMsg ? ` — ${shortMsg}` : ""}`;
-    statusEl.title = latestDiags
-      .slice(0, 6)
-      .map(d => `L${(d.range?.start?.line ?? 0) + 1}: ${d.message}`)
-      .join("\n");
+    statusEl.innerHTML = `<span class="lin-diag-pill-dot" aria-hidden="true"></span><span>${escapeHtml(counts.join(" · "))}</span>`;
+    statusEl.title = t("点击查看全部问题详情", "Click to view all problems");
+    if (diagPanelOwner === owner && diagPanelEl && !diagPanelEl.hidden) {
+      renderDiagPanel(owner, latestRanges);
+    }
   }
 
   async function runSync() {
@@ -365,15 +493,13 @@ export function attachLspDiagnostics(textarea, highlightEl, options = {}) {
   }
 
   const onInput = () => {
-    // Clear stale marks immediately on edit, then refresh via debounced LSP sync.
-    latestDiags = [];
+    // Clear stale underlines immediately on edit, but dim the status pill instead of hiding it to avoid flicker.
     latestRanges = renderDiagOverlay(overlay, textarea.value, []);
     clearHover();
+    if (statusEl && !statusEl.hidden) statusEl.classList.add("is-stale");
     scheduleSync(320);
   };
-  const onCaret = () => {
-    if (latestDiags.length) updateStatus();
-  };
+  const onCaret = () => {};
   const onMouseMove = event => {
     if (!overlay || latestRanges.length === 0) {
       clearHover();
@@ -432,6 +558,7 @@ export function attachLspDiagnostics(textarea, highlightEl, options = {}) {
       latestDiags = [];
       latestRanges = renderDiagOverlay(overlay, "", []);
       clearHover();
+      if (diagPanelOwner === owner) closeDiagPanel();
       updateStatus();
     },
     refreshLabels() {
@@ -444,6 +571,11 @@ export function attachLspDiagnostics(textarea, highlightEl, options = {}) {
       disposed = true;
       clearTimeout(timer);
       clearHover();
+      if (diagPanelOwner === owner) closeDiagPanel();
+      if (statusEl) {
+        statusEl.removeEventListener("click", togglePanel);
+        statusEl.removeEventListener("keydown", onStatusKeydown);
+      }
       textarea.removeEventListener("input", onInput);
       textarea.removeEventListener("scroll", syncScroll);
       textarea.removeEventListener("click", onCaret);

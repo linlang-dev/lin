@@ -1,7 +1,7 @@
 import { mountSite, release, repo, setupInstaller, t, icon, escapeHtml, highlightLin } from "./site.js";
 import { attachLinAutocomplete } from "./lin-autocomplete.js";
 import { attachCtrlInspect } from "./lin-inspector.js";
-import { attachLspDiagnostics } from "./lin-lsp-client.js";
+import { attachLspDiagnostics, formatTextareaWithLsp } from "./lin-lsp-client.js";
 import { renderProjects } from "./showcase/showcase.js";
 
 function setupDownloads() {
@@ -185,7 +185,7 @@ const output = document.getElementById("pgOutput");
 const status = document.getElementById("pgStatus");
 const metrics = document.getElementById("pgMetrics");
 const run = document.getElementById("pgRunBtn");
-const learn = document.getElementById("pgLearn");
+const fmtBtn = document.getElementById("pgFmtBtn");
 
 let worker;
 let busy = false;
@@ -362,12 +362,6 @@ document.addEventListener("click", event => {
   if (!presetMenu.hidden && !presetPicker.contains(event.target)) closePresetMenu();
 });
 
-function updateTopic() {
-  const example = activeExample();
-  learn.href = `guide/index.html#${example.guide}`;
-  learn.querySelector("span").textContent = t(...example.topic);
-}
-
 function loadExample() {
   if (busy) stop();
   const example = activeExample();
@@ -375,7 +369,6 @@ function loadExample() {
   editor.scrollTop = editor.scrollLeft = 0;
   updateCode();
   updateCursor();
-  updateTopic();
   lspDiag?.syncNow();
   finish({ phase: "ready" });
 }
@@ -554,6 +547,7 @@ editor.addEventListener("keydown", event => {
   }
 });
 run.addEventListener("click", () => busy ? stop() : execute());
+fmtBtn?.addEventListener("click", () => formatTextareaWithLsp(editor));
 
 setupDownloads();
 const groveCode = document.getElementById("groveCode");
@@ -566,7 +560,6 @@ if (hasHandoff) {
 }
 mountSite("home", () => {
   renderPresetMenu();
-  updateTopic();
   renderResult();
   lspDiag?.refreshLabels();
   for (const el of document.querySelectorAll("[data-en-title]")) {
