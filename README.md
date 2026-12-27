@@ -55,7 +55,7 @@ fun Handle(req: http.Request) -> http.Response {
 
 pub fun Main() -> I64 {
 	let addr = net.SocketAddr.New(net.IpAddr.UnspecifiedV4(), 8080u16)
-	var srv = match http.Server.Bind(addr, http.ServerOptions{}) {
+	var srv = match http.Server.Bind(addr, http.ServerConfig{}) {
 		.Ok(s) => s
 		.Err(e) => { Println("bind error: ${e}"); return 1 }
 	}

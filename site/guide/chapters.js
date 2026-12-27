@@ -1111,7 +1111,7 @@ export const chapters = [
           h: "Loading Patches, UI Reload Hooks & --watch",
           blocks: [
             { p: "Use <code>std.hot</code> to apply patches at runtime, refresh UI via <code>OnReload</code>, or roll back instantly with <code>RevertAll</code>:" },
-            { code: "lin", title: "main.lin", src: "import std.hot\n\npub fun Main() -> I64 {\n\thot.OnReload((rep: hot.HotReport) => {\n\t\tPrintln(\"UI refreshed for patch #${rep.patchId}\")\n\t})\n\t_ = hot.LoadPatchFile(\"fix_v1.lbc\")\n\t// Roll back to original AOT code if needed:\n\thot.RevertAll()\n\t0\n}" },
+            { code: "lin", title: "main.lin", src: "import std.hot\n\npub fun Main() -> I64 {\n\thot.OnReload((rep: hot.Report) => {\n\t\tPrintln(\"UI refreshed for patch #${rep.patchId}\")\n\t})\n\t_ = hot.LoadPatchFile(\"fix_v1.lbc\")\n\t// Roll back to original AOT code if needed:\n\thot.RevertAll()\n\t0\n}" },
             { p: "During local development, run <code>lin run --hot-update --watch .</code> to automatically compile delta patches on file save and trigger <code>hot.OnReload</code> without restarting your process." }
           ]
         },
@@ -1146,7 +1146,7 @@ export const chapters = [
           h: "运行时加载、UI 刷新钩子与 --watch",
           blocks: [
             { p: "通过 <code>std.hot</code> 可在运行时安全加载补丁、注册 <code>OnReload</code> 回调刷新界面，或随时用 <code>RevertAll</code> 一键回滚：" },
-            { code: "lin", title: "main.lin", src: "import std.hot\n\npub fun Main() -> I64 {\n\thot.OnReload((rep: hot.HotReport) => {\n\t\tPrintln(\"UI 已刷新 -> patch #${rep.patchId}\")\n\t})\n\t_ = hot.LoadPatchFile(\"fix_v1.lbc\")\n\t// 如需回滚至原始 AOT 代码：\n\thot.RevertAll()\n\t0\n}" },
+            { code: "lin", title: "main.lin", src: "import std.hot\n\npub fun Main() -> I64 {\n\thot.OnReload((rep: hot.Report) => {\n\t\tPrintln(\"UI 已刷新 -> patch #${rep.patchId}\")\n\t})\n\t_ = hot.LoadPatchFile(\"fix_v1.lbc\")\n\t// 如需回滚至原始 AOT 代码：\n\thot.RevertAll()\n\t0\n}" },
             { p: "开发阶段可直接运行 <code>lin run --hot-update --watch .</code>，保存代码时自动增量生成补丁并通知运行中的进程热重载、触发 <code>hot.OnReload</code> 刷新 UI。" }
           ]
         },

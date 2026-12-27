@@ -1358,9 +1358,9 @@ pub fun Main() -> I64 {
     file: "std_json.lin",
     title: { zh: "std.json 解析与读取", en: "JSON with std.json" },
     body: {
-      zh: `<p><code>std.json</code> 提供 <code>json.Parse(src) -> Result[JsonValue, JsonError]</code>，以及类型安全的字段访问方法 <code>GetStr</code>、<code>GetBool</code>、<code>GetArr</code>、<code>GetObj</code>。</p>
+      zh: `<p><code>std.json</code> 提供 <code>json.Parse(src) -> Result[Value, JsonError]</code>，以及类型安全的字段访问方法 <code>GetStr</code>、<code>GetBool</code>、<code>GetArr</code>、<code>GetObj</code>。</p>
 <p><code>json.Parse</code> 适合处理动态或结构未知的 JSON；如果要直接把 JSON 编解码为强类型 <code>struct</code> / <code>enum</code>，请使用下一节的 <code>@serde.Serializable</code>。</p>`,
-      en: `<p><code>std.json</code> offers <code>json.Parse(src) -> Result[JsonValue, JsonError]</code> plus typed accessors such as <code>GetStr</code>, <code>GetBool</code>, <code>GetArr</code>, and <code>GetObj</code>.</p>
+      en: `<p><code>std.json</code> offers <code>json.Parse(src) -> Result[Value, JsonError]</code> plus typed accessors such as <code>GetStr</code>, <code>GetBool</code>, <code>GetArr</code>, and <code>GetObj</code>.</p>
 <p><code>json.Parse</code> is ideal for dynamic or untyped JSON; for typed <code>struct</code>/<code>enum</code> serialization, use <code>@serde.Serializable</code> in the next lesson.</p>`
     },
     docs: [["std.json", "docs/std.json.html"]],

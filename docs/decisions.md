@@ -100,13 +100,16 @@
 | `std.io.Reader` 采用 `List[U8]` 追加式 | `MutSlice[U8]` 覆盖式、`dyn MutSeq[U8]` 逐字节写入、每次返回新 `List[U8]` | 与只读 `Slice[U8]` 契约自洽，兼容 `dyn Reader`，且调用方可通过 `Clear()` 复用缓冲 |
 | `std` 新契约使用结构化 `IoError` + `IoErrorKind` | 用 `String` 错误、`Bool` 或 `""` 吞错 | 支持调用方按 `kind` 精确 `match` 处理，同时保留 `ToString` 可读诊断 |
 | `std` 长度/索引/计数统一 `I64` | 混用 `I32` / `USize` / `U64` | 配合严格显式数值转换规则与 `Len()`，避免调用点出现大量 `as` 转换 |
-| 多选项 API 统一 `Foo` + `FooWith(opts)` | 重载、长参数列表或 C 风格模式字符串（如 `"r+b"`） | 配合带默认值字段的 `struct` 与隐式 `.{ ... }` 字面量，保持签名清晰且类型安全 |
+| 多选项 API 统一 `Foo` + `FooWith(cfg)` | 重载、长参数列表或 C 风格模式字符串（如 `"r+b"`） | 配合带默认值字段的 `struct` 与隐式 `.{ ... }` 字面量，保持签名清晰且类型安全 |
+| 常规类型/包级函数去除模块前缀重复，仅 `*Error`/`*ErrorKind` 保留前缀 | 全库带模块前缀（`json.JsonValue`、`tls.TlsStream`）或去掉错误前缀 | 默认模块限定访问避免 `json.JsonValue` 啰嗦；错误类型常跨模块组合，保留前缀防撞名 |
+| 纯数据配置结构体统一 `*Config`，有状态构建器才用 `*Builder` | `*Options`、`*ConfigBuilder` | Lin 原生支持字段默认值无需 Builder 包装，且避免 `*Options` 与核心类型 `Option[T]` 混淆 |
+| `std.serde` 编解码器命名 `Encoder`/`Decoder`，底层流式读写命名 `Writer`/`Reader` | 底层流占用 `Encoder`/`Decoder` 而迫使 serde 适配器叫 `SerdeEncoder`/`SerdeDecoder` | 职责与命名严格对齐，既保留零 DOM/惰性跳过能力，又消除“两套 Encoder”困惑 |
 | 基础 ABI、无托管分配与排序下沉至 `core.{ffi,alloc,sort}` | 将 `C*` 标量、`Allocator` 与排序绑定在带 GC 的 `std` 内 | 保证 `--bare` 裸机与 `@NoGC` 代码零依赖复用基础 ABI、固定缓冲分配与无闭包 Introsort |
 | `core.sync` 保持 `var self`，`std.sync` 使用 `self` | 全部统一为 `self` 或 `var self` | `core.sync.{SpinLock,OnceFlag}` 为原地内嵌原子值类型，`var self` 防值拷贝锁失效；`std.sync.{Once,Lazy,RwLock}` 持有 `^T` 堆句柄，`self` 即可共享同步 |
 | `List[T].Pop(var self) -> ?T` 返回可空类型 | 空列表 `Pop() -> T` 直接 `panic` | 与 `core.buf.FixedVec.Pop` 及集合安全查询语义一致，避免盲目出栈触发运行期崩溃 |
 | `std.bytes` 保留并扩充为 `def Slice[U8]` 扩展算法、`bytes.Join` 与自动压缩 `Buffer` | 删除 `std.bytes`、顶层 `bytes.*` 包装函数或同义双轨 | 为字节切片提供与 `std.strings`（`def String`）对称的零拷贝扩展方法（判等由语言原生 `Slice[T]` 值语义 `==`/`Eq` 承担），并通过 `core.mem.Move` 控制缓冲内存上界 |
 | 标准库方法 vs 顶层函数按 4 原则划界（语义归属权、主语不对称性、符号习惯、单一主扩展源且绝不双轨） | 全部堆成内置类型扩展方法（如 `4.2.Atan()`、`bs.Sha256()`）或全部退回顶层函数 | 固有操作归 `def Type`（每内置类型至多 1 个主扩展模块），外部协议/I/O、对称参数（`Join`/`Copy`/`Atan2`）与数学前缀算子（`math.*`）归模块自由函数，同一能力绝不保留双轨别名 |
-| `std.json` 采用 `Map[String, JsonValue]` 与默认严格校验 | `List[JsonEntry]`、允许重复键、宽松 UTF-8 与无深度上限 | `O(1)` 键查找且消除键序歧义；默认拒绝重复键、非法 UTF-8 与超深嵌套（`maxDepth = 128`），并统一复用 `core.math.ParseF64` |
+| `std.json` 采用 `Map[String, Value]` 与默认严格校验 | `List[JsonEntry]`、允许重复键、宽松 UTF-8 与无深度上限 | `O(1)` 键查找且消除键序歧义；默认拒绝重复键、非法 UTF-8 与超深嵌套（`maxDepth = 128`），并统一复用 `core.math.ParseF64` |
 | `std.crypto` 与 `std.tls` 进 `std`，边界限定为“硬件加速现代原语 + 纯 TLS 1.3 客户端与极简单证书服务端 + OS 原生根证书” | 将遗留/弱算法（MD5/SHA-1/CBC/DES）、演进期 PQC 草案（如 `X25519MLKEM768`）、TLS 1.2 兼容或企业级网关特性（SNI 多域动态选证、ACME、mTLS 策略引擎、Session Ticket 集群、0-RTT）塞进 `std`，或完全踢出 `std` | 密码学与 OS 根证书强依赖 `core.cpu` 硬件指令与平台 FFI（纯软社区实现性能低 5–20× 且难做到 Windows 开箱信任），放 `std` 提供快而稳的安全底座；精简单证书 TLS 1.3 服务端与 `std.http` 闭环，高频演进的网关与行业协议交由社区/`grove` 在官方底座上叠加、避免内耗 |
 | `std.http` 收敛为纯 HTTP/1.1 栈（含连接池、SSE 与 Upgrade/Hijack 钩子），内置直连 `std.tls` 并保留 `Transport` 抽象 | 内置 `curl` 子进程 HTTPS、耦合 `std.runtime` pprof 接口或内置 WebSocket 等上层协议栈 | 消除外部进程依赖并开箱支持零依赖 HTTPS，以严格状态机防走私/注入；WebSocket/gRPC 等上层协议通过 Upgrade/Hijack 钩子交由社区/`grove` 独立演进 |
 | `std` 不收 `cli`、`log`、`regex`（移除历史 `std.cli`/`std.log`） | 在标准库内维护半成品参数解析、日志框架或重型 Unicode 正则引擎 | 三者均不依赖编译器/硬件/OS 特殊支持，且风格偏好分化或需独立演进优化与 Unicode 码表；交由 `grove` 官方扩展库与社区包迭代，避开标准库 ABI 冻结与体积膨胀陷阱 |
