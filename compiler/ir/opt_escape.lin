@@ -542,16 +542,23 @@ fun StackAllocStringBuildersForFunc(fn: ^IrFunc, sbLayoutId: I64, allowLoopLocal
 	let candVReg: List[I64] = []
 	let candBlk: List[I64] = []
 	let candPos: List[I64] = []
+	let candIsNew: List[Bool] = []
 	let escaped: List[Bool] = []
 	let vCand = IrNewI64List(nV, -1)
+	let constStrLen = IrNewI64List(nV, -1)
 	bi = 0
 	for bi < nB {
-		if !inLoop[bi] || allowLoopLocal {
-			let blk = fn.blocks[bi]
-			var ii = 0
-			for ii < blk.insts.Len() {
-				match blk.insts[ii] {
-					.CallDirect(d, sym, args, _, _) => {
+		let blk = fn.blocks[bi]
+		var ii = 0
+		for ii < blk.insts.Len() {
+			match blk.insts[ii] {
+				.ConstStr(d, _, slen) => {
+					if d >= 0 && d < nV && defCnt[d] == 1 && slen >= 0 {
+						constStrLen[d] = slen
+					}
+				}
+				.CallDirect(d, sym, args, _, _) => {
+					if !inLoop[bi] || allowLoopLocal {
 						let isNew = sym == "lin_sb_new" && args.Len() == 0
 						let isCap = sym == "lin_sb_with_capacity" && args.Len() == 1
 						if (isNew || isCap) && d >= 0 && d < nV && defCnt[d] == 1 {
@@ -559,14 +566,15 @@ fun StackAllocStringBuildersForFunc(fn: ^IrFunc, sbLayoutId: I64, allowLoopLocal
 							candVReg.Push(d)
 							candBlk.Push(bi)
 							candPos.Push(ii)
+							candIsNew.Push(isNew)
 							escaped.Push(false)
 							vCand[d] = cid
 						}
 					}
-					_ => {}
 				}
-				ii += 1
+				_ => {}
 			}
+			ii += 1
 		}
 		bi += 1
 	}
@@ -903,6 +911,59 @@ fun StackAllocStringBuildersForFunc(fn: ^IrFunc, sbLayoutId: I64, allowLoopLocal
 			}
 		}
 	}
+	for si in 0..nS {
+		if slotEligible[si] && slotCand[si] >= 0 && candSlot[slotCand[si]] >= 0 {
+			var sl = fn.slots[si]
+			sl.isGcRoot = false
+			fn.slots[si] = sl
+		}
+	}
+
+	// Estimate static minimum capacity in the same block for promoted lin_sb_new candidates
+	let candEstCap = IrNewI64List(candVReg.Len(), 0)
+	ci = 0
+	for ci < candVReg.Len() {
+		if !escaped[ci] && candIsNew[ci] {
+			let blk = fn.blocks[candBlk[ci]]
+			var est = 0
+			var ii = candPos[ci] + 1
+			for ii < blk.insts.Len() {
+				var stopScan = false
+				match blk.insts[ii] {
+					.CallDirect(_, sym, args, _, _) => {
+						if args.Len() >= 1 && args[0] >= 0 && args[0] < nV && vCand[args[0]] == ci {
+							if sym == "lin_sb_build" || sym == "lin_sb_clear" || sym == "lin_sb_reserve" {
+								stopScan = true
+							} else if sym == "lin_sb_append" {
+								if args.Len() >= 2 && args[1] >= 0 && args[1] < nV && constStrLen[args[1]] > 0 {
+									est += constStrLen[args[1]]
+								}
+							} else if sym == "lin_sb_append_char" || sym == "lin_sb_append_rune" {
+								est += 1
+							} else if sym == "lin_sb_append_i64" || sym == "lin_sb_append_u64" ||
+									sym == "lin_sb_append_f64" {
+								est += 8
+							} else if sym == "lin_sb_append_bool" {
+								est += 4
+							}
+						}
+					}
+					_ => {}
+				}
+				if stopScan {
+					break
+				}
+				ii += 1
+			}
+			if est > 4096 {
+				est = 4096
+			}
+			if est > 32 {
+				candEstCap[ci] = est
+			}
+		}
+		ci += 1
+	}
 
 	for blk in fn.blocks {
 		let out: List[IrInst] = List[IrInst].WithCapacity(blk.insts.Len() + 4)
@@ -911,8 +972,21 @@ fun StackAllocStringBuildersForFunc(fn: ^IrFunc, sbLayoutId: I64, allowLoopLocal
 				.CallDirect(d, sym, args, _, _) => {
 					if sym == "lin_sb_new" && args.Len() == 0 && d >= 0 && d < nV &&
 							vCand[d] >= 0 && candSlot[vCand[d]] >= 0 {
-						out.Push(IrInst.SlotAddr(d, candSlot[vCand[d]]))
+						let cid = vCand[d]
+						out.Push(IrInst.SlotAddr(d, candSlot[cid]))
 						out.Push(IrInst.ZeroMem(d, 24))
+						let estCap = candEstCap[cid]
+						if estCap > 32 {
+							let capV = fn.vregs.Len()
+							fn.vregs.Push(IrVReg{
+								id: capV
+								kind: .I64
+								linType: "I64"
+								size: 8
+							})
+							out.Push(IrInst.ConstInt(capV, estCap, .I64))
+							out.Push(IrInst.CallDirect(-1, "lin_sb_reserve", [d, capV], .Void, 0))
+						}
 						continue
 					}
 					if sym == "lin_sb_with_capacity" && args.Len() == 1 && d >= 0 && d < nV &&
@@ -1029,6 +1103,30 @@ fun StackAllocBoxesForFunc(
 			_ => {}
 		}
 		bi += 1
+	}
+
+	let loopHdrs: List[I64] = []
+	let loopLatches: List[I64] = []
+	let loopPres: List[I64] = []
+	IrCollectNaturalLoops(fn, loopHdrs, loopLatches, loopPres)
+	let blkLoopHdr = IrNewI64List(nB, -1)
+	let blkLoopLatch = IrNewI64List(nB, -1)
+	var li = 0
+	for li < loopHdrs.Len() {
+		let lh = loopHdrs[li]
+		let ll = loopLatches[li]
+		let span = ll - lh
+		if lh >= 0 && ll >= lh && ll < nB {
+			var k = lh
+			for k <= ll {
+				if blkLoopHdr[k] < 0 || span < blkLoopLatch[k] - blkLoopHdr[k] {
+					blkLoopHdr[k] = lh
+					blkLoopLatch[k] = ll
+				}
+				k += 1
+			}
+		}
+		li += 1
 	}
 
 	let defCnt: List[I64] = []
@@ -1393,8 +1491,59 @@ fun StackAllocBoxesForFunc(
 		}
 	}
 
+	// Check which loop-local candidates dominate their entire natural loop body
+	let candDomLoop = IrNewBoolList(candVReg.Len(), false)
+	let candLoopSkipBlk = IrNewI64List(candVReg.Len(), -1)
+	if allowDeep {
+		var dci = 0
+		for dci < candVReg.Len() {
+			let cb = candBlk[dci]
+			let lh = blkLoopHdr[cb]
+			let ll = blkLoopLatch[cb]
+			if lh >= 0 && ll >= lh {
+				if cb == lh {
+					candDomLoop[dci] = true
+				} else if cb == lh + 1 {
+					let isLoopExit = (b: I64) => {
+						if b <= lh || b > ll {
+							return true
+						}
+						match fn.blocks[b].term {
+							.Ret(_, _) => true
+							.Unreachable => true
+							.Br(t) => t < lh || t > ll
+							_ => false
+						}
+					}
+					match fn.blocks[lh].term {
+						.Br(t) => {
+							if t == cb {
+								candDomLoop[dci] = true
+							}
+						}
+						.CondBr(_, tb, eb) => {
+							if tb == cb && isLoopExit(eb) {
+								candDomLoop[dci] = true
+								if eb > lh && eb <= ll {
+									candLoopSkipBlk[dci] = eb
+								}
+							} else if eb == cb && isLoopExit(tb) {
+								candDomLoop[dci] = true
+								if tb > lh && tb <= ll {
+									candLoopSkipBlk[dci] = tb
+								}
+							}
+						}
+						_ => {}
+					}
+				}
+			}
+			dci += 1
+		}
+	}
+
 	// Mark escape for any use outside safe address-only Load/Store/ZeroMem/CopyMem,
-	// and enforce same-block strictly-after rule for loop-local allocations (zero cross-iteration aliasing).
+	// and enforce same-block (or dominated natural loop body) strictly-after rule for loop-local allocations.
 	let markEsc = (v: I64) => {
 		if v >= 0 && v < nV && vCand[v] >= 0 {
 			escaped[vCand[v]] = true
@@ -1403,8 +1552,17 @@ fun StackAllocBoxesForFunc(
 	let checkLoopLocal = (v: I64, useBi: I64, usePos: I64) => {
 		if v >= 0 && v < nV && vCand[v] >= 0 {
 			let cid = vCand[v]
-			if inLoop[candBlk[cid]] && (useBi != candBlk[cid] || usePos <= candPos[cid]) {
-				escaped[cid] = true
+			let cb = candBlk[cid]
+			if inLoop[cb] {
+				if candDomLoop[cid] {
+					let ll = blkLoopLatch[cb]
+					if useBi < cb || useBi > ll || useBi == candLoopSkipBlk[cid] ||
+							(useBi == cb && usePos <= candPos[cid]) {
+						escaped[cid] = true
+					}
+				} else if useBi != cb || usePos <= candPos[cid] {
+					escaped[cid] = true
+				}
 			}
 		}
 	}
@@ -1586,6 +1744,15 @@ fun StackAllocBoxesForFunc(
 			}
 		}
 		vi += 1
+	}
+	si = 0
+	for si < nS {
+		if slotEligible[si] && slotCand[si] >= 0 && candSlot[slotCand[si]] >= 0 {
+			var sl = fn.slots[si]
+			sl.isGcRoot = false
+			fn.slots[si] = sl
+		}
+		si += 1
 	}
 
 	// Rewrite GcAlloc -> SlotAddr + ZeroMem, and GcStore/GcLoad on promoted stack boxes -> Store/Load
