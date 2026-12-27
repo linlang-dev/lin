@@ -1,0 +1,315 @@
+@file:When(BuildTarget.HAS_THREADS)
+
+import diag
+import syntax
+import ir
+import backend.natcore
+
+def Rv32Linker {
+	fun FinalizeAndLink(var self, rawBin: Bool, hexOut: Bool) -> List[U8] {
+		let textVA = self.mem.flashOrigin
+		let textSz = self.assem.code.Len()
+		let rdataOffInFlash = natcore.NatAlignUp(textSz, 16)
+		let rdataVA = textVA + rdataOffInFlash
+		let dataLmaOffInFlash = natcore.NatAlignUp(rdataOffInFlash + self.rdata.Len(), 16)
+		let dataLmaVA = textVA + dataLmaOffInFlash
+		let dataVA = self.mem.ramOrigin
+
+		// Patch relocations in text
+		for r in self.assem.relocs {
+			if r.kind == RV_REL_CALL {
+				let tgtOff = self.fnAddrs.GetOr(r.sym, -1)
+				if tgtOff < 0 {
+					self.errors.Push(diag.NewDiag(.BE001, "riscv32: undefined function symbol " + r.sym))
+				} else {
+					let rel = tgtOff - r.off
+					self.assem.Patch32(r.off, self.assem.EncodeJ(rel, r.rd))
+				}
+			} else {
+				var targetVA: I64 = 0
+				if r.kind == RV_REL_ADDR_RDATA {
+					targetVA = rdataVA + self.rdataAddrs.GetOr(r.sym, 0)
+				} else if r.kind == RV_REL_ADDR_DATA {
+					targetVA = dataVA + self.dataAddrs.GetOr(r.sym, 0)
+				} else if r.kind == RV_REL_ADDR_DATA_LMA {
+					targetVA = dataLmaVA
+				} else {
+					targetVA = textVA + self.fnAddrs.GetOr(r.sym, 0)
+				}
+				let v32 = targetVA & 0xFFFFFFFF
+				let hi = v32 + 0x800 & 0xFFFFF000
+				let lo = v32 - hi & 0xFFF
+				let luiInsn = (hi & 0xFFFFF000) | ((r.rd & 0x1F) << 7) | 0x37
+				let addiInsn = ((lo & 0xFFF) << 20) | ((r.rd & 0x1F) << 15) | ((r.rd & 0x1F) << 7) | 0x13
+				self.assem.Patch32(r.off, luiInsn)
+				self.assem.Patch32(r.off + 4, addiInsn)
+			}
+		}
+
+		// Combine flash image: .text + pad + .rodata + pad + .data (LMA)
+		var flash = natcore.NatBuf.New()
+		for b in self.assem.code.bytes {
+			flash.bytes.Push(b)
+		}
+		for flash.Len() < rdataOffInFlash {
+			flash.Emit8(0)
+		}
+		for b in self.rdata.bytes {
+			flash.bytes.Push(b)
+		}
+		if self.data.Len() > 0 {
+			for flash.Len() < dataLmaOffInFlash {
+				flash.Emit8(0)
+			}
+			for b in self.data.bytes {
+				flash.bytes.Push(b)
+			}
+		}
+
+		if self.mem.flashSize > 0 && flash.Len() > self.mem.flashSize {
+			self.errors.Push(diag.NewDiag(.BE007, "riscv32: Flash overflow (" + flash.Len().ToString() + " bytes > " +
+				self.mem.flashSize.ToString() + " bytes)"))
+			return []
+		}
+		if self.mem.ramSize > 0 && self.data.Len() + self.bssLen > self.mem.ramSize {
+			self.errors.Push(diag.NewDiag(.BE007, "riscv32: RAM overflow (" + (self.data.Len() + self.bssLen).ToString() +
+				" bytes > " + self.mem.ramSize.ToString() + " bytes)"))
+			return []
+		}
+
+		if rawBin || hexOut {
+			return flash.bytes
+		}
+
+		let weakSyms = self.weakSyms
+		let syms: List[natcore.BareSym] = []
+		for fname, foff in self.fnAddrs {
+			syms.Push(natcore.BareSym{
+				name: fname
+				addr: textVA + foff
+				size: self.fnSizes.GetOr(fname, 0)
+				shndx: 1
+				isFunc: true
+				isWeak: weakSyms.Has(fname)
+			})
+		}
+		for gsym, goff in self.rdataAddrs {
+			syms.Push(natcore.BareSym{
+				name: gsym
+				addr: rdataVA + goff
+				size: self.rdataSizes.GetOr(gsym, 0)
+				shndx: 2
+				isFunc: false
+				isWeak: weakSyms.Has(gsym)
+			})
+		}
+		for gsym, goff in self.dataAddrs {
+			let sh = if self.bssSet.Has(gsym) { 7 } else { 3 }
+			syms.Push(natcore.BareSym{
+				name: gsym
+				addr: dataVA + goff
+				size: self.dataSizes.GetOr(gsym, 0)
+				shndx: sh
+				isFunc: false
+				isWeak: weakSyms.Has(gsym)
+			})
+		}
+
+		let entryVA = textVA + self.fnAddrs.GetOr("_start", 0)
+		let dbgLine = natcore.BuildBareDebugLine(self.dbgFuncs, textVA, false)
+		natcore.BuildBareElf32(
+			243,
+			0,
+			entryVA,
+			textVA,
+			self.assem.code.bytes,
+			rdataOffInFlash,
+			self.rdata.bytes,
+			dataVA,
+			dataLmaVA,
+			self.data.bytes,
+			self.bssLen,
+			syms,
+			dbgLine,
+		)
+	}
+}
+
+/// Compiles No-GC Lin AST directly to a bare-metal RISC-V 32 (RV32IMFD) ELF32, raw `.bin`, `.hex`, or `.uf2` firmware image.
+pub fun CompileNativeRiscV32(
+	files: List[syntax.FileNode],
+	outPath: String,
+	mem: natcore.Rv32MemLayout,
+) -> List[diag.Diagnostic] {
+	CompileNativeRiscV32WithSession(files, outPath, mem, ir.NewCompileSessionForTarget("freestanding", "riscv32"))
+}
+
+pub fun CompileNativeRiscV32WithSession(
+	files: List[syntax.FileNode],
+	outPath: String,
+	mem: natcore.Rv32MemLayout,
+	sess: ^ir.CompileSession,
+) -> List[diag.Diagnostic] {
+	let errs: List[diag.Diagnostic] = []
+	let effFiles: List[syntax.FileNode] = []
+	for f in files {
+		effFiles.Push(f)
+	}
+	if sess.bareSoftFloat {
+		effFiles.Push(natcore.ParseBareSoftFloatFile())
+	}
+	let userIr = ir.LowerProgramToIRWithSession(
+		effFiles,
+		false,
+		false,
+		"",
+		true,
+		sess.WithTarget("freestanding", "riscv32"),
+	)
+	if userIr.errors.Len() > 0 {
+		for e in userIr.errors {
+			errs.Push(e)
+		}
+		return errs
+	}
+
+	var lk = Rv32Linker.New(mem)
+	lk.softFloat = sess.bareSoftFloat
+	lk.panicHandlerSym = userIr.panicHandlerSym
+
+	// Layout globals: pass 1 for .rodata and initialized .data, pass 2 for zero-init .bss
+	for g in userIr.globals {
+		if g.isExtern || g.kind == 5 {
+			continue
+		}
+		if g.kind == 1 {
+			lk.InternStr(g.sym, g.strVal)
+		} else if g.kind == 6 {
+			let raw = natcore.BareDecodeHexBytes(g.hexVal)
+			raw.Push(0)
+			lk.AllocRodata(g.sym, raw.Len(), 4, raw)
+		} else if g.section == ".rodata" {
+			lk.AllocRodata(g.sym, g.size, g.align, g.initBytes)
+		} else if g.initBytes.Len() > 0 {
+			lk.AllocDataInit(g.sym, g.size, g.align, g.initBytes)
+		}
+	}
+	for g in userIr.globals {
+		if g.isExtern || g.kind == 5 || g.kind == 1 || g.kind == 6 || g.section == ".rodata" ||
+				g.initBytes.Len() > 0 {
+			continue
+		}
+		lk.AllocData(g.sym, g.size, g.align)
+	}
+
+	var entrySym = ""
+	var hasUserStart = false
+	var hasRtInit = false
+	var hasUserInit = false
+	for fn in userIr.funcs {
+		if fn.isEntryMain {
+			entrySym = fn.name
+		}
+		if fn.isBodyLowered && fn.isExport && fn.name == "_start" {
+			hasUserStart = true
+		}
+		if fn.name == "__lin_rt_init_globals" {
+			hasRtInit = true
+		}
+		if fn.name == "__lin_user_init_globals" {
+			hasUserInit = true
+		}
+		if fn.isBodyLowered && fn.interruptVec != "" && lk.trapSym == "" {
+			lk.trapSym = fn.name
+		}
+	}
+
+	let reachable = natcore.ComputeBareReachableFuncs(userIr)
+	let needHelpers64 = natcore.BareUsesHelpers64(userIr, reachable)
+	if hasUserStart {
+		// Emit user `_start` at offset 0 so raw `.bin`/`.hex` flash boot also enters `_start`
+		for fn in userIr.funcs {
+			if fn.isBodyLowered && fn.isExport && fn.name == "_start" && reachable.Has(fn.name) {
+				lk.EmitIrFunc(fn, userIr)
+			}
+		}
+	}
+	lk.EmitStartAndPanic(entrySym, hasRtInit, hasUserInit, needHelpers64, hasUserStart)
+	for fn in userIr.funcs {
+		if fn.isBodyLowered && reachable.Has(fn.name) {
+			if hasUserStart && fn.isExport && fn.name == "_start" {
+				continue
+			}
+			lk.EmitIrFunc(fn, userIr)
+		}
+	}
+
+	let rawBin = outPath.EndsWith(".bin")
+	let hexOut = outPath.EndsWith(".hex")
+	let uf2Out = outPath.EndsWith(".uf2")
+	lk.weakSyms = natcore.CollectBareWeakSyms(userIr)
+	let outBytes = lk.FinalizeAndLink(rawBin || uf2Out, hexOut)
+	if lk.errors.Len() > 0 {
+		for e in lk.errors {
+			errs.Push(e)
+		}
+		return errs
+	}
+
+	let flashUsed = if lk.data.Len() > 0 {
+		natcore.NatAlignUp(natcore.NatAlignUp(lk.assem.Pos(), 16) + lk.rdata.Len(), 16) + lk.data.Len()
+	} else {
+		natcore.NatAlignUp(lk.assem.Pos(), 16) + lk.rdata.Len()
+	}
+	let ramUsed = lk.data.Len() + lk.bssLen
+	ir.SetBareSizeStats(sess, flashUsed, mem.flashSize, ramUsed, mem.ramSize)
+	ir.SetBareDetailReport(sess, natcore.FormatBareDetailReport(
+		"riscv32",
+		flashUsed,
+		mem.flashSize,
+		ramUsed,
+		mem.ramSize,
+		lk.assem.Pos(),
+		lk.rdata.Len(),
+		lk.data.Len(),
+		lk.bssLen,
+		lk.fnStats,
+	))
+	if hexOut {
+		let hexText = natcore.EmitIntelHex(mem.flashOrigin, outBytes)
+		if !(match fs.WriteText(outPath, hexText) {
+				.Ok(_) => true
+				.Err(_) => false
+			}) {
+			errs.Push(diag.NewDiag(.BE004, "riscv32: failed to write output " + outPath))
+		}
+		return errs
+	}
+	if uf2Out {
+		let uf2Bytes = natcore.EmitUf2(mem.flashOrigin, 0x699B62EC, outBytes)
+		if !(match fs.WriteBytes(outPath, uf2Bytes.AsSlice()) {
+				.Ok(_) => true
+				.Err(_) => false
+			}) {
+			errs.Push(diag.NewDiag(.BE004, "riscv32: failed to write output " + outPath))
+		}
+		return errs
+	}
+	if !(match fs.WriteBytes(outPath, outBytes.AsSlice()) {
+			.Ok(_) => true
+			.Err(_) => false
+		}) {
+		errs.Push(diag.NewDiag(.BE004, "riscv32: failed to write output " + outPath))
+	}
+	if !rawBin {
+		// Also emit `.hex` alongside `.elf`
+		let stem = if outPath.EndsWith(".elf") {
+			outPath.Slice(0, outPath.Len() - 4)
+		} else {
+			outPath
+		}
+		let flashBytes = lk.FinalizeAndLink(true, false)
+		_ = fs.WriteText(stem + ".hex", natcore.EmitIntelHex(mem.flashOrigin, flashBytes))
+	}
+	errs
+}

@@ -1,0 +1,813 @@
+import diag
+import syntax
+import ir
+import backend.natcore
+
+// Pure Lin Native WebAssembly 32-bit (WASM32) Backend.
+// Supports both `wasm32-wasi` (WASI Preview 1 `_start`, `fd_write`, `proc_exit`, `clock_time_get`)
+// and `wasm32-none` (zero WASI imports, direct `@Export` / `Main` exports).
+
+const WASM_T_VOID: I64 = 0
+const WASM_T_I32: I64 = 0x7F
+const WASM_T_I64: I64 = 0x7E
+const WASM_T_F32: I64 = 0x7D
+const WASM_T_F64: I64 = 0x7C
+const WASM_T_V128: I64 = 0x7B
+
+const WASM_STACK_TOP: I64 = 8388608 // 8 MB shadow stack [0..8388608)
+const WASM_DATA_BASE: I64 = 8388608 // static data starts at 0x800000
+const WASM_SCRATCH_ADDR: I64 = 16 // low scratch area [16..128) for WASI iovec/nwritten/clock/tmp
+
+fun WasmIsAgg(k: ir.IrValKind) -> Bool {
+	match k {
+		.Aggregate(_) => true
+		_ => false
+	}
+}
+
+fun WasmValType(k: ir.IrValKind) -> I64 {
+	match k {
+		.Void => WASM_T_VOID
+		.Bool => WASM_T_I32
+		.I8 => WASM_T_I32
+		.U8 => WASM_T_I32
+		.I16 => WASM_T_I32
+		.U16 => WASM_T_I32
+		.I32 => WASM_T_I32
+		.U32 => WASM_T_I32
+		.F32 => WASM_T_F32
+		.F64 => WASM_T_F64
+		.I64 => WASM_T_I64
+		.U64 => WASM_T_I64
+		.Ref => WASM_T_I32
+		.Ptr => WASM_T_I32
+		.Aggregate(_) => WASM_T_I32
+	}
+}
+
+fun WasmIsUnsigned(k: ir.IrValKind) -> Bool {
+	match k {
+		.U8 => true
+		.U16 => true
+		.U32 => true
+		.U64 => true
+		.Bool => true
+		.Ref => true
+		.Ptr => true
+		_ => false
+	}
+}
+
+struct WasmSig {
+	pub params: List[I64]
+	pub results: List[I64]
+}
+
+struct WasmImportRec {
+	pub modName: String
+	pub fieldName: String
+	pub typeIdx: I64
+	pub sym: String
+}
+
+struct WasmFuncRec {
+	pub sym: String
+	pub exportName: String
+	pub typeIdx: I64
+	pub body: natcore.WasmBuf
+}
+
+struct WasmEmitter {
+	pub isWasi: Bool
+	pub types: List[WasmSig]
+	pub typeMap: Map[String, I64]
+	pub imports: List[WasmImportRec]
+	pub funcs: List[WasmFuncRec]
+	pub funcIdxBySym: Map[String, I64]
+	pub data: natcore.WasmBuf
+	pub dataAddrs: Map[String, I64]
+	pub strLitAddrs: Map[String, I64]
+	pub errors: List[diag.Diagnostic]
+	pub prog: ^ir.IrProgram
+	pub panicHandlerSym: String = ""
+	pub panicHandlerHasParam: Bool = false
+	pub hotUpdateMode: Bool = false
+	pub hotFuncIds: Map[String, I64] = [:]
+	pub hotPatchTableAddr: I64 = 0
+	pub startFuncIdx: I64 = -1
+	pub hasFullRuntime: Bool = false
+}
+
+fun WasmSigKey(params: List[I64], results: List[I64]) -> String {
+	let sb = StringBuilder.New()
+	for p in params {
+		sb.AppendI64(p)
+		sb.Append(",")
+	}
+	sb.Append("->")
+	for r in results {
+		sb.AppendI64(r)
+		sb.Append(",")
+	}
+	sb.Build()
+}
+
+def WasmEmitter {
+	fun New(isWasi: Bool, prog: ^ir.IrProgram) -> WasmEmitter {
+		WasmEmitter{
+			isWasi: isWasi
+			types: []
+			typeMap: [:]
+			imports: []
+			funcs: []
+			funcIdxBySym: [:]
+			data: natcore.WasmBuf.New()
+			dataAddrs: [:]
+			strLitAddrs: [:]
+			errors: []
+			prog: prog
+		}
+	}
+
+	fun InternType(var self, params: List[I64], results: List[I64]) -> I64 {
+		let key = WasmSigKey(params, results)
+		if self.typeMap.Has(key) {
+			return self.typeMap.GetOr(key, 0)
+		}
+		let idx = self.types.Len()
+		self.types.Push(WasmSig{ params: params; results: results })
+		self.typeMap.Set(key, idx)
+		idx
+	}
+
+	fun AddImport(
+		var self,
+		sym: String,
+		modName: String,
+		fieldName: String,
+		params: List[I64],
+		results: List[I64],
+	) -> I64 {
+		if self.funcIdxBySym.Has(sym) {
+			return self.funcIdxBySym.GetOr(sym, 0)
+		}
+		let tid = self.InternType(params, results)
+		let idx = self.imports.Len()
+		self.imports.Push(WasmImportRec{
+			modName: modName
+			fieldName: fieldName
+			typeIdx: tid
+			sym: sym
+		})
+		self.funcIdxBySym.Set(sym, idx)
+		idx
+	}
+
+	fun AllocStaticBytes(var self, s: String) -> I64 {
+		self.data.AlignTo(8)
+		let addr = WASM_DATA_BASE + self.data.Len()
+		var i = 0
+		for i < s.Len() {
+			self.data.bytes.Push(s.ByteAt(i))
+			i += 1
+		}
+		self.data.Emit8(0)
+		addr
+	}
+
+	/// Interns a `LinString` header `{ dataPtr: i32, pad: i32, len: i64 }` in static linear memory.
+	fun InternLinString(var self, s: String) -> I64 {
+		if self.strLitAddrs.Has(s) {
+			return self.strLitAddrs.GetOr(s, 0)
+		}
+		let rawAddr = self.AllocStaticBytes(s)
+		self.data.AlignTo(8)
+		let hdrAddr = WASM_DATA_BASE + self.data.Len()
+		self.data.Emit32LE(rawAddr)
+		self.data.Emit32LE(0)
+		self.data.Emit64LE(s.Len())
+		self.strLitAddrs.Set(s, hdrAddr)
+		hdrAddr
+	}
+
+	fun ReserveDefinedFunc(var self, sym: String, exportName: String, params: List[I64], results: List[I64]) -> I64 {
+		if self.funcIdxBySym.Has(sym) {
+			return self.funcIdxBySym.GetOr(sym, 0)
+		}
+		let tid = self.InternType(params, results)
+		let fidx = self.imports.Len() + self.funcs.Len()
+		self.funcs.Push(WasmFuncRec{
+			sym: sym
+			exportName: exportName
+			typeIdx: tid
+			body: natcore.WasmBuf.New()
+		})
+		self.funcIdxBySym.Set(sym, fidx)
+		fidx
+	}
+
+	fun SetDefinedBody(var self, sym: String, body: natcore.WasmBuf) {
+		let fidx = self.funcIdxBySym.GetOr(sym, -1)
+		let localIdx = fidx - self.imports.Len()
+		if localIdx >= 0 && localIdx < self.funcs.Len() {
+			self.funcs[localIdx].body = body
+		}
+	}
+
+	fun BuildWasmModule(var self) -> List[U8] {
+		var out = natcore.WasmBuf.New()
+		// Magic "\0asm" + Version 1
+		out.Emit8(0x00)
+		out.Emit8(0x61)
+		out.Emit8(0x73)
+		out.Emit8(0x6D)
+		out.Emit32LE(1)
+
+		// Section 1: Type
+		var secType = natcore.WasmBuf.New()
+		secType.EmitU32Leb(self.types.Len())
+		for sig in self.types {
+			secType.Emit8(0x60) // func
+			secType.EmitU32Leb(sig.params.Len())
+			for p in sig.params {
+				secType.Emit8(p)
+			}
+			secType.EmitU32Leb(sig.results.Len())
+			for r in sig.results {
+				secType.Emit8(r)
+			}
+		}
+		out.EmitSection(1, secType)
+
+		// Section 2: Import
+		if self.imports.Len() > 0 {
+			var secImp = natcore.WasmBuf.New()
+			secImp.EmitU32Leb(self.imports.Len())
+			for imp in self.imports {
+				secImp.EmitStr(imp.modName)
+				secImp.EmitStr(imp.fieldName)
+				secImp.Emit8(0x00) // func import
+				secImp.EmitU32Leb(imp.typeIdx)
+			}
+			out.EmitSection(2, secImp)
+		}
+
+		// Section 3: Function
+		var secFunc = natcore.WasmBuf.New()
+		secFunc.EmitU32Leb(self.funcs.Len())
+		for f in self.funcs {
+			secFunc.EmitU32Leb(f.typeIdx)
+		}
+		out.EmitSection(3, secFunc)
+
+		// Section 4: Table (funcref table for call_indirect)
+		let totalFuncs = self.imports.Len() + self.funcs.Len()
+		if totalFuncs > 0 {
+			var secTab = natcore.WasmBuf.New()
+			secTab.EmitU32Leb(1)
+			secTab.Emit8(0x70) // funcref
+			secTab.Emit8(0x00) // limits: min only
+			secTab.EmitU32Leb(totalFuncs)
+			out.EmitSection(4, secTab)
+		}
+
+		// Section 5: Memory (min 256 pages = 16MB, grows dynamically)
+		var secMem = natcore.WasmBuf.New()
+		secMem.EmitU32Leb(1)
+		secMem.Emit8(0x00) // limits: min only
+		secMem.EmitU32Leb(256)
+		out.EmitSection(5, secMem)
+
+		// Section 6: Global (0: __sp = WASM_STACK_TOP, 1: __heap_ptr = AlignUp(DATA_BASE + data.Len(), 16), 2: __gc_wb = 0)
+		let heapInit = natcore.NatAlignUp(WASM_DATA_BASE + self.data.Len(), 16)
+		var secGlob = natcore.WasmBuf.New()
+		secGlob.EmitU32Leb(3)
+		secGlob.Emit8(WASM_T_I32)
+		secGlob.Emit8(1)
+		secGlob.Emit8(0x41)
+		secGlob.EmitI32Leb(WASM_STACK_TOP)
+		secGlob.Emit8(0x0B)
+		secGlob.Emit8(WASM_T_I32)
+		secGlob.Emit8(1)
+		secGlob.Emit8(0x41)
+		secGlob.EmitI32Leb(heapInit)
+		secGlob.Emit8(0x0B)
+		secGlob.Emit8(WASM_T_I32)
+		secGlob.Emit8(1)
+		secGlob.Emit8(0x41)
+		secGlob.EmitI32Leb(0)
+		secGlob.Emit8(0x0B)
+		out.EmitSection(6, secGlob)
+
+		// Section 7: Export ("memory" + exported functions)
+		let expNames: List[String] = []
+		let expKinds: List[I64] = []
+		let expIdxs: List[I64] = []
+		expNames.Push("memory")
+		expKinds.Push(0x02)
+		expIdxs.Push(0)
+		var fi = 0
+		for fi < self.funcs.Len() {
+			if self.funcs[fi].exportName != "" {
+				expNames.Push(self.funcs[fi].exportName)
+				expKinds.Push(0x00)
+				expIdxs.Push(self.imports.Len() + fi)
+			}
+			fi += 1
+		}
+		var secExp = natcore.WasmBuf.New()
+		secExp.EmitU32Leb(expNames.Len())
+		var ei = 0
+		for ei < expNames.Len() {
+			secExp.EmitStr(expNames[ei])
+			secExp.Emit8(expKinds[ei])
+			secExp.EmitU32Leb(expIdxs[ei])
+			ei += 1
+		}
+		out.EmitSection(7, secExp)
+
+		// Section 8: Start (optional automatic initialization for --hot-update)
+		if self.startFuncIdx >= 0 {
+			var secStart = natcore.WasmBuf.New()
+			secStart.EmitU32Leb(self.startFuncIdx)
+			out.EmitSection(8, secStart)
+		}
+
+		// Section 9: Element (populate table[0..totalFuncs] = [0, 1, ..., totalFuncs-1])
+		if totalFuncs > 0 {
+			var secElem = natcore.WasmBuf.New()
+			secElem.EmitU32Leb(1)
+			secElem.Emit8(0x00) // active, table 0
+			secElem.Emit8(0x41)
+			secElem.EmitI32Leb(0)
+			secElem.Emit8(0x0B)
+			secElem.EmitU32Leb(totalFuncs)
+			var ti = 0
+			for ti < totalFuncs {
+				secElem.EmitU32Leb(ti)
+				ti += 1
+			}
+			out.EmitSection(9, secElem)
+		}
+
+		// Section 10: Code
+		var secCode = natcore.WasmBuf.New()
+		secCode.EmitU32Leb(self.funcs.Len())
+		for f in self.funcs {
+			secCode.EmitU32Leb(f.body.Len())
+			secCode.EmitBytes(f.body)
+		}
+		out.EmitSection(10, secCode)
+
+		// Section 11: Data (active segment at WASM_DATA_BASE)
+		if self.data.Len() > 0 {
+			var secData = natcore.WasmBuf.New()
+			secData.EmitU32Leb(1)
+			secData.Emit8(0x00) // active memory 0
+			secData.Emit8(0x41)
+			secData.EmitI32Leb(WASM_DATA_BASE)
+			secData.Emit8(0x0B)
+			secData.EmitU32Leb(self.data.Len())
+			secData.EmitBytes(self.data)
+			out.EmitSection(11, secData)
+		}
+
+		// Optional custom "name" section when LIN_WASM_NAMES=1 (for readable stack traces)
+		if natcore.BackOsEnv("LIN_WASM_NAMES") == "1" {
+			var sub = natcore.WasmBuf.New()
+			sub.EmitU32Leb(self.imports.Len() + self.funcs.Len())
+			var ni = 0
+			for imp in self.imports {
+				sub.EmitU32Leb(ni)
+				sub.EmitStr(imp.sym)
+				ni += 1
+			}
+			for f in self.funcs {
+				sub.EmitU32Leb(ni)
+				sub.EmitStr(f.sym)
+				ni += 1
+			}
+			var secName = natcore.WasmBuf.New()
+			secName.EmitStr("name")
+			secName.Emit8(1) // function names subsection
+			secName.EmitU32Leb(sub.Len())
+			secName.EmitBytes(sub)
+			out.EmitSection(0, secName)
+		}
+
+		out.bytes
+	}
+}
+
+fun EmitWasmStrLenOfLocal(var b: natcore.WasmBuf, localIdx: I64) {
+	b.Emit8(0x20)
+	b.EmitU32Leb(localIdx)
+	b.Emit8(0x41) // local != 0
+	b.EmitI32Leb(0)
+	b.Emit8(0x47)
+	b.Emit8(0x04) // if (result i64)
+	b.Emit8(WASM_T_I64)
+	b.Emit8(0x20)
+	b.EmitU32Leb(localIdx)
+	b.Emit8(0x29)
+	b.EmitU32Leb(3)
+	b.EmitU32Leb(8)
+	b.Emit8(0x05) // else
+	b.Emit8(0x42)
+	b.EmitI64Leb(0)
+	b.Emit8(0x0B) // end
+}
+
+fun EmitWasmLoadScalar(var body: natcore.WasmBuf, k: ir.IrValKind, sz: I64) {
+	match k {
+		.Bool => { // i32.load8_u
+			body.Emit8(0x2D)
+			body.EmitU32Leb(0)
+			body.EmitU32Leb(0)
+		}
+		.I8 => { // i32.load8_s
+			body.Emit8(0x2C)
+			body.EmitU32Leb(0)
+			body.EmitU32Leb(0)
+		}
+		.U8 => { // i32.load8_u
+			body.Emit8(0x2D)
+			body.EmitU32Leb(0)
+			body.EmitU32Leb(0)
+		}
+		.I16 => { // i32.load16_s
+			body.Emit8(0x2E)
+			body.EmitU32Leb(1)
+			body.EmitU32Leb(0)
+		}
+		.U16 => { // i32.load16_u
+			body.Emit8(0x2F)
+			body.EmitU32Leb(1)
+			body.EmitU32Leb(0)
+		}
+		.I32 => { // i32.load
+			body.Emit8(0x28)
+			body.EmitU32Leb(2)
+			body.EmitU32Leb(0)
+		}
+		.U32 => { // i32.load
+			body.Emit8(0x28)
+			body.EmitU32Leb(2)
+			body.EmitU32Leb(0)
+		}
+		.Ptr | .Ref => { // i32.load
+			body.Emit8(0x28)
+			body.EmitU32Leb(2)
+			body.EmitU32Leb(0)
+		}
+		.F32 => { // f32.load
+			body.Emit8(0x2A)
+			body.EmitU32Leb(2)
+			body.EmitU32Leb(0)
+		}
+		.F64 => { // f64.load
+			body.Emit8(0x2B)
+			body.EmitU32Leb(3)
+			body.EmitU32Leb(0)
+		}
+		_ => { // i64.load
+			body.Emit8(0x29)
+			body.EmitU32Leb(3)
+			body.EmitU32Leb(0)
+		}
+	}
+}
+
+fun EmitWasmStoreScalar(var body: natcore.WasmBuf, k: ir.IrValKind, sz: I64) {
+	match k {
+		.Bool => {
+			if sz >= 4 {
+				body.Emit8(0x36) // i32.store (AtomicBool)
+				body.EmitU32Leb(2)
+				body.EmitU32Leb(0)
+			} else {
+				body.Emit8(0x3A) // i32.store8
+				body.EmitU32Leb(0)
+				body.EmitU32Leb(0)
+			}
+		}
+		.I8 => {
+			body.Emit8(0x3A)
+			body.EmitU32Leb(0)
+			body.EmitU32Leb(0)
+		}
+		.U8 => {
+			body.Emit8(0x3A)
+			body.EmitU32Leb(0)
+			body.EmitU32Leb(0)
+		}
+		.I16 => { // i32.store16
+			body.Emit8(0x3B)
+			body.EmitU32Leb(1)
+			body.EmitU32Leb(0)
+		}
+		.U16 => {
+			body.Emit8(0x3B)
+			body.EmitU32Leb(1)
+			body.EmitU32Leb(0)
+		}
+		.I32 => { // i32.store
+			body.Emit8(0x36)
+			body.EmitU32Leb(2)
+			body.EmitU32Leb(0)
+		}
+		.U32 => {
+			body.Emit8(0x36)
+			body.EmitU32Leb(2)
+			body.EmitU32Leb(0)
+		}
+		.Ptr | .Ref => { // i32.store
+			body.Emit8(0x36)
+			body.EmitU32Leb(2)
+			body.EmitU32Leb(0)
+		}
+		.F32 => { // f32.store
+			body.Emit8(0x38)
+			body.EmitU32Leb(2)
+			body.EmitU32Leb(0)
+		}
+		.F64 => { // f64.store
+			body.Emit8(0x39)
+			body.EmitU32Leb(3)
+			body.EmitU32Leb(0)
+		}
+		_ => { // i64.store
+			body.Emit8(0x37)
+			body.EmitU32Leb(3)
+			body.EmitU32Leb(0)
+		}
+	}
+}
+
+fun EmitWasmBinOp(var body: natcore.WasmBuf, op: String, k: ir.IrValKind) {
+	let wt = WasmValType(k)
+	let uns = WasmIsUnsigned(k)
+	if wt == WASM_T_I32 {
+		if op == "+" {
+			body.Emit8(0x6A)
+		} else if op == "-" {
+			body.Emit8(0x6B)
+		} else if op == "*" {
+			body.Emit8(0x6C)
+		} else if op == "/" {
+			body.Emit8(if uns { 0x6E } else { 0x6D })
+		} else if op == "%" {
+			body.Emit8(if uns { 0x70 } else { 0x6F })
+		} else if op == "&" {
+			body.Emit8(0x71)
+		} else if op == "|" {
+			body.Emit8(0x72)
+		} else if op == "^" {
+			body.Emit8(0x73)
+		} else if op == "<<" {
+			body.Emit8(0x74)
+		} else if op == ">>" {
+			body.Emit8(if uns { 0x76 } else { 0x75 })
+		}
+	} else if wt == WASM_T_I64 {
+		if op == "+" {
+			body.Emit8(0x7C)
+		} else if op == "-" {
+			body.Emit8(0x7D)
+		} else if op == "*" {
+			body.Emit8(0x7E)
+		} else if op == "/" {
+			body.Emit8(if uns { 0x80 } else { 0x7F })
+		} else if op == "%" {
+			body.Emit8(if uns { 0x82 } else { 0x81 })
+		} else if op == "&" {
+			body.Emit8(0x83)
+		} else if op == "|" {
+			body.Emit8(0x84)
+		} else if op == "^" {
+			body.Emit8(0x85)
+		} else if op == "<<" {
+			body.Emit8(0x86)
+		} else if op == ">>" {
+			body.Emit8(if uns { 0x88 } else { 0x87 })
+		} else if op == "rotl" {
+			body.Emit8(0x89)
+		} else if op == "rotr" {
+			body.Emit8(0x8A)
+		}
+	} else if wt == WASM_T_F32 {
+		if op == "+" {
+			body.Emit8(0x92)
+		} else if op == "-" {
+			body.Emit8(0x93)
+		} else if op == "*" {
+			body.Emit8(0x94)
+		} else if op == "/" {
+			body.Emit8(0x95)
+		}
+	} else if wt == WASM_T_F64 {
+		if op == "+" {
+			body.Emit8(0xA0)
+		} else if op == "-" {
+			body.Emit8(0xA1)
+		} else if op == "*" {
+			body.Emit8(0xA2)
+		} else if op == "/" {
+			body.Emit8(0xA3)
+		}
+	}
+}
+
+fun EmitWasmCmp(var body: natcore.WasmBuf, op: String, k: ir.IrValKind) {
+	let wt = WasmValType(k)
+	let uns = WasmIsUnsigned(k)
+	if wt == WASM_T_I32 {
+		if op == "==" {
+			body.Emit8(0x46)
+		} else if op == "!=" {
+			body.Emit8(0x47)
+		} else if op == "<" {
+			body.Emit8(if uns { 0x49 } else { 0x48 })
+		} else if op == ">" {
+			body.Emit8(if uns { 0x4B } else { 0x4A })
+		} else if op == "<=" {
+			body.Emit8(if uns { 0x4D } else { 0x4C })
+		} else if op == ">=" {
+			body.Emit8(if uns { 0x4F } else { 0x4E })
+		}
+	} else if wt == WASM_T_I64 {
+		if op == "==" {
+			body.Emit8(0x51)
+		} else if op == "!=" {
+			body.Emit8(0x52)
+		} else if op == "<" {
+			body.Emit8(if uns { 0x54 } else { 0x53 })
+		} else if op == ">" {
+			body.Emit8(if uns { 0x56 } else { 0x55 })
+		} else if op == "<=" {
+			body.Emit8(if uns { 0x58 } else { 0x57 })
+		} else if op == ">=" {
+			body.Emit8(if uns { 0x5A } else { 0x59 })
+		}
+	} else if wt == WASM_T_F32 {
+		if op == "==" {
+			body.Emit8(0x5B)
+		} else if op == "!=" {
+			body.Emit8(0x5C)
+		} else if op == "<" {
+			body.Emit8(0x5D)
+		} else if op == ">" {
+			body.Emit8(0x5E)
+		} else if op == "<=" {
+			body.Emit8(0x5F)
+		} else if op == ">=" {
+			body.Emit8(0x60)
+		}
+	} else if wt == WASM_T_F64 {
+		if op == "==" {
+			body.Emit8(0x61)
+		} else if op == "!=" {
+			body.Emit8(0x62)
+		} else if op == "<" {
+			body.Emit8(0x63)
+		} else if op == ">" {
+			body.Emit8(0x64)
+		} else if op == "<=" {
+			body.Emit8(0x65)
+		} else if op == ">=" {
+			body.Emit8(0x66)
+		}
+	}
+}
+
+fun EmitWasmCast(var body: natcore.WasmBuf, fromK: ir.IrValKind, toK: ir.IrValKind) {
+	let ft = WasmValType(fromK)
+	let tt = WasmValType(toK)
+	let fUns = WasmIsUnsigned(fromK)
+	let tUns = WasmIsUnsigned(toK)
+	if ft != tt {
+		if ft == WASM_T_I32 && tt == WASM_T_I64 {
+			body.Emit8(if fUns { 0xAD } else { 0xAC })
+		} else if ft == WASM_T_I64 && tt == WASM_T_I32 {
+			body.Emit8(0xA7)
+		} else if ft == WASM_T_I32 && tt == WASM_T_F32 {
+			body.Emit8(if fUns { 0xB3 } else { 0xB2 })
+		} else if ft == WASM_T_I64 && tt == WASM_T_F32 {
+			body.Emit8(if fUns { 0xB5 } else { 0xB4 })
+		} else if ft == WASM_T_I32 && tt == WASM_T_F64 {
+			body.Emit8(if fUns { 0xB8 } else { 0xB7 })
+		} else if ft == WASM_T_I64 && tt == WASM_T_F64 {
+			body.Emit8(if fUns { 0xBA } else { 0xB9 })
+		} else if ft == WASM_T_F32 && tt == WASM_T_F64 {
+			body.Emit8(0xBB)
+		} else if ft == WASM_T_F64 && tt == WASM_T_F32 {
+			body.Emit8(0xB6)
+		} else if ft == WASM_T_F32 && tt == WASM_T_I32 {
+			body.Emit8(if tUns { 0xA9 } else { 0xA8 })
+		} else if ft == WASM_T_F64 && tt == WASM_T_I32 {
+			body.Emit8(if tUns { 0xAB } else { 0xAA })
+		} else if ft == WASM_T_F32 && tt == WASM_T_I64 {
+			body.Emit8(if tUns { 0xAF } else { 0xAE })
+		} else if ft == WASM_T_F64 && tt == WASM_T_I64 {
+			body.Emit8(if tUns { 0xB1 } else { 0xB0 })
+		}
+	}
+	match toK {
+		.U8 => {
+			body.Emit8(0x41)
+			body.EmitI32Leb(0xFF)
+			body.Emit8(0x71)
+		}
+		.U16 => {
+			body.Emit8(0x41)
+			body.EmitI32Leb(0xFFFF)
+			body.Emit8(0x71)
+		}
+		.I8 => {
+			body.Emit8(0x41)
+			body.EmitI32Leb(24)
+			body.Emit8(0x74)
+			body.Emit8(0x41)
+			body.EmitI32Leb(24)
+			body.Emit8(0x75)
+		}
+		.I16 => {
+			body.Emit8(0x41)
+			body.EmitI32Leb(16)
+			body.Emit8(0x74)
+			body.Emit8(0x41)
+			body.EmitI32Leb(16)
+			body.Emit8(0x75)
+		}
+		.Bool => {
+			body.Emit8(0x41)
+			body.EmitI32Leb(0)
+			body.Emit8(0x47)
+		}
+		_ => {}
+	}
+}
+
+fun EmitWasmCoerce(var body: natcore.WasmBuf, fromWt: I64, toWt: I64) {
+	if fromWt == toWt || toWt == WASM_T_VOID || fromWt == WASM_T_VOID {
+		return
+	}
+	if fromWt == WASM_T_I64 && toWt == WASM_T_I32 {
+		body.Emit8(0xA7) // i32.wrap_i64
+	} else if fromWt == WASM_T_I32 && toWt == WASM_T_I64 {
+		body.Emit8(0xAC) // i64.extend_i32_s
+	} else if fromWt == WASM_T_F32 && toWt == WASM_T_F64 {
+		body.Emit8(0xBB) // f64.promote_f32
+	} else if fromWt == WASM_T_F64 && toWt == WASM_T_F32 {
+		body.Emit8(0xB6) // f32.demote_f64
+	}
+}
+
+fun WasmMapRuntimeSym(sym: String) -> String {
+	if sym == "lin_str_from_i64" || sym == "lin_i64_to_string" {
+		return "lin_str_from_i64"
+	}
+	sym
+}
+
+fun WasmIsLowLevelBuiltin(sym: String) -> Bool {
+	sym == "__lin_wasm_alloc" || sym == "__lin_wasm_memcpy" || sym == "__lin_wasm_memset" ||
+		sym == "__lin_wasm_write_stdout" || sym == "__lin_wasm_proc_exit" ||
+		sym == "__lin_wasm_clock_nanos" || sym == "__lin_wasm_trap" ||
+		sym == "__lin_wasm_stack_ptr" || sym == "__lin_wasm_stack_top" ||
+		sym == "__lin_wasm_set_gc_wb" || sym == "__lin_user_panic_hook"
+}
+
+fun WasmIsBuiltinRuntimeSym(sym: String) -> Bool {
+	WasmIsLowLevelBuiltin(sym) || sym == "lin_gc_alloc" || sym == "lin_gc_mark" ||
+		sym == "lin_gc_trace_str" || sym == "lin_str_lit" || sym == "lin_str_eq" ||
+		sym == "lin_str_len" || sym == "lin_str_as_raw_ptr" || sym == "lin_str_byte_at" ||
+		sym == "lin_list_check_bounds" || sym == "lin_str_concat" || sym == "lin_str_from_i64" ||
+		sym == "lin_i64_to_string" || sym == "lin_print" ||
+		sym == "lin_print_str" || sym == "lin_panic" || sym == "lin_os_now_nanos" ||
+		sym == "lin_sb_new" || sym == "lin_sb_append" || sym == "lin_sb_append_i64" ||
+		sym == "lin_sb_append_bool" || sym == "lin_sb_build"
+}
+
+fun WasmFileHasShim(rf: syntax.FileNode) -> Bool {
+	for d in rf.decls {
+		match *d {
+			.Func(fn) => {
+				for a in fn.attrs {
+					if a.name == "Export" && a.args.Len() > 0 {
+						match (*a.args[0].value).kind {
+							.StrLit(s) => {
+								if s == "lin_wasm_fmt_i64" {
+									return true
+								}
+							}
+							_ => {}
+						}
+					}
+				}
+			}
+			_ => {}
+		}
+	}
+	false
+}

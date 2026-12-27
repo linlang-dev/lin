@@ -1,0 +1,687 @@
+@file:When(BuildTarget.HAS_THREADS)
+
+import diag
+import std.fs
+import syntax
+import ir
+import target
+import manifest
+import hot
+import backend.natcore
+
+fun JsStringLit(s: String) -> String {
+	var sb = StringBuilder.New()
+	sb.Append("\"")
+	var i = 0
+	for i < s.Len() {
+		let c = s.ByteAt(i)
+		if c == b'"' {
+			sb.Append(#"\""#)
+		} else if c == b'\\' {
+			sb.Append(#"\\"#)
+		} else if c == b'\n' {
+			sb.Append("\\n")
+		} else if c == b'\r' {
+			sb.Append("\\r")
+		} else {
+			sb.AppendByte(c)
+		}
+		i += 1
+	}
+	sb.Append("\"")
+	sb.Build()
+}
+
+/// Compiles Lin AST + pure-Lin runtime directly to a standalone ES Module (`.mjs`).
+pub fun CompileNativeJsHotUpdate(
+	files: List[syntax.FileNode],
+	rtFilesIn: List[syntax.FileNode],
+	outJs: String,
+	spec: target.TargetSpec,
+	hotFilePaths: Set[String],
+	metaOutPath: String,
+) -> List[diag.Diagnostic] {
+	let cfg = box natcore.HotBuildConfig{ enabled: true; hotFilePaths: hotFilePaths; metaOutPath: metaOutPath }
+	CompileNativeJsImpl(files, rtFilesIn, outJs, false, "", spec, cfg)
+}
+
+pub fun CompileNativeJs(
+	files: List[syntax.FileNode],
+	rtFilesIn: List[syntax.FileNode],
+	outJs: String,
+	spec: target.TargetSpec,
+) -> List[diag.Diagnostic] {
+	let emptyHot: Set[String] = []
+	let cfg = box natcore.HotBuildConfig{ enabled: false; hotFilePaths: emptyHot; metaOutPath: "" }
+	CompileNativeJsImpl(files, rtFilesIn, outJs, false, "", spec, cfg)
+}
+
+pub fun CompileNativeJsTest(
+	files: List[syntax.FileNode],
+	rtFilesIn: List[syntax.FileNode],
+	outJs: String,
+	testMode: Bool,
+	filter: String,
+	spec: target.TargetSpec,
+) -> List[diag.Diagnostic] {
+	let emptyHot: Set[String] = []
+	let cfg = box natcore.HotBuildConfig{ enabled: false; hotFilePaths: emptyHot; metaOutPath: "" }
+	CompileNativeJsImpl(files, rtFilesIn, outJs, testMode, filter, spec, cfg)
+}
+
+fun CompileNativeJsImpl(
+	files: List[syntax.FileNode],
+	rtFilesIn: List[syntax.FileNode],
+	outJs: String,
+	testMode: Bool,
+	filter: String,
+	spec: target.TargetSpec,
+	hotCfg: ^natcore.HotBuildConfig,
+) -> List[diag.Diagnostic] {
+	CompileNativeJsImplWithSession(
+		files,
+		rtFilesIn,
+		outJs,
+		testMode,
+		filter,
+		spec,
+		hotCfg,
+		ir.NewCompileSessionForTarget(spec.OsName(), spec.ArchName()),
+	)
+}
+
+pub fun CompileNativeJsImplWithSession(
+	files: List[syntax.FileNode],
+	rtFilesIn: List[syntax.FileNode],
+	outJs: String,
+	testMode: Bool,
+	filter: String,
+	spec: target.TargetSpec,
+	hotCfg: ^natcore.HotBuildConfig,
+	sess: ^ir.CompileSession,
+) -> List[diag.Diagnostic] {
+	let hotUpdate = hotCfg.enabled
+	let hotFilePaths = hotCfg.hotFilePaths
+	let metaOutPath = hotCfg.metaOutPath
+	let errs: List[diag.Diagnostic] = []
+	let effFiles = natcore.AppendHotRuntimeFiles(files, rtFilesIn, hotUpdate, errs)
+	if errs.Len() > 0 {
+		return errs
+	}
+	let tOS = spec.OsName()
+	let tArch = spec.ArchName()
+	let userSess = if hotUpdate {
+		sess.WithTarget(tOS, tArch).WithHotNoInline(true)
+	} else {
+		sess.WithTarget(tOS, tArch)
+	}
+	let prog = ir.LowerProgramToIRWithSession(effFiles, testMode, false, filter, false, userSess)
+	if prog.errors.Len() > 0 {
+		for e in prog.errors {
+			errs.Push(e)
+		}
+		return errs
+	}
+
+	// Link pure-Lin runtime (reusing runtime/wasm/wasm_shim.lin for String/List/Map/Set/defer/test harness)
+	let rtFiles: List[syntax.FileNode] = []
+	var hasFullRuntime = false
+	if rtFilesIn.Len() > 0 {
+		let shimSrc = natcore.BackFsReadText(natcore.WasmResolveRuntimeRootDir(rtFilesIn) + "/wasm/wasm_shim.lin")
+		if shimSrc.Len() > 0 {
+			let sr = syntax.ParseSource(shimSrc)
+			if sr.errors.Len() > 0 {
+				for e in sr.errors {
+					errs.Push(e.WithFile("runtime/wasm/wasm_shim.lin"))
+				}
+				return errs
+			}
+			for rf in rtFilesIn {
+				if !natcore.WasmShouldSkipRuntimeFile(rf) {
+					rtFiles.Push(rf)
+				}
+			}
+			rtFiles.Push(sr.file)
+			hasFullRuntime = true
+		}
+	}
+
+	let rtFuncNames: Set[String] = []
+	if hasFullRuntime {
+		let rtIr = ir.LowerProgramToIRForTarget(rtFiles, false, false, "", true, tOS, tArch)
+		if rtIr.errors.Len() > 0 {
+			for e in rtIr.errors {
+				errs.Push(e)
+			}
+			return errs
+		}
+		natcore.IsolateRuntimeInternalSymbols(rtIr, "__lin_rt_int_")
+		natcore.CheckDuplicateIrSymbols(rtIr, prog, true, errs)
+		if errs.Len() > 0 {
+			return errs
+		}
+		for fn in rtIr.funcs {
+			if fn.isBodyLowered {
+				rtFuncNames.Add(fn.name)
+			}
+		}
+		for g in rtIr.globals {
+			if !prog.globalBySym.Has(g.sym) {
+				prog.globalBySym.Set(g.sym, prog.globals.Len())
+				prog.globals.Push(g)
+			}
+		}
+		for fn in rtIr.funcs {
+			if !fn.isBodyLowered {
+				continue
+			}
+			if prog.funcByName.Has(fn.name) {
+				let idx = prog.funcByName.GetOr(fn.name, -1)
+				if idx >= 0 && !prog.funcs[idx].isBodyLowered {
+					prog.funcs[idx] = fn
+				}
+			} else {
+				prog.funcByName.Set(fn.name, prog.funcs.Len())
+				prog.funcs.Push(fn)
+			}
+		}
+	}
+
+	EmitMergedIrProgramToJsFile(prog, rtFuncNames, outJs, spec, hotUpdate, hotFilePaths, metaOutPath)
+}
+
+/// Emits an already-lowered (and runtime-merged) `IrProgram` directly to a standalone ES Module (`.mjs`).
+pub fun EmitMergedIrProgramToJsFile(
+	prog: ^ir.IrProgram,
+	rtFuncNames: Set[String],
+	outJs: String,
+	spec: target.TargetSpec,
+	hotUpdate: Bool,
+	hotFilePaths: Set[String],
+	metaOutPath: String,
+) -> List[diag.Diagnostic] {
+	let errs: List[diag.Diagnostic] = []
+	// Whole-program (user + runtime) reachability DCE
+	if !hotUpdate {
+		let reach = ir.ComputeIrReachable(prog, .None, rtFuncNames, ["lin_panic"])
+		ir.PruneIrProgramByReachable(prog, reach)
+	}
+
+	var em = JsEmitter.New(prog)
+
+	// 1. Reserve all defined functions
+	var entrySym = ""
+	let exportFuncs: List[String] = []
+	for fn in prog.funcs {
+		if !fn.isBodyLowered || em.funcIdxBySym.Has(fn.name) {
+			continue
+		}
+		_ = em.ReserveFunc(fn)
+		if fn.isEntryMain {
+			entrySym = fn.name
+		}
+		if fn.isExport && !rtFuncNames.Has(fn.name) {
+			exportFuncs.Push(fn.name)
+		}
+	}
+
+	// 2. Layout static data globals (defer RtTypeDesc kind == 5 until after non-desc globals)
+	for g in prog.globals {
+		if g.isExtern || g.kind == 5 || em.dataAddrs.Has(g.sym) {
+			continue
+		}
+		let al = if g.align > 1 { g.align } else { 8 }
+		em.data.AlignTo(al)
+		let addr = JS_DATA_BASE + em.data.Len()
+		em.dataAddrs.Set(g.sym, addr)
+		if g.kind == 1 {
+			var si = 0
+			for si < g.strVal.Len() {
+				em.data.bytes.Push(g.strVal.ByteAt(si))
+				si += 1
+			}
+			em.data.Emit8(0)
+		} else if g.kind == 6 {
+			var hi = 0
+			for hi + 1 < g.hexVal.Len() {
+				let b = ir.IrHexByteVal(g.hexVal.ByteAt(hi)) * 16 + ir.IrHexByteVal(g.hexVal.ByteAt(hi + 1))
+				em.data.Emit8(b)
+				hi += 2
+			}
+			em.data.Emit8(0)
+		} else if g.initBytes.Len() > 0 {
+			for b in g.initBytes {
+				em.data.bytes.Push(b)
+			}
+			let sz = if g.size > 0 {
+				g.size
+			} else {
+				g.initBytes.Len()
+			}
+			var zi = g.initBytes.Len()
+			for zi < sz {
+				em.data.Emit8(0)
+				zi += 1
+			}
+		} else {
+			let sz = if g.size > 0 { g.size } else { 8 }
+			var zi = 0
+			for zi < sz {
+				em.data.Emit8(0)
+				zi += 1
+			}
+		}
+	}
+
+	// 2b. Emit 32-bit RtTypeDesc globals: [name(4), size(4), ptrCount(4), ptrOffsets(4), traceFuncIdx(4)]
+	for g in prog.globals {
+		if g.isExtern || g.kind != 5 || em.dataAddrs.Has(g.sym) {
+			continue
+		}
+		let nameAddr = JS_DATA_BASE + em.data.Len()
+		var nsi = 0
+		for nsi < g.strVal.Len() {
+			em.data.bytes.Push(g.strVal.ByteAt(nsi))
+			nsi += 1
+		}
+		em.data.Emit8(0)
+		var ptrCount = 0
+		var offsAddr = 0
+		var traceIdx = 0
+		if g.layoutId >= 0 && g.layoutId < prog.layouts.Len() {
+			let lay = prog.layouts[g.layoutId]
+			if lay.descSym == g.sym {
+				ptrCount = lay.gcPtrOffsets.Len()
+				if ptrCount > 0 {
+					em.data.AlignTo(4)
+					offsAddr = JS_DATA_BASE + em.data.Len()
+					for goff in lay.gcPtrOffsets {
+						em.data.Emit32LE(goff)
+					}
+				}
+				if lay.traceSym != "" {
+					traceIdx = em.funcIdxBySym.GetOr(lay.traceSym, 0)
+				}
+			}
+		}
+		em.data.AlignTo(4)
+		let tdAddr = JS_DATA_BASE + em.data.Len()
+		em.dataAddrs.Set(g.sym, tdAddr)
+		em.data.Emit32LE(nameAddr)
+		em.data.Emit32LE(g.size)
+		em.data.Emit32LE(ptrCount)
+		em.data.Emit32LE(offsAddr)
+		em.data.Emit32LE(traceIdx)
+	}
+
+	// 3. Emit vtables: [typeId(8), descPtr(4), methodFuncIdx0(4)...]
+	for vt in prog.vtables {
+		if !em.dataAddrs.Has(vt.sym) {
+			em.data.AlignTo(8)
+			em.dataAddrs.Set(vt.sym, JS_DATA_BASE + em.data.Len())
+			em.data.Emit64LE(ir.IrParseIntDigits(vt.typeIdHex))
+			let dAddr = if vt.targetDescSym != "" {
+				em.dataAddrs.GetOr(vt.targetDescSym, 0)
+			} else {
+				0
+			}
+			em.data.Emit32LE(dAddr)
+			for mSym in vt.methodSyms {
+				let mIdx = if mSym != "" {
+					em.funcIdxBySym.GetOr(mSym, 0)
+				} else {
+					0
+				}
+				em.data.Emit32LE(mIdx)
+			}
+		}
+	}
+
+	// 3b. Optional --hot-update baseline tables & typed AOT wrapper thunks
+	var hotMeta = hot.EmptyBaselineMeta(spec.ShortName())
+	var hotDescAddr: I64 = 0
+	let hotThunkNames: List[String] = []
+	var hotThunkSb = StringBuilder.New()
+	if hotUpdate {
+		let hotFuncNames: Set[String] = []
+		for fn in prog.funcs {
+			if !fn.isBodyLowered || fn.isEntryMain || fn.isNoGC || rtFuncNames.Has(fn.name) {
+				continue
+			}
+			if fn.name.StartsWith("__lin_") || fn.name.StartsWith("lin_hot_") ||
+					fn.name.StartsWith("mod_std_") || fn.name.Contains("mod___hot_rt_") ||
+					fn.name.Contains("mod_core_") {
+				continue
+			}
+			if hotFilePaths.Len() == 0 || hotFilePaths.Has(fn.sourceFile) {
+				hotFuncNames.Add(fn.name)
+			}
+		}
+		hotMeta = hot.BuildBaselineMeta(prog, spec.ShortName(), hotFuncNames)
+		if metaOutPath != "" {
+			let metaDir = manifest.DirOfPath(metaOutPath)
+			if metaDir != "." {
+				_ = natcore.BackFsEnsureDir(metaDir)
+			}
+			if !(match fs.WriteText(metaOutPath, hot.EncodeBaselineMetaJson(hotMeta)) {
+					.Ok(_) => true
+					.Err(_) => false
+				}) {
+				errs.Push(diag.NewDiag(.BE004, "hot-update: failed to write baseline metadata " + metaOutPath))
+				return errs
+			}
+		}
+		em.hotUpdateMode = true
+		for hf in hotMeta.hotFuncs {
+			em.hotFuncIds.Set(hf.name, hf.funcId)
+		}
+		em.data.AlignTo(8)
+		let patchTblAddr = JS_DATA_BASE + em.data.Len()
+		em.hotPatchTableAddr = patchTblAddr
+		let nHot = if hotMeta.hotFuncs.Len() > 0 {
+			hotMeta.hotFuncs.Len()
+		} else {
+			1
+		}
+		var hi = 0
+		for hi < nHot {
+			em.data.Emit64LE(0)
+			hi += 1
+		}
+
+		em.data.AlignTo(8)
+		let abiHashAddr = JS_DATA_BASE + em.data.Len()
+		var ai = 0
+		for ai < hotMeta.abiHash.Len() {
+			em.data.bytes.Push(hotMeta.abiHash.ByteAt(ai))
+			ai += 1
+		}
+		em.data.Emit8(0)
+
+		em.data.AlignTo(8)
+		let aotAddrsAddr = JS_DATA_BASE + em.data.Len()
+		let baseFtblLen = em.funcSymOrder.Len()
+		if hotMeta.aotSyms.Len() == 0 {
+			em.data.Emit64LE(0)
+		} else {
+			for a in hotMeta.aotSyms {
+				if em.funcSigs.Has(a.name) {
+					let afn = em.funcSigs.GetOr(a.name, prog.funcs[0])
+					if !JsIsAgg(afn.retKind) && afn.params.Len() <= 16 {
+						let tIdx = hotThunkNames.Len()
+						let tName = "__ht_" + tIdx.ToString()
+						hotThunkNames.Push(tName)
+						em.data.Emit64LE(baseFtblLen + 1 + tIdx)
+						hotThunkSb.Append("function ")
+						hotThunkSb.Append(tName)
+						hotThunkSb.Append("(")
+						var ti = 0
+						for ti < afn.params.Len() {
+							if ti > 0 {
+								hotThunkSb.Append(",")
+							}
+							hotThunkSb.Append("a")
+							hotThunkSb.Append(ti.ToString())
+							ti += 1
+						}
+						hotThunkSb.Append("){const r=")
+						hotThunkSb.Append(JsIdent(afn.name))
+						hotThunkSb.Append("(")
+						ti = 0
+						for ti < afn.params.Len() {
+							if ti > 0 {
+								hotThunkSb.Append(",")
+							}
+							let prm = afn.params[ti]
+							let pk = if prm.isVar {
+								ir.IrValKind.Ptr
+							} else {
+								prm.kind
+							}
+							let an = "a" + ti.ToString()
+							if JsIsF32(pk) {
+								hotThunkSb.Append("__bits2f32(")
+								hotThunkSb.Append(an)
+								hotThunkSb.Append(")")
+							} else if JsIsFloat(pk) {
+								hotThunkSb.Append("__bits2f64(")
+								hotThunkSb.Append(an)
+								hotThunkSb.Append(")")
+							} else if JsIsBig(pk) {
+								hotThunkSb.Append(JsMaskIntExpr(an, pk))
+							} else {
+								hotThunkSb.Append(JsMaskIntExpr("Number(" + an + ")", pk))
+							}
+							ti += 1
+						}
+						hotThunkSb.Append(");")
+						if JsIsVoid(afn.retKind) {
+							hotThunkSb.Append("return 0n;}\n")
+						} else if JsIsF32(afn.retKind) {
+							hotThunkSb.Append("return __f32bits(r);}\n")
+						} else if JsIsFloat(afn.retKind) {
+							hotThunkSb.Append("return __f64bits(r);}\n")
+						} else if JsIsBig(afn.retKind) {
+							hotThunkSb.Append("return BigInt.asIntN(64,r);}\n")
+						} else {
+							hotThunkSb.Append("return BigInt(r);}\n")
+						}
+					} else {
+						em.data.Emit64LE(0)
+					}
+				} else {
+					em.data.Emit64LE(0)
+				}
+			}
+		}
+
+		em.data.AlignTo(8)
+		let globAddrsAddr = JS_DATA_BASE + em.data.Len()
+		if hotMeta.globals.Len() == 0 {
+			em.data.Emit64LE(0)
+		} else {
+			for g in hotMeta.globals {
+				em.data.Emit64LE(em.dataAddrs.GetOr(g.name, 0))
+			}
+		}
+
+		em.data.AlignTo(8)
+		hotDescAddr = JS_DATA_BASE + em.data.Len()
+		em.data.Emit64LE(abiHashAddr)
+		em.data.Emit64LE(hotMeta.abiHash.Len())
+		em.data.Emit64LE(patchTblAddr)
+		em.data.Emit64LE(hotMeta.hotFuncs.Len())
+		em.data.Emit64LE(aotAddrsAddr)
+		em.data.Emit64LE(hotMeta.aotSyms.Len())
+		em.data.Emit64LE(globAddrsAddr)
+		em.data.Emit64LE(hotMeta.globals.Len())
+	}
+
+	let dataEnd = natcore.NatAlignUp(JS_DATA_BASE + em.data.Len(), 16)
+	let stackTop = natcore.NatAlignUp(dataEnd + 2097152, 16) // 2 MB stack above static data
+	let heapStart = stackTop
+	let initMemBytes = natcore.NatAlignUp(heapStart + 4194304, 65536) // 4 MB initial heap
+
+	var sb = StringBuilder.New()
+	sb.Append("// Generated by Lin Compiler (ES Module JS Backend)\n")
+	sb.Append("let __mem=new ArrayBuffer(")
+	sb.Append(initMemBytes.ToString())
+	sb.Append(");\n")
+	sb.Append("let __dv=new DataView(__mem),__u8=new Uint8Array(__mem);\n")
+	sb.Append("let __sp=")
+	sb.Append(stackTop.ToString())
+	sb.Append(",__heap=")
+	sb.Append(heapStart.ToString())
+	sb.Append(";\n")
+	sb.Append("const __td=new TextDecoder(),__fbuf=new ArrayBuffer(8),__fdv=new DataView(__fbuf);\n")
+	sb.Append("function __grow(need){if(need<=__mem.byteLength)return;let ns=__mem.byteLength;while(ns<need)ns*=2;const nm=new ArrayBuffer(ns);new Uint8Array(nm).set(__u8);__mem=nm;__dv=new DataView(__mem);__u8=new Uint8Array(__mem);}\n")
+	sb.Append("function __lin_wasm_alloc(sz){const n=Math.max(16,(Number(sz)+15)&~15);__grow(__heap+n);const p=__heap;__heap+=n;__u8.fill(0,p,p+n);return p;}\n")
+	sb.Append("function __lin_wasm_memcpy(d,s,n){const dn=Number(d),sn=Number(s),ln=Number(n);if(ln>0)__u8.copyWithin(dn,sn,sn+ln);}\n")
+	sb.Append("function __lin_wasm_memset(d,v,n){const dn=Number(d),ln=Number(n);if(ln>0)__u8.fill(Number(v)&255,dn,dn+ln);}\n")
+	sb.Append("function __lin_wasm_stack_ptr(){return __sp;}\n")
+	sb.Append("function __lin_wasm_stack_top(){return ")
+	sb.Append(stackTop.ToString())
+	sb.Append(";}\n")
+	sb.Append("let __wb=0;\nfunction __lin_wasm_set_gc_wb(v){__wb=Number(v)|0;}\n")
+	sb.Append("let __outBuf='';\n")
+	sb.Append(#"function __lin_wasm_write_stdout(p,l,nl){const s=__td.decode(__u8.subarray(Number(p),Number(p)+Number(l)))+(nl?'\n':'');if(typeof globalThis.__lin_write==='function'){globalThis.__lin_write(s);return;}if(typeof process!=='undefined'&&process.stdout&&process.stdout.write){process.stdout.write(s);}else{__outBuf+=s;const parts=__outBuf.split('\n');__outBuf=parts.pop();for(const line of parts)console.log(line);}}\#n"#)
+	sb.Append("function __lin_wasm_proc_exit(c){if(typeof process!=='undefined'&&process.exit){process.exit(Number(c));}throw new Error('lin exit '+c);}\n")
+	sb.Append("function __lin_wasm_clock_nanos(){if(typeof process!=='undefined'&&process.hrtime&&process.hrtime.bigint)return process.hrtime.bigint();return BigInt(Math.floor((typeof performance!=='undefined'?performance.now():Date.now())*1e6));}\n")
+	sb.Append("function __wasm_wall_clock_nanos(){return BigInt(Date.now())*1000000n;}\n")
+	sb.Append("function __wasm_random_bytes(ptr,len){const p=Number(ptr),n=Number(len);if(!Number.isFinite(p)||!Number.isFinite(n)||p<0||n<0||p+n>__u8.length)return -1;if(n===0)return 0;const c=globalThis.crypto;if(!c||typeof c.getRandomValues!=='function')return -1;for(let o=0;o<n;){const k=Math.min(65536,n-o);c.getRandomValues(__u8.subarray(p+o,p+o+k));o+=k;}return 0;}\n")
+	sb.Append("let __recDepth=0;\n")
+	sb.Append("function __LinPanic(p,l){this.p=Number(p);this.l=BigInt.asIntN(64,BigInt(l));}\n")
+	sb.Append("function __js_panic(p){const l=__ld64s(p+8),d=__ld32u(p);let cp=0;if(l>0n&&d!==0){cp=__lin_wasm_alloc(Number(l)+1);__lin_wasm_memcpy(cp,d,Number(l));}throw new __LinPanic(cp,l);}\n")
+	sb.Append("function __lin_wasm_trap(){if(__recDepth>0)throw new __LinPanic(0,0n);throw new Error('lin runtime trap');}\n")
+	sb.Append("function __div(a,b){if(b===0n)__lin_wasm_trap();return a/b;}\n")
+	sb.Append("function __mod(a,b){if(b===0n)__lin_wasm_trap();return a%b;}\n")
+	sb.Append("function __div32(a,b){if(b===0)__lin_wasm_trap();return Math.trunc(a/b);}\n")
+	sb.Append("function __mod32(a,b){if(b===0)__lin_wasm_trap();return a%b;}\n")
+	sb.Append("function __f2i(x){if(!Number.isFinite(x))return 0n;return BigInt(Math.trunc(x));}\n")
+	sb.Append("function __bits2f32(b){__fdv.setUint32(0,Number(BigInt.asUintN(32,b)),true);return __fdv.getFloat32(0,true);}\n")
+	sb.Append("function __bits2f64(b){__fdv.setBigUint64(0,BigInt.asUintN(64,b),true);return __fdv.getFloat64(0,true);}\n")
+	sb.Append("function __f32bits(f){__fdv.setFloat32(0,f,true);return BigInt(__fdv.getUint32(0,true));}\n")
+	sb.Append("function __f64bits(f){__fdv.setFloat64(0,f,true);return __fdv.getBigInt64(0,true);}\n")
+	sb.Append("function __ld8s(a){return __dv.getInt8(Number(a));}\n")
+	sb.Append("function __ld8u(a){return __u8[Number(a)];}\n")
+	sb.Append("function __ld16s(a){return __dv.getInt16(Number(a),true);}\n")
+	sb.Append("function __ld16u(a){return __dv.getUint16(Number(a),true);}\n")
+	sb.Append("function __ld32s(a){return __dv.getInt32(Number(a),true);}\n")
+	sb.Append("function __ld32u(a){return __dv.getUint32(Number(a),true);}\n")
+	sb.Append("function __ld64s(a){return __dv.getBigInt64(Number(a),true);}\n")
+	sb.Append("function __ld64u(a){return __dv.getBigUint64(Number(a),true);}\n")
+	sb.Append("function __ldf32(a){return __dv.getFloat32(Number(a),true);}\n")
+	sb.Append("function __ldf64(a){return __dv.getFloat64(Number(a),true);}\n")
+	sb.Append("function __st8(a,v){__u8[Number(a)]=(v)&255;}\n")
+	sb.Append("function __st16(a,v){__dv.setUint16(Number(a),v,true);}\n")
+	sb.Append("function __st32(a,v){__dv.setUint32(Number(a),v,true);}\n")
+	sb.Append("function __st64(a,v){__dv.setBigUint64(Number(a),BigInt.asUintN(64,v),true);}\n")
+	sb.Append("function __stf32(a,v){__dv.setFloat32(Number(a),v,true);}\n")
+	sb.Append("function __stf64(a,v){__dv.setFloat64(Number(a),v,true);}\n")
+	sb.Append("function __dynIs(dv,id){const vt=__ld32u(dv+4);return vt!==0&&__ld64s(vt)===id?1:0;}\n")
+	sb.Append("function __dynCast(dv,id){const vt=__ld32u(dv+4);return vt!==0&&__ld64s(vt)===id?__ld32u(dv):0;}\n")
+
+	// Emit static data hex loader
+	if em.data.Len() > 0 {
+		sb.Append("{const h=\"")
+		sb.Append(JsHexStr(em.data.bytes))
+		sb.Append("\";for(let i=0,o=")
+		sb.Append(JS_DATA_BASE.ToString())
+		sb.Append(";i<h.length;i+=2,o++)__u8[o]=parseInt(h.slice(i,i+2),16);}\n")
+	}
+
+	// Emit all defined functions
+	em.smEnabled = prog.session.jsSourceMap
+	if em.smEnabled {
+		let preStr = sb.Build()
+		em.curJsLine = JsCountNewlines(preStr)
+		sb = StringBuilder.New()
+		sb.Append(preStr)
+	}
+	for fn in prog.funcs {
+		if !fn.isBodyLowered {
+			continue
+		}
+		if em.smEnabled {
+			var fnSb = StringBuilder.New()
+			em.EmitIrFunc(var fnSb, fn)
+			let fnText = fnSb.Build()
+			if fn.sourceFile == "" {
+				em.curJsLine += JsCountNewlines(fnText)
+			}
+			sb.Append(fnText)
+		} else {
+			em.EmitIrFunc(var sb, fn)
+		}
+	}
+
+	// Emit indirect function table
+	if hotThunkNames.Len() > 0 {
+		sb.Append(hotThunkSb.Build())
+	}
+	sb.Append("const __ftbl=[null")
+	for sym in em.funcSymOrder {
+		sb.Append(",")
+		sb.Append(JsIdent(sym))
+	}
+	for tn in hotThunkNames {
+		sb.Append(",")
+		sb.Append(tn)
+	}
+	sb.Append("];\n")
+	if em.definedSyms.Has("__lin_rt_init_globals") {
+		sb.Append(JsIdent("__lin_rt_init_globals"))
+		sb.Append("();\n")
+	}
+	if em.definedSyms.Has("__lin_user_init_globals") {
+		sb.Append(JsIdent("__lin_user_init_globals"))
+		sb.Append("();\n")
+	}
+	if em.definedSyms.Has("__lin_user_tls_init") {
+		sb.Append(JsIdent("__lin_user_tls_init"))
+		sb.Append("();\n")
+	}
+	if hotUpdate && em.definedSyms.Has("lin_hot_register_baseline_desc") {
+		sb.Append(JsIdent("lin_hot_register_baseline_desc"))
+		sb.Append("(")
+		sb.Append(hotDescAddr.ToString())
+		sb.Append(");\n")
+	}
+
+	// ES Module exports
+	sb.Append("export { __mem as memory, __u8 as u8, __dv as dv, __lin_wasm_alloc as alloc")
+	for exp in exportFuncs {
+		sb.Append(", ")
+		sb.Append(JsIdent(exp))
+		sb.Append(" as ")
+		sb.Append(exp)
+	}
+	if entrySym != "" {
+		sb.Append(", ")
+		sb.Append(JsIdent(entrySym))
+		sb.Append(" as main")
+	}
+	sb.Append(" };\n")
+
+	// Auto-run entry main when executed as a standalone script
+	if entrySym != "" {
+		sb.Append("const __rc=")
+		sb.Append(JsIdent(entrySym))
+		sb.Append("();\n")
+		sb.Append("if(typeof process!=='undefined'&&((typeof __rc==='bigint'&&__rc!==0n)||(typeof __rc==='number'&&__rc!==0)))process.exitCode=Number(__rc);\n")
+	}
+
+	if em.smEnabled {
+		let mapPath = outJs + ".map"
+		sb.Append("//# sourceMappingURL=")
+		sb.Append(JsBaseName(mapPath))
+		sb.Append("\n")
+		let outDirSm = manifest.DirOfPath(mapPath)
+		if outDirSm != "." {
+			_ = natcore.BackFsEnsureDir(outDirSm)
+		}
+		if !(match fs.WriteText(mapPath, em.sm.BuildJson(outJs)) {
+				.Ok(_) => true
+				.Err(_) => false
+			}) {
+			errs.Push(diag.NewDiag(.BE004, "js: failed to write " + mapPath))
+		}
+	}
+	if em.errors.Len() > 0 {
+		for e in em.errors {
+			errs.Push(e)
+		}
+		return errs
+	}
+	let outDir = manifest.DirOfPath(outJs)
+	if outDir != "." {
+		_ = natcore.BackFsEnsureDir(outDir)
+	}
+	if !(match fs.WriteText(outJs, sb.Build()) {
+			.Ok(_) => true
+			.Err(_) => false
+		}) {
+		errs.Push(diag.NewDiag(.BE004, "js: failed to write " + outJs))
+	}
+	errs
+}

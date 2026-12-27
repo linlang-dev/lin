@@ -1,0 +1,644 @@
+@file:When(BuildTarget.HAS_THREADS)
+
+import diag
+import std.fs
+import syntax
+import ir
+import manifest
+import backend.natcore
+
+fun CmParseInterruptSlot(vec: String) -> I64 {
+	if vec == "NMI" || vec == "nmi" {
+		return 2
+	}
+	if vec == "HardFault" || vec == "hardfault" {
+		return 3
+	}
+	if vec == "MemManage" || vec == "memmanage" {
+		return 4
+	}
+	if vec == "BusFault" || vec == "busfault" {
+		return 5
+	}
+	if vec == "UsageFault" || vec == "usagefault" {
+		return 6
+	}
+	if vec == "SVCall" || vec == "svcall" {
+		return 11
+	}
+	if vec == "DebugMon" || vec == "debugmon" {
+		return 12
+	}
+	if vec == "PendSV" || vec == "pendsv" {
+		return 14
+	}
+	if vec == "SysTick" || vec == "systick" {
+		return 15
+	}
+	if vec.StartsWith("IRQ") || vec.StartsWith("irq") {
+		let numStr = vec.Slice(3, vec.Len())
+		var n: I64 = 0
+		var i = 0
+		for i < numStr.Len() {
+			let b = numStr.ByteAt(i)
+			if b < b'0' || b > b'9' {
+				return -1
+			}
+			n = n * 10 + (b - b'0') as I64
+			i += 1
+		}
+		if numStr.Len() > 0 {
+			return 16 + n
+		}
+		return -1
+	}
+	var n: I64 = 0
+	var i = 0
+	for i < vec.Len() {
+		let b = vec.ByteAt(i)
+		if b < b'0' || b > b'9' {
+			return -1
+		}
+		n = n * 10 + (b - b'0') as I64
+		i += 1
+	}
+	if vec.Len() > 0 && n >= 2 {
+		return n
+	}
+	-1
+}
+
+/// Compiles bare-metal Lin AST to ARM Cortex-M (Thumb-2) ELF32 (`.elf`) + raw `.bin` + Intel HEX (`.hex`).
+pub fun CompileNativeCortexM(
+	files: List[syntax.FileNode],
+	outElf: String,
+	mem: natcore.CortexMMemLayout,
+) -> List[diag.Diagnostic] {
+	CompileNativeCortexMWithSession(files, outElf, mem, ir.NewCompileSessionForTarget("none", "thumbv7em"))
+}
+
+pub fun CompileNativeCortexMWithSession(
+	files: List[syntax.FileNode],
+	outElf: String,
+	mem: natcore.CortexMMemLayout,
+	sess: ^ir.CompileSession,
+) -> List[diag.Diagnostic] {
+	let errs: List[diag.Diagnostic] = []
+	let effFiles: List[syntax.FileNode] = []
+	for f in files {
+		effFiles.Push(f)
+	}
+	if sess.bareSoftFloat {
+		effFiles.Push(natcore.ParseBareSoftFloatFile())
+	}
+	let prog = ir.LowerProgramToIRWithSession(effFiles, false, false, "", true, sess.WithTarget("none", "thumbv7em"))
+	if prog.errors.Len() > 0 {
+		for e in prog.errors {
+			errs.Push(e)
+		}
+		return errs
+	}
+
+	// Layout globals into .rodata (Flash) and .data/.bss (RAM)
+	var rdata = natcore.NatBuf.New()
+	var data = natcore.NatBuf.New()
+	let rdataAddrs: Map[String, I64] = [:]
+	let dataAddrs: Map[String, I64] = [:]
+	let rdataSizes: Map[String, I64] = [:]
+	let dataSizes: Map[String, I64] = [:]
+
+	let bssAddrs: Map[String, I64] = [:]
+	let bssSizes: Map[String, I64] = [:]
+	var bssLen: I64 = 0
+	for g in prog.globals {
+		if g.isExtern || g.kind == 5 {
+			continue
+		}
+		if g.kind == 1 {
+			if !rdataAddrs.Has(g.sym) {
+				rdata.AlignTo(4, 0)
+				let rawOff = rdata.Len()
+				rdata.EmitCStr(g.strVal)
+				rdata.AlignTo(4, 0)
+				rdataAddrs.Set(g.sym, rawOff)
+				rdataSizes.Set(g.sym, g.strVal.Len() + 1)
+			}
+		} else if g.kind == 6 {
+			if !rdataAddrs.Has(g.sym) {
+				let raw = natcore.BareDecodeHexBytes(g.hexVal)
+				rdataAddrs.Set(g.sym, rdata.Len())
+				rdataSizes.Set(g.sym, if raw.Len() > 0 { raw.Len() } else { 1 })
+				for b in raw {
+					rdata.bytes.Push(b)
+				}
+				rdata.Emit8(0)
+				rdata.AlignTo(4, 0)
+			}
+		} else if g.section == ".rodata" {
+			let a = if g.align > 4 { g.align } else { 4 }
+			rdata.AlignTo(a, 0)
+			rdataAddrs.Set(g.sym, rdata.Len())
+			let sz = if g.size > 0 { g.size } else { 4 }
+			rdataSizes.Set(g.sym, sz)
+			if g.initBytes.Len() > 0 {
+				for b in g.initBytes {
+					rdata.bytes.Push(b)
+				}
+				if g.initBytes.Len() < sz {
+					rdata.EmitZeros(sz - g.initBytes.Len())
+				}
+			} else {
+				rdata.EmitZeros(sz)
+			}
+		} else if g.initBytes.Len() > 0 {
+			let a = if g.align > 4 { g.align } else { 4 }
+			data.AlignTo(a, 0)
+			dataAddrs.Set(g.sym, data.Len())
+			let sz = if g.size > 0 { g.size } else { 4 }
+			dataSizes.Set(g.sym, sz)
+			for b in g.initBytes {
+				data.bytes.Push(b)
+			}
+			if g.initBytes.Len() < sz {
+				data.EmitZeros(sz - g.initBytes.Len())
+			}
+		} else {
+			let a = if g.align > 4 { g.align } else { 4 }
+			bssLen = natcore.NatAlignUp(bssLen, a)
+			bssAddrs.Set(g.sym, bssLen)
+			let sz = if g.size > 0 { g.size } else { 4 }
+			bssSizes.Set(g.sym, sz)
+			bssLen += sz
+		}
+	}
+
+	var entrySym = ""
+	var hasRtInit = false
+	var hasUserInit = false
+	let irqSlots: Map[I64, String] = [:]
+	var maxIrqSlot: I64 = -1
+	for fn in prog.funcs {
+		if fn.isBodyLowered && fn.isEntryMain {
+			entrySym = fn.name
+		}
+		if fn.name == "__lin_rt_init_globals" {
+			hasRtInit = true
+		}
+		if fn.name == "__lin_user_init_globals" {
+			hasUserInit = true
+		}
+		if fn.isBodyLowered && fn.interruptVec != "" {
+			let slot = CmParseInterruptSlot(fn.interruptVec)
+			if slot < 2 || slot > 255 {
+				errs.Push(diag.NewDiag(
+					.BE006,
+					"native_cortexm: invalid @Interrupt vector '" + fn.interruptVec + "' on " + fn.name,
+				))
+			} else {
+				irqSlots.Set(slot, fn.name)
+				if slot > maxIrqSlot {
+					maxIrqSlot = slot
+				}
+			}
+		}
+	}
+	var hasUserStart = false
+	for fn in prog.funcs {
+		if fn.isBodyLowered && fn.isExport && fn.name == "_start" {
+			hasUserStart = true
+		}
+	}
+	if errs.Len() > 0 {
+		return errs
+	}
+	if entrySym == "" && !hasUserStart {
+		errs.Push(diag.NewDiag(.BE005, "native_cortexm: missing entry function Main()"))
+		return errs
+	}
+
+	var assem = CmAsm.New()
+	let vecCount = if maxIrqSlot >= 2 {
+		if maxIrqSlot + 1 > 16 {
+			maxIrqSlot + 1
+		} else {
+			16
+		}
+	} else {
+		2
+	}
+	// Cortex-M Vector Table (at flashOrigin + 0):
+	// [0] Initial MSP = ramOrigin + ramSize
+	// [1] Reset_Handler (Thumb bit 0 set)
+	// [2..vecCount-1] System exceptions & IRQs when @Interrupt handlers are present
+	assem.code.Emit32LE(mem.ramOrigin + mem.ramSize & ~7)
+	let resetVecPatch = assem.Pos()
+	var vi = 1
+	for vi < vecCount {
+		assem.code.Emit32LE(0)
+		vi += 1
+	}
+
+	let reachable = natcore.ComputeBareReachableFuncs(prog)
+	let ramfuncSet: Map[String, Bool] = [:]
+	for fn in prog.funcs {
+		if fn.isBodyLowered && reachable.Has(fn.name) && fn.section == ".ramfunc" {
+			ramfuncSet.Set(fn.name, true)
+		}
+	}
+	let needDataCopy = data.Len() > 0 || ramfuncSet.Len() > 0
+
+	// Reset_Handler: enable VFP (unless --soft-float), copy .data/.bss/.ramfunc, run global init, call Main
+	var resetOff = assem.Pos()
+	if !hasUserStart {
+		assem.DefineLabel("_start")
+		if !sess.bareSoftFloat {
+			assem.LoadImm32(0, 0xE000ED88)
+			assem.LdrW(1, 0, 0)
+			assem.LoadImm32(2, 0x00F00000)
+			assem.OrrW(1, 1, 2)
+			assem.StrW(1, 0, 0)
+			assem.Emit32(0xF3BF, 0x8F4F) // dsb
+			assem.Emit32(0xF3BF, 0x8F6F) // isb
+		}
+		if needDataCopy {
+			assem.LoadImm32(0, mem.ramOrigin)
+			assem.LoadSymAddr(1, "__lin_data_lma", 7)
+			assem.LoadSymAddr(2, "__lin_data_len", 9)
+			assem.LoadImm32(4, 1)
+			assem.LoadImm32(5, 0)
+			assem.DefineLabel("__cm_copy_data_loop")
+			assem.Cmp(2, 5)
+			assem.BccW(0, "__cm_copy_data_done") // BEQ
+			assem.LdrbW(3, 1, 0)
+			assem.StrbW(3, 0, 0)
+			assem.AddW(0, 0, 4)
+			assem.AddW(1, 1, 4)
+			assem.SubW(2, 2, 4)
+			assem.BW("__cm_copy_data_loop")
+			assem.DefineLabel("__cm_copy_data_done")
+		}
+		if bssLen > 0 {
+			assem.LoadSymAddr(0, "__lin_bss_start", 10)
+			assem.LoadImm32(2, bssLen)
+			assem.LoadImm32(4, 1)
+			assem.LoadImm32(5, 0)
+			assem.DefineLabel("__cm_zero_bss_loop")
+			assem.Cmp(2, 5)
+			assem.BccW(0, "__cm_zero_bss_done") // BEQ
+			assem.StrbW(5, 0, 0)
+			assem.AddW(0, 0, 4)
+			assem.SubW(2, 2, 4)
+			assem.BW("__cm_zero_bss_loop")
+			assem.DefineLabel("__cm_zero_bss_done")
+		}
+		if hasRtInit {
+			assem.Bl("__lin_rt_init_globals")
+		}
+		if hasUserInit {
+			assem.Bl("__lin_user_init_globals")
+		}
+		assem.Bl(entrySym)
+		assem.Emit16(0xE7FE) // b . (clean halt on return from Main without HardFault lockup)
+	}
+
+	// Built-in bare-metal runtime helpers: lin_panic, lin_str_len, lin_str_byte_at
+	assem.DefineLabel("lin_panic")
+	if prog.panicHandlerSym != "" {
+		assem.Push(0x110) // PUSH {r4, lr}
+		assem.Bl(prog.panicHandlerSym)
+		assem.Pop(0x110)
+	}
+	assem.Bkpt()
+	assem.Emit16(0xE7FE)
+
+	assem.DefineLabel("lin_str_len")
+	assem.LdrW(1, 0, 12)
+	assem.LdrW(0, 0, 8)
+	assem.Emit16(0x4770) // BX LR
+
+	assem.DefineLabel("lin_str_byte_at")
+	assem.LdrW(2, 0, 0)
+	assem.AddW(2, 2, 1)
+	assem.LdrbW(0, 2, 0)
+	assem.Emit16(0x4770) // BX LR
+
+	assem.DefineLabel("lin_str_as_raw_ptr")
+	assem.LdrW(0, 0, 0)
+	assem.Emit16(0x4770) // BX LR
+
+	// lin_list_check_bounds(idx: r0..r1, len: r2..r3)
+	assem.DefineLabel("lin_list_check_bounds")
+	assem.LoadImm32(12, 0)
+	assem.CmpW(1, 12)
+	assem.BccW(1, "__cm_cb_trap") // BNE
+	assem.Cmp(0, 2)
+	assem.BccW(3, "__cm_cb_ok") // BCC (unsigned <)
+	assem.DefineLabel("__cm_cb_trap")
+	assem.Bkpt()
+	assem.DefineLabel("__cm_cb_ok")
+	assem.Emit16(0x4770) // BX LR
+
+	if natcore.BareUsesHelpers64(prog, reachable) {
+		CmEmitHelpers64(var assem)
+	}
+
+	var defHandlerOff = -1
+	if vecCount > 2 {
+		defHandlerOff = assem.Pos()
+		assem.DefineLabel("Default_Handler")
+		assem.Emit16(0xE7FE) // b .
+	}
+
+	let fnStarts: Map[String, I64] = [:]
+	let fnSizes: Map[String, I64] = [:]
+	let dbgFuncs: List[natcore.BareDebugFunc] = []
+	let fnStats: List[natcore.BareFuncStat] = []
+	let ramFuncs: List[^ir.IrFunc] = []
+	for fn in prog.funcs {
+		if !fn.isBodyLowered || !reachable.Has(fn.name) {
+			continue
+		}
+		if ramfuncSet.Has(fn.name) {
+			ramFuncs.Push(fn)
+			continue
+		}
+		let fStart = assem.Pos()
+		let fLines: List[natcore.BareLineEntry] = []
+		let fStack = CmEmitFunc(var assem, fn, prog, rdataAddrs, ramfuncSet, false, fLines, errs)
+		let fEnd = assem.Pos()
+		fnStarts.Set(fn.name, fStart)
+		fnSizes.Set(fn.name, fEnd - fStart)
+		dbgFuncs.Push(natcore.BareDebugFunc{
+			name: fn.name
+			file: fn.sourceFile
+			line: fn.sourceLine
+			startOff: fStart
+			endOff: fEnd
+			lines: fLines
+		})
+		fnStats.Push(natcore.BareFuncStat{
+			name: fn.name
+			codeSize: fEnd - fStart
+			frameSize: fStack
+			isIrq: fn.interruptVec != ""
+		})
+	}
+
+	let textSz = assem.Pos()
+	let rodataOffInFlash = natcore.NatAlignUp(textSz, 16)
+	let rodataVA = mem.flashOrigin + rodataOffInFlash
+	let dataLmaOffInFlash = natcore.NatAlignUp(rodataOffInFlash + rdata.Len(), 16)
+	let dataLmaVA = mem.flashOrigin + dataLmaOffInFlash
+	let dataVA = mem.ramOrigin
+
+	// Emit @Section(".ramfunc") functions directly into RAM .data (copied from Flash LMA on boot)
+	for rfn in ramFuncs {
+		var rfAsm = CmAsm.New()
+		let dummyLines: List[natcore.BareLineEntry] = []
+		let rfStack = CmEmitFunc(var rfAsm, rfn, prog, rdataAddrs, ramfuncSet, true, dummyLines, errs)
+		data.AlignTo(4, 0)
+		let rfDataOff = data.Len()
+		dataAddrs.Set(rfn.name, rfDataOff)
+		dataSizes.Set(rfn.name, rfAsm.Pos())
+		// Copy Flash labels into rfAsm so PatchAll can resolve Flash targets
+		for k, v in assem.labels {
+			if !rfAsm.labels.Has(k) {
+				rfAsm.labels.Set(k, v)
+			}
+		}
+		rfAsm.PatchAll(mem.flashOrigin, rodataVA, dataVA, dataLmaVA, data.Len(), rdataAddrs, dataAddrs, errs)
+		for b in rfAsm.code.bytes {
+			data.bytes.Push(b)
+		}
+		fnStats.Push(natcore.BareFuncStat{
+			name: rfn.name + " [.ramfunc]"
+			codeSize: rfAsm.Pos()
+			frameSize: rfStack
+			isIrq: rfn.interruptVec != ""
+		})
+	}
+
+	if data.Len() > 0 && bssLen > 0 {
+		data.AlignTo(8, 0)
+	}
+	let bssBaseOff = data.Len()
+	for bsym, boff in bssAddrs {
+		dataAddrs.Set(bsym, bssBaseOff + boff)
+	}
+
+	if hasUserStart {
+		resetOff = fnStarts.GetOr("_start", resetOff)
+	}
+	assem.code.Patch32LE(resetVecPatch, mem.flashOrigin + resetOff | 1)
+	if vecCount > 2 {
+		var slot = 2
+		for slot < vecCount {
+			var targetOff = defHandlerOff
+			if irqSlots.Has(slot) {
+				let sym = irqSlots.GetOr(slot, "")
+				if ramfuncSet.Has(sym) && dataAddrs.Has(sym) {
+					assem.code.Patch32LE(slot * 4, dataVA + dataAddrs.GetOr(sym, 0) | 1)
+					slot += 1
+					continue
+				}
+				if assem.labels.Has(sym) {
+					targetOff = assem.labels.GetOr(sym, defHandlerOff)
+				}
+			}
+			assem.code.Patch32LE(slot * 4, mem.flashOrigin + targetOff | 1)
+			slot += 1
+		}
+	}
+	assem.PatchAll(mem.flashOrigin, rodataVA, dataVA, dataLmaVA, data.Len(), rdataAddrs, dataAddrs, errs)
+	if errs.Len() > 0 {
+		return errs
+	}
+
+	let flashUsed = if data.Len() > 0 {
+		dataLmaOffInFlash + data.Len()
+	} else {
+		rodataOffInFlash + rdata.Len()
+	}
+	let ramUsed = data.Len() + bssLen
+	if mem.flashSize > 0 && flashUsed > mem.flashSize {
+		errs.Push(diag.NewDiag(
+			.BE007,
+			"native_cortexm: Flash overflow (" + flashUsed.ToString() + " bytes > " +
+				mem.flashSize.ToString() + " bytes)",
+		))
+		return errs
+	}
+	if mem.ramSize > 0 && ramUsed > mem.ramSize {
+		errs.Push(diag.NewDiag(
+			.BE007,
+			"native_cortexm: RAM overflow (" + ramUsed.ToString() + " bytes > " + mem.ramSize.ToString() + " bytes)",
+		))
+		return errs
+	}
+
+	ir.SetBareSizeStats(sess, flashUsed, mem.flashSize, ramUsed, mem.ramSize)
+	ir.SetBareDetailReport(sess, natcore.FormatBareDetailReport(
+		"thumbv7em",
+		flashUsed,
+		mem.flashSize,
+		ramUsed,
+		mem.ramSize,
+		textSz,
+		rdata.Len(),
+		data.Len(),
+		bssLen,
+		fnStats,
+	))
+
+	// Build symbol list for .symtab
+	let weakSyms = natcore.CollectBareWeakSyms(prog)
+	let syms: List[natcore.BareSym] = []
+	if !hasUserStart {
+		syms.Push(natcore.BareSym{
+			name: "_start"
+			addr: mem.flashOrigin + resetOff | 1
+			size: 0
+			shndx: 1
+			isFunc: true
+		})
+	}
+	if defHandlerOff >= 0 {
+		syms.Push(natcore.BareSym{
+			name: "Default_Handler"
+			addr: mem.flashOrigin + defHandlerOff | 1
+			size: 2
+			shndx: 1
+			isFunc: true
+			isWeak: true
+		})
+	}
+	for fname, foff in fnStarts {
+		syms.Push(natcore.BareSym{
+			name: fname
+			addr: mem.flashOrigin + foff | 1
+			size: fnSizes.GetOr(fname, 0)
+			shndx: 1
+			isFunc: true
+			isWeak: weakSyms.Has(fname)
+		})
+	}
+	for gsym, goff in rdataAddrs {
+		syms.Push(natcore.BareSym{
+			name: gsym
+			addr: rodataVA + goff
+			size: rdataSizes.GetOr(gsym, 0)
+			shndx: 2
+			isFunc: false
+			isWeak: weakSyms.Has(gsym)
+		})
+	}
+	for gsym, goff in dataAddrs {
+		if bssAddrs.Has(gsym) {
+			syms.Push(natcore.BareSym{
+				name: gsym
+				addr: dataVA + goff
+				size: bssSizes.GetOr(gsym, 0)
+				shndx: 7
+				isFunc: false
+				isWeak: weakSyms.Has(gsym)
+			})
+		} else {
+			syms.Push(natcore.BareSym{
+				name: gsym
+				addr: dataVA + goff
+				size: dataSizes.GetOr(gsym, 0)
+				shndx: 3
+				isFunc: false
+				isWeak: weakSyms.Has(gsym)
+			})
+		}
+	}
+
+	// Combine raw flash image (.text + .rodata + .data LMA)
+	var flashImg = natcore.NatBuf.New()
+	for b in assem.code.bytes {
+		flashImg.bytes.Push(b)
+	}
+	for flashImg.Len() < rodataOffInFlash {
+		flashImg.Emit8(0)
+	}
+	for b in rdata.bytes {
+		flashImg.bytes.Push(b)
+	}
+	if data.Len() > 0 {
+		for flashImg.Len() < dataLmaOffInFlash {
+			flashImg.Emit8(0)
+		}
+		for b in data.bytes {
+			flashImg.bytes.Push(b)
+		}
+	}
+
+	let outDir = manifest.DirOfPath(outElf)
+	if outDir != "." {
+		_ = fs.EnsureDir(outDir)
+	}
+
+	if outElf.EndsWith(".hex") {
+		let hexText = natcore.EmitIntelHex(mem.flashOrigin, flashImg.bytes)
+		if !(match fs.WriteText(outElf, hexText) {
+				.Ok(_) => true
+				.Err(_) => false
+			}) {
+			errs.Push(diag.NewDiag(.BE004, "native_cortexm: failed to write " + outElf))
+		}
+		return errs
+	}
+	if outElf.EndsWith(".uf2") {
+		let uf2Bytes = natcore.EmitUf2(mem.flashOrigin, 0x57755A57, flashImg.bytes)
+		if !(match fs.WriteBytes(outElf, uf2Bytes.AsSlice()) {
+				.Ok(_) => true
+				.Err(_) => false
+			}) {
+			errs.Push(diag.NewDiag(.BE004, "native_cortexm: failed to write " + outElf))
+		}
+		return errs
+	}
+	if outElf.EndsWith(".bin") {
+		if !(match fs.WriteBytes(outElf, flashImg.bytes.AsSlice()) {
+				.Ok(_) => true
+				.Err(_) => false
+			}) {
+			errs.Push(diag.NewDiag(.BE004, "native_cortexm: failed to write " + outElf))
+		}
+		return errs
+	}
+
+	let dbgLine = natcore.BuildBareDebugLine(dbgFuncs, mem.flashOrigin, false)
+	let elfBytes = natcore.BuildBareElf32(
+		40,
+		0x05000000,
+		mem.flashOrigin + resetOff | 1,
+		mem.flashOrigin,
+		assem.code.bytes,
+		rodataOffInFlash,
+		rdata.bytes,
+		dataVA,
+		dataLmaVA,
+		data.bytes,
+		bssLen,
+		syms,
+		dbgLine,
+	)
+	if !(match fs.WriteBytes(outElf, elfBytes.AsSlice()) {
+			.Ok(_) => true
+			.Err(_) => false
+		}) {
+		errs.Push(diag.NewDiag(.BE004, "native_cortexm: failed to write " + outElf))
+		return errs
+	}
+	// Also emit raw `.bin` and Intel HEX `.hex` firmware alongside `.elf`
+	let stem = if outElf.EndsWith(".elf") {
+		outElf.Slice(0, outElf.Len() - 4)
+	} else {
+		outElf
+	}
+	_ = fs.WriteBytes(stem + ".bin", flashImg.bytes.AsSlice())
+	_ = fs.WriteText(stem + ".hex", natcore.EmitIntelHex(mem.flashOrigin, flashImg.bytes))
+	errs
+}

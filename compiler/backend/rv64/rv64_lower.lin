@@ -1,0 +1,1713 @@
+@file:When(BuildTarget.HAS_THREADS)
+
+import diag
+import std.fs
+import ir
+import dwarf
+import backend.natcore
+
+def Rv64Linker {
+	pub fun EmitIrFunc(var self, fn: ^ir.IrFunc, prog: ^ir.IrProgram) {
+		let startOff = self.assem.Pos()
+		self.fnAddrs.Set(fn.name, startOff)
+		self.definedSyms.Add(fn.name)
+		if fn.isWeak {
+			self.weakSyms.Add(fn.name)
+		} else {
+			_ = self.weakSyms.Delete(fn.name)
+		}
+		self.assem.DefineLabel(fn.name)
+
+		let isSret = Rv64IsAgg(fn.retKind)
+		var localOff = 0
+		var sretOff = 0
+		if isSret {
+			localOff += 8
+			sretOff = -localOff
+		}
+
+		// Compute vreg and local-slot liveness intervals so dead slots & callee-saved GPRs can be reused safely
+		let gcPtrOffs: List[I64] = []
+		let gcAggs: List[natcore.NatStackAggItem] = []
+		let gcAggSizes: List[I64] = []
+		let nv = fn.vregs.Len()
+		let nSlots = fn.slots.Len()
+		let lv = natcore.NatComputeFuncLiveness(fn, true, true)
+		let vStarts = lv.vStarts
+		let vEnds = lv.vEnds
+		let slotUsed = lv.slotUsed
+		let slotStarts = lv.slotStarts
+		let slotEnds = lv.slotEnds
+		let slotFullLife = lv.slotFullLife
+		let backStarts = lv.backStarts
+		let backEnds = lv.backEnds
+		let blkStartPos = lv.blkStartPos
+		let blkEndPos = lv.blkEndPos
+		var vi0 = 0
+
+		// Allocate active local slots (negative offsets from fp = s0 = x8) with GC-safe liveness reuse
+		let slotOffs: List[I64] = []
+		let slotRegisterGc: List[Bool] = []
+		let slotIntervals: List[natcore.NatSlotInterval] = []
+		var ssi = 0
+		for ssi < nSlots {
+			slotOffs.Push(0)
+			slotRegisterGc.Push(false)
+			if slotUsed[ssi] {
+				if slotFullLife[ssi] || slotStarts[ssi] < 0 {
+					let sl = fn.slots[ssi]
+					let sz = if sl.size <= 8 {
+						8
+					} else {
+						natcore.NatAlignUp(sl.size, 8)
+					}
+					let al = if sl.align > 8 { sl.align } else { 8 }
+					localOff = natcore.NatAlignUp(localOff + sz, al)
+					slotOffs[ssi] = -localOff
+					slotRegisterGc[ssi] = true
+				} else {
+					slotIntervals.Push(natcore.NatSlotInterval{ sid: ssi; startPos: slotStarts[ssi]; endPos: slotEnds[ssi] })
+				}
+			}
+			ssi += 1
+		}
+		let nSIv = slotIntervals.Len()
+		var sgap = nSIv / 2
+		for sgap > 0 {
+			var si2 = sgap
+			for si2 < nSIv {
+				let cur = slotIntervals[si2]
+				var sj2 = si2
+				for sj2 >= sgap && slotIntervals[sj2 - sgap].startPos > cur.startPos {
+					slotIntervals[sj2] = slotIntervals[sj2 - sgap]
+					sj2 -= sgap
+				}
+				slotIntervals[sj2] = cur
+				si2 += 1
+			}
+			sgap = sgap / 2
+		}
+		if backStarts.Len() > 0 && nSIv > 0 {
+			var schanged = true
+			for schanged {
+				schanged = false
+				var bi = 0
+				for bi < backStarts.Len() {
+					let loopStart = backStarts[bi]
+					let loopEnd = backEnds[bi]
+					var k = 0
+					for k < nSIv {
+						var siv = slotIntervals[k]
+						if siv.startPos > loopStart {
+							break
+						}
+						if siv.endPos >= loopStart && siv.endPos < loopEnd {
+							siv.endPos = loopEnd
+							slotIntervals[k] = siv
+							schanged = true
+						}
+						k += 1
+					}
+					bi += 1
+				}
+			}
+		}
+		let activeSlots: List[natcore.NatFrameSlotRec] = []
+		let freeSlots: List[natcore.NatFrameSlotRec] = []
+		for siv in slotIntervals {
+			var asw = 0
+			var asr = 0
+			for asr < activeSlots.Len() {
+				let actS = activeSlots[asr]
+				if actS.endPos < siv.startPos {
+					freeSlots.Push(actS)
+				} else {
+					if asw != asr {
+						activeSlots[asw] = actS
+					}
+					asw += 1
+				}
+				asr += 1
+			}
+			for activeSlots.Len() > asw {
+				_ = activeSlots.Pop()
+			}
+			let sl = fn.slots[siv.sid]
+			let needSz = if sl.size <= 8 {
+				8
+			} else {
+				natcore.NatAlignUp(sl.size, 8)
+			}
+			let needAl = if sl.align > 8 { sl.align } else { 8 }
+			let trackGc = self.fullRuntime && !fn.isNoGC && sl.isGcRoot
+			var bestIdx = -1
+			var bestSz = 0
+			var fi = freeSlots.Len() - 1
+			var checks = 0
+			for fi >= 0 && checks < 256 {
+				let fs = freeSlots[fi]
+				if fs.endPos < siv.startPos && fs.isGcRoot == trackGc && fs.align >= needAl {
+					let okMatch = if trackGc {
+						fs.layoutId == sl.layoutId && fs.size >= needSz
+					} else {
+						fs.size >= needSz && fs.size <= needSz * 2 + 64
+					}
+					if okMatch && (bestIdx < 0 || fs.size < bestSz) {
+						bestIdx = fi
+						bestSz = fs.size
+						if bestSz == needSz {
+							break
+						}
+					}
+				}
+				fi -= 1
+				checks += 1
+			}
+			if bestIdx >= 0 {
+				let picked = freeSlots[bestIdx]
+				let last = freeSlots.Len() - 1
+				if bestIdx != last {
+					freeSlots[bestIdx] = freeSlots[last]
+				}
+				_ = freeSlots.Pop()
+				slotOffs[siv.sid] = picked.off
+				slotRegisterGc[siv.sid] = false
+				activeSlots.Push(natcore.NatFrameSlotRec{
+					off: picked.off
+					size: picked.size
+					align: picked.align
+					endPos: siv.endPos
+					isGcRoot: trackGc
+					layoutId: sl.layoutId
+				})
+			} else {
+				localOff = natcore.NatAlignUp(localOff + needSz, needAl)
+				let soff = -localOff
+				slotOffs[siv.sid] = soff
+				slotRegisterGc[siv.sid] = true
+				activeSlots.Push(natcore.NatFrameSlotRec{
+					off: soff
+					size: needSz
+					align: needAl
+					endPos: siv.endPos
+					isGcRoot: trackGc
+					layoutId: sl.layoutId
+				})
+			}
+		}
+		if self.fullRuntime && !fn.isNoGC {
+			var siGc = 0
+			for siGc < nSlots {
+				let sl = fn.slots[siGc]
+				if slotRegisterGc[siGc] && sl.isGcRoot {
+					let off = slotOffs[siGc]
+					let sz = if sl.size <= 8 {
+						8
+					} else {
+						natcore.NatAlignUp(sl.size, 8)
+					}
+					if sl.layoutId >= 0 && sl.layoutId < prog.layouts.Len() {
+						let lay = prog.layouts[sl.layoutId]
+						for po in lay.gcPtrOffsets {
+							gcPtrOffs.Push(off + po)
+						}
+						if lay.traceSym != "" && self.HasFuncSym(lay.traceSym) {
+							gcAggs.Push(natcore.NatStackAggItem{ off: off; traceSym: lay.traceSym })
+							gcAggSizes.Push(sz)
+						}
+					} else {
+						gcPtrOffs.Push(off)
+					}
+				}
+				siGc += 1
+			}
+		}
+
+		// Linear-scan allocate non-GC 64-bit scalars to callee-saved GPRs s2..s11 (x18..x27) & pool-reuse stack slots
+		let vregOffs: List[I64] = []
+		let vregRegs: List[I64] = []
+		let vregSzs: List[I64] = []
+		vi0 = 0
+		for vi0 < nv {
+			let vr = fn.vregs[vi0]
+			let isAgg = Rv64IsAgg(vr.kind)
+			let rawSz = if isAgg {
+				let lid = match vr.kind {
+					.Aggregate(id) => id
+					_ => -1
+				}
+				if lid >= 0 && lid < prog.layouts.Len() && prog.layouts[lid].size > 0 {
+					prog.layouts[lid].size
+				} else {
+					8
+				}
+			} else {
+				8
+			}
+			vregOffs.Push(0)
+			vregRegs.Push(-1)
+			vregSzs.Push(rawSz)
+			vi0 += 1
+		}
+		let vOrder: List[I64] = []
+		vi0 = 0
+		for vi0 < nv {
+			if vStarts[vi0] >= 0 {
+				vOrder.Push(vi0)
+			}
+			vi0 += 1
+		}
+		natcore.NatSortIndicesByKey(vOrder, vStarts)
+
+		let regEnd: List[I64] = [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
+		let regUsed: List[Bool] = [
+			false, false, false, false, false, false, false, false, false, false,
+		]
+		let nonGcActive: List[natcore.NatSpillSlot] = []
+		let nonGcFree: List[natcore.NatSpillSlot] = []
+		let gcPtrActive: List[natcore.NatSpillSlot] = []
+		let gcPtrFree: List[natcore.NatSpillSlot] = []
+		let gcAggActive: Map[I64, List[natcore.NatSpillSlot]] = [:]
+		let gcAggFree: Map[I64, List[natcore.NatSpillSlot]] = [:]
+		let uniqueGcPtrOffs: Set[I64] = []
+		let uniqueGcAggOffs: Set[I64] = []
+
+		for vIdx in vOrder {
+			let vr = fn.vregs[vIdx]
+			let stP = vStarts[vIdx]
+			let enP = vEnds[vIdx]
+			let sz = natcore.NatAlignUp(vregSzs[vIdx], 8)
+			var vPool = 0 // 0=nonGC, 1=gcPtr, 2=gcAgg
+			var vLid = -1
+			if self.fullRuntime && !fn.isNoGC {
+				match vr.kind {
+					.Ref => {
+						vPool = 1
+					}
+					.Aggregate(lid) => {
+						if lid >= 0 && lid < prog.layouts.Len() {
+							let lay = prog.layouts[lid]
+							if lay.gcPtrOffsets.Len() > 0 || (lay.traceSym != "" && self.HasFuncSym(lay.traceSym)) {
+								vPool = 2
+								vLid = lid
+							}
+						}
+					}
+					_ => {}
+				}
+			}
+			if vPool == 0 {
+				let regEligible = match vr.kind {
+					.I64 | .U64 | .Ptr | .Bool | .I8 | .U8 | .I16 | .U16 | .I32 | .U32 => true
+					.Ref => !self.fullRuntime || fn.isNoGC
+					_ => false
+				}
+				if regEligible {
+					var chosen = -1
+					var ri = 0
+					for ri < 10 {
+						if regEnd[ri] < stP {
+							chosen = ri
+							break
+						}
+						ri += 1
+					}
+					if chosen >= 0 {
+						vregRegs[vIdx] = 18 + chosen // s2..s11 (x18..x27)
+						regEnd[chosen] = enP
+						regUsed[chosen] = true
+						continue
+					}
+				}
+				var ai = nonGcActive.Len() - 1
+				for ai >= 0 {
+					if nonGcActive[ai].endPos < stP {
+						nonGcFree.Push(nonGcActive[ai])
+						let last = nonGcActive.Len() - 1
+						if ai != last {
+							nonGcActive[ai] = nonGcActive[last]
+						}
+						_ = nonGcActive.Pop()
+					}
+					ai -= 1
+				}
+				vregOffs[vIdx] = natcore.NatAllocSpillSlot(var localOff, nonGcActive, nonGcFree, sz, stP, enP)
+			} else if vPool == 1 {
+				var ai = gcPtrActive.Len() - 1
+				for ai >= 0 {
+					if gcPtrActive[ai].endPos < stP {
+						gcPtrFree.Push(gcPtrActive[ai])
+						let last = gcPtrActive.Len() - 1
+						if ai != last {
+							gcPtrActive[ai] = gcPtrActive[last]
+						}
+						_ = gcPtrActive.Pop()
+					}
+					ai -= 1
+				}
+				let off = natcore.NatAllocSpillSlot(var localOff, gcPtrActive, gcPtrFree, 8, stP, enP)
+				vregOffs[vIdx] = off
+				if !uniqueGcPtrOffs.Has(off) {
+					uniqueGcPtrOffs.Add(off)
+					gcPtrOffs.Push(off)
+				}
+			} else {
+				if !gcAggActive.Has(vLid) {
+					let emptyA: List[natcore.NatSpillSlot] = []
+					let emptyF: List[natcore.NatSpillSlot] = []
+					gcAggActive.Set(vLid, emptyA)
+					gcAggFree.Set(vLid, emptyF)
+				}
+				let actList = gcAggActive.GetOr(vLid, [])
+				let freeList = gcAggFree.GetOr(vLid, [])
+				var ai = actList.Len() - 1
+				for ai >= 0 {
+					if actList[ai].endPos < stP {
+						freeList.Push(actList[ai])
+						let last = actList.Len() - 1
+						if ai != last {
+							actList[ai] = actList[last]
+						}
+						_ = actList.Pop()
+					}
+					ai -= 1
+				}
+				let off = natcore.NatAllocSpillSlot(var localOff, actList, freeList, sz, stP, enP)
+				vregOffs[vIdx] = off
+				if !uniqueGcAggOffs.Has(off) {
+					uniqueGcAggOffs.Add(off)
+					let lay = prog.layouts[vLid]
+					for goff in lay.gcPtrOffsets {
+						gcPtrOffs.Push(off + goff)
+					}
+					if lay.traceSym != "" && self.HasFuncSym(lay.traceSym) {
+						gcAggs.Push(natcore.NatStackAggItem{ off: off; traceSym: lay.traceSym })
+						gcAggSizes.Push(sz)
+					}
+				}
+			}
+		}
+
+		// Reserve save slots for used callee-saved GPRs s2..s11 (x18..x27)
+		let saveRegs: List[I64] = []
+		let saveOffs: List[I64] = []
+		var riSave = 0
+		for riSave < 10 {
+			if regUsed[riSave] {
+				localOff = natcore.NatAlignUp(localOff + 8, 8)
+				saveRegs.Push(18 + riSave)
+				saveOffs.Push(-localOff)
+			}
+			riSave += 1
+		}
+		self.curVRegRegs = vregRegs
+		self.curSaveRegs = saveRegs
+		self.curSaveOffs = saveOffs
+
+		// Reserve 128-byte discard/recover scratch region
+		localOff = natcore.NatAlignUp(localOff + 128, 16)
+		let discardOff = -localOff
+		let localsBytes = natcore.NatAlignUp(localOff, 16)
+
+		var funcIdx = -1
+		if self.fullRuntime && !fn.isNoGC {
+			funcIdx = self.stackFuncs.Len()
+			self.stackFuncs.Push(natcore.NatStackFuncRec{
+				startOff: startOff
+				endOff: startOff
+				saveRegsPacked: 0
+				ptrOffs: gcPtrOffs
+				traceSym: ""
+			})
+			self.stackFuncAggs.Push(gcAggs)
+		}
+
+		let retLbl = self.FreshLbl("ret")
+		if !fn.isNaked {
+			// Prologue: [fp+0]=prevFp, [fp+8]=savedRa (exact match for native_gc.lin stack walker)
+			self.EmitPushFpRa()
+			self.assem.Addi(8, 2, 0) // fp = sp
+			if localsBytes > 0 {
+				self.EmitSubSp(localsBytes)
+				// Save used callee-saved GPRs s2..s11
+				var sri = 0
+				for sri < saveRegs.Len() {
+					self.EmitStoreFp64(saveRegs[sri], saveOffs[sri])
+					sri += 1
+				}
+				// Zero GC pointer slots and traced aggregates (enums/unions) without clobbering a0..a7 / fa0..fa7
+				if self.fullRuntime && !fn.isNoGC {
+					for po in gcPtrOffs {
+						self.EmitStoreFp64(0, po)
+					}
+					var gai = 0
+					for gai < gcAggs.Len() {
+						self.EmitLeaFp(6, gcAggs[gai].off)
+						self.EmitZeroNoClobber(6, gcAggSizes[gai])
+						gai += 1
+					}
+				}
+			}
+
+			if isSret {
+				self.EmitStoreFp64(10, sretOff)
+			}
+
+			// Incoming parameters (RISC-V LP64D: a0..a7 GP, fa0..fa7 FP, caller stack at [fp + 16 + sIdx*8])
+			var gp = if isSret { 1 } else { 0 }
+			var fp = 0
+			var stk = 0
+			for prm in fn.params {
+				let hasSlot = prm.slotId >= 0 && prm.slotId < slotOffs.Len()
+				let isFp = Rv64KindIsFloat(prm.kind)
+				let isAggP = Rv64IsAgg(prm.kind)
+				if isFp {
+					if fp < 8 {
+						if hasSlot {
+							match prm.kind {
+								.F32 => self.assem.FmvXW(5, 10 + fp)
+								_ => self.assem.FmvXD(5, 10 + fp)
+							}
+							self.EmitStoreFp64(5, slotOffs[prm.slotId])
+						}
+						fp += 1
+					} else if gp < 8 {
+						if hasSlot {
+							self.EmitStoreFp64(10 + gp, slotOffs[prm.slotId])
+						}
+						gp += 1
+					} else {
+						if hasSlot {
+							self.EmitLoadFp64(5, 16 + stk * 8)
+							self.EmitStoreFp64(5, slotOffs[prm.slotId])
+						}
+						stk += 1
+					}
+				} else {
+					var srcReg = 5
+					if gp < 8 {
+						srcReg = 10 + gp
+						gp += 1
+					} else {
+						self.EmitLoadFp64(5, 16 + stk * 8)
+						stk += 1
+					}
+					if hasSlot {
+						if isAggP && !prm.isVar {
+							self.EmitLeaFp(6, slotOffs[prm.slotId])
+							self.EmitCopyNoClobber(6, srcReg, fn.slots[prm.slotId].size)
+						} else {
+							self.EmitStoreFp64(srcReg, slotOffs[prm.slotId])
+						}
+					}
+				}
+			}
+
+			// Optional --hot-update prologue dispatch (0 overhead when hotUpdateMode == false)
+			if self.hotUpdateMode && !isSret && self.hotFuncIds.Has(fn.name) && self.HasFuncSym("lin_hot_dispatch") {
+				let hotFid = self.hotFuncIds.GetOr(fn.name, -1)
+				self.EmitLoadSymAddr(5, "__lin_hot_patch_table", hotFid * 8)
+				self.assem.Ld(6, 5, 0)
+				let skipHot = self.FreshLbl("skiphot")
+				self.assem.Bcc(0, 6, 0, skipHot) // beq
+				let nP = fn.params.Len()
+				let argBufBytes = natcore.NatAlignUp(if nP > 0 { nP * 8 } else { 8 }, 16)
+				self.EmitSubSp(argBufBytes)
+				var hpi = 0
+				for hpi < nP {
+					let prm = fn.params[hpi]
+					let pSid = prm.slotId
+					if pSid >= 0 && pSid < slotOffs.Len() {
+						if !prm.isVar && prm.size > 8 {
+							self.assem.LoadImm64(5, slotOffs[pSid])
+							self.assem.Add(5, 8, 5)
+						} else {
+							self.EmitLoadFp64(5, slotOffs[pSid])
+						}
+					} else {
+						self.assem.Addi(5, 0, 0)
+					}
+					self.assem.LoadImm64(6, hpi * 8)
+					self.assem.Add(6, 2, 6)
+					self.assem.Sd(5, 6, 0)
+					hpi += 1
+				}
+				self.assem.LoadImm64(10, hotFid)
+				self.assem.Addi(11, 2, 0)
+				self.assem.LoadImm64(12, nP)
+				self.EmitCallSym("lin_hot_dispatch")
+				self.EmitAddSp(argBufBytes)
+				if Rv64KindIsFloat(fn.retKind) {
+					match fn.retKind {
+						.F32 => self.assem.FmvWX(10, 10)
+						_ => self.assem.FmvDX(10, 10)
+					}
+				}
+				self.assem.Jal(0, retLbl)
+				self.assem.DefineLabel(skipHot)
+			}
+		}
+		let blkPrefix = self.FreshLbl("blk")
+		for blk in fn.blocks {
+			self.assem.DefineLabel(blkPrefix + "_" + blk.id.ToString())
+			for inst in blk.insts {
+				match inst {
+					.ConstInt(d, v, _) => {
+						self.assem.LoadImm64(5, v)
+						self.StoreVReg(fn, d, 5, vregOffs)
+					}
+					.ConstFloat(d, numText, k) => {
+						let isF32 = match k {
+							.F32 => true
+							_ => false
+						}
+						self.assem.LoadImm64(5, natcore.NatParseFloatBits(numText, isF32))
+						self.StoreVReg(fn, d, 5, vregOffs)
+					}
+					.ConstBool(d, bval) => {
+						self.assem.Addi(5, 0, if bval { 1 } else { 0 })
+						self.StoreVReg(fn, d, 5, vregOffs)
+					}
+					.ConstNull(d, _) => {
+						if d >= 0 && d < vregOffs.Len() && Rv64IsAgg(fn.vregs[d].kind) {
+							self.EmitLeaFp(10, vregOffs[d])
+							self.EmitInlineZeroRegs(10, vregSzs[d])
+						} else {
+							self.StoreVReg(fn, d, 0, vregOffs)
+						}
+					}
+					.ConstStr(d, sym, slen) => {
+						if d >= 0 && d < vregOffs.Len() && Rv64IsAgg(fn.vregs[d].kind) {
+							self.EmitLeaFp(6, vregOffs[d])
+							self.EmitLoadSymAddr(5, sym, 0)
+							self.assem.Sd(5, 6, 0)
+							self.assem.LoadImm64(5, slen)
+							self.assem.Sd(5, 6, 8)
+							if vregSzs[d] >= 24 {
+								self.assem.Sd(0, 6, 16)
+							}
+						} else {
+							self.EmitLoadSymAddr(5, sym, 0)
+							self.StoreVReg(fn, d, 5, vregOffs)
+						}
+					}
+					.ConstSliceBytes(d, sym, slen) => {
+						if d >= 0 && d < vregOffs.Len() {
+							self.EmitLeaFp(6, vregOffs[d])
+							self.EmitLoadSymAddr(5, sym, 0)
+							self.assem.Sd(5, 6, 0)
+							self.assem.LoadImm64(5, slen)
+							self.assem.Sd(5, 6, 8)
+						}
+					}
+					.SlotAddr(d, sid) => {
+						self.EmitLeaFp(5, slotOffs[sid])
+						self.StoreVReg(fn, d, 5, vregOffs)
+					}
+					.GlobalAddr(d, sym) => {
+						if self.tlsOffsets.Has(sym) {
+							self.EmitCallSym("__lin_tls_get")
+							if self.lmodMode {
+								let relOff = self.assem.Pos()
+								self.assem.Lui(5, 0)
+								self.assem.Addi(5, 5, 0)
+								self.relocs.Push(Rv64Reloc{
+									off: relOff
+									sym: sym
+									addend: 0
+									kind: natcore.ARCH_REL_TLS_OFF32
+									sec: natcore.RELOC_SEC_TLS_OFF32
+								})
+								self.assem.Add(10, 10, 5)
+							} else {
+								self.EmitAddOff(10, self.tlsOffsets.GetOr(sym, 0))
+							}
+							self.StoreVReg(fn, d, 10, vregOffs)
+						} else {
+							self.EmitLoadSymAddr(5, sym, 0)
+							self.StoreVReg(fn, d, 5, vregOffs)
+						}
+					}
+					.FuncAddr(d, sym) => {
+						self.EmitLoadSymAddr(5, sym, 0)
+						self.StoreVReg(fn, d, 5, vregOffs)
+					}
+					.FieldAddr(d, base, off) => {
+						self.LoadVReg(fn, base, 5, vregOffs)
+						self.EmitAddOff(5, off)
+						self.StoreVReg(fn, d, 5, vregOffs)
+					}
+					.IndexAddr(d, base, idx, stride) => {
+						self.LoadVReg(fn, base, 5, vregOffs)
+						self.LoadVReg(fn, idx, 6, vregOffs)
+						if stride != 1 {
+							self.assem.LoadImm64(7, stride)
+							self.assem.Mul(6, 6, 7)
+						}
+						self.assem.Add(5, 5, 6)
+						self.StoreVReg(fn, d, 5, vregOffs)
+					}
+					.Load(d, a, off, k, sz) | .GcLoad(d, a, off, k, sz) | .RawLoad(d, a, off, k, sz) => {
+						self.EmitLoad(fn, d, a, off, k, sz, vregOffs)
+					}
+					.Store(a, off, s, k, sz) => {
+						self.EmitStore(fn, prog, a, off, s, k, sz, vregOffs, false)
+					}
+					.GcStore(a, off, s, k, sz) => {
+						self.EmitStore(fn, prog, a, off, s, k, sz, vregOffs, true)
+					}
+					.RawStore(a, off, s, k, sz) => {
+						self.EmitStore(fn, prog, a, off, s, k, sz, vregOffs, false)
+					}
+					.CopyMem(d, s, sz) => {
+						if sz > 0 {
+							self.LoadVReg(fn, d, 10, vregOffs)
+							self.LoadVReg(fn, s, 11, vregOffs)
+							self.EmitInlineCopyRegs(10, 11, sz)
+						}
+					}
+					.ZeroMem(d, sz) => {
+						if sz > 0 {
+							self.LoadVReg(fn, d, 10, vregOffs)
+							self.EmitInlineZeroRegs(10, sz)
+						}
+					}
+					.Move(d, s, k, sz) => {
+						if d >= 0 && s >= 0 {
+							if Rv64IsAgg(k) {
+								self.LoadVReg(fn, d, 10, vregOffs)
+								self.LoadVReg(fn, s, 11, vregOffs)
+								self.EmitInlineCopyRegs(10, 11, if sz > 0 { sz } else { 8 })
+							} else {
+								self.LoadVReg(fn, s, 5, vregOffs)
+								self.StoreVReg(fn, d, 5, vregOffs)
+							}
+						}
+					}
+					.BinOp(d, op, l, r, k) => {
+						self.LoadVReg(fn, l, 5, vregOffs)
+						self.LoadVReg(fn, r, 6, vregOffs)
+						if Rv64KindIsFloat(k) {
+							let isF32 = match k {
+								.F32 => true
+								_ => false
+							}
+							if isF32 {
+								self.assem.FmvWX(0, 5)
+								self.assem.FmvWX(1, 6)
+								if op == "+" {
+									self.assem.FaddS(0, 0, 1)
+								} else if op == "-" {
+									self.assem.FsubS(0, 0, 1)
+								} else if op == "*" {
+									self.assem.FmulS(0, 0, 1)
+								} else {
+									self.assem.FdivS(0, 0, 1)
+								}
+								self.assem.FmvXW(5, 0)
+							} else {
+								self.assem.FmvDX(0, 5)
+								self.assem.FmvDX(1, 6)
+								if op == "+" {
+									self.assem.FaddD(0, 0, 1)
+								} else if op == "-" {
+									self.assem.FsubD(0, 0, 1)
+								} else if op == "*" {
+									self.assem.FmulD(0, 0, 1)
+								} else {
+									self.assem.FdivD(0, 0, 1)
+								}
+								self.assem.FmvXD(5, 0)
+							}
+						} else {
+							let uns = Rv64KindIsUnsigned(k)
+							if op == "+" {
+								self.assem.Add(5, 5, 6)
+							} else if op == "-" {
+								self.assem.Sub(5, 5, 6)
+							} else if op == "*" {
+								self.assem.Mul(5, 5, 6)
+							} else if op == "/" {
+								let okLbl = self.FreshLbl("divok")
+								self.assem.Bcc(1, 6, 0, okLbl)
+								self.EmitCallSym("__lin_nat_panic_div0")
+								self.RecordCallSite(fn, funcIdx)
+								self.assem.DefineLabel(okLbl)
+								if uns {
+									self.assem.Divu(5, 5, 6)
+								} else {
+									self.assem.Div(5, 5, 6)
+								}
+							} else if op == "%" {
+								let okLbl = self.FreshLbl("modok")
+								self.assem.Bcc(1, 6, 0, okLbl)
+								self.EmitCallSym("__lin_nat_panic_mod0")
+								self.RecordCallSite(fn, funcIdx)
+								self.assem.DefineLabel(okLbl)
+								if uns {
+									self.assem.Remu(5, 5, 6)
+								} else {
+									self.assem.Rem(5, 5, 6)
+								}
+							} else if op == "&" {
+								self.assem.And(5, 5, 6)
+							} else if op == "|" {
+								self.assem.Or(5, 5, 6)
+							} else if op == "^" {
+								self.assem.Xor(5, 5, 6)
+							} else if op == "<<" {
+								self.assem.Sll(5, 5, 6)
+							} else if op == ">>" {
+								if uns {
+									self.assem.Srl(5, 5, 6)
+								} else {
+									self.assem.Sra(5, 5, 6)
+								}
+							}
+							self.EmitMaskIntWidth(5, k)
+						}
+						self.StoreVReg(fn, d, 5, vregOffs)
+					}
+					.Cmp(d, op, l, r, k) => {
+						self.LoadVReg(fn, l, 5, vregOffs)
+						self.LoadVReg(fn, r, 6, vregOffs)
+						if Rv64KindIsFloat(k) {
+							let isF32 = match k {
+								.F32 => true
+								_ => false
+							}
+							if isF32 {
+								self.assem.FmvWX(0, 5)
+								self.assem.FmvWX(1, 6)
+								if op == "==" {
+									self.assem.FeqS(5, 0, 1)
+								} else if op == "!=" {
+									self.assem.FeqS(5, 0, 1)
+									self.assem.IType(1, 5, 4, 5, 0x13)
+								} else if op == "<" {
+									self.assem.FltS(5, 0, 1)
+								} else if op == "<=" {
+									self.assem.FleS(5, 0, 1)
+								} else if op == ">" {
+									self.assem.FltS(5, 1, 0)
+								} else {
+									self.assem.FleS(5, 1, 0)
+								}
+							} else {
+								self.assem.FmvDX(0, 5)
+								self.assem.FmvDX(1, 6)
+								if op == "==" {
+									self.assem.FeqD(5, 0, 1)
+								} else if op == "!=" {
+									self.assem.FeqD(5, 0, 1)
+									self.assem.IType(1, 5, 4, 5, 0x13)
+								} else if op == "<" {
+									self.assem.FltD(5, 0, 1)
+								} else if op == "<=" {
+									self.assem.FleD(5, 0, 1)
+								} else if op == ">" {
+									self.assem.FltD(5, 1, 0)
+								} else {
+									self.assem.FleD(5, 1, 0)
+								}
+							}
+						} else {
+							let uns = Rv64KindIsUnsigned(k)
+							if op == "==" {
+								self.assem.Xor(5, 5, 6)
+								self.assem.IType(1, 5, 3, 5, 0x13)
+							} else if op == "!=" {
+								self.assem.Xor(5, 5, 6)
+								self.assem.Sltu(5, 0, 5)
+							} else if op == "<" {
+								if uns {
+									self.assem.Sltu(5, 5, 6)
+								} else {
+									self.assem.Slt(5, 5, 6)
+								}
+							} else if op == ">" {
+								if uns {
+									self.assem.Sltu(5, 6, 5)
+								} else {
+									self.assem.Slt(5, 6, 5)
+								}
+							} else if op == "<=" {
+								if uns {
+									self.assem.Sltu(5, 6, 5)
+								} else {
+									self.assem.Slt(5, 6, 5)
+								}
+								self.assem.IType(1, 5, 4, 5, 0x13)
+							} else {
+								if uns {
+									self.assem.Sltu(5, 5, 6)
+								} else {
+									self.assem.Slt(5, 5, 6)
+								}
+								self.assem.IType(1, 5, 4, 5, 0x13)
+							}
+						}
+						self.StoreVReg(fn, d, 5, vregOffs)
+					}
+					.UnaryOp(d, op, s, k) => {
+						self.LoadVReg(fn, s, 5, vregOffs)
+						if op == "-" && Rv64KindIsFloat(k) {
+							let isF32 = match k {
+								.F32 => true
+								_ => false
+							}
+							if isF32 {
+								self.assem.FmvWX(0, 5)
+								self.assem.FnegS(0, 0)
+								self.assem.FmvXW(5, 0)
+							} else {
+								self.assem.FmvDX(0, 5)
+								self.assem.FnegD(0, 0)
+								self.assem.FmvXD(5, 0)
+							}
+						} else if op == "sqrt" && Rv64KindIsFloat(k) {
+							let isF32 = match k {
+								.F32 => true
+								_ => false
+							}
+							if isF32 {
+								self.assem.FmvWX(0, 5)
+								self.assem.FsqrtS(0, 0)
+								self.assem.FmvXW(5, 0)
+							} else {
+								self.assem.FmvDX(0, 5)
+								self.assem.FsqrtD(0, 0)
+								self.assem.FmvXD(5, 0)
+							}
+						} else if op == "-" {
+							self.assem.Sub(5, 0, 5)
+							self.EmitMaskIntWidth(5, k)
+						} else if op == "~" {
+							self.assem.IType(-1, 5, 4, 5, 0x13)
+							match k {
+								.U8 => self.assem.IType(0xFF, 5, 7, 5, 0x13)
+								.U16 => {
+									self.assem.Slli(5, 5, 48)
+									self.assem.Srli(5, 5, 48)
+								}
+								.U32 => {
+									self.assem.Slli(5, 5, 32)
+									self.assem.Srli(5, 5, 32)
+								}
+								_ => {}
+							}
+						} else if op == "!" {
+							self.assem.IType(1, 5, 3, 5, 0x13)
+						}
+						self.StoreVReg(fn, d, 5, vregOffs)
+					}
+					.Cast(d, s, fromK, toK) => {
+						self.LoadVReg(fn, s, 5, vregOffs)
+						let fromF = Rv64KindIsFloat(fromK)
+						let toF = Rv64KindIsFloat(toK)
+						if fromF && toF {
+							let fFrom32 = match fromK {
+								.F32 => true
+								_ => false
+							}
+							let fTo32 = match toK {
+								.F32 => true
+								_ => false
+							}
+							if fFrom32 && !fTo32 {
+								self.assem.FmvWX(0, 5)
+								self.assem.FcvtDS(0, 0)
+								self.assem.FmvXD(5, 0)
+							} else if !fFrom32 && fTo32 {
+								self.assem.FmvDX(0, 5)
+								self.assem.FcvtSD(0, 0)
+								self.assem.FmvXW(5, 0)
+							}
+						} else if !fromF && toF {
+							let fTo32 = match toK {
+								.F32 => true
+								_ => false
+							}
+							let uns = Rv64KindIsUnsigned(fromK)
+							if fTo32 {
+								if uns {
+									self.assem.FcvtSLU(0, 5)
+								} else {
+									self.assem.FcvtSL(0, 5)
+								}
+								self.assem.FmvXW(5, 0)
+							} else {
+								if uns {
+									self.assem.FcvtDLU(0, 5)
+								} else {
+									self.assem.FcvtDL(0, 5)
+								}
+								self.assem.FmvXD(5, 0)
+							}
+						} else if fromF && !toF {
+							let fFrom32 = match fromK {
+								.F32 => true
+								_ => false
+							}
+							let uns = Rv64KindIsUnsigned(toK)
+							if fFrom32 {
+								self.assem.FmvWX(0, 5)
+								if uns {
+									self.assem.FcvtLUS(5, 0)
+								} else {
+									self.assem.FcvtLS(5, 0)
+								}
+							} else {
+								self.assem.FmvDX(0, 5)
+								if uns {
+									self.assem.FcvtLUD(5, 0)
+								} else {
+									self.assem.FcvtLD(5, 0)
+								}
+							}
+						} else {
+							match toK {
+								.U8 => self.assem.IType(0xFF, 5, 7, 5, 0x13)
+								.U16 => {
+									self.assem.Slli(5, 5, 48)
+									self.assem.Srli(5, 5, 48)
+								}
+								.U32 => {
+									self.assem.Slli(5, 5, 32)
+									self.assem.Srli(5, 5, 32)
+								}
+								.I8 => {
+									self.assem.Slli(5, 5, 56)
+									self.assem.Srai(5, 5, 56)
+								}
+								.I16 => {
+									self.assem.Slli(5, 5, 48)
+									self.assem.Srai(5, 5, 48)
+								}
+								.I32 => {
+									self.assem.Slli(5, 5, 32)
+									self.assem.Srai(5, 5, 32)
+								}
+								.Bool => self.assem.Sltu(5, 0, 5)
+								_ => {}
+							}
+						}
+						self.StoreVReg(fn, d, 5, vregOffs)
+					}
+					.GcAlloc(d, sz, descSym) => {
+						if self.fullRuntime {
+							if descSym != "" {
+								self.EmitLoadSymAddr(10, descSym, 0)
+								self.EmitCallSym("lin_gc_alloc")
+							} else {
+								self.assem.LoadImm64(10, if sz > 0 { sz } else { 1 })
+								self.EmitCallSym("lin_gc_alloc_bytes")
+							}
+							self.RecordCallSite(fn, funcIdx)
+							self.StoreVReg(fn, d, 10, vregOffs)
+						} else {
+							self.assem.LoadImm64(10, if sz > 0 { sz } else { 8 })
+							self.EmitCallSym("__rv64_alloc")
+							self.StoreVReg(fn, d, 10, vregOffs)
+						}
+					}
+					.CallDirect(d, fnSym, args, rk, _) => {
+						if self.fullRuntime && !fn.isNoGC && fnSym == "lin_map_set" && args.Len() == 3 {
+							self.EmitLoadSymAddr(5, "__lin_gc_wb_enabled", 0)
+							self.assem.Lwu(5, 5, 0)
+							let skipMapWb = self.FreshLbl("skmwb")
+							self.assem.Bcc(0, 5, 0, skipMapWb)
+							self.LoadVReg(fn, args[0], 10, vregOffs)
+							self.LoadVReg(fn, args[1], 11, vregOffs)
+							self.LoadVReg(fn, args[2], 12, vregOffs)
+							self.EmitCallSym("lin_gc_wb_map")
+							self.assem.DefineLabel(skipMapWb)
+						} else if self.fullRuntime && !fn.isNoGC &&
+								(fnSym == "lin_chan_send_res" || fnSym == "lin_chan_try_send") &&
+								args.Len() >= 2 {
+							self.EmitLoadSymAddr(5, "__lin_gc_wb_enabled", 0)
+							self.assem.Lwu(5, 5, 0)
+							let skipChWb = self.FreshLbl("skcwb")
+							self.assem.Bcc(0, 5, 0, skipChWb)
+							self.LoadVReg(fn, args[0], 10, vregOffs)
+							self.LoadVReg(fn, args[1], 11, vregOffs)
+							self.EmitCallSym("lin_gc_wb_chan")
+							self.assem.DefineLabel(skipChWb)
+						}
+						let mapped = if self.fullRuntime {
+							fnSym
+						} else {
+							Rv64MapRuntimeSym(fnSym)
+						}
+						self.EmitCall(fn, d, mapped, -1, false, args, -1, rk, vregOffs, discardOff, funcIdx)
+						if fnSym == "lin_plat_write_panic" && self.HasFuncSym("lin_panic_dump_backtrace") {
+							self.assem.Addi(10, 8, 0)
+							self.EmitLoadSymAddr(11, "__lin_debug_funcs", 0)
+							self.EmitLoadSymAddr(5, "__lin_debug_func_count", 0)
+							self.assem.Ld(12, 5, 0)
+							self.EmitCallSym("lin_panic_dump_backtrace")
+						}
+					}
+					.CallExtern(d, sym, lib, args, _, rk, _, isVarArg) => {
+						let isLocal = self.definedSyms.Has(sym) || self.preDefinedSyms.Has(sym) || self.HasFuncSym(sym)
+						if !isLocal {
+							self.RegisterExtern(sym, self.CanonicalRv64Lib(lib, sym))
+						}
+						var fixedArgs = -1
+						let eid = prog.externBySym.GetOr(sym, -1)
+						if isVarArg && !isLocal {
+							if eid >= 0 && eid < prog.externs.Len() {
+								fixedArgs = prog.externs[eid].paramKinds.Len()
+							} else {
+								fixedArgs = 0
+							}
+						}
+						self.EmitCall(fn, d, sym, -1, !isLocal, args, fixedArgs, rk, vregOffs, discardOff, funcIdx)
+					}
+					.CallIndirect(d, fnPtrV, args, rk, _, isCFunc) => {
+						self.EmitCallIndirect(fn, d, fnPtrV, args, rk, !isCFunc, vregOffs, discardOff, funcIdx)
+					}
+					.CallDyn(d, dynV, slotIdx, args, rk, _) => {
+						let callSret = Rv64IsAgg(rk)
+						self.LoadVReg(fn, dynV, 29, vregOffs)
+						self.assem.Ld(30, 29, 0) // self data ptr
+						self.assem.Ld(28, 29, 8) // vtable ptr
+						self.assem.Ld(28, 28, 16 + slotIdx * 8) // method ptr
+						var gp = if callSret { 2 } else { 1 }
+						var fp = 0
+						if callSret {
+							self.EmitLeaFp(10, if d >= 0 && d < vregOffs.Len() {
+								vregOffs[d]
+							} else {
+								discardOff
+							})
+							self.assem.Addi(11, 30, 0)
+						} else {
+							self.assem.Addi(10, 30, 0)
+						}
+						for a in args {
+							let isFp = a >= 0 && a < fn.vregs.Len() && Rv64KindIsFloat(fn.vregs[a].kind)
+							if isFp && fp < 8 {
+								self.LoadVReg(fn, a, 5, vregOffs)
+								match fn.vregs[a].kind {
+									.F32 => self.assem.FmvWX(10 + fp, 5)
+									_ => self.assem.FmvDX(10 + fp, 5)
+								}
+								fp += 1
+							} else if gp < 8 {
+								self.LoadVReg(fn, a, 10 + gp, vregOffs)
+								gp += 1
+							}
+						}
+						self.assem.Jalr(1, 28, 0)
+						self.RecordCallSite(fn, funcIdx)
+						if !callSret && d >= 0 {
+							match rk {
+								.Void => {}
+								.F32 => {
+									self.assem.FmvXW(5, 10)
+									self.StoreVReg(fn, d, 5, vregOffs)
+								}
+								.F64 => {
+									self.assem.FmvXD(5, 10)
+									self.StoreVReg(fn, d, 5, vregOffs)
+								}
+								_ => self.StoreVReg(fn, d, 10, vregOffs)
+							}
+						}
+					}
+					.MakeClosure(d, fnSym, envV) => {
+						if d >= 0 && d < vregOffs.Len() {
+							self.EmitLeaFp(6, vregOffs[d])
+							self.EmitLoadSymAddr(5, fnSym, 0)
+							self.assem.Sd(5, 6, 0)
+							self.LoadVReg(fn, envV, 5, vregOffs)
+							self.assem.Sd(5, 6, 8)
+						}
+					}
+					.MakeDynBox(d, dp, vtSym) => {
+						if d >= 0 && d < vregOffs.Len() {
+							self.EmitLeaFp(6, vregOffs[d])
+							self.LoadVReg(fn, dp, 5, vregOffs)
+							self.assem.Sd(5, 6, 0)
+							self.EmitLoadSymAddr(5, vtSym, 0)
+							self.assem.Sd(5, 6, 8)
+						}
+					}
+					.DynIsType(d, dv, typeIdHex) => {
+						let expId = ir.IrParseIntDigits(typeIdHex)
+						self.LoadVReg(fn, dv, 5, vregOffs)
+						self.assem.Ld(5, 5, 8)
+						let pNull = self.FreshLbl("dynn")
+						let pDone = self.FreshLbl("dynd")
+						self.assem.Bcc(0, 5, 0, pNull)
+						self.assem.Ld(6, 5, 0)
+						self.assem.LoadImm64(7, expId)
+						self.assem.Xor(5, 6, 7)
+						self.assem.IType(1, 5, 3, 5, 0x13)
+						self.assem.Jal(0, pDone)
+						self.assem.DefineLabel(pNull)
+						self.assem.Addi(5, 0, 0)
+						self.assem.DefineLabel(pDone)
+						self.StoreVReg(fn, d, 5, vregOffs)
+					}
+					.DynDowncast(d, dv, typeIdHex, _, _) => {
+						if d >= 0 && d < vregOffs.Len() {
+							let expId = ir.IrParseIntDigits(typeIdHex)
+							self.LoadVReg(fn, dv, 5, vregOffs)
+							self.assem.Ld(28, 5, 0) // data ptr
+							self.assem.Ld(5, 5, 8) // vtable
+							let pMiss = self.FreshLbl("dynm")
+							let pDone = self.FreshLbl("dyndc")
+							self.assem.Bcc(0, 5, 0, pMiss)
+							self.assem.Ld(6, 5, 0)
+							self.assem.LoadImm64(7, expId)
+							self.assem.Bcc(1, 6, 7, pMiss)
+							self.assem.Addi(5, 28, 0)
+							self.assem.Jal(0, pDone)
+							self.assem.DefineLabel(pMiss)
+							self.assem.Addi(5, 0, 0)
+							self.assem.DefineLabel(pDone)
+							self.StoreVReg(fn, d, 5, vregOffs)
+						}
+					}
+					.DeferMark(d) => {
+						if self.fullRuntime {
+							self.EmitCallSym("lin_defer_mark")
+							self.RecordCallSite(fn, funcIdx)
+							self.StoreVReg(fn, d, 10, vregOffs)
+						} else {
+							self.StoreVReg(fn, d, 0, vregOffs)
+						}
+					}
+					.DeferPush(fnSym, envR, envSz) => {
+						if self.fullRuntime {
+							self.EmitLoadSymAddr(10, fnSym, 0)
+							self.assem.Addi(11, 0, 0)
+							self.LoadVReg(fn, envR, 12, vregOffs)
+							self.assem.LoadImm64(13, envSz)
+							self.EmitCallSym("lin_defer_push")
+							self.RecordCallSite(fn, funcIdx)
+						}
+					}
+					.DeferRunUntil(mr) => {
+						if self.fullRuntime {
+							self.LoadVReg(fn, mr, 10, vregOffs)
+							self.EmitCallSym("lin_defer_run_until")
+							self.RecordCallSite(fn, funcIdx)
+						}
+					}
+					.RecoverCall(d, thunkName, envAddr, okKind, okSize) => {
+						if self.fullRuntime {
+							let resOff = if d >= 0 && d < vregOffs.Len() && Rv64IsAgg(fn.vregs[d].kind) {
+								vregOffs[d]
+							} else {
+								discardOff + 64
+							}
+							let wrapOff = discardOff
+							self.EmitLeaFp(28, wrapOff)
+							self.EmitLoadSymAddr(5, thunkName, 0)
+							self.assem.Sd(5, 28, 0)
+							self.LoadVReg(fn, envAddr, 5, vregOffs)
+							self.assem.Sd(5, 28, 8)
+							let mode = if okSize == 0 ||
+									(match okKind {
+									.Void => true
+									_ => false
+								}) {
+								3
+							} else if Rv64IsAgg(okKind) {
+								1
+							} else if Rv64KindIsFloat(okKind) {
+								2
+							} else {
+								0
+							}
+							self.assem.Addi(5, 0, mode)
+							self.assem.Sd(5, 28, 16)
+							self.EmitLeaFp(5, resOff + 8)
+							self.assem.Sd(5, 28, 24)
+							self.EmitLoadSymAddr(10, "lin_nat_recover_tramp", 0)
+							self.assem.Addi(11, 28, 0)
+							self.assem.Addi(12, 5, 0)
+							self.EmitCallSym("lin_recover_run")
+							self.RecordCallSite(fn, funcIdx)
+							let pErr = self.FreshLbl("rcer")
+							let pDone = self.FreshLbl("rcdn")
+							self.assem.Bcc(0, 10, 0, pErr)
+							self.EmitLeaFp(28, resOff)
+							self.assem.Sw(0, 28, 0) // Result.Ok = 0
+							self.assem.Jal(0, pDone)
+							self.assem.DefineLabel(pErr)
+							self.EmitLeaFp(28, resOff)
+							self.assem.Addi(5, 0, 1)
+							self.assem.Sw(5, 28, 0) // Result.Err = 1
+							self.assem.DefineLabel(pDone)
+						}
+					}
+					.Safepoint(arg) => {
+						if self.fullRuntime && arg == 0 && !fn.isNoGC {
+							self.EmitLoadSymAddr(5, "__lin_gc_safepoint_flag", 0)
+							self.assem.Lwu(5, 5, 0)
+							let skipSp = self.FreshLbl("sksp")
+							self.assem.Bcc(0, 5, 0, skipSp)
+							self.EmitCallSym("lin_gc_safepoint_poll")
+							self.RecordCallSite(fn, funcIdx)
+							self.assem.DefineLabel(skipSp)
+						}
+					}
+					.AtomicOp(d, op, ptrR, valR, expR, k) => {
+						let is32 = match k {
+							.I32 => true
+							.U32 => true
+							_ => false
+						}
+						let isU32 = match k {
+							.U32 => true
+							_ => false
+						}
+						if op == "fence" {
+							self.assem.FenceRwRw()
+						} else if op == "irq_disable_save" {
+							self.assem.Emit32(0x300472F3) // csrrci t0, mstatus, 8
+							self.StoreVReg(fn, d, 5, vregOffs)
+						} else if op == "irq_restore" {
+							self.LoadVReg(fn, ptrR, 6, vregOffs)
+							self.assem.Emit32(0x30047073) // csrci mstatus, 8
+							self.assem.Emit32(0x00837293) // andi t0, t1, 8
+							self.assem.Emit32(0x3002A073) // csrrs x0, mstatus, t0
+						} else if op == "load" {
+							self.LoadVReg(fn, ptrR, 6, vregOffs)
+							if isU32 {
+								self.assem.Lwu(5, 6, 0)
+							} else if is32 {
+								self.assem.Lw(5, 6, 0)
+							} else {
+								self.assem.Ld(5, 6, 0)
+							}
+							self.assem.FenceRwRw()
+							self.StoreVReg(fn, d, 5, vregOffs)
+						} else if op == "store" {
+							self.LoadVReg(fn, ptrR, 6, vregOffs)
+							self.LoadVReg(fn, valR, 5, vregOffs)
+							self.assem.FenceRwRw()
+							if is32 {
+								self.assem.Sw(5, 6, 0)
+							} else {
+								self.assem.Sd(5, 6, 0)
+							}
+							self.assem.FenceRwRw()
+						} else if op == "swap" {
+							self.LoadVReg(fn, ptrR, 6, vregOffs)
+							self.LoadVReg(fn, valR, 7, vregOffs)
+							if is32 {
+								self.assem.AmoSwapW(5, 7, 6)
+								if isU32 {
+									self.assem.Slli(5, 5, 32)
+									self.assem.Srli(5, 5, 32)
+								}
+							} else {
+								self.assem.AmoSwapD(5, 7, 6)
+							}
+							self.StoreVReg(fn, d, 5, vregOffs)
+						} else if op == "fetch_add" {
+							self.LoadVReg(fn, ptrR, 6, vregOffs)
+							self.LoadVReg(fn, valR, 7, vregOffs)
+							if is32 {
+								self.assem.AmoAddW(5, 7, 6)
+								if isU32 {
+									self.assem.Slli(5, 5, 32)
+									self.assem.Srli(5, 5, 32)
+								}
+							} else {
+								self.assem.AmoAddD(5, 7, 6)
+							}
+							self.StoreVReg(fn, d, 5, vregOffs)
+						} else if op == "cas" {
+							let aid = self.FreshLbl("at")
+							self.LoadVReg(fn, ptrR, 6, vregOffs)
+							self.LoadVReg(fn, valR, 7, vregOffs)
+							self.LoadVReg(fn, expR, 28, vregOffs)
+							if isU32 {
+								self.assem.Slli(28, 28, 32)
+								self.assem.Srli(28, 28, 32)
+							} else if is32 {
+								self.assem.Slli(28, 28, 32)
+								self.assem.Srai(28, 28, 32)
+							}
+							self.assem.DefineLabel(aid + "_lp")
+							if is32 {
+								self.assem.LrW(5, 6)
+								if isU32 {
+									self.assem.Slli(5, 5, 32)
+									self.assem.Srli(5, 5, 32)
+								}
+								self.assem.Bcc(1, 5, 28, aid + "_fl")
+								self.assem.ScW(29, 7, 6)
+							} else {
+								self.assem.LrD(5, 6)
+								self.assem.Bcc(1, 5, 28, aid + "_fl")
+								self.assem.ScD(29, 7, 6)
+							}
+							self.assem.Bcc(1, 29, 0, aid + "_lp")
+							self.assem.FenceRwRw()
+							self.assem.Addi(5, 0, 1)
+							self.assem.Jal(0, aid + "_dn")
+							self.assem.DefineLabel(aid + "_fl")
+							self.assem.Addi(5, 0, 0)
+							self.assem.DefineLabel(aid + "_dn")
+							self.StoreVReg(fn, d, 5, vregOffs)
+						}
+					}
+					.InlineAsm(tmpl, ops, clobCsv, _) => {
+						let clobSet = natcore.SplitCsvTokens(clobCsv)
+						if clobSet.Has("s0") {
+							self.errors.Push(diag.NewDiag(.BE002, "native_riscv64: cannot clobber frame pointer 's0'"))
+						}
+						// Exclude t2 (x7) because EmitLoadFp64/EmitStoreFp64 use x7 as large-offset scratch
+						let pool: Array[I64, 6] = [5, 6, 28, 29, 30, 31] // t0, t1, t3..t6
+						let poolNames: Array[String, 6] = ["t0", "t1", "t3", "t4", "t5", "t6"]
+						let opRegs: List[I64] = []
+						let regMap: Map[String, String] = [:]
+						let usedPool: Set[I64] = Set.New()
+						var allocFailed = false
+						for op in ops {
+							var assigned = -1
+							var assignedName = ""
+							var pi = 0
+							for pi < 6 {
+								let cand = pool[pi]
+								let nm = poolNames[pi]
+								if !usedPool.Has(cand) && !clobSet.Has(nm) {
+									assigned = cand
+									assignedName = nm
+									break
+								}
+								pi += 1
+							}
+							if assigned < 0 {
+								self.errors.Push(diag.NewDiag(
+									.BE002,
+									"native_riscv64: too many inline asm operands/clobbers (max 6 GPRs)",
+								))
+								allocFailed = true
+								break
+							}
+							usedPool.Add(assigned)
+							opRegs.Push(assigned)
+							regMap.Set(op.name, assignedName)
+						}
+						if !allocFailed {
+							// Save any explicitly clobbered callee-saved GPRs (s1..s11) on 16-byte aligned SP
+							let calleeRegs: Array[I64, 11] = [9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27]
+							let calleeNames: Array[String, 11] = [
+								"s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11",
+							]
+							let savedCallee: List[I64] = []
+							var ci = 0
+							for ci < 11 {
+								if clobSet.Has(calleeNames[ci]) {
+									savedCallee.Push(calleeRegs[ci])
+								}
+								ci += 1
+							}
+							let saveFrame = if savedCallee.Len() > 0 {
+								(savedCallee.Len() + 1) / 2 * 16
+							} else {
+								0
+							}
+							if saveFrame > 0 {
+								self.assem.Addi(2, 2, -saveFrame)
+								var si = 0
+								for si < savedCallee.Len() {
+									self.assem.Sd(savedCallee[si], 2, si * 8)
+									si += 1
+								}
+							}
+							var oi = 0
+							for oi < ops.Len() && oi < opRegs.Len() {
+								if ops[oi].vreg >= 0 {
+									self.LoadVReg(fn, ops[oi].vreg, opRegs[oi], vregOffs)
+								}
+								oi += 1
+							}
+							for rawStmt in natcore.SplitAsmStatements(tmpl) {
+								let m = natcore.NormalizeAsmMnemonic(natcore.ExpandAsmPlaceholders(rawStmt, regMap))
+								if m == "" {
+									// barrier
+								} else if m == "nop" {
+									self.assem.Emit32(0x00000013)
+								} else if m == "fence" || m == "fence rw, rw" {
+									self.assem.Emit32(0x0330000F)
+								} else if m == "fence.i" {
+									self.assem.Emit32(0x0000100F)
+								} else if m == "wfi" {
+									self.assem.Emit32(0x10500073)
+								} else if m == "ebreak" {
+									self.assem.Emit32(0x00100073)
+								} else if m == "ecall" {
+									self.assem.Emit32(0x00000073)
+								} else if m == "mret" {
+									self.assem.Emit32(0x30200073)
+								} else if m == "ret" {
+									self.assem.Emit32(0x00008067)
+								} else if m == "csrci mstatus, 8" || m == "disable_irq" {
+									self.assem.Emit32(0x30047073)
+								} else if m == "csrsi mstatus, 8" || m == "enable_irq" {
+									self.assem.Emit32(0x30046073)
+								} else {
+									let parsed = natcore.ParseAsmStmt(m)
+									var handled = false
+									if parsed.args.Len() == 1 {
+										let rd = natcore.ParseRvGprName(parsed.args[0])
+										if rd >= 0 {
+											if parsed.mnemonic == "rdtime" {
+												self.assem.Emit32(0xC0102073 | ((rd & 31) << 7))
+												handled = true
+											} else if parsed.mnemonic == "rdcycle" {
+												self.assem.Emit32(0xC0002073 | ((rd & 31) << 7))
+												handled = true
+											}
+										}
+									} else if parsed.args.Len() == 2 {
+										let rd = natcore.ParseRvGprName(parsed.args[0])
+										let a1 = parsed.args[1]
+										if rd >= 0 && (parsed.mnemonic == "ld" || parsed.mnemonic == "sd") {
+											var baseReg = -1
+											var memOff: I64 = 0
+											var memOk = false
+											if a1.StartsWith("[") && a1.EndsWith("]") {
+												baseReg = natcore.ParseRvGprName(a1.Slice(1, a1.Len() - 1))
+												memOk = baseReg >= 0
+											} else if a1.EndsWith(")") {
+												var lp = 0
+												for lp < a1.Len() && a1.ByteAt(lp) != b'(' {
+													lp += 1
+												}
+												if lp < a1.Len() - 1 {
+													baseReg = natcore.ParseRvGprName(a1.Slice(lp + 1, a1.Len() - 1))
+													if baseReg >= 0 {
+														if lp == 0 {
+															memOk = true
+														} else {
+															match natcore.ParseAsmImm(a1.Slice(0, lp)) {
+																.Some(imm) => {
+																	if imm >= -2048 && imm <= 2047 {
+																		memOff = imm
+																		memOk = true
+																	}
+																}
+																.None => {}
+															}
+														}
+													}
+												}
+											}
+											if memOk {
+												if parsed.mnemonic == "ld" {
+													self.assem.Ld(rd, baseReg, memOff)
+													handled = true
+												} else {
+													self.assem.Sd(rd, baseReg, memOff)
+													handled = true
+												}
+											}
+										}
+										if !handled {
+											let rs = natcore.ParseRvGprName(a1)
+											if rd >= 0 && rs >= 0 {
+												if parsed.mnemonic == "mv" {
+													self.assem.Addi(rd, rs, 0)
+													handled = true
+												} else if parsed.mnemonic == "neg" {
+													self.assem.Sub(rd, 0, rs)
+													handled = true
+												} else if parsed.mnemonic == "not" {
+													self.assem.IType(-1, rs, 4, rd, 0x13)
+													handled = true
+												}
+											}
+										}
+									} else if parsed.args.Len() == 3 {
+										let rd = natcore.ParseRvGprName(parsed.args[0])
+										let r1 = natcore.ParseRvGprName(parsed.args[1])
+										let r2 = natcore.ParseRvGprName(parsed.args[2])
+										if rd >= 0 && r1 >= 0 && r2 >= 0 {
+											if parsed.mnemonic == "add" {
+												self.assem.Add(rd, r1, r2)
+												handled = true
+											} else if parsed.mnemonic == "sub" {
+												self.assem.Sub(rd, r1, r2)
+												handled = true
+											} else if parsed.mnemonic == "and" {
+												self.assem.And(rd, r1, r2)
+												handled = true
+											} else if parsed.mnemonic == "or" {
+												self.assem.Or(rd, r1, r2)
+												handled = true
+											} else if parsed.mnemonic == "xor" {
+												self.assem.Xor(rd, r1, r2)
+												handled = true
+											} else if parsed.mnemonic == "mul" {
+												self.assem.Mul(rd, r1, r2)
+												handled = true
+											} else if parsed.mnemonic == "sll" {
+												self.assem.Sll(rd, r1, r2)
+												handled = true
+											} else if parsed.mnemonic == "srl" {
+												self.assem.Srl(rd, r1, r2)
+												handled = true
+											} else if parsed.mnemonic == "sra" {
+												self.assem.Sra(rd, r1, r2)
+												handled = true
+											}
+										} else if rd >= 0 && r1 >= 0 {
+											match natcore.ParseAsmImm(parsed.args[2]) {
+												.Some(imm) => {
+													if imm >= -2048 && imm <= 2047 {
+														if parsed.mnemonic == "addi" {
+															self.assem.Addi(rd, r1, imm)
+															handled = true
+														} else if parsed.mnemonic == "andi" {
+															self.assem.IType(imm, r1, 7, rd, 0x13)
+															handled = true
+														} else if parsed.mnemonic == "ori" {
+															self.assem.IType(imm, r1, 6, rd, 0x13)
+															handled = true
+														} else if parsed.mnemonic == "xori" {
+															self.assem.IType(imm, r1, 4, rd, 0x13)
+															handled = true
+														}
+													}
+													if !handled && imm >= 0 && imm <= 63 {
+														if parsed.mnemonic == "slli" {
+															self.assem.Slli(rd, r1, imm)
+															handled = true
+														} else if parsed.mnemonic == "srli" {
+															self.assem.Srli(rd, r1, imm)
+															handled = true
+														} else if parsed.mnemonic == "srai" {
+															self.assem.Srai(rd, r1, imm)
+															handled = true
+														}
+													}
+												}
+												.None => {}
+											}
+										}
+									}
+									if !handled {
+										let rawRc = natcore.TryEmitRawAsmDirective(m, var self.assem.code, 4)
+										if rawRc != 1 {
+											self.errors.Push(diag.NewDiag(
+												.BE002,
+												"native_riscv64: unsupported inline asm instruction '" + rawStmt + "'",
+											))
+										}
+									}
+								}
+							}
+							if saveFrame > 0 {
+								var si = 0
+								for si < savedCallee.Len() {
+									self.assem.Ld(savedCallee[si], 2, si * 8)
+									si += 1
+								}
+								self.assem.Addi(2, 2, saveFrame)
+							}
+							oi = 0
+							for oi < ops.Len() && oi < opRegs.Len() {
+								if ops[oi].outVreg >= 0 {
+									self.StoreVReg(fn, ops[oi].outVreg, opRegs[oi], vregOffs)
+								}
+								oi += 1
+							}
+						}
+					}
+					.Panic(mr) => {
+						self.LoadVReg(fn, mr, 10, vregOffs)
+						self.EmitCallSym("lin_panic")
+						self.assem.Ebreak()
+					}
+					_ => {}
+				}
+			}
+			if !fn.isNaked {
+				match blk.term {
+					.Ret(hasVal, rv) => {
+						if hasVal && rv >= 0 {
+							if isSret {
+								self.EmitLoadFp64(10, sretOff)
+								self.LoadVReg(fn, rv, 11, vregOffs)
+								self.EmitInlineCopyRegs(10, 11, vregSzs[rv])
+								self.EmitLoadFp64(10, sretOff)
+							} else if Rv64KindIsFloat(fn.retKind) {
+								self.LoadVReg(fn, rv, 5, vregOffs)
+								match fn.retKind {
+									.F32 => self.assem.FmvWX(10, 5)
+									_ => self.assem.FmvDX(10, 5)
+								}
+							} else {
+								self.LoadVReg(fn, rv, 10, vregOffs)
+							}
+						} else {
+							self.assem.Addi(10, 0, 0)
+						}
+						self.assem.Jal(0, retLbl)
+					}
+					.Br(tgt) => {
+						self.assem.Jal(0, blkPrefix + "_" + tgt.ToString())
+					}
+					.CondBr(condV, tBlk, fBlk) => {
+						self.LoadVReg(fn, condV, 5, vregOffs)
+						let skipT = self.FreshLbl("cbr")
+						self.assem.Bcc(0, 5, 0, skipT)
+						self.assem.Jal(0, blkPrefix + "_" + tBlk.ToString())
+						self.assem.DefineLabel(skipT)
+						self.assem.Jal(0, blkPrefix + "_" + fBlk.ToString())
+					}
+					.Switch(val, caseVals, caseBlks, defBlk) => {
+						self.LoadVReg(fn, val, 5, vregOffs)
+						var ci = 0
+						for ci < caseVals.Len() && ci < caseBlks.Len() {
+							self.assem.LoadImm64(6, caseVals[ci])
+							let nextCase = self.FreshLbl("swc")
+							self.assem.Bcc(1, 5, 6, nextCase)
+							self.assem.Jal(0, blkPrefix + "_" + caseBlks[ci].ToString())
+							self.assem.DefineLabel(nextCase)
+							ci += 1
+						}
+						self.assem.Jal(0, blkPrefix + "_" + defBlk.ToString())
+					}
+					_ => {
+						self.assem.Ebreak()
+					}
+				}
+			}
+		}
+
+		self.assem.DefineLabel(retLbl)
+		if !fn.isNaked {
+			var rri = saveRegs.Len() - 1
+			for rri >= 0 {
+				self.EmitLoadFp64(saveRegs[rri], saveOffs[rri])
+				rri -= 1
+			}
+			self.assem.Addi(2, 8, 0) // sp = fp
+			self.EmitPopFpRa()
+			self.assem.Ret()
+		}
+
+		let endOff = self.assem.Pos()
+		if funcIdx >= 0 && funcIdx < self.stackFuncs.Len() {
+			self.stackFuncs[funcIdx].endOff = endOff
+		}
+		self.debugFuncs.Push(dwarf.DwarfFuncRec{
+			name: fn.name
+			file: fn.sourceFile
+			line: fn.sourceLine
+			startOff: startOff
+			endOff: endOff
+		})
+	}
+}

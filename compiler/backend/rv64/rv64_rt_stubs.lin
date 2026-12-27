@@ -1,0 +1,1450 @@
+@file:When(BuildTarget.HAS_THREADS)
+
+import diag
+import ir
+import target
+import dwarf
+import backend.natcore
+import backend.linker
+
+// Pure Lin RISC-V 64 (RV64IMAFD, LP64D) Full Userspace Backend:
+// - `--target riscv64-linux`: zero-libc static ELF64 (`ecall`), dynamic glibc ELF64, `.so` (`ET_DYN`), `.a` (`ET_REL`)
+// - `--target riscv64-ohos`: OpenHarmony musl ELF64 (`/lib/ld-musl-riscv64.so.1`, `libc.so`), `.so` (`ET_DYN`), `.a` (`ET_REL`)
+
+pub type Rv64Reloc = natcore.NatArchReloc
+
+pub struct Rv64Linker {
+	pub assem: Rv64Asm
+	pub relocs: List[Rv64Reloc]
+	pub rdata: natcore.NatBuf
+	pub data: natcore.NatBuf
+	pub fnAddrs: Map[String, I64]
+	pub rdataAddrs: Map[String, I64]
+	pub dataAddrs: Map[String, I64]
+	pub externLibs: Map[String, String]
+	pub usedExterns: List[String]
+	pub usedExternSet: Set[String]
+	pub allFuncs: Map[String, ^ir.IrFunc]
+	pub definedSyms: Set[String]
+	pub preDefinedSyms: Set[String] = []
+	pub tlsOffsets: Map[String, I64]
+	pub tlsTotalSize: I64
+	pub userTlsOff: I64
+	pub userTlsSize: I64
+	pub stackFuncs: List[natcore.NatStackFuncRec]
+	pub stackFuncAggs: List[List[natcore.NatStackAggItem]]
+	pub stackSites: List[natcore.NatStackSiteRec]
+	pub debugFuncs: List[dwarf.DwarfFuncRec]
+	pub target: target.TargetSpec
+	pub isShared: Bool
+	pub sharedName: String
+	pub exportSyms: List[String]
+	pub weakSyms: Set[String] = []
+	pub fullRuntime: Bool
+	pub useLinuxSyscall: Bool
+	pub panicHandlerSym: String
+	pub curVRegRegs: List[I64]
+	pub curSaveRegs: List[I64]
+	pub curSaveOffs: List[I64]
+	pub errors: List[diag.Diagnostic]
+	pub nextLblId: I64
+	pub hasReach: Bool = false
+	pub reachFuncs: Set[String] = []
+	pub reachGlobals: Set[String] = []
+	pub reachVtables: Set[String] = []
+	pub hotUpdateMode: Bool = false
+	pub hotFuncIds: Map[String, I64] = [:]
+	pub hotFuncCount: I64 = 0
+	pub lmodMode: Bool = false
+	pub lmodBssGlobals: List[natcore.NatLmodBssSym] = []
+	pub lmodTlsGlobals: List[natcore.NatLmodTlsSym] = []
+	pub deferredBssGlobals: List[natcore.NatLmodBssSym] = []
+}
+
+fun Rv64IsAgg(k: ir.IrValKind) -> Bool {
+	match k {
+		.Aggregate(_) => true
+		_ => false
+	}
+}
+
+fun Rv64MapRuntimeSym(sym: String) -> String {
+	if sym == "lin_rt_str_len" {
+		return "lin_str_len"
+	}
+	if sym == "lin_rt_str_concat" {
+		return "lin_str_concat"
+	}
+	if sym == "lin_rt_str_eq" {
+		return "lin_str_eq"
+	}
+	if sym == "lin_rt_i64_to_str" {
+		return "lin_str_from_i64"
+	}
+	if sym == "lin_rt_print_str" {
+		return "lin_print_str"
+	}
+	if sym == "lin_rt_sb_new" {
+		return "lin_sb_new"
+	}
+	if sym == "lin_rt_sb_append" {
+		return "lin_sb_append"
+	}
+	if sym == "lin_rt_sb_append_i64" {
+		return "lin_sb_append_i64"
+	}
+	if sym == "lin_rt_sb_build" {
+		return "lin_sb_build"
+	}
+	sym
+}
+
+def Rv64Linker {
+	pub fun HasFuncSym(self, sym: String) -> Bool {
+		self.allFuncs.Has(sym) || self.definedSyms.Has(sym) || self.preDefinedSyms.Has(sym)
+	}
+
+	pub fun EmitDeferredBssGlobals(var self) {
+		for b in self.deferredBssGlobals {
+			if !self.dataAddrs.Has(b.sym) {
+				self.data.AlignTo(if b.align > 1 { b.align } else { 8 }, 0)
+				self.dataAddrs.Set(b.sym, self.data.Len())
+				self.data.EmitZeros(if b.size > 0 { b.size } else { 8 })
+			}
+		}
+	}
+
+	pub fun NewForSpec(spec: target.TargetSpec) -> Rv64Linker {
+		Rv64Linker{
+			assem: Rv64Asm.New()
+			relocs: []
+			rdata: natcore.NatBuf.New()
+			data: natcore.NatBuf.New()
+			fnAddrs: [:]
+			rdataAddrs: [:]
+			dataAddrs: [:]
+			externLibs: [:]
+			usedExterns: []
+			usedExternSet: []
+			allFuncs: [:]
+			definedSyms: []
+			tlsOffsets: [:]
+			tlsTotalSize: 0
+			userTlsOff: 0
+			userTlsSize: 0
+			stackFuncs: []
+			stackFuncAggs: []
+			stackSites: []
+			debugFuncs: []
+			target: spec
+			isShared: false
+			sharedName: ""
+			exportSyms: []
+			fullRuntime: false
+			useLinuxSyscall: false
+			panicHandlerSym: ""
+			curVRegRegs: []
+			curSaveRegs: []
+			curSaveOffs: []
+			errors: []
+			nextLblId: 1
+		}
+	}
+
+	fun FreshLbl(var self, prefix: String) -> String {
+		let id = self.nextLblId
+		self.nextLblId += 1
+		"__rv64f_" + prefix + "_" + id.ToString()
+	}
+
+	pub fun CanonicalRv64Lib(self, lib: String, sym: String) -> String {
+		let defC = linker.ElfDefaultLibc(self.target)
+		if lib == "" || lib == "c" || lib == "libc" || lib == "ucrt" || lib == "msvcrt" ||
+				lib == "System" || lib == "pthread" {
+			return defC
+		}
+		if lib == "m" || lib == "libm" {
+			if self.target.IsOhos() || self.target.IsAndroid() {
+				return defC
+			}
+			return "libm.so.6"
+		}
+		if lib == "dl" || lib == "libdl" {
+			if self.target.IsOhos() || self.target.IsAndroid() {
+				return defC
+			}
+			return "libdl.so.2"
+		}
+		if lib.Contains(".so") {
+			return lib
+		}
+		"lib" + lib + ".so"
+	}
+
+	pub fun RegisterExtern(var self, sym: String, lib: String) {
+		if !self.externLibs.Has(sym) {
+			self.externLibs.Set(sym, lib)
+		}
+		if !self.usedExternSet.Has(sym) {
+			self.usedExternSet.Add(sym)
+			self.usedExterns.Push(sym)
+		}
+	}
+
+	pub fun AllocDataSym(var self, sym: String, size: I64, align: I64) {
+		if self.dataAddrs.Has(sym) {
+			return
+		}
+		let a = if align > 1 { align } else { 8 }
+		self.data.AlignTo(a, 0)
+		self.dataAddrs.Set(sym, self.data.Len())
+		let sz = if size > 0 { size } else { 8 }
+		self.data.EmitZeros(sz)
+	}
+
+	pub fun InternRdataStr(var self, sym: String, s: String) {
+		if self.rdataAddrs.Has(sym) {
+			return
+		}
+		self.rdata.AlignTo(8, 0)
+		self.rdataAddrs.Set(sym, self.rdata.Len())
+		self.rdata.EmitCStr(s)
+	}
+
+	/// Emits PC-relative `AUIPC rd, hi20; ADDI rd, rd, lo12` targeting any symbol in `.text`/`.rdata`/`.data`.
+	fun EmitLoadSymAddr(var self, rd: I64, sym: String, addend: I64) {
+		let off = self.assem.Pos()
+		self.assem.Emit32(((rd & 0x1F) << 7) | 0x17) // AUIPC rd, 0
+		self.assem.Addi(rd, rd, 0) // ADDI rd, rd, 0
+		self.relocs.Push(Rv64Reloc{
+			off: off
+			sym: sym
+			addend: addend
+			kind: natcore.RV64_REL_PCREL
+			sec: 0
+		})
+	}
+
+	/// Emits PC-relative 2-instruction call (`AUIPC t1, hi20; JALR ra, t1, lo12`) for ±2GiB range.
+	fun EmitCallSym(var self, sym: String) {
+		let off = self.assem.Pos()
+		self.assem.Emit32((6 << 7) | 0x17) // AUIPC t1(x6), 0
+		self.assem.Jalr(1, 6, 0) // JALR ra(x1), t1(x6), 0
+		self.relocs.Push(Rv64Reloc{
+			off: off
+			sym: sym
+			addend: 0
+			kind: natcore.RV64_REL_CALL
+			sec: 0
+		})
+	}
+
+	/// Emits GOT-indirect call to an imported external C symbol via `__imp_<sym>`.
+	fun EmitCallIat(var self, sym: String) {
+		let off = self.assem.Pos()
+		self.assem.Emit32((6 << 7) | 0x17) // AUIPC t1(x6), 0
+		self.assem.Ld(6, 6, 0) // LD t1(x6), 0(t1)
+		self.relocs.Push(Rv64Reloc{
+			off: off
+			sym: "__imp_" + sym
+			addend: 0
+			kind: natcore.RV64_REL_PCREL
+			sec: 0
+		})
+		self.assem.Jalr(1, 6, 0) // JALR ra(x1), t1(x6), 0
+	}
+
+	/// Loads FP-relative address `fp + off` into `rd` (fp = s0 = x8).
+	fun EmitLeaFp(var self, rd: I64, off: I64) {
+		if off >= -2048 && off <= 2047 {
+			self.assem.Addi(rd, 8, off)
+		} else {
+			self.assem.LoadImm64(7, off)
+			self.assem.Add(rd, 8, 7)
+		}
+	}
+
+	fun EmitLoadFp64(var self, rd: I64, off: I64) {
+		if off >= -2048 && off <= 2047 {
+			self.assem.Ld(rd, 8, off)
+		} else {
+			self.assem.LoadImm64(7, off)
+			self.assem.Add(7, 8, 7)
+			self.assem.Ld(rd, 7, 0)
+		}
+	}
+
+	fun EmitStoreFp64(var self, rs: I64, off: I64) {
+		if off >= -2048 && off <= 2047 {
+			self.assem.Sd(rs, 8, off)
+		} else {
+			self.assem.LoadImm64(7, off)
+			self.assem.Add(7, 8, 7)
+			self.assem.Sd(rs, 7, 0)
+		}
+	}
+
+	fun EmitAddOff(var self, reg: I64, off: I64) {
+		if off == 0 {
+			return
+		}
+		if off >= -2048 && off <= 2047 {
+			self.assem.Addi(reg, reg, off)
+		} else {
+			self.assem.LoadImm64(7, off)
+			self.assem.Add(reg, reg, 7)
+		}
+	}
+
+	fun EmitSubSp(var self, bytes: I64) {
+		if bytes == 0 {
+			return
+		}
+		if bytes <= 2048 {
+			self.assem.Addi(2, 2, -bytes)
+		} else {
+			self.assem.LoadImm64(7, bytes)
+			self.assem.Sub(2, 2, 7)
+		}
+	}
+
+	fun EmitAddSp(var self, bytes: I64) {
+		if bytes == 0 {
+			return
+		}
+		if bytes <= 2047 {
+			self.assem.Addi(2, 2, bytes)
+		} else {
+			self.assem.LoadImm64(7, bytes)
+			self.assem.Add(2, 2, 7)
+		}
+	}
+
+	fun EmitPushFpRa(var self) {
+		self.assem.Addi(2, 2, -16)
+		self.assem.Sd(8, 2, 0)
+		self.assem.Sd(1, 2, 8)
+	}
+
+	fun EmitPopFpRa(var self) {
+		self.assem.Ld(8, 2, 0)
+		self.assem.Ld(1, 2, 8)
+		self.assem.Addi(2, 2, 16)
+	}
+
+	fun EmitPushPair(var self, r1: I64, r2: I64) {
+		self.assem.Addi(2, 2, -16)
+		self.assem.Sd(r1, 2, 0)
+		self.assem.Sd(r2, 2, 8)
+	}
+
+	fun EmitPopPair(var self, r1: I64, r2: I64) {
+		self.assem.Ld(r1, 2, 0)
+		self.assem.Ld(r2, 2, 8)
+		self.assem.Addi(2, 2, 16)
+	}
+
+	fun EmitInlineCopyRegs(var self, dstReg: I64, srcReg: I64, size: I64) {
+		if size <= 0 {
+			return
+		}
+		if size <= 64 {
+			var off = 0
+			for off + 8 <= size {
+				self.assem.Ld(28, srcReg, off)
+				self.assem.Sd(28, dstReg, off)
+				off += 8
+			}
+			for off < size {
+				self.assem.Lbu(28, srcReg, off)
+				self.assem.Sb(28, dstReg, off)
+				off += 1
+			}
+			return
+		}
+		if dstReg != 10 {
+			self.assem.Addi(10, dstReg, 0)
+		}
+		if srcReg != 11 {
+			self.assem.Addi(11, srcReg, 0)
+		}
+		self.assem.LoadImm64(12, size)
+		self.EmitCallSym("__rv64_memcpy")
+	}
+
+	fun EmitInlineZeroRegs(var self, dstReg: I64, size: I64) {
+		if size <= 0 {
+			return
+		}
+		if size <= 64 {
+			var off = 0
+			for off + 8 <= size {
+				self.assem.Sd(0, dstReg, off)
+				off += 8
+			}
+			for off < size {
+				self.assem.Sb(0, dstReg, off)
+				off += 1
+			}
+			return
+		}
+		if dstReg != 10 {
+			self.assem.Addi(10, dstReg, 0)
+		}
+		self.assem.Addi(11, 0, 0)
+		self.assem.LoadImm64(12, size)
+		self.EmitCallSym("__rv64_memset")
+	}
+
+	/// Copies `size` bytes from `srcReg` to `dstReg` using only t3..t6 (x28..x31), preserving a0..a7 / fa0..fa7.
+	fun EmitCopyNoClobber(var self, dstReg: I64, srcReg: I64, size: I64) {
+		if size <= 0 {
+			return
+		}
+		if size <= 64 {
+			var off = 0
+			for off + 8 <= size {
+				self.assem.Ld(28, srcReg, off)
+				self.assem.Sd(28, dstReg, off)
+				off += 8
+			}
+			for off < size {
+				self.assem.Lbu(28, srcReg, off)
+				self.assem.Sb(28, dstReg, off)
+				off += 1
+			}
+			return
+		}
+		self.assem.Addi(28, dstReg, 0) // t3 = dst
+		self.assem.Addi(29, srcReg, 0) // t4 = src
+		self.assem.LoadImm64(30, size) // t5 = n
+		let lp = self.FreshLbl("cpnc")
+		let dn = self.FreshLbl("cpnd")
+		self.assem.DefineLabel(lp)
+		self.assem.Bcc(0, 30, 0, dn)
+		self.assem.Lbu(31, 29, 0)
+		self.assem.Sb(31, 28, 0)
+		self.assem.Addi(28, 28, 1)
+		self.assem.Addi(29, 29, 1)
+		self.assem.Addi(30, 30, -1)
+		self.assem.Jal(0, lp)
+		self.assem.DefineLabel(dn)
+	}
+
+	/// Zeroes `size` bytes at `dstReg` using only t3..t5 (x28..x30), preserving a0..a7 / fa0..fa7.
+	fun EmitZeroNoClobber(var self, dstReg: I64, size: I64) {
+		if size <= 0 {
+			return
+		}
+		if size <= 64 {
+			var off = 0
+			for off + 8 <= size {
+				self.assem.Sd(0, dstReg, off)
+				off += 8
+			}
+			for off < size {
+				self.assem.Sb(0, dstReg, off)
+				off += 1
+			}
+			return
+		}
+		self.assem.Addi(28, dstReg, 0)
+		self.assem.LoadImm64(30, size)
+		let lp = self.FreshLbl("zmnc")
+		let dn = self.FreshLbl("zmnd")
+		self.assem.DefineLabel(lp)
+		self.assem.Bcc(0, 30, 0, dn)
+		self.assem.Sb(0, 28, 0)
+		self.assem.Addi(28, 28, 1)
+		self.assem.Addi(30, 30, -1)
+		self.assem.Jal(0, lp)
+		self.assem.DefineLabel(dn)
+	}
+
+	fun EmitRv64MemcpyAndMemset(var self) {
+		// __rv64_memcpy(dst: a0, src: a1, n: a2) -> a0
+		self.fnAddrs.Set("__rv64_memcpy", self.assem.Pos())
+		self.definedSyms.Add("__rv64_memcpy")
+		self.assem.Addi(28, 10, 0) // t3 = dst
+		self.assem.Addi(29, 11, 0) // t4 = src
+		self.assem.Addi(30, 12, 0) // t5 = n
+		let cpWord = self.FreshLbl("cpw")
+		let cpByte = self.FreshLbl("cpb")
+		let cpDone = self.FreshLbl("cpd")
+		self.assem.DefineLabel(cpWord)
+		self.assem.Addi(5, 0, 8)
+		self.assem.Bcc(6, 30, 5, cpByte) // bltu t5, 8, cpByte
+		self.assem.Ld(31, 29, 0)
+		self.assem.Sd(31, 28, 0)
+		self.assem.Addi(28, 28, 8)
+		self.assem.Addi(29, 29, 8)
+		self.assem.Addi(30, 30, -8)
+		self.assem.Jal(0, cpWord)
+		self.assem.DefineLabel(cpByte)
+		self.assem.Bcc(0, 30, 0, cpDone) // beq t5, 0, cpDone
+		self.assem.Lbu(31, 29, 0)
+		self.assem.Sb(31, 28, 0)
+		self.assem.Addi(28, 28, 1)
+		self.assem.Addi(29, 29, 1)
+		self.assem.Addi(30, 30, -1)
+		self.assem.Jal(0, cpByte)
+		self.assem.DefineLabel(cpDone)
+		self.assem.Ret()
+
+		// __rv64_memset(dst: a0, val: a1, n: a2) -> a0
+		self.fnAddrs.Set("__rv64_memset", self.assem.Pos())
+		self.definedSyms.Add("__rv64_memset")
+		self.assem.Addi(28, 10, 0) // t3 = dst
+		self.assem.Addi(30, 12, 0) // t5 = n
+		let msByte = self.FreshLbl("msb")
+		let msDone = self.FreshLbl("msd")
+		self.assem.DefineLabel(msByte)
+		self.assem.Bcc(0, 30, 0, msDone)
+		self.assem.Sb(11, 28, 0)
+		self.assem.Addi(28, 28, 1)
+		self.assem.Addi(30, 30, -1)
+		self.assem.Jal(0, msByte)
+		self.assem.DefineLabel(msDone)
+		self.assem.Ret()
+	}
+
+	fun EmitDivZeroPanicStubs(var self) {
+		if self.definedSyms.Has("__lin_nat_panic_div0") {
+			return
+		}
+		self.InternRdataStr("__lin_div0_msg", "division by zero")
+		self.InternRdataStr("__lin_mod0_msg", "modulo by zero")
+
+		self.fnAddrs.Set("__lin_nat_panic_div0", self.assem.Pos())
+		self.definedSyms.Add("__lin_nat_panic_div0")
+		self.EmitPushFpRa()
+		self.assem.Addi(8, 2, 0)
+		self.assem.Addi(2, 2, -16)
+		self.EmitLoadSymAddr(5, "__lin_div0_msg", 0)
+		self.assem.Sd(5, 2, 0)
+		self.assem.Addi(5, 0, 16)
+		self.assem.Sd(5, 2, 8)
+		self.assem.Addi(10, 2, 0)
+		self.EmitCallSym("lin_panic")
+		self.assem.Addi(2, 2, 16)
+		self.EmitPopFpRa()
+		self.assem.Ret()
+
+		self.fnAddrs.Set("__lin_nat_panic_mod0", self.assem.Pos())
+		self.definedSyms.Add("__lin_nat_panic_mod0")
+		self.EmitPushFpRa()
+		self.assem.Addi(8, 2, 0)
+		self.assem.Addi(2, 2, -16)
+		self.EmitLoadSymAddr(5, "__lin_mod0_msg", 0)
+		self.assem.Sd(5, 2, 0)
+		self.assem.Addi(5, 0, 14)
+		self.assem.Sd(5, 2, 8)
+		self.assem.Addi(10, 2, 0)
+		self.EmitCallSym("lin_panic")
+		self.assem.Addi(2, 2, 16)
+		self.EmitPopFpRa()
+		self.assem.Ret()
+	}
+
+	/// Emits minimal standalone runtime when compiling without `runtime/*.lin` (e.g., fast `.so`/`.a`, UEFI, or no-runtime tests).
+	pub fun EmitCoreRuntime(var self, entrySym: String, entryRetNonVoid: Bool, isUefi: Bool) {
+		self.EmitRv64MemcpyAndMemset()
+		if isUefi {
+			if !self.isShared && !self.HasFuncSym("_start") && !self.HasFuncSym("efi_main") {
+				self.fnAddrs.Set("_start", self.assem.Pos())
+				self.definedSyms.Add("_start")
+				self.EmitPushFpRa()
+				self.assem.Addi(8, 2, 0)
+				if entrySym != "" {
+					self.EmitCallSym(entrySym)
+					if !entryRetNonVoid {
+						self.assem.Addi(10, 0, 0)
+					}
+				} else {
+					self.assem.Addi(10, 0, 0)
+				}
+				self.EmitPopFpRa()
+				self.assem.Ret()
+			}
+			self.fnAddrs.Set("lin_panic", self.assem.Pos())
+			self.definedSyms.Add("lin_panic")
+			if self.panicHandlerSym != "" {
+				self.EmitPushFpRa()
+				self.assem.Addi(8, 2, 0)
+				self.EmitCallSym(self.panicHandlerSym)
+				self.EmitPopFpRa()
+			}
+			self.assem.Ebreak()
+
+			self.fnAddrs.Set("lin_str_len", self.assem.Pos())
+			self.definedSyms.Add("lin_str_len")
+			self.assem.Ld(10, 10, 8)
+			self.assem.Ret()
+
+			self.EmitDivZeroPanicStubs()
+			return
+		}
+		self.AllocDataSym("__rv64_heap_buf", 65536, 16)
+		self.AllocDataSym("__rv64_heap_off", 8, 8)
+
+		if !self.isShared && !self.HasFuncSym("_start") {
+			self.fnAddrs.Set("_start", self.assem.Pos())
+			self.definedSyms.Add("_start")
+			self.assem.Addi(8, 0, 0) // fp = 0
+			self.assem.Addi(18, 0, 0) // s2 = exit code
+			if entrySym != "" {
+				self.EmitCallSym(entrySym)
+				if entryRetNonVoid {
+					self.assem.Addi(18, 10, 0)
+				}
+			}
+			self.assem.Addi(10, 18, 0)
+			self.assem.Addi(17, 0, 94) // SYS_exit_group
+			self.assem.Ecall()
+			self.assem.Ebreak()
+		}
+
+		// __rv64_alloc(size: a0) -> a0 (bump allocator in static 64KB buffer)
+		self.fnAddrs.Set("__rv64_alloc", self.assem.Pos())
+		self.definedSyms.Add("__rv64_alloc")
+		self.assem.Addi(5, 10, 15)
+		self.assem.IType(-16, 5, 7, 5, 0x13) // andi t0, t0, -16
+		self.EmitLoadSymAddr(6, "__rv64_heap_off", 0)
+		self.assem.Ld(7, 6, 0)
+		self.assem.Add(28, 7, 5)
+		self.assem.Sd(28, 6, 0)
+		self.EmitLoadSymAddr(10, "__rv64_heap_buf", 0)
+		self.assem.Add(10, 10, 7)
+		self.assem.Ret()
+
+		self.fnAddrs.Set("lin_gc_alloc", self.assem.Pos())
+		self.definedSyms.Add("lin_gc_alloc")
+		self.assem.Ld(10, 10, 8)
+		self.EmitCallSym("__rv64_alloc")
+		self.assem.Ret()
+
+		self.fnAddrs.Set("lin_panic", self.assem.Pos())
+		self.definedSyms.Add("lin_panic")
+		self.assem.Addi(10, 0, 1)
+		self.assem.Addi(17, 0, 94)
+		self.assem.Ecall()
+		self.assem.Ebreak()
+
+		self.fnAddrs.Set("lin_str_len", self.assem.Pos())
+		self.definedSyms.Add("lin_str_len")
+		self.assem.Ld(10, 10, 8)
+		self.assem.Ret()
+
+		self.EmitDivZeroPanicStubs()
+	}
+
+	/// Emits full pure-Lin runtime stubs for RISC-V 64 Linux (zero-libc syscall or dynamic glibc) & OHOS (musl).
+	pub fun EmitFullRuntimeStubs(var self, entrySym: String, entryRetNonVoid: Bool) {
+		let cLib = linker.ElfDefaultLibc(self.target)
+		self.fnAddrs.Set("__lin_text_base", 0)
+		self.rdataAddrs.Set("__lin_rdata_base", 0)
+
+		// __lin_user_panic_hook(msg: a0)
+		self.fnAddrs.Set("__lin_user_panic_hook", self.assem.Pos())
+		self.definedSyms.Add("__lin_user_panic_hook")
+		if self.panicHandlerSym != "" {
+			self.EmitPushFpRa()
+			self.assem.Addi(8, 2, 0)
+			self.EmitCallSym(self.panicHandlerSym)
+			self.EmitPopFpRa()
+		}
+		self.assem.Ret()
+
+		self.AllocDataSym("__lin_tls_slot_var", 8, 8)
+		self.AllocDataSym("__lin_gc_safepoint_flag", 8, 8)
+		self.AllocDataSym("__lin_gc_wb_enabled", 8, 8)
+
+		if !self.useLinuxSyscall {
+			if !self.isShared {
+				self.RegisterExtern("__libc_start_main", cLib)
+			}
+			self.RegisterExtern("pthread_key_create", cLib)
+			if self.isShared {
+				self.RegisterExtern("pthread_key_delete", cLib)
+			}
+			self.RegisterExtern("pthread_getspecific", cLib)
+			self.RegisterExtern("pthread_setspecific", cLib)
+			self.RegisterExtern("calloc", cLib)
+		} else {
+			self.AllocDataSym("__lin_sys_envp", 8, 8)
+			self.AllocDataSym("__lin_sys_main_tls_page", 4096, 16)
+		}
+
+		self.EmitRv64MemcpyAndMemset()
+
+		if self.useLinuxSyscall {
+			// Pure RISC-V 64 Linux syscall _start (zero libc, statically linked ELF64)
+			if !self.HasFuncSym("_start") {
+				self.fnAddrs.Set("_start", self.assem.Pos())
+				self.definedSyms.Add("_start")
+				self.assem.Addi(8, 0, 0) // fp = 0
+				self.assem.Ld(18, 2, 0) // s2 = argc
+				self.assem.Addi(19, 2, 8) // s3 = argv
+				// envp = argv + (argc + 1) * 8
+				self.assem.Addi(5, 18, 1)
+				self.assem.Slli(5, 5, 3)
+				self.assem.Add(5, 19, 5)
+				self.EmitLoadSymAddr(6, "__lin_sys_envp", 0)
+				self.assem.Sd(5, 6, 0)
+				// Initialize main thread tp (x4) = &__lin_sys_main_tls_page; tlsPage[0] = tlsPage
+				self.EmitLoadSymAddr(4, "__lin_sys_main_tls_page", 0)
+				self.assem.Sd(4, 4, 0)
+				if self.HasFuncSym("__lin_rt_init_globals") {
+					self.EmitCallSym("__lin_rt_init_globals")
+				}
+				if self.HasFuncSym("__lin_user_init_globals") {
+					self.EmitCallSym("__lin_user_init_globals")
+				}
+				if self.hotUpdateMode && self.HasFuncSym("lin_hot_register_baseline_desc") {
+					self.EmitLoadSymAddr(10, "__lin_hot_baseline_desc", 0)
+					self.EmitCallSym("lin_hot_register_baseline_desc")
+				}
+				if self.HasFuncSym("lin_os_set_args") {
+					self.assem.Addi(10, 18, 0)
+					self.assem.Addi(11, 19, 0)
+					self.EmitCallSym("lin_os_set_args")
+				}
+				self.assem.Addi(18, 0, 0)
+				if entrySym != "" {
+					self.EmitCallSym(entrySym)
+					if entryRetNonVoid {
+						self.assem.Addi(18, 10, 0)
+					}
+				}
+				if self.HasFuncSym("lin_gc_shutdown") {
+					self.EmitCallSym("lin_gc_shutdown")
+				}
+				self.assem.Addi(10, 18, 0)
+				self.assem.Addi(17, 0, 94) // SYS_exit_group
+				self.assem.Ecall()
+				self.assem.Ebreak()
+			}
+
+			// lin_sys_syscall1(nr: a0, arg0: a1) -> a0
+			self.fnAddrs.Set("lin_sys_syscall1", self.assem.Pos())
+			self.definedSyms.Add("lin_sys_syscall1")
+			self.assem.Addi(17, 10, 0)
+			self.assem.Addi(10, 11, 0)
+			self.assem.Ecall()
+			self.assem.Ret()
+
+			// lin_sys_syscall2(nr: a0, arg0: a1, arg1: a2) -> a0
+			self.fnAddrs.Set("lin_sys_syscall2", self.assem.Pos())
+			self.definedSyms.Add("lin_sys_syscall2")
+			self.assem.Addi(17, 10, 0)
+			self.assem.Addi(10, 11, 0)
+			self.assem.Addi(11, 12, 0)
+			self.assem.Ecall()
+			self.assem.Ret()
+
+			// lin_sys_syscall3(nr: a0, arg0: a1, arg1: a2, arg2: a3) -> a0
+			self.fnAddrs.Set("lin_sys_syscall3", self.assem.Pos())
+			self.definedSyms.Add("lin_sys_syscall3")
+			self.assem.Addi(17, 10, 0)
+			self.assem.Addi(10, 11, 0)
+			self.assem.Addi(11, 12, 0)
+			self.assem.Addi(12, 13, 0)
+			self.assem.Ecall()
+			self.assem.Ret()
+
+			// lin_sys_syscall4(nr: a0, arg0: a1, arg1: a2, arg2: a3, arg3: a4) -> a0
+			self.fnAddrs.Set("lin_sys_syscall4", self.assem.Pos())
+			self.definedSyms.Add("lin_sys_syscall4")
+			self.assem.Addi(17, 10, 0)
+			self.assem.Addi(10, 11, 0)
+			self.assem.Addi(11, 12, 0)
+			self.assem.Addi(12, 13, 0)
+			self.assem.Addi(13, 14, 0)
+			self.assem.Ecall()
+			self.assem.Ret()
+
+			// lin_sys_syscall6(nr: a0, a0: a1, a1: a2, a2: a3, a3: a4, a4: a5, a5: a6) -> a0
+			self.fnAddrs.Set("lin_sys_syscall6", self.assem.Pos())
+			self.definedSyms.Add("lin_sys_syscall6")
+			self.assem.Addi(17, 10, 0)
+			self.assem.Addi(10, 11, 0)
+			self.assem.Addi(11, 12, 0)
+			self.assem.Addi(12, 13, 0)
+			self.assem.Addi(13, 14, 0)
+			self.assem.Addi(14, 15, 0)
+			self.assem.Addi(15, 16, 0)
+			self.assem.Ecall()
+			self.assem.Ret()
+
+			// lin_sys_envp() -> a0
+			self.fnAddrs.Set("lin_sys_envp", self.assem.Pos())
+			self.definedSyms.Add("lin_sys_envp")
+			self.EmitLoadSymAddr(5, "__lin_sys_envp", 0)
+			self.assem.Ld(10, 5, 0)
+			self.assem.Ret()
+
+			// lin_sys_tls_base() -> a0 (tp)
+			self.fnAddrs.Set("lin_sys_tls_base", self.assem.Pos())
+			self.definedSyms.Add("lin_sys_tls_base")
+			self.assem.Addi(10, 4, 0)
+			self.assem.Ret()
+
+			// __errno_location() -> &tlsPage[1] (tp + 8)
+			self.fnAddrs.Set("__errno_location", self.assem.Pos())
+			self.definedSyms.Add("__errno_location")
+			self.assem.Addi(10, 4, 8)
+			self.assem.Ret()
+
+			// lin_sys_clone_thread(fnPtr: a0, arg: a1, stackTop: a2, tlsBase: a3) -> tid (a0)
+			self.fnAddrs.Set("lin_sys_clone_thread", self.assem.Pos())
+			self.definedSyms.Add("lin_sys_clone_thread")
+			self.assem.Addi(12, 12, -16)
+			self.assem.Sd(10, 12, 0) // fnPtr
+			self.assem.Sd(11, 12, 8) // arg
+			self.assem.LoadImm64(10, 0x3D0F00) // CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|SETTLS
+			self.assem.Addi(11, 12, 0) // child stack
+			self.assem.Addi(12, 0, 0) // ptid
+			// a3 = tlsBase already (RISC-V Linux clone: flags, stack, ptid, tls, ctid)
+			self.assem.Addi(14, 0, 0) // ctid
+			self.assem.Addi(17, 0, 220) // SYS_clone
+			self.assem.Ecall()
+			let cloneParent = self.FreshLbl("cl_par")
+			self.assem.Bcc(1, 10, 0, cloneParent) // bne a0, zero, parent
+			// Child thread:
+			self.assem.Ld(6, 2, 0) // fnPtr
+			self.assem.Ld(10, 2, 8) // arg
+			self.assem.Addi(2, 2, 16)
+			self.assem.Addi(8, 0, 0) // fp = 0
+			self.assem.Jalr(1, 6, 0)
+			self.assem.Addi(10, 0, 0)
+			self.assem.Addi(17, 0, 93) // SYS_exit
+			self.assem.Ecall()
+			self.assem.Ebreak()
+			self.assem.DefineLabel(cloneParent)
+			self.assem.Ret()
+
+			// snprintf(buf: a0, cap: a1, fmt: a2, ...) -> lin_sys_vsnprintf(buf, cap, fmt, gpArr, fpArr, stkArr)
+			self.fnAddrs.Set("snprintf", self.assem.Pos())
+			self.definedSyms.Add("snprintf")
+			self.EmitPushFpRa()
+			self.assem.Addi(2, 2, -112)
+			self.assem.Sd(13, 2, 0)
+			self.assem.Sd(14, 2, 8)
+			self.assem.Sd(15, 2, 16)
+			self.assem.Sd(16, 2, 24)
+			self.assem.Sd(17, 2, 32)
+			var fsi = 0
+			for fsi < 8 {
+				self.assem.Fsd(10 + fsi, 2, 40 + fsi * 8)
+				fsi += 1
+			}
+			self.assem.Addi(13, 2, 0) // gpArr (a3..a7)
+			self.assem.Addi(14, 2, 40) // fpArr (fa0..fa7)
+			self.assem.Addi(15, 2, 128) // stkArr (callerSP)
+			self.EmitCallSym("lin_sys_vsnprintf")
+			self.assem.Addi(2, 2, 112)
+			self.EmitPopFpRa()
+			self.assem.Ret()
+
+			// printf(fmt: a0, ...) -> lin_sys_vprintf(fmt, gpArr, fpArr, stkArr)
+			self.fnAddrs.Set("printf", self.assem.Pos())
+			self.definedSyms.Add("printf")
+			self.EmitPushFpRa()
+			self.assem.Addi(2, 2, -128)
+			self.assem.Sd(11, 2, 0)
+			self.assem.Sd(12, 2, 8)
+			self.assem.Sd(13, 2, 16)
+			self.assem.Sd(14, 2, 24)
+			self.assem.Sd(15, 2, 32)
+			self.assem.Sd(16, 2, 40)
+			self.assem.Sd(17, 2, 48)
+			fsi = 0
+			for fsi < 8 {
+				self.assem.Fsd(10 + fsi, 2, 56 + fsi * 8)
+				fsi += 1
+			}
+			self.assem.Addi(11, 2, 0) // gpArr (a1..a7)
+			self.assem.Addi(12, 2, 56) // fpArr (fa0..fa7)
+			self.assem.Addi(13, 2, 144) // stkArr (callerSP)
+			self.EmitCallSym("lin_sys_vprintf")
+			self.assem.Addi(2, 2, 128)
+			self.EmitPopFpRa()
+			self.assem.Ret()
+		} else if !self.isShared {
+			// Dynamic Linux glibc / OHOS musl _start -> __libc_start_main
+			if !self.HasFuncSym("_start") {
+				self.fnAddrs.Set("_start", self.assem.Pos())
+				self.definedSyms.Add("_start")
+				self.assem.Addi(8, 0, 0) // fp = 0
+				self.assem.Addi(1, 0, 0) // ra = 0
+				self.assem.Addi(15, 10, 0) // a5 = rtld_fini
+				self.assem.Ld(11, 2, 0) // a1 = argc
+				self.assem.Addi(12, 2, 8) // a2 = argv
+				self.assem.Addi(16, 2, 0) // a6 = stack_end
+				self.assem.Addi(13, 0, 0) // a3 = init
+				self.assem.Addi(14, 0, 0) // a4 = fini
+				self.EmitLoadSymAddr(10, "__lin_crt_main", 0) // a0 = main
+				self.EmitCallIat("__libc_start_main")
+				self.assem.Ebreak()
+			}
+
+			self.fnAddrs.Set("__lin_crt_main", self.assem.Pos())
+			self.definedSyms.Add("__lin_crt_main")
+			self.EmitPushFpRa()
+			self.assem.Addi(8, 0, 0) // sentinel fp = 0 terminates GC stack walk
+			self.EmitPushPair(18, 19)
+			self.assem.Addi(18, 10, 0) // s2 = argc
+			self.assem.Addi(19, 11, 0) // s3 = argv
+			self.EmitLoadSymAddr(10, "__lin_tls_slot_var", 0)
+			self.assem.Addi(11, 0, 0)
+			self.EmitCallIat("pthread_key_create")
+			if self.HasFuncSym("__lin_rt_init_globals") {
+				self.EmitCallSym("__lin_rt_init_globals")
+			}
+			if self.HasFuncSym("__lin_user_init_globals") {
+				self.EmitCallSym("__lin_user_init_globals")
+			}
+			if self.hotUpdateMode && self.HasFuncSym("lin_hot_register_baseline_desc") {
+				self.EmitLoadSymAddr(10, "__lin_hot_baseline_desc", 0)
+				self.EmitCallSym("lin_hot_register_baseline_desc")
+			}
+			if self.HasFuncSym("lin_os_set_args") {
+				self.assem.Addi(10, 18, 0)
+				self.assem.Addi(11, 19, 0)
+				self.EmitCallSym("lin_os_set_args")
+			}
+			self.assem.Addi(18, 0, 0)
+			if entrySym != "" {
+				self.EmitCallSym(entrySym)
+				if entryRetNonVoid {
+					self.assem.Addi(18, 10, 0)
+				}
+			}
+			if self.HasFuncSym("lin_gc_shutdown") {
+				self.EmitCallSym("lin_gc_shutdown")
+			}
+			self.assem.Addi(10, 18, 0)
+			self.EmitPopPair(18, 19)
+			self.EmitPopFpRa()
+			self.assem.Ret()
+		}
+
+		if self.isShared {
+			self.AllocDataSym("__lin_so_inited", 8, 8)
+			// __lin_so_init(): idempotent ELF64 DT_INIT_ARRAY constructor
+			self.fnAddrs.Set("__lin_so_init", self.assem.Pos())
+			self.definedSyms.Add("__lin_so_init")
+			self.EmitPushFpRa()
+			self.assem.Addi(8, 0, 0)
+			self.EmitLoadSymAddr(10, "__lin_so_inited", 0)
+			self.assem.Addi(11, 0, 0)
+			self.assem.Addi(12, 0, 1)
+			self.EmitCallSym("lin_nat_atomic_cas_i64")
+			let soInitSkip = self.FreshLbl("soinitskip")
+			self.assem.Bcc(0, 10, 0, soInitSkip) // beq
+			self.EmitLoadSymAddr(10, "__lin_tls_slot_var", 0)
+			self.assem.Addi(11, 0, 0)
+			self.EmitCallIat("pthread_key_create")
+			if self.HasFuncSym("__lin_rt_init_globals") {
+				self.EmitCallSym("__lin_rt_init_globals")
+			}
+			if self.HasFuncSym("__lin_user_init_globals") {
+				let hasInhibit = self.HasFuncSym("lin_gc_inhibit_set")
+				if hasInhibit {
+					self.assem.Addi(10, 0, 1)
+					self.EmitCallSym("lin_gc_inhibit_set")
+				}
+				self.EmitCallSym("__lin_user_init_globals")
+				if hasInhibit {
+					self.assem.Addi(10, 0, 0)
+					self.EmitCallSym("lin_gc_inhibit_set")
+				}
+			}
+			if self.hotUpdateMode && self.HasFuncSym("lin_hot_register_baseline_desc") {
+				self.EmitLoadSymAddr(10, "__lin_hot_baseline_desc", 0)
+				self.EmitCallSym("lin_hot_register_baseline_desc")
+			}
+			if self.HasFuncSym("lin_gc_export_leave") {
+				self.assem.Addi(10, 0, 1)
+				self.EmitCallSym("lin_gc_export_leave")
+			}
+			self.assem.DefineLabel(soInitSkip)
+			self.EmitPopFpRa()
+			self.assem.Ret()
+
+			// __lin_so_fini(): idempotent ELF64 DT_FINI_ARRAY destructor
+			self.fnAddrs.Set("__lin_so_fini", self.assem.Pos())
+			self.definedSyms.Add("__lin_so_fini")
+			self.EmitPushFpRa()
+			self.assem.Addi(8, 0, 0)
+			self.EmitLoadSymAddr(10, "__lin_so_inited", 0)
+			self.assem.Addi(11, 0, 1)
+			self.assem.Addi(12, 0, 0)
+			self.EmitCallSym("lin_nat_atomic_cas_i64")
+			let soFiniSkip = self.FreshLbl("sofiniskip")
+			self.assem.Bcc(0, 10, 0, soFiniSkip) // beq
+			if self.HasFuncSym("lin_gc_shutdown") {
+				self.EmitCallSym("lin_gc_shutdown")
+			}
+			self.EmitLoadSymAddr(5, "__lin_tls_slot_var", 0)
+			self.assem.Lwu(10, 5, 0)
+			self.EmitCallIat("pthread_key_delete")
+			self.assem.DefineLabel(soFiniSkip)
+			self.EmitPopFpRa()
+			self.assem.Ret()
+		}
+
+		// __lin_tls_get() -> a0
+		self.fnAddrs.Set("__lin_tls_get", self.assem.Pos())
+		self.definedSyms.Add("__lin_tls_get")
+		if self.useLinuxSyscall {
+			self.assem.Ld(10, 4, 16) // tp[2]
+			let tlsSlow = self.FreshLbl("tlss")
+			self.assem.Bcc(0, 10, 0, tlsSlow)
+			self.assem.Ret()
+			self.assem.DefineLabel(tlsSlow)
+			self.EmitPushFpRa()
+			self.assem.Addi(8, 2, 0)
+			self.EmitPushPair(18, 19)
+			let tlsSz = if self.tlsTotalSize > 0 {
+				self.tlsTotalSize
+			} else {
+				64
+			}
+			self.assem.Addi(10, 0, 1)
+			self.assem.LoadImm64(11, tlsSz)
+			self.EmitCallSym("calloc")
+			self.assem.Addi(18, 10, 0)
+			self.assem.Sd(18, 4, 16)
+			if self.HasFuncSym("__lin_user_tls_init") {
+				self.EmitCallSym("__lin_user_tls_init")
+			}
+			self.assem.Addi(10, 18, 0)
+			self.EmitPopPair(18, 19)
+			self.EmitPopFpRa()
+			self.assem.Ret()
+		} else {
+			self.EmitPushFpRa()
+			self.assem.Addi(8, 2, 0)
+			self.EmitPushPair(18, 19)
+			self.EmitLoadSymAddr(5, "__lin_tls_slot_var", 0)
+			self.assem.Lwu(10, 5, 0)
+			self.EmitCallIat("pthread_getspecific")
+			let tlsDone = self.FreshLbl("tlsd")
+			self.assem.Bcc(1, 10, 0, tlsDone)
+			let tlsSz = if self.tlsTotalSize > 0 {
+				self.tlsTotalSize
+			} else {
+				64
+			}
+			self.assem.Addi(10, 0, 1)
+			self.assem.LoadImm64(11, tlsSz)
+			self.EmitCallIat("calloc")
+			self.assem.Addi(18, 10, 0)
+			self.EmitLoadSymAddr(5, "__lin_tls_slot_var", 0)
+			self.assem.Lwu(10, 5, 0)
+			self.assem.Addi(11, 18, 0)
+			self.EmitCallIat("pthread_setspecific")
+			if self.HasFuncSym("__lin_user_tls_init") {
+				self.EmitCallSym("__lin_user_tls_init")
+			}
+			self.assem.Addi(10, 18, 0)
+			self.assem.DefineLabel(tlsDone)
+			self.EmitPopPair(18, 19)
+			self.EmitPopFpRa()
+			self.assem.Ret()
+		}
+
+		// lin_nat_setjmp(buf: a0) -> 0
+		self.fnAddrs.Set("lin_nat_setjmp", self.assem.Pos())
+		self.definedSyms.Add("lin_nat_setjmp")
+		self.assem.Sd(9, 10, 0) // s1
+		self.assem.Sd(8, 10, 8) // s0/fp
+		self.assem.Sd(18, 10, 16) // s2
+		self.assem.Sd(19, 10, 24) // s3
+		self.assem.Sd(20, 10, 32) // s4
+		self.assem.Sd(21, 10, 40) // s5
+		self.assem.Sd(22, 10, 48) // s6
+		self.assem.Sd(23, 10, 56) // s7
+		self.assem.Sd(2, 10, 64) // sp (ctx[8])
+		self.assem.Sd(1, 10, 72) // ra (ctx[9])
+		self.assem.Sd(24, 10, 80) // s8
+		self.assem.Sd(25, 10, 88) // s9
+		self.assem.Sd(26, 10, 96) // s10
+		self.assem.Sd(27, 10, 104) // s11
+		self.assem.Fsd(8, 10, 112)
+		self.assem.Fsd(9, 10, 120)
+		var fi = 18
+		for fi <= 27 {
+			self.assem.Fsd(fi, 10, 128 + (fi - 18) * 8)
+			fi += 1
+		}
+		self.assem.Addi(10, 0, 0)
+		self.assem.Ret()
+
+		// lin_nat_longjmp(buf: a0, val: a1)
+		self.fnAddrs.Set("lin_nat_longjmp", self.assem.Pos())
+		self.definedSyms.Add("lin_nat_longjmp")
+		self.assem.Addi(5, 10, 0)
+		self.assem.Addi(10, 11, 0)
+		let ljNz = self.FreshLbl("ljnz")
+		self.assem.Bcc(1, 10, 0, ljNz)
+		self.assem.Addi(10, 0, 1)
+		self.assem.DefineLabel(ljNz)
+		self.assem.Ld(9, 5, 0)
+		self.assem.Ld(8, 5, 8)
+		self.assem.Ld(18, 5, 16)
+		self.assem.Ld(19, 5, 24)
+		self.assem.Ld(20, 5, 32)
+		self.assem.Ld(21, 5, 40)
+		self.assem.Ld(22, 5, 48)
+		self.assem.Ld(23, 5, 56)
+		self.assem.Ld(2, 5, 64)
+		self.assem.Ld(1, 5, 72)
+		self.assem.Ld(24, 5, 80)
+		self.assem.Ld(25, 5, 88)
+		self.assem.Ld(26, 5, 96)
+		self.assem.Ld(27, 5, 104)
+		self.assem.Fld(8, 5, 112)
+		self.assem.Fld(9, 5, 120)
+		fi = 18
+		for fi <= 27 {
+			self.assem.Fld(fi, 5, 128 + (fi - 18) * 8)
+			fi += 1
+		}
+		self.assem.Ret()
+
+		// lin_nat_ctx_switch(fromCtx: a0, toCtx: a1)
+		self.fnAddrs.Set("lin_nat_ctx_switch", self.assem.Pos())
+		self.definedSyms.Add("lin_nat_ctx_switch")
+		self.assem.Sd(9, 10, 0)
+		self.assem.Sd(8, 10, 8)
+		self.assem.Sd(18, 10, 16)
+		self.assem.Sd(19, 10, 24)
+		self.assem.Sd(20, 10, 32)
+		self.assem.Sd(21, 10, 40)
+		self.assem.Sd(22, 10, 48)
+		self.assem.Sd(23, 10, 56)
+		self.assem.Sd(2, 10, 64)
+		self.assem.Sd(1, 10, 72)
+		self.assem.Sd(24, 10, 80)
+		self.assem.Sd(25, 10, 88)
+		self.assem.Sd(26, 10, 96)
+		self.assem.Sd(27, 10, 104)
+		self.assem.Fsd(8, 10, 112)
+		self.assem.Fsd(9, 10, 120)
+		fi = 18
+		for fi <= 27 {
+			self.assem.Fsd(fi, 10, 128 + (fi - 18) * 8)
+			fi += 1
+		}
+		self.assem.Ld(9, 11, 0)
+		self.assem.Ld(8, 11, 8)
+		self.assem.Ld(18, 11, 16)
+		self.assem.Ld(19, 11, 24)
+		self.assem.Ld(20, 11, 32)
+		self.assem.Ld(21, 11, 40)
+		self.assem.Ld(22, 11, 48)
+		self.assem.Ld(23, 11, 56)
+		self.assem.Ld(2, 11, 64)
+		self.assem.Ld(6, 11, 72)
+		self.assem.Ld(24, 11, 80)
+		self.assem.Ld(25, 11, 88)
+		self.assem.Ld(26, 11, 96)
+		self.assem.Ld(27, 11, 104)
+		self.assem.Fld(8, 11, 112)
+		self.assem.Fld(9, 11, 120)
+		fi = 18
+		for fi <= 27 {
+			self.assem.Fld(fi, 11, 128 + (fi - 18) * 8)
+			fi += 1
+		}
+		self.assem.Addi(1, 6, 0)
+		self.assem.Jalr(0, 6, 0)
+
+		// lin_nat_coro_tramp & lin_nat_coro_tramp_addr
+		if self.HasFuncSym("lin_sched_coro_entry") {
+			self.fnAddrs.Set("lin_nat_coro_tramp", self.assem.Pos())
+			self.definedSyms.Add("lin_nat_coro_tramp")
+			self.assem.Addi(8, 0, 0)
+			self.assem.Addi(1, 0, 0)
+			self.EmitPushFpRa()
+			self.assem.Addi(8, 2, 0)
+			self.EmitCallSym("lin_sched_coro_entry")
+			self.assem.Ebreak()
+
+			self.fnAddrs.Set("lin_nat_coro_tramp_addr", self.assem.Pos())
+			self.definedSyms.Add("lin_nat_coro_tramp_addr")
+			self.EmitLoadSymAddr(10, "lin_nat_coro_tramp", 0)
+			self.assem.Ret()
+		}
+
+		// lin_nat_recover_tramp(wrapPtr: a0)
+		// wrap: [0]=thunk, [8]=env, [16]=mode (0=scalar,1=sret,2=float,3=void), [24]=outPtr
+		self.fnAddrs.Set("lin_nat_recover_tramp", self.assem.Pos())
+		self.definedSyms.Add("lin_nat_recover_tramp")
+		self.EmitPushFpRa()
+		self.assem.Addi(8, 2, 0)
+		self.EmitPushPair(18, 19)
+		self.assem.Addi(18, 10, 0) // s2 = wrapPtr
+		self.assem.Ld(5, 18, 16) // mode
+		self.assem.Addi(6, 0, 1)
+		let recNotSret = self.FreshLbl("recns")
+		let recDone = self.FreshLbl("recd")
+		self.assem.Bcc(1, 5, 6, recNotSret) // bne mode, 1
+		// sret mode: a0 = outPtr, a1 = env
+		self.assem.Ld(10, 18, 24)
+		self.assem.Ld(11, 18, 8)
+		self.assem.Ld(6, 18, 0)
+		self.assem.Jalr(1, 6, 0)
+		self.assem.Jal(0, recDone)
+		self.assem.DefineLabel(recNotSret)
+		self.assem.Ld(10, 18, 8) // env
+		self.assem.Ld(6, 18, 0) // thunk
+		self.assem.Jalr(1, 6, 0)
+		self.assem.Ld(5, 18, 16) // mode
+		self.assem.Addi(6, 0, 3)
+		self.assem.Bcc(0, 5, 6, recDone) // void
+		self.assem.Addi(6, 0, 2)
+		let recScalar = self.FreshLbl("recsc")
+		self.assem.Bcc(1, 5, 6, recScalar) // not float
+		self.assem.FmvXD(10, 10) // fa0 -> a0
+		self.assem.DefineLabel(recScalar)
+		self.assem.Ld(7, 18, 24)
+		self.assem.Sd(10, 7, 0)
+		self.assem.DefineLabel(recDone)
+		self.EmitPopPair(18, 19)
+		self.EmitPopFpRa()
+		self.assem.Ret()
+
+		// GC metadata accessors
+		self.fnAddrs.Set("lin_nat_text_base", self.assem.Pos())
+		self.definedSyms.Add("lin_nat_text_base")
+		self.EmitLoadSymAddr(10, "__lin_text_base", 0)
+		self.assem.Ret()
+
+		self.fnAddrs.Set("lin_nat_text_end", self.assem.Pos())
+		self.definedSyms.Add("lin_nat_text_end")
+		self.EmitLoadSymAddr(10, "__lin_text_end", 0)
+		self.assem.Ret()
+
+		self.fnAddrs.Set("lin_nat_rdata_base", self.assem.Pos())
+		self.definedSyms.Add("lin_nat_rdata_base")
+		self.EmitLoadSymAddr(10, "__lin_rdata_base", 0)
+		self.assem.Ret()
+
+		self.fnAddrs.Set("lin_nat_stack_funcs", self.assem.Pos())
+		self.definedSyms.Add("lin_nat_stack_funcs")
+		self.EmitLoadSymAddr(10, "__lin_stack_funcs", 0)
+		self.assem.Ret()
+
+		self.fnAddrs.Set("lin_nat_stack_func_count", self.assem.Pos())
+		self.definedSyms.Add("lin_nat_stack_func_count")
+		self.EmitLoadSymAddr(5, "__lin_stack_func_count", 0)
+		self.assem.Ld(10, 5, 0)
+		self.assem.Ret()
+
+		self.fnAddrs.Set("lin_nat_stack_sites", self.assem.Pos())
+		self.definedSyms.Add("lin_nat_stack_sites")
+		self.EmitLoadSymAddr(10, "__lin_stack_sites", 0)
+		self.assem.Ret()
+
+		self.fnAddrs.Set("lin_nat_stack_site_count", self.assem.Pos())
+		self.definedSyms.Add("lin_nat_stack_site_count")
+		self.EmitLoadSymAddr(5, "__lin_stack_site_count", 0)
+		self.assem.Ld(10, 5, 0)
+		self.assem.Ret()
+
+		self.fnAddrs.Set("lin_nat_debug_funcs", self.assem.Pos())
+		self.definedSyms.Add("lin_nat_debug_funcs")
+		self.EmitLoadSymAddr(10, "__lin_debug_funcs", 0)
+		self.assem.Ret()
+
+		self.fnAddrs.Set("lin_nat_debug_func_count", self.assem.Pos())
+		self.definedSyms.Add("lin_nat_debug_func_count")
+		self.EmitLoadSymAddr(5, "__lin_debug_func_count", 0)
+		self.assem.Ld(10, 5, 0)
+		self.assem.Ret()
+
+		// lin_nat_gc_capture_and_collect(cb: a0): passes (&regs[0], callerFp, callerRa)
+		self.fnAddrs.Set("lin_nat_gc_capture_and_collect", self.assem.Pos())
+		self.definedSyms.Add("lin_nat_gc_capture_and_collect")
+		self.EmitPushFpRa()
+		self.assem.Addi(2, 2, -64)
+		self.assem.Sd(9, 2, 0)
+		self.assem.Sd(18, 2, 8)
+		self.assem.Sd(19, 2, 16)
+		self.assem.Sd(20, 2, 24)
+		self.assem.Sd(21, 2, 32)
+		self.assem.Sd(22, 2, 40)
+		self.assem.Sd(23, 2, 48)
+		self.assem.Addi(6, 10, 0) // t1 = cb
+		self.assem.Addi(10, 2, 0) // a0 = &regs[0]
+		self.assem.Addi(11, 8, 0) // a1 = caller FP
+		self.assem.Addi(12, 1, 0) // a2 = caller RA
+		self.assem.Jalr(1, 6, 0)
+		self.assem.Addi(2, 2, 64)
+		self.EmitPopFpRa()
+		self.assem.Ret()
+
+		// lin_nat_set_gc_flags(sf: a0, wb: a1)
+		self.fnAddrs.Set("lin_nat_set_gc_flags", self.assem.Pos())
+		self.definedSyms.Add("lin_nat_set_gc_flags")
+		self.EmitLoadSymAddr(5, "__lin_gc_safepoint_flag", 0)
+		self.assem.Sw(10, 5, 0)
+		self.EmitLoadSymAddr(5, "__lin_gc_wb_enabled", 0)
+		self.assem.Sw(11, 5, 0)
+		self.assem.FenceRwRw()
+		self.assem.Ret()
+
+		// lin_nat_atomic_load_i64(ptr: a0) -> a0
+		self.fnAddrs.Set("lin_nat_atomic_load_i64", self.assem.Pos())
+		self.definedSyms.Add("lin_nat_atomic_load_i64")
+		self.assem.Ld(10, 10, 0)
+		self.assem.FenceRwRw()
+		self.assem.Ret()
+
+		// lin_nat_atomic_store_i64(ptr: a0, val: a1)
+		self.fnAddrs.Set("lin_nat_atomic_store_i64", self.assem.Pos())
+		self.definedSyms.Add("lin_nat_atomic_store_i64")
+		self.assem.FenceRwRw()
+		self.assem.Sd(11, 10, 0)
+		self.assem.FenceRwRw()
+		self.assem.Ret()
+
+		// lin_nat_atomic_cas_i64(ptr: a0, exp: a1, des: a2) -> Bool (a0)
+		self.fnAddrs.Set("lin_nat_atomic_cas_i64", self.assem.Pos())
+		self.definedSyms.Add("lin_nat_atomic_cas_i64")
+		let casLp = self.FreshLbl("caslp")
+		let casFail = self.FreshLbl("casfl")
+		self.assem.FenceRwRw()
+		self.assem.DefineLabel(casLp)
+		self.assem.LrD(5, 10)
+		self.assem.Bcc(1, 5, 11, casFail)
+		self.assem.ScD(6, 12, 10)
+		self.assem.Bcc(1, 6, 0, casLp)
+		self.assem.FenceRwRw()
+		self.assem.Addi(10, 0, 1)
+		self.assem.Ret()
+		self.assem.DefineLabel(casFail)
+		self.assem.Addi(10, 0, 0)
+		self.assem.Ret()
+
+		// TLS helpers
+		self.fnAddrs.Set("lin_nat_tls_base", self.assem.Pos())
+		self.definedSyms.Add("lin_nat_tls_base")
+		self.EmitPushFpRa()
+		self.EmitCallSym("__lin_tls_get")
+		self.EmitPopFpRa()
+		self.assem.Ret()
+
+		self.fnAddrs.Set("lin_nat_user_tls_off", self.assem.Pos())
+		self.definedSyms.Add("lin_nat_user_tls_off")
+		self.assem.LoadImm64(10, self.userTlsOff)
+		self.assem.Ret()
+
+		self.fnAddrs.Set("lin_nat_user_tls_size", self.assem.Pos())
+		self.definedSyms.Add("lin_nat_user_tls_size")
+		self.assem.LoadImm64(10, self.userTlsSize)
+		self.assem.Ret()
+
+		self.fnAddrs.Set("lin_nat_user_tls_init", self.assem.Pos())
+		self.definedSyms.Add("lin_nat_user_tls_init")
+		if self.HasFuncSym("__lin_user_tls_init") {
+			self.EmitPushFpRa()
+			self.EmitCallSym("__lin_user_tls_init")
+			self.EmitPopFpRa()
+			self.assem.Ret()
+		} else {
+			self.assem.Addi(10, 0, 0)
+			self.assem.Ret()
+		}
+
+		// Inline runtime helpers
+		if !self.HasFuncSym("lin_str_len") {
+			self.fnAddrs.Set("lin_str_len", self.assem.Pos())
+			self.definedSyms.Add("lin_str_len")
+			self.assem.Ld(10, 10, 8)
+			self.assem.Ret()
+		}
+		if !self.HasFuncSym("lin_list_len") {
+			self.fnAddrs.Set("lin_list_len", self.assem.Pos())
+			self.definedSyms.Add("lin_list_len")
+			self.assem.Ld(10, 10, 8)
+			self.assem.Ret()
+		}
+		if !self.HasFuncSym("lin_list_clear") {
+			self.fnAddrs.Set("lin_list_clear", self.assem.Pos())
+			self.definedSyms.Add("lin_list_clear")
+			self.assem.Sd(0, 10, 8)
+			self.assem.Ret()
+		}
+		self.EmitDivZeroPanicStubs()
+		if !self.HasFuncSym("lin_recover_run") {
+			self.fnAddrs.Set("lin_recover_run", self.assem.Pos())
+			self.definedSyms.Add("lin_recover_run")
+			self.EmitPushFpRa()
+			self.assem.Addi(8, 2, 0)
+			self.assem.Addi(6, 10, 0)
+			self.assem.Addi(10, 11, 0)
+			self.assem.Jalr(1, 6, 0)
+			self.assem.Addi(10, 0, 1)
+			self.EmitPopFpRa()
+			self.assem.Ret()
+		}
+		let noopSyms = [
+			"lin_plat_test_active",
+			"lin_plat_try_recover_unwind",
+			"lin_plat_recover_longjmp",
+			"lin_test_fail",
+			"lin_gc_safepoint_poll",
+			"lin_gc_wb",
+			"lin_gc_wb_struct",
+			"lin_gc_wb_str",
+			"lin_gc_wb_map",
+			"lin_gc_wb_chan",
+			"lin_gc_register_global_ptr_slot",
+			"lin_gc_register_global_trace_slot",
+			"lin_gc_enter_blocking",
+			"lin_gc_exit_blocking",
+			"lin_sched_enter_syscall_fast",
+			"lin_sched_exit_syscall_fast",
+			"lin_sched_coro_entry",
+			"lin_gc_walk_coros",
+			"lin_sched_shutdown",
+		]
+		for ns in noopSyms {
+			if !self.HasFuncSym(ns) {
+				self.fnAddrs.Set(ns, self.assem.Pos())
+				self.definedSyms.Add(ns)
+				self.assem.Addi(10, 0, 0)
+				self.assem.Ret()
+			}
+		}
+		if !self.definedSyms.Has("__lin_gc_enter_blocking_capture") {
+			self.fnAddrs.Set("__lin_gc_enter_blocking_capture", self.assem.Pos())
+			self.definedSyms.Add("__lin_gc_enter_blocking_capture")
+			if !self.HasFuncSym("lin_gc_enter_blocking") {
+				self.assem.Addi(10, 0, 0)
+				self.assem.Ret()
+			} else {
+				self.EmitPushFpRa()
+				self.assem.Addi(2, 2, -64)
+				self.assem.Sd(9, 2, 0)
+				self.assem.Sd(18, 2, 8)
+				self.assem.Sd(19, 2, 16)
+				self.assem.Sd(20, 2, 24)
+				self.assem.Sd(21, 2, 32)
+				self.assem.Sd(22, 2, 40)
+				self.assem.Sd(23, 2, 48)
+				self.assem.Addi(10, 2, 0)
+				self.assem.Addi(11, 8, 0)
+				self.assem.Addi(12, 1, 0)
+				self.EmitCallSym("lin_gc_enter_blocking")
+				self.assem.Addi(2, 2, 64)
+				self.EmitPopFpRa()
+				self.assem.Ret()
+			}
+		}
+	}
+}

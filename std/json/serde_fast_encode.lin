@@ -1,0 +1,1194 @@
+@file:When(BuildTarget.ARCH != .Js)
+
+import core.ffi
+import core.mem
+import std.encoding
+import std.serde
+
+@Extern("lin_raw_alloc_uninit")
+unsafe fun json_raw_alloc_uninit(bytes: I64) -> ?*ffi.CVoid
+
+@Extern("lin_raw_free")
+unsafe fun json_raw_free(ptr: *ffi.CVoid)
+
+@Extern("lin_str_from_bytes")
+unsafe fun json_str_from_bytes(ptr: *U8, len: I64) -> String
+
+// SAFETY: Call ONLY inside `@NoGC` functions where zero GC safepoints or GC allocations occur.
+@Extern("lin_str_as_raw_ptr")
+unsafe fun json_str_as_raw_ptr(s: String) -> *U8
+
+// Unmanaged byte buffer for `@NoGC` native JSON encoding. Lifetime is strictly confined to `Encode`/`EncodeWithMaxDepth`.
+struct RawJsonBuf {
+	ptr: *U8
+	len: I64
+	cap: I64
+	isHeap: Bool
+}
+
+def RawJsonBuf {
+	@Inline
+	@NoGC
+	fun SwarWordNeedsJsonEscape(w: U64) -> Bool {
+		let xq = w ^ 0x2222222222222222u64
+		let xs = w ^ 0x5C5C5C5C5C5C5C5Cu64
+		(((w - 0x2020202020202020u64 & ~w) | (xq - 0x0101010101010101u64 & ~xq) | (xs - 0x0101010101010101u64 & ~xs)) & 0x8080808080808080u64) != 0u64
+	}
+
+	@Inline
+	@NoGC
+	fun ByteNeedsJsonEscape(b: U8) -> Bool {
+		let u = b as U64
+		let xq = u ^ 0x22u64
+		let xs = u ^ 0x5Cu64
+		(((u - 0x20u64 & ~u) | (xq - 1u64 & ~xq) | (xs - 1u64 & ~xs)) & 0x80u64) != 0u64
+	}
+
+	@NoGC
+	@Unsafe
+	fun CopyShortUnescaped(dst: *U8, src: *U8, n: I64) -> Bool {
+		if n >= 8 {
+			var i: I64 = 0
+			for i + 8 <= n {
+				let w = *((src + i) as *U64)
+				if RawJsonBuf.SwarWordNeedsJsonEscape(w) {
+					return false
+				}
+				*((dst + i) as *U64) = w
+				i += 8
+			}
+			if i < n {
+				let tailOff = n - 8
+				let w = *((src + tailOff) as *U64)
+				if RawJsonBuf.SwarWordNeedsJsonEscape(w) {
+					return false
+				}
+				*((dst + tailOff) as *U64) = w
+			}
+			return true
+		}
+		var i: I64 = 0
+		for i < n {
+			let b = src[i]
+			if RawJsonBuf.ByteNeedsJsonEscape(b) {
+				return false
+			}
+			dst[i] = b
+			i += 1
+		}
+		true
+	}
+
+	@NoGC
+	@Unsafe
+	fun FromStack(p: *U8, cap: I64) -> RawJsonBuf {
+		RawJsonBuf{
+			ptr: p
+			len: 0
+			cap: cap
+			isHeap: false
+		}
+	}
+
+	@NoGC
+	@Unsafe
+	fun New(initCap: I64) -> RawJsonBuf {
+		let c = if initCap < 64 { 64 } else { initCap }
+		let raw = match json_raw_alloc_uninit(c) {
+			.Some(p) => p
+			.None => panic "out of memory in json.RawJsonBuf"
+		}
+		RawJsonBuf{
+			ptr: raw as *U8
+			len: 0
+			cap: c
+			isHeap: true
+		}
+	}
+
+	@NoGC
+	@Unsafe
+	fun Free(var self) {
+		if self.isHeap && self.ptr as I64 != 0 {
+			json_raw_free(self.ptr as *ffi.CVoid)
+		}
+		self.ptr = 0 as *U8
+		self.len = 0
+		self.cap = 0
+		self.isHeap = false
+	}
+
+	@Cold
+	@NoGC
+	@Unsafe
+	fun Grow(var self, extra: I64) {
+		let need = self.len + extra
+		var ncap = if !self.isHeap {
+			4096
+		} else if self.cap > 0 {
+			self.cap * 2
+		} else {
+			4096
+		}
+		for ncap < need {
+			ncap = ncap * 2
+		}
+		let raw = match json_raw_alloc_uninit(ncap) {
+			.Some(p) => p
+			.None => panic "out of memory in json.RawJsonBuf"
+		}
+		let np = raw as *U8
+		if self.len > 0 {
+			mem.Copy(np, self.ptr, self.len)
+		}
+		if self.isHeap && self.ptr as I64 != 0 {
+			json_raw_free(self.ptr as *ffi.CVoid)
+		}
+		self.ptr = np
+		self.cap = ncap
+		self.isHeap = true
+	}
+
+	@NoGC
+	@Unsafe
+	fun Ensure(var self, extra: I64) {
+		if self.len + extra > self.cap {
+			self.Grow(extra)
+		}
+	}
+
+	@NoGC
+	@Unsafe
+	fun PushByte(var self, b: U8) {
+		self.Ensure(1)
+		self.ptr[self.len] = b
+		self.len += 1
+	}
+
+	@NoGC
+	@Unsafe
+	fun PushBytes(var self, src: *U8, n: I64) {
+		if n <= 0 {
+			return
+		}
+		self.Ensure(n)
+		mem.Copy(self.ptr + self.len, src, n)
+		self.len += n
+	}
+
+	@NoGC
+	@Unsafe
+	fun PushU64Unchecked(var self, val: U64) {
+		let dst = self.ptr + self.len
+		if val < 10u64 {
+			dst[0] = (48u64 + val) as U8
+			self.len += 1
+			return
+		}
+		if val < 100u64 {
+			let q = val / 10u64
+			dst[0] = (48u64 + q) as U8
+			dst[1] = (48u64 + (val - q * 10u64)) as U8
+			self.len += 2
+			return
+		}
+		var rev: Array[U8, 24] = mem.Uninit[Array[U8, 24]]()
+		var v = val
+		var n: I64 = 0
+		for v > 0u64 {
+			rev[n] = (48u64 + v % 10u64) as U8
+			v = v / 10u64
+			n += 1
+		}
+		var i: I64 = 0
+		for i < n {
+			dst[i] = rev[n - 1 - i]
+			i += 1
+		}
+		self.len += n
+	}
+
+	@NoGC
+	@Unsafe
+	fun PushU64(var self, val: U64) {
+		self.Ensure(24)
+		self.PushU64Unchecked(val)
+	}
+
+	@NoGC
+	@Unsafe
+	fun PushI64Unchecked(var self, val: I64) {
+		var mag: U64 = val as U64
+		if val < 0 {
+			self.ptr[self.len] = b'-'
+			self.len += 1
+			mag = if val == -9223372036854775807 - 1 {
+				1u64 << 63u64
+			} else {
+				(0 - val) as U64
+			}
+		}
+		self.PushU64Unchecked(mag)
+	}
+
+	@NoGC
+	@Unsafe
+	fun PushI64(var self, val: I64) {
+		self.Ensure(24)
+		self.PushI64Unchecked(val)
+	}
+
+	@Cold
+	@NoGC
+	@Unsafe
+	fun TryPushF64Frac6Unchecked(var self, av: F64, negSign: Bool) -> Bool {
+		let q = (av * 1000000.0 + 0.5) as U64
+		if q as F64 / 1000000.0 != av {
+			return false
+		}
+		let intPart = q / 1000000u64
+		let fracPart = q % 1000000u64
+		if negSign {
+			self.ptr[self.len] = b'-'
+			self.len += 1
+		}
+		self.PushU64Unchecked(intPart)
+		if fracPart != 0u64 {
+			let dst = self.ptr + self.len
+			dst[0] = b'.'
+			var digits: Array[U8, 6] = mem.Uninit[Array[U8, 6]]()
+			var rem = fracPart
+			var di: I64 = 5
+			for di >= 0 {
+				digits[di] = (48u64 + rem % 10u64) as U8
+				rem = rem / 10u64
+				di -= 1
+			}
+			var end: I64 = 6
+			for end > 0 && digits[end - 1] == b'0' {
+				end -= 1
+			}
+			var k: I64 = 0
+			for k < end {
+				dst[1 + k] = digits[k]
+				k += 1
+			}
+			self.len += 1 + end
+		}
+		true
+	}
+
+	@NoGC
+	@Unsafe
+	fun TryPushF64FastUnchecked(var self, v: F64) -> Bool {
+		if v != v || v - v != 0.0 {
+			let dst = self.ptr + self.len
+			dst[0] = b'n'
+			dst[1] = b'u'
+			dst[2] = b'l'
+			dst[3] = b'l'
+			self.len += 4
+			return true
+		}
+		var tmpV = v
+		let negSign = (*(&tmpV as *U64) >> 63u64) != 0u64
+		let av = if negSign { 0.0 - v } else { v }
+		if av == 0.0 {
+			if negSign {
+				self.ptr[self.len] = b'-'
+				self.len += 1
+			}
+			self.ptr[self.len] = b'0'
+			self.len += 1
+			return true
+		}
+		var intPart: U64 = 0u64
+		var frac2: U64 = 0u64
+		var matched = false
+		if av >= 1.0 && av < 1000000000000000.0 {
+			let iv = av as U64
+			if iv as F64 == av {
+				intPart = iv
+				matched = true
+			}
+		}
+		if !matched && av >= 0.0001 && av < 1000000000.0 {
+			let q100 = (av * 100.0 + 0.5) as U64
+			if q100 as F64 / 100.0 == av {
+				intPart = q100 / 100u64
+				frac2 = q100 - intPart * 100u64
+				matched = true
+			} else {
+				return self.TryPushF64Frac6Unchecked(av, negSign)
+			}
+		}
+		if !matched {
+			return false
+		}
+		if negSign {
+			self.ptr[self.len] = b'-'
+			self.len += 1
+		}
+		self.PushU64Unchecked(intPart)
+		if frac2 != 0u64 {
+			let dst = self.ptr + self.len
+			dst[0] = b'.'
+			let d1 = frac2 / 10u64
+			let d2 = frac2 - d1 * 10u64
+			dst[1] = (48u64 + d1) as U8
+			if d2 != 0u64 {
+				dst[2] = (48u64 + d2) as U8
+				self.len += 3
+			} else {
+				self.len += 2
+			}
+		}
+		true
+	}
+
+	@NoGC
+	@Unsafe
+	fun TryPushF64Fast(var self, v: F64) -> Bool {
+		self.Ensure(32)
+		self.TryPushF64FastUnchecked(v)
+	}
+
+	@NoGC
+	@Unsafe
+	fun PushBool(var self, b: Bool) {
+		if b {
+			self.Ensure(4)
+			let dst = self.ptr + self.len
+			dst[0] = b't'
+			dst[1] = b'r'
+			dst[2] = b'u'
+			dst[3] = b'e'
+			self.len += 4
+		} else {
+			self.Ensure(5)
+			let dst = self.ptr + self.len
+			dst[0] = b'f'
+			dst[1] = b'a'
+			dst[2] = b'l'
+			dst[3] = b's'
+			dst[4] = b'e'
+			self.len += 5
+		}
+	}
+
+	@NoGC
+	@Unsafe
+	fun PushNull(var self) {
+		self.Ensure(4)
+		let dst = self.ptr + self.len
+		dst[0] = b'n'
+		dst[1] = b'u'
+		dst[2] = b'l'
+		dst[3] = b'l'
+		self.len += 4
+	}
+
+	@Cold
+	@NoGC
+	@Unsafe
+	fun PushEscapedBytesSlow(var self, src: *U8, n: I64, firstEsc: I64) {
+		if firstEsc > 0 {
+			self.PushBytes(src, firstEsc)
+		}
+		var i = firstEsc
+		for i < n {
+			let runStart = i
+			for i < n {
+				let b = src[i]
+				if b == b'"' || b == b'\\' || b < 0x20u8 {
+					break
+				}
+				i += 1
+			}
+			if i > runStart {
+				self.PushBytes(src + runStart, i - runStart)
+			}
+			if i >= n {
+				break
+			}
+			let b = src[i]
+			if b == b'"' {
+				self.Ensure(2)
+				let d = self.ptr + self.len
+				d[0] = b'\\'
+				d[1] = b'"'
+				self.len += 2
+			} else if b == b'\\' {
+				self.Ensure(2)
+				let d = self.ptr + self.len
+				d[0] = b'\\'
+				d[1] = b'\\'
+				self.len += 2
+			} else if b == b'\n' {
+				self.Ensure(2)
+				let d = self.ptr + self.len
+				d[0] = b'\\'
+				d[1] = b'n'
+				self.len += 2
+			} else if b == b'\r' {
+				self.Ensure(2)
+				let d = self.ptr + self.len
+				d[0] = b'\\'
+				d[1] = b'r'
+				self.len += 2
+			} else if b == b'\t' {
+				self.Ensure(2)
+				let d = self.ptr + self.len
+				d[0] = b'\\'
+				d[1] = b't'
+				self.len += 2
+			} else if b == 0x08u8 {
+				self.Ensure(2)
+				let d = self.ptr + self.len
+				d[0] = b'\\'
+				d[1] = b'b'
+				self.len += 2
+			} else if b == 0x0Cu8 {
+				self.Ensure(2)
+				let d = self.ptr + self.len
+				d[0] = b'\\'
+				d[1] = b'f'
+				self.len += 2
+			} else {
+				self.Ensure(6)
+				let d = self.ptr + self.len
+				let hi = ((b as I64) >> 4) & 15
+				let lo = (b as I64) & 15
+				d[0] = b'\\'
+				d[1] = b'u'
+				d[2] = b'0'
+				d[3] = b'0'
+				d[4] = if hi < 10 {
+					(48 + hi) as U8
+				} else {
+					(87 + hi) as U8
+				}
+				d[5] = if lo < 10 {
+					(48 + lo) as U8
+				} else {
+					(87 + lo) as U8
+				}
+				self.len += 6
+			}
+			i += 1
+		}
+	}
+
+	@Cold
+	@NoGC
+	@Unsafe
+	fun ScanUnescapedLong(p: *U8, n: I64) -> I64 {
+		ScanUnescapedRunPtr(p, 0, n)
+	}
+
+	@Cold
+	@NoGC
+	@Unsafe
+	fun PushEscapedBytesLong(var self, src: *U8, n: I64) {
+		let firstEsc = RawJsonBuf.ScanUnescapedLong(src, n)
+		if firstEsc < n {
+			self.PushEscapedBytesSlow(src, n, firstEsc)
+			return
+		}
+		self.Ensure(n)
+		mem.Copy(self.ptr + self.len, src, n)
+		self.len += n
+	}
+
+	@NoGC
+	@Unsafe
+	fun PushEscapedBytes(var self, src: *U8, n: I64) {
+		if n <= 0 {
+			return
+		}
+		if n >= 32 {
+			self.PushEscapedBytesLong(src, n)
+			return
+		}
+		self.Ensure(n)
+		if !RawJsonBuf.CopyShortUnescaped(self.ptr + self.len, src, n) {
+			self.PushEscapedBytesSlow(src, n, 0)
+			return
+		}
+		self.len += n
+	}
+
+	@NoGC
+	@Unsafe
+	fun PushQuotedEscaped(var self, src: *U8, n: I64) {
+		self.Ensure(n + 2)
+		self.ptr[self.len] = b'"'
+		self.len += 1
+		self.PushEscapedBytes(src, n)
+		self.Ensure(1)
+		self.ptr[self.len] = b'"'
+		self.len += 1
+	}
+
+	@NoGC
+	@Unsafe
+	fun PushQuotedEscapedStr(var self, s: String) {
+		self.PushQuotedEscaped(json_str_as_raw_ptr(s), s.Len())
+	}
+
+	@NoGC
+	@Unsafe
+	fun PushRawStrNoGc(var self, s: String) {
+		self.PushBytes(json_str_as_raw_ptr(s), s.Len())
+	}
+
+	@NoGC
+	@Unsafe
+	fun PushQuotedRawStrNoGc(var self, s: String) {
+		self.PushQuotedRaw(json_str_as_raw_ptr(s), s.Len())
+	}
+
+	@Cold
+	@NoGC
+	@Unsafe
+	fun PushFieldNameSlow(var self, addComma: Bool, src: *U8, n: I64, firstEsc: I64) {
+		self.Ensure(n + 4)
+		if addComma {
+			self.ptr[self.len] = b','
+			self.len += 1
+		}
+		self.ptr[self.len] = b'"'
+		self.len += 1
+		self.PushEscapedBytesSlow(src, n, firstEsc)
+		self.Ensure(2)
+		self.ptr[self.len] = b'"'
+		self.ptr[self.len + 1] = b':'
+		self.len += 2
+	}
+
+	@Cold
+	@NoGC
+	@Unsafe
+	fun PushFieldNameLongUnchecked(var self, addComma: Bool, src: *U8, n: I64) {
+		let firstEsc = RawJsonBuf.ScanUnescapedLong(src, n)
+		if firstEsc < n {
+			self.PushFieldNameSlow(addComma, src, n, firstEsc)
+			return
+		}
+		var pos = self.len
+		let dst = self.ptr
+		if addComma {
+			dst[pos] = b','
+			pos += 1
+		}
+		dst[pos] = b'"'
+		pos += 1
+		mem.Copy(dst + pos, src, n)
+		pos += n
+		dst[pos] = b'"'
+		dst[pos + 1] = b':'
+		self.len = pos + 2
+	}
+
+	@NoGC
+	@Unsafe
+	fun PushFieldNameUnchecked(var self, addComma: Bool, src: *U8, n: I64) {
+		if n >= 32 {
+			self.PushFieldNameLongUnchecked(addComma, src, n)
+			return
+		}
+		var pos = self.len
+		let dst = self.ptr
+		if addComma {
+			dst[pos] = b','
+			pos += 1
+		}
+		dst[pos] = b'"'
+		pos += 1
+		if !RawJsonBuf.CopyShortUnescaped(dst + pos, src, n) {
+			self.PushFieldNameSlow(addComma, src, n, 0)
+			return
+		}
+		pos += n
+		dst[pos] = b'"'
+		dst[pos + 1] = b':'
+		self.len = pos + 2
+	}
+
+	@NoGC
+	@Unsafe
+	fun PushFieldName(var self, addComma: Bool, src: *U8, n: I64) {
+		self.Ensure(n + 4)
+		self.PushFieldNameUnchecked(addComma, src, n)
+	}
+
+	@NoGC
+	@Unsafe
+	fun PushFieldNameStr(var self, addComma: Bool, name: String) {
+		self.PushFieldName(addComma, json_str_as_raw_ptr(name), name.Len())
+	}
+
+	@NoGC
+	@Unsafe
+	fun PushFieldBoolFast(var self, addComma: Bool, np: *U8, nl: I64, v: Bool) {
+		self.Ensure(nl + 9)
+		self.PushFieldNameUnchecked(addComma, np, nl)
+		let dst = self.ptr + self.len
+		if v {
+			dst[0] = b't'
+			dst[1] = b'r'
+			dst[2] = b'u'
+			dst[3] = b'e'
+			self.len += 4
+		} else {
+			dst[0] = b'f'
+			dst[1] = b'a'
+			dst[2] = b'l'
+			dst[3] = b's'
+			dst[4] = b'e'
+			self.len += 5
+		}
+	}
+
+	@NoGC
+	@Unsafe
+	fun PushFieldI64Fast(var self, addComma: Bool, np: *U8, nl: I64, v: I64) {
+		self.Ensure(nl + 28)
+		self.PushFieldNameUnchecked(addComma, np, nl)
+		self.PushI64Unchecked(v)
+	}
+
+	@NoGC
+	@Unsafe
+	fun PushFieldU64Fast(var self, addComma: Bool, np: *U8, nl: I64, v: U64) {
+		self.Ensure(nl + 28)
+		self.PushFieldNameUnchecked(addComma, np, nl)
+		self.PushU64Unchecked(v)
+	}
+
+	@NoGC
+	@Unsafe
+	fun TryPushFieldF64Fast(var self, addComma: Bool, np: *U8, nl: I64, v: F64) -> Bool {
+		self.Ensure(nl + 36)
+		self.PushFieldNameUnchecked(addComma, np, nl)
+		self.TryPushF64FastUnchecked(v)
+	}
+
+	@Cold
+	@NoGC
+	@Unsafe
+	fun PushFieldStringSlow(var self, addComma: Bool, np: *U8, nl: I64, vp: *U8, vl: I64) {
+		self.PushFieldName(addComma, np, nl)
+		self.PushQuotedEscaped(vp, vl)
+	}
+
+	@Cold
+	@NoGC
+	@Unsafe
+	fun PushFieldStringLong(var self, addComma: Bool, np: *U8, nl: I64, vp: *U8, vl: I64) {
+		if RawJsonBuf.ScanUnescapedLong(np, nl) < nl {
+			self.PushFieldStringSlow(addComma, np, nl, vp, vl)
+			return
+		}
+		if RawJsonBuf.ScanUnescapedLong(vp, vl) < vl {
+			self.PushFieldStringSlow(addComma, np, nl, vp, vl)
+			return
+		}
+		self.Ensure(nl + vl + 6)
+		var pos = self.len
+		let dst = self.ptr
+		if addComma {
+			dst[pos] = b','
+			pos += 1
+		}
+		dst[pos] = b'"'
+		pos += 1
+		if nl > 0 {
+			mem.Copy(dst + pos, np, nl)
+			pos += nl
+		}
+		dst[pos] = b'"'
+		dst[pos + 1] = b':'
+		dst[pos + 2] = b'"'
+		pos += 3
+		if vl > 0 {
+			mem.Copy(dst + pos, vp, vl)
+			pos += vl
+		}
+		dst[pos] = b'"'
+		self.len = pos + 1
+	}
+
+	@NoGC
+	@Unsafe
+	fun PushFieldStringFast(var self, addComma: Bool, np: *U8, nl: I64, vp: *U8, vl: I64) {
+		if nl >= 32 || vl >= 32 {
+			self.PushFieldStringLong(addComma, np, nl, vp, vl)
+			return
+		}
+		self.Ensure(nl + vl + 6)
+		var pos = self.len
+		let dst = self.ptr
+		if addComma {
+			dst[pos] = b','
+			pos += 1
+		}
+		dst[pos] = b'"'
+		pos += 1
+		if !RawJsonBuf.CopyShortUnescaped(dst + pos, np, nl) {
+			self.PushFieldStringSlow(addComma, np, nl, vp, vl)
+			return
+		}
+		pos += nl
+		dst[pos] = b'"'
+		dst[pos + 1] = b':'
+		dst[pos + 2] = b'"'
+		pos += 3
+		if !RawJsonBuf.CopyShortUnescaped(dst + pos, vp, vl) {
+			self.PushFieldStringSlow(addComma, np, nl, vp, vl)
+			return
+		}
+		pos += vl
+		dst[pos] = b'"'
+		self.len = pos + 1
+	}
+
+	@NoGC
+	@Unsafe
+	fun PushQuotedRaw(var self, src: *U8, n: I64) {
+		self.Ensure(n + 2)
+		self.ptr[self.len] = b'"'
+		self.len += 1
+		if n > 0 {
+			mem.Copy(self.ptr + self.len, src, n)
+			self.len += n
+		}
+		self.ptr[self.len] = b'"'
+		self.len += 1
+	}
+}
+
+struct FastSerdeEncoder {
+	buf: RawJsonBuf
+	inMapKey: Bool
+	structFirstLo: U64
+	structFirstHi: U64
+	structFirstOverflow: ?List[Bool]
+	depth: I64
+	maxDepth: I64
+}
+
+def FastSerdeEncoder {
+	fun NewWithStack(stackPtr: *U8, stackCap: I64, maxDepth: I64) -> FastSerdeEncoder {
+		FastSerdeEncoder{
+			buf: unsafe RawJsonBuf.FromStack(stackPtr, stackCap)
+			inMapKey: false
+			structFirstLo: 0u64
+			structFirstHi: 0u64
+			structFirstOverflow: .None
+			depth: 0
+			maxDepth: maxDepth
+		}
+	}
+
+	fun New(initCap: I64, maxDepth: I64) -> FastSerdeEncoder {
+		FastSerdeEncoder{
+			buf: unsafe RawJsonBuf.New(initCap)
+			inMapKey: false
+			structFirstLo: 0u64
+			structFirstHi: 0u64
+			structFirstOverflow: .None
+			depth: 0
+			maxDepth: maxDepth
+		}
+	}
+
+	fun Free(var self) {
+		unsafe self.buf.Free()
+	}
+
+	fun FinishAndFree(var self) -> String {
+		let out = if self.buf.len <= 0 {
+			""
+		} else {
+			unsafe json_str_from_bytes(self.buf.ptr, self.buf.len)
+		}
+		unsafe self.buf.Free()
+		out
+	}
+
+	fun EnterContainer(var self) -> Unit ! serde.SerdeError {
+		self.depth += 1
+		if self.maxDepth > 0 && self.depth > self.maxDepth {
+			return .Err(serde.SerdeError.MaxDepthExceeded(self.maxDepth))
+		}
+		.Ok({})
+	}
+
+	fun LeaveContainer(var self) {
+		if self.depth > 0 {
+			self.depth -= 1
+		}
+	}
+
+	fun PushRawStr(var self, s: String) {
+		unsafe self.buf.PushRawStrNoGc(s)
+	}
+
+	@Cold
+	fun PushF64Slow(var self, v: F64) {
+		let sb = StringBuilder.WithCapacity(32)
+		sb.AppendF64(v)
+		self.PushRawStr(sb.Build())
+	}
+
+	fun PushF64Value(var self, v: F64) {
+		if unsafe self.buf.TryPushF64Fast(v) {
+			return
+		}
+		self.PushF64Slow(v)
+	}
+
+	@Cold
+	fun ConsumeStructCommaSlow(var self, index: I64) -> Bool {
+		let d = self.depth - 1
+		if d >= 64 && d < 128 {
+			let bit = 1u64 << ((d - 64) as U64)
+			if (self.structFirstHi & bit) != 0u64 {
+				self.structFirstHi = self.structFirstHi & 0u64 - 1u64 - bit
+				return false
+			}
+			return true
+		}
+		if d >= 128 {
+			let idx = d - 128
+			match self.structFirstOverflow {
+				.Some(ov) => {
+					if idx < ov.Len() && ov[idx] {
+						ov[idx] = false
+						return false
+					}
+					return true
+				}
+				.None => return index > 0
+			}
+		}
+		index > 0
+	}
+
+	@Inline
+	fun ConsumeStructComma(var self, index: I64) -> Bool {
+		let d = self.depth - 1
+		if d >= 0 && d < 64 {
+			let bit = 1u64 << (d as U64)
+			if (self.structFirstLo & bit) != 0u64 {
+				self.structFirstLo = self.structFirstLo & 0u64 - 1u64 - bit
+				false
+			} else {
+				true
+			}
+		} else {
+			self.ConsumeStructCommaSlow(index)
+		}
+	}
+
+	fun EmitFieldPrefix(var self, index: I64, name: String) {
+		let addComma = self.ConsumeStructComma(index)
+		unsafe self.buf.PushFieldNameStr(addComma, name)
+	}
+}
+
+def FastSerdeEncoder: serde.Encoder {
+	pub fun WriteBool(var self, v: Bool) -> Unit ! serde.SerdeError {
+		if self.inMapKey {
+			self.PushRawStr(if v { #""true""# } else { #""false""# })
+		} else {
+			unsafe self.buf.PushBool(v)
+		}
+		.Ok({})
+	}
+
+	pub fun WriteI64(var self, v: I64) -> Unit ! serde.SerdeError {
+		if self.inMapKey {
+			unsafe {
+				self.buf.PushByte(b'"')
+				self.buf.PushI64(v)
+				self.buf.PushByte(b'"')
+			}
+		} else {
+			unsafe self.buf.PushI64(v)
+		}
+		.Ok({})
+	}
+
+	pub fun WriteU64(var self, v: U64) -> Unit ! serde.SerdeError {
+		if self.inMapKey {
+			unsafe {
+				self.buf.PushByte(b'"')
+				self.buf.PushU64(v)
+				self.buf.PushByte(b'"')
+			}
+		} else {
+			unsafe self.buf.PushU64(v)
+		}
+		.Ok({})
+	}
+
+	pub fun WriteI128(var self, v: I128) -> Unit ! serde.SerdeError {
+		let s = FormatI128Dec(v)
+		fixed (s) {
+			if self.inMapKey {
+				unsafe self.buf.PushQuotedRaw(s.AsPtr(), s.Len())
+			} else {
+				unsafe self.buf.PushBytes(s.AsPtr(), s.Len())
+			}
+		}
+		.Ok({})
+	}
+
+	pub fun WriteU128(var self, v: U128) -> Unit ! serde.SerdeError {
+		let s = FormatU128Dec(v)
+		fixed (s) {
+			if self.inMapKey {
+				unsafe self.buf.PushQuotedRaw(s.AsPtr(), s.Len())
+			} else {
+				unsafe self.buf.PushBytes(s.AsPtr(), s.Len())
+			}
+		}
+		.Ok({})
+	}
+
+	pub fun WriteF64(var self, v: F64) -> Unit ! serde.SerdeError {
+		if self.inMapKey {
+			if v != v || v - v != 0.0 {
+				return .Err(serde.SerdeError.InvalidKey("non-finite float cannot be used as a JSON object key"))
+			}
+			unsafe self.buf.PushByte(b'"')
+			self.PushF64Value(v)
+			unsafe self.buf.PushByte(b'"')
+		} else {
+			self.PushF64Value(v)
+		}
+		.Ok({})
+	}
+
+	@Inline
+	pub fun WriteString(var self, v: String) -> Unit ! serde.SerdeError {
+		unsafe self.buf.PushQuotedEscapedStr(v)
+		.Ok({})
+	}
+
+	pub fun WriteBytes(var self, v: Slice[U8]) -> Unit ! serde.SerdeError {
+		if self.inMapKey {
+			return .Err(serde.SerdeError.InvalidKey("bytes cannot be used as a JSON object key"))
+		}
+		let s = encoding.Base64Encode(v)
+		unsafe self.buf.PushQuotedRawStrNoGc(s)
+		.Ok({})
+	}
+
+	pub fun WriteUnit(var self) -> Unit ! serde.SerdeError {
+		if self.inMapKey {
+			return .Err(serde.SerdeError.InvalidKey("Unit cannot be used as a JSON object key"))
+		}
+		unsafe self.buf.PushNull()
+		.Ok({})
+	}
+
+	pub fun WriteNone(var self) -> Unit ! serde.SerdeError {
+		if self.inMapKey {
+			return .Err(serde.SerdeError.InvalidKey("Option.None cannot be used as a JSON object key"))
+		}
+		unsafe self.buf.PushNull()
+		.Ok({})
+	}
+
+	pub fun BeginSome(var self) -> Unit ! serde.SerdeError {
+		if self.inMapKey {
+			return .Err(serde.SerdeError.InvalidKey("Option cannot be used as a JSON object key"))
+		}
+		.Ok({})
+	}
+
+	pub fun BeginSeq(var self, len: I64) -> Unit ! serde.SerdeError {
+		_ = len
+		if self.inMapKey {
+			return .Err(serde.SerdeError.InvalidKey("sequence cannot be used as a JSON object key"))
+		}
+		try self.EnterContainer()
+		unsafe self.buf.PushByte(b'[')
+		.Ok({})
+	}
+
+	@Inline
+	pub fun BeginSeqElem(var self, index: I64) -> Unit ! serde.SerdeError {
+		if index > 0 {
+			unsafe self.buf.PushByte(b',')
+		}
+		.Ok({})
+	}
+
+	@Inline
+	pub fun EndSeq(var self) -> Unit ! serde.SerdeError {
+		unsafe self.buf.PushByte(b']')
+		self.LeaveContainer()
+		.Ok({})
+	}
+
+	pub fun BeginMap(var self, len: I64) -> Unit ! serde.SerdeError {
+		_ = len
+		if self.inMapKey {
+			return .Err(serde.SerdeError.InvalidKey("map cannot be used as a JSON object key"))
+		}
+		try self.EnterContainer()
+		unsafe self.buf.PushByte(b'{')
+		.Ok({})
+	}
+
+	pub fun BeginMapKey(var self, index: I64) -> Unit ! serde.SerdeError {
+		if index > 0 {
+			unsafe self.buf.PushByte(b',')
+		}
+		self.inMapKey = true
+		.Ok({})
+	}
+
+	pub fun BeginMapValue(var self) -> Unit ! serde.SerdeError {
+		self.inMapKey = false
+		unsafe self.buf.PushByte(b':')
+		.Ok({})
+	}
+
+	pub fun EndMap(var self) -> Unit ! serde.SerdeError {
+		unsafe self.buf.PushByte(b'}')
+		self.LeaveContainer()
+		.Ok({})
+	}
+
+	pub fun BeginStruct(var self, name: String, fieldCount: I64) -> Unit ! serde.SerdeError {
+		_ = name
+		_ = fieldCount
+		if self.inMapKey {
+			return .Err(serde.SerdeError.InvalidKey("struct cannot be used as a JSON object key"))
+		}
+		try self.EnterContainer()
+		unsafe self.buf.PushByte(b'{')
+		let d = self.depth - 1
+		if d < 64 {
+			self.structFirstLo = self.structFirstLo | (1u64 << (d as U64))
+		} else if d < 128 {
+			self.structFirstHi = self.structFirstHi | (1u64 << ((d - 64) as U64))
+		} else {
+			let idx = d - 128
+			let ov = match self.structFirstOverflow {
+				.Some(xs) => xs
+				.None => {
+					let xs: List[Bool] = []
+					self.structFirstOverflow = .Some(xs)
+					xs
+				}
+			}
+			for ov.Len() <= idx {
+				ov.Push(false)
+			}
+			ov[idx] = true
+		}
+		.Ok({})
+	}
+
+	@Inline
+	pub fun WriteFieldKey(var self, index: I64, name: String) -> Unit ! serde.SerdeError {
+		let addComma = self.ConsumeStructComma(index)
+		unsafe self.buf.PushFieldName(addComma, json_str_as_raw_ptr(name), name.Len())
+		.Ok({})
+	}
+
+	@Inline
+	pub fun WriteFieldBool(var self, index: I64, name: String, v: Bool) -> Unit ! serde.SerdeError {
+		let addComma = self.ConsumeStructComma(index)
+		unsafe self.buf.PushFieldBoolFast(addComma, json_str_as_raw_ptr(name), name.Len(), v)
+		.Ok({})
+	}
+
+	@Inline
+	pub fun WriteFieldI64(var self, index: I64, name: String, v: I64) -> Unit ! serde.SerdeError {
+		let addComma = self.ConsumeStructComma(index)
+		unsafe self.buf.PushFieldI64Fast(addComma, json_str_as_raw_ptr(name), name.Len(), v)
+		.Ok({})
+	}
+
+	@Inline
+	pub fun WriteFieldU64(var self, index: I64, name: String, v: U64) -> Unit ! serde.SerdeError {
+		let addComma = self.ConsumeStructComma(index)
+		unsafe self.buf.PushFieldU64Fast(addComma, json_str_as_raw_ptr(name), name.Len(), v)
+		.Ok({})
+	}
+
+	@Inline
+	pub fun WriteFieldF64(var self, index: I64, name: String, v: F64) -> Unit ! serde.SerdeError {
+		let addComma = self.ConsumeStructComma(index)
+		if !(unsafe self.buf.TryPushFieldF64Fast(addComma, json_str_as_raw_ptr(name), name.Len(), v)) {
+			self.PushF64Slow(v)
+		}
+		.Ok({})
+	}
+
+	@Inline
+	pub fun WriteFieldString(var self, index: I64, name: String, v: String) -> Unit ! serde.SerdeError {
+		let addComma = self.ConsumeStructComma(index)
+		unsafe self.buf.PushFieldStringFast(
+			addComma,
+			json_str_as_raw_ptr(name),
+			name.Len(),
+			json_str_as_raw_ptr(v),
+			v.Len(),
+		)
+		.Ok({})
+	}
+
+	@Inline
+	pub fun EndStruct(var self) -> Unit ! serde.SerdeError {
+		unsafe self.buf.PushByte(b'}')
+		self.LeaveContainer()
+		.Ok({})
+	}
+
+	pub fun WriteUnitVariant(
+		var self,
+		enumName: String,
+		variantIndex: I64,
+		variantName: String,
+	) -> Unit ! serde.SerdeError {
+		_ = enumName
+		_ = variantIndex
+		unsafe self.buf.PushQuotedEscapedStr(variantName)
+		.Ok({})
+	}
+
+	pub fun BeginPayloadVariant(
+		var self,
+		enumName: String,
+		variantIndex: I64,
+		variantName: String,
+		payloadCount: I64,
+	) -> Unit ! serde.SerdeError {
+		_ = enumName
+		_ = variantIndex
+		_ = payloadCount
+		if self.inMapKey {
+			return .Err(serde.SerdeError.InvalidKey("payload enum variant cannot be used as a JSON object key"))
+		}
+		try self.EnterContainer()
+		unsafe {
+			self.buf.PushByte(b'{')
+			self.buf.PushFieldNameStr(false, variantName)
+		}
+		.Ok({})
+	}
+
+	pub fun EndPayloadVariant(var self) -> Unit ! serde.SerdeError {
+		unsafe self.buf.PushByte(b'}')
+		self.LeaveContainer()
+		.Ok({})
+	}
+}
