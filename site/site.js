@@ -11,9 +11,36 @@ export const installers = {
   nu: `^powershell.exe -NoProfile -Command '${ps}'`,
   unix: sh
 };
+export function installCommandsFor(version = "") {
+  if (!version) return installers;
+  const winCmd = `$env:LIN_VERSION = "${version}"; ${ps}`;
+  const shCmd = `curl -fsSL ${pages}/lin/install.sh | LIN_VERSION=${version} sh`;
+  return {
+    win: winCmd,
+    bash: shCmd,
+    nu: `^powershell.exe -NoProfile -Command '${winCmd}'`,
+    unix: shCmd
+  };
+}
 export const siteUrl = path => new URL(path, import.meta.url).href;
 export const icon = name =>
   `<svg class="icon" aria-hidden="true"><use href="${siteUrl("assets/icons.svg")}#${name}"></use></svg>`;
+
+export async function loadReleaseChannels() {
+  const fallback = { stable: release, prerelease: null };
+  if (location.protocol === "file:") return fallback;
+  try {
+    const res = await fetch(siteUrl("releases.json"));
+    if (!res.ok) return fallback;
+    const data = await res.json();
+    return {
+      stable: typeof data.stable === "string" && data.stable ? data.stable : release,
+      prerelease: typeof data.prerelease === "string" && data.prerelease ? data.prerelease : null
+    };
+  } catch {
+    return fallback;
+  }
+}
 
 const root = document.documentElement;
 const query = new URL(location.href).searchParams;
@@ -27,15 +54,121 @@ function remember(key, value) {
   try { localStorage.setItem(key, value); } catch { /* Private browsing */ }
 }
 
-export function setupInstaller(shell, command) {
+export function setupInstaller(shellRoot, command) {
+  const groups = [
+    {
+      label: "Windows",
+      items: [
+        { id: "win", label: "PowerShell" },
+        { id: "bash", label: "Git Bash / MSYS2" },
+        { id: "nu", label: "Nushell" }
+      ]
+    },
+    {
+      label: "Linux / macOS / WSL",
+      items: [
+        { id: "unix", label: "Bash / Zsh" }
+      ]
+    }
+  ];
+  const allItems = groups.flatMap(g => g.items);
+  const trigger = shellRoot.querySelector("#shellBtn") || shellRoot.querySelector("button");
+  const labelEl = shellRoot.querySelector("#shellLabel");
+  const menu = shellRoot.querySelector("#shellMenu");
+
+  let currentCommands = installers;
   const saved = preference("lin-site-shell");
   const fallback = /Windows/.test(navigator.userAgent) ? "win" : "unix";
-  shell.value = [...shell.options].some(option => option.value === saved) ? saved : fallback;
-  command.textContent = installers[shell.value];
-  shell.addEventListener("change", () => {
-    remember("lin-site-shell", shell.value);
-    command.textContent = installers[shell.value];
-  });
+  let selected = allItems.some(it => it.id === saved) ? saved : fallback;
+  let focusedIdx = allItems.findIndex(it => it.id === selected);
+
+  function renderMenu() {
+    const activeItem = allItems.find(it => it.id === selected) || allItems[0];
+    if (labelEl) labelEl.textContent = activeItem.label;
+    if (!menu) return;
+    let idx = 0;
+    menu.innerHTML = groups.map(group => {
+      const opts = group.items.map(item => {
+        const i = idx++;
+        return `<button class="preset-option${i === focusedIdx ? " is-focused" : ""}" type="button" role="option" aria-selected="${item.id === selected}" data-shell-id="${item.id}" data-idx="${i}">
+          <span>${escapeHtml(item.label)}</span>
+          <svg class="icon preset-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 13l4 4L19 7"/></svg>
+        </button>`;
+      }).join("");
+      return `<div class="preset-group"><div class="preset-group-label">${escapeHtml(group.label)}</div>${opts}</div>`;
+    }).join("");
+  }
+
+  function applyCommand() {
+    command.textContent = currentCommands[selected];
+  }
+
+  function openMenu() {
+    if (!menu || !trigger) return;
+    focusedIdx = Math.max(0, allItems.findIndex(it => it.id === selected));
+    renderMenu();
+    menu.hidden = false;
+    trigger.setAttribute("aria-expanded", "true");
+    menu.querySelector(`[data-idx="${focusedIdx}"]`)?.scrollIntoView({ block: "nearest" });
+  }
+
+  function closeMenu() {
+    if (!menu || !trigger) return;
+    menu.hidden = true;
+    trigger.setAttribute("aria-expanded", "false");
+  }
+
+  function choose(id) {
+    selected = id;
+    remember("lin-site-shell", selected);
+    closeMenu();
+    renderMenu();
+    applyCommand();
+  }
+
+  renderMenu();
+  applyCommand();
+
+  if (trigger && menu) {
+    trigger.addEventListener("click", () => {
+      if (menu.hidden) openMenu();
+      else closeMenu();
+    });
+    menu.addEventListener("click", event => {
+      const opt = event.target.closest("[data-shell-id]");
+      if (opt) choose(opt.dataset.shellId);
+    });
+    trigger.addEventListener("keydown", event => {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        if (menu.hidden) openMenu();
+        else {
+          const delta = event.key === "ArrowDown" ? 1 : -1;
+          focusedIdx = (focusedIdx + delta + allItems.length) % allItems.length;
+          renderMenu();
+          menu.querySelector(`[data-idx="${focusedIdx}"]`)?.scrollIntoView({ block: "nearest" });
+        }
+      } else if (event.key === "Enter" || event.key === " ") {
+        if (!menu.hidden) {
+          event.preventDefault();
+          choose(allItems[focusedIdx].id);
+        }
+      } else if (event.key === "Escape" && !menu.hidden) {
+        event.preventDefault();
+        closeMenu();
+      }
+    });
+    document.addEventListener("click", event => {
+      if (!menu.hidden && !shellRoot.contains(event.target)) closeMenu();
+    });
+  }
+
+  return {
+    setCommands(nextCommands) {
+      currentCommands = nextCommands || installers;
+      applyCommand();
+    }
+  };
 }
 
 let language = [query.get("lang"), preference("lin-site-lang")].find(l => languages.includes(l))

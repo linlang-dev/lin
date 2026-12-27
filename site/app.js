@@ -1,4 +1,4 @@
-import { mountSite, release, repo, setupInstaller, t, icon, escapeHtml, highlightLin } from "./site.js";
+import { mountSite, release, repo, installers, installCommandsFor, loadReleaseChannels, setupInstaller, t, icon, escapeHtml, highlightLin } from "./site.js";
 import { attachLinAutocomplete } from "./lin-autocomplete.js";
 import { attachCtrlInspect } from "./lin-inspector.js";
 import { attachLspDiagnostics, formatTextareaWithLsp } from "./lin-lsp-client.js";
@@ -7,7 +7,7 @@ import { setupContractDemo } from "./contract-demo.js";
 import { compareProgress } from "./contract-example.js";
 
 function setupDownloads() {
-  setupInstaller(document.getElementById("shell"), document.getElementById("installCmd"));
+  const installerCtrl = setupInstaller(document.getElementById("shell"), document.getElementById("installCmd"));
 
   // Keep the full command available on phones without squeezing it into the hero.
   const installer = document.querySelector(".installer");
@@ -20,28 +20,64 @@ function setupDownloads() {
   compact.addEventListener("change", placeInstaller);
   placeInstaller();
 
-  const files = `${repo}/releases/download/${release}`;
-  const binary = suffix => `${files}/lin-${release}-${suffix}`;
-  document.getElementById("release").href = `${repo}/releases/tag/${release}`;
-  document.getElementById("releaseName").textContent = `Lin ${release}`;
-  document.getElementById("downloadVersion").textContent = `Lin ${release}`;
-  document.getElementById("vsix").href = binary("vscode.vsix");
-  document.getElementById("checksums").href = `${files}/SHA256SUMS.txt`;
-
   const platforms = [
     ["Windows", "zip", ["x86_64", "aarch64"]],
     ["macOS", "tar.gz", ["aarch64"]],
     ["Linux", "tar.gz", ["x86_64", "aarch64", "riscv64", "loongarch64"]]
   ];
-  document.getElementById("downloads").innerHTML = platforms.map(([os, format, architectures]) =>
-    `<div class="download-row">
-      <h3>${os} <small>.${format}</small></h3>
-      <div>${architectures.map(arch => {
-        const file = binary(`${os.toLowerCase()}-${arch}.${format}`);
-        return `<a href="${file}" aria-label="${os} ${arch}">${arch}${icon("download")}</a>`;
-      }).join("")}</div>
-    </div>`
-  ).join("");
+
+  function renderDownloadTarget(ver, isPre) {
+    const files = `${repo}/releases/download/${ver}`;
+    const binary = suffix => `${files}/lin-${ver}-${suffix}`;
+    document.getElementById("downloadVersion").textContent = `Lin ${ver}`;
+    document.getElementById("vsix").href = binary("vscode.vsix");
+    document.getElementById("checksums").href = `${files}/SHA256SUMS.txt`;
+    document.getElementById("downloads").innerHTML = platforms.map(([os, format, architectures]) =>
+      `<div class="download-row">
+        <h3>${os} <small>.${format}</small></h3>
+        <div>${architectures.map(arch => {
+          const file = binary(`${os.toLowerCase()}-${arch}.${format}`);
+          return `<a href="${file}" aria-label="${os} ${arch}">${arch}${icon("download")}</a>`;
+        }).join("")}</div>
+      </div>`
+    ).join("");
+    installerCtrl.setCommands(isPre ? installCommandsFor(ver) : installers);
+  }
+
+  function applyStableBadge(ver) {
+    document.getElementById("release").href = `${repo}/releases/tag/${ver}`;
+    document.getElementById("releaseName").textContent = `Lin ${ver}`;
+  }
+
+  applyStableBadge(release);
+  renderDownloadTarget(release, false);
+
+  loadReleaseChannels().then(info => {
+    const stableVer = info.stable || release;
+    const preVer = info.prerelease;
+    applyStableBadge(stableVer);
+    renderDownloadTarget(stableVer, false);
+
+    if (!preVer) return;
+    const preBadge = document.getElementById("prerelease");
+    preBadge.href = `${repo}/releases/tag/${preVer}`;
+    document.getElementById("prereleaseName").textContent = `Lin ${preVer}`;
+    preBadge.hidden = false;
+
+    const channelBar = document.getElementById("releaseChannel");
+    document.getElementById("channelStableVer").textContent = stableVer;
+    document.getElementById("channelPreVer").textContent = preVer;
+    channelBar.hidden = false;
+
+    const buttons = [...channelBar.querySelectorAll("[data-channel]")];
+    for (const btn of buttons) {
+      btn.addEventListener("click", () => {
+        const isPre = btn.dataset.channel === "prerelease";
+        for (const b of buttons) b.setAttribute("aria-pressed", String(b === btn));
+        renderDownloadTarget(isPre ? preVer : stableVer, isPre);
+      });
+    }
+  });
 }
 
 const progressExample = {

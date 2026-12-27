@@ -46,6 +46,11 @@ export const chapters = [
             { code: "bash", title: "Windows · Git Bash, MSYS2", src: installers.bash },
             { code: "nu", title: "Windows · Nushell", src: installers.nu },
             { p: "Reopen your terminal and run <code>lin version</code>. Set <code>LIN_INSTALL_DIR</code> to change the default <code>~/.lin</code> folder or <code>LIN_NO_MODIFY_PATH=1</code> to manage PATH yourself." },
+            { h3: "Trying a Prerelease (beta / rc)" },
+            { p: `The default installers track the latest stable release. To preview a prerelease published on <a href="${repo}/releases" target="_blank" rel="noopener">GitHub Releases</a>, pass <code>LIN_VERSION</code> or switch via <code>lin toolchain</code>:` },
+            { code: "bash", title: "Linux / macOS / WSL · Prerelease", src: "curl -fsSL https://linlang-dev.github.io/lin/install.sh | LIN_VERSION=<ver> sh" },
+            { code: "powershell", title: "Windows · PowerShell Prerelease", src: "$env:LIN_VERSION = \"<ver>\"; irm https://linlang-dev.github.io/lin/install.ps1 | iex" },
+            { code: "bash", title: "Existing Lin installation", src: "lin toolchain install <ver>\nlin toolchain use <ver>" },
             { h3: "Manual Archive Download" },
             { p: `Prefer manual installation? Download a prebuilt archive from <a href="${repo}/releases/latest" target="_blank" rel="noopener">GitHub Releases</a>:` },
             { table: [
@@ -109,6 +114,11 @@ export const chapters = [
             { code: "bash", title: "Windows · Git Bash、MSYS2", src: installers.bash },
             { code: "nu", title: "Windows · Nushell", src: installers.nu },
             { p: "重新打开终端后运行 <code>lin version</code>。可通过 <code>LIN_INSTALL_DIR</code> 更改默认目录 <code>~/.lin</code>。如果希望自己配置 PATH，安装前设置 <code>LIN_NO_MODIFY_PATH=1</code>。" },
+            { h3: "试用预发布版本（beta / rc）" },
+            { p: `默认安装脚本始终安装最新稳定版。如需试用 <a href="${repo}/releases" target="_blank" rel="noopener">GitHub Releases</a> 上发布的预发布版本，可显式指定 <code>LIN_VERSION</code>，或通过 <code>lin toolchain</code> 安装并切换：` },
+            { code: "bash", title: "Linux / macOS / WSL · 预发布版", src: "curl -fsSL https://linlang-dev.github.io/lin/install.sh | LIN_VERSION=<ver> sh" },
+            { code: "powershell", title: "Windows · PowerShell 预发布版", src: "$env:LIN_VERSION = \"<ver>\"; irm https://linlang-dev.github.io/lin/install.ps1 | iex" },
+            { code: "bash", title: "已有 Lin 工具链切换", src: "lin toolchain install <ver>\nlin toolchain use <ver>" },
             { h3: "手动下载压缩包" },
             { p: `也可以前往 <a href="${repo}/releases/latest" target="_blank" rel="noopener">GitHub Releases</a> 下载对应平台的预编译压缩包：` },
             { table: [

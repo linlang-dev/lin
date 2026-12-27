@@ -20,7 +20,7 @@
 
 | 轨道 | 版本格式示例 | 适用场景 | 影响 `latest` | 触发 `pages.yml` | 触发 `publish-vscode.yml` | 更新 `site/site.js` |
 | --- | --- | --- | :---: | :---: | :---: | :---: |
-| **A：预发布** | `0.22.0-beta.1` / `0.22.0-rc.1` | 公测、冻结验证、全平台安装演练 | 否 | 否（自动跳过） | 否（自动跳过） | 否 |
+| **A：预发布** | `0.22.0-beta.1` / `0.22.0-rc.1` | 公测、冻结验证、全平台安装演练 | 否 | **是（同步预发布徽章、下载通道与文档/规范下拉）** | 否（自动跳过） | 否（保留稳定版 `release` 常量） |
 | **B：正式发布** | `0.22.0` / `0.22.1` | 最新稳定线正式版或修补版 | 是 | 是（`ref: main`） | 是（SHA-256 校验） | 是（Publish 后） |
 | **C：维护分支补丁** | `0.21.4`（`release/0.21`） | 为上一稳定线回填关键/安全修复 | **否（`--latest=false`）** | 是（刷新旧线文档菜单，`ref: main`） | 否（自动跳过，仅最高稳定版发布） | **否（严禁回退 `main`）** |
 | **D：Stage0 快照** | `stage0-YYYYMMDD-<sha>` | 刷新自举基线（与编译器发版解耦） | — | — | — | — |
@@ -77,7 +77,7 @@ git push origin <VER>
 ### A5. `STOP` — 准备预发布说明并请用户审核 Publish
 - 按 [.github/prerelease-notes-template.md](prerelease-notes-template.md) 整理中英双语说明（含测试重点、已知限制、正确管道命令 `curl -fsSL https://linlang-dev.github.io/lin/install.sh | LIN_VERSION=<VER> sh`）。
 - **确认 Draft 勾选了 `Pre-release`**，然后请用户审核并点击 **Publish release**（或获得用户明确授权后再通过 `gh release edit` 补充说明并发布）。
-- 验证副作用：`latest` 未被改变、`pages.yml` 与 `publish-vscode.yml` 均被跳过。
+- 验证副作用：`latest` 未被改变、`publish-vscode.yml` 已被跳过、`pages.yml` 自动运行并更新 `site/releases.json` 与 API 文档/语言规范的预发布版本下拉项（官网默认安装命令仍指向稳定版）。
 
 ### A6. 发布后抽测
 ```bash

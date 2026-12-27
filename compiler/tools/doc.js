@@ -255,23 +255,63 @@
       const isSrcPage = Boolean(docRoot);
       const page = isSrcPage ? "src/" + last : (last.endsWith(".html") ? last : "index.html");
       const parentSeg = isSrcPage ? parts[parts.length - 3] : (last.endsWith(".html") ? parts[parts.length - 2] : last);
-      const isArchived = (docRoot ? prefix === docRoot + "../" : prefix === "../") && data.versions.some(v => v.id === parentSeg);
-      const current = isArchived ? parentSeg : "dev";
+      const isSubdir = docRoot ? prefix === docRoot + "../" : prefix === "../";
+      const current = (isSubdir && data.versions.some(v => v.id === parentSeg))
+        ? parentSeg
+        : (data.versions.find(v => v.path === "./")?.id || "dev");
       const base = new URL(prefix, location.href);
+
+      const latestEntry = data.versions.find(v => v.latest)
+        || (data.latest && data.versions.find(v => v.id === data.latest))
+        || data.versions.find(v => v.id !== "dev" && !v.prerelease)
+        || data.versions[0];
 
       const wrap = document.createElement("div");
       wrap.className = "doc-version-picker";
-      const select = document.createElement("select");
-      select.setAttribute("aria-label", "Documentation version");
-      for (const v of data.versions) {
-        const opt = document.createElement("option");
-        opt.value = v.id;
-        opt.textContent = v.id === "dev" ? v.label + " (latest)" : v.label;
-        if (v.id === current) opt.selected = true;
-        select.append(opt);
+
+      function versionText(v) {
+        if (v.id === latestEntry.id) return v.label + " (latest)";
+        if (v.prerelease) return v.label + " (pre)";
+        if (v.id === "dev" || v.dev) return v.label.endsWith("-dev") ? v.label : v.label + " (dev)";
+        return v.label;
       }
-      select.addEventListener("change", async () => {
-        const target = data.versions.find(v => v.id === select.value);
+
+      const activeEntry = data.versions.find(v => v.id === current) || data.versions[0];
+      let focusedIdx = Math.max(0, data.versions.findIndex(v => v.id === current));
+
+      const trigger = document.createElement("button");
+      trigger.type = "button";
+      trigger.className = "doc-version-trigger";
+      trigger.setAttribute("aria-haspopup", "listbox");
+      trigger.setAttribute("aria-expanded", "false");
+      trigger.setAttribute("aria-label", "Documentation version");
+
+      const triggerLabel = document.createElement("span");
+      triggerLabel.className = "doc-version-label";
+      triggerLabel.textContent = versionText(activeEntry);
+
+      const chevron = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      chevron.setAttribute("class", "doc-version-chevron");
+      chevron.setAttribute("viewBox", "0 0 24 24");
+      chevron.setAttribute("fill", "none");
+      chevron.setAttribute("stroke", "currentColor");
+      chevron.setAttribute("stroke-width", "2");
+      chevron.setAttribute("stroke-linecap", "round");
+      chevron.setAttribute("stroke-linejoin", "round");
+      chevron.setAttribute("aria-hidden", "true");
+      const poly = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+      poly.setAttribute("points", "6 9 12 15 18 9");
+      chevron.append(poly);
+
+      trigger.append(triggerLabel, chevron);
+
+      const menu = document.createElement("div");
+      menu.className = "doc-version-menu";
+      menu.setAttribute("role", "listbox");
+      menu.hidden = true;
+
+      async function navigateTo(verId) {
+        const target = data.versions.find(v => v.id === verId);
         if (!target || target.id === current) return;
         const dirUrl = new URL(target.path, base);
         const pageUrl = new URL(page, dirUrl);
@@ -282,22 +322,110 @@
           } catch { location.href = new URL("index.html", dirUrl).href; return; }
         }
         location.href = pageUrl.href + location.hash;
+      }
+
+      function renderOptions() {
+        menu.innerHTML = "";
+        data.versions.forEach((v, i) => {
+          const opt = document.createElement("button");
+          opt.type = "button";
+          opt.className = "doc-version-option" + (i === focusedIdx ? " is-focused" : "");
+          opt.setAttribute("role", "option");
+          opt.setAttribute("aria-selected", String(v.id === current));
+          opt.dataset.verId = v.id;
+          const span = document.createElement("span");
+          span.textContent = versionText(v);
+          const check = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+          check.setAttribute("class", "doc-version-check");
+          check.setAttribute("viewBox", "0 0 24 24");
+          check.setAttribute("fill", "none");
+          check.setAttribute("stroke", "currentColor");
+          check.setAttribute("stroke-width", "2.2");
+          check.setAttribute("stroke-linecap", "round");
+          check.setAttribute("stroke-linejoin", "round");
+          check.setAttribute("aria-hidden", "true");
+          const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+          p.setAttribute("d", "M5 13l4 4L19 7");
+          check.append(p);
+          opt.append(span, check);
+          opt.addEventListener("click", () => {
+            closeMenu();
+            navigateTo(v.id);
+          });
+          menu.append(opt);
+        });
+      }
+
+      function openMenu() {
+        focusedIdx = Math.max(0, data.versions.findIndex(v => v.id === current));
+        renderOptions();
+        menu.hidden = false;
+        trigger.setAttribute("aria-expanded", "true");
+      }
+
+      function closeMenu() {
+        menu.hidden = true;
+        trigger.setAttribute("aria-expanded", "false");
+      }
+
+      trigger.addEventListener("click", () => {
+        if (menu.hidden) openMenu();
+        else closeMenu();
       });
-      wrap.append(select);
+
+      trigger.addEventListener("keydown", event => {
+        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+          event.preventDefault();
+          if (menu.hidden) openMenu();
+          else {
+            const delta = event.key === "ArrowDown" ? 1 : -1;
+            focusedIdx = (focusedIdx + delta + data.versions.length) % data.versions.length;
+            renderOptions();
+          }
+        } else if (event.key === "Enter" || event.key === " ") {
+          if (!menu.hidden) {
+            event.preventDefault();
+            closeMenu();
+            navigateTo(data.versions[focusedIdx].id);
+          }
+        } else if (event.key === "Escape" && !menu.hidden) {
+          event.preventDefault();
+          closeMenu();
+        }
+      });
+
+      document.addEventListener("click", event => {
+        if (!menu.hidden && !wrap.contains(event.target)) closeMenu();
+      });
+
+      wrap.append(trigger, menu);
       const anchor = sidebar.querySelector(".mobile-side-nav");
       if (anchor) anchor.after(wrap);
       else sidebar.prepend(wrap);
 
-      if (current !== "dev") {
+      if (current !== latestEntry.id) {
         const main = document.querySelector(".doc-main");
         if (main) {
+          const curEntry = data.versions.find(v => v.id === current);
           const banner = document.createElement("div");
           banner.className = "doc-version-banner";
-          const latestUrl = new URL("index.html", base).href;
-          banner.append(
-            document.createTextNode("You are viewing archived API docs for " + current + ". "),
-            Object.assign(document.createElement("a"), { href: latestUrl, textContent: "Switch to latest" })
-          );
+          const latestUrl = new URL("index.html", new URL(latestEntry.path, base)).href;
+          let label;
+          if (curEntry && (curEntry.id === "dev" || curEntry.dev)) {
+            label = "You are viewing development API docs for " + curEntry.label + ". ";
+          } else if (curEntry && curEntry.prerelease) {
+            label = "You are viewing prerelease API docs for " + current + ". ";
+          } else {
+            label = "You are viewing archived API docs for " + current + ". ";
+          }
+          const latestLink = document.createElement("a");
+          latestLink.href = latestUrl;
+          latestLink.textContent = "Switch to latest (" + latestEntry.label + ")";
+          latestLink.addEventListener("click", event => {
+            event.preventDefault();
+            navigateTo(latestEntry.id);
+          });
+          banner.append(document.createTextNode(label), latestLink);
           main.prepend(banner);
         }
       }

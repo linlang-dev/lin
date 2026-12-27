@@ -92,7 +92,7 @@ just release-post <dev> [stable] # 发版后切回 X.Y.Z-dev，正式版同步�
 - **双轨发布自动化（`.github/workflows/release.yml` + `publish-vscode.yml` + `pages.yml`）**：
   - `preflight` 自动运行 `just release-check "$TAG"`，校验 tag 与源码版本完全一致；
   - 预发布 tag（含 `-`）自动添加 `--prerelease`（不覆盖 `latest`）；所有 tag 均通过 `actions/attest-build-provenance@v4` 签发 SLSA 构建来源证明（可用 `gh attestation verify` 验真），并先创建 **Draft Release**（重跑自动按 API ID 识别并更新已有 Draft，不重复创建）；
-  - 维护者点击 **Publish** 是唯一对外生效开关：稳定版自动触发 `pages.yml`（固定 `ref: main` 防回滚官网）与 `publish-vscode.yml`（校验 `SHA256SUMS.txt` 后发布 Marketplace / Open VSX）；预发布版两者均自动跳过。
+  - 维护者点击 **Publish** 是唯一对外生效开关：稳定版自动触发 `pages.yml`（固定 `ref: main` 防回滚官网）与 `publish-vscode.yml`（校验 `SHA256SUMS.txt` 后发布 Marketplace / Open VSX）；预发布版自动触发 `pages.yml` 更新官网预发布徽章/下载切换与 API/Spec 预发布下拉项（待正式版上线后自动退场），同时保持 `latest` 不变并跳过 `publish-vscode.yml`。
 - **标准操作闭环**：
   1. **发版准备**：确认 `main` CI 与本地 `just test-all` 全绿、文档/规范/Changelog 核对完毕，运行 `just release-prep <ver>`，提交 `chore(release): 发布 <ver>` 并打 tag `<ver>` 推送触发 Release CI。
   2. **审核发布**：按 `.github/release-notes-template.md`（正式版）或 `.github/prerelease-notes-template.md`（预发布版）补齐 Draft Release 说明后点击 Publish，并抽测 `lin toolchain install <ver>`（或指定 `LIN_VERSION=<ver>` 安装）。

@@ -9,13 +9,23 @@ const search = document.getElementById("searchDialog");
 const input = document.getElementById("searchInput");
 const results = document.getElementById("searchResults");
 const versionPicker = document.getElementById("versionPicker");
-const versionSelect = document.getElementById("versionSelect");
+const versionBtn = document.getElementById("versionBtn");
+const versionLabel = document.getElementById("versionLabel");
+const versionMenu = document.getElementById("versionMenu");
+let focusedVerIdx = 0;
 
 const cache = new Map();
 const defaultVersions = [{ id: "dev", label: "dev", langs: ["zh", "en"] }];
+const requestedVersion = new URL(location.href).searchParams.get("v");
 let versionsLoaded = null;
 let versions = defaultVersions;
-let currentVersion = new URL(location.href).searchParams.get("v") || "dev";
+let currentVersion = requestedVersion || "dev";
+
+function latestVersionEntry() {
+  return versions.find(v => v.latest)
+    || versions.find(v => v.id !== "dev" && !v.prerelease)
+    || versions[0];
+}
 let lang = "zh";
 let effectiveLang = "zh";
 let headings = [];
@@ -77,7 +87,8 @@ function headingId(rawText, used) {
 function resolveHref(raw) {
   if (/^(https?:|mailto:|#)/i.test(raw)) return raw;
   if (/^[a-z0-9_.-]+\.md(?:#.*)?$/i.test(raw)) {
-    const vParam = currentVersion === "dev" ? "" : `&v=${encodeURIComponent(currentVersion)}`;
+    const defaultId = latestVersionEntry()?.id || "dev";
+    const vParam = currentVersion === defaultId ? "" : `&v=${encodeURIComponent(currentVersion)}`;
     if (raw === "spec.en.md") return `?lang=en${vParam}`;
     if (raw === "spec.md") return `?lang=zh${vParam}`;
     return `${repo}/blob/main/docs/${raw}`;
@@ -221,13 +232,27 @@ function parseMarkdown(md) {
           <a href="${repo}/blob/${encodeURIComponent(gitRef)}/${srcFile}" target="_blank" rel="noopener">${t("查看源文件", "View source")} (${srcFile})</a>
           <a href="${repo}/blob/main/docs/decisions.md" target="_blank" rel="noopener">${t("设计决策与否决记录", "Design decisions")}</a>
         </div>`);
-        if (currentVersion !== "dev" || effectiveLang !== lang) {
+        const latestEntry = latestVersionEntry();
+        const isNonLatest = Boolean(latestEntry && currentVersion !== latestEntry.id);
+        if (isNonLatest || effectiveLang !== lang) {
           const notes = [];
-          if (currentVersion !== "dev") {
-            notes.push(t(
-              `当前正在查看 <strong>${escapeHtml(verLabel)}</strong> 历史版本。`,
-              `You are viewing the archived <strong>${escapeHtml(verLabel)}</strong> specification.`
-            ));
+          if (isNonLatest) {
+            if (entry && (entry.id === "dev" || entry.dev)) {
+              notes.push(t(
+                `当前正在查看 <strong>${escapeHtml(verLabel)}</strong> 开发版本。`,
+                `You are viewing the development <strong>${escapeHtml(verLabel)}</strong> specification.`
+              ));
+            } else if (entry && entry.prerelease) {
+              notes.push(t(
+                `当前正在查看 <strong>${escapeHtml(verLabel)}</strong> 预发布版本。`,
+                `You are viewing the prerelease <strong>${escapeHtml(verLabel)}</strong> specification.`
+              ));
+            } else {
+              notes.push(t(
+                `当前正在查看 <strong>${escapeHtml(verLabel)}</strong> 历史版本。`,
+                `You are viewing the archived <strong>${escapeHtml(verLabel)}</strong> specification.`
+              ));
+            }
           }
           if (effectiveLang !== lang) {
             notes.push(t(
@@ -235,8 +260,8 @@ function parseMarkdown(md) {
               "This version is only available in Chinese."
             ));
           }
-          const latestBtn = currentVersion !== "dev"
-            ? `<button type="button" data-switch-version="dev">${t("切换至最新版", "Switch to latest")}</button>`
+          const latestBtn = isNonLatest
+            ? `<button type="button" data-switch-version="${escapeHtml(latestEntry.id)}">${t(`切换至稳定版 (${escapeHtml(latestEntry.label)})`, `Switch to latest (${escapeHtml(latestEntry.label)})`)}</button>`
             : "";
           out.push(`<div class="callout version-banner"><span>${notes.join(" ")}</span>${latestBtn}</div>`);
         }
@@ -349,11 +374,55 @@ async function loadVersions() {
           }
         }
       } catch { /* keep default single dev version in local preview */ }
-      if (!versions.some(v => v.id === currentVersion)) currentVersion = "dev";
+      const defaultId = latestVersionEntry()?.id || "dev";
+      if (requestedVersion && versions.some(v => v.id === requestedVersion)) {
+        currentVersion = requestedVersion;
+      } else {
+        currentVersion = defaultId;
+      }
       syncVersionSelect();
     })();
   }
   return versionsLoaded;
+}
+
+function versionOptionText(v) {
+  const latestId = latestVersionEntry()?.id;
+  if (v.id === latestId && v.id !== "dev") return `${v.label} (${t("稳定版", "latest")})`;
+  if (v.prerelease) return `${v.label} (${t("预发布", "pre")})`;
+  if (v.id === "dev" || v.dev) {
+    return lang === "zh"
+      ? `${v.label} (开发版)`
+      : (v.label.endsWith("-dev") ? v.label : `${v.label} (dev)`);
+  }
+  return v.label;
+}
+
+function renderVersionMenu() {
+  const active = versions.find(v => v.id === currentVersion) || versions[0];
+  if (versionLabel && active) versionLabel.textContent = versionOptionText(active);
+  if (!versionMenu) return;
+  versionMenu.innerHTML = versions.map((v, i) => `
+    <button class="preset-option${i === focusedVerIdx ? " is-focused" : ""}" type="button" role="option" aria-selected="${v.id === currentVersion}" data-ver-id="${escapeHtml(v.id)}" data-idx="${i}">
+      <span>${escapeHtml(versionOptionText(v))}</span>
+      <svg class="icon preset-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 13l4 4L19 7"/></svg>
+    </button>
+  `).join("");
+}
+
+function openVersionMenu() {
+  if (!versionMenu || !versionBtn) return;
+  focusedVerIdx = Math.max(0, versions.findIndex(v => v.id === currentVersion));
+  renderVersionMenu();
+  versionMenu.hidden = false;
+  versionBtn.setAttribute("aria-expanded", "true");
+  versionMenu.querySelector(`[data-idx="${focusedVerIdx}"]`)?.scrollIntoView({ block: "nearest" });
+}
+
+function closeVersionMenu() {
+  if (!versionMenu || !versionBtn) return;
+  versionMenu.hidden = true;
+  versionBtn.setAttribute("aria-expanded", "false");
 }
 
 function syncVersionSelect() {
@@ -361,19 +430,17 @@ function syncVersionSelect() {
     versionPicker.hidden = true;
     return;
   }
-  versionSelect.innerHTML = versions.map(v => {
-    const text = v.id === "dev" ? `${v.label} (${t("最新", "latest")})` : v.label;
-    return `<option value="${escapeHtml(v.id)}">${escapeHtml(text)}</option>`;
-  }).join("");
-  versionSelect.value = currentVersion;
+  focusedVerIdx = Math.max(0, versions.findIndex(v => v.id === currentVersion));
+  renderVersionMenu();
   versionPicker.hidden = false;
 }
 
 function setVersion(versionId) {
   if (!versions.some(v => v.id === versionId) || versionId === currentVersion) return;
   currentVersion = versionId;
+  const defaultId = latestVersionEntry()?.id || "dev";
   const url = new URL(location.href);
-  if (versionId === "dev") url.searchParams.delete("v");
+  if (versionId === defaultId) url.searchParams.delete("v");
   else url.searchParams.set("v", versionId);
   history.replaceState(null, "", url);
   syncVersionSelect();
@@ -545,7 +612,43 @@ document.addEventListener("keydown", event => {
   }
 });
 
-versionSelect.addEventListener("change", () => setVersion(versionSelect.value));
+if (versionBtn && versionMenu) {
+  versionBtn.addEventListener("click", () => {
+    if (versionMenu.hidden) openVersionMenu();
+    else closeVersionMenu();
+  });
+  versionMenu.addEventListener("click", event => {
+    const opt = event.target.closest("[data-ver-id]");
+    if (opt) {
+      closeVersionMenu();
+      setVersion(opt.dataset.verId);
+    }
+  });
+  versionBtn.addEventListener("keydown", event => {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      if (versionMenu.hidden) openVersionMenu();
+      else {
+        const delta = event.key === "ArrowDown" ? 1 : -1;
+        focusedVerIdx = (focusedVerIdx + delta + versions.length) % versions.length;
+        renderVersionMenu();
+        versionMenu.querySelector(`[data-idx="${focusedVerIdx}"]`)?.scrollIntoView({ block: "nearest" });
+      }
+    } else if (event.key === "Enter" || event.key === " ") {
+      if (!versionMenu.hidden) {
+        event.preventDefault();
+        closeVersionMenu();
+        setVersion(versions[focusedVerIdx].id);
+      }
+    } else if (event.key === "Escape" && !versionMenu.hidden) {
+      event.preventDefault();
+      closeVersionMenu();
+    }
+  });
+  document.addEventListener("click", event => {
+    if (!versionMenu.hidden && !versionPicker.contains(event.target)) closeVersionMenu();
+  });
+}
 content.addEventListener("click", event => {
   const btn = event.target.closest("[data-switch-version]");
   if (btn) setVersion(btn.dataset.switchVersion);
