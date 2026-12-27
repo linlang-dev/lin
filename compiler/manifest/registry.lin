@@ -157,18 +157,106 @@ fun ToolOutput(tool: String, args: List[String]) -> ?String {
 	}
 }
 
+fun IsRawRegistrySpec(s: String) -> Bool {
+	s.StartsWith("http://") || s.StartsWith("https://") || s.StartsWith("file://") ||
+		s.StartsWith("/") || s.StartsWith("\\") ||
+		s.StartsWith("./") || s.StartsWith("../") ||
+		s.StartsWith(".\\") || s.StartsWith("..\\") ||
+		(s.Len() >= 2 && s.ByteAt(1) == b':')
+}
+
+fun EnvRegistryVarName(name: String) -> String {
+	let sb = StringBuilder.New()
+	sb.Append("LIN_REGISTRY_")
+	var i = 0
+	for i < name.Len() {
+		let c = name.ByteAt(i)
+		if c >= b'a' && c <= b'z' {
+			sb.AppendByte(c - 32u8)
+		} else if c == b'-' {
+			sb.AppendByte(b'_')
+		} else {
+			sb.AppendByte(c)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Resolves a registry spec (empty, `"public"`, raw URL/path, or named registry) into `.(url, err)`.
+/// Named lookup order: package `lin.toml` -> enclosing workspace `lin.toml` -> `$LIN_HOME/config.toml` -> `LIN_REGISTRY_<NAME>`.
+pub fun ResolveRegistryUrl(projectDir: String, m: Manifest, regSpec: String) -> struct(String, String) {
+	if regSpec == "" {
+		if m.indexUrl != "" {
+			return .(m.indexUrl, "")
+		}
+		let env = os.Env("LIN_INDEX_URL")
+		if env != "" {
+			return .(env, "")
+		}
+		return .(PUBLIC_INDEX, "")
+	}
+	if regSpec == "public" {
+		return .(PUBLIC_INDEX, "")
+	}
+	if IsRawRegistrySpec(regSpec) {
+		return .(regSpec, "")
+	}
+	if m.indexUrl != "" && regSpec == m.indexUrl {
+		return .(m.indexUrl, "")
+	}
+	if m.registries.Has(regSpec) {
+		let raw = m.registries.GetOr(regSpec, "")
+		let resolved = if raw.StartsWith("http://") || raw.StartsWith("https://") || raw.StartsWith("file://") || IsAbsPathStr(raw) {
+			raw
+		} else {
+			ManAbsPath(JoinRel(if projectDir == "" { "." } else { projectDir }, raw))
+		}
+		return .(resolved, "")
+	}
+	let ws = FindEnclosingWorkspace(projectDir)
+	if ws.manifest.found && ws.manifest.registries.Has(regSpec) {
+		let raw = ws.manifest.registries.GetOr(regSpec, "")
+		let resolved = if raw.StartsWith("http://") || raw.StartsWith("https://") || raw.StartsWith("file://") || IsAbsPathStr(raw) {
+			raw
+		} else {
+			ManAbsPath(JoinRel(ws.pkgDir, raw))
+		}
+		return .(resolved, "")
+	}
+	let home = DefaultLinHome()
+	if home != "" {
+		let cfgPath = home + "/config.toml"
+		let cfgSrc = ManFsReadText(cfgPath)
+		if cfgSrc != "" {
+			let gRegs = ParseGlobalConfigRegistries(cfgSrc)
+			if gRegs.Has(regSpec) {
+				let raw = gRegs.GetOr(regSpec, "")
+				let resolved = if raw.StartsWith("http://") || raw.StartsWith("https://") || raw.StartsWith("file://") || IsAbsPathStr(raw) {
+					raw
+				} else {
+					ManAbsPath(JoinRel(home, raw))
+				}
+				return .(resolved, "")
+			}
+		}
+	}
+	let envVal = os.Env(EnvRegistryVarName(regSpec))
+	if envVal != "" {
+		return .(envVal, "")
+	}
+	.(
+		"",
+		"unknown registry \"" + regSpec + "\" (define [registries." + regSpec + "] in lin.toml, $LIN_HOME/config.toml, or " + EnvRegistryVarName(regSpec) + ")",
+	)
+}
+
 fun RegistryUrl(m: Manifest, registry: String) -> String {
-	if registry != "" {
-		return registry
+	let r = ResolveRegistryUrl(".", m, registry)
+	if r.1 != "" {
+		return ""
 	}
-	if m.indexUrl != "" {
-		return m.indexUrl
-	}
-	let env = os.Env("LIN_INDEX_URL")
-	if env != "" {
-		return env
-	}
-	PUBLIC_INDEX
+	r.0
 }
 
 fun RemoteRegistry(url: String) -> Bool {
@@ -189,9 +277,12 @@ fun FormatToolErr(tool: String, status: I64, stderr: String) -> String {
 	tool + " exited with status " + status.ToString()
 }
 
-fun ReadRegistryWithErr(projectDir: String, url: String, file: String) -> RegistryReadResult {
+fun ReadRegistryWithOpts(projectDir: String, url: String, file: String, offline: Bool) -> RegistryReadResult {
 	if file != "index.json" && IndexBucketPath(file) == "" {
 		return RegistryReadResult{ text: ""; err: "invalid index path: " + file }
+	}
+	if offline && RemoteRegistry(url) {
+		return RegistryReadResult{ text: ""; err: "offline mode: cannot access remote registry " + url }
 	}
 	let base = if url.EndsWith("/") {
 		url.Slice(0, url.Len() - 1)
@@ -259,6 +350,10 @@ fun ReadRegistryWithErr(projectDir: String, url: String, file: String) -> Regist
 	}
 }
 
+fun ReadRegistryWithErr(projectDir: String, url: String, file: String) -> RegistryReadResult {
+	ReadRegistryWithOpts(projectDir, url, file, false)
+}
+
 fun ReadRegistry(projectDir: String, url: String, file: String) -> String {
 	ReadRegistryWithErr(projectDir, url, file).text
 }
@@ -268,6 +363,10 @@ pub struct IndexDep {
 	pub pkg: String
 	pub req: String
 	pub target: String
+	pub registry: String = ""
+	pub optional: Bool = false
+	pub features: List[String] = []
+	pub hasExplicitFeatures: Bool = false
 }
 
 pub struct IndexEntry {
@@ -306,6 +405,23 @@ fun ParseIndexDeps(obj: json.Value) -> ?List[IndexDep] {
 				}
 				let req = item.GetStr("req") ?? ""
 				let tgt = item.GetStr("target") ?? ""
+				let dReg = item.GetStr("registry") ?? ""
+				let dOpt = item.GetBool("optional") ?? false
+				let dFeats: List[String] = []
+				var dHasExpFeats = false
+				match item.Get("features") {
+					.Some(.Arr(farr)) => {
+						dHasExpFeats = true
+						for fv in farr {
+							if let .Str(fsVal) = fv {
+								if fsVal != "" {
+									dFeats.Push(fsVal)
+								}
+							}
+						}
+					}
+					_ => {}
+				}
 				if !ValidComponent(name, true) || name == "core" || name == "std" {
 					return .None
 				}
@@ -317,6 +433,10 @@ fun ParseIndexDeps(obj: json.Value) -> ?List[IndexDep] {
 					pkg: pkg
 					req: req
 					target: tgt
+					registry: dReg
+					optional: dOpt
+					features: dFeats
+					hasExplicitFeatures: dHasExpFeats
 				})
 			}
 			return .Some(out)
@@ -433,7 +553,12 @@ fun ValidSource(git: String, registry: String, pkg: String) -> Bool {
 	if registry == PUBLIC_INDEX || registry == PUBLIC_INDEX + "/" {
 		return git == "https://github.com/" + pkg + ".git"
 	}
-	git.StartsWith("https://") || (registry.StartsWith("http://") && git.StartsWith("http://"))
+	if git.StartsWith("https://") || git.StartsWith("ssh://") ||
+			(registry.StartsWith("http://") && git.StartsWith("http://")) {
+		return true
+	}
+	// Allow SCP-style git URLs (e.g. `git@gitlab.corp:team/pkg.git`) on private registries.
+	!git.Contains("://") && ExtractGitHost(git) != ""
 }
 
 struct SelectIndexedResult {
@@ -441,14 +566,18 @@ struct SelectIndexedResult {
 	err: String
 }
 
-fun SelectIndexedSourceWithErr(
+fun SelectIndexedSourceWithOpts(
 	dir: String,
 	m: Manifest,
 	dep: DepSpec,
 	locked: LockEntry,
 	update: Bool,
+	offline: Bool,
 ) -> SelectIndexedResult {
-	let registry = RegistryUrl(m, dep.registry)
+	let .(registry, regErr) = ResolveRegistryUrl(dir, m, dep.registry)
+	if regErr != "" {
+		return SelectIndexedResult{ entry: .None; err: regErr }
+	}
 	if IndexBucketPath(dep.pkg) == "" || !ValidRequirement(dep.version) || !SafeArgument(registry) {
 		return SelectIndexedResult{ entry: .None; err: "" }
 	}
@@ -471,7 +600,7 @@ fun SelectIndexedSourceWithErr(
 			err: ""
 		}
 	}
-	let rr = ReadRegistryWithErr(dir, registry, dep.pkg)
+	let rr = ReadRegistryWithOpts(dir, registry, dep.pkg, offline)
 	let entries = match ParseIndex(rr.text, dep.pkg) {
 		.Some(values) => values
 		.None => {
@@ -497,6 +626,16 @@ fun SelectIndexedSourceWithErr(
 		return SelectIndexedResult{ entry: .None; err: "" }
 	}
 	SelectIndexedResult{ entry: SelectVersion(entries, dep.version); err: "" }
+}
+
+fun SelectIndexedSourceWithErr(
+	dir: String,
+	m: Manifest,
+	dep: DepSpec,
+	locked: LockEntry,
+	update: Bool,
+) -> SelectIndexedResult {
+	SelectIndexedSourceWithOpts(dir, m, dep, locked, update, false)
 }
 
 fun SelectIndexedSource(dir: String, m: Manifest, dep: DepSpec, locked: LockEntry, update: Bool) -> ?IndexEntry {
@@ -739,14 +878,30 @@ pub fun EnsureGlobalPkgSource(pkgId: String, git: String, rev: String) -> String
 /// global `$LIN_HOME/cache/pkg/` store without creating a project-local `.lin/deps/` copy.
 /// Returns `.(rev, cacheDir)` on success, or `.("", "")` on failure.
 fun CheckoutGlobalWithPkg(pkgId: String, git: String, ref: String) -> struct(String, String) {
+	CheckoutGlobalWithPkgOpts(pkgId, git, ref, false)
+}
+
+fun CheckoutGlobalWithPkgOpts(pkgId: String, git: String, ref: String, offline: Bool) -> struct(String, String) {
 	if !SafeArgument(git) || ref == "" || ref.StartsWith("-") || !SafeArgument(ref) {
 		return .("", "")
 	}
 	if ValidCommit(ref) {
+		if IsGlobalPkgCached(pkgId, git, ref) {
+			let d = GlobalPkgCacheDir(pkgId, git, ref)
+			if d != "" {
+				return .(ref, d)
+			}
+		}
+		if offline {
+			return .("", "")
+		}
 		let d = EnsureGlobalPkgSource(pkgId, git, ref)
 		if d != "" {
 			return .(ref, d)
 		}
+		return .("", "")
+	}
+	if offline {
 		return .("", "")
 	}
 	let root = PkgCacheRootDir()
@@ -832,8 +987,46 @@ pub fun ResolveLockedDepDir(projectDir: String, dep: DepSpec, lock: Map[String, 
 	""
 }
 
+/// Looks up a vendored dependency under `<lockDir>/vendor/<name>` (honoring `vendor/vendor.json` subdir when present).
+pub fun ResolveVendorDepDir(lockDir: String, name: String, defaultSubdir: String) -> String {
+	let vendorRoot = JoinRel(lockDir, "vendor")
+	let base = JoinRel(vendorRoot, name)
+	if !fs.IsDir(base) {
+		return ""
+	}
+	var subdir = defaultSubdir
+	let vjPath = JoinRel(vendorRoot, "vendor.json")
+	if fs.Exists(vjPath) {
+		let raw = fs.ReadText(vjPath).Ok() ?? ""
+		if let .Ok(v) = json.Parse(raw) {
+			if let .Some(.Arr(items)) = v.Get("packages") {
+				for it in items {
+					if (it.GetStr("name") ?? "") == name {
+						let sv = it.GetStr("subdir") ?? ""
+						if sv != "" {
+							subdir = sv
+						}
+						break
+					}
+				}
+			}
+		}
+	}
+	if subdir != "" && ValidSubdir(subdir) {
+		let sub = JoinRel(base, subdir)
+		if fs.IsDir(sub) {
+			return sub
+		}
+		return ""
+	}
+	base
+}
+
 /// Pre-warms `$LIN_HOME/cache/pkg` in parallel (up to 4 concurrent workers) for uncached remote commits.
-fun PrewarmGlobalPkgCache(preSolved: Map[String, IndexEntry], lock: Map[String, LockEntry]) {
+fun PrewarmGlobalPkgCache(preSolved: Map[String, IndexEntry], lock: Map[String, LockEntry], opts: ResolveOptions) {
+	if opts.offline || opts.vendor {
+		return
+	}
 	let pkgIds: List[String] = []
 	let gits: List[String] = []
 	let revs: List[String] = []
@@ -897,9 +1090,17 @@ fun PrewarmGlobalPkgCache(preSolved: Map[String, IndexEntry], lock: Map[String, 
 	}
 }
 
+pub struct ResolvedGraph {
+	pub paths: Map[String, String]
+	pub pkgFeatures: Map[String, Set[String]]
+	pub lock: Map[String, LockEntry]
+	pub changed: Bool
+}
+
 struct Resolution {
 	paths: Map[String, String]
 	versions: Map[String, String]
+	pkgFeatures: Map[String, Set[String]]
 	lock: Map[String, LockEntry]
 	changed: Bool
 }
@@ -922,6 +1123,7 @@ fun PreSolveIndexedDeps(
 	lock: Map[String, LockEntry],
 	update: Bool,
 	updatePkgs: Set[String],
+	offline: Bool,
 ) -> ?Map[String, IndexEntry] {
 	let roots: List[SolverDep] = []
 	let rootPkgs: Set[String] = []
@@ -933,13 +1135,17 @@ fun PreSolveIndexedDeps(
 		if !dep.IsIndex() {
 			continue
 		}
-		let reg = RegistryUrl(m, dep.registry)
+		let .(reg, regErr) = ResolveRegistryUrl(dir, m, dep.registry)
+		if regErr != "" {
+			Println(diag.NewDiag(.PKG005, regErr).FormatHeader())
+			return .None
+		}
 		if IndexBucketPath(dep.pkg) == "" || !ValidRequirement(dep.version) || !SafeArgument(reg) {
 			Println(diag.NewDiag(.PKG005, "failed to resolve from index: " + dep.pkg + "@" + dep.version)
 				.FormatHeader())
 			return .None
 		}
-		roots.Push(SolverDep{ name: dep.name; pkg: dep.pkg; versionReq: dep.version })
+		roots.Push(SolverDep{ name: dep.name; pkg: dep.pkg; versionReq: dep.version; from: "root" })
 		rootPkgs.Add(dep.pkg)
 		if !fetchedPkg.Has(dep.pkg) {
 			fetchedPkg.Add(dep.pkg)
@@ -962,7 +1168,7 @@ fun PreSolveIndexedDeps(
 		let pkg = queuePkg[qi]
 		let reg = queueReg[qi]
 		qi += 1
-		let rr = ReadRegistryWithErr(dir, reg, pkg)
+		let rr = ReadRegistryWithOpts(dir, reg, pkg, offline)
 		let entries = match ParseIndex(rr.text, pkg) {
 			.Some(values) => values
 			.None => {
@@ -1015,16 +1221,31 @@ fun PreSolveIndexedDeps(
 			entriesByKey.Set(pkg + "@" + e.vers, e)
 			let sdeps: List[SolverDep] = []
 			for d in e.deps {
+				if d.optional {
+					continue
+				}
 				if d.target != "" && !spec.MatchesSpec(d.target) {
 					continue
 				}
-				sdeps.Push(SolverDep{ name: d.name; pkg: d.pkg; versionReq: d.req })
+				let dReg = if d.registry == "public" {
+					PUBLIC_INDEX
+				} else if d.registry != "" {
+					let dr = ResolveRegistryUrl(dir, m, d.registry)
+					if dr.1 != "" {
+						Println(diag.NewDiag(.PKG005, dr.1).FormatHeader())
+						return .None
+					}
+					dr.0
+				} else {
+					reg
+				}
+				sdeps.Push(SolverDep{ name: d.name; pkg: d.pkg; versionReq: d.req; from: pkg + "@" + e.vers })
 				if !fetchedPkg.Has(d.pkg) {
 					fetchedPkg.Add(d.pkg)
 					queuePkg.Push(d.pkg)
-					queueReg.Push(reg)
-					regByPkg.Set(d.pkg, reg)
-				} else if regByPkg.GetOr(d.pkg, "") != reg {
+					queueReg.Push(dReg)
+					regByPkg.Set(d.pkg, dReg)
+				} else if regByPkg.GetOr(d.pkg, "") != dReg {
 					Println(diag.NewDiag(.PKG007, "conflicting registries for package " + d.pkg)
 						.FormatHeader())
 					return .None
@@ -1059,8 +1280,181 @@ fun PreSolveIndexedDeps(
 	.Some(selectedEntries)
 }
 
+fun SortLockDepNames(items: List[String]) {
+	var i = 1
+	for i < items.Len() {
+		let cur = items[i]
+		var j = i - 1
+		for j >= 0 && items[j] > cur {
+			items[j + 1] = items[j]
+			j -= 1
+		}
+		items[j + 1] = cur
+		i += 1
+	}
+}
+
+fun StrListEqual(a: List[String], b: List[String]) -> Bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	var i = 0
+	for i < a.Len() {
+		if a[i] != b[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun ComputeActiveFeaturesForGraph(
+	rootManifest: Manifest,
+	rootDepSpecs: Map[String, DepSpec],
+	loadedManifests: Map[String, Manifest],
+	loadedDepSpecs: Map[String, Map[String, DepSpec]],
+	opts: ResolveOptions,
+) -> struct(Map[String, Set[String]], Map[String, Set[String]], String) {
+	// Keyed by package alias ("_root_" for root package).
+	let featByNode: Map[String, Set[String]] = [:]
+	let optByNode: Map[String, Set[String]] = [:]
+
+	// Seed root features
+	let rootSeed: Set[String] = []
+	if opts.hasExplicitRootFeatures {
+		for f in opts.rootFeatures {
+			if !rootManifest.features.Has(f) {
+				let label = if rootManifest.name != "" { rootManifest.name } else { "root package" }
+				return .(featByNode, optByNode, "unknown feature \"" + f + "\" in " + label)
+			}
+			rootSeed.Add(f)
+		}
+	} else if rootManifest.features.Has("default") {
+		rootSeed.Add("default")
+	}
+	featByNode.Set("_root_", rootSeed)
+
+	var iter = 0
+	var anyChanged = true
+	for anyChanged && iter < 64 {
+		anyChanged = false
+		iter += 1
+		let nodeOrder: List[String] = ["_root_"]
+		for nk, _ in loadedManifests {
+			nodeOrder.Push(nk)
+		}
+		for node in nodeOrder {
+			let nm = if node == "_root_" {
+				rootManifest
+			} else {
+				loadedManifests.GetOr(node, EmptyManifest())
+			}
+			let allDeps = if node == "_root_" {
+				rootDepSpecs
+			} else {
+				loadedDepSpecs.GetOr(node, [:])
+			}
+			let seeds = featByNode.GetOr(node, [])
+			let ev = ExpandPackageFeatures(nm, allDeps, seeds)
+			if ev.err != "" {
+				return .(featByNode, optByNode, ev.err)
+			}
+			if MergeFeatureSet(seeds, ev.activeFeatures) {
+				anyChanged = true
+			}
+			featByNode.Set(node, seeds)
+			let curOpt = optByNode.GetOr(node, [])
+			if MergeFeatureSet(curOpt, ev.activeOptionalDeps) {
+				anyChanged = true
+			}
+			optByNode.Set(node, curOpt)
+
+			// Propagate edge features + dep/feat to active direct deps
+			for dname, ds in allDeps {
+				if ds.optional && !curOpt.Has(dname) {
+					continue
+				}
+				if !loadedManifests.Has(dname) {
+					continue
+				}
+				let dm = loadedManifests.GetOr(dname, EmptyManifest())
+				let .(edgeList, edgeErr) = EdgeRequestedFeatures(dm, ds.features, ds.hasExplicitFeatures)
+				if edgeErr != "" {
+					return .(featByNode, optByNode, edgeErr)
+				}
+				let dSeed = featByNode.GetOr(dname, [])
+				for ef in edgeList {
+					if !dSeed.Has(ef) {
+						dSeed.Add(ef)
+						anyChanged = true
+					}
+				}
+				if ev.depExtraFeatures.Has(dname) {
+					let extra = ev.depExtraFeatures.GetOr(dname, [])
+					for ef in extra {
+						if !dm.features.Has(ef) {
+							let dl = if dm.name != "" { dm.name } else { dname }
+							return .(featByNode, optByNode, "unknown feature \"" + ef + "\" requested on " + dl)
+						}
+						if !dSeed.Has(ef) {
+							dSeed.Add(ef)
+							anyChanged = true
+						}
+					}
+				}
+				featByNode.Set(dname, dSeed)
+			}
+		}
+	}
+
+	// Build pkgFeatures map keyed by package name (and "_root_").
+	// Only attach rootManifest.name when no loaded dependency shares the same package name,
+	// preventing root features from leaking into a same-named dependency while still covering root submodules.
+	let pkgFeatures: Map[String, Set[String]] = [:]
+	var depSharesRootName = false
+	for nk, _ in loadedManifests {
+		let nm = loadedManifests.GetOr(nk, EmptyManifest())
+		if rootManifest.name != "" && nm.name == rootManifest.name {
+			depSharesRootName = true
+			break
+		}
+	}
+	let rf = featByNode.GetOr("_root_", [])
+	pkgFeatures.Set("_root_", rf)
+	if rootManifest.name != "" && !depSharesRootName {
+		pkgFeatures.Set(rootManifest.name, rf)
+	}
+	for nk, fset in featByNode {
+		if nk == "_root_" {
+			continue
+		}
+		let nm = loadedManifests.GetOr(nk, EmptyManifest())
+		let dst = pkgFeatures.GetOr(nk, [])
+		_ = MergeFeatureSet(dst, fset)
+		pkgFeatures.Set(nk, dst)
+		if nm.name != "" {
+			let byPkg = pkgFeatures.GetOr(nm.name, [])
+			_ = MergeFeatureSet(byPkg, fset)
+			pkgFeatures.Set(nm.name, byPkg)
+		}
+	}
+	.(pkgFeatures, optByNode, "")
+}
+
+fun MaybeWarnMemberLockfile(pkgDir: String, lockDir: String, isInWorkspace: Bool) {
+	if !isInWorkspace {
+		return
+	}
+	let memberLock = JoinRel(pkgDir, "lin.lock")
+	if ManFileExists(memberLock) {
+		Println("warning: ignoring member lockfile " + memberLock +
+			" (workspace uses shared " + JoinRel(lockDir, "lin.lock") +
+			"); you can delete it")
+	}
+}
+
 fun ResolveDependencies(dir: String, m: Manifest, spec: target.TargetSpec, update: Bool) -> ?Resolution {
-	ResolveDependenciesFiltered(dir, m, spec, update, [])
+	ResolveDependenciesWithOpts(dir, m, spec, update, [], DefaultResolveOptions())
 }
 
 fun ResolveDependenciesFiltered(
@@ -1070,16 +1464,62 @@ fun ResolveDependenciesFiltered(
 	update: Bool,
 	updatePkgs: Set[String],
 ) -> ?Resolution {
+	ResolveDependenciesWithOpts(dir, m, spec, update, updatePkgs, DefaultResolveOptions())
+}
+
+fun ResolveDependenciesWithOpts(
+	dir: String,
+	mIn: Manifest,
+	spec: target.TargetSpec,
+	update: Bool,
+	updatePkgs: Set[String],
+	opts: ResolveOptions,
+) -> ?Resolution {
+	let .(m, wsErr) = ExpandWorkspaceDeps(dir, mIn)
+	if wsErr != "" {
+		Println(diag.NewDiag(.PKG001, wsErr).FormatHeader())
+		return .None
+	}
 	if m.dependencyError != "" {
 		Println(diag.NewDiag(.PKG001, m.dependencyError).FormatHeader())
 		return .None
 	}
+	let .(lockDir, isInWorkspace) = ResolveLockRootDir(dir)
+	MaybeWarnMemberLockfile(dir, lockDir, isInWorkspace)
+
+	let allRootDepSpecs = m.DepSpecsForTargetWithDev(spec, opts.includeDev)
+
+	// Expand root features first so unactivated optional root deps are skipped before network access.
+	let rootSeed: Set[String] = []
+	if opts.hasExplicitRootFeatures {
+		for f in opts.rootFeatures {
+			if !m.features.Has(f) {
+				let label = if m.name != "" { m.name } else { "package" }
+				Println(diag.NewDiag(.PKG001, "unknown feature \"" + f + "\" in " + label).FormatHeader())
+				return .None
+			}
+			rootSeed.Add(f)
+		}
+	} else if m.features.Has("default") {
+		rootSeed.Add("default")
+	}
+	let rootFeatEval = ExpandPackageFeatures(m, allRootDepSpecs, rootSeed)
+	if rootFeatEval.err != "" {
+		Println(diag.NewDiag(.PKG001, rootFeatEval.err).FormatHeader())
+		return .None
+	}
+
 	let paths: Map[String, String] = [:]
 	let versions: Map[String, String] = [:]
 	let reqsByName: Map[String, List[String]] = [:]
 	let activeNames: Set[String] = []
+	let rootDepSpecs: Map[String, DepSpec] = [:]
 	let pending: List[DepSpec] = []
-	for _, root in m.DepSpecsForTarget(spec) {
+	for name, root in allRootDepSpecs {
+		if root.optional && !rootFeatEval.activeOptionalDeps.Has(name) {
+			continue
+		}
+		rootDepSpecs.Set(name, root)
 		pending.Push(root)
 	}
 	for dep in pending {
@@ -1097,20 +1537,49 @@ fun ResolveDependenciesFiltered(
 			return .None
 		}
 	}
-	let lock = LoadLockfile(dir)
+
+	let lockFilePath = JoinRel(lockDir, "lin.lock")
+	let lockExists = ManFileExists(lockFilePath)
+	let lock = LoadLockfile(lockDir)
+	var hasNonPathRoot = false
+	for dep in pending {
+		if dep.path == "" {
+			hasNonPathRoot = true
+			break
+		}
+	}
+	if opts.locked && hasNonPathRoot && !lockExists {
+		Println(diag.NewDiag(.PKG006, "--locked requires an existing lin.lock in " + lockDir + "; run `lin fetch` first")
+			.FormatHeader())
+		return .None
+	}
+
 	var hasInactiveTargetDeps = false
 	for grp in m.targetDeps {
 		if !spec.MatchesSpec(grp.cond) && grp.depSpecs.Len() > 0 {
 			hasInactiveTargetDeps = true
 		}
 	}
+	if !opts.includeDev && (m.devDepSpecs.Len() > 0 || m.targetDevDeps.Len() > 0) {
+		hasInactiveTargetDeps = true
+	}
+	for name, root in allRootDepSpecs {
+		if root.optional && !rootFeatEval.activeOptionalDeps.Has(name) {
+			hasInactiveTargetDeps = true
+			break
+		}
+	}
 	if pending.Len() == 0 {
-		// Prune stale lin.lock entries when all dependencies were removed from lin.toml,
-		// unless another target has conditional dependencies whose transitive entries live in lin.lock.
-		if hasInactiveTargetDeps {
+		let emptyPkgFeats: Map[String, Set[String]] = [:]
+		emptyPkgFeats.Set("_root_", rootFeatEval.activeFeatures)
+		if m.name != "" {
+			emptyPkgFeats.Set(m.name, rootFeatEval.activeFeatures)
+		}
+		if hasInactiveTargetDeps || isInWorkspace {
 			return .Some(Resolution{
 				paths: paths
 				versions: versions
+				pkgFeatures: emptyPkgFeats
 				lock: lock
 				changed: false
 			})
@@ -1119,61 +1588,77 @@ fun ResolveDependenciesFiltered(
 		return .Some(Resolution{
 			paths: paths
 			versions: versions
+			pkgFeatures: emptyPkgFeats
 			lock: emptyLock
 			changed: lock.Len() > 0
 		})
 	}
+
 	var needIndexSolve = false
-	for dep in pending {
-		if !dep.IsIndex() {
-			continue
-		}
-		if update {
-			needIndexSolve = true
-			break
-		}
-		let reg = RegistryUrl(m, dep.registry)
-		let locked = lock.GetOr(dep.name, EmptyLockEntry())
-		let warm = locked.pkg == dep.pkg && locked.registry == reg &&
-			locked.requested == dep.RequestedRef() && MatchesVersion(locked.version, dep.version) &&
-			ValidCommit(locked.rev) && ValidSource(locked.git, reg, dep.pkg) &&
-			ValidSubdir(locked.subdir)
-		if !warm {
-			needIndexSolve = true
-			break
+	if !opts.vendor {
+		for dep in pending {
+			if !dep.IsIndex() {
+				continue
+			}
+			if update {
+				needIndexSolve = true
+				break
+			}
+			let .(reg, regErr) = ResolveRegistryUrl(dir, m, dep.registry)
+			if regErr != "" {
+				Println(diag.NewDiag(.PKG005, regErr).FormatHeader())
+				return .None
+			}
+			let locked = lock.GetOr(dep.name, EmptyLockEntry())
+			let warm = locked.pkg == dep.pkg && locked.registry == reg &&
+				locked.requested == dep.RequestedRef() && MatchesVersion(locked.version, dep.version) &&
+				ValidCommit(locked.rev) && ValidSource(locked.git, reg, dep.pkg) &&
+				ValidSubdir(locked.subdir)
+			if !warm {
+				needIndexSolve = true
+				break
+			}
 		}
 	}
 	let preSolved: Map[String, IndexEntry] = if needIndexSolve {
-		match PreSolveIndexedDeps(dir, m, spec, pending, lock, update, updatePkgs) {
+		match PreSolveIndexedDeps(dir, m, spec, pending, lock, update, updatePkgs, opts.offline) {
 			.Some(s) => s
 			.None => return .None
 		}
 	} else {
 		[:]
 	}
-	PrewarmGlobalPkgCache(preSolved, lock)
+	PrewarmGlobalPkgCache(preSolved, lock, opts)
+
 	let rootPathNames: Set[String] = []
 	for d0 in pending {
 		if d0.path != "" {
 			rootPathNames.Add(d0.name)
 		}
 	}
+	let loadedManifests: Map[String, Manifest] = [:]
+	let loadedDepSpecs: Map[String, Map[String, DepSpec]] = [:]
+	let loadedDirs: Map[String, String] = [:]
 	var changed = false
 	var cursor = 0
 	for cursor < pending.Len() {
 		let dep = pending[cursor]
 		cursor += 1
 		let name = dep.name
-		// Lin imports have one binding per alias. When a diamond dependency introduces
-		// an additional version constraint on an already-selected indexed package, narrow
-		// the selection to the highest release satisfying the intersection of all constraints.
 		if paths.Has(name) {
 			if dep.path != "" {
 				continue
 			}
 			activeNames.Add(name)
+			if opts.vendor {
+				continue
+			}
 			let selected = lock.GetOr(name, EmptyLockEntry())
-			let reg = RegistryUrl(m, dep.registry)
+			let .(reg, regErr) = ResolveRegistryUrl(dir, m, dep.registry)
+			if regErr != "" {
+				Println(diag.NewDiag(.PKG005, regErr).FormatHeader())
+				return .None
+			}
 			if !versions.Has(name) || selected.pkg != dep.pkg || selected.registry != reg {
 				Println(diag.NewDiag(.PKG007, "import name " + name + " conflicts with dependency " + dep.pkg + "@" + dep.version)
 					.FormatHeader())
@@ -1185,8 +1670,8 @@ fun ResolveDependenciesFiltered(
 			if MatchesVersion(selected.version, dep.version) {
 				continue
 			}
-			let raw = ReadRegistry(dir, reg, dep.pkg)
-			let entries = match ParseIndex(raw, dep.pkg) {
+			let rr = ReadRegistryWithOpts(dir, reg, dep.pkg, opts.offline)
+			let entries = match ParseIndex(rr.text, dep.pkg) {
 				.Some(values) => values
 				.None => {
 					Println(diag.NewDiag(
@@ -1225,11 +1710,15 @@ fun ResolveDependenciesFiltered(
 			narrowedItem.version = narrowed.vers
 			narrowedItem.git = narrowed.git
 			narrowedItem.subdir = narrowed.subdir
-			let nco = CheckoutGlobalWithPkg(dep.pkg, narrowed.git, narrowed.rev)
+			let nco = CheckoutGlobalWithPkgOpts(dep.pkg, narrowed.git, narrowed.rev, opts.offline)
 			narrowedItem.rev = nco.0
 			if narrowedItem.rev == "" || nco.1 == "" {
-				Println(diag.NewDiag(.PKG003, "failed to check out dependency " + name + " at ref " + narrowed.rev)
-					.FormatHeader())
+				let msg = if opts.offline {
+					"offline mode: dependency " + name + " (" + narrowed.rev + ") is not in local cache"
+				} else {
+					"failed to check out dependency " + name + " at ref " + narrowed.rev
+				}
+				Println(diag.NewDiag(.PKG003, msg).FormatHeader())
 				return .None
 			}
 			let npath = if narrowedItem.subdir != "" {
@@ -1255,23 +1744,44 @@ fun ResolveDependenciesFiltered(
 				return .None
 			}
 			let children = child.DepSpecsForTarget(spec)
-			if !PublicDependencies(children) {
+			if narrowedItem.registry == PUBLIC_INDEX && !PublicDependencies(children) {
 				return .None
 			}
-			for _, nested in children {
+			loadedManifests.Set(name, child)
+			loadedDepSpecs.Set(name, children)
+			loadedDirs.Set(name, npath)
+			let directDeps: List[String] = []
+			for cname, nested in children {
+				if nested.optional {
+					continue
+				}
 				var next = nested
-				next.registry = narrowedItem.registry
+				if next.registry == "public" {
+					next.registry = PUBLIC_INDEX
+				} else if next.registry == "" {
+					next.registry = narrowedItem.registry
+				}
+				if next.path == "" {
+					directDeps.Push(cname)
+				}
 				pending.Push(next)
 			}
+			SortLockDepNames(directDeps)
+			narrowedItem.deps = directDeps
 			changed = true
 			lock.Set(name, narrowedItem)
 			continue
 		}
 		if dep.path != "" {
 			paths.Set(name, dep.path)
-			let childDir = JoinRel(dir, dep.path)
-			let child = LoadManifest(childDir)
-			if child.found {
+			let childDir = if IsAbsPathStr(dep.path) { dep.path } else { JoinRel(dir, dep.path) }
+			let childRaw = LoadManifest(childDir)
+			if childRaw.found {
+				let .(child, cwsErr) = ExpandWorkspaceDeps(childDir, childRaw)
+				if cwsErr != "" {
+					Println(diag.NewDiag(.PKG001, cwsErr).FormatHeader())
+					return .None
+				}
 				if child.linVersion != "" && !MatchesLinVersionReq(LIN_VERSION, child.linVersion) {
 					Println(diag.NewDiag(.PKG010, "dependency " + name + " requires Lin " +
 						NormalizeLinVersionReq(child.linVersion) + ", but current compiler is " +
@@ -1279,9 +1789,15 @@ fun ResolveDependenciesFiltered(
 					return .None
 				}
 				let children = child.DepSpecsForTarget(spec)
+				loadedManifests.Set(name, child)
+				loadedDepSpecs.Set(name, children)
+				loadedDirs.Set(name, childDir)
 				for _, nested in children {
+					if nested.optional {
+						continue
+					}
 					var next = nested
-					if next.path != "" {
+					if next.path != "" && !IsAbsPathStr(next.path) {
 						next.path = JoinRel(dep.path, next.path)
 					} else if next.registry == "" && child.indexUrl != "" {
 						let cu = child.indexUrl
@@ -1301,6 +1817,40 @@ fun ResolveDependenciesFiltered(
 			continue
 		}
 		activeNames.Add(name)
+		if opts.vendor {
+			let oldV = lock.GetOr(name, EmptyLockEntry())
+			let vPath = ResolveVendorDepDir(lockDir, name, if oldV.subdir != "" { oldV.subdir } else { dep.subdir })
+			if vPath == "" {
+				Println(diag.NewDiag(
+					.PKG003,
+					"vendored dependency '" + name + "' not found in " + JoinRel(lockDir, "vendor") + "; run `lin vendor`",
+				).FormatHeader())
+				return .None
+			}
+			paths.Set(name, vPath)
+			let child = LoadManifest(vPath)
+			if child.found {
+				if child.linVersion != "" && !MatchesLinVersionReq(LIN_VERSION, child.linVersion) {
+					Println(diag.NewDiag(.PKG010, "dependency " + name + " requires Lin " +
+						NormalizeLinVersionReq(child.linVersion) + ", but current compiler is " +
+						LIN_VERSION).FormatHeader())
+					return .None
+				}
+				let children = child.DepSpecsForTarget(spec)
+				loadedManifests.Set(name, child)
+				loadedDepSpecs.Set(name, children)
+				loadedDirs.Set(name, vPath)
+				for _, nested in children {
+					if nested.optional {
+						continue
+					}
+					if !paths.Has(nested.name) && !rootPathNames.Has(nested.name) {
+						pending.Push(nested)
+					}
+				}
+			}
+			continue
+		}
 		if dep.IsIndex() {
 			reqsByName.Set(name, [dep.version])
 		}
@@ -1318,7 +1868,7 @@ fun ResolveDependenciesFiltered(
 			let entry = if preSolved.Has(name) {
 				preSolved.GetOr(name, EmptyIndexEntry())
 			} else {
-				let sel = SelectIndexedSourceWithErr(dir, m, dep, old, depUpdate)
+				let sel = SelectIndexedSourceWithOpts(dir, m, dep, old, depUpdate, opts.offline)
 				match sel.entry {
 					.Some(e) => e
 					.None => {
@@ -1338,8 +1888,13 @@ fun ResolveDependenciesFiltered(
 				paths.Set(name, entry.path)
 				continue
 			}
+			let .(resolvedReg, regErr) = ResolveRegistryUrl(dir, m, dep.registry)
+			if regErr != "" {
+				Println(diag.NewDiag(.PKG005, regErr).FormatHeader())
+				return .None
+			}
 			item.pkg = dep.pkg
-			item.registry = RegistryUrl(m, dep.registry)
+			item.registry = resolvedReg
 			item.version = entry.vers
 			item.git = entry.git
 			item.subdir = entry.subdir
@@ -1356,11 +1911,15 @@ fun ResolveDependenciesFiltered(
 			Println(diag.NewDiag(.PKG002, "invalid Git dependency " + name).FormatHeader())
 			return .None
 		}
-		let co = CheckoutGlobalWithPkg(item.pkg, item.git, ref)
+		let co = CheckoutGlobalWithPkgOpts(item.pkg, item.git, ref, opts.offline)
 		item.rev = co.0
 		if item.rev == "" || co.1 == "" {
-			Println(diag.NewDiag(.PKG003, "failed to check out dependency " + name + " at ref " + ref)
-				.FormatHeader())
+			let msg = if opts.offline {
+				"offline mode: dependency " + name + " (" + ref + ") is not in local cache"
+			} else {
+				"failed to check out dependency " + name + " at ref " + ref
+			}
+			Println(diag.NewDiag(.PKG003, msg).FormatHeader())
 			return .None
 		}
 		let depPath = if item.subdir != "" {
@@ -1369,6 +1928,7 @@ fun ResolveDependenciesFiltered(
 			co.1
 		}
 		paths.Set(name, depPath)
+		let directDeps: List[String] = []
 		if item.pkg != "" {
 			let child = LoadManifest(depPath)
 			if !child.hasPackage || child.name != SplitPkgShortName(item.pkg) ||
@@ -1385,18 +1945,50 @@ fun ResolveDependenciesFiltered(
 				return .None
 			}
 			let children = child.DepSpecsForTarget(spec)
-			if !PublicDependencies(children) {
+			if item.registry == PUBLIC_INDEX && !PublicDependencies(children) {
 				return .None
 			}
-			for _, nested in children {
+			loadedManifests.Set(name, child)
+			loadedDepSpecs.Set(name, children)
+			loadedDirs.Set(name, depPath)
+			for cname, nested in children {
+				if nested.optional {
+					continue
+				}
 				var next = nested
-				next.registry = item.registry
+				if next.registry == "public" {
+					next.registry = PUBLIC_INDEX
+				} else if next.registry == "" {
+					next.registry = item.registry
+				}
+				if next.path == "" {
+					directDeps.Push(cname)
+				}
 				pending.Push(next)
 			}
+		} else {
+			let child = LoadManifest(depPath)
+			if child.found {
+				let children = child.DepSpecsForTarget(spec)
+				loadedManifests.Set(name, child)
+				loadedDepSpecs.Set(name, children)
+				loadedDirs.Set(name, depPath)
+				for cname, nested in children {
+					if nested.optional {
+						continue
+					}
+					if nested.path == "" {
+						directDeps.Push(cname)
+					}
+					pending.Push(nested)
+				}
+			}
 		}
+		SortLockDepNames(directDeps)
+		item.deps = directDeps
 		if old.rev != item.rev || old.requested != item.requested || old.git != item.git ||
 				old.subdir != item.subdir || old.pkg != item.pkg || old.version != item.version ||
-				old.registry != item.registry {
+				old.registry != item.registry || !StrListEqual(old.deps, item.deps) {
 			if update {
 				let previous = if old.version != "" {
 					old.version
@@ -1418,12 +2010,320 @@ fun ResolveDependenciesFiltered(
 			lock.Set(name, item)
 		}
 	}
-	// Prune orphan lock entries not referenced by active deps when no other-target
-	// conditional dependency groups could own transitive entries in lin.lock.
-	if hasInactiveTargetDeps {
+
+	// Compute additive active features across all loaded packages (including root + deps).
+	let .(pkgFeatures, _, featErr) = ComputeActiveFeaturesForGraph(
+		m,
+		allRootDepSpecs,
+		loadedManifests,
+		loadedDepSpecs,
+		opts,
+	)
+	if featErr != "" {
+		Println(diag.NewDiag(.PKG001, featErr).FormatHeader())
+		return .None
+	}
+
+	// Preserve lock entries for any unactivated optional dependency on loaded packages.
+	for nodeName, nodeSpecs in loadedDepSpecs {
+		for optName, optDs in nodeSpecs {
+			if optDs.optional && !paths.Has(optName) {
+				hasInactiveTargetDeps = true
+				break
+			}
+		}
+		_ = nodeName
+		if hasInactiveTargetDeps {
+			break
+		}
+	}
+
+	// Resolve any optional transitive deps activated by features (additive fixed-point),
+	// rebasing relative paths against the activating parent package and recursively resolving children.
+	let optQueueParent: List[String] = []
+	let optQueueSpec: List[DepSpec] = []
+	let optQueueIsOptEdge: List[Bool] = []
+	var extraOptIter = 0
+	for extraOptIter < 16 {
+		extraOptIter += 1
+		optQueueParent.Clear()
+		optQueueSpec.Clear()
+		optQueueIsOptEdge.Clear()
+		let .(_, optByNode, oe) = ComputeActiveFeaturesForGraph(
+			m,
+			allRootDepSpecs,
+			loadedManifests,
+			loadedDepSpecs,
+			opts,
+		)
+		if oe != "" {
+			Println(diag.NewDiag(.PKG001, oe).FormatHeader())
+			return .None
+		}
+		for nodeName, actOptSet in optByNode {
+			if nodeName == "_root_" {
+				continue
+			}
+			let nodeSpecs = loadedDepSpecs.GetOr(nodeName, [:])
+			let parentEntry = lock.GetOr(nodeName, EmptyLockEntry())
+			let parentDir = loadedDirs.GetOr(nodeName, dir)
+			for optDepName in actOptSet {
+				if paths.Has(optDepName) || !nodeSpecs.Has(optDepName) {
+					continue
+				}
+				var ds = nodeSpecs.GetOr(optDepName, DepSpec{
+					name: ""
+					path: ""
+					git: ""
+					tag: ""
+					branch: ""
+					rev: ""
+					subdir: ""
+				})
+				if ds.path != "" && !IsAbsPathStr(ds.path) {
+					ds.path = ManAbsPath(JoinRel(parentDir, ds.path))
+				} else if ds.path == "" && ds.registry == "" && parentEntry.registry != "" {
+					ds.registry = parentEntry.registry
+				} else if ds.registry == "public" {
+					ds.registry = PUBLIC_INDEX
+				}
+				optQueueParent.Push(nodeName)
+				optQueueSpec.Push(ds)
+				optQueueIsOptEdge.Push(true)
+			}
+		}
+		if optQueueSpec.Len() == 0 {
+			break
+		}
+		var oqi = 0
+		for oqi < optQueueSpec.Len() {
+			let parentName = optQueueParent[oqi]
+			let od = optQueueSpec[oqi]
+			let isOptEdge = optQueueIsOptEdge[oqi]
+			oqi += 1
+			if paths.Has(od.name) {
+				continue
+			}
+			var resolvedDir = ""
+			var resolvedNonPath = false
+			var resolvedItem = EmptyLockEntry()
+			if od.path != "" {
+				resolvedDir = if IsAbsPathStr(od.path) { od.path } else { ManAbsPath(JoinRel(dir, od.path)) }
+				paths.Set(od.name, resolvedDir)
+			} else if opts.vendor {
+				let oldV = lock.GetOr(od.name, EmptyLockEntry())
+				let vp = ResolveVendorDepDir(lockDir, od.name, if oldV.subdir != "" { oldV.subdir } else { od.subdir })
+				if vp == "" {
+					Println(diag.NewDiag(.PKG003, "vendored dependency '" + od.name + "' not found in vendor/; run `lin vendor`")
+						.FormatHeader())
+					return .None
+				}
+				resolvedDir = vp
+				paths.Set(od.name, vp)
+				activeNames.Add(od.name)
+			} else if od.IsIndex() {
+				let oldO = lock.GetOr(od.name, EmptyLockEntry())
+				let sel = SelectIndexedSourceWithOpts(dir, m, od, oldO, update, opts.offline)
+				let entry = match sel.entry {
+					.Some(e) => e
+					.None => {
+						let detail = if sel.err != "" { " (" + sel.err + ")" } else { "" }
+						Println(diag.NewDiag(.PKG005, "failed to resolve optional dependency: " + od.pkg + "@" + od.version + detail)
+							.FormatHeader())
+						return .None
+					}
+				}
+				let co = CheckoutGlobalWithPkgOpts(od.pkg, entry.git, entry.rev, opts.offline)
+				if co.0 == "" || co.1 == "" {
+					Println(diag.NewDiag(.PKG003, "failed to check out optional dependency " + od.name).FormatHeader())
+					return .None
+				}
+				resolvedDir = if entry.subdir != "" { JoinRel(co.1, entry.subdir) } else { co.1 }
+				paths.Set(od.name, resolvedDir)
+				activeNames.Add(od.name)
+				let .(rrUrl, _) = ResolveRegistryUrl(dir, m, od.registry)
+				resolvedItem = LockEntry{
+					name: od.name
+					git: entry.git
+					requested: od.RequestedRef()
+					rev: co.0
+					subdir: entry.subdir
+					pkg: od.pkg
+					version: entry.vers
+					registry: rrUrl
+					deps: []
+				}
+				resolvedNonPath = true
+			} else if od.IsGit() {
+				let oldO = lock.GetOr(od.name, EmptyLockEntry())
+				let ref = if !update && oldO.git == od.git && oldO.requested == od.RequestedRef() && ValidCommit(oldO.rev) {
+					oldO.rev
+				} else {
+					od.CheckoutRef()
+				}
+				if !ValidSource(od.git, "", "") || !ValidSubdir(od.subdir) || !SafeArgument(od.RequestedRef()) {
+					Println(diag.NewDiag(.PKG002, "invalid Git dependency " + od.name).FormatHeader())
+					return .None
+				}
+				let co = CheckoutGlobalWithPkgOpts("", od.git, ref, opts.offline)
+				if co.0 == "" || co.1 == "" {
+					let msg = if opts.offline {
+						"offline mode: dependency " + od.name + " (" + ref + ") is not in local cache"
+					} else {
+						"failed to check out optional dependency " + od.name + " at ref " + ref
+					}
+					Println(diag.NewDiag(.PKG003, msg).FormatHeader())
+					return .None
+				}
+				resolvedDir = if od.subdir != "" { JoinRel(co.1, od.subdir) } else { co.1 }
+				paths.Set(od.name, resolvedDir)
+				activeNames.Add(od.name)
+				resolvedItem = LockEntry{
+					name: od.name
+					git: od.git
+					requested: od.RequestedRef()
+					rev: co.0
+					subdir: od.subdir
+					pkg: ""
+					version: ""
+					registry: ""
+					deps: []
+				}
+				resolvedNonPath = true
+			}
+			let cmRaw = if resolvedDir != "" { LoadManifest(resolvedDir) } else { EmptyManifest() }
+			var childDirectDeps: List[String] = []
+			if cmRaw.found {
+				let .(cm, cmWsErr) = ExpandWorkspaceDeps(resolvedDir, cmRaw)
+				if cmWsErr != "" {
+					Println(diag.NewDiag(.PKG001, cmWsErr).FormatHeader())
+					return .None
+				}
+				if cm.linVersion != "" && !MatchesLinVersionReq(LIN_VERSION, cm.linVersion) {
+					Println(diag.NewDiag(.PKG010, "dependency " + od.name + " requires Lin " +
+						NormalizeLinVersionReq(cm.linVersion) + ", but current compiler is " +
+						LIN_VERSION).FormatHeader())
+					return .None
+				}
+				let children = cm.DepSpecsForTarget(spec)
+				loadedManifests.Set(od.name, cm)
+				loadedDepSpecs.Set(od.name, children)
+				loadedDirs.Set(od.name, resolvedDir)
+				for cname, nested in children {
+					if nested.optional {
+						hasInactiveTargetDeps = true
+						continue
+					}
+					var next = nested
+					if next.path != "" && !IsAbsPathStr(next.path) {
+						next.path = ManAbsPath(JoinRel(resolvedDir, next.path))
+					} else if next.path == "" {
+						childDirectDeps.Push(cname)
+						if next.registry == "public" {
+							next.registry = PUBLIC_INDEX
+						} else if next.registry == "" && resolvedItem.registry != "" {
+							next.registry = resolvedItem.registry
+						}
+					}
+					if !paths.Has(next.name) {
+						optQueueParent.Push(od.name)
+						optQueueSpec.Push(next)
+						optQueueIsOptEdge.Push(false)
+					}
+				}
+			}
+			if resolvedNonPath {
+				SortLockDepNames(childDirectDeps)
+				resolvedItem.deps = childDirectDeps
+				let oldO = lock.GetOr(od.name, EmptyLockEntry())
+				if oldO.rev != resolvedItem.rev || oldO.version != resolvedItem.version ||
+						oldO.registry != resolvedItem.registry || oldO.git != resolvedItem.git ||
+						!StrListEqual(oldO.deps, resolvedItem.deps) {
+					changed = true
+					lock.Set(od.name, resolvedItem)
+				}
+				if isOptEdge && lock.Has(parentName) {
+					var pItem = lock.GetOr(parentName, EmptyLockEntry())
+					var foundEdge = false
+					for ed in pItem.deps {
+						if ed == od.name {
+							foundEdge = true
+							break
+						}
+					}
+					if !foundEdge {
+						pItem.deps.Push(od.name)
+						SortLockDepNames(pItem.deps)
+						lock.Set(parentName, pItem)
+						changed = true
+					}
+				}
+			}
+		}
+	}
+
+	let .(finalPkgFeats, _, finalFeatErr) = ComputeActiveFeaturesForGraph(
+		m,
+		allRootDepSpecs,
+		loadedManifests,
+		loadedDepSpecs,
+		opts,
+	)
+	if finalFeatErr != "" {
+		Println(diag.NewDiag(.PKG001, finalFeatErr).FormatHeader())
+		return .None
+	}
+	_ = pkgFeatures
+
+	if opts.vendor {
+		if opts.locked {
+			let vjPath = JoinRel(JoinRel(lockDir, "vendor"), "vendor.json")
+			if !ManFileExists(vjPath) {
+				Println(diag.NewDiag(.PKG006, "--vendor --locked requires " + vjPath + "; run `lin vendor`")
+					.FormatHeader())
+				return .None
+			}
+			let vjMap: Map[String, String] = [:]
+			let vjVerMap: Map[String, String] = [:]
+			if let .Ok(vroot) = json.Parse(fs.ReadText(vjPath).Ok() ?? "") {
+				if let .Some(.Arr(vitems)) = vroot.Get("packages") {
+					for vi in vitems {
+						let vn = vi.GetStr("name") ?? ""
+						if vn != "" {
+							vjMap.Set(vn, vi.GetStr("rev") ?? "")
+							vjVerMap.Set(vn, vi.GetStr("version") ?? "")
+						}
+					}
+				}
+			}
+			for aname in activeNames {
+				if !lock.Has(aname) {
+					continue
+				}
+				let le = lock.GetOr(aname, EmptyLockEntry())
+				if !vjMap.Has(aname) || vjMap.GetOr(aname, "") != le.rev ||
+						(le.version != "" && vjVerMap.GetOr(aname, "") != le.version) {
+					Println(diag.NewDiag(
+						.PKG006,
+						"vendor/ does not match lin.lock for '" + aname + "'; run `lin vendor`",
+					).FormatHeader())
+					return .None
+				}
+			}
+		}
 		return .Some(Resolution{
 			paths: paths
 			versions: versions
+			pkgFeatures: finalPkgFeats
+			lock: lock
+			changed: false
+		})
+	}
+	if hasInactiveTargetDeps || isInWorkspace {
+		return .Some(Resolution{
+			paths: paths
+			versions: versions
+			pkgFeatures: finalPkgFeats
 			lock: lock
 			changed: changed
 		})
@@ -1439,8 +2339,39 @@ fun ResolveDependenciesFiltered(
 	.Some(Resolution{
 		paths: paths
 		versions: versions
+		pkgFeatures: finalPkgFeats
 		lock: prunedLock
 		changed: changed
+	})
+}
+
+pub fun ResolveManifestDepsWithOpts(
+	dir: String,
+	m: Manifest,
+	spec: target.TargetSpec,
+	update: Bool,
+	updatePkgs: Set[String],
+	opts: ResolveOptions,
+) -> ?ResolvedGraph {
+	let plan = match ResolveDependenciesWithOpts(dir, m, spec, update, updatePkgs, opts) {
+		.Some(p) => p
+		.None => return .None
+	}
+	let .(lockDir, _) = ResolveLockRootDir(dir)
+	if opts.locked && plan.changed {
+		Println(diag.NewDiag(.PKG006, "--locked requires an up-to-date lin.lock in " + lockDir + "; run `lin fetch` to update")
+			.FormatHeader())
+		return .None
+	}
+	if !opts.vendor && plan.changed && !SaveLockfile(lockDir, plan.lock) {
+		Println(diag.NewDiag(.PKG004, "failed to write " + JoinRel(lockDir, "lin.lock")).FormatHeader())
+		return .None
+	}
+	.Some(ResolvedGraph{
+		paths: plan.paths
+		pkgFeatures: plan.pkgFeatures
+		lock: plan.lock
+		changed: plan.changed
 	})
 }
 
@@ -1455,13 +2386,149 @@ pub fun ResolveManifestDepsFiltered(
 	update: Bool,
 	updatePkgs: Set[String],
 ) -> ?Map[String, String] {
-	let plan = match ResolveDependenciesFiltered(dir, m, spec, update, updatePkgs) {
-		.Some(p) => p
-		.None => return .None
+	match ResolveManifestDepsWithOpts(dir, m, spec, update, updatePkgs, DefaultResolveOptions()) {
+		.Some(g) => .Some(g.paths)
+		.None => .None
 	}
-	if plan.changed && !SaveLockfile(dir, plan.lock) {
-		Println(diag.NewDiag(.PKG004, "failed to write " + JoinRel(dir, "lin.lock")).FormatHeader())
-		return .None
+}
+
+/// Resolves all workspace members (and root package if present) together into a single shared `<wsRoot>/lin.lock`.
+pub fun ResolveWorkspaceUnified(
+	wsDir: String,
+	wsManifest: Manifest,
+	spec: target.TargetSpec,
+	update: Bool,
+	updatePkgs: Set[String],
+	opts: ResolveOptions,
+) -> ?Map[String, String] {
+	let combinedDeps: Map[String, DepSpec] = [:]
+	let combinedPaths: Map[String, String] = [:]
+	let combinedDevDeps: Map[String, DepSpec] = [:]
+	let combinedDevPaths: Map[String, String] = [:]
+	let scanDirs: List[String] = []
+	let scanManifests: List[Manifest] = []
+	if wsManifest.hasPackage {
+		scanDirs.Push(wsDir)
+		scanManifests.Push(wsManifest)
 	}
-	.Some(plan.paths)
+	for member in wsManifest.members {
+		let mDir = JoinRel(wsDir, member)
+		let mmRaw = LoadManifest(mDir)
+		if !mmRaw.found {
+			continue
+		}
+		MaybeWarnMemberLockfile(mDir, wsDir, true)
+		scanDirs.Push(mDir)
+		scanManifests.Push(mmRaw)
+	}
+	var si = 0
+	for si < scanDirs.Len() {
+		let mDir = scanDirs[si]
+		let mmRaw = scanManifests[si]
+		si += 1
+		let .(mm, expErr) = ExpandWorkspaceDeps(mDir, mmRaw)
+		if expErr != "" {
+			Println(diag.NewDiag(.PKG001, expErr).FormatHeader())
+			return .None
+		}
+		let mmAllSpecs = mm.DepSpecsForTargetWithDev(spec, opts.includeDev)
+		let mmSeed: Set[String] = []
+		if mDir == wsDir && opts.hasExplicitRootFeatures {
+			for rf in opts.rootFeatures {
+				if mm.features.Has(rf) {
+					mmSeed.Add(rf)
+				}
+			}
+		} else if mm.features.Has("default") {
+			mmSeed.Add("default")
+		}
+		let mmFeatEval = ExpandPackageFeatures(mm, mmAllSpecs, mmSeed)
+		if mmFeatEval.err != "" {
+			Println(diag.NewDiag(.PKG001, mmFeatEval.err).FormatHeader())
+			return .None
+		}
+		let normSpecs = mm.DepSpecsForTarget(spec)
+		for name, ds in normSpecs {
+			if ds.path != "" {
+				continue
+			}
+			if ds.optional && !mmFeatEval.activeOptionalDeps.Has(name) {
+				if !combinedDeps.Has(name) {
+					combinedDeps.Set(name, ds)
+				}
+				continue
+			}
+			var curDs = ds
+			curDs.optional = false
+			if curDs.registry != "" && curDs.registry != "public" && !IsRawRegistrySpec(curDs.registry) {
+				let rr = ResolveRegistryUrl(mDir, mm, curDs.registry)
+				if rr.1 != "" {
+					Println(diag.NewDiag(.PKG005, rr.1).FormatHeader())
+					return .None
+				}
+				curDs.registry = rr.0
+			}
+			if combinedDeps.Has(name) {
+				var prev = combinedDeps.GetOr(name, curDs)
+				if prev.pkg != curDs.pkg || prev.git != curDs.git || prev.registry != curDs.registry {
+					Println(diag.NewDiag(.PKG007, "workspace dependency conflict for alias \"" + name + "\"").FormatHeader())
+					return .None
+				}
+				if prev.IsIndex() && curDs.IsIndex() && curDs.version != "" && prev.version != curDs.version {
+					prev.version = prev.version + ", " + curDs.version
+					combinedDeps.Set(name, prev)
+				}
+				continue
+			}
+			combinedDeps.Set(name, curDs)
+		}
+		for name, ds in mmAllSpecs {
+			if ds.path != "" || combinedDeps.Has(name) {
+				continue
+			}
+			if ds.optional && !mmFeatEval.activeOptionalDeps.Has(name) {
+				if !combinedDeps.Has(name) {
+					combinedDeps.Set(name, ds)
+				}
+				continue
+			}
+			var curDs = ds
+			curDs.optional = false
+			if curDs.registry != "" && curDs.registry != "public" && !IsRawRegistrySpec(curDs.registry) {
+				let rr = ResolveRegistryUrl(mDir, mm, curDs.registry)
+				if rr.1 != "" {
+					Println(diag.NewDiag(.PKG005, rr.1).FormatHeader())
+					return .None
+				}
+				curDs.registry = rr.0
+			}
+			if combinedDevDeps.Has(name) {
+				var prev = combinedDevDeps.GetOr(name, curDs)
+				if prev.pkg != curDs.pkg || prev.git != curDs.git || prev.registry != curDs.registry {
+					Println(diag.NewDiag(.PKG007, "workspace dev-dependency conflict for alias \"" + name + "\"").FormatHeader())
+					return .None
+				}
+				if prev.IsIndex() && curDs.IsIndex() && curDs.version != "" && prev.version != curDs.version {
+					prev.version = prev.version + ", " + curDs.version
+					combinedDevDeps.Set(name, prev)
+				}
+				continue
+			}
+			combinedDevDeps.Set(name, curDs)
+		}
+	}
+	var synth = wsManifest
+	synth.hasPackage = true
+	synth.hasWorkspace = false
+	synth.members = []
+	synth.depSpecs = combinedDeps
+	synth.deps = combinedPaths
+	synth.devDepSpecs = combinedDevDeps
+	synth.devDeps = combinedDevPaths
+	synth.targetDeps = []
+	synth.targetDevDeps = []
+	match ResolveManifestDepsWithOpts(wsDir, synth, spec, update, updatePkgs, opts) {
+		.Some(g) => .Some(g.paths)
+		.None => .None
+	}
 }
