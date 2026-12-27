@@ -49,12 +49,195 @@ fun FixCollectFileDiags(fp: String, all: List[diag.Diagnostic]) -> List[diag.Dia
 	out
 }
 
+pub struct SyntaxPreFixState {
+	pub paths: List[String] = []
+	pub origSources: Map[String, String] = [:]
+	pub curSources: Map[String, String] = [:]
+	pub overrides: Map[String, String] = [:]
+	pub appliedByFile: Map[String, I64] = [:]
+	pub codesByFile: Map[String, List[String]] = [:]
+	pub remainingParseDiags: List[diag.Diagnostic] = []
+	pub rounds: I64 = 0
+}
+
+fun FixRecordAppliedCode(codesByFile: Map[String, List[String]], fp: String, codeStr: String) {
+	let existing = codesByFile.GetOr(fp, [])
+	for ec in existing {
+		if ec == codeStr {
+			return
+		}
+	}
+	existing.Push(codeStr)
+	codesByFile.Set(fp, existing)
+}
+
+/// Runs safe in-memory syntax auto-fixes (e.g. `SYN014`) before semantic loading.
+/// Never writes to disk; callers apply or discard via `BuildSyntaxOnlyFixReport` / `RunProjectFixWithPreState`.
+pub fun PreFixSyntaxForEntry(
+	entry: String,
+	includeTests: Bool,
+	opts: FixOptions,
+) -> SyntaxPreFixState {
+	let paths = manifest.ResolveInputFiles(entry, includeTests)
+	let origSources: Map[String, String] = [:]
+	let curSources: Map[String, String] = [:]
+	let overrides: Map[String, String] = [:]
+	let appliedByFile: Map[String, I64] = [:]
+	let codesByFile: Map[String, List[String]] = [:]
+	let remaining: List[diag.Diagnostic] = []
+	let maxR = if opts.maxRounds > 0 {
+		opts.maxRounds
+	} else {
+		4
+	}
+	var maxFileRounds: I64 = 0
+
+	for fp in paths {
+		let origSrc = fs.ReadText(fp).Ok() ?? ""
+		if origSrc.Len() == 0 {
+			continue
+		}
+		var curSrc = origSrc
+		var applied: I64 = 0
+		var r: I64 = 0
+		var pr = syntax.ParseSource(curSrc)
+		for pr.errors.Len() > 0 && r < maxR {
+			let fDiags: List[diag.Diagnostic] = []
+			for err in pr.errors {
+				fDiags.Push(err.WithFile(fp))
+			}
+			let fxs = tools.ComputeFixesForSource(fp, curSrc, fDiags, opts.allowUnsafe, opts.onlyCodes)
+			if fxs.Len() == 0 {
+				break
+			}
+			let allEdits: List[diag.TextEdit] = []
+			for fx in fxs {
+				for ed in fx.edits {
+					allEdits.Push(ed)
+				}
+			}
+			let res = tools.ApplyTextEdits(curSrc, allEdits)
+			if res.appliedCount == 0 || res.newSrc == curSrc {
+				break
+			}
+			var nextSrc = res.newSrc
+			var nextPr = syntax.ParseSource(nextSrc)
+			if nextPr.errors.Len() >= pr.errors.Len() {
+				break
+			}
+			if !opts.noFmt && nextPr.errors.Len() == 0 {
+				let fmtRes = fmt.TryFormatSource(nextSrc)
+				if fmtRes.ok {
+					let fmtPr = syntax.ParseSource(fmtRes.formatted)
+					if fmtPr.errors.Len() == 0 {
+						nextSrc = fmtRes.formatted
+						nextPr = fmtPr
+					}
+				}
+			}
+			r += 1
+			if r > maxFileRounds {
+				maxFileRounds = r
+			}
+			let prSrcBeforeFix = curSrc
+			curSrc = nextSrc
+			applied += res.appliedCount
+			for fd in fDiags {
+				let cs = fd.code.Code()
+				if opts.onlyCodes.Len() == 0 || opts.onlyCodes.Has(cs) {
+					if nextPr.errors.Len() == 0 || tools.ComputeFixesForSource(fp, prSrcBeforeFix, [fd], opts.allowUnsafe, opts.onlyCodes).Len() > 0 {
+						FixRecordAppliedCode(codesByFile, fp, cs)
+					}
+				}
+			}
+			pr = nextPr
+		}
+		if curSrc != origSrc {
+			origSources.Set(fp, origSrc)
+			curSources.Set(fp, curSrc)
+			overrides.Set(fp, curSrc)
+			appliedByFile.Set(fp, applied)
+		}
+		if pr.errors.Len() > 0 {
+			for err in pr.errors {
+				remaining.Push(err.WithFile(fp))
+			}
+		}
+	}
+
+	SyntaxPreFixState{
+		paths: paths
+		origSources: origSources
+		curSources: curSources
+		overrides: overrides
+		appliedByFile: appliedByFile
+		codesByFile: codesByFile
+		remainingParseDiags: remaining
+		rounds: maxFileRounds
+	}
+}
+
+/// Emits/writes a `FixReport` when unfixable syntax errors prevent semantic loading.
+pub fun BuildSyntaxOnlyFixReport(
+	pre: SyntaxPreFixState,
+	spec: target.TargetSpec,
+	opts: FixOptions,
+) -> FixReport {
+	let summaries: List[FixFileSummary] = []
+	var filesChanged: I64 = 0
+	var totalApplied: I64 = 0
+	for fp in pre.paths {
+		if !pre.origSources.Has(fp) {
+			continue
+		}
+		let origS = pre.origSources.GetOr(fp, "")
+		let curS = pre.curSources.GetOr(fp, "")
+		if curS != origS {
+			let cnt = pre.appliedByFile.GetOr(fp, 0)
+			filesChanged += 1
+			totalApplied += cnt
+			if !opts.dryRun && !opts.checkOnly {
+				_ = fs.WriteText(fp, curS)
+			}
+			summaries.Push(FixFileSummary{
+				file: fp
+				appliedFixes: cnt
+				rolledBack: false
+				diff: tools.FormatUnifiedDiff(fp, origS, curS)
+				codes: pre.codesByFile.GetOr(fp, [])
+			})
+		}
+	}
+	FixReport{
+		ok: false
+		target: spec.ShortName()
+		dryRun: opts.dryRun
+		checkOnly: opts.checkOnly
+		filesChanged: filesChanged
+		totalApplied: totalApplied
+		rounds: if pre.rounds > 0 { pre.rounds } else { 1 }
+		files: summaries
+		remainingDiags: pre.remainingParseDiags
+	}
+}
+
 /// Runs multi-round auto-fix with verify-after-fix safety rollback on root files.
 pub fun RunProjectFix(
 	files: List[syntax.FileNode],
 	spec: target.TargetSpec,
 	sess: ^ir.CompileSession,
 	opts: FixOptions,
+) -> FixReport {
+	RunProjectFixWithPreState(files, spec, sess, opts, SyntaxPreFixState{})
+}
+
+/// Runs multi-round auto-fix merging any pre-applied in-memory syntax fixes from `PreFixSyntaxForEntry`.
+pub fun RunProjectFixWithPreState(
+	files: List[syntax.FileNode],
+	spec: target.TargetSpec,
+	sess: ^ir.CompileSession,
+	opts: FixOptions,
+	pre: SyntaxPreFixState,
 ) -> FixReport {
 	let rootIdxList: List[I64] = []
 	let rootPaths: List[String] = []
@@ -69,7 +252,15 @@ pub fun RunProjectFix(
 	for f in files {
 		curFiles.Push(f)
 		if f.modAlias == "" && f.sourcePath != "" {
-			if let .Ok(raw) = fs.ReadText(f.sourcePath) {
+			if pre.origSources.Has(f.sourcePath) {
+				let fp = f.sourcePath
+				rootIdxList.Push(fi)
+				rootPaths.Push(fp)
+				origSources.Set(fp, pre.origSources.GetOr(fp, ""))
+				curSources.Set(fp, pre.curSources.GetOr(fp, ""))
+				appliedByFile.Set(fp, pre.appliedByFile.GetOr(fp, 0))
+				codesByFile.Set(fp, pre.codesByFile.GetOr(fp, []))
+			} else if let .Ok(raw) = fs.ReadText(f.sourcePath) {
 				rootIdxList.Push(fi)
 				rootPaths.Push(f.sourcePath)
 				origSources.Set(f.sourcePath, raw)
@@ -251,7 +442,7 @@ pub fun RunProjectFix(
 		checkOnly: opts.checkOnly
 		filesChanged: filesChanged
 		totalApplied: totalApplied
-		rounds: round
+		rounds: pre.rounds + round
 		files: summaries
 		remainingDiags: rem
 	}
