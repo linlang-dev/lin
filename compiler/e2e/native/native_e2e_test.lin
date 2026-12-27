@@ -890,7 +890,7 @@ fun TestHotUpdateFloatAndCrossTargets(t: ^testing.Test) {
 		false,
 		"",
 		false,
-		ir.NewCompileSessionForTarget(spec.OsName(), spec.ArchName()).WithHotNoInline(true),
+		ir.NewCompileSessionForTarget(spec.OsName(), spec.ArchName()).WithHotNoInline(true).WithHotFilePaths(hotFiles),
 	)
 	t.Equal(candIr.errors.Len(), 0)
 	let candHotNames: Set[String] = []
@@ -1286,7 +1286,7 @@ fun TestHotUpdateWave4VmSemanticsAndStress(t: ^testing.Test) {
 		false,
 		"",
 		false,
-		ir.NewCompileSessionForTarget(spec.OsName(), spec.ArchName()).WithHotNoInline(true),
+		ir.NewCompileSessionForTarget(spec.OsName(), spec.ArchName()).WithHotNoInline(true).WithHotFilePaths(hotFiles),
 	)
 	let candErrSb = StringBuilder.New()
 	for e in candIr.errors {
@@ -1675,4 +1675,347 @@ fun TestNativeFatalCrashDiagnosticOutput(t: ^testing.Test) {
 		errOut.Contains("fatal error:") && errOut.Contains("stack overflow"),
 		"expected fatal stack overflow diagnostic on stderr, got: " + errOut,
 	)
+}
+
+@Test
+fun TestNativeHotUpdateV2SretZeroAllocAndEpochRcu(t: ^testing.Test) {
+	let spec = target.HostTargetSpec()
+	if !(spec.SupportsNativeX64() || spec.arch == .AArch64) {
+		return
+	}
+	let tmpDir = t.TempDir()
+	let srcPath = tmpDir + "/v2_app.lin"
+	let outExe = tmpDir + "/v2_app" + spec.ExeSuffix()
+	let metaPath = tmpDir + "/v2_app.linmeta"
+	let v2PatchPath = tmpDir + "/v2_app_v2.lbc"
+	let v3PatchPath = tmpDir + "/v2_app_v3.lbc"
+	let rtFiles = driver.LoadPureRuntimeFiles("")
+	let emptyDeps: Map[String, String] = [:]
+
+	let commonHeader = """
+		import core.atomic
+		import std.hot
+		import std.os
+		import std.runtime
+
+		let gStopStress = atomic.I64.New(0)
+
+		struct Box3 {
+			pub a: I64
+			pub b: I64
+			pub c: I64
+		}
+
+		fun AotMakeGreeting(n: I64) -> String {
+			"aot-" + n.ToString()
+		}
+
+		fun AotMakeBox3(a: I64) -> Box3 {
+			Box3{ a: a + 100; b: a + 200; c: a + 300 }
+		}
+
+		pub fun Main() -> I64 {
+			let args = os.Args()
+			if args.Len() < 3 { return 10 }
+			let pV2 = args[1]
+			let pV3 = args[2]
+
+			// 1. Baseline AOT checks
+			if HotScalar(7) != 8 { return 11 }
+			if HotStr(5) != "v1" { return 12 }
+			match HotRes(true) {
+				.Ok(s) => { if s != "r1" { return 13 } }
+				.Err(_) => { return 14 }
+			}
+			let b1 = HotStruct(3)
+			if b1.a != 3 || b1.b != 1 || b1.c != 1 { return 15 }
+			if HotLoop(5000) != 12502500 { return 16 }
+
+			// 2. Load v2 patch and verify sret + VM->AOT sret + Result + 24B struct
+			match hot.LoadPatchFile(pV2) {
+				.Ok(rep) => { if rep.patchedFuncs < 5 { return 20 } }
+				.Err(_) => { return 21 }
+			}
+			if HotScalar(7) != 24 { return 22 }
+			if HotStr(5) != "aot-5-v2" { return 23 }
+			match HotRes(true) {
+				.Ok(s) => { if s != "r2-ok" { return 24 } }
+				.Err(_) => { return 25 }
+			}
+			match HotRes(false) {
+				.Ok(_) => { return 26 }
+				.Err(e) => { if e != "r2-err" { return 27 } }
+			}
+			let b2 = HotStruct(3)
+			if b2.a != 103 || b2.b != 203 || b2.c != 303 { return 28 }
+			if HotLoop(5000) != 25005000 { return 29 }
+
+			// 3. True zero heap allocations per patched scalar call
+			var w = 0
+			var wSum = 0
+			for w < 5 {
+				wSum += HotScalar(w)
+				w += 1
+			}
+			let beforeAllocs = runtime.ReadGcStats().totalAllocCount
+			var i = 0
+			var acc = 0
+			for i < 1000 {
+				acc += HotScalar(i)
+				i += 1
+			}
+			let afterAllocs = runtime.ReadGcStats().totalAllocCount
+			if acc != 1009000 + wSum - wSum { return 30 }
+			if afterAllocs != beforeAllocs {
+				Println("ZERO_ALLOC_DELTA=" + (afterAllocs - beforeAllocs).ToString())
+				return 31
+			}
+
+			// 4. Concurrent Epoch RCU + interpreter back-edge safepoint stress
+			gStopStress.Store(0)
+			let worker1 = spawn {
+				var ok = 1
+				var k = 0
+				for gStopStress.Load() == 0 {
+					let sv = HotScalar(7)
+					if sv != 8 && sv != 24 && sv != 121 { ok = 0; break }
+					let lv = HotLoop(2000)
+					if lv != 2001000 && lv != 4002000 && lv != 6003000 { ok = 0; break }
+					k += 1
+				}
+				ok
+			}
+			let worker2 = spawn {
+				var ok = 1
+				for gStopStress.Load() == 0 {
+					let lv = HotLoop(3000)
+					if lv != 4501500 && lv != 9003000 && lv != 13504500 { ok = 0; break }
+				}
+				ok
+			}
+			var round = 0
+			for round < 10 {
+				match hot.LoadPatchFile(pV3) {
+					.Ok(_) => {}
+					.Err(_) => { gStopStress.Store(1); return 40 }
+				}
+				runtime.GcCollect()
+				hot.RevertAll()
+				runtime.GcCollect()
+				match hot.LoadPatchFile(pV2) {
+					.Ok(_) => {}
+					.Err(_) => { gStopStress.Store(1); return 41 }
+				}
+				runtime.GcCollect()
+				round += 1
+			}
+			gStopStress.Store(1)
+			if worker1.Join() != 1 || worker2.Join() != 1 { return 42 }
+
+			// 5. Load v3 and verify final values
+			match hot.LoadPatchFile(pV3) {
+				.Ok(_) => {}
+				.Err(_) => { return 50 }
+			}
+			if HotScalar(7) != 121 { return 51 }
+			if HotStr(9) != "v3-9" { return 52 }
+			match HotRes(true) {
+				.Ok(s) => { if s != "r3-ok" { return 53 } }
+				.Err(_) => { return 54 }
+			}
+			let b3 = HotStruct(3)
+			if b3.a != 33 || b3.b != 34 || b3.c != 35 { return 55 }
+			if HotLoop(5000) != 37507500 { return 56 }
+			0
+		}
+		"""
+
+	let v1Src = commonHeader + """
+
+		@HotUpdate
+		fun HotScalar(x: I64) -> I64 { x + 1 }
+
+		@HotUpdate
+		fun HotStr(n: I64) -> String { _ = n; "v1" }
+
+		@HotUpdate
+		fun HotRes(ok: Bool) -> Result[String, String] { _ = ok; .Ok("r1") }
+
+		@HotUpdate
+		fun HotStruct(a: I64) -> Box3 { Box3{ a: a; b: 1; c: 1 } }
+
+		@HotUpdate
+		fun HotLoop(n: I64) -> I64 {
+			var s = 0
+			var i = 1
+			for i <= n {
+				s += i
+				i += 1
+			}
+			s
+		}
+		"""
+
+	let v2Src = commonHeader + """
+
+		@HotUpdate
+		fun HotScalar(x: I64) -> I64 { x * 2 + 10 }
+
+		@HotUpdate
+		fun HotStr(n: I64) -> String { AotMakeGreeting(n) + "-v2" }
+
+		@HotUpdate
+		fun HotRes(ok: Bool) -> Result[String, String] {
+			if ok { .Ok("r2-ok") } else { .Err("r2-err") }
+		}
+
+		@HotUpdate
+		fun HotStruct(a: I64) -> Box3 { AotMakeBox3(a) }
+
+		@HotUpdate
+		fun HotLoop(n: I64) -> I64 {
+			var s = 0
+			var i = 1
+			for i <= n {
+				s += i * 2
+				i += 1
+			}
+			s
+		}
+		"""
+
+	let v3Src = commonHeader + """
+
+		@HotUpdate
+		fun HotScalar(x: I64) -> I64 { x * 3 + 100 }
+
+		@HotUpdate
+		fun HotStr(n: I64) -> String { "v3-" + n.ToString() }
+
+		@HotUpdate
+		fun HotRes(ok: Bool) -> Result[String, String] { _ = ok; .Ok("r3-ok") }
+
+		@HotUpdate
+		fun HotStruct(a: I64) -> Box3 { Box3{ a: a + 30; b: a + 31; c: a + 32 } }
+
+		@HotUpdate
+		fun HotLoop(n: I64) -> I64 {
+			var s = 0
+			var i = 1
+			for i <= n {
+				s += i * 3
+				i += 1
+			}
+			s
+		}
+		"""
+
+	t.Assert(
+		match fs.WriteText(srcPath, v1Src) {
+			.Ok(_) => true
+			.Err(_) => false
+		},
+		"write v2 hot e2e v1",
+	)
+	// Empty hotFiles: proves @HotUpdate works even without hot_update = true in lin.toml!
+	let hotFiles: Set[String] = []
+	let filesV1 = driver.LoadAndParseEntryWithStd(srcPath, tmpDir, emptyDeps, false, "")
+	let errs = match spec.arch {
+		.AArch64 => backend.CompileNativeArm64HotUpdate(
+			filesV1,
+			rtFiles,
+			outExe,
+			spec,
+			false,
+			false,
+			false,
+			hotFiles,
+			metaPath,
+		)
+		_ => backend.CompileNativeHotUpdateForSpec(
+			filesV1,
+			rtFiles,
+			outExe,
+			spec,
+			false,
+			false,
+			false,
+			hotFiles,
+			metaPath,
+		)
+	}
+	t.Assert(errs.Len() == 0, "v1 baseline compile: " + diag.JoinDiags(errs, "\n"))
+
+	let baseMeta = match hot.DecodeBaselineMetaJson(fs.ReadText(metaPath).Ok() ?? "") {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("DecodeMeta: " + e)
+			return
+		}
+	}
+	let hotIds: Map[String, I64] = [:]
+	for bhf in baseMeta.hotFuncs {
+		hotIds.Set(bhf.name, bhf.funcId)
+	}
+	let aotIds: Map[String, I64] = [:]
+	for ba in baseMeta.aotSyms {
+		aotIds.Set(ba.name, ba.aotIdx)
+	}
+	let sigIds: Map[String, I64] = [:]
+	var si = 0
+	for th in baseMeta.thunks {
+		sigIds.Set(th, si)
+		si += 1
+	}
+	let globIds: Map[String, I64] = [:]
+	for bg in baseMeta.globals {
+		globIds.Set(bg.name, bg.globalIdx)
+	}
+
+	let buildPatch = (candSrc: String, patchId: U64, outPatch: String) => {
+		match fs.WriteText(srcPath, candSrc) {
+			.Ok(_) => {}
+			.Err(_) => { return false }
+		}
+		let filesC = driver.LoadAndParseEntryWithStd(srcPath, tmpDir, emptyDeps, false, "")
+		driver.LoadHotRuntimeIntoFiles(filesC, "", "", spec.OsName(), spec.ArchName())
+		let candIr = ir.LowerProgramToIRWithSession(
+			filesC,
+			false,
+			false,
+			"",
+			false,
+			ir.NewCompileSessionForTarget(spec.OsName(), spec.ArchName()).WithHotNoInline(true).WithHotFilePaths(hotFiles),
+		)
+		t.Assert(candIr.errors.Len() == 0, "cand IR: " + diag.JoinDiags(candIr.errors, "\n"))
+		let candHotNames: Set[String] = []
+		for fn in candIr.funcs {
+			if !fn.isBodyLowered || fn.isEntryMain || fn.isNoGC {
+				continue
+			}
+			if fn.name.StartsWith("__lin_") || fn.name.StartsWith("lin_hot_") ||
+					fn.name.StartsWith("mod_std_") || fn.name.Contains("mod___hot_rt_") ||
+					fn.name.Contains("mod_core_") {
+				continue
+			}
+			if fn.isHotUpdate || hotFiles.Has(fn.sourceFile) {
+				candHotNames.Add(fn.name)
+			}
+		}
+		let candMeta = hot.BuildBaselineMeta(candIr, spec.ShortName(), candHotNames)
+		let abiErrs = hot.CheckPatchAbi(baseMeta, candMeta)
+		t.Assert(abiErrs.Len() == 0, "ABI errs: " + abiErrs.Len().ToString())
+		let changed = hot.DiffChangedHotFuncs(baseMeta, candMeta)
+		t.Assert(changed.Len() >= 5, "expected at least 5 changed @HotUpdate funcs")
+		let lbc = hot.EncodeLbc(hot.CompileIrToLbc(candIr, changed, hotIds, aotIds, sigIds, globIds, baseMeta.abiHash, patchId))
+		match fs.WriteBytes(outPatch, lbc.AsSlice()) {
+			.Ok(_) => true
+			.Err(_) => false
+		}
+	}
+
+	t.Assert(buildPatch(v2Src, 2 as U64, v2PatchPath), "build v2 patch")
+	t.Assert(buildPatch(v3Src, 3 as U64, v3PatchPath), "build v3 patch")
+	let rc = RunProg(driver.ToExecPath(outExe), [driver.ToExecPath(v2PatchPath), driver.ToExecPath(v3PatchPath)])
+	t.Equal(rc, 0, "V2 hot-update E2E binary must exit 0")
 }
