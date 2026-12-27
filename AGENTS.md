@@ -65,6 +65,7 @@ just bootstrap    # 校验 lin-native-stage1 == lin-native-stage2 二进制不�
 - 所有文本文件统一使用 **UTF-8（无 BOM）** 与 **LF（`\n`）** 换行，禁止 CRLF。
 - **禁止硬编码本机路径**：源码与测试禁止出现本机绝对路径或 worktree 路径（如 `lin-wt/`、`D:/Lin/...`、`C:/Users/...`、`/mnt/...`、`/home/...`、`/Users/...`）；`compiler/` 下的 CLI E2E 测试统一调用 `compiler/cli/cli_test_helpers_test.lin` 中的 `TestLinExe()`（由 `just hygiene` / `just check` / `just test-all` 自动校验）。
 - **同条件 `@When(...)` 必须聚合**：同一文件中有多个顶层声明共享相同 `@When(cond)` 条件时，统一合并为单个 `@When(cond) { ... }` 块，禁止在相邻声明上重复书写相同的单条 `@When(cond)` 注解。
+- **多行字符串与原始字符串**：测试样例或源码中的多行代码/文本片段统一使用 Lin 的多行字符串 `"""..."""`（自动去公共缩进）；包含引号、反斜杠或 `${` 的内容优先使用原始字符串 `#"..."#` / `#"""..."""#`，禁止手写一长串 `\n\t...` 转义拼接（仅在显式测试转义序列、`\r\n` 或控制字符时例外）。
 - 编译器诊断（`compiler/` 非测试文件）统一使用 **纯英文** 与分层诊断码（`error[CODE]: <message>` / `warning[CODE]: <message>`，前缀 `LEX`/`SYN`/`SEM`/`PKG`/`GEN`/`IR`/`BE`/`WARN`）；新增诊断测试优先断言诊断码而非自然语言文案。
 - Git 提交使用 Conventional Commits 1.0.0 格式，描述使用中文，技术名称与标识符保留原文：
 
