@@ -1,0 +1,1872 @@
+import syntax
+import sem
+
+def IrLowerer {
+	fun EmitValueEq(var self, aReg: I64, bReg: I64, rawT: String) -> I64 {
+		let t = self.ResolveT(rawT)
+		if t == "String" || (t == "Slice[U8]" && !self.env.inBare) {
+			let eqR = self.NewVReg("Bool")
+			self.Emit(IrInst.CallDirect(eqR, "lin_str_eq", [aReg, bReg], .Bool, 1))
+			return eqR
+		}
+		if t == "F16" {
+			return self.EmitF16Cmp("==", aReg, bReg)
+		}
+		if IrIs128Type(t) {
+			return self.EmitI128Cmp("==", aReg, bReg, t)
+		}
+		if self.env.HasTraitImpl(t, "Eq") {
+			let fm = self.env.LookupMethod(t, "Eq")
+			self.EnqueueFunc(fm)
+			let recv = self.PrepareMethodRecv(aReg, t, fm)
+			let dst = self.NewVReg("Bool")
+			self.Emit(IrInst.CallDirect(dst, fm.mangled, [recv, bReg], .Bool, 1))
+			return dst
+		}
+		let lay = self.prog.layouts[self.EnsureLayout(t)]
+		if !lay.isAggregate {
+			let dst = self.NewVReg("Bool")
+			self.Emit(IrInst.Cmp(dst, "==", aReg, bReg, lay.kind))
+			return dst
+		}
+		let eqSym = self.EnsureValEqFunc(t)
+		let dst = self.NewVReg("Bool")
+		self.Emit(IrInst.CallDirect(dst, eqSym, [aReg, bReg], .Bool, 1))
+		dst
+	}
+
+	fun EnsureValEqFunc(var self, rawT: String) -> String {
+		let t = self.ResolveT(rawT)
+		let tk = sem.TypeKeyStr(t)
+		let fnName = "__lin_eqval_" + tk
+		if self.prog.funcByName.Has(fnName) {
+			return fnName
+		}
+		if self.isParallelShard {
+			self.shardAborted = true
+			return fnName
+		}
+		let layId = self.EnsureLayout(t)
+		let lay = self.prog.layouts[layId]
+		let f = box IrFunc{
+			name: fnName
+			linName: fnName
+			params: [
+				IrParam{
+					name: "a"
+					linType: t
+					kind: lay.kind
+					size: lay.size
+					isVar: false
+					slotId: -1
+				},
+				IrParam{
+					name: "b"
+					linType: t
+					kind: lay.kind
+					size: lay.size
+					isVar: false
+					slotId: -1
+				},
+			]
+			retKind: .Bool
+			retType: "Bool"
+			retSize: 1
+			slots: []
+			vregs: []
+			blocks: []
+			isNoGC: self.noRuntime || self.curNoGC
+			isNoReturn: false
+			isExport: false
+			isEntryMain: false
+			hasDefer: false
+			isVarArg: false
+			isBodyLowered: true
+		}
+		let fid = self.prog.funcs.Len()
+		self.prog.funcByName.Set(fnName, fid)
+		self.prog.funcs.Push(f)
+
+		let savedFunc = self.curFunc
+		let savedBlock = self.curBlockId
+		let savedLocals = self.locals
+		let savedSlots = self.localSlots
+		let savedVarParams = self.varParams
+		let savedMutLocals = self.mutLocals
+		let savedRet = self.curRetType
+		let savedLoops = self.loopStack
+		let savedHasDef = self.hasFuncDefer
+		let savedDefMark = self.funcDeferMarkReg
+
+		self.curFunc = f
+		self.curRetType = "Bool"
+		self.locals = [:]
+		self.localSlots = [:]
+		self.varParams = []
+		self.mutLocals = []
+		self.loopStack = []
+		self.hasFuncDefer = false
+		self.funcDeferMarkReg = -1
+
+		let entryB = self.NewBlock("entry")
+		self.SwitchBlock(entryB)
+		let sa = self.NewSlot("a", t, false)
+		let sb = self.NewSlot("b", t, false)
+		f.params[0].slotId = sa
+		f.params[1].slotId = sb
+		let aa = self.NewVReg("*CVoid")
+		let ab = self.NewVReg("*CVoid")
+		self.Emit(IrInst.SlotAddr(aa, sa))
+		self.Emit(IrInst.SlotAddr(ab, sb))
+
+		let retFalseB = self.NewBlock("eq_false")
+		if lay.isArray {
+			let elLay = self.prog.layouts[self.EnsureLayout(lay.elemType)]
+			let elSz = if elLay.size > 0 { elLay.size } else { 1 }
+			var ai: I64 = 0
+			for ai < lay.arrayLen {
+				let off = ai * lay.elemStride
+				let va = self.NewVReg(lay.elemType)
+				let vb = self.NewVReg(lay.elemType)
+				self.Emit(IrInst.Load(va, aa, off, elLay.kind, elSz))
+				self.Emit(IrInst.Load(vb, ab, off, elLay.kind, elSz))
+				let eqR = self.EmitValueEq(va, vb, lay.elemType)
+				let nxtB = self.NewBlock("eq_next")
+				self.Terminate(IrTerm.CondBr(eqR, nxtB, retFalseB))
+				self.SwitchBlock(nxtB)
+				ai += 1
+			}
+			let tR = self.NewVReg("Bool")
+			self.Emit(IrInst.ConstBool(tR, true))
+			self.Terminate(IrTerm.Ret(true, tR))
+		} else if sem.IsSliceType(t) {
+			let elemT = lay.elemType
+			let elLay = self.prog.layouts[self.EnsureLayout(elemT)]
+			let la = self.NewVReg("I64")
+			let lb = self.NewVReg("I64")
+			self.Emit(IrInst.Load(la, aa, 8, .I64, 8))
+			self.Emit(IrInst.Load(lb, ab, 8, .I64, 8))
+			let sameLen = self.NewVReg("Bool")
+			self.Emit(IrInst.Cmp(sameLen, "==", la, lb, .I64))
+			let retTrueB = self.NewBlock("eq_sl_true")
+			if elLay.size == 0 {
+				self.Terminate(IrTerm.CondBr(sameLen, retTrueB, retFalseB))
+			} else {
+				let chkEmptyB = self.NewBlock("eq_sl_nonempty")
+				self.Terminate(IrTerm.CondBr(sameLen, chkEmptyB, retFalseB))
+
+				self.SwitchBlock(chkEmptyB)
+				let zero = self.NewVReg("I64")
+				self.Emit(IrInst.ConstInt(zero, 0, .I64))
+				let isEmpty = self.NewVReg("Bool")
+				self.Emit(IrInst.Cmp(isEmpty, "<=", la, zero, .I64))
+				let loopInitB = self.NewBlock("eq_sl_init")
+				self.Terminate(IrTerm.CondBr(isEmpty, retTrueB, loopInitB))
+
+				self.SwitchBlock(loopInitB)
+				let idxSlot = self.NewSlot("__eq_sl_i", "I64", false)
+				let idxA0 = self.NewVReg("*CVoid")
+				self.Emit(IrInst.SlotAddr(idxA0, idxSlot))
+				self.Emit(IrInst.Store(idxA0, 0, zero, .I64, 8))
+				let condB = self.NewBlock("eq_sl_cond")
+				let bodyB = self.NewBlock("eq_sl_body")
+				let stepB = self.NewBlock("eq_sl_step")
+				self.Terminate(IrTerm.Br(condB))
+
+				self.SwitchBlock(condB)
+				if !self.env.inBare && !self.curNoGC {
+					self.Emit(IrInst.Safepoint(0))
+				}
+				let idxA1 = self.NewVReg("*CVoid")
+				self.Emit(IrInst.SlotAddr(idxA1, idxSlot))
+				let curI = self.NewVReg("I64")
+				self.Emit(IrInst.Load(curI, idxA1, 0, .I64, 8))
+				let hasMore = self.NewVReg("Bool")
+				self.Emit(IrInst.Cmp(hasMore, "<", curI, la, .I64))
+				self.Terminate(IrTerm.CondBr(hasMore, bodyB, retTrueB))
+
+				self.SwitchBlock(bodyB)
+				let psz = self.PtrSize()
+				let pa = self.NewVReg("*CVoid")
+				let pb = self.NewVReg("*CVoid")
+				self.Emit(IrInst.Load(pa, aa, 0, .Ptr, psz))
+				self.Emit(IrInst.Load(pb, ab, 0, .Ptr, psz))
+				let ptrA = self.NewVReg("*CVoid")
+				let ptrB = self.NewVReg("*CVoid")
+				self.Emit(IrInst.IndexAddr(ptrA, pa, curI, elLay.size))
+				self.Emit(IrInst.IndexAddr(ptrB, pb, curI, elLay.size))
+				let va = self.NewVReg(elemT)
+				let vb = self.NewVReg(elemT)
+				self.Emit(IrInst.Load(va, ptrA, 0, elLay.kind, elLay.size))
+				self.Emit(IrInst.Load(vb, ptrB, 0, elLay.kind, elLay.size))
+				let eqR = self.EmitValueEq(va, vb, elemT)
+				self.Terminate(IrTerm.CondBr(eqR, stepB, retFalseB))
+
+				self.SwitchBlock(stepB)
+				let idxA2 = self.NewVReg("*CVoid")
+				self.Emit(IrInst.SlotAddr(idxA2, idxSlot))
+				let curI2 = self.NewVReg("I64")
+				self.Emit(IrInst.Load(curI2, idxA2, 0, .I64, 8))
+				let one = self.NewVReg("I64")
+				self.Emit(IrInst.ConstInt(one, 1, .I64))
+				let nxtI = self.NewVReg("I64")
+				self.Emit(IrInst.BinOp(nxtI, "+", curI2, one, .I64))
+				self.Emit(IrInst.Store(idxA2, 0, nxtI, .I64, 8))
+				self.Terminate(IrTerm.Br(condB))
+			}
+
+			self.SwitchBlock(retTrueB)
+			let tR = self.NewVReg("Bool")
+			self.Emit(IrInst.ConstBool(tR, true))
+			self.Terminate(IrTerm.Ret(true, tR))
+		} else if lay.isEnum && lay.nicheKind == 4 {
+			let la = self.NewVReg("I64")
+			let lb = self.NewVReg("I64")
+			self.Emit(IrInst.Load(la, aa, 8, .I64, 8))
+			self.Emit(IrInst.Load(lb, ab, 8, .I64, 8))
+			let zr = self.NewVReg("I64")
+			self.Emit(IrInst.ConstInt(zr, 0, .I64))
+			let sa = self.NewVReg("Bool")
+			let sb = self.NewVReg("Bool")
+			self.Emit(IrInst.Cmp(sa, ">=", la, zr, .I64))
+			self.Emit(IrInst.Cmp(sb, ">=", lb, zr, .I64))
+			let sameKind = self.NewVReg("Bool")
+			self.Emit(IrInst.Cmp(sameKind, "==", sa, sb, .Bool))
+			let chkSomeB = self.NewBlock("eq_niche_chk")
+			let bothSomeB = self.NewBlock("eq_niche_some")
+			let bothNoneB = self.NewBlock("eq_niche_none")
+			self.Terminate(IrTerm.CondBr(sameKind, chkSomeB, retFalseB))
+			self.SwitchBlock(chkSomeB)
+			self.Terminate(IrTerm.CondBr(sa, bothSomeB, bothNoneB))
+			self.SwitchBlock(bothNoneB)
+			let tR = self.NewVReg("Bool")
+			self.Emit(IrInst.ConstBool(tR, true))
+			self.Terminate(IrTerm.Ret(true, tR))
+			self.SwitchBlock(bothSomeB)
+			let fl = lay.variants[1].fields[0]
+			let va = self.NewVReg(fl.linType)
+			let vb = self.NewVReg(fl.linType)
+			self.Emit(IrInst.Load(va, aa, 0, fl.kind, 16))
+			self.Emit(IrInst.Load(vb, ab, 0, fl.kind, 16))
+			let feq = self.EmitValueEq(va, vb, fl.linType)
+			self.Terminate(IrTerm.Ret(true, feq))
+		} else if lay.isEnum && lay.nicheKind == 5 {
+			let ta = self.NewVReg("I32")
+			let tb = self.NewVReg("I32")
+			self.Emit(IrInst.Load(ta, aa, 0, .I32, 4))
+			self.Emit(IrInst.Load(tb, ab, 0, .I32, 4))
+			let eqR = self.NewVReg("Bool")
+			self.Emit(IrInst.Cmp(eqR, "==", ta, tb, .I32))
+			self.Terminate(IrTerm.Ret(true, eqR))
+		} else if lay.isEnum && (lay.nicheKind == 6 || lay.nicheKind == 7) {
+			let psz = self.PtrSize()
+			let a0 = self.NewVReg("*CVoid")
+			let b0 = self.NewVReg("*CVoid")
+			self.Emit(IrInst.Load(a0, aa, 0, .Ptr, psz))
+			self.Emit(IrInst.Load(b0, ab, 0, .Ptr, psz))
+			let eq0 = self.NewVReg("Bool")
+			self.Emit(IrInst.Cmp(eq0, "==", a0, b0, .Ptr))
+			let chk1B = self.NewBlock("eq_niche_w1")
+			self.Terminate(IrTerm.CondBr(eq0, chk1B, retFalseB))
+			self.SwitchBlock(chk1B)
+			let a1 = self.NewVReg("*CVoid")
+			let b1 = self.NewVReg("*CVoid")
+			self.Emit(IrInst.Load(a1, aa, psz, .Ptr, psz))
+			self.Emit(IrInst.Load(b1, ab, psz, .Ptr, psz))
+			let eq1 = self.NewVReg("Bool")
+			self.Emit(IrInst.Cmp(eq1, "==", a1, b1, .Ptr))
+			self.Terminate(IrTerm.Ret(true, eq1))
+		} else if lay.isEnum && !lay.hasBaseEnum {
+			let ta = self.NewVReg("I32")
+			let tb = self.NewVReg("I32")
+			self.Emit(IrInst.Load(ta, aa, 0, .I32, 4))
+			self.Emit(IrInst.Load(tb, ab, 0, .I32, 4))
+			let sameTag = self.NewVReg("Bool")
+			self.Emit(IrInst.Cmp(sameTag, "==", ta, tb, .I32))
+			let swB = self.NewBlock("eq_tag_ok")
+			self.Terminate(IrTerm.CondBr(sameTag, swB, retFalseB))
+			self.SwitchBlock(swB)
+			let okB = self.NewBlock("eq_true")
+			let tagVals: List[I64] = []
+			let armBlks: List[I64] = []
+			for v in lay.variants {
+				tagVals.Push(v.tagVal)
+				let vb = self.NewBlock("eq_v_" + v.name)
+				armBlks.Push(vb)
+			}
+			self.Terminate(IrTerm.Switch(ta, tagVals, armBlks, retFalseB))
+			var vi = 0
+			for vi < lay.variants.Len() {
+				self.SwitchBlock(armBlks[vi])
+				let vr = lay.variants[vi]
+				for fl in vr.fields {
+					let foff = lay.payloadOffset + fl.offset
+					let va = self.NewVReg(fl.linType)
+					let vbr = self.NewVReg(fl.linType)
+					self.Emit(IrInst.Load(va, aa, foff, fl.kind, fl.size))
+					self.Emit(IrInst.Load(vbr, ab, foff, fl.kind, fl.size))
+					let feq = self.EmitValueEq(va, vbr, fl.linType)
+					let nxB = self.NewBlock("eq_fnx")
+					self.Terminate(IrTerm.CondBr(feq, nxB, retFalseB))
+					self.SwitchBlock(nxB)
+				}
+				self.Terminate(IrTerm.Br(okB))
+				vi += 1
+			}
+			self.SwitchBlock(okB)
+			let tR = self.NewVReg("Bool")
+			self.Emit(IrInst.ConstBool(tR, true))
+			self.Terminate(IrTerm.Ret(true, tR))
+		} else {
+			for fl in lay.fields {
+				let va = self.NewVReg(fl.linType)
+				let vb = self.NewVReg(fl.linType)
+				self.Emit(IrInst.Load(va, aa, fl.offset, fl.kind, fl.size))
+				self.Emit(IrInst.Load(vb, ab, fl.offset, fl.kind, fl.size))
+				let feq = self.EmitValueEq(va, vb, fl.linType)
+				let nxB = self.NewBlock("eq_fnx")
+				self.Terminate(IrTerm.CondBr(feq, nxB, retFalseB))
+				self.SwitchBlock(nxB)
+			}
+			let tR = self.NewVReg("Bool")
+			self.Emit(IrInst.ConstBool(tR, true))
+			self.Terminate(IrTerm.Ret(true, tR))
+		}
+		self.SwitchBlock(retFalseB)
+		let fR = self.NewVReg("Bool")
+		self.Emit(IrInst.ConstBool(fR, false))
+		self.Terminate(IrTerm.Ret(true, fR))
+
+		self.curFunc = savedFunc
+		self.curBlockId = savedBlock
+		self.locals = savedLocals
+		self.localSlots = savedSlots
+		self.varParams = savedVarParams
+		self.mutLocals = savedMutLocals
+		self.curRetType = savedRet
+		self.loopStack = savedLoops
+		self.hasFuncDefer = savedHasDef
+		self.funcDeferMarkReg = savedDefMark
+		fnName
+	}
+
+	fun EnsureHashAndEqFuncs(var self, rawK: String) -> struct(String, String) {
+		let kt = self.ResolveT(rawK)
+		if kt == "String" {
+			return .("lin_hash_str", "lin_eq_str_ptr")
+		}
+		if kt == "I64" || kt == "U64" ||
+				(!self.IsPtr32() &&
+				(kt == "ISize" || kt == "USize" || IrIsManagedType(self.env, kt) || sem.IsPtrType(kt))) {
+			return .("lin_hash_i64", "lin_eq_i64_ptr")
+		}
+		let tk = sem.TypeKeyStr(kt)
+		let hName = "__lin_hash_" + tk
+		let eName = "__lin_eq_" + tk
+		if self.prog.funcByName.Has(hName) && self.prog.funcByName.Has(eName) {
+			return .(hName, eName)
+		}
+		if self.isParallelShard {
+			self.shardAborted = true
+			return .(hName, eName)
+		}
+		let lay = self.prog.layouts[self.EnsureLayout(kt)]
+		let sz = if lay.size > 0 { lay.size } else { 1 }
+
+		let savedFunc = self.curFunc
+		let savedBlock = self.curBlockId
+		let savedLocals = self.locals
+		let savedSlots = self.localSlots
+		let savedVarParams = self.varParams
+		let savedMutLocals = self.mutLocals
+		let savedRet = self.curRetType
+		let savedLoops = self.loopStack
+		let savedHasDef = self.hasFuncDefer
+		let savedDefMark = self.funcDeferMarkReg
+
+		// Hash(p: RawPtr[CVoid]) -> U64
+		if !self.prog.funcByName.Has(hName) {
+			let hf = box IrFunc{
+				name: hName
+				linName: hName
+				params: [
+					IrParam{
+						name: "p"
+						linType: "*CVoid"
+						kind: .Ptr
+						size: self.PtrSize()
+						isVar: false
+						slotId: -1
+					},
+				]
+				retKind: .U64
+				retType: "U64"
+				retSize: 8
+				slots: []
+				vregs: []
+				blocks: []
+				isNoGC: self.noRuntime || self.curNoGC
+				isNoReturn: false
+				isExport: false
+				isEntryMain: false
+				hasDefer: false
+				isVarArg: false
+				isBodyLowered: true
+			}
+			let hfid = self.prog.funcs.Len()
+			self.prog.funcByName.Set(hName, hfid)
+			self.prog.funcs.Push(hf)
+			self.curFunc = hf
+			self.curRetType = "U64"
+			self.locals = [:]
+			self.localSlots = [:]
+			self.varParams = []
+			self.loopStack = []
+			self.hasFuncDefer = false
+			self.funcDeferMarkReg = -1
+			let hb = self.NewBlock("entry")
+			self.SwitchBlock(hb)
+			let pSlot = self.NewSlot("p", "*CVoid", false)
+			hf.params[0].slotId = pSlot
+			let pAddr = self.NewVReg("*CVoid")
+			self.Emit(IrInst.SlotAddr(pAddr, pSlot))
+			let pVal = self.NewVReg("*CVoid")
+			self.Emit(IrInst.Load(pVal, pAddr, 0, .Ptr, self.PtrSize()))
+			if self.env.HasTraitImpl(kt, "Hash") {
+				let fm = self.env.LookupMethod(kt, "Hash")
+				self.EnqueueFunc(fm)
+				var argR = pVal
+				if !(fm.decl.params.Len() > 0 && fm.decl.params[0].isVar) {
+					let loaded = self.NewVReg(kt)
+					self.Emit(IrInst.RawLoad(loaded, pVal, 0, lay.kind, sz))
+					argR = loaded
+				}
+				let dst = self.NewVReg("U64")
+				self.Emit(IrInst.CallDirect(dst, fm.mangled, [argR], .U64, 8))
+				self.Terminate(IrTerm.Ret(true, dst))
+			} else if !lay.isAggregate && kt != "F16" && kt != "F32" && kt != "F64" {
+				let loaded = self.NewVReg(kt)
+				self.Emit(IrInst.RawLoad(loaded, pVal, 0, lay.kind, sz))
+				let u64v = self.NewVReg("U64")
+				self.Emit(IrInst.Cast(u64v, loaded, lay.kind, .U64))
+				let tmpS = self.NewSlot("tmp", "U64", false)
+				let tmpA = self.NewVReg("*CVoid")
+				self.Emit(IrInst.SlotAddr(tmpA, tmpS))
+				self.Emit(IrInst.Store(tmpA, 0, u64v, .U64, 8))
+				let dst = self.NewVReg("U64")
+				self.Emit(IrInst.CallDirect(dst, "lin_hash_i64", [tmpA], .U64, 8))
+				self.Terminate(IrTerm.Ret(true, dst))
+			} else {
+				let loaded = self.NewVReg(kt)
+				self.Emit(IrInst.RawLoad(loaded, pVal, 0, lay.kind, sz))
+				let dst = self.EmitValueHash(loaded, kt)
+				self.Terminate(IrTerm.Ret(true, dst))
+			}
+		}
+
+		// Eq(a: RawPtr[CVoid], b: RawPtr[CVoid]) -> Bool
+		if !self.prog.funcByName.Has(eName) {
+			let ef = box IrFunc{
+				name: eName
+				linName: eName
+				params: [
+					IrParam{
+						name: "a"
+						linType: "*CVoid"
+						kind: .Ptr
+						size: self.PtrSize()
+						isVar: false
+						slotId: -1
+					},
+					IrParam{
+						name: "b"
+						linType: "*CVoid"
+						kind: .Ptr
+						size: self.PtrSize()
+						isVar: false
+						slotId: -1
+					},
+				]
+				retKind: .Bool
+				retType: "Bool"
+				retSize: 1
+				slots: []
+				vregs: []
+				blocks: []
+				isNoGC: self.noRuntime || self.curNoGC
+				isNoReturn: false
+				isExport: false
+				isEntryMain: false
+				hasDefer: false
+				isVarArg: false
+				isBodyLowered: true
+			}
+			let efid = self.prog.funcs.Len()
+			self.prog.funcByName.Set(eName, efid)
+			self.prog.funcs.Push(ef)
+			self.curFunc = ef
+			self.curRetType = "Bool"
+			self.locals = [:]
+			self.localSlots = [:]
+			self.varParams = []
+			self.loopStack = []
+			self.hasFuncDefer = false
+			self.funcDeferMarkReg = -1
+			let eb = self.NewBlock("entry")
+			self.SwitchBlock(eb)
+			let sa = self.NewSlot("a", "*CVoid", false)
+			let sb = self.NewSlot("b", "*CVoid", false)
+			ef.params[0].slotId = sa
+			ef.params[1].slotId = sb
+			let aa = self.NewVReg("*CVoid")
+			let ab = self.NewVReg("*CVoid")
+			self.Emit(IrInst.SlotAddr(aa, sa))
+			self.Emit(IrInst.SlotAddr(ab, sb))
+			let pa = self.NewVReg("*CVoid")
+			let pb = self.NewVReg("*CVoid")
+			self.Emit(IrInst.Load(pa, aa, 0, .Ptr, self.PtrSize()))
+			self.Emit(IrInst.Load(pb, ab, 0, .Ptr, self.PtrSize()))
+			let va = self.NewVReg(kt)
+			let vb = self.NewVReg(kt)
+			self.Emit(IrInst.RawLoad(va, pa, 0, lay.kind, sz))
+			self.Emit(IrInst.RawLoad(vb, pb, 0, lay.kind, sz))
+			let eqR = self.EmitValueEq(va, vb, kt)
+			self.Terminate(IrTerm.Ret(true, eqR))
+		}
+
+		self.curFunc = savedFunc
+		self.curBlockId = savedBlock
+		self.locals = savedLocals
+		self.localSlots = savedSlots
+		self.varParams = savedVarParams
+		self.mutLocals = savedMutLocals
+		self.curRetType = savedRet
+		self.loopStack = savedLoops
+		self.hasFuncDefer = savedHasDef
+		self.funcDeferMarkReg = savedDefMark
+		.(hName, eName)
+	}
+
+	fun EmitHashMixSlot(var self, hSlot: I64, fhReg: I64) {
+		let ha = self.NewVReg("*CVoid")
+		self.Emit(IrInst.SlotAddr(ha, hSlot))
+		let curH = self.NewVReg("U64")
+		self.Emit(IrInst.Load(curH, ha, 0, .U64, 8))
+		let xored = self.NewVReg("U64")
+		self.Emit(IrInst.BinOp(xored, "^", curH, fhReg, .U64))
+		let prime = self.NewVReg("U64")
+		self.Emit(IrInst.ConstInt(prime, 1099511628211, .U64))
+		let nxtH = self.NewVReg("U64")
+		self.Emit(IrInst.BinOp(nxtH, "*", xored, prime, .U64))
+		self.Emit(IrInst.Store(ha, 0, nxtH, .U64, 8))
+	}
+
+	fun EmitValueHash(var self, valReg: I64, rawT: String) -> I64 {
+		let t = self.ResolveT(rawT)
+		if t == "String" {
+			let sSlot = self.NewSlot("__hstr_" + self.seqCounter.ToString(), "String", false)
+			self.seqCounter += 1
+			let sAddr = self.NewVReg("*CVoid")
+			self.Emit(IrInst.SlotAddr(sAddr, sSlot))
+			self.Emit(IrInst.Store(sAddr, 0, valReg, self.KindOf("String"), 16))
+			let dst = self.NewVReg("U64")
+			self.Emit(IrInst.CallDirect(dst, "lin_hash_str", [sAddr], .U64, 8))
+			return dst
+		}
+		if IrIs128Type(t) {
+			return self.EmitI128Hash(valReg, t)
+		}
+		if self.env.HasTraitImpl(t, "Hash") {
+			let fm = self.env.LookupMethod(t, "Hash")
+			self.EnqueueFunc(fm)
+			let recv = self.PrepareMethodRecv(valReg, t, fm)
+			let dst = self.NewVReg("U64")
+			self.Emit(IrInst.CallDirect(dst, fm.mangled, [recv], .U64, 8))
+			return dst
+		}
+		let lay = self.prog.layouts[self.EnsureLayout(t)]
+		if !lay.isAggregate {
+			let tmpS = self.NewSlot("__hval_" + self.seqCounter.ToString(), "U64", false)
+			self.seqCounter += 1
+			let tmpA = self.NewVReg("*CVoid")
+			self.Emit(IrInst.SlotAddr(tmpA, tmpS))
+			if t == "F16" {
+				let f32v = self.EmitF16ToF32(valReg)
+				let fz = self.NewVReg("F32")
+				self.Emit(IrInst.ConstFloat(fz, "0.0", .F32))
+				let norm = self.NewVReg("F32")
+				self.Emit(IrInst.BinOp(norm, "+", f32v, fz, .F32))
+				let zr = self.NewVReg("U64")
+				self.Emit(IrInst.ConstInt(zr, 0, .U64))
+				self.Emit(IrInst.Store(tmpA, 0, zr, .U64, 8))
+				self.Emit(IrInst.Store(tmpA, 0, norm, .F32, 4))
+			} else if t == "F32" || t == "F64" {
+				let fz = self.NewVReg(t)
+				self.Emit(IrInst.ConstFloat(fz, "0.0", lay.kind))
+				let norm = self.NewVReg(t)
+				self.Emit(IrInst.BinOp(norm, "+", valReg, fz, lay.kind))
+				let zr = self.NewVReg("U64")
+				self.Emit(IrInst.ConstInt(zr, 0, .U64))
+				self.Emit(IrInst.Store(tmpA, 0, zr, .U64, 8))
+				self.Emit(IrInst.Store(tmpA, 0, norm, lay.kind, lay.size))
+			} else {
+				let u64v = self.NewVReg("U64")
+				self.Emit(IrInst.Cast(u64v, valReg, lay.kind, .U64))
+				self.Emit(IrInst.Store(tmpA, 0, u64v, .U64, 8))
+			}
+			let dst = self.NewVReg("U64")
+			self.Emit(IrInst.CallDirect(dst, "lin_hash_i64", [tmpA], .U64, 8))
+			return dst
+		}
+		let hSym = self.EnsureValHashFunc(t)
+		let dst = self.NewVReg("U64")
+		self.Emit(IrInst.CallDirect(dst, hSym, [valReg], .U64, 8))
+		dst
+	}
+
+	fun EnsureValHashFunc(var self, rawT: String) -> String {
+		let t = self.ResolveT(rawT)
+		let tk = sem.TypeKeyStr(t)
+		let fnName = "__lin_hashval_" + tk
+		if self.prog.funcByName.Has(fnName) {
+			return fnName
+		}
+		if self.isParallelShard {
+			self.shardAborted = true
+			return fnName
+		}
+		let layId = self.EnsureLayout(t)
+		let lay = self.prog.layouts[layId]
+		let f = box IrFunc{
+			name: fnName
+			linName: fnName
+			params: [
+				IrParam{
+					name: "v"
+					linType: t
+					kind: lay.kind
+					size: lay.size
+					isVar: false
+					slotId: -1
+				},
+			]
+			retKind: .U64
+			retType: "U64"
+			retSize: 8
+			slots: []
+			vregs: []
+			blocks: []
+			isNoGC: self.noRuntime || self.curNoGC
+			isNoReturn: false
+			isExport: false
+			isEntryMain: false
+			hasDefer: false
+			isVarArg: false
+			isBodyLowered: true
+		}
+		let fid = self.prog.funcs.Len()
+		self.prog.funcByName.Set(fnName, fid)
+		self.prog.funcs.Push(f)
+
+		let savedFunc = self.curFunc
+		let savedBlock = self.curBlockId
+		let savedLocals = self.locals
+		let savedSlots = self.localSlots
+		let savedVarParams = self.varParams
+		let savedMutLocals = self.mutLocals
+		let savedRet = self.curRetType
+		let savedLoops = self.loopStack
+		let savedHasDef = self.hasFuncDefer
+		let savedDefMark = self.funcDeferMarkReg
+
+		self.curFunc = f
+		self.curRetType = "U64"
+		self.locals = [:]
+		self.localSlots = [:]
+		self.varParams = []
+		self.mutLocals = []
+		self.loopStack = []
+		self.hasFuncDefer = false
+		self.funcDeferMarkReg = -1
+
+		let entryB = self.NewBlock("entry")
+		self.SwitchBlock(entryB)
+		let sv = self.NewSlot("v", t, false)
+		f.params[0].slotId = sv
+		let va = self.NewVReg("*CVoid")
+		self.Emit(IrInst.SlotAddr(va, sv))
+
+		let hSlot = self.NewSlot("h", "U64", false)
+		let hInitA = self.NewVReg("*CVoid")
+		self.Emit(IrInst.SlotAddr(hInitA, hSlot))
+		let seed = self.NewVReg("U64")
+		self.Emit(IrInst.ConstInt(seed, 1469598103934665603, .U64))
+		self.Emit(IrInst.Store(hInitA, 0, seed, .U64, 8))
+
+		if lay.isArray {
+			let elLay = self.prog.layouts[self.EnsureLayout(lay.elemType)]
+			let elSz = if elLay.size > 0 { elLay.size } else { 1 }
+			var ai: I64 = 0
+			for ai < lay.arrayLen {
+				let ev = self.NewVReg(lay.elemType)
+				self.Emit(IrInst.Load(ev, va, ai * lay.elemStride, elLay.kind, elSz))
+				let eh = self.EmitValueHash(ev, lay.elemType)
+				self.EmitHashMixSlot(hSlot, eh)
+				ai += 1
+			}
+		} else if sem.IsSliceType(t) {
+			let elemT = lay.elemType
+			let elLay = self.prog.layouts[self.EnsureLayout(elemT)]
+			let lenR = self.NewVReg("I64")
+			self.Emit(IrInst.Load(lenR, va, 8, .I64, 8))
+			let lenU = self.NewVReg("U64")
+			self.Emit(IrInst.Cast(lenU, lenR, .I64, .U64))
+			self.EmitHashMixSlot(hSlot, lenU)
+			if elLay.size > 0 {
+				let idxSlot = self.NewSlot("i", "I64", false)
+				let iA0 = self.NewVReg("*CVoid")
+				self.Emit(IrInst.SlotAddr(iA0, idxSlot))
+				let z0 = self.NewVReg("I64")
+				self.Emit(IrInst.ConstInt(z0, 0, .I64))
+				self.Emit(IrInst.Store(iA0, 0, z0, .I64, 8))
+				let condB = self.NewBlock("hsl_cond")
+				let bodyB = self.NewBlock("hsl_body")
+				let doneB = self.NewBlock("hsl_done")
+				self.Terminate(IrTerm.Br(condB))
+				self.SwitchBlock(condB)
+				let iA1 = self.NewVReg("*CVoid")
+				self.Emit(IrInst.SlotAddr(iA1, idxSlot))
+				let curI = self.NewVReg("I64")
+				self.Emit(IrInst.Load(curI, iA1, 0, .I64, 8))
+				let more = self.NewVReg("Bool")
+				self.Emit(IrInst.Cmp(more, "<", curI, lenR, .I64))
+				self.Terminate(IrTerm.CondBr(more, bodyB, doneB))
+				self.SwitchBlock(bodyB)
+				let dp = self.NewVReg("*CVoid")
+				self.Emit(IrInst.Load(dp, va, 0, .Ptr, self.PtrSize()))
+				let ep = self.NewVReg("*CVoid")
+				self.Emit(IrInst.IndexAddr(ep, dp, curI, elLay.size))
+				let ev = self.NewVReg(elemT)
+				self.Emit(IrInst.Load(ev, ep, 0, elLay.kind, elLay.size))
+				let eh = self.EmitValueHash(ev, elemT)
+				self.EmitHashMixSlot(hSlot, eh)
+				let one = self.NewVReg("I64")
+				self.Emit(IrInst.ConstInt(one, 1, .I64))
+				let nxtI = self.NewVReg("I64")
+				self.Emit(IrInst.BinOp(nxtI, "+", curI, one, .I64))
+				self.Emit(IrInst.Store(iA1, 0, nxtI, .I64, 8))
+				self.Terminate(IrTerm.Br(condB))
+				self.SwitchBlock(doneB)
+			}
+		} else if lay.isEnum && lay.nicheKind == 4 {
+			let lv = self.NewVReg("I64")
+			self.Emit(IrInst.Load(lv, va, 8, .I64, 8))
+			let zr = self.NewVReg("I64")
+			self.Emit(IrInst.ConstInt(zr, 0, .I64))
+			let isSome = self.NewVReg("Bool")
+			self.Emit(IrInst.Cmp(isSome, ">=", lv, zr, .I64))
+			let someB = self.NewBlock("hn4_some")
+			let doneB = self.NewBlock("hn4_done")
+			self.Terminate(IrTerm.CondBr(isSome, someB, doneB))
+			self.SwitchBlock(someB)
+			let c1 = self.NewVReg("U64")
+			self.Emit(IrInst.ConstInt(c1, 1, .U64))
+			self.EmitHashMixSlot(hSlot, c1)
+			let fl = lay.variants[1].fields[0]
+			let pv = self.NewVReg(fl.linType)
+			self.Emit(IrInst.Load(pv, va, 0, fl.kind, 16))
+			let ph = self.EmitValueHash(pv, fl.linType)
+			self.EmitHashMixSlot(hSlot, ph)
+			self.Terminate(IrTerm.Br(doneB))
+			self.SwitchBlock(doneB)
+		} else if lay.isEnum && lay.nicheKind == 5 {
+			let tv = self.NewVReg("I32")
+			self.Emit(IrInst.Load(tv, va, 0, .I32, 4))
+			let tu = self.NewVReg("U64")
+			self.Emit(IrInst.Cast(tu, tv, .I32, .U64))
+			self.EmitHashMixSlot(hSlot, tu)
+		} else if lay.isEnum && (lay.nicheKind == 6 || lay.nicheKind == 7) {
+			let psz = self.PtrSize()
+			let w0 = self.NewVReg("*CVoid")
+			let w1 = self.NewVReg("*CVoid")
+			self.Emit(IrInst.Load(w0, va, 0, .Ptr, psz))
+			self.Emit(IrInst.Load(w1, va, psz, .Ptr, psz))
+			let u0 = self.NewVReg("U64")
+			let u1 = self.NewVReg("U64")
+			self.Emit(IrInst.Cast(u0, w0, .Ptr, .U64))
+			self.Emit(IrInst.Cast(u1, w1, .Ptr, .U64))
+			self.EmitHashMixSlot(hSlot, u0)
+			self.EmitHashMixSlot(hSlot, u1)
+		} else if lay.isEnum && !lay.hasBaseEnum {
+			let tv = self.NewVReg("I32")
+			self.Emit(IrInst.Load(tv, va, 0, .I32, 4))
+			let tu = self.NewVReg("U64")
+			self.Emit(IrInst.Cast(tu, tv, .I32, .U64))
+			self.EmitHashMixSlot(hSlot, tu)
+			let doneB = self.NewBlock("henum_done")
+			let tagVals: List[I64] = []
+			let armBlks: List[I64] = []
+			for v in lay.variants {
+				tagVals.Push(v.tagVal)
+				armBlks.Push(self.NewBlock("henum_v_" + v.tagVal.ToString()))
+			}
+			self.Terminate(IrTerm.Switch(tv, tagVals, armBlks, doneB))
+			var vi = 0
+			for vi < lay.variants.Len() {
+				self.SwitchBlock(armBlks[vi])
+				for fl in lay.variants[vi].fields {
+					if fl.size == 0 {
+						continue
+					}
+					let fv = self.NewVReg(fl.linType)
+					self.Emit(IrInst.Load(fv, va, lay.payloadOffset + fl.offset, fl.kind, fl.size))
+					let fh = self.EmitValueHash(fv, fl.linType)
+					self.EmitHashMixSlot(hSlot, fh)
+				}
+				self.Terminate(IrTerm.Br(doneB))
+				vi += 1
+			}
+			self.SwitchBlock(doneB)
+		} else {
+			for fl in lay.fields {
+				if fl.size == 0 {
+					continue
+				}
+				let fv = self.NewVReg(fl.linType)
+				self.Emit(IrInst.Load(fv, va, fl.offset, fl.kind, fl.size))
+				let fh = self.EmitValueHash(fv, fl.linType)
+				self.EmitHashMixSlot(hSlot, fh)
+			}
+		}
+
+		let hEndA = self.NewVReg("*CVoid")
+		self.Emit(IrInst.SlotAddr(hEndA, hSlot))
+		let hOut = self.NewVReg("U64")
+		self.Emit(IrInst.Load(hOut, hEndA, 0, .U64, 8))
+		self.Terminate(IrTerm.Ret(true, hOut))
+
+		self.curFunc = savedFunc
+		self.curBlockId = savedBlock
+		self.locals = savedLocals
+		self.localSlots = savedSlots
+		self.varParams = savedVarParams
+		self.mutLocals = savedMutLocals
+		self.curRetType = savedRet
+		self.loopStack = savedLoops
+		self.hasFuncDefer = savedHasDef
+		self.funcDeferMarkReg = savedDefMark
+		fnName
+	}
+
+	fun EmitOrderingFromLtGt(var self, ltR: I64, gtR: I64) -> I64 {
+		let ordSlot = self.NewSlot("__cmp_ord_" + self.seqCounter.ToString(), "Ordering", false)
+		self.seqCounter += 1
+		let ordK = self.KindOf("Ordering")
+		let ordSz = self.SizeOfT("Ordering")
+		let ltB = self.NewBlock("ord_lt")
+		let chkGtB = self.NewBlock("ord_chk_gt")
+		let gtB = self.NewBlock("ord_gt")
+		let eqB = self.NewBlock("ord_eq")
+		let endB = self.NewBlock("ord_end")
+		self.Terminate(IrTerm.CondBr(ltR, ltB, chkGtB))
+		self.SwitchBlock(ltB)
+		let vLt = self.BuildEnumValue("Ordering", 0, [], [])
+		let aLt = self.NewVReg("*CVoid")
+		self.Emit(IrInst.SlotAddr(aLt, ordSlot))
+		self.Emit(IrInst.Store(aLt, 0, vLt, ordK, ordSz))
+		self.Terminate(IrTerm.Br(endB))
+		self.SwitchBlock(chkGtB)
+		self.Terminate(IrTerm.CondBr(gtR, gtB, eqB))
+		self.SwitchBlock(gtB)
+		let vGt = self.BuildEnumValue("Ordering", 2, [], [])
+		let aGt = self.NewVReg("*CVoid")
+		self.Emit(IrInst.SlotAddr(aGt, ordSlot))
+		self.Emit(IrInst.Store(aGt, 0, vGt, ordK, ordSz))
+		self.Terminate(IrTerm.Br(endB))
+		self.SwitchBlock(eqB)
+		let vEq = self.BuildEnumValue("Ordering", 1, [], [])
+		let aEq = self.NewVReg("*CVoid")
+		self.Emit(IrInst.SlotAddr(aEq, ordSlot))
+		self.Emit(IrInst.Store(aEq, 0, vEq, ordK, ordSz))
+		self.Terminate(IrTerm.Br(endB))
+		self.SwitchBlock(endB)
+		let dst = self.NewVReg("Ordering")
+		let aOut = self.NewVReg("*CVoid")
+		self.Emit(IrInst.SlotAddr(aOut, ordSlot))
+		self.Emit(IrInst.Load(dst, aOut, 0, ordK, ordSz))
+		dst
+	}
+
+	fun EmitValueCmp(var self, aReg: I64, bReg: I64, rawT: String) -> I64 {
+		let t = self.ResolveT(rawT)
+		if self.env.HasTraitImpl(t, "Ord") {
+			let fm = self.env.LookupMethod(t, "Cmp")
+			self.EnqueueFunc(fm)
+			let recv = self.PrepareMethodRecv(aReg, t, fm)
+			let dst = self.NewVReg("Ordering")
+			self.Emit(IrInst.CallDirect(dst, fm.mangled, [recv, bReg], self.KindOf("Ordering"), self.SizeOfT("Ordering")))
+			return dst
+		}
+		if self.env.HasDeriveTraitOnType(t, "Ord") {
+			let cmpSym = self.EnsureValCmpFunc(t)
+			let dst = self.NewVReg("Ordering")
+			self.Emit(IrInst.CallDirect(dst, cmpSym, [aReg, bReg], self.KindOf("Ordering"), self.SizeOfT("Ordering")))
+			return dst
+		}
+		let tk = self.KindOf(t)
+		let ltR = self.NewVReg("Bool")
+		let gtR = self.NewVReg("Bool")
+		if t == "String" {
+			let cmpR = self.NewVReg("I64")
+			self.Emit(IrInst.CallDirect(cmpR, "lin_str_cmp", [aReg, bReg], .I64, 8))
+			let zr = self.NewVReg("I64")
+			self.Emit(IrInst.ConstInt(zr, 0, .I64))
+			self.Emit(IrInst.Cmp(ltR, "<", cmpR, zr, .I64))
+			self.Emit(IrInst.Cmp(gtR, ">", cmpR, zr, .I64))
+		} else if IrIs128Type(t) {
+			let lR = self.EmitI128Cmp("<", aReg, bReg, t)
+			let gR = self.EmitI128Cmp(">", aReg, bReg, t)
+			return self.EmitOrderingFromLtGt(lR, gR)
+		} else if t == "F16" {
+			let af = self.EmitF16ToF32(aReg)
+			let bf = self.EmitF16ToF32(bReg)
+			let lNan = self.NewVReg("Bool")
+			let rNan = self.NewVReg("Bool")
+			let notLNan = self.NewVReg("Bool")
+			let notRNan = self.NewVReg("Bool")
+			let lNanOnly = self.NewVReg("Bool")
+			let rNanOnly = self.NewVReg("Bool")
+			let rawLt = self.NewVReg("Bool")
+			let rawGt = self.NewVReg("Bool")
+			self.Emit(IrInst.Cmp(lNan, "!=", af, af, .F32))
+			self.Emit(IrInst.Cmp(rNan, "!=", bf, bf, .F32))
+			self.Emit(IrInst.UnaryOp(notLNan, "!", lNan, .Bool))
+			self.Emit(IrInst.UnaryOp(notRNan, "!", rNan, .Bool))
+			self.Emit(IrInst.BinOp(lNanOnly, "&", lNan, notRNan, .Bool))
+			self.Emit(IrInst.BinOp(rNanOnly, "&", rNan, notLNan, .Bool))
+			self.Emit(IrInst.Cmp(rawLt, "<", af, bf, .F32))
+			self.Emit(IrInst.Cmp(rawGt, ">", af, bf, .F32))
+			self.Emit(IrInst.BinOp(ltR, "|", rawLt, lNanOnly, .Bool))
+			self.Emit(IrInst.BinOp(gtR, "|", rawGt, rNanOnly, .Bool))
+		} else if t == "F64" || t == "F32" {
+			let lNan = self.NewVReg("Bool")
+			let rNan = self.NewVReg("Bool")
+			let notLNan = self.NewVReg("Bool")
+			let notRNan = self.NewVReg("Bool")
+			let lNanOnly = self.NewVReg("Bool")
+			let rNanOnly = self.NewVReg("Bool")
+			let rawLt = self.NewVReg("Bool")
+			let rawGt = self.NewVReg("Bool")
+			self.Emit(IrInst.Cmp(lNan, "!=", aReg, aReg, tk))
+			self.Emit(IrInst.Cmp(rNan, "!=", bReg, bReg, tk))
+			self.Emit(IrInst.UnaryOp(notLNan, "!", lNan, .Bool))
+			self.Emit(IrInst.UnaryOp(notRNan, "!", rNan, .Bool))
+			self.Emit(IrInst.BinOp(lNanOnly, "&", lNan, notRNan, .Bool))
+			self.Emit(IrInst.BinOp(rNanOnly, "&", rNan, notLNan, .Bool))
+			self.Emit(IrInst.Cmp(rawLt, "<", aReg, bReg, tk))
+			self.Emit(IrInst.Cmp(rawGt, ">", aReg, bReg, tk))
+			self.Emit(IrInst.BinOp(ltR, "|", rawLt, lNanOnly, .Bool))
+			self.Emit(IrInst.BinOp(gtR, "|", rawGt, rNanOnly, .Bool))
+		} else {
+			self.Emit(IrInst.Cmp(ltR, "<", aReg, bReg, tk))
+			self.Emit(IrInst.Cmp(gtR, ">", aReg, bReg, tk))
+		}
+		self.EmitOrderingFromLtGt(ltR, gtR)
+	}
+
+	fun EmitOrdFieldStep(var self, ordR: I64, nextB: I64) {
+		let ordT = "Ordering"
+		let ordK = self.KindOf(ordT)
+		let ordSz = self.SizeOfT(ordT)
+		var tagR = ordR
+		if self.prog.layouts[self.EnsureLayout(ordT)].isAggregate {
+			let os = self.NewSlot("__ordst_" + self.seqCounter.ToString(), ordT, false)
+			self.seqCounter += 1
+			let oa = self.NewVReg("*CVoid")
+			self.Emit(IrInst.SlotAddr(oa, os))
+			self.Emit(IrInst.Store(oa, 0, ordR, ordK, ordSz))
+			tagR = self.NewVReg("I32")
+			self.Emit(IrInst.Load(tagR, oa, 0, .I32, 4))
+		}
+		let cEq = self.NewVReg("I32")
+		self.Emit(IrInst.ConstInt(cEq, 1, .I32))
+		let isEq = self.NewVReg("Bool")
+		self.Emit(IrInst.Cmp(isEq, "==", tagR, cEq, .I32))
+		let retB = self.NewBlock("ord_ret")
+		self.Terminate(IrTerm.CondBr(isEq, nextB, retB))
+		self.SwitchBlock(retB)
+		self.Terminate(IrTerm.Ret(true, ordR))
+		self.SwitchBlock(nextB)
+	}
+
+	fun EnsureValCmpFunc(var self, rawT: String) -> String {
+		let t = self.ResolveT(rawT)
+		let tk = sem.TypeKeyStr(t)
+		let fnName = "__lin_cmpval_" + tk
+		if self.prog.funcByName.Has(fnName) {
+			return fnName
+		}
+		if self.isParallelShard {
+			self.shardAborted = true
+			return fnName
+		}
+		let layId = self.EnsureLayout(t)
+		let lay = self.prog.layouts[layId]
+		let ordK = self.KindOf("Ordering")
+		let ordSz = self.SizeOfT("Ordering")
+		let f = box IrFunc{
+			name: fnName
+			linName: fnName
+			params: [
+				IrParam{
+					name: "a"
+					linType: t
+					kind: lay.kind
+					size: lay.size
+					isVar: false
+					slotId: -1
+				},
+				IrParam{
+					name: "b"
+					linType: t
+					kind: lay.kind
+					size: lay.size
+					isVar: false
+					slotId: -1
+				},
+			]
+			retKind: ordK
+			retType: "Ordering"
+			retSize: ordSz
+			slots: []
+			vregs: []
+			blocks: []
+			isNoGC: self.noRuntime || self.curNoGC
+			isNoReturn: false
+			isExport: false
+			isEntryMain: false
+			hasDefer: false
+			isVarArg: false
+			isBodyLowered: true
+		}
+		let fid = self.prog.funcs.Len()
+		self.prog.funcByName.Set(fnName, fid)
+		self.prog.funcs.Push(f)
+
+		let savedFunc = self.curFunc
+		let savedBlock = self.curBlockId
+		let savedLocals = self.locals
+		let savedSlots = self.localSlots
+		let savedVarParams = self.varParams
+		let savedMutLocals = self.mutLocals
+		let savedRet = self.curRetType
+		let savedLoops = self.loopStack
+		let savedHasDef = self.hasFuncDefer
+		let savedDefMark = self.funcDeferMarkReg
+
+		self.curFunc = f
+		self.curRetType = "Ordering"
+		self.locals = [:]
+		self.localSlots = [:]
+		self.varParams = []
+		self.mutLocals = []
+		self.loopStack = []
+		self.hasFuncDefer = false
+		self.funcDeferMarkReg = -1
+
+		let entryB = self.NewBlock("entry")
+		self.SwitchBlock(entryB)
+		let sa = self.NewSlot("a", t, false)
+		let sb = self.NewSlot("b", t, false)
+		f.params[0].slotId = sa
+		f.params[1].slotId = sb
+		let aa = self.NewVReg("*CVoid")
+		let ab = self.NewVReg("*CVoid")
+		self.Emit(IrInst.SlotAddr(aa, sa))
+		self.Emit(IrInst.SlotAddr(ab, sb))
+
+		if lay.isEnum && lay.hasBaseEnum {
+			let va = self.NewVReg(t)
+			let vb = self.NewVReg(t)
+			self.Emit(IrInst.Load(va, aa, 0, lay.kind, lay.size))
+			self.Emit(IrInst.Load(vb, ab, 0, lay.kind, lay.size))
+			let ltR = self.NewVReg("Bool")
+			let gtR = self.NewVReg("Bool")
+			self.Emit(IrInst.Cmp(ltR, "<", va, vb, lay.kind))
+			self.Emit(IrInst.Cmp(gtR, ">", va, vb, lay.kind))
+			let resOrd = self.EmitOrderingFromLtGt(ltR, gtR)
+			self.Terminate(IrTerm.Ret(true, resOrd))
+		} else if lay.isEnum && !lay.hasBaseEnum {
+			let ta = self.NewVReg("I32")
+			let tb = self.NewVReg("I32")
+			self.Emit(IrInst.Load(ta, aa, 0, .I32, 4))
+			self.Emit(IrInst.Load(tb, ab, 0, .I32, 4))
+			let ltR = self.NewVReg("Bool")
+			let gtR = self.NewVReg("Bool")
+			self.Emit(IrInst.Cmp(ltR, "<", ta, tb, .I32))
+			self.Emit(IrInst.Cmp(gtR, ">", ta, tb, .I32))
+			let tagOrd = self.EmitOrderingFromLtGt(ltR, gtR)
+			let sameTagB = self.NewBlock("cmp_same_tag")
+			self.EmitOrdFieldStep(tagOrd, sameTagB)
+			let eqRetB = self.NewBlock("cmp_enum_eq")
+			let tagVals: List[I64] = []
+			let armBlks: List[I64] = []
+			for v in lay.variants {
+				tagVals.Push(v.tagVal)
+				armBlks.Push(self.NewBlock("cmp_v_" + v.tagVal.ToString()))
+			}
+			self.Terminate(IrTerm.Switch(ta, tagVals, armBlks, eqRetB))
+			var vi = 0
+			for vi < lay.variants.Len() {
+				self.SwitchBlock(armBlks[vi])
+				for fl in lay.variants[vi].fields {
+					if fl.size == 0 {
+						continue
+					}
+					let fa = self.NewVReg(fl.linType)
+					let fb = self.NewVReg(fl.linType)
+					self.Emit(IrInst.Load(fa, aa, lay.payloadOffset + fl.offset, fl.kind, fl.size))
+					self.Emit(IrInst.Load(fb, ab, lay.payloadOffset + fl.offset, fl.kind, fl.size))
+					let ford = self.EmitValueCmp(fa, fb, fl.linType)
+					let nxtB = self.NewBlock("cmp_vf_nxt")
+					self.EmitOrdFieldStep(ford, nxtB)
+				}
+				self.Terminate(IrTerm.Br(eqRetB))
+				vi += 1
+			}
+			self.SwitchBlock(eqRetB)
+			let vEq = self.BuildEnumValue("Ordering", 1, [], [])
+			self.Terminate(IrTerm.Ret(true, vEq))
+		} else {
+			for fl in lay.fields {
+				if fl.size == 0 {
+					continue
+				}
+				let fa = self.NewVReg(fl.linType)
+				let fb = self.NewVReg(fl.linType)
+				self.Emit(IrInst.Load(fa, aa, fl.offset, fl.kind, fl.size))
+				self.Emit(IrInst.Load(fb, ab, fl.offset, fl.kind, fl.size))
+				let ford = self.EmitValueCmp(fa, fb, fl.linType)
+				let nxtB = self.NewBlock("cmp_f_nxt")
+				self.EmitOrdFieldStep(ford, nxtB)
+			}
+			let vEq = self.BuildEnumValue("Ordering", 1, [], [])
+			self.Terminate(IrTerm.Ret(true, vEq))
+		}
+
+		self.curFunc = savedFunc
+		self.curBlockId = savedBlock
+		self.locals = savedLocals
+		self.localSlots = savedSlots
+		self.varParams = savedVarParams
+		self.mutLocals = savedMutLocals
+		self.curRetType = savedRet
+		self.loopStack = savedLoops
+		self.hasFuncDefer = savedHasDef
+		self.funcDeferMarkReg = savedDefMark
+		fnName
+	}
+
+	fun TryEvalConstScalar(self, e: ^syntax.ExprNode) -> struct(Bool, I64) {
+		match (*e).kind {
+			.IntLit(s, _, typ) => {
+				if typ == "I128" || typ == "U128" {
+					return .(false, 0)
+				}
+				let .(lo, hi) = IrParseInt128Digits(s)
+				if hi != 0u64 {
+					return .(false, 0)
+				}
+				.(true, lo as I64)
+			}
+			.BoolLit(b) => .(true, if b { 1 } else { 0 })
+			.Call(_, _, _) => {
+				let pc = sem.ExtractBuildTargetParamCall(e)
+				if pc.0 == "ParamInt" && pc.1 != "" {
+					return .(true, sem.BuildParamIntValue(self.env.buildParams, pc.1))
+				}
+				if pc.0 == "ParamBool" && pc.1 != "" {
+					return .(true, if sem.BuildParamBoolValue(self.env.buildParams, pc.1) {
+						1
+					} else {
+						0
+					})
+				}
+				.(false, 0)
+			}
+			.Unary(op, sub) => {
+				let r = self.TryEvalConstScalar(sub)
+				if !r.0 {
+					return .(false, 0)
+				}
+				if op == "-" {
+					return .(true, -r.1)
+				}
+				if op == "~" {
+					return .(true, ~r.1)
+				}
+				.(false, 0)
+			}
+			.Cast(sub, tnode) => {
+				let dt = sem.TypeNodeToStr(tnode)
+				if dt == "F16" || dt == "F32" || dt == "F64" || dt == "I128" || dt == "U128" {
+					return .(false, 0)
+				}
+				self.TryEvalConstScalar(sub)
+			}
+			.Ident(nm) => {
+				if self.locals.Has(nm) && !self.env.localConstIntVals.Has(nm) {
+					return .(false, 0)
+				}
+				let ev = self.env.EvalConstI64Ast(e, [])
+				if ev.ok {
+					return .(true, ev.val)
+				}
+				.(false, 0)
+			}
+			.Field(lhs, _) => {
+				match (*lhs).kind {
+					.Ident(baseNm) => {
+						if self.locals.Has(baseNm) {
+							return .(false, 0)
+						}
+						let ev = self.env.EvalConstI64Ast(e, [])
+						if ev.ok {
+							return .(true, ev.val)
+						}
+						.(false, 0)
+					}
+					_ => .(false, 0)
+				}
+			}
+			_ => .(false, 0)
+		}
+	}
+
+	fun TryLowerReadOnlySeqBinding(
+		var self,
+		s: ^syntax.StmtNode,
+		stmts: List[^syntax.StmtNode],
+		nextIdx: I64,
+		hasTail: Bool,
+		tail: ^syntax.ExprNode,
+	) -> Bool {
+		match *s {
+			.Binding(isMut, name, hasType, tnode, val) => {
+				if isMut || name == "" || name == "_" {
+					return false
+				}
+				match (*val).kind {
+					.ListLit(elems) => {
+						if elems.Len() <= 0 || elems.Len() > 64 {
+							return false
+						}
+						var bt = ""
+						if hasType {
+							let rawBt = self.ResolveT(sem.TypeNodeToStr(tnode))
+							bt = self.ResolveT(self.env.ResolveBindingContainerType(rawBt, val, self.locals))
+						} else {
+							bt = self.InferT(val)
+						}
+						if !sem.IsListType(bt) {
+							return false
+						}
+						let elemT = self.ResolveT(sem.ListElemType(bt))
+						if !IrIsSimpleReadOnlyElemType(elemT) {
+							return false
+						}
+						if self.SizeOfT(elemT) * elems.Len() > 1024 {
+							return false
+						}
+						if !IrBlockRestOnlyReadOnlySeq(stmts, nextIdx, hasTail, tail, name) {
+							return false
+						}
+						let sliceT = "Slice[" + elemT + "]"
+						let vr = self.LowerSeqLit(elems, sliceT)
+						if self.IsCurTerminated() {
+							return true
+						}
+						let sid = self.NewSlot(name, sliceT, false)
+						let lay = self.prog.layouts[self.EnsureLayout(sliceT)]
+						if lay.size > 0 && vr >= 0 {
+							let addr = self.NewVReg("*CVoid")
+							self.Emit(IrInst.SlotAddr(addr, sid))
+							self.Emit(IrInst.Store(addr, 0, vr, lay.kind, lay.size))
+						}
+						self.locals.Set(name, sliceT)
+						self.localSlots.Set(name, sid)
+						return true
+					}
+					_ => false
+				}
+			}
+			_ => false
+		}
+	}
+}
+
+fun IrIsSimpleReadOnlyElemType(elemT: String) -> Bool {
+	sem.IsIntType(elemT) || sem.IsFloatType(elemT) || elemT == "Bool" || elemT == "Char" ||
+		elemT == "String" || sem.IsRefType(elemT) || sem.IsPtrType(elemT)
+}
+
+fun IrPatternBindsName(pat: ^syntax.PatternNode, name: String) -> Bool {
+	match *pat {
+		.Wildcard => false
+		.Lit(_) => false
+		.Ident(nm) => nm == name
+		.Variant(_, _, subPats) => {
+			for sp in subPats {
+				if IrPatternBindsName(sp, name) {
+					return true
+				}
+			}
+			false
+		}
+		.VariantNamed(_, _, _, subPats) => {
+			for sp in subPats {
+				if IrPatternBindsName(sp, name) {
+					return true
+				}
+			}
+			false
+		}
+		.Tuple(subPats, _) => {
+			for sp in subPats {
+				if IrPatternBindsName(sp, name) {
+					return true
+				}
+			}
+			false
+		}
+		.Struct(_, subPats, _) => {
+			for sp in subPats {
+				if IrPatternBindsName(sp, name) {
+					return true
+				}
+			}
+			false
+		}
+		.Seq(subPats, hasRest, restNm) => {
+			if hasRest && restNm == name {
+				return true
+			}
+			for sp in subPats {
+				if IrPatternBindsName(sp, name) {
+					return true
+				}
+			}
+			false
+		}
+		.Or(subPats) => {
+			for sp in subPats {
+				if IrPatternBindsName(sp, name) {
+					return true
+				}
+			}
+			false
+		}
+	}
+}
+
+fun IrExprContainsIdent(e: ^syntax.ExprNode, name: String) -> Bool {
+	match (*e).kind {
+		.Ident(nm) => nm == name
+		.IntLit(_, _, _) => false
+		.FloatLit(_, _, _) => false
+		.StrLit(_) => false
+		.ByteLit(_, _) => false
+		.ByteStrLit(_, _) => false
+		.CharLit(_) => false
+		.BoolLit(_) => false
+		.Break(_) => false
+		.Continue(_) => false
+		.StrInterp(_, es) => {
+			for ex in es {
+				if IrExprContainsIdent(ex, name) {
+					return true
+				}
+			}
+			false
+		}
+		.Unary(_, sub) => IrExprContainsIdent(sub, name)
+		.Binary(_, l, r) => IrExprContainsIdent(l, name) || IrExprContainsIdent(r, name)
+		.Cast(sub, _) => IrExprContainsIdent(sub, name)
+		.Field(sub, _) => IrExprContainsIdent(sub, name)
+		.OptField(sub, _) => IrExprContainsIdent(sub, name)
+		.GenericRef(sub, _) => IrExprContainsIdent(sub, name)
+		.Index(b, i) => IrExprContainsIdent(b, name) || IrExprContainsIdent(i, name)
+		.OptIndex(b, i) => IrExprContainsIdent(b, name) || IrExprContainsIdent(i, name)
+		.Slice(b, hs, s, he, en, _) => IrExprContainsIdent(b, name) || (hs && IrExprContainsIdent(s, name)) ||
+			(he && IrExprContainsIdent(en, name))
+		.OptSlice(b, hs, s, he, en, _) => IrExprContainsIdent(b, name) || (hs && IrExprContainsIdent(s, name)) ||
+			(he && IrExprContainsIdent(en, name))
+		.NullCoalesce(l, r) => IrExprContainsIdent(l, name) || IrExprContainsIdent(r, name)
+		.Try(sub) => IrExprContainsIdent(sub, name)
+		.Return(hv, sub) => hv && IrExprContainsIdent(sub, name)
+		.Call(cal, _, args) => {
+			if IrExprContainsIdent(cal, name) {
+				return true
+			}
+			for a in args {
+				if IrExprContainsIdent(a, name) {
+					return true
+				}
+			}
+			false
+		}
+		.StructLit(_, _, inits) => {
+			for fi in inits {
+				if IrExprContainsIdent(fi.value, name) {
+					return true
+				}
+			}
+			false
+		}
+		.VariantStructLit(_, _, _, inits) => {
+			for fi in inits {
+				if IrExprContainsIdent(fi.value, name) {
+					return true
+				}
+			}
+			false
+		}
+		.ImplicitVariant(_, args, inits, _) => {
+			for a in args {
+				if IrExprContainsIdent(a, name) {
+					return true
+				}
+			}
+			for fi in inits {
+				if IrExprContainsIdent(fi.value, name) {
+					return true
+				}
+			}
+			false
+		}
+		.AnonStructLit(_, args, inits) => {
+			for a in args {
+				if IrExprContainsIdent(a, name) {
+					return true
+				}
+			}
+			for fi in inits {
+				if IrExprContainsIdent(fi.value, name) {
+					return true
+				}
+			}
+			false
+		}
+		.ListLit(es) => {
+			for ex in es {
+				if IrExprContainsIdent(ex, name) {
+					return true
+				}
+			}
+			false
+		}
+		.MapLit(ks, vs) => {
+			for k in ks {
+				if IrExprContainsIdent(k, name) {
+					return true
+				}
+			}
+			for v in vs {
+				if IrExprContainsIdent(v, name) {
+					return true
+				}
+			}
+			false
+		}
+		.Block(stmts, htail, tail) => {
+			for st in stmts {
+				if IrStmtContainsIdent(st, name) {
+					return true
+				}
+			}
+			htail && IrExprContainsIdent(tail, name)
+		}
+		.If(c, tb, he, eb) => IrExprContainsIdent(c, name) || IrExprContainsIdent(tb, name) ||
+			(he && IrExprContainsIdent(eb, name))
+		.IfLet(_, sc, tb, he, eb) => IrExprContainsIdent(sc, name) || IrExprContainsIdent(tb, name) ||
+			(he && IrExprContainsIdent(eb, name))
+		.For(_, _, _, hi, ie, hc, ce, body) => (hi && IrExprContainsIdent(ie, name)) || (hc && IrExprContainsIdent(ce, name)) ||
+			IrExprContainsIdent(body, name)
+		.ForLet(_, _, sc, body) => IrExprContainsIdent(sc, name) || IrExprContainsIdent(body, name)
+		.Match(sc, arms) => {
+			if IrExprContainsIdent(sc, name) {
+				return true
+			}
+			for arm in arms {
+				if arm.hasGuard && IrExprContainsIdent(arm.guard, name) {
+					return true
+				}
+				if IrExprContainsIdent(arm.body, name) {
+					return true
+				}
+			}
+			false
+		}
+		.Select(arms) => {
+			for arm in arms {
+				if IrExprContainsIdent(arm.chan, name) {
+					return true
+				}
+				if arm.hasVal && IrExprContainsIdent(arm.val, name) {
+					return true
+				}
+				if arm.hasGuard && IrExprContainsIdent(arm.guard, name) {
+					return true
+				}
+				if IrExprContainsIdent(arm.body, name) {
+					return true
+				}
+			}
+			false
+		}
+		.Lambda(params, body) => {
+			for p in params {
+				if p.name == name {
+					return false
+				}
+			}
+			IrExprContainsIdent(body, name)
+		}
+		.Unsafe(sub) => IrExprContainsIdent(sub, name)
+		.Asm(_, operands, _, _, _) => {
+			for op in operands {
+				if op.name == name {
+					return true
+				}
+			}
+			false
+		}
+		.Pin(targets, blk) => {
+			for t in targets {
+				if IrExprContainsIdent(t, name) {
+					return true
+				}
+			}
+			IrExprContainsIdent(blk, name)
+		}
+		.Panic(sub) => IrExprContainsIdent(sub, name)
+		.Recover(sub) => IrExprContainsIdent(sub, name)
+		.Spawn(sub) => IrExprContainsIdent(sub, name)
+		.VarArg(sub) => IrExprContainsIdent(sub, name)
+		.Spread(sub) => IrExprContainsIdent(sub, name)
+	}
+}
+
+fun IrStmtContainsIdent(s: ^syntax.StmtNode, name: String) -> Bool {
+	match *s {
+		.LineMark(_, _) => false
+		.Break(_) => false
+		.Continue(_) => false
+		.Binding(_, _, _, _, val) => IrExprContainsIdent(val, name)
+		.Destruct(_, val) => IrExprContainsIdent(val, name)
+		.Const(_, _, _, val) => IrExprContainsIdent(val, name)
+		.Discard(ex) => IrExprContainsIdent(ex, name)
+		.Assign(_, l, r) => IrExprContainsIdent(l, name) || IrExprContainsIdent(r, name)
+		.Return(hv, val) => hv && IrExprContainsIdent(val, name)
+		.Defer(ex) => IrExprContainsIdent(ex, name)
+		.Expr(ex) => IrExprContainsIdent(ex, name)
+	}
+}
+
+fun IrIsIdentNamed(e: ^syntax.ExprNode, name: String) -> Bool {
+	match (*e).kind {
+		.Ident(nm) => nm == name
+		_ => false
+	}
+}
+
+fun IrExprOnlyReadOnlySeq(e: ^syntax.ExprNode, name: String) -> Bool {
+	match (*e).kind {
+		.Ident(nm) => nm != name
+		.IntLit(_, _, _) => true
+		.FloatLit(_, _, _) => true
+		.StrLit(_) => true
+		.ByteLit(_, _) => true
+		.ByteStrLit(_, _) => true
+		.CharLit(_) => true
+		.BoolLit(_) => true
+		.Break(_) => true
+		.Continue(_) => true
+		.Index(base, idx) => {
+			if IrIsIdentNamed(base, name) {
+				return IrExprOnlyReadOnlySeq(idx, name)
+			}
+			IrExprOnlyReadOnlySeq(base, name) && IrExprOnlyReadOnlySeq(idx, name)
+		}
+		.Call(callee, _, args) => {
+			var isAllowedMethod = false
+			match (*callee).kind {
+				.Field(recv, mname) => {
+					if IrIsIdentNamed(recv, name) {
+						if (mname == "Len" && args.Len() == 0) || (mname == "Get" && args.Len() == 1) {
+							isAllowedMethod = true
+						} else {
+							return false
+						}
+					}
+				}
+				_ => {}
+			}
+			if !isAllowedMethod && !IrExprOnlyReadOnlySeq(callee, name) {
+				return false
+			}
+			for a in args {
+				if !IrExprOnlyReadOnlySeq(a, name) {
+					return false
+				}
+			}
+			true
+		}
+		.For(_, vname, valName, hasIter, iterExpr, hasCond, condExpr, body) => {
+			if hasIter && !IrIsIdentNamed(iterExpr, name) {
+				if !IrExprOnlyReadOnlySeq(iterExpr, name) {
+					return false
+				}
+			}
+			if hasCond && !IrExprOnlyReadOnlySeq(condExpr, name) {
+				return false
+			}
+			if vname == name || valName == name {
+				return true
+			}
+			IrExprOnlyReadOnlySeq(body, name)
+		}
+		.Unary(op, sub) => {
+			if op == "&" && IrExprContainsIdent(sub, name) {
+				return false
+			}
+			IrExprOnlyReadOnlySeq(sub, name)
+		}
+		.VarArg(sub) => !IrExprContainsIdent(sub, name)
+		.Lambda(params, body) => {
+			for p in params {
+				if p.name == name {
+					return true
+				}
+			}
+			!IrExprContainsIdent(body, name)
+		}
+		.Spawn(blk) => !IrExprContainsIdent(blk, name)
+		.StrInterp(_, es) => {
+			for ex in es {
+				if !IrExprOnlyReadOnlySeq(ex, name) {
+					return false
+				}
+			}
+			true
+		}
+		.Binary(_, l, r) => IrExprOnlyReadOnlySeq(l, name) && IrExprOnlyReadOnlySeq(r, name)
+		.Cast(sub, _) => IrExprOnlyReadOnlySeq(sub, name)
+		.Field(sub, _) => IrExprOnlyReadOnlySeq(sub, name)
+		.OptField(sub, _) => IrExprOnlyReadOnlySeq(sub, name)
+		.GenericRef(sub, _) => IrExprOnlyReadOnlySeq(sub, name)
+		.OptIndex(b, i) => IrExprOnlyReadOnlySeq(b, name) && IrExprOnlyReadOnlySeq(i, name)
+		.Slice(b, hs, s, he, en, _) => IrExprOnlyReadOnlySeq(b, name) && (!hs || IrExprOnlyReadOnlySeq(s, name)) &&
+			(!he || IrExprOnlyReadOnlySeq(en, name))
+		.OptSlice(b, hs, s, he, en, _) => IrExprOnlyReadOnlySeq(b, name) && (!hs || IrExprOnlyReadOnlySeq(s, name)) &&
+			(!he || IrExprOnlyReadOnlySeq(en, name))
+		.NullCoalesce(l, r) => IrExprOnlyReadOnlySeq(l, name) && IrExprOnlyReadOnlySeq(r, name)
+		.Try(sub) => IrExprOnlyReadOnlySeq(sub, name)
+		.Return(hv, sub) => !hv || IrExprOnlyReadOnlySeq(sub, name)
+		.StructLit(_, _, inits) => {
+			for fi in inits {
+				if !IrExprOnlyReadOnlySeq(fi.value, name) {
+					return false
+				}
+			}
+			true
+		}
+		.VariantStructLit(_, _, _, inits) => {
+			for fi in inits {
+				if !IrExprOnlyReadOnlySeq(fi.value, name) {
+					return false
+				}
+			}
+			true
+		}
+		.ImplicitVariant(_, args, inits, _) => {
+			for a in args {
+				if !IrExprOnlyReadOnlySeq(a, name) {
+					return false
+				}
+			}
+			for fi in inits {
+				if !IrExprOnlyReadOnlySeq(fi.value, name) {
+					return false
+				}
+			}
+			true
+		}
+		.AnonStructLit(_, args, inits) => {
+			for a in args {
+				if !IrExprOnlyReadOnlySeq(a, name) {
+					return false
+				}
+			}
+			for fi in inits {
+				if !IrExprOnlyReadOnlySeq(fi.value, name) {
+					return false
+				}
+			}
+			true
+		}
+		.ListLit(es) => {
+			for ex in es {
+				if !IrExprOnlyReadOnlySeq(ex, name) {
+					return false
+				}
+			}
+			true
+		}
+		.MapLit(ks, vs) => {
+			for k in ks {
+				if !IrExprOnlyReadOnlySeq(k, name) {
+					return false
+				}
+			}
+			for v in vs {
+				if !IrExprOnlyReadOnlySeq(v, name) {
+					return false
+				}
+			}
+			true
+		}
+		.Block(bstmts, htail, btail) => IrBlockRestOnlyReadOnlySeq(bstmts, 0, htail, btail, name)
+		.If(c, tb, he, eb) => IrExprOnlyReadOnlySeq(c, name) && IrExprOnlyReadOnlySeq(tb, name) &&
+			(!he || IrExprOnlyReadOnlySeq(eb, name))
+		.IfLet(pat, sc, tb, he, eb) => {
+			if !IrExprOnlyReadOnlySeq(sc, name) {
+				return false
+			}
+			if !IrPatternBindsName(pat, name) && !IrExprOnlyReadOnlySeq(tb, name) {
+				return false
+			}
+			!he || IrExprOnlyReadOnlySeq(eb, name)
+		}
+		.ForLet(_, pat, sc, body) => {
+			if !IrExprOnlyReadOnlySeq(sc, name) {
+				return false
+			}
+			IrPatternBindsName(pat, name) || IrExprOnlyReadOnlySeq(body, name)
+		}
+		.Match(sc, arms) => {
+			if !IrExprOnlyReadOnlySeq(sc, name) {
+				return false
+			}
+			for arm in arms {
+				if IrPatternBindsName(arm.pat, name) {
+					continue
+				}
+				if arm.hasGuard && !IrExprOnlyReadOnlySeq(arm.guard, name) {
+					return false
+				}
+				if !IrExprOnlyReadOnlySeq(arm.body, name) {
+					return false
+				}
+			}
+			true
+		}
+		.Select(arms) => {
+			for arm in arms {
+				if !IrExprOnlyReadOnlySeq(arm.chan, name) {
+					return false
+				}
+				if arm.hasVal && !IrExprOnlyReadOnlySeq(arm.val, name) {
+					return false
+				}
+				if IrPatternBindsName(arm.pat, name) {
+					continue
+				}
+				if arm.hasGuard && !IrExprOnlyReadOnlySeq(arm.guard, name) {
+					return false
+				}
+				if !IrExprOnlyReadOnlySeq(arm.body, name) {
+					return false
+				}
+			}
+			true
+		}
+		.Unsafe(sub) => IrExprOnlyReadOnlySeq(sub, name)
+		.Asm(_, _, _, _, _) => true
+		.Pin(targets, blk) => {
+			for t in targets {
+				if !IrExprOnlyReadOnlySeq(t, name) {
+					return false
+				}
+			}
+			IrExprOnlyReadOnlySeq(blk, name)
+		}
+		.Panic(sub) => IrExprOnlyReadOnlySeq(sub, name)
+		.Recover(sub) => IrExprOnlyReadOnlySeq(sub, name)
+		.Spread(sub) => IrExprOnlyReadOnlySeq(sub, name)
+	}
+}
+
+fun IrStmtOnlyReadOnlySeq(s: ^syntax.StmtNode, name: String) -> struct(Bool, Bool) {
+	match *s {
+		.LineMark(_, _) => .(true, false)
+		.Break(_) => .(true, false)
+		.Continue(_) => .(true, false)
+		.Binding(_, bname, _, _, val) => {
+			if !IrExprOnlyReadOnlySeq(val, name) {
+				return .(false, false)
+			}
+			.(true, bname == name)
+		}
+		.Const(cname, _, _, val) => {
+			if !IrExprOnlyReadOnlySeq(val, name) {
+				return .(false, false)
+			}
+			.(true, cname == name)
+		}
+		.Destruct(pat, val) => {
+			if !IrExprOnlyReadOnlySeq(val, name) {
+				return .(false, false)
+			}
+			.(true, IrPatternBindsName(pat, name))
+		}
+		.Discard(ex) => .(IrExprOnlyReadOnlySeq(ex, name), false)
+		.Assign(_, lhs, rhs) => {
+			if IrExprContainsIdent(lhs, name) {
+				return .(false, false)
+			}
+			.(IrExprOnlyReadOnlySeq(rhs, name), false)
+		}
+		.Return(hv, val) => .(if hv {
+			IrExprOnlyReadOnlySeq(val, name)
+		} else {
+			true
+		}, false)
+		.Defer(ex) => .(IrExprOnlyReadOnlySeq(ex, name), false)
+		.Expr(ex) => .(IrExprOnlyReadOnlySeq(ex, name), false)
+	}
+}
+
+fun IrBlockRestOnlyReadOnlySeq(
+	stmts: List[^syntax.StmtNode],
+	startIdx: I64,
+	hasTail: Bool,
+	tail: ^syntax.ExprNode,
+	name: String,
+) -> Bool {
+	var i = startIdx
+	for i < stmts.Len() {
+		let r = IrStmtOnlyReadOnlySeq(stmts[i], name)
+		if !r.0 {
+			return false
+		}
+		if r.1 {
+			return true
+		}
+		i += 1
+	}
+	if hasTail {
+		return IrExprOnlyReadOnlySeq(tail, name)
+	}
+	true
+}

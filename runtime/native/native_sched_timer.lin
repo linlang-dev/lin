@@ -1,0 +1,1114 @@
+const WAIT_SLOT_OPEN: I64 = 0
+
+const WAIT_SLOT_WAITING: I64 = 1
+
+const WAIT_SLOT_READY: I64 = 2
+
+@ReprC
+struct NatWaitSlot {
+	pub state: I64
+	pub lock: I64
+	pub coro: ?*RtNatCoro
+}
+
+@ReprC
+struct NatTimerNode {
+	pub deadlineNs: I64
+	pub slot: *NatWaitSlot
+	pub heapIdx: I64
+	pub cancelled: I64
+}
+
+unsafe var gTimerLock: I64 = 0
+
+unsafe var gTimerHeap: ?**NatTimerNode = .None
+
+unsafe var gTimerLen: I64 = 0
+
+unsafe var gTimerCap: I64 = 0
+
+unsafe var gTimerNextDeadline: I64 = 0
+
+@NoGC
+fun NatWaitSlotInit(slot: *NatWaitSlot) {
+	unsafe {
+		(*slot).state = WAIT_SLOT_OPEN
+		(*slot).lock = 0
+		(*slot).coro = .None
+	}
+}
+
+@NoGC
+fun NatWaitSlotReset(slot: *NatWaitSlot) {
+	unsafe {
+		RtLock(&(*slot).lock, RANK_WAIT_SLOT)
+		LinNatAtomicStoreI64(&(*slot).state, WAIT_SLOT_OPEN)
+		(*slot).coro = .None
+		RtUnlock(&(*slot).lock)
+	}
+}
+
+@NoGC
+fun CanParkAsCoro() -> Bool {
+	unsafe {
+		if LinNatAtomicLoadI64(&gSchedInited) == 0 {
+			return false
+		}
+		match gTlsCurWorker {
+			.Some(_) => true
+			.None => false
+		}
+	}
+}
+
+@NoGC
+fun YieldWaitForExternalThread(lockPtr: *I64, rank: I64) {
+	unsafe {
+		RtUnlock(lockPtr)
+		if gTlsIsGcWorker == 0 && LinNatAtomicLoadI64(&gStwRequested) != 0 {
+			LinNatSafepointPoll()
+		}
+		NatOsYield()
+		RtLock(lockPtr, rank)
+	}
+}
+
+@NoGC
+fun NatWaitSlotWait(slot: *NatWaitSlot) {
+	unsafe {
+		// Always acquire slot->lock before returning so a concurrent NatWaitSlotWake
+		// has finished writing slot->coro and releasing slot->lock before stack `slot` is popped.
+		RtLock(&(*slot).lock, RANK_WAIT_SLOT)
+		for LinNatAtomicLoadI64(&(*slot).state) != WAIT_SLOT_READY {
+			if !CanParkAsCoro() {
+				YieldWaitForExternalThread(&(*slot).lock, RANK_WAIT_SLOT)
+				continue
+			}
+			(*slot).coro = .Some(CurCoro())
+			LinNatAtomicStoreI64(&(*slot).state, WAIT_SLOT_WAITING)
+			NatParkOnLock(.Some(&(*slot).lock), CORO_WAITING)
+			return
+		}
+		RtUnlock(&(*slot).lock)
+	}
+}
+
+@NoGC
+fun NatWaitSlotTakeWaiter(slot: *NatWaitSlot) -> ?*RtNatCoro {
+	unsafe {
+		RtLock(&(*slot).lock, RANK_WAIT_SLOT)
+		let prev = LinNatAtomicLoadI64(&(*slot).state)
+		if prev == WAIT_SLOT_READY {
+			RtUnlock(&(*slot).lock)
+			return .None
+		}
+		LinNatAtomicStoreI64(&(*slot).state, WAIT_SLOT_READY)
+		let g = (*slot).coro
+		(*slot).coro = .None
+		RtUnlock(&(*slot).lock)
+		if prev == WAIT_SLOT_WAITING { g } else { .None }
+	}
+}
+
+@NoGC
+fun NatWaitSlotWake(slot: *NatWaitSlot) -> Bool {
+	unsafe {
+		RtLock(&(*slot).lock, RANK_WAIT_SLOT)
+		let prev = LinNatAtomicLoadI64(&(*slot).state)
+		if prev == WAIT_SLOT_READY {
+			RtUnlock(&(*slot).lock)
+			return false
+		}
+		LinNatAtomicStoreI64(&(*slot).state, WAIT_SLOT_READY)
+		let gOpt = (*slot).coro
+		(*slot).coro = .None
+		RtUnlock(&(*slot).lock)
+		if prev == WAIT_SLOT_WAITING {
+			if let .Some(g) = gOpt {
+				EnqueueCoro(g)
+			}
+		}
+		true
+	}
+}
+
+@NoGC
+fun TimerHeapSwap(a: I64, b: I64) {
+	unsafe {
+		if let .Some(h) = gTimerHeap {
+			let na = *(h + a)
+			let nb = *(h + b)
+			*(h + a) = nb
+			*(h + b) = na
+			(*nb).heapIdx = a
+			(*na).heapIdx = b
+		}
+	}
+}
+
+@NoGC
+fun TimerHeapSiftUp(idxIn: I64) {
+	unsafe {
+		let h = match gTimerHeap {
+			.Some(p) => p
+			.None => return
+		}
+		var idx = idxIn
+		for idx > 0 {
+			let parent = (idx - 1) / 2
+			let cur = *(h + idx)
+			let par = *(h + parent)
+			if (*cur).deadlineNs >= (*par).deadlineNs {
+				break
+			}
+			TimerHeapSwap(idx, parent)
+			idx = parent
+		}
+	}
+}
+
+@NoGC
+fun TimerHeapSiftDown(idxIn: I64) {
+	unsafe {
+		let h = match gTimerHeap {
+			.Some(p) => p
+			.None => return
+		}
+		var idx = idxIn
+		for true {
+			let l = idx * 2 + 1
+			let r = l + 1
+			var smallest = idx
+			if l < gTimerLen {
+				let nl = *(h + l)
+				let ns = *(h + smallest)
+				if (*nl).deadlineNs < (*ns).deadlineNs {
+					smallest = l
+				}
+			}
+			if r < gTimerLen {
+				let nr = *(h + r)
+				let ns = *(h + smallest)
+				if (*nr).deadlineNs < (*ns).deadlineNs {
+					smallest = r
+				}
+			}
+			if smallest == idx {
+				break
+			}
+			TimerHeapSwap(idx, smallest)
+			idx = smallest
+		}
+	}
+}
+
+@NoGC
+fun TimerUpdateNextDeadlineLocked() {
+	unsafe {
+		if gTimerLen == 0 {
+			LinNatAtomicStoreI64(&gTimerNextDeadline, 0)
+		} else if let .Some(h) = gTimerHeap {
+			let top = *h
+			LinNatAtomicStoreI64(&gTimerNextDeadline, (*top).deadlineNs)
+		}
+	}
+}
+
+@NoGC
+fun TimerPush(node: *NatTimerNode) {
+	unsafe {
+		RtLock(&gTimerLock, RANK_TIMER)
+		let prevNext = LinNatAtomicLoadI64(&gTimerNextDeadline)
+		if gTimerLen >= gTimerCap {
+			let newCap = if gTimerCap == 0 { 64 } else { gTimerCap * 2 }
+			let bytes = (newCap * 8) as CSize
+			let prev: ?*CVoid = match gTimerHeap {
+				.Some(p) => .Some(p as *CVoid)
+				.None => .None
+			}
+			let nb = match c_realloc(prev, bytes) {
+				.Some(p) => p as **NatTimerNode
+				.None => c_abort()
+			}
+			gTimerHeap = .Some(nb)
+			gTimerCap = newCap
+		}
+		if let .Some(h) = gTimerHeap {
+			let idx = gTimerLen
+			gTimerLen += 1
+			*(h + idx) = node
+			(*node).heapIdx = idx
+			TimerHeapSiftUp(idx)
+			TimerUpdateNextDeadlineLocked()
+		}
+		let needWake = prevNext == 0 || (*node).deadlineNs < prevNext
+		RtUnlock(&gTimerLock)
+		if needWake {
+			WakeIdleWorker()
+		}
+	}
+}
+
+@NoGC
+fun TimerCancel(node: *NatTimerNode) {
+	unsafe {
+		LinNatAtomicStoreI64(&(*node).cancelled, 1)
+		RtLock(&gTimerLock, RANK_TIMER)
+		let idx = (*node).heapIdx
+		if idx >= 0 && idx < gTimerLen {
+			let last = gTimerLen - 1
+			gTimerLen = last
+			(*node).heapIdx = -1
+			if idx != last {
+				if let .Some(h) = gTimerHeap {
+					let moved = *(h + last)
+					*(h + idx) = moved
+					(*moved).heapIdx = idx
+					TimerHeapSiftUp(idx)
+					TimerHeapSiftDown((*moved).heapIdx)
+				}
+			}
+			TimerUpdateNextDeadlineLocked()
+		}
+		RtUnlock(&gTimerLock)
+	}
+}
+
+@NoGC
+fun PollExpiredTimers() -> I64 {
+	unsafe {
+		let nextDl = LinNatAtomicLoadI64(&gTimerNextDeadline)
+		if nextDl == 0 {
+			return -1
+		}
+		let now = LinOsNowNanos()
+		if now < nextDl {
+			return nextDl - now
+		}
+		var wakeCoros: Array[*RtNatCoro, 64] = Array.Zero()
+		var nWake: I64 = 0
+		var remNs: I64 = -1
+		RtLock(&gTimerLock, RANK_TIMER)
+		if let .Some(h) = gTimerHeap {
+			for gTimerLen > 0 && nWake < 64 {
+				let top = *h
+				if LinNatAtomicLoadI64(&(*top).cancelled) != 0 || (*top).deadlineNs <= now {
+					let last = gTimerLen - 1
+					gTimerLen = last
+					(*top).heapIdx = -1
+					if last > 0 {
+						let moved = *(h + last)
+						*h = moved
+						(*moved).heapIdx = 0
+						TimerHeapSiftDown(0)
+					}
+					if LinNatAtomicLoadI64(&(*top).cancelled) == 0 && !((*top).slot as I64 == 0) {
+						// Take waiter while holding gTimerLock so TimerCancel cannot return
+						// and destroy stack-allocated `slot` before we finish touching it.
+						if let .Some(g) = NatWaitSlotTakeWaiter((*top).slot) {
+							wakeCoros[nWake] = g
+							nWake += 1
+						}
+					}
+				} else {
+					remNs = (*top).deadlineNs - now
+					break
+				}
+			}
+			if gTimerLen > 0 && remNs < 0 {
+				let top2 = *h
+				remNs = if (*top2).deadlineNs > now {
+					(*top2).deadlineNs - now
+				} else {
+					0
+				}
+			}
+		}
+		TimerUpdateNextDeadlineLocked()
+		RtUnlock(&gTimerLock)
+		var wi: I64 = 0
+		for wi < nWake {
+			EnqueueCoro(wakeCoros[wi])
+			wi += 1
+		}
+		if nWake > 0 {
+			return 0
+		}
+		remNs
+	}
+}
+
+@NoGC
+@Export("lin_sched_yield")
+pub fun LinSchedYield() {
+	unsafe {
+		if LinNatAtomicLoadI64(&gSchedInited) != 0 {
+			if let .Some(_) = gTlsCurWorker {
+				NatParkOnLock(.None, CORO_RUNNABLE)
+				return
+			}
+		}
+		if gTlsIsGcWorker == 0 && LinNatAtomicLoadI64(&gStwRequested) != 0 {
+			LinNatSafepointPoll()
+		}
+		NatOsYield()
+	}
+}
+
+@NoGC
+@Export("lin_sched_sleep_ns")
+pub fun LinSchedSleepNs(ns: I64) {
+	if ns <= 0 {
+		LinSchedYield()
+		return
+	}
+	unsafe {
+		let hasWorker = match gTlsCurWorker {
+			.Some(_) => true
+			.None => false
+		}
+		if !hasWorker || LinNatAtomicLoadI64(&gSchedInited) == 0 {
+			NatOsSleepNsFallback(ns)
+			return
+		}
+		var slot = NatWaitSlot{ state: WAIT_SLOT_OPEN; lock: 0; coro: .None }
+		var node = NatTimerNode{
+			deadlineNs: LinOsNowNanos() + ns
+			slot: &slot
+			heapIdx: -1
+			cancelled: 0
+		}
+		TimerPush(&node)
+		NatWaitSlotWait(&slot)
+		TimerCancel(&node)
+	}
+}
+
+@NoGC
+@Export("lin_wait_slot_new")
+pub fun LinWaitSlotNew() -> *CVoid {
+	unsafe {
+		let p = c_calloc(1 as CSize, SizeOf[NatWaitSlot]() as CSize) as *NatWaitSlot
+		if p as I64 == 0 {
+			c_abort()
+		}
+		NatWaitSlotInit(p)
+		p as *CVoid
+	}
+}
+
+@NoGC
+@Export("lin_wait_slot_free")
+pub fun LinWaitSlotFree(p: *CVoid) {
+	if unsafe !(p as I64 == 0) {
+		unsafe {
+			c_free(p)
+		}
+	}
+}
+
+@NoGC
+@Export("lin_wait_slot_reset")
+pub fun LinWaitSlotReset(p: *CVoid) {
+	if unsafe !(p as I64 == 0) {
+		unsafe {
+			NatWaitSlotReset(p as *NatWaitSlot)
+		}
+	}
+}
+
+@NoGC
+@Export("lin_wait_slot_wait")
+pub fun LinWaitSlotWait(p: *CVoid) {
+	if unsafe !(p as I64 == 0) {
+		unsafe {
+			NatWaitSlotWait(p as *NatWaitSlot)
+		}
+	}
+}
+
+@NoGC
+@Export("lin_wait_slot_wake")
+pub fun LinWaitSlotWake(p: *CVoid) -> Bool {
+	if unsafe (p as I64 == 0) {
+		return false
+	}
+	unsafe {
+		NatWaitSlotWake(p as *NatWaitSlot)
+	}
+}
+
+@NoGC
+fun FindRunnableCoro(m: *RtNatWorker) -> ?*RtNatCoro {
+	unsafe {
+		if let .Some(rn) = (*m).runnext {
+			(*m).runnext = .None
+			return .Some(rn)
+		}
+		if (*m).id == 0 {
+			if let .Some(mg) = PopGlobalRunQ(true) {
+				return .Some(mg)
+			}
+		}
+		if (*m).runqIdx < 0 {
+			let rq = AcquireFreeRunQ((*m).id)
+			if rq >= 0 {
+				(*m).runqIdx = rq
+				SchedSyncTlsP(m)
+			}
+		}
+		if (*m).runqIdx >= 0 {
+			if let .Some(lg) = PopLocalRunQ((*m).runqIdx) {
+				return .Some(lg)
+			}
+		}
+		if let .Some(gg) = PopGlobalRunQ(false) {
+			return .Some(gg)
+		}
+		let stealFrom = if (*m).runqIdx >= 0 { (*m).runqIdx } else { 0 }
+		StealFromOtherRunQ(stealFrom)
+	}
+}
+
+@NoGC
+fun WorkerUnparkSelf(m: *RtNatWorker) {
+	unsafe {
+		if LinNatAtomicCasI64(&(*m).isParked, 1, 0) {
+			_ = SchedAtomicAddI64(&gParkedWorkers, -1)
+		}
+	}
+}
+
+@NoGC
+fun WorkerLoop(m: *RtNatWorker) {
+	unsafe {
+		var schedTick: I64 = 0
+		for true {
+			SchedFinalizePending(m)
+			if LinNatAtomicLoadI64(&gSchedShutdown) != 0 && (*m).id != 0 {
+				return
+			}
+			LinNatSafepointPoll()
+			schedTick += 1
+			if (schedTick & 15) == 0 {
+				_ = PollExpiredTimers()
+			}
+			if let .Some(g) = FindRunnableCoro(m) {
+				(*m).curCoro = .Some(g)
+				gTlsCurCoro = .Some(g)
+				LinNatAtomicStoreI64(&(*g).status, CORO_RUNNING)
+				NatSetRecoverTop((*g).recoverTop)
+				LinRtGcInhibitSet((*g).gcInhibit)
+				RestoreCoroUserTls(g)
+				LinNatCtxSwitch(&(*m).schedCtx as *U64, &(*g).ctx as *U64)
+				continue
+			}
+			// Non-blocking netpoll check before spinning/parking to keep TCP/RPC RTT minimal.
+			if LinNatAtomicLoadI64(&gNetpollActive) != 0 &&
+					LinNatAtomicLoadI64(&gStwRequested) == 0 && WorkerTryNetpollNonBlocking() {
+				continue
+			}
+			// Brief adaptive spin (bounded to at most max(2, gNumRunQs/2) workers) to catch
+			// imminent channel/RPC handoffs without paying OS kernel park/unpark latency.
+			let maxSpin = if gNumRunQs / 2 > 2 { gNumRunQs / 2 } else { 2 }
+			if LinNatAtomicLoadI64(&gSpinningWorkers) < maxSpin && LinNatAtomicLoadI64(&gStwRequested) == 0 {
+				_ = SchedAtomicAddI64(&gSpinningWorkers, 1)
+				var spinFound: ?*RtNatCoro = .None
+				var sRound: I64 = 0
+				for sRound < 4 {
+					var pauseI: I64 = 0
+					for pauseI < 16 {
+						pauseI += 1
+					}
+					if let .Some(sg) = FindRunnableCoro(m) {
+						spinFound = .Some(sg)
+						break
+					}
+					if LinNatAtomicLoadI64(&gStwRequested) != 0 || LinNatAtomicLoadI64(&gSchedShutdown) != 0 {
+						break
+					}
+					sRound += 1
+				}
+				_ = SchedAtomicAddI64(&gSpinningWorkers, -1)
+				if let .Some(sg) = spinFound {
+					(*m).curCoro = .Some(sg)
+					gTlsCurCoro = .Some(sg)
+					LinNatAtomicStoreI64(&(*sg).status, CORO_RUNNING)
+					NatSetRecoverTop((*sg).recoverTop)
+					LinRtGcInhibitSet((*sg).gcInhibit)
+					RestoreCoroUserTls(sg)
+					LinNatCtxSwitch(&(*m).schedCtx as *U64, &(*sg).ctx as *U64)
+					continue
+				}
+			}
+			LinNatAtomicStoreI64(&(*m).isParked, 1)
+			_ = SchedAtomicAddI64(&gParkedWorkers, 1)
+			let timerRemNs = PollExpiredTimers()
+			if let .Some(gRetry) = FindRunnableCoro(m) {
+				WorkerUnparkSelf(m)
+				(*m).curCoro = .Some(gRetry)
+				gTlsCurCoro = .Some(gRetry)
+				LinNatAtomicStoreI64(&(*gRetry).status, CORO_RUNNING)
+				NatSetRecoverTop((*gRetry).recoverTop)
+				LinRtGcInhibitSet((*gRetry).gcInhibit)
+				RestoreCoroUserTls(gRetry)
+				LinNatCtxSwitch(&(*m).schedCtx as *U64, &(*gRetry).ctx as *U64)
+				continue
+			}
+			if LinNatAtomicLoadI64(&gSchedShutdown) != 0 && (*m).id != 0 {
+				WorkerUnparkSelf(m)
+				return
+			}
+			var waitMs: I64 = 100
+			if timerRemNs == 0 {
+				WorkerUnparkSelf(m)
+				continue
+			} else if timerRemNs > 0 {
+				waitMs = (timerRemNs + 999999) / 1000000
+				if waitMs < 1 {
+					waitMs = 1
+				}
+				if waitMs > 100 {
+					waitMs = 100
+				}
+			}
+			if LinNatAtomicLoadI64(&gNetpollActive) != 0 && WorkerTryNetpoll(m, waitMs) {
+				continue
+			}
+			if let .Some(ev) = (*m).parkEvent {
+				if LinNatAtomicLoadI64(&gNetpollActive) != 0 && LinNatAtomicLoadI64(&gNetpollPollerParked) == 0 {
+					WorkerUnparkSelf(m)
+					continue
+				}
+				let parkTh = GcEnterWorkerParked()
+				NatOsEventWaitMs(ev, waitMs as U32)
+				GcExitWorkerParked(parkTh)
+				WorkerUnparkSelf(m)
+			} else {
+				WorkerUnparkSelf(m)
+			}
+		}
+	}
+}
+
+@NoGC
+fun NatParkOnLock(unlockPtr: ?*I64, stateAfter: I64) {
+	unsafe {
+		let expectedDepth = if let .Some(_) = unlockPtr {
+			1
+		} else {
+			0
+		}
+		if gTlsLockDepth != expectedDepth {
+			RtLockAbort(
+				CStr("FATAL: NatParkOnLock with unexpected lock depth=%lld (expected=%lld)\n"),
+				gTlsLockDepth,
+				expectedDepth,
+			)
+		}
+		let m = match gTlsCurWorker {
+			.Some(p) => p
+			.None => {
+				if let .Some(ul) = unlockPtr {
+					RtUnlock(ul)
+				}
+				if gTlsIsGcWorker == 0 && LinNatAtomicLoadI64(&gStwRequested) != 0 {
+					LinNatSafepointPoll()
+				}
+				NatOsYield()
+				return
+			}
+		}
+		if LinNatAtomicLoadI64(&gSchedInited) == 0 {
+			// Fallback for external OS threads or pre-scheduler waits: release spinlock and honor GC STW.
+			if let .Some(ul) = unlockPtr {
+				RtUnlock(ul)
+			}
+			if gTlsIsGcWorker == 0 && LinNatAtomicLoadI64(&gStwRequested) != 0 {
+				LinNatSafepointPoll()
+			}
+			NatOsYield()
+			return
+		}
+		let g = CurCoro()
+		(*g).recoverTop = NatGetRecoverTop()
+		(*g).gcInhibit = LinRtGcInhibitGet()
+		SaveCoroUserTls(g)
+		// Defense-in-depth: never leave syscallState active on a worker across a coroutine switch
+		// (e.g., if a re-entrant C -> @Export Lin callback calls Yield/Park).
+		if LinNatAtomicLoadI64(&(*m).syscallState) != 0 {
+			if LinNatAtomicCasI64(&(*m).syscallState, 1, 0) {
+				_ = SchedAtomicAddI64(&gInSyscallWorkers, -1)
+			} else {
+				for LinNatAtomicLoadI64(&(*m).syscallState) == 2 {
+					NatOsYield()
+				}
+				_ = LinNatAtomicCasI64(&(*m).syscallState, 3, 0)
+			}
+			SchedSyncTlsP(m)
+		}
+		(*m).pendingParkCoro = .Some(g)
+		(*m).pendingParkState = stateAfter
+		(*m).pendingUnlockPtr = unlockPtr
+		(*m).curCoro = .None
+		gTlsCurCoro = .None
+		LinNatCtxSwitch(&(*g).ctx as *U64, &(*m).schedCtx as *U64)
+	}
+}
+
+@NoGC
+fun PushWaiter(headRef: *?*NatWaiter, tailRef: *?*NatWaiter, w: *NatWaiter) {
+	unsafe {
+		(*w).next = .None
+		if let .Some(t) = *tailRef {
+			(*t).next = .Some(w)
+			*tailRef = .Some(w)
+		} else {
+			*headRef = .Some(w)
+			*tailRef = .Some(w)
+		}
+	}
+}
+
+@NoGC
+fun PopWaiter(headRef: *?*NatWaiter, tailRef: *?*NatWaiter) -> ?*NatWaiter {
+	unsafe {
+		let w = match *headRef {
+			.Some(p) => p
+			.None => return .None
+		}
+		*headRef = (*w).next
+		match *headRef {
+			.None => {
+				*tailRef = .None
+			}
+			.Some(_) => {}
+		}
+		(*w).next = .None
+		.Some(w)
+	}
+}
+
+@NoGC
+fun RemoveWaiter(headRef: *?*NatWaiter, tailRef: *?*NatWaiter, target: *NatWaiter) {
+	unsafe {
+		var prev: ?*NatWaiter = .None
+		var curOpt = *headRef
+		for true {
+			let cur = match curOpt {
+				.Some(p) => p
+				.None => break
+			}
+			if cur as I64 == target as I64 {
+				if let .Some(p) = prev {
+					(*p).next = (*cur).next
+				} else {
+					*headRef = (*cur).next
+				}
+				if let .Some(t) = *tailRef {
+					if t as I64 == target as I64 {
+						*tailRef = prev
+					}
+				}
+				(*cur).next = .None
+				return
+			}
+			prev = .Some(cur)
+			curOpt = (*cur).next
+		}
+	}
+}
+
+@NoGC
+fun PopWaiterCoro(headRef: *?*NatWaiter, tailRef: *?*NatWaiter) -> ?*RtNatCoro {
+	unsafe {
+		if let .Some(w) = PopWaiter(headRef, tailRef) {
+			if !((*w).g as I64 == 0) {
+				LinNatAtomicStoreI64(&(*w).woken, 1)
+				return .Some((*w).g)
+			}
+		}
+		.None
+	}
+}
+
+@NoGC
+fun WakeOneWaiter(headRef: *?*NatWaiter, tailRef: *?*NatWaiter) {
+	unsafe {
+		if let .Some(g) = PopWaiterCoro(headRef, tailRef) {
+			EnqueueCoroEx(g, true)
+		}
+	}
+}
+
+@NoGC
+fun WakeAllWaiters(headRef: *?*NatWaiter, tailRef: *?*NatWaiter) {
+	unsafe {
+		for true {
+			let w = match PopWaiter(headRef, tailRef) {
+				.Some(p) => p
+				.None => break
+			}
+			if !((*w).g as I64 == 0) {
+				LinNatAtomicStoreI64(&(*w).woken, 1)
+				EnqueueCoro((*w).g)
+			}
+		}
+	}
+}
+
+@NoGC
+fun WorkerThreadEntry(arg: ?*CVoid) -> U32 {
+	unsafe {
+		let raw = match arg {
+			.Some(p) => p
+			.None => return 0 as U32
+		}
+		let m = raw as *RtNatWorker
+		gTlsCurWorker = .Some(m)
+		gTlsCurCoro = .None
+		LinNatGcEnsureThread()
+		if let .Some(th) = gTlsSelfThread {
+			(*m).gcThread = .Some(th)
+			(*th).worker = .Some(m)
+		}
+		SchedSyncTlsP(m)
+		WorkerLoop(m)
+		// Cleanly detach P, worker link, and Unix pthread destructor BEFORE marking thread exited
+		// so an in-flight STW#2 can free `th` without racing with pthread TLS destruction.
+		gTlsCurP = .None
+		_ = ReleaseRunQ(m)
+		if let .Some(th) = gTlsSelfThread {
+			(*th).worker = .None
+			(*m).gcThread = .None
+			NatOsUnregisterSelfThread()
+			gTlsSelfThread = .None
+			LinNatAtomicStoreI64(&(*th).status, TH_EXITED)
+		}
+		0 as U32
+	}
+}
+
+@NoGC
+fun SchedParseEnvPosInt(name: *CChar) -> I64 {
+	unsafe {
+		let ev = plat_getenv(name)
+		if ev as I64 == 0 {
+			return 0
+		}
+		var acc: I64 = 0
+		var saw = false
+		var i: I64 = 0
+		for {
+			let c = *(ev + i) as I64
+			if c == 0 {
+				break
+			}
+			if c < 48 || c > 57 {
+				return 0
+			}
+			saw = true
+			acc = acc * 10 + (c - 48)
+			if acc > 1024 {
+				return 1024
+			}
+			i += 1
+		}
+		if !saw {
+			return 0
+		}
+		acc
+	}
+}
+
+@NoGC
+fun SchedResolveMaxProcs() -> I64 {
+	let envN = SchedParseEnvPosInt(CStr("LIN_MAXPROCS"))
+	if envN > 0 {
+		if envN > SCHED_MAX_PROCS_HARD {
+			return SCHED_MAX_PROCS_HARD
+		}
+		return envN
+	}
+	let cpus = NatOsCpuCount()
+	let quota = NatOsCpuQuotaLimit()
+	if quota > 0 && quota < cpus {
+		if quota > SCHED_MAX_PROCS_HARD {
+			return SCHED_MAX_PROCS_HARD
+		}
+		return quota
+	}
+	if cpus < 2 {
+		2
+	} else if cpus > SCHED_MAX_PROCS_HARD {
+		SCHED_MAX_PROCS_HARD
+	} else {
+		cpus
+	}
+}
+
+@NoGC
+@Export("lin_sched_num_cpu")
+pub fun LinSchedNumCpu() -> I64 {
+	let n = NatOsCpuCount()
+	if n <= 0 { 1 } else { n }
+}
+
+@NoGC
+@Export("lin_sched_max_procs")
+pub fun LinSchedMaxProcs() -> I64 {
+	unsafe {
+		if LinNatAtomicLoadI64(&gSchedInited) != 0 && gNumRunQs > 0 {
+			return gNumRunQs
+		}
+	}
+	SchedResolveMaxProcs()
+}
+
+@NoGC
+fun EnsureSchedStarted() {
+	unsafe {
+		if LinNatAtomicLoadI64(&gSchedInited) != 0 {
+			return
+		}
+		RtLock(&gSchedInitLock, RANK_SCHED_INIT)
+		if LinNatAtomicLoadI64(&gSchedInited) != 0 {
+			RtUnlock(&gSchedInitLock)
+			return
+		}
+		LinNatGcEnsureThread()
+		let mg = CurCoro()
+		NatOsInstallSchedGuard()
+
+		let nPs = SchedResolveMaxProcs()
+		if nPs > 1 {
+			let extraPs = c_calloc((nPs - 1) as CSize, SizeOf[RtNatP]() as CSize) as *RtNatP
+			if extraPs as I64 == 0 {
+				c_abort()
+			}
+			gRunQsExtra = .Some(extraPs)
+			let extraOwners = c_calloc((nPs - 1) as CSize, SizeOf[I64]() as CSize) as *I64
+			if extraOwners as I64 == 0 {
+				c_abort()
+			}
+			gRunQOwnerExtra = .Some(extraOwners)
+		}
+		var maxW = nPs * 4
+		if maxW < 64 {
+			maxW = 64
+		}
+		if maxW > SCHED_MAX_WORKERS_HARD {
+			maxW = SCHED_MAX_WORKERS_HARD
+		}
+		let wBuf = c_calloc(maxW as CSize, SizeOf[?*RtNatWorker]() as CSize) as *?*RtNatWorker
+		if wBuf as I64 == 0 {
+			c_abort()
+		}
+		gWorkersBuf = .Some(wBuf)
+		gWorkersCap = maxW
+
+		// Preserve any per-P mcache spans already allocated on P[0] by the main thread before
+		// scheduler initialization; only reset runq metadata and buffers.
+		var mainOwnsP0 = true
+		let mainPRaw = LinNatAtomicLoadI64(&gMainPThreadRaw)
+		if mainPRaw != 0 {
+			if let .Some(st) = gTlsSelfThread {
+				if mainPRaw != st as I64 {
+					mainOwnsP0 = false
+				}
+			}
+		}
+		var pi: I64 = 0
+		for pi < nPs {
+			let rp = SchedGetP(pi)
+			(*rp).id = pi
+			(*rp).head = 0
+			(*rp).tail = 0
+			var bi: I64 = 0
+			for bi < RUNQ_CAP {
+				(*rp).buf[bi] = .None
+				bi += 1
+			}
+			SchedSetRunQOwner(pi, pi)
+			pi += 1
+		}
+		gNumRunQs = nPs
+		LinNatAtomicStoreI64(&gActiveRunQs, nPs)
+
+		let w0 = &gWorker0
+		(*w0).id = 0
+		if mainOwnsP0 {
+			(*w0).runqIdx = 0
+		} else {
+			SchedSetRunQOwner(0, -2)
+			(*w0).runqIdx = -1
+		}
+		if let .Some(st) = gTlsSelfThread {
+			(*w0).gcThread = .Some(st)
+			(*st).worker = .Some(w0)
+		}
+		SchedSyncTlsP(w0)
+		(*w0).parkEvent = NatOsEventCreate(false, false)
+		(*w0).isParked = 0
+		let w0Stk = match NatOsAllocVm(CORO_STACK_SIZE as CSize) {
+			.Some(p) => p
+			.None => c_abort()
+		}
+		(*w0).schedStackBase = w0Stk as U64
+		let w0Top = (*w0).schedStackBase + CORO_STACK_SIZE
+		let w0Sp = w0Top - CoroInitSpOffset()
+		*(w0Sp as *U64) = 0 as U64
+		(*w0).schedCtx[8] = w0Sp
+		(*w0).schedCtx[9] = LinNatCoroTrampAddr()
+		(*w0).schedCtx[30] = w0Top
+		(*w0).schedCtx[31] = (*w0).schedStackBase
+		(*w0).curCoro = .Some(mg)
+		gTlsCurWorker = .Some(w0)
+		SchedSetWorker(0, .Some(w0))
+		LinNatAtomicStoreI64(&gTotalWorkers, nPs)
+
+		var mi: I64 = 1
+		for mi < nPs {
+			let wm = c_calloc(1 as CSize, SizeOf[RtNatWorker]() as CSize) as *RtNatWorker
+			if wm as I64 == 0 {
+				c_abort()
+			}
+			(*wm).id = mi
+			(*wm).runqIdx = mi
+			(*wm).parkEvent = NatOsEventCreate(false, false)
+			SchedSetWorker(mi, .Some(wm))
+			let th = match NatOsSpawnSchedWorker(wm) {
+				.Some(p) => p
+				.None => c_abort()
+			}
+			(*wm).osHandle = .Some(th)
+			mi += 1
+		}
+
+		gSysmonStopEvent = NatOsEventCreate(true, false)
+		gSysmonHandle = NatOsSpawnSysmon()
+		LinNatAtomicStoreI64(&gSchedInited, 1)
+		RtUnlock(&gSchedInitLock)
+	}
+}
+
+@NoGC
+fun RunTaskRecoverTramp(rawTask: *CVoid) {
+	unsafe {
+		let t = *(rawTask as *RtTask)
+		t.fn.Call(t.env, t.res)
+	}
+}
+
+@NoGC
+fun SchedTryPrepareTaskPanic(msgData: *CChar, msgLen: I64) -> Bool {
+	unsafe {
+		let g = match gTlsCurCoro {
+			.Some(p) => p
+			.None => return false
+		}
+		if (*g).isMainCoro != 0 {
+			return false
+		}
+		let tPtr = match (*g).task {
+			.Some(p) => p
+			.None => return false
+		}
+		let errStr = if msgLen > 0 && !(msgData as I64 == 0) {
+			// Pin msgData via temp root (survives STW triggered by another thread inside
+			// LinStrFromBytes -> GcAllocRaw even when GC_IDLE), shade if concurrent mark
+			// is active, and inhibit self-triggered GC in this @NoGC unwind path.
+			GcMarkRawIfActive(msgData as *CVoid)
+			GcPushTempRoot(msgData as *CVoid)
+			let prevInh = LinRtGcInhibitGet()
+			LinRtGcInhibitSet(prevInh + 1 as CInt)
+			let copied = LinStrFromBytes(msgData as *U8, msgLen)
+			LinRtGcInhibitSet(prevInh)
+			GcPopTempRoots(1)
+			copied
+		} else {
+			RtStrLit(CStr(""), 0)
+		}
+		// Write panicMsg before publishing panicked=true so concurrent TraceTask never
+		// observes panicked==true with a stale panicMsg.
+		(*tPtr).panicMsg = errStr
+		(*tPtr).panicked = true
+		if !(errStr.data as I64 == 0) {
+			GcMarkRawIfActive(errStr.data as *CVoid)
+		}
+		true
+	}
+}
+
+@NoGC
+@NoReturn
+fun SchedFinishTaskPanicExit() {
+	unsafe {
+		if let .Some(g) = gTlsCurCoro {
+			if let .Some(tPtr) = (*g).task {
+				if (*g).raceId != 0 {
+					RacePublish(g, RtSlice{ data: .None; len: 0 })
+				}
+				(*tPtr).raceHistory = (*g).raceHistory
+				RtLock(&(*tPtr).stateLock, RANK_SYNC_OBJ)
+				LinNatAtomicStoreI64(&(*tPtr).stateDone, 1)
+				if let .Some(_) = (*tPtr).waitHead {
+					WakeAllWaiters(&(*tPtr).waitHead as *?*NatWaiter, &(*tPtr).waitTail as *?*NatWaiter)
+				}
+				RtUnlock(&(*tPtr).stateLock)
+			}
+			if let .Some(exitW) = gTlsCurWorker {
+				(*exitW).pendingExitCoro = .Some(g)
+				(*exitW).curCoro = .None
+				gTlsCurCoro = .None
+				LinNatCtxSwitch(&(*g).ctx as *U64, &(*exitW).schedCtx as *U64)
+			}
+		}
+		c_abort()
+	}
+}
+
+@NoGC
+@Export("lin_sched_coro_entry")
+pub fun LinNatCoroEntry() {
+	unsafe {
+		let m = match gTlsCurWorker {
+			.Some(p) => p
+			.None => return
+		}
+		let g = match (*m).curCoro {
+			.Some(p) => p
+			.None => {
+				WorkerLoop(m)
+				return
+			}
+		}
+		NatSetRecoverTop(.None)
+		LinRtGcInhibitSet(0 as CInt)
+		if let .Some(tPtr) = (*g).task {
+			(*tPtr).fn.Call((*tPtr).env, (*tPtr).res)
+			if (*g).raceId != 0 {
+				RacePublish(g, RtSlice{ data: .None; len: 0 })
+			}
+			(*tPtr).raceHistory = (*g).raceHistory
+			RtLock(&(*tPtr).stateLock, RANK_SYNC_OBJ)
+			LinNatAtomicStoreI64(&(*tPtr).stateDone, 1)
+			if let .Some(_) = (*tPtr).waitHead {
+				WakeAllWaiters(&(*tPtr).waitHead as *?*NatWaiter, &(*tPtr).waitTail as *?*NatWaiter)
+			}
+			RtUnlock(&(*tPtr).stateLock)
+		} else if let .Some(dfn) = (*g).detachedFn {
+			let denv = match (*g).detachedEnv {
+				.Some(p) => p
+				.None => 0 as I64 as *CVoid
+			}
+			dfn(denv, .None)
+		}
+		if let .Some(exitW) = gTlsCurWorker {
+			(*exitW).pendingExitCoro = .Some(g)
+			(*exitW).curCoro = .None
+			gTlsCurCoro = .None
+			LinNatCtxSwitch(&(*g).ctx as *U64, &(*exitW).schedCtx as *U64)
+		}
+	}
+}
