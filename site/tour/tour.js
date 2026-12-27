@@ -1,6 +1,7 @@
 import { mountSite, icon, t, escapeHtml, highlightLin } from "../site.js";
 import { attachLinAutocomplete } from "../lin-autocomplete.js";
 import { attachCtrlInspect } from "../lin-inspector.js";
+import { attachLspDiagnostics } from "../lin-lsp-client.js";
 import { tracks, lessons } from "./lessons.js";
 
 const shell = document.getElementById("tourShell");
@@ -29,6 +30,7 @@ const metricsEl = document.getElementById("tourMetrics");
 const passBanner = document.getElementById("tourPassBanner");
 const outputEl = document.getElementById("tourOutput");
 const cursorEl = document.getElementById("tourCursor");
+const diagStatusEl = document.getElementById("tourDiagStatus");
 const hintKeysEl = document.getElementById("tourHintKeys");
 
 const catalog = document.getElementById("tourCatalog");
@@ -43,6 +45,7 @@ let currentIdx = 0;
 let catalogFilter = "all";
 let worker = null;
 let busy = false;
+let lspDiag = null;
 let lastResult = { phase: "ready" };
 let hintOpen = false;
 let solutionShown = false;
@@ -427,8 +430,12 @@ function loadLesson(idx, pushHash = true) {
     editor.scrollTop = editor.scrollLeft = 0;
     updateCode();
     updateCursor();
-  } else if (dirtyBadgeEl) {
-    dirtyBadgeEl.hidden = true;
+    lspDiag?.syncNow();
+  } else {
+    lspDiag?.clear();
+    if (dirtyBadgeEl) {
+      dirtyBadgeEl.hidden = true;
+    }
   }
   renderLessonBody();
   bodyEl.scrollTop = 0;
@@ -657,6 +664,7 @@ if (splitter && shell) {
 
 attachLinAutocomplete(editor);
 attachCtrlInspect(editor, highlight);
+lspDiag = attachLspDiagnostics(editor, highlight, { statusEl: diagStatusEl });
 
 const initId = location.hash.slice(1);
 const initIdx = Math.max(0, lessons.findIndex(l => l.id === initId));
@@ -678,6 +686,7 @@ mountSite("tour", () => {
     updateDirtyBadge();
     updateStepCount();
     setFullscreen(shell.classList.contains("is-fullscreen"));
+    lspDiag?.refreshLabels();
     renderLessonBody();
     renderResult();
   }

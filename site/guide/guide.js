@@ -1,5 +1,6 @@
 import { mountSite, icon, t, escapeHtml, highlightLin } from "../site.js";
 import { attachLinAutocomplete } from "../lin-autocomplete.js";
+import { attachLspDiagnostics } from "../lin-lsp-client.js";
 import {
   loadSymbols,
   analyzeSnippet,
@@ -296,6 +297,7 @@ function toggleEditCard(card) {
     editBtn.classList.add("is-active");
     attachLinAutocomplete(textarea);
     attachCtrlInspect(textarea, hl);
+    attachLspDiagnostics(textarea, hl);
     syncInlineEditor(card);
     textarea.focus();
   } else {

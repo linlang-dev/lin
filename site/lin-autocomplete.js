@@ -1,5 +1,6 @@
-// Lightweight lexical autocomplete for Lin textarea editors (Guide inline editor & Playground).
+// Hybrid autocomplete for Lin textarea editors: instant lexical fallback + async WASM-LSP semantic completion.
 import { escapeHtml } from "./site.js";
+import { getLspUri, lspComplete, offsetToLineCol } from "./lin-lsp-client.js";
 
 const KEYWORDS = [
   "pub", "internal", "import", "fun", "def", "struct", "enum", "trait", "type", "const",
@@ -488,20 +489,22 @@ function renderMenu() {
   if (!activeSession) return;
   const menu = ensureMenu();
   const { items, selected, ta, start } = activeSession;
-  const kindLabels = {
-    fun: "FN",
-    method: "MTH",
-    struct: "STR",
-    enum: "ENM",
-    trait: "TRT",
-    type: "TYP",
-    const: "CST",
-    mod: "MOD",
-    var: "VAR",
-    kw: "KW",
-    attr: "ATR",
-    id: "ID"
-  };
+    const kindLabels = {
+      fun: "FN",
+      method: "MTH",
+      field: "FLD",
+      struct: "STR",
+      enum: "ENM",
+      variant: "VAR",
+      trait: "TRT",
+      type: "TYP",
+      const: "CST",
+      mod: "MOD",
+      var: "VAR",
+      kw: "KW",
+      attr: "ATR",
+      id: "ID"
+    };
 
   menu.innerHTML = items.map((item, i) => `
     <div class="lin-ac-item${i === selected ? " is-selected" : ""}" role="option" aria-selected="${i === selected}" data-idx="${i}">
@@ -583,23 +586,111 @@ function indentSelection(ta, outdent) {
   ta.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
+function mapLspKind(lspKind) {
+  switch (lspKind) {
+    case 2: return { kind: "method", callable: true };
+    case 3: return { kind: "fun", callable: true };
+    case 5: return { kind: "field", callable: false };
+    case 6: return { kind: "var", callable: false };
+    case 7:
+    case 22: return { kind: "struct", callable: false };
+    case 8: return { kind: "trait", callable: false };
+    case 9: return { kind: "mod", callable: false };
+    case 13: return { kind: "enum", callable: false };
+    case 14: return { kind: "kw", callable: false };
+    case 20: return { kind: "variant", callable: false };
+    case 21: return { kind: "const", callable: false };
+    default: return { kind: "id", callable: false };
+  }
+}
+
+function getCompletionSpan(src, cursorPos) {
+  const lineStart = src.lastIndexOf("\n", cursorPos - 1) + 1;
+  const lineBefore = src.slice(lineStart, cursorPos);
+  if (isInsideCommentOrString(lineBefore)) return null;
+  if (/(@(?:file:)?[A-Za-z_]*)$/.test(lineBefore)) return null;
+  const dotM = lineBefore.match(/\.([A-Za-z_]\w*)$/) || lineBefore.match(/(\.)$/);
+  if (dotM) {
+    const prefix = dotM[1] === "." ? "" : dotM[1];
+    return { start: cursorPos - prefix.length, end: cursorPos, prefix, isDot: true };
+  }
+  const wordM = lineBefore.match(/([A-Za-z_]\w*)$/);
+  if (wordM) {
+    return { start: cursorPos - wordM[1].length, end: cursorPos, prefix: wordM[1], isDot: false };
+  }
+  return { start: cursorPos, end: cursorPos, prefix: "", isDot: false };
+}
+
+function filterLspItems(rawItems, prefix) {
+  const scored = [];
+  const seen = new Set();
+  for (const it of rawItems) {
+    if (!it || !it.label) continue;
+    const score = scoreMatch(it.label, prefix);
+    if (prefix && score === 0) continue;
+    const key = `${it.kind}:${it.label}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const meta = mapLspKind(it.kind);
+    const detail = it.detail ? compactSig(it.detail) : "";
+    scored.push({
+      score,
+      label: it.label,
+      kind: meta.kind,
+      detail,
+      callable: meta.callable,
+      hasArgs: meta.callable && sigHasNonSelfArgs(it.detail || ""),
+      lsp: true
+    });
+  }
+  scored.sort((a, b) => b.score - a.score || a.label.localeCompare(b.label));
+  return scored.slice(0, 32);
+}
+
 export function attachLinAutocomplete(textarea) {
   if (!textarea || attached.has(textarea)) return;
   attached.add(textarea);
   loadSharedSymbols();
+  const lspUri = getLspUri(textarea);
+  let lspSeq = 0;
+  let lspTimer = 0;
+
+  function requestLsp(manual = false) {
+    if (textarea.selectionStart !== textarea.selectionEnd) return;
+    const cursor = textarea.selectionStart;
+    const src = textarea.value;
+    const span = getCompletionSpan(src, cursor);
+    if (!span) return;
+    if (!manual && !span.isDot && span.prefix.length < 2) return;
+
+    const mySeq = ++lspSeq;
+    const { line, character } = offsetToLineCol(src, cursor);
+    lspComplete(lspUri, src, line, character).then(rawItems => {
+      if (mySeq !== lspSeq) return;
+      if (textarea.selectionStart !== cursor || textarea.value !== src) return;
+      if (!rawItems || rawItems.length === 0) return;
+      const items = filterLspItems(rawItems, span.prefix);
+      if (items.length === 0) return;
+      activeSession = { ta: textarea, items, start: span.start, end: span.end, selected: 0 };
+      renderMenu();
+    });
+  }
 
   function refresh(manual = false) {
+    clearTimeout(lspTimer);
     if (textarea.selectionStart !== textarea.selectionEnd) {
       closeMenu();
       return;
     }
     const res = getCompletions(textarea.value, textarea.selectionStart, manual);
-    if (!res) {
+    if (res) {
+      activeSession = { ta: textarea, items: res.items, start: res.start, end: res.end, selected: 0 };
+      renderMenu();
+    } else {
       closeMenu();
-      return;
     }
-    activeSession = { ta: textarea, items: res.items, start: res.start, end: res.end, selected: 0 };
-    renderMenu();
+    if (manual) requestLsp(true);
+    else lspTimer = setTimeout(() => requestLsp(false), 80);
   }
 
   textarea.addEventListener("input", () => {

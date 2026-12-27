@@ -1,5 +1,6 @@
-// Shared IDE-style symbol inspector for Guide preview, Guide inline editor, and Homepage Playground.
+// Shared IDE-style symbol inspector for Guide preview, Guide inline editor, and Playgrounds (with WASM-LSP enrichment).
 import { icon, t, escapeHtml, highlightLin } from "./site.js";
+import { getLspUri, lspDefinition, lspHover, mapVfsUriToDoc, offsetToLineCol } from "./lin-lsp-client.js";
 
 function inlineMd(text) {
   return escapeHtml(text).replace(/`([^`]+)`/g, "<code>$1</code>");
@@ -664,6 +665,23 @@ export function openSymbolPopover(span, resolved, { onJumpLine, newTabLinks = fa
     if (e.docs) {
       actionsHtml = `<a class="sym-pop-btn sym-pop-primary" href="${escapeHtml(docUrl(e.docs))}"${linkTarget}>${icon("external")}${t("API 文档", "API Docs")}</a>`;
     }
+  } else if (resolved.source === "lsp") {
+    badge = resolved.badge || "sym";
+    title = resolved.title || "";
+    meta = resolved.meta || "LSP";
+    sig = resolved.sig || "";
+    docHtml = resolved.doc ? inlineMd(resolved.doc) : "";
+    const parts = [];
+    if (resolved.localLine && onJumpLine) {
+      parts.push(`<button type="button" class="sym-pop-btn" data-jump-line="${resolved.localLine}">${icon("code")}${t(`定位到第 ${resolved.localLine} 行`, `Jump to line ${resolved.localLine}`)}</button>`);
+    }
+    if (resolved.docHref) {
+      parts.push(`<a class="sym-pop-btn sym-pop-primary" href="${escapeHtml(resolved.docHref)}"${linkTarget}>${icon("external")}${t("API 文档", "API Docs")}</a>`);
+    }
+    if (resolved.srcHref) {
+      parts.push(`<a class="sym-pop-btn" href="${escapeHtml(resolved.srcHref)}"${linkTarget}>${icon("code")}${t("查看源码声明", "View Source")}</a>`);
+    }
+    actionsHtml = parts.join("");
   }
 
   pop.innerHTML = `
@@ -758,11 +776,31 @@ function jumpTextareaToLine(ta, lineNo, symbolName) {
 
 const ctrlAttached = new WeakSet();
 
+function parseLspHoverMarkdown(md) {
+  if (!md) return null;
+  const m = md.match(/^```lin\s*\n([\s\S]*?)\n```(?:\s*\n\n([\s\S]*))?$/);
+  if (m) return { sig: m[1].trim(), doc: (m[2] || "").trim() };
+  return { sig: "", doc: md.trim() };
+}
+
+function tokenOffsetInHighlight(highlightEl, targetTok) {
+  const walker = document.createTreeWalker(highlightEl, NodeFilter.SHOW_TEXT);
+  let offset = 0;
+  let node = walker.nextNode();
+  while (node) {
+    if (targetTok.contains(node)) return offset;
+    offset += node.nodeValue.length;
+    node = walker.nextNode();
+  }
+  return -1;
+}
+
 export function attachCtrlInspect(textarea, highlightEl) {
   if (!textarea || !highlightEl || ctrlAttached.has(textarea)) return;
   ctrlAttached.add(textarea);
   loadSymbols();
   bindGlobalCtrlListeners();
+  const lspUri = getLspUri(textarea);
 
   const entry = { ta: textarea, hl: highlightEl, analysis: null, readySrc: null, readyWithSymbols: false };
   ctrlEditors.add(entry);
@@ -779,16 +817,64 @@ export function attachCtrlInspect(textarea, highlightEl) {
     event.preventDefault();
     event.stopPropagation();
     prepareHighlightForInspect(entry);
+    const tokOffset = tokenOffsetInHighlight(highlightEl, tok);
     const ctx = getTokenContext(tok);
     const resolved = resolveSymbol(ctx, entry.analysis);
-    if (!resolved) return;
-    openSymbolPopover(tok, resolved, {
-      newTabLinks: true,
-      onJumpLine: ln => {
-        const localName = resolved.entry?.shortName || resolved.entry?.name || "";
-        setCtrlMode(false);
-        jumpTextareaToLine(textarea, ln, localName);
-      }
-    });
+    const onJumpLine = ln => {
+      const localName = resolved?.entry?.shortName || resolved?.entry?.name || ctx.name || "";
+      setCtrlMode(false);
+      jumpTextareaToLine(textarea, ln, localName);
+    };
+    if (resolved) {
+      openSymbolPopover(tok, resolved, { newTabLinks: true, onJumpLine });
+    }
+    if (tokOffset >= 0) {
+      const text = textarea.value;
+      const { line, character } = offsetToLineCol(text, tokOffset);
+      Promise.all([
+        lspHover(lspUri, text, line, character),
+        lspDefinition(lspUri, text, line, character)
+      ]).then(([md, loc]) => {
+        if (!md && !loc) return;
+        if (textarea.value !== text) return;
+        if (resolved && activeTokenEl !== tok) return;
+        const parsed = parseLspHoverMarkdown(md);
+        const sig = parsed?.sig || "";
+        const doc = parsed?.doc || "";
+        let meta = "LSP";
+        let localLine = 0;
+        let docHref = "";
+        let srcHref = "";
+        if (loc) {
+          if (loc.uri === lspUri) {
+            localLine = loc.line + 1;
+            meta = t(`本文件 · 第 ${localLine} 行`, `Local · line ${localLine}`);
+          } else {
+            const mapped = mapVfsUriToDoc(loc.uri, loc.line);
+            if (mapped) {
+              meta = mapped.mod;
+              docHref = mapped.docHref;
+              srcHref = mapped.srcHref;
+            }
+          }
+        }
+        const badge = /^struct\b/.test(sig) ? "struct"
+          : /^enum\b/.test(sig) ? "enum"
+          : /^trait\b/.test(sig) ? "trait"
+          : /^fun\b|^pub fun\b/.test(sig) ? "fun"
+          : resolved?.entry?.k || resolved?.entry?.kind || "sym";
+        openSymbolPopover(tok, {
+          source: "lsp",
+          badge,
+          title: ctx.name || "",
+          meta,
+          sig,
+          doc,
+          localLine,
+          docHref,
+          srcHref
+        }, { newTabLinks: true, onJumpLine });
+      });
+    }
   });
 }

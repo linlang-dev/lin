@@ -1,6 +1,7 @@
 import { mountSite, release, repo, setupInstaller, t, icon, escapeHtml, highlightLin } from "./site.js";
 import { attachLinAutocomplete } from "./lin-autocomplete.js";
 import { attachCtrlInspect } from "./lin-inspector.js";
+import { attachLspDiagnostics } from "./lin-lsp-client.js";
 import { renderProjects } from "./showcase/showcase.js";
 
 function setupDownloads() {
@@ -169,6 +170,13 @@ const panes = document.getElementById("pgPanes");
 const splitter = document.getElementById("pgSplitter");
 const expandBtn = document.getElementById("pgExpandBtn");
 const shareBtn = document.getElementById("pgShareBtn");
+const embedBtn = document.getElementById("pgEmbedBtn");
+const embedDialog = document.getElementById("pgEmbedDialog");
+const embedClose = document.getElementById("pgEmbedClose");
+const embedIframeEl = document.getElementById("pgEmbedIframe");
+const embedWcEl = document.getElementById("pgEmbedWc");
+const embedPreviewLink = document.getElementById("pgEmbedPreviewLink");
+const diagStatusEl = document.getElementById("pgDiagStatus");
 const cursorEl = document.getElementById("pgCursor");
 const editor = document.getElementById("pgEditor");
 const highlight = document.getElementById("pgHighlight");
@@ -182,6 +190,7 @@ const learn = document.getElementById("pgLearn");
 let worker;
 let busy = false;
 let result = { phase: "ready" };
+let lspDiag = null;
 const drafts = new Map();
 
 function syncScroll() {
@@ -367,6 +376,7 @@ function loadExample() {
   updateCode();
   updateCursor();
   updateTopic();
+  lspDiag?.syncNow();
   finish({ phase: "ready" });
 }
 
@@ -441,6 +451,55 @@ shareBtn?.addEventListener("click", async () => {
   }
 });
 
+function encodeBase64Url(text) {
+  const bytes = new TextEncoder().encode(text);
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function openEmbedDialog() {
+  if (!embedDialog) return;
+  const code = editor.value;
+  const embedUrl = new URL("./embed.html", location.href);
+  const wcScriptUrl = new URL("./lin-playground.js", location.href).href;
+  const slug = (activeExample().name?.[1] || "main").toLowerCase().replace(/[^a-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || "main";
+  const title = `${slug}.lin`;
+  embedUrl.searchParams.set("title", title);
+  embedUrl.searchParams.set("theme", "auto");
+  embedUrl.hash = `code64=${encodeBase64Url(code)}`;
+  if (embedIframeEl) {
+    embedIframeEl.value = `<iframe src="${embedUrl.href}" style="width:100%;height:420px;border:0;border-radius:12px;overflow:hidden" loading="lazy" title="Lin Playground"></iframe>`;
+  }
+  if (embedWcEl) {
+    const safeCode = code.replace(/<\/script>/gi, "<\\/script>");
+    embedWcEl.value = `<script type="module" src="${wcScriptUrl}"></script>\n<lin-playground title="${title}" height="420px">\n<script type="text/plain">\n${safeCode}\n</script>\n</lin-playground>`;
+  }
+  if (embedPreviewLink) embedPreviewLink.href = embedUrl.href;
+  embedDialog.showModal();
+}
+
+embedBtn?.addEventListener("click", openEmbedDialog);
+embedClose?.addEventListener("click", () => embedDialog?.close());
+embedDialog?.addEventListener("click", event => {
+  if (event.target === embedDialog) {
+    const r = embedDialog.getBoundingClientRect();
+    if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) {
+      embedDialog.close();
+    }
+    return;
+  }
+  const btn = event.target.closest("[data-embed-copy]");
+  if (!btn) return;
+  const target = document.getElementById(btn.dataset.embedCopy);
+  if (!target) return;
+  navigator.clipboard?.writeText(target.value).then(() => {
+    const orig = btn.textContent;
+    btn.textContent = t("已复制", "Copied");
+    setTimeout(() => { btn.textContent = orig; }, 1400);
+  }).catch(() => {});
+});
+
 // Draggable splitter between editor and console panes.
 if (splitter && panes) {
   let dragging = false;
@@ -479,6 +538,7 @@ editor.addEventListener("click", updateCursor);
 editor.addEventListener("keyup", updateCursor);
 attachLinAutocomplete(editor);
 attachCtrlInspect(editor, highlight);
+lspDiag = attachLspDiagnostics(editor, highlight, { statusEl: diagStatusEl });
 editor.addEventListener("keydown", event => {
   if (event.isComposing) return;
   if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
@@ -508,6 +568,7 @@ mountSite("home", () => {
   renderPresetMenu();
   updateTopic();
   renderResult();
+  lspDiag?.refreshLabels();
   for (const el of document.querySelectorAll("[data-en-title]")) {
     el.dataset.zhTitle ??= el.title;
     el.title = t(el.dataset.zhTitle, el.dataset.enTitle);
