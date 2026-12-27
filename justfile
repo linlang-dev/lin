@@ -48,7 +48,7 @@ hygiene:
         } \
     }; \
     if ($bad -ne 0) { \
-        Write-Output 'error: hardcoded local/worktree paths found; use TestLinExe() in compiler/frontend_test_helpers_test.lin for CLI E2E tests.'; \
+        Write-Output 'error: hardcoded local/worktree paths found; use TestLinExe() in compiler/cli/cli_test_helpers_test.lin for CLI E2E tests.'; \
         exit 1 \
     }; \
     Write-Output 'Hygiene OK (no hardcoded local paths)'
@@ -71,7 +71,7 @@ hygiene:
         bad=1
     fi
     if [ "$bad" -ne 0 ]; then
-        echo "error: hardcoded local/worktree paths found; use TestLinExe() in compiler/frontend_test_helpers_test.lin for CLI E2E tests." >&2
+        echo "error: hardcoded local/worktree paths found; use TestLinExe() in compiler/cli/cli_test_helpers_test.lin for CLI E2E tests." >&2
         exit 1
     fi
     echo "Hygiene OK (no hardcoded local paths)"
