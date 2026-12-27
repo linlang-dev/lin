@@ -1,0 +1,528 @@
+//! LSP support for sidecar `.lins` contract files:
+//! diagnostics (SPEC001-SPEC003), formatting, documentSymbol, hover, definition (.lins -> .lin), and completion.
+
+import diag
+import syntax
+import manifest
+import sem
+import tools.host
+import tools.spec
+
+fun LspIsSpecUri(uri: String) -> Bool {
+	uri.EndsWith(".lins") || LspUriToPath(uri).EndsWith(".lins")
+}
+
+fun LspSpecPickFirstLinFile(dir: String) -> String {
+	if dir == "" || !host.ToolsFsIsDir(dir) {
+		return ""
+	}
+	let names = host.ToolsFsListEntries(dir)
+	var fallback = ""
+	for name in names {
+		if name.EndsWith(".lin") && !name.EndsWith("_test.lin") && !name.EndsWith("_bench.lin") {
+			let full = LspCleanPath(dir + "/" + name)
+			if !host.ToolsFsIsDir(full) {
+				if name == "main.lin" || name == "lib.lin" {
+					return full
+				}
+				if fallback == "" {
+					fallback = full
+				}
+			}
+		}
+	}
+	fallback
+}
+
+fun LspSpecLoadTargetModule(
+	var state: LspState,
+	uri: String,
+	specFile: spec.SpecFile,
+) -> struct(List[LspDocEntry], ?^sem.TypeEnv, Map[String, List[String]]) {
+	let specPath = LspCleanPath(LspUriToPath(uri))
+	let specDir = manifest.DirOfPath(specPath)
+	var policyAliases: Map[String, List[String]] = [:]
+	var targetDir = specDir
+	var buildParams: Map[String, String] = [:]
+
+	let enc = manifest.FindEnclosingPackage(specDir)
+	if enc.manifest.found {
+		policyAliases = enc.manifest.spec.policies
+		buildParams = enc.manifest.params
+		if specFile.moduleSpec != "." && specFile.moduleSpec != "" {
+			let entryRel = if enc.manifest.entry != "" { enc.manifest.entry } else { "src" }
+			let entryDir = LspCleanPath(manifest.JoinRel(enc.pkgDir, entryRel))
+			let modDir = LspCleanPath(entryDir + "/" + specFile.moduleSpec.Replace(".", "/"))
+			if host.ToolsFsIsDir(modDir) {
+				targetDir = modDir
+			} else if host.ToolsFsIsDir(entryDir) {
+				targetDir = entryDir
+			}
+		}
+	}
+
+	let anchorPath = LspSpecPickFirstLinFile(targetDir)
+	if anchorPath == "" {
+		return .([], .None, policyAliases)
+	}
+	let anchorUri = LspPathToUri(anchorPath)
+	let anchorText = LspReadDocOrFile(state.docs, anchorUri, anchorPath)
+	if anchorText == "" {
+		return .([], .None, policyAliases)
+	}
+	let entries = LspLoadFilesCached(anchorUri, anchorText, state.docs, state.rootDir, state.astCache)
+	let allFiles: List[syntax.FileNode] = []
+	for ent in entries {
+		if ent.parseOk {
+			allFiles.Push(ent.file)
+		}
+	}
+	if allFiles.Len() == 0 {
+		return .(entries, .None, policyAliases)
+	}
+	let env = sem.BuildTypeEnvWithConfig(allFiles, sem.BuildConfig{ buildMode: "normal"; buildParams: buildParams })
+	.(entries, .Some(env), policyAliases)
+}
+
+fun LspSpecCollectDiagnostics(var state: LspState, uri: String, text: String) -> List[diag.Diagnostic] {
+	let filePath = LspCleanPath(LspUriToPath(uri))
+	let pr = spec.ParseSpecSource(text, filePath)
+	if pr.errors.Len() > 0 {
+		return pr.errors
+	}
+	let .(entries, envOpt, policyAliases) = LspSpecLoadTargetModule(var state, uri, pr.spec)
+	let modName = if pr.spec.moduleSpec != "" { pr.spec.moduleSpec } else { "." }
+	let mr = spec.MergeModuleSpecs(modName, [pr.spec], policyAliases)
+	let out: List[diag.Diagnostic] = []
+	for e in mr.errors {
+		out.Push(e)
+	}
+	for e in spec.ValidateSpecOnly(mr.merged, policyAliases) {
+		out.Push(e)
+	}
+	if let .Some(env) = envOpt {
+		let targetFiles: List[syntax.FileNode] = []
+		for ent in entries {
+			if ent.parseOk && ent.modAlias == "" {
+				targetFiles.Push(ent.file)
+			}
+		}
+		if targetFiles.Len() > 0 {
+			for e in spec.ReconcileSpecWithSem(mr.merged, targetFiles, env, [:]) {
+				if e.file == "" || LspCleanPath(e.file) == filePath {
+					out.Push(e)
+				}
+			}
+		}
+	}
+	out
+}
+
+fun LspSpecDocumentSymbols(uri: String, text: String) -> List[LspDocSymbol] {
+	let filePath = LspCleanPath(LspUriToPath(uri))
+	let pr = spec.ParseSpecSource(text, filePath)
+	let syms: List[LspDocSymbol] = []
+	let sp = pr.spec
+	for pol in sp.policies {
+		syms.Push(LspDocSymbol{
+			name: "policy"
+			detail: pol.rules.Len().ToString() + " rule(s)"
+			kind: 14
+			line: if pol.line > 0 { pol.line - 1 } else { 0 }
+			children: []
+		})
+	}
+	for st in sp.structs {
+		let children: List[LspDocSymbol] = []
+		for fd in st.fields {
+			children.Push(LspDocSymbol{
+				name: fd.name
+				detail: LspFormatTypeNode(fd.typ)
+				kind: 8
+				line: if fd.line > 0 { fd.line - 1 } else if st.line > 0 { st.line - 1 } else { 0 }
+				children: []
+			})
+		}
+		syms.Push(LspDocSymbol{
+			name: st.name
+			detail: "struct"
+			kind: 23
+			line: if st.line > 0 { st.line - 1 } else { 0 }
+			children: children
+		})
+	}
+	for en in sp.enums {
+		let children: List[LspDocSymbol] = []
+		for vd in en.variants {
+			children.Push(LspDocSymbol{
+				name: vd.name
+				detail: "variant"
+				kind: 22
+				line: if en.line > 0 { en.line - 1 } else { 0 }
+				children: []
+			})
+		}
+		syms.Push(LspDocSymbol{
+			name: en.name
+			detail: "enum"
+			kind: 10
+			line: if en.line > 0 { en.line - 1 } else { 0 }
+			children: children
+		})
+	}
+	for tr in sp.traits {
+		let children: List[LspDocSymbol] = []
+		for m in tr.methods {
+			children.Push(LspDocSymbol{
+				name: m.name
+				detail: LspFormatFuncSig(m)
+				kind: 6
+				line: if m.line > 0 { m.line - 1 } else if tr.line > 0 { tr.line - 1 } else { 0 }
+				children: []
+			})
+		}
+		syms.Push(LspDocSymbol{
+			name: tr.name
+			detail: "trait"
+			kind: 11
+			line: if tr.line > 0 { tr.line - 1 } else { 0 }
+			children: children
+		})
+	}
+	for inv in sp.invariants {
+		syms.Push(LspDocSymbol{
+			name: "invariant " + inv.targetType
+			detail: "invariant"
+			kind: 12
+			line: if inv.line > 0 { inv.line - 1 } else { 0 }
+			children: []
+		})
+	}
+	for fn in sp.funcs {
+		let nm = if fn.owner != "" { fn.owner + "." + fn.name } else { fn.name }
+		syms.Push(LspDocSymbol{
+			name: nm
+			detail: "fun"
+			kind: 12
+			line: if fn.line > 0 { fn.line - 1 } else { 0 }
+			children: []
+		})
+	}
+	for g in sp.gens {
+		syms.Push(LspDocSymbol{
+			name: "gen " + g.targetType
+			detail: "gen"
+			kind: 12
+			line: if g.line > 0 { g.line - 1 } else { 0 }
+			children: []
+		})
+	}
+	for m in sp.machines {
+		let children: List[LspDocSymbol] = []
+		for act in m.actions {
+			children.Push(LspDocSymbol{
+				name: act.name
+				detail: "-> ." + act.toState
+				kind: 6
+				line: if act.line > 0 { act.line - 1 } else if m.line > 0 { m.line - 1 } else { 0 }
+				children: []
+			})
+		}
+		syms.Push(LspDocSymbol{
+			name: m.name
+			detail: "machine for " + m.targetType
+			kind: 5
+			line: if m.line > 0 { m.line - 1 } else { 0 }
+			children: children
+		})
+	}
+	syms
+}
+
+fun LspSpecKeywordDoc(word: String) -> String {
+	match word {
+		"spec" => "spec module . | <mod_path> — binds this .lins contract file to a target Lin module."
+		"policy" => "policy { forbid/allow ... } — restricts capabilities, call(\"glob\"), or import(\"glob\")."
+		"forbid" => "forbid <cap|alias|call|import> — prohibits capabilities or dependencies."
+		"allow" => "allow <cap|alias|call|import> — narrows a module-level forbid on a specific function."
+		"invariant" => "invariant <Type> { ... } — type invariant checked at contract boundaries."
+		"requires" => "requires { ... } — precondition predicate checked before calling the function."
+		"ensures" => "ensures(res) { ... } — postcondition predicate checked after calling the function."
+		"examples" => "examples { ... } — deterministic boundary example cases (hard-fails on invalid input)."
+		"domain" => "domain { <param> in lo..=hi | [...] } — narrows PBT input generation range."
+		"instantiate" => "instantiate [T1], [T2] — concrete generic type arguments for L2 verification."
+		"gen" => "gen <Type>(seed) => <Expr> — custom deterministic PBT generator escape hatch."
+		"machine" => "machine <Name> for <Type> { ... } — stateful protocol transition model for PBT."
+		"actions" => "actions { Name(args) : .From -> .To [when expr] } — state machine transition rules."
+		"old" => "old(<expr>) — snapshot value captured immediately before calling the target function."
+		_ => ""
+	}
+}
+
+fun LspSpecFindInTargetEntries(
+	entries: List[LspDocEntry],
+	word: String,
+	qualifier: String,
+) -> LspSymbolMatch {
+	let notFound = LspSymbolMatch{ found: false; uri: ""; line: 0; signature: ""; kind: 0 }
+	for ent in entries {
+		if !ent.parseOk || ent.modAlias != "" {
+			continue
+		}
+		for d in ent.file.decls {
+			match *d {
+				.Struct(_, vis, nm, tps, flds) => {
+					if qualifier == "" && nm == word {
+						let ln = LspFindLineOfTokenPattern(ent.text, "struct", nm)
+						return LspSymbolMatch{
+							found: true
+							uri: ent.uri
+							line: ln
+							signature: syntax.VisPrefix(vis) + "struct " + nm + LspFormatTypeParams(tps)
+							kind: 23
+						}
+					}
+					if qualifier == nm {
+						let stLn = LspFindLineOfTokenPattern(ent.text, "struct", nm)
+						for fd in flds {
+							if fd.name == word {
+								let fl = LspFindLineInRange(ent.text, stLn, fd.name, true)
+								return LspSymbolMatch{
+									found: true
+									uri: ent.uri
+									line: if fl >= 0 { fl } else { stLn }
+									signature: nm + "." + fd.name + ": " + LspFormatTypeNode(fd.typ)
+									kind: 8
+								}
+							}
+						}
+					}
+				}
+				.Enum(_, vis, nm, tps, _, _, vars) => {
+					if qualifier == "" && nm == word {
+						let ln = LspFindLineOfTokenPattern(ent.text, "enum", nm)
+						return LspSymbolMatch{
+							found: true
+							uri: ent.uri
+							line: ln
+							signature: syntax.VisPrefix(vis) + "enum " + nm + LspFormatTypeParams(tps)
+							kind: 10
+						}
+					}
+					let enLn = LspFindLineOfTokenPattern(ent.text, "enum", nm)
+					for vd in vars {
+						if vd.name == word && (qualifier == "" || qualifier == nm) {
+							let vl = LspFindLineInRange(ent.text, enLn, vd.name, false)
+							return LspSymbolMatch{
+								found: true
+								uri: ent.uri
+								line: if vl >= 0 { vl } else { enLn }
+								signature: nm + "." + vd.name
+								kind: 22
+							}
+						}
+					}
+				}
+				.Trait(_, vis, nm, tps, _, _, _) => {
+					if qualifier == "" && nm == word {
+						let ln = LspFindLineOfTokenPattern(ent.text, "trait", nm)
+						return LspSymbolMatch{
+							found: true
+							uri: ent.uri
+							line: ln
+							signature: syntax.VisPrefix(vis) + "trait " + nm + LspFormatTypeParams(tps)
+							kind: 11
+						}
+					}
+				}
+				.Func(fn) => {
+					if qualifier == "" && fn.name == word {
+						let ln = if fn.line > 0 { fn.line - 1 } else { LspFindLineOfTokenPattern(ent.text, "fun", fn.name) }
+						return LspSymbolMatch{
+							found: true
+							uri: ent.uri
+							line: ln
+							signature: LspFormatFuncSig(fn)
+							kind: 12
+						}
+					}
+				}
+				.Def(_, _, _, _, typeName, _, methods, _) => {
+					for m in methods {
+						if m.name == word && (qualifier == "" || qualifier == typeName) {
+							let ln = if m.line > 0 { m.line - 1 } else { LspFindLineOfTokenPattern(ent.text, "fun", m.name) }
+							return LspSymbolMatch{
+								found: true
+								uri: ent.uri
+								line: ln
+								signature: typeName + "." + m.name + " — " + LspFormatFuncSig(m)
+								kind: 6
+							}
+						}
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+	notFound
+}
+
+fun LspSpecFindSymbol(
+	var state: LspState,
+	uri: String,
+	text: String,
+	line: I64,
+	col: I64,
+	isHover: Bool,
+) -> LspSymbolMatch {
+	let ctx = LspWordContextAt(text, line, col)
+	if ctx.word == "" {
+		return LspSymbolMatch{ found: false; uri: ""; line: 0; signature: ""; kind: 0 }
+	}
+	if isHover {
+		let kwDoc = LspSpecKeywordDoc(ctx.word)
+		if kwDoc != "" && ctx.qualifier == "" {
+			return LspSymbolMatch{
+				found: true
+				uri: ""
+				line: 0
+				signature: kwDoc
+				kind: 14
+			}
+		}
+	}
+	let filePath = LspCleanPath(LspUriToPath(uri))
+	let pr = spec.ParseSpecSource(text, filePath)
+	let .(entries, _, _) = LspSpecLoadTargetModule(var state, uri, pr.spec)
+	let hit = LspSpecFindInTargetEntries(entries, ctx.word, ctx.qualifier)
+	if hit.found {
+		return hit
+	}
+	LspSpecFindInTargetEntries(entries, ctx.word, "")
+}
+
+fun LspSpecCollectCompletions(
+	var state: LspState,
+	uri: String,
+	text: String,
+	line: I64,
+	col: I64,
+) -> List[LspCompletion] {
+	let out: List[LspCompletion] = []
+	let seen: Set[String] = []
+	let ctx = LspWordContextAt(text, line, col)
+	let filePath = LspCleanPath(LspUriToPath(uri))
+	let pr = spec.ParseSpecSource(text, filePath)
+	let .(entries, _, _) = LspSpecLoadTargetModule(var state, uri, pr.spec)
+
+	if ctx.isDot {
+		let q = ctx.qualifier
+		for ent in entries {
+			if !ent.parseOk || ent.modAlias != "" {
+				continue
+			}
+			for d in ent.file.decls {
+				match *d {
+					.Struct(_, _, nm, _, flds) => {
+						if q == "" || q == nm {
+							for fd in flds {
+								if !seen.Has(fd.name) {
+									seen.Add(fd.name)
+									out.Push(LspCompletion{ label: fd.name; kind: 5; detail: LspFormatTypeNode(fd.typ) })
+								}
+							}
+						}
+					}
+					.Enum(_, _, nm, _, _, _, vars) => {
+						if q == "" || q == nm {
+							for vd in vars {
+								if !seen.Has(vd.name) {
+									seen.Add(vd.name)
+									out.Push(LspCompletion{ label: vd.name; kind: 20; detail: nm })
+								}
+							}
+						}
+					}
+					.Def(_, _, _, _, nm, _, methods, _) => {
+						if q == "" || q == nm {
+							for m in methods {
+								if !seen.Has(m.name) {
+									seen.Add(m.name)
+									out.Push(LspCompletion{ label: m.name; kind: 2; detail: LspFormatFuncSig(m) })
+								}
+							}
+						}
+					}
+					_ => {}
+				}
+			}
+		}
+		return out
+	}
+
+	let kws: List[String] = [
+		"spec", "module", "import", "policy", "forbid", "allow", "call",
+		"struct", "enum", "trait", "fun", "internal", "pub", "where",
+		"invariant", "domain", "instantiate", "requires", "ensures", "examples",
+		"gen", "machine", "for", "init", "state", "initial", "terminal",
+		"actions", "when", "old", "let", "match", "if", "else", "true", "false",
+	]
+	for kw in kws {
+		if !seen.Has(kw) {
+			seen.Add(kw)
+			out.Push(LspCompletion{ label: kw; kind: 14; detail: "keyword" })
+		}
+	}
+	let caps: List[String] = ["unsafe", "alloc", "blocking", "fs", "net", "process", "threads", "gc"]
+	for cap in caps {
+		if !seen.Has(cap) {
+			seen.Add(cap)
+			out.Push(LspCompletion{ label: cap; kind: 21; detail: "policy capability" })
+		}
+	}
+	for ent in entries {
+		if !ent.parseOk || ent.modAlias != "" {
+			continue
+		}
+		for d in ent.file.decls {
+			match *d {
+				.Struct(_, _, nm, _, _) => {
+					if !seen.Has(nm) {
+						seen.Add(nm)
+						out.Push(LspCompletion{ label: nm; kind: 22; detail: "struct" })
+					}
+				}
+				.Enum(_, _, nm, _, _, _, _) => {
+					if !seen.Has(nm) {
+						seen.Add(nm)
+						out.Push(LspCompletion{ label: nm; kind: 13; detail: "enum" })
+					}
+				}
+				.Trait(_, _, nm, _, _, _, _) => {
+					if !seen.Has(nm) {
+						seen.Add(nm)
+						out.Push(LspCompletion{ label: nm; kind: 8; detail: "trait" })
+					}
+				}
+				.Func(fn) => {
+					if !seen.Has(fn.name) {
+						seen.Add(fn.name)
+						out.Push(LspCompletion{ label: fn.name; kind: 3; detail: LspFormatFuncSig(fn) })
+					}
+				}
+				.Def(_, _, _, _, nm, _, methods, _) => {
+					for m in methods {
+						let qual = nm + "." + m.name
+						if !seen.Has(qual) {
+							seen.Add(qual)
+							out.Push(LspCompletion{ label: qual; kind: 2; detail: LspFormatFuncSig(m) })
+						}
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+	out
+}

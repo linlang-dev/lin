@@ -324,7 +324,8 @@ async function restartLsp(output, diagnostics, syncOpen) {
 }
 
 function isSupportedLspDocument(doc) {
-	return !!doc && doc.languageId === 'lin' && (doc.uri.scheme === 'file' || doc.uri.scheme === 'untitled');
+	return !!doc && (doc.languageId === 'lin' || doc.languageId === 'lins') &&
+		(doc.uri.scheme === 'file' || doc.uri.scheme === 'untitled');
 }
 
 function toPosition(position) {
@@ -340,7 +341,9 @@ function activate(context) {
 	const diagnostics = vscode.languages.createDiagnosticCollection('lin');
 	const linSelector = [
 		{ scheme: 'file', language: 'lin' },
-		{ scheme: 'untitled', language: 'lin' }
+		{ scheme: 'untitled', language: 'lin' },
+		{ scheme: 'file', language: 'lins' },
+		{ scheme: 'untitled', language: 'lins' }
 	];
 	context.subscriptions.push(output, diagnostics);
 
@@ -351,7 +354,7 @@ function activate(context) {
 		client.notify('textDocument/didOpen', {
 			textDocument: {
 				uri: doc.uri.toString(),
-				languageId: 'lin',
+				languageId: doc.languageId,
 				version: doc.version,
 				text: doc.getText()
 			}
