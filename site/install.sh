@@ -2,7 +2,8 @@
 # Lin installer for Linux (including WSL), macOS and Windows POSIX shells.
 # Usage: curl -fsSL https://linlang-dev.github.io/lin/install.sh | sh
 # Optional env vars:
-#   LIN_VERSION      Install a specific release tag (default: latest)
+#   LIN_VERSION      Install a specific release tag (or stable/latest/pre/prerelease)
+#   LIN_CHANNEL      Release channel: stable (default) or pre (alias: prerelease)
 #   LIN_INSTALL_DIR  Target directory (default: $HOME/.lin)
 #   LIN_REPO         Override GitHub repository (default: linlang-dev/lin)
 set -eu
@@ -64,11 +65,50 @@ if [ "$OS" = "macos" ] && [ "$ARCH" != "aarch64" ]; then
   exit 1
 fi
 
+CHANNEL="$(printf '%s' "${LIN_CHANNEL:-stable}" | tr '[:upper:]' '[:lower:]')"
+if [ "$CHANNEL" = "latest" ]; then
+  CHANNEL="stable"
+fi
 VERSION="${LIN_VERSION:-}"
+case "$VERSION" in
+  stable|latest) CHANNEL="stable"; VERSION="" ;;
+  pre|prerelease) CHANNEL="pre"; VERSION="" ;;
+esac
+case "$CHANNEL" in
+  stable|pre|prerelease) ;;
+  *)
+    echo "error: invalid LIN_CHANNEL '$CHANNEL' (expected: stable or pre)" >&2
+    exit 1
+    ;;
+esac
+
 if [ -z "$VERSION" ]; then
-  echo "Resolving latest Lin release..."
-  LATEST_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
-  VERSION="${LATEST_URL##*/}"
+  if [ "$CHANNEL" = "pre" ] || [ "$CHANNEL" = "prerelease" ]; then
+    echo "Resolving latest Lin release (pre channel)..."
+    if [ "$REPO" = "linlang-dev/lin" ]; then
+      REL_JSON="$(curl -fsSL --max-time 15 "https://linlang-dev.github.io/lin/releases.json" 2>/dev/null || true)"
+      if [ -n "$REL_JSON" ]; then
+        VERSION="$(printf '%s' "$REL_JSON" | tr -d '\r\n' | sed -n 's/.*"prerelease"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+        if [ -z "$VERSION" ]; then
+          VERSION="$(printf '%s' "$REL_JSON" | tr -d '\r\n' | sed -n 's/.*"stable"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+        fi
+      fi
+    fi
+    if [ -z "$VERSION" ]; then
+      ATOM_XML="$(curl -fsSL --max-time 30 "https://github.com/${REPO}/releases.atom" 2>/dev/null || true)"
+      if [ -n "$ATOM_XML" ]; then
+        VERSION="$(printf '%s' "$ATOM_XML" | grep -o '/releases/tag/[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*[^"<'"'"'?#/ ]*' | sed 's|^/releases/tag/||' | head -n 1 || true)"
+      fi
+    fi
+    if [ -z "$VERSION" ]; then
+      LATEST_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
+      VERSION="${LATEST_URL##*/}"
+    fi
+  else
+    echo "Resolving latest Lin release..."
+    LATEST_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
+    VERSION="${LATEST_URL##*/}"
+  fi
   if [ -z "$VERSION" ] || [ "$VERSION" = "latest" ]; then
     echo "error: failed to resolve latest release version; set LIN_VERSION explicitly" >&2
     exit 1

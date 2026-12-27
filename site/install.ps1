@@ -3,7 +3,8 @@
 # Git Bash / MSYS2: curl -fsSL https://linlang-dev.github.io/lin/install.sh | sh
 # Nushell: ^powershell.exe -NoProfile -Command 'irm https://linlang-dev.github.io/lin/install.ps1 | iex'
 # Optional env vars:
-#   $env:LIN_VERSION      Install a specific release tag (default: latest)
+#   $env:LIN_VERSION      Install a specific release tag (or stable/latest/pre/prerelease)
+#   $env:LIN_CHANNEL      Release channel: stable (default) or pre (alias: prerelease)
 #   $env:LIN_INSTALL_DIR  Target directory (default: $HOME\.lin)
 #   $env:LIN_REPO         Override GitHub repository (default: linlang-dev/lin)
 
@@ -32,21 +33,75 @@ switch ($ArchRaw) {
   default { throw "Unsupported Windows architecture: $ArchRaw" }
 }
 
-$Version = $env:LIN_VERSION
+$Channel = if ($env:LIN_CHANNEL) { $env:LIN_CHANNEL.Trim().ToLowerInvariant() } else { 'stable' }
+if ($Channel -eq 'latest') { $Channel = 'stable' }
+$Version = if ($env:LIN_VERSION) { $env:LIN_VERSION.Trim() } else { '' }
+switch ($Version.ToLowerInvariant()) {
+  'stable'     { $Channel = 'stable'; $Version = '' }
+  'latest'     { $Channel = 'stable'; $Version = '' }
+  'pre'        { $Channel = 'pre'; $Version = '' }
+  'prerelease' { $Channel = 'pre'; $Version = '' }
+}
+if ($Channel -ne 'stable' -and $Channel -ne 'pre' -and $Channel -ne 'prerelease') {
+  throw "Invalid LIN_CHANNEL '$Channel' (expected: stable or pre)"
+}
+
 if (-not $Version) {
-  Write-Host 'Resolving latest Lin release...'
-  try {
-    $req = [System.Net.HttpWebRequest]::Create("https://github.com/$Repo/releases/latest")
-    $req.UserAgent = 'lin-installer'
-    $req.AllowAutoRedirect = $false
-    $resp = $req.GetResponse()
-    $loc = $resp.Headers['Location']
-    $resp.Close()
-    if ($loc -and $loc -match '/tag/([^/?#]+)$') {
-      $Version = $Matches[1]
+  if ($Channel -eq 'pre' -or $Channel -eq 'prerelease') {
+    Write-Host 'Resolving latest Lin release (pre channel)...'
+    if ($Repo -eq 'linlang-dev/lin') {
+      try {
+        $ch = Invoke-RestMethod -Uri 'https://linlang-dev.github.io/lin/releases.json' -TimeoutSec 15 -Headers @{ 'User-Agent' = 'lin-installer' }
+        if ($ch.prerelease -and "$($ch.prerelease)" -ne '') {
+          $Version = "$($ch.prerelease)"
+        } elseif ($ch.stable -and "$($ch.stable)" -ne '') {
+          $Version = "$($ch.stable)"
+        }
+      } catch {
+        $Version = ''
+      }
     }
-  } catch {
-    $Version = ''
+    if (-not $Version) {
+      try {
+        $atomResp = Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/$Repo/releases.atom" -TimeoutSec 30 -Headers @{ 'User-Agent' = 'lin-installer' }
+        $atomText = if ($atomResp.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($atomResp.Content) } else { [string]$atomResp.Content }
+        if ($atomText -match '/releases/tag/([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)') {
+          $Version = $Matches[1]
+        }
+      } catch {
+        $Version = ''
+      }
+    }
+    if (-not $Version) {
+      try {
+        $rels = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases?per_page=20" -Headers @{ 'User-Agent' = 'lin-installer' }
+        foreach ($r in $rels) {
+          if (-not $r.draft -and $r.tag_name -match '^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') {
+            $Version = $r.tag_name
+            break
+          }
+        }
+      } catch {
+        $Version = ''
+      }
+    }
+  } else {
+    Write-Host 'Resolving latest Lin release...'
+  }
+  if (-not $Version) {
+    try {
+      $req = [System.Net.HttpWebRequest]::Create("https://github.com/$Repo/releases/latest")
+      $req.UserAgent = 'lin-installer'
+      $req.AllowAutoRedirect = $false
+      $resp = $req.GetResponse()
+      $loc = $resp.Headers['Location']
+      $resp.Close()
+      if ($loc -and $loc -match '/tag/([^/?#]+)$') {
+        $Version = $Matches[1]
+      }
+    } catch {
+      $Version = ''
+    }
   }
   if (-not $Version) {
     $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ 'User-Agent' = 'lin-installer' }
