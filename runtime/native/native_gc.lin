@@ -187,6 +187,26 @@ unsafe var gGcTotalPauseNs: I64 = 0
 
 unsafe var gGcLastPauseNs: I64 = 0
 
+unsafe var gGcSweepGen: I64 = 0 // always even: 0, 2, 4, ...
+
+unsafe var gGcSweepActive: I64 = 0
+
+unsafe var gGcSweepInFlight: I64 = 0
+
+unsafe var gSweepCursor: ?*RtGcSpan = .None
+
+unsafe var gGcSweptLiveBytes: I64 = 0
+
+unsafe var gGcSweptLiveCount: I64 = 0
+
+unsafe var gGcNewAllocBytes: I64 = 0
+
+unsafe var gGcNewAllocCount: I64 = 0
+
+unsafe var gGcSweepBeforeBytes: I64 = 0
+
+unsafe var gGcSweepPauseNs: I64 = 0
+
 unsafe var gHeapProfInit: I64 = 0
 
 unsafe var gHeapProfEnabled: I64 = 0
@@ -283,7 +303,9 @@ const GC_SYNC_STW: I64 = 4
 // (or R2 == R1 == RANK_SYNC_OBJ with strictly greater unsigned lock address for multi-channel select).
 const RANK_SCHED_INIT: I64 = 10
 const RANK_NETPOLL_INIT: I64 = 15
-const RANK_GC_ALLOC: I64 = 20
+const RANK_GC_CENTRAL: I64 = 20
+const RANK_GC_HEAP: I64 = 23
+const RANK_GC_ALL_SPANS: I64 = 26
 const RANK_THREAD_LIST: I64 = 30
 const RANK_GC_PINNED: I64 = 35
 const RANK_ALL_COROS: I64 = 40
@@ -355,7 +377,17 @@ unsafe var gThreadList: ?*RtNatThread = .None
 
 unsafe var gGcFlagsLock: I64 = 0
 
-unsafe var gGcAllocLock: I64 = 0
+@ReprC
+struct RtPaddedLock {
+	pub lock: I64
+	pub pad: Array[I64, 7]
+}
+
+unsafe var gClassLocks: Array[RtPaddedLock, 50] = Array.Zero()
+
+unsafe var gGcHeapLock: I64 = 0
+
+unsafe var gAllSpansLock: I64 = 0
 
 unsafe var gGcMarkLock: I64 = 0
 
@@ -556,9 +588,21 @@ unsafe var gBgWakeEvent: ?*CVoid = .None
 
 unsafe var gBgThreadHandle: ?*CVoid = .None
 
+unsafe var gBgHelperThreads: Array[?*CVoid, 3] = Array.Zero()
+
+unsafe var gBgHelperEvents: Array[?*CVoid, 3] = Array.Zero()
+
+unsafe var gBgHelperSleeping: Array[I64, 3] = Array.Zero()
+
+unsafe var gBgHelperIds: Array[I64, 3] = Array.Zero()
+
+unsafe var gBgHelperCount: I64 = 0
+
 unsafe var gBgWorkerStarted: I64 = 0
 
 unsafe var gBgStopRequested: I64 = 0
+
+unsafe var gMarkWorkPhase: I64 = 0
 
 // Step 2: Size-Class Segregated 8KB Span Page Allocator + 3-Level 48-bit PageMap
 const NAT_PAGE_SIZE: I64 = 8192
@@ -567,12 +611,34 @@ const NAT_CHUNK_PAGES: I64 = 8
 
 const NAT_CHUNK_SIZE: I64 = 65536
 
+const NAT_LARGE_CHUNK_PAGES: I64 = 128
+
+const NAT_LARGE_CHUNK_SIZE: I64 = 1048576
+
+const NAT_LARGE_POOL_MAX_PAGES: I64 = 64
+
+const NAT_LARGE_BUCKETS: I64 = 16
+
 const NAT_NUM_CLASSES: I64 = 25
 
 @ReprC
+struct RtLargeChunk {
+	pub base: U64
+	pub limit: U64
+	pub totalPages: I64
+	pub next: ?*RtLargeChunk
+	pub prev: ?*RtLargeChunk
+}
+
+@ReprC
 struct RtGcSpan {
-	pub next: ?*RtGcSpan // gAllSpans (all spans ever registered or active)
-	pub classNext: ?*RtGcSpan // gClassSpans[sc] or gFreeSpans
+	pub next: ?*RtGcSpan // gAllSpans (doubly-linked)
+	pub prev: ?*RtGcSpan
+	pub classNext: ?*RtGcSpan // gClassSpans[sc], gFreeSpans, gLargeFreeBuckets[b], or gSpanStructFreeList
+	pub classPrev: ?*RtGcSpan
+	pub allocNext: ?*RtGcSpan // gAllSpanStructs master list (for leak-free shutdown)
+	pub poolChunk: ?*RtLargeChunk // non-None iff span belongs to a 1 MiB pooled large chunk
+	pub smallChunk: ?*RtGcChunkNode // non-None iff span belongs to a 64 KiB small chunk
 	pub base: U64 // 8KB-aligned payload start
 	pub limit: U64 // base + numPages * 8192
 	pub elemSize: I64 // size class bytes (16..4096) or large payload size
@@ -582,10 +648,14 @@ struct RtGcSpan {
 	pub allocCursor: I64 // bitmap word hint (0..7)
 	pub descCap: I64
 	pub isFreeSpan: I64 // atomic release/acquire: 1 = free, 0 = active
+	pub sweepGen: I64
 	pub sizeClass: I32 // 0..24, or -1 for large span
 	pub numPages: I32 // 1 for normal, >=1 for large
 	pub elemShift: I32 // log2(elemSize) when power of 2, else -1
 	pub inClassList: Bool
+	pub dirty: Bool
+	pub inLargePool: Bool
+	pub hasScanDescs: Bool
 	pub descs: ?**RtTypeDesc
 	pub allocBits: Array[U64, 8]
 	pub markBits: Array[U64, 8]
@@ -594,7 +664,11 @@ struct RtGcSpan {
 @ReprC
 struct RtGcChunkNode {
 	pub ptr: *CVoid
+	pub base: U64
 	pub next: ?*RtGcChunkNode
+	pub prev: ?*RtGcChunkNode
+	pub freePages: I64
+	pub spans: Array[?*RtGcSpan, 8]
 }
 
 @ReprC
@@ -613,62 +687,133 @@ struct RtMarkWorkItem {
 	pub desc: *RtTypeDesc
 }
 
+@ReprC
+struct RtMarkBuf {
+	pub next: ?*RtMarkBuf
+	pub allocNext: ?*RtMarkBuf
+	pub count: I64
+	pub items: Array[RtMarkWorkItem, 256]
+}
+
 unsafe var gPageMapL1: ?*?*RtPageL2 = .None
 
 unsafe var gAllSpans: ?*RtGcSpan = .None
 
+unsafe var gAllSpanStructs: ?*RtGcSpan = .None
+
+unsafe var gSpanStructFreeList: ?*RtGcSpan = .None
+
 unsafe var gFreeSpans: ?*RtGcSpan = .None
+
+unsafe var gFreeSpanCount: I64 = 0
+
+unsafe var gSweepCursorEmpty: I64 = 0
 
 unsafe var gClassSpans: Array[?*RtGcSpan, 50] = Array.Zero()
 
 unsafe var gChunkList: ?*RtGcChunkNode = .None
 
-unsafe var gMarkStack: ?*RtMarkWorkItem = .None
+unsafe var gLargeChunkList: ?*RtLargeChunk = .None
 
-unsafe var gMarkStackLen: I64 = 0
+unsafe var gLargeFreeBuckets: Array[?*RtGcSpan, 16] = Array.Zero()
 
-unsafe var gMarkStackCap: I64 = 0
+unsafe var gLargePoolFreePages: I64 = 0
+
+unsafe var gMarkFullList: ?*RtMarkBuf = .None
+
+unsafe var gMarkEmptyList: ?*RtMarkBuf = .None
+
+unsafe var gMarkAllBufs: ?*RtMarkBuf = .None
+
+unsafe var gMarkWorkBuf: ?*RtMarkBuf = .None
+
+unsafe var gMarkActiveWorkers: I64 = 0
+
+unsafe var gGcCpuInit: I64 = 0
+
+unsafe var gGcCpuHasPopcnt: I64 = 0
+
+unsafe var gGcCpuHasBmi1: I64 = 0
+
+@NoGC
+fun PopCountSwar64(vIn: U64) -> I64 {
+	var v = vIn - ((vIn >> (1 as U64)) & (0x5555555555555555 as U64))
+	v = (v & (0x3333333333333333 as U64)) + ((v >> (2 as U64)) & (0x3333333333333333 as U64))
+	v = (v + (v >> (4 as U64))) & (0x0F0F0F0F0F0F0F0F as U64)
+	(((v * (0x0101010101010101 as U64)) >> (56 as U64)) & (0xFF as U64)) as I64
+}
+
+@NoGC
+unsafe fun __LinRtCpuIdRaw(leaf: U32, subleaf: U32, out4: *U32) {
+	_ = leaf
+	_ = subleaf
+	unsafe {
+		out4[0] = 0u32
+		out4[1] = 0u32
+		out4[2] = 0u32
+		out4[3] = 0u32
+	}
+}
+
+@NoGC
+fun __LinRtPopcnt64Raw(x: U64) -> I64 {
+	PopCountSwar64(x)
+}
+
+@NoGC
+fun __LinRtTzcnt64Raw(x: U64) -> I64 {
+	PopCountSwar64(~x & (x - 1u64))
+}
+
+@NoGC
+fun EnsureGcCpuFeatures() {
+	unsafe {
+		if LinNatAtomicLoadI64(&gGcCpuInit) == 2 {
+			return
+		}
+		if LinNatAtomicCasI64(&gGcCpuInit, 0, 1) {
+			if BuildTarget.ARCH == .X86_64 {
+				var regs: Array[U32, 4] = Array.Zero()
+				__LinRtCpuIdRaw(0u32, 0u32, regs.AsPtr())
+				let maxLeaf = regs[0]
+				if maxLeaf >= 1u32 {
+					__LinRtCpuIdRaw(1u32, 0u32, regs.AsPtr())
+					if (regs[2] & (1u32 << 23u32)) != 0u32 {
+						LinNatAtomicStoreI64(&gGcCpuHasPopcnt, 1)
+					}
+				}
+				if maxLeaf >= 7u32 {
+					__LinRtCpuIdRaw(7u32, 0u32, regs.AsPtr())
+					if (regs[1] & (1u32 << 3u32)) != 0u32 {
+						LinNatAtomicStoreI64(&gGcCpuHasBmi1, 1)
+					}
+				}
+			}
+			LinNatAtomicStoreI64(&gGcCpuInit, 2)
+		}
+	}
+}
 
 @NoGC
 fun PopCountU64(vIn: U64) -> I64 {
-	var v = vIn
-	v = v - ((v >> (1 as U64)) & (0x5555555555555555 as U64))
-	v = (v & (0x3333333333333333 as U64)) + ((v >> (2 as U64)) & (0x3333333333333333 as U64))
-	v = v + (v >> (4 as U64)) & (0x0F0F0F0F0F0F0F0F as U64)
-	(((v * 0x0101010101010101 as U64) >> (56 as U64)) & (0xFF as U64)) as I64
+	if BuildTarget.ARCH == .AArch64 {
+		return __LinRtPopcnt64Raw(vIn)
+	}
+	if BuildTarget.ARCH == .X86_64 && unsafe gGcCpuHasPopcnt != 0 {
+		return __LinRtPopcnt64Raw(vIn)
+	}
+	PopCountSwar64(vIn)
 }
 
 @NoGC
 fun CtzU64(vIn: U64) -> I64 {
-	var v = vIn
-	if v == 0 as U64 {
-		return 64
+	if BuildTarget.ARCH == .AArch64 {
+		return __LinRtTzcnt64Raw(vIn)
 	}
-	var n: I64 = 0
-	if (v & (0xFFFFFFFF as U64)) == 0 as U64 {
-		n += 32
-		v = v >> (32 as U64)
+	if BuildTarget.ARCH == .X86_64 && unsafe gGcCpuHasBmi1 != 0 {
+		return __LinRtTzcnt64Raw(vIn)
 	}
-	if (v & (0xFFFF as U64)) == 0 as U64 {
-		n += 16
-		v = v >> (16 as U64)
-	}
-	if (v & (0xFF as U64)) == 0 as U64 {
-		n += 8
-		v = v >> (8 as U64)
-	}
-	if (v & (0xF as U64)) == 0 as U64 {
-		n += 4
-		v = v >> (4 as U64)
-	}
-	if (v & (0x3 as U64)) == 0 as U64 {
-		n += 2
-		v = v >> (2 as U64)
-	}
-	if (v & (0x1 as U64)) == 0 as U64 {
-		n += 1
-	}
-	n
+	PopCountSwar64(~vIn & (vIn - 1u64))
 }
 
 @NoGC
@@ -809,31 +954,52 @@ fun PageMapSetRange(baseAddr: U64, nPages: I64, span: ?*RtGcSpan) {
 }
 
 @NoGC
+fun AllocMarkBufLocked() -> *RtMarkBuf {
+	unsafe {
+		if let .Some(b) = gMarkEmptyList {
+			gMarkEmptyList = (*b).next
+			(*b).next = .None
+			(*b).count = 0
+			return b
+		}
+		let b = c_calloc(1 as CSize, SizeOf[RtMarkBuf]() as CSize) as *RtMarkBuf
+		if b as I64 == 0 {
+			OomAbort()
+		}
+		(*b).allocNext = gMarkAllBufs
+		gMarkAllBufs = .Some(b)
+		b
+	}
+}
+
+@NoGC
+fun FreeMarkBufLocked(b: *RtMarkBuf) {
+	unsafe {
+		(*b).count = 0
+		(*b).next = gMarkEmptyList
+		gMarkEmptyList = .Some(b)
+	}
+}
+
+@NoGC
 fun MarkWorkPush(obj: *CVoid, desc: *RtTypeDesc) {
 	unsafe {
-		if gMarkStackLen >= gMarkStackCap {
-			var ncap = if gMarkStackCap > 0 {
-				gMarkStackCap * 2
-			} else {
-				1024
+		let b = match gMarkWorkBuf {
+			.Some(p) => p
+			.None => {
+				let nb = AllocMarkBufLocked()
+				gMarkWorkBuf = .Some(nb)
+				nb
 			}
-			let prev: ?*CVoid = match gMarkStack {
-				.Some(p) => .Some(p as *CVoid)
-				.None => .None
-			}
-			let nbuf = match c_realloc(prev, (ncap as I64 * SizeOf[RtMarkWorkItem]()) as CSize) {
-				.Some(p) => p as *RtMarkWorkItem
-				.None => {
-					c_abort()
-					return
-				}
-			}
-			gMarkStack = .Some(nbuf)
-			gMarkStackCap = ncap
 		}
-		if let .Some(ms) = gMarkStack {
-			ms[gMarkStackLen] = RtMarkWorkItem{ obj: obj; desc: desc }
-			gMarkStackLen += 1
+		let c = (*b).count
+		(*b).items[c] = RtMarkWorkItem{ obj: obj; desc: desc }
+		let nc = c + 1
+		(*b).count = nc
+		if nc >= 256 {
+			(*b).next = gMarkFullList
+			gMarkFullList = .Some(b)
+			gMarkWorkBuf = .None
 		}
 	}
 }
@@ -918,11 +1084,37 @@ fun TraceList(raw: *CVoid) {
 			if ek != ELEM_RAW && len > 0 {
 				let arr = d as *U8
 				let esz = (*lp).elemSize as I64
-				let ed = (*lp).elemDesc
-				var i = 0
-				for i < len {
-					GcMarkElem(arr + esz * i, ek, ed)
-					i += 1
+				if ek == ELEM_PTR || ek == ELEM_STR {
+					var outBufOpt: ?*RtMarkBuf = .None
+					var lastPage: U64 = 0 as U64
+					var lastSpan: ?*RtGcSpan = .None
+					var i = 0
+					for i < len {
+						GcMarkPtrLocalBuf(*((arr + esz * i) as **CVoid), &outBufOpt, &lastPage, &lastSpan)
+						i += 1
+					}
+					if let .Some(ob) = outBufOpt {
+						var woke = false
+						RtLock(&gGcMarkLock, RANK_GC_MARK)
+						if (*ob).count > 0 {
+							(*ob).next = gMarkFullList
+							gMarkFullList = .Some(ob)
+							woke = true
+						} else {
+							FreeMarkBufLocked(ob)
+						}
+						RtUnlock(&gGcMarkLock)
+						if woke && LinNatAtomicLoadI64(&gMarkWorkPhase) != 0 && gBgHelperCount > 0 {
+							WakeSleepingMarkHelpers(1)
+						}
+					}
+				} else {
+					let ed = (*lp).elemDesc
+					var i = 0
+					for i < len {
+						GcMarkElem(arr + esz * i, ek, ed)
+						i += 1
+					}
 				}
 			}
 		}
@@ -1374,7 +1566,12 @@ fun GcMarkPtr(payload: *CVoid) {
 			.Some(s) => s
 			.None => return
 		}
-		if LinNatAtomicLoadI64(&(*span).isFreeSpan) != 0 {
+		let isFree = if BuildTarget.ARCH == .X86_64 {
+			(*span).isFreeSpan
+		} else {
+			LinNatAtomicLoadI64(&(*span).isFreeSpan)
+		}
+		if isFree != 0 {
 			return
 		}
 		if addr < (*span).base || addr >= (*span).limit {
@@ -1393,33 +1590,40 @@ fun GcMarkPtr(payload: *CVoid) {
 		}
 		let w = idx >> 6
 		let bitMask = (1 as U64) << ((idx & 63) as U64)
-		if ((LinNatAtomicLoadI64(&(*span).allocBits[w] as *I64) as U64) & bitMask) == 0 as U64 {
+		if ((*span).markBits[w] & bitMask) != 0 as U64 {
 			return
 		}
-		if ((*span).markBits[w] & bitMask) != 0 as U64 {
+		let allocWord = if BuildTarget.ARCH == .X86_64 {
+			(*span).allocBits[w]
+		} else {
+			LinNatAtomicLoadI64(&(*span).allocBits[w] as *I64) as U64
+		}
+		if (allocWord & bitMask) == 0 as U64 {
 			return
 		}
 		if !AtomicMarkBit(&(*span).markBits[w], bitMask) {
 			return
 		}
-		if let .Some(descs) = (*span).descs {
-			let desc = descs[idx]
-			if !(desc as I64 == 0) && DescNeedsScan(desc) {
-				let objBase = if (*span).elemShift >= 0 as I32 {
-					((*span).base + (idx << ((*span).elemShift as I64)) as U64) as *CVoid
-				} else {
-					((*span).base + (idx * (*span).elemSize) as U64) as *CVoid
+		if (*span).hasScanDescs {
+			if let .Some(descs) = (*span).descs {
+				let desc = descs[idx]
+				if !(desc as I64 == 0) && DescNeedsScan(desc) {
+					let objBase = if (*span).elemShift >= 0 as I32 {
+						((*span).base + (idx << ((*span).elemShift as I64)) as U64) as *CVoid
+					} else {
+						((*span).base + (idx * (*span).elemSize) as U64) as *CVoid
+					}
+					RtLock(&gGcMarkLock, RANK_GC_MARK)
+					MarkWorkPush(objBase, desc)
+					RtUnlock(&gGcMarkLock)
 				}
-				RtLock(&gGcMarkLock, RANK_GC_MARK)
-				MarkWorkPush(objBase, desc)
-				RtUnlock(&gGcMarkLock)
 			}
 		}
 	}
 }
 
 @NoGC
-fun GcMarkPtrLocal(payload: *CVoid, localQ: *RtMarkWorkItem, localLen: *I64, lastPage: *U64, lastSpan: *?*RtGcSpan) {
+fun GcMarkPtrLocalBuf(payload: *CVoid, outBufPtr: *?*RtMarkBuf, lastPage: *U64, lastSpan: *?*RtGcSpan) {
 	unsafe {
 		if payload as I64 == 0 {
 			return
@@ -1438,7 +1642,12 @@ fun GcMarkPtrLocal(payload: *CVoid, localQ: *RtMarkWorkItem, localLen: *I64, las
 			.Some(s) => s
 			.None => return
 		}
-		if LinNatAtomicLoadI64(&(*span).isFreeSpan) != 0 {
+		let isFree = if BuildTarget.ARCH == .X86_64 {
+			(*span).isFreeSpan
+		} else {
+			LinNatAtomicLoadI64(&(*span).isFreeSpan)
+		}
+		if isFree != 0 {
 			return
 		}
 		if addr < (*span).base || addr >= (*span).limit {
@@ -1457,38 +1666,55 @@ fun GcMarkPtrLocal(payload: *CVoid, localQ: *RtMarkWorkItem, localLen: *I64, las
 		}
 		let w = idx >> 6
 		let bitMask = (1 as U64) << ((idx & 63) as U64)
-		if ((LinNatAtomicLoadI64(&(*span).allocBits[w] as *I64) as U64) & bitMask) == 0 as U64 {
+		if ((*span).markBits[w] & bitMask) != 0 as U64 {
 			return
 		}
-		if ((*span).markBits[w] & bitMask) != 0 as U64 {
+		let allocWord = if BuildTarget.ARCH == .X86_64 {
+			(*span).allocBits[w]
+		} else {
+			LinNatAtomicLoadI64(&(*span).allocBits[w] as *I64) as U64
+		}
+		if (allocWord & bitMask) == 0 as U64 {
 			return
 		}
 		if !AtomicMarkBit(&(*span).markBits[w], bitMask) {
 			return
 		}
-		if let .Some(descs) = (*span).descs {
-			let desc = descs[idx]
-			if !(desc as I64 == 0) && DescNeedsScan(desc) {
-				let objBase = if (*span).elemShift >= 0 as I32 {
-					((*span).base + (idx << ((*span).elemShift as I64)) as U64) as *CVoid
-				} else {
-					((*span).base + (idx * (*span).elemSize) as U64) as *CVoid
-				}
-				let cur = *localLen
-				if cur < 256 {
-					localQ[cur] = RtMarkWorkItem{ obj: objBase; desc: desc }
-					*localLen = cur + 1
-				} else {
-					// Flush half of localQ + new item to global mark stack under one lock
-					RtLock(&gGcMarkLock, RANK_GC_MARK)
-					var fi: I64 = 128
-					for fi < 256 {
-						MarkWorkPush(localQ[fi].obj, localQ[fi].desc)
-						fi += 1
+		if (*span).hasScanDescs {
+			if let .Some(descs) = (*span).descs {
+				let desc = descs[idx]
+				if !(desc as I64 == 0) && DescNeedsScan(desc) {
+					let objBase = if (*span).elemShift >= 0 as I32 {
+						((*span).base + (idx << ((*span).elemShift as I64)) as U64) as *CVoid
+					} else {
+						((*span).base + (idx * (*span).elemSize) as U64) as *CVoid
 					}
-					MarkWorkPush(objBase, desc)
-					RtUnlock(&gGcMarkLock)
-					*localLen = 128
+					var b = match *outBufPtr {
+						.Some(p) => p
+						.None => {
+							RtLock(&gGcMarkLock, RANK_GC_MARK)
+							let nb = AllocMarkBufLocked()
+							RtUnlock(&gGcMarkLock)
+							*outBufPtr = .Some(nb)
+							nb
+						}
+					}
+					let c = (*b).count
+					(*b).items[c] = RtMarkWorkItem{ obj: objBase; desc: desc }
+					let nc = c + 1
+					(*b).count = nc
+					if nc >= 256 {
+						// Publish full chunk in O(1) so sleeping helper workers can steal it.
+						RtLock(&gGcMarkLock, RANK_GC_MARK)
+						(*b).next = gMarkFullList
+						gMarkFullList = .Some(b)
+						let fresh = AllocMarkBufLocked()
+						RtUnlock(&gGcMarkLock)
+						*outBufPtr = .Some(fresh)
+						if LinNatAtomicLoadI64(&gMarkWorkPhase) != 0 && gBgHelperCount > 0 {
+							WakeSleepingMarkHelpers(1)
+						}
+					}
 				}
 			}
 		}
@@ -1499,29 +1725,81 @@ fun GcMarkPtrLocal(payload: *CVoid, localQ: *RtMarkWorkItem, localLen: *I64, las
 fun DrainMarkWorkBatch(maxItems: I64) -> I64 {
 	unsafe {
 		var processed: I64 = 0
-		var localQ: Array[RtMarkWorkItem, 256] = Array.Zero()
-		var localLen: I64 = 0
+		var curBufOpt: ?*RtMarkBuf = .None
+		var outBufOpt: ?*RtMarkBuf = .None
 		var lastPage: U64 = 0 as U64
 		var lastSpan: ?*RtGcSpan = .None
-		let qPtr = localQ.AsPtr()
+		var activeHeld = false
 		for maxItems <= 0 || processed < maxItems {
-			if localLen == 0 {
-				RtLock(&gGcMarkLock, RANK_GC_MARK)
-				if let .Some(ms) = gMarkStack {
-					for localLen < 64 && gMarkStackLen > 0 {
-						gMarkStackLen -= 1
-						qPtr[localLen] = ms[gMarkStackLen]
-						localLen += 1
-					}
-				}
-				RtUnlock(&gGcMarkLock)
-				if localLen == 0 {
-					break
+			var curEmpty = true
+			if let .Some(cb) = curBufOpt {
+				if (*cb).count > 0 {
+					curEmpty = false
 				}
 			}
-			for localLen > 0 && (maxItems <= 0 || processed < maxItems) {
-				localLen -= 1
-				let item = qPtr[localLen]
+			if curEmpty {
+				// Fast local swap: reuse outBuf before hitting global mark queue.
+				var swapped = false
+				if let .Some(ob) = outBufOpt {
+					if (*ob).count > 0 {
+						let prevCur = curBufOpt
+						curBufOpt = outBufOpt
+						outBufOpt = prevCur
+						swapped = true
+					}
+				}
+				if !swapped {
+					RtLock(&gGcMarkLock, RANK_GC_MARK)
+					if let .Some(cb) = curBufOpt {
+						FreeMarkBufLocked(cb)
+						curBufOpt = .None
+					}
+					var nextOpt = gMarkFullList
+					if let .Some(nb) = nextOpt {
+						gMarkFullList = (*nb).next
+						(*nb).next = .None
+						curBufOpt = .Some(nb)
+					} else if let .Some(wb) = gMarkWorkBuf {
+						if (*wb).count > 0 {
+							gMarkWorkBuf = .None
+							(*wb).next = .None
+							curBufOpt = .Some(wb)
+						}
+					}
+					if let .Some(_) = curBufOpt {
+						if !activeHeld {
+							gMarkActiveWorkers += 1
+							activeHeld = true
+						}
+					} else {
+						if let .Some(ob) = outBufOpt {
+							if (*ob).count > 0 {
+								(*ob).next = gMarkFullList
+								gMarkFullList = .Some(ob)
+							} else {
+								FreeMarkBufLocked(ob)
+							}
+							outBufOpt = .None
+						}
+						if activeHeld {
+							gMarkActiveWorkers -= 1
+							activeHeld = false
+						}
+					}
+					RtUnlock(&gGcMarkLock)
+					if let .None = curBufOpt {
+						break
+					}
+				}
+			}
+			let curBuf = match curBufOpt {
+				.Some(p) => p
+				.None => break
+			}
+			for (*curBuf).count > 0 && (maxItems <= 0 || processed < maxItems) {
+				let ni = (*curBuf).count - 1
+				(*curBuf).count = ni
+				let item = (*curBuf).items[ni]
 				let d = *item.desc
 				if let .Some(tr) = d.trace {
 					tr.Call(item.obj)
@@ -1532,19 +1810,33 @@ fun DrainMarkWorkBatch(maxItems: I64) -> I64 {
 					let pcnt = d.ptrCount as I64
 					for i < pcnt {
 						let off = offs[i] as I64
-						GcMarkPtrLocal(*((base + off) as **CVoid), qPtr, &localLen, &lastPage, &lastSpan)
+						GcMarkPtrLocalBuf(*((base + off) as **CVoid), &outBufOpt, &lastPage, &lastSpan)
 						i += 1
 					}
 				}
 				processed += 1
 			}
 		}
-		if localLen > 0 {
+		if activeHeld || curBufOpt != .None || outBufOpt != .None {
 			RtLock(&gGcMarkLock, RANK_GC_MARK)
-			var fi: I64 = 0
-			for fi < localLen {
-				MarkWorkPush(qPtr[fi].obj, qPtr[fi].desc)
-				fi += 1
+			if let .Some(cb) = curBufOpt {
+				if (*cb).count > 0 {
+					(*cb).next = gMarkFullList
+					gMarkFullList = .Some(cb)
+				} else {
+					FreeMarkBufLocked(cb)
+				}
+			}
+			if let .Some(ob) = outBufOpt {
+				if (*ob).count > 0 {
+					(*ob).next = gMarkFullList
+					gMarkFullList = .Some(ob)
+				} else {
+					FreeMarkBufLocked(ob)
+				}
+			}
+			if activeHeld {
+				gMarkActiveWorkers -= 1
 			}
 			RtUnlock(&gGcMarkLock)
 		}
@@ -1553,8 +1845,140 @@ fun DrainMarkWorkBatch(maxItems: I64) -> I64 {
 }
 
 @NoGC
+fun WakeSleepingMarkHelpers(maxWake: I64) {
+	unsafe {
+		var rem = maxWake
+		if rem <= 0 {
+			return
+		}
+		var i: I64 = 0
+		for i < gBgHelperCount && rem > 0 {
+			if LinNatAtomicLoadI64(&gBgHelperSleeping[i]) != 0 {
+				if let .Some(ev) = gBgHelperEvents[i] {
+					NatOsEventSet(ev)
+					rem -= 1
+				}
+			}
+			i += 1
+		}
+	}
+}
+
+@NoGC
+fun EnsureBgMarkHelpers() {
+	unsafe {
+		if LinNatAtomicLoadI64(&gBgStopRequested) != 0 {
+			return
+		}
+		if gBgHelperCount > 0 {
+			return
+		}
+		// Only spawn helper threads for large live heaps (>= 8 MiB); tiny-heap multi-core
+		// workloads must not compete with extra background OS threads.
+		if LinNatAtomicLoadI64(&gGcLiveBytes as *I64) < 8 * 1024 * 1024 {
+			return
+		}
+		EnsureEventsInit()
+		var i: I64 = 0
+		for i < 3 {
+			let ev = match NatOsEventCreate(false, false) {
+				.Some(e) => e
+				.None => break
+			}
+			gBgHelperIds[i] = i
+			gBgHelperEvents[i] = .Some(ev)
+			LinNatAtomicStoreI64(&gBgHelperSleeping[i], 0)
+			if let .Some(h) = NatOsSpawnBgGcHelperThread(i) {
+				gBgHelperThreads[gBgHelperCount] = .Some(h)
+				gBgHelperCount += 1
+			} else {
+				NatOsEventClose(ev)
+				gBgHelperEvents[i] = .None
+				break
+			}
+			i += 1
+		}
+	}
+}
+
+@NoGC
+fun BgGcMarkHelperProc(arg: ?*CVoid) -> U32 {
+	unsafe {
+		let myIdx = match arg {
+			.Some(p) => *(p as *I64)
+			.None => return 0 as U32
+		}
+		if myIdx < 0 || myIdx >= 3 {
+			return 0 as U32
+		}
+		gTlsIsGcWorker = 1
+		for true {
+			LinNatAtomicStoreI64(&gBgHelperSleeping[myIdx], 1)
+			if let .Some(ev) = gBgHelperEvents[myIdx] {
+				NatOsEventWaitMs(ev, 1000 as U32)
+			}
+			LinNatAtomicStoreI64(&gBgHelperSleeping[myIdx], 0)
+			if LinNatAtomicLoadI64(&gBgStopRequested) != 0 {
+				break
+			}
+			if LinNatAtomicLoadI64(&gMarkWorkPhase) != 0 {
+				_ = DrainMarkWorkBatch(0)
+			}
+		}
+		0 as U32
+	}
+}
+
+@NoGC
 fun DrainMarkWorklist() {
-	_ = DrainMarkWorkBatch(0)
+	unsafe {
+		EnsureBgMarkHelpers()
+		if gBgHelperCount > 0 {
+			RtLock(&gGcMarkLock, RANK_GC_MARK)
+			if let .Some(wb) = gMarkWorkBuf {
+				if (*wb).count > 0 {
+					(*wb).next = gMarkFullList
+					gMarkFullList = .Some(wb)
+					gMarkWorkBuf = .None
+				}
+			}
+			RtUnlock(&gGcMarkLock)
+			LinNatAtomicStoreI64(&gMarkWorkPhase, 1)
+			WakeSleepingMarkHelpers(gBgHelperCount)
+		}
+		for true {
+			_ = DrainMarkWorkBatch(0)
+			var done = false
+			var needWake = false
+			RtLock(&gGcMarkLock, RANK_GC_MARK)
+			if let .Some(wb) = gMarkWorkBuf {
+				if (*wb).count > 0 {
+					(*wb).next = gMarkFullList
+					gMarkFullList = .Some(wb)
+					gMarkWorkBuf = .None
+					needWake = true
+				}
+			}
+			if gMarkFullList == .None && gMarkActiveWorkers == 0 {
+				done = true
+			} else if gMarkFullList != .None {
+				needWake = true
+			}
+			RtUnlock(&gGcMarkLock)
+			if done {
+				break
+			}
+			if needWake && gBgHelperCount > 0 {
+				WakeSleepingMarkHelpers(gBgHelperCount)
+			}
+			if gMarkFullList == .None {
+				NatOsYield()
+			}
+		}
+		if gBgHelperCount > 0 {
+			LinNatAtomicStoreI64(&gMarkWorkPhase, 0)
+		}
+	}
 }
 
 @NoGC
@@ -1565,22 +1989,21 @@ fun FlushThreadWbBuf(th: *RtNatThread) {
 			return
 		}
 		(*th).wbLen = 0
-		var localQ: Array[RtMarkWorkItem, 256] = Array.Zero()
-		var localLen: I64 = 0
+		var outBufOpt: ?*RtMarkBuf = .None
 		var lastPage: U64 = 0 as U64
 		var lastSpan: ?*RtGcSpan = .None
-		let qPtr = localQ.AsPtr()
 		var i: I64 = 0
 		for i < n {
-			GcMarkPtrLocal((*th).wbBuf[i], qPtr, &localLen, &lastPage, &lastSpan)
+			GcMarkPtrLocalBuf((*th).wbBuf[i], &outBufOpt, &lastPage, &lastSpan)
 			i += 1
 		}
-		if localLen > 0 {
+		if let .Some(ob) = outBufOpt {
 			RtLock(&gGcMarkLock, RANK_GC_MARK)
-			var fi: I64 = 0
-			for fi < localLen {
-				MarkWorkPush(qPtr[fi].obj, qPtr[fi].desc)
-				fi += 1
+			if (*ob).count > 0 {
+				(*ob).next = gMarkFullList
+				gMarkFullList = .Some(ob)
+			} else {
+				FreeMarkBufLocked(ob)
 			}
 			RtUnlock(&gGcMarkLock)
 		}
@@ -2046,33 +2469,119 @@ fun GcWalkStackRoots(regsPtr: *U64, startRbp: U64, startRetPc: U64) {
 }
 
 @NoGC
+fun ClassSpanPush(sp: *RtGcSpan, cIdx: I64) {
+	unsafe {
+		if (*sp).inClassList {
+			return
+		}
+		(*sp).classPrev = .None
+		(*sp).classNext = gClassSpans[cIdx]
+		if let .Some(head) = gClassSpans[cIdx] {
+			(*head).classPrev = .Some(sp)
+		}
+		gClassSpans[cIdx] = .Some(sp)
+		(*sp).inClassList = true
+	}
+}
+
+@NoGC
+fun ClassSpanPop(cIdx: I64) -> ?*RtGcSpan {
+	unsafe {
+		let sp = match gClassSpans[cIdx] {
+			.Some(p) => p
+			.None => return .None
+		}
+		let nxt = (*sp).classNext
+		gClassSpans[cIdx] = nxt
+		if let .Some(n) = nxt {
+			(*n).classPrev = .None
+		}
+		(*sp).classPrev = .None
+		(*sp).classNext = .None
+		(*sp).inClassList = false
+		.Some(sp)
+	}
+}
+
+@NoGC
 fun UnlinkClassSpan(span: *RtGcSpan, sc: I64) {
 	unsafe {
 		if !(*span).inClassList {
 			return
 		}
-		var prev: ?*RtGcSpan = .None
-		var cur = gClassSpans[sc]
-		for true {
-			let c = match cur {
-				.Some(p) => p
-				.None => break
-			}
-			let nxt = (*c).classNext
-			if c == span {
-				if let .Some(p) = prev {
-					(*p).classNext = nxt
-				} else {
-					gClassSpans[sc] = nxt
-				}
-				(*span).classNext = .None
-				(*span).inClassList = false
-				return
-			}
-			prev = .Some(c)
-			cur = nxt
+		let pOpt = (*span).classPrev
+		let nOpt = (*span).classNext
+		if let .Some(p) = pOpt {
+			(*p).classNext = nOpt
+		} else {
+			gClassSpans[sc] = nOpt
 		}
+		if let .Some(n) = nOpt {
+			(*n).classPrev = pOpt
+		}
+		(*span).classPrev = .None
+		(*span).classNext = .None
 		(*span).inClassList = false
+	}
+}
+
+@NoGC
+fun FreeSpanPush(sp: *RtGcSpan) {
+	unsafe {
+		(*sp).classPrev = .None
+		(*sp).classNext = gFreeSpans
+		if let .Some(head) = gFreeSpans {
+			(*head).classPrev = .Some(sp)
+		}
+		gFreeSpans = .Some(sp)
+		gFreeSpanCount += 1
+		if let .Some(cn) = (*sp).smallChunk {
+			(*cn).freePages += 1
+		}
+	}
+}
+
+@NoGC
+fun FreeSpanPop() -> ?*RtGcSpan {
+	unsafe {
+		let sp = match gFreeSpans {
+			.Some(p) => p
+			.None => return .None
+		}
+		let nxt = (*sp).classNext
+		gFreeSpans = nxt
+		if let .Some(n) = nxt {
+			(*n).classPrev = .None
+		}
+		(*sp).classPrev = .None
+		(*sp).classNext = .None
+		gFreeSpanCount -= 1
+		if let .Some(cn) = (*sp).smallChunk {
+			(*cn).freePages -= 1
+		}
+		.Some(sp)
+	}
+}
+
+@NoGC
+fun FreeSpanUnlink(sp: *RtGcSpan) {
+	unsafe {
+		let pOpt = (*sp).classPrev
+		let nOpt = (*sp).classNext
+		if let .Some(p) = pOpt {
+			(*p).classNext = nOpt
+		} else {
+			gFreeSpans = nOpt
+		}
+		if let .Some(n) = nOpt {
+			(*n).classPrev = pOpt
+		}
+		(*sp).classPrev = .None
+		(*sp).classNext = .None
+		gFreeSpanCount -= 1
+		if let .Some(cn) = (*sp).smallChunk {
+			(*cn).freePages -= 1
+		}
 	}
 }
 
@@ -2097,6 +2606,7 @@ fun EnsureEventsInit() {
 				}
 				.Some(_) => {}
 			}
+			EnsureGcCpuFeatures()
 			LinNatAtomicStoreI64(&gEventsInitState, 2)
 			return
 		}
@@ -2903,9 +3413,9 @@ pub fun LinProfHeapStop() {
 @NoGC
 pub fun LinProfHeapReset() {
 	unsafe {
-		RtLock(&gGcAllocLock, RANK_GC_ALLOC)
+		RtLock(&gGcHeapLock, RANK_GC_HEAP)
 		gHeapProfLen = 0
-		RtUnlock(&gGcAllocLock)
+		RtUnlock(&gGcHeapLock)
 	}
 }
 
@@ -2916,7 +3426,7 @@ pub fun LinProfHeapDump(buf: *CChar, cap: I64) -> I64 {
 		if buf as I64 == 0 || cap <= 0 {
 			return 0
 		}
-		RtLock(&gGcAllocLock, RANK_GC_ALLOC)
+		RtLock(&gGcHeapLock, RANK_GC_HEAP)
 		var pos: I64 = 0
 		var lineBuf: Array[CChar, 256] = Array.Zero()
 		var i: I64 = 0
@@ -2935,7 +3445,7 @@ pub fun LinProfHeapDump(buf: *CChar, cap: I64) -> I64 {
 			}
 			i += 1
 		}
-		RtUnlock(&gGcAllocLock)
+		RtUnlock(&gGcHeapLock)
 		pos
 	}
 }
@@ -2947,7 +3457,7 @@ pub fun LinProfGcStats(out: *I64) {
 		if out as I64 == 0 {
 			return
 		}
-		RtLock(&gGcAllocLock, RANK_GC_ALLOC)
+		RtLock(&gGcHeapLock, RANK_GC_HEAP)
 		var localBytes: I64 = 0
 		var localCount: I64 = 0
 		let np = LinNatAtomicLoadI64(&gActiveRunQs)
@@ -2966,7 +3476,7 @@ pub fun LinProfGcStats(out: *I64) {
 		*(out + 5) = gGcThreshold as I64
 		*(out + 6) = gGcTotalPauseNs
 		*(out + 7) = gGcLastPauseNs
-		RtUnlock(&gGcAllocLock)
+		RtUnlock(&gGcHeapLock)
 	}
 }
 
@@ -2988,47 +3498,266 @@ fun GcTraceEnabled() -> Bool {
 }
 
 @NoGC
-fun SweepAllSpansAndTrace() {
+fun SweepSingleSpan(sp: *RtGcSpan, sg: I64, outBytes: *I64, outCount: *I64, freeBatch: **RtGcSpan, freeBatchLen: *I64) {
 	unsafe {
-		let traceOn = GcTraceEnabled()
-		RtLock(&gGcAllocLock, RANK_GC_ALLOC)
-		let beforeBytes = gGcLiveBytes as I64
-		SweepAllSpansLocked()
-		let cycleSeq = gGcCycleSeq
-		let sweepNs = gGcLastPauseNs
-		let keptBytes = gGcLiveBytes as I64
-		let keptCount = gGcLiveCount as I64
-		let nextThreshold = gGcThreshold as I64
-		RtUnlock(&gGcAllocLock)
-		if traceOn {
-			let sweepMs = sweepNs as F64 / 1000000.0
+		// Paired with release-store of sweepGen -> isFreeSpan=0 in PrepareSpanForClass* / large alloc.
+		if LinNatAtomicLoadI64(&(*sp).isFreeSpan) != 0 {
+			return
+		}
+		if !LinNatAtomicCasI64(&(*sp).sweepGen, sg - 2, sg - 1) {
+			return
+		}
+		if (*sp).sizeClass < 0 {
+			if ((*sp).markBits[0] & (1 as U64)) == 0 as U64 {
+				RtLock(&gAllSpansLock, RANK_GC_ALL_SPANS)
+				AllSpansUnlinkLocked(sp)
+				RtUnlock(&gAllSpansLock)
+				LinNatAtomicStoreI64(&(*sp).sweepGen, sg)
+				RtLock(&gGcHeapLock, RANK_GC_HEAP)
+				if let .Some(_) = (*sp).poolChunk {
+					LargePoolFreeSpan(sp)
+				} else {
+					PageMapSetRange((*sp).base, (*sp).numPages as I64, .None)
+					NatOsFreeVm((*sp).base as *CVoid, ((*sp).limit - (*sp).base) as CSize)
+					RetireSpanStruct(sp)
+				}
+				RtUnlock(&gGcHeapLock)
+			} else {
+				(*sp).markBits[0] = 0 as U64
+				LinNatAtomicStoreI64(&(*sp).sweepGen, sg)
+				*outBytes += (*sp).elemSize
+				*outCount += 1
+			}
+			return
+		}
+		let nWords = ((*sp).numElems + 63) / 64
+		var w: I64 = 0
+		var liveInSpan: I64 = 0
+		for w < nWords {
+			let kept = (*sp).allocBits[w] & (*sp).markBits[w]
+			(*sp).allocBits[w] = kept
+			(*sp).markBits[w] = 0 as U64
+			liveInSpan += PopCountU64(kept)
+			w += 1
+		}
+		(*sp).freeCount = (*sp).numElems - liveInSpan
+		(*sp).bumpCursor = if liveInSpan == 0 { 0 } else { (*sp).numElems }
+		(*sp).allocCursor = 0
+		(*sp).classPrev = .None
+		(*sp).classNext = .None
+		(*sp).inClassList = false
+		let sc = (*sp).sizeClass as I64
+		LinNatAtomicStoreI64(&(*sp).sweepGen, sg)
+		if liveInSpan == 0 {
+			LinNatAtomicStoreI64(&(*sp).isFreeSpan, 1)
+			let fbLen = *freeBatchLen
+			freeBatch[fbLen] = sp
+			*freeBatchLen = fbLen + 1
+		} else {
+			if (*sp).freeCount > 0 {
+				RtLock(&gClassLocks[sc].lock, RANK_GC_CENTRAL)
+				ClassSpanPush(sp, sc)
+				RtUnlock(&gClassLocks[sc].lock)
+			}
+			*outCount += liveInSpan
+			*outBytes += liveInSpan * (*sp).elemSize
+		}
+	}
+}
+
+@NoGC
+fun SweepBatch(maxSpans: I64) -> I64 {
+	unsafe {
+		if LinNatAtomicLoadI64(&gGcSweepActive) == 0 {
+			return 0
+		}
+		var batch: Array[*RtGcSpan, 64] = Array.Zero()
+		let limit = if maxSpans > 0 && maxSpans <= 64 { maxSpans } else { 32 }
+		var n: I64 = 0
+		var sg: I64 = 0
+		RtLock(&gGcHeapLock, RANK_GC_HEAP)
+		if gGcSweepActive == 0 {
+			RtUnlock(&gGcHeapLock)
+			return 0
+		}
+		sg = gGcSweepGen
+		RtLock(&gAllSpansLock, RANK_GC_ALL_SPANS)
+		for n < limit {
+			let cur = match gSweepCursor {
+				.Some(p) => p
+				.None => break
+			}
+			gSweepCursor = (*cur).next
+			batch[n] = cur
+			n += 1
+		}
+		if let .None = gSweepCursor {
+			gSweepCursorEmpty = 1
+		}
+		RtUnlock(&gAllSpansLock)
+		if n > 0 {
+			gGcSweepInFlight += 1
+		}
+		RtUnlock(&gGcHeapLock)
+
+		if n > 0 {
+			var deltaBytes: I64 = 0
+			var deltaCount: I64 = 0
+			var freeBatch: Array[*RtGcSpan, 64] = Array.Zero()
+			var freeBatchLen: I64 = 0
+			var i: I64 = 0
+			for i < n {
+				SweepSingleSpan(batch[i], sg, &deltaBytes, &deltaCount, freeBatch.AsPtr(), &freeBatchLen)
+				i += 1
+			}
+			var shouldTrace = false
+			var finishedSweep = false
+			var cycleSeq: I64 = 0
+			var pauseNs: I64 = 0
+			var beforeBytes: I64 = 0
+			var keptBytes: I64 = 0
+			var keptCount: I64 = 0
+			var nextThr: I64 = 0
+			RtLock(&gGcHeapLock, RANK_GC_HEAP)
+			var fbi: I64 = 0
+			for fbi < freeBatchLen {
+				FreeSpanPush(freeBatch[fbi])
+				fbi += 1
+			}
+			gGcSweptLiveBytes += deltaBytes
+			gGcSweptLiveCount += deltaCount
+			gGcSweepInFlight -= 1
+			if gSweepCursorEmpty != 0 && gGcSweepInFlight == 0 && gGcSweepActive == 1 {
+				let sweptBytes = gGcSweptLiveBytes
+				let sweptCount = gGcSweptLiveCount
+				gGcLiveBytes = (sweptBytes + gGcNewAllocBytes) as CSize
+				gGcLiveCount = (sweptCount + gGcNewAllocCount) as CSize
+				let pausePct = LinNatAtomicLoadI64(&gGcPausePct)
+				var nt = (sweptBytes * pausePct) / 100
+				if nt < 4 * 1024 * 1024 {
+					nt = 4 * 1024 * 1024
+				}
+				gGcThreshold = nt as CSize
+				LinNatAtomicStoreI64(&gGcSweepActive, 0)
+				finishedSweep = true
+				shouldTrace = GcTraceEnabled()
+				cycleSeq = gGcCycleSeq
+				pauseNs = gGcSweepPauseNs
+				beforeBytes = gGcSweepBeforeBytes
+				keptBytes = gGcLiveBytes as I64
+				keptCount = gGcLiveCount as I64
+				nextThr = nt
+			}
+			RtUnlock(&gGcHeapLock)
+			if finishedSweep {
+				ScavengeSmallChunks()
+			}
+			if shouldTrace {
+				let pauseMs = pauseNs as F64 / 1000000.0
+				var buf: Array[CChar, 192] = Array.Zero()
+				let nw = c_snprintf(
+					buf.AsPtr(),
+					192 as CSize,
+					CStr("gc #%lld: stw %.2fms, live %lldKB -> %lldKB (%lld objs), next %lldKB\n"),
+					cycleSeq as CLongLong,
+					pauseMs,
+					(beforeBytes / 1024) as CLongLong,
+					(keptBytes / 1024) as CLongLong,
+					keptCount as CLongLong,
+					(nextThr / 1024) as CLongLong,
+				)
+				if nw > 0 as CInt {
+					let clamped = if nw as I64 > 191 { 191 } else { nw as I64 }
+					PlatWriteStderrRaw(buf.AsPtr(), clamped)
+				}
+			}
+			return n
+		}
+
+		// n == 0: cursor already exhausted; finalize if no other batch is in flight
+		var shouldTrace = false
+		var finishedSweep = false
+		var cycleSeq: I64 = 0
+		var pauseNs: I64 = 0
+		var beforeBytes: I64 = 0
+		var keptBytes: I64 = 0
+		var keptCount: I64 = 0
+		var nextThr: I64 = 0
+		RtLock(&gGcHeapLock, RANK_GC_HEAP)
+		if gSweepCursorEmpty != 0 && gGcSweepInFlight == 0 && gGcSweepActive == 1 {
+			let sweptBytes = gGcSweptLiveBytes
+			let sweptCount = gGcSweptLiveCount
+			gGcLiveBytes = (sweptBytes + gGcNewAllocBytes) as CSize
+			gGcLiveCount = (sweptCount + gGcNewAllocCount) as CSize
+			let pausePct = LinNatAtomicLoadI64(&gGcPausePct)
+			var nt = (sweptBytes * pausePct) / 100
+			if nt < 4 * 1024 * 1024 {
+				nt = 4 * 1024 * 1024
+			}
+			gGcThreshold = nt as CSize
+			LinNatAtomicStoreI64(&gGcSweepActive, 0)
+			finishedSweep = true
+			shouldTrace = GcTraceEnabled()
+			cycleSeq = gGcCycleSeq
+			pauseNs = gGcSweepPauseNs
+			beforeBytes = gGcSweepBeforeBytes
+			keptBytes = gGcLiveBytes as I64
+			keptCount = gGcLiveCount as I64
+			nextThr = nt
+		}
+		RtUnlock(&gGcHeapLock)
+		if finishedSweep {
+			ScavengeSmallChunks()
+		}
+		if shouldTrace {
+			let pauseMs = pauseNs as F64 / 1000000.0
 			var buf: Array[CChar, 192] = Array.Zero()
-			let n = c_snprintf(
+			let nw = c_snprintf(
 				buf.AsPtr(),
 				192 as CSize,
-				CStr("gc #%lld: sweep %.2fms, live %lldKB -> %lldKB (%lld objs), next %lldKB\n"),
+				CStr("gc #%lld: stw %.2fms, live %lldKB -> %lldKB (%lld objs), next %lldKB\n"),
 				cycleSeq as CLongLong,
-				sweepMs,
+				pauseMs,
 				(beforeBytes / 1024) as CLongLong,
 				(keptBytes / 1024) as CLongLong,
 				keptCount as CLongLong,
-				(nextThreshold / 1024) as CLongLong,
+				(nextThr / 1024) as CLongLong,
 			)
-			if n > 0 as CInt {
-				let clamped = if n as I64 > 191 { 191 } else { n as I64 }
+			if nw > 0 as CInt {
+				let clamped = if nw as I64 > 191 { 191 } else { nw as I64 }
 				PlatWriteStderrRaw(buf.AsPtr(), clamped)
+			}
+		}
+		0
+	}
+}
+
+@NoGC
+fun SweepFinishAll() {
+	unsafe {
+		for LinNatAtomicLoadI64(&gGcSweepActive) != 0 {
+			let did = SweepBatch(64)
+			if did == 0 && LinNatAtomicLoadI64(&gGcSweepActive) != 0 {
+				NatOsYield()
 			}
 		}
 	}
 }
 
 @NoGC
-fun SweepAllSpansLocked() {
+fun PrepareConcurrentSweepLocked() {
 	unsafe {
-		// STW sweep reclaims dead heap slots for reuse; advance race sync epoch so
+		// Sweep transition reclaims dead heap slots for reuse; advance race sync epoch so
 		// stale shadow-table entries on freed addresses never false-positive on reuse.
 		LinRaceSync()
-		let tSweep0 = LinOsNowNanos()
+		var ci: I64 = 0
+		for ci < 50 {
+			RtLock(&gClassLocks[ci].lock, RANK_GC_CENTRAL)
+			gClassSpans[ci] = .None
+			RtUnlock(&gClassLocks[ci].lock)
+			ci += 1
+		}
+		RtLock(&gGcHeapLock, RANK_GC_HEAP)
 		let np = LinNatAtomicLoadI64(&gActiveRunQs)
 		var pi: I64 = 0
 		for pi < np {
@@ -3049,95 +3778,25 @@ fun SweepAllSpansLocked() {
 					.None => break
 				}
 				lfs = (*sp).classNext
-				(*sp).classNext = gFreeSpans
-				gFreeSpans = .Some(sp)
+				FreeSpanPush(sp)
 			}
 			(*p).localFreeSpans = .None
 			(*p).localFreeCount = 0
 			pi += 1
 		}
-		var prev: ?*RtGcSpan = .None
-		var curOpt = gAllSpans
-		var keptBytes: I64 = 0
-		var keptCount: I64 = 0
-		for true {
-			let cur = match curOpt {
-				.Some(p) => p
-				.None => break
-			}
-			let nxt = (*cur).next
-			if (*cur).isFreeSpan != 0 {
-				prev = .Some(cur)
-				curOpt = nxt
-				continue
-			}
-			if (*cur).sizeClass < 0 {
-				if ((*cur).markBits[0] & (1 as U64)) == 0 as U64 {
-					if let .Some(p) = prev {
-						(*p).next = nxt
-					} else {
-						gAllSpans = nxt
-					}
-					PageMapSetRange((*cur).base, (*cur).numPages as I64, .None)
-					NatOsFreeVm((*cur).base as *CVoid, ((*cur).limit - (*cur).base) as CSize)
-					if let .Some(ds) = (*cur).descs {
-						c_free(ds as *CVoid)
-					}
-					c_free(cur as *CVoid)
-					curOpt = nxt
-					continue
-				} else {
-					(*cur).markBits[0] = 0 as U64
-					keptBytes += (*cur).elemSize
-					keptCount += 1
-					prev = .Some(cur)
-					curOpt = nxt
-					continue
-				}
-			}
-			let nWords = ((*cur).numElems + 63) / 64
-			var w: I64 = 0
-			var liveInSpan: I64 = 0
-			for w < nWords {
-				let kept = (*cur).allocBits[w] & (*cur).markBits[w]
-				(*cur).allocBits[w] = kept
-				(*cur).markBits[w] = 0 as U64
-				liveInSpan += PopCountU64(kept)
-				w += 1
-			}
-			(*cur).freeCount = (*cur).numElems - liveInSpan
-			(*cur).bumpCursor = if liveInSpan == 0 { 0 } else { (*cur).numElems }
-			(*cur).allocCursor = 0
-			let sc = (*cur).sizeClass as I64
-			if liveInSpan == 0 {
-				UnlinkClassSpan(cur, sc)
-				LinNatAtomicStoreI64(&(*cur).isFreeSpan, 1)
-				(*cur).classNext = gFreeSpans
-				gFreeSpans = .Some(cur)
-			} else {
-				if (*cur).freeCount > 0 && !(*cur).inClassList {
-					(*cur).classNext = gClassSpans[sc]
-					gClassSpans[sc] = .Some(cur)
-					(*cur).inClassList = true
-				}
-				keptCount += liveInSpan
-				keptBytes += liveInSpan * (*cur).elemSize
-			}
-			prev = .Some(cur)
-			curOpt = nxt
-		}
-		gGcLiveBytes = keptBytes as CSize
-		gGcLiveCount = keptCount as CSize
-		let pausePct = LinNatAtomicLoadI64(&gGcPausePct)
-		var nextThreshold = (keptBytes * pausePct) / 100
-		if nextThreshold < 4 * 1024 * 1024 {
-			nextThreshold = 4 * 1024 * 1024
-		}
-		gGcThreshold = nextThreshold as CSize
+		gGcSweepBeforeBytes = gGcLiveBytes as I64
+		gGcSweptLiveBytes = 0
+		gGcSweptLiveCount = 0
+		gGcNewAllocBytes = 0
+		gGcNewAllocCount = 0
+		LinNatAtomicStoreI64(&gGcSweepGen, gGcSweepGen + 2)
+		RtLock(&gAllSpansLock, RANK_GC_ALL_SPANS)
+		gSweepCursor = gAllSpans
+		gSweepCursorEmpty = if let .None = gAllSpans { 1 } else { 0 }
+		RtUnlock(&gAllSpansLock)
+		LinNatAtomicStoreI64(&gGcSweepActive, 1)
 		gGcCycleSeq += 1
-		let sweepNs = LinOsNowNanos() - tSweep0
-		gGcLastPauseNs = sweepNs
-		gGcTotalPauseNs += sweepNs
+		RtUnlock(&gGcHeapLock)
 	}
 }
 
@@ -3352,6 +4011,7 @@ fun StwSyncCollectCb(regsPtr: *U64, startRbp: U64, startRetPc: U64) {
 		if let .Some(ev) = gStwResumeEvent {
 			NatOsEventReset(ev)
 		}
+		let tStw = LinOsNowNanos()
 		LinNatAtomicStoreI64(&gStwPhaseKind, 1)
 		RequestStwAndWakePoller()
 
@@ -3365,13 +4025,19 @@ fun StwSyncCollectCb(regsPtr: *U64, startRbp: U64, startRetPc: U64) {
 		GcWalkPinnedGlobals()
 		DrainMarkWorklist()
 
-		SweepAllSpansAndTrace()
+		PrepareConcurrentSweepLocked()
 
 		LinNatAtomicStoreI64(&gStwRequested, 0)
 		SyncGcFlags()
 		if let .Some(ev) = gStwResumeEvent {
 			NatOsEventSet(ev)
 		}
+		let stwNs = LinOsNowNanos() - tStw
+		RtLock(&gGcHeapLock, RANK_GC_HEAP)
+		gGcSweepPauseNs = stwNs
+		gGcLastPauseNs = stwNs
+		gGcTotalPauseNs += stwNs
+		RtUnlock(&gGcHeapLock)
 		if let .Some(st) = selfTh {
 			LinNatAtomicStoreI64(&(*st).status, TH_RUNNING)
 			(*st).inGcStop = 0
@@ -3392,6 +4058,7 @@ fun StwStartConcurrentCb(regsPtr: *U64, startRbp: U64, startRetPc: U64) {
 		if let .Some(ev) = gStwResumeEvent {
 			NatOsEventReset(ev)
 		}
+		let tStw = LinOsNowNanos()
 		LinNatAtomicStoreI64(&gStwPhaseKind, 1)
 		// Keep gGcBlackAlloc == 0 while stopping mutators so no running mutator can allocate
 		// a black object and store a white pointer into it before __lin_gc_wb_enabled == 1.
@@ -3415,6 +4082,10 @@ fun StwStartConcurrentCb(regsPtr: *U64, startRbp: U64, startRetPc: U64) {
 		if let .Some(ev) = gStwResumeEvent {
 			NatOsEventSet(ev)
 		}
+		let stwNs = LinOsNowNanos() - tStw
+		RtLock(&gGcHeapLock, RANK_GC_HEAP)
+		gGcTotalPauseNs += stwNs
+		RtUnlock(&gGcHeapLock)
 		if let .Some(st) = selfTh {
 			LinNatAtomicStoreI64(&(*st).status, TH_RUNNING)
 			(*st).inGcStop = 0
@@ -3423,7 +4094,7 @@ fun StwStartConcurrentCb(regsPtr: *U64, startRbp: U64, startRetPc: U64) {
 }
 
 @NoGC
-fun StwMarkTerminationAndSweep() {
+fun StwMarkTermination() {
 	unsafe {
 		if !LinNatAtomicCasI64(&gGcPhase, GC_CONCURRENT, GC_MARK_TERM) {
 			return
@@ -3432,6 +4103,7 @@ fun StwMarkTerminationAndSweep() {
 		if let .Some(ev) = gStwResumeEvent {
 			NatOsEventReset(ev)
 		}
+		let tStw = LinOsNowNanos()
 		LinNatAtomicStoreI64(&gStwPhaseKind, 2)
 		RequestStwAndWakePoller()
 
@@ -3444,16 +4116,22 @@ fun StwMarkTerminationAndSweep() {
 		DrainMarkWorklist()
 
 		// All mutators are stopped at STW#2: disable black-alloc and Hybrid Write Barrier BEFORE
-		// sweep and BEFORE clearing gStwRequested so no mutator wakes up with wb == 1 after sweep.
+		// sweep transition and BEFORE clearing gStwRequested so no mutator wakes up with wb == 1.
 		LinNatAtomicStoreI64(&gGcBlackAlloc, 0)
 		SyncGcFlags()
-		SweepAllSpansAndTrace()
+		PrepareConcurrentSweepLocked()
 
 		LinNatAtomicStoreI64(&gStwRequested, 0)
 		SyncGcFlags()
 		if let .Some(ev) = gStwResumeEvent {
 			NatOsEventSet(ev)
 		}
+		let stwNs = LinOsNowNanos() - tStw
+		RtLock(&gGcHeapLock, RANK_GC_HEAP)
+		gGcSweepPauseNs = stwNs
+		gGcLastPauseNs = stwNs
+		gGcTotalPauseNs += stwNs
+		RtUnlock(&gGcHeapLock)
 		LinNatAtomicStoreI64(&gGcPhase, GC_IDLE)
 	}
 }
@@ -3483,7 +4161,13 @@ fun BgGcWorkerProc(arg: ?*CVoid) -> U32 {
 					LinNatAtomicStoreI64(&gGcPhase, GC_IDLE)
 					break
 				}
-				StwMarkTerminationAndSweep()
+				StwMarkTermination()
+			}
+			// Concurrent sweep outside STW#2 while GC is idle.
+			for LinNatAtomicLoadI64(&gGcSweepActive) != 0 &&
+					LinNatAtomicLoadI64(&gGcPhase) == GC_IDLE &&
+					LinNatAtomicLoadI64(&gBgStopRequested) == 0 {
+				_ = SweepBatch(32)
 			}
 		}
 		0 as U32
@@ -3520,8 +4204,11 @@ fun TriggerConcurrentGc() {
 		if !LinNatAtomicCasI64(&gGcPhase, GC_IDLE, GC_STARTING) {
 			return
 		}
+		// Ensure previous cycle's concurrent sweep is fully done before STW#1.
+		SweepFinishAll()
 		if !EnsureBgGcWorker() {
 			LinNatGcCaptureAndCollect(CFunc.Of(StwSyncCollectCb))
+			SweepFinishAll()
 			LinNatAtomicStoreI64(&gGcPhase, GC_IDLE)
 			return
 		}
@@ -3558,7 +4245,11 @@ pub fun LinGcCollect() {
 				NatOsYield()
 			}
 		}
+		SweepFinishAll()
 		LinNatGcCaptureAndCollect(CFunc.Of(StwSyncCollectCb))
+		// Synchronous collect finishes sweeping before returning so callers immediately see
+		// reclaimed memory and updated ReadGcStats().
+		SweepFinishAll()
 		LinNatAtomicStoreI64(&gGcPhase, GC_IDLE)
 	}
 }
@@ -3662,6 +4353,448 @@ fun OomAbort() {
 }
 
 @NoGC
+fun AllocSpanStruct() -> *RtGcSpan {
+	unsafe {
+		if let .Some(sp) = gSpanStructFreeList {
+			gSpanStructFreeList = (*sp).classNext
+			(*sp).next = .None
+			(*sp).prev = .None
+			(*sp).classNext = .None
+			(*sp).classPrev = .None
+			(*sp).poolChunk = .None
+			(*sp).smallChunk = .None
+			(*sp).base = 0 as U64
+			(*sp).limit = 0 as U64
+			(*sp).elemSize = 0
+			(*sp).numElems = 0
+			(*sp).freeCount = 0
+			(*sp).bumpCursor = 0
+			(*sp).allocCursor = 0
+			(*sp).descCap = 0
+			(*sp).isFreeSpan = 1
+			(*sp).sweepGen = 0
+			(*sp).sizeClass = 0 as I32
+			(*sp).numPages = 0 as I32
+			(*sp).elemShift = 0 as I32
+			(*sp).inClassList = false
+			(*sp).dirty = false
+			(*sp).inLargePool = false
+			(*sp).hasScanDescs = false
+			(*sp).descs = .None
+			var w: I64 = 0
+			for w < 8 {
+				(*sp).allocBits[w] = 0 as U64
+				(*sp).markBits[w] = 0 as U64
+				w += 1
+			}
+			return sp
+		}
+		let sp = c_calloc(1 as CSize, SizeOf[RtGcSpan]() as CSize) as *RtGcSpan
+		if sp as I64 == 0 {
+			OomAbort()
+		}
+		(*sp).allocNext = gAllSpanStructs
+		gAllSpanStructs = .Some(sp)
+		sp
+	}
+}
+
+@NoGC
+fun RetireSpanStruct(sp: *RtGcSpan) {
+	unsafe {
+		if let .Some(ds) = (*sp).descs {
+			c_free(ds as *CVoid)
+			(*sp).descs = .None
+		}
+		(*sp).descCap = 0
+		LinNatAtomicStoreI64(&(*sp).isFreeSpan, 1)
+		(*sp).inClassList = false
+		(*sp).inLargePool = false
+		(*sp).hasScanDescs = false
+		(*sp).dirty = false
+		(*sp).poolChunk = .None
+		(*sp).smallChunk = .None
+		(*sp).next = .None
+		(*sp).prev = .None
+		(*sp).classPrev = .None
+		(*sp).base = 0 as U64
+		(*sp).limit = 0 as U64
+		(*sp).numPages = 0 as I32
+		(*sp).classNext = gSpanStructFreeList
+		gSpanStructFreeList = .Some(sp)
+	}
+}
+
+@NoGC
+fun AllSpansLinkLocked(sp: *RtGcSpan) {
+	unsafe {
+		(*sp).prev = .None
+		(*sp).next = gAllSpans
+		if let .Some(head) = gAllSpans {
+			(*head).prev = .Some(sp)
+		}
+		gAllSpans = .Some(sp)
+	}
+}
+
+@NoGC
+fun AllSpansUnlinkLocked(sp: *RtGcSpan) {
+	unsafe {
+		let pOpt = (*sp).prev
+		let nOpt = (*sp).next
+		if let .Some(p) = pOpt {
+			(*p).next = nOpt
+		} else {
+			gAllSpans = nOpt
+		}
+		if let .Some(n) = nOpt {
+			(*n).prev = pOpt
+		}
+		(*sp).prev = .None
+		(*sp).next = .None
+	}
+}
+
+@NoGC
+fun AllSpansLink(sp: *RtGcSpan) {
+	unsafe {
+		RtLock(&gAllSpansLock, RANK_GC_ALL_SPANS)
+		AllSpansLinkLocked(sp)
+		RtUnlock(&gAllSpansLock)
+	}
+}
+
+@NoGC
+fun SmallChunkUnlink(cn: *RtGcChunkNode) {
+	unsafe {
+		let pOpt = (*cn).prev
+		let nOpt = (*cn).next
+		if let .Some(p) = pOpt {
+			(*p).next = nOpt
+		} else {
+			gChunkList = nOpt
+		}
+		if let .Some(n) = nOpt {
+			(*n).prev = pOpt
+		}
+		(*cn).prev = .None
+		(*cn).next = .None
+	}
+}
+
+@NoGC
+fun ScavengeSmallChunks() {
+	unsafe {
+		if LinNatAtomicLoadI64(&gGcSweepActive) != 0 {
+			return
+		}
+		RtLock(&gGcHeapLock, RANK_GC_HEAP)
+		if gGcSweepActive != 0 {
+			RtUnlock(&gGcHeapLock)
+			return
+		}
+		var keepBytes = (gGcLiveBytes as I64) / 2
+		if keepBytes < 8 * 1024 * 1024 {
+			keepBytes = 8 * 1024 * 1024
+		}
+		if gFreeSpanCount * NAT_PAGE_SIZE <= keepBytes {
+			RtUnlock(&gGcHeapLock)
+			return
+		}
+		var cnOpt = gChunkList
+		for gFreeSpanCount * NAT_PAGE_SIZE > keepBytes {
+			let cn = match cnOpt {
+				.Some(p) => p
+				.None => break
+			}
+			let nxt = (*cn).next
+			if (*cn).freePages == NAT_CHUNK_PAGES {
+				var i: I64 = 0
+				for i < NAT_CHUNK_PAGES {
+					if let .Some(sp) = (*cn).spans[i] {
+						FreeSpanUnlink(sp)
+					}
+					i += 1
+				}
+				RtLock(&gAllSpansLock, RANK_GC_ALL_SPANS)
+				i = 0
+				for i < NAT_CHUNK_PAGES {
+					if let .Some(sp) = (*cn).spans[i] {
+						AllSpansUnlinkLocked(sp)
+					}
+					i += 1
+				}
+				RtUnlock(&gAllSpansLock)
+				PageMapSetRange((*cn).base, NAT_CHUNK_PAGES, .None)
+				NatOsFreeVm((*cn).ptr, NAT_CHUNK_SIZE as CSize)
+				i = 0
+				for i < NAT_CHUNK_PAGES {
+					if let .Some(sp) = (*cn).spans[i] {
+						RetireSpanStruct(sp)
+						(*cn).spans[i] = .None
+					}
+					i += 1
+				}
+				SmallChunkUnlink(cn)
+				c_free(cn as *CVoid)
+			}
+			cnOpt = nxt
+		}
+		RtUnlock(&gGcHeapLock)
+	}
+}
+
+@NoGC
+fun LargePoolBucketFor(pages: I64) -> I64 {
+	if pages <= 12 {
+		return pages - 1
+	}
+	if pages <= 24 {
+		return 12
+	}
+	if pages <= 48 {
+		return 13
+	}
+	if pages <= 96 {
+		return 14
+	}
+	15
+}
+
+@NoGC
+fun LargePoolInsertFree(sp: *RtGcSpan) {
+	unsafe {
+		let b = LargePoolBucketFor((*sp).numPages as I64)
+		(*sp).classPrev = .None
+		(*sp).classNext = gLargeFreeBuckets[b]
+		if let .Some(head) = gLargeFreeBuckets[b] {
+			(*head).classPrev = .Some(sp)
+		}
+		gLargeFreeBuckets[b] = .Some(sp)
+		(*sp).inLargePool = true
+		gLargePoolFreePages += (*sp).numPages as I64
+	}
+}
+
+@NoGC
+fun LargePoolRemoveFree(sp: *RtGcSpan) {
+	unsafe {
+		if !(*sp).inLargePool {
+			return
+		}
+		let b = LargePoolBucketFor((*sp).numPages as I64)
+		let pOpt = (*sp).classPrev
+		let nOpt = (*sp).classNext
+		if let .Some(p) = pOpt {
+			(*p).classNext = nOpt
+		} else {
+			gLargeFreeBuckets[b] = nOpt
+		}
+		if let .Some(n) = nOpt {
+			(*n).classPrev = pOpt
+		}
+		(*sp).classPrev = .None
+		(*sp).classNext = .None
+		(*sp).inLargePool = false
+		gLargePoolFreePages -= (*sp).numPages as I64
+	}
+}
+
+@NoGC
+fun LargeChunkUnlink(ch: *RtLargeChunk) {
+	unsafe {
+		let pOpt = (*ch).prev
+		let nOpt = (*ch).next
+		if let .Some(p) = pOpt {
+			(*p).next = nOpt
+		} else {
+			gLargeChunkList = nOpt
+		}
+		if let .Some(n) = nOpt {
+			(*n).prev = pOpt
+		}
+		(*ch).prev = .None
+		(*ch).next = .None
+	}
+}
+
+@NoGC
+fun LargePoolAllocPages(pages: I64) -> *RtGcSpan {
+	unsafe {
+		let startB = LargePoolBucketFor(pages)
+		var bestOpt: ?*RtGcSpan = .None
+		var bestPages: I64 = 0x7FFFFFFF
+		var b = startB
+		for b < NAT_LARGE_BUCKETS {
+			var curOpt = gLargeFreeBuckets[b]
+			var checked: I64 = 0
+			for checked < 16 {
+				let cur = match curOpt {
+					.Some(p) => p
+					.None => break
+				}
+				let cp = (*cur).numPages as I64
+				if cp >= pages && cp < bestPages {
+					bestOpt = .Some(cur)
+					bestPages = cp
+					if cp == pages {
+						break
+					}
+				}
+				curOpt = (*cur).classNext
+				checked += 1
+			}
+			if let .Some(_) = bestOpt {
+				break
+			}
+			b += 1
+		}
+		let cand = match bestOpt {
+			.Some(p) => {
+				LargePoolRemoveFree(p)
+				p
+			}
+			.None => {
+				let mem = match NatOsAllocVm(NAT_LARGE_CHUNK_SIZE as CSize) {
+					.Some(p) => p
+					.None => {
+						OomAbort()
+						c_abort()
+					}
+				}
+				let ch = c_calloc(1 as CSize, SizeOf[RtLargeChunk]() as CSize) as *RtLargeChunk
+				if ch as I64 == 0 {
+					OomAbort()
+				}
+				let base0 = mem as U64
+				(*ch).base = base0
+				(*ch).limit = base0 + NAT_LARGE_CHUNK_SIZE as U64
+				(*ch).totalPages = NAT_LARGE_CHUNK_PAGES
+				(*ch).prev = .None
+				(*ch).next = gLargeChunkList
+				if let .Some(head) = gLargeChunkList {
+					(*head).prev = .Some(ch)
+				}
+				gLargeChunkList = .Some(ch)
+				let sp = AllocSpanStruct()
+				(*sp).base = base0
+				(*sp).limit = base0 + NAT_LARGE_CHUNK_SIZE as U64
+				(*sp).numPages = NAT_LARGE_CHUNK_PAGES as I32
+				(*sp).sizeClass = -1 as I32
+				(*sp).poolChunk = .Some(ch)
+				(*sp).dirty = false
+				LinNatAtomicStoreI64(&(*sp).isFreeSpan, 1)
+				PageMapSetRange(base0, NAT_LARGE_CHUNK_PAGES, .Some(sp))
+				sp
+			}
+		}
+		let cp = (*cand).numPages as I64
+		if cp > pages {
+			let remPages = cp - pages
+			let splitBase = (*cand).base + (pages * NAT_PAGE_SIZE) as U64
+			let tail = AllocSpanStruct()
+			(*tail).base = splitBase
+			(*tail).limit = (*cand).limit
+			(*tail).numPages = remPages as I32
+			(*tail).sizeClass = -1 as I32
+			(*tail).poolChunk = (*cand).poolChunk
+			(*tail).dirty = (*cand).dirty
+			LinNatAtomicStoreI64(&(*tail).isFreeSpan, 1)
+			PageMapSetRange(splitBase, remPages, .Some(tail))
+			LargePoolInsertFree(tail)
+			(*cand).limit = splitBase
+			(*cand).numPages = pages as I32
+		}
+		cand
+	}
+}
+
+@NoGC
+fun LargePoolFreeSpan(sp: *RtGcSpan) {
+	unsafe {
+		let ch = match (*sp).poolChunk {
+			.Some(p) => p
+			.None => {
+				PageMapSetRange((*sp).base, (*sp).numPages as I64, .None)
+				NatOsFreeVm((*sp).base as *CVoid, ((*sp).limit - (*sp).base) as CSize)
+				RetireSpanStruct(sp)
+				return
+			}
+		}
+		if let .Some(ds) = (*sp).descs {
+			c_free(ds as *CVoid)
+			(*sp).descs = .None
+		}
+		(*sp).descCap = 0
+		(*sp).hasScanDescs = false
+		(*sp).allocBits[0] = 0 as U64
+		(*sp).markBits[0] = 0 as U64
+		(*sp).dirty = true
+		LinNatAtomicStoreI64(&(*sp).isFreeSpan, 1)
+
+		// Left-coalesce within the same pooled chunk
+		if (*sp).base > (*ch).base {
+			if let .Some(left) = PageMapLookup((*sp).base - NAT_PAGE_SIZE as U64) {
+				if left != sp && (*left).isFreeSpan != 0 && (*left).inLargePool {
+					let sameChunk = match (*left).poolChunk {
+						.Some(lc) => lc == ch
+						.None => false
+					}
+					if sameChunk && (*left).limit == (*sp).base {
+						let lBase = (*left).base
+						let lPages = (*left).numPages as I64
+						LargePoolRemoveFree(left)
+						(*sp).base = lBase
+						(*sp).numPages = ((*sp).numPages as I64 + lPages) as I32
+						(*sp).dirty = true
+						PageMapSetRange(lBase, lPages, .Some(sp))
+						RetireSpanStruct(left)
+					}
+				}
+			}
+		}
+		// Right-coalesce within the same pooled chunk
+		if (*sp).limit < (*ch).limit {
+			if let .Some(right) = PageMapLookup((*sp).limit) {
+				if right != sp && (*right).isFreeSpan != 0 && (*right).inLargePool {
+					let sameChunk = match (*right).poolChunk {
+						.Some(rc) => rc == ch
+						.None => false
+					}
+					if sameChunk && (*right).base == (*sp).limit {
+						let rBase = (*right).base
+						let rPages = (*right).numPages as I64
+						let rLimit = (*right).limit
+						LargePoolRemoveFree(right)
+						(*sp).limit = rLimit
+						(*sp).numPages = ((*sp).numPages as I64 + rPages) as I32
+						(*sp).dirty = true
+						PageMapSetRange(rBase, rPages, .Some(sp))
+						RetireSpanStruct(right)
+					}
+				}
+			}
+		}
+
+		var keepBytes = (gGcLiveBytes as I64) / 2
+		if keepBytes < 8 * 1024 * 1024 {
+			keepBytes = 8 * 1024 * 1024
+		}
+		let curPages = (*sp).numPages as I64
+		if curPages == (*ch).totalPages &&
+				(gLargePoolFreePages + curPages) * NAT_PAGE_SIZE > keepBytes {
+			PageMapSetRange((*ch).base, (*ch).totalPages, .None)
+			NatOsFreeVm((*ch).base as *CVoid, ((*ch).totalPages * NAT_PAGE_SIZE) as CSize)
+			LargeChunkUnlink(ch)
+			c_free(ch as *CVoid)
+			RetireSpanStruct(sp)
+			return
+		}
+		LargePoolInsertFree(sp)
+	}
+}
+
+@NoGC
 fun RefillFreeSpans() {
 	unsafe {
 		let chunk = match NatOsAllocVm(NAT_CHUNK_SIZE as CSize) {
@@ -3675,27 +4808,31 @@ fun RefillFreeSpans() {
 		if cn as I64 == 0 {
 			OomAbort()
 		}
+		let base0 = chunk as U64
 		(*cn).ptr = chunk
+		(*cn).base = base0
+		(*cn).freePages = 0
+		(*cn).prev = .None
 		(*cn).next = gChunkList
+		if let .Some(head) = gChunkList {
+			(*head).prev = .Some(cn)
+		}
 		gChunkList = .Some(cn)
 
-		let base0 = chunk as U64
 		var i: I64 = 0
 		for i < NAT_CHUNK_PAGES {
-			let sp = c_calloc(1 as CSize, SizeOf[RtGcSpan]() as CSize) as *RtGcSpan
-			if sp as I64 == 0 {
-				OomAbort()
-			}
+			let sp = AllocSpanStruct()
 			let pAddr = base0 + (i * NAT_PAGE_SIZE) as U64
 			(*sp).base = pAddr
 			(*sp).limit = pAddr + NAT_PAGE_SIZE as U64
 			(*sp).numPages = 1 as I32
 			(*sp).sizeClass = 0 as I32
+			(*sp).smallChunk = .Some(cn)
+			(*cn).spans[i] = .Some(sp)
+			LinNatAtomicStoreI64(&(*sp).sweepGen, LinNatAtomicLoadI64(&gGcSweepGen))
 			LinNatAtomicStoreI64(&(*sp).isFreeSpan, 1)
-			(*sp).next = gAllSpans
-			gAllSpans = .Some(sp)
-			(*sp).classNext = gFreeSpans
-			gFreeSpans = .Some(sp)
+			AllSpansLink(sp)
+			FreeSpanPush(sp)
 			PageMapSetRange(pAddr, 1, .Some(sp))
 			i += 1
 		}
@@ -3709,11 +4846,7 @@ fun PrepareSpanForClassLocal(sp: *RtGcSpan, sc: I64, noScan: Bool) {
 		let ne = NAT_PAGE_SIZE / esz
 		let cIdx = sc * 2 + (if noScan { 1 } else { 0 })
 		if noScan {
-			if let .Some(ds) = (*sp).descs {
-				c_free(ds as *CVoid)
-				(*sp).descs = .None
-				(*sp).descCap = 0
-			}
+			(*sp).hasScanDescs = false
 		} else {
 			let needAlloc = match (*sp).descs {
 				.None => true
@@ -3734,9 +4867,7 @@ fun PrepareSpanForClassLocal(sp: *RtGcSpan, sc: I64, noScan: Bool) {
 				(*sp).descs = .Some(nd)
 				(*sp).descCap = ne
 			}
-			if let .Some(ds) = (*sp).descs {
-				_ = c_memset(ds as *CVoid, 0 as CInt, (ne * SizeOf[*RtTypeDesc]()) as CSize)
-			}
+			(*sp).hasScanDescs = true
 		}
 		(*sp).elemSize = esz
 		(*sp).elemShift = ElemShiftFor(esz)
@@ -3753,65 +4884,10 @@ fun PrepareSpanForClassLocal(sp: *RtGcSpan, sc: I64, noScan: Bool) {
 		}
 		(*sp).classNext = .None
 		(*sp).inClassList = false
-		// Release-publish all span metadata (descs, elemSize, numElems, bitmaps) directly
-		// on isFreeSpan (STLR/Fence/Dbar) paired with Acquire load in GcMarkPtr*.
+		// Release-publish sweepGen and all span metadata BEFORE isFreeSpan = 0,
+		// paired with Acquire load in GcMarkPtr* and SweepSingleSpan.
+		LinNatAtomicStoreI64(&(*sp).sweepGen, LinNatAtomicLoadI64(&gGcSweepGen))
 		LinNatAtomicStoreI64(&(*sp).isFreeSpan, 0)
-	}
-}
-
-@NoGC
-fun PrepareSpanForClass(sp: *RtGcSpan, sc: I64, noScan: Bool) {
-	unsafe {
-		let esz = ClassElemSize(sc)
-		let ne = NAT_PAGE_SIZE / esz
-		let cIdx = sc * 2 + (if noScan { 1 } else { 0 })
-		if noScan {
-			if let .Some(ds) = (*sp).descs {
-				c_free(ds as *CVoid)
-				(*sp).descs = .None
-				(*sp).descCap = 0
-			}
-		} else {
-			let needAlloc = match (*sp).descs {
-				.None => true
-				.Some(_) => ne > (*sp).descCap
-			}
-			if needAlloc {
-				let prev: ?*CVoid = match (*sp).descs {
-					.Some(p) => .Some(p as *CVoid)
-					.None => .None
-				}
-				let nd = match c_realloc(prev, (ne * SizeOf[*RtTypeDesc]()) as CSize) {
-					.Some(p) => p as **RtTypeDesc
-					.None => {
-						OomAbort()
-						return
-					}
-				}
-				(*sp).descs = .Some(nd)
-				(*sp).descCap = ne
-			}
-			if let .Some(ds) = (*sp).descs {
-				_ = c_memset(ds as *CVoid, 0 as CInt, (ne * SizeOf[*RtTypeDesc]()) as CSize)
-			}
-		}
-		(*sp).elemSize = esz
-		(*sp).elemShift = ElemShiftFor(esz)
-		(*sp).numElems = ne
-		(*sp).freeCount = ne
-		(*sp).bumpCursor = 0
-		(*sp).allocCursor = 0
-		(*sp).sizeClass = cIdx as I32
-		var w: I64 = 0
-		for w < 8 {
-			(*sp).allocBits[w] = 0 as U64
-			(*sp).markBits[w] = 0 as U64
-			w += 1
-		}
-		LinNatAtomicStoreI64(&(*sp).isFreeSpan, 0)
-		(*sp).classNext = gClassSpans[cIdx]
-		gClassSpans[cIdx] = .Some(sp)
-		(*sp).inClassList = true
 	}
 }
 
@@ -3846,8 +4922,10 @@ fun SpanAllocSlot(sp: *RtGcSpan, desc: *RtTypeDesc) -> ?*CVoid {
 			} else {
 				_ = c_memset(ptr, 0 as CInt, esz as CSize)
 			}
-			if let .Some(ds) = (*sp).descs {
-				ds[bIdx] = desc
+			if (*sp).hasScanDescs {
+				if let .Some(ds) = (*sp).descs {
+					ds[bIdx] = desc
+				}
 			}
 			let w = bIdx >> 6
 			let bitMask = (1 as U64) << ((bIdx & 63) as U64)
@@ -3894,8 +4972,10 @@ fun SpanAllocSlot(sp: *RtGcSpan, desc: *RtTypeDesc) -> ?*CVoid {
 				} else {
 					_ = c_memset(ptr, 0 as CInt, esz as CSize)
 				}
-				if let .Some(ds) = (*sp).descs {
-					ds[idx] = desc
+				if (*sp).hasScanDescs {
+					if let .Some(ds) = (*sp).descs {
+						ds[idx] = desc
+					}
 				}
 				if gGcBlackAlloc != 0 {
 					_ = AtomicMarkBit(&(*sp).markBits[w], bitMask)
@@ -3934,36 +5014,60 @@ fun GcMaybeTriggerBeforeAlloc(estBytes: I64) {
 			psz = 1
 		}
 		if let .Some(p) = gTlsCurP {
-			if (*p).localAllocBytes >= 65536 || (psz >= 16384 && (*p).localAllocBytes > 0) {
+			if (*p).localAllocBytes >= 131072 || (psz >= 16384 && (*p).localAllocBytes > 0) {
 				let ab = (*p).localAllocBytes
 				let ac = (*p).localAllocCount
-				RtLock(&gGcAllocLock, RANK_GC_ALLOC)
+				RtLock(&gGcHeapLock, RANK_GC_HEAP)
 				gGcLiveBytes = (gGcLiveBytes as I64 + ab) as CSize
 				gGcLiveCount = (gGcLiveCount as I64 + ac) as CSize
+				if gGcSweepActive != 0 {
+					gGcNewAllocBytes += ab
+					gGcNewAllocCount += ac
+				}
 				gGcTotalAllocBytes += ab
 				gGcTotalAllocCount += ac
 				(*p).localAllocBytes = 0
 				(*p).localAllocCount = 0
-				RtUnlock(&gGcAllocLock)
+				RtUnlock(&gGcHeapLock)
 			}
 		}
 		if gGcInhibit as I64 == 0 && LinNatAtomicLoadI64(&gGcAutoEnabled) != 0 {
-			let curLive = LinNatAtomicLoadI64(&gGcLiveBytes as *I64)
 			let curThr = LinNatAtomicLoadI64(&gGcThreshold as *I64)
-			if curLive + psz >= curThr {
-				if LinNatAtomicLoadI64(&gGcPhase) == GC_IDLE {
-					TriggerConcurrentGc()
-				} else if curLive + psz >= curThr * 2 {
-					for LinNatAtomicLoadI64(&gGcPhase) != GC_IDLE {
-						if LinNatAtomicLoadI64(&gStwRequested) != 0 {
-							LinNatSafepointPoll()
-						} else if LinNatAtomicLoadI64(&gGcPhase) == GC_CONCURRENT {
-							let did = DrainMarkWorkBatch(64)
-							if did == 0 {
+			if LinNatAtomicLoadI64(&gGcSweepActive) != 0 {
+				let newB = LinNatAtomicLoadI64(&gGcNewAllocBytes) + psz
+				if newB >= curThr {
+					SweepFinishAll()
+					if LinNatAtomicLoadI64(&gGcPhase) == GC_IDLE {
+						TriggerConcurrentGc()
+					}
+				} else if newB >= curThr / 2 {
+					_ = SweepBatch(16)
+				}
+			} else {
+				let curLive = LinNatAtomicLoadI64(&gGcLiveBytes as *I64)
+				if curLive + psz >= curThr {
+					if LinNatAtomicLoadI64(&gGcPhase) == GC_IDLE {
+						TriggerConcurrentGc()
+					} else if curLive + psz >= curThr * 2 {
+						for LinNatAtomicLoadI64(&gGcPhase) != GC_IDLE {
+							if LinNatAtomicLoadI64(&gStwRequested) != 0 {
+								LinNatSafepointPoll()
+							} else if LinNatAtomicLoadI64(&gGcPhase) == GC_CONCURRENT {
+								let did = DrainMarkWorkBatch(64)
+								if did == 0 {
+									NatOsYield()
+								}
+							} else {
 								NatOsYield()
 							}
-						} else {
-							NatOsYield()
+						}
+					} else if curLive + psz >= (curThr * 3) / 2 {
+						if LinNatAtomicLoadI64(&gGcPhase) == GC_CONCURRENT {
+							_ = DrainMarkWorkBatch(64)
+						}
+					} else if curLive + psz >= (curThr * 5) / 4 {
+						if LinNatAtomicLoadI64(&gGcPhase) == GC_CONCURRENT {
+							_ = DrainMarkWorkBatch(32)
 						}
 					}
 				}
@@ -3982,7 +5086,7 @@ fun GcAllocRaw(desc: *RtTypeDesc, payloadSize: CSize) -> *CVoid {
 		// Fast path: per-P mcache allocation with zero FFI / lock overhead
 		if gHeapProfEnabled == 0 && psz <= 256 && gStwRequested == 0 {
 			if let .Some(p) = gTlsCurP {
-				if (*p).localAllocBytes < 65536 {
+				if (*p).localAllocBytes < 131072 {
 					let sc = SizeClassFor(psz)
 					if sc >= 0 {
 						let noScan = !DescNeedsScan(desc)
@@ -4037,30 +5141,44 @@ fun GcAllocRaw(desc: *RtTypeDesc, payloadSize: CSize) -> *CVoid {
 			}
 		}
 
-		RtLock(&gGcAllocLock, RANK_GC_ALLOC)
 		if sc < 0 {
 			let pages = (psz + NAT_PAGE_SIZE - 1) / NAT_PAGE_SIZE
+			if LinNatAtomicLoadI64(&gGcSweepActive) != 0 &&
+					LinNatAtomicLoadI64(&gLargePoolFreePages) < pages {
+				_ = SweepBatch(16)
+			}
+			RtLock(&gGcHeapLock, RANK_GC_HEAP)
 			let bytes = pages * NAT_PAGE_SIZE
-			let mem = match NatOsAllocVm(bytes as CSize) {
-				.Some(p) => p
-				.None => {
-					RtUnlock(&gGcAllocLock)
-					OomAbort()
-					c_abort()
+			var sp: *RtGcSpan = 0 as I64 as *RtGcSpan
+			var mem: *CVoid = 0 as I64 as *CVoid
+			if pages <= NAT_LARGE_POOL_MAX_PAGES {
+				sp = LargePoolAllocPages(pages)
+				mem = (*sp).base as *CVoid
+				if (*sp).dirty {
+					_ = c_memset(mem, 0 as CInt, psz as CSize)
 				}
+			} else {
+				mem = match NatOsAllocVm(bytes as CSize) {
+					.Some(p) => p
+					.None => {
+						RtUnlock(&gGcHeapLock)
+						OomAbort()
+						c_abort()
+					}
+				}
+				sp = AllocSpanStruct()
+				(*sp).base = mem as U64
+				(*sp).limit = mem as U64 + bytes as U64
+				(*sp).numPages = pages as I32
+				(*sp).poolChunk = .None
+				(*sp).dirty = false
+				PageMapSetRange((*sp).base, pages, .Some(sp))
 			}
-			let sp = c_calloc(1 as CSize, SizeOf[RtGcSpan]() as CSize) as *RtGcSpan
-			if sp as I64 == 0 {
-				OomAbort()
-			}
-			(*sp).base = mem as U64
-			(*sp).limit = mem as U64 + bytes as U64
 			(*sp).elemSize = psz
 			(*sp).elemShift = ElemShiftFor(psz)
 			(*sp).numElems = 1
 			(*sp).freeCount = 0
 			(*sp).sizeClass = -1 as I32
-			(*sp).numPages = pages as I32
 			if DescNeedsScan(desc) {
 				let nd = c_calloc(1 as CSize, SizeOf[*RtTypeDesc]() as CSize) as **RtTypeDesc
 				if nd as I64 == 0 {
@@ -4068,83 +5186,104 @@ fun GcAllocRaw(desc: *RtTypeDesc, payloadSize: CSize) -> *CVoid {
 				}
 				(*sp).descCap = 1
 				(*sp).descs = .Some(nd)
+				(*sp).hasScanDescs = true
 				nd[0] = desc
 			} else {
-				(*sp).descCap = 0
-				(*sp).descs = .None
+				(*sp).hasScanDescs = false
 			}
 			(*sp).allocBits[0] = 1 as U64
-			if LinNatAtomicLoadI64(&gGcBlackAlloc) != 0 {
-				(*sp).markBits[0] = 1 as U64
-			}
+			(*sp).markBits[0] = if LinNatAtomicLoadI64(&gGcBlackAlloc) != 0 { 1 as U64 } else { 0 as U64 }
+			LinNatAtomicStoreI64(&(*sp).sweepGen, LinNatAtomicLoadI64(&gGcSweepGen))
 			LinNatAtomicStoreI64(&(*sp).isFreeSpan, 0)
-			(*sp).next = gAllSpans
-			gAllSpans = .Some(sp)
-			PageMapSetRange((*sp).base, pages, .Some(sp))
+			AllSpansLink(sp)
 			gGcLiveBytes = (gGcLiveBytes as I64 + psz) as CSize
 			gGcLiveCount = (gGcLiveCount as I64 + 1) as CSize
+			if gGcSweepActive != 0 {
+				gGcNewAllocBytes += psz
+				gGcNewAllocCount += 1
+			}
 			gGcTotalAllocBytes += psz
 			gGcTotalAllocCount += 1
 			HeapProfRecordLocked(desc, psz)
-			RtUnlock(&gGcAllocLock)
+			RtUnlock(&gGcHeapLock)
 			return mem
 		}
 
 		let noScan = !DescNeedsScan(desc)
 		let cIdx = sc * 2 + (if noScan { 1 } else { 0 })
-		var spOpt = gClassSpans[cIdx]
+		var poppedOpt: ?*RtGcSpan = .None
+		// 1. Per-class fine-grained central lock (O(1) doubly-linked pop).
+		RtLock(&gClassLocks[cIdx].lock, RANK_GC_CENTRAL)
 		for true {
-			let cur = match spOpt {
+			let cur = match ClassSpanPop(cIdx) {
 				.Some(p) => p
 				.None => break
 			}
 			if (*cur).freeCount > 0 {
+				poppedOpt = .Some(cur)
 				break
 			}
-			let nxt = (*cur).classNext
-			(*cur).classNext = .None
-			(*cur).inClassList = false
-			spOpt = nxt
-			gClassSpans[cIdx] = spOpt
 		}
-		let sp = match spOpt {
-			.Some(p) => p
+		RtUnlock(&gClassLocks[cIdx].lock)
+
+		var sp: *RtGcSpan = 0 as I64 as *RtGcSpan
+		var isFresh = false
+		match poppedOpt {
+			.Some(p) => {
+				sp = p
+			}
 			.None => {
-				match gFreeSpans {
-					.None => RefillFreeSpans()
-					.Some(_) => {}
+				if LinNatAtomicLoadI64(&gFreeSpanCount) < 16 &&
+						LinNatAtomicLoadI64(&gGcSweepActive) != 0 {
+					_ = SweepBatch(16)
 				}
-				let f = match gFreeSpans {
+				// 2. Central list empty: acquire gGcHeapLock to pop a free span (+ refill P localFreeSpans).
+				RtLock(&gGcHeapLock, RANK_GC_HEAP)
+				let fOpt = match FreeSpanPop() {
+					.Some(p) => .Some(p)
+					.None => {
+						RefillFreeSpans()
+						FreeSpanPop()
+					}
+				}
+				let f = match fOpt {
 					.Some(p) => p
 					.None => {
+						RtUnlock(&gGcHeapLock)
 						OomAbort()
 						c_abort()
 					}
 				}
-				gFreeSpans = (*f).classNext
-				(*f).classNext = .None
-				PrepareSpanForClass(f, sc, noScan)
 				if gHeapProfEnabled == 0 {
 					if let .Some(p) = gTlsCurP {
-						for (*p).localFreeCount < 4 {
-							match gFreeSpans {
-								.None => RefillFreeSpans()
-								.Some(_) => {}
+						for (*p).localFreeCount < 8 {
+							let extraOpt = match FreeSpanPop() {
+								.Some(ep) => .Some(ep)
+								.None => {
+									RefillFreeSpans()
+									FreeSpanPop()
+								}
 							}
-							let extra = match gFreeSpans {
+							let extra = match extraOpt {
 								.Some(ep) => ep
 								.None => break
 							}
-							gFreeSpans = (*extra).classNext
+							(*extra).classPrev = .None
 							(*extra).classNext = (*p).localFreeSpans
 							(*p).localFreeSpans = .Some(extra)
 							(*p).localFreeCount += 1
 						}
 					}
 				}
-				f
+				RtUnlock(&gGcHeapLock)
+				sp = f
+				isFresh = true
 			}
 		}
+		if isFresh {
+			PrepareSpanForClassLocal(sp, sc, noScan)
+		}
+		// Allocate slot lock-free (span is exclusively owned by this thread right now).
 		let outPtr = match SpanAllocSlot(sp, desc) {
 			.Some(p) => p
 			.None => {
@@ -4154,24 +5293,32 @@ fun GcAllocRaw(desc: *RtTypeDesc, payloadSize: CSize) -> *CVoid {
 		}
 		if gHeapProfEnabled == 0 {
 			if let .Some(p) = gTlsCurP {
-				UnlinkClassSpan(sp, cIdx)
 				if (*sp).freeCount > 0 {
 					(*p).localSpans[cIdx] = .Some(sp)
 				} else {
 					(*p).localSpans[cIdx] = .None
 				}
-			} else if (*sp).freeCount <= 0 {
-				UnlinkClassSpan(sp, cIdx)
+				(*p).localAllocBytes += (*sp).elemSize
+				(*p).localAllocCount += 1
+				return outPtr
 			}
-		} else if (*sp).freeCount <= 0 {
-			UnlinkClassSpan(sp, cIdx)
 		}
+		if (*sp).freeCount > 0 {
+			RtLock(&gClassLocks[cIdx].lock, RANK_GC_CENTRAL)
+			ClassSpanPush(sp, cIdx)
+			RtUnlock(&gClassLocks[cIdx].lock)
+		}
+		RtLock(&gGcHeapLock, RANK_GC_HEAP)
 		gGcLiveBytes = (gGcLiveBytes as I64 + (*sp).elemSize) as CSize
 		gGcLiveCount = (gGcLiveCount as I64 + 1) as CSize
+		if gGcSweepActive != 0 {
+			gGcNewAllocBytes += (*sp).elemSize
+			gGcNewAllocCount += 1
+		}
 		gGcTotalAllocBytes += (*sp).elemSize
 		gGcTotalAllocCount += 1
 		HeapProfRecordLocked(desc, (*sp).elemSize)
-		RtUnlock(&gGcAllocLock)
+		RtUnlock(&gGcHeapLock)
 		outPtr
 	}
 }
@@ -4188,10 +5335,10 @@ pub fun LinGcAlloc(desc: *RtTypeDesc) -> *CVoid {
 		if sz == 0 {
 			sz = 1
 		}
-		if gHeapProfEnabled == 0 && sz <= 128 && gStwRequested == 0 {
+		if gHeapProfEnabled == 0 && sz <= 256 && gStwRequested == 0 {
 			if let .Some(p) = gTlsCurP {
-				if (*p).localAllocBytes < 65536 {
-					let sc = (sz - 1) >> 4
+				if (*p).localAllocBytes < 131072 {
+					let sc = if sz <= 128 { (sz - 1) >> 4 } else { 8 + ((sz - 129) >> 5) }
 					let noScan = (*desc).ptrCount as I64 == 0 &&
 						(match (*desc).trace {
 						.None => true
@@ -4224,8 +5371,10 @@ pub fun LinGcAlloc(desc: *RtTypeDesc) -> *CVoid {
 									zi += 1
 								}
 							}
-							if let .Some(ds) = (*lsp).descs {
-								ds[bIdx] = desc
+							if (*lsp).hasScanDescs {
+								if let .Some(ds) = (*lsp).descs {
+									ds[bIdx] = desc
+								}
 							}
 							let w = bIdx >> 6
 							let bitMask = (1 as U64) << ((bIdx & 63) as U64)
@@ -4241,6 +5390,12 @@ pub fun LinGcAlloc(desc: *RtTypeDesc) -> *CVoid {
 							(*p).localAllocBytes += esz
 							(*p).localAllocCount += 1
 							return ptr
+						} else if (*lsp).freeCount > 0 {
+							if let .Some(ptr) = SpanAllocSlot(lsp, desc) {
+								(*p).localAllocBytes += (*lsp).elemSize
+								(*p).localAllocCount += 1
+								return ptr
+							}
 						}
 					}
 				}
@@ -4281,15 +5436,37 @@ pub fun LinGcShutdown() {
 		// so no live worker can strand gGcPhase == GC_CONCURRENT, while keeping coro stacks
 		// and netpoll alive until BgGcWorkerProc has joined.
 		LinNatSchedShutdown()
+		LinNatAtomicStoreI64(&gMarkWorkPhase, 0)
+		LinNatAtomicStoreI64(&gBgStopRequested, 1)
+		var hi: I64 = 0
+		for hi < gBgHelperCount {
+			if let .Some(ev) = gBgHelperEvents[hi] {
+				NatOsEventSet(ev)
+			}
+			hi += 1
+		}
+		hi = 0
+		for hi < gBgHelperCount {
+			if let .Some(hh) = gBgHelperThreads[hi] {
+				NatOsJoinAndCloseThread(hh, 5000 as U32)
+				gBgHelperThreads[hi] = .None
+			}
+			if let .Some(ev) = gBgHelperEvents[hi] {
+				NatOsEventClose(ev)
+				gBgHelperEvents[hi] = .None
+			}
+			LinNatAtomicStoreI64(&gBgHelperSleeping[hi], 0)
+			hi += 1
+		}
+		gBgHelperCount = 0
 		if let .Some(bh) = gBgThreadHandle {
-			LinNatAtomicStoreI64(&gBgStopRequested, 1)
 			if let .Some(ev) = gBgWakeEvent {
 				NatOsEventSet(ev)
 			}
 			NatOsJoinAndCloseThread(bh, 5000 as U32)
 			gBgThreadHandle = .None
 		}
-		// Phase 2 shutdown: BgGcWorkerProc has exited, safe to free workers/coros/netpoll.
+		// Phase 2 shutdown: BgGcWorkerProc and mark helpers have exited, safe to free workers/coros/netpoll.
 		LinNatSchedShutdown()
 		HeapProfFlush()
 		CpuProfFlush()
@@ -4340,21 +5517,48 @@ pub fun LinGcShutdown() {
 			}
 			let nxt = (*sp).next
 			if (*sp).sizeClass < 0 && (*sp).base != 0 as U64 {
-				NatOsFreeVm((*sp).base as *CVoid, ((*sp).limit - (*sp).base) as CSize)
+				match (*sp).poolChunk {
+					.None => {
+						NatOsFreeVm((*sp).base as *CVoid, ((*sp).limit - (*sp).base) as CSize)
+					}
+					.Some(_) => {}
+				}
 			}
-			if let .Some(ds) = (*sp).descs {
-				c_free(ds as *CVoid)
-			}
-			c_free(sp as *CVoid)
 			spOpt = nxt
 		}
 		gAllSpans = .None
+		gSweepCursor = .None
+		gSweepCursorEmpty = 1
+		gGcSweepActive = 0
+		gGcSweepInFlight = 0
 		gFreeSpans = .None
+		gFreeSpanCount = 0
+		gSpanStructFreeList = .None
 		var ci = 0
 		for ci < NAT_NUM_CLASSES * 2 {
 			gClassSpans[ci] = .None
 			ci += 1
 		}
+		var lbi = 0
+		for lbi < NAT_LARGE_BUCKETS {
+			gLargeFreeBuckets[lbi] = .None
+			lbi += 1
+		}
+		gLargePoolFreePages = 0
+		var lchOpt = gLargeChunkList
+		for true {
+			let ch = match lchOpt {
+				.Some(p) => p
+				.None => break
+			}
+			let nxt = (*ch).next
+			if (*ch).base != 0 as U64 {
+				NatOsFreeVm((*ch).base as *CVoid, ((*ch).totalPages * NAT_PAGE_SIZE) as CSize)
+			}
+			c_free(ch as *CVoid)
+			lchOpt = nxt
+		}
+		gLargeChunkList = .None
 		var cnOpt = gChunkList
 		for true {
 			let cn = match cnOpt {
@@ -4369,12 +5573,35 @@ pub fun LinGcShutdown() {
 			cnOpt = nxt
 		}
 		gChunkList = .None
-		if let .Some(ms) = gMarkStack {
-			c_free(ms as *CVoid)
-			gMarkStack = .None
+		var ssOpt = gAllSpanStructs
+		for true {
+			let sp = match ssOpt {
+				.Some(p) => p
+				.None => break
+			}
+			let nxt = (*sp).allocNext
+			if let .Some(ds) = (*sp).descs {
+				c_free(ds as *CVoid)
+			}
+			c_free(sp as *CVoid)
+			ssOpt = nxt
 		}
-		gMarkStackLen = 0
-		gMarkStackCap = 0
+		gAllSpanStructs = .None
+		var mbOpt = gMarkAllBufs
+		for true {
+			let mb = match mbOpt {
+				.Some(p) => p
+				.None => break
+			}
+			let nxt = (*mb).allocNext
+			c_free(mb as *CVoid)
+			mbOpt = nxt
+		}
+		gMarkAllBufs = .None
+		gMarkFullList = .None
+		gMarkEmptyList = .None
+		gMarkWorkBuf = .None
+		gMarkActiveWorkers = 0
 		gGcLiveBytes = 0 as CSize
 		gGcLiveCount = 0 as CSize
 		DeferCleanupThread()
