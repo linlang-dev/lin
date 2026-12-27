@@ -12,9 +12,10 @@ function setupDownloads() {
   // Keep the full command available on phones without squeezing it into the hero.
   const installer = document.querySelector(".installer");
   const hero = installer.parentElement;
+  const channelBar = document.getElementById("releaseChannel");
   const compact = matchMedia("(max-width: 1080px)");
   function placeInstaller() {
-    if (compact.matches) document.querySelector(".download-note").after(installer);
+    if (compact.matches) channelBar.after(installer);
     else hero.append(installer);
   }
   compact.addEventListener("change", placeInstaller);
@@ -29,6 +30,7 @@ function setupDownloads() {
   function renderDownloadTarget(ver, isPre) {
     const files = `${repo}/releases/download/${ver}`;
     const binary = suffix => `${files}/lin-${ver}-${suffix}`;
+    document.getElementById("releaseNotes").href = `${repo}/releases/tag/${ver}`;
     document.getElementById("downloadVersion").textContent = `Lin ${ver}`;
     document.getElementById("vsix").href = binary("vscode.vsix");
     document.getElementById("checksums").href = `${files}/SHA256SUMS.txt`;
@@ -58,22 +60,19 @@ function setupDownloads() {
     applyStableBadge(stableVer);
     renderDownloadTarget(stableVer, false);
 
-    if (!preVer) return;
-    const preBadge = document.getElementById("prerelease");
-    preBadge.href = `${repo}/releases/tag/${preVer}`;
-    document.getElementById("prereleaseName").textContent = `Lin ${preVer}`;
-    preBadge.hidden = false;
-
-    const channelBar = document.getElementById("releaseChannel");
-    document.getElementById("channelStableVer").textContent = stableVer;
-    document.getElementById("channelPreVer").textContent = preVer;
+    if (!preVer || preVer === stableVer) return;
+    document.getElementById("release").hidden = true;
+    document.getElementById("heroChannel").hidden = false;
     channelBar.hidden = false;
+    for (const el of document.querySelectorAll('[data-channel-ver="stable"]')) el.textContent = stableVer;
+    for (const el of document.querySelectorAll('[data-channel-ver="prerelease"]')) el.textContent = preVer;
 
-    const buttons = [...channelBar.querySelectorAll("[data-channel]")];
+    const buttons = [...document.querySelectorAll("#heroChannel [data-channel], #releaseChannel [data-channel]")];
     for (const btn of buttons) {
       btn.addEventListener("click", () => {
-        const isPre = btn.dataset.channel === "prerelease";
-        for (const b of buttons) b.setAttribute("aria-pressed", String(b === btn));
+        const channel = btn.dataset.channel;
+        const isPre = channel === "prerelease";
+        for (const b of buttons) b.setAttribute("aria-pressed", String(b.dataset.channel === channel));
         renderDownloadTarget(isPre ? preVer : stableVer, isPre);
       });
     }
