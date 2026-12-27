@@ -1,0 +1,763 @@
+import diag
+import syntax
+
+pub struct FormatResult {
+	pub ok: Bool
+	pub formatted: String
+	pub errors: List[diag.Diagnostic]
+}
+
+struct FmtComment {
+	line: I64
+	endLine: I64
+	text: String
+	trailing: Bool
+}
+
+struct FmtChainSeg {
+	op: String
+	name: String
+	isCall: Bool
+	targs: List[^syntax.TypeNode]
+	args: List[^syntax.ExprNode]
+}
+
+struct FmtDeclHint {
+	startLine: I64
+	kwLine: I64 = 0
+	openLine: I64
+	endLine: I64
+	itemLines: List[I64]
+}
+
+struct FmtScanData {
+	comments: List[FmtComment]
+	blanks: List[Bool]
+}
+
+fun ScanSourceCommentsAndBlanks(src: String) -> FmtScanData {
+	let out: List[FmtComment] = []
+	let blanks: List[Bool] = []
+	blanks.Push(false)
+	let n = src.Len()
+	var i = 0
+	var line = 1
+	var hasCodeOnLine = false
+	var hasCommentOnLine = false
+	let interpBraces: List[I64] = []
+	let interpHashes: List[I64] = []
+	let interpMulti: List[Bool] = []
+	var asmState = 0
+	var asmParenDepth = 0
+	for i < n {
+		var b = src.ByteAt(i)
+		if b == b'\n' {
+			blanks.Push(!hasCodeOnLine && !hasCommentOnLine)
+			line += 1
+			hasCodeOnLine = false
+			hasCommentOnLine = false
+			i += 1
+			continue
+		}
+		if b == b' ' || b == b'\t' || b == b'\r' {
+			i += 1
+			continue
+		}
+		// Inside string interpolation expression: track `{` / `}` until matching closing `}`
+		if interpBraces.Len() > 0 {
+			if b == b'{' {
+				let topIdx = interpBraces.Len() - 1
+				interpBraces[topIdx] = interpBraces[topIdx] + 1
+				hasCodeOnLine = true
+				i += 1
+				continue
+			}
+			if b == b'}' {
+				let topIdx = interpBraces.Len() - 1
+				if interpBraces[topIdx] == 0 {
+					let hashes = interpHashes[topIdx]
+					let isMulti = interpMulti[topIdx]
+					_ = interpBraces.Pop()
+					_ = interpHashes.Pop()
+					_ = interpMulti.Pop()
+					// Resume scanning rest of string starting after '}'
+					hasCodeOnLine = true
+					i += 1
+					let res = ScanStringBody(src, i, line, hashes, isMulti, blanks)
+					i = res.nextPos
+					line = res.nextLine
+					if res.enteredInterp {
+						interpBraces.Push(0)
+						interpHashes.Push(hashes)
+						interpMulti.Push(isMulti)
+					}
+					continue
+				} else {
+					interpBraces[topIdx] = interpBraces[topIdx] - 1
+					hasCodeOnLine = true
+					i += 1
+					continue
+				}
+			}
+		}
+		// `//` line comment
+		if b == b'/' && i + 1 < n && src.ByteAt(i + 1) == b'/' {
+			let start = i
+			i += 2
+			for i < n && src.ByteAt(i) != b'\n' && src.ByteAt(i) != b'\r' {
+				i += 1
+			}
+			out.Push(FmtComment{
+				line: line
+				endLine: line
+				text: src.Slice(start, i)
+				trailing: hasCodeOnLine
+			})
+			hasCommentOnLine = true
+			continue
+		}
+		// `/* ... */` nested block comment
+		if b == b'/' && i + 1 < n && src.ByteAt(i + 1) == b'*' {
+			let start = i
+			let startLine = line
+			let wasTrailing = hasCodeOnLine
+			i += 2
+			var depth = 1
+			for i < n && depth > 0 {
+				if src.ByteAt(i) == b'/' && i + 1 < n && src.ByteAt(i + 1) == b'*' {
+					i += 2
+					depth += 1
+					continue
+				}
+				if src.ByteAt(i) == b'*' && i + 1 < n && src.ByteAt(i + 1) == b'/' {
+					i += 2
+					depth -= 1
+					continue
+				}
+				if src.ByteAt(i) == b'\n' {
+					blanks.Push(false)
+					line += 1
+				}
+				i += 1
+			}
+			out.Push(FmtComment{
+				line: startLine
+				endLine: line
+				text: src.Slice(start, i)
+				trailing: wasTrailing
+			})
+			hasCommentOnLine = true
+			if line > startLine {
+				hasCodeOnLine = true
+			}
+			continue
+		}
+		// Raw `asm { ... }` block (after `asm` or `asm(...)`): do not extract inner comments
+		if asmState == 1 && interpBraces.Len() == 0 {
+			if b == b'{' {
+				let res = ScanRawAsmBlock(src, i + 1, line, blanks)
+				i = res.nextPos
+				line = res.nextLine
+				hasCodeOnLine = true
+				asmState = 0
+				continue
+			} else if b == b'(' {
+				asmState = 2
+				asmParenDepth = 1
+				hasCodeOnLine = true
+				i += 1
+				continue
+			} else {
+				asmState = 0
+			}
+		}
+		if asmState == 2 && interpBraces.Len() == 0 {
+			if b == b'(' {
+				asmParenDepth += 1
+				hasCodeOnLine = true
+				i += 1
+				continue
+			}
+			if b == b')' {
+				asmParenDepth -= 1
+				if asmParenDepth <= 0 {
+					asmState = 1
+					asmParenDepth = 0
+				}
+				hasCodeOnLine = true
+				i += 1
+				continue
+			}
+		}
+		// Byte char `b'...'` or byte string `b"..."` / `b#+"..."#+` (no `${...}` interpolation)
+		if b == b'b' && i + 1 < n {
+			let nb = src.ByteAt(i + 1)
+			if nb == b'\'' {
+				i += 1
+				b = b'\''
+			} else if nb == b'"' {
+				let res = ScanByteStringBody(src, i + 2, line, 0, blanks)
+				i = res.nextPos
+				line = res.nextLine
+				hasCodeOnLine = true
+				continue
+			} else if nb == b'#' {
+				var hc = 0
+				var j = i + 1
+				for j < n && src.ByteAt(j) == b'#' {
+					hc += 1
+					j += 1
+				}
+				if j < n && src.ByteAt(j) == b'"' {
+					let res = ScanByteStringBody(src, j + 1, line, hc, blanks)
+					i = res.nextPos
+					line = res.nextLine
+					hasCodeOnLine = true
+					continue
+				}
+			}
+		}
+		// Raw/extended string `#+"..."#` or `#"""..."""#`
+		if b == b'#' {
+			var hc = 0
+			var j = i
+			for j < n && src.ByteAt(j) == b'#' {
+				hc += 1
+				j += 1
+			}
+			if j < n && src.ByteAt(j) == b'"' {
+				let isMulti = j + 2 < n && src.ByteAt(j + 1) == b'"' && src.ByteAt(j + 2) == b'"'
+				let bodyStart = if isMulti { j + 3 } else { j + 1 }
+				let res = ScanStringBody(src, bodyStart, line, hc, isMulti, blanks)
+				i = res.nextPos
+				line = res.nextLine
+				hasCodeOnLine = true
+				if res.enteredInterp {
+					interpBraces.Push(0)
+					interpHashes.Push(hc)
+					interpMulti.Push(isMulti)
+				}
+				continue
+			}
+		}
+		// Standard string `"..."` or `"""..."""`
+		if b == b'"' {
+			let isMulti = i + 2 < n && src.ByteAt(i + 1) == b'"' && src.ByteAt(i + 2) == b'"'
+			let bodyStart = if isMulti { i + 3 } else { i + 1 }
+			let res = ScanStringBody(src, bodyStart, line, 0, isMulti, blanks)
+			i = res.nextPos
+			line = res.nextLine
+			hasCodeOnLine = true
+			if res.enteredInterp {
+				interpBraces.Push(0)
+				interpHashes.Push(0)
+				interpMulti.Push(isMulti)
+			}
+			continue
+		}
+		// Char literal `'...'`
+		if b == b'\'' {
+			i += 1
+			for i < n {
+				let cb = src.ByteAt(i)
+				if cb == b'\\' && i + 1 < n {
+					i += 2
+					continue
+				}
+				if cb == b'\'' {
+					i += 1
+					break
+				}
+				if cb == b'\n' {
+					blanks.Push(false)
+					line += 1
+					i += 1
+					break
+				}
+				i += 1
+			}
+			hasCodeOnLine = true
+			continue
+		}
+		// Identifier or keyword (scan atomically so trailing `b` in an ident never triggers `b"..."`, and detect `asm`)
+		let idW = syntax.IdentStartWidthAt(src, i)
+		if idW > 0 {
+			let idStart = i
+			i += idW
+			for i < n {
+				let cw = syntax.IdentContWidthAt(src, i)
+				if cw == 0 {
+					break
+				}
+				i += cw
+			}
+			if interpBraces.Len() == 0 && asmState == 0 && src.Slice(idStart, i) == "asm" {
+				asmState = 1
+			}
+			hasCodeOnLine = true
+			continue
+		}
+		hasCodeOnLine = true
+		i += 1
+	}
+	blanks.Push(!hasCodeOnLine && !hasCommentOnLine)
+	FmtScanData{ comments: out; blanks: blanks }
+}
+
+struct StrScanRes {
+	nextPos: I64
+	nextLine: I64
+	enteredInterp: Bool
+}
+
+fun ScanByteStringBody(src: String, start: I64, startLine: I64, hashes: I64, blanks: List[Bool]) -> StrScanRes {
+	let n = src.Len()
+	var i = start
+	var line = startLine
+	for i < n {
+		let b = src.ByteAt(i)
+		if b == b'\n' {
+			blanks.Push(false)
+			line += 1
+			i += 1
+			if hashes == 0 {
+				return StrScanRes{ nextPos: i; nextLine: line; enteredInterp: false }
+			}
+			continue
+		}
+		if b == b'\\' {
+			var matchEscape = true
+			var k = 0
+			for k < hashes {
+				if i + 1 + k >= n || src.ByteAt(i + 1 + k) != b'#' {
+					matchEscape = false
+					break
+				}
+				k += 1
+			}
+			if matchEscape {
+				i += 1 + hashes
+				if i < n {
+					if src.ByteAt(i) == b'\n' {
+						blanks.Push(false)
+						line += 1
+					}
+					i += 1
+				}
+				continue
+			}
+		}
+		if b == b'"' {
+			var k = 0
+			var ok = true
+			for k < hashes {
+				if i + 1 + k >= n || src.ByteAt(i + 1 + k) != b'#' {
+					ok = false
+					break
+				}
+				k += 1
+			}
+			if ok {
+				return StrScanRes{ nextPos: i + 1 + hashes; nextLine: line; enteredInterp: false }
+			}
+		}
+		i += 1
+	}
+	StrScanRes{ nextPos: n; nextLine: line; enteredInterp: false }
+}
+
+fun ScanRawAsmBlock(src: String, start: I64, startLine: I64, blanks: List[Bool]) -> StrScanRes {
+	let n = src.Len()
+	var i = start
+	var line = startLine
+	var depth = 1
+	for i < n && depth > 0 {
+		let c = src.ByteAt(i)
+		if c == b'\n' {
+			blanks.Push(false)
+			line += 1
+			i += 1
+			continue
+		}
+		if c == b'/' && i + 1 < n && src.ByteAt(i + 1) == b'/' {
+			i += 2
+			for i < n && src.ByteAt(i) != b'\n' {
+				i += 1
+			}
+			continue
+		}
+		if c == b'/' && i + 1 < n && src.ByteAt(i + 1) == b'*' {
+			i += 2
+			for i + 1 < n && !(src.ByteAt(i) == b'*' && src.ByteAt(i + 1) == b'/') {
+				if src.ByteAt(i) == b'\n' {
+					blanks.Push(false)
+					line += 1
+				}
+				i += 1
+			}
+			if i + 1 < n {
+				i += 2
+			}
+			continue
+		}
+		if c == b'"' {
+			i += 1
+			for i < n {
+				let sc = src.ByteAt(i)
+				if sc == b'\n' {
+					blanks.Push(false)
+					line += 1
+				}
+				i += 1
+				if sc == b'\\' && i < n {
+					if src.ByteAt(i) == b'\n' {
+						blanks.Push(false)
+						line += 1
+					}
+					i += 1
+				} else if sc == b'"' {
+					break
+				}
+			}
+			continue
+		}
+		if c == b'{' {
+			depth += 1
+			i += 1
+		} else if c == b'}' {
+			depth -= 1
+			i += 1
+		} else {
+			i += 1
+		}
+	}
+	StrScanRes{ nextPos: i; nextLine: line; enteredInterp: false }
+}
+
+fun ScanStringBody(
+	src: String,
+	start: I64,
+	startLine: I64,
+	hashes: I64,
+	isMulti: Bool,
+	blanks: List[Bool],
+) -> StrScanRes {
+	let n = src.Len()
+	var i = start
+	var line = startLine
+	for i < n {
+		let b = src.ByteAt(i)
+		if b == b'\n' {
+			blanks.Push(false)
+			line += 1
+			i += 1
+			continue
+		}
+		// Escape sequence: `\` when hashes == 0, or `\` + hashes `#` when hashes > 0
+		if b == b'\\' {
+			var matchEscape = true
+			var k = 0
+			for k < hashes {
+				if i + 1 + k >= n || src.ByteAt(i + 1 + k) != b'#' {
+					matchEscape = false
+					break
+				}
+				k += 1
+			}
+			if matchEscape {
+				i += 1 + hashes
+				if i < n {
+					if src.ByteAt(i) == b'\n' {
+						blanks.Push(false)
+						line += 1
+					}
+					i += 1
+				}
+				continue
+			}
+		}
+		// Interpolation opener `$` + hashes `#` + `{`
+		if b == b'$' {
+			var k = 0
+			var ok = true
+			for k < hashes {
+				if i + 1 + k >= n || src.ByteAt(i + 1 + k) != b'#' {
+					ok = false
+					break
+				}
+				k += 1
+			}
+			if ok && i + 1 + hashes < n && src.ByteAt(i + 1 + hashes) == b'{' {
+				return StrScanRes{ nextPos: i + 2 + hashes; nextLine: line; enteredInterp: true }
+			}
+		}
+		// Closing quote(s) + hashes `#`
+		if b == b'"' {
+			let quoteLen = if isMulti {
+				if i + 2 < n && src.ByteAt(i + 1) == b'"' && src.ByteAt(i + 2) == b'"' {
+					3
+				} else {
+					0
+				}
+			} else {
+				1
+			}
+			if quoteLen > 0 {
+				var k = 0
+				var ok = true
+				for k < hashes {
+					if i + quoteLen + k >= n || src.ByteAt(i + quoteLen + k) != b'#' {
+						ok = false
+						break
+					}
+					k += 1
+				}
+				if ok {
+					return StrScanRes{ nextPos: i + quoteLen + hashes; nextLine: line; enteredInterp: false }
+				}
+			}
+		}
+		i += 1
+	}
+	StrScanRes{ nextPos: n; nextLine: line; enteredInterp: false }
+}
+
+pub fun CollectDeclHints(tokens: List[syntax.Token]) -> List[FmtDeclHint] {
+	let out: List[FmtDeclHint] = []
+	var n = tokens.Len()
+	var i = 0
+	var braceDepth = 0
+	var parenDepth = 0
+	var brackDepth = 0
+	var inDecl = false
+	var sawBodyKw = false
+	var startLine = 0
+	var kwLine = 0
+	var openLine = 0
+	var lastLine = 0
+	var itemLines: List[I64] = []
+	var expectItem = false
+	for i < n {
+		let t = tokens[i]
+		if t.kind == syntax.TOK_EOF {
+			break
+		}
+		if t.kind == syntax.TOK_SEP {
+			if inDecl && braceDepth == 1 && parenDepth == 0 && brackDepth == 0 {
+				expectItem = true
+			} else if inDecl && sawBodyKw && braceDepth == 0 && parenDepth == 0 && brackDepth == 0 {
+				var nextIsBrace = false
+				var j = i + 1
+				for j < n && tokens[j].kind == syntax.TOK_SEP {
+					j += 1
+				}
+				if j < n && tokens[j].kind == syntax.TOK_PUNCT && tokens[j].text == "{" {
+					nextIsBrace = true
+				}
+				if !nextIsBrace {
+					out.Push(FmtDeclHint{
+						startLine: startLine
+						kwLine: kwLine
+						openLine: openLine
+						endLine: lastLine
+						itemLines: itemLines
+					})
+					inDecl = false
+					sawBodyKw = false
+					startLine = 0
+					kwLine = 0
+					openLine = 0
+					itemLines = []
+				}
+			}
+			i += 1
+			continue
+		}
+		if !inDecl {
+			// Skip @file:... attributes; FormatFile emits f.fileAttrs before declList.
+			if braceDepth == 0 && parenDepth == 0 && brackDepth == 0 && t.text == "@" &&
+					i + 2 < n && tokens[i + 1].kind == syntax.TOK_IDENT &&
+					tokens[i + 1].text == "file" && tokens[i + 2].text == ":" {
+				var pDepth = 0
+				i += 3
+				for i < n {
+					let ft = tokens[i]
+					if ft.kind == syntax.TOK_EOF {
+						break
+					}
+					if ft.kind == syntax.TOK_PUNCT && ft.text == "(" {
+						pDepth += 1
+					} else if ft.kind == syntax.TOK_PUNCT && ft.text == ")" && pDepth > 0 {
+						pDepth -= 1
+					} else if ft.kind == syntax.TOK_SEP && pDepth == 0 {
+						i += 1
+						break
+					}
+					i += 1
+				}
+				continue
+			}
+			inDecl = true
+			sawBodyKw = false
+			startLine = t.line
+			kwLine = 0
+			openLine = 0
+			lastLine = t.line
+			itemLines = []
+			expectItem = false
+		}
+		lastLine = t.line
+		if braceDepth == 0 && parenDepth == 0 && brackDepth == 0 {
+			let isAlias = t.kind == syntax.TOK_IDENT && t.text == "type" && i + 1 < n &&
+				tokens[i + 1].kind == syntax.TOK_IDENT
+			if isAlias ||
+					(t.kind == syntax.TOK_KW &&
+					(t.text == "import" || t.text == "const" || t.text == "let" || t.text == "var" ||
+					t.text == "struct" || t.text == "enum" || t.text == "trait" ||
+					t.text == "def" || t.text == "fun")) {
+				if !sawBodyKw {
+					kwLine = t.line
+				}
+				sawBodyKw = true
+			}
+		}
+		if braceDepth == 1 && parenDepth == 0 && brackDepth == 0 && expectItem &&
+				!(t.kind == syntax.TOK_PUNCT && t.text == "}") {
+			itemLines.Push(t.line)
+			expectItem = false
+		}
+		if t.kind == syntax.TOK_PUNCT {
+			if t.text == "(" {
+				parenDepth += 1
+			} else if t.text == ")" {
+				if parenDepth > 0 {
+					parenDepth -= 1
+				}
+			} else if t.text == "[" {
+				brackDepth += 1
+			} else if t.text == "]" {
+				if brackDepth > 0 {
+					brackDepth -= 1
+				}
+			} else if t.text == "{" {
+				if braceDepth == 0 && parenDepth == 0 && brackDepth == 0 {
+					openLine = t.line
+					expectItem = true
+				}
+				braceDepth += 1
+			} else if t.text == "}" {
+				if braceDepth > 0 {
+					braceDepth -= 1
+					if braceDepth == 0 && parenDepth == 0 && brackDepth == 0 && inDecl {
+						let finishesDecl = if i + 1 >= n {
+							true
+						} else {
+							tokens[i + 1].kind == syntax.TOK_SEP || tokens[i + 1].kind == syntax.TOK_EOF
+						}
+						if finishesDecl {
+							out.Push(FmtDeclHint{
+								startLine: startLine
+								kwLine: kwLine
+								openLine: openLine
+								endLine: t.line
+								itemLines: itemLines
+							})
+							inDecl = false
+							sawBodyKw = false
+							startLine = 0
+							kwLine = 0
+							openLine = 0
+							itemLines = []
+							expectItem = false
+						} else {
+							openLine = 0
+							itemLines = []
+							expectItem = false
+						}
+					}
+				}
+			}
+		}
+		i += 1
+	}
+	if inDecl {
+		out.Push(FmtDeclHint{
+			startLine: startLine
+			kwLine: kwLine
+			openLine: openLine
+			endLine: lastLine
+			itemLines: itemLines
+		})
+	}
+	out
+}
+
+fun CollectBraceEndLines(tokens: List[syntax.Token]) -> Map[I64, I64] {
+	let out: Map[I64, I64] = [:]
+	let stack: List[I64] = []
+	for t in tokens {
+		if t.kind == syntax.TOK_PUNCT {
+			if t.text == "{" {
+				stack.Push(syntax.TokenSpan(t))
+			} else if t.text == "}" && stack.Len() > 0 {
+				let openSpan = stack[stack.Len() - 1]
+				_ = stack.Pop()
+				out.Set(openSpan, t.line)
+			}
+		}
+	}
+	out
+}
+
+fun CollectAttrGroupChildHints(
+	tokens: List[syntax.Token],
+	braceEndLines: Map[I64, I64],
+	openLine: I64,
+	endLine: I64,
+) -> List[FmtDeclHint] {
+	if openLine <= 0 || endLine <= 0 || tokens.Len() == 0 {
+		return []
+	}
+	var openIdx = -1
+	var i = 0
+	for i < tokens.Len() {
+		let t = tokens[i]
+		if t.kind == syntax.TOK_PUNCT && t.text == "{" && t.line == openLine {
+			let sp = syntax.TokenSpan(t)
+			if braceEndLines.GetOr(sp, 0) == endLine {
+				openIdx = i
+				break
+			}
+		}
+		i += 1
+	}
+	if openIdx < 0 {
+		return []
+	}
+	var depth = 1
+	let sub: List[syntax.Token] = []
+	var j = openIdx + 1
+	for j < tokens.Len() && depth > 0 {
+		let t = tokens[j]
+		if t.kind == syntax.TOK_PUNCT {
+			if t.text == "{" {
+				depth += 1
+			} else if t.text == "}" {
+				depth -= 1
+				if depth == 0 {
+					sub.Push(syntax.Token{
+						kind: syntax.TOK_EOF
+						text: ""
+						val: ""
+						line: t.line
+						col: t.col
+					})
+					break
+				}
+			}
+		}
+		sub.Push(t)
+		j += 1
+	}
+	CollectDeclHints(sub)
+}

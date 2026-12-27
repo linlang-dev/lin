@@ -1,0 +1,779 @@
+import syntax
+import manifest
+import sem
+import tools.host
+import tools.fmt as lin_fmt
+
+struct LspRefLocation {
+	pub uri: String
+	pub line: I64
+	pub startChar: I64
+	pub endChar: I64
+}
+
+fun LspIsValidRenameIdent(s: String) -> Bool {
+	if s.Len() == 0 {
+		return false
+	}
+	if s == "_" || s == "Self" {
+		return false
+	}
+	if syntax.IsKeyword(s) {
+		return false
+	}
+	if s == "true" || s == "false" || s == "as" || s == "dyn" || s == "internal" {
+		return false
+	}
+	syntax.IsValidIdent(s)
+}
+
+fun LspWordRangeAt(uri: String, text: String, targetLine: I64, targetCol: I64) -> LspRefLocation {
+	var line = 0
+	var i = 0
+	for i < text.Len() && line < targetLine {
+		if text.ByteAt(i) == b'\n' {
+			line += 1
+		}
+		i += 1
+	}
+	if line != targetLine {
+		return LspRefLocation{
+			uri: ""
+			line: -1
+			startChar: 0
+			endChar: 0
+		}
+	}
+	let lineStart = i
+	var lineEnd = lineStart
+	for lineEnd < text.Len() && text.ByteAt(lineEnd) != b'\n' && text.ByteAt(lineEnd) != b'\r' {
+		lineEnd += 1
+	}
+	var pos = lineStart + targetCol
+	if pos > lineEnd {
+		pos = lineEnd
+	}
+	if pos == lineEnd && pos > lineStart {
+		pos -= 1
+	}
+	if pos < lineStart || pos >= lineEnd {
+		return LspRefLocation{
+			uri: ""
+			line: -1
+			startChar: 0
+			endChar: 0
+		}
+	}
+	for pos > lineStart && ((text.ByteAt(pos) as I64) & 0xC0) == 0x80 {
+		pos -= 1
+	}
+	var curW = syntax.IdentContWidthAt(text, pos)
+	if curW == 0 {
+		let pw = syntax.PrevIdentContWidth(text, lineStart, pos)
+		if pw > 0 {
+			pos -= pw
+			curW = pw
+		} else {
+			return LspRefLocation{
+				uri: ""
+				line: -1
+				startChar: 0
+				endChar: 0
+			}
+		}
+	}
+	var start = pos
+	for true {
+		let pw = syntax.PrevIdentContWidth(text, lineStart, start)
+		if pw == 0 {
+			break
+		}
+		start -= pw
+	}
+	var end = pos + curW
+	for end < lineEnd {
+		let nw = syntax.IdentContWidthAt(text, end)
+		if nw == 0 {
+			break
+		}
+		end += nw
+	}
+	LspRefLocation{
+		uri: uri
+		line: targetLine
+		startChar: start - lineStart
+		endChar: end - lineStart
+	}
+}
+
+fun LspFindEnclosingFuncRange(file: syntax.FileNode, lines: List[String], targetLine1: I64) -> LspLineCol {
+	var bestStart = -1
+	var bestEnd = -1
+	for d in file.decls {
+		match *d {
+			.Func(fn) => {
+				if fn.line > 0 {
+					let s0 = fn.line - 1
+					let e0 = LspFindDeclEndLine0(lines, s0)
+					if targetLine1 - 1 >= s0 && targetLine1 - 1 <= e0 {
+						bestStart = s0
+						bestEnd = e0
+					}
+				}
+			}
+			.Def(_, _, _, _, _, _, methods, _) => {
+				for m in methods {
+					if m.line > 0 {
+						let s0 = m.line - 1
+						let e0 = LspFindDeclEndLine0(lines, s0)
+						if targetLine1 - 1 >= s0 && targetLine1 - 1 <= e0 {
+							bestStart = s0
+							bestEnd = e0
+						}
+					}
+				}
+			}
+			_ => {}
+		}
+	}
+	LspLineCol{ line: bestStart; col: bestEnd }
+}
+
+fun LspWalkLinFiles(dir: String, outPaths: List[String], maxFiles: I64) {
+	if dir == "" || outPaths.Len() >= maxFiles || !host.ToolsFsIsDir(dir) {
+		return
+	}
+	let names = host.ToolsFsListEntries(dir)
+	for name in names {
+		if outPaths.Len() >= maxFiles {
+			return
+		}
+		if manifest.IsIgnoredEntryName(name) || name == "bootstrap" ||
+				name == "node_modules" || name == "target" || name == "site" {
+			continue
+		}
+		let child = LspCleanPath(dir + "/" + name)
+		if host.ToolsFsIsDir(child) {
+			LspWalkLinFiles(child, outPaths, maxFiles)
+		} else if name.EndsWith(".lin") {
+			outPaths.Push(child)
+		}
+	}
+}
+
+fun LspCollectWorkspaceDocs(
+	uri: String,
+	text: String,
+	docs: Map[String, String],
+	rootDir: String,
+) -> List[LspDocEntry] {
+	let out: List[LspDocEntry] = []
+	let seen: Set[String] = []
+	let baseEntries = LspLoadFilesWithRoot(uri, text, docs, rootDir)
+	for ent in baseEntries {
+		let k = if ent.path != "" {
+			LspPathKey(ent.path)
+		} else {
+			LspDocKey(ent.uri)
+		}
+		if !seen.Has(k) {
+			seen.Add(k)
+			out.Push(ent)
+		}
+	}
+	// Include any other open LSP documents (handles untitled or cross-dir open docs)
+	for docKey, docText in docs {
+		let dPath = LspCleanPath(LspUriToPath(docKey))
+		let k = if dPath != "" {
+			LspPathKey(dPath)
+		} else {
+			docKey
+		}
+		if !seen.Has(k) && docText.Len() > 0 {
+			seen.Add(k)
+			out.Push(LspDocEntry{
+				uri: if dPath != "" {
+					LspPathToUri(dPath)
+				} else {
+					docKey
+				}
+				path: dPath
+				text: docText
+				modAlias: ""
+				parseOk: true
+				file: syntax.NewEmptyFileNode()
+			})
+		}
+	}
+	// Walk workspace root or enclosing package dir for reverse references (callers)
+	var scanRoot = rootDir
+	if scanRoot == "" {
+		let curPath = LspCleanPath(LspUriToPath(uri))
+		if curPath != "" {
+			let curDir = manifest.DirOfPath(curPath)
+			let enc = manifest.FindEnclosingPackage(curDir)
+			if enc.manifest.found && enc.pkgDir != "" {
+				scanRoot = enc.pkgDir
+			} else {
+				scanRoot = curDir
+			}
+		}
+	}
+	if scanRoot != "" && scanRoot != "." && host.ToolsFsIsDir(scanRoot) {
+		let paths: List[String] = []
+		LspWalkLinFiles(scanRoot, paths, 500)
+		for p in paths {
+			let k = LspPathKey(p)
+			if seen.Has(k) {
+				continue
+			}
+			seen.Add(k)
+			let pUri = LspPathToUri(p)
+			let pText = LspReadDocOrFile(docs, pUri, p)
+			if pText.Len() == 0 {
+				continue
+			}
+			out.Push(LspDocEntry{
+				uri: pUri
+				path: p
+				text: pText
+				modAlias: ""
+				parseOk: true
+				file: syntax.NewEmptyFileNode()
+			})
+		}
+	}
+	out
+}
+
+fun LspScanAsmPlaceholders(
+	uri: String,
+	rawAsm: String,
+	openLine0: I64,
+	afterBraceCol0: I64,
+	targetWord: String,
+	minLine0: I64,
+	maxLine0: I64,
+	out: List[LspRefLocation],
+) {
+	var curLine0 = openLine0
+	var curCol0 = afterBraceCol0
+	let n = rawAsm.Len()
+	var i = 0
+	for i < n {
+		let b = rawAsm.ByteAt(i)
+		if b == b'\n' {
+			curLine0 += 1
+			curCol0 = 0
+			i += 1
+			continue
+		}
+		if b == b'\r' {
+			i += 1
+			continue
+		}
+		if b == b'/' && i + 1 < n && rawAsm.ByteAt(i + 1) == b'/' {
+			for i < n && rawAsm.ByteAt(i) != b'\n' {
+				i += 1
+				curCol0 += 1
+			}
+			continue
+		}
+		if b == b'/' && i + 1 < n && rawAsm.ByteAt(i + 1) == b'*' {
+			i += 2
+			curCol0 += 2
+			for i + 1 < n && !(rawAsm.ByteAt(i) == b'*' && rawAsm.ByteAt(i + 1) == b'/') {
+				if rawAsm.ByteAt(i) == b'\n' {
+					curLine0 += 1
+					curCol0 = 0
+				} else if rawAsm.ByteAt(i) != b'\r' {
+					curCol0 += 1
+				}
+				i += 1
+			}
+			if i + 1 < n {
+				i += 2
+				curCol0 += 2
+			}
+			continue
+		}
+		if b == b'$' && i + 1 < n && rawAsm.ByteAt(i + 1) == b'{' {
+			let idStart = i + 2
+			let idStartCol = curCol0 + 2
+			let sw = syntax.IdentStartWidthAt(rawAsm, idStart)
+			if sw > 0 {
+				var j = idStart + sw
+				var endCol = idStartCol + sw
+				for j < n {
+					let cw = syntax.IdentContWidthAt(rawAsm, j)
+					if cw == 0 {
+						break
+					}
+					j += cw
+					endCol += cw
+				}
+				if j < n && rawAsm.ByteAt(j) == b'}' {
+					let ident = rawAsm.Slice(idStart, j)
+					let inRange = (minLine0 < 0 || curLine0 >= minLine0) && (maxLine0 < 0 || curLine0 <= maxLine0)
+					if ident == targetWord && inRange {
+						out.Push(LspRefLocation{
+							uri: uri
+							line: curLine0
+							startChar: idStartCol
+							endChar: endCol
+						})
+					}
+					curCol0 = endCol + 1
+					i = j + 1
+					continue
+				}
+			}
+		}
+		i += 1
+		curCol0 += 1
+	}
+}
+
+/// Scans `text` for identifier tokens equal to `targetWord` using the real Lin lexer
+/// (skipping comments, char/byte/raw/multiline string contents, and raw `asm` mnemonics,
+/// while automatically descending into `${...}` string interpolations and `asm` `${ident}` placeholders).
+/// `dotFilter`: 0 = any, -1 = not immediately preceded by `.`/`?.`, 1 = immediately preceded by `.`/`?.`
+fun LspScanIdentOccurrences(
+	uri: String,
+	text: String,
+	targetWord: String,
+	minLine0: I64,
+	maxLine0: I64,
+	dotFilter: I64,
+	out: List[LspRefLocation],
+) {
+	if targetWord == "" {
+		return
+	}
+	let lexed = syntax.LexSource(text)
+	var prevDot = false
+	for t in lexed.tokens {
+		if t.kind == syntax.TOK_EOF {
+			break
+		}
+		if t.kind == syntax.TOK_SEP {
+			continue
+		}
+		if t.kind == syntax.TOK_RAW_ASM {
+			if dotFilter != 1 {
+				let ln0 = if t.line > 0 { t.line - 1 } else { 0 }
+				let afterBraceCol0 = if t.col > 0 { t.col } else { 1 }
+				LspScanAsmPlaceholders(uri, t.val, ln0, afterBraceCol0, targetWord, minLine0, maxLine0, out)
+			}
+			prevDot = false
+			continue
+		}
+		if t.kind == syntax.TOK_IDENT && t.text == targetWord {
+			let ln0 = if t.line > 0 { t.line - 1 } else { 0 }
+			let startCol0 = if t.col > 0 { t.col - 1 } else { 0 }
+			let inLineRange = (minLine0 < 0 || ln0 >= minLine0) && (maxLine0 < 0 || ln0 <= maxLine0)
+			let dotOk = if dotFilter == -1 {
+				!prevDot
+			} else if dotFilter == 1 {
+				prevDot
+			} else {
+				true
+			}
+			if inLineRange && dotOk {
+				out.Push(LspRefLocation{
+					uri: uri
+					line: ln0
+					startChar: startCol0
+					endChar: startCol0 + t.text.Len()
+				})
+			}
+			prevDot = false
+			continue
+		}
+		prevDot = t.kind == syntax.TOK_OP && (t.text == "." || t.text == "?.")
+	}
+}
+
+fun LspCollectReferencesWithRoot(
+	uri: String,
+	text: String,
+	line: I64,
+	col: I64,
+	includeDecl: Bool,
+	docs: Map[String, String],
+	rootDir: String,
+) -> List[LspRefLocation] {
+	let out: List[LspRefLocation] = []
+	let ctx = LspWordContextAt(text, line, col)
+	let word = ctx.word
+	if !LspIsValidRenameIdent(word) {
+		return out
+	}
+	let entries = LspLoadFilesWithRoot(uri, text, docs, rootDir)
+	let diagMode = if entries.Len() > 0 && sem.FileAttrsMentionBuildMode(entries[0].file.fileAttrs) {
+		"test"
+	} else {
+		"normal"
+	}
+	let allFiles: List[syntax.FileNode] = []
+	for ent in entries {
+		allFiles.Push(ent.file)
+	}
+	let mParams = LspLoadManifestParams(uri, rootDir)
+	let env = sem.BuildTypeEnvWithConfig(allFiles, sem.BuildConfig{ buildMode: diagMode; buildParams: mParams })
+	let locals: List[LspLocalVar] = if entries.Len() > 0 {
+		LspFindEnclosingLocals(entries[0].file, line + 1, env)
+	} else {
+		[]
+	}
+	var isLocal = false
+	var localLine0: I64 = -1
+	if !ctx.isDot {
+		for lv in locals {
+			if lv.name == word {
+				isLocal = true
+				localLine0 = lv.line - 1
+			}
+		}
+	}
+	if isLocal && entries.Len() > 0 {
+		let lines = LspSplitLines(text)
+		let fnRange = LspFindEnclosingFuncRange(entries[0].file, lines, line + 1)
+		let rawRefs: List[LspRefLocation] = []
+		LspScanIdentOccurrences(uri, text, word, fnRange.line, fnRange.col, -1, rawRefs)
+		for r in rawRefs {
+			if !includeDecl && r.line == localLine0 {
+				continue
+			}
+			out.Push(r)
+		}
+		return out
+	}
+	let sym = LspFindSymbolAtWithRoot(uri, text, line, col, docs, rootDir)
+	let wsDocs = LspCollectWorkspaceDocs(uri, text, docs, rootDir)
+	let seenLoc: Set[String] = []
+	for d in wsDocs {
+		let rawRefs: List[LspRefLocation] = []
+		LspScanIdentOccurrences(d.uri, d.text, word, -1, -1, 0, rawRefs)
+		for r in rawRefs {
+			if !includeDecl && sym.found && LspDocKey(r.uri) == LspDocKey(sym.uri) && r.line == sym.line {
+				continue
+			}
+			let lk = LspDocKey(r.uri) + ":" + r.line.ToString() + ":" + r.startChar.ToString()
+			if !seenLoc.Has(lk) {
+				seenLoc.Add(lk)
+				out.Push(r)
+			}
+		}
+	}
+	out
+}
+
+pub fun LspHandleRequest(var state: LspState, msg: String) -> List[String] {
+	let out: List[String] = []
+	let method = LspJsonExtractString(msg, "method")
+	let id = LspJsonExtractId(msg)
+	if method == "initialize" {
+		let rUri = LspJsonExtractString(msg, "rootUri")
+		if rUri != "" {
+			state.rootDir = LspCleanPath(LspUriToPath(rUri))
+		} else {
+			let rPath = LspJsonExtractString(msg, "rootPath")
+			if rPath != "" {
+				state.rootDir = LspCleanPath(rPath)
+			}
+		}
+		let resp = #"{"jsonrpc":"2.0","id":"# + id +
+			#","result":{"capabilities":{"textDocumentSync":1,"documentFormattingProvider":true,"hoverProvider":true,"definitionProvider":true,"referencesProvider":true,"renameProvider":{"prepareProvider":true},"documentSymbolProvider":true,"completionProvider":{"triggerCharacters":["."]}},"serverInfo":{"name":"lin-lsp","version":""# +
+			manifest.LIN_VERSION + "\"}}}"
+		out.Push(resp)
+		return out
+	}
+	if method == "initialized" {
+		return out
+	}
+	if method == "shutdown" {
+		state.shutdown = true
+		if id != "" {
+			out.Push(#"{"jsonrpc":"2.0","id":"# + id + #","result":null}"#)
+		}
+		return out
+	}
+	if method == "exit" {
+		state.exited = true
+		return out
+	}
+	if method == "textDocument/didOpen" || method == "textDocument/didChange" {
+		let uri = LspJsonExtractString(msg, "uri")
+		let text = LspJsonExtractString(msg, "text")
+		if uri != "" {
+			state.docs.Set(LspDocKey(uri), text)
+			state.docGen += 1
+			state.snapValid = false
+			let diags = LspCollectDiagnosticsWithState(var state, uri, text)
+			let inactive = LspCollectInactiveWhenRangesWithParams(text, LspLoadManifestParams(uri, state.rootDir))
+			out.Push(LspDiagnosticsNotificationWithInactive(uri, diags, inactive))
+		}
+		return out
+	}
+	if method == "textDocument/didSave" {
+		let uri = LspJsonExtractString(msg, "uri")
+		if uri != "" {
+			state.docGen += 1
+			state.snapValid = false
+			let text = LspReadDocOrFile(state.docs, uri, LspUriToPath(uri))
+			let diags = LspCollectDiagnosticsWithState(var state, uri, text)
+			let inactive = LspCollectInactiveWhenRangesWithParams(text, LspLoadManifestParams(uri, state.rootDir))
+			out.Push(LspDiagnosticsNotificationWithInactive(uri, diags, inactive))
+		}
+		return out
+	}
+	if method == "textDocument/didClose" {
+		let uri = LspJsonExtractString(msg, "uri")
+		if uri != "" {
+			_ = state.docs.Delete(LspDocKey(uri))
+			state.docGen += 1
+			state.snapValid = false
+			out.Push(LspDiagnosticsNotification(uri, []))
+		}
+		return out
+	}
+	if method == "textDocument/formatting" {
+		let uri = LspJsonExtractString(msg, "uri")
+		let text = LspReadDocOrFile(state.docs, uri, LspUriToPath(uri))
+		let res = lin_fmt.TryFormatSource(text)
+		if !res.ok || res.formatted == text || res.formatted.Len() == 0 {
+			out.Push(#"{"jsonrpc":"2.0","id":"# + id + #","result":[]}"#)
+			return out
+		}
+		let endPos = LspEndPos(text)
+		let resp = #"{"jsonrpc":"2.0","id":"# + id +
+			#","result":[{"range":{"start":{"line":0,"character":0},"end":{"line":"# +
+			endPos.line.ToString() + #","character":"# + endPos.col.ToString() +
+			#"}},"newText":""# + LspEscapeJson(res.formatted) + "\"}]}"
+		out.Push(resp)
+		return out
+	}
+	if method == "textDocument/hover" {
+		let uri = LspJsonExtractString(msg, "uri")
+		let line = LspJsonExtractInt(msg, "line", 0)
+		let col = LspJsonExtractInt(msg, "character", 0)
+		let text = LspReadDocOrFile(state.docs, uri, LspUriToPath(uri))
+		let sym = LspFindSymbolAtWithState(var state, uri, text, line, col)
+		if !sym.found {
+			out.Push(#"{"jsonrpc":"2.0","id":"# + id + #","result":null}"#)
+			return out
+		}
+		let doc = LspExtractDocForSymbol(sym.uri, sym.line, state.docs)
+		let md = if doc != "" {
+			"```lin\n" + sym.signature + "\n```\n\n" + doc
+		} else {
+			"```lin\n" + sym.signature + "\n```"
+		}
+		let resp = #"{"jsonrpc":"2.0","id":"# + id +
+			#","result":{"contents":{"kind":"markdown","value":""# + LspEscapeJson(md) + "\"}}}"
+		out.Push(resp)
+		return out
+	}
+	if method == "textDocument/definition" {
+		let uri = LspJsonExtractString(msg, "uri")
+		let line = LspJsonExtractInt(msg, "line", 0)
+		let col = LspJsonExtractInt(msg, "character", 0)
+		let text = LspReadDocOrFile(state.docs, uri, LspUriToPath(uri))
+		let sym = LspFindSymbolAtWithState(var state, uri, text, line, col)
+		if !sym.found || sym.uri.StartsWith("lin-prelude://") {
+			out.Push(#"{"jsonrpc":"2.0","id":"# + id + #","result":null}"#)
+			return out
+		}
+		let resp = #"{"jsonrpc":"2.0","id":"# + id + #","result":{"uri":""# + LspEscapeJson(sym.uri) +
+			#"","range":{"start":{"line":"# + sym.line.ToString() +
+			#","character":0},"end":{"line":"# + sym.line.ToString() + #","character":0}}}}"#
+		out.Push(resp)
+		return out
+	}
+	if method == "textDocument/documentSymbol" {
+		let uri = LspJsonExtractString(msg, "uri")
+		let text = LspReadDocOrFile(state.docs, uri, LspUriToPath(uri))
+		let syms = LspCollectDocumentSymbols(uri, text)
+		let sb = StringBuilder.New()
+		sb.Append(#"{"jsonrpc":"2.0","id":"# + id + #","result":["#)
+		var i = 0
+		for i < syms.Len() {
+			if i > 0 {
+				sb.Append(",")
+			}
+			sb.Append(LspDocSymbolToJson(syms[i]))
+			i += 1
+		}
+		sb.Append("]}")
+		out.Push(sb.Build())
+		return out
+	}
+	if method == "textDocument/completion" {
+		let uri = LspJsonExtractString(msg, "uri")
+		let line = LspJsonExtractInt(msg, "line", 0)
+		let col = LspJsonExtractInt(msg, "character", 0)
+		let text = LspReadDocOrFile(state.docs, uri, LspUriToPath(uri))
+		let comps = LspCollectCompletionsWithState(var state, uri, text, line, col)
+		let sb = StringBuilder.New()
+		sb.Append(#"{"jsonrpc":"2.0","id":"# + id + #","result":["#)
+		var i = 0
+		for i < comps.Len() {
+			if i > 0 {
+				sb.Append(",")
+			}
+			let item = comps[i]
+			sb.Append(#"{"label":""#)
+			sb.Append(LspEscapeJson(item.label))
+			sb.Append(#"","kind":"#)
+			sb.AppendI64(item.kind)
+			sb.Append(#","detail":""#)
+			sb.Append(LspEscapeJson(item.detail))
+			sb.Append("\"}")
+			i += 1
+		}
+		sb.Append("]}")
+		out.Push(sb.Build())
+		return out
+	}
+	if method == "textDocument/references" {
+		let uri = LspJsonExtractString(msg, "uri")
+		let line = LspJsonExtractInt(msg, "line", 0)
+		let col = LspJsonExtractInt(msg, "character", 0)
+		let includeDecl = LspJsonExtractBool(msg, "includeDeclaration", true)
+		let text = LspReadDocOrFile(state.docs, uri, LspUriToPath(uri))
+		let refs = LspCollectReferencesWithRoot(uri, text, line, col, includeDecl, state.docs, state.rootDir)
+		let sb = StringBuilder.New()
+		sb.Append(#"{"jsonrpc":"2.0","id":"# + id + #","result":["#)
+		var i = 0
+		for i < refs.Len() {
+			if i > 0 {
+				sb.Append(",")
+			}
+			let r = refs[i]
+			sb.Append(#"{"uri":""#)
+			sb.Append(LspEscapeJson(r.uri))
+			sb.Append(#"","range":{"start":{"line":"#)
+			sb.AppendI64(r.line)
+			sb.Append(#","character":"#)
+			sb.AppendI64(r.startChar)
+			sb.Append(#"},"end":{"line":"#)
+			sb.AppendI64(r.line)
+			sb.Append(#","character":"#)
+			sb.AppendI64(r.endChar)
+			sb.Append("}}}")
+			i += 1
+		}
+		sb.Append("]}")
+		out.Push(sb.Build())
+		return out
+	}
+	if method == "textDocument/prepareRename" {
+		let uri = LspJsonExtractString(msg, "uri")
+		let line = LspJsonExtractInt(msg, "line", 0)
+		let col = LspJsonExtractInt(msg, "character", 0)
+		let text = LspReadDocOrFile(state.docs, uri, LspUriToPath(uri))
+		let ctx = LspWordContextAt(text, line, col)
+		if !LspIsValidRenameIdent(ctx.word) {
+			out.Push(#"{"jsonrpc":"2.0","id":"# + id + #","result":null}"#)
+			return out
+		}
+		let wr = LspWordRangeAt(uri, text, line, col)
+		if wr.line < 0 {
+			out.Push(#"{"jsonrpc":"2.0","id":"# + id + #","result":null}"#)
+			return out
+		}
+		let resp = #"{"jsonrpc":"2.0","id":"# + id + #","result":{"range":{"start":{"line":"# +
+			wr.line.ToString() + #","character":"# + wr.startChar.ToString() +
+			#"},"end":{"line":"# + wr.line.ToString() + #","character":"# + wr.endChar.ToString() +
+			#"}},"placeholder":""# + LspEscapeJson(ctx.word) + "\"}}"
+		out.Push(resp)
+		return out
+	}
+	if method == "textDocument/rename" {
+		let uri = LspJsonExtractString(msg, "uri")
+		let line = LspJsonExtractInt(msg, "line", 0)
+		let col = LspJsonExtractInt(msg, "character", 0)
+		let newName = LspJsonExtractString(msg, "newName")
+		if !LspIsValidRenameIdent(newName) {
+			out.Push(#"{"jsonrpc":"2.0","id":"# + id + #","result":null}"#)
+			return out
+		}
+		let text = LspReadDocOrFile(state.docs, uri, LspUriToPath(uri))
+		let refs = LspCollectReferencesWithRoot(uri, text, line, col, true, state.docs, state.rootDir)
+		if refs.Len() == 0 {
+			out.Push(#"{"jsonrpc":"2.0","id":"# + id + #","result":null}"#)
+			return out
+		}
+		let uriOrder: List[String] = []
+		let grouped: Map[String, List[LspRefLocation]] = [:]
+		for r in refs {
+			if !grouped.Has(r.uri) {
+				uriOrder.Push(r.uri)
+				grouped.Set(r.uri, [])
+			}
+			let lst = grouped.GetOr(r.uri, [])
+			lst.Push(r)
+			grouped.Set(r.uri, lst)
+		}
+		let sb = StringBuilder.New()
+		sb.Append(#"{"jsonrpc":"2.0","id":"# + id + #","result":{"changes":{"#)
+		var ui = 0
+		for ui < uriOrder.Len() {
+			if ui > 0 {
+				sb.Append(",")
+			}
+			let u = uriOrder[ui]
+			sb.Append("\"")
+			sb.Append(LspEscapeJson(u))
+			sb.Append("\":[")
+			let edits = grouped.GetOr(u, [])
+			var ei = 0
+			for ei < edits.Len() {
+				if ei > 0 {
+					sb.Append(",")
+				}
+				let e = edits[ei]
+				sb.Append(#"{"range":{"start":{"line":"#)
+				sb.AppendI64(e.line)
+				sb.Append(#","character":"#)
+				sb.AppendI64(e.startChar)
+				sb.Append(#"},"end":{"line":"#)
+				sb.AppendI64(e.line)
+				sb.Append(#","character":"#)
+				sb.AppendI64(e.endChar)
+				sb.Append(#"}},"newText":""#)
+				sb.Append(LspEscapeJson(newName))
+				sb.Append("\"}")
+				ei += 1
+			}
+			sb.Append("]")
+			ui += 1
+		}
+		sb.Append("}}}")
+		out.Push(sb.Build())
+		return out
+	}
+	if id != "" {
+		out.Push(#"{"jsonrpc":"2.0","id":"# + id + #","result":null}"#)
+	}
+	out
+}
+
+pub fun RunLspServer() -> I64 {
+	var state = NewLspState()
+	for !state.exited {
+		let msg = LspReadMessage()
+		if msg.Len() == 0 {
+			break
+		}
+		let responses = LspHandleRequest(var state, msg)
+		for resp in responses {
+			LspSendMessage(resp)
+		}
+	}
+	if state.shutdown {
+		return 0
+	}
+	0
+}
