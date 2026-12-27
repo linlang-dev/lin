@@ -776,6 +776,120 @@ build-playground-wasm: build
     {{lin}} build --target wasm32-none compiler -o site/lin-compiler.wasm
     node -e "const fs=require('fs'),path=require('path');const rt=['runtime/types.lin','runtime/containers.lin','runtime/strings.lin','runtime/wasm/wasm_shim.lin'];const excludeDirs=new Set(['core/arch','core/mmio','std/ffi','std/fs','std/gen','std/hot','std/http','std/net','std/os','std/process','std/runtime','std/sync','std/tls']);const skip=/(_test|_windows|_unix|_js|_os)\.lin$/;const vfs={};for(const p of rt){vfs[p]=fs.readFileSync(p,'utf8').replace(/\r/g,'');}for(const root of ['core','std']){for(const ent of fs.readdirSync(root,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))){if(!ent.isDirectory())continue;const d=root+'/'+ent.name;if(excludeDirs.has(d))continue;for(const f of fs.readdirSync(d).sort()){if(!f.endsWith('.lin')||skip.test(f))continue;const p=d+'/'+f;vfs[p]=fs.readFileSync(p,'utf8').replace(/\r/g,'');}}}fs.writeFileSync('site/vfs.json',JSON.stringify(vfs),'utf8');console.log('built site/vfs.json ('+Object.keys(vfs).length+' files)');"
 
+# 校验版本单一真相源一致性；传入目标发布版本时同时校验发布门禁（正式版校验 VS Code 插件；官网 site/site.js 仅在 Draft 发布后由 release-post 更新，避免 404 窗口）
+[script("node")]
+release-check $ver="":
+    const fs = require("node:fs");
+    const semverRe = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?$/;
+    const read = p => fs.readFileSync(p, "utf8");
+    const mustMatch = (path, re, label) => {
+      const m = read(path).match(re);
+      if (!m) { console.error(`error: failed to parse ${label} from ${path}`); process.exit(1); }
+      return m[1];
+    };
+    const tomlVer = mustMatch("compiler/lin.toml", /^version\s*=\s*"([^"]+)"/m, "version");
+    const linVer = mustMatch("compiler/manifest/workspace.lin", /^pub const LIN_VERSION:\s*String\s*=\s*"([^"]+)"/m, "LIN_VERSION");
+    const vscodeVer = JSON.parse(read("editors/vscode/package.json")).version;
+    const siteVer = mustMatch("site/site.js", /^export const release\s*=\s*"([^"]+)";/m, "release");
+    const errs = [];
+    if (!semverRe.test(tomlVer)) errs.push(`compiler/lin.toml version is not strict SemVer: ${tomlVer}`);
+    if (!semverRe.test(linVer)) errs.push(`compiler/manifest/workspace.lin LIN_VERSION is not strict SemVer: ${linVer}`);
+    if (tomlVer !== linVer) errs.push(`version mismatch: compiler/lin.toml (${tomlVer}) != compiler/manifest/workspace.lin (${linVer})`);
+    if (!semverRe.test(siteVer) || siteVer.includes("-")) errs.push(`site/site.js release must always be a valid stable SemVer, got: ${siteVer}`);
+    const target = (process.env.ver || "").trim();
+    if (target) {
+      if (!semverRe.test(target)) errs.push(`target version is not strict SemVer: ${target}`);
+      if (target.endsWith("-dev")) errs.push(`target release version must not end with -dev: ${target}`);
+      if (tomlVer !== target) errs.push(`compiler/lin.toml (${tomlVer}) != target (${target})`);
+      if (linVer !== target) errs.push(`compiler/manifest/workspace.lin (${linVer}) != target (${target})`);
+      if (!target.includes("-") && vscodeVer !== target) {
+        errs.push(`editors/vscode/package.json (${vscodeVer}) != target (${target})`);
+      }
+    }
+    if (errs.length > 0) {
+      for (const e of errs) console.error(`error: ${e}`);
+      process.exit(1);
+    }
+    const mode = target ? (target.includes("-") ? `prerelease ${target}` : `stable ${target}`) : `dev (${tomlVer})`;
+    console.log(`release-check OK [${mode}]: compiler=${tomlVer}, vscode=${vscodeVer}, site=${siteVer}`);
+
+# 发版准备：同步更新待打包的版本号（site/site.js 延后至 Draft 发布后由 release-post 更新，避免官网下载 404）
+[script("node")]
+release-prep $ver:
+    const fs = require("node:fs");
+    const semverRe = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?$/;
+    const target = (process.env.ver || "").trim();
+    if (!target || !semverRe.test(target)) {
+      console.error(`error: invalid SemVer release version: ${target || "(empty)"}`);
+      process.exit(1);
+    }
+    if (target.endsWith("-dev")) {
+      console.error(`error: release version must not end with -dev: ${target}`);
+      process.exit(1);
+    }
+    const replaceOne = (path, re, replacement) => {
+      const src = fs.readFileSync(path, "utf8");
+      if (!re.test(src)) { console.error(`error: pattern not found in ${path}`); process.exit(1); }
+      const out = src.replace(re, replacement).replace(/\r\n/g, "\n");
+      fs.writeFileSync(path, out, "utf8");
+    };
+    const isPre = target.includes("-");
+    replaceOne("compiler/lin.toml", /^version\s*=\s*"[^"]+"/m, `version = "${target}"`);
+    replaceOne("compiler/manifest/workspace.lin", /^pub const LIN_VERSION:\s*String\s*=\s*"[^"]+"/m, `pub const LIN_VERSION: String = "${target}"`);
+    if (isPre) {
+      console.log(`Updated compiler/lin.toml and compiler/manifest/workspace.lin to ${target} (prerelease).`);
+      console.log("Skipped editors/vscode/package.json and site/site.js (kept on latest stable release).");
+    } else {
+      const pkgPath = "editors/vscode/package.json";
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+      pkg.version = target;
+      fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n", "utf8");
+      console.log(`Updated compiler/lin.toml, compiler/manifest/workspace.lin, and editors/vscode/package.json to ${target}.`);
+      console.log("Note: site/site.js will be updated by 'just release-post' after the Draft Release is published (prevents 404 window).");
+    }
+    console.log("");
+    console.log("Next checklist:");
+    console.log(`  1. Review docs/spec.md, docs/spec.en.md, docs/roadmap.md${isPre ? "" : ", editors/vscode/CHANGELOG.md"}`);
+    console.log("  2. Run: just test-all");
+    console.log(`  3. Commit: git commit -m "chore(release): 发布 ${target}"`);
+    console.log(`  4. Tag & push: git tag ${target} && git push origin main && git push origin ${target}`);
+    console.log(`  5. Review Draft Release in GitHub using .github/${isPre ? "prerelease" : "release"}-notes-template.md, then click Publish`);
+    console.log(`  6. After Publish: run 'just release-post <next-dev>${isPre ? "" : " " + target}'`);
+
+# 发版后收尾：切回下一轮 X.Y.Z-dev；正式版发布后传入已上线版本号同步更新 site/site.js
+[script("node")]
+release-post $next_dev $published_stable="":
+    const fs = require("node:fs");
+    const devRe = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-dev$/;
+    const stableRe = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+    const target = (process.env.next_dev || "").trim();
+    const stable = (process.env.published_stable || "").trim();
+    if (!target || !devRe.test(target)) {
+      console.error(`error: next dev version must match X.Y.Z-dev, got: ${target || "(empty)"}`);
+      process.exit(1);
+    }
+    if (stable && !stableRe.test(stable)) {
+      console.error(`error: published stable version must match X.Y.Z (no prerelease suffix), got: ${stable}`);
+      process.exit(1);
+    }
+    const replaceOne = (path, re, replacement) => {
+      const src = fs.readFileSync(path, "utf8");
+      if (!re.test(src)) { console.error(`error: pattern not found in ${path}`); process.exit(1); }
+      const out = src.replace(re, replacement).replace(/\r\n/g, "\n");
+      fs.writeFileSync(path, out, "utf8");
+    };
+    replaceOne("compiler/lin.toml", /^version\s*=\s*"[^"]+"/m, `version = "${target}"`);
+    replaceOne("compiler/manifest/workspace.lin", /^pub const LIN_VERSION:\s*String\s*=\s*"[^"]+"/m, `pub const LIN_VERSION: String = "${target}"`);
+    if (stable) {
+      replaceOne("site/site.js", /^export const release\s*=\s*"[^"]+";/m, `export const release = "${stable}";`);
+      console.log(`Updated compiler/lin.toml and compiler/manifest/workspace.lin to ${target}, and site/site.js to ${stable}.`);
+    } else {
+      console.log(`Updated compiler/lin.toml and compiler/manifest/workspace.lin to ${target}.`);
+    }
+    console.log("Next steps:");
+    console.log(`  1. Commit: git commit -m "chore(release): ${stable ? "更新官网至 " + stable + " 并" : ""}进入 ${target}"`);
+    console.log("  2. Optional (decoupled from compiler releases): run 'just bump-stage0' when a newer bootstrap snapshot is desired.");
+
 # 预览官网，传入包索引目录可联调两个 Pages 站点（just preview-site 8080 ../packages）。
 [script("node")]
 preview-site $port="8080" $index_dir="":

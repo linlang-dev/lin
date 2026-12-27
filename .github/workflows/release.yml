@@ -15,8 +15,40 @@ permissions:
   contents: read
 
 jobs:
+  preflight:
+    name: Preflight version check
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install just
+        uses: extractions/setup-just@v4
+
+      - name: Validate release tag and version sources
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            just release-check "$TAG"
+            if [[ "$TAG" == *-* ]]; then
+              IS_PRE="true"
+            else
+              IS_PRE="false"
+            fi
+          else
+            TAG="${GITHUB_REF_NAME:-dev}"
+            IS_PRE="false"
+            just release-check
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+
   build-vscode:
     name: Package VS Code Extension (.vsix)
+    needs: [preflight]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -26,39 +58,16 @@ jobs:
 
       - name: Package .vsix
         run: |
-          TAG="${GITHUB_REF_NAME:-dev}"
-          if [ "$TAG" = "dev" ]; then
-            just package-vscode "" dist
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            just package-vscode "${GITHUB_REF_NAME}" dist
           else
-            just package-vscode "$TAG" dist
+            just package-vscode "" dist
           fi
 
       - uses: actions/upload-artifact@v7
         with:
           name: release-vscode-vsix
           path: dist/*.vsix
-
-  publish-vscode:
-    name: Publish VS Code Extension
-    needs: [build-vscode]
-    if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
-    env:
-      VSCE_PAT: ${{ secrets.VSCE_PAT }}
-      OVSX_TOKEN: ${{ secrets.OVSX_TOKEN }}
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: release-vscode-vsix
-          path: dist
-
-      - name: Publish to VS Code Marketplace
-        if: env.VSCE_PAT != ''
-        run: npx --yes @vscode/vsce publish --packagePath dist/*.vsix
-
-      - name: Publish to Open VSX
-        if: env.OVSX_TOKEN != ''
-        run: npx --yes ovsx publish --packagePath dist/*.vsix -p "$OVSX_TOKEN"
 
   start-macos:
     needs: build-vscode
@@ -383,9 +392,10 @@ jobs:
 
   publish:
     name: Assemble release and publish tags
-    needs: [build-windows, build-windows-arm64, build-linux, macos]
+    needs: [preflight, build-windows, build-windows-arm64, build-linux, macos]
     if: >-
-      ${{ !cancelled() && needs.build-linux.result == 'success' &&
+      ${{ !cancelled() && needs.preflight.result == 'success' &&
+      needs.build-linux.result == 'success' &&
       needs.build-windows.result == 'success' && needs.build-windows-arm64.result == 'success' &&
       (inputs.skip_macos || (needs.macos.result == 'success' &&
       (needs.macos.outputs.source == 'cross' ||
@@ -393,6 +403,8 @@ jobs:
     permissions:
       actions: write
       contents: write
+      id-token: write
+      attestations: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8
@@ -430,19 +442,53 @@ jobs:
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Generate artifact attestations (SLSA provenance)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: 'dist/*'
+
       - name: Upload GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          IS_PRE: ${{ needs.preflight.outputs.is_prerelease }}
         run: |
+          set -euo pipefail
           TAG="$GITHUB_REF_NAME"
-          if gh release view "$TAG" -R "$GH_REPO" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* -R "$GH_REPO" --clobber
+          build_create_flags() {
+            CREATE_FLAGS=(--draft --title "Lin ${TAG}" --generate-notes)
+            if [ "$IS_PRE" = "true" ]; then
+              CREATE_FLAGS+=(--prerelease)
+            else
+              local HIGHEST
+              HIGHEST="$(gh api --paginate "repos/${GH_REPO}/releases?per_page=100" --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -Vr | head -n 1 || true)"
+              if [ -n "$HIGHEST" ]; then
+                local TOP
+                TOP="$(printf '%s\n%s\n' "$HIGHEST" "$TAG" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -Vr | head -n 1)"
+                if [ "$TOP" != "$TAG" ]; then
+                  CREATE_FLAGS+=(--latest=false)
+                  echo "WARNING: Backport ${TAG} is behind latest stable ${HIGHEST}. Passing --latest=false; keep 'Set as the latest release' UNCHECKED when publishing this Draft."
+                fi
+              fi
+            fi
+          }
+          EXISTING_ID="$(gh api --paginate "repos/${GH_REPO}/releases?per_page=100" --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1 || true)"
+          if [ -n "$EXISTING_ID" ]; then
+            if ! gh release upload "$TAG" dist/* -R "$GH_REPO" --clobber; then
+              EXISTING_DRAFT="$(gh api "repos/${GH_REPO}/releases/${EXISTING_ID}" --jq '.draft')"
+              if [ "$EXISTING_DRAFT" = "true" ]; then
+                echo "Replacing draft release id=${EXISTING_ID} for ${TAG}"
+                gh api -X DELETE "repos/${GH_REPO}/releases/${EXISTING_ID}"
+                build_create_flags
+                gh release create "$TAG" dist/* -R "$GH_REPO" "${CREATE_FLAGS[@]}"
+              else
+                exit 1
+              fi
+            fi
           else
-            gh release create "$TAG" dist/* \
-              -R "$GH_REPO" \
-              --title "Lin ${TAG}" \
-              --generate-notes
+            build_create_flags
+            gh release create "$TAG" dist/* -R "$GH_REPO" "${CREATE_FLAGS[@]}"
+            echo "Created draft release ${TAG} (prerelease=${IS_PRE}). Review bilingual release notes and click Publish."
           fi
-          gh workflow run pages.yml --ref main -R "$GH_REPO" || true

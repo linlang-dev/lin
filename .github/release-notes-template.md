@@ -78,4 +78,12 @@
 | VS Code 插件 | `lin-<VERSION>-vscode.vsix` | 语法高亮、LSP 与调试集成 |
 | 校验和 | `SHA256SUMS.txt` | 全部产物 SHA-256 校验文件 |
 
+### 构建来源验证 / Artifact Attestation
+
+使用 GitHub CLI 验证任意产物均由本仓库官方 Release 工作流构建（基于 Sigstore / SLSA Provenance）：
+
+```bash
+gh attestation verify lin-<VERSION>-<platform>.<ext> --repo linlang-dev/lin
+```
+
 **完整变更记录 / Full Changelog**: https://github.com/linlang-dev/lin/compare/<PREV_VERSION>...<VERSION>

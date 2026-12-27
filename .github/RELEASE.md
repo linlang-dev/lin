@@ -1,0 +1,200 @@
+# Lin 发布操作手册（AI / 维护者执行规范）
+
+本文件是 Lin 仓库的**唯一发版执行规范**。任何 AI 助手或维护者在执行预发布、正式发布、补发或 Stage0 刷新时，必须严格按本手册分步执行，**不得跳步、不得自造流程、不得越过 `STOP` 检查点**。
+
+---
+
+## 一、硬红线（严禁违反）
+
+1. **未获用户明确确认，严禁执行任何外部不可逆操作**：包括 `git push`、`git push origin <tag>`、点击/调用发布 Draft Release、向插件市场推送、或运行 `just bump-stage0 publish`。
+2. **Tag 不可变铁律**：严禁删除或 force-push 覆盖任何已推送的 `[0-9]*.[0-9]*` tag（含 `beta` / `rc`）。发现问题一律递增版本号重发（`beta.2` / `rc.2` / `0.x.1`）。
+3. **禁止手工改版本号**：统一使用 `just release-prep`、`just release-post`、`just release-check` 管理版本号。
+4. **零 404 窗口铁律**：**严禁在正式 Draft Release 尚未点击 Publish 之前修改 `site/site.js` 的 `release` 常量**（该文件只在 Publish 完成后的 `just release-post <next-dev> <ver>` 阶段更新）。
+5. **预发布隔离铁律**：**严禁把含 `-` 的预发布版本号写入 `editors/vscode/package.json` 或 `site/site.js`**，也严禁向 VS Code Marketplace / Open VSX 推送预发布 `.vsix`。
+
+---
+
+## 二、发布轨道判定
+
+在开始前先向用户确认本次属于哪条轨道，并明确目标版本号 `<VER>` 与下一开发版本号 `<NEXT_DEV>`：
+
+| 轨道 | 版本格式示例 | 适用场景 | 影响 `latest` | 触发 `pages.yml` | 触发 `publish-vscode.yml` | 更新 `site/site.js` |
+| --- | --- | --- | :---: | :---: | :---: | :---: |
+| **A：预发布** | `0.22.0-beta.1` / `0.22.0-rc.1` | 公测、冻结验证、全平台安装演练 | 否 | 否（自动跳过） | 否（自动跳过） | 否 |
+| **B：正式发布** | `0.22.0` / `0.22.1` | 最新稳定线正式版或修补版 | 是 | 是（`ref: main`） | 是（SHA-256 校验） | 是（Publish 后） |
+| **C：维护分支补丁** | `0.21.4`（`release/0.21`） | 为上一稳定线回填关键/安全修复 | **否（`--latest=false`）** | 是（刷新旧线文档菜单，`ref: main`） | 否（自动跳过，仅最高稳定版发布） | **否（严禁回退 `main`）** |
+| **D：Stage0 快照** | `stage0-YYYYMMDD-<sha>` | 刷新自举基线（与编译器发版解耦） | — | — | — | — |
+
+**涉及的版本文件单一真相源**：
+- 每次发版都会更新：`compiler/lin.toml`（`version`）、`compiler/manifest/workspace.lin`（`LIN_VERSION`）
+- 仅正式版 `release-prep` 更新：`editors/vscode/package.json`（`version`）
+- 仅正式版 Publish 后 `release-post` 更新：`site/site.js`（`release`）
+- 独立仓库 `linlang-dev/bootstrap`：`justfile`（`bootstrap_ver` + 7 平台 SHA-256）
+
+---
+
+## 三、轨道 A：预发布标准流程（如 `0.22.0-beta.1`）
+
+### A1. 前置门禁检查
+- 确认工作区干净（`git status -s` 为空），当前分支为最新 `main`。
+- 确认 `main` 最新 commit 的 GitHub Actions CI 全绿（含 `ubuntu-latest`、`windows-latest`、`windows-11-arm`）。
+- 运行全量跨平台验证并确认退出码为 `0`（0 失败、0 跳过）：
+  ```bash
+  just test-all
+  ```
+- 核对 `docs/roadmap.md`、`docs/caveats.md` 与本次重点试用特性说明。
+
+### A2. 切版本 + 打 Tag + 立刻切回 `-dev`
+> 说明：预发布打完 tag 后立刻在 `main` 上切回 `0.x.0-dev`，避免等待 CI 期间 `main` 短暂把开发版文档标签显示为 `-beta.1`；tag 仍精确指向 `<VER>` 提交。
+
+```bash
+just release-prep <VER>          # 如 0.22.0-beta.1（仅改 compiler/lin.toml 与 workspace.lin）
+just release-check <VER>         # 必须返回 OK [prerelease <VER>]
+git add compiler/lin.toml compiler/manifest/workspace.lin
+git commit -m "chore(release): 发布 <VER>"
+git tag <VER>
+
+just release-post <NEXT_DEV>     # 如 0.22.0-dev（不传第二个参数，不动 site/site.js）
+just release-check               # 必须返回 OK [dev (<NEXT_DEV>)]
+git add compiler/lin.toml compiler/manifest/workspace.lin
+git commit -m "chore(release): 进入 <NEXT_DEV>"
+```
+
+### A3. `STOP` — 请求用户确认推送
+向用户汇报：`git log -n 3 --oneline`、`git show <VER> --stat`、`just test-all` 结果。得到明确同意后再执行：
+```bash
+git push origin main
+git push origin <VER>
+```
+
+### A4. 监控 Release CI
+监控 `release.yml` 运行结果，确认全部成功：
+- `preflight` 校验 `<VER>` 一致且输出 `is_prerelease=true`；
+- 7 平台编译器、`.vsix`、`lin-docs-<VER>.tar.gz`、`SHA256SUMS.txt` 齐全；
+- `actions/attest-build-provenance@v4` 完成 SLSA 构建来源证明签发；
+- 已创建 **Draft + Pre-release**。
+
+### A5. `STOP` — 准备预发布说明并请用户审核 Publish
+- 按 [.github/prerelease-notes-template.md](prerelease-notes-template.md) 整理中英双语说明（含测试重点、已知限制、正确管道命令 `curl -fsSL https://linlang-dev.github.io/lin/install.sh | LIN_VERSION=<VER> sh`）。
+- **确认 Draft 勾选了 `Pre-release`**，然后请用户审核并点击 **Publish release**（或获得用户明确授权后再通过 `gh release edit` 补充说明并发布）。
+- 验证副作用：`latest` 未被改变、`pages.yml` 与 `publish-vscode.yml` 均被跳过。
+
+### A6. 发布后抽测
+```bash
+lin toolchain install <VER>
+gh attestation verify lin-<VER>-linux-x86_64.tar.gz --repo linlang-dev/lin
+```
+
+---
+
+## 四、轨道 B：正式发布标准流程（如 `0.22.0` / `0.22.1`）
+
+### B1. 冻结与前置门禁
+- 确认工作区干净、当前分支为最新 `main`。
+- 确认 `main` 最新 commit CI 全绿（含 `windows-11-arm`；如 macOS 自托管 runner 在线，确认真机检查通过）。
+- 确认文档与生态已同步收口：
+  - `docs/spec.md` 与 `docs/spec.en.md`
+  - `docs/roadmap.md` 与 `docs/caveats.md`
+  - `editors/vscode/CHANGELOG.md`
+  - `site/`（Playground 示例、Guide 说明）
+- 运行全量验证并确认退出码为 `0`（0 失败、0 跳过）：
+  ```bash
+  just test-all
+  ```
+
+### B2. 切版本并打 Tag（此时不动 `site/site.js`）
+```bash
+just release-prep <VER>          # 如 0.22.0（更新 compiler/lin.toml、workspace.lin、editors/vscode/package.json）
+just release-check <VER>         # 必须返回 OK [stable <VER>]（确认 site/site.js 仍在旧稳定版）
+git add compiler/lin.toml compiler/manifest/workspace.lin editors/vscode/package.json
+git commit -m "chore(release): 发布 <VER>"
+git tag <VER>
+```
+
+### B3. `STOP` — 请求用户确认推送
+向用户汇报变更文件、`just test-all` 结果与 macOS 构建方式（真机/交叉）。得到明确同意后再执行：
+```bash
+git push origin main
+git push origin <VER>
+```
+
+### B4. 监控 Release CI
+监控 `release.yml` 运行结果，确认全部产物与 Attestation 就绪，并生成 **Draft Release**（未勾选 `Pre-release`）。  
+此时：**插件市场尚未发布、官网下载按钮仍指向旧稳定版（零 404 窗口）**。
+
+### B5. `STOP` — 准备双语 Release Notes 并请用户审核 Publish
+- 严格按 [.github/release-notes-template.md](release-notes-template.md) 编写完整中英双语说明、产物表、Attestation 校验命令与 Compare 链接。
+- 向用户提交 Draft Release 链接与说明草稿，**等待用户审核并点击 Publish release**。
+- Publish 后自动触发（须盯到全部变绿）：
+  1. GitHub 将 `<VER>` 设为 `Latest`；
+  2. `.github/workflows/pages.yml`（固定 `ref: main`）拉取 `lin-docs-<VER>.tar.gz` 与 Spec 快照更新文档菜单；
+  3. `.github/workflows/publish-vscode.yml` 校验 `SHA256SUMS.txt` 后发布 `lin-<VER>-vscode.vsix` 到 VS Code Marketplace 与 Open VSX。
+
+### B6. 发版后收尾（更新官网首页下载 + 进入下轮 `-dev`）
+确认 Release 已正式上线且产物可访问后：
+```bash
+just release-post <NEXT_DEV> <VER>   # 例：0.22.0 后传 `0.23.0-dev 0.22.0`；0.22.1 补丁后传 `0.23.0-dev 0.22.1`
+just release-check                   # 必须返回 OK [dev (<NEXT_DEV>)]
+git add compiler/lin.toml compiler/manifest/workspace.lin site/site.js
+git commit -m "chore(release): 更新官网至 <VER> 并进入 <NEXT_DEV>"
+```
+**`STOP` — 请求用户确认推送** `git push origin main`，推送后确认 `pages.yml` 部署成功且官网首页下载链接已切到 `<VER>`。
+
+### B7. 发布后抽测
+- 验证 `install.sh` / `install.ps1` / `lin self update` 解析到 `<VER>`；
+- 验证官网下载链接返回 HTTP 200；
+- 验证 `gh attestation verify lin-<VER>-linux-x86_64.tar.gz --repo linlang-dev/lin` 通过。
+
+---
+
+## 五、轨道 C：历史维护分支补丁（Backport，如 `0.21.4`）
+
+### 支持窗口与分支策略
+- **支持窗口**（与 `pages.yml` 文档菜单对齐）：
+  - `main`（`0.(N+1).0-dev`）：唯一新特性开发主干；
+  - 最新稳定线（`0.N.x`）：全面维护；
+  - 上一稳定线（`0.(N-1).x`）：仅按需修复严重缺陷与安全问题；
+  - 更早版本（`<= 0.(N-2).x`）：EOL，不再出补丁。
+- **按需建分支（Lazy Branching）**：平时不提前建 `release/*` 分支；只有 `main` 已进入下一 minor 且确需为旧线出补丁时，再从旧 tag 拉分支：
+  ```bash
+  git checkout -b release/0.21 0.21.3
+  ```
+- **Upstream First**：缺陷修复必须**先合入 `main` 并通过测试**，再 `git cherry-pick -x <commit>` 到 `release/0.21`（仅当 `main` 已移除相关路径时例外）。`ci.yml` 已监听 `release/*`，维护分支享受同等全平台 CI。
+
+### 补丁发布步骤
+1. 在 `release/0.21` 分支回填修复并跑通 `just test-all` 与 `release/0.21` CI。
+2. 切版本并打 Tag：
+   ```bash
+   just release-prep 0.21.4
+   just release-check 0.21.4
+   git add compiler/lin.toml compiler/manifest/workspace.lin editors/vscode/package.json
+   git commit -m "chore(release): 发布 0.21.4"
+   git tag 0.21.4
+   ```
+3. **`STOP` — 请求用户确认推送** `git push origin release/0.21` 与 `git push origin 0.21.4`。
+4. 监控 `release.yml` 完成构建（脚本会自动识别 `0.21.4` 低于当前最高稳定版并传入 `--latest=false`）。
+5. **`STOP` — 审核 Draft Release 并提示用户取消勾选 `Set as the latest release`**，点击 **Publish release** 后：
+   - `latest` 不受影响（用户不会从 `0.22.0` 降级）；
+   - `publish-vscode.yml` 检测到低于最高稳定版，自动跳过插件市场发布；
+   - `pages.yml`（固定 `ref: main`）自动把文档菜单里的 `0.21.3` 更新为 `0.21.4`，不会回滚官网或 Playground。
+6. **严禁**把 `0.21.4` 写入 `main` 分支的 `site/site.js`。
+
+---
+
+## 六、轨道 D：Stage0 自举快照刷新（独立、按需）
+
+编译器发版**不强制绑定** Stage0 升级。仅在需要让冷启动快照跟进新语法/性能/修复时单独执行：
+1. 先在本地 dry-run 验证 7 平台产物与校验和（不上传、不改 `justfile`）。
+2. **`STOP` — 请求用户确认后** 再执行发布至 `linlang-dev/bootstrap` 并更新 `justfile` 的 `bootstrap_ver` 与各平台 SHA-256。
+
+---
+
+## 七、故障处理与恢复指引
+
+| 场景 | 正确处理方式 | 禁止动作 |
+| --- | --- | --- |
+| 已推送 tag 的 `release.yml` 因网络/Runner 抖动失败 | 直接在 Actions 重跑失败 job（`publish` 会按 API ID 识别已有 Draft 并安全更新/重建） | 禁止删除重推 tag |
+| 已推送 tag 的代码存在真实缺陷 | 在 `main` 修复并验证后，**递增版本号**（`beta.2` / `rc.2` / `0.x.1`）重新走流程 | 禁止强推覆盖已推送 tag |
+| `publish-vscode.yml` 因 Token 过期失败 | 更新 `VSCE_PAT` / `OVSX_TOKEN` 后运行 `gh workflow run publish-vscode.yml -f tag=<VER>` | 禁止手动拿未校验本地 `.vsix` 乱发 |
+| macOS 自托管 Runner 离线 | 无需人工干预，`release.yml` 自动回退至 Ubuntu 交叉构建的 `lin-<VER>-macos-aarch64.tar.gz` | 禁止在 Release Notes 中虚称“macOS 真机已验证” |
+| 官网下载按钮 404 | 检查 `site/site.js` 是否被提前改动；回退至上一个已 Publish 的稳定版本号 | — |
