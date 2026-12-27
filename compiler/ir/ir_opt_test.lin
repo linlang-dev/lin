@@ -2025,3 +2025,354 @@ fun TestHotUpdateWhitelistNoInline(t: ^testing.Test) {
 	t.Assert(calledMarked, "@HotUpdate MarkedAdd must NOT be inlined")
 	t.Assert(calledHot, "hot-file HotAdd must NOT be inlined")
 }
+
+@Test
+fun TestOptSpeedPostInlineFoldAndDeadAllocDce(t: ^testing.Test) {
+	let src = """
+		struct TmpPair {
+			pub a: I64
+			pub b: I64
+		}
+
+		fun MakeCond(flag: Bool, x: I64) -> I64 {
+			let dead = box TmpPair{ a: x; b: x + 1 }
+			_ = dead
+			if flag && true {
+				if !(x != x) {
+					return x + 10
+				}
+			}
+			0
+		}
+
+		pub fun Main() -> I64 {
+			let p = MakeCond(true, 5)
+			let q = MakeCond(false, 9)
+			p + q
+		}
+		"""
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0)
+	let sess = NewCompileSessionForTarget("linux", "x86_64").WithOptMode(.Speed)
+	let prog = LowerProgramToIRWithSession([pr.file], false, false, "", false, sess)
+	t.Equal(prog.errors.Len(), 0)
+
+	var sawMain = false
+	var gcAllocs = 0
+	for fn in prog.funcs {
+		if fn.linName == "Main" {
+			sawMain = true
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.GcAlloc(_, _, _) => {
+							gcAllocs += 1
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+	}
+	t.Assert(sawMain, "expected Main in IR")
+	t.Equal(gcAllocs, 0, "dead box allocation inside inlined helper must be eliminated under --opt speed")
+}
+
+@Test
+fun TestOptStringBuilderDeforestation(t: ^testing.Test) {
+	let src = #"""
+		pub fun BuildMsg(a: String, b: String, n: I64) -> String {
+			let sb = StringBuilder.New()
+			sb.Append(a + b)
+			sb.Append(a + ":" + b)
+			sb.Append("v=${n}")
+			sb.Build()
+		}
+
+		pub fun Main() -> I64 {
+			BuildMsg("hi", "lin", 42).Len()
+		}
+		"""#
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0)
+	let sess = NewCompileSessionForTarget("linux", "x86_64").WithOptMode(.Speed)
+	let prog = LowerProgramToIRWithSession([pr.file], false, false, "", false, sess)
+	t.Equal(prog.errors.Len(), 0)
+
+	var sawBuildMsg = false
+	var sbNewCalls = 0
+	var concatCalls = 0
+	var concatNCalls = 0
+	var appendI64Calls = 0
+	for fn in prog.funcs {
+		if fn.linName == "BuildMsg" {
+			sawBuildMsg = true
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.CallDirect(_, sym, _, _, _) => {
+							if sym == "lin_sb_new" {
+								sbNewCalls += 1
+							}
+							if sym == "lin_str_concat" {
+								concatCalls += 1
+							}
+							if sym == "lin_str_concat_n" {
+								concatNCalls += 1
+							}
+							if sym == "lin_sb_append_i64" {
+								appendI64Calls += 1
+							}
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+	}
+	t.Assert(sawBuildMsg, "expected BuildMsg in IR")
+	t.Equal(sbNewCalls, 0, "non-escaping StringBuilder header must be stack-allocated under --opt speed")
+	t.Equal(concatCalls, 0, "sb.Append(a + b) must be deforested")
+	t.Equal(concatNCalls, 0, "sb.Append(a + ':' + b) must be deforested")
+	t.Assert(appendI64Calls >= 1, "expected nested interpolation to flatten into lin_sb_append_i64")
+}
+
+@Test
+fun TestOptEscapeLoopBoxClosureAndSbHeader(t: ^testing.Test) {
+	let src = """
+		struct CounterBox {
+			pub v: I64
+		}
+
+		pub fun RunLoop(n: I64) -> I64 {
+			var acc = 0
+			var i = 0
+			for i < n {
+				let b = box CounterBox{ v: i }
+				acc += b.v
+				i += 1
+			}
+			let k = 3
+			let f = (x: I64) => x + k
+			acc + f(n)
+		}
+
+		pub fun Main() -> I64 {
+			RunLoop(10)
+		}
+		"""
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0)
+	let sess = NewCompileSessionForTarget("linux", "x86_64").WithOptMode(.Speed)
+	let prog = LowerProgramToIRWithSession([pr.file], false, false, "", false, sess)
+	t.Equal(prog.errors.Len(), 0)
+
+	var sawRunLoop = false
+	var gcAllocs = 0
+	var indirectCalls = 0
+	var detail = ""
+	for fn in prog.funcs {
+		if fn.linName == "RunLoop" {
+			sawRunLoop = true
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.GcAlloc(d, sz, desc) => {
+							gcAllocs += 1
+							detail = detail + "GcAlloc(v" + d.ToString() + ",sz=" + sz.ToString() + ",desc=" + desc + ");"
+						}
+						.CallIndirect(d, fv, _, _, _, cf) => {
+							indirectCalls += 1
+							detail = detail + "CallIndirect(v" + d.ToString() + ",fv=v" + fv.ToString() + ",cf=" + cf.ToString() + ");"
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+	}
+	t.Assert(sawRunLoop, "expected RunLoop in IR")
+	t.Assert(gcAllocs == 0, "gcAllocs=" + gcAllocs.ToString() + " " + detail)
+	t.Assert(indirectCalls == 0, "indirectCalls=" + indirectCalls.ToString() + " " + detail)
+}
+
+@Test
+fun TestOptSroaFloatScalarSlots(t: ^testing.Test) {
+	let src = """
+		pub fun SumFloat(n: I64, step: F64) -> F64 {
+			var acc: F64 = 0.0
+			var i = 0
+			for i < n {
+				acc = acc + step
+				i += 1
+			}
+			acc
+		}
+
+		pub fun Main() -> I64 {
+			SumFloat(10, 1.5) as I64
+		}
+		"""
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0)
+	let sess = NewCompileSessionForTarget("linux", "x86_64").WithOptMode(.Speed)
+	let prog = LowerProgramToIRWithSession([pr.file], false, false, "", false, sess)
+	t.Equal(prog.errors.Len(), 0)
+
+	var sawSum = false
+	var floatSlotOps = 0
+	for fn in prog.funcs {
+		if fn.linName == "SumFloat" {
+			sawSum = true
+			var bi = 1
+			for bi < fn.blocks.Len() {
+				for inst in fn.blocks[bi].insts {
+					match inst {
+						.Load(_, _, _, k, _) | .Store(_, _, _, k, _) => {
+							if IrKindIsFloat(k) {
+								floatSlotOps += 1
+							}
+						}
+						_ => {}
+					}
+				}
+				bi += 1
+			}
+		}
+	}
+	t.Assert(sawSum, "expected SumFloat in IR")
+	t.Equal(floatSlotOps, 0, "local F64 scalar slot must be promoted to vreg by SROA")
+}
+
+@Test
+fun TestOptBceLookaheadAndDescendingLoop(t: ^testing.Test) {
+	let src = """
+		pub fun ScanLookahead(xs: List[I64]) -> I64 {
+			var sum = 0
+			var i = 0
+			let n = xs.Len()
+			for i + 1 < n {
+				sum += xs[i] + xs[i + 1]
+				i += 1
+			}
+			sum
+		}
+
+		pub fun ScanDescending(xs: List[I64]) -> I64 {
+			var sum = 0
+			var j = xs.Len() - 1
+			for j >= 0 {
+				sum += xs[j]
+				j -= 1
+			}
+			sum
+		}
+
+		pub fun Main() -> I64 {
+			let xs: List[I64] = [1, 2, 3, 4]
+			ScanLookahead(xs) + ScanDescending(xs)
+		}
+		"""
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0)
+	let sess = NewCompileSessionForTarget("linux", "x86_64").WithOptMode(.Speed)
+	let prog = LowerProgramToIRWithSession([pr.file], false, false, "", false, sess)
+	t.Equal(prog.errors.Len(), 0)
+
+	var lookChecks = 0
+	var descChecks = 0
+	for fn in prog.funcs {
+		if fn.linName == "ScanLookahead" {
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.CallDirect(_, sym, _, _, _) => {
+							if sym == "lin_list_check_bounds" {
+								lookChecks += 1
+							}
+						}
+						_ => {}
+					}
+				}
+			}
+		} else if fn.linName == "ScanDescending" {
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.CallDirect(_, sym, _, _, _) => {
+							if sym == "lin_list_check_bounds" {
+								descChecks += 1
+							}
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+	}
+	t.Equal(lookChecks, 0, "lookahead i + 1 < n loop bounds checks must be eliminated")
+	t.Equal(descChecks, 0, "descending j >= 0 loop bounds checks must be eliminated")
+}
+
+@Test
+fun TestOptLicmReadOnlyLoopLoad(t: ^testing.Test) {
+	let src = """
+		struct Cfg {
+			pub a: I64
+			pub b: I64
+		}
+
+		pub fun RunCfg(c: Cfg, n: I64) -> I64 {
+			var acc = 0
+			var i = 0
+			for i < n {
+				acc += c.b
+				i += 1
+			}
+			acc
+		}
+
+		pub fun Main() -> I64 {
+			RunCfg(Cfg{ a: 1; b: 7 }, 10)
+		}
+		"""
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0)
+	let sess = NewCompileSessionForTarget("linux", "x86_64").WithOptMode(.Speed)
+	let prog = LowerProgramToIRWithSession([pr.file], false, false, "", false, sess)
+	t.Equal(prog.errors.Len(), 0)
+
+	var sawRun = false
+	var loopLoads = 0
+	for fn in prog.funcs {
+		if fn.linName == "RunCfg" {
+			sawRun = true
+			var bi = 1
+			for bi < fn.blocks.Len() {
+				let blk = fn.blocks[bi]
+				var isBackSrc = false
+				match blk.term {
+					.Br(t) => {
+						if t <= bi {
+							isBackSrc = true
+						}
+					}
+					_ => {}
+				}
+				if isBackSrc {
+					for inst in blk.insts {
+						match inst {
+							.Load(_, _, _, _, _) => {
+								loopLoads += 1
+							}
+							_ => {}
+						}
+					}
+				}
+				bi += 1
+			}
+		}
+	}
+	t.Assert(sawRun, "expected RunCfg in IR")
+	t.Equal(loopLoads, 0, "read-only struct field load c.b inside loop must be hoisted to preheader")
+}

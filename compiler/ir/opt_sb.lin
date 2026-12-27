@@ -1,0 +1,469 @@
+/// StringBuilder concatenation deforestation pass:
+/// - Pattern A: Flattens nested `tmpSb = lin_sb_new(); lin_sb_append*(tmpSb, ...); tmpStr = lin_sb_build(tmpSb); lin_sb_append(outerSb, tmpStr)`
+///   directly onto `outerSb` (eliminating `ToString()` and string interpolation temporaries).
+/// - Pattern B: Splits `tmpStr = lin_str_concat(a, b); lin_sb_append(sb, tmpStr)` into two `lin_sb_append` calls.
+/// - Pattern C: Splits `arr = SlotAddr(s); Store(arr, i*16, pv_i)...; tmpStr = lin_str_concat_n(arr, n); lin_sb_append(sb, tmpStr)`
+///   into direct `lin_sb_append(sb, pv_i)` calls.
+fun IrIsSbAppendSym(sym: String) -> Bool {
+	sym == "lin_sb_append" || sym == "lin_sb_append_i64" || sym == "lin_sb_append_u64" ||
+		sym == "lin_sb_append_f64" || sym == "lin_sb_append_bool" || sym == "lin_sb_append_char" ||
+		sym == "lin_sb_append_rune" || sym == "lin_sb_append_slice"
+}
+
+fun IrIsSbOpSym(sym: String) -> Bool {
+	sym.StartsWith("lin_sb_")
+}
+
+fun DeforestStringBuilderAppends(fn: ^IrFunc) -> Bool {
+	if !fn.isBodyLowered || fn.blocks.Len() == 0 {
+		return false
+	}
+	var hasSbAppend = false
+	for blk in fn.blocks {
+		for inst in blk.insts {
+			match inst {
+				.CallDirect(_, sym, _, _, _) => {
+					if sym == "lin_sb_append" {
+						hasSbAppend = true
+						break
+					}
+				}
+				_ => {}
+			}
+		}
+		if hasSbAppend {
+			break
+		}
+	}
+	if !hasSbAppend {
+		return false
+	}
+
+	let nV = fn.vregs.Len()
+	if nV == 0 {
+		return false
+	}
+	var changedAny = false
+	var round = 0
+	for round < 4 {
+		let defCnt = IrNewI64List(nV, 0)
+		let defBlk = IrNewI64List(nV, -1)
+		let defPos = IrNewI64List(nV, -1)
+		let uses = IrNewI64List(nV, 0)
+		var bi = 0
+		for bi < fn.blocks.Len() {
+			let blk = fn.blocks[bi]
+			var ii = 0
+			for ii < blk.insts.Len() {
+				let inst = blk.insts[ii]
+				let d = IrInstDefVReg(inst)
+				if d >= 0 && d < nV {
+					defCnt[d] = defCnt[d] + 1
+					defBlk[d] = bi
+					defPos[d] = ii
+				}
+				IrMarkInstReads(uses, inst)
+				ii += 1
+			}
+			IrMarkTermReads(uses, blk.term)
+			bi += 1
+		}
+
+		var roundChanged = false
+		bi = 0
+		for bi < fn.blocks.Len() {
+			let blk = fn.blocks[bi]
+			let nI = blk.insts.Len()
+			if nI < 2 {
+				bi += 1
+				continue
+			}
+
+			// Pattern A: flatten nested tmpSb -> tmpStr -> lin_sb_append(outerSb, tmpStr)
+			let sbBuildIdx = IrNewI64List(nV, -1)
+			let sbBuildDst = IrNewI64List(nV, -1)
+			let sbAppendUseIdx = IrNewI64List(nV, -1)
+			let sbAppendOuter = IrNewI64List(nV, -1)
+			var ii = 0
+			for ii < nI {
+				match blk.insts[ii] {
+					.CallDirect(d, sym, args, _, _) => {
+						if sym == "lin_sb_build" && args.Len() == 1 && d >= 0 && d < nV {
+							let s = args[0]
+							if s >= 0 && s < nV && sbBuildIdx[s] < 0 {
+								sbBuildIdx[s] = ii
+								sbBuildDst[s] = d
+							} else if s >= 0 && s < nV {
+								sbBuildIdx[s] = -2
+							}
+						} else if sym == "lin_sb_append" && args.Len() == 2 && d < 0 {
+							let strV = args[1]
+							if strV >= 0 && strV < nV && sbAppendUseIdx[strV] < 0 {
+								sbAppendUseIdx[strV] = ii
+								sbAppendOuter[strV] = args[0]
+							} else if strV >= 0 && strV < nV {
+								sbAppendUseIdx[strV] = -2
+							}
+						}
+					}
+					_ => {}
+				}
+				ii += 1
+			}
+
+			let dropInst = IrNewBoolList(nI, false)
+			var blkChanged = false
+			ii = 0
+			for ii < nI {
+				match blk.insts[ii] {
+					.CallDirect(tmpSb, sym, args, _, _) => {
+						if sym == "lin_sb_new" && args.Len() == 0 && tmpSb >= 0 && tmpSb < nV &&
+								defCnt[tmpSb] == 1 {
+							let bIdx = sbBuildIdx[tmpSb]
+							let tmpStr = sbBuildDst[tmpSb]
+							if bIdx > ii && tmpStr >= 0 && tmpStr < nV && defCnt[tmpStr] == 1 &&
+									uses[tmpStr] == 1 {
+								let aIdx = sbAppendUseIdx[tmpStr]
+								let outerSb = sbAppendOuter[tmpStr]
+								if aIdx > bIdx && outerSb >= 0 && outerSb < nV && outerSb != tmpSb &&
+										defCnt[outerSb] == 1 &&
+										(defBlk[outerSb] != bi || defPos[outerSb] < ii) {
+									// Verify tmpSb is only used by lin_sb_append* between ii+1..bIdx-1 and at bIdx,
+									// and outerSb is not touched between ii..aIdx-1.
+									var ok = true
+									var appendCount = 0
+									var k = ii + 1
+									for k < aIdx {
+										if k == bIdx {
+											k += 1
+											continue
+										}
+										let ik = blk.insts[k]
+										match ik {
+											.CallDirect(cd, csym, cargs, _, _) => {
+												if cargs.Len() >= 1 && cargs[0] == outerSb && IrIsSbOpSym(csym) {
+													ok = false
+													break
+												}
+												var hasTmpArg = false
+												var ai = 0
+												for ai < cargs.Len() {
+													if cargs[ai] == tmpSb {
+														hasTmpArg = true
+													}
+													if cargs[ai] == outerSb {
+														ok = false
+														break
+													}
+													ai += 1
+												}
+												if !ok {
+													break
+												}
+												if hasTmpArg {
+													if k > bIdx || cd >= 0 || !IrIsSbAppendSym(csym) ||
+															cargs[0] != tmpSb {
+														ok = false
+														break
+													}
+													var ai2 = 1
+													for ai2 < cargs.Len() {
+														if cargs[ai2] == tmpSb {
+															ok = false
+															break
+														}
+														ai2 += 1
+													}
+													if !ok {
+														break
+													}
+													appendCount += 1
+												}
+											}
+											_ => {
+												// Check if tmpSb is read in any non-CallDirect instruction
+												match ik {
+													.Load(_, a, _, _, _) | .GcLoad(_, a, _, _, _) |
+														.RawLoad(_, a, _, _, _) | .ZeroMem(a, _) |
+														.FieldAddr(_, a, _) | .UnaryOp(_, _, a, _) |
+														.Cast(_, a, _, _) | .Move(_, a, _, _) |
+														.MakeClosure(_, _, a) | .MakeDynBox(_, a, _) |
+														.DynIsType(_, a, _) | .DynDowncast(_, a, _, _, _) |
+														.PinEnter(a) | .PinExit(a) | .DeferPush(_, a, _) |
+														.DeferRunUntil(a) | .RecoverCall(_, _, a, _, _) |
+														.Panic(a) => {
+														if a == tmpSb {
+															ok = false
+														}
+													}
+													.Store(a, _, s, _, _) | .GcStore(a, _, s, _, _) |
+														.RawStore(a, _, s, _, _) | .CopyMem(a, s, _) |
+														.IndexAddr(_, a, s, _) | .BinOp(_, _, a, s, _) |
+														.Cmp(_, _, a, s, _) => {
+														if a == tmpSb || s == tmpSb {
+															ok = false
+														}
+													}
+													.AtomicOp(_, _, p, v, ex, _) => {
+														if p == tmpSb || v == tmpSb || ex == tmpSb {
+															ok = false
+														}
+													}
+													.CallExtern(_, _, _, cargs, _, _, _, _) => {
+														for ca in cargs {
+															if ca == tmpSb || ca == outerSb {
+																ok = false
+															}
+														}
+													}
+													.CallIndirect(_, fv, cargs, _, _, _) => {
+														if fv == tmpSb || fv == outerSb {
+															ok = false
+														}
+														for ca in cargs {
+															if ca == tmpSb || ca == outerSb {
+																ok = false
+															}
+														}
+													}
+													.CallDyn(_, dv, _, cargs, _, _) => {
+														if dv == tmpSb || dv == outerSb {
+															ok = false
+														}
+														for ca in cargs {
+															if ca == tmpSb || ca == outerSb {
+																ok = false
+															}
+														}
+													}
+													.InlineAsm(_, ops, _, _) => {
+														for op in ops {
+															if op.vreg == tmpSb || op.vreg == outerSb {
+																ok = false
+															}
+														}
+													}
+													_ => {}
+												}
+												if !ok {
+													break
+												}
+											}
+										}
+										k += 1
+									}
+									if ok && uses[tmpSb] == appendCount + 1 {
+										k = ii + 1
+										for k < bIdx {
+											match blk.insts[k] {
+												.CallDirect(cd, csym, cargs, rk, rsz) => {
+													if cargs.Len() >= 1 && cargs[0] == tmpSb &&
+															IrIsSbAppendSym(csym) {
+														let na: List[I64] = List[I64].WithCapacity(cargs.Len())
+														na.Push(outerSb)
+														var ai = 1
+														for ai < cargs.Len() {
+															na.Push(cargs[ai])
+															ai += 1
+														}
+														blk.insts[k] = IrInst.CallDirect(cd, csym, na, rk, rsz)
+													}
+												}
+												_ => {}
+											}
+											k += 1
+										}
+										dropInst[ii] = true
+										dropInst[bIdx] = true
+										dropInst[aIdx] = true
+										blkChanged = true
+									}
+								}
+							}
+						}
+					}
+					_ => {}
+				}
+				ii += 1
+			}
+
+			if blkChanged {
+				let out: List[IrInst] = List[IrInst].WithCapacity(nI)
+				ii = 0
+				for ii < nI {
+					if !dropInst[ii] {
+						out.Push(blk.insts[ii])
+					}
+					ii += 1
+				}
+				blk.insts = out
+				roundChanged = true
+				changedAny = true
+				bi += 1
+				continue
+			}
+
+			// Pattern B: sb.Append(a + b) -> sb.Append(a); sb.Append(b)
+			// Pattern C: sb.Append(a + b + c) (lin_str_concat_n) -> sb.Append(a); sb.Append(b); sb.Append(c)
+			let concatPartsByDef: Map[I64, List[I64]] = [:]
+			let concatDefIdx = IrNewI64List(nV, -1)
+			let concatDropIdx: Map[I64, List[I64]] = [:]
+			let addrSlot = IrNewI64List(nV, -1)
+			let slotWrites: Map[I64, List[I64]] = [:]
+			let slotWriteIdx: Map[I64, List[I64]] = [:]
+			let slotOk: Map[I64, Bool] = [:]
+			let constIntVal = IrNewI64List(nV, -1)
+			let constIntHas = IrNewBoolList(nV, false)
+			ii = 0
+			for ii < nI {
+				match blk.insts[ii] {
+					.ConstInt(d, v, _) => {
+						if d >= 0 && d < nV && defCnt[d] == 1 {
+							constIntHas[d] = true
+							constIntVal[d] = v
+						}
+					}
+					.SlotAddr(sd, sid) => {
+						if sd >= 0 && sd < nV && defCnt[sd] == 1 {
+							addrSlot[sd] = sid
+						}
+					}
+					.Store(a, off, s, _, sz) => {
+						if a >= 0 && a < nV && addrSlot[a] >= 0 {
+							let sid = addrSlot[a]
+							if off >= 0 && off % 16 == 0 && sz == 16 && s >= 0 && s < nV &&
+									defCnt[s] == 1 {
+								let ws = slotWrites.GetOr(sid, [])
+								let wi = slotWriteIdx.GetOr(sid, [])
+								let idx = off / 16
+								for ws.Len() <= idx {
+									ws.Push(-1)
+									wi.Push(-1)
+								}
+								if ws[idx] >= 0 {
+									slotOk.Set(sid, false)
+								} else {
+									ws[idx] = s
+									wi[idx] = ii
+									slotWrites.Set(sid, ws)
+									slotWriteIdx.Set(sid, wi)
+									if !slotOk.Has(sid) {
+										slotOk.Set(sid, true)
+									}
+								}
+							} else {
+								slotOk.Set(sid, false)
+							}
+						}
+					}
+					.CallDirect(d, sym, args, _, _) => {
+						if sym == "lin_str_concat" && args.Len() == 2 && d >= 0 && d < nV &&
+								defCnt[d] == 1 && uses[d] == 1 {
+							let a = args[0]
+							let b = args[1]
+							if a >= 0 && a < nV && b >= 0 && b < nV && defCnt[a] == 1 && defCnt[b] == 1 {
+								concatPartsByDef.Set(d, [a, b])
+								concatDefIdx[d] = ii
+								concatDropIdx.Set(d, [ii])
+							}
+						} else if sym == "lin_str_concat_n" && args.Len() == 2 && d >= 0 && d < nV &&
+								defCnt[d] == 1 && uses[d] == 1 {
+							let arrV = args[0]
+							let cntV = args[1]
+							if arrV >= 0 && arrV < nV && addrSlot[arrV] >= 0 && cntV >= 0 &&
+									cntV < nV && constIntHas[cntV] {
+								let sid = addrSlot[arrV]
+								let cnt = constIntVal[cntV]
+								if cnt >= 2 && cnt <= 16 && uses[arrV] == cnt + 1 &&
+										slotOk.GetOr(sid, false) {
+									let ws = slotWrites.GetOr(sid, [])
+									let wi = slotWriteIdx.GetOr(sid, [])
+									if ws.Len() == cnt {
+										var allGood = true
+										var pi = 0
+										for pi < cnt {
+											if ws[pi] < 0 {
+												allGood = false
+												break
+											}
+											pi += 1
+										}
+										if allGood {
+											let drops: List[I64] = [ii]
+											for wix in wi {
+												drops.Push(wix)
+											}
+											concatPartsByDef.Set(d, ws)
+											concatDefIdx[d] = ii
+											concatDropIdx.Set(d, drops)
+										}
+									}
+								}
+							}
+						}
+					}
+					_ => {}
+				}
+				ii += 1
+			}
+
+			if concatPartsByDef.Len() > 0 {
+				let dropBC = IrNewBoolList(nI, false)
+				let expandParts: Map[I64, List[I64]] = [:]
+				let expandSb: Map[I64, I64] = [:]
+				ii = 0
+				for ii < nI {
+					match blk.insts[ii] {
+						.CallDirect(d, sym, args, _, _) => {
+							if d < 0 && sym == "lin_sb_append" && args.Len() == 2 {
+								let strV = args[1]
+								if strV >= 0 && strV < nV && concatPartsByDef.Has(strV) &&
+										concatDefIdx[strV] < ii {
+									expandParts.Set(ii, concatPartsByDef.GetOr(strV, []))
+									expandSb.Set(ii, args[0])
+									for di in concatDropIdx.GetOr(strV, []) {
+										if di >= 0 && di < nI {
+											dropBC[di] = true
+										}
+									}
+									blkChanged = true
+								}
+							}
+						}
+						_ => {}
+					}
+					ii += 1
+				}
+				if blkChanged {
+					let out: List[IrInst] = List[IrInst].WithCapacity(nI + 8)
+					ii = 0
+					for ii < nI {
+						if dropBC[ii] {
+							ii += 1
+							continue
+						}
+						if expandParts.Has(ii) {
+							let sbV = expandSb.GetOr(ii, -1)
+							for pv in expandParts.GetOr(ii, []) {
+								out.Push(IrInst.CallDirect(-1, "lin_sb_append", [sbV, pv], .Void, 0))
+							}
+							ii += 1
+							continue
+						}
+						out.Push(blk.insts[ii])
+						ii += 1
+					}
+					blk.insts = out
+					roundChanged = true
+					changedAny = true
+				}
+			}
+			bi += 1
+		}
+		if !roundChanged {
+			break
+		}
+		round += 1
+	}
+	changedAny
+}
