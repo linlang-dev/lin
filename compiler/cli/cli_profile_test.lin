@@ -1,0 +1,146 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
+
+import std.fs
+import std.process
+import std.testing
+
+fun ReadU32LE(bs: List[U8], off: I64) -> I64 {
+	(bs[off] as I64) |
+		((bs[off + 1] as I64) << 8) |
+		((bs[off + 2] as I64) << 16) |
+		((bs[off + 3] as I64) << 24)
+}
+
+fun InflateStoredGzip(gz: List[U8]) -> List[U8] {
+	var raw: List[U8] = []
+	var pos = 10
+	for pos < gz.Len() - 8 {
+		let hdr = gz[pos] as I64
+		let blkLen = (gz[pos + 1] as I64) | ((gz[pos + 2] as I64) << 8)
+		pos += 5
+		var i = 0
+		for i < blkLen {
+			raw.Push(gz[pos + i])
+			i += 1
+		}
+		pos += blkLen
+		if (hdr & 1) != 0 {
+			break
+		}
+	}
+	raw
+}
+
+fun BytesToAscii(bs: List[U8]) -> String {
+	var sb = StringBuilder.New()
+	for b in bs {
+		if b >= 32u8 && b <= 126u8 {
+			sb.AppendByte(b)
+		} else {
+			sb.AppendByte(b'.')
+		}
+	}
+	sb.Build()
+}
+
+@Test
+fun TestPprofEncoderAndGzip(t: ^testing.Test) {
+	let cpuFolded = "lin_cpu;Main;HotLoop 42\nlin_cpu;Main;Helper;Leaf 8\n"
+	let cpuEntries = ParseFoldedProfile(cpuFolded)
+	t.Equal(cpuEntries.Len(), 2, "expected 2 CPU entries")
+	let cpuTop = AggregateCpuTop(cpuEntries)
+	t.Assert(cpuTop.Len() >= 3 && cpuTop[0].name == "HotLoop" && cpuTop[0].flat == 42, "expected HotLoop top flat=42")
+
+	let gz = EncodePprofGz(cpuEntries, false, 200000, 50000000)
+	t.Assert(gz.Len() > 24, "expected non-empty .pb.gz")
+	t.Equal(gz[0] as I64, 0x1F, "gzip magic byte 0")
+	t.Equal(gz[1] as I64, 0x8B, "gzip magic byte 1")
+	t.Equal(gz[2] as I64, 0x08, "gzip DEFLATE method")
+	let raw = InflateStoredGzip(gz)
+	let crcExpected = PprofCrc32(raw)
+	t.Equal(ReadU32LE(gz, gz.Len() - 8), crcExpected, "gzip CRC32 trailer mismatch")
+	t.Equal(ReadU32LE(gz, gz.Len() - 4), raw.Len(), "gzip ISIZE trailer mismatch")
+	let ascii = BytesToAscii(raw)
+	t.Assert(ascii.Contains("samples") && ascii.Contains("nanoseconds") && ascii.Contains("HotLoop") && ascii.Contains("Leaf"), "expected pprof string table entries")
+
+	let heapEntries: List[ProfileStackEntry] = [
+		ProfileStackEntry{ frames: ["MyBox"]; value: 4096; count: 64 },
+	]
+	let heapGz = EncodePprofGz(heapEntries, true, 0, 1000000)
+	let heapRaw = InflateStoredGzip(heapGz)
+	let heapAscii = BytesToAscii(heapRaw)
+	t.Assert(heapAscii.Contains("alloc_objects") && heapAscii.Contains("alloc_space") && heapAscii.Contains("MyBox"), "expected heap pprof string table entries")
+}
+
+@Test
+fun TestCliProfileEndToEnd(t: ^testing.Test) {
+	let tmpDir = t.TempDir()
+	let linExe = TestLinExe()
+	let srcPath = tmpDir + "/prof_app.lin"
+	let src = """
+		struct Boxed {
+			val: I64
+			pad: I64
+		}
+
+		fun Work(n: I64) -> I64 {
+			var acc = 0
+			var i = 0
+			for i < n {
+				let h = box Boxed{ val: i; pad: i + 1 }
+				acc = acc + h.val
+				i += 1
+			}
+			acc
+		}
+
+		pub fun Main() -> I64 {
+			if Work(2000) >= 0 { 0 } else { 1 }
+		}
+		"""
+	t.Assert(match fs.WriteText(srcPath, src) {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+
+	var cJson = process.Command.New(linExe)
+	cJson.Arg("profile")
+	cJson.Arg(srcPath)
+	cJson.Arg("--format")
+	cJson.Arg("json")
+	let rJson = t.AssertOk(cJson.Output())
+	t.Equal(rJson.status, 0, "lin profile --format json failed: " + rJson.stdout + rJson.stderr)
+	t.Assert(rJson.stdout.Contains("\"ok\":true") && rJson.stdout.Contains("\"heap_top\""), "expected JSON profile fields, got: " + rJson.stdout)
+
+	let pprofOut = tmpDir + "/prof.pb.gz"
+	var cPprof = process.Command.New(linExe)
+	cPprof.Arg("profile")
+	cPprof.Arg(srcPath)
+	cPprof.Arg("--format")
+	cPprof.Arg("pprof")
+	cPprof.Arg("-o")
+	cPprof.Arg(pprofOut)
+	let rPprof = t.AssertOk(cPprof.Output())
+	t.Equal(rPprof.status, 0, "lin profile --format pprof failed: " + rPprof.stdout + rPprof.stderr)
+	let cpuBytes = fs.ReadBytes(pprofOut).Ok() ?? []
+	t.Assert(cpuBytes.Len() > 24 && cpuBytes[0] == 0x1Fu8 && cpuBytes[1] == 0x8Bu8, "expected valid CPU .pb.gz")
+	let heapBytes = fs.ReadBytes(tmpDir + "/prof_heap.pb.gz").Ok() ?? []
+	t.Assert(heapBytes.Len() > 24 && heapBytes[0] == 0x1Fu8 && heapBytes[1] == 0x8Bu8, "expected valid Heap .pb.gz")
+
+	let foldedPath = tmpDir + "/sample.folded"
+	t.Assert(match fs.WriteText(foldedPath, "lin_cpu;Main;Compute 15\n") {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+	let convOut = tmpDir + "/conv.pb.gz"
+	var cConv = process.Command.New(linExe)
+	cConv.Arg("profile")
+	cConv.Arg("convert")
+	cConv.Arg(foldedPath)
+	cConv.Arg("-o")
+	cConv.Arg(convOut)
+	let rConv = t.AssertOk(cConv.Output())
+	t.Equal(rConv.status, 0, "lin profile convert failed: " + rConv.stdout + rConv.stderr)
+	let convBytes = fs.ReadBytes(convOut).Ok() ?? []
+	t.Assert(convBytes.Len() > 24 && convBytes[0] == 0x1Fu8 && convBytes[1] == 0x8Bu8, "expected valid converted .pb.gz")
+}

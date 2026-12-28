@@ -1,0 +1,544 @@
+@file:When(BuildTarget.HAS_THREADS)
+
+// Unified `lin profile` subcommand: runs a Lin program under CPU sampling + heap allocation
+// profiling, prints Top-N summaries / folded / JSON, or exports standard pprof (.pb.gz).
+
+import std.fs
+import std.os
+import std.process
+import std.strings
+import std.time
+import manifest
+import target
+import driver
+
+fun ProfileJsonEscape(s: String) -> String {
+	var sb = StringBuilder.New()
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'"' {
+			sb.Append("\\\"")
+		} else if b == b'\\' {
+			sb.Append("\\\\")
+		} else if b == b'\n' {
+			sb.Append("\\n")
+		} else if b == b'\r' {
+			sb.Append("\\r")
+		} else if b == b'\t' {
+			sb.Append("\\t")
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun ProfileFormatPct(part: I64, total: I64) -> String {
+	if total <= 0 {
+		return "0.0%"
+	}
+	let tenths = (part * 1000) / total
+	let whole = tenths / 10
+	let frac = tenths % 10
+	whole.ToString() + "." + frac.ToString() + "%"
+}
+
+fun ProfileFormatBytes(b: I64) -> String {
+	if b >= 1048576 {
+		let tenths = (b * 10) / 1048576
+		return (tenths / 10).ToString() + "." + (tenths % 10).ToString() + " MiB"
+	}
+	if b >= 1024 {
+		let tenths = (b * 10) / 1024
+		return (tenths / 10).ToString() + "." + (tenths % 10).ToString() + " KiB"
+	}
+	b.ToString() + " B"
+}
+
+fun ProfileParsePositiveInt(s: String, fallback: I64) -> I64 {
+	var v: I64 = 0
+	var digits = 0
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b >= b'0' && b <= b'9' {
+			v = v * 10 + (b - b'0') as I64
+			digits += 1
+		} else {
+			return fallback
+		}
+		i += 1
+	}
+	if digits > 0 && v > 0 { v } else { fallback }
+}
+
+fun ProfileWriteBytesFile(path: String, data: List[U8]) -> Bool {
+	match fs.WriteBytes(path, data.AsSlice()) {
+		.Ok(_) => true
+		.Err(_) => false
+	}
+}
+
+fun ProfileSiblingHeapPath(outPath: String) -> String {
+	if outPath.EndsWith(".pb.gz") {
+		return outPath.Slice(0, outPath.Len() - 6) + "_heap.pb.gz"
+	}
+	if outPath.EndsWith(".pb") {
+		return outPath.Slice(0, outPath.Len() - 3) + "_heap.pb"
+	}
+	outPath + "_heap.pb.gz"
+}
+
+fun MergeHeapEntries(
+	bytesEntries: List[ProfileStackEntry],
+	countEntries: List[ProfileStackEntry],
+) -> List[ProfileStackEntry] {
+	let cntMap: Map[String, I64] = [:]
+	for ce in countEntries {
+		if ce.frames.Len() > 0 {
+			let key = ce.frames[ce.frames.Len() - 1]
+			cntMap.Set(key, cntMap.GetOr(key, 0) + ce.value)
+		}
+	}
+	let out: List[ProfileStackEntry] = []
+	for be in bytesEntries {
+		if be.frames.Len() > 0 {
+			let key = be.frames[be.frames.Len() - 1]
+			out.Push(ProfileStackEntry{
+				frames: be.frames
+				value: be.value
+				count: cntMap.GetOr(key, 0)
+			})
+		}
+	}
+	out
+}
+
+fun RunProfileConvertCmd(args: List[String]) -> I64 {
+	var inPath = ""
+	var outPath = ""
+	var kind = ""
+	var i = 3
+	for i < args.Len() {
+		if args[i] == "-o" && i + 1 < args.Len() {
+			outPath = args[i + 1]
+			i += 2
+		} else if args[i].StartsWith("-o=") {
+			outPath = args[i].Slice(3, args[i].Len())
+			i += 1
+		} else if args[i] == "--kind" && i + 1 < args.Len() {
+			kind = args[i + 1]
+			i += 2
+		} else if args[i].StartsWith("--kind=") {
+			kind = args[i].Slice(7, args[i].Len())
+			i += 1
+		} else if args[i].StartsWith("-") {
+			Println("lin profile convert: unknown option '" + args[i] + "'")
+			return 2
+		} else {
+			inPath = args[i]
+			i += 1
+		}
+	}
+	if inPath == "" || outPath == "" {
+		Println("Usage: lin profile convert <in.folded> -o <out.pb.gz> [--kind cpu|heap]")
+		return 2
+	}
+	let raw = match fs.ReadText(inPath) {
+		.Ok(t) => t
+		.Err(_) => {
+			Println("lin profile convert: failed to read " + inPath)
+			return 1
+		}
+	}
+	var isHeap = false
+	if kind == "heap" {
+		isHeap = true
+	} else if kind == "cpu" {
+		isHeap = false
+	} else if kind != "" {
+		Println("lin profile convert: unsupported --kind " + kind + " (supported: cpu, heap)")
+		return 2
+	} else if raw.Contains("lin_heap;") {
+		isHeap = true
+	}
+	let entries = ParseFoldedProfile(raw)
+	let encoded = if outPath.EndsWith(".pb") {
+		EncodePprofProto(entries, isHeap, 200000, 0)
+	} else {
+		EncodePprofGz(entries, isHeap, 200000, 0)
+	}
+	if !ProfileWriteBytesFile(outPath, encoded) {
+		Println("lin profile convert: failed to write " + outPath)
+		return 1
+	}
+	Println("wrote " + outPath + " (" + encoded.Len().ToString() + " bytes, " + entries.Len().ToString() + " stacks)")
+	0
+}
+
+pub fun RunProfileCmd(args: List[String], ds: ^driver.DiagSession) -> I64 {
+	if args.Len() >= 3 && args[2] == "convert" {
+		return RunProfileConvertCmd(args)
+	}
+
+	var wantCpu = false
+	var wantHeap = false
+	var format = ""
+	var outPath = ""
+	var optMode = ""
+	var stdDir = ""
+	var rtDir = ""
+	var targetArg = "."
+	var hasTargetArg = false
+	var topN: I64 = 15
+	let appArgs: List[String] = []
+	var inAppArgs = false
+
+	var i = 2
+	for i < args.Len() {
+		if inAppArgs {
+			appArgs.Push(args[i])
+			i += 1
+			continue
+		}
+		if args[i] == "--" {
+			inAppArgs = true
+			i += 1
+		} else if args[i] == "--cpu" {
+			wantCpu = true
+			i += 1
+		} else if args[i] == "--heap" {
+			wantHeap = true
+			i += 1
+		} else if args[i] == "--no-cache" {
+			i += 1
+		} else if args[i] == "--format" && i + 1 < args.Len() {
+			format = args[i + 1]
+			i += 2
+		} else if args[i].StartsWith("--format=") {
+			format = args[i].Slice(9, args[i].Len())
+			i += 1
+		} else if args[i] == "-o" && i + 1 < args.Len() {
+			outPath = args[i + 1]
+			i += 2
+		} else if args[i].StartsWith("-o=") {
+			outPath = args[i].Slice(3, args[i].Len())
+			i += 1
+		} else if args[i] == "--opt" && i + 1 < args.Len() {
+			optMode = args[i + 1]
+			i += 2
+		} else if args[i].StartsWith("--opt=") {
+			optMode = args[i].Slice(6, args[i].Len())
+			i += 1
+		} else if args[i] == "--top" && i + 1 < args.Len() {
+			topN = ProfileParsePositiveInt(args[i + 1], 15)
+			i += 2
+		} else if args[i].StartsWith("--top=") {
+			topN = ProfileParsePositiveInt(args[i].Slice(6, args[i].Len()), 15)
+			i += 1
+		} else if args[i] == "--std" && i + 1 < args.Len() {
+			stdDir = args[i + 1]
+			i += 2
+		} else if args[i].StartsWith("--std=") {
+			stdDir = args[i].Slice(6, args[i].Len())
+			i += 1
+		} else if args[i] == "--runtime" && i + 1 < args.Len() {
+			rtDir = args[i + 1]
+			i += 2
+		} else if args[i].StartsWith("--runtime=") {
+			rtDir = args[i].Slice(10, args[i].Len())
+			i += 1
+		} else if args[i].StartsWith("-") {
+			Println("lin profile: unknown option '" + args[i] + "'")
+			return 2
+		} else {
+			targetArg = args[i]
+			hasTargetArg = true
+			i += 1
+		}
+	}
+
+	if !wantCpu && !wantHeap {
+		wantCpu = true
+		wantHeap = true
+	}
+	if format == "" {
+		if outPath.EndsWith(".pb.gz") || outPath.EndsWith(".pb") {
+			format = "pprof"
+		} else {
+			format = "text"
+		}
+	}
+	if format != "text" && format != "folded" && format != "pprof" && format != "json" {
+		Println("lin profile: unsupported --format " + format + " (supported: text, folded, pprof, json)")
+		return 2
+	}
+
+	let selfBin = match os.Executable() {
+		.Ok(p) => if p != "" { p } else { driver.ResolveSelfExecPath(args[0]) }
+		.Err(_) => driver.ResolveSelfExecPath(args[0])
+	}
+	let host = target.HostTargetSpec()
+	let tmpDir = manifest.DefaultLinCacheDir() + "/tmp/prof_" + time.NowNanos().ToString()
+	_ = fs.EnsureDir(tmpDir)
+	let tmpExe = tmpDir + "/prof_target" + host.ExeSuffix()
+	let tmpCpu = tmpDir + "/cpu.folded"
+	let tmpHeap = tmpDir + "/heap.folded"
+	let tmpHeapCnt = tmpDir + "/heap_counts.folded"
+
+	var buildCmd = process.Command.New(selfBin)
+	buildCmd.Arg("build")
+	buildCmd.Arg("--no-cache")
+	if optMode != "" {
+		buildCmd.Arg("--opt")
+		buildCmd.Arg(optMode)
+	}
+	if stdDir != "" {
+		buildCmd.Arg("--std")
+		buildCmd.Arg(stdDir)
+	}
+	if rtDir != "" {
+		buildCmd.Arg("--runtime")
+		buildCmd.Arg(rtDir)
+	}
+	buildCmd.Arg("-o")
+	buildCmd.Arg(tmpExe)
+	if hasTargetArg {
+		buildCmd.Arg(targetArg)
+	} else {
+		buildCmd.Arg(".")
+	}
+	let bRes = match buildCmd.Output() {
+		.Ok(r) => r
+		.Err(_) => {
+			_ = CliRemoveTree(tmpDir)
+			Println("lin profile: failed to invoke compiler build")
+			return 1
+		}
+	}
+	if bRes.status != 0 {
+		if bRes.stdout != "" {
+			Println(bRes.stdout)
+		}
+		if bRes.stderr != "" {
+			Println(bRes.stderr)
+		}
+		_ = CliRemoveTree(tmpDir)
+		return bRes.status
+	}
+
+	var runCmd = process.Command.New(driver.ToExecPath(tmpExe))
+	if wantCpu {
+		runCmd.Env("LIN_CPUPROF", tmpCpu)
+	}
+	if wantHeap {
+		runCmd.Env("LIN_HEAPPROF", tmpHeap)
+		runCmd.Env("LIN_HEAPPROF_COUNTS", tmpHeapCnt)
+	}
+	for a in appArgs {
+		runCmd.Arg(a)
+	}
+	let startNs = time.NowNanos()
+	let exitCode = match runCmd.Status() {
+		.Ok(code) => code
+		.Err(_) => 1
+	}
+	let durationNs = time.NowNanos() - startNs
+	let elapsedMs = durationNs / 1000000
+
+	let cpuRaw = if wantCpu && fs.Exists(tmpCpu) { fs.ReadText(tmpCpu).Ok() ?? "" } else { "" }
+	let heapRaw = if wantHeap && fs.Exists(tmpHeap) { fs.ReadText(tmpHeap).Ok() ?? "" } else { "" }
+	let heapCntRaw = if wantHeap && fs.Exists(tmpHeapCnt) { fs.ReadText(tmpHeapCnt).Ok() ?? "" } else { "" }
+
+	let cpuEntries = ParseFoldedProfile(cpuRaw)
+	let heapBytesEntries = ParseFoldedProfile(heapRaw)
+	let heapCountEntries = ParseFoldedProfile(heapCntRaw)
+	let heapMerged = MergeHeapEntries(heapBytesEntries, heapCountEntries)
+	let cpuTop = AggregateCpuTop(cpuEntries)
+	let heapTop = AggregateHeapTop(heapBytesEntries, heapCountEntries)
+
+	var cpuTotalSamples: I64 = 0
+	for ce in cpuEntries {
+		cpuTotalSamples += ce.value
+	}
+	var heapTotalBytes: I64 = 0
+	var heapTotalObjs: I64 = 0
+	for hr in heapTop {
+		heapTotalBytes += hr.flat
+		heapTotalObjs += hr.count
+	}
+
+	if format == "folded" {
+		var sb = StringBuilder.New()
+		if wantCpu && cpuRaw != "" {
+			sb.Append(cpuRaw)
+			if !cpuRaw.EndsWith("\n") {
+				sb.AppendByte(b'\n')
+			}
+		}
+		if wantHeap && heapRaw != "" {
+			sb.Append(heapRaw)
+			if !heapRaw.EndsWith("\n") {
+				sb.AppendByte(b'\n')
+			}
+		}
+		let folded = sb.Build()
+		if outPath != "" {
+			if !(match fs.WriteText(outPath, folded) {
+					.Ok(_) => true
+					.Err(_) => false
+				}) {
+				_ = CliRemoveTree(tmpDir)
+				Println("lin profile: failed to write " + outPath)
+				return 1
+			}
+		} else if folded != "" {
+			Println(folded)
+		}
+	} else if format == "pprof" {
+		var wroteAny = false
+		if wantCpu {
+			let cpuOut = if outPath != "" {
+				outPath
+			} else {
+				"cpu.pb.gz"
+			}
+			let gz = if cpuOut.EndsWith(".pb") {
+				EncodePprofProto(cpuEntries, false, 200000, durationNs)
+			} else {
+				EncodePprofGz(cpuEntries, false, 200000, durationNs)
+			}
+			if !ProfileWriteBytesFile(cpuOut, gz) {
+				_ = CliRemoveTree(tmpDir)
+				Println("lin profile: failed to write " + cpuOut)
+				return 1
+			}
+			Println("wrote CPU pprof: " + cpuOut + " (" + gz.Len().ToString() + " bytes, " + cpuTotalSamples.ToString() + " samples)")
+			wroteAny = true
+		}
+		if wantHeap {
+			let heapOut = if outPath != "" && !wantCpu {
+				outPath
+			} else if outPath != "" {
+				ProfileSiblingHeapPath(outPath)
+			} else {
+				"heap.pb.gz"
+			}
+			let gz = if heapOut.EndsWith(".pb") {
+				EncodePprofProto(heapMerged, true, 0, durationNs)
+			} else {
+				EncodePprofGz(heapMerged, true, 0, durationNs)
+			}
+			if !ProfileWriteBytesFile(heapOut, gz) {
+				_ = CliRemoveTree(tmpDir)
+				Println("lin profile: failed to write " + heapOut)
+				return 1
+			}
+			Println("wrote Heap pprof: " + heapOut + " (" + gz.Len().ToString() + " bytes, " + ProfileFormatBytes(heapTotalBytes) + ")")
+			wroteAny = true
+		}
+		if !wroteAny {
+			Println("lin profile: no profiles selected")
+		}
+	} else if format == "json" {
+		var sb = StringBuilder.New()
+		sb.Append(#"{"ok":"#)
+		sb.Append(if exitCode == 0 { "true" } else { "false" })
+		sb.Append(#","exit_code":"#)
+		sb.Append(exitCode.ToString())
+		sb.Append(#","elapsed_ms":"#)
+		sb.Append(elapsedMs.ToString())
+		sb.Append(#","cpu_total_samples":"#)
+		sb.Append(cpuTotalSamples.ToString())
+		sb.Append(#","cpu_top":["#)
+		var ci = 0
+		for ci < cpuTop.Len() && ci < topN {
+			if ci > 0 {
+				sb.Append(",")
+			}
+			let r = cpuTop[ci]
+			sb.Append(#"{"name":""#)
+			sb.Append(ProfileJsonEscape(r.name))
+			sb.Append(#"","flat":"#)
+			sb.Append(r.flat.ToString())
+			sb.Append(#","cum":"#)
+			sb.Append(r.cum.ToString())
+			sb.Append("}")
+			ci += 1
+		}
+		sb.Append(#"],"heap_total_bytes":"#)
+		sb.Append(heapTotalBytes.ToString())
+		sb.Append(#","heap_total_objects":"#)
+		sb.Append(heapTotalObjs.ToString())
+		sb.Append(#","heap_top":["#)
+		var hi = 0
+		for hi < heapTop.Len() && hi < topN {
+			if hi > 0 {
+				sb.Append(",")
+			}
+			let r = heapTop[hi]
+			sb.Append(#"{"name":""#)
+			sb.Append(ProfileJsonEscape(r.name))
+			sb.Append(#"","bytes":"#)
+			sb.Append(r.flat.ToString())
+			sb.Append(#","objects":"#)
+			sb.Append(r.count.ToString())
+			sb.Append("}")
+			hi += 1
+		}
+		sb.Append("]}")
+		let js = sb.Build()
+		if outPath != "" {
+			_ = fs.WriteText(outPath, js)
+		} else {
+			Println(js)
+		}
+	} else {
+		Println("lin profile: elapsed " + elapsedMs.ToString() + " ms (exit " + exitCode.ToString() + ")")
+		if wantCpu {
+			Println("")
+			Println("CPU Profile (" + cpuTotalSamples.ToString() + " samples):")
+			if cpuTop.Len() == 0 {
+				Println("  (no CPU samples captured)")
+			} else {
+				Println("  " + CliPadRight("FLAT", 10) + CliPadRight("FLAT%", 8) + CliPadRight("CUM", 10) + CliPadRight("CUM%", 8) + "FUNCTION")
+				var ci = 0
+				for ci < cpuTop.Len() && ci < topN {
+					let r = cpuTop[ci]
+					Println("  " +
+						CliPadRight(r.flat.ToString(), 10) +
+						CliPadRight(ProfileFormatPct(r.flat, cpuTotalSamples), 8) +
+						CliPadRight(r.cum.ToString(), 10) +
+						CliPadRight(ProfileFormatPct(r.cum, cpuTotalSamples), 8) +
+						r.name)
+					ci += 1
+				}
+			}
+		}
+		if wantHeap {
+			Println("")
+			Println("Heap Allocation Profile (" + ProfileFormatBytes(heapTotalBytes) + ", " + heapTotalObjs.ToString() + " objects):")
+			if heapTop.Len() == 0 {
+				Println("  (no heap allocations captured)")
+			} else {
+				Println("  " + CliPadRight("BYTES", 14) + CliPadRight("PCT", 8) + CliPadRight("OBJECTS", 10) + "TYPE")
+				var hi = 0
+				for hi < heapTop.Len() && hi < topN {
+					let r = heapTop[hi]
+					Println("  " +
+						CliPadRight(ProfileFormatBytes(r.flat), 14) +
+						CliPadRight(ProfileFormatPct(r.flat, heapTotalBytes), 8) +
+						CliPadRight(r.count.ToString(), 10) +
+						r.name)
+					hi += 1
+				}
+			}
+		}
+	}
+
+	_ = CliRemoveTree(tmpDir)
+	_ = ds
+	exitCode
+}
