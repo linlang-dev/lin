@@ -1,0 +1,448 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
+
+import backend
+import ir
+import manifest
+import std.fs
+import std.os
+import std.process
+import std.strings
+import std.testing
+import syntax
+import target
+
+fun ParseSingleFileForBuildModeTest(t: ^testing.Test, src: String) -> syntax.FileNode {
+	let pr = syntax.ParseSource(src)
+	if pr.errors.Len() > 0 {
+		t.Fail("parse error: " + pr.errors[0].FormatPlain() + " in:\n" + src)
+	}
+	pr.file
+}
+
+fun CountLmodCasByAlias(lmodDir: String) -> Map[String, I64] {
+	let counts: Map[String, I64] = [:]
+	let buckets = fs.ListEntries(lmodDir).Ok() ?? []
+	for b in buckets {
+		if b == "graphs" || b.EndsWith(".lmod") || b.EndsWith(".lmir") {
+			continue
+		}
+		let bDir = lmodDir + "/" + b
+		if !fs.IsDir(bDir) {
+			continue
+		}
+		let files = fs.ListEntries(bDir).Ok() ?? []
+		for f in files {
+			if !f.EndsWith(".lmod") {
+				continue
+			}
+			let raw = fs.ReadText(bDir + "/" + f).Ok() ?? ""
+			if let .Some(obj) = backend.DecodeNatLmodObj(raw) {
+				let prev = counts.GetOr(obj.modKey, 0)
+				counts.Set(obj.modKey, prev + 1)
+			}
+		}
+	}
+	counts
+}
+
+fun RunCompiledExe(t: ^testing.Test, exePath: String) -> process.Output {
+	match process.Command.New(exePath).Output() {
+		.Ok(out) => out
+		.Err(e) => {
+			t.Fail("failed to run " + exePath + ": " + e.ToString())
+			process.Output{ status: -1; stdout: ""; stderr: "" }
+		}
+	}
+}
+
+@Test
+fun TestLmodFileMentionsBuildModeAst(t: ^testing.Test) {
+	// Positive cases: direct/qualified/aliased BuildTarget.IS_TEST & BuildTarget.MODE across AST contexts
+	let positives = [
+		"@file:When(BuildTarget.IS_TEST)\npub fun F() -> I64 { 1 }\n",
+		"@file:When(BuildTarget.MODE == .Test)\npub fun F() -> I64 { 1 }\n",
+		"@When(BuildTarget.IS_TEST)\npub fun F() -> I64 { 1 }\n",
+		"""
+		@When(BuildTarget.MODE == .Bench) {
+			pub fun F() -> I64 { 1 }
+		}
+
+		""",
+		"""
+		pub fun F() -> I64 {
+			if BuildTarget.IS_TEST { 1 } else { 0 }
+		}
+
+		""",
+		"""
+		pub fun F() -> I64 {
+			if core.prelude.BuildTarget.MODE == .Test { 1 } else { 0 }
+		}
+
+		""",
+		"pub const FLAG: Bool = BuildTarget.IS_TEST\n",
+		"unsafe var gMode: Bool = BuildTarget.MODE == .Test\n",
+		"pub struct S {\n\tpub flag: Bool = BuildTarget.IS_TEST\n}\n",
+		"""
+		pub fun F() -> I64 {
+			let cb = () => if BuildTarget.IS_TEST { 1 } else { 0 }
+			cb()
+		}
+
+		""",
+		"import core.prelude { BuildTarget as BT }\npub fun F() -> Bool { BT.IS_TEST }\n",
+		"""
+		pub const BUF_N: I64 = if BuildTarget.IS_TEST { 4 } else { 2 }
+		pub fun F() -> I64 {
+			let buf: Array[U8, BUF_N] = Array[U8, BUF_N].Zero()
+			buf.Len()
+		}
+
+		""",
+	]
+	for pi in 0..positives.Len() {
+		let f = ParseSingleFileForBuildModeTest(t, positives[pi])
+		t.Assert(LmodFileMentionsBuildMode(f), "positive case #" + pi.ToString() + " must be detected")
+	}
+
+	// Negative cases: strings, comments, non-mode BuildTarget fields, unrelated structs
+	let negatives = [
+		#"pub fun F() -> String { "@file:When(BuildTarget.IS_TEST) BuildTarget.MODE" }\#n"#,
+		"// BuildTarget.IS_TEST BuildTarget.MODE\npub fun F() -> I64 { 42 }\n",
+		"""
+		@file:When(BuildTarget.HAS_THREADS)
+		pub fun F() -> Bool { BuildTarget.OS == .Windows && BuildTarget.ARCH == .X86_64 }
+
+		""",
+		"""
+		struct Other { pub IS_TEST: Bool; pub MODE: I64 }
+		pub fun F(o: Other) -> Bool { o.IS_TEST && o.MODE == 0 }
+
+		""",
+	]
+	for ni in 0..negatives.Len() {
+		let f = ParseSingleFileForBuildModeTest(t, negatives[ni])
+		t.Assert(!LmodFileMentionsBuildMode(f), "negative case #" + ni.ToString() + " must not be flagged")
+	}
+
+	// Real-world regression: compiler/manifest/manifest.lin embeds `"@file:When(BuildTarget.IS_TEST)"`
+	// inside template strings only and must NOT be classified as build-mode-sensitive.
+	let manifestPath = "compiler/manifest/manifest.lin"
+	if fs.Exists(manifestPath) {
+		let mSrc = fs.ReadText(manifestPath).Ok() ?? ""
+		t.Assert(mSrc.Contains("BuildTarget.IS_TEST"), "expected template string in manifest.lin")
+		let mf = ParseSingleFileForBuildModeTest(t, mSrc)
+		t.Assert(!LmodFileMentionsBuildMode(mf), "manifest.lin string literal must not defeat norm lmod reuse")
+	}
+}
+
+@Test
+fun TestLmodTestReusesNormCacheAndIsolatesBuildModeSensitiveDeps(t: ^testing.Test) {
+	let prevCacheDir = os.LookupEnv("LIN_CACHE_DIR")
+	let prevCache = os.LookupEnv("LIN_CACHE")
+	let prevLmod = os.LookupEnv("LIN_LMOD")
+	defer {
+		match prevCacheDir {
+			.Some(v) => _ = os.SetEnv("LIN_CACHE_DIR", v)
+			.None => _ = os.UnsetEnv("LIN_CACHE_DIR")
+		}
+		match prevCache {
+			.Some(v) => _ = os.SetEnv("LIN_CACHE", v)
+			.None => _ = os.UnsetEnv("LIN_CACHE")
+		}
+		match prevLmod {
+			.Some(v) => _ = os.SetEnv("LIN_LMOD", v)
+			.None => _ = os.UnsetEnv("LIN_LMOD")
+		}
+	}
+	_ = os.UnsetEnv("LIN_CACHE")
+	_ = os.UnsetEnv("LIN_LMOD")
+
+	let root = t.TempDir()
+	let pureDir = root + "/puredep"
+	let modeDir = root + "/modedep"
+	let transDir = root + "/transdep"
+	let appDir = root + "/app"
+	_ = fs.EnsureDir(pureDir)
+	_ = fs.EnsureDir(modeDir)
+	_ = fs.EnsureDir(transDir)
+	_ = fs.EnsureDir(appDir)
+
+	_ = fs.WriteText(pureDir + "/lin.toml", """
+		[package]
+		name = "puredep"
+		version = "0.1.0"
+		entry = "."
+		""")
+	_ = fs.WriteText(pureDir + "/pure.lin", """
+		pub fun PureVal() -> I64 {
+			100
+		}
+		""")
+
+	_ = fs.WriteText(modeDir + "/lin.toml", """
+		[package]
+		name = "modedep"
+		version = "0.1.0"
+		entry = "."
+		""")
+	_ = fs.WriteText(modeDir + "/mode.lin", """
+		@When(BuildTarget.IS_TEST)
+		pub fun ScopedWhenTag() -> I64 {
+			999
+		}
+
+		@When(!BuildTarget.IS_TEST)
+		pub fun ScopedWhenTag() -> I64 {
+			50
+		}
+
+		pub fun ModeFlagVal() -> I64 {
+			if BuildTarget.IS_TEST {
+				200
+			} else {
+				10
+			}
+		}
+
+		pub fun ModeEnumVal() -> I64 {
+			if BuildTarget.MODE == .Test {
+				20
+			} else if BuildTarget.MODE == .Bench {
+				30
+			} else {
+				1
+			}
+		}
+
+		pub fun GenericModeVal[T](x: T) -> I64 {
+			_ = x
+			if BuildTarget.IS_TEST { 7 } else { 3 }
+		}
+		""")
+
+	_ = fs.WriteText(transDir + "/lin.toml", """
+		[package]
+		name = "transdep"
+		version = "0.1.0"
+		entry = "."
+
+		[dependencies]
+		modedep = { path = "../modedep" }
+		""")
+	_ = fs.WriteText(transDir + "/trans.lin", """
+		import modedep
+
+		pub fun Combined() -> I64 {
+			modedep.ScopedWhenTag() + modedep.ModeFlagVal() + modedep.ModeEnumVal() + modedep.GenericModeVal[I64](0)
+		}
+		""")
+
+	_ = fs.WriteText(appDir + "/lin.toml", """
+		[package]
+		name = "app"
+		version = "0.1.0"
+		entry = "."
+
+		[dependencies]
+		puredep = { path = "../puredep" }
+		modedep = { path = "../modedep" }
+		transdep = { path = "../transdep" }
+		""")
+	_ = fs.WriteText(appDir + "/main.lin", """
+		import puredep
+		import transdep
+
+		@When(BuildTarget.IS_TEST)
+		fun RootWhenVal() -> I64 {
+			300
+		}
+
+		@When(!BuildTarget.IS_TEST)
+		fun RootWhenVal() -> I64 {
+			30
+		}
+
+		pub fun Main() {
+			Println((puredep.PureVal() + transdep.Combined() + RootWhenVal()).ToString())
+		}
+		""")
+	_ = fs.WriteText(appDir + "/app_test.lin", """
+		@file:When(BuildTarget.IS_TEST)
+
+		import puredep
+		import std.testing
+		import transdep
+
+		@Test
+		fun TestModeIsolationAndPureReuse(t: ^testing.Test) {
+			t.Equal(BuildTarget.IS_TEST, true)
+			t.Equal(BuildTarget.MODE == .Test, true)
+			t.Equal(RootWhenVal(), 300)
+			t.Equal(puredep.PureVal(), 100)
+			t.Equal(transdep.Combined(), 277)
+		}
+		""")
+
+	let spec = target.HostTargetSpec()
+	let exeExt = spec.ExeSuffix()
+	let cwd = os.Cwd().Ok() ?? "."
+	let rtDir = cwd + "/runtime"
+	let ctx = manifest.ResolveTargetContext(appDir)
+
+	// Scenario 1: norm -> test -> norm (reuse puredep norm cache, isolate modedep + transdep, zero poisoning)
+	let cache1 = root + "/cache_norm_first"
+	_ = fs.EnsureDir(cache1)
+	_ = os.SetEnv("LIN_CACHE_DIR", cache1)
+
+	let normOut1 = root + "/app_norm1" + exeExt
+	let normSess1 = ir.NewCompileSessionForTarget(spec.OsName(), spec.ArchName())
+	let ds1 = NewDiagSession(false)
+	let rNorm1 = TryBuildLmodIncremental(
+		ctx,
+		spec,
+		normOut1,
+		"",
+		rtDir,
+		false,
+		false,
+		false,
+		false,
+		false,
+		false,
+		false,
+		true,
+		false,
+		normSess1,
+		ds1,
+	)
+	t.Assert(
+		match rNorm1 {
+			.DoneOk => true
+			_ => false
+		},
+		"norm build 1 must succeed via lmod",
+	)
+	let outNorm1 = RunCompiledExe(t, normOut1)
+	if outNorm1.status != 0 {
+		t.Fail("norm1 exit=" + outNorm1.status.ToString() + " stdout=" + outNorm1.stdout + " stderr=" + outNorm1.stderr)
+	}
+	t.Equal(outNorm1.stdout.Trim(), "194")
+
+	let testOut1 = root + "/app_test1" + exeExt
+	let testSess1 = ir.NewCompileSessionForTarget(spec.OsName(), spec.ArchName())
+		.WithBuildMode("test")
+	let ds2 = NewDiagSession(false)
+	let testDeps1 = RequireManifestDepsForSession(ctx.projectDir, ctx.manifest, spec, testSess1, ds2)
+	let testFiles1 = LoadAndParseEntryWithStdForSession(ctx.entry, ctx.projectDir, testDeps1, true, "", testSess1, ds2)
+	let rTest1 = TryBuildLmodForTest(ctx, spec, testOut1, testFiles1, "", rtDir, false, true, false, "", testSess1, ds2)
+	t.Assert(
+		match rTest1 {
+			.DoneOk => true
+			_ => false
+		},
+		"test build 1 must succeed via lmod",
+	)
+	let outTest1 = RunCompiledExe(t, testOut1)
+	if outTest1.status != 0 {
+		t.Fail("test1 exit=" + outTest1.status.ToString() + " stdout=" + outTest1.stdout + " stderr=" + outTest1.stderr)
+	}
+	t.Assert(outTest1.stdout.Contains("PASS"), "test1 must pass with test-mode dep results")
+
+	let counts1 = CountLmodCasByAlias(cache1 + "/mod")
+	t.Equal(counts1.GetOr("puredep", 0), 1, "puredep must reuse its norm .lmod cache in test mode")
+	t.Equal(counts1.GetOr("modedep", 0), 2, "modedep must keep separate norm and test .lmod caches")
+	t.Equal(counts1.GetOr("transdep", 0), 2, "transdep must transitively isolate its test .lmod cache")
+
+	// Rebuild normal mode after test mode to verify zero cache poisoning
+	let normOut2 = root + "/app_norm2" + exeExt
+	let normSess2 = ir.NewCompileSessionForTarget(spec.OsName(), spec.ArchName())
+	let ds3 = NewDiagSession(false)
+	let rNorm2 = TryBuildLmodIncremental(
+		ctx,
+		spec,
+		normOut2,
+		"",
+		rtDir,
+		false,
+		false,
+		false,
+		false,
+		false,
+		false,
+		false,
+		true,
+		false,
+		normSess2,
+		ds3,
+	)
+	t.Assert(
+		match rNorm2 {
+			.DoneOk => true
+			_ => false
+		},
+		"norm build 2 must succeed via lmod",
+	)
+	let outNorm2 = RunCompiledExe(t, normOut2)
+	t.Equal(outNorm2.status, 0)
+	t.Equal(outNorm2.stdout.Trim(), "194", "norm build after test build must not be poisoned")
+
+	// Scenario 2: cold test -> norm (test populates norm-compatible cache for puredep without poisoning mode deps)
+	let cache2 = root + "/cache_test_first"
+	_ = fs.EnsureDir(cache2)
+	_ = os.SetEnv("LIN_CACHE_DIR", cache2)
+
+	let testOut2 = root + "/app_test2" + exeExt
+	let testSess2 = ir.NewCompileSessionForTarget(spec.OsName(), spec.ArchName())
+		.WithBuildMode("test")
+	let ds4 = NewDiagSession(false)
+	let testDeps2 = RequireManifestDepsForSession(ctx.projectDir, ctx.manifest, spec, testSess2, ds4)
+	let testFiles2 = LoadAndParseEntryWithStdForSession(ctx.entry, ctx.projectDir, testDeps2, true, "", testSess2, ds4)
+	let rTest2 = TryBuildLmodForTest(ctx, spec, testOut2, testFiles2, "", rtDir, false, true, false, "", testSess2, ds4)
+	t.Assert(
+		match rTest2 {
+			.DoneOk => true
+			_ => false
+		},
+		"cold test build 2 must succeed via lmod",
+	)
+	let outTest2 = RunCompiledExe(t, testOut2)
+	t.Equal(outTest2.status, 0, "test2 stderr=" + outTest2.stderr + " stdout=" + outTest2.stdout)
+
+	let normOut3 = root + "/app_norm3" + exeExt
+	let normSess3 = ir.NewCompileSessionForTarget(spec.OsName(), spec.ArchName())
+	let ds5 = NewDiagSession(false)
+	let rNorm3 = TryBuildLmodIncremental(
+		ctx,
+		spec,
+		normOut3,
+		"",
+		rtDir,
+		false,
+		false,
+		false,
+		false,
+		false,
+		false,
+		false,
+		true,
+		false,
+		normSess3,
+		ds5,
+	)
+	t.Assert(
+		match rNorm3 {
+			.DoneOk => true
+			_ => false
+		},
+		"norm build 3 after cold test build must succeed via lmod",
+	)
+	let outNorm3 = RunCompiledExe(t, normOut3)
+	t.Equal(outNorm3.status, 0)
+	t.Equal(outNorm3.stdout.Trim(), "194", "norm build after cold test build must produce normal-mode output")
+
+	let counts2 = CountLmodCasByAlias(cache2 + "/mod")
+	t.Equal(counts2.GetOr("puredep", 0), 1, "norm build must reuse puredep .lmod created during test mode")
+	t.Equal(counts2.GetOr("modedep", 0), 2, "modedep must stay isolated across test -> norm order")
+	t.Equal(counts2.GetOr("transdep", 0), 2, "transdep must stay transitively isolated across test -> norm order")
+}
