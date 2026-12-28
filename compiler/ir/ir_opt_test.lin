@@ -3361,3 +3361,465 @@ fun BenchIrOptLoopAndBcePass(b: ^testing.Bench) {
 		b.Keep(total)
 	}
 }
+
+@Test
+fun TestRaceInstrumentationSkipsOsTlsErrnoAndKeepsSharedAccess(t: ^testing.Test) {
+	let ffiParse = syntax.ParseSource(fs.ReadText("core/ffi/ffi.lin").Ok() ?? "")
+	t.Equal(ffiParse.errors.Len(), 0)
+	var ffiFile = ffiParse.file
+	ffiFile.modAlias = "ffi"
+	ffiFile.pkgName = "core"
+	ffiFile.sourcePath = "core/ffi/ffi.lin"
+
+	let src = """
+		import core.ffi { CInt }
+
+		@Extern("__errno_location", lib: "c")
+		unsafe fun TestErrnoPtr() -> *CInt
+
+		pub fun ClearErrnoDirect() {
+			unsafe {
+				*TestErrnoPtr() = 0 as CInt
+			}
+		}
+
+		pub fun ReadErrnoLocalSlot() -> I64 {
+			unsafe {
+				let p = TestErrnoPtr()
+				*p = 2 as CInt
+				*p as I64
+			}
+		}
+
+		pub fun WriteSharedPtr(p: *CInt) {
+			unsafe {
+				*p = 42 as CInt
+			}
+		}
+		"""
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0)
+	var mainFile = pr.file
+	mainFile.sourcePath = "race_errno_test.lin"
+	let sess = NewCompileSessionForTarget("linux", "x86_64")
+	sess.raceDetect = true
+	let prog = LowerProgramToIRWithSession([ffiFile, mainFile], false, false, "", false, sess)
+	t.Equal(prog.errors.Len(), 0)
+
+	let countRaceCalls = (fn: ^IrFunc) => {
+		var n = 0
+		for blk in fn.blocks {
+			for inst in blk.insts {
+				match inst {
+					.CallDirect(_, sym, _, _, _) => {
+						if sym == "lin_race_access" {
+							n += 1
+						}
+					}
+					_ => {}
+				}
+			}
+		}
+		n
+	}
+
+	var sawClear = false
+	var sawReadSlot = false
+	var sawShared = false
+	for fn in prog.funcs {
+		if fn.linName == "ClearErrnoDirect" {
+			sawClear = true
+			t.Equal(countRaceCalls(fn), 0)
+		} else if fn.linName == "ReadErrnoLocalSlot" {
+			sawReadSlot = true
+			t.Equal(countRaceCalls(fn), 0)
+		} else if fn.linName == "WriteSharedPtr" {
+			sawShared = true
+			t.Assert(countRaceCalls(fn) >= 1, "shared pointer write must still emit lin_race_access")
+		}
+	}
+	t.Assert(sawClear && sawReadSlot && sawShared, "expected all three test functions in lowered IR")
+
+	// Negative / mixed-slot synthetic check: if a local slot can receive BOTH __error() and a shared pointer,
+	// InstrumentRaceChecks must NOT skip lin_race_access on dereferences loaded from that slot.
+	let synFn = box IrFunc{
+		name: "SyntheticMixedTlsAndSharedSlot"
+		linName: "SyntheticMixedTlsAndSharedSlot"
+		params: [
+			IrParam{
+				name: "cond"
+				linType: "Bool"
+				kind: .Bool
+				size: 1
+				isVar: false
+				slotId: -1
+			},
+			IrParam{
+				name: "shared"
+				linType: "*I64"
+				kind: .Ptr
+				size: 8
+				isVar: false
+				slotId: -1
+			},
+		]
+		slots: [
+			IrSlot{
+				id: 0
+				name: "p"
+				linType: "*I64"
+				layoutId: -1
+				size: 8
+				align: 8
+				isGcRoot: false
+				isPinned: false
+				isVarParam: false
+			},
+		]
+		vregs: [
+			IrVReg{
+				id: 0
+				kind: .Bool
+				linType: "Bool"
+				size: 1
+			},
+			IrVReg{
+				id: 1
+				kind: .Ptr
+				linType: "*I64"
+				size: 8
+			},
+			IrVReg{
+				id: 2
+				kind: .Ptr
+				linType: "*I64"
+				size: 8
+			},
+			IrVReg{
+				id: 3
+				kind: .Ptr
+				linType: "*I64"
+				size: 8
+			},
+			IrVReg{
+				id: 4
+				kind: .Ptr
+				linType: "*I64"
+				size: 8
+			},
+			IrVReg{
+				id: 5
+				kind: .Ptr
+				linType: "*I64"
+				size: 8
+			},
+			IrVReg{
+				id: 6
+				kind: .I64
+				linType: "I64"
+				size: 8
+			},
+		]
+		blocks: [
+			box IrBlock{
+				id: 0
+				label: "entry"
+				insts: [
+					.SlotAddr(2, 0),
+					.CallExtern(3, "__error", "c", [], [], .Ptr, 8, false),
+					.Store(2, 0, 3, .Ptr, 8),
+				]
+				term: .CondBr(0, 1, 2)
+				terminated: true
+			},
+			box IrBlock{
+				id: 1
+				label: "then_shared"
+				insts: [.Store(2, 0, 1, .Ptr, 8)]
+				term: .Br(2)
+				terminated: true
+			},
+			box IrBlock{
+				id: 2
+				label: "join"
+				insts: [
+					.Load(4, 2, 0, .Ptr, 8), .Move(5, 4, .Ptr, 8), .ConstInt(6, 7, .I64),
+					.RawStore(5, 0, 6, .I64, 8),
+				]
+				term: .Ret(false, -1)
+				terminated: true
+			},
+		]
+		retKind: .Void
+		retType: "Unit"
+		retSize: 0
+		isNoGC: false
+		isNoReturn: false
+		isExport: false
+		isEntryMain: false
+		hasDefer: false
+		isVarArg: false
+		isBodyLowered: true
+	}
+	let synProg = NewEmptyIrProgram()
+	synProg.funcs.Push(synFn)
+	synProg.session = sess
+	InstrumentRaceChecks(synProg)
+	t.Equal(countRaceCalls(synFn), 1)
+
+	// Negative check 2: multi-def merged vreg `Move(q, __error())` vs `Move(q, shared)` MUST keep lin_race_access
+	let mergeFn = box IrFunc{
+		name: "SyntheticMultiDefTlsAndSharedVreg"
+		linName: "SyntheticMultiDefTlsAndSharedVreg"
+		params: [
+			IrParam{
+				name: "cond"
+				linType: "Bool"
+				kind: .Bool
+				size: 1
+				isVar: false
+				slotId: -1
+			},
+			IrParam{
+				name: "shared"
+				linType: "*I64"
+				kind: .Ptr
+				size: 8
+				isVar: false
+				slotId: -1
+			},
+		]
+		slots: []
+		vregs: [
+			IrVReg{
+				id: 0
+				kind: .Bool
+				linType: "Bool"
+				size: 1
+			},
+			IrVReg{
+				id: 1
+				kind: .Ptr
+				linType: "*I64"
+				size: 8
+			},
+			IrVReg{
+				id: 2
+				kind: .Ptr
+				linType: "*I64"
+				size: 8
+			},
+			IrVReg{
+				id: 3
+				kind: .Ptr
+				linType: "*I64"
+				size: 8
+			},
+			IrVReg{
+				id: 4
+				kind: .I64
+				linType: "I64"
+				size: 8
+			},
+		]
+		blocks: [
+			box IrBlock{
+				id: 0
+				label: "entry"
+				insts: []
+				term: .CondBr(0, 1, 2)
+				terminated: true
+			},
+			box IrBlock{
+				id: 1
+				label: "then_tls"
+				insts: [
+					.CallExtern(2, "__error", "c", [], [], .Ptr, 8, false),
+					.Move(3, 2, .Ptr, 8),
+				]
+				term: .Br(3)
+				terminated: true
+			},
+			box IrBlock{
+				id: 2
+				label: "else_shared"
+				insts: [.Move(3, 1, .Ptr, 8)]
+				term: .Br(3)
+				terminated: true
+			},
+			box IrBlock{
+				id: 3
+				label: "join"
+				insts: [.ConstInt(4, 42, .I64), .RawStore(3, 0, 4, .I64, 8)]
+				term: .Ret(false, -1)
+				terminated: true
+			},
+		]
+		retKind: .Void
+		retType: "Unit"
+		retSize: 0
+		isNoGC: false
+		isNoReturn: false
+		isExport: false
+		isEntryMain: false
+		hasDefer: false
+		isVarArg: false
+		isBodyLowered: true
+	}
+
+	// Negative check 3: dual-slot Move(d, slot0) + Move(d, slot1) must NOT loop infinitely and must mark escaped
+	let dualSlotFn = box IrFunc{
+		name: "SyntheticDualSlotMergeNoHang"
+		linName: "SyntheticDualSlotMergeNoHang"
+		params: [
+			IrParam{
+				name: "cond"
+				linType: "Bool"
+				kind: .Bool
+				size: 1
+				isVar: false
+				slotId: -1
+			},
+			IrParam{
+				name: "shared"
+				linType: "*I64"
+				kind: .Ptr
+				size: 8
+				isVar: false
+				slotId: -1
+			},
+		]
+		slots: [
+			IrSlot{
+				id: 0
+				name: "s0"
+				linType: "*I64"
+				layoutId: -1
+				size: 8
+				align: 8
+				isGcRoot: false
+				isPinned: false
+				isVarParam: false
+			},
+			IrSlot{
+				id: 1
+				name: "s1"
+				linType: "*I64"
+				layoutId: -1
+				size: 8
+				align: 8
+				isGcRoot: false
+				isPinned: false
+				isVarParam: false
+			},
+		]
+		vregs: [
+			IrVReg{
+				id: 0
+				kind: .Bool
+				linType: "Bool"
+				size: 1
+			},
+			IrVReg{
+				id: 1
+				kind: .Ptr
+				linType: "*I64"
+				size: 8
+			},
+			IrVReg{
+				id: 2
+				kind: .Ptr
+				linType: "*I64"
+				size: 8
+			},
+			IrVReg{
+				id: 3
+				kind: .Ptr
+				linType: "*I64"
+				size: 8
+			},
+			IrVReg{
+				id: 4
+				kind: .Ptr
+				linType: "*I64"
+				size: 8
+			},
+			IrVReg{
+				id: 5
+				kind: .Ptr
+				linType: "*I64"
+				size: 8
+			},
+			IrVReg{
+				id: 6
+				kind: .Ptr
+				linType: "*I64"
+				size: 8
+			},
+			IrVReg{
+				id: 7
+				kind: .I64
+				linType: "I64"
+				size: 8
+			},
+		]
+		blocks: [
+			box IrBlock{
+				id: 0
+				label: "entry"
+				insts: [
+					.SlotAddr(2, 0),
+					.SlotAddr(3, 1),
+					.CallExtern(4, "__errno_location", "c", [], [], .Ptr, 8, false),
+					.Store(2, 0, 4, .Ptr, 8),
+					.Store(3, 0, 1, .Ptr, 8),
+				]
+				term: .CondBr(0, 1, 2)
+				terminated: true
+			},
+			box IrBlock{
+				id: 1
+				label: "then_s0"
+				insts: [.Move(5, 2, .Ptr, 8)]
+				term: .Br(3)
+				terminated: true
+			},
+			box IrBlock{
+				id: 2
+				label: "else_s1"
+				insts: [.Move(5, 3, .Ptr, 8)]
+				term: .Br(3)
+				terminated: true
+			},
+			box IrBlock{
+				id: 3
+				label: "join"
+				insts: [
+					.Load(6, 5, 0, .Ptr, 8), .ConstInt(7, 9, .I64), .RawStore(6, 0, 7, .I64, 8),
+				]
+				term: .Ret(false, -1)
+				terminated: true
+			},
+		]
+		retKind: .Void
+		retType: "Unit"
+		retSize: 0
+		isNoGC: false
+		isNoReturn: false
+		isExport: false
+		isEntryMain: false
+		hasDefer: false
+		isVarArg: false
+		isBodyLowered: true
+	}
+
+	let negProg = NewEmptyIrProgram()
+	negProg.funcs.Push(mergeFn)
+	negProg.funcs.Push(dualSlotFn)
+	negProg.session = sess
+	InstrumentRaceChecks(negProg)
+	t.Equal(countRaceCalls(mergeFn), 1)
+	// dualSlotFn: stackDerived[5] skips the stack slot Load(6, 5, ...), while escaped/untracked vreg 5
+	// prevents Load(6, ...) from inheriting tlsDerived so RawStore(6, ...) still emits 1 lin_race_access.
+	t.Equal(countRaceCalls(dualSlotFn), 1)
+}
