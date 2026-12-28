@@ -10,7 +10,7 @@
    - **轨道 A（预发布 `beta` / `rc`）单次授权例外**：当用户已明确下达预发布指令（如“发 `0.22.0-beta.x`”）且目标版本号明确时，视为已授权连续执行 A1–A6（含推送 `main`/tag、补齐双语说明并发布 Pre-release、等待 `pages-on-release.yml` → `pages.yml` 部署与产物抽测），**中途不再反复停顿确认**；仅在门禁/CI/校验失败或版本号存在歧义时停下汇报。
    - **轨道 B / C / D（正式发布、维护分支补丁、Stage0 刷新）**：仍严格保留全部 `STOP` 检查点，推送与 Publish 前必须逐项确认。
 2. **Tag 不可变铁律**：严禁删除或 force-push 覆盖任何已推送的 `[0-9]*.[0-9]*` tag（含 `beta` / `rc`）。发现问题一律递增版本号重发（`beta.2` / `rc.2` / `0.x.1`）。
-3. **禁止手工改版本号**：统一使用 `just release-prep`、`just release-post`、`just release-check` 管理版本号。
+3. **禁止手工改版本号**：统一使用 `just release-prep`、`just release-post`、`just release-check` 管理版本号。所有版本号与 Git tag 严格遵循 SemVer 2.0.0 且**不带 `v` 前缀**（如 `0.22.0-beta.1`、`0.22.0-rc.1`、`0.22.0`、`0.22.1`）。
 4. **零 404 窗口铁律**：**严禁在正式 Draft Release 尚未点击 Publish 之前修改 `site/site.js` 的 `release` 常量**（该文件只在 Publish 完成后的 `just release-post <next-dev> <ver>` 阶段更新）。
 5. **预发布隔离铁律**：**严禁把含 `-` 的预发布版本号写入 `editors/vscode/package.json` 或 `site/site.js`**，也严禁向 VS Code Marketplace / Open VSX 推送预发布 `.vsix`。
 
@@ -22,9 +22,9 @@
 
 | 轨道 | 版本格式示例 | 适用场景 | 影响 `latest` | 触发 `pages.yml` | 触发 `publish-vscode.yml` | 更新 `site/site.js` |
 | --- | --- | --- | :---: | :---: | :---: | :---: |
-| **A：预发布** | `0.22.0-beta.1` / `0.22.0-rc.1` | 公测、冻结验证、全平台安装演练 | 否 | **是（同步预发布徽章、下载通道与文档/规范下拉）** | 否（自动跳过） | 否（保留稳定版 `release` 常量） |
-| **B：正式发布** | `0.22.0` / `0.22.1` | 最新稳定线正式版或修补版 | 是 | 是（`ref: main`） | 是（SHA-256 校验） | 是（Publish 后） |
-| **C：维护分支补丁** | `0.21.4`（`release/0.21`） | 为上一稳定线回填关键/安全修复 | **否（`--latest=false`）** | 是（刷新旧线文档菜单，`ref: main`） | 否（自动跳过，仅最高稳定版发布） | **否（严禁回退 `main`）** |
+| **A：预发布** | `0.22.0-beta.1`（`main`）<br>`0.22.0-rc.1`（`release/0.22`） | `beta`：公测预览；`rc`：拉出 `release/X.Y` 冻结候选与观察窗口收敛 | 否 | **是（同步预发布徽章、下载通道与文档/规范下拉）** | 否（自动跳过） | 否（保留稳定版 `release` 常量） |
+| **B：正式发布** | `0.22.0`（`release/0.22`）<br>`0.22.1`（`release/0.22`） | 从 `release/X.Y` 切出 GA 正式版或最新稳定线修补版 | 是 | 是（`pages-on-release.yml` 转发至 `main`） | 是（SHA-256 校验） | 是（Publish 后在 `main` 更新） |
+| **C：历史维护分支补丁** | `0.21.4`（`release/0.21`） | 为上一稳定线回填关键/安全修复 | **否（`--latest=false`）** | 是（刷新旧线文档菜单，`ref: main`） | 否（自动跳过，仅最高稳定版发布） | **否（严禁回退 `main`）** |
 | **D：Stage0 快照** | `stage0-YYYYMMDD-<sha>` | 刷新自举基线（与编译器发版解耦） | — | — | — | — |
 
 **涉及的版本文件单一真相源**：
@@ -48,7 +48,10 @@
   - **连续同日 `beta.x` 小步修补**：在近期已跑通全量 `just test-all` 的前提下，可运行全量 `just check` + `just test-all` 中受影响的 Tier，并在 Release Notes 中如实注明验证范围。
 - 核对 `docs/roadmap.md`、`docs/caveats.md` 与本次重点试用特性说明。
 
-### A2. 切版本 + 打 Tag + 立刻切回 `-dev`
+### A2. 切版本 + 打 Tag + 推进开发分支
+根据预发布类型分为 **`beta`（仍在 `main` 推进）** 与 **`rc`（拉出 `release/X.Y` 发布分支并功能冻结）** 两条路径：
+
+#### 路径 A2-1：`beta.x`（直接在 `main` 打 Tag 后切回 `X.Y.0-dev`）
 > 说明：预发布打完 tag 后立刻在 `main` 上切回 `0.x.0-dev`，避免等待 CI 期间 `main` 短暂把开发版文档标签显示为 `-beta.1`；tag 仍精确指向 `<VER>` 提交。
 
 ```bash
@@ -64,12 +67,44 @@ git add compiler/lin.toml compiler/manifest/workspace.lin
 git commit -m "chore(release): 进入 <NEXT_DEV>"
 ```
 
-### A3. 推送 `main` 与 Tag（单次授权后连续执行）
+#### 路径 A2-2：`rc.1` 及后续 `rc.x`（从 `main` 拉出 `release/X.Y` 冻结分支）
+> 说明：切出首个 `rc.1` 时从 `main` 分叉出 `release/X.Y`（如 `release/0.22`），此后 `main` 立即 bump 到 `X.(Y+1).0-dev` 恢复新特性开发，`release/X.Y` 进入功能冻结与 RC 观察窗口。
+
+1. **创建 `release/X.Y` 并发布 `X.Y.0-rc.1`**（tag 切在 `release/X.Y` 上）：
+   ```bash
+   git checkout -b release/0.22 main
+   just release-prep 0.22.0-rc.1    # 仅改 compiler/lin.toml 与 workspace.lin
+   just release-check 0.22.0-rc.1   # 必须返回 OK [prerelease 0.22.0-rc.1]
+   git add compiler/lin.toml compiler/manifest/workspace.lin
+   git commit -m "chore(release): 发布 0.22.0-rc.1"
+   git tag 0.22.0-rc.1
+   ```
+2. **立即将 `main` bump 至 `X.(Y+1).0-dev`**（不传第二个参数，不动 `site/site.js`）：
+   ```bash
+   git checkout main
+   just release-post 0.23.0-dev
+   just release-check               # 必须返回 OK [dev (0.23.0-dev)]
+   git add compiler/lin.toml compiler/manifest/workspace.lin
+   git commit -m "chore(release): 开启 0.23.0-dev 开发周期"
+   ```
+3. **RC 观察窗口与修复纪律（`main`-first + bugfix-only `cherry-pick`）**：
+   - `release/X.Y` 处于**严格功能冻结**，仅允许合入阻塞性 bugfix、性能回归修复与文档勘误，**严禁合入新特性**；
+   - 所有修复必须**先合入 `main`** 并通过 `just check` / `main` CI，再 `git cherry-pick -x <commit>` 到 `release/X.Y`（仅当 `main` 已重构删除对应路径时允许直接在 `release/X.Y` 修复并说明）；
+   - `ci.yml` 已配置 `push: branches: [main, "release/*"]`，`release/X.Y` 享受与 `main` 同等的全平台 CI（含 `ubuntu-latest` `--race` + Mach-O 交叉检查、`windows-latest`、`windows-11-arm`）；
+   - 如需发布 `0.22.0-rc.2`，在 `release/0.22` 完成修复与全量验证后，重复 `just release-prep 0.22.0-rc.2` → commit → `git tag 0.22.0-rc.2`。
+
+### A3. 推送分支与 Tag（单次授权后连续执行）
 > 若用户已明确指示发布本次预发布版本，则直接执行以下推送并继续 A4–A6；若仅为演练或用户未授权发布，则停在此处汇报 `git log -n 3 --oneline`、`git show <VER> --stat` 与 `just test-all` 结果后再推送。
 
 ```bash
+# beta.x：
 git push origin main
 git push origin <VER>
+
+# rc.1 / rc.x（推送发布分支、tag，以及已切至 X.(Y+1).0-dev 的 main）：
+git push origin release/0.22
+git push origin <VER>
+git push origin main
 ```
 
 ### A4. 监控 Release CI
@@ -92,35 +127,38 @@ gh attestation verify lin-<VER>-linux-x86_64.tar.gz --repo linlang-dev/lin
 
 ---
 
-## 四、轨道 B：正式发布标准流程（如 `0.22.0` / `0.22.1`）
+## 四、轨道 B：正式发布标准流程（如 `0.22.0` / `0.22.1`，从 `release/X.Y` 切出）
 
-### B1. 冻结与前置门禁
-- 确认工作区干净、当前分支为最新 `main`。
-- 确认 `main` 最新 commit CI 全绿（含 `ubuntu-latest`、`windows-latest`、`windows-11-arm`；如有近期 `macos.yml` Nightly 或本地 M6 真机复核，确认 Darwin 真机检查通过）。
-- 确认文档与生态已同步收口：
+### B1. 冻结与 RC 收敛前置门禁
+- 确认当前处于目标发布分支 **`release/X.Y`**（如 `release/0.22`）且工作区干净。
+- 确认 **RC 观察窗口收敛门槛已达标**：
+  - 前置 `rc.x` 经过完整观察窗口（关键场景、外部试用与跨平台抽测无未解决 P0/P1 阻塞缺陷）；
+  - `release/X.Y` 最新 commit 的 GitHub Actions CI 全绿（含 `ubuntu-latest` 全量 + `--race` + Mach-O 交叉验证、`windows-latest`、`windows-11-arm`；如有近期 `macos.yml` Nightly 或本地 M6 真机复核，确认 Darwin 真机检查通过）。
+- 确认文档与生态已同步收口（如在 `main` 补充则须已 `cherry-pick` 至 `release/X.Y`）：
   - `docs/spec.md` 与 `docs/spec.en.md`
   - `docs/roadmap.md` 与 `docs/caveats.md`
   - `editors/vscode/CHANGELOG.md`
-  - `site/`（Playground 示例、Guide 说明）
-- 运行全量验证并确认退出码为 `0`（0 失败、0 跳过）：
+  - `site/`（Playground 示例、Guide 说明，同步到 `main`）
+- 在 `release/X.Y` 运行全量验证并确认退出码为 `0`（0 失败、0 跳过）：
   ```bash
   just test-all
   ```
 
-### B2. 切版本并打 Tag（此时不动 `site/site.js`）
+### B2. 在 `release/X.Y` 切版本并打 Tag（此时不动 `site/site.js`）
 ```bash
-just release-prep <VER>          # 如 0.22.0（更新 compiler/lin.toml、workspace.lin、editors/vscode/package.json）
-just release-check <VER>         # 必须返回 OK [stable <VER>]（确认 site/site.js 仍在旧稳定版）
+git checkout release/0.22
+just release-prep 0.22.0         # 更新 compiler/lin.toml、workspace.lin、editors/vscode/package.json
+just release-check 0.22.0        # 必须返回 OK [stable 0.22.0]（确认 site/site.js 仍在旧稳定版）
 git add compiler/lin.toml compiler/manifest/workspace.lin editors/vscode/package.json
-git commit -m "chore(release): 发布 <VER>"
-git tag <VER>
+git commit -m "chore(release): 发布 0.22.0"
+git tag 0.22.0                   # 无 v 前缀，精确切在 release/0.22 上
 ```
 
 ### B3. `STOP` — 请求用户确认推送
-向用户汇报变更文件、`just test-all` 结果与 macOS 构建方式（真机/交叉）。得到明确同意后再执行：
+向用户汇报变更文件、`just test-all` 结果与 macOS 构建方式（交叉 / `with_macos` 真机）。得到明确同意后再执行：
 ```bash
-git push origin main
-git push origin <VER>
+git push origin release/0.22
+git push origin 0.22.0
 ```
 
 ### B4. 监控 Release CI
@@ -135,15 +173,16 @@ git push origin <VER>
   2. `.github/workflows/pages-on-release.yml` 自动在 `main` 上转发触发 `.github/workflows/pages.yml`（满足 `github-pages` 环境分支保护规则并防止回滚官网），拉取 `lin-docs-<VER>.tar.gz` 与 Spec 快照更新文档菜单；
   3. `.github/workflows/publish-vscode.yml` 校验 `SHA256SUMS.txt` 后发布 `lin-<VER>-vscode.vsix` 到 VS Code Marketplace 与 Open VSX。
 
-### B6. 发版后收尾（更新官网首页下载 + 进入下轮 `-dev`）
-确认 Release 已正式上线且产物可访问后：
+### B6. 发版后收尾（在 `main` 更新官网首页下载并维持 `X.(Y+1).0-dev`）
+确认 Release 已正式上线且产物可访问后，切回 **`main`**（`main` 通常已于 `rc.1` 时 bump 为 `X.(Y+1).0-dev`）：
 ```bash
-just release-post <NEXT_DEV> <VER>   # 例：0.22.0 后传 `0.23.0-dev 0.22.0`；0.22.1 补丁后传 `0.23.0-dev 0.22.1`
-just release-check                   # 必须返回 OK [dev (<NEXT_DEV>)]
+git checkout main
+just release-post 0.23.0-dev 0.22.0   # 同步更新 site/site.js 为 0.22.0，并确保 main 处于 0.23.0-dev
+just release-check                    # 必须返回 OK [dev (0.23.0-dev)]
 git add compiler/lin.toml compiler/manifest/workspace.lin site/site.js
-git commit -m "chore(release): 更新官网至 <VER> 并进入 <NEXT_DEV>"
+git commit -m "chore(release): 更新官网至 0.22.0 并进入 0.23.0-dev"
 ```
-**`STOP` — 请求用户确认推送** `git push origin main`，推送后确认 `pages.yml` 部署成功且官网首页下载链接已切到 `<VER>`。
+**`STOP` — 请求用户确认推送** `git push origin main`，推送后确认 `pages.yml` 部署成功且官网首页下载链接已切到 `0.22.0`。（注：`release/0.22` 分支保持已发布状态；后续如出 `0.22.1` 修补版，直接在 `release/0.22` 按 `main`-first `cherry-pick` 后走 B1–B6 即可。）
 
 ### B7. 发布后抽测
 - 验证 `install.sh` / `install.ps1` / `lin self update` 解析到 `<VER>`；
@@ -160,7 +199,7 @@ git commit -m "chore(release): 更新官网至 <VER> 并进入 <NEXT_DEV>"
   - 最新稳定线（`0.N.x`）：全面维护；
   - 上一稳定线（`0.(N-1).x`）：仅按需修复严重缺陷与安全问题；
   - 更早版本（`<= 0.(N-2).x`）：EOL，不再出补丁。
-- **按需建分支（Lazy Branching）**：平时不提前建 `release/*` 分支；只有 `main` 已进入下一 minor 且确需为旧线出补丁时，再从旧 tag 拉分支：
+- **按需建分支（Lazy Branching）**：若对应 `release/X.Y` 已在 `rc.1` 阶段创建则直接复用；仅当历史稳定线尚未建立分支且确需出补丁时，再从旧 tag 拉分支：
   ```bash
   git checkout -b release/0.21 0.21.3
   ```
