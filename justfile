@@ -162,6 +162,10 @@ build: stage0
 test *args="": _ensure-bin
     {{lin}} test {{args}}
 
+# T0 闪电快检（静态卫生 + 基础/核心/标准库与前端/IR 单元测试，跳过重型 backend/cli/e2e，目标 < 15s）
+test-fast: hygiene _ensure-bin
+    {{lin}} test tests core std compiler/syntax compiler/diag compiler/manifest compiler/ir
+
 # 运行基准测试（默认复用 .lin/bin/lin 并透传参数，如 `just bench compiler --format md`）
 bench *args="": _ensure-bin
     {{lin}} bench {{args}}
