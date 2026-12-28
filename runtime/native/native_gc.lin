@@ -586,6 +586,8 @@ fun GcWalkPinnedGlobals() {
 
 unsafe var gGcBlackAlloc: I64 = 0
 
+unsafe var gGcBlackGen: I64 = 0
+
 unsafe var gGcPhase: I64 = 0 // GC_IDLE or GC_CONCURRENT
 
 unsafe var gStwResumeEvent: ?*CVoid = .None
@@ -627,6 +629,10 @@ const NAT_LARGE_BUCKETS: I64 = 16
 
 const NAT_NUM_CLASSES: I64 = 25
 
+const NAT_LOCAL_ALLOC_FLUSH_BYTES: I64 = 524288
+
+const NAT_LOCAL_FREE_REFILL: I64 = 32
+
 const DESC_MODE_NOSCAN: I64 = 0
 const DESC_MODE_UNIFORM_MASK: I64 = 1
 const DESC_MODE_UNIFORM_DESC: I64 = 2
@@ -658,6 +664,8 @@ struct RtGcSpan {
 	pub freeCount: I64
 	pub bumpCursor: I64 // sequential bump index (< numElems for fresh spans)
 	pub allocCursor: I64 // bitmap word hint (0..7)
+	pub allocCache: U64 // free-bit cache for word `allocCursor` on reused spans
+	pub blackGen: I64 // equals gGcBlackGen when free slots are pre-marked black
 	pub descCap: I64
 	pub isFreeSpan: I64 // atomic release/acquire: 1 = free, 0 = active
 	pub sweepGen: I64
@@ -776,8 +784,8 @@ unsafe var gGcCpuHasBmi1: I64 = 0
 fun PopCountSwar64(vIn: U64) -> I64 {
 	var v = vIn - ((vIn >> (1 as U64)) & (0x5555555555555555 as U64))
 	v = (v & (0x3333333333333333 as U64)) + ((v >> (2 as U64)) & (0x3333333333333333 as U64))
-	v = (v + (v >> (4 as U64))) & (0x0F0F0F0F0F0F0F0F as U64)
-	(((v * (0x0101010101010101 as U64)) >> (56 as U64)) & (0xFF as U64)) as I64
+	v = v + (v >> (4 as U64)) & (0x0F0F0F0F0F0F0F0F as U64)
+	(((v * 0x0101010101010101 as U64) >> (56 as U64)) & (0xFF as U64)) as I64
 }
 
 @NoGC
@@ -799,7 +807,7 @@ fun __LinRtPopcnt64Raw(x: U64) -> I64 {
 
 @NoGC
 fun __LinRtTzcnt64Raw(x: U64) -> I64 {
-	PopCountSwar64(~x & (x - 1u64))
+	PopCountSwar64(~x & x - 1u64)
 }
 
 @NoGC
@@ -832,27 +840,37 @@ fun EnsureGcCpuFeatures() {
 }
 
 @NoGC
+@Cold
+@Inline(false)
+fun PopCountSwar64Cold(vIn: U64) -> I64 {
+	PopCountSwar64(vIn)
+}
+
+@NoGC
+@Cold
+@Inline(false)
+fun CtzSwar64Cold(vIn: U64) -> I64 {
+	PopCountSwar64(~vIn & vIn - 1u64)
+}
+
+@NoGC
 @Inline
 fun PopCountU64(vIn: U64) -> I64 {
-	if BuildTarget.ARCH == .AArch64 {
-		return __LinRtPopcnt64Raw(vIn)
+	if BuildTarget.ARCH == .AArch64 || (BuildTarget.ARCH == .X86_64 && unsafe gGcCpuHasPopcnt != 0) {
+		__LinRtPopcnt64Raw(vIn)
+	} else {
+		PopCountSwar64Cold(vIn)
 	}
-	if BuildTarget.ARCH == .X86_64 && unsafe gGcCpuHasPopcnt != 0 {
-		return __LinRtPopcnt64Raw(vIn)
-	}
-	PopCountSwar64(vIn)
 }
 
 @NoGC
 @Inline
 fun CtzU64(vIn: U64) -> I64 {
-	if BuildTarget.ARCH == .AArch64 {
-		return __LinRtTzcnt64Raw(vIn)
+	if BuildTarget.ARCH == .AArch64 || (BuildTarget.ARCH == .X86_64 && unsafe gGcCpuHasBmi1 != 0) {
+		__LinRtTzcnt64Raw(vIn)
+	} else {
+		CtzSwar64Cold(vIn)
 	}
-	if BuildTarget.ARCH == .X86_64 && unsafe gGcCpuHasBmi1 != 0 {
-		return __LinRtTzcnt64Raw(vIn)
-	}
-	PopCountSwar64(~vIn & (vIn - 1u64))
 }
 
 @NoGC
@@ -1028,7 +1046,11 @@ fun FreeMarkBufLocked(b: *RtMarkBuf) {
 fun MarkShardPushLocked(arr: *U8, esz: I64, start: I64, end: I64) {
 	unsafe {
 		if gMarkShardLen >= gMarkShardCap {
-			let ncap = if gMarkShardCap > 0 { gMarkShardCap * 2 } else { 64 }
+			let ncap = if gMarkShardCap > 0 {
+				gMarkShardCap * 2
+			} else {
+				64
+			}
 			let prev: ?*CVoid = match gMarkShards {
 				.Some(p) => .Some(p as *CVoid)
 				.None => .None
@@ -1044,7 +1066,12 @@ fun MarkShardPushLocked(arr: *U8, esz: I64, start: I64, end: I64) {
 			gMarkShardCap = ncap
 		}
 		if let .Some(sh) = gMarkShards {
-			sh[gMarkShardLen] = RtMarkShard{ arr: arr; esz: esz; start: start; end: end }
+			sh[gMarkShardLen] = RtMarkShard{
+				arr: arr
+				esz: esz
+				start: start
+				end: end
+			}
 			gMarkShardLen += 1
 		}
 	}
@@ -1163,7 +1190,11 @@ fun TraceList(raw: *CVoid) {
 					var startIdx: I64 = 0
 					var endIdx: I64 = len
 					if len > 4096 && gBgHelperCount > 0 && LinNatAtomicLoadI64(&gMarkWorkPhase) != 0 {
-						let shardSz = if len / 64 > 4096 { (len + 63) / 64 } else { 4096 }
+						let shardSz = if len / 64 > 4096 {
+							(len + 63) / 64
+						} else {
+							4096
+						}
 						endIdx = shardSz
 						RtLock(&gGcMarkLock, RANK_GC_MARK)
 						var s: I64 = shardSz
@@ -1179,7 +1210,12 @@ fun TraceList(raw: *CVoid) {
 						WakeSleepingMarkHelpers(gBgHelperCount)
 					}
 					var outBufOpt: ?*RtMarkBuf = .None
-					var pc = RtPageCache2{ p0: 0 as U64; s0: .None; p1: 0 as U64; s1: .None }
+					var pc = RtPageCache2{
+						p0: 0 as U64
+						s0: .None
+						p1: 0 as U64
+						s1: .None
+					}
 					var i: I64 = startIdx
 					for i < endIdx {
 						let child = *((arr + esz * i) as **CVoid)

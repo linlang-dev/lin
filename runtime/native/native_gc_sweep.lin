@@ -16,7 +16,17 @@ fun GcTraceEnabled() -> Bool {
 }
 
 @NoGC
-fun SweepSingleSpan(sp: *RtGcSpan, sg: I64, outBytes: *I64, outCount: *I64, freeBatch: **RtGcSpan, freeBatchLen: *I64) {
+fun SweepSingleSpan(
+	sp: *RtGcSpan,
+	sg: I64,
+	outBytes: *I64,
+	outCount: *I64,
+	freeBatch: **RtGcSpan,
+	freeBatchLen: *I64,
+	keepHeads: *?*RtGcSpan,
+	keepTails: *?*RtGcSpan,
+	keepMask: *U64,
+) {
 	unsafe {
 		// Paired with release-store of sweepGen -> isFreeSpan=0 in PrepareSpanForClass* / large alloc.
 		if LinNatAtomicLoadI64(&(*sp).isFreeSpan) != 0 {
@@ -48,19 +58,37 @@ fun SweepSingleSpan(sp: *RtGcSpan, sg: I64, outBytes: *I64, outCount: *I64, free
 			}
 			return
 		}
-		let nWords = ((*sp).numElems + 63) / 64
+		let ne = (*sp).numElems
+		let nWords = (ne + 63) >> 6
 		var w: I64 = 0
 		var liveInSpan: I64 = 0
+		var firstFreeW: I64 = -1
+		var firstFreeCache: U64 = 0 as U64
 		for w < nWords {
 			let kept = (*sp).allocBits[w] & (*sp).markBits[w]
 			(*sp).allocBits[w] = kept
 			(*sp).markBits[w] = 0 as U64
 			liveInSpan += PopCountU64(kept)
+			if firstFreeW < 0 {
+				let rem = ne - (w << 6)
+				let validMask = if rem >= 64 {
+					0xFFFFFFFFFFFFFFFF as U64
+				} else {
+					((1 as U64) << (rem as U64)) - 1 as U64
+				}
+				let avail = ~kept & validMask
+				if avail != 0 as U64 {
+					firstFreeW = w
+					firstFreeCache = avail
+				}
+			}
 			w += 1
 		}
-		(*sp).freeCount = (*sp).numElems - liveInSpan
-		(*sp).bumpCursor = if liveInSpan == 0 { 0 } else { (*sp).numElems }
-		(*sp).allocCursor = 0
+		(*sp).freeCount = ne - liveInSpan
+		(*sp).bumpCursor = if liveInSpan == 0 { 0 } else { ne }
+		(*sp).allocCursor = if firstFreeW >= 0 { firstFreeW } else { 0 }
+		(*sp).allocCache = firstFreeCache
+		(*sp).blackGen = 0
 		(*sp).classPrev = .None
 		(*sp).classNext = .None
 		(*sp).inClassList = false
@@ -73,9 +101,15 @@ fun SweepSingleSpan(sp: *RtGcSpan, sg: I64, outBytes: *I64, outCount: *I64, free
 			*freeBatchLen = fbLen + 1
 		} else {
 			if (*sp).freeCount > 0 {
-				RtLock(&gClassLocks[sc].lock, RANK_GC_CENTRAL)
-				ClassSpanPush(sp, sc)
-				RtUnlock(&gClassLocks[sc].lock)
+				(*sp).classNext = keepHeads[sc]
+				if let .Some(oldH) = keepHeads[sc] {
+					(*oldH).classPrev = .Some(sp)
+				} else {
+					keepTails[sc] = .Some(sp)
+				}
+				keepHeads[sc] = .Some(sp)
+				(*sp).inClassList = true
+				*keepMask = *keepMask | ((1 as U64) << (sc as U64))
 			}
 			*outCount += liveInSpan
 			*outBytes += liveInSpan * (*sp).elemSize
@@ -90,7 +124,11 @@ fun SweepBatch(maxSpans: I64) -> I64 {
 			return 0
 		}
 		var batch: Array[*RtGcSpan, 64] = Array.Zero()
-		let limit = if maxSpans > 0 && maxSpans <= 64 { maxSpans } else { 32 }
+		let limit = if maxSpans > 0 && maxSpans <= 64 {
+			maxSpans
+		} else {
+			32
+		}
 		var n: I64 = 0
 		var sg: I64 = 0
 		RtLock(&gGcHeapLock, RANK_GC_HEAP)
@@ -123,10 +161,38 @@ fun SweepBatch(maxSpans: I64) -> I64 {
 			var deltaCount: I64 = 0
 			var freeBatch: Array[*RtGcSpan, 64] = Array.Zero()
 			var freeBatchLen: I64 = 0
+			var keepHeads: Array[?*RtGcSpan, 50] = Array.Zero()
+			var keepTails: Array[?*RtGcSpan, 50] = Array.Zero()
+			var keepMask: U64 = 0 as U64
 			var i: I64 = 0
 			for i < n {
-				SweepSingleSpan(batch[i], sg, &deltaBytes, &deltaCount, freeBatch.AsPtr(), &freeBatchLen)
+				SweepSingleSpan(
+					batch[i],
+					sg,
+					&deltaBytes,
+					&deltaCount,
+					freeBatch.AsPtr(),
+					&freeBatchLen,
+					keepHeads.AsPtr(),
+					keepTails.AsPtr(),
+					&keepMask,
+				)
 				i += 1
+			}
+			for keepMask != 0 as U64 {
+				let sc = CtzU64(keepMask)
+				keepMask = keepMask & keepMask - 1 as U64
+				if let .Some(kh) = keepHeads[sc] {
+					if let .Some(kt) = keepTails[sc] {
+						RtLock(&gClassLocks[sc].lock, RANK_GC_CENTRAL)
+						(*kt).classNext = gClassSpans[sc]
+						if let .Some(oldHead) = gClassSpans[sc] {
+							(*oldHead).classPrev = .Some(kt)
+						}
+						gClassSpans[sc] = .Some(kh)
+						RtUnlock(&gClassLocks[sc].lock)
+					}
+				}
 			}
 			var shouldTrace = false
 			var finishedSweep = false
@@ -151,7 +217,7 @@ fun SweepBatch(maxSpans: I64) -> I64 {
 				gGcLiveBytes = (sweptBytes + gGcNewAllocBytes) as CSize
 				gGcLiveCount = (sweptCount + gGcNewAllocCount) as CSize
 				let pausePct = LinNatAtomicLoadI64(&gGcPausePct)
-				var nt = (sweptBytes * pausePct) / 100
+				var nt = sweptBytes * pausePct / 100
 				if nt < 4 * 1024 * 1024 {
 					nt = 4 * 1024 * 1024
 				}
@@ -208,7 +274,7 @@ fun SweepBatch(maxSpans: I64) -> I64 {
 			gGcLiveBytes = (sweptBytes + gGcNewAllocBytes) as CSize
 			gGcLiveCount = (sweptCount + gGcNewAllocCount) as CSize
 			let pausePct = LinNatAtomicLoadI64(&gGcPausePct)
-			var nt = (sweptBytes * pausePct) / 100
+			var nt = sweptBytes * pausePct / 100
 			if nt < 4 * 1024 * 1024 {
 				nt = 4 * 1024 * 1024
 			}
@@ -307,7 +373,11 @@ fun PrepareConcurrentSweepLocked() {
 		LinNatAtomicStoreI64(&gGcSweepGen, gGcSweepGen + 2)
 		RtLock(&gAllSpansLock, RANK_GC_ALL_SPANS)
 		gSweepCursor = gAllSpans
-		gSweepCursorEmpty = if let .None = gAllSpans { 1 } else { 0 }
+		gSweepCursorEmpty = if let .None = gAllSpans {
+			1
+		} else {
+			0
+		}
 		RtUnlock(&gAllSpansLock)
 		LinNatAtomicStoreI64(&gGcSweepActive, 1)
 		gGcCycleSeq += 1
@@ -588,8 +658,38 @@ fun StwStartConcurrentCb(regsPtr: *U64, startRbp: U64, startRetPc: U64) {
 		LinNatGcWalkCoros()
 		GcWalkPinnedGlobals()
 
-		// All mutators are stopped at STW#1: publish black-alloc + Hybrid Write Barrier together
-		// BEFORE clearing gStwRequested so every mutator resumes with both flags visible.
+		// All mutators are stopped at STW#1: pre-mark all free slots in active per-P localSpans
+		// so concurrent-phase allocations on P localSpans need zero per-object markBits CAS.
+		let curBGen = LinNatAtomicLoadI64(&gGcBlackGen) + 1
+		LinNatAtomicStoreI64(&gGcBlackGen, curBGen)
+		let np = LinNatAtomicLoadI64(&gActiveRunQs)
+		var pi: I64 = 0
+		for pi < np {
+			let p = SchedGetP(pi)
+			var lci: I64 = 0
+			for lci < 50 {
+				if let .Some(lsp) = (*p).localSpans[lci] {
+					let ne = (*lsp).numElems
+					let nWords = (ne + 63) >> 6
+					var w: I64 = 0
+					for w < nWords {
+						let rem = ne - (w << 6)
+						let validMask = if rem >= 64 {
+							0xFFFFFFFFFFFFFFFF as U64
+						} else {
+							((1 as U64) << (rem as U64)) - 1 as U64
+						}
+						(*lsp).markBits[w] = (*lsp).markBits[w] | (~(*lsp).allocBits[w] & validMask)
+						w += 1
+					}
+					(*lsp).blackGen = curBGen
+				}
+				lci += 1
+			}
+			pi += 1
+		}
+		// Publish black-alloc + Hybrid Write Barrier together BEFORE clearing gStwRequested
+		// so every mutator resumes with both flags visible.
 		LinNatAtomicStoreI64(&gGcBlackAlloc, 1)
 		SyncGcFlags()
 		LinNatAtomicStoreI64(&gStwRequested, 0)
