@@ -23,6 +23,10 @@ default:
 # 提交前终检与 CI 门禁：静态卫生检查 + 零外部工具链自举不动点校验（stage1 == stage2）+ stage2 全量测试
 check: hygiene bootstrap
 
+# 极速本地提交门禁：静态卫生 + 增量构建 + T0 快测（可追加定向包如 `just check-fast compiler/driver`；慢测按需设 `LIN_SLOW_TESTS=1`）
+check-fast *extra="": hygiene build
+    {{lin}} test tests core std compiler/syntax compiler/diag compiler/manifest compiler/ir {{extra}}
+
 # 静态卫生门禁：禁止源码/测试中硬编码本机或 worktree 绝对路径
 [windows]
 hygiene:
@@ -448,12 +452,13 @@ bump-stage0 mode="publish" tag="auto": bootstrap
     PY
     echo "Published {{lin_org}}/bootstrap@${tag} and updated justfile. Run 'just bootstrap' to verify clean stage0 download."
 
-# 分层全平台测试矩阵（Tier 1 宿主机全量 + Tier 2 沙箱 VM 全量 + Tier 3 跨架构 QEMU 核心 E2E + Tier 4 无宿主机交叉构建）
+# 分层全平台测试矩阵（默认启用 LIN_SLOW_TESTS=1；Tier 1 宿主机全量 + Tier 2 沙箱 VM 全量 + Tier 3 跨架构 QEMU 核心 E2E + Tier 4 无宿主机交叉构建）
 [windows]
 test-all: hygiene build
     $ErrorActionPreference = 'Stop'; \
     New-Item -ItemType Directory -Force -Path .lin\tmp, .lin\bin | Out-Null; \
     if (-not $env:LIN_VERIFY_IR) { $env:LIN_VERIFY_IR = '1' }; \
+    if (-not $env:LIN_SLOW_TESTS) { $env:LIN_SLOW_TESTS = '1' }; \
     Write-Output '=== [Tier 1a] Stage2 self-bootstrap + Linux/WASM32-none compiler builds (parallel) ==='; \
     $prevMaxProcs = $env:LIN_MAXPROCS; \
     if (-not $prevMaxProcs) { $env:LIN_MAXPROCS = '2' }; \
@@ -503,6 +508,7 @@ test-all: hygiene build
         'set -euo pipefail', \
         'export PATH="$HOME/.local/bin:$PATH"', \
         'export LIN_VERIFY_IR="${LIN_VERIFY_IR:-1}"', \
+        'export LIN_SLOW_TESTS="${LIN_SLOW_TESTS:-1}"', \
         ('cd "' + $wslDir + '"'), \
         'chmod +x .lin/bin/lin', \
         'run_pool() {', \
@@ -628,6 +634,7 @@ test-all: hygiene build
     set -euo pipefail
     export PATH="$HOME/.local/bin:$PATH"
     export LIN_VERIFY_IR="${LIN_VERIFY_IR:-1}"
+    export LIN_SLOW_TESTS="${LIN_SLOW_TESTS:-1}"
     mkdir -p .lin/tmp
     run_pool() {
     	local max_j="$1"; shift
