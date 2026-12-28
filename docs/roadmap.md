@@ -2,11 +2,26 @@
 
 本文件是 Lin 的唯一进度清单。**只维护阶段勾选与当前焦点，不写按提交堆积的过程日记。**
 
-当前阶段：**M1–M10 已全部收口（100% 自举、29 目标零外部工具链、4 架构 UEFI & 64 位裸机、跨 ABI 调用约定、原生 TLS 1.3），当前焦点转向 M11「AI-Native 工具链与生产级深化」**
+当前阶段：**M1–M11 已全部收口（100% 自举、29 目标零外部工具链、AI-Native 工具链与 `lin audit`/`lin fix`、2B `.lmod` 独立编译、`--strip`/`--split-debug`/Windows `.pdb`/`lin profile`、`--hot-update` V2），当前焦点转向 M12「高吞吐网络、密码学加速与系统生态底座」**
 
 ---
 
-## M11：AI-Native 工具链与生产级深化（当前焦点）
+## M12：高吞吐网络、密码学加速与系统生态底座（当前焦点）
+
+目标：补齐只能由 `std` 提供的底层通用积木（硬件密码学原语、泛型 TLS 流封装、受控原始句柄、Netpoller 协同批量 UDP 与动态库加载），为 QUIC、代理网关、插件宿主与高性能网络生态打牢底座。
+
+- [ ] **`std.crypto` 导出单块 `AesCipher`（AES-128/256）**：基于现有 `aes.lin` 硬件加速实现导出单块加解密接口，供上层 QUIC、CTR、CMAC 等协议直接复用，避免重写与丢失硬件加速
+- [ ] **`std.crypto` 高吞吐算法提速**：落地纯 Lin 4-way SIMD ChaCha20、4-block GHASH，并按实测瓶颈补齐 AES-NI / ARMv8 AES 寄存器驻留流水线，全面提升 `std.tls` / `std.http` 及安全生态吞吐
+- [ ] **`std.tls` 解耦底层流（薄壳泛型 `Stream[S]`）**：保持 TLS 1.3 握手与加密核心非泛型，仅将外层读写抽象为薄壳泛型 `Stream[S]`，支持 Unix Domain Socket、代理隧道与单测 mock 复用且不显著膨胀代码体积
+- [ ] **`std.net` 受控句柄逃生舱（`AsRawFd()` / `AsRawSocket()`）**：在保持 `SocketInner` 封装的前提下提供受控原始句柄访问，满足系统编程与第三方协议栈底层集成需求
+- [ ] **`std.net` 批量 UDP（`recvmmsg` / `sendmmsg`）与 `UDP_GSO` / `UDP_GRO`**：与运行时异步 Netpoller 非阻塞读写及唤醒机制协同封装跨平台批量收发 API（非 Linux 平台自动降级为循环收发）
+- [ ] **`std.ffi.DynamicLib`（`dlopen` / `LoadLibrary`）**：提供通用动态库加载与符号查找能力，明确仅支持 Windows / macOS / 动态链接 Linux，不适用于默认零 libc 静态 Linux 产物
+
+---
+
+## 已完成里程碑（M1–M11）
+
+### M11：AI-Native 工具链与生产级深化
 
 目标：破除新语言在 Coding Agent 中的冷启动与幻觉门槛，深化 `--opt speed` / `--opt size` 后端性能、大工程包级增量编译、可调试性与现代服务标准库能力。
 
@@ -16,7 +31,7 @@
 - [x] **模块级增量编译缓存与独立编译演进（2A → 2A+ → 2B）**：已完成 2B 终局模块级独立 DAG 编译（动态就绪队列 + `sem` 导出 AST 签名与依赖图 `.lgraph` 快路径），原生四架构（`x86_64`/`aarch64`/`riscv64`/`loongarch64`）输出 `.lmod` 可重定位目标码模块，`wasm32`/`js` 输出 `.lmir` IR 模块，全面接入 `lin build` / `lin test` / `lin bench`，并收口至全局内容寻址 CAS 缓存（`LIN_CACHE_DIR` / OS `lin-build/{mod,runtime,build,test,gen}` + OS Temp）
 - [x] **去项目内 `.lin/deps` 副本（直连全局只读包缓存）**：已完成全局内容寻址构建缓存（`LIN_CACHE_DIR` / OS `lin-build/{mod,runtime,build,test,gen}` + OS Temp）与多托管源隔离（`$LIN_HOME/cache/pkg/<host>/<owner>/<repo>/<rev>`），并改造 `manifest` / `lin.lock` / `lin tree` / `LSP` 依赖解析直接引用只读的 `$LIN_HOME/cache/pkg/...` 源码树，彻底消除项目目录下的 `.lin/deps/` 副本拷贝
 - [x] **泛型方法按调用点懒单态化（Lazy Generic Method Monomorphization）**：将 `def[T]` 泛型结构体/枚举方法从「随类型急切全量实例化」改为「按调用点（及 `dyn Trait` vtable 构造点）按需实例化」，减少编译耗时与裸机/WASM/JS 产物体积，并自然支持方法级 `where` 条件约束与递归返回类型（顺带消除 `Seq.Enumerate`/`Seq.ToSet` 编译器特判）
-- [x] **调试符号与性能剖析深化（PDB / DWARF / `--strip` & `lin profile`）**：已完成 `--strip` 与 `--split-debug` 外置调试符号拆分（PE64、ELF64 `.debug` + `.gnu_debuglink` CRC32 与 `ET_DYN`/`ET_EXEC`、Mach-O `.dSYM` + `Info.plist` + 确定性 `LC_UUID`）；补齐 Windows 原生 `.pdb` 伴随符号（MSF 7.0 + PDB Info + TPI/IPI + DBI + `S_PUB32`/GSI + C13 行号表 + 确定性 SHA-256 GUID）与 PE64 `RSDS` 调试目录（`--pdb` / `--split-debug`，支持交叉编译直出并通过系统 `dbghelp.dll` 验证）；深化 DWARF v4 复合/泛型/枚举/数组/指针类型 DIE、四架构 `DW_AT_frame_base`（`x64`/`arm64`/`rv64`/`la64`）与 ARM64 局部变量收集；新增统一 `lin profile` / `lin profile convert` 入口（CPU 采样 + GC 堆分配字节/对象统计、文本/folded/JSON 与纯 Lin `pprof` `.pb.gz` 导出）
+- [x] **调试符号与性能剖析深化（PDB / DWARF / `--strip` & `lin profile`）**：已完成 `--strip` 与 `--split-debug` 外置调试符号拆分（PE64、ELF64 `.debug` + `.gnu_debuglink` CRC32 与 `ET_DYN`/`ET_EXEC`、Mach-O `.dSYM` + `Info.plist` + 确定性 `LC_UUID`）；补齐 Windows 原生 `.pdb` 伴随符号（MSF 7.0 + PDB Info + TPI/IPI + DBI + `S_PUB32`/GSI + C13 行号表 + 确定性 SHA-256 GUID）与 PE64 `RSDS` 调试目录（`--pdb` / `--split-debug`，支持交叉编译直出并通过系统 `dbghelp.dll` 验证）；深化 DWARF v4 复合/泛型/枚举/数组/指针类型 DIE、四架构 `DW_AT_frame_base`（`x64`/`arm64`/`rv64`/`la64`）与四架构（`x64`/`arm64`/`rv64`/`la64`）局部变量收集；新增统一 `lin profile` / `lin profile convert` 入口（CPU 采样 + GC 堆分配字节/对象统计、文本/folded/JSON 与纯 Lin `pprof` `.pb.gz` 导出）
 - [x] **`--hot-update` 热更新生产化加固（V2 务实收敛版）**：已将全程序禁内联收窄为包/模块/`@HotUpdate`（及 `@file:HotUpdate`）白名单禁内联（消除 `std`/`core` 性能退化与体积膨胀）；六后端与 VM 补齐聚合体 `sret` 返回值支持（含 x64 小聚合体值返回、ARM64 `X8` stub `lin_hot_arm64_call_sret` 及 VM→AOT `sret`）；将全局引用计数升级为 Per-Worker Epoch RCU 与解释器回边安全点（解决持续流量下 `retiredStates` 回收饥饿与紧循环阻塞 `LoadPatch`）；`hot_vm` 改为密集数组查表 + 直传 `argsPtr` + 栈上 `Array[I64, 64]` 虚拟寄存器实现单次调用零堆分配（暂不做 DHE 跨模块污染图、四端自动机器码 Thunk 表与重写 256 指令字节码）
 - [x] **`std.process` 非阻塞子进程与 `std.net` Unix Domain Socket 补齐**：已为 `std.process.Command` 补齐 `Stdio`（`Inherit`/`Piped`/`Null`）、非阻塞 `Spawn() -> Child`（`Pid()` / `TryWait()` / `Kill()` / `Wait()` / `Close` 与 `ChildStdin`/`ChildStdout`/`ChildStderr` 管道），为 `std.net` 补齐异步 Netpoller 驱动的 Unix Domain Socket（`UnixListener` / `UnixStream`，`unlinkOnClose` 默认 `true`），并同步补齐 Linux `--no-libc` `kill`/`open` syscall 与 Windows IOCP `AcceptEx` 地址缓冲（288B）
 - [x] **现代服务标准库底座补齐**：`std.http` 补齐 SSE 流式读写（`SseReader`/`SseWriter`）、Keep-Alive `Client` 连接池、HTTP Upgrade/Hijack 钩子（`ResponseWriter.Hijack`）与原生 HTTPS 服务端（`ServerConfig.tlsConfig`）；`std.tls` 补齐动态读写超时（`SetReadTimeout`/`SetWriteTimeout`）与极简单证书 TLS 1.3 服务端（`AcceptWith`/`FromPem`，配套 `std.crypto` PKCS#8/SEC1/PKCS#1 私钥解析与 RFC 6979 P-256 / 盲化 RSA-PSS 签名）；`regex` / `log` / `WebSocket` / 高级 TLS 网关特性按库分层规范归属 `grove` 与社区生态
@@ -24,10 +39,6 @@
 - [x] **`std.serde` 后续收口（`Array[T, N]` 顶层编解码与 `gen.lin` 收简）**：`std/serde/impls.lin` 已补齐顶层 `def[T, N] Array[T, N]: Serialize/Deserialize where T: ...` 实现与二进制/JSON 顶层/嵌套/零长/路径错误单测，`compiler/tools/gen.lin` 已将普通 `Array[T, N]` 收简至 trait 委托（仅含 `^T` 元素的数组保留内联路径）
 - [x] **调度器 `sysmon` 延迟抢 `P`（Go 风格 `handoffp`）**：在现有显式 `runtime.Blocking` 基础上，为任意阻塞 `@Extern`/`CFunc`/跨 DLL FFI 调用增加无锁快路径状态标记与后台监控延迟抢 `P` 移交机制，防止低 `LIN_MAXPROCS` 下未显式包裹 `runtime.Blocking` 的阻塞 FFI 占满全部 `P` 导致协程饥饿
 - [x] **迁移 `NatIsBlockingExternSym` 至显式 `@Extern(..., blocking: true)`（并升级 `stage0` 至独立快照仓库）**：`runtime/` 已通过编译器硬防火墙与显式阻塞管理解耦，`std/` 全部阻塞 `@Extern` 声明已显式标注 `blocking: true`，后端 `NatIsBlockingExternSym` 隐式符号白名单已彻底移除
-
----
-
-## 已完成里程碑（M1–M10）
 
 ### M10：底层能力深化、架构收口与原生密码学
 
