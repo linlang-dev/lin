@@ -39,11 +39,13 @@
 
 ### A1. 前置门禁检查
 - 确认工作区干净（`git status -s` 为空），当前分支为最新 `main`。
-- 确认 `main` 最新 commit 的 GitHub Actions CI 全绿（含 `ubuntu-latest`、`windows-latest`、`windows-11-arm`）。
-- 运行全量跨平台验证并确认退出码为 `0`（0 失败、0 跳过）：
-  ```bash
-  just test-all
-  ```
+- 确认 `main` 最新 commit 的 GitHub Actions CI 全绿（含 `ubuntu-latest`、`windows-latest`、`windows-11-arm`；`macos.yml` 为每日 Nightly / `workflow_dispatch` 非阻断巡检）。
+- 运行跨平台验证并确认退出码为 `0`（0 失败、0 跳过）：
+  - **`rc` 候选版（或跨平台/后端大改后的首个 `beta`）**：必须运行完整全量验证：
+    ```bash
+    just test-all
+    ```
+  - **连续同日 `beta.x` 小步修补**：在近期已跑通全量 `just test-all` 的前提下，可运行全量 `just check` + `just test-all` 中受影响的 Tier，并在 Release Notes 中如实注明验证范围。
 - 核对 `docs/roadmap.md`、`docs/caveats.md` 与本次重点试用特性说明。
 
 ### A2. 切版本 + 打 Tag + 立刻切回 `-dev`
@@ -73,7 +75,7 @@ git push origin <VER>
 ### A4. 监控 Release CI
 监控 `release.yml` 运行结果，确认全部成功：
 - `preflight` 校验 `<VER>` 一致且输出 `is_prerelease=true`；
-- 7 平台编译器、`.vsix`、`lin-docs-<VER>.tar.gz`、`SHA256SUMS.txt` 齐全；
+- 7 平台编译器（`aarch64-macos` 默认使用 Ubuntu 产出的确定性 `macos-cross` 交叉产物；如需云端真机构建，可在 `workflow_dispatch` 手动开启 `with_macos=true`）、`.vsix`、`lin-docs-<VER>.tar.gz`、`SHA256SUMS.txt` 齐全；
 - `actions/attest-build-provenance@v4` 完成 SLSA 构建来源证明签发；
 - 已创建 **Draft + Pre-release**。
 
@@ -94,7 +96,7 @@ gh attestation verify lin-<VER>-linux-x86_64.tar.gz --repo linlang-dev/lin
 
 ### B1. 冻结与前置门禁
 - 确认工作区干净、当前分支为最新 `main`。
-- 确认 `main` 最新 commit CI 全绿（含 `windows-11-arm`；如 macOS 自托管 runner 在线，确认真机检查通过）。
+- 确认 `main` 最新 commit CI 全绿（含 `ubuntu-latest`、`windows-latest`、`windows-11-arm`；如有近期 `macos.yml` Nightly 或本地 M6 真机复核，确认 Darwin 真机检查通过）。
 - 确认文档与生态已同步收口：
   - `docs/spec.md` 与 `docs/spec.en.md`
   - `docs/roadmap.md` 与 `docs/caveats.md`
@@ -199,5 +201,5 @@ git commit -m "chore(release): 更新官网至 <VER> 并进入 <NEXT_DEV>"
 | 已推送 tag 的 `release.yml` 因网络/Runner 抖动失败 | 直接在 Actions 重跑失败 job（`publish` 会按 API ID 识别已有 Draft 并安全更新/重建） | 禁止删除重推 tag |
 | 已推送 tag 的代码存在真实缺陷 | 在 `main` 修复并验证后，**递增版本号**（`beta.2` / `rc.2` / `0.x.1`）重新走流程 | 禁止强推覆盖已推送 tag |
 | `publish-vscode.yml` 因 Token 过期失败 | 更新 `VSCE_PAT` / `OVSX_TOKEN` 后运行 `gh workflow run publish-vscode.yml -f tag=<VER>` | 禁止手动拿未校验本地 `.vsix` 乱发 |
-| macOS 自托管 Runner 离线 | 无需人工干预，`release.yml` 自动回退至 Ubuntu 交叉构建的 `lin-<VER>-macos-aarch64.tar.gz` | 禁止在 Release Notes 中虚称“macOS 真机已验证” |
+| macOS 云端构建策略 | `release.yml` 默认采用 Ubuntu 产出的确定性 `macos-cross`（本地 M6 已预检真机，保留 `workflow_dispatch` `with_macos=true` 按需触发真机） | 禁止在 Release Notes 中虚称未实际运行的“云端 macOS 真机已验证” |
 | 官网下载按钮 404 | 检查 `site/site.js` 是否被提前改动；回退至上一个已 Publish 的稳定版本号 | — |

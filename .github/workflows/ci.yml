@@ -1,31 +1,35 @@
 name: CI
 run-name: >-
-  ${{ github.event_name == 'pull_request' && format('PR #{0} · {1}', github.event.number, github.sha) || '' }}
+  ${{ github.event_name == 'pull_request' && format('PR #{0} · {1}', github.event.number, github.sha) || format('CI · {0}', github.ref_name) }}
 
 on:
   push:
     branches: [main, "release/*"]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
-  start-macos:
-    if: github.event_name != 'pull_request'
-    permissions:
-      actions: write
-    uses: ./.github/workflows/macos-control.yml
-    with:
-      dispatch: true
-
   check:
     name: Check (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    if: ${{ github.event_name != 'pull_request' || matrix.run_on_pr }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, windows-11-arm]
+        include:
+          - os: ubuntu-latest
+            run_on_pr: true
+          - os: windows-latest
+            run_on_pr: true
+          - os: windows-11-arm
+            run_on_pr: false
 
     steps:
       - uses: actions/checkout@v7
@@ -58,12 +62,93 @@ jobs:
       - name: Install just
         uses: extractions/setup-just@v4
 
+      - name: Cache stage0 bootstrap
+        uses: actions/cache@v4
+        with:
+          path: .lin/bootstrap
+          key: ${{ runner.os }}-${{ runner.arch }}-stage0-${{ hashFiles('justfile') }}
+
       - name: Check version source consistency
         if: matrix.os == 'ubuntu-latest'
         run: just release-check
 
+      - name: Run just hygiene (PR fast path)
+        if: matrix.os == 'windows-latest' && github.event_name == 'pull_request'
+        run: just hygiene
+
+      - name: Run just build test (PR fast path)
+        if: matrix.os == 'windows-latest' && github.event_name == 'pull_request'
+        run: just build test
+
       - name: Run just check
+        if: matrix.os != 'windows-latest' || github.event_name != 'pull_request'
         run: just check
+
+      - name: Verify Darwin Mach-O cross-builds (aarch64-macos & aarch64-ios)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          set -euo pipefail
+          mkdir -p .lin/tmp
+          cat << 'EOF' > .lin/tmp/darwin_smoke.lin
+          import std.net
+          import std.tls
+          import std.http
+          import std.crypto
+          import std.time
+
+          @ThreadLocal
+          unsafe var gTlsCounter: I64 = 7
+
+          pub fun Main() -> I64 {
+          	let t = spawn {
+          		_ = net.Resolve("localhost")
+          		_ = tls.LoadSystemRoots()
+          		_ = http.ParseUrl("https://example.com")
+          		_ = crypto.Sha256(b"lin-darwin-smoke")
+          		_ = time.NowNanos()
+          		1
+          	}
+          	unsafe {
+          		gTlsCounter += t.Join()
+          		gTlsCounter
+          	}
+          }
+          EOF
+          ./.lin/bin/lin-native-stage2 build --target aarch64-macos compiler -o .lin/tmp/lin-macos-arm64
+          ./.lin/bin/lin-native-stage2 build --target aarch64-macos .lin/tmp/darwin_smoke.lin -o .lin/tmp/darwin_smoke
+          ./.lin/bin/lin-native-stage2 build --target aarch64-ios examples/mobile_lib -o .lin/tmp/libmobile_ios.dylib
+          ./.lin/bin/lin-native-stage2 build --target aarch64-iossim examples/mobile_lib -o .lin/tmp/libmobile_iossim.dylib
+          ./.lin/bin/lin-native-stage2 build --target aarch64-macos --static examples/mobile_lib -o .lin/tmp/libmobile_macos.a
+          file .lin/tmp/lin-macos-arm64 | grep -q "Mach-O 64-bit"
+          file .lin/tmp/darwin_smoke | grep -q "Mach-O 64-bit"
+          file .lin/tmp/libmobile_ios.dylib | grep -q "Mach-O 64-bit"
+          python3 - <<'PY'
+          import struct
+
+          def check_macho(path, expected_filetype):
+              with open(path, 'rb') as fp:
+                  data = fp.read()
+              magic, cputype, _, filetype, ncmds, _, _, _ = struct.unpack_from('<8I', data, 0)
+              assert magic == 0xFEEDFACF, f'{path}: bad magic {hex(magic)}'
+              assert cputype == 0x0100000C, f'{path}: bad cputype {hex(cputype)}'
+              assert filetype == expected_filetype, f'{path}: expected filetype {expected_filetype}, got {filetype}'
+              assert ncmds > 0, f'{path}: empty load commands'
+              return data
+
+          d_comp = check_macho('.lin/tmp/lin-macos-arm64', 2)
+          assert b'_kqueue' in d_comp and b'_kevent' in d_comp, 'lin-macos-arm64 missing kqueue symbols'
+          d_smoke = check_macho('.lin/tmp/darwin_smoke', 2)
+          assert b'_kqueue' in d_smoke and b'_kevent' in d_smoke, 'darwin_smoke missing kqueue symbols'
+          assert b'_pthread_getspecific' in d_smoke, 'darwin_smoke missing Darwin TLS lookup symbol'
+          d_ios = check_macho('.lin/tmp/libmobile_ios.dylib', 6)
+          assert b'_lin_mobile_add' in d_ios and b'_lin_mobile_platform' in d_ios, 'libmobile_ios.dylib missing exports'
+          d_sim = check_macho('.lin/tmp/libmobile_iossim.dylib', 6)
+          assert b'_lin_mobile_add' in d_sim, 'libmobile_iossim.dylib missing export'
+          with open('.lin/tmp/libmobile_macos.a', 'rb') as fp:
+              ar = fp.read()
+          assert ar.startswith(b'!<arch>\n') and b'_lin_mobile_add' in ar, 'libmobile_macos.a invalid archive'
+          print('Darwin Mach-O cross-checks OK')
+          PY
 
       - name: Verify Android & OHOS .so, static .a, and zero-libc Linux binaries
         if: matrix.os == 'ubuntu-latest'
@@ -133,28 +218,3 @@ jobs:
           ./.lin/bin/lin-native-stage2 targets | grep -q "js-none"
           ./.lin/bin/lin-native-stage2 test --target wasm32-wasi tests core std
           ./.lin/bin/lin-native-stage2 test --target js tests core std
-
-  macos:
-    name: Check macOS result
-    needs: [check, start-macos]
-    if: >-
-      ${{ !cancelled() && needs.check.result == 'success' &&
-      (github.event_name == 'pull_request' || needs.start-macos.result == 'success') }}
-    permissions:
-      actions: write
-    uses: ./.github/workflows/macos-control.yml
-    with:
-      run-id: ${{ needs.start-macos.outputs.run-id }}
-
-  cancel-macos:
-    name: Cancel macOS on failure
-    needs: [check, start-macos]
-    if: >-
-      ${{ always() && github.event_name != 'pull_request' &&
-      needs.start-macos.result == 'success' && needs.check.result != 'success' }}
-    permissions:
-      actions: write
-    uses: ./.github/workflows/macos-control.yml
-    with:
-      cancel-only: true
-      run-id: ${{ needs.start-macos.outputs.run-id }}
