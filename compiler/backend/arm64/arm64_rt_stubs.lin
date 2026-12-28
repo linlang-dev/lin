@@ -249,17 +249,294 @@ def Arm64Linker {
 		self.assem.Ret()
 	}
 
-	/// Emits ARM64 multi-block crypto stubs on demand only when referenced by emitted relocations.
+	fun EmitArm64Align16(var self) {
+		for (self.assem.Pos() & 15) != 0 {
+			self.assem.Nop()
+		}
+	}
+
+	fun EmitGhashKaratsubaReduce(var self, vOut: I64) {
+		// Combines Karatsuba accumulators (vLo=V27, vHi=V28, vMid=V29) and reduces mod poly (V16) into vOut.
+		self.assem.NeonOp3(0x6E201C00, 29, 29, 27) // EOR V29, V29, V27
+		self.assem.NeonOp3(0x6E201C00, 29, 29, 28) // EOR V29, V29, V28
+		self.assem.NeonOp3(0x6E004000, 3, 30, 29) // EXT V3, V30, V29, #8
+		self.assem.NeonOp3(0x6E004000, 4, 29, 30) // EXT V4, V29, V30, #8
+		self.assem.NeonOp3(0x6E201C00, 27, 27, 3) // EOR V27, V27, V3 -> (p0, p1)
+		self.assem.NeonOp3(0x6E201C00, 28, 28, 4) // EOR V28, V28, V4 -> (p2, p3)
+		self.assem.NeonOp3(0x0EE0E000, 3, 27, 16) // PMULL V3, V27, V16
+		self.assem.NeonOp3(0x6E004000, 4, 27, 27) // EXT V4, V27, V27, #8
+		self.assem.NeonOp3(0x6E201C00, 4, 4, 3) // EOR V4, V4, V3
+		self.assem.NeonOp3(0x0EE0E000, 5, 4, 16) // PMULL V5, V4, V16
+		self.assem.NeonOp3(0x6E004000, 3, 4, 4) // EXT V3, V4, V4, #8
+		self.assem.NeonOp3(0x6E201C00, 28, 28, 3) // EOR V28, V28, V3
+		self.assem.NeonOp3(0x6E201C00, vOut, 28, 5) // EOR vOut, V28, V5
+	}
+
+	fun EmitGhashMul1(var self, vA: I64, vH: I64, vHxor: I64, vOut: I64) {
+		self.assem.NeonOp3(0x0EE0E000, 27, vA, vH) // PMULL V27, vA, vH
+		self.assem.NeonOp3(0x4EE0E000, 28, vA, vH) // PMULL2 V28, vA, vH
+		self.assem.NeonOp3(0x6E004000, 6, vA, vA) // EXT V6, vA, vA, #8
+		self.assem.NeonOp3(0x6E201C00, 6, 6, vA) // EOR V6, V6, vA
+		self.assem.NeonOp3(0x0EE0E000, 29, 6, vHxor) // PMULL V29, V6, vHxor
+		self.EmitGhashKaratsubaReduce(vOut)
+	}
+
+	fun EmitGhashXorKey(var self, vDst: I64, vSrc: I64) {
+		self.assem.NeonOp3(0x6E004000, vDst, vSrc, vSrc) // EXT vDst, vSrc, vSrc, #8
+		self.assem.NeonOp3(0x6E201C00, vDst, vDst, vSrc) // EOR vDst, vDst, vSrc
+	}
+
+	fun EmitGhashTermAccum(var self, vB: I64, vH: I64, vHxor: I64) {
+		self.assem.NeonOp3(0x0EE0E000, 3, vB, vH) // PMULL V3, vB, vH
+		self.assem.NeonOp3(0x4EE0E000, 4, vB, vH) // PMULL2 V4, vB, vH
+		self.assem.NeonOp3(0x6E004000, 6, vB, vB) // EXT V6, vB, vB, #8
+		self.assem.NeonOp3(0x6E201C00, 6, 6, vB) // EOR V6, V6, vB
+		self.assem.NeonOp3(0x0EE0E000, 5, 6, vHxor) // PMULL V5, V6, vHxor
+		self.assem.NeonOp3(0x6E201C00, 27, 27, 3) // EOR V27, V27, V3
+		self.assem.NeonOp3(0x6E201C00, 28, 28, 4) // EOR V28, V28, V4
+		self.assem.NeonOp3(0x6E201C00, 29, 29, 5) // EOR V29, V29, V5
+	}
+
+	/// Emits the register-resident 4-block + 1-block ARMv8 AES-CTR body for `rounds` (10 or 14).
+	/// Returns the `CBZ X5` placeholder that jumps to the shared counter writeback epilogue when tail == 0.
+	fun EmitArm64AesCtrVariant(var self, rounds: I64) -> I64 {
+		let lastAesKey = 16 + rounds - 1
+		let finalXorKey = 16 + rounds
+		self.assem.LdrQ(31, ARM64_X2) // V31 = ctr[0..15]
+		self.assem.Emit32(0xB9400C00 | (ARM64_X2 << 5) | ARM64_X9) // LDR W9, [X2, #12]
+		self.assem.Emit32(0x5AC00800 | (ARM64_X9 << 5) | ARM64_X9) // REV W9, W9
+		var rkIdx = 0
+		for rkIdx <= rounds {
+			self.assem.LdrQOff(16 + rkIdx, ARM64_X0, rkIdx * 16)
+			rkIdx += 1
+		}
+
+		// 4-block interleaved pipeline (strictly adjacent AESE+AESMC pairs for Apple Silicon fusion)
+		self.assem.CmpImm(ARM64_X5, 4)
+		let pTail = self.assem.BCondPlaceholder(ARM64_COND_LT)
+		self.EmitArm64Align16()
+		let loop4 = self.assem.Pos()
+		var b = 0
+		for b < 4 {
+			self.assem.NeonOp3(0x4EA01C00, b, 31, 31) // MOV Vb.16B, V31.16B
+			self.assem.Emit32(0x5AC00800 | (ARM64_X9 << 5) | ARM64_X10) // REV W10, W9
+			self.assem.NeonOp2(0x4E1C1C00, b, ARM64_X10) // INS Vb.S[3], W10
+			self.assem.Emit32(0x11000400 | (ARM64_X9 << 5) | ARM64_X9) // ADD W9, W9, #1
+			b += 1
+		}
+		var r = 0
+		for r < rounds - 1 {
+			b = 0
+			for b < 4 {
+				self.assem.NeonOp2(0x4E284800, b, 16 + r) // AESE Vb, V(16+r)
+				self.assem.NeonOp2(0x4E286800, b, b) // AESMC Vb, Vb
+				b += 1
+			}
+			r += 1
+		}
+		b = 0
+		for b < 4 {
+			self.assem.NeonOp2(0x4E284800, b, lastAesKey) // AESE Vb, V(16+rounds-1)
+			self.assem.NeonOp3(0x6E201C00, b, b, finalXorKey) // EOR Vb, Vb, V(16+rounds)
+			b += 1
+		}
+		self.assem.NeonOp2(0x4CDF2000, 4, ARM64_X3) // LD1 {V4..V7}.16B, [X3], #64
+		b = 0
+		for b < 4 {
+			self.assem.NeonOp3(0x6E201C00, b, b, 4 + b) // EOR Vb, Vb, V(4+b)
+			b += 1
+		}
+		self.assem.NeonOp2(0x4C9F2000, 0, ARM64_X4) // ST1 {V0..V3}.16B, [X4], #64
+		self.assem.SubImm(ARM64_X5, ARM64_X5, 4)
+		self.assem.CmpImm(ARM64_X5, 4)
+		let pLoop4 = self.assem.BCondPlaceholder(ARM64_COND_GE)
+		self.assem.PatchBCond(pLoop4, ARM64_COND_GE, loop4)
+
+		// 1-block tail loop (0..3 blocks)
+		self.assem.PatchBCond(pTail, ARM64_COND_LT, self.assem.Pos())
+		let pSkipTail = self.assem.Cbz64Placeholder(ARM64_X5)
+		let loop1 = self.assem.Pos()
+		self.assem.NeonOp3(0x4EA01C00, 0, 31, 31) // MOV V0.16B, V31.16B
+		self.assem.Emit32(0x5AC00800 | (ARM64_X9 << 5) | ARM64_X10) // REV W10, W9
+		self.assem.NeonOp2(0x4E1C1C00, 0, ARM64_X10) // INS V0.S[3], W10
+		self.assem.Emit32(0x11000400 | (ARM64_X9 << 5) | ARM64_X9) // ADD W9, W9, #1
+		r = 0
+		for r < rounds - 1 {
+			self.assem.NeonOp2(0x4E284800, 0, 16 + r) // AESE V0, V(16+r)
+			self.assem.NeonOp2(0x4E286800, 0, 0) // AESMC V0, V0
+			r += 1
+		}
+		self.assem.NeonOp2(0x4E284800, 0, lastAesKey) // AESE V0, V(16+rounds-1)
+		self.assem.NeonOp3(0x6E201C00, 0, 0, finalXorKey) // EOR V0, V0, V(16+rounds)
+		self.assem.NeonOp2(0x4CDF7000, 4, ARM64_X3) // LD1 {V4}.16B, [X3], #16
+		self.assem.NeonOp3(0x6E201C00, 0, 0, 4) // EOR V0, V0, V4
+		self.assem.NeonOp2(0x4C9F7000, 0, ARM64_X4) // ST1 {V0}.16B, [X4], #16
+		self.assem.Emit32(0xF1000400 | (ARM64_X5 << 5) | ARM64_X5) // SUBS X5, X5, #1
+		let pLoop1 = self.assem.BCondPlaceholder(ARM64_COND_NE)
+		self.assem.PatchBCond(pLoop1, ARM64_COND_NE, loop1)
+		pSkipTail
+	}
+
+	/// Emits `lin_cpu_aes_ctr_blocks_arm64(rk: X0, rounds: X1, ctr: X2, src: X3, dst: X4, blockCount: X5)` on demand.
+	/// Pure leaf function using only AAPCS64 caller-saved registers (V0..V7, V16..V31, X9..X10; zero stack frame).
+	fun EmitArm64AesCtrBlocksStub(var self) {
+		if self.definedSyms.Has("lin_cpu_aes_ctr_blocks_arm64") {
+			return
+		}
+		self.EmitArm64Align16()
+		self.fnAddrs.Set("lin_cpu_aes_ctr_blocks_arm64", self.assem.Pos())
+		self.definedSyms.Add("lin_cpu_aes_ctr_blocks_arm64")
+
+		self.assem.CmpImm(ARM64_X5, 0)
+		let pDoneEmpty = self.assem.BCondPlaceholder(ARM64_COND_LE)
+		self.assem.CmpImm(ARM64_X1, 10)
+		let pAes128 = self.assem.BCondPlaceholder(ARM64_COND_EQ)
+		self.assem.CmpImm(ARM64_X1, 14)
+		let pDoneBadRounds = self.assem.BCondPlaceholder(ARM64_COND_NE)
+
+		// AES-256 (14 rounds, K0..K14 in V16..V30)
+		let pFinish256 = self.EmitArm64AesCtrVariant(14)
+		let pJumpFinish = self.assem.BRelPlaceholder()
+
+		// AES-128 (10 rounds, K0..K10 in V16..V26)
+		self.assem.PatchBCond(pAes128, ARM64_COND_EQ, self.assem.Pos())
+		let pFinish128 = self.EmitArm64AesCtrVariant(10)
+
+		// Write updated big-endian 32-bit counter back to ctr[12..15]
+		let finishPos = self.assem.Pos()
+		self.assem.PatchCbz64(pFinish256, ARM64_X5, finishPos)
+		self.assem.PatchBRel(pJumpFinish, finishPos)
+		self.assem.PatchCbz64(pFinish128, ARM64_X5, finishPos)
+		self.assem.Emit32(0x5AC00800 | (ARM64_X9 << 5) | ARM64_X10) // REV W10, W9
+		self.assem.Str32Off(ARM64_X10, ARM64_X2, 12) // STR W10, [X2, #12]
+
+		let donePos = self.assem.Pos()
+		self.assem.PatchBCond(pDoneEmpty, ARM64_COND_LE, donePos)
+		self.assem.PatchBCond(pDoneBadRounds, ARM64_COND_NE, donePos)
+		self.assem.Ret()
+	}
+
+	/// Emits `lin_cpu_ghash_blocks_arm64(yHiPtr: X0, yLoPtr: X1, hHi: X2, hLo: X3, data: X4, blockCount: X5)` on demand.
+	/// Register-resident 4-block aggregated Karatsuba GHASH with PMULL/PMULL2 and 7-instruction
+	/// reflected reduction modulo x^128 + x^127 + x^126 + x^121 + 1 (poly = 0xC200000000000000).
+	/// Pure leaf function using only AAPCS64 caller-saved registers (V0..V7, V16..V30, X9..X10; zero stack frame).
+	fun EmitArm64GhashBlocksStub(var self) {
+		if self.definedSyms.Has("lin_cpu_ghash_blocks_arm64") {
+			return
+		}
+		self.EmitArm64Align16()
+		self.fnAddrs.Set("lin_cpu_ghash_blocks_arm64", self.assem.Pos())
+		self.definedSyms.Add("lin_cpu_ghash_blocks_arm64")
+
+		self.assem.CmpImm(ARM64_X5, 0)
+		let pDone = self.assem.BCondPlaceholder(ARM64_COND_LE)
+
+		// Load Y = (D0=yLo, D1=yHi) into V0, H1 = (D0=hLo, D1=hHi) into V1, H1_xor into V2
+		self.assem.Ldr64(ARM64_X9, ARM64_X1)
+		self.assem.Ldr64(ARM64_X10, ARM64_X0)
+		self.assem.FmovGprToD(0, ARM64_X9)
+		self.assem.NeonOp2(0x4E181C00, 0, ARM64_X10) // INS V0.D[1], X10
+		self.assem.FmovGprToD(1, ARM64_X3)
+		self.assem.NeonOp2(0x4E181C00, 1, ARM64_X2) // INS V1.D[1], X2
+		self.EmitGhashXorKey(2, 1)
+
+		// V16 = poly (0xC200000000000000 in D[0]), V30 = 0
+		self.assem.MovImm64(ARM64_X9, 0xC200000000000000u64 as I64)
+		self.assem.FmovGprToD(16, ARM64_X9)
+		self.assem.NeonOp3(0x6E201C00, 30, 30, 30) // EOR V30.16B, V30.16B, V30.16B
+
+		self.assem.CmpImm(ARM64_X5, 4)
+		let pSkip4 = self.assem.BCondPlaceholder(ARM64_COND_LT)
+
+		// Precompute H2 (V17/V18), H3 (V19/V20), H4 (V21/V22)
+		self.EmitGhashMul1(1, 1, 2, 17)
+		self.EmitGhashXorKey(18, 17)
+		self.EmitGhashMul1(17, 1, 2, 19)
+		self.EmitGhashXorKey(20, 19)
+		self.EmitGhashMul1(19, 1, 2, 21)
+		self.EmitGhashXorKey(22, 21)
+
+		// 4-block aggregated Karatsuba loop: Y' = (Y^B0)*H4 ^ B1*H3 ^ B2*H2 ^ B3*H1
+		self.EmitArm64Align16()
+		let loop4 = self.assem.Pos()
+		self.assem.NeonOp2(0x4CDF2000, 23, ARM64_X4) // LD1 {V23..V26}.16B, [X4], #64
+		var bi = 0
+		for bi < 4 {
+			let vr = 23 + bi
+			self.assem.NeonOp2(0x4E200800, vr, vr) // REV64 Vr.16B, Vr.16B
+			self.assem.NeonOp3(0x6E004000, vr, vr, vr) // EXT Vr, Vr, Vr, #8
+			bi += 1
+		}
+		self.assem.NeonOp3(0x6E201C00, 23, 23, 0) // EOR V23, V23, V0 (B0 ^= Y)
+
+		// Term 0: B0 * H4 -> init V27/V28/V29
+		self.assem.NeonOp3(0x0EE0E000, 27, 23, 21) // PMULL V27, V23, V21
+		self.assem.NeonOp3(0x4EE0E000, 28, 23, 21) // PMULL2 V28, V23, V21
+		self.assem.NeonOp3(0x6E004000, 6, 23, 23) // EXT V6, V23, V23, #8
+		self.assem.NeonOp3(0x6E201C00, 6, 6, 23) // EOR V6, V6, V23
+		self.assem.NeonOp3(0x0EE0E000, 29, 6, 22) // PMULL V29, V6, V22
+
+		// Terms 1..3: B1*H3 ^ B2*H2 ^ B3*H1 -> XOR into V27/V28/V29
+		self.EmitGhashTermAccum(24, 19, 20)
+		self.EmitGhashTermAccum(25, 17, 18)
+		self.EmitGhashTermAccum(26, 1, 2)
+
+		// Single reduction per 64 bytes -> V0
+		self.EmitGhashKaratsubaReduce(0)
+		self.assem.SubImm(ARM64_X5, ARM64_X5, 4)
+		self.assem.CmpImm(ARM64_X5, 4)
+		let pLoop4 = self.assem.BCondPlaceholder(ARM64_COND_GE)
+		self.assem.PatchBCond(pLoop4, ARM64_COND_GE, loop4)
+
+		// 1-block tail loop (0..3 blocks)
+		self.assem.PatchBCond(pSkip4, ARM64_COND_LT, self.assem.Pos())
+		let pStore = self.assem.Cbz64Placeholder(ARM64_X5)
+		let loop1 = self.assem.Pos()
+		self.assem.NeonOp2(0x4CDF7000, 23, ARM64_X4) // LD1 {V23}.16B, [X4], #16
+		self.assem.NeonOp2(0x4E200800, 23, 23) // REV64 V23.16B, V23.16B
+		self.assem.NeonOp3(0x6E004000, 23, 23, 23) // EXT V23, V23, V23, #8
+		self.assem.NeonOp3(0x6E201C00, 23, 23, 0) // EOR V23, V23, V0
+		self.EmitGhashMul1(23, 1, 2, 0)
+		self.assem.Emit32(0xF1000400 | (ARM64_X5 << 5) | ARM64_X5) // SUBS X5, X5, #1
+		let pLoop1 = self.assem.BCondPlaceholder(ARM64_COND_NE)
+		self.assem.PatchBCond(pLoop1, ARM64_COND_NE, loop1)
+
+		// Store updated (yHi, yLo)
+		self.assem.PatchCbz64(pStore, ARM64_X5, self.assem.Pos())
+		self.assem.NeonOp2(0x4E083C00, ARM64_X9, 0) // UMOV X9, V0.D[0]
+		self.assem.NeonOp2(0x4E183C00, ARM64_X10, 0) // UMOV X10, V0.D[1]
+		self.assem.Str64(ARM64_X9, ARM64_X1)
+		self.assem.Str64(ARM64_X10, ARM64_X0)
+
+		self.assem.PatchBCond(pDone, ARM64_COND_LE, self.assem.Pos())
+		self.assem.Ret()
+	}
+
+	/// Emits ARM64 multi-block crypto stubs on demand only when referenced by `self.assem.relocs` (0B bloat otherwise).
 	pub fun EmitReferencedArm64CryptoStubs(var self) {
 		var needSha256 = false
+		var needAesCtr = false
+		var needGhash = false
 		for rel in self.assem.relocs {
 			if rel.sym == "lin_cpu_sha256_blocks_arm64" {
 				needSha256 = true
+			} else if rel.sym == "lin_cpu_aes_ctr_blocks_arm64" {
+				needAesCtr = true
+			} else if rel.sym == "lin_cpu_ghash_blocks_arm64" {
+				needGhash = true
+			}
+			if needSha256 && needAesCtr && needGhash {
 				break
 			}
 		}
 		if needSha256 {
 			self.EmitArm64Sha256BlocksStub()
+		}
+		if needAesCtr {
+			self.EmitArm64AesCtrBlocksStub()
+		}
+		if needGhash {
+			self.EmitArm64GhashBlocksStub()
 		}
 	}
 
