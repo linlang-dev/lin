@@ -244,6 +244,27 @@ def BigUint {
 		}
 	}
 
+	/// Subtracts `other` from `self` in place assuming `self >= other`.
+	fun SubInPlace(var self, other: BigUint) {
+		let na = self.limbs.Len()
+		let nb = other.limbs.Len()
+		var borrow: U64 = 0u64
+		var i: I64 = 0
+		for i < na {
+			let a = self.limbs[i] as U64
+			let b = (if i < nb { other.limbs[i] as U64 } else { 0u64 }) + borrow
+			if a >= b {
+				self.limbs[i] = (a - b) as U32
+				borrow = 0u64
+			} else {
+				self.limbs[i] = (0x100000000u64 + a - b) as U32
+				borrow = 1u64
+			}
+			i += 1
+		}
+		self.Trim()
+	}
+
 	/// Computes `(quotient, remainder)` of `self / m` via bit-by-bit restoring division.
 	fun DivMod(self, m: BigUint) -> struct(BigUint, BigUint) {
 		if m.IsZero() {
@@ -259,7 +280,7 @@ def BigUint {
 			qLimbs.Push(0u32)
 			qi += 1
 		}
-		var rem = BigUint.Zero()
+		var rem = BigUint{ limbs: List[U32].WithCapacity(m.limbs.Len() + 1) }
 		var i = bits - 1
 		for i >= 0 {
 			rem.Shl1()
@@ -271,7 +292,7 @@ def BigUint {
 				}
 			}
 			if rem.Cmp(m) >= 0 {
-				rem = rem.Sub(m)
+				rem.SubInPlace(m)
 				let limbIdx = i / 32
 				let bitIdx = (i % 32) as U32
 				qLimbs[limbIdx] |= 1u32 << bitIdx
@@ -286,6 +307,12 @@ def BigUint {
 	/// Computes `self mod m` via bit-by-bit restoring division (used for initial reduction
 	/// and small moduli; Montgomery reduction is used inside `ModPow` for speed).
 	fun Mod(self, m: BigUint) -> BigUint {
+		if m.IsZero() {
+			return BigUint.Zero()
+		}
+		if self.Cmp(m) < 0 {
+			return self.Clone()
+		}
 		let .(_, rem) = self.DivMod(m)
 		rem
 	}
@@ -295,11 +322,16 @@ def BigUint {
 		if m.Cmp(BigUint.One()) <= 0 {
 			return .None
 		}
-		var r0 = m.Clone()
-		var r1 = self.Mod(m)
-		if r1.IsZero() {
+		let a = self.Mod(m)
+		if a.IsZero() {
 			return .None
 		}
+		// Fast zero-allocation 64-bit Binary Extended GCD for odd moduli (RSA, prime curves).
+		if m.GetBit(0) {
+			return BigModInvOdd64(a, m)
+		}
+		var r0 = m.Clone()
+		var r1 = a
 		var t0 = BigUint.Zero()
 		var t1 = BigUint.One()
 		for !r1.IsZero() {
@@ -333,145 +365,658 @@ def BigUint {
 	}
 }
 
-/// Montgomery context for fast modular multiplication modulo an odd modulus `m`.
+// ── 64-bit limb helpers (in-place / stack-backed up to 8192-bit) ─────────────
+
+const BIG_STACK_LIMBS64: I64 = 128
+
+fun BigMakeZeroU64(n: I64) -> List[U64] {
+	let out = List[U64].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(0u64)
+		i += 1
+	}
+	out
+}
+
+fun BigPack32To64(src: List[U32], dst: Slice[U64], n64: I64) {
+	let n32 = src.Len()
+	var i: I64 = 0
+	for i < n64 {
+		let loIdx = i * 2
+		let hiIdx = loIdx + 1
+		let lo = if loIdx < n32 { src[loIdx] as U64 } else { 0u64 }
+		let hi = if hiIdx < n32 { src[hiIdx] as U64 } else { 0u64 }
+		dst[i] = lo | (hi << 32u64)
+		i += 1
+	}
+}
+
+fun BigUnpack64ToBigUint(src: Slice[U64], n64: I64) -> BigUint {
+	var top = n64 - 1
+	for top >= 0 && src[top] == 0u64 {
+		top -= 1
+	}
+	if top < 0 {
+		return BigUint.Zero()
+	}
+	let n32 = (top + 1) * 2
+	let out = List[U32].WithCapacity(n32)
+	var i: I64 = 0
+	for i <= top {
+		let w = src[i]
+		out.Push((w & 0xffffffffu64) as U32)
+		out.Push((w >> 32u64) as U32)
+		i += 1
+	}
+	var r = BigUint{ limbs: out }
+	r.Trim()
+	r
+}
+
+fun BigLimb64Cmp(a: Slice[U64], b: Slice[U64], n: I64) -> I64 {
+	var i = n - 1
+	for i >= 0 {
+		if a[i] < b[i] {
+			return -1
+		}
+		if a[i] > b[i] {
+			return 1
+		}
+		i -= 1
+	}
+	0
+}
+
+fun BigLimb64AddInPlace(a: Slice[U64], b: Slice[U64], n: I64) -> U64 {
+	var carry: U64 = 0u64
+	var i: I64 = 0
+	for i < n {
+		let av = a[i]
+		let s1 = av + b[i]
+		let c1: U64 = if s1 < av { 1u64 } else { 0u64 }
+		let s2 = s1 + carry
+		let c2: U64 = if s2 < s1 { 1u64 } else { 0u64 }
+		a[i] = s2
+		carry = c1 | c2
+		i += 1
+	}
+	carry
+}
+
+fun BigLimb64SubInPlace(a: Slice[U64], b: Slice[U64], n: I64) -> U64 {
+	var borrow: U64 = 0u64
+	var i: I64 = 0
+	for i < n {
+		let av = a[i]
+		let bv = b[i]
+		let d1 = av - bv
+		let b1: U64 = if av < bv { 1u64 } else { 0u64 }
+		let d2 = d1 - borrow
+		let b2: U64 = if d1 < borrow { 1u64 } else { 0u64 }
+		a[i] = d2
+		borrow = b1 | b2
+		i += 1
+	}
+	borrow
+}
+
+fun BigLimb64DoubleMod(a: Slice[U64], m: Slice[U64], n: I64) {
+	var carry: U64 = 0u64
+	var i: I64 = 0
+	for i < n {
+		let nextCarry = a[i] >> 63u64
+		a[i] = (a[i] << 1u64) | carry
+		carry = nextCarry
+		i += 1
+	}
+	if carry != 0u64 || BigLimb64Cmp(a, m, n) >= 0 {
+		_ = BigLimb64SubInPlace(a, m, n)
+	}
+}
+
+fun BigLimb64Shr1WithCarry(a: Slice[U64], topCarry: U64, n: I64) {
+	var carry = topCarry
+	var i = n - 1
+	for i >= 0 {
+		let w = a[i]
+		a[i] = (w >> 1u64) | (carry << 63u64)
+		carry = w & 1u64
+		i -= 1
+	}
+}
+
+fun BigLimb64IsZero(a: Slice[U64], n: I64) -> Bool {
+	var i: I64 = 0
+	for i < n {
+		if a[i] != 0u64 {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun BigLimb64IsOne(a: Slice[U64], n: I64) -> Bool {
+	if n == 0 || a[0] != 1u64 {
+		return false
+	}
+	var i: I64 = 1
+	for i < n {
+		if a[i] != 0u64 {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun BigModInvOdd64Run(
+	u: Slice[U64],
+	v: Slice[U64],
+	x1: Slice[U64],
+	x2: Slice[U64],
+	m64: Slice[U64],
+	n: I64,
+) -> ?BigUint {
+	x1[0] = 1u64
+	for !BigLimb64IsOne(u, n) && !BigLimb64IsOne(v, n) {
+		for (u[0] & 1u64) == 0u64 {
+			BigLimb64Shr1WithCarry(u, 0u64, n)
+			if (x1[0] & 1u64) == 0u64 {
+				BigLimb64Shr1WithCarry(x1, 0u64, n)
+			} else {
+				let c = BigLimb64AddInPlace(x1, m64, n)
+				BigLimb64Shr1WithCarry(x1, c, n)
+			}
+		}
+		for (v[0] & 1u64) == 0u64 {
+			BigLimb64Shr1WithCarry(v, 0u64, n)
+			if (x2[0] & 1u64) == 0u64 {
+				BigLimb64Shr1WithCarry(x2, 0u64, n)
+			} else {
+				let c = BigLimb64AddInPlace(x2, m64, n)
+				BigLimb64Shr1WithCarry(x2, c, n)
+			}
+		}
+		if BigLimb64Cmp(u, v, n) >= 0 {
+			_ = BigLimb64SubInPlace(u, v, n)
+			if BigLimb64IsZero(u, n) {
+				return .None
+			}
+			if BigLimb64Cmp(x1, x2, n) >= 0 {
+				_ = BigLimb64SubInPlace(x1, x2, n)
+			} else {
+				_ = BigLimb64AddInPlace(x1, m64, n)
+				_ = BigLimb64SubInPlace(x1, x2, n)
+			}
+		} else {
+			_ = BigLimb64SubInPlace(v, u, n)
+			if BigLimb64IsZero(v, n) {
+				return .None
+			}
+			if BigLimb64Cmp(x2, x1, n) >= 0 {
+				_ = BigLimb64SubInPlace(x2, x1, n)
+			} else {
+				_ = BigLimb64AddInPlace(x2, m64, n)
+				_ = BigLimb64SubInPlace(x2, x1, n)
+			}
+		}
+	}
+	if BigLimb64IsOne(u, n) {
+		.Some(BigUnpack64ToBigUint(x1, n))
+	} else {
+		.Some(BigUnpack64ToBigUint(x2, n))
+	}
+}
+
+fun BigModInvOdd64(a: BigUint, m: BigUint) -> ?BigUint {
+	let n64 = (m.limbs.Len() + 1) / 2
+	if n64 <= BIG_STACK_LIMBS64 {
+		let uArr: Array[U64, 128] = Array.Zero()
+		let vArr: Array[U64, 128] = Array.Zero()
+		let x1Arr: Array[U64, 128] = Array.Zero()
+		let x2Arr: Array[U64, 128] = Array.Zero()
+		let mArr: Array[U64, 128] = Array.Zero()
+		BigPack32To64(a.limbs, uArr.AsSlice(), n64)
+		BigPack32To64(m.limbs, vArr.AsSlice(), n64)
+		BigPack32To64(m.limbs, mArr.AsSlice(), n64)
+		return BigModInvOdd64Run(uArr.AsSlice(), vArr.AsSlice(), x1Arr.AsSlice(), x2Arr.AsSlice(), mArr.AsSlice(), n64)
+	}
+	let u = BigMakeZeroU64(n64)
+	let v = BigMakeZeroU64(n64)
+	let x1 = BigMakeZeroU64(n64)
+	let x2 = BigMakeZeroU64(n64)
+	let m64 = BigMakeZeroU64(n64)
+	BigPack32To64(a.limbs, u.AsSlice(), n64)
+	BigPack32To64(m.limbs, v.AsSlice(), n64)
+	BigPack32To64(m.limbs, m64.AsSlice(), n64)
+	BigModInvOdd64Run(u.AsSlice(), v.AsSlice(), x1.AsSlice(), x2.AsSlice(), m64.AsSlice(), n64)
+}
+
+fun BigMontN0(m0: U64) -> U64 {
+	// Newton-Raphson for -m0^(-1) mod 2^64 (6 iterations)
+	var inv: U64 = 1u64
+	var k: I64 = 0
+	for k < 6 {
+		inv = inv * (2u64 - m0 * inv)
+		k += 1
+	}
+	0u64 - inv
+}
+
+/// 64-bit CIOS Montgomery multiplication: `out[0..n] = a * b * R^(-1) mod m` using scratch `t[0..n+2]`.
+/// `out` may safely alias `a` or `b`; `t` must not alias `a`, `b`, or `m`.
+fun BigMontMul64Into(a: Slice[U64], b: Slice[U64], m: Slice[U64], m0Inv: U64, n: I64, out: Slice[U64], t: Slice[U64]) {
+	var z: I64 = 0
+	for z < n + 2 {
+		t[z] = 0u64
+		z += 1
+	}
+	var i: I64 = 0
+	for i < n {
+		let ai = a[i] as U128
+		var carry: U128 = 0u128
+		var j: I64 = 0
+		for j < n {
+			let s = t[j] as U128 + ai * b[j] as U128 + carry
+			t[j] = s as U64
+			carry = s >> 64u128
+			j += 1
+		}
+		let sTop = t[n] as U128 + carry
+		t[n] = sTop as U64
+		t[n + 1] = (sTop >> 64u128) as U64
+
+		let u = (t[0] * m0Inv) as U128
+		let c0 = t[0] as U128 + u * m[0] as U128
+		var rcarry = c0 >> 64u128
+		j = 1
+		for j < n {
+			let s = t[j] as U128 + u * m[j] as U128 + rcarry
+			t[j - 1] = s as U64
+			rcarry = s >> 64u128
+			j += 1
+		}
+		let rTop = t[n] as U128 + rcarry
+		t[n - 1] = rTop as U64
+		t[n] = t[n + 1] + (rTop >> 64u128) as U64
+		i += 1
+	}
+	i = 0
+	for i < n {
+		out[i] = t[i]
+		i += 1
+	}
+	if t[n] != 0u64 || BigLimb64Cmp(out, m, n) >= 0 {
+		_ = BigLimb64SubInPlace(out, m, n)
+	}
+}
+
+fun BigCopyLimbs64(src: Slice[U64], dst: Slice[U64], n: I64) {
+	var i: I64 = 0
+	for i < n {
+		dst[i] = src[i]
+		i += 1
+	}
+}
+
+fun BigMontComputeR2(
+	rModSl: Slice[U64],
+	mSl: Slice[U64],
+	m0Inv: U64,
+	n: I64,
+	r2Sl: Slice[U64],
+	pow2Sl: Slice[U64],
+	scratchSl: Slice[U64],
+) {
+	BigCopyLimbs64(rModSl, r2Sl, n)
+	BigCopyLimbs64(rModSl, pow2Sl, n)
+	var sh: I64 = 64
+	for sh > 0 {
+		BigLimb64DoubleMod(pow2Sl, mSl, n)
+		sh -= 1
+	}
+	var rem = n
+	for rem > 0 {
+		if (rem & 1) != 0 {
+			BigMontMul64Into(r2Sl, pow2Sl, mSl, m0Inv, n, r2Sl, scratchSl)
+		}
+		rem = rem >> 1
+		if rem > 0 {
+			BigMontMul64Into(pow2Sl, pow2Sl, mSl, m0Inv, n, pow2Sl, scratchSl)
+		}
+	}
+}
+
+fun BigMontBuildWindow4(
+	rModSl: Slice[U64],
+	baseMont: Slice[U64],
+	mSl: Slice[U64],
+	m0Inv: U64,
+	n: I64,
+	tblSl: Slice[U64],
+	scratchSl: Slice[U64],
+) {
+	BigCopyLimbs64(rModSl, tblSl[0..n], n)
+	BigCopyLimbs64(baseMont, tblSl[n..2 * n], n)
+	var w: I64 = 2
+	for w < 16 {
+		BigMontMul64Into(tblSl[(w - 1) * n..w * n], baseMont, mSl, m0Inv, n, tblSl[w * n..(w + 1) * n], scratchSl)
+		w += 1
+	}
+}
+
+fun BigMontSelectWindow4CT(table: Slice[U64], idx: U64, n: I64, out: Slice[U64]) {
+	var i: I64 = 0
+	for i < n {
+		out[i] = 0u64
+		i += 1
+	}
+	var entry: I64 = 0
+	for entry < 16 {
+		// Constant-time mask: 0xFFFF...FFFF when entry == idx, else 0.
+		let diff = (entry as U64) ^ idx
+		let negDiff = 0u64 - diff
+		let isNz = (diff | negDiff) >> 63u64
+		let mask = 0u64 - (isNz ^ 1u64)
+		let baseOff = entry * n
+		i = 0
+		for i < n {
+			out[i] = out[i] | (table[baseOff + i] & mask)
+			i += 1
+		}
+		entry += 1
+	}
+}
+
+/// Montgomery context for fast 64-bit limb modular multiplication modulo an odd modulus `m`.
 struct MontCtx {
 	m: BigUint
-	n: I64
-	m0Inv: U32
-	r2: BigUint
+	m64: List[U64]
+	n64: I64
+	m0Inv: U64
+	rMod: List[U64]
+	r2: List[U64]
 }
 
 def MontCtx {
 	fun New(m: BigUint) -> MontCtx {
-		let n = m.limbs.Len()
-		// Compute -m[0]^(-1) mod 2^32 via Newton's method
-		let m0 = m.limbs[0]
-		var inv: U32 = 1u32
-		var k: I64 = 0
-		for k < 5 {
-			inv = inv * (2u32 - m0 * inv)
-			k += 1
-		}
-		let m0Inv = 0u32 - inv
-
-		// Compute R^2 mod m where R = 2^(32*n)
-		var r2 = BigUint.One()
-		let totalBits = n * 64
-		var b: I64 = 0
-		for b < totalBits {
-			r2.Shl1()
-			if r2.Cmp(m) >= 0 {
-				r2 = r2.Sub(m)
+		let n64 = (m.limbs.Len() + 1) / 2
+		let m64 = BigMakeZeroU64(n64)
+		BigPack32To64(m.limbs, m64.AsSlice(), n64)
+		let m0Inv = BigMontN0(m64[0])
+		let rMod = BigMakeZeroU64(n64)
+		let r2 = BigMakeZeroU64(n64)
+		let modBits = m.BitLen()
+		if modBits > 1 {
+			let mSl = m64.AsSlice()
+			let rModSl = rMod.AsSlice()
+			// Compute R mod m = 2^(64*n64) mod m in <= 64 in-place doublings
+			let topBit = modBits - 1
+			rModSl[topBit >> 6] = 1u64 << ((topBit & 63) as U64)
+			var sh = 64 * n64 - topBit
+			for sh > 0 {
+				BigLimb64DoubleMod(rModSl, mSl, n64)
+				sh -= 1
 			}
-			b += 1
+			// Compute R^2 mod m via 64 doublings + <= log2(n64) Montgomery squarings/multiplies
+			if n64 <= BIG_STACK_LIMBS64 {
+				let pow2Arr: Array[U64, 128] = Array.Zero()
+				let scratchArr: Array[U64, 130] = Array.Zero()
+				BigMontComputeR2(rModSl, mSl, m0Inv, n64, r2.AsSlice(), pow2Arr.AsSlice(), scratchArr.AsSlice())
+			} else {
+				let pow2 = BigMakeZeroU64(n64)
+				let scratch = BigMakeZeroU64(n64 + 2)
+				BigMontComputeR2(rModSl, mSl, m0Inv, n64, r2.AsSlice(), pow2.AsSlice(), scratch.AsSlice())
+			}
 		}
 		MontCtx{
 			m: m
-			n: n
+			m64: m64
+			n64: n64
 			m0Inv: m0Inv
+			rMod: rMod
 			r2: r2
 		}
 	}
 
-	/// Montgomery multiplication: computes `a * b * R^(-1) mod m` using CIOS.
-	fun Mul(self, a: BigUint, b: BigUint) -> BigUint {
-		let n = self.n
-		let t = List[U32].WithCapacity(n + 2)
-		var i: I64 = 0
-		for i < n + 2 {
-			t.Push(0u32)
-			i += 1
+	fun MulBigWithSlice(self, a: BigUint, bSl: Slice[U64]) -> BigUint {
+		let n = self.n64
+		let mSl = self.m64.AsSlice()
+		if n <= BIG_STACK_LIMBS64 {
+			let aArr: Array[U64, 128] = Array.Zero()
+			let outArr: Array[U64, 128] = Array.Zero()
+			let tArr: Array[U64, 130] = Array.Zero()
+			BigPack32To64(a.limbs, aArr.AsSlice(), n)
+			BigMontMul64Into(aArr.AsSlice(), bSl, mSl, self.m0Inv, n, outArr.AsSlice(), tArr.AsSlice())
+			return BigUnpack64ToBigUint(outArr.AsSlice(), n)
 		}
-		i = 0
-		for i < n {
-			let ai = if i < a.limbs.Len() {
-				a.limbs[i] as U64
-			} else {
-				0u64
-			}
-			var carry: U64 = 0u64
-			var j: I64 = 0
-			for j < n {
-				let bj = if j < b.limbs.Len() {
-					b.limbs[j] as U64
-				} else {
-					0u64
-				}
-				let s = t[j] as U64 + ai * bj + carry
-				t[j] = (s & 0xffffffffu64) as U32
-				carry = s >> 32u64
-				j += 1
-			}
-			let sTop = t[n] as U64 + carry
-			t[n] = (sTop & 0xffffffffu64) as U32
-			t[n + 1] = (sTop >> 32u64) as U32
+		let a64 = BigMakeZeroU64(n)
+		let out64 = BigMakeZeroU64(n)
+		let t64 = BigMakeZeroU64(n + 2)
+		BigPack32To64(a.limbs, a64.AsSlice(), n)
+		BigMontMul64Into(a64.AsSlice(), bSl, mSl, self.m0Inv, n, out64.AsSlice(), t64.AsSlice())
+		BigUnpack64ToBigUint(out64.AsSlice(), n)
+	}
 
-			let u = (t[0] * self.m0Inv & 0xffffffffu32) as U64
-			let s0 = t[0] as U64 + u * self.m.limbs[0] as U64
-			carry = s0 >> 32u64
-			j = 1
-			for j < n {
-				let s = t[j] as U64 + u * self.m.limbs[j] as U64 + carry
-				t[j - 1] = (s & 0xffffffffu64) as U32
-				carry = s >> 32u64
-				j += 1
-			}
-			let sLast = t[n] as U64 + carry
-			t[n - 1] = (sLast & 0xffffffffu64) as U32
-			t[n] = (t[n + 1] as U64 + (sLast >> 32u64)) as U32
-			t[n + 1] = 0u32
-			i += 1
+	/// Montgomery multiplication: computes `a * b * R^(-1) mod m` using 64-bit CIOS.
+	fun Mul(self, a: BigUint, b: BigUint) -> BigUint {
+		let n = self.n64
+		if n <= BIG_STACK_LIMBS64 {
+			let bArr: Array[U64, 128] = Array.Zero()
+			BigPack32To64(b.limbs, bArr.AsSlice(), n)
+			return self.MulBigWithSlice(a, bArr.AsSlice())
 		}
-		var res = BigUint{ limbs: t }
-		res.Trim()
-		if res.Cmp(self.m) >= 0 {
-			res = res.Sub(self.m)
-		}
-		res
+		let b64 = BigMakeZeroU64(n)
+		BigPack32To64(b.limbs, b64.AsSlice(), n)
+		self.MulBigWithSlice(a, b64.AsSlice())
 	}
 
 	fun ToMont(self, a: BigUint) -> BigUint {
-		self.Mul(a.Mod(self.m), self.r2)
+		self.MulBigWithSlice(a.Mod(self.m), self.r2.AsSlice())
 	}
 
 	fun FromMont(self, a: BigUint) -> BigUint {
-		self.Mul(a, BigUint.One())
+		let n = self.n64
+		if n <= BIG_STACK_LIMBS64 {
+			var oneArr: Array[U64, 128] = Array.Zero()
+			oneArr[0] = 1u64
+			return self.MulBigWithSlice(a, oneArr.AsSlice())
+		}
+		let one64 = BigMakeZeroU64(n)
+		one64[0] = 1u64
+		self.MulBigWithSlice(a, one64.AsSlice())
 	}
 
-	/// Computes `base^exp mod m` using Montgomery multiplication.
-	fun ModPow(self, base: BigUint, exp: BigUint) -> BigUint {
-		var acc = self.ToMont(BigUint.One())
-		var cur = self.ToMont(base)
+	fun ModPowRun(
+		self,
+		baseReduced: BigUint,
+		exp: BigUint,
+		acc: Slice[U64],
+		cur: Slice[U64],
+		scratch: Slice[U64],
+	) -> BigUint {
+		let n = self.n64
+		let mSl = self.m64.AsSlice()
+		BigCopyLimbs64(self.rMod.AsSlice(), acc, n)
+		BigPack32To64(baseReduced.limbs, cur, n)
+		BigMontMul64Into(cur, self.r2.AsSlice(), mSl, self.m0Inv, n, cur, scratch)
+
 		let bits = exp.BitLen()
-		var i: I64 = 0
-		for i < bits {
-			if exp.GetBit(i) {
-				acc = self.Mul(acc, cur)
+		if bits <= 32 {
+			var i = bits - 1
+			for i >= 0 {
+				BigMontMul64Into(acc, acc, mSl, self.m0Inv, n, acc, scratch)
+				if exp.GetBit(i) {
+					BigMontMul64Into(acc, cur, mSl, self.m0Inv, n, acc, scratch)
+				}
+				i -= 1
 			}
-			cur = self.Mul(cur, cur)
-			i += 1
+		} else {
+			// 4-bit fixed window for dense/large public exponents (e.g. P-384 p-2 / n-2).
+			let table = BigMakeZeroU64(16 * n)
+			let tblSl = table.AsSlice()
+			BigMontBuildWindow4(self.rMod.AsSlice(), cur, mSl, self.m0Inv, n, tblSl, scratch)
+			let nWin = (bits + 3) / 4
+			var wi = nWin - 1
+			for wi >= 0 {
+				var sq: I64 = 0
+				for sq < 4 {
+					BigMontMul64Into(acc, acc, mSl, self.m0Inv, n, acc, scratch)
+					sq += 1
+				}
+				let bitBase = wi * 4
+				var digit: I64 = 0
+				if exp.GetBit(bitBase) {
+					digit |= 1
+				}
+				if exp.GetBit(bitBase + 1) {
+					digit |= 2
+				}
+				if exp.GetBit(bitBase + 2) {
+					digit |= 4
+				}
+				if exp.GetBit(bitBase + 3) {
+					digit |= 8
+				}
+				if digit != 0 {
+					BigMontMul64Into(acc, tblSl[digit * n..(digit + 1) * n], mSl, self.m0Inv, n, acc, scratch)
+				}
+				wi -= 1
+			}
 		}
-		self.FromMont(acc)
+		// Reuse cur as 1 to convert out of Montgomery form
+		var zi: I64 = 0
+		for zi < n {
+			cur[zi] = 0u64
+			zi += 1
+		}
+		cur[0] = 1u64
+		BigMontMul64Into(acc, cur, mSl, self.m0Inv, n, acc, scratch)
+		BigUnpack64ToBigUint(acc, n)
 	}
 
-	/// Computes `base^exp mod m` via a fixed-iteration Montgomery ladder (uniform mul/sq count per bit).
-	fun ModPowConstTime(self, base: BigUint, exp: BigUint, fixedBits: I64) -> BigUint {
-		var r0 = self.ToMont(BigUint.One())
-		var r1 = self.ToMont(base)
-		var i = fixedBits - 1
-		for i >= 0 {
-			let prod = self.Mul(r0, r1)
-			if exp.GetBit(i) {
-				let sq = self.Mul(r1, r1)
-				r0 = prod
-				r1 = sq
-			} else {
-				let sq = self.Mul(r0, r0)
-				r0 = sq
-				r1 = prod
-			}
-			i -= 1
+	/// Computes `base^exp mod m` using 64-bit Montgomery multiplication with reusable scratch buffers.
+	fun ModPow(self, base: BigUint, exp: BigUint) -> BigUint {
+		if self.m.Cmp(BigUint.One()) == 0 {
+			return BigUint.Zero()
 		}
-		self.FromMont(r0)
+		let baseReduced = base.Mod(self.m)
+		let n = self.n64
+		if n <= BIG_STACK_LIMBS64 {
+			let accArr: Array[U64, 128] = Array.Zero()
+			let curArr: Array[U64, 128] = Array.Zero()
+			let scratchArr: Array[U64, 130] = Array.Zero()
+			return self.ModPowRun(baseReduced, exp, accArr.AsSlice(), curArr.AsSlice(), scratchArr.AsSlice())
+		}
+		let acc = BigMakeZeroU64(n)
+		let cur = BigMakeZeroU64(n)
+		let scratch = BigMakeZeroU64(n + 2)
+		self.ModPowRun(baseReduced, exp, acc.AsSlice(), cur.AsSlice(), scratch.AsSlice())
+	}
+
+	fun ModPowConstTimeRun(
+		self,
+		baseReduced: BigUint,
+		exp: BigUint,
+		fixedBits: I64,
+		acc: Slice[U64],
+		cur: Slice[U64],
+		sel: Slice[U64],
+		scratch: Slice[U64],
+	) -> BigUint {
+		let n = self.n64
+		let mSl = self.m64.AsSlice()
+		BigCopyLimbs64(self.rMod.AsSlice(), acc, n)
+		BigPack32To64(baseReduced.limbs, cur, n)
+		BigMontMul64Into(cur, self.r2.AsSlice(), mSl, self.m0Inv, n, cur, scratch)
+
+		// Precompute 4-bit fixed window table: table[k] = base^k * R mod m for k in 0..15.
+		let table = BigMakeZeroU64(16 * n)
+		let tblSl = table.AsSlice()
+		BigMontBuildWindow4(self.rMod.AsSlice(), cur, mSl, self.m0Inv, n, tblSl, scratch)
+
+		// Uniform-iteration 4-bit fixed-window exponentiation with constant-time table selection.
+		let nWin = (fixedBits + 3) / 4
+		var wi = nWin - 1
+		for wi >= 0 {
+			var sq: I64 = 0
+			for sq < 4 {
+				BigMontMul64Into(acc, acc, mSl, self.m0Inv, n, acc, scratch)
+				sq += 1
+			}
+			let bitBase = wi * 4
+			var digit: U64 = 0u64
+			var bOff: I64 = 0
+			for bOff < 4 {
+				let bitIdx = bitBase + bOff
+				let limbIdx = bitIdx / 32
+				let inRange: U64 = if bitIdx < fixedBits && limbIdx < exp.limbs.Len() {
+					1u64
+				} else {
+					0u64
+				}
+				let limbVal: U64 = if limbIdx < exp.limbs.Len() {
+					exp.limbs[limbIdx] as U64
+				} else {
+					0u64
+				}
+				let bitVal = (limbVal >> ((bitIdx & 31) as U64)) & 1u64 & inRange
+				digit = digit | (bitVal << (bOff as U64))
+				bOff += 1
+			}
+			BigMontSelectWindow4CT(tblSl, digit, n, sel)
+			BigMontMul64Into(acc, sel, mSl, self.m0Inv, n, acc, scratch)
+			wi -= 1
+		}
+
+		// Reuse cur as 1 to convert out of Montgomery form
+		var zi: I64 = 0
+		for zi < n {
+			cur[zi] = 0u64
+			zi += 1
+		}
+		cur[0] = 1u64
+		BigMontMul64Into(acc, cur, mSl, self.m0Inv, n, acc, scratch)
+		BigUnpack64ToBigUint(acc, n)
+	}
+
+	/// Computes `base^exp mod m` via a uniform 4-bit constant-time fixed-window Montgomery
+	/// exponentiation (uniform squaring/multiplication count and branchless table selection).
+	fun ModPowConstTime(self, base: BigUint, exp: BigUint, fixedBits: I64) -> BigUint {
+		if self.m.Cmp(BigUint.One()) == 0 {
+			return BigUint.Zero()
+		}
+		let baseReduced = base.Mod(self.m)
+		let n = self.n64
+		if n <= BIG_STACK_LIMBS64 {
+			let accArr: Array[U64, 128] = Array.Zero()
+			let curArr: Array[U64, 128] = Array.Zero()
+			let selArr: Array[U64, 128] = Array.Zero()
+			let scratchArr: Array[U64, 130] = Array.Zero()
+			return self.ModPowConstTimeRun(
+				baseReduced,
+				exp,
+				fixedBits,
+				accArr.AsSlice(),
+				curArr.AsSlice(),
+				selArr.AsSlice(),
+				scratchArr.AsSlice(),
+			)
+		}
+		let acc = BigMakeZeroU64(n)
+		let cur = BigMakeZeroU64(n)
+		let sel = BigMakeZeroU64(n)
+		let scratch = BigMakeZeroU64(n + 2)
+		self.ModPowConstTimeRun(
+			baseReduced,
+			exp,
+			fixedBits,
+			acc.AsSlice(),
+			cur.AsSlice(),
+			sel.AsSlice(),
+			scratch.AsSlice(),
+		)
 	}
 }
