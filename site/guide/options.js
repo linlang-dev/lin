@@ -66,6 +66,9 @@ const byCommand = {
     opt, cpu, flag("--soft-float", "在裸机目标上使用软件浮点运算。", "Use software floating-point operations on bare metal."),
     flag("--size-report", "查看各函数的代码大小和栈深度。", "Report per-function code size and stack depth."),
     flag("--inline-report", "查看内联决策和未内联原因。", "Report inlining decisions and missed opportunities."),
+    flag("--strip", "从输出二进制中剥离内嵌调试信息。", "Strip embedded debug info sections from the output binary."),
+    flag("--split-debug", "剥离主产物并输出伴随调试符号（`.pdb` / `.debug` / `.dSYM`）。", "Strip the main binary and emit sidecar debug symbols (`.pdb` / `.debug` / `.dSYM`)."),
+    flag("--pdb", "为 Windows PE64 目标生成原生 `.pdb` 伴随符号与 `RSDS` 调试目录。", "Emit Windows native `.pdb` companion symbols and a PE64 `RSDS` debug directory."),
     race, ...checks, ...resolution, bypass
   ],
   targets: [format, flag("--json", "等价于 `--format json`。", "Shorthand for `--format json`.")],
@@ -115,6 +118,13 @@ const byCommand = {
     flag("--compare <name>", "与已保存的基线比较。", "Compare with a saved baseline."),
     flag("--format table|md|json", "输出表格、Markdown 或 JSON。", "Print a table, Markdown or JSON."),
     ...profiles, param
+  ],
+  profile: [
+    flag("--cpu, --heap", "仅采集 CPU 采样或仅采集堆分配统计。", "Collect only CPU samples or only heap allocation profiles."),
+    flag("--format text|folded|pprof|json", "选择输出格式，默认 `text`。", "Choose output format (`text` by default)."),
+    flag("-o <path>", "输出文件路径；`.pb.gz` 或 `.pb` 默认使用 `pprof`。", "Output path; `.pb.gz` or `.pb` implies `--format pprof`."),
+    flag("--top <n>", "限制文本或 JSON 摘要表行数。", "Limit rows in text or JSON summary tables."),
+    opt, cpu, paramLong, ...resolution, bypass
   ],
   fuzz: [
     flag("-f, --filter <name>", "按名称子串选择 `@Fuzz` 入口。", "Select `@Fuzz` targets by name substring."),
