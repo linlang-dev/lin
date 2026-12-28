@@ -89,6 +89,276 @@ pub fun IrIs128Type(t: String) -> Bool {
 }
 
 def IrLowerer {
+	fun TryGetConstU64InInsts(insts: List[IrInst], vreg: I64) -> struct(Bool, U64) {
+		var cur = vreg
+		var hops = 0
+		for hops < 8 {
+			var found = false
+			var idx = insts.Len() - 1
+			for idx >= 0 {
+				let inst = insts[idx]
+				if IrInstDefVReg(inst) == cur {
+					match inst {
+						.ConstInt(_, val, _) => return .(true, val as U64)
+						.Move(_, s, _, _) => {
+							cur = s
+							found = true
+						}
+						.Cast(_, s, fk, _) => {
+							var ci = idx - 1
+							for ci >= 0 {
+								if IrInstDefVReg(insts[ci]) == s {
+									match insts[ci] {
+										.ConstInt(_, cv, _) => {
+											let v: U64 = match fk {
+												.Bool => if cv != 0 { 1u64 } else { 0u64 }
+												.U8 => (cv as U64) & 0xFFu64
+												.U16 => (cv as U64) & 0xFFFFu64
+												.U32 => (cv as U64) & 0xFFFFFFFFu64
+												.I8 => cv as I8 as I64 as U64
+												.I16 => cv as I16 as I64 as U64
+												.I32 => cv as I32 as I64 as U64
+												_ => cv as U64
+											}
+											return .(true, v)
+										}
+										_ => return .(false, 0u64)
+									}
+								}
+								ci -= 1
+							}
+							return .(false, 0u64)
+						}
+						_ => return .(false, 0u64)
+					}
+					break
+				}
+				idx -= 1
+			}
+			if !found {
+				break
+			}
+			hops += 1
+		}
+		.(false, 0u64)
+	}
+
+	fun TryGetConstU64InBlock(self, vreg: I64) -> struct(Bool, U64) {
+		IrLowerer.TryGetConstU64InInsts(self.curFunc.blocks[self.curBlockId].insts, vreg)
+	}
+
+	fun IsConstZeroU64InBlock(self, vreg: I64) -> Bool {
+		let .(ok, v) = self.TryGetConstU64InBlock(vreg)
+		ok && v == 0u64
+	}
+
+	fun EmitU64Const(var self, val: I64) -> I64 {
+		let r = self.NewVReg("U64")
+		self.Emit(IrInst.ConstInt(r, val, .U64))
+		r
+	}
+
+	fun EmitI128AsrU64(var self, uVal: I64, shift: I64) -> I64 {
+		let s = self.NewVReg("I64")
+		self.Emit(IrInst.Cast(s, uVal, .U64, .I64))
+		let ck = self.NewVReg("I64")
+		self.Emit(IrInst.ConstInt(ck, shift, .I64))
+		let resI = self.NewVReg("I64")
+		self.Emit(IrInst.BinOp(resI, ">>", s, ck, .I64))
+		let resU = self.NewVReg("U64")
+		self.Emit(IrInst.Cast(resU, resI, .I64, .U64))
+		resU
+	}
+
+	/// Traces `valReg` (through up to 8 `Move`s) to a 16-byte `Load(addr, 0)` from a `SlotAddr`.
+	/// Returns `(loadIdx, loadAddr, saIdx, slotId)` or `(-1, -1, -1, -1)`.
+	fun TryFindLoad16Slot(insts: List[IrInst], valReg: I64) -> struct(I64, I64, I64, I64) {
+		var cur = valReg
+		var loadIdx = -1
+		var loadAddr = -1
+		var hops = 0
+		for hops < 8 {
+			var found = false
+			var idx = insts.Len() - 1
+			for idx >= 0 {
+				let inst = insts[idx]
+				if IrInstDefVReg(inst) == cur {
+					match inst {
+						.Move(_, s, _, _) => {
+							cur = s
+							found = true
+						}
+						.Load(_, a, off, _, sz) => {
+							if off == 0 && sz == 16 {
+								loadIdx = idx
+								loadAddr = a
+							}
+						}
+						_ => {}
+					}
+					break
+				}
+				idx -= 1
+			}
+			if !found {
+				break
+			}
+			hops += 1
+		}
+		if loadIdx < 0 || loadAddr < 0 {
+			return .(-1, -1, -1, -1)
+		}
+		var saIdx = loadIdx - 1
+		for saIdx >= 0 {
+			if IrInstDefVReg(insts[saIdx]) == loadAddr {
+				match insts[saIdx] {
+					.SlotAddr(_, sid) => return .(loadIdx, loadAddr, saIdx, sid)
+					_ => return .(-1, -1, -1, -1)
+				}
+			}
+			saIdx -= 1
+		}
+		.(-1, -1, -1, -1)
+	}
+
+	fun TryResolvePackInInsts(self, insts: List[IrInst], valReg: I64) -> struct(Bool, I64, I64) {
+		let .(loadIdx, loadAddr, saIdx, sid) = IrLowerer.TryFindLoad16Slot(insts, valReg)
+		if sid < 0 || sid >= self.curFunc.slots.Len() || !self.curFunc.slots[sid].name.StartsWith("__i128_p_") {
+			return .(false, -1, -1)
+		}
+		var lo = -1
+		var hi = -1
+		var j = saIdx + 1
+		for j < loadIdx {
+			match insts[j] {
+				.Store(a, off, s, _, sz) => {
+					if a == loadAddr && sz == 8 {
+						if off == 0 {
+							lo = s
+						} else if off == 8 {
+							hi = s
+						}
+					}
+				}
+				_ => {}
+			}
+			j += 1
+		}
+		if lo >= 0 && hi >= 0 {
+			return .(true, lo, hi)
+		}
+		.(false, -1, -1)
+	}
+
+	fun TryUnpackLetSlotCrossBlock(var self, valReg: I64) -> struct(Bool, I64, I64) {
+		let curInsts = self.curFunc.blocks[self.curBlockId].insts
+		let .(_, loadAddr, _, sid) = IrLowerer.TryFindLoad16Slot(curInsts, valReg)
+		if sid < 0 || sid >= self.curFunc.slots.Len() {
+			return .(false, -1, -1)
+		}
+		let sl = self.curFunc.slots[sid]
+		if sl.isPinned || sl.isVarParam || self.mutLocals.Has(sl.name) ||
+				self.varParams.Has(sl.name) || self.localSlots.GetOr(sl.name, -1) != sid {
+			return .(false, -1, -1)
+		}
+		for prm in self.curFunc.params {
+			if prm.slotId == sid {
+				return .(false, -1, -1)
+			}
+		}
+		var storeCnt = 0
+		var initBlkIdx = -1
+		var initVal = -1
+		var bi = 0
+		for bi < self.curFunc.blocks.Len() {
+			let bInsts = self.curFunc.blocks[bi].insts
+			var k = 0
+			for k < bInsts.Len() {
+				match bInsts[k] {
+					.SlotAddr(ta, s) => {
+						if s == sid {
+							var u = k + 1
+							for u < bInsts.Len() {
+								let ui = bInsts[u]
+								match ui {
+									.Load(_, a, off, _, sz) => {
+										if a == ta && !(off == 0 && (sz == 16 || sz == 8)) {
+											return .(false, -1, -1)
+										}
+									}
+									.Store(a, off, sv, _, sz) => {
+										if sv == ta {
+											return .(false, -1, -1)
+										}
+										if a == ta {
+											if off != 0 || sz != 16 {
+												return .(false, -1, -1)
+											}
+											storeCnt += 1
+											initBlkIdx = bi
+											initVal = sv
+										}
+									}
+									_ => {
+										if IrInstReadsTarget(ui, ta) {
+											return .(false, -1, -1)
+										}
+									}
+								}
+								u += 1
+							}
+						}
+					}
+					_ => {}
+				}
+				k += 1
+			}
+			bi += 1
+		}
+		if storeCnt != 1 || initBlkIdx < 0 || initVal < 0 {
+			return .(false, -1, -1)
+		}
+		// Reject `for iv in l..r` induction slots (ir_ctrl.lin), which are bound in
+		// localSlots without mutLocals and updated in the not-yet-lowered `for_step` block.
+		match self.curFunc.blocks[initBlkIdx].term {
+			.Br(tb) => {
+				if tb >= 0 && tb < self.curFunc.blocks.Len() &&
+						self.curFunc.blocks[tb].label.StartsWith("for_cond_") {
+					for inst in self.curFunc.blocks[tb].insts {
+						match inst {
+							.SlotAddr(_, s) => {
+								if s == sid {
+									return .(false, -1, -1)
+								}
+							}
+							_ => {}
+						}
+					}
+				}
+			}
+			_ => {}
+		}
+		let initInsts = self.curFunc.blocks[initBlkIdx].insts
+		let .(okPack, pLo, pHi) = self.TryResolvePackInInsts(initInsts, initVal)
+		if !okPack {
+			return .(false, -1, -1)
+		}
+		if initBlkIdx == self.curBlockId {
+			return .(true, pLo, pHi)
+		}
+		let .(loIsC, loC) = IrLowerer.TryGetConstU64InInsts(initInsts, pLo)
+		let .(hiIsC, hiC) = IrLowerer.TryGetConstU64InInsts(initInsts, pHi)
+		if loIsC && hiIsC {
+			return .(true, self.EmitU64Const(loC as I64), self.EmitU64Const(hiC as I64))
+		}
+		if hiIsC && hiC == 0u64 {
+			let loR = self.NewVReg("U64")
+			self.Emit(IrInst.Load(loR, loadAddr, 0, .U64, 8))
+			return .(true, loR, self.EmitU64Const(0))
+		}
+		.(false, -1, -1)
+	}
+
 	fun EmitI128Pack(var self, lo: I64, hi: I64, linType: String) -> I64 {
 		let lay = self.prog.layouts[self.EnsureLayout(linType)]
 		let slot = self.NewSlot("__i128_p_" + self.seqCounter.ToString(), linType, false)
@@ -103,6 +373,14 @@ def IrLowerer {
 	}
 
 	fun EmitI128Unpack(var self, valReg: I64, linType: String) -> struct(I64, I64) {
+		let .(hitPack, pLo, pHi) = self.TryResolvePackInInsts(self.curFunc.blocks[self.curBlockId].insts, valReg)
+		if hitPack {
+			return .(pLo, pHi)
+		}
+		let .(hitLet, lLo, lHi) = self.TryUnpackLetSlotCrossBlock(valReg)
+		if hitLet {
+			return .(lLo, lHi)
+		}
 		let lay = self.prog.layouts[self.EnsureLayout(linType)]
 		let slot = self.NewSlot("__i128_u_" + self.seqCounter.ToString(), linType, false)
 		self.seqCounter += 1
@@ -131,6 +409,16 @@ def IrLowerer {
 		self.Emit(IrInst.Cmp(cBool, "<", lo, aLo, .U64))
 		let carry = self.NewVReg("U64")
 		self.Emit(IrInst.Cast(carry, cBool, .Bool, .U64))
+		let aHiZero = self.IsConstZeroU64InBlock(aHi)
+		let bHiZero = self.IsConstZeroU64InBlock(bHi)
+		if aHiZero && bHiZero {
+			return .(lo, carry)
+		}
+		if aHiZero || bHiZero {
+			let hi = self.NewVReg("U64")
+			self.Emit(IrInst.BinOp(hi, "+", if aHiZero { bHi } else { aHi }, carry, .U64))
+			return .(lo, hi)
+		}
 		let h0 = self.NewVReg("U64")
 		self.Emit(IrInst.BinOp(h0, "+", aHi, bHi, .U64))
 		let hi = self.NewVReg("U64")
@@ -213,6 +501,7 @@ def IrLowerer {
 			hasDefer: false
 			isVarArg: false
 			isBodyLowered: true
+			inlineHint: -1
 		}
 		let fid = self.prog.funcs.Len()
 		self.prog.funcByName.Set(fnName, fid)
@@ -1605,12 +1894,97 @@ def IrLowerer {
 		self.EmitI128Pack(nLo, nHi, linType)
 	}
 
+	fun EmitI128ConstShift(
+		var self,
+		op: String,
+		isSigned: Bool,
+		lv: I64,
+		aLo: I64,
+		aHi: I64,
+		shiftRaw: U64,
+		linType: String,
+	) -> I64 {
+		let k = (shiftRaw & 127u64) as I64
+		if k == 0 {
+			return lv
+		}
+		let aHiZero = self.IsConstZeroU64InBlock(aHi)
+		if k == 64 {
+			if op == "<<" {
+				return self.EmitI128Pack(self.EmitU64Const(0), aLo, linType)
+			}
+			let rHi = if isSigned {
+				self.EmitI128AsrU64(aHi, 63)
+			} else {
+				self.EmitU64Const(0)
+			}
+			return self.EmitI128Pack(aHi, rHi, linType)
+		}
+		if k > 64 {
+			let kSub = k - 64
+			if op == "<<" {
+				let rHi = self.NewVReg("U64")
+				self.Emit(IrInst.BinOp(rHi, "<<", aLo, self.EmitU64Const(kSub), .U64))
+				return self.EmitI128Pack(self.EmitU64Const(0), rHi, linType)
+			}
+			if !isSigned {
+				let c0 = self.EmitU64Const(0)
+				if aHiZero {
+					return self.EmitI128Pack(c0, c0, linType)
+				}
+				let rLo = self.NewVReg("U64")
+				self.Emit(IrInst.BinOp(rLo, ">>", aHi, self.EmitU64Const(kSub), .U64))
+				return self.EmitI128Pack(rLo, c0, linType)
+			}
+			return self.EmitI128Pack(self.EmitI128AsrU64(aHi, kSub), self.EmitI128AsrU64(aHi, 63), linType)
+		}
+		// 1 <= k <= 63
+		let ck = self.EmitU64Const(k)
+		if op == "<<" {
+			let rLo = self.NewVReg("U64")
+			self.Emit(IrInst.BinOp(rLo, "<<", aLo, ck, .U64))
+			let hPart2 = self.NewVReg("U64")
+			self.Emit(IrInst.BinOp(hPart2, ">>", aLo, self.EmitU64Const(64 - k), .U64))
+			let rHi = if aHiZero {
+				hPart2
+			} else {
+				let hPart1 = self.NewVReg("U64")
+				self.Emit(IrInst.BinOp(hPart1, "<<", aHi, ck, .U64))
+				let hComb = self.NewVReg("U64")
+				self.Emit(IrInst.BinOp(hComb, "|", hPart1, hPart2, .U64))
+				hComb
+			}
+			return self.EmitI128Pack(rLo, rHi, linType)
+		}
+		let lPart1 = self.NewVReg("U64")
+		self.Emit(IrInst.BinOp(lPart1, ">>", aLo, ck, .U64))
+		if !isSigned && aHiZero {
+			return self.EmitI128Pack(lPart1, self.EmitU64Const(0), linType)
+		}
+		let lPart2 = self.NewVReg("U64")
+		self.Emit(IrInst.BinOp(lPart2, "<<", aHi, self.EmitU64Const(64 - k), .U64))
+		let rLo = self.NewVReg("U64")
+		self.Emit(IrInst.BinOp(rLo, "|", lPart1, lPart2, .U64))
+		let rHi = if isSigned {
+			self.EmitI128AsrU64(aHi, k)
+		} else {
+			let h = self.NewVReg("U64")
+			self.Emit(IrInst.BinOp(h, ">>", aHi, ck, .U64))
+			h
+		}
+		self.EmitI128Pack(rLo, rHi, linType)
+	}
+
 	fun EmitI128BinOp(var self, op: String, lv: I64, rv: I64, linType: String) -> I64 {
 		let isSigned = linType == "I128"
 		let .(aLo, aHi) = self.EmitI128Unpack(lv, linType)
 		if op == "<<" || op == ">>" {
 			// Shift count may be 128-bit or <=64-bit; caller passes rv coerced to linType (unpack lo)
 			let .(sLo, _) = self.EmitI128Unpack(rv, linType)
+			let .(isConstSh, shVal) = self.TryGetConstU64InBlock(sLo)
+			if isConstSh {
+				return self.EmitI128ConstShift(op, isSigned, lv, aLo, aHi, shVal, linType)
+			}
 			let mode = if op == "<<" {
 				0
 			} else if isSigned {
@@ -1636,24 +2010,41 @@ def IrLowerer {
 		if op == "&" || op == "|" || op == "^" {
 			let lo = self.NewVReg("U64")
 			self.Emit(IrInst.BinOp(lo, op, aLo, bLo, .U64))
-			let hi = self.NewVReg("U64")
-			self.Emit(IrInst.BinOp(hi, op, aHi, bHi, .U64))
+			let aHiZero = self.IsConstZeroU64InBlock(aHi)
+			let bHiZero = self.IsConstZeroU64InBlock(bHi)
+			let hi = if op == "&" && (aHiZero || bHiZero) {
+				self.EmitU64Const(0)
+			} else if (op == "|" || op == "^") && bHiZero {
+				aHi
+			} else if (op == "|" || op == "^") && aHiZero {
+				bHi
+			} else {
+				let h = self.NewVReg("U64")
+				self.Emit(IrInst.BinOp(h, op, aHi, bHi, .U64))
+				h
+			}
 			return self.EmitI128Pack(lo, hi, linType)
 		}
 		if op == "*" {
 			let mulHiName = self.EnsureU128MulHiHelper()
 			let lo = self.NewVReg("U64")
 			self.Emit(IrInst.BinOp(lo, "*", aLo, bLo, .U64))
-			let pHi = self.NewVReg("U64")
-			self.Emit(IrInst.CallDirect(pHi, mulHiName, [aLo, bLo], .U64, 8))
-			let c1 = self.NewVReg("U64")
-			self.Emit(IrInst.BinOp(c1, "*", aLo, bHi, .U64))
-			let c2 = self.NewVReg("U64")
-			self.Emit(IrInst.BinOp(c2, "*", aHi, bLo, .U64))
-			let h0 = self.NewVReg("U64")
-			self.Emit(IrInst.BinOp(h0, "+", pHi, c1, .U64))
-			let hi = self.NewVReg("U64")
-			self.Emit(IrInst.BinOp(hi, "+", h0, c2, .U64))
+			var hi = self.NewVReg("U64")
+			self.Emit(IrInst.CallDirect(hi, mulHiName, [aLo, bLo], .U64, 8))
+			if !self.IsConstZeroU64InBlock(bHi) {
+				let c1 = self.NewVReg("U64")
+				self.Emit(IrInst.BinOp(c1, "*", aLo, bHi, .U64))
+				let hNext = self.NewVReg("U64")
+				self.Emit(IrInst.BinOp(hNext, "+", hi, c1, .U64))
+				hi = hNext
+			}
+			if !self.IsConstZeroU64InBlock(aHi) {
+				let c2 = self.NewVReg("U64")
+				self.Emit(IrInst.BinOp(c2, "*", aHi, bLo, .U64))
+				let hNext = self.NewVReg("U64")
+				self.Emit(IrInst.BinOp(hNext, "+", hi, c2, .U64))
+				hi = hNext
+			}
 			return self.EmitI128Pack(lo, hi, linType)
 		}
 		// "/" or "%"
