@@ -166,6 +166,42 @@ test *args="": _ensure-bin
 bench *args="": _ensure-bin
     {{lin}} bench {{args}}
 
+# 运行端到端热更新微基准（基线 --hot-update + lin patch v2，校验标量与 VM->AOT sret 零堆分配）
+[windows]
+bench-hot: _ensure-bin
+    $ErrorActionPreference = 'Stop'; \
+    $dir = '.lin\tmp\bench_hot'; \
+    if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }; \
+    New-Item -ItemType Directory -Force -Path "$dir\src" | Out-Null; \
+    Copy-Item 'benchmarks\hot_update\main.lin' "$dir\src\main.lin" -Force; \
+    Copy-Item 'benchmarks\hot_update\v1\rules.lin' "$dir\src\rules.lin" -Force; \
+    try { \
+        & .\.lin\bin\lin.exe build "$dir\src" --hot-update --emit-meta "$dir\base.linmeta" -o "$dir\bench_hot.exe"; \
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+        Copy-Item 'benchmarks\hot_update\v2\rules.lin' "$dir\src\rules.lin" -Force; \
+        & .\.lin\bin\lin.exe patch --baseline "$dir\base.linmeta" --patch-id 2 -o "$dir\v2.lbc" "$dir\src"; \
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+        & "$dir\bench_hot.exe" "$dir\v2.lbc"; \
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } \
+    } finally { \
+        Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue \
+    }
+
+[unix]
+bench-hot: _ensure-bin
+    #!/usr/bin/env sh
+    set -eu
+    dir=".lin/tmp/bench_hot"
+    rm -rf "${dir}"
+    mkdir -p "${dir}/src"
+    trap 'rm -rf "${dir}"' EXIT
+    cp benchmarks/hot_update/main.lin "${dir}/src/main.lin"
+    cp benchmarks/hot_update/v1/rules.lin "${dir}/src/rules.lin"
+    ./.lin/bin/lin build "${dir}/src" --hot-update --emit-meta "${dir}/base.linmeta" -o "${dir}/bench_hot"
+    cp benchmarks/hot_update/v2/rules.lin "${dir}/src/rules.lin"
+    ./.lin/bin/lin patch --baseline "${dir}/base.linmeta" --patch-id 2 -o "${dir}/v2.lbc" "${dir}/src"
+    "${dir}/bench_hot" "${dir}/v2.lbc"
+
 # 运行指定 .lin 文件或目录（若已存在 .lin/bin/lin 则直接复用；改动 compiler 后请先执行 just build）
 run target: _ensure-bin
     {{lin}} run {{target}}
