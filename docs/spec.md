@@ -965,7 +965,7 @@ fun Mode() -> String { "serial" }
 | `ToString`、运算符 Trait | 插值和运算符表达式按第 2.7 节及第 6.4 节选用内建操作或用户实现 |
 | `Channel[T]`、`Task[T]`、`Mutex[T]` | 收发、等待与共享可变状态的同步见第 9 章。时间限制使用 `std.time.Duration` |
 | `core.ffi`、`core.mem`、`core.alloc` | 处理 C 类型、底层内存与显式分配。分配器、长度和对齐必须与释放操作匹配。`std.alloc` 为已弃用的兼容接口 |
-| `std.ffi` | `ToCString` 返回 `?*U8`。输入含内部 NUL 或分配失败时返回 `.None`。成功时调用者负责用 `core.alloc.Free` 释放。`GcHandle` 必须显式释放或关闭 |
+| `std.ffi` | `ToCString` 返回 `?*U8`。输入含内部 NUL 或分配失败时返回 `.None`。成功时调用者负责用 `core.alloc.Free` 释放。`GcHandle` 必须显式释放或关闭。`DynamicLib` 在动态链接原生平台上按需加载共享库（不适用于默认零 libc 静态 Linux、WASM、JS 或裸机），句柄共享引用并须显式调用 `Close()` |
 | `std.io` | `Reader.Read` 可以短读，`Writer.Write` 可以短写。以 `io.IoError` 报告错误的操作需要显式处理或传播 |
 | `std.serde`、`std.json` | `Serialize` 与 `Deserialize` 按类型提供实现，`json.Encode` 与 `json.Decode[T]` 返回带错误的结果。`json.Parse` 产生动态 `Value` |
 | `std.testing` | `@Test`、`@Bench` 与 `@Fuzz` 由对应工具收集。测试方法可调用 `Snapshot` 与 `ForAll`。测试与基准上下文由驱动程序提供 |

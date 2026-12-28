@@ -965,7 +965,7 @@ This section defines library behavior on which the language and tools depend. Fo
 | `ToString`, operator traits | Interpolation and operators select built-in operations or implementations under sections 2.7 and 6.4 |
 | `Channel[T]`, `Task[T]`, `Mutex[T]` | Section 9 defines communication, joining and synchronization of shared mutable state. Timeouts use `std.time.Duration` |
 | `core.ffi`, `core.mem`, `core.alloc` | C types, memory primitives and explicit allocation. Deallocation must match allocator, size and alignment. `std.alloc` is a deprecated compatibility interface |
-| `std.ffi` | `ToCString` returns `?*U8`. An interior NUL or allocation failure gives `.None`. On success the caller releases the buffer with `core.alloc.Free`. Explicitly free or close each `GcHandle` |
+| `std.ffi` | `ToCString` returns `?*U8`. An interior NUL or allocation failure gives `.None`. On success the caller releases the buffer with `core.alloc.Free`. Explicitly free or close each `GcHandle`. `DynamicLib` loads shared libraries at runtime on dynamically linked native targets (unsupported on zero-libc static Linux, WASM, JS, and bare-metal); handles share ownership and must be closed via `Close()` |
 | `std.io` | `Reader.Read` and `Writer.Write` may transfer fewer bytes than requested. Operations reporting `io.IoError` require handling or propagation |
 | `std.serde`, `std.json` | Typed operations use `Serialize` and `Deserialize`. `json.Encode` and `json.Decode[T]` return fallible results. `json.Parse` produces a dynamic `Value` |
 | `std.testing` | Tools collect `@Test`, `@Bench` and `@Fuzz` entry points. Tests can call `Snapshot` and `ForAll`. The driver supplies testing and benchmark contexts |

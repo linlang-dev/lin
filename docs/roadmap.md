@@ -15,7 +15,7 @@
 - [ ] **`std.tls` 解耦底层流（薄壳泛型 `Stream[S]`）**：保持 TLS 1.3 握手与加密核心非泛型，仅将外层读写抽象为薄壳泛型 `Stream[S]`，支持 Unix Domain Socket、代理隧道与单测 mock 复用且不显著膨胀代码体积
 - [ ] **`std.net` 受控句柄逃生舱（`AsRawFd()` / `AsRawSocket()`）**：在保持 `SocketInner` 封装的前提下提供受控原始句柄访问，满足系统编程与第三方协议栈底层集成需求
 - [ ] **`std.net` 批量 UDP（`recvmmsg` / `sendmmsg`）与 `UDP_GSO` / `UDP_GRO`**：与运行时异步 Netpoller 非阻塞读写及唤醒机制协同封装跨平台批量收发 API（非 Linux 平台自动降级为循环收发）
-- [ ] **`std.ffi.DynamicLib`（`dlopen` / `LoadLibrary`）**：提供通用动态库加载与符号查找能力，明确仅支持 Windows / macOS / 动态链接 Linux，不适用于默认零 libc 静态 Linux 产物
+- [x] **`std.ffi.DynamicLib`（`dlopen` / `LoadLibrary`）**：已完成跨平台动态库加载与 `SymbolAs[F]` 强类型符号查找（Windows `LoadLibraryW` UTF-16 / Unix `dlopen` / 不支持目标 `.Unsupported`），明确仅支持 Windows / macOS / FreeBSD / Android / OHOS / 动态链接 Linux，不适用于默认零 libc 静态 Linux 产物；配套补齐 `FindThirdPartyLinuxExtern` 可达性分析与 DCE 按需 vtable 物化、`std.net`/`std.process` 去 `std.ffi` 解耦，以及四架构 ELF64 第三方 `.so` 自动写入 `DT_RUNPATH = "$ORIGIN"`
 
 ---
 
