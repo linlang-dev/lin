@@ -694,6 +694,173 @@ struct RawRecord {
 	payload: List[U8]
 }
 
+struct ParsedServerHello {
+	cipherSuite: U16
+	isSha384: Bool
+	serverPub: Array[U8, 32]
+}
+
+fun ParseTlsRecordHeader(hdr: Slice[U8]) -> struct(U8, I64) ! io.IoError {
+	if hdr.Len() < 5 {
+		return .Err(io.IoError.New(.InvalidInput, "tls: truncated record header"))
+	}
+	let rtype = hdr[0]
+	let rlen = ((hdr[3] as I64) << 8) | (hdr[4] as I64)
+	if rlen > 16384 + 256 {
+		return .Err(io.IoError.New(.InvalidInput, "tls: record exceeds RFC 8446 maximum length"))
+	}
+	.Ok(.(rtype, rlen))
+}
+
+fun StripTlsInnerPlaintext(pt: Slice[U8]) -> struct(U8, I64) ! io.IoError {
+	var end = pt.Len() - 1
+	for end >= 0 && pt[end] == 0u8 {
+		end -= 1
+	}
+	if end < 0 {
+		return .Err(io.IoError.New(.InvalidInput, "tls: empty TLSInnerPlaintext"))
+	}
+	.Ok(.(pt[end], end))
+}
+
+fun ParseTlsAlertDesc(payload: Slice[U8]) -> I64 {
+	if payload.Len() >= 2 {
+		payload[1] as I64
+	} else {
+		-1
+	}
+}
+
+fun ParseServerHello(shMsg: Slice[U8]) -> ParsedServerHello ! io.IoError {
+	if shMsg.Len() < 42 || shMsg[0] != TLS_HS_SERVER_HELLO {
+		return .Err(io.IoError.New(.InvalidInput, "tls: expected ServerHello"))
+	}
+	if crypto.ConstantTimeEq(shMsg[6..38], TLS_HRR_RANDOM.AsSlice()) {
+		return .Err(io.IoError.New(.Unsupported, "tls: server requested HelloRetryRequest (unsupported key share group)"))
+	}
+	var pos: I64 = 4 + 2 + 32 // header + legacy_version + random
+	let sidLen = shMsg[pos] as I64
+	pos += 1 + sidLen
+	if pos + 5 > shMsg.Len() {
+		return .Err(io.IoError.New(.InvalidInput, "tls: truncated ServerHello"))
+	}
+	let suite = ((shMsg[pos] as U16) << 8u16) | (shMsg[pos + 1] as U16)
+	pos += 3 // cipher_suite + legacy_compression_method
+	if suite != TLS_CIPHER_AES_128_GCM_SHA256 && suite != TLS_CIPHER_AES_256_GCM_SHA384 &&
+			suite != TLS_CIPHER_CHACHA20_POLY1305_SHA256 {
+		return .Err(io.IoError.New(.Unsupported, "tls: unsupported TLS 1.3 cipher suite"))
+	}
+	let isSha384 = suite == TLS_CIPHER_AES_256_GCM_SHA384
+	let extsLen = ((shMsg[pos] as I64) << 8) | (shMsg[pos + 1] as I64)
+	pos += 2
+	let extsEnd = pos + extsLen
+	if extsEnd > shMsg.Len() {
+		return .Err(io.IoError.New(.InvalidInput, "tls: truncated ServerHello extensions"))
+	}
+	var isTls13 = false
+	var hasServerPub = false
+	var serverPub: Array[U8, 32] = Array.Zero()
+	for pos + 4 <= extsEnd {
+		let etype = ((shMsg[pos] as U16) << 8u16) | (shMsg[pos + 1] as U16)
+		let elen = ((shMsg[pos + 2] as I64) << 8) | (shMsg[pos + 3] as I64)
+		pos += 4
+		if pos + elen > extsEnd {
+			break
+		}
+		if etype == 0x002bu16 && elen == 2 {
+			let ver = ((shMsg[pos] as U16) << 8u16) | (shMsg[pos + 1] as U16)
+			if ver == 0x0304u16 {
+				isTls13 = true
+			}
+		} else if etype == 0x0033u16 && elen >= 4 {
+			let grp = ((shMsg[pos] as U16) << 8u16) | (shMsg[pos + 1] as U16)
+			let klen = ((shMsg[pos + 2] as I64) << 8) | (shMsg[pos + 3] as I64)
+			if grp == 0x001du16 && klen == 32 && pos + 4 + 32 <= extsEnd {
+				var i: I64 = 0
+				for i < 32 {
+					serverPub[i] = shMsg[pos + 4 + i]
+					i += 1
+				}
+				hasServerPub = true
+			}
+		}
+		pos += elen
+	}
+	if !isTls13 || !hasServerPub {
+		return .Err(io.IoError.New(.Unsupported, "tls: server did not negotiate TLS 1.3 with X25519"))
+	}
+	.Ok(ParsedServerHello{ cipherSuite: suite; isSha384: isSha384; serverPub: serverPub })
+}
+
+fun ParseEncryptedExtensionsAlpn(msg: Slice[U8]) -> String {
+	var negotiatedAlpn = ""
+	if msg.Len() >= 6 && msg[0] == TLS_HS_ENCRYPTED_EXTENSIONS {
+		let eeLen = ((msg[4] as I64) << 8) | (msg[5] as I64)
+		var ep: I64 = 6
+		let eeEnd = 6 + eeLen
+		for ep + 4 <= eeEnd && ep + 4 <= msg.Len() {
+			let et = ((msg[ep] as U16) << 8u16) | (msg[ep + 1] as U16)
+			let el = ((msg[ep + 2] as I64) << 8) | (msg[ep + 3] as I64)
+			ep += 4
+			if et == 0x0010u16 && el >= 3 && ep + el <= msg.Len() {
+				let pLen = msg[ep + 2] as I64
+				if 3 + pLen <= el {
+					negotiatedAlpn = String.FromBytes(msg[ep + 3..ep + 3 + pLen])
+				}
+			}
+			ep += el
+		}
+	}
+	negotiatedAlpn
+}
+
+fun ParseCertificateMsg(msg: Slice[U8], certChain: List[crypto.X509Cert]) -> Unit ! io.IoError {
+	if msg.Len() < 8 || msg[0] != TLS_HS_CERTIFICATE {
+		return .Err(io.IoError.New(.InvalidInput, "tls: truncated Certificate message"))
+	}
+	let ctxLen = msg[4] as I64
+	var cp = 5 + ctxLen
+	if cp + 3 > msg.Len() {
+		return .Err(io.IoError.New(.InvalidInput, "tls: truncated Certificate list"))
+	}
+	let listLen = ((msg[cp] as I64) << 16) | ((msg[cp + 1] as I64) << 8) | (msg[cp + 2] as I64)
+	cp += 3
+	let listEnd = cp + listLen
+	for cp + 3 <= listEnd && cp + 3 <= msg.Len() {
+		let cLen = ((msg[cp] as I64) << 16) | ((msg[cp + 1] as I64) << 8) | (msg[cp + 2] as I64)
+		cp += 3
+		if cp + cLen > msg.Len() {
+			break
+		}
+		let certRes = crypto.X509Cert.ParseDer(msg[cp..cp + cLen])
+		match certRes {
+			.Ok(c) => certChain.Push(c)
+			.Err(e) => {
+				return .Err(io.IoError.New(.InvalidInput, e.message))
+			}
+		}
+		cp += cLen
+		if cp + 2 > msg.Len() {
+			break
+		}
+		let extLen = ((msg[cp] as I64) << 8) | (msg[cp + 1] as I64)
+		cp += 2 + extLen
+	}
+	.Ok(.())
+}
+
+fun ParseCertificateVerifyHeader(msg: Slice[U8]) -> struct(U16, Slice[U8]) ! io.IoError {
+	if msg.Len() < 8 || msg[0] != TLS_HS_CERTIFICATE_VERIFY {
+		return .Err(io.IoError.New(.InvalidInput, "tls: invalid CertificateVerify"))
+	}
+	let scheme = ((msg[4] as U16) << 8u16) | (msg[5] as U16)
+	let sigLen = ((msg[6] as I64) << 8) | (msg[7] as I64)
+	if 8 + sigLen > msg.Len() {
+		return .Err(io.IoError.New(.InvalidInput, "tls: truncated CertificateVerify signature"))
+	}
+	.Ok(.(scheme, msg[8..8 + sigLen]))
+}
+
 def Stream {
 	fun WritePlainRecord(var self, contentType: U8, payload: Slice[U8]) -> Unit ! io.IoError {
 		let rec = List[U8].WithCapacity(5 + payload.Len())
@@ -730,11 +897,7 @@ def Stream {
 		for true {
 			hdr.Clear()
 			try ReadExactTcp(var self.tcp, hdr, 5)
-			let rtype = hdr[0]
-			let rlen = ((hdr[3] as I64) << 8) | (hdr[4] as I64)
-			if rlen > 16384 + 256 {
-				return .Err(io.IoError.New(.InvalidInput, "tls: record exceeds RFC 8446 maximum length"))
-			}
+			let .(rtype, rlen) = try ParseTlsRecordHeader(hdr.AsSlice())
 			wire.Clear()
 			if rlen > 0 {
 				try ReadExactTcp(var self.tcp, wire, rlen)
@@ -756,14 +919,7 @@ def Stream {
 					defer TlsReleaseBuf(pt)
 					try self.readCipher.OpenInto(pt, wire.AsSlice(), hdr.AsSlice())
 					// Strip trailing zero padding to locate inner content type
-					var end = pt.Len() - 1
-					for end >= 0 && pt[end] == 0u8 {
-						end -= 1
-					}
-					if end < 0 {
-						return .Err(io.IoError.New(.InvalidInput, "tls: empty TLSInnerPlaintext"))
-					}
-					let innerType = pt[end]
+					let .(innerType, end) = try StripTlsInnerPlaintext(pt.AsSlice())
 					if end > 0 {
 						outPayload.AppendSlice(pt.AsSlice()[0..end])
 					}
@@ -817,11 +973,7 @@ def Stream {
 			}
 			let rec = try self.ReadRecord()
 			if rec.contentType == TLS_RECORD_ALERT {
-				let desc = if rec.payload.Len() >= 2 {
-					rec.payload[1] as I64
-				} else {
-					-1
-				}
+				let desc = ParseTlsAlertDesc(rec.payload.AsSlice())
 				return .Err(io.IoError.New(.ConnectionReset, "tls: received alert during handshake (desc=" + desc.ToString() + ")"))
 			}
 			if rec.contentType != TLS_RECORD_HANDSHAKE {
@@ -871,74 +1023,18 @@ def Stream {
 			crypto.Zeroize(clientPriv.AsSlice())
 			return .Err(io.IoError.New(.InvalidInput, "tls: trailing plaintext handshake bytes after ServerHello"))
 		}
-		if shMsg.Len() < 42 || shMsg[0] != TLS_HS_SERVER_HELLO {
-			crypto.Zeroize(clientPriv.AsSlice())
-			return .Err(io.IoError.New(.InvalidInput, "tls: expected ServerHello"))
-		}
-		if crypto.ConstantTimeEq(shMsg.AsSlice()[6..38], TLS_HRR_RANDOM.AsSlice()) {
-			crypto.Zeroize(clientPriv.AsSlice())
-			return .Err(io.IoError.New(.Unsupported, "tls: server requested HelloRetryRequest (unsupported key share group)"))
+		let parsedSh = match ParseServerHello(shMsg.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => {
+				crypto.Zeroize(clientPriv.AsSlice())
+				return .Err(e)
+			}
 		}
 		transcript.Update(shMsg.AsSlice())
-
-		var pos: I64 = 4 + 2 + 32 // header + legacy_version + random
-		let sidLen = shMsg[pos] as I64
-		pos += 1 + sidLen
-		if pos + 5 > shMsg.Len() {
-			crypto.Zeroize(clientPriv.AsSlice())
-			return .Err(io.IoError.New(.InvalidInput, "tls: truncated ServerHello"))
-		}
-		let suite = ((shMsg[pos] as U16) << 8u16) | (shMsg[pos + 1] as U16)
-		pos += 3 // cipher_suite + legacy_compression_method
-		if suite != TLS_CIPHER_AES_128_GCM_SHA256 && suite != TLS_CIPHER_AES_256_GCM_SHA384 &&
-				suite != TLS_CIPHER_CHACHA20_POLY1305_SHA256 {
-			crypto.Zeroize(clientPriv.AsSlice())
-			return .Err(io.IoError.New(.Unsupported, "tls: unsupported TLS 1.3 cipher suite"))
-		}
-		let isSha384 = suite == TLS_CIPHER_AES_256_GCM_SHA384
+		let suite = parsedSh.cipherSuite
+		let isSha384 = parsedSh.isSha384
+		let serverPub = parsedSh.serverPub
 		st.cipherSuite = suite
-
-		// Parse ServerHello extensions: supported_versions (0x002b) & key_share (0x0033)
-		let extsLen = ((shMsg[pos] as I64) << 8) | (shMsg[pos + 1] as I64)
-		pos += 2
-		let extsEnd = pos + extsLen
-		if extsEnd > shMsg.Len() {
-			crypto.Zeroize(clientPriv.AsSlice())
-			return .Err(io.IoError.New(.InvalidInput, "tls: truncated ServerHello extensions"))
-		}
-		var isTls13 = false
-		var hasServerPub = false
-		var serverPub: Array[U8, 32] = Array.Zero()
-		for pos + 4 <= extsEnd {
-			let etype = ((shMsg[pos] as U16) << 8u16) | (shMsg[pos + 1] as U16)
-			let elen = ((shMsg[pos + 2] as I64) << 8) | (shMsg[pos + 3] as I64)
-			pos += 4
-			if pos + elen > extsEnd {
-				break
-			}
-			if etype == 0x002bu16 && elen == 2 {
-				let ver = ((shMsg[pos] as U16) << 8u16) | (shMsg[pos + 1] as U16)
-				if ver == 0x0304u16 {
-					isTls13 = true
-				}
-			} else if etype == 0x0033u16 && elen >= 4 {
-				let grp = ((shMsg[pos] as U16) << 8u16) | (shMsg[pos + 1] as U16)
-				let klen = ((shMsg[pos + 2] as I64) << 8) | (shMsg[pos + 3] as I64)
-				if grp == 0x001du16 && klen == 32 && pos + 4 + 32 <= extsEnd {
-					i = 0
-					for i < 32 {
-						serverPub[i] = shMsg[pos + 4 + i]
-						i += 1
-					}
-					hasServerPub = true
-				}
-			}
-			pos += elen
-		}
-		if !isTls13 || !hasServerPub {
-			crypto.Zeroize(clientPriv.AsSlice())
-			return .Err(io.IoError.New(.Unsupported, "tls: server did not negotiate TLS 1.3 with X25519"))
-		}
 
 		// Compute X25519 shared secret and derive handshake traffic keys
 		var sharedArr = match crypto.X25519(clientPriv, serverPub) {
@@ -991,67 +1087,19 @@ def Stream {
 			let mtype = msg[0]
 			if mtype == TLS_HS_ENCRYPTED_EXTENSIONS {
 				transcript.Update(msg.AsSlice())
-				if msg.Len() >= 6 {
-					let eeLen = ((msg[4] as I64) << 8) | (msg[5] as I64)
-					var ep: I64 = 6
-					let eeEnd = 6 + eeLen
-					for ep + 4 <= eeEnd && ep + 4 <= msg.Len() {
-						let et = ((msg[ep] as U16) << 8u16) | (msg[ep + 1] as U16)
-						let el = ((msg[ep + 2] as I64) << 8) | (msg[ep + 3] as I64)
-						ep += 4
-						if et == 0x0010u16 && el >= 3 && ep + el <= msg.Len() {
-							let pLen = msg[ep + 2] as I64
-							if 3 + pLen <= el {
-								st.negotiatedAlpn = String.FromBytes(msg.AsSlice()[ep + 3..ep + 3 + pLen])
-							}
-						}
-						ep += el
-					}
+				let alpn = ParseEncryptedExtensionsAlpn(msg.AsSlice())
+				if alpn != "" {
+					st.negotiatedAlpn = alpn
 				}
 			} else if mtype == TLS_HS_CERTIFICATE {
 				transcript.Update(msg.AsSlice())
-				if msg.Len() < 8 {
-					return .Err(io.IoError.New(.InvalidInput, "tls: truncated Certificate message"))
-				}
-				let ctxLen = msg[4] as I64
-				var cp = 5 + ctxLen
-				if cp + 3 > msg.Len() {
-					return .Err(io.IoError.New(.InvalidInput, "tls: truncated Certificate list"))
-				}
-				let listLen = ((msg[cp] as I64) << 16) | ((msg[cp + 1] as I64) << 8) | (msg[cp + 2] as I64)
-				cp += 3
-				let listEnd = cp + listLen
-				for cp + 3 <= listEnd && cp + 3 <= msg.Len() {
-					let cLen = ((msg[cp] as I64) << 16) | ((msg[cp + 1] as I64) << 8) | (msg[cp + 2] as I64)
-					cp += 3
-					if cp + cLen > msg.Len() {
-						break
-					}
-					let certRes = crypto.X509Cert.ParseDer(msg.AsSlice()[cp..cp + cLen])
-					match certRes {
-						.Ok(c) => certChain.Push(c)
-						.Err(e) => {
-							return .Err(io.IoError.New(.InvalidInput, e.message))
-						}
-					}
-					cp += cLen
-					if cp + 2 > msg.Len() {
-						break
-					}
-					let extLen = ((msg[cp] as I64) << 8) | (msg[cp + 1] as I64)
-					cp += 2 + extLen
-				}
+				try ParseCertificateMsg(msg.AsSlice(), certChain)
 			} else if mtype == TLS_HS_CERTIFICATE_VERIFY {
-				if certChain.Len() == 0 || msg.Len() < 8 {
+				if certChain.Len() == 0 {
 					return .Err(io.IoError.New(.InvalidInput, "tls: invalid CertificateVerify"))
 				}
 				let preHash = transcript.CurrentHash(isSha384)
-				let scheme = ((msg[4] as U16) << 8u16) | (msg[5] as U16)
-				let sigLen = ((msg[6] as I64) << 8) | (msg[7] as I64)
-				if 8 + sigLen > msg.Len() {
-					return .Err(io.IoError.New(.InvalidInput, "tls: truncated CertificateVerify signature"))
-				}
-				let sigSlice = msg.AsSlice()[8..8 + sigLen]
+				let .(scheme, sigSlice) = try ParseCertificateVerifyHeader(msg.AsSlice())
 				if !VerifyCertVerifySig(certChain[0], scheme, sigSlice, preHash.AsSlice()) {
 					return .Err(io.IoError.New(.PermissionDenied, "tls: server CertificateVerify signature failed"))
 				}
@@ -1271,15 +1319,11 @@ def Stream: io.Reader {
 					hp += 4 + hmLen
 				}
 			} else if rtype == TLS_RECORD_ALERT {
-				if recBuf.Len() >= 2 && recBuf[1] == 0u8 {
+				let desc = ParseTlsAlertDesc(recBuf.AsSlice())
+				if desc == 0 {
 					// close_notify
 					self.eof = true
 					return .Ok(0)
-				}
-				let desc = if recBuf.Len() >= 2 {
-					recBuf[1] as I64
-				} else {
-					-1
 				}
 				return .Err(io.IoError.New(.ConnectionReset, "tls: peer sent alert (desc=" + desc.ToString() + ")"))
 			}
