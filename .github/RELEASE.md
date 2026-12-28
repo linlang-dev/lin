@@ -7,6 +7,8 @@
 ## 一、硬红线（严禁违反）
 
 1. **未获用户明确确认，严禁执行任何外部不可逆操作**：包括 `git push`、`git push origin <tag>`、点击/调用发布 Draft Release、向插件市场推送、或运行 `just bump-stage0 publish`。
+   - **轨道 A（预发布 `beta` / `rc`）单次授权例外**：当用户已明确下达预发布指令（如“发 `0.22.0-beta.x`”）且目标版本号明确时，视为已授权连续执行 A1–A6（含推送 `main`/tag、补齐双语说明并发布 Pre-release、等待 `pages-on-release.yml` → `pages.yml` 部署与产物抽测），**中途不再反复停顿确认**；仅在门禁/CI/校验失败或版本号存在歧义时停下汇报。
+   - **轨道 B / C / D（正式发布、维护分支补丁、Stage0 刷新）**：仍严格保留全部 `STOP` 检查点，推送与 Publish 前必须逐项确认。
 2. **Tag 不可变铁律**：严禁删除或 force-push 覆盖任何已推送的 `[0-9]*.[0-9]*` tag（含 `beta` / `rc`）。发现问题一律递增版本号重发（`beta.2` / `rc.2` / `0.x.1`）。
 3. **禁止手工改版本号**：统一使用 `just release-prep`、`just release-post`、`just release-check` 管理版本号。
 4. **零 404 窗口铁律**：**严禁在正式 Draft Release 尚未点击 Publish 之前修改 `site/site.js` 的 `release` 常量**（该文件只在 Publish 完成后的 `just release-post <next-dev> <ver>` 阶段更新）。
@@ -60,8 +62,9 @@ git add compiler/lin.toml compiler/manifest/workspace.lin
 git commit -m "chore(release): 进入 <NEXT_DEV>"
 ```
 
-### A3. `STOP` — 请求用户确认推送
-向用户汇报：`git log -n 3 --oneline`、`git show <VER> --stat`、`just test-all` 结果。得到明确同意后再执行：
+### A3. 推送 `main` 与 Tag（单次授权后连续执行）
+> 若用户已明确指示发布本次预发布版本，则直接执行以下推送并继续 A4–A6；若仅为演练或用户未授权发布，则停在此处汇报 `git log -n 3 --oneline`、`git show <VER> --stat` 与 `just test-all` 结果后再推送。
+
 ```bash
 git push origin main
 git push origin <VER>
@@ -74,10 +77,10 @@ git push origin <VER>
 - `actions/attest-build-provenance@v4` 完成 SLSA 构建来源证明签发；
 - 已创建 **Draft + Pre-release**。
 
-### A5. `STOP` — 准备预发布说明并请用户审核 Publish
-- 按 [.github/prerelease-notes-template.md](prerelease-notes-template.md) 整理中英双语说明（含测试重点、已知限制、正确管道命令 `curl -fsSL https://linlang-dev.github.io/lin/install.sh | LIN_VERSION=<VER> sh`）。
-- **确认 Draft 勾选了 `Pre-release`**，然后请用户审核并点击 **Publish release**（或获得用户明确授权后再通过 `gh release edit` 补充说明并发布）。
-- 验证副作用：`latest` 未被改变、`publish-vscode.yml` 已被跳过、`pages.yml` 自动运行并更新 `site/releases.json` 与 API 文档/语言规范的预发布版本下拉项（官网默认安装命令仍指向稳定版）。
+### A5. 补齐预发布说明、发布 Pre-release 并校验副作用
+- 按 [.github/prerelease-notes-template.md](prerelease-notes-template.md) 整理中英双语说明（含测试重点、已知限制、正确管道命令 `curl -fsSL https://linlang-dev.github.io/lin/install.sh | LIN_VERSION=<VER> sh` 及 macOS 真机/交叉构建真实状态）。
+- **确认 Draft 勾选了 `Pre-release` 且 `make_latest=false`**，直接通过 `gh api --method PATCH`（或页面 **Publish release**）发布；用户未事先授权发布时再停下等待审核。
+- 验证副作用：`latest` 未被改变、`publish-vscode.yml` 已被跳过、`pages-on-release.yml` 成功并自动在 `main` 上转发触发 `pages.yml`（更新 `site/releases.json` 与 API 文档/语言规范的预发布版本下拉项，官网默认安装命令仍指向稳定版）。
 
 ### A6. 发布后抽测
 ```bash
@@ -127,7 +130,7 @@ git push origin <VER>
 - 向用户提交 Draft Release 链接与说明草稿，**等待用户审核并点击 Publish release**。
 - Publish 后自动触发（须盯到全部变绿）：
   1. GitHub 将 `<VER>` 设为 `Latest`；
-  2. `.github/workflows/pages.yml`（固定 `ref: main`）拉取 `lin-docs-<VER>.tar.gz` 与 Spec 快照更新文档菜单；
+  2. `.github/workflows/pages-on-release.yml` 自动在 `main` 上转发触发 `.github/workflows/pages.yml`（满足 `github-pages` 环境分支保护规则并防止回滚官网），拉取 `lin-docs-<VER>.tar.gz` 与 Spec 快照更新文档菜单；
   3. `.github/workflows/publish-vscode.yml` 校验 `SHA256SUMS.txt` 后发布 `lin-<VER>-vscode.vsix` 到 VS Code Marketplace 与 Open VSX。
 
 ### B6. 发版后收尾（更新官网首页下载 + 进入下轮 `-dev`）
@@ -176,7 +179,7 @@ git commit -m "chore(release): 更新官网至 <VER> 并进入 <NEXT_DEV>"
 5. **`STOP` — 审核 Draft Release 并提示用户取消勾选 `Set as the latest release`**，点击 **Publish release** 后：
    - `latest` 不受影响（用户不会从 `0.22.0` 降级）；
    - `publish-vscode.yml` 检测到低于最高稳定版，自动跳过插件市场发布；
-   - `pages.yml`（固定 `ref: main`）自动把文档菜单里的 `0.21.3` 更新为 `0.21.4`，不会回滚官网或 Playground。
+   - `pages-on-release.yml` 自动在 `main` 上转发触发 `pages.yml`，把文档菜单里的 `0.21.3` 更新为 `0.21.4`，不会回滚官网或 Playground。
 6. **严禁**把 `0.21.4` 写入 `main` 分支的 `site/site.js`。
 
 ---

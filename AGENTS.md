@@ -80,7 +80,7 @@ just release-post <dev> [stable] # 发版后切回 X.Y.Z-dev，正式版同步�
 
 ## 版本与发布流程
 
-> **AI 执行规范**：执行任何发版、预发布、补发或 Stage0 刷新操作前，**必须先完整阅读 [.github/RELEASE.md](.github/RELEASE.md)**，严格按其中的硬红线与 `STOP` 确认检查点执行，严禁跳步或擅自推送。
+> **AI 执行规范**：执行任何发版、预发布、补发或 Stage0 刷新操作前，**必须先完整阅读 [.github/RELEASE.md](.github/RELEASE.md)**。轨道 A（`beta` / `rc` 预发布）在用户明确下达发版指令且目标版本号无歧义时，可单次授权连续执行 A1–A6（中途不再反复停顿确认，仅在门禁/CI/校验失败时停止）；轨道 B / C / D 仍严格按文档中的 `STOP` 检查点逐项确认。
 
 - 版本号遵循严格 SemVer 2.0.0：
   - 日常开发：`0.MINOR.0-dev`（确保 `lin version` 明确区分开发版与发布版）
@@ -89,11 +89,11 @@ just release-post <dev> [stable] # 发版后切回 X.Y.Z-dev，正式版同步�
   - 正式发布：`0.MINOR.0`（重要特性/新后端/标准库扩充）或 `0.MINOR.PATCH`（纯缺陷修复与稳定性加固）
 - 版本单一真相源为 `compiler/manifest/workspace.lin`（`LIN_VERSION`）与 `compiler/lin.toml`（`version`）；`editors/vscode/package.json` 仅在**正式版**于 `release-prep` 更新，官网 `site/site.js` 的 `release` 常量仅在**正式版 Draft Release 点击 Publish 后**由 `release-post` 更新（避免发布期间官网下载 404）。`justfile` 的 `bootstrap_ver` 指向独立快照仓库 `linlang-dev/bootstrap`，与编译器发版**解耦**（按需运行 `just bump-stage0` 升级）。
 - **不可变 Tag 铁律**：已推送的发布 tag（含 `beta`/`rc`）严禁删除或 force-push 覆盖，发现问题一律递增版本号。
-- **双轨发布自动化（`.github/workflows/release.yml` + `publish-vscode.yml` + `pages.yml`）**：
+- **双轨发布自动化（`.github/workflows/release.yml` + `publish-vscode.yml` + `pages-on-release.yml` + `pages.yml`）**：
   - `preflight` 自动运行 `just release-check "$TAG"`，校验 tag 与源码版本完全一致；
   - 预发布 tag（含 `-`）自动添加 `--prerelease`（不覆盖 `latest`）；所有 tag 均通过 `actions/attest-build-provenance@v4` 签发 SLSA 构建来源证明（可用 `gh attestation verify` 验真），并先创建 **Draft Release**（重跑自动按 API ID 识别并更新已有 Draft，不重复创建）；
-  - 维护者点击 **Publish** 是唯一对外生效开关：稳定版自动触发 `pages.yml`（固定 `ref: main` 防回滚官网）与 `publish-vscode.yml`（校验 `SHA256SUMS.txt` 后发布 Marketplace / Open VSX）；预发布版自动触发 `pages.yml` 更新官网预发布徽章/下载切换与 API/Spec 预发布下拉项（待正式版上线后自动退场），同时保持 `latest` 不变并跳过 `publish-vscode.yml`。
+  - Publish 是唯一对外生效开关：稳定版由 `pages-on-release.yml` 在 `main` 上转发触发 `pages.yml`（满足 `github-pages` 环境分支保护规则并防回滚官网），同时触发 `publish-vscode.yml`（校验 `SHA256SUMS.txt` 后发布 Marketplace / Open VSX）；预发布版同样通过 `pages-on-release.yml` → `pages.yml` 更新官网预发布徽章/下载切换与 API/Spec 预发布下拉项（待正式版上线后自动退场），同时保持 `latest` 不变并跳过 `publish-vscode.yml`。
 - **标准操作闭环**：
-  1. **发版准备**：确认 `main` CI 与本地 `just test-all` 全绿、文档/规范/Changelog 核对完毕，运行 `just release-prep <ver>`，提交 `chore(release): 发布 <ver>` 并打 tag `<ver>` 推送触发 Release CI。
-  2. **审核发布**：按 `.github/release-notes-template.md`（正式版）或 `.github/prerelease-notes-template.md`（预发布版）补齐 Draft Release 说明后点击 Publish，并抽测 `lin toolchain install <ver>`（或指定 `LIN_VERSION=<ver>` 安装）。
+  1. **发版准备**：确认 `main` CI 与本地 `just test-all` 全绿、文档/规范/Changelog 核对完毕，运行 `just release-prep <ver>`，提交 `chore(release): 发布 <ver>` 并打 tag `<ver>`（预发布立即 `release-post <next-dev>`），推送触发 Release CI。
+  2. **发布与验真**：按 `.github/release-notes-template.md`（正式版，须人工审核 Publish）或 `.github/prerelease-notes-template.md`（预发布版，单次授权后可直接补齐并发布 Pre-release）完成发布，并抽测 `lin toolchain install <ver>`（或指定 `LIN_VERSION=<ver>` 安装）与 `gh attestation verify`。
   3. **发版后收尾**：运行 `just release-post <next-dev> [<ver>]`（预发布后传 `0.x.0-dev`，正式版后传 `0.(x+1).0-dev <ver>` 同步更新 `site/site.js`），提交 `chore(release): ...`；如需刷新自举基线，再单独执行 `just bump-stage0`。
