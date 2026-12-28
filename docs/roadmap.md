@@ -16,6 +16,7 @@
 - [ ] **`std.net` 受控句柄逃生舱（`AsRawFd()` / `AsRawSocket()`）**：在保持 `SocketInner` 封装的前提下提供受控原始句柄访问，满足系统编程与第三方协议栈底层集成需求
 - [ ] **`std.net` 批量 UDP（`recvmmsg` / `sendmmsg`）与 `UDP_GSO` / `UDP_GRO`**：与运行时异步 Netpoller 非阻塞读写及唤醒机制协同封装跨平台批量收发 API（非 Linux 平台自动降级为循环收发）
 - [x] **`std.ffi.DynamicLib`（`dlopen` / `LoadLibrary`）**：已完成跨平台动态库加载与 `SymbolAs[F]` 强类型符号查找（Windows `LoadLibraryW` UTF-16 / Unix `dlopen` / 不支持目标 `.Unsupported`），明确仅支持 Windows / macOS / FreeBSD / Android / OHOS / 动态链接 Linux，不适用于默认零 libc 静态 Linux 产物；配套补齐 `FindThirdPartyLinuxExtern` 可达性分析与 DCE 按需 vtable 物化、`std.net`/`std.process` 去 `std.ffi` 解耦，以及四架构 ELF64 第三方 `.so` 自动写入 `DT_RUNPATH = "$ORIGIN"`
+- [ ] **轻量 PGO（`--opt speed --pgo <cpu.pb.gz>`）与低风险标量循环优化**：复用 `lin profile` 产出的标准 `pprof` `.pb.gz` 采样文件，在 `--opt speed` 中端管线引入热点调用边加权内联、热点 `dyn Trait` 推测去虚化与冷热基本块布局，并顺手补齐 Loop Idiom Recognition（简单字节清零/拷贝循环识别）与纯算术小循环 2×/4× 展开（保持零 LLVM 定位，不做通用自动循环向量化）
 
 ---
 
