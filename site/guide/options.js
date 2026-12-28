@@ -124,7 +124,11 @@ const byCommand = {
     flag("--format text|folded|pprof|json", "选择输出格式，默认 `text`。", "Choose output format (`text` by default)."),
     flag("-o <path>", "输出文件路径；`.pb.gz` 或 `.pb` 默认使用 `pprof`。", "Output path; `.pb.gz` or `.pb` implies `--format pprof`."),
     flag("--top <n>", "限制文本或 JSON 摘要表行数。", "Limit rows in text or JSON summary tables."),
-    opt, cpu, paramLong, ...resolution, bypass
+    opt,
+    flag("--target-cpu <profile>", "指定目标 CPU 基线（透传给 `lin build --cpu`）。", "Select a target CPU baseline (forwarded to `lin build --cpu`)."),
+    bare, std,
+    flag("--runtime <dir>", "指定运行时源码所在目录。", "Use a specific runtime source directory."),
+    paramLong, ...resolution, bypass
   ],
   fuzz: [
     flag("-f, --filter <name>", "按名称子串选择 `@Fuzz` 入口。", "Select `@Fuzz` targets by name substring."),
