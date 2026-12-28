@@ -72,6 +72,8 @@ pub struct Arm64Linker {
 	pub lmodTlsGlobals: List[natcore.NatLmodTlsSym] = []
 	pub deferredBssGlobals: List[natcore.NatLmodBssSym] = []
 	pub cpuBaselineMask: U64 = 0u64
+	pub curSimdUsedMask: I64 = 0
+	pub isSpeedOpt: Bool = false
 	pub errors: List[diag.Diagnostic]
 }
 
@@ -734,21 +736,7 @@ def Arm64Linker {
 				natcore.BackendMatchFnTail(fnSym, fn.name, "__LinFma32Raw")) &&
 				d >= 0 && args.Len() == 3 {
 			let isF32 = fnSym.EndsWith("32Raw")
-			let fa = self.LoadVRegToFp(fn, args[0], 0, isF32, vregOffs)
-			if fa != 0 {
-				self.assem.Emit32((if isF32 { 0x1E204000 } else { 0x1E604000 }) | ((fa & 31) << 5))
-			}
-			let fb = self.LoadVRegToFp(fn, args[1], 1, isF32, vregOffs)
-			if fb != 1 {
-				self.assem.Emit32((if isF32 { 0x1E204001 } else { 0x1E604001 }) | ((fb & 31) << 5))
-			}
-			let fc = self.LoadVRegToFp(fn, args[2], 2, isF32, vregOffs)
-			if fc != 2 {
-				self.assem.Emit32((if isF32 { 0x1E204002 } else { 0x1E604002 }) | ((fc & 31) << 5))
-			}
-			// FMADD D0, D0, D1, D2 (0x1F410800) / FMADD S0, S0, S1, S2 (0x1F010800)
-			self.assem.Emit32(if isF32 { 0x1F010800 } else { 0x1F410800 })
-			self.StoreFpToVReg(fn, d, 0, isF32, vregOffs)
+			self.EmitArm64ScalarFmadd(fn, isF32, d, args[0], args[1], args[2], vregOffs)
 			return true
 		}
 		if (fnSym == "__lin_u128_mul_hi" || fnSym.EndsWith("__lin_u128_mul_hi")) &&
@@ -933,6 +921,148 @@ def Arm64Linker {
 			return true
 		}
 		false
+	}
+
+	fun EmitArm64ScalarFmadd(
+		var self,
+		fn: ^ir.IrFunc,
+		isF32: Bool,
+		d: I64,
+		a0: I64,
+		a1: I64,
+		a2: I64,
+		vregOffs: List[I64],
+	) {
+		let fa = self.LoadVRegToFp(fn, a0, 0, isF32, vregOffs)
+		let fb = self.LoadVRegToFp(fn, a1, 1, isF32, vregOffs)
+		let fc = self.LoadVRegToFp(fn, a2, 2, isF32, vregOffs)
+		let fd = if d >= 0 && d < self.curVRegFpRegs.Len() && self.curVRegFpRegs[d] >= 0 {
+			self.curVRegFpRegs[d]
+		} else {
+			-1
+		}
+		let td = if fd >= 0 { fd } else { 3 }
+		// FMADD td, fa, fb, fc = fa * fb + fc
+		let base = if isF32 { 0x1F000000 } else { 0x1F400000 }
+		self.assem.Emit32(base | ((fb & 31) << 16) | ((fc & 31) << 10) | ((fa & 31) << 5) | (td & 31))
+		if fd < 0 {
+			self.StoreFpToVReg(fn, d, td, isF32, vregOffs)
+		}
+	}
+
+	fun EmitArm64SimdFma(
+		var self,
+		fn: ^ir.IrFunc,
+		isF32: Bool,
+		d: I64,
+		a0: I64,
+		a1: I64,
+		a2: I64,
+		vregOffs: List[I64],
+	) {
+		let q0 = self.LoadSimdVRegToQ(a0, 0, vregOffs)
+		let q1 = self.LoadSimdVRegToQ(a1, 1, vregOffs)
+		let q2 = self.LoadSimdVRegToQ(a2, 2, vregOffs)
+		let dq = self.Arm64SimdRegOf(d)
+		let tq = if dq >= 0 { dq } else { 3 }
+		// FMLA Vt.4S/2D, Vq0, Vq1: Vt = Vt + Vq0 * Vq1
+		let fmlaOpc = if isF32 { 0x4E20CC00 } else { 0x4E60CC00 }
+		if tq == q2 {
+			self.assem.NeonOp3(fmlaOpc, tq, q0, q1)
+		} else if tq != q0 && tq != q1 {
+			self.assem.NeonOp3(0x4EA01C00, tq, q2, q2) // ORR Vtq.16B, Vq2.16B, Vq2.16B
+			self.assem.NeonOp3(fmlaOpc, tq, q0, q1)
+		} else {
+			self.assem.NeonOp3(0x4EA01C00, 3, q2, q2) // ORR V3.16B, Vq2.16B, Vq2.16B
+			self.assem.NeonOp3(fmlaOpc, 3, q0, q1)
+			self.assem.NeonOp3(0x4EA01C00, tq, 3, 3) // ORR Vtq.16B, V3.16B, V3.16B
+		}
+		if dq < 0 {
+			self.StoreQToSimdVReg(d, tq, vregOffs)
+		}
+	}
+
+	fun EmitArm64InstRange(
+		var self,
+		fn: ^ir.IrFunc,
+		prog: ^ir.IrProgram,
+		blk: ^ir.IrBlock,
+		startIdx: I64,
+		endIdx: I64,
+		blkPosCursor: I64,
+		vEnds: List[I64],
+		slotOffs: List[I64],
+		vregOffs: List[I64],
+		discardOff: I64,
+		funcIdx: I64,
+		gcAggs: List[natcore.NatStackAggItem],
+	) {
+		var ii = startIdx
+		for ii < endIdx {
+			if self.isSpeedOpt && ii + 1 < endIdx {
+				let curPos = blkPosCursor + ii
+				var fused = false
+				match blk.insts[ii] {
+					.BinOp(prod, mop, a, b, k) => {
+						if mop == "*" && Arm64IsFloat(k) && prod >= 0 && prod < vEnds.Len() &&
+								vEnds[prod] == curPos + 1 && a != prod && b != prod {
+							match blk.insts[ii + 1] {
+								.BinOp(sumD, aop, l, r, k2) => {
+									let isF32_1 = match k {
+										.F32 => true
+										_ => false
+									}
+									let isF32_2 = match k2 {
+										.F32 => true
+										_ => false
+									}
+									if aop == "+" && Arm64IsFloat(k2) && isF32_1 == isF32_2 &&
+											((l == prod && r != prod) || (r == prod && l != prod)) {
+										let cArg = if l == prod { r } else { l }
+										self.EmitArm64ScalarFmadd(fn, isF32_1, sumD, a, b, cArg, vregOffs)
+										fused = true
+									}
+								}
+								_ => {}
+							}
+						}
+					}
+					.CallDirect(prod, sym0, args0, _, _) => {
+						let op0 = natcore.NatMatchSimdOp(sym0, fn.name)
+						if (op0 == "F64x2_Mul" || op0 == "F32x4_Mul") && prod >= 0 &&
+								prod < vEnds.Len() && vEnds[prod] == curPos + 1 &&
+								args0.Len() == 2 && args0[0] != prod && args0[1] != prod {
+							let wantAdd = if op0 == "F64x2_Mul" {
+								"F64x2_Add"
+							} else {
+								"F32x4_Add"
+							}
+							match blk.insts[ii + 1] {
+								.CallDirect(sumD, sym1, args1, _, _) => {
+									let op1 = natcore.NatMatchSimdOp(sym1, fn.name)
+									if op1 == wantAdd && sumD >= 0 && args1.Len() == 2 &&
+											((args1[0] == prod && args1[1] != prod) ||
+											(args1[1] == prod && args1[0] != prod)) {
+										let cArg = if args1[0] == prod { args1[1] } else { args1[0] }
+										let isF32 = op0 == "F32x4_Mul"
+										self.EmitArm64SimdFma(fn, isF32, sumD, args0[0], args0[1], cArg, vregOffs)
+										fused = true
+									}
+								}
+								_ => {}
+							}
+						}
+					}
+					_ => {}
+				}
+				if fused {
+					ii += 2
+					continue
+				}
+			}
+			self.EmitInst(fn, prog, blk.insts[ii], slotOffs, vregOffs, discardOff, funcIdx, gcAggs)
+			ii += 1
+		}
 	}
 
 	/// Lowers `core.simd` 128-bit vector methods (`F32x4`/`F64x2`/`I32x4`/`U8x16`) and `core.hint.Prefetch*` directly into inline instructions.
@@ -1124,21 +1254,7 @@ def Arm64Linker {
 			if args.Len() != 3 || !isAgg16(d) || !isAgg16(args[0]) || !isAgg16(args[1]) || !isAgg16(args[2]) {
 				return false
 			}
-			let q0 = self.LoadSimdVRegToQ(args[0], 0, vregOffs)
-			let q1 = self.LoadSimdVRegToQ(args[1], 1, vregOffs)
-			let q2 = self.LoadSimdVRegToQ(args[2], 2, vregOffs)
-			let dq = self.Arm64SimdRegOf(d)
-			let tq = if dq >= 0 { dq } else { 0 }
-			if op == "F32x4_Fma" {
-				self.assem.NeonOp3(0x6E20DC00, 0, q0, q1) // FMUL V0.4S, Vq0.4S, Vq1.4S
-				self.assem.NeonOp3(0x4E20D400, tq, 0, q2) // FADD Vt.4S, V0.4S, Vq2.4S
-			} else {
-				self.assem.NeonOp3(0x6E60DC00, 0, q0, q1) // FMUL V0.2D, Vq0.2D, Vq1.2D
-				self.assem.NeonOp3(0x4E60D400, tq, 0, q2) // FADD Vt.2D, V0.2D, Vq2.2D
-			}
-			if dq < 0 {
-				self.StoreQToSimdVReg(d, 0, vregOffs)
-			}
+			self.EmitArm64SimdFma(fn, op == "F32x4_Fma", d, args[0], args[1], args[2], vregOffs)
 			return true
 		}
 		if args.Len() != 2 || !isAgg16(d) || !isAgg16(args[0]) || !isAgg16(args[1]) {
@@ -1523,6 +1639,7 @@ def Arm64Linker {
 		let simdCand: List[Bool] = []
 		let simdTouch: List[Bool] = []
 		let callPositions: List[I64] = []
+		let simdCallPositions: List[I64] = []
 		vi0 = 0
 		for vi0 < nv {
 			let vr = fn.vregs[vi0]
@@ -1636,6 +1753,7 @@ def Arm64Linker {
 						}
 						if !handledSimd {
 							callPositions.Push(spos2)
+							simdCallPositions.Push(spos2)
 							if d >= 0 && d < nv {
 								simdCand[d] = false
 							}
@@ -1699,6 +1817,7 @@ def Arm64Linker {
 					.GcStore(a, _, s, k, sz) => {
 						if self.fullRuntime && !fn.isNoGC {
 							callPositions.Push(spos2)
+							simdCallPositions.Push(spos2)
 						}
 						if a >= 0 && a < nv {
 							simdCand[a] = false
@@ -1722,6 +1841,7 @@ def Arm64Linker {
 					.CopyMem(d, s, sz) => {
 						if sz > 128 {
 							callPositions.Push(spos2)
+							simdCallPositions.Push(spos2)
 						}
 						if d >= 0 && d < nv {
 							simdCand[d] = false
@@ -1733,6 +1853,7 @@ def Arm64Linker {
 					.ZeroMem(d, sz) => {
 						if sz > 128 {
 							callPositions.Push(spos2)
+							simdCallPositions.Push(spos2)
 						}
 						if d >= 0 && d < nv {
 							simdCand[d] = false
@@ -1759,6 +1880,7 @@ def Arm64Linker {
 					}
 					.CallExtern(d, _, _, args, _, _, _, _) => {
 						callPositions.Push(spos2)
+						simdCallPositions.Push(spos2)
 						if d >= 0 && d < nv {
 							simdCand[d] = false
 						}
@@ -1770,6 +1892,7 @@ def Arm64Linker {
 					}
 					.CallIndirect(d, fv, args, _, _, _) => {
 						callPositions.Push(spos2)
+						simdCallPositions.Push(spos2)
 						if d >= 0 && d < nv {
 							simdCand[d] = false
 						}
@@ -1784,6 +1907,7 @@ def Arm64Linker {
 					}
 					.CallDyn(d, dv, _, args, _, _) => {
 						callPositions.Push(spos2)
+						simdCallPositions.Push(spos2)
 						if d >= 0 && d < nv {
 							simdCand[d] = false
 						}
@@ -1798,12 +1922,14 @@ def Arm64Linker {
 					}
 					.GcAlloc(d, _, _) => {
 						callPositions.Push(spos2)
+						simdCallPositions.Push(spos2)
 						if d >= 0 && d < nv {
 							simdCand[d] = false
 						}
 					}
 					.RecoverCall(d, _, envR, _, _) => {
 						callPositions.Push(spos2)
+						simdCallPositions.Push(spos2)
 						if d >= 0 && d < nv {
 							simdCand[d] = false
 						}
@@ -1813,18 +1939,21 @@ def Arm64Linker {
 					}
 					.DeferMark(d) => {
 						callPositions.Push(spos2)
+						simdCallPositions.Push(spos2)
 						if d >= 0 && d < nv {
 							simdCand[d] = false
 						}
 					}
 					.DeferPush(_, envR, _) => {
 						callPositions.Push(spos2)
+						simdCallPositions.Push(spos2)
 						if envR >= 0 && envR < nv {
 							simdCand[envR] = false
 						}
 					}
 					.DeferRunUntil(_) => {
 						callPositions.Push(spos2)
+						simdCallPositions.Push(spos2)
 					}
 					.Safepoint(arg) => {
 						if self.fullRuntime && arg == 0 && !fn.isNoGC {
@@ -1833,6 +1962,7 @@ def Arm64Linker {
 					}
 					.Panic(mv) => {
 						callPositions.Push(spos2)
+						simdCallPositions.Push(spos2)
 						if mv >= 0 && mv < nv {
 							simdCand[mv] = false
 						}
@@ -1840,6 +1970,7 @@ def Arm64Linker {
 					.GlobalAddr(d, sym) => {
 						if self.tlsOffsets.Has(sym) {
 							callPositions.Push(spos2)
+							simdCallPositions.Push(spos2)
 						}
 						if d >= 0 && d < nv {
 							simdCand[d] = false
@@ -1853,6 +1984,7 @@ def Arm64Linker {
 						}
 						if op == "cas" && !is32 {
 							callPositions.Push(spos2)
+							simdCallPositions.Push(spos2)
 						}
 						if d >= 0 && d < nv {
 							simdCand[d] = false
@@ -1870,6 +2002,7 @@ def Arm64Linker {
 					.BinOp(d, op, l, r, _) => {
 						if op == "/" || op == "%" {
 							callPositions.Push(spos2)
+							simdCallPositions.Push(spos2)
 						}
 						if d >= 0 && d < nv {
 							simdCand[d] = false
@@ -1883,6 +2016,7 @@ def Arm64Linker {
 					}
 					.InlineAsm(_, ops, _, _) => {
 						callPositions.Push(spos2)
+						simdCallPositions.Push(spos2)
 						for o in ops {
 							if o.vreg >= 0 && o.vreg < nv {
 								simdCand[o.vreg] = false
@@ -2073,6 +2207,7 @@ def Arm64Linker {
 		let fpRegVReg: List[I64] = [-1, -1, -1, -1, -1, -1, -1, -1]
 		let fpRegUsed: List[Bool] = [false, false, false, false, false, false, false, false]
 		let simdRegEnd: List[I64] = [-1, -1, -1, -1, -1, -1, -1, -1]
+		var simdUsedMask: I64 = 0
 		let nonGcActive: List[natcore.NatSpillSlot] = []
 		let nonGcFree: List[natcore.NatSpillSlot] = []
 		let gcPtrActive: List[natcore.NatSpillSlot] = []
@@ -2116,7 +2251,7 @@ def Arm64Linker {
 			}
 			if vPool == 0 {
 				if simdCand[vIdx] && simdTouch[vIdx] {
-					if !natcore.NatHasClobberInRange(callPositions, stP, enP) {
+					if !natcore.NatHasClobberInRange(simdCallPositions, stP, enP) {
 						var chosenSimd = -1
 						var sri = 0
 						for sri < 8 {
@@ -2129,6 +2264,7 @@ def Arm64Linker {
 						if chosenSimd >= 0 {
 							vregSimdRegs[vIdx] = 16 + chosenSimd
 							simdRegEnd[chosenSimd] = enP
+							simdUsedMask = simdUsedMask | (1 << chosenSimd)
 							continue
 						}
 					}
@@ -2427,6 +2563,11 @@ def Arm64Linker {
 		self.curSaveOffs = saveOffs
 		self.curVRegFpRegs = vregFpRegs
 		self.curVRegSimdRegs = vregSimdRegs
+		self.curSimdUsedMask = simdUsedMask
+		self.isSpeedOpt = match prog.session.optMode {
+			.Speed => true
+			_ => false
+		}
 		self.curSaveFpRegs = saveFpRegs
 		self.curSaveFpOffs = saveFpOffs
 
@@ -2668,7 +2809,11 @@ def Arm64Linker {
 
 		// Optional --hot-update prologue dispatch (0 overhead when hotUpdateMode == false)
 		if self.hotUpdateMode && self.hotFuncIds.Has(fn.name) &&
-				self.HasFuncSym(if isSret { "lin_hot_dispatch_sret" } else { "lin_hot_dispatch" }) {
+				self.HasFuncSym(if isSret {
+				"lin_hot_dispatch_sret"
+			} else {
+				"lin_hot_dispatch"
+			}) {
 			let hotFid = self.hotFuncIds.GetOr(fn.name, -1)
 			self.assem.AdrpAddSym(ARM64_X9, "__lin_hot_patch_table", hotFid * 8)
 			self.assem.Ldr64(ARM64_X10, ARM64_X9)
@@ -2800,20 +2945,20 @@ def Arm64Linker {
 						match blk.insts[nI - 1] {
 							.Cmp(cd, op, l, r, k) => {
 								if cd == condV && cd >= 0 && cd < vEnds.Len() && vEnds[cd] == blkTermPos {
-									var ii = 0
-									for ii < nI - 1 {
-										self.EmitInst(
-											fn,
-											prog,
-											blk.insts[ii],
-											slotOffs,
-											vregOffs,
-											discardOff,
-											funcIdx,
-											gcAggs,
-										)
-										ii += 1
-									}
+									self.EmitArm64InstRange(
+										fn,
+										prog,
+										blk,
+										0,
+										nI - 1,
+										blkPosCursor,
+										vEnds,
+										slotOffs,
+										vregOffs,
+										discardOff,
+										funcIdx,
+										gcAggs,
+									)
 									var condCode = ARM64_COND_EQ
 									if Arm64IsFloat(k) {
 										let isF32 = match k {
@@ -2910,9 +3055,20 @@ def Arm64Linker {
 				}
 			}
 			if !fusedCmpBr {
-				for inst in blk.insts {
-					self.EmitInst(fn, prog, inst, slotOffs, vregOffs, discardOff, funcIdx, gcAggs)
-				}
+				self.EmitArm64InstRange(
+					fn,
+					prog,
+					blk,
+					0,
+					nI,
+					blkPosCursor,
+					vEnds,
+					slotOffs,
+					vregOffs,
+					discardOff,
+					funcIdx,
+					gcAggs,
+				)
 				self.EmitTerm(fn, blk.term, vregOffs, isSret, isRegPairRet, bi + 1, var patches, var jumpTables)
 			}
 			blkPosCursor = blkTermPos + 1
@@ -2979,13 +3135,6 @@ def Arm64Linker {
 			}
 			dsi += 1
 		}
-		self.debugFuncs.Push(dwarf.NewDwarfFuncRec(
-			startOff,
-			self.assem.Pos(),
-			fn.sourceLine,
-			dbgName,
-			fn.sourceFile,
-			dbgVars,
-		))
+		self.debugFuncs.Push(dwarf.NewDwarfFuncRec(startOff, self.assem.Pos(), fn.sourceLine, dbgName, fn.sourceFile, dbgVars))
 	}
 }
