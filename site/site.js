@@ -23,6 +23,37 @@ export function installCommandsFor(version = "") {
   };
 }
 export const siteUrl = path => new URL(path, import.meta.url).href;
+
+// Lessons, examples and the in-browser compiler follow the same source tree.
+// Pages publishes that API under dev/. A local `just docs` build is flat.
+let apiRoot = siteUrl("./docs/");
+let apiReady;
+let symbols;
+
+function prepareApi() {
+  return apiReady ??= fetch(siteUrl("./docs/versions.json"))
+    .then(response => response.ok ? response.json() : null)
+    .then(manifest => {
+      const dev = manifest?.versions?.find(version => version.dev || version.id === "dev");
+      if (dev?.path) apiRoot = new URL(dev.path, apiRoot).href;
+    })
+    .catch(() => {}); // The unversioned build has no manifest.
+}
+
+export const docUrl = path => new URL(path, apiRoot).href;
+
+export function apiSymbols() {
+  return symbols ??= prepareApi().then(() => fetch(docUrl("symbols.json")))
+    .then(response => response.ok ? response.json() : [])
+    .catch(() => []);
+}
+
+export async function resolveDocLinks(container) {
+  const links = container.querySelectorAll('a[href^="../docs/"]:not([href="../docs/index.html"])');
+  if (!links.length) return;
+  await prepareApi();
+  for (const link of links) link.href = docUrl(link.getAttribute("href").slice("../docs/".length));
+}
 export const icon = name =>
   `<svg class="icon" aria-hidden="true"><use href="${siteUrl("assets/icons.svg")}#${name}"></use></svg>`;
 
@@ -328,6 +359,8 @@ const keywords = new Set((
   "fun struct enum trait def type const let var pub internal import as if else for in match " +
   "select return break continue defer spawn box fixed unsafe panic recover try where self Self dyn asm true false"
 ).split(" "));
+
+export const isLinKeyword = word => keywords.has(word);
 
 const asmRegisters = /^(?:\$(?:r(?:[0-9]|[12][0-9]|3[01])|zero|ra|tp|sp|a[0-7]|t[0-8]|u0|fp|s[0-8]|f(?:[0-9]|[12][0-9]|3[01])|vr(?:[0-9]|[12][0-9]|3[01])|xr(?:[0-9]|[12][0-9]|3[01]))|%?(?:r[abcd]x|e[abcd]x|[abcd][xlh]|r(?:si|di|bp|sp|ip)|e(?:si|di|bp|sp|ip)|(?:si|di|bp|sp)l|r(?:8|9|1[0-5])[dwb]?|[xyz]mm(?:[0-9]|[12][0-9]|3[01])|k[0-7]|cr[02348]|dr[0-7]|[cdefgs]s|eflags|rflags|[xw](?:[0-9]|[12][0-9]|30)|xzr|wzr|sp|wsp|lr|fp|pc|[bhsdqv](?:[0-9]|[12][0-9]|3[01])(?:\.(?:16b|8b|8h|4h|4s|2s|2d|1d|1q|b|h|s|d))?|nzcv|fpsr|fpcr|zero|ra|gp|tp|t[0-6]|s(?:[0-9]|1[01])|a[0-7]|ft(?:[0-9]|1[01])|fs(?:[0-9]|1[01])|fa[0-7]|f(?:[0-9]|[12][0-9]|3[01])))$/;
 

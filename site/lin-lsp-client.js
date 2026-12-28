@@ -1,5 +1,5 @@
 // Shared browser client for the WASM Lin LSP worker (completion, hover, definition, diagnostics, formatting).
-import { escapeHtml, t } from "./site.js";
+import { docUrl, escapeHtml, t } from "./site.js";
 
 let worker = null;
 let workerFailed = false;
@@ -138,17 +138,17 @@ export function lspClose(uri) {
 export function mapVfsUriToDoc(uri, line0 = 0) {
   if (!uri) return null;
   const clean = uri.replace(/^file:\/\//i, "").replace(/\\/g, "/");
-  const m = clean.match(/(?:^|\/)((?:core|std)\/([a-z0-9_]+)\/([a-z0-9_]+)\.lin)$/i);
+  const m = clean.match(/(?:^|\/)((?:core|std)\/([a-z0-9_]+)\/([a-z0-9_]+\.lin))$/i);
   if (!m) return null;
-  const [, relPath, modName] = m;
+  const [, relPath, modName, file] = m;
   const pkg = relPath.startsWith("core/") ? "core" : "std";
   const mod = `${pkg}.${modName}`;
-  const srcSlug = relPath.replace(/\.lin$/i, "").replace(/\//g, ".") + ".html";
+  const srcSlug = `${mod}--${file}.html`;
   const lineHash = line0 >= 0 ? `#L${line0 + 1}` : "";
   return {
     mod,
-    docHref: new URL(`./docs/${mod}.html`, import.meta.url).href,
-    srcHref: new URL(`./docs/src/${srcSlug}${lineHash}`, import.meta.url).href
+    docHref: docUrl(`${mod}.html`),
+    srcHref: docUrl(`src/${srcSlug}${lineHash}`)
   };
 }
 
@@ -480,7 +480,9 @@ export function attachLspDiagnostics(textarea, highlightEl, options = {}) {
     const mySeq = ++seq;
     const diags = await lspSync(uri, src);
     if (disposed || mySeq !== seq || textarea.value !== src || diags === null) return;
-    latestDiags = diags;
+    // The problems pill counts errors and warnings. Inactive @When branches
+    // arrive as hints (severity 4), with no action required by the learner.
+    latestDiags = diags.filter(d => d.severity == null || d.severity <= 2);
     latestRanges = renderDiagOverlay(overlay, src, latestDiags);
     clearHover();
     syncScroll();
@@ -585,6 +587,7 @@ export function attachLspDiagnostics(textarea, highlightEl, options = {}) {
       textarea.removeEventListener("mousedown", clearHover);
       textarea.removeEventListener("keydown", onKeydown);
       diagControllers.delete(textarea);
+      if (worker) lspClose(uri);
     }
   };
   diagControllers.set(textarea, ctrl);

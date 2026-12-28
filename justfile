@@ -776,6 +776,10 @@ build-playground-wasm: build
     {{lin}} build --target wasm32-none compiler -o site/lin-compiler.wasm
     node -e "const fs=require('fs'),path=require('path');const rt=['runtime/types.lin','runtime/containers.lin','runtime/strings.lin','runtime/wasm/wasm_shim.lin'];const excludeDirs=new Set(['core/arch','core/mmio','std/ffi','std/fs','std/gen','std/hot','std/http','std/net','std/os','std/process','std/runtime','std/sync','std/tls']);const skip=/(_test|_windows|_unix|_js|_os)\.lin$/;const vfs={};for(const p of rt){vfs[p]=fs.readFileSync(p,'utf8').replace(/\r/g,'');}for(const root of ['core','std']){for(const ent of fs.readdirSync(root,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))){if(!ent.isDirectory())continue;const d=root+'/'+ent.name;if(excludeDirs.has(d))continue;for(const f of fs.readdirSync(d).sort()){if(!f.endsWith('.lin')||skip.test(f))continue;const p=d+'/'+f;vfs[p]=fs.readFileSync(p,'utf8').replace(/\r/g,'');}}}fs.writeFileSync('site/vfs.json',JSON.stringify(vfs),'utf8');console.log('built site/vfs.json ('+Object.keys(vfs).length+' files)');"
 
+# 检查双语手册、Tour、规范索引和浏览器示例。编译器或库有变化时先运行 just build-playground-wasm。
+check-site:
+    node tests/site_examples.mjs
+
 # 校验版本单一真相源一致性；传入目标发布版本时同时校验发布门禁（正式版校验 VS Code 插件；官网 site/site.js 仅在 Draft 发布后由 release-post 更新，避免 404 窗口）
 [script("node")]
 release-check $ver="":

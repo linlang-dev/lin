@@ -1,5 +1,12 @@
 import { installers, repo } from "../site.js";
 import { contract, original, corrected, compareProgress, verifyCommand, failed } from "../contract-example.js";
+import * as language from "./language.js";
+import { libraries, tasks, coordination, globals, http } from "./libraries.js";
+import { projects } from "./projects.js";
+import { tooling, properties, fuzzing, coverage, snapshots, profiles, agentFlow, specControls } from "./tooling.js";
+import { environment, pointers, ffi, layout, assembly, runtime, lsp, targets, patchLimits } from "./systems.js";
+import { commands, overview } from "./commands.js";
+import { example, p, related, topic } from "./topic.js";
 
 const mcpConfig = `{
   "mcpServers": {
@@ -14,27 +21,88 @@ const initProgress = "lin init --lib progress\ncd progress";
 const lockProgress = "lin spec check\nlin spec lock";
 const failure = JSON.stringify(failed.results[1].counterexample, null, 2);
 
+const loadPatch = `import std.hot
+
+pub fun Main() -> I64 {
+    hot.OnReload((rep: hot.Report) => {
+        Println("Patch #\${rep.patchId}")
+    })
+    match hot.LoadPatchFile("fix_v1.lbc") {
+        .Ok(_) => 0
+        .Err(err) => {
+            Println(err.ToString())
+            1
+        }
+    }
+}`;
+const selectExample = `pub fun Main() -> I64 {
+    let first = Channel[String].New(1)
+    let second = Channel[String].New(1)
+    match first <- "hello" {
+        .Ok(_) => {}
+        .Err(_) => return 1
+    }
+    select {
+        let msg = <-first {
+            Println("A: \${msg ?? "closed"}")
+        }
+        let msg = <-second {
+            Println("B: \${msg ?? "closed"}")
+        }
+        _ { Println("no messages") }
+    }
+    0
+}`;
+
+const tryLin = topic("what-is-lin", "在浏览器里试一试", "Try Lin in your browser",
+  p('Lin 是一门静态类型的编程语言，编译器本身也用 Lin 编写。点击「运行」查看结果，再把 `count` 改成 `4`，观察下一次输出。',
+    'Lin is a statically typed language with a compiler written in Lin. Run the program, change `count` to `4` and see how the output changes.'),
+  example("lin", "price.lin", `pub fun Main() -> I64 {
+    let count = 3
+    let price = 8
+    Println("Total: \${count * price}")
+    0
+}`),
+  p('第一次运行输出 `Total: 24`。`let` 绑定一个值，`${...}` 把表达式的结果放入字符串。想边学边写，可以从<a href="../tour/index.html#hello">互动教程第一课</a>开始。要创建项目、运行测试或访问本地文件，请先安装工具链。',
+    'The first run prints `Total: 24`. `let` binds a value, and `${...}` inserts an expression’s result into the string. Continue with <a href="../tour/index.html#hello">the first Tour lesson</a> for guided practice. Install the toolchain to create a project, run tests or work with local files.'),
+  p('已有项目时，可直接查看<a href="#projects">依赖配置</a>、<a href="#targets">构建目标</a>或<a href="#ai-tools/mcp">接入 AI 助手</a>。`lin mcp` 可以独立查询和检查项目，团队还可选用<a href="#ai-tools/contract">契约验证</a>。',
+    'Already working on a project? Jump to <a href="#projects">dependencies</a>, <a href="#targets">build targets</a> or <a href="#ai-tools/mcp">connecting an AI assistant</a>. `lin mcp` can inspect and check projects on its own. Teams can also opt into <a href="#ai-tools/contract">contract verification</a>.'));
+
+const firstProject = topic("hello-world", "创建、运行和测试第一个项目", "Create, run and test your first project",
+  p("在终端创建应用。`lin init` 写入包清单 `lin.toml`、入口文件 `src/main.lin` 和对应的测试 `src/main_test.lin`。",
+    "Create an application in your terminal. `lin init` writes a manifest (`lin.toml`), an entry file (`src/main.lin`) and a test (`src/main_test.lin`)."),
+  example("bash", "CLI", "lin init hello\ncd hello"),
+  p("将 `src/main.lin` 改成下面的代码。保留 `Greet` 的签名和行为，模板里的测试会调用它。",
+    "Replace `src/main.lin` with the code below. The generated test calls `Greet`, so we keep its signature and behavior."),
+  example("lin", "src/main.lin", `pub fun Greet(who: String) -> String {
+    "hello, \${who}"
+}
+
+pub fun Main() -> I64 {
+    let name = "Lin"
+    Println(Greet(name))
+    0
+}`),
+  p("`Greet` 接受一个 `String` 并返回插值后的字符串。函数体末尾的表达式就是返回值。`Main` 是程序入口，`pub` 使它公开。编译器从 `\"Lin\"` 推导出 `name` 的类型。`Println` 打印一行，最后的 `0` 表示程序正常结束。",
+    "`Greet` takes a `String` and returns an interpolated string. The last expression in the body supplies the return value. `Main` is the public entry point. The compiler infers the type of `name` from `\"Lin\"`. `Println` writes a line and `0` indicates success."),
+  example("bash", "CLI", `lin check
+lin run
+lin test
+lin build`),
+  p("检查通过后，`lin run` 输出 `hello, Lin`。`lin test` 运行模板中的 `GreetWorks`，验证传入 `\"lin\"` 得到 `\"hello, lin\"`。构建产物是 `.lin/bin/hello`，Windows 下带 `.exe` 后缀。用 `lin build -o hello_app` 指定输出路径。",
+    "After the check, `lin run` prints `hello, Lin`. `lin test` runs the generated `GreetWorks` test, which expects `\"hello, lin\"` for `\"lin\"`. The build produces `.lin/bin/hello` with an additional `.exe` suffix on Windows. Use `lin build -o hello_app` to choose a path."),
+  p('接下来试试<a href="#language-basics">变量和表达式</a>，或在<a href="#vscode-debug">编辑器里调试</a>这个项目。',
+    'Next, explore <a href="#language-basics">bindings and expressions</a> or <a href="#vscode-debug">debug this project in your editor</a>.'),
+  related("hello", "12-1"));
+
 export const chapters = [
   {
     id: "getting-started",
-    num: "01",
     en: {
       title: "Getting Started",
       lead: "Install the compiler, create a project and run your first Lin program.",
       sections: [
-        {
-          id: "what-is-lin",
-          h: "Why Lin?",
-          blocks: [
-            { p: "Lin is a statically typed language with a self-hosted compiler. You can <a href=\"../index.html#playground\">run a sample in your browser</a> before installing the toolchain." },
-            { ul: [
-              "Connect an AI assistant to <a href=\"#ai-tools/mcp\">Lin’s built-in MCP server</a> and <a href=\"#ai-tools/contract\">check an implementation against a contract</a>.",
-              "The compiler and linker support <a href=\"#cli-packages/cross-compile\">29 targets</a>. Use <code>lin targets</code> to see what each one supports.",
-              "Use <a href=\"#concurrency\">lightweight tasks</a> for a web service or <a href=\"#hot-update-and-packages\">patch a running game</a> without restarting it.",
-              "Optional values, typed errors and exhaustive <code>match</code> help catch mistakes at compile time. For low-level work, see <a href=\"#unsafe-ffi-nogc\">C interop and bare-metal programming</a>."
-            ]}
-          ]
-        },
+        tryLin.en,
         {
           id: "install",
           h: "Installation & PATH Setup",
@@ -64,45 +132,15 @@ export const chapters = [
             { callout: "note", html: "<strong>Keep the folder intact:</strong> Do not copy <code>lin.exe</code> alone into another directory without <code>runtime/</code>, <code>core/</code>, and <code>std/</code> alongside it (unless you set <code>LIN_HOME</code>)." }
           ]
         },
-        {
-          id: "hello-world",
-          h: "Your First Program (Line by Line)",
-          blocks: [
-            { p: "Let's create a brand-new project with <code>lin init</code> and inspect what it generates:" },
-            { code: "bash", title: "shell", src: "lin init hello\ncd hello" },
-            { p: "Open <code>main.lin</code> and replace it with the following:" },
-            { code: "lin", title: "main.lin", src: "pub fun Main() -> I64 {\n\tlet name = \"Lin\"\n\tlet year = 2026\n\tPrintln(\"Hello, ${name}! Welcome to ${year}.\")\n\t0\n}" },
-            { p: "Let's break down every piece of this 5-line program:" },
-            { ol: [
-              "<code>pub fun Main() -> I64</code>: Declares the entry function. <code>pub</code> makes it visible outside the file, <code>fun</code> introduces a function, and <code>-> I64</code> declares that it returns a 64-bit integer exit code (<code>0</code> means success).",
-              "<code>let name = \"Lin\"</code>: Creates an immutable variable. You don't need to write <code>: String</code> because Lin infers the type automatically from the string literal.",
-              "<code>Println(\"Hello, ${name}!\")</code>: Prints a line to standard output. Any expression inside <code>${...}</code> is interpolated into the string.",
-              "<code>0</code>: No semicolons are needed at line ends, and the final expression in a block is automatically returned — so <code>0</code> is equivalent to <code>return 0</code>."
-            ]},
-            { p: "Now run it immediately, or compile a standalone native executable:" },
-            { code: "bash", title: "shell", src: "# Compile to a temporary binary and execute immediately:\nlin run .\n\n# Or compile a standalone executable in .lin/bin/hello:\nlin build .\n\n# Or choose an explicit output path:\nlin build . -o hello_app" },
-            { callout: "tip", html: "<strong>Want an IDE experience right away?</strong> Install the VS Code extension (<code>code --install-extension lin-&lt;ver&gt;-vscode.vsix</code>) for live type errors, hover docs, go-to-definition, and breakpoint debugging. See <a href=\"#vscode-debug\">Chapter 09: VS Code &amp; Native Debugging</a> for the full walkthrough." }
-          ]
-        }
+        environment.en,
+        firstProject.en
       ]
     },
     zh: {
       title: "快速开始",
       lead: "安装编译器，创建并运行第一个 Lin 项目。",
       sections: [
-        {
-          id: "what-is-lin",
-          h: "为什么选择 Lin？",
-          blocks: [
-            { p: "Lin 是一门静态类型的编程语言，编译器本身也用 Lin 编写。安装之前，你可以先在<a href=\"../index.html#playground\">浏览器里运行示例</a>。" },
-            { ul: [
-              "用<a href=\"#ai-tools/mcp\">内置 MCP 服务</a>接入 AI 助手，试试<a href=\"#ai-tools/contract\">用契约验证实现</a>。",
-              "内置编译器和链接器支持 <a href=\"#cli-packages/cross-compile\">29 个编译目标</a>。运行 <code>lin targets</code> 可查看各目标的能力。",
-              "开发后端服务时，可以用<a href=\"#concurrency\">轻量协程</a>处理并发请求。开发游戏时，可以通过<a href=\"#hot-update-and-packages\">热更新</a>在线调整游戏逻辑。",
-              "可空类型、显式错误和穷尽匹配能在编译时发现常见问题。需要访问底层接口时，可以参考 <a href=\"#unsafe-ffi-nogc\">C 互操作与裸机编程</a>。"
-            ]}
-          ]
-        },
+        tryLin.zh,
         {
           id: "install",
           h: "下载、安装与配置 PATH",
@@ -132,55 +170,38 @@ export const chapters = [
             { callout: "note", html: "<strong>不要单独拷贝可执行文件：</strong>请勿只把 <code>lin.exe</code> 复制到其他目录而漏掉同级的 <code>runtime/</code>、<code>core/</code> 和 <code>std/</code>（除非你手动设置了环境变量 <code>LIN_HOME</code>）。" }
           ]
         },
-        {
-          id: "hello-world",
-          h: "第一个原生程序（逐行拆解）",
-          blocks: [
-            { p: "使用 <code>lin init</code> 快速创建一个新项目目录：" },
-            { code: "bash", title: "shell", src: "lin init hello\ncd hello" },
-            { p: "打开自动生成的 <code>main.lin</code>，写入以下内容：" },
-            { code: "lin", title: "main.lin", src: "pub fun Main() -> I64 {\n\tlet name = \"Lin\"\n\tlet year = 2026\n\tPrintln(\"Hello, ${name}! Welcome to ${year}.\")\n\t0\n}" },
-            { p: "如果你是第一次接触 Lin，可以这样逐行理解：" },
-            { ol: [
-              "<code>pub fun Main() -> I64</code>：声明程序入口函数。<code>pub</code> 表示对外公开，<code>fun</code> 声明函数，<code>-> I64</code> 表示返回 64 位整数退出码（返回 <code>0</code> 代表正常退出）。",
-              "<code>let name = \"Lin\"</code>：声明一个<strong>不可变</strong>变量。编译器会根据右侧的字符串字面量自动推导出类型为 <code>String</code>，无需手写类型注解。",
-              "<code>Println(\"Hello, ${name}!\")</code>：向终端打印一行文字。双引号字符串中用 <code>${表达式}</code> 可以直接插值拼接。",
-              "<code>0</code>：Lin 行尾不需要分号，函数体或代码块最后一个表达式会自动作为返回值，因此 <code>0</code> 等价于 <code>return 0</code>。"
-            ]},
-            { p: "现在直接运行它，或编译成独立原生可执行文件：" },
-            { code: "bash", title: "shell", src: "# 编译到临时目录并立即运行：\nlin run .\n\n# 编译并输出到默认路径 .lin/bin/hello（Windows 为 hello.exe）：\nlin build .\n\n# 或指定输出文件名：\nlin build . -o hello_app" },
-            { callout: "tip", html: "<strong>强烈建议配合 VS Code 开发：</strong>安装插件（<code>code --install-extension lin-&lt;ver&gt;-vscode.vsix</code>）即可获得实时报错提示、悬停文档、跳转定义与断点调试。详细步骤见 <a href=\"#vscode-debug\">第 09 章：VS Code 开发与原生调试</a>。" }
-          ]
-        }
+        environment.zh,
+        firstProject.zh
       ]
     }
   },
   {
     id: "language-basics",
-    num: "02",
     en: {
       title: "Language Basics",
       lead: "Master variables, primitive types, collections, control flow, functions, and imports — with clear explanations of how Lin prevents common mistakes.",
       sections: [
+        language.source.en,
         {
           id: "bindings",
           h: "Variables: let, var, and const",
           blocks: [
-            { p: "Lin gives you three ways to name a value. Choosing the right one makes your intent obvious to both humans and the compiler:" },
+            { p: "Choose a binding based on reassignment and whether the value must be known at compile time." },
             { ul: [
-              "<code>let</code> — <strong>Immutable binding (default choice)</strong>. Once assigned, it cannot be reassigned. Prefer <code>let</code> unless you actually need to mutate the variable.",
-              "<code>var</code> — <strong>Mutable variable</strong>. Can be updated with <code>=</code>, <code>+=</code>, <code>-=</code>, etc.",
-              "<code>const</code> — <strong>Compile-time constant</strong>. Must have an explicit type and a constant value, usable at top level."
+              "Use <code>let</code> for a binding that cannot be reassigned after initialization.",
+              "Use <code>var</code> for reassignment and compound operations such as <code>+=</code>.",
+              "Use <code>const</code> for a compile-time constant at module or function scope. A constant expression can supply its type."
             ]},
-            { code: "lin", title: "bindings.lin", src: "const MAX_RETRY: I64 = 3\nconst PI: F64 = 3.1415926535\n\npub fun Main() -> I64 {\n\tlet lang = \"Lin\"      // inferred as String (immutable)\n\tlet explicit: I64 = 42 // explicit type annotation\n\tvar count = 0          // mutable I64\n\tcount += 1\n\t// lang = \"Other\"      // compile error: cannot reassign `let`\n\tPrintln(\"${lang}: attempt ${count}/${MAX_RETRY}, pi=${PI}\")\n\t0\n}" },
-            { callout: "note", html: "<strong>Why no top-level mutable globals?</strong> Safe Lin code forbids module-level <code>var</code> to prevent hidden shared state and race bugs. Pass state through parameters, wrap shared state in <code>Mutex[T]</code>, or explicitly opt in with <code>unsafe var</code> in low-level code." }
+            { code: "lin", title: "bindings.lin", src: "const MAX_RETRY = 3\nconst PI: F64 = 3.1415926535\n\npub fun Main() -> I64 {\n\tlet lang = \"Lin\"      // inferred as String (immutable)\n\tlet explicit: I64 = 42 // explicit type annotation\n\tvar count = 0          // mutable I64\n\tcount += 1\n\t// lang = \"Other\"      // compile error: cannot reassign `let`\n\tPrintln(\"${lang}: attempt ${count}/${MAX_RETRY}, pi=${PI}, id=${explicit}\")\n\t0\n}" },
+            { callout: "note", html: "Modules can declare <code>let</code> and <code>const</code> at the top level. Mutable globals require <code>unsafe var</code>. Prefer explicit parameters and synchronize access to shared mutable state." },
+            related("variables", "6-1")
           ]
         },
         {
           id: "scalars",
           h: "Primitive Types & Explicit Conversions",
           blocks: [
-            { p: "Every value in Lin has a concrete, fixed-size type so your code behaves identically across Windows, Linux, macOS, and WASM32:" },
+            { p: "Choose widths to match the data. Most numeric types have fixed widths. <code>ISize</code> and <code>USize</code> follow the target’s pointer width, which can be 32 or 64 bits." },
             { table: [
               ["Category", "Types", "Notes"],
               ["Signed integers", "<code>I8</code>, <code>I16</code>, <code>I32</code>, <code>I64</code>, <code>I128</code>, <code>ISize</code>", "Integer literals default to <code>I64</code> (<code>i8</code>..<code>i128</code> suffixes)"],
@@ -188,63 +209,74 @@ export const chapters = [
               ["Floating point", "<code>F16</code>, <code>F32</code>, <code>F64</code>", "Float literals default to <code>F64</code> (<code>f16</code>, <code>f32</code>, <code>f64</code> suffixes)"],
               ["Logic & Text", "<code>Bool</code>, <code>Char</code>, <code>String</code>, <code>Unit</code>", "<code>String</code> is UTF-8 immutable text; <code>Unit</code> is \"no value\""]
             ]},
-            { p: "Lin <strong>never silently converts</strong> between different numeric types (for example, adding an <code>I64</code> and an <code>F64</code> is a compile error). Use explicit <code>as</code> casts when you intend to convert:" },
-            { code: "lin", title: "numbers.lin", src: "let apples: I64 = 5\nlet price: F64 = 1.5\nlet total: F64 = (apples as F64) * price\nlet byteVal: U8 = b'A'   // 65\nPrintln(\"total = ${total}, byte = ${byteVal}\")" }
+            { p: "Once values have concrete numeric types, adding an <code>I64</code> to an <code>F64</code> requires an explicit conversion with <code>as</code>. Check the range before narrowing to avoid losing high bits." },
+            { code: "lin", title: "numbers.lin", src: "pub fun Main() -> I64 {\n\tlet apples: I64 = 5\n\tlet price: F64 = 1.5\n\tlet total: F64 = (apples as F64) * price\n\tlet byteVal: U8 = b'A'   // 65\n\tPrintln(\"total = ${total}, byte = ${byteVal}\")\n\t0\n}" },
+            related("scalars", "4-2")
           ]
         },
+        language.numbers.en,
+        language.text.en,
         {
           id: "collections",
           h: "Built-in Collections (List, Map, Set, Array, Slice)",
           blocks: [
-            { p: "You don't need to import anything to use Lin's core collections. Here is how to create, update, and iterate over each one:" },
-            { code: "lin", title: "collections.lin", src: "pub fun Main() -> I64 {\n\t// 1. List[T] — growable dynamic array\n\tlet nums = [10, 20, 30]\n\tnums.Push(40)\n\tPrintln(\"first=${nums[0]}, len=${nums.Len()}\")\n\tfor n in nums {\n\t\tPrintln(\"item: ${n}\")\n\t}\n\n\t// Empty collections need a type annotation so Lin knows the element type\n\tlet empty: List[String] = []\n\n\t// 2. Map[K, V] — hash map (key -> value)\n\tlet scores = [\"alice\": 95, \"bob\": 88]\n\tscores.Set(\"carol\", 92)\n\tlet bob = scores.GetOr(\"bob\", 0)\n\tfor k, v in scores {\n\t\tPrintln(\"${k} => ${v}\")\n\t}\n\n\t// 3. Set[T] — unique values\n\tlet tags: Set[String] = Set.New()\n\ttags.Add(\"native\")\n\ttags.Add(\"native\") // duplicate ignored\n\tPrintln(\"has native? ${tags.Has(\"native\")}\")\n\n\t// 4. Array[T, N] & Slice[T] — fixed-size stack array + zero-copy view\n\tvar buf: Array[I64, 4] = [1, 2, 3, 4]\n\tlet mid = buf[1..3] // Slice[I64] viewing elements [2, 3] without copying\n\tPrintln(\"mid[0]=${mid[0]}, len=${mid.Len()}\")\n\t0\n}" },
-            { callout: "tip", html: "<strong>Why can you call <code>nums.Push(40)</code> on a <code>let</code> List?</strong> <code>let</code> prevents reassigning the variable <code>nums</code> itself to a different list; the list's internal buffer is managed on the heap. Use <code>var</code> when you want to reassign the variable itself (e.g. <code>nums = otherList</code>)." }
+            { p: "These types are available through the prelude. Create a collection with a literal, then read or update its contents." },
+            { code: "lin", title: "collections.lin", src: "pub fun Main() -> I64 {\n\t// 1. List[T] — growable dynamic array\n\tlet nums = [10, 20, 30]\n\tnums.Push(40)\n\tPrintln(\"first=${nums[0]}, len=${nums.Len()}\")\n\tfor n in nums {\n\t\tPrintln(\"item: ${n}\")\n\t}\n\n\t// Empty collections need a type annotation so Lin knows the element type\n\tlet empty: List[String] = []\n\tPrintln(\"empty=${empty.IsEmpty()}\")\n\n\t// 2. Map[K, V] — hash map (key -> value)\n\tlet scores = [\"alice\": 95, \"bob\": 88]\n\tscores.Set(\"carol\", 92)\n\tlet bob = scores.GetOr(\"bob\", 0)\n\tPrintln(\"bob=${bob}\")\n\tfor k, v in scores {\n\t\tPrintln(\"${k} => ${v}\")\n\t}\n\n\t// 3. Set[T] — unique values\n\tlet tags: Set[String] = Set.New()\n\ttags.Add(\"native\")\n\ttags.Add(\"native\") // duplicate ignored\n\tPrintln(\"has native? ${tags.Has(\"native\")}\")\n\n\t// 4. Array[T, N] & Slice[T] — fixed-size stack array + zero-copy view\n\tlet buf: Array[I64, 4] = [1, 2, 3, 4]\n\tlet mid = buf[1..3] // Slice[I64] viewing elements [2, 3] without copying\n\tPrintln(\"mid[0]=${mid[0]}, len=${mid.Len()}\")\n\t0\n}" },
+            { callout: "tip", html: "<strong>Why can you call <code>nums.Push(40)</code> on a <code>let</code> List?</strong> <code>let</code> prevents reassigning the variable <code>nums</code> itself to a different list; the list's internal buffer is managed on the heap. Use <code>var</code> when you want to reassign the variable itself (e.g. <code>nums = otherList</code>)." },
+            related("arrays", "4-6")
           ]
         },
+        language.views.en,
         {
           id: "control-flow",
           h: "Control Flow & defer",
           blocks: [
-            { p: "<code>if</code> is an expression in Lin, meaning it can directly produce a value (just like ternary <code>? :</code> in other languages, but much easier to read):" },
-            { code: "lin", title: "control_flow.lin", src: "fun Classify(score: I64) -> String {\n\tif score >= 90 {\n\t\t\"A\"\n\t} else if score >= 60 {\n\t\t\"Pass\"\n\t} else {\n\t\t\"Retry\"\n\t}\n}\n\nfun Loops() {\n\t// Range loop: 0, 1, 2, 3, 4 (half-open; 5 is excluded)\n\tfor i in 0..5 {\n\t\tif i == 2 { continue }\n\t\tPrintln(\"i = ${i}\")\n\t}\n\n\t// Condition loop (replaces `while`)\n\tvar n = 3\n\tfor n > 0 {\n\t\tPrintln(\"countdown ${n}\")\n\t\tn -= 1\n\t}\n\n\t// Infinite loop with `break`\n\tvar steps = 0\n\tfor {\n\t\tsteps += 1\n\t\tif steps >= 10 { break }\n\t}\n}" },
-            { h3: "Guaranteed cleanup with defer" },
-            { p: "A <code>defer</code> statement schedules code to run automatically right before the enclosing function returns — even if the function returns early on an error. Multiple <code>defer</code> blocks run in last-in, first-out (LIFO) order:" },
-            { code: "lin", title: "defer_demo.lin", src: "fun ProcessFile(path: String) {\n\tPrintln(\"1. open ${path}\")\n\tdefer { Println(\"3. close ${path}\") }\n\tPrintln(\"2. read contents\")\n}" }
+            { p: "An <code>if</code> expression can produce a value. When binding the result, supply an <code>else</code> and use compatible types for all branches that return normally. Keep <code>else</code> on the same line as the preceding <code>}</code> to avoid <code>SYN014</code>." },
+            { code: "lin", title: "control_flow.lin", src: "fun Classify(score: I64) -> String {\n\tif score >= 90 {\n\t\t\"A\"\n\t} else if score >= 60 {\n\t\t\"Pass\"\n\t} else {\n\t\t\"Retry\"\n\t}\n}\n\nfun Loops() {\n\t// Range loop: 0, 1, 2, 3, 4 (half-open; 5 is excluded)\n\tfor i in 0..5 {\n\t\tif i == 2 { continue }\n\t\tPrintln(\"i = ${i}\")\n\t}\n\n\t// Condition loop (replaces `while`)\n\tvar n = 3\n\tfor n > 0 {\n\t\tPrintln(\"countdown ${n}\")\n\t\tn -= 1\n\t}\n\n\t// Infinite loop with `break`\n\tvar steps = 0\n\tfor {\n\t\tsteps += 1\n\t\tif steps >= 10 { break }\n\t}\n}\n\npub fun Main() -> I64 {\n\tPrintln(Classify(80))\n\tLoops()\n\t0\n}" },
+            { h3: "Run defer on function exit" },
+            { p: "Each <code>defer</code> registers an action when execution reaches it. Actions run in reverse order on return or panic unwinding. Here, printed messages stand in for opening, reading and closing a file. A loop accumulates actions until the function exits. Extract one iteration into a function to clean up on each pass." },
+            { code: "lin", title: "defer_demo.lin", src: "fun ProcessFile(path: String) {\n\tPrintln(\"1. open ${path}\")\n\tdefer { Println(\"3. close ${path}\") }\n\tPrintln(\"2. read contents\")\n}\n\npub fun Main() -> I64 {\n\tProcessFile(\"data.txt\")\n\t0\n}" },
+            related("if-expr", "8-2")
           ]
         },
+        language.loops.en,
         {
           id: "functions-imports",
           h: "Functions, Visibility & Imports",
           blocks: [
-            { p: "Functions are declared with <code>fun</code>. Omit <code>-> Type</code> when a function doesn't return a meaningful value (its return type is <code>Unit</code>). Mark declarations with <code>pub</code> to export them to other packages; anything without <code>pub</code> is package-private." },
-            { code: "lin", title: "imports_demo.lin", src: "// 1. Import a module and call items via its short name (path.Path)\nimport std.path\n\n// 2. Import with a custom alias\nimport std.fs as fs\n\n// 3. Import specific symbols directly into scope\nimport core.math { AbsI64; ClampI64 }\n\npub fun Main() -> I64 {\n\tlet p = path.Path.New(\"src\").Join(\"main.lin\").ToString()\n\tlet isDir = fs.IsDir(p)\n\tlet v = ClampI64(AbsI64(-42), 0, 100)\n\tPrintln(\"${p} isDir=${isDir}, v=${v}\")\n\t0\n}" }
+            { p: "Declare a function with <code>fun</code>. Omitting the return type gives <code>Unit</code>. Declarations are module-private by default. Use <code>internal</code> across modules of one package and <code>pub</code> across packages." },
+            { code: "lin", title: "imports_demo.lin", src: "// 1. Import a module and call items via its short name (path.Path)\nimport std.path\n\n// 2. Import with a custom alias\nimport std.encoding as enc\n\n// 3. Import specific symbols directly into scope\nimport core.math { AbsI64; ClampI64 }\n\npub fun Main() -> I64 {\n\tlet p = path.Path.New(\"src\").Join(\"main.lin\").ToString()\n\tlet hex = enc.HexEncode(b\"Lin\")\n\tlet v = ClampI64(AbsI64(-42), 0, 100)\n\tPrintln(\"${p} hex=${hex}, v=${v}\")\n\t0\n}" },
+            related("imports", "3-2")
           ]
-        }
+        },
+        language.parameters.en
       ]
     },
     zh: {
       title: "语言基础",
       lead: "从零掌握变量绑定、基本类型、内置集合、控制流、函数与模块导入，并避开新手常见误区。",
       sections: [
+        language.source.zh,
         {
           id: "bindings",
           h: "变量与常量：let、var、const",
           blocks: [
-            { p: "Lin 提供三种声明值的方式，用来清晰表达“这个值以后会不会被重新赋值”：" },
+            { p: "先确定名字以后是否需要重新赋值，再区分普通绑定和编译期常量。" },
             { ul: [
-              "<code>let</code> —— <strong>不可变绑定（默认首选）</strong>。赋值后不能再重新指向其他值，能大幅减少意外修改带来的 Bug。",
-              "<code>var</code> —— <strong>可变变量</strong>。允许后续使用 <code>=</code>、<code>+=</code>、<code>-=</code> 等修改。",
-              "<code>const</code> —— <strong>编译期常量</strong>。必须写明类型并使用常量表达式初始化，可在文件顶层声明。"
+              "<code>let</code> 绑定一个值。初始化后不能重新赋值。",
+              "<code>var</code> 允许重新赋值或使用 <code>+=</code> 等复合赋值。",
+              "<code>const</code> 声明编译期常量，可在模块或函数内使用。类型可由常量表达式推导。"
             ]},
-            { code: "lin", title: "bindings.lin", src: "const MAX_RETRY: I64 = 3\nconst PI: F64 = 3.1415926535\n\npub fun Main() -> I64 {\n\tlet lang = \"Lin\"       // 自动推导为 String（不可变）\n\tlet explicit: I64 = 42 // 也可以显式写出类型\n\tvar count = 0          // 可变 I64\n\tcount += 1\n\t// lang = \"Other\"      // 编译报错：let 绑定不可重新赋值\n\tPrintln(\"${lang}: 第 ${count}/${MAX_RETRY} 次尝试, pi=${PI}\")\n\t0\n}" },
-            { callout: "note", html: "<strong>为什么不能在文件顶层写 <code>var</code>？</strong>安全业务代码禁止模块级可变全局变量，防止隐蔽的全局状态污染和并发竞争。需要共享状态时，请通过函数参数显式传递，或用 <code>Mutex[T]</code> 包装；底层代码才允许使用 <code>unsafe var</code>。" }
+            { code: "lin", title: "bindings.lin", src: "const MAX_RETRY = 3\nconst PI: F64 = 3.1415926535\n\npub fun Main() -> I64 {\n\tlet lang = \"Lin\"       // 自动推导为 String（不可变）\n\tlet explicit: I64 = 42 // 也可以显式写出类型\n\tvar count = 0          // 可变 I64\n\tcount += 1\n\t// lang = \"Other\"      // 编译报错：let 绑定不可重新赋值\n\tPrintln(\"${lang}: 第 ${count}/${MAX_RETRY} 次尝试, pi=${PI}, id=${explicit}\")\n\t0\n}" },
+            { callout: "note", html: "模块顶层可声明 <code>let</code> 和 <code>const</code>。可变全局变量要求 <code>unsafe var</code>。共享可变状态时，优先通过参数显式传递，并为并发访问选择适当的同步方式。" },
+            related("variables", "6-1")
           ]
         },
         {
           id: "scalars",
           h: "基本类型与显式类型转换",
           blocks: [
-            { p: "Lin 的每个数值类型都有固定位宽，保证同一份代码在 Windows、Linux、macOS 和 WASM32 上表现完全一致：" },
+            { p: "根据数据范围选择位宽。大多数数值类型的位宽固定，<code>ISize</code> 和 <code>USize</code> 随目标的指针位宽变化，可能是 32 位或 64 位。" },
             { table: [
               ["分类", "类型名", "说明"],
               ["有符号整数", "<code>I8</code>、<code>I16</code>、<code>I32</code>、<code>I64</code>、<code>I128</code>、<code>ISize</code>", "整数字面量默认为 <code>I64</code>（支持 <code>i8</code>..<code>i128</code> 后缀）"],
@@ -252,83 +284,97 @@ export const chapters = [
               ["浮点数", "<code>F16</code>、<code>F32</code>、<code>F64</code>", "浮点字面量默认为 <code>F64</code>（支持 <code>f16</code>、<code>f32</code>、<code>f64</code> 后缀）"],
               ["逻辑与文本", "<code>Bool</code>、<code>Char</code>、<code>String</code>、<code>Unit</code>", "<code>String</code> 为不可变 UTF-8；<code>Unit</code> 表示无返回值"]
             ]},
-            { p: "Lin <strong>不会悄悄做隐式数值转换</strong>（比如直接把 <code>I64</code> 和 <code>F64</code> 相加会报错，避免精度静默丢失）。需要转换时，用 <code>as</code> 明确写出即可：" },
-            { code: "lin", title: "numbers.lin", src: "let apples: I64 = 5\nlet price: F64 = 1.5\nlet total: F64 = (apples as F64) * price\nlet byteVal: U8 = b'A'   // 65\nPrintln(\"total = ${total}, byte = ${byteVal}\")" }
+            { p: "一旦变量有了确定的数值类型，不能直接把 <code>I64</code> 和 <code>F64</code> 相加。先用 <code>as</code> 显式转换。窄化前检查取值范围，避免丢失高位。" },
+            { code: "lin", title: "numbers.lin", src: "pub fun Main() -> I64 {\n\tlet apples: I64 = 5\n\tlet price: F64 = 1.5\n\tlet total: F64 = (apples as F64) * price\n\tlet byteVal: U8 = b'A'   // 65\n\tPrintln(\"total = ${total}, byte = ${byteVal}\")\n\t0\n}" },
+            related("scalars", "4-2")
           ]
         },
+        language.numbers.zh,
+        language.text.zh,
         {
           id: "collections",
           h: "内置集合（List、Map、Set、Array、Slice）",
           blocks: [
-            { p: "常用集合全部内置在语言中，无需额外 <code>import</code>，开箱即用：" },
-            { code: "lin", title: "collections.lin", src: "pub fun Main() -> I64 {\n\t// 1. List[T] —— 动态数组\n\tlet nums = [10, 20, 30]\n\tnums.Push(40)\n\tPrintln(\"第一个=${nums[0]}, 长度=${nums.Len()}\")\n\tfor n in nums {\n\t\tPrintln(\"元素: ${n}\")\n\t}\n\n\t// 空集合需要写明元素类型，编译器才知道里面装什么\n\tlet empty: List[String] = []\n\n\t// 2. Map[K, V] —— 哈希字典（键值对）\n\tlet scores = [\"alice\": 95, \"bob\": 88]\n\tscores.Set(\"carol\", 92)\n\tlet bob = scores.GetOr(\"bob\", 0)\n\tfor k, v in scores {\n\t\tPrintln(\"${k} => ${v}\")\n\t}\n\n\t// 3. Set[T] —— 去重集合\n\tlet tags: Set[String] = Set.New()\n\ttags.Add(\"native\")\n\ttags.Add(\"native\") // 重复元素自动忽略\n\tPrintln(\"包含 native? ${tags.Has(\"native\")}\")\n\n\t// 4. Array[T, N] 与 Slice[T] —— 定长栈数组 + 零拷贝切片视图\n\tvar buf: Array[I64, 4] = [1, 2, 3, 4]\n\tlet mid = buf[1..3] // Slice[I64]，指向 [2, 3]，不产生内存拷贝\n\tPrintln(\"mid[0]=${mid[0]}, len=${mid.Len()}\")\n\t0\n}" },
-            { callout: "tip", html: "<strong>新手常问：为什么 <code>let nums = [10, 20]</code> 还能调用 <code>nums.Push(30)</code>？</strong><code>let</code> 限制的是变量 <code>nums</code> 不能被重新赋值为另一个列表；列表内部元素是堆上管理的容器。只有需要 <code>nums = otherList</code> 时才需要用 <code>var</code>。" }
+            { p: "下列类型来自自动引入的 prelude。这里用字面量创建集合，再逐个读取或更新。" },
+            { code: "lin", title: "collections.lin", src: "pub fun Main() -> I64 {\n\t// 1. List[T] —— 动态数组\n\tlet nums = [10, 20, 30]\n\tnums.Push(40)\n\tPrintln(\"第一个=${nums[0]}, 长度=${nums.Len()}\")\n\tfor n in nums {\n\t\tPrintln(\"元素: ${n}\")\n\t}\n\n\t// 空集合需要写明元素类型，编译器才知道里面装什么\n\tlet empty: List[String] = []\n\tPrintln(\"empty=${empty.IsEmpty()}\")\n\n\t// 2. Map[K, V] —— 哈希字典（键值对）\n\tlet scores = [\"alice\": 95, \"bob\": 88]\n\tscores.Set(\"carol\", 92)\n\tlet bob = scores.GetOr(\"bob\", 0)\n\tPrintln(\"bob=${bob}\")\n\tfor k, v in scores {\n\t\tPrintln(\"${k} => ${v}\")\n\t}\n\n\t// 3. Set[T] —— 去重集合\n\tlet tags: Set[String] = Set.New()\n\ttags.Add(\"native\")\n\ttags.Add(\"native\") // 重复元素自动忽略\n\tPrintln(\"包含 native? ${tags.Has(\"native\")}\")\n\n\t// 4. Array[T, N] 与 Slice[T] —— 定长栈数组 + 零拷贝切片视图\n\tlet buf: Array[I64, 4] = [1, 2, 3, 4]\n\tlet mid = buf[1..3] // Slice[I64]，指向 [2, 3]，不产生内存拷贝\n\tPrintln(\"mid[0]=${mid[0]}, len=${mid.Len()}\")\n\t0\n}" },
+            { callout: "tip", html: "<strong>新手常问：为什么 <code>let nums = [10, 20]</code> 还能调用 <code>nums.Push(30)</code>？</strong><code>let</code> 限制的是变量 <code>nums</code> 不能被重新赋值为另一个列表；列表内部元素是堆上管理的容器。只有需要 <code>nums = otherList</code> 时才需要用 <code>var</code>。" },
+            related("arrays", "4-6")
           ]
         },
+        language.views.zh,
         {
           id: "control-flow",
           h: "控制流与 defer 资源清理",
           blocks: [
-            { p: "Lin 的 <code>if</code> 是<strong>表达式</strong>，可以直接返回计算结果（取代了可读性较差的三元运算符 <code>? :</code>）：" },
-            { code: "lin", title: "control_flow.lin", src: "fun Classify(score: I64) -> String {\n\tif score >= 90 {\n\t\t\"优秀\"\n\t} else if score >= 60 {\n\t\t\"及格\"\n\t} else {\n\t\t\"继续努力\"\n\t}\n}\n\nfun Loops() {\n\t// 区间遍历：0, 1, 2, 3, 4（左闭右开，不包含 5）\n\tfor i in 0..5 {\n\t\tif i == 2 { continue }\n\t\tPrintln(\"i = ${i}\")\n\t}\n\n\t// 条件循环（相当于其他语言的 while）\n\tvar n = 3\n\tfor n > 0 {\n\t\tPrintln(\"倒计时 ${n}\")\n\t\tn -= 1\n\t}\n\n\t// 无限循环配合 break\n\tvar steps = 0\n\tfor {\n\t\tsteps += 1\n\t\tif steps >= 10 { break }\n\t}\n}" },
-            { h3: "用 defer 确保收尾逻辑一定执行" },
-            { p: "<code>defer { ... }</code> 会把清理代码挂起，直到当前函数返回前才自动执行——即使中途提前 <code>return</code> 也不会遗漏。多个 <code>defer</code> 按<strong>后进先出（LIFO）</strong>顺序执行：" },
-            { code: "lin", title: "defer_demo.lin", src: "fun ProcessFile(path: String) {\n\tPrintln(\"1. 打开 ${path}\")\n\tdefer { Println(\"3. 关闭 ${path}\") }\n\tPrintln(\"2. 读取内容\")\n}" }
+            { p: "<code>if</code> 的分支可以产生值。要把整个表达式的结果绑定给变量，需要 <code>else</code>，并使各个能正常返回的分支类型一致。<code>else</code> 和前面的 <code>}</code> 写在同一行，换行会触发 <code>SYN014</code>。" },
+            { code: "lin", title: "control_flow.lin", src: "fun Classify(score: I64) -> String {\n\tif score >= 90 {\n\t\t\"优秀\"\n\t} else if score >= 60 {\n\t\t\"及格\"\n\t} else {\n\t\t\"继续努力\"\n\t}\n}\n\nfun Loops() {\n\t// 区间遍历：0, 1, 2, 3, 4（左闭右开，不包含 5）\n\tfor i in 0..5 {\n\t\tif i == 2 { continue }\n\t\tPrintln(\"i = ${i}\")\n\t}\n\n\t// 条件循环（相当于其他语言的 while）\n\tvar n = 3\n\tfor n > 0 {\n\t\tPrintln(\"倒计时 ${n}\")\n\t\tn -= 1\n\t}\n\n\t// 无限循环配合 break\n\tvar steps = 0\n\tfor {\n\t\tsteps += 1\n\t\tif steps >= 10 { break }\n\t}\n}\n\npub fun Main() -> I64 {\n\tPrintln(Classify(80))\n\tLoops()\n\t0\n}" },
+            { h3: "在函数退出时执行 defer" },
+            { p: "控制流到达 <code>defer</code> 时登记一个动作。函数返回或因 <code>panic</code> 展开时，后登记的先执行。示例用打印模拟打开、读取和关闭。在循环内登记会让动作一直积累到函数退出。需要每轮清理时，把一轮工作提取成函数。" },
+            { code: "lin", title: "defer_demo.lin", src: "fun ProcessFile(path: String) {\n\tPrintln(\"1. 打开 ${path}\")\n\tdefer { Println(\"3. 关闭 ${path}\") }\n\tPrintln(\"2. 读取内容\")\n}\n\npub fun Main() -> I64 {\n\tProcessFile(\"data.txt\")\n\t0\n}" },
+            related("if-expr", "8-2")
           ]
         },
+        language.loops.zh,
         {
           id: "functions-imports",
           h: "函数、可见性与模块导入",
           blocks: [
-            { p: "函数使用 <code>fun</code> 定义；不需要返回值时直接省略 <code>-> 类型</code>（默认为 <code>Unit</code>）。加上 <code>pub</code> 即可被其他包访问，不加 <code>pub</code> 则仅在当前包内可见。" },
-            { code: "lin", title: "imports_demo.lin", src: "// 1. 导入模块，默认用末段名调用（path.Path）\nimport std.path\n\n// 2. 导入并起别名\nimport std.fs as fs\n\n// 3. 按需导入指定符号，直接裸名调用\nimport core.math { AbsI64; ClampI64 }\n\npub fun Main() -> I64 {\n\tlet p = path.Path.New(\"src\").Join(\"main.lin\").ToString()\n\tlet isDir = fs.IsDir(p)\n\tlet v = ClampI64(AbsI64(-42), 0, 100)\n\tPrintln(\"${p} isDir=${isDir}, v=${v}\")\n\t0\n}" }
+            { p: "用 <code>fun</code> 声明函数，省略返回类型时默认为 <code>Unit</code>。声明默认仅在当前模块内可见。需要同包跨模块访问时使用 <code>internal</code>，跨包访问使用 <code>pub</code>。" },
+            { code: "lin", title: "imports_demo.lin", src: "// 1. 导入模块，默认用末段名调用（path.Path）\nimport std.path\n\n// 2. 导入并起别名\nimport std.encoding as enc\n\n// 3. 按需导入指定符号，直接裸名调用\nimport core.math { AbsI64; ClampI64 }\n\npub fun Main() -> I64 {\n\tlet p = path.Path.New(\"src\").Join(\"main.lin\").ToString()\n\tlet hex = enc.HexEncode(b\"Lin\")\n\tlet v = ClampI64(AbsI64(-42), 0, 100)\n\tPrintln(\"${p} hex=${hex}, v=${v}\")\n\t0\n}" },
+            related("imports", "3-2")
           ]
-        }
+        },
+        language.parameters.zh
       ]
     }
   },
   {
     id: "types-errors",
-    num: "03",
     en: {
-      title: "Types, Value Semantics & Errors",
+      title: "Types, values and errors",
       lead: "Build clean data models with struct, enum, and match — and eliminate null crashes and forgotten error checks with ?T and T ! E.",
       sections: [
         {
           id: "value-vs-box",
-          h: "Value Semantics vs. Heap Objects (box / ^T)",
+          h: "Value copies and managed references",
           blocks: [
-            { p: "One of the most important concepts in Lin is the difference between a <strong>value</strong> (<code>T</code>) and a <strong>GC-managed heap reference</strong> (<code>^T</code>):" },
+            { p: "Predict what the two variables will contain after changing <code>x</code>. The answer depends on whether they hold a <code>Point</code> or a <code>^Point</code>." },
             { ul: [
-              "<strong>Plain <code>struct</code> values live inline (on the stack or inside another struct)</strong> and are copied when assigned or passed. Great for points, colors, configs, and small data — zero heap allocation!",
-              "<strong><code>box Expr</code> allocates a value on the GC heap and returns a reference <code>^T</code>.</strong> Multiple variables can share the same <code>^T</code>, mutate it, or build recursive structures like trees and linked lists. The GC cleans it up automatically when nothing references it."
+              "Copying <code>Point</code> copies its fields. The two <code>I64</code> fields in the copy are independent. A field containing a reference or list handle still points to the same underlying object after the copy.",
+              "<code>box</code> allocates a managed object and returns a <code>^Point</code>. A copy of the reference points to the same object."
             ]},
-            { code: "lin", title: "value_vs_box.lin", src: "struct Point { pub x: I64; pub y: I64 }\n\npub fun Main() -> I64 {\n\t// Value copy: changing p2 does NOT affect p1\n\tvar p1 = Point{ x: 1; y: 2 }\n\tvar p2 = p1\n\tp2.x = 99\n\tPrintln(\"value: p1.x=${p1.x}, p2.x=${p2.x}\") // 1, 99\n\n\t// Heap reference (^Point): both r1 and r2 point to the same object\n\tlet r1: ^Point = box Point{ x: 1; y: 2 }\n\tlet r2 = r1\n\tr2.x = 99\n\tPrintln(\"boxed: r1.x=${r1.x}, r2.x=${r2.x}\") // 99, 99\n\t0\n}" },
-            { callout: "tip", html: "<strong>Rule of thumb for beginners:</strong> Start with plain <code>struct</code> values. Reach for <code>box</code> when you want shared mutable state, large objects you don't want to copy, or recursive types (like a tree node pointing to child nodes)." }
+            { code: "lin", title: "value_vs_box.lin", src: "struct Point { pub x: I64; pub y: I64 }\n\npub fun Main() -> I64 {\n\t// Value copy: changing p2 does NOT affect p1\n\tlet p1 = Point{ x: 1; y: 2 }\n\tvar p2 = p1\n\tp2.x = 99\n\tPrintln(\"value: p1.x=${p1.x}, p2.x=${p2.x}\") // 1, 99\n\n\t// Heap reference (^Point): both r1 and r2 point to the same object\n\tlet r1: ^Point = box Point{ x: 1; y: 2 }\n\tlet r2 = r1\n\tr2.x = 99\n\tPrintln(\"boxed: r1.x=${r1.x}, r2.x=${r2.x}\") // 99, 99\n\t0\n}" },
+            { callout: "tip", html: "The first line shows <code>1, 99</code> and the second shows <code>99, 99</code>. Start with a value. Use <code>box</code> for shared identity or recursive structures. A <code>var</code> parameter suffices when a function only needs to update its caller’s value." },
+            related("value-vs-box", "4-8")
           ]
         },
         {
           id: "structs-methods",
           h: "Structs & Methods (def)",
           blocks: [
-            { p: "Data fields live inside <code>struct</code>; behavior (methods and constructors) lives in a matching <code>def</code> block. Notice that methods take <code>self</code> for read-only access or <code>var self</code> to mutate fields in place — and both work seamlessly on value structs as well as GC references (<code>^Counter</code>) via 1-level auto-deref:" },
-            { code: "lin", title: "counter.lin", src: "pub struct Counter {\n\tpub label: String\n\tpub value: I64\n}\n\ndef Counter {\n\tpub fun New(label: String) -> ^Counter {\n\t\tbox Counter{ label: label; value: 0 }\n\t}\n\n\tpub fun Inc(var self, delta: I64) {\n\t\tself.value += delta\n\t}\n\n\tpub fun Summary(self) -> String {\n\t\t\"${self.label} = ${self.value}\"\n\t}\n}\n\npub fun Main() -> I64 {\n\tlet c = Counter.New(\"hits\")\n\tc.Inc(3)\n\tPrintln(c.Summary()) // hits = 3\n\t0\n}" }
+            { p: "Declare fields in a <code>struct</code> and methods in a <code>def</code> block. Write <code>self</code> for a read-only receiver and <code>var self</code> to modify the value. The <code>def</code> block provides the type. Method calls can automatically dereference one level of <code>^Counter</code>." },
+            { code: "lin", title: "counter.lin", src: "pub struct Counter {\n\tpub label: String\n\tpub value: I64\n}\n\ndef Counter {\n\tpub fun New(label: String) -> ^Counter {\n\t\tbox Counter{ label: label; value: 0 }\n\t}\n\n\tpub fun Inc(var self, delta: I64) {\n\t\tself.value += delta\n\t}\n\n\tpub fun Summary(self) -> String {\n\t\t\"${self.label} = ${self.value}\"\n\t}\n}\n\npub fun Main() -> I64 {\n\tlet c = Counter.New(\"hits\")\n\tc.Inc(3)\n\tPrintln(c.Summary()) // hits = 3\n\t0\n}" },
+            related("structs-methods", "6-3")
           ]
         },
+        language.fields.en,
         {
           id: "enums-match",
           h: "Tagged Enums & Exhaustive match",
           blocks: [
-            { p: "An <code>enum</code> represents a value that can be <em>one of several distinct cases</em>, and each case can carry its own typed payload. Combined with <code>match</code>, the compiler verifies that you handled <strong>every single case</strong> — if you add a new variant later, the compiler immediately points to every <code>match</code> that needs updating." },
-            { code: "lin", title: "shapes.lin", src: "enum Shape {\n\tCircle(F64)\n\tRect(F64, F64)\n\tPoint\n}\n\nfun Area(s: Shape) -> F64 {\n\tmatch s {\n\t\t.Circle(r) => 3.14159 * r * r\n\t\t.Rect(w, h) => w * h\n\t\t.Point => 0.0\n\t}\n}\n\npub fun Main() -> I64 {\n\tlet s: Shape = .Rect(4.0, 5.0) // dot-shorthand infers `Shape`\n\tPrintln(\"area = ${Area(s)}\")\n\t0\n}" }
+            { p: "Each variant of an <code>enum</code> can carry different data. A <code>match</code> must cover every possible value. Listing the variants explicitly lets the compiler identify matches that need updating when a variant is added. A wildcard <code>_</code> would also catch future variants." },
+            { code: "lin", title: "shapes.lin", src: "enum Shape {\n\tCircle(F64)\n\tRect(F64, F64)\n\tPoint\n}\n\nfun Area(s: Shape) -> F64 {\n\tmatch s {\n\t\t.Circle(r) => 3.14159 * r * r\n\t\t.Rect(w, h) => w * h\n\t\t.Point => 0.0\n\t}\n}\n\npub fun Main() -> I64 {\n\tlet s: Shape = .Rect(4.0, 5.0) // dot-shorthand infers `Shape`\n\tPrintln(\"area = ${Area(s)}\")\n\t0\n}" },
+            related("enums", "4-5")
           ]
         },
+        language.patterns.en,
         {
           id: "nullable",
           h: "Null Safety with ?T",
           blocks: [
-            { p: "In many languages, any variable might unexpectedly be <code>null</code> and crash your program at runtime. In Lin, a regular <code>String</code> or <code>^User</code> can <strong>never</strong> be null. When a value might be absent, you explicitly mark its type with <code>?T</code> (which has two states: <code>.Some(value)</code> and <code>.None</code>)." },
-            { code: "lin", title: "nullable.lin", src: "struct Profile { pub nickname: ?String }\n\nfun Greet(p: ?^Profile) -> String {\n\t// `?.` safely accesses a field only if present\n\t// `??` provides a default value when the left side is .None\n\tlet name = p?.nickname ?? \"Guest\"\n\t\"Hello, ${name}!\"\n}\n\nfun IfLetDemo(opt: ?I64) {\n\t// Unwrap safely with `if let`\n\tif let .Some(v) = opt {\n\t\tPrintln(\"got number: ${v}\")\n\t} else {\n\t\tPrintln(\"nothing here\")\n\t}\n}" }
+            { p: "<code>?T</code> abbreviates <code>Option[T]</code>. Write <code>.Some(value)</code> when a value is present and <code>.None</code> when absent. Reading an optional field through <code>?.</code> flattens the two optional layers. <code>??</code> evaluates the fallback only when the left side is absent." },
+            { code: "lin", title: "nullable.lin", src: "struct Profile { pub nickname: ?String }\n\nfun Greet(p: ?^Profile) -> String {\n\t// `?.` safely accesses a field only if present\n\t// `??` provides a default value when the left side is .None\n\tlet name = p?.nickname ?? \"Guest\"\n\t\"Hello, ${name}!\"\n}\n\nfun IfLetDemo(opt: ?I64) {\n\t// Unwrap safely with `if let`\n\tif let .Some(v) = opt {\n\t\tPrintln(\"got number: ${v}\")\n\t} else {\n\t\tPrintln(\"nothing here\")\n\t}\n}\n\npub fun Main() -> I64 {\n\tPrintln(Greet(.None))\n\tPrintln(Greet(.Some(box Profile{ nickname: .Some(\"Lin\") })))\n\tIfLetDemo(.Some(7))\n\t0\n}" },
+            related("option", "4-7")
           ]
         },
         {
@@ -338,50 +384,59 @@ export const chapters = [
             { p: "Instead of invisible exceptions that can crash anywhere, Lin functions that may fail return a result type <code>T ! E</code> (meaning: either <code>.Ok(T)</code> or <code>.Err(E)</code>)." },
             { p: "Inside another function that returns a compatible error type, prefixing a call with <code>try</code> unwraps <code>.Ok(v)</code> or immediately returns <code>.Err(e)</code> to the caller — keeping the happy path clean and flat:" },
             { code: "lin", title: "errors.lin", src: "enum ConfigErr {\n\tEmptyName\n\tNegativePort(I64)\n}\n\nfun ValidatePort(p: I64) -> I64 ! ConfigErr {\n\tif p <= 0 { return .Err(.NegativePort(p)) }\n\t.Ok(p)\n}\n\nfun BuildEndpoint(host: String, port: I64) -> String ! ConfigErr {\n\tif host == \"\" { return .Err(.EmptyName) }\n\tlet validPort = try ValidatePort(port) // returns early if .Err\n\t.Ok(\"${host}:${validPort}\")\n}\n\npub fun Main() -> I64 {\n\tmatch BuildEndpoint(\"localhost\", 8080) {\n\t\t.Ok(ep) => Println(\"Listening on ${ep}\")\n\t\t.Err(.EmptyName) => Println(\"error: host cannot be empty\")\n\t\t.Err(.NegativePort(p)) => Println(\"error: invalid port ${p}\")\n\t}\n\t0\n}" },
-            { callout: "note", html: "<strong>Errors vs. panic:</strong> Use <code>T ! E</code> for expected runtime failures (bad input, missing files, network timeouts). Reserve <code>panic \"msg\"</code> strictly for unrecoverable programmer bugs (you can catch panics at boundaries with <code>recover { ... }</code>, which returns <code>T ! String</code>)." }
+            { callout: "note", html: "Return <code>T ! E</code> for a missing file, invalid input or a timeout so the caller can decide how to proceed. Use <code>panic</code> for a broken internal invariant. At a boundary that isolates failures, <code>recover</code> produces <code>T ! String</code>." },
+            related("result-try", "5-4")
           ]
-        }
+        },
+        language.propagation.en,
+        language.recovery.en
       ]
     },
     zh: {
-      title: "类型、值语义与错误处理",
+      title: "类型、值与错误",
       lead: "用 struct、enum 与穷尽 match 构建清晰的数据模型，并借助 ?T 与 T ! E 在编译期消灭空指针崩溃和遗漏错误。",
       sections: [
         {
           id: "value-vs-box",
-          h: "值语义 vs 堆对象（box / ^T）",
+          h: "值拷贝与托管引用（box 和 ^T）",
           blocks: [
-            { p: "学懂 Lin 最核心的心智模型，就是分清<strong>普通值（<code>T</code>）</strong>和<strong>GC 托管引用（<code>^T</code>）</strong>的区别：" },
+            { p: "复制 <code>Point</code> 和复制 <code>^Point</code> 有什么区别？先预测修改 <code>x</code> 之后两个变量各自的值。" },
             { ul: [
-              "<strong>普通 <code>struct</code> 默认按值语义存储（在栈上或内联在其他结构体中）</strong>，赋值或传参时会拷贝一份独立副本。适合坐标、颜色、配置等小数据，完全零堆分配。",
-              "<strong><code>box 表达式</code> 会在 GC 堆上分配对象并返回引用 <code>^T</code>。</strong>多个变量可以指向同一个 <code>^T</code> 共享修改，也能构造树、链表等递归结构；不再被引用时由 GC 自动回收，无需手动释放。"
+              "复制 <code>Point</code> 会复制字段值。这里的两个 <code>I64</code> 字段各自独立。若字段本身是引用或列表句柄，复制后仍会共享它指向的对象。",
+              "<code>box</code> 分配一个托管对象并返回 <code>^Point</code>。复制引用后仍指向同一个对象。"
             ]},
-            { code: "lin", title: "value_vs_box.lin", src: "struct Point { pub x: I64; pub y: I64 }\n\npub fun Main() -> I64 {\n\t// 值拷贝：修改 p2 不会影响 p1\n\tvar p1 = Point{ x: 1; y: 2 }\n\tvar p2 = p1\n\tp2.x = 99\n\tPrintln(\"value: p1.x=${p1.x}, p2.x=${p2.x}\") // 1, 99\n\n\t// 托管引用 (^Point)：r1 和 r2 指向同一个对象\n\tlet r1: ^Point = box Point{ x: 1; y: 2 }\n\tlet r2 = r1\n\tr2.x = 99\n\tPrintln(\"boxed: r1.x=${r1.x}, r2.x=${r2.x}\") // 99, 99\n\t0\n}" },
-            { callout: "tip", html: "<strong>新手选择口诀：</strong>默认直接用普通 <code>struct</code>；只有当你需要<strong>多处共享并修改同一个对象</strong>、对象很大不想拷贝，或者要写<strong>递归数据结构</strong>（如树节点）时，再用 <code>box</code>。" }
+            { code: "lin", title: "value_vs_box.lin", src: "struct Point { pub x: I64; pub y: I64 }\n\npub fun Main() -> I64 {\n\t// 值拷贝：修改 p2 不会影响 p1\n\tlet p1 = Point{ x: 1; y: 2 }\n\tvar p2 = p1\n\tp2.x = 99\n\tPrintln(\"value: p1.x=${p1.x}, p2.x=${p2.x}\") // 1, 99\n\n\t// 托管引用 (^Point)：r1 和 r2 指向同一个对象\n\tlet r1: ^Point = box Point{ x: 1; y: 2 }\n\tlet r2 = r1\n\tr2.x = 99\n\tPrintln(\"boxed: r1.x=${r1.x}, r2.x=${r2.x}\") // 99, 99\n\t0\n}" },
+            { callout: "tip", html: "第一行打印 <code>1, 99</code>，第二行打印 <code>99, 99</code>。默认使用值。需要共享身份或建立递归结构时考虑 <code>box</code>。只想让函数修改调用者的值时，可以传 <code>var</code> 参数。" },
+            related("value-vs-box", "4-8")
           ]
         },
         {
           id: "structs-methods",
           h: "结构体与方法（struct 与 def）",
           blocks: [
-            { p: "Lin 把数据结构和行为分开写：<code>struct</code> 只放字段，<code>def</code> 块里放构造函数与方法。方法接收者使用 <code>self</code>（只读）或 <code>var self</code>（原地修改字段）——不需要也不允许写 <code>self: ^Type</code>，因为无论是值类型还是 <code>^Counter</code> 托管引用，都会通过一层自动解引用直接调用 <code>self</code> / <code>var self</code> 方法：" },
-            { code: "lin", title: "counter.lin", src: "pub struct Counter {\n\tpub label: String\n\tpub value: I64\n}\n\ndef Counter {\n\tpub fun New(label: String) -> ^Counter {\n\t\tbox Counter{ label: label; value: 0 }\n\t}\n\n\tpub fun Inc(var self, delta: I64) {\n\t\tself.value += delta\n\t}\n\n\tpub fun Summary(self) -> String {\n\t\t\"${self.label} = ${self.value}\"\n\t}\n}\n\npub fun Main() -> I64 {\n\tlet c = Counter.New(\"hits\")\n\tc.Inc(3)\n\tPrintln(c.Summary()) // hits = 3\n\t0\n}" }
+            { p: "<code>struct</code> 声明字段，<code>def</code> 为类型定义方法。只读接收者写成 <code>self</code>，需要修改字段时用 <code>var self</code>。接收者类型由 <code>def</code> 给出。调用方法时，编译器可以自动解引用一层 <code>^Counter</code>。" },
+            { code: "lin", title: "counter.lin", src: "pub struct Counter {\n\tpub label: String\n\tpub value: I64\n}\n\ndef Counter {\n\tpub fun New(label: String) -> ^Counter {\n\t\tbox Counter{ label: label; value: 0 }\n\t}\n\n\tpub fun Inc(var self, delta: I64) {\n\t\tself.value += delta\n\t}\n\n\tpub fun Summary(self) -> String {\n\t\t\"${self.label} = ${self.value}\"\n\t}\n}\n\npub fun Main() -> I64 {\n\tlet c = Counter.New(\"hits\")\n\tc.Inc(3)\n\tPrintln(c.Summary()) // hits = 3\n\t0\n}" },
+            related("structs-methods", "6-3")
           ]
         },
+        language.fields.zh,
         {
           id: "enums-match",
           h: "带数据的枚举与穷尽 match",
           blocks: [
-            { p: "<code>enum</code> 表示“一个值只能是若干种确定情况之一”，且每种情况都能携带不同类型的数据。搭配 <code>match</code> 使用时，编译器会强制检查你是否处理了<strong>每一种分支</strong>——以后新增一个枚举项，编译器会自动标出所有漏改的地方。" },
-            { code: "lin", title: "shapes.lin", src: "enum Shape {\n\tCircle(F64)\n\tRect(F64, F64)\n\tPoint\n}\n\nfun Area(s: Shape) -> F64 {\n\tmatch s {\n\t\t.Circle(r) => 3.14159 * r * r\n\t\t.Rect(w, h) => w * h\n\t\t.Point => 0.0\n\t}\n}\n\npub fun Main() -> I64 {\n\tlet s: Shape = .Rect(4.0, 5.0) // 已知目标类型时可直接用点号简写\n\tPrintln(\"area = ${Area(s)}\")\n\t0\n}" }
+            { p: "<code>enum</code> 的每个变体可以携带不同的数据。<code>match</code> 必须覆盖所有可能的值。这里逐一列出变体，之后添加新变体时，编译器就能指出还需更新的分支。使用 <code>_</code> 兜底会一并匹配将来新增的变体。" },
+            { code: "lin", title: "shapes.lin", src: "enum Shape {\n\tCircle(F64)\n\tRect(F64, F64)\n\tPoint\n}\n\nfun Area(s: Shape) -> F64 {\n\tmatch s {\n\t\t.Circle(r) => 3.14159 * r * r\n\t\t.Rect(w, h) => w * h\n\t\t.Point => 0.0\n\t}\n}\n\npub fun Main() -> I64 {\n\tlet s: Shape = .Rect(4.0, 5.0) // 已知目标类型时可直接用点号简写\n\tPrintln(\"area = ${Area(s)}\")\n\t0\n}" },
+            related("enums", "4-5")
           ]
         },
+        language.patterns.zh,
         {
           id: "nullable",
           h: "空值安全（?T）",
           blocks: [
-            { p: "在很多语言里，任何变量都可能是 <code>null</code>，稍不留神就会在运行时崩溃。在 Lin 里，普通的 <code>String</code> 或 <code>^User</code> <strong>永远不可能为空</strong>。只有显式写成 <code>?T</code> 的类型才允许缺失（取值为 <code>.Some(值)</code> 或 <code>.None</code>）：" },
-            { code: "lin", title: "nullable.lin", src: "struct Profile { pub nickname: ?String }\n\nfun Greet(p: ?^Profile) -> String {\n\t// `?.` 在非空时安全访问字段\n\t// `??` 在左侧为 .None 时提供默认值\n\tlet name = p?.nickname ?? \"游客\"\n\t\"你好，${name}！\"\n}\n\nfun IfLetDemo(opt: ?I64) {\n\t// 用 `if let` 安全解包\n\tif let .Some(v) = opt {\n\t\tPrintln(\"拿到数值: ${v}\")\n\t} else {\n\t\tPrintln(\"值为空\")\n\t}\n}" }
+            { p: "<code>?T</code> 是 <code>Option[T]</code> 的简写。用 <code>.Some(value)</code> 表示有值，<code>.None</code> 表示缺失。读取可选对象的可选字段时，<code>?.</code> 会合并两层可选性。用 <code>??</code> 提供缺省值，只有左侧缺失才会计算右侧。" },
+            { code: "lin", title: "nullable.lin", src: "struct Profile { pub nickname: ?String }\n\nfun Greet(p: ?^Profile) -> String {\n\t// `?.` 在非空时安全访问字段\n\t// `??` 在左侧为 .None 时提供默认值\n\tlet name = p?.nickname ?? \"游客\"\n\t\"你好，${name}！\"\n}\n\nfun IfLetDemo(opt: ?I64) {\n\t// 用 `if let` 安全解包\n\tif let .Some(v) = opt {\n\t\tPrintln(\"拿到数值: ${v}\")\n\t} else {\n\t\tPrintln(\"值为空\")\n\t}\n}\n\npub fun Main() -> I64 {\n\tPrintln(Greet(.None))\n\tPrintln(Greet(.Some(box Profile{ nickname: .Some(\"Lin\") })))\n\tIfLetDemo(.Some(7))\n\t0\n}" },
+            related("option", "4-7")
           ]
         },
         {
@@ -391,44 +446,54 @@ export const chapters = [
             { p: "Lin 不使用隐式异常（Exception），可能失败的函数直接把错误写在返回类型上：<code>T ! E</code>（成功返回 <code>.Ok(T)</code>，失败返回 <code>.Err(E)</code>）。" },
             { p: "调用这类函数时，在前面加上 <code>try</code> 关键字：成功则自动取出内部值，失败则直接把 <code>.Err(e)</code> 向上层返回，让主流程非常清爽：" },
             { code: "lin", title: "errors.lin", src: "enum ConfigErr {\n\tEmptyName\n\tNegativePort(I64)\n}\n\nfun ValidatePort(p: I64) -> I64 ! ConfigErr {\n\tif p <= 0 { return .Err(.NegativePort(p)) }\n\t.Ok(p)\n}\n\nfun BuildEndpoint(host: String, port: I64) -> String ! ConfigErr {\n\tif host == \"\" { return .Err(.EmptyName) }\n\tlet validPort = try ValidatePort(port) // 失败时自动提前返回 .Err\n\t.Ok(\"${host}:${validPort}\")\n}\n\npub fun Main() -> I64 {\n\tmatch BuildEndpoint(\"localhost\", 8080) {\n\t\t.Ok(ep) => Println(\"监听地址: ${ep}\")\n\t\t.Err(.EmptyName) => Println(\"错误：主机名不能为空\")\n\t\t.Err(.NegativePort(p)) => Println(\"错误：非法端口 ${p}\")\n\t}\n\t0\n}" },
-            { callout: "note", html: "<strong>什么时候用 <code>T ! E</code>，什么时候用 <code>panic</code>？</strong>文件不存在、用户输入错误、网络超时等可预期的业务失败一律用 <code>T ! E</code>；只有遇到绝对不该发生的程序逻辑 Bug 时才使用 <code>panic \"说明\"</code>（边界处可用 <code>recover { ... }</code> 捕获并转为 <code>T ! String</code>）。" }
+            { callout: "note", html: "文件不存在、输入无效和请求超时可以作为 <code>T ! E</code> 交给调用者处理。内部不变量被破坏时，可以用 <code>panic</code> 报告。需要隔离失败的边界可用 <code>recover</code> 得到 <code>T ! String</code>。" },
+            related("result-try", "5-4")
           ]
-        }
+        },
+        language.propagation.zh,
+        language.recovery.zh
       ]
     }
   },
   {
     id: "generics-traits",
-    num: "04",
     en: {
       title: "Generics, Traits & Closures",
       lead: "Write reusable, zero-overhead abstractions with monomorphized generics, trait contracts, and first-class closures.",
       sections: [
         {
           id: "generics",
-          h: "Generics & Zero-Cost Monomorphization",
+          h: "Type parameters and monomorphization",
           blocks: [
-            { p: "Generics let you write a function or data structure once and reuse it with any type — using square brackets <code>[T]</code>. At compile time, Lin generates specialized native machine code for each concrete type you use (monomorphization), so <code>Pair[I64, String]</code> runs just as fast as hand-written code." },
+            { p: "<code>Pair[A, B]</code> leaves the field types to its users. From a <code>Pair[String, I64]</code> argument, the compiler infers that <code>Swap</code> returns <code>Pair[I64, String]</code>. It checks the generic body against declared constraints and specializes the implementation for the concrete types used." },
             { code: "lin", title: "generics.lin", src: "struct Pair[A, B] {\n\tpub first: A\n\tpub second: B\n}\n\nfun Swap[A, B](p: Pair[A, B]) -> Pair[B, A] {\n\tPair[B, A]{ first: p.second; second: p.first }\n}\n\npub fun Main() -> I64 {\n\tlet p = Pair[String, I64]{ first: \"age\"; second: 20 }\n\tlet q = Swap(p) // type parameters A, B inferred automatically\n\tPrintln(\"${q.first} -> ${q.second}\")\n\t0\n}" },
-            { callout: "note", html: "<strong>Invariant by design:</strong> Lin has no class inheritance and no covariance/contravariance rules to memorize. Generic types are strictly invariant, which keeps type checking fast and error messages crystal clear." }
+            { p: "Type arguments are invariant. A bound on <code>T</code> lets a function use the listed operations. It does not make <code>List[T]</code> interchangeable with a list of another element type." },
+            related("generics", "4-11")
           ]
         },
         {
           id: "traits",
           h: "Traits & Implementations",
           blocks: [
-            { p: "A <code>trait</code> defines a shared capability (a set of method signatures) that multiple types can implement. Use <code>def Type: Trait { ... }</code> to implement it, and constrain generic parameters with <code>where T: Trait</code>:" },
-            { code: "lin", title: "traits.lin", src: "trait Describable {\n\tfun Describe(self) -> String\n}\n\nstruct Book { pub title: String; pub pages: I64 }\nstruct Movie { pub title: String; pub mins: I64 }\n\ndef Book: Describable {\n\tfun Describe(self) -> String { \"Book: ${self.title} (${self.pages}p)\" }\n}\n\ndef Movie: Describable {\n\tfun Describe(self) -> String { \"Movie: ${self.title} (${self.mins}m)\" }\n}\n\nfun PrintCard[T](item: T) where T: Describable {\n\tPrintln(\"[Card] ${item.Describe()}\")\n}\n\npub fun Main() -> I64 {\n\tPrintCard(Book{ title: \"Lin Guide\"; pages: 120 })\n\tPrintCard(Movie{ title: \"Inception\"; mins: 148 })\n\t0\n}" }
+            { p: "A <code>trait</code> lists method signatures. Declare an implementation with <code>def Book: Describable</code> and require it in generic code using <code>where T: Describable</code>. Define the implementation in the module that owns the type or the trait. Implementing a foreign trait for a foreign type in a third module triggers <code>SEM052</code>." },
+            { code: "lin", title: "traits.lin", src: "trait Describable {\n\tfun Describe(self) -> String\n}\n\nstruct Book { pub title: String; pub pages: I64 }\nstruct Movie { pub title: String; pub mins: I64 }\n\ndef Book: Describable {\n\tfun Describe(self) -> String { \"Book: ${self.title} (${self.pages}p)\" }\n}\n\ndef Movie: Describable {\n\tfun Describe(self) -> String { \"Movie: ${self.title} (${self.mins}m)\" }\n}\n\nfun PrintCard[T](item: T) where T: Describable {\n\tPrintln(\"[Card] ${item.Describe()}\")\n}\n\npub fun Main() -> I64 {\n\tPrintCard(Book{ title: \"Lin Guide\"; pages: 120 })\n\tPrintCard(Movie{ title: \"Inception\"; mins: 148 })\n\t0\n}" },
+            related("traits-impl", "4-9")
           ]
         },
+        language.methods.en,
+        language.conditional.en,
+        language.dynamic.en,
+        language.extensions.en,
         {
           id: "closures",
           h: "Closures & Higher-Order Functions",
           blocks: [
-            { p: "Functions are first-class values in Lin. You can write anonymous functions (closures) inline, capture variables from the surrounding scope, and pass them to other functions:" },
-            { code: "lin", title: "closures.lin", src: "fun ApplyAll(items: List[I64], f: (I64) -> I64) -> List[I64] {\n\tlet out: List[I64] = []\n\tfor x in items {\n\t\tout.Push(f(x))\n\t}\n\tout\n}\n\npub fun Main() -> I64 {\n\tlet factor = 10\n\tlet scaled = ApplyAll([1, 2, 3], (x: I64) => {\n\t\tx * factor // captures `factor` from outer scope\n\t})\n\tfor v in scaled {\n\t\tPrintln(\"${v}\") // 10, 20, 30\n\t}\n\t0\n}" }
+            { p: "<code>(I64) -&gt; I64</code> is the type of a function that takes and returns an <code>I64</code>. The closure passed to <code>ApplyAll</code> captures <code>factor</code>. Capturing an enclosing <code>var</code> parameter or a stack-backed slice is prohibited. Copy data into an independent value or managed collection if it must outlive the call." },
+            { code: "lin", title: "closures.lin", src: "fun ApplyAll(items: List[I64], f: (I64) -> I64) -> List[I64] {\n\tlet out: List[I64] = []\n\tfor x in items {\n\t\tout.Push(f(x))\n\t}\n\tout\n}\n\npub fun Main() -> I64 {\n\tlet factor = 10\n\tlet scaled = ApplyAll([1, 2, 3], (x: I64) => {\n\t\tx * factor // captures `factor` from outer scope\n\t})\n\tfor v in scaled {\n\t\tPrintln(\"${v}\") // 10, 20, 30\n\t}\n\t0\n}" },
+            related("closures", "7-4")
           ]
-        }
+        },
+        language.iteration.en
       ]
     },
     zh: {
@@ -437,59 +502,72 @@ export const chapters = [
       sections: [
         {
           id: "generics",
-          h: "泛型与零开销单态化",
+          h: "类型参数与单态化",
           blocks: [
-            { p: "泛型用方括号 <code>[T]</code> 声明，让你写一次数据结构或算法就能复用于任意类型。Lin 在编译期会为每个具体类型生成专属原生机器码（单态化），因此 <code>Pair[I64, String]</code> 没有运行时装箱开销，性能与手写特化代码一致。" },
+            { p: "<code>Pair[A, B]</code> 把两个字段的类型留给使用者。传入 <code>Pair[String, I64]</code>，编译器就能推导 <code>Swap</code> 的返回类型是 <code>Pair[I64, String]</code>。编译器先按声明中的约束检查函数体，再为使用到的具体类型生成实现。" },
             { code: "lin", title: "generics.lin", src: "struct Pair[A, B] {\n\tpub first: A\n\tpub second: B\n}\n\nfun Swap[A, B](p: Pair[A, B]) -> Pair[B, A] {\n\tPair[B, A]{ first: p.second; second: p.first }\n}\n\npub fun Main() -> I64 {\n\tlet p = Pair[String, I64]{ first: \"age\"; second: 20 }\n\tlet q = Swap(p) // 编译器自动推导类型参数 A 和 B\n\tPrintln(\"${q.first} -> ${q.second}\")\n\t0\n}" },
-            { callout: "note", html: "<strong>设计红线：</strong>Lin 没有 <code>class</code> 类继承，也没有复杂的协变/逆变规则，泛型默认保持 100% 不变（Invariant），让类型推断极快、报错直白易懂。" }
+            { p: "泛型参数具有不变性。约束决定函数内能对 <code>T</code> 使用哪些操作。两种类型即使实现同一个 Trait，对应的两种 <code>List</code> 也不能直接互换。" },
+            related("generics", "4-11")
           ]
         },
         {
           id: "traits",
-          h: "Trait 契约与 impl 实现",
+          h: "Trait 约束与 def 实现",
           blocks: [
-            { p: "<code>trait</code> 用来描述一组“共同能力”（方法签名），任何类型都可以通过 <code>def Type: Trait { ... }</code> 来满足它；泛型函数则用 <code>where T: Trait</code> 约束传入类型必须具备该能力：" },
-            { code: "lin", title: "traits.lin", src: "trait Describable {\n\tfun Describe(self) -> String\n}\n\nstruct Book { pub title: String; pub pages: I64 }\nstruct Movie { pub title: String; pub mins: I64 }\n\ndef Book: Describable {\n\tfun Describe(self) -> String { \"书籍: ${self.title}（${self.pages} 页）\" }\n}\n\ndef Movie: Describable {\n\tfun Describe(self) -> String { \"电影: ${self.title}（${self.mins} 分钟）\" }\n}\n\nfun PrintCard[T](item: T) where T: Describable {\n\tPrintln(\"[卡片] ${item.Describe()}\")\n}\n\npub fun Main() -> I64 {\n\tPrintCard(Book{ title: \"Lin 手册\"; pages: 120 })\n\tPrintCard(Movie{ title: \"盗梦空间\"; mins: 148 })\n\t0\n}" }
+            { p: "<code>trait</code> 列出一组方法签名。用 <code>def Book: Describable</code> 声明实现，再用 <code>where T: Describable</code> 说明泛型函数需要哪些能力。实现应放在定义类型或定义 Trait 的模块。在第三个模块里给外部类型实现外部 Trait 会触发 <code>SEM052</code>。" },
+            { code: "lin", title: "traits.lin", src: "trait Describable {\n\tfun Describe(self) -> String\n}\n\nstruct Book { pub title: String; pub pages: I64 }\nstruct Movie { pub title: String; pub mins: I64 }\n\ndef Book: Describable {\n\tfun Describe(self) -> String { \"书籍: ${self.title}（${self.pages} 页）\" }\n}\n\ndef Movie: Describable {\n\tfun Describe(self) -> String { \"电影: ${self.title}（${self.mins} 分钟）\" }\n}\n\nfun PrintCard[T](item: T) where T: Describable {\n\tPrintln(\"[卡片] ${item.Describe()}\")\n}\n\npub fun Main() -> I64 {\n\tPrintCard(Book{ title: \"Lin 手册\"; pages: 120 })\n\tPrintCard(Movie{ title: \"盗梦空间\"; mins: 148 })\n\t0\n}" },
+            related("traits-impl", "4-9")
           ]
         },
+        language.methods.zh,
+        language.conditional.zh,
+        language.dynamic.zh,
+        language.extensions.zh,
         {
           id: "closures",
           h: "闭包与高阶函数",
           blocks: [
-            { p: "函数在 Lin 中是一等值。你可以直接把匿名函数（闭包）作为参数传递，闭包可以自然捕获外层作用域的变量：" },
-            { code: "lin", title: "closures.lin", src: "fun ApplyAll(items: List[I64], f: (I64) -> I64) -> List[I64] {\n\tlet out: List[I64] = []\n\tfor x in items {\n\t\tout.Push(f(x))\n\t}\n\tout\n}\n\npub fun Main() -> I64 {\n\tlet factor = 10\n\tlet scaled = ApplyAll([1, 2, 3], (x: I64) => {\n\t\tx * factor // 捕获外层的 factor\n\t})\n\tfor v in scaled {\n\t\tPrintln(\"${v}\") // 10, 20, 30\n\t}\n\t0\n}" }
+            { p: "<code>(I64) -&gt; I64</code> 表示接收并返回 <code>I64</code> 的函数值。传给 <code>ApplyAll</code> 的闭包捕获了外层的 <code>factor</code>。不能捕获外层的 <code>var</code> 形参或指向栈存储的切片。若任务需要保留这些数据，先复制成独立的值或托管集合。" },
+            { code: "lin", title: "closures.lin", src: "fun ApplyAll(items: List[I64], f: (I64) -> I64) -> List[I64] {\n\tlet out: List[I64] = []\n\tfor x in items {\n\t\tout.Push(f(x))\n\t}\n\tout\n}\n\npub fun Main() -> I64 {\n\tlet factor = 10\n\tlet scaled = ApplyAll([1, 2, 3], (x: I64) => {\n\t\tx * factor // 捕获外层的 factor\n\t})\n\tfor v in scaled {\n\t\tPrintln(\"${v}\") // 10, 20, 30\n\t}\n\t0\n}" },
+            related("closures", "7-4")
           ]
-        }
+        },
+        language.iteration.zh
       ]
     }
   },
+  language.compileTime,
+  libraries,
   {
     id: "concurrency",
-    num: "05",
     en: {
       title: "Concurrency & Async I/O",
       lead: "Run thousands of lightweight tasks with spawn, pass data safely through Channel[T] and select, protect shared state with Mutex[T], and write non-blocking networking.",
       sections: [
+        tasks.en,
         {
           id: "go-channels",
           h: "Lightweight Tasks (spawn) & Channels (<-)",
           blocks: [
-            { p: "You don't need <code>async</code>/<code>await</code> function coloring in Lin. Prefix any block with <code>spawn { ... }</code> to launch a lightweight coroutine returning a <code>Task[T]</code> handle (wait for it with <code>t.Join()</code>), and use <code>Channel[T]</code> with the <code><-</code> operator to pass messages:" },
-            { code: "lin", title: "worker_pool.lin", src: "pub fun Main() -> I64 {\n\tlet jobs: Channel[I64] = Channel.New(4)     // buffered channel (capacity 4)\n\tlet results: Channel[I64] = Channel.New(4)\n\n\t// Spawn a worker coroutine\n\tlet worker = spawn {\n\t\tfor i in 0..3 {\n\t\t\tif let .Some(n) = <-jobs {\n\t\t\t\t_ = results <- (n * n)\n\t\t\t}\n\t\t}\n\t}\n\n\t// Send 3 jobs\n\t_ = jobs <- 2\n\t_ = jobs <- 5\n\t_ = jobs <- 9\n\tworker.Join()\n\n\t// Collect 3 results\n\tfor i in 0..3 {\n\t\tif let .Some(v) = <-results {\n\t\t\tPrintln(\"square = ${v}\")\n\t\t}\n\t}\n\t0\n}" },
-            { callout: "tip", html: "<strong>Channel operators:</strong> <code>ch <- val</code> sends a value (returning <code>Unit ! ChanSendError</code>); <code><-ch</code> receives a value (returning <code>?T</code>, which is <code>.None</code> when the channel is closed). For non-blocking checks, use <code>TrySend</code> / <code>TryRecv</code>." }
+            { p: "<code>spawn</code> returns a <code>Task[T]</code>. Wait for it with <code>Join</code>. Here a worker reads three integers from one channel and sends their squares on another. The results buffer holds all three values, so joining before reading works. With a smaller buffer, receive the results first to avoid a deadlock." },
+            { code: "lin", title: "worker_pool.lin", src: "pub fun Main() -> I64 {\n\tlet jobs: Channel[I64] = Channel.New(4)     // buffered channel (capacity 4)\n\tlet results: Channel[I64] = Channel.New(4)\n\n\t// Spawn a worker coroutine\n\tlet worker = spawn {\n\t\tfor _ in 0..3 {\n\t\t\tif let .Some(n) = <-jobs {\n\t\t\t\t_ = results <- (n * n)\n\t\t\t}\n\t\t}\n\t}\n\n\t// Send 3 jobs\n\t_ = jobs <- 2\n\t_ = jobs <- 5\n\t_ = jobs <- 9\n\tworker.Join()\n\n\t// Collect 3 results\n\tfor _ in 0..3 {\n\t\tif let .Some(v) = <-results {\n\t\t\tPrintln(\"square = ${v}\")\n\t\t}\n\t}\n\t0\n}" },
+            { callout: "tip", html: "<code>ch &lt;- value</code> sends and returns <code>Unit ! ChanSendError</code>. No other task closes these channels, so the example discards the send result with <code>_ =</code>. A receive <code>&lt;-ch</code> returns <code>?T</code>. After closure, buffered values are delivered before <code>.None</code>. Use <code>TrySend</code> and <code>TryRecv</code> for nonblocking operations." },
+            related("when-target", "9-2")
           ]
         },
         {
           id: "select-mutex",
           h: "Multiplexing with select & Shared State with Mutex[T]",
           blocks: [
-            { p: "When a task needs to wait on <em>whichever channel becomes ready first</em>, use <code>select</code>:" },
-            { code: "lin", title: "select_demo.lin", src: "select {\n\tlet msg = <-chA {\n\t\tPrintln(\"from A: ${msg ?? \"closed\"}\")\n\t}\n\tlet msg = <-chB {\n\t\tPrintln(\"from B: ${msg ?? \"closed\"}\")\n\t}\n}" },
+            { p: "<code>select</code> chooses one ready arm. The first channel has a buffered message, so this prints <code>A: hello</code>. With neither receive ready, <code>_</code> would run immediately. Omit it to wait for a channel." },
+            { code: "lin", title: "select_demo.lin", src: selectExample },
             { p: "If multiple tasks must update a shared counter or cache directly, wrap the data in the built-in <code>Mutex[T]</code> and update it safely inside <code>mu.With((p) => { ... })</code>:" },
             { code: "lin", title: "mutex_demo.lin", src: "pub fun Main() -> I64 {\n\tlet counter = Mutex.New(0)\n\tlet t1 = spawn {\n\t\tfor i in 0..1000 {\n\t\t\tcounter.With((p) => { *p += 1 })\n\t\t}\n\t}\n\tlet t2 = spawn {\n\t\tfor i in 0..1000 {\n\t\t\tcounter.With((p) => { *p += 1 })\n\t\t}\n\t}\n\tt1.Join()\n\tt2.Join()\n\tPrintln(\"final = ${counter.Get()}\") // always 2000\n\t0\n}" },
-            { callout: "tip", html: "<strong>Catch race bugs automatically:</strong> Run <code>lin test --race</code> or <code>lin run --race</code> to detect unsynchronized concurrent reads/writes at runtime. See <a href=\"#testing-diagnostics/race-detector\">Chapter 08: Data Race Detector</a>." }
+            { callout: "tip", html: "<strong>Catch race bugs automatically:</strong> Run <code>lin test --race</code> or <code>lin run --race</code> to detect unsynchronized concurrent reads/writes at runtime. See <a href=\"#testing-diagnostics/race-detector\">Data Race Detector</a>." }
           ]
         },
+        coordination.en,
+        globals.en,
         {
           id: "networking",
           h: "Non-Blocking Networking, TLS 1.3 & HTTPS",
@@ -497,33 +575,38 @@ export const chapters = [
             { p: "<code>std.net</code> integrates with Lin's runtime poller, so writing straightforward synchronous-looking code inside <code>spawn { ... }</code> automatically yields while waiting on sockets. On top of <code>std.net</code>, <code>std.crypto</code> and <code>std.tls</code> provide a zero-dependency TLS 1.3 client &amp; server, and <code>std.http</code> provides HTTP/1.1 + native HTTPS client/server, a pooled Keep-Alive <code>Client</code>, WHATWG SSE streaming (<code>OpenSse</code> / <code>BeginSse</code>), and <code>ResponseWriter.Hijack</code> protocol upgrades:" },
             { code: "lin", title: "tcp_echo.lin", src: "import std.io\nimport std.net\n\npub fun Main() -> I64 {\n\tlet addr = net.SocketAddr.Parse(\"127.0.0.1:8080\") ?? net.SocketAddr.New(net.IpAddr.LocalhostV4(), 8080u16)\n\tvar listener = match net.TcpListener.Listen(addr) {\n\t\t.Ok(l) => l\n\t\t.Err(e) => { Println(\"listen failed: ${e}\"); return 1 }\n\t}\n\tdefer { listener.Close() }\n\tPrintln(\"Echo server listening on 127.0.0.1:8080\")\n\tfor {\n\t\tif let .Ok(conn) = listener.Accept() {\n\t\t\t_ = spawn {\n\t\t\t\tvar c = conn\n\t\t\t\tdefer { c.Close() }\n\t\t\t\tlet buf: List[U8] = []\n\t\t\t\tif let .Ok(n) = c.Read(buf, 4096) {\n\t\t\t\t\tif n > 0 {\n\t\t\t\t\t\t_ = io.WriteAll(var c, buf[0..n])\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\t0\n}" }
           ]
-        }
+        },
+        http.en
       ]
     },
     zh: {
       title: "并发与异步 I/O",
       lead: "用 spawn 启动轻量协程，通过 Channel[T]（<-）与 select 安全通信，用 Mutex[T] 保护共享状态，并用同步风格写出高并发网络服务。",
       sections: [
+        tasks.zh,
         {
           id: "go-channels",
           h: "轻量协程（spawn）与通道（Channel / <-）",
           blocks: [
-            { p: "Lin 不需要 <code>async</code> / <code>await</code> 函数染色。任何代码块前面加上 <code>spawn { ... }</code> 就能交给运行时调度器并发执行，并返回 <code>Task[T]</code> 句柄（用 <code>t.Join()</code> 等待结果）；协程间用 <code>Channel[T]</code> 与 <code><-</code> 运算符安全通信：" },
-            { code: "lin", title: "worker_pool.lin", src: "pub fun Main() -> I64 {\n\tlet jobs: Channel[I64] = Channel.New(4)     // 容量为 4 的带缓冲通道\n\tlet results: Channel[I64] = Channel.New(4)\n\n\t// 启动后台工作协程\n\tlet worker = spawn {\n\t\tfor i in 0..3 {\n\t\t\tif let .Some(n) = <-jobs {\n\t\t\t\t_ = results <- (n * n)\n\t\t\t}\n\t\t}\n\t}\n\n\t// 发送 3 个任务\n\t_ = jobs <- 2\n\t_ = jobs <- 5\n\t_ = jobs <- 9\n\tworker.Join()\n\n\t// 收集 3 个结果\n\tfor i in 0..3 {\n\t\tif let .Some(v) = <-results {\n\t\t\tPrintln(\"平方结果 = ${v}\")\n\t\t}\n\t}\n\t0\n}" },
-            { callout: "tip", html: "<strong>通道运算符：</strong><code>ch <- val</code> 发送消息（返回 <code>Unit ! ChanSendError</code>）；<code><-ch</code> 接收消息（返回 <code>?T</code>，通道关闭时为 <code>.None</code>）。非阻塞收发可使用 <code>TrySend</code> / <code>TryRecv</code>。" }
+            { p: "<code>spawn</code> 返回一个 <code>Task[T]</code>，可通过 <code>Join</code> 等待结果。这个例子向工作任务发送三个整数，再从第二个通道接收平方值。结果通道可以缓存所有三个值，因此这里可以先 <code>Join</code>。若减少容量，应先接收结果，避免两个任务相互等待。" },
+            { code: "lin", title: "worker_pool.lin", src: "pub fun Main() -> I64 {\n\tlet jobs: Channel[I64] = Channel.New(4)     // 容量为 4 的带缓冲通道\n\tlet results: Channel[I64] = Channel.New(4)\n\n\t// 启动后台工作协程\n\tlet worker = spawn {\n\t\tfor _ in 0..3 {\n\t\t\tif let .Some(n) = <-jobs {\n\t\t\t\t_ = results <- (n * n)\n\t\t\t}\n\t\t}\n\t}\n\n\t// 发送 3 个任务\n\t_ = jobs <- 2\n\t_ = jobs <- 5\n\t_ = jobs <- 9\n\tworker.Join()\n\n\t// 收集 3 个结果\n\tfor _ in 0..3 {\n\t\tif let .Some(v) = <-results {\n\t\t\tPrintln(\"平方结果 = ${v}\")\n\t\t}\n\t}\n\t0\n}" },
+            { callout: "tip", html: "<code>ch &lt;- value</code> 发送并返回 <code>Unit ! ChanSendError</code>。例子中没有其他任务关闭通道，因此用 <code>_ =</code> 显式丢弃发送结果。接收 <code>&lt;-ch</code> 返回 <code>?T</code>。关闭后仍可读出缓冲消息，耗尽后得到 <code>.None</code>。非阻塞收发用 <code>TrySend</code> 和 <code>TryRecv</code>。" },
+            related("when-target", "9-2")
           ]
         },
         {
           id: "select-mutex",
           h: "多路复用（select）与互斥锁（Mutex[T]）",
           blocks: [
-            { p: "当一个协程需要同时等待多个通道、<strong>谁先就绪就处理谁</strong>时，使用 <code>select</code>：" },
-            { code: "lin", title: "select_demo.lin", src: "select {\n\tlet msg = <-chA {\n\t\tPrintln(\"来自 A: ${msg ?? \"已关闭\"}\")\n\t}\n\tlet msg = <-chB {\n\t\tPrintln(\"来自 B: ${msg ?? \"已关闭\"}\")\n\t}\n}" },
+            { p: "<code>select</code> 从就绪的分支里选一个执行。第一个通道已有缓冲消息，因此输出 <code>A: hello</code>。若两个通道都没准备好，<code>_</code> 分支会立即执行。去掉该分支就会等待。" },
+            { code: "lin", title: "select_demo.lin", src: selectExample },
             { p: "如果多个协程需要直接读写同一份共享数据（例如全局计数器、内存缓存），请使用内置的 <code>Mutex[T]</code>，并通过 <code>mu.With((p) => { ... })</code> 在加锁作用域内修改：" },
             { code: "lin", title: "mutex_demo.lin", src: "pub fun Main() -> I64 {\n\tlet counter = Mutex.New(0)\n\tlet t1 = spawn {\n\t\tfor i in 0..1000 {\n\t\t\tcounter.With((p) => { *p += 1 })\n\t\t}\n\t}\n\tlet t2 = spawn {\n\t\tfor i in 0..1000 {\n\t\t\tcounter.With((p) => { *p += 1 })\n\t\t}\n\t}\n\tt1.Join()\n\tt2.Join()\n\tPrintln(\"最终计数 = ${counter.Get()}\") // 稳定为 2000\n\t0\n}" },
-            { callout: "tip", html: "<strong>自动捕获并发竞争 Bug：</strong>执行 <code>lin test --race</code> 或 <code>lin run --race</code> 即可在运行时检测未同步的并发读写。详见 <a href=\"#testing-diagnostics/race-detector\">第 08 章：数据竞争检测</a>。" }
+            { callout: "tip", html: "<strong>自动捕获并发竞争 Bug：</strong>执行 <code>lin test --race</code> 或 <code>lin run --race</code> 即可在运行时检测未同步的并发读写。详见 <a href=\"#testing-diagnostics/race-detector\">数据竞争检测</a>。" }
           ]
         },
+        coordination.zh,
+        globals.zh,
         {
           id: "networking",
           h: "基于 std.net / std.tls / std.http 的非阻塞网络编程",
@@ -531,105 +614,83 @@ export const chapters = [
             { p: "<code>std.net</code> 已接入运行时事件轮询器。你在 <code>spawn { ... }</code> 里按直观的同步方式读写 Socket，底层会在等待网络 I/O 时自动让出调度；在此之上，<code>std.crypto</code> 与 <code>std.tls</code> 提供零外部依赖的 TLS 1.3 客户端与服务端，<code>std.http</code> 提供 HTTP/1.1 与原生 HTTPS 客户端/服务端、Keep-Alive 连接池 <code>Client</code>、SSE 流式读写（<code>OpenSse</code> / <code>BeginSse</code>）及 <code>ResponseWriter.Hijack</code> 协议升级：" },
             { code: "lin", title: "tcp_echo.lin", src: "import std.io\nimport std.net\n\npub fun Main() -> I64 {\n\tlet addr = net.SocketAddr.Parse(\"127.0.0.1:8080\") ?? net.SocketAddr.New(net.IpAddr.LocalhostV4(), 8080u16)\n\tvar listener = match net.TcpListener.Listen(addr) {\n\t\t.Ok(l) => l\n\t\t.Err(e) => { Println(\"监听端口失败: ${e}\"); return 1 }\n\t}\n\tdefer { listener.Close() }\n\tPrintln(\"Echo 服务已启动: 127.0.0.1:8080\")\n\tfor {\n\t\tif let .Ok(conn) = listener.Accept() {\n\t\t\t_ = spawn {\n\t\t\t\tvar c = conn\n\t\t\t\tdefer { c.Close() }\n\t\t\t\tlet buf: List[U8] = []\n\t\t\t\tif let .Ok(n) = c.Read(buf, 4096) {\n\t\t\t\t\tif n > 0 {\n\t\t\t\t\t\t_ = io.WriteAll(var c, buf[0..n])\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\t0\n}" }
           ]
-        }
+        },
+        http.zh
       ]
     }
   },
   {
     id: "unsafe-ffi-nogc",
-    num: "06",
     en: {
-      title: "Unsafe, C FFI & Bare-Metal Core",
+      title: "Memory, FFI and bare metal",
       lead: "Drop down to raw pointers, interoperate with C libraries (shared or static), target 29 platforms with @When, and write allocation-free @NoGC, UEFI, or bare-metal code.",
       sections: [
-        {
-          id: "unsafe-pointers",
-          h: "When to Use unsafe & Raw Pointers",
-          blocks: [
-            { p: "95% of application code never needs <code>unsafe</code>. It exists for the remaining 5%: calling C libraries, writing custom allocators, or squeezing maximum speed out of raw memory buffers." },
-            { p: "Inside an <code>unsafe { ... }</code> block, you can dereference and index raw pointers <code>*T</code> (with nullable <code>?*T</code> / <code>?CFunc[F]</code> 8-byte null-pointer niche optimization that is directly FFI-safe, single-level <code>p.field</code> access, <code>&amp;x</code>, safe <code>as</code> casts between <code>*T</code> and integer addresses, and unmanaged OS heap allocation via <code>std.alloc</code>):" },
-            { code: "lin", title: "raw_ptr.lin", src: "import std.alloc\n\npub fun Main() -> I64 {\n\tunsafe {\n\t\tlet p = alloc.Alloc[I64](2)\n\t\tp[0] = 42\n\t\tp[1] = 100\n\t\tPrintln(\"sum = ${p[0] + p[1]}\")\n\t\talloc.Free(p)\n\t}\n\t0\n}" }
-          ]
-        },
-        {
-          id: "c-ffi",
-          h: "Calling C Libraries (@Extern & fixed)",
-          blocks: [
-            { p: "Declare external C functions with <code>@Extern(\"symbol\")</code> (optionally specifying <code>lib: \"...\"</code> and cross-ABI <code>abi: \"c\" | \"win64\" | \"sysv64\"</code> on x86_64; <code>@Export</code> accepts <code>abi</code> too). Note that <code>F16</code>, <code>I128</code>, and <code>U128</code> are gated at C FFI boundaries (<code>SEM043</code>) — pass <code>U16</code> bits, a <code>@ReprC struct</code>, or pointers instead. If you pass the address of a GC-managed object into C, wrap it with <code>fixed (obj) { ... }</code> so the GC keeps it alive while C uses its <code>*T</code> pointer:" },
-            { code: "lin", title: "ffi_demo.lin", src: "@Extern(\"puts\")\nfun c_puts(s: *U8) -> I32\n\n@Extern(\"write_buf\")\nfun c_write_buf(ptr: *U8, len: USize) -> I32\n\npub fun SendPinned(data: ^Array[U8, 256]) {\n\tfixed (data) {\n\t\tunsafe {\n\t\t\t_ = c_write_buf(data.AsPtr() as *U8, 256)\n\t\t}\n\t}\n}" },
-            { callout: "tip", html: "<strong>Exporting Lin as a C library:</strong> Pass <code>--shared</code> (<code>.dll</code> / <code>.so</code> / <code>.dylib</code>) or <code>--static</code> (<code>.a</code> / <code>.lib</code>) to <code>lin build</code> — including for Android, OpenHarmony, and iOS — so C, C++, Swift, Kotlin/JNI, Python, or C# can link directly." }
-          ]
-        },
+        pointers.en,
+        ffi.en,
+        layout.en,
+        assembly.en,
+        runtime.en,
         {
           id: "conditional-compile",
           h: "Conditional Compilation (@When)",
           blocks: [
-            { p: "Use <code>@When(...)</code> to compile platform-specific implementations cleanly without a C preprocessor:" },
-            { code: "lin", title: "platform.lin", src: "@When(BuildTarget.OS == .Windows)\npub fun PlatformTag() -> String { \"windows\" }\n\n@When(BuildTarget.OS == .Linux)\npub fun PlatformTag() -> String { \"linux\" }\n\n@When(BuildTarget.OS == .MacOS || BuildTarget.OS == .Ios)\npub fun PlatformTag() -> String { \"apple\" }\n\n@When(BuildTarget.OS == .Android || BuildTarget.OS == .Ohos)\npub fun PlatformTag() -> String { \"mobile-elf\" }\n\n@When(BuildTarget.ARCH == .Wasm32)\npub fun PlatformTag() -> String { \"wasm32\" }" }
+            { p: "Select platform-specific declarations with <code>@When</code>. Prefer a capability such as <code>BuildTarget.HAS_FS</code> when all that matters is whether you can open files. See <a href=\"#compile-time/when\">conditional compilation</a> for file and declaration groups." },
+            { code: "lin", title: "platform.lin", src: "@When(BuildTarget.OS == .Windows)\npub fun PlatformTag() -> String { \"windows\" }\n\n@When(BuildTarget.OS == .Linux)\npub fun PlatformTag() -> String { \"linux\" }\n\n@When(BuildTarget.OS == .MacOS || BuildTarget.OS == .Ios)\npub fun PlatformTag() -> String { \"apple\" }\n\n@When(BuildTarget.OS == .Android || BuildTarget.OS == .Ohos)\npub fun PlatformTag() -> String { \"mobile-elf\" }\n\n@When(BuildTarget.ARCH == .Wasm32)\npub fun PlatformTag() -> String { \"wasm32\" }" },
+            related("when-target", "11-3")
           ]
         },
         {
           id: "nogc-core",
-          h: "No-GC (@NoGC), Bare Mode (bare = true) & core.*",
+          h: "@NoGC and runtime-free builds",
           blocks: [
-            { p: "Lin separates <strong>allocation-free code</strong> from <strong>no-runtime bare-metal builds</strong> cleanly:" },
+            { p: "Use <code>@NoGC</code> to constrain managed allocations in a function. Choose <code>--bare</code> to build an entire program without the runtime." },
             { ul: [
-              "<code>@NoGC</code> / <code>@file:NoGC</code>: Statically forbids GC heap allocations (<code>box</code>, closures, GC collections, string concat/interpolation, <code>spawn</code>) inside a function or file. Great for game-engine hot loops and audio DSP inside normal apps.",
-              "<code>bare = true</code> (in <code>lin.toml</code>) or <code>--bare</code> (CLI): Skips linking the GC, scheduler, and runtime entirely, forbids runtime-dependent <code>Print</code>/<code>Println</code> (<code>SEM065</code>), and compiles <code>Main()</code> (or custom <code>@Export(\"_start\")</code> / UEFI <code>@Export(\"efi_main\")</code>) directly for MCUs, 64-bit OS kernels, and UEFI apps.",
+              "<code>@NoGC</code> or <code>@file:NoGC</code> excludes operations that allocate on the GC heap and calls without the required guarantee. Fixed arrays, slices and compliant functions remain available. Explicit unmanaged allocation is possible. Check both kinds with <a href=\"#tooling/audit\"><code>@audit.NoAlloc</code></a>.",
+              "<code>bare = true</code> or <code>--bare</code> removes GC and the scheduler. Host runtime operations such as <code>Println</code> trigger <code>SEM065</code>. Dependencies can contain multiple implementations. Use conditional compilation to keep the code selected for this target compatible.",
               "<code>asm</code> &amp; low-level attributes: Controlled inline assembly <code>asm(x, out y, \"memory\") { ... }</code> (with <code>.byte</code>/<code>.hword</code>/<code>.word</code>), plus <code>@Naked</code>, <code>@Interrupt</code>, <code>@Section</code>, <code>@Align</code>, <code>@Packed</code>, <code>@Union</code>, <code>@Weak</code>, and <code>@Cold</code>.",
               "<code>@file:Unsafe</code> / <code>unsafe = true</code>: Marks a low-level file or HAL package as implicitly <code>unsafe</code> inside its bodies without weakening the external safety contract of its <code>pub</code> API.",
               "<code>@PanicHandler</code>: Registers a single global no-GC panic hook (invoked on bare-metal panics before hardware trap, and on uncaught panics in hosted apps)."
             ]},
             { code: "lin", title: "nogc_math.lin", src: "import core.math\nimport core.fmt\n\n@NoGC\npub fun SmoothStep(edge0: F64, edge1: F64, x: F64) -> F64 {\n\tlet t = math.Clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)\n\tt * t * (3.0 - 2.0 * t)\n}\n\n@NoGC\npub fun FormatTag(id: I64) -> fmt.FixedBuf {\n\tvar buf = fmt.FixedBuf.New()\n\tfmt.WriteString(var buf, \"id=\")\n\tfmt.WriteI64(var buf, id)\n\tbuf\n}\n\n@When(BuildTarget.ARCH == .X86_64)\n@NoGC\npub fun AddAsm(a: I64, step: I64) -> I64 {\n\tvar acc = a\n\tunsafe {\n\t\tasm(var acc, step, \"cc\", .Pure) {\n\t\t\tadd ${acc}, ${step}\n\t\t}\n\t}\n\tacc\n}" },
-            { callout: "note", html: "<strong>core vs. std:</strong> <code>core.*</code> (<code>core.math</code>, <code>core.mem</code>, <code>core.bits</code>, <code>core.fmt</code>) is 100% <code>bare = true</code> with zero OS or runtime dependency; <code>std.*</code> provides OS, filesystem, JSON, networking, and concurrency facilities." }
+            { p: "<a href=\"#libraries/index\">Browse the core and standard libraries</a> to check module capabilities. For a minimal entry point see <a href=\"#targets/firmware\">firmware builds</a>." },
+            related("nogc", "10-5")
           ]
         }
       ]
     },
     zh: {
-      title: "Unsafe、C FFI 与裸跑核心库",
+      title: "内存、FFI 与裸机",
       lead: "在需要极致性能或对接外部 C 库时，安全下探至裸指针、动态/静态 C FFI、全平台条件编译与 @NoGC / bare 裸机代码。",
       sections: [
-        {
-          id: "unsafe-pointers",
-          h: "何时使用 unsafe 与裸指针",
-          blocks: [
-            { p: "日常 95% 的业务代码都不需要碰 <code>unsafe</code>。它只服务于剩下 5% 的场景：调用 C 动态库、手写内存分配器，或在性能热点中直接操作原始内存缓冲区。" },
-            { p: "在 <code>unsafe { ... }</code> 块内，可以解引用并按步长索引裸指针 <code>*T</code>（支持可空 <code>?*T</code> / <code>?CFunc[F]</code> 8 字节空指针 Niche 优化并直接 FFI-safe、单层 <code>p.field</code> 成员访问、<code>&amp;x</code> 取址、安全的 <code>as</code> 指针/地址互转，以及通过 <code>std.alloc</code> 进行非托管 OS 堆分配与释放）：" },
-            { code: "lin", title: "raw_ptr.lin", src: "import std.alloc\n\npub fun Main() -> I64 {\n\tunsafe {\n\t\tlet p = alloc.Alloc[I64](2)\n\t\tp[0] = 42\n\t\tp[1] = 100\n\t\tPrintln(\"sum = ${p[0] + p[1]}\")\n\t\talloc.Free(p)\n\t}\n\t0\n}" }
-          ]
-        },
-        {
-          id: "c-ffi",
-          h: "调用 C 库（@Extern 与 fixed）",
-          blocks: [
-            { p: "通过 <code>@Extern(\"符号名\")</code>（可选 <code>lib: \"...\"</code> 以及 x86_64 跨调用约定 <code>abi: \"c\" | \"win64\" | \"sysv64\"</code>；<code>@Export</code> 同样支持 <code>abi</code>）声明外部 C 函数。注意 <code>F16</code>、<code>I128</code>、<code>U128</code> 不直接跨越 C FFI 值边界（<code>SEM043</code>），请用 <code>U16</code> 位模式、<code>@ReprC struct</code> 或指针传递。如果你需要把 GC 管理的堆对象地址传给 C，务必用 <code>fixed (obj) { ... }</code> 固定该对象，确保在 C 函数执行期间 GC 不会提前回收它：" },
-            { code: "lin", title: "ffi_demo.lin", src: "@Extern(\"puts\")\nfun c_puts(s: *U8) -> I32\n\n@Extern(\"write_buf\")\nfun c_write_buf(ptr: *U8, len: USize) -> I32\n\npub fun SendPinned(data: ^Array[U8, 256]) {\n\tfixed (data) {\n\t\tunsafe {\n\t\t\t_ = c_write_buf(data.AsPtr() as *U8, 256)\n\t\t}\n\t}\n}" },
-            { callout: "tip", html: "<strong>将 Lin 编译为 C 动态库或静态库：</strong>给 <code>lin build</code> 加上 <code>--shared</code>（<code>.dll</code> / <code>.so</code> / <code>.dylib</code>）或 <code>--static</code>（<code>.a</code> / <code>.lib</code>），同样适用于 Android / OpenHarmony / iOS，可直接供 C / C++ / Swift / Kotlin(JNI) / Python / C# 链接调用。" }
-          ]
-        },
+        pointers.zh,
+        ffi.zh,
+        layout.zh,
+        assembly.zh,
+        runtime.zh,
         {
           id: "conditional-compile",
           h: "条件编译（@When）",
           blocks: [
-            { p: "无需 C 预处理器宏，直接用 <code>@When(...)</code> 为不同操作系统或 CPU 架构编写分支实现：" },
-            { code: "lin", title: "platform.lin", src: "@When(BuildTarget.OS == .Windows)\npub fun PlatformTag() -> String { \"windows\" }\n\n@When(BuildTarget.OS == .Linux)\npub fun PlatformTag() -> String { \"linux\" }\n\n@When(BuildTarget.OS == .MacOS || BuildTarget.OS == .Ios)\npub fun PlatformTag() -> String { \"apple\" }\n\n@When(BuildTarget.OS == .Android || BuildTarget.OS == .Ohos)\npub fun PlatformTag() -> String { \"mobile-elf\" }\n\n@When(BuildTarget.ARCH == .Wasm32)\npub fun PlatformTag() -> String { \"wasm32\" }" }
+            { p: "写平台相关代码时，用 <code>@When</code> 选择声明。若只依赖某项能力，例如能否打开文件，优先查询 <code>BuildTarget.HAS_FS</code>。<a href=\"#compile-time/when\">条件编译</a>一节介绍如何按文件和声明分组。" },
+            { code: "lin", title: "platform.lin", src: "@When(BuildTarget.OS == .Windows)\npub fun PlatformTag() -> String { \"windows\" }\n\n@When(BuildTarget.OS == .Linux)\npub fun PlatformTag() -> String { \"linux\" }\n\n@When(BuildTarget.OS == .MacOS || BuildTarget.OS == .Ios)\npub fun PlatformTag() -> String { \"apple\" }\n\n@When(BuildTarget.OS == .Android || BuildTarget.OS == .Ohos)\npub fun PlatformTag() -> String { \"mobile-elf\" }\n\n@When(BuildTarget.ARCH == .Wasm32)\npub fun PlatformTag() -> String { \"wasm32\" }" },
+            related("when-target", "11-3")
           ]
         },
         {
           id: "nogc-core",
-          h: "无 GC（@NoGC）、bare 裸跑模式与 core 核心库",
+          h: "@NoGC 与无运行时构建",
           blocks: [
-            { p: "Lin 将<strong>「禁止 GC 分配」</strong>与<strong>「无运行时裸跑」</strong>清晰分层：" },
+            { p: "限制某个函数分配托管对象时用 <code>@NoGC</code>。构建不带运行时的整个程序时用 <code>--bare</code>。" },
             { ul: [
-              "<code>@NoGC</code> / <code>@file:NoGC</code>：在编译期静态禁止堆分配（<code>box</code>、闭包、GC 集合、字符串拼接/内插、<code>spawn</code>），适合普通应用里的游戏热点循环与音频 DSP。",
-              "<code>bare = true</code>（<code>lin.toml</code>）或 <code>--bare</code>（CLI）：彻底剥离 GC、调度器与运行时，语义期禁用 <code>Print</code>/<code>Println</code>（<code>SEM065</code>），支持 <code>Main()</code>、自定义 <code>@Export(\"_start\")</code> 或 UEFI <code>@Export(\"efi_main\")</code> 直出 MCU 固件、64 位内核与 UEFI 应用。",
+              "<code>@NoGC</code> 或 <code>@file:NoGC</code> 禁止触发托管分配的操作和未满足约束的调用。可以使用定长数组、切片和满足约束的函数。它仍允许显式的非托管分配。要检查两种分配，见 <a href=\"#tooling/audit\"><code>@audit.NoAlloc</code></a>。",
+              "<code>bare = true</code> 或 <code>--bare</code> 禁用 GC 与调度器。<code>Println</code> 等依赖宿主运行时的操作会触发 <code>SEM065</code>。依赖包可含多种实现，用条件编译确保目标只保留满足约束的代码。",
               "<code>asm</code> 与底层属性：受控内嵌汇编 <code>asm(x, out y, \"memory\") { ... }</code>（支持寄存器操作数与 <code>.byte</code>/<code>.hword</code>/<code>.word</code>），配合 <code>@Naked</code>、<code>@Interrupt</code>、<code>@Section</code>、<code>@Align</code>、<code>@Packed</code>、<code>@Union</code>、<code>@Weak</code> 与 <code>@Cold</code>。",
               "<code>@file:Unsafe</code> / <code>unsafe = true</code>：让底层驱动或 HAL 包内部免写重复 <code>unsafe { ... }</code>，同时保持对外 <code>pub</code> API 安全契约不变。",
               "<code>@PanicHandler</code>：注册全局唯一的无 GC 崩溃接管函数（裸跑模式在硬件 trap 前触发；有运行时模式在未捕获 <code>panic</code> 退出前触发）。"
             ]},
             { code: "lin", title: "nogc_math.lin", src: "import core.math\nimport core.fmt\n\n@NoGC\npub fun SmoothStep(edge0: F64, edge1: F64, x: F64) -> F64 {\n\tlet t = math.Clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)\n\tt * t * (3.0 - 2.0 * t)\n}\n\n@NoGC\npub fun FormatTag(id: I64) -> fmt.FixedBuf {\n\tvar buf = fmt.FixedBuf.New()\n\tfmt.WriteString(var buf, \"id=\")\n\tfmt.WriteI64(var buf, id)\n\tbuf\n}\n\n@When(BuildTarget.ARCH == .X86_64)\n@NoGC\npub fun AddAsm(a: I64, step: I64) -> I64 {\n\tvar acc = a\n\tunsafe {\n\t\tasm(var acc, step, \"cc\", .Pure) {\n\t\t\tadd ${acc}, ${step}\n\t\t}\n\t}\n\tacc\n}" },
-            { callout: "note", html: "<strong>core 与 std 的分层：</strong><code>core.*</code>（<code>core.math</code>、<code>core.mem</code>、<code>core.bits</code>、<code>core.fmt</code>）100% 为 <code>bare = true</code>、零 OS/运行时依赖；<code>std.*</code> 提供文件、网络、JSON、并发与测试等完整应用级标准库能力。" }
+            { p: "从<a href=\"#libraries/index\">核心库与标准库索引</a>查看模块能力。最小入口见<a href=\"#targets/firmware\">固件构建</a>。" },
+            related("nogc", "10-5")
           ]
         }
       ]
@@ -637,61 +698,25 @@ export const chapters = [
   },
   {
     id: "cli-packages",
-    num: "07",
     en: {
-      title: "The lin CLI & Package Management",
+      title: "CLI and packages",
       lead: "A complete reference to every lin subcommand, cross-compilation targets, lin.toml manifests, Git dependency locking with lin.lock, and multi-package workspaces.",
       sections: [
-        {
-          id: "cli-overview",
-          h: "All lin Commands at a Glance",
-          blocks: [
-            { p: "Everything you need to create, check, build, test, benchmark, format, and document a Lin project lives inside the single <code>lin</code> executable:" },
-            { table: [
-              ["Command", "Purpose", "Common Example"],
-              ["<code>lin init [--bin|--lib|--bare|--shared|--static] [dir]</code>", "Create a new package from a template (<code>lin.toml</code> + <code>src/</code>)", "<code>lin init --lib mylib</code>"],
-              ["<code>lin search [keyword]</code>", "Search the public catalog", "<code>lin search grove</code>"],
-              ["<code>lin info &lt;owner/name&gt;</code>", "Inspect the source, license and published versions", "<code>lin info lin-community/grove</code>"],
-              ["<code>lin add &lt;owner/name&gt;</code>", "Add and lock a dependency with optional --version and --as", "<code>lin add lin-community/grove</code>"],
-              ["<code>lin remove &lt;name&gt;</code>", "Remove by import name or full package ID", "<code>lin remove grove</code>"],
-              ["<code>lin install &lt;owner/name&gt; [--bin &lt;name&gt;]</code>", "Install all declared commands, or select just one", "<code>lin install --list</code>"],
-              ["<code>lin uninstall &lt;name&gt;</code>", "Remove an installed command by name", "<code>lin uninstall mytool</code>"],
-              ["<code>lin tree</code>", "Show the dependency tree", "<code>lin tree</code>"],
-              ["<code>lin fetch [dir]</code>", "Fetch dependencies using lin.lock first", "<code>lin fetch</code>"],
-              ["<code>lin update [dir]</code>", "Refresh pins within the declared constraints", "<code>lin update</code>"],
-              ["<code>lin publish [dir]</code>", "Check a package and push its version tag. --dry-run only checks", "<code>lin publish --dry-run</code>"],
-              ["<code>lin check [target]</code>", "Fast type-check without generating binaries (supports <code>--format json</code>)", "<code>lin check --deny-warnings</code>"],
-              ["<code>lin build [target]</code>", "Compile native executable, <code>--shared</code>, or <code>--static</code> library (supports <code>--cpu</code>, <code>--opt</code>, <code>--format json</code>)", "<code>lin build . -o app</code>"],
-              ["<code>lin run [target] [-- args...]</code>", "Compile and execute immediately (host, <code>--target js</code>, or <code>wasm32-wasi</code>)", "<code>lin run main.lin -- --port 8080</code>"],
-              ["<code>lin patch --baseline &lt;meta&gt;</code>", "Generate zero-JIT <code>.lbc</code> hot-update delta patch", "<code>lin patch --baseline base.linmeta</code>"],
-              ["<code>lin test [target]</code>", "Run <code>@Test</code> unit tests in parallel with caching (supports <code>wasm32-wasi</code>, <code>js</code>, <code>--format json</code>)", "<code>lin test -v</code>"],
-              ["<code>lin bench [target]</code>", "Run <code>@Bench</code> microbenchmarks", "<code>lin bench --save base</code>"],
-              ["<code>lin fmt [--check] [-w] &lt;path&gt;</code>", "Format Lin source files/directories or check in CI", "<code>lin fmt --check .</code>"],
-              ["<code>lin doc [target]</code>", "Generate offline HTML, Markdown, or LLM (<code>--format llms</code>) API docs", "<code>lin doc std -o docs</code>"],
-              ["<code>lin inspect [target]</code>", "Export read-only semantic JSON snapshot for tools &amp; AI agents", "<code>lin inspect --format json</code>"],
-              ["<code>lin gen &lt;target&gt;</code>", "Run source generators (e.g. <code>@serde.Serializable</code>)", "<code>lin gen src -o gen.lin</code>"],
-              ["<code>lin targets [--json]</code>", "List all 29 built-in targets, formats &amp; capability bits", "<code>lin targets</code>"],
-              ["<code>lin clean [--all]</code>", "Clean build/test cache (<code>.lin/cache</code>, <code>.lin/tmp</code>, <code>.lin/doc</code>)", "<code>lin clean</code>"],
-              ["<code>lin lsp</code>", "Start stdio JSON-RPC Language Server (used by VS Code)", "<code>lin lsp</code>"],
-              ["<code>lin mcp</code>", "Start stdio JSON-RPC Model Context Protocol server for AI agents", "<code>lin mcp</code>"],
-              ["<code>lin version</code>", "Print compiler version and host target", "<code>lin version</code>"]
-            ]}
-          ]
-        },
+        overview.en,
         {
           id: "build-run-check",
           h: "Checking, Building, Running & Caching",
           blocks: [
             { p: "When you run <code>lin check</code>, <code>lin build</code>, or <code>lin run</code> inside a folder containing <code>lin.toml</code>, you can omit the file path — Lin automatically reads the package entry point from <code>lin.toml</code>." },
             { code: "bash", title: "Everyday build workflow", src: "# 1. Instant type check (great in CI with --deny-warnings)\nlin check\nlin check --deny-warnings\n\n# 2. Build default host binary into .lin/bin/<package_name>\nlin build\n\n# 3. Build a single standalone file or specify output path\nlin build hello.lin -o hello\n\n# 4. Build a C-compatible shared (.dll/.so/.dylib) or static (.a/.lib) library\nlin build mylib --shared -o mylib.dll\nlin build mylib --static -o libmylib.a\n\n# 5. Enforce zero-libc Linux gate or bare-metal no-runtime mode\nlin build . --target x86_64-linux --no-libc\nlin build fw --target thumbv7em-none --bare\n\n# 6. Bypass the build cache (.lin/cache/build/) or compile & run right away\nlin build --no-cache\nlin run ." },
-            { callout: "note", html: "<strong>Incremental Build Cache:</strong> Lin hashes your source files, target spec, and runtime inputs and caches compiled binaries in <code>.lin/cache/build/</code>. Unchanged builds return in milliseconds (printed as <code>built (native, cached)</code>)." }
+            { p: "Builds can reuse compiled modules. If the output is unexpected, compare a <a href=\"#targets/cache\">build without the cache</a> under the same target and flags." }
           ]
         },
         {
           id: "cross-compile",
           h: "Cross-Compilation & Multi-Target Builds",
           blocks: [
-            { p: "Because Lin emits PE64/PE32+, ELF32/ELF64, Mach-O 64, WASM32, ES Module JS, and bare-metal <code>.bin</code>/<code>.hex</code>/<code>.uf2</code> directly with its own built-in linker (including <code>.a</code>/<code>.lib</code> archivers and Apple Ad-hoc signing), you can cross-compile from <em>any</em> host OS to <em>any</em> of 29 supported targets with zero external SDKs (run <code>lin targets</code> to inspect):" },
+            { p: "Lin emits native binaries, archives, firmware and web modules using its built-in backends. Run <code>lin targets</code> to check formats and capabilities. <a href=\"#targets\">Choose an output for deployment</a>." },
             { table: [
               ["Target String", "Output Format", "Platform &amp; Notes"],
               ["<code>x86_64-windows</code> / <code>aarch64-windows</code>", "PE64 (<code>.exe</code> / <code>.dll</code> / <code>.lib</code>)", "Windows x86_64 &amp; ARM64 (COFF static libs)"],
@@ -701,7 +726,7 @@ export const chapters = [
               ["<code>aarch64-android</code> / <code>x86_64-android</code>", "ELF64 <code>.so</code> / <code>.a</code>", "Android 16KB-aligned Bionic libraries (zero NDK)"],
               ["<code>aarch64-ohos</code> / <code>riscv64-ohos</code> / <code>loongarch64-ohos</code>", "ELF64 <code>.so</code> / <code>.a</code>", "OpenHarmony ARM64, RISC-V 64 &amp; LoongArch64 musl libraries"],
               ["<code>aarch64-ios</code> / <code>aarch64-iossim</code>", "Mach-O 64 <code>.dylib</code> / <code>.a</code>", "iOS &amp; iOS Simulator (<code>@rpath</code> + <code>__.SYMDEF</code>, zero Xcode)"],
-              ["<code>wasm32-wasi</code> / <code>wasm32-none</code>", "WebAssembly (<code>.wasm</code>)", "WASI Preview1 &amp; bare-mode browser modules (whole-program DCE)"],
+              ["<code>wasm32-wasi</code> / <code>wasm32-none</code>", "WebAssembly (<code>.wasm</code>)", "WASI Preview 1 commands and standalone modules with GC, no threads"],
               ["<code>js</code> / <code>js-web</code> / <code>js-none</code>", "ES Module (<code>.mjs</code>)", "Standalone JS module with WASM32-isomorphic ABI (Node.js &amp; browsers)"],
               ["<code>x86_64-uefi</code> / <code>aarch64-uefi</code> / <code>riscv64-uefi</code> / <code>loongarch64-uefi</code>", "PE32+ (<code>.efi</code>)", "64-bit UEFI applications (<code>@Export(\"efi_main\")</code>, zero external linker)"],
               ["<code>x86_64-none</code> / <code>aarch64-none</code> / <code>loongarch64-none</code>", "ELF64 (<code>.elf</code>)", "64-bit freestanding OS kernels (<code>@Export(\"_start\")</code>)"],
@@ -719,17 +744,17 @@ export const chapters = [
           blocks: [
             { p: "Lin includes <code>core</code> for low-level primitives and <code>std</code> for cross-platform APIs. <a href=\"https://github.com/lin-community/grove\">Grove</a> adds community-maintained modules for application development. Use Git and curl to add it from the <a href=\"../../packages/#lin-community/grove\">public index</a> in a folder containing <code>lin.toml</code>." },
             { code: "bash", title: "Find and add Grove", src: "lin search grove\nlin info lin-community/grove\nlin add lin-community/grove" },
-            { p: "After adding Grove, save this as <code>src/main.lin</code> and run <code>lin run</code> to print the UTC date seven days from now." },
-            { code: "lin", title: "src/main.lin", src: "import grove.datetime as dt\n\npub fun Main() -> I64 {\n    let now = dt.DateTime.NowUtc()\n    let next = now.AddDays(7)\n    Println(next.FormatDate())\n    0\n}" },
+            { p: "See <a href=\"#libraries/layers\">libraries and imports</a> for the full <code>grove.datetime</code> example." },
             { h3: "Declaring dependencies" },
             { p: "<code>lin add</code> selects the highest stable release, writes a compatible requirement to <code>lin.toml</code> and locks the chosen revision in <code>lin.lock</code>. Use <code>--as</code> to rename an import or <code>--version</code> to select a version. Run <code>lin remove grove</code> to remove the dependency." },
-            { code: "toml", title: "lin.toml (full example)", src: "[package]\nname = \"game_server\"\nversion = \"0.1.0\"\nentry = \"src\"          # optional: defaults to src\n# Optional build-mode gates:\n# bare = true          # no GC / no runtime (for core/HAL/MCU)\n# unsafe = true        # implicit unsafe inside package bodies\n# shared = true        # emit .dll / .so / .dylib by default\n# static = true        # emit .a / .lib static library by default\n# no_libc = true       # forbid external C @Extern fallback to libc\n\n[dependencies]\n# 1. Static package index (owner/name): auto-imports as `import log`\n\"alice/log\" = \"1.2.0\"\n# Same-name package from another author using a package-level alias:\nbob_log = { pkg = \"bob/log\", version = \"2.0.0\" }\n\n# 2. Local sibling package\nprotocol = { path = \"../protocol\" }\n\n# 3. Direct Git dependency (pinned by tag, branch, or commit rev)\nmonorepo_pkg = { git = \"https://github.com/example/mono.git\", branch = \"main\", subdir = \"packages/math\" }\n\n# 4. Platform-conditional dependencies\n[target.x86_64-windows.dependencies]\nwin_audio = { path = \"../win_audio\" }" },
+            { code: "toml", title: "lin.toml (dependency forms)", src: "[package]\nname = \"game_server\"\nversion = \"0.1.0\"\nentry = \"src\"          # optional: defaults to src\n# Optional build-mode gates:\n# bare = true          # no GC / no runtime (for core/HAL/MCU)\n# unsafe = true        # implicit unsafe inside package bodies\n# shared = true        # emit .dll / .so / .dylib by default\n# static = true        # emit .a / .lib static library by default\n# no_libc = true       # forbid external C @Extern fallback to libc\n\n[dependencies]\n# 1. Static package index (owner/name): auto-imports as `import log`\n\"alice/log\" = \"1.2.0\"\n# Same-name package from another author using a package-level alias:\nbob_log = { pkg = \"bob/log\", version = \"2.0.0\" }\n\n# 2. Local sibling package\nprotocol = { path = \"../protocol\" }\n\n# 3. Direct Git dependency (pinned by tag, branch, or commit rev)\nmonorepo_pkg = { git = \"https://github.com/example/mono.git\", branch = \"main\", subdir = \"packages/math\" }\n\n# 4. Platform-conditional dependencies\n[target.x86_64-windows.dependencies]\nwin_audio = { path = \"../win_audio\" }" },
             { h3: "Fetching & locking dependencies" },
             { p: "Commit <code>lin.lock</code> and ignore <code>.lin/</code>. Builds and <code>lin fetch</code> use matching pins without reading the index. Lin shares immutable package sources across projects under <code>$LIN_HOME/cache/pkg/</code>. Use <code>lin update</code> to refresh the index selections and Git refs. Both commands accept <code>--target</code>." },
             { p: "<code>1.2.3</code> is exact. <code>^1.2.3</code> accepts upgrades below 2.0.0, <code>^0.2.3</code> below 0.3.0, and <code>^0.0.3</code> stays on 0.0.3. <code>~1.2.3</code> allows patch updates. <code>*</code> selects the highest stable release. Request prereleases explicitly, for example <code>1.2.3-rc.1</code>." },
             { code: "bash", title: "Review the lockfile after updating", src: "lin fetch\nlin update\ngit diff -- lin.lock" },
             { h3: "Installing command-line tools" },
-            { p: "A package can declare several commands in <code>[[bin]]</code>. Run <code>lin install owner/name</code> to install them all, or <code>lin install owner/name --bin mytool</code> to install one. List tools with <code>lin install --list</code> and remove one with <code>lin uninstall mytool</code>. This leaves project dependencies unchanged." }
+            { p: "A package can declare several commands in <code>[[bin]]</code>. Run <code>lin install owner/name</code> to install them all, or <code>lin install owner/name --bin mytool</code> to install one. List tools with <code>lin install --list</code> and remove one with <code>lin uninstall mytool</code>. This leaves project dependencies unchanged." },
+            related(null, "3-3")
           ]
         },
         {
@@ -749,6 +774,7 @@ export const chapters = [
           blocks: [
             { p: "When your project grows into multiple libraries and apps (for example <code>core</code>, <code>server</code>, and <code>client</code>), place a workspace <code>lin.toml</code> at the repository root:" },
             { code: "toml", title: "lin.toml (workspace root)", src: "[workspace]\nmembers = [\"core\", \"server\", \"client\"]" },
+            { p: "Inherit dependencies from the root manifest. See <a href=\"#projects/shared\">sharing dependencies and a lockfile</a>." },
             { ul: [
               "<code>lin check</code> at the root checks every workspace member in order.",
               "<code>lin test</code> at the root compiles and runs all member test suites in parallel.",
@@ -761,65 +787,30 @@ export const chapters = [
           id: "fmt-doc-gen",
           h: "Formatter (fmt), Docs (doc) & Codegen (gen)",
           blocks: [
-            { code: "bash", title: "Formatting, documentation, AI tooling, and source generation", src: "# Format files or entire directories in place, or verify in CI with --check\nlin fmt -w src\nlin fmt --check .\n\n# Inspect all 29 targets & capabilities, or clean build/test cache\nlin targets\nlin clean\n\n# Generate searchable HTML, Markdown, or compact LLM reference docs\nlin doc src -o docs_out\nlin doc src --format md -o docs_md\nlin doc --format llms -o llms.txt\n\n# Machine-readable JSON envelopes & built-in MCP server for AI coding agents\nlin check --format json\nlin inspect --format json\nlin mcp\n\n# Preview or emit generated code for @serde.Serializable structs\nlin gen src -o src/generated.gen.lin" }
+            { code: "bash", title: "Formatting, documentation, AI tooling, and source generation", src: "# Format files or entire directories in place, or verify in CI with --check\nlin fmt -w src\nlin fmt --check .\n\n# Inspect all 29 targets & capabilities, or clean build/test cache\nlin targets\nlin clean\n\n# Generate searchable HTML, Markdown, or compact LLM reference docs\nlin doc src -o docs_out\nlin doc src --format md -o docs_md\nlin doc --format llms -o llms.txt\n\n# Machine-readable JSON envelopes & built-in MCP server for AI coding agents\nlin check --format json\nlin inspect --format json\nlin mcp\n\n# Preview or emit generated code for @serde.Serializable structs\nlin gen src -o preview.gen.lin" }
           ]
         }
       ]
     },
     zh: {
-      title: "lin 命令行与包管理",
+      title: "命令行与包管理",
       lead: "全面掌握 lin 工具链的每一个子命令、零依赖交叉编译、lin.toml 清单配置、Git 依赖锁定（lin.lock）与多包工作区管理。",
       sections: [
-        {
-          id: "cli-overview",
-          h: "lin 全部子命令速查表",
-          blocks: [
-            { p: "从新建项目、类型检查、编译、测试、基准测试到格式化与文档生成，全部集成在单个 <code>lin</code> 可执行文件中：" },
-            { table: [
-              ["命令", "作用", "常用示例"],
-              ["<code>lin init [--bin|--lib|--bare|--shared|--static] [目录]</code>", "按模板初始化新工程（生成 <code>lin.toml</code> 与 <code>src/</code>）", "<code>lin init --lib mylib</code>"],
-              ["<code>lin search [关键词]</code>", "搜索包索引", "<code>lin search grove</code>"],
-              ["<code>lin info &lt;owner/name&gt;</code>", "查看来源、许可证和版本记录", "<code>lin info lin-community/grove</code>"],
-              ["<code>lin add &lt;owner/name&gt;</code>", "写入依赖并锁定版本，可指定 --version 和 --as", "<code>lin add lin-community/grove</code>"],
-              ["<code>lin remove &lt;name&gt;</code>", "按导入名或完整包名移除依赖", "<code>lin remove grove</code>"],
-              ["<code>lin install &lt;owner/name&gt; [--bin &lt;name&gt;]</code>", "安装包声明的全部命令，或指定一个命令", "<code>lin install --list</code>"],
-              ["<code>lin uninstall &lt;name&gt;</code>", "按命令名卸载工具", "<code>lin uninstall mytool</code>"],
-              ["<code>lin tree</code>", "查看项目的依赖树", "<code>lin tree</code>"],
-              ["<code>lin fetch [dir]</code>", "优先使用 lin.lock 拉取依赖", "<code>lin fetch</code>"],
-              ["<code>lin update [dir]</code>", "在约束允许的范围内更新锁定版本", "<code>lin update</code>"],
-              ["<code>lin publish [dir]</code>", "检查包并推送版本标签，--dry-run 只检查", "<code>lin publish --dry-run</code>"],
-              ["<code>lin check [目标]</code>", "快速类型检查，不生成二进制（支持 <code>--format json</code>）", "<code>lin check --deny-warnings</code>"],
-              ["<code>lin build [目标]</code>", "编译为原生可执行文件、<code>--shared</code> 动态库或 <code>--static</code> 静态库（支持 <code>--cpu</code>、<code>--opt</code>、<code>--format json</code>）", "<code>lin build . -o app</code>"],
-              ["<code>lin run [目标] [-- 参数...]</code>", "编译并立即运行（支持宿主、<code>--target js</code> 与 <code>wasm32-wasi</code>）", "<code>lin run main.lin -- --port 8080</code>"],
-              ["<code>lin patch --baseline &lt;meta&gt;</code>", "生成零 JIT <code>.lbc</code> 热更新差量字节码补丁", "<code>lin patch --baseline base.linmeta</code>"],
-              ["<code>lin test [目标]</code>", "并行运行 <code>@Test</code> 单元测试（带缓存，支持 <code>wasm32-wasi</code>、<code>js</code>、<code>--format json</code>）", "<code>lin test -v</code>"],
-              ["<code>lin bench [目标]</code>", "运行 <code>@Bench</code> 性能基准测试", "<code>lin bench --save base</code>"],
-              ["<code>lin fmt [--check] [-w] &lt;路径&gt;</code>", "格式化文件/目录或执行 CI 格式校验", "<code>lin fmt --check .</code>"],
-              ["<code>lin doc [目标]</code>", "生成离线 HTML、Markdown 或 LLM（<code>--format llms</code>）API 文档", "<code>lin doc std -o docs</code>"],
-              ["<code>lin inspect [目标]</code>", "导出只读语义快照 JSON（供外部工具与 AI Agent 消费）", "<code>lin inspect --format json</code>"],
-              ["<code>lin gen &lt;目标&gt;</code>", "运行源码生成器（如 <code>@serde.Serializable</code>）", "<code>lin gen src -o gen.lin</code>"],
-              ["<code>lin targets [--json]</code>", "列出全部 29 个内置编译目标、格式与能力位", "<code>lin targets</code>"],
-              ["<code>lin clean [--all]</code>", "清理构建与测试缓存（<code>.lin/cache</code>、<code>.lin/tmp</code>、<code>.lin/doc</code>）", "<code>lin clean</code>"],
-              ["<code>lin lsp</code>", "启动 stdio JSON-RPC 语言服务（供 VS Code 调用）", "<code>lin lsp</code>"],
-              ["<code>lin mcp</code>", "启动 stdio JSON-RPC MCP 服务（供 AI 编码 Agent 调用）", "<code>lin mcp</code>"],
-              ["<code>lin version</code>", "查看当前编译器版本与宿主目标", "<code>lin version</code>"]
-            ]}
-          ]
-        },
+        overview.zh,
         {
           id: "build-run-check",
           h: "检查、编译、运行与增量缓存",
           blocks: [
             { p: "只要当前目录存在 <code>lin.toml</code>，执行 <code>lin check</code>、<code>lin build</code> 或 <code>lin run</code> 时都可以省略路径参数，编译器会自动从 <code>lin.toml</code> 读取入口位置。" },
             { code: "bash", title: "日常开发构建命令", src: "# 1. 快速类型检查（CI 中推荐加 --deny-warnings 将警告视为错误）\nlin check\nlin check --deny-warnings\n\n# 2. 编译当前包，默认输出到 .lin/bin/<包名>\nlin build\n\n# 3. 编译单个文件或自定义输出路径\nlin build hello.lin -o hello\n\n# 4. 编译为可供 C/C++/Swift/Kotlin/Python/C# 调用的动态库或静态库\nlin build mylib --shared -o mylib.dll\nlin build mylib --static -o libmylib.a\n\n# 5. 开启零 libc 门禁或 bare 无运行时裸跑模式\nlin build . --target x86_64-linux --no-libc\nlin build fw --target thumbv7em-none --bare\n\n# 6. 跳过本地构建缓存强制重编，或编译并立即运行\nlin build --no-cache\nlin run ." },
-            { callout: "note", html: "<strong>构建缓存机制：</strong>Lin 会对源码内容、目标平台与运行时文件计算哈希并缓存产物到 <code>.lin/cache/build/</code>。源码未变动时再次 <code>lin build</code> 会毫秒级命中缓存（提示 <code>built (native, cached)</code>）。" }
+            { p: "构建可复用已编译的模块。若产物出乎意料，保持目标和选项一致，进行一次<a href=\"#targets/cache\">跳过缓存的对照构建</a>。" }
           ]
         },
         {
           id: "cross-compile",
           h: "零外部工具链交叉编译与多目标构建",
           blocks: [
-            { p: "因为 Lin 内置了 PE64/PE32+、ELF32/ELF64、Mach-O 64、WASM32、ES Module JS 与裸机 <code>.bin</code>/<code>.hex</code>/<code>.uf2</code> 纯原生链接器（含 <code>.a</code>/<code>.lib</code> 归档器与 Apple Ad-hoc 签名），你可以在<strong>任意操作系统</strong>上零外部 SDK 直出 29 个平台产物（运行 <code>lin targets</code> 查看完整列表）：" },
+            { p: "Lin 内置的后端可以输出原生程序、归档库、固件和 Web 模块。用 <code>lin targets</code> 确认当前编译器支持的格式与运行时能力。具体命令见<a href=\"#targets\">构建与部署目标</a>。" },
             { table: [
               ["目标标识（--target）", "产物格式", "适用平台与特性"],
               ["<code>x86_64-windows</code> / <code>aarch64-windows</code>", "PE64（<code>.exe</code> / <code>.dll</code> / <code>.lib</code>）", "Windows x86_64 与 ARM64（COFF 静态库）"],
@@ -829,7 +820,7 @@ export const chapters = [
               ["<code>aarch64-android</code> / <code>x86_64-android</code>", "ELF64 <code>.so</code> / <code>.a</code>", "Android 16KB 对齐 Bionic 库（零 NDK）"],
               ["<code>aarch64-ohos</code> / <code>riscv64-ohos</code> / <code>loongarch64-ohos</code>", "ELF64 <code>.so</code> / <code>.a</code>", "OpenHarmony ARM64、RISC-V 64 与 LoongArch64 musl 原生库"],
               ["<code>aarch64-ios</code> / <code>aarch64-iossim</code>", "Mach-O 64 <code>.dylib</code> / <code>.a</code>", "iOS 与模拟器（<code>@rpath</code> + <code>__.SYMDEF</code>，零 Xcode）"],
-              ["<code>wasm32-wasi</code> / <code>wasm32-none</code>", "WebAssembly（<code>.wasm</code>）", "WASI Preview1 与浏览器 bare 裸跑模块（全程序 DCE 瘦身）"],
+              ["<code>wasm32-wasi</code> / <code>wasm32-none</code>", "WebAssembly（<code>.wasm</code>）", "WASI Preview 1 命令与独立模块，支持 GC，无线程"],
               ["<code>js</code> / <code>js-web</code> / <code>js-none</code>", "ES Module（<code>.mjs</code>）", "独立 JS 模块，与 WASM32 同构 ABI（Node.js 与浏览器直跑）"],
               ["<code>x86_64-uefi</code> / <code>aarch64-uefi</code> / <code>riscv64-uefi</code> / <code>loongarch64-uefi</code>", "PE32+（<code>.efi</code>）", "4 架构 64 位 UEFI 应用（<code>@Export(\"efi_main\")</code>，零外部链接器）"],
               ["<code>x86_64-none</code> / <code>aarch64-none</code> / <code>loongarch64-none</code>", "ELF64（<code>.elf</code>）", "64 位无宿主裸机内核（<code>@Export(\"_start\")</code>）"],
@@ -847,17 +838,17 @@ export const chapters = [
           blocks: [
             { p: "工具链自带 <code>core</code> 和 <code>std</code>，分别提供底层原语和跨平台接口。<a href=\"https://github.com/lin-community/grove\">Grove</a> 由社区独立维护，提供常用的应用开发模块。请准备 Git 和 curl，在包含 <code>lin.toml</code> 的目录中从<a href=\"../../packages/#lin-community/grove\">公共索引</a>添加 Grove。" },
             { code: "bash", title: "查找和添加 Grove", src: "lin search grove\nlin info lin-community/grove\nlin add lin-community/grove" },
-            { p: "添加 Grove 后，将以下代码保存为 <code>src/main.lin</code>，执行 <code>lin run</code> 即可输出 UTC 时区下七天后的日期。" },
-            { code: "lin", title: "src/main.lin", src: "import grove.datetime as dt\n\npub fun Main() -> I64 {\n    let now = dt.DateTime.NowUtc()\n    let next = now.AddDays(7)\n    Println(next.FormatDate())\n    0\n}" },
+            { p: "完整的 <code>grove.datetime</code> 示例见<a href=\"#libraries/layers\">库的分层与导入</a>。" },
             { h3: "声明和管理依赖" },
             { p: "<code>lin add</code> 默认选择最高稳定版，将兼容约束写入 <code>lin.toml</code>，并在 <code>lin.lock</code> 锁定实际版本和提交。可用 <code>--as</code> 指定导入别名，用 <code>--version</code> 指定版本。执行 <code>lin remove grove</code> 移除依赖。" },
-            { code: "toml", title: "lin.toml（完整配置示例）", src: "[package]\nname = \"game_server\"\nversion = \"0.1.0\"\nentry = \"src\"          # 可选，默认为 src\n# 可选构建模式与门禁开关：\n# bare = true          # 无 GC / 无运行时裸跑模式（core / HAL / 单片机）\n# unsafe = true        # 包内函数体默认允许 unsafe 操作\n# shared = true        # 默认输出动态库（.dll / .so / .dylib）\n# static = true        # 默认输出静态库（.a / .lib）\n# no_libc = true       # 禁止因第三方 C @Extern 回退到动态 libc\n\n[dependencies]\n# 1. 静态包索引（owner/name）：源码中默认直接 `import log`\n\"alice/log\" = \"1.2.0\"\n# 同时引入另一位作者的同名库时，用包级别名区分：\nbob_log = { pkg = \"bob/log\", version = \"2.0.0\" }\n\n# 2. 本地同级包依赖\nprotocol = { path = \"../protocol\" }\n\n# 3. Git 远端依赖（支持 tag / branch / rev 与 subdir）\nmonorepo_pkg = { git = \"https://github.com/example/mono.git\", branch = \"main\", subdir = \"packages/math\" }\n\n# 4. 平台条件依赖（仅在对应 --target 下生效）\n[target.x86_64-windows.dependencies]\nwin_audio = { path = \"../win_audio\" }" },
+            { code: "toml", title: "lin.toml（依赖写法示例）", src: "[package]\nname = \"game_server\"\nversion = \"0.1.0\"\nentry = \"src\"          # 可选，默认为 src\n# 可选构建模式与门禁开关：\n# bare = true          # 无 GC / 无运行时裸跑模式（core / HAL / 单片机）\n# unsafe = true        # 包内函数体默认允许 unsafe 操作\n# shared = true        # 默认输出动态库（.dll / .so / .dylib）\n# static = true        # 默认输出静态库（.a / .lib）\n# no_libc = true       # 禁止因第三方 C @Extern 回退到动态 libc\n\n[dependencies]\n# 1. 静态包索引（owner/name）：源码中默认直接 `import log`\n\"alice/log\" = \"1.2.0\"\n# 同时引入另一位作者的同名库时，用包级别名区分：\nbob_log = { pkg = \"bob/log\", version = \"2.0.0\" }\n\n# 2. 本地同级包依赖\nprotocol = { path = \"../protocol\" }\n\n# 3. Git 远端依赖（支持 tag / branch / rev 与 subdir）\nmonorepo_pkg = { git = \"https://github.com/example/mono.git\", branch = \"main\", subdir = \"packages/math\" }\n\n# 4. 平台条件依赖（仅在对应 --target 下生效）\n[target.x86_64-windows.dependencies]\nwin_audio = { path = \"../win_audio\" }" },
             { h3: "拉取与锁定依赖" },
             { p: "将 <code>lin.lock</code> 提交到版本库，忽略 <code>.lin/</code>。<code>lin fetch</code> 和构建优先复用匹配的锁。项目之间通过 <code>$LIN_HOME/cache/pkg/</code> 共享固定提交的源码，命中锁时无需读取索引。<code>lin update</code> 重新检查索引与 Git 引用。两条命令都支持 <code>--target</code>。" },
             { p: "<code>1.2.3</code> 精确匹配。<code>^1.2.3</code> 允许升级到 2.0.0 之前，<code>^0.2.3</code> 允许升级到 0.3.0 之前，<code>^0.0.3</code> 保持在 0.0.3。<code>~1.2.3</code> 仅更新补丁版本。<code>*</code> 取最高稳定版。使用预发布版时显式写出版本，例如 <code>1.2.3-rc.1</code>。" },
             { code: "bash", title: "更新前后检查锁文件", src: "lin fetch\nlin update\ngit diff -- lin.lock" },
             { h3: "安装命令行工具" },
-            { p: "一个包可以通过多个 <code>[[bin]]</code> 声明多个命令。用 <code>lin install owner/name</code> 安装全部命令，或用 <code>lin install owner/name --bin mytool</code> 只安装其中一个。<code>lin install --list</code> 列出已安装的工具，<code>lin uninstall mytool</code> 按命令名卸载。安装工具不会修改项目依赖。" }
+            { p: "一个包可以通过多个 <code>[[bin]]</code> 声明多个命令。用 <code>lin install owner/name</code> 安装全部命令，或用 <code>lin install owner/name --bin mytool</code> 只安装其中一个。<code>lin install --list</code> 列出已安装的工具，<code>lin uninstall mytool</code> 按命令名卸载。安装工具不会修改项目依赖。" },
+            related(null, "3-3")
           ]
         },
         {
@@ -877,6 +868,7 @@ export const chapters = [
           blocks: [
             { p: "当项目拆分为多个互相协作的包（例如 <code>core</code>、<code>server</code>、<code>client</code>）时，在仓库根目录放置一个工作区 <code>lin.toml</code>：" },
             { code: "toml", title: "lin.toml（仓库根目录）", src: "[workspace]\nmembers = [\"core\", \"server\", \"client\"]" },
+            { p: "依赖可以从根清单继承。示例见<a href=\"#projects/shared\">共享依赖与锁</a>。" },
             { ul: [
               "在根目录运行 <code>lin check</code>：依次对所有成员包做类型检查。",
               "在根目录运行 <code>lin test</code>：自动并行编译并运行所有成员包的测试。",
@@ -889,17 +881,19 @@ export const chapters = [
           id: "fmt-doc-gen",
           h: "格式化（fmt）、文档生成（doc）与代码生成（gen）",
           blocks: [
-            { code: "bash", title: "常用辅助与 AI 工具链命令", src: "# 格式化文件或整个目录（-w 原地覆写，--check 用于 CI 校验）\nlin fmt -w src\nlin fmt --check .\n\n# 查看全部 29 个编译目标与能力位，或清理构建/测试缓存\nlin targets\nlin clean\n\n# 生成三栏式离线 HTML、Markdown 或紧凑 LLM 参考文档\nlin doc src -o docs_out\nlin doc src --format md -o docs_md\nlin doc --format llms -o llms.txt\n\n# 统一机器可读 JSON 输出与内置 MCP 服务（供 AI 编码 Agent 调用）\nlin check --format json\nlin inspect --format json\nlin mcp\n\n# 为标注了 @serde.Serializable 的结构体生成序列化源码\nlin gen src -o src/generated.gen.lin" }
+            { code: "bash", title: "常用辅助与 AI 工具链命令", src: "# 格式化文件或整个目录（-w 原地覆写，--check 用于 CI 校验）\nlin fmt -w src\nlin fmt --check .\n\n# 查看全部 29 个编译目标与能力位，或清理构建/测试缓存\nlin targets\nlin clean\n\n# 生成三栏式离线 HTML、Markdown 或紧凑 LLM 参考文档\nlin doc src -o docs_out\nlin doc src --format md -o docs_md\nlin doc --format llms -o llms.txt\n\n# 统一机器可读 JSON 输出与内置 MCP 服务（供 AI 编码 Agent 调用）\nlin check --format json\nlin inspect --format json\nlin mcp\n\n# 为标注了 @serde.Serializable 的结构体生成序列化源码\nlin gen src -o preview.gen.lin" }
           ]
         }
       ]
     }
   },
+  projects,
+  targets,
+  tooling,
   {
     id: "testing-diagnostics",
-    num: "08",
     en: {
-      title: "Testing, Benchmarks & Diagnostics",
+      title: "Testing and profiling",
       lead: "Write rock-solid unit tests with @Test, measure performance with @Bench baselines, catch concurrency bugs with --race, and generate CPU flamegraphs.",
       sections: [
         {
@@ -928,6 +922,10 @@ export const chapters = [
             ]}
           ]
         },
+        snapshots.en,
+        properties.en,
+        fuzzing.en,
+        coverage.en,
         {
           id: "benchmarking",
           h: "Microbenchmarks (@Bench & Baseline Comparison)",
@@ -960,11 +958,12 @@ export const chapters = [
             { h3: "Compiler phase timing (LIN_TIMING=1)" },
             { p: "Curious why a large package takes a certain time to compile? Run any build with <code>LIN_TIMING=1</code> to print per-phase milliseconds (lex/parse, typecheck, IR lowering, native codegen, and binary linking)." }
           ]
-        }
+        },
+        profiles.en
       ]
     },
     zh: {
-      title: "测试、基准测试与性能诊断",
+      title: "测试与性能诊断",
       lead: "掌握 @Test 单元测试、@Bench 基准对比、--race 并发数据竞争检测，以及零重编的 LIN_CPUPROF 火焰图分析。",
       sections: [
         {
@@ -993,6 +992,10 @@ export const chapters = [
             ]}
           ]
         },
+        snapshots.zh,
+        properties.zh,
+        fuzzing.zh,
+        coverage.zh,
         {
           id: "benchmarking",
           h: "性能基准测试（@Bench 与基线对比）",
@@ -1025,17 +1028,18 @@ export const chapters = [
             { h3: "编译阶段耗时分析（LIN_TIMING=1）" },
             { p: "想了解大型工程每个编译阶段花了多少毫秒？运行时设置 <code>LIN_TIMING=1</code> 即可输出词法语法、类型检查、IR、代码生成与链接各阶段耗时。" }
           ]
-        }
+        },
+        profiles.zh
       ]
     }
   },
   {
     id: "vscode-debug",
-    num: "09",
     en: {
-      title: "VS Code Setup & Native Debugging",
+      title: "Editors and debugging",
       lead: "Get full IDE autocomplete, live diagnostics, format-on-save, and step-by-step breakpoint debugging with GDB or CodeLLDB inside VS Code.",
       sections: [
+        lsp.en,
         {
           id: "vscode-extension",
           h: "Installing the Lin VS Code Extension",
@@ -1101,9 +1105,10 @@ export const chapters = [
       ]
     },
     zh: {
-      title: "VS Code 开发与原生调试",
+      title: "编辑器与原生调试",
       lead: "手把手配置 Lin 官方 VS Code 插件与原生 DWARF 断点调试（GDB / CodeLLDB），实现实时诊断、保存格式化与按 F5 单步调试。",
       sections: [
+        lsp.zh,
         {
           id: "vscode-extension",
           h: "安装与配置 Lin VS Code 插件",
@@ -1171,30 +1176,30 @@ export const chapters = [
   },
   {
     id: "hot-update-and-packages",
-    num: "10",
     en: {
       title: "Hot Update & Package Index",
-      lead: "Ship KB-sized zero-JIT bytecode patches to live native apps with --hot-update & lin patch, reload UI on save with --watch, and share packages via the owner/name static index.",
+      lead: "Build and apply a patch to an existing native application, then prepare a package for the public index.",
       sections: [
         {
           id: "hot-update-optin",
           h: "Enabling --hot-update (Opt-In per Package)",
           blocks: [
-            { p: "Hot update is opt-in at the package level so normal builds pay <strong>zero overhead</strong>. Enable <code>hot_update = true</code> in the package's <code>lin.toml</code> and build the baseline binary with <code>--hot-update --emit-meta</code>:" },
+            { p: "Choose the package to instrument, set <code>hot_update = true</code> and save the baseline metadata with its native build." },
             { code: "toml", title: "lin.toml", src: "[package]\nname = \"game_logic\"\nversion = \"0.1.0\"\nhot_update = true" },
-            { code: "bash", title: "Build baseline & generate delta patch", src: "# 1. Build AOT baseline binary + ABI metadata snapshot:\nlin build --hot-update --emit-meta base.linmeta -o game .\n\n# 2. After fixing a bug, generate a KB-sized .lbc patch (ABI-checked & SHA-256 verified):\nlin patch --baseline base.linmeta --patch-id 1 -o fix_v1.lbc ." },
-            { callout: "note", html: "<strong>Zero JIT, App Store friendly:</strong> Unpatched functions execute at 100% native AOT speed; only functions changed in <code>fix_v1.lbc</code> are interpreted by Lin's built-in register VM, with live AOT globals preserved." }
+            { code: "bash", title: "Build baseline & generate delta patch", src: "# 1. Build AOT baseline binary + ABI metadata snapshot:\nlin build --hot-update --emit-meta base.linmeta -o game .\n\n# 2. After fixing a bug, generate the .lbc patch for this baseline:\nlin patch --baseline base.linmeta --patch-id 1 -o fix_v1.lbc ." },
+            { p: "Unchanged functions continue executing native code. The runtime interprets the changed functions in the patch without a JIT. Check the target’s deployment rules before distributing patches." }
           ]
         },
         {
           id: "hot-update-api",
           h: "Loading Patches, UI Reload Hooks & --watch",
           blocks: [
-            { p: "Use <code>std.hot</code> to apply patches at runtime, refresh UI via <code>OnReload</code>, or roll back instantly with <code>RevertAll</code>:" },
-            { code: "lin", title: "main.lin", src: "import std.hot\n\npub fun Main() -> I64 {\n\thot.OnReload((rep: hot.Report) => {\n\t\tPrintln(\"UI refreshed for patch #${rep.patchId}\")\n\t})\n\t_ = hot.LoadPatchFile(\"fix_v1.lbc\")\n\t// Roll back to original AOT code if needed:\n\thot.RevertAll()\n\t0\n}" },
+            { p: "Register a callback before loading the patch. If loading fails, report the error and return a nonzero exit code." },
+            { code: "lin", title: "main.lin", src: loadPatch },
             { p: "During local development, run <code>lin run --hot-update --watch .</code> to automatically compile delta patches on file save and trigger <code>hot.OnReload</code> without restarting your process." }
           ]
         },
+        patchLimits.en,
         {
           id: "package-index",
           h: "Static Package Index (owner/name)",
@@ -1202,34 +1207,35 @@ export const chapters = [
             { p: "The <a href=\"../../packages/\">public Lin index</a> identifies packages by GitHub <code>owner/name</code>. Commit <code>lin.toml</code> at the root of a public repository. Use the repository name and a SemVer version. The description and license are optional. All dependencies, including target-specific ones, must resolve from the public index." },
             { code: "toml", title: "lin.toml", src: "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nentry = \"src\"\ndescription = \"A small Lin library\"\nlicense = \"Apache-2.0\"" },
             { code: "bash", title: "Check and publish", src: "lin publish --dry-run\nlin publish" },
-            { p: "Both commands check the working tree, tags, types and tests. Publishing uses your Git credentials and pushes the exact version tag, such as <code>0.1.0</code>, to origin. Follow the registration link once. After approval the index checks for new tags every 15 minutes. Actions and Pages may take longer. Publish corrections under a new version." }
+            { p: "Both commands check the working tree, tags, types and tests. Publishing uses your Git credentials and pushes the exact version tag, such as <code>0.1.0</code>, to origin. Follow the registration link once. After approval the index checks for new tags periodically. Allow time for the index build and deployment. Publish corrections under a new version." }
           ]
         }
       ]
     },
     zh: {
       title: "线上热更新与包索引",
-      lead: "使用 --hot-update 与 lin patch 向原生程序下发 KB 级零 JIT 字节码补丁，开发期用 --watch 改代码自动刷新 UI，并通过 owner/name 静态包索引管理依赖。",
+      lead: "为已有原生应用制作、加载和回退补丁。了解包发布前的检查和公共索引收录方式。",
       sections: [
         {
           id: "hot-update-optin",
           h: "按包开启 --hot-update 与产出差量补丁",
           blocks: [
-            { p: "热更新采用包级显式开启，普通构建 <strong>零性能开销</strong>。在允许热更的包 <code>lin.toml</code> 中设置 <code>hot_update = true</code>，并使用 <code>--hot-update --emit-meta</code> 构建基线产物：" },
+            { p: "按包开启热更新，在 <code>lin.toml</code> 中设置 <code>hot_update = true</code>。用 <code>--hot-update --emit-meta</code> 将基线元数据与原生产物一起保存。" },
             { code: "toml", title: "lin.toml", src: "[package]\nname = \"game_logic\"\nversion = \"0.1.0\"\nhot_update = true" },
             { code: "bash", title: "构建基线并生成差量补丁", src: "# 1. 构建原生 AOT 基线并导出 ABI 快照：\nlin build --hot-update --emit-meta base.linmeta -o game .\n\n# 2. 修复业务逻辑后，生成带 ABI 静态校验与 SHA-256 校验的差量 .lbc 补丁：\nlin patch --baseline base.linmeta --patch-id 1 -o fix_v1.lbc ." },
-            { callout: "note", html: "<strong>零 JIT、移动端过审友好：</strong>未被补丁的函数保持 100% 原生 AOT 满速执行；只有发生变更的函数由内置寄存器 VM 解释执行，且保留原 AOT 全局变量与活跃状态。" }
+            { p: "未变更的函数继续执行原生代码。运行时解释执行补丁里变更的函数，不需要 JIT。分发补丁前请确认目标平台的部署规则。" }
           ]
         },
         {
           id: "hot-update-api",
           h: "运行时加载、UI 刷新钩子与 --watch",
           blocks: [
-            { p: "通过 <code>std.hot</code> 可在运行时安全加载补丁、注册 <code>OnReload</code> 回调刷新界面，或随时用 <code>RevertAll</code> 一键回滚：" },
-            { code: "lin", title: "main.lin", src: "import std.hot\n\npub fun Main() -> I64 {\n\thot.OnReload((rep: hot.Report) => {\n\t\tPrintln(\"UI 已刷新 -> patch #${rep.patchId}\")\n\t})\n\t_ = hot.LoadPatchFile(\"fix_v1.lbc\")\n\t// 如需回滚至原始 AOT 代码：\n\thot.RevertAll()\n\t0\n}" },
+            { p: "加载补丁前先注册回调。加载成功时，回调打印补丁编号。失败时，程序报告错误并以非零状态退出。" },
+            { code: "lin", title: "main.lin", src: loadPatch },
             { p: "开发阶段可直接运行 <code>lin run --hot-update --watch .</code>，保存代码时自动增量生成补丁并通知运行中的进程热重载、触发 <code>hot.OnReload</code> 刷新 UI。" }
           ]
         },
+        patchLimits.zh,
         {
           id: "package-index",
           h: "静态包索引（owner/name）",
@@ -1237,7 +1243,7 @@ export const chapters = [
             { p: "向 <a href=\"../../packages/\">Lin 公共索引</a> 发布时，包名由 GitHub 的 <code>owner/name</code> 确定。在公开仓库根目录提交 <code>lin.toml</code>。包名应与仓库名一致，版本采用 SemVer，描述和许可证可选。包括各平台依赖在内，发布包只能引用公共索引中可解析的依赖。" },
             { code: "toml", title: "lin.toml", src: "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nentry = \"src\"\ndescription = \"A small Lin library\"\nlicense = \"Apache-2.0\"" },
             { code: "bash", title: "检查和发布", src: "lin publish --dry-run\nlin publish" },
-            { p: "两条命令都会检查工作区、远端标签、类型和测试。正式发布使用已有 Git 凭据向 origin 推送与版本同名的标签（例如 <code>0.1.0</code>）。首次发布后按提示提交登记申请。审核通过后，索引每 15 分钟检查新标签，实际收录时间取决于 Actions 排队和 Pages 部署。修复已发布版本时请提升版本号并推送新标签。" }
+            { p: "两条命令都会检查工作区、远端标签、类型和测试。正式发布使用已有 Git 凭据向 origin 推送与版本同名的标签（例如 <code>0.1.0</code>）。首次发布后按提示提交登记申请。审核通过后，索引定期检查新标签，实际收录时间取决于索引构建与部署。修复已发布版本时请提升版本号并推送新标签。" }
           ]
         }
       ]
@@ -1245,7 +1251,6 @@ export const chapters = [
   },
   {
     id: "ai-tools",
-    num: "11",
     en: {
       title: "AI tools and contracts",
       lead: "Connect an assistant to Lin’s built-in MCP server, inspect project APIs and use a failing input to guide a fix.",
@@ -1256,18 +1261,12 @@ export const chapters = [
           blocks: [
             { p: "<a href=\"#getting-started/install\">Install Lin</a> first. In a client that supports MCP over stdio, set the command to <code>lin</code>, the argument to <code>mcp</code> and the working directory to your project root. The client starts the server locally." },
             { code: "json", title: "For clients that use mcpServers", src: mcpConfig },
-            { p: "If you already have other servers configured, merge just the <code>lin</code> entry. Use the full path to the executable if your client cannot find it. Once connected, look for these tools in your client." },
-            { table: [
-              ["Task", "MCP tools"],
-              ["Read syntax and APIs from your installed toolchain", "<code>lin_llms</code>, <code>lin_doc</code>"],
-              ["Inspect types, functions and traits in your project", "<code>lin_inspect</code>"],
-              ["Check types and run project tests", "<code>lin_check</code>, <code>lin_test</code>"],
-              ["List supported targets and capabilities", "<code>lin_targets</code>"]
-            ]},
+            { p: "If you already have other servers configured, merge just the <code>lin</code> entry. Use the full path to the executable if your client cannot find it. Once connected, check the <a href=\"#ai-tools/workflow\">list of tools</a> in the client." },
             { p: "In a trusted project, start with a read-only request." },
             { code: "text", title: "First prompt for your assistant", src: "Inspect this project with lin_inspect and look up std.json with lin_llms.\nRun lin_check. Summarize any problems and list the files involved.\nLeave the code unchanged." }
           ]
         },
+        agentFlow.en,
         {
           id: "contract",
           h: "Specify the bounds of a progress bar",
@@ -1280,7 +1279,8 @@ export const chapters = [
             { code: "lin", title: "src/progress.lin", src: original },
             { p: "This first implementation handles only the upper bound. Check the signature and static policy, then record the reviewed contract in a lockfile." },
             { code: "bash", title: "Run in the progress directory", src: lockProgress },
-            { p: "<code>.lins.lock</code> records contract hashes. Editing a contract while keeping its lockfile triggers <code>SPEC008</code>. Review changes to both files together. Run only checks and verification in CI, and regenerate the lockfile when your team approves a change to the rules." }
+            { p: "<code>.lins.lock</code> records contract hashes. Editing a contract while keeping its lockfile triggers <code>SPEC008</code>. Review changes to both files together. Run only checks and verification in CI, and regenerate the lockfile when your team approves a change to the rules." },
+            related("ex-contract", "appendix-c")
           ]
         },
         {
@@ -1299,6 +1299,7 @@ export const chapters = [
             { code: "lin", title: "Compare both versions", src: compareProgress }
           ]
         },
+        specControls.en,
         {
           id: "audit",
           h: "Review changes with `lin audit`",
@@ -1320,18 +1321,12 @@ export const chapters = [
           blocks: [
             { p: "先<a href=\"#getting-started/install\">安装 Lin</a>。对于支持 stdio 的 MCP 客户端，将启动命令设为 <code>lin</code>，参数设为 <code>mcp</code>，工作目录指向项目根目录。客户端会自动启动本地进程。" },
             { code: "json", title: "使用 mcpServers 格式的客户端", src: mcpConfig },
-            { p: "如果已有其他服务，只需合并 <code>lin</code> 一项。若客户端找不到命令，请改用 Lin 可执行文件的完整路径。连接后，在工具列表中确认以下工具可见。" },
-            { table: [
-              ["要做的事", "MCP 工具"],
-              ["读取当前工具链的语法和模块接口", "<code>lin_llms</code>、<code>lin_doc</code>"],
-              ["查看项目中的类型、函数和 Trait", "<code>lin_inspect</code>"],
-              ["检查类型并运行项目测试", "<code>lin_check</code>、<code>lin_test</code>"],
-              ["查看目标平台和可用能力", "<code>lin_targets</code>"]
-            ]},
+            { p: "如果已有其他服务，只需合并 <code>lin</code> 一项。若客户端找不到命令，请改用 Lin 可执行文件的完整路径。连接后，可对照<a href=\"#ai-tools/workflow\">工具清单</a>检查客户端。" },
             { p: "在可信项目里，可以先让助手完成一次只读检查。" },
             { code: "text", title: "发给助手的第一条指令", src: "先用 lin_inspect 查看当前项目，再用 lin_llms 查询 std.json。\n用 lin_check 检查类型，总结问题及对应文件。先不要修改代码。" }
           ]
         },
+        agentFlow.zh,
         {
           id: "contract",
           h: "写一份进度条契约",
@@ -1344,7 +1339,8 @@ export const chapters = [
             { code: "lin", title: "src/progress.lin", src: original },
             { p: "这版实现只处理了上限。先检查签名和静态策略，再把审查过的契约写入锁文件。" },
             { code: "bash", title: "在 progress 目录执行", src: lockProgress },
-            { p: "<code>.lins.lock</code> 记录契约的哈希。保留原锁文件时，修改契约会触发 <code>SPEC008</code>。将契约和锁文件一起纳入代码审查，CI 中只执行检查与验证。只有团队确认规则变化后才重新生成锁文件。" }
+            { p: "<code>.lins.lock</code> 记录契约的哈希。保留原锁文件时，修改契约会触发 <code>SPEC008</code>。将契约和锁文件一起纳入代码审查，CI 中只执行检查与验证。只有团队确认规则变化后才重新生成锁文件。" },
+            related("ex-contract", "appendix-c")
           ]
         },
         {
@@ -1363,6 +1359,7 @@ export const chapters = [
             { code: "lin", title: "比较修复前后", src: compareProgress }
           ]
         },
+        specControls.zh,
         {
           id: "audit",
           h: "在审查中使用 `lin audit`",
@@ -1374,5 +1371,6 @@ export const chapters = [
         }
       ]
     }
-  }
-];
+  },
+  commands
+].map((chapter, i) => ({ ...chapter, num: String(i + 1).padStart(2, "0") }));

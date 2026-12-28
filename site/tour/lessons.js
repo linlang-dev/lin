@@ -1,1653 +1,1227 @@
-// Interactive Tour of Lin curriculum — split into Beginner (初级篇) and Advanced (高级篇).
-// Every runnable lesson and exercise solution is smoke-tested against site/lin-compiler.wasm + site/vfs.json.
+// One runnable program per lesson. Both languages and the reference answer share it.
+import { original, corrected } from "../contract-example.js";
 
-export const tracks = {
-  beginner: {
-    zh: "初级篇",
-    en: "Beginner",
-    descZh: "变量、流程控制、集合、结构体、枚举与显式错误处理",
-    descEn: "Variables, control flow, collections, structs, enums & error handling"
-  },
-  advanced: {
-    zh: "高级篇",
-    en: "Advanced",
-    descZh: "泛型、Trait、闭包、惰性序列、编译期特性、标准库与系统级编程",
-    descEn: "Generics, traits, closures, lazy sequences, compile-time features, stdlib & systems"
-  }
-};
+const pair = (zh, en = zh) => ({ zh, en });
+const guide = (section, zh, en) => [zh, "guide/index.html#" + section, en];
+
+function exercise(starter, answer, checks) {
+  return { exercise: true, code: starter + "\n\n" + checks, solution: answer + "\n\n" + checks };
+}
+
+const intro = pair("基础语法", "Basics");
+const data = pair("类型与集合", "Types and collections");
+const errors = pair("可选值与错误", "Optionals and errors");
+const reuse = pair("泛型与 Trait", "Generics and traits");
+const explore = pair("内存与工具链", "Memory and tooling");
 
 export const lessons = [
-  // ============================================================
-  // 初级篇 · 1. 起步与基础
-  // ============================================================
+  // Basics
   {
     id: "hello",
-    level: "beginner",
-    chapter: { zh: "1. 起步与基础", en: "1. Getting Started" },
-    file: "hello.lin",
-    title: { zh: "你好，Lin！", en: "Hello, Lin!" },
-    body: {
-      zh: `<p>欢迎来到 <strong>Lin 互动教程</strong>。左侧是简短讲解，右侧是可编辑的 Lin 源码——你可以随时修改代码，点击「运行」或按 <code>Ctrl+Enter</code> 在浏览器本地用 WebAssembly 编译执行。</p>
-<p>每个可执行程序的入口都是 <code>pub fun Main() -> I64</code>，返回 <code>0</code> 表示正常退出。<code>Println</code> 接受一个 <code>String</code> 参数并自动换行。</p>
-<p>试着把 <code>"Lin"</code> 改成你的名字再运行一次！</p>`,
-      en: `<p>Welcome to the <strong>Tour of Lin</strong>. Edit the code on the right and click Run (or press <code>Ctrl+Enter</code>) to compile and execute locally in your browser via WebAssembly.</p>
-<p>Every executable starts at <code>pub fun Main() -> I64</code>, returning <code>0</code> on success. <code>Println</code> accepts a <code>String</code> and prints it with a newline.</p>`
-    },
-    tip: {
-      zh: "在编辑器中按住 <code>Ctrl</code>（macOS 为 <code>⌘</code>）并点击任意符号，可以查看声明与直达 API 源码；按 <code>Ctrl+Space</code> 触发补全。",
-      en: "Hold <code>Ctrl</code> (<code>⌘</code> on macOS) and click any symbol to inspect its definition and jump to source. Press <code>Ctrl+Space</code> for autocomplete."
-    },
-    docs: [["使用手册", "guide/index.html#getting-started/hello-world"]],
-    code: `pub fun Main() -> I64 {
-    let name = "Lin"
-    Println("Hello, \${name}!")
-    0
+    chapter: intro,
+    file: "main.lin",
+    previousIds: ["source-notes"],
+    title: pair("程序入口", "Program entry point"),
+    topics: pair("Main · Println"),
+    body: pair(
+      'Lin 程序从 `pub fun Main()` 开始执行。`pub` 表示公开，`fun` 声明函数。\n`Println` 输出一行文本，无需导入。\n`Main` 正常返回时退出码为 `0`。也可以写成 `pub fun Main() -> I64`，用返回值指定退出码。',
+      'A Lin executable starts in `pub fun Main()`. The keyword `pub` makes the function public and `fun` declares it.\n`Println` prints a line and requires no import.\nA normal return sets the exit status to `0`. Use `pub fun Main() -> I64` to return an explicit status.'
+    ),
+    docs: [
+      guide("getting-started/hello-world", "程序入口", "Entry point"),
+      guide("language-basics/functions-imports", "函数与导入", "Functions and imports"),
+      guide("language-basics/source", "源码与注释", "Source and comments")
+    ],
+    code: `pub fun Main() {
+    Println("Hello, Lin!")
 }`
   },
   {
     id: "variables",
-    level: "beginner",
-    chapter: { zh: "1. 起步与基础", en: "1. Getting Started" },
-    file: "variables.lin",
-    title: { zh: "变量与常量", en: "Variables & Constants" },
-    body: {
-      zh: `<p>Lin 区分三种绑定：</p>
-<ul>
-<li><code>let</code>：不可变绑定（默认推荐），赋值后不能再修改；</li>
-<li><code>var</code>：可变绑定，适合计数器和状态更新；</li>
-<li><code>const</code>：编译期常量，必须带类型注解。</li>
-</ul>
-<p>Lin 支持类型推导，通常无需重复写出类型，也可以用 <code>: Type</code> 显式标注。</p>`,
-      en: `<p>Lin has three binding forms:</p>
-<ul>
-<li><code>let</code>: immutable binding (preferred by default);</li>
-<li><code>var</code>: mutable binding for counters and updates;</li>
-<li><code>const</code>: compile-time constant with an explicit type.</li>
-</ul>
-<p>Types are inferred automatically, or annotated explicitly with <code>: Type</code>.</p>`
-    },
-    docs: [["语言基础", "guide/index.html#language-basics/bindings"]],
-    code: `const APP_NAME: String = "Lin Tour"
+    chapter: intro,
+    file: "bindings.lin",
+    previousIds: ["format-text"],
+    title: pair("变量与常量", "Variables and constants"),
+    topics: pair("let · var · const"),
+    body: pair(
+      '`let` 声明的变量不能重新赋值，`var` 声明的变量可以。`const` 声明编译期常量。\n类型写在名称之后。省略类型时，编译器根据初始值推断。\n字符串中的 `${表达式}` 会替换为表达式的值。',
+      'A name bound with `let` cannot be reassigned. `var` declares a mutable variable and `const` a compile-time constant.\nA type annotation follows the name. If omitted, the compiler infers the type from the initializer.\n`${expr}` inserts the value of an expression into a string.'
+    ),
+    docs: [
+      guide("language-basics/bindings", "绑定与常量", "Bindings"),
+      guide("language-basics/text", "字符串插值", "Interpolation")
+    ],
+    code: `const N: I64 = 4
 
-pub fun Main() -> I64 {
-    let greeting = "Welcome"
-    var count: I64 = 1
-    count += 2
-    Println("\${greeting} to \${APP_NAME}! step=\${count}")
-    0
-}`
-  },
-  {
-    id: "scalars",
-    level: "beginner",
-    chapter: { zh: "1. 起步与基础", en: "1. Getting Started" },
-    file: "scalars.lin",
-    title: { zh: "标量类型与显式转换", en: "Scalars & Explicit Casts" },
-    body: {
-      zh: `<p>Lin 提供定宽整数（<code>I8..I128</code>、<code>U8..U128</code>、<code>ISize</code>/<code>USize</code>）、浮点（<code>F16</code>/<code>F32</code>/<code>F64</code>）、布尔 <code>Bool</code> 和 Unicode 标量 <code>Char</code>。</p>
-<p>数值字面量支持类型后缀（如 <code>42i32</code>、<code>255u8</code>、<code>3.5f32</code>），以及字节字面量 <code>b'A'</code>。<strong>Lin 不会做隐式数值转换</strong>，混用时用 <code>as</code> 显式写出。</p>`,
-      en: `<p>Lin provides fixed-width integers (<code>I8..I128</code>, <code>U8..U128</code>, <code>ISize</code>/<code>USize</code>), floats (<code>F16</code>/<code>F32</code>/<code>F64</code>), <code>Bool</code>, and <code>Char</code>.</p>
-<p>Literals accept type suffixes (<code>42i32</code>, <code>255u8</code>, <code>3.5f32</code>) and byte literals (<code>b'A'</code>). <strong>Lin never performs implicit numeric conversions</strong> — use <code>as</code> explicitly.</p>`
-    },
-    code: `pub fun Main() -> I64 {
-    let apples: I64 = 5
-    let price: F64 = 1.5
-    let total: F64 = (apples as F64) * price
-    let byteVal: U8 = b'A'
-    let ok: Bool = total > 7.0
-    Println("total=\${total}, byte=\${byteVal}, ok=\${ok}")
-    0
-}`
-  },
-  {
-    id: "strings",
-    level: "beginner",
-    chapter: { zh: "1. 起步与基础", en: "1. Getting Started" },
-    file: "strings.lin",
-    title: { zh: "字符串插值与原始字符串", en: "Strings & Interpolation" },
-    body: {
-      zh: `<p><code>String</code> 是不可变的 UTF-8 字符串，内置在 <code>core.prelude</code> 中。普通双引号字符串支持 <code>\${expr}</code> 表达式插值。</p>
-<p>在定界符两侧对称加上 <code>N</code> 个 <code>#</code>（如 <code>#"..."#</code>）即构成扩展分隔字符串：单独的 <code>"</code>、<code>\\</code> 与 <code>\${...}</code> 都会按字面保留，<strong>只有在匹配 <code>$#&#123;expr&#125;</code> 时才会触发插值</strong>（两个 <code>#</code> 时则为 <code>$##&#123;expr&#125;</code>）。</p>
-<p>循环或大量拼接字符串时推荐使用 <code>StringBuilder</code>。</p>`,
-      en: `<p><code>String</code> is an immutable UTF-8 string built into <code>core.prelude</code>. Double-quoted strings support <code>\${expr}</code> interpolation.</p>
-<p>Wrap a string with <code>N</code> symmetric <code>#</code> delimiters (such as <code>#"..."#</code>) so quotes, backslashes, and bare <code>\${...}</code> stay literal, while <strong><code>$#&#123;expr&#125;</code> triggers interpolation</strong> (or <code>$##&#123;expr&#125;</code> with two hashes).</p>
-<p>Use <code>StringBuilder</code> for efficient incremental concatenation.</p>`
-    },
-    docs: [["core.prelude::String", "docs/core.prelude.String.html"]],
-    code: `pub fun Main() -> I64 {
-    let lang = "Lin"
-    let msg = "Hello, \${lang} (\${lang.Len()} bytes)"
-    let path = #"C:\\tools\\lin — literal \${lang}"#
-    let json = #"{"lang":"$#{lang}","len":$#{lang.Len()}}"#
-
-    let sb = StringBuilder.New()
-    sb.Append("built: ")
-    sb.Append(lang)
-    sb.Append("!")
-
-    Println(msg)
-    Println("path: " + path)
-    Println("json: " + json)
-    Println(sb.Build())
-    0
-}`
-  },
-
-  // ============================================================
-  // 初级篇 · 2. 流程控制
-  // ============================================================
-  {
-    id: "if-expr",
-    level: "beginner",
-    chapter: { zh: "2. 流程控制", en: "2. Control Flow" },
-    file: "if_expr.lin",
-    title: { zh: "if / else 是表达式", en: "if / else as Expressions" },
-    body: {
-      zh: `<p>Lin 中的 <code>if / else</code> 不需要圆括号包围条件，大括号始终必需。更重要的是，<strong><code>if / else</code> 本身是表达式</strong>，可以直接返回值赋给变量或作为函数返回值。</p>
-<p>如果最后一个语句没有分号，块的值就是该表达式的值。</p>`,
-      en: `<p>Conditions in <code>if / else</code> need no parentheses, while braces are always required. <strong><code>if / else</code> is an expression</strong> that produces a value directly.</p>`
-    },
-    code: `fun Grade(score: I64) -> String {
-    if score >= 90 {
-        "A"
-    } else if score >= 80 {
-        "B"
-    } else {
-        "C"
-    }
-}
-
-pub fun Main() -> I64 {
-    let score = 86
-    let status = if score >= 60 { "pass" } else { "retry" }
-    Println("score=\${score}, grade=\${Grade(score)}, status=\${status}")
-    0
-}`
-  },
-  {
-    id: "for-loops",
-    level: "beginner",
-    chapter: { zh: "2. 流程控制", en: "2. Control Flow" },
-    file: "for_loops.lin",
-    title: { zh: "统一的 for 循环", en: "Unified for Loops" },
-    body: {
-      zh: `<p>Lin 只有 <code>for</code> 这一种循环关键字，统一替代了 <code>while</code> 与传统 <code>for</code>：</p>
-<ul>
-<li><code>for cond { ... }</code>：条件循环；</li>
-<li><code>for { ... }</code>：无限循环（配合 <code>break</code> / <code>continue</code>）；</li>
-<li><code>for x in list { ... }</code>：遍历集合。</li>
-</ul>`,
-      en: `<p>Lin uses a single <code>for</code> keyword for all loops:</p>
-<ul>
-<li><code>for cond { ... }</code>: conditional loop;</li>
-<li><code>for { ... }</code>: infinite loop with <code>break</code> / <code>continue</code>;</li>
-<li><code>for x in list { ... }</code>: iterating over collections.</li>
-</ul>`
-    },
-    code: `pub fun Main() -> I64 {
-    var i = 0
-    var sum = 0
-    for i < 5 {
-        i += 1
-        if i == 3 {
-            continue
-        }
-        sum += i
-    }
-    Println("sum (skip 3) = \${sum}")
-
-    for n in [10, 20, 30] {
-        Println("item: \${n}")
-    }
-    0
-}`
-  },
-  {
-    id: "labeled-loops",
-    level: "beginner",
-    chapter: { zh: "2. 流程控制", en: "2. Control Flow" },
-    file: "labeled_loops.lin",
-    title: { zh: "Enumerate、for let 与标签", en: "Enumerate, for let & Labels" },
-    body: {
-      zh: `<p>除了基础循环，<code>for</code> 还支持三种常用写法：</p>
-<ul>
-<li><code>for p in xs.Enumerate()</code>：遍历切片/列表时同时拿到下标与元素（双变量 <code>for k, v in</code> 用于 <code>Map</code>）；</li>
-<li><code>for let .Some(v) = next()</code>：只要模式匹配成功就持续循环；</li>
-<li><code>outer: for ... { break outer }</code>：标签跳出多层循环（<strong>不加</strong>单引号）。</li>
-</ul>`,
-      en: `<p><code>for</code> supports three extra idiomatic forms:</p>
-<ul>
-<li><code>for p in xs.Enumerate()</code>: iterate with index and value (two-variable <code>for k, v in</code> is for <code>Map</code>);</li>
-<li><code>for let .Some(v) = expr</code>: loop while a pattern matches;</li>
-<li><code>outer: for ... { break outer }</code>: labeled break/continue (no leading quote).</li>
-</ul>`
-    },
-    code: `fun NextTick(var n: I64) -> ?I64 {
-    if n <= 0 {
-        return .None
-    }
-    n -= 1
-    .Some(n)
-}
-
-pub fun Main() -> I64 {
-    let langs = ["lin", "wasm", "native"]
-    for pair in langs.Enumerate() {
-        Println("#\${pair.0}: \${pair.1}")
-    }
-
-    var found = -1
-    outer: for r in [0, 1, 2] {
-        for c in [0, 1, 2] {
-            if r * 3 + c == 4 {
-                found = r * 10 + c
-                break outer
-            }
-        }
-    }
-    Println("found at \${found}")
-
-    var n = 3
-    for let .Some(x) = NextTick(var n) {
-        Println("tick \${x}")
-    }
-    0
-}`
-  },
-  {
-    id: "match-basics",
-    level: "beginner",
-    chapter: { zh: "2. 流程控制", en: "2. Control Flow" },
-    file: "match_basics.lin",
-    title: { zh: "match 模式匹配", en: "match Expressions" },
-    body: {
-      zh: `<p><code>match</code> 同样是表达式，用 <code>=&gt;</code> 分隔模式与结果，<code>_</code> 作为通配兜底分支。</p>
-<p>编译器会静态检查枚举匹配是否<strong>穷尽</strong>，漏掉任何分支都会在编译期直接报错。</p>`,
-      en: `<p><code>match</code> is an expression using <code>=&gt;</code> arms and <code>_</code> as a wildcard fallback. Enum matches are checked for <strong>exhaustiveness</strong> at compile time.</p>`
-    },
-    code: `fun DescribeCode(code: I64) -> String {
-    match code {
-        200 => "OK"
-        404 => "Not Found"
-        500 => "Server Error"
-        _ => "Other (\${code})"
-    }
-}
-
-pub fun Main() -> I64 {
-    Println(DescribeCode(200))
-    Println(DescribeCode(404))
-    Println(DescribeCode(418))
-    0
-}`
-  },
-  {
-    id: "defer",
-    level: "beginner",
-    chapter: { zh: "2. 流程控制", en: "2. Control Flow" },
-    file: "defer.lin",
-    title: { zh: "defer 延迟清理", en: "defer Cleanup" },
-    body: {
-      zh: `<p><code>defer</code> 用于登记“离开当前函数/作用域前必执行”的清理逻辑。多个 <code>defer</code> 按 <strong>LIFO（后进先出）</strong>顺序执行，即使函数提前 <code>return</code> 也依然会运行。</p>`,
-      en: `<p><code>defer</code> schedules cleanup to run when leaving the current scope. Multiple defers execute in <strong>LIFO (last-in, first-out)</strong> order, even on early <code>return</code>.</p>`
-    },
-    code: `fun Work() -> I64 {
-    Println("1. acquire")
-    defer { Println("4. cleanup A (registered first)") }
-    defer { Println("3. cleanup B (registered second)") }
-    Println("2. working")
-    42
-}
-
-pub fun Main() -> I64 {
-    let v = Work()
-    Println("result = \${v}")
-    0
-}`
-  },
-  {
-    id: "ex-basics",
-    level: "beginner",
-    exercise: true,
-    chapter: { zh: "2. 流程控制", en: "2. Control Flow" },
-    file: "ex_fizzbuzz.lin",
-    title: { zh: "练习：FizzBuzz", en: "Exercise: FizzBuzz" },
-    body: {
-      zh: `<p>实现 <code>FizzBuzz(n: I64) -> String</code>：</p>
-<ul>
-<li>能同时被 3 和 5 整除返回 <code>"FizzBuzz"</code>；</li>
-<li>仅能被 3 整除返回 <code>"Fizz"</code>；</li>
-<li>仅能被 5 整除返回 <code>"Buzz"</code>；</li>
-<li>其他情况返回数字字符串 <code>n.ToString()</code>。</li>
-</ul>
-<p>点击「运行」，当下方所有校验都通过（<code>exit 0</code>）时自动过关！</p>`,
-      en: `<p>Implement <code>FizzBuzz(n: I64) -> String</code> returning <code>"FizzBuzz"</code> for multiples of 15, <code>"Fizz"</code> for 3, <code>"Buzz"</code> for 5, or <code>n.ToString()</code> otherwise.</p>
-<p>Run the code until every check passes (<code>exit 0</code>).</p>`
-    },
-    hint: {
-      zh: "先判断 <code>n % 15 == 0</code>，再分别判断 <code>n % 3 == 0</code> 与 <code>n % 5 == 0</code>，最后返回 <code>n.ToString()</code>。",
-      en: "Check <code>n % 15 == 0</code> first, then <code>n % 3 == 0</code> and <code>n % 5 == 0</code>, falling back to <code>n.ToString()</code>."
-    },
-    code: `fun FizzBuzz(n: I64) -> String {
-    // TODO: 补全逻辑
-    n.ToString()
-}
-
-pub fun Main() -> I64 {
-    if FizzBuzz(1) != "1" { Println("FAIL: FizzBuzz(1)"); return 1 }
-    if FizzBuzz(3) != "Fizz" { Println("FAIL: FizzBuzz(3)"); return 1 }
-    if FizzBuzz(5) != "Buzz" { Println("FAIL: FizzBuzz(5)"); return 1 }
-    if FizzBuzz(15) != "FizzBuzz" { Println("FAIL: FizzBuzz(15)"); return 1 }
-    Println("All FizzBuzz checks passed!")
-    0
-}`,
-    solution: `fun FizzBuzz(n: I64) -> String {
-    if n % 15 == 0 {
-        "FizzBuzz"
-    } else if n % 3 == 0 {
-        "Fizz"
-    } else if n % 5 == 0 {
-        "Buzz"
-    } else {
-        n.ToString()
-    }
-}
-
-pub fun Main() -> I64 {
-    if FizzBuzz(1) != "1" { Println("FAIL: FizzBuzz(1)"); return 1 }
-    if FizzBuzz(3) != "Fizz" { Println("FAIL: FizzBuzz(3)"); return 1 }
-    if FizzBuzz(5) != "Buzz" { Println("FAIL: FizzBuzz(5)"); return 1 }
-    if FizzBuzz(15) != "FizzBuzz" { Println("FAIL: FizzBuzz(15)"); return 1 }
-    Println("All FizzBuzz checks passed!")
-    0
-}`
-  },
-
-  // ============================================================
-  // 初级篇 · 3. 函数与集合
-  // ============================================================
-  {
-    id: "functions",
-    level: "beginner",
-    chapter: { zh: "3. 函数与集合", en: "3. Functions & Collections" },
-    file: "functions.lin",
-    title: { zh: "函数与 var 参数", en: "Functions & var Parameters" },
-    body: {
-      zh: `<p>函数用 <code>fun</code> 声明，<code>pub</code> 表示对外导出。函数体最后一个表达式自动作为返回值，也可以显式使用 <code>return</code>。</p>
-<p>参数默认不可变；如果需要在函数内修改调用者传入的变量，需同时在声明处和<strong>调用处</strong>显式写出 <code>var</code>（如 <code>ClampToZero(var n)</code>）。</p>`,
-      en: `<p>Declare functions with <code>fun</code> (and <code>pub</code> to export). The final expression is returned implicitly, or use <code>return</code> explicitly.</p>
-<p>Parameters are immutable unless marked <code>var</code> — both in the signature and at the call site (<code>ClampToZero(var n)</code>).</p>`
-    },
-    code: `fun Greet(prefix: String, name: String) -> String {
-    "\${prefix}, \${name}!"
-}
-
-fun ClampToZero(var x: I64) {
-    if x < 0 {
-        x = 0
-    }
-}
-
-pub fun Main() -> I64 {
-    Println(Greet("Hi", "Lin"))
-    Println(Greet("Hello", "WASM"))
-    var n = -7
-    ClampToZero(var n)
-    Println("clamped = \${n}")
-    0
-}`
-  },
-  {
-    id: "variadic",
-    level: "beginner",
-    chapter: { zh: "3. 函数与集合", en: "3. Functions & Collections" },
-    file: "variadic.lin",
-    title: { zh: "类型安全可变参数 ...T", en: "Variadic Parameters" },
-    body: {
-      zh: `<p>函数最后一个参数可以写成 <code>nums: ...T</code>，在函数体内精确等价于只读切片 <code>Slice[T]</code>。</p>
-<p>调用时既可以直接传多个实参，也可以用 <code>...slice</code> 将已有 <code>Slice[T]</code> 零拷贝展开转发。</p>`,
-      en: `<p>The last parameter of a function can be variadic (<code>nums: ...T</code>), which behaves as a read-only <code>Slice[T]</code> inside the body.</p>
-<p>Pass individual arguments directly, or forward an existing slice with <code>...slice</code> (zero-copy).</p>`
-    },
-    code: `fun SumAll(nums: ...I64) -> I64 {
-    var total = 0
-    for x in nums {
-        total += x
-    }
-    total
-}
-
-pub fun Main() -> I64 {
-    Println("direct = \${SumAll(1, 2, 3, 4)}")
-    let extra = [10, 20, 30]
-    Println("spread = \${SumAll(...extra.AsSlice())}")
-    0
+pub fun Main() {
+    let x = 1
+    var y = x
+    y += N
+    Println("\${x}, \${y}")
 }`
   },
   {
     id: "imports",
-    level: "beginner",
-    chapter: { zh: "3. 函数与集合", en: "3. Functions & Collections" },
+    chapter: intro,
     file: "imports.lin",
-    title: { zh: "模块导入与可见性", en: "Imports & Visibility" },
-    body: {
-      zh: `<p>Lin 提供三种 <code>import</code> 写法：</p>
-<ul>
-<li>默认导入：<code>import std.path</code>，用末段名 <code>path.Path</code> 访问；</li>
-<li>别名导入：<code>import core.math as m</code>，用 <code>m.MaxI64</code> 访问；</li>
-<li>按需导入：<code>import core.math { AbsI64; ClampI64 }</code>，直接裸名调用。</li>
-</ul>
-<p>可见性分为三档：默认模块私有、<code>internal</code>（当前包内可见）、<code>pub</code>（对外公开）。</p>`,
-      en: `<p>Lin supports three <code>import</code> forms:</p>
-<ul>
-<li>Default: <code>import std.path</code> (qualified as <code>path.Path</code>);</li>
-<li>Aliased: <code>import core.math as m</code> (qualified as <code>m.MaxI64</code>);</li>
-<li>Selective: <code>import core.math { AbsI64; ClampI64 }</code> (used unqualified).</li>
-</ul>
-<p>Visibility levels are private (default), <code>internal</code> (package-wide), and <code>pub</code> (exported).</p>`
-    },
-    docs: [["std.path", "docs/std.path.html"], ["core.math", "docs/core.math.html"]],
-    code: `import std.path
-import core.math as m
-import core.math { AbsI64; ClampI64 }
+    previousIds: ["std-path-rand"],
+    title: pair("模块导入", "Imports"),
+    topics: pair("import · as"),
+    body: pair(
+      '`import core.math` 导入模块，默认使用路径的最后一段 `math` 作为模块名。\n`as` 指定别名。花括号中的名称可以直接使用。',
+      '`import core.math` imports a module. By default, its local name is the last component of the path, `math`.\n`as` supplies an alias. Names imported in braces can be used directly.'
+    ),
+    docs: [
+      guide("language-basics/functions-imports", "模块与可见性", "Modules"),
+      guide("libraries/layers", "core 与 std", "core and std")
+    ],
+    code: `import core.math as m
+import core.math { AbsI64 }
 
-pub fun Main() -> I64 {
-    let p = path.Path.New("src").Join("main.lin").AsString()
-    let clamped = ClampI64(AbsI64(-42), 0, 100)
-    let bigger = m.MaxI64(clamped, 60)
-    Println("path=\${p}, clamped=\${clamped}, max=\${bigger}")
-    0
+pub fun Main() {
+    let n = AbsI64(-3)
+    Println("\${m.MaxI64(n, 2)}")
 }`
   },
   {
-    id: "anon-structs",
-    level: "beginner",
-    chapter: { zh: "3. 函数与集合", en: "3. Functions & Collections" },
-    file: "anon_structs.lin",
-    title: { zh: "匿名结构与多返回值", en: "Anonymous Structs" },
-    body: {
-      zh: `<p>Lin 的匿名结构采用结构等价，字段默认全部 <code>pub</code>，适合轻量多返回值与临时组合数据。它有两种形态：</p>
-<ul>
-<li><strong>位置匿名结构</strong> <code>struct(A, B)</code>（类似其他语言的元组）：用 <code>.(a, b)</code> 构造，通过 <code>.0</code> / <code>.1</code> 访问，或用 <code>let .(a, b) = ...</code> 解构；</li>
-<li><strong>具名字段匿名结构</strong> <code>struct { q: A; r: B }</code>：用 <code>.{ q: a; r: b }</code> 构造，通过 <code>.q</code> / <code>.r</code> 访问，或用 <code>let .{ q; r } = ...</code> 解构。</li>
-</ul>`,
-      en: `<p>Lin's anonymous structs are structurally typed with all fields <code>pub</code> — ideal for lightweight multiple returns. There are two forms:</p>
-<ul>
-<li><strong>Positional anonymous struct</strong> <code>struct(A, B)</code> (similar to tuples in other languages): construct with <code>.(a, b)</code>, read via <code>.0</code> / <code>.1</code>, or destructure with <code>let .(a, b) = ...</code>;</li>
-<li><strong>Named-field anonymous struct</strong> <code>struct { q: A; r: B }</code>: construct with <code>.{ q: a; r: b }</code>, read via <code>.q</code> / <code>.r</code>, or destructure with <code>let .{ q; r } = ...</code>.</li>
-</ul>`
-    },
-    code: `fun DivMod(a: I64, b: I64) -> struct(I64, I64) {
-    .(a / b, a % b)
-}
-
-fun DivModNamed(a: I64, b: I64) -> struct { q: I64; r: I64 } {
-    .{ q: a / b; r: a % b }
-}
-
-pub fun Main() -> I64 {
-    let pair = DivMod(17, 5)
-    let .(q1, r1) = pair
-    Println("positional: .0=\${pair.0}, .1=\${pair.1} (q=\${q1}, r=\${r1})")
-
-    let res = DivModNamed(17, 5)
-    let .{ q; r } = res
-    Println("named: q=\${res.q}, r=\${res.r} (q=\${q}, r=\${r})")
-    0
+    id: "scalars",
+    chapter: intro,
+    file: "numbers.lin",
+    previousIds: ["numbers-limits"],
+    title: pair("数值类型与转换", "Numeric types and conversions"),
+    topics: pair("I64 · U8 · F64 · as"),
+    body: pair(
+      '`I64` 是 64 位有符号整数，`U8` 是 8 位无符号整数，`F64` 是 64 位浮点数。\n未指定类型时，整数字面量默认为 `I64`。`0x` 和 `0b` 分别表示十六进制和二进制。\n`as` 显式转换类型。这里先将两个字节扩展为 `U16`，再用左移和按位或合成一个整数。',
+      '`I64` is a signed 64-bit integer, `U8` an unsigned 8-bit integer, and `F64` a 64-bit floating-point number.\nInteger literals default to `I64`. The prefixes `0x` and `0b` indicate hexadecimal and binary.\n`as` performs an explicit conversion. Widen both bytes to `U16` before combining them with a left shift and bitwise OR.'
+    ),
+    docs: [
+      guide("language-basics/scalars", "基本类型", "Scalar types"),
+      guide("language-basics/numbers", "数值运算", "Arithmetic")
+    ],
+    code: `pub fun Main() {
+    let hi: U8 = 0x01
+    let lo: U8 = 0b0000_0101
+    let n = ((hi as U16) << 8) | (lo as U16)
+    Println("\${n}, \${n as F64 / 2.0}")
 }`
   },
   {
-    id: "lists-slices",
-    level: "beginner",
-    chapter: { zh: "3. 函数与集合", en: "3. Functions & Collections" },
-    file: "lists_slices.lin",
-    title: { zh: "List 与 Slice 视图", en: "List & Slice Views" },
-    body: {
-      zh: `<p><code>List[T]</code> 是内置动态连续数组，字面量写法 <code>[10, 20, 30]</code>。空列表需写明元素类型：<code>let empty: List[String] = []</code>。</p>
-<p><code>.AsSlice()</code> 返回零拷贝借用视图 <code>Slice[T]</code>，可统一传给不关心底层容器来源的函数。</p>`,
-      en: `<p><code>List[T]</code> is the built-in growable array written <code>[10, 20, 30]</code>. Empty lists require an explicit type annotation.</p>
-<p><code>.AsSlice()</code> returns a zero-copy <code>Slice[T]</code> view.</p>`
-    },
-    docs: [["std.prelude::List", "docs/std.prelude.List.html"], ["core.prelude::Slice", "docs/core.prelude.Slice.html"]],
-    code: `fun SumSlice(xs: Slice[I64]) -> I64 {
-    var total = 0
+    id: "if-expr",
+    chapter: intro,
+    file: "abs.lin",
+    title: pair("函数与 if 表达式", "Functions and if expressions"),
+    topics: pair("fun · if · else"),
+    body: pair(
+      '参数类型写在参数名之后，返回类型写在 `->` 之后。\n`if` 的条件必须是 `Bool`，即 `true` 或 `false`。`if` 表达式的值由实际执行的分支决定。\n函数体末尾的表达式给出返回值，也可以用 `return` 提前返回。',
+      'Parameter types follow parameter names. The return type follows `->`.\nThe condition of an `if` must be a `Bool`, either `true` or `false`. An `if` expression takes its value from the selected branch.\nThe last expression in a function body supplies its return value. Use `return` to exit early.'
+    ),
+    docs: [
+      guide("language-basics/functions-imports", "函数", "Functions"),
+      guide("language-basics/control-flow", "条件表达式", "Conditionals")
+    ],
+    code: `fun Abs(n: I64) -> I64 {
+    if n < 0 { -n } else { n }
+}
+
+pub fun Main() {
+    Println("\${Abs(-3)}")
+}`
+  },
+  {
+    id: "functions",
+    chapter: intro,
+    file: "parameters.lin",
+    title: pair("可变形参", "Mutable parameters"),
+    topics: pair("var"),
+    body: pair(
+      '普通形参按值传递，不能在函数里重新赋值。`var` 形参允许函数修改调用方的变量。\n调用时也要写 `var`。实参必须是可写的位置，不能是常量或临时值。',
+      'Ordinary parameters are passed by value and cannot be reassigned. A `var` parameter lets the function modify the caller’s variable.\nThe call also requires `var`. The argument must be a writable location. Constants and temporary values are invalid.'
+    ),
+    docs: [
+      guide("language-basics/parameters", "函数参数", "Parameters")
+    ],
+    code: `fun Inc(var n: I64) {
+    n += 1
+}
+
+pub fun Main() {
+    var n = 1
+    Inc(var n)
+    Println("\${n}")
+}`
+  },
+  {
+    id: "for-loops",
+    chapter: intro,
+    file: "sum.lin",
+    previousIds: ["variadic", "labeled-loops"],
+    title: pair("循环与可变参数", "Loops and variadic parameters"),
+    topics: pair("for · in · ...T"),
+    body: pair(
+      '`for x in xs` 依次遍历 `xs` 的元素。`for 条件 { ... }` 在条件为真时重复执行。`break` 结束循环，`continue` 进入下一轮。\n末尾参数 `xs: ...I64` 接收零个或多个整数。函数体内的 `xs` 是只读切片，类型为 `Slice[I64]`。',
+      '`for x in xs` iterates over the elements of `xs`. `for condition { ... }` repeats while the condition is true. Use `break` to exit a loop and `continue` to start the next iteration.\nA final parameter `xs: ...I64` accepts zero or more integers. Inside the function, `xs` is a read-only `Slice[I64]`.'
+    ),
+    docs: [
+      guide("language-basics/loops", "循环", "Loops"),
+      guide("language-basics/parameters", "可变参数", "Variadic parameters")
+    ],
+    code: `fun Sum(xs: ...I64) -> I64 {
+    var sum = 0
     for x in xs {
-        total += x
+        sum += x
     }
-    total
+    sum
 }
 
-pub fun Main() -> I64 {
-    let nums = [10, 20, 30]
-    nums.Push(40)
-    Println("first=\${nums[0]}, len=\${nums.Len()}")
-    Println("sum=\${SumSlice(nums.AsSlice())}")
-    0
+pub fun Main() {
+    Println("\${Sum(1, 2, 3)}")
 }`
   },
   {
-    id: "maps-sets",
-    level: "beginner",
-    chapter: { zh: "3. 函数与集合", en: "3. Functions & Collections" },
-    file: "maps_sets.lin",
-    title: { zh: "Map 与 Set", en: "Map & Set" },
-    body: {
-      zh: `<p><code>Map[K, V]</code> 是内置哈希映射表，支持字面量 <code>["alice": 95, "bob": 88]</code>、<code>GetOr</code>、<code>Set</code> 和双变量遍历 <code>for k, v in scores</code>。</p>
-<p><code>Set[T]</code> 是去重哈希集合，常用 <code>Add</code>、<code>Has</code>、<code>Delete</code>。</p>`,
-      en: `<p><code>Map[K, V]</code> is a built-in hash map supporting <code>["k": v]</code> literals, <code>GetOr</code>, <code>Set</code>, and <code>for k, v in map</code>.</p>
-<p><code>Set[T]</code> stores unique values with <code>Add</code>, <code>Has</code>, and <code>Delete</code>.</p>`
-    },
-    docs: [["std.prelude::Map", "docs/std.prelude.Map.html"], ["std.prelude::Set", "docs/std.prelude.Set.html"]],
-    code: `pub fun Main() -> I64 {
-    let scores = ["alice": 95, "bob": 88]
-    scores.Set("carol", 92)
-    Println("bob=\${scores.GetOr("bob", 0)}")
-    for k, v in scores {
-        Println("\${k} => \${v}")
+    id: "defer",
+    chapter: intro,
+    file: "defer.lin",
+    previousIds: ["panic-recover"],
+    title: pair("延迟执行", "Deferred execution"),
+    topics: pair("defer · 0..3"),
+    body: pair(
+      '`defer` 登记的操作在函数退出时按相反顺序执行。提前 `return` 也会触发这些操作。\n`0..3` 不含右端点，循环依次取 `0`、`1`、`2`。每轮登记一次，因此先输出 `done`，再输出 `2`、`1`、`0`。',
+      '`defer` schedules an action for function exit. Actions run in reverse order of registration, even on an early `return`.\n`0..3` excludes its upper bound. The loop registers one action for each of `0`, `1` and `2`, so the program prints `done`, then `2`, `1`, `0`.'
+    ),
+    docs: [
+      guide("types-errors/recovery", "defer、panic 与 recover", "defer, panic and recover")
+    ],
+    code: `pub fun Main() {
+    for i in 0..3 {
+        defer { Println("\${i}") }
     }
-
-    let tags: Set[String] = Set.New()
-    tags.Add("native")
-    tags.Add("wasm")
-    tags.Add("native")
-    Println("unique tags=\${tags.Len()}, has wasm=\${tags.Has("wasm")}")
+    Println("done")
+}`
+  },
+  {
+    id: "ex-basics",
+    chapter: intro,
+    file: "even.lin",
+    title: pair("偶数求和", "Sum of even integers"),
+    topics: pair("for · if · %"),
+    body: pair(
+      '实现 `SumEven`，返回所有偶数之和。没有偶数时返回 `0`。\n`%` 是取余运算符。三个调用应依次得到 `0`、`6`、`-2`。',
+      'Implement `SumEven` to return the sum of all even arguments, or `0` if none are even.\nThe `%` operator computes the remainder. The three calls should return `0`, `6` and `-2`.'
+    ),
+    hint: pair(
+      '`x % 2 == 0` 时，将 `x` 加入累加值。',
+      'Add `x` to the sum when `x % 2 == 0`.'
+    ),
+    docs: [
+      guide("language-basics/control-flow", "条件表达式", "Conditionals"),
+      guide("language-basics/loops", "循环", "Loops")
+    ],
+    ...exercise(
+      `fun SumEven(xs: ...I64) -> I64 {
+    // TODO
     0
+}`,
+      `fun SumEven(xs: ...I64) -> I64 {
+    var sum = 0
+    for x in xs {
+        if x % 2 == 0 { sum += x }
+    }
+    sum
+}`,
+      `pub fun Main() -> I64 {
+    let a = SumEven()
+    let b = SumEven(1, 2, 4)
+    let c = SumEven(-2, 3)
+    Println("\${a}, \${b}, \${c}")
+    if a == 0 && b == 6 && c == -2 { 0 } else { 1 }
+}`
+    )
+  },
+
+  // Types and collections
+  {
+    id: "utf8-bytes",
+    chapter: data,
+    file: "strings.lin",
+    previousIds: ["strings", "encode-bytes"],
+    title: pair("字符串与字符", "Strings and characters"),
+    topics: pair("String · U8 · Char"),
+    body: pair(
+      '`String` 是只读字节序列。`Len()` 返回字节数。`Bytes()` 按字节访问，`Chars()` 按 Unicode 标量值迭代。\nUTF-8 编码下，`A` 占 1 字节，`林` 占 3 字节。',
+      'A `String` is a read-only sequence of bytes. `Len()` counts bytes. `Bytes()` exposes the bytes and `Chars()` iterates over Unicode scalar values.\nIn UTF-8, `A` occupies one byte and `林` occupies three.'
+    ),
+    docs: [
+      guide("language-basics/text", "字符串", "Strings"),
+      guide("libraries/encoding", "字节与编码", "Bytes and encoding")
+    ],
+    code: `pub fun Main() {
+    let s = "A林"
+    Println("\${s.Len()}")
+    Println("\${s.Bytes()[0]}")
+    for c in s.Chars() {
+        Println("\${c}")
+    }
 }`
   },
   {
     id: "arrays",
-    level: "beginner",
-    chapter: { zh: "3. 函数与集合", en: "3. Functions & Collections" },
-    file: "arrays.lin",
-    title: { zh: "定长数组 Array[T, N]", en: "Fixed Arrays" },
-    body: {
-      zh: `<p><code>Array[T, N]</code> 是零 GC 的固定长度值语义数组，长度 <code>N</code> 是类型的一部分。可用 <code>Array[I64, 4].Zero()</code> 零初始化，并通过 <code>.AsSlice()</code> 取视图。</p>`,
-      en: `<p><code>Array[T, N]</code> is a zero-GC fixed-size value array where length <code>N</code> is part of the type. Use <code>Zero()</code> to initialize and <code>.AsSlice()</code> for a view.</p>`
-    },
-    docs: [["core.prelude::Array", "docs/core.prelude.Array.html"]],
-    code: `pub fun Main() -> I64 {
-    var buf: Array[I64, 4] = [1, 2, 3, 4]
-    buf[2] = 30
-    let view = buf.AsSlice()
-    var sum = 0
-    for v in view {
-        sum += v
-    }
-    Println("len=\${buf.Len()}, buf[2]=\${buf[2]}, sum=\${sum}")
-    0
+    chapter: data,
+    file: "array.lin",
+    title: pair("数组与列表", "Arrays and lists"),
+    topics: pair("Array[T, N] · List[T]"),
+    body: pair(
+      '`Array[T, N]` 包含 `N` 个 `T` 类型的元素。长度是数组类型的一部分。\n`List[T]` 的长度可以改变。`Push` 在末尾追加一个元素。\n`let` 限制变量的重新赋值，仍可通过列表的方法修改内容。',
+      'An `Array[T, N]` contains `N` elements of type `T`. Its length is part of its type.\nA `List[T]` can grow. `Push` appends one element.\n`let` prevents reassignment of the binding. It still permits changes through the list’s methods.'
+    ),
+    docs: [
+      guide("language-basics/collections", "数组与列表", "Arrays and lists"),
+      guide("language-basics/bindings", "绑定", "Bindings")
+    ],
+    code: `pub fun Main() {
+    let a: Array[I64, 3] = [1, 2, 3]
+    let xs: List[I64] = [1, 2, 3]
+    xs.Push(4)
+
+    Println("\${a.Len()}, \${xs.Len()}")
+    Println("\${a[0]}, \${xs[3]}")
 }`
   },
   {
-    id: "ex-collections",
-    level: "beginner",
-    exercise: true,
-    chapter: { zh: "3. 函数与集合", en: "3. Functions & Collections" },
-    file: "ex_collections.lin",
-    title: { zh: "练习：统计单词频次", en: "Exercise: Word Count" },
-    body: {
-      zh: `<p>补全 <code>CountWords(words: Slice[String]) -> Map[String, I64]</code>，统计切片中每个字符串出现的次数。</p>`,
-      en: `<p>Complete <code>CountWords(words: Slice[String]) -> Map[String, I64]</code> to count occurrences of each word in the slice.</p>`
-    },
-    hint: {
-      zh: "创建 <code>let counts: Map[String, I64] = [:]</code>，遍历 <code>words</code> 时用 <code>counts.Set(w, counts.GetOr(w, 0) + 1)</code> 更新计数。",
-      en: "Create <code>let counts: Map[String, I64] = [:]</code> and update with <code>counts.Set(w, counts.GetOr(w, 0) + 1)</code>."
-    },
-    code: `fun CountWords(words: Slice[String]) -> Map[String, I64] {
-    let counts: Map[String, I64] = [:]
-    // TODO: 遍历 words 并累加计数
-    counts
-}
+    id: "lists-slices",
+    chapter: data,
+    file: "slice.lin",
+    previousIds: ["view-copy"],
+    title: pair("切片", "Slices"),
+    topics: pair("AsSlice · ToList"),
+    body: pair(
+      '`Slice[T]` 是一段连续元素的只读视图。`AsSlice()` 共享原有存储。\n`[1..3]` 选取下标 1 和 2 的元素。`ToList()` 将这些元素复制到新列表。\n修改 `xs[1]` 后，`s[0]` 变为 `9`，`copy[0]` 仍为 `2`。',
+      'A `Slice[T]` is a read-only view of contiguous elements. `AsSlice()` shares the original storage.\n`[1..3]` selects indices 1 and 2. `ToList()` copies those elements into a new list.\nAfter the assignment to `xs[1]`, `s[0]` is `9` and `copy[0]` is still `2`.'
+    ),
+    docs: [
+      guide("language-basics/collections", "集合", "Collections"),
+      guide("language-basics/views", "切片与副本", "Slices and copies")
+    ],
+    code: `pub fun Main() {
+    let xs = [1, 2, 3]
+    let s = xs.AsSlice()[1..3]
+    let copy = s.ToList()
 
-pub fun Main() -> I64 {
-    let words = ["lin", "go", "lin", "rust", "lin", "go"]
-    let m = CountWords(words.AsSlice())
-    if m.GetOr("lin", 0) != 3 { Println("FAIL: lin count"); return 1 }
-    if m.GetOr("go", 0) != 2 { Println("FAIL: go count"); return 1 }
-    if m.GetOr("rust", 0) != 1 { Println("FAIL: rust count"); return 1 }
-    Println("Word count passed!")
-    0
-}`,
-    solution: `fun CountWords(words: Slice[String]) -> Map[String, I64] {
-    let counts: Map[String, I64] = [:]
-    for w in words {
-        counts.Set(w, counts.GetOr(w, 0) + 1)
-    }
-    counts
-}
-
-pub fun Main() -> I64 {
-    let words = ["lin", "go", "lin", "rust", "lin", "go"]
-    let m = CountWords(words.AsSlice())
-    if m.GetOr("lin", 0) != 3 { Println("FAIL: lin count"); return 1 }
-    if m.GetOr("go", 0) != 2 { Println("FAIL: go count"); return 1 }
-    if m.GetOr("rust", 0) != 1 { Println("FAIL: rust count"); return 1 }
-    Println("Word count passed!")
-    0
+    xs[1] = 9
+    Println("\${s[0]}, \${copy[0]}")
 }`
   },
+  {
+    id: "maps-sets",
+    chapter: data,
+    file: "map.lin",
+    title: pair("映射与集合", "Maps and sets"),
+    topics: pair("Map[K, V] · Set[T]"),
+    body: pair(
+      '`Map[K, V]` 将键映射到值。`Set` 写入或更新一项，`GetOr` 在键不存在时返回默认值。`for k, v in m` 遍历键值对。\n`Set[T]` 存储互不重复的元素。添加相同的元素不会增加集合长度。',
+      'A `Map[K, V]` maps keys to values. `Set` inserts or updates an entry. `GetOr` returns a default for a missing key. `for k, v in m` iterates over key-value pairs.\nA `Set[T]` stores distinct elements. Adding an existing element leaves its size unchanged.'
+    ),
+    docs: [
+      guide("language-basics/collections", "映射与集合", "Maps and sets")
+    ],
+    code: `pub fun Main() {
+    let m = ["a": 1, "b": 2]
+    m.Set("a", 3)
+    Println("\${m.GetOr("a", 0)}, \${m.GetOr("c", 0)}")
 
-  // ============================================================
-  // 初级篇 · 4. 类型、方法与错误
-  // ============================================================
+    let s: Set[I64] = [1, 2, 2]
+    s.Add(2)
+    Println("\${s.Len()}")
+}`
+  },
   {
     id: "structs-methods",
-    level: "beginner",
-    chapter: { zh: "4. 类型、方法与错误", en: "4. Types, Methods & Errors" },
-    file: "structs.lin",
-    title: { zh: "struct 与 def 方法", en: "Structs & Methods" },
-    body: {
-      zh: `<p>Lin 把数据与行为分开定义：<code>struct</code> 只放字段（默认私有，<code>pub</code> 对外），<code>def TypeName { ... }</code> 放构造函数与方法。</p>
-<p>方法接收者写 <code>self</code>（只读）或 <code>var self</code>（原地修改）。值类型和 <code>^Type</code> 托管引用都可以直接调用。</p>`,
-      en: `<p>Lin separates data from behavior: <code>struct</code> holds fields, and <code>def TypeName { ... }</code> defines constructors and methods.</p>
-<p>Receivers use <code>self</code> (read-only) or <code>var self</code> (mutating).</p>`
-    },
+    chapter: data,
+    file: "counter.lin",
+    previousIds: ["field-defaults"],
+    title: pair("结构体与方法", "Structs and methods"),
+    topics: pair("struct · def · var self"),
+    body: pair(
+      '`struct` 声明结构体。构造时省略的字段使用声明中的默认值。\n`def` 为类型定义方法。`self` 表示接收者，`var self` 允许方法修改接收者。',
+      '`struct` declares a structure. Omitted fields take their declared defaults.\nA `def` block defines methods on a type. `self` is the receiver. A method with `var self` can modify it.'
+    ),
+    docs: [
+      guide("types-errors/structs-methods", "结构体与方法", "Structs and methods"),
+      guide("types-errors/fields", "字段默认值", "Field defaults")
+    ],
     code: `struct Counter {
-    pub label: String
-    pub value: I64 = 0
+    n: I64 = 0
 }
 
 def Counter {
-    pub fun New(label: String) -> Counter {
-        Counter{ label: label }
-    }
-
-    pub fun Inc(var self, delta: I64) {
-        self.value += delta
-    }
-
-    pub fun Summary(self) -> String {
-        "\${self.label}: \${self.value}"
-    }
+    fun Inc(var self) { self.n += 1 }
+    fun Value(self) -> I64 { self.n }
 }
 
-pub fun Main() -> I64 {
-    var c = Counter.New("hits")
-    c.Inc(3)
-    c.Inc(4)
-    Println(c.Summary())
-    0
+pub fun Main() {
+    var c = Counter{}
+    c.Inc()
+    Println("\${c.Value()}")
 }`
   },
   {
-    id: "value-vs-box",
-    level: "beginner",
-    chapter: { zh: "4. 类型、方法与错误", en: "4. Types, Methods & Errors" },
-    file: "value_vs_box.lin",
-    title: { zh: "值语义 vs box 堆引用", en: "Value Semantics vs box" },
-    body: {
-      zh: `<p><code>struct</code> 默认是<strong>值语义</strong>：赋值会拷贝一份独立数据。需要共享可变状态或递归数据结构（如链表节点）时，用 <code>box</code> 在托管堆上分配并得到 <code>^T</code> 引用。</p>`,
-      en: `<p>Structs have <strong>value semantics</strong> by default — assignment copies them. Use <code>box</code> to allocate on the managed heap and get a shared <code>^T</code> reference (also useful for recursive types).</p>`
-    },
-    code: `struct Point {
-    pub x: I64
-    pub y: I64
+    id: "anon-structs",
+    chapter: data,
+    file: "divmod.lin",
+    title: pair("匿名结构与解构", "Anonymous structs and destructuring"),
+    topics: pair("struct(T, U) · .(x, y)"),
+    body: pair(
+      '函数可以用匿名结构返回多个值。`struct(I64, I64)` 按位置声明两个字段。\n`.(q, r)` 按位置构造值。在 `let` 左侧，同样的写法将字段分别绑定到 `q` 和 `r`。',
+      'A function can return multiple values in an anonymous struct. `struct(I64, I64)` declares two positional fields.\n`.(q, r)` constructs a value by position. On the left of `let`, the same syntax binds each field to a name.'
+    ),
+    docs: [
+      guide("types-errors/structs-methods", "匿名结构", "Anonymous structs"),
+      guide("language-basics/bindings", "解构", "Destructuring")
+    ],
+    code: `fun DivMod(a: I64, b: I64) -> struct(I64, I64) {
+    .(a / b, a % b)
 }
 
-pub fun Main() -> I64 {
-    var p1 = Point{ x: 1; y: 2 }
-    var p2 = p1
-    p2.x = 99
-    Println("value: p1.x=\${p1.x}, p2.x=\${p2.x}")
-
-    let r1: ^Point = box Point{ x: 1; y: 2 }
-    let r2 = r1
-    r2.x = 99
-    Println("boxed: r1.x=\${r1.x}, r2.x=\${r2.x}")
-    0
+pub fun Main() {
+    let .(q, r) = DivMod(17, 5)
+    Println("\${q}, \${r}")
 }`
   },
   {
     id: "enums",
-    level: "beginner",
-    chapter: { zh: "4. 类型、方法与错误", en: "4. Types, Methods & Errors" },
-    file: "enums.lin",
-    title: { zh: "枚举 enum（带载荷与底层整数）", en: "Enums (Payloads & Int-Backed)" },
-    body: {
-      zh: `<p>Lin 的 <code>enum</code> 有两种常用形态：</p>
-<ul>
-<li><strong>带载荷代数枚举</strong>：支持无载荷变体（<code>Point</code>）、位置载荷（<code>Square(I64)</code>）与具名载荷（<code>Rect { w: I64; h: I64 }</code>），构造和匹配时可用简写 <code>.Variant(...)</code>；</li>
-<li><strong>底层整数枚举</strong>：写成 <code>enum(I32) HttpStatus { Ok = 200; NotFound = 404 }</code>（底层类型须为 64 位及以内整数）。用 <code>as I32</code> 读取底层整数，用自动生成的 <code>FromRaw(n)</code> 安全还原为 <code>?HttpStatus</code>。</li>
-</ul>`,
-      en: `<p>Lin's <code>enum</code> comes in two forms:</p>
-<ul>
-<li><strong>Algebraic enums with payloads</strong>: unit variants (<code>Point</code>), positional payloads (<code>Square(I64)</code>), and named-field payloads (<code>Rect { w: I64; h: I64 }</code>), using shorthand <code>.Variant(...)</code>;</li>
-<li><strong>Integer-backed enums</strong>: <code>enum(I32) HttpStatus { Ok = 200; NotFound = 404 }</code> (up to 64-bit integer). Read the raw value via <code>as I32</code>, and convert safely with the generated <code>FromRaw(n) -> ?HttpStatus</code>.</li>
-</ul>`
-    },
-    code: `enum Shape {
-    Square(I64)
-    Rect { w: I64; h: I64 }
-    Point
-}
-
-enum(I32) HttpStatus {
-    Ok = 200
-    NotFound = 404
-}
+    chapter: data,
+    file: "enum.lin",
+    previousIds: ["match-basics"],
+    title: pair("枚举与模式匹配", "Enums and pattern matching"),
+    topics: pair("enum · match"),
+    body: pair(
+      '`enum` 的每个变体都可以携带不同类型或数量的值。\n`match` 按顺序匹配变体并绑定其中的值。分支必须覆盖所有可能的情况。\n已知枚举类型时，`Shape.Rect(3, 4)` 可以简写为 `.Rect(3, 4)`。',
+      'Variants of an `enum` may carry values of different types and arities.\n`match` tries patterns in order and binds the values they contain. The arms must cover every case.\nWhen the enum type is known, `.Rect(3, 4)` is short for `Shape.Rect(3, 4)`.'
+    ),
+    docs: [
+      guide("types-errors/enums-match", "枚举与匹配", "Enums and match"),
+      guide("types-errors/patterns", "模式与守卫", "Patterns and guards")
+    ],
+    code: `enum Shape { Point; Square(I64); Rect(I64, I64) }
 
 fun Area(s: Shape) -> I64 {
     match s {
-        .Square(a) => a * a
-        .Rect { w; h } => w * h
         .Point => 0
+        .Square(x) => x * x
+        .Rect(w, h) => w * h
     }
 }
 
-pub fun Main() -> I64 {
-    let total = Area(.Square(4)) + Area(.Rect{ w: 3; h: 5 }) + Area(.Point)
-    Println("total area = \${total}")
-
-    let st: HttpStatus = .NotFound
-    Println("status code = \${st as I32}")
-    if let .Some(parsed) = HttpStatus.FromRaw(200i32) {
-        Println("from raw ok? \${parsed == .Ok}")
+pub fun Main() {
+    Println("\${Area(.Rect(3, 4))}")
+}`
+  },
+  {
+    id: "ex-collections",
+    chapter: data,
+    file: "count.lin",
+    title: pair("频次统计", "Frequency counts"),
+    topics: pair("Slice · Map"),
+    body: pair(
+      '实现 `Counts`，返回切片中每个整数的出现次数。\n空切片对应空映射。',
+      'Implement `Counts` to map each integer in a slice to its number of occurrences.\nAn empty slice produces an empty map.'
+    ),
+    hint: pair(
+      '`m.GetOr(x, 0)` 读出已有次数。用 `m.Set` 写回加一后的值。',
+      'Read the current count with `m.GetOr(x, 0)` and write back the incremented count with `m.Set`.'
+    ),
+    docs: [
+      guide("language-basics/collections", "映射与集合", "Maps and sets"),
+      guide("language-basics/loops", "遍历", "Iteration")
+    ],
+    ...exercise(
+      `fun Counts(xs: Slice[I64]) -> Map[I64, I64] {
+    let m: Map[I64, I64] = [:]
+    // TODO
+    m
+}`,
+      `fun Counts(xs: Slice[I64]) -> Map[I64, I64] {
+    let m: Map[I64, I64] = [:]
+    for x in xs {
+        m.Set(x, m.GetOr(x, 0) + 1)
     }
-    0
+    m
+}`,
+      `pub fun Main() -> I64 {
+    let m = Counts([2, 3, 2])
+    let a = m.GetOr(2, 0)
+    let b = m.GetOr(3, 0)
+    Println("2: \${a}, 3: \${b}")
+    if Counts([]).Len() != 0 { return 1 }
+    if a == 2 && b == 1 && m.Len() == 2 { 0 } else { 1 }
+}`
+    )
+  },
+
+  // Optionals and errors
+  {
+    id: "sequence-patterns",
+    chapter: errors,
+    file: "patterns.lin",
+    previousIds: ["pattern-guards", "ex-header"],
+    title: pair("序列模式与守卫", "Sequence patterns and guards"),
+    topics: pair("...rest · if"),
+    body: pair(
+      '`[]` 只匹配空序列。`[x, ...rest]` 匹配至少一个元素，`x` 是首元素，`rest` 是剩余部分。\n模式后的 `if` 称为守卫。模式匹配成功后才检查守卫。条件为假时继续尝试下一分支。',
+      '`[]` matches only an empty sequence. `[x, ...rest]` matches a nonempty sequence, binding the first element to `x` and the remainder to `rest`.\nAn `if` after a pattern is a guard. It runs only when the pattern matches. If the guard is false, `match` tries the next arm.'
+    ),
+    docs: [
+      guide("types-errors/patterns", "模式与守卫", "Patterns and guards")
+    ],
+    code: `fun Describe(xs: Slice[I64]) -> String {
+    match xs {
+        [] => "empty"
+        [x, ...] if x < 0 => "negative head"
+        [x, ...rest] => "\${x} and \${rest.Len()} more"
+    }
+}
+
+pub fun Main() {
+    Println(Describe([]))
+    Println(Describe([-1]))
+    Println(Describe([2, 3, 4]))
 }`
   },
   {
     id: "option",
-    level: "beginner",
-    chapter: { zh: "4. 类型、方法与错误", en: "4. Types, Methods & Errors" },
+    chapter: errors,
     file: "option.lin",
-    title: { zh: "空值安全 ?T、?. 与 ?[i]", en: "Null Safety (?T, ?. & ?[i])" },
-    body: {
-      zh: `<p>Lin 没有隐式 <code>null</code>。可能缺失的值必须写成 <code>?T</code>（<code>Option[T]</code> 的简写），通过 <code>??</code> 默认值、<code>if let .Some(v)</code> 或 <code>match</code> 安全解包。</p>
-<p>对可选值还可以使用 <strong>可选链</strong> <code>user?.nickname</code> 和 <strong>可选下标</strong> <code>items?[0]</code>：遇到 <code>.None</code> 自动短路返回 <code>.None</code>。</p>`,
-      en: `<p>Lin has no implicit <code>null</code>. Optional values are typed <code>?T</code> (shorthand for <code>Option[T]</code>) and unwrapped via <code>??</code>, <code>if let .Some(v)</code>, or <code>match</code>.</p>
-<p>Use optional chaining <code>user?.nickname</code> and optional indexing <code>items?[0]</code> to short-circuit on <code>.None</code>.</p>`
-    },
-    docs: [["core.prelude::Option", "docs/core.prelude.Option.html"]],
-    code: `struct Profile {
-    pub nickname: ?String
-    pub tags: ?List[String]
+    title: pair("可选值", "Optional values"),
+    topics: pair("?T · ?. · ??"),
+    body: pair(
+      '`?T` 是 `Option[T]` 的简写。它的值是 `.Some(x)` 或 `.None`。\n`s?.Len()` 只在 `s` 有值时调用 `Len()`，结果的类型是 `?I64`。\n`??` 取出可选值。只有左侧为 `.None` 时才计算右侧的默认值。',
+      '`?T` is short for `Option[T]`. Its values are `.Some(x)` and `.None`.\n`s?.Len()` calls `Len()` only when `s` holds a string. The result has type `?I64`.\n`??` unwraps the value. It evaluates the default on the right only if the left side is `.None`.'
+    ),
+    docs: [
+      guide("types-errors/nullable", "可选值", "Optional values"),
+      guide("types-errors/propagation", "可选访问", "Optional access")
+    ],
+    code: `fun Len(s: ?String) -> I64 {
+    s?.Len() ?? 0
 }
 
-fun DisplayName(u: ?Profile) -> String {
-    u?.nickname ?? "anonymous"
-}
-
-pub fun Main() -> I64 {
-    let a: ?Profile = .Some(Profile{ nickname: .Some("MoGu"); tags: .Some(["lin", "wasm"]) })
-    let b: ?Profile = .None
-    Println("a=\${DisplayName(a)}, b=\${DisplayName(b)}")
-    let firstTag = a?.tags?[0] ?? "none"
-    Println("firstTag=\${firstTag}")
-    if let .Some(p) = a {
-        if let .Some(nick) = p.nickname {
-            Println("greeting: \${nick}")
-        }
-    }
-    0
+pub fun Main() {
+    Println("\${Len(.Some("abc"))}")
+    Println("\${Len(.None)}")
 }`
   },
   {
-    id: "type-alias",
-    level: "beginner",
-    chapter: { zh: "4. 类型、方法与错误", en: "4. Types, Methods & Errors" },
-    file: "type_alias.lin",
-    title: { zh: "透明类型别名 type", en: "Type Aliases" },
-    body: {
-      zh: `<p>使用 <code>type Alias = Target</code> 为复杂类型（如函数签名、集合或业务 ID）起清晰别名。Lin 的类型别名是<strong>透明的</strong>，与原类型完全等价，零运行时开销。</p>`,
-      en: `<p>Use <code>type Alias = Target</code> to give clear names to IDs, collections, or function types. Aliases are <strong>transparent</strong> and identical to the underlying type.</p>`
-    },
-    code: `type UserId = I64
-type Predicate = (I64) -> Bool
+    id: "maybe-try",
+    chapter: errors,
+    file: "parse.lin",
+    previousIds: ["std-strings"],
+    title: pair("用 try 传播空值", "Propagating absence with try"),
+    topics: pair("try · ?T"),
+    body: pair(
+      '导入 `std.strings` 后可用 `I64.Parse` 将字符串解析为 `?I64`。解析失败时返回 `.None`。\n`try` 从 `.Some(n)` 中取出 `n`。遇到 `.None` 时，当前函数立即返回 `.None`。\n`if let` 只在给定模式匹配时执行分支。',
+      'Import `std.strings` to use `I64.Parse`. It returns a `?I64`, with `.None` indicating a failed parse.\n`try` extracts `n` from `.Some(n)`. On `.None`, the enclosing function immediately returns `.None`.\n`if let` executes its branch only when the pattern matches.'
+    ),
+    docs: [
+      guide("types-errors/propagation", "空值传播", "Propagation"),
+      guide("libraries/text", "字符串处理", "String operations")
+    ],
+    code: `import std.strings
 
-fun CountMatch(xs: Slice[I64], pred: Predicate) -> I64 {
-    var n = 0
-    for x in xs {
-        if pred(x) {
-            n += 1
-        }
-    }
-    n
+fun Sum(a: String, b: String) -> ?I64 {
+    let x = try I64.Parse(a.Trim())
+    let y = try I64.Parse(b.Trim())
+    .Some(x + y)
 }
 
-pub fun Main() -> I64 {
-    let id: UserId = 42
-    let hits = CountMatch([1, 4, 7, 10].AsSlice(), (x) => x >= 4)
-    Println("user=\${id}, hits=\${hits}")
-    0
+pub fun Main() {
+    if let .Some(n) = Sum(" 2 ", "3") {
+        Println("\${n}")
+    }
+    Println("\${Sum("2", "?") ?? -1}")
 }`
   },
   {
     id: "result-try",
-    level: "beginner",
-    chapter: { zh: "4. 类型、方法与错误", en: "4. Types, Methods & Errors" },
-    file: "result_try.lin",
-    title: { zh: "显式错误流 T ! E 与 try", en: "Results (T ! E) & try" },
-    body: {
-      zh: `<p>可恢复错误使用 <code>Result[T, E]</code>，简写为 <code>T ! E</code>。在同样返回 <code>Result</code> 的函数里，用 <code>try expr</code> 自动解包 <code>.Ok(v)</code>，遇到 <code>.Err(e)</code> 则立即向上层返回。</p>`,
-      en: `<p>Recoverable errors use <code>Result[T, E]</code> (shorthand <code>T ! E</code>). Prefix a fallible call with <code>try</code> to unwrap <code>.Ok(v)</code> or return <code>.Err(e)</code> early.</p>`
-    },
-    docs: [["core.prelude::Result", "docs/core.prelude.Result.html"]],
-    code: `fun SafeDiv(a: I64, b: I64) -> I64 ! String {
-    if b == 0 {
-        return .Err("division by zero")
-    }
+    chapter: errors,
+    file: "result.lin",
+    title: pair("结果与错误", "Results and errors"),
+    topics: pair("T ! E · .Ok · .Err"),
+    body: pair(
+      '`T ! E` 是 `Result[T, E]` 的简写。成功时返回 `.Ok(value)`，失败时返回 `.Err(error)`。\n`match` 可以分别取出成功值和错误。这里成功值的类型是 `I64`，错误的类型是 `String`。',
+      '`T ! E` is short for `Result[T, E]`. A function returns `.Ok(value)` on success and `.Err(error)` on failure.\n`match` binds the value or the error. Here the value has type `I64` and the error has type `String`.'
+    ),
+    docs: [
+      guide("types-errors/error-handling", "结果与错误", "Results and errors"),
+      guide("types-errors/propagation", "错误传播", "Error propagation")
+    ],
+    code: `fun Div(a: I64, b: I64) -> I64 ! String {
+    if b == 0 { return .Err("division by zero") }
     .Ok(a / b)
 }
 
-fun Compute(a: I64, b: I64) -> I64 ! String {
-    let q = try SafeDiv(a, b)
-    .Ok(q + 10)
-}
-
-pub fun Main() -> I64 {
-    for d in [4, 0] {
-        match Compute(20, d) {
-            .Ok(v) => Println("20/\${d}+10 = \${v}")
-            .Err(e) => Println("error: \${e}")
+pub fun Main() {
+    for b in [2, 0] {
+        match Div(6, b) {
+            .Ok(n) => Println("\${n}")
+            .Err(e) => Println(e)
         }
     }
-    0
 }`
   },
   {
-    id: "ex-types",
-    level: "beginner",
-    exercise: true,
-    chapter: { zh: "4. 类型、方法与错误", en: "4. Types, Methods & Errors" },
-    file: "ex_types.lin",
-    title: { zh: "练习：解析并校验端口", en: "Exercise: Parse Port" },
-    body: {
-      zh: `<p>结合 <code>Result</code>、<code>std.strings</code> 的 <code>I64.Parse</code> 和 <code>Option</code>，补全 <code>ParsePort(raw: String) -> I64 ! String</code>：</p>
-<ul>
-<li>非数字字符串返回 <code>.Err("invalid number")</code>；</li>
-<li>端口不在 <code>1..65535</code> 范围内返回 <code>.Err("out of range")</code>；</li>
-<li>合法时返回 <code>.Ok(port)</code>。</li>
-</ul>`,
-      en: `<p>Complete <code>ParsePort(raw: String) -> I64 ! String</code> using <code>I64.Parse</code> from <code>std.strings</code>: return <code>.Err("invalid number")</code> for non-integers, <code>.Err("out of range")</code> outside <code>1..65535</code>, and <code>.Ok(port)</code> otherwise.</p>`
-    },
-    hint: {
-      zh: "用 <code>match I64.Parse(raw) { .Some(p) => ..., .None => return .Err(\"invalid number\") }</code>。",
-      en: "Use <code>match I64.Parse(raw)</code> to extract the number, then check <code>p &lt; 1 || p &gt; 65535</code>."
-    },
-    code: `import std.strings
+    id: "typed-errors",
+    chapter: errors,
+    file: "errors.lin",
+    title: pair("错误类型与传播", "Error types and propagation"),
+    topics: pair("enum · try · .Err"),
+    body: pair(
+      '错误类型可以是枚举。`.Negative(n)` 保留了出错的参数。\n对 `T ! E` 使用 `try` 时，`.Ok(x)` 产生 `x`，`.Err(e)` 使当前函数提前返回该错误。两个函数的错误类型必须相同。',
+      'An enum can serve as the error type. `.Negative(n)` retains the offending argument.\nOn a `T ! E`, `try` extracts `x` from `.Ok(x)` or returns `.Err(e)` from the enclosing function. The two functions must have the same error type.'
+    ),
+    docs: [
+      guide("types-errors/error-handling", "错误类型", "Error types"),
+      guide("types-errors/propagation", "错误传播", "Error propagation")
+    ],
+    code: `enum Error { Negative(I64) }
 
-fun ParsePort(raw: String) -> I64 ! String {
-    // TODO: 使用 I64.Parse(raw) 解析并校验范围 1..65535
-    .Err("todo")
+fun Check(n: I64) -> I64 ! Error {
+    if n < 0 { .Err(.Negative(n)) } else { .Ok(n) }
 }
 
-pub fun Main() -> I64 {
-    if ParsePort("8080") != .Ok(8080) { Println("FAIL: 8080"); return 1 }
-    if ParsePort("abc") != .Err("invalid number") { Println("FAIL: abc"); return 1 }
-    if ParsePort("70000") != .Err("out of range") { Println("FAIL: 70000"); return 1 }
-    if ParsePort("0") != .Err("out of range") { Println("FAIL: 0"); return 1 }
-    Println("Port validation passed!")
-    0
-}`,
-    solution: `import std.strings
+fun Double(n: I64) -> I64 ! Error {
+    .Ok(2 * (try Check(n)))
+}
 
-fun ParsePort(raw: String) -> I64 ! String {
-    let p = match I64.Parse(raw) {
-        .Some(v) => v
-        .None => return .Err("invalid number")
+pub fun Main() {
+    match Double(-3) {
+        .Ok(x) => Println("\${x}")
+        .Err(.Negative(n)) => Println("negative: \${n}")
     }
-    if p < 1 || p > 65535 {
-        return .Err("out of range")
-    }
-    .Ok(p)
-}
-
-pub fun Main() -> I64 {
-    if ParsePort("8080") != .Ok(8080) { Println("FAIL: 8080"); return 1 }
-    if ParsePort("abc") != .Err("invalid number") { Println("FAIL: abc"); return 1 }
-    if ParsePort("70000") != .Err("out of range") { Println("FAIL: 70000"); return 1 }
-    if ParsePort("0") != .Err("out of range") { Println("FAIL: 0"); return 1 }
-    Println("Port validation passed!")
-    0
-}`
-  },
-  {
-    id: "beginner-complete",
-    level: "beginner",
-    milestone: true,
-    chapter: { zh: "初级篇 · 结业", en: "Beginner · Complete" },
-    title: { zh: "恭喜完成初级篇！", en: "Beginner Track Complete!" },
-    subtitle: {
-      zh: "你已经掌握了 Lin 的核心语法与日常编程范式，可以顺畅编写结构清晰、错误处理显式的 Lin 程序了。",
-      en: "You've mastered Lin's core syntax and everyday idioms—ready to write clean programs with explicit error handling."
-    },
-    highlights: {
-      zh: [
-        "变量绑定、数值类型、字符串插值与原始字符串 #\"...\"#",
-        "表达式化的 if / match 分支、范围与带标签循环",
-        "函数、可变参数、Array / List / Map / Set 与匿名结构",
-        "struct、enum、方法定义、Option（?. / ??）与 T ! E / try"
-      ],
-      en: [
-        "Bindings, numeric types, string interpolation & raw #\"...\"# strings",
-        "Expression-based if / match, ranges & labeled loops",
-        "Functions, variadic params, collections & anonymous structs",
-        "Structs, enums, methods, Option (?. / ??) & T ! E / try"
-      ]
-    },
-    code: ""
-  },
-
-  // ============================================================
-  // 高级篇 · 5. 泛型、Trait 与闭包
-  // ============================================================
-  {
-    id: "generics",
-    level: "advanced",
-    chapter: { zh: "5. 泛型、Trait 与闭包", en: "5. Generics, Traits & Closures" },
-    file: "generics.lin",
-    title: { zh: "泛型函数与泛型结构体", en: "Generics" },
-    body: {
-      zh: `<p>泛型参数放在方括号 <code>[T]</code> 中。编译器会按实际调用类型进行<strong>单态化</strong>（泛型固有方法按调用点懒单态化），既零运行时开销又保持编译迅速。</p>`,
-      en: `<p>Type parameters go in square brackets <code>[T]</code>. Lin monomorphizes generic types and lazily instantiates inherent generic methods per call site for zero runtime overhead.</p>`
-    },
-    code: `struct Pair[A, B] {
-    pub first: A
-    pub second: B
-}
-
-fun Swap[A, B](p: Pair[A, B]) -> Pair[B, A] {
-    Pair[B, A]{ first: p.second; second: p.first }
-}
-
-pub fun Main() -> I64 {
-    let p = Pair[String, I64]{ first: "age"; second: 20 }
-    let s = Swap(p)
-    Println("\${s.first} -> \${s.second}")
-    0
-}`
-  },
-  {
-    id: "traits-impl",
-    level: "advanced",
-    chapter: { zh: "5. 泛型、Trait 与闭包", en: "5. Generics, Traits & Closures" },
-    file: "traits.lin",
-    title: { zh: "trait 与 where 约束", en: "Traits & where Bounds" },
-    body: {
-      zh: `<p><code>trait</code> 定义共享行为接口。为类型实现 trait 的语法是 <strong><code>def TypeName: TraitName { ... }</code></strong>（不需要也不使用 <code>for</code>）。</p>
-<p>在泛型函数上用 <code>where T: TraitName</code> 添加静态约束。</p>`,
-      en: `<p>A <code>trait</code> declares shared behavior. Implement it for a type with <strong><code>def TypeName: TraitName { ... }</code></strong>, and constrain generics with <code>where T: TraitName</code>.</p>`
-    },
-    code: `trait Display {
-    fun Show(self) -> String
-}
-
-struct Book { pub title: String; pub pages: I64 }
-struct Movie { pub title: String; pub mins: I64 }
-
-def Book: Display {
-    pub fun Show(self) -> String { "Book: \${self.title} (\${self.pages}p)" }
-}
-
-def Movie: Display {
-    pub fun Show(self) -> String { "Movie: \${self.title} (\${self.mins}m)" }
-}
-
-fun PrintCard[T](item: T) where T: Display {
-    Println("[card] " + item.Show())
-}
-
-pub fun Main() -> I64 {
-    PrintCard(Book{ title: "Lin Guide"; pages: 120 })
-    PrintCard(Movie{ title: "Inception"; mins: 148 })
-    0
-}`
-  },
-  {
-    id: "operator-traits",
-    level: "advanced",
-    chapter: { zh: "5. 泛型、Trait 与闭包", en: "5. Generics, Traits & Closures" },
-    file: "operator_traits.lin",
-    title: { zh: "运算符 Trait 重载", en: "Operator Traits" },
-    body: {
-      zh: `<p>Lin 通过内置零泛参 Trait 开放运算符重载：<code>Eq</code>（<code>==</code>/<code>!=</code>）、<code>Ord</code>（<code>&lt;</code>/<code>&gt;</code>）、<code>Add</code>/<code>Sub</code>/<code>Mul</code>/<code>Div</code>/<code>Rem</code>、<code>Neg</code> 与位运算 Trait。</p>
-<p>实现 <code>Add</code> 后，复合赋值 <code>+=</code> 也会自动可用；多个 Trait 可写在同一个 <code>def Type: T1, T2</code> 块中。</p>`,
-      en: `<p>Lin overloads operators via built-in traits: <code>Eq</code>, <code>Ord</code>, <code>Add</code>/<code>Sub</code>/<code>Mul</code>/<code>Div</code>/<code>Rem</code>, <code>Neg</code>, and bitwise traits.</p>
-<p>Implementing <code>Add</code> automatically enables <code>+=</code>. Multiple traits can share one <code>def Type: T1, T2</code> block.</p>`
-    },
-    docs: [["core.prelude::Add", "docs/core.prelude.Add.html"], ["core.prelude::Eq", "docs/core.prelude.Eq.html"]],
-    code: `struct Vec2 {
-    pub x: I64
-    pub y: I64
-}
-
-def Vec2: Add, Eq {
-    pub fun Add(self, other: Vec2) -> Vec2 {
-        Vec2{ x: self.x + other.x; y: self.y + other.y }
-    }
-
-    pub fun Eq(self, other: Vec2) -> Bool {
-        self.x == other.x && self.y == other.y
-    }
-}
-
-pub fun Main() -> I64 {
-    var a = Vec2{ x: 1; y: 2 }
-    let b = Vec2{ x: 3; y: 4 }
-    a += b
-    let expected = Vec2{ x: 4; y: 6 }
-    Println("a=(\${a.x}, \${a.y}), eq=\${a == expected}")
-    0
-}`
-  },
-  {
-    id: "dyn-trait",
-    level: "advanced",
-    chapter: { zh: "5. 泛型、Trait 与闭包", en: "5. Generics, Traits & Closures" },
-    file: "dyn_trait.lin",
-    title: { zh: "dyn Trait 动态分发", en: "Dynamic Dispatch (dyn)" },
-    body: {
-      zh: `<p>当同一个集合需要存放实现同一 trait 的不同具体类型时，可以使用 <code>dyn Trait</code> 进行运行时动态分发。</p>`,
-      en: `<p>When a single collection must hold different concrete types implementing the same trait, use <code>dyn Trait</code> for runtime polymorphic dispatch.</p>`
-    },
-    code: `trait Speak {
-    fun Say(self) -> String
-}
-
-struct Cat {}
-struct Dog {}
-
-def Cat: Speak { pub fun Say(self) -> String { "meow" } }
-def Dog: Speak { pub fun Say(self) -> String { "woof" } }
-
-pub fun Main() -> I64 {
-    let pets: List[dyn Speak] = [Cat{}, Dog{}]
-    for pet in pets {
-        Println(pet.Say())
-    }
-    0
-}`
-  },
-  {
-    id: "closures",
-    level: "advanced",
-    chapter: { zh: "5. 泛型、Trait 与闭包", en: "5. Generics, Traits & Closures" },
-    file: "closures.lin",
-    title: { zh: "闭包、高阶函数与尾随 Lambda", en: "Closures & Trailing Lambdas" },
-    body: {
-      zh: `<p>Lin 的闭包语法非常简洁：单参数可省略括号写成 <code>x => expr</code>，0 参数写 <code>=> expr</code>，多参数或带类型标注写 <code>(x: I64, y: I64) => expr</code>，函数类型写作 <code>(I64) -> I64</code>。</p>
-<p>当闭包是函数调用的最后一个实参时，可以写成<strong>尾随 Lambda</strong>（Trailing Lambda）：紧跟调用后的 <code>{ ... }</code>（唯一实参时连空 <code>()</code> 也可省略，且必须包含 <code>=></code>）。</p>`,
-      en: `<p>Closures are concise: omit parens for a single parameter (<code>x => expr</code>), write <code>=> expr</code> for zero parameters, or <code>(x: I64, y: I64) => expr</code> for multiple/typed parameters. Function types are written <code>(I64) -> I64</code>.</p>
-<p>When a closure is the last argument, write it as a <strong>trailing lambda</strong> <code>{ ... }</code> after the call (always with <code>=></code>; empty <code>()</code> can be omitted when it is the sole argument).</p>`
-    },
-    code: `fun MakeAdder(base: I64) -> (I64) -> I64 {
-    x => x + base
-}
-
-fun Apply(nums: Slice[I64], f: (I64) -> I64) -> List[I64] {
-    let out: List[I64] = []
-    for n in nums {
-        out.Push(f(n))
-    }
-    out
-}
-
-fun RunOnce(action: () -> Unit) {
-    action()
-}
-
-pub fun Main() -> I64 {
-    let add10 = MakeAdder(10)
-    let res = Apply([1, 2, 3].AsSlice()) { x => add10(x) * 2 }
-    for v in res {
-        Println("\${v}")
-    }
-    RunOnce { => Println("trailing lambda!") }
-    0
-}`
-  },
-  {
-    id: "derive",
-    level: "advanced",
-    chapter: { zh: "5. 泛型、Trait 与闭包", en: "5. Generics, Traits & Closures" },
-    file: "derive.lin",
-    title: { zh: "@Derive 自动派生", en: "Deriving Traits" },
-    body: {
-      zh: `<p>使用 <code>@Derive(.Ord, .ToString)</code> 可以让编译器为结构体或枚举自动生成标准 trait 实现，减少样板代码（也支持带方括号的列表写法 <code>@Derive([.Ord, .ToString])</code>）。</p>`,
-      en: `<p>Use <code>@Derive(.Ord, .ToString)</code> to automatically generate standard trait implementations for structs and enums (bracketed <code>@Derive([.Ord, .ToString])</code> is also accepted).</p>`
-    },
-    docs: [["core.prelude::DeriveTrait", "docs/core.prelude.DeriveTrait.html"]],
-    code: `@Derive(.Ord, .ToString)
-struct Version {
-    pub major: I64
-    pub minor: I64
-}
-
-pub fun Main() -> I64 {
-    let a = Version{ major: 0; minor: 20 }
-    let b = Version{ major: 0; minor: 21 }
-    Println("a = " + a.ToString())
-    Println("b = " + b.ToString())
-    Println("a < b? \${a < b}")
-    0
-}`
-  },
-  {
-    id: "ex-generics",
-    level: "advanced",
-    exercise: true,
-    chapter: { zh: "5. 泛型、Trait 与闭包", en: "5. Generics, Traits & Closures" },
-    file: "ex_generics.lin",
-    title: { zh: "练习：实现泛型 Filter", en: "Exercise: Generic Filter" },
-    body: {
-      zh: `<p>补全泛型函数 <code>FilterItems[T](xs: Slice[T], pred: (T) -> Bool) -> List[T]</code>，返回所有满足 <code>pred(x)</code> 的元素。</p>`,
-      en: `<p>Complete the generic function <code>FilterItems[T](xs: Slice[T], pred: (T) -> Bool) -> List[T]</code> returning elements matching <code>pred(x)</code>.</p>`
-    },
-    hint: {
-      zh: "新建 <code>let out: List[T] = []</code>，遍历 <code>xs</code>，当 <code>pred(x)</code> 为真时调用 <code>out.Push(x)</code>。",
-      en: "Allocate <code>let out: List[T] = []</code>, loop over <code>xs</code>, and call <code>out.Push(x)</code> when <code>pred(x)</code> is true."
-    },
-    code: `fun FilterItems[T](xs: Slice[T], pred: (T) -> Bool) -> List[T] {
-    let out: List[T] = []
-    // TODO: 保留满足 pred(x) 的元素
-    out
-}
-
-pub fun Main() -> I64 {
-    let nums = [1, 2, 3, 4, 5, 6]
-    let evens = FilterItems(nums.AsSlice()) { x => x % 2 == 0 }
-    if evens.Len() != 3 { Println("FAIL: len"); return 1 }
-    if evens[0] != 2 || evens[2] != 6 { Println("FAIL: values"); return 1 }
-    Println("Generic filter passed!")
-    0
-}`,
-    solution: `fun FilterItems[T](xs: Slice[T], pred: (T) -> Bool) -> List[T] {
-    let out: List[T] = []
-    for x in xs {
-        if pred(x) {
-            out.Push(x)
-        }
-    }
-    out
-}
-
-pub fun Main() -> I64 {
-    let nums = [1, 2, 3, 4, 5, 6]
-    let evens = FilterItems(nums.AsSlice()) { x => x % 2 == 0 }
-    if evens.Len() != 3 { Println("FAIL: len"); return 1 }
-    if evens[0] != 2 || evens[2] != 6 { Println("FAIL: values"); return 1 }
-    Println("Generic filter passed!")
-    0
-}`
-  },
-
-  // ============================================================
-  // 高级篇 · 6. 惰性序列与异常恢复
-  // ============================================================
-  {
-    id: "seq-pipeline",
-    level: "advanced",
-    chapter: { zh: "6. 惰性序列与恢复", en: "6. Sequences & Recovery" },
-    file: "seq_pipeline.lin",
-    title: { zh: "Seq 惰性序列管道", en: "Lazy Seq Pipelines" },
-    body: {
-      zh: `<p><code>List</code>、<code>Slice</code>、<code>Array</code> 都提供 <code>.Seq()</code>，返回一个惰性迭代器 <code>Seq[T]</code>，可链式组合 <code>Filter</code>、<code>Map</code>、<code>Take</code>、<code>Skip</code>、<code>Enumerate</code>、<code>Fold</code>、<code>ToList</code>、<code>ToSet</code>。</p>`,
-      en: `<p><code>List</code>, <code>Slice</code>, and <code>Array</code> expose <code>.Seq()</code> returning a lazy <code>Seq[T]</code> iterator with <code>Filter</code>, <code>Map</code>, <code>Take</code>, <code>Skip</code>, <code>Enumerate</code>, <code>Fold</code>, <code>ToList</code>, and <code>ToSet</code>.</p>`
-    },
-    docs: [["std.prelude::Seq", "docs/std.prelude.Seq.html"]],
-    code: `pub fun Main() -> I64 {
-    let nums = [1, 2, 3, 4, 5, 6, 7, 8]
-    let sumSq = nums.Seq()
-        .Filter { x => x % 2 == 0 }
-        .Map { x => x * x }
-        .Take(3)
-        .Fold(0) { acc, x => acc + x }
-    Println("2^2 + 4^2 + 6^2 = \${sumSq}")
-
-    let uniq = [1, 2, 2, 3, 3, 3].Seq().ToSet()
-    Println("unique count = \${uniq.Len()}")
-    0
-}`
-  },
-  {
-    id: "panic-recover",
-    level: "advanced",
-    localOnly: true,
-    localReason: { zh: "需原生运行时", en: "Native runtime" },
-    chapter: { zh: "6. 惰性序列与恢复", en: "6. Sequences & Recovery" },
-    file: "panic_recover.lin",
-    title: { zh: "panic 与 recover", en: "panic & recover" },
-    body: {
-      zh: `<p>对于确实不可恢复的内部不变量错误，使用 <code>panic("...")</code> 中止当前执行路径。使用 <code>recover { ... }</code> 可以捕获块内发生的 <code>panic</code> 并返回 <code>T ! String</code>（常规业务错误请优先用 <code>Result</code>）。</p>`,
-      en: `<p>Use <code>panic("...")</code> for unrecoverable invariant violations. <code>recover { ... }</code> catches panics inside the block and returns <code>T ! String</code> (prefer <code>Result</code> for expected errors).</p>`
-    },
-    tip: {
-      zh: "<code>wasm32-wasi</code> 后端暂未实现完整栈展开恢复，请复制代码到本地执行 <code>lin run panic_recover.lin</code> 体验。",
-      en: "The <code>wasm32-wasi</code> backend does not yet support stack-unwinding <code>recover</code>. Run <code>lin run panic_recover.lin</code> locally."
-    },
-    docs: [["语言规范 · panic 与 recover", "spec/index.html"]],
-    code: `fun Risky(trigger: Bool) -> I64 {
-    if trigger {
-        panic("boom!")
-    }
-    42
-}
-
-pub fun Main() -> I64 {
-    for flag in [false, true] {
-        let res = recover { Risky(flag) }
-        match res {
-            .Ok(v) => Println("ok: \${v}")
-            .Err(msg) => Println("recovered: " + msg)
-        }
-    }
-    0
-}`
-  },
-
-  // ============================================================
-  // 高级篇 · 7. 编译期与元编程
-  // ============================================================
-  {
-    id: "when-target",
-    level: "advanced",
-    chapter: { zh: "7. 编译期与元编程", en: "7. Compile-Time Features" },
-    file: "when_target.lin",
-    title: { zh: "@When 与 BuildTarget", en: "Conditional Compilation" },
-    body: {
-      zh: `<p><code>@When(...)</code> 让编译器在编译期裁剪代码，支持按操作系统 <code>BuildTarget.OS</code>、架构 <code>BuildTarget.ARCH</code>、指针位宽及能力标志（<code>HAS_FS</code>、<code>HAS_NET</code> 等）分支。</p>
-<p>当前浏览器运行环境是 <code>wasm32-wasi</code>，试着跑一下看命中的是哪一支！</p>`,
-      en: `<p><code>@When(...)</code> conditionally compiles declarations based on <code>BuildTarget.OS</code>, <code>ARCH</code>, pointer width, and capability flags. In the browser, the target is <code>wasm32-wasi</code>.</p>`
-    },
-    docs: [["core.prelude::BuildTarget", "docs/core.prelude.BuildTarget.html"]],
-    code: `@When(BuildTarget.OS == .Wasi)
-fun Platform() -> String { "wasm32-wasi (browser)" }
-
-@When(BuildTarget.OS != .Wasi)
-fun Platform() -> String { "native host" }
-
-pub fun Main() -> I64 {
-    Println("target: " + Platform())
-    Println("ptr bits: \${BuildTarget.POINTER_WIDTH}")
-    0
-}`
-  },
-  {
-    id: "suppress-attrs",
-    level: "advanced",
-    chapter: { zh: "7. 编译期与元编程", en: "7. Compile-Time Features" },
-    file: "suppress.lin",
-    title: { zh: "@Suppress 与 @Inline / @TailRec", en: "Compiler Attributes" },
-    body: {
-      zh: `<p>Lin 提供丰富的声明级注解来控制编译器行为：</p>
-<ul>
-<li><code>@Suppress("WARN004")</code>（或文件级 <code>@file:Suppress</code>）：局部抑制指定警告码；</li>
-<li><code>@TailRec</code>：强制编译器验证并优化尾递归调用为循环；</li>
-<li><code>@Inline</code> / <code>@Cold</code>：指导内联与冷路径布局。</li>
-</ul>`,
-      en: `<p>Lin attributes control compiler checks and optimizations:</p>
-<ul>
-<li><code>@Suppress("WARN004")</code> (or <code>@file:Suppress</code>): suppress specific warnings locally;</li>
-<li><code>@TailRec</code>: enforce tail-call optimization;</li>
-<li><code>@Inline</code> / <code>@Cold</code>: guide inlining and code layout.</li>
-</ul>`
-    },
-    docs: [["core.prelude::Suppress", "docs/core.prelude.Suppress.html"]],
-    code: `@TailRec
-fun SumTo(n: I64, acc: I64) -> I64 {
-    if n <= 0 {
-        return acc
-    }
-    SumTo(n - 1, acc + n)
-}
-
-@Suppress("WARN004")
-pub fun Main() -> I64 {
-    let total = SumTo(100, 0)
-    Println("1..100 = \${total}")
-    0
-}`
-  },
-  {
-    id: "intrinsics",
-    level: "advanced",
-    chapter: { zh: "7. 编译期与元编程", en: "7. Compile-Time Features" },
-    file: "intrinsics.lin",
-    title: { zh: "类型内建查询与 DebugString", en: "Type Intrinsics" },
-    body: {
-      zh: `<p><code>core.prelude</code> 提供零运行时反射开销的泛型内建函数：<code>TypeName[T]()</code>、<code>SizeOf[T]()</code>、<code>AlignOf[T]()</code>；<code>std.prelude</code> 提供 <code>DebugString(val)</code> 快速打印任意值。</p>`,
-      en: `<p><code>core.prelude</code> provides zero-overhead type intrinsics (<code>TypeName[T]()</code>, <code>SizeOf[T]()</code>, <code>AlignOf[T]()</code>), and <code>std.prelude</code> provides <code>DebugString(val)</code>.</p>`
-    },
-    code: `struct Vec3 {
-    pub x: F32
-    pub y: F32
-    pub z: F32
-}
-
-pub fun Main() -> I64 {
-    Println("type = " + TypeName[Vec3]())
-    Println("size = \${SizeOf[Vec3]()} bytes, align = \${AlignOf[Vec3]()}")
-    let v = Vec3{ x: 1.0f32; y: 2.0f32; z: 3.0f32 }
-    Println("debug = " + DebugString(v))
-    0
-}`
-  },
-
-  // ============================================================
-  // 高级篇 · 8. 标准库实战
-  // ============================================================
-  {
-    id: "std-strings",
-    level: "advanced",
-    chapter: { zh: "8. 标准库实战", en: "8. Standard Library" },
-    file: "std_strings.lin",
-    title: { zh: "std.strings 文本处理", en: "Text with std.strings" },
-    body: {
-      zh: `<p>导入 <code>std.strings</code> 后，<code>String</code> 会获得 <code>Trim</code>、<code>Split</code>、<code>Replace</code>、<code>ToAsciiUpper</code>、<code>ToAsciiLower</code>、<code>IndexOf</code> 等扩展方法，各数值类型也获得 <code>.Parse(...)</code>。</p>`,
-      en: `<p>Importing <code>std.strings</code> adds <code>Trim</code>, <code>Split</code>, <code>Replace</code>, <code>ToAsciiUpper</code>, <code>ToAsciiLower</code>, <code>IndexOf</code>, and numeric <code>.Parse(...)</code> methods.</p>`
-    },
-    docs: [["std.strings", "docs/std.strings.html"]],
-    code: `import std.strings
-
-pub fun Main() -> I64 {
-    let raw = "  lin, wasm, native  "
-    let parts = raw.Trim().Split(",")
-    let cleaned: List[String] = []
-    for p in parts {
-        cleaned.Push(p.Trim().ToAsciiUpper())
-    }
-    Println(String.Join(cleaned.AsSlice(), " | "))
-    Println("parsed = \${I64.Parse("42") ?? -1}")
-    0
 }`
   },
   {
     id: "std-json",
-    level: "advanced",
-    chapter: { zh: "8. 标准库实战", en: "8. Standard Library" },
-    file: "std_json.lin",
-    title: { zh: "std.json 解析与读取", en: "JSON with std.json" },
-    body: {
-      zh: `<p><code>std.json</code> 提供 <code>json.Parse(src) -> Result[Value, JsonError]</code>，以及类型安全的字段访问方法 <code>GetStr</code>、<code>GetBool</code>、<code>GetArr</code>、<code>GetObj</code>。</p>
-<p><code>json.Parse</code> 适合处理动态或结构未知的 JSON；如果要直接把 JSON 编解码为强类型 <code>struct</code> / <code>enum</code>，请使用下一节的 <code>@serde.Serializable</code>。</p>`,
-      en: `<p><code>std.json</code> offers <code>json.Parse(src) -> Result[Value, JsonError]</code> plus typed accessors such as <code>GetStr</code>, <code>GetBool</code>, <code>GetArr</code>, and <code>GetObj</code>.</p>
-<p><code>json.Parse</code> is ideal for dynamic or untyped JSON; for typed <code>struct</code>/<code>enum</code> serialization, use <code>@serde.Serializable</code> in the next lesson.</p>`
-    },
-    docs: [["std.json", "docs/std.json.html"]],
+    chapter: errors,
+    file: "json.lin",
+    previousIds: ["ex-stdlib"],
+    title: pair("解析 JSON", "Parsing JSON"),
+    topics: pair("std.json · GetInt"),
+    body: pair(
+      '`#"..."#` 是原始字符串，其中的双引号无需转义。\n`json.Parse` 返回 `Value ! JsonError`。解析成功后，`GetInt` 按键取整数。键不存在或值的类型不匹配时返回 `.None`。',
+      '`#"..."#` delimits a raw string. Double quotes inside it need no escaping.\n`json.Parse` returns `Value ! JsonError`. After a successful parse, `GetInt` looks up an integer by key. A missing key or a type mismatch yields `.None`.'
+    ),
+    docs: [
+      guide("libraries/json", "JSON 与序列化", "JSON and serialization"),
+      guide("language-basics/text", "原始字符串", "Raw strings")
+    ],
     code: `import std.json
 
-pub fun Main() -> I64 {
-    let input = #"{"name":"Lin","stable":false,"tags":["fast","native"]}"#
+pub fun Main() {
+    let input = #"{"n":3}"#
     match json.Parse(input) {
-        .Ok(jv) => {
-            let name = jv.GetStr("name") ?? "?"
-            let stable = jv.GetBool("stable") ?? false
-            Println("name=\${name}, stable=\${stable}")
-        }
-        .Err(e) => {
-            Println("parse error: " + e.ToString())
-        }
+        .Ok(v) => Println("\${v.GetInt("n") ?? 0}")
+        .Err(e) => Println(e.ToString())
+    }
+}`
+  },
+  {
+    id: "ex-types",
+    chapter: errors,
+    file: "byte.lin",
+    previousIds: ["fuzz-local"],
+    title: pair("整数范围检查", "Integer range check"),
+    topics: pair("match · I64.Parse"),
+    body: pair(
+      '补全 `ParseByte`。去掉首尾空白后，解析失败时返回 `.Err("invalid")`。\n整数在 `0..=255` 内（含两端）时返回 `.Ok(n)`，超出范围时返回 `.Err("range")`。',
+      'Complete `ParseByte`. Trim surrounding whitespace and return `.Err("invalid")` if parsing fails.\nReturn `.Ok(n)` for integers in the inclusive range `0..=255` and `.Err("range")` otherwise.'
+    ),
+    hint: pair(
+      '用 `match` 区分解析成功和失败。先用守卫处理 `.Some(n)` 越界的情况。',
+      'Match the result of parsing. A guard on `.Some(n)` can handle out-of-range values first.'
+    ),
+    docs: [
+      guide("types-errors/error-handling", "结果与错误", "Results and errors"),
+      guide("types-errors/patterns", "模式守卫", "Pattern guards"),
+      guide("testing-diagnostics/fuzzing", "模糊测试", "Fuzz testing")
+    ],
+    ...exercise(
+      `import std.strings
+
+fun ParseByte(s: String) -> I64 ! String {
+    .Ok(I64.Parse(s.Trim()) ?? 0) // TODO
+}`,
+      `import std.strings
+
+fun ParseByte(s: String) -> I64 ! String {
+    match I64.Parse(s.Trim()) {
+        .Some(n) if n < 0 || n > 255 => .Err("range")
+        .Some(n) => .Ok(n)
+        .None => .Err("invalid")
+    }
+}`,
+      `pub fun Main() -> I64 {
+    let cases: Map[String, I64 ! String] = [
+        "0": .Ok(0), " 255 ": .Ok(255), "?": .Err("invalid"),
+        "-1": .Err("range"), "256": .Err("range")
+    ]
+    for s, want in cases {
+        if ParseByte(s) != want { Println(s); return 1 }
     }
     0
 }`
+    )
   },
+
+  // Generics and traits
+  {
+    id: "generics",
+    chapter: reuse,
+    file: "generic.lin",
+    previousIds: ["generic-methods", "beginner-complete"],
+    title: pair("泛型类型与方法", "Generic types and methods"),
+    topics: pair("[T] · def[T]"),
+    body: pair(
+      '类型参数写在方括号中。`Cell[I64]` 将 `Cell[T]` 中的 `T` 替换为 `I64`。\n`def[T]` 中的 `T` 由接收者决定。方法还可以声明自己的类型参数，这里的 `U` 由调用者指定。',
+      'Type parameters go in brackets. `Cell[I64]` substitutes `I64` for `T` in `Cell[T]`.\nIn `def[T]`, the receiver determines `T`. A method can declare additional type parameters. Here the caller supplies `U`.'
+    ),
+    docs: [
+      guide("generics-traits/generics", "泛型", "Generics"),
+      guide("generics-traits/methods", "泛型方法", "Generic methods")
+    ],
+    code: `struct Cell[T] { value: T }
+
+def[T] Cell[T] {
+    fun Pair[U](self, other: U) -> struct(T, U) {
+        .(self.value, other)
+    }
+}
+
+pub fun Main() {
+    let c = Cell[I64]{ value: 1 }
+    let .(x, y) = c.Pair[String]("a")
+    Println("\${x}, \${y}")
+}`
+  },
+  {
+    id: "traits-impl",
+    chapter: reuse,
+    file: "trait.lin",
+    previousIds: ["static-trait"],
+    title: pair("Trait 与类型约束", "Traits and bounds"),
+    topics: pair("trait · def · where"),
+    body: pair(
+      '`trait` 声明一组方法。`def Int: FromInt` 为 `Int` 实现 `FromInt`。`Self` 表示实现该 Trait 的类型。\n`where T: FromInt` 要求 `T` 实现 `FromInt`。没有 `self` 参数的方法通过类型调用，如 `T.From(n)`。',
+      'A `trait` declares a set of methods. `def Int: FromInt` implements `FromInt` for `Int`. `Self` denotes the implementing type.\n`where T: FromInt` requires `T` to implement `FromInt`. Call a method with no `self` parameter on the type, as in `T.From(n)`.'
+    ),
+    docs: [
+      guide("generics-traits/traits", "Trait 与约束", "Traits and bounds"),
+      guide("generics-traits/methods", "静态方法", "Static methods")
+    ],
+    code: `trait FromInt { fun From(n: I64) -> Self }
+
+struct Int { n: I64 }
+
+def Int: FromInt {
+    fun From(n: I64) -> Int { Int{ n: n } }
+}
+
+fun Make[T](n: I64) -> T where T: FromInt {
+    T.From(n)
+}
+
+pub fun Main() {
+    let x = Make[Int](3)
+    Println("\${x.n}")
+}`
+  },
+  {
+    id: "conditional-impl",
+    chapter: reuse,
+    file: "conditional.lin",
+    title: pair("条件实现", "Conditional implementations"),
+    topics: pair("def[T] · where"),
+    body: pair(
+      '`where` 也可以限制一个 Trait 实现的适用范围。\n只有 `T` 实现了 `Value`，`Pair[T]` 才实现 `Value`。因此 `Get` 可以直接调用两个字段的 `Get()` 方法。',
+      'A `where` clause can also restrict a trait implementation.\n`Pair[T]` implements `Value` only when `T` does. This lets `Get` call `Get()` on each field.'
+    ),
+    docs: [
+      guide("generics-traits/conditional", "条件实现", "Conditional implementations")
+    ],
+    code: `trait Value { fun Get(self) -> I64 }
+
+struct Int { n: I64 }
+def Int: Value { fun Get(self) -> I64 { self.n } }
+
+struct Pair[T] { a: T; b: T }
+def[T] Pair[T]: Value where T: Value {
+    fun Get(self) -> I64 {
+        self.a.Get() + self.b.Get()
+    }
+}
+
+pub fun Main() {
+    let p = Pair[Int]{ a: Int{ n: 2 }; b: Int{ n: 3 } }
+    Println("\${p.Get()}")
+}`
+  },
+  {
+    id: "dyn-trait",
+    chapter: reuse,
+    file: "dynamic.lin",
+    previousIds: ["downcast"],
+    title: pair("动态分派", "Dynamic dispatch"),
+    topics: pair("dyn · Is[T] · Downcast[T]"),
+    body: pair(
+      '`dyn Value` 可以容纳不同类型的值，只要这些类型都实现了 `Value`。\n调用 `x.Get()` 时，运行时根据 `x` 的具体类型选择实现。`x.Is[Int]()` 判断这个类型是否为 `Int`。\n`Downcast[T]()` 尝试取回具体类型的引用，类型不匹配时返回 `.None`。',
+      'A `dyn Value` can hold values of different types that implement `Value`.\nAt run time, the concrete type of `x` determines which `Get` method runs. `x.Is[Int]()` tests whether that type is `Int`.\n`Downcast[T]()` returns an optional reference to the concrete value. A type mismatch gives `.None`.'
+    ),
+    docs: [
+      guide("generics-traits/dynamic", "动态分派与类型转换", "Dynamic dispatch and downcasting")
+    ],
+    code: `trait Value { fun Get(self) -> I64 }
+
+struct Zero {}
+struct Int { n: I64 }
+def Zero: Value { fun Get(self) -> I64 { 0 } }
+def Int: Value { fun Get(self) -> I64 { self.n } }
+
+pub fun Main() {
+    let xs: List[dyn Value] = [Zero{}, Int{ n: 1 }]
+    for x in xs {
+        Println("\${x.Get()}, \${x.Is[Int]()}")
+        if let .Some(p) = x.Downcast[Int]() {
+            Println("Int(\${p.n})")
+        }
+    }
+}`
+  },
+  {
+    id: "operator-traits",
+    chapter: reuse,
+    file: "add.lin",
+    title: pair("运算符重载", "Operator overloading"),
+    topics: pair("Add · + · +="),
+    body: pair(
+      '为类型实现内建的 `Add` Trait，就可以用 `+` 将两个该类型的值相加。\n`a += b` 调用相同的加法实现，并将结果写回 `a`。',
+      'Implement the built-in `Add` trait to define `+` for two values of a type.\n`a += b` uses the same addition method and assigns the result back to `a`.'
+    ),
+    docs: [
+      guide("generics-traits/extensions", "运算符与派生", "Operators and derivation")
+    ],
+    code: `struct Vec { x: I64; y: I64 }
+
+def Vec: Add {
+    fun Add(self, other: Vec) -> Vec {
+        Vec{ x: self.x + other.x; y: self.y + other.y }
+    }
+}
+
+pub fun Main() {
+    var a = Vec{ x: 1; y: 2 }
+    let b = Vec{ x: 3; y: 4 }
+    a += b
+    Println("\${a.x}, \${a.y}")
+}`
+  },
+  {
+    id: "closures",
+    chapter: reuse,
+    file: "closure.lin",
+    previousIds: ["type-alias"],
+    title: pair("函数类型与闭包", "Function types and closures"),
+    topics: pair("type · =>"),
+    body: pair(
+      '`type` 为已有类型声明别名。`Op` 表示接收一个 `I64` 并返回 `I64` 的函数。\n`x => x + n` 是一个闭包。它捕获外层的 `n`，在 `AddN` 返回后仍可使用该值。',
+      '`type` declares an alias for an existing type. `Op` is a function that takes an `I64` and returns an `I64`.\n`x => x + n` is a closure. It captures `n` from its enclosing function and can use that value after `AddN` returns.'
+    ),
+    docs: [
+      guide("generics-traits/closures", "闭包与高阶函数", "Closures and higher-order functions")
+    ],
+    code: `type Op = (I64) -> I64
+
+fun AddN(n: I64) -> Op {
+    x => x + n
+}
+
+pub fun Main() {
+    let add = AddN(2)
+    Println("\${add(3)}")
+}`
+  },
+  {
+    id: "custom-iter",
+    chapter: reuse,
+    file: "iterator.lin",
+    title: pair("迭代器", "Iterators"),
+    topics: pair("Iter[T] · Next"),
+    body: pair(
+      '实现 `Iter[T]` 的类型可以用于 `for ... in` 循环。\n循环每次调用 `Next`。返回 `.Some(x)` 时，循环变量绑定到 `x`。返回 `.None` 时，循环结束。',
+      'A type that implements `Iter[T]` can be used in a `for ... in` loop.\nEach iteration calls `Next`. A return value of `.Some(x)` binds the loop variable to `x`. A return value of `.None` ends the loop.'
+    ),
+    docs: [
+      guide("generics-traits/iteration", "迭代器与序列", "Iterators and sequences")
+    ],
+    code: `struct Countdown { n: I64 }
+
+def Countdown: Iter[I64] {
+    fun Next(var self) -> ?I64 {
+        if self.n <= 0 { return .None }
+        self.n -= 1
+        .Some(self.n)
+    }
+}
+
+pub fun Main() {
+    let xs = Countdown{ n: 3 }
+    for n in xs {
+        Println("\${n}")
+    }
+}`
+  },
+  {
+    id: "seq-pipeline",
+    chapter: reuse,
+    file: "sequence.lin",
+    previousIds: ["ex-seq", "core-math-sort"],
+    title: pair("惰性序列", "Lazy sequences"),
+    topics: pair("Seq · Filter · Map · Fold"),
+    body: pair(
+      '`Seq()` 创建惰性序列。`Filter` 筛选元素，`Map` 变换元素，`Take` 限制数量。`Fold` 从初始值开始累积结果，此时才遍历序列。\n最后一个参数是闭包时，可以将它写在圆括号外。这里只有前两个偶数参与计算，结果是 `4 + 16`。',
+      '`Seq()` creates a lazy sequence. `Filter` selects elements, `Map` transforms them and `Take` limits their number. Iteration begins when `Fold` accumulates the result from its initial value.\nA final closure argument can follow the parentheses. Only the first two even numbers contribute here, giving `4 + 16`.'
+    ),
+    docs: [
+      guide("generics-traits/closures", "闭包", "Closures"),
+      guide("generics-traits/iteration", "惰性序列", "Lazy sequences")
+    ],
+    code: `pub fun Main() {
+    let xs = [1, 2, 3, 4, 5, 6]
+    let sum = xs.Seq()
+        .Filter { x => x % 2 == 0 }
+        .Map { x => x * x }
+        .Take(2)
+        .Fold(0) { acc, x => acc + x }
+
+    Println("\${sum}")
+}`
+  },
+  {
+    id: "ex-generics",
+    chapter: reuse,
+    file: "filter.lin",
+    title: pair("泛型筛选", "Generic filtering"),
+    topics: pair("[T] · (T) -> Bool"),
+    body: pair(
+      '实现 `Keep[T]`，返回由所有满足 `test(x)` 的元素组成的新列表。保留元素的相对顺序。\n没有匹配的元素时返回空列表。',
+      'Implement `Keep[T]` to return a new list of all elements for which `test(x)` is true. Preserve their relative order.\nReturn an empty list if no element matches.'
+    ),
+    hint: pair(
+      '遍历 `xs`，当 `test(x)` 为真时调用 `out.Push(x)`。',
+      'Loop over `xs` and call `out.Push(x)` when `test(x)` is true.'
+    ),
+    docs: [
+      guide("generics-traits/generics", "泛型", "Generics"),
+      guide("generics-traits/closures", "闭包", "Closures")
+    ],
+    ...exercise(
+      `fun Keep[T](xs: Slice[T], test: (T) -> Bool) -> List[T] {
+    let out: List[T] = []
+    // TODO
+    out
+}`,
+      `fun Keep[T](xs: Slice[T], test: (T) -> Bool) -> List[T] {
+    let out: List[T] = []
+    for x in xs {
+        if test(x) { out.Push(x) }
+    }
+    out
+}`,
+      `pub fun Main() -> I64 {
+    let a = Keep[I64]([2, -1, 1]) { x => x > 0 }
+    let b = Keep[String](["", "a"]) { s => s != "" }
+    let c = Keep[I64]([1]) { x => x < 0 }
+    let ints = a.Len() == 2 && a[0] == 2 && a[1] == 1
+    let strs = b.Len() == 1 && b[0] == "a"
+    let empty = c.Len() == 0
+    Println("I64: \${ints}, String: \${strs}, []: \${empty}")
+    if ints && strs && empty { 0 } else { 1 }
+}`
+    )
+  },
+
+  // Memory and tooling
   {
     id: "std-serde",
-    level: "advanced",
-    chapter: { zh: "8. 标准库实战", en: "8. Standard Library" },
-    file: "std_serde.lin",
-    title: { zh: "std.serde 与类型安全 JSON", en: "Typed JSON with std.serde" },
-    body: {
-      zh: `<p>为 <code>struct</code> 或 <code>enum</code> 加上 <code>@serde.Serializable</code>，编译器会在编译期生成序列化与反序列化代码；配合 <code>@serde.Field</code> 可定制字段行为（如 <code>rename</code>、<code>skipIfNone: true</code>、<code>skip: true</code>、<code>default: true</code>）。</p>
-<p>之后即可直接调用 <code>json.Encode(val)</code> 与 <code>json.Decode[T](src)</code> 完成强类型 JSON 编解码。</p>`,
-      en: `<p>Annotate a <code>struct</code> or <code>enum</code> with <code>@serde.Serializable</code> to generate compile-time serialization and deserialization code. Customize individual fields with <code>@serde.Field</code> options such as <code>rename</code>, <code>skipIfNone: true</code>, <code>skip: true</code>, and <code>default: true</code>.</p>
-<p>Then call <code>json.Encode(val)</code> and <code>json.Decode[T](src)</code> for strongly typed JSON encoding and decoding.</p>`
-    },
-    docs: [["std.serde", "docs/std.serde.html"], ["std.json", "docs/std.json.html"]],
-    code: `import std.serde
-import std.json
-
-@serde.Serializable
-struct User {
-    pub name: String
-    @serde.Field(rename: "user_age")
-    pub age: I64
-    @serde.Field(skipIfNone: true)
-    pub bio: ?String
-}
-
-pub fun Main() -> I64 {
-    let u = User{ name: "Lin"; age: 3; bio: .None }
-    match json.Encode(u) {
-        .Ok(encoded) => {
-            Println("encoded = " + encoded)
-            match json.Decode[User](encoded) {
-                .Ok(decoded) => {
-                    Println("decoded = \${decoded.name}, age=\${decoded.age}, bio=\${decoded.bio ?? "(none)"}")
-                }
-                .Err(e) => Println("decode err: " + e.ToString())
-            }
-        }
-        .Err(e) => Println("encode err: " + e.ToString())
-    }
-    0
-}`
-  },
-  {
-    id: "std-path-rand",
-    level: "advanced",
-    chapter: { zh: "8. 标准库实战", en: "8. Standard Library" },
-    file: "path_rand.lin",
-    title: { zh: "std.path 与 std.rand", en: "Paths & Randomness" },
-    body: {
-      zh: `<p><code>std.path</code> 负责纯字符串跨平台路径拼接与归一化（<code>Join</code>、<code>Dir</code>、<code>Base</code>、<code>Ext</code>），无需文件系统权限。</p>
-<p><code>std.rand</code> 提供确定性种子伪随机生成器 <code>Rng.FromSeed</code>（也支持从宿主熵源初始化）。</p>`,
-      en: `<p><code>std.path</code> manipulates paths purely in memory (<code>Join</code>, <code>Dir</code>, <code>Base</code>, <code>Ext</code>). <code>std.rand</code> offers deterministic <code>Rng.FromSeed</code> as well as entropy-seeded RNGs.</p>`
-    },
-    docs: [["std.path", "docs/std.path.html"], ["std.rand", "docs/std.rand.html"]],
-    code: `import std.path
-import std.rand
-
-pub fun Main() -> I64 {
-    let p = path.Path.New("src/app").Join("main.lin")
-    Println("path=\${p.AsString()}, ext=\${p.Ext()}, base=\${p.Base()}")
-
-    var rng = rand.Rng.FromSeed(2026)
-    let roll = rng.NextRange(1, 7)
-    Println("dice roll = \${roll}")
-    0
-}`
-  },
-  {
-    id: "core-math-sort",
-    level: "advanced",
-    chapter: { zh: "8. 标准库实战", en: "8. Standard Library" },
-    file: "math_sort.lin",
-    title: { zh: "core.math、core.bits 与 core.sort", en: "Math, Bits & Sort" },
-    body: {
-      zh: `<p><code>core.*</code> 是零 OS、零 GC 的底层核心库，无论普通程序还是 <code>--bare</code> 裸机目标都可以直接使用。</p>`,
-      en: `<p><code>core.*</code> is zero-OS and zero-GC, available identically in normal applications and <code>--bare</code> firmware targets.</p>`
-    },
-    docs: [["core.math", "docs/core.math.html"], ["core.bits", "docs/core.bits.html"], ["core.sort", "docs/core.sort.html"]],
-    code: `import core.math
-import core.bits
-import core.sort
-
-pub fun Main() -> I64 {
-    Println("ClampI64(150, 0, 100) = \${math.ClampI64(150, 0, 100)}")
-    Println("CountOnes64(0xF0F0) = \${bits.CountOnes64(0xF0F0)}")
-
-    var xs = [42, 7, 19, 3, 25]
-    sort.Sort(var xs)
-    Println("sorted? \${sort.IsSorted(xs)}, first=\${xs[0]}, last=\${xs[4]}")
-    0
-}`
-  },
-  {
-    id: "ex-stdlib",
-    level: "advanced",
-    exercise: true,
-    chapter: { zh: "8. 标准库实战", en: "8. Standard Library" },
-    file: "ex_stdlib.lin",
-    title: { zh: "练习：解析 JSON 并格式化", en: "Exercise: Parse JSON" },
-    body: {
-      zh: `<p>使用 <code>std.json</code> 和 <code>std.strings</code> 补全 <code>ExtractTag(payload: String) -> String</code>：解析 JSON 对象中的 <code>"tag"</code> 字符串字段并转为全大写；缺失或解析失败时返回 <code>"UNKNOWN"</code>。</p>`,
-      en: `<p>Complete <code>ExtractTag(payload: String) -> String</code> using <code>std.json</code> and <code>std.strings</code>: extract the <code>"tag"</code> string field and uppercase it, returning <code>"UNKNOWN"</code> on failure or missing field.</p>`
-    },
-    hint: {
-      zh: "先 <code>match json.Parse(payload)</code>，在 <code>.Ok(jv)</code> 里用 <code>(jv.GetStr(\"tag\") ?? \"unknown\").ToAsciiUpper()</code>。",
-      en: "Match <code>json.Parse(payload)</code> and call <code>(jv.GetStr(\"tag\") ?? \"unknown\").ToAsciiUpper()</code>."
-    },
+    chapter: explore,
+    file: "derive.lin",
+    previousIds: ["derive", "custom-attributes"],
+    title: pair("派生与序列化", "Derivation and serialization"),
+    topics: pair("@Derive · json.Encode"),
+    body: pair(
+      '`@Derive(.Ord)` 让编译器按字段声明顺序生成比较方法。`major` 相等时才比较 `minor`。\n`json.Encode` 将整数列表编码为 JSON。要直接编解码结构体，可以用 `@serde.Serializable` 生成相应实现。',
+      '`@Derive(.Ord)` generates comparisons in field declaration order. The comparison reaches `minor` only if both `major` fields are equal.\n`json.Encode` encodes the integer list as JSON. To encode and decode a struct directly, use `@serde.Serializable` to generate the implementations.'
+    ),
+    docs: [
+      guide("compile-time/attributes", "内置注解", "Built-in attributes"),
+      guide("libraries/json", "JSON 与 Serde", "JSON and Serde"),
+      guide("compile-time/custom", "自定义注解", "Custom attributes")
+    ],
     code: `import std.json
-import std.strings
 
-fun ExtractTag(payload: String) -> String {
-    // TODO: 解析 JSON 并返回大写 tag 字段
-    "UNKNOWN"
-}
+@Derive(.Ord)
+struct Version { major: I64; minor: I64 }
 
-pub fun Main() -> I64 {
-    if ExtractTag(#"{"tag":"wasm"}"#) != "WASM" { Println("FAIL: wasm"); return 1 }
-    if ExtractTag(#"{"other":1}"#) != "UNKNOWN" { Println("FAIL: missing"); return 1 }
-    if ExtractTag("not json") != "UNKNOWN" { Println("FAIL: invalid"); return 1 }
-    Println("JSON exercise passed!")
-    0
-}`,
-    solution: `import std.json
-import std.strings
+pub fun Main() {
+    let a = Version{ major: 1; minor: 2 }
+    let b = Version{ major: 1; minor: 3 }
+    let v = if a < b { b } else { a }
 
-fun ExtractTag(payload: String) -> String {
-    match json.Parse(payload) {
-        .Ok(jv) => (jv.GetStr("tag") ?? "unknown").ToAsciiUpper()
-        .Err(_) => "UNKNOWN"
+    match json.Encode([v.major, v.minor]) {
+        .Ok(s) => Println(s)
+        .Err(e) => Println(e.ToString())
     }
-}
-
-pub fun Main() -> I64 {
-    if ExtractTag(#"{"tag":"wasm"}"#) != "WASM" { Println("FAIL: wasm"); return 1 }
-    if ExtractTag(#"{"other":1}"#) != "UNKNOWN" { Println("FAIL: missing"); return 1 }
-    if ExtractTag("not json") != "UNKNOWN" { Println("FAIL: invalid"); return 1 }
-    Println("JSON exercise passed!")
-    0
 }`
   },
+  {
+    id: "value-vs-box",
+    chapter: explore,
+    file: "box.lin",
+    title: pair("值与引用", "Values and references"),
+    topics: pair("box · ^T"),
+    body: pair(
+      '给结构体变量赋值时会复制结构体的值。修改 `b.x` 不影响 `a.x`。\n`box` 在托管堆上创建对象，返回类型为 `^T` 的引用。复制引用后，`p` 和 `q` 仍指向同一个对象。',
+      'Assigning a struct copies its value. Changing `b.x` leaves `a.x` unchanged.\n`box` creates an object on the managed heap and returns a reference of type `^T`. Copying the reference leaves `p` and `q` pointing to the same object.'
+    ),
+    docs: [
+      guide("types-errors/value-vs-box", "值与引用", "Values and references"),
+      guide("unsafe-ffi-nogc/memory", "内存管理", "Memory management")
+    ],
+    code: `struct Point { x: I64 }
 
-  // ============================================================
-  // 高级篇 · 9. 系统级与本地特性
-  // ============================================================
+pub fun Main() {
+    let a = Point{ x: 1 }
+    var b = a
+    b.x = 2
+    Println("\${a.x}, \${b.x}")
+
+    let p: ^Point = box Point{ x: 1 }
+    let q = p
+    q.x = 2
+    Println("\${p.x}, \${q.x}")
+}`
+  },
   {
     id: "unsafe-alloc",
-    level: "advanced",
-    chapter: { zh: "9. 系统级与本地特性", en: "9. Systems & Native" },
-    file: "unsafe_alloc.lin",
-    title: { zh: "unsafe 裸指针与 core.alloc", en: "unsafe & Raw Allocation" },
-    body: {
-      zh: `<p>涉及裸指针 <code>*T</code> 读写与手动内存分配时，Lin 要求显式写在 <code>unsafe { ... }</code> 块中。配合 <code>defer</code> 释放内存，即使在浏览器 WASM 沙箱里也能安全运行！</p>`,
-      en: `<p>Raw pointer access (<code>*T</code>) and manual allocation require explicit <code>unsafe { ... }</code> blocks. Pair allocation with <code>defer</code> to ensure cleanup — this runs right inside the browser WASM sandbox.</p>`
-    },
-    docs: [["core.alloc", "docs/core.alloc.html"]],
+    chapter: explore,
+    file: "pointer.lin",
+    title: pair("裸指针与手动分配", "Raw pointers and allocation"),
+    topics: pair("unsafe · *T · core.alloc"),
+    body: pair(
+      '`alloc.Alloc[I64](2)` 为两个 `I64` 分配非托管内存，返回裸指针 `*I64`。\n裸指针不记录长度。在 `unsafe` 块内，调用者负责保证下标有效。这里可用的下标为 `0` 和 `1`。\n`defer` 在函数退出时释放这段内存。',
+      '`alloc.Alloc[I64](2)` allocates unmanaged storage for two `I64` values and returns a raw pointer of type `*I64`.\nA raw pointer carries no length. In an `unsafe` block, the caller must use valid indices. Here they are `0` and `1`.\n`defer` releases the storage when the function exits.'
+    ),
+    docs: [
+      guide("unsafe-ffi-nogc/unsafe-pointers", "裸指针与分配器", "Raw pointers and allocators"),
+      guide("unsafe-ffi-nogc/memory", "资源生命周期", "Resource lifetimes")
+    ],
     code: `import core.alloc
 
-pub fun Main() -> I64 {
+pub fun Main() {
     unsafe {
-        let p = alloc.Alloc[I64](3)
+        let p = alloc.Alloc[I64](2)
         defer alloc.Free(p)
-        p[0] = 100
-        p[1] = 40
-        p[2] = 2
-        Println("sum = \${p[0] + p[1] + p[2]}")
+
+        p[0] = 2
+        p[1] = 3
+        Println("\${p[0] + p[1]}")
     }
-    0
 }`
   },
   {
-    id: "concurrency-local",
-    level: "advanced",
-    localOnly: true,
-    localReason: { zh: "需原生并发运行时", en: "Native concurrency" },
-    chapter: { zh: "9. 系统级与本地特性", en: "9. Systems & Native" },
-    file: "concurrency.lin",
-    title: { zh: "M:N 协程、<- 与 select", en: "Tasks, <- & select" },
-    body: {
-      zh: `<p>在原生目标上，Lin 内置 M:N 调度器：用 <code>spawn { ... }</code> 启动轻量协程，用类型安全的 <code>Channel[T]</code> 搭配阻塞运算符 <code>tx &lt;- val</code> / <code>&lt;-rx</code> 通信。</p>
-<p><code>select { ... }</code> 可同时等待多个通道分支（注意分支<strong>不使用</strong> <code>=&gt;</code>，且 <code>_ { ... }</code> 为可选非阻塞默认分支）。</p>`,
-      en: `<p>On native targets, Lin ships an M:N scheduler: launch tasks with <code>spawn { ... }</code> and communicate over typed <code>Channel[T]</code> using <code>tx &lt;- val</code> and <code>&lt;-rx</code>.</p>
-<p><code>select { ... }</code> multiplexes multiple channel arms (no <code>=&gt;</code>; optional non-blocking <code>_ { ... }</code> default arm).</p>`
-    },
-    tip: {
-      zh: "浏览器单线程 WASM 沙箱暂不支持 M:N 抢占式调度，复制此代码到 <code>main.lin</code> 后执行 <code>lin run main.lin</code> 体验。",
-      en: "Single-threaded browser WASM does not run the M:N scheduler. Save as <code>main.lin</code> and run <code>lin run main.lin</code> locally."
-    },
-    docs: [["并发与异步 I/O", "guide/index.html#concurrency"]],
-    code: `pub fun Main() -> I64 {
-    let ch = Channel[I64].New(4)
-    let t = spawn {
-        _ = ch <- 42
-        0
+    id: "nogc",
+    chapter: explore,
+    file: "nogc.lin",
+    previousIds: ["ex-runs"],
+    title: pair("托管分配限制", "Restricting GC allocations"),
+    topics: pair("@NoGC · Slice[U8]"),
+    body: pair(
+      '编译器禁止 `@NoGC` 函数在托管堆上分配内存，也会检查它调用的函数。显式的非托管分配仍然允许。\n`b"LIN"` 是字节串。`_` 让编译器推断数组长度。`Sum` 通过切片读取这些字节，无需复制。',
+      'The compiler rejects managed heap allocations in a `@NoGC` function and checks the functions it calls. Explicit unmanaged allocations are still allowed.\n`b"LIN"` is a byte string. The `_` lets the compiler infer the array length. `Sum` reads the bytes through a slice without copying them.'
+    ),
+    docs: [
+      guide("unsafe-ffi-nogc/nogc-core", "@NoGC 与无运行时构建", "@NoGC and bare builds"),
+      guide("language-basics/text", "字节串", "Byte strings")
+    ],
+    code: `@NoGC
+fun Sum(xs: Slice[U8]) -> I64 {
+    var n = 0
+    for x in xs {
+        n += x as I64
     }
-    _ = t.Join()
-
-    select {
-        let v = <-ch {
-            Println("received: \${v ?? -1}")
-        }
-        _ {
-            Println("channel empty")
-        }
-    }
-    0
-}`
-  },
-  {
-    id: "ffi-bare-local",
-    level: "advanced",
-    localOnly: true,
-    localReason: { zh: "需本地编译器 / FFI", en: "Local CLI / FFI" },
-    chapter: { zh: "9. 系统级与本地特性", en: "9. Systems & Native" },
-    file: "ffi_bare.lin",
-    title: { zh: "C FFI、@NoGC 与 @Bare 裸机", en: "C FFI, @NoGC & @Bare" },
-    body: {
-      zh: `<p>Lin 支持零胶水层 C ABI 互操作：<code>@Extern</code> 声明外部函数（阻塞型系统调用需显式标注 <code>blocking: true</code>），<code>@Export</code> 导出符号，<code>@NoGC</code> 静态禁止 GC 堆分配，<code>@file:Bare</code> 约束文件仅依赖零 OS 的 <code>core.*</code>。</p>`,
-      en: `<p>Lin supports direct C ABI interop: <code>@Extern</code> imports C symbols (mark blocking calls <code>blocking: true</code>), <code>@Export</code> exports them, <code>@NoGC</code> forbids heap allocation, and <code>@file:Bare</code> restricts a file to zero-OS <code>core.*</code>.</p>`
-    },
-    tip: {
-      zh: "本地可执行 <code>lin build --bare</code> 构建零 OS 裸机/UEFI 目标，或直接 <code>lin run</code> 链接系统 C 库。",
-      en: "Use <code>lin build --bare</code> locally for zero-OS/UEFI targets, or <code>lin run</code> to link system C libraries."
-    },
-    docs: [["Unsafe 与 FFI", "guide/index.html#unsafe-ffi-nogc"]],
-    code: `@Extern(symbol: "puts", lib: "c", blocking: false)
-unsafe fun c_puts(s: *U8) -> I32
-
-@NoGC
-pub fun FastAdd(a: I64, b: I64) -> I64 {
-    a + b
+    n
 }
 
-pub fun Main() -> I64 {
-    let msg = "Hello from C puts!\\0"
-    fixed (msg) {
-        unsafe {
-            _ = c_puts(msg.AsPtr())
-        }
-    }
-    Println("FastAdd = \${FastAdd(20, 22)}")
-    0
+pub fun Main() {
+    let a: Array[U8, _] = b"LIN"
+    Println("\${Sum(a.AsSlice())}")
 }`
   },
   {
-    id: "advanced-complete",
-    level: "advanced",
+    id: "intrinsics",
+    chapter: explore,
+    file: "layout.lin",
+    previousIds: ["ffi-bare-local"],
+    title: pair("内存布局", "Memory layout"),
+    topics: pair("@ReprC · SizeOf · AlignOf"),
+    body: pair(
+      '`@ReprC` 采用目标平台的 C 结构体布局。`SizeOf`、`AlignOf` 和 `OffsetOf` 分别返回大小、对齐要求和字段偏移量，单位都是字节。\n在浏览器目标上，`b` 的偏移量为 4。`a` 之后有 3 个填充字节，结构体共占 8 字节。',
+      '`@ReprC` uses the target’s C struct layout. `SizeOf`, `AlignOf` and `OffsetOf` return the size, alignment and field offset in bytes.\nOn the browser target, `b` starts at offset 4. Three padding bytes follow `a`, bringing the struct size to 8 bytes.'
+    ),
+    docs: [
+      guide("unsafe-ffi-nogc/layout", "内存布局", "Memory layout"),
+      guide("unsafe-ffi-nogc/c-ffi", "C 接口", "C interop")
+    ],
+    code: `@ReprC
+struct Pair {
+    a: U8
+    b: U32
+}
+
+pub fun Main() {
+    Println("\${SizeOf[Pair]()}")
+    Println("\${AlignOf[Pair]()}")
+    Println("\${OffsetOf[Pair]("b")}")
+}`
+  },
+  {
+    id: "build-params",
+    chapter: explore,
+    file: "params.lin",
+    previousIds: ["fs-local", "embed-resource"],
+    title: pair("构建参数与嵌入文件", "Build parameters and embedded files"),
+    topics: pair("@BuildParam · @Embed"),
+    body: pair(
+      '`@BuildParam` 将常量绑定到构建参数。默认值为 `3`。在本地运行 `lin run params.lin -P limit=7` 可以覆盖它。\n`@Embed` 在编译时读入文件。指定 `optional: true` 后，文件缺失时 `DATA` 为空字符串。',
+      '`@BuildParam` binds a constant to a build parameter. The default here is `3`. Run `lin run params.lin -P limit=7` locally to override it.\n`@Embed` reads a file at compile time. With `optional: true`, `DATA` is an empty string if the file is missing.'
+    ),
+    docs: [
+      guide("compile-time/params", "构建参数", "Build parameters"),
+      guide("compile-time/embed", "资源嵌入", "Embedded resources"),
+      guide("libraries/files", "文件与路径", "Files and paths")
+    ],
+    code: `@BuildParam("limit")
+const LIMIT: I64 = 3
+
+@Embed("data.txt", optional: true)
+const DATA: String
+
+pub fun Main() {
+    Println("\${LIMIT}, \${DATA.Len()}")
+}`
+  },
+  {
+    id: "when-target",
+    chapter: explore,
+    file: "task.lin",
+    previousIds: ["tasks-local", "concurrency-local"],
+    title: pair("条件编译与并发", "Conditional compilation and tasks"),
+    topics: pair("@When · spawn · Channel"),
+    body: pair(
+      '`@When` 在编译时选择声明。浏览器目标不支持线程，使用第二个 `Double`。\n在线程可用的目标上，`spawn` 启动任务，`Join()` 等待它结束。`ch <- x` 发送值，`<-ch` 接收可选值。\n通道能缓存一个值，因此任务可以在接收前完成发送。',
+      '`@When` selects declarations at compile time. The browser target has no threads and uses the second `Double`.\nOn threaded targets, `spawn` starts a task and `Join()` waits for it. `ch <- x` sends a value and `<-ch` receives an optional value.\nThe channel buffers one value, so the send can finish before the receive.'
+    ),
+    docs: [
+      guide("compile-time/when", "条件编译", "Conditional compilation"),
+      guide("concurrency/tasks", "任务", "Tasks"),
+      guide("concurrency/go-channels", "通道", "Channels")
+    ],
+    code: `@When(BuildTarget.HAS_THREADS)
+fun Double(n: I64) -> I64 {
+    let ch = Channel[I64].New(1)
+    let task = spawn { _ = ch <- (n * 2) }
+    _ = task.Join()
+    (<-ch) ?? 0
+}
+
+@When(!BuildTarget.HAS_THREADS)
+fun Double(n: I64) -> I64 { n * 2 }
+
+pub fun Main() {
+    Println("threads = \${BuildTarget.HAS_THREADS}")
+    Println("\${Double(21)}")
+}`
+  },
+  {
+    id: "audit-contracts",
+    chapter: explore,
+    file: "audit.lin",
+    previousIds: ["suppress-attrs"],
+    title: pair("调用图审计", "Call graph audits"),
+    topics: pair("core.audit · lin audit"),
+    body: pair(
+      '`lin audit` 沿调用图检查函数上的约束。`NoAlloc` 禁止托管和非托管堆分配，`NoBlocking` 禁止阻塞操作。\n`NoUnsafe` 默认检查当前函数。`transitive: true` 还会检查 `core` 和 `std` 之外的被调函数。\n浏览器只运行示例。本地可运行 `lin audit`，无需 `.lins` 文件。',
+      '`lin audit` checks function annotations along the call graph. `NoAlloc` rules out both managed and unmanaged heap allocations. `NoBlocking` rules out blocking operations.\n`NoUnsafe` checks the annotated function. With `transitive: true` it also checks callees outside `core` and `std`.\nThe browser runs the example. Run `lin audit` locally. No `.lins` file is required.'
+    ),
+    docs: [
+      guide("tooling/audit", "审计规则", "Audit rules"),
+      guide("ai-tools/workflow", "AI 工具", "AI tools")
+    ],
+    code: `import core.audit
+
+fun Twice(x: I64) -> I64 { x * 2 }
+
+@audit.NoUnsafe(transitive: true)
+@audit.NoBlocking
+@audit.NoAlloc
+fun TwicePlus(a: I64, b: I64) -> I64 {
+    Twice(a) + b
+}
+
+pub fun Main() {
+    Println("\${TwicePlus(2, 3)}")
+}`
+  },
+  {
+    id: "ex-contract",
+    chapter: explore,
+    file: "progress.lin",
+    previousIds: ["property-local"],
+    title: pair("边界值与反例", "Bounds and counterexamples"),
+    topics: pair("lin spec · lin mcp"),
+    body: pair(
+      '修正 `Percent`，使负数返回 `0`，大于 `100` 的数返回 `100`，其余值保持不变。\n这里运行固定用例。如果项目提供了 `.lins` 契约，`lin spec verify` 可在本地生成测试。AI 助手可通过 `lin mcp` 获取反例。',
+      'Fix `Percent` to return `0` for negative inputs and `100` for inputs above `100`. Leave all other values unchanged.\nThis exercise runs fixed cases. Locally, `lin spec verify` can generate tests from an optional `.lins` contract. AI assistants can retrieve counterexamples through `lin mcp`.'
+    ),
+    hint: pair(
+      '检查 `Percent(-50)` 的返回值。',
+      'Check the return value of `Percent(-50)`.'
+    ),
+    docs: [
+      guide("ai-tools/contract", "可选契约", "Optional contracts"),
+      guide("ai-tools/verify", "反例验证", "Verification"),
+      guide("ai-tools/mcp", "MCP")
+    ],
+    ...exercise(
+      original,
+      corrected,
+      `pub fun Main() -> I64 {
+    for x in [42, 120, -50, 0, 100] {
+        let y = Percent(x)
+        Println("Percent(\${x}) = \${y}")
+        if y < 0 || y > 100 { return 1 }
+        if x >= 0 && x <= 100 && x != y { return 1 }
+        if x < 0 && y != 0 { return 1 }
+        if x > 100 && y != 100 { return 1 }
+    }
+    0
+}`
+    )
+  },
+  {
+    id: "complete",
+    previousIds: ["advanced-complete"],
     milestone: true,
-    chapter: { zh: "高级篇 · 结业", en: "Advanced · Complete" },
-    title: { zh: "恭喜通关 Lin 互动教程！", en: "You Completed Tour of Lin!" },
-    subtitle: {
-      zh: "从基础语法到泛型、闭包、标准库、serde 与系统级特性，你已经走完了 Lin 的完整能力版图。",
-      en: "From core syntax to generics, closures, stdlib, serde, and systems programming—you've explored the full Lin language."
-    },
-    highlights: {
-      zh: [
-        "泛型、where 约束、运算符 Trait 重载、dyn 与 @Derive",
-        "简洁闭包、尾随 Lambda 与 Seq 惰性序列管道",
-        "defer、panic / recover、std.strings 与 std.json / std.serde",
-        "core.* 零 OS 核心库、unsafe / core.alloc、M:N 协程与 C FFI"
-      ],
-      en: [
-        "Generics, where bounds, operator traits, dyn & @Derive",
-        "Concise closures, trailing lambdas & lazy Seq pipelines",
-        "defer, panic / recover, std.strings & std.json / std.serde",
-        "Zero-OS core.*, unsafe / core.alloc, M:N tasks & C FFI"
-      ]
-    },
-    code: ""
+    title: pair("课程概览", "Tour summary")
   }
 ];
+
+export const curriculum = lessons.filter(lesson => !lesson.milestone);
+export const chapters = [...new Set(curriculum.map(lesson => lesson.chapter))];

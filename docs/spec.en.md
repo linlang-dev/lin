@@ -1,9 +1,10 @@
 # The Lin Programming Language Specification
 
-> **Status**: Draft (Lin `0.21.0`) · **Authoritative**: [spec.md](spec.md) (Chinese) · **English Mirror**: This document  
+> **Status**: Draft for the Lin `0.22` series · **Authoritative text**: [spec.md](spec.md) (Chinese) · **English mirror**: this document
+>
 > **Related**: [Design Decisions & Rationale](decisions.md) · [Compiler Architecture](architecture.md) · [Roadmap](roadmap.md)
 
-This specification defines the lexical structure, grammar, and static and runtime semantics of the Lin programming language. It serves as the single reference for compiler implementations, standard library contracts, official documentation, and external tooling (parsers, formatters, LSP servers, and static analyzers). Design rationale and rejected alternatives live in [decisions.md](decisions.md); compiler internals and backend optimizations live in [architecture.md](architecture.md).
+This specification defines tokens, grammar, static semantics and execution for Lin source files. Sections 2–8 cover tokens through control flow. Sections 9–12 define concurrency, low-level operations, compile-time configuration and runtime boundaries. Appendix A collects the grammar, Appendix B indexes diagnostics, and Appendix C separately describes optional `.lins` contracts. An ordinary Lin program requires no contract files.
 
 ---
 
@@ -11,7 +12,7 @@ This specification defines the lexical structure, grammar, and static and runtim
 
 ### 1.1 Positioning and Core Model
 
-Lin is a statically typed, declarative, locally decidable application-level programming language:
+Lin combines static checking, local type inference, value semantics and explicit references. Three aspects determine how a program is checked.
 
 - **Memory model**: Combines default value types (`struct`, `enum`, `Array[T, N]`) with tracing GC-managed references (`^T`). Non-memory resources are released explicitly with `defer`. Low-level code is isolated behind `unsafe`, unmanaged raw pointers (`*T`), `fixed`, `@NoGC`, and `bare` runtime-free mode.
 - **Generics and polymorphism**: Declarative, 100% invariant generics `[T]`, `trait` bounds, and `dyn Trait` dynamic dispatch. Generic bodies are type-checked once at their declaration site against declared constraints.
@@ -22,7 +23,7 @@ Lin is a statically typed, declarative, locally decidable application-level prog
 - **must / must not**: Mandatory rules; violations are compile-time errors or undefined behavior.
 - **may**: Optional behavior.
 - **Undefined behavior (UB)**: Triggered only by `unsafe` code or violated runtime preconditions; the compiler makes no guarantee about the result.
-- **Implementation note**: Callout blocks document notable behavior or known divergences in the `0.21.0` reference compiler.
+- **Implementation notes** describe the reference compiler. Cache layouts, concrete addresses, diagnostic wording and optimization choices are outside the cross-version interface. Examples take their omitted context from the surrounding rules.
 
 ### 1.3 EBNF Notation
 
@@ -46,6 +47,12 @@ Repetition  = "{" Expression "}" .
 - `…`: Inclusive character range (e.g., `"0" … "9"`).
 - `sep`: Statement or item separator (Section 2.6).
 
+### 1.4 Scope and compilation context
+
+Interpret a source file in the context of its entry module, target, build mode, enabled package features and build parameters. These inputs select the files, imports and declarations to check before resolving names, types and reachable calls. Ordinary and test builds can expose different declarations from the same file. Comparisons between two checks must identify these inputs.
+
+Paths under `core` and `std` refer to the libraries shipped with the toolchain. The text identifies interfaces that affect built-in types, language lowering and runtime behavior. Independently distributed community libraries such as Grove participate through ordinary dependencies and imports.
+
 ---
 
 ## 2. Source Representation and Lexical Elements
@@ -65,7 +72,6 @@ Lin supports four comment forms:
 - **File/module doc comments**: `//!` through end of line; must precede all other tokens in the file.
 - **Block comments**: delimited by `/*` and `*/`; **nesting is supported** (e.g., `/* a /* b */ c */`).
 
-
 ### 2.3 Identifiers
 
 Identifiers name modules, types, traits, functions, variables, fields, variants, and labels:
@@ -82,7 +88,7 @@ Non-ASCII code points follow **Unicode UAX #31** (`XID_Start` and `XID_Continue`
 
 ### 2.4 Keywords
 
-**Reserved keywords (30)** — cannot be used as identifiers anywhere:
+**Reserved keywords** cannot be used as ordinary, unescaped identifiers. Use an escaped identifier as described in `2.3` when a name collides with a keyword. The restrictions on `self`, `Self` and `_` still apply.
 
 ```text
 asm       box       break     const     continue  def       defer
@@ -136,6 +142,15 @@ unsafe    var
    - In a code block `{ stmt ... }`, a trailing expression produces the block's value iff it is **not** followed by an explicit `;`.
 4. **Parenthesized and bracketed lists**: Lists inside `(...)` and `[...]` use `,` as separator; trailing commas are allowed.
 
+**Continuation and branch boundaries.** An expression can continue onto a line beginning with `.` or `?.` when the operator starts strictly to the right of the current statement's initial column. A member name or tuple index must follow. An explicit `;` ends the statement. Recognizable next-arm patterns such as `.Variant =>`, `.Variant if` and `.Variant |` do not extend the chain. Place `else` on the same line as the preceding `}`. A line break produces `SYN014`.
+
+```lin
+fun Label(input: String) -> I64 {
+    let n = input
+        .Len()
+    if n == 0 { 0 } else { n }
+}
+```
 
 ### 2.7 Literals
 
@@ -156,7 +171,7 @@ int_suffix  = "i8" | "i16" | "i32" | "i64" | "i128" | "isize"
 - Decimal integers without `.`, `e`, or `E` may carry `f16`, `f32`, or `f64` (e.g., `1f16`, `1f32`), promoting them to float literals. Non-decimal integers cannot take float suffixes.
 - Unsuffixed integer literals default to `I64`; when an explicit integer expected type is present, they adapt to the target type with compile-time range checking.
 
-> **Implementation note (0.21.0)**: `0b` and `0o` check `U128` (128-bit) overflow during lexing; `0x` and decimal literals retain raw text and are range-checked up to 128-bit during semantic analysis/lowering.
+> **Implementation note.** The lexer checks whether binary and octal literals fit in `U128`. Later stages check hexadecimal and decimal text against the target type up to 128 bits.
 
 #### 2.7.2 Floating-Point Literals
 
@@ -206,13 +221,12 @@ Single-line `"..."` and multiline `"""..."""` strings both support symmetric ext
 
 ### 3.1 Source Files and Directory-as-Module
 
-- **Directory as module**: All `.lin` files in the same directory form a single module whose name is the directory name (must be a valid identifier).
-- Source files contain no module header declaration; a **package** is defined by the root `lin.toml` (see Section 3.3).
-- `*_test.lin` files are automatically skipped outside `test` and `bench` build modes.
-- Top-level ordering: optional `//!` file doc comments → optional `@file:Attr` attributes → all `import` declarations → top-level declarations.
+- **Directories and modules.** The selected `.lin` files in one module directory share module-level declarations and need no module header. Subdirectories in the same package are distinct modules. Section 3.2 defines imports through package aliases and module paths.
+- Directory discovery ignores entries starting with `.` or `_`. Ordinary builds skip `*_test.lin`. Commands that collect tests, including `lin check --include-tests`, can also load test sources and the current package’s development dependencies.
+- A file consists, in order, of file documentation, file attributes, imports and top-level declarations, any of which may be absent. A late `@file:` or an `import` after an ordinary declaration produces `SYN003`. Use `@file:When` to exclude a whole file together with its imports.
 
 ```ebnf
-SourceFile = { FileAttr sep } { ImportDecl sep } { TopDecl sep } .
+SourceFile = { FileAttr sep } { ImportDecl sep } { TopItem sep } .
 ```
 
 ### 3.2 Imports
@@ -227,14 +241,18 @@ ImportItem  = ident [ "as" ident ] .
 - Supports namespace imports (`import std.os`), aliased imports (`import std.os as o`), and explicit selective imports (`import std.os { Args; Exit as OsExit }`).
 - Selective import of a missing symbol reports `SEM032`; inaccessible symbols report `SEM031`.
 - Wildcard imports (`*`) and `pub import` re-exports are not supported.
+- The first path component can be the current package name or a dependency alias. A hyphen in a manifest name becomes an underscore in its import spelling. For example, package `my-kit` can use `import my_kit.sub` for its `src/sub` module. An import alias changes the local name without changing visibility.
 
 ### 3.3 Packages and Manifest (Summary)
 
-A package is defined by `lin.toml`:
+A package is defined by `lin.toml`. The `[package]` table supplies `name` and an `entry` that defaults to `src`. Multiple `[[bin]]` tables can supply individual command names and entry points. Shared library modules remain importable through the package name. The following inputs affect resolution and conditional compilation.
 
-- `[dependencies]` accepts `"owner/name" = "^1.2.3"` (imported by short name) and `alias = { pkg = "owner/name", version = "1.2.3" }`. Each import name must resolve to a single package satisfying all constraints (`PKG007` on conflict).
-- Version constraints: exact tag; `^` locks the first non-zero component; `~` locks major and minor; `*` picks the highest stable release. `lin.lock` records index, source, version, and commit.
-- Build flags: `bare = true` (runtime-free mode; forbids depending on non-`bare` external packages, `PKG010`), `unsafe = true` (function bodies default to `unsafe` without changing the external API contract), `shared = true`, `static = true`, `no_libc = true`, `hot_update = true`, `sourcemap = true` (emits Source Map v3 `.mjs.map` with `//# sourceMappingURL=...` for `--target js`, also enabled via CLI `--sourcemap`).
+- The `lin` field in `[package]` constrains the compiler version. A plain version specifies a minimum and an `=` prefix requires an exact match. A plain version in a dependency entry is exact.
+- `[dependencies]` specifies ordinary dependencies. `"owner/name" = "^1.2.3"` uses the short name by default. `alias = { pkg = "owner/name", version = "1.2.3" }` selects an alias. A `path` is relative to its declaring manifest. `registry` selects a named index. Tables such as `[target.windows.dependencies]` apply only to matching targets.
+- `[dev-dependencies]` applies to builds of the declaring package with development dependencies enabled. These edges are non-transitive. A workspace can declare entries under `[workspace.dependencies]` for members to adopt with `alias = { workspace = true }`. Members share the root `lin.lock`.
+- `[features]` entries expand to local features and optional dependencies. `default` supplies the initial set. Explicit `--features` replaces the root set and `--features=` selects the empty set. A dependency selects features via its own `features` field. Matching root feature names do not propagate automatically. `BuildTarget.Feature("name")` queries the current package.
+- One import name must resolve to a compatible package and version. Conflicts produce `PKG007`. Constraints include exact versions, `^`, `~`, `*` and comparator ranges. The lockfile records resolved sources and versions. `--locked` requires a matching lock, `--offline` disables network access and `--frozen` combines both.
+- `bare`, `unsafe`, `shared`, `static`, `no_libc`, `hot_update` and `sourcemap` affect the runtime, default package checking context or output. Package-level `unsafe = true` leaves public function signatures unchanged. Section 10.5 describes bare-mode dependency checking.
 
 ### 3.4 Visibility
 
@@ -253,9 +271,9 @@ A package is defined by `lin.toml`:
 - Local scope takes precedence over module and imported scopes.
 - Local `let`, `var`, and `const` may shadow outer locals and parameters. Duplicate binding names within a single `let` destructuring pattern are forbidden.
 
-> **Implementation note (0.20.0)**:  
-> 1. Re-declaring `let`/`var`/`const` with the same name in the same block is currently permitted (`let`/`const` shadowing `var` removes mutability; exiting `{ ... }` blocks and `for ... in` loops restores outer bindings and mutability).  
-> 2. At module scope, aside from `def Type` / `def Type: Trait` (`SEM062`) and `enum(Int)` discriminants (`SEM075`), duplicate top-level declarations currently overwrite entries without an explicit error.
+Rebinding in the same block shadows the previous binding from the new binding onward. The new binding determines mutability. Leaving a block or loop restores outer bindings. Duplicate module functions, duplicate inherent blocks in a file and conflicting trait implementations produce `SEM062`. Duplicate integer enum discriminants produce `SEM075`.
+
+> **Implementation note.** The reference compiler treats duplicate declaration kinds inconsistently. A later struct, enum, type alias or module constant may replace an earlier one. Programs should not rely on replacement.
 
 ### 3.6 Naming and Receiver Conventions
 
@@ -320,7 +338,7 @@ Thus `?T ! E` parses as `(?T) ! E`, `T ! ?E` as `T ! (?E)`, and `(A) -> B ! C` a
 
 ```ebnf
 StructDecl  = [ Vis ] "struct" ident [ TypeParams ] ( StructBody | TupleBody ) .
-StructBody  = "{" { StructField sep } "}" .
+StructBody  = "{" [ StructField { sep StructField } [ sep ] ] "}" .
 StructField = { Attr } [ Vis ] [ "let" ] ident ":" Type [ "=" Expr ] .
 TupleBody   = "(" [ TupleField { "," TupleField } [ "," ] ] ")" .
 TupleField  = { Attr } [ Vis ] [ "let" ] Type [ "=" Expr ] .
@@ -333,12 +351,14 @@ TupleField  = { Attr } [ Vis ] [ "let" ] Type [ "=" Expr ] .
 - Zero-field anonymous structs `struct()` and `struct {}` normalize to `Unit`.
 - Value structs whose fields all support equality automatically support `==` and `!=`; named structs may override this via `def T: Eq`.
 
+Explicit initializers take priority during construction. Omitted fields must have an applicable default. Immutability of a `let` field after initialization is independent of whether the containing binding can be reassigned. A `var p` may receive an entirely new value, but this does not permit writes to an individual `let` field of `p`.
+
 ### 4.5 Enumerations (`enum`)
 
 `enum` is a value-type algebraic data type (ADT):
 
 ```ebnf
-EnumDecl     = [ Vis ] "enum" [ "(" Type ")" ] ident [ TypeParams ] "{" { EnumVariant sep } "}" .
+EnumDecl    = [ Vis ] "enum" [ "(" Type ")" ] ident [ TypeParams ] "{" [ EnumVariant { sep EnumVariant } [ sep ] ] "}" .
 EnumVariant  = ident [ TupleVariant | StructBody | "=" Expr ] .
 TupleVariant = "(" [ Type { "," Type } [ "," ] ] ")" .
 ```
@@ -351,11 +371,13 @@ TupleVariant = "(" [ Type { "," Type } [ "," ] ] ")" .
 
 - **`Array[T, N]`**: Fixed-length value array, stack/inline allocated, `@NoGC`-compatible. `N` must be a non-negative compile-time integer constant (literal or simple `const` arithmetic, `SEM072`). In local bindings initialized by a collection literal, annotations may omit args as `Array[T, _]` or `Array`.
 - **`Slice[T]`**: Strictly read-only two-word `{ data, len }` contiguous view without capacity; cannot grow or mutate elements in place. Supports `[a..b]` sub-slicing and is `@NoGC` / `bare` compatible. See Section 9.3 for escape rules.
+- **Views and copies.** Copying an `Array` copies its element values. Copying a `Slice` copies only the view. Read-only access through that view does not freeze the underlying storage through other aliases. With unchanged backing storage, after `let a = [1, 2, 3]`, `let b = a[0..2]` and `a[1] = 10`, the value of `b[1]` is `10`. An independent snapshot requires copying elements.
 
 ### 4.7 `Option[T]` (`?T`) and `Result[T, E]` (`T ! E`)
 
 - `?T` is equivalent to `Option[T]` (`Some(T)` / `None`).
 - `T ! E` is equivalent to `Result[T, E]` (`Ok(T)` / `Err(E)`).
+- Construct the appropriate variant when assigning or returning a value, for example `let value: ?I64 = .Some(3)`. A bare `3` is not implicitly wrapped in `.Some(3)`. Logical semantics are independent of the encodings below.
 - **Built-in `Option` niche layout optimizations**:
 
 | Type | Size (64-bit) | `None` Encoding | FFI-safe |
@@ -380,7 +402,19 @@ TupleVariant = "(" [ Type { "," Type } [ "," ] ] ")" .
 
 - `trait` declares a behavioral contract with optional supertraits (`trait Sub: Super1, Super2 {}`; cycles report `SEM073`), generic parameters (`trait Iter[T]`), and default method bodies.
 - `dyn Trait` is a dynamically dispatched fat pointer (data pointer + vtable pointer); `dyn Sub` flattens supertrait methods.
-- Traits with `Self`-typed parameters are restricted to static generic bounds and cannot be boxed as `dyn Trait`.
+- Conversion of a concrete value to `dyn Trait` is disallowed if a method of the trait or any supertrait mentions `Self` in a result or non-receiver parameter type. A `self` receiver alone does not impose this restriction. Static generic bounds can still use these methods.
+- An associated function without a `self` receiver can be called through a type parameter under the corresponding bound. In this example the caller’s choice of `T` determines the result of `Make`.
+
+```lin
+trait FromInt {
+    fun FromInt(n: I64) -> Self
+}
+
+fun Make[T](n: I64) -> T where T: FromInt {
+    T.FromInt(n)
+}
+```
+
 - `Any` is the built-in empty marker trait satisfied by all concrete types. Every `dyn` value supports `d.Is[T]() -> Bool` and `d.Downcast[T]() -> ?^T` via O(1) vtable `type_id` comparison; target type `T` must be a concrete type (cross-interface `dyn Trait` downcasting is rejected at compile time with `SEM050`).
 
 ### 4.10 Transparent Type Aliases (`type`)
@@ -394,17 +428,19 @@ TypeAliasDecl = [ Vis ] "type" ident [ TypeParams ] "=" Type .
 ### 4.11 Generics and Invariance
 
 - `struct`, `enum`, `trait`, `def`, and `fun` accept `[T, U]` generic parameters.
-- All generic parameters are **100% invariant**.
+- Type parameters are invariant. Even when `T` implements a trait, `List[T]` cannot be implicitly treated as `List[dyn Trait]`.
 - `where` clauses are allowed only on `trait`, `def`, and `fun` (forbidden on `struct` / `enum` / `type`); inline bounds such as `[T: A]` are not supported, and multiple bounds are joined only with `&` (e.g., `where T: A & B`).
 - Generic bodies are type-checked once at declaration; call sites instantiate signatures and verify bounds (`SEM061`).
+- Receiver types and methods can declare separate type parameters. For `fun With[U](self, note: U) -> struct(T, U)` in `def[T] Reading[T]`, the call `r.With[String]("ok")` selects `U` while the receiver supplies `T`.
+- A conditional implementation is available only if its `where` bounds hold after substitution. With `def[T] Wrap[T]: Tag where T: Tag`, the bound restricts the implementing instances of `Wrap`. Constraints do not circumvent implementation uniqueness checks.
 
 ---
 
 ## 5. Type Inference and Conversions
 
-### 5.1 Expected-Type Propagation (O(1) Local)
+### 5.1 Propagating expected types
 
-In contexts with a known local expected type (annotated `let`/`var`/`const`, call arguments, struct field initializers, `return`, `if`/`match` branches, `==`/`!=`, assignment RHS, inside `box`, and piercing `^U`), the following expressions conform in O(1):
+An annotated binding, parameter, field initializer, return position, branch or assignment destination can supply an expected type. The checker propagates this type to the expression being checked. Equality comparisons can also take context from a typed operand. When a `^U` is expected, `box` propagates `U` to its operand.
 
 - **Value literals** `.{ ... }` / `.( ... )`: conform to named/generic/anonymous `struct` or `Unit` (filling default fields). Without an expected type, non-empty literals infer anonymous structs and empty `.()`/`.{}` infer `Unit`.
 - **Implicit enum members** `.Variant` / `.Variant(...)` / `.Variant { ... }`: conform to the expected `enum`; error `SEM048` without an expected type.
@@ -419,7 +455,7 @@ In contexts with a known local expected type (annotated `let`/`var`/`const`, cal
 Only the following controlled implicit conversions are permitted:
 
 1. Structural equivalence between anonymous `struct` types.
-2. Concrete `T` or `^T` converting to `dyn Trait` when `def T: Trait` holds (or `Trait == Any` and `T` is not `dyn`).
+2. When `dyn Trait` is expected, a value `T` or reference `^T` can convert implicitly if the concrete type implements the trait and the dynamic dispatch conditions of section 4.9 hold. `Any` accepts any concrete non-`dyn` type.
 3. Unsuffixed integer/float literals (and pure-literal unary/binary expressions) adapting to an in-range target integer or float type; typed numeric values require explicit `as` casts.
 
 ### 5.3 Explicit `as` and Library Conversion Matrix
@@ -437,7 +473,7 @@ Every valid `expr as T` is a pure value or bit-pattern conversion; it **never ac
 | Fieldless `enum` | Integer (`<Int>`) | `e as T` | Extracts discriminant with two's-complement truncation/extension (e.g. `U32`, `I64`) |
 | Integer (`<Int>`) | `?enum(Int)` | `E.FromRaw(n)` | `as` forbidden; checked constructor returning `?E` |
 | Payload `enum` / `struct` | Integer (`<Int>`) | **Forbidden** | Use `match` or field access (`SEM050`) |
-| `T` / `^T` | `dyn Trait` | `x as dyn Trait` | Requires `def T: Trait` (or `Any`), no `Self` param; `T` boxes on GC heap |
+| `T` / `^T` | `dyn Trait` | `x as dyn Trait` | Subject to section 4.9. A value is boxed, an existing reference can reuse its object |
 | `dyn Trait` | `?^T` / `Bool` | `d.Downcast[T]()` / `d.Is[T]()` | O(1) vtable `type_id` check |
 | `*T` / `CFunc[F]` | `*U` / `CFunc[G]` | `p as *U` / `p as CFunc[G]` | Bit-pattern reinterpret; deref/call requires `unsafe` |
 | `*T` / `CFunc[F]` | Integer (`<Int>`) | `p as T` | Reads numeric address and truncates/extends, `@NoGC`-safe (`USize` recommended) |
@@ -453,9 +489,16 @@ Every valid `expr as T` is a pure value or bit-pattern conversion; it **never ac
 
 ### 5.4 `?.`, `?[i]`, `??`, and `try`
 
-- **`expr?.field` / `expr?.Method(...)` / `expr?[i]` / `expr?[a..b]`**: Requires `expr` of type `?T` (`SEM063`); yields `?U`, short-circuiting to `None`.
+- **Optional access.** The receiver of `expr?.field`, `expr?.Method(...)`, `expr?[i]` or `expr?[a..b]` must have type `?T` or the checker reports `SEM063`. Access short-circuits on `.None`. Access to a value of type `U` yields `?U`. A field already of type `?U` retains one optional layer under `?.`. An index into a present receiver is still bounds-checked.
 - **`lhs ?? rhs`**: Requires `lhs` of type `?T` or `T ! E` (`SEM063`); right-associative, evaluates `rhs` lazily only on `None` / `Err`.
 - **`try expr`**: Requires `expr` of type `?T` or `T ! E` matching the enclosing function's return type (`?U` or `U ! E`, `SEM064`). Unwraps `T` or returns early. Forbidden to exit `defer` or `recover` (`SEM055`).
+
+```lin
+struct Params { value: ?String }
+fun Read(p: ?Params) -> ?String { p?.value }
+```
+
+`Read` yields `.None` both for a missing `p` and for an absent `p.value`. To distinguish these cases, match on the outer option first.
 
 ---
 
@@ -465,16 +508,18 @@ Every valid `expr as T` is a pure value or bit-pattern conversion; it **never ac
 
 | Keyword | Scope | Mutability | Rules |
 |---|---|---|---|
-| `const` | Top-level, `def`, local | Compile-time constant | Scalar or `String` (omit `=` with `@Embed`); local integer `const` requires constant initializer (`SEM072`) |
+| `const` | Top level, `def` block, local | Compile-time constant | A constant expression can supply the type. An explicit annotation constrains it. `@Embed` and required `@BuildParam` use typed top-level declarations without an initializer (section 11.4) |
 | `let` | Local | Runtime immutable | Forbids reassignment and mutating value fields/elements (`SEM016`); `let _ = expr` forbidden (`SEM070`); supports irrefutable destructuring `let .(a, b)` / `let .{ x }` / `let [a, b]` (`Array[T, N]` only) |
 | `let` | Module top-level | Non-rebindable | Thread-safe sync types only (`core.atomic.*`, `Mutex[T]`, `Channel[T]`, `SpinLock`, `OnceFlag`, `Once[T]`, `Lazy[T]`, `WaitGroup`, `RwLock[T]`, or structs thereof; otherwise `SEM047`) |
 | `var` | Local | Runtime mutable | **Bare `var` forbidden at module top level** |
 | `unsafe var` | Module top-level | Runtime mutable | Read/write requires `unsafe` (`SEM040`); accepts `@ThreadLocal` |
 
+`let` restricts reassignment of a binding. A copy of a `^T`, `List[T]` or another shared handle retains access to the same object or storage. Operations provided by such types can mutate shared state. A `let` field of a value type remains subject to section 4.4.
+
 ### 6.2 Functions and Parameters
 
 ```ebnf
-FuncDecl  = [ Vis ] [ "unsafe" ] "fun" ident [ TypeParams ] "(" [ ParamList ] ")" [ "->" Type ] [ WhereClause ] ( Block | sep ) .
+FuncDecl    = [ Vis ] [ "unsafe" ] "fun" ident [ TypeParams ] "(" [ ParamList ] ")" [ "->" Type ] [ WhereClause ] [ Block ] .
 ParamList = Param { "," Param } [ "," ] .
 Param     = [ "var" ] ( "self" | ident ":" [ "..." ] Type ) | "..." .
 ```
@@ -492,7 +537,7 @@ Param     = [ "var" ] ( "self" | ident ":" [ "..." ] Type ) | "..." .
 ### 6.3 `def` Blocks, Orphan Rule, and Extension Methods
 
 ```ebnf
-DefDecl   = "def" [ TypeParams ] TypeName [ "[" TypeArgList "]" ] [ ":" TraitList ] [ WhereClause ] "{" { DefMember sep } "}" .
+DefDecl = "def" [ TypeParams ] TypeName [ "[" TypeArgList "]" ] [ ":" TraitList ] [ WhereClause ] "{" [ DefMember { sep DefMember } [ sep ] ] "}" .
 TraitList = TraitRef { "," TraitRef } .
 ```
 
@@ -546,7 +591,6 @@ Highest to lowest (larger numbers bind tighter; values indicate relative order o
 
 Assignment (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`) is a **statement**, not an expression, and cannot be chained.
 
-
 ### 7.2 Composite Literals and Construction
 
 - **Value literals**: `.{ field: expr; ... }` and `.(e1, e2, ...)` (not restricted by header `suppressStructLit`).
@@ -596,11 +640,11 @@ IfExpr = "if" ( "let" Pattern "=" Expr | Expr ) Block [ "else" ( IfExpr | Block 
 ### 8.3 Pattern Matching (`match`)
 
 ```ebnf
-MatchExpr = "match" Expr "{" { MatchArm sep } "}" .
+MatchExpr = "match" Expr "{" [ MatchArm { sep MatchArm } [ sep ] ] "}" .
 MatchArm  = Pattern [ "if" Expr ] "=>" Expr .
 Pattern   = SinglePat { "|" SinglePat } .
 SinglePat = "_"
-          | [ "-" ] ( int_lit | str_lit | bool_lit | char_lit | byte_lit )
+          | [ "-" ] int_lit | str_lit | bool_lit | char_lit | byte_lit
           | ident
           | "." ident [ "(" [ PatList ] ")" | "{" [ NamedPatList ] "}" ]
           | ident "." ident [ "(" [ PatList ] ")" | "{" [ NamedPatList ] "}" ]
@@ -614,6 +658,8 @@ SinglePat = "_"
 - Enum variant paths allow `Enum.Variant` or implicit `.Variant` (not `mod.Enum.Variant`).
 - Pattern bindings are immutable.
 - `match` must be **exhaustive** (`SEM076`); guarded arms do not count toward unconditional exhaustiveness.
+- If several arms can match, the first arm in source order whose pattern matches and whose guard holds is selected. Bindings are visible to that arm’s guard and result. A false guard continues to the next arm.
+- Sequence elements match from the left. Without `...` the length must match exactly. A final `...` or `..._` ignores the remainder, while `...rest` binds it. Use `match` or `if let` when the length depends on runtime data.
 
 ### 8.4 Loops (`for`) and Labels
 
@@ -627,6 +673,7 @@ ForExpr = [ ident ":" ] "for" ( Block
 - Supports infinite loops (`for { ... }`), condition loops (`for cond { ... }`, `Bool`), `for let pat = expr { ... }`, and iteration (`for x in iter` / `for i, v in iter` over `List`, `Slice`, `Array`, `Set`, `Map`, and `Iter[T]`).
 - Only `for` loops may be labeled (`label: for ...`). `break [label]` and `continue [label]` target the innermost or named loop (`SEM067` if undefined).
 - `match` and `select` do not intercept `break` or `continue`.
+- `lo..hi` excludes the upper bound, `lo..=hi` includes it. Iteration over an `Iter[T]` repeatedly calls `Next` for a `?T` and stops at `.None`. A `for let` evaluates its right side each iteration and stops on the first failed match.
 
 ### 8.5 Divergence, `return`, `panic`, and `recover`
 
@@ -634,13 +681,25 @@ ForExpr = [ ident ":" ] "for" ( Block
 - Diverging branches are skipped during `if`/`match` type merging; code after a diverging statement emits `WARN001`.
 - `recover { ... }` and `recover expr` return `T ! String`, catching inner `panic` messages as `Err(String)` (zero GC closure allocation, `@NoGC`-safe).
 - `return`, `break`, `continue`, and `try` are forbidden from exiting `recover` (`SEM055`).
+- **Implementation limit**. The current `wasm32-wasi` backend can skip calls inside `recover` even when no `panic` occurs. Programs that rely on recovery need a target that implements this operation.
 
 ### 8.6 `defer`
 
-- `defer stmt` / `defer { ... }` pushes a cleanup action onto the current coroutine's defer stack (supports repeated pushes in loops; captured snapshots are GC-tracked).
+- `defer expr`, including `defer { ... }`, registers an action for the current function. Repeated executions register separate actions.
 - Deferred actions execute deterministically in **LIFO** order on normal return or `panic` unwinding.
 - A `panic` inside a `defer` is caught by the outer unwind while remaining deferred actions continue to run.
 - `return`, `break`, `continue`, and `try` are forbidden from exiting `defer` (`SEM055`).
+
+In a loop, each execution of `defer` registers another action. Leaving one iteration does not run these actions. The example prints `done` followed by `2`, `1` and `0`. For cleanup at the end of every iteration, place the work of one iteration in its own function.
+
+```lin
+fun Visits() {
+    for i in 0..3 {
+        defer { Println("${i}") }
+    }
+    Println("done")
+}
+```
 
 ---
 
@@ -651,6 +710,7 @@ ForExpr = [ ident ":" ] "for" ( Block
 - `spawn expr` and `spawn { ... }` execute concurrently in a new coroutine and return `Task[T]`.
 - `t.Join() -> T` waits for completion and returns the value; uncaught panics are rethrown at `Join`.
 - `spawn recover { ... }` returns `Task[T ! String]`.
+- `spawn` creates a task boundary. Captures obey closure and slice escape rules. Spawning does not wait for completion or guarantee completion in creation order. Code that depends on a result must synchronize, for example through `Join()` or a channel.
 - Using `spawn`, `select`, or `<-` on a `!BuildTarget.HAS_THREADS` target reports `SEM065`.
 
 ### 9.2 Channels (`Channel[T]`), `<-`, and `select`
@@ -660,12 +720,13 @@ ForExpr = [ ident ":" ] "for" ( Block
   - Receive: `<-rx` returns `?T` (`None` when closed and empty).
   - Send: `tx <- val` returns `Unit ! ChanSendError`.
 - **Non-blocking and close**: `TryRecv`, `TrySend`, and idempotent `Close`.
+- `Close` ends successful sends. Already buffered values can still be received, followed by `.None` once drained. `Split()` separates the sending and receiving capabilities of the same channel into `Sender[T]` and `Receiver[T]`. With a bounded buffer a producer waiting for space and a consumer waiting for the producer to terminate before reading can deadlock.
 - **Multiplexing (`select`)**:
 
 ```ebnf
-SelectExpr = "select" "{" { SelectArm sep } "}" .
+SelectExpr = "select" "{" SelectArm { sep SelectArm } [ sep ] "}" .
 SelectArm  = "_" Block
-           | [ "let" ( ident | "_" ) "=" ] ( "<-" Expr | Expr "<-" Expr ) [ "if" Expr ] Block .
+           | [ "let" Pattern "=" ] ( "<-" Expr | Expr "<-" Expr ) [ "if" Expr ] Block .
 ```
 
   - `select` arms do **not** use `=>` and require a `{ ... }` block body. `_` is an optional default arm (at most one, no `if` guard). Empty `select` or multiple `_` arms report `SEM060`.
@@ -674,10 +735,12 @@ SelectArm  = "_" Block
 ### 9.3 GC Pinning (`fixed`) and `Slice[T]` Escape Rules
 
 - **Non-moving tracing GC**: Managed objects do not relocate while alive (no concurrent compaction).
+- **Collection and resources.** The native runtime supports concurrent marking. The managed WASM32 and JS runtimes support incremental collection. Collection strategy, amount of work and timing provide no program-level synchronization. Owners still release unmanaged memory, file descriptors and external handles explicitly.
 - **Pinning scopes (`fixed`)**: `fixed (a, b, ...) { ... }` and `fixed (a, b, ...) expr` form lexical GC keep-alive boundaries guaranteeing targets remain alive until the scope exits (including nested synchronous calls, excluding newly created inner closures or `spawn`). `fixed` does not alter variable types, performs zero heap allocation, and is `@NoGC`-safe.
   - Targets must contain GC-managed storage (`^T`, `String`, `StringBuilder`, `Slice[T]`, `List`, `Map`, `Set`, `Channel`/`Sender`/`Receiver`, `Task`, `Mutex`, function/closure, `dyn`, or composites containing them); otherwise `SEM010`.
   - Direct `fixed (slice)` is allowed together with in-block `unsafe slice.AsPtr()` for zero-copy raw-pointer access: the GC traces `Slice[T].ptr` as an interior pointer to keep its backing heap object alive (empty or stack/static-backed slices are also valid; writing through a raw pointer into read-only backing memory remains UB).
   - `fixed` is tracked per variable/member path: calling `x.AsPtr()` requires `x` itself or an owning prefix (e.g., `fixed (obj)` covers `obj.buf`, `fixed (list)` covers `list[i]`) to be pinned in the enclosing scope; other unpinned variables or temporary expressions report `SEM040`.
+  - Keeping an object live does not copy or transfer ownership of an external resource. A `fixed` scope around an asynchronous submission gives no liveness guarantee for a later callback.
 - **`Slice[T]` escape rules (`SEM077`)**:
   - Slices originating from `Slice[T]` literals, non-`^T` stack `Array[T, N]` slicing/`.AsSlice()`, or propagated through composite literals/`?.`/`??`/`try`/branches/calls are tracked as **stack-origin slices**.
   - **Stack-origin slices** must not escape via return values, struct/enum/tuple literals, assignment to fields/indices/`*p`/globals, `box`, channels, heap containers, closures, or `spawn`.
@@ -724,6 +787,7 @@ The following trigger undefined behavior (only reachable when `unsafe` operation
 - `@Export("symbol", abi: "...")` exports a C-visible symbol (the symbol name must be pure ASCII; `abi` follows the same rules as `@Extern`); forbidden on generic functions, `def` methods, bodyless functions, or combined with `@Extern` (`SEM060`).
 - `@ReprC` applies to `struct` (all fields must be FFI-safe) and fieldless `enum(Int)` (must declare a 64-bit or smaller integer base type); otherwise `SEM042`.
 - **FFI-safe types**: 64-bit or smaller fixed-width integers (`I8`–`I64`, `U8`–`U64`)/`ISize`/`USize`/`core.ffi` C integers, `F32`/`F64`, `Bool`, `Unit`/`CVoid`, `*T`, `?*T`, `CFunc[F]`, `?CFunc[F]`, `@ReprC struct`, `@ReprC enum(Int)` (e.g., `std.ffi.GcHandle`), and `Array[T, N]` of FFI-safe elements. **`F16`, `I128`, and `U128` are NOT FFI-safe** (C compilers and platforms do not agree on register ABIs for `_Float16`/`__fp16` and `__int128`): pass `U16` bits (`ToBits`/`FromBits`), a `@ReprC struct { lo: U64; hi: U64 }` (`FromParts`/`Low`/`High`), or pointers `*F16`/`*I128`/`*U128` across FFI boundaries. Non-FFI-safe types in `@Extern`/`@Export` signatures, C varargs, or exported globals report `SEM043` (`SEM042` inside `@ReprC struct`).
+- **C variadics on Apple ARM64.** On `aarch64-macos` and `aarch64-ios`, variadic arguments following the last fixed parameter are passed on the stack. Casting a variadic symbol such as `open` to a fixed-signature `CFunc[F]` does not preserve the required calling convention. Use an `@Extern` declaration ending in `, ...` or a wrapper with a matching fixed signature.
 
 ### 10.4 Inline Assembly and Low-Level Primitives
 
@@ -737,9 +801,10 @@ The following trigger undefined behavior (only reachable when `unsafe` operation
 ### 10.5 `@NoGC` and `bare` Mode
 
 - **`@NoGC` (`SEM041`)**: Function/method `@NoGC` and `@file:NoGC` (implied by `@Bare`, `@PanicHandler`, `@Interrupt`, `@Naked`, `@Extern`) forbid GC heap allocations and calling non-`@NoGC` functions/methods:
-  - Forbidden: `box`, closures, `spawn`, string interpolation, string `+`, GC collection/map literals (`List`/`Set`/`Map`), `dyn Trait` boxing, and allocating APIs (`DebugString`, deprecated `I64ToString`, `StringBuilder`, `Mutex.New`, `List.Push`, `Map.Set`, `Set.Add`, `Seq`, `String.Chars`, etc.).
-  - Allowed: value types `?T` / `T ! E`, `try`, `match`, `defer`, `recover`, `Array[T, N]`, `Slice[T]` literals, `b"..."`, static generics `[T]`, `*T`, `core.*` (including `core.ffi`, `core.alloc`, `core.sort`), and `@NoGC` helpers in `std.alloc`.
-- **`bare` mode**: Package `bare = true` / CLI `--bare` (and `*-none` / `freestanding` bare-metal and `*-uefi` firmware targets) implies `@NoGC`, omits GC and scheduler linking, disables runtime builtins `Print`/`Println`/`Assert` (`SEM065`), and forbids depending on non-`bare` external packages (`PKG010`; `core.*` is always allowed).
+  - Operations that allocate managed storage are prohibited, including `box`, capturing closures, `spawn`, string concatenation and interpolation, managed collection literals and conversions that need dynamic boxing. Calls must satisfy the `@NoGC` requirement.
+  - Value options and results, static generics, `match`, `try`, `defer`, fixed arrays, slices and conforming `core` APIs remain available. `@NoGC` permits explicit unmanaged allocation. See section 11.6 for additional allocation, blocking and unsafe-call checks.
+- **Runtime-free builds.** `bare = true` or `--bare` disables the GC and scheduler. Functions are checked under `@NoGC`. Host runtime operations such as `Println` produce `SEM065`. A dependency may provide both hosted and runtime-free implementations. Code that remains after conditional compilation must satisfy the current target’s restrictions, including the ban on unguarded GC operations.
+- Consult the target’s capability flags. Default `wasm32-none` and `js-none` builds have managed runtimes despite the target suffix. Section 12.1 describes runtime-free firmware and UEFI entry points.
 
 ---
 
@@ -755,12 +820,14 @@ AttrArg  = [ ident ":" ] Expr .
 ```
 
 - Attribute groups `@Attr { decl1; decl2 }` flatten and propagate `@Attr` to each member declaration.
-- File-level attributes (`@file:NoGC`, `@file:Bare`, `@file:Unsafe`, `@file:When`) must precede `import`.
+- File attributes precede imports and declarations. `@file:NoGC`, `@file:Bare`, `@file:Unsafe`, `@file:Suppress`, `@file:HotUpdate` and `@file:When` propagate relevant constraints to declarations or control inclusion of the file.
 - Arguments may be positional or named and must be compile-time constants (`SEM046` undefined, `SEM047` invalid argument, `SEM068` invalid target, `SEM069` duplicate).
 - Annotating a `struct` with `@Attribute` defines a custom attribute (`Attribute` is a built-in `struct` with optional fields `targets: Slice[AttrTarget] = [.All]` and `allowMultiple: Bool = false`, e.g., `@Attribute(targets: [.Func])`). Custom attribute fields must be compile-time constant scalars, `String`, fieldless `enum`, or slices thereof (`SEM045`); field defaults distinguish optional fields.
 - `AttrTarget` variants: `All`, `Struct`, `Enum`, `Trait`, `Def`, `Func`, `Method`, `Field`, `Const`, `GlobalVar`, `TypeAlias`, `Param`.
 
-### 11.2 Built-in Attributes (29)
+### 11.2 Attributes recognized by the language, libraries and tools
+
+The table covers compiler attributes and the `serde` and `audit` attributes that require their respective imports. Placement, repeatability and the phase that consumes an attribute are distinct.
 
 | Attribute | Targets | Repeatable | Description |
 |---|---|:---:|---|
@@ -776,6 +843,7 @@ AttrArg  = [ ident ":" ] Expr .
 | `@Inline(enable: Bool = true)` | `Func`, `Method` | No | Inlining hint/suppression |
 | `@Cold` | `Func`, `Method` | No | Cold-path hint (suppresses inlining by default, symmetric to `@Inline`) |
 | `@TailRec` | `Func`, `Method` | No | Guaranteed self-tail-recursion: statically requires all self-calls to be in tail position with no `var` parameters or `defer`/`recover` (otherwise `SEM066`), and unconditionally lowers them to an O(1)-stack loop in IR even under `--opt=none` |
+| `@HotUpdate` | `Func`, `Method` (also `@file:`) | No | Select a function, method or file for a hot-update build. A manifest can opt in the whole package |
 | `@Weak` | `Func`, `Method`, `GlobalVar` | No | Weak symbol (emits `STB_WEAK` in bare-metal ELF32/ELF64 `.symtab`, ELF64 `.dynsym`, and `.a` archives; metadata-only on PE/Mach-O/WASM/JS) |
 | `@Deprecated(message: String = "", replace: String = "", since: String = "", errorSince: String = "", level: DeprecationLevel = .Warning)` | `Struct`, `Enum`, `Trait`, `Func`, `Method`, `Field`, `Const`, `GlobalVar`, `TypeAlias` | No | Marks deprecated: emits `WARN003` (with migration `help` from `replace`), or escalates to compile error `SEM079` when `level: .Error` or declaring package/stdlib version reaches `errorSince` (SemVer validated) |
 | `@Export(symbol: String = "", abi: String = "")` | `Func`, `Method`, `GlobalVar` | No | Exports a C ABI symbol with optional `"c"` / `"win64"` / `"sysv64"` calling convention (`SEM060` / `SEM044` / `SEM065`) |
@@ -797,6 +865,7 @@ AttrArg  = [ ident ":" ] Expr .
 | `@Intrinsic` | `Struct`, `Enum`, `Func`, `Method` | No | Compiler intrinsic; restricted to `core`/`std` (`SEM078`) |
 | `@Derive(traits: Slice[DeriveTrait])` | `Struct`, `Enum` | No | Automatically derives `.Ord` and/or `.ToString` (`SEM061` if any field or variant payload lacks the trait) |
 | `@serde.Serializable(renameAll: Naming = .None, denyUnknown: Bool = false)` | `Struct`, `Enum` | No | `std.serde` serialization Source Generator marker (emits in-module `serde.Serialize`/`Deserialize`, paired with `@serde.Field`) |
+| `@serde.Field(rename, skip, skipIfNone, default)` | `Field` | No | Set the serialized key, skip a field, omit absent options when encoding or enable a missing-field default. The name defaults to the empty string and the Boolean flags to `false` |
 | `@audit.NoAlloc` | `Func`, `Method` | No | `core.audit` / `lin audit` call-graph contract: forbids reachable GC/unmanaged allocations and unverified `@Extern` or indirect calls (`AUD001`, no signature coloring) |
 | `@audit.NoBlocking` | `Func`, `Method` | No | `core.audit` / `lin audit` call-graph contract: forbids reachable blocking primitives and `@Extern(..., blocking: true)` (`AUD002`) |
 | `@audit.NoUnsafe(transitive: Bool = false)` | `Func`, `Method` | No | `core.audit` / `lin audit` contract: forbids `unsafe` / `@Extern` in the function (and non-`core`/`std` callees when `transitive: true`) (`AUD003`) |
@@ -812,9 +881,9 @@ AttrArg  = [ ident ":" ] Expr .
 |---|---|---|
 | `BuildTarget.OS` | `TargetOS` | `.Windows`, `.Linux`, `.MacOS`, `.FreeBSD`, `.Android`, `.Ohos`, `.Ios`, `.IosSim`, `.Wasi`, `.Uefi`, `.Freestanding` |
 | `BuildTarget.ARCH` | `TargetArch` | `.X86_64`, `.AArch64`, `.Wasm32`, `.RiscV32`, `.RiscV64`, `.LoongArch64`, `.Thumbv7em`, `.Js` |
-| `BuildTarget.MODE` | `BuildMode` | `.Normal` (regular build), `.Test` (test), `.Bench` (benchmark) |
+| `BuildTarget.MODE` | `BuildMode` | `.Normal` (regular build), `.Test` (test), `.Bench` (benchmark), `.Fuzz` (fuzzing) |
 | `BuildTarget.IS_UNIX` | `Bool` | Whether the target is Unix-like |
-| `BuildTarget.IS_TEST` | `Bool` | Whether building in test mode |
+| `BuildTarget.IS_TEST` | `Bool` | `true` in `.Test`, `.Bench` and `.Fuzz` modes, `false` in `.Normal` |
 | `BuildTarget.POINTER_WIDTH` | `I64` | Target pointer width (`32` or `64`) |
 | `BuildTarget.HAS_GC` | `Bool` | Capability bit: GC runtime available |
 | `BuildTarget.HAS_FS` | `Bool` | Capability bit: filesystem available |
@@ -824,12 +893,23 @@ AttrArg  = [ ident ":" ] Expr .
 | `BuildTarget.Param(name: String)` | `String` | Reads a compile-time parameter as `String` (`""` if unset; usable in `@When`) |
 | `BuildTarget.ParamBool(name: String)` | `Bool` | Reads a compile-time parameter as `Bool` (`true`/`1` is true; unset/`false`/`0` is false) |
 | `BuildTarget.ParamInt(name: String)` | `I64` | Reads a compile-time parameter as `I64` (`0` if unset; usable in `@When`) |
+| `BuildTarget.Feature(name: String)` | `Bool` | Query the current package’s enabled features, as described in section 3.3 |
+
+These values are available in compile-time conditions. A file-level gate also protects the imports of the file. A declaration excluded by `@When` does not participate in duplicate checks for that target. The two declarations below are mutually exclusive for any value of the thread capability.
+
+```lin
+@When(BuildTarget.HAS_THREADS)
+fun Mode() -> String { "parallel" }
+
+@When(!BuildTarget.HAS_THREADS)
+fun Mode() -> String { "serial" }
+```
 
 ### 11.4 Compile-Time Asset Embedding (`@Embed`) and Build Parameters (`@BuildParam`)
 
 `@BuildParam("key")` attaches to a top-level `const` (`String`, `Bool`, or `I8`/`I16`/`I32`/`I64`/`ISize`/`U8`/`U16`/`U32`/`U64`/`USize`) with precedence **`CLI -P/--param` > `lin.toml [params]` > code default**. Omitting `=` marks the parameter required (missing or invalid/out-of-range values report `SEM065`). Pass parameters on the CLI via `-P k=v`, `-Pk=v`, `-P flag` (defaults to `true`), `--param k=v`, or `--param=k=v`. Unused CLI parameters emit `WARN006`. Defaults may be declared in `lin.toml` under `[params]` (strings, booleans, and integers with optional `_` separators).
 
-`@Embed("path")` or `@Embed("path", optional: true)` attaches to a top-level `const` (omitting `=`). Paths are relative to the source file; empty, absolute, and `..` paths are rejected (`SEM065`). Pruned `@When` branches are not read from disk.
+`@Embed("path")` or `@Embed("path", optional: true)` attaches to a top-level `const` (omitting `=`). Paths are relative to the source file; empty, absolute, and `..` paths are rejected (`SEM065`). Pruned `@When` branches are not read from disk. A missing file or an empty match reports `SEM065` by default. With `optional: true`, the result is an empty string, byte slice or `embed.Fs` according to the declared type. Path and type restrictions still apply.
 
 - **Single file**: binds to `String` or `Slice[U8]` (placed in `.rodata`; works in `bare` mode).
 - **Directory / glob**: binds to `core.embed.Fs` (e.g., `@Embed("assets/**/*.txt")`), a zero-GC read-only LEF2 binary archive in `.rodata` (`Len`/`IsEmpty`/`Has`/`Get`/`GetString`/`PathBytesAt`).
@@ -841,13 +921,25 @@ Code generation runs as standalone pure-Lin subprocesses registered under `[[gen
 - **`phase = "pre"`**: Runs before source collection, consumes declared external `inputs`, and emits into an isolated generated directory added to the module search path.
 - **`phase = "sem"` (default)**: Runs after parsing and initial semantic analysis, receives a read-only semantic snapshot JSON, and returns `.gen.lin` sources plus diagnostics mapped back to original source lines.
 
+### 11.6 Checking phases and tool boundaries
+
+| Mechanism | Subject | When it applies |
+|---|---|---|
+| Types, visibility, `@NoGC` and `unsafe` | Program in the selected compilation context | Ordinary semantic checking |
+| `@Test`, `@Bench`, `@Fuzz` | Marked test, benchmark and fuzz entry points | Mode-specific discovery and execution. An ordinary program does not run the test driver |
+| `lin lint` | Suspicious expressions, branches, unhandled results and redundant constructs | Produces `LINT` diagnostics in Appendix B.4 |
+| `core.audit` | Unsafe boundaries and reachable allocations and blocking calls | Checked by `lin audit` without changing function types |
+| `.lins` | Module declarations, call policies and sampled behavior | Optional `lin spec` commands, see Appendix C |
+
+`@audit.NoUnsafe` checks the current function’s use of `unsafe` and `@Extern` by default. `transitive: true` extends the check to callees outside `core` and `std`. `@audit.Trust` identifies an explicitly trusted boundary. An empty `reason` produces `AUD005`. The justification should be independently reviewable.
+
 ---
 
 ## 12. Program Execution and Runtime Boundaries
 
 ### 12.1 Entry Point and Termination
 
-- The entry point for hosted and desktop `bare` programs is `pub fun Main() -> I64` (or `pub fun Main()`, exiting with code `0`; bare-metal targets permit `pub fun Main()`).
+- An ordinary executable built from a file or package starts at `pub fun Main() -> I64` or `pub fun Main()`. The former supplies its result to the host as the exit status. The latter returns status zero on normal completion. Libraries, exported modules and test drivers have their own entry rules.
 - In `bare` mode, `Main` runs as a plain synchronous function rather than a coroutine `Task`.
 - **Custom `_start` and UEFI `efi_main` entry (`bare` mode only)**: Under `bare = true` / `--bare` / `*-none` / `*-uefi` targets, user code may take over the program entry point with `@Export("_start")` (typically combined with `@Naked`, or as a regular `@NoGC` function); on `*-uefi` targets (`x86_64-uefi`, `aarch64-uefi`, `riscv64-uefi`, `loongarch64-uefi`), user code may also define `@Export("efi_main") pub fun EfiMain(imageHandle: *CVoid, systemTable: *CVoid) -> USize` directly as the PE32+ EFI Application `AddressOfEntryPoint`. Defining `Main()` is then optional (defining both remains valid). Native and bare-metal backends skip emitting the built-in `_start` / `Reset_Handler` bootstrap stub and point the artifact entry (`e_entry` / `AddressOfEntryPoint` / `LC_MAIN` / Cortex-M Reset Vector with Thumb bit `| 1`) directly to the user entry. Defining `@Export("_start")` outside `bare` mode is rejected at semantic analysis with `SEM060`.
 - On normal return, all pending `defer`s execute. An uncaught `panic` invokes the global `@PanicHandler` if registered (not invoked when caught by `recover`); `bare` mode defaults to a hardware trap (`ud2` / `brk #0` / `unreachable` / `ebreak`).
@@ -859,104 +951,194 @@ Code generation runs as standalone pure-Lin subprocesses registered under `[[gen
 - **Bounds checks**: Out-of-bounds indexing or slicing on `Array`, `Slice`, `List`, and `String` triggers `lin_panic`.
 - **Floating-point**: Follows IEEE-754 (`F16` / `F32` / `F64`).
 
-### 12.3 Core and Standard Library Contracts (Summary)
+### 12.3 Library interfaces used by the language
 
-The following types and packages from `core` / `std` integrate directly with language syntax (see the online API Docs for full APIs):
+This section defines library behavior on which the language and tools depend. For other signatures, target availability and error variants consult the matching `core` and `std` module declarations.
 
-- **Language-integrated core types**: `List[T]`, `Map[K, V]`, `Set[T]` (lightweight value handles with reference semantics; keys require `Eq` + `Hash`), `StringBuilder`, `Seq[T]`, `MutListView[T]`, `Iter[T]`, `ReadSeq[T]`, `MutSeq[T]: ReadSeq[T]`, `Close`, `ToString`, `Eq`, `Ord`, `Hash` (`Ordering`/`TargetOS`/`TargetArch`/`BuildMode` implement `@NoGC Hash`).
-- **`core.*` (zero-OS, zero-GC, `--bare` and WASM compatible)**:
-  - `core.ffi` (`CChar`..`CVoid`, `CFunc[F]`, `CStr`), `core.alloc` (`Allocator`, `FixedBufferAllocator`, `TryAllocOne`/`TryAllocArray`/`FreeOne`/`FreeArray`), `core.sort` (closure-free `@NoGC` iterative Introsort and binary search: `IsSorted*`/`BinarySearch*` over `ReadSeq[T]`, `Sort*`/`Reverse` over `MutSeq[T]`, replacing removed `std.prelude.SortRange`).
-  - `core.embed.Fs` (`@Embed` read-only LEF2 archive), `core.bits` (SWAR bit counts and LE/BE endian read/write), `core.math` (unified `@NoGC` IEEE-754 `ParseF64`/`FormatF64` kernel, WASM32-trap-safe math functions, and `I64`/`U64`/`USize` `Checked*`/`Saturating*` extension methods), `core.mem`, `core.fmt` (`ByteWriter`, `FixedBuf`, and `WriteString` replacing `WriteStr`), `core.sync` (`SpinLock`, `OnceFlag`, keeping `var self` + `Abort(var self)`), `core.atomic`, `core.arch`, `core.cpu` (zero-GC CPU feature detection `Feature` / `Has`, short-circuited at compile time under `--cpu`), `core.mmio` (8/16/32/64-bit `Reg*`/`RoReg*`/`WoReg*`, `FromAddr`), `core.buf` (`RingBuf`, `FixedVec[T]: MutSeq[T]`), `core.simd` (128-bit and 256-bit vectors and operator traits), and `core.hint`.
-- **`std.*` (application-level standard library; read-only byte inputs take `Slice[U8]`, lengths/indices use `I64`, structured errors replace `! String` and sentinels; `std.cli` and `std.log` removed in `0.20.0`)**:
-  - `std.prelude`: `List.Pop(var self) -> ?T`, `List.{AsSlice, Cap}`, `*.IsEmpty()`, `{List, Map, Set, StringBuilder}.{WithCapacity, Reserve, Clear}`, `StringBuilder.AppendSlice(Slice[U8])`, `String.FromBytes(Slice[U8])`, `String.Chars()`, `Mutex.With[R](self, (^T) -> R) -> R` (`SortRange` removed).
-  - `std.strings`: `Char.FromCode(U32) -> ?Char`; strict scalar `Parse(String) -> ?T` (no implicit `Trim()`); `IndexOf`/`LastIndexOf -> ?I64`, `ToAsciiLower`/`ToAsciiUpper`, `String.Join(Slice[String], sep)`, `Split("")` by UTF-8 codepoints.
-  - `std.io` & `std.bytes`: `IoError`/`IoErrorKind: Hash`, `Reader`/`Writer`/`Flush`/`Seeker`/`SeekFrom`, `BufReader`/`BufWriter`/`LimitReader`; `std.bytes` provides `def Slice[U8]` extension algorithms (symmetric with `std.strings`, while slice equality uses native value-semantic `Slice[T]` `==`/`Eq`), `bytes.Join`, and an auto-compacting `Buffer: io.Reader, io.Writer, fmt.ByteWriter, ToString` backed by `core.mem.Move`.
-  - `std.runtime`: split by capability bit into `gc.lin` (`HAS_GC`: `GcCollect()`, `GcStats: ToString`, `ReadGcStats()`, heap profiling) and `sched.lin` (`HAS_THREADS`: `Yield`, `Blocking`, `DumpTasks`, `WaitSlot: Close`, CPU profiling); `CollectCpuProfile` removed.
-  - `std.fs`, `std.os` & `std.process`: `std.fs` provides `ReadBytes`, `WriteBytes(path, Slice[U8])`, `IsDir`, `Lstat`, `ReadLink`, `File.{Seek, Sync, ReadAllString, WriteString -> Unit ! IoError}`, and non-symlink-following `RemoveAll`; `std.os` provides `HostOs`, `TempDir`, `Executable`, `ReadStdinLine -> ?String ! IoError`, `Stdin`/`Stdout`/`Stderr` (`Flush`, `RunCmd` removed); `std.process` provides `Command.{EnvRemove, EnvClear}` and `Output.IsSuccess`.
-  - `std.crypto`, `std.tls`, `std.net` & `std.http`: `std.crypto` provides pure-Lin modern cryptography (SHA-256/384/512, HMAC/HKDF, AES-128/256-GCM, ChaCha20-Poly1305, X25519, Ed25519, ECDSA P-256/P-384, RSA PKCS#1 v1.5 & PSS, ASN.1 DER/PEM, PKCS#8 v1/v2 private key parsing, X.509 chain verification, and `@NoGC` `ConstantTimeEq`/`Zeroize`); `std.tls` provides a zero-dependency RFC 8446 TLS 1.3 client and minimal single-certificate server (`tls.Stream.Connect`/`ConnectWith`, `tls.ServerConfig.FromPem` + `tls.Stream.AcceptWith`, OS root store `LoadSystemRoots`, bidirectional `KeyUpdate`, and dynamic `SetReadTimeout`/`SetWriteTimeout`); `std.net` unifies `! io.IoError`, `time.Duration`, `FooWith(opts)`, `Shutdown`/`LocalAddr`/`PeerAddr`, Windows UDP IOCP, and pure-Lin DNS; `std.http` provides a pure-Lin HTTP/1.1 and native HTTPS (TLS 1.3) client/server stack (`HttpError`, `Transport`/`DefaultTransport`, pooled Keep-Alive `Client`, `Request`/`Response`, WHATWG SSE streaming `OpenSse`/`SseReader` and `ResponseWriter.BeginSse`/`SseWriter`, and streaming/upgrade hooks `Server.ServeWithWriter` + `ResponseWriter.Hijack`).
-  - `std.json`, `std.encoding`, `std.hash`, `std.rand`, `std.sync`, `std.time`, `std.ffi`, `std.alloc`, `std.testing`, `std.hot`: `std.json` uses `Value.Obj(Map[String, Value])`, `JsonError`, strict defaults (`allowDuplicateKeys: false`, `maxDepth: 128`), and `ParseWith`/`StringifyWith`/`TryStringifyWith`; `std.encoding` provides `EncodingError`, strict RFC 4648 Base64, and RFC 3986 URL + `FormUrl*`; `std.hash` provides `@NoGC` `Fnv1a64`/`Crc32` and `Sha256(Slice[U8]) -> Array[U8, 32]`/`Sha256Hasher`; `std.rand` separates `@NoGC` `Rng` (`FromSeed`/`NextRange`) from `AppendBytes`; `std.sync` provides `Once`/`Lazy`/`WaitGroup`/`RwLock[T]` (`self` receivers; guards take `var self` on `Unlock`/`Close`); `std.time` (`Duration`/`Instant`/`SystemTime: Hash` and `Channel`/`Receiver.RecvTimeout(Duration)`); `std.ffi` (`ToCString -> ?*U8`, `GcHandle` `FromRaw`/`ToRaw`/`Close`); `std.alloc` (`SystemAllocator`/`ArenaAllocator`/`PoolAllocator: core.alloc.Allocator`, `TryAllocUninit`); `std.testing` (`AssertOk`/`AssertErr`/`AssertSome`/`AssertNone`); `std.hot` (`runtime/hot/` RCU VM facade, `OnReload((Report) -> Unit)`).
+| Interface | Language or runtime boundary |
+|---|---|
+| `core.prelude`, `std.prelude` | Supply the built-in names available to the current build without ordinary imports. Extension methods in other modules must be in scope |
+| `Option[T]`, `Result[T, E]` | The type notation in section 4.7 and short-circuit and propagation rules in section 5.4 operate on these variants |
+| `List[T]`, `Map[K, V]`, `Set[T]` | Copying a handle shares contents. Keys in maps and sets need `Eq` and `Hash`. Equal keys must produce equal hashes |
+| `Array[T, N]`, `Slice[T]` | Inline value and read-only view respectively. A slice has no independent ownership. Escape checking is specified in section 9.3 |
+| `Iter[T]`, `ReadSeq[T]`, `MutSeq[T]` | Iteration follows the `Next` termination condition. Read-only and mutable sequences provide access and in-place modification capabilities |
+| `ToString`, operator traits | Interpolation and operators select built-in operations or implementations under sections 2.7 and 6.4 |
+| `Channel[T]`, `Task[T]`, `Mutex[T]` | Section 9 defines communication, joining and synchronization of shared mutable state. Timeouts use `std.time.Duration` |
+| `core.ffi`, `core.mem`, `core.alloc` | C types, memory primitives and explicit allocation. Deallocation must match allocator, size and alignment. `std.alloc` is a deprecated compatibility interface |
+| `std.ffi` | `ToCString` returns `?*U8`. An interior NUL or allocation failure gives `.None`. On success the caller releases the buffer with `core.alloc.Free`. Explicitly free or close each `GcHandle` |
+| `std.io` | `Reader.Read` and `Writer.Write` may transfer fewer bytes than requested. Operations reporting `io.IoError` require handling or propagation |
+| `std.serde`, `std.json` | Typed operations use `Serialize` and `Deserialize`. `json.Encode` and `json.Decode[T]` return fallible results. `json.Parse` produces a dynamic `Value` |
+| `std.testing` | Tools collect `@Test`, `@Bench` and `@Fuzz` entry points. Tests can call `Snapshot` and `ForAll`. The driver supplies testing and benchmark contexts |
+
+### 12.4 Target capabilities and execution environment
+
+- `BuildTarget.POINTER_WIDTH` determines the widths of `ISize` and `USize`. Check layouts against the target. The pointer width of a cross-compiler’s host does not determine the output layout.
+- `HAS_GC`, `HAS_THREADS`, `HAS_FS`, `HAS_NET` and `HAS_PROCESS` are independent compile-time capabilities. A true flag does not grant access to a particular path, socket or process. Calls can still fail.
+- Native managed targets expose GC statistics through `std.runtime`. Scheduler services depend on thread support. Managed WASM and JS targets support GC without implying that `spawn` or `select` is available.
+- Foreign callers of exported symbols must follow the target ABI. JS modules, WASM modules and native shared libraries have separate loading protocols. Callers and callees passing linear memory offsets as integers must agree on valid ranges and lifetimes.
+
+### 12.5 Hot-update boundaries
+
+Build options explicitly enable hot updates. Package-level `hot_update`, file-level `@file:HotUpdate` or declaration-level `@HotUpdate` selects participating code. Baseline metadata in `.linmeta` belongs with the native artifact it describes. An `.lbc` patch cannot arbitrarily change baseline type layouts, patchable function signatures or global variable types and sizes. Such incompatibilities produce `BE010`.
+
+`std.hot.LoadPatchFile` returns `Report ! HotError`. `RevertAll` restores the original function implementations. Existing object state, completed I/O and application-specific migrations are not automatically undone.
 
 ---
 
-## Appendix A: Core EBNF Grammar Summary
+## Appendix A. Core grammar
+
+Read these productions together with the lexical rules in section 2. Lowercase names stand for lexical units or constrained fragments. `ident` includes valid escaped names. `tuple_index` is a decimal positional field index, `array_length` is the constant length from section 4.6, and `asm_text` is the balanced assembly body from section 10.4.
+
+The summary describes forms. Section 7.1 fixes grouping and associativity, section 7.3 disambiguates brackets, and section 2.6 governs separators and tail values. Apply the context restrictions in the corresponding chapters, including omitted function bodies, irrefutable bindings, valid lvalues and control-flow boundaries. The end of a file or closing brace can terminate the final item.
+
+### Appendix A.1 Files, declarations and attributes
 
 ```ebnf
-(* Source files and modules *)
 SourceFile    = { FileAttr sep } { ImportDecl sep } { TopItem sep } .
-TopItem       = { Attr } ( TopDecl | "{" { TopItem sep } "}" ) .
 ImportDecl    = "import" ModulePath [ "as" ident | "{" ImportItems "}" ] .
 ModulePath    = ident { "." ident } .
 ImportItems   = ImportItem { sep ImportItem } [ sep ] .
 ImportItem    = ident [ "as" ident ] .
-
-(* Top-level declarations *)
+TopItem       = { Attr } TopDecl | Attr { Attr } "{" [ Items ] "}" .
+Items         = TopItem { sep TopItem } [ sep ] .
 TopDecl       = StructDecl | EnumDecl | TraitDecl | DefDecl | FuncDecl
               | TypeAliasDecl | ConstDecl | GlobalLetDecl | GlobalVarDecl .
 Vis           = "pub" | "internal" .
-TypeParams    = "[" ident { "," ident } [ "," ] "]" .
-BoundList     = TraitRef { "&" TraitRef } .
-WhereClause   = "where" WherePred { "," WherePred } [ "," ] .
-WherePred     = ident ":" BoundList .
-TraitRef      = ModulePath [ "[" TypeArgList "]" ] .
+
+Attr          = "@" AttrBody .
+FileAttr      = "@" "file" ":" AttrBody .
+AttrBody      = [ ident "." ] ident [ "(" [ AttrArgs ] ")" ] .
+AttrArgs      = AttrArg { "," AttrArg } [ "," ] .
+AttrArg       = [ ident ":" ] Expr .
 
 StructDecl    = [ Vis ] "struct" ident [ TypeParams ] ( StructBody | TupleBody ) .
-StructBody    = "{" { StructField sep } "}" .
+StructBody    = "{" [ StructField { sep StructField } [ sep ] ] "}" .
 StructField   = { Attr } [ Vis ] [ "let" ] ident ":" Type [ "=" Expr ] .
 TupleBody     = "(" [ TupleField { "," TupleField } [ "," ] ] ")" .
 TupleField    = { Attr } [ Vis ] [ "let" ] Type [ "=" Expr ] .
+EnumDecl      = [ Vis ] "enum" [ "(" Type ")" ] ident [ TypeParams ]
+                "{" [ EnumVariant { sep EnumVariant } [ sep ] ] "}" .
+EnumVariant   = ident [ TupleVariant | StructBody | "=" Expr ] .
+TupleVariant  = "(" [ TypeList ] ")" .
 
-EnumDecl      = [ Vis ] "enum" [ "(" Type ")" ] ident [ TypeParams ] "{" { EnumVariant sep } "}" .
-EnumVariant   = ident [ "(" [ TypeList ] ")" | StructBody | "=" Expr ] .
-
-TraitDecl     = [ Vis ] "trait" ident [ TypeParams ] [ ":" TraitList ] [ WhereClause ] "{" { TraitMember sep } "}" .
-DefDecl       = "def" [ TypeParams ] ModulePath [ "[" TypeArgList "]" ] [ ":" TraitList ] [ WhereClause ] "{" { DefMember sep } "}" .
-TraitList     = TraitRef { "," TraitRef } .
-
-FuncDecl      = [ Vis ] [ "unsafe" ] "fun" ident [ TypeParams ] "(" [ ParamList ] ")" [ "->" Type ] [ WhereClause ] ( Block | sep ) .
+TraitDecl     = [ Vis ] "trait" ident [ TypeParams ] [ ":" TraitList ] [ WhereClause ]
+                "{" [ TraitMember { sep TraitMember } [ sep ] ] "}" .
+TraitMember   = { Attr } [ "pub" ] [ "unsafe" ] Signature [ Block ] .
+DefDecl       = "def" [ TypeParams ] TypeName [ "[" TypeArgList "]" ]
+                [ ":" TraitList ] [ WhereClause ]
+                "{" [ DefMember { sep DefMember } [ sep ] ] "}" .
+DefMember     = { Attr } ( FuncDecl | ConstDecl ) .
+FuncDecl      = [ Vis ] [ "unsafe" ] Signature [ Block ] .
+Signature     = "fun" ident [ TypeParams ] "(" [ ParamList ] ")"
+                [ "->" Type ] [ WhereClause ] .
 ParamList     = Param { "," Param } [ "," ] .
 Param         = [ "var" ] ( "self" | ident ":" [ "..." ] Type ) | "..." .
-
 TypeAliasDecl = [ Vis ] "type" ident [ TypeParams ] "=" Type .
 ConstDecl     = [ Vis ] "const" ident [ ":" Type ] [ "=" Expr ] .
-GlobalLetDecl = "let" ident [ ":" Type ] "=" Expr .
+GlobalLetDecl = [ Vis ] "let" ident [ ":" Type ] "=" Expr .
 GlobalVarDecl = [ Vis ] "unsafe" "var" ident [ ":" Type ] [ "=" Expr ] .
+```
 
-(* Types *)
+### Appendix A.2 Types and generic bounds
+
+```ebnf
+TypeParams    = "[" ident { "," ident } [ "," ] "]" .
+WhereClause   = "where" WherePred { "," WherePred } [ "," ] .
+WherePred     = ident ":" BoundList .
+BoundList     = TraitRef { "&" TraitRef } .
+TraitList     = TraitRef { "," TraitRef } .
+TraitRef      = TypeName [ "[" TypeArgList "]" ] .
+TypeName      = ModulePath .
+TypeArgList   = TypeArg { "," TypeArg } [ "," ] .
+TypeArg       = Type | "_" | array_length .
+TypeList      = Type { "," Type } [ "," ] .
+ParamTypeList = ParamType { "," ParamType } [ "," ] .
+ParamType     = [ "var" ] Type .
 Type          = PrefixType [ "!" PrefixType ] .
 PrefixType    = ( "^" | "*" | "?" ) PrefixType | PrimaryType .
-PrimaryType   = ModulePath [ "[" TypeArgList "]" ]
-              | "dyn" ModulePath [ "[" TypeArgList "]" ]
-              | "(" Type ")"
-              | "(" [ ParamTypeList ] ")" "->" Type
+PrimaryType   = TypeName [ "[" TypeArgList "]" ] | "dyn" TraitRef
+              | "(" Type ")" | "(" [ ParamTypeList ] ")" "->" Type
               | "struct" "(" [ TypeList ] ")"
-              | "struct" "{" { ident ":" Type sep } "}" .
-TypeArgList   = TypeArg { "," TypeArg } [ "," ] .
-TypeArg       = Type | "_" | int_lit .
+              | "struct" "{" [ AnonFieldDecls ] "}" .
+AnonFieldDecls = AnonField { sep AnonField } [ sep ] .
+AnonField     = ident ":" Type .
+```
 
-(* Statements and control flow *)
-Block         = "{" { Stmt sep } [ Expr ] "}" .
-Stmt          = ConstDecl | LocalBind | DestructStmt | DiscardStmt
+### Appendix A.3 Expressions, construction and calls
+
+```ebnf
+Expr          = Operand { BinaryOp Operand } .
+Operand       = { UnaryOp } Primary { Suffix } .
+Primary       = ident | "self" | Literal | "(" Expr ")" | Block
+              | ListLit | MapLit | ValueLit | Lambda | IfExpr | MatchExpr
+              | ForExpr | SelectExpr | ScopedExpr | JumpExpr | AsmExpr .
+Literal       = int_lit | float_lit | str_lit | char_lit
+              | bool_lit | byte_lit | bytes_lit .
+UnaryOp       = "-" | "!" | "~" | "&" | "*" | "<-" | "try" | "box" .
+BinaryOp      = "*" | "/" | "%" | "+" | "-" | "<<" | ">>" | "&" | "^" | "|"
+              | ".." | "..=" | "??" | "<" | "<=" | ">" | ">="
+              | "==" | "!=" | "&&" | "||" | "<-" .
+Suffix        = ( "." | "?." ) ( ident | tuple_index )
+              | "[" TypeArgList "]" | ( "[" | "?[" ) Subscript "]"
+              | "(" [ CallArgs ] ")" | TrailingLambda | FieldValues | "as" Type .
+Subscript     = Expr | [ Expr ] ( ".." | "..=" ) [ Expr ] .
+CallArgs      = CallArg { "," CallArg } [ "," ] .
+CallArg       = [ "var" | "..." ] Expr .
+ExprList      = Expr { "," Expr } [ "," ] .
+
+ListLit       = "[" [ ExprList ] "]" .
+MapLit        = "[" ( ":" | MapEntry { "," MapEntry } [ "," ] ) "]" .
+MapEntry      = Expr ":" Expr .
+ValueLit      = "." ( ident | "(" [ ExprList ] ")" | FieldValues ) .
+FieldValues   = "{" [ FieldValue { sep FieldValue } [ sep ] ] "}" .
+FieldValue    = ident ":" Expr .
+
+Lambda        = [ [ "var" ] ident | "(" [ LambdaParams ] ")" ] "=>" Expr .
+LambdaParams  = LambdaParam { "," LambdaParam } [ "," ] .
+LambdaParam   = [ "var" ] ident [ ":" Type ] .
+TrailingLambda = "{" [ Binding { "," Binding } ] "=>" [ Statements ] "}" .
+Binding       = [ "var" ] ident .
+ScopedExpr    = ( "unsafe" | "spawn" | "recover" | "fixed" "(" ExprList ")" ) Expr .
+JumpExpr      = "return" [ Expr ] | "panic" Expr | ( "break" | "continue" ) [ ident ] .
+AsmExpr       = "asm" [ "(" [ AsmItem { "," AsmItem } [ "," ] ] ")" ] "{" asm_text "}" .
+AsmItem       = [ "var" | "out" ] ident | str_lit | "." ident .
+```
+
+### Appendix A.4 Statements, control flow and patterns
+
+```ebnf
+Block         = "{" [ Statements ] "}" .
+Statements    = Stmt { sep Stmt } [ sep ] .
+Stmt          = LocalConst | LocalBind | DestructStmt | DiscardStmt
               | DeferStmt | AssignStmt | Expr .
+LocalConst    = "const" ident [ ":" Type ] "=" Expr .
 LocalBind     = ( "let" | "var" ) ident [ ":" Type ] "=" Expr .
-DestructStmt  = "let" Pattern [ ":" Type ] "=" Expr .
+DestructStmt  = "let" Pattern "=" Expr .
 DiscardStmt   = "_" "=" Expr .
-DeferStmt     = "defer" ( Block | Expr ) .
+DeferStmt     = "defer" Expr .
 AssignStmt    = Expr AssignOp Expr .
 AssignOp      = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" .
 
 IfExpr        = "if" ( "let" Pattern "=" Expr | Expr ) Block [ "else" ( IfExpr | Block ) ] .
-MatchExpr     = "match" Expr "{" { MatchArm sep } "}" .
+MatchExpr     = "match" Expr "{" [ MatchArm { sep MatchArm } [ sep ] ] "}" .
 MatchArm      = Pattern [ "if" Expr ] "=>" Expr .
-SelectExpr    = "select" "{" { SelectArm sep } "}" .
-SelectArm     = "_" Block
-              | [ "let" ( ident | "_" ) "=" ] ( "<-" Expr | Expr "<-" Expr ) [ "if" Expr ] Block .
-ForExpr       = [ ident ":" ] "for" ( Block | "let" Pattern "=" Expr Block | ident [ "," ident ] "in" Expr Block | Expr Block ) .
+SelectExpr    = "select" "{" SelectArm { sep SelectArm } [ sep ] "}" .
+SelectArm     = "_" Block | [ "let" Pattern "=" ]
+                ( "<-" Expr | Expr "<-" Expr ) [ "if" Expr ] Block .
+ForExpr       = [ ident ":" ] "for" [ "let" Pattern "=" Expr
+              | ident [ "," ident ] "in" Expr | Expr ] Block .
 
-(* Attributes *)
-Attr          = "@" [ ident "." ] ident [ "(" [ AttrArgs ] ")" ] .
-FileAttr      = "@" "file" ":" [ ident "." ] ident [ "(" [ AttrArgs ] ")" ] .
-AttrArgs      = AttrArg { "," AttrArg } [ "," ] .
-AttrArg       = [ ident ":" ] Expr .
+Pattern       = SinglePat { "|" SinglePat } .
+SinglePat     = "_" | [ "-" ] int_lit | str_lit | bool_lit | char_lit | byte_lit | ident
+              | [ ident ] "." ident [ "(" [ PatList ] ")" | "{" [ NamedPatList ] "}" ]
+              | "." "(" [ TuplePatList ] ")" | "." "{" [ NamedPatList ] "}"
+              | "[" [ SeqPatList ] "]" .
+PatList       = Pattern { "," Pattern } [ "," ] .
+TuplePatList  = ( "..." | Pattern { "," Pattern } [ "," "..." ] ) [ "," ] .
+NamedPatList  = ( "..." | FieldPat { sep FieldPat } [ sep "..." ] ) [ sep ] .
+FieldPat      = ident [ ":" Pattern ] .
+SeqPatList    = ( SeqRest | Pattern { "," Pattern } [ "," SeqRest ] ) [ "," ] .
+SeqRest       = "..." [ ident | "_" ] .
 ```
 
 ---
@@ -994,6 +1176,7 @@ All compiler diagnostics use pure English messages with layered diagnostic codes
 | `SYN011` | Invalid `select` arm syntax |
 | `SYN012` | Mixing map separator `:` inside a list literal |
 | `SYN013` | Missing `,` or `=>` in trailing lambda parameter list |
+| `SYN014` | An `else` starts a new line. Move it onto the line with the preceding closing brace |
 
 ### Appendix B.1: Semantic Errors (`SEM0xx`)
 
@@ -1030,7 +1213,7 @@ All compiler diagnostics use pure English messages with layered diagnostic codes
 | `SEM059` | Missing container generic/length parameter or target type context |
 | `SEM060` | Invalid `@Export`, or empty `select` / multiple `_` arms |
 | `SEM061` | Unsatisfied `where` or `@Derive` trait bound, or undeclared type parameter / undefined trait |
-| `SEM062` | Duplicate `def Type` in same file, duplicate `def Type: Trait` globally, or duplicate method name on the same type |
+| `SEM062` | Duplicate function, repeated inherent block in one file, conflicting trait implementations or duplicate method for the same type |
 | `SEM063` | Invalid `?.`/`?[` (requires `Option`) or `??` (requires `Option` or `Result`) |
 | `SEM064` | Invalid `try`, or invalid `@PanicHandler` |
 | `SEM065` | Target capability gate (`@When`-pruned, missing `HAS_THREADS`, `bare` builtin, non-`x86_64` cross-ABI), `@Embed` error, cyclic `type` alias, invalid `@Align`/`@Section` |
@@ -1068,14 +1251,32 @@ All compiler diagnostics use pure English messages with layered diagnostic codes
 | `PKG007` | Import name conflicts with another dependency |
 | `PKG008` | Checked-out package `lin.toml` mismatches index |
 | `PKG009` | Failed to load imported module |
-| `PKG010` | `bare` package depending on a non-`bare` external package |
+| `PKG010` | Invalid package or toolchain operation, such as an unknown binary entry, invalid toolchain version or removal of the active toolchain |
 
 ### Appendix B.3: Generator (`GEN0xx`), IR (`IR0xx`), and Backend (`BE0xx`) Errors
 
 | Code | Meaning |
 |---|---|
 | `GEN001` | Source Generator configuration, build, or runtime failure, or generator-emitted diagnostic |
-| `IR001`–`IR019` | Internal IR structure and validation errors (excluding reserved `IR006`; invalid layout, GC offset, CFG, terminator, vreg, vtable, etc.) |
+| `IR001` | Invalid type or slot layout, or an unresolved call target |
+| `IR002` | GC pointer offset outside a layout |
+| `IR003` | Empty function control-flow graph |
+| `IR004` | Unterminated basic block |
+| `IR005` | Invalid parameter slot, local slot or slot size |
+| `IR006` | Undefined virtual register or invalid instruction operand |
+| `IR007` | Invalid register in a load |
+| `IR008` | Invalid register in a store |
+| `IR009` | Invalid register in a managed load |
+| `IR010` | Invalid register in a managed store |
+| `IR011` | Invalid call target or result |
+| `IR012` | Invalid call argument |
+| `IR013` | Missing virtual table for dynamic dispatch |
+| `IR014` | Unset terminator |
+| `IR015` | Invalid unconditional branch target |
+| `IR016` | Invalid branch condition or target |
+| `IR017` | Invalid switch instruction |
+| `IR018` | Invalid switch case block |
+| `IR019` | Invalid return register |
 | `BE001` | Unresolved symbol, local label, direct call, extern call, or undefined function |
 | `BE002` | Unsupported inline assembly instruction for the target architecture |
 | `BE003` | Attempt to link an external C symbol under `no_libc` / `--no-libc` |
@@ -1086,3 +1287,133 @@ All compiler diagnostics use pure English messages with layered diagnostic codes
 | `BE008` | Floating-point literal or operation under `--soft-float` |
 | `BE009` | Unsupported native target or missing emitter/linker |
 | `BE010` | Hot-update (`--hot-update`) patch ABI mismatch (baseline type layout, function signature, or global changed) |
+
+### Appendix B.4 Static analysis, audits and contracts
+
+These diagnostics come from the respective tools. In `lin lint`, `correctness` covers `LINT001`, `LINT002` and `LINT007`, `style` covers `LINT009` and `LINT010`, and the remaining rules belong to `suspicious`. A `lin audit` report may include a shortest offending call path. Appendix C describes `lin spec` statuses.
+
+| Code | Meaning |
+|---|---|
+| `LINT001` | Self-comparison or redundant binary operation |
+| `LINT002` | Duplicate condition or identical branch bodies |
+| `LINT003` | Unnecessary `unsafe` block |
+| `LINT004` | Loop defers accumulate until function exit |
+| `LINT005` | Constant Boolean condition or redundant logical literal |
+| `LINT006` | Exact floating-point equality comparison |
+| `LINT007` | Ineffective unsigned comparison with zero |
+| `LINT008` | Empty `Err` handler silently drops an error |
+| `LINT009` | Redundant Boolean comparison or expression |
+| `LINT010` | Option match or conditional binding can use `??` |
+| `AUD001` | Allocation or an unverified allocation boundary reachable from `@audit.NoAlloc` |
+| `AUD002` | Blocking operation reachable from `@audit.NoBlocking` |
+| `AUD003` | Unsafe operation or external call within `@audit.NoUnsafe` scope |
+| `AUD004` | Dependency or external symbol policy violated under `[audit]` |
+| `AUD005` | Missing or empty `reason` on `@audit.Trust` |
+| `SPEC001` | Contract syntax, module path, duplicate declaration, predicate or consistency error |
+| `SPEC002` | Required declaration missing in the implementation |
+| `SPEC003` | Visibility, signature, field, variant or declaration mismatch |
+| `SPEC004` | Implementation violates a capability, call or import policy |
+| `SPEC005` | Explicit example has an invalid input, panic, output mismatch or failed assertion |
+| `SPEC006` | Inconclusive verification, for example too few valid samples or an unreached state |
+| `SPEC007` | Generated verification failed, including a property counterexample, state-machine failure or verifier execution error |
+| `SPEC008` | Contract lock write or parse failure, changed file set or digest mismatch |
+
+---
+
+## Appendix C. Optional `.lins` contracts (experimental)
+
+`lin spec` is a separate verification command in the toolchain. A `.lins` file leaves the types, visibility and calling semantics of ordinary `.lin` declarations unchanged. Projects without contracts can build, run tests and use LSP and MCP normally. This appendix describes the experimental syntax and the scope of verification.
+
+### Appendix C.1 Discovery and module selection
+
+- Start each file with `spec module .` or `spec module path.to.module`. A sidecar in a source directory belongs to that directory’s module. Its explicit path must agree. Single-file mode without a manifest requires `spec module .`.
+- Within a package the tool scans the source entry and a separate contracts directory. `[spec].entry` defaults to `specs`. In the separate tree, module paths are relative to the package source entry, with `.` selecting the directory mapping. Do not prepend the package name.
+- Contracts for one module are merged before checking. Declarations include imports, structs, enums, traits and function or method signatures, along with `policy`, `invariant`, `gen` and `machine`. Duplicate contracts for a target and conflicting policies produce `SPEC001`.
+
+### Appendix C.2 Static checking and policies
+
+`lin spec check --spec-only` validates syntax and internal consistency before an implementation exists. `lin spec check` also compares declarations, parameter types, mutability and result types with the implementation and performs L1 policy analysis. A missing implementation, a structural mismatch or a policy violation prevents the affected module from proceeding to the next level.
+
+A `policy` block can occur at module or function level. Follow `forbid` or `allow` with comma-separated policy items. Built-in capabilities are `unsafe`, `alloc`, `blocking`, `fs`, `net`, `process`, `threads` and `gc`. Use `call("std.time.*")` for calls and `import("std.http")` for imports. Group capabilities under `[spec.policies]`, for instance to enable `policy { forbid pure }` with this manifest fragment.
+
+```toml
+[spec]
+entry = "specs"
+min_cases = 500
+timeout_ms = 5000
+
+[spec.policies]
+pure = ["unsafe", "alloc", "blocking", "fs", "net", "process"]
+```
+
+Policies cover the declarations and call paths that the tool can analyze. The runtime environment and the project remain responsible for external code, dynamic calls and unmodeled behavior.
+
+### Appendix C.3 Domains, predicates and examples
+
+In one library package, save the following files as `src/percent.lins` and `src/percent.lin`. The implementation of `Percent` changes only out-of-range inputs. The postcondition specifies only the result range. Three examples constrain individual points.
+
+```lins
+spec module .
+
+policy { forbid unsafe, fs, net }
+
+fun Percent(x: I64) -> I64 {
+    domain { x in -50..=150 }
+    ensures(y) { y >= 0 && y <= 100 }
+    examples {
+        (-1) => 0
+        (42) => 42
+        (120) => 100
+    }
+}
+```
+
+```lin
+pub fun Percent(x: I64) -> I64 {
+    if x < 0 { return 0 }
+    if x > 100 { return 100 }
+    x
+}
+```
+
+- In `domain`, use `x in a..b`, `x in a..=b` or `x in [a, b]` for a generated range or a list of candidates. `requires` gives input preconditions. `ensures(y)` names the result `y` and constrains the state after the call. Explicit examples violating a precondition fail verification instead of being filtered out.
+- An `examples` item can take the form `(args) => expected`, `(args) => expected where predicate` or `(args) => let pattern where predicate`. Method examples can call a prepared receiver and inspect the modified `self`. Prepared values can be used for independent cases.
+- `old(expr)` is confined to `ensures` and needs a snapshot-safe expression. Prefer scalar projections such as `old(self.balance)` for comparisons across a call. A pointer, managed reference or dynamic object cannot itself serve as a snapshot.
+- `invariant Wallet { self.balance >= 0 }` constrains valid states of a type. `gen Order(seed) => ...` supplies a generator expression for a user type. A generic function can list verification instances with `instantiate [I64], [String]`.
+
+### Appendix C.4 State machines
+
+A `machine` describes transitions across multiple calls. This fragment assumes `Door.New()` creates a closed door, field `st` holds its state and `Open` and `Lock` update the state and return true on success.
+
+```lins
+spec module .
+
+machine DoorFlow for Door {
+    init => Door.New()
+    state(self) => self.st
+    initial: .Closed
+    terminal: .Locked
+    actions {
+        Open() : .Closed -> .Open when self.Open()
+        Lock() : .Closed -> .Locked when self.Lock()
+    }
+}
+```
+
+`init` constructs an instance, `state(self)` projects its state, `initial` gives the starting state and `terminal` specifies a final state. Actions name the allowed source and expected destination. Failure to reach a required non-initial state produces `SPEC006`.
+
+### Appendix C.5 Verification, replay and locking
+
+Run these commands in the `Percent` example package. Use `lock` only for the initial baseline or after reviewing a contract change.
+
+```bash
+lin spec check --spec-only
+lin spec check
+lin spec lock
+lin spec verify --seed 42 --format json
+```
+
+- `lin spec lock` writes `.lins.lock` at the package root. It records the set of contract files, per-file SHA-256 digests and a normalized configuration digest. Checking and verification compare an existing lock. File additions, removals, edits and configuration changes can produce `SPEC008`. Review both contracts and locks in version control. The lock itself does not prevent a writer from replacing it.
+- After static checks, `verify` runs L2 examples, generated tests and machine checks. `--seed` selects the generator seed, `--timeout` gives a timeout in milliseconds and `--keep-gen` retains the generated verifier source. `min_cases` requires valid cases. Filtering can leave fewer valid cases than total generated inputs.
+- `--format json` reports top-level `status`, `lockedHashMatch` and individual `results`. With seed 42 this example runs 3 examples and 500 valid generated inputs. Entries can include `code`, `seed`, `validCases`, `totalGenerated` and `counterexample`. Both failure and an inconclusive result return exit status 1.
+- A passing run covers only the checks and inputs exercised. A constant result of 42 satisfies the range predicate but fails the examples. Preserving every in-range input requires stating that property explicitly and selecting an appropriate verification method.

@@ -1,5 +1,5 @@
 // Hybrid autocomplete for Lin textarea editors: instant lexical fallback + async WASM-LSP semantic completion.
-import { escapeHtml } from "./site.js";
+import { apiSymbols, escapeHtml } from "./site.js";
 import { getLspUri, lspComplete, offsetToLineCol } from "./lin-lsp-client.js";
 
 const KEYWORDS = [
@@ -12,7 +12,7 @@ const KEYWORDS = [
 const BUILTIN_ATTRS = [
   "@When", "@file:When", "@Suppress", "@file:Suppress", "@BuildParam", "@NoGC",
   "@Bare", "@file:Bare", "@Inline", "@Derive", "@Embed", "@Extern", "@Export",
-  "@Test", "@Bench", "@Deprecated", "@ReprC", "@Packed", "@Align", "@TailRec",
+  "@Test", "@Bench", "@Fuzz", "@Deprecated", "@ReprC", "@Packed", "@Align", "@TailRec",
   "@Cold", "@NoReturn", "@Attribute"
 ];
 
@@ -21,8 +21,7 @@ let sharedIndex = null;
 
 function loadSharedSymbols() {
   if (sharedIndexPromise) return sharedIndexPromise;
-  sharedIndexPromise = fetch(new URL("./docs/symbols.json", import.meta.url))
-    .then(res => (res.ok ? res.json() : []))
+  sharedIndexPromise = apiSymbols()
     .then(list => {
       const byMod = new Map();
       const byOwner = new Map();

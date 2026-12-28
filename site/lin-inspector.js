@@ -1,13 +1,9 @@
 // Shared IDE-style symbol inspector for Guide preview, Guide inline editor, and Playgrounds (with WASM-LSP enrichment).
-import { icon, t, escapeHtml, highlightLin } from "./site.js";
+import { apiSymbols, docUrl, icon, t, escapeHtml, highlightLin } from "./site.js";
 import { getLspUri, lspDefinition, lspHover, mapVfsUriToDoc, offsetToLineCol } from "./lin-lsp-client.js";
 
 function inlineMd(text) {
   return escapeHtml(text).replace(/`([^`]+)`/g, "<code>$1</code>");
-}
-
-function docUrl(relPath) {
-  return new URL("./docs/" + relPath, import.meta.url).href;
 }
 
 // Grounded directly in core/prelude/prelude.lin and std/prelude/prelude.lin.
@@ -141,8 +137,7 @@ export function loadSymbols(onLoaded) {
     else onLoadedListeners.add(onLoaded);
   }
   if (symbolsPromise) return symbolsPromise;
-  symbolsPromise = fetch(new URL("./docs/symbols.json", import.meta.url))
-    .then(res => (res.ok ? res.json() : []))
+  symbolsPromise = apiSymbols()
     .then(list => {
       const byFull = new Map();
       const byModTailName = new Map();

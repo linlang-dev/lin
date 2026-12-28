@@ -1,4 +1,5 @@
-import { mountSite, repo, icon, t, escapeHtml, highlightLin } from "../site.js";
+import { mountSite, repo, icon, t, escapeHtml, highlightLin, highlightSpec } from "../site.js";
+import { revealLink, searchEntry, showResults, specHeadingId } from "../document-nav.js";
 
 const content = document.getElementById("specContent");
 const chaptersList = document.getElementById("chapters");
@@ -35,7 +36,7 @@ let searchIndex = null;
 let selection = 0;
 
 function highlightEbnf(source) {
-  const tokens = /(\(\*.*?\*\)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|::=|->|[=|\[\]{}(),;.*+?])/g;
+  const tokens = /(\(\*.*?\*\)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|::=|->|[A-Za-z_][\w-]*|[=|\[\]{}(),;.*+?])/g;
   const renderPart = part => {
     let out = "";
     let last = 0;
@@ -45,6 +46,7 @@ function highlightEbnf(source) {
       const safe = escapeHtml(m);
       if (m.startsWith("(*")) out += `<span class="tok-ebnf-comment">${safe}</span>`;
       else if (m.startsWith('"') || m.startsWith("'")) out += `<span class="tok-ebnf-term">${safe}</span>`;
+      else if (/^[A-Za-z_]/.test(m)) out += `<span class="tok-ebnf-ref">${safe}</span>`;
       else out += `<span class="tok-ebnf-op">${safe}</span>`;
       last = match.index + m.length;
     }
@@ -61,29 +63,6 @@ function highlightEbnf(source) {
   }).join("\n");
 }
 
-function headingId(rawText, used) {
-  const plain = rawText.replace(/`([^`]+)`/g, "$1").trim();
-  let base;
-  const numMatch = plain.match(/^(\d+(?:\.\d+)*)\b/);
-  const appMatch = plain.match(/^(?:附录|Appendix)\s+([A-Z])(?:\.(\d+))?\b/i);
-  if (appMatch) {
-    base = `sec-appendix-${appMatch[1].toLowerCase()}${appMatch[2] ? "-" + appMatch[2] : ""}`;
-  } else if (numMatch) {
-    base = `sec-${numMatch[1].replaceAll(".", "-")}`;
-  } else {
-    base = "sec-" + plain.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, "-").replace(/^-|-$/g, "");
-  }
-  if (!used.has(base)) {
-    used.add(base);
-    return base;
-  }
-  let n = 2;
-  while (used.has(`${base}-${n}`)) n++;
-  const unique = `${base}-${n}`;
-  used.add(unique);
-  return unique;
-}
-
 function resolveHref(raw) {
   if (/^(https?:|mailto:|#)/i.test(raw)) return raw;
   if (/^[a-z0-9_.-]+\.md(?:#.*)?$/i.test(raw)) {
@@ -98,7 +77,8 @@ function resolveHref(raw) {
 
 function renderInline(text) {
   const codeSpans = [];
-  let s = text.replace(/`([^`]+)`/g, (_, code) => {
+  let s = text.replace(/``(.+?)``|`([^`]+)`/g, (_, quoted, single) => {
+    const code = quoted === undefined ? single : quoted.trim();
     const idx = codeSpans.length;
     codeSpans.push(`<code>${escapeHtml(code)}</code>`);
     return `\u0000CODE${idx}\u0000`;
@@ -194,6 +174,7 @@ function parseMarkdown(md) {
       const id = `spec-code-${codeCounter++}`;
       let body;
       if (codeLang === "lin") body = highlightLin(src);
+      else if (codeLang === "lins") body = highlightSpec(src);
       else if (codeLang === "ebnf") body = highlightEbnf(src);
       else body = escapeHtml(src);
       const label = codeLang || "text";
@@ -225,48 +206,30 @@ function parseMarkdown(md) {
         const gitRef = currentVersion === "dev" ? "main" : currentVersion;
         const srcFile = effectiveLang === "zh" ? "docs/spec.md" : "docs/spec.en.md";
         const entry = versions.find(v => v.id === currentVersion);
-        const verLabel = entry ? entry.label : currentVersion;
-        out.push(`<p class="eyebrow">${t("语言参考规范", "Language Reference")} · ${escapeHtml(verLabel)}</p>`);
+        const latest = latestVersionEntry();
+        const alternate = currentVersion === latest?.id ? versions.find(v => v.id === "dev") : latest;
+        const switchLabel = alternate?.id === "dev"
+          ? t("查看主干规范", "View main branch")
+          : t("查看稳定版", "View stable") + " " + (alternate?.label ?? "");
+        const swap = alternate && alternate.id !== currentVersion
+          ? `<button type="button" data-switch-version="${escapeHtml(alternate.id)}">${escapeHtml(switchLabel)}</button>`
+          : "";
+        const version = entry ? versionOptionText(entry) : currentVersion;
+        out.push(`<p class="eyebrow">${t("语言参考", "Language reference")} · ${escapeHtml(version)}</p>`);
         out.push(`<h1 id="top-title">${renderInline(raw)}</h1>`);
         out.push(`<div class="spec-meta">
-          <a href="${repo}/blob/${encodeURIComponent(gitRef)}/${srcFile}" target="_blank" rel="noopener">${t("查看源文件", "View source")} (${srcFile})</a>
-          <a href="${repo}/blob/main/docs/decisions.md" target="_blank" rel="noopener">${t("设计决策与否决记录", "Design decisions")}</a>
+          <a href="${repo}/blob/${encodeURIComponent(gitRef)}/${srcFile}" target="_blank" rel="noopener">${t("查看源文件", "View source")}</a>
+          <a href="../guide/index.html?lang=${lang}">${t("使用手册", "Handbook")}</a>
+          ${swap}
         </div>`);
-        const latestEntry = latestVersionEntry();
-        const isNonLatest = Boolean(latestEntry && currentVersion !== latestEntry.id);
-        if (isNonLatest || effectiveLang !== lang) {
-          const notes = [];
-          if (isNonLatest) {
-            if (entry && (entry.id === "dev" || entry.dev)) {
-              notes.push(t(
-                `当前正在查看 <strong>${escapeHtml(verLabel)}</strong> 开发版本。`,
-                `You are viewing the development <strong>${escapeHtml(verLabel)}</strong> specification.`
-              ));
-            } else if (entry && entry.prerelease) {
-              notes.push(t(
-                `当前正在查看 <strong>${escapeHtml(verLabel)}</strong> 预发布版本。`,
-                `You are viewing the prerelease <strong>${escapeHtml(verLabel)}</strong> specification.`
-              ));
-            } else {
-              notes.push(t(
-                `当前正在查看 <strong>${escapeHtml(verLabel)}</strong> 历史版本。`,
-                `You are viewing the archived <strong>${escapeHtml(verLabel)}</strong> specification.`
-              ));
-            }
-          }
-          if (effectiveLang !== lang) {
-            notes.push(t(
-              "该版本暂无中文版，已回退显示英文版。",
-              "This version is only available in Chinese."
-            ));
-          }
-          const latestBtn = isNonLatest
-            ? `<button type="button" data-switch-version="${escapeHtml(latestEntry.id)}">${t(`切换至稳定版 (${escapeHtml(latestEntry.label)})`, `Switch to latest (${escapeHtml(latestEntry.label)})`)}</button>`
-            : "";
-          out.push(`<div class="callout version-banner"><span>${notes.join(" ")}</span>${latestBtn}</div>`);
+        if (effectiveLang !== lang) {
+          out.push(`<p class="callout">${t(
+            "该版本暂无中文版，已回退显示英文版。",
+            "This version is only available in Chinese."
+          )}</p>`);
         }
       } else {
-        const id = headingId(raw, usedIds);
+        const id = specHeadingId(raw, usedIds);
         parsedHeadings.push({ level, id, text: plain, html: renderInline(raw) });
         out.push(`<h${level} id="${id}">${renderInline(raw)}<a class="heading-anchor" href="#${id}" aria-label="${escapeHtml(plain)}">#</a></h${level}>`);
       }
@@ -391,9 +354,8 @@ function versionOptionText(v) {
   if (v.id === latestId && v.id !== "dev") return `${v.label} (${t("稳定版", "latest")})`;
   if (v.prerelease) return `${v.label} (${t("预发布", "pre")})`;
   if (v.id === "dev" || v.dev) {
-    return lang === "zh"
-      ? `${v.label} (开发版)`
-      : (v.label.endsWith("-dev") ? v.label : `${v.label} (dev)`);
+    const branch = t("主干", "main");
+    return v.label === "dev" ? branch : `${v.label} (${branch})`;
   }
   return v.label;
 }
@@ -416,7 +378,7 @@ function openVersionMenu() {
   renderVersionMenu();
   versionMenu.hidden = false;
   versionBtn.setAttribute("aria-expanded", "true");
-  versionMenu.querySelector(`[data-idx="${focusedVerIdx}"]`)?.scrollIntoView({ block: "nearest" });
+  revealLink(versionMenu.querySelector(`[data-idx="${focusedVerIdx}"]`), versionMenu, 4);
 }
 
 function closeVersionMenu() {
@@ -468,12 +430,82 @@ async function loadSpec(language, versionId) {
   throw new Error("Spec markdown not found");
 }
 
+// Derive stable deep links from the symbols present in the selected edition.
+function indexSymbols() {
+  const addLink = (node, id, label) => {
+    if (document.getElementById(id)) return;
+    node.id = id;
+    node.dataset.symbol = label;
+    const link = document.createElement("a");
+    link.href = "#" + id;
+    link.className = "symbol-link";
+    const name = node.cells?.[0] || node;
+    link.append(...name.childNodes);
+    name.append(link);
+  };
+  for (const row of content.querySelectorAll("tbody tr")) {
+    const name = row.cells[0].textContent.trim();
+    if (/^[A-Z]{2,5}\d{3}$/.test(name)) {
+      addLink(row, "diag-" + name.toLowerCase(), name);
+      row.closest("table").classList.add("diagnostics");
+    } else {
+      const symbol = name.match(/^(@[\w.]+|BuildTarget\.\w+)(?:\(.*\))?$/)?.[1];
+      if (symbol) addLink(row, "ref-" + symbol.replace(/^@/, "").toLowerCase().replaceAll(".", "-"), symbol);
+    }
+  }
+  // The grammar appendix repeats productions introduced in earlier chapters.
+  // Prefer the consolidated definition when both are available.
+  for (const rule of Array.from(content.querySelectorAll(".tok-ebnf-lhs")).reverse()) {
+    const name = rule.textContent.trim();
+    addLink(rule, "grammar-" + name.toLowerCase(), name);
+  }
+  for (const ref of content.querySelectorAll(".tok-ebnf-ref")) {
+    const id = "grammar-" + ref.textContent.toLowerCase();
+    const definition = document.getElementById(id);
+    if (definition?.dataset.symbol !== ref.textContent) {
+      ref.replaceWith(ref.textContent);
+      continue;
+    }
+    const link = document.createElement("a");
+    link.href = "#" + id;
+    link.className = "grammar-ref";
+    link.textContent = ref.textContent;
+    ref.replaceWith(link);
+  }
+}
+
 function buildNav() {
   const chapters = headings.filter(h => h.level === 2);
+  const shortcuts = [
+    ["2", t("词法", "Tokens")], ["4", t("类型", "Types")],
+    ["7", t("表达式", "Expressions")], ["11-2", t("注解", "Attributes")],
+    ["appendix-a", "EBNF"], ["appendix-b", t("诊断码", "Diagnostics")],
+    ["appendix-c", t("可选契约", "Contracts")]
+  ].filter(([id]) => document.getElementById("sec-" + id));
+  content.querySelector(".spec-meta")?.insertAdjacentHTML("afterend", `
+    <nav class="guide-start" aria-label="${t("快速查阅", "Quick reference")}">
+      ${shortcuts.map(([id, label]) => `<a href="#sec-${id}">${label}</a>`).join("")}
+    </nav>`);
+  let current;
+  for (const h of headings) {
+    if (h.level === 2) {
+      current = h;
+      current.subs = [];
+    } else if (h.level === 3 && current) {
+      current.subs.push(`<a href="#${h.id}">${h.html}</a>`);
+    }
+  }
   chaptersList.innerHTML = chapters.map(h => {
     const m = h.text.match(/^(\d+|(?:附录|Appendix)\s+[A-Z])[\s.．:：]*(.*)$/i);
     const num = m ? m[1].replace(/^(?:附录|Appendix)\s+/i, "") : "";
     const label = m && m[2] ? m[2] : h.text;
+    if (h.subs.length) {
+      document.getElementById(h.id).insertAdjacentHTML("afterend", `
+        <details class="inline-toc">
+          <summary>${t("本章小节", "In this section")} (${h.subs.length}) ${icon("down")}</summary>
+          ${h.subs.join("")}
+        </details>`);
+    }
     return `<li><a href="#${h.id}"><span>${escapeHtml(num)}</span>${escapeHtml(label)}</a></li>`;
   }).join("");
 }
@@ -482,14 +514,10 @@ function renderSubToc(chapterId) {
   if (activeChapterId === chapterId) return;
   activeChapterId = chapterId;
   chaptersList.querySelector("[aria-current]")?.removeAttribute("aria-current");
-  chaptersList.querySelector(`a[href="#${CSS.escape(chapterId)}"]`)?.setAttribute("aria-current", "true");
-  const idx = headings.findIndex(h => h.id === chapterId);
-  if (idx === -1) { toc.innerHTML = ""; return; }
-  const subs = [];
-  for (let i = idx + 1; i < headings.length && headings[i].level > 2; i++) {
-    if (headings[i].level === 3) subs.push(headings[i]);
-  }
-  toc.innerHTML = subs.map(h => `<a href="#${h.id}">${h.html}</a>`).join("");
+  const active = chaptersList.querySelector(`a[href="#${CSS.escape(chapterId)}"]`);
+  active?.setAttribute("aria-current", "true");
+  revealLink(active, chapterNav.closest(".guide-sidebar"), versionPicker.parentElement.offsetHeight + 6);
+  toc.innerHTML = headings.find(h => h.id === chapterId)?.subs.join("") || "";
 }
 
 function onScroll() {
@@ -505,42 +533,45 @@ function onScroll() {
   }
   const firstChapter = headings.find(h => h.level === 2)?.id;
   if (currentChapter || firstChapter) renderSubToc(currentChapter || firstChapter);
-  toc.querySelector("[aria-current]")?.removeAttribute("aria-current");
-  if (currentSub) {
-    toc.querySelector(`a[href="#${CSS.escape(currentSub)}"]`)?.setAttribute("aria-current", "location");
-  }
+  if (!toc.offsetWidth) return;
+  const previous = toc.querySelector("[aria-current]");
+  const link = currentSub ? toc.querySelector(`a[href="#${CSS.escape(currentSub)}"]`) : null;
+  if (link === previous) return;
+  previous?.removeAttribute("aria-current");
+  link?.setAttribute("aria-current", "location");
+  revealLink(link, toc.parentElement, toc.previousElementSibling.offsetHeight + 6);
 }
 
 function buildSearchIndex() {
   const entries = [];
-  const children = Array.from(content.children);
-  let cur = null;
-  for (const el of children) {
+  let chapterTitle = "";
+  let section;
+  for (const el of content.children) {
     if (/^H[234]$/.test(el.tagName)) {
-      cur = {
-        href: `#${el.id}`,
-        title: el.textContent.replace(/#$/, "").trim(),
-        level: Number(el.tagName[1]),
-        body: ""
-      };
-      entries.push(cur);
-    } else if (cur && el.tagName !== "DIV") {
-      cur.body += " " + el.textContent;
-    } else if (cur && el.classList.contains("table-scroll")) {
-      cur.body += " " + el.textContent;
+      const title = el.textContent.replace(/#$/, "").trim();
+      const chapter = el.tagName === "H2";
+      if (chapter) chapterTitle = title;
+      section = { href: "#" + el.id, title, chapter, sub: chapter ? t("章节", "Chapter") : chapterTitle, body: "" };
+      entries.push(section);
+    } else if (section && !el.matches(".inline-toc")) {
+      if (el.matches(".table-scroll")) {
+        for (const row of el.querySelectorAll("tbody tr")) {
+          const labels = Array.from(row.cells, c => c.textContent.trim());
+          if (!row.dataset.symbol) section.body += " " + labels.join(" ");
+          else entries.push({
+            href: "#" + row.id, title: row.dataset.symbol,
+            sub: labels.at(-1).slice(0, 84), body: labels.join(" ")
+          });
+        }
+      } else {
+        for (const rule of el.querySelectorAll(".tok-ebnf-lhs[data-symbol]")) {
+          entries.push({ href: "#" + rule.id, title: rule.dataset.symbol, sub: section.title });
+        }
+        section.body += " " + (el.querySelector("pre") || el).textContent;
+      }
     }
   }
-  let chapterTitle = "";
-  return entries.map(e => {
-    if (e.level === 2) chapterTitle = e.title;
-    return {
-      href: e.href,
-      title: e.title,
-      sub: e.level === 2 ? t("章节", "Chapter") : chapterTitle,
-      chapter: e.level === 2,
-      text: `${e.title} ${e.body}`.toLowerCase()
-    };
-  });
+  return entries.map(searchEntry);
 }
 
 function selectResult(i) {
@@ -555,13 +586,8 @@ function selectResult(i) {
 
 function findResults() {
   searchIndex ??= buildSearchIndex();
-  const term = input.value.trim().toLowerCase();
-  const matches = searchIndex.filter(e => term ? e.text.includes(term) : e.chapter).slice(0, 40);
-  results.innerHTML = matches.map(({ href, title, sub }) =>
-    `<a href="${href}"><strong>${escapeHtml(title)}</strong><span>${escapeHtml(sub)}</span></a>`
-  ).join("");
-  if (matches.length) selectResult(0);
-  else results.textContent = t("没有匹配的条目", "No matching sections");
+  showResults(results, searchIndex, input.value);
+  selectResult(0);
 }
 
 function openSearch() {
@@ -632,7 +658,7 @@ if (versionBtn && versionMenu) {
         const delta = event.key === "ArrowDown" ? 1 : -1;
         focusedVerIdx = (focusedVerIdx + delta + versions.length) % versions.length;
         renderVersionMenu();
-        versionMenu.querySelector(`[data-idx="${focusedVerIdx}"]`)?.scrollIntoView({ block: "nearest" });
+        revealLink(versionMenu.querySelector(`[data-idx="${focusedVerIdx}"]`), versionMenu, 4);
       }
     } else if (event.key === "Enter" || event.key === " ") {
       if (!versionMenu.hidden) {
@@ -650,10 +676,21 @@ if (versionBtn && versionMenu) {
   });
 }
 content.addEventListener("click", event => {
+  const details = event.target.closest(".inline-toc a")?.closest("details");
+  if (details) details.open = false;
   const btn = event.target.closest("[data-switch-version]");
   if (btn) setVersion(btn.dataset.switchVersion);
 });
 
+// A permalink can arrive before Markdown has loaded, so :target alone is unreliable.
+function highlightSymbol() {
+  content.querySelector("[data-active]")?.removeAttribute("data-active");
+  const target = document.getElementById(location.hash.slice(1));
+  if (target?.hasAttribute("data-symbol")) target.setAttribute("data-active", "");
+  return target;
+}
+
+window.addEventListener("hashchange", highlightSymbol);
 window.addEventListener("scroll", onScroll, { passive: true });
 window.addEventListener("resize", onScroll);
 
@@ -663,7 +700,6 @@ async function render(language) {
   if (lang !== language) return;
   syncVersionSelect();
   const targetVersion = currentVersion;
-  const savedHash = location.hash;
   input.placeholder = t("搜索章节、文法、关键词或诊断码", "Search sections, grammar, keywords or codes");
   content.innerHTML = `<p class="spec-loading">${t("正在加载语言规范…", "Loading specification…")}</p>`;
   try {
@@ -677,11 +713,17 @@ async function render(language) {
     sections = Array.from(content.querySelectorAll("h2, h3"));
     activeChapterId = null;
     searchIndex = null;
+    indexSymbols();
     buildNav();
-    const target = savedHash && document.getElementById(savedHash.slice(1));
+    const target = location.hash && highlightSymbol();
     if (target) target.scrollIntoView({ behavior: "instant" });
+    else if (location.hash) {
+      history.replaceState(null, "", location.pathname + location.search);
+      window.scrollTo({ top: 0, behavior: "instant" });
+    }
     onScroll();
   } catch {
+    if (lang !== language || currentVersion !== targetVersion) return;
     const gitRef = targetVersion === "dev" ? "main" : targetVersion;
     content.innerHTML = `<p class="spec-error">${t(
       "无法加载规范文件。本地预览请在仓库根目录启动静态服务器，或直接查看 ",

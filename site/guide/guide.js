@@ -1,4 +1,4 @@
-import { mountSite, icon, t, escapeHtml, highlightLin, highlightSpec } from "../site.js";
+import { resolveDocLinks, mountSite, icon, t, escapeHtml, highlightLin, highlightSpec } from "../site.js";
 import { attachLinAutocomplete } from "../lin-autocomplete.js";
 import { attachLspDiagnostics } from "../lin-lsp-client.js";
 import {
@@ -15,6 +15,9 @@ import {
   attachCtrlInspect
 } from "../lin-inspector.js";
 import { chapters } from "./chapters.js";
+import { classifyLinSnippet } from "./snippets.js";
+import { optionId } from "./options.js";
+import { revealLink, searchEntry, showResults } from "../document-nav.js";
 
 const content = document.getElementById("guideContent");
 const chapterNav = document.getElementById("chapterNav");
@@ -34,104 +37,6 @@ const cardStates = new WeakMap();
 let activeRun = null;
 let runnerWorker = null;
 
-function classifyLinSnippet(src) {
-  const impHost = src.match(/\bimport\s+std\.(fs|net|http|tls|os|process|hot|sync|runtime|sqlite|ffi)\b/);
-  if (impHost) {
-    const mod = impHost[1];
-    if (mod === "fs") {
-      return {
-        runnable: false,
-        icon: "terminal",
-        tag: t("需本地文件系统", "Local FS"),
-        tip: t("使用了 std.fs 文件系统 API，浏览器 WASM 沙箱无法访问本地文件，请用本地 lin run 运行。", "Uses std.fs filesystem APIs unavailable in the browser WASM sandbox. Run locally with lin run.")
-      };
-    }
-    if (mod === "net" || mod === "http" || mod === "tls") {
-      return {
-        runnable: false,
-        icon: "terminal",
-        tag: t("需本地网络", "Local Network"),
-        tip: t(`使用了 std.${mod} 网络 API，浏览器 WASM 沙箱不支持原生 Socket，请用本地 lin run 运行。`, `Uses std.${mod} networking APIs unavailable in browser WASM. Run locally with lin run.`)
-      };
-    }
-    if (mod === "hot") {
-      return {
-        runnable: false,
-        icon: "terminal",
-        tag: t("需原生热更新", "Hot-Reload"),
-        tip: t("热更新依赖本地原生进程与动态模块加载，请用本地 lin run 运行。", "Hot-reload requires native process and dynamic module loading. Run locally with lin run.")
-      };
-    }
-    if (mod === "sync" || mod === "runtime") {
-      return {
-        runnable: false,
-        icon: "terminal",
-        tag: t("需多线程运行时", "Native Runtime"),
-        tip: t(`使用了 std.${mod} 原生运行时能力，请用本地 lin run 运行。`, `Uses std.${mod} native runtime features. Run locally with lin run.`)
-      };
-    }
-    return {
-      runnable: false,
-      icon: "terminal",
-      tag: t("需本地系统能力", "Host OS API"),
-      tip: t(`使用了 std.${mod} 宿主系统 API，浏览器 WASM 沙箱不支持，请用本地 lin run 运行。`, `Uses host OS APIs (std.${mod}) unavailable in browser WASM. Run locally with lin run.`)
-    };
-  }
-  if (/@Test\b/.test(src)) {
-    return {
-      runnable: false,
-      icon: "terminal",
-      tag: t("单元测试", "Unit Test"),
-      tip: t("这是 @Test 单元测试示例，请在本地终端使用 lin test 运行。", "Unit test example (@Test). Run locally with lin test.")
-    };
-  }
-  if (/@Bench\b/.test(src)) {
-    return {
-      runnable: false,
-      icon: "terminal",
-      tag: t("性能基准", "Benchmark"),
-      tip: t("这是 @Bench 性能基准示例，请在本地终端使用 lin bench 运行。", "Benchmark example (@Bench). Run locally with lin bench.")
-    };
-  }
-  if (/@Extern\b|@file:Bare\b|@Export\b|\basm\s*[({]/.test(src)) {
-    return {
-      runnable: false,
-      icon: "terminal",
-      tag: t("底层 / FFI", "Low-level / FFI"),
-      tip: t("包含裸机、内联汇编或 C FFI 声明，需使用本地 Lin 编译器构建运行。", "Uses bare-metal, inline assembly, or C FFI. Build and run locally with the Lin CLI.")
-    };
-  }
-  if (/\bspawn\b|\bselect\s*\{/.test(src)) {
-    return {
-      runnable: false,
-      icon: "terminal",
-      tag: t("需并发运行时", "Concurrency"),
-      tip: t("使用了 M:N 协程（spawn / select），浏览器单线程 WASM 沙箱暂不支持，请用本地 lin run 运行。", "Uses M:N concurrency (spawn / select) not available in single-threaded browser WASM. Run locally with lin run.")
-    };
-  }
-  const impRe = /^\s*import\s+([A-Za-z_]\w*)\.([A-Za-z_][\w.]*)/gm;
-  for (const m of src.matchAll(impRe)) {
-    if (m[1] !== "std" && m[1] !== "core") {
-      const pkg = `${m[1]}.${m[2]}`;
-      return {
-        runnable: false,
-        icon: "terminal",
-        tag: t("含外部依赖", "External Pkg"),
-        tip: t(`依赖外部包 ${pkg}，需在本地项目中通过 lin.toml 拉取依赖后运行。`, `Depends on external package ${pkg}. Fetch dependencies locally via lin.toml to run.`)
-      };
-    }
-  }
-  if (!/\bfun\s+Main\s*\(/.test(src)) {
-    return {
-      runnable: false,
-      icon: "code",
-      tag: t("语法片段", "Snippet"),
-      tip: t("仅展示局部语法或函数定义（无 Main() 入口），不可直接单独运行。", "Illustrative syntax snippet without a Main() entry point.")
-    };
-  }
-  return { runnable: true };
-}
-
 function annotateAllVisibleCards() {
   for (const card of content.querySelectorAll(".code-card[data-lang='lin']")) {
     const state = cardStates.get(card);
@@ -146,6 +51,7 @@ function mountLinCodeCard(card, src) {
   const analysis = analyzeSnippet(src);
   const existing = cardStates.get(card);
   const state = {
+    diagnostics: existing?.diagnostics,
     originalSrc: existing?.originalSrc ?? src,
     currentSrc: src,
     analysis,
@@ -286,6 +192,7 @@ function toggleEditCard(card) {
 
   closeSymbolPopover();
   state.editing = !state.editing;
+  editBtn.setAttribute("aria-label", state.editing ? t("阅读", "Read") : t("编辑", "Edit"));
   if (state.editing) {
     textarea.value = state.currentSrc;
     const lineCount = state.currentSrc.split("\n").length;
@@ -297,7 +204,7 @@ function toggleEditCard(card) {
     editBtn.classList.add("is-active");
     attachLinAutocomplete(textarea);
     attachCtrlInspect(textarea, hl);
-    attachLspDiagnostics(textarea, hl);
+    state.diagnostics = attachLspDiagnostics(textarea, hl);
     syncInlineEditor(card);
     textarea.focus();
   } else {
@@ -316,6 +223,16 @@ function inline(text) {
 
 // Paragraphs, lists, callouts and tables contain authored HTML. Code is always plain source.
 function renderBlock(block, id, guideHash) {
+  if (block.related) {
+    const { lesson, section } = block;
+    const label = section.startsWith("appendix-")
+      ? t("附录 ", "Appendix ") + section.at(-1).toUpperCase()
+      : "§ " + section.replaceAll("-", ".");
+    return `<nav class="guide-related" aria-label="${t("延伸阅读", "Further reading")}">
+      ${lesson ? `<a href="../tour/index.html?lang=${lang}#${lesson}">${icon("play")}${t("在 Tour 中练习", "Try in the Tour")}</a>` : ""}
+      <a href="../spec/index.html?v=dev&amp;lang=${lang}#sec-${section}">${icon("list")}${t("语言规范", "Specification")} ${escapeHtml(label)}</a>
+    </nav>`;
+  }
   if (block.p) return `<p>${block.p}</p>`;
   if (block.h3) return `<h3>${inline(block.h3)}</h3>`;
   if (block.callout) return `<div class="callout ${block.callout}">${block.html}</div>`;
@@ -325,12 +242,24 @@ function renderBlock(block, id, guideHash) {
   }
   if (block.table) {
     const [head, ...rows] = block.table;
-    return `<div class="table-scroll" tabindex="0">
+    const table = `<div class="table-scroll" tabindex="0">
       <table>
         <thead><tr>${head.map(cell => `<th scope="col">${cell}</th>`).join("")}</tr></thead>
-        <tbody>${rows.map(row => `<tr>${row.map(cell => `<td>${cell}</td>`).join("")}</tr>`).join("")}</tbody>
+        <tbody>${rows.map(row => {
+          const flag = block.options && optionId(row[0]);
+          if (flag) {
+            const id = `${guideHash}/${flag}`;
+            return `<tr id="${id}"><td><a href="#${id}">${row[0]}</a></td><td>${row[1]}</td></tr>`;
+          }
+          return `<tr>${row.map(cell => `<td>${cell}</td>`).join("")}</tr>`;
+        }).join("")}</tbody>
       </table>
     </div>`;
+    if (!block.options) return table;
+    return `<details class="command-options">
+      <summary>${icon("down")}${t("查看参数", "Options")}<code>lin ${block.options}</code></summary>
+      ${table}
+    </details>`;
   }
   if (block.code) {
     const isLin = block.code === "lin";
@@ -347,8 +276,8 @@ function renderBlock(block, id, guideHash) {
         </div>
         <div class="code-actions">
           ${runnable ? `<button type="button" class="code-run-btn">${icon("play")}<span>${t("运行", "Run")}</span></button>` : ""}
-          ${runnable ? `<button type="button" class="code-edit-btn">${icon("code")}<span>${t("编辑", "Edit")}</span></button>` : ""}
-          ${runnable ? `<button type="button" class="code-pg-btn" title="${t("在 Playground 打开", "Open in Playground")}">${icon("external")}<span>Playground</span></button>` : ""}
+          ${runnable ? `<button type="button" class="code-edit-btn" aria-label="${t("编辑", "Edit")}">${icon("code")}<span>${t("编辑", "Edit")}</span></button>` : ""}
+          ${runnable ? `<button type="button" class="code-pg-btn" aria-label="${t("在 Playground 打开", "Open in Playground")}" title="${t("在 Playground 打开", "Open in Playground")}">${icon("external")}<span>Playground</span></button>` : ""}
           ${isLin && !runnable ? `<span class="code-norun-pill" tabindex="0" role="note" data-tip="${escapeHtml(runInfo.tip)}">${icon(runInfo.icon)}<span>${escapeHtml(runInfo.tag)}</span></span>` : ""}
           <button type="button" data-copy-target="${id}">${icon("copy")}<span>${t("复制", "Copy")}</span></button>
         </div>
@@ -394,27 +323,49 @@ function pager(pos) {
   </div>`;
 }
 
+const groups = {
+  "getting-started": ["入门与语言", "Language"],
+  libraries: ["库与运行时", "Libraries and runtime"],
+  "cli-packages": ["项目与构建", "Projects and builds"],
+  tooling: ["开发工具", "Developer tools"],
+  commands: ["参考", "Reference"]
+};
+
+function chapterList(chapter) {
+  return chapters.map(c => {
+    const group = groups[c.id];
+    return `<li>
+      ${group ? `<h3 class="chapter-group">${t(...group)}</h3>` : ""}
+      <a href="#${c.id}" ${c === chapter ? 'aria-current="page"' : ""}>
+        <span>${c.num}</span>${escapeHtml(c[lang].title)}
+      </a>
+    </li>`;
+  }).join("");
+}
+
+function quickLinks() {
+  return `<nav class="guide-start" aria-label="${t("常用入口", "Quick links")}">
+    <a href="../tour/index.html?lang=${lang}">${icon("play")}${t("互动教程", "Tour")}</a>
+    <a href="#getting-started/install">${t("安装", "Install")}</a>
+    <a href="#language-basics">${t("语言基础", "Language basics")}</a>
+    <a href="#projects/manifest">${t("项目配置", "Project setup")}</a>
+    <a href="#cli-packages/cli-overview">${t("按任务查命令", "Find a command")}</a>
+  </nav>`;
+}
+
 function renderChapter(chapter) {
   closeSymbolPopover();
   if (activeRun) stopActiveRun();
+  for (const card of content.querySelectorAll(".code-card")) cardStates.get(card)?.diagnostics?.dispose();
   current = chapter;
   const { title, lead, sections } = chapter[lang];
   document.title = title + t(" · Lin 使用手册", " · Lin Guide");
   document.querySelector(".footer-brand").hash = chapter.id;
-  document.getElementById("chapters").innerHTML = chapters.map(c =>
-    `<li><a href="#${c.id}" ${c === chapter ? 'aria-current="page"' : ""}>
-      <span>${c.num}</span>${escapeHtml(c[lang].title)}
-    </a></li>`
-  ).join("");
+  document.getElementById("chapters").innerHTML = chapterList(chapter);
 
   const sidebar = document.querySelector(".guide-sidebar");
-  const activeLink = sidebar.querySelector("[aria-current]");
-  if (activeLink && sidebar.clientHeight) {
-    const bottom = activeLink.offsetTop + activeLink.offsetHeight;
-    if (bottom > sidebar.scrollTop + sidebar.clientHeight) sidebar.scrollTop = bottom - sidebar.clientHeight + 12;
-    else if (activeLink.offsetTop < sidebar.scrollTop) sidebar.scrollTop = activeLink.offsetTop - 12;
-  }
-
+  revealLink(sidebar.querySelector("[aria-current]"), sidebar, sidebar.querySelector(".guide-tools").offsetHeight + 6);
+  const first = chapter === chapters[0];
   const sectionLinks = sections.map(section =>
     `<a href="#${chapter.id}/${section.id}">${inline(section.h)}</a>`
   ).join("");
@@ -422,16 +373,17 @@ function renderChapter(chapter) {
 
   const linSources = new Map();
   content.innerHTML = `
-    <p id="${chapter.id}" class="eyebrow">${t(`第 ${chapter.num} 章`, `Chapter ${chapter.num}`)}</p>
-    <h1>${escapeHtml(title)}</h1>
+    <p id="${chapter.id}" class="eyebrow">${t(`第 ${chapter.num} 章`, `Chapter ${chapter.num}`)}${first ? " · " + escapeHtml(title) : ""}</p>
+    <h1>${first ? t("Lin 使用手册", "Lin User Guide") : escapeHtml(title)}</h1>
     <p class="chapter-lead">${inline(lead)}</p>
+    ${first ? quickLinks() : ""}
     <details class="inline-toc">
       <summary>${t("本页目录", "On this page")}${icon("down")}</summary>
       ${sectionLinks}
     </details>
     ${sections.map(section => `
       <section>
-        <h2 id="${chapter.id}/${section.id}">${inline(section.h)}</h2>
+        <h2 id="${chapter.id}/${section.id}">${inline(section.h)}<a class="guide-anchor" href="#${chapter.id}/${section.id}" aria-label="${t("本节链接", "Link to section")}">#</a></h2>
         ${section.blocks.map((block, i) => {
           const blockId = `example-${section.id}-${i}`;
           if (block.code === "lin") linSources.set(blockId, block.src);
@@ -445,6 +397,7 @@ function renderChapter(chapter) {
     const src = linSources.get(card.dataset.blockId);
     if (src != null) mountLinCodeCard(card, src);
   }
+  resolveDocLinks(content);
   loadSymbols(annotateAllVisibleCards);
 }
 
@@ -476,7 +429,14 @@ content.addEventListener("click", event => {
     if (state && ta) {
       state.currentSrc = state.originalSrc;
       ta.value = state.originalSrc;
+      ta.setSelectionRange(0, 0);
+      ta.scrollTop = ta.scrollLeft = 0;
       syncInlineEditor(card);
+      state.diagnostics?.clear();
+      state.diagnostics?.syncNow();
+      if (activeRun === card) stopActiveRun();
+      const output = card.querySelector(".code-output");
+      if (output) output.hidden = true;
       const codeEl = card.querySelector("pre > code");
       if (codeEl) codeEl.textContent = state.originalSrc;
     }
@@ -537,6 +497,9 @@ content.addEventListener("input", event => {
   const state = cardStates.get(card);
   if (!state) return;
   state.currentSrc = ta.value;
+  if (activeRun === card) stopActiveRun();
+  const output = card.querySelector('.code-output');
+  if (output) output.hidden = true;
   syncInlineEditor(card);
   const codeEl = card.querySelector("pre > code");
   if (codeEl) codeEl.textContent = ta.value;
@@ -620,24 +583,40 @@ document.addEventListener("click", event => {
 function markSection() {
   if (!toc.offsetWidth) return;
   const top = parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop);
-  const active = headings.findLastIndex(heading => heading.getBoundingClientRect().top <= top + 32);
+  const end = window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2;
+  const active = end && window.scrollY > 0 ? headings.length - 1
+    : headings.findLastIndex(heading => heading.getBoundingClientRect().top <= top + 32);
   const link = toc.children[Math.max(0, active)];
-  if (link.hasAttribute("aria-current")) return;
+  if (!link || link.hasAttribute("aria-current")) return;
   toc.querySelector("[aria-current]")?.removeAttribute("aria-current");
   link.setAttribute("aria-current", "location");
+  revealLink(link, toc.parentElement, toc.previousElementSibling.offsetHeight + 6);
 }
 
 function navigate() {
   closeSymbolPopover();
-  const [chapterId, sectionId] = location.hash.slice(1).split("/");
+  const [chapterId, sectionId, option] = location.hash.slice(1).split("/");
   const chapter = chapters.find(c => c.id === chapterId) ?? chapters[0];
   if (current !== chapter) renderChapter(chapter);
   const target = sectionId && document.getElementById(`${chapter.id}/${sectionId}`);
-  if (target) target.scrollIntoView({ behavior: "instant" });
+  const row = target && option ? document.getElementById(`${target.id}/${option}`) : null;
+  // On a chapter change the browser resolves :target before the table exists.
+  content.querySelector(".command-options [data-active]")?.removeAttribute("data-active");
+  if (row) {
+    row.closest("details").open = true;
+    row.setAttribute("data-active", "");
+  }
+  if (target) (row || target).scrollIntoView({ behavior: "instant" });
   else window.scrollTo({ top: 0, behavior: "instant" });
   markSection();
 }
 
+document.addEventListener("click", event => {
+  const link = event.target.closest('a[href^="#"]');
+  const details = link?.closest(".inline-toc");
+  if (details) details.open = false;
+  if (link && link.hash === location.hash && link.hash) navigate();
+});
 window.addEventListener("hashchange", navigate);
 window.addEventListener("scroll", markSection, { passive: true });
 window.addEventListener("resize", markSection);
@@ -664,31 +643,59 @@ for (const dialog of [chapterDrawer, search]) {
   });
 }
 
-// Index a language only when the search is first opened. Keystrokes filter the prepared text.
+// Include both editions so a user can search for a concept in either language.
 function buildIndex() {
+  const plain = document.createElement("template");
+  function sectionText(section) {
+    const text = [];
+    for (const b of section.blocks) {
+      if (b.code) text.push(b.title, b.src);
+      else if (!b.related) {
+        plain.innerHTML = b.p || b.h3 || b.html || b.ul?.join(" ") || b.ol?.join(" ") || b.table?.flat().join(" ") || "";
+        text.push(plain.content.textContent);
+      }
+    }
+    return text.join(" ");
+  }
   return chapters.flatMap(chapter => {
     const data = chapter[lang];
-    const title = `${chapter.num}  ${data.title}`;
-    const entries = [{ href: "#" + chapter.id, title, sub: data.lead, chapter: true }];
-    for (const section of data.sections) {
-      entries.push({
+    const other = chapter[lang === "zh" ? "en" : "zh"];
+    const entries = [searchEntry({
+      href: "#" + chapter.id, title: data.title, sub: data.lead, body: data.lead,
+      aliases: other.title, chapter: true
+    })];
+    for (const [i, section] of data.sections.entries()) {
+      const alt = other.sections[i];
+      const flags = section.blocks.find(b => b.options);
+      if (flags) {
+        for (const [label, explanation] of flags.table.slice(1)) {
+          const key = optionId(label);
+          if (!key) continue;
+          plain.innerHTML = label;
+          const syntax = plain.content.textContent;
+          plain.innerHTML = explanation;
+          entries.push(searchEntry({
+            href: `#${chapter.id}/${section.id}/${key}`,
+            title: `${section.h} ${syntax}`,
+            aliases: key, sub: plain.content.textContent, option: true
+          }));
+        }
+      }
+      entries.push(searchEntry({
         href: `#${chapter.id}/${section.id}`,
         title: section.h.replaceAll("`", ""),
-        sub: title,
-        body: section.blocks.map(b =>
-          b.p || b.src || b.h3 || b.html || b.ul?.join(" ") || b.ol?.join(" ") || b.table?.flat().join(" ")
-        ).join(" ")
-      });
+        sub: `${chapter.num}  ${data.title}`,
+        aliases: alt.h + " " + section.id,
+        body: sectionText(section) + " " + sectionText(alt)
+      }));
     }
-    return entries.map(entry => ({
-      ...entry,
-      text: `${entry.title} ${entry.sub} ${entry.body || ""}`.toLowerCase()
-    }));
+    return entries;
   });
 }
 
 function selectResult(i) {
   const items = results.children;
+  if (!items.length) return;
   items[selection]?.removeAttribute("aria-current");
   selection = (i + items.length) % items.length;
   const item = items[selection];
@@ -698,13 +705,8 @@ function selectResult(i) {
 
 function findResults() {
   index ??= buildIndex();
-  const term = input.value.trim().toLowerCase();
-  const matches = index.filter(entry => term ? entry.text.includes(term) : entry.chapter);
-  results.innerHTML = matches.map(({ href, title, sub }) =>
-    `<a href="${href}"><strong>${escapeHtml(title)}</strong><span>${escapeHtml(sub)}</span></a>`
-  ).join("");
-  if (matches.length) selectResult(0);
-  else results.textContent = t("没有匹配的章节", "No matching sections");
+  showResults(results, index, input.value);
+  selectResult(0);
 }
 
 function openSearch() {
