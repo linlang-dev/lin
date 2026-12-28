@@ -693,3 +693,165 @@ fun TestComputeTestCacheKeyIncludesLinSlowTests(t: ^testing.Test) {
 	let kUnset2 = ComputeTestCacheKey(ctx, "", spec, files, [], "", sess)
 	t.Equal(kUnset2, kUnset, "restoring LIN_SLOW_TESTS must reproduce original test cache key")
 }
+
+@Test
+fun TestLmodFuzzAndReplayReuseNormDepCache(t: ^testing.Test) {
+	let prevCacheDir = os.LookupEnv("LIN_CACHE_DIR")
+	defer {
+		match prevCacheDir {
+			.Some(v) => _ = os.SetEnv("LIN_CACHE_DIR", v)
+			.None => _ = os.UnsetEnv("LIN_CACHE_DIR")
+		}
+	}
+	let root = t.TempDir()
+	let cacheDir = root + "/cache"
+	let depDir = root + "/fdep"
+	let appDir = root + "/fapp"
+	_ = fs.EnsureDir(cacheDir)
+	_ = fs.EnsureDir(depDir)
+	_ = fs.EnsureDir(appDir)
+	_ = os.SetEnv("LIN_CACHE_DIR", cacheDir)
+
+	_ = fs.WriteText(depDir + "/lin.toml", """
+		[package]
+		name = "fdep"
+		version = "0.1.0"
+		entry = "."
+		""")
+	_ = fs.WriteText(depDir + "/lib.lin", """
+		pub fun CheckHeader(data: Slice[U8]) -> Bool {
+			if data.Len() >= 2 && data[0] == b'O' && data[1] == b'K' {
+				return true
+			}
+			false
+		}
+		""")
+
+	_ = fs.WriteText(appDir + "/lin.toml", """
+		[package]
+		name = "fapp"
+		version = "0.1.0"
+		entry = "."
+
+		[dependencies]
+		fdep = { path = "../fdep" }
+		""")
+	_ = fs.WriteText(appDir + "/main.lin", """
+		import fdep
+
+		pub fun EvalBytes(data: Slice[U8]) -> Bool {
+			if data.Len() > 0 && data[0] == b'O' {
+				return fdep.CheckHeader(data)
+			}
+			false
+		}
+
+		pub fun Main() {
+			if EvalBytes([b'O', b'K']) {
+				Println("ok")
+			}
+		}
+		""")
+	_ = fs.WriteText(appDir + "/app_fuzz_test.lin", """
+		@file:When(BuildTarget.IS_TEST)
+		import std.testing
+
+		@Fuzz
+		fun FuzzEvalBytes(f: ^testing.Fuzz) {
+			f.Add("OK")
+			f.Add("NO")
+			f.RunBytes { t, data =>
+				_ = EvalBytes(data)
+			}
+		}
+		""")
+
+	let cwd = os.Cwd().Ok() ?? "."
+	let rtDir = cwd + "/runtime"
+	let ctx = manifest.ResolveTargetContext(appDir)
+	let spec = target.HostTargetSpec()
+
+	// 1. Warm normal build populates `fdep`'s norm `.lmod` cache.
+	let normOut = root + "/norm_app" + spec.ExeSuffix()
+	let normSess = ir.NewCompileSessionForTarget(spec.OsName(), spec.ArchName())
+	let ds1 = NewDiagSession(false)
+	let rNorm = TryBuildLmodIncremental(
+		ctx,
+		spec,
+		normOut,
+		"",
+		rtDir,
+		false,
+		false,
+		false,
+		false,
+		false,
+		false,
+		false,
+		true,
+		false,
+		normSess,
+		ds1,
+	)
+	t.Assert(
+		match rNorm {
+			.DoneOk => true
+			_ => false
+		},
+		"norm lmod build must succeed",
+	)
+
+	// 2. `lin fuzz --replay` (`fuzzMode=true, coverMode=false`) must hit lmod and reuse `fdep` norm `.lmod`.
+	let replaySess = ir.NewCompileSessionForTarget(spec.OsName(), spec.ArchName())
+		.WithBuildMode("fuzz")
+		.WithFuzzMode(true)
+	let ds2 = NewDiagSession(false)
+	let deps2 = RequireManifestDepsForSession(ctx.projectDir, ctx.manifest, spec, replaySess, ds2)
+	let files2 = LoadAndParseEntryWithStdForSession(ctx.entry, ctx.projectDir, deps2, true, "", replaySess, ds2)
+	let replayOut = root + "/fuzz_replay" + spec.ExeSuffix()
+	let rReplay = TryBuildLmodForTest(ctx, spec, replayOut, files2, "", rtDir, false, false, false, "", replaySess, ds2)
+	t.Assert(
+		match rReplay {
+			.DoneOk => true
+			_ => false
+		},
+		"fuzz --replay must succeed via lmod (#76)",
+	)
+	var replayCmd = process.Command.New(ToExecPath(replayOut))
+	replayCmd.Env("LIN_FUZZ_MODE", "replay")
+	replayCmd.Env("LIN_FUZZ_IN_TEST", "0")
+	replayCmd.Env("LIN_FUZZ_CORPUS_DIR", appDir + "/testdata/fuzz")
+	let replayRes = t.AssertOk(replayCmd.Output())
+	t.Equal(replayRes.status, 0, "fuzz --replay binary must exit 0: " + replayRes.stdout + replayRes.stderr)
+
+	// 3. `lin fuzz` (`fuzzMode=true, coverMode=true`) must ALSO hit lmod, reuse `fdep` norm `.lmod`,
+	//    and run coverage-guided fuzzing cleanly on the root package.
+	let covSess = ir.NewCompileSessionForTarget(spec.OsName(), spec.ArchName())
+		.WithBuildMode("fuzz")
+		.WithFuzzMode(true)
+	covSess.coverMode = true
+	covSess.coverPkgDir = CanonicalAbsPath(appDir)
+	let ds3 = NewDiagSession(false)
+	let covOut = root + "/fuzz_cov" + spec.ExeSuffix()
+	let rCov = TryBuildLmodForTest(ctx, spec, covOut, files2, "", rtDir, false, false, false, "", covSess, ds3)
+	t.Assert(
+		match rCov {
+			.DoneOk => true
+			_ => false
+		},
+		"fuzz with coverMode=true must succeed via lmod (#76)",
+	)
+	var covCmd = process.Command.New(ToExecPath(covOut))
+	covCmd.Env("LIN_FUZZ_MODE", "fuzz")
+	covCmd.Env("LIN_FUZZ_IN_TEST", "0")
+	covCmd.Env("LIN_FUZZ_CORPUS_DIR", appDir + "/testdata/fuzz")
+	covCmd.Env("LIN_FUZZ_RUNS", "25")
+	covCmd.Env("LIN_FUZZ_TIME_MS", "2000")
+	covCmd.Env("LIN_FUZZ_SEED", "42")
+	let covRes = t.AssertOk(covCmd.Output())
+	t.Equal(covRes.status, 0, "fuzz cover binary must exit 0: " + covRes.stdout + covRes.stderr)
+
+	// Verify `fdep` was compiled ONCE and reused across norm + fuzz --replay + fuzz (coverMode=true)!
+	let counts = CountLmodCasByAlias(cacheDir + "/mod")
+	t.Equal(counts.GetOr("fdep", 0), 1, "fdep must reuse single norm .lmod across norm, fuzz --replay, and fuzz (#76)")
+}
