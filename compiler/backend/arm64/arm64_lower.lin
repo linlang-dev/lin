@@ -52,6 +52,7 @@ pub struct Arm64Linker {
 	pub curSaveFpRegs: List[I64] = []
 	pub curSaveFpOffs: List[I64] = []
 	pub regPairRetFuncs: Set[String] = []
+	pub importedFuncAbis: Map[String, String] = [:]
 	pub isShared: Bool = false
 	pub useLinuxSyscall: Bool = false
 	pub sharedName: String = ""
@@ -1971,8 +1972,8 @@ def Arm64Linker {
 			if !fn.isBodyLowered || fn.blocks.Len() == 0 {
 				continue
 			}
-			if fn.isExport || fn.isEntryMain || fn.isVarArg || fn.isNaked || fn.isNoReturn ||
-					fn.section != "" || fn.interruptVec != "" {
+			if fn.isExport || fn.abi != "" || fn.isEntryMain || fn.isVarArg || fn.isNaked ||
+					fn.isNoReturn || fn.section != "" || fn.interruptVec != "" {
 				continue
 			}
 			let isUserSym = !name.StartsWith("lin_") || name.StartsWith("lin_fn_") ||
@@ -2027,8 +2028,14 @@ def Arm64Linker {
 			return
 		}
 
-		let isRegPairRet = self.regPairRetFuncs.Has(fn.name)
-		let isSret = !isRegPairRet && Arm64IsAgg(fn.retKind)
+		let useCAbiCallee = fn.abi == "c"
+		let .(cAbiRetMode, cAbiRetN) = if useCAbiCallee {
+			Arm64ClassifyCAbiAggRet(prog, fn.retKind)
+		} else {
+			.(0, 0)
+		}
+		let isRegPairRet = !useCAbiCallee && self.regPairRetFuncs.Has(fn.name)
+		let isSret = !isRegPairRet && cAbiRetMode == 0 && Arm64IsAgg(fn.retKind) && (!useCAbiCallee || fn.retSize > 0)
 		// Frame layout (all negative offsets relative to FP):
 		// [FP - 8] : saved X8 (sret pointer) if isSret
 		var curOff: I64 = if isSret { 8 } else { 0 }
@@ -3356,98 +3363,320 @@ def Arm64Linker {
 			}
 		}
 
-		// Save incoming AAPCS64 params into their slots
-		var gpIdx = 0
-		var fpIdx = 0
-		var stkArgOff: I64 = 16 // above saved [FP, LR]
-		var pi = 0
-		for pi < fn.params.Len() {
-			let prm = fn.params[pi]
-			let isFp = !prm.isVar && Arm64IsFloat(prm.kind)
-			let isAgg = !prm.isVar && Arm64IsAgg(prm.kind)
-			var srcReg = ARM64_X9
-			if isFp {
-				if fpIdx < 8 {
-					match prm.kind {
-						.F32 => self.assem.FmovSToGpr(ARM64_X9, fpIdx)
-						_ => self.assem.FmovDToGpr(ARM64_X9, fpIdx)
-					}
-					fpIdx += 1
-				} else {
-					self.assem.LeaFp(ARM64_X16, stkArgOff)
-					self.assem.Ldr64(ARM64_X9, ARM64_X16)
-					stkArgOff += 8
-				}
-			} else {
-				if gpIdx < 8 {
-					srcReg = gpIdx
-					gpIdx += 1
-				} else {
-					self.assem.LeaFp(ARM64_X16, stkArgOff)
-					self.assem.Ldr64(ARM64_X9, ARM64_X16)
-					stkArgOff += 8
-				}
-			}
-			if prm.slotId >= 0 && prm.slotId < slotOffs.Len() {
+		// Save incoming AAPCS64 / DarwinPCS C ABI params (when fn.abi == "c") or Lin internal ABI params into their slots
+		if useCAbiCallee {
+			let isApple = self.target.IsApple()
+			var gp = 0
+			var fp = 0
+			var nsaa: I64 = 0
+			var pi = 0
+			for pi < fn.params.Len() {
+				let prm = fn.params[pi]
+				let isFp = !prm.isVar && Arm64IsFloat(prm.kind)
+				let isAgg = !prm.isVar && Arm64IsAgg(prm.kind)
+				let hasSlot = prm.slotId >= 0 && prm.slotId < slotOffs.Len() && slotOffs[prm.slotId] != 0
 				if isAgg {
-					// Aggregate passed by pointer in srcReg -> inline 8-byte copy using X10..X15 so X0..X7 remain intact
-					let cpSz = if prm.size > 0 { prm.size } else { 8 }
-					self.assem.MovReg(ARM64_X10, srcReg)
-					self.assem.LeaFp(ARM64_X13, slotOffs[prm.slotId])
-					if cpSz <= 64 {
-						var off = 0
-						for off + 8 <= cpSz {
-							self.assem.Ldr64Off(ARM64_X14, ARM64_X10, off)
-							self.assem.Str64Off(ARM64_X14, ARM64_X13, off)
-							off += 8
+					let cls = Arm64ClassifyCAbiAggArg(prog, prm.kind)
+					if cls.mode == 0 {
+						// Empty aggregate (0 bytes): consumes no registers or stack space.
+					} else if cls.mode == 1 {
+						// F32 HFA: Stage C.1 (S regs) or Stage C.2 (NSRN=8 + stack spill).
+						if fp + cls.count <= 8 {
+							if hasSlot {
+								self.assem.LeaFp(ARM64_X10, slotOffs[prm.slotId])
+								var hi = 0
+								for hi < cls.count {
+									if hi == 0 {
+										self.assem.StrS(fp, ARM64_X10)
+									} else {
+										self.assem.AddImm(ARM64_X11, ARM64_X10, hi * 4)
+										self.assem.StrS(fp + hi, ARM64_X11)
+									}
+									hi += 1
+								}
+							}
+							fp += cls.count
+						} else {
+							fp = 8
+							var stkOff: I64 = 0
+							if isApple {
+								nsaa = natcore.NatAlignUp(nsaa, cls.align)
+								stkOff = nsaa
+								nsaa += cls.size
+							} else {
+								let al = if cls.align > 8 { cls.align } else { 8 }
+								nsaa = natcore.NatAlignUp(nsaa, al)
+								stkOff = nsaa
+								nsaa += natcore.NatAlignUp(cls.size, 8)
+							}
+							if hasSlot {
+								self.assem.LeaFp(ARM64_X10, 16 + stkOff)
+								self.assem.LeaFp(ARM64_X11, slotOffs[prm.slotId])
+								self.EmitCAbiCopyBytes(ARM64_X11, ARM64_X10, cls.size)
+							}
 						}
-						for off < cpSz {
-							self.assem.AddImm(ARM64_X14, ARM64_X10, off)
-							self.assem.Ldrb(ARM64_X15, ARM64_X14)
-							self.assem.AddImm(ARM64_X14, ARM64_X13, off)
-							self.assem.Strb(ARM64_X15, ARM64_X14)
-							off += 1
+					} else if cls.mode == 2 {
+						// F64 HFA: Stage C.1 (D regs) or Stage C.2 (NSRN=8 + stack spill).
+						if fp + cls.count <= 8 {
+							if hasSlot {
+								self.assem.LeaFp(ARM64_X10, slotOffs[prm.slotId])
+								var hi = 0
+								for hi < cls.count {
+									self.assem.StrD64Off(fp + hi, ARM64_X10, hi * 8)
+									hi += 1
+								}
+							}
+							fp += cls.count
+						} else {
+							fp = 8
+							var stkOff: I64 = 0
+							if isApple {
+								nsaa = natcore.NatAlignUp(nsaa, cls.align)
+								stkOff = nsaa
+								nsaa += cls.size
+							} else {
+								let al = if cls.align > 8 { cls.align } else { 8 }
+								nsaa = natcore.NatAlignUp(nsaa, al)
+								stkOff = nsaa
+								nsaa += natcore.NatAlignUp(cls.size, 8)
+							}
+							if hasSlot {
+								self.assem.LeaFp(ARM64_X10, 16 + stkOff)
+								self.assem.LeaFp(ARM64_X11, slotOffs[prm.slotId])
+								self.EmitCAbiCopyBytes(ARM64_X11, ARM64_X10, cls.size)
+							}
+						}
+					} else if cls.mode == 3 {
+						// Non-HFA composite <= 16B: Stage C.10/C.11 (X regs) or Stage C.12 (NGRN=8 + stack spill).
+						if !isApple && cls.align >= 16 && (gp & 1) != 0 {
+							gp += 1
+						}
+						if gp + cls.count <= 8 {
+							if hasSlot {
+								self.assem.LeaFp(ARM64_X10, slotOffs[prm.slotId])
+								let w0 = if cls.size < 8 { cls.size } else { 8 }
+								self.EmitStoreExactBytesFromGpr(gp, ARM64_X10, 0, w0)
+								if cls.size > 8 {
+									self.EmitStoreExactBytesFromGpr(gp + 1, ARM64_X10, 8, cls.size - 8)
+								}
+							}
+							gp += cls.count
+						} else {
+							gp = 8
+							var stkOff: I64 = 0
+							if isApple {
+								nsaa = natcore.NatAlignUp(nsaa, cls.align)
+								stkOff = nsaa
+								nsaa += cls.size
+							} else {
+								let al = if cls.align > 8 { cls.align } else { 8 }
+								nsaa = natcore.NatAlignUp(nsaa, al)
+								stkOff = nsaa
+								nsaa += natcore.NatAlignUp(cls.size, 8)
+							}
+							if hasSlot {
+								self.assem.LeaFp(ARM64_X10, 16 + stkOff)
+								self.assem.LeaFp(ARM64_X11, slotOffs[prm.slotId])
+								self.EmitCAbiCopyBytes(ARM64_X11, ARM64_X10, cls.size)
+							}
 						}
 					} else {
-						self.assem.MovImm64(ARM64_X11, 0)
-						self.assem.MovImm64(ARM64_X12, cpSz - 8)
-						let pLoop8 = self.assem.Pos()
-						self.assem.CmpReg(ARM64_X11, ARM64_X12)
-						let pDone8 = self.assem.BCondPlaceholder(ARM64_COND_GT)
-						self.assem.AddReg(ARM64_X14, ARM64_X10, ARM64_X11)
-						self.assem.Ldr64(ARM64_X15, ARM64_X14)
-						self.assem.AddReg(ARM64_X14, ARM64_X13, ARM64_X11)
-						self.assem.Str64(ARM64_X15, ARM64_X14)
-						self.assem.AddImm(ARM64_X11, ARM64_X11, 8)
-						let pBack8 = self.assem.BRelPlaceholder()
-						self.assem.PatchBRel(pBack8, pLoop8)
-						self.assem.PatchBCond(pDone8, ARM64_COND_GT, self.assem.Pos())
-						self.assem.MovImm64(ARM64_X12, cpSz)
-						let pLoop = self.assem.Pos()
-						self.assem.CmpReg(ARM64_X11, ARM64_X12)
-						let pDone = self.assem.BCondPlaceholder(ARM64_COND_GE)
-						self.assem.AddReg(ARM64_X14, ARM64_X10, ARM64_X11)
-						self.assem.Ldrb(ARM64_X15, ARM64_X14)
-						self.assem.AddReg(ARM64_X14, ARM64_X13, ARM64_X11)
-						self.assem.Strb(ARM64_X15, ARM64_X14)
-						self.assem.AddImm(ARM64_X11, ARM64_X11, 1)
-						let pBack = self.assem.BRelPlaceholder()
-						self.assem.PatchBRel(pBack, pLoop)
-						self.assem.PatchBCond(pDone, ARM64_COND_GE, self.assem.Pos())
+						// Stage B.4: >16B non-HFA composite -> pointer to caller copy in 1 X reg or 8B stack slot.
+						var srcPtrReg = ARM64_X10
+						if gp < 8 {
+							srcPtrReg = gp
+							gp += 1
+						} else {
+							nsaa = natcore.NatAlignUp(nsaa, 8)
+							let stkOff = nsaa
+							nsaa += 8
+							if hasSlot {
+								self.assem.LeaFp(ARM64_X16, 16 + stkOff)
+								self.assem.Ldr64(ARM64_X10, ARM64_X16)
+							}
+						}
+						if hasSlot {
+							if srcPtrReg != ARM64_X10 {
+								self.assem.MovReg(ARM64_X10, srcPtrReg)
+							}
+							self.assem.LeaFp(ARM64_X11, slotOffs[prm.slotId])
+							self.EmitCAbiCopyBytes(ARM64_X11, ARM64_X10, cls.size)
+						}
+					}
+				} else if isFp {
+					let isF32 = match prm.kind {
+						.F32 => true
+						_ => false
+					}
+					if fp < 8 {
+						if hasSlot {
+							self.assem.LeaFp(ARM64_X16, slotOffs[prm.slotId])
+							if isF32 {
+								self.assem.StrS(fp, ARM64_X16)
+							} else {
+								self.assem.StrD(fp, ARM64_X16)
+							}
+						}
+						fp += 1
+					} else {
+						var stkOff: I64 = 0
+						if isApple && isF32 {
+							nsaa = natcore.NatAlignUp(nsaa, 4)
+							stkOff = nsaa
+							nsaa += 4
+						} else {
+							nsaa = natcore.NatAlignUp(nsaa, 8)
+							stkOff = nsaa
+							nsaa += 8
+						}
+						if hasSlot {
+							self.assem.LeaFp(ARM64_X16, 16 + stkOff)
+							if isF32 {
+								self.assem.Ldr32(ARM64_X9, ARM64_X16)
+							} else {
+								self.assem.Ldr64(ARM64_X9, ARM64_X16)
+							}
+							self.assem.LeaFp(ARM64_X16, slotOffs[prm.slotId])
+							self.Arm64EmitStoreAggSize(ARM64_X9, ARM64_X16, if isF32 { 4 } else { 8 })
+						}
 					}
 				} else {
-					self.assem.LeaFp(ARM64_X16, slotOffs[prm.slotId])
-					let pSz = if prm.isVar {
+					let rawSz = if prm.isVar {
 						8
 					} else if prm.size == 1 || prm.size == 2 || prm.size == 4 || prm.size == 8 {
 						prm.size
 					} else {
 						ir.IrKindScalarSize(prm.kind)
 					}
-					self.Arm64EmitStoreAggSize(srcReg, ARM64_X16, pSz)
+					let pSz = if rawSz == 1 || rawSz == 2 || rawSz == 4 || rawSz == 8 {
+						rawSz
+					} else {
+						8
+					}
+					if gp < 8 {
+						if hasSlot {
+							self.assem.LeaFp(ARM64_X16, slotOffs[prm.slotId])
+							self.Arm64EmitStoreAggSize(gp, ARM64_X16, pSz)
+						}
+						gp += 1
+					} else {
+						var stkOff: I64 = 0
+						if isApple {
+							nsaa = natcore.NatAlignUp(nsaa, pSz)
+							stkOff = nsaa
+							nsaa += pSz
+						} else {
+							nsaa = natcore.NatAlignUp(nsaa, 8)
+							stkOff = nsaa
+							nsaa += 8
+						}
+						if hasSlot {
+							self.assem.LeaFp(ARM64_X16, 16 + stkOff)
+							self.assem.LoadScalarAt(ARM64_X9, ARM64_X16, if prm.isVar {
+								ir.IrValKind.Ptr
+							} else {
+								prm.kind
+							})
+							self.assem.LeaFp(ARM64_X16, slotOffs[prm.slotId])
+							self.Arm64EmitStoreAggSize(ARM64_X9, ARM64_X16, pSz)
+						}
+					}
 				}
+				pi += 1
 			}
-			pi += 1
+		} else {
+			var gpIdx = 0
+			var fpIdx = 0
+			var stkArgOff: I64 = 16 // above saved [FP, LR]
+			var pi = 0
+			for pi < fn.params.Len() {
+				let prm = fn.params[pi]
+				let isFp = !prm.isVar && Arm64IsFloat(prm.kind)
+				let isAgg = !prm.isVar && Arm64IsAgg(prm.kind)
+				var srcReg = ARM64_X9
+				if isFp {
+					if fpIdx < 8 {
+						match prm.kind {
+							.F32 => self.assem.FmovSToGpr(ARM64_X9, fpIdx)
+							_ => self.assem.FmovDToGpr(ARM64_X9, fpIdx)
+						}
+						fpIdx += 1
+					} else {
+						self.assem.LeaFp(ARM64_X16, stkArgOff)
+						self.assem.Ldr64(ARM64_X9, ARM64_X16)
+						stkArgOff += 8
+					}
+				} else {
+					if gpIdx < 8 {
+						srcReg = gpIdx
+						gpIdx += 1
+					} else {
+						self.assem.LeaFp(ARM64_X16, stkArgOff)
+						self.assem.Ldr64(ARM64_X9, ARM64_X16)
+						stkArgOff += 8
+					}
+				}
+				if prm.slotId >= 0 && prm.slotId < slotOffs.Len() && slotOffs[prm.slotId] != 0 {
+					if isAgg {
+						// Aggregate passed by pointer in srcReg -> inline 8-byte copy using X10..X15 so X0..X7 remain intact
+						let cpSz = if prm.size > 0 { prm.size } else { 8 }
+						self.assem.MovReg(ARM64_X10, srcReg)
+						self.assem.LeaFp(ARM64_X13, slotOffs[prm.slotId])
+						if cpSz <= 64 {
+							var off = 0
+							for off + 8 <= cpSz {
+								self.assem.Ldr64Off(ARM64_X14, ARM64_X10, off)
+								self.assem.Str64Off(ARM64_X14, ARM64_X13, off)
+								off += 8
+							}
+							for off < cpSz {
+								self.assem.AddImm(ARM64_X14, ARM64_X10, off)
+								self.assem.Ldrb(ARM64_X15, ARM64_X14)
+								self.assem.AddImm(ARM64_X14, ARM64_X13, off)
+								self.assem.Strb(ARM64_X15, ARM64_X14)
+								off += 1
+							}
+						} else {
+							self.assem.MovImm64(ARM64_X11, 0)
+							self.assem.MovImm64(ARM64_X12, cpSz - 8)
+							let pLoop8 = self.assem.Pos()
+							self.assem.CmpReg(ARM64_X11, ARM64_X12)
+							let pDone8 = self.assem.BCondPlaceholder(ARM64_COND_GT)
+							self.assem.AddReg(ARM64_X14, ARM64_X10, ARM64_X11)
+							self.assem.Ldr64(ARM64_X15, ARM64_X14)
+							self.assem.AddReg(ARM64_X14, ARM64_X13, ARM64_X11)
+							self.assem.Str64(ARM64_X15, ARM64_X14)
+							self.assem.AddImm(ARM64_X11, ARM64_X11, 8)
+							let pBack8 = self.assem.BRelPlaceholder()
+							self.assem.PatchBRel(pBack8, pLoop8)
+							self.assem.PatchBCond(pDone8, ARM64_COND_GT, self.assem.Pos())
+							self.assem.MovImm64(ARM64_X12, cpSz)
+							let pLoop = self.assem.Pos()
+							self.assem.CmpReg(ARM64_X11, ARM64_X12)
+							let pDone = self.assem.BCondPlaceholder(ARM64_COND_GE)
+							self.assem.AddReg(ARM64_X14, ARM64_X10, ARM64_X11)
+							self.assem.Ldrb(ARM64_X15, ARM64_X14)
+							self.assem.AddReg(ARM64_X14, ARM64_X13, ARM64_X11)
+							self.assem.Strb(ARM64_X15, ARM64_X14)
+							self.assem.AddImm(ARM64_X11, ARM64_X11, 1)
+							let pBack = self.assem.BRelPlaceholder()
+							self.assem.PatchBRel(pBack, pLoop)
+							self.assem.PatchBCond(pDone, ARM64_COND_GE, self.assem.Pos())
+						}
+					} else {
+						self.assem.LeaFp(ARM64_X16, slotOffs[prm.slotId])
+						let pSz = if prm.isVar {
+							8
+						} else if prm.size == 1 || prm.size == 2 || prm.size == 4 || prm.size == 8 {
+							prm.size
+						} else {
+							ir.IrKindScalarSize(prm.kind)
+						}
+						self.Arm64EmitStoreAggSize(srcReg, ARM64_X16, pSz)
+					}
+				}
+				pi += 1
+			}
 		}
 
 		// Optional --hot-update prologue dispatch (0 overhead when hotUpdateMode == false)
@@ -3752,7 +3981,18 @@ def Arm64Linker {
 					funcIdx,
 					gcAggs,
 				)
-				self.EmitTerm(fn, blk.term, vregOffs, isSret, isRegPairRet, bi + 1, var patches, var jumpTables)
+				self.EmitTerm(
+					fn,
+					blk.term,
+					vregOffs,
+					isSret,
+					isRegPairRet,
+					cAbiRetMode,
+					cAbiRetN,
+					bi + 1,
+					var patches,
+					var jumpTables,
+				)
 			}
 			blkPosCursor = blkTermPos + 1
 			bi += 1

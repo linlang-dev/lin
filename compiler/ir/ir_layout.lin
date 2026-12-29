@@ -1440,6 +1440,171 @@ def IrLowerer {
 		wrapName
 	}
 
+	/// Ensures an AAPCS64 / DarwinPCS C-ABI callback trampoline (`__lin_cfunc_tramp_<sym>`) exists
+	/// when `ffi.CFunc.Of(fn)` targets a Lin function whose signature differs between C ABI and Lin's
+	/// internal ABI (e.g. aggregate value params/returns or Darwin stack-packed scalar spills).
+	/// Keeps the underlying Lin function on Lin's internal ABI so direct Lin calls remain untouched.
+	fun EnsureCFuncCallbackTrampoline(var self, fm: ^sem.FuncMeta) -> String {
+		let targetSym = if sem.HasExportAttr(fm.decl.attrs) {
+			sem.ExportSymbolName(fm.decl.attrs, fm.mangled)
+		} else {
+			fm.mangled
+		}
+		if self.env.targetArch != "aarch64" {
+			return targetSym
+		}
+		if sem.HasExportAttr(fm.decl.attrs) && sem.ExportAbiName(fm.decl.attrs) == "c" {
+			return targetSym
+		}
+		let wrapName = "__lin_cfunc_tramp_" + targetSym
+		if self.prog.funcByName.Has(wrapName) {
+			return wrapName
+		}
+		if self.isParallelShard {
+			self.shardAborted = true
+			return wrapName
+		}
+
+		let prevMod = self.env.curModAlias
+		let prevSubst = self.env.curSubst
+		self.env.curModAlias = fm.modAlias
+		self.env.curSubst = fm.typeSubst
+
+		let rt = self.ResolveT(fm.retType)
+		let retLay = self.prog.layouts[self.EnsureLayout(rt)]
+		var needsTramp = match retLay.kind {
+			.Aggregate(_) => true
+			_ => false
+		}
+		let irParams: List[IrParam] = []
+		var gpCnt = 0
+		var fpCnt = 0
+		var pi = 0
+		for pi < fm.decl.params.Len() {
+			let p = fm.decl.params[pi]
+			let pt = if pi < fm.paramTypes.Len() {
+				self.ResolveT(fm.paramTypes[pi])
+			} else {
+				"I64"
+			}
+			let pLay = self.prog.layouts[self.EnsureLayout(pt)]
+			let pk = if p.isVar { IrValKind.Ptr } else { pLay.kind }
+			let psz = if p.isVar { self.PtrSize() } else { pLay.size }
+			match pk {
+				.Aggregate(_) => {
+					needsTramp = true
+				}
+				.F32 | .F64 => {
+					fpCnt += 1
+				}
+				_ => {
+					gpCnt += 1
+				}
+			}
+			irParams.Push(IrParam{
+				name: "__c" + pi.ToString()
+				linType: pt
+				kind: pk
+				size: psz
+				isVar: p.isVar
+				slotId: -1
+			})
+			pi += 1
+		}
+		if !needsTramp && (self.env.targetOS == "macos" || self.env.targetOS == "ios") && (gpCnt > 8 || fpCnt > 8) {
+			needsTramp = true
+		}
+		if !needsTramp {
+			self.env.curModAlias = prevMod
+			self.env.curSubst = prevSubst
+			return targetSym
+		}
+
+		let savedFunc = self.curFunc
+		let savedBlock = self.curBlockId
+		let savedLocals = self.locals
+		let savedSlots = self.localSlots
+		let savedVarParams = self.varParams
+		let savedRet = self.curRetType
+		let savedLoops = self.loopStack
+		let savedHasDef = self.hasFuncDefer
+		let savedDefMark = self.funcDeferMarkReg
+		let savedNoGC = self.curNoGC
+
+		let isNoGC = sem.IsNoGCFunc(fm.decl.attrs)
+		let f = box IrFunc{
+			name: wrapName
+			linName: wrapName
+			params: irParams
+			retKind: retLay.kind
+			retType: rt
+			retSize: retLay.size
+			slots: []
+			vregs: []
+			blocks: []
+			isNoGC: isNoGC
+			isNoReturn: IrHasAttr(fm.decl.attrs, "NoReturn")
+			isExport: false
+			isWeak: true
+			isEntryMain: false
+			hasDefer: false
+			isVarArg: false
+			isBodyLowered: true
+			abi: "c"
+		}
+		let fid = self.prog.funcs.Len()
+		self.prog.funcByName.Set(wrapName, fid)
+		self.prog.funcs.Push(f)
+		self.curFunc = f
+		self.curNoGC = isNoGC
+		self.curRetType = rt
+		self.locals = [:]
+		self.localSlots = [:]
+		self.varParams = []
+		self.loopStack = []
+		self.hasFuncDefer = false
+		self.funcDeferMarkReg = -1
+
+		let entry = self.NewBlock("entry")
+		self.SwitchBlock(entry)
+		let callArgs: List[I64] = []
+		var ai = 0
+		for ai < f.params.Len() {
+			let prm = f.params[ai]
+			let pslot = self.NewSlot(prm.name, prm.linType, prm.isVar)
+			f.params[ai].slotId = pslot
+			let addr = self.NewVReg("*CVoid")
+			self.Emit(IrInst.SlotAddr(addr, pslot))
+			if prm.size > 0 {
+				let argV = self.NewVRegKind(prm.kind, if prm.isVar { "*CVoid" } else { prm.linType }, prm.size)
+				self.Emit(IrInst.Load(argV, addr, 0, prm.kind, prm.size))
+				callArgs.Push(argV)
+			} else {
+				let nV = self.NewVReg(prm.linType)
+				self.Emit(IrInst.ConstNull(nV, .Void))
+				callArgs.Push(nV)
+			}
+			ai += 1
+		}
+		let dst = if rt == "Unit" { -1 } else { self.NewVReg(rt) }
+		self.Emit(IrInst.CallDirect(dst, targetSym, callArgs, retLay.kind, retLay.size))
+		self.Terminate(IrTerm.Ret(rt != "Unit" && dst >= 0, dst))
+
+		self.curFunc = savedFunc
+		self.curBlockId = savedBlock
+		self.locals = savedLocals
+		self.localSlots = savedSlots
+		self.varParams = savedVarParams
+		self.curRetType = savedRet
+		self.loopStack = savedLoops
+		self.hasFuncDefer = savedHasDef
+		self.funcDeferMarkReg = savedDefMark
+		self.curNoGC = savedNoGC
+		self.env.curModAlias = prevMod
+		self.env.curSubst = prevSubst
+		wrapName
+	}
+
 	fun EnsureVtableMethodThunk(var self, traitName: String, targetT: String, fm: ^sem.FuncMeta) -> String {
 		if IrIsManagedType(self.env, targetT) || (fm.decl.params.Len() > 0 && fm.decl.params[0].isVar) {
 			return fm.mangled
