@@ -22,9 +22,66 @@ let versionsLoaded = null;
 let versions = defaultVersions;
 let currentVersion = requestedVersion || "dev";
 
+const SEMVER_RE = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
+function isDevVersion(v) {
+  if (!v) return false;
+  if (v.dev || v.id === "dev") return true;
+  return /-dev(?:$|[.+])/i.test(String(v.id || "")) || /-dev(?:$|[.+])/i.test(String(v.label || ""));
+}
+
+function parseSemver(raw) {
+  const m = SEMVER_RE.exec(String(raw || "").trim());
+  if (!m) return null;
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    pre: m[4] ? m[4].split(".") : []
+  };
+}
+
+function cmpPreIdent(a, b) {
+  if (a === b) return 0;
+  const na = /^\d+$/.test(a);
+  const nb = /^\d+$/.test(b);
+  if (na && nb) return Number(a) - Number(b);
+  if (na !== nb) return na ? -1 : 1;
+  return a < b ? -1 : 1;
+}
+
+function cmpSemverAsc(a, b) {
+  if (a.major !== b.major) return a.major - b.major;
+  if (a.minor !== b.minor) return a.minor - b.minor;
+  if (a.patch !== b.patch) return a.patch - b.patch;
+  if (!a.pre.length && b.pre.length) return 1;
+  if (a.pre.length && !b.pre.length) return -1;
+  const n = Math.min(a.pre.length, b.pre.length);
+  for (let i = 0; i < n; i++) {
+    const c = cmpPreIdent(a.pre[i], b.pre[i]);
+    if (c !== 0) return c;
+  }
+  return a.pre.length - b.pre.length;
+}
+
+function sortVersions(list) {
+  return [...list].sort((a, b) => {
+    const da = isDevVersion(a);
+    const db = isDevVersion(b);
+    if (da !== db) return da ? -1 : 1;
+    const pa = parseSemver(a?.id) || parseSemver(a?.label);
+    const pb = parseSemver(b?.id) || parseSemver(b?.label);
+    if (pa && pb) return cmpSemverAsc(pb, pa);
+    if (pa !== pb) return pa ? -1 : 1;
+    const la = String(a?.label || a?.id || "");
+    const lb = String(b?.label || b?.id || "");
+    return lb.localeCompare(la);
+  });
+}
+
 function latestVersionEntry() {
   return versions.find(v => v.latest)
-    || versions.find(v => v.id !== "dev" && !v.prerelease)
+    || versions.find(v => !isDevVersion(v) && !v.prerelease)
     || versions[0];
 }
 let lang = "zh";
@@ -333,7 +390,7 @@ async function loadVersions() {
         if (res.ok) {
           const data = await res.json();
           if (Array.isArray(data.versions) && data.versions.length) {
-            versions = data.versions;
+            versions = sortVersions(data.versions);
           }
         }
       } catch { /* keep default single dev version in local preview */ }
