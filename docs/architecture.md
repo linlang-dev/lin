@@ -63,7 +63,7 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | **并行词法 / 解析** | 多文件按波次自适应多核并行 `ParseSource`，按导入发现序确定性合并 AST | ✅ | ✅ | ✅ | ✅ | ✅ | `compiler/driver/loader.lin` |
 | **语义记忆化** | `ResolveTypeStr` 类型解析缓存与泛型单态化按实参去重 | ✅ | ✅ | ✅ | ✅ | ✅ | `compiler/sem/sem_resolve.lin` |
 | **并行函数体检查** | 符号收集后各函数体只读共享 `TypeEnv` 分片并行检查，按源码序汇总诊断 | ✅ | ✅ | ✅ | ✅ | ✅ | `compiler/sem/sem_host_io.lin` |
-| **字符串驻留** | 标识符与类型名 Interning，减少冷构建/自举期重复哈希与拷贝 | ⬜ | — | — | — | — | 待实现 |
+| **字符串驻留** | 每文件/每线程无锁 `StringInterner`（40B 开放寻址 + `<=8B` `word0` 直比 + 关键字/常用词 `.rodata` 指针规范化 + `InternDot` 限定名缓存；WASM/JS 自动回退 `ByteAt`） | ✅ | ✅ | ✅ | ✅ | ✅ | `compiler/syntax/intern.lin`、`lexer.lin`、`parser.lin`、`ast_codec.lin` |
 
 ### 2. 共享 IR 层优化（全平台自动继承）
 
@@ -85,7 +85,7 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | **静态去虚化（`dyn Trait` 与闭包）** | 局部及单写槽已知 `dyn Trait`（`DevirtualizeLocalCalls`）与局部已知闭包（`DevirtualizeLocalClosures`）转直接调用，内联前后各执行一轮 | ✅ | — | ✅ | ✅ | ✅ | `compiler/ir/opt_devirt.lin` |
 | **Open-coded Defer** | 无 panic 路径彻底消除运行时调用并内联清理；可 panic 路径采用栈帧 `RtDeferFrame` 位图零站点调用（循环或 `>64` defer 回退动态栈） | ✅ | — | ✅ | ✅ | ✅ | `compiler/ir/opt_defer.lin`（`OptimizeOpenCodedDefers`） |
 | **函数内联（叶子 + 多块 + `@Inline`）** | 单块叶子内联（含 `<=8B` 聚合体与单条 `@Extern` 薄封装）与优先级多块内联（含循环内调用独立预算与 `@Inline` 强制预算）；`speed` 最多 6 轮、更高上限且去虚化后追加二次内联；`size` 仅非 `@Inline` 极小单块函数且 `loopBudget = 0` | ✅ | — | ✅（1 轮） | 激进（6 轮+二次） | 紧缩（单块/`@Inline`） | `compiler/ir/opt_inline.lin`（`InlineSmallLeafFuncs`、`InlineSmallMultiBlockFuncs`；`--hot-update` 热目标禁内联） |
-| **逃逸分析与栈上分配（EA）** | Phase 1+2：函数内及跨 `CallDirect` 参数不逃逸摘要，将未逃逸 `<=256B` `box T` 与 64 位目标未逃逸 24B `StringBuilder` 头转栈槽分配 + 去写屏障；`speed`/`size` 对提升函数追加重优（容器/闭包/字段级深度逃逸待扩展） | 部分 | — | ✅ | ✅（全量重优） | ✅（轻量重优） | `compiler/ir/opt_escape.lin`（`ComputeParamNoEscapeSummary`、`StackAllocateNonEscapingBoxes`、`StackAllocStringBuildersForFunc`） |
+| **逃逸分析与栈上分配（EA）** | Phase 1–3：过程间不逃逸摘要（含 `__lin_vt_*`/闭包/`dyn`/SB/List/`PinEnter`/`PinExit`），将未逃逸 `<=256B` `box T`、闭包环境、`MakeDynBox`、64 位 24B `StringBuilder` 头与 `ELEM_RAW` 48B `RtList` 头转栈槽分配 + 去写屏障；`size` 仅开 3A–3C 与 `cap==0`（关 `cap>0` 防 `lin_list_reserve` 膨胀） | ✅ | — | ✅ | ✅（全量重优） | 紧缩（3A–3C+`cap==0`） | `compiler/ir/opt_escape.lin`（`ComputeParamNoEscapeSummary`、`StackAllocateNonEscapingBoxes`、`StackAllocStringBuildersForFunc`） |
 | **冷热块布局** | 将 `panic`/越界/不可达冷块沉至函数末尾，保持热路径顺序 fall-through | ✅ | — | ✅ | ✅ | ✅ | `compiler/ir/opt_const_dce.lin`（`LayoutHotColdBlocks`） |
 | **Profile-Guided Opt（`--pgo`）** | 零依赖解析 gzip `pprof` protobuf 与 folded 栈文本（`lin profile --format pprof` → `lin build --pgo`），驱动热点内联权重、热点 `CallDyn` 推测去虚化（`SpeculativeDevirtualizeHotDynCalls`）与 PGO 冷热块布局（`LayoutHotColdBlocksWithPgo`） | ✅ | — | ✅（需 `--pgo`） | ✅（需 `--pgo`） | — | `compiler/ir/opt_pgo.lin`、`opt_devirt.lin`、`opt_inline.lin`、`opt_pipeline.lin` |
 
@@ -99,13 +99,13 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | **浮点寄存器分配**（独立浮点池线性扫描 + 直连硬件访存/运算） | ✅ | ✅ | ✅ | ✅ | ✅（XMM + `movapd`） | ✅（`D8–D15`） | ⬜ | ⬜ | — | — | —（FPU 可选） | — | ⬜ |
 | **栈槽活跃区间着色复用**（互不重叠局部槽/溢出槽复用，GC 根按同 `layoutId` 复用；WASM32 含 `local` 与 shadow-frame 池化） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ⬜ | ⬜ | ⬜ |
 | **比较+分支融合与无分支条件选择**（`Cmp+Br` / `TEST` / `CBZ`·`CBNZ` 与 `CMOVcc` / `CSEL`·`FCSEL`） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⬜ | ⬜ | — | — | ⬜ | ⬜ | ⬜ |
-| **寻址与指令窥孔**（x64 SIB/`LEA` `*3`/`*5`/`*9`/单用地址融合/三指令 `match` 提取；ARM64 `ADD LSL`/SIMD 尾 `Move` 融合/回落消跳；WASM32 `local.set`+`get`→`local.tee`） | ✅ | ✅ | ✅ | ✅ | ✅ | 部分 | ⬜ | ⬜ | ✅（`local.tee`） | — | ⬜ | ⬜ | ⬜ |
+| **寻址与指令窥孔**（x64 SIB/`LEA` `*3`/`*5`/`*9`/单用地址融合/三指令 `match` 提取；ARM64 `LDUR/STUR`、`[Xn, Xm, LSL #k]`、单用地址/三指令提取融合、`STP/LDP`、`TBZ/TBNZ/TST/CMN`、整数 `MADD/MSUB`、bitmask 立即数与流式 `STR-LDR`/`MOV`/`UXT` 消除；WASM32 `local.set`+`get`→`local.tee`） | 仅基础（ARM64 1:1） | ✅ | ✅ | ✅ | ✅ | ✅ | ⬜ | ⬜ | ✅（`local.tee`） | — | ⬜ | ⬜ | ⬜ |
 | **稠密 `Switch` 跳转表**（大 `match` 从 $O(N)$ 降为 $O(1)$） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⬜ | ⬜ | ✅（`br_table`） | ✅（`switch`） | ⬜ | ⬜ | ⬜ |
 | **常量除模魔数乘法与小定长拷贝/清零展开**（非 2 次幂魔数乘法 + 内联 `CopyMem`/`ZeroMem` 展开） | ✅ | ✅ | ✅ | ✅ | ✅（SSE2 `<=256B`） | ✅（NEON `<=128B`） | ✅（魔数 + `<=64B`） | ✅（魔数 + `<=64B`） | ✅（`memory.copy`/`fill`） | — | ⬜ | ⬜ | ⬜ |
 | **内部 9–16B 聚合体双寄存器返回**（绕过 hidden `sret`，`ComputeRegPairRetFuncs`） | — | ✅ | ✅ | ✅ | ✅（`RAX+RDX`） | ✅（`X0+X1`） | ⬜ | ⬜ | — | — | — | — | — |
 | **叶子函数精简序言与寄存器扩展**（x64 零影区 + 叶子扩展 XMM 池；ARM64 硬件内建保叶子轻量栈帧） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⬜ | ⬜ | — | — | ⬜ | ⬜ | ⬜ |
 | **热循环头与函数入口对齐**（x64 循环头 32B `NOP` 对齐；ARM64 函数入口与热循环头 16B `NOP` 对齐） | — | — | ✅ | — | ✅（循环 32B） | ✅（函数/循环 16B） | ⬜ | ⬜ | — | — | — | — | — |
-| **自动标量 / NEON FMA 融合**（相邻 `mul+add` 自动融合为 `FMADD` / `FMLA`，显式 `core.simd.*.Fma` 全档生效） | — | — | ✅ | — | ⬜（显式 FMA ✅） | ✅（`FMADD`/`FMLA`） | ⬜ | ⬜ | — | — | — | — | — |
+| **自动标量 / NEON FMA 融合**（相邻 `mul+add/sub` 自动融合为 `FMADD` / `FMSUB` / `FMLA`，显式 `core.simd.*.Fma` 全档生效） | — | — | ✅ | — | ⬜（显式 FMA ✅） | ✅（`FMADD`/`FMSUB`/`FMLA`） | ⬜ | ⬜ | — | — | — | — | — |
 | **硬件浮点 `Sqrt` 发射** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅（`Math.sqrt`） | ⬜ | ⬜ | ⬜ |
 | **硬件位运算与旋转习语融合**（`LeadingZeros`/`TrailingZeros`/`CountOnes`/`RotateLeft`·`Right`/`SwapBytes32`·`64` + 常量移位旋转习语） | ✅ | ✅ | ✅ | ✅ | ✅（`ROR`/`ROL` + `BSWAP`） | ✅（`EXTR`/`RORV` + `REV`） | ⬜ | ⬜ | ✅（无 `bswap`） | — | ⬜ | ⬜ | ⬜ |
 | **便携 SIMD 硬件向量内建**（`core.simd` 128/256-bit，含 `Shl`/`Shr`/`Rotl`/`Rotr` 与显式 `Fma`，其余平台软件回退） | ✅ | ✅ | ✅ | ✅ | ✅（SSE2 + `v3` AVX2 / `VFMADD`） | ✅（NEON + `FMLA` + `Q16–Q31`/`Q3–Q7` 安全点保存） | ⬜ | ⬜ | ✅（SIMD128 `v128`） | — | — | — | — |
