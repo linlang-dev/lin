@@ -88,6 +88,9 @@ unsafe fun WinWSASendTo(
 @Extern("WSAGetLastError", lib: "ws2_32")
 unsafe fun WinWSAGetLastError() -> CInt
 
+@Extern("ioctlsocket", lib: "ws2_32")
+unsafe fun WinNetIoctlSocket(s: USize, cmd: U32, argp: *U32) -> CInt
+
 @ReprC
 struct WinOverlappedEntry {
 	pub lpCompletionKey: U64
@@ -284,6 +287,12 @@ fun MapWinNetpollError(err: I64) -> I64 {
 	}
 	if err == 10022 { // WSAEINVAL
 		return -9
+	}
+	if err == 2 || err == 3 { // ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND
+		return -10
+	}
+	if err == 10042 || err == 10045 || err == 50 { // WSAENOPROTOOPT | WSAEOPNOTSUPP | ERROR_NOT_SUPPORTED
+		return -11
 	}
 	-1
 }
@@ -607,6 +616,226 @@ pub fun LinNetpollWinSendTo(
 			return MapWinNetpollError(op.errCode as I64)
 		}
 		op.bytes as I64
+	}
+}
+
+@NoGC
+@Export("lin_netpoll_win_udp_send_batch")
+pub fun LinNetpollWinUdpSendBatch(
+	sock: I64,
+	bufs: **U8,
+	lens: *I64,
+	count: I64,
+	addrs: ?*CVoid,
+	addrLens: ?*I64,
+	timeoutNs: I64,
+	skipSync: I64,
+) -> I64 {
+	if sock == -1 {
+		return -1
+	}
+	if count <= 0 {
+		return 0
+	}
+	unsafe {
+		if !NatNetpollEnsureInit() {
+			return -1
+		}
+		EnsureSchedStarted()
+		let deadlineNs = if timeoutNs > 0 {
+			NetpollSafeDeadlineNs(LinOsNowNanos(), timeoutNs)
+		} else {
+			0
+		}
+		var dummy: U8 = 0 as U8
+		var done: I64 = 0
+		for done < count {
+			let n = lens[done]
+			if n < 0 || n > 2147483647 {
+				if done > 0 {
+					return done
+				}
+				return -9
+			}
+			let ptr = if n == 0 { &dummy } else { bufs[done] }
+			var op = NewIocpOp()
+			var wbuf = WinWsaBuf{ len: n as U32; pad: 0 as U32; buf: ptr }
+			var bytesSent: U32 = 0 as U32
+			let rc = match addrs {
+				.Some(addrBase) => {
+					let aLens = match addrLens {
+						.Some(lp) => lp
+						.None => return if done > 0 { done } else { -1 }
+					}
+					let toPtr = (addrBase as *U8 + done * 128) as *CVoid
+					let toLen = aLens[done]
+					WinWSASendTo(
+						sock as USize,
+						&wbuf as *CVoid,
+						1 as U32,
+						&bytesSent,
+						0 as U32,
+						toPtr,
+						toLen as CInt,
+						&op as *CVoid,
+						.None,
+					)
+				}
+				.None => WinWSASend(
+					sock as USize,
+					&wbuf as *CVoid,
+					1 as U32,
+					&bytesSent,
+					0 as U32,
+					&op as *CVoid,
+					.None,
+				)
+			}
+			if rc as I64 == 0 {
+				if skipSync != 0 {
+					done += 1
+					continue
+				}
+			} else {
+				let err = WinWSAGetLastError() as I64
+				if err != 997 { // WSA_IO_PENDING
+					if done > 0 {
+						return done
+					}
+					return MapWinNetpollError(err)
+				}
+			}
+			var remNs: I64 = 0
+			if timeoutNs > 0 {
+				remNs = deadlineNs - LinOsNowNanos()
+				if remNs <= 0 {
+					remNs = 1
+				}
+			}
+			let timedOut = WinWaitIocpOp(sock, &op, remNs)
+			if op.errCode as I64 != 0 {
+				if done > 0 {
+					return done
+				}
+				if timedOut {
+					return -2
+				}
+				return MapWinNetpollError(op.errCode as I64)
+			}
+			done += 1
+		}
+		done
+	}
+}
+
+@NoGC
+@Export("lin_netpoll_win_udp_recv_batch")
+pub fun LinNetpollWinUdpRecvBatch(
+	sock: I64,
+	bufs: **U8,
+	caps: *I64,
+	outLens: *I64,
+	outAddrs: ?*CVoid,
+	count: I64,
+	timeoutNs: I64,
+	waitFirst: I64,
+	skipSync: I64,
+) -> I64 {
+	if sock == -1 {
+		return -1
+	}
+	if count <= 0 {
+		return 0
+	}
+	unsafe {
+		if !NatNetpollEnsureInit() {
+			return -1
+		}
+		EnsureSchedStarted()
+		var dummy: U8 = 0 as U8
+		var recvd: I64 = 0
+		var queuedAvail: I64 = 0
+		for recvd < count {
+			let shouldBlock = recvd == 0 && waitFirst != 0
+			if !shouldBlock && queuedAvail <= 0 {
+				var avail: U32 = 0 as U32
+				// FIONREAD = 0x4004667F (returns total queued bytes across pending UDP datagrams)
+				if WinNetIoctlSocket(sock as USize, 0x4004667F as U32, &avail) as I64 != 0 || avail == 0 as U32 {
+					break
+				}
+				queuedAvail = avail as I64
+			}
+			let cap = caps[recvd]
+			if cap < 0 {
+				if recvd > 0 {
+					break
+				}
+				return -9
+			}
+			let clampCap = if cap > 2147483647 { 2147483647 } else { cap }
+			let ptr = if clampCap == 0 { &dummy } else { bufs[recvd] }
+			var op = NewIocpOp()
+			var wbuf = WinWsaBuf{ len: clampCap as U32; pad: 0 as U32; buf: ptr }
+			var bytesRecvd: U32 = 0 as U32
+			var flags: U32 = 0 as U32
+			var fromLen: CInt = 128 as CInt
+			let rc = match outAddrs {
+				.Some(addrBase) => {
+					let fromPtr = (addrBase as *U8 + recvd * 128) as *CVoid
+					WinWSARecvFrom(
+						sock as USize,
+						&wbuf as *CVoid,
+						1 as U32,
+						&bytesRecvd,
+						&flags,
+						fromPtr,
+						&fromLen,
+						&op as *CVoid,
+						.None,
+					)
+				}
+				.None => WinWSARecv(sock as USize, &wbuf as *CVoid, 1 as U32, &bytesRecvd, &flags, &op as *CVoid, .None)
+			}
+			if rc as I64 == 0 {
+				if skipSync != 0 {
+					let gotN = bytesRecvd as I64
+					outLens[recvd] = gotN
+					if !shouldBlock {
+						queuedAvail -= gotN
+					}
+					recvd += 1
+					continue
+				}
+			} else {
+				let err = WinWSAGetLastError() as I64
+				if err != 997 { // WSA_IO_PENDING
+					if recvd > 0 || !shouldBlock {
+						break
+					}
+					return MapWinNetpollError(err)
+				}
+			}
+			if !shouldBlock {
+				// Another consumer drained the datagram between FIONREAD and WSARecv; cancel immediately.
+				_ = WinCancelIoEx(sock as U64 as *CVoid, .Some(&op as *CVoid))
+				_ = WinWaitIocpOp(sock, &op, 0)
+				if op.errCode as I64 == 0 {
+					outLens[recvd] = op.bytes as I64
+					recvd += 1
+				}
+				break
+			}
+			let timedOut = WinWaitIocpOp(sock, &op, timeoutNs)
+			if op.errCode as I64 != 0 {
+				if timedOut {
+					return -2
+				}
+				return MapWinNetpollError(op.errCode as I64)
+			}
+			outLens[recvd] = op.bytes as I64
+			recvd += 1
+		}
+		recvd
 	}
 }
 

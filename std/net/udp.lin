@@ -7,6 +7,8 @@ import core.ffi
 import std.io
 import std.time
 
+const UDP_BATCH_CHUNK: I64 = 64
+
 /// IPv4/IPv6 UDP socket backed by the runtime async Netpoller.
 pub struct UdpSocket {
 	inner: ^SocketInner
@@ -233,6 +235,397 @@ def UdpSocket {
 		}
 		let sender = DecodeSockAddr(unsafe &fromSa) ?? SocketAddr.New(IpAddr.UnspecifiedV4(), 0u16)
 		.Ok(UdpRecvMeta{ n: got; from: sender })
+	}
+
+	/// Probes platform and kernel UDP acceleration capabilities (native batch syscalls, GSO, GRO) on this socket.
+	pub fun Capabilities(self) -> UdpCapabilities ! io.IoError {
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: udp socket is closed"))
+		}
+		defer {
+			ReleaseSocketIo(self.inner)
+		}
+		.Ok(UdpCapabilities{
+			batchSyscall: RawUdpSupportsBatchSyscall()
+			gso: RawUdpGetGsoSegmentSize(ioh.0) >= 0
+			gro: RawUdpGetGro(ioh.0) >= 0
+		})
+	}
+
+	/// Configures UDP Generic Segmentation Offload segment size in bytes (`0` disables GSO; valid range `0..=65535`).
+	///
+	/// Uses `UDP_SEGMENT` on Linux and `UDP_SEND_MSG_SIZE` on Windows 10 2004+/11.
+	/// Returns `IoErrorKind.Unsupported` when the OS/kernel does not support UDP GSO on this socket.
+	pub fun SetUdpGsoSegmentSize(var self, segSize: I64) -> Unit ! io.IoError {
+		if segSize < 0 || segSize > 65535 {
+			return .Err(io.IoError.New(.InvalidInput, "net: udp gso segment size out of range (0..=65535)"))
+		}
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: udp socket is closed"))
+		}
+		defer {
+			ReleaseSocketIo(self.inner)
+		}
+		let rc = RawUdpSetGsoSegmentSize(ioh.0, segSize)
+		if rc != 0 {
+			return .Err(MapNetRcToIoError(rc, "udp set gso timed out", "net: udp gso is not supported or failed"))
+		}
+		.Ok(.())
+	}
+
+	/// Queries the current UDP GSO segment size in bytes (`0` when disabled).
+	///
+	/// Returns `IoErrorKind.Unsupported` when UDP GSO is not supported by the OS/kernel.
+	pub fun UdpGsoSegmentSize(self) -> I64 ! io.IoError {
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: udp socket is closed"))
+		}
+		defer {
+			ReleaseSocketIo(self.inner)
+		}
+		let rc = RawUdpGetGsoSegmentSize(ioh.0)
+		if rc < 0 {
+			return .Err(MapNetRcToIoError(rc, "udp get gso timed out", "net: udp gso is not supported or failed"))
+		}
+		.Ok(rc)
+	}
+
+	/// Enables or disables UDP Generic Receive Offload (`UDP_GRO` on Linux, `UDP_RECV_MAX_COALESCED_SIZE` on Windows).
+	///
+	/// Returns `IoErrorKind.Unsupported` when the OS/kernel does not support UDP GRO on this socket.
+	pub fun SetUdpGro(var self, enabled: Bool) -> Unit ! io.IoError {
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: udp socket is closed"))
+		}
+		defer {
+			ReleaseSocketIo(self.inner)
+		}
+		let rc = RawUdpSetGro(ioh.0, enabled)
+		if rc != 0 {
+			return .Err(MapNetRcToIoError(rc, "udp set gro timed out", "net: udp gro is not supported or failed"))
+		}
+		.Ok(.())
+	}
+
+	/// Queries whether UDP GRO is currently enabled on this socket.
+	///
+	/// Returns `IoErrorKind.Unsupported` when UDP GRO is not supported by the OS/kernel.
+	pub fun UdpGro(self) -> Bool ! io.IoError {
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: udp socket is closed"))
+		}
+		defer {
+			ReleaseSocketIo(self.inner)
+		}
+		let rc = RawUdpGetGro(ioh.0)
+		if rc < 0 {
+			return .Err(MapNetRcToIoError(rc, "udp get gro timed out", "net: udp gro is not supported or failed"))
+		}
+		.Ok(rc != 0)
+	}
+
+	/// Sends a batch of datagrams on a connected UDP socket, returning the number of datagrams sent (`0..=packets.Len()`).
+	///
+	/// Uses Linux `sendmmsg(2)` integrated with the async Netpoller on Linux, and an equivalent
+	/// low-overhead loop fallback on Windows/macOS/FreeBSD.
+	pub fun SendBatch(var self, packets: Slice[Slice[U8]]) -> I64 ! io.IoError {
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: udp socket is closed"))
+		}
+		defer {
+			ReleaseSocketIo(self.inner)
+		}
+		if !(*self.inner).connected.Load() {
+			return .Err(io.IoError.New(.InvalidInput, "net: udp socket is not connected"))
+		}
+		let total = packets.Len()
+		if total == 0 {
+			return .Ok(0)
+		}
+		let timeoutNs = (*self.inner).writeTimeoutNs.Load()
+		var ptrs: Array[*U8, 64] = Array.Zero()
+		var lens: Array[I64, 64] = Array.Zero()
+		var sentTotal: I64 = 0
+		for sentTotal < total {
+			let rem = total - sentTotal
+			let chunk = if rem > UDP_BATCH_CHUNK {
+				UDP_BATCH_CHUNK
+			} else {
+				rem
+			}
+			var i: I64 = 0
+			for i < chunk {
+				let pkt = packets[sentTotal + i]
+				fixed (pkt) {
+					ptrs[i] = unsafe pkt.AsPtr()
+				}
+				lens[i] = pkt.Len()
+				i += 1
+			}
+			let n = RawUdpSendBatch(ioh.0, ioh.1, unsafe ptrs.AsPtr(), unsafe lens.AsPtr(), chunk, timeoutNs)
+			if n < 0 {
+				if sentTotal > 0 {
+					return .Ok(sentTotal)
+				}
+				return .Err(MapNetRcToIoError(n, "udp send batch timed out", "udp send batch failed"))
+			}
+			sentTotal += n
+			if n < chunk {
+				break
+			}
+		}
+		.Ok(sentTotal)
+	}
+
+	/// Sends a batch of addressed datagrams (`UdpDatagram`), returning the number of datagrams sent (`0..=packets.Len()`).
+	///
+	/// Uses Linux `sendmmsg(2)` integrated with the async Netpoller on Linux, and an equivalent
+	/// low-overhead loop fallback on Windows/macOS/FreeBSD.
+	pub fun SendToBatch(var self, packets: Slice[UdpDatagram]) -> I64 ! io.IoError {
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: udp socket is closed"))
+		}
+		defer {
+			ReleaseSocketIo(self.inner)
+		}
+		let total = packets.Len()
+		if total == 0 {
+			return .Ok(0)
+		}
+		let isV6 = (*self.inner).isV6
+		let timeoutNs = (*self.inner).writeTimeoutNs.Load()
+		var ptrs: Array[*U8, 64] = Array.Zero()
+		var lens: Array[I64, 64] = Array.Zero()
+		let sas: Array[SockAddrStorage, 64] = Array.Zero()
+		var saLens: Array[I64, 64] = Array.Zero()
+		var sentTotal: I64 = 0
+		for sentTotal < total {
+			let rem = total - sentTotal
+			let chunk = if rem > UDP_BATCH_CHUNK {
+				UDP_BATCH_CHUNK
+			} else {
+				rem
+			}
+			var i: I64 = 0
+			for i < chunk {
+				let item = packets[sentTotal + i]
+				let data = item.data
+				fixed (data) {
+					ptrs[i] = unsafe data.AsPtr()
+				}
+				lens[i] = data.Len()
+				saLens[i] = EncodeSockAddr(MapAddrForSocket(isV6, item.addr), unsafe (sas.AsPtr() + i))
+				i += 1
+			}
+			let n = RawUdpSendToBatch(
+				ioh.0,
+				ioh.1,
+				unsafe ptrs.AsPtr(),
+				unsafe lens.AsPtr(),
+				unsafe sas.AsPtr(),
+				unsafe saLens.AsPtr(),
+				chunk,
+				timeoutNs,
+			)
+			if n < 0 {
+				if sentTotal > 0 {
+					return .Ok(sentTotal)
+				}
+				return .Err(MapNetRcToIoError(n, "udp sendto batch timed out", "udp sendto batch failed"))
+			}
+			sentTotal += n
+			if n < chunk {
+				break
+			}
+		}
+		.Ok(sentTotal)
+	}
+
+	/// Receives a batch of datagrams on a connected UDP socket directly into `bufs[0..count]`.
+	///
+	/// Blocks (via Netpoller, honoring `SetReadTimeout`) for at least one datagram, then drains any
+	/// immediately queued datagrams up to `bufs.Len()` without blocking for more. Each entry in `bufs`
+	/// must be a distinct `List[U8]`; received bytes (up to `maxPerPacket`) are appended to each buffer.
+	pub fun RecvBatch(var self, bufs: Slice[List[U8]], maxPerPacket: I64) -> I64 ! io.IoError {
+		if maxPerPacket < 0 {
+			return .Err(io.IoError.New(.InvalidInput, "net: negative read limit"))
+		}
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: udp socket is closed"))
+		}
+		defer {
+			ReleaseSocketIo(self.inner)
+		}
+		if !(*self.inner).connected.Load() {
+			return .Err(io.IoError.New(.InvalidInput, "net: udp socket is not connected"))
+		}
+		let total = bufs.Len()
+		if total == 0 || maxPerPacket == 0 {
+			return .Ok(0)
+		}
+		let cap = if maxPerPacket > 65536 {
+			65536
+		} else {
+			maxPerPacket
+		}
+		let timeoutNs = (*self.inner).readTimeoutNs.Load()
+		var ptrs: Array[*U8, 64] = Array.Zero()
+		var caps: Array[I64, 64] = Array.Zero()
+		var oldLens: Array[I64, 64] = Array.Zero()
+		var outLens: Array[I64, 64] = Array.Zero()
+		var recvdTotal: I64 = 0
+		for recvdTotal < total {
+			let rem = total - recvdTotal
+			let chunk = if rem > UDP_BATCH_CHUNK {
+				UDP_BATCH_CHUNK
+			} else {
+				rem
+			}
+			var i: I64 = 0
+			for i < chunk {
+				let b = bufs[recvdTotal + i]
+				b.Reserve(cap)
+				let oldLen = b.Len()
+				oldLens[i] = oldLen
+				fixed (b) {
+					ptrs[i] = unsafe (b.AsPtr() + oldLen)
+				}
+				caps[i] = cap
+				outLens[i] = 0
+				i += 1
+			}
+			let n = RawUdpRecvBatch(
+				ioh.0,
+				ioh.1,
+				unsafe ptrs.AsPtr(),
+				unsafe caps.AsPtr(),
+				unsafe outLens.AsPtr(),
+				chunk,
+				timeoutNs,
+				recvdTotal == 0,
+			)
+			if n < 0 {
+				if recvdTotal > 0 {
+					return .Ok(recvdTotal)
+				}
+				return .Err(MapNetRcToIoError(n, "udp recv batch timed out", "udp recv batch failed"))
+			}
+			var j: I64 = 0
+			for j < n {
+				let got = outLens[j]
+				if got > 0 {
+					let b = bufs[recvdTotal + j]
+					unsafe b.SetLen(oldLens[j] + got)
+				}
+				j += 1
+			}
+			recvdTotal += n
+			if n < chunk {
+				break
+			}
+		}
+		.Ok(recvdTotal)
+	}
+
+	/// Receives a batch of datagrams directly into `bufs[0..count]` and appends per-packet `UdpRecvMeta` into `meta`.
+	///
+	/// Blocks (via Netpoller, honoring `SetReadTimeout`) for at least one datagram, then drains any
+	/// immediately queued datagrams up to `bufs.Len()` without blocking for more. Each entry in `bufs`
+	/// must be a distinct `List[U8]`; callers may reuse `bufs` and `meta` across calls via `Clear()`.
+	pub fun RecvFromBatch(
+		var self,
+		bufs: Slice[List[U8]],
+		maxPerPacket: I64,
+		meta: List[UdpRecvMeta],
+	) -> I64 ! io.IoError {
+		if maxPerPacket < 0 {
+			return .Err(io.IoError.New(.InvalidInput, "net: negative read limit"))
+		}
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: udp socket is closed"))
+		}
+		defer {
+			ReleaseSocketIo(self.inner)
+		}
+		let total = bufs.Len()
+		if total == 0 || maxPerPacket == 0 {
+			return .Ok(0)
+		}
+		let cap = if maxPerPacket > 65536 {
+			65536
+		} else {
+			maxPerPacket
+		}
+		let timeoutNs = (*self.inner).readTimeoutNs.Load()
+		var ptrs: Array[*U8, 64] = Array.Zero()
+		var caps: Array[I64, 64] = Array.Zero()
+		var oldLens: Array[I64, 64] = Array.Zero()
+		var outLens: Array[I64, 64] = Array.Zero()
+		let outSas: Array[SockAddrStorage, 64] = Array.Zero()
+		var recvdTotal: I64 = 0
+		for recvdTotal < total {
+			let rem = total - recvdTotal
+			let chunk = if rem > UDP_BATCH_CHUNK {
+				UDP_BATCH_CHUNK
+			} else {
+				rem
+			}
+			var i: I64 = 0
+			for i < chunk {
+				let b = bufs[recvdTotal + i]
+				b.Reserve(cap)
+				let oldLen = b.Len()
+				oldLens[i] = oldLen
+				fixed (b) {
+					ptrs[i] = unsafe (b.AsPtr() + oldLen)
+				}
+				caps[i] = cap
+				outLens[i] = 0
+				i += 1
+			}
+			let n = RawUdpRecvFromBatch(
+				ioh.0,
+				ioh.1,
+				unsafe ptrs.AsPtr(),
+				unsafe caps.AsPtr(),
+				unsafe outLens.AsPtr(),
+				unsafe outSas.AsPtr(),
+				chunk,
+				timeoutNs,
+				recvdTotal == 0,
+			)
+			if n < 0 {
+				if recvdTotal > 0 {
+					return .Ok(recvdTotal)
+				}
+				return .Err(MapNetRcToIoError(n, "udp recvfrom batch timed out", "udp recvfrom batch failed"))
+			}
+			var j: I64 = 0
+			for j < n {
+				let got = outLens[j]
+				if got > 0 {
+					let b = bufs[recvdTotal + j]
+					unsafe b.SetLen(oldLens[j] + got)
+				}
+				let sender = DecodeSockAddr(unsafe (outSas.AsPtr() + j)) ?? SocketAddr.New(IpAddr.UnspecifiedV4(), 0u16)
+				meta.Push(UdpRecvMeta{ n: got; from: sender })
+				j += 1
+			}
+			recvdTotal += n
+			if n < chunk {
+				break
+			}
+		}
+		.Ok(recvdTotal)
 	}
 }
 
