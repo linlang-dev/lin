@@ -29,7 +29,7 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 
 | 路径 | 职责 |
 | --- | --- |
-| `compiler/` | 单包（`compiler/lin.toml`）分层自举编译器：`main.lin`（入口）、`wasm_playground.lin`（WASM32 浏览器入口）及 12 个单向依赖子模块：`diag/`（零依赖结构化 `Diagnostic`、`DiagCode`、紧凑 `Span` 与 JSON/文本格式化）、`target/`、`manifest/`（清单、SemVer、索引与 Git 锁定，宿主端负责发布）、`dwarf/`、`syntax/`、`sem/`、`ir/`、`driver/`（`.lmod`/`.lgraph` 模块级增量 DAG 驱动、加载与审计）、`cli/`（子命令、测试/基准/Fuzz 调度器与 `--pgo` 入口）、`hot/`（`.lbc` 字节码、基线快照、离线测试 VM 与 ABI 校验）、`backend/`、`tools/`（`fmt`、`fix`、`lint`、`doc`、`gen`、`lsp`、`inspect`、`llms`、`mcp`、`semver_check`、`spec`），另设 `e2e/` 端到端回归测试 |
+| `compiler/` | 单包（`compiler/lin.toml`）分层自举编译器：`main.lin`（入口）、`wasm_playground.lin`（WASM32 浏览器入口）及 12 个单向依赖子模块：`diag/`（零依赖结构化 `Diagnostic`、`DiagCode`、紧凑 `Span` 与 JSON/文本格式化）、`target/`、`manifest/`（清单、SemVer、索引与 Git 锁定，宿主端负责发布）、`dwarf/`、`syntax/`、`sem/`、`ir/`（含 `ir_sanitize.lin` `--memcheck`/`--ubsan`/`--race` 插桩与三档 IR 优化差分 fuzz）、`driver/`（`.lmod`/`.lgraph` 模块级增量 DAG 驱动、加载与审计）、`cli/`（子命令、测试/基准/Fuzz V2 引擎调度器与 `--pgo` 入口）、`hot/`（`.lbc` 字节码、基线快照、离线测试 VM 与 ABI 校验）、`backend/`、`tools/`（`fmt`、`fix`、`lint`、`doc`、`gen`、`lsp`、`inspect`、`llms`、`mcp`、`semver_check`、`spec`），另设 `e2e/` 端到端回归测试 |
 | `core/` | 纯 Lin 无 GC / 零 OS 基础库（`core/lin.toml`，`bare = true`：`core.prelude`、`core.ffi`、`core.alloc`、`core.sort`、`core.math`、`core.mem`、`core.bits`、`core.simd`、`core.fmt`、`core.buf`、`core.embed`、`core.arch`、`core.cpu`、`core.atomic`、`core.audit`、`core.mmio`、`core.sync`、`core.hint`） |
 | `runtime/` | 纯 Lin 核心运行时（`runtime/*.lin` + `runtime/native/*.lin` + `runtime/wasm/*.lin`，以及仅在 `--hot-update` 时并入用户 IR 的 `runtime/hot/*.lin` RCU 字节码 VM） |
 | `std/` | 纯 Lin 标准库模块（`std/lin.toml`：`std.prelude`、`std.io`、`std.bytes`、`std.strings`、`std.path`、`std.fs`、`std.os`、`std.process`、`std.crypto`、`std.tls`、`std.net`、`std.http`、`std.json`、`std.serde`、`std.encoding`、`std.hash`、`std.rand`、`std.sync`、`std.time`、`std.runtime`、`std.ffi`、`std.alloc`、`std.hot`、`std.gen`、`std.testing`） |
@@ -39,86 +39,101 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 
 - **并发三色标记-清除 GC（`runtime/native/native_gc*.lin`）**：基于 `.rdata` 精确栈图（**StackMap V2** `"LSM2"` 紧凑编码：8B 槽位位图 / 稀疏 delta-varint / 未对齐字节偏移三模式 + 跨函数去重，`compiler/backend/natcore/natcore_shared.lin`）与循环 Safepoint 精准追踪托管引用根；采用 Size-Class 8KB Span 分页（Unix `mmap` 按 8KB 对齐）+ 3 级 48-bit `PageMap` 位图回收，支持**空闲 Span 物理页回收（Scavenge）与 `LIN_MEMLIMIT` 软内存上限**，配合混合写屏障、阻塞系统调用停顿与后台并发标记线程（Windows Event / POSIX `pthread_cond`）；`fixed` 保持为词法 Keep-Alive 根保活作用域（不做分代写屏障与并发搬迁压缩）。
 - **M:N 协程调度器、异步 Netpoller 与 OS 信号（`runtime/native/native_sched*.lin` + `native_netpoll*.lin` + `native_signal.lin`）**：采用 **`Coro`（协程执行载体）/ `Worker`（OS 线程，含主线程 `Worker 0` 隔离循环 `WorkerLoopMain` 防阻塞兄弟协程拖死主协程定时器唤醒，以及空闲备用池）/ `RunQ`（本地工作窃取队列）** 模型，Windows 下 `Coro` 栈默认 `256KB MEM_RESERVE` + 初始 `8KB` 可读写页与 `PAGE_GUARD` VEH 按需扩页，Linux / macOS 下采用 256KB 按需零页 `mmap` + `mprotect(PROT_NONE)` 底部保护页，隔离每协程 `defer`/`recover`/用户态 `@ThreadLocal`；内置原子三态 `WaitSlot`、调度器集成 Timer 最小堆（精确休眠，`std.time.Sleep`/`SleepMillis`/`SleepNanos`）、零 `sysmon` 异步 Netpoller（Linux `epoll` 与 macOS `kqueue` 256 事件批处理、Windows TCP/UDP `IOCP` `GetQueuedCompletionStatusEx` 64 项批量取回 + `EnqueueCoroBatch` 批量唤醒，接入 `std.net` 读写与超时）、纯 Lin 异步安全 OS 信号支撑（`native_signal.lin`：Unix self-pipe + Linux x86_64 `rt_sigreturn` trampoline / Windows `SetConsoleCtrlHandler`）、阻塞调用 `RunQ` 移交（`Blocking`）及 `std.runtime`（`gc.lin` 与 `sched.lin` 拆分：`GcCollect`/`Yield`/`WaitSlot`/`Blocking`）。
-- **`bare` 无运行时裸跑模式与 5 个正交能力位（`HAS_GC` / `HAS_FS` / `HAS_PROCESS` / `HAS_NET` / `HAS_THREADS`）**：目标平台按 5 个编译期正交能力位分层——完整 OS（桌面/移动/服务端）为全 `true`，`wasm32-wasi` 为 `HAS_GC`/`HAS_FS`/`HAS_PROCESS = true`（`NET`/`THREADS` 为 `false`），`wasm32-none` 与 `js-none` 仅 `HAS_GC = true`，`bare` 裸跑模式（`lin.toml` `bare = true` / `--bare`）及 MCU 裸机目标为全 `false`。`bare` 彻底跳过 GC、写屏障、Safepoint、Stack Map 与 M:N 调度器链接，语义期强制 `@NoGC` 与禁用 `Print`/`Println`/`Assert`（`SEM065`）；`!HAS_THREADS` 目标在语义期禁止 `spawn`/`select`/`<-`，标准库按能力位标注 `@file:When(...)` 并在误用时输出带条件的 `SEM065` 诊断；`panic` 默认触发硬件 trap 或交由全局唯一的 `@PanicHandler` 接管。详细完成状态见下文第 4 节。
+- **`bare` 无运行时裸跑模式与 5 个正交能力位（`HAS_GC` / `HAS_FS` / `HAS_PROCESS` / `HAS_NET` / `HAS_THREADS`）**：目标平台按 5 个编译期正交能力位分层——完整 OS（桌面/移动/服务端）为全 `true`，`wasm32-wasi` 为 `HAS_GC`/`HAS_FS`/`HAS_PROCESS = true`（`NET`/`THREADS` 为 `false`），`wasm32-none` 与 `js-none` 仅 `HAS_GC = true`，`bare` 裸跑模式（`lin.toml` `bare = true` / `--bare`）及 MCU 裸机目标为全 `false`。`bare` 彻底跳过 GC、写屏障、Safepoint、Stack Map 与 M:N 调度器链接，语义期强制 `@NoGC` 与禁用 `Print`/`Println`/`Assert`（`SEM065`）；`!HAS_THREADS` 目标在语义期禁止 `spawn`/`select`/`<-`，标准库按能力位标注 `@file:When(...)` 并在误用时输出带条件的 `SEM065` 诊断；`panic` 默认触发硬件 trap 或交由全局唯一的 `@PanicHandler` 接管。详细完成状态见下文第 5 节。
+- **Fuzz 引擎 V2 与运行时 Sanitizer（`std/testing/fuzz.lin` + `runtime/native/native_{cov,memcheck,ubsan,gc_prof_race}.lin`）**：内置边覆盖位图、CMP-log（整型/串比较字典引导）与 Watchdog，配合 `--memcheck`/`--ubsan`/`--race` 检测桩（启用 sanitizer/coverage 时自动关闭冲突的 Load CSE、循环习语与循环展开）；全仓覆盖 14 个 `@Fuzz` 包（含 `compiler/ir/ir_opt_diff_fuzz_test.lin` 对 `--opt none/size/speed` 三档 IR 语义一致性差分 fuzz）。
 
 ## 编译器全管线能力与优化对齐矩阵
 
-新增目标架构或持续演进编译器时，遵循“**前端重并行与缓存、通用优化优先上收至共享 IR 层（兼顾快编译预算，不做重型多趟分析）、架构相关能力与优化按后端矩阵逐项对齐**”的原则：
+新增目标架构或持续演进编译器时，遵循“**前端重并行与缓存、通用优化优先上收至共享 IR 层（兼顾快编译预算，不做重型多趟分析）、架构相关优化按后端矩阵逐项对齐**”的原则。
 
-### 1. 前端与工程管线
+- **4 档优化模式（`--opt=none|default|speed|size`，`compiler/ir/ir_types.lin` `IrOptMode`）**：
+  - `none`：跳过 `OptimizeIrProgram` 绝大多数优化，**仅保留**语义必需的 `@TailRec` 强制尾递归消除、IR 降级期硬件原语替换、全程序可达性裁剪与后端常规代码生成；同时关闭全程序 `.lir` 模块 IR 缓存与内部 9–16B 双寄存器返回，用于最短编译或语义排障基线。
+  - `default`（默认）：启用完整共享 IR 优化（单轮多块内联、去虚化/内联后轻量二次重优跳过冗余循环分析、支持 `--pgo` 热点内联/推测去虚化/块布局）与后端常规优化，平衡编译速度与运行性能。
+  - `speed`：最高运行性能——多块内联扩至最多 6 轮与更高上限、去虚化后追加二次内联、二次重优与逃逸分析后重优均走全量管线，并开启 `speed` 专属优化：小计数循环 2×/4× 展开、x86_64 32B 热循环头对齐、ARM64 16B 函数入口/热循环头对齐及 ARM64 自动标量/NEON FMA 融合（`mul+add → FMADD/FMLA`）。
+  - `size`：最小产物体积——收紧多块内联（非 `@Inline` 仅单块极小函数、`loopBudget = 0`）、关闭推测去虚化与 PGO 热点扩增/布局、保留逃逸分析后轻量重优；x86_64 全程序路径跳过预编译 `runtime.lmod` 快路径以按需全量裁剪运行时。
+- **图例**：`✅` 全量生效；`轻量`/`紧缩`/`激进`/`仅 @TailRec` 等标明该档行为差异；`部分` 已实现子集；`⬜` 规划中尚未实现；`—` 该档关闭或架构不适用。
 
-| 类别 | 优化 / 能力 | 状态 | 位置 / 说明 |
-| --- | --- | :---: | --- |
-| **增量构建与测试** | `.lin/cache` 产物增量缓存 + `lin test` 包级并行与测试结果缓存 | ✅ | `compiler/cli/`、`compiler/driver/` |
-| **优化档位框架** | `--opt=default\|speed\|size\|none` 全链路接入（CLI、缓存 key、IR 与后端按档位分流） | ✅ | `compiler/cli/`、`compiler/ir/ir_types.lin` |
-| **语义记忆化** | `ResolveTypeStr` 类型解析缓存与泛型单态化按实参去重 | ✅ | `compiler/sem/sem_resolve.lin` |
-| **并行词法/解析** | 多文件按波次自适应多核并行 `ParseSource`，按导入发现序确定性合并 AST | ✅ | `compiler/driver/loader.lin` |
-| **字符串驻留** | 标识符与类型名 Interning，减少词法/AST/语义期重复哈希与拷贝 | ⬜ | 降低自举与大工程内存分配 |
-| **并行函数体检查** | 符号收集后各函数体只读共享 `TypeEnv` 分片并行检查，按源码序汇总诊断 | ✅ | `compiler/sem/sem_host_io.lin` |
-| **模块摘要与 `.lmod` 增量缓存** | 基于 `apiHash` 的 `.lmod` / `.lgraph` DAG 模块级持久化缓存（缓存剥离导出 AST、IR 与 COMDAT 目标码，未修改的 `std/`/`core/` 与依赖包直接复用） | ✅ | `compiler/driver/lmod_driver.lin`、`compiler/syntax/ast_codec.lin`、`compiler/ir/ir_mod_cache.lin` |
-| **Fuzz 引擎 V2 与 Sanitizer** | 边覆盖位图 + CMP-log（整型/串比较字典引导）+ Watchdog + `--memcheck`/`--ubsan`/`--race`，全仓 14 包 `@Fuzz`（含 `--opt none/size/speed` 三档 IR 优化器差分 fuzz） | ✅ | `std/testing/fuzz.lin`、`runtime/native/native_{cov,memcheck,ubsan,gc_prof_race}.lin`、`compiler/ir/{ir_sanitize,ir_opt_diff_fuzz_test}.lin` |
+### 1. 前端与工程管线优化
 
-### 2. 共享 IR 层（全平台自动继承）
+| 类别 | 优化 / 能力 | 状态 | `none` | `default` | `speed` | `size` | 位置 / 说明 |
+| --- | --- | :---: | :---: | :---: | :---: | :---: | --- |
+| **增量构建与测试缓存** | `.lin/cache` 产物增量缓存 + `lin test` 包级并行与测试结果缓存（按 `opt` 档位独立建键） | ✅ | ✅ | ✅ | ✅ | ✅ | `compiler/cli/`、`compiler/driver/cache.lin` |
+| **模块级 `.lmod` / `.lgraph` 缓存** | Stage 2B：基于 `apiHash` 的模块 DAG 持久化缓存（剥离导出 AST、IR 与 COMDAT 目标码，未改动的 `core/`/`std/` 与依赖包直接复用，覆盖 4 个 64 位原生架构与 WASM32/JS） | ✅ | ✅ | ✅ | ✅ | ✅ | `compiler/driver/lmod_driver.lin`、`compiler/syntax/ast_codec.lin`、`compiler/backend/*/lmod_*.lin` |
+| **全程序 `.lir` 与运行时 IR 缓存** | Stage 2A：全程序管线模块级 `.lir` 预优化 IR 磁盘缓存（`none` 关闭）与 `runtime/` 预降级 IR 缓存（WASM Playground 内存缓存 + 磁盘缓存） | ✅ | 仅 runtime | ✅ | ✅（含展开预优） | ✅ | `compiler/ir/ir.lin`、`compiler/ir/ir_codec.lin`、`compiler/ir/ir_mod_cache.lin`、`compiler/backend/backend_host.lin` |
+| **并行词法 / 解析** | 多文件按波次自适应多核并行 `ParseSource`，按导入发现序确定性合并 AST | ✅ | ✅ | ✅ | ✅ | ✅ | `compiler/driver/loader.lin` |
+| **语义记忆化** | `ResolveTypeStr` 类型解析缓存与泛型单态化按实参去重 | ✅ | ✅ | ✅ | ✅ | ✅ | `compiler/sem/sem_resolve.lin` |
+| **并行函数体检查** | 符号收集后各函数体只读共享 `TypeEnv` 分片并行检查，按源码序汇总诊断 | ✅ | ✅ | ✅ | ✅ | ✅ | `compiler/sem/sem_host_io.lin` |
+| **字符串驻留** | 标识符与类型名 Interning，减少冷构建/自举期重复哈希与拷贝 | ⬜ | — | — | — | — | 待实现 |
 
-| 类别 | 优化 / 能力 | 状态 | 位置 / 说明 |
-| --- | --- | :---: | --- |
-| **并行降级** | 波次分片自适应多核并行 IR 降级（确定性合并） | ✅ | `compiler/ir/ir.lin` |
-| **并行优化与 `irOpt` 提速** | 按权重降序蛇形均衡并行 IR 优化（含 `I32`/`Switch`/`Cast` 常量折叠、复写传播、块/指令 DCE、`<=8B` 聚合体与单条 `@Extern` 薄封装叶子内联、`@Inline` 独立预算深层穿透内联、`--opt default/size` 轻量二次重优跳过冗余循环分析、模块预优化复用） | ✅ | `compiler/ir/opt_pipeline.lin`、`opt_const_dce.lin`、`opt_inline.lin` |
-| **用户代码 DCE** | 以 `Main`/`@Export`/`@Test`/`@Bench`/`@PanicHandler`/`@Interrupt` 为根的用户代码可达性裁剪 | ✅ | `compiler/ir/ir.lin` |
-| **内联改写** | `core.math.Sqrt`/`SqrtF32` → `UnaryOp("sqrt")` 硬件浮点开方 IR 节点 | ✅ | `compiler/ir/ir_mod_cache.lin` |
-| **运行时 IR 复用** | `runtime/` IR 预降级缓存（WASM Playground 内存缓存 + OS 后端全局 `lin-build/runtime/` 与 `lin-build/mod/` 二进制磁盘缓存） | ✅ | `compiler/ir/ir_codec.lin`、`compiler/ir/ir_mod_cache.lin`、`compiler/backend/backend_host.lin` |
-| **运行时合并 DCE** | 用户 + `runtime/` 合并后在共享 IR 层统一按调用图裁剪未用 `@Export` 运行时函数（各后端链接期已分别裁剪，见第 3 节） | ⬜ | 待上收至 `compiler/ir/` |
-| **标量替换（SROA）** | 未逃逸小值结构体、`Option`/`Result` 跨块临时槽转发、含 `<=8B` 聚合体字段的字段级标量拆解，以及 `<=8B` 非 GC 聚合体与 16B/32B SIMD 槽位提升 | ✅ | `compiler/ir/opt_sroa.lin`、`opt_simd.lin` |
-| **去虚化（Devirt）** | 局部及单写槽已知 `dyn Trait` 去虚化、局部闭包去虚化（`DevirtualizeLocalClosures`）与热点推测去虚化（`SpeculativeDevirtualizeHotDynCalls`） | ✅ | `compiler/ir/opt_devirt.lin` |
-| **冷热块布局** | 将 `panic`/越界/不可达冷块沉至函数末尾，保持热路径顺序 fall-through | ✅ | `compiler/ir/opt_const_dce.lin`、`opt_pipeline.lin` |
-| **局部值编号（LVN）** | 基本块内公共子表达式消除，合并重复常量、字段偏移、纯算术/比较计算，以及同块冗余 `Load` 消除与 Store-to-Load 转发 | ✅ | `compiler/ir/opt_const_dce.lin`（`EliminateLocalCommonSubexprs`） |
-| **循环优化（LICM / IVSR）** | 自然循环不变量外提（纯计算、`FieldAddr`、只读未逃逸参数槽跨写外提与只读 `lin_list_len`/`lin_str_len`）与归纳变量强度削减（`iv * inv` / 大步长 `IndexAddr` 转前缀初始化+递推加法） | ✅ | `compiler/ir/opt_loop.lin`（`HoistLoopInvariants`、`ReduceLoopInductionVariables`） |
-| **循环习语与小循环展开** | 纯填充/清零/拷贝循环识别降级为 `memset`/`memcpy`（含运行期非重叠守卫）；`--opt speed` 下小计数循环 2×/4× 展开（含多路并行累加器） | ✅ | `compiler/ir/opt_loop_idiom.lin`（`UnrollSmallCountedLoops`） |
-| **边界检查消除（BCE）** | 常量下标、同块去重与规范 `+1` 归纳变量循环（含元素写入与外层非负传递如 `j = i + 1`）越界检查消除 | ✅ | `compiler/ir/opt_loop.lin`（`EliminateRedundantBoundsChecks`） |
-| **Profile-Guided Opt（`--pgo`）** | 纯 Lin 零依赖解析 gzip `pprof` protobuf 与 folded 栈文本（`lin profile --format pprof` → `lin build --pgo`），驱动热点内联与布局权重 | ✅ | `compiler/ir/opt_pgo.lin`、`compiler/cli/cli_build.lin` |
-| **Open-coded Defer** | 无 panic 路径消除全部运行时调用并内联清理；可 panic 路径采用栈帧 `RtDeferFrame` 位图零站点调用（循环与 >64 defer 回退动态栈） | ✅ | `compiler/ir/opt_defer.lin` |
-| **`StringBuilder` 拼接消去** | 消除嵌套临时 `StringBuilder` 与 `lin_str_concat`/`lin_str_concat_n` 中间堆分配，直写外层缓冲 | ✅ | `compiler/ir/opt_sb.lin` |
-| **自尾递归优化（TCO）** | 标量参数自尾递归自动转为入口循环（全平台 9 后端共享，消除递归栈帧与调用开销） | ✅ | `compiler/ir/opt_tailrec.lin`（`EliminateSelfTailRecursion`） |
-| **逃逸分析（EA）** | Phase 1+2：函数内及跨 `CallDirect` 参数不逃逸摘要的未逃逸小 `box T`（`<= 256B`）转栈槽分配 + 去写屏障 + SROA 联动（容器/闭包/字段级深度逃逸待扩展） | 部分 | `compiler/ir/opt_escape.lin`（`ComputeParamNoEscapeSummary`、`StackAllocateNonEscapingBoxes`） |
-| **死存储/写屏障/只写分配消除** | 同块覆盖写 DSE、新分配未跨 Safepoint 对象的安全 GC 写屏障消除，以及只写 GC 分配与局部槽消除 | ✅ | `compiler/ir/opt_const_dce.lin`（`EliminateDeadStoresAndWriteBarriers`、`EliminateWriteOnlyGcAllocs`、`EliminateWriteOnlyLocalSlots`） |
-| **位运算内联改写** | `core.bits`（`LeadingZeros64`/`TrailingZeros64`/`CountOnes64`/`RotateLeft32`·`64`/`RotateRight32`·`64`/`SwapBytes32`·`64`）降级为专用 IR 节点 | ✅ | `compiler/ir/ir_mod_cache.lin`（配合 x64 `ROR`/`ROL`、ARM64 `EXTR`/`RORV`、WASM32 硬件发射及后端常量移位旋转习语融合） |
+### 2. 共享 IR 层优化（全平台自动继承）
 
-### 3. 后端对齐检查表
+| 类别 | 优化 Pass | 状态 | `none` | `default` | `speed` | `size` | 位置 / 说明 |
+| --- | --- | :---: | :---: | :---: | :---: | :---: | --- |
+| **并行 IR 降级** | 波次分片自适应多核并行 IR 降级（确定性合并） | ✅ | ✅ | ✅ | ✅ | ✅ | `compiler/ir/ir.lin` |
+| **内建硬件原语降级** | 降级后处理将 `core.math.Sqrt`/`SqrtF32` 与 `core.bits`（`LeadingZeros64`/`TrailingZeros64`/`CountOnes64`/`RotateLeft`·`Right`/`SwapBytes32`·`64`）转为专用 IR 节点，并保护 `core.simd` 向量内建调用 | ✅ | ✅ | ✅ | ✅ | ✅ | `compiler/ir/ir_mod_cache.lin`（`IrPostProcessSingleFunc`，降级后无条件执行） |
+| **全程序可达性裁剪（用户 + 运行时 DCE）** | 降级期按入口根（`Main`/`@Export`/`@Test`/`@Bench`/`@PanicHandler`/`@Interrupt`）裁剪用户代码；合并期由共享 `ComputeIrReachable` / `PruneIrProgramByReachable` 统一裁剪未用用户及 `@Export` 运行时函数、全局与虚表（6 个 OS/Web 后端共享；裸机后端走 `ComputeBareReachableFuncs`） | ✅ | ✅ | ✅ | ✅ | ✅（x64 关 `runtime.lmod`） | `compiler/ir/ir.lin`、`compiler/ir/opt_pipeline.lin`、`compiler/backend/x64/x64_driver.lin` |
+| **并行 IR 调度与分级重优** | 按函数权重降序 + 原子动态工作窃取并行优化；复用已预优化模块函数；去虚化/内联后二次重优在 `default`/`size` 走轻量管线（跳过冗余循环分析），`speed` 保持全量 | ✅ | — | 轻量重优 | 全量重优 | 轻量重优 | `compiler/ir/opt_pipeline.lin`（`OptimizeIrFuncsParallelEx`、`isPreOptimized`） |
+| **自尾递归消除（TCO）** | 标量参数自尾递归自动转为入口循环（全平台 9 后端共享）；`none` 下仍强制消除 `@TailRec` 函数并校验（`VerifyTailRecEliminated`） | ✅ | 仅 `@TailRec` | ✅ | ✅ | ✅ | `compiler/ir/opt_tailrec.lin`（`EliminateSelfTailRecursion`） |
+| **标量替换与槽提升（SROA / Mem2Reg）** | 未逃逸标量槽 Mem2Reg（`PromoteScalarSlots`）、16B/AVX2 32B SIMD 与 `<=8B` 非 GC 聚合体槽提升（`PromoteSimdSlots`）、小结构体/`Option`/`Result` 临时槽转发与字段级拆解（`PromoteAggregateSlots`） | ✅ | — | ✅ | ✅ | ✅ | `compiler/ir/opt_sroa.lin`、`compiler/ir/opt_simd.lin` |
+| **常量折叠、无符号范围折叠与 CFG 化简** | 双侧有符号范围检查合并为单次无符号比较（`FoldUnsignedRangeChecks`）、复写传播（`IrCopyPropPass`）、常量/移位/Cast/Switch 折叠（`IrFoldConstantsAndSimplify`）与单前驱块合并/死块压缩（`CompactAndMergeCfgBlocks`） | ✅ | — | ✅ | ✅ | ✅ | `compiler/ir/opt_const_dce.lin` |
+| **循环优化（BCE / LICM / IVSR）** | 共享单次 CFG/支配树/自然循环分析：越界检查消除（无环函数亦清理常量/重复检查）、循环不变量外提与归纳变量强度削减 | ✅ | — | ✅ | ✅ | ✅ | `compiler/ir/opt_loop.lin`（`RunLoopOptPassesEx`） |
+| **循环习语识别（`memset`/`memcpy`）** | 64 位非裸机、非 sanitizer/覆盖率下，纯填充/清零/拷贝计数循环识别降级为 `memset`/`memcpy`（含运行期非重叠守卫） | ✅ | — | ✅ | ✅ | ✅ | `compiler/ir/opt_loop_idiom.lin`（`RecognizeLoopIdiomsWithLoops`） |
+| **小计数循环展开** | 小计数循环 2×/4× 展开（含多路并行累加器隐藏依赖延迟；sanitizer/覆盖率下关闭） | ✅ | — | — | ✅ | — | `compiler/ir/opt_loop_idiom.lin`（`UnrollSmallCountedLoops`，仅 `isSpeed`） |
+| **`StringBuilder` 拼接消去** | 消除嵌套临时 `StringBuilder`（`ToString`/插值）及 `lin_str_concat`/`lin_str_concat_n` 中间堆分配，直写外层缓冲 | ✅ | — | ✅ | ✅ | ✅ | `compiler/ir/opt_sb.lin`（`DeforestStringBuilderAppends`） |
+| **局部值编号（LVN）与 Load CSE** | 块内公共子表达式消除、冗余 `Load` 消除与 Store-to-Load 转发（`--race`/`--cover` 下关闭 Load CSE） | ✅ | — | ✅ | ✅ | ✅ | `compiler/ir/opt_const_dce.lin`（`EliminateLocalCommonSubexprsWithDefs`） |
+| **DSE、写屏障 / 只写分配消除与死槽压缩** | 同块覆盖写 DSE、新分配未跨 Safepoint 对象安全 GC 写屏障消除、只写 GC 分配与局部槽消除、指令 DCE 及死栈槽压缩 | ✅ | — | ✅ | ✅ | ✅ | `compiler/ir/opt_const_dce.lin`（`RunPostLoopCleanupPasses`、`EliminateWriteOnlyGcAllocs`、`EliminateWriteOnlyLocalSlots`、`CompactDeadSlots`） |
+| **静态去虚化（`dyn Trait` 与闭包）** | 局部及单写槽已知 `dyn Trait`（`DevirtualizeLocalCalls`）与局部已知闭包（`DevirtualizeLocalClosures`）转直接调用，内联前后各执行一轮 | ✅ | — | ✅ | ✅ | ✅ | `compiler/ir/opt_devirt.lin` |
+| **Open-coded Defer** | 无 panic 路径彻底消除运行时调用并内联清理；可 panic 路径采用栈帧 `RtDeferFrame` 位图零站点调用（循环或 `>64` defer 回退动态栈） | ✅ | — | ✅ | ✅ | ✅ | `compiler/ir/opt_defer.lin`（`OptimizeOpenCodedDefers`） |
+| **函数内联（叶子 + 多块 + `@Inline`）** | 单块叶子内联（含 `<=8B` 聚合体与单条 `@Extern` 薄封装）与优先级多块内联（含循环内调用独立预算与 `@Inline` 强制预算）；`speed` 最多 6 轮、更高上限且去虚化后追加二次内联；`size` 仅非 `@Inline` 极小单块函数且 `loopBudget = 0` | ✅ | — | ✅（1 轮） | 激进（6 轮+二次） | 紧缩（单块/`@Inline`） | `compiler/ir/opt_inline.lin`（`InlineSmallLeafFuncs`、`InlineSmallMultiBlockFuncs`；`--hot-update` 热目标禁内联） |
+| **逃逸分析与栈上分配（EA）** | Phase 1+2：函数内及跨 `CallDirect` 参数不逃逸摘要，将未逃逸 `<=256B` `box T` 与 64 位目标未逃逸 24B `StringBuilder` 头转栈槽分配 + 去写屏障；`speed`/`size` 对提升函数追加重优（容器/闭包/字段级深度逃逸待扩展） | 部分 | — | ✅ | ✅（全量重优） | ✅（轻量重优） | `compiler/ir/opt_escape.lin`（`ComputeParamNoEscapeSummary`、`StackAllocateNonEscapingBoxes`、`StackAllocStringBuildersForFunc`） |
+| **冷热块布局** | 将 `panic`/越界/不可达冷块沉至函数末尾，保持热路径顺序 fall-through | ✅ | — | ✅ | ✅ | ✅ | `compiler/ir/opt_const_dce.lin`（`LayoutHotColdBlocks`） |
+| **Profile-Guided Opt（`--pgo`）** | 零依赖解析 gzip `pprof` protobuf 与 folded 栈文本（`lin profile --format pprof` → `lin build --pgo`），驱动热点内联权重、热点 `CallDyn` 推测去虚化（`SpeculativeDevirtualizeHotDynCalls`）与 PGO 冷热块布局（`LayoutHotColdBlocksWithPgo`） | ✅ | — | ✅（需 `--pgo`） | ✅（需 `--pgo`） | — | `compiler/ir/opt_pgo.lin`、`opt_devirt.lin`、`opt_inline.lin`、`opt_pipeline.lin` |
 
-| 维度 | 能力 / 优化项 | x86_64 | ARM64 | RV64 OS | LoongArch64 | WASM32 | JS (ESM) | Cortex-M | RV32 bare | RV64 bare |
+### 3. 后端优化对齐矩阵
+
+| 优化项 | `none` | `default` | `speed` | `size` | x86_64 | ARM64 | RV64 OS | LoongArch64 | WASM32 | JS (ESM) | Cortex-M | RV32 bare | RV64 bare |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **自适应多核并行代码生成**（`NatBackendWorkers` 蛇形均衡 + 确定性合并） | ✅ | ✅ | ✅ | ✅ | ✅（上限 12） | ✅（上限 6） | ✅（上限 6） | ✅（上限 6） | ⬜ | ⬜ | — | — | — |
+| **函数级 `.lobj` 机器码分片缓存**（`LINOBJ01` 128-bit 哈希命中跳过 regalloc 与发射） | ✅ | ✅ | ✅ | ✅ | ✅ | ⬜ | ⬜ | ⬜ | — | — | — | — | — |
+| **整数寄存器分配**（线性扫描 + 被调用者保存 + 后向边活跃扩展；x64/ARM64 含 `<=8B` 非 GC 聚合体直配） | ✅ | ✅ | ✅ | ✅ | ✅（含 `<=8B`） | ✅（`X19–X28` 含 `<=8B`） | ✅（`s2–s11`） | ✅（`s0–s8`） | —（栈机） | —（JS 局部） | ✅（`r8–r11`） | ✅（`s2–s11`） | ✅（`s2–s11`） |
+| **浮点寄存器分配**（独立浮点池线性扫描 + 直连硬件访存/运算） | ✅ | ✅ | ✅ | ✅ | ✅（XMM + `movapd`） | ✅（`D8–D15`） | ⬜ | ⬜ | — | — | —（FPU 可选） | — | ⬜ |
+| **栈槽活跃区间着色复用**（互不重叠局部槽/溢出槽复用，GC 根按同 `layoutId` 复用；WASM32 含 `local` 与 shadow-frame 池化） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ⬜ | ⬜ | ⬜ |
+| **比较+分支融合与无分支条件选择**（`Cmp+Br` / `TEST` / `CBZ`·`CBNZ` 与 `CMOVcc` / `CSEL`·`FCSEL`） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⬜ | ⬜ | — | — | ⬜ | ⬜ | ⬜ |
+| **寻址与指令窥孔**（x64 SIB/`LEA` `*3`/`*5`/`*9`/单用地址融合/三指令 `match` 提取；ARM64 `ADD LSL`/SIMD 尾 `Move` 融合/回落消跳；WASM32 `local.set`+`get`→`local.tee`） | ✅ | ✅ | ✅ | ✅ | ✅ | 部分 | ⬜ | ⬜ | ✅（`local.tee`） | — | ⬜ | ⬜ | ⬜ |
+| **稠密 `Switch` 跳转表**（大 `match` 从 $O(N)$ 降为 $O(1)$） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⬜ | ⬜ | ✅（`br_table`） | ✅（`switch`） | ⬜ | ⬜ | ⬜ |
+| **常量除模魔数乘法与小定长拷贝/清零展开**（非 2 次幂魔数乘法 + 内联 `CopyMem`/`ZeroMem` 展开） | ✅ | ✅ | ✅ | ✅ | ✅（SSE2 `<=256B`） | ✅（NEON `<=128B`） | ✅（魔数 + `<=64B`） | ✅（魔数 + `<=64B`） | ✅（`memory.copy`/`fill`） | — | ⬜ | ⬜ | ⬜ |
+| **内部 9–16B 聚合体双寄存器返回**（绕过 hidden `sret`，`ComputeRegPairRetFuncs`） | — | ✅ | ✅ | ✅ | ✅（`RAX+RDX`） | ✅（`X0+X1`） | ⬜ | ⬜ | — | — | — | — | — |
+| **叶子函数精简序言与寄存器扩展**（x64 零影区 + 叶子扩展 XMM 池；ARM64 硬件内建保叶子轻量栈帧） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⬜ | ⬜ | — | — | ⬜ | ⬜ | ⬜ |
+| **热循环头与函数入口对齐**（x64 循环头 32B `NOP` 对齐；ARM64 函数入口与热循环头 16B `NOP` 对齐） | — | — | ✅ | — | ✅（循环 32B） | ✅（函数/循环 16B） | ⬜ | ⬜ | — | — | — | — | — |
+| **自动标量 / NEON FMA 融合**（相邻 `mul+add` 自动融合为 `FMADD` / `FMLA`，显式 `core.simd.*.Fma` 全档生效） | — | — | ✅ | — | ⬜（显式 FMA ✅） | ✅（`FMADD`/`FMLA`） | ⬜ | ⬜ | — | — | — | — | — |
+| **硬件浮点 `Sqrt` 发射** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅（`Math.sqrt`） | ⬜ | ⬜ | ⬜ |
+| **硬件位运算与旋转习语融合**（`LeadingZeros`/`TrailingZeros`/`CountOnes`/`RotateLeft`·`Right`/`SwapBytes32`·`64` + 常量移位旋转习语） | ✅ | ✅ | ✅ | ✅ | ✅（`ROR`/`ROL` + `BSWAP`） | ✅（`EXTR`/`RORV` + `REV`） | ⬜ | ⬜ | ✅（无 `bswap`） | — | ⬜ | ⬜ | ⬜ |
+| **便携 SIMD 硬件向量内建**（`core.simd` 128/256-bit，含 `Shl`/`Shr`/`Rotl`/`Rotr` 与显式 `Fma`，其余平台软件回退） | ✅ | ✅ | ✅ | ✅ | ✅（SSE2 + `v3` AVX2 / `VFMADD`） | ✅（NEON + `FMLA` + `Q16–Q31`/`Q3–Q7` 安全点保存） | ⬜ | ⬜ | ✅（SIMD128 `v128`） | — | — | — | — |
+| **硬件密码加速**（AES-NI / ARMv8 AES 4 块 CTR、`PCLMULQDQ` / `PMULL` GHASH 与 AVX2 / NEON ChaCha20，`std.crypto`） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | — | — | — | — | — | — |
+
+### 4. 后端平台与运行时支撑矩阵
+
+以下能力属于目标 ISA、运行时与工具链基础支撑，不随 `--opt` 档位开关变化：
+
+| 维度 | 能力项 | x86_64 | ARM64 | RV64 OS | LoongArch64 | WASM32 | JS (ESM) | Cortex-M | RV32 bare | RV64 bare |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **编译并行度** | 自适应多核蛇形均衡并行代码生成 + 确定性合并（`NatBackendWorkers`） | ✅ | ✅ | ✅ | ✅ | ⬜ | ⬜ | — | — | — |
-| **体积裁剪** | 运行时/链接级可达性 DCE（裁剪未用运行时与辅助例程） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| **整数寄存器分配** | 线性扫描 + 被调用者保存寄存器 + 非 RPO 后向边活跃扩展 + `<=8B` 非 GC 小结构体 GPR 直配 | ✅（含 `<=8B` 聚合体 GPR 直配） | ✅（含 `<=8B` 聚合体 `X19–X28` 直配） | ✅ | ✅ | —（栈机） | —（JS 局部） | ✅ | ✅ | ✅ |
-| **浮点寄存器分配** | 独立浮点寄存器池线性扫描 + 直连硬件浮点访存/运算（消除 GPR↔FP 跨域搬运） | ✅（XMM + `movapd`） | ✅（`D8–D15` 直连） | ⬜ | ⬜ | —（栈机） | —（JS 局部） | ⬜ | — | ⬜ |
-| **指令选择/窥孔** | 比较+分支融合（`Cmp+Br` / `TEST` 零比较 / `CBZ`·`CBNZ` 零分支）与简单菱形/单臂无分支条件选择（`CMOVcc` / `CSEL`·`FCSEL`） | ✅ | ✅ | ⬜ | ⬜ | — | — | ⬜ | ⬜ | ⬜ |
-| **寻址与窥孔** | SIB 变址寻址融合（含栈数组直连与 `LEA` `*3`/`*5`/`*9` 乘加削减）、非内联 `match` 临时槽三指令字段提取融合与冗余 `mov` 消除 | ✅ | 部分（`ADD LSL` + 回落消跳） | ⬜ | ⬜ | ⬜ | — | ⬜ | ⬜ | ⬜ |
-| **栈机窥孔与槽复用** | $O(N)$ 单遍 `local.set`+`local.get` 折叠（`local.tee`）与 `local` 槽位复用 | — | — | — | — | ✅ | — | — | — | — |
-| **控制流派发** | 稠密 `Switch` 跳转表（大 `match` 从 $O(N)$ 降为 $O(1)$） | ✅ | ✅ | ⬜ | ⬜ | `br_table` ✅ | `switch` ✅ | ⬜ | ⬜ | ⬜ |
-| **算术与内存** | 非 2 次幂常量除模魔数乘法 + SSE2/SIMD 小定长拷贝/清零展开 | ✅ | ✅ | ⬜ | ⬜ | ⬜ | — | ⬜ | ⬜ | ⬜ |
-| **内部调用 ABI** | 内部未取址 9–16B 聚合体双寄存器返回（绕过 hidden sret） | ✅（`RAX+RDX`） | ✅（`X0+X1`） | ⬜ | ⬜ | — | — | ⬜ | ⬜ | ⬜ |
-| **调用优化** | 叶子函数零影区精简序言 / 共享 IR 自尾递归消除（TCO） | ✅ | ✅ | 部分（IR TCO） | 部分（IR TCO） | 部分（IR TCO） | 部分（IR TCO） | 部分（IR TCO） | 部分（IR TCO） | 部分（IR TCO） |
 | **分支安全** | 超长条件分支松弛（防短跳位移溢出） | ✅ | ✅ | ✅ | ✅（`B` ±128MB） | —（结构化） | —（结构化） | ✅（`Bcc.W`） | ✅（`JAL`） | ✅（`JAL`） |
-| **硬件指令** | 浮点 `Sqrt` 硬件指令降级 | ✅ | ✅ | ✅ | ✅ | ✅ | `Math.sqrt` ✅ | ⬜ | ⬜ | ⬜ |
-| **硬件位运算** | `LeadingZeros`/`TrailingZeros`/`CountOnes`/`RotateLeft`·`Right`/`SwapBytes32`·`64` 单指令发射与常量移位旋转习语融合 | ✅（`ROR`/`ROL` + `BSWAP`） | ✅（`EXTR`/`RORV` + `REV`） | ⬜ | ⬜ | ✅（无 `bswap`） | ⬜ | ⬜ | ⬜ | ⬜ |
-| **便携 SIMD** | `core.simd` 128-bit（`F32x4`/`F64x2`/`I32x4`/`U32x4`/`U8x16`）与 256-bit（`F32x8`/`F64x4`/`I32x8`/`U32x8`/`U8x32`）硬件向量内建（含 `Shl`/`Shr`/`Rotl`/`Rotr` 与 `Fma`，未接入平台自动回退） | ✅（SSE2 XMM + `x86-64-v3` AVX2 YMM / `VFMADD` 直配） | ✅（NEON + `FMLA`/`FMADD` + `Q16–Q31`/`Q3–Q7` 直配与安全点按需保存） | ⬜ | ⬜ | ✅（SIMD128 + `v128` 直配） | ⬜ | ⬜ | ⬜ | ⬜ |
-| **硬件密码加速** | AES-NI / ARMv8 AES（4 块并行 CTR）、`PCLMULQDQ` / `PMULL` GHASH 与 AVX2/SIMD ChaCha20（`std.crypto`，其余平台软件回退） | ✅（AES-NI + `PCLMULQDQ` + AVX2 ChaCha20） | ✅（ARMv8 AES + `PMULL` + NEON `U32x4` ChaCha20） | —（软件回退） | —（软件回退） | —（软件回退） | —（软件回退） | — | — | — |
 | **底层原语** | 原子操作与内存屏障（`AtomicOp`/`Fence`，x64 SeqCst `xchg` + TSO 无栅栏读） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | **底层原语** | 内联汇编（`asm {}`） | ✅ | ✅ | ✅ | ✅ | — | — | ✅ | ✅ | ✅ |
-| **浮点回退** | 无 FPU 软浮点切换（`SoftFloat`） | — | — | — | — | — | — | ✅ | ✅ | ✅ |
+| **浮点回退** | 无 FPU 软浮点切换（`--soft-float`） | — | — | — | — | — | — | ✅ | ✅ | ✅ |
 | **运行时集成** | 并发 GC（bump 快路径 / 无锁标记位 / 线程局部 `wbBuf` / StackMap V2 压缩去重 / Span Scavenge / `LIN_MEMLIMIT`）/ M:N 调度器（`Worker 0` 隔离 + Netpoll 256 批处理唤醒）/ `@ThreadLocal` | ✅ | ✅ | ✅ | ✅ | 单线程增量 Mark-Sweep GC + Span 合并 + 空闲链表 | 单线程增量 Mark-Sweep GC + Span 合并 + 空闲链表 | — | — | — |
-| **运行时集成** | 阻塞外部调用 GC 包装（`enter/exit_blocking` 防 STW 饥饿/死锁） | ✅ | ✅ | ✅ | ✅ | — | — | — | — | — |
+| **运行时集成** | 阻塞外部调用 GC 包装（`opt_blocking.lin` `enter/exit_blocking` 防 STW 饥饿/死锁） | ✅ | ✅ | ✅ | ✅ | — | — | — | — | — |
 | **零开销路径** | `@NoGC` 免 GC Safepoint / 精确栈图跳过 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | **系统与裸机** | Linux 零 libc 纯 syscall（`--no-libc`） | ✅ | ✅ | ✅ | ✅ | — | — | — | — | — |
 | **系统与裸机** | `@Interrupt` 中断向量 / `@PanicHandler` 异常接管 | Panic | Panic | Panic | Panic | Panic | Panic | ✅ | ✅ | ✅ |
 | **ABI 与产物** | 输出形态 | exe/dll/so/dylib/lib/a/efi/elf | exe/dll/so/dylib/lib/a/efi/elf | elf/so/a/efi | elf/so/a/efi | `.wasm` | `.mjs` | `.elf`/`.bin`/`.hex` | `.elf`/`.bin`/`.hex` | `.elf`/`.bin`/`.hex`/`.a` |
 | **FFI 与动态链接** | `CFunc` 回调 + 外部动态库导入 / `RPATH` | ✅（Win64 对称；SysV 待拆传增强） | ✅（AAPCS64/DarwinPCS 按值结构体/HFA + `CFunc.Of` 回调跳板） | ✅ | ✅ | 宿主导入 | `globalThis`/ESM | `CFunc` | `CFunc` | `CFunc` |
 | **确定性输出** | 零时间戳/零随机 UUID/有序布局（自举 `stage1 == stage2` 不动点基线） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| **调试与回溯** | DWARF 行号表 / Panic 源行栈回溯 | ✅ | ✅ | ✅ | ✅ | ⬜ | ⬜ | ✅（`.debug_line`） | ✅（`.debug_line`） | ✅（`.debug_line`） |
+| **调试与回溯** | DWARF 行号表 / Panic 源行栈回溯 / Source Map | ✅ | ✅ | ✅ | ✅ | 部分（`LIN_WASM_NAMES=1` `name` 段） | ✅（Source Map v3 `.mjs.map`） | ✅（`.debug_line`） | ✅（`.debug_line`） | ✅（`.debug_line`） |
 
-### 4. 目标能力分层与完成状态矩阵
+### 5. 目标能力分层与完成状态矩阵
 
-与第 3 节后端优化矩阵同口径维护，图例：`✅` 已实现且能力位为 `true`、`部分` 仅提供受限子集、`⬜` 规划中（尚未实现前能力位保持 `false`）、`—` 目标不适用或有意不提供。
+与第 3–4 节后端矩阵同口径维护，图例：`✅` 已实现且能力位为 `true`、`部分` 仅提供受限子集、`⬜` 规划中（尚未实现前能力位保持 `false`）、`—` 目标不适用或有意不提供。
 
 > **门禁与软实现铁律**：`Has*()` 仅在对应实现真正落地后才置 `true`；**只对语义等价的纯计算或单线程锁做软实现**（如 `soft-float`、单线程 `Once`/`Lazy`/`Mutex`），**不为缺失的 OS 能力提供虚假运行时桩**（如内存假文件系统或把 `spawn` 退化为同步执行），缺失能力一律由编译期 `SEM065` 拦截。
 
