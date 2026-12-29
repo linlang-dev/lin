@@ -691,17 +691,16 @@ fun PushGlobalRunQ(g: *RtNatCoro) {
 		if (*g).isMainCoro != 0 {
 			gMainReadyCoro = .Some(g)
 			LinNatAtomicStoreI64(&gMainReadyFlag, 1)
-			LinNatAtomicStoreI64(&gMainUrgentPreempt, 1)
 			RtUnlock(&gGlobalRunQLock)
-			SyncGcFlags()
 			let w0 = &gWorker0
-			if LinNatAtomicLoadI64(&(*w0).isParked) != 0 {
+			let isSelfW0 = match gTlsCurWorker {
+				.Some(cur) => cur as I64 == w0 as I64
+				.None => false
+			}
+			if !isSelfW0 {
 				if let .Some(ev) = (*w0).parkEvent {
 					NatOsEventSet(ev)
 				}
-			}
-			if LinNatAtomicLoadI64(&gNetpollPollerParked) != 0 {
-				NatNetpollWake()
 			}
 			return
 		}
@@ -715,6 +714,25 @@ fun PushGlobalRunQ(g: *RtNatCoro) {
 		}
 		LinNatAtomicStoreI64(&gGlobalRunQCount, gGlobalRunQCount + 1)
 		RtUnlock(&gGlobalRunQLock)
+	}
+}
+
+@NoGC
+fun PopMainReadyCoro() -> ?*RtNatCoro {
+	unsafe {
+		if LinNatAtomicLoadI64(&gMainReadyFlag) == 0 {
+			return .None
+		}
+		RtLock(&gGlobalRunQLock, RANK_GLOBAL_RUNQ)
+		let mgOpt = gMainReadyCoro
+		if let .Some(_) = mgOpt {
+			gMainReadyCoro = .None
+			LinNatAtomicStoreI64(&gMainReadyFlag, 0)
+			RtUnlock(&gGlobalRunQLock)
+			return mgOpt
+		}
+		RtUnlock(&gGlobalRunQLock)
+		.None
 	}
 }
 
@@ -817,7 +835,8 @@ fun WakeIdleWorker() {
 		}
 		if parked > 0 {
 			let nw = LinNatAtomicLoadI64(&gTotalWorkers)
-			var i: I64 = 0
+			// Worker 0 is dedicated exclusively to gMainCoro; only wake background workers 1..nw-1.
+			var i: I64 = 1
 			for i < nw {
 				if let .Some(m) = SchedGetWorker(i) {
 					if LinNatAtomicLoadI64(&(*m).isParked) == 1 {
@@ -878,14 +897,17 @@ fun ReleaseRunQ(m: *RtNatWorker) -> I64 {
 @NoGC
 fun EnsureWorkerForUnownedRunQ() {
 	unsafe {
-		// First try waking an already parked idle worker
+		// First try waking an already parked idle worker (CAS prevents two concurrent calls waking the same worker)
 		let nw = LinNatAtomicLoadI64(&gTotalWorkers)
 		var i: I64 = 1
 		for i < nw {
 			if let .Some(m) = SchedGetWorker(i) {
-				if LinNatAtomicLoadI64(&(*m).isParked) != 0 {
-					if let .Some(ev) = (*m).parkEvent {
-						NatOsEventSet(ev)
+				if LinNatAtomicLoadI64(&(*m).isParked) == 1 {
+					if LinNatAtomicCasI64(&(*m).isParked, 1, 0) {
+						_ = SchedAtomicAddI64(&gParkedWorkers, -1)
+						if let .Some(ev) = (*m).parkEvent {
+							NatOsEventSet(ev)
+						}
 						return
 					}
 				}
@@ -930,9 +952,9 @@ fun EnsureWorkerForUnownedRunQ() {
 }
 
 @NoGC
-fun SchedHasRunnableWork() -> Bool {
+fun SchedHasNonMainWork() -> Bool {
 	unsafe {
-		if LinNatAtomicLoadI64(&gGlobalRunQCount) > 0 || LinNatAtomicLoadI64(&gMainReadyFlag) != 0 {
+		if LinNatAtomicLoadI64(&gGlobalRunQCount) > 0 {
 			return true
 		}
 		let np = gNumRunQs
@@ -945,6 +967,16 @@ fun SchedHasRunnableWork() -> Bool {
 			i += 1
 		}
 		false
+	}
+}
+
+@NoGC
+fun SchedHasRunnableWork() -> Bool {
+	unsafe {
+		if LinNatAtomicLoadI64(&gMainReadyFlag) != 0 {
+			return true
+		}
+		SchedHasNonMainWork()
 	}
 }
 
@@ -1029,7 +1061,10 @@ fun SysmonThreadEntry(arg: ?*CVoid) -> U32 {
 				_ = PollExpiredTimers()
 			}
 			let inSyscall = LinNatAtomicLoadI64(&gInSyscallWorkers)
-			let hasWork = SchedHasRunnableWork()
+			let hasWork = SchedHasNonMainWork()
+			if hasWork && LinNatAtomicLoadI64(&gParkedWorkers) == 0 && LinNatAtomicLoadI64(&gSpinningWorkers) == 0 {
+				EnsureWorkerForUnownedRunQ()
+			}
 			let nw = LinNatAtomicLoadI64(&gTotalWorkers)
 			var i: I64 = 0
 			for i < nw {
@@ -1073,7 +1108,7 @@ fun SysmonThreadEntry(arg: ?*CVoid) -> U32 {
 						if (*m).sysmonStartNs == 0 || curSeq != (*m).sysmonLastSeq {
 							(*m).sysmonLastSeq = curSeq
 							(*m).sysmonStartNs = now
-						} else if now > (*m).sysmonStartNs && (now - (*m).sysmonStartNs) >= 10000000 {
+						} else if now > (*m).sysmonStartNs && now - (*m).sysmonStartNs >= 10000000 {
 							let hasRunNext = match (*m).runnext {
 								.Some(_) => true
 								.None => false
@@ -1181,26 +1216,21 @@ fun EnqueueCoroEx(g: *RtNatCoro, preferRunnext: Bool) {
 		LinNatAtomicStoreI64(&(*g).status, CORO_RUNNABLE)
 		let mOpt = gTlsCurWorker
 		if (*g).isMainCoro != 0 {
-			if preferRunnext {
-				if let .Some(m) = mOpt {
-					if (*m).id == 0 {
-						match (*m).runnext {
-							.None => {
-								(*m).runnext = .Some(g)
-								return
-							}
-							.Some(_) => {}
-						}
-					}
-				}
-			}
 			PushGlobalRunQ(g)
-			if LinNatAtomicLoadI64(&gNetpollPollerParked) != 0 {
-				NatNetpollWake()
-			}
 			return
 		}
 		if let .Some(m) = mOpt {
+			if (*m).id == 0 {
+				// Worker 0 only runs gMainCoro; never park non-main coros in Worker 0's runnext.
+				// Under LIN_MAXPROCS=1, push directly to global RunQ so Worker 1 can run immediately.
+				if gNumRunQs > 1 && (*m).runqIdx >= 0 {
+					PushLocalRunQ((*m).runqIdx, g)
+				} else {
+					PushGlobalRunQ(g)
+				}
+				WakeIdleWorker()
+				return
+			}
 			if (*m).runqIdx >= 0 {
 				if preferRunnext {
 					let prevOpt = (*m).runnext
@@ -1245,8 +1275,10 @@ fun EnqueueCoroBatch(coros: **RtNatCoro, count: I64) {
 		var needWake: I64 = 0
 		let mOpt = gTlsCurWorker
 		var localIdx: I64 = -1
+		var isMainWorker = false
 		if let .Some(m) = mOpt {
 			localIdx = (*m).runqIdx
+			isMainWorker = (*m).id == 0
 		}
 		for i < count {
 			let g = *(coros + i)
@@ -1256,7 +1288,7 @@ fun EnqueueCoroBatch(coros: **RtNatCoro, count: I64) {
 				i += 1
 				continue
 			}
-			if i == 0 && localIdx >= 0 {
+			if i == 0 && localIdx >= 0 && !isMainWorker {
 				if let .Some(m) = mOpt {
 					let prevOpt = (*m).runnext
 					(*m).runnext = .Some(g)
@@ -1272,7 +1304,7 @@ fun EnqueueCoroBatch(coros: **RtNatCoro, count: I64) {
 					continue
 				}
 			}
-			if localIdx >= 0 {
+			if localIdx >= 0 && (!isMainWorker || gNumRunQs > 1) {
 				PushLocalRunQ(localIdx, g)
 			} else {
 				PushGlobalRunQ(g)

@@ -454,7 +454,7 @@ fun FindRunnableCoro(m: *RtNatWorker) -> ?*RtNatCoro {
 			(*m).runnext = .None
 			return .Some(rn)
 		}
-		if ((*m).schedSeq % 61) == 0 {
+		if (*m).schedSeq % 61 == 0 {
 			if let .Some(gg0) = PopGlobalRunQ(false) {
 				return .Some(gg0)
 			}
@@ -490,6 +490,124 @@ fun WorkerUnparkSelf(m: *RtNatWorker) {
 	unsafe {
 		if LinNatAtomicCasI64(&(*m).isParked, 1, 0) {
 			_ = SchedAtomicAddI64(&gParkedWorkers, -1)
+		}
+	}
+}
+
+@NoGC
+fun MainWorkerReleaseRunQ(m: *RtNatWorker) {
+	unsafe {
+		if let .Some(rn) = (*m).runnext {
+			(*m).runnext = .None
+			PushGlobalRunQ(rn)
+		}
+		if (*m).runqIdx >= 0 {
+			gTlsCurP = .None
+			let oldRq = ReleaseRunQ(m)
+			if oldRq >= 0 && SchedHasNonMainWork() {
+				EnsureWorkerForUnownedRunQ()
+			}
+		}
+	}
+}
+
+/// Dedicated scheduler loop for OS main thread Worker 0 (`id == 0`).
+///
+/// Because `gMainCoro` is pinned to Worker 0, Worker 0 must never execute spawned coroutines
+/// (which may block the OS thread inside `LinSchedEnterBlocking` / blocking syscalls and starve
+/// `gMainCoro`'s timer, channel, or netpoll wakeups). Whenever `gMainCoro` parks, Worker 0 hands
+/// off its `P` to background workers (`1..N`) and waits exclusively on `gMainReadyCoro` / timers.
+@NoGC
+fun WorkerLoopMain(m: *RtNatWorker) {
+	unsafe {
+		for true {
+			SchedFinalizePending(m)
+			if LinNatAtomicLoadI64(&(*m).preemptRequested) != 0 {
+				SchedClearWorkerPreempt(m)
+			}
+			LinNatStwPoll()
+			if (*m).skipMainOnce != 0 {
+				(*m).skipMainOnce = 0
+				MainWorkerReleaseRunQ(m)
+				if SchedHasNonMainWork() {
+					WakeIdleWorker()
+					NatOsYield()
+				}
+			}
+			if let .Some(mg) = PopMainReadyCoro() {
+				if (*m).runqIdx < 0 {
+					let rq = AcquireFreeRunQ((*m).id)
+					if rq >= 0 {
+						(*m).runqIdx = rq
+					}
+				}
+				SchedSyncTlsP(m)
+				(*m).curCoro = .Some(mg)
+				gTlsCurCoro = .Some(mg)
+				LinNatAtomicStoreI64(&(*m).schedSeq, (*m).schedSeq + 1)
+				LinNatAtomicStoreI64(&(*m).inCoro, 1)
+				LinNatAtomicStoreI64(&(*mg).status, CORO_RUNNING)
+				NatSetRecoverTop((*mg).recoverTop)
+				LinRtGcInhibitSet((*mg).gcInhibit)
+				RestoreCoroUserTls(mg)
+				LinNatCtxSwitch(&(*m).schedCtx as *U64, &(*mg).ctx as *U64)
+				continue
+			}
+			var timerRemNs = PollExpiredTimers()
+			if LinNatAtomicLoadI64(&gMainReadyFlag) != 0 {
+				continue
+			}
+			// Brief spin before handing off P / OS parking to keep main-coro channel/RPC latency minimal.
+			if LinNatAtomicLoadI64(&gStwRequested) == 0 && LinNatAtomicLoadI64(&gSchedShutdown) == 0 {
+				var sRound: I64 = 0
+				for sRound < 4 {
+					var pauseI: I64 = 0
+					for pauseI < 16 {
+						pauseI += 1
+					}
+					if LinNatAtomicLoadI64(&gMainReadyFlag) != 0 {
+						break
+					}
+					if LinNatAtomicLoadI64(&gStwRequested) != 0 || LinNatAtomicLoadI64(&gSchedShutdown) != 0 {
+						break
+					}
+					sRound += 1
+				}
+				if LinNatAtomicLoadI64(&gMainReadyFlag) != 0 {
+					continue
+				}
+			}
+			MainWorkerReleaseRunQ(m)
+			if LinNatAtomicLoadI64(&gNetpollActive) != 0 && LinNatAtomicLoadI64(&gNetpollPollerParked) == 0 {
+				WakeIdleWorker()
+			}
+			timerRemNs = PollExpiredTimers()
+			if LinNatAtomicLoadI64(&gMainReadyFlag) != 0 {
+				continue
+			}
+			var waitMs: I64 = 100
+			if timerRemNs == 0 {
+				continue
+			} else if timerRemNs > 0 {
+				waitMs = (timerRemNs + 999999) / 1000000
+				if waitMs < 1 {
+					waitMs = 1
+				}
+				if waitMs > 100 {
+					waitMs = 100
+				}
+			}
+			if let .Some(ev) = (*m).parkEvent {
+				LinNatAtomicStoreI64(&(*m).isParked, 1)
+				if LinNatAtomicLoadI64(&gMainReadyFlag) != 0 {
+					LinNatAtomicStoreI64(&(*m).isParked, 0)
+					continue
+				}
+				let parkTh = GcEnterWorkerParked()
+				NatOsEventWaitMs(ev, waitMs as U32)
+				GcExitWorkerParked(parkTh)
+				LinNatAtomicStoreI64(&(*m).isParked, 0)
+			}
 		}
 	}
 }
@@ -993,17 +1111,18 @@ fun EnsureSchedStarted() {
 		(*w0).curCoro = .Some(mg)
 		LinNatAtomicStoreI64(&(*w0).inCoro, 1)
 		gTlsCurWorker = .Some(w0)
+		let initWorkers = if nPs < 2 { 2 } else { nPs }
 		SchedSetWorker(0, .Some(w0))
-		LinNatAtomicStoreI64(&gTotalWorkers, nPs)
+		LinNatAtomicStoreI64(&gTotalWorkers, initWorkers)
 
 		var mi: I64 = 1
-		for mi < nPs {
+		for mi < initWorkers {
 			let wm = c_calloc(1 as CSize, SizeOf[RtNatWorker]() as CSize) as *RtNatWorker
 			if wm as I64 == 0 {
 				c_abort()
 			}
 			(*wm).id = mi
-			(*wm).runqIdx = mi
+			(*wm).runqIdx = if mi < nPs { mi } else { -1 }
 			(*wm).parkEvent = NatOsEventCreate(false, false)
 			SchedSetWorker(mi, .Some(wm))
 			let th = match NatOsSpawnSchedWorker(wm) {
@@ -1109,7 +1228,11 @@ pub fun LinNatCoroEntry() {
 		let g = match (*m).curCoro {
 			.Some(p) => p
 			.None => {
-				WorkerLoop(m)
+				if (*m).id == 0 {
+					WorkerLoopMain(m)
+				} else {
+					WorkerLoop(m)
+				}
 				return
 			}
 		}
