@@ -330,8 +330,8 @@ def NatLinker {
 			if !fn.isBodyLowered || fn.blocks.Len() == 0 {
 				continue
 			}
-			if fn.isExport || fn.isEntryMain || fn.isVarArg || fn.isNaked || fn.isNoReturn ||
-					fn.section != "" || fn.interruptVec != "" {
+			if fn.isExport || fn.abi != "" || fn.isEntryMain || fn.isVarArg || fn.isNaked ||
+					fn.isNoReturn || fn.section != "" || fn.interruptVec != "" {
 				continue
 			}
 			let isUserSym = !name.StartsWith("lin_") || name.StartsWith("lin_fn_") ||
@@ -1230,6 +1230,8 @@ def NatLinker {
 			fnCanGc,
 			fnIsSysV,
 			self.regPairRetFuncs.Has(fn.name),
+			self.IsSysV(),
+			self.importedFuncAbis,
 		)
 		self.EmitIrFuncWithPlan(fn, prog, plan, fnCanGc)
 	}
@@ -1270,6 +1272,7 @@ def NatLinker {
 		})
 
 		let fnIsSysV = self.AbiIsSysV(fn.abi)
+		let useSysVCAbiCallee = fnIsSysV && (fn.abi == "c" || fn.abi == "sysv64")
 		if !fn.isNaked {
 			// Prologue
 			self.assem.PushR(REG_RBP)
@@ -1299,9 +1302,11 @@ def NatLinker {
 				xsi += 1
 			}
 
-			// Store incoming arguments into their slots (Win64 vs System V AMD64)
+			// Store incoming arguments into their slots (Win64 vs System V AMD64 vs SysV C ABI)
 			// Must run BEFORE gcZeroOffs zeroing (EmitZeroMemReg uses XMM0 for >=32B slots).
-			if fnIsSysV {
+			if useSysVCAbiCallee {
+				self.EmitSysVCAbiPrologueParams(fn, prog, plan)
+			} else if fnIsSysV {
 				let sysvRegs = [REG_RDI, REG_RSI, REG_RDX, REG_RCX, REG_R8, REG_R9]
 				// Save XMM register float args first so EmitCopyMemRegs (>=32B aggregate params, which uses XMM0) cannot clobber them
 				var fPre = 0
@@ -3392,13 +3397,6 @@ def NatLinker {
 								self.assem.CallRel32("lin_gc_wb_chan")
 								self.assem.code.Patch32LE(pSkipChWb, self.assem.code.Len() - (pSkipChWb + 4))
 							}
-							let isRegPair = self.regPairRetFuncs.Has(fnSym)
-							let useSret = !isRegPair && NatIsSretType(rk, rsz)
-							let tmpSretOff = if useSret && d >= 0 {
-								plan.vregLocs[d].spillOff
-							} else {
-								plan.discardSretOff
-							}
 							var calleeAbi = ""
 							if prog.funcByName.Has(fnSym) {
 								let cfi = prog.funcByName.GetOr(fnSym, -1)
@@ -3409,6 +3407,18 @@ def NatLinker {
 								calleeAbi = self.importedFuncAbis.GetOr(fnSym, "")
 							}
 							let calleeIsSysV = self.AbiIsSysV(calleeAbi)
+							let useSysVCAbi = calleeIsSysV && (calleeAbi == "c" || calleeAbi == "sysv64")
+							let isRegPair = !useSysVCAbi && self.regPairRetFuncs.Has(fnSym)
+							let useSret = if useSysVCAbi {
+								X64ClassifySysVRet(prog, rk, rsz).isMemory
+							} else {
+								!isRegPair && NatIsSretType(rk, rsz)
+							}
+							let tmpSretOff = if useSret && d >= 0 {
+								plan.vregLocs[d].spillOff
+							} else {
+								plan.discardSretOff
+							}
 							let needCrossSave = !fnIsSysV && calleeIsSysV
 							var crossTotalSub = 0
 							var crossSaveOff = -1
@@ -3416,7 +3426,11 @@ def NatLinker {
 								self.assem.Vzeroupper()
 							}
 							if needCrossSave {
-								let outBytes = natcore.NatAlignUp(((if useSret { 1 } else { 0 }) + args.Len()) * 8, 16)
+								let outBytes = if useSysVCAbi {
+									X64ComputeSysVCallOutStackBytes(fn, prog, args, rk, rsz)
+								} else {
+									natcore.NatAlignUp(((if useSret { 1 } else { 0 }) + args.Len()) * 8, 16)
+								}
 								crossSaveOff = outBytes
 								crossTotalSub = outBytes + 176
 								self.assem.SubRI32(REG_RSP, crossTotalSub)
@@ -3428,16 +3442,20 @@ def NatLinker {
 									cxi += 1
 								}
 							}
-							self.PassCallArgsWithAbi(
-								plan,
-								args,
-								false,
-								useSret,
-								tmpSretOff,
-								-1,
-								calleeIsSysV,
-								crossSaveOff,
-							)
+							if useSysVCAbi {
+								self.PassSysVCAbiArgs(plan, prog, args, false, useSret, tmpSretOff, crossSaveOff, -1)
+							} else {
+								self.PassCallArgsWithAbi(
+									plan,
+									args,
+									false,
+									useSret,
+									tmpSretOff,
+									-1,
+									calleeIsSysV,
+									crossSaveOff,
+								)
+							}
 							self.assem.CallRel32(fnSym)
 							self.RecordCallSite(fn, prog, plan, funcIdx, pos, self.assem.code.Len())
 							if needCrossSave {
@@ -3464,6 +3482,8 @@ def NatLinker {
 										self.assem.StoreMem(REG_R11, 0, REG_RAX, 8)
 										self.assem.StoreMem(REG_R11, 8, REG_RDX, 8)
 									}
+								} else if useSysVCAbi {
+									self.ReceiveSysVCAbiReturn(plan, prog, d, rk, rsz, tmpSretOff)
 								} else {
 									self.ReceiveCallReturn(plan, d, rk, rsz, tmpSretOff)
 								}
@@ -3478,12 +3498,8 @@ def NatLinker {
 								self.StoreGprToVReg(plan, d, dReg)
 							}
 						} else {
-							let useSret = NatIsSretType(rk, rsz)
-							let tmpSretOff = if useSret && d >= 0 {
-								plan.vregLocs[d].spillOff
-							} else {
-								plan.discardSretOff
-							}
+							let isLocal = self.definedSyms.Has(sym) || self.preDefinedSyms.Has(sym) ||
+								self.HasFuncSym(sym)
 							var calleeAbi = ""
 							if prog.externBySym.Has(sym) {
 								let ei = prog.externBySym.GetOr(sym, -1)
@@ -3491,7 +3507,29 @@ def NatLinker {
 									calleeAbi = prog.externs[ei].abi
 								}
 							}
+							if isLocal {
+								var localCalleeAbi = ""
+								if let .Some(cf) = self.allFuncs.Get(sym) {
+									localCalleeAbi = cf.abi
+								} else if self.importedFuncAbis.Has(sym) {
+									localCalleeAbi = self.importedFuncAbis.GetOr(sym, "")
+								}
+								if localCalleeAbi != "" {
+									calleeAbi = localCalleeAbi
+								}
+							}
 							let calleeIsSysV = self.AbiIsSysV(calleeAbi)
+							let useSysVCAbi = calleeIsSysV && (!isLocal || calleeAbi == "c" || calleeAbi == "sysv64")
+							let useSret = if useSysVCAbi {
+								X64ClassifySysVRet(prog, rk, rsz).isMemory
+							} else {
+								NatIsSretType(rk, rsz)
+							}
+							let tmpSretOff = if useSret && d >= 0 {
+								plan.vregLocs[d].spillOff
+							} else {
+								plan.discardSretOff
+							}
 							let needCrossSave = !fnIsSysV && calleeIsSysV
 							var crossTotalSub = 0
 							var crossSaveOff = -1
@@ -3499,7 +3537,11 @@ def NatLinker {
 								self.assem.Vzeroupper()
 							}
 							if needCrossSave {
-								let outBytes = natcore.NatAlignUp(((if useSret { 1 } else { 0 }) + args.Len()) * 8, 16)
+								let outBytes = if useSysVCAbi {
+									X64ComputeSysVCallOutStackBytes(fn, prog, args, rk, rsz)
+								} else {
+									natcore.NatAlignUp(((if useSret { 1 } else { 0 }) + args.Len()) * 8, 16)
+								}
 								crossSaveOff = outBytes
 								crossTotalSub = outBytes + 176
 								self.assem.SubRI32(REG_RSP, crossTotalSub)
@@ -3511,16 +3553,20 @@ def NatLinker {
 									cxi += 1
 								}
 							}
-							self.PassCallArgsWithAbi(
-								plan,
-								args,
-								isVarArg,
-								useSret,
-								tmpSretOff,
-								-1,
-								calleeIsSysV,
-								crossSaveOff,
-							)
+							if useSysVCAbi {
+								self.PassSysVCAbiArgs(plan, prog, args, isVarArg, useSret, tmpSretOff, crossSaveOff, -1)
+							} else {
+								self.PassCallArgsWithAbi(
+									plan,
+									args,
+									isVarArg,
+									useSret,
+									tmpSretOff,
+									-1,
+									calleeIsSysV,
+									crossSaveOff,
+								)
+							}
 							let targetSym = self.RequireExtern(sym, lib)
 							if targetSym.StartsWith("__imp_") {
 								self.assem.CallRipInd(targetSym)
@@ -3539,12 +3585,21 @@ def NatLinker {
 								self.assem.AddRI32(REG_RSP, crossTotalSub)
 							}
 							if d >= 0 && !useSret {
-								self.ReceiveCallReturn(plan, d, rk, rsz, tmpSretOff)
+								if useSysVCAbi {
+									self.ReceiveSysVCAbiReturn(plan, prog, d, rk, rsz, tmpSretOff)
+								} else {
+									self.ReceiveCallReturn(plan, d, rk, rsz, tmpSretOff)
+								}
 							}
 						}
 					}
 					.CallIndirect(d, fv, args, rk, rsz, isCFunc) => {
-						let useSret = NatIsSretType(rk, rsz)
+						let useSysVCAbi = isCFunc && self.IsSysV()
+						let useSret = if useSysVCAbi {
+							X64ClassifySysVRet(prog, rk, rsz).isMemory
+						} else {
+							NatIsSretType(rk, rsz)
+						}
 						let tmpSretOff = if useSret && d >= 0 {
 							plan.vregLocs[d].spillOff
 						} else {
@@ -3560,9 +3615,13 @@ def NatLinker {
 							if wrapSyscall {
 								self.assem.CallRel32("lin_sched_enter_syscall_fast")
 							}
-							self.LoadVRegForced(plan, fv, REG_RAX)
-							self.assem.MovRR(REG_R11, REG_RAX)
-							self.PassCallArgs(plan, args, false, useSret, tmpSretOff, -1)
+							if useSysVCAbi {
+								self.PassSysVCAbiArgs(plan, prog, args, false, useSret, tmpSretOff, -1, fv)
+							} else {
+								self.LoadVRegForced(plan, fv, REG_RAX)
+								self.assem.MovRR(REG_R11, REG_RAX)
+								self.PassCallArgs(plan, args, false, useSret, tmpSretOff, -1)
+							}
 							self.assem.CallReg(REG_R11)
 							self.RecordCallSite(fn, prog, plan, funcIdx, pos, self.assem.code.Len())
 							if wrapSyscall {
@@ -3588,7 +3647,11 @@ def NatLinker {
 							self.RecordCallSite(fn, prog, plan, funcIdx, pos, self.assem.code.Len())
 						}
 						if d >= 0 && !useSret {
-							self.ReceiveCallReturn(plan, d, rk, rsz, tmpSretOff)
+							if useSysVCAbi {
+								self.ReceiveSysVCAbiReturn(plan, prog, d, rk, rsz, tmpSretOff)
+							} else {
+								self.ReceiveCallReturn(plan, d, rk, rsz, tmpSretOff)
+							}
 						}
 					}
 					.MakeClosure(d, fnSym, envR) => {
@@ -4060,6 +4123,12 @@ def NatLinker {
 								self.LoadVRegForced(plan, vr, REG_R10)
 								self.assem.EmitCopyMemRegs(REG_R11, REG_R10, fn.retSize)
 								self.assem.MovRR(REG_RAX, REG_R11)
+							} else if useSysVCAbiCallee &&
+									(match fn.retKind {
+									.Aggregate(_) => true
+									_ => false
+								}) {
+								self.EmitSysVCAbiReturnValue(fn, prog, plan, vr)
 							} else if plan.isRegPairRet {
 								let loc = plan.vregLocs[vr]
 								self.assem.LoadMem(REG_RAX, REG_RBP, loc.spillOff, 8, false)
