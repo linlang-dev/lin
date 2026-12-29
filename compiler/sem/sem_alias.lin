@@ -1,0 +1,1150 @@
+// Unified `alias` and same-package explicit `pub import mod.sub { A; B as C }` resolution.
+// Both forms lower into a single `AliasMeta` table covering Type, Trait, Func, GenFunc, Const, and GlobalVar.
+// Enforces:
+// 1. Same-package boundary for `pub import` (forbids cross-package re-exports).
+// 2. Module-level symbol targets only (forbids `Enum.Variant`, `Struct.Method`, `Struct.Field`).
+// 3. `[T]` type parameters and generic applications restricted to Type / Trait only (unapplied generic fun forwarding allowed).
+// 4. Cross-file / cross-submodule DFS cycle detection across mixed `alias` and `pub import` chains.
+// 5. No privilege escalation (non-`pub` cannot be exported as `pub`) and `@When(...)` guard compatibility.
+// 6. Full canonical identity erasure before IR / Trait coherence / `--hot-update`.
+
+import diag
+import std.strings
+import syntax
+import manifest
+
+/// Extracts normalized `@When(...)` condition clauses from file + declaration attributes.
+/// Returns `""` if unconditional; multiple clauses are joined with `" && "`.
+pub fun CollectEffectiveWhenCond(fileAttrs: List[syntax.AttrNode], declAttrs: List[syntax.AttrNode]) -> String {
+	let clauses: List[String] = []
+	let seen: Set[String] = []
+	for a in fileAttrs {
+		if a.modAlias == "" && a.name == "When" && a.args.Len() == 1 {
+			let s = WhenCondExprToStr(a.args[0].value)
+			if s != "" && !seen.Has(s) {
+				seen.Add(s)
+				clauses.Push(s)
+			}
+		}
+	}
+	for a in declAttrs {
+		if a.modAlias == "" && a.name == "When" && a.args.Len() == 1 {
+			let s = WhenCondExprToStr(a.args[0].value)
+			if s != "" && !seen.Has(s) {
+				seen.Add(s)
+				clauses.Push(s)
+			}
+		}
+	}
+	if clauses.Len() == 0 {
+		return ""
+	}
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < clauses.Len() {
+		if i > 0 {
+			sb.Append(" && ")
+		}
+		sb.Append(clauses[i])
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Splits top-level `" && "` conjuncts from a normalized `@When(...)` condition string.
+fun SplitWhenConjuncts(cond: String) -> List[String] {
+	let out: List[String] = []
+	if cond == "" {
+		return out
+	}
+	var start = 0
+	var depth = 0
+	var i = 0
+	let n = cond.Len()
+	for i < n {
+		let b = cond.ByteAt(i)
+		if b == b'(' {
+			depth += 1
+		} else if b == b')' && depth > 0 {
+			depth -= 1
+		} else if depth == 0 && i + 4 <= n && cond.Slice(i, i + 4) == " && " {
+			let part = StripOuterWhenParens(cond.Slice(start, i).Trim())
+			if part != "" {
+				out.Push(part)
+			}
+			i += 4
+			start = i
+			continue
+		}
+		i += 1
+	}
+	let tail = StripOuterWhenParens(cond.Slice(start, n).Trim())
+	if tail != "" {
+		out.Push(tail)
+	}
+	out
+}
+
+fun StripOuterWhenParens(s0: String) -> String {
+	var s = s0.Trim()
+	for s.Len() >= 2 && s.ByteAt(0) == b'(' && s.ByteAt(s.Len() - 1) == b')' {
+		var depth = 0
+		var wrapsAll = true
+		var i = 0
+		for i < s.Len() - 1 {
+			let b = s.ByteAt(i)
+			if b == b'(' {
+				depth += 1
+			} else if b == b')' {
+				depth -= 1
+				if depth == 0 {
+					wrapsAll = false
+					break
+				}
+			}
+			i += 1
+		}
+		if wrapsAll {
+			s = s.Slice(1, s.Len() - 1).Trim()
+		} else {
+			break
+		}
+	}
+	s
+}
+
+/// Returns true iff every `@When(...)` conjunct required by `targetCond` is also present in `reexpCond`.
+fun WhenCondCompatible(reexpCond: String, targetCond: String) -> Bool {
+	if targetCond == "" {
+		return true
+	}
+	if reexpCond == "" {
+		return false
+	}
+	let haveSet: Set[String] = []
+	for c in SplitWhenConjuncts(reexpCond) {
+		haveSet.Add(c)
+	}
+	for req in SplitWhenConjuncts(targetCond) {
+		if !haveSet.Has(req) {
+			return false
+		}
+	}
+	true
+}
+
+fun AliasMakeKey(modAlias: String, name: String) -> String {
+	if modAlias != "" {
+		modAlias + "." + name
+	} else {
+		name
+	}
+}
+
+fun AliasIsIdentChar(b: U8) -> Bool {
+	(b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'_'
+}
+
+/// Returns true iff `s` is a pure module/symbol path (`Ident` or `Ident.Ident...`) with no type constructors.
+fun AliasIsPurePath(s: String) -> Bool {
+	let n = s.Len()
+	if n == 0 {
+		return false
+	}
+	var segLen = 0
+	var i = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b == b'.' {
+			if segLen == 0 {
+				return false
+			}
+			segLen = 0
+		} else if AliasIsIdentChar(b) {
+			if segLen == 0 && b >= b'0' && b <= b'9' {
+				return false
+			}
+			segLen += 1
+		} else {
+			return false
+		}
+		i += 1
+	}
+	segLen > 0
+}
+
+fun AliasCountDots(s: String) -> I64 {
+	var c = 0
+	var i = 0
+	for i < s.Len() {
+		if s.ByteAt(i) == b'.' {
+			c += 1
+		}
+		i += 1
+	}
+	c
+}
+
+fun AliasIsBuiltinTypeName(s: String) -> Bool {
+	if IsPrimitiveBuiltinType(s) {
+		return true
+	}
+	s == "String" || s == "StringBuilder" || s == "List" || s == "Slice" || s == "Array" ||
+		s == "Map" || s == "Set" || s == "Option" || s == "Result" || s == "Channel" ||
+		s == "Sender" || s == "Receiver" || s == "Task" || s == "Mutex" || s == "Error" ||
+		s == "CVoid" || s == "CChar" || s == "CInt" || s == "CUInt" || s == "CLong" ||
+		s == "CULong" || s == "CSize" || s == "CSSize" || s == "CFunc" || s == "CStr" ||
+		s == "AtomicBool" || s == "AtomicI32" || s == "AtomicU32" || s == "AtomicI64" ||
+		s == "AtomicU64" || s == "AtomicPtr"
+}
+
+/// Checks if `name` is a known module alias imported/visible from `ownerMod`.
+fun AliasIsKnownMod(env: ^TypeEnv, ownerMod: String, name: String) -> Bool {
+	if name == "" {
+		return false
+	}
+	if env.moduleAliases.Has(name) || env.aliasToCanonMod.Has(name) {
+		return true
+	}
+	let ownerKey = if ownerMod != "" { ownerMod } else { "_root_" }
+	env.modImports.GetOr(ownerKey, []).Has(name)
+}
+
+/// Checks if `(modAlias, sym)` names a non-alias concrete symbol registered in Pass 1 (or a Func peeked in Pass 1).
+/// Returns ALIAS_KIND_* (0 if not found as a direct non-alias symbol).
+fun AliasProbeDirectKind(env: ^TypeEnv, modAlias: String, sym: String) -> I64 {
+	let qk = AliasMakeKey(modAlias, sym)
+	let mName = if modAlias != "" {
+		"mod_" + modAlias + "_" + sym
+	} else {
+		sym
+	}
+	if env.declIsGenFunc.Has(qk) || env.genericFuncs.Has(qk) {
+		return ALIAS_KIND_GEN_FUNC
+	}
+	if env.declIsFunc.Has(qk) || env.importedFuncs.Has(qk) || env.moduleFuncs.Has(qk) ||
+			(modAlias == "" && env.funcs.Has(sym)) {
+		return ALIAS_KIND_FUNC
+	}
+	if env.importedTraits.Has(qk) || env.traits.Has(mName) || env.genericTraits.Has(mName) ||
+			(modAlias == "" && (env.traits.Has(sym) || env.genericTraits.Has(sym))) {
+		return ALIAS_KIND_TRAIT
+	}
+	if env.importedTypes.Has(qk) || env.structs.Has(mName) || env.enums.Has(mName) ||
+			env.genericStructs.Has(mName) || env.genericEnums.Has(mName) ||
+			(modAlias == "" &&
+			(env.structs.Has(sym) || env.enums.Has(sym) || env.genericStructs.Has(sym) ||
+			env.genericEnums.Has(sym) || AliasIsBuiltinTypeName(sym))) {
+		return ALIAS_KIND_TYPE
+	}
+	if env.importedConsts.Has(qk) || env.moduleConsts.Has(qk) || (modAlias == "" && env.consts.Has(sym)) {
+		return ALIAS_KIND_CONST
+	}
+	if env.importedGlobalVars.Has(qk) || env.moduleGlobalVars.Has(qk) ||
+			(modAlias == "" && env.globalVars.Has(sym)) {
+		return ALIAS_KIND_GLOBAL
+	}
+	ALIAS_KIND_UNRESOLVED
+}
+
+fun AliasResolveTargetPair(
+	env: ^TypeEnv,
+	am: ^AliasMeta,
+	fileSelTargetMod: Map[String, String],
+	fileSelTargetSym: Map[String, String],
+) -> struct(Bool, String, String, String) {
+	if am.isPubImport {
+		let tCanon = env.CanonModAlias(am.targetMod)
+		return .(true, tCanon, am.targetSym, am.targetMod + "." + am.targetSym)
+	}
+	let raw = am.targetStr
+	if !AliasIsPurePath(raw) {
+		return .(false, "", "", raw)
+	}
+	let dots = AliasCountDots(raw)
+	if dots >= 2 {
+		return .(false, "__bad_member__", "", raw)
+	}
+	if dots == 1 {
+		let di = IndexOfByte(raw, 46)
+		let lhs = raw.Slice(0, di)
+		let rhs = raw.Slice(di + 1, raw.Len())
+		if !AliasIsKnownMod(env, am.modAlias, lhs) {
+			return .(false, "__bad_member__", "", raw)
+		}
+		let tCanon = env.CanonModAlias(lhs)
+		return .(true, tCanon, rhs, raw)
+	}
+	// Bare single identifier in `am.modAlias`: check local module first, else same-file private selective import
+	let localKey = AliasMakeKey(am.modAlias, raw)
+	if env.aliasByKey.Has(localKey) || AliasProbeDirectKind(env, am.modAlias, raw) != ALIAS_KIND_UNRESOLVED {
+		return .(true, am.modAlias, raw, raw)
+	}
+	let fsKey = am.sourceFile + "|" + raw
+	if fileSelTargetMod.Has(fsKey) {
+		let sm = fileSelTargetMod.GetOr(fsKey, "")
+		let ss = fileSelTargetSym.GetOr(fsKey, "")
+		return .(true, env.CanonModAlias(sm), ss, sm + "." + ss)
+	}
+	.(true, am.modAlias, raw, raw)
+}
+
+fun AliasRegisterNonFuncBinding(env: ^TypeEnv, am: ^AliasMeta, linkAliasOrder: List[String]) {
+	let fMod = am.modAlias
+	let qkey = AliasMakeKey(fMod, am.name)
+	let mName = if fMod != "" {
+		"mod_" + fMod + "_" + am.name
+	} else {
+		am.name
+	}
+	if am.kind == ALIAS_KIND_TYPE {
+		// If bare-path alias to a concrete struct/enum/importedType with 0 typeParams, also expose via importedTypes
+		// so positional constructors (`facade.Point(1, 2)`), enum variants (`facade.Color.Red`), and static methods work.
+		let targetTypeStr = if am.canonKey != "" && am.typeParams.Len() == 0 {
+			am.canonKey
+		} else {
+			am.targetStr
+		}
+		let tam = TypeAliasMeta{
+			name: am.name
+			modAlias: if am.canonKey != "" && am.typeParams.Len() == 0 {
+				""
+			} else {
+				fMod
+			}
+			vis: am.vis
+			attrs: am.attrs
+			typeParams: am.typeParams
+			targetStr: targetTypeStr
+			line: am.line
+		}
+		env.typeAliasOrder.Push(tam)
+		if fMod != "" {
+			env.moduleTypeAliases.Set(qkey, tam)
+			if am.vis == syntax.VIS_PUB {
+				env.importedTypeAliases.Set(qkey, tam)
+				if am.canonKey != "" && am.typeParams.Len() == 0 {
+					env.importedTypes.Set(qkey, am.canonKey)
+				}
+			} else if am.vis == syntax.VIS_INTERNAL {
+				env.importedTypeAliases.Set(qkey, tam)
+				env.internalImported.Add(qkey)
+				if am.canonKey != "" && am.typeParams.Len() == 0 {
+					env.importedTypes.Set(qkey, am.canonKey)
+				}
+			} else {
+				env.privateImported.Add(qkey)
+			}
+		} else {
+			env.typeAliases.Set(am.name, tam)
+			if am.canonKey != "" && am.typeParams.Len() == 0 {
+				env.selectiveTypes.Set(am.name, am.canonKey)
+			}
+		}
+	} else if am.kind == ALIAS_KIND_TRAIT {
+		let isParameterized = am.typeParams.Len() > 0 || IsGenericNamedType(am.targetStr)
+		if isParameterized {
+			let tam = TypeAliasMeta{
+				name: am.name
+				modAlias: fMod
+				vis: am.vis
+				attrs: am.attrs
+				typeParams: am.typeParams
+				targetStr: am.targetStr
+				line: am.line
+			}
+			if fMod != "" {
+				env.moduleTraitAliases.Set(qkey, tam)
+				if am.vis == syntax.VIS_PUB {
+					env.importedTraitAliases.Set(qkey, tam)
+				} else if am.vis == syntax.VIS_INTERNAL {
+					env.importedTraitAliases.Set(qkey, tam)
+					env.internalImported.Add(qkey)
+				} else {
+					env.privateImported.Add(qkey)
+				}
+			} else {
+				env.traitAliases.Set(am.name, tam)
+			}
+		} else {
+			let canonTr = am.canonKey
+			env.traitAliasCanon.Set(mName, canonTr)
+			if fMod != "" {
+				if env.traits.Has(canonTr) {
+					env.traits.Set(mName, env.traits.GetOr(canonTr, DummyTraitMeta()))
+				} else if env.genericTraits.Has(canonTr) {
+					env.genericTraits.Set(mName, env.genericTraits.GetOr(canonTr, DummyTraitMeta()))
+				}
+				if am.vis == syntax.VIS_PUB {
+					env.importedTraits.Set(qkey, canonTr)
+				} else if am.vis == syntax.VIS_INTERNAL {
+					env.importedTraits.Set(qkey, canonTr)
+					env.internalImported.Add(qkey)
+				} else {
+					env.privateImported.Add(qkey)
+				}
+			} else {
+				if env.traits.Has(canonTr) {
+					env.traits.Set(am.name, env.traits.GetOr(canonTr, DummyTraitMeta()))
+				} else if env.genericTraits.Has(canonTr) {
+					env.genericTraits.Set(am.name, env.genericTraits.GetOr(canonTr, DummyTraitMeta()))
+				}
+			}
+		}
+	} else if am.kind == ALIAS_KIND_CONST {
+		let srcKey = am.canonKey
+		let ct = if env.importedConsts.Has(srcKey) {
+			env.importedConsts.GetOr(srcKey, "I64")
+		} else if env.moduleConsts.Has(srcKey) {
+			env.moduleConsts.GetOr(srcKey, "I64")
+		} else {
+			env.consts.GetOr(srcKey, "I64")
+		}
+		if fMod != "" {
+			env.moduleConsts.Set(qkey, ct)
+			if am.vis == syntax.VIS_PUB {
+				env.importedConsts.Set(qkey, ct)
+			} else if am.vis == syntax.VIS_INTERNAL {
+				env.importedConsts.Set(qkey, ct)
+				env.internalImported.Add(qkey)
+			} else {
+				env.privateImported.Add(qkey)
+			}
+		} else {
+			env.consts.Set(am.name, ct)
+		}
+		if env.constExprs.Has(srcKey) {
+			env.constExprs.Set(qkey, env.constExprs.GetOr(srcKey, syntax.DummyExpr()))
+		}
+		env.constAliasOwnerMod.Set(qkey, am.canonMod)
+		if am.attrs.Len() > 0 {
+			env.constAttrs.Set(qkey, am.attrs)
+		} else if env.constAttrs.Has(srcKey) {
+			env.constAttrs.Set(qkey, env.constAttrs.GetOr(srcKey, []))
+		}
+	} else if am.kind == ALIAS_KIND_GLOBAL {
+		let srcKey = am.canonKey
+		let gt = if env.importedGlobalVars.Has(srcKey) {
+			env.importedGlobalVars.GetOr(srcKey, "I64")
+		} else if env.moduleGlobalVars.Has(srcKey) {
+			env.moduleGlobalVars.GetOr(srcKey, "I64")
+		} else {
+			env.globalVars.GetOr(srcKey, "I64")
+		}
+		let srcGvName = if am.canonMod != "" {
+			"mod_" + am.canonMod + "_" + am.canonSym
+		} else {
+			am.canonSym
+		}
+		let canonCSym = env.globalVarCNames.GetOr(srcGvName, "lin_g_" + srcGvName)
+		if fMod != "" {
+			env.moduleGlobalVars.Set(qkey, gt)
+			let dstGvName = "mod_" + fMod + "_" + am.name
+			env.globalVarCNames.Set(dstGvName, canonCSym)
+			if am.vis == syntax.VIS_PUB {
+				env.importedGlobalVars.Set(qkey, gt)
+			} else if am.vis == syntax.VIS_INTERNAL {
+				env.importedGlobalVars.Set(qkey, gt)
+				env.internalImported.Add(qkey)
+			} else {
+				env.privateImported.Add(qkey)
+			}
+			if env.safeGlobalVars.Has(srcKey) {
+				env.safeGlobalVars.Add(qkey)
+			}
+		} else {
+			env.globalVars.Set(am.name, gt)
+			env.globalVarCNames.Set(am.name, canonCSym)
+			env.selectiveGlobalVars.Set(am.name, srcGvName)
+			if env.safeGlobalVars.Has(srcKey) {
+				env.safeGlobalVars.Add(am.name)
+			}
+		}
+	}
+
+	// Propagate exported submodule bindings to any import link aliases pointing to `fMod`
+	if fMod != "" && am.vis >= syntax.VIS_INTERNAL {
+		for linkAlias in linkAliasOrder {
+			if env.aliasToCanonMod.GetOr(linkAlias, "") != fMod {
+				continue
+			}
+			let lkey = linkAlias + "." + am.name
+			if am.vis == syntax.VIS_INTERNAL {
+				env.internalImported.Add(lkey)
+			}
+			if am.kind == ALIAS_KIND_TYPE {
+				if env.importedTypeAliases.Has(qkey) {
+					env.importedTypeAliases.Set(lkey, env.importedTypeAliases.GetOr(qkey, DummyTypeAliasMeta()))
+				}
+				if env.importedTypes.Has(qkey) {
+					env.importedTypes.Set(lkey, env.importedTypes.GetOr(qkey, ""))
+				}
+			} else if am.kind == ALIAS_KIND_TRAIT {
+				if env.importedTraitAliases.Has(qkey) {
+					env.importedTraitAliases.Set(lkey, env.importedTraitAliases.GetOr(qkey, DummyTypeAliasMeta()))
+				}
+				if env.importedTraits.Has(qkey) {
+					env.importedTraits.Set(lkey, env.importedTraits.GetOr(qkey, ""))
+				}
+			} else if am.kind == ALIAS_KIND_CONST {
+				if env.importedConsts.Has(qkey) {
+					env.importedConsts.Set(lkey, env.importedConsts.GetOr(qkey, "I64"))
+				}
+				if env.constExprs.Has(qkey) {
+					env.constExprs.Set(lkey, env.constExprs.GetOr(qkey, syntax.DummyExpr()))
+				}
+				env.constAliasOwnerMod.Set(lkey, am.canonMod)
+			} else if am.kind == ALIAS_KIND_GLOBAL {
+				if env.importedGlobalVars.Has(qkey) {
+					env.importedGlobalVars.Set(lkey, env.importedGlobalVars.GetOr(qkey, "I64"))
+				}
+				let srcGvName = "mod_" + fMod + "_" + am.name
+				let dstGvName = "mod_" + linkAlias + "_" + am.name
+				if env.globalVarCNames.Has(srcGvName) {
+					env.globalVarCNames.Set(dstGvName, env.globalVarCNames.GetOr(srcGvName, "lin_g_" + dstGvName))
+				}
+				if env.safeGlobalVars.Has(qkey) {
+					env.safeGlobalVars.Add(lkey)
+				}
+			}
+		}
+	}
+}
+
+/// Pass 1.4: Validates all `alias` and `pub import` declarations uniformly:
+/// - Same-package check for `pub import`
+/// - Rejects non-module-level targets (`Enum.Variant`, `Struct.Method`, `Struct.Field`)
+/// - Rejects generic type-arg application on functions/consts
+/// - Runs cross-file/cross-submodule DFS cycle detection
+/// - Resolves AliasKind fixpoint, enforces no privilege escalation & `@When` compatibility
+/// - Registers Type / Trait / Const / GlobalVar aliases into `TypeEnv`
+fun ResolveAllAliasesPass1(
+	env: ^TypeEnv,
+	allFiles: List[syntax.FileNode],
+	linkAliasOrder: List[String],
+	activeModules: Set[String],
+	hostOS: String,
+	hostArch: String,
+	effMode: String,
+	bareMode: Bool,
+) {
+	if env.aliasOrder.Len() == 0 {
+		return
+	}
+
+	// Build file-local private selective import lookup so `import sub { Foo }; pub alias Bar = Foo` resolves cleanly
+	let fileSelTargetMod: Map[String, String] = [:]
+	let fileSelTargetSym: Map[String, String] = [:]
+	for f in allFiles {
+		if !MatchesFileWhenAttrsFull(
+				f.fileAttrs,
+				f.modAlias,
+				hostOS,
+				hostArch,
+				effMode,
+				bareMode,
+				env.buildParams,
+				env.usedBuildParams,
+				FilePkgFeatureSet(env.pkgFeatures, f.modAlias, f.pkgName),
+			) {
+			continue
+		}
+		for d in f.decls {
+			match *d {
+				.Import(_, impVis, impPath, aliasRaw, syms, symAliases) => {
+					if impVis != syntax.VIS_PRIVATE || syms.Len() == 0 {
+						continue
+					}
+					let impAl = if aliasRaw != "" {
+						aliasRaw
+					} else {
+						manifest.DefaultImportAlias(impPath)
+					}
+					var si = 0
+					for si < syms.Len() {
+						let lnm = if si < symAliases.Len() && symAliases[si] != "" {
+							symAliases[si]
+						} else {
+							syms[si]
+						}
+						let fsk = f.sourcePath + "|" + lnm
+						fileSelTargetMod.Set(fsk, impAl)
+						fileSelTargetSym.Set(fsk, syms[si])
+						si += 1
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+
+	// Step 1: Same-package check for `pub import` & structural validation for `alias`
+	for am in env.aliasOrder {
+		env.curModAlias = am.modAlias
+		env.curFile = am.sourceFile
+		env.curLine = am.line
+		if am.isPubImport {
+			let ownerKey = if am.modAlias != "" {
+				am.modAlias
+			} else {
+				"_root_"
+			}
+			let tCanon = env.CanonModAlias(am.targetMod)
+			let ownerPkg = env.pkgByMod.GetOr(ownerKey, "_root_")
+			let targetPkg = env.pkgByMod.GetOr(tCanon, "_root_")
+			let isCrossStd = (am.impPath.StartsWith("std.") || am.impPath.StartsWith("core.")) &&
+				ownerPkg != "std" && ownerPkg != "core"
+			if ownerPkg != targetPkg || isCrossStd {
+				env.AddError(
+					.SEM031,
+					"pub import is only allowed for submodules within the same package (cannot re-export \"" +
+						am.targetSym + #"" from ""# + am.impPath + "\")",
+				)
+				am.errored = true
+				continue
+			}
+			continue
+		}
+
+		// Non-pub-import `alias` / `type`: check compound/generic forms vs pure paths
+		if IsGenericNamedType(am.targetStr) {
+			let base = GenericBaseName(am.targetStr)
+			var bMod = am.modAlias
+			var bSym = base
+			if AliasCountDots(base) == 1 {
+				let di = IndexOfByte(base, 46)
+				let lhs = base.Slice(0, di)
+				let rhs = base.Slice(di + 1, base.Len())
+				if AliasIsKnownMod(env, am.modAlias, lhs) {
+					bMod = env.CanonModAlias(lhs)
+					bSym = rhs
+				}
+			}
+			let bKey = AliasMakeKey(bMod, bSym)
+			let bDirect = AliasProbeDirectKind(env, bMod, bSym)
+			if bDirect == ALIAS_KIND_FUNC || bDirect == ALIAS_KIND_GEN_FUNC ||
+					bDirect == ALIAS_KIND_CONST || bDirect == ALIAS_KIND_GLOBAL {
+				env.AddError(.SEM032, "cannot apply type arguments in alias \"" + am.name +
+					#"" to non-type/non-trait symbol ""# + base +
+					"\" (forward generic functions without '[...]' instead)")
+				am.errored = true
+			} else if bDirect == ALIAS_KIND_TRAIT {
+				am.kind = ALIAS_KIND_TRAIT
+				am.canonMod = bMod
+				am.canonSym = bSym
+				am.canonKey = bKey
+				AliasRegisterNonFuncBinding(env, am, linkAliasOrder)
+			} else if !env.aliasByKey.Has(bKey) {
+				am.kind = ALIAS_KIND_TYPE
+				AliasRegisterNonFuncBinding(env, am, linkAliasOrder)
+			}
+			continue
+		}
+
+		if !AliasIsPurePath(am.targetStr) {
+			// Compound type expression (`^T`, `?T`, `(A) -> B`, `dyn T`, `struct(...)`, etc.) -> locked to Type
+			am.kind = ALIAS_KIND_TYPE
+			AliasRegisterNonFuncBinding(env, am, linkAliasOrder)
+			continue
+		}
+
+		let .(okPath, tMod, _, disp) = AliasResolveTargetPair(env, am, fileSelTargetMod, fileSelTargetSym)
+		if !okPath && tMod == "__bad_member__" {
+			env.AddError(.SEM032, "alias target \"" + disp +
+				"\" must refer to a module-level symbol (enum variants, struct methods, and fields cannot be aliased)")
+			am.errored = true
+		}
+	}
+
+	// Step 2: Cross-file / cross-submodule DFS cycle detection across all AliasMeta bare-path chains
+	let color: Map[String, I64] = [:] // 0=unvisited, 1=visiting, 2=done
+	for am in env.aliasOrder {
+		if am.errored || am.kind != ALIAS_KIND_UNRESOLVED {
+			continue
+		}
+		let startKey = AliasMakeKey(am.modAlias, am.name)
+		if color.GetOr(startKey, 0) != 0 {
+			continue
+		}
+		let pathKeys: List[String] = []
+		let pathSet: Set[String] = []
+		var curKey = startKey
+		for curKey != "" {
+			let c = color.GetOr(curKey, 0)
+			if c == 2 {
+				break
+			}
+			if c == 1 || pathSet.Has(curKey) {
+				// Mark cycle members starting from `curKey`
+				var inCyc = false
+				for pk in pathKeys {
+					if pk == curKey {
+						inCyc = true
+					}
+					if inCyc && env.aliasByKey.Has(pk) {
+						let cam = env.aliasByKey.GetOr(pk, am)
+						if !cam.isCyclic {
+							cam.isCyclic = true
+							cam.errored = true
+							env.curModAlias = cam.modAlias
+							env.curFile = cam.sourceFile
+							env.curLine = cam.line
+							env.AddError(.SEM065, "cyclic alias \"" + cam.name + "\"")
+						}
+					}
+				}
+				break
+			}
+			color.Set(curKey, 1)
+			pathKeys.Push(curKey)
+			pathSet.Add(curKey)
+			if !env.aliasByKey.Has(curKey) {
+				break
+			}
+			let cam = env.aliasByKey.GetOr(curKey, am)
+			if cam.errored || cam.kind != ALIAS_KIND_UNRESOLVED {
+				break
+			}
+			let .(okP, nm, ns, _) = AliasResolveTargetPair(env, cam, fileSelTargetMod, fileSelTargetSym)
+			if !okP {
+				break
+			}
+			let nextK = AliasMakeKey(nm, ns)
+			if env.aliasByKey.Has(nextK) {
+				curKey = nextK
+			} else {
+				break
+			}
+		}
+		for pk in pathKeys {
+			color.Set(pk, 2)
+		}
+	}
+
+	// Step 3: Bounded fixpoint kind resolution + visibility & @When guard enforcement
+	var round = 0
+	var changed = true
+	for changed && round < 32 {
+		changed = false
+		round += 1
+		for am in env.aliasOrder {
+			if am.errored || am.isCyclic || am.kind != ALIAS_KIND_UNRESOLVED {
+				continue
+			}
+			env.curModAlias = am.modAlias
+			env.curFile = am.sourceFile
+			env.curLine = am.line
+
+			// Handle generic instantiation targeting another AliasMeta (e.g. `alias X = MyAlias[I64]`)
+			if !am.isPubImport && IsGenericNamedType(am.targetStr) {
+				let base = GenericBaseName(am.targetStr)
+				var bMod = am.modAlias
+				var bSym = base
+				if AliasCountDots(base) == 1 {
+					let di = IndexOfByte(base, 46)
+					let lhs = base.Slice(0, di)
+					let rhs = base.Slice(di + 1, base.Len())
+					if AliasIsKnownMod(env, am.modAlias, lhs) {
+						bMod = env.CanonModAlias(lhs)
+						bSym = rhs
+					}
+				}
+				let bKey = AliasMakeKey(bMod, bSym)
+				if env.aliasByKey.Has(bKey) {
+					let bam = env.aliasByKey.GetOr(bKey, am)
+					if bam.errored || bam.isCyclic {
+						am.errored = true
+						changed = true
+					} else if bam.kind != ALIAS_KIND_UNRESOLVED {
+						if bam.kind == ALIAS_KIND_FUNC || bam.kind == ALIAS_KIND_GEN_FUNC ||
+								bam.kind == ALIAS_KIND_CONST || bam.kind == ALIAS_KIND_GLOBAL {
+							env.AddError(.SEM032, "cannot apply type arguments in alias \"" + am.name +
+								#"" to non-type/non-trait symbol ""# + base + "\"")
+							am.errored = true
+						} else {
+							am.kind = bam.kind
+							AliasRegisterNonFuncBinding(env, am, linkAliasOrder)
+						}
+						changed = true
+					}
+				}
+				continue
+			}
+
+			let .(okP, tMod, tSym, dispTarget) = AliasResolveTargetPair(env, am, fileSelTargetMod, fileSelTargetSym)
+			if !okP {
+				continue
+			}
+			let tKey = AliasMakeKey(tMod, tSym)
+
+			// Check if target is itself another AliasMeta
+			if env.aliasByKey.Has(tKey) {
+				let tam = env.aliasByKey.GetOr(tKey, am)
+				if tam.errored || tam.isCyclic {
+					am.errored = true
+					changed = true
+					continue
+				}
+				if tam.kind == ALIAS_KIND_UNRESOLVED {
+					continue
+				}
+				// Visibility & privilege escalation check against hop `tam`
+				if tMod != am.modAlias && tam.vis == syntax.VIS_PRIVATE {
+					env.AddError(.SEM031, "cannot re-export or alias private symbol \"" + dispTarget + "\"")
+					am.errored = true
+					changed = true
+					continue
+				}
+				if tMod != am.modAlias && tam.vis == syntax.VIS_INTERNAL &&
+						!env.CanAccessVis(tMod, syntax.VIS_INTERNAL) {
+					env.AddError(.SEM031, "cannot access internal symbol \"" + dispTarget + "\" across packages")
+					am.errored = true
+					changed = true
+					continue
+				}
+				if am.vis == syntax.VIS_PUB && tam.vis < syntax.VIS_PUB {
+					env.AddError(
+						.SEM031,
+						"cannot publicly export non-public symbol \"" + dispTarget + #"" via alias ""# + am.name + "\"",
+					)
+					am.errored = true
+					changed = true
+					continue
+				}
+				if am.vis == syntax.VIS_INTERNAL && tam.vis == syntax.VIS_PRIVATE {
+					env.AddError(
+						.SEM031,
+						"cannot export private symbol \"" + dispTarget + #"" as internal via alias ""# + am.name + "\"",
+					)
+					am.errored = true
+					changed = true
+					continue
+				}
+				if (am.vis >= syntax.VIS_INTERNAL || am.isPubImport) && tam.whenCond != "" &&
+						!WhenCondCompatible(am.whenCond, tam.whenCond) {
+					env.AddError(.SEM065, "re-export \"" + am.name + #"" of @When-gated symbol ""# + dispTarget +
+						"\" requires a matching @When(...) guard (target requires: " +
+						tam.whenCond + ")")
+					am.errored = true
+					changed = true
+					continue
+				}
+				if am.typeParams.Len() > 0 && tam.kind != ALIAS_KIND_TYPE && tam.kind != ALIAS_KIND_TRAIT {
+					env.AddError(
+						.SEM032,
+						"type parameters on alias \"" + am.name + "\" are only allowed for types and traits",
+					)
+					am.errored = true
+					changed = true
+					continue
+				}
+				am.kind = tam.kind
+				am.canonMod = tam.canonMod
+				am.canonSym = tam.canonSym
+				am.canonKey = tam.canonKey
+				if am.kind != ALIAS_KIND_FUNC && am.kind != ALIAS_KIND_GEN_FUNC {
+					AliasRegisterNonFuncBinding(env, am, linkAliasOrder)
+				}
+				changed = true
+				continue
+			}
+
+			// Check gated target before direct lookup
+			if env.gatedSymbols.Has(tKey) {
+				let cond = env.gatedSymbols.GetOr(tKey, "")
+				env.AddError(.SEM065, "symbol \"" + dispTarget + "\" is unavailable on target " + hostArch + "-" +
+					hostOS + " (requires: " + cond + ")")
+				am.errored = true
+				changed = true
+				continue
+			}
+			if tMod != "" && env.gatedModules.Has(tMod) && !activeModules.Has(tMod) {
+				am.errored = true
+				changed = true
+				continue
+			}
+
+			// Direct concrete symbol lookup in `(tMod, tSym)`
+			let dKind = AliasProbeDirectKind(env, tMod, tSym)
+			if dKind != ALIAS_KIND_UNRESOLVED {
+				// Visibility & privilege escalation check
+				let hasVis = env.declVis.Has(tKey)
+				let tVis = if hasVis {
+					env.declVis.GetOr(tKey, syntax.VIS_PUB)
+				} else if env.privateImported.Has(tKey) {
+					syntax.VIS_PRIVATE
+				} else if env.internalImported.Has(tKey) {
+					syntax.VIS_INTERNAL
+				} else {
+					syntax.VIS_PUB
+				}
+				if tMod != am.modAlias && tVis == syntax.VIS_PRIVATE {
+					env.AddError(.SEM031, "cannot re-export or alias private symbol \"" + dispTarget + "\"")
+					am.errored = true
+					changed = true
+					continue
+				}
+				if tMod != am.modAlias && tVis == syntax.VIS_INTERNAL &&
+						!env.CanAccessVis(tMod, syntax.VIS_INTERNAL) {
+					env.AddError(.SEM031, "cannot access internal symbol \"" + dispTarget + "\" across packages")
+					am.errored = true
+					changed = true
+					continue
+				}
+				if am.vis == syntax.VIS_PUB && tVis < syntax.VIS_PUB {
+					env.AddError(
+						.SEM031,
+						"cannot publicly export non-public symbol \"" + dispTarget + #"" via alias ""# + am.name + "\"",
+					)
+					am.errored = true
+					changed = true
+					continue
+				}
+				if am.vis == syntax.VIS_INTERNAL && tVis == syntax.VIS_PRIVATE {
+					env.AddError(
+						.SEM031,
+						"cannot export private symbol \"" + dispTarget + #"" as internal via alias ""# + am.name + "\"",
+					)
+					am.errored = true
+					changed = true
+					continue
+				}
+				// @When guard compatibility check for re-exports
+				let tWhen = env.declWhenCond.GetOr(tKey, "")
+				if (am.vis >= syntax.VIS_INTERNAL || am.isPubImport) && tWhen != "" &&
+						!WhenCondCompatible(am.whenCond, tWhen) {
+					env.AddError(.SEM065, "re-export \"" + am.name + #"" of @When-gated symbol ""# + dispTarget +
+						"\" requires a matching @When(...) guard (target requires: " + tWhen + ")")
+					am.errored = true
+					changed = true
+					continue
+				}
+				if am.typeParams.Len() > 0 && dKind != ALIAS_KIND_TYPE && dKind != ALIAS_KIND_TRAIT {
+					env.AddError(
+						.SEM032,
+						"type parameters on alias \"" + am.name + "\" are only allowed for types and traits",
+					)
+					am.errored = true
+					changed = true
+					continue
+				}
+				am.kind = dKind
+				am.canonMod = tMod
+				am.canonSym = tSym
+				if dKind == ALIAS_KIND_TYPE {
+					if env.importedTypes.Has(tKey) {
+						am.canonKey = env.importedTypes.GetOr(tKey, tSym)
+					} else if tMod != "" {
+						am.canonKey = "mod_" + tMod + "_" + tSym
+					} else {
+						am.canonKey = tSym
+					}
+				} else if dKind == ALIAS_KIND_TRAIT {
+					if env.importedTraits.Has(tKey) {
+						am.canonKey = env.importedTraits.GetOr(tKey, tSym)
+					} else if tMod != "" {
+						am.canonKey = "mod_" + tMod + "_" + tSym
+					} else {
+						am.canonKey = tSym
+					}
+				} else {
+					am.canonKey = tKey
+				}
+				if am.kind != ALIAS_KIND_FUNC && am.kind != ALIAS_KIND_GEN_FUNC {
+					AliasRegisterNonFuncBinding(env, am, linkAliasOrder)
+				}
+				changed = true
+				continue
+			}
+
+			// Target private in another module (not registered in imported* maps)
+			if tMod != am.modAlias && env.privateImported.Has(tKey) {
+				env.AddError(.SEM031, "cannot re-export or alias private symbol \"" + dispTarget + "\"")
+				am.errored = true
+				changed = true
+			}
+		}
+	}
+
+	// Step 4: Finalize any remaining unresolved aliases (missing symbols or legacy bare type aliases)
+	for am in env.aliasOrder {
+		if am.errored || am.isCyclic || am.kind != ALIAS_KIND_UNRESOLVED {
+			continue
+		}
+		env.curModAlias = am.modAlias
+		env.curFile = am.sourceFile
+		env.curLine = am.line
+		if am.isPubImport {
+			env.AddError(.SEM032, "module " + am.targetMod + " has no symbol " + am.targetSym)
+			am.errored = true
+		} else if AliasCountDots(am.targetStr) == 1 {
+			let di = IndexOfByte(am.targetStr, 46)
+			let lhs = am.targetStr.Slice(0, di)
+			let rhs = am.targetStr.Slice(di + 1, am.targetStr.Len())
+			if AliasIsKnownMod(env, am.modAlias, lhs) {
+				env.AddError(.SEM032, "module " + lhs + " has no symbol " + rhs)
+				am.errored = true
+			} else {
+				am.kind = ALIAS_KIND_TYPE
+				AliasRegisterNonFuncBinding(env, am, linkAliasOrder)
+			}
+		} else {
+			// Fallback to type alias so forward/unresolved type names get normal type diagnostics
+			am.kind = ALIAS_KIND_TYPE
+			AliasRegisterNonFuncBinding(env, am, linkAliasOrder)
+		}
+	}
+	env.curModAlias = ""
+	env.curFile = ""
+	env.curLine = 0
+}
+
+/// Pass 2.4: After Pass 2 registers all concrete `FuncMeta` and `genericFuncs`, binds every
+/// `ALIAS_KIND_FUNC` and `ALIAS_KIND_GEN_FUNC` `AliasMeta` directly to its canonical target
+/// (zero wrapper generation, 100% canonical symbol identity in IR and `.lmod` linking).
+fun BindResolvedFuncAliasesPass2(env: ^TypeEnv, linkAliasOrder: List[String]) {
+	if env.aliasOrder.Len() == 0 {
+		return
+	}
+	for am in env.aliasOrder {
+		if am.errored || am.isCyclic {
+			continue
+		}
+		let fMod = am.modAlias
+		let qkey = AliasMakeKey(fMod, am.name)
+		if am.kind == ALIAS_KIND_FUNC {
+			let srcKey = am.canonKey
+			var found = false
+			var fm = DummyFuncMeta()
+			if env.importedFuncs.Has(srcKey) {
+				fm = env.importedFuncs.GetOr(srcKey, fm)
+				found = true
+			} else if env.moduleFuncs.Has(srcKey) {
+				fm = env.moduleFuncs.GetOr(srcKey, fm)
+				found = true
+			} else if am.canonMod == "" && env.funcs.Has(am.canonSym) {
+				fm = env.funcs.GetOr(am.canonSym, fm)
+				found = true
+			}
+			if !found {
+				continue
+			}
+			if fMod != "" {
+				env.moduleFuncs.Set(qkey, fm)
+				if am.vis == syntax.VIS_PUB {
+					env.importedFuncs.Set(qkey, fm)
+				} else if am.vis == syntax.VIS_INTERNAL {
+					env.importedFuncs.Set(qkey, fm)
+					env.internalImported.Add(qkey)
+				} else {
+					env.privateImported.Add(qkey)
+				}
+				if am.vis >= syntax.VIS_INTERNAL {
+					for linkAlias in linkAliasOrder {
+						if env.aliasToCanonMod.GetOr(linkAlias, "") == fMod {
+							let lkey = linkAlias + "." + am.name
+							env.importedFuncs.Set(lkey, fm)
+							if am.vis == syntax.VIS_INTERNAL {
+								env.internalImported.Add(lkey)
+							}
+						}
+					}
+				}
+			} else {
+				env.funcs.Set(am.name, fm)
+			}
+		} else if am.kind == ALIAS_KIND_GEN_FUNC {
+			let srcKey = am.canonKey
+			if !env.genericFuncs.Has(srcKey) {
+				continue
+			}
+			let gfn = env.genericFuncs.GetOr(srcKey, DummyFuncDecl())
+			let gfile = env.genericFuncFiles.GetOr(srcKey, "")
+			env.genericFuncs.Set(qkey, gfn)
+			env.genericFuncFiles.Set(qkey, gfile)
+			env.genericFuncCanonKey.Set(qkey, srcKey)
+			if fMod != "" {
+				if am.vis == syntax.VIS_INTERNAL {
+					env.internalImported.Add(qkey)
+				} else if am.vis == syntax.VIS_PRIVATE {
+					env.privateImported.Add(qkey)
+				}
+				if am.vis >= syntax.VIS_INTERNAL {
+					for linkAlias in linkAliasOrder {
+						if env.aliasToCanonMod.GetOr(linkAlias, "") == fMod {
+							let lkey = linkAlias + "." + am.name
+							env.genericFuncs.Set(lkey, gfn)
+							env.genericFuncFiles.Set(lkey, gfile)
+							env.genericFuncCanonKey.Set(lkey, srcKey)
+							if am.vis == syntax.VIS_INTERNAL {
+								env.internalImported.Add(lkey)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+/// Syncs inferred/qualified constant types onto `ALIAS_KIND_CONST` entries after Pass 1.75.
+fun SyncConstAliasTypes(env: ^TypeEnv, linkAliasOrder: List[String]) {
+	for am in env.aliasOrder {
+		if am.errored || am.isCyclic || am.kind != ALIAS_KIND_CONST {
+			continue
+		}
+		let srcKey = am.canonKey
+		let ct = if env.importedConsts.Has(srcKey) {
+			env.importedConsts.GetOr(srcKey, "I64")
+		} else if env.moduleConsts.Has(srcKey) {
+			env.moduleConsts.GetOr(srcKey, "I64")
+		} else {
+			env.consts.GetOr(srcKey, "I64")
+		}
+		let qkey = AliasMakeKey(am.modAlias, am.name)
+		if am.modAlias != "" {
+			env.moduleConsts.Set(qkey, ct)
+			if am.vis >= syntax.VIS_INTERNAL {
+				env.importedConsts.Set(qkey, ct)
+				for linkAlias in linkAliasOrder {
+					if env.aliasToCanonMod.GetOr(linkAlias, "") == am.modAlias {
+						env.importedConsts.Set(linkAlias + "." + am.name, ct)
+					}
+				}
+			}
+		} else {
+			env.consts.Set(am.name, ct)
+		}
+	}
+}
+
+/// Syncs inferred global variable types onto `ALIAS_KIND_GLOBAL` entries after Pass 3.
+fun SyncGlobalAliasTypes(env: ^TypeEnv, linkAliasOrder: List[String]) {
+	for am in env.aliasOrder {
+		if am.errored || am.isCyclic || am.kind != ALIAS_KIND_GLOBAL {
+			continue
+		}
+		let srcKey = am.canonKey
+		let gt = if env.importedGlobalVars.Has(srcKey) {
+			env.importedGlobalVars.GetOr(srcKey, "I64")
+		} else if env.moduleGlobalVars.Has(srcKey) {
+			env.moduleGlobalVars.GetOr(srcKey, "I64")
+		} else {
+			env.globalVars.GetOr(srcKey, "I64")
+		}
+		let qkey = AliasMakeKey(am.modAlias, am.name)
+		if am.modAlias != "" {
+			env.moduleGlobalVars.Set(qkey, gt)
+			if am.vis >= syntax.VIS_INTERNAL {
+				env.importedGlobalVars.Set(qkey, gt)
+				for linkAlias in linkAliasOrder {
+					if env.aliasToCanonMod.GetOr(linkAlias, "") == am.modAlias {
+						env.importedGlobalVars.Set(linkAlias + "." + am.name, gt)
+					}
+				}
+			}
+		} else {
+			env.globalVars.Set(am.name, gt)
+		}
+	}
+}
