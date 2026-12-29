@@ -34,8 +34,11 @@ fun AllocSpanStruct() -> *RtGcSpan {
 			(*sp).numPages = 0 as I32
 			(*sp).elemShift = 0 as I32
 			(*sp).inClassList = false
+			(*sp).inFreeList = false
+			(*sp).scavenged = false
 			(*sp).dirty = false
 			(*sp).inLargePool = false
+			(*sp).scavengedBytes = 0
 			(*sp).descMode = DESC_MODE_NOSCAN
 			(*sp).uniformPtrMask = 0 as U64
 			(*sp).uniformDesc = .None
@@ -68,7 +71,10 @@ fun RetireSpanStruct(sp: *RtGcSpan) {
 		(*sp).descCap = 0
 		LinNatAtomicStoreI64(&(*sp).isFreeSpan, 1)
 		(*sp).inClassList = false
+		(*sp).inFreeList = false
+		(*sp).scavenged = false
 		(*sp).inLargePool = false
+		(*sp).scavengedBytes = 0
 		(*sp).descMode = DESC_MODE_NOSCAN
 		(*sp).uniformPtrMask = 0 as U64
 		(*sp).uniformDesc = .None
@@ -146,7 +152,67 @@ fun SmallChunkUnlink(cn: *RtGcChunkNode) {
 }
 
 @NoGC
-fun ScavengeSmallChunks() {
+fun GcAddMappedBytesLocked(delta: I64) {
+	unsafe {
+		var next = gGcMappedBytes + delta
+		if next < 0 {
+			next = 0
+		}
+		LinNatAtomicStoreI64(&gGcMappedBytes, next)
+	}
+}
+
+@NoGC
+fun GcAddScavengedBytesLocked(delta: I64) {
+	unsafe {
+		var next = gGcScavengedBytes + delta
+		if next < 0 {
+			next = 0
+		}
+		LinNatAtomicStoreI64(&gGcScavengedBytes, next)
+	}
+}
+
+@NoGC
+fun ScavengeLargePoolSpansLocked(keepCommitted: I64) {
+	unsafe {
+		var committedLarge = gLargePoolFreePages * NAT_PAGE_SIZE - gLargePoolScavengedBytes
+		if committedLarge <= keepCommitted {
+			return
+		}
+		var b = NAT_LARGE_BUCKETS - 1
+		for b >= 0 && committedLarge > keepCommitted {
+			var spOpt = gLargeFreeBuckets[b]
+			for committedLarge > keepCommitted {
+				let sp = match spOpt {
+					.Some(p) => p
+					.None => break
+				}
+				let nxt = (*sp).classNext
+				let spanBytes = (*sp).numPages as I64 * NAT_PAGE_SIZE
+				if (*sp).scavengedBytes < spanBytes {
+					let freed = NatOsScavengeVm((*sp).base as *CVoid, spanBytes as CSize)
+					let delta = freed - (*sp).scavengedBytes
+					if delta > 0 {
+						(*sp).scavenged = true
+						(*sp).scavengedBytes = freed
+						gLargePoolScavengedBytes += delta
+						GcAddScavengedBytesLocked(delta)
+						if freed == spanBytes && NatOsScavengeZeroFills() {
+							(*sp).dirty = false
+						}
+						committedLarge -= delta
+					}
+				}
+				spOpt = nxt
+			}
+			b -= 1
+		}
+	}
+}
+
+@NoGC
+fun ScavengeHeapMemory() {
 	unsafe {
 		if LinNatAtomicLoadI64(&gGcSweepActive) != 0 {
 			return
@@ -156,53 +222,116 @@ fun ScavengeSmallChunks() {
 			RtUnlock(&gGcHeapLock)
 			return
 		}
-		var keepBytes = gGcLiveBytes as I64 / 2
-		if keepBytes < 8 * 1024 * 1024 {
-			keepBytes = 8 * 1024 * 1024
-		}
-		if gFreeSpanCount * NAT_PAGE_SIZE <= keepBytes {
-			RtUnlock(&gGcHeapLock)
-			return
-		}
-		var cnOpt = gChunkList
-		for gFreeSpanCount * NAT_PAGE_SIZE > keepBytes {
-			let cn = match cnOpt {
-				.Some(p) => p
-				.None => break
+		let live = gGcLiveBytes as I64
+		// 1. Unmap completely empty 64 KiB small chunks beyond chunk-retention headroom.
+		let keepChunkBytes = GcComputeScavengeKeepBytes(live, 8 * 1024 * 1024)
+		var totalSmallFreeBytes = (gFreeSpanCount + gScavengedFreeSpanCount) * NAT_PAGE_SIZE
+		if totalSmallFreeBytes > keepChunkBytes {
+			var cnOpt = gChunkList
+			for totalSmallFreeBytes > keepChunkBytes {
+				let cn = match cnOpt {
+					.Some(p) => p
+					.None => break
+				}
+				let nxt = (*cn).next
+				if (*cn).freePages == NAT_CHUNK_PAGES {
+					var i: I64 = 0
+					for i < NAT_CHUNK_PAGES {
+						if let .Some(sp) = (*cn).spans[i] {
+							FreeSpanUnlink(sp)
+						}
+						i += 1
+					}
+					RtLock(&gAllSpansLock, RANK_GC_ALL_SPANS)
+					i = 0
+					for i < NAT_CHUNK_PAGES {
+						if let .Some(sp) = (*cn).spans[i] {
+							AllSpansUnlinkLocked(sp)
+						}
+						i += 1
+					}
+					RtUnlock(&gAllSpansLock)
+					PageMapSetRange((*cn).base, NAT_CHUNK_PAGES, .None)
+					NatOsFreeVm((*cn).ptr, NAT_CHUNK_SIZE as CSize)
+					GcAddMappedBytesLocked(0 - NAT_CHUNK_SIZE)
+					i = 0
+					for i < NAT_CHUNK_PAGES {
+						if let .Some(sp) = (*cn).spans[i] {
+							RetireSpanStruct(sp)
+							(*cn).spans[i] = .None
+						}
+						i += 1
+					}
+					SmallChunkUnlink(cn)
+					c_free(cn as *CVoid)
+					totalSmallFreeBytes = (gFreeSpanCount + gScavengedFreeSpanCount) * NAT_PAGE_SIZE
+				}
+				cnOpt = nxt
 			}
-			let nxt = (*cn).next
-			if (*cn).freePages == NAT_CHUNK_PAGES {
-				var i: I64 = 0
-				for i < NAT_CHUNK_PAGES {
-					if let .Some(sp) = (*cn).spans[i] {
-						FreeSpanUnlink(sp)
-					}
-					i += 1
-				}
-				RtLock(&gAllSpansLock, RANK_GC_ALL_SPANS)
-				i = 0
-				for i < NAT_CHUNK_PAGES {
-					if let .Some(sp) = (*cn).spans[i] {
-						AllSpansUnlinkLocked(sp)
-					}
-					i += 1
-				}
-				RtUnlock(&gAllSpansLock)
-				PageMapSetRange((*cn).base, NAT_CHUNK_PAGES, .None)
-				NatOsFreeVm((*cn).ptr, NAT_CHUNK_SIZE as CSize)
-				i = 0
-				for i < NAT_CHUNK_PAGES {
-					if let .Some(sp) = (*cn).spans[i] {
-						RetireSpanStruct(sp)
-						(*cn).spans[i] = .None
-					}
-					i += 1
-				}
-				SmallChunkUnlink(cn)
-				c_free(cn as *CVoid)
-			}
-			cnOpt = nxt
 		}
+
+		// 2. Fine-grained physical page scavenging on remaining free small spans (even inside partially-used chunks).
+		let keepCommitted = GcComputeScavengeKeepBytes(live, 8 * 1024 * 1024)
+		if gFreeSpanCount * NAT_PAGE_SIZE > keepCommitted {
+			let osPg = NatOsPageSize()
+			if osPg <= NAT_PAGE_SIZE {
+				// 4 KiB OS pages (Windows, Linux x64/arm64/rv64): scavenge individual 8 KiB free spans.
+				for gFreeSpanCount * NAT_PAGE_SIZE > keepCommitted {
+					let sp = match gFreeSpans {
+						.Some(p) => p
+						.None => break
+					}
+					let freed = NatOsScavengeVm((*sp).base as *CVoid, NAT_PAGE_SIZE as CSize)
+					if freed <= 0 {
+						break
+					}
+					FreeSpanUnlinkKeepChunkCount(sp)
+					(*sp).scavenged = true
+					(*sp).scavengedBytes = freed
+					GcAddScavengedBytesLocked(freed)
+					ScavengedSpanPush(sp)
+				}
+			} else if osPg == NAT_PAGE_SIZE * 2 {
+				// 16 KiB OS pages (macOS ARM64, LoongArch64): only scavenge aligned pairs of free spans
+				// whose union is a full 16 KiB OS page wholly contained in gFreeSpans.
+				var cnOpt = gChunkList
+				for gFreeSpanCount * NAT_PAGE_SIZE > keepCommitted {
+					let cn = match cnOpt {
+						.Some(p) => p
+						.None => break
+					}
+					let nxt = (*cn).next
+					if (*cn).freePages >= 2 && ((*cn).base & osPg as U64 - 1 as U64) == 0 as U64 {
+						var pairIdx: I64 = 0
+						for pairIdx + 1 < NAT_CHUNK_PAGES && gFreeSpanCount * NAT_PAGE_SIZE > keepCommitted {
+							if let .Some(sp0) = (*cn).spans[pairIdx] {
+								if let .Some(sp1) = (*cn).spans[pairIdx + 1] {
+									if (*sp0).inFreeList && (*sp1).inFreeList {
+										let freed = NatOsScavengeVm((*sp0).base as *CVoid, osPg as CSize)
+										if freed == osPg {
+											FreeSpanUnlinkKeepChunkCount(sp0)
+											FreeSpanUnlinkKeepChunkCount(sp1)
+											(*sp0).scavenged = true
+											(*sp0).scavengedBytes = NAT_PAGE_SIZE
+											(*sp1).scavenged = true
+											(*sp1).scavengedBytes = NAT_PAGE_SIZE
+											GcAddScavengedBytesLocked(osPg)
+											ScavengedSpanPush(sp0)
+											ScavengedSpanPush(sp1)
+										}
+									}
+								}
+							}
+							pairIdx += 2
+						}
+					}
+					cnOpt = nxt
+				}
+			}
+		}
+
+		// 3. Fine-grained physical page scavenging on pooled large free spans.
+		ScavengeLargePoolSpansLocked(keepCommitted)
 		RtUnlock(&gGcHeapLock)
 	}
 }
@@ -325,6 +454,7 @@ fun LargePoolAllocPages(pages: I64) -> *RtGcSpan {
 						c_abort()
 					}
 				}
+				GcAddMappedBytesLocked(NAT_LARGE_CHUNK_SIZE)
 				let ch = c_calloc(1 as CSize, SizeOf[RtLargeChunk]() as CSize) as *RtLargeChunk
 				if ch as I64 == 0 {
 					OomAbort()
@@ -346,15 +476,34 @@ fun LargePoolAllocPages(pages: I64) -> *RtGcSpan {
 				(*sp).sizeClass = -1 as I32
 				(*sp).poolChunk = .Some(ch)
 				(*sp).dirty = false
+				(*sp).scavenged = false
+				(*sp).scavengedBytes = 0
 				LinNatAtomicStoreI64(&(*sp).isFreeSpan, 1)
 				PageMapSetRange(base0, NAT_LARGE_CHUNK_PAGES, .Some(sp))
 				sp
 			}
 		}
 		let cp = (*cand).numPages as I64
+		let wasScavenged = (*cand).scavenged
+		let oldScavBytes = (*cand).scavengedBytes
+		let needBytes = pages * NAT_PAGE_SIZE
+		if wasScavenged {
+			if !NatOsRecommitVm((*cand).base as *CVoid, needBytes as CSize) {
+				OomAbort()
+			}
+			if oldScavBytes > 0 {
+				gLargePoolScavengedBytes -= oldScavBytes
+				if gLargePoolScavengedBytes < 0 {
+					gLargePoolScavengedBytes = 0
+				}
+				GcAddScavengedBytesLocked(0 - oldScavBytes)
+			}
+			(*cand).scavenged = false
+			(*cand).scavengedBytes = 0
+		}
 		if cp > pages {
 			let remPages = cp - pages
-			let splitBase = (*cand).base + (pages * NAT_PAGE_SIZE) as U64
+			let splitBase = (*cand).base + needBytes as U64
 			let tail = AllocSpanStruct()
 			(*tail).base = splitBase
 			(*tail).limit = (*cand).limit
@@ -362,6 +511,22 @@ fun LargePoolAllocPages(pages: I64) -> *RtGcSpan {
 			(*tail).sizeClass = -1 as I32
 			(*tail).poolChunk = (*cand).poolChunk
 			(*tail).dirty = (*cand).dirty
+			if wasScavenged {
+				let remBytes = remPages * NAT_PAGE_SIZE
+				var tailScav = oldScavBytes - needBytes
+				if tailScav < 0 {
+					tailScav = 0
+				}
+				if tailScav > remBytes {
+					tailScav = remBytes
+				}
+				(*tail).scavenged = true
+				(*tail).scavengedBytes = tailScav
+				if tailScav > 0 {
+					gLargePoolScavengedBytes += tailScav
+					GcAddScavengedBytesLocked(tailScav)
+				}
+			}
 			LinNatAtomicStoreI64(&(*tail).isFreeSpan, 1)
 			PageMapSetRange(splitBase, remPages, .Some(tail))
 			LargePoolInsertFree(tail)
@@ -378,8 +543,10 @@ fun LargePoolFreeSpan(sp: *RtGcSpan) {
 		let ch = match (*sp).poolChunk {
 			.Some(p) => p
 			.None => {
+				let spanBytes = ((*sp).limit - (*sp).base) as I64
 				PageMapSetRange((*sp).base, (*sp).numPages as I64, .None)
-				NatOsFreeVm((*sp).base as *CVoid, ((*sp).limit - (*sp).base) as CSize)
+				NatOsFreeVm((*sp).base as *CVoid, spanBytes as CSize)
+				GcAddMappedBytesLocked(0 - spanBytes)
 				RetireSpanStruct(sp)
 				return
 			}
@@ -395,6 +562,8 @@ fun LargePoolFreeSpan(sp: *RtGcSpan) {
 		(*sp).allocBits[0] = 0 as U64
 		(*sp).markBits[0] = 0 as U64
 		(*sp).dirty = true
+		(*sp).scavenged = false
+		(*sp).scavengedBytes = 0
 		LinNatAtomicStoreI64(&(*sp).isFreeSpan, 1)
 
 		// Left-coalesce within the same pooled chunk
@@ -408,10 +577,16 @@ fun LargePoolFreeSpan(sp: *RtGcSpan) {
 					if sameChunk && (*left).limit == (*sp).base {
 						let lBase = (*left).base
 						let lPages = (*left).numPages as I64
+						let lScav = (*left).scavenged
+						let lScavBytes = (*left).scavengedBytes
 						LargePoolRemoveFree(left)
 						(*sp).base = lBase
 						(*sp).numPages = ((*sp).numPages as I64 + lPages) as I32
 						(*sp).dirty = true
+						if lScav {
+							(*sp).scavenged = true
+							(*sp).scavengedBytes += lScavBytes
+						}
 						PageMapSetRange(lBase, lPages, .Some(sp))
 						RetireSpanStruct(left)
 					}
@@ -430,10 +605,16 @@ fun LargePoolFreeSpan(sp: *RtGcSpan) {
 						let rBase = (*right).base
 						let rPages = (*right).numPages as I64
 						let rLimit = (*right).limit
+						let rScav = (*right).scavenged
+						let rScavBytes = (*right).scavengedBytes
 						LargePoolRemoveFree(right)
 						(*sp).limit = rLimit
 						(*sp).numPages = ((*sp).numPages as I64 + rPages) as I32
 						(*sp).dirty = true
+						if rScav {
+							(*sp).scavenged = true
+							(*sp).scavengedBytes += rScavBytes
+						}
 						PageMapSetRange(rBase, rPages, .Some(sp))
 						RetireSpanStruct(right)
 					}
@@ -441,14 +622,21 @@ fun LargePoolFreeSpan(sp: *RtGcSpan) {
 			}
 		}
 
-		var keepBytes = gGcLiveBytes as I64 / 2
-		if keepBytes < 8 * 1024 * 1024 {
-			keepBytes = 8 * 1024 * 1024
-		}
+		let keepBytes = GcComputeScavengeKeepBytes(gGcLiveBytes as I64, 8 * 1024 * 1024)
 		let curPages = (*sp).numPages as I64
 		if curPages == (*ch).totalPages && (gLargePoolFreePages + curPages) * NAT_PAGE_SIZE > keepBytes {
+			let sb = (*sp).scavengedBytes
+			if sb > 0 {
+				gLargePoolScavengedBytes -= sb
+				if gLargePoolScavengedBytes < 0 {
+					gLargePoolScavengedBytes = 0
+				}
+				GcAddScavengedBytesLocked(0 - sb)
+			}
+			let chunkBytes = (*ch).totalPages * NAT_PAGE_SIZE
 			PageMapSetRange((*ch).base, (*ch).totalPages, .None)
-			NatOsFreeVm((*ch).base as *CVoid, ((*ch).totalPages * NAT_PAGE_SIZE) as CSize)
+			NatOsFreeVm((*ch).base as *CVoid, chunkBytes as CSize)
+			GcAddMappedBytesLocked(0 - chunkBytes)
 			LargeChunkUnlink(ch)
 			c_free(ch as *CVoid)
 			RetireSpanStruct(sp)
@@ -468,6 +656,7 @@ fun RefillFreeSpans() {
 				return
 			}
 		}
+		GcAddMappedBytesLocked(NAT_CHUNK_SIZE)
 		let cn = c_calloc(1 as CSize, SizeOf[RtGcChunkNode]() as CSize) as *RtGcChunkNode
 		if cn as I64 == 0 {
 			OomAbort()
@@ -935,6 +1124,7 @@ fun GcAllocRaw(desc: *RtTypeDesc, payloadSize: CSize) -> *CVoid {
 						c_abort()
 					}
 				}
+				GcAddMappedBytesLocked(bytes)
 				sp = AllocSpanStruct()
 				(*sp).base = mem as U64
 				(*sp).limit = mem as U64 + bytes as U64
@@ -1563,6 +1753,11 @@ pub fun LinGcShutdown() {
 		gGcSweepInFlight = 0
 		gFreeSpans = .None
 		gFreeSpanCount = 0
+		gScavengedFreeSpans = .None
+		gScavengedFreeSpanCount = 0
+		gLargePoolScavengedBytes = 0
+		LinNatAtomicStoreI64(&gGcMappedBytes, 0)
+		LinNatAtomicStoreI64(&gGcScavengedBytes, 0)
 		gSpanStructFreeList = .None
 		var ci = 0
 		for ci < NAT_NUM_CLASSES * 2 {

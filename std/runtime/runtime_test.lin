@@ -1066,4 +1066,198 @@ fun TestRuntimeConcurrentSweepAndParallelMarkStress(t: ^testing.Test) {
 			t.Assert(wt.Join() > 5000)
 		}
 	}
+
+	@Extern("lin_gc_scavenged_bytes")
+	unsafe fun test_gc_scavenged_bytes() -> I64
+
+	@Extern("lin_gc_mapped_bytes")
+	unsafe fun test_gc_mapped_bytes() -> I64
+
+	@Extern("lin_gc_parse_memlimit")
+	unsafe fun test_gc_parse_memlimit(s: String) -> I64
+
+	@Test
+	fun TestRuntimeGcSpanScavengeAndReallocCorrectness(t: ^testing.Test) {
+		let prevLimit = SetMemoryLimit(4 * 1024 * 1024)
+		defer {
+			_ = SetMemoryLimit(prevLimit)
+			GcCollect()
+		}
+
+		// Interleave sparse live anchors with large bursts of short-lived small + pooled-large
+		// allocations so chunks remain partially occupied (forcing span-level scavenging rather
+		// than only whole-chunk unmapping).
+		let anchors: List[^PinItem] = []
+		let tempSmall: List[^PinItem] = []
+		let tempLarge: List[List[U8]] = []
+		var i: I64 = 0
+		for i < 80000 {
+			let item = box PinItem{ id: i; tag: i * 5 + 3 }
+			if i % 512 == 0 {
+				anchors.Push(item)
+			} else {
+				tempSmall.Push(item)
+			}
+			i += 1
+		}
+		var li: I64 = 0
+		for li < 96 {
+			let buf = List[U8].WithCapacity(32768)
+			unsafe {
+				buf.SetLen(32768)
+				buf[0] = (li & 255) as U8
+				buf[32767] = (li + 13 & 255) as U8
+			}
+			tempLarge.Push(buf)
+			li += 1
+		}
+
+		let mappedPeak = unsafe { test_gc_mapped_bytes() }
+		t.Assert(mappedPeak >= 4 * 1024 * 1024, "mapped GC bytes should reflect allocated spans")
+
+		// Drop temporary bursts while keeping anchors alive; tighten memory limit to force
+		// physical page scavenging of idle spans back to the OS.
+		tempSmall.Clear()
+		tempLarge.Clear()
+		_ = SetMemoryLimit(512 * 1024)
+		GcCollect()
+		GcCollect()
+
+		let scavAfterDrop = unsafe { test_gc_scavenged_bytes() }
+		t.Assert(scavAfterDrop > 0, "idle small/large free spans should be physically scavenged")
+
+		// Re-allocate across both small and pooled-large spans to force recommit/refault and verify
+		// zero-initialization and data integrity of both newly allocated objects and surviving anchors.
+		_ = SetMemoryLimit(prevLimit)
+		let reallocSmall: List[^PinItem] = []
+		i = 0
+		for i < 40000 {
+			reallocSmall.Push(box PinItem{ id: 900000 + i; tag: i * 7 + 1 })
+			i += 1
+		}
+		let reallocLarge: List[List[U8]] = []
+		li = 0
+		for li < 64 {
+			let buf = List[U8].WithCapacity(32768)
+			unsafe {
+				buf.SetLen(32768)
+				t.Equal(buf[0] as I64, 0, "recommitted large span start must be zeroed")
+				t.Equal(buf[16384] as I64, 0, "recommitted large span mid must be zeroed")
+				t.Equal(buf[32767] as I64, 0, "recommitted large span tail must be zeroed")
+				buf[0] = (li & 255) as U8
+				buf[32767] = (li + 29 & 255) as U8
+			}
+			reallocLarge.Push(buf)
+			li += 1
+		}
+
+		// Verify surviving anchors were untouched by scavenging adjacent free spans.
+		var ai: I64 = 0
+		for a in anchors {
+			let origIdx = ai * 512
+			t.Equal(a.id, origIdx)
+			t.Equal(a.tag, origIdx * 5 + 3)
+			ai += 1
+		}
+		t.Equal(reallocSmall[0].id, 900000)
+		t.Equal(reallocSmall[39999].id, 939999)
+		t.Equal(reallocLarge[63][0] as I64, 63)
+		t.Equal(reallocLarge[63][32767] as I64, 92)
+	}
+
+	@Test
+	fun TestRuntimeGcSetMemoryLimitPacingAndAntiThrash(t: ^testing.Test) {
+		let orig = SetMemoryLimit(-1)
+		t.Assert(orig > 0, "querying SetMemoryLimit(-1) should return current positive limit")
+		defer {
+			_ = SetMemoryLimit(orig)
+			GcCollect()
+		}
+
+		// 1. Query (-1) must not modify the current limit; setting returns previous limit.
+		let p1 = SetMemoryLimit(2 * 1024 * 1024)
+		t.Equal(p1, orig)
+		t.Equal(SetMemoryLimit(-1), 2 * 1024 * 1024)
+
+		GcCollect()
+		let stTight = ReadGcStats()
+		if stTight.liveBytes < 1024 * 1024 {
+			t.Assert(
+				stTight.thresholdBytes < 4 * 1024 * 1024,
+				"2 MiB soft limit should tighten GC threshold below default 4 MiB floor",
+			)
+		}
+
+		// 2. Allocating under tight soft limit triggers automatic GC cycles.
+		let cyclesBefore = stTight.gcCycles
+		var round: I64 = 0
+		for round < 64 {
+			let tmp = List[U8].WithCapacity(131072)
+			unsafe {
+				tmp.SetLen(131072)
+				tmp[0] = (round & 255) as U8
+			}
+			round += 1
+		}
+		let stAfterTight = ReadGcStats()
+		t.Assert(stAfterTight.gcCycles > cyclesBefore, "tight soft memory limit should drive GC cycles")
+
+		// 3. Anti-thrash guard: live set exceeding soft limit must still make forward progress
+		// without livelock and keep threshold strictly above liveBytes.
+		_ = SetMemoryLimit(1 * 1024 * 1024)
+		let heavyLive: List[List[U8]] = []
+		var hi: I64 = 0
+		for hi < 96 {
+			let b = List[U8].WithCapacity(65536)
+			unsafe {
+				b.SetLen(65536)
+				b[0] = (hi & 255) as U8
+			}
+			heavyLive.Push(b)
+			hi += 1
+		}
+		GcCollect()
+		let stOver = ReadGcStats()
+		t.Assert(stOver.thresholdBytes > stOver.liveBytes, "anti-thrash guard must keep next threshold > liveBytes")
+
+		// Allocate transient work while over the soft limit and verify clean completion.
+		var acc: I64 = 0
+		var wi: I64 = 0
+		for wi < 4000 {
+			let it = box PinItem{ id: wi; tag: wi + 1 }
+			acc += it.tag
+			wi += 1
+		}
+		t.Assert(acc > 0)
+		t.Equal(heavyLive.Len(), 96)
+		t.Equal(heavyLive[95][0] as I64, 95)
+
+		// 4. Disabling limit restores unlimited value.
+		let p2 = SetMemoryLimit(0x7FFFFFFFFFFFFFFF)
+		t.Equal(p2, 1 * 1024 * 1024)
+		t.Equal(SetMemoryLimit(-1), 0x7FFFFFFFFFFFFFFF)
+	}
+
+	@Test
+	fun TestRuntimeGcParseMemLimitFormats(t: ^testing.Test) {
+		unsafe {
+			t.Equal(test_gc_parse_memlimit("off"), 0x7FFFFFFFFFFFFFFF)
+			t.Equal(test_gc_parse_memlimit("OFF"), 0x7FFFFFFFFFFFFFFF)
+			t.Equal(test_gc_parse_memlimit("  unlimited "), 0x7FFFFFFFFFFFFFFF)
+			t.Equal(test_gc_parse_memlimit("1048576"), 1048576)
+			t.Equal(test_gc_parse_memlimit("512B"), 512)
+			t.Equal(test_gc_parse_memlimit("64K"), 65536)
+			t.Equal(test_gc_parse_memlimit("64KiB"), 65536)
+			t.Equal(test_gc_parse_memlimit("64kb"), 65536)
+			t.Equal(test_gc_parse_memlimit("32M"), 33554432)
+			t.Equal(test_gc_parse_memlimit("32MiB"), 33554432)
+			t.Equal(test_gc_parse_memlimit("2GiB"), 2147483648)
+			t.Equal(test_gc_parse_memlimit("1TiB"), 1099511627776)
+			t.Equal(test_gc_parse_memlimit("0"), 0)
+			t.Equal(test_gc_parse_memlimit(""), -1)
+			t.Equal(test_gc_parse_memlimit("-5MiB"), -1)
+			t.Equal(test_gc_parse_memlimit("abc"), -1)
+			t.Equal(test_gc_parse_memlimit("16XB"), -1)
+		}
+	}
 }

@@ -45,8 +45,10 @@ fun SweepSingleSpan(
 				if let .Some(_) = (*sp).poolChunk {
 					LargePoolFreeSpan(sp)
 				} else {
+					let spanBytes = ((*sp).limit - (*sp).base) as I64
 					PageMapSetRange((*sp).base, (*sp).numPages as I64, .None)
-					NatOsFreeVm((*sp).base as *CVoid, ((*sp).limit - (*sp).base) as CSize)
+					NatOsFreeVm((*sp).base as *CVoid, spanBytes as CSize)
+					GcAddMappedBytesLocked(0 - spanBytes)
 					RetireSpanStruct(sp)
 				}
 				RtUnlock(&gGcHeapLock)
@@ -216,11 +218,16 @@ fun SweepBatch(maxSpans: I64) -> I64 {
 				let sweptCount = gGcSweptLiveCount
 				gGcLiveBytes = (sweptBytes + gGcNewAllocBytes) as CSize
 				gGcLiveCount = (sweptCount + gGcNewAllocCount) as CSize
-				let pausePct = LinNatAtomicLoadI64(&gGcPausePct)
-				var nt = sweptBytes * pausePct / 100
-				if nt < 4 * 1024 * 1024 {
-					nt = 4 * 1024 * 1024
+				if LinNatAtomicLoadI64(&gGcMemLimit) < GC_MEMLIMIT_UNLIMITED {
+					let nowNs = LinOsNowNanos()
+					let cycDur = if gGcCycleStartNs > 0 && nowNs > gGcCycleStartNs {
+						nowNs - gGcCycleStartNs
+					} else {
+						gGcSweepPauseNs
+					}
+					GcRecordCycleCpuTiming(cycDur, nowNs)
 				}
+				let nt = GcComputeNextThreshold(sweptBytes)
 				gGcThreshold = nt as CSize
 				LinNatAtomicStoreI64(&gGcSweepActive, 0)
 				finishedSweep = true
@@ -234,7 +241,7 @@ fun SweepBatch(maxSpans: I64) -> I64 {
 			}
 			RtUnlock(&gGcHeapLock)
 			if finishedSweep {
-				ScavengeSmallChunks()
+				ScavengeHeapMemory()
 			}
 			if shouldTrace {
 				let pauseMs = pauseNs as F64 / 1000000.0
@@ -273,11 +280,16 @@ fun SweepBatch(maxSpans: I64) -> I64 {
 			let sweptCount = gGcSweptLiveCount
 			gGcLiveBytes = (sweptBytes + gGcNewAllocBytes) as CSize
 			gGcLiveCount = (sweptCount + gGcNewAllocCount) as CSize
-			let pausePct = LinNatAtomicLoadI64(&gGcPausePct)
-			var nt = sweptBytes * pausePct / 100
-			if nt < 4 * 1024 * 1024 {
-				nt = 4 * 1024 * 1024
+			if LinNatAtomicLoadI64(&gGcMemLimit) < GC_MEMLIMIT_UNLIMITED {
+				let nowNs = LinOsNowNanos()
+				let cycDur = if gGcCycleStartNs > 0 && nowNs > gGcCycleStartNs {
+					nowNs - gGcCycleStartNs
+				} else {
+					gGcSweepPauseNs
+				}
+				GcRecordCycleCpuTiming(cycDur, nowNs)
 			}
+			let nt = GcComputeNextThreshold(sweptBytes)
 			gGcThreshold = nt as CSize
 			LinNatAtomicStoreI64(&gGcSweepActive, 0)
 			finishedSweep = true
@@ -291,7 +303,7 @@ fun SweepBatch(maxSpans: I64) -> I64 {
 		}
 		RtUnlock(&gGcHeapLock)
 		if finishedSweep {
-			ScavengeSmallChunks()
+			ScavengeHeapMemory()
 		}
 		if shouldTrace {
 			let pauseMs = pauseNs as F64 / 1000000.0
@@ -821,6 +833,9 @@ fun TriggerConcurrentGc() {
 		}
 		// Ensure previous cycle's concurrent sweep is fully done before STW#1.
 		SweepFinishAll()
+		if LinNatAtomicLoadI64(&gGcMemLimit) < GC_MEMLIMIT_UNLIMITED {
+			gGcCycleStartNs = LinOsNowNanos()
+		}
 		if !EnsureBgGcWorker() {
 			LinNatGcCaptureAndCollect(CFunc.Of(StwSyncCollectCb))
 			SweepFinishAll()
@@ -861,6 +876,9 @@ pub fun LinGcCollect() {
 			}
 		}
 		SweepFinishAll()
+		if LinNatAtomicLoadI64(&gGcMemLimit) < GC_MEMLIMIT_UNLIMITED {
+			gGcCycleStartNs = LinOsNowNanos()
+		}
 		LinNatGcCaptureAndCollect(CFunc.Of(StwSyncCollectCb))
 		// Synchronous collect finishes sweeping before returning so callers immediately see
 		// reclaimed memory and updated ReadGcStats().
@@ -898,12 +916,31 @@ pub fun LinGcSetPause(pct: I64) {
 		LinNatAtomicStoreI64(&gGcPausePct, p)
 		if LinNatAtomicLoadI64(&gGcPhase) == GC_IDLE {
 			let curLive = LinNatAtomicLoadI64(&gGcLiveBytes as *I64)
-			var nextThr = curLive * p / 100
-			if nextThr < 4 * 1024 * 1024 {
-				nextThr = 4 * 1024 * 1024
-			}
+			let nextThr = GcComputeNextThreshold(curLive)
 			LinNatAtomicStoreI64(&gGcThreshold as *I64, nextThr)
 		}
+	}
+}
+
+@NoGC
+@Export("lin_gc_set_memory_limit")
+pub fun LinGcSetMemoryLimit(limit: I64) -> I64 {
+	unsafe {
+		GcEnsureMemLimitEnvInit()
+		let prev = LinNatAtomicLoadI64(&gGcMemLimit)
+		if limit < 0 {
+			return prev
+		}
+		LinNatAtomicStoreI64(&gGcMemLimit, limit)
+		if LinNatAtomicLoadI64(&gGcPhase) == GC_IDLE {
+			let curLive = LinNatAtomicLoadI64(&gGcLiveBytes as *I64)
+			let nextThr = GcComputeNextThreshold(curLive)
+			LinNatAtomicStoreI64(&gGcThreshold as *I64, nextThr)
+		}
+		if limit < prev && limit < GC_MEMLIMIT_UNLIMITED {
+			ScavengeHeapMemory()
+		}
+		prev
 	}
 }
 
