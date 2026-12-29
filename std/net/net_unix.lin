@@ -126,7 +126,23 @@ fun UnixSetNoSigPipe(fd: I64) {
 			&on as *ffi.CVoid,
 			SizeOf[ffi.CInt]() as U32,
 		)
+	} else if BuildTarget.OS == .FreeBSD {
+		var on = 1 as ffi.CInt
+		// SOL_SOCKET = 0xFFFF, SO_NOSIGPIPE = 0x0800
+		_ = unsafe unix_setsockopt(
+			fd as ffi.CInt,
+			0xFFFF as ffi.CInt,
+			0x0800 as ffi.CInt,
+			&on as *ffi.CVoid,
+			SizeOf[ffi.CInt]() as U32,
+		)
 	}
+}
+
+@ReprC
+struct UnixIovec {
+	iovBase: *ffi.CVoid
+	iovLen: ffi.CSize
 }
 
 fun UnixIsWouldBlock(err: I64) -> Bool {
@@ -1122,9 +1138,151 @@ fun UnixDontWaitFlag() -> ffi.CInt {
 	) -> I64 {
 		LinuxUdpRecvBatchImpl(h, pd, ptrs, caps, outLens, .Some(outSas), count, timeoutNs, waitFirst)
 	}
+
+	fun UnixWritevLoop(h: I64, p: *ffi.CVoid, iovs: *UnixIovec, count: I64, timeoutNs: I64) -> I64 {
+		if count == 1 {
+			return RawSend(h, .Some(p), unsafe iovs[0].iovBase as *U8, unsafe iovs[0].iovLen as I64, timeoutNs)
+		}
+		var mmsg = LinuxMMsgHdr{
+			msgHdr: LinuxMsgHdr{
+				msgName: .None
+				msgNameLen: 0u32
+				pad0: 0u32
+				msgIov: unsafe iovs as *LinuxIovec
+				msgIovLen: count as ffi.CSize
+				msgControl: .None
+				msgControlLen: 0 as ffi.CSize
+				msgFlags: 0 as ffi.CInt
+				pad1: 0 as ffi.CInt
+			}
+			msgLen: 0u32
+			pad: 0u32
+		}
+		let flags = ((UnixSendFlags() as I64) | (UnixDontWaitFlag() as I64)) as ffi.CInt
+		// Fast path: non-blocking gather send via sendmmsg(vlen=1, MSG_NOSIGNAL|MSG_DONTWAIT).
+		for true {
+			mmsg.msgLen = 0u32
+			var err0: I64 = 0
+			let r0 = unsafe LinuxSendMMsgWithErrno(h as ffi.CInt, &mmsg as *ffi.CVoid, 1u32, flags, &err0)
+			if r0 > 0 {
+				return mmsg.msgLen as I64
+			}
+			if r0 == 0 {
+				return 0
+			}
+			if err0 == 4 { // EINTR: retry immediately
+				continue
+			}
+			if err0 == 38 { // ENOSYS fallback
+				return RawSend(h, .Some(p), unsafe iovs[0].iovBase as *U8, unsafe iovs[0].iovLen as I64, timeoutNs)
+			}
+			if !UnixIsWouldBlock(err0) {
+				return UnixMapErrnoCode(err0)
+			}
+			break
+		}
+		let startNs = if timeoutNs > 0 { time.NowNanos() } else { 0 }
+		for true {
+			unsafe unix_netpoll_arm(p, 1)
+			mmsg.msgLen = 0u32
+			var err: I64 = 0
+			let r = unsafe LinuxSendMMsgWithErrno(h as ffi.CInt, &mmsg as *ffi.CVoid, 1u32, flags, &err)
+			if r > 0 {
+				return mmsg.msgLen as I64
+			}
+			if r == 0 {
+				return 0
+			}
+			if err == 4 { // EINTR: retry immediately without parking on edge-triggered netpoller
+				continue
+			}
+			if !UnixIsWouldBlock(err) {
+				return UnixMapErrnoCode(err)
+			}
+			var remNs: I64 = 0
+			if timeoutNs > 0 {
+				let elapsed = time.NowNanos() - startNs
+				if elapsed >= timeoutNs {
+					return -2
+				}
+				remNs = timeoutNs - elapsed
+			}
+			let wr = unsafe unix_netpoll_wait(p, 1, remNs)
+			if wr == 1 {
+				return -2
+			}
+			if wr != 0 {
+				return -1
+			}
+		}
+		-1
+	}
 }
 
 @When(BuildTarget.OS != .Linux && BuildTarget.OS != .Android && BuildTarget.OS != .Ohos) {
+	@Extern("writev", lib: "c")
+	fun unix_writev(fd: ffi.CInt, iov: *UnixIovec, iovcnt: ffi.CInt) -> ffi.CSSize
+
+	@NoGC
+	fun UnixWritevWithErrno(fd: ffi.CInt, iov: *UnixIovec, iovcnt: ffi.CInt, outErr: *I64) -> I64 {
+		unsafe {
+			let r = unix_writev(fd, iov, iovcnt) as I64
+			if r < 0 {
+				*outErr = *unix_errno_loc() as I64
+			}
+			r
+		}
+	}
+
+	fun UnixWritevLoop(h: I64, p: *ffi.CVoid, iovs: *UnixIovec, count: I64, timeoutNs: I64) -> I64 {
+		// Fast path: non-blocking writev without arming WaitSlot or reading clock.
+		for true {
+			var err0: I64 = 0
+			let r0 = unsafe UnixWritevWithErrno(h as ffi.CInt, iovs, count as ffi.CInt, &err0)
+			if r0 >= 0 {
+				return r0
+			}
+			if err0 == 4 { // EINTR: retry immediately
+				continue
+			}
+			if !UnixIsWouldBlock(err0) {
+				return UnixMapErrnoCode(err0)
+			}
+			break
+		}
+		let startNs = if timeoutNs > 0 { time.NowNanos() } else { 0 }
+		for true {
+			unsafe unix_netpoll_arm(p, 1)
+			var err: I64 = 0
+			let r = unsafe UnixWritevWithErrno(h as ffi.CInt, iovs, count as ffi.CInt, &err)
+			if r >= 0 {
+				return r
+			}
+			if err == 4 { // EINTR: retry immediately without parking on edge-triggered netpoller
+				continue
+			}
+			if !UnixIsWouldBlock(err) {
+				return UnixMapErrnoCode(err)
+			}
+			var remNs: I64 = 0
+			if timeoutNs > 0 {
+				let elapsed = time.NowNanos() - startNs
+				if elapsed >= timeoutNs {
+					return -2
+				}
+				remNs = timeoutNs - elapsed
+			}
+			let wr = unsafe unix_netpoll_wait(p, 1, remNs)
+			if wr == 1 {
+				return -2
+			}
+			if wr != 0 {
+				return -1
+			}
+		}
+		-1
+	}
+
 	fun RawUdpSupportsBatchSyscall() -> Bool {
 		false
 	}
@@ -1343,6 +1501,55 @@ fun UnixDontWaitFlag() -> ffi.CInt {
 			recvd += 1
 		}
 		recvd
+	}
+}
+
+fun RawTcpWriteVectored(
+	h: I64,
+	pd: ?*ffi.CVoid,
+	bufs: Slice[Slice[U8]],
+	startIdx: I64,
+	firstOff: I64,
+	timeoutNs: I64,
+) -> I64 {
+	let p = match pd {
+		.Some(v) => v
+		.None => return -1
+	}
+	let nBufs = bufs.Len()
+	if startIdx < 0 || startIdx >= nBufs {
+		return 0
+	}
+	fixed (bufs) {
+		var iovs: Array[UnixIovec, 16] = Array.Zero()
+		var iovCount: I64 = 0
+		var totalBudget: I64 = 0
+		var scan = startIdx
+		var curOff = firstOff
+		for scan < nBufs && iovCount < TCP_WRITEV_MAX_IOVS {
+			let slen = bufs[scan].Len()
+			if slen > curOff {
+				let avail = slen - curOff
+				let remBudget = NET_I32_MAX - totalBudget
+				if remBudget <= 0 {
+					break
+				}
+				let take = if avail > remBudget { remBudget } else { avail }
+				iovs[iovCount] = UnixIovec{
+					iovBase: unsafe (bufs[scan].AsPtr() + curOff) as *ffi.CVoid
+					iovLen: take as ffi.CSize
+				}
+				iovCount += 1
+				totalBudget += take
+			}
+			curOff = 0
+			scan += 1
+		}
+		if iovCount == 0 {
+			0
+		} else {
+			UnixWritevLoop(h, p, unsafe iovs.AsPtr(), iovCount, timeoutNs)
+		}
 	}
 }
 

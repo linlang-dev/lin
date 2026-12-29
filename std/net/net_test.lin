@@ -4,6 +4,7 @@ import core.ffi
 import std.bytes
 import std.fs
 import std.io
+import std.runtime
 import std.testing
 import std.time
 
@@ -2094,4 +2095,336 @@ fun TestTcpSpliceToProxyAndPartialLimit(t: ^testing.Test) {
 	t.Equal(proxyTask2.Join(), total2)
 	t.Equal(backTask2.Join(), total2)
 	cli2.Close()
+}
+
+@Test
+fun TestTcpWriteVectoredEdgeCasesAndMultiBatch(t: ^testing.Test) {
+	var ln = t.AssertOk(TcpListener.Listen(SocketAddr.New(IpAddr.LocalhostV4(), 0u16)))
+	defer {
+		ln.Close()
+	}
+	let addr = t.AssertOk(ln.LocalAddr())
+
+	// Build 24 non-empty chunks interspersed with empty slices to exercise >16 iov batching and empty skipping.
+	let expected = List[U8].New()
+	let chunkOwners: List[List[U8]] = []
+	let bufs: List[Slice[U8]] = []
+	var ci: I64 = 0
+	for ci < 24 {
+		if ci % 3 == 0 {
+			bufs.Push("".Bytes())
+		}
+		let chunkLen = 17 + ci * 13
+		let chunk = List[U8].WithCapacity(chunkLen)
+		var k: I64 = 0
+		for k < chunkLen {
+			let b = PatternByte(expected.Len())
+			chunk.Push(b)
+			expected.Push(b)
+			k += 1
+		}
+		chunkOwners.Push(chunk)
+		bufs.Push(chunk.AsSlice())
+		ci += 1
+	}
+	bufs.Push("".Bytes())
+	let totalExpected = expected.Len()
+
+	// Sum of the first 16 non-empty slices for single WriteVectored upper-bound check.
+	var first16Sum: I64 = 0
+	var nonEmptySeen: I64 = 0
+	for s in bufs {
+		if s.Len() > 0 {
+			first16Sum += s.Len()
+			nonEmptySeen += 1
+			if nonEmptySeen == 16 {
+				break
+			}
+		}
+	}
+
+	// 1. Empty outer slice, all-empty inner slices, mixed empties, and 24-slice WriteAllVectored
+	let rxTask1 = spawn {
+		var acc = match ln.Accept() {
+			.Ok(s) => s
+			.Err(_) => return List[U8].New()
+		}
+		defer {
+			acc.Close()
+		}
+		match io.ReadAll[TcpStream](var acc) {
+			.Ok(all) => all
+			.Err(_) => List[U8].New()
+		}
+	}
+	var cli1 = t.AssertOk(TcpStream.Connect(addr))
+	let emptyOuter: List[Slice[U8]] = []
+	let allEmptyInner: List[Slice[U8]] = ["".Bytes(), "".Bytes(), "".Bytes()]
+	t.Equal(t.AssertOk(cli1.WriteVectored(emptyOuter.AsSlice())), 0)
+	t.AssertOk(cli1.WriteAllVectored(emptyOuter.AsSlice()))
+	t.Equal(t.AssertOk(cli1.WriteVectored(allEmptyInner.AsSlice())), 0)
+	t.AssertOk(cli1.WriteAllVectored(allEmptyInner.AsSlice()))
+
+	let mixed: List[Slice[U8]] = [
+		"".Bytes(), "hdr:".Bytes(), "".Bytes(), "".Bytes(), "body".Bytes(), "".Bytes(),
+	]
+	t.AssertOk(cli1.WriteAllVectored(mixed.AsSlice()))
+	let stackBufs: Array[Slice[U8], 3] = ["stk-".Bytes(), "".Bytes(), "ok!".Bytes()]
+	t.AssertOk(cli1.WriteAllVectored(stackBufs[0..3]))
+	t.AssertOk(cli1.WriteAllVectored(bufs.AsSlice()))
+	t.AssertOk(cli1.Shutdown(.Write))
+
+	// Verify caller's slice descriptors were not mutated.
+	t.Equal(bufs.Len(), 33)
+	t.Equal(bufs[1].Len(), 17)
+	t.Equal(bufs[bufs.Len() - 2].Len(), 17 + 23 * 13)
+
+	let got1 = rxTask1.Join()
+	t.Equal(got1.Len(), 15 + totalExpected)
+	t.Equal(String.FromBytes(got1[0..15]), "hdr:bodystk-ok!")
+	var bi: I64 = 0
+	for bi < totalExpected {
+		if got1[15 + bi] != expected[bi] {
+			t.Fail("WriteAllVectored 24-slice byte mismatch at " + bi.ToString())
+			break
+		}
+		bi += 1
+	}
+	cli1.Close()
+
+	// Closed stream must return error for both WriteVectored and WriteAllVectored (even with empty bufs).
+	match cli1.WriteVectored(emptyOuter.AsSlice()) {
+		.Ok(_) => t.Fail("expected error on closed TcpStream WriteVectored")
+		.Err(_) => {}
+	}
+	match cli1.WriteAllVectored(emptyOuter.AsSlice()) {
+		.Ok(_) => t.Fail("expected error on closed TcpStream WriteAllVectored")
+		.Err(_) => {}
+	}
+
+	// 2. Single WriteVectored call on 24 non-empty slices clamps to at most 16 non-empty slices.
+	let rxTask2 = spawn {
+		var acc = match ln.Accept() {
+			.Ok(s) => s
+			.Err(_) => return List[U8].New()
+		}
+		defer {
+			acc.Close()
+		}
+		match io.ReadAll[TcpStream](var acc) {
+			.Ok(all) => all
+			.Err(_) => List[U8].New()
+		}
+	}
+	var cli2 = t.AssertOk(TcpStream.Connect(addr))
+	let nSingle = t.AssertOk(cli2.WriteVectored(bufs.AsSlice()))
+	t.Assert(nSingle > 0 && nSingle <= first16Sum, "single WriteVectored must clamp to first 16 non-empty slices")
+	t.AssertOk(cli2.Shutdown(.Write))
+	let got2 = rxTask2.Join()
+	t.Equal(got2.Len(), nSingle)
+	var j: I64 = 0
+	for j < nSingle {
+		if got2[j] != expected[j] {
+			t.Fail("single WriteVectored byte mismatch at " + j.ToString())
+			break
+		}
+		j += 1
+	}
+	cli2.Close()
+}
+
+@Test
+fun TestTcpWriteVectoredLargePartialAndConcurrentGc(t: ^testing.Test) {
+	var ln = t.AssertOk(TcpListener.Listen(SocketAddr.New(IpAddr.LocalhostV4(), 0u16)))
+	defer {
+		ln.Close()
+	}
+	let addr = t.AssertOk(ln.LocalAddr())
+
+	// 24 chunks with varied non-power-of-two sizes totaling ~2.4 MiB so loopback TCP triggers
+	// mid-slice partial writes and netpoll EAGAIN parking across multiple 16-iov batches.
+	let numChunks: I64 = 24
+	var totalSize: I64 = 0
+	let chunkSizes: List[I64] = []
+	var ci: I64 = 0
+	for ci < numChunks {
+		let sz = 65537 + ci * 3137
+		chunkSizes.Push(sz)
+		totalSize += sz
+		ci += 1
+	}
+
+	let rxTask = spawn {
+		var acc = match ln.Accept() {
+			.Ok(s) => s
+			.Err(_) => return -1
+		}
+		defer {
+			acc.Close()
+		}
+		let buf = List[U8].WithCapacity(32768)
+		var pos: I64 = 0
+		for true {
+			buf.Clear()
+			match acc.Read(buf, 32768) {
+				.Ok(n) => {
+					if n == 0 {
+						break
+					}
+					var j: I64 = 0
+					for j < n {
+						if buf[j] != PatternByte(pos + j) {
+							return -2
+						}
+						j += 1
+					}
+					pos += n
+				}
+				.Err(_) => return -3
+			}
+		}
+		pos
+	}
+
+	// Background GC + allocator coroutine to exercise GC safepoints and fixed pinning under --race.
+	let stopGc = Channel[I64].New(1)
+	let gcTask = spawn {
+		var churn: I64 = 0
+		var rounds: I64 = 0
+		for rounds < 200 {
+			if let .Ok(_) = stopGc.TryRecv() {
+				break
+			}
+			let tmp = List[U8].WithCapacity(4096)
+			tmp.Push((rounds & 255) as U8)
+			churn += tmp.Len()
+			if rounds % 25 == 0 {
+				runtime.GcCollect()
+			}
+			rounds += 1
+		}
+		churn
+	}
+
+	var cli = t.AssertOk(TcpStream.Connect(addr))
+	let slices: List[Slice[U8]] = []
+	var globalPos: I64 = 0
+	ci = 0
+	for ci < numChunks {
+		let sz = chunkSizes[ci]
+		let chunk = List[U8].WithCapacity(sz)
+		var k: I64 = 0
+		for k < sz {
+			chunk.Push(PatternByte(globalPos + k))
+			k += 1
+		}
+		globalPos += sz
+		slices.Push(chunk.AsSlice())
+		ci += 1
+	}
+	// Do not keep separate owner refs outside `slices`: relies on fixed(bufs) keeping inner slices alive.
+	t.AssertOk(cli.WriteAllVectored(slices.AsSlice()))
+	t.AssertOk(cli.Shutdown(.Write))
+	_ = stopGc.TrySend(1)
+	_ = gcTask.Join()
+	t.Equal(rxTask.Join(), totalSize, "large multi-chunk WriteAllVectored byte-for-byte verification failed")
+	cli.Close()
+}
+
+@Test
+fun TestTcpWriteVectoredClosedPeerAndTimeout(t: ^testing.Test) {
+	var ln = t.AssertOk(TcpListener.Listen(SocketAddr.New(IpAddr.LocalhostV4(), 0u16)))
+	defer {
+		ln.Close()
+	}
+	let addr = t.AssertOk(ln.LocalAddr())
+
+	// 1. Closed peer: must return BrokenPipe or ConnectionReset cleanly (never crash with SIGPIPE).
+	let closedSrv = spawn {
+		match ln.Accept() {
+			.Ok(s) => {
+				var acc = s
+				acc.Close()
+				true
+			}
+			.Err(_) => false
+		}
+	}
+	var cliClosed = t.AssertOk(TcpStream.Connect(addr))
+	defer {
+		cliClosed.Close()
+	}
+	t.Assert(closedSrv.Join())
+	cliClosed.SetWriteTimeout(time.Duration.FromSeconds(2))
+	let probe = List[U8].WithCapacity(4096)
+	var pi: I64 = 0
+	for pi < 4096 {
+		probe.Push(0x5Au8)
+		pi += 1
+	}
+	let probeBufs: List[Slice[U8]] = [probe[0..1024], probe[1024..4096]]
+	var gotPeerErr = false
+	var attempt: I64 = 0
+	for attempt < 128 {
+		match cliClosed.WriteAllVectored(probeBufs.AsSlice()) {
+			.Ok(_) => {
+				time.SleepMillis(2)
+			}
+			.Err(e) => {
+				t.Assert(
+					e.kind == .BrokenPipe || e.kind == .ConnectionReset,
+					"expected BrokenPipe or ConnectionReset on closed peer, got: " + e.ToString(),
+				)
+				gotPeerErr = true
+				break
+			}
+		}
+		attempt += 1
+	}
+	t.Assert(gotPeerErr, "expected BrokenPipe/ConnectionReset after peer closed")
+
+	// 2. Write timeout: peer accepts and never reads, client fills socket buffer until TimedOut.
+	let holdCh = Channel[I64].New(1)
+	let stallSrv = spawn {
+		match ln.Accept() {
+			.Ok(s) => {
+				var acc = s
+				_ = <-holdCh
+				acc.Close()
+				true
+			}
+			.Err(_) => false
+		}
+	}
+	var cliTimeout = t.AssertOk(TcpStream.Connect(addr))
+	defer {
+		cliTimeout.Close()
+	}
+	cliTimeout.SetWriteTimeout(time.Duration.FromMillis(50))
+	let bigChunk = List[U8].WithCapacity(65536)
+	var bi: I64 = 0
+	for bi < 65536 {
+		bigChunk.Push((bi & 255) as U8)
+		bi += 1
+	}
+	let bigSlice = bigChunk.AsSlice()
+	let floodBufs: List[Slice[U8]] = [
+		bigSlice, bigSlice, bigSlice, bigSlice, bigSlice, bigSlice, bigSlice, bigSlice,
+	]
+	var gotTimeout = false
+	var round: I64 = 0
+	for round < 64 {
+		match cliTimeout.WriteAllVectored(floodBufs.AsSlice()) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Assert(e.kind == .TimedOut, "expected TimedOut on stalled peer, got: " + e.ToString())
+				gotTimeout = true
+				break
+			}
+		}
+		round += 1
+	}
+	_ = holdCh <- 1
+	t.Assert(stallSrv.Join())
+	t.Assert(gotTimeout, "expected WriteAllVectored to hit TimedOut when peer stops reading")
 }
