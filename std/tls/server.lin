@@ -459,37 +459,27 @@ fun BuildServerCertificateMsg(certChainDer: List[List[U8]]) -> List[U8] {
 	msg
 }
 
-fun WriteEncryptedHandshake(var st: Stream, data: Slice[U8]) -> Unit ! io.IoError {
-	let n = data.Len()
-	if n <= 0 {
-		return .Ok(.())
-	}
-	var off: I64 = 0
-	for off < n {
-		let rem = n - off
-		let chunk = if rem < TLS_MAX_PLAINTEXT_RECORD {
-			rem
-		} else {
-			TLS_MAX_PLAINTEXT_RECORD
-		}
-		try st.WriteEncryptedRecord(TLS_RECORD_HANDSHAKE, data[off..off + chunk])
-		off += chunk
-	}
-	.Ok(.())
+/// Non-generic TLS 1.3 single-certificate server handshake state machine (RFC 8446).
+struct ServerHandshakeState {
+	config: ServerConfig
+	pk: crypto.PrivateKey
+	transcript: TlsTranscript
+	suite: U16
+	sigScheme: U16
+	isSha384: Bool
+	hLen: I64
+	sentCcs: Bool
+	ch1SessionId: List[U8]
+	serverName: String
+	negotiatedAlpn: String
+	cHsSecret: List[U8]
+	cApSecret: List[U8]
+	sApSecret: List[U8]
+	sfHash: List[U8]
 }
 
-fun SendFatalAlertBestEffort(var st: Stream, desc: U8) {
-	var alert: Array[U8, 2] = [2u8, desc]
-	if st.writeCipher.active {
-		_ = st.WriteEncryptedRecord(TLS_RECORD_ALERT, alert.AsSlice())
-	} else {
-		_ = st.WritePlainRecord(TLS_RECORD_ALERT, alert.AsSlice())
-	}
-}
-
-def Stream {
-	/// Performs a minimal single-certificate TLS 1.3 server handshake over an accepted `net.TcpStream`.
-	pub fun AcceptWith(tcp: net.TcpStream, config: ServerConfig) -> Stream ! io.IoError {
+def ServerHandshakeState {
+	fun New(config: ServerConfig) -> ServerHandshakeState ! io.IoError {
 		if config.certChainDer.Len() == 0 {
 			return .Err(io.IoError.New(.InvalidInput, "tls: server config requires at least one certificate"))
 		}
@@ -497,121 +487,132 @@ def Stream {
 			.Some(k) => k
 			.None => return .Err(io.IoError.New(.InvalidInput, "tls: server config requires a privateKey"))
 		}
-
-		var st = Stream{
-			tcp: tcp
-			readCipher: TrafficCipher.Inactive()
-			writeCipher: TrafficCipher.Inactive()
-			hsBuf: []
-			hsPos: 0
-			appBuf: []
-			appPos: 0
-			eof: false
-			closed: false
+		.Ok(ServerHandshakeState{
+			config: config
+			pk: pk
+			transcript: TlsTranscript.New()
+			suite: 0u16
+			sigScheme: 0u16
+			isSha384: false
+			hLen: 32
+			sentCcs: false
+			ch1SessionId: []
 			serverName: ""
 			negotiatedAlpn: ""
-			cipherSuite: 0u16
-		}
+			cHsSecret: []
+			cApSecret: []
+			sApSecret: []
+			sfHash: []
+		})
+	}
 
-		var cleanupOnErr = true
-		defer {
-			if cleanupOnErr {
-				st.readCipher.Zeroize()
-				st.writeCipher.Zeroize()
-			}
-		}
+	fun Zeroize(var self) {
+		crypto.Zeroize(self.cHsSecret.AsSlice())
+		crypto.Zeroize(self.cApSecret.AsSlice())
+		crypto.Zeroize(self.sApSecret.AsSlice())
+	}
 
-		// 1. Read and validate ClientHello1
-		let ch1Msg = try st.ReadHandshakeMsg()
-		if st.hsPos != st.hsBuf.Len() {
-			SendFatalAlertBestEffort(var st, TLS_ALERT_UNEXPECTED_MESSAGE)
+	/// Processes ClientHello1. Returns `.Ok(true)` if HelloRetryRequest was emitted into `outWire`
+	/// and ClientHello2 must be read next, or `.Ok(false)` if the full server flight was emitted.
+	/// On error, appends a fatal alert to `outWire` when appropriate.
+	fun ProcessClientHello1(var self, var core: TlsCore, ch1Msg: Slice[U8], outWire: List[U8]) -> Bool ! io.IoError {
+		if core.HasPendingHandshakeBytes() {
+			core.BuildFatalAlertInto(TLS_ALERT_UNEXPECTED_MESSAGE, outWire)
 			return .Err(io.IoError.New(.InvalidInput, "tls: trailing plaintext handshake bytes after ClientHello"))
 		}
-		var ch = match ParseClientHello(ch1Msg.AsSlice()) {
+		let ch = match ParseClientHello(ch1Msg) {
 			.Ok(c) => c
 			.Err(e) => {
-				SendFatalAlertBestEffort(var st, TLS_ALERT_DECODE_ERROR)
+				core.BuildFatalAlertInto(TLS_ALERT_DECODE_ERROR, outWire)
 				return .Err(e)
 			}
 		}
 		if !ch.hasTls13 {
-			SendFatalAlertBestEffort(var st, TLS_ALERT_PROTOCOL_VERSION)
+			core.BuildFatalAlertInto(TLS_ALERT_PROTOCOL_VERSION, outWire)
 			return .Err(io.IoError.New(.Unsupported, "tls: client does not support TLS 1.3"))
 		}
 		if ch.sigAlgs.Len() == 0 {
-			SendFatalAlertBestEffort(var st, TLS_ALERT_MISSING_EXTENSION)
+			core.BuildFatalAlertInto(TLS_ALERT_MISSING_EXTENSION, outWire)
 			return .Err(io.IoError.New(.InvalidInput, "tls: ClientHello missing signature_algorithms extension"))
 		}
 		let suite = NegotiateServerCipherSuite(ch.cipherSuites)
 		if suite == 0u16 {
-			SendFatalAlertBestEffort(var st, TLS_ALERT_HANDSHAKE_FAILURE)
+			core.BuildFatalAlertInto(TLS_ALERT_HANDSHAKE_FAILURE, outWire)
 			return .Err(io.IoError.New(.Unsupported, "tls: no shared TLS 1.3 cipher suite"))
 		}
-		var sigScheme = ChooseServerSigScheme(pk, ch.sigAlgs)
+		let sigScheme = ChooseServerSigScheme(self.pk, ch.sigAlgs)
 		if sigScheme == 0u16 {
-			SendFatalAlertBestEffort(var st, TLS_ALERT_HANDSHAKE_FAILURE)
+			core.BuildFatalAlertInto(TLS_ALERT_HANDSHAKE_FAILURE, outWire)
 			return .Err(io.IoError.New(.Unsupported, "tls: client does not support server certificate signature scheme"))
 		}
-		let isSha384 = suite == TLS_CIPHER_AES_256_GCM_SHA384
-		let hLen = if isSha384 { 48 } else { 32 }
 
-		var transcript = TlsTranscript.New()
-		transcript.Update(ch1Msg.AsSlice())
-		var sentCcs = false
+		self.suite = suite
+		self.sigScheme = sigScheme
+		self.isSha384 = suite == TLS_CIPHER_AES_256_GCM_SHA384
+		self.hLen = if self.isSha384 { 48 } else { 32 }
+		self.ch1SessionId = ch.sessionId
+		self.transcript.Update(ch1Msg)
 
-		// 2. If client omitted X25519 key_share but supports X25519, issue one HelloRetryRequest (RFC 8446 §4.1.4)
+		// If client omitted X25519 key_share but supports X25519, emit HelloRetryRequest (RFC 8446 §4.1.4)
 		if !ch.hasX25519Share {
 			if !ch.supportsX25519 {
-				SendFatalAlertBestEffort(var st, TLS_ALERT_HANDSHAKE_FAILURE)
+				core.BuildFatalAlertInto(TLS_ALERT_HANDSHAKE_FAILURE, outWire)
 				return .Err(io.IoError.New(.Unsupported, "tls: client does not support X25519 key exchange"))
 			}
-			let ch1Hash = transcript.CurrentHash(isSha384)
-			transcript = TlsTranscript.New()
+			let ch1Hash = self.transcript.CurrentHash(self.isSha384)
+			self.transcript = TlsTranscript.New()
 			let msgHash = List[U8].WithCapacity(4 + ch1Hash.Len())
 			msgHash.Push(0xfeu8)
 			PushU24BE(msgHash, ch1Hash.Len())
 			PushSlice(msgHash, ch1Hash.AsSlice())
-			transcript.Update(msgHash.AsSlice())
+			self.transcript.Update(msgHash.AsSlice())
 
 			let dummyPub: Array[U8, 32] = Array.Zero()
 			let hrrMsg = BuildServerHelloMsg(TLS_HRR_RANDOM.AsSlice(), ch.sessionId.AsSlice(), suite, true, dummyPub)
-			transcript.Update(hrrMsg.AsSlice())
-			try st.WritePlainRecord(TLS_RECORD_HANDSHAKE, hrrMsg.AsSlice())
+			self.transcript.Update(hrrMsg.AsSlice())
+			TlsCore.BuildPlainRecordInto(TLS_RECORD_HANDSHAKE, hrrMsg.AsSlice(), outWire)
 			if ch.sessionId.Len() > 0 {
-				var ccs: Array[U8, 1] = [1u8]
-				try st.WritePlainRecord(TLS_RECORD_CCS, ccs.AsSlice())
-				sentCcs = true
+				let ccs: Array[U8, 1] = [1u8]
+				TlsCore.BuildPlainRecordInto(TLS_RECORD_CCS, ccs.AsSlice(), outWire)
+				self.sentCcs = true
 			}
-
-			let ch2Msg = try st.ReadHandshakeMsg()
-			if st.hsPos != st.hsBuf.Len() {
-				SendFatalAlertBestEffort(var st, TLS_ALERT_UNEXPECTED_MESSAGE)
-				return .Err(io.IoError.New(.InvalidInput, "tls: trailing plaintext handshake bytes after ClientHello2"))
-			}
-			let ch2 = match ParseClientHello(ch2Msg.AsSlice()) {
-				.Ok(c) => c
-				.Err(e) => {
-					SendFatalAlertBestEffort(var st, TLS_ALERT_DECODE_ERROR)
-					return .Err(e)
-				}
-			}
-			let sigScheme2 = ChooseServerSigScheme(pk, ch2.sigAlgs)
-			if !ch2.hasTls13 || !ch2.hasX25519Share ||
-					!ClientOffersSuite(ch2.cipherSuites, suite) || sigScheme2 == 0u16 ||
-					!crypto.ConstantTimeEq(ch2.sessionId.AsSlice(), ch.sessionId.AsSlice()) {
-				SendFatalAlertBestEffort(var st, TLS_ALERT_HANDSHAKE_FAILURE)
-				return .Err(io.IoError.New(.InvalidInput, "tls: ClientHello2 did not satisfy HelloRetryRequest"))
-			}
-			sigScheme = sigScheme2
-			transcript.Update(ch2Msg.AsSlice())
-			ch = ch2
+			return .Ok(true)
 		}
 
-		st.cipherSuite = suite
-		st.serverName = ch.serverName
-		st.negotiatedAlpn = NegotiateServerAlpn(config.alpn, ch.alpn)
+		try self.BuildServerFlight(var core, ch, outWire)
+		.Ok(false)
+	}
 
-		// 3. Generate ephemeral X25519 server keypair and compute shared secret
+	/// Processes ClientHello2 after HelloRetryRequest and emits the full server flight into `outWire`.
+	fun ProcessClientHello2(var self, var core: TlsCore, ch2Msg: Slice[U8], outWire: List[U8]) -> Unit ! io.IoError {
+		if core.HasPendingHandshakeBytes() {
+			core.BuildFatalAlertInto(TLS_ALERT_UNEXPECTED_MESSAGE, outWire)
+			return .Err(io.IoError.New(.InvalidInput, "tls: trailing plaintext handshake bytes after ClientHello2"))
+		}
+		let ch2 = match ParseClientHello(ch2Msg) {
+			.Ok(c) => c
+			.Err(e) => {
+				core.BuildFatalAlertInto(TLS_ALERT_DECODE_ERROR, outWire)
+				return .Err(e)
+			}
+		}
+		let sigScheme2 = ChooseServerSigScheme(self.pk, ch2.sigAlgs)
+		if !ch2.hasTls13 || !ch2.hasX25519Share ||
+				!ClientOffersSuite(ch2.cipherSuites, self.suite) || sigScheme2 == 0u16 ||
+				!crypto.ConstantTimeEq(ch2.sessionId.AsSlice(), self.ch1SessionId.AsSlice()) {
+			core.BuildFatalAlertInto(TLS_ALERT_HANDSHAKE_FAILURE, outWire)
+			return .Err(io.IoError.New(.InvalidInput, "tls: ClientHello2 did not satisfy HelloRetryRequest"))
+		}
+		self.sigScheme = sigScheme2
+		self.transcript.Update(ch2Msg)
+		self.BuildServerFlight(var core, ch2, outWire)
+	}
+
+	fun BuildServerFlight(var self, var core: TlsCore, ch: ParsedClientHello, outWire: List[U8]) -> Unit ! io.IoError {
+		self.serverName = ch.serverName
+		self.negotiatedAlpn = NegotiateServerAlpn(self.config.alpn, ch.alpn)
+
+		// Generate ephemeral X25519 server keypair and compute shared secret
 		let serverRand = try rand.Bytes(32)
 		let privList = try rand.Bytes(32)
 		var serverPriv: Array[U8, 32] = Array.Zero()
@@ -626,129 +627,173 @@ def Stream {
 			.Ok(s) => s
 			.Err(e) => {
 				crypto.Zeroize(serverPriv.AsSlice())
-				SendFatalAlertBestEffort(var st, TLS_ALERT_HANDSHAKE_FAILURE)
+				core.BuildFatalAlertInto(TLS_ALERT_HANDSHAKE_FAILURE, outWire)
 				return .Err(io.IoError.New(.Other, e.message))
 			}
 		}
 		crypto.Zeroize(serverPriv.AsSlice())
 
-		// 4. Send ServerHello (+ middlebox compatibility CCS if session_id non-empty)
-		let shMsg = BuildServerHelloMsg(serverRand.AsSlice(), ch.sessionId.AsSlice(), suite, false, serverPub)
-		transcript.Update(shMsg.AsSlice())
-		try st.WritePlainRecord(TLS_RECORD_HANDSHAKE, shMsg.AsSlice())
-		if !sentCcs && ch.sessionId.Len() > 0 {
-			var ccs: Array[U8, 1] = [1u8]
-			try st.WritePlainRecord(TLS_RECORD_CCS, ccs.AsSlice())
+		// Emit ServerHello (+ middlebox compatibility CCS if session_id non-empty)
+		let shMsg = BuildServerHelloMsg(serverRand.AsSlice(), ch.sessionId.AsSlice(), self.suite, false, serverPub)
+		self.transcript.Update(shMsg.AsSlice())
+		TlsCore.BuildPlainRecordInto(TLS_RECORD_HANDSHAKE, shMsg.AsSlice(), outWire)
+		if !self.sentCcs && ch.sessionId.Len() > 0 {
+			let ccs: Array[U8, 1] = [1u8]
+			TlsCore.BuildPlainRecordInto(TLS_RECORD_CCS, ccs.AsSlice(), outWire)
 		}
 
-		// 5. Derive handshake traffic secrets (RFC 8446 §7.1)
-		let zeroHash = List[U8].WithCapacity(hLen)
+		// Derive handshake traffic secrets (RFC 8446 §7.1)
+		let zeroHash = List[U8].WithCapacity(self.hLen)
 		i = 0
-		for i < hLen {
+		for i < self.hLen {
 			zeroHash.Push(0u8)
 			i += 1
 		}
-
-		let earlySecret = TlsHkdfExtract(b"", zeroHash.AsSlice(), isSha384)
-		defer {
-			crypto.Zeroize(earlySecret.AsSlice())
-		}
-		let emptyHash = TlsEmptyHash(isSha384)
-		let derived1 = try TlsDeriveSecret(earlySecret.AsSlice(), "derived", emptyHash.AsSlice(), isSha384)
-		let hsSecret = TlsHkdfExtract(derived1.AsSlice(), sharedArr.AsSlice(), isSha384)
+		let earlySecret = TlsHkdfExtract(b"", zeroHash.AsSlice(), self.isSha384)
+		defer crypto.Zeroize(earlySecret.AsSlice())
+		let emptyHash = TlsEmptyHash(self.isSha384)
+		let derived1 = try TlsDeriveSecret(earlySecret.AsSlice(), "derived", emptyHash.AsSlice(), self.isSha384)
+		let hsSecret = TlsHkdfExtract(derived1.AsSlice(), sharedArr.AsSlice(), self.isSha384)
 		crypto.Zeroize(sharedArr.AsSlice())
-		defer {
-			crypto.Zeroize(hsSecret.AsSlice())
-		}
-		let chShHash = transcript.CurrentHash(isSha384)
-		let cHsSecret = try TlsDeriveSecret(hsSecret.AsSlice(), "c hs traffic", chShHash.AsSlice(), isSha384)
-		defer {
-			crypto.Zeroize(cHsSecret.AsSlice())
-		}
-		let sHsSecret = try TlsDeriveSecret(hsSecret.AsSlice(), "s hs traffic", chShHash.AsSlice(), isSha384)
-		defer {
-			crypto.Zeroize(sHsSecret.AsSlice())
-		}
+		defer crypto.Zeroize(hsSecret.AsSlice())
+		let chShHash = self.transcript.CurrentHash(self.isSha384)
+		self.cHsSecret = try TlsDeriveSecret(hsSecret.AsSlice(), "c hs traffic", chShHash.AsSlice(), self.isSha384)
+		let sHsSecret = try TlsDeriveSecret(hsSecret.AsSlice(), "s hs traffic", chShHash.AsSlice(), self.isSha384)
+		defer crypto.Zeroize(sHsSecret.AsSlice())
 
-		st.readCipher = try TrafficCipher.FromSecret(cHsSecret.AsSlice(), suite)
-		st.writeCipher = try TrafficCipher.FromSecret(sHsSecret.AsSlice(), suite)
+		core.readCipher = try TrafficCipher.FromSecret(self.cHsSecret.AsSlice(), self.suite)
+		core.writeCipher = try TrafficCipher.FromSecret(sHsSecret.AsSlice(), self.suite)
 
-		// 6. Send EncryptedExtensions, Certificate, CertificateVerify, Finished
-		let eeMsg = BuildEncryptedExtensionsMsg(st.negotiatedAlpn)
-		transcript.Update(eeMsg.AsSlice())
-		try WriteEncryptedHandshake(var st, eeMsg.AsSlice())
+		// Emit encrypted EncryptedExtensions, Certificate, CertificateVerify, Finished
+		let eeMsg = BuildEncryptedExtensionsMsg(self.negotiatedAlpn)
+		self.transcript.Update(eeMsg.AsSlice())
+		try core.SealHandshakeFlightInto(eeMsg.AsSlice(), outWire)
 
-		let certMsg = BuildServerCertificateMsg(config.certChainDer)
-		transcript.Update(certMsg.AsSlice())
-		try WriteEncryptedHandshake(var st, certMsg.AsSlice())
+		let certMsg = BuildServerCertificateMsg(self.config.certChainDer)
+		self.transcript.Update(certMsg.AsSlice())
+		try core.SealHandshakeFlightInto(certMsg.AsSlice(), outWire)
 
-		let preCvHash = transcript.CurrentHash(isSha384)
-		let sigBytes = try SignServerCertVerify(pk, preCvHash.AsSlice())
+		let preCvHash = self.transcript.CurrentHash(self.isSha384)
+		let sigBytes = try SignServerCertVerify(self.pk, preCvHash.AsSlice())
 		let cvMsg = List[U8].WithCapacity(8 + sigBytes.Len())
 		cvMsg.Push(TLS_HS_CERTIFICATE_VERIFY)
 		PushU24BE(cvMsg, 4 + sigBytes.Len())
-		PushU16BE(cvMsg, sigScheme)
+		PushU16BE(cvMsg, self.sigScheme)
 		PushU16BE(cvMsg, sigBytes.Len() as U16)
 		PushSlice(cvMsg, sigBytes.AsSlice())
-		transcript.Update(cvMsg.AsSlice())
-		try WriteEncryptedHandshake(var st, cvMsg.AsSlice())
+		self.transcript.Update(cvMsg.AsSlice())
+		try core.SealHandshakeFlightInto(cvMsg.AsSlice(), outWire)
 
-		let preFinHash = transcript.CurrentHash(isSha384)
-		let sFinKey = try HkdfExpandLabel(sHsSecret.AsSlice(), "finished", b"", hLen, isSha384)
-		defer {
-			crypto.Zeroize(sFinKey.AsSlice())
-		}
-		let sVerifyData = TlsHmac(sFinKey.AsSlice(), preFinHash.AsSlice(), isSha384)
-		let sFinMsg = List[U8].WithCapacity(4 + hLen)
+		let preFinHash = self.transcript.CurrentHash(self.isSha384)
+		let sFinKey = try HkdfExpandLabel(sHsSecret.AsSlice(), "finished", b"", self.hLen, self.isSha384)
+		defer crypto.Zeroize(sFinKey.AsSlice())
+		let sVerifyData = TlsHmac(sFinKey.AsSlice(), preFinHash.AsSlice(), self.isSha384)
+		let sFinMsg = List[U8].WithCapacity(4 + self.hLen)
 		sFinMsg.Push(TLS_HS_FINISHED)
-		PushU24BE(sFinMsg, hLen)
+		PushU24BE(sFinMsg, self.hLen)
 		PushSlice(sFinMsg, sVerifyData.AsSlice())
-		transcript.Update(sFinMsg.AsSlice())
-		try WriteEncryptedHandshake(var st, sFinMsg.AsSlice())
+		self.transcript.Update(sFinMsg.AsSlice())
+		try core.SealHandshakeFlightInto(sFinMsg.AsSlice(), outWire)
 
-		// 7. Derive application traffic secrets (from transcript up to Server Finished)
-		let sfHash = transcript.CurrentHash(isSha384)
-		let derived2 = try TlsDeriveSecret(hsSecret.AsSlice(), "derived", emptyHash.AsSlice(), isSha384)
-		let masterSecret = TlsHkdfExtract(derived2.AsSlice(), zeroHash.AsSlice(), isSha384)
-		defer {
-			crypto.Zeroize(masterSecret.AsSlice())
-		}
-		let cApSecret = try TlsDeriveSecret(masterSecret.AsSlice(), "c ap traffic", sfHash.AsSlice(), isSha384)
-		defer {
-			crypto.Zeroize(cApSecret.AsSlice())
-		}
-		let sApSecret = try TlsDeriveSecret(masterSecret.AsSlice(), "s ap traffic", sfHash.AsSlice(), isSha384)
-		defer {
-			crypto.Zeroize(sApSecret.AsSlice())
-		}
+		// Derive application traffic secrets (from transcript up to Server Finished)
+		self.sfHash = self.transcript.CurrentHash(self.isSha384)
+		let derived2 = try TlsDeriveSecret(hsSecret.AsSlice(), "derived", emptyHash.AsSlice(), self.isSha384)
+		let masterSecret = TlsHkdfExtract(derived2.AsSlice(), zeroHash.AsSlice(), self.isSha384)
+		defer crypto.Zeroize(masterSecret.AsSlice())
+		self.cApSecret = try TlsDeriveSecret(masterSecret.AsSlice(), "c ap traffic", self.sfHash.AsSlice(), self.isSha384)
+		self.sApSecret = try TlsDeriveSecret(masterSecret.AsSlice(), "s ap traffic", self.sfHash.AsSlice(), self.isSha384)
+		.Ok(.())
+	}
 
-		// 8. Read and verify client Finished
-		let cFinMsg = try st.ReadHandshakeMsg()
-		if st.hsPos != st.hsBuf.Len() {
-			SendFatalAlertBestEffort(var st, TLS_ALERT_UNEXPECTED_MESSAGE)
+	/// Verifies client Finished and switches `core` to application traffic keys.
+	fun FinishServer(var self, var core: TlsCore, cFinMsg: Slice[U8], outWire: List[U8]) -> Unit ! io.IoError {
+		if core.HasPendingHandshakeBytes() {
+			core.BuildFatalAlertInto(TLS_ALERT_UNEXPECTED_MESSAGE, outWire)
 			return .Err(io.IoError.New(.InvalidInput, "tls: trailing handshake bytes spanning key change after client Finished"))
 		}
-		if cFinMsg.Len() != 4 + hLen || cFinMsg[0] != TLS_HS_FINISHED {
-			SendFatalAlertBestEffort(var st, TLS_ALERT_UNEXPECTED_MESSAGE)
+		if cFinMsg.Len() != 4 + self.hLen || cFinMsg[0] != TLS_HS_FINISHED {
+			core.BuildFatalAlertInto(TLS_ALERT_UNEXPECTED_MESSAGE, outWire)
 			return .Err(io.IoError.New(.InvalidInput, "tls: expected client Finished"))
 		}
-		let cFinKey = try HkdfExpandLabel(cHsSecret.AsSlice(), "finished", b"", hLen, isSha384)
-		defer {
-			crypto.Zeroize(cFinKey.AsSlice())
-		}
-		let expectedClientVerify = TlsHmac(cFinKey.AsSlice(), sfHash.AsSlice(), isSha384)
-		if !crypto.ConstantTimeEq(cFinMsg.AsSlice()[4..4 + hLen], expectedClientVerify.AsSlice()) {
-			SendFatalAlertBestEffort(var st, TLS_ALERT_DECRYPT_ERROR)
+		let cFinKey = try HkdfExpandLabel(self.cHsSecret.AsSlice(), "finished", b"", self.hLen, self.isSha384)
+		defer crypto.Zeroize(cFinKey.AsSlice())
+		let expectedClientVerify = TlsHmac(cFinKey.AsSlice(), self.sfHash.AsSlice(), self.isSha384)
+		if !crypto.ConstantTimeEq(cFinMsg[4..4 + self.hLen], expectedClientVerify.AsSlice()) {
+			core.BuildFatalAlertInto(TLS_ALERT_DECRYPT_ERROR, outWire)
 			return .Err(io.IoError.New(.PermissionDenied, "tls: client Finished MAC mismatch"))
 		}
+		core.ZeroizeCiphers()
+		core.readCipher = try TrafficCipher.FromSecret(self.cApSecret.AsSlice(), self.suite)
+		core.writeCipher = try TrafficCipher.FromSecret(self.sApSecret.AsSlice(), self.suite)
+		.Ok(.())
+	}
+}
 
-		// 9. Switch to application traffic keys (handshake/ap secrets zeroized by defers on return)
-		st.readCipher.Zeroize()
-		st.writeCipher.Zeroize()
-		st.readCipher = try TrafficCipher.FromSecret(cApSecret.AsSlice(), suite)
-		st.writeCipher = try TrafficCipher.FromSecret(sApSecret.AsSlice(), suite)
+def[S] Stream[S] {
+	/// Performs a minimal single-certificate TLS 1.3 server handshake over an accepted transport `stream`.
+	pub fun AcceptWith(stream: S, config: ServerConfig) -> Stream[S] ! io.IoError {
+		var hs = try ServerHandshakeState.New(config)
+		defer hs.Zeroize()
+
+		var st = Stream[S]{
+			inner: stream
+			core: TlsCore.New()
+			serverName: ""
+			negotiatedAlpn: ""
+			cipherSuite: 0u16
+		}
+		var cleanupOnErr = true
+		defer {
+			if cleanupOnErr {
+				st.core.ZeroizeCiphers()
+			}
+		}
+
+		let outWire = List[U8].WithCapacity(2048)
+		let ch1Msg = try st.ReadHandshakeMsg()
+		let needCh2 = match hs.ProcessClientHello1(var st.core, ch1Msg.AsSlice(), outWire) {
+			.Ok(need) => need
+			.Err(e) => {
+				if outWire.Len() > 0 {
+					_ = WriteAllStream[S](var st.inner, outWire.AsSlice())
+				}
+				return .Err(e)
+			}
+		}
+		try WriteAllStream[S](var st.inner, outWire.AsSlice())
+
+		if needCh2 {
+			outWire.Clear()
+			let ch2Msg = try st.ReadHandshakeMsg()
+			match hs.ProcessClientHello2(var st.core, ch2Msg.AsSlice(), outWire) {
+				.Ok(_) => {}
+				.Err(e) => {
+					if outWire.Len() > 0 {
+						_ = WriteAllStream[S](var st.inner, outWire.AsSlice())
+					}
+					return .Err(e)
+				}
+			}
+			try WriteAllStream[S](var st.inner, outWire.AsSlice())
+		}
+
+		st.cipherSuite = hs.suite
+		st.serverName = hs.serverName
+		st.negotiatedAlpn = hs.negotiatedAlpn
+
+		outWire.Clear()
+		let cFinMsg = try st.ReadHandshakeMsg()
+		match hs.FinishServer(var st.core, cFinMsg.AsSlice(), outWire) {
+			.Ok(_) => {}
+			.Err(e) => {
+				if outWire.Len() > 0 {
+					_ = WriteAllStream[S](var st.inner, outWire.AsSlice())
+				}
+				return .Err(e)
+			}
+		}
+
 		cleanupOnErr = false
-
 		.Ok(st)
 	}
 }

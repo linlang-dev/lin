@@ -628,9 +628,9 @@ fun VerifyCertVerifySig(leaf: crypto.X509Cert, scheme: U16, sig: Slice[U8], tran
 	false
 }
 
-/// Encrypted TLS 1.3 stream wrapping a `net.TcpStream`.
-pub struct Stream {
-	tcp: net.TcpStream
+/// Non-generic TLS 1.3 record framing, cipher state, and post-handshake state machine.
+/// Keeps all cryptographic and protocol logic monomorphic so `Stream[S]` remains a thin generic shell.
+struct TlsCore {
 	readCipher: TrafficCipher
 	writeCipher: TrafficCipher
 	hsBuf: List[U8]
@@ -639,19 +639,288 @@ pub struct Stream {
 	appPos: I64
 	eof: Bool
 	closed: Bool
+}
+
+def TlsCore {
+	fun New() -> TlsCore {
+		TlsCore{
+			readCipher: TrafficCipher.Inactive()
+			writeCipher: TrafficCipher.Inactive()
+			hsBuf: []
+			hsPos: 0
+			appBuf: []
+			appPos: 0
+			eof: false
+			closed: false
+		}
+	}
+
+	fun ZeroizeCiphers(var self) {
+		self.readCipher.Zeroize()
+		self.writeCipher.Zeroize()
+	}
+
+	fun HasPendingHandshakeBytes(self) -> Bool {
+		self.hsPos != self.hsBuf.Len()
+	}
+
+	fun BuildPlainRecordInto(contentType: U8, payload: Slice[U8], out: List[U8]) {
+		out.Push(contentType)
+		out.Push(0x03u8)
+		out.Push(0x03u8)
+		PushU16BE(out, payload.Len() as U16)
+		PushSlice(out, payload)
+	}
+
+	fun SealRecordInto(var self, innerType: U8, payload: Slice[U8], outRec: List[U8]) -> Unit ! io.IoError {
+		let inner = TlsAcquireBuf(payload.Len() + 1)
+		defer TlsReleaseBuf(inner)
+		inner.AppendSlice(payload)
+		inner.Push(innerType)
+		let ctLen = inner.Len() + 16
+		let hdr: Array[U8, 5] = [
+			TLS_RECORD_APP_DATA, 0x03u8, 0x03u8, ((ctLen >> 8) & 0xff) as U8, (ctLen & 0xff) as U8,
+		]
+		outRec.AppendSlice(hdr.AsSlice())
+		self.writeCipher.SealInto(outRec, inner.AsSlice(), hdr.AsSlice())
+	}
+
+	fun SealHandshakeFlightInto(var self, data: Slice[U8], outWire: List[U8]) -> Unit ! io.IoError {
+		let n = data.Len()
+		if n <= 0 {
+			return .Ok(.())
+		}
+		var off: I64 = 0
+		for off < n {
+			let rem = n - off
+			let chunk = if rem < TLS_MAX_PLAINTEXT_RECORD {
+				rem
+			} else {
+				TLS_MAX_PLAINTEXT_RECORD
+			}
+			try self.SealRecordInto(TLS_RECORD_HANDSHAKE, data[off..off + chunk], outWire)
+			off += chunk
+		}
+		.Ok(.())
+	}
+
+	fun DecryptOrPassRecord(
+		var self,
+		rtype: U8,
+		hdr: Slice[U8],
+		wire: Slice[U8],
+		outPayload: List[U8],
+	) -> U8 ! io.IoError {
+		if self.readCipher.active {
+			if rtype == TLS_RECORD_APP_DATA {
+				let pt = TlsAcquireBuf(if wire.Len() > 16 { wire.Len() - 16 } else { 16 })
+				defer TlsReleaseBuf(pt)
+				try self.readCipher.OpenInto(pt, wire, hdr)
+				let .(innerType, end) = try StripTlsInnerPlaintext(pt.AsSlice())
+				if end > 0 {
+					outPayload.AppendSlice(pt.AsSlice()[0..end])
+				}
+				return .Ok(innerType)
+			}
+			if rtype == TLS_RECORD_HANDSHAKE {
+				return .Err(io.IoError.New(.InvalidInput, "tls: unexpected plaintext handshake record after encryption enabled"))
+			}
+			if rtype != TLS_RECORD_ALERT {
+				return .Err(io.IoError.New(.InvalidInput, "tls: unexpected outer record type after encryption enabled"))
+			}
+		}
+		if wire.Len() > 0 {
+			outPayload.AppendSlice(wire)
+		}
+		.Ok(rtype)
+	}
+
+	fun TryPopHandshakeMsg(var self) -> ?List[U8] ! io.IoError {
+		let avail = self.hsBuf.Len() - self.hsPos
+		if avail < 4 {
+			return .Ok(.None)
+		}
+		let mlen = ((self.hsBuf[self.hsPos + 1] as I64) << 16) |
+			((self.hsBuf[self.hsPos + 2] as I64) << 8) | (self.hsBuf[self.hsPos + 3] as I64)
+		if mlen > 262144 {
+			return .Err(io.IoError.New(.InvalidInput, "tls: handshake message exceeds 256 KiB limit"))
+		}
+		let total = 4 + mlen
+		if avail < total {
+			return .Ok(.None)
+		}
+		let msg = List[U8].WithCapacity(total)
+		msg.AppendSlice(self.hsBuf.AsSlice()[self.hsPos..self.hsPos + total])
+		self.hsPos += total
+		if self.hsPos == self.hsBuf.Len() {
+			self.hsBuf.Clear()
+			self.hsPos = 0
+		}
+		.Ok(.Some(msg))
+	}
+
+	fun PushHandshakeRecord(var self, rtype: U8, payload: Slice[U8]) -> Unit ! io.IoError {
+		if rtype == TLS_RECORD_ALERT {
+			let desc = ParseTlsAlertDesc(payload)
+			return .Err(io.IoError.New(.ConnectionReset, "tls: received alert during handshake (desc=" + desc.ToString() + ")"))
+		}
+		if rtype != TLS_RECORD_HANDSHAKE {
+			return .Err(io.IoError.New(.InvalidInput, "tls: unexpected record type during handshake"))
+		}
+		PushSlice(self.hsBuf, payload)
+		.Ok(.())
+	}
+
+	fun TakeBufferedAppData(var self, buf: List[U8], maxBytes: I64) -> I64 {
+		let avail = self.appBuf.Len() - self.appPos
+		if avail <= 0 {
+			return 0
+		}
+		let take = if avail < maxBytes { avail } else { maxBytes }
+		buf.AppendSlice(self.appBuf.AsSlice()[self.appPos..self.appPos + take])
+		self.appPos += take
+		if self.appPos == self.appBuf.Len() {
+			self.appBuf.Clear()
+			self.appPos = 0
+		}
+		take
+	}
+
+	/// Processes a decrypted record during application-data reads.
+	/// Returns `> 0` bytes copied to `outBuf`, `0` on clean `close_notify` EOF, or `-1` to keep reading.
+	/// When a peer-initiated `KeyUpdate(update_requested)` requires a reply, appends the encrypted
+	/// reply record (under the old write key) to `outReplyWire` before rotating the write key.
+	fun HandleAppRecord(
+		var self,
+		cipherSuite: U16,
+		rtype: U8,
+		recBuf: Slice[U8],
+		outBuf: List[U8],
+		maxBytes: I64,
+		outReplyWire: List[U8],
+	) -> I64 ! io.IoError {
+		if rtype == TLS_RECORD_APP_DATA {
+			if recBuf.Len() > 0 {
+				let take = if recBuf.Len() < maxBytes {
+					recBuf.Len()
+				} else {
+					maxBytes
+				}
+				outBuf.AppendSlice(recBuf[0..take])
+				if take < recBuf.Len() {
+					self.appBuf.AppendSlice(recBuf[take..recBuf.Len()])
+				}
+				return .Ok(take)
+			}
+			return .Ok(-1)
+		}
+		if rtype == TLS_RECORD_HANDSHAKE {
+			// Post-handshake messages (may be coalesced in one record: NewSessionTicket / KeyUpdate)
+			var hp: I64 = 0
+			for hp + 4 <= recBuf.Len() {
+				let hmType = recBuf[hp]
+				let hmLen = ((recBuf[hp + 1] as I64) << 16) | ((recBuf[hp + 2] as I64) << 8) | (recBuf[hp + 3] as I64)
+				if hp + 4 + hmLen > recBuf.Len() {
+					break
+				}
+				if hmType == TLS_HS_KEY_UPDATE && hmLen >= 1 {
+					let reqUpd = recBuf[hp + 4]
+					// Update peer read traffic secret per RFC 8446 §7.2
+					let hLen = if self.readCipher.isSha384 { 48 } else { 32 }
+					let nextReadSec = try HkdfExpandLabel(
+						self.readCipher.trafficSecret.AsSlice(),
+						"traffic upd",
+						b"",
+						hLen,
+						self.readCipher.isSha384,
+					)
+					self.readCipher.Zeroize()
+					self.readCipher = try TrafficCipher.FromSecret(nextReadSec.AsSlice(), cipherSuite)
+					crypto.Zeroize(nextReadSec.AsSlice())
+					if reqUpd == 1u8 {
+						// RFC 8446 §4.6.3: reply with KeyUpdate(update_not_requested) under old write key, then rotate write key
+						let kuReply: Array[U8, 5] = [TLS_HS_KEY_UPDATE, 0u8, 0u8, 1u8, 0u8]
+						try self.SealRecordInto(TLS_RECORD_HANDSHAKE, kuReply.AsSlice(), outReplyWire)
+						let nextWriteSec = try HkdfExpandLabel(
+							self.writeCipher.trafficSecret.AsSlice(),
+							"traffic upd",
+							b"",
+							hLen,
+							self.writeCipher.isSha384,
+						)
+						self.writeCipher.Zeroize()
+						self.writeCipher = try TrafficCipher.FromSecret(nextWriteSec.AsSlice(), cipherSuite)
+						crypto.Zeroize(nextWriteSec.AsSlice())
+					}
+				}
+				hp += 4 + hmLen
+			}
+			return .Ok(-1)
+		}
+		if rtype == TLS_RECORD_ALERT {
+			let desc = ParseTlsAlertDesc(recBuf)
+			if desc == 0 {
+				self.eof = true
+				return .Ok(0)
+			}
+			return .Err(io.IoError.New(.ConnectionReset, "tls: peer sent alert (desc=" + desc.ToString() + ")"))
+		}
+		.Ok(-1)
+	}
+
+	fun SealCloseNotifyInto(var self, outWire: List[U8]) -> Bool {
+		if self.closed {
+			return false
+		}
+		self.closed = true
+		var wroteAlert = false
+		if self.writeCipher.active {
+			let alert: Array[U8, 2] = [1u8, 0u8] // warning, close_notify
+			match self.SealRecordInto(TLS_RECORD_ALERT, alert.AsSlice(), outWire) {
+				.Ok(_) => {
+					wroteAlert = true
+				}
+				.Err(_) => {}
+			}
+		}
+		self.ZeroizeCiphers()
+		wroteAlert
+	}
+
+	fun BuildFatalAlertInto(var self, desc: U8, outWire: List[U8]) {
+		let alert: Array[U8, 2] = [2u8, desc]
+		if self.writeCipher.active {
+			_ = self.SealRecordInto(TLS_RECORD_ALERT, alert.AsSlice(), outWire)
+		} else {
+			TlsCore.BuildPlainRecordInto(TLS_RECORD_ALERT, alert.AsSlice(), outWire)
+		}
+	}
+}
+
+/// Encrypted TLS 1.3 stream wrapping an underlying byte transport `S`
+/// (such as `net.TcpStream`, `net.UnixStream`, or an in-memory mock pipe).
+///
+/// All cryptographic, X.509, and handshake state lives in non-generic `TlsCore`
+/// and handshake drivers so monomorphizing `Stream[S]` adds minimal code size.
+pub struct Stream[S] {
+	inner: S
+	core: TlsCore
 	pub serverName: String
 	pub negotiatedAlpn: String
 	pub cipherSuite: U16
 }
 
-@Deprecated(message: "use tls.Stream instead", since: "0.22.0", replace: "tls.Stream")
-pub type TlsStream = Stream
+/// Convenience alias for a TLS 1.3 stream over TCP.
+pub type TcpStream = Stream[net.TcpStream]
 
-fun ReadExactTcp(var tcp: net.TcpStream, dst: List[U8], count: I64) -> Unit ! io.IoError {
+@Deprecated(message: "use tls.Stream[net.TcpStream] or tls.TcpStream instead", since: "0.22.0", replace: "tls.TcpStream")
+pub type TlsStream = Stream[net.TcpStream]
+
+fun ReadExactStream[S](var s: S, dst: List[U8], count: I64) -> Unit ! io.IoError where S: io.Reader {
 	let target = dst.Len() + count
 	for dst.Len() < target {
 		let need = target - dst.Len()
-		match tcp.Read(dst, need) {
+		match s.Read(dst, need) {
 			.Ok(n) => {
 				if n == 0 {
 					return .Err(io.IoError.New(.UnexpectedEof, "tls: unexpected EOF from peer"))
@@ -668,13 +937,13 @@ fun ReadExactTcp(var tcp: net.TcpStream, dst: List[U8], count: I64) -> Unit ! io
 	.Ok(.())
 }
 
-fun WriteAllTcp(var tcp: net.TcpStream, data: Slice[U8]) -> Unit ! io.IoError {
+fun WriteAllStream[S](var s: S, data: Slice[U8]) -> Unit ! io.IoError where S: io.Writer {
 	var off: I64 = 0
 	for off < data.Len() {
-		match tcp.Write(data[off..data.Len()]) {
+		match s.Write(data[off..data.Len()]) {
 			.Ok(n) => {
 				if n <= 0 {
-					return .Err(io.IoError.New(.WriteZero, "tls: short write to TCP stream"))
+					return .Err(io.IoError.New(.WriteZero, "tls: short write to underlying stream"))
 				}
 				off += n
 			}
@@ -687,6 +956,10 @@ fun WriteAllTcp(var tcp: net.TcpStream, data: Slice[U8]) -> Unit ! io.IoError {
 		}
 	}
 	.Ok(.())
+}
+
+fun CloseStream[S](var s: S) where S: Close {
+	s.Close()
 }
 
 struct RawRecord {
@@ -861,31 +1134,217 @@ fun ParseCertificateVerifyHeader(msg: Slice[U8]) -> struct(U16, Slice[U8]) ! io.
 	.Ok(.(scheme, msg[8..8 + sigLen]))
 }
 
-def Stream {
+/// Non-generic TLS 1.3 client handshake state machine (RFC 8446).
+struct ClientHandshakeState {
+	clientPriv: Array[U8, 32]
+	transcript: TlsTranscript
+	cipherSuite: U16
+	isSha384: Bool
+	hLen: I64
+	earlySecret: List[U8]
+	hsSecret: List[U8]
+	cHsSecret: List[U8]
+	sHsSecret: List[U8]
+	certChain: List[crypto.X509Cert]
+	gotCertVerify: Bool
+	negotiatedAlpn: String
+}
+
+def ClientHandshakeState {
+	fun Start(config: Config, outWire: List[U8]) -> ClientHandshakeState ! io.IoError {
+		let clientRand = try rand.Bytes(32)
+		let privList = try rand.Bytes(32)
+		var clientPriv: Array[U8, 32] = Array.Zero()
+		var i: I64 = 0
+		for i < 32 {
+			clientPriv[i] = privList[i]
+			i += 1
+		}
+		crypto.Zeroize(privList.AsSlice())
+		let clientPub = crypto.X25519Basepoint(clientPriv)
+
+		var transcript = TlsTranscript.New()
+		let chMsg = BuildClientHello(config.serverName, config.alpn, clientRand.AsSlice(), clientPub)
+		transcript.Update(chMsg.AsSlice())
+		TlsCore.BuildPlainRecordInto(TLS_RECORD_HANDSHAKE, chMsg.AsSlice(), outWire)
+
+		.Ok(ClientHandshakeState{
+			clientPriv: clientPriv
+			transcript: transcript
+			cipherSuite: 0u16
+			isSha384: false
+			hLen: 32
+			earlySecret: []
+			hsSecret: []
+			cHsSecret: []
+			sHsSecret: []
+			certChain: []
+			gotCertVerify: false
+			negotiatedAlpn: ""
+		})
+	}
+
+	fun Zeroize(var self) {
+		crypto.Zeroize(self.clientPriv.AsSlice())
+		crypto.Zeroize(self.earlySecret.AsSlice())
+		crypto.Zeroize(self.hsSecret.AsSlice())
+		crypto.Zeroize(self.cHsSecret.AsSlice())
+		crypto.Zeroize(self.sHsSecret.AsSlice())
+	}
+
+	fun ProcessServerHello(var self, var core: TlsCore, shMsg: Slice[U8]) -> Unit ! io.IoError {
+		if core.HasPendingHandshakeBytes() {
+			return .Err(io.IoError.New(.InvalidInput, "tls: trailing plaintext handshake bytes after ServerHello"))
+		}
+		let parsedSh = try ParseServerHello(shMsg)
+		self.transcript.Update(shMsg)
+		self.cipherSuite = parsedSh.cipherSuite
+		self.isSha384 = parsedSh.isSha384
+		self.hLen = if self.isSha384 { 48 } else { 32 }
+
+		var sharedArr = match crypto.X25519(self.clientPriv, parsedSh.serverPub) {
+			.Ok(s) => s
+			.Err(e) => return .Err(io.IoError.New(.Other, e.message))
+		}
+		crypto.Zeroize(self.clientPriv.AsSlice())
+
+		let zeroHash = List[U8].WithCapacity(self.hLen)
+		var i: I64 = 0
+		for i < self.hLen {
+			zeroHash.Push(0u8)
+			i += 1
+		}
+
+		self.earlySecret = TlsHkdfExtract(b"", zeroHash.AsSlice(), self.isSha384)
+		let emptyHash = TlsEmptyHash(self.isSha384)
+		let derived1 = try TlsDeriveSecret(self.earlySecret.AsSlice(), "derived", emptyHash.AsSlice(), self.isSha384)
+		self.hsSecret = TlsHkdfExtract(derived1.AsSlice(), sharedArr.AsSlice(), self.isSha384)
+		crypto.Zeroize(sharedArr.AsSlice())
+		let chShHash = self.transcript.CurrentHash(self.isSha384)
+		self.cHsSecret = try TlsDeriveSecret(self.hsSecret.AsSlice(), "c hs traffic", chShHash.AsSlice(), self.isSha384)
+		self.sHsSecret = try TlsDeriveSecret(self.hsSecret.AsSlice(), "s hs traffic", chShHash.AsSlice(), self.isSha384)
+
+		core.readCipher = try TrafficCipher.FromSecret(self.sHsSecret.AsSlice(), self.cipherSuite)
+		core.writeCipher = try TrafficCipher.FromSecret(self.cHsSecret.AsSlice(), self.cipherSuite)
+		.Ok(.())
+	}
+
+	fun ProcessEncryptedServerMsg(var self, var core: TlsCore, msg: Slice[U8]) -> Bool ! io.IoError {
+		if msg.Len() < 4 {
+			return .Err(io.IoError.New(.InvalidInput, "tls: truncated handshake message"))
+		}
+		let mtype = msg[0]
+		if mtype == TLS_HS_ENCRYPTED_EXTENSIONS {
+			self.transcript.Update(msg)
+			let alpn = ParseEncryptedExtensionsAlpn(msg)
+			if alpn != "" {
+				self.negotiatedAlpn = alpn
+			}
+			return .Ok(false)
+		}
+		if mtype == TLS_HS_CERTIFICATE {
+			self.transcript.Update(msg)
+			try ParseCertificateMsg(msg, self.certChain)
+			return .Ok(false)
+		}
+		if mtype == TLS_HS_CERTIFICATE_VERIFY {
+			if self.certChain.Len() == 0 {
+				return .Err(io.IoError.New(.InvalidInput, "tls: invalid CertificateVerify"))
+			}
+			let preHash = self.transcript.CurrentHash(self.isSha384)
+			let .(scheme, sigSlice) = try ParseCertificateVerifyHeader(msg)
+			if !VerifyCertVerifySig(self.certChain[0], scheme, sigSlice, preHash.AsSlice()) {
+				return .Err(io.IoError.New(.PermissionDenied, "tls: server CertificateVerify signature failed"))
+			}
+			self.gotCertVerify = true
+			self.transcript.Update(msg)
+			return .Ok(false)
+		}
+		if mtype == TLS_HS_FINISHED {
+			if !self.gotCertVerify {
+				return .Err(io.IoError.New(.PermissionDenied, "tls: server Finished received before CertificateVerify"))
+			}
+			let preFinHash = self.transcript.CurrentHash(self.isSha384)
+			let finKey = try HkdfExpandLabel(self.sHsSecret.AsSlice(), "finished", b"", self.hLen, self.isSha384)
+			let expectedVerify = TlsHmac(finKey.AsSlice(), preFinHash.AsSlice(), self.isSha384)
+			crypto.Zeroize(finKey.AsSlice())
+			if msg.Len() != 4 + self.hLen ||
+					!crypto.ConstantTimeEq(msg[4..4 + self.hLen], expectedVerify.AsSlice()) {
+				return .Err(io.IoError.New(.PermissionDenied, "tls: server Finished MAC mismatch"))
+			}
+			if core.HasPendingHandshakeBytes() {
+				return .Err(io.IoError.New(.InvalidInput, "tls: trailing handshake bytes spanning key change after server Finished"))
+			}
+			self.transcript.Update(msg)
+			return .Ok(true)
+		}
+		// Ignore optional CertificateRequest or unknown benign handshake messages in transcript
+		self.transcript.Update(msg)
+		.Ok(false)
+	}
+
+	fun FinishClient(var self, var core: TlsCore, config: Config, outWire: List[U8]) -> Unit ! io.IoError {
+		// Verify X.509 certificate chain against roots unless skipped
+		if !config.insecureSkipVerify {
+			let roots = if config.customRoots.Len() > 0 {
+				config.customRoots
+			} else {
+				LoadSystemRoots()
+			}
+			let nowUnix = time.SystemTime.Now().UnixSeconds()
+			match crypto.X509VerifyChain(self.certChain, roots, config.serverName, nowUnix) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(io.IoError.New(.PermissionDenied, e.message))
+			}
+		}
+
+		// Derive application traffic secrets (from transcript up to Server Finished)
+		let zeroHash = List[U8].WithCapacity(self.hLen)
+		var i: I64 = 0
+		for i < self.hLen {
+			zeroHash.Push(0u8)
+			i += 1
+		}
+		let emptyHash = TlsEmptyHash(self.isSha384)
+		let sfHash = self.transcript.CurrentHash(self.isSha384)
+		let derived2 = try TlsDeriveSecret(self.hsSecret.AsSlice(), "derived", emptyHash.AsSlice(), self.isSha384)
+		let masterSecret = TlsHkdfExtract(derived2.AsSlice(), zeroHash.AsSlice(), self.isSha384)
+		defer crypto.Zeroize(masterSecret.AsSlice())
+		let cApSecret = try TlsDeriveSecret(masterSecret.AsSlice(), "c ap traffic", sfHash.AsSlice(), self.isSha384)
+		defer crypto.Zeroize(cApSecret.AsSlice())
+		let sApSecret = try TlsDeriveSecret(masterSecret.AsSlice(), "s ap traffic", sfHash.AsSlice(), self.isSha384)
+		defer crypto.Zeroize(sApSecret.AsSlice())
+
+		// Build encrypted client Finished (under client handshake traffic key)
+		let cFinKey = try HkdfExpandLabel(self.cHsSecret.AsSlice(), "finished", b"", self.hLen, self.isSha384)
+		defer crypto.Zeroize(cFinKey.AsSlice())
+		let cVerifyData = TlsHmac(cFinKey.AsSlice(), sfHash.AsSlice(), self.isSha384)
+		let cFinMsg = List[U8].WithCapacity(4 + self.hLen)
+		cFinMsg.Push(TLS_HS_FINISHED)
+		PushU24BE(cFinMsg, self.hLen)
+		PushSlice(cFinMsg, cVerifyData.AsSlice())
+		try core.SealRecordInto(TLS_RECORD_HANDSHAKE, cFinMsg.AsSlice(), outWire)
+
+		// Switch to application traffic ciphers
+		core.ZeroizeCiphers()
+		core.readCipher = try TrafficCipher.FromSecret(sApSecret.AsSlice(), self.cipherSuite)
+		core.writeCipher = try TrafficCipher.FromSecret(cApSecret.AsSlice(), self.cipherSuite)
+		.Ok(.())
+	}
+}
+
+def[S] Stream[S] {
 	fun WritePlainRecord(var self, contentType: U8, payload: Slice[U8]) -> Unit ! io.IoError {
 		let rec = List[U8].WithCapacity(5 + payload.Len())
-		rec.Push(contentType)
-		rec.Push(0x03u8)
-		rec.Push(0x03u8)
-		PushU16BE(rec, payload.Len() as U16)
-		PushSlice(rec, payload)
-		WriteAllTcp(var self.tcp, rec.AsSlice())
+		TlsCore.BuildPlainRecordInto(contentType, payload, rec)
+		WriteAllStream[S](var self.inner, rec.AsSlice())
 	}
 
 	fun WriteEncryptedRecord(var self, innerType: U8, payload: Slice[U8]) -> Unit ! io.IoError {
-		let inner = TlsAcquireBuf(payload.Len() + 1)
-		defer TlsReleaseBuf(inner)
-		inner.AppendSlice(payload)
-		inner.Push(innerType)
-		let ctLen = inner.Len() + 16
-		var hdr: Array[U8, 5] = [
-			TLS_RECORD_APP_DATA, 0x03u8, 0x03u8, ((ctLen >> 8) & 0xff) as U8, (ctLen & 0xff) as U8,
-		]
-		let rec = TlsAcquireBuf(5 + ctLen)
+		let rec = TlsAcquireBuf(5 + payload.Len() + 17)
 		defer TlsReleaseBuf(rec)
-		rec.AppendSlice(hdr.AsSlice())
-		try self.writeCipher.SealInto(rec, inner.AsSlice(), hdr.AsSlice())
-		WriteAllTcp(var self.tcp, rec.AsSlice())
+		try self.core.SealRecordInto(innerType, payload, rec)
+		WriteAllStream[S](var self.inner, rec.AsSlice())
 	}
 
 	fun ReadRecordInto(var self, outPayload: List[U8]) -> U8 ! io.IoError {
@@ -896,13 +1355,13 @@ def Stream {
 		defer TlsReleaseBuf(wire)
 		for true {
 			hdr.Clear()
-			try ReadExactTcp(var self.tcp, hdr, 5)
+			try ReadExactStream[S](var self.inner, hdr, 5)
 			let .(rtype, rlen) = try ParseTlsRecordHeader(hdr.AsSlice())
 			wire.Clear()
 			if rlen > 0 {
-				try ReadExactTcp(var self.tcp, wire, rlen)
+				try ReadExactStream[S](var self.inner, wire, rlen)
 			}
-			// Ignore middlebox compatibility ChangeCipherSpec records (RFC 8446 §5: must be single 0x01 byte, bounded)
+			// Ignore middlebox compatibility ChangeCipherSpec records (RFC 8446 §5: single 0x01 byte, bounded)
 			if rtype == TLS_RECORD_CCS {
 				if rlen != 1 || wire[0] != 1u8 {
 					return .Err(io.IoError.New(.InvalidInput, "tls: malformed ChangeCipherSpec record"))
@@ -913,29 +1372,7 @@ def Stream {
 				}
 				continue
 			}
-			if self.readCipher.active {
-				if rtype == TLS_RECORD_APP_DATA {
-					let pt = TlsAcquireBuf(if rlen > 16 { rlen - 16 } else { 16 })
-					defer TlsReleaseBuf(pt)
-					try self.readCipher.OpenInto(pt, wire.AsSlice(), hdr.AsSlice())
-					// Strip trailing zero padding to locate inner content type
-					let .(innerType, end) = try StripTlsInnerPlaintext(pt.AsSlice())
-					if end > 0 {
-						outPayload.AppendSlice(pt.AsSlice()[0..end])
-					}
-					return .Ok(innerType)
-				}
-				if rtype == TLS_RECORD_HANDSHAKE {
-					return .Err(io.IoError.New(.InvalidInput, "tls: unexpected plaintext handshake record after encryption enabled"))
-				}
-				if rtype != TLS_RECORD_ALERT {
-					return .Err(io.IoError.New(.InvalidInput, "tls: unexpected outer record type after encryption enabled"))
-				}
-			}
-			if wire.Len() > 0 {
-				outPayload.AppendSlice(wire.AsSlice())
-			}
-			return .Ok(rtype)
+			return self.core.DecryptOrPassRecord(rtype, hdr.AsSlice(), wire.AsSlice(), outPayload)
 		}
 		.Err(io.IoError.New(.Other, "tls: unreachable"))
 	}
@@ -948,240 +1385,68 @@ def Stream {
 
 	fun ReadHandshakeMsg(var self) -> List[U8] ! io.IoError {
 		for true {
-			let avail = self.hsBuf.Len() - self.hsPos
-			if avail >= 4 {
-				let mlen = ((self.hsBuf[self.hsPos + 1] as I64) << 16) |
-					((self.hsBuf[self.hsPos + 2] as I64) << 8) | (self.hsBuf[self.hsPos + 3] as I64)
-				if mlen > 262144 {
-					return .Err(io.IoError.New(.InvalidInput, "tls: handshake message exceeds 256 KiB limit"))
-				}
-				let total = 4 + mlen
-				if avail >= total {
-					let msg = List[U8].WithCapacity(total)
-					var i: I64 = 0
-					for i < total {
-						msg.Push(self.hsBuf[self.hsPos + i])
-						i += 1
-					}
-					self.hsPos += total
-					if self.hsPos == self.hsBuf.Len() {
-						self.hsBuf.Clear()
-						self.hsPos = 0
-					}
-					return .Ok(msg)
-				}
+			match try self.core.TryPopHandshakeMsg() {
+				.Some(msg) => return .Ok(msg)
+				.None => {}
 			}
 			let rec = try self.ReadRecord()
-			if rec.contentType == TLS_RECORD_ALERT {
-				let desc = ParseTlsAlertDesc(rec.payload.AsSlice())
-				return .Err(io.IoError.New(.ConnectionReset, "tls: received alert during handshake (desc=" + desc.ToString() + ")"))
-			}
-			if rec.contentType != TLS_RECORD_HANDSHAKE {
-				return .Err(io.IoError.New(.InvalidInput, "tls: unexpected record type during handshake"))
-			}
-			PushSlice(self.hsBuf, rec.payload.AsSlice())
+			try self.core.PushHandshakeRecord(rec.contentType, rec.payload.AsSlice())
 		}
 		.Err(io.IoError.New(.Other, "tls: unreachable"))
 	}
 
-	/// Performs a TLS 1.3 client handshake over an already-connected `net.TcpStream`.
-	pub fun ConnectWith(tcp: net.TcpStream, config: Config) -> Stream ! io.IoError {
-		let clientRand = try rand.Bytes(32)
-		let privList = try rand.Bytes(32)
-		var clientPriv: Array[U8, 32] = Array.Zero()
-		var i: I64 = 0
-		for i < 32 {
-			clientPriv[i] = privList[i]
-			i += 1
-		}
-		crypto.Zeroize(privList.AsSlice())
-		let clientPub = crypto.X25519Basepoint(clientPriv)
+	/// Performs a TLS 1.3 client handshake over an already-connected transport `stream`.
+	pub fun ConnectWith(stream: S, config: Config) -> Stream[S] ! io.IoError {
+		let chWire = List[U8].WithCapacity(300)
+		var hs = try ClientHandshakeState.Start(config, chWire)
+		defer hs.Zeroize()
 
-		var st = Stream{
-			tcp: tcp
-			readCipher: TrafficCipher.Inactive()
-			writeCipher: TrafficCipher.Inactive()
-			hsBuf: []
-			hsPos: 0
-			appBuf: []
-			appPos: 0
-			eof: false
-			closed: false
+		var st = Stream[S]{
+			inner: stream
+			core: TlsCore.New()
 			serverName: config.serverName
 			negotiatedAlpn: ""
 			cipherSuite: 0u16
 		}
-
-		var transcript = TlsTranscript.New()
-		let chMsg = BuildClientHello(config.serverName, config.alpn, clientRand.AsSlice(), clientPub)
-		transcript.Update(chMsg.AsSlice())
-		try st.WritePlainRecord(TLS_RECORD_HANDSHAKE, chMsg.AsSlice())
-
-		// Read ServerHello
-		let shMsg = try st.ReadHandshakeMsg()
-		if st.hsPos != st.hsBuf.Len() {
-			crypto.Zeroize(clientPriv.AsSlice())
-			return .Err(io.IoError.New(.InvalidInput, "tls: trailing plaintext handshake bytes after ServerHello"))
-		}
-		let parsedSh = match ParseServerHello(shMsg.AsSlice()) {
-			.Ok(v) => v
-			.Err(e) => {
-				crypto.Zeroize(clientPriv.AsSlice())
-				return .Err(e)
-			}
-		}
-		transcript.Update(shMsg.AsSlice())
-		let suite = parsedSh.cipherSuite
-		let isSha384 = parsedSh.isSha384
-		let serverPub = parsedSh.serverPub
-		st.cipherSuite = suite
-
-		// Compute X25519 shared secret and derive handshake traffic keys
-		var sharedArr = match crypto.X25519(clientPriv, serverPub) {
-			.Ok(s) => s
-			.Err(e) => {
-				crypto.Zeroize(clientPriv.AsSlice())
-				return .Err(io.IoError.New(.Other, e.message))
-			}
-		}
-		crypto.Zeroize(clientPriv.AsSlice())
-
-		let hLen = if isSha384 { 48 } else { 32 }
-		let zeroHash = List[U8].WithCapacity(hLen)
-		i = 0
-		for i < hLen {
-			zeroHash.Push(0u8)
-			i += 1
-		}
-
-		let earlySecret = TlsHkdfExtract(b"", zeroHash.AsSlice(), isSha384)
-		let emptyHash = TlsEmptyHash(isSha384)
-		let derived1 = try TlsDeriveSecret(earlySecret.AsSlice(), "derived", emptyHash.AsSlice(), isSha384)
-		let hsSecret = TlsHkdfExtract(derived1.AsSlice(), sharedArr.AsSlice(), isSha384)
-		crypto.Zeroize(sharedArr.AsSlice())
-		let chShHash = transcript.CurrentHash(isSha384)
-		let cHsSecret = try TlsDeriveSecret(hsSecret.AsSlice(), "c hs traffic", chShHash.AsSlice(), isSha384)
-		let sHsSecret = try TlsDeriveSecret(hsSecret.AsSlice(), "s hs traffic", chShHash.AsSlice(), isSha384)
-
 		var cleanupOnErr = true
 		defer {
 			if cleanupOnErr {
-				st.readCipher.Zeroize()
-				st.writeCipher.Zeroize()
+				st.core.ZeroizeCiphers()
 			}
 		}
 
-		st.readCipher = try TrafficCipher.FromSecret(sHsSecret.AsSlice(), suite)
-		st.writeCipher = try TrafficCipher.FromSecret(cHsSecret.AsSlice(), suite)
+		try WriteAllStream[S](var st.inner, chWire.AsSlice())
 
-		// Read server encrypted handshake flight: EncryptedExtensions, Certificate, CertificateVerify, Finished
-		let certChain: List[crypto.X509Cert] = []
-		var gotCertVerify = false
+		let shMsg = try st.ReadHandshakeMsg()
+		try hs.ProcessServerHello(var st.core, shMsg.AsSlice())
+		st.cipherSuite = hs.cipherSuite
+
 		var gotServerFinished = false
-
 		for !gotServerFinished {
 			let msg = try st.ReadHandshakeMsg()
-			if msg.Len() < 4 {
-				return .Err(io.IoError.New(.InvalidInput, "tls: truncated handshake message"))
-			}
-			let mtype = msg[0]
-			if mtype == TLS_HS_ENCRYPTED_EXTENSIONS {
-				transcript.Update(msg.AsSlice())
-				let alpn = ParseEncryptedExtensionsAlpn(msg.AsSlice())
-				if alpn != "" {
-					st.negotiatedAlpn = alpn
-				}
-			} else if mtype == TLS_HS_CERTIFICATE {
-				transcript.Update(msg.AsSlice())
-				try ParseCertificateMsg(msg.AsSlice(), certChain)
-			} else if mtype == TLS_HS_CERTIFICATE_VERIFY {
-				if certChain.Len() == 0 {
-					return .Err(io.IoError.New(.InvalidInput, "tls: invalid CertificateVerify"))
-				}
-				let preHash = transcript.CurrentHash(isSha384)
-				let .(scheme, sigSlice) = try ParseCertificateVerifyHeader(msg.AsSlice())
-				if !VerifyCertVerifySig(certChain[0], scheme, sigSlice, preHash.AsSlice()) {
-					return .Err(io.IoError.New(.PermissionDenied, "tls: server CertificateVerify signature failed"))
-				}
-				gotCertVerify = true
-				transcript.Update(msg.AsSlice())
-			} else if mtype == TLS_HS_FINISHED {
-				if !gotCertVerify {
-					return .Err(io.IoError.New(.PermissionDenied, "tls: server Finished received before CertificateVerify"))
-				}
-				let preFinHash = transcript.CurrentHash(isSha384)
-				let finKey = try HkdfExpandLabel(sHsSecret.AsSlice(), "finished", b"", hLen, isSha384)
-				let expectedVerify = TlsHmac(finKey.AsSlice(), preFinHash.AsSlice(), isSha384)
-				if msg.Len() != 4 + hLen ||
-						!crypto.ConstantTimeEq(msg.AsSlice()[4..4 + hLen], expectedVerify.AsSlice()) {
-					return .Err(io.IoError.New(.PermissionDenied, "tls: server Finished MAC mismatch"))
-				}
-				if st.hsPos != st.hsBuf.Len() {
-					return .Err(io.IoError.New(
-						.InvalidInput,
-						"tls: trailing handshake bytes spanning key change after server Finished",
-					))
-				}
-				transcript.Update(msg.AsSlice())
-				gotServerFinished = true
-			} else {
-				// Ignore optional CertificateRequest or unknown benign handshake messages in transcript
-				transcript.Update(msg.AsSlice())
-			}
+			gotServerFinished = try hs.ProcessEncryptedServerMsg(var st.core, msg.AsSlice())
 		}
+		st.negotiatedAlpn = hs.negotiatedAlpn
 
-		// Verify X.509 certificate chain against roots unless skipped
-		if !config.insecureSkipVerify {
-			let roots = if config.customRoots.Len() > 0 {
-				config.customRoots
-			} else {
-				LoadSystemRoots()
-			}
-			let nowUnix = time.SystemTime.Now().UnixSeconds()
-			match crypto.X509VerifyChain(certChain, roots, config.serverName, nowUnix) {
-				.Ok(_) => {}
-				.Err(e) => {
-					return .Err(io.IoError.New(.PermissionDenied, e.message))
-				}
-			}
-		}
+		let finWire = List[U8].WithCapacity(96)
+		try hs.FinishClient(var st.core, config, finWire)
+		try WriteAllStream[S](var st.inner, finWire.AsSlice())
 
-		// Derive application traffic secrets (from transcript up to Server Finished)
-		let sfHash = transcript.CurrentHash(isSha384)
-		let derived2 = try TlsDeriveSecret(hsSecret.AsSlice(), "derived", emptyHash.AsSlice(), isSha384)
-		let masterSecret = TlsHkdfExtract(derived2.AsSlice(), zeroHash.AsSlice(), isSha384)
-		let cApSecret = try TlsDeriveSecret(masterSecret.AsSlice(), "c ap traffic", sfHash.AsSlice(), isSha384)
-		let sApSecret = try TlsDeriveSecret(masterSecret.AsSlice(), "s ap traffic", sfHash.AsSlice(), isSha384)
-
-		// Send client Finished (encrypted with client handshake traffic key)
-		let cFinKey = try HkdfExpandLabel(cHsSecret.AsSlice(), "finished", b"", hLen, isSha384)
-		let cVerifyData = TlsHmac(cFinKey.AsSlice(), sfHash.AsSlice(), isSha384)
-		let cFinMsg = List[U8].WithCapacity(4 + hLen)
-		cFinMsg.Push(TLS_HS_FINISHED)
-		PushU24BE(cFinMsg, hLen)
-		PushSlice(cFinMsg, cVerifyData.AsSlice())
-		try st.WriteEncryptedRecord(TLS_RECORD_HANDSHAKE, cFinMsg.AsSlice())
-
-		// Switch to application traffic ciphers and zeroize handshake secrets
-		st.readCipher.Zeroize()
-		st.writeCipher.Zeroize()
-		st.readCipher = try TrafficCipher.FromSecret(sApSecret.AsSlice(), suite)
-		st.writeCipher = try TrafficCipher.FromSecret(cApSecret.AsSlice(), suite)
-
-		crypto.Zeroize(earlySecret.AsSlice())
-		crypto.Zeroize(hsSecret.AsSlice())
-		crypto.Zeroize(cHsSecret.AsSlice())
-		crypto.Zeroize(sHsSecret.AsSlice())
-		crypto.Zeroize(masterSecret.AsSlice())
-		crypto.Zeroize(cApSecret.AsSlice())
-		crypto.Zeroize(sApSecret.AsSlice())
 		cleanupOnErr = false
-
 		.Ok(st)
 	}
 
+	/// Zeroizes TLS session keys and returns the underlying transport `S` without closing it.
+	pub fun IntoInner(var self) -> S {
+		self.core.ZeroizeCiphers()
+		self.core.closed = true
+		self.inner
+	}
+}
+
+def Stream[net.TcpStream] {
 	/// Connects to `host:port` over TCP and establishes a verified TLS 1.3 session.
-	pub fun Connect(host: String, port: U16) -> Stream ! io.IoError {
+	pub fun Connect(host: String, port: U16) -> Stream[net.TcpStream] ! io.IoError {
 		let ip = match net.IpAddr.Parse(host) {
 			.Some(a) => a
 			.None => {
@@ -1194,7 +1459,7 @@ def Stream {
 		}
 		var tcp = try net.TcpStream.Connect(net.SocketAddr.New(ip, port))
 		let cfg = Config{ serverName: host }
-		match Stream.ConnectWith(tcp, cfg) {
+		match Stream[net.TcpStream].ConnectWith(tcp, cfg) {
 			.Ok(s) => .Ok(s)
 			.Err(e) => {
 				tcp.Close()
@@ -1205,134 +1470,68 @@ def Stream {
 
 	/// Sets the receive timeout on the underlying TCP stream (`Duration.Zero()` or negative disables the timeout).
 	pub fun SetReadTimeout(var self, d: time.Duration) {
-		self.tcp.SetReadTimeout(d)
+		self.inner.SetReadTimeout(d)
 	}
 
 	/// Sets the send timeout on the underlying TCP stream (`Duration.Zero()` or negative disables the timeout).
 	pub fun SetWriteTimeout(var self, d: time.Duration) {
-		self.tcp.SetWriteTimeout(d)
-	}
-
-	/// Sends a TLS `close_notify` alert, zeroizes session keys, and closes the underlying TCP stream.
-	pub fun Close(var self) {
-		if self.closed {
-			return
-		}
-		self.closed = true
-		if self.writeCipher.active {
-			var alert: Array[U8, 2] = [1u8, 0u8] // warning, close_notify
-			_ = self.WriteEncryptedRecord(TLS_RECORD_ALERT, alert.AsSlice())
-		}
-		self.readCipher.Zeroize()
-		self.writeCipher.Zeroize()
-		self.tcp.Close()
+		self.inner.SetWriteTimeout(d)
 	}
 }
 
-def Stream: io.Reader {
+def Stream[net.UnixStream] {
+	/// Sets the receive timeout on the underlying Unix Domain Socket stream (`Duration.Zero()` or negative disables).
+	pub fun SetReadTimeout(var self, d: time.Duration) {
+		self.inner.SetReadTimeout(d)
+	}
+
+	/// Sets the send timeout on the underlying Unix Domain Socket stream (`Duration.Zero()` or negative disables).
+	pub fun SetWriteTimeout(var self, d: time.Duration) {
+		self.inner.SetWriteTimeout(d)
+	}
+}
+
+def[S] Stream[S]: io.Reader, io.Writer, Close {
 	/// Reads decrypted application data into `buf` (up to `maxBytes`), returning `0` on clean TLS EOF.
 	pub fun Read(var self, buf: List[U8], maxBytes: I64) -> I64 ! io.IoError {
 		if maxBytes <= 0 {
 			return .Ok(0)
 		}
-		let avail = self.appBuf.Len() - self.appPos
-		if avail > 0 {
-			let take = if avail < maxBytes { avail } else { maxBytes }
-			buf.AppendSlice(self.appBuf.AsSlice()[self.appPos..self.appPos + take])
-			self.appPos += take
-			if self.appPos == self.appBuf.Len() {
-				self.appBuf.Clear()
-				self.appPos = 0
-			}
-			return .Ok(take)
+		let buffered = self.core.TakeBufferedAppData(buf, maxBytes)
+		if buffered > 0 {
+			return .Ok(buffered)
 		}
-		if self.eof {
+		if self.core.eof {
 			return .Ok(0)
 		}
 		let recBuf = TlsAcquireBuf(16384)
 		defer TlsReleaseBuf(recBuf)
+		let replyWire = TlsAcquireBuf(64)
+		defer TlsReleaseBuf(replyWire)
 		for true {
 			recBuf.Clear()
 			let rtype = match self.ReadRecordInto(recBuf) {
 				.Ok(rt) => rt
 				.Err(e) => {
 					if e.kind == .UnexpectedEof {
-						self.eof = true
+						self.core.eof = true
 						return .Ok(0)
 					}
 					return .Err(e)
 				}
 			}
-			if rtype == TLS_RECORD_APP_DATA {
-				if recBuf.Len() > 0 {
-					let take = if recBuf.Len() < maxBytes {
-						recBuf.Len()
-					} else {
-						maxBytes
-					}
-					buf.AppendSlice(recBuf.AsSlice()[0..take])
-					if take < recBuf.Len() {
-						self.appBuf.AppendSlice(recBuf.AsSlice()[take..recBuf.Len()])
-					}
-					return .Ok(take)
-				}
-			} else if rtype == TLS_RECORD_HANDSHAKE {
-				// Post-handshake messages (may be coalesced in one record: NewSessionTicket / KeyUpdate)
-				var hp: I64 = 0
-				for hp + 4 <= recBuf.Len() {
-					let hmType = recBuf[hp]
-					let hmLen = ((recBuf[hp + 1] as I64) << 16) | ((recBuf[hp + 2] as I64) << 8) |
-						(recBuf[hp + 3] as I64)
-					if hp + 4 + hmLen > recBuf.Len() {
-						break
-					}
-					if hmType == TLS_HS_KEY_UPDATE && hmLen >= 1 {
-						let reqUpd = recBuf[hp + 4]
-						// Update server read traffic secret per RFC 8446 §7.2
-						let hLen = if self.readCipher.isSha384 { 48 } else { 32 }
-						let nextReadSec = try HkdfExpandLabel(
-							self.readCipher.trafficSecret.AsSlice(),
-							"traffic upd",
-							b"",
-							hLen,
-							self.readCipher.isSha384,
-						)
-						self.readCipher.Zeroize()
-						self.readCipher = try TrafficCipher.FromSecret(nextReadSec.AsSlice(), self.cipherSuite)
-						crypto.Zeroize(nextReadSec.AsSlice())
-						if reqUpd == 1u8 {
-							// RFC 8446 §4.6.3: reply with KeyUpdate(update_not_requested) under old write key, then rotate write key
-							var kuReply: Array[U8, 5] = [TLS_HS_KEY_UPDATE, 0u8, 0u8, 1u8, 0u8]
-							try self.WriteEncryptedRecord(TLS_RECORD_HANDSHAKE, kuReply.AsSlice())
-							let nextWriteSec = try HkdfExpandLabel(
-								self.writeCipher.trafficSecret.AsSlice(),
-								"traffic upd",
-								b"",
-								hLen,
-								self.writeCipher.isSha384,
-							)
-							self.writeCipher.Zeroize()
-							self.writeCipher = try TrafficCipher.FromSecret(nextWriteSec.AsSlice(), self.cipherSuite)
-							crypto.Zeroize(nextWriteSec.AsSlice())
-						}
-					}
-					hp += 4 + hmLen
-				}
-			} else if rtype == TLS_RECORD_ALERT {
-				let desc = ParseTlsAlertDesc(recBuf.AsSlice())
-				if desc == 0 {
-					// close_notify
-					self.eof = true
-					return .Ok(0)
-				}
-				return .Err(io.IoError.New(.ConnectionReset, "tls: peer sent alert (desc=" + desc.ToString() + ")"))
+			replyWire.Clear()
+			let rc = try self.core.HandleAppRecord(self.cipherSuite, rtype, recBuf.AsSlice(), buf, maxBytes, replyWire)
+			if replyWire.Len() > 0 {
+				try WriteAllStream[S](var self.inner, replyWire.AsSlice())
+			}
+			if rc >= 0 {
+				return .Ok(rc)
 			}
 		}
 		.Ok(0)
 	}
-}
 
-def Stream: io.Writer {
 	/// Encrypts and writes `data` as one or more TLS 1.3 application_data records.
 	pub fun Write(var self, data: Slice[U8]) -> I64 ! io.IoError {
 		let n = data.Len()
@@ -1350,5 +1549,18 @@ def Stream: io.Writer {
 			off += chunk
 		}
 		.Ok(n)
+	}
+
+	/// Sends a TLS `close_notify` alert, zeroizes session keys, and closes the underlying stream.
+	pub fun Close(var self) {
+		if self.core.closed {
+			return
+		}
+		let alertWire = TlsAcquireBuf(32)
+		defer TlsReleaseBuf(alertWire)
+		if self.core.SealCloseNotifyInto(alertWire) && alertWire.Len() > 0 {
+			_ = WriteAllStream[S](var self.inner, alertWire.AsSlice())
+		}
+		CloseStream[S](var self.inner)
 	}
 }
