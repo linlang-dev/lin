@@ -91,6 +91,20 @@ unsafe fun WinWSAGetLastError() -> CInt
 @Extern("ioctlsocket", lib: "ws2_32")
 unsafe fun WinNetIoctlSocket(s: USize, cmd: U32, argp: *U32) -> CInt
 
+@Extern("GetFileSizeEx", lib: "kernel32")
+unsafe fun WinNetGetFileSizeEx(hFile: *CVoid, outSize: *I64) -> CInt
+
+@Extern("SetFilePointerEx", lib: "kernel32")
+unsafe fun WinNetSetFilePointerEx(hFile: *CVoid, dist: I64, newPos: ?*I64, moveMethod: U32) -> CInt
+
+@Extern("GetOverlappedResult", lib: "kernel32")
+unsafe fun WinNetGetOverlappedResult(
+	hFile: *CVoid,
+	lpOverlapped: *CVoid,
+	lpNumberOfBytesTransferred: *U32,
+	bWait: CInt,
+) -> CInt
+
 @ReprC
 struct WinOverlappedEntry {
 	pub lpCompletionKey: U64
@@ -279,13 +293,13 @@ fun MapWinNetpollError(err: I64) -> I64 {
 	if err == 10004 { // WSAEINTR
 		return -6
 	}
-	if err == 10013 { // WSAEACCES
+	if err == 10013 || err == 5 { // WSAEACCES | ERROR_ACCESS_DENIED
 		return -7
 	}
 	if err == 10048 { // WSAEADDRINUSE
 		return -8
 	}
-	if err == 10022 { // WSAEINVAL
+	if err == 10022 || err == 87 { // WSAEINVAL | ERROR_INVALID_PARAMETER
 		return -9
 	}
 	if err == 2 || err == 3 { // ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND
@@ -836,6 +850,202 @@ pub fun LinNetpollWinUdpRecvBatch(
 			recvd += 1
 		}
 		recvd
+	}
+}
+
+@NoGC
+@Export("lin_netpoll_win_transmit_file")
+pub fun LinNetpollWinTransmitFile(
+	sock: I64,
+	pathCstr: *CChar,
+	offset: I64,
+	count: I64,
+	transmitPtr: ?*CVoid,
+	timeoutNs: I64,
+	skipSync: I64,
+) -> I64 {
+	if sock == -1 || offset < 0 {
+		return -9
+	}
+	unsafe {
+		if pathCstr as I64 == 0 {
+			return -9
+		}
+		// Fast stack UTF-8 -> UTF-16 conversion avoids malloc/free for normal paths (< 512 WCHARs).
+		let wStack: Array[U16, 512] = Array.Zero()
+		let wLen = WinMultiByteToWideChar(
+			65001 as U32,
+			0 as U32,
+			pathCstr,
+			-1 as CInt,
+			.Some(wStack.AsPtr()),
+			512 as CInt,
+		)
+		var hFile: *CVoid = 0 as I64 as *CVoid
+		if wLen as I64 > 0 {
+			// GENERIC_READ = 0x80000000, FILE_SHARE_READ|WRITE|DELETE = 7, OPEN_EXISTING = 3,
+			// FILE_FLAG_SEQUENTIAL_SCAN (0x08000000) | FILE_ATTRIBUTE_NORMAL (0x80) = 0x08000080
+			hFile = WinCreateFileW(wStack.AsPtr(), 0x80000000 as U32, 7 as U32, .None, 3 as U32, 0x08000080 as U32, .None)
+		} else {
+			let wpath = WinUtf8CstrToWide(pathCstr)
+			if wpath as I64 == 0 {
+				return -1
+			}
+			hFile = WinCreateFileW(wpath, 0x80000000 as U32, 7 as U32, .None, 3 as U32, 0x08000080 as U32, .None)
+			c_free(wpath as *CVoid)
+		}
+		if hFile as I64 == 0 || hFile as I64 == -1 {
+			return MapWinNetpollError(WinGetLastError() as I64)
+		}
+		var fileSize: I64 = 0
+		if WinNetGetFileSizeEx(hFile, &fileSize) as I64 == 0 {
+			let err = WinGetLastError() as I64
+			_ = WinCloseHandle(hFile)
+			return MapWinNetpollError(err)
+		}
+		if count == 0 || offset >= fileSize {
+			_ = WinCloseHandle(hFile)
+			return 0
+		}
+		let avail = fileSize - offset
+		let toSend = if count < 0 || count > avail {
+			avail
+		} else {
+			count
+		}
+		if toSend <= 0 {
+			_ = WinCloseHandle(hFile)
+			return 0
+		}
+		if !NatNetpollEnsureInit() {
+			_ = WinCloseHandle(hFile)
+			return -1
+		}
+		EnsureSchedStarted()
+		let deadlineNs = if timeoutNs > 0 {
+			NetpollSafeDeadlineNs(LinOsNowNanos(), timeoutNs)
+		} else {
+			0
+		}
+
+		// Primary path: kernel zero-copy Winsock2 TransmitFile via IOCP.
+		if let .Some(tfRaw) = transmitPtr {
+			let transmitFile = tfRaw as CFunc[(USize, *CVoid, U32, U32, *CVoid, ?*CVoid, U32) -> CInt]
+			var sentTotal: I64 = 0
+			for sentTotal < toSend {
+				let rem = toSend - sentTotal
+				let chunk = if rem > 16777216 { 16777216 } else { rem }
+				var op = NewIocpOp()
+				op.ovOffset = (offset + sentTotal) as U64
+				// TF_USE_KERNEL_APC (0x20) executes file reads via kernel APC instead of worker thread hops.
+				let ok = transmitFile(
+					sock as USize,
+					hFile,
+					chunk as U32,
+					65536 as U32,
+					&op as *CVoid,
+					.None,
+					0x20 as U32,
+				)
+				if ok as I64 != 0 {
+					if skipSync != 0 {
+						var xfer: U32 = 0 as U32
+						let gorOk = WinNetGetOverlappedResult(sock as U64 as *CVoid, &op as *CVoid, &xfer, 0 as CInt)
+						let n = if gorOk as I64 != 0 && xfer > 0 as U32 {
+							xfer as I64
+						} else {
+							chunk
+						}
+						sentTotal += n
+						continue
+					}
+				} else {
+					let err = WinWSAGetLastError() as I64
+					if err != 997 && err != 996 { // WSA_IO_PENDING | ERROR_IO_INCOMPLETE
+						_ = WinCloseHandle(hFile)
+						return MapWinNetpollError(err)
+					}
+				}
+				var remNs: I64 = 0
+				if timeoutNs > 0 {
+					remNs = deadlineNs - LinOsNowNanos()
+					if remNs <= 0 {
+						remNs = 1
+					}
+				}
+				let timedOut = WinWaitIocpOp(sock, &op, remNs)
+				if op.errCode as I64 != 0 {
+					_ = WinCloseHandle(hFile)
+					if timedOut {
+						return -2
+					}
+					return MapWinNetpollError(op.errCode as I64)
+				}
+				let n = op.bytes as I64
+				if n <= 0 {
+					break
+				}
+				sentTotal += n
+			}
+			_ = WinCloseHandle(hFile)
+			return sentTotal
+		}
+
+		// Safe fallback when WSAID_TRANSMITFILE extension is unavailable.
+		if offset > 0 && WinNetSetFilePointerEx(hFile, offset, .None, 0 as U32) as I64 == 0 {
+			let err = WinGetLastError() as I64
+			_ = WinCloseHandle(hFile)
+			return MapWinNetpollError(err)
+		}
+		let buf = c_calloc(1 as CSize, 65536 as CSize) as *U8
+		if buf as I64 == 0 {
+			_ = WinCloseHandle(hFile)
+			return -1
+		}
+		var sentTotal: I64 = 0
+		for sentTotal < toSend {
+			let rem = toSend - sentTotal
+			let want = if rem > 65536 { 65536 } else { rem }
+			var got: U32 = 0 as U32
+			if WinReadFile(hFile, buf as *CVoid, want as U32, &got, .None) as I64 == 0 {
+				let err = WinGetLastError() as I64
+				c_free(buf as *CVoid)
+				_ = WinCloseHandle(hFile)
+				return MapWinNetpollError(err)
+			}
+			if got == 0 as U32 {
+				break
+			}
+			var off: I64 = 0
+			let gotI = got as I64
+			for off < gotI {
+				var remNs: I64 = 0
+				if timeoutNs > 0 {
+					remNs = deadlineNs - LinOsNowNanos()
+					if remNs <= 0 {
+						c_free(buf as *CVoid)
+						_ = WinCloseHandle(hFile)
+						return -2
+					}
+				}
+				let w = LinNetpollWinSend(sock, buf + off, gotI - off, remNs, skipSync)
+				if w < 0 {
+					c_free(buf as *CVoid)
+					_ = WinCloseHandle(hFile)
+					return w
+				}
+				if w == 0 {
+					c_free(buf as *CVoid)
+					_ = WinCloseHandle(hFile)
+					return -5
+				}
+				off += w
+				sentTotal += w
+			}
+		}
+		c_free(buf as *CVoid)
+		_ = WinCloseHandle(hFile)
+		sentTotal
 	}
 }
 

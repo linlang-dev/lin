@@ -3,6 +3,7 @@
 @file:When(BuildTarget.HAS_NET && BuildTarget.IS_UNIX)
 
 import core.ffi
+import std.io
 import std.runtime
 import std.time
 
@@ -51,6 +52,12 @@ fun posix_recvfrom(
 
 @Extern("close")
 fun unix_close(fd: ffi.CInt) -> ffi.CInt
+
+@Extern("open")
+fun unix_open_ro(path: *ffi.CChar, flags: ffi.CInt) -> ffi.CInt
+
+@Extern("lseek")
+fun unix_lseek(fd: ffi.CInt, offset: I64, whence: ffi.CInt) -> I64
 
 @Extern("getsockname")
 fun unix_getsockname(fd: ffi.CInt, addr: *ffi.CVoid, addrlen: *U32) -> ffi.CInt
@@ -144,6 +151,9 @@ fun UnixMapErrnoCode(err: I64) -> I64 {
 	}
 	if err == 2 { // ENOENT
 		return -10
+	}
+	if err == 21 { // EISDIR
+		return -12
 	}
 	if HasSockAddrLen() {
 		if err == 54 { // ECONNRESET
@@ -1336,6 +1346,638 @@ fun UnixDontWaitFlag() -> ffi.CInt {
 	}
 }
 
+@NoGC
+fun UnixOpenRoWithErrno(path: *ffi.CChar, flags: ffi.CInt, outErr: *I64) -> I64 {
+	unsafe {
+		let fd = unix_open_ro(path, flags) as I64
+		if fd < 0 {
+			*outErr = *unix_errno_loc() as I64
+		}
+		fd
+	}
+}
+
+fun RawTcpSpliceFallback(
+	srcFd: I64,
+	srcPd: ?*ffi.CVoid,
+	srcReadTimeoutNs: I64,
+	dstFd: I64,
+	dstPd: ?*ffi.CVoid,
+	dstWriteTimeoutNs: I64,
+	maxBytes: I64,
+) -> I64 {
+	if maxBytes == 0 {
+		return 0
+	}
+	let buf = AcquireSpliceBuf()
+	defer {
+		ReleaseSpliceBuf(buf)
+	}
+	var totalCopied: I64 = 0
+	for maxBytes < 0 || totalCopied < maxBytes {
+		let want = if maxBytes < 0 {
+			65536
+		} else {
+			let rem = maxBytes - totalCopied
+			if rem > 65536 { 65536 } else { rem }
+		}
+		let got = fixed (buf) {
+			RawRecv(srcFd, srcPd, unsafe buf.AsPtr(), want, srcReadTimeoutNs)
+		}
+		if got < 0 {
+			return got
+		}
+		if got == 0 {
+			break
+		}
+		var off: I64 = 0
+		for off < got {
+			let sent = fixed (buf) {
+				RawSend(dstFd, dstPd, unsafe (buf.AsPtr() + off), got - off, dstWriteTimeoutNs)
+			}
+			if sent < 0 {
+				return sent
+			}
+			if sent == 0 {
+				return -5
+			}
+			off += sent
+			totalCopied += sent
+		}
+	}
+	totalCopied
+}
+
+@When(BuildTarget.OS == .Linux || BuildTarget.OS == .Android || BuildTarget.OS == .Ohos) {
+	@Extern("sendfile")
+	fun linux_sendfile(outFd: ffi.CInt, inFd: ffi.CInt, offset: *I64, count: ffi.CSize) -> ffi.CSSize
+
+	@Extern("pipe2")
+	fun linux_pipe2(fds: *ffi.CInt, flags: ffi.CInt) -> ffi.CInt
+
+	@Extern("splice")
+	fun linux_splice(
+		fdIn: ffi.CInt,
+		offIn: ?*I64,
+		fdOut: ffi.CInt,
+		offOut: ?*I64,
+		len: ffi.CSize,
+		flags: U32,
+	) -> ffi.CSSize
+
+	@NoGC
+	fun LinuxSendfileWithErrno(outFd: ffi.CInt, inFd: ffi.CInt, offset: *I64, count: ffi.CSize, outErr: *I64) -> I64 {
+		unsafe {
+			let r = linux_sendfile(outFd, inFd, offset, count) as I64
+			if r < 0 {
+				*outErr = *unix_errno_loc() as I64
+			}
+			r
+		}
+	}
+
+	@NoGC
+	fun LinuxSpliceWithErrno(fdIn: ffi.CInt, fdOut: ffi.CInt, len: ffi.CSize, flags: U32, outErr: *I64) -> I64 {
+		unsafe {
+			let r = linux_splice(fdIn, .None, fdOut, .None, len, flags) as I64
+			if r < 0 {
+				*outErr = *unix_errno_loc() as I64
+			}
+			r
+		}
+	}
+
+	fun RawTcpSendFileFd(h: I64, pd: ?*ffi.CVoid, fileFd: I64, offset: I64, count: I64, timeoutNs: I64) -> I64 {
+		let p = match pd {
+			.Some(v) => v
+			.None => return -1
+		}
+		if fileFd < 0 || offset < 0 {
+			return -9
+		}
+		if count == 0 {
+			return 0
+		}
+		var toSend = count
+		let fileSize = unsafe unix_lseek(fileFd as ffi.CInt, 0, 2 as ffi.CInt)
+		if fileSize >= 0 {
+			if offset >= fileSize {
+				return 0
+			}
+			let avail = fileSize - offset
+			if toSend < 0 || toSend > avail {
+				toSend = avail
+			}
+		}
+		var curOff = offset
+		var sentTotal: I64 = 0
+		let startNs = if timeoutNs > 0 { time.NowNanos() } else { 0 }
+		for toSend < 0 || sentTotal < toSend {
+			let chunk = if toSend < 0 {
+				16777216
+			} else {
+				let rem = toSend - sentTotal
+				if rem > 16777216 { 16777216 } else { rem }
+			}
+			var err0: I64 = 0
+			let r0 = unsafe LinuxSendfileWithErrno(h as ffi.CInt, fileFd as ffi.CInt, &curOff, chunk as ffi.CSize, &err0)
+			if r0 > 0 {
+				sentTotal += r0
+				continue
+			}
+			if r0 == 0 {
+				break
+			}
+			if !UnixIsWouldBlock(err0) {
+				return UnixMapErrnoCode(err0)
+			}
+			var advanced = false
+			for true {
+				unsafe unix_netpoll_arm(p, 1)
+				var err: I64 = 0
+				let r = unsafe LinuxSendfileWithErrno(h as ffi.CInt, fileFd as ffi.CInt, &curOff, chunk as ffi.CSize, &err)
+				if r > 0 {
+					sentTotal += r
+					advanced = true
+					break
+				}
+				if r == 0 {
+					return sentTotal
+				}
+				if !UnixIsWouldBlock(err) {
+					return UnixMapErrnoCode(err)
+				}
+				var remNs: I64 = 0
+				if timeoutNs > 0 {
+					let elapsed = time.NowNanos() - startNs
+					if elapsed >= timeoutNs {
+						return -2
+					}
+					remNs = timeoutNs - elapsed
+				}
+				let wr = unsafe unix_netpoll_wait(p, 1, remNs)
+				if wr == 1 {
+					return -2
+				}
+				if wr != 0 {
+					return -1
+				}
+			}
+			if !advanced {
+				break
+			}
+		}
+		sentTotal
+	}
+
+	fun RawTcpSplice(
+		srcFd: I64,
+		srcPd: ?*ffi.CVoid,
+		srcReadTimeoutNs: I64,
+		dstFd: I64,
+		dstPd: ?*ffi.CVoid,
+		dstWriteTimeoutNs: I64,
+		maxBytes: I64,
+	) -> I64 {
+		let srcP = match srcPd {
+			.Some(v) => v
+			.None => return -1
+		}
+		let dstP = match dstPd {
+			.Some(v) => v
+			.None => return -1
+		}
+		if maxBytes == 0 {
+			return 0
+		}
+		let pfds: Array[ffi.CInt, 2] = Array.Zero()
+		// O_NONBLOCK (0x800) | O_CLOEXEC (0x80000) = 0x80800
+		if (unsafe linux_pipe2(pfds.AsPtr(), 0x80800 as ffi.CInt)) as I64 != 0 {
+			return RawTcpSpliceFallback(srcFd, srcPd, srcReadTimeoutNs, dstFd, dstPd, dstWriteTimeoutNs, maxBytes)
+		}
+		let pipeR = pfds[0]
+		let pipeW = pfds[1]
+		defer {
+			_ = unsafe unix_close(pipeR)
+			_ = unsafe unix_close(pipeW)
+		}
+		// SPLICE_F_MOVE (1) | SPLICE_F_NONBLOCK (2) = 3
+		let spliceFlags = 3u32
+		var totalCopied: I64 = 0
+		for maxBytes < 0 || totalCopied < maxBytes {
+			let want = if maxBytes < 0 {
+				65536
+			} else {
+				let rem = maxBytes - totalCopied
+				if rem > 65536 { 65536 } else { rem }
+			}
+			// Phase A: splice from srcFd into empty kernel pipe (pipeW)
+			var inPipe: I64 = 0
+			var errR0: I64 = 0
+			let r0 = unsafe LinuxSpliceWithErrno(srcFd as ffi.CInt, pipeW, want as ffi.CSize, spliceFlags, &errR0)
+			if r0 > 0 {
+				inPipe = r0
+			} else if r0 == 0 {
+				break
+			} else if (errR0 == 38 || errR0 == 22) && totalCopied == 0 {
+				return RawTcpSpliceFallback(srcFd, srcPd, srcReadTimeoutNs, dstFd, dstPd, dstWriteTimeoutNs, maxBytes)
+			} else if !UnixIsWouldBlock(errR0) {
+				return UnixMapErrnoCode(errR0)
+			} else {
+				let rStartNs = if srcReadTimeoutNs > 0 {
+					time.NowNanos()
+				} else {
+					0
+				}
+				for true {
+					unsafe unix_netpoll_arm(srcP, 0)
+					var errR: I64 = 0
+					let r = unsafe LinuxSpliceWithErrno(srcFd as ffi.CInt, pipeW, want as ffi.CSize, spliceFlags, &errR)
+					if r > 0 {
+						inPipe = r
+						break
+					}
+					if r == 0 {
+						return totalCopied
+					}
+					if !UnixIsWouldBlock(errR) {
+						return UnixMapErrnoCode(errR)
+					}
+					var remNs: I64 = 0
+					if srcReadTimeoutNs > 0 {
+						let elapsed = time.NowNanos() - rStartNs
+						if elapsed >= srcReadTimeoutNs {
+							return -2
+						}
+						remNs = srcReadTimeoutNs - elapsed
+					}
+					let wr = unsafe unix_netpoll_wait(srcP, 0, remNs)
+					if wr == 1 {
+						return -2
+					}
+					if wr != 0 {
+						return -1
+					}
+				}
+			}
+			// Phase B: drain all inPipe bytes from pipeR into dstFd
+			let wStartNs = if dstWriteTimeoutNs > 0 {
+				time.NowNanos()
+			} else {
+				0
+			}
+			for inPipe > 0 {
+				var errW0: I64 = 0
+				let w0 = unsafe LinuxSpliceWithErrno(pipeR, dstFd as ffi.CInt, inPipe as ffi.CSize, spliceFlags, &errW0)
+				if w0 > 0 {
+					inPipe -= w0
+					totalCopied += w0
+					continue
+				}
+				if w0 == 0 {
+					return -5
+				}
+				if !UnixIsWouldBlock(errW0) {
+					return UnixMapErrnoCode(errW0)
+				}
+				for true {
+					unsafe unix_netpoll_arm(dstP, 1)
+					var errW: I64 = 0
+					let w = unsafe LinuxSpliceWithErrno(pipeR, dstFd as ffi.CInt, inPipe as ffi.CSize, spliceFlags, &errW)
+					if w > 0 {
+						inPipe -= w
+						totalCopied += w
+						break
+					}
+					if w == 0 {
+						return -5
+					}
+					if !UnixIsWouldBlock(errW) {
+						return UnixMapErrnoCode(errW)
+					}
+					var remNs: I64 = 0
+					if dstWriteTimeoutNs > 0 {
+						let elapsed = time.NowNanos() - wStartNs
+						if elapsed >= dstWriteTimeoutNs {
+							return -2
+						}
+						remNs = dstWriteTimeoutNs - elapsed
+					}
+					let wr = unsafe unix_netpoll_wait(dstP, 1, remNs)
+					if wr == 1 {
+						return -2
+					}
+					if wr != 0 {
+						return -1
+					}
+				}
+			}
+		}
+		totalCopied
+	}
+}
+
+@When(BuildTarget.OS == .MacOS || BuildTarget.OS == .Ios || BuildTarget.OS == .IosSim) {
+	@Extern("sendfile")
+	fun darwin_sendfile(
+		fd: ffi.CInt,
+		s: ffi.CInt,
+		offset: I64,
+		len: *I64,
+		hdtr: ?*ffi.CVoid,
+		flags: ffi.CInt,
+	) -> ffi.CInt
+
+	@NoGC
+	fun DarwinSendfileWithErrno(fileFd: ffi.CInt, sockFd: ffi.CInt, offset: I64, ioLen: *I64, outErr: *I64) -> I64 {
+		unsafe {
+			let rc = darwin_sendfile(fileFd, sockFd, offset, ioLen, .None, 0 as ffi.CInt) as I64
+			if rc != 0 {
+				*outErr = *unix_errno_loc() as I64
+			}
+			rc
+		}
+	}
+
+	fun RawTcpSendFileFd(h: I64, pd: ?*ffi.CVoid, fileFd: I64, offset: I64, count: I64, timeoutNs: I64) -> I64 {
+		let p = match pd {
+			.Some(v) => v
+			.None => return -1
+		}
+		if fileFd < 0 || offset < 0 {
+			return -9
+		}
+		if count == 0 {
+			return 0
+		}
+		var toSend = count
+		let fileSize = unsafe unix_lseek(fileFd as ffi.CInt, 0, 2 as ffi.CInt)
+		if fileSize >= 0 {
+			if offset >= fileSize {
+				return 0
+			}
+			let avail = fileSize - offset
+			if toSend < 0 || toSend > avail {
+				toSend = avail
+			}
+		}
+		var curOff = offset
+		var sentTotal: I64 = 0
+		let startNs = if timeoutNs > 0 { time.NowNanos() } else { 0 }
+		for toSend < 0 || sentTotal < toSend {
+			let chunk = if toSend < 0 {
+				16777216
+			} else {
+				let rem = toSend - sentTotal
+				if rem > 16777216 { 16777216 } else { rem }
+			}
+			var ioLen = chunk
+			var err0: I64 = 0
+			let rc0 = unsafe DarwinSendfileWithErrno(fileFd as ffi.CInt, h as ffi.CInt, curOff, &ioLen, &err0)
+			if ioLen > 0 {
+				curOff += ioLen
+				sentTotal += ioLen
+			}
+			if rc0 == 0 {
+				if ioLen == 0 {
+					break
+				}
+				continue
+			}
+			if !UnixIsWouldBlock(err0) {
+				return UnixMapErrnoCode(err0)
+			}
+			if toSend >= 0 && sentTotal >= toSend {
+				break
+			}
+			for true {
+				unsafe unix_netpoll_arm(p, 1)
+				let remChunk = if toSend < 0 {
+					16777216
+				} else {
+					let rem = toSend - sentTotal
+					if rem > 16777216 { 16777216 } else { rem }
+				}
+				var retryLen = remChunk
+				var err: I64 = 0
+				let rc = unsafe DarwinSendfileWithErrno(fileFd as ffi.CInt, h as ffi.CInt, curOff, &retryLen, &err)
+				if retryLen > 0 {
+					curOff += retryLen
+					sentTotal += retryLen
+				}
+				if rc == 0 {
+					if retryLen == 0 {
+						return sentTotal
+					}
+					break
+				}
+				if !UnixIsWouldBlock(err) {
+					return UnixMapErrnoCode(err)
+				}
+				if toSend >= 0 && sentTotal >= toSend {
+					return sentTotal
+				}
+				var remNs: I64 = 0
+				if timeoutNs > 0 {
+					let elapsed = time.NowNanos() - startNs
+					if elapsed >= timeoutNs {
+						return -2
+					}
+					remNs = timeoutNs - elapsed
+				}
+				let wr = unsafe unix_netpoll_wait(p, 1, remNs)
+				if wr == 1 {
+					return -2
+				}
+				if wr != 0 {
+					return -1
+				}
+			}
+		}
+		sentTotal
+	}
+
+	fun RawTcpSplice(
+		srcFd: I64,
+		srcPd: ?*ffi.CVoid,
+		srcReadTimeoutNs: I64,
+		dstFd: I64,
+		dstPd: ?*ffi.CVoid,
+		dstWriteTimeoutNs: I64,
+		maxBytes: I64,
+	) -> I64 {
+		RawTcpSpliceFallback(srcFd, srcPd, srcReadTimeoutNs, dstFd, dstPd, dstWriteTimeoutNs, maxBytes)
+	}
+}
+
+@When(BuildTarget.OS == .FreeBSD) {
+	@Extern("sendfile")
+	fun freebsd_sendfile(
+		fd: ffi.CInt,
+		s: ffi.CInt,
+		offset: I64,
+		nbytes: ffi.CSize,
+		hdtr: ?*ffi.CVoid,
+		sbytes: *I64,
+		flags: ffi.CInt,
+	) -> ffi.CInt
+
+	@NoGC
+	fun FreeBsdSendfileWithErrno(
+		fileFd: ffi.CInt,
+		sockFd: ffi.CInt,
+		offset: I64,
+		nbytes: ffi.CSize,
+		sbytes: *I64,
+		outErr: *I64,
+	) -> I64 {
+		unsafe {
+			let rc = freebsd_sendfile(fileFd, sockFd, offset, nbytes, .None, sbytes, 0 as ffi.CInt) as I64
+			if rc != 0 {
+				*outErr = *unix_errno_loc() as I64
+			}
+			rc
+		}
+	}
+
+	fun RawTcpSendFileFd(h: I64, pd: ?*ffi.CVoid, fileFd: I64, offset: I64, count: I64, timeoutNs: I64) -> I64 {
+		let p = match pd {
+			.Some(v) => v
+			.None => return -1
+		}
+		if fileFd < 0 || offset < 0 {
+			return -9
+		}
+		if count == 0 {
+			return 0
+		}
+		var toSend = count
+		let fileSize = unsafe unix_lseek(fileFd as ffi.CInt, 0, 2 as ffi.CInt)
+		if fileSize >= 0 {
+			if offset >= fileSize {
+				return 0
+			}
+			let avail = fileSize - offset
+			if toSend < 0 || toSend > avail {
+				toSend = avail
+			}
+		}
+		var curOff = offset
+		var sentTotal: I64 = 0
+		let startNs = if timeoutNs > 0 { time.NowNanos() } else { 0 }
+		for toSend < 0 || sentTotal < toSend {
+			let chunk = if toSend < 0 {
+				16777216
+			} else {
+				let rem = toSend - sentTotal
+				if rem > 16777216 { 16777216 } else { rem }
+			}
+			var sbytes: I64 = 0
+			var err0: I64 = 0
+			let rc0 = unsafe FreeBsdSendfileWithErrno(
+				fileFd as ffi.CInt,
+				h as ffi.CInt,
+				curOff,
+				chunk as ffi.CSize,
+				&sbytes,
+				&err0,
+			)
+			if sbytes > 0 {
+				curOff += sbytes
+				sentTotal += sbytes
+			}
+			if rc0 == 0 {
+				if sbytes == 0 {
+					break
+				}
+				continue
+			}
+			if !UnixIsWouldBlock(err0) {
+				return UnixMapErrnoCode(err0)
+			}
+			if toSend >= 0 && sentTotal >= toSend {
+				break
+			}
+			for true {
+				unsafe unix_netpoll_arm(p, 1)
+				let remChunk = if toSend < 0 {
+					16777216
+				} else {
+					let rem = toSend - sentTotal
+					if rem > 16777216 { 16777216 } else { rem }
+				}
+				var retrySent: I64 = 0
+				var err: I64 = 0
+				let rc = unsafe FreeBsdSendfileWithErrno(
+					fileFd as ffi.CInt,
+					h as ffi.CInt,
+					curOff,
+					remChunk as ffi.CSize,
+					&retrySent,
+					&err,
+				)
+				if retrySent > 0 {
+					curOff += retrySent
+					sentTotal += retrySent
+				}
+				if rc == 0 {
+					if retrySent == 0 {
+						return sentTotal
+					}
+					break
+				}
+				if !UnixIsWouldBlock(err) {
+					return UnixMapErrnoCode(err)
+				}
+				if toSend >= 0 && sentTotal >= toSend {
+					return sentTotal
+				}
+				var remNs: I64 = 0
+				if timeoutNs > 0 {
+					let elapsed = time.NowNanos() - startNs
+					if elapsed >= timeoutNs {
+						return -2
+					}
+					remNs = timeoutNs - elapsed
+				}
+				let wr = unsafe unix_netpoll_wait(p, 1, remNs)
+				if wr == 1 {
+					return -2
+				}
+				if wr != 0 {
+					return -1
+				}
+			}
+		}
+		sentTotal
+	}
+
+	fun RawTcpSplice(
+		srcFd: I64,
+		srcPd: ?*ffi.CVoid,
+		srcReadTimeoutNs: I64,
+		dstFd: I64,
+		dstPd: ?*ffi.CVoid,
+		dstWriteTimeoutNs: I64,
+		maxBytes: I64,
+	) -> I64 {
+		RawTcpSpliceFallback(srcFd, srcPd, srcReadTimeoutNs, dstFd, dstPd, dstWriteTimeoutNs, maxBytes)
+	}
+}
+
+fun RawTcpSendFile(h: I64, pd: ?*ffi.CVoid, pathCstr: *ffi.CChar, offset: I64, count: I64, timeoutNs: I64) -> I64 {
+	var openErr: I64 = 0
+	// O_RDONLY = 0
+	let fileFd = unsafe UnixOpenRoWithErrno(pathCstr, 0 as ffi.CInt, &openErr)
+	if fileFd < 0 {
+		return UnixMapErrnoCode(openErr)
+	}
+	defer {
+		_ = unsafe unix_close(fileFd as ffi.CInt)
+	}
+	RawTcpSendFileFd(h, pd, fileFd, offset, count, timeoutNs)
+}
+
 fun RawClose(h: I64) {
 	if h >= 0 {
 		unsafe unix_close(h as ffi.CInt)
@@ -1422,6 +2064,33 @@ def TcpStream {
 	/// and must ensure it does not outlive this stream.
 	pub fun AsRawFd(self) -> RawFd {
 		SocketInnerRawFd(self.inner)
+	}
+
+	/// Transfers up to `count` bytes starting at `offset` from an already-open POSIX file descriptor
+	/// directly to this TCP stream via kernel zero-copy `sendfile(2)` (`count < 0` sends until EOF).
+	pub fun SendFileFd(var self, fd: RawFd, offset: I64, count: I64) -> I64 ! io.IoError {
+		if fd as I64 < 0 {
+			return .Err(io.IoError.New(.InvalidInput, "net: invalid file descriptor"))
+		}
+		if offset < 0 {
+			return .Err(io.IoError.New(.InvalidInput, "net: negative sendfile offset"))
+		}
+		let ioh = match TryAcquireSocketIo(self.inner) {
+			.Some(h) => h
+			.None => return .Err(io.IoError.New(.Other, "net: socket is closed"))
+		}
+		defer {
+			ReleaseSocketIo(self.inner)
+		}
+		if count == 0 {
+			return .Ok(0)
+		}
+		let timeoutNs = (*self.inner).writeTimeoutNs.Load()
+		let sent = RawTcpSendFileFd(ioh.0, ioh.1, fd as I64, offset, count, timeoutNs)
+		if sent < 0 {
+			return .Err(MapNetRcToIoError(sent, "tcp sendfile timed out", "tcp sendfile failed"))
+		}
+		.Ok(sent)
 	}
 }
 

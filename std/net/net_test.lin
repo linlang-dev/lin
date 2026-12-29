@@ -1797,3 +1797,301 @@ fun TestUdpGsoGroCapabilitiesAndOptions(t: ^testing.Test) {
 		}
 	}
 }
+
+fun PatternByte(idx: I64) -> U8 {
+	(idx * 131 + (idx >> 8) * 17 + 29 & 255) as U8
+}
+
+@Test
+fun TestTcpSendFileLargeAndOffsetSlices(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let filePath = dir + "/zerocopy_2m.bin"
+	let totalSize: I64 = 2 * 1024 * 1024 + 1337
+	let data = List[U8].WithCapacity(totalSize)
+	var i: I64 = 0
+	for i < totalSize {
+		data.Push(PatternByte(i))
+		i += 1
+	}
+	t.AssertOk(fs.WriteBytes(filePath, data.AsSlice()))
+	defer {
+		_ = fs.Remove(filePath)
+	}
+
+	var ln = t.AssertOk(TcpListener.Listen(SocketAddr.New(IpAddr.LocalhostV4(), 0u16)))
+	defer {
+		ln.Close()
+	}
+	let addr = t.AssertOk(ln.LocalAddr())
+
+	// 1. Full >2 MiB SendFile loopback E2E + validation errors
+	let rxFullTask = spawn {
+		var acc = match ln.Accept() {
+			.Ok(s) => s
+			.Err(_) => return -1
+		}
+		defer {
+			acc.Close()
+		}
+		let buf = List[U8].WithCapacity(65536)
+		var pos: I64 = 0
+		for true {
+			buf.Clear()
+			match acc.Read(buf, 65536) {
+				.Ok(n) => {
+					if n == 0 {
+						break
+					}
+					var j: I64 = 0
+					for j < n {
+						if buf[j] != PatternByte(pos + j) {
+							return -2
+						}
+						j += 1
+					}
+					pos += n
+				}
+				.Err(_) => return -3
+			}
+		}
+		pos
+	}
+	var cli = t.AssertOk(TcpStream.Connect(addr))
+	// Input & path validation checks
+	match cli.SendFile(filePath, -1, 16) {
+		.Ok(_) => t.Error("negative SendFile offset must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidInput)
+	}
+	match cli.SendFile("", 0, -1) {
+		.Ok(_) => t.Error("empty SendFile path must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidInput)
+	}
+	match cli.SendFile("bad\0file.bin", 0, -1) {
+		.Ok(_) => t.Error("NUL SendFile path must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidInput)
+	}
+	match cli.SendFile(dir + "/definitely_missing.bin", 0, -1) {
+		.Ok(_) => t.Error("missing file SendFile must fail")
+		.Err(e) => t.Assert(e.kind == .NotFound)
+	}
+	let sentFull = t.AssertOk(cli.SendFile(filePath, 0, -1))
+	t.Equal(sentFull, totalSize)
+	t.AssertOk(cli.Shutdown(.Write))
+	t.Equal(rxFullTask.Join(), totalSize, "full >2 MiB SendFile byte-for-byte verification failed")
+	cli.Close()
+
+	// 2. Offset + length slice, EOF boundary, count==0, and post-SendFile stream reuse
+	let sliceOff: I64 = 77777
+	let sliceLen: I64 = 131072
+	let tail = "TAIL-OK"
+	let rxSliceTask = spawn {
+		var acc = match ln.Accept() {
+			.Ok(s) => s
+			.Err(_) => return -1
+		}
+		defer {
+			acc.Close()
+		}
+		let all = List[U8].WithCapacity(sliceLen + 16)
+		for true {
+			match acc.Read(all, 65536) {
+				.Ok(n) => {
+					if n == 0 {
+						break
+					}
+				}
+				.Err(_) => return -2
+			}
+		}
+		if all.Len() != sliceLen + tail.Len() {
+			return -3
+		}
+		var j: I64 = 0
+		for j < sliceLen {
+			if all[j] != PatternByte(sliceOff + j) {
+				return -4
+			}
+			j += 1
+		}
+		if String.FromBytes(all[sliceLen..sliceLen + tail.Len()]) != tail {
+			return -5
+		}
+		all.Len()
+	}
+	var cli2 = t.AssertOk(TcpStream.Connect(addr))
+	t.Equal(t.AssertOk(cli2.SendFile(filePath, sliceOff, sliceLen)), sliceLen)
+	t.Equal(t.AssertOk(cli2.SendFile(filePath, totalSize, -1)), 0)
+	t.Equal(t.AssertOk(cli2.SendFile(filePath, totalSize + 4096, 1024)), 0)
+	t.Equal(t.AssertOk(cli2.SendFile(filePath, 0, 0)), 0)
+	t.AssertOk(io.WriteAll[TcpStream](var cli2, tail.Bytes()))
+	t.AssertOk(cli2.Shutdown(.Write))
+	t.Equal(rxSliceTask.Join(), sliceLen + tail.Len(), "offset slice + stream reuse SendFile verification failed")
+	cli2.Close()
+}
+
+@Test
+fun TestTcpSpliceToProxyAndPartialLimit(t: ^testing.Test) {
+	var frontLn = t.AssertOk(TcpListener.Listen(SocketAddr.New(IpAddr.LocalhostV4(), 0u16)))
+	defer {
+		frontLn.Close()
+	}
+	var backLn = t.AssertOk(TcpListener.Listen(SocketAddr.New(IpAddr.LocalhostV4(), 0u16)))
+	defer {
+		backLn.Close()
+	}
+	let frontAddr = t.AssertOk(frontLn.LocalAddr())
+	let backAddr = t.AssertOk(backLn.LocalAddr())
+
+	// 1. Full 1 MiB + 513 bytes proxy SpliceTo (client -> proxyIn.SpliceTo(proxyOut, -1) -> backend)
+	let totalSize: I64 = 1024 * 1024 + 513
+	let backendTask = spawn {
+		var back = match backLn.Accept() {
+			.Ok(s) => s
+			.Err(_) => return -1
+		}
+		defer {
+			back.Close()
+		}
+		let buf = List[U8].WithCapacity(65536)
+		var pos: I64 = 0
+		for true {
+			buf.Clear()
+			match back.Read(buf, 65536) {
+				.Ok(n) => {
+					if n == 0 {
+						break
+					}
+					var j: I64 = 0
+					for j < n {
+						if buf[j] != PatternByte(pos + j) {
+							return -2
+						}
+						j += 1
+					}
+					pos += n
+				}
+				.Err(_) => return -3
+			}
+		}
+		pos
+	}
+	let proxyTask = spawn {
+		var pin = match frontLn.Accept() {
+			.Ok(s) => s
+			.Err(_) => return -1
+		}
+		defer {
+			pin.Close()
+		}
+		var pout = match TcpStream.Connect(backAddr) {
+			.Ok(s) => s
+			.Err(_) => return -2
+		}
+		defer {
+			pout.Close()
+		}
+		// Self-splice must fail with InvalidInput; maxBytes == 0 returns 0
+		let selfBad = match pin.SpliceTo(var pin, 16) {
+			.Ok(_) => false
+			.Err(e) => e.kind == .InvalidInput
+		}
+		if !selfBad {
+			return -4
+		}
+		match pin.SpliceTo(var pout, 0) {
+			.Ok(z) => if z != 0 {
+				return -5
+			}
+			.Err(_) => return -6
+		}
+		let copied = match pin.SpliceTo(var pout, -1) {
+			.Ok(n) => n
+			.Err(_) => return -3
+		}
+		_ = pout.Shutdown(.Write)
+		copied
+	}
+	var cli = t.AssertOk(TcpStream.Connect(frontAddr))
+	let payload = List[U8].WithCapacity(totalSize)
+	var i: I64 = 0
+	for i < totalSize {
+		payload.Push(PatternByte(i))
+		i += 1
+	}
+	t.AssertOk(io.WriteAll[TcpStream](var cli, payload.AsSlice()))
+	t.AssertOk(cli.Shutdown(.Write))
+	t.Equal(proxyTask.Join(), totalSize, "SpliceTo proxy returned unexpected byte count")
+	t.Equal(backendTask.Join(), totalSize, "SpliceTo backend byte-for-byte verification failed")
+	cli.Close()
+
+	// 2. Bounded maxBytes (40000 then remaining 60000 = 100000 bytes)
+	let partA: I64 = 40000
+	let partB: I64 = 60000
+	let total2 = partA + partB
+	let backTask2 = spawn {
+		var back = match backLn.Accept() {
+			.Ok(s) => s
+			.Err(_) => return -1
+		}
+		defer {
+			back.Close()
+		}
+		let buf = List[U8].WithCapacity(32768)
+		var pos: I64 = 0
+		for true {
+			buf.Clear()
+			match back.Read(buf, 32768) {
+				.Ok(n) => {
+					if n == 0 {
+						break
+					}
+					var j: I64 = 0
+					for j < n {
+						if buf[j] != PatternByte(pos + j) {
+							return -2
+						}
+						j += 1
+					}
+					pos += n
+				}
+				.Err(_) => return -3
+			}
+		}
+		pos
+	}
+	let proxyTask2 = spawn {
+		var pin = match frontLn.Accept() {
+			.Ok(s) => s
+			.Err(_) => return -1
+		}
+		defer {
+			pin.Close()
+		}
+		var pout = match TcpStream.Connect(backAddr) {
+			.Ok(s) => s
+			.Err(_) => return -2
+		}
+		defer {
+			pout.Close()
+		}
+		let n1 = match pin.SpliceTo(var pout, partA) {
+			.Ok(n) => n
+			.Err(_) => return -3
+		}
+		if n1 != partA {
+			return -4
+		}
+		let n2 = match pin.SpliceTo(var pout, -1) {
+			.Ok(n) => n
+			.Err(_) => return -5
+		}
+		_ = pout.Shutdown(.Write)
+		n1 + n2
+	}
+	var cli2 = t.AssertOk(TcpStream.Connect(frontAddr))
+	t.AssertOk(io.WriteAll[TcpStream](var cli2, payload[0..total2]))
+	t.AssertOk(cli2.Shutdown(.Write))
+	t.Equal(proxyTask2.Join(), total2)
+	t.Equal(backTask2.Join(), total2)
+	cli2.Close()
+}
