@@ -1,0 +1,188 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
+
+import std.runtime
+import std.testing
+
+@Extern("lin_sched_cacheline_audit")
+unsafe fun SchedCacheLineAuditRaw(out: *I64, cap: I64) -> I64
+
+@Test
+fun TestSchedCacheLineLayoutAndAlignment(t: ^testing.Test) {
+	// Warm up multi-worker scheduler so gRunQsExtra and all Worker[1..N-1] are allocated.
+	let nProcs = runtime.MaxProcs()
+	let warm: List[Task[I64]] = List[Task[I64]].WithCapacity(nProcs)
+	var w: I64 = 0
+	for w < nProcs {
+		warm.Push(spawn {
+			runtime.Yield()
+			1
+		})
+		w += 1
+	}
+	var warmSum: I64 = 0
+	for tk in warm {
+		warmSum += tk.Join()
+	}
+	t.Equal(warmSum, nProcs)
+
+	var info: Array[I64, 24] = Array.Zero()
+	let written = unsafe SchedCacheLineAuditRaw(info.AsPtr(), 24)
+	t.Equal(written, 24, "lin_sched_cacheline_audit should write 24 layout entries")
+
+	let cl = info[0]
+	t.Equal(cl, 128, "scheduler cache-line alignment constant should be 128 bytes")
+	t.Equal(info[1] % cl, 0, "SizeOf[RtNatP]() must be a multiple of cache-line size")
+	t.Equal(info[2] % cl, 0, "SizeOf[RtNatWorker]() must be a multiple of cache-line size")
+	t.Assert(info[3] >= cl, "RtNatP.head and RtNatP.tail must reside on separate cache lines")
+	t.Assert(info[4] >= cl, "RtNatP.tail and RtNatP.buf must reside on separate cache lines")
+	t.Assert(info[5] >= 2048, "RtNatP.localSpans must follow the 256-slot runq ring buffer")
+	t.Assert(info[6] >= cl, "RtNatWorker.isParked must be isolated from owner-hot curCoro line")
+	t.Assert(info[7] >= cl, "RtNatWorker.schedSeq must be isolated from remote-scanned isParked line")
+	t.Equal(info[8], 0, "all RtNatP instances (gMainP0 + gRunQsExtra) must be 128B-aligned")
+	t.Equal(info[9], 0, "all RtNatWorker instances (gWorker0 + heap workers) must be 128B-aligned")
+	t.Assert(info[10] >= 1, "expected at least 1 active P")
+	t.Assert(info[11] >= 2, "expected at least 2 scheduler workers")
+
+	// All 12 contended/config scheduler global domains must be 128B-aligned and occupy
+	// pairwise-distinct 128B cache lines (zero false sharing across domains).
+	let mask = cl - 1
+	var i: I64 = 12
+	for i < 24 {
+		let addr = info[i]
+		t.Assert(addr != 0, "global audit address must be non-zero")
+		t.Equal(addr & mask, 0, "contended scheduler global must be 128B-aligned")
+		var j: I64 = i + 1
+		for j < 24 {
+			let lineI = (addr as U64) >> 7u64
+			let lineJ = (info[j] as U64) >> 7u64
+			t.Assert(lineI != lineJ, "contended scheduler globals must not share a 128B cache line")
+			j += 1
+		}
+		i += 1
+	}
+}
+
+fun SchedStressWorkStealBurst(nProcs: I64, batchPerProc: I64) -> I64 {
+	let producers: List[Task[I64]] = List[Task[I64]].WithCapacity(nProcs)
+	var p: I64 = 0
+	for p < nProcs {
+		let base = p * batchPerProc
+		producers.Push(spawn {
+			let leaves: List[Task[I64]] = List[Task[I64]].WithCapacity(batchPerProc)
+			var j: I64 = 0
+			for j < batchPerProc {
+				let v = base + j + 1
+				leaves.Push(spawn {
+					runtime.Yield()
+					v * 3 ^ (v >> 2)
+				})
+				j += 1
+			}
+			var sum: I64 = 0
+			for lf in leaves {
+				sum += lf.Join()
+			}
+			sum
+		})
+		p += 1
+	}
+	var total: I64 = 0
+	for pr in producers {
+		total += pr.Join()
+	}
+	total
+}
+
+fun SchedStressIndependentChanPairs(nPairs: I64, rounds: I64) -> I64 {
+	let tasks: List[Task[I64]] = List[Task[I64]].WithCapacity(nPairs)
+	var i: I64 = 0
+	for i < nPairs {
+		let pairId = i
+		let req: Channel[I64] = Channel[I64].New(1)
+		let resp: Channel[I64] = Channel[I64].New(1)
+		let responder = spawn {
+			var acc: I64 = 0
+			var r: I64 = 0
+			for r < rounds {
+				match <-req {
+					.Some(v) => {
+						acc += v
+						_ = resp <- v + 1
+					}
+					.None => break
+				}
+				r += 1
+			}
+			acc
+		}
+		tasks.Push(spawn {
+			var sum: I64 = 0
+			var r: I64 = 0
+			for r < rounds {
+				_ = req <- pairId + r
+				match <-resp {
+					.Some(v) => {
+						sum += v
+					}
+					.None => break
+				}
+				r += 1
+			}
+			let rSum = responder.Join()
+			var cReq = req
+			var cResp = resp
+			cReq.Close()
+			cResp.Close()
+			sum + rSum
+		})
+		i += 1
+	}
+	var total: I64 = 0
+	for tk in tasks {
+		total += tk.Join()
+	}
+	total
+}
+
+@Test
+fun TestSchedMultiCoreWorkStealAndChannelStress(t: ^testing.Test) {
+	let nProcs = runtime.MaxProcs()
+	let batch: I64 = 16
+	var expectedBurst: I64 = 0
+	var idx: I64 = 0
+	for idx < nProcs * batch {
+		let v = idx + 1
+		expectedBurst += v * 3 ^ (v >> 2)
+		idx += 1
+	}
+	t.Equal(SchedStressWorkStealBurst(nProcs, batch), expectedBurst, "work-steal burst checksum mismatch")
+
+	let rounds: I64 = 64
+	var expectedPairs: I64 = 0
+	var p: I64 = 0
+	for p < nProcs {
+		var r: I64 = 0
+		for r < rounds {
+			expectedPairs += (p + r) * 2 + 1
+			r += 1
+		}
+		p += 1
+	}
+	t.Equal(
+		SchedStressIndependentChanPairs(nProcs, rounds),
+		expectedPairs,
+		"independent channel ping-pong checksum mismatch",
+	)
+}
+
+@Bench
+fun BenchSchedMultiCoreWorkStealFanOut(b: ^testing.Bench) {
+	let nProcs = runtime.MaxProcs()
+	b.Iter { => b.Keep(SchedStressWorkStealBurst(nProcs, 12)) }
+}
+
+@Bench
+fun BenchSchedMultiCoreIndependentChanPingPong(b: ^testing.Bench) {
+	let nProcs = runtime.MaxProcs()
+	b.Iter { => b.Keep(SchedStressIndependentChanPairs(nProcs, 128)) }
+}

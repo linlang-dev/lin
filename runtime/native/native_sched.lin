@@ -85,32 +85,73 @@ struct RtNatCoro {
 
 const RUNQ_CAP: I64 = 256
 const RUNQ_MASK: I64 = 255
+const SCHED_CACHE_LINE: I64 = 128
+
+/// Single 64-bit atomic isolated on its own 128-byte cache line (eliminates false sharing
+/// on both 64B x86-64/ARM64/RV64/LA64 with 128B L2 spatial prefetch and 128B Apple Silicon).
+@ReprC
+@Align(128)
+struct SchedCacheLineI64 {
+	pub val: I64
+}
 
 @ReprC
+@Align(128)
+struct SchedAllCorosState {
+	pub lock: I64
+	pub allList: ?*RtNatCoro
+	pub freeHead: ?*RtNatCoro
+}
+
+@ReprC
+@Align(128)
+struct SchedGlobalRunQState {
+	// Line 0 (0..127): global run-queue spinlock + linked list endpoints
+	pub lock: I64
+	pub head: ?*RtNatCoro
+	pub tail: ?*RtNatCoro
+	pub padLock: Array[I64, 13]
+	// Line 1 (128..255): lockless fast-path count polled on every FindRunnableCoro tick
+	pub count: I64
+}
+
+@ReprC
+@Align(128)
+struct SchedMainReadyState {
+	pub flag: I64
+	pub coro: ?*RtNatCoro
+}
+
+@ReprC
+@Align(128)
 struct RtNatP {
-	pub id: I64
+	// Line 0 (0..127): consumer/thief atomic CAS line (`head` at offset 0, contended by thieves)
 	pub head: I64
+	pub id: I64
+	pub padHead: Array[I64, 14]
+	// Line 1 (128..255): producer/owner line (`tail` written by owner P on PushLocalRunQ, read by thieves)
 	pub tail: I64
+	pub padTail: Array[I64, 15]
+	// Lines 2..17 (256..2303): lock-free circular runq ring buffer (2048B = 16 * 128B)
 	pub buf: Array[?*RtNatCoro, 256]
-	// Per-P GC mcache (exclusively owned by the M attached to this P, or flushed in STW)
+	// Lines 18..21 (2304..2815): per-P GC mcache (exclusively owned by the M attached to this P, or flushed in STW)
 	pub localSpans: Array[?*RtGcSpan, 50]
 	pub localFreeSpans: ?*RtGcSpan
 	pub localFreeCount: I64
 	pub localAllocBytes: I64
 	pub localAllocCount: I64
-	pub padCache: Array[I64, 7]
 }
 
 @ReprC
+@Align(128)
 struct RtNatWorker {
+	// Line 0 (0..127): immutable + owner-hot scheduling state (16 * 8B = 128B exact)
 	pub id: I64
 	pub runqIdx: I64
 	pub gcThread: ?*RtNatThread
 	pub osHandle: ?*CVoid
 	pub parkEvent: ?*CVoid
-	pub isParked: I64
-	pub schedStackBase: U64
-	pub schedCtx: Array[U64, 32]
+	pub allocBase: ?*CVoid
 	pub curCoro: ?*RtNatCoro
 	pub runnext: ?*RtNatCoro
 	pub freeCoroHead: ?*RtNatCoro
@@ -119,12 +160,19 @@ struct RtNatWorker {
 	pub pendingParkState: I64
 	pub pendingUnlockPtr: ?*I64
 	pub pendingExitCoro: ?*RtNatCoro
+	pub skipMainOnce: I64
+	pub schedStackBase: U64
+	// Lines 1..2 (128..383): scheduler register context (256B = 2 * 128B)
+	pub schedCtx: Array[U64, 32]
+	// Line 3 (384..511): remote wakeup atomic line (scanned & CAS'd by WakeIdleWorker)
+	pub isParked: I64
+	pub padParked: Array[I64, 15]
+	// Line 4 (512..639): sysmon & syscall-handoff state (padded to 128B by @Align(128))
 	pub syscallState: I64
 	pub syscallStartNs: I64
 	pub schedSeq: I64
 	pub inCoro: I64
 	pub preemptRequested: I64
-	pub skipMainOnce: I64
 	pub sysmonLastSeq: I64
 	pub sysmonStartNs: I64
 }
@@ -210,15 +258,14 @@ unsafe var gMainCoro: RtNatCoro = RtNatCoro{
 	lastScannedSeq: 0
 }
 
+@Align(128)
 unsafe var gWorker0: RtNatWorker = RtNatWorker{
 	id: 0
 	runqIdx: 0
 	gcThread: .None
 	osHandle: .None
 	parkEvent: .None
-	isParked: 0
-	schedStackBase: 0 as U64
-	schedCtx: Array.Zero()
+	allocBase: .None
 	curCoro: .None
 	runnext: .None
 	freeCoroHead: .None
@@ -227,23 +274,28 @@ unsafe var gWorker0: RtNatWorker = RtNatWorker{
 	pendingParkState: 0
 	pendingUnlockPtr: .None
 	pendingExitCoro: .None
+	skipMainOnce: 0
+	schedStackBase: 0 as U64
+	schedCtx: Array.Zero()
+	isParked: 0
+	padParked: Array.Zero()
 	syscallState: 0
 	syscallStartNs: 0
 	schedSeq: 0
 	inCoro: 0
 	preemptRequested: 0
-	skipMainOnce: 0
 	sysmonLastSeq: 0
 	sysmonStartNs: 0
 }
 
+// Read-mostly scheduler configuration (initialized once in EnsureSchedStarted, never shares
+// cache lines with hot-write worker/run-queue atomics).
+@Align(128)
 unsafe var gSchedInited: I64 = 0
 
 unsafe var gSchedShutdown: I64 = 0
 
 unsafe var gSchedShutdownPhase: I64 = 0
-
-unsafe var gInSyscallWorkers: I64 = 0
 
 unsafe var gSysmonHandle: ?*CVoid = .None
 
@@ -251,49 +303,127 @@ unsafe var gSysmonStopEvent: ?*CVoid = .None
 
 unsafe var gSchedInitLock: I64 = 0
 
-unsafe var gNumRunQs: I64 = 1
-
-unsafe var gAllCorosLock: I64 = 0
-
-unsafe var gAllCorosList: ?*RtNatCoro = .None
-
-unsafe var gFreeCoroHead: ?*RtNatCoro = .None
-
-unsafe var gGlobalRunQLock: I64 = 0
-
-unsafe var gGlobalRunQHead: ?*RtNatCoro = .None
-
-unsafe var gGlobalRunQTail: ?*RtNatCoro = .None
-
-unsafe var gGlobalRunQCount: I64 = 0
-
-unsafe var gMainReadyCoro: ?*RtNatCoro = .None
-
-unsafe var gMainReadyFlag: I64 = 0
-
-unsafe var gMainUrgentPreempt: I64 = 0
-
-unsafe var gSchedPreemptCount: I64 = 0
-
-unsafe var gMainP0: Array[RtNatP, 1] = Array.Zero()
-
 unsafe var gRunQsExtra: ?*RtNatP = .None
 
-unsafe var gActiveRunQs: I64 = 1
-
-unsafe var gRunQOwnerLock: I64 = 0
-
-unsafe var gRunQOwner0: I64 = 0
-
-unsafe var gRunQOwnerExtra: ?*I64 = .None
+unsafe var gRunQsExtraRaw: ?*CVoid = .None
 
 unsafe var gWorkersBuf: ?*?*RtNatWorker = .None
 
 unsafe var gWorkersCap: I64 = 0
 
 unsafe var gTotalWorkers: I64 = 0
-unsafe var gParkedWorkers: I64 = 0
-unsafe var gSpinningWorkers: I64 = 0
+
+@Align(128)
+unsafe var gNumRunQs: I64 = 1
+
+unsafe var gActiveRunQs: I64 = 1
+
+// High-contention scheduler domains — each isolated on dedicated 128-byte cache line(s).
+@Align(128)
+unsafe var gMainP0: Array[RtNatP, 1] = Array.Zero()
+
+@Align(128)
+unsafe var gAllCorosState: SchedAllCorosState = SchedAllCorosState{ lock: 0; allList: .None; freeHead: .None }
+
+@Align(128)
+unsafe var gGlobalRunQState: SchedGlobalRunQState = SchedGlobalRunQState{
+	lock: 0
+	head: .None
+	tail: .None
+	padLock: Array.Zero()
+	count: 0
+}
+
+@Align(128)
+unsafe var gMainReadyState: SchedMainReadyState = SchedMainReadyState{ flag: 0; coro: .None }
+
+@Align(128)
+unsafe var gRunQOwnerLock: I64 = 0
+
+unsafe var gRunQOwner0: I64 = 0
+
+unsafe var gRunQOwnerExtra: ?*I64 = .None
+
+@Align(128)
+unsafe var gParkedWorkersCl: SchedCacheLineI64 = SchedCacheLineI64{ val: 0 }
+
+@Align(128)
+unsafe var gSpinningWorkersCl: SchedCacheLineI64 = SchedCacheLineI64{ val: 0 }
+
+@Align(128)
+unsafe var gInSyscallWorkersCl: SchedCacheLineI64 = SchedCacheLineI64{ val: 0 }
+
+// External GC-visible preemption flags (aligned to avoid sharing with read-mostly config).
+@Align(128)
+unsafe var gMainUrgentPreempt: I64 = 0
+
+@Align(128)
+unsafe var gSchedPreemptCount: I64 = 0
+
+@Inline
+@NoGC
+fun ParkedWorkersPtr() -> *I64 {
+	unsafe {
+		let p = &gParkedWorkersCl
+		&p.val
+	}
+}
+
+@Inline
+@NoGC
+fun SpinningWorkersPtr() -> *I64 {
+	unsafe {
+		let p = &gSpinningWorkersCl
+		&p.val
+	}
+}
+
+@Inline
+@NoGC
+fun InSyscallWorkersPtr() -> *I64 {
+	unsafe {
+		let p = &gInSyscallWorkersCl
+		&p.val
+	}
+}
+
+@Inline
+@NoGC
+fun AllCorosPtr() -> *SchedAllCorosState {
+	unsafe &gAllCorosState
+}
+
+@Inline
+@NoGC
+fun GlobalRunQPtr() -> *SchedGlobalRunQState {
+	unsafe &gGlobalRunQState
+}
+
+@Inline
+@NoGC
+fun MainReadyPtr() -> *SchedMainReadyState {
+	unsafe &gMainReadyState
+}
+
+@NoGC
+fun SchedAlignPtrUp(raw: *CVoid, align: I64) -> *CVoid {
+	let addr = raw as U64
+	let mask = (align - 1) as U64
+	(addr + mask & ~mask) as *CVoid
+}
+
+@NoGC
+fun SchedAllocWorker() -> ?*RtNatWorker {
+	unsafe {
+		let raw = c_calloc(1 as CSize, (SizeOf[RtNatWorker]() + SCHED_CACHE_LINE) as CSize)
+		if raw as I64 == 0 {
+			return .None
+		}
+		let wm = SchedAlignPtrUp(raw, SCHED_CACHE_LINE) as *RtNatWorker
+		wm.allocBase = .Some(raw)
+		.Some(wm)
+	}
+}
 
 @NoGC
 fun SchedGetP(idx: I64) -> *RtNatP {
@@ -383,13 +513,14 @@ fun CurCoroInitSlow() -> *RtNatCoro {
 			mg.isMainCoro = 1
 			mg.status = CORO_RUNNING
 			mg.selectRng = 0x9E3779B97F4A7C15 as U64
-			RtLock(&gAllCorosLock, RANK_ALL_COROS)
+			let ac = AllCorosPtr()
+			RtLock(&ac.lock, RANK_ALL_COROS)
 			if mg.inAllList == 0 {
 				mg.inAllList = 1
-				mg.nextAll = gAllCorosList
-				gAllCorosList = .Some(mg)
+				mg.nextAll = ac.allList
+				ac.allList = .Some(mg)
 			}
-			RtUnlock(&gAllCorosLock)
+			RtUnlock(&ac.lock)
 		}
 		gTlsCurCoro = .Some(mg)
 		mg
@@ -410,13 +541,14 @@ fun CurCoro() -> *RtNatCoro {
 @NoGC
 fun RegisterCoroInAll(g: *RtNatCoro) {
 	unsafe {
-		RtLock(&gAllCorosLock, RANK_ALL_COROS)
+		let ac = AllCorosPtr()
+		RtLock(&ac.lock, RANK_ALL_COROS)
 		if g.inAllList == 0 {
 			g.inAllList = 1
-			g.nextAll = gAllCorosList
-			gAllCorosList = .Some(g)
+			g.nextAll = ac.allList
+			ac.allList = .Some(g)
 		}
-		RtUnlock(&gAllCorosLock)
+		RtUnlock(&ac.lock)
 	}
 }
 
@@ -431,28 +563,29 @@ fun AllocOrPopCoro() -> *RtNatCoro {
 				return g
 			}
 		}
-		RtLock(&gAllCorosLock, RANK_ALL_COROS)
-		if let .Some(g) = gFreeCoroHead {
-			gFreeCoroHead = g.nextFree
+		let ac = AllCorosPtr()
+		RtLock(&ac.lock, RANK_ALL_COROS)
+		if let .Some(g) = ac.freeHead {
+			ac.freeHead = g.nextFree
 			g.nextFree = .None
 			if let .Some(m) = gTlsCurWorker {
 				var pulled: I64 = 0
 				for pulled < 63 {
-					let extra = match gFreeCoroHead {
+					let extra = match ac.freeHead {
 						.Some(p) => p
 						.None => break
 					}
-					gFreeCoroHead = extra.nextFree
+					ac.freeHead = extra.nextFree
 					extra.nextFree = m.freeCoroHead
 					m.freeCoroHead = .Some(extra)
 					m.freeCoroCount += 1
 					pulled += 1
 				}
 			}
-			RtUnlock(&gAllCorosLock)
+			RtUnlock(&ac.lock)
 			return g
 		}
-		RtUnlock(&gAllCorosLock)
+		RtUnlock(&ac.lock)
 
 		let g = c_calloc(1 as CSize, SizeOf[RtNatCoro]() as CSize) as *RtNatCoro
 		if g as I64 == 0 {
@@ -492,16 +625,17 @@ fun InitCoroStackCtx(g: *RtNatCoro) {
 fun PushGlobalRunQBatch(bHead: *RtNatCoro, bTail: *RtNatCoro, bCount: I64) {
 	unsafe {
 		bTail.nextRun = .None
-		RtLock(&gGlobalRunQLock, RANK_GLOBAL_RUNQ)
-		if let .Some(t) = gGlobalRunQTail {
+		let grq = GlobalRunQPtr()
+		RtLock(&grq.lock, RANK_GLOBAL_RUNQ)
+		if let .Some(t) = grq.tail {
 			t.nextRun = .Some(bHead)
-			gGlobalRunQTail = .Some(bTail)
+			grq.tail = .Some(bTail)
 		} else {
-			gGlobalRunQHead = .Some(bHead)
-			gGlobalRunQTail = .Some(bTail)
+			grq.head = .Some(bHead)
+			grq.tail = .Some(bTail)
 		}
-		LinNatAtomicStoreI64(&gGlobalRunQCount, gGlobalRunQCount + bCount)
-		RtUnlock(&gGlobalRunQLock)
+		LinNatAtomicStoreI64(&grq.count, grq.count + bCount)
+		RtUnlock(&grq.lock)
 	}
 }
 
@@ -679,21 +813,25 @@ fun SchedClearWorkerPreempt(m: *RtNatWorker) {
 @NoGC
 fun PushMainPreempted(g: *RtNatCoro) {
 	unsafe {
-		RtLock(&gGlobalRunQLock, RANK_GLOBAL_RUNQ)
-		gMainReadyCoro = .Some(g)
-		LinNatAtomicStoreI64(&gMainReadyFlag, 1)
-		RtUnlock(&gGlobalRunQLock)
+		let grq = GlobalRunQPtr()
+		let mr = MainReadyPtr()
+		RtLock(&grq.lock, RANK_GLOBAL_RUNQ)
+		mr.coro = .Some(g)
+		LinNatAtomicStoreI64(&mr.flag, 1)
+		RtUnlock(&grq.lock)
 	}
 }
 
 @NoGC
 fun PushGlobalRunQ(g: *RtNatCoro) {
 	unsafe {
-		RtLock(&gGlobalRunQLock, RANK_GLOBAL_RUNQ)
+		let grq = GlobalRunQPtr()
+		RtLock(&grq.lock, RANK_GLOBAL_RUNQ)
 		if g.isMainCoro != 0 {
-			gMainReadyCoro = .Some(g)
-			LinNatAtomicStoreI64(&gMainReadyFlag, 1)
-			RtUnlock(&gGlobalRunQLock)
+			let mr = MainReadyPtr()
+			mr.coro = .Some(g)
+			LinNatAtomicStoreI64(&mr.flag, 1)
+			RtUnlock(&grq.lock)
 			let w0 = &gWorker0
 			let isSelfW0 = match gTlsCurWorker {
 				.Some(cur) => cur as I64 == w0 as I64
@@ -707,33 +845,35 @@ fun PushGlobalRunQ(g: *RtNatCoro) {
 			return
 		}
 		g.nextRun = .None
-		if let .Some(gt) = gGlobalRunQTail {
+		if let .Some(gt) = grq.tail {
 			gt.nextRun = .Some(g)
-			gGlobalRunQTail = .Some(g)
+			grq.tail = .Some(g)
 		} else {
-			gGlobalRunQHead = .Some(g)
-			gGlobalRunQTail = .Some(g)
+			grq.head = .Some(g)
+			grq.tail = .Some(g)
 		}
-		LinNatAtomicStoreI64(&gGlobalRunQCount, gGlobalRunQCount + 1)
-		RtUnlock(&gGlobalRunQLock)
+		LinNatAtomicStoreI64(&grq.count, grq.count + 1)
+		RtUnlock(&grq.lock)
 	}
 }
 
 @NoGC
 fun PopMainReadyCoro() -> ?*RtNatCoro {
 	unsafe {
-		if LinNatAtomicLoadI64(&gMainReadyFlag) == 0 {
+		let mr = MainReadyPtr()
+		if LinNatAtomicLoadI64(&mr.flag) == 0 {
 			return .None
 		}
-		RtLock(&gGlobalRunQLock, RANK_GLOBAL_RUNQ)
-		let mgOpt = gMainReadyCoro
+		let grq = GlobalRunQPtr()
+		RtLock(&grq.lock, RANK_GLOBAL_RUNQ)
+		let mgOpt = mr.coro
 		if let .Some(_) = mgOpt {
-			gMainReadyCoro = .None
-			LinNatAtomicStoreI64(&gMainReadyFlag, 0)
-			RtUnlock(&gGlobalRunQLock)
+			mr.coro = .None
+			LinNatAtomicStoreI64(&mr.flag, 0)
+			RtUnlock(&grq.lock)
 			return mgOpt
 		}
-		RtUnlock(&gGlobalRunQLock)
+		RtUnlock(&grq.lock)
 		.None
 	}
 }
@@ -741,51 +881,53 @@ fun PopMainReadyCoro() -> ?*RtNatCoro {
 @NoGC
 fun PopGlobalRunQ(forWorker0: Bool) -> ?*RtNatCoro {
 	unsafe {
+		let grq = GlobalRunQPtr()
+		let mr = MainReadyPtr()
 		if forWorker0 {
-			if LinNatAtomicLoadI64(&gMainReadyFlag) == 0 && LinNatAtomicLoadI64(&gGlobalRunQCount) == 0 {
+			if LinNatAtomicLoadI64(&mr.flag) == 0 && LinNatAtomicLoadI64(&grq.count) == 0 {
 				return .None
 			}
 		} else {
-			if LinNatAtomicLoadI64(&gGlobalRunQCount) == 0 {
+			if LinNatAtomicLoadI64(&grq.count) == 0 {
 				return .None
 			}
 		}
-		RtLock(&gGlobalRunQLock, RANK_GLOBAL_RUNQ)
+		RtLock(&grq.lock, RANK_GLOBAL_RUNQ)
 		if forWorker0 {
-			if let .Some(mg) = gMainReadyCoro {
-				gMainReadyCoro = .None
-				LinNatAtomicStoreI64(&gMainReadyFlag, 0)
+			if let .Some(mg) = mr.coro {
+				mr.coro = .None
+				LinNatAtomicStoreI64(&mr.flag, 0)
 				let hadUrgent = LinNatAtomicCasI64(&gMainUrgentPreempt, 1, 0)
-				RtUnlock(&gGlobalRunQLock)
+				RtUnlock(&grq.lock)
 				if hadUrgent {
 					SyncGcFlags()
 				}
 				return .Some(mg)
 			}
 		}
-		let gOpt = gGlobalRunQHead
+		let gOpt = grq.head
 		var bHead: ?*RtNatCoro = .None
 		var bTail: ?*RtNatCoro = .None
 		var bCount: I64 = 0
 		if let .Some(g) = gOpt {
-			gGlobalRunQHead = g.nextRun
+			grq.head = g.nextRun
 			g.nextRun = .None
 			var popped: I64 = 1
 			// Batch-pop a small slice into the worker's local run queue to cut global lock contention.
-			if !forWorker0 && gGlobalRunQCount > 1 {
+			if !forWorker0 && grq.count > 1 {
 				if let .Some(m) = gTlsCurWorker {
 					if m.runqIdx >= 0 {
 						let np = if gNumRunQs > 0 { gNumRunQs } else { 1 }
-						var target = gGlobalRunQCount / np + 1
+						var target = grq.count / np + 1
 						if target > 16 {
 							target = 16
 						}
 						for popped < target {
-							let c = match gGlobalRunQHead {
+							let c = match grq.head {
 								.Some(node) => node
 								.None => break
 							}
-							gGlobalRunQHead = c.nextRun
+							grq.head = c.nextRun
 							c.nextRun = .None
 							if let .Some(bt) = bTail {
 								bt.nextRun = .Some(c)
@@ -800,15 +942,15 @@ fun PopGlobalRunQ(forWorker0: Bool) -> ?*RtNatCoro {
 					}
 				}
 			}
-			match gGlobalRunQHead {
+			match grq.head {
 				.None => {
-					gGlobalRunQTail = .None
+					grq.tail = .None
 				}
 				.Some(_) => {}
 			}
-			LinNatAtomicStoreI64(&gGlobalRunQCount, gGlobalRunQCount - popped)
+			LinNatAtomicStoreI64(&grq.count, grq.count - popped)
 		}
-		RtUnlock(&gGlobalRunQLock)
+		RtUnlock(&grq.lock)
 		if bCount > 0 {
 			if let .Some(bh) = bHead {
 				if let .Some(bt) = bTail {
@@ -827,12 +969,12 @@ fun PopGlobalRunQ(forWorker0: Bool) -> ?*RtNatCoro {
 @NoGC
 fun WakeIdleWorker() {
 	unsafe {
-		let parked = LinNatAtomicLoadI64(&gParkedWorkers)
+		let parked = LinNatAtomicLoadI64(ParkedWorkersPtr())
 		let netpollParked = LinNatAtomicLoadI64(&gNetpollPollerParked)
 		if parked <= 0 && netpollParked == 0 {
 			return
 		}
-		if LinNatAtomicLoadI64(&gSpinningWorkers) > 0 {
+		if LinNatAtomicLoadI64(SpinningWorkersPtr()) > 0 {
 			return
 		}
 		if parked > 0 {
@@ -843,7 +985,7 @@ fun WakeIdleWorker() {
 				if let .Some(m) = SchedGetWorker(i) {
 					if LinNatAtomicLoadI64(&m.isParked) == 1 {
 						if LinNatAtomicCasI64(&m.isParked, 1, 0) {
-							_ = SchedAtomicAddI64(&gParkedWorkers, -1)
+							_ = SchedAtomicAddI64(ParkedWorkersPtr(), -1)
 							if let .Some(ev) = m.parkEvent {
 								NatOsEventSet(ev)
 							}
@@ -906,7 +1048,7 @@ fun EnsureWorkerForUnownedRunQ() {
 			if let .Some(m) = SchedGetWorker(i) {
 				if LinNatAtomicLoadI64(&m.isParked) == 1 {
 					if LinNatAtomicCasI64(&m.isParked, 1, 0) {
-						_ = SchedAtomicAddI64(&gParkedWorkers, -1)
+						_ = SchedAtomicAddI64(ParkedWorkersPtr(), -1)
 						if let .Some(ev) = m.parkEvent {
 							NatOsEventSet(ev)
 						}
@@ -937,11 +1079,13 @@ fun EnsureWorkerForUnownedRunQ() {
 			RtUnlock(&gRunQOwnerLock)
 			return
 		}
-		let wm = c_calloc(1 as CSize, SizeOf[RtNatWorker]() as CSize) as *RtNatWorker
-		if wm as I64 == 0 {
-			SchedSetRunQOwner(freeRq, -1)
-			RtUnlock(&gRunQOwnerLock)
-			return
+		let wm = match SchedAllocWorker() {
+			.Some(p) => p
+			.None => {
+				SchedSetRunQOwner(freeRq, -1)
+				RtUnlock(&gRunQOwnerLock)
+				return
+			}
 		}
 		wm.id = curTotal
 		wm.runqIdx = freeRq
@@ -956,7 +1100,8 @@ fun EnsureWorkerForUnownedRunQ() {
 @NoGC
 fun SchedHasNonMainWork() -> Bool {
 	unsafe {
-		if LinNatAtomicLoadI64(&gGlobalRunQCount) > 0 {
+		let grq = GlobalRunQPtr()
+		if LinNatAtomicLoadI64(&grq.count) > 0 {
 			return true
 		}
 		let np = gNumRunQs
@@ -975,7 +1120,8 @@ fun SchedHasNonMainWork() -> Bool {
 @NoGC
 fun SchedHasRunnableWork() -> Bool {
 	unsafe {
-		if LinNatAtomicLoadI64(&gMainReadyFlag) != 0 {
+		let mr = MainReadyPtr()
+		if LinNatAtomicLoadI64(&mr.flag) != 0 {
 			return true
 		}
 		SchedHasNonMainWork()
@@ -1012,7 +1158,7 @@ pub fun LinSchedEnterSyscallFast() {
 						// so sysmon never observes a stale timestamp from a previous syscall.
 						LinNatAtomicStoreI64(&m.syscallStartNs, LinOsNowNanos())
 						if LinNatAtomicCasI64(&m.syscallState, 0, 1) {
-							_ = SchedAtomicAddI64(&gInSyscallWorkers, 1)
+							_ = SchedAtomicAddI64(InSyscallWorkersPtr(), 1)
 						} else {
 							SchedSyncTlsP(m)
 						}
@@ -1032,7 +1178,7 @@ pub fun LinSchedExitSyscallFast() {
 		}
 		if let .Some(m) = gTlsCurWorker {
 			if LinNatAtomicCasI64(&m.syscallState, 1, 0) {
-				_ = SchedAtomicAddI64(&gInSyscallWorkers, -1)
+				_ = SchedAtomicAddI64(InSyscallWorkersPtr(), -1)
 				SchedSyncTlsP(m)
 				return
 			}
@@ -1058,13 +1204,14 @@ fun SysmonThreadEntry(arg: ?*CVoid) -> U32 {
 		_ = arg
 		for LinNatAtomicLoadI64(&gSchedShutdown) == 0 {
 			let now = LinOsNowNanos()
-			let nextDl = LinNatAtomicLoadI64(&gTimerNextDeadline)
+			let nextDl = LinNatAtomicLoadI64(TimerNextDlPtr())
 			if nextDl != 0 && now >= nextDl {
 				_ = PollExpiredTimers()
 			}
-			let inSyscall = LinNatAtomicLoadI64(&gInSyscallWorkers)
+			let inSyscall = LinNatAtomicLoadI64(InSyscallWorkersPtr())
 			let hasWork = SchedHasNonMainWork()
-			if hasWork && LinNatAtomicLoadI64(&gParkedWorkers) == 0 && LinNatAtomicLoadI64(&gSpinningWorkers) == 0 {
+			if hasWork && LinNatAtomicLoadI64(ParkedWorkersPtr()) == 0 &&
+					LinNatAtomicLoadI64(SpinningWorkersPtr()) == 0 {
 				EnsureWorkerForUnownedRunQ()
 			}
 			let nw = LinNatAtomicLoadI64(&gTotalWorkers)
@@ -1084,7 +1231,7 @@ fun SysmonThreadEntry(arg: ?*CVoid) -> U32 {
 						}
 						if elapsed >= 10000000 || (elapsed >= 500000 && (hasWork || hasRunNext)) {
 							if LinNatAtomicCasI64(&m.syscallState, 1, 2) {
-								_ = SchedAtomicAddI64(&gInSyscallWorkers, -1)
+								_ = SchedAtomicAddI64(InSyscallWorkersPtr(), -1)
 								if let .Some(rn) = m.runnext {
 									m.runnext = .None
 									PushGlobalRunQ(rn)
@@ -1125,7 +1272,7 @@ fun SysmonThreadEntry(arg: ?*CVoid) -> U32 {
 				i += 1
 			}
 			var waitMs: I64 = if inSyscall > 0 { 1 } else { 10 }
-			let nextDl2 = LinNatAtomicLoadI64(&gTimerNextDeadline)
+			let nextDl2 = LinNatAtomicLoadI64(TimerNextDlPtr())
 			if nextDl2 != 0 {
 				if nextDl2 <= now {
 					waitMs = 1
@@ -1165,7 +1312,7 @@ pub fun LinSchedEnterBlocking() {
 			// -> runtime.Blocking) so SysmonThreadEntry cannot concurrently race on runnext/runqIdx.
 			if LinNatAtomicLoadI64(&m.syscallState) != 0 {
 				if LinNatAtomicCasI64(&m.syscallState, 1, 0) {
-					_ = SchedAtomicAddI64(&gInSyscallWorkers, -1)
+					_ = SchedAtomicAddI64(InSyscallWorkersPtr(), -1)
 				} else {
 					for LinNatAtomicLoadI64(&m.syscallState) == 2 {
 						NatOsYield()
@@ -1317,7 +1464,7 @@ fun EnqueueCoroBatch(coros: **RtNatCoro, count: I64) {
 		var w: I64 = 0
 		let maxW = if needWake > 8 { 8 } else { needWake }
 		for w < maxW {
-			if LinNatAtomicLoadI64(&gParkedWorkers) <= 0 && LinNatAtomicLoadI64(&gNetpollPollerParked) == 0 {
+			if LinNatAtomicLoadI64(ParkedWorkersPtr()) <= 0 && LinNatAtomicLoadI64(&gNetpollPollerParked) == 0 {
 				break
 			}
 			WakeIdleWorker()
@@ -1421,10 +1568,11 @@ fun SchedFinalizePending(m: *RtNatWorker) {
 					nMove += 1
 				}
 				if let .Some(bt) = batchTail {
-					RtLock(&gAllCorosLock, RANK_ALL_COROS)
-					bt.nextFree = gFreeCoroHead
-					gFreeCoroHead = batchHead
-					RtUnlock(&gAllCorosLock)
+					let ac = AllCorosPtr()
+					RtLock(&ac.lock, RANK_ALL_COROS)
+					bt.nextFree = ac.freeHead
+					ac.freeHead = batchHead
+					RtUnlock(&ac.lock)
 				}
 			}
 		}
@@ -1455,5 +1603,70 @@ fun SchedFinalizePending(m: *RtNatWorker) {
 				}
 			}
 		}
+	}
+}
+
+/// Runtime layout & cache-line audit hook for scheduler tests.
+/// Populates `out[0..23]` with struct sizes, field strides, misaligned counts, and cache-line
+/// addresses for all contended scheduler globals; returns the number of slots written.
+@NoGC
+@Export("lin_sched_cacheline_audit")
+pub fun LinSchedCacheLineAudit(out: *I64, cap: I64) -> I64 {
+	if out as I64 == 0 || cap < 24 {
+		return 0
+	}
+	unsafe {
+		let p0 = SchedGetP(0)
+		let w0 = &gWorker0
+		var misalignP: I64 = 0
+		let np = LinNatAtomicLoadI64(&gActiveRunQs)
+		var pi: I64 = 0
+		for pi < np {
+			let p = SchedGetP(pi)
+			if ((p as U64) & ((SCHED_CACHE_LINE - 1) as U64)) != 0u64 {
+				misalignP += 1
+			}
+			pi += 1
+		}
+		var misalignW: I64 = 0
+		let nw = LinNatAtomicLoadI64(&gTotalWorkers)
+		var wi: I64 = 0
+		for wi < nw {
+			if let .Some(w) = SchedGetWorker(wi) {
+				if ((w as U64) & ((SCHED_CACHE_LINE - 1) as U64)) != 0u64 {
+					misalignW += 1
+				}
+			}
+			wi += 1
+		}
+		*(out + 0) = SCHED_CACHE_LINE
+		*(out + 1) = SizeOf[RtNatP]()
+		*(out + 2) = SizeOf[RtNatWorker]()
+		*(out + 3) = &p0.tail as I64 - &p0.head as I64
+		*(out + 4) = &p0.buf as I64 - &p0.tail as I64
+		*(out + 5) = &p0.localSpans as I64 - &p0.buf as I64
+		*(out + 6) = &w0.isParked as I64 - &w0.curCoro as I64
+		*(out + 7) = &w0.schedSeq as I64 - &w0.isParked as I64
+		*(out + 8) = misalignP
+		*(out + 9) = misalignW
+		*(out + 10) = np
+		*(out + 11) = nw
+		let ac = AllCorosPtr()
+		let grq = GlobalRunQPtr()
+		let mr = MainReadyPtr()
+		let ts = TimerStatePtr()
+		*(out + 12) = &gSchedInited as I64
+		*(out + 13) = &ac.lock as I64
+		*(out + 14) = &grq.lock as I64
+		*(out + 15) = &grq.count as I64
+		*(out + 16) = &mr.flag as I64
+		*(out + 17) = &gRunQOwnerLock as I64
+		*(out + 18) = ParkedWorkersPtr() as I64
+		*(out + 19) = SpinningWorkersPtr() as I64
+		*(out + 20) = InSyscallWorkersPtr() as I64
+		*(out + 21) = &ts.lock as I64
+		*(out + 22) = TimerNextDlPtr() as I64
+		*(out + 23) = &gSchedPreemptCount as I64
+		24
 	}
 }
