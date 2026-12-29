@@ -1,0 +1,1127 @@
+// Per-file / per-worker zero-lock identifier, keyword, and qualified-name string interning.
+//
+// Design:
+// 1. Single-array open-addressing `StringInterner` stores `(hash, word0, text, strLen, kind)`
+//    in a compact 40-byte `InternSlot`. For all strings `<= 8` bytes (all 30 Lin keywords,
+//    booleans, built-in primitive types, and most local identifiers), `word0` holds the complete
+//    little-endian byte payload so hits verify exact equality in a single 64-bit register compare
+//    without touching the cached string buffer.
+// 2. On first-miss for each distinct word in a file, `MatchKeywordOrBool` and `MatchCommonIdent`
+//    map keywords and core built-in type/identifier names to static `.rodata` literals, enabling
+//    O(1) pointer equality (`a.data == b.data`) across independent files in `Parser`, `Sem`, and `IR`.
+// 3. `InternDot(a, b)` uses a lazily allocated 64-slot pointer-keyed cache (`dotSlots`) with an
+//    exact byte fallback into `slots`, eliminating repeated `a + "." + b` allocations in `Parser`.
+// 4. Native targets scan immutable `String` bytes via `fixed` + `AsPtr()`; WASM32/JS targets use
+//    pure-safe `ByteAt` fallbacks. Every `StringInterner` is local to one `Lexer`/`Parser`
+//    instance (zero global locks, 100% race-free under parallel `ParseSource`).
+
+const INTERN_FNV_PRIME: U64 = 1099511628211u64
+const INTERN_LEN_MIX: U64 = 0x9E3779B97F4A7C15u64
+
+@Inline
+pub fun InternMixHash(h: U64) -> U64 {
+	var m = h ^ (h >> 30u64)
+	m = m * 0xBF58476D1CE4E5B9u64
+	m = m ^ (m >> 27u64)
+	if m == 0u64 { 1u64 } else { m }
+}
+
+struct InternSlot {
+	hash: U64
+	word0: U64
+	text: String
+	strLen: I32
+	kind: I32
+}
+
+struct DotSlot {
+	aPtr: U64
+	bPtr: U64
+	aLen: I32
+	bLen: I32
+	out: String
+}
+
+/// Result of a unified lexer word lookup (`kind` is `TOK_IDENT`, `TOK_KW`, or `TOK_BOOL`).
+pub struct InternedWord {
+	pub kind: I64
+	pub text: String
+}
+
+/// Per-file / per-worker open-addressing string interner (no locks, no shared mutable state).
+pub struct StringInterner {
+	slots: List[InternSlot]
+	mask: I64
+	cap: I64
+	growAt: I64
+	count: I64
+	dotSlots: List[DotSlot]
+	dotMask: I64
+	dotGrowAt: I64
+	dotCount: I64
+}
+
+@When(BuildTarget.ARCH != .Js && BuildTarget.ARCH != .Wasm32) {
+	fun InternHashAndWord0Slice(src: String, start: I64, n: I64) -> struct(U64, U64) {
+		var word0: U64 = 0u64
+		var h: U64 = 0u64
+		if n > 0 && start >= 0 && start + n <= src.Len() {
+			fixed (src) {
+				unsafe {
+					let p = src.AsPtr() + start
+					let lim = if n < 8 { n } else { 8 }
+					var i = 0
+					for i < lim {
+						word0 = word0 | ((p[i] as U64) << ((i * 8) as U64))
+						i += 1
+					}
+					h = word0
+					for i < n {
+						h = (h ^ (p[i] as U64)) * INTERN_FNV_PRIME
+						i += 1
+					}
+				}
+			}
+		}
+		.(InternMixHash(h ^ n as U64 * INTERN_LEN_MIX), word0)
+	}
+
+	@Inline
+	fun SliceEqLiteral(src: String, start: I64, n: I64, lit: String) -> Bool {
+		if n <= 1 {
+			return true
+		}
+		fixed (src) {
+			fixed (lit) {
+				unsafe {
+					let ps = src.AsPtr() + start
+					let pl = lit.AsPtr()
+					var i = 1
+					for i < n {
+						if ps[i] != pl[i] {
+							return false
+						}
+						i += 1
+					}
+				}
+			}
+		}
+		true
+	}
+
+	fun StrEqSliceTail8(cand: String, src: String, start: I64, n: I64) -> Bool {
+		if n <= 8 {
+			return true
+		}
+		fixed (cand) {
+			fixed (src) {
+				unsafe {
+					let pc = cand.AsPtr()
+					let ps = src.AsPtr() + start
+					var i = 8
+					for i < n {
+						if pc[i] != ps[i] {
+							return false
+						}
+						i += 1
+					}
+				}
+			}
+		}
+		true
+	}
+
+	/// Scans an identifier starting at `start` using direct raw byte loads and computes its
+	/// canonical `(endPos, hash, word0)` in a single pass.
+	pub fun ScanIdentHashWord0(src: String, start: I64, slen: I64) -> struct(I64, U64, U64) {
+		var pos = start
+		var word0: U64 = 0u64
+		var h: U64 = 0u64
+		var nonAscii = false
+		if pos < slen {
+			fixed (src) {
+				unsafe {
+					let p = src.AsPtr()
+					var i = 0
+					for pos < slen {
+						let cb = p[pos]
+						if cb < 0x80 {
+							if !(cb == b'_' || (cb >= b'a' && cb <= b'z') ||
+									(cb >= b'A' && cb <= b'Z') || (cb >= b'0' && cb <= b'9')) {
+								break
+							}
+							if i < 8 {
+								word0 = word0 | ((cb as U64) << ((i * 8) as U64))
+								if i == 7 {
+									h = word0
+								}
+							} else {
+								h = (h ^ (cb as U64)) * INTERN_FNV_PRIME
+							}
+							i += 1
+							pos += 1
+						} else {
+							nonAscii = true
+							break
+						}
+					}
+				}
+			}
+		}
+		if nonAscii {
+			var i = pos - start
+			for pos < slen {
+				let cb = src.ByteAt(pos)
+				if cb < 0x80 {
+					if !IsIdentCont(cb) {
+						break
+					}
+					if i < 8 {
+						word0 = word0 | ((cb as U64) << ((i * 8) as U64))
+						if i == 7 {
+							h = word0
+						}
+					} else {
+						h = (h ^ (cb as U64)) * INTERN_FNV_PRIME
+					}
+					i += 1
+					pos += 1
+				} else {
+					let w = IdentContWidthAt(src, pos)
+					if w == 0 {
+						break
+					}
+					var k = 0
+					for k < w {
+						let ub = src.ByteAt(pos + k)
+						if i < 8 {
+							word0 = word0 | ((ub as U64) << ((i * 8) as U64))
+							if i == 7 {
+								h = word0
+							}
+						} else {
+							h = (h ^ (ub as U64)) * INTERN_FNV_PRIME
+						}
+						i += 1
+						k += 1
+					}
+					pos += w
+				}
+			}
+		}
+		let n = pos - start
+		if n <= 8 {
+			h = word0
+		}
+		.(pos, InternMixHash(h ^ n as U64 * INTERN_LEN_MIX), word0)
+	}
+
+	/// Scans a plain single-line string (`hashCount == 0`) with no escapes/interpolation/newlines.
+	/// Returns the index of the closing `"` on success, or `-1` to fall back to the general lexer.
+	pub fun ScanPlainStr0(src: String, contentStart: I64, slen: I64) -> I64 {
+		if contentStart < 0 || contentStart >= slen {
+			return -1
+		}
+		var res = -1
+		fixed (src) {
+			unsafe {
+				let p = src.AsPtr()
+				var scan = contentStart
+				for scan < slen {
+					let sb = p[scan]
+					if sb == b'"' {
+						res = scan
+						break
+					}
+					if sb == b'\\' || sb == b'\n' || sb == b'\r' {
+						break
+					}
+					if sb == b'$' && scan + 1 < slen && p[scan + 1] == b'{' {
+						break
+					}
+					scan += 1
+				}
+			}
+		}
+		res
+	}
+
+	fun DotCacheGet(dotSlots: List[DotSlot], dotMask: I64, a: String, b: String) -> String {
+		let la = a.Len()
+		let lb = b.Len()
+		var hitStr = ""
+		fixed (a) {
+			fixed (b) {
+				fixed (dotSlots) {
+					unsafe {
+						let pa = if la > 0 { a.AsPtr() as U64 } else { 0u64 }
+						let pb = if lb > 0 { b.AsPtr() as U64 } else { 0u64 }
+						let h = InternMixHash(pa ^ pb * INTERN_LEN_MIX ^ ((la as U64) << 32u64) ^ (lb as U64))
+						let la32 = la as I32
+						let lb32 = lb as I32
+						let base = dotSlots.AsPtr()
+						var slot = (h as I64) & dotMask
+						for {
+							let sp = base + slot
+							if sp.aPtr == pa && sp.bPtr == pb && sp.aLen == la32 && sp.bLen == lb32 {
+								hitStr = sp.out
+								break
+							}
+							if sp.aPtr == 0u64 && sp.aLen == 0i32 && sp.bLen == 0i32 {
+								break
+							}
+							slot = slot + 1 & dotMask
+						}
+					}
+				}
+			}
+		}
+		hitStr
+	}
+
+	fun DotCachePtrKey(s: String, n: I64) -> U64 {
+		if n <= 0 {
+			return 0u64
+		}
+		var ptr: U64 = 0u64
+		fixed (s) {
+			unsafe {
+				ptr = s.AsPtr() as U64
+			}
+		}
+		ptr
+	}
+}
+
+@When(BuildTarget.ARCH == .Js || BuildTarget.ARCH == .Wasm32) {
+	fun InternHashAndWord0Slice(src: String, start: I64, n: I64) -> struct(U64, U64) {
+		var word0: U64 = 0u64
+		let lim = if n < 8 { n } else { 8 }
+		var i = 0
+		for i < lim {
+			word0 = word0 | ((src.ByteAt(start + i) as U64) << ((i * 8) as U64))
+			i += 1
+		}
+		var h = word0
+		for i < n {
+			h = (h ^ (src.ByteAt(start + i) as U64)) * INTERN_FNV_PRIME
+			i += 1
+		}
+		.(InternMixHash(h ^ n as U64 * INTERN_LEN_MIX), word0)
+	}
+
+	@Inline
+	fun SliceEqLiteral(src: String, start: I64, n: I64, lit: String) -> Bool {
+		var i = 1
+		for i < n {
+			if src.ByteAt(start + i) != lit.ByteAt(i) {
+				return false
+			}
+			i += 1
+		}
+		true
+	}
+
+	fun StrEqSliceTail8(cand: String, src: String, start: I64, n: I64) -> Bool {
+		var i = 8
+		for i < n {
+			if cand.ByteAt(i) != src.ByteAt(start + i) {
+				return false
+			}
+			i += 1
+		}
+		true
+	}
+
+	pub fun ScanIdentHashWord0(src: String, start: I64, slen: I64) -> struct(I64, U64, U64) {
+		var pos = start
+		var word0: U64 = 0u64
+		var h: U64 = 0u64
+		var i = 0
+		for pos < slen {
+			let cb = src.ByteAt(pos)
+			if cb < 0x80 {
+				if !IsIdentCont(cb) {
+					break
+				}
+				if i < 8 {
+					word0 = word0 | ((cb as U64) << ((i * 8) as U64))
+					if i == 7 {
+						h = word0
+					}
+				} else {
+					h = (h ^ (cb as U64)) * INTERN_FNV_PRIME
+				}
+				i += 1
+				pos += 1
+			} else {
+				let w = IdentContWidthAt(src, pos)
+				if w == 0 {
+					break
+				}
+				var k = 0
+				for k < w {
+					let ub = src.ByteAt(pos + k)
+					if i < 8 {
+						word0 = word0 | ((ub as U64) << ((i * 8) as U64))
+						if i == 7 {
+							h = word0
+						}
+					} else {
+						h = (h ^ (ub as U64)) * INTERN_FNV_PRIME
+					}
+					i += 1
+					k += 1
+				}
+				pos += w
+			}
+		}
+		let n = pos - start
+		if n <= 8 {
+			h = word0
+		}
+		.(pos, InternMixHash(h ^ n as U64 * INTERN_LEN_MIX), word0)
+	}
+
+	pub fun ScanPlainStr0(src: String, contentStart: I64, slen: I64) -> I64 {
+		var scan = contentStart
+		for scan < slen {
+			let sb = src.ByteAt(scan)
+			if sb == b'"' {
+				return scan
+			}
+			if sb == b'\\' || sb == b'\n' || sb == b'\r' {
+				return -1
+			}
+			if sb == b'$' && scan + 1 < slen && src.ByteAt(scan + 1) == b'{' {
+				return -1
+			}
+			scan += 1
+		}
+		-1
+	}
+
+	fun DotCacheGet(dotSlots: List[DotSlot], dotMask: I64, a: String, b: String) -> String {
+		_ = dotSlots
+		_ = dotMask
+		_ = a
+		_ = b
+		""
+	}
+
+	fun DotCachePtrKey(s: String, n: I64) -> U64 {
+		_ = s
+		_ = n
+		0u64
+	}
+}
+
+/// Returns the canonical `.rodata` string literal if `src[start..start+n]` is a Lin keyword
+/// or boolean literal (`true`/`false`), else `""`.
+pub fun MatchKeywordOrBool(src: String, start: I64, n: I64) -> String {
+	if n < 2 || n > 8 {
+		return ""
+	}
+	let b0 = src.ByteAt(start)
+	if n == 2 {
+		if b0 == b'i' {
+			let b1 = src.ByteAt(start + 1)
+			if b1 == b'f' {
+				return "if"
+			}
+			if b1 == b'n' {
+				return "in"
+			}
+		}
+		return ""
+	}
+	if n == 3 {
+		let b1 = src.ByteAt(start + 1)
+		let b2 = src.ByteAt(start + 2)
+		if b0 == b'l' && b1 == b'e' && b2 == b't' {
+			return "let"
+		}
+		if b0 == b'f' {
+			if b1 == b'o' && b2 == b'r' {
+				return "for"
+			}
+			if b1 == b'u' && b2 == b'n' {
+				return "fun"
+			}
+			return ""
+		}
+		if b0 == b'v' && b1 == b'a' && b2 == b'r' {
+			return "var"
+		}
+		if b0 == b'p' && b1 == b'u' && b2 == b'b' {
+			return "pub"
+		}
+		if b0 == b'd' && b1 == b'e' && b2 == b'f' {
+			return "def"
+		}
+		if b0 == b't' && b1 == b'r' && b2 == b'y' {
+			return "try"
+		}
+		if b0 == b'b' && b1 == b'o' && b2 == b'x' {
+			return "box"
+		}
+		if b0 == b'a' && b1 == b's' && b2 == b'm' {
+			return "asm"
+		}
+		return ""
+	}
+	if n == 4 {
+		if b0 == b'e' {
+			if SliceEqLiteral(src, start, 4, "else") {
+				return "else"
+			}
+			if SliceEqLiteral(src, start, 4, "enum") {
+				return "enum"
+			}
+			return ""
+		}
+		if b0 == b's' && SliceEqLiteral(src, start, 4, "self") {
+			return "self"
+		}
+		if b0 == b't' && SliceEqLiteral(src, start, 4, "true") {
+			return "true"
+		}
+		return ""
+	}
+	if n == 5 {
+		if b0 == b'm' && SliceEqLiteral(src, start, 5, "match") {
+			return "match"
+		}
+		if b0 == b'f' {
+			if SliceEqLiteral(src, start, 5, "false") {
+				return "false"
+			}
+			if SliceEqLiteral(src, start, 5, "fixed") {
+				return "fixed"
+			}
+			return ""
+		}
+		if b0 == b'b' && SliceEqLiteral(src, start, 5, "break") {
+			return "break"
+		}
+		if b0 == b'c' && SliceEqLiteral(src, start, 5, "const") {
+			return "const"
+		}
+		if b0 == b'd' && SliceEqLiteral(src, start, 5, "defer") {
+			return "defer"
+		}
+		if b0 == b't' && SliceEqLiteral(src, start, 5, "trait") {
+			return "trait"
+		}
+		if b0 == b'p' && SliceEqLiteral(src, start, 5, "panic") {
+			return "panic"
+		}
+		if b0 == b's' && SliceEqLiteral(src, start, 5, "spawn") {
+			return "spawn"
+		}
+		return ""
+	}
+	if n == 6 {
+		if b0 == b'r' && SliceEqLiteral(src, start, 6, "return") {
+			return "return"
+		}
+		if b0 == b's' {
+			if SliceEqLiteral(src, start, 6, "struct") {
+				return "struct"
+			}
+			if SliceEqLiteral(src, start, 6, "select") {
+				return "select"
+			}
+			return ""
+		}
+		if b0 == b'i' && SliceEqLiteral(src, start, 6, "import") {
+			return "import"
+		}
+		if b0 == b'u' && SliceEqLiteral(src, start, 6, "unsafe") {
+			return "unsafe"
+		}
+		return ""
+	}
+	if n == 7 {
+		if b0 == b'r' && SliceEqLiteral(src, start, 7, "recover") {
+			return "recover"
+		}
+		return ""
+	}
+	if b0 == b'c' && SliceEqLiteral(src, start, 8, "continue") {
+		return "continue"
+	}
+	if b0 == b'i' && SliceEqLiteral(src, start, 8, "internal") {
+		return "internal"
+	}
+	""
+}
+
+/// Returns the canonical `.rodata` string literal for core built-in types, contextual keywords,
+/// and common prelude identifiers, else `""`. Called only on first-miss per distinct word.
+pub fun MatchCommonIdent(src: String, start: I64, n: I64) -> String {
+	if n <= 0 || n > 13 {
+		return ""
+	}
+	let b0 = src.ByteAt(start)
+	if n == 1 {
+		return match b0 {
+			b'_' => "_"
+			b'i' => "i"
+			b'j' => "j"
+			b'k' => "k"
+			b'n' => "n"
+			b's' => "s"
+			b'x' => "x"
+			b'y' => "y"
+			b'a' => "a"
+			b'b' => "b"
+			b'c' => "c"
+			b'd' => "d"
+			b'p' => "p"
+			b't' => "t"
+			b'v' => "v"
+			b'T' => "T"
+			b'K' => "K"
+			b'V' => "V"
+			b'E' => "E"
+			_ => ""
+		}
+	}
+	if n == 2 {
+		let b1 = src.ByteAt(start + 1)
+		if b0 == b'a' && b1 == b's' {
+			return "as"
+		}
+		if b0 == b'I' && b1 == b'8' {
+			return "I8"
+		}
+		if b0 == b'U' && b1 == b'8' {
+			return "U8"
+		}
+		if b0 == b'O' && b1 == b'k' {
+			return "Ok"
+		}
+		return ""
+	}
+	if n == 3 {
+		let b1 = src.ByteAt(start + 1)
+		let b2 = src.ByteAt(start + 2)
+		if b0 == b'I' {
+			if b1 == b'6' && b2 == b'4' {
+				return "I64"
+			}
+			if b1 == b'3' && b2 == b'2' {
+				return "I32"
+			}
+			if b1 == b'1' && b2 == b'6' {
+				return "I16"
+			}
+			return ""
+		}
+		if b0 == b'U' {
+			if b1 == b'6' && b2 == b'4' {
+				return "U64"
+			}
+			if b1 == b'3' && b2 == b'2' {
+				return "U32"
+			}
+			if b1 == b'1' && b2 == b'6' {
+				return "U16"
+			}
+			return ""
+		}
+		if b0 == b'F' {
+			if b1 == b'6' && b2 == b'4' {
+				return "F64"
+			}
+			if b1 == b'3' && b2 == b'2' {
+				return "F32"
+			}
+			if b1 == b'1' && b2 == b'6' {
+				return "F16"
+			}
+			return ""
+		}
+		if b0 == b'L' && b1 == b'e' && b2 == b'n' {
+			return "Len"
+		}
+		if b0 == b'G' && b1 == b'e' && b2 == b't' {
+			return "Get"
+		}
+		if b0 == b'S' && b1 == b'e' && b2 == b't' {
+			return "Set"
+		}
+		if b0 == b'H' && b1 == b'a' && b2 == b's' {
+			return "Has"
+		}
+		if b0 == b'N' && b1 == b'e' && b2 == b'w' {
+			return "New"
+		}
+		if b0 == b'M' && b1 == b'a' && b2 == b'p' {
+			return "Map"
+		}
+		if b0 == b'E' && b1 == b'r' && b2 == b'r' {
+			return "Err"
+		}
+		if b0 == b'd' && b1 == b'y' && b2 == b'n' {
+			return "dyn"
+		}
+		if b0 == b's' && b1 == b't' && b2 == b'd' {
+			return "std"
+		}
+		return ""
+	}
+	if n == 4 {
+		if b0 == b'B' && SliceEqLiteral(src, start, 4, "Bool") {
+			return "Bool"
+		}
+		if b0 == b'L' && SliceEqLiteral(src, start, 4, "List") {
+			return "List"
+		}
+		if b0 == b'S' {
+			if SliceEqLiteral(src, start, 4, "Some") {
+				return "Some"
+			}
+			if SliceEqLiteral(src, start, 4, "Self") {
+				return "Self"
+			}
+			return ""
+		}
+		if b0 == b'N' && SliceEqLiteral(src, start, 4, "None") {
+			return "None"
+		}
+		if b0 == b'P' && SliceEqLiteral(src, start, 4, "Push") {
+			return "Push"
+		}
+		if b0 == b'U' {
+			if SliceEqLiteral(src, start, 4, "Unit") {
+				return "Unit"
+			}
+			if SliceEqLiteral(src, start, 4, "U128") {
+				return "U128"
+			}
+			return ""
+		}
+		if b0 == b'I' && SliceEqLiteral(src, start, 4, "I128") {
+			return "I128"
+		}
+		if b0 == b'C' && SliceEqLiteral(src, start, 4, "Char") {
+			return "Char"
+		}
+		return ""
+	}
+	if n == 5 {
+		if b0 == b'S' && SliceEqLiteral(src, start, 5, "Slice") {
+			return "Slice"
+		}
+		if b0 == b'A' && SliceEqLiteral(src, start, 5, "Array") {
+			return "Array"
+		}
+		if b0 == b'I' && SliceEqLiteral(src, start, 5, "ISize") {
+			return "ISize"
+		}
+		if b0 == b'U' && SliceEqLiteral(src, start, 5, "USize") {
+			return "USize"
+		}
+		if b0 == b'E' && SliceEqLiteral(src, start, 5, "Error") {
+			return "Error"
+		}
+		if b0 == b'G' && SliceEqLiteral(src, start, 5, "GetOr") {
+			return "GetOr"
+		}
+		if b0 == b'w' && SliceEqLiteral(src, start, 5, "where") {
+			return "where"
+		}
+		if b0 == b'a' && SliceEqLiteral(src, start, 5, "alias") {
+			return "alias"
+		}
+		return ""
+	}
+	if n == 6 {
+		if b0 == b'S' && SliceEqLiteral(src, start, 6, "String") {
+			return "String"
+		}
+		if b0 == b'O' && SliceEqLiteral(src, start, 6, "Option") {
+			return "Option"
+		}
+		if b0 == b'R' && SliceEqLiteral(src, start, 6, "Result") {
+			return "Result"
+		}
+		if b0 == b'A' && SliceEqLiteral(src, start, 6, "Append") {
+			return "Append"
+		}
+		if b0 == b'B' && SliceEqLiteral(src, start, 6, "ByteAt") {
+			return "ByteAt"
+		}
+		return ""
+	}
+	if n == 7 && b0 == b'C' && SliceEqLiteral(src, start, 7, "Channel") {
+		return "Channel"
+	}
+	if n == 8 && b0 == b'T' && SliceEqLiteral(src, start, 8, "ToString") {
+		return "ToString"
+	}
+	if n == 11 && b0 == b'B' && SliceEqLiteral(src, start, 11, "BuildTarget") {
+		return "BuildTarget"
+	}
+	if n == 13 && b0 == b'S' && SliceEqLiteral(src, start, 13, "StringBuilder") {
+		return "StringBuilder"
+	}
+	""
+}
+
+/// Returns a canonical static `.rodata` string for small non-negative decimal integers (`0..15`),
+/// or falls back to `n.ToString()`.
+pub fun SmallIntStr(n: I64) -> String {
+	match n {
+		0 => "0"
+		1 => "1"
+		2 => "2"
+		3 => "3"
+		4 => "4"
+		5 => "5"
+		6 => "6"
+		7 => "7"
+		8 => "8"
+		9 => "9"
+		10 => "10"
+		11 => "11"
+		12 => "12"
+		13 => "13"
+		14 => "14"
+		15 => "15"
+		_ => n.ToString()
+	}
+}
+
+/// Returns a canonical static `.rodata` string for common tiny decimal numeric literals (`0..9`,
+/// `10`, `16`, `32`, `64`), else `""`.
+pub fun MatchSmallDecLit(src: String, start: I64, n: I64) -> String {
+	if n == 1 {
+		return match src.ByteAt(start) {
+			b'0' => "0"
+			b'1' => "1"
+			b'2' => "2"
+			b'3' => "3"
+			b'4' => "4"
+			b'5' => "5"
+			b'6' => "6"
+			b'7' => "7"
+			b'8' => "8"
+			b'9' => "9"
+			_ => ""
+		}
+	}
+	if n == 2 {
+		let b0 = src.ByteAt(start)
+		let b1 = src.ByteAt(start + 1)
+		if b0 == b'1' {
+			if b1 == b'0' {
+				return "10"
+			}
+			if b1 == b'6' {
+				return "16"
+			}
+			return ""
+		}
+		if b0 == b'3' && b1 == b'2' {
+			return "32"
+		}
+		if b0 == b'6' && b1 == b'4' {
+			return "64"
+		}
+	}
+	""
+}
+
+fun InternInitialCapForSrc(srcLen: I64) -> I64 {
+	if srcLen < 256 {
+		return 16
+	}
+	if srcLen < 4096 {
+		return 64
+	}
+	if srcLen < 32768 {
+		return 128
+	}
+	256
+}
+
+def StringInterner {
+	pub fun WithCapacity(capHint: I64) -> StringInterner {
+		var cap = 16
+		for cap < capHint {
+			cap = cap * 2
+		}
+		let slots: List[InternSlot] = List[InternSlot].WithCapacity(cap)
+		let empty = InternSlot{
+			hash: 0u64
+			word0: 0u64
+			text: ""
+			strLen: 0i32
+			kind: 0i32
+		}
+		var i = 0
+		for i < cap {
+			slots.Push(empty)
+			i += 1
+		}
+		StringInterner{
+			slots: slots
+			mask: cap - 1
+			cap: cap
+			growAt: cap * 6 / 10
+			count: 0
+			dotSlots: []
+			dotMask: 0
+			dotGrowAt: 0
+			dotCount: 0
+		}
+	}
+
+	pub fun New() -> StringInterner {
+		StringInterner.WithCapacity(64)
+	}
+
+	pub fun ForSourceLen(srcLen: I64) -> StringInterner {
+		StringInterner.WithCapacity(InternInitialCapForSrc(srcLen))
+	}
+
+	pub fun Len(self) -> I64 {
+		self.count
+	}
+
+	pub fun Capacity(self) -> I64 {
+		self.cap
+	}
+
+	fun Grow(var self) {
+		let oldSlots = self.slots
+		let oldCap = self.cap
+		let newCap = if oldCap < 16 { 16 } else { oldCap * 2 }
+		let newMask = newCap - 1
+		let newSlots: List[InternSlot] = List[InternSlot].WithCapacity(newCap)
+		let empty = InternSlot{
+			hash: 0u64
+			word0: 0u64
+			text: ""
+			strLen: 0i32
+			kind: 0i32
+		}
+		var i = 0
+		for i < newCap {
+			newSlots.Push(empty)
+			i += 1
+		}
+		i = 0
+		for i < oldCap {
+			let cur = oldSlots[i]
+			if cur.hash != 0u64 {
+				var slot = (cur.hash as I64) & newMask
+				for newSlots[slot].hash != 0u64 {
+					slot = slot + 1 & newMask
+				}
+				newSlots[slot] = cur
+			}
+			i += 1
+		}
+		self.slots = newSlots
+		self.mask = newMask
+		self.cap = newCap
+		self.growAt = newCap * 6 / 10
+	}
+
+	fun GrowDot(var self) {
+		let oldCap = self.dotSlots.Len()
+		let newCap = if oldCap < 16 { 16 } else { oldCap * 2 }
+		let newMask = newCap - 1
+		let newSlots: List[DotSlot] = List[DotSlot].WithCapacity(newCap)
+		let empty = DotSlot{
+			aPtr: 0u64
+			bPtr: 0u64
+			aLen: 0i32
+			bLen: 0i32
+			out: ""
+		}
+		var i = 0
+		for i < newCap {
+			newSlots.Push(empty)
+			i += 1
+		}
+		i = 0
+		for i < oldCap {
+			let cur = self.dotSlots[i]
+			if cur.aPtr != 0u64 || cur.aLen != 0i32 || cur.bLen != 0i32 {
+				let h = InternMixHash(cur.aPtr ^ cur.bPtr * INTERN_LEN_MIX ^ ((cur.aLen as U64) << 32u64) ^ (cur.bLen as U64))
+				var slot = (h as I64) & newMask
+				for newSlots[slot].aPtr != 0u64 || newSlots[slot].aLen != 0i32 || newSlots[slot].bLen != 0i32 {
+					slot = slot + 1 & newMask
+				}
+				newSlots[slot] = cur
+			}
+			i += 1
+		}
+		self.dotSlots = newSlots
+		self.dotMask = newMask
+		self.dotGrowAt = newCap * 6 / 10
+	}
+
+	/// Unified fast-path for `LexIdent`: probes once by precomputed `(hash, word0)`.
+	/// For `n <= 8`, `word0` + `strLen` proves exact equality without touching `cand`'s bytes.
+	pub fun InternWord(var self, src: String, start: I64, n: I64, h: U64, word0: U64) -> InternedWord {
+		let mask = self.mask
+		let n32 = n as I32
+		var slot = (h as I64) & mask
+		for {
+			let cur = self.slots[slot]
+			if cur.hash == h && cur.word0 == word0 && cur.strLen == n32 {
+				if n <= 8 || StrEqSliceTail8(cur.text, src, start, n) {
+					return InternedWord{ kind: cur.kind as I64; text: cur.text }
+				}
+			}
+			if cur.hash == 0u64 {
+				var kind = TOK_IDENT
+				var text = MatchKeywordOrBool(src, start, n)
+				if text != "" {
+					kind = if text == "true" || text == "false" {
+						TOK_BOOL
+					} else {
+						TOK_KW
+					}
+				} else {
+					text = MatchCommonIdent(src, start, n)
+					if text == "" {
+						text = src.Slice(start, start + n)
+					}
+				}
+				self.slots[slot] = InternSlot{
+					hash: h
+					word0: word0
+					text: text
+					strLen: n32
+					kind: kind as I32
+				}
+				self.count += 1
+				if self.count >= self.growAt {
+					self.Grow()
+				}
+				return InternedWord{ kind: kind; text: text }
+			}
+			slot = slot + 1 & mask
+		}
+		InternedWord{ kind: TOK_IDENT; text: "" }
+	}
+
+	/// Interns `src[start..start+n]` (e.g. short plain string literals) without allocating on hits.
+	pub fun InternSlice(var self, src: String, start: I64, n: I64) -> String {
+		if n <= 0 {
+			return ""
+		}
+		let .(h, word0) = InternHashAndWord0Slice(src, start, n)
+		self.InternWord(src, start, n, h, word0).text
+	}
+
+	/// Interns an existing `String`, preferring static `.rodata` literals for keywords and common idents.
+	pub fun Intern(var self, s: String) -> String {
+		let n = s.Len()
+		if n == 0 {
+			return ""
+		}
+		let .(h, word0) = InternHashAndWord0Slice(s, 0, n)
+		let mask = self.mask
+		let n32 = n as I32
+		var slot = (h as I64) & mask
+		for {
+			let cur = self.slots[slot]
+			if cur.hash == h && cur.word0 == word0 && cur.strLen == n32 {
+				if n <= 8 || StrEqSliceTail8(cur.text, s, 0, n) {
+					return cur.text
+				}
+			}
+			if cur.hash == 0u64 {
+				var kind = TOK_IDENT
+				var text = MatchKeywordOrBool(s, 0, n)
+				if text != "" {
+					kind = if text == "true" || text == "false" {
+						TOK_BOOL
+					} else {
+						TOK_KW
+					}
+				} else {
+					text = MatchCommonIdent(s, 0, n)
+					if text == "" {
+						text = s
+					}
+				}
+				self.slots[slot] = InternSlot{
+					hash: h
+					word0: word0
+					text: text
+					strLen: n32
+					kind: kind as I32
+				}
+				self.count += 1
+				if self.count >= self.growAt {
+					self.Grow()
+				}
+				return text
+			}
+			slot = slot + 1 & mask
+		}
+		""
+	}
+
+	fun PutDot(var self, a: String, b: String, canon: String) {
+		if self.dotMask == 0 {
+			self.GrowDot()
+		}
+		let la = a.Len()
+		let lb = b.Len()
+		let pa = DotCachePtrKey(a, la)
+		let pb = DotCachePtrKey(b, lb)
+		let la32 = la as I32
+		let lb32 = lb as I32
+		let h = InternMixHash(pa ^ pb * INTERN_LEN_MIX ^ ((la as U64) << 32u64) ^ (lb as U64))
+		let mask = self.dotMask
+		var slot = (h as I64) & mask
+		for {
+			let cur = self.dotSlots[slot]
+			if cur.aPtr == 0u64 && cur.aLen == 0i32 && cur.bLen == 0i32 {
+				self.dotSlots[slot] = DotSlot{
+					aPtr: pa
+					bPtr: pb
+					aLen: la32
+					bLen: lb32
+					out: canon
+				}
+				self.dotCount += 1
+				if self.dotCount >= self.dotGrowAt {
+					self.GrowDot()
+				}
+				return
+			}
+			if cur.aPtr == pa && cur.bPtr == pb && cur.aLen == la32 && cur.bLen == lb32 {
+				return
+			}
+			slot = slot + 1 & mask
+		}
+	}
+
+	/// Interns the qualified name `a + "." + b` using a lazy O(1) pointer-keyed cache on hits
+	/// and exact byte deduplication via `self.Intern` on misses.
+	pub fun InternDot(var self, a: String, b: String) -> String {
+		if BuildTarget.ARCH != .Js && BuildTarget.ARCH != .Wasm32 {
+			if self.dotMask != 0 {
+				let fast = DotCacheGet(self.dotSlots, self.dotMask, a, b)
+				if fast != "" {
+					return fast
+				}
+			}
+			let canon = self.Intern(a + "." + b)
+			self.PutDot(a, b, canon)
+			return canon
+		}
+		self.Intern(a + "." + b)
+	}
+}
