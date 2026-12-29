@@ -83,7 +83,11 @@ fun IrIsInlineableLeaf(fn: ^IrFunc) -> Bool {
 		return false
 	}
 	match blk.term {
-		.Ret(_, _) => {}
+		.Ret(hasRet, _) => {
+			if fn.retSize > 0 && !hasRet {
+				return false
+			}
+		}
 		_ => return false
 	}
 	let slotToParam: List[I64] = []
@@ -499,6 +503,9 @@ fun IrIsInlineableSmall(fn: ^IrFunc, isSpeed: Bool) -> Bool {
 		}
 		match blk.term {
 			.Ret(hr, _) => {
+				if fn.retSize > 0 && !hr {
+					return false
+				}
 				if hr {
 					retCount += 1
 				}
@@ -652,6 +659,37 @@ fun IrRemapInlinedInst(inst: IrInst, vMap: List[I64], slotMap: List[I64]) -> IrI
 	}
 }
 
+fun IrFuncHasLoop(fn: ^IrFunc) -> Bool {
+	var bi = 0
+	for bi < fn.blocks.Len() {
+		match fn.blocks[bi].term {
+			.Br(t) => {
+				if t >= 0 && t <= bi {
+					return true
+				}
+			}
+			.CondBr(_, tb, eb) => {
+				if (tb >= 0 && tb <= bi) || (eb >= 0 && eb <= bi) {
+					return true
+				}
+			}
+			.Switch(_, _, cbs, db) => {
+				if db >= 0 && db <= bi {
+					return true
+				}
+				for cb in cbs {
+					if cb >= 0 && cb <= bi {
+						return true
+					}
+				}
+			}
+			_ => {}
+		}
+		bi += 1
+	}
+	false
+}
+
 fun IrMarkLoopSpan(inLoop: List[Bool], t: I64, cur: I64, nOrigBlks: I64) {
 	if t >= 0 && t <= cur && cur < nOrigBlks {
 		var lk = t
@@ -699,23 +737,26 @@ fun InlineSmallMultiBlockFuncs(prog: ^IrProgram, optMode: IrOptMode) -> Bool {
 		let candMap: Map[String, I64] = [:]
 		let isThinCand: List[Bool] = []
 		let candScore: List[I64] = []
+		let candHasLoop: List[Bool] = []
+		let candHasCall: List[Bool] = []
 		var fi = 0
 		for fi < prog.funcs.Len() {
 			let f = prog.funcs[fi]
 			var thin = false
 			var score = 100000
+			var hasCall = false
+			var hasLoop = false
 			if IrIsInlineableSmall(f, isSpeed) {
 				var ti = 0
-				var hasCall = false
+				hasLoop = IrFuncHasLoop(f)
 				for b in f.blocks {
 					ti += b.insts.Len()
 					if !hasCall {
 						for inst in b.insts {
 							match inst {
-								.CallDirect(_, _, _, _, _) => {
-									hasCall = true
-								}
-								.CallIndirect(_, _, _, _, _, _) => {
+								.CallDirect(_, _, _, _, _) |
+									.CallExtern(_, _, _, _, _, _, _, _) |
+									.CallIndirect(_, _, _, _, _, _) | .CallDyn(_, _, _, _, _, _) => {
 									hasCall = true
 								}
 								_ => {}
@@ -727,12 +768,16 @@ fun InlineSmallMultiBlockFuncs(prog: ^IrProgram, optMode: IrOptMode) -> Bool {
 				if extraThinRound && !allowLoopExtraRound && !thin {
 					isThinCand.Push(false)
 					candScore.Push(score)
+					candHasLoop.Push(hasLoop)
+					candHasCall.Push(hasCall)
 					fi += 1
 					continue
 				} else if isSize && f.inlineHint <= 0 {
 					if f.blocks.Len() > 1 || f.slots.Len() > 2 || ti > 12 {
 						isThinCand.Push(false)
 						candScore.Push(score)
+						candHasLoop.Push(hasLoop)
+						candHasCall.Push(hasCall)
 						fi += 1
 						continue
 					}
@@ -746,6 +791,8 @@ fun InlineSmallMultiBlockFuncs(prog: ^IrProgram, optMode: IrOptMode) -> Bool {
 			}
 			isThinCand.Push(thin)
 			candScore.Push(score)
+			candHasLoop.Push(hasLoop)
+			candHasCall.Push(hasCall)
 			fi += 1
 		}
 		if candMap.Len() == 0 {
@@ -759,7 +806,8 @@ fun InlineSmallMultiBlockFuncs(prog: ^IrProgram, optMode: IrOptMode) -> Bool {
 		let maxTotalVregs = if isSpeed { 20000 } else { 16000 }
 		let maxTotalSlots = if isSpeed { 480 } else { 320 }
 		for caller in prog.funcs {
-			if !caller.isBodyLowered || caller.isCold || caller.vregs.Len() > maxCallerVregs || caller.blocks.Len() > maxCallerBlks {
+			if !caller.isBodyLowered || caller.isCold || caller.vregs.Len() > maxCallerVregs ||
+					caller.blocks.Len() > maxCallerBlks {
 				continue
 			}
 			// Fast pre-check: skip allocating loop metadata for callers with zero candidate calls
@@ -868,7 +916,18 @@ fun InlineSmallMultiBlockFuncs(prog: ^IrProgram, optMode: IrOptMode) -> Bool {
 												callee.slots.Len() <= 12 &&
 												callee.vregs.Len() <= 100
 										})
-										if thinOk && budgetOk && compactOk &&
+										// Inlining a @NoGC callee with a loop or multi-block runtime-scale body into a
+										// non-@NoGC caller strips `fn.isNoGC` from that code, forcing .Ref register
+										// spills on ARM64/RV64/LA64 and disabling @NoGC LICM hoisting (#140).
+										// Only allow loop-free single-block pure leaves or normal-sized non-loop
+										// helpers across the non-@NoGC -> @NoGC boundary unless explicitly @Inline.
+										let crossNoGcOk = caller.isNoGC || !callee.isNoGC ||
+											callee.inlineHint > 0 ||
+											(!candHasLoop[cIdx] && !candHasCall[cIdx] &&
+											(callee.blocks.Len() == 1 ||
+											(callee.blocks.Len() <= 6 && callee.slots.Len() <= 8 &&
+											callee.vregs.Len() <= 80)))
+										if thinOk && budgetOk && compactOk && crossNoGcOk &&
 												(!caller.isNoGC || callee.isNoGC) &&
 												args.Len() == callee.params.Len() &&
 												caller.vregs.Len() + callee.vregs.Len() < maxTotalVregs &&
@@ -925,20 +984,23 @@ fun InlineSmallMultiBlockFuncs(prog: ^IrProgram, optMode: IrOptMode) -> Bool {
 				let origTerm = blk.term
 				let origTerminated = blk.terminated
 
-				// 2. Clone callee slots into caller
+				// 2. Clone callee slots into caller.
+				// Once inlined, a callee's `var` param slot is just a local pointer slot initialized
+				// once by `preInsts` — clearing `isVarParam` (and normalizing its type/layout to `*CVoid`)
+				// lets PromoteScalarSlots, load-forwarding, and dead-slot compaction eliminate it (#140).
 				let slotMap: List[I64] = []
 				for cs in callee.slots {
 					let nsId = caller.slots.Len()
 					caller.slots.Push(IrSlot{
 						id: nsId
 						name: "__inl_" + nsId.ToString() + "_" + cs.name
-						linType: cs.linType
-						layoutId: cs.layoutId
+						linType: if cs.isVarParam { "*CVoid" } else { cs.linType }
+						layoutId: if cs.isVarParam { -1 } else { cs.layoutId }
 						size: cs.size
 						align: cs.align
-						isGcRoot: cs.isGcRoot
+						isGcRoot: if cs.isVarParam { false } else { cs.isGcRoot }
 						isPinned: cs.isPinned
-						isVarParam: cs.isVarParam
+						isVarParam: false
 					})
 					slotMap.Push(nsId)
 				}
@@ -1202,23 +1264,6 @@ fun InlineSmallMultiBlockFuncs(prog: ^IrProgram, optMode: IrOptMode) -> Bool {
 
 				callerChanged = true
 				anyInlined = true
-				// Keep inLoop aligned with newly inserted delta blocks after bi
-				var newInLoop: List[Bool] = []
-				var il = 0
-				for il <= bi && il < inLoop.Len() {
-					newInLoop.Push(inLoop[il])
-					il += 1
-				}
-				var ins = 0
-				for ins < delta {
-					newInLoop.Push(isLoopSite)
-					ins += 1
-				}
-				for il < inLoop.Len() {
-					newInLoop.Push(inLoop[il])
-					il += 1
-				}
-				inLoop = newInLoop
 				if callee.inlineHint > 0 {
 					forcedBudget -= 1
 				} else if isLoopSite {
