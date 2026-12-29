@@ -2,23 +2,23 @@
 
 本文件是 Lin 的唯一进度清单。**只维护阶段勾选与当前焦点，不写按提交堆积的过程日记。**
 
-当前阶段：**M1–M11 已全部收口（100% 自举、29 目标零外部工具链、AI-Native 工具链与 `lin audit`/`lin fix`、2B `.lmod` 独立编译、`--strip`/`--split-debug`/Windows `.pdb`/`lin profile`、`--hot-update` V2），当前焦点转向 M12「高吞吐网络、密码学加速与系统生态底座」**
+当前阶段：**M1–M12 已全部收口（100% 自举、29 目标零外部工具链、AI-Native 工具链与 `lin audit`/`lin fix`、2B `.lmod` 独立编译、`--strip`/`--split-debug`/Windows `.pdb`/`lin profile`、`--hot-update` V2，以及 M12 高吞吐密码学/泛型 `std.tls.Stream[S]`/批量 UDP 与内核零拷贝/GC `LIN_MEMLIMIT` 与物理页归还/轻量 PGO 与循环优化）**
 
 ---
 
-## M12：高吞吐网络、密码学加速与系统生态底座（当前焦点）
+## M12：高吞吐网络、密码学加速与系统生态底座（已完成）
 
 目标：补齐只能由 `std` / 运行时提供的底层通用积木（硬件密码学原语、泛型 TLS 流封装、受控原始句柄、Netpoller 协同批量 UDP 与内核零拷贝、动态库加载、GC 细粒度物理页归还与软内存上限、轻量 PGO），为 QUIC、代理网关、插件宿主与高性能网络生态打牢底座。
 
-- [ ] **`std.crypto` 导出单块 `AesCipher`（AES-128/256）**：基于现有 `aes.lin` 硬件加速实现导出单块加解密接口，供上层 QUIC、CTR、CMAC 等协议直接复用，避免重写与丢失硬件加速
-- [ ] **`std.crypto` 高吞吐算法提速**：落地纯 Lin 4-way SIMD ChaCha20、4-block GHASH，并按实测瓶颈补齐 AES-NI / ARMv8 AES 寄存器驻留流水线，全面提升 `std.tls` / `std.http` 及安全生态吞吐
-- [ ] **`std.tls` 解耦底层流（薄壳泛型 `Stream[S]`）**：保持 TLS 1.3 握手与加密核心非泛型，仅将外层读写抽象为薄壳泛型 `Stream[S]`，支持 Unix Domain Socket、代理隧道与单测 mock 复用且不显著膨胀代码体积
-- [ ] **`std.net` 受控句柄逃生舱（`AsRawFd()` / `AsRawSocket()`）**：在保持 `SocketInner` 封装的前提下提供受控原始句柄访问，满足系统编程与第三方协议栈底层集成需求
-- [ ] **`std.net` 批量 UDP（`recvmmsg` / `sendmmsg`）与 `UDP_GSO` / `UDP_GRO`**：与运行时异步 Netpoller 非阻塞读写及唤醒机制协同封装跨平台批量收发 API（非 Linux 平台自动降级为循环收发）
-- [ ] **`std.net` 内核零拷贝（`sendfile` 与 Linux `splice(2)`）**：与运行时异步 Netpoller 协同封装跨平台文件零拷贝发送（Linux/macOS/FreeBSD `sendfile`、Windows `TransmitFile`）与 Linux `splice(2)` 管道零拷贝转发，降低静态文件服务与代理网关的用户态拷贝开销（暂不做 `io_uring`）
-- [ ] **GC 物理页细粒度归还与软内存上限（`LIN_MEMLIMIT`）**：在现有整块 chunk 回收基础上补齐空闲 span 级物理页归还（Unix `madvise(MADV_DONTNEED)` / Windows `VirtualFree(MEM_DECOMMIT)`），并新增 `LIN_MEMLIMIT` 环境变量与 `std.runtime.SetMemoryLimit` 软红线以动态拉紧 GC/归还节奏，改善峰值后 RSS 回落与容器/移动端内存受限场景（保持非移动三色 GC，不做分代/压缩）
+- [x] **`std.crypto` 导出单块 `AesCipher`（AES-128/256）**：基于现有 `aes.lin` 硬件加速实现导出单块加解密接口，供上层 QUIC、CTR、CMAC 等协议直接复用，避免重写与丢失硬件加速
+- [x] **`std.crypto` 高吞吐算法提速**：落地纯 Lin 4-way SIMD ChaCha20、4-block GHASH，并按实测瓶颈补齐 AES-NI / ARMv8 AES 寄存器驻留流水线，全面提升 `std.tls` / `std.http` 及安全生态吞吐
+- [x] **`std.tls` 解耦底层流（薄壳泛型 `Stream[S]`）**：保持 TLS 1.3 握手与加密核心非泛型，仅将外层读写抽象为薄壳泛型 `Stream[S]`，支持 Unix Domain Socket、代理隧道与单测 mock 复用且不显著膨胀代码体积
+- [x] **`std.net` 受控句柄逃生舱（`AsRawFd()` / `AsRawSocket()`）**：在保持 `SocketInner` 封装的前提下提供受控原始句柄访问，满足系统编程与第三方协议栈底层集成需求
+- [x] **`std.net` 批量 UDP（`recvmmsg` / `sendmmsg`）与 `UDP_GSO` / `UDP_GRO`**：与运行时异步 Netpoller 非阻塞读写及唤醒机制协同封装跨平台批量收发 API（非 Linux 平台自动降级为循环收发）
+- [x] **`std.net` 内核零拷贝（`sendfile` 与 Linux `splice(2)`）**：与运行时异步 Netpoller 协同封装跨平台文件零拷贝发送（Linux/macOS/FreeBSD `sendfile`、Windows `TransmitFile`）与 Linux `splice(2)` 管道零拷贝转发，降低静态文件服务与代理网关的用户态拷贝开销（暂不做 `io_uring`）
+- [x] **GC 物理页细粒度归还与软内存上限（`LIN_MEMLIMIT`）**：在现有整块 chunk 回收基础上补齐空闲 span 级物理页归还（Unix `madvise(MADV_DONTNEED)` / Windows `VirtualFree(MEM_DECOMMIT)`），并新增 `LIN_MEMLIMIT` 环境变量与 `std.runtime.SetMemoryLimit` 软红线以动态拉紧 GC/归还节奏，改善峰值后 RSS 回落与容器/移动端内存受限场景（保持非移动三色 GC，不做分代/压缩）
 - [x] **`std.ffi.DynamicLib`（`dlopen` / `LoadLibrary`）**：已完成跨平台动态库加载与 `SymbolAs[F]` 强类型符号查找（Windows `LoadLibraryW` UTF-16 / Unix `dlopen` / 不支持目标 `.Unsupported`），明确仅支持 Windows / macOS / FreeBSD / Android / OHOS / 动态链接 Linux，不适用于默认零 libc 静态 Linux 产物；配套补齐 `FindThirdPartyLinuxExtern` 可达性分析与 DCE 按需 vtable 物化、`std.net`/`std.process` 去 `std.ffi` 解耦，以及四架构 ELF64 第三方 `.so` 自动写入 `DT_RUNPATH = "$ORIGIN"`
-- [ ] **轻量 PGO（`--opt speed --pgo <cpu.pb.gz>`）与低风险标量循环优化**：复用 `lin profile` 产出的标准 `pprof` `.pb.gz` 采样文件，在 `--opt speed` 中端管线引入热点调用边加权内联、热点 `dyn Trait` 推测去虚化与冷热基本块布局，并顺手补齐 Loop Idiom Recognition（简单字节清零/拷贝循环识别）与纯算术小循环 2×/4× 展开（保持零 LLVM 定位，不做通用自动循环向量化）
+- [x] **轻量 PGO（`--opt speed --pgo <cpu.pb.gz>`）与低风险标量循环优化**：复用 `lin profile` 产出的标准 `pprof` `.pb.gz` 采样文件，在 `--opt speed` 中端管线引入热点调用边加权内联、热点 `dyn Trait` 推测去虚化与冷热基本块布局，并顺手补齐 Loop Idiom Recognition（简单字节清零/拷贝循环识别）与纯算术小循环 2×/4× 展开（保持零 LLVM 定位，不做通用自动循环向量化）
 
 ---
 
