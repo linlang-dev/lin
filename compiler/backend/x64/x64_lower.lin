@@ -1556,6 +1556,7 @@ def NatLinker {
 			.Speed => true
 			_ => false
 		}
+		let enableAutoFma = alignHotLoops && (self.cpuBaselineMask & 0x04u64) != 0u64
 		let isLoopHdr: List[Bool] = []
 		for _ in fn.blocks {
 			skipBlk.Push(false)
@@ -2286,6 +2287,25 @@ def NatLinker {
 					}
 					if fusedAddr {
 						ii += 2
+						continue
+					}
+				}
+				if enableAutoFma && ii + 1 < nInst {
+					let fmaStep = self.TryEmitAutoFmaPeephole(
+						fn,
+						plan,
+						blk,
+						ii,
+						pos,
+						nInst,
+						nVRegs,
+						slotDefCnt,
+						slotAddrOff,
+						constIntHas,
+						constIntVal,
+					)
+					if fmaStep > 0 {
+						ii += fmaStep
 						continue
 					}
 				}
@@ -4269,6 +4289,771 @@ def NatLinker {
 			self.assem.code.AlignTo(16, 0xCC)
 		}
 	}
+
+	/// Speed-only + FMA3 auto-fusion of scalar (`F32`/`F64`) and SIMD (`F32x4`/`F64x2`/`F32x8`/`F64x4`)
+	/// multiply-add/sub sequences into hardware FMA3 (`VFMADD`/`VFMSUB`/`VFNMADD`).
+	/// Returns number of IR instructions consumed (`0`, `2`, `3`, or `4`).
+	fun TryEmitAutoFmaPeephole(
+		var self,
+		fn: ^ir.IrFunc,
+		plan: NatFuncPlan,
+		blk: ^ir.IrBlock,
+		ii: I64,
+		pos: I64,
+		nInst: I64,
+		nVRegs: I64,
+		slotDefCnt: List[I64],
+		slotAddrOff: List[I64],
+		constIntHas: List[Bool],
+		constIntVal: List[I64],
+	) -> I64 {
+		let inst = blk.insts[ii]
+		match inst {
+			.BinOp(prod, mop, a, b, k) => {
+				if mop != "*" || !ir.IrKindIsFloat(k) || prod < 0 || prod >= nVRegs ||
+						slotDefCnt[prod] != 1 || plan.vregStarts[prod] != pos || a == prod ||
+						b == prod {
+					return 0
+				}
+				let isF32 = match k {
+					.F32 => true
+					_ => false
+				}
+				let wantSz = if isF32 { 4 } else { 8 }
+				let prodEnd = plan.vregEnds[prod]
+				// 1) Adjacent 2-inst scalar Mul + Add/Sub
+				if prodEnd == pos + 1 {
+					match blk.insts[ii + 1] {
+						.BinOp(sumD, aop, l, r, k2) => {
+							let isF32_2 = match k2 {
+								.F32 => true
+								_ => false
+							}
+							if ir.IrKindIsFloat(k2) && isF32 == isF32_2 &&
+									(aop == "+" || aop == "-") &&
+									((l == prod && r != prod) || (r == prod && l != prod)) {
+								let fmaKind = if aop == "+" {
+									0
+								} else if l == prod {
+									1
+								} else {
+									2
+								}
+								let cArg = if l == prod { r } else { l }
+								let mvD = X64FindFmaTrailingMoveDst(
+									plan,
+									blk,
+									ii + 1,
+									pos + 1,
+									nInst,
+									nVRegs,
+									slotDefCnt,
+									sumD,
+									prod,
+									false,
+									isF32,
+									wantSz,
+								)
+								let effD = if mvD >= 0 { mvD } else { sumD }
+								let extraStep = if mvD >= 0 { 1 } else { 0 }
+								if self.EmitX64ScalarFma(plan, isF32, fmaKind, effD, a, b, cArg) {
+									return 2 + extraStep
+								}
+							}
+						}
+						_ => {}
+					}
+					return 0
+				}
+				// 2) 3-inst scalar Mul + (ConstFloat | Load/RawLoad/GcLoad) + Add/Sub
+				if prodEnd == pos + 2 && ii + 2 < nInst {
+					match blk.insts[ii + 2] {
+						.BinOp(sumD, aop, l, r, k2) => {
+							let isF32_2 = match k2 {
+								.F32 => true
+								_ => false
+							}
+							if ir.IrKindIsFloat(k2) && isF32 == isF32_2 &&
+									(aop == "+" || aop == "-") &&
+									((l == prod && r != prod) || (r == prod && l != prod)) {
+								let fmaKind = if aop == "+" {
+									0
+								} else if l == prod {
+									1
+								} else {
+									2
+								}
+								let cArg = if l == prod { r } else { l }
+								let mvD = X64FindFmaTrailingMoveDst(
+									plan,
+									blk,
+									ii + 2,
+									pos + 2,
+									nInst,
+									nVRegs,
+									slotDefCnt,
+									sumD,
+									prod,
+									false,
+									isF32,
+									wantSz,
+								)
+								let effD = if mvD >= 0 { mvD } else { sumD }
+								let extraStep = if mvD >= 0 { 1 } else { 0 }
+								match blk.insts[ii + 1] {
+									.ConstFloat(cd, numText, ck) => {
+										let isF32C = match ck {
+											.F32 => true
+											_ => false
+										}
+										if cd == cArg && ir.IrKindIsFloat(ck) && isF32C == isF32 {
+											let bits = natcore.NatParseFloatBits(numText, isF32)
+											let cSingleDead = cd >= 0 && cd < nVRegs && slotDefCnt[cd] == 1 &&
+												plan.vregStarts[cd] == pos + 1 &&
+												plan.vregEnds[cd] == pos + 2
+											if cSingleDead {
+												if self.EmitX64ScalarFmaConstC(
+														plan,
+														isF32,
+														fmaKind,
+														effD,
+														a,
+														b,
+														bits,
+													) {
+													return 3 + extraStep
+												}
+											} else if !X64VRegLocClobbers(plan, cd, a) &&
+													!X64VRegLocClobbers(plan, cd, b) &&
+													X64CanEmitScalarFma(plan, effD, a, b, cd) {
+												if bits == 0 && cd >= 0 &&
+														cd < plan.vregLocs.Len() &&
+														plan.vregLocs[cd].isFloat &&
+														plan.vregLocs[cd].reg >= 0 {
+													let dx = plan.vregLocs[cd].reg
+													self.assem.XorpsRR(dx, dx)
+												} else {
+													self.assem.MovRI64(REG_RAX, bits)
+													self.StoreGprToVReg(plan, cd, REG_RAX)
+												}
+												_ = self.EmitX64ScalarFma(plan, isF32, fmaKind, effD, a, b, cd)
+												return 3 + extraStep
+											}
+										}
+									}
+									.Load(ld, la, loff, lk, lsz) |
+										.RawLoad(ld, la, loff, lk, lsz) |
+										.GcLoad(ld, la, loff, lk, lsz) => {
+										let isF32L = match lk {
+											.F32 => true
+											_ => false
+										}
+										if ld == cArg && la != prod && ir.IrKindIsFloat(lk) &&
+												isF32L == isF32 && lsz == wantSz {
+											let sOff = if la >= 0 && la < nVRegs && slotDefCnt[la] == 1 {
+												slotAddrOff[la]
+											} else {
+												0
+											}
+											let cSingleDead = ld >= 0 && ld < nVRegs && slotDefCnt[ld] == 1 &&
+												plan.vregStarts[ld] == pos + 1 &&
+												plan.vregEnds[ld] == pos + 2
+											if cSingleDead && X64CanEmitScalarFmaMemC(plan, effD, a, b) {
+												let bReg = if sOff != 0 {
+													REG_RBP
+												} else {
+													self.LoadVRegToGpr(plan, la, REG_R10)
+												}
+												_ = self.EmitX64ScalarFmaMemC(
+													plan,
+													isF32,
+													fmaKind,
+													effD,
+													a,
+													b,
+													bReg,
+													sOff + loff,
+												)
+												return 3 + extraStep
+											} else if !cSingleDead &&
+													!X64VRegLocClobbers(plan, ld, a) &&
+													!X64VRegLocClobbers(plan, ld, b) &&
+													X64CanEmitScalarFma(plan, effD, a, b, ld) {
+												let bReg = if sOff != 0 {
+													REG_RBP
+												} else {
+													self.LoadVRegToGpr(plan, la, REG_R10)
+												}
+												self.StoreLoadResult(plan, ld, bReg, sOff + loff, lk, lsz)
+												_ = self.EmitX64ScalarFma(plan, isF32, fmaKind, effD, a, b, ld)
+												return 3 + extraStep
+											}
+										}
+									}
+									_ => {}
+								}
+							}
+						}
+						_ => {}
+					}
+					return 0
+				}
+				// 3) 4-inst scalar Mul + (SlotAddr | FieldAddr | IndexAddr) + Load + Add/Sub (DAXPY / Horner)
+				if prodEnd == pos + 3 && ii + 3 < nInst {
+					match blk.insts[ii + 3] {
+						.BinOp(sumD, aop, l, r, k2) => {
+							let isF32_2 = match k2 {
+								.F32 => true
+								_ => false
+							}
+							if ir.IrKindIsFloat(k2) && isF32 == isF32_2 &&
+									(aop == "+" || aop == "-") &&
+									((l == prod && r != prod) || (r == prod && l != prod)) {
+								let fmaKind = if aop == "+" {
+									0
+								} else if l == prod {
+									1
+								} else {
+									2
+								}
+								let cArg = if l == prod { r } else { l }
+								let mvD = X64FindFmaTrailingMoveDst(
+									plan,
+									blk,
+									ii + 3,
+									pos + 3,
+									nInst,
+									nVRegs,
+									slotDefCnt,
+									sumD,
+									prod,
+									false,
+									isF32,
+									wantSz,
+								)
+								let effD = if mvD >= 0 { mvD } else { sumD }
+								let extraStep = if mvD >= 0 { 1 } else { 0 }
+								match blk.insts[ii + 2] {
+									.Load(ld, la, loff, lk, lsz) |
+										.RawLoad(ld, la, loff, lk, lsz) |
+										.GcLoad(ld, la, loff, lk, lsz) => {
+										let isF32L = match lk {
+											.F32 => true
+											_ => false
+										}
+										if ld == cArg && ir.IrKindIsFloat(lk) &&
+												isF32L == isF32 && lsz == wantSz && la >= 0 &&
+												la < nVRegs && slotDefCnt[la] == 1 &&
+												plan.vregStarts[la] == pos + 1 &&
+												plan.vregEnds[la] == pos + 2 {
+											let cSingleDead = ld >= 0 && ld < nVRegs && slotDefCnt[ld] == 1 &&
+												plan.vregStarts[ld] == pos + 2 &&
+												plan.vregEnds[ld] == pos + 3
+											match blk.insts[ii + 1] {
+												.SlotAddr(ad, sid) => {
+													if ad == la && sid >= 0 && sid < plan.slotOffs.Len() {
+														let disp = plan.slotOffs[sid] + loff
+														if cSingleDead && X64CanEmitScalarFmaMemC(plan, effD, a, b) {
+															_ = self.EmitX64ScalarFmaMemC(
+																plan,
+																isF32,
+																fmaKind,
+																effD,
+																a,
+																b,
+																REG_RBP,
+																disp,
+															)
+															return 4 + extraStep
+														} else if !cSingleDead &&
+																!X64VRegLocClobbers(plan, ld, a) &&
+																!X64VRegLocClobbers(plan, ld, b) &&
+																X64CanEmitScalarFma(plan, effD, a, b, ld) {
+															self.StoreLoadResult(plan, ld, REG_RBP, disp, lk, lsz)
+															_ = self.EmitX64ScalarFma(plan, isF32, fmaKind, effD, a, b, ld)
+															return 4 + extraStep
+														}
+													}
+												}
+												.FieldAddr(ad, bAddr, foff) => {
+													if ad == la && bAddr != prod {
+														let sOff = if bAddr >= 0 && bAddr < nVRegs && slotDefCnt[bAddr] == 1 {
+															slotAddrOff[bAddr]
+														} else {
+															0
+														}
+														if cSingleDead && X64CanEmitScalarFmaMemC(plan, effD, a, b) {
+															let bReg = if sOff != 0 {
+																REG_RBP
+															} else {
+																self.LoadVRegToGpr(plan, bAddr, REG_R10)
+															}
+															_ = self.EmitX64ScalarFmaMemC(
+																plan,
+																isF32,
+																fmaKind,
+																effD,
+																a,
+																b,
+																bReg,
+																sOff + foff + loff,
+															)
+															return 4 + extraStep
+														} else if !cSingleDead &&
+																!X64VRegLocClobbers(plan, ld, a) &&
+																!X64VRegLocClobbers(plan, ld, b) &&
+																X64CanEmitScalarFma(plan, effD, a, b, ld) {
+															let bReg = if sOff != 0 {
+																REG_RBP
+															} else {
+																self.LoadVRegToGpr(plan, bAddr, REG_R10)
+															}
+															self.StoreLoadResult(
+																plan,
+																ld,
+																bReg,
+																sOff + foff + loff,
+																lk,
+																lsz,
+															)
+															_ = self.EmitX64ScalarFma(plan, isF32, fmaKind, effD, a, b, ld)
+															return 4 + extraStep
+														}
+													}
+												}
+												.IndexAddr(ad, bAddr, idxR, stride) => {
+													let scaleBits = if stride == 1 {
+														0
+													} else if stride == 2 {
+														1
+													} else if stride == 4 {
+														2
+													} else if stride == 8 {
+														3
+													} else {
+														-1
+													}
+													let idxOk = idxR >= 0 && idxR < plan.vregLocs.Len() &&
+														plan.vregLocs[idxR].reg != REG_RSP
+													if ad == la && scaleBits >= 0 && bAddr != prod &&
+															idxR != prod && idxOk {
+														let sOff = if bAddr >= 0 && bAddr < nVRegs && slotDefCnt[bAddr] == 1 {
+															slotAddrOff[bAddr]
+														} else {
+															0
+														}
+														if cSingleDead && X64CanEmitScalarFmaMemC(plan, effD, a, b) {
+															let bReg = if sOff != 0 {
+																REG_RBP
+															} else {
+																self.LoadVRegToGpr(plan, bAddr, REG_R10)
+															}
+															let iReg = self.LoadVRegToGpr(plan, idxR, REG_R11)
+															self.assem.LeaRMSib(
+																REG_R10,
+																bReg,
+																iReg,
+																scaleBits,
+																sOff + loff,
+															)
+															_ = self.EmitX64ScalarFmaMemC(
+																plan,
+																isF32,
+																fmaKind,
+																effD,
+																a,
+																b,
+																REG_R10,
+																0,
+															)
+															return 4 + extraStep
+														} else if !cSingleDead &&
+																!X64VRegLocClobbers(plan, ld, a) &&
+																!X64VRegLocClobbers(plan, ld, b) &&
+																X64CanEmitScalarFma(plan, effD, a, b, ld) {
+															let bReg = if sOff != 0 {
+																REG_RBP
+															} else {
+																self.LoadVRegToGpr(plan, bAddr, REG_R10)
+															}
+															let iReg = self.LoadVRegToGpr(plan, idxR, REG_R11)
+															self.StoreLoadResultSib(
+																plan,
+																ld,
+																bReg,
+																iReg,
+																scaleBits,
+																sOff + loff,
+																lk,
+																lsz,
+															)
+															_ = self.EmitX64ScalarFma(plan, isF32, fmaKind, effD, a, b, ld)
+															return 4 + extraStep
+														}
+													}
+												}
+												_ => {}
+											}
+										}
+									}
+									_ => {}
+								}
+							}
+						}
+						_ => {}
+					}
+				}
+				0
+			}
+			.CallDirect(prod, sym0, args0, _, _) => {
+				let op0 = natcore.NatMatchSimdOpForMask(sym0, fn.name, self.cpuBaselineMask)
+				let is16 = op0 == "F32x4_Mul" || op0 == "F64x2_Mul"
+				let is32 = op0 == "F32x8_Mul" || op0 == "F64x4_Mul"
+				if (!is16 && !is32) || prod < 0 || prod >= nVRegs || slotDefCnt[prod] != 1 ||
+						plan.vregStarts[prod] != pos || args0.Len() != 2 || args0[0] == prod ||
+						args0[1] == prod {
+					return 0
+				}
+				let a = args0[0]
+				let b = args0[1]
+				let isF64 = op0 == "F64x2_Mul" || op0 == "F64x4_Mul"
+				let wantAdd = if op0 == "F32x4_Mul" {
+					"F32x4_Add"
+				} else if op0 == "F64x2_Mul" {
+					"F64x2_Add"
+				} else if op0 == "F32x8_Mul" {
+					"F32x8_Add"
+				} else {
+					"F64x4_Add"
+				}
+				let wantSub = if op0 == "F32x4_Mul" {
+					"F32x4_Sub"
+				} else if op0 == "F64x2_Mul" {
+					"F64x2_Sub"
+				} else if op0 == "F32x8_Mul" {
+					"F32x8_Sub"
+				} else {
+					"F64x4_Sub"
+				}
+				let prodEnd = plan.vregEnds[prod]
+				// 1) Adjacent 2-inst SIMD Mul + Add/Sub
+				if prodEnd == pos + 1 {
+					match blk.insts[ii + 1] {
+						.CallDirect(sumD, sym1, args1, _, _) => {
+							let op1 = natcore.NatMatchSimdOpForMask(sym1, fn.name, self.cpuBaselineMask)
+							if (op1 == wantAdd || op1 == wantSub) && sumD >= 0 &&
+									args1.Len() == 2 &&
+									((args1[0] == prod && args1[1] != prod) || (args1[1] == prod && args1[0] != prod)) {
+								let fmaKind = if op1 == wantAdd {
+									0
+								} else if args1[0] == prod {
+									1
+								} else {
+									2
+								}
+								let cArg = if args1[0] == prod { args1[1] } else { args1[0] }
+								let wantVecSz = if is32 { 32 } else { 16 }
+								let mvD = X64FindFmaTrailingMoveDst(
+									plan,
+									blk,
+									ii + 1,
+									pos + 1,
+									nInst,
+									nVRegs,
+									slotDefCnt,
+									sumD,
+									prod,
+									true,
+									false,
+									wantVecSz,
+								)
+								let effD = if mvD >= 0 { mvD } else { sumD }
+								let extraStep = if mvD >= 0 { 1 } else { 0 }
+								let ok = if is32 {
+									self.EmitX64Simd32Fma(plan, isF64, fmaKind, effD, a, b, cArg)
+								} else {
+									self.EmitX64Simd16Fma(plan, isF64, fmaKind, effD, a, b, cArg)
+								}
+								if ok {
+									return 2 + extraStep
+								}
+							}
+						}
+						_ => {}
+					}
+					return 0
+				}
+				// 2) 3-inst SIMD Mul + (Load | Splat) + Add/Sub
+				if prodEnd == pos + 2 && ii + 2 < nInst {
+					match blk.insts[ii + 2] {
+						.CallDirect(sumD, sym2, args2, _, _) => {
+							let op2 = natcore.NatMatchSimdOpForMask(sym2, fn.name, self.cpuBaselineMask)
+							if (op2 == wantAdd || op2 == wantSub) && sumD >= 0 &&
+									args2.Len() == 2 &&
+									((args2[0] == prod && args2[1] != prod) || (args2[1] == prod && args2[0] != prod)) {
+								let fmaKind = if op2 == wantAdd {
+									0
+								} else if args2[0] == prod {
+									1
+								} else {
+									2
+								}
+								let cArg = if args2[0] == prod { args2[1] } else { args2[0] }
+								let wantVecSz = if is32 { 32 } else { 16 }
+								let mvD = X64FindFmaTrailingMoveDst(
+									plan,
+									blk,
+									ii + 2,
+									pos + 2,
+									nInst,
+									nVRegs,
+									slotDefCnt,
+									sumD,
+									prod,
+									true,
+									false,
+									wantVecSz,
+								)
+								let effD = if mvD >= 0 { mvD } else { sumD }
+								let extraStep = if mvD >= 0 { 1 } else { 0 }
+								let wantLoad = if op0 == "F32x4_Mul" {
+									"F32x4_Load"
+								} else if op0 == "F64x2_Mul" {
+									"F64x2_Load"
+								} else {
+									""
+								}
+								let wantSplat = if op0 == "F32x4_Mul" {
+									"F32x4_Splat"
+								} else if op0 == "F64x2_Mul" {
+									"F64x2_Splat"
+								} else if op0 == "F32x8_Mul" {
+									"F32x8_Splat"
+								} else {
+									"F64x4_Splat"
+								}
+								match blk.insts[ii + 1] {
+									.CallDirect(md, symMid, argsMid, _, _) => {
+										let opMid = natcore.NatMatchSimdOpForMask(symMid, fn.name, self.cpuBaselineMask)
+										if md == cArg && argsMid.Len() == 1 && argsMid[0] != prod {
+											let cSingleDead = md >= 0 && md < nVRegs && slotDefCnt[md] == 1 &&
+												plan.vregStarts[md] == pos + 1 &&
+												plan.vregEnds[md] == pos + 2
+											if is16 && wantLoad != "" && opMid == wantLoad &&
+													cSingleDead &&
+													X64CanEmitSimdFma(plan, 16, effD, a, b, -1) {
+												let pReg = self.LoadVRegToGpr(plan, argsMid[0], REG_R10)
+												_ = self.EmitX64Simd16FmaMemC(plan, isF64, fmaKind, effD, a, b, pReg, 0)
+												return 3 + extraStep
+											} else if ((is16 && opMid == wantLoad) || opMid == wantSplat) &&
+													!X64VRegLocClobbers(plan, md, a) &&
+													!X64VRegLocClobbers(plan, md, b) &&
+													X64CanEmitSimdFma(plan, wantVecSz, effD, a, b, md) {
+												if self.TryEmitSimdIntrinsicCall(
+														plan,
+														fn.name,
+														md,
+														symMid,
+														argsMid,
+														constIntHas,
+														constIntVal,
+													) {
+													if is32 {
+														_ = self.EmitX64Simd32Fma(plan, isF64, fmaKind, effD, a, b, md)
+													} else {
+														_ = self.EmitX64Simd16Fma(plan, isF64, fmaKind, effD, a, b, md)
+													}
+													return 3 + extraStep
+												}
+											}
+										}
+									}
+									.Load(ld, la, loff, lk, lsz) |
+										.RawLoad(ld, la, loff, lk, lsz) |
+										.GcLoad(ld, la, loff, lk, lsz) => {
+										if ld == cArg && la != prod && lsz == wantVecSz {
+											let sOff = if la >= 0 && la < nVRegs && slotDefCnt[la] == 1 {
+												slotAddrOff[la]
+											} else {
+												0
+											}
+											let cSingleDead = ld >= 0 && ld < nVRegs && slotDefCnt[ld] == 1 &&
+												plan.vregStarts[ld] == pos + 1 &&
+												plan.vregEnds[ld] == pos + 2
+											if cSingleDead && X64CanEmitSimdFma(plan, wantVecSz, effD, a, b, -1) {
+												let bReg = if sOff != 0 {
+													REG_RBP
+												} else {
+													self.LoadVRegToGpr(plan, la, REG_R10)
+												}
+												if is32 {
+													_ = self.EmitX64Simd32FmaMemC(
+														plan,
+														isF64,
+														fmaKind,
+														effD,
+														a,
+														b,
+														bReg,
+														sOff + loff,
+													)
+												} else {
+													_ = self.EmitX64Simd16FmaMemC(
+														plan,
+														isF64,
+														fmaKind,
+														effD,
+														a,
+														b,
+														bReg,
+														sOff + loff,
+													)
+												}
+												return 3 + extraStep
+											} else if !cSingleDead &&
+													!X64VRegLocClobbers(plan, ld, a) &&
+													!X64VRegLocClobbers(plan, ld, b) &&
+													X64CanEmitSimdFma(plan, wantVecSz, effD, a, b, ld) {
+												let bReg = if sOff != 0 {
+													REG_RBP
+												} else {
+													self.LoadVRegToGpr(plan, la, REG_R10)
+												}
+												self.StoreLoadResult(plan, ld, bReg, sOff + loff, lk, lsz)
+												if is32 {
+													_ = self.EmitX64Simd32Fma(plan, isF64, fmaKind, effD, a, b, ld)
+												} else {
+													_ = self.EmitX64Simd16Fma(plan, isF64, fmaKind, effD, a, b, ld)
+												}
+												return 3 + extraStep
+											}
+										}
+									}
+									_ => {}
+								}
+							}
+						}
+						_ => {}
+					}
+				}
+				0
+			}
+			_ => 0
+		}
+	}
+}
+
+/// If `blk.insts[addIdx + 1]` is `.Move(mvD, sumD, ...)` and `sumD` is single-use dead at `addPos + 1`,
+/// returns `mvD` so FMA writes directly into the final destination (enabling zero-MOV 231 accumulator form
+/// and eliminating redundant temp spill/reload pairs). Otherwise returns `-1`.
+fun X64FindFmaTrailingMoveDst(
+	plan: NatFuncPlan,
+	blk: ^ir.IrBlock,
+	addIdx: I64,
+	addPos: I64,
+	nInst: I64,
+	nVRegs: I64,
+	slotDefCnt: List[I64],
+	sumD: I64,
+	prod: I64,
+	isSimd: Bool,
+	isF32Scalar: Bool,
+	wantSz: I64,
+) -> I64 {
+	if addIdx + 1 >= nInst || sumD < 0 || sumD >= nVRegs || slotDefCnt[sumD] != 1 ||
+			plan.vregStarts[sumD] != addPos || plan.vregEnds[sumD] != addPos + 1 {
+		return -1
+	}
+	match blk.insts[addIdx + 1] {
+		.Move(mvD, mvS, mvK, mvSz) => {
+			if mvS != sumD || mvD < 0 || mvD >= plan.vregLocs.Len() || mvD == prod || mvSz != wantSz {
+				return -1
+			}
+			let loc = plan.vregLocs[mvD]
+			if isSimd {
+				if loc.isAgg && loc.size == wantSz {
+					return mvD
+				}
+				return -1
+			}
+			let mvIsF32 = match mvK {
+				.F32 => true
+				_ => false
+			}
+			if !loc.isAgg && ir.IrKindIsFloat(mvK) && mvIsF32 == isF32Scalar {
+				return mvD
+			}
+			-1
+		}
+		_ => -1
+	}
+}
+
+fun X64CanEmitScalarFma(plan: NatFuncPlan, d: I64, a: I64, b: I64, c: I64) -> Bool {
+	let nLoc = plan.vregLocs.Len()
+	if d < 0 || d >= nLoc || a < 0 || a >= nLoc || b < 0 || b >= nLoc || c < 0 || c >= nLoc {
+		return false
+	}
+	let aLoc = plan.vregLocs[a]
+	let bLoc = plan.vregLocs[b]
+	let cLoc = plan.vregLocs[c]
+	let dLoc = plan.vregLocs[d]
+	if aLoc.isAgg || bLoc.isAgg || cLoc.isAgg || dLoc.isAgg {
+		return false
+	}
+	let dReg = if dLoc.isFloat && dLoc.reg >= 0 {
+		dLoc.reg
+	} else {
+		-1
+	}
+	let bReg = if bLoc.isFloat && bLoc.reg >= 0 {
+		bLoc.reg
+	} else {
+		-1
+	}
+	let cReg = if cLoc.isFloat && cLoc.reg >= 0 {
+		cLoc.reg
+	} else {
+		-1
+	}
+	!(dReg < 0 && cReg < 0 && cLoc.reg >= 0 && bReg < 0 && bLoc.reg >= 0)
+}
+
+fun X64CanEmitScalarFmaMemC(plan: NatFuncPlan, d: I64, a: I64, b: I64) -> Bool {
+	let nLoc = plan.vregLocs.Len()
+	if d < 0 || d >= nLoc || a < 0 || a >= nLoc || b < 0 || b >= nLoc {
+		return false
+	}
+	!plan.vregLocs[d].isAgg && !plan.vregLocs[a].isAgg && !plan.vregLocs[b].isAgg
+}
+
+fun X64CanEmitSimdFma(plan: NatFuncPlan, vecSz: I64, d: I64, a: I64, b: I64, c: I64) -> Bool {
+	let nLoc = plan.vregLocs.Len()
+	let ok = (v: I64) => v >= 0 && v < nLoc && plan.vregLocs[v].isAgg && plan.vregLocs[v].size == vecSz
+	ok(d) && ok(a) && ok(b) && (c < 0 || ok(c))
+}
+
+fun X64VRegLocClobbers(plan: NatFuncPlan, defV: I64, liveV: I64) -> Bool {
+	if defV == liveV {
+		return true
+	}
+	let nLoc = plan.vregLocs.Len()
+	if defV < 0 || defV >= nLoc || liveV < 0 || liveV >= nLoc {
+		return true
+	}
+	let d = plan.vregLocs[defV]
+	let l = plan.vregLocs[liveV]
+	if d.reg >= 0 && l.reg >= 0 {
+		let dXmm = d.isFloat || (d.isAgg && (d.size == 16 || d.size == 32))
+		let lXmm = l.isFloat || (l.isAgg && (l.size == 16 || l.size == 32))
+		return dXmm == lXmm && d.reg == l.reg
+	}
+	if d.reg < 0 && l.reg < 0 {
+		let dSz = if d.size > 8 { d.size } else { 8 }
+		let lSz = if l.size > 8 { l.size } else { 8 }
+		return d.spillOff < l.spillOff + lSz && l.spillOff < d.spillOff + dSz
+	}
+	false
 }
 
 fun X64HasAvx2BaselineFor(sess: ^ir.CompileSession) -> Bool {
