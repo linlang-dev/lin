@@ -109,7 +109,7 @@ pub fun Main() -> I64 {
 export const fields = topic("fields", "只读字段、解构与类型别名", "Read-only fields, destructuring and aliases",
   p("字段默认在模块内可见。`pub` 开放读取，`let` 限制构造后的修改。若有其他模块不可见的字段，应提供公开构造方法。字段声明可以给出默认值，函数形参没有默认值。",
     "Fields are module-private by default. `pub` exposes a field and `let` prevents reassignment after construction. Offer a public constructor when some fields are private. Fields can have defaults. Function parameters cannot."),
-  example("lin", "dimensions.lin", `type Pixels = I64
+  example("lin", "dimensions.lin", `alias Pixels = I64
 
 struct Image {
     let width: Pixels
@@ -128,8 +128,8 @@ pub fun Main() -> I64 {
     Println("\${w} x \${h}")
     0
 }`),
-  p("`type Pixels = I64` 是透明别名，两者可以互换。若要在类型检查时区分像素和秒数，用独立的 `struct` 包装。位置匿名结构用 `.(a, b)`，具名匿名结构用 `.{ w: 32; h: 24 }`，可用相应的 `let` 模式拆开。",
-    "A `type Pixels = I64` alias is interchangeable with its target. Wrap the number in a distinct `struct` to distinguish pixels from seconds. Use `.(a, b)` for a positional anonymous struct or `.{ w: 32; h: 24 }` for a named one, then destructure with the corresponding `let` pattern."),
+  p("`alias Pixels = I64` 是透明别名，两者可以互换。若要在类型检查时区分像素和秒数，用独立的 `struct` 包装。位置匿名结构用 `.(a, b)`，具名匿名结构用 `.{ w: 32; h: 24 }`，可用相应的 `let` 模式拆开。",
+    "An `alias Pixels = I64` alias is interchangeable with its target. Wrap the number in a distinct `struct` to distinguish pixels from seconds. Use `.(a, b)` for a positional anonymous struct or `.{ w: 32; h: 24 }` for a named one, then destructure with the corresponding `let` pattern."),
   related("structs-methods", "4-4")
 );
 

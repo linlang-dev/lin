@@ -828,15 +828,15 @@ pub fun Main() {
     file: "closure.lin",
     previousIds: ["type-alias"],
     title: pair("函数类型与闭包", "Function types and closures"),
-    topics: pair("type · =>"),
+    topics: pair("alias · =>"),
     body: pair(
-      '`type` 为已有类型声明别名。`Op` 表示接收一个 `I64` 并返回 `I64` 的函数。\n`x => x + n` 是一个闭包。它捕获外层的 `n`，在 `AddN` 返回后仍可使用该值。',
-      '`type` declares an alias for an existing type. `Op` is a function that takes an `I64` and returns an `I64`.\n`x => x + n` is a closure. It captures `n` from its enclosing function and can use that value after `AddN` returns.'
+      '`alias` 为已有类型声明别名。`Op` 表示接收一个 `I64` 并返回 `I64` 的函数。\n`x => x + n` 是一个闭包。它捕获外层的 `n`，在 `AddN` 返回后仍可使用该值。',
+      '`alias` declares an alias for an existing type. `Op` is a function that takes an `I64` and returns an `I64`.\n`x => x + n` is a closure. It captures `n` from its enclosing function and can use that value after `AddN` returns.'
     ),
     docs: [
       guide("generics-traits/closures", "闭包与高阶函数", "Closures and higher-order functions")
     ],
-    code: `type Op = (I64) -> I64
+    code: `alias Op = (I64) -> I64
 
 fun AddN(n: I64) -> Op {
     x => x + n

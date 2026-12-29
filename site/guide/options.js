@@ -15,6 +15,7 @@ const sarif = flag("--format text|json|sarif", "可输出 SARIF，供代码扫�
 const only = flag("--only <codes>", "只处理指定诊断码，用逗号分隔。", "Limit processing to a comma-separated list of codes.");
 const opt = flag("--opt <mode>", "选择 `default`、`speed`、`size` 或 `none`。", "Choose `default`, `speed`, `size` or `none`.");
 const cpu = flag("--cpu <profile>", "指定目标 CPU 基线。发布前检查部署机器是否支持。", "Select a CPU baseline supported on the deployment machine.");
+const pgo = flag("--pgo <file>", "应用 CPU 采样文件（`.pb.gz` / `.pb` / 折叠栈）引导热点内联、去虚化与块布局。", "Apply a CPU profile (`.pb.gz`, `.pb` or folded stacks) to guide inlining, devirtualization and block layout.");
 const hot = flag("--hot-update", "为标记的代码启用热更新。", "Enable hot updates for opted-in code.");
 const bypass = flag("--no-cache", "跳过构建缓存。", "Bypass the build cache.");
 const race = flag("--race", "为并发访问插入竞争检测。", "Instrument accesses for race detection.");
@@ -53,7 +54,7 @@ const byCommand = {
     flag("--target js|wasm32-wasi", "在对应的运行环境中执行。省略时运行宿主原生程序。", "Run under the corresponding runtime. The host native target is the default."),
     paramLong, hot,
     flag("--watch", "结合 `--hot-update` 监视源码改动。", "Watch for source changes with `--hot-update`."),
-    ...profiles, opt, cpu, bare, race, ...resolution, bypass
+    ...profiles, opt, cpu, pgo, bare, race, ...resolution, bypass
   ],
   build: [
     flag("--target <target,...>", "用逗号分隔多个目标。", "List one or more targets, separated by commas."),
@@ -63,7 +64,7 @@ const byCommand = {
     flag("--no-libc", "要求 Linux 静态 ELF64 不依赖动态 libc 符号。", "Require a Linux static ELF64 without dynamic libc symbols."),
     hot, flag("--emit-meta <file>", "写出热更新基线 `.linmeta`。", "Write a `.linmeta` hot-update baseline."),
     flag("--sourcemap", "为 JS 产物生成 `.mjs.map`。", "Emit a `.mjs.map` source map for JavaScript."),
-    opt, cpu, flag("--soft-float", "在裸机目标上使用软件浮点运算。", "Use software floating-point operations on bare metal."),
+    opt, cpu, pgo, flag("--soft-float", "在裸机目标上使用软件浮点运算。", "Use software floating-point operations on bare metal."),
     flag("--size-report", "查看各函数的代码大小和栈深度。", "Report per-function code size and stack depth."),
     flag("--inline-report", "查看内联决策和未内联原因。", "Report inlining decisions and missed opportunities."),
     flag("--strip", "从输出二进制中剥离内嵌调试信息。", "Strip embedded debug info sections from the output binary."),
@@ -117,7 +118,7 @@ const byCommand = {
     flag("--save <name>", "保存具名基线。", "Save a named baseline."),
     flag("--compare <name>", "与已保存的基线比较。", "Compare with a saved baseline."),
     flag("--format table|md|json", "输出表格、Markdown 或 JSON。", "Print a table, Markdown or JSON."),
-    ...profiles, param
+    opt, cpu, pgo, ...profiles, param
   ],
   profile: [
     flag("--cpu, --heap", "仅采集 CPU 采样或仅采集堆分配统计。", "Collect only CPU samples or only heap allocation profiles."),
