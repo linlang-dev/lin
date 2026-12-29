@@ -1,17 +1,26 @@
-@NoGC
-fun GcTraceEnabled() -> Bool {
-	unsafe {
-		if gGcTraceInit == 0 {
-			gGcTraceInit = 1
-			let ev = plat_getenv(CStr("LIN_GCTRACE"))
-			if !(ev as I64 == 0) {
-				let c0 = *(ev + 0) as I64
-				if c0 != 0 && c0 != 48 {
-					gGcTraceEnabled = 1
+@When(BuildTarget.HAS_THREADS) {
+	@NoGC
+	fun GcTraceEnabled() -> Bool {
+		unsafe {
+			if gGcTraceInit == 0 {
+				gGcTraceInit = 1
+				let ev = plat_getenv(CStr("LIN_GCTRACE"))
+				if !(ev as I64 == 0) {
+					let c0 = *(ev + 0) as I64
+					if c0 != 0 && c0 != 48 {
+						gGcTraceEnabled = 1
+					}
 				}
 			}
+			gGcTraceEnabled != 0
 		}
-		gGcTraceEnabled != 0
+	}
+}
+
+@When(!BuildTarget.HAS_THREADS) {
+	@NoGC
+	fun GcTraceEnabled() -> Bool {
+		false
 	}
 }
 
@@ -397,15 +406,46 @@ fun PrepareConcurrentSweepLocked() {
 	}
 }
 
-@NoGC
-fun WaitAndScanAllOtherThreads(selfTh: ?*RtNatThread, phaseKind: I64) {
-	unsafe {
-		// Phase 1: wait for all registered threads to reach TH_STOPPED / TH_SYSCALL / TH_PARKED / TH_EXITED
-		// without holding gThreadListLock across NatOsYield(), avoiding lock inversion with
-		// EnsureThreadRegistered(). Exit loop with gThreadListLock held for Phase 2.
-		for true {
-			RtLock(&gThreadListLock, RANK_THREAD_LIST)
-			var allReady = true
+@When(BuildTarget.HAS_THREADS) {
+	@NoGC
+	fun WaitAndScanAllOtherThreads(selfTh: ?*RtNatThread, phaseKind: I64) {
+		unsafe {
+			// Phase 1: wait for all registered threads to reach TH_STOPPED / TH_SYSCALL / TH_PARKED / TH_EXITED
+			// without holding gThreadListLock across NatOsYield(), avoiding lock inversion with
+			// EnsureThreadRegistered(). Exit loop with gThreadListLock held for Phase 2.
+			for true {
+				RtLock(&gThreadListLock, RANK_THREAD_LIST)
+				var allReady = true
+				var thOpt = gThreadList
+				for true {
+					let th = match thOpt {
+						.Some(p) => p
+						.None => break
+					}
+					let nxt = th.next
+					if let .Some(st) = selfTh {
+						if th == st {
+							thOpt = nxt
+							continue
+						}
+					}
+					let st = LinNatAtomicLoadI64(&th.status)
+					if st != TH_STOPPED && st != TH_SYSCALL && st != TH_PARKED &&
+							st != TH_EXITED && !NatOsCheckThreadExited(th) {
+						allReady = false
+						break
+					}
+					thOpt = nxt
+				}
+				if allReady {
+					break
+				}
+				RtUnlock(&gThreadListLock)
+				NatOsYield()
+			}
+			// Phase 2: unlink exited threads, verify TH_PARKED idle workers, and single-scan live stacks.
+			let scanSeq = gStwScanSeq
+			var prevTh: ?*RtNatThread = .None
 			var thOpt = gThreadList
 			for true {
 				let th = match thOpt {
@@ -415,98 +455,145 @@ fun WaitAndScanAllOtherThreads(selfTh: ?*RtNatThread, phaseKind: I64) {
 				let nxt = th.next
 				if let .Some(st) = selfTh {
 					if th == st {
+						prevTh = .Some(th)
 						thOpt = nxt
 						continue
 					}
 				}
 				let st = LinNatAtomicLoadI64(&th.status)
-				if st != TH_STOPPED && st != TH_SYSCALL && st != TH_PARKED &&
-						st != TH_EXITED && !NatOsCheckThreadExited(th) {
-					allReady = false
-					break
+				if st == TH_EXITED {
+					if let .Some(p) = prevTh {
+						p.next = nxt
+					} else {
+						gThreadList = nxt
+					}
+					// Release reserved P[0] if an external main-P host thread exited.
+					if LinNatAtomicLoadI64(&gMainPThreadRaw) == th as I64 {
+						_ = LinNatAtomicCasI64(&gMainPThreadRaw, th as I64, 0)
+						RtLock(&gRunQOwnerLock, RANK_RUNQ_OWNER)
+						if SchedGetRunQOwner(0) == -2 {
+							SchedSetRunQOwner(0, -1)
+						}
+						RtUnlock(&gRunQOwnerLock)
+					}
+					// Detach worker link and retire gMainCoro if a shared-lib host thread exits.
+					if let .Some(w) = th.worker {
+						w.gcThread = .None
+						th.worker = .None
+						if let .Some(cg) = w.curCoro {
+							if cg.isMainCoro != 0 {
+								w.curCoro = .None
+								LinNatAtomicStoreI64(&cg.status, CORO_DEAD)
+							}
+						}
+					}
+					FlushThreadWbBuf(th)
+					NatOsCloseThreadHandle(th)
+					c_free(th as *CVoid)
+					thOpt = nxt
+					continue
 				}
-				thOpt = nxt
-			}
-			if allReady {
-				break
-			}
-			RtUnlock(&gThreadListLock)
-			NatOsYield()
-		}
-		// Phase 2: unlink exited threads, verify TH_PARKED idle workers, and single-scan live stacks.
-		let scanSeq = gStwScanSeq
-		var prevTh: ?*RtNatThread = .None
-		var thOpt = gThreadList
-		for true {
-			let th = match thOpt {
-				.Some(p) => p
-				.None => break
-			}
-			let nxt = th.next
-			if let .Some(st) = selfTh {
-				if th == st {
+				if st == TH_PARKED {
+					if let .Some(w) = th.worker {
+						if let .Some(_) = w.curCoro {
+							RtLockAbort(
+								CStr("FATAL: TH_PARKED worker %lld has active curCoro during STW (seq=%lld)\n"),
+								w.id,
+								scanSeq,
+							)
+						}
+					}
 					prevTh = .Some(th)
 					thOpt = nxt
 					continue
 				}
-			}
-			let st = LinNatAtomicLoadI64(&th.status)
-			if st == TH_EXITED {
-				if let .Some(p) = prevTh {
-					p.next = nxt
-				} else {
-					gThreadList = nxt
-				}
-				// Release reserved P[0] if an external main-P host thread exited.
-				if LinNatAtomicLoadI64(&gMainPThreadRaw) == th as I64 {
-					_ = LinNatAtomicCasI64(&gMainPThreadRaw, th as I64, 0)
-					RtLock(&gRunQOwnerLock, RANK_RUNQ_OWNER)
-					if SchedGetRunQOwner(0) == -2 {
-						SchedSetRunQOwner(0, -1)
-					}
-					RtUnlock(&gRunQOwnerLock)
-				}
-				// Detach worker link and retire gMainCoro if a shared-lib host thread exits.
-				if let .Some(w) = th.worker {
-					w.gcThread = .None
-					th.worker = .None
-					if let .Some(cg) = w.curCoro {
-						if cg.isMainCoro != 0 {
-							w.curCoro = .None
-							LinNatAtomicStoreI64(&cg.status, CORO_DEAD)
-						}
-					}
-				}
-				FlushThreadWbBuf(th)
-				NatOsCloseThreadHandle(th)
-				c_free(th as *CVoid)
-				thOpt = nxt
-				continue
-			}
-			if st == TH_PARKED {
-				if let .Some(w) = th.worker {
-					if let .Some(_) = w.curCoro {
+				if phaseKind == 1 {
+					if th.lastScannedSeq == scanSeq {
 						RtLockAbort(
-							CStr("FATAL: TH_PARKED worker %lld has active curCoro during STW (seq=%lld)\n"),
-							w.id,
+							CStr("FATAL: GC double-scanned thread tid=%lld (seq=%lld)\n"),
+							th.tid as I64,
 							scanSeq,
 						)
 					}
+					th.lastScannedSeq = scanSeq
+					if let .Some(w) = th.worker {
+						if let .Some(cg) = w.curCoro {
+							if cg.lastScannedSeq == scanSeq {
+								RtLockAbort(
+									CStr("FATAL: GC double-scanned running coro on worker %lld (seq=%lld)\n"),
+									w.id,
+									scanSeq,
+								)
+							}
+							cg.lastScannedSeq = scanSeq
+						}
+					}
+					GcWalkStackRoots(&th.savedRegs[0], th.savedRbp, th.savedRetPc)
 				}
 				prevTh = .Some(th)
 				thOpt = nxt
-				continue
 			}
-			if phaseKind == 1 {
-				if th.lastScannedSeq == scanSeq {
-					RtLockAbort(CStr("FATAL: GC double-scanned thread tid=%lld (seq=%lld)\n"), th.tid as I64, scanSeq)
+			RtUnlock(&gThreadListLock)
+		}
+	}
+
+	@NoGC
+	fun EnsurePrevStwDrained() {
+		unsafe {
+			var spin: I64 = 0
+			for spin < 100000 {
+				var anyStopped = false
+				RtLock(&gThreadListLock, RANK_THREAD_LIST)
+				var thOpt = gThreadList
+				for true {
+					let th = match thOpt {
+						.Some(p) => p
+						.None => break
+					}
+					if LinNatAtomicLoadI64(&th.status) == TH_STOPPED {
+						anyStopped = true
+						break
+					}
+					thOpt = th.next
 				}
-				th.lastScannedSeq = scanSeq
-				if let .Some(w) = th.worker {
+				RtUnlock(&gThreadListLock)
+				if !anyStopped {
+					break
+				}
+				NatOsYield()
+				spin += 1
+			}
+		}
+	}
+
+	@NoGC
+	fun RequestStwAndWakePoller() {
+		unsafe {
+			// Full-barrier CAS (StoreLoad) paired with WorkerLoop's CAS on gNetpollPollerParked
+			// prevents lost wakeups between STW publication and netpoller sleep.
+			if !LinNatAtomicCasI64(&gStwRequested, 0, 1) {
+				LinNatAtomicStoreI64(&gStwRequested, 1)
+			}
+			SyncGcFlags()
+			if LinNatAtomicLoadI64(&gNetpollPollerParked) != 0 {
+				NatNetpollWake()
+			}
+		}
+	}
+
+	@NoGC
+	fun StampSelfScanned(selfTh: ?*RtNatThread, scanSeq: I64) {
+		unsafe {
+			if let .Some(st) = selfTh {
+				if st.lastScannedSeq == scanSeq {
+					RtLockAbort(CStr("FATAL: GC double-scanned self thread (seq=%lld)\n"), scanSeq, 0)
+				}
+				st.lastScannedSeq = scanSeq
+				if let .Some(w) = st.worker {
 					if let .Some(cg) = w.curCoro {
 						if cg.lastScannedSeq == scanSeq {
 							RtLockAbort(
-								CStr("FATAL: GC double-scanned running coro on worker %lld (seq=%lld)\n"),
+								CStr("FATAL: GC double-scanned running coro on self worker %lld (seq=%lld)\n"),
 								w.id,
 								scanSeq,
 							)
@@ -514,334 +601,297 @@ fun WaitAndScanAllOtherThreads(selfTh: ?*RtNatThread, phaseKind: I64) {
 						cg.lastScannedSeq = scanSeq
 					}
 				}
-				GcWalkStackRoots(&th.savedRegs[0], th.savedRbp, th.savedRetPc)
-			}
-			prevTh = .Some(th)
-			thOpt = nxt
-		}
-		RtUnlock(&gThreadListLock)
-	}
-}
-
-@NoGC
-fun EnsurePrevStwDrained() {
-	unsafe {
-		var spin: I64 = 0
-		for spin < 100000 {
-			var anyStopped = false
-			RtLock(&gThreadListLock, RANK_THREAD_LIST)
-			var thOpt = gThreadList
-			for true {
-				let th = match thOpt {
-					.Some(p) => p
-					.None => break
-				}
-				if LinNatAtomicLoadI64(&th.status) == TH_STOPPED {
-					anyStopped = true
-					break
-				}
-				thOpt = th.next
-			}
-			RtUnlock(&gThreadListLock)
-			if !anyStopped {
-				break
-			}
-			NatOsYield()
-			spin += 1
-		}
-	}
-}
-
-@NoGC
-fun RequestStwAndWakePoller() {
-	unsafe {
-		// Full-barrier CAS (StoreLoad) paired with WorkerLoop's CAS on gNetpollPollerParked
-		// prevents lost wakeups between STW publication and netpoller sleep.
-		if !LinNatAtomicCasI64(&gStwRequested, 0, 1) {
-			LinNatAtomicStoreI64(&gStwRequested, 1)
-		}
-		SyncGcFlags()
-		if LinNatAtomicLoadI64(&gNetpollPollerParked) != 0 {
-			NatNetpollWake()
-		}
-	}
-}
-
-@NoGC
-fun StampSelfScanned(selfTh: ?*RtNatThread, scanSeq: I64) {
-	unsafe {
-		if let .Some(st) = selfTh {
-			if st.lastScannedSeq == scanSeq {
-				RtLockAbort(CStr("FATAL: GC double-scanned self thread (seq=%lld)\n"), scanSeq, 0)
-			}
-			st.lastScannedSeq = scanSeq
-			if let .Some(w) = st.worker {
-				if let .Some(cg) = w.curCoro {
-					if cg.lastScannedSeq == scanSeq {
-						RtLockAbort(
-							CStr("FATAL: GC double-scanned running coro on self worker %lld (seq=%lld)\n"),
-							w.id,
-							scanSeq,
-						)
-					}
-					cg.lastScannedSeq = scanSeq
-				}
 			}
 		}
 	}
-}
 
-@NoGC
-fun StwSyncCollectCb(regsPtr: *U64, startRbp: U64, startRetPc: U64) {
-	unsafe {
-		let selfTh = gTlsSelfThread
-		if let .Some(st) = selfTh {
-			st.inGcStop = 1
-		}
-		EnsurePrevStwDrained()
-		EnsureEventsInit()
-		CpuProfEnsureInit()
-		if let .Some(ev) = gStwResumeEvent {
-			NatOsEventReset(ev)
-		}
-		let tStw = LinOsNowNanos()
-		LinNatAtomicStoreI64(&gStwPhaseKind, 1)
-		RequestStwAndWakePoller()
+	@NoGC
+	fun StwSyncCollectCb(regsPtr: *U64, startRbp: U64, startRetPc: U64) {
+		unsafe {
+			let selfTh = gTlsSelfThread
+			if let .Some(st) = selfTh {
+				st.inGcStop = 1
+			}
+			EnsurePrevStwDrained()
+			EnsureEventsInit()
+			CpuProfEnsureInit()
+			if let .Some(ev) = gStwResumeEvent {
+				NatOsEventReset(ev)
+			}
+			let tStw = LinOsNowNanos()
+			LinNatAtomicStoreI64(&gStwPhaseKind, 1)
+			RequestStwAndWakePoller()
 
-		gStwScanSeq += 1
-		StampSelfScanned(selfTh, gStwScanSeq)
-		GcWalkStackRoots(regsPtr, startRbp, startRetPc)
-		DeferMarkGcEntries()
-		WaitAndScanAllOtherThreads(selfTh, 1)
-		FlushAllThreadsWbBufs()
-		LinNatGcWalkCoros()
-		GcWalkPinnedGlobals()
-		DrainMarkWorklist()
+			gStwScanSeq += 1
+			StampSelfScanned(selfTh, gStwScanSeq)
+			GcWalkStackRoots(regsPtr, startRbp, startRetPc)
+			DeferMarkGcEntries()
+			WaitAndScanAllOtherThreads(selfTh, 1)
+			FlushAllThreadsWbBufs()
+			LinNatGcWalkCoros()
+			GcWalkPinnedGlobals()
+			DrainMarkWorklist()
 
-		PrepareConcurrentSweepLocked()
+			PrepareConcurrentSweepLocked()
 
-		LinNatAtomicStoreI64(&gStwRequested, 0)
-		SyncGcFlags()
-		if let .Some(ev) = gStwResumeEvent {
-			NatOsEventSet(ev)
-		}
-		let stwNs = LinOsNowNanos() - tStw
-		RtLock(&gGcHeapLock, RANK_GC_HEAP)
-		gGcSweepPauseNs = stwNs
-		gGcLastPauseNs = stwNs
-		gGcTotalPauseNs += stwNs
-		RtUnlock(&gGcHeapLock)
-		if let .Some(st) = selfTh {
-			LinNatAtomicStoreI64(&st.status, TH_RUNNING)
-			st.inGcStop = 0
+			LinNatAtomicStoreI64(&gStwRequested, 0)
+			SyncGcFlags()
+			if let .Some(ev) = gStwResumeEvent {
+				NatOsEventSet(ev)
+			}
+			let stwNs = LinOsNowNanos() - tStw
+			RtLock(&gGcHeapLock, RANK_GC_HEAP)
+			gGcSweepPauseNs = stwNs
+			gGcLastPauseNs = stwNs
+			gGcTotalPauseNs += stwNs
+			RtUnlock(&gGcHeapLock)
+			if let .Some(st) = selfTh {
+				LinNatAtomicStoreI64(&st.status, TH_RUNNING)
+				st.inGcStop = 0
+			}
 		}
 	}
-}
 
-@NoGC
-fun StwStartConcurrentCb(regsPtr: *U64, startRbp: U64, startRetPc: U64) {
-	unsafe {
-		let selfTh = gTlsSelfThread
-		if let .Some(st) = selfTh {
-			st.inGcStop = 1
-		}
-		EnsurePrevStwDrained()
-		EnsureEventsInit()
-		CpuProfEnsureInit()
-		if let .Some(ev) = gStwResumeEvent {
-			NatOsEventReset(ev)
-		}
-		let tStw = LinOsNowNanos()
-		LinNatAtomicStoreI64(&gStwPhaseKind, 1)
-		// Keep gGcBlackAlloc == 0 while stopping mutators so no running mutator can allocate
-		// a black object and store a white pointer into it before __lin_gc_wb_enabled == 1.
-		RequestStwAndWakePoller()
+	@NoGC
+	fun StwStartConcurrentCb(regsPtr: *U64, startRbp: U64, startRetPc: U64) {
+		unsafe {
+			let selfTh = gTlsSelfThread
+			if let .Some(st) = selfTh {
+				st.inGcStop = 1
+			}
+			EnsurePrevStwDrained()
+			EnsureEventsInit()
+			CpuProfEnsureInit()
+			if let .Some(ev) = gStwResumeEvent {
+				NatOsEventReset(ev)
+			}
+			let tStw = LinOsNowNanos()
+			LinNatAtomicStoreI64(&gStwPhaseKind, 1)
+			// Keep gGcBlackAlloc == 0 while stopping mutators so no running mutator can allocate
+			// a black object and store a white pointer into it before __lin_gc_wb_enabled == 1.
+			RequestStwAndWakePoller()
 
-		gStwScanSeq += 1
-		StampSelfScanned(selfTh, gStwScanSeq)
-		GcWalkStackRoots(regsPtr, startRbp, startRetPc)
-		DeferMarkGcEntries()
-		WaitAndScanAllOtherThreads(selfTh, 1)
-		FlushAllThreadsWbBufs()
-		LinNatGcWalkCoros()
-		GcWalkPinnedGlobals()
+			gStwScanSeq += 1
+			StampSelfScanned(selfTh, gStwScanSeq)
+			GcWalkStackRoots(regsPtr, startRbp, startRetPc)
+			DeferMarkGcEntries()
+			WaitAndScanAllOtherThreads(selfTh, 1)
+			FlushAllThreadsWbBufs()
+			LinNatGcWalkCoros()
+			GcWalkPinnedGlobals()
 
-		// All mutators are stopped at STW#1: pre-mark all free slots in active per-P localSpans
-		// so concurrent-phase allocations on P localSpans need zero per-object markBits CAS.
-		let curBGen = LinNatAtomicLoadI64(&gGcBlackGen) + 1
-		LinNatAtomicStoreI64(&gGcBlackGen, curBGen)
-		let np = LinNatAtomicLoadI64(&gActiveRunQs)
-		var pi: I64 = 0
-		for pi < np {
-			let p = SchedGetP(pi)
-			var lci: I64 = 0
-			for lci < 50 {
-				if let .Some(lsp) = p.localSpans[lci] {
-					let ne = lsp.numElems
-					let nWords = (ne + 63) >> 6
-					var w: I64 = 0
-					for w < nWords {
-						let rem = ne - (w << 6)
-						let validMask = if rem >= 64 {
-							0xFFFFFFFFFFFFFFFF as U64
-						} else {
-							((1 as U64) << (rem as U64)) - 1 as U64
+			// All mutators are stopped at STW#1: pre-mark all free slots in active per-P localSpans
+			// so concurrent-phase allocations on P localSpans need zero per-object markBits CAS.
+			let curBGen = LinNatAtomicLoadI64(&gGcBlackGen) + 1
+			LinNatAtomicStoreI64(&gGcBlackGen, curBGen)
+			let np = LinNatAtomicLoadI64(&gActiveRunQs)
+			var pi: I64 = 0
+			for pi < np {
+				let p = SchedGetP(pi)
+				var lci: I64 = 0
+				for lci < 50 {
+					if let .Some(lsp) = p.localSpans[lci] {
+						let ne = lsp.numElems
+						let nWords = (ne + 63) >> 6
+						var w: I64 = 0
+						for w < nWords {
+							let rem = ne - (w << 6)
+							let validMask = if rem >= 64 {
+								0xFFFFFFFFFFFFFFFF as U64
+							} else {
+								((1 as U64) << (rem as U64)) - 1 as U64
+							}
+							lsp.markBits[w] = lsp.markBits[w] | (~lsp.allocBits[w] & validMask)
+							w += 1
 						}
-						lsp.markBits[w] = lsp.markBits[w] | (~lsp.allocBits[w] & validMask)
-						w += 1
+						lsp.blackGen = curBGen
 					}
-					lsp.blackGen = curBGen
+					lci += 1
 				}
-				lci += 1
+				pi += 1
 			}
-			pi += 1
-		}
-		// Publish black-alloc + Hybrid Write Barrier together BEFORE clearing gStwRequested
-		// so every mutator resumes with both flags visible.
-		LinNatAtomicStoreI64(&gGcBlackAlloc, 1)
-		SyncGcFlags()
-		LinNatAtomicStoreI64(&gStwRequested, 0)
-		SyncGcFlags() // keeps Hybrid Write Barrier ON (gGcBlackAlloc == 1) during concurrent mark
-		if let .Some(ev) = gStwResumeEvent {
-			NatOsEventSet(ev)
-		}
-		let stwNs = LinOsNowNanos() - tStw
-		RtLock(&gGcHeapLock, RANK_GC_HEAP)
-		gGcTotalPauseNs += stwNs
-		RtUnlock(&gGcHeapLock)
-		if let .Some(st) = selfTh {
-			LinNatAtomicStoreI64(&st.status, TH_RUNNING)
-			st.inGcStop = 0
+			// Publish black-alloc + Hybrid Write Barrier together BEFORE clearing gStwRequested
+			// so every mutator resumes with both flags visible.
+			LinNatAtomicStoreI64(&gGcBlackAlloc, 1)
+			SyncGcFlags()
+			LinNatAtomicStoreI64(&gStwRequested, 0)
+			SyncGcFlags() // keeps Hybrid Write Barrier ON (gGcBlackAlloc == 1) during concurrent mark
+			if let .Some(ev) = gStwResumeEvent {
+				NatOsEventSet(ev)
+			}
+			let stwNs = LinOsNowNanos() - tStw
+			RtLock(&gGcHeapLock, RANK_GC_HEAP)
+			gGcTotalPauseNs += stwNs
+			RtUnlock(&gGcHeapLock)
+			if let .Some(st) = selfTh {
+				LinNatAtomicStoreI64(&st.status, TH_RUNNING)
+				st.inGcStop = 0
+			}
 		}
 	}
-}
 
-@NoGC
-fun StwMarkTermination() {
-	unsafe {
-		if !LinNatAtomicCasI64(&gGcPhase, GC_CONCURRENT, GC_MARK_TERM) {
-			return
+	@NoGC
+	fun StwMarkTermination() {
+		unsafe {
+			if !LinNatAtomicCasI64(&gGcPhase, GC_CONCURRENT, GC_MARK_TERM) {
+				return
+			}
+			EnsurePrevStwDrained()
+			if let .Some(ev) = gStwResumeEvent {
+				NatOsEventReset(ev)
+			}
+			let tStw = LinOsNowNanos()
+			LinNatAtomicStoreI64(&gStwPhaseKind, 2)
+			RequestStwAndWakePoller()
+
+			gStwScanSeq += 1
+			WaitAndScanAllOtherThreads(.None, 1)
+			FlushAllThreadsWbBufs()
+			LinNatGcWalkCoros()
+			GcWalkPinnedGlobals()
+			DeferMarkGcEntries()
+			DrainMarkWorklist()
+
+			// All mutators are stopped at STW#2: disable black-alloc and Hybrid Write Barrier BEFORE
+			// sweep transition and BEFORE clearing gStwRequested so no mutator wakes up with wb == 1.
+			LinNatAtomicStoreI64(&gGcBlackAlloc, 0)
+			SyncGcFlags()
+			PrepareConcurrentSweepLocked()
+
+			LinNatAtomicStoreI64(&gStwRequested, 0)
+			SyncGcFlags()
+			if let .Some(ev) = gStwResumeEvent {
+				NatOsEventSet(ev)
+			}
+			let stwNs = LinOsNowNanos() - tStw
+			RtLock(&gGcHeapLock, RANK_GC_HEAP)
+			gGcSweepPauseNs = stwNs
+			gGcLastPauseNs = stwNs
+			gGcTotalPauseNs += stwNs
+			RtUnlock(&gGcHeapLock)
+			LinNatAtomicStoreI64(&gGcPhase, GC_IDLE)
 		}
-		EnsurePrevStwDrained()
-		if let .Some(ev) = gStwResumeEvent {
-			NatOsEventReset(ev)
-		}
-		let tStw = LinOsNowNanos()
-		LinNatAtomicStoreI64(&gStwPhaseKind, 2)
-		RequestStwAndWakePoller()
-
-		gStwScanSeq += 1
-		WaitAndScanAllOtherThreads(.None, 1)
-		FlushAllThreadsWbBufs()
-		LinNatGcWalkCoros()
-		GcWalkPinnedGlobals()
-		DeferMarkGcEntries()
-		DrainMarkWorklist()
-
-		// All mutators are stopped at STW#2: disable black-alloc and Hybrid Write Barrier BEFORE
-		// sweep transition and BEFORE clearing gStwRequested so no mutator wakes up with wb == 1.
-		LinNatAtomicStoreI64(&gGcBlackAlloc, 0)
-		SyncGcFlags()
-		PrepareConcurrentSweepLocked()
-
-		LinNatAtomicStoreI64(&gStwRequested, 0)
-		SyncGcFlags()
-		if let .Some(ev) = gStwResumeEvent {
-			NatOsEventSet(ev)
-		}
-		let stwNs = LinOsNowNanos() - tStw
-		RtLock(&gGcHeapLock, RANK_GC_HEAP)
-		gGcSweepPauseNs = stwNs
-		gGcLastPauseNs = stwNs
-		gGcTotalPauseNs += stwNs
-		RtUnlock(&gGcHeapLock)
-		LinNatAtomicStoreI64(&gGcPhase, GC_IDLE)
 	}
-}
 
-@NoGC
-fun BgGcWorkerProc(arg: ?*CVoid) -> U32 {
-	unsafe {
-		_ = arg
-		gTlsIsGcWorker = 1
-		for true {
-			if let .Some(ev) = gBgWakeEvent {
-				NatOsEventWaitMs(ev, 1000 as U32)
-			}
-			if LinNatAtomicLoadI64(&gBgStopRequested) != 0 {
-				if LinNatAtomicLoadI64(&gGcPhase) == GC_CONCURRENT {
-					LinNatAtomicStoreI64(&gGcBlackAlloc, 0)
-					SyncGcFlags()
-					LinNatAtomicStoreI64(&gGcPhase, GC_IDLE)
+	@NoGC
+	fun BgGcWorkerProc(arg: ?*CVoid) -> U32 {
+		unsafe {
+			_ = arg
+			gTlsIsGcWorker = 1
+			for true {
+				if let .Some(ev) = gBgWakeEvent {
+					NatOsEventWaitMs(ev, 1000 as U32)
 				}
-				break
-			}
-			if LinNatAtomicLoadI64(&gGcPhase) == GC_CONCURRENT {
-				DrainMarkWorklist()
 				if LinNatAtomicLoadI64(&gBgStopRequested) != 0 {
-					LinNatAtomicStoreI64(&gGcBlackAlloc, 0)
-					SyncGcFlags()
-					LinNatAtomicStoreI64(&gGcPhase, GC_IDLE)
+					if LinNatAtomicLoadI64(&gGcPhase) == GC_CONCURRENT {
+						LinNatAtomicStoreI64(&gGcBlackAlloc, 0)
+						SyncGcFlags()
+						LinNatAtomicStoreI64(&gGcPhase, GC_IDLE)
+					}
 					break
 				}
-				StwMarkTermination()
+				if LinNatAtomicLoadI64(&gGcPhase) == GC_CONCURRENT {
+					DrainMarkWorklist()
+					if LinNatAtomicLoadI64(&gBgStopRequested) != 0 {
+						LinNatAtomicStoreI64(&gGcBlackAlloc, 0)
+						SyncGcFlags()
+						LinNatAtomicStoreI64(&gGcPhase, GC_IDLE)
+						break
+					}
+					StwMarkTermination()
+				}
+				// Concurrent sweep outside STW#2 while GC is idle.
+				for LinNatAtomicLoadI64(&gGcSweepActive) != 0 &&
+						LinNatAtomicLoadI64(&gGcPhase) == GC_IDLE &&
+						LinNatAtomicLoadI64(&gBgStopRequested) == 0 {
+					_ = SweepBatch(32)
+				}
 			}
-			// Concurrent sweep outside STW#2 while GC is idle.
-			for LinNatAtomicLoadI64(&gGcSweepActive) != 0 &&
-					LinNatAtomicLoadI64(&gGcPhase) == GC_IDLE &&
-					LinNatAtomicLoadI64(&gBgStopRequested) == 0 {
-				_ = SweepBatch(32)
+			0 as U32
+		}
+	}
+
+	@NoGC
+	fun EnsureBgGcWorker() -> Bool {
+		unsafe {
+			if LinNatAtomicLoadI64(&gBgStopRequested) != 0 {
+				return false
+			}
+			if LinNatAtomicLoadI64(&gBgWorkerStarted) != 0 {
+				return true
+			}
+			EnsureEventsInit()
+			CpuProfEnsureInit()
+			if let .Some(_) = gBgThreadHandle {
+				return true
+			}
+			let h = match NatOsSpawnBgGcThread() {
+				.Some(p) => p
+				.None => return false
+			}
+			gBgThreadHandle = .Some(h)
+			LinNatAtomicStoreI64(&gBgWorkerStarted, 1)
+			true
+		}
+	}
+
+	@NoGC
+	fun TriggerConcurrentGc() {
+		unsafe {
+			if !LinNatAtomicCasI64(&gGcPhase, GC_IDLE, GC_STARTING) {
+				return
+			}
+			// Ensure previous cycle's concurrent sweep is fully done before STW#1.
+			SweepFinishAll()
+			if LinNatAtomicLoadI64(&gGcMemLimit) < GC_MEMLIMIT_UNLIMITED {
+				gGcCycleStartNs = LinOsNowNanos()
+			}
+			if !EnsureBgGcWorker() {
+				LinNatGcCaptureAndCollect(CFunc.Of(StwSyncCollectCb))
+				SweepFinishAll()
+				LinNatAtomicStoreI64(&gGcPhase, GC_IDLE)
+				return
+			}
+			LinNatGcCaptureAndCollect(CFunc.Of(StwStartConcurrentCb))
+			LinNatAtomicStoreI64(&gGcPhase, GC_CONCURRENT)
+			if let .Some(ev) = gBgWakeEvent {
+				NatOsEventSet(ev)
 			}
 		}
-		0 as U32
 	}
 }
 
-@NoGC
-fun EnsureBgGcWorker() -> Bool {
-	unsafe {
-		if LinNatAtomicLoadI64(&gBgStopRequested) != 0 {
-			return false
+@When(!BuildTarget.HAS_THREADS) {
+	@NoGC
+	fun StwSyncCollectCb(regsPtr: *U64, startRbp: U64, startRetPc: U64) {
+		unsafe {
+			let tStw = LinOsNowNanos()
+			gStwScanSeq += 1
+			GcWalkStackRoots(regsPtr, startRbp, startRetPc)
+			DeferMarkGcEntries()
+			GcWalkPinnedGlobals()
+			DrainMarkWorklist()
+			PrepareConcurrentSweepLocked()
+			let stwNs = LinOsNowNanos() - tStw
+			gGcSweepPauseNs = stwNs
+			gGcLastPauseNs = stwNs
+			gGcTotalPauseNs += stwNs
 		}
-		if LinNatAtomicLoadI64(&gBgWorkerStarted) != 0 {
-			return true
-		}
-		EnsureEventsInit()
-		CpuProfEnsureInit()
-		if let .Some(_) = gBgThreadHandle {
-			return true
-		}
-		let h = match NatOsSpawnBgGcThread() {
-			.Some(p) => p
-			.None => return false
-		}
-		gBgThreadHandle = .Some(h)
-		LinNatAtomicStoreI64(&gBgWorkerStarted, 1)
-		true
 	}
-}
 
-@NoGC
-fun TriggerConcurrentGc() {
-	unsafe {
-		if !LinNatAtomicCasI64(&gGcPhase, GC_IDLE, GC_STARTING) {
-			return
-		}
-		// Ensure previous cycle's concurrent sweep is fully done before STW#1.
-		SweepFinishAll()
-		if LinNatAtomicLoadI64(&gGcMemLimit) < GC_MEMLIMIT_UNLIMITED {
-			gGcCycleStartNs = LinOsNowNanos()
-		}
-		if !EnsureBgGcWorker() {
+	@NoGC
+	fun TriggerConcurrentGc() {
+		unsafe {
+			if !LinNatAtomicCasI64(&gGcPhase, GC_IDLE, GC_STARTING) {
+				return
+			}
+			SweepFinishAll()
+			if LinNatAtomicLoadI64(&gGcMemLimit) < GC_MEMLIMIT_UNLIMITED {
+				gGcCycleStartNs = LinOsNowNanos()
+			}
 			LinNatGcCaptureAndCollect(CFunc.Of(StwSyncCollectCb))
 			SweepFinishAll()
 			LinNatAtomicStoreI64(&gGcPhase, GC_IDLE)
-			return
-		}
-		LinNatGcCaptureAndCollect(CFunc.Of(StwStartConcurrentCb))
-		LinNatAtomicStoreI64(&gGcPhase, GC_CONCURRENT)
-		if let .Some(ev) = gBgWakeEvent {
-			NatOsEventSet(ev)
 		}
 	}
 }
