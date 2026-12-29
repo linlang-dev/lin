@@ -91,21 +91,17 @@ fun RunSemFuncBodyShards(
 	shardPtrs: List[^TypeEnv],
 	bodyFms: List[^FuncMeta],
 	results: List[?^SemFuncCheckResult],
+	pendingByBody: List[List[SemPendingInst]],
 	nWorkers: I64,
 ) {
 	let nBodies = bodyFms.Len()
-	// Sort indices descending by top-level body stmt count so large functions start first
+	// Sort indices descending by estimated source span / stmt count so large functions start first
 	let order: List[I64] = List[I64].WithCapacity(nBodies)
 	let weights: List[I64] = List[I64].WithCapacity(nBodies)
 	var i = 0
 	for i < nBodies {
 		order.Push(i)
-		let b = bodyFms[i].decl.body
-		let w = match b.kind {
-			.Block(stmts, _, _) => stmts.Len()
-			_ => 1
-		}
-		weights.Push(w)
+		weights.Push(EstFuncBodyWeight(bodyFms[i].decl))
 		i += 1
 	}
 	var gap = nBodies / 2
@@ -141,9 +137,14 @@ fun RunSemFuncBodyShards(
 				sh.errors = []
 				sh.warnings = []
 				sh.shardAborted.Clear()
+				if sh.shardPendingInsts.Len() > 0 {
+					sh.shardPendingInsts = []
+				}
 				sh.CheckSingleFuncBody(bodyFms[idx])
 				if sh.shardAborted.Len() == 0 {
 					results[idx] = .Some(box SemFuncCheckResult{ errors: sh.errors; warnings: sh.warnings })
+				} else if sh.shardPendingInsts.Len() > 0 {
+					pendingByBody[idx] = sh.shardPendingInsts
 				}
 			}
 			0
@@ -161,46 +162,18 @@ fun RunSemFuncBodyShards(
 	shardPtrs: List[^TypeEnv],
 	bodyFms: List[^FuncMeta],
 	results: List[?^SemFuncCheckResult],
+	pendingByBody: List[List[SemPendingInst]],
 	nWorkers: I64,
 ) {
 	_ = shardPtrs
 	_ = bodyFms
 	_ = results
+	_ = pendingByBody
 	_ = nWorkers
 }
 
 def TypeEnv {
-	fun CheckFuncBodiesParallel(var self, bodyFms: List[^FuncMeta]) {
-		if !BuildTarget.HAS_THREADS {
-			for fm in bodyFms {
-				self.CheckSingleFuncBody(fm)
-			}
-			return
-		}
-		let nBodies = bodyFms.Len()
-		let nWorkers = InnerWorkerLimit()
-		if nWorkers <= 1 {
-			for fm in bodyFms {
-				self.CheckSingleFuncBody(fm)
-			}
-			return
-		}
-		let results: List[?^SemFuncCheckResult] = []
-		var ri = 0
-		for ri < nBodies {
-			results.Push(.None)
-			ri += 1
-		}
-		let shardPtrs: List[^TypeEnv] = []
-		var w = 0
-		for w < nWorkers {
-			shardPtrs.Push(self.CloneReadOnlyForIrShard())
-			w += 1
-		}
-		let tPar0 = if SemTimingEnabled() { SemNowNanos() } else { 0 }
-		RunSemFuncBodyShards(shardPtrs, bodyFms, results, nWorkers)
-		let tPar1 = if SemTimingEnabled() { SemNowNanos() } else { 0 }
-		// Merge shard resolve caches into main TypeEnv so irLower can pre-warm all body-level layouts
+	fun MergeSemShardCaches(var self, shardPtrs: List[^TypeEnv]) {
 		for sp in shardPtrs {
 			for pk in sp.usedBuildParams {
 				self.usedBuildParams.Add(pk)
@@ -231,6 +204,142 @@ def TypeEnv {
 					}
 				}
 			}
+		}
+	}
+
+	fun ReplayPendingShardInsts(var self, pendingByBody: List[List[SemPendingInst]]) {
+		let prevMod = self.curModAlias
+		let prevLine = self.curLine
+		let prevFile = self.curFile
+		let prevSpan = self.curSpan
+		for plist in pendingByBody {
+			if plist.Len() == 0 {
+				continue
+			}
+			for p in plist {
+				self.curModAlias = p.modAlias
+				self.curLine = p.line
+				self.curFile = p.file
+				self.curSpan = p.span
+				if p.kind == 1 {
+					_ = self.EnsureTraitInst(p.base, p.args)
+				} else if p.kind == 2 {
+					_ = self.EnsureStructInst(p.base, p.args)
+				} else if p.kind == 3 {
+					_ = self.EnsureEnumInst(p.base, p.args)
+				} else if p.kind == 4 {
+					_ = self.EnsureFuncInst(p.base, p.args)
+				} else if p.kind == 5 {
+					if let .Some(tfm) = p.tmplFm {
+						_ = self.EnsureMethodInst(p.base, tfm, p.args)
+					}
+				} else if p.kind == 6 {
+					_ = self.LookupMethod(p.base, p.name)
+				} else if p.kind == 7 {
+					_ = self.EnsureAnonStructFields(p.isNamed, p.names, p.args)
+				}
+			}
+		}
+		self.curModAlias = prevMod
+		self.curLine = prevLine
+		self.curFile = prevFile
+		self.curSpan = prevSpan
+	}
+
+	fun CheckFuncBodiesParallel(var self, bodyFms: List[^FuncMeta]) {
+		if !BuildTarget.HAS_THREADS {
+			for fm in bodyFms {
+				self.CheckSingleFuncBody(fm)
+			}
+			return
+		}
+		let nBodies = bodyFms.Len()
+		let nWorkers = InnerWorkerLimit()
+		if nWorkers <= 1 {
+			for fm in bodyFms {
+				self.CheckSingleFuncBody(fm)
+			}
+			return
+		}
+		let results: List[?^SemFuncCheckResult] = List[?^SemFuncCheckResult].WithCapacity(nBodies)
+		let pendingByBody: List[List[SemPendingInst]] = List[List[SemPendingInst]].WithCapacity(nBodies)
+		var ri = 0
+		for ri < nBodies {
+			results.Push(.None)
+			pendingByBody.Push([])
+			ri += 1
+		}
+		let shardPtrs: List[^TypeEnv] = List[^TypeEnv].WithCapacity(nWorkers)
+		var w = 0
+		for w < nWorkers {
+			shardPtrs.Push(self.CloneReadOnlyForIrShard())
+			w += 1
+		}
+		let tPar0 = if SemTimingEnabled() { SemNowNanos() } else { 0 }
+		RunSemFuncBodyShards(shardPtrs, bodyFms, results, pendingByBody, nWorkers)
+		let tPar1 = if SemTimingEnabled() { SemNowNanos() } else { 0 }
+		// Merge shard resolve caches into main TypeEnv so wave 2 and irLower hit warm caches
+		self.MergeSemShardCaches(shardPtrs)
+		// Replay missing instantiations in deterministic body order, then re-run aborted bodies in parallel retry waves
+		var retryWave = 0
+		var curPending = pendingByBody
+		for retryWave < 2 {
+			let retryFms: List[^FuncMeta] = []
+			let retryOrigIdx: List[I64] = []
+			var anyPending = false
+			ri = 0
+			for ri < nBodies {
+				match results[ri] {
+					.None => {
+						retryFms.Push(bodyFms[ri])
+						retryOrigIdx.Push(ri)
+						if curPending[ri].Len() > 0 {
+							anyPending = true
+						}
+					}
+					.Some(_) => {}
+				}
+				ri += 1
+			}
+			if !anyPending || retryFms.Len() < 4 {
+				break
+			}
+			self.ReplayPendingShardInsts(curPending)
+			let nRetry = retryFms.Len()
+			let retryResults: List[?^SemFuncCheckResult] = List[?^SemFuncCheckResult].WithCapacity(nRetry)
+			let retryPending: List[List[SemPendingInst]] = List[List[SemPendingInst]].WithCapacity(nRetry)
+			var rj = 0
+			for rj < nRetry {
+				retryResults.Push(.None)
+				retryPending.Push([])
+				rj += 1
+			}
+			let nW2 = if nRetry < nWorkers { nRetry } else { nWorkers }
+			let shardPtrs2: List[^TypeEnv] = List[^TypeEnv].WithCapacity(nW2)
+			w = 0
+			for w < nW2 {
+				shardPtrs2.Push(self.CloneReadOnlyForIrShard())
+				w += 1
+			}
+			RunSemFuncBodyShards(shardPtrs2, retryFms, retryResults, retryPending, nW2)
+			self.MergeSemShardCaches(shardPtrs2)
+			let nextPending: List[List[SemPendingInst]] = List[List[SemPendingInst]].WithCapacity(nBodies)
+			ri = 0
+			for ri < nBodies {
+				nextPending.Push([])
+				ri += 1
+			}
+			rj = 0
+			for rj < nRetry {
+				if let .Some(r2) = retryResults[rj] {
+					results[retryOrigIdx[rj]] = .Some(r2)
+				} else if retryPending[rj].Len() > 0 {
+					nextPending[retryOrigIdx[rj]] = retryPending[rj]
+				}
+				rj += 1
+			}
+			curPending = nextPending
+			retryWave += 1
 		}
 		var semParOk = 0
 		var semParAbort = 0
