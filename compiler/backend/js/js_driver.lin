@@ -2,6 +2,7 @@
 
 import diag
 import std.fs
+import std.time
 import syntax
 import ir
 import target
@@ -570,30 +571,9 @@ pub fun EmitMergedIrProgramToJsFile(
 		sb.Append(";i<h.length;i+=2,o++)__u8[o]=parseInt(h.slice(i,i+2),16);}\n")
 	}
 
-	// Emit all defined functions
+	// Emit all defined functions (parallel on multi-core with deterministic .mjs & .mjs.map merge)
 	em.smEnabled = prog.session.jsSourceMap
-	if em.smEnabled {
-		let preStr = sb.Build()
-		em.curJsLine = JsCountNewlines(preStr)
-		sb = StringBuilder.New()
-		sb.Append(preStr)
-	}
-	for fn in prog.funcs {
-		if !fn.isBodyLowered {
-			continue
-		}
-		if em.smEnabled {
-			var fnSb = StringBuilder.New()
-			em.EmitIrFunc(var fnSb, fn)
-			let fnText = fnSb.Build()
-			if fn.sourceFile == "" {
-				em.curJsLine += JsCountNewlines(fnText)
-			}
-			sb.Append(fnText)
-		} else {
-			em.EmitIrFunc(var sb, fn)
-		}
-	}
+	JsEmitAllFuncs(var em, var sb, prog)
 
 	// Emit indirect function table
 	if hotThunkNames.Len() > 0 {
@@ -684,4 +664,217 @@ pub fun EmitMergedIrProgramToJsFile(
 		errs.Push(diag.NewDiag(.BE004, "js: failed to write " + outJs))
 	}
 	errs
+}
+
+/// Emits all lowered IR functions to `sb`, parallelizing across worker threads while guaranteeing
+/// byte-for-byte identical `.mjs` and `.mjs.map` output between `LIN_THREADS=1` and `LIN_THREADS=N`.
+fun JsEmitAllFuncs(var em: JsEmitter, var sb: StringBuilder, prog: ^ir.IrProgram) {
+	let doTime = prog.session.IsTimings()
+	let t0 = if doTime { time.NowNanos() } else { 0 }
+	let funcs = prog.funcs
+	let nF = funcs.Len()
+	let workOrder: List[I64] = []
+	let workKeys: List[I64] = []
+	let emitted: List[Bool] = List[Bool].WithCapacity(nF)
+	var fi = 0
+	for fi < nF {
+		let fn = funcs[fi]
+		var instCount: I64 = 1
+		if fn.isBodyLowered {
+			for blk in fn.blocks {
+				instCount += blk.insts.Len() + 1
+			}
+			workOrder.Push(fi)
+			emitted.Push(true)
+		} else {
+			emitted.Push(false)
+		}
+		workKeys.Push(0 - instCount)
+		fi += 1
+	}
+
+	let nWorkers = natcore.NatBackendWorkers(12)
+	if nWorkers <= 1 || workOrder.Len() < 8 {
+		if em.smEnabled {
+			let preStr = sb.Build()
+			em.curJsLine = JsCountNewlines(preStr)
+			sb = StringBuilder.New()
+			sb.Append(preStr)
+		}
+		for idx in workOrder {
+			let fn = funcs[idx]
+			if em.smEnabled {
+				var fnSb = StringBuilder.New()
+				em.EmitIrFunc(var fnSb, fn)
+				let fnText = fnSb.Build()
+				if fn.sourceFile == "" {
+					em.curJsLine += JsCountNewlines(fnText)
+				}
+				sb.Append(fnText)
+			} else {
+				em.EmitIrFunc(var sb, fn)
+			}
+		}
+		if doTime {
+			let tEnd = time.NowNanos()
+			Println("[timing:js-funcs] funcs=" + workOrder.Len().ToString() + " workers=1 emit=" +
+				((tEnd - t0) / 1000000).ToString() + "ms")
+		}
+		return
+	}
+
+	let preStr = sb.Build()
+	if em.smEnabled {
+		em.curJsLine = JsCountNewlines(preStr)
+	}
+
+	// Sort by descending IR instruction count and snake-distribute across workers to eliminate tail latency
+	natcore.NatSortIndicesByKey(workOrder, workKeys)
+	let effWorkers = if workOrder.Len() < nWorkers {
+		workOrder.Len()
+	} else {
+		nWorkers
+	}
+	let workerBuckets: List[List[I64]] = []
+	var w = 0
+	for w < effWorkers {
+		workerBuckets.Push([])
+		w += 1
+	}
+	var wi = 0
+	for wi < workOrder.Len() {
+		let band = wi / effWorkers
+		let rem = wi % effWorkers
+		let targetW = if (band & 1) == 0 {
+			rem
+		} else {
+			effWorkers - 1 - rem
+		}
+		workerBuckets[targetW].Push(workOrder[wi])
+		wi += 1
+	}
+
+	let fnTexts: List[String] = List[String].WithCapacity(nF)
+	let fnLineCounts: List[I64] = List[I64].WithCapacity(nF)
+	let fnSmRecs: List[?^List[JsRelSmRec]] = List[?^List[JsRelSmRec]].WithCapacity(nF)
+	let errShards: List[?^List[diag.Diagnostic]] = List[?^List[diag.Diagnostic]].WithCapacity(nF)
+	fi = 0
+	for fi < nF {
+		fnTexts.Push("")
+		fnLineCounts.Push(0)
+		fnSmRecs.Push(.None)
+		errShards.Push(.None)
+		fi += 1
+	}
+
+	let roDataAddrs = em.dataAddrs
+	let roFuncIdxBySym = em.funcIdxBySym
+	let roFuncSymOrder = em.funcSymOrder
+	let roFuncSigs = em.funcSigs
+	let roDefinedSyms = em.definedSyms
+	let roHotMode = em.hotUpdateMode
+	let roHotFuncIds = em.hotFuncIds
+	let roHotPatchAddr = em.hotPatchTableAddr
+	let roSmEnabled = em.smEnabled
+
+	let tasks: List[Task[I64]] = []
+	w = 0
+	for w < effWorkers {
+		let myList = workerBuckets[w]
+		let tk = spawn {
+			var sh = JsEmitter{
+				prog: prog
+				data: natcore.WasmBuf.New()
+				dataAddrs: roDataAddrs
+				funcIdxBySym: roFuncIdxBySym
+				funcSymOrder: roFuncSymOrder
+				funcSigs: roFuncSigs
+				definedSyms: roDefinedSyms
+				errors: []
+				hotUpdateMode: roHotMode
+				hotFuncIds: roHotFuncIds
+				hotPatchTableAddr: roHotPatchAddr
+				smEnabled: roSmEnabled
+				sm: JsSourceMapBuilder.New()
+				curJsLine: 0
+				curVRegSlot: []
+				smCaptureRel: roSmEnabled
+				smRelRecs: []
+			}
+			for idx in myList {
+				let fn = funcs[idx]
+				sh.curJsLine = 0
+				if roSmEnabled && fn.sourceFile != "" {
+					sh.smRelRecs = []
+				}
+				var fnSb = StringBuilder.New()
+				sh.EmitIrFunc(var fnSb, fn)
+				let fnText = fnSb.Build()
+				fnTexts[idx] = fnText
+				if roSmEnabled {
+					if fn.sourceFile == "" {
+						fnLineCounts[idx] = JsCountNewlines(fnText)
+					} else {
+						fnLineCounts[idx] = sh.curJsLine
+						if sh.smRelRecs.Len() > 0 {
+							fnSmRecs[idx] = .Some(box sh.smRelRecs)
+						}
+					}
+				}
+				if sh.errors.Len() > 0 {
+					errShards[idx] = .Some(box sh.errors)
+					sh.errors = []
+				}
+			}
+			0
+		}
+		tasks.Push(tk)
+		w += 1
+	}
+	for tk in tasks {
+		_ = tk.Join()
+	}
+	let tEmit = if doTime { time.NowNanos() } else { 0 }
+
+	// Pre-size output StringBuilder once and merge in exact deterministic prog.funcs order
+	var totalFnBytes: I64 = 0
+	fi = 0
+	for fi < nF {
+		if emitted[fi] {
+			totalFnBytes += fnTexts[fi].Len()
+		}
+		fi += 1
+	}
+	sb = StringBuilder.WithCapacity(preStr.Len() + totalFnBytes + 4096)
+	sb.Append(preStr)
+	fi = 0
+	for fi < nF {
+		if emitted[fi] {
+			sb.Append(fnTexts[fi])
+			if em.smEnabled {
+				let baseLine = em.curJsLine
+				let fn = funcs[fi]
+				if fn.sourceFile != "" {
+					if let .Some(rp) = fnSmRecs[fi] {
+						for r in *rp {
+							em.sm.RecordLine(baseLine + r.relLine, fn.sourceFile, r.srcLine, r.name)
+						}
+					}
+				}
+				em.curJsLine = baseLine + fnLineCounts[fi]
+			}
+			if let .Some(ep) = errShards[fi] {
+				for e in *ep {
+					em.errors.Push(e)
+				}
+			}
+		}
+		fi += 1
+	}
+	if doTime {
+		let tMerge = time.NowNanos()
+		Println("[timing:js-funcs] funcs=" + workOrder.Len().ToString() + " workers=" +
+			effWorkers.ToString() + " emit=" + ((tEmit - t0) / 1000000).ToString() + "ms" +
+			" merge=" + ((tMerge - tEmit) / 1000000).ToString() + "ms")
+	}
 }

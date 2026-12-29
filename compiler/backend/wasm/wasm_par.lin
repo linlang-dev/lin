@@ -1,0 +1,260 @@
+@file:When(BuildTarget.HAS_THREADS)
+
+import diag
+import ir
+import std.time
+import backend.natcore
+
+fun WasmNowNanos() -> I64 {
+	time.NowNanos()
+}
+
+fun WasmAppendBytes(var dst: natcore.WasmBuf, src: natcore.WasmBuf) {
+	natcore.NatAppendU8List(dst.bytes, src.bytes, src.bytes.Len())
+}
+
+fun WasmShouldEmitFunc(em: WasmEmitter, fn: ^ir.IrFunc) -> Bool {
+	fn.isBodyLowered && fn.name != "__lin_user_panic_hook" && !(em.hasRecover && fn.name == "lin_panic")
+}
+
+/// Deterministically pre-interns all `call_indirect` / `call_dyn` function signatures in exact
+/// `prog.funcs -> fn.blocks -> blk.insts` order so parallel workers share `em.types` / `em.typeMap`
+/// strictly read-only and produce byte-for-byte identical type section indices to `LIN_THREADS=1`.
+fun WasmPreInternIndirectTypes(var em: WasmEmitter, prog: ^ir.IrProgram) {
+	for fn in prog.funcs {
+		if !WasmShouldEmitFunc(em, fn) {
+			continue
+		}
+		for blk in fn.blocks {
+			for inst in blk.insts {
+				match inst {
+					.CallIndirect(_, _, args, rk, _, isCFunc) => {
+						let isClosure = !isCFunc
+						let callSret = WasmIsAgg(rk)
+						let ps: List[I64] = []
+						if callSret {
+							ps.Push(WASM_T_I32)
+						}
+						if isClosure {
+							ps.Push(WASM_T_I32)
+						}
+						for a in args {
+							let rawWt = if a >= 0 && a < fn.vregs.Len() {
+								WasmValType(fn.vregs[a].kind)
+							} else {
+								WASM_T_I32
+							}
+							let wt = if rawWt == WASM_T_VOID {
+								WASM_T_I32
+							} else {
+								rawWt
+							}
+							ps.Push(wt)
+						}
+						let rs: List[I64] = []
+						if !callSret {
+							let rt = WasmValType(rk)
+							if rt != WASM_T_VOID {
+								rs.Push(rt)
+							}
+						}
+						_ = em.InternType(ps, rs)
+					}
+					.CallDyn(_, _, _, args, rk, _) => {
+						let callSret = WasmIsAgg(rk)
+						let ps: List[I64] = []
+						if callSret {
+							ps.Push(WASM_T_I32)
+						}
+						ps.Push(WASM_T_I32)
+						for a in args {
+							let rawWt = if a >= 0 && a < fn.vregs.Len() {
+								WasmValType(fn.vregs[a].kind)
+							} else {
+								WASM_T_I32
+							}
+							let wt = if rawWt == WASM_T_VOID {
+								WASM_T_I32
+							} else {
+								rawWt
+							}
+							ps.Push(wt)
+						}
+						let rs: List[I64] = []
+						if !callSret {
+							let rt = WasmValType(rk)
+							if rt != WASM_T_VOID {
+								rs.Push(rt)
+							}
+						}
+						_ = em.InternType(ps, rs)
+					}
+					_ => {}
+				}
+			}
+		}
+	}
+}
+
+/// Emits all lowered IR function bodies into `em`, parallelizing across worker threads when enabled
+/// while guaranteeing deterministic `LIN_THREADS=1 == LIN_THREADS=N` byte-identical output.
+fun WasmEmitAllFuncBodies(var em: WasmEmitter, prog: ^ir.IrProgram) {
+	let doTime = prog.session.IsTimings()
+	let t0 = if doTime { time.NowNanos() } else { 0 }
+	let funcs = prog.funcs
+	let nF = funcs.Len()
+	let workOrder: List[I64] = []
+	let workKeys: List[I64] = []
+	var fi = 0
+	for fi < nF {
+		let fn = funcs[fi]
+		var instCount: I64 = 1
+		if WasmShouldEmitFunc(em, fn) {
+			for blk in fn.blocks {
+				instCount += blk.insts.Len() + 1
+			}
+			workOrder.Push(fi)
+		}
+		workKeys.Push(0 - instCount)
+		fi += 1
+	}
+
+	let nWorkers = natcore.NatBackendWorkers(12)
+	if nWorkers <= 1 || workOrder.Len() < 8 {
+		for idx in workOrder {
+			let fn = funcs[idx]
+			let fbody = em.EmitIrFuncBody(fn)
+			em.SetDefinedBody(fn.name, fbody)
+		}
+		if doTime {
+			let tEnd = time.NowNanos()
+			Println("[timing:wasm-funcs] funcs=" + workOrder.Len().ToString() + " workers=1 emit=" +
+				((tEnd - t0) / 1000000).ToString() + "ms")
+		}
+		return
+	}
+
+	WasmPreInternIndirectTypes(var em, prog)
+	let tPre = if doTime { time.NowNanos() } else { 0 }
+
+	// Sort by descending IR instruction count and snake-distribute across workers to eliminate tail latency
+	natcore.NatSortIndicesByKey(workOrder, workKeys)
+	let effWorkers = if workOrder.Len() < nWorkers {
+		workOrder.Len()
+	} else {
+		nWorkers
+	}
+	let workerBuckets: List[List[I64]] = []
+	var w = 0
+	for w < effWorkers {
+		workerBuckets.Push([])
+		w += 1
+	}
+	var wi = 0
+	for wi < workOrder.Len() {
+		let band = wi / effWorkers
+		let rem = wi % effWorkers
+		let targetW = if (band & 1) == 0 {
+			rem
+		} else {
+			effWorkers - 1 - rem
+		}
+		workerBuckets[targetW].Push(workOrder[wi])
+		wi += 1
+	}
+
+	let bodies: List[?^natcore.WasmBuf] = List[?^natcore.WasmBuf].WithCapacity(nF)
+	let errShards: List[?^List[diag.Diagnostic]] = List[?^List[diag.Diagnostic]].WithCapacity(nF)
+	fi = 0
+	for fi < nF {
+		bodies.Push(.None)
+		errShards.Push(.None)
+		fi += 1
+	}
+
+	let roIsWasi = em.isWasi
+	let roTypes = em.types
+	let roTypeMap = em.typeMap
+	let roImports = em.imports
+	let roFuncs = em.funcs
+	let roFuncIdxBySym = em.funcIdxBySym
+	let roDataAddrs = em.dataAddrs
+	let roPanicSym = em.panicHandlerSym
+	let roPanicHasParam = em.panicHandlerHasParam
+	let roHotMode = em.hotUpdateMode
+	let roHotFuncIds = em.hotFuncIds
+	let roHotPatchAddr = em.hotPatchTableAddr
+	let roStartFuncIdx = em.startFuncIdx
+	let roHasFullRuntime = em.hasFullRuntime
+	let roHasRecover = em.hasRecover
+	let roRecoverTagTypeIdx = em.recoverTagTypeIdx
+	let roDeferFrameHeadAddr = em.deferFrameHeadAddr
+
+	let tasks: List[Task[I64]] = []
+	w = 0
+	for w < effWorkers {
+		let myList = workerBuckets[w]
+		let tk = spawn {
+			var sh = WasmEmitter{
+				isWasi: roIsWasi
+				types: roTypes
+				typeMap: roTypeMap
+				imports: roImports
+				funcs: roFuncs
+				funcIdxBySym: roFuncIdxBySym
+				data: natcore.WasmBuf.New()
+				dataAddrs: roDataAddrs
+				strLitAddrs: [:]
+				errors: []
+				prog: prog
+				panicHandlerSym: roPanicSym
+				panicHandlerHasParam: roPanicHasParam
+				hotUpdateMode: roHotMode
+				hotFuncIds: roHotFuncIds
+				hotPatchTableAddr: roHotPatchAddr
+				startFuncIdx: roStartFuncIdx
+				hasFullRuntime: roHasFullRuntime
+				hasRecover: roHasRecover
+				recoverTagTypeIdx: roRecoverTagTypeIdx
+				deferFrameHeadAddr: roDeferFrameHeadAddr
+				readOnlyTypes: true
+			}
+			for idx in myList {
+				let fbody = sh.EmitIrFuncBody(funcs[idx])
+				bodies[idx] = .Some(box fbody)
+				if sh.errors.Len() > 0 {
+					errShards[idx] = .Some(box sh.errors)
+					sh.errors = []
+				}
+			}
+			0
+		}
+		tasks.Push(tk)
+		w += 1
+	}
+	for tk in tasks {
+		_ = tk.Join()
+	}
+	let tEmit = if doTime { time.NowNanos() } else { 0 }
+
+	// Merge function bodies and diagnostics in exact deterministic prog.funcs order
+	fi = 0
+	for fi < nF {
+		if let .Some(bp) = bodies[fi] {
+			em.SetDefinedBody(funcs[fi].name, *bp)
+		}
+		if let .Some(ep) = errShards[fi] {
+			for e in *ep {
+				em.errors.Push(e)
+			}
+		}
+		fi += 1
+	}
+	if doTime {
+		let tMerge = time.NowNanos()
+		Println("[timing:wasm-funcs] funcs=" + workOrder.Len().ToString() + " workers=" +
+			effWorkers.ToString() + " pre=" + ((tPre - t0) / 1000000).ToString() + "ms" + " emit=" +
+			((tEmit - tPre) / 1000000).ToString() + "ms" + " merge=" +
+			((tMerge - tEmit) / 1000000).ToString() + "ms")
+	}
+}
