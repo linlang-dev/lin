@@ -1,0 +1,210 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
+
+import std.fs
+import std.process
+import std.testing
+
+@Test
+fun TestCliPgoEndToEnd(t: ^testing.Test) {
+	let tmpDir = t.TempDir()
+	let linExe = TestLinExe()
+	let srcPath = tmpDir + "/pgo_app.lin"
+	let src = """
+		trait Scorer {
+			fun Score(self, x: I64) -> I64
+		}
+
+		struct FastScorer {
+			bias: I64
+		}
+
+		def FastScorer: Scorer {
+			fun Score(self, x: I64) -> I64 {
+				x * 3 + self.bias
+			}
+		}
+
+		struct SlowScorer {
+			scale: I64
+		}
+
+		def SlowScorer: Scorer {
+			fun Score(self, x: I64) -> I64 {
+				x * self.scale - 1
+			}
+		}
+
+		fun MediumHotHelper(a: I64, b: I64) -> I64 {
+			var acc = a + b
+			if acc > 10 {
+				acc = acc * 3 - 5
+			} else {
+				acc = acc * 5 + 9
+			}
+			if (acc & 1) == 0 {
+				acc = (acc ^ 0x55) + a
+			} else {
+				acc = (acc ^ 0xAA) - b
+			}
+			if acc > 100 {
+				acc = acc - 41
+			} else {
+				acc = acc + 17
+			}
+			if (acc & 3) == 1 {
+				acc = acc * 7 + 11
+			} else {
+				acc = acc * 11 + 3
+			}
+			acc + (a ^ b)
+		}
+
+		@Inline(false)
+		fun RunHot(s: dyn Scorer, n: I64) -> I64 {
+			var acc = 0
+			var i = 0
+			for i < n {
+				acc += s.Score(i) + MediumHotHelper(i, acc & 63)
+				i += 1
+			}
+			acc
+		}
+
+		pub fun Main() -> I64 {
+			let fast: dyn Scorer = FastScorer{ bias: 7 } as dyn Scorer
+			let slow: dyn Scorer = SlowScorer{ scale: 5 } as dyn Scorer
+			let r1 = RunHot(fast, 40)
+			let r2 = RunHot(slow, 10)
+			Println("PGO_OK:" + r1.ToString() + ":" + r2.ToString())
+			0
+		}
+		"""
+	t.Assert(match fs.WriteText(srcPath, src) {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+
+	// 1. Baseline build & run (without PGO) to get ground-truth checksum
+	let baseBin = if BuildTarget.OS == .Windows {
+		tmpDir + "/pgo_base.exe"
+	} else {
+		tmpDir + "/pgo_base"
+	}
+	var cBase = process.Command.New(linExe)
+	cBase.Arg("build")
+	cBase.Arg("--no-cache")
+	cBase.Arg("--opt")
+	cBase.Arg("speed")
+	cBase.Arg(srcPath)
+	cBase.Arg("-o")
+	cBase.Arg(baseBin)
+	let rBase = t.AssertOk(cBase.Output())
+	t.Equal(rBase.status, 0, "baseline build failed: " + rBase.stdout + rBase.stderr)
+	let runBase = t.AssertOk(process.Command.New(baseBin).Output())
+	t.Equal(runBase.status, 0, "baseline run failed")
+	let expectedOut = runBase.stdout.Trim()
+	t.Assert(expectedOut.StartsWith("PGO_OK:"), "unexpected baseline output: " + expectedOut)
+
+	// 2. Generate real .pb.gz CPU profile via `lin profile convert`
+	let foldedPath = tmpDir + "/cpu.folded"
+	let foldedData = """
+		lin_cpu;Main;RunHot;FastScorer.Score 80
+		lin_cpu;Main;RunHot;MediumHotHelper 60
+		lin_cpu;Main;RunHot;SlowScorer.Score 2
+
+		"""
+	t.Assert(match fs.WriteText(foldedPath, foldedData) {
+		.Ok(_) => true
+		.Err(_) => false
+	})
+	let pprofGzPath = tmpDir + "/cpu.pb.gz"
+	var cConv = process.Command.New(linExe)
+	cConv.Arg("profile")
+	cConv.Arg("convert")
+	cConv.Arg(foldedPath)
+	cConv.Arg("--kind")
+	cConv.Arg("cpu")
+	cConv.Arg("-o")
+	cConv.Arg(pprofGzPath)
+	let rConv = t.AssertOk(cConv.Output())
+	t.Equal(rConv.status, 0, "lin profile convert failed: " + rConv.stdout + rConv.stderr)
+
+	// 3. Build with `--opt speed --pgo cpu.pb.gz --inline-report` and verify exact output
+	//    (tests BOTH FastScorer speculated fast path AND SlowScorer dynamic fallback!)
+	let pgoBin = if BuildTarget.OS == .Windows {
+		tmpDir + "/pgo_opt.exe"
+	} else {
+		tmpDir + "/pgo_opt"
+	}
+	var cPgo = process.Command.New(linExe)
+	cPgo.Arg("build")
+	cPgo.Arg("--no-cache")
+	cPgo.Arg("--opt")
+	cPgo.Arg("speed")
+	cPgo.Arg("--pgo")
+	cPgo.Arg(pprofGzPath)
+	cPgo.Arg("--inline-report")
+	cPgo.Arg(srcPath)
+	cPgo.Arg("-o")
+	cPgo.Arg(pgoBin)
+	let rPgo = t.AssertOk(cPgo.Output())
+	t.Equal(rPgo.status, 0, "PGO build failed: " + rPgo.stdout + rPgo.stderr)
+	let combinedLog = rPgo.stdout + "\n" + rPgo.stderr
+	t.Assert(
+		combinedLog.Contains("pgo_edge="),
+		"expected --inline-report to show pgo_edge= for hot callee, got:\n" + combinedLog,
+	)
+
+	let runPgo = t.AssertOk(process.Command.New(pgoBin).Output())
+	t.Equal(runPgo.status, 0, "PGO binary run failed: " + runPgo.stderr)
+	t.Equal(
+		runPgo.stdout.Trim(),
+		expectedOut,
+		"PGO binary output diverged from baseline (fast path or slow fallback bug)",
+	)
+
+	// 4. Also verify real `lin profile --format pprof` output feeds cleanly into `lin build --pgo`
+	let livePprof = tmpDir + "/live.pb.gz"
+	var cProf = process.Command.New(linExe)
+	cProf.Arg("profile")
+	cProf.Arg(srcPath)
+	cProf.Arg("--format")
+	cProf.Arg("pprof")
+	cProf.Arg("-o")
+	cProf.Arg(livePprof)
+	let rProf = t.AssertOk(cProf.Output())
+	t.Equal(rProf.status, 0, "lin profile --format pprof failed: " + rProf.stdout + rProf.stderr)
+
+	let liveBin = if BuildTarget.OS == .Windows {
+		tmpDir + "/pgo_live.exe"
+	} else {
+		tmpDir + "/pgo_live"
+	}
+	var cLive = process.Command.New(linExe)
+	cLive.Arg("build")
+	cLive.Arg("--no-cache")
+	cLive.Arg("--opt=speed")
+	cLive.Arg("--pgo=" + livePprof)
+	cLive.Arg(srcPath)
+	cLive.Arg("-o")
+	cLive.Arg(liveBin)
+	let rLive = t.AssertOk(cLive.Output())
+	t.Equal(rLive.status, 0, "build with live lin profile .pb.gz failed: " + rLive.stdout + rLive.stderr)
+	let runLive = t.AssertOk(process.Command.New(liveBin).Output())
+	t.Equal(runLive.status, 0, "live PGO binary run failed")
+	t.Equal(runLive.stdout.Trim(), expectedOut, "live PGO binary output diverged")
+
+	// 5. Missing --pgo profile file must fail cleanly with diagnostic message
+	var cBad = process.Command.New(linExe)
+	cBad.Arg("build")
+	cBad.Arg("--no-cache")
+	cBad.Arg("--pgo")
+	cBad.Arg(tmpDir + "/does_not_exist.pb.gz")
+	cBad.Arg(srcPath)
+	cBad.Arg("-o")
+	cBad.Arg(tmpDir + "/bad.exe")
+	let rBad = t.AssertOk(cBad.Output())
+	t.Assert(rBad.status != 0, "missing --pgo file must return non-zero status")
+	let badMsg = rBad.stdout + "\n" + rBad.stderr
+	t.Assert(badMsg.Contains("pgo:"), "expected pgo: error message for missing profile, got: " + badMsg)
+}

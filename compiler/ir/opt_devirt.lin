@@ -377,3 +377,299 @@ fun DevirtualizeLocalClosures(prog: ^IrProgram) -> List[^IrFunc] {
 	}
 	changedFuncs
 }
+
+/// PGO-guided speculative devirtualization for hot `CallDyn` sites:
+/// When the profile shows a single concrete vtable method accounts for >= 50% of calls at a hot
+/// `CallDyn` site, emits a guarded `DynDowncast` fast path (`CallDirect`) with a `CallDyn` fallback,
+/// enabling the subsequent inlining pass to inline the hot concrete method directly.
+fun SpeculativeDevirtualizeHotDynCalls(prog: ^IrProgram) -> List[^IrFunc] {
+	let changedFuncs: List[^IrFunc] = []
+	let prof = match prog.session.pgoProfile {
+		.Some(p) => p
+		.None => return changedFuncs
+	}
+	if prof.totalSamples <= 0 || prog.vtables.Len() == 0 {
+		return changedFuncs
+	}
+	for fn in prog.funcs {
+		if !fn.isBodyLowered || fn.blocks.Len() == 0 || fn.hasDefer || IrPgoIsColdFunc(prof, fn) {
+			continue
+		}
+		var hasDyn = false
+		for blk in fn.blocks {
+			for inst in blk.insts {
+				match inst {
+					.CallDyn(_, _, _, _, _, _) => {
+						hasDyn = true
+						break
+					}
+					_ => {}
+				}
+			}
+			if hasDyn {
+				break
+			}
+		}
+		if !hasDyn {
+			continue
+		}
+		let callerIsHot = IrPgoIsHotFunc(prof, fn)
+		let ptrSz = IrFuncPtrSize(fn)
+		var fnChanged = false
+		var specCount = 0
+		var bi = 0
+		for bi < fn.blocks.Len() && specCount < 4 {
+			let blk = fn.blocks[bi]
+			var hitIdx = -1
+			var hitCd = -1
+			var hitDv = -1
+			var hitSlot = -1
+			var hitArgs: List[I64] = []
+			var hitRk: IrValKind = .Void
+			var hitRsz = 0
+			var hitTypeId = ""
+			var hitMethod = ""
+
+			var ii = 0
+			for ii < blk.insts.Len() {
+				match blk.insts[ii] {
+					.CallDyn(cd, dv, slotIdx, args, rk, rsz) => {
+						if dv >= 0 && dv < fn.vregs.Len() {
+							let rawT = fn.vregs[dv].linType
+							let traitName = if rawT.StartsWith("dyn ") {
+								rawT.Slice(4, rawT.Len())
+							} else {
+								rawT
+							}
+							var bestW: I64 = 0
+							var sumW: I64 = 0
+							var bestTypeId = ""
+							var bestSym = ""
+							for vt in prog.vtables {
+								if vt.typeIdHex == "" || slotIdx < 0 || slotIdx >= vt.methodSyms.Len() {
+									continue
+								}
+								let mSym = vt.methodSyms[slotIdx]
+								if mSym == "" || !prog.funcByName.Has(mSym) {
+									continue
+								}
+								let traitOk = traitName == "" || vt.traitName == traitName ||
+									vt.traitName.EndsWith("." + traitName) ||
+									traitName.EndsWith("." + vt.traitName)
+								if !traitOk {
+									continue
+								}
+								let mFn = prog.funcs[prog.funcByName.GetOr(mSym, 0)]
+								if mFn.params.Len() != args.Len() + 1 {
+									continue
+								}
+								let p0Ok = match mFn.params[0].kind {
+									.Ptr | .Ref => true
+									_ => false
+								}
+								if !p0Ok {
+									continue
+								}
+								var w = IrPgoEdgeWeight(prof, fn, mFn)
+								if w == 0 && callerIsHot {
+									w = IrPgoFuncCumWeight(prof, mFn)
+								}
+								// If `mSym` is a vtable value-receiver thunk (`__lin_vt_...`), also consult the
+								// underlying concrete method it delegates to (which carries real CPU samples).
+								if mSym.StartsWith("__lin_vt_") {
+									var targetSym = ""
+									for mblk in mFn.blocks {
+										for minst in mblk.insts {
+											match minst {
+												.CallDirect(_, cs, _, _, _) => {
+													targetSym = cs
+													break
+												}
+												_ => {}
+											}
+										}
+										if targetSym != "" {
+											break
+										}
+									}
+									if targetSym != "" && prog.funcByName.Has(targetSym) {
+										let realFn = prog.funcs[prog.funcByName.GetOr(targetSym, 0)]
+										let ew2 = IrPgoEdgeWeight(prof, fn, realFn)
+										if ew2 > w {
+											w = ew2
+										}
+										let ew3 = IrPgoEdgeWeight(prof, mFn, realFn)
+										if ew3 > w {
+											w = ew3
+										}
+										if w == 0 && callerIsHot {
+											let cw2 = IrPgoFuncCumWeight(prof, realFn)
+											if cw2 > w {
+												w = cw2
+											}
+										}
+									}
+								}
+								if w > 0 {
+									sumW += w
+									if w > bestW {
+										bestW = w
+										bestTypeId = vt.typeIdHex
+										bestSym = mSym
+									}
+								}
+							}
+							if bestW >= prof.hotThreshold && bestW * 2 >= sumW && bestSym != "" {
+								hitIdx = ii
+								hitCd = cd
+								hitDv = dv
+								hitSlot = slotIdx
+								hitArgs = args
+								hitRk = rk
+								hitRsz = rsz
+								hitTypeId = bestTypeId
+								hitMethod = bestSym
+								break
+							}
+						}
+					}
+					_ => {}
+				}
+				ii += 1
+			}
+			if hitIdx < 0 {
+				bi += 1
+				continue
+			}
+
+			// Split `blk` in-place into [prefix(bi), fastBlk(bi+1), slowBlk(bi+2), contBlk(bi+3)]
+			let preInsts: List[IrInst] = []
+			let postInsts: List[IrInst] = []
+			var k = 0
+			for k < hitIdx {
+				preInsts.Push(blk.insts[k])
+				k += 1
+			}
+			k = hitIdx + 1
+			for k < blk.insts.Len() {
+				postInsts.Push(blk.insts[k])
+				k += 1
+			}
+			let origTerm = blk.term
+			let origTerminated = blk.terminated
+
+			let hitMFn = prog.funcs[prog.funcByName.GetOr(hitMethod, 0)]
+			let dpKind = hitMFn.params[0].kind
+			let dpLinType = if hitMFn.params[0].linType != "" {
+				hitMFn.params[0].linType
+			} else {
+				"*CVoid"
+			}
+			let dpV = IrLoopNewVReg(fn, dpKind, dpLinType, ptrSz)
+			let nullV = IrLoopNewVReg(fn, dpKind, dpLinType, ptrSz)
+			let isHitV = IrLoopNewVReg(fn, .Bool, "Bool", 1)
+			preInsts.Push(.DynDowncast(dpV, hitDv, hitTypeId, dpKind, ptrSz))
+			preInsts.Push(.ConstNull(nullV, dpKind))
+			preInsts.Push(.Cmp(isHitV, "!=", dpV, nullV, dpKind))
+
+			let delta = 3
+			for eb in fn.blocks {
+				eb.term = match eb.term {
+					.Unset => .Unset
+					.Br(t) => IrTerm.Br(if t > bi { t + delta } else { t })
+					.CondBr(c, tb, fb) => IrTerm.CondBr(
+						c,
+						if tb > bi { tb + delta } else { tb },
+						if fb > bi { fb + delta } else { fb },
+					)
+					.Switch(v, vals, cbs, db) => {
+						let ncbs: List[I64] = []
+						for t in cbs {
+							ncbs.Push(if t > bi { t + delta } else { t })
+						}
+						IrTerm.Switch(v, vals, ncbs, if db > bi { db + delta } else { db })
+					}
+					.Ret(hr, rv) => IrTerm.Ret(hr, rv)
+					.Unreachable => .Unreachable
+				}
+			}
+			let shiftedOrigTerm: IrTerm = match origTerm {
+				.Unset => .Unset
+				.Br(t) => IrTerm.Br(if t > bi { t + delta } else { t })
+				.CondBr(c, tb, fb) => IrTerm.CondBr(
+					c,
+					if tb > bi { tb + delta } else { tb },
+					if fb > bi { fb + delta } else { fb },
+				)
+				.Switch(v, vals, cbs, db) => {
+					let ncbs: List[I64] = []
+					for t in cbs {
+						ncbs.Push(if t > bi { t + delta } else { t })
+					}
+					IrTerm.Switch(v, vals, ncbs, if db > bi { db + delta } else { db })
+				}
+				.Ret(hr, rv) => IrTerm.Ret(hr, rv)
+				.Unreachable => .Unreachable
+			}
+
+			let fastId = bi + 1
+			let slowId = bi + 2
+			let contId = bi + 3
+			let fastArgs: List[I64] = [dpV]
+			for a in hitArgs {
+				fastArgs.Push(a)
+			}
+			let fastBlk = box IrBlock{
+				id: fastId
+				label: "pgo_devirt_fast_" + fastId.ToString()
+				insts: [.CallDirect(hitCd, hitMethod, fastArgs, hitRk, hitRsz)]
+				term: .Br(contId)
+				terminated: true
+			}
+			let slowBlk = box IrBlock{
+				id: slowId
+				label: "pgo_devirt_slow_" + slowId.ToString()
+				insts: [.CallDyn(hitCd, hitDv, hitSlot, hitArgs, hitRk, hitRsz)]
+				term: .Br(contId)
+				terminated: true
+			}
+			let contBlk = box IrBlock{
+				id: contId
+				label: blk.label + "_pgo_cont_" + contId.ToString()
+				insts: postInsts
+				term: shiftedOrigTerm
+				terminated: origTerminated
+			}
+
+			let rebuilt: List[^IrBlock] = List[^IrBlock].WithCapacity(fn.blocks.Len() + delta)
+			var rbi = 0
+			for rbi <= bi {
+				rebuilt.Push(fn.blocks[rbi])
+				rbi += 1
+			}
+			rebuilt.Push(fastBlk)
+			rebuilt.Push(slowBlk)
+			rebuilt.Push(contBlk)
+			rbi = bi + 1
+			for rbi < fn.blocks.Len() {
+				let ob = fn.blocks[rbi]
+				ob.id = rbi + delta
+				rebuilt.Push(ob)
+				rbi += 1
+			}
+			fn.blocks = rebuilt
+			blk.insts = preInsts
+			blk.term = .CondBr(isHitV, fastId, slowId)
+			blk.terminated = true
+
+			fnChanged = true
+			specCount += 1
+			// Advance to contId so slowId's fallback CallDyn is never re-speculated
+			bi = contId
+		}
+		if fnChanged {
+			changedFuncs.Push(fn)
+		}
+	}
+	changedFuncs
+}
