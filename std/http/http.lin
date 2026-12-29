@@ -13,6 +13,9 @@ import std.tls
 
 const DEFAULT_MAX_HEADER_BYTES: I64 = 65536
 const DEFAULT_MAX_BODY_BYTES: I64 = 16777216
+const SERVER_OUT_BUF_INIT_CAP: I64 = 4096
+const SERVER_OUT_BUF_FLUSH_THRESHOLD: I64 = 16384
+const SERVER_OUT_BUF_MAX_RETAIN: I64 = 65536
 const I64_MAX: I64 = 9223372036854775807
 const TCHAR_LO: U64 = 0x03FF6CFA00000000u64
 const TCHAR_HI: U64 = 0x57FFFFFFC7FFFFFEu64
@@ -150,20 +153,30 @@ pub alias ServerOptions = ServerConfig
 
 // --- Validation & Parsing Helpers ---
 
+@NoGC
+@Inline
 fun AsciiLower(b: U8) -> U8 {
 	if b >= b'A' && b <= b'Z' { b + 32u8 } else { b }
 }
 
+@NoGC
 fun AsciiEqCI(a: String, b: String) -> Bool {
-	if a.Len() != b.Len() {
+	let n = a.Len()
+	if n != b.Len() {
 		return false
 	}
-	var i = 0
-	for i < a.Len() {
-		if AsciiLower(a.ByteAt(i)) != AsciiLower(b.ByteAt(i)) {
-			return false
+	fixed (a, b) {
+		unsafe {
+			let pa = a.AsPtr()
+			let pb = b.AsPtr()
+			var i: I64 = 0
+			for i < n {
+				if AsciiLower(pa[i]) != AsciiLower(pb[i]) {
+					return false
+				}
+				i += 1
+			}
 		}
-		i += 1
 	}
 	true
 }
@@ -226,6 +239,7 @@ fun IsValidToken(s: String) -> Bool {
 	true
 }
 
+@NoGC
 fun IsValidHeaderValue(s: String) -> Bool {
 	let n = s.Len()
 	var i = 0
@@ -244,30 +258,41 @@ fun IsValidHeaderValue(s: String) -> Bool {
 	true
 }
 
+@NoGC
 fun IsValidRequestTarget(s: String) -> Bool {
 	let n = s.Len()
 	if n == 0 {
 		return false
 	}
-	var i = 0
-	for i < n {
-		let b = s.ByteAt(i)
-		if b <= 0x20u8 || b == 0x7Fu8 {
-			return false
+	fixed (s) {
+		unsafe {
+			let p = s.AsPtr()
+			var i = 0
+			for i < n {
+				let b = p[i]
+				if b <= 0x20u8 || b == 0x7Fu8 {
+					return false
+				}
+				i += 1
+			}
 		}
-		i += 1
 	}
 	true
 }
 
 fun TrimOws(s: String) -> String {
-	var a = 0
+	var a: I64 = 0
 	var b = s.Len()
-	for a < b && (s.ByteAt(a) == b' ' || s.ByteAt(a) == b'\t') {
-		a += 1
-	}
-	for b > a && (s.ByteAt(b - 1) == b' ' || s.ByteAt(b - 1) == b'\t') {
-		b -= 1
+	fixed (s) {
+		unsafe {
+			let p = s.AsPtr()
+			for a < b && (p[a] == b' ' || p[a] == b'\t') {
+				a += 1
+			}
+			for b > a && (p[b - 1] == b' ' || p[b - 1] == b'\t') {
+				b -= 1
+			}
+		}
 	}
 	s.Slice(a, b)
 }
@@ -388,28 +413,66 @@ fun MapSetHeaderCI(headers: Map[String, String], name: String, val: String) -> U
 	if !IsValidHeaderValue(val) {
 		return .Err(HttpError.New(.InvalidHeader, "http: invalid header value"))
 	}
-	let toRemove: List[String] = []
-	for k, _ in headers {
-		if AsciiEqCI(k, name) && k != name {
-			toRemove.Push(k)
+	let hLen = headers.Len()
+	if hLen > 0 && !(hLen == 1 && headers.Has(name)) {
+		var firstRemove = ""
+		var extraRemove: ?List[String] = .None
+		for k, _ in headers {
+			if k != name && AsciiEqCI(k, name) {
+				if firstRemove.Len() == 0 {
+					firstRemove = k
+				} else {
+					match extraRemove {
+						.Some(xs) => xs.Push(k)
+						.None => {
+							let xs: List[String] = [k]
+							extraRemove = .Some(xs)
+						}
+					}
+				}
+			}
 		}
-	}
-	for rk in toRemove {
-		_ = headers.Delete(rk)
+		if firstRemove.Len() > 0 {
+			_ = headers.Delete(firstRemove)
+		}
+		if let .Some(xs) = extraRemove {
+			for rk in xs {
+				_ = headers.Delete(rk)
+			}
+		}
 	}
 	headers.Set(name, val)
 	.Ok(.())
 }
 
 fun MapRemoveHeaderCI(headers: Map[String, String], name: String) {
-	let toRemove: List[String] = []
+	if headers.Len() == 0 {
+		return
+	}
+	var firstRemove = ""
+	var extraRemove: ?List[String] = .None
 	for k, _ in headers {
 		if AsciiEqCI(k, name) {
-			toRemove.Push(k)
+			if firstRemove.Len() == 0 {
+				firstRemove = k
+			} else {
+				match extraRemove {
+					.Some(xs) => xs.Push(k)
+					.None => {
+						let xs: List[String] = [k]
+						extraRemove = .Some(xs)
+					}
+				}
+			}
 		}
 	}
-	for rk in toRemove {
-		_ = headers.Delete(rk)
+	if firstRemove.Len() > 0 {
+		_ = headers.Delete(firstRemove)
+	}
+	if let .Some(xs) = extraRemove {
+		for rk in xs {
+			_ = headers.Delete(rk)
+		}
 	}
 }
 
@@ -636,6 +699,183 @@ def Response {
 		}
 		.Ok(sb.Build())
 	}
+
+	/// Appends HTTP/1.1 wire bytes of this response directly into `out` in a single header scan,
+	/// rolling back `out` to its prior length on validation error and returning the effective Keep-Alive decision.
+	fun AppendWireBytesWithConn(self, out: List[U8], includeBody: Bool, wantKeepAlive: Bool) -> Bool ! HttpError {
+		if self.status < 100 || self.status > 599 {
+			return .Err(HttpError.New(.InvalidStatusLine, "http: invalid status code"))
+		}
+		let noBodyStatus = self.status == 204 || self.status == 304 || (self.status >= 100 && self.status < 200)
+		let bodyLen = self.body.Len()
+		let bodyCap = if includeBody && !noBodyStatus {
+			bodyLen
+		} else {
+			0
+		}
+		let isFast200 = self.status == 200 && self.statusText == "OK"
+		let isFast204 = !isFast200 && self.status == 204 && self.statusText == "No Content"
+		let isFast404 = !isFast200 && !isFast204 && self.status == 404 && self.statusText == "Not Found"
+		let isFast500 = !isFast200 && !isFast204 && !isFast404 && self.status == 500 &&
+			self.statusText == "Internal Server Error"
+		if !isFast200 && !isFast204 && !isFast404 && !isFast500 && !IsValidHeaderValue(self.statusText) {
+			return .Err(HttpError.New(.InvalidStatusLine, "http: invalid reason phrase"))
+		}
+
+		let startLen = out.Len()
+		let hdrCnt = self.headers.Len()
+		let statusLineEst = if isFast200 {
+			17
+		} else if isFast204 {
+			25
+		} else if isFast404 {
+			24
+		} else if isFast500 {
+			36
+		} else {
+			16 + self.statusText.Len()
+		}
+		let initNeed = statusLineEst + hdrCnt * 64 + 80 + bodyCap
+		var cap = EnsureOutCap(out, startLen, out.Cap(), initNeed)
+		var pos = startLen
+
+		fixed (out) {
+			unsafe {
+				let p = out.AsPtr()
+				if isFast200 {
+					pos = WriteStrToPtr(p, pos, "HTTP/1.1 200 OK\r\n")
+				} else if isFast204 {
+					pos = WriteStrToPtr(p, pos, "HTTP/1.1 204 No Content\r\n")
+				} else if isFast404 {
+					pos = WriteStrToPtr(p, pos, "HTTP/1.1 404 Not Found\r\n")
+				} else if isFast500 {
+					pos = WriteStrToPtr(p, pos, "HTTP/1.1 500 Internal Server Error\r\n")
+				} else {
+					pos = WriteStrToPtr(p, pos, "HTTP/1.1 ")
+					pos = WriteI64ToPtr(p, pos, self.status)
+					p[pos] = b' '
+					pos += 1
+					pos = WriteStrToPtr(p, pos, self.statusText)
+					p[pos] = b'\r'
+					p[pos + 1] = b'\n'
+					pos += 2
+				}
+			}
+		}
+
+		var hasCL = false
+		var hasTE = false
+		var hasConn = false
+		var connClose = false
+		if hdrCnt > 0 {
+			for k, v in self.headers {
+				if k == "Content-Type" {
+					if v != "text/plain; charset=utf-8" &&
+							v != "application/json; charset=utf-8" && !IsValidHeaderValue(v) {
+						if out.Len() != startLen {
+							unsafe {
+								out.SetLen(startLen)
+							}
+						}
+						return .Err(HttpError.New(.InvalidHeader, "http: invalid header value for: " + k))
+					}
+				} else {
+					if !IsValidToken(k) {
+						if out.Len() != startLen {
+							unsafe {
+								out.SetLen(startLen)
+							}
+						}
+						return .Err(HttpError.New(.InvalidHeader, "http: invalid header name: " + k))
+					}
+					if !IsValidHeaderValue(v) {
+						if out.Len() != startLen {
+							unsafe {
+								out.SetLen(startLen)
+							}
+						}
+						return .Err(HttpError.New(.InvalidHeader, "http: invalid header value for: " + k))
+					}
+					let kLen = k.Len()
+					if kLen == 14 && AsciiEqCI(k, "Content-Length") {
+						hasCL = true
+					} else if kLen == 17 && AsciiEqCI(k, "Transfer-Encoding") {
+						hasTE = true
+					} else if kLen == 10 && AsciiEqCI(k, "Connection") {
+						hasConn = true
+						if AsciiEqCI(v, "close") {
+							connClose = true
+						}
+					}
+				}
+				let lineNeed = k.Len() + v.Len() + 4
+				cap = EnsureOutCap(out, pos, cap, lineNeed)
+				fixed (out, k, v) {
+					unsafe {
+						let p = out.AsPtr()
+						pos = WriteStrToPtr(p, pos, k)
+						p[pos] = b':'
+						p[pos + 1] = b' '
+						pos += 2
+						pos = WriteStrToPtr(p, pos, v)
+						p[pos] = b'\r'
+						p[pos + 1] = b'\n'
+						pos += 2
+					}
+				}
+			}
+		}
+
+		let keepAlive = wantKeepAlive && !connClose
+		let tailNeed = 80 + bodyCap
+		cap = EnsureOutCap(out, pos, cap, tailNeed)
+		_ = cap
+		fixed (out, self.body) {
+			unsafe {
+				let p = out.AsPtr()
+				if !noBodyStatus && !hasCL && !hasTE {
+					pos = WriteStrToPtr(p, pos, "Content-Length: ")
+					pos = WriteI64ToPtr(p, pos, bodyLen)
+					p[pos] = b'\r'
+					p[pos + 1] = b'\n'
+					pos += 2
+				}
+				if !hasConn {
+					if keepAlive {
+						pos = WriteStrToPtr(p, pos, "Connection: keep-alive\r\n")
+					} else {
+						pos = WriteStrToPtr(p, pos, "Connection: close\r\n")
+					}
+				}
+				p[pos] = b'\r'
+				p[pos + 1] = b'\n'
+				pos += 2
+				if includeBody && !noBodyStatus && bodyLen > 0 {
+					pos = WriteStrToPtr(p, pos, self.body)
+				}
+				out.SetLen(pos)
+			}
+		}
+		.Ok(keepAlive)
+	}
+
+	/// Appends HTTP/1.1 wire bytes of this response directly into `out`, rolling back `out` on error.
+	fun AppendWireBytes(self, out: List[U8], includeBody: Bool, keepAlive: Bool) -> Unit ! HttpError {
+		_ = try self.AppendWireBytesWithConn(out, includeBody, keepAlive)
+		.Ok(.())
+	}
+}
+
+@Inline
+fun EnsureOutCap(out: List[U8], pos: I64, cap: I64, need: I64) -> I64 {
+	if pos + need <= cap {
+		return cap
+	}
+	unsafe {
+		out.SetLen(pos)
+	}
+	out.Reserve(need)
+	out.Cap()
 }
 
 @NoGC
@@ -687,159 +927,11 @@ fun WriteStrToPtr(dst: *U8, pos: I64, s: String) -> I64 {
 	pos + n
 }
 
-/// Validates and serializes `resp` directly into a reusable byte buffer in a single header scan,
-/// writing directly into `out`'s backing buffer with zero intermediate allocations.
+/// Validates and serializes `resp` into a reusable byte buffer (clearing `out` first),
+/// returning the effective Keep-Alive decision with zero intermediate allocations.
 fun FormatResponseIntoBuf(resp: Response, out: List[U8], includeBody: Bool, wantKeepAlive: Bool) -> Bool ! HttpError {
-	if resp.status < 100 || resp.status > 599 {
-		return .Err(HttpError.New(.InvalidStatusLine, "http: invalid status code"))
-	}
-	let noBodyStatus = resp.status == 204 || resp.status == 304 || (resp.status >= 100 && resp.status < 200)
-	let bodyLen = resp.body.Len()
-	let bodyCap = if includeBody && !noBodyStatus {
-		bodyLen
-	} else {
-		0
-	}
-	let isFast200 = resp.status == 200 && resp.statusText == "OK"
-	let isFast204 = !isFast200 && resp.status == 204 && resp.statusText == "No Content"
-	let isFast404 = !isFast200 && !isFast204 && resp.status == 404 && resp.statusText == "Not Found"
-	let isFast500 = !isFast200 && !isFast204 && !isFast404 && resp.status == 500 &&
-		resp.statusText == "Internal Server Error"
-	if !isFast200 && !isFast204 && !isFast404 && !isFast500 && !IsValidHeaderValue(resp.statusText) {
-		return .Err(HttpError.New(.InvalidStatusLine, "http: invalid reason phrase"))
-	}
-
-	let hdrCnt = resp.headers.Len()
-	let statusLineEst = if isFast200 {
-		17
-	} else if isFast204 {
-		25
-	} else if isFast404 {
-		24
-	} else if isFast500 {
-		36
-	} else {
-		16 + resp.statusText.Len()
-	}
 	out.Clear()
-	let initNeed = statusLineEst + hdrCnt * 64 + 80 + bodyCap
-	if out.Cap() < initNeed {
-		out.Reserve(initNeed)
-	}
-	var cap = out.Cap()
-	var pos: I64 = 0
-
-	fixed (out) {
-		unsafe {
-			let p = out.AsPtr()
-			if isFast200 {
-				pos = WriteStrToPtr(p, pos, "HTTP/1.1 200 OK\r\n")
-			} else if isFast204 {
-				pos = WriteStrToPtr(p, pos, "HTTP/1.1 204 No Content\r\n")
-			} else if isFast404 {
-				pos = WriteStrToPtr(p, pos, "HTTP/1.1 404 Not Found\r\n")
-			} else if isFast500 {
-				pos = WriteStrToPtr(p, pos, "HTTP/1.1 500 Internal Server Error\r\n")
-			} else {
-				pos = WriteStrToPtr(p, pos, "HTTP/1.1 ")
-				pos = WriteI64ToPtr(p, pos, resp.status)
-				p[pos] = b' '
-				pos += 1
-				fixed (resp.statusText) {
-					pos = WriteStrToPtr(p, pos, resp.statusText)
-				}
-				p[pos] = b'\r'
-				p[pos + 1] = b'\n'
-				pos += 2
-			}
-		}
-	}
-
-	var hasCL = false
-	var hasTE = false
-	var hasConn = false
-	var connClose = false
-	if hdrCnt > 0 {
-		for k, v in resp.headers {
-			if k == "Content-Type" {
-				if v != "text/plain; charset=utf-8" &&
-						v != "application/json; charset=utf-8" && !IsValidHeaderValue(v) {
-					return .Err(HttpError.New(.InvalidHeader, "http: invalid header value for: " + k))
-				}
-			} else {
-				if !IsValidToken(k) {
-					return .Err(HttpError.New(.InvalidHeader, "http: invalid header name: " + k))
-				}
-				if !IsValidHeaderValue(v) {
-					return .Err(HttpError.New(.InvalidHeader, "http: invalid header value for: " + k))
-				}
-				let kLen = k.Len()
-				if kLen == 14 && AsciiEqCI(k, "Content-Length") {
-					hasCL = true
-				} else if kLen == 17 && AsciiEqCI(k, "Transfer-Encoding") {
-					hasTE = true
-				} else if kLen == 10 && AsciiEqCI(k, "Connection") {
-					hasConn = true
-					if AsciiEqCI(v, "close") {
-						connClose = true
-					}
-				}
-			}
-			let lineNeed = k.Len() + v.Len() + 4
-			if pos + lineNeed > cap {
-				unsafe out.SetLen(pos)
-				out.Reserve(lineNeed + 128)
-				cap = out.Cap()
-			}
-			fixed (out, k, v) {
-				unsafe {
-					let p = out.AsPtr()
-					pos = WriteStrToPtr(p, pos, k)
-					p[pos] = b':'
-					p[pos + 1] = b' '
-					pos += 2
-					pos = WriteStrToPtr(p, pos, v)
-					p[pos] = b'\r'
-					p[pos + 1] = b'\n'
-					pos += 2
-				}
-			}
-		}
-	}
-
-	let keepAlive = wantKeepAlive && !connClose
-	let tailNeed = 80 + bodyCap
-	if pos + tailNeed > cap {
-		unsafe out.SetLen(pos)
-		out.Reserve(tailNeed)
-	}
-	fixed (out, resp.body) {
-		unsafe {
-			let p = out.AsPtr()
-			if !noBodyStatus && !hasCL && !hasTE {
-				pos = WriteStrToPtr(p, pos, "Content-Length: ")
-				pos = WriteI64ToPtr(p, pos, bodyLen)
-				p[pos] = b'\r'
-				p[pos + 1] = b'\n'
-				pos += 2
-			}
-			if !hasConn {
-				if keepAlive {
-					pos = WriteStrToPtr(p, pos, "Connection: keep-alive\r\n")
-				} else {
-					pos = WriteStrToPtr(p, pos, "Connection: close\r\n")
-				}
-			}
-			p[pos] = b'\r'
-			p[pos + 1] = b'\n'
-			pos += 2
-			if includeBody && !noBodyStatus && bodyLen > 0 {
-				pos = WriteStrToPtr(p, pos, resp.body)
-			}
-			out.SetLen(pos)
-		}
-	}
-	.Ok(keepAlive)
+	resp.AppendWireBytesWithConn(out, includeBody, wantKeepAlive)
 }
 
 // --- URL Parsing ---
@@ -1026,6 +1118,7 @@ struct FramingHeaderInfo {
 	contentLength: I64
 	isChunked: Bool
 	keepAlive: Bool
+	hasConnHeader: Bool
 }
 
 @When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64) {
@@ -1304,6 +1397,52 @@ fun ReadExactBytesFromBufReader[R](
 	.Ok(.())
 }
 
+fun ReadExactStringFromBufReader[R](
+	var br: io.BufReader[R],
+	count: I64,
+	eofKind: HttpErrorKind,
+) -> String ! HttpError where R: io.Reader {
+	if count <= 0 {
+		return .Ok("")
+	}
+	if br.Buffered() >= count {
+		let chunk = match br.FillBuf() {
+			.Ok(s) => s
+			.Err(e) => return .Err(HttpError.FromIo(e))
+		}
+		let res = String.FromBytes(chunk[0..count])
+		br.Consume(count)
+		return .Ok(res)
+	}
+	if count <= 65536 {
+		let sb = StringBuilder.WithCapacity(count)
+		var rem = count
+		for rem > 0 {
+			let chunk = match br.FillBuf() {
+				.Ok(s) => s
+				.Err(e) => {
+					if e.kind == .Interrupted {
+						continue
+					}
+					return .Err(HttpError.FromIo(e))
+				}
+			}
+			let avail = chunk.Len()
+			if avail == 0 {
+				return .Err(HttpError.New(eofKind, "http: unexpected EOF in body"))
+			}
+			let take = if avail < rem { avail } else { rem }
+			sb.AppendSlice(chunk[0..take])
+			br.Consume(take)
+			rem -= take
+		}
+		return .Ok(sb.Build())
+	}
+	let bodyBytes = List[U8].WithCapacity(65536)
+	try ReadExactBytesFromBufReader(var br, count, bodyBytes, eofKind)
+	.Ok(String.FromBytes(bodyBytes.AsSlice()))
+}
+
 @NoGC
 @Unsafe
 fun ScanAndValidateHeaderLinePtr(p: *U8, lineStart: I64, blockEnd: I64) -> struct(I64, U64, I64, I64, I64, I64) {
@@ -1373,7 +1512,7 @@ fun ParseHeadersFromBlock(
 	var pos = cr0 + 2
 
 	let headers: Map[String, String] = [:]
-	if reserveHdrs > 8 {
+	if reserveHdrs > 12 {
 		headers.Reserve(reserveHdrs)
 	}
 	var seenHdrBits: Array[U64, 4] = Array.Zero()
@@ -1382,6 +1521,7 @@ fun ParseHeadersFromBlock(
 	var hasTE = false
 	var isChunked = false
 	var connHeader = ""
+	var hasConnHeader = false
 
 	for pos < blockEnd {
 		let lineStart = pos
@@ -1445,6 +1585,7 @@ fun ParseHeadersFromBlock(
 		} else {
 			if kLen == 10 && AsciiEqCI(k, "Connection") {
 				connHeader = v
+				hasConnHeader = true
 			}
 			let mix = keyHash ^ (keyHash >> 17u64)
 			let b1 = (mix & 255u64) as I64
@@ -1477,6 +1618,7 @@ fun ParseHeadersFromBlock(
 		contentLength: clVal
 		isChunked: isChunked
 		keepAlive: ka
+		hasConnHeader: hasConnHeader
 	})
 }
 
@@ -1528,6 +1670,7 @@ fun ReadHeadersBlock[R](
 	var hasTE = false
 	var isChunked = false
 	var connHeader = ""
+	var hasConnHeader = false
 
 	for true {
 		let lineOpt = try ReadStrictCrlfLine(var br, budget, .HeaderTooLarge, .InvalidHeader, false)
@@ -1591,6 +1734,7 @@ fun ReadHeadersBlock[R](
 		} else {
 			if kLen == 10 && AsciiEqCI(k, "Connection") {
 				connHeader = v
+				hasConnHeader = true
 			}
 			let mix = keyHash ^ (keyHash >> 17u64)
 			let b1 = (mix & 255u64) as I64
@@ -1623,6 +1767,7 @@ fun ReadHeadersBlock[R](
 		contentLength: clVal
 		isChunked: isChunked
 		keepAlive: ka
+		hasConnHeader: hasConnHeader
 	}))
 }
 
@@ -1811,8 +1956,12 @@ fun ReadRequestFromBufReader[R](
 	let is11 = rl.2
 	var ka = head.keepAlive
 	if !is11 {
-		let conn = MapGetHeaderCI(head.headers, "Connection") ?? ""
-		ka = AsciiEqCI(conn, "keep-alive")
+		if head.hasConnHeader {
+			let conn = MapGetHeaderCI(head.headers, "Connection") ?? ""
+			ka = AsciiEqCI(conn, "keep-alive")
+		} else {
+			ka = false
+		}
 	}
 	let maxBody = if maxBodyBytes > 0 {
 		maxBodyBytes
@@ -1830,24 +1979,7 @@ fun ReadRequestFromBufReader[R](
 			return .Err(HttpError.New(.BodyTooLarge, "http: request body exceeds maximum size"))
 		}
 		if head.contentLength > 0 {
-			// Single-buffer fast path: slice body in ONE String.FromBytes without List[U8] copy.
-			let bodyPeek = match br.FillBuf() {
-				.Ok(s) => s
-				.Err(e) => return .Err(HttpError.FromIo(e))
-			}
-			if bodyPeek.Len() >= head.contentLength {
-				bodyStr = String.FromBytes(bodyPeek[0..head.contentLength])
-				br.Consume(head.contentLength)
-			} else {
-				let preCap = if head.contentLength < 65536 {
-					head.contentLength
-				} else {
-					65536
-				}
-				let bodyBytes = List[U8].WithCapacity(preCap)
-				try ReadExactBytesFromBufReader(var br, head.contentLength, bodyBytes, .Io)
-				bodyStr = String.FromBytes(bodyBytes.AsSlice())
-			}
+			bodyStr = try ReadExactStringFromBufReader(var br, head.contentLength, .Io)
 		}
 	}
 	.Ok(.Some(.(Request{
@@ -1893,14 +2025,7 @@ fun ReadResponseWithKeepAlive[R](
 				return .Err(HttpError.New(.BodyTooLarge, "http: response body exceeds maximum size"))
 			}
 			if head.contentLength > 0 {
-				let preCap = if head.contentLength < 65536 {
-					head.contentLength
-				} else {
-					65536
-				}
-				let bodyBytes = List[U8].WithCapacity(preCap)
-				try ReadExactBytesFromBufReader(var br, head.contentLength, bodyBytes, .Io)
-				bodyStr = String.FromBytes(bodyBytes.AsSlice())
+				bodyStr = try ReadExactStringFromBufReader(var br, head.contentLength, .Io)
 			}
 		} else if readUntilEofIfNoLen {
 			eofDelimited = true
@@ -2679,55 +2804,47 @@ fun AcceptServerHttpConn(var tcp: net.TcpStream, opts: ServerConfig) -> ?HttpCon
 	}
 }
 
-fun WriteFormattedResponse[W](
-	var dst: W,
-	resp: Response,
-	writeBuf: List[U8],
-	includeBody: Bool,
-	wantKeepAlive: Bool,
-) -> struct(Bool, Bool) where W: io.Writer {
-	let keepAlive = match FormatResponseIntoBuf(resp, writeBuf, includeBody, wantKeepAlive) {
-		.Ok(ka) => ka
-		.Err(_) => {
-			writeBuf.Clear()
-			writeBuf.AppendSlice("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".Bytes())
-			false
-		}
+fun FlushOutBuf[W](var dst: W, outBuf: List[U8]) -> Bool where W: io.Writer {
+	if outBuf.Len() == 0 {
+		return true
 	}
-	let wireSlice = writeBuf.AsSlice()
-	match dst.Write(wireSlice) {
+	let wireSlice = outBuf.AsSlice()
+	let ok = match dst.Write(wireSlice) {
 		.Ok(n) => {
 			if n == wireSlice.Len() {
-				return .(true, keepAlive)
-			}
-			if n <= 0 {
-				return .(false, false)
-			}
-			match io.WriteAll[W](var dst, wireSlice[n..wireSlice.Len()]) {
-				.Ok(_) => .(true, keepAlive)
-				.Err(_) => .(false, false)
+				true
+			} else if n <= 0 {
+				false
+			} else {
+				match io.WriteAll[W](var dst, wireSlice[n..wireSlice.Len()]) {
+					.Ok(_) => true
+					.Err(_) => false
+				}
 			}
 		}
 		.Err(e) => {
 			if e.kind == .Interrupted {
 				match io.WriteAll[W](var dst, wireSlice) {
-					.Ok(_) => .(true, keepAlive)
-					.Err(_) => .(false, false)
+					.Ok(_) => true
+					.Err(_) => false
 				}
 			} else {
-				.(false, false)
+				false
 			}
 		}
 	}
+	outBuf.Clear()
+	ok
 }
 
 fun ServeConnectionTcpLoop(
 	var tcp: net.TcpStream,
 	opts: ServerConfig,
 	handler: (Request) -> Response,
-	writeBuf: List[U8],
+	outBox: ^List[U8],
 ) {
 	var br = io.BufReader[net.TcpStream].New(tcp)
+	var outBuf = *outBox
 	let maxReqs = opts.maxKeepAliveRequests
 	var count = 0
 	for maxReqs <= 0 || count < maxReqs {
@@ -2736,35 +2853,54 @@ fun ServeConnectionTcpLoop(
 			.Err(e) => {
 				// Do not send 400 on read timeout or transport disconnect
 				if e.kind != .Io {
-					if let .Ok(_) = FormatResponseIntoBuf(ErrorStatusForFraming(e), writeBuf, true, false) {
-						_ = io.WriteAll[net.TcpStream](var tcp, writeBuf.AsSlice())
-					}
+					_ = ErrorStatusForFraming(e).AppendWireBytes(outBuf, true, false)
 				}
+				_ = FlushOutBuf[net.TcpStream](var tcp, outBuf)
 				return
 			}
 		}
 		let pair = match parsedOpt {
 			.Some(p) => p
-			.None => return // clean EOF before next request
+			.None => {
+				_ = FlushOutBuf[net.TcpStream](var tcp, outBuf)
+				return // clean EOF before next request
+			}
 		}
 		let req = pair.0
 		let wantKeepAlive = pair.1 && (maxReqs <= 0 || count + 1 < maxReqs)
 		let resp = handler(req)
-		let wr = WriteFormattedResponse[net.TcpStream](var tcp, resp, writeBuf, req.method != "HEAD", wantKeepAlive)
-		if !wr.0 || !wr.1 {
+		let keepAlive = match resp.AppendWireBytesWithConn(outBuf, req.method != "HEAD", wantKeepAlive) {
+			.Ok(ka) => ka
+			.Err(_) => {
+				outBuf.AppendSlice(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+				false
+			}
+		}
+		if !keepAlive || br.Buffered() == 0 || outBuf.Len() >= SERVER_OUT_BUF_FLUSH_THRESHOLD {
+			if !FlushOutBuf[net.TcpStream](var tcp, outBuf) {
+				return
+			}
+			if outBuf.Cap() > SERVER_OUT_BUF_MAX_RETAIN {
+				outBuf = List[U8].WithCapacity(SERVER_OUT_BUF_INIT_CAP)
+				*outBox = outBuf
+			}
+		}
+		if !keepAlive {
 			return
 		}
 		count += 1
 	}
+	_ = FlushOutBuf[net.TcpStream](var tcp, outBuf)
 }
 
 fun ServeConnectionHttpConnLoop(
 	var conn: HttpConn,
 	opts: ServerConfig,
 	handler: (Request) -> Response,
-	writeBuf: List[U8],
+	outBox: ^List[U8],
 ) {
 	var br = io.BufReader[HttpConn].New(conn)
+	var outBuf = *outBox
 	let maxReqs = opts.maxKeepAliveRequests
 	var count = 0
 	for maxReqs <= 0 || count < maxReqs {
@@ -2772,30 +2908,48 @@ fun ServeConnectionHttpConnLoop(
 			.Ok(r) => r
 			.Err(e) => {
 				if e.kind != .Io {
-					if let .Ok(_) = FormatResponseIntoBuf(ErrorStatusForFraming(e), writeBuf, true, false) {
-						_ = io.WriteAll[HttpConn](var conn, writeBuf.AsSlice())
-					}
+					_ = ErrorStatusForFraming(e).AppendWireBytes(outBuf, true, false)
 				}
+				_ = FlushOutBuf[HttpConn](var conn, outBuf)
 				return
 			}
 		}
 		let pair = match parsedOpt {
 			.Some(p) => p
-			.None => return
+			.None => {
+				_ = FlushOutBuf[HttpConn](var conn, outBuf)
+				return
+			}
 		}
 		let req = pair.0
 		let wantKeepAlive = pair.1 && (maxReqs <= 0 || count + 1 < maxReqs)
 		let resp = handler(req)
-		let wr = WriteFormattedResponse[HttpConn](var conn, resp, writeBuf, req.method != "HEAD", wantKeepAlive)
-		if !wr.0 || !wr.1 {
+		let keepAlive = match resp.AppendWireBytesWithConn(outBuf, req.method != "HEAD", wantKeepAlive) {
+			.Ok(ka) => ka
+			.Err(_) => {
+				outBuf.AppendSlice(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+				false
+			}
+		}
+		if !keepAlive || br.Buffered() == 0 || outBuf.Len() >= SERVER_OUT_BUF_FLUSH_THRESHOLD {
+			if !FlushOutBuf[HttpConn](var conn, outBuf) {
+				return
+			}
+			if outBuf.Cap() > SERVER_OUT_BUF_MAX_RETAIN {
+				outBuf = List[U8].WithCapacity(SERVER_OUT_BUF_INIT_CAP)
+				*outBox = outBuf
+			}
+		}
+		if !keepAlive {
 			return
 		}
 		count += 1
 	}
+	_ = FlushOutBuf[HttpConn](var conn, outBuf)
 }
 
 fun ServeConnection(var tcp: net.TcpStream, opts: ServerConfig, handler: (Request) -> Response) {
-	let writeBuf = List[U8].WithCapacity(512)
+	let outBox = box List[U8].WithCapacity(SERVER_OUT_BUF_INIT_CAP)
 	match opts.tlsConfig {
 		.None => {
 			tcp.SetReadTimeout(opts.readTimeout)
@@ -2806,13 +2960,13 @@ fun ServeConnection(var tcp: net.TcpStream, opts: ServerConfig, handler: (Reques
 			}
 			let res = recover {
 				var s = tcp
-				ServeConnectionTcpLoop(var s, opts, handler, writeBuf)
+				ServeConnectionTcpLoop(var s, opts, handler, outBox)
 			}
 			if let .Err(msg) = res {
+				let outBuf = *outBox
 				let errResp = Response.New(500, "Internal Server Error", "internal error: " + msg + "\n")
-				if let .Ok(_) = FormatResponseIntoBuf(errResp, writeBuf, true, false) {
-					_ = io.WriteAll[net.TcpStream](var tcp, writeBuf.AsSlice())
-				}
+				_ = errResp.AppendWireBytes(outBuf, true, false)
+				_ = FlushOutBuf[net.TcpStream](var tcp, outBuf)
 			}
 		}
 		.Some(_) => {
@@ -2825,13 +2979,13 @@ fun ServeConnection(var tcp: net.TcpStream, opts: ServerConfig, handler: (Reques
 			}
 			let res = recover {
 				var c = conn
-				ServeConnectionHttpConnLoop(var c, opts, handler, writeBuf)
+				ServeConnectionHttpConnLoop(var c, opts, handler, outBox)
 			}
 			if let .Err(msg) = res {
+				let outBuf = *outBox
 				let errResp = Response.New(500, "Internal Server Error", "internal error: " + msg + "\n")
-				if let .Ok(_) = FormatResponseIntoBuf(errResp, writeBuf, true, false) {
-					_ = io.WriteAll[HttpConn](var conn, writeBuf.AsSlice())
-				}
+				_ = errResp.AppendWireBytes(outBuf, true, false)
+				_ = FlushOutBuf[HttpConn](var conn, outBuf)
 			}
 		}
 	}

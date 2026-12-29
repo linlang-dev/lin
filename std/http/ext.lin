@@ -341,6 +341,18 @@ pub struct ResponseWriter {
 }
 
 def ResponseWriter {
+	fun FlushPending(var self) -> Unit ! HttpError {
+		if self.writeBuf.Len() > 0 {
+			let res = io.WriteAll[HttpConn](var self.conn, self.writeBuf.AsSlice())
+			self.writeBuf.Clear()
+			match res {
+				.Ok(_) => {}
+				.Err(e) => return .Err(HttpError.FromIo(e))
+			}
+		}
+		.Ok(.())
+	}
+
 	/// Writes an HTTP/1.1 status line and custom headers directly to the connection.
 	/// Suitable for streaming responses or `101 Switching Protocols` before calling `Hijack()`.
 	pub fun WriteHeader(var self, status: I64, reason: String, headers: Map[String, String]) -> Unit ! HttpError {
@@ -358,13 +370,10 @@ def ResponseWriter {
 		}
 
 		let out = self.writeBuf
-		out.Clear()
+		let startLen = out.Len()
 		let initNeed = 24 + reason.Len() + headers.Len() * 64
-		if out.Cap() < initNeed {
-			out.Reserve(initNeed)
-		}
-		var cap = out.Cap()
-		var pos: I64 = 0
+		var cap = EnsureOutCap(out, startLen, out.Cap(), initNeed)
+		var pos = startLen
 		fixed (out, reason) {
 			unsafe {
 				let p = out.AsPtr()
@@ -381,17 +390,23 @@ def ResponseWriter {
 		if headers.Len() > 0 {
 			for k, v in headers {
 				if !IsValidToken(k) {
+					if out.Len() != startLen {
+						unsafe {
+							out.SetLen(startLen)
+						}
+					}
 					return .Err(HttpError.New(.InvalidHeader, "http: invalid header name: " + k))
 				}
 				if !IsValidHeaderValue(v) {
+					if out.Len() != startLen {
+						unsafe {
+							out.SetLen(startLen)
+						}
+					}
 					return .Err(HttpError.New(.InvalidHeader, "http: invalid header value for: " + k))
 				}
 				let lineNeed = k.Len() + v.Len() + 4
-				if pos + lineNeed > cap {
-					unsafe out.SetLen(pos)
-					out.Reserve(lineNeed + 128)
-					cap = out.Cap()
-				}
+				cap = EnsureOutCap(out, pos, cap, lineNeed)
 				fixed (out, k, v) {
 					unsafe {
 						let p = out.AsPtr()
@@ -407,10 +422,8 @@ def ResponseWriter {
 				}
 			}
 		}
-		if pos + 2 > cap {
-			unsafe out.SetLen(pos)
-			out.Reserve(2)
-		}
+		cap = EnsureOutCap(out, pos, cap, 2)
+		_ = cap
 		fixed (out) {
 			unsafe {
 				let p = out.AsPtr()
@@ -420,16 +433,13 @@ def ResponseWriter {
 				out.SetLen(pos)
 			}
 		}
-		match io.WriteAll[HttpConn](var self.conn, out.AsSlice()) {
-			.Ok(_) => {}
-			.Err(e) => return .Err(HttpError.FromIo(e))
-		}
+		try self.FlushPending()
 		self.headersWritten = true
 		self.keepAliveOk = false
 		.Ok(.())
 	}
 
-	/// Writes a complete buffered `Response`, preserving Keep-Alive when negotiated.
+	/// Writes a complete buffered `Response`, preserving Keep-Alive and pipelining batch flush when negotiated.
 	pub fun WriteResponse(var self, resp: Response) -> Unit ! HttpError {
 		if self.hijacked {
 			return .Err(HttpError.New(.Transport, "http: connection already hijacked"))
@@ -437,10 +447,16 @@ def ResponseWriter {
 		if self.headersWritten {
 			return .Err(HttpError.New(.Transport, "http: response headers already written"))
 		}
-		let keepAlive = try FormatResponseIntoBuf(resp, self.writeBuf, self.reqMethod != "HEAD", self.wantKeepAlive)
-		match io.WriteAll[HttpConn](var self.conn, self.writeBuf.AsSlice()) {
-			.Ok(_) => {}
-			.Err(e) => return .Err(HttpError.FromIo(e))
+		let keepAlive = try resp.AppendWireBytesWithConn(self.writeBuf, self.reqMethod != "HEAD", self.wantKeepAlive)
+		if !keepAlive || self.br.Buffered() == 0 || self.writeBuf.Len() >= SERVER_OUT_BUF_FLUSH_THRESHOLD {
+			match self.FlushPending() {
+				.Ok(_) => {}
+				.Err(e) => {
+					self.headersWritten = true
+					self.keepAliveOk = false
+					return .Err(e)
+				}
+			}
 		}
 		self.headersWritten = true
 		self.keepAliveOk = keepAlive
@@ -469,6 +485,7 @@ def ResponseWriter {
 		if self.sseStarted {
 			return .Err(HttpError.New(.Transport, "http: cannot hijack after BeginSse"))
 		}
+		try self.FlushPending()
 		let unread: List[U8] = []
 		let buffered = self.br.Buffered()
 		if buffered > 0 {
@@ -493,6 +510,11 @@ def ResponseWriter: io.Writer {
 				.Ok(_) => {}
 				.Err(e) => return .Err(io.IoError.New(e.ioKind ?? .Other, e.ToString()))
 			}
+		} else if self.writeBuf.Len() > 0 {
+			match self.FlushPending() {
+				.Ok(_) => {}
+				.Err(e) => return .Err(io.IoError.New(e.ioKind ?? .Other, e.ToString()))
+			}
 		}
 		self.conn.Write(data)
 	}
@@ -513,16 +535,18 @@ fun ServeConnectionWithWriterLoop(
 			.Ok(r) => r
 			.Err(e) => {
 				if e.kind != .Io {
-					if let .Ok(_) = FormatResponseIntoBuf(ErrorStatusForFraming(e), rw.writeBuf, true, false) {
-						_ = io.WriteAll[HttpConn](var conn, rw.writeBuf.AsSlice())
-					}
+					_ = ErrorStatusForFraming(e).AppendWireBytes(rw.writeBuf, true, false)
 				}
+				_ = FlushOutBuf[HttpConn](var conn, rw.writeBuf)
 				return
 			}
 		}
 		let pair = match parsedOpt {
 			.Some(p) => p
-			.None => return
+			.None => {
+				_ = FlushOutBuf[HttpConn](var conn, rw.writeBuf)
+				return
+			}
 		}
 		let req = pair.0
 		let wantKeepAlive = pair.1 && (maxReqs <= 0 || count + 1 < maxReqs)
@@ -541,10 +565,15 @@ fun ServeConnectionWithWriterLoop(
 			_ = rw.WriteResponse(Response.New(204, "No Content", ""))
 		}
 		if !rw.keepAliveOk {
+			_ = FlushOutBuf[HttpConn](var conn, rw.writeBuf)
 			return
+		}
+		if rw.writeBuf.Len() == 0 && rw.writeBuf.Cap() > SERVER_OUT_BUF_MAX_RETAIN {
+			rw.writeBuf = List[U8].WithCapacity(SERVER_OUT_BUF_INIT_CAP)
 		}
 		count += 1
 	}
+	_ = FlushOutBuf[HttpConn](var conn, rw.writeBuf)
 }
 
 fun ServeConnectionWithWriter(var tcp: net.TcpStream, opts: ServerConfig, handler: (Request, ^ResponseWriter) -> Unit) {
@@ -563,7 +592,7 @@ fun ServeConnectionWithWriter(var tcp: net.TcpStream, opts: ServerConfig, handle
 	let rw = box ResponseWriter{
 		conn: conn
 		br: br
-		writeBuf: List[U8].WithCapacity(512)
+		writeBuf: List[U8].WithCapacity(SERVER_OUT_BUF_INIT_CAP)
 		reqMethod: ""
 		wantKeepAlive: false
 		headersWritten: false
@@ -580,9 +609,11 @@ fun ServeConnectionWithWriter(var tcp: net.TcpStream, opts: ServerConfig, handle
 			*ownsConn = false
 			return
 		}
+		rw.wantKeepAlive = false
 		if !rw.headersWritten {
-			rw.wantKeepAlive = false
 			_ = rw.WriteResponse(Response.New(500, "Internal Server Error", "internal error: " + msg + "\n"))
+		} else {
+			_ = FlushOutBuf[HttpConn](var conn, rw.writeBuf)
 		}
 	}
 }
