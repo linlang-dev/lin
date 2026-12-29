@@ -4131,3 +4131,131 @@ fun TestIssue140NonNoGcCallerPreservesNoGcLoopCallee(t: ^testing.Test) {
 	t.Assert(plainCallsLoop, "non-@NoGC caller must not inline loop-bearing @NoGC callee and strip isNoGC (#140)")
 	t.Assert(!noGcCallsLoop, "@NoGC caller must still be allowed to inline @NoGC loop callee")
 }
+
+@Test
+fun TestArm64CFuncOfCallbackTrampolineSynthesisAndOpt(t: ^testing.Test) {
+	let ffiParse = syntax.ParseSource(fs.ReadText("core/ffi/ffi.lin").Ok() ?? "")
+	t.Equal(ffiParse.errors.Len(), 0)
+	var ffiFile = ffiParse.file
+	ffiFile.modAlias = "ffi"
+	ffiFile.pkgName = "core"
+	ffiFile.sourcePath = "core/ffi/ffi.lin"
+
+	let src = """
+		import core.ffi
+
+		@ReprC
+		struct WgpuStrView {
+			pub data: ?*U8
+			pub length: USize
+		}
+
+		@ReprC
+		struct Vec2 {
+			pub x: F32
+			pub y: F32
+		}
+
+		fun OnAdapter(status: U32, adapter: ?*CVoid, msg: WgpuStrView, ud1: ?*CVoid, ud2: ?*CVoid) -> U64 {
+			(status as U64) + (msg.length as U64)
+		}
+
+		fun RetVec2(v: Vec2) -> Vec2 {
+			Vec2{ x: v.x + 1.0f32; y: v.y + 2.0f32 }
+		}
+
+		fun ScalarAdd(a: I64, b: I64) -> I64 {
+			a + b
+		}
+
+		fun ManyI32(a0: I32, a1: I32, a2: I32, a3: I32, a4: I32, a5: I32, a6: I32, a7: I32, a8: I32, a9: I32) -> I32 {
+			a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9
+		}
+
+		@Export("c_direct_cb", abi: "c")
+		fun ExportedCAbi(v: Vec2) -> Vec2 {
+			v
+		}
+
+		pub fun Main() -> I64 {
+			let c1 = ffi.CFunc.Of(OnAdapter)
+			let c2 = ffi.CFunc.Of(OnAdapter)
+			let cv = ffi.CFunc.Of(RetVec2)
+			let cs = ffi.CFunc.Of(ScalarAdd)
+			let cm = ffi.CFunc.Of(ManyI32)
+			let ce = ffi.CFunc.Of(ExportedCAbi)
+			let direct = OnAdapter(1u32, .None, WgpuStrView{ data: .None; length: 3 as USize }, .None, .None)
+			unsafe {
+				let r1 = c1(1u32, .None, WgpuStrView{ data: .None; length: 3 as USize }, .None, .None)
+				let r2 = c2(2u32, .None, WgpuStrView{ data: .None; length: 4 as USize }, .None, .None)
+				let rv = cv(Vec2{ x: 1.0f32; y: 2.0f32 })
+				let rs = cs(3, 4)
+				let rm = cm(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+				let re = ce(rv)
+				(direct + r1 + r2) as I64 + rs + (rm as I64) + (re.x as I64)
+			}
+		}
+		"""
+	let userFile = syntax.ParseSource(src).file
+	let files: List[syntax.FileNode] = [ffiFile, userFile]
+
+	for targetOS in ["macos", "linux", "windows"] {
+		let prog = LowerProgramToIRForTarget(files, false, false, "", false, targetOS, "aarch64")
+		t.Equal(prog.errors.Len(), 0, "aarch64-" + targetOS + " IR lowering failed")
+		let vErrs0 = ValidateIR(prog)
+		t.Equal(vErrs0.Len(), 0, "aarch64-" + targetOS + " pre-opt ValidateIR failed")
+
+		// 1. Struct param/ret callbacks synthesize deduplicated weak abi="c" trampolines
+		t.Assert(
+			prog.funcByName.Has("__lin_cfunc_tramp_lin_fn_OnAdapter"),
+			"missing OnAdapter trampoline on aarch64-" + targetOS,
+		)
+		t.Assert(
+			prog.funcByName.Has("__lin_cfunc_tramp_lin_fn_RetVec2"),
+			"missing RetVec2 trampoline on aarch64-" + targetOS,
+		)
+		let tAd = prog.funcs[prog.funcByName.GetOr("__lin_cfunc_tramp_lin_fn_OnAdapter", 0)]
+		t.Equal(tAd.abi, "c")
+		t.Assert(tAd.isWeak, "trampoline must be weak for COMDAT dedup")
+		var trampCount = 0
+		for fn in prog.funcs {
+			if fn.name == "__lin_cfunc_tramp_lin_fn_OnAdapter" {
+				trampCount += 1
+			}
+		}
+		t.Equal(trampCount, 1, "repeated CFunc.Of(OnAdapter) must deduplicate to 1 trampoline")
+
+		// 2. Simple scalar (<=8 regs) and already-@Export(abi:"c") callbacks do NOT emit extra trampolines
+		t.Assert(
+			!prog.funcByName.Has("__lin_cfunc_tramp_lin_fn_ScalarAdd"),
+			"scalar callback must not synthesize trampoline",
+		)
+		t.Assert(!prog.funcByName.Has("__lin_cfunc_tramp_c_direct_cb"), "@Export(abi:c) must not double-wrap")
+
+		// 3. >8 scalar args need DarwinPCS narrow-stack trampoline ONLY on Apple targets
+		if targetOS == "macos" {
+			t.Assert(
+				prog.funcByName.Has("__lin_cfunc_tramp_lin_fn_ManyI32"),
+				"aarch64-macos must wrap >8 scalar args for DarwinPCS",
+			)
+		} else {
+			t.Assert(
+				!prog.funcByName.Has("__lin_cfunc_tramp_lin_fn_ManyI32"),
+				"aarch64-" + targetOS + " does not need >8 scalar trampoline",
+			)
+		}
+
+		// 4. Optimizer (--opt speed) preserves C-ABI trampolines and keeps IR valid
+		prog.session.optMode = .Speed
+		OptimizeIrProgram(prog)
+		let vErrs1 = ValidateIR(prog)
+		t.Equal(vErrs1.Len(), 0, "aarch64-" + targetOS + " post-opt ValidateIR failed")
+		let tAdPost = prog.funcs[prog.funcByName.GetOr("__lin_cfunc_tramp_lin_fn_OnAdapter", 0)]
+		t.Equal(tAdPost.abi, "c")
+	}
+
+	// Non-ARM64 targets (x86_64) must not emit ARM64 callback trampolines
+	let progX64 = LowerProgramToIRForTarget(files, false, false, "", false, "linux", "x86_64")
+	t.Equal(progX64.errors.Len(), 0)
+	t.Assert(!progX64.funcByName.Has("__lin_cfunc_tramp_lin_fn_OnAdapter"))
+}
