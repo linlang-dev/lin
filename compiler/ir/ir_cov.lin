@@ -176,6 +176,239 @@ fun CovPrependBlockCounter(fn: ^IrFunc, blk: ^IrBlock, covId: I64) {
 	blk.insts = out
 }
 
+fun CovNextPow2Clamped(v: I64, minSz: I64, maxSz: I64) -> I64 {
+	var p = minSz
+	for p < v && p < maxSz {
+		p = p * 2
+	}
+	if p > maxSz { maxSz } else { p }
+}
+
+fun CovCmpIntWidth(k: IrValKind) -> I64 {
+	match k {
+		.I16 | .U16 => 2
+		.I32 | .U32 => 4
+		.I64 | .U64 => 8
+		_ => 0
+	}
+}
+
+fun CovIsTrivialCmpConst(c: I64, width: I64) -> Bool {
+	if width == 2 {
+		c >= -1 && c <= 1
+	} else {
+		c >= -16 && c <= 127
+	}
+}
+
+fun CovEmitCastToU64(fn: ^IrFunc, out: List[IrInst], reg: I64, kind: IrValKind) -> I64 {
+	match kind {
+		.U64 => reg
+		_ => {
+			let r = CovAllocVReg(fn, .U64, "U64", 8)
+			out.Push(IrInst.Cast(r, reg, kind, .U64))
+			r
+		}
+	}
+}
+
+/// Instruments a basic block in fuzz mode with:
+/// 1. AFL-style edge coverage: `idx = prev ^ curLoc; counters[idx] += 1; prev = curLoc >> 1`
+/// 2. CMP-log value-profile hooks on non-trivial 2/4/8B integer comparisons, switches, and string comparisons.
+fun CovInstrumentFuzzBlock(fn: ^IrFunc, blk: ^IrBlock, curLoc: I64) {
+	let prevAddrReg = CovAllocVReg(fn, .Ptr, "*I64", 8)
+	let prevReg = CovAllocVReg(fn, .I64, "I64", 8)
+	let curLocReg = CovAllocVReg(fn, .I64, "I64", 8)
+	let idxReg = CovAllocVReg(fn, .I64, "I64", 8)
+	let baseReg = CovAllocVReg(fn, .Ptr, "*I64", 8)
+	let ptrReg = CovAllocVReg(fn, .Ptr, "*I64", 8)
+	let curCntReg = CovAllocVReg(fn, .I64, "I64", 8)
+	let oneReg = CovAllocVReg(fn, .I64, "I64", 8)
+	let incReg = CovAllocVReg(fn, .I64, "I64", 8)
+	let nextPrevReg = CovAllocVReg(fn, .I64, "I64", 8)
+
+	let out: List[IrInst] = List[IrInst].WithCapacity(blk.insts.Len() + 16)
+	out.Push(IrInst.GlobalAddr(prevAddrReg, "__lin_cov_prev_loc"))
+	out.Push(IrInst.Load(prevReg, prevAddrReg, 0, .I64, 8))
+	out.Push(IrInst.ConstInt(curLocReg, curLoc, .I64))
+	out.Push(IrInst.BinOp(idxReg, "^", prevReg, curLocReg, .I64))
+	out.Push(IrInst.GlobalAddr(baseReg, "__lin_cov_counters"))
+	out.Push(IrInst.IndexAddr(ptrReg, baseReg, idxReg, 8))
+	out.Push(IrInst.Load(curCntReg, ptrReg, 0, .I64, 8))
+	out.Push(IrInst.ConstInt(oneReg, 1, .I64))
+	out.Push(IrInst.BinOp(incReg, "+", curCntReg, oneReg, .I64))
+	out.Push(IrInst.Store(ptrReg, 0, incReg, .I64, 8))
+	out.Push(IrInst.ConstInt(nextPrevReg, curLoc >> 1, .I64))
+	out.Push(IrInst.Store(prevAddrReg, 0, nextPrevReg, .I64, 8))
+
+	let constIntVals: Map[I64, I64] = [:]
+	let constStrRegs: Set[I64] = []
+	for inst in blk.insts {
+		match inst {
+			.ConstInt(dst, val, _) => {
+				constIntVals.Set(dst, val)
+			}
+			.ConstStr(dst, _, _) => {
+				constStrRegs.Add(dst)
+			}
+			.Cmp(_, op, lhs, rhs, kind) => {
+				let w = CovCmpIntWidth(kind)
+				if w > 0 {
+					let hasL = constIntVals.Has(lhs)
+					let hasR = constIntVals.Has(rhs)
+					if hasL && hasR {
+						// Both sides constant: skip.
+					} else if hasL {
+						let cv = constIntVals.GetOr(lhs, 0)
+						if !CovIsTrivialCmpConst(cv, w) {
+							let cvReg = CovAllocVReg(fn, .U64, "U64", 8)
+							let wReg = CovAllocVReg(fn, .I64, "I64", 8)
+							out.Push(IrInst.ConstInt(cvReg, cv, .U64))
+							out.Push(IrInst.ConstInt(wReg, w, .I64))
+							out.Push(IrInst.CallDirect(-1, "lin_cov_trace_cmp_const", [cvReg, wReg], .Void, 0))
+						}
+					} else if hasR {
+						let cv = constIntVals.GetOr(rhs, 0)
+						if !CovIsTrivialCmpConst(cv, w) {
+							let cvReg = CovAllocVReg(fn, .U64, "U64", 8)
+							let wReg = CovAllocVReg(fn, .I64, "I64", 8)
+							out.Push(IrInst.ConstInt(cvReg, cv, .U64))
+							out.Push(IrInst.ConstInt(wReg, w, .I64))
+							out.Push(IrInst.CallDirect(-1, "lin_cov_trace_cmp_const", [cvReg, wReg], .Void, 0))
+						}
+					} else if op == "==" || op == "!=" {
+						let l64 = CovEmitCastToU64(fn, out, lhs, kind)
+						let r64 = CovEmitCastToU64(fn, out, rhs, kind)
+						let wReg = CovAllocVReg(fn, .I64, "I64", 8)
+						out.Push(IrInst.ConstInt(wReg, w, .I64))
+						out.Push(IrInst.CallDirect(-1, "lin_cov_trace_cmp", [l64, r64, wReg], .Void, 0))
+					}
+				}
+			}
+			.CallDirect(_, sym, args, _, _) => {
+				if (sym == "lin_str_eq" || sym == "lin_str_starts_with" ||
+						sym == "lin_str_ends_with" || sym == "lin_str_cmp") &&
+						args.Len() == 2 {
+					let aConst = constStrRegs.Has(args[0])
+					let bConst = constStrRegs.Has(args[1])
+					if aConst && !bConst {
+						out.Push(IrInst.CallDirect(-1, "lin_cov_trace_str_const", [args[0]], .Void, 0))
+					} else if bConst && !aConst {
+						out.Push(IrInst.CallDirect(-1, "lin_cov_trace_str_const", [args[1]], .Void, 0))
+					} else if !aConst && !bConst {
+						out.Push(IrInst.CallDirect(-1, "lin_cov_trace_str", [args[0], args[1]], .Void, 0))
+					}
+				}
+			}
+			_ => {}
+		}
+		out.Push(inst)
+	}
+
+	// Trace non-trivial Switch case constants (e.g. protocol magic / cipher suite / extension tags).
+	match blk.term {
+		.Switch(scrut, caseVals, _, _) => {
+			if scrut >= 0 && scrut < fn.vregs.Len() {
+				let sk = fn.vregs[scrut].kind
+				let w = CovCmpIntWidth(sk)
+				if w > 0 && caseVals.Len() > 0 {
+					let kept: List[I64] = []
+					for cv in caseVals {
+						if !CovIsTrivialCmpConst(cv, w) && kept.Len() < 8 {
+							kept.Push(cv)
+						}
+					}
+					if kept.Len() > 0 {
+						let wReg = CovAllocVReg(fn, .I64, "I64", 8)
+						out.Push(IrInst.ConstInt(wReg, w, .I64))
+						for cv in kept {
+							let cvReg = CovAllocVReg(fn, .U64, "U64", 8)
+							out.Push(IrInst.ConstInt(cvReg, cv, .U64))
+							out.Push(IrInst.CallDirect(-1, "lin_cov_trace_cmp_const", [cvReg, wReg], .Void, 0))
+						}
+					}
+				}
+			}
+		}
+		_ => {}
+	}
+	blk.insts = out
+}
+
+fun CovIsStdOrCoreFile(normFile: String) -> Bool {
+	normFile.StartsWith("std/") || normFile.Contains("/std/") || normFile.StartsWith("core/") ||
+		normFile.Contains("/core/")
+}
+
+fun CovSelectFuzzFuncs(
+	prog: ^IrProgram,
+	normPkgDir: String,
+	allowTestFiles: Bool,
+	allowRepoDeps: Bool,
+	entrySkipSet: Set[String],
+) -> List[^IrFunc] {
+	let out: List[^IrFunc] = []
+	for fn in prog.funcs {
+		if CovIsSyntheticOrRuntime(fn) {
+			continue
+		}
+		if entrySkipSet.Has(fn.name) {
+			continue
+		}
+		let normFile = CovNormPath(fn.sourceFile)
+		if CovIsExcludedFile(normFile) {
+			continue
+		}
+		if normFile.Contains("/std/testing/") || normFile.StartsWith("std/testing/") {
+			continue
+		}
+		if !allowTestFiles && normFile.EndsWith("_test.lin") {
+			continue
+		}
+		if fn.modAlias != "" {
+			if !allowRepoDeps || CovIsStdOrCoreFile(normFile) {
+				continue
+			}
+		} else if normPkgDir != "" && !CovMatchesPkgDir(normFile, normPkgDir) {
+			continue
+		}
+		out.Push(fn)
+	}
+	out
+}
+
+fun CovInstrumentFuzzPass(prog: ^IrProgram, normPkgDir: String, entrySkipSet: Set[String]) -> I64 {
+	var selected = CovSelectFuzzFuncs(prog, normPkgDir, false, false, entrySkipSet)
+	// Fallback 1: for e2e/wrapper fuzz packages (e.g. compiler/e2e/sem under whole-program build),
+	// instrument same-repo non-std/core dependency functions without affecting lmod caches.
+	if selected.Len() == 0 {
+		selected = CovSelectFuzzFuncs(prog, normPkgDir, false, true, entrySkipSet)
+	}
+	// Fallback 2: single-file fuzz targets whose helper code lives in *_test.lin.
+	if selected.Len() == 0 {
+		selected = CovSelectFuzzFuncs(prog, normPkgDir, true, false, entrySkipSet)
+	}
+	var totalBlocks: I64 = 0
+	for fn in selected {
+		totalBlocks += fn.blocks.Len()
+	}
+	if totalBlocks == 0 {
+		return 0
+	}
+	let mapSize = CovNextPow2Clamped(totalBlocks * 4, 256, 16384)
+	let mapMask = mapSize - 1
+	var blkSeq: I64 = 0
+	for fn in selected {
+		for blk in fn.blocks {
+			blkSeq += 1
+			let mixed = ((blkSeq as U64 * 0x9e3779b97f4a7c15u64) >> 32u64) as I64
+			let curLoc = mixed & mapMask
+			CovInstrumentFuzzBlock(fn, blk, curLoc)
+		}
+	}
+	mapSize
+}
+
 fun CovInstrumentPass(
 	prog: ^IrProgram,
 	normPkgDir: String,
@@ -261,11 +494,13 @@ fun InstrumentIrCoverage(prog: ^IrProgram) {
 	for fe in prog.fuzzEntries {
 		entrySkipSet.Add(fe)
 	}
+	let isFuzzEdge = prog.session.fuzzMode
 	var metaSb = StringBuilder.New()
-	var covCount = CovInstrumentPass(prog, normPkgDir, false, entrySkipSet, var metaSb)
-	// Fallback for single-file fuzz targets whose helper code lives in *_test.lin.
-	if covCount == 0 && prog.session.fuzzMode {
-		covCount = CovInstrumentPass(prog, normPkgDir, true, entrySkipSet, var metaSb)
+	var covCount: I64 = 0
+	if isFuzzEdge {
+		covCount = CovInstrumentFuzzPass(prog, normPkgDir, entrySkipSet)
+	} else {
+		covCount = CovInstrumentPass(prog, normPkgDir, false, entrySkipSet, var metaSb)
 	}
 	let metaStr = metaSb.Build()
 	let i64Lid = prog.layoutByType.GetOr("I64", 0)
@@ -289,6 +524,27 @@ fun InstrumentIrCoverage(prog: ^IrProgram) {
 		isConst: false
 		isUsed: true
 	})
+	if isFuzzEdge {
+		let prevGid = prog.globals.Len()
+		prog.globalBySym.Set("__lin_cov_prev_loc", prevGid)
+		prog.globals.Push(IrGlobal{
+			id: prevGid
+			sym: "__lin_cov_prev_loc"
+			linType: "I64"
+			layoutId: i64Lid
+			kind: 2
+			strVal: ""
+			hexVal: ""
+			intVal: 0
+			size: 8
+			align: 8
+			isThreadLocal: false
+			isExport: false
+			isExtern: false
+			isConst: false
+			isUsed: true
+		})
+	}
 	let metaGid = prog.globals.Len()
 	prog.globalBySym.Set("__lin_cov_meta_str", metaGid)
 	prog.globals.Push(IrGlobal{
@@ -309,7 +565,7 @@ fun InstrumentIrCoverage(prog: ^IrProgram) {
 		isUsed: true
 	})
 	// Prepend lin_cov_register(&__lin_cov_counters, covCount, &__lin_cov_meta_str)
-	// to the synthesized test/fuzz entry main.
+	// (plus lin_cov_register_edge(&__lin_cov_prev_loc) in fuzz edge mode) to test/fuzz entry main.
 	let mainName = if prog.funcByName.Has("__lin_fuzz_main") {
 		"__lin_fuzz_main"
 	} else if prog.funcByName.Has("__lin_test_main") {
@@ -326,11 +582,16 @@ fun InstrumentIrCoverage(prog: ^IrProgram) {
 				let cntPtr = CovAllocVReg(mFn, .Ptr, "*I64", 8)
 				let cntVal = CovAllocVReg(mFn, .I64, "I64", 8)
 				let metaPtr = CovAllocVReg(mFn, .Ptr, "*CChar", 8)
-				let newInsts: List[IrInst] = List[IrInst].WithCapacity(entryBlk.insts.Len() + 4)
+				let newInsts: List[IrInst] = List[IrInst].WithCapacity(entryBlk.insts.Len() + 6)
 				newInsts.Push(IrInst.GlobalAddr(cntPtr, "__lin_cov_counters"))
 				newInsts.Push(IrInst.ConstInt(cntVal, covCount, .I64))
 				newInsts.Push(IrInst.GlobalAddr(metaPtr, "__lin_cov_meta_str"))
 				newInsts.Push(IrInst.CallDirect(-1, "lin_cov_register", [cntPtr, cntVal, metaPtr], .Void, 0))
+				if isFuzzEdge {
+					let prevPtr = CovAllocVReg(mFn, .Ptr, "*I64", 8)
+					newInsts.Push(IrInst.GlobalAddr(prevPtr, "__lin_cov_prev_loc"))
+					newInsts.Push(IrInst.CallDirect(-1, "lin_cov_register_edge", [prevPtr], .Void, 0))
+				}
 				for inst in entryBlk.insts {
 					newInsts.Push(inst)
 				}

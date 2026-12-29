@@ -3,12 +3,178 @@
 // Standalone `lin fuzz` subcommand: coverage-guided fuzzing, minimization, and corpus replay.
 
 import std.fs
+import std.os
 import std.process
+import std.time
 import target
 import manifest
 import ir
 import backend
 import driver
+
+const FUZZ_WATCHDOG_MAGIC: U64 = 0x4C465A5753484D31u64
+
+const FUZZ_WATCHDOG_HEADER_SIZE: I64 = 256
+
+const FUZZ_WATCHDOG_MAX_TARGET_LEN: I64 = 200
+
+const FUZZ_WATCHDOG_MAX_INPUT_LEN: I64 = 65536
+
+const FUZZ_WATCHDOG_TOTAL_SIZE: I64 = 65792
+
+fun FuzzWatchdogReadU64LE(buf: Slice[U8], off: I64) -> U64 {
+	var v: U64 = 0u64
+	var i: I64 = 0
+	for i < 8 {
+		v = v | ((buf[off + i] as U64) << ((i * 8) as U64))
+		i += 1
+	}
+	v
+}
+
+fun FuzzWatchdogFnv64Hex(data: Slice[U8]) -> String {
+	var h: U64 = 14695981039346656037u64
+	var i: I64 = 0
+	let n = data.Len()
+	for i < n {
+		h = (h ^ (data[i] as U64)) * 1099511628211u64
+		i += 1
+	}
+	let hex = "0123456789abcdef"
+	let sb = StringBuilder.New()
+	var shift: I64 = 60
+	for shift >= 0 {
+		let nib = ((h >> (shift as U64)) & 15u64) as I64
+		sb.AppendByte(hex.ByteAt(nib))
+		shift -= 4
+	}
+	sb.Build()
+}
+
+fun FuzzWatchdogFormatPreview(data: Slice[U8]) -> String {
+	let lim = if data.Len() < 64 { data.Len() } else { 64 }
+	let sb = StringBuilder.New()
+	sb.Append("\"")
+	var i: I64 = 0
+	for i < lim {
+		let b = data[i]
+		if b == b'\\' {
+			sb.Append(#"\\"#)
+		} else if b == b'"' {
+			sb.Append(#"\""#)
+		} else if b == b'\n' {
+			sb.Append("\\n")
+		} else if b == b'\r' {
+			sb.Append("\\r")
+		} else if b == b'\t' {
+			sb.Append("\\t")
+		} else if b >= 32u8 && b <= 126u8 {
+			sb.AppendByte(b)
+		} else {
+			let hex = "0123456789abcdef"
+			sb.Append("\\x")
+			sb.AppendByte(hex.ByteAt(((b >> 4) & 15u8) as I64))
+			sb.AppendByte(hex.ByteAt((b & 15u8) as I64))
+		}
+		i += 1
+	}
+	if data.Len() > lim {
+		sb.Append("...")
+	}
+	sb.Append("\"")
+	sb.Build()
+}
+
+fun FuzzWatchdogInitFile(path: String) -> Bool {
+	let dir = manifest.DirOfPath(path)
+	if dir != "" {
+		_ = fs.EnsureDir(dir)
+	}
+	let zeros: List[U8] = List[U8].WithCapacity(FUZZ_WATCHDOG_TOTAL_SIZE)
+	var i: I64 = 0
+	for i < FUZZ_WATCHDOG_TOTAL_SIZE {
+		zeros.Push(0u8)
+		i += 1
+	}
+	match fs.WriteBytes(path, zeros.AsSlice()) {
+		.Ok(_) => true
+		.Err(_) => false
+	}
+}
+
+fun FuzzWatchdogRecoverAndReport(
+	shmPath: String,
+	corpusBaseDir: String,
+	timedOut: Bool,
+	execTimeoutMs: I64,
+	exitCode: I64,
+) {
+	let raw = match fs.ReadBytes(shmPath) {
+		.Ok(b) => b
+		.Err(_) => return
+	}
+	if raw.Len() < FUZZ_WATCHDOG_HEADER_SIZE {
+		return
+	}
+	let view = raw.AsSlice()
+	let magic = FuzzWatchdogReadU64LE(view, 0)
+	if magic != FUZZ_WATCHDOG_MAGIC {
+		return
+	}
+	let inExec = FuzzWatchdogReadU64LE(view, 16) as I64
+	if !timedOut && inExec == 0 {
+		return
+	}
+	var targetLen = FuzzWatchdogReadU64LE(view, 40) as I64
+	if targetLen < 0 {
+		targetLen = 0
+	}
+	if targetLen > FUZZ_WATCHDOG_MAX_TARGET_LEN {
+		targetLen = FUZZ_WATCHDOG_MAX_TARGET_LEN
+	}
+	let tSb = StringBuilder.New()
+	var ti: I64 = 0
+	for ti < targetLen {
+		tSb.AppendByte(view[48 + ti])
+		ti += 1
+	}
+	let targetName = if targetLen > 0 {
+		tSb.Build()
+	} else {
+		"unknown"
+	}
+
+	var inpLen = FuzzWatchdogReadU64LE(view, 32) as I64
+	if inpLen < 0 {
+		inpLen = 0
+	}
+	let maxAvail = raw.Len() - FUZZ_WATCHDOG_HEADER_SIZE
+	if inpLen > FUZZ_WATCHDOG_MAX_INPUT_LEN {
+		inpLen = FUZZ_WATCHDOG_MAX_INPUT_LEN
+	}
+	if inpLen > maxAvail {
+		inpLen = maxAvail
+	}
+	let captured: List[U8] = List[U8].WithCapacity(inpLen)
+	var bi: I64 = 0
+	for bi < inpLen {
+		captured.Push(view[FUZZ_WATCHDOG_HEADER_SIZE + bi])
+		bi += 1
+	}
+	let capSlice = captured.AsSlice()
+	let dir = corpusBaseDir + "/" + targetName
+	_ = fs.EnsureDir(dir)
+	let savedPath = dir + "/" + FuzzWatchdogFnv64Hex(capSlice) + ".fuzz"
+	_ = fs.WriteBytes(savedPath, capSlice)
+	if timedOut {
+		Println("FAIL  fuzz " + targetName + "  timeout (single execution exceeded " + execTimeoutMs.ToString() + "ms watchdog)")
+	} else {
+		Println("FAIL  fuzz " + targetName + "  abnormal exit (crash/signal, exit=" + exitCode.ToString() + ")")
+	}
+	Println("      captured input (" + captured.Len().ToString() + " bytes): " + FuzzWatchdogFormatPreview(capSlice))
+	Println("      saved: " + savedPath)
+	Println("      repro: lin fuzz --replay --input " + savedPath)
+}
 
 fun RunFuzzTarget(
 	ctx: manifest.TargetContext,
@@ -17,6 +183,7 @@ fun RunFuzzTarget(
 	stdDirArg: String,
 	spec: target.TargetSpec,
 	timeMs: I64,
+	execTimeoutMs: I64,
 	runs: I64,
 	seedStr: String,
 	maxLen: I64,
@@ -148,20 +315,90 @@ fun RunFuzzTarget(
 		_ = fs.RemoveAll(testTmpRoot)
 		_ = fs.Remove(manifest.DirOfPath(outExe))
 	}
+	let corpusBaseDir = pkgDir + "/testdata/fuzz"
 	var cmd = process.Command.New(driver.ToExecPath(outExe))
 	cmd.Env("LIN_TEST_TMP_ROOT", testTmpRoot)
 	cmd.Env("LIN_FUZZ_MODE", if replayOnly { "replay" } else { "fuzz" })
 	cmd.Env("LIN_FUZZ_IN_TEST", "0")
-	cmd.Env("LIN_FUZZ_CORPUS_DIR", pkgDir + "/testdata/fuzz")
+	cmd.Env("LIN_FUZZ_CORPUS_DIR", corpusBaseDir)
 	cmd.Env("LIN_FUZZ_TIME_MS", timeMs.ToString())
 	cmd.Env("LIN_FUZZ_RUNS", runs.ToString())
 	cmd.Env("LIN_FUZZ_MAX_LEN", maxLen.ToString())
 	cmd.Env("LIN_FUZZ_SEED", seedStr)
 	cmd.Env("LIN_FUZZ_INPUT", inputFile)
-	match cmd.Status() {
-		.Ok(rc) => rc
-		.Err(_) => 1
+	if replayOnly {
+		return match cmd.Status() {
+			.Ok(rc) => rc
+			.Err(_) => 1
+		}
 	}
+	let shmPath = testTmpRoot + "/watchdog.bin"
+	let shmReady = FuzzWatchdogInitFile(shmPath)
+	if shmReady {
+		cmd.Env("LIN_FUZZ_CRASH_INPUT", shmPath)
+	}
+	var child = match cmd.Spawn() {
+		.Ok(ch) => ch
+		.Err(_) => return 1
+	}
+	let effExecTimeoutMs = if execTimeoutMs > 0 {
+		execTimeoutMs
+	} else {
+		5000
+	}
+	let execTimeoutNs = effExecTimeoutMs * 1000000
+	var lastSeq: I64 = -1
+	var stalledSinceNs = unsafe { main_now_nanos() }
+	var lastPollNs = stalledSinceNs
+	var timedOut = false
+	var exitCode: I64 = 0
+	for {
+		match child.TryWait() {
+			.Ok(optRc) => {
+				if let .Some(rc) = optRc {
+					exitCode = rc
+					break
+				}
+			}
+			.Err(_) => {
+				exitCode = 1
+				break
+			}
+		}
+		let nowNs = unsafe { main_now_nanos() }
+		if shmReady && nowNs - lastPollNs >= 40000000 {
+			lastPollNs = nowNs
+			if let .Ok(raw) = fs.ReadBytes(shmPath) {
+				if raw.Len() >= 48 {
+					let view = raw.AsSlice()
+					if FuzzWatchdogReadU64LE(view, 0) == FUZZ_WATCHDOG_MAGIC {
+						let seq = FuzzWatchdogReadU64LE(view, 8) as I64
+						let inExec = FuzzWatchdogReadU64LE(view, 16) as I64
+						if inExec != 0 {
+							if seq != lastSeq {
+								lastSeq = seq
+								stalledSinceNs = nowNs
+							} else if nowNs - stalledSinceNs >= execTimeoutNs {
+								timedOut = true
+								_ = child.Kill()
+								_ = child.Wait()
+								exitCode = 124
+								break
+							}
+						} else {
+							lastSeq = seq
+							stalledSinceNs = nowNs
+						}
+					}
+				}
+			}
+		}
+		time.SleepMillis(20)
+	}
+	if shmReady && (timedOut || exitCode != 0) {
+		FuzzWatchdogRecoverAndReport(shmPath, corpusBaseDir, timedOut, effExecTimeoutMs, exitCode)
+	}
+	exitCode
 }
 
 fun RunFuzzCmd(args: List[String], ds: ^driver.DiagSession) -> I64 {
@@ -174,6 +411,7 @@ fun RunFuzzCmd(args: List[String], ds: ^driver.DiagSession) -> I64 {
 	let cliParams: Map[String, String] = [:]
 	let cliKeys: List[String] = []
 	var timeMs: I64 = 30000
+	var execTimeoutMs: I64 = driver.ParsePositiveInt(os.Env("LIN_FUZZ_EXEC_TIMEOUT_MS"), 5000)
 	var runs: I64 = 0
 	var seedStr = ""
 	var maxLen: I64 = 4096
@@ -191,6 +429,12 @@ fun RunFuzzCmd(args: List[String], ds: ^driver.DiagSession) -> I64 {
 			i += 2
 		} else if args[i].StartsWith("--time=") {
 			timeMs = ParseBenchDurationMs(args[i].Slice(7, args[i].Len()), 30000)
+			i += 1
+		} else if args[i] == "--exec-timeout" && i + 1 < args.Len() {
+			execTimeoutMs = ParseBenchDurationMs(args[i + 1], 5000)
+			i += 2
+		} else if args[i].StartsWith("--exec-timeout=") {
+			execTimeoutMs = ParseBenchDurationMs(args[i].Slice(15, args[i].Len()), 5000)
 			i += 1
 		} else if args[i] == "--runs" && i + 1 < args.Len() {
 			runs = driver.ParsePositiveInt(args[i + 1], 0)
@@ -317,6 +561,7 @@ fun RunFuzzCmd(args: List[String], ds: ^driver.DiagSession) -> I64 {
 			stdDirArg,
 			spec,
 			timeMs,
+			execTimeoutMs,
 			runs,
 			seedStr,
 			maxLen,

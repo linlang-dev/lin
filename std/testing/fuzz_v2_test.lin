@@ -1,0 +1,266 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
+
+import std.fs
+import std.testing
+
+@Extern("lin_cov_register")
+unsafe fun test_cov_register(counters: *I64, count: I64, meta: *CChar)
+
+@Extern("lin_cov_register_edge")
+unsafe fun test_cov_register_edge(prevLoc: *I64)
+
+@Extern("lin_cov_trace_cmp_const")
+unsafe fun test_cov_trace_cmp_const(val: U64, width: I64)
+
+@Extern("lin_cov_trace_cmp")
+unsafe fun test_cov_trace_cmp(lhs: U64, rhs: U64, width: I64)
+
+@Extern("lin_cov_trace_str_const")
+unsafe fun test_cov_trace_str_const(s: String)
+
+@Extern("lin_cov_trace_str")
+unsafe fun test_cov_trace_str(a: String, b: String)
+
+fun TestReadU64LE(buf: Slice[U8], off: I64) -> U64 {
+	var v: U64 = 0u64
+	var i: I64 = 0
+	for i < 8 {
+		v = v | ((buf[off + i] as U64) << ((i * 8) as U64))
+		i += 1
+	}
+	v
+}
+
+fun TestSliceToString(buf: Slice[U8], start: I64, end: I64) -> String {
+	let sb = StringBuilder.New()
+	var i = start
+	for i < end {
+		sb.AppendByte(buf[i])
+		i += 1
+	}
+	sb.Build()
+}
+
+@Test
+fun TestFuzzV2CmpLogMagicGateBreakthrough(t: ^testing.Test) {
+	unsafe {
+		rt_cov_cmplog_reset()
+		rt_cov_cmplog_set_enabled(true)
+	}
+	defer {
+		unsafe {
+			rt_cov_cmplog_set_enabled(false)
+			rt_cov_cmplog_reset()
+		}
+	}
+
+	// Trivial constants (<= 127) and equal operands must not pollute CMP-log.
+	unsafe {
+		test_cov_trace_cmp(42u64, 42u64, 4)
+		test_cov_trace_cmp(10u64, 42u64, 4)
+	}
+	t.Equal(unsafe { rt_cov_cmplog_version() }, 0)
+
+	let dict = box FuzzAutoDict{}
+	var rng = FuzzRng.New(42u64)
+	let corpus: List[List[U8]] = [[]]
+	var brokeGate1 = false
+	var brokeGate2 = false
+	var iters: I64 = 0
+
+	// Target has a chained 8-byte magic gate:
+	//   Gate 1: bytes[0..4] == 0xDEADBEEF (little-endian)
+	//   Gate 2: bytes[4..8] == "LMOD"
+	for iters < 20000 && !brokeGate2 {
+		let parent = corpus[rng.NextRange(corpus.Len())]
+		let cand = FuzzCloneBytes(parent.AsSlice())
+		let steps = 1 + rng.NextRange(3)
+		var k: I64 = 0
+		for k < steps {
+			FuzzMutateOnce(cand, corpus, dict, 32, var rng)
+			k += 1
+		}
+		iters += 1
+
+		// Simulate IR-instrumented Gate 1 (U32 comparison against constant 0xDEADBEEF).
+		var v0: U64 = 0u64
+		if cand.Len() >= 4 {
+			v0 = (cand[0] as U64) | ((cand[1] as U64) << 8u64) | ((cand[2] as U64) << 16u64) | ((cand[3] as U64) << 24u64)
+		}
+		unsafe {
+			test_cov_trace_cmp_const(0xDEADBEEFu64, 4)
+		}
+		if v0 == 0xDEADBEEFu64 {
+			if !brokeGate1 {
+				brokeGate1 = true
+				corpus.Push(cand)
+			}
+			// Simulate IR-instrumented Gate 2 (String comparison against constant "LMOD").
+			let tag = if cand.Len() >= 8 {
+				TestSliceToString(cand.AsSlice(), 4, 8)
+			} else {
+				""
+			}
+			unsafe {
+				test_cov_trace_str_const("LMOD")
+			}
+			if tag == "LMOD" {
+				brokeGate2 = true
+			}
+		}
+		FuzzAutoDictSync(dict)
+	}
+
+	t.Assert(brokeGate1, "CMP-log auto-dict should break 0xDEADBEEF 4-byte integer gate")
+	t.Assert(brokeGate2, "CMP-log auto-dict should break chained 'LMOD' string gate within 20000 iters")
+	t.Assert(FuzzAutoDictLen(dict) >= 2, "auto-dict should record both magic integer and string entries")
+
+	// Verify O(1) deduplication: re-tracing identical values must not bump version.
+	let verBefore = unsafe { rt_cov_cmplog_version() }
+	unsafe {
+		test_cov_trace_cmp(1u64, 0xDEADBEEFu64, 4)
+		test_cov_trace_str("x", "LMOD")
+	}
+	t.Equal(unsafe { rt_cov_cmplog_version() }, verBefore)
+}
+
+@Test
+fun TestFuzzV2EdgeCoverageDistinctTransitions(t: ^testing.Test) {
+	// Skip mutating global cov pointer if running under `lin test --cover`.
+	if unsafe { rt_cov_count() } > 0 {
+		return
+	}
+	var counters: Array[I64, 64] = Array.Zero()
+	var prevLoc: I64 = 0
+	let seen: Array[U8, 64] = Array.Zero()
+	let emptyMetaBuf = FuzzBytesFromString("\0")
+	let emptyMeta = emptyMetaBuf.AsSlice()
+
+	fixed (emptyMeta) {
+		unsafe {
+			test_cov_register(counters.AsPtr(), 64, emptyMeta.AsPtr() as *CChar)
+			test_cov_register_edge(&prevLoc)
+		}
+		defer {
+			unsafe {
+				test_cov_register(0 as USize as *I64, 0, 0 as USize as *CChar)
+				test_cov_register_edge(0 as USize as *I64)
+			}
+		}
+
+		// Three distinct deterministic block IDs in [0, 63].
+		let locA: I64 = 13
+		let locB: I64 = 29
+		let locC: I64 = 51
+
+		// Path 1: A -> B -> C
+		unsafe {
+			rt_cov_reset()
+		}
+		var idx = prevLoc ^ locA
+		counters[idx] += 1
+		prevLoc = locA >> 1
+		idx = prevLoc ^ locB
+		counters[idx] += 1
+		prevLoc = locB >> 1
+		idx = prevLoc ^ locC
+		counters[idx] += 1
+		prevLoc = locC >> 1
+
+		let new1 = unsafe { rt_cov_snapshot_new_bits(seen.AsPtr(), 64) }
+		let cov1 = unsafe { rt_cov_covered_blocks(seen.AsPtr(), 64) }
+		t.Equal(new1, 3)
+		t.Equal(cov1, 3)
+
+		// Repeating Path 1 yields 0 new edge bits.
+		unsafe {
+			rt_cov_reset()
+		}
+		t.Equal(prevLoc, 0)
+		idx = prevLoc ^ locA
+		counters[idx] += 1
+		prevLoc = locA >> 1
+		idx = prevLoc ^ locB
+		counters[idx] += 1
+		prevLoc = locB >> 1
+		idx = prevLoc ^ locC
+		counters[idx] += 1
+		prevLoc = locC >> 1
+		t.Equal(unsafe { rt_cov_snapshot_new_bits(seen.AsPtr(), 64) }, 0)
+
+		// Path 2: A -> C -> B (same basic-block set {A, B, C}, different edge transitions!)
+		unsafe {
+			rt_cov_reset()
+		}
+		idx = prevLoc ^ locA
+		counters[idx] += 1
+		prevLoc = locA >> 1
+		idx = prevLoc ^ locC
+		counters[idx] += 1
+		prevLoc = locC >> 1
+		idx = prevLoc ^ locB
+		counters[idx] += 1
+		prevLoc = locB >> 1
+
+		let new2 = unsafe { rt_cov_snapshot_new_bits(seen.AsPtr(), 64) }
+		let cov2 = unsafe { rt_cov_covered_blocks(seen.AsPtr(), 64) }
+		t.Assert(new2 >= 2, "A -> C -> B must discover distinct new edges over the same block set")
+		t.Assert(cov2 > cov1, "edge coverage total must grow on new transition order")
+	}
+}
+
+@Test
+fun TestFuzzV2WatchdogSharedStateCapture(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let shmPath = dir + "/watchdog_test.bin"
+	let zeros: List[U8] = List[U8].WithCapacity(65792)
+	var i: I64 = 0
+	for i < 65792 {
+		zeros.Push(0u8)
+		i += 1
+	}
+	t.AssertOk(fs.WriteBytes(shmPath, zeros.AsSlice()))
+
+	let pathBuf = FuzzBytesFromString(shmPath + "\0")
+	let pathC = pathBuf.AsSlice()
+	let initOk = fixed (pathC) {
+		unsafe {
+			rt_fuzz_watchdog_init(pathC.AsPtr() as *CChar)
+		}
+	}
+	t.Equal(initOk, 1)
+	defer {
+		unsafe {
+			rt_fuzz_watchdog_close()
+		}
+	}
+
+	let targetName = "FuzzWatchdogDemo"
+	let payload = "crash-payload-1234"
+	let pBuf = FuzzBytesFromString(payload)
+	let pBytes = pBuf.AsSlice()
+	fixed (pBytes) {
+		unsafe {
+			rt_fuzz_begin_exec(targetName, pBytes.AsPtr(), pBytes.Len(), 987654321)
+		}
+	}
+
+	// Simulate parent reading mapped crash file while child is mid-execution (hang or SIGSEGV).
+	let snap1 = t.AssertOk(fs.ReadBytes(shmPath))
+	let v1 = snap1.AsSlice()
+	t.Equal(TestReadU64LE(v1, 0), 0x4C465A5753484D31u64)
+	t.Equal(TestReadU64LE(v1, 8) as I64, 1)
+	t.Equal(TestReadU64LE(v1, 16) as I64, 1)
+	t.Equal(TestReadU64LE(v1, 24) as I64, 987654321)
+	t.Equal(TestReadU64LE(v1, 32) as I64, payload.Len())
+	t.Equal(TestReadU64LE(v1, 40) as I64, targetName.Len())
+	t.Equal(TestSliceToString(v1, 48, 48 + targetName.Len()), targetName)
+	t.Equal(TestSliceToString(v1, 256, 256 + payload.Len()), payload)
+
+	// Normal completion clears inExec back to 0.
+	unsafe {
+		rt_fuzz_end_exec()
+	}
+	let snap2 = t.AssertOk(fs.ReadBytes(shmPath))
+	t.Equal(TestReadU64LE(snap2.AsSlice(), 16) as I64, 0)
+}
