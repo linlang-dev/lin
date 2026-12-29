@@ -31,7 +31,7 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | --- | --- |
 | `compiler/` | 单包（`compiler/lin.toml`）分层自举编译器：`main.lin`（入口）、`wasm_playground.lin`（WASM32 浏览器入口）及 12 个单向依赖子模块：`diag/`（零依赖结构化 `Diagnostic`、`DiagCode`、紧凑 `Span` 与 JSON/文本格式化）、`target/`、`manifest/`（清单、SemVer、索引与 Git 锁定，宿主端负责发布）、`dwarf/`、`syntax/`、`sem/`、`ir/`（含 `ir_sanitize.lin` `--memcheck`/`--ubsan`/`--race` 插桩与三档 IR 优化差分 fuzz）、`driver/`（`.lmod`/`.lgraph` 模块级增量 DAG 驱动、加载与审计）、`cli/`（子命令、测试/基准/Fuzz V2 引擎调度器与 `--pgo` 入口）、`hot/`（`.lbc` 字节码、基线快照、离线测试 VM 与 ABI 校验）、`backend/`、`tools/`（`fmt`、`fix`、`lint`、`doc`、`gen`、`lsp`、`inspect`、`llms`、`mcp`、`semver_check`、`spec`），另设 `e2e/` 端到端回归测试 |
 | `core/` | 纯 Lin 无 GC / 零 OS 基础库（`core/lin.toml`，`bare = true`：`core.prelude`、`core.ffi`、`core.alloc`、`core.sort`、`core.math`、`core.mem`、`core.bits`、`core.simd`、`core.fmt`、`core.buf`、`core.embed`、`core.arch`、`core.cpu`、`core.atomic`、`core.audit`、`core.mmio`、`core.sync`、`core.hint`） |
-| `runtime/` | 纯 Lin 核心运行时（`runtime/*.lin` + `runtime/native/*.lin` + `runtime/wasm/*.lin`，以及仅在 `--hot-update` 时并入用户 IR 的 `runtime/hot/*.lin` RCU 字节码 VM） |
+| `runtime/` | 纯 Lin 核心运行时（`runtime/*.lin` + `runtime/native/*.lin` + `runtime/pal/` 双层 PAL 契约与表驱动 Unix 布局 + `runtime/wasm/*.lin`，以及仅在 `--hot-update` 时并入用户 IR 的 `runtime/hot/*.lin` RCU 字节码 VM；移植指南见 `docs/porting-new-os.md`） |
 | `std/` | 纯 Lin 标准库模块（`std/lin.toml`：`std.prelude`、`std.io`、`std.bytes`、`std.strings`、`std.path`、`std.fs`、`std.os`、`std.process`、`std.crypto`、`std.tls`、`std.net`、`std.http`、`std.json`、`std.serde`、`std.encoding`、`std.hash`、`std.rand`、`std.sync`、`std.time`、`std.runtime`、`std.ffi`、`std.alloc`、`std.hot`、`std.gen`、`std.testing`） |
 | `tests/` | 端到端核心语言回归测试套件（由 `lin test tests` 驱动） |
 
@@ -49,7 +49,7 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 - **4 档优化模式（`--opt=none|default|speed|size`，`compiler/ir/ir_types.lin` `IrOptMode`）**：
   - `none`：跳过 `OptimizeIrProgram` 绝大多数优化，**仅保留**语义必需的 `@TailRec` 强制尾递归消除、IR 降级期硬件原语替换、全程序可达性裁剪与后端常规代码生成；同时关闭全程序 `.lir` 模块 IR 缓存与内部 9–16B 双寄存器返回，用于最短编译或语义排障基线。
   - `default`（默认）：启用完整共享 IR 优化（单轮多块内联、去虚化/内联后轻量二次重优跳过冗余循环分析、支持 `--pgo` 热点内联/推测去虚化/块布局）与后端常规优化，平衡编译速度与运行性能。
-  - `speed`：最高运行性能——多块内联扩至最多 6 轮与更高上限、去虚化后追加二次内联、二次重优与逃逸分析后重优均走全量管线，并开启 `speed` 专属优化：小计数循环 2×/4× 展开、x86_64 32B 热循环头对齐、ARM64/RV64/LoongArch64 16B 函数入口（及 ARM64 热循环头）对齐、ARM64/RV64/LoongArch64 自动标量/NEON FMA 融合（`mul+add/sub → FMADD/FMSUB/FMLA`）。
+  - `speed`：最高运行性能——多块内联扩至最多 6 轮与更高上限、去虚化后追加二次内联、二次重优与逃逸分析后重优均走全量管线，并开启 `speed` 专属优化：小计数循环 2×/4× 展开、x86_64 32B 热循环头对齐、ARM64/RV64/LoongArch64 16B 函数入口（及 ARM64 热循环头）对齐、x86_64（`v3` FMA3）/ARM64/RV64/LoongArch64 自动标量/SIMD FMA 融合（`mul+add/sub → VFMADD/VFMSUB/FMADD/FMSUB/FMLA`）。
   - `size`：最小产物体积——收紧多块内联（非 `@Inline` 仅单块极小函数、`loopBudget = 0`）、关闭推测去虚化与 PGO 热点扩增/布局、保留逃逸分析后轻量重优；x86_64 全程序路径跳过预编译 `runtime.lmod` 快路径以按需全量裁剪运行时。
 - **图例**：`✅` 全量生效；`轻量`/`紧缩`/`激进`/`仅 @TailRec` 等标明该档行为差异；`部分` 已实现子集；`⬜` 规划中尚未实现；`—` 该档关闭或架构不适用。
 
@@ -93,8 +93,8 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 
 | 优化项 | `none` | `default` | `speed` | `size` | x86_64 | ARM64 | RV64 OS | LoongArch64 | WASM32 | JS (ESM) | Cortex-M | RV32 bare | RV64 bare |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **自适应多核并行代码生成**（`NatBackendWorkers` 蛇形均衡 + 确定性合并） | ✅ | ✅ | ✅ | ✅ | ✅（上限 12） | ✅（上限 6） | ✅（上限 6） | ✅（上限 6） | ⬜ | ⬜ | — | — | — |
-| **函数级 `.lobj` 机器码分片缓存**（`LINOBJ02` 128-bit 哈希命中跳过 regalloc 与发射） | ✅ | ✅ | ✅ | ✅ | ✅ | ⬜ | ⬜ | ⬜ | — | — | — | — | — |
+| **自适应多核并行代码生成**（`NatBackendWorkers` 蛇形均衡 + 确定性合并；WASM32/JS `!HAS_THREADS` 自动单线程回退） | ✅ | ✅ | ✅ | ✅ | ✅（上限 12） | ✅（上限 6） | ✅（上限 6） | ✅（上限 6） | ✅（上限 12） | ✅（上限 12） | — | — | — |
+| **函数级 `.lobj` 机器码分片缓存**（`LINOBJ03` 128-bit 哈希 + `opt` 档位隔离命中跳过 regalloc 与发射） | ✅ | ✅ | ✅ | ✅ | ✅ | ⬜ | ⬜ | ⬜ | — | — | — | — | — |
 | **整数寄存器分配**（线性扫描 + 被调用者保存 + 后向边活跃扩展；x64/ARM64 含 `<=8B` 非 GC 聚合体直配） | ✅ | ✅ | ✅ | ✅ | ✅（含 `<=8B`） | ✅（`X19–X28` 含 `<=8B`） | ✅（`s2–s11`） | ✅（`s0–s8`） | —（栈机） | —（JS 局部） | ✅（`r8–r11`） | ✅（`s2–s11`） | ✅（`s2–s11`） |
 | **浮点寄存器分配**（独立浮点池线性扫描 + 直连硬件访存/运算） | ✅ | ✅ | ✅ | ✅ | ✅（XMM + `movapd`） | ✅（`D8–D15`） | ⬜ | ⬜ | — | — | —（FPU 可选） | — | ⬜ |
 | **栈槽活跃区间着色复用**（互不重叠局部槽/溢出槽复用，GC 根按同 `layoutId` 复用；WASM32 含 `local` 与 shadow-frame 池化） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ⬜ | ⬜ | ⬜ |
@@ -105,7 +105,7 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | **内部 9–16B 聚合体双寄存器返回**（绕过 hidden `sret`，`ComputeRegPairRetFuncs`） | — | ✅ | ✅ | ✅ | ✅（`RAX+RDX`） | ✅（`X0+X1`） | ✅（`a0+a1`） | ✅（`$a0+$a1`） | — | — | — | — | — |
 | **叶子函数精简序言与寄存器扩展**（x64 零影区 + 叶子 XMM 池；ARM64 轻量栈帧；RV64/LA64 零帧 `omitFrame` + 叶子调用者保存池） | ✅（RV64/LA64 关） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅（`omitFrame`） | ✅（`omitFrame`） | — | — | ⬜ | ⬜ | ⬜ |
 | **热循环头与函数入口对齐**（x64 循环头 32B `NOP` 对齐；ARM64/RV64/LA64 函数入口及 ARM64 热循环头 16B 对齐） | — | — | ✅ | — | ✅（循环 32B） | ✅（函数/循环 16B） | ✅（函数 16B） | ✅（函数 16B） | — | — | — | — | — |
-| **自动标量 / NEON FMA 融合**（相邻 `mul+add/sub` 自动融合为 `FMADD` / `FMSUB` / `FMLA`，显式 `core.simd.*.Fma` 全档生效） | — | — | ✅ | — | ⬜（显式 FMA ✅） | ✅（`FMADD`/`FMSUB`/`FMLA`） | ✅（`FMADD`/`FMSUB`） | ✅（`FMADD`/`FMSUB`） | — | — | — | — | — |
+| **自动标量 / SIMD FMA 融合**（相邻 `mul+add/sub` 自动融合为 `VFMADD`/`VFMSUB`/`FMADD`/`FMSUB`/`FMLA`，显式 `core.simd.*.Fma` 全档生效） | — | — | ✅ | — | ✅（`v3` FMA3） | ✅（`FMADD`/`FMSUB`/`FMLA`） | ✅（`FMADD`/`FMSUB`） | ✅（`FMADD`/`FMSUB`） | — | — | — | — | — |
 | **硬件浮点 `Sqrt` 发射** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅（`Math.sqrt`） | ⬜ | ⬜ | ⬜ |
 | **硬件位运算与旋转习语融合**（`LeadingZeros`/`TrailingZeros`/`CountOnes`/`RotateLeft`·`Right`/`SwapBytes32`·`64` + 常量移位旋转习语） | ✅（RV64/LA64 关） | ✅ | ✅ | ✅ | ✅（`ROR`/`ROL` + `BSWAP`） | ✅（`EXTR`/`RORV` + `REV`） | ✅（Zbb + 旋转） | ✅（`CLZ`/`CTZ`/`REVB`/`ROTR` + SWAR） | ✅（无 `bswap`） | — | ⬜ | ⬜ | ⬜ |
 | **便携 SIMD 硬件向量内建**（`core.simd` 128/256-bit，含 `Shl`/`Shr`/`Rotl`/`Rotr` 与显式 `Fma`，其余平台软件回退） | ✅ | ✅ | ✅ | ✅ | ✅（SSE2 + `v3` AVX2 / `VFMADD`） | ✅（NEON + `FMLA` + `Q16–Q31`/`Q3–Q7` 安全点保存） | ⬜ | ⬜ | ✅（SIMD128 `v128`） | — | — | — | — |

@@ -6,17 +6,17 @@
 
 ---
 
-## M13：新 OS 移植便利性与 PAL 抽象层（`0.23.0` 周期，规划中）
+## M13：新 OS 移植便利性与 PAL 抽象层（`0.23.0` 周期，进行中）
 
 目标：将散落在 `runtime/`、`std/`、`core/cpu/` 与 `compiler/backend/` 的 247 处 `BuildTarget.OS` 平台分支收口为清晰的双层 PAL（Platform Abstraction Layer）与表驱动配置，使新 POSIX OS 的接入成本降至「1 份常量/布局表 + 1 条目标描述」，并让非 POSIX 自研 OS 通过静态库与 12 个 C ABI 钩子免改编译器跑通完整 GC 与纯 GC 标准库（严守零虚假运行时桩铁律）。
 
-### Phase 1：双层 PAL 契约、表驱动收口与防腐门禁（前置基础）
+### Phase 1：双层 PAL 契约、表驱动收口与防腐门禁（已完成）
 
-- [ ] **双层 PAL 契约与表驱动 OS 常量/元数据收口**：
+- [x] **双层 PAL 契约与表驱动 OS 常量/元数据收口**：
   - 定义 **Tier 0 最小自举契约（12 个 C ABI 原语）**：`lin_pal_alloc_pages`、`lin_pal_free_pages`、`lin_pal_write_stdout`、`lin_pal_write_stderr`、`lin_pal_exit`、`lin_pal_abort`、`lin_pal_monotonic_ns`、`lin_pal_wall_ns`、`lin_pal_random_bytes`、`lin_pal_stack_bounds`（单线程 GC 可免注册），以及可选 `lin_pal_yield` / `lin_pal_sleep_ns`；同步定义 **Tier 1 并发/网络/FS 契约**（线程/互斥/条件变量、Netpoller、文件与进程）。
   - 将 `runtime/platform_unix.lin`、`runtime/native/`、`std/{fs,net,os,process,ffi}/` 中的 OS 常量与结构体偏移（`errno`、`O_*`、`MAP_*`、`SOL_SOCKET`/`SO_*`、`stat`/`sockaddr`/`sigaction`/`dirent`）收口为单文件表驱动 `runtime/pal/pal_<os>.lin`；同步将 `compiler/backend/` 中的 ELF `PT_INTERP`/`DT_NEEDED`/`libc` 入口元数据收口至 `compiler/target/`，并将 `core/cpu/cpu.lin` 对未知/自定义 OS 收敛为安全 baseline ISA 默认值（绝不发非法 syscall）。
   - 保持 `std` 能力裁剪 100% 绑定 `BuildTarget.HAS_*` 能力位而非 `OS` 枚举，确保新目标按能力位自动复用全部 `core.*` 与纯 GC `std`（`alloc`/`bytes`/`strings`/`json`/`serde`/`crypto`/`encoding`/`hash`/`io`/`path`/`testing`）。
-- [ ] **移植指南与分层冒烟测试 + CI 防腐门禁**：
+- [x] **移植指南与分层冒烟测试 + CI 防腐门禁**：
   - 新增 `docs/porting-new-os.md`（含 Tier 0/Tier 1 契约表、新增 OS 清单、表驱动常量模板与自研 OS 链接示例）；
   - 建立 Tier 0 / Tier 1 分层移植冒烟测试集，并将交叉编译产物检查与导出/未定义符号白名单校验纳入 `just check` / Tier 4，防止 PAL 契约随日常提交腐烂。
 
