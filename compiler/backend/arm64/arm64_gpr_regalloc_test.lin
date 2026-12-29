@@ -1,0 +1,567 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
+
+import ir
+import std.testing
+import target
+
+fun Arm64IsCallerSavedAllocReg(reg: I64) -> Bool {
+	(reg >= ARM64_X0 && reg <= ARM64_X7) || (reg >= ARM64_X12 && reg <= ARM64_X15)
+}
+
+fun Arm64IsCalleeSavedAllocReg(reg: I64) -> Bool {
+	reg >= ARM64_X19 && reg <= ARM64_X28
+}
+
+fun Arm64CountCalleeSaveMemOps(words: List[I64]) -> I64 {
+	var count = 0
+	for w in words {
+		// STP / LDP signed-offset, pre-index, post-index with Rn == FP(29) or SP(31)
+		let isPair = (w & 0x7C000000) == 0x28000000
+		if isPair {
+			let rn = (w >> 5) & 31
+			if rn == ARM64_FP || rn == ARM64_SP {
+				let rt = w & 31
+				let rt2 = (w >> 10) & 31
+				if Arm64IsCalleeSavedAllocReg(rt) || Arm64IsCalleeSavedAllocReg(rt2) {
+					count += 1
+				}
+			}
+			continue
+		}
+		// STR/LDR unsigned-offset 64-bit (`0xF9000000` / `0xF9400000`) or STUR/LDUR (`0xF8000000` / `0xF8400000`)
+		let isStrLdr = (w & 0xFFB00000) == 0xF9000000 || (w & 0xFFA00C00) == 0xF8000000
+		if isStrLdr {
+			let rn = (w >> 5) & 31
+			let rt = w & 31
+			if (rn == ARM64_FP || rn == ARM64_SP) && Arm64IsCalleeSavedAllocReg(rt) {
+				count += 1
+			}
+		}
+	}
+	count
+}
+
+struct Arm64GprCompileRes {
+	lnk: Arm64Linker
+	words: List[I64]
+}
+
+fun CompileArm64GprTest(
+	t: ^testing.Test,
+	fn: ^ir.IrFunc,
+	layouts: List[^ir.IrTypeLayout],
+	mode: ir.IrOptMode,
+) -> Arm64GprCompileRes {
+	let prog = MakeArm64PeepUnitProg(fn, layouts, mode)
+	var lnk = Arm64Linker.NewForSpec(target.NewTargetSpec(.AArch64, .Linux))
+	lnk.EmitIrFunc(fn, prog)
+	t.Equal(lnk.errors.Len(), 0, "unexpected arm64 lowering errors")
+	let bytes = lnk.assem.code.bytes
+	let words: List[I64] = []
+	var off = 0
+	for off + 4 <= bytes.Len() {
+		words.Push(Arm64ReadU32LE(bytes, off))
+		off += 4
+	}
+	Arm64GprCompileRes{ lnk: lnk; words: words }
+}
+
+fun MakeArm64HighPressureLeafFn() -> ^ir.IrFunc {
+	// 18 simultaneous live U64 state values loaded from `statePtr`, mixed via ADD/XOR/ROTR/UMULH,
+	// then XOR-folded and returned. Exercises all 12 caller-saved + 6 callee-saved GPRs with zero spills.
+	let vregs: List[ir.IrVReg] = []
+	let insts: List[ir.IrInst] = []
+	// v0 = SlotAddr(0), v1 = base ptr
+	vregs.Push(MakePeepVReg(0, .Ptr, "*CVoid", 8))
+	vregs.Push(MakePeepVReg(1, .Ptr, "*CVoid", 8))
+	insts.Push(ir.IrInst.SlotAddr(0, 0))
+	insts.Push(ir.IrInst.Load(1, 0, 0, .Ptr, 8))
+	// v2..v19 = 18 live U64 words loaded from [base + i*8]
+	var i = 0
+	for i < 18 {
+		let v = 2 + i
+		vregs.Push(MakePeepVReg(v, .U64, "U64", 8))
+		insts.Push(ir.IrInst.Load(v, 1, i * 8, .U64, 8))
+		i += 1
+	}
+	// v20 = rot constant 17
+	let vRot = 20
+	vregs.Push(MakePeepVReg(vRot, .I64, "I64", 8))
+	insts.Push(ir.IrInst.ConstInt(vRot, 17, .I64))
+	// Mix pairs across all 18 live words so all 18 stay simultaneously live through the round
+	var nextV = 21
+	let mixed: List[I64] = []
+	i = 0
+	for i < 9 {
+		let a = 2 + i
+		let b = 11 + i
+		let vAdd = nextV
+		nextV += 1
+		vregs.Push(MakePeepVReg(vAdd, .U64, "U64", 8))
+		insts.Push(ir.IrInst.BinOp(vAdd, "+", a, b, .U64))
+		let vXor = nextV
+		nextV += 1
+		vregs.Push(MakePeepVReg(vXor, .U64, "U64", 8))
+		insts.Push(ir.IrInst.BinOp(vXor, "^", vAdd, a, .U64))
+		let vR = nextV
+		nextV += 1
+		vregs.Push(MakePeepVReg(vR, .U64, "U64", 8))
+		insts.Push(ir.IrInst.BinOp(vR, "rotr", vXor, vRot, .U64))
+		mixed.Push(vR)
+		i += 1
+	}
+	// Inline __lin_u128_mul_hi (UMULH) between state words 0 and 17 without clobbering caller-saved GPRs
+	let vHi = nextV
+	nextV += 1
+	vregs.Push(MakePeepVReg(vHi, .U64, "U64", 8))
+	insts.Push(ir.IrInst.CallDirect(vHi, "__lin_u128_mul_hi", [2, 19], .U64, 8))
+	// Keep all 18 original words + mixed words + vHi alive to the final XOR fold
+	var acc = vHi
+	i = 0
+	for i < 18 {
+		let vTmp = nextV
+		nextV += 1
+		vregs.Push(MakePeepVReg(vTmp, .U64, "U64", 8))
+		insts.Push(ir.IrInst.BinOp(vTmp, "^", acc, 2 + i, .U64))
+		acc = vTmp
+		i += 1
+	}
+	for mv in mixed {
+		let vTmp = nextV
+		nextV += 1
+		vregs.Push(MakePeepVReg(vTmp, .U64, "U64", 8))
+		insts.Push(ir.IrInst.BinOp(vTmp, "^", acc, mv, .U64))
+		acc = vTmp
+	}
+	box ir.IrFunc{
+		name: "lin_fn_Arm64HighPressureLeaf"
+		linName: "Arm64HighPressureLeaf"
+		params: [MakePeepParam("state", "*CVoid", .Ptr, 8, 0)]
+		retKind: .U64
+		retType: "U64"
+		retSize: 8
+		slots: [MakePeepSlot(0, "state", "*CVoid", 8, 8)]
+		vregs: vregs
+		blocks: [
+			box ir.IrBlock{
+				id: 0
+				label: "entry"
+				terminated: true
+				insts: insts
+				term: ir.IrTerm.Ret(true, acc)
+			},
+		]
+		isNoGC: true
+		isNoReturn: false
+		isExport: false
+		isEntryMain: false
+		hasDefer: false
+		isVarArg: false
+		isBodyLowered: true
+	}
+}
+
+@Test
+fun TestArm64CallerGprLeafZeroCalleeSaveAndFourTierGating(t: ^testing.Test) {
+	let fn = box ir.IrFunc{
+		name: "lin_fn_Arm64SmallLeaf"
+		linName: "Arm64SmallLeaf"
+		params: [
+			MakePeepParam("a", "U64", .U64, 8, 0),
+			MakePeepParam("b", "U64", .U64, 8, 1),
+			MakePeepParam("c", "U64", .U64, 8, 2),
+		]
+		retKind: .U64
+		retType: "U64"
+		retSize: 8
+		slots: [
+			MakePeepSlot(0, "a", "U64", 8, 8),
+			MakePeepSlot(1, "b", "U64", 8, 8),
+			MakePeepSlot(2, "c", "U64", 8, 8),
+		]
+		vregs: [
+			MakePeepVReg(0, .Ptr, "*CVoid", 8),
+			MakePeepVReg(1, .U64, "U64", 8),
+			MakePeepVReg(2, .Ptr, "*CVoid", 8),
+			MakePeepVReg(3, .U64, "U64", 8),
+			MakePeepVReg(4, .Ptr, "*CVoid", 8),
+			MakePeepVReg(5, .U64, "U64", 8),
+			MakePeepVReg(6, .U64, "U64", 8),
+			MakePeepVReg(7, .I64, "I64", 8),
+			MakePeepVReg(8, .U64, "U64", 8),
+			MakePeepVReg(9, .U64, "U64", 8),
+		]
+		blocks: [
+			box ir.IrBlock{
+				id: 0
+				label: "entry"
+				terminated: true
+				insts: [
+					ir.IrInst.SlotAddr(0, 0),
+					ir.IrInst.Load(1, 0, 0, .U64, 8),
+					ir.IrInst.SlotAddr(2, 1),
+					ir.IrInst.Load(3, 2, 0, .U64, 8),
+					ir.IrInst.SlotAddr(4, 2),
+					ir.IrInst.Load(5, 4, 0, .U64, 8),
+					ir.IrInst.BinOp(6, "+", 1, 3, .U64),
+					ir.IrInst.ConstInt(7, 13, .I64),
+					ir.IrInst.BinOp(8, "rotr", 6, 7, .U64),
+					ir.IrInst.BinOp(9, "^", 8, 5, .U64),
+				]
+				term: ir.IrTerm.Ret(true, 9)
+			},
+		]
+		isNoGC: true
+		isNoReturn: false
+		isExport: false
+		isEntryMain: false
+		hasDefer: false
+		isVarArg: false
+		isBodyLowered: true
+	}
+
+	// #439 gating: --opt none MUST disable caller-saved GPR pool (callee-saved X19..X28 only)
+	let rNone = CompileArm64GprTest(t, fn, [], .None)
+	let lnkNone = rNone.lnk
+	let wNone = rNone.words
+	t.Assert(lnkNone.curSaveRegs.Len() > 0, "--opt none should use callee-saved GPRs")
+	t.Assert(Arm64CountCalleeSaveMemOps(wNone) > 0, "--opt none should emit callee-save STP/STR")
+	for pr in lnkNone.curVRegRegs {
+		if pr >= 0 {
+			t.Assert(Arm64IsCalleeSavedAllocReg(pr), "--opt none must only allocate X19..X28")
+		}
+	}
+
+	// Default, Size, Speed MUST allocate small leaf entirely in caller-saved GPRs with 0 callee saves
+	let modes: List[ir.IrOptMode] = [.Default, .Size, .Speed]
+	for mode in modes {
+		let rOpt = CompileArm64GprTest(t, fn, [], mode)
+		let lnkOpt = rOpt.lnk
+		let wOpt = rOpt.words
+		t.Equal(lnkOpt.curSaveRegs.Len(), 0, "small leaf should require 0 callee-saved GPRs")
+		t.Equal(Arm64CountCalleeSaveMemOps(wOpt), 0, "small leaf should emit 0 callee-save STP/LDP")
+		var callerCount = 0
+		for pr in lnkOpt.curVRegRegs {
+			if pr >= 0 {
+				t.Assert(Arm64IsCallerSavedAllocReg(pr), "small leaf vregs should live in X12..X15/X0..X7")
+				callerCount += 1
+			}
+		}
+		t.Assert(callerCount >= 4, "expected live leaf vregs allocated to caller-saved GPRs")
+		t.Assert(wOpt.Len() < wNone.Len(), "caller-saved leaf should emit fewer instructions than --opt none")
+	}
+}
+
+@Test
+fun TestArm64CallerGprHighPressure22RegsLeaf(t: ^testing.Test) {
+	let fn = MakeArm64HighPressureLeafFn()
+	let rNone = CompileArm64GprTest(t, fn, [], .None)
+	let lnkNone = rNone.lnk
+	let wNone = rNone.words
+	let rSpd = CompileArm64GprTest(t, fn, [], .Speed)
+	let lnkSpd = rSpd.lnk
+	let wSpd = rSpd.words
+
+	// Count how many of the 18 simultaneously-live state words (v2..v19) stayed in GPRs
+	var regsNone = 0
+	var regsSpd = 0
+	var callerSpd = 0
+	var calleeSpd = 0
+	var i = 2
+	for i < 20 {
+		if lnkNone.curVRegRegs[i] >= 0 {
+			regsNone += 1
+		}
+		let r = lnkSpd.curVRegRegs[i]
+		if r >= 0 {
+			regsSpd += 1
+			if Arm64IsCallerSavedAllocReg(r) {
+				callerSpd += 1
+			}
+			if Arm64IsCalleeSavedAllocReg(r) {
+				calleeSpd += 1
+			}
+		}
+		i += 1
+	}
+	t.Assert(regsNone <= 10, "--opt none can hold at most 10 state words in X19..X28")
+	t.Equal(regsSpd, 18, "--opt speed two-pool allocator should keep all 18 live state words in GPRs")
+	t.Assert(callerSpd >= 10, "expected >=10 live state words in caller-saved X12..X15/X0..X7")
+	t.Assert(calleeSpd >= 6, "expected overflow state words in callee-saved X19..X28")
+
+	var hasUmulh = false
+	var blCount = 0
+	for w in wSpd {
+		if (w & 0xFFE0FC00) == 0x9BC07C00 {
+			hasUmulh = true
+		}
+		if (w & 0xFC000000) == 0x94000000 {
+			blCount += 1
+		}
+	}
+	t.Assert(hasUmulh, "expected inline UMULH for __lin_u128_mul_hi")
+	t.Equal(blCount, 0, "high-pressure leaf kernel must emit zero BL calls")
+	t.Assert(wSpd.Len() < wNone.Len(), "22-reg leaf should shrink emitted instructions vs 10-reg --opt none")
+}
+
+@Test
+fun TestArm64CallerGprCrossCallArgMarshalSretColdPanicAndSmallAggSafety(t: ^testing.Test) {
+	// (A) Cross-call interval stays in callee-saved X19..X28; call args never land in caller-saved regs
+	// (inclusive enP clobber guard prevents arg-marshaling alias clobber); post-call temp uses caller-saved.
+	let fnCall = box ir.IrFunc{
+		name: "lin_fn_Arm64CrossCallSafety"
+		linName: "Arm64CrossCallSafety"
+		params: [MakePeepParam("a", "U64", .U64, 8, 0), MakePeepParam("b", "U64", .U64, 8, 1)]
+		retKind: .U64
+		retType: "U64"
+		retSize: 8
+		slots: [MakePeepSlot(0, "a", "U64", 8, 8), MakePeepSlot(1, "b", "U64", 8, 8)]
+		vregs: [
+			MakePeepVReg(0, .Ptr, "*CVoid", 8),
+			MakePeepVReg(1, .U64, "U64", 8),
+			MakePeepVReg(2, .Ptr, "*CVoid", 8),
+			MakePeepVReg(3, .U64, "U64", 8),
+			MakePeepVReg(4, .U64, "U64", 8),
+			MakePeepVReg(5, .U64, "U64", 8),
+			MakePeepVReg(6, .U64, "U64", 8),
+			MakePeepVReg(7, .U64, "U64", 8),
+		]
+		// vKeep: live across call
+		// vArg0: passed to call
+		// vArg1: passed to call
+		// call result
+		// vPost: pure post-call temp
+		// ret
+		blocks: [
+			box ir.IrBlock{
+				id: 0
+				label: "entry"
+				terminated: true
+				insts: [
+					ir.IrInst.SlotAddr(0, 0),
+					ir.IrInst.Load(1, 0, 0, .U64, 8),
+					ir.IrInst.SlotAddr(2, 1),
+					ir.IrInst.Load(3, 2, 0, .U64, 8),
+					ir.IrInst.BinOp(4, "+", 1, 3, .U64),
+					ir.IrInst.CallDirect(5, "lin_fn_ext_helper", [3, 4], .U64, 8),
+					ir.IrInst.BinOp(6, "^", 5, 1, .U64),
+					ir.IrInst.BinOp(7, "+", 6, 1, .U64),
+				]
+				term: ir.IrTerm.Ret(true, 7)
+			},
+		]
+		isNoGC: true
+		isNoReturn: false
+		isExport: false
+		isEntryMain: false
+		hasDefer: false
+		isVarArg: false
+		isBodyLowered: true
+	}
+	let rCall = CompileArm64GprTest(t, fnCall, [], .Speed)
+	let lnkCall = rCall.lnk
+	t.Assert(Arm64IsCalleeSavedAllocReg(lnkCall.curVRegRegs[1]), "cross-call vKeep must stay in X19..X28")
+	t.Assert(Arm64IsCalleeSavedAllocReg(lnkCall.curVRegRegs[3]), "call arg0 must not live in caller-saved GPR")
+	t.Assert(Arm64IsCalleeSavedAllocReg(lnkCall.curVRegRegs[4]), "call arg1 must not live in caller-saved GPR")
+	t.Assert(
+		Arm64IsCallerSavedAllocReg(lnkCall.curVRegRegs[6]),
+		"post-call non-clobbered temp should use caller-saved GPR",
+	)
+
+	// (B) sret (>16B aggregate return) leaf compiles cleanly without X0 alias clobbering
+	let bigLayout = box ir.IrTypeLayout{
+		id: 0
+		linType: "Big24"
+		key: "Big24"
+		kind: .Aggregate(0)
+		size: 24
+		align: 8
+		isManagedPtr: false
+		isAggregate: true
+		isEnum: false
+		hasBaseEnum: false
+		isArray: false
+		elemType: ""
+		arrayLen: 0
+		elemStride: 0
+		fields: []
+		variants: []
+		gcPtrOffsets: []
+		payloadOffset: 0
+		descSym: ""
+		traceSym: ""
+	}
+	let fnSret = box ir.IrFunc{
+		name: "lin_fn_Arm64SretLeaf"
+		linName: "Arm64SretLeaf"
+		params: [MakePeepParam("p", "*CVoid", .Ptr, 8, 0)]
+		retKind: .Aggregate(0)
+		retType: "Big24"
+		retSize: 24
+		slots: [MakePeepSlot(0, "p", "*CVoid", 8, 8)]
+		vregs: [MakePeepVReg(0, .Ptr, "*CVoid", 8), MakePeepVReg(1, .Ptr, "*CVoid", 8)]
+		blocks: [
+			box ir.IrBlock{
+				id: 0
+				label: "entry"
+				terminated: true
+				insts: [ir.IrInst.SlotAddr(0, 0), ir.IrInst.Load(1, 0, 0, .Ptr, 8)]
+				term: ir.IrTerm.Ret(true, 1)
+			},
+		]
+		isNoGC: true
+		isNoReturn: false
+		isExport: false
+		isEntryMain: false
+		hasDefer: false
+		isVarArg: false
+		isBodyLowered: true
+	}
+	let rSret = CompileArm64GprTest(t, fnSret, [bigLayout], .Speed)
+	let lnkSret = rSret.lnk
+	let wSret = rSret.words
+	t.Assert(wSret.Len() > 0 && lnkSret.errors.Len() == 0, "sret leaf should emit cleanly")
+
+	// (C) Cold Panic -> Unreachable block between entry and continuation must NOT kill caller-saved GPRs
+	let fnCold = box ir.IrFunc{
+		name: "lin_fn_Arm64ColdPanicLeaf"
+		linName: "Arm64ColdPanicLeaf"
+		params: [MakePeepParam("x", "U64", .U64, 8, 0), MakePeepParam("n", "U64", .U64, 8, 1)]
+		retKind: .U64
+		retType: "U64"
+		retSize: 8
+		slots: [MakePeepSlot(0, "x", "U64", 8, 8), MakePeepSlot(1, "n", "U64", 8, 8)]
+		vregs: [
+			MakePeepVReg(0, .Ptr, "*CVoid", 8),
+			MakePeepVReg(1, .U64, "U64", 8),
+			MakePeepVReg(2, .Ptr, "*CVoid", 8),
+			MakePeepVReg(3, .U64, "U64", 8),
+			MakePeepVReg(4, .Bool, "Bool", 1),
+			MakePeepVReg(5, .Ptr, "*CVoid", 8),
+			MakePeepVReg(6, .U64, "U64", 8),
+		]
+		blocks: [
+			box ir.IrBlock{
+				id: 0
+				label: "entry"
+				terminated: true
+				insts: [
+					ir.IrInst.SlotAddr(0, 0),
+					ir.IrInst.Load(1, 0, 0, .U64, 8),
+					ir.IrInst.SlotAddr(2, 1),
+					ir.IrInst.Load(3, 2, 0, .U64, 8),
+					ir.IrInst.Cmp(4, "<", 1, 3, .U64),
+				]
+				term: ir.IrTerm.CondBr(4, 2, 1)
+			},
+			box ir.IrBlock{
+				id: 1
+				label: "oob"
+				terminated: true
+				insts: [ir.IrInst.ConstInt(5, 0, .Ptr), ir.IrInst.Panic(5)]
+				term: ir.IrTerm.Unreachable
+			},
+			box ir.IrBlock{
+				id: 2
+				label: "ok"
+				terminated: true
+				insts: [ir.IrInst.BinOp(6, "+", 1, 3, .U64)]
+				term: ir.IrTerm.Ret(true, 6)
+			},
+		]
+		isNoGC: true
+		isNoReturn: false
+		isExport: false
+		isEntryMain: false
+		hasDefer: false
+		isVarArg: false
+		isBodyLowered: true
+	}
+	let rCold = CompileArm64GprTest(t, fnCold, [], .Speed)
+	let lnkCold = rCold.lnk
+	let wCold = rCold.words
+	t.Equal(lnkCold.curSaveRegs.Len(), 0, "cold Panic->Unreachable must not force callee-saved GPRs")
+	t.Equal(Arm64CountCalleeSaveMemOps(wCold), 0, "cold Panic leaf should emit 0 callee-save STP/LDP")
+	t.Assert(
+		Arm64IsCallerSavedAllocReg(lnkCold.curVRegRegs[1]),
+		"hot vreg spanning cold Panic stays in caller-saved GPR",
+	)
+
+	// (D) Non-power-of-two 3B aggregate Move falls back to EmitInlineCopyRegs(X0, X1, 3);
+	// any live GPR spanning it MUST stay in callee-saved X19..X28.
+	let triLayout = box ir.IrTypeLayout{
+		id: 0
+		linType: "Rgb3"
+		key: "Rgb3"
+		kind: .Aggregate(0)
+		size: 3
+		align: 1
+		isManagedPtr: false
+		isAggregate: true
+		isEnum: false
+		hasBaseEnum: false
+		isArray: false
+		elemType: ""
+		arrayLen: 0
+		elemStride: 0
+		fields: []
+		variants: []
+		gcPtrOffsets: []
+		payloadOffset: 0
+		descSym: ""
+		traceSym: ""
+	}
+	let fnAgg3 = box ir.IrFunc{
+		name: "lin_fn_Arm64Agg3ClobberSafety"
+		linName: "Arm64Agg3ClobberSafety"
+		params: [MakePeepParam("x", "U64", .U64, 8, 0)]
+		retKind: .U64
+		retType: "U64"
+		retSize: 8
+		slots: [MakePeepSlot(0, "x", "U64", 8, 8)]
+		vregs: [
+			MakePeepVReg(0, .Ptr, "*CVoid", 8),
+			MakePeepVReg(1, .U64, "U64", 8),
+			MakePeepVReg(2, .Aggregate(0), "Rgb3", 3),
+			MakePeepVReg(3, .Aggregate(0), "Rgb3", 3),
+			MakePeepVReg(4, .U64, "U64", 8),
+		]
+		blocks: [
+			box ir.IrBlock{
+				id: 0
+				label: "entry"
+				terminated: true
+				insts: [
+					ir.IrInst.SlotAddr(0, 0),
+					ir.IrInst.Load(1, 0, 0, .U64, 8),
+					ir.IrInst.ConstNull(2, .Aggregate(0)),
+					ir.IrInst.Move(3, 2, .Aggregate(0), 3),
+					ir.IrInst.BinOp(4, "+", 1, 1, .U64),
+				]
+				term: ir.IrTerm.Ret(true, 4)
+			},
+		]
+		isNoGC: true
+		isNoReturn: false
+		isExport: false
+		isEntryMain: false
+		hasDefer: false
+		isVarArg: false
+		isBodyLowered: true
+	}
+	let rAgg3 = CompileArm64GprTest(t, fnAgg3, [triLayout], .Speed)
+	let lnkAgg3 = rAgg3.lnk
+	t.Assert(Arm64IsCalleeSavedAllocReg(lnkAgg3.curVRegRegs[1]), "GPR live across 3B agg Move must stay in X19..X28")
+}
+
+@Bench
+fun BenchArm64GprRegAllocEmitIrFunc(b: ^testing.Bench) {
+	let fn = MakeArm64HighPressureLeafFn()
+	let prog = MakeArm64PeepUnitProg(fn, [], .Speed)
+	let spec = target.NewTargetSpec(.AArch64, .Linux)
+	b.Iter { =>
+		var lnk = Arm64Linker.NewForSpec(spec)
+		lnk.EmitIrFunc(fn, prog)
+		b.Keep(lnk.assem.code.Len())
+	}
+}
