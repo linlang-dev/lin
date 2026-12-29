@@ -1189,3 +1189,566 @@ fun TestHttpServerDefaultKeepAliveUnlimitedAndExplicitLimit(t: ^testing.Test) {
 		limTask.Join()
 	}
 }
+
+@Test
+fun TestHttpAppendWireBytesRollbackAndParity(t: ^testing.Test) {
+	// 1. Exact wire parity across 200 OK fast path, custom status, HEAD, 204, Connection: close, and large body lengths.
+	let okResp = Response.Ok("Hello, World!")
+	let out: List[U8] = []
+	match okResp.AppendWireBytesWithConn(out, true, true) {
+		.Ok(ka) => t.Assert(ka, "200 OK without Connection header should keep alive")
+		.Err(e) => t.Fail("AppendWireBytesWithConn okResp failed: " + e.ToString())
+	}
+	let okWire = String.FromBytes(out.AsSlice())
+	t.Equal(okWire, okResp.FormatWithBody(true, true).Ok() ?? "")
+	t.Assert(okWire.StartsWith("HTTP/1.1 200 OK\r\n"))
+	t.Assert(okWire.Contains("Content-Length: 13\r\n"))
+	t.Assert(okWire.Contains("Connection: keep-alive\r\n"))
+	t.Assert(okWire.EndsWith("\r\n\r\nHello, World!"))
+
+	// HEAD response keeps Content-Length while omitting body.
+	out.Clear()
+	match okResp.AppendWireBytesWithConn(out, false, true) {
+		.Ok(ka) => t.Assert(ka)
+		.Err(e) => t.Fail("HEAD AppendWireBytesWithConn failed: " + e.ToString())
+	}
+	let headWire = String.FromBytes(out.AsSlice())
+	t.Equal(headWire, okResp.FormatWithBody(false, true).Ok() ?? "")
+	t.Assert(headWire.Contains("Content-Length: 13\r\n"))
+	t.Assert(headWire.EndsWith("\r\n\r\n"))
+
+	// Explicit Connection: close in response headers overrides wantKeepAlive=true without duplicate header.
+	var closeResp = Response.New(201, "Created", "done")
+	_ = closeResp.SetHeader("connection", "CLOSE")
+	out.Clear()
+	match closeResp.AppendWireBytesWithConn(out, true, true) {
+		.Ok(ka) => t.Assert(!ka, "explicit Connection: CLOSE must return effectiveKeepAlive=false")
+		.Err(e) => t.Fail("closeResp AppendWireBytesWithConn failed: " + e.ToString())
+	}
+	let closeWire = String.FromBytes(out.AsSlice())
+	t.Assert(closeWire.StartsWith("HTTP/1.1 201 Created\r\n"))
+	t.Assert(closeWire.Contains("connection: CLOSE\r\n"))
+	t.Assert(!closeWire.Contains("Connection: keep-alive\r\n"))
+	t.Assert(closeWire.EndsWith("\r\n\r\ndone"))
+
+	// Multi-digit (>100) Content-Length serialization.
+	let bigBodySb = StringBuilder.WithCapacity(256)
+	var bi = 0
+	for bi < 256 {
+		bigBodySb.AppendByte(b'x')
+		bi += 1
+	}
+	let bigResp = Response.Ok(bigBodySb.Build())
+	out.Clear()
+	match bigResp.AppendWireBytes(out, true, false) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("bigResp AppendWireBytes failed: " + e.ToString())
+	}
+	let bigWire = String.FromBytes(out.AsSlice())
+	t.Assert(bigWire.Contains("Content-Length: 256\r\n"))
+	t.Assert(bigWire.Contains("Connection: close\r\n"))
+
+	// 2. Rollback guarantee: invalid status, reason phrase, header name, or header value must NOT corrupt existing outBuf.
+	out.Clear()
+	match okResp.AppendWireBytes(out, true, true) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	let prefixLen = out.Len()
+	let prefixSnap = String.FromBytes(out.AsSlice())
+
+	let badStatusLow = Response.New(99, "Too Low", "x")
+	match badStatusLow.AppendWireBytes(out, true, true) {
+		.Ok(_) => t.Fail("expected InvalidStatusLine for status 99")
+		.Err(e) => t.Assert(e.kind == .InvalidStatusLine)
+	}
+	t.Equal(out.Len(), prefixLen)
+	t.Equal(String.FromBytes(out.AsSlice()), prefixSnap)
+
+	let badStatusHigh = Response.New(600, "Too High", "x")
+	match badStatusHigh.AppendWireBytes(out, true, true) {
+		.Ok(_) => t.Fail("expected InvalidStatusLine for status 600")
+		.Err(e) => t.Assert(e.kind == .InvalidStatusLine)
+	}
+	t.Equal(out.Len(), prefixLen)
+	t.Equal(String.FromBytes(out.AsSlice()), prefixSnap)
+
+	let badReason = Response.New(200, "OK\r\nX-Inject: 1", "x")
+	match badReason.AppendWireBytes(out, true, true) {
+		.Ok(_) => t.Fail("expected InvalidStatusLine for CRLF in reason phrase")
+		.Err(e) => t.Assert(e.kind == .InvalidStatusLine)
+	}
+	t.Equal(out.Len(), prefixLen)
+	t.Equal(String.FromBytes(out.AsSlice()), prefixSnap)
+
+	let badHdrName = Response.Ok("x")
+	badHdrName.headers.Set("X-Good", "1")
+	badHdrName.headers.Set("Bad Header Name", "2")
+	match badHdrName.AppendWireBytes(out, true, true) {
+		.Ok(_) => t.Fail("expected InvalidHeader for bad header name")
+		.Err(e) => t.Assert(e.kind == .InvalidHeader)
+	}
+	t.Equal(out.Len(), prefixLen, "outBuf must roll back completely on invalid header name")
+	t.Equal(String.FromBytes(out.AsSlice()), prefixSnap)
+
+	let badHdrVal = Response.Ok("x")
+	badHdrVal.headers.Set("X-Good", "1")
+	badHdrVal.headers.Set("X-Evil", "ok\r\nInjected: 1")
+	match badHdrVal.AppendWireBytes(out, true, true) {
+		.Ok(_) => t.Fail("expected InvalidHeader for CRLF in header value")
+		.Err(e) => t.Assert(e.kind == .InvalidHeader)
+	}
+	t.Equal(out.Len(), prefixLen, "outBuf must roll back completely on invalid header value")
+	t.Equal(String.FromBytes(out.AsSlice()), prefixSnap)
+}
+
+@Test
+fun TestHttpServerPipeline16HeadCloseAndFlushBatching(t: ^testing.Test) {
+	// Test BOTH ServeOne and ServeOneWithWriter across pipelining, HEAD, large flush threshold, Connection: close, and error flushing.
+	for useWriter in [false, true] {
+		var srv = match Server.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16), ServerConfig{
+			readTimeout: time.Duration.FromSeconds(5)
+			writeTimeout: time.Duration.FromSeconds(5)
+		}) {
+			.Ok(s) => s
+			.Err(e) => {
+				t.Fail("Server.Bind failed: " + e.ToString())
+				return
+			}
+		}
+		defer {
+			srv.Close()
+		}
+		let addr = srv.LocalAddr()
+
+		// 1. p=16 pipelined requests (mix of GET, HEAD, POST, ending with Connection: close) in a single TCP write.
+		let pipeTask = spawn {
+			if useWriter {
+				_ = srv.ServeOneWithWriter((req: Request, rw: ^ResponseWriter) => {
+					let resp = if req.method == "HEAD" {
+						Response.Ok("head-body-" + (req.Header("X-Seq") ?? ""))
+					} else if req.method == "POST" {
+						Response.Ok("post:" + req.body)
+					} else {
+						Response.Ok("get:" + (req.Header("X-Seq") ?? ""))
+					}
+					_ = rw.WriteResponse(resp)
+				})
+			} else {
+				_ = srv.ServeOne((req: Request) => {
+					if req.method == "HEAD" {
+						return Response.Ok("head-body-" + (req.Header("X-Seq") ?? ""))
+					}
+					if req.method == "POST" {
+						return Response.Ok("post:" + req.body)
+					}
+					Response.Ok("get:" + (req.Header("X-Seq") ?? ""))
+				})
+			}
+		}
+
+		let batchSb = StringBuilder.WithCapacity(2048)
+		let methods: List[String] = []
+		var i = 0
+		for i < 16 {
+			let seq = i.ToString()
+			if i == 15 {
+				batchSb.Append("GET /r HTTP/1.1\r\nHost: localhost\r\nX-Seq: " + seq + "\r\nConnection: close\r\n\r\n")
+				methods.Push("GET")
+			} else if i % 4 == 1 {
+				batchSb.Append("HEAD /h HTTP/1.1\r\nHost: localhost\r\nX-Seq: " + seq + "\r\n\r\n")
+				methods.Push("HEAD")
+			} else if i % 4 == 2 {
+				let payload = "p" + seq
+				batchSb.Append("POST /p HTTP/1.1\r\nHost: localhost\r\nX-Seq: " + seq +
+					"\r\nContent-Length: " + payload.Len().ToString() + "\r\n\r\n" + payload)
+				methods.Push("POST")
+			} else {
+				batchSb.Append("GET /r HTTP/1.1\r\nHost: localhost\r\nX-Seq: " + seq + "\r\n\r\n")
+				methods.Push("GET")
+			}
+			i += 1
+		}
+
+		var c1 = match net.TcpStream.Connect(addr) {
+			.Ok(c) => c
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		match io.WriteAll[net.TcpStream](var c1, batchSb.Build().Bytes()) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Fail("pipeline write failed: " + e.ToString())
+				c1.Close()
+				pipeTask.Join()
+				return
+			}
+		}
+		var br1 = io.BufReader[net.TcpStream].New(c1)
+		i = 0
+		for i < 16 {
+			let seq = i.ToString()
+			let m = methods[i]
+			let pair = match ReadResponseWithKeepAlive[net.TcpStream](
+				var br1,
+				m,
+				DEFAULT_MAX_HEADER_BYTES,
+				DEFAULT_MAX_BODY_BYTES,
+				false,
+			) {
+				.Ok(p) => p
+				.Err(e) => {
+					t.Fail("pipeline resp " + seq + " failed: " + e.ToString())
+					c1.Close()
+					pipeTask.Join()
+					return
+				}
+			}
+			t.Equal(pair.0.status, 200)
+			if m == "HEAD" {
+				let expectedCl = ("head-body-" + seq).Len().ToString()
+				t.Equal(pair.0.Header("Content-Length") ?? "", expectedCl)
+				t.Equal(pair.0.body, "")
+			} else if m == "POST" {
+				t.Equal(pair.0.body, "post:p" + seq)
+			} else {
+				t.Equal(pair.0.body, "get:" + seq)
+			}
+			if i < 15 {
+				t.Assert(pair.1, "pipelined response " + seq + " should stay keep-alive")
+			} else {
+				t.Equal(pair.0.Header("Connection") ?? "", "close")
+				t.Assert(!pair.1, "final Connection: close response must not keep alive")
+			}
+			i += 1
+		}
+		let eofBuf: List[U8] = []
+		match br1.Read(eofBuf, 1) {
+			.Ok(n) => t.Equal(n, 0, "expected EOF after Connection: close response")
+			.Err(_) => {}
+		}
+		c1.Close()
+		pipeTask.Join()
+
+		// 2. Large p=16 pipeline exceeding the 16 KiB outBuf flush threshold (16 * 2048 B = 32 KiB).
+		let padSb = StringBuilder.WithCapacity(2040)
+		var pi = 0
+		for pi < 2040 {
+			padSb.AppendByte(b'A')
+			pi += 1
+		}
+		let bigPad = padSb.Build()
+		let bigTask = spawn {
+			if useWriter {
+				_ = srv.ServeOneWithWriter((req: Request, rw: ^ResponseWriter) => {
+					_ = rw.WriteResponse(Response.Ok((req.Header("X-Seq") ?? "") + ":" + bigPad))
+				})
+			} else {
+				_ = srv.ServeOne((req: Request) => Response.Ok((req.Header("X-Seq") ?? "") + ":" + bigPad))
+			}
+		}
+		let bigReqSb = StringBuilder.WithCapacity(1024)
+		i = 0
+		for i < 16 {
+			if i == 15 {
+				bigReqSb.Append("GET /big HTTP/1.1\r\nHost: localhost\r\nX-Seq: " + i.ToString() + "\r\nConnection: close\r\n\r\n")
+			} else {
+				bigReqSb.Append("GET /big HTTP/1.1\r\nHost: localhost\r\nX-Seq: " + i.ToString() + "\r\n\r\n")
+			}
+			i += 1
+		}
+		var c2 = match net.TcpStream.Connect(addr) {
+			.Ok(c) => c
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		_ = io.WriteAll[net.TcpStream](var c2, bigReqSb.Build().Bytes())
+		var br2 = io.BufReader[net.TcpStream].New(c2)
+		i = 0
+		for i < 16 {
+			let seq = i.ToString()
+			let pair = match ReadResponseWithKeepAlive[net.TcpStream](
+				var br2,
+				"GET",
+				DEFAULT_MAX_HEADER_BYTES,
+				DEFAULT_MAX_BODY_BYTES,
+				false,
+			) {
+				.Ok(p) => p
+				.Err(e) => {
+					t.Fail("big pipeline resp " + seq + " failed: " + e.ToString())
+					c2.Close()
+					bigTask.Join()
+					return
+				}
+			}
+			t.Equal(pair.0.status, 200)
+			t.Equal(pair.0.body.Len(), seq.Len() + 1 + 2040)
+			t.Assert(pair.0.body.StartsWith(seq + ":AAA"))
+			i += 1
+		}
+		c2.Close()
+		bigTask.Join()
+
+		// 3. Handler setting Connection: close mid-pipeline flushes prior buffered response + closing response and closes immediately.
+		let closeMidTask = spawn {
+			if useWriter {
+				_ = srv.ServeOneWithWriter((req: Request, rw: ^ResponseWriter) => {
+					if req.path == "/close" {
+						var r = Response.Ok("closing-now")
+						_ = r.SetHeader("Connection", "close")
+						_ = rw.WriteResponse(r)
+						return
+					}
+					_ = rw.WriteResponse(Response.Ok("ok:" + req.path))
+				})
+			} else {
+				_ = srv.ServeOne((req: Request) => {
+					if req.path == "/close" {
+						var r = Response.Ok("closing-now")
+						_ = r.SetHeader("Connection", "close")
+						return r
+					}
+					Response.Ok("ok:" + req.path)
+				})
+			}
+		}
+		var c3 = match net.TcpStream.Connect(addr) {
+			.Ok(c) => c
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		let midPipe = "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n" +
+			"GET /close HTTP/1.1\r\nHost: localhost\r\n\r\n" +
+			"GET /unreachable HTTP/1.1\r\nHost: localhost\r\n\r\n"
+		_ = io.WriteAll[net.TcpStream](var c3, midPipe.Bytes())
+		var br3 = io.BufReader[net.TcpStream].New(c3)
+		let r3a = match ReadResponseWithKeepAlive[net.TcpStream](
+			var br3,
+			"GET",
+			DEFAULT_MAX_HEADER_BYTES,
+			DEFAULT_MAX_BODY_BYTES,
+			false,
+		) {
+			.Ok(p) => p
+			.Err(e) => {
+				t.Fail("close-mid r1 failed: " + e.ToString())
+				c3.Close()
+				closeMidTask.Join()
+				return
+			}
+		}
+		t.Equal(r3a.0.body, "ok:/first")
+		t.Assert(r3a.1)
+		let r3b = match ReadResponseWithKeepAlive[net.TcpStream](
+			var br3,
+			"GET",
+			DEFAULT_MAX_HEADER_BYTES,
+			DEFAULT_MAX_BODY_BYTES,
+			false,
+		) {
+			.Ok(p) => p
+			.Err(e) => {
+				t.Fail("close-mid r2 failed: " + e.ToString())
+				c3.Close()
+				closeMidTask.Join()
+				return
+			}
+		}
+		t.Equal(r3b.0.body, "closing-now")
+		t.Assert(!r3b.1)
+		let eofBuf3: List[U8] = []
+		match br3.Read(eofBuf3, 1) {
+			.Ok(n) => t.Equal(n, 0, "server must close immediately after handler Connection: close")
+			.Err(_) => {}
+		}
+		c3.Close()
+		closeMidTask.Join()
+
+		// 4. Pipelined Request 1 followed by malformed Request 2 framing error flushes Response 1 intact + 400 Bad Request.
+		let errFlushTask = spawn {
+			if useWriter {
+				_ = srv.ServeOneWithWriter((req: Request, rw: ^ResponseWriter) => {
+					_ = rw.WriteResponse(Response.Ok("before-err:" + req.path))
+				})
+			} else {
+				_ = srv.ServeOne((req: Request) => Response.Ok("before-err:" + req.path))
+			}
+		}
+		var c4 = match net.TcpStream.Connect(addr) {
+			.Ok(c) => c
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		let errPipe = "GET /good HTTP/1.1\r\nHost: localhost\r\n\r\nGET /bad HTTP/1.1\r\nHost: x\nEvil: 1\r\n\r\n"
+		_ = io.WriteAll[net.TcpStream](var c4, errPipe.Bytes())
+		var br4 = io.BufReader[net.TcpStream].New(c4)
+		let r4a = match ReadResponseWithKeepAlive[net.TcpStream](
+			var br4,
+			"GET",
+			DEFAULT_MAX_HEADER_BYTES,
+			DEFAULT_MAX_BODY_BYTES,
+			false,
+		) {
+			.Ok(p) => p
+			.Err(e) => {
+				t.Fail("err-flush r1 failed: " + e.ToString())
+				c4.Close()
+				errFlushTask.Join()
+				return
+			}
+		}
+		t.Equal(r4a.0.status, 200)
+		t.Equal(r4a.0.body, "before-err:/good")
+		let r4b = match ReadResponseWithKeepAlive[net.TcpStream](
+			var br4,
+			"GET",
+			DEFAULT_MAX_HEADER_BYTES,
+			DEFAULT_MAX_BODY_BYTES,
+			false,
+		) {
+			.Ok(p) => p
+			.Err(e) => {
+				t.Fail("err-flush 400 failed: " + e.ToString())
+				c4.Close()
+				errFlushTask.Join()
+				return
+			}
+		}
+		t.Equal(r4b.0.status, 400)
+		t.Assert(!r4b.1)
+		c4.Close()
+		errFlushTask.Join()
+	}
+
+	// 5. ServeOne handler returning invalid response header mid-pipeline does not corrupt Response 1 in outBuf.
+	var srvBad = match Server.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16), ServerConfig{}) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Server.Bind bad-resp failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		srvBad.Close()
+	}
+	let badTask = spawn {
+		_ = srvBad.ServeOne((req: Request) => {
+			if req.path == "/bad-resp" {
+				let r = Response.Ok("corrupt")
+				r.headers.Set("X-Bad", "v\r\nInject: 1")
+				return r
+			}
+			Response.Ok("clean-first")
+		})
+	}
+	var cBad = match net.TcpStream.Connect(srvBad.LocalAddr()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = io.WriteAll[net.TcpStream](
+		var cBad,
+		"GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\nGET /bad-resp HTTP/1.1\r\nHost: localhost\r\n\r\n".Bytes(),
+	)
+	var brBad = io.BufReader[net.TcpStream].New(cBad)
+	let rb1 = match ReadResponseWithKeepAlive[net.TcpStream](var brBad, "GET", DEFAULT_MAX_HEADER_BYTES, DEFAULT_MAX_BODY_BYTES, false) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("bad-resp r1 failed: " + e.ToString())
+			cBad.Close()
+			badTask.Join()
+			return
+		}
+	}
+	t.Equal(rb1.0.status, 200)
+	t.Equal(rb1.0.body, "clean-first")
+	let rb2 = match ReadResponseWithKeepAlive[net.TcpStream](var brBad, "GET", DEFAULT_MAX_HEADER_BYTES, DEFAULT_MAX_BODY_BYTES, false) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("bad-resp r2 failed: " + e.ToString())
+			cBad.Close()
+			badTask.Join()
+			return
+		}
+	}
+	t.Equal(rb2.0.status, 500)
+	t.Assert(!rb2.1)
+	cBad.Close()
+	badTask.Join()
+
+	// 6. ServeOneWithWriter pipelined WriteResponse followed by WriteHeader(101) + Hijack preserves strict wire ordering.
+	var srvUpg = match Server.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16), ServerConfig{}) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Server.Bind upg failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		srvUpg.Close()
+	}
+	let upgTask = spawn {
+		_ = srvUpg.ServeOneWithWriter((req: Request, rw: ^ResponseWriter) => {
+			if req.path == "/pre" {
+				_ = rw.WriteResponse(Response.Ok("pre-ok"))
+				return
+			}
+			let hdrs: Map[String, String] = [:]
+			hdrs.Set("Connection", "Upgrade")
+			hdrs.Set("Upgrade", "echo")
+			if let .Err(_) = rw.WriteHeader(101, "Switching Protocols", hdrs) {
+				return
+			}
+			if let .Ok(pair) = rw.Hijack() {
+				var raw = pair.0
+				let buf = pair.1
+				defer {
+					raw.Close()
+				}
+				for buf.Len() < 4 {
+					match raw.Read(buf, 16) {
+						.Ok(n) => {
+							if n == 0 {
+								break
+							}
+						}
+						.Err(_) => break
+					}
+				}
+				_ = io.WriteAll[Conn](var raw, ("HIJ:" + String.FromBytes(buf.AsSlice())).Bytes())
+			}
+		})
+	}
+	var cUpg = match net.TcpStream.Connect(srvUpg.LocalAddr()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let upgPipe = "GET /pre HTTP/1.1\r\nHost: localhost\r\n\r\n" + "GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\nraw4"
+	_ = io.WriteAll[net.TcpStream](var cUpg, upgPipe.Bytes())
+	let allUpg = match io.ReadAll[net.TcpStream](var cUpg) {
+		.Ok(bs) => String.FromBytes(bs.AsSlice())
+		.Err(e) => {
+			t.Fail("upg ReadAll failed: " + e.ToString())
+			""
+		}
+	}
+	cUpg.Close()
+	upgTask.Join()
+	t.Assert(allUpg.StartsWith("HTTP/1.1 200 OK\r\n"), "pipelined Response 1 must precede 101 Switching Protocols")
+	t.Assert(allUpg.Contains("\r\n\r\npre-okHTTP/1.1 101 Switching Protocols\r\n"))
+	t.Assert(allUpg.EndsWith("\r\n\r\nHIJ:raw4"))
+}
