@@ -2,7 +2,41 @@
 
 本文件是 Lin 的唯一进度清单。**只维护阶段勾选与当前焦点，不写按提交堆积的过程日记。**
 
-当前阶段：**M1–M12 已全部收口（100% 自举、29 目标零外部工具链、AI-Native 工具链与 `lin audit`/`lin fix`、2B `.lmod` 独立编译、`--strip`/`--split-debug`/Windows `.pdb`/`lin profile`、`--hot-update` V2，以及 M12 高吞吐密码学/泛型 `std.tls.Stream[S]`/批量 UDP 与内核零拷贝/GC `LIN_MEMLIMIT` 与物理页归还/轻量 PGO 与循环优化）**
+当前阶段：**M1–M12 已全部收口（100% 自举、29 目标零外部工具链、AI-Native 工具链与 `lin audit`/`lin fix`、2B `.lmod` 独立编译、`--strip`/`--split-debug`/Windows `.pdb`/`lin profile`、`--hot-update` V2，以及 M12 高吞吐密码学/泛型 `std.tls.Stream[S]`/批量 UDP 与内核零拷贝/GC `LIN_MEMLIMIT` 与物理页归还/轻量 PGO 与循环优化）；下一阶段规划：M13（`0.23.0` 周期，新 OS 移植便利性与 PAL 抽象层）**
+
+---
+
+## M13：新 OS 移植便利性与 PAL 抽象层（`0.23.0` 周期，规划中）
+
+目标：将散落在 `runtime/`、`std/`、`core/cpu/` 与 `compiler/backend/` 的 247 处 `BuildTarget.OS` 平台分支收口为清晰的双层 PAL（Platform Abstraction Layer）与表驱动配置，使新 POSIX OS 的接入成本降至「1 份常量/布局表 + 1 条目标描述」，并让非 POSIX 自研 OS 通过静态库与 12 个 C ABI 钩子免改编译器跑通完整 GC 与纯 GC 标准库（严守零虚假运行时桩铁律）。
+
+### Phase 1：双层 PAL 契约、表驱动收口与防腐门禁（前置基础）
+
+- [ ] **双层 PAL 契约与表驱动 OS 常量/元数据收口**：
+  - 定义 **Tier 0 最小自举契约（12 个 C ABI 原语）**：`lin_pal_alloc_pages`、`lin_pal_free_pages`、`lin_pal_write_stdout`、`lin_pal_write_stderr`、`lin_pal_exit`、`lin_pal_abort`、`lin_pal_monotonic_ns`、`lin_pal_wall_ns`、`lin_pal_random_bytes`、`lin_pal_stack_bounds`（单线程 GC 可免注册），以及可选 `lin_pal_yield` / `lin_pal_sleep_ns`；同步定义 **Tier 1 并发/网络/FS 契约**（线程/互斥/条件变量、Netpoller、文件与进程）。
+  - 将 `runtime/platform_unix.lin`、`runtime/native/`、`std/{fs,net,os,process,ffi}/` 中的 OS 常量与结构体偏移（`errno`、`O_*`、`MAP_*`、`SOL_SOCKET`/`SO_*`、`stat`/`sockaddr`/`sigaction`/`dirent`）收口为单文件表驱动 `runtime/pal/pal_<os>.lin`；同步将 `compiler/backend/` 中的 ELF `PT_INTERP`/`DT_NEEDED`/`libc` 入口元数据收口至 `compiler/target/`，并将 `core/cpu/cpu.lin` 对未知/自定义 OS 收敛为安全 baseline ISA 默认值（绝不发非法 syscall）。
+  - 保持 `std` 能力裁剪 100% 绑定 `BuildTarget.HAS_*` 能力位而非 `OS` 枚举，确保新目标按能力位自动复用全部 `core.*` 与纯 GC `std`（`alloc`/`bytes`/`strings`/`json`/`serde`/`crypto`/`encoding`/`hash`/`io`/`path`/`testing`）。
+- [ ] **移植指南与分层冒烟测试 + CI 防腐门禁**：
+  - 新增 `docs/porting-new-os.md`（含 Tier 0/Tier 1 契约表、新增 OS 清单、表驱动常量模板与自研 OS 链接示例）；
+  - 建立 Tier 0 / Tier 1 分层移植冒烟测试集，并将交叉编译产物检查与导出/未定义符号白名单校验纳入 `just check` / Tier 4，防止 PAL 契约随日常提交腐烂。
+
+### Phase 2：`posix-generic` 通用适配层与 BSD 双标杆验证（依赖 Phase 1）
+
+- [ ] **抽取 `posix-generic` 通用 POSIX 适配层**：
+  - 共享 `mmap`/`munmap`/`madvise`、`pthread` 线程与同步原语、`clock_gettime`、`open`/`read`/`write` 等通用 POSIX 路径，各 Unix OS 仅保留薄常量/偏移表与链接器元数据；
+  - 新增基于 POSIX `poll(2)` 的通用 Netpoller 后端（明确处理水平触发 LT 与现有 ET `WaitSlot` 语义差异：唤醒后立即摘除兴趣位防 100% CPU 忙等），作为新 POSIX 目标低门槛默认后端，`kqueue`/`epoll` 作为 Tier 1 高性能特化。
+- [ ] **FreeBSD 闭环 + 全新 BSD（NetBSD / OpenBSD）空白标杆验证**：
+  - 补齐现有半落地 FreeBSD 的 `kqueue` Netpoller 绑定与 ELF64 链接验证；
+  - 选择此前仓库零代码的 **NetBSD 或 OpenBSD** 作为验收标杆，验证「仅新增 1 份 `pal_<os>.lin` 常量表 + 1 条 `target.lin` 配置、零改动核心 `runtime/`/`std/` 逻辑」即可交叉编译通过分层冒烟测试。
+
+### Phase 3：非 POSIX 自研 OS 外部 PAL（`--target <arch>-custom`，依赖 Phase 1）
+
+- [ ] **单线程优雅降级与非 `PT_TLS` 模式**：
+  - 为原生后端与 `runtime/native/native_gc.lin` 新增单线程模式（复用单线程增量 Mark-Sweep 思路，跳过 STW 挂起信号、`pthread` 锁与 `PAGE_GUARD` 协程栈），并将 `@ThreadLocal` 与 `gGcThread` 降级为普通全局静态变量，消除对宿主 ELF `PT_TLS`（`fs:` / `tpidr_el0`）的硬依赖。
+- [ ] **外部 PAL 目标 `--target <arch>-custom` 与静态库交付闭环**：
+  - 明确与现有目标的边界：`*-none`（`bare`：`HAS_GC=false`） / `wasm32-wasi`（`HAS_GC=true, HAS_FS=true, HAS_THREADS=false`） / `*-custom`（默认 `HAS_GC=true` 单线程、`HAS_THREADS/FS/NET/PROCESS=false`，未声明能力一律由 `SEM065` 编译期拦截，绝不提供虚假运行时桩）；
+  - 以 `--emit staticlib`（`.a`）+ 自动/配套 C 头文件 `lin_pal.h`（12 个 `lin_pal_*` C ABI 声明）及 ~60 行参考 `lin_pal_posix_stub.c` 为一等交付物，支持自研 OS 免改编译器直接链接运行完整 GC 与纯 GC 标准库；
+  - **硬性验收门禁**：在 CI（Linux/macOS/Windows）实测 `lin build --target x86_64-custom --emit staticlib` + 外部 C 链接 `lin_pal_posix_stub.c` 跑通 GC 分配/回收、`std.json`、`std.crypto` 与 `recover` 端到端闭环，并校验 `.a` 未定义符号严格为 12 个 `lin_pal_*` 契约的子集。
 
 ---
 
