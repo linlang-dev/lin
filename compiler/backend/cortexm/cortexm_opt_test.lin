@@ -1,0 +1,657 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
+
+import diag
+import ir
+import std.fs
+import std.testing
+import syntax
+import backend.natcore
+
+struct CmHwBitopCounts {
+	pub clz: I64
+	pub rbit: I64
+	pub rev: I64
+	pub rev16: I64
+	pub ror: I64
+	pub narrow16: I64
+	pub movwMovtPairs: I64
+}
+
+fun CmReadU16LE(bytes: List[U8], off: I64) -> I64 {
+	(bytes[off] as I64) | ((bytes[off + 1] as I64) << 8)
+}
+
+fun CmReadU32LE(bytes: List[U8], off: I64) -> I64 {
+	(bytes[off] as I64) | ((bytes[off + 1] as I64) << 8) | ((bytes[off + 2] as I64) << 16) |
+		((bytes[off + 3] as I64) << 24)
+}
+
+/// Scans Thumb-2 machine code bytes `[startOff, endOff)` (properly stepping 2B for 16-bit and 4B for 32-bit insns).
+fun CmScanThumbInstructions(code: List[U8], startOff: I64, endOff: I64) -> CmHwBitopCounts {
+	var c = CmHwBitopCounts{
+		clz: 0
+		rbit: 0
+		rev: 0
+		rev16: 0
+		ror: 0
+		narrow16: 0
+		movwMovtPairs: 0
+	}
+	var i = startOff
+	var prevWasMovw = false
+	for i + 1 < endOff && i + 1 < code.Len() {
+		let hw1 = CmReadU16LE(code, i)
+		let top5 = (hw1 >> 11) & 0x1F
+		let is32 = top5 == 0x1D || top5 == 0x1E || top5 == 0x1F
+		if is32 && i + 3 < endOff && i + 3 < code.Len() {
+			let hw2 = CmReadU16LE(code, i + 2)
+			if (hw1 & 0xFFF0) == 0xFAB0 && (hw2 & 0xF0F0) == 0xF080 {
+				c.clz += 1
+			}
+			if (hw1 & 0xFFF0) == 0xFA90 && (hw2 & 0xF0F0) == 0xF0A0 {
+				c.rbit += 1
+			}
+			if (hw1 & 0xFFF0) == 0xFA90 && (hw2 & 0xF0F0) == 0xF080 {
+				c.rev += 1
+			}
+			if (hw1 & 0xFFF0) == 0xFA90 && (hw2 & 0xF0F0) == 0xF090 {
+				c.rev16 += 1
+			}
+			if (hw1 == 0xEA4F && (hw2 & 0x0030) == 0x0030) ||
+					((hw1 & 0xFFF0) == 0xFA60 && (hw2 & 0xF0F0) == 0xF000) {
+				c.ror += 1
+			}
+			let isMovw = (hw1 & 0xFBF0) == 0xF240
+			let isMovt = (hw1 & 0xFBF0) == 0xF2C0
+			if isMovt && prevWasMovw {
+				c.movwMovtPairs += 1
+			}
+			prevWasMovw = isMovw
+			i += 4
+		} else {
+			c.narrow16 += 1
+			if (hw1 & 0xFFC0) == 0xBA00 {
+				c.rev += 1
+			}
+			if (hw1 & 0xFFC0) == 0xBA40 {
+				c.rev16 += 1
+			}
+			prevWasMovw = false
+			i += 2
+		}
+	}
+	c
+}
+
+fun CmBytesContainAscii(bytes: List[U8], needle: String) -> Bool {
+	let nLen = needle.Len()
+	if nLen == 0 || bytes.Len() < nLen {
+		return false
+	}
+	var i = 0
+	for i + nLen <= bytes.Len() {
+		var ok = true
+		var j = 0
+		for j < nLen {
+			if bytes[i + j] != needle.ByteAt(j) {
+				ok = false
+				break
+			}
+			j += 1
+		}
+		if ok {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun CmCountAsciiOccurrences(bytes: List[U8], needle: String) -> I64 {
+	let nLen = needle.Len()
+	if nLen == 0 || bytes.Len() < nLen {
+		return 0
+	}
+	var cnt = 0
+	var i = 0
+	for i + nLen <= bytes.Len() {
+		var ok = true
+		var j = 0
+		for j < nLen {
+			if bytes[i + j] != needle.ByteAt(j) {
+				ok = false
+				break
+			}
+			j += 1
+		}
+		if ok {
+			cnt += 1
+			i += nLen
+		} else {
+			i += 1
+		}
+	}
+	cnt
+}
+
+fun MakeCmOptSlot(id: I64, name: String, linType: String, sz: I64, al: I64) -> ir.IrSlot {
+	ir.IrSlot{
+		id: id
+		name: name
+		linType: linType
+		layoutId: -1
+		size: sz
+		align: al
+		isGcRoot: false
+		isPinned: false
+		isVarParam: false
+	}
+}
+
+fun MakeCmOptParam(name: String, linType: String, k: ir.IrValKind, sz: I64, sid: I64) -> ir.IrParam {
+	ir.IrParam{
+		name: name
+		linType: linType
+		kind: k
+		size: sz
+		isVar: false
+		slotId: sid
+	}
+}
+
+fun MakeCmOptVReg(id: I64, k: ir.IrValKind, linType: String, sz: I64) -> ir.IrVReg {
+	ir.IrVReg{
+		id: id
+		kind: k
+		linType: linType
+		size: sz
+	}
+}
+
+fun MakeCmOptProg(funcs: List[^ir.IrFunc], mode: ir.IrOptMode) -> ^ir.IrProgram {
+	let sess = ir.NewCompileSessionForTarget("none", "thumbv7em").WithOptMode(mode)
+	box ir.IrProgram{
+		layouts: []
+		layoutByType: [:]
+		globals: []
+		globalBySym: [:]
+		externs: []
+		externBySym: [:]
+		vtables: []
+		vtableByKey: [:]
+		funcs: funcs
+		funcByName: [:]
+		strPool: [:]
+		byteStrPool: [:]
+		testEntries: []
+		benchEntries: []
+		hasMain: false
+		panicHandlerSym: ""
+		testMode: false
+		benchMode: false
+		targetArch: "thumbv7em"
+		errors: []
+		session: sess
+	}
+}
+
+fun CmMcuWorkloadSource() -> String {
+	"""
+	@file:NoGC
+	@file:Unsafe
+
+	pub fun DeadHelper() -> String {
+		"DEAD_RODATA_SENTINEL_NEVER_REACHABLE_XYZ9876"
+	}
+
+	@Inline(false)
+	fun LeafAddShift(a: U32, b: U32) -> U32 {
+		((a + 7u32) ^ (b << 3u32)) & 0xFFu32
+	}
+
+	@Inline(false)
+	fun MmioBurst(base: U32) -> U32 {
+		unsafe {
+			asm("memory") {}
+			*(0x40020000u32 as *U32) = base
+			asm("memory") {}
+			*(0x40020004u32 as *U32) = base + 1u32
+			asm("memory") {}
+			*(0x40020008u32 as *U32) = base + 2u32
+			asm("memory") {}
+			*(0x4002000Cu32 as *U32) = base + 3u32
+			asm("memory") {}
+			let v0 = *(0x40020000u32 as *U32)
+			asm("memory") {}
+			let v1 = *(0x40020004u32 as *U32)
+			asm("memory") {}
+			let v2 = *(0x40020008u32 as *U32)
+			asm("memory") {}
+			let v3 = *(0x4002000Cu32 as *U32)
+			asm("memory") {}
+			v0 ^ v1 ^ v2 ^ v3
+		}
+	}
+
+	@Inline(false)
+	fun BitIdioms(x: U32) -> U32 {
+		let r = (x << 7u32) | (x >> 25u32)
+		let b32 = ((r & 0x000000FFu32) << 24u32) | ((r & 0x0000FF00u32) << 8u32) |
+			((r & 0x00FF0000u32) >> 8u32) | ((r & 0xFF000000u32) >> 24u32)
+		let b16 = (((b32 as U16) & 0x00FFu16) << 8u16) | (((b32 as U16) & 0xFF00u16) >> 8u16)
+		b32 ^ (b16 as U32)
+	}
+
+	@Inline(false)
+	fun SumLoop(n: I32) -> I32 {
+		var acc: I32 = 0i32
+		var i: I32 = 0i32
+		for i < n {
+			if (i & 1i32) == 0i32 {
+				acc += i * 4i32 + 1i32
+			} else {
+				acc += i
+			}
+			i += 1i32
+		}
+		acc
+	}
+
+	pub fun Main() -> I64 {
+		let deadFlag = 0
+		if deadFlag != 0 {
+			_ = DeadHelper()
+		}
+		let s1 = "DUP_TAG_HELLO_MCU"
+		let s2 = "DUP_TAG_HELLO_MCU"
+		let a = LeafAddShift(10u32, 3u32)
+		let b = BitIdioms(a)
+		let c = MmioBurst(b)
+		let d = SumLoop(16i32)
+		(c as I64) + (d as I64) + s1.Len() + s2.Len()
+	}
+	"""
+}
+
+@Test
+fun TestCortexMOptFourTierGatingAndFlashReduction(t: ^testing.Test) {
+	let pr = syntax.ParseSource(CmMcuWorkloadSource())
+	t.Equal(pr.errors.Len(), 0)
+	let dir = t.TempDir()
+	let mem = natcore.CortexMMemLayout{}
+
+	let modes: List[ir.IrOptMode] = [.None, .Default, .Size, .Speed]
+	let flashSizes: List[I64] = []
+	let binPaths: List[String] = []
+	var mi = 0
+	for m in modes {
+		let sess = ir.NewCompileSessionForTarget("none", "thumbv7em").WithOptMode(m)
+		let outBin = dir + "/mcu_" + mi.ToString() + ".bin"
+		let errs = CompileNativeCortexMWithSession([pr.file], outBin, mem, sess)
+		t.Equal(errs.Len(), 0)
+		let bytes = fs.ReadBytes(outBin).Ok() ?? []
+		t.Assert(bytes.Len() > 32)
+		flashSizes.Push(bytes.Len())
+		binPaths.Push(outBin)
+		mi += 1
+	}
+
+	// #439 4-tier gating: default / size / speed must be substantially smaller than none
+	t.Assert(flashSizes[1] < flashSizes[0] * 70 / 100, "default Flash must be < 70% of none")
+	t.Assert(flashSizes[2] < flashSizes[0] * 70 / 100, "size Flash must be < 70% of none")
+	t.Assert(flashSizes[3] < flashSizes[0] * 70 / 100, "speed Flash must be < 70% of none")
+
+	// Verify dead string trimming & duplicate string deduplication in .rodata
+	let noneBytes = fs.ReadBytes(binPaths[0]).Ok() ?? []
+	let sizeBytes = fs.ReadBytes(binPaths[2]).Ok() ?? []
+	t.Assert(
+		CmBytesContainAscii(noneBytes, "DEAD_RODATA_SENTINEL_NEVER_REACHABLE_XYZ9876"),
+		"expected dead string present in --opt none",
+	)
+	t.Assert(
+		!CmBytesContainAscii(sizeBytes, "DEAD_RODATA_SENTINEL_NEVER_REACHABLE_XYZ9876"),
+		"expected dead string trimmed in --opt size",
+	)
+	t.Equal(CmCountAsciiOccurrences(sizeBytes, "DUP_TAG_HELLO_MCU"), 1)
+
+	// Verify hardware bit idioms & narrow 16-bit Thumb encodings fired in size mode, NOT in none mode
+	let noneScan = CmScanThumbInstructions(noneBytes, 8, noneBytes.Len())
+	let sizeScan = CmScanThumbInstructions(sizeBytes, 8, sizeBytes.Len())
+	t.Assert(sizeScan.ror >= 1, "expected hardware ROR.W in optimized Cortex-M output")
+	t.Assert(sizeScan.rev >= 1, "expected hardware REV in optimized Cortex-M output")
+	t.Assert(sizeScan.rev16 >= 1, "expected hardware REV16 in optimized Cortex-M output")
+	t.Assert(sizeScan.narrow16 > noneScan.narrow16, "expected more 16-bit narrow Thumb insns in opt mode")
+	t.Equal(noneScan.ror, 0)
+	t.Equal(noneScan.rev, 0)
+	t.Equal(noneScan.rev16, 0)
+}
+
+@Test
+fun TestCortexMHardwareBitOpsClzRbitRevRev16Ror(t: ^testing.Test) {
+	// Construct an IR function exercising CallDirect to all core.bits intrinsics
+	let slots: List[ir.IrSlot] = [
+		MakeCmOptSlot(0, "x", "U32", 4, 4),
+		MakeCmOptSlot(1, "y", "U64", 8, 8),
+	]
+	let params: List[ir.IrParam] = [
+		MakeCmOptParam("x", "U32", .U32, 4, 0),
+		MakeCmOptParam("y", "U64", .U64, 8, 1),
+	]
+	let vregs: List[ir.IrVReg] = [
+		MakeCmOptVReg(0, .Ptr, "*U32", 4),
+		MakeCmOptVReg(1, .U32, "U32", 4),
+		MakeCmOptVReg(2, .I64, "I64", 8),
+		MakeCmOptVReg(3, .I64, "I64", 8),
+		MakeCmOptVReg(4, .U16, "U16", 2),
+		MakeCmOptVReg(5, .U32, "U32", 4),
+		MakeCmOptVReg(6, .U32, "U32", 4),
+		MakeCmOptVReg(7, .I64, "I64", 8),
+		MakeCmOptVReg(8, .Ptr, "*U64", 4),
+		MakeCmOptVReg(9, .U64, "U64", 8),
+		MakeCmOptVReg(10, .I64, "I64", 8),
+		MakeCmOptVReg(11, .I64, "I64", 8),
+		MakeCmOptVReg(12, .U64, "U64", 8),
+	]
+	// clz32
+	// ctz32
+	// bswap16
+	// bswap32
+	// rotl32 const
+	// const 7
+	// clz64
+	// ctz64
+	// bswap64
+	let insts: List[ir.IrInst] = [
+		ir.IrInst.SlotAddr(0, 0),
+		ir.IrInst.Load(1, 0, 0, .U32, 4),
+		ir.IrInst.ConstInt(7, 7, .I64),
+		ir.IrInst.CallDirect(2, "lin_fn_mod_bits_LeadingZeros32", [1], .I64, 8),
+		ir.IrInst.CallDirect(3, "lin_fn_mod_bits_TrailingZeros32", [1], .I64, 8),
+		ir.IrInst.CallDirect(4, "lin_fn_mod_bits_SwapBytes16", [1], .U16, 2),
+		ir.IrInst.CallDirect(5, "lin_fn_mod_bits_SwapBytes32", [1], .U32, 4),
+		ir.IrInst.CallDirect(6, "lin_fn_mod_bits_RotateLeft32", [1, 7], .U32, 4),
+		ir.IrInst.SlotAddr(8, 1),
+		ir.IrInst.Load(9, 8, 0, .U64, 8),
+		ir.IrInst.CallDirect(10, "lin_fn_mod_bits_LeadingZeros64", [9], .I64, 8),
+		ir.IrInst.CallDirect(11, "lin_fn_mod_bits_TrailingZeros64", [9], .I64, 8),
+		ir.IrInst.CallDirect(12, "lin_fn_mod_bits_SwapBytes64", [9], .U64, 8),
+	]
+	let fn = box ir.IrFunc{
+		name: "test_cm_bits_all"
+		linName: "test_cm_bits_all"
+		params: params
+		retKind: .U32
+		retType: "U32"
+		retSize: 4
+		slots: slots
+		vregs: vregs
+		blocks: [
+			box ir.IrBlock{
+				id: 0
+				label: "entry"
+				terminated: true
+				insts: insts
+				term: ir.IrTerm.Ret(true, 6)
+			},
+		]
+		isBodyLowered: true
+		isEntryMain: false
+		isExport: false
+		isNoGC: true
+		isVarArg: false
+		isNoReturn: false
+		isNaked: false
+		isCold: false
+		isUsed: false
+		hasDefer: false
+		inlineHint: 0
+		abi: ""
+		section: ""
+		interruptVec: ""
+		sourceFile: ""
+		sourceLine: 1
+	}
+
+	var optAsm = CmAsm.New()
+	let optProg = MakeCmOptProg([fn], .Size)
+	let optErrs: List[diag.Diagnostic] = []
+	_ = CmEmitFunc(var optAsm, fn, optProg, [:], [:], false, [], optErrs)
+	t.Equal(optErrs.Len(), 0)
+	let optScan = CmScanThumbInstructions(optAsm.code.bytes, 0, optAsm.Pos())
+	t.Assert(optScan.clz >= 6, "expected CLZ for clz32/ctz32/clz64/ctz64")
+	t.Assert(optScan.rbit >= 3, "expected RBIT for ctz32/ctz64")
+	t.Assert(optScan.rev >= 3, "expected REV for bswap32/bswap64")
+	t.Assert(optScan.rev16 >= 1, "expected REV16 for bswap16")
+	t.Assert(optScan.ror >= 1, "expected ROR.W for rotl32")
+	// All bitops lowered inline -> zero BL call patches!
+	t.Equal(optAsm.patches.Len(), 2) // only the 2 internal BNE branches in clz64 & ctz64
+
+	// In --opt none mode, ALL bitops remain BL CallDirect (0 CLZ/RBIT/REV/REV16/ROR)
+	var noneAsm = CmAsm.New()
+	let noneProg = MakeCmOptProg([fn], .None)
+	let noneErrs: List[diag.Diagnostic] = []
+	_ = CmEmitFunc(var noneAsm, fn, noneProg, [:], [:], false, [], noneErrs)
+	t.Equal(noneErrs.Len(), 0)
+	let noneScan = CmScanThumbInstructions(noneAsm.code.bytes, 0, noneAsm.Pos())
+	t.Equal(noneScan.clz, 0)
+	t.Equal(noneScan.rbit, 0)
+	t.Equal(noneScan.rev, 0)
+	t.Equal(noneScan.rev16, 0)
+	t.Equal(noneScan.ror, 0)
+}
+
+@Test
+fun TestCortexMLeafZeroFrameAndSpillSlotReuse(t: ^testing.Test) {
+	// 1. Simple 2-arg leaf: Add(a, b) -> a + b must be 0-byte stack frame, 4 bytes (`ADDS r0, r0, r1; BX LR`)!
+	let leafFn = box ir.IrFunc{
+		name: "leaf_add"
+		linName: "leaf_add"
+		params: [
+			MakeCmOptParam("a", "I32", .I32, 4, 0),
+			MakeCmOptParam("b", "I32", .I32, 4, 1),
+		]
+		retKind: .I32
+		retType: "I32"
+		retSize: 4
+		slots: [MakeCmOptSlot(0, "a", "I32", 4, 4), MakeCmOptSlot(1, "b", "I32", 4, 4)]
+		vregs: [
+			MakeCmOptVReg(0, .Ptr, "*I32", 4),
+			MakeCmOptVReg(1, .I32, "I32", 4),
+			MakeCmOptVReg(2, .Ptr, "*I32", 4),
+			MakeCmOptVReg(3, .I32, "I32", 4),
+			MakeCmOptVReg(4, .I32, "I32", 4),
+		]
+		blocks: [
+			box ir.IrBlock{
+				id: 0
+				label: "entry"
+				terminated: true
+				insts: [
+					ir.IrInst.SlotAddr(0, 0),
+					ir.IrInst.Load(1, 0, 0, .I32, 4),
+					ir.IrInst.SlotAddr(2, 1),
+					ir.IrInst.Load(3, 2, 0, .I32, 4),
+					ir.IrInst.BinOp(4, "+", 1, 3, .I32),
+				]
+				term: ir.IrTerm.Ret(true, 4)
+			},
+		]
+		isBodyLowered: true
+		isEntryMain: false
+		isExport: false
+		isNoGC: true
+		isVarArg: false
+		isNoReturn: false
+		isNaked: false
+		isCold: false
+		isUsed: false
+		hasDefer: false
+		inlineHint: 0
+		abi: ""
+		section: ""
+		interruptVec: ""
+		sourceFile: ""
+		sourceLine: 1
+	}
+	var optAsm = CmAsm.New()
+	let optStack = CmEmitFunc(var optAsm, leafFn, MakeCmOptProg([leafFn], .Size), [:], [:], false, [], [])
+	t.Equal(optStack, 0)
+	t.Equal(optAsm.Pos(), 4) // 2B ADDS r0, r0, r1 + 2B BX LR
+	t.Equal(CmReadU16LE(optAsm.code.bytes, 2), 0x4770) // BX LR
+
+	var noneAsm = CmAsm.New()
+	let noneStack = CmEmitFunc(var noneAsm, leafFn, MakeCmOptProg([leafFn], .None), [:], [:], false, [], [])
+	t.Assert(noneStack >= 28)
+	t.Assert(noneAsm.Pos() > 24)
+
+	// 2. Spill-heavy 64-bit chain (20 sequential 64-bit adds -> 20 spilled 8B vregs) must reuse spill slots!
+	let svregs: List[ir.IrVReg] = [
+		MakeCmOptVReg(0, .I64, "I64", 8), MakeCmOptVReg(1, .I64, "I64", 8),
+	]
+	let sinsts: List[ir.IrInst] = [ir.IrInst.ConstInt(0, 1, .I64), ir.IrInst.ConstInt(1, 2, .I64)]
+	var k = 0
+	var prev = 0
+	for k < 20 {
+		let dstId = svregs.Len()
+		svregs.Push(MakeCmOptVReg(dstId, .I64, "I64", 8))
+		sinsts.Push(ir.IrInst.BinOp(dstId, "+", prev, 1, .I64))
+		prev = dstId
+		k += 1
+	}
+	let spillFn = box ir.IrFunc{
+		name: "spill_chain64"
+		linName: "spill_chain64"
+		params: []
+		retKind: .I64
+		retType: "I64"
+		retSize: 8
+		slots: []
+		vregs: svregs
+		blocks: [
+			box ir.IrBlock{
+				id: 0
+				label: "entry"
+				terminated: true
+				insts: sinsts
+				term: ir.IrTerm.Ret(true, prev)
+			},
+		]
+		isBodyLowered: true
+		isEntryMain: false
+		isExport: false
+		isNoGC: true
+		isVarArg: false
+		isNoReturn: false
+		isNaked: false
+		isCold: false
+		isUsed: false
+		hasDefer: false
+		inlineHint: 0
+		abi: ""
+		section: ""
+		interruptVec: ""
+		sourceFile: ""
+		sourceLine: 1
+	}
+	var spOptAsm = CmAsm.New()
+	let spOptStack = CmEmitFunc(var spOptAsm, spillFn, MakeCmOptProg([spillFn], .Size), [:], [:], false, [], [])
+	var spNoneAsm = CmAsm.New()
+	let spNoneStack = CmEmitFunc(var spNoneAsm, spillFn, MakeCmOptProg([spillFn], .None), [:], [:], false, [], [])
+	t.Assert(spOptStack <= 32, "expected 20 non-overlapping 64-bit spills to pack into <= 32B")
+	t.Assert(spNoneStack >= 160, "expected unoptimized 20 64-bit spills >= 160B")
+}
+
+@Test
+fun TestCortexMVolatileMmioBaseReuseAndOrder(t: ^testing.Test) {
+	// 4 volatile writes to 0x40020000..0x4002000C separated by compiler memory barriers
+	let fn = box ir.IrFunc{
+		name: "mmio_4writes"
+		linName: "mmio_4writes"
+		params: [MakeCmOptParam("v", "U32", .U32, 4, 0)]
+		retKind: .Void
+		retType: "Void"
+		retSize: 0
+		slots: [MakeCmOptSlot(0, "v", "U32", 4, 4)]
+		vregs: [
+			MakeCmOptVReg(0, .Ptr, "*U32", 4),
+			MakeCmOptVReg(1, .U32, "U32", 4),
+			MakeCmOptVReg(2, .Ptr, "*U32", 4),
+			MakeCmOptVReg(3, .Ptr, "*U32", 4),
+			MakeCmOptVReg(4, .Ptr, "*U32", 4),
+			MakeCmOptVReg(5, .Ptr, "*U32", 4),
+		]
+		blocks: [
+			box ir.IrBlock{
+				id: 0
+				label: "entry"
+				terminated: true
+				insts: [
+					ir.IrInst.SlotAddr(0, 0),
+					ir.IrInst.Load(1, 0, 0, .U32, 4),
+					ir.IrInst.ConstInt(2, 0x40020000, .Ptr),
+					ir.IrInst.InlineAsm("", [], "memory", false),
+					ir.IrInst.RawStore(2, 0, 1, .U32, 4),
+					ir.IrInst.InlineAsm("", [], "memory", false),
+					ir.IrInst.ConstInt(3, 0x40020004, .Ptr),
+					ir.IrInst.InlineAsm("", [], "memory", false),
+					ir.IrInst.RawStore(3, 0, 1, .U32, 4),
+					ir.IrInst.InlineAsm("", [], "memory", false),
+					ir.IrInst.ConstInt(4, 0x40020008, .Ptr),
+					ir.IrInst.InlineAsm("", [], "memory", false),
+					ir.IrInst.RawStore(4, 0, 1, .U32, 4),
+					ir.IrInst.InlineAsm("", [], "memory", false),
+					ir.IrInst.ConstInt(5, 0x4002000C, .Ptr),
+					ir.IrInst.InlineAsm("", [], "memory", false),
+					ir.IrInst.RawStore(5, 0, 1, .U32, 4),
+					ir.IrInst.InlineAsm("", [], "memory", false),
+				]
+				term: ir.IrTerm.Ret(false, -1)
+			},
+		]
+		isBodyLowered: true
+		isEntryMain: false
+		isExport: false
+		isNoGC: true
+		isVarArg: false
+		isNoReturn: false
+		isNaked: false
+		isCold: false
+		isUsed: false
+		hasDefer: false
+		inlineHint: 0
+		abi: ""
+		section: ""
+		interruptVec: ""
+		sourceFile: ""
+		sourceLine: 1
+	}
+	var optAsm = CmAsm.New()
+	let optStack = CmEmitFunc(var optAsm, fn, MakeCmOptProg([fn], .Size), [:], [:], false, [], [])
+	let optScan = CmScanThumbInstructions(optAsm.code.bytes, 0, optAsm.Pos())
+
+	var noneAsm = CmAsm.New()
+	_ = CmEmitFunc(var noneAsm, fn, MakeCmOptProg([fn], .None), [:], [:], false, [], [])
+	let noneScan = CmScanThumbInstructions(noneAsm.code.bytes, 0, noneAsm.Pos())
+
+	t.Equal(optStack, 0) // zero-frame leaf with r12 base cache!
+	t.Equal(optScan.movwMovtPairs, 1) // 0x40020000 loaded ONCE, reused for all 4 volatile writes!
+	t.Equal(noneScan.movwMovtPairs, 4) // unoptimized reloads 4 times
+	t.Assert(optAsm.Pos() < noneAsm.Pos() / 2)
+}
+
+@Bench
+fun BenchCortexMCompileMcuWorkloadSize(b: ^testing.Bench) {
+	let pr = syntax.ParseSource(CmMcuWorkloadSource())
+	let sess = ir.NewCompileSessionForTarget("none", "thumbv7em").WithOptMode(.Size)
+	let prog = ir.LowerProgramToIRWithSession([pr.file], false, false, "", true, sess)
+	b.Iter { =>
+		var assem = CmAsm.New()
+		let errs: List[diag.Diagnostic] = []
+		for fn in prog.funcs {
+			if fn.isBodyLowered {
+				_ = CmEmitFunc(var assem, fn, prog, [:], [:], false, [], errs)
+			}
+		}
+		b.Keep(assem.Pos())
+	}
+}

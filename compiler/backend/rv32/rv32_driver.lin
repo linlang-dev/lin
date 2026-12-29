@@ -9,9 +9,14 @@ def Rv32Linker {
 	fun FinalizeAndLink(var self, rawBin: Bool, hexOut: Bool) -> List[U8] {
 		let textVA = self.mem.flashOrigin
 		let textSz = self.assem.code.Len()
-		let rdataOffInFlash = natcore.NatAlignUp(textSz, 16)
+		let secAlign = if self.optMcu { 4 } else { 16 }
+		let rdataOffInFlash = if self.optMcu && self.rdata.Len() == 0 {
+			textSz
+		} else {
+			natcore.NatAlignUp(textSz, secAlign)
+		}
 		let rdataVA = textVA + rdataOffInFlash
-		let dataLmaOffInFlash = natcore.NatAlignUp(rdataOffInFlash + self.rdata.Len(), 16)
+		let dataLmaOffInFlash = natcore.NatAlignUp(rdataOffInFlash + self.rdata.Len(), secAlign)
 		let dataLmaVA = textVA + dataLmaOffInFlash
 		let dataVA = self.mem.ramOrigin
 
@@ -173,34 +178,14 @@ pub fun CompileNativeRiscV32WithSession(
 		return errs
 	}
 
+	let optMcu = sess.optMode != .None
+	let hasZbb = optMcu && (sess.cpuBaselineMask & 0x01u64) != 0u64
+
 	var lk = Rv32Linker.New(mem)
 	lk.softFloat = sess.bareSoftFloat
+	lk.optMcu = optMcu
+	lk.assem.useOpt = optMcu
 	lk.panicHandlerSym = userIr.panicHandlerSym
-
-	// Layout globals: pass 1 for .rodata and initialized .data, pass 2 for zero-init .bss
-	for g in userIr.globals {
-		if g.isExtern || g.kind == 5 {
-			continue
-		}
-		if g.kind == 1 {
-			lk.InternStr(g.sym, g.strVal)
-		} else if g.kind == 6 {
-			let raw = natcore.BareDecodeHexBytes(g.hexVal)
-			raw.Push(0)
-			lk.AllocRodata(g.sym, raw.Len(), 4, raw)
-		} else if g.section == ".rodata" {
-			lk.AllocRodata(g.sym, g.size, g.align, g.initBytes)
-		} else if g.initBytes.Len() > 0 {
-			lk.AllocDataInit(g.sym, g.size, g.align, g.initBytes)
-		}
-	}
-	for g in userIr.globals {
-		if g.isExtern || g.kind == 5 || g.kind == 1 || g.kind == 6 || g.section == ".rodata" ||
-				g.initBytes.Len() > 0 {
-			continue
-		}
-		lk.AllocData(g.sym, g.size, g.align)
-	}
 
 	var entrySym = ""
 	var hasUserStart = false
@@ -224,8 +209,218 @@ pub fun CompileNativeRiscV32WithSession(
 		}
 	}
 
-	let reachable = natcore.ComputeBareReachableFuncs(userIr)
-	let needHelpers64 = natcore.BareUsesHelpers64(userIr, reachable)
+	// Compute reachable functions BEFORE global layout so dead .rodata/.data/.bss and dead helpers are trimmed
+	let reachable: Map[String, Bool] = if optMcu {
+		let rMap: Map[String, Bool] = [:]
+		let fnByName: Map[String, ^ir.IrFunc] = [:]
+		let work: List[String] = []
+		for fn in userIr.funcs {
+			if fn.isBodyLowered {
+				fnByName.Set(fn.name, fn)
+				let isRoot = fn.isEntryMain || fn.isExport || fn.interruptVec != "" ||
+					fn.name == "__lin_rt_init_globals" || fn.name == "__lin_user_init_globals" ||
+					(userIr.panicHandlerSym != "" && fn.name == userIr.panicHandlerSym)
+				if isRoot && !rMap.Has(fn.name) {
+					rMap.Set(fn.name, true)
+					work.Push(fn.name)
+				}
+			}
+		}
+		var wi = 0
+		for wi < work.Len() {
+			let curName = work[wi]
+			wi += 1
+			if !fnByName.Has(curName) {
+				continue
+			}
+			let curFn = fnByName.GetOr(curName, userIr.funcs[0])
+			if RvBitsIntrinsicKind(curFn.name, curFn.params.Len(), hasZbb) > 0 {
+				continue
+			}
+			for blk in curFn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.CallDirect(_, callee, args, _, _) => {
+							if RvBitsIntrinsicKind(callee, args.Len(), hasZbb) == 0 {
+								if fnByName.Has(callee) && !rMap.Has(callee) {
+									rMap.Set(callee, true)
+									work.Push(callee)
+								}
+							}
+						}
+						.FuncAddr(_, sym) | .MakeClosure(_, sym, _) => {
+							if fnByName.Has(sym) && !rMap.Has(sym) {
+								rMap.Set(sym, true)
+								work.Push(sym)
+							}
+						}
+						.BinOp(_, op, _, _, kind) => {
+							if sess.bareSoftFloat && natcore.CmKindIsFloat(kind) {
+								let isF32 = match kind {
+									.F32 => true
+									_ => false
+								}
+								let sfSym = if isF32 {
+									if op == "+" {
+										"__lin_sf_f32_add"
+									} else if op == "-" {
+										"__lin_sf_f32_sub"
+									} else if op == "*" {
+										"__lin_sf_f32_mul"
+									} else {
+										"__lin_sf_f32_div"
+									}
+								} else {
+									if op == "+" {
+										"__lin_sf_f64_add"
+									} else if op == "-" {
+										"__lin_sf_f64_sub"
+									} else if op == "*" {
+										"__lin_sf_f64_mul"
+									} else {
+										"__lin_sf_f64_div"
+									}
+								}
+								if fnByName.Has(sfSym) && !rMap.Has(sfSym) {
+									rMap.Set(sfSym, true)
+									work.Push(sfSym)
+								}
+							}
+						}
+						.Cmp(_, _, _, _, kind) => {
+							if sess.bareSoftFloat && natcore.CmKindIsFloat(kind) {
+								let sfSym = match kind {
+									.F32 => "__lin_sf_f32_cmp"
+									_ => "__lin_sf_f64_cmp"
+								}
+								if fnByName.Has(sfSym) && !rMap.Has(sfSym) {
+									rMap.Set(sfSym, true)
+									work.Push(sfSym)
+								}
+							}
+						}
+						.Cast(_, _, fromK, toK) => {
+							if sess.bareSoftFloat && (natcore.CmKindIsFloat(fromK) || natcore.CmKindIsFloat(toK)) {
+								for sf in [
+									"__lin_sf_f32_to_f64", "__lin_sf_f64_to_f32",
+									"__lin_sf_f32_from_i32", "__lin_sf_f32_from_u32",
+									"__lin_sf_f64_from_i64", "__lin_sf_f64_from_u64",
+									"__lin_sf_f32_to_i32", "__lin_sf_f32_to_u32",
+									"__lin_sf_f64_to_i64", "__lin_sf_f64_to_u64",
+								] {
+									if fnByName.Has(sf) && !rMap.Has(sf) {
+										rMap.Set(sf, true)
+										work.Push(sf)
+									}
+								}
+							}
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+		rMap
+	} else {
+		natcore.ComputeBareReachableFuncs(userIr)
+	}
+
+	let usedGlobals: Map[String, Bool] = [:]
+	var rtMask = if optMcu { 0 } else { 0x1F }
+	var h64Mask = 0
+	if optMcu {
+		for fn in userIr.funcs {
+			if !fn.isBodyLowered || !reachable.Has(fn.name) {
+				continue
+			}
+			if RvBitsIntrinsicKind(fn.name, fn.params.Len(), hasZbb) > 0 {
+				continue
+			}
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.ConstStr(_, sym, _) | .ConstSliceBytes(_, sym, _) | .GlobalAddr(_, sym) => {
+							usedGlobals.Set(sym, true)
+						}
+						.Panic(_) => {
+							rtMask = rtMask | 1
+						}
+						.CallDirect(_, callee, _, _, _) | .CallExtern(_, callee, _, _, _, _, _, _) => {
+							if callee == "lin_panic" {
+								rtMask = rtMask | 1
+							} else if callee == "lin_str_len" {
+								rtMask = rtMask | 2
+							} else if callee == "lin_str_byte_at" {
+								rtMask = rtMask | 4
+							} else if callee == "lin_str_as_raw_ptr" {
+								rtMask = rtMask | 8
+							} else if callee == "lin_list_check_bounds" {
+								rtMask = rtMask | 16
+							}
+						}
+						.FuncAddr(_, sym) | .MakeClosure(_, sym, _) => {
+							if sym == "lin_panic" {
+								rtMask = rtMask | 1
+							} else if sym == "lin_str_len" {
+								rtMask = rtMask | 2
+							} else if sym == "lin_str_byte_at" {
+								rtMask = rtMask | 4
+							} else if sym == "lin_str_as_raw_ptr" {
+								rtMask = rtMask | 8
+							} else if sym == "lin_list_check_bounds" {
+								rtMask = rtMask | 16
+							}
+						}
+						.BinOp(_, op, _, _, kind) => {
+							if natcore.CmKindIs64Int(kind) {
+								let uns = natcore.CmKindIsUnsigned(kind)
+								if op == "<<" {
+									h64Mask = h64Mask | 1
+								} else if op == ">>" {
+									h64Mask = h64Mask | (if uns { 2 } else { 4 })
+								} else if op == "/" {
+									h64Mask = h64Mask | (if uns { 8 } else { 16 })
+								} else if op == "%" {
+									h64Mask = h64Mask | (if uns { 8 } else { 32 })
+								}
+							}
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+	}
+
+	// Layout globals: pass 1 for .rodata and initialized .data, pass 2 for zero-init .bss
+	for g in userIr.globals {
+		if g.isExtern || g.kind == 5 {
+			continue
+		}
+		if optMcu && !g.isExport && !usedGlobals.Has(g.sym) {
+			continue
+		}
+		if g.kind == 1 {
+			lk.InternStr(g.sym, g.strVal)
+		} else if g.kind == 6 {
+			lk.InternHexBytes(g.sym, g.hexVal)
+		} else if g.section == ".rodata" {
+			lk.AllocRodata(g.sym, g.size, g.align, g.initBytes)
+		} else if g.initBytes.Len() > 0 {
+			lk.AllocDataInit(g.sym, g.size, g.align, g.initBytes)
+		}
+	}
+	for g in userIr.globals {
+		if g.isExtern || g.kind == 5 || g.kind == 1 || g.kind == 6 || g.section == ".rodata" ||
+				g.initBytes.Len() > 0 {
+			continue
+		}
+		if optMcu && !g.isExport && !usedGlobals.Has(g.sym) {
+			continue
+		}
+		lk.AllocData(g.sym, g.size, g.align)
+	}
+
 	if hasUserStart {
 		// Emit user `_start` at offset 0 so raw `.bin`/`.hex` flash boot also enters `_start`
 		for fn in userIr.funcs {
@@ -234,7 +429,12 @@ pub fun CompileNativeRiscV32WithSession(
 			}
 		}
 	}
-	lk.EmitStartAndPanic(entrySym, hasRtInit, hasUserInit, needHelpers64, hasUserStart)
+	if optMcu {
+		lk.EmitStartAndPanicWithMask(entrySym, hasRtInit, hasUserInit, rtMask, h64Mask, hasUserStart)
+	} else {
+		let needHelpers64 = natcore.BareUsesHelpers64(userIr, reachable)
+		lk.EmitStartAndPanic(entrySym, hasRtInit, hasUserInit, needHelpers64, hasUserStart)
+	}
 	for fn in userIr.funcs {
 		if fn.isBodyLowered && reachable.Has(fn.name) {
 			if hasUserStart && fn.isExport && fn.name == "_start" {
@@ -256,10 +456,16 @@ pub fun CompileNativeRiscV32WithSession(
 		return errs
 	}
 
-	let flashUsed = if lk.data.Len() > 0 {
-		natcore.NatAlignUp(natcore.NatAlignUp(lk.assem.Pos(), 16) + lk.rdata.Len(), 16) + lk.data.Len()
+	let secAlign = if optMcu { 4 } else { 16 }
+	let rdataOffStat = if optMcu && lk.rdata.Len() == 0 {
+		lk.assem.Pos()
 	} else {
-		natcore.NatAlignUp(lk.assem.Pos(), 16) + lk.rdata.Len()
+		natcore.NatAlignUp(lk.assem.Pos(), secAlign)
+	}
+	let flashUsed = if lk.data.Len() > 0 {
+		natcore.NatAlignUp(rdataOffStat + lk.rdata.Len(), secAlign) + lk.data.Len()
+	} else {
+		rdataOffStat + lk.rdata.Len()
 	}
 	let ramUsed = lk.data.Len() + lk.bssLen
 	ir.SetBareSizeStats(sess, flashUsed, mem.flashSize, ramUsed, mem.ramSize)

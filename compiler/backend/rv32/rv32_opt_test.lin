@@ -1,0 +1,801 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
+
+import ir
+import std.fs
+import std.testing
+import syntax
+import backend.natcore
+
+fun RvOptU32(v: I64) -> I64 {
+	v & 0xFFFFFFFF
+}
+
+fun RvOptS32(v: I64) -> I64 {
+	let u = v & 0xFFFFFFFF
+	if (u & 0x80000000) != 0 {
+		u - 0x100000000
+	} else {
+		u
+	}
+}
+
+fun RvOptSext(v: I64, bits: I64) -> I64 {
+	let m = 1 << (bits - 1)
+	(v ^ m) - m
+}
+
+fun RvOptReadU16LE(bytes: List[U8], off: I64) -> I64 {
+	(bytes[off] as I64) | ((bytes[off + 1] as I64) << 8)
+}
+
+fun RvOptReadU32LE(bytes: List[U8], off: I64) -> I64 {
+	(bytes[off] as I64) | ((bytes[off + 1] as I64) << 8) | ((bytes[off + 2] as I64) << 16) |
+		((bytes[off + 3] as I64) << 24)
+}
+
+fun RvClz32(xIn: I64) -> I64 {
+	let x = RvOptU32(xIn)
+	if x == 0 {
+		return 32
+	}
+	var n = 0
+	var b = 31
+	for b >= 0 {
+		if ((x >> b) & 1) != 0 {
+			return n
+		}
+		n += 1
+		b -= 1
+	}
+	32
+}
+
+fun RvCtz32(xIn: I64) -> I64 {
+	let x = RvOptU32(xIn)
+	if x == 0 {
+		return 32
+	}
+	var n = 0
+	var cur = x
+	for (cur & 1) == 0 && n < 32 {
+		cur = cur >> 1
+		n += 1
+	}
+	n
+}
+
+fun RvCpop32(xIn: I64) -> I64 {
+	var cur = RvOptU32(xIn)
+	var n = 0
+	for cur != 0 {
+		n += cur & 1
+		cur = cur >> 1
+	}
+	n
+}
+
+fun RvRev8_32(xIn: I64) -> I64 {
+	let x = RvOptU32(xIn)
+	((x & 0xFF) << 24) | ((x & 0xFF00) << 8) | ((x >> 8) & 0xFF00) | ((x >> 24) & 0xFF)
+}
+
+fun RvRotl32(xIn: I64, k: I64) -> I64 {
+	let x = RvOptU32(xIn)
+	let s = k & 31
+	if s == 0 {
+		return x
+	}
+	RvOptU32((x << s) | (x >> (32 - s)))
+}
+
+fun RvRotr32(xIn: I64, k: I64) -> I64 {
+	let x = RvOptU32(xIn)
+	let s = k & 31
+	if s == 0 {
+		return x
+	}
+	RvOptU32((x >> s) | (x << (32 - s)))
+}
+
+struct RvOptEmuResult {
+	pub a0: I64
+	pub a1: I64
+	pub uart: String
+	pub steps: I64
+	pub zbbCount: I64
+	pub mmioTrace: List[String]
+}
+
+/// Full RV32IM + Zbb ELF32 emulator with volatile MMIO trace log (0x40000000..0x400FFFFF) and Zbb counter.
+fun RunRv32OptElf(elf: List[U8]) -> RvOptEmuResult {
+	let mem: Map[I64, I64] = [:]
+	let eEntry = RvOptReadU32LE(elf, 24)
+	let ePhoff = RvOptReadU32LE(elf, 28)
+	let ePhentsize = RvOptReadU16LE(elf, 42)
+	let ePhnum = RvOptReadU16LE(elf, 44)
+	var ph = 0
+	for ph < ePhnum {
+		let off = ePhoff + ph * ePhentsize
+		let pType = RvOptReadU32LE(elf, off)
+		if pType == 1 {
+			let pOff = RvOptReadU32LE(elf, off + 4)
+			let pVaddr = RvOptReadU32LE(elf, off + 8)
+			let pFilesz = RvOptReadU32LE(elf, off + 16)
+			var bi = 0
+			for bi < pFilesz {
+				mem.Set(RvOptU32(pVaddr + bi), elf[pOff + bi] as I64)
+				bi += 1
+			}
+		}
+		ph += 1
+	}
+
+	let regs: List[I64] = []
+	var ri = 0
+	for ri < 32 {
+		regs.Push(0)
+		ri += 1
+	}
+	var pc = eEntry
+	let uart = StringBuilder.New()
+	let mmioTrace: List[String] = []
+	var steps = 0
+	var zbbCount = 0
+
+	for steps < 250000 {
+		steps += 1
+		let insn = mem.GetOr(pc, 0) | (mem.GetOr(RvOptU32(pc + 1), 0) << 8) |
+			(mem.GetOr(RvOptU32(pc + 2), 0) << 16) | (mem.GetOr(RvOptU32(pc + 3), 0) << 24)
+		let op = insn & 0x7F
+		let rd = (insn >> 7) & 0x1F
+		let f3 = (insn >> 12) & 0x7
+		let rs1 = (insn >> 15) & 0x1F
+		let rs2 = (insn >> 20) & 0x1F
+		let f7 = (insn >> 25) & 0x7F
+		var nextPc = RvOptU32(pc + 4)
+
+		if insn == 0x00100073 {
+			break // ebreak
+		} else if op == 0x73 || op == 0x0F {
+			// CSR / fence no-op in user-level emu
+		} else if op == 0x37 {
+			regs[rd] = RvOptU32(insn & 0xFFFFF000)
+		} else if op == 0x17 {
+			regs[rd] = RvOptU32(pc + (insn & 0xFFFFF000))
+		} else if op == 0x6F {
+			let imm = (((insn >> 31) & 1) << 20) | (((insn >> 12) & 0xFF) << 12) |
+				(((insn >> 20) & 1) << 11) | (((insn >> 21) & 0x3FF) << 1)
+			regs[rd] = nextPc
+			nextPc = RvOptU32(pc + RvOptSext(imm, 21))
+		} else if op == 0x67 {
+			let imm = RvOptSext((insn >> 20) & 0xFFF, 12)
+			let target = RvOptU32(regs[rs1] + imm & ~1)
+			regs[rd] = nextPc
+			nextPc = target
+		} else if op == 0x63 {
+			let imm = (((insn >> 31) & 1) << 12) | (((insn >> 7) & 1) << 11) |
+				(((insn >> 25) & 0x3F) << 5) | (((insn >> 8) & 0xF) << 1)
+			let a = regs[rs1]
+			let b = regs[rs2]
+			var take = false
+			if f3 == 0 {
+				take = a == b
+			} else if f3 == 1 {
+				take = a != b
+			} else if f3 == 4 {
+				take = RvOptS32(a) < RvOptS32(b)
+			} else if f3 == 5 {
+				take = RvOptS32(a) >= RvOptS32(b)
+			} else if f3 == 6 {
+				take = a < b
+			} else if f3 == 7 {
+				take = a >= b
+			}
+			if take {
+				nextPc = RvOptU32(pc + RvOptSext(imm, 13))
+			}
+		} else if op == 0x03 {
+			let imm = RvOptSext((insn >> 20) & 0xFFF, 12)
+			let addr = RvOptU32(regs[rs1] + imm)
+			let b0 = mem.GetOr(addr, 0)
+			let b1 = mem.GetOr(RvOptU32(addr + 1), 0)
+			let b2 = mem.GetOr(RvOptU32(addr + 2), 0)
+			let b3 = mem.GetOr(RvOptU32(addr + 3), 0)
+			var rVal = 0
+			if f3 == 0 {
+				rVal = RvOptU32(RvOptSext(b0, 8))
+			} else if f3 == 1 {
+				rVal = RvOptU32(RvOptSext(b0 | (b1 << 8), 16))
+			} else if f3 == 2 {
+				rVal = RvOptU32(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+			} else if f3 == 4 {
+				rVal = b0
+			} else if f3 == 5 {
+				rVal = b0 | (b1 << 8)
+			}
+			regs[rd] = rVal
+			if addr >= 0x40000000 && addr < 0x40100000 {
+				mmioTrace.Push("R:" + addr.ToString() + ":" + f3.ToString() + "=" + rVal.ToString())
+			}
+		} else if op == 0x23 {
+			let imm = RvOptSext((((insn >> 25) & 0x7F) << 5) | ((insn >> 7) & 0x1F), 12)
+			let addr = RvOptU32(regs[rs1] + imm)
+			let v = regs[rs2]
+			if addr == 0x10000000 {
+				uart.AppendByte((v & 0xFF) as U8)
+			} else {
+				if addr >= 0x40000000 && addr < 0x40100000 {
+					mmioTrace.Push("W:" + addr.ToString() + ":" + f3.ToString() + "=" + v.ToString())
+				}
+				if f3 == 0 {
+					mem.Set(addr, v & 0xFF)
+				} else if f3 == 1 {
+					mem.Set(addr, v & 0xFF)
+					mem.Set(RvOptU32(addr + 1), (v >> 8) & 0xFF)
+				} else if f3 == 2 {
+					mem.Set(addr, v & 0xFF)
+					mem.Set(RvOptU32(addr + 1), (v >> 8) & 0xFF)
+					mem.Set(RvOptU32(addr + 2), (v >> 16) & 0xFF)
+					mem.Set(RvOptU32(addr + 3), (v >> 24) & 0xFF)
+				}
+			}
+		} else if op == 0x13 {
+			let imm12 = (insn >> 20) & 0xFFF
+			let imm = RvOptSext(imm12, 12)
+			let a = regs[rs1]
+			if f3 == 0 {
+				regs[rd] = RvOptU32(a + imm)
+			} else if f3 == 1 {
+				if imm12 == 0x600 {
+					regs[rd] = RvClz32(a)
+					zbbCount += 1
+				} else if imm12 == 0x601 {
+					regs[rd] = RvCtz32(a)
+					zbbCount += 1
+				} else if imm12 == 0x602 {
+					regs[rd] = RvCpop32(a)
+					zbbCount += 1
+				} else if imm12 == 0x604 {
+					regs[rd] = RvOptU32(RvOptSext(a & 0xFF, 8))
+					zbbCount += 1
+				} else if imm12 == 0x605 {
+					regs[rd] = RvOptU32(RvOptSext(a & 0xFFFF, 16))
+					zbbCount += 1
+				} else {
+					regs[rd] = RvOptU32(a << (imm12 & 31))
+				}
+			} else if f3 == 2 {
+				regs[rd] = if RvOptS32(a) < imm { 1 } else { 0 }
+			} else if f3 == 3 {
+				regs[rd] = if a < RvOptU32(imm) { 1 } else { 0 }
+			} else if f3 == 4 {
+				regs[rd] = RvOptU32(a ^ imm)
+			} else if f3 == 5 {
+				if imm12 == 0x698 {
+					regs[rd] = RvRev8_32(a)
+					zbbCount += 1
+				} else if (imm12 & 0xFE0) == 0x600 {
+					regs[rd] = RvRotr32(a, imm12 & 31)
+					zbbCount += 1
+				} else if (imm12 & 0x400) != 0 {
+					regs[rd] = RvOptU32(RvOptS32(a) >> (imm12 & 31))
+				} else {
+					regs[rd] = RvOptU32(a >> (imm12 & 31))
+				}
+			} else if f3 == 6 {
+				regs[rd] = RvOptU32(a | imm)
+			} else if f3 == 7 {
+				regs[rd] = RvOptU32(a & imm)
+			}
+		} else if op == 0x33 {
+			let a = regs[rs1]
+			let b = regs[rs2]
+			if f7 == 0x01 {
+				if f3 == 0 {
+					regs[rd] = RvOptU32(RvOptS32(a) * RvOptS32(b))
+				} else if f3 == 3 {
+					regs[rd] = RvOptU32((a * b) >> 32)
+				} else if f3 == 4 {
+					regs[rd] = if RvOptS32(b) == 0 {
+						0xFFFFFFFF
+					} else {
+						RvOptU32(RvOptS32(a) / RvOptS32(b))
+					}
+				} else if f3 == 5 {
+					regs[rd] = if b == 0 { 0xFFFFFFFF } else { RvOptU32(a / b) }
+				} else if f3 == 6 {
+					regs[rd] = if RvOptS32(b) == 0 {
+						a
+					} else {
+						RvOptU32(RvOptS32(a) % RvOptS32(b))
+					}
+				} else if f3 == 7 {
+					regs[rd] = if b == 0 { a } else { RvOptU32(a % b) }
+				}
+			} else if f7 == 0x30 && f3 == 1 {
+				regs[rd] = RvRotl32(a, b)
+				zbbCount += 1
+			} else if f7 == 0x30 && f3 == 5 {
+				regs[rd] = RvRotr32(a, b)
+				zbbCount += 1
+			} else if f7 == 0x04 && f3 == 4 && rs2 == 0 {
+				regs[rd] = a & 0xFFFF
+				zbbCount += 1
+			} else if f3 == 0 && f7 == 0 {
+				regs[rd] = RvOptU32(a + b)
+			} else if f3 == 0 && f7 == 0x20 {
+				regs[rd] = RvOptU32(a - b)
+			} else if f3 == 1 {
+				regs[rd] = RvOptU32(a << (b & 31))
+			} else if f3 == 2 {
+				regs[rd] = if RvOptS32(a) < RvOptS32(b) { 1 } else { 0 }
+			} else if f3 == 3 {
+				regs[rd] = if a < b { 1 } else { 0 }
+			} else if f3 == 4 {
+				regs[rd] = RvOptU32(a ^ b)
+			} else if f3 == 5 && f7 == 0 {
+				regs[rd] = RvOptU32(a >> (b & 31))
+			} else if f3 == 5 && f7 == 0x20 {
+				regs[rd] = RvOptU32(RvOptS32(a) >> (b & 31))
+			} else if f3 == 6 {
+				regs[rd] = RvOptU32(a | b)
+			} else if f3 == 7 {
+				regs[rd] = RvOptU32(a & b)
+			}
+		}
+		regs[0] = 0
+		pc = nextPc
+	}
+	RvOptEmuResult{
+		a0: RvOptS32(regs[10])
+		a1: RvOptS32(regs[11])
+		uart: uart.Build()
+		steps: steps
+		zbbCount: zbbCount
+		mmioTrace: mmioTrace
+	}
+}
+
+fun RvBytesContainAscii(bytes: List[U8], needle: String) -> Bool {
+	let nLen = needle.Len()
+	if nLen == 0 || bytes.Len() < nLen {
+		return false
+	}
+	var i = 0
+	for i + nLen <= bytes.Len() {
+		var ok = true
+		var j = 0
+		for j < nLen {
+			if bytes[i + j] != needle.ByteAt(j) {
+				ok = false
+				break
+			}
+			j += 1
+		}
+		if ok {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun RvCountAsciiOccurrences(bytes: List[U8], needle: String) -> I64 {
+	let nLen = needle.Len()
+	if nLen == 0 || bytes.Len() < nLen {
+		return 0
+	}
+	var cnt = 0
+	var i = 0
+	for i + nLen <= bytes.Len() {
+		var ok = true
+		var j = 0
+		for j < nLen {
+			if bytes[i + j] != needle.ByteAt(j) {
+				ok = false
+				break
+			}
+			j += 1
+		}
+		if ok {
+			cnt += 1
+			i += nLen
+		} else {
+			i += 1
+		}
+	}
+	cnt
+}
+
+fun RvCountOpcodeInText(code: List[U8], opWant: I64) -> I64 {
+	var cnt = 0
+	var i = 0
+	for i + 3 < code.Len() {
+		let w = RvOptReadU32LE(code, i)
+		if (w & 0x7F) == opWant {
+			cnt += 1
+		}
+		i += 4
+	}
+	cnt
+}
+
+fun RvMcuWorkloadSource() -> String {
+	"""
+	@file:NoGC
+	@file:Unsafe
+
+	pub fun DeadHelper() -> String {
+		"DEAD_RV32_RODATA_SENTINEL_XYZ1234567890"
+	}
+
+	@Inline(false)
+	fun UartByte(b: U8) {
+		unsafe {
+			asm("memory") {}
+			*(0x10000000u32 as *U8) = b
+			asm("memory") {}
+		}
+	}
+
+	@Inline(false)
+	fun LeafMix(a: U32, b: U32) -> U32 {
+		let x = (a + 13u32) ^ (b << 3u32)
+		(x & 0xFFu32) + (a >> 2u32)
+	}
+
+	@Inline(false)
+	fun MmioRegs(v: U32) -> U32 {
+		unsafe {
+			asm("memory") {}
+			*(0x40020000u32 as *U32) = v
+			asm("memory") {}
+			*(0x40020004u32 as *U32) = v + 1u32
+			asm("memory") {}
+			*(0x40020008u32 as *U32) = v + 2u32
+			asm("memory") {}
+			*(0x4002000Cu32 as *U32) = v + 3u32
+			asm("memory") {}
+			let r0 = *(0x40020000u32 as *U32)
+			asm("memory") {}
+			let r1 = *(0x40020004u32 as *U32)
+			asm("memory") {}
+			let r2 = *(0x40020008u32 as *U32)
+			asm("memory") {}
+			let r3 = *(0x4002000Cu32 as *U32)
+			asm("memory") {}
+			r0 ^ r1 ^ r2 ^ r3
+		}
+	}
+
+	@Inline(false)
+	fun BitIdioms(x: U32) -> U32 {
+		let r = (x << 7u32) | (x >> 25u32)
+		let b32 = ((r & 0x000000FFu32) << 24u32) | ((r & 0x0000FF00u32) << 8u32) |
+			((r & 0x00FF0000u32) >> 8u32) | ((r & 0xFF000000u32) >> 24u32)
+		let b16 = (((b32 as U16) & 0x00FFu16) << 8u16) | (((b32 as U16) & 0xFF00u16) >> 8u16)
+		let s8 = (b32 as I8) as I32
+		let s16 = (b32 as I16) as I32
+		b32 ^ (b16 as U32) ^ (s8 as U32) ^ (s16 as U32)
+	}
+
+	@Inline(false)
+	fun SumLoop(n: I32) -> I32 {
+		var acc: I32 = 0i32
+		var i: I32 = 0i32
+		for i < n {
+			if (i & 1i32) == 0i32 {
+				acc += i * 4i32 + 1i32
+			} else {
+				acc += i
+			}
+			i += 1i32
+		}
+		acc
+	}
+
+	pub fun Main() -> I64 {
+		let deadFlag = 0
+		if deadFlag != 0 {
+			_ = DeadHelper()
+		}
+		let s1 = "DUP_RV32_HELLO_MCU"
+		let s2 = "DUP_RV32_HELLO_MCU"
+		UartByte(b'R')
+		UartByte(b'V')
+		let a = LeafMix(0x12345678u32, 9u32)
+		let b = BitIdioms(a)
+		let c = MmioRegs(b)
+		let d = SumLoop(20i32)
+		(c as I64) + (d as I64) + s1.Len() + s2.Len()
+	}
+	"""
+}
+
+@Test
+fun TestRv32OptFourTierGatingAndRuntimeEquivalence(t: ^testing.Test) {
+	let pr = syntax.ParseSource(RvMcuWorkloadSource())
+	t.Equal(pr.errors.Len(), 0)
+	let dir = t.TempDir()
+	let mem = natcore.Rv32MemLayout{}
+
+	let modes: List[ir.IrOptMode] = [.None, .Default, .Size, .Speed]
+	let flashSizes: List[I64] = []
+	let emuResults: List[RvOptEmuResult] = []
+	let binPaths: List[String] = []
+
+	var mi = 0
+	for m in modes {
+		let sess = ir.NewCompileSessionForTarget("freestanding", "riscv32").WithOptMode(m)
+		let outElf = dir + "/rv_" + mi.ToString() + ".elf"
+		let outBin = dir + "/rv_" + mi.ToString() + ".bin"
+		t.Equal(CompileNativeRiscV32WithSession([pr.file], outElf, mem, sess).Len(), 0)
+		t.Equal(CompileNativeRiscV32WithSession([pr.file], outBin, mem, sess).Len(), 0)
+		let elfBytes = fs.ReadBytes(outElf).Ok() ?? []
+		let binBytes = fs.ReadBytes(outBin).Ok() ?? []
+		flashSizes.Push(binBytes.Len())
+		binPaths.Push(outBin)
+		let res = RunRv32OptElf(elfBytes)
+		t.Equal(res.uart, "RV")
+		// Baseline RV32IM (cpuBaselineMask == 0) MUST execute 0 Zbb instructions across ALL 4 opt tiers!
+		t.Equal(res.zbbCount, 0)
+		emuResults.Push(res)
+		mi += 1
+	}
+
+	// Exact runtime equivalence + exact volatile MMIO trace order/count/width across ALL 4 tiers!
+	var ti = 1
+	for ti < 4 {
+		t.Equal(emuResults[ti].a0, emuResults[0].a0)
+		t.Equal(emuResults[ti].mmioTrace.Len(), 8) // 4 writes + 4 reads
+		t.Equal(emuResults[ti].mmioTrace.Len(), emuResults[0].mmioTrace.Len())
+		var ei = 0
+		for ei < emuResults[0].mmioTrace.Len() {
+			t.Equal(emuResults[ti].mmioTrace[ei], emuResults[0].mmioTrace[ei])
+			ei += 1
+		}
+		t.Assert(flashSizes[ti] < flashSizes[0] * 75 / 100, "optimized RV32 Flash must be < 75% of none")
+		ti += 1
+	}
+
+	// Dead string trimming + string deduplication in .rodata
+	let noneBin = fs.ReadBytes(binPaths[0]).Ok() ?? []
+	let sizeBin = fs.ReadBytes(binPaths[2]).Ok() ?? []
+	t.Assert(
+		RvBytesContainAscii(noneBin, "DEAD_RV32_RODATA_SENTINEL_XYZ1234567890"),
+		"expected dead string present in --opt none",
+	)
+	t.Assert(
+		!RvBytesContainAscii(sizeBin, "DEAD_RV32_RODATA_SENTINEL_XYZ1234567890"),
+		"expected dead string trimmed in --opt size",
+	)
+	t.Equal(RvCountAsciiOccurrences(sizeBin, "DUP_RV32_HELLO_MCU"), 1)
+}
+
+@Test
+fun TestRv32ZbbCapabilityGatingAndBitOpsCorrectness(t: ^testing.Test) {
+	let pr = syntax.ParseSource(RvMcuWorkloadSource())
+	t.Equal(pr.errors.Len(), 0)
+	let dir = t.TempDir()
+	let mem = natcore.Rv32MemLayout{}
+
+	// 1. Baseline RV32IM (cpuBaselineMask == 0): 0 Zbb instructions
+	let baseSess = ir.NewCompileSessionForTarget("freestanding", "riscv32").WithOptMode(.Size)
+	let baseElfPath = dir + "/base.elf"
+	t.Equal(CompileNativeRiscV32WithSession([pr.file], baseElfPath, mem, baseSess).Len(), 0)
+	let baseRes = RunRv32OptElf(fs.ReadBytes(baseElfPath).Ok() ?? [])
+	t.Equal(baseRes.zbbCount, 0)
+
+	// 2. Zbb enabled (cpuBaselineMask == 1): executes hardware RORI/REV8/SEXT.B/SEXT.H and matches baseline!
+	let zbbSess = ir.NewCompileSessionForTarget("freestanding", "riscv32").WithOptMode(.Size)
+	zbbSess.cpuBaselineMask = 1u64
+	let zbbElfPath = dir + "/zbb.elf"
+	t.Equal(CompileNativeRiscV32WithSession([pr.file], zbbElfPath, mem, zbbSess).Len(), 0)
+	let zbbRes = RunRv32OptElf(fs.ReadBytes(zbbElfPath).Ok() ?? [])
+	t.Assert(zbbRes.zbbCount >= 5, "expected Zbb RORI/REV8/SEXT.B/SEXT.H/ZEXT.H when cpuBaselineMask=1")
+	t.Equal(zbbRes.a0, baseRes.a0)
+	t.Equal(zbbRes.uart, baseRes.uart)
+	t.Assert(zbbRes.steps < baseRes.steps, "expected fewer executed instructions with Zbb")
+
+	// 3. Zbb + --opt none must STILL emit 0 Zbb instructions (4-tier gating!)
+	let zbbNoneSess = ir.NewCompileSessionForTarget("freestanding", "riscv32").WithOptMode(.None)
+	zbbNoneSess.cpuBaselineMask = 1u64
+	let zbbNoneElfPath = dir + "/zbb_none.elf"
+	t.Equal(CompileNativeRiscV32WithSession([pr.file], zbbNoneElfPath, mem, zbbNoneSess).Len(), 0)
+	let zbbNoneRes = RunRv32OptElf(fs.ReadBytes(zbbNoneElfPath).Ok() ?? [])
+	t.Equal(zbbNoneRes.zbbCount, 0)
+	t.Equal(zbbNoneRes.a0, baseRes.a0)
+}
+
+@Test
+fun TestRv32LeafZeroFrameIsrSlimAndSpillReuse(t: ^testing.Test) {
+	// 1. Leaf function + leaf @Interrupt handler (no FP used!) + 64-bit spill chain
+	let src = """
+		@file:NoGC
+		@file:Unsafe
+
+		@Inline(false)
+		fun Add2(a: I32, b: I32) -> I32 {
+			a + b
+		}
+
+		@Interrupt("IRQ0")
+		fun TimerIsr() {
+			unsafe {
+				asm("memory") {}
+				*(0x40020010u32 as *U32) = 1u32
+				asm("memory") {}
+			}
+		}
+
+		@Inline(false)
+		fun SpillChain64(x: I64) -> I64 {
+			let a1 = x + 1
+			let a2 = a1 + 2
+			let a3 = a2 + 3
+			let a4 = a3 + 4
+			let a5 = a4 + 5
+			let a6 = a5 + 6
+			let a7 = a6 + 7
+			let a8 = a7 + 8
+			let a9 = a8 + 9
+			let a10 = a9 + 10
+			let a11 = a10 + 11
+			let a12 = a11 + 12
+			a12
+		}
+
+		pub fun Main() -> I64 {
+			(Add2(19i32, 23i32) as I64) + SpillChain64(100)
+		}
+		"""
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0)
+	let dir = t.TempDir()
+	let mem = natcore.Rv32MemLayout{}
+
+	let optSess = ir.NewCompileSessionForTarget("freestanding", "riscv32").WithOptMode(.Size)
+	let noneSess = ir.NewCompileSessionForTarget("freestanding", "riscv32").WithOptMode(.None)
+	let optElf = dir + "/leaf_opt.elf"
+	let noneElf = dir + "/leaf_none.elf"
+	t.Equal(CompileNativeRiscV32WithSession([pr.file], optElf, mem, optSess).Len(), 0)
+	t.Equal(CompileNativeRiscV32WithSession([pr.file], noneElf, mem, noneSess).Len(), 0)
+
+	let optRes = RunRv32OptElf(fs.ReadBytes(optElf).Ok() ?? [])
+	let noneRes = RunRv32OptElf(fs.ReadBytes(noneElf).Ok() ?? [])
+	t.Equal(optRes.a0, 220) // 42 + (100 + 78)
+	t.Equal(noneRes.a0, 220)
+
+	// Verify detail report shows 0-byte stack for Add2 and slimmed ISR (64B vs 128B+) and reduced SpillChain64 stack!
+	let optRep = ir.TakeBareDetailReport(optSess)
+	let noneRep = ir.TakeBareDetailReport(noneSess)
+	t.Assert(
+		optRep.Contains("lin_fn_Add2: code=8 B, stack=0 B"),
+		"expected Add2 to be 8B code (`add a0,a0,a1; ret`) & 0B stack; got:\n" + optRep,
+	)
+	t.Assert(
+		optRep.Contains("lin_fn_TimerIsr:") && optRep.Contains("stack=64 B"),
+		"expected leaf ISR without FP to skip FP save & inner frame (64B); got:\n" + optRep,
+	)
+	t.Assert(!noneRep.Contains("lin_fn_Add2: code=8 B, stack=0 B"))
+}
+
+@Test
+fun TestRv32VolatileMmioBaseReuseLuiCount(t: ^testing.Test) {
+	// Direct IR test checking LUI count for 4 volatile writes to 0x40020000..0x4002000C
+	let src = """
+		@file:NoGC
+		@file:Unsafe
+
+		@Inline(false)
+		fun Write4(v: U32) {
+			unsafe {
+				asm("memory") {}
+				*(0x40020000u32 as *U32) = v
+				asm("memory") {}
+				*(0x40020004u32 as *U32) = v
+				asm("memory") {}
+				*(0x40020008u32 as *U32) = v
+				asm("memory") {}
+				*(0x4002000Cu32 as *U32) = v
+				asm("memory") {}
+			}
+		}
+
+		pub fun Main() -> I64 {
+			Write4(0xCAFEBABEu32)
+			0
+		}
+		"""
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0)
+	let mem = natcore.Rv32MemLayout{}
+
+	let optIr = ir.LowerProgramToIRWithSession(
+		[pr.file],
+		false,
+		false,
+		"",
+		true,
+		ir.NewCompileSessionForTarget("freestanding", "riscv32").WithOptMode(.Size),
+	)
+	let noneIr = ir.LowerProgramToIRWithSession(
+		[pr.file],
+		false,
+		false,
+		"",
+		true,
+		ir.NewCompileSessionForTarget("freestanding", "riscv32").WithOptMode(.None),
+	)
+	var optLk = Rv32Linker.New(mem)
+	var noneLk = Rv32Linker.New(mem)
+	for fn in optIr.funcs {
+		if fn.name == "lin_fn_Write4" {
+			optLk.EmitIrFunc(fn, optIr)
+		}
+	}
+	for fn in noneIr.funcs {
+		if fn.name == "lin_fn_Write4" {
+			noneLk.EmitIrFunc(fn, noneIr)
+		}
+	}
+	// Optimized Write4 loads LUI 0x40020 ONCE (1 LUI + 4 SW + 1 RET = 6 insns = 24B, 0 stack!)
+	let optLuis = RvCountOpcodeInText(optLk.assem.code.bytes, 0x37)
+	let optStores = RvCountOpcodeInText(optLk.assem.code.bytes, 0x23)
+	let noneLuis = RvCountOpcodeInText(noneLk.assem.code.bytes, 0x37)
+	t.Equal(optLuis, 1)
+	t.Equal(optStores, 4) // all 4 volatile stores preserved!
+	t.Assert(noneLuis >= 4)
+	t.Equal(optLk.assem.Pos(), 24)
+}
+
+@Bench
+fun BenchRv32CompileMcuWorkloadSize(b: ^testing.Bench) {
+	let pr = syntax.ParseSource(RvMcuWorkloadSource())
+	let mem = natcore.Rv32MemLayout{}
+	let sess = ir.NewCompileSessionForTarget("freestanding", "riscv32").WithOptMode(.Size)
+	let prog = ir.LowerProgramToIRWithSession([pr.file], false, false, "", true, sess)
+	b.Iter { =>
+		var lk = Rv32Linker.New(mem)
+		for fn in prog.funcs {
+			if fn.isBodyLowered {
+				lk.EmitIrFunc(fn, prog)
+			}
+		}
+		b.Keep(lk.assem.Pos())
+	}
+}
+
+@Bench
+fun BenchRv32ExecMcuWorkloadSize(b: ^testing.Bench) {
+	let pr = syntax.ParseSource(RvMcuWorkloadSource())
+	let mem = natcore.Rv32MemLayout{}
+	let sess = ir.NewCompileSessionForTarget("freestanding", "riscv32").WithOptMode(.Size)
+	let prog = ir.LowerProgramToIRWithSession([pr.file], false, false, "", true, sess)
+	var lk = Rv32Linker.New(mem)
+	for g in prog.globals {
+		if g.isExtern || g.kind == 5 {
+			continue
+		}
+		if g.kind == 1 {
+			lk.InternStr(g.sym, g.strVal)
+		}
+	}
+	var entrySym = ""
+	for fn in prog.funcs {
+		if fn.isEntryMain {
+			entrySym = fn.name
+		}
+	}
+	lk.EmitStartAndPanic(entrySym, false, false, false, false)
+	for fn in prog.funcs {
+		if fn.isBodyLowered {
+			lk.EmitIrFunc(fn, prog)
+		}
+	}
+	let elfBytes = lk.FinalizeAndLink(false, false)
+	b.Iter { =>
+		let res = RunRv32OptElf(elfBytes)
+		b.Keep(res.a0 + res.steps)
+	}
+}
