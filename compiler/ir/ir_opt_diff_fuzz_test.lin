@@ -1,0 +1,2446 @@
+@file:When(BuildTarget.IS_TEST)
+
+// High-throughput 3-way IR optimizer differential fuzzer (`--opt none` vs `--opt size` vs `--opt speed`).
+// Maps fuzz bytes into 100% syntactically & type-valid, terminating, UB-free Lin programs exercising
+// loops, branches, fixed arrays, byte buffers (memset/memcpy idioms), structs, `var` ref params,
+// boxed values (escape analysis), enums (`Switch`), bitwise/shift/cast ops, inlining, and `@TailRec`.
+// Lowers once, deep-clones into `.None` / `.Size` / `.Speed`, validates all three with `ValidateIR`,
+// and verifies bit-for-bit output equivalence via a byte-addressable deterministic IR interpreter.
+
+import diag
+import std.testing
+import syntax
+
+struct IrDiffByteStream {
+	data: Slice[U8]
+	pos: I64
+}
+
+def IrDiffByteStream {
+	fun NextU8(var self) -> I64 {
+		let n = self.data.Len()
+		if n == 0 {
+			let v = self.pos * 37 + 13 & 255
+			self.pos += 1
+			return v
+		}
+		let idx = self.pos % n
+		let wrap = self.pos / n
+		self.pos += 1
+		((self.data[idx] as I64) ^ (wrap * 73 + idx * 17 & 255)) & 255
+	}
+
+	fun Pick(var self, count: I64) -> I64 {
+		if count <= 1 {
+			return 0
+		}
+		self.NextU8() % count
+	}
+
+	fun NextConstI64(var self) -> I64 {
+		let k = self.NextU8() & 31
+		match k {
+			0 => 0
+			1 => 1
+			2 => -1
+			3 => 2
+			4 => 3
+			5 => 4
+			6 => 7
+			7 => 8
+			8 => 15
+			9 => 16
+			10 => 31
+			11 => 32
+			12 => 63
+			13 => 64
+			14 => 127
+			15 => 128
+			16 => 255
+			17 => 256
+			18 => -128
+			19 => 1023
+			20 => -1024
+			21 => 0x7FFF
+			22 => -32768
+			23 => 0x10000
+			24 => 5
+			25 => -7
+			26 => 13
+			27 => -19
+			28 => 99
+			29 => -42
+			30 => 4096
+			_ => (self.NextU8() - 128) * 3
+		}
+	}
+}
+
+fun IrDiffPickVarName(idx: I64) -> String {
+	match idx % 4 {
+		0 => "a"
+		1 => "b"
+		2 => "c"
+		_ => "seed"
+	}
+}
+
+fun IrDiffPickMutVarName(idx: I64) -> String {
+	match idx % 3 {
+		0 => "a"
+		1 => "b"
+		_ => "c"
+	}
+}
+
+fun IrDiffPickBinOp(idx: I64) -> String {
+	match idx % 8 {
+		0 => "+"
+		1 => "-"
+		2 => "*"
+		3 => "^"
+		4 => "&"
+		5 => "|"
+		6 => "<<"
+		_ => ">>"
+	}
+}
+
+fun IrDiffPickCmpOp(idx: I64) -> String {
+	match idx % 6 {
+		0 => "=="
+		1 => "!="
+		2 => "<"
+		3 => "<="
+		4 => ">"
+		_ => ">="
+	}
+}
+
+fun IrDiffSafeBinExpr(op: String, lhs: String, rhs: String) -> String {
+	if op == "<<" || op == ">>" {
+		return "(" + lhs + " " + op + " (" + rhs + " & 15))"
+	}
+	if op == "*" {
+		return "((" + lhs + " & 65535) * (" + rhs + " & 65535))"
+	}
+	"(" + lhs + " " + op + " " + rhs + ")"
+}
+
+/// Deterministically generates a 100% syntactically & type-valid, UB-free, terminating Lin program from fuzz bytes.
+fun FuzzIrOptDiffGenSource(data: Slice[U8]) -> String {
+	var st = IrDiffByteStream{ data: data; pos: 0 }
+	let sb = StringBuilder.New()
+
+	let inlineMut = st.Pick(2) == 0
+	let inlineEval = st.Pick(2) == 0
+	let mutOp1 = IrDiffPickBinOp(st.NextU8())
+	let mutOp2 = IrDiffPickBinOp(st.NextU8())
+	let mutK = st.NextConstI64()
+	let boxOp = IrDiffPickBinOp(st.NextU8())
+	let tailOp = IrDiffPickBinOp(st.NextU8())
+	let tailDiv = (st.NextU8() & 7) + 1
+
+	sb.Append("struct Pair {\n\tpub a: I64\n\tpub b: I64\n\tpub tag: U8\n}\n\n")
+	sb.Append("enum Shape {\n\tEmpty\n\tSingle(I64)\n\tDuo(I64, I64)\n}\n\n")
+
+	if inlineMut {
+		sb.Append("@Inline\n")
+	}
+	sb.Append("fun MutPair(var p: Pair, k: I64) -> I64 {\n")
+	sb.Append("\tlet d = ((k & 15) | 1)\n")
+	sb.Append("\tp.a = " + IrDiffSafeBinExpr(mutOp1, "p.a", "k") + " + (" + mutK.ToString() + " / d)\n")
+	sb.Append("\tp.b = " + IrDiffSafeBinExpr(mutOp2, "p.b", "p.a") + " + (p.a % d)\n")
+	sb.Append("\tp.tag = ((p.a ^ p.b) & 255) as U8\n")
+	sb.Append("\tp.a + p.b + (p.tag as I64)\n")
+	sb.Append("}\n\n")
+
+	sb.Append("fun BoxCalc(x: I64, y: I64) -> I64 {\n")
+	sb.Append("\tlet bp = box Pair{ a: x; b: y; tag: ((x ^ y) & 255) as U8 }\n")
+	sb.Append("\tbp.a = " + IrDiffSafeBinExpr(boxOp, "bp.a", "bp.b") + "\n")
+	sb.Append("\tif (bp.a & 1) == 0 {\n")
+	sb.Append("\t\tbp.b = bp.b + (bp.tag as I64)\n")
+	sb.Append("\t} else {\n")
+	sb.Append("\t\tbp.b = bp.b ^ (bp.tag as I64)\n")
+	sb.Append("\t}\n")
+	sb.Append("\tbp.a + bp.b\n")
+	sb.Append("}\n\n")
+
+	sb.Append("fun MakeShape(v: I64) -> Shape {\n")
+	sb.Append("\tmatch v & 3 {\n")
+	sb.Append("\t\t0 => .Empty\n")
+	sb.Append("\t\t1 => .Single(v + 7)\n")
+	sb.Append("\t\t_ => .Duo(v, v ^ 0x55)\n")
+	sb.Append("\t}\n")
+	sb.Append("}\n\n")
+
+	if inlineEval {
+		sb.Append("@Inline\n")
+	}
+	sb.Append("fun EvalShape(s: Shape) -> I64 {\n")
+	sb.Append("\tmatch s {\n")
+	sb.Append("\t\t.Empty => 11\n")
+	sb.Append("\t\t.Single(x) => (x & 65535) * 3 + 1\n")
+	sb.Append("\t\t.Duo(x, y) => (x ^ y) + (x & 255)\n")
+	sb.Append("\t}\n")
+	sb.Append("}\n\n")
+
+	sb.Append("@TailRec\n")
+	sb.Append("fun TailFold(n: I64, acc: I64, step: I64) -> I64 {\n")
+	sb.Append("\tif n <= 0 {\n\t\treturn acc\n\t}\n")
+	sb.Append("\tlet nextAcc = " + IrDiffSafeBinExpr(tailOp, "acc", "step + n") + " + (n / " + tailDiv.ToString() + ")\n")
+	sb.Append("\tTailFold(n - 1, nextAcc, step ^ n)\n")
+	sb.Append("}\n\n")
+
+	let initA = st.NextConstI64()
+	let initB = st.NextConstI64()
+	let initC = st.NextConstI64()
+	let initU = st.NextU8()
+	let initI32 = st.NextConstI64()
+	let initU32 = st.NextU8()
+
+	sb.Append("pub fun FuzzMain(seed: I64) -> I64 {\n")
+	sb.Append("\tvar a: I64 = seed + " + initA.ToString() + "\n")
+	sb.Append("\tvar b: I64 = (seed ^ " + initB.ToString() + ") + 3\n")
+	sb.Append("\tvar c: I64 = " + initC.ToString() + "\n")
+	sb.Append("\tvar u: U64 = ((seed & 65535) + " + initU.ToString() + ") as U64\n")
+	sb.Append("\tvar i32v: I32 = ((seed & 4095) + " + (initI32 & 4095).ToString() + ") as I32\n")
+	sb.Append("\tvar u32v: U32 = ((seed & 4095) + " + initU32.ToString() + ") as U32\n")
+	sb.Append("\tvar b8: U8 = ((seed ^ " + st.NextU8().ToString() + ") & 255) as U8\n")
+	sb.Append("\tvar pt = Pair{ a: a; b: b; tag: b8 }\n")
+	sb.Append("\tvar arr: Array[I64, 8] = Array.Zero()\n")
+	sb.Append("\tvar dst: Array[I64, 8] = Array.Zero()\n")
+	sb.Append("\tvar buf: Array[U8, 16] = Array.Zero()\n")
+	sb.Append("\tvar buf2: Array[U8, 16] = Array.Zero()\n")
+
+	let nStmts = 4 + st.Pick(6)
+	var si = 0
+	for si < nStmts {
+		let kind = st.Pick(12)
+		match kind {
+			0 => {
+				// Scalar ALU / bitwise / safe div-rem / unary
+				let dstVar = IrDiffPickMutVarName(st.NextU8())
+				let lhsVar = IrDiffPickVarName(st.NextU8())
+				let rhsVar = IrDiffPickVarName(st.NextU8())
+				let op = IrDiffPickBinOp(st.NextU8())
+				let k = st.NextConstI64()
+				sb.Append("\t" + dstVar + " = " + IrDiffSafeBinExpr(op, lhsVar, rhsVar) + " ^ " + k.ToString() + "\n")
+				if st.Pick(2) == 0 {
+					let dv = ((st.NextU8() & 15) | 1).ToString()
+					sb.Append("\t" + dstVar + " = (" + dstVar + " / " + dv + ") + (" + lhsVar + " % " + dv + ")\n")
+				} else {
+					sb.Append("\t" + dstVar + " = ~(" + dstVar + ") - (-(" + rhsVar + " & 1023))\n")
+				}
+			}
+			1 => {
+				// Signed/unsigned narrow & widen casts and unsigned compares
+				let sh = (st.NextU8() & 7).ToString()
+				let cmpOp = IrDiffPickCmpOp(st.NextU8())
+				sb.Append("\tu = ((u << " + sh + "u64) ^ (u >> 2u64)) + ((a & 255) as U64)\n")
+				sb.Append("\ti32v = ((i32v ^ (b as I32)) + " + (st.NextU8() - 128).ToString() + "i32)\n")
+				sb.Append("\tu32v = (u32v >> " + (st.NextU8() & 3).ToString() + "u32) | ((i32v as U32) & 0xFFu32)\n")
+				sb.Append("\tb8 = ((b8 + 13u8) ^ ((u32v & 255u32) as U8))\n")
+				sb.Append("\tif u " + cmpOp + " ((u32v as U64) + 1u64) {\n")
+				sb.Append("\t\ta = a + (i32v as I64) + (b8 as I64)\n")
+				sb.Append("\t} else {\n")
+				sb.Append("\t\tb = b ^ (u32v as I64)\n")
+				sb.Append("\t}\n")
+			}
+			2 => {
+				// Constant-trip loop over Array[I64, 8] (unroll + LICM + induction)
+				let idxVar = "i_" + si.ToString()
+				let trip = if st.Pick(2) == 0 { 8 } else { 4 + st.Pick(5) }
+				let op = IrDiffPickBinOp(st.NextU8())
+				let k = st.NextConstI64()
+				sb.Append("\tfor " + idxVar + " in 0.." + trip.ToString() + " {\n")
+				sb.Append("\t\tlet inv = (seed ^ " + k.ToString() + ") + 5\n")
+				sb.Append("\t\tarr[" + idxVar + "] = " + IrDiffSafeBinExpr(op, "inv + " + idxVar, "a") + "\n")
+				sb.Append("\t\tc = c + arr[" + idxVar + "]\n")
+				sb.Append("\t}\n")
+			}
+			3 => {
+				// Byte-array fill / copy loops (triggers opt_loop_idiom memset/memcpy!)
+				let idxVar = "bi_" + si.ToString()
+				let fillByte = st.NextU8()
+				let mode = st.Pick(3)
+				if mode == 0 {
+					sb.Append("\tfor " + idxVar + " in 0..16 {\n")
+					sb.Append("\t\tbuf[" + idxVar + "] = " + fillByte.ToString() + "u8\n")
+					sb.Append("\t}\n")
+				} else if mode == 1 {
+					sb.Append("\tfor " + idxVar + " in 0..16 {\n")
+					sb.Append("\t\tbuf[" + idxVar + "] = b8\n")
+					sb.Append("\t}\n")
+					sb.Append("\tfor " + idxVar + " in 0..16 {\n")
+					sb.Append("\t\tbuf2[" + idxVar + "] = buf[" + idxVar + "]\n")
+					sb.Append("\t}\n")
+				} else {
+					sb.Append("\tfor " + idxVar + " in 0..8 {\n")
+					sb.Append("\t\tdst[" + idxVar + "] = arr[" + idxVar + "]\n")
+					sb.Append("\t}\n")
+				}
+			}
+			4 => {
+				// Runtime-bounded loop with invariant + continue / break
+				let iv = "ri_" + si.ToString()
+				let lim = "lim_" + si.ToString()
+				let skipVal = st.Pick(6)
+				let stopVal = 2 + st.Pick(6)
+				sb.Append("\tlet " + lim + " = (seed & 7) + 2\n")
+				sb.Append("\tvar " + iv + ": I64 = 0\n")
+				sb.Append("\tfor " + iv + " < " + lim + " {\n")
+				sb.Append("\t\tlet inv = (b & 255) * 3 + 1\n")
+				sb.Append("\t\tif " + iv + " == " + skipVal.ToString() + " {\n")
+				sb.Append("\t\t\t" + iv + " += 1\n\t\t\tcontinue\n\t\t}\n")
+				sb.Append("\t\ta = (a ^ (inv + " + iv + ")) + 1\n")
+				sb.Append("\t\tarr[" + iv + " & 7] = a\n")
+				sb.Append("\t\tif " + iv + " == " + stopVal.ToString() + " {\n\t\t\tbreak\n\t\t}\n")
+				sb.Append("\t\t" + iv + " += 1\n")
+				sb.Append("\t}\n")
+			}
+			5 => {
+				// Nested loops (LICM across outer/inner + unroll)
+				let ov = "ox_" + si.ToString()
+				let iv = "ix_" + si.ToString()
+				sb.Append("\tfor " + ov + " in 0..3 {\n")
+				sb.Append("\t\tlet outerV = (a & 127) + " + ov + " * 7\n")
+				sb.Append("\t\tfor " + iv + " in 0..4 {\n")
+				sb.Append("\t\t\tlet slot = (" + ov + " + " + iv + ") & 7\n")
+				sb.Append("\t\t\tdst[slot] = dst[slot] + outerV + " + iv + "\n")
+				sb.Append("\t\t}\n")
+				sb.Append("\t}\n")
+			}
+			6 => {
+				// Range check `if / else if / else` (triggers opt_const_dce range-check folding)
+				let v = IrDiffPickVarName(st.NextU8())
+				let lo = st.Pick(16) - 8
+				let span = 2 + st.Pick(16)
+				let hi = lo + span
+				let cmp = IrDiffPickCmpOp(st.NextU8())
+				sb.Append("\tlet rv_" + si.ToString() + " = (" + v + " & 31) - 10\n")
+				sb.Append("\tif rv_" + si.ToString() + " >= " + lo.ToString() + " && rv_" +
+					si.ToString() + " < " + hi.ToString() + " {\n")
+				sb.Append("\t\ta = a + rv_" + si.ToString() + " * 5\n")
+				sb.Append("\t} else if rv_" + si.ToString() + " " + cmp + " " + lo.ToString() + " {\n")
+				sb.Append("\t\tb = b - rv_" + si.ToString() + "\n")
+				sb.Append("\t} else {\n")
+				sb.Append("\t\tc = c ^ (rv_" + si.ToString() + " + 17)\n")
+				sb.Append("\t}\n")
+			}
+			7 => {
+				// Integer `match` Switch + Enum `MakeShape` / `EvalShape` Switch
+				let v = IrDiffPickVarName(st.NextU8())
+				sb.Append("\tlet sw_" + si.ToString() + " = match " + v + " & 7 {\n")
+				sb.Append("\t\t0 => a + 1\n")
+				sb.Append("\t\t1 => b - 2\n")
+				sb.Append("\t\t2 => c ^ 3\n")
+				sb.Append("\t\t3 => (a & 63) * 7\n")
+				sb.Append("\t\t4 => b + c\n")
+				sb.Append("\t\t_ => a ^ b ^ c\n")
+				sb.Append("\t}\n")
+				sb.Append("\tlet sh_" + si.ToString() + " = EvalShape(MakeShape(sw_" + si.ToString() + "))\n")
+				sb.Append("\tc = c + sw_" + si.ToString() + " + sh_" + si.ToString() + "\n")
+			}
+			8 => {
+				// Helper calls: var param MutPair + escape BoxCalc + @TailRec TailFold
+				let k = st.NextConstI64()
+				let steps = 1 + st.Pick(8)
+				sb.Append("\ta = a + MutPair(var pt, b ^ " + k.ToString() + ")\n")
+				sb.Append("\tb = b ^ BoxCalc(pt.a, c)\n")
+				sb.Append("\tc = TailFold(" + steps.ToString() + ", c, (a & 31) + 1)\n")
+			}
+			9 => {
+				// Struct value copy + conditional overwrite + field CSE
+				sb.Append("\tvar pt2_" + si.ToString() + " = pt\n")
+				sb.Append("\tpt2_" + si.ToString() + ".a = pt.b + " + st.NextConstI64().ToString() + "\n")
+				sb.Append("\tpt2_" + si.ToString() + ".tag = ((pt.tag + 5u8) ^ b8)\n")
+				sb.Append("\tif (a & 1) == 0 {\n")
+				sb.Append("\t\tpt = pt2_" + si.ToString() + "\n")
+				sb.Append("\t} else {\n")
+				sb.Append("\t\tpt.b = pt2_" + si.ToString() + ".a ^ pt.a\n")
+				sb.Append("\t}\n")
+				sb.Append("\ta = a + pt.a + pt.b + (pt.tag as I64)\n")
+			}
+			10 => {
+				// Dynamic array read/write & reverse stencil
+				let iv = "ai_" + si.ToString()
+				sb.Append("\tfor " + iv + " in 0..8 {\n")
+				sb.Append("\t\tlet rev = 7 - " + iv + "\n")
+				sb.Append("\t\tdst[rev] = arr[" + iv + "] ^ (c + " + iv + ")\n")
+				sb.Append("\t}\n")
+				sb.Append("\tlet dynIdx_" + si.ToString() + " = (a ^ b) & 7\n")
+				sb.Append("\tarr[dynIdx_" + si.ToString() + "] = dst[dynIdx_" + si.ToString() + "] + 9\n")
+			}
+			_ => {
+				// Short-circuit `&&` / `||` + optional guarded early return
+				let guardMask = (st.NextU8() & 7) + 1
+				sb.Append("\tlet cond_" + si.ToString() +
+					" = ((a & 3) == 0 && (b & 1) == 1) || ((c & 7) == " +
+					(st.NextU8() & 7).ToString() + ")\n")
+				sb.Append("\tif cond_" + si.ToString() + " {\n")
+				sb.Append("\t\ta = a ^ (b + 19)\n")
+				if st.Pick(4) == 0 {
+					sb.Append("\t\tif (seed & 15) == " + guardMask.ToString() + " {\n")
+					sb.Append("\t\t\treturn a ^ b ^ c ^ pt.a\n")
+					sb.Append("\t\t}\n")
+				}
+				sb.Append("\t}\n")
+			}
+		}
+		si += 1
+	}
+
+	// Final deterministic checksum combining every local, struct field, and array element
+	sb.Append("\tvar hash: I64 = a ^ (b * 3 + 7) ^ (c << 2) ^ (u as I64) ^ (i32v as I64) ^ (u32v as I64) ^ (b8 as I64)\n")
+	sb.Append("\thash = hash ^ pt.a ^ (pt.b * 5) ^ (pt.tag as I64)\n")
+	sb.Append("\tfor fi in 0..8 {\n")
+	sb.Append("\t\thash = (hash ^ arr[fi]) + (dst[fi] ^ (fi * 13))\n")
+	sb.Append("\t}\n")
+	sb.Append("\tfor fb in 0..16 {\n")
+	sb.Append("\t\thash = hash ^ (((buf[fb] as I64) + (buf2[fb] as I64) * 3) << (fb & 7))\n")
+	sb.Append("\t}\n")
+	sb.Append("\thash\n")
+	sb.Append("}\n")
+	sb.Build()
+}
+
+// --- Deep clone of `IrProgram` so `.None`, `.Size`, and `.Speed` optimize completely independent IR copies ---
+
+fun CloneI64List(src: List[I64]) -> List[I64] {
+	let out: List[I64] = List[I64].WithCapacity(src.Len())
+	for v in src {
+		out.Push(v)
+	}
+	out
+}
+
+fun CloneU8List(src: List[U8]) -> List[U8] {
+	let out: List[U8] = List[U8].WithCapacity(src.Len())
+	for v in src {
+		out.Push(v)
+	}
+	out
+}
+
+fun CloneValKindList(src: List[IrValKind]) -> List[IrValKind] {
+	let out: List[IrValKind] = List[IrValKind].WithCapacity(src.Len())
+	for v in src {
+		out.Push(v)
+	}
+	out
+}
+
+fun CloneIrInst(inst: IrInst) -> IrInst {
+	match inst {
+		.CallDirect(d, sym, args, rk, rsz) => .CallDirect(d, sym, CloneI64List(args), rk, rsz)
+		.CallExtern(d, sym, lib, args, aks, rk, rsz, va) => .CallExtern(
+			d,
+			sym,
+			lib,
+			CloneI64List(args),
+			CloneValKindList(aks),
+			rk,
+			rsz,
+			va,
+		)
+		.CallIndirect(d, fv, args, rk, rsz, isC) => .CallIndirect(d, fv, CloneI64List(args), rk, rsz, isC)
+		.CallDyn(d, dv, mi, args, rk, rsz) => .CallDyn(d, dv, mi, CloneI64List(args), rk, rsz)
+		.InlineAsm(body, ops, clobs, isPure) => {
+			let cops: List[IrAsmOperand] = List[IrAsmOperand].WithCapacity(ops.Len())
+			for op in ops {
+				cops.Push(op)
+			}
+			.InlineAsm(body, cops, clobs, isPure)
+		}
+		_ => inst
+	}
+}
+
+fun CloneIrTerm(term: IrTerm) -> IrTerm {
+	match term {
+		.Switch(v, cvals, cblks, defBlk) => .Switch(v, CloneI64List(cvals), CloneI64List(cblks), defBlk)
+		_ => term
+	}
+}
+
+fun CloneIrFunc(src: ^IrFunc) -> ^IrFunc {
+	let params: List[IrParam] = List[IrParam].WithCapacity(src.params.Len())
+	for p in src.params {
+		params.Push(p)
+	}
+	let slots: List[IrSlot] = List[IrSlot].WithCapacity(src.slots.Len())
+	for sl in src.slots {
+		slots.Push(sl)
+	}
+	let vregs: List[IrVReg] = List[IrVReg].WithCapacity(src.vregs.Len())
+	for vr in src.vregs {
+		vregs.Push(vr)
+	}
+	let blocks: List[^IrBlock] = List[^IrBlock].WithCapacity(src.blocks.Len())
+	for blk in src.blocks {
+		let insts: List[IrInst] = List[IrInst].WithCapacity(blk.insts.Len())
+		for ins in blk.insts {
+			insts.Push(CloneIrInst(ins))
+		}
+		blocks.Push(box IrBlock{
+			id: blk.id
+			label: blk.label
+			insts: insts
+			term: CloneIrTerm(blk.term)
+			terminated: blk.terminated
+			sourceLines: CloneI64List(blk.sourceLines)
+		})
+	}
+	box IrFunc{
+		name: src.name
+		linName: src.linName
+		params: params
+		retKind: src.retKind
+		retType: src.retType
+		retSize: src.retSize
+		slots: slots
+		vregs: vregs
+		blocks: blocks
+		isNoGC: src.isNoGC
+		isRuntime: src.isRuntime
+		isNoReturn: src.isNoReturn
+		isExport: src.isExport
+		isUsed: src.isUsed
+		isWeak: src.isWeak
+		isCold: src.isCold
+		isHotUpdate: src.isHotUpdate
+		isNaked: src.isNaked
+		isTailRec: src.isTailRec
+		isEntryMain: src.isEntryMain
+		hasDefer: src.hasDefer
+		isVarArg: src.isVarArg
+		isBodyLowered: src.isBodyLowered
+		sourceFile: src.sourceFile
+		sourceLine: src.sourceLine
+		interruptVec: src.interruptVec
+		section: src.section
+		abi: src.abi
+		inlineHint: src.inlineHint
+		exportTokenReg: src.exportTokenReg
+		isPreOptimized: false
+		auditFlags: src.auditFlags
+		auditTrustReason: src.auditTrustReason
+		modAlias: src.modAlias
+		pkgName: src.pkgName
+	}
+}
+
+fun CloneIrProgramWithOpt(src: ^IrProgram, optMode: IrOptMode) -> ^IrProgram {
+	let layouts: List[^IrTypeLayout] = List[^IrTypeLayout].WithCapacity(src.layouts.Len())
+	for lay in src.layouts {
+		let flds: List[IrFieldLayout] = List[IrFieldLayout].WithCapacity(lay.fields.Len())
+		for fl in lay.fields {
+			flds.Push(fl)
+		}
+		let vars: List[IrVariantLayout] = List[IrVariantLayout].WithCapacity(lay.variants.Len())
+		for vr in lay.variants {
+			let vf: List[IrFieldLayout] = List[IrFieldLayout].WithCapacity(vr.fields.Len())
+			for fl in vr.fields {
+				vf.Push(fl)
+			}
+			vars.Push(IrVariantLayout{
+				name: vr.name
+				tagVal: vr.tagVal
+				payloadSize: vr.payloadSize
+				fields: vf
+			})
+		}
+		layouts.Push(box IrTypeLayout{
+			id: lay.id
+			linType: lay.linType
+			key: lay.key
+			kind: lay.kind
+			size: lay.size
+			align: lay.align
+			isManagedPtr: lay.isManagedPtr
+			isAggregate: lay.isAggregate
+			isEnum: lay.isEnum
+			hasBaseEnum: lay.hasBaseEnum
+			isArray: lay.isArray
+			elemType: lay.elemType
+			arrayLen: lay.arrayLen
+			elemStride: lay.elemStride
+			fields: flds
+			variants: vars
+			gcPtrOffsets: CloneI64List(lay.gcPtrOffsets)
+			payloadOffset: lay.payloadOffset
+			nicheKind: lay.nicheKind
+			nicheSentinel: lay.nicheSentinel
+			descSym: lay.descSym
+			traceSym: lay.traceSym
+		})
+	}
+	let layoutByType: Map[String, I64] = [:]
+	for k, v in src.layoutByType {
+		layoutByType.Set(k, v)
+	}
+	let globals: List[IrGlobal] = List[IrGlobal].WithCapacity(src.globals.Len())
+	for g in src.globals {
+		var cg = g
+		cg.initBytes = CloneU8List(g.initBytes)
+		globals.Push(cg)
+	}
+	let globalBySym: Map[String, I64] = [:]
+	for k, v in src.globalBySym {
+		globalBySym.Set(k, v)
+	}
+	let externs: List[IrExternSym] = List[IrExternSym].WithCapacity(src.externs.Len())
+	for ex in src.externs {
+		var cex = ex
+		cex.paramKinds = CloneValKindList(ex.paramKinds)
+		externs.Push(cex)
+	}
+	let externBySym: Map[String, I64] = [:]
+	for k, v in src.externBySym {
+		externBySym.Set(k, v)
+	}
+	let vtables: List[IrVtable] = List[IrVtable].WithCapacity(src.vtables.Len())
+	for vt in src.vtables {
+		var cvt = vt
+		cvt.methodSyms = CopyStrList(vt.methodSyms)
+		vtables.Push(cvt)
+	}
+	let vtableByKey: Map[String, I64] = [:]
+	for k, v in src.vtableByKey {
+		vtableByKey.Set(k, v)
+	}
+	let funcs: List[^IrFunc] = List[^IrFunc].WithCapacity(src.funcs.Len())
+	for fn in src.funcs {
+		funcs.Push(CloneIrFunc(fn))
+	}
+	let funcByName: Map[String, I64] = [:]
+	for k, v in src.funcByName {
+		funcByName.Set(k, v)
+	}
+	let strPool: Map[String, String] = [:]
+	for k, v in src.strPool {
+		strPool.Set(k, v)
+	}
+	let byteStrPool: Map[String, String] = [:]
+	for k, v in src.byteStrPool {
+		byteStrPool.Set(k, v)
+	}
+	box IrProgram{
+		layouts: layouts
+		layoutByType: layoutByType
+		globals: globals
+		globalBySym: globalBySym
+		externs: externs
+		externBySym: externBySym
+		vtables: vtables
+		vtableByKey: vtableByKey
+		funcs: funcs
+		funcByName: funcByName
+		strPool: strPool
+		byteStrPool: byteStrPool
+		testEntries: CopyStrList(src.testEntries)
+		benchEntries: CopyStrList(src.benchEntries)
+		fuzzEntries: CopyStrList(src.fuzzEntries)
+		hasMain: src.hasMain
+		panicHandlerSym: src.panicHandlerSym
+		testMode: src.testMode
+		benchMode: src.benchMode
+		fuzzMode: src.fuzzMode
+		targetArch: src.targetArch
+		errors: []
+		session: src.session.WithOptMode(optMode)
+	}
+}
+
+// --- Fast Byte-Addressable Deterministic IR Interpreter ---
+
+struct IrDiffEvalRes {
+	ok: Bool
+	trapped: Bool
+	retVal: I64
+	errMsg: String
+}
+
+struct IrDiffVM {
+	prog: ^IrProgram
+	mem: List[U8]
+	globalAddrs: Map[String, I64]
+	steps: I64
+	maxSteps: I64
+	depth: I64
+	maxDepth: I64
+	trapped: Bool
+	failed: Bool
+	errMsg: String
+}
+
+fun IrDiffNormInt(v: I64, k: IrValKind) -> I64 {
+	match k {
+		.Bool => if (v & 1) != 0 { 1 } else { 0 }
+		.I8 => v as I8 as I64
+		.U8 => v & 0xFF
+		.I16 => v as I16 as I64
+		.U16 => v & 0xFFFF
+		.I32 => v as I32 as I64
+		.U32 => v & 0xFFFFFFFF
+		_ => v
+	}
+}
+
+fun IrDiffKindBitWidth(k: IrValKind) -> I64 {
+	match k {
+		.Bool => 1
+		.I8 | .U8 => 8
+		.I16 | .U16 => 16
+		.I32 | .U32 => 32
+		_ => 64
+	}
+}
+
+fun IrDiffIsAggKind(k: IrValKind) -> Bool {
+	match k {
+		.Aggregate(_) => true
+		_ => false
+	}
+}
+
+def IrDiffVM {
+	fun AllocBytes(var self, size: I64) -> I64 {
+		let cur = self.mem.Len()
+		let aligned = IrAlignUp(if cur < 16 { 16 } else { cur }, 8)
+		for self.mem.Len() < aligned {
+			self.mem.Push(0u8)
+		}
+		let allocSz = if size > 0 { size } else { 8 }
+		var i = 0
+		for i < allocSz {
+			self.mem.Push(0u8)
+			i += 1
+		}
+		aligned
+	}
+
+	fun CheckRange(var self, addr: I64, sz: I64) -> Bool {
+		if sz == 0 {
+			return true
+		}
+		if addr < 8 || sz < 0 || addr + sz > self.mem.Len() {
+			self.failed = true
+			self.errMsg = "OOB memory access addr=" + addr.ToString() + " sz=" + sz.ToString() + " memLen=" +
+				self.mem.Len().ToString()
+			return false
+		}
+		true
+	}
+
+	fun ReadScalar(var self, addr: I64, k: IrValKind, sz: I64) -> I64 {
+		if sz == 0 {
+			return 0
+		}
+		if !self.CheckRange(addr, sz) {
+			return 0
+		}
+		var u: U64 = 0u64
+		var i = 0
+		for i < sz && i < 8 {
+			u = u | ((self.mem[addr + i] as U64) << ((i * 8) as U64))
+			i += 1
+		}
+		IrDiffNormInt(u as I64, k)
+	}
+
+	fun WriteScalar(var self, addr: I64, val: I64, sz: I64) {
+		if sz == 0 {
+			return
+		}
+		if !self.CheckRange(addr, sz) {
+			return
+		}
+		let u = val as U64
+		var i = 0
+		for i < sz && i < 8 {
+			self.mem[addr + i] = ((u >> ((i * 8) as U64)) & 0xFFu64) as U8
+			i += 1
+		}
+	}
+
+	fun CopyBytes(var self, dst: I64, src: I64, sz: I64) {
+		if sz <= 0 {
+			return
+		}
+		if !self.CheckRange(dst, sz) || !self.CheckRange(src, sz) {
+			return
+		}
+		if dst == src {
+			return
+		}
+		if dst < src {
+			var i = 0
+			for i < sz {
+				self.mem[dst + i] = self.mem[src + i]
+				i += 1
+			}
+		} else {
+			var i = sz - 1
+			for i >= 0 {
+				self.mem[dst + i] = self.mem[src + i]
+				i -= 1
+			}
+		}
+	}
+
+	fun ZeroBytes(var self, dst: I64, sz: I64) {
+		if sz <= 0 {
+			return
+		}
+		if !self.CheckRange(dst, sz) {
+			return
+		}
+		var i = 0
+		for i < sz {
+			self.mem[dst + i] = 0u8
+			i += 1
+		}
+	}
+
+	fun EvalBinOp(var self, op: String, lRaw: I64, rRaw: I64, k: IrValKind) -> I64 {
+		let lv = IrDiffNormInt(lRaw, k)
+		let rv = IrDiffNormInt(rRaw, k)
+		let lu = lv as U64
+		let ru = rv as U64
+		let isUnsigned = IrKindIsUnsigned(k) || IrKindIsPtr(k)
+		let bw = IrDiffKindBitWidth(k)
+		if op == "+" {
+			return IrDiffNormInt((lu + ru) as I64, k)
+		}
+		if op == "-" {
+			return IrDiffNormInt((lu - ru) as I64, k)
+		}
+		if op == "*" {
+			return IrDiffNormInt((lu * ru) as I64, k)
+		}
+		if op == "&" {
+			return IrDiffNormInt((lu & ru) as I64, k)
+		}
+		if op == "|" {
+			return IrDiffNormInt((lu | ru) as I64, k)
+		}
+		if op == "^" {
+			return IrDiffNormInt((lu ^ ru) as I64, k)
+		}
+		if op == "&&" {
+			return if lv != 0 && rv != 0 { 1 } else { 0 }
+		}
+		if op == "||" {
+			return if lv != 0 || rv != 0 { 1 } else { 0 }
+		}
+		if op == "<<" {
+			let sh = ru & ((bw - 1) as U64)
+			return IrDiffNormInt((lu << sh) as I64, k)
+		}
+		if op == ">>" {
+			let sh = ru & ((bw - 1) as U64)
+			if isUnsigned {
+				let mask: U64 = if bw == 64 {
+					0xFFFFFFFFFFFFFFFFu64
+				} else {
+					(1u64 << (bw as U64)) - 1u64
+				}
+				return IrDiffNormInt(((lu & mask) >> sh) as I64, k)
+			}
+			return IrDiffNormInt(lv >> (sh as I64), k)
+		}
+		if op == "/" {
+			if rv == 0 {
+				self.trapped = true
+				self.errMsg = "div by zero"
+				return 0
+			}
+			if isUnsigned {
+				let mask: U64 = if bw == 64 {
+					0xFFFFFFFFFFFFFFFFu64
+				} else {
+					(1u64 << (bw as U64)) - 1u64
+				}
+				return IrDiffNormInt(((lu & mask) / (ru & mask)) as I64, k)
+			}
+			if lv == -9223372036854775807 - 1 && rv == -1 {
+				self.trapped = true
+				self.errMsg = "signed div overflow"
+				return 0
+			}
+			return IrDiffNormInt(lv / rv, k)
+		}
+		if op == "%" {
+			if rv == 0 {
+				self.trapped = true
+				self.errMsg = "rem by zero"
+				return 0
+			}
+			if isUnsigned {
+				let mask: U64 = if bw == 64 {
+					0xFFFFFFFFFFFFFFFFu64
+				} else {
+					(1u64 << (bw as U64)) - 1u64
+				}
+				return IrDiffNormInt(((lu & mask) % (ru & mask)) as I64, k)
+			}
+			if lv == -9223372036854775807 - 1 && rv == -1 {
+				self.trapped = true
+				self.errMsg = "signed rem overflow"
+				return 0
+			}
+			return IrDiffNormInt(lv % rv, k)
+		}
+		self.failed = true
+		self.errMsg = "unsupported BinOp: " + op
+		0
+	}
+
+	fun EvalCmp(var self, op: String, lRaw: I64, rRaw: I64, k: IrValKind) -> I64 {
+		let lv = IrDiffNormInt(lRaw, k)
+		let rv = IrDiffNormInt(rRaw, k)
+		let isUnsigned = IrKindIsUnsigned(k) || IrKindIsPtr(k)
+		if op == "==" {
+			return if lv == rv { 1 } else { 0 }
+		}
+		if op == "!=" {
+			return if lv != rv { 1 } else { 0 }
+		}
+		if isUnsigned {
+			let lu = lv as U64
+			let ru = rv as U64
+			if op == "<" {
+				return if lu < ru { 1 } else { 0 }
+			}
+			if op == "<=" {
+				return if lu <= ru { 1 } else { 0 }
+			}
+			if op == ">" {
+				return if lu > ru { 1 } else { 0 }
+			}
+			if op == ">=" {
+				return if lu >= ru { 1 } else { 0 }
+			}
+		} else {
+			if op == "<" {
+				return if lv < rv { 1 } else { 0 }
+			}
+			if op == "<=" {
+				return if lv <= rv { 1 } else { 0 }
+			}
+			if op == ">" {
+				return if lv > rv { 1 } else { 0 }
+			}
+			if op == ">=" {
+				return if lv >= rv { 1 } else { 0 }
+			}
+		}
+		self.failed = true
+		self.errMsg = "unsupported Cmp: " + op
+		0
+	}
+
+	fun EvalUnaryOp(var self, op: String, sRaw: I64, k: IrValKind) -> I64 {
+		let sv = IrDiffNormInt(sRaw, k)
+		if op == "-" {
+			return IrDiffNormInt((0u64 - sv as U64) as I64, k)
+		}
+		if op == "!" {
+			return if sv == 0 { 1 } else { 0 }
+		}
+		if op == "~" {
+			return IrDiffNormInt(~sv, k)
+		}
+		self.failed = true
+		self.errMsg = "unsupported UnaryOp: " + op
+		0
+	}
+
+	fun EvalCast(self, sRaw: I64, fromK: IrValKind, toK: IrValKind) -> I64 {
+		let sv = IrDiffNormInt(sRaw, fromK)
+		match toK {
+			.Bool => if sv != 0 { 1 } else { 0 }
+			_ => IrDiffNormInt(sv, toK)
+		}
+	}
+
+	fun RunFunc(var self, fn: ^IrFunc, argVals: List[I64]) -> I64 {
+		if self.depth >= self.maxDepth {
+			self.failed = true
+			self.errMsg = "recursion depth exceeded in " + fn.name
+			return 0
+		}
+		self.depth += 1
+		defer {
+			self.depth -= 1
+		}
+
+		// Allocate stack slots for this activation frame
+		let slotAddrs: List[I64] = List[I64].WithCapacity(fn.slots.Len())
+		for sl in fn.slots {
+			slotAddrs.Push(self.AllocBytes(if sl.size > 0 { sl.size } else { 8 }))
+		}
+		// Copy arguments into parameter slots
+		var pi = 0
+		for pi < fn.params.Len() && pi < argVals.Len() {
+			let cp = fn.params[pi]
+			if cp.slotId >= 0 && cp.slotId < slotAddrs.Len() {
+				let sa = slotAddrs[cp.slotId]
+				if cp.isVar {
+					self.WriteScalar(sa, argVals[pi], 8)
+				} else if IrDiffIsAggKind(cp.kind) && cp.size > 0 {
+					self.CopyBytes(sa, argVals[pi], cp.size)
+				} else if cp.size > 0 {
+					self.WriteScalar(sa, argVals[pi], cp.size)
+				}
+			}
+			pi += 1
+		}
+
+		let vvals: List[I64] = List[I64].WithCapacity(fn.vregs.Len())
+		var vi = 0
+		for vi < fn.vregs.Len() {
+			vvals.Push(0)
+			vi += 1
+		}
+
+		var curBlk = 0
+		for curBlk >= 0 && curBlk < fn.blocks.Len() {
+			let blk = fn.blocks[curBlk]
+			for inst in blk.insts {
+				self.steps += 1
+				if self.steps > self.maxSteps {
+					self.failed = true
+					self.errMsg = "step budget exceeded in " + fn.name
+					return 0
+				}
+				match inst {
+					.ConstInt(d, v, k) => {
+						if d >= 0 {
+							vvals[d] = IrDiffNormInt(v, k)
+						}
+					}
+					.ConstBool(d, b) => {
+						if d >= 0 {
+							vvals[d] = if b { 1 } else { 0 }
+						}
+					}
+					.ConstNull(d, _) => {
+						if d >= 0 {
+							vvals[d] = 0
+						}
+					}
+					.SlotAddr(d, sid) => {
+						if d >= 0 {
+							if sid < 0 || sid >= slotAddrs.Len() {
+								self.failed = true
+								self.errMsg = "invalid SlotAddr sid=" + sid.ToString()
+								return 0
+							}
+							vvals[d] = slotAddrs[sid]
+						}
+					}
+					.GlobalAddr(d, sym) => {
+						if d >= 0 {
+							vvals[d] = self.globalAddrs.GetOr(sym, 0)
+						}
+					}
+					.FieldAddr(d, base, off) => {
+						if d >= 0 {
+							vvals[d] = vvals[base] + off
+						}
+					}
+					.IndexAddr(d, base, idx, stride) => {
+						if d >= 0 {
+							vvals[d] = vvals[base] + vvals[idx] * stride
+						}
+					}
+					.Load(d, a, off, k, sz) | .GcLoad(d, a, off, k, sz) | .RawLoad(d, a, off, k, sz) => {
+						let addr = vvals[a] + off
+						if d >= 0 {
+							if IrDiffIsAggKind(k) && sz > 0 {
+								let tmp = self.AllocBytes(sz)
+								self.CopyBytes(tmp, addr, sz)
+								vvals[d] = tmp
+							} else {
+								vvals[d] = self.ReadScalar(addr, k, sz)
+							}
+						}
+					}
+					.Store(a, off, s, k, sz) | .GcStore(a, off, s, k, sz) | .RawStore(a, off, s, k, sz) => {
+						let addr = vvals[a] + off
+						if IrDiffIsAggKind(k) && sz > 0 {
+							self.CopyBytes(addr, vvals[s], sz)
+						} else {
+							self.WriteScalar(addr, vvals[s], sz)
+						}
+					}
+					.CopyMem(d, s, sz) => {
+						self.CopyBytes(vvals[d], vvals[s], sz)
+					}
+					.ZeroMem(d, sz) => {
+						self.ZeroBytes(vvals[d], sz)
+					}
+					.GcAlloc(d, sz, _) => {
+						if d >= 0 {
+							vvals[d] = self.AllocBytes(sz)
+						}
+					}
+					.BinOp(d, op, l, r, k) => {
+						let res = self.EvalBinOp(op, vvals[l], vvals[r], k)
+						if d >= 0 {
+							vvals[d] = res
+						}
+					}
+					.Cmp(d, op, l, r, k) => {
+						let res = self.EvalCmp(op, vvals[l], vvals[r], k)
+						if d >= 0 {
+							vvals[d] = res
+						}
+					}
+					.UnaryOp(d, op, s, k) => {
+						let res = self.EvalUnaryOp(op, vvals[s], k)
+						if d >= 0 {
+							vvals[d] = res
+						}
+					}
+					.Cast(d, s, fk, tk) => {
+						if d >= 0 {
+							vvals[d] = self.EvalCast(vvals[s], fk, tk)
+						}
+					}
+					.Move(d, s, k, sz) => {
+						if d >= 0 {
+							if IrDiffIsAggKind(k) && sz > 0 {
+								let tmp = self.AllocBytes(sz)
+								self.CopyBytes(tmp, vvals[s], sz)
+								vvals[d] = tmp
+							} else {
+								vvals[d] = IrDiffNormInt(vvals[s], k)
+							}
+						}
+					}
+					.CallDirect(d, sym, args, rk, rsz) => {
+						if sym == "lin_list_check_bounds" && args.Len() == 2 {
+							let idx = vvals[args[0]]
+							let len = vvals[args[1]]
+							if idx < 0 || idx >= len {
+								self.trapped = true
+								self.errMsg = "bounds check trap idx=" + idx.ToString() + " len=" + len.ToString()
+								return 0
+							}
+						} else if sym == "lin_panic" {
+							self.trapped = true
+							self.errMsg = "lin_panic"
+							return 0
+						} else if self.prog.funcByName.Has(sym) {
+							let fIdx = self.prog.funcByName.GetOr(sym, -1)
+							let callee = self.prog.funcs[fIdx]
+							let cArgs: List[I64] = List[I64].WithCapacity(args.Len())
+							for av in args {
+								cArgs.Push(vvals[av])
+							}
+							let rVal = self.RunFunc(callee, cArgs)
+							if self.failed || self.trapped {
+								return 0
+							}
+							if d >= 0 && rsz > 0 {
+								if IrDiffIsAggKind(rk) {
+									vvals[d] = rVal
+								} else {
+									vvals[d] = IrDiffNormInt(rVal, rk)
+								}
+							}
+						} else {
+							self.failed = true
+							self.errMsg = "unknown CallDirect: " + sym
+							return 0
+						}
+					}
+					.CallExtern(d, sym, _, args, _, _, _, _) => {
+						if sym == "memset" && args.Len() >= 3 {
+							let ptr = vvals[args[0]]
+							let byteVal = (vvals[args[1]] & 0xFF) as U8
+							let cnt = vvals[args[2]]
+							if self.CheckRange(ptr, cnt) {
+								var bi = 0
+								for bi < cnt {
+									self.mem[ptr + bi] = byteVal
+									bi += 1
+								}
+							}
+							if d >= 0 {
+								vvals[d] = ptr
+							}
+						} else if (sym == "memcpy" || sym == "memmove") && args.Len() >= 3 {
+							let dst = vvals[args[0]]
+							let src = vvals[args[1]]
+							let cnt = vvals[args[2]]
+							self.CopyBytes(dst, src, cnt)
+							if d >= 0 {
+								vvals[d] = dst
+							}
+						} else if sym == "memcmp" && args.Len() >= 3 {
+							let p1 = vvals[args[0]]
+							let p2 = vvals[args[1]]
+							let cnt = vvals[args[2]]
+							var cmpRes: I64 = 0
+							if self.CheckRange(p1, cnt) && self.CheckRange(p2, cnt) {
+								var bi = 0
+								for bi < cnt {
+									let a1 = self.mem[p1 + bi] as I64
+									let a2 = self.mem[p2 + bi] as I64
+									if a1 != a2 {
+										cmpRes = a1 - a2
+										break
+									}
+									bi += 1
+								}
+							}
+							if d >= 0 {
+								vvals[d] = cmpRes
+							}
+						} else {
+							self.failed = true
+							self.errMsg = "unsupported CallExtern: " + sym
+							return 0
+						}
+					}
+					.PinEnter(_) | .PinExit(_) | .Safepoint(_) => {}
+					.Panic(_) => {
+						self.trapped = true
+						self.errMsg = "panic inst"
+						return 0
+					}
+					_ => {
+						self.failed = true
+						self.errMsg = "unsupported IrInst in " + fn.name
+						return 0
+					}
+				}
+				if self.failed || self.trapped {
+					return 0
+				}
+			}
+
+			match blk.term {
+				.Br(tgt) => {
+					curBlk = tgt
+				}
+				.CondBr(cv, tBlk, fBlk) => {
+					curBlk = if vvals[cv] != 0 { tBlk } else { fBlk }
+				}
+				.Switch(sv, cvals, cblks, defBlk) => {
+					let key = vvals[sv]
+					var nextB = defBlk
+					var ci = 0
+					for ci < cvals.Len() && ci < cblks.Len() {
+						if cvals[ci] == key {
+							nextB = cblks[ci]
+							break
+						}
+						ci += 1
+					}
+					curBlk = nextB
+				}
+				.Ret(hasVal, rv) => {
+					if hasVal && rv >= 0 {
+						return vvals[rv]
+					}
+					return 0
+				}
+				.Unreachable => {
+					self.trapped = true
+					self.errMsg = "unreachable"
+					return 0
+				}
+				.Unset => {
+					self.failed = true
+					self.errMsg = "unset terminator"
+					return 0
+				}
+			}
+		}
+		self.failed = true
+		self.errMsg = "invalid block jump id=" + curBlk.ToString()
+		0
+	}
+}
+
+fun EvalIrDiffEntry(prog: ^IrProgram, seed: I64) -> IrDiffEvalRes {
+	var entryIdx = -1
+	var fi = 0
+	for fi < prog.funcs.Len() {
+		if prog.funcs[fi].linName == "FuzzMain" {
+			entryIdx = fi
+			break
+		}
+		fi += 1
+	}
+	if entryIdx < 0 {
+		return IrDiffEvalRes{
+			ok: false
+			trapped: false
+			retVal: 0
+			errMsg: "missing FuzzMain in IR"
+		}
+	}
+	var vm = IrDiffVM{
+		prog: prog
+		mem: List[U8].WithCapacity(2048)
+		globalAddrs: [:]
+		steps: 0
+		maxSteps: 100000
+		depth: 0
+		maxDepth: 64
+		trapped: false
+		failed: false
+		errMsg: ""
+	}
+	// Pre-allocate globals
+	for g in prog.globals {
+		let sz = if g.size > 0 { g.size } else { 8 }
+		let addr = vm.AllocBytes(sz)
+		if g.initBytes.Len() > 0 {
+			var bi = 0
+			for bi < g.initBytes.Len() && bi < sz {
+				vm.mem[addr + bi] = g.initBytes[bi]
+				bi += 1
+			}
+		} else if g.intVal != 0 {
+			vm.WriteScalar(addr, g.intVal, if sz < 8 { sz } else { 8 })
+		}
+		vm.globalAddrs.Set(g.sym, addr)
+	}
+	let rv = vm.RunFunc(prog.funcs[entryIdx], [seed])
+	if vm.failed {
+		return IrDiffEvalRes{
+			ok: false
+			trapped: false
+			retVal: 0
+			errMsg: vm.errMsg
+		}
+	}
+	IrDiffEvalRes{
+		ok: true
+		trapped: vm.trapped
+		retVal: rv
+		errMsg: vm.errMsg
+	}
+}
+
+fun CountIrProgramInsts(prog: ^IrProgram) -> I64 {
+	var n: I64 = 0
+	for fn in prog.funcs {
+		if fn.isBodyLowered {
+			for blk in fn.blocks {
+				n += blk.insts.Len()
+			}
+		}
+	}
+	n
+}
+
+// --- Direct Structured `IrProgram` Builder (high-throughput, zero prelude/sem overhead) ---
+
+struct IrDiffBuilder {
+	fn: ^IrFunc
+	curBlk: I64
+}
+
+def IrDiffBuilder {
+	fun NewVReg(var self, k: IrValKind, lt: String, sz: I64) -> I64 {
+		let id = self.fn.vregs.Len()
+		self.fn.vregs.Push(IrVReg{
+			id: id
+			kind: k
+			linType: lt
+			size: sz
+		})
+		id
+	}
+
+	fun NewI64(var self) -> I64 {
+		self.NewVReg(.I64, "I64", 8)
+	}
+
+	fun NewU64(var self) -> I64 {
+		self.NewVReg(.U64, "U64", 8)
+	}
+
+	fun NewI32(var self) -> I64 {
+		self.NewVReg(.I32, "I32", 4)
+	}
+
+	fun NewU32(var self) -> I64 {
+		self.NewVReg(.U32, "U32", 4)
+	}
+
+	fun NewU8(var self) -> I64 {
+		self.NewVReg(.U8, "U8", 1)
+	}
+
+	fun NewBool(var self) -> I64 {
+		self.NewVReg(.Bool, "Bool", 1)
+	}
+
+	fun NewPtr(var self) -> I64 {
+		self.NewVReg(.Ptr, "*CVoid", 8)
+	}
+
+	fun NewRef(var self, lt: String) -> I64 {
+		self.NewVReg(.Ref, lt, 8)
+	}
+
+	fun NewBlock(var self, lbl: String) -> I64 {
+		let id = self.fn.blocks.Len()
+		self.fn.blocks.Push(box IrBlock{
+			id: id
+			label: lbl
+			insts: []
+			term: .Unset
+			terminated: false
+		})
+		id
+	}
+
+	fun Emit(var self, inst: IrInst) {
+		self.fn.blocks[self.curBlk].insts.Push(inst)
+	}
+
+	fun Term(var self, t: IrTerm) {
+		self.fn.blocks[self.curBlk].term = t
+		self.fn.blocks[self.curBlk].terminated = true
+	}
+
+	fun ConstI64(var self, v: I64) -> I64 {
+		let r = self.NewI64()
+		self.Emit(.ConstInt(r, v, .I64))
+		r
+	}
+
+	fun ConstU64(var self, v: I64) -> I64 {
+		let r = self.NewU64()
+		self.Emit(.ConstInt(r, v, .U64))
+		r
+	}
+
+	fun ConstI32(var self, v: I64) -> I64 {
+		let r = self.NewI32()
+		self.Emit(.ConstInt(r, v, .I32))
+		r
+	}
+
+	fun ConstU32(var self, v: I64) -> I64 {
+		let r = self.NewU32()
+		self.Emit(.ConstInt(r, v, .U32))
+		r
+	}
+
+	fun ConstU8(var self, v: I64) -> I64 {
+		let r = self.NewU8()
+		self.Emit(.ConstInt(r, v & 255, .U8))
+		r
+	}
+
+	fun SlotPtr(var self, sid: I64) -> I64 {
+		let r = self.NewPtr()
+		self.Emit(.SlotAddr(r, sid))
+		r
+	}
+
+	fun LoadSlot(var self, sid: I64, k: IrValKind, lt: String, sz: I64) -> I64 {
+		let a = self.SlotPtr(sid)
+		let r = self.NewVReg(k, lt, sz)
+		self.Emit(.Load(r, a, 0, k, sz))
+		r
+	}
+
+	fun StoreSlot(var self, sid: I64, v: I64, k: IrValKind, sz: I64) {
+		let a = self.SlotPtr(sid)
+		self.Emit(.Store(a, 0, v, k, sz))
+	}
+
+	fun LoadI64(var self, sid: I64) -> I64 {
+		self.LoadSlot(sid, .I64, "I64", 8)
+	}
+
+	fun StoreI64(var self, sid: I64, v: I64) {
+		self.StoreSlot(sid, v, .I64, 8)
+	}
+
+	fun BinI64(var self, op: String, l: I64, r: I64) -> I64 {
+		let d = self.NewI64()
+		self.Emit(.BinOp(d, op, l, r, .I64))
+		d
+	}
+
+	fun SafeBinI64(var self, op: String, l: I64, r: I64) -> I64 {
+		if op == "<<" || op == ">>" {
+			let m = self.ConstI64(15)
+			let sh = self.BinI64("&", r, m)
+			return self.BinI64(op, l, sh)
+		}
+		if op == "*" {
+			let m = self.ConstI64(65535)
+			let lm = self.BinI64("&", l, m)
+			let rm = self.BinI64("&", r, m)
+			return self.BinI64("*", lm, rm)
+		}
+		self.BinI64(op, l, r)
+	}
+
+	fun CmpI64(var self, op: String, l: I64, r: I64) -> I64 {
+		let d = self.NewBool()
+		self.Emit(.Cmp(d, op, l, r, .I64))
+		d
+	}
+}
+
+fun IrDiffNewFunc(name: String, linName: String, retKind: IrValKind, retType: String, retSize: I64) -> ^IrFunc {
+	box IrFunc{
+		name: name
+		linName: linName
+		params: []
+		retKind: retKind
+		retType: retType
+		retSize: retSize
+		slots: []
+		vregs: []
+		blocks: []
+		isNoGC: false
+		isRuntime: false
+		isNoReturn: false
+		isExport: false
+		isEntryMain: false
+		hasDefer: false
+		isVarArg: false
+		isBodyLowered: true
+	}
+}
+
+fun IrDiffAddSlot(fn: ^IrFunc, name: String, lt: String, layId: I64, sz: I64, al: I64, isVarP: Bool) -> I64 {
+	let sid = fn.slots.Len()
+	fn.slots.Push(IrSlot{
+		id: sid
+		name: name
+		linType: lt
+		layoutId: layId
+		size: sz
+		align: al
+		isGcRoot: false
+		isPinned: false
+		isVarParam: isVarP
+	})
+	sid
+}
+
+fun IrDiffAddParam(fn: ^IrFunc, name: String, lt: String, k: IrValKind, sz: I64, al: I64, isVar: Bool) -> I64 {
+	let slLt = if isVar { "*CVoid" } else { lt }
+	let slSz = if isVar { 8 } else { sz }
+	let slAl = if isVar { 8 } else { al }
+	let sid = IrDiffAddSlot(fn, name, slLt, -1, slSz, slAl, isVar)
+	fn.params.Push(IrParam{
+		name: name
+		linType: lt
+		kind: k
+		size: sz
+		isVar: isVar
+		slotId: sid
+	})
+	sid
+}
+
+/// Builds a structurally valid, rich, terminating `IrProgram` directly from fuzz bytes (zero prelude/sem cost).
+fun FuzzIrOptDiffBuildDirectIr(data: Slice[U8]) -> ^IrProgram {
+	var st = IrDiffByteStream{ data: data; pos: 0 }
+	let arch = if data.Len() > 0 && ((data[0] as I64) & 1) == 1 {
+		"aarch64"
+	} else {
+		"x86_64"
+	}
+	let prog = NewEmptyIrProgram()
+	prog.targetArch = arch
+	prog.session = NewCompileSessionForTarget("linux", arch).WithOptMode(.None)
+
+	// Layouts: 0 = Pair (24B), 1 = Array[I64, 8] (64B), 2 = Array[U8, 16] (16B)
+	prog.layouts.Push(box IrTypeLayout{
+		id: 0
+		linType: "Pair"
+		key: "Pair"
+		kind: .Aggregate(0)
+		size: 24
+		align: 8
+		isManagedPtr: false
+		isAggregate: true
+		isEnum: false
+		hasBaseEnum: false
+		isArray: false
+		elemType: ""
+		arrayLen: 0
+		elemStride: 0
+		fields: [
+			IrFieldLayout{
+				name: "a"
+				linType: "I64"
+				kind: .I64
+				offset: 0
+				size: 8
+				align: 8
+			},
+			IrFieldLayout{
+				name: "b"
+				linType: "I64"
+				kind: .I64
+				offset: 8
+				size: 8
+				align: 8
+			},
+			IrFieldLayout{
+				name: "tag"
+				linType: "U8"
+				kind: .U8
+				offset: 16
+				size: 1
+				align: 1
+			},
+		]
+		variants: []
+		gcPtrOffsets: []
+		payloadOffset: 0
+		descSym: "desc_Pair"
+		traceSym: ""
+	})
+	prog.layoutByType.Set("Pair", 0)
+	prog.layouts.Push(box IrTypeLayout{
+		id: 1
+		linType: "Array[I64, 8]"
+		key: "Array[I64, 8]"
+		kind: .Aggregate(1)
+		size: 64
+		align: 8
+		isManagedPtr: false
+		isAggregate: true
+		isEnum: false
+		hasBaseEnum: false
+		isArray: true
+		elemType: "I64"
+		arrayLen: 8
+		elemStride: 8
+		fields: []
+		variants: []
+		gcPtrOffsets: []
+		payloadOffset: 0
+		descSym: ""
+		traceSym: ""
+	})
+	prog.layoutByType.Set("Array[I64, 8]", 1)
+	prog.layouts.Push(box IrTypeLayout{
+		id: 2
+		linType: "Array[U8, 16]"
+		key: "Array[U8, 16]"
+		kind: .Aggregate(2)
+		size: 16
+		align: 1
+		isManagedPtr: false
+		isAggregate: true
+		isEnum: false
+		hasBaseEnum: false
+		isArray: true
+		elemType: "U8"
+		arrayLen: 16
+		elemStride: 1
+		fields: []
+		variants: []
+		gcPtrOffsets: []
+		payloadOffset: 0
+		descSym: ""
+		traceSym: ""
+	})
+	prog.layoutByType.Set("Array[U8, 16]", 2)
+
+	// Helper 1: single-block pure leaf `LeafOp(x, y) -> I64` (tests leaf inlining + folding)
+	let leafOp1 = IrDiffPickBinOp(st.NextU8())
+	let leafOp2 = IrDiffPickBinOp(st.NextU8())
+	let leafK = st.NextConstI64()
+	let fLeaf = IrDiffNewFunc("lin_fn_LeafOp", "LeafOp", .I64, "I64", 8)
+	if st.Pick(2) == 0 {
+		fLeaf.inlineHint = 1
+	}
+	let lxSid = IrDiffAddParam(fLeaf, "x", "I64", .I64, 8, 8, false)
+	let lySid = IrDiffAddParam(fLeaf, "y", "I64", .I64, 8, 8, false)
+	var bLeaf = IrDiffBuilder{ fn: fLeaf; curBlk: 0 }
+	bLeaf.curBlk = bLeaf.NewBlock("entry")
+	let lx = bLeaf.LoadI64(lxSid)
+	let ly = bLeaf.LoadI64(lySid)
+	let lk = bLeaf.ConstI64(leafK)
+	let lt1 = bLeaf.SafeBinI64(leafOp1, lx, ly)
+	let lt2 = bLeaf.SafeBinI64(leafOp2, lt1, lk)
+	bLeaf.Term(.Ret(true, lt2))
+
+	// Helper 2: multi-block var-param helper `MutPair(var p: Pair, k: I64) -> I64` (tests multi-block & var inlining)
+	let mutOp1 = IrDiffPickBinOp(st.NextU8())
+	let mutOp2 = IrDiffPickBinOp(st.NextU8())
+	let mutK = st.NextConstI64()
+	let fMut = IrDiffNewFunc("lin_fn_MutPair", "MutPair", .I64, "I64", 8)
+	if st.Pick(2) == 0 {
+		fMut.inlineHint = 1
+	}
+	let mpSid = IrDiffAddParam(fMut, "p", "Pair", .Ptr, 8, 8, true)
+	let mkSid = IrDiffAddParam(fMut, "k", "I64", .I64, 8, 8, false)
+	var bMut = IrDiffBuilder{ fn: fMut; curBlk: 0 }
+	let mbEntry = bMut.NewBlock("entry")
+	let mbThen = bMut.NewBlock("then")
+	let mbElse = bMut.NewBlock("else")
+	let mbMerge = bMut.NewBlock("merge")
+	bMut.curBlk = mbEntry
+	let pPtr = bMut.LoadSlot(mpSid, .Ptr, "*CVoid", 8)
+	let kv = bMut.LoadI64(mkSid)
+	let pa0 = bMut.NewI64()
+	bMut.Emit(.Load(pa0, pPtr, 0, .I64, 8))
+	let pb0 = bMut.NewI64()
+	bMut.Emit(.Load(pb0, pPtr, 8, .I64, 8))
+	let pa1 = bMut.SafeBinI64(mutOp1, pa0, kv)
+	let cOne = bMut.ConstI64(1)
+	let bit0 = bMut.BinI64("&", pa1, cOne)
+	let cZero = bMut.ConstI64(0)
+	let cond = bMut.CmpI64("==", bit0, cZero)
+	bMut.Term(.CondBr(cond, mbThen, mbElse))
+
+	bMut.curBlk = mbThen
+	let mkC = bMut.ConstI64(mutK)
+	let pbT = bMut.SafeBinI64(mutOp2, pb0, mkC)
+	bMut.Emit(.Store(pPtr, 0, pa1, .I64, 8))
+	bMut.Emit(.Store(pPtr, 8, pbT, .I64, 8))
+	if st.Pick(2) == 0 {
+		// Multi-Ret path: exercises opt_inline `retCount > 1` return-slot lowering
+		let earlyRet = bMut.BinI64("^", pa1, pbT)
+		bMut.Term(.Ret(true, earlyRet))
+	} else {
+		bMut.Term(.Br(mbMerge))
+	}
+
+	bMut.curBlk = mbElse
+	let pbE = bMut.BinI64("^", pb0, pa1)
+	bMut.Emit(.Store(pPtr, 0, pbE, .I64, 8))
+	bMut.Emit(.Store(pPtr, 8, pa1, .I64, 8))
+	bMut.Term(.Br(mbMerge))
+
+	bMut.curBlk = mbMerge
+	let paF = bMut.NewI64()
+	bMut.Emit(.Load(paF, pPtr, 0, .I64, 8))
+	let pbF = bMut.NewI64()
+	bMut.Emit(.Load(pbF, pPtr, 8, .I64, 8))
+	let xTag = bMut.BinI64("^", paF, pbF)
+	let tagU8 = bMut.NewU8()
+	bMut.Emit(.Cast(tagU8, xTag, .I64, .U8))
+	bMut.Emit(.Store(pPtr, 16, tagU8, .U8, 1))
+	let tagI64 = bMut.NewI64()
+	bMut.Emit(.Cast(tagI64, tagU8, .U8, .I64))
+	let sum1 = bMut.BinI64("+", paF, pbF)
+	let sum2 = bMut.BinI64("+", sum1, tagI64)
+	bMut.Term(.Ret(true, sum2))
+
+	// Helper 3: non-escaping `GcAlloc` helper `BoxWork(x, y) -> I64` (tests opt_escape stack promotion!)
+	let boxOp = IrDiffPickBinOp(st.NextU8())
+	let fBox = IrDiffNewFunc("lin_fn_BoxWork", "BoxWork", .I64, "I64", 8)
+	let bxSid = IrDiffAddParam(fBox, "x", "I64", .I64, 8, 8, false)
+	let bySid = IrDiffAddParam(fBox, "y", "I64", .I64, 8, 8, false)
+	var bBox = IrDiffBuilder{ fn: fBox; curBlk: 0 }
+	bBox.curBlk = bBox.NewBlock("entry")
+	let bx = bBox.LoadI64(bxSid)
+	let by = bBox.LoadI64(bySid)
+	let hp = bBox.NewRef("^Pair")
+	bBox.Emit(.GcAlloc(hp, 24, "desc_Pair"))
+	let bComb = bBox.SafeBinI64(boxOp, bx, by)
+	bBox.Emit(.GcStore(hp, 0, bComb, .I64, 8))
+	bBox.Emit(.GcStore(hp, 8, by, .I64, 8))
+	let rbA = bBox.NewI64()
+	bBox.Emit(.GcLoad(rbA, hp, 0, .I64, 8))
+	let rbB = bBox.NewI64()
+	bBox.Emit(.GcLoad(rbB, hp, 8, .I64, 8))
+	let bRet = bBox.BinI64("^", rbA, rbB)
+	bBox.Term(.Ret(true, bRet))
+
+	// Helper 4: `@TailRec` helper `TailStep(n, acc, step) -> I64` (tests opt_tailrec!)
+	let tailOp = IrDiffPickBinOp(st.NextU8())
+	let fTail = IrDiffNewFunc("lin_fn_TailStep", "TailStep", .I64, "I64", 8)
+	fTail.isTailRec = true
+	let tnSid = IrDiffAddParam(fTail, "n", "I64", .I64, 8, 8, false)
+	let taSid = IrDiffAddParam(fTail, "acc", "I64", .I64, 8, 8, false)
+	let tsSid = IrDiffAddParam(fTail, "step", "I64", .I64, 8, 8, false)
+	var bTail = IrDiffBuilder{ fn: fTail; curBlk: 0 }
+	let tbEntry = bTail.NewBlock("entry")
+	let tbBase = bTail.NewBlock("base")
+	let tbRec = bTail.NewBlock("rec")
+	bTail.curBlk = tbEntry
+	let tn = bTail.LoadI64(tnSid)
+	let tZero = bTail.ConstI64(0)
+	let tDone = bTail.CmpI64("<=", tn, tZero)
+	bTail.Term(.CondBr(tDone, tbBase, tbRec))
+	bTail.curBlk = tbBase
+	let tAccBase = bTail.LoadI64(taSid)
+	bTail.Term(.Ret(true, tAccBase))
+	bTail.curBlk = tbRec
+	let tAcc = bTail.LoadI64(taSid)
+	let tStep = bTail.LoadI64(tsSid)
+	let tOne = bTail.ConstI64(1)
+	let tNm1 = bTail.BinI64("-", tn, tOne)
+	let tAdd = bTail.BinI64("+", tStep, tn)
+	let tNextAcc = bTail.SafeBinI64(tailOp, tAcc, tAdd)
+	let tNextStep = bTail.BinI64("^", tStep, tn)
+	let tCallR = bTail.NewI64()
+	bTail.Emit(.CallDirect(tCallR, "lin_fn_TailStep", [tNm1, tNextAcc, tNextStep], .I64, 8))
+	bTail.Term(.Ret(true, tCallR))
+
+	// Entry: `FuzzMain(seed: I64) -> I64`
+	let fMain = IrDiffNewFunc("lin_fn_FuzzMain", "FuzzMain", .I64, "I64", 8)
+	let sSeed = IrDiffAddParam(fMain, "seed", "I64", .I64, 8, 8, false)
+	let sA = IrDiffAddSlot(fMain, "a", "I64", -1, 8, 8, false)
+	let sB = IrDiffAddSlot(fMain, "b", "I64", -1, 8, 8, false)
+	let sC = IrDiffAddSlot(fMain, "c", "I64", -1, 8, 8, false)
+	let sU = IrDiffAddSlot(fMain, "u", "U64", -1, 8, 8, false)
+	let sI32 = IrDiffAddSlot(fMain, "i32v", "I32", -1, 4, 4, false)
+	let sU32 = IrDiffAddSlot(fMain, "u32v", "U32", -1, 4, 4, false)
+	let sU8 = IrDiffAddSlot(fMain, "b8", "U8", -1, 1, 1, false)
+	let sPair = IrDiffAddSlot(fMain, "pt", "Pair", 0, 24, 8, false)
+	let sPair2 = IrDiffAddSlot(fMain, "pt2", "Pair", 0, 24, 8, false)
+	let sArr = IrDiffAddSlot(fMain, "arr", "Array[I64, 8]", 1, 64, 8, false)
+	let sDst = IrDiffAddSlot(fMain, "dst", "Array[I64, 8]", 1, 64, 8, false)
+	let sBuf = IrDiffAddSlot(fMain, "buf", "Array[U8, 16]", 2, 16, 1, false)
+	let sBuf2 = IrDiffAddSlot(fMain, "buf2", "Array[U8, 16]", 2, 16, 1, false)
+	let sIdx = IrDiffAddSlot(fMain, "idx", "I64", -1, 8, 8, false)
+	let sIdx2 = IrDiffAddSlot(fMain, "idx2", "I64", -1, 8, 8, false)
+
+	var bm = IrDiffBuilder{ fn: fMain; curBlk: 0 }
+	bm.curBlk = bm.NewBlock("entry")
+
+	// Initialize slots
+	let seed0 = bm.LoadI64(sSeed)
+	let initAC = bm.ConstI64(st.NextConstI64())
+	let initBC = bm.ConstI64(st.NextConstI64())
+	let initCC = bm.ConstI64(st.NextConstI64())
+	let a0 = bm.BinI64("+", seed0, initAC)
+	let b0 = bm.BinI64("^", seed0, initBC)
+	bm.StoreI64(sA, a0)
+	bm.StoreI64(sB, b0)
+	bm.StoreI64(sC, initCC)
+	let u0 = bm.NewU64()
+	bm.Emit(.Cast(u0, a0, .I64, .U64))
+	bm.StoreSlot(sU, u0, .U64, 8)
+	let i32_0 = bm.NewI32()
+	bm.Emit(.Cast(i32_0, b0, .I64, .I32))
+	bm.StoreSlot(sI32, i32_0, .I32, 4)
+	let u32_0 = bm.NewU32()
+	bm.Emit(.Cast(u32_0, a0, .I64, .U32))
+	bm.StoreSlot(sU32, u32_0, .U32, 4)
+	let u8_0 = bm.NewU8()
+	bm.Emit(.Cast(u8_0, seed0, .I64, .U8))
+	bm.StoreSlot(sU8, u8_0, .U8, 1)
+
+	let pBase0 = bm.SlotPtr(sPair)
+	bm.Emit(.ZeroMem(pBase0, 24))
+	bm.Emit(.Store(pBase0, 0, a0, .I64, 8))
+	bm.Emit(.Store(pBase0, 8, b0, .I64, 8))
+	bm.Emit(.Store(pBase0, 16, u8_0, .U8, 1))
+	bm.Emit(.ZeroMem(bm.SlotPtr(sPair2), 24))
+	bm.Emit(.ZeroMem(bm.SlotPtr(sArr), 64))
+	bm.Emit(.ZeroMem(bm.SlotPtr(sDst), 64))
+	bm.Emit(.ZeroMem(bm.SlotPtr(sBuf), 16))
+	bm.Emit(.ZeroMem(bm.SlotPtr(sBuf2), 16))
+
+	let mutSlots = [sA, sB, sC]
+	let readSlots = [sA, sB, sC, sSeed]
+	let nOps = 4 + st.Pick(7)
+	var oi = 0
+	for oi < nOps {
+		let kind = st.Pick(12)
+		match kind {
+			0 => {
+				// Scalar ALU, safe div/rem, unary ops
+				let dstS = mutSlots[st.Pick(3)]
+				let lhsS = readSlots[st.Pick(4)]
+				let rhsS = readSlots[st.Pick(4)]
+				let op = IrDiffPickBinOp(st.NextU8())
+				let lv = bm.LoadI64(lhsS)
+				let rv = bm.LoadI64(rhsS)
+				let kv = bm.ConstI64(st.NextConstI64())
+				let r1 = bm.SafeBinI64(op, lv, rv)
+				let r2 = bm.BinI64("^", r1, kv)
+				if st.Pick(2) == 0 {
+					let dv = bm.ConstI64((st.NextU8() & 15) | 1)
+					let q = bm.BinI64("/", r2, dv)
+					let rm = bm.BinI64("%", lv, dv)
+					let fin = bm.BinI64("+", q, rm)
+					bm.StoreI64(dstS, fin)
+				} else {
+					let uOp = if st.Pick(2) == 0 { "~" } else { "-" }
+					let un = bm.NewI64()
+					bm.Emit(.UnaryOp(un, uOp, r2, .I64))
+					bm.StoreI64(dstS, un)
+				}
+			}
+			1 => {
+				// Narrow/widen casts & unsigned vs signed compares + branch diamond
+				let uv = bm.LoadSlot(sU, .U64, "U64", 8)
+				let sh = bm.ConstU64(st.NextU8() & 7)
+				let uv1 = bm.NewU64()
+				bm.Emit(.BinOp(uv1, "<<", uv, sh, .U64))
+				let sh2 = bm.ConstU64(2)
+				let uv2 = bm.NewU64()
+				bm.Emit(.BinOp(uv2, ">>", uv, sh2, .U64))
+				let uv3 = bm.NewU64()
+				bm.Emit(.BinOp(uv3, "^", uv1, uv2, .U64))
+				let av = bm.LoadI64(sA)
+				let avU = bm.NewU64()
+				bm.Emit(.Cast(avU, av, .I64, .U64))
+				let uv4 = bm.NewU64()
+				bm.Emit(.BinOp(uv4, "+", uv3, avU, .U64))
+				bm.StoreSlot(sU, uv4, .U64, 8)
+
+				let i32v = bm.LoadSlot(sI32, .I32, "I32", 4)
+				let c32 = bm.ConstI32(st.NextU8() - 128)
+				let i32n = bm.NewI32()
+				bm.Emit(.BinOp(i32n, "+", i32v, c32, .I32))
+				bm.StoreSlot(sI32, i32n, .I32, 4)
+
+				let u32v = bm.LoadSlot(sU32, .U32, "U32", 4)
+				let i32AsU32 = bm.NewU32()
+				bm.Emit(.Cast(i32AsU32, i32n, .I32, .U32))
+				let u32n = bm.NewU32()
+				bm.Emit(.BinOp(u32n, "^", u32v, i32AsU32, .U32))
+				bm.StoreSlot(sU32, u32n, .U32, 4)
+
+				let u32AsU64 = bm.NewU64()
+				bm.Emit(.Cast(u32AsU64, u32n, .U32, .U64))
+				let cmp = bm.NewBool()
+				bm.Emit(.Cmp(cmp, IrDiffPickCmpOp(st.NextU8()), uv4, u32AsU64, .U64))
+				let bT = bm.NewBlock("uc_t_" + oi.ToString())
+				let bF = bm.NewBlock("uc_f_" + oi.ToString())
+				let bM = bm.NewBlock("uc_m_" + oi.ToString())
+				bm.Term(.CondBr(cmp, bT, bF))
+
+				bm.curBlk = bT
+				let w1 = bm.NewI64()
+				bm.Emit(.Cast(w1, i32n, .I32, .I64))
+				let aT = bm.BinI64("+", bm.LoadI64(sA), w1)
+				bm.StoreI64(sA, aT)
+				bm.Term(.Br(bM))
+
+				bm.curBlk = bF
+				let w2 = bm.NewI64()
+				bm.Emit(.Cast(w2, u32n, .U32, .I64))
+				let bFv = bm.BinI64("^", bm.LoadI64(sB), w2)
+				bm.StoreI64(sB, bFv)
+				bm.Term(.Br(bM))
+				bm.curBlk = bM
+			}
+			2 => {
+				// Constant-trip counted loop 0..trip over Array[I64, 8] (unroll + LICM)
+				let trip = if st.Pick(2) == 0 { 8 } else { 4 + st.Pick(5) }
+				let op = IrDiffPickBinOp(st.NextU8())
+				let k = st.NextConstI64()
+				bm.StoreI64(sIdx, bm.ConstI64(0))
+				let bHdr = bm.NewBlock("cl_h_" + oi.ToString())
+				let bBody = bm.NewBlock("cl_b_" + oi.ToString())
+				let bExit = bm.NewBlock("cl_e_" + oi.ToString())
+				bm.Term(.Br(bHdr))
+
+				bm.curBlk = bHdr
+				let iv = bm.LoadI64(sIdx)
+				let cLim = bm.ConstI64(trip)
+				let cCond = bm.CmpI64("<", iv, cLim)
+				bm.Term(.CondBr(cCond, bBody, bExit))
+
+				bm.curBlk = bBody
+				let inv = bm.BinI64("^", bm.LoadI64(sSeed), bm.ConstI64(k))
+				let val = bm.SafeBinI64(op, bm.BinI64("+", inv, iv), bm.LoadI64(sA))
+				let elPtr = bm.NewPtr()
+				bm.Emit(.IndexAddr(elPtr, bm.SlotPtr(sArr), iv, 8))
+				bm.Emit(.Store(elPtr, 0, val, .I64, 8))
+				let cOld = bm.LoadI64(sC)
+				bm.StoreI64(sC, bm.BinI64("+", cOld, val))
+				bm.StoreI64(sIdx, bm.BinI64("+", iv, bm.ConstI64(1)))
+				bm.Term(.Br(bHdr))
+				bm.curBlk = bExit
+			}
+			3 => {
+				// Loop idioms: byte memset / byte memcpy / I64 array memcpy (triggers opt_loop_idiom!)
+				let mode = st.Pick(3)
+				let fillB = st.NextU8()
+				bm.StoreI64(sIdx, bm.ConstI64(0))
+				let bHdr = bm.NewBlock("li_h_" + oi.ToString())
+				let bBody = bm.NewBlock("li_b_" + oi.ToString())
+				let bExit = bm.NewBlock("li_e_" + oi.ToString())
+				bm.Term(.Br(bHdr))
+
+				bm.curBlk = bHdr
+				let iv = bm.LoadI64(sIdx)
+				let lim = if mode == 2 { 8 } else { 16 }
+				bm.Term(.CondBr(bm.CmpI64("<", iv, bm.ConstI64(lim)), bBody, bExit))
+
+				bm.curBlk = bBody
+				if mode == 0 {
+					let bp = bm.NewPtr()
+					bm.Emit(.IndexAddr(bp, bm.SlotPtr(sBuf), iv, 1))
+					bm.Emit(.Store(bp, 0, bm.ConstU8(fillB), .U8, 1))
+				} else if mode == 1 {
+					let sp = bm.NewPtr()
+					bm.Emit(.IndexAddr(sp, bm.SlotPtr(sBuf), iv, 1))
+					let dp = bm.NewPtr()
+					bm.Emit(.IndexAddr(dp, bm.SlotPtr(sBuf2), iv, 1))
+					let bv = bm.NewU8()
+					bm.Emit(.Load(bv, sp, 0, .U8, 1))
+					bm.Emit(.Store(dp, 0, bv, .U8, 1))
+				} else {
+					let sp = bm.NewPtr()
+					bm.Emit(.IndexAddr(sp, bm.SlotPtr(sArr), iv, 8))
+					let dp = bm.NewPtr()
+					bm.Emit(.IndexAddr(dp, bm.SlotPtr(sDst), iv, 8))
+					let vv = bm.NewI64()
+					bm.Emit(.Load(vv, sp, 0, .I64, 8))
+					bm.Emit(.Store(dp, 0, vv, .I64, 8))
+				}
+				bm.StoreI64(sIdx, bm.BinI64("+", iv, bm.ConstI64(1)))
+				bm.Term(.Br(bHdr))
+				bm.curBlk = bExit
+			}
+			4 => {
+				// Runtime-bounded loop with invariant + continue + break
+				let skipVal = st.Pick(6)
+				let stopVal = 2 + st.Pick(6)
+				let limV = bm.BinI64("+", bm.BinI64("&", bm.LoadI64(sSeed), bm.ConstI64(7)), bm.ConstI64(2))
+				bm.StoreI64(sIdx, bm.ConstI64(0))
+				let bHdr = bm.NewBlock("rl_h_" + oi.ToString())
+				let bChkSkip = bm.NewBlock("rl_s_" + oi.ToString())
+				let bWork = bm.NewBlock("rl_w_" + oi.ToString())
+				let bStep = bm.NewBlock("rl_p_" + oi.ToString())
+				let bExit = bm.NewBlock("rl_e_" + oi.ToString())
+				bm.Term(.Br(bHdr))
+
+				bm.curBlk = bHdr
+				let iv = bm.LoadI64(sIdx)
+				bm.Term(.CondBr(bm.CmpI64("<", iv, limV), bChkSkip, bExit))
+
+				bm.curBlk = bChkSkip
+				bm.Term(.CondBr(bm.CmpI64("==", iv, bm.ConstI64(skipVal)), bStep, bWork))
+
+				bm.curBlk = bWork
+				let inv = bm.BinI64("+", bm.BinI64("&", bm.LoadI64(sB), bm.ConstI64(255)), bm.ConstI64(5))
+				let na = bm.BinI64("+", bm.BinI64("^", bm.LoadI64(sA), bm.BinI64("+", inv, iv)), bm.ConstI64(1))
+				bm.StoreI64(sA, na)
+				let mIdx = bm.BinI64("&", iv, bm.ConstI64(7))
+				let ap = bm.NewPtr()
+				bm.Emit(.IndexAddr(ap, bm.SlotPtr(sArr), mIdx, 8))
+				bm.Emit(.Store(ap, 0, na, .I64, 8))
+				bm.Term(.CondBr(bm.CmpI64("==", iv, bm.ConstI64(stopVal)), bExit, bStep))
+
+				bm.curBlk = bStep
+				bm.StoreI64(sIdx, bm.BinI64("+", bm.LoadI64(sIdx), bm.ConstI64(1)))
+				bm.Term(.Br(bHdr))
+				bm.curBlk = bExit
+			}
+			5 => {
+				// Nested loops 0..3 x 0..4 (nested LICM + inner unroll)
+				bm.StoreI64(sIdx, bm.ConstI64(0))
+				let bOH = bm.NewBlock("nl_oh_" + oi.ToString())
+				let bOB = bm.NewBlock("nl_ob_" + oi.ToString())
+				let bIH = bm.NewBlock("nl_ih_" + oi.ToString())
+				let bIB = bm.NewBlock("nl_ib_" + oi.ToString())
+				let bOS = bm.NewBlock("nl_os_" + oi.ToString())
+				let bOE = bm.NewBlock("nl_oe_" + oi.ToString())
+				bm.Term(.Br(bOH))
+
+				bm.curBlk = bOH
+				let ov = bm.LoadI64(sIdx)
+				bm.Term(.CondBr(bm.CmpI64("<", ov, bm.ConstI64(3)), bOB, bOE))
+
+				bm.curBlk = bOB
+				let outerV = bm.BinI64(
+					"+",
+					bm.BinI64("&", bm.LoadI64(sA), bm.ConstI64(127)),
+					bm.BinI64("*", ov, bm.ConstI64(7)),
+				)
+				bm.StoreI64(sIdx2, bm.ConstI64(0))
+				bm.Term(.Br(bIH))
+
+				bm.curBlk = bIH
+				let iv = bm.LoadI64(sIdx2)
+				bm.Term(.CondBr(bm.CmpI64("<", iv, bm.ConstI64(4)), bIB, bOS))
+
+				bm.curBlk = bIB
+				let slotI = bm.BinI64("&", bm.BinI64("+", ov, iv), bm.ConstI64(7))
+				let dp = bm.NewPtr()
+				bm.Emit(.IndexAddr(dp, bm.SlotPtr(sDst), slotI, 8))
+				let oldV = bm.NewI64()
+				bm.Emit(.Load(oldV, dp, 0, .I64, 8))
+				let newV = bm.BinI64("+", oldV, bm.BinI64("+", outerV, iv))
+				bm.Emit(.Store(dp, 0, newV, .I64, 8))
+				bm.StoreI64(sIdx2, bm.BinI64("+", iv, bm.ConstI64(1)))
+				bm.Term(.Br(bIH))
+
+				bm.curBlk = bOS
+				bm.StoreI64(sIdx, bm.BinI64("+", ov, bm.ConstI64(1)))
+				bm.Term(.Br(bOH))
+				bm.curBlk = bOE
+			}
+			6 => {
+				// Range check `rv >= lo && rv < hi` (triggers opt_const_dce range-check folding!)
+				let lo = st.Pick(16) - 8
+				let hi = lo + 2 + st.Pick(16)
+				let srcS = readSlots[st.Pick(4)]
+				let rv = bm.BinI64("-", bm.BinI64("&", bm.LoadI64(srcS), bm.ConstI64(31)), bm.ConstI64(10))
+				let bChkHi = bm.NewBlock("rc_h_" + oi.ToString())
+				let bIn = bm.NewBlock("rc_in_" + oi.ToString())
+				let bOut = bm.NewBlock("rc_out_" + oi.ToString())
+				let bMerge = bm.NewBlock("rc_m_" + oi.ToString())
+				bm.Term(.CondBr(bm.CmpI64(">=", rv, bm.ConstI64(lo)), bChkHi, bOut))
+
+				bm.curBlk = bChkHi
+				bm.Term(.CondBr(bm.CmpI64("<", rv, bm.ConstI64(hi)), bIn, bOut))
+
+				bm.curBlk = bIn
+				bm.StoreI64(sA, bm.BinI64("+", bm.LoadI64(sA), bm.BinI64("*", rv, bm.ConstI64(5))))
+				bm.Term(.Br(bMerge))
+
+				bm.curBlk = bOut
+				bm.StoreI64(sC, bm.BinI64("^", bm.LoadI64(sC), bm.BinI64("+", rv, bm.ConstI64(17))))
+				bm.Term(.Br(bMerge))
+				bm.curBlk = bMerge
+			}
+			7 => {
+				// Multi-way `Switch` terminator
+				let srcS = readSlots[st.Pick(4)]
+				let key = bm.BinI64("&", bm.LoadI64(srcS), bm.ConstI64(7))
+				let b0 = bm.NewBlock("sw0_" + oi.ToString())
+				let b1 = bm.NewBlock("sw1_" + oi.ToString())
+				let b2 = bm.NewBlock("sw2_" + oi.ToString())
+				let b3 = bm.NewBlock("sw3_" + oi.ToString())
+				let bDef = bm.NewBlock("swd_" + oi.ToString())
+				let bM = bm.NewBlock("swm_" + oi.ToString())
+				bm.Term(.Switch(key, [0, 1, 2, 3], [b0, b1, b2, b3], bDef))
+
+				bm.curBlk = b0
+				bm.StoreI64(sC, bm.BinI64("+", bm.LoadI64(sA), bm.ConstI64(11)))
+				bm.Term(.Br(bM))
+				bm.curBlk = b1
+				bm.StoreI64(sC, bm.BinI64("-", bm.LoadI64(sB), bm.ConstI64(23)))
+				bm.Term(.Br(bM))
+				bm.curBlk = b2
+				bm.StoreI64(sC, bm.BinI64("^", bm.LoadI64(sC), bm.ConstI64(37)))
+				bm.Term(.Br(bM))
+				bm.curBlk = b3
+				bm.StoreI64(sC, bm.BinI64("+", bm.LoadI64(sA), bm.LoadI64(sB)))
+				bm.Term(.Br(bM))
+				bm.curBlk = bDef
+				bm.StoreI64(sC, bm.BinI64("^", bm.LoadI64(sA), bm.LoadI64(sB)))
+				bm.Term(.Br(bM))
+				bm.curBlk = bM
+			}
+			8 => {
+				// Direct calls: LeafOp + MutPair(var pt) + MutPair(var pt2) + BoxWork + TailStep
+				let r1 = bm.NewI64()
+				bm.Emit(.CallDirect(r1, "lin_fn_LeafOp", [bm.LoadI64(sA), bm.LoadI64(sB)], .I64, 8))
+				let r2 = bm.NewI64()
+				bm.Emit(.CallDirect(r2, "lin_fn_MutPair", [bm.SlotPtr(sPair), r1], .I64, 8))
+				let r2b = bm.NewI64()
+				bm.Emit(.CallDirect(r2b, "lin_fn_MutPair", [bm.SlotPtr(sPair2), r2], .I64, 8))
+				let r3 = bm.NewI64()
+				bm.Emit(.CallDirect(r3, "lin_fn_BoxWork", [r2b, bm.LoadI64(sC)], .I64, 8))
+				let nSteps = bm.ConstI64(1 + st.Pick(7))
+				let r4 = bm.NewI64()
+				bm.Emit(.CallDirect(
+					r4,
+					"lin_fn_TailStep",
+					[nSteps, r3, bm.BinI64("&", bm.LoadI64(sA), bm.ConstI64(31))],
+					.I64,
+					8,
+				))
+				bm.StoreI64(sA, bm.BinI64("+", bm.LoadI64(sA), r2))
+				bm.StoreI64(sB, bm.BinI64("^", bm.LoadI64(sB), r4))
+			}
+			9 => {
+				// CopyMem + FieldAddr aliasing + conditional struct swap (SROA + Load/Store CSE)
+				let p1 = bm.SlotPtr(sPair)
+				let p2 = bm.SlotPtr(sPair2)
+				bm.Emit(.CopyMem(p2, p1, 24))
+				let fB = bm.NewPtr()
+				bm.Emit(.FieldAddr(fB, p1, 8))
+				let bv = bm.NewI64()
+				bm.Emit(.Load(bv, fB, 0, .I64, 8))
+				let newA = bm.BinI64("+", bv, bm.ConstI64(st.NextConstI64()))
+				bm.Emit(.Store(p2, 0, newA, .I64, 8))
+				let bT = bm.NewBlock("cp_t_" + oi.ToString())
+				let bF = bm.NewBlock("cp_f_" + oi.ToString())
+				let bM = bm.NewBlock("cp_m_" + oi.ToString())
+				let cond = bm.CmpI64("==", bm.BinI64("&", bm.LoadI64(sA), bm.ConstI64(1)), bm.ConstI64(0))
+				bm.Term(.CondBr(cond, bT, bF))
+
+				bm.curBlk = bT
+				bm.Emit(.CopyMem(bm.SlotPtr(sPair), bm.SlotPtr(sPair2), 24))
+				bm.Term(.Br(bM))
+				bm.curBlk = bF
+				bm.Emit(.Store(bm.SlotPtr(sPair), 8, newA, .I64, 8))
+				bm.Term(.Br(bM))
+				bm.curBlk = bM
+			}
+			10 => {
+				// Local non-escaping GcAlloc inside FuzzMain (opt_escape directly in entry)
+				let hp = bm.NewRef("^Pair")
+				bm.Emit(.GcAlloc(hp, 24, "desc_Pair"))
+				let av = bm.LoadI64(sA)
+				let bv = bm.LoadI64(sB)
+				bm.Emit(.GcStore(hp, 0, bm.BinI64("^", av, bv), .I64, 8))
+				bm.Emit(.GcStore(hp, 8, bm.BinI64("+", av, bm.ConstI64(9)), .I64, 8))
+				let la = bm.NewI64()
+				bm.Emit(.GcLoad(la, hp, 0, .I64, 8))
+				let lb = bm.NewI64()
+				bm.Emit(.GcLoad(lb, hp, 8, .I64, 8))
+				bm.StoreI64(sC, bm.BinI64("+", bm.LoadI64(sC), bm.BinI64("^", la, lb)))
+			}
+			_ => {
+				// Guarded early return (CFG simplification & dead path pruning)
+				let guardMask = (st.NextU8() & 15) + 1
+				let cond = bm.CmpI64("==", bm.BinI64("&", bm.LoadI64(sSeed), bm.ConstI64(15)), bm.ConstI64(guardMask))
+				let bRet = bm.NewBlock("er_r_" + oi.ToString())
+				let bCont = bm.NewBlock("er_c_" + oi.ToString())
+				bm.Term(.CondBr(cond, bRet, bCont))
+				bm.curBlk = bRet
+				let rv = bm.BinI64("^", bm.LoadI64(sA), bm.BinI64("+", bm.LoadI64(sB), bm.LoadI64(sC)))
+				bm.Term(.Ret(true, rv))
+				bm.curBlk = bCont
+			}
+		}
+		oi += 1
+	}
+
+	// Final deterministic checksum over every scalar, struct field, and array byte
+	let h1 = bm.BinI64(
+		"^",
+		bm.LoadI64(sA),
+		bm.BinI64("+", bm.BinI64("*", bm.LoadI64(sB), bm.ConstI64(3)), bm.ConstI64(7)),
+	)
+	let h2 = bm.BinI64("^", h1, bm.BinI64("<<", bm.LoadI64(sC), bm.ConstI64(2)))
+	let uAsI = bm.NewI64()
+	bm.Emit(.Cast(uAsI, bm.LoadSlot(sU, .U64, "U64", 8), .U64, .I64))
+	let i32AsI = bm.NewI64()
+	bm.Emit(.Cast(i32AsI, bm.LoadSlot(sI32, .I32, "I32", 4), .I32, .I64))
+	let u32AsI = bm.NewI64()
+	bm.Emit(.Cast(u32AsI, bm.LoadSlot(sU32, .U32, "U32", 4), .U32, .I64))
+	let u8AsI = bm.NewI64()
+	bm.Emit(.Cast(u8AsI, bm.LoadSlot(sU8, .U8, "U8", 1), .U8, .I64))
+	let h3 = bm.BinI64("^", bm.BinI64("^", h2, uAsI), bm.BinI64("^", i32AsI, bm.BinI64("^", u32AsI, u8AsI)))
+	let pf = bm.SlotPtr(sPair)
+	let pfa = bm.NewI64()
+	bm.Emit(.Load(pfa, pf, 0, .I64, 8))
+	let pfb = bm.NewI64()
+	bm.Emit(.Load(pfb, pf, 8, .I64, 8))
+	let pft = bm.NewU8()
+	bm.Emit(.Load(pft, pf, 16, .U8, 1))
+	let pftI = bm.NewI64()
+	bm.Emit(.Cast(pftI, pft, .U8, .I64))
+	let h4 = bm.BinI64("^", h3, bm.BinI64("+", pfa, bm.BinI64("+", pfb, pftI)))
+	bm.StoreI64(sA, h4)
+
+	// Fold sArr[0..8] + sDst[0..8]
+	bm.StoreI64(sIdx, bm.ConstI64(0))
+	let fAH = bm.NewBlock("fin_ah")
+	let fAB = bm.NewBlock("fin_ab")
+	let fAE = bm.NewBlock("fin_ae")
+	bm.Term(.Br(fAH))
+	bm.curBlk = fAH
+	let fi = bm.LoadI64(sIdx)
+	bm.Term(.CondBr(bm.CmpI64("<", fi, bm.ConstI64(8)), fAB, fAE))
+	bm.curBlk = fAB
+	let ap1 = bm.NewPtr()
+	bm.Emit(.IndexAddr(ap1, bm.SlotPtr(sArr), fi, 8))
+	let av1 = bm.NewI64()
+	bm.Emit(.Load(av1, ap1, 0, .I64, 8))
+	let dp1 = bm.NewPtr()
+	bm.Emit(.IndexAddr(dp1, bm.SlotPtr(sDst), fi, 8))
+	let dv1 = bm.NewI64()
+	bm.Emit(.Load(dv1, dp1, 0, .I64, 8))
+	let curH = bm.LoadI64(sA)
+	bm.StoreI64(sA, bm.BinI64("+", bm.BinI64("^", curH, av1), dv1))
+	bm.StoreI64(sIdx, bm.BinI64("+", fi, bm.ConstI64(1)))
+	bm.Term(.Br(fAH))
+	bm.curBlk = fAE
+
+	// Fold sBuf[0..16] + sBuf2[0..16]
+	bm.StoreI64(sIdx, bm.ConstI64(0))
+	let fBH = bm.NewBlock("fin_bh")
+	let fBB = bm.NewBlock("fin_bb")
+	let fBE = bm.NewBlock("fin_be")
+	bm.Term(.Br(fBH))
+	bm.curBlk = fBH
+	let fb = bm.LoadI64(sIdx)
+	bm.Term(.CondBr(bm.CmpI64("<", fb, bm.ConstI64(16)), fBB, fBE))
+	bm.curBlk = fBB
+	let bp1 = bm.NewPtr()
+	bm.Emit(.IndexAddr(bp1, bm.SlotPtr(sBuf), fb, 1))
+	let bv1 = bm.NewU8()
+	bm.Emit(.Load(bv1, bp1, 0, .U8, 1))
+	let bv1I = bm.NewI64()
+	bm.Emit(.Cast(bv1I, bv1, .U8, .I64))
+	let bp2 = bm.NewPtr()
+	bm.Emit(.IndexAddr(bp2, bm.SlotPtr(sBuf2), fb, 1))
+	let bv2 = bm.NewU8()
+	bm.Emit(.Load(bv2, bp2, 0, .U8, 1))
+	let bv2I = bm.NewI64()
+	bm.Emit(.Cast(bv2I, bv2, .U8, .I64))
+	let curH2 = bm.LoadI64(sA)
+	let bMix = bm.BinI64(
+		"<<",
+		bm.BinI64("+", bv1I, bm.BinI64("*", bv2I, bm.ConstI64(3))),
+		bm.BinI64("&", fb, bm.ConstI64(7)),
+	)
+	bm.StoreI64(sA, bm.BinI64("^", curH2, bMix))
+	bm.StoreI64(sIdx, bm.BinI64("+", fb, bm.ConstI64(1)))
+	bm.Term(.Br(fBH))
+	bm.curBlk = fBE
+
+	let finVal = bm.LoadI64(sA)
+	bm.Term(.Ret(true, finVal))
+
+	prog.funcs.Push(fLeaf)
+	prog.funcByName.Set(fLeaf.name, 0)
+	prog.funcs.Push(fMut)
+	prog.funcByName.Set(fMut.name, 1)
+	prog.funcs.Push(fBox)
+	prog.funcByName.Set(fBox.name, 2)
+	prog.funcs.Push(fTail)
+	prog.funcByName.Set(fTail.name, 3)
+	prog.funcs.Push(fMain)
+	prog.funcByName.Set(fMain.name, 4)
+	prog
+}
+
+fun RunIrOptDiffProgram(t: ^testing.Test, progNone: ^IrProgram, data: Slice[U8], label: String) {
+	OptimizeIrProgram(progNone)
+	let progSize = CloneIrProgramWithOpt(progNone, .Size)
+	let progSpeed = CloneIrProgramWithOpt(progNone, .Speed)
+	OptimizeIrProgram(progSize)
+	OptimizeIrProgram(progSpeed)
+
+	let vNone = ValidateIR(progNone)
+	t.Equal(vNone.Len(), 0, "ValidateIR(none) failed [" + label + "]: " + diag.JoinDiags(vNone, "; "))
+	let vSize = ValidateIR(progSize)
+	t.Equal(vSize.Len(), 0, "ValidateIR(size) failed [" + label + "]: " + diag.JoinDiags(vSize, "; "))
+	let vSpeed = ValidateIR(progSpeed)
+	t.Equal(vSpeed.Len(), 0, "ValidateIR(speed) failed [" + label + "]: " + diag.JoinDiags(vSpeed, "; "))
+
+	var s1: I64 = 17
+	var s2: I64 = -31
+	if data.Len() >= 2 {
+		s1 = data[0] as I64 * 13 - data[1] as I64
+		s2 = -(data[data.Len() - 1] as I64 * 7 + 5)
+	}
+	let seeds = [0, s1, s2]
+	for sd in seeds {
+		let rNone = EvalIrDiffEntry(progNone, sd)
+		let rSize = EvalIrDiffEntry(progSize, sd)
+		let rSpeed = EvalIrDiffEntry(progSpeed, sd)
+		t.Assert(rNone.ok, "eval(none) failed [" + label + "]: " + rNone.errMsg + " seed=" + sd.ToString())
+		t.Assert(rSize.ok, "eval(size) failed [" + label + "]: " + rSize.errMsg + " seed=" + sd.ToString())
+		t.Assert(rSpeed.ok, "eval(speed) failed [" + label + "]: " + rSpeed.errMsg + " seed=" + sd.ToString())
+		t.Equal(
+			rSize.trapped,
+			rNone.trapped,
+			"trap mismatch none vs size [" + label + ", seed=" + sd.ToString() + "]: none=" +
+				rNone.errMsg + " size=" + rSize.errMsg,
+		)
+		t.Equal(
+			rSpeed.trapped,
+			rNone.trapped,
+			"trap mismatch none vs speed [" + label + ", seed=" + sd.ToString() + "]: none=" +
+				rNone.errMsg + " speed=" + rSpeed.errMsg,
+		)
+		if !rNone.trapped {
+			t.Equal(
+				rSize.retVal,
+				rNone.retVal,
+				"MISCOMPILE none vs size [" + label + ", seed=" + sd.ToString() + "]: none=" +
+					rNone.retVal.ToString() + " size=" + rSize.retVal.ToString(),
+			)
+			t.Equal(
+				rSpeed.retVal,
+				rNone.retVal,
+				"MISCOMPILE none vs speed [" + label + ", seed=" + sd.ToString() + "]: none=" +
+					rNone.retVal.ToString() + " speed=" + rSpeed.retVal.ToString(),
+			)
+		}
+	}
+}
+
+fun RunIrOptDiffSourceOne(t: ^testing.Test, data: Slice[U8]) {
+	let src = FuzzIrOptDiffGenSource(data)
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0, "generated program must parse cleanly:\n" + src)
+	if pr.errors.Len() > 0 {
+		return
+	}
+	let arch = if data.Len() > 0 && ((data[0] as I64) & 1) == 1 {
+		"aarch64"
+	} else {
+		"x86_64"
+	}
+	let sessNone = NewCompileSessionForTarget("linux", arch).WithOptMode(.None)
+	let progNone = LowerProgramToIRWithSession([pr.file], false, false, "", false, sessNone)
+	t.Equal(progNone.errors.Len(), 0, "generated program must lower cleanly:\n" + src)
+	if progNone.errors.Len() > 0 {
+		return
+	}
+	RunIrOptDiffProgram(t, progNone, data, "source:" + arch)
+}
+
+fun RunIrOptDiffDirectOne(t: ^testing.Test, data: Slice[U8]) {
+	let progNone = FuzzIrOptDiffBuildDirectIr(data)
+	RunIrOptDiffProgram(t, progNone, data, "direct:" + progNone.targetArch)
+}
+
+@Fuzz
+fun FuzzIrOptDiffNoneSizeSpeed(f: ^testing.Fuzz) {
+	f.AddBytes(b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b")
+	f.AddBytes(b"\x01\x03\x05\x07\x09\x0b\x0d\x0f\x11\x13\x15\x17\x19\x1b")
+	f.AddBytes(b"\x02\x08\x03\x00\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f")
+	f.AddBytes(b"\xff\xfe\xfd\xfc\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f")
+	f.AddBytes(b"\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03")
+	f.AddBytes(b"\x08\x08\x09\x0a\x0b\x00\x01\x02\x06\x07\x04\x05\x03\x02\x01\x00")
+	f.AddBytes(b"\x10\x21\x32\x43\x54\x65\x76\x87\x98\xa9\xba\xcb\xdc\xed\xfe\x0f")
+	f.AddBytes(b"\x00")
+
+	f.RunBytes { t, data => RunIrOptDiffDirectOne(t, data) }
+}
+
+@Test
+fun TestIrOptDiffHarnessValidatesAndTransformsIr(t: ^testing.Test) {
+	// 1. Direct high-throughput IR differential check + verify real optimizer transformations
+	let sample: Slice[U8] = b"\x02\x08\x03\x00\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14"
+	RunIrOptDiffDirectOne(t, sample)
+	let pNone = FuzzIrOptDiffBuildDirectIr(sample)
+	OptimizeIrProgram(pNone)
+	let pSize = CloneIrProgramWithOpt(pNone, .Size)
+	let pSpeed = CloneIrProgramWithOpt(pNone, .Speed)
+	OptimizeIrProgram(pSize)
+	OptimizeIrProgram(pSpeed)
+	let nNone = CountIrProgramInsts(pNone)
+	let nSize = CountIrProgramInsts(pSize)
+	let nSpeed = CountIrProgramInsts(pSpeed)
+	t.Assert(
+		nSize != nNone || nSpeed != nNone,
+		"expected --opt size/speed to transform direct IR (none=" + nNone.ToString() +
+			" size=" + nSize.ToString() + " speed=" + nSpeed.ToString() + ")",
+	)
+
+	// 2. Full Lin-source -> Parse -> Sem -> Lower -> Optimize(none/size/speed) -> ValidateIR -> Eval E2E checks
+	let srcSeeds: List[Slice[U8]] = [
+		b"\x00\x02\x03\x03\x02\x05\x03\x01\x0a\x04\x08\x09\x06\x07\x0b\x00",
+		b"\x01\x08\x07\x09\x08\x07\x01\x06\x0b\x02\x08\x09\x07\x00\x04\x05",
+		b"\x00\x01\x00\x01\x07\x06\x01\x00\x07\x06\x0b\x04\x02\x03\x05\x09",
+	]
+	for sd in srcSeeds {
+		RunIrOptDiffSourceOne(t, sd)
+	}
+}
