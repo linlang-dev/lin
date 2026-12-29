@@ -1,0 +1,542 @@
+// Cross-platform async-signal-safe OS signal delivery runtime support.
+//
+// Unix (Linux zero-libc rt_sigaction, macOS/FreeBSD/Android/OHOS sigaction):
+//   - Signal handler is strictly @NoGC and async-signal-safe: only lock-free atomic
+//     bitmask updates + a single non-blocking 1-byte write to the self-pipe.
+//   - Linux x86_64 supplies a @Naked rt_sigreturn(15) restorer trampoline so zero-libc
+//     binaries return cleanly to interrupted user threads after handling a signal.
+//
+// Windows (SetConsoleCtrlHandler):
+//   - Console handler records watched Ctrl-C / Ctrl-Break / Close / Logoff / Shutdown
+//     events via atomic bitmask + auto-reset Win32 Event wakeup and returns TRUE (1)
+//     for watched signals or FALSE (0) for unwatched signals.
+
+@file:When(BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
+
+const SIG_BIT_INT: I64 = 1
+const SIG_BIT_TERM: I64 = 2
+const SIG_BIT_HUP: I64 = 4
+const SIG_BIT_USR1: I64 = 8
+const SIG_BIT_USR2: I64 = 16
+
+unsafe var gSigWatchedMask: I64 = 0
+unsafe var gSigPendingMask: I64 = 0
+unsafe var gSigConfigLock: I64 = 0
+
+@NoGC
+fun SigAtomicOr(ptr: *I64, bits: I64) -> I64 {
+	unsafe {
+		for true {
+			let cur = LinNatAtomicLoadI64(ptr)
+			let next = cur | bits
+			if LinNatAtomicCasI64(ptr, cur, next) {
+				return cur
+			}
+		}
+		0
+	}
+}
+
+@NoGC
+fun SigAtomicAndNot(ptr: *I64, bits: I64) -> I64 {
+	unsafe {
+		let keep = ~bits
+		for true {
+			let cur = LinNatAtomicLoadI64(ptr)
+			let next = cur & keep
+			if LinNatAtomicCasI64(ptr, cur, next) {
+				return cur
+			}
+		}
+		0
+	}
+}
+
+@NoGC
+fun SigAtomicSwap(ptr: *I64, desired: I64) -> I64 {
+	unsafe {
+		for true {
+			let cur = LinNatAtomicLoadI64(ptr)
+			if LinNatAtomicCasI64(ptr, cur, desired) {
+				return cur
+			}
+		}
+		0
+	}
+}
+
+@NoGC
+fun SigConfigLockAcquire() {
+	unsafe {
+		for !LinNatAtomicCasI64(&gSigConfigLock, 0, 1) {
+			NatOsYield()
+		}
+	}
+}
+
+@NoGC
+fun SigConfigLockRelease() {
+	unsafe {
+		LinNatAtomicStoreI64(&gSigConfigLock, 0)
+	}
+}
+
+@When(BuildTarget.IS_UNIX) {
+	@Extern("sigaction", lib: "c")
+	unsafe fun SigUnixSigAction(sig: CInt, act: ?*CVoid, oldact: ?*CVoid) -> CInt
+
+	@Extern("pipe", lib: "c")
+	unsafe fun SigUnixPipe(fds: *CInt) -> CInt
+
+	@When(BuildTarget.OS == .Linux || BuildTarget.OS == .Android || BuildTarget.OS == .Ohos) {
+		@Extern("fcntl", lib: "c")
+		unsafe fun SigUnixFcntl(fd: CInt, cmd: CInt, arg: CInt) -> CInt
+	}
+
+	@When(BuildTarget.OS == .MacOS || BuildTarget.OS == .Ios || BuildTarget.OS == .IosSim || BuildTarget.OS == .FreeBSD) {
+		@Extern("fcntl", lib: "c")
+		unsafe fun SigUnixFcntl(fd: CInt, cmd: CInt, ...) -> CInt
+	}
+
+	@Extern("read", lib: "c")
+	unsafe fun SigUnixRead(fd: CInt, buf: *CVoid, count: CSize) -> CSSize
+
+	@Extern("write", lib: "c")
+	unsafe fun SigUnixWrite(fd: CInt, buf: *CVoid, count: CSize) -> CSSize
+
+	@Extern("close", lib: "c")
+	unsafe fun SigUnixClose(fd: CInt) -> CInt
+
+	unsafe var gSigPipeRd: I64 = -1
+	unsafe var gSigPipeWr: I64 = -1
+
+	@When(BuildTarget.OS == .Linux && BuildTarget.ARCH == .X86_64) {
+		// Linux x86_64 raw rt_sigaction requires SA_RESTORER pointing to a zero-frame
+		// rt_sigreturn (syscall 15) trampoline so handled signals resume cleanly.
+		@Naked
+		@NoGC
+		fun LinLinuxX64SigRestorer() {
+			unsafe {
+				asm {
+					mov rax, 15;
+					syscall;
+				}
+			}
+		}
+
+		@NoGC
+		fun UnixFillSigAction(saPtr: *U8) {
+			unsafe {
+				// Linux x86_64 kernel_sigaction: sa_handler(0), sa_flags(8), sa_restorer(16), sa_mask(24)
+				// SA_RESTART (0x10000000) | SA_RESTORER (0x04000000)
+				*(saPtr as *U64) = CFunc.Of(UnixOsSignalHandler) as I64 as U64
+				*((saPtr + 8) as *U64) = 0x14000000 as U64
+				*((saPtr + 16) as *U64) = CFunc.Of(LinLinuxX64SigRestorer) as I64 as U64
+			}
+		}
+	}
+
+	@When(!(BuildTarget.OS == .Linux && BuildTarget.ARCH == .X86_64)) {
+		@NoGC
+		fun UnixFillSigAction(saPtr: *U8) {
+			unsafe {
+				if BuildTarget.OS == .Android {
+					// Android Bionic LP64 struct sigaction: sa_flags(0, u32), sa_handler(8, ptr), sa_mask(16), sa_restorer(24)
+					*(saPtr as *U32) = 0x10000000 as U32
+					*((saPtr + 8) as *U64) = CFunc.Of(UnixOsSignalHandler) as I64 as U64
+				} else {
+					*(saPtr as *U64) = CFunc.Of(UnixOsSignalHandler) as I64 as U64
+					if BuildTarget.OS == .FreeBSD {
+						// FreeBSD struct sigaction: sa_handler(0), sa_flags(8, int=SA_RESTART 0x0002), sa_mask(12)
+						*((saPtr + 8) as *CInt) = 0x0002 as CInt
+					} else if BuildTarget.OS == .MacOS || BuildTarget.OS == .Ios || BuildTarget.OS == .IosSim {
+						// Darwin struct sigaction: sa_handler(0), sa_mask(8, u32), sa_flags(12, u32=SA_RESTART 0x0002)
+						*((saPtr + 12) as *U32) = 0x0002 as U32
+					} else if BuildTarget.OS == .Ohos {
+						// OHOS (musl) struct sigaction: sa_handler(0), sa_flags(8, int=SA_RESTART 0x10000000)
+						*((saPtr + 8) as *CInt) = 0x10000000 as CInt
+					} else {
+						// Linux arm64/riscv64/loongarch64 kernel_sigaction (vDSO rt_sigreturn):
+						// sa_handler(0), sa_flags(8, u64=SA_RESTART 0x10000000), sa_restorer/sa_mask zeroed.
+						*((saPtr + 8) as *U64) = 0x10000000 as U64
+					}
+				}
+			}
+		}
+	}
+
+	@NoGC
+	fun UnixSigNumForSlot(slot: I64) -> CInt {
+		if slot == 0 {
+			return 2 as CInt // SIGINT
+		}
+		if slot == 1 {
+			return 15 as CInt // SIGTERM
+		}
+		if slot == 2 {
+			return 1 as CInt // SIGHUP
+		}
+		let isBsd = BuildTarget.OS == .MacOS || BuildTarget.OS == .Ios || BuildTarget.OS == .IosSim ||
+			BuildTarget.OS == .FreeBSD
+		if slot == 3 {
+			return if isBsd { 30 as CInt } else { 10 as CInt } // SIGUSR1
+		}
+		if slot == 4 {
+			return if isBsd { 31 as CInt } else { 12 as CInt } // SIGUSR2
+		}
+		0 as CInt
+	}
+
+	@NoGC
+	fun UnixSigBitForNum(sigNum: CInt) -> I64 {
+		let s = sigNum as I64
+		if s == 2 {
+			return SIG_BIT_INT
+		}
+		if s == 15 {
+			return SIG_BIT_TERM
+		}
+		if s == 1 {
+			return SIG_BIT_HUP
+		}
+		let isBsd = BuildTarget.OS == .MacOS || BuildTarget.OS == .Ios || BuildTarget.OS == .IosSim ||
+			BuildTarget.OS == .FreeBSD
+		if isBsd {
+			if s == 30 {
+				return SIG_BIT_USR1
+			}
+			if s == 31 {
+				return SIG_BIT_USR2
+			}
+		} else {
+			if s == 10 {
+				return SIG_BIT_USR1
+			}
+			if s == 12 {
+				return SIG_BIT_USR2
+			}
+		}
+		0
+	}
+
+	// Strictly async-signal-safe OS signal handler: zero allocations, zero locks.
+	@Inline(false)
+	@NoGC
+	fun UnixOsSignalHandler(sigNum: CInt) {
+		unsafe {
+			let bit = UnixSigBitForNum(sigNum)
+			if bit == 0 {
+				return
+			}
+			_ = SigAtomicOr(&gSigPendingMask, bit)
+			let wr = LinNatAtomicLoadI64(&gSigPipeWr)
+			if wr >= 0 {
+				var b: U8 = 1u8
+				_ = SigUnixWrite(wr as CInt, &b as *CVoid, 1 as CSize)
+			}
+		}
+	}
+
+	@NoGC
+	fun UnixEnsureSigPipeLocked() -> Bool {
+		unsafe {
+			if LinNatAtomicLoadI64(&gSigPipeRd) >= 0 && LinNatAtomicLoadI64(&gSigPipeWr) >= 0 {
+				return true
+			}
+			var fds: Array[CInt, 2] = [-1 as CInt, -1 as CInt]
+			if SigUnixPipe(fds.AsPtr()) != 0 as CInt {
+				return false
+			}
+			let rd = fds[0]
+			let wr = fds[1]
+			// Set FD_CLOEXEC (F_SETFD=2, FD_CLOEXEC=1) on both ends so exec'd children never inherit.
+			_ = SigUnixFcntl(rd, 2 as CInt, 1 as CInt)
+			_ = SigUnixFcntl(wr, 2 as CInt, 1 as CInt)
+			// Keep read end blocking (used by lin_os_signal_wait inside ProcEnterBlocking)
+			// and make write end O_NONBLOCK so the async signal handler can never block.
+			let oNonBlock: CInt = if BuildTarget.OS == .MacOS || BuildTarget.OS == .Ios ||
+					BuildTarget.OS == .IosSim || BuildTarget.OS == .FreeBSD {
+				0x0004 as CInt
+			} else {
+				0x0800 as CInt
+			}
+			let curFlags = SigUnixFcntl(wr, 3 as CInt, 0 as CInt) // F_GETFL = 3
+			if curFlags < 0 as CInt || SigUnixFcntl(wr, 4 as CInt, curFlags | oNonBlock) < 0 as CInt {
+				_ = SigUnixClose(rd)
+				_ = SigUnixClose(wr)
+				return false
+			}
+			LinNatAtomicStoreI64(&gSigPipeRd, rd as I64)
+			LinNatAtomicStoreI64(&gSigPipeWr, wr as I64)
+			true
+		}
+	}
+
+	@NoGC
+	fun UnixInstallSignalSlot(slot: I64, enable: Bool) -> Bool {
+		unsafe {
+			let sigNum = UnixSigNumForSlot(slot)
+			if sigNum == 0 as CInt {
+				return false
+			}
+			var sa: Array[U8, 160] = Array.Zero()
+			let saPtr = sa.AsPtr()
+			if enable {
+				UnixFillSigAction(saPtr)
+			}
+			// When enable == false, saPtr is all-zero => SIG_DFL (0) with flags=0 and mask=0.
+			SigUnixSigAction(sigNum, .Some(saPtr as *CVoid), .None) == 0 as CInt
+		}
+	}
+
+	@NoGC
+	@Export("lin_os_signal_supported_mask")
+	pub fun LinOsSignalSupportedMask() -> I64 {
+		SIG_BIT_INT | SIG_BIT_TERM | SIG_BIT_HUP | SIG_BIT_USR1 | SIG_BIT_USR2
+	}
+
+	@NoGC
+	@Export("lin_os_signal_wake")
+	pub fun LinOsSignalWake() {
+		unsafe {
+			let wr = LinNatAtomicLoadI64(&gSigPipeWr)
+			if wr >= 0 {
+				var b: U8 = 0u8
+				_ = SigUnixWrite(wr as CInt, &b as *CVoid, 1 as CSize)
+			}
+		}
+	}
+
+	@NoGC
+	@Export("lin_os_signal_set_mask")
+	pub fun LinOsSignalSetMask(mask: I64) -> I64 {
+		let desired = mask & LinOsSignalSupportedMask()
+		SigConfigLockAcquire()
+		let prev = unsafe { LinNatAtomicLoadI64(&gSigWatchedMask) }
+		if desired != 0 && !UnixEnsureSigPipeLocked() {
+			SigConfigLockRelease()
+			return -1
+		}
+		var ok = true
+		var slot: I64 = 0
+		for slot < 5 {
+			let bit = 1 << slot
+			let wasOn = (prev & bit) != 0
+			let wantOn = (desired & bit) != 0
+			if wasOn != wantOn {
+				if !UnixInstallSignalSlot(slot, wantOn) {
+					ok = false
+					break
+				}
+			}
+			slot += 1
+		}
+		if !ok {
+			// Roll back any slots flipped before the failure.
+			var rSlot: I64 = 0
+			for rSlot < slot {
+				let bit = 1 << rSlot
+				let wasOn = (prev & bit) != 0
+				let wantOn = (desired & bit) != 0
+				if wasOn != wantOn {
+					_ = UnixInstallSignalSlot(rSlot, wasOn)
+				}
+				rSlot += 1
+			}
+			SigConfigLockRelease()
+			return -1
+		}
+		unsafe {
+			LinNatAtomicStoreI64(&gSigWatchedMask, desired)
+			let removed = prev & ~desired
+			if removed != 0 {
+				_ = SigAtomicAndNot(&gSigPendingMask, removed)
+			}
+		}
+		SigConfigLockRelease()
+		if desired == 0 {
+			LinOsSignalWake()
+		}
+		0
+	}
+
+	@NoGC
+	@Export("lin_os_signal_wait")
+	pub fun LinOsSignalWait() -> I64 {
+		unsafe {
+			var drain: Array[U8, 64] = Array.Zero()
+			for true {
+				let pending = SigAtomicSwap(&gSigPendingMask, 0)
+				if pending != 0 {
+					return pending
+				}
+				if LinNatAtomicLoadI64(&gSigWatchedMask) == 0 {
+					return 0
+				}
+				let rd = LinNatAtomicLoadI64(&gSigPipeRd)
+				if rd < 0 {
+					return 0
+				}
+				_ = SigUnixRead(rd as CInt, drain.AsPtr() as *CVoid, 64 as CSize)
+			}
+			0
+		}
+	}
+
+	@NoGC
+	@Export("lin_os_signal_dispatch_ctrl_test")
+	pub fun LinOsSignalDispatchCtrlTest(ctrlType: U32) -> CInt {
+		_ = ctrlType
+		0 as CInt
+	}
+}
+
+@When(BuildTarget.OS == .Windows) {
+	@Extern("SetConsoleCtrlHandler", lib: "kernel32")
+	unsafe fun SigWinSetConsoleCtrlHandler(handler: CFunc[(U32) -> CInt], add: CInt) -> CInt
+
+	@Extern("CreateEventA", lib: "kernel32")
+	unsafe fun SigWinCreateEventA(sec: ?*CVoid, manualReset: CInt, initState: CInt, name: ?*CChar) -> ?*CVoid
+
+	@Extern("SetEvent", lib: "kernel32")
+	unsafe fun SigWinSetEvent(hEvent: *CVoid) -> CInt
+
+	@Extern("WaitForSingleObject", lib: "kernel32")
+	unsafe fun SigWinWaitForSingleObject(hHandle: *CVoid, dwMilliseconds: U32) -> U32
+
+	unsafe var gSigWinEventRaw: I64 = 0
+	unsafe var gSigWinHandlerInstalled: I64 = 0
+
+	@Inline(false)
+	@NoGC
+	fun WinOsConsoleCtrlHandler(ctrlType: U32) -> CInt {
+		unsafe {
+			let ct = ctrlType as I64
+			var bit: I64 = 0
+			if ct == 0 || ct == 1 {
+				// CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1)
+				bit = SIG_BIT_INT
+			} else if ct == 2 || ct == 5 || ct == 6 {
+				// CTRL_CLOSE_EVENT (2), CTRL_LOGOFF_EVENT (5), CTRL_SHUTDOWN_EVENT (6)
+				bit = SIG_BIT_TERM
+			} else {
+				return 0 as CInt
+			}
+			if (LinNatAtomicLoadI64(&gSigWatchedMask) & bit) == 0 {
+				return 0 as CInt
+			}
+			_ = SigAtomicOr(&gSigPendingMask, bit)
+			let evRaw = LinNatAtomicLoadI64(&gSigWinEventRaw)
+			if evRaw != 0 {
+				_ = SigWinSetEvent(evRaw as *CVoid)
+			}
+			1 as CInt
+		}
+	}
+
+	@NoGC
+	fun WinEnsureSigEventLocked() -> Bool {
+		unsafe {
+			if LinNatAtomicLoadI64(&gSigWinEventRaw) != 0 {
+				return true
+			}
+			match SigWinCreateEventA(.None, 0 as CInt, 0 as CInt, .None) {
+				.Some(ev) => {
+					LinNatAtomicStoreI64(&gSigWinEventRaw, ev as I64)
+					true
+				}
+				.None => false
+			}
+		}
+	}
+
+	@NoGC
+	@Export("lin_os_signal_supported_mask")
+	pub fun LinOsSignalSupportedMask() -> I64 {
+		SIG_BIT_INT | SIG_BIT_TERM
+	}
+
+	@NoGC
+	@Export("lin_os_signal_wake")
+	pub fun LinOsSignalWake() {
+		unsafe {
+			let evRaw = LinNatAtomicLoadI64(&gSigWinEventRaw)
+			if evRaw != 0 {
+				_ = SigWinSetEvent(evRaw as *CVoid)
+			}
+		}
+	}
+
+	@NoGC
+	@Export("lin_os_signal_set_mask")
+	pub fun LinOsSignalSetMask(mask: I64) -> I64 {
+		let desired = mask & LinOsSignalSupportedMask()
+		SigConfigLockAcquire()
+		let prev = unsafe { LinNatAtomicLoadI64(&gSigWatchedMask) }
+		if desired != 0 {
+			if !WinEnsureSigEventLocked() {
+				SigConfigLockRelease()
+				return -1
+			}
+			if unsafe { LinNatAtomicLoadI64(&gSigWinHandlerInstalled) } == 0 {
+				if unsafe {
+						SigWinSetConsoleCtrlHandler(CFunc.Of(WinOsConsoleCtrlHandler), 1 as CInt)
+					} == 0 as CInt {
+					SigConfigLockRelease()
+					return -1
+				}
+				unsafe {
+					LinNatAtomicStoreI64(&gSigWinHandlerInstalled, 1)
+				}
+			}
+			unsafe {
+				LinNatAtomicStoreI64(&gSigWatchedMask, desired)
+				let removed = prev & ~desired
+				if removed != 0 {
+					_ = SigAtomicAndNot(&gSigPendingMask, removed)
+				}
+			}
+			SigConfigLockRelease()
+			return 0
+		}
+		unsafe {
+			LinNatAtomicStoreI64(&gSigWatchedMask, 0)
+			_ = SigAtomicSwap(&gSigPendingMask, 0)
+			if LinNatAtomicLoadI64(&gSigWinHandlerInstalled) != 0 {
+				_ = SigWinSetConsoleCtrlHandler(CFunc.Of(WinOsConsoleCtrlHandler), 0 as CInt)
+				LinNatAtomicStoreI64(&gSigWinHandlerInstalled, 0)
+			}
+		}
+		SigConfigLockRelease()
+		LinOsSignalWake()
+		0
+	}
+
+	@NoGC
+	@Export("lin_os_signal_wait")
+	pub fun LinOsSignalWait() -> I64 {
+		unsafe {
+			for true {
+				let pending = SigAtomicSwap(&gSigPendingMask, 0)
+				if pending != 0 {
+					return pending
+				}
+				if LinNatAtomicLoadI64(&gSigWatchedMask) == 0 {
+					return 0
+				}
+				let evRaw = LinNatAtomicLoadI64(&gSigWinEventRaw)
+				if evRaw == 0 {
+					return 0
+				}
+				_ = SigWinWaitForSingleObject(evRaw as *CVoid, 0xFFFFFFFF as U32)
+			}
+			0
+		}
+	}
+
+	@NoGC
+	@Export("lin_os_signal_dispatch_ctrl_test")
+	pub fun LinOsSignalDispatchCtrlTest(ctrlType: U32) -> CInt {
+		WinOsConsoleCtrlHandler(ctrlType)
+	}
+}

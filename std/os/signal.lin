@@ -1,0 +1,311 @@
+//! Pure-Lin OS process signal subscription for graceful shutdown (`SIGINT`, `SIGTERM`, etc.).
+//!
+//! Backed by an async-signal-safe runtime handler (`sigaction` / zero-libc Linux `rt_sigaction`
+//! with self-pipe wakeup on Unix, `SetConsoleCtrlHandler` + Win32 Event on Windows), allowing
+//! `[pure]` packages to implement graceful shutdown without importing `std.ffi` or `@Extern`.
+
+@file:When(BuildTarget.HAS_PROCESS)
+
+import core.atomic
+import std.io
+
+const OS_SIG_BIT_INT: I64 = 1
+const OS_SIG_BIT_TERM: I64 = 2
+const OS_SIG_BIT_HUP: I64 = 4
+const OS_SIG_BIT_USR1: I64 = 8
+const OS_SIG_BIT_USR2: I64 = 16
+
+/// Cross-platform OS process control / termination signal.
+pub enum Signal {
+	/// Terminal interrupt (`SIGINT`; Ctrl-C / Ctrl-Break on Windows).
+	Interrupt
+	/// Polite termination request (`SIGTERM`; console close / logoff / shutdown on Windows).
+	Terminate
+	/// Terminal hangup / configuration reload (`SIGHUP`, Unix only).
+	Hangup
+	/// User-defined signal 1 (`SIGUSR1`, Unix only).
+	User1
+	/// User-defined signal 2 (`SIGUSR2`, Unix only).
+	User2
+}
+
+@NoGC
+fun SignalToBit(sig: Signal) -> I64 {
+	match sig {
+		.Interrupt => OS_SIG_BIT_INT
+		.Terminate => OS_SIG_BIT_TERM
+		.Hangup => OS_SIG_BIT_HUP
+		.User1 => OS_SIG_BIT_USR1
+		.User2 => OS_SIG_BIT_USR2
+	}
+}
+
+fun SignalFromSlot(slot: I64) -> ?Signal {
+	if slot == 0 {
+		return .Some(.Interrupt)
+	}
+	if slot == 1 {
+		return .Some(.Terminate)
+	}
+	if slot == 2 {
+		return .Some(.Hangup)
+	}
+	if slot == 3 {
+		return .Some(.User1)
+	}
+	if slot == 4 {
+		return .Some(.User2)
+	}
+	.None
+}
+
+def Signal: Eq {
+	pub fun Eq(self, other: Signal) -> Bool {
+		SignalToBit(self) == SignalToBit(other)
+	}
+}
+
+def Signal: Hash {
+	@NoGC
+	pub fun Hash(self) -> U64 {
+		let b = SignalToBit(self) as U64
+		var x = b + 1u64
+		x = (x ^ (x >> 33u64)) * 0x517cc1b727220a95u64
+		x = (x ^ (x >> 29u64)) * 0x4cf5ad432745937fu64
+		x ^ (x >> 31u64)
+	}
+}
+
+def Signal: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.Interrupt => "SIGINT"
+			.Terminate => "SIGTERM"
+			.Hangup => "SIGHUP"
+			.User1 => "SIGUSR1"
+			.User2 => "SIGUSR2"
+		}
+	}
+}
+
+@When(BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX)) {
+	@Extern("lin_os_signal_supported_mask")
+	unsafe fun raw_signal_supported_mask() -> I64
+
+	@Extern("lin_os_signal_set_mask")
+	unsafe fun raw_signal_set_mask(mask: I64) -> I64
+
+	@Extern("lin_os_signal_wait", blocking: true)
+	unsafe fun raw_signal_wait() -> I64
+
+	struct SignalSubEntry {
+		id: I64
+		mask: I64
+		ch: Channel[Signal]
+	}
+
+	struct SignalRegistry {
+		nextId: I64
+		subs: List[SignalSubEntry]
+		activeMask: I64
+		dispatcherRunning: Bool
+		dispatcherGen: I64
+	}
+
+	let gOsSignalRegistry: Mutex[SignalRegistry] = Mutex[SignalRegistry].New(SignalRegistry{
+		nextId: 1
+		subs: []
+		activeMask: 0
+		dispatcherRunning: false
+		dispatcherGen: 0
+	})
+
+	fun RunOsSignalDispatcher(myGen: I64) {
+		for true {
+			let delivered = unsafe { raw_signal_wait() }
+			if delivered != 0 {
+				// Snapshot subscribers under the registry lock, then TrySend outside the lock.
+				let targets: List[struct(I64, Channel[Signal])] = []
+				gOsSignalRegistry.With { reg =>
+					for sub in reg.subs {
+						if (sub.mask & delivered) != 0 {
+							targets.Push(.(sub.mask & delivered, sub.ch))
+						}
+					}
+				}
+				var slot: I64 = 0
+				for slot < 5 {
+					let bit = 1 << slot
+					if (delivered & bit) != 0 {
+						if let .Some(sig) = SignalFromSlot(slot) {
+							for tgt in targets {
+								if (tgt.0 & bit) != 0 {
+									_ = tgt.1.TrySend(sig)
+								}
+							}
+						}
+					}
+					slot += 1
+				}
+			}
+			let shouldExit = gOsSignalRegistry.With { reg =>
+				if reg.activeMask == 0 {
+					if reg.dispatcherGen == myGen {
+						reg.dispatcherRunning = false
+					}
+					return true
+				}
+				false
+			}
+			if shouldExit {
+				return
+			}
+		}
+	}
+
+	/// Active OS signal subscription handle delivering signals non-blockingly to `ch`.
+	///
+	/// Call `Close()` (e.g. `defer sub.Close()`) to unsubscribe and restore default OS
+	/// signal handling once no active subscriptions remain for a signal.
+	pub struct SignalSubscription {
+		id: I64
+		pub ch: Channel[Signal]
+		closed: ^atomic.Bool
+	}
+
+	def SignalSubscription {
+		/// Blocks until the next subscribed OS signal arrives on `self.ch`, or `.None` if `self.ch` was closed.
+		pub fun Wait(self) -> ?Signal {
+			<-self.ch
+		}
+	}
+
+	def SignalSubscription: Close {
+		/// Unregisters this subscription from OS signal notifications (idempotent; does not close `self.ch`).
+		pub fun Close(var self) {
+			if !(*self.closed).CompareExchange(false, true) {
+				return
+			}
+			let subId = self.id
+			gOsSignalRegistry.With { reg =>
+				let kept: List[SignalSubEntry] = []
+				var newMask: I64 = 0
+				for sub in reg.subs {
+					if sub.id != subId {
+						kept.Push(sub)
+						newMask = newMask | sub.mask
+					}
+				}
+				reg.subs = kept
+				if newMask != reg.activeMask {
+					reg.activeMask = newMask
+					_ = unsafe { raw_signal_set_mask(newMask) }
+				}
+			}
+		}
+	}
+
+	/// Subscribes `ch` to receive non-blocking notifications for the requested OS `signals`.
+	///
+	/// - Passing an empty `signals` slice subscribes to `[Signal.Interrupt, Signal.Terminate]`.
+	/// - Callers should pass a buffered channel (capacity >= 1) because delivery uses non-blocking
+	///   `TrySend` so slow consumers never block signal dispatch.
+	/// - On Windows, Unix-only signals (`Hangup`, `User1`, `User2`) are ignored when combined with
+	///   supported signals; if none of the requested signals are supported, returns `IoErrorKind.Unsupported`.
+	pub fun NotifySignals(ch: Channel[Signal], signals: Slice[Signal]) -> SignalSubscription ! io.IoError {
+		var reqMask: I64 = 0
+		if signals.Len() == 0 {
+			reqMask = OS_SIG_BIT_INT | OS_SIG_BIT_TERM
+		} else {
+			var i: I64 = 0
+			for i < signals.Len() {
+				reqMask = reqMask | SignalToBit(signals[i])
+				i += 1
+			}
+		}
+		let supported = unsafe { raw_signal_supported_mask() }
+		let effMask = reqMask & supported
+		if effMask == 0 {
+			return .Err(io.IoError.New(.Unsupported, "os: requested signal(s) are not supported on this platform"))
+		}
+
+		let regRes = gOsSignalRegistry.With { reg =>
+			let newMask = reg.activeMask | effMask
+			if newMask != reg.activeMask {
+				if unsafe { raw_signal_set_mask(newMask) } != 0 {
+					return .(0, 0, true)
+				}
+				reg.activeMask = newMask
+			}
+			let id = reg.nextId
+			reg.nextId += 1
+			reg.subs.Push(SignalSubEntry{ id: id; mask: effMask; ch: ch })
+			var gen: I64 = 0
+			if !reg.dispatcherRunning {
+				reg.dispatcherRunning = true
+				reg.dispatcherGen += 1
+				gen = reg.dispatcherGen
+			}
+			.(id, gen, false)
+		}
+		let subId = regRes.0
+		let spawnGen = regRes.1
+		let installFailed = regRes.2
+		if installFailed {
+			return .Err(io.IoError.New(.Other, "os: failed to install OS signal handler"))
+		}
+		if spawnGen > 0 {
+			let g = spawnGen
+			_ = spawn { RunOsSignalDispatcher(g) }
+		}
+		.Ok(SignalSubscription{ id: subId; ch: ch; closed: box atomic.Bool.New(false) })
+	}
+
+	/// Creates a buffered channel subscribed to `signals` (defaults to `Interrupt` and `Terminate` if empty).
+	///
+	/// Receive notifications from `sub.ch` (supports `select`) or `sub.Wait()`, and call `sub.Close()` when done.
+	pub fun WatchSignals(signals: Slice[Signal]) -> SignalSubscription ! io.IoError {
+		let ch = Channel[Signal].New(8)
+		NotifySignals(ch, signals)
+	}
+
+	/// Convenience helper subscribing to graceful-shutdown signals (`Signal.Interrupt` and `Signal.Terminate`).
+	///
+	/// Example:
+	/// ```
+	/// var shutdown = try os.ShutdownSignal()
+	/// defer shutdown.Close()
+	/// let sig = <-shutdown.ch
+	/// ```
+	pub fun ShutdownSignal() -> SignalSubscription ! io.IoError {
+		let sigs: Array[Signal, 2] = [.Interrupt, .Terminate]
+		WatchSignals(sigs.AsSlice())
+	}
+}
+
+@When(!BuildTarget.HAS_THREADS || (BuildTarget.OS != .Windows && !BuildTarget.IS_UNIX)) {
+	/// Placeholder signal subscription handle on targets without OS signal delivery (e.g. `wasm32-wasi`).
+	pub struct SignalSubscription {}
+
+	def SignalSubscription {
+		/// Always returns `.None` on targets without OS signal delivery.
+		pub fun Wait(self) -> ?Signal {
+			.None
+		}
+	}
+
+	def SignalSubscription: Close {
+		pub fun Close(var self) {}
+	}
+
+	/// Returns `IoErrorKind.Unsupported` on targets without OS signal delivery (e.g. `wasm32-wasi`).
+	pub fun WatchSignals(signals: Slice[Signal]) -> SignalSubscription ! io.IoError {
+		_ = signals
+		.Err(io.IoError.New(.Unsupported, "os: OS signals are not supported on this target"))
+	}
+
+	/// Returns `IoErrorKind.Unsupported` on targets without OS signal delivery (e.g. `wasm32-wasi`).
+	pub fun ShutdownSignal() -> SignalSubscription ! io.IoError {
+		.Err(io.IoError.New(.Unsupported, "os: OS signals are not supported on this target"))
+	}
+}
