@@ -1,0 +1,477 @@
+@file:When(BuildTarget.HAS_THREADS)
+
+import ir
+import backend.natcore
+
+def La64Linker {
+	/// Matches `core.simd` 128-bit vector methods lowered directly to LoongArch64 LSX instructions.
+	fun MatchLa64SimdOp(self, fnSym: String, curFnName: String) -> String {
+		if !self.enableLsx || fnSym == curFnName {
+			return ""
+		}
+		var tail = ""
+		if fnSym.StartsWith("lin_m_mod_simd_") {
+			tail = fnSym.Slice(15, fnSym.Len())
+		} else if fnSym.StartsWith("lin_m_") {
+			tail = fnSym.Slice(6, fnSym.Len())
+		} else {
+			return ""
+		}
+		if tail == "F32x4_Neg" || tail == "F64x2_Neg" || tail == "I32x4_Neg" ||
+				tail == "I32x4_Mul" || tail == "I32x4_Min" || tail == "I32x4_Max" ||
+				tail == "U32x4_Mul" || tail == "U32x4_Min" || tail == "U32x4_Max" ||
+				tail == "U8x16_New" {
+			return tail
+		}
+		let op = natcore.NatMatchSimdOpForMask(fnSym, curFnName, 0x03u64)
+		if natcore.NatIsSimd32Op(op) {
+			return ""
+		}
+		op
+	}
+
+	fun La64SimdRegOf(self, v: I64) -> I64 {
+		if v >= 0 && v < self.curVRegSimdRegs.Len() {
+			return self.curVRegSimdRegs[v]
+		}
+		-1
+	}
+
+	fun LoadSimdVRegToV(var self, v: I64, scratchV: I64, vregOffs: List[I64]) -> I64 {
+		let vr = self.La64SimdRegOf(v)
+		if vr >= 0 {
+			return vr
+		}
+		self.assem.VLdOff(scratchV, LA_FP, vregOffs[v], LA_T8)
+		scratchV
+	}
+
+	fun StoreVToSimdVReg(var self, d: I64, srcV: I64, vregOffs: List[I64]) {
+		let dr = self.La64SimdRegOf(d)
+		if dr >= 0 {
+			if dr != srcV {
+				self.assem.VOrV(dr, srcV, srcV)
+			}
+			return
+		}
+		self.assem.VStOff(srcV, LA_FP, vregOffs[d], LA_T8)
+	}
+
+	/// Emits LoongArch64 LSX 4-operand FMA: mode 0 = `a0*a1 + a2` (`vfmadd`),
+	/// mode 1 = `a0*a1 - a2` (`vfmsub`), mode 2 = `a2 - a0*a1` (`vfnmsub`).
+	fun EmitLa64SimdFma(var self, isF32: Bool, mode: I64, d: I64, a0: I64, a1: I64, a2: I64, vregOffs: List[I64]) {
+		let va = self.LoadSimdVRegToV(a0, 8, vregOffs)
+		let vb = self.LoadSimdVRegToV(a1, 9, vregOffs)
+		let vc = self.LoadSimdVRegToV(a2, 10, vregOffs)
+		let dq = self.La64SimdRegOf(d)
+		let td = if dq >= 0 { dq } else { 8 }
+		if isF32 {
+			if mode == 0 {
+				self.assem.VFmaddS(td, va, vb, vc)
+			} else if mode == 1 {
+				self.assem.VFmsubS(td, va, vb, vc)
+			} else {
+				self.assem.VFnmsubS(td, va, vb, vc)
+			}
+		} else {
+			if mode == 0 {
+				self.assem.VFmaddD(td, va, vb, vc)
+			} else if mode == 1 {
+				self.assem.VFmsubD(td, va, vb, vc)
+			} else {
+				self.assem.VFnmsubD(td, va, vb, vc)
+			}
+		}
+		if dq < 0 {
+			self.StoreVToSimdVReg(d, 8, vregOffs)
+		}
+	}
+
+	/// Lowers `core.simd` 128-bit vector methods directly to LoongArch64 LSX instructions.
+	fun TryEmitLa64SimdCall(
+		var self,
+		fn: ^ir.IrFunc,
+		d: I64,
+		fnSym: String,
+		args: List[I64],
+		vregOffs: List[I64],
+	) -> Bool {
+		let op = self.MatchLa64SimdOp(fnSym, fn.name)
+		if op == "" {
+			return false
+		}
+		let isAgg16 = (v: I64) => v >= 0 && v < fn.vregs.Len() && v < vregOffs.Len() && fn.vregs[v].size == 16 &&
+			La64IsAgg(fn.vregs[v].kind)
+
+		if op == "U8x16_New" {
+			if args.Len() != 16 || !isAgg16(d) {
+				return false
+			}
+			let dq = self.La64SimdRegOf(d)
+			let td = if dq >= 0 { dq } else { 8 }
+			var lane = 0
+			for lane < 16 {
+				let r = self.LoadVRegToGpr(fn, args[lane], LA_T0, vregOffs)
+				self.assem.VInsgr2vrB(td, r, lane)
+				lane += 1
+			}
+			if dq < 0 {
+				self.StoreVToSimdVReg(d, 8, vregOffs)
+			}
+			return true
+		}
+
+		if op.EndsWith("_Zero") {
+			if args.Len() != 0 || !isAgg16(d) {
+				return false
+			}
+			let dq = self.La64SimdRegOf(d)
+			let td = if dq >= 0 { dq } else { 8 }
+			self.assem.VXorV(td, td, td)
+			if dq < 0 {
+				self.StoreVToSimdVReg(d, 8, vregOffs)
+			}
+			return true
+		}
+
+		if op.EndsWith("_Splat") {
+			if args.Len() != 1 || !isAgg16(d) {
+				return false
+			}
+			let dq = self.La64SimdRegOf(d)
+			let td = if dq >= 0 { dq } else { 8 }
+			if op == "F32x4_Splat" {
+				let fs = self.LoadVRegToFpr(fn, args[0], 8, true, vregOffs)
+				self.assem.VReplveiW(td, fs, 0)
+			} else if op == "F64x2_Splat" {
+				let fd = self.LoadVRegToFpr(fn, args[0], 8, false, vregOffs)
+				self.assem.VReplveiD(td, fd, 0)
+			} else if op == "I32x4_Splat" || op == "U32x4_Splat" {
+				let sr = self.LoadVRegToGpr(fn, args[0], LA_T0, vregOffs)
+				self.assem.VReplgr2vrW(td, sr)
+			} else if op == "U8x16_Splat" {
+				let sr = self.LoadVRegToGpr(fn, args[0], LA_T0, vregOffs)
+				self.assem.VReplgr2vrB(td, sr)
+			} else {
+				return false
+			}
+			if dq < 0 {
+				self.StoreVToSimdVReg(d, 8, vregOffs)
+			}
+			return true
+		}
+
+		if op.EndsWith("_Load") {
+			if args.Len() != 1 || !isAgg16(d) {
+				return false
+			}
+			let dq = self.La64SimdRegOf(d)
+			let td = if dq >= 0 { dq } else { 8 }
+			let ptrR = self.LoadVRegToGpr(fn, args[0], LA_T0, vregOffs)
+			self.assem.VLd(td, ptrR, 0)
+			if dq < 0 {
+				self.StoreVToSimdVReg(d, 8, vregOffs)
+			}
+			return true
+		}
+
+		if op.EndsWith("_Store") {
+			if d >= 0 || args.Len() != 2 || !isAgg16(args[0]) {
+				return false
+			}
+			let vs = self.LoadSimdVRegToV(args[0], 8, vregOffs)
+			let ptrR = self.LoadVRegToGpr(fn, args[1], LA_T0, vregOffs)
+			self.assem.VSt(vs, ptrR, 0)
+			return true
+		}
+
+		if op == "F32x4_Neg" || op == "F64x2_Neg" || op == "I32x4_Neg" {
+			if args.Len() != 1 || !isAgg16(d) || !isAgg16(args[0]) {
+				return false
+			}
+			let vs = self.LoadSimdVRegToV(args[0], 8, vregOffs)
+			let dq = self.La64SimdRegOf(d)
+			let td = if dq >= 0 { dq } else { 8 }
+			if op == "F32x4_Neg" {
+				self.assem.VBitreviW(td, vs, 31)
+			} else if op == "F64x2_Neg" {
+				self.assem.VBitreviD(td, vs, 63)
+			} else {
+				self.assem.VNegW(td, vs)
+			}
+			if dq < 0 {
+				self.StoreVToSimdVReg(d, 8, vregOffs)
+			}
+			return true
+		}
+
+		if op == "F32x4_Sqrt" || op == "F64x2_Sqrt" {
+			if args.Len() != 1 || !isAgg16(d) || !isAgg16(args[0]) {
+				return false
+			}
+			let vs = self.LoadSimdVRegToV(args[0], 8, vregOffs)
+			let dq = self.La64SimdRegOf(d)
+			let td = if dq >= 0 { dq } else { 8 }
+			if op == "F32x4_Sqrt" {
+				self.assem.VFsqrtS(td, vs)
+			} else {
+				self.assem.VFsqrtD(td, vs)
+			}
+			if dq < 0 {
+				self.StoreVToSimdVReg(d, 8, vregOffs)
+			}
+			return true
+		}
+
+		if op == "F32x4_Fma" || op == "F64x2_Fma" {
+			if args.Len() != 3 || !isAgg16(d) || !isAgg16(args[0]) || !isAgg16(args[1]) || !isAgg16(args[2]) {
+				return false
+			}
+			self.EmitLa64SimdFma(op == "F32x4_Fma", 0, d, args[0], args[1], args[2], vregOffs)
+			return true
+		}
+
+		if op == "U8x16_EqMask" {
+			if d < 0 || args.Len() != 2 || !isAgg16(args[0]) || !isAgg16(args[1]) {
+				return false
+			}
+			let va = self.LoadSimdVRegToV(args[0], 8, vregOffs)
+			let vb = self.LoadSimdVRegToV(args[1], 9, vregOffs)
+			self.assem.VSeqB(8, va, vb)
+			self.assem.VMskltzB(8, 8)
+			let dst = if self.enablePeephole {
+				self.DestGprOrScratch(d, LA_T0)
+			} else {
+				LA_T0
+			}
+			self.assem.VPickve2grWu(dst, 8, 0)
+			self.FinishDestGpr(fn, d, dst, LA_T0, vregOffs)
+			return true
+		}
+
+		if op == "U8x16_Shuffle" {
+			if d < 0 || args.Len() != 2 || !isAgg16(d) || !isAgg16(args[0]) || !isAgg16(args[1]) {
+				return false
+			}
+			let va = self.LoadSimdVRegToV(args[0], 8, vregOffs)
+			let vb = self.LoadSimdVRegToV(args[1], 9, vregOffs)
+			let dq = self.La64SimdRegOf(d)
+			let td = if dq >= 0 { dq } else { 8 }
+			// PSHUFB semantics via vshuf.b(vd, vZero, va, idx'):
+			// idx' = (vb & 0x0F) | ((vb >> 3) & 0x10) maps bit7=0 -> 0..15 (va) and bit7=1 -> 16..31 (vZero=0).
+			self.assem.VAndiB(10, vb, 0x0F)
+			self.assem.VSrliB(9, vb, 3)
+			self.assem.VAndiB(9, 9, 0x10)
+			self.assem.VOrV(10, 10, 9)
+			self.assem.VXorV(9, 9, 9)
+			self.assem.VShufB(td, 9, va, 10)
+			if dq < 0 {
+				self.StoreVToSimdVReg(d, 8, vregOffs)
+			}
+			return true
+		}
+
+		if op == "F32x4_Sum" || op == "F32x4_Dot" {
+			let isDot = op == "F32x4_Dot"
+			if d < 0 || args.Len() != (if isDot { 2 } else { 1 }) || !isAgg16(args[0]) {
+				return false
+			}
+			if isDot && !isAgg16(args[1]) {
+				return false
+			}
+			let va = self.LoadSimdVRegToV(args[0], 8, vregOffs)
+			var srcV = va
+			if isDot {
+				let vb = self.LoadSimdVRegToV(args[1], 9, vregOffs)
+				self.assem.VFmulS(8, va, vb)
+				srcV = 8
+			}
+			// Exact (x0 + x1) + (x2 + x3) reduction order; $f8 aliases lane 0 of $vr8
+			self.assem.VShuf4iW(9, srcV, 0xB1)
+			self.assem.VFaddS(8, srcV, 9)
+			self.assem.VShuf4iW(9, 8, 0x4E)
+			self.assem.VFaddS(8, 8, 9)
+			self.StoreFpVReg(fn, d, 8, true, vregOffs)
+			return true
+		}
+
+		if op == "F64x2_Sum" || op == "F64x2_Dot" {
+			let isDot = op == "F64x2_Dot"
+			if d < 0 || args.Len() != (if isDot { 2 } else { 1 }) || !isAgg16(args[0]) {
+				return false
+			}
+			if isDot && !isAgg16(args[1]) {
+				return false
+			}
+			let va = self.LoadSimdVRegToV(args[0], 8, vregOffs)
+			var srcV = va
+			if isDot {
+				let vb = self.LoadSimdVRegToV(args[1], 9, vregOffs)
+				self.assem.VFmulD(8, va, vb)
+				srcV = 8
+			}
+			self.assem.VReplveiD(9, srcV, 1)
+			self.assem.VFaddD(8, srcV, 9)
+			self.StoreFpVReg(fn, d, 8, false, vregOffs)
+			return true
+		}
+
+		if op == "I32x4_Sum" || op == "U32x4_Sum" {
+			if d < 0 || args.Len() != 1 || !isAgg16(args[0]) {
+				return false
+			}
+			let va = self.LoadSimdVRegToV(args[0], 8, vregOffs)
+			self.assem.VShuf4iW(9, va, 0xB1)
+			self.assem.VAddW(8, va, 9)
+			self.assem.VShuf4iW(9, 8, 0x4E)
+			self.assem.VAddW(8, 8, 9)
+			let dst = if self.enablePeephole {
+				self.DestGprOrScratch(d, LA_T0)
+			} else {
+				LA_T0
+			}
+			if op == "I32x4_Sum" {
+				self.assem.VPickve2grW(dst, 8, 0)
+			} else {
+				self.assem.VPickve2grWu(dst, 8, 0)
+			}
+			self.FinishDestGpr(fn, d, dst, LA_T0, vregOffs)
+			return true
+		}
+
+		if op == "I32x4_Shl" || op == "I32x4_Shr" || op == "I32x4_ShrU" ||
+				op == "I32x4_Rotl" || op == "I32x4_Rotr" || op == "U32x4_Shl" ||
+				op == "U32x4_Shr" || op == "U32x4_Rotl" || op == "U32x4_Rotr" {
+			if args.Len() != 2 || !isAgg16(d) || !isAgg16(args[0]) {
+				return false
+			}
+			let va = self.LoadSimdVRegToV(args[0], 8, vregOffs)
+			let dq = self.La64SimdRegOf(d)
+			let td = if dq >= 0 { dq } else { 8 }
+			let isShl = op == "I32x4_Shl" || op == "U32x4_Shl"
+			let isShrU = op == "I32x4_ShrU" || op == "U32x4_Shr"
+			let isShrS = op == "I32x4_Shr"
+			let isRotr = op == "I32x4_Rotr" || op == "U32x4_Rotr"
+			if args[1] >= 0 && args[1] < self.curConstIntHas.Len() && self.curConstIntHas[args[1]] {
+				let k = self.curConstIntVal[args[1]] & 31
+				if k == 0 {
+					if td != va {
+						self.assem.VOrV(td, va, va)
+					}
+				} else if isShl {
+					self.assem.VSlliW(td, va, k)
+				} else if isShrU {
+					self.assem.VSrliW(td, va, k)
+				} else if isShrS {
+					self.assem.VSraiW(td, va, k)
+				} else if isRotr {
+					self.assem.VRotriW(td, va, k)
+				} else {
+					self.assem.VRotriW(td, va, 32 - k & 31)
+				}
+			} else {
+				let kReg = self.LoadVRegToGpr(fn, args[1], LA_T0, vregOffs)
+				if isShl {
+					self.assem.VReplgr2vrW(9, kReg)
+					self.assem.VSllW(td, va, 9)
+				} else if isShrU {
+					self.assem.VReplgr2vrW(9, kReg)
+					self.assem.VSrlW(td, va, 9)
+				} else if isShrS {
+					self.assem.VReplgr2vrW(9, kReg)
+					self.assem.VSraW(td, va, 9)
+				} else if isRotr {
+					self.assem.VReplgr2vrW(9, kReg)
+					self.assem.VRotrW(td, va, 9)
+				} else {
+					self.assem.SubD(LA_T1, LA_ZERO, kReg)
+					self.assem.VReplgr2vrW(9, LA_T1)
+					self.assem.VRotrW(td, va, 9)
+				}
+			}
+			if dq < 0 {
+				self.StoreVToSimdVReg(d, 8, vregOffs)
+			}
+			return true
+		}
+
+		// Standard binary LSX ops (args.Len() == 2, both 16B aggregates)
+		if args.Len() != 2 || !isAgg16(d) || !isAgg16(args[0]) || !isAgg16(args[1]) {
+			return false
+		}
+		let va = self.LoadSimdVRegToV(args[0], 8, vregOffs)
+		let vb = self.LoadSimdVRegToV(args[1], 9, vregOffs)
+		let dq = self.La64SimdRegOf(d)
+		let td = if dq >= 0 { dq } else { 8 }
+		match op {
+			"F32x4_Add" => self.assem.VFaddS(td, va, vb)
+			"F32x4_Sub" => self.assem.VFsubS(td, va, vb)
+			"F32x4_Mul" => self.assem.VFmulS(td, va, vb)
+			"F32x4_Div" => self.assem.VFdivS(td, va, vb)
+			"F32x4_Min" => self.assem.VFminS(td, va, vb)
+			"F32x4_Max" => self.assem.VFmaxS(td, va, vb)
+			"F64x2_Add" => self.assem.VFaddD(td, va, vb)
+			"F64x2_Sub" => self.assem.VFsubD(td, va, vb)
+			"F64x2_Mul" => self.assem.VFmulD(td, va, vb)
+			"F64x2_Div" => self.assem.VFdivD(td, va, vb)
+			"F64x2_Min" => self.assem.VFminD(td, va, vb)
+			"F64x2_Max" => self.assem.VFmaxD(td, va, vb)
+			"I32x4_Add" | "U32x4_Add" => self.assem.VAddW(td, va, vb)
+			"I32x4_Sub" | "U32x4_Sub" => self.assem.VSubW(td, va, vb)
+			"I32x4_Mul" | "U32x4_Mul" => self.assem.VMulW(td, va, vb)
+			"I32x4_Min" => self.assem.VMinW(td, va, vb)
+			"I32x4_Max" => self.assem.VMaxW(td, va, vb)
+			"U32x4_Min" => self.assem.VMinWu(td, va, vb)
+			"U32x4_Max" => self.assem.VMaxWu(td, va, vb)
+			// LoongArch vilvl.w/vilvh.w put vk in even lanes (0, 2) and vj in odd lanes (1, 3)
+			"I32x4_ZipLo" | "U32x4_ZipLo" => self.assem.VIlvlW(td, vb, va)
+			"I32x4_ZipHi" | "U32x4_ZipHi" => self.assem.VIlvhW(td, vb, va)
+			"I32x4_BitAnd" | "U32x4_BitAnd" | "U8x16_BitAnd" => self.assem.VAndV(td, va, vb)
+			"I32x4_BitOr" | "U32x4_BitOr" | "U8x16_BitOr" => self.assem.VOrV(td, va, vb)
+			"I32x4_BitXor" | "U32x4_BitXor" | "U8x16_BitXor" => self.assem.VXorV(td, va, vb)
+			"U8x16_Add" => self.assem.VAddB(td, va, vb)
+			"U8x16_Sub" => self.assem.VSubB(td, va, vb)
+			"U8x16_Min" => self.assem.VMinBu(td, va, vb)
+			"U8x16_Max" => self.assem.VMaxBu(td, va, vb)
+			_ => return false
+		}
+		if dq < 0 {
+			self.StoreVToSimdVReg(d, 8, vregOffs)
+		}
+		true
+	}
+
+	/// Fuses `CallDirect(d, simdOp, args)` followed immediately by `Move(md, d, Agg, 16)` when `d` dies
+	/// at the Move, writing directly into `md`'s LSX register with zero `vor.v`.
+	fun TryEmitFusedLa64SimdMove(
+		var self,
+		fn: ^ir.IrFunc,
+		inst: ir.IrInst,
+		nextInst: ir.IrInst,
+		curPos: I64,
+		vEnds: List[I64],
+		vregOffs: List[I64],
+	) -> Bool {
+		if !self.enableLsx {
+			return false
+		}
+		match inst {
+			.CallDirect(d, fnSym, args, _, _) => {
+				if d < 0 || d >= vEnds.Len() || vEnds[d] != curPos + 1 {
+					return false
+				}
+				match nextInst {
+					.Move(md, ms, mk, msz) => {
+						if ms != d || md < 0 || md == d || msz != 16 || !La64IsAgg(mk) ||
+								self.La64SimdRegOf(md) < 0 {
+							return false
+						}
+						return self.TryEmitLa64SimdCall(fn, md, fnSym, args, vregOffs)
+					}
+					_ => return false
+				}
+			}
+			_ => return false
+		}
+	}
+}
