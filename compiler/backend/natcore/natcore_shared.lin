@@ -1934,8 +1934,241 @@ pub fun NatVerifyStackMapTables(
 	}
 }
 
-/// Emits GC StackMap tables (`__lin_stack_funcs`, `__lin_stack_sites`, counts) and PC-to-line debug
-/// tables (`__lin_debug_funcs`, `__lin_debug_func_count`) into `.rdata` (shared across x64/arm64/rv64/la64).
+/// Sentinel stored in `__lin_stack_site_count` to identify compact V2 GC StackMap tables
+/// while remaining 100% backward-compatible with legacy stage0 (`nSites >= 0`) binaries.
+pub const STACKMAP_V2_SITE_COUNT_SENTINEL: I64 = -2
+
+/// Magic header ("LSM2") stored at `__lin_stack_sites` when `__lin_stack_site_count == -2`.
+pub const STACKMAP_V2_MAGIC: I64 = 0x4C534D32
+
+fun StackMapPushUleb128(buf: List[U8], val: I64) {
+	var v = val as U64
+	for {
+		let b = (v & 0x7Fu64) as U8
+		v = v >> 7u64
+		if v == 0u64 {
+			buf.Push(b)
+			return
+		}
+		buf.Push(b | 0x80u8)
+	}
+}
+
+fun StackMapPushSleb128(buf: List[U8], val: I64) {
+	var v = val
+	for {
+		let b = (v & 0x7F) as U8
+		let signBit = (b & 0x40u8) != 0u8
+		v = v >> 7
+		if (v == 0 && !signBit) || (v == -1 && signBit) {
+			buf.Push(b)
+			return
+		}
+		buf.Push(b | 0x80u8)
+	}
+}
+
+/// Encodes a non-empty list of GC pointer stack offsets into the compact V2 format:
+/// - Mode 0 (tag bit7=0, tag!=0): compact 8-byte slot bitmap (`tag`/`ULEB128(nBytes)` + `SLEB128(minSlot)` + bitmap bytes)
+/// - Mode 1 (tag bit7=1): sparse 8-byte slot delta-varint list (`tag`/`ULEB128(count)` + `SLEB128(slot0)` + `ULEB128(deltas...)`)
+/// - Mode 2 (tag == 0): unaligned byte-offset delta-varint list (`0x00` + `ULEB128(count)` + `SLEB128(off0)` + `ULEB128(deltas...)`)
+/// Returns `""` if `offs` is empty. Handles arbitrarily wide/negative/positive/unaligned frames without truncation.
+pub fun NatEncodeStackPtrBitmap(offs: List[I64]) -> String {
+	let nRaw = offs.Len()
+	if nRaw == 0 {
+		return ""
+	}
+	// Copy and sort ascending (insertion sort is fast for small/nearly-sorted offset lists)
+	let sorted: List[I64] = List[I64].WithCapacity(nRaw)
+	var allAligned8 = true
+	var i = 0
+	for i < nRaw {
+		let v = offs[i]
+		if (v & 7) != 0 {
+			allAligned8 = false
+		}
+		sorted.Push(v)
+		var j = sorted.Len() - 1
+		for j > 0 && sorted[j - 1] > v {
+			sorted[j] = sorted[j - 1]
+			j -= 1
+		}
+		sorted[j] = v
+		i += 1
+	}
+	// Fallback Mode 2 for any non-8-byte-aligned pointer offsets (e.g. packed structs)
+	if !allAligned8 {
+		let uniq: List[I64] = List[I64].WithCapacity(nRaw)
+		i = 0
+		for i < nRaw {
+			let v = sorted[i]
+			if uniq.Len() == 0 || uniq[uniq.Len() - 1] != v {
+				uniq.Push(v)
+			}
+			i += 1
+		}
+		let rawBuf: List[U8] = List[U8].WithCapacity(uniq.Len() * 2 + 4)
+		rawBuf.Push(0u8)
+		StackMapPushUleb128(rawBuf, uniq.Len())
+		StackMapPushSleb128(rawBuf, uniq[0])
+		i = 1
+		for i < uniq.Len() {
+			StackMapPushUleb128(rawBuf, uniq[i] - uniq[i - 1])
+			i += 1
+		}
+		return String.FromBytes(rawBuf.AsSlice())
+	}
+	// Deduplicate into 8-byte slot indices
+	let slots: List[I64] = List[I64].WithCapacity(nRaw)
+	i = 0
+	for i < nRaw {
+		let sl = sorted[i] >> 3
+		if slots.Len() == 0 || slots[slots.Len() - 1] != sl {
+			slots.Push(sl)
+		}
+		i += 1
+	}
+	let count = slots.Len()
+	let minSlot = slots[0]
+	let maxSlot = slots[count - 1]
+	let spanSlots = maxSlot - minSlot + 1
+
+	// Mode 1: sparse delta-varint (always valid for any frame size)
+	let sparseBuf: List[U8] = List[U8].WithCapacity(count * 2 + 4)
+	if count < 127 {
+		sparseBuf.Push((0x80 | count) as U8)
+	} else {
+		sparseBuf.Push(0xFFu8)
+		StackMapPushUleb128(sparseBuf, count)
+	}
+	StackMapPushSleb128(sparseBuf, minSlot)
+	i = 1
+	for i < count {
+		StackMapPushUleb128(sparseBuf, slots[i] - slots[i - 1])
+		i += 1
+	}
+
+	// Mode 0: compact bitmap (only materialize when span is bounded and competitive)
+	if spanSlots >= 1 && spanSlots <= 524288 {
+		let nBytes = (spanSlots + 7) >> 3
+		if nBytes + 6 <= sparseBuf.Len() + 4 {
+			let bmBuf: List[U8] = List[U8].WithCapacity(nBytes + 8)
+			if nBytes < 127 {
+				bmBuf.Push(nBytes as U8)
+			} else {
+				bmBuf.Push(0x7Fu8)
+				StackMapPushUleb128(bmBuf, nBytes)
+			}
+			StackMapPushSleb128(bmBuf, minSlot)
+			let bmStart = bmBuf.Len()
+			var bi = 0
+			for bi < nBytes {
+				bmBuf.Push(0u8)
+				bi += 1
+			}
+			i = 0
+			for i < count {
+				let bitIdx = slots[i] - minSlot
+				let byteIdx = bmStart + (bitIdx >> 3)
+				bmBuf[byteIdx] = bmBuf[byteIdx] | (1u8 << ((bitIdx & 7) as U8))
+				i += 1
+			}
+			if bmBuf.Len() <= sparseBuf.Len() {
+				return String.FromBytes(bmBuf.AsSlice())
+			}
+		}
+	}
+	String.FromBytes(sparseBuf.AsSlice())
+}
+
+/// Encodes a list of stack aggregate trace descriptors into a canonical deduplicable varint blob:
+/// `ULEB128(count)` followed by `count` pairs of `(SLEB128(byteOff), ULEB128(traceFnRel))`.
+pub fun NatEncodeStackAggList(aggs: List[NatStackAggItem], fnAddrs: Map[String, I64]) -> String {
+	let nRaw = aggs.Len()
+	if nRaw == 0 {
+		return ""
+	}
+	let offs: List[I64] = List[I64].WithCapacity(nRaw)
+	let rels: List[I64] = List[I64].WithCapacity(nRaw)
+	var i = 0
+	for i < nRaw {
+		let ag = aggs[i]
+		let fnRel = if ag.traceSym != "" {
+			fnAddrs.GetOr(ag.traceSym, 0)
+		} else {
+			0
+		}
+		if fnRel > 0 {
+			offs.Push(ag.off)
+			rels.Push(fnRel)
+			var j = offs.Len() - 1
+			for j > 0 && (offs[j - 1] > ag.off || (offs[j - 1] == ag.off && rels[j - 1] > fnRel)) {
+				offs[j] = offs[j - 1]
+				rels[j] = rels[j - 1]
+				j -= 1
+			}
+			offs[j] = ag.off
+			rels[j] = fnRel
+		}
+		i += 1
+	}
+	let n = offs.Len()
+	if n == 0 {
+		return ""
+	}
+	// Deduplicate identical (off, fnRel) entries
+	let uOffs: List[I64] = List[I64].WithCapacity(n)
+	let uRels: List[I64] = List[I64].WithCapacity(n)
+	i = 0
+	for i < n {
+		if uOffs.Len() == 0 || uOffs[uOffs.Len() - 1] != offs[i] || uRels[uRels.Len() - 1] != rels[i] {
+			uOffs.Push(offs[i])
+			uRels.Push(rels[i])
+		}
+		i += 1
+	}
+	let count = uOffs.Len()
+	let buf: List[U8] = List[U8].WithCapacity(count * 6 + 2)
+	StackMapPushUleb128(buf, count)
+	i = 0
+	for i < count {
+		StackMapPushSleb128(buf, uOffs[i])
+		StackMapPushUleb128(buf, uRels[i])
+		i += 1
+	}
+	String.FromBytes(buf.AsSlice())
+}
+
+fun StackMapInternBlob(blob: String, blobMap: Map[String, I64], blobs: List[String], freqs: List[I64]) -> I64 {
+	if blob == "" {
+		return -1
+	}
+	match blobMap.Get(blob) {
+		.Some(id) => {
+			freqs[id] = freqs[id] + 1
+			id
+		}
+		.None => {
+			let id = blobs.Len()
+			blobMap.Set(blob, id)
+			blobs.Push(blob)
+			freqs.Push(1)
+			id
+		}
+	}
+}
+
+/// Emits compact V2 GC StackMap tables (`__lin_stack_funcs`, `__lin_stack_sites` header, counts)
+/// and PC-to-line debug tables (`__lin_debug_funcs`, `__lin_debug_func_count`) into `.rdata`
+/// (shared across x64/arm64/rv64/la64).
+///
+/// V2 format (`__lin_stack_site_count == -2`, header magic `"LSM2"`):
+/// - Pointer offset lists (per-func and per-site) are encoded via compact bitmaps / sparse delta-varints
+///   and deduplicated across all functions & sites, frequency-ranked so the top 128 use 1-byte ULEB128 IDs.
+/// - Aggregate trace lists are encoded as varint `(off, traceFnRel)` blobs and deduplicated + frequency-ranked.
+/// - Call/safepoint sites are grouped per owning function into delta-PC compact byte streams (omitting empty
+///   sites and reusing identical adjacent site descriptors with 0 extra bytes), referenced from
+///   `RtNatStackFunc.pad` (`sitesRel`).
 pub fun NatEmitStackMapTables(
 	var rdata: NatBuf,
 	fnAddrs: Map[String, I64],
@@ -1951,6 +2184,11 @@ pub fun NatEmitStackMapTables(
 ) {
 	NatVerifyStackMapTables(fnAddrs, codeLen, stackFuncs, stackSites, stackFuncAggs, usePerFuncAggs, errs)
 	fnAddrs.Set("__lin_text_end", codeLen)
+	// Ensure no real .rdata relative offset is ever 0 (0 is reserved as absent/null sentinel).
+	if rdata.Len() == 0 {
+		rdata.Emit64LE(0)
+	}
+
 	let nFuncs = stackFuncs.Len()
 	let fOrder: List[I64] = List[I64].WithCapacity(nFuncs)
 	let fKeys: List[I64] = List[I64].WithCapacity(nFuncs)
@@ -1973,42 +2211,6 @@ pub fun NatEmitStackMapTables(
 		fi += 1
 	}
 
-	let fPtrOffRels: List[I64] = List[I64].WithCapacity(nFuncs)
-	fi = 0
-	for fi < nFuncs {
-		let sf = stackFuncs[fOrder[fi]]
-		if sf.ptrOffs.Len() > 0 {
-			rdata.AlignTo(4, 0)
-			fPtrOffRels.Push(rdata.Len())
-			for off in sf.ptrOffs {
-				rdata.Emit32LE(off)
-			}
-		} else {
-			fPtrOffRels.Push(0)
-		}
-		fi += 1
-	}
-
-	rdata.AlignTo(8, 0)
-	rdataAddrs.Set("__lin_stack_funcs", rdata.Len())
-	fi = 0
-	for fi < nFuncs {
-		let sf = stackFuncs[fOrder[fi]]
-		let trRel = if sf.traceSym != "" {
-			fnAddrs.GetOr(sf.traceSym, 0)
-		} else {
-			0
-		}
-		rdata.Emit32LE(sf.startOff)
-		rdata.Emit32LE(sf.endOff)
-		rdata.Emit64LE(sf.saveRegsPacked)
-		rdata.Emit32LE(sf.ptrOffs.Len())
-		rdata.Emit32LE(fPtrOffRels[fi])
-		rdata.Emit32LE(trRel)
-		rdata.Emit32LE(0)
-		fi += 1
-	}
-
 	let nSites = stackSites.Len()
 	let sOrder: List[I64] = List[I64].WithCapacity(nSites)
 	let sKeys: List[I64] = List[I64].WithCapacity(nSites)
@@ -2020,113 +2222,294 @@ pub fun NatEmitStackMapTables(
 	}
 	NatSortIndicesByKey(sOrder, sKeys)
 
-	if usePerFuncAggs {
-		let fEaRels: List[I64] = List[I64].WithCapacity(nFuncs)
-		let fEaCnts: List[I64] = List[I64].WithCapacity(nFuncs)
-		let emptyAggs: List[NatStackAggItem] = []
-		fi = 0
-		for fi < nFuncs {
-			let origIdx = fOrder[fi]
+	// Deduplication pools (insertion order is deterministic; later frequency-ranked with deterministic tie-break).
+	let ptrBlobMap: Map[String, I64] = [:]
+	let ptrBlobs: List[String] = []
+	let ptrFreqs: List[I64] = []
+
+	let aggBlobMap: Map[String, I64] = [:]
+	let aggBlobs: List[String] = []
+	let aggFreqs: List[I64] = []
+
+	// Intern per-function ptrOffs and (when usePerFuncAggs) per-function aggs
+	let fPtrRawIds: List[I64] = List[I64].WithCapacity(nFuncs)
+	let fAggRawIds: List[I64] = List[I64].WithCapacity(nFuncs)
+	let emptyAggs: List[NatStackAggItem] = []
+	fi = 0
+	for fi < nFuncs {
+		let origIdx = fOrder[fi]
+		let sf = stackFuncs[origIdx]
+		let pBlob = NatEncodeStackPtrBitmap(sf.ptrOffs)
+		fPtrRawIds.Push(StackMapInternBlob(pBlob, ptrBlobMap, ptrBlobs, ptrFreqs))
+		if usePerFuncAggs {
 			let aggs = if origIdx < stackFuncAggs.Len() {
 				stackFuncAggs[origIdx]
 			} else {
 				emptyAggs
 			}
-			fEaCnts.Push(aggs.Len())
-			if aggs.Len() > 0 {
-				rdata.AlignTo(4, 0)
-				fEaRels.Push(rdata.Len())
-				for ag in aggs {
-					rdata.Emit32LE(ag.off)
-					rdata.Emit32LE(fnAddrs.GetOr(ag.traceSym, 0))
-				}
-			} else {
-				fEaRels.Push(0)
-			}
-			fi += 1
+			let aBlob = NatEncodeStackAggList(aggs, fnAddrs)
+			fAggRawIds.Push(StackMapInternBlob(aBlob, aggBlobMap, aggBlobs, aggFreqs))
+		} else {
+			fAggRawIds.Push(-1)
 		}
-		rdata.AlignTo(8, 0)
-		rdataAddrs.Set("__lin_stack_sites", rdata.Len())
-		si = 0
-		for si < nSites {
-			let ss = stackSites[sOrder[si]]
-			let mappedFi = if ss.funcIdx >= 0 && ss.funcIdx < nFuncs {
-				fNewIdx[ss.funcIdx]
-			} else {
-				0
-			}
-			let eaCnt = if mappedFi >= 0 && mappedFi < fEaCnts.Len() {
-				fEaCnts[mappedFi]
-			} else {
-				0
-			}
-			let eaRel = if mappedFi >= 0 && mappedFi < fEaRels.Len() {
-				fEaRels[mappedFi]
-			} else {
-				0
-			}
-			rdata.Emit32LE(ss.retOff)
-			rdata.Emit32LE(mappedFi)
-			rdata.Emit32LE(ss.liveRegMask)
-			rdata.Emit16LE(0)
-			rdata.Emit16LE(eaCnt)
-			rdata.Emit32LE(0)
-			rdata.Emit32LE(eaRel)
-			si += 1
+		fi += 1
+	}
+
+	// Group non-empty sites by sorted owning function index (retOff already ascending via sOrder).
+	let funcSiteIdxLists: List[List[I64]] = List[List[I64]].WithCapacity(nFuncs)
+	fi = 0
+	for fi < nFuncs {
+		funcSiteIdxLists.Push([])
+		fi += 1
+	}
+	let sPtrRawIds: List[I64] = List[I64].WithCapacity(nSites)
+	let sAggRawIds: List[I64] = List[I64].WithCapacity(nSites)
+	si = 0
+	for si < nSites {
+		let ss = stackSites[sOrder[si]]
+		let mappedFi = if ss.funcIdx >= 0 && ss.funcIdx < nFuncs {
+			fNewIdx[ss.funcIdx]
+		} else {
+			-1
 		}
-	} else {
-		let sEpRels: List[I64] = List[I64].WithCapacity(nSites)
-		let sEaRels: List[I64] = List[I64].WithCapacity(nSites)
-		si = 0
-		for si < nSites {
-			let ss = stackSites[sOrder[si]]
+		var pId: I64 = -1
+		var aId: I64 = -1
+		if !usePerFuncAggs {
 			if ss.extraPtrs.Len() > 0 {
-				rdata.AlignTo(4, 0)
-				sEpRels.Push(rdata.Len())
-				for off in ss.extraPtrs {
-					rdata.Emit32LE(off)
-				}
-			} else {
-				sEpRels.Push(0)
+				pId = StackMapInternBlob(NatEncodeStackPtrBitmap(ss.extraPtrs), ptrBlobMap, ptrBlobs, ptrFreqs)
 			}
 			if ss.extraAggs.Len() > 0 {
-				rdata.AlignTo(4, 0)
-				sEaRels.Push(rdata.Len())
-				for ag in ss.extraAggs {
-					rdata.Emit32LE(ag.off)
-					rdata.Emit32LE(fnAddrs.GetOr(ag.traceSym, 0))
-				}
-			} else {
-				sEaRels.Push(0)
+				aId = StackMapInternBlob(NatEncodeStackAggList(ss.extraAggs, fnAddrs), aggBlobMap, aggBlobs, aggFreqs)
 			}
-			si += 1
 		}
-		rdata.AlignTo(8, 0)
-		rdataAddrs.Set("__lin_stack_sites", rdata.Len())
-		si = 0
-		for si < nSites {
-			let ss = stackSites[sOrder[si]]
-			let mappedFi = if ss.funcIdx >= 0 && ss.funcIdx < nFuncs {
-				fNewIdx[ss.funcIdx]
-			} else {
-				0
-			}
-			rdata.Emit32LE(ss.retOff)
-			rdata.Emit32LE(mappedFi)
-			rdata.Emit32LE(ss.liveRegMask)
-			rdata.Emit16LE(ss.extraPtrs.Len())
-			rdata.Emit16LE(ss.extraAggs.Len())
-			rdata.Emit32LE(sEpRels[si])
-			rdata.Emit32LE(sEaRels[si])
-			si += 1
+		sPtrRawIds.Push(pId)
+		sAggRawIds.Push(aId)
+		// Omit completely empty sites (liveRegMask == 0, no extraPtrs, no extraAggs): runtime falls back to fPtr.
+		if mappedFi >= 0 && (ss.liveRegMask != 0 || pId >= 0 || aId >= 0) {
+			funcSiteIdxLists[mappedFi].Push(si)
+		}
+		si += 1
+	}
+
+	// Frequency-rank ptr descriptors so the top 128 get 1-byte ULEB128 IDs (0..127).
+	let nPtrDescs = ptrBlobs.Len()
+	let ptrOrder: List[I64] = List[I64].WithCapacity(nPtrDescs)
+	let ptrRankKeys: List[I64] = List[I64].WithCapacity(nPtrDescs)
+	var pi = 0
+	for pi < nPtrDescs {
+		ptrOrder.Push(pi)
+		ptrRankKeys.Push((0 - ptrFreqs[pi]) * 4294967296 + pi)
+		pi += 1
+	}
+	NatSortIndicesByKey(ptrOrder, ptrRankKeys)
+	let ptrOldToNew: List[I64] = List[I64].WithCapacity(nPtrDescs)
+	pi = 0
+	for pi < nPtrDescs {
+		ptrOldToNew.Push(0)
+		pi += 1
+	}
+	let ptrDescRels: List[I64] = List[I64].WithCapacity(nPtrDescs)
+	pi = 0
+	for pi < nPtrDescs {
+		let origId = ptrOrder[pi]
+		ptrOldToNew[origId] = pi
+		ptrDescRels.Push(rdata.Len())
+		rdata.EmitBytes(ptrBlobs[origId])
+		pi += 1
+	}
+	var ptrDescTableRel: I64 = 0
+	if nPtrDescs > 0 {
+		rdata.AlignTo(4, 0)
+		ptrDescTableRel = rdata.Len()
+		pi = 0
+		for pi < nPtrDescs {
+			rdata.Emit32LE(ptrDescRels[pi])
+			pi += 1
 		}
 	}
+
+	// Frequency-rank agg descriptors similarly.
+	let nAggDescs = aggBlobs.Len()
+	let aggOrder: List[I64] = List[I64].WithCapacity(nAggDescs)
+	let aggRankKeys: List[I64] = List[I64].WithCapacity(nAggDescs)
+	var ai = 0
+	for ai < nAggDescs {
+		aggOrder.Push(ai)
+		aggRankKeys.Push((0 - aggFreqs[ai]) * 4294967296 + ai)
+		ai += 1
+	}
+	NatSortIndicesByKey(aggOrder, aggRankKeys)
+	let aggOldToNew: List[I64] = List[I64].WithCapacity(nAggDescs)
+	ai = 0
+	for ai < nAggDescs {
+		aggOldToNew.Push(0)
+		ai += 1
+	}
+	let aggDescRels: List[I64] = List[I64].WithCapacity(nAggDescs)
+	ai = 0
+	for ai < nAggDescs {
+		let origId = aggOrder[ai]
+		aggOldToNew[origId] = ai
+		aggDescRels.Push(rdata.Len())
+		rdata.EmitBytes(aggBlobs[origId])
+		ai += 1
+	}
+	var aggDescTableRel: I64 = 0
+	if nAggDescs > 0 {
+		rdata.AlignTo(4, 0)
+		aggDescTableRel = rdata.Len()
+		ai = 0
+		for ai < nAggDescs {
+			rdata.Emit32LE(aggDescRels[ai])
+			ai += 1
+		}
+	}
+
+	// Emit deduplicated per-function compact site streams into .rdata.
+	let streamMap: Map[String, I64] = [:]
+	let fSitesRels: List[I64] = List[I64].WithCapacity(nFuncs)
+	fi = 0
+	for fi < nFuncs {
+		let sf = stackFuncs[fOrder[fi]]
+		let fAggNew = if fAggRawIds[fi] >= 0 {
+			aggOldToNew[fAggRawIds[fi]]
+		} else {
+			-1
+		}
+		let sitesForFn = funcSiteIdxLists[fi]
+		if fAggNew < 0 && sitesForFn.Len() == 0 {
+			fSitesRels.Push(0)
+		} else {
+			let sBuf: List[U8] = List[U8].WithCapacity(sitesForFn.Len() * 5 + 8)
+			var fnFlags: I64 = 0
+			if fAggNew >= 0 {
+				fnFlags = fnFlags | 1
+			}
+			if sitesForFn.Len() > 0 {
+				fnFlags = fnFlags | 2
+			}
+			sBuf.Push(fnFlags as U8)
+			if fAggNew >= 0 {
+				StackMapPushUleb128(sBuf, fAggNew)
+			}
+			if sitesForFn.Len() > 0 {
+				StackMapPushUleb128(sBuf, sitesForFn.Len())
+				var prevPc = sf.startOff
+				var prevPtrNew: I64 = -1
+				var prevAggNew: I64 = -1
+				var k = 0
+				for k < sitesForFn.Len() {
+					let sortedSiteIdx = sitesForFn[k]
+					let ss = stackSites[sOrder[sortedSiteIdx]]
+					let deltaPc = ss.retOff - prevPc
+					prevPc = ss.retOff
+					StackMapPushUleb128(sBuf, deltaPc)
+
+					let curPtrNew = if sPtrRawIds[sortedSiteIdx] >= 0 {
+						ptrOldToNew[sPtrRawIds[sortedSiteIdx]]
+					} else {
+						-1
+					}
+					let curAggNew = if sAggRawIds[sortedSiteIdx] >= 0 {
+						aggOldToNew[sAggRawIds[sortedSiteIdx]]
+					} else {
+						-1
+					}
+
+					var sFlags: I64 = 0
+					if ss.liveRegMask != 0 {
+						sFlags = sFlags | 1
+					}
+					if curPtrNew >= 0 {
+						if curPtrNew == prevPtrNew {
+							sFlags = sFlags | 4
+						} else {
+							sFlags = sFlags | 2
+						}
+					}
+					if curAggNew >= 0 {
+						if curAggNew == prevAggNew {
+							sFlags = sFlags | 16
+						} else {
+							sFlags = sFlags | 8
+						}
+					}
+					sBuf.Push(sFlags as U8)
+					if ss.liveRegMask != 0 {
+						StackMapPushUleb128(sBuf, ss.liveRegMask)
+					}
+					if (sFlags & 2) != 0 {
+						StackMapPushUleb128(sBuf, curPtrNew)
+						prevPtrNew = curPtrNew
+					}
+					if (sFlags & 8) != 0 {
+						StackMapPushUleb128(sBuf, curAggNew)
+						prevAggNew = curAggNew
+					}
+					k += 1
+				}
+			}
+			let streamBlob = String.FromBytes(sBuf.AsSlice())
+			match streamMap.Get(streamBlob) {
+				.Some(existingRel) => fSitesRels.Push(existingRel)
+				.None => {
+					let rel = rdata.Len()
+					streamMap.Set(streamBlob, rel)
+					rdata.EmitBytes(streamBlob)
+					fSitesRels.Push(rel)
+				}
+			}
+		}
+		fi += 1
+	}
+
+	// Emit __lin_stack_funcs (same 32-byte RtNatStackFunc ABI; pad stores per-function compact sitesRel).
+	rdata.AlignTo(8, 0)
+	rdataAddrs.Set("__lin_stack_funcs", rdata.Len())
+	fi = 0
+	for fi < nFuncs {
+		let sf = stackFuncs[fOrder[fi]]
+		let trRel = if sf.traceSym != "" {
+			fnAddrs.GetOr(sf.traceSym, 0)
+		} else {
+			0
+		}
+		let fPtrNew = if fPtrRawIds[fi] >= 0 {
+			ptrOldToNew[fPtrRawIds[fi]]
+		} else {
+			-1
+		}
+		let fPtrFlag = if fPtrNew >= 0 { 1 } else { 0 }
+		let fPtrRel = if fPtrNew >= 0 {
+			ptrDescRels[fPtrNew]
+		} else {
+			0
+		}
+		rdata.Emit32LE(sf.startOff)
+		rdata.Emit32LE(sf.endOff)
+		rdata.Emit64LE(sf.saveRegsPacked)
+		rdata.Emit32LE(fPtrFlag)
+		rdata.Emit32LE(fPtrRel)
+		rdata.Emit32LE(trRel)
+		rdata.Emit32LE(fSitesRels[fi])
+		fi += 1
+	}
+
+	// Emit __lin_stack_sites -> RtNatStackMapV2Header (24 bytes, 8-byte aligned).
+	rdata.AlignTo(8, 0)
+	rdataAddrs.Set("__lin_stack_sites", rdata.Len())
+	rdata.Emit32LE(STACKMAP_V2_MAGIC)
+	rdata.Emit32LE(nPtrDescs)
+	rdata.Emit32LE(ptrDescTableRel)
+	rdata.Emit32LE(nAggDescs)
+	rdata.Emit32LE(aggDescTableRel)
+	rdata.Emit32LE(0)
 
 	rdata.AlignTo(8, 0)
 	rdataAddrs.Set("__lin_stack_func_count", rdata.Len())
 	rdata.Emit64LE(nFuncs)
 	rdataAddrs.Set("__lin_stack_site_count", rdata.Len())
-	rdata.Emit64LE(nSites)
+	rdata.Emit64LE(STACKMAP_V2_SITE_COUNT_SENTINEL)
 
 	let nDbg = debugFuncs.Len()
 	let dOrder: List[I64] = List[I64].WithCapacity(nDbg)
