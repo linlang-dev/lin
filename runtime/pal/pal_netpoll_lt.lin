@@ -1,0 +1,165 @@
+//! Pure, platform-independent state machine modeling POSIX `poll(2)` Level-Triggered (LT) ->
+//! Edge-Triggered (`NatWaitSlot`) one-shot interest arming and immediate disarm-on-wakeup.
+//!
+//! Mirrors `runtime/native/native_netpoll_poll.lin` so unit tests on Windows/Linux/macOS can
+//! exhaustively verify zero busy-spin, zero lost re-arm, timeout disarm, and close safety.
+
+import core.atomic
+
+pub const PAL_POLLIN: I64 = 0x0001
+pub const PAL_POLLOUT: I64 = 0x0004
+pub const PAL_POLLERR: I64 = 0x0008
+pub const PAL_POLLHUP: I64 = 0x0010
+pub const PAL_POLLNVAL: I64 = 0x0020
+pub const PAL_POLL_RD_READY: I64 = 0x0039
+pub const PAL_POLL_WR_READY: I64 = 0x003C
+
+pub const PAL_INTEREST_RD: I64 = 1
+pub const PAL_INTEREST_WR: I64 = 2
+
+/// Result of processing one `poll(2)` `revents` mask on a descriptor.
+pub struct PollLtWakeResult {
+	pub wakeRead: Bool
+	pub wakeWrite: Bool
+	pub remainingEvents: I64
+}
+
+struct PollLtDescCell {
+	pub interestMask: atomic.I64
+	pub closed: atomic.I64
+	pub gen: atomic.I64
+	pub wakePipeSignals: atomic.I64
+}
+
+/// Lock-free LT-safe interest state for a single POSIX descriptor (identical invariant to `NatPollDesc`).
+pub struct PollLtDescState {
+	cell: ^PollLtDescCell
+}
+
+def PollLtDescState {
+	pub fun New() -> PollLtDescState {
+		PollLtDescState{
+			cell: box PollLtDescCell{
+				interestMask: atomic.I64.New(0)
+				closed: atomic.I64.New(0)
+				gen: atomic.I64.New(0)
+				wakePipeSignals: atomic.I64.New(0)
+			}
+		}
+	}
+
+	/// Current POSIX `pollfd.events` bitmask (`0` when disarmed or closed -> omitted from `poll(2)`).
+	pub fun PollEventsMask(self) -> I64 {
+		let c = self.cell
+		if c.closed.Load() != 0 {
+			return 0
+		}
+		let im = c.interestMask.Load() & 3
+		var ev: I64 = 0
+		if (im & PAL_INTEREST_RD) != 0 {
+			ev = ev | PAL_POLLIN
+		}
+		if (im & PAL_INTEREST_WR) != 0 {
+			ev = ev | PAL_POLLOUT
+		}
+		ev
+	}
+
+	/// Arms read (`isWrite == false`) or write (`isWrite == true`) interest and signals wakeup pipe.
+	pub fun Arm(self, isWrite: Bool) -> Bool {
+		let c = self.cell
+		if c.closed.Load() != 0 {
+			return false
+		}
+		let bit = if isWrite {
+			PAL_INTEREST_WR
+		} else {
+			PAL_INTEREST_RD
+		}
+		for true {
+			let cur = c.interestMask.Load()
+			let next = cur | bit
+			if cur == next || c.interestMask.CompareExchange(cur, next) {
+				break
+			}
+		}
+		_ = c.wakePipeSignals.FetchAdd(1)
+		true
+	}
+
+	/// Disarms a direction when a wait times out so abandoned waiters do not cause idle LT wakeups.
+	pub fun DisarmOnTimeout(self, isWrite: Bool) {
+		let c = self.cell
+		let keep = ~(if isWrite {
+			PAL_INTEREST_WR
+		} else {
+			PAL_INTEREST_RD
+		})
+		for true {
+			let cur = c.interestMask.Load()
+			let next = cur & keep
+			if cur == next || c.interestMask.CompareExchange(cur, next) {
+				break
+			}
+		}
+	}
+
+	/// Processes `poll(2)` `revents`, immediately clearing ready direction interest bits BEFORE
+	/// reporting wakeups so repeated `poll(2)` ticks never busy-spin on level-triggered sockets.
+	pub fun OnRevents(self, revents: I64) -> PollLtWakeResult {
+		let c = self.cell
+		var wakeRd = false
+		var wakeWr = false
+		if revents != 0 {
+			if (revents & PAL_POLL_RD_READY) != 0 {
+				let keep = ~PAL_INTEREST_RD
+				for true {
+					let cur = c.interestMask.Load()
+					let next = cur & keep
+					if cur == next || c.interestMask.CompareExchange(cur, next) {
+						break
+					}
+				}
+				wakeRd = true
+			}
+			if (revents & PAL_POLL_WR_READY) != 0 {
+				let keep = ~PAL_INTEREST_WR
+				for true {
+					let cur = c.interestMask.Load()
+					let next = cur & keep
+					if cur == next || c.interestMask.CompareExchange(cur, next) {
+						break
+					}
+				}
+				wakeWr = true
+			}
+		}
+		PollLtWakeResult{
+			wakeRead: wakeRd
+			wakeWrite: wakeWr
+			remainingEvents: self.PollEventsMask()
+		}
+	}
+
+	/// Closes descriptor: disarms all interest bits, increments generation, and signals wakeup pipe.
+	pub fun Close(self) -> I64 {
+		let c = self.cell
+		c.interestMask.Store(0)
+		c.closed.Store(1)
+		let prevGen = c.gen.FetchAdd(1)
+		_ = c.wakePipeSignals.FetchAdd(1)
+		prevGen + 1
+	}
+
+	pub fun IsClosed(self) -> Bool {
+		self.cell.closed.Load() != 0
+	}
+
+	pub fun Gen(self) -> I64 {
+		self.cell.gen.Load()
+	}
+
+	pub fun WakeSignals(self) -> I64 {
+		self.cell.wakePipeSignals.Load()
+	}
+}

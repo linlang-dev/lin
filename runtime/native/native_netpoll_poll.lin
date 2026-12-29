@@ -1,0 +1,644 @@
+// Generic POSIX `poll(2)` asynchronous Netpoller (M13 Phase 2 `posix-generic` default backend).
+//
+// Selected automatically for any POSIX Unix OS without a specialized `epoll` (Linux/Android/OHOS)
+// or `kqueue` (Apple/FreeBSD) backend — e.g. NetBSD, OpenBSD, DragonFly, illumos, or new ports.
+//
+// Level-Triggered (LT) -> Edge-Triggered (`NatWaitSlot`) safety invariant:
+//   1. Newly opened descriptors start with `interestMask == 0` (disarmed) so idle writable sockets
+//      NEVER cause `poll(2)` to return immediately.
+//   2. `LinNetpollUnixArm` resets the target `NatWaitSlot`, sets the read/write interest bit
+//      atomically, and wakes the poller self-pipe so a blocked `poll(2)` rebuilds its fd list.
+//   3. Upon `poll(2)` readiness, `NatNetpollPoll` atomically clears (disarms) the ready direction's
+//      interest bit BEFORE waking `NatWaitSlotTakeWaiter`, eliminating 100% CPU LT busy-spin and
+//      preserving zero-lost-arm concurrency ordering when the woken coroutine re-arms after EAGAIN.
+//   4. Closed descriptors defer recycling onto `gPollDescPendingFree` until `NatNetpollPoll` drops
+//      its in-flight snapshot pointer array, preventing use-after-free / ABA races.
+
+@file:When(BuildTarget.IS_UNIX && BuildTarget.OS != .Linux && BuildTarget.OS != .Android &&
+	BuildTarget.OS != .Ohos && BuildTarget.OS != .MacOS && BuildTarget.OS != .Ios &&
+	BuildTarget.OS != .IosSim && BuildTarget.OS != .FreeBSD)
+
+@Extern("poll", lib: "c")
+unsafe fun PollUnixPoll(fds: *U8, nfds: U64, timeoutMs: CInt) -> CInt
+
+@Extern("pipe", lib: "c")
+unsafe fun PollUnixPipe(fds: *CInt) -> CInt
+
+@Extern("fcntl", lib: "c")
+unsafe fun PollUnixFcntl(fd: CInt, cmd: CInt, ...) -> CInt
+
+@Extern("read", lib: "c")
+unsafe fun PollUnixRead(fd: CInt, buf: *CVoid, count: CSize) -> CSSize
+
+@Extern("write", lib: "c")
+unsafe fun PollUnixWrite(fd: CInt, buf: *CVoid, count: CSize) -> CSSize
+
+@Extern("close", lib: "c")
+unsafe fun PollUnixClose(fd: CInt) -> CInt
+
+// Standard POSIX <poll.h> bit masks (identical across POSIX / BSD / Darwin / Linux / NetBSD).
+const POLL_EVT_IN: I64 = 0x0001
+const POLL_EVT_OUT: I64 = 0x0004
+const POLL_EVT_ERR: I64 = 0x0008
+const POLL_EVT_HUP: I64 = 0x0010
+const POLL_EVT_NVAL: I64 = 0x0020
+const POLL_READY_RD_MASK: I64 = 0x0039 // POLLIN | POLLERR | POLLHUP | POLLNVAL
+const POLL_READY_WR_MASK: I64 = 0x003C // POLLOUT | POLLERR | POLLHUP | POLLNVAL
+
+const POLL_INTEREST_RD: I64 = 1
+const POLL_INTEREST_WR: I64 = 2
+
+const POLL_STATIC_CAP: I64 = 256
+
+@ReprC
+struct NatPollDesc {
+	pub fd: I64
+	pub rdSlot: NatWaitSlot
+	pub wrSlot: NatWaitSlot
+	pub interestMask: I64
+	pub closed: I64
+	pub gen: I64
+	pub inActive: I64
+	pub prevActive: ?*NatPollDesc
+	pub nextActive: ?*NatPollDesc
+	pub nextAll: ?*NatPollDesc
+	pub nextFree: ?*NatPollDesc
+}
+
+unsafe var gPollWakeRd: CInt = -1 as CInt
+unsafe var gPollWakeWr: CInt = -1 as CInt
+
+unsafe var gPollDescLock: I64 = 0
+unsafe var gPollDescAll: ?*NatPollDesc = .None
+unsafe var gPollDescActive: ?*NatPollDesc = .None
+unsafe var gPollDescFree: ?*NatPollDesc = .None
+unsafe var gPollDescPendingFree: ?*NatPollDesc = .None
+
+// Single-poller buffers (protected by gNetpollPollerParked CAS). Static 256-slot fast path
+// with automatic heap growth when >255 armed sockets exist concurrently.
+// struct pollfd = { int fd (4B), short events (2B), short revents (2B) } = 8 bytes.
+unsafe var gPollStaticFds: Array[U8, 2048] = Array.Zero()
+unsafe var gPollStaticDescs: Array[?*NatPollDesc, 256] = Array.Zero()
+unsafe var gPollStaticWoken: Array[*RtNatCoro, 512] = Array.Zero()
+
+unsafe var gPollHeapFds: ?*U8 = .None
+unsafe var gPollHeapDescs: ?*?*NatPollDesc = .None
+unsafe var gPollHeapWoken: ?**RtNatCoro = .None
+unsafe var gPollHeapCap: I64 = 0
+
+@NoGC
+fun PollAtomicOr(ptr: *I64, bits: I64) -> I64 {
+	unsafe {
+		for true {
+			let cur = LinNatAtomicLoadI64(ptr)
+			let next = cur | bits
+			if cur == next {
+				return cur
+			}
+			if LinNatAtomicCasI64(ptr, cur, next) {
+				return cur
+			}
+		}
+		0
+	}
+}
+
+@NoGC
+fun PollAtomicAndNot(ptr: *I64, bits: I64) -> I64 {
+	unsafe {
+		let keep = ~bits
+		for true {
+			let cur = LinNatAtomicLoadI64(ptr)
+			let next = cur & keep
+			if cur == next {
+				return cur
+			}
+			if LinNatAtomicCasI64(ptr, cur, next) {
+				return cur
+			}
+		}
+		0
+	}
+}
+
+@NoGC
+fun PollSetNonBlockCloExec(fd: CInt) {
+	unsafe {
+		// F_SETFD = 2, FD_CLOEXEC = 1
+		_ = PollUnixFcntl(fd, 2 as CInt, 1 as CInt)
+		// F_GETFL = 3, F_SETFL = 4, O_NONBLOCK from PalUnixONonBlock()
+		let fl = PollUnixFcntl(fd, 3 as CInt, 0 as CInt)
+		if fl as I64 >= 0 {
+			_ = PollUnixFcntl(fd, 4 as CInt, ((fl as I64) | (PalUnixONonBlock() as I64)) as CInt)
+		}
+	}
+}
+
+@NoGC
+fun PollWriteEntry(base: *U8, idx: I64, fd: CInt, events: I64) {
+	unsafe {
+		let p = base + idx * 8
+		*(p as *CInt) = fd
+		*((p + 4) as *I16) = events as I16
+		*((p + 6) as *I16) = 0 as I16
+	}
+}
+
+@NoGC
+fun PollReadRevents(base: *U8, idx: I64) -> I64 {
+	unsafe {
+		let p = base + idx * 8
+		(*((p + 6) as *I16) as I64) & 0xFFFF
+	}
+}
+
+@NoGC
+fun PollDrainPendingFreeLocked() {
+	unsafe {
+		for true {
+			let p = match gPollDescPendingFree {
+				.Some(node) => node
+				.None => break
+			}
+			gPollDescPendingFree = p.nextFree
+			p.nextFree = gPollDescFree
+			gPollDescFree = .Some(p)
+		}
+	}
+}
+
+@NoGC
+fun PollEnsureSnapshotCap(need: I64) -> Bool {
+	unsafe {
+		if need <= POLL_STATIC_CAP || need <= gPollHeapCap {
+			return true
+		}
+		var newCap = if gPollHeapCap > 0 {
+			gPollHeapCap * 2
+		} else {
+			512
+		}
+		for newCap < need {
+			newCap = newCap * 2
+		}
+		let newFds = c_calloc(newCap as CSize, 8 as CSize) as *U8
+		let newDescs = c_calloc(newCap as CSize, SizeOf[?*NatPollDesc]() as CSize) as *?*NatPollDesc
+		let newWoken = c_calloc((newCap * 2) as CSize, SizeOf[*RtNatCoro]() as CSize) as **RtNatCoro
+		if newFds as I64 == 0 || newDescs as I64 == 0 || newWoken as I64 == 0 {
+			if newFds as I64 != 0 {
+				c_free(newFds as *CVoid)
+			}
+			if newDescs as I64 != 0 {
+				c_free(newDescs as *CVoid)
+			}
+			if newWoken as I64 != 0 {
+				c_free(newWoken as *CVoid)
+			}
+			return false
+		}
+		if let .Some(oldFds) = gPollHeapFds {
+			c_free(oldFds as *CVoid)
+		}
+		if let .Some(oldDescs) = gPollHeapDescs {
+			c_free(oldDescs as *CVoid)
+		}
+		if let .Some(oldWoken) = gPollHeapWoken {
+			c_free(oldWoken as *CVoid)
+		}
+		gPollHeapFds = .Some(newFds)
+		gPollHeapDescs = .Some(newDescs)
+		gPollHeapWoken = .Some(newWoken)
+		gPollHeapCap = newCap
+		true
+	}
+}
+
+@Inline(false)
+@NoGC
+fun NatNetpollEnsureInit() -> Bool {
+	unsafe {
+		if LinNatAtomicLoadI64(&gNetpollActive) != 0 {
+			return true
+		}
+		RtLock(&gNetpollInitLock, RANK_NETPOLL_INIT)
+		if LinNatAtomicLoadI64(&gNetpollActive) == 0 {
+			var fds: Array[CInt, 2] = Array.Zero()
+			if PollUnixPipe(fds.AsPtr()) as I64 == 0 {
+				let rfd = fds[0]
+				let wfd = fds[1]
+				PollSetNonBlockCloExec(rfd)
+				PollSetNonBlockCloExec(wfd)
+				gPollWakeRd = rfd
+				gPollWakeWr = wfd
+				LinNatAtomicStoreI64(&gNetpollActive, 1)
+			}
+		}
+		let ok = LinNatAtomicLoadI64(&gNetpollActive) != 0
+		RtUnlock(&gNetpollInitLock)
+		ok
+	}
+}
+
+@Inline(false)
+@NoGC
+fun NatNetpollWake() {
+	unsafe {
+		if LinNatAtomicLoadI64(&gNetpollActive) != 0 && gPollWakeWr as I64 >= 0 {
+			if !NetpollClaimKernelWake() {
+				return
+			}
+			var b: U8 = 1u8
+			_ = PollUnixWrite(gPollWakeWr, &b as *CVoid, 1 as CSize)
+		}
+	}
+}
+
+@Inline(false)
+@NoGC
+fun NatNetpollPoll(timeoutMs: I64) -> Bool {
+	unsafe {
+		if LinNatAtomicLoadI64(&gNetpollActive) == 0 || gPollWakeRd as I64 < 0 {
+			return false
+		}
+		// Enter blocking-wait handshake BEFORE snapshotting active interest masks so any
+		// concurrent `LinNetpollUnixArm` after snapshot triggers the wakeup pipe (zero lost wakeups).
+		if timeoutMs != 0 && !NetpollTryEnterBlockingWait() {
+			return false
+		}
+
+		// Snapshot armed descriptors under gPollDescLock
+		RtLock(&gPollDescLock, RANK_NETPOLL_DESC)
+		var armedCount: I64 = 0
+		var cur = gPollDescActive
+		for true {
+			let pd = match cur {
+				.Some(node) => node
+				.None => break
+			}
+			if LinNatAtomicLoadI64(&pd.closed) == 0 && (LinNatAtomicLoadI64(&pd.interestMask) & 3) != 0 {
+				armedCount += 1
+			}
+			cur = pd.nextActive
+		}
+		let needSlots = armedCount + 1
+		let hasCap = PollEnsureSnapshotCap(needSlots)
+		let useHeap = gPollHeapCap > 0 && needSlots > POLL_STATIC_CAP && hasCap
+		let fdsPtr = if useHeap {
+			match gPollHeapFds {
+				.Some(p) => p
+				.None => gPollStaticFds.AsPtr()
+			}
+		} else {
+			gPollStaticFds.AsPtr()
+		}
+		let descsPtr = if useHeap {
+			match gPollHeapDescs {
+				.Some(p) => p
+				.None => gPollStaticDescs.AsPtr()
+			}
+		} else {
+			gPollStaticDescs.AsPtr()
+		}
+		let wokenPtr = if useHeap {
+			match gPollHeapWoken {
+				.Some(p) => p
+				.None => gPollStaticWoken.AsPtr()
+			}
+		} else {
+			gPollStaticWoken.AsPtr()
+		}
+		let capLim = if useHeap {
+			gPollHeapCap
+		} else {
+			POLL_STATIC_CAP
+		}
+
+		// Slot 0 is always the wakeup self-pipe read end
+		PollWriteEntry(fdsPtr, 0, gPollWakeRd, POLL_EVT_IN)
+		*(descsPtr + 0) = .None
+		var nfds: I64 = 1
+		cur = gPollDescActive
+		for nfds < capLim {
+			let pd = match cur {
+				.Some(node) => node
+				.None => break
+			}
+			cur = pd.nextActive
+			if LinNatAtomicLoadI64(&pd.closed) != 0 {
+				continue
+			}
+			let im = LinNatAtomicLoadI64(&pd.interestMask) & 3
+			if im == 0 {
+				continue
+			}
+			let fdVal = pd.fd
+			if fdVal < 0 {
+				continue
+			}
+			var evMask: I64 = 0
+			if (im & POLL_INTEREST_RD) != 0 {
+				evMask = evMask | POLL_EVT_IN
+			}
+			if (im & POLL_INTEREST_WR) != 0 {
+				evMask = evMask | POLL_EVT_OUT
+			}
+			PollWriteEntry(fdsPtr, nfds, fdVal as CInt, evMask)
+			*(descsPtr + nfds) = .Some(pd)
+			nfds += 1
+		}
+		RtUnlock(&gPollDescLock)
+
+		let blkTh = if timeoutMs != 0 {
+			GcCanEnterBlockingManual()
+		} else {
+			.None
+		}
+		if let .Some(_) = blkTh {
+			LinNatGcCaptureAndCollect(CFunc.Of(GcEnterBlockingManualCb))
+		}
+		let rc = PollUnixPoll(fdsPtr, nfds as U64, timeoutMs as CInt) as I64
+		if timeoutMs != 0 {
+			NetpollLeaveBlockingWait()
+		}
+		GcExitBlockingManual(blkTh)
+
+		var nWoken: I64 = 0
+		if rc > 0 {
+			// Drain wakeup pipe if signaled
+			if PollReadRevents(fdsPtr, 0) != 0 {
+				var drainBuf: Array[U8, 64] = Array.Zero()
+				for PollUnixRead(gPollWakeRd, drainBuf.AsPtr() as *CVoid, 64 as CSize) as I64 > 0 {
+				}
+			}
+			var i: I64 = 1
+			for i < nfds {
+				let rev = PollReadRevents(fdsPtr, i)
+				if rev != 0 {
+					if let .Some(pd) = *(descsPtr + i) {
+						// LT-safe disarm: clear ready direction's interest bit BEFORE waking waiter
+						// so subsequent `poll(2)` cannot busy-spin and any concurrent re-arm wins.
+						if (rev & POLL_READY_RD_MASK) != 0 {
+							_ = PollAtomicAndNot(&pd.interestMask, POLL_INTEREST_RD)
+							if let .Some(g) = NatWaitSlotTakeWaiter(&pd.rdSlot) {
+								*(wokenPtr + nWoken) = g
+								nWoken += 1
+							}
+						}
+						if (rev & POLL_READY_WR_MASK) != 0 {
+							_ = PollAtomicAndNot(&pd.interestMask, POLL_INTEREST_WR)
+							if let .Some(g) = NatWaitSlotTakeWaiter(&pd.wrSlot) {
+								*(wokenPtr + nWoken) = g
+								nWoken += 1
+							}
+						}
+					}
+				}
+				i += 1
+			}
+		}
+
+		// Safe point: `descsPtr` snapshot is no longer live; recycle deferred-closed descriptors now.
+		RtLock(&gPollDescLock, RANK_NETPOLL_DESC)
+		PollDrainPendingFreeLocked()
+		RtUnlock(&gPollDescLock)
+
+		if nWoken > 0 {
+			EnqueueCoroBatch(wokenPtr, nWoken)
+			return true
+		}
+		false
+	}
+}
+
+@NoGC
+fun AllocPollDesc() -> *NatPollDesc {
+	unsafe {
+		RtLock(&gPollDescLock, RANK_NETPOLL_DESC)
+		if let .Some(reused) = gPollDescFree {
+			gPollDescFree = reused.nextFree
+			reused.nextFree = .None
+			RtUnlock(&gPollDescLock)
+			return reused
+		}
+		RtUnlock(&gPollDescLock)
+		let pd = c_calloc(1 as CSize, SizeOf[NatPollDesc]() as CSize) as *NatPollDesc
+		if pd as I64 == 0 {
+			c_abort()
+		}
+		RtLock(&gPollDescLock, RANK_NETPOLL_DESC)
+		pd.nextAll = gPollDescAll
+		gPollDescAll = .Some(pd)
+		RtUnlock(&gPollDescLock)
+		pd
+	}
+}
+
+@NoGC
+@Export("lin_netpoll_unix_open")
+pub fun LinNetpollUnixOpen(fd: I64) -> ?*CVoid {
+	if fd < 0 {
+		return .None
+	}
+	unsafe {
+		if !NatNetpollEnsureInit() {
+			return .None
+		}
+		EnsureSchedStarted()
+		PollSetNonBlockCloExec(fd as CInt)
+		let pd = AllocPollDesc()
+		pd.fd = fd
+		NatWaitSlotInit(&pd.rdSlot)
+		NatWaitSlotInit(&pd.wrSlot)
+		// Start disarmed (0) — LT `poll(2)` watches a direction ONLY while explicitly armed.
+		LinNatAtomicStoreI64(&pd.interestMask, 0)
+		LinNatAtomicStoreI64(&pd.closed, 0)
+		RtLock(&gPollDescLock, RANK_NETPOLL_DESC)
+		pd.prevActive = .None
+		pd.nextActive = gPollDescActive
+		if let .Some(oldHead) = gPollDescActive {
+			oldHead.prevActive = .Some(pd)
+		}
+		gPollDescActive = .Some(pd)
+		pd.inActive = 1
+		RtUnlock(&gPollDescLock)
+		.Some(pd as *CVoid)
+	}
+}
+
+@NoGC
+@Export("lin_netpoll_unix_arm")
+pub fun LinNetpollUnixArm(pdPtr: *CVoid, isWrite: I64) {
+	if unsafe (pdPtr as I64 == 0) {
+		return
+	}
+	unsafe {
+		let pd = pdPtr as *NatPollDesc
+		if LinNatAtomicLoadI64(&pd.closed) != 0 {
+			return
+		}
+		if isWrite != 0 {
+			NatWaitSlotReset(&pd.wrSlot)
+			_ = PollAtomicOr(&pd.interestMask, POLL_INTEREST_WR)
+		} else {
+			NatWaitSlotReset(&pd.rdSlot)
+			_ = PollAtomicOr(&pd.interestMask, POLL_INTEREST_RD)
+		}
+		// Wake blocked poller so the newly armed interest bit is included in `poll(2)` immediately.
+		NatNetpollWake()
+	}
+}
+
+@NoGC
+@Export("lin_netpoll_unix_wait")
+pub fun LinNetpollUnixWait(pdPtr: *CVoid, isWrite: I64, timeoutNs: I64) -> I64 {
+	if unsafe (pdPtr as I64 == 0) {
+		return -1
+	}
+	unsafe {
+		let pd = pdPtr as *NatPollDesc
+		let startGen = LinNatAtomicLoadI64(&pd.gen)
+		if LinNatAtomicLoadI64(&pd.closed) != 0 {
+			return -1
+		}
+		let slot = if isWrite != 0 { &pd.wrSlot } else { &pd.rdSlot }
+		let interestBit = if isWrite != 0 {
+			POLL_INTEREST_WR
+		} else {
+			POLL_INTEREST_RD
+		}
+		if timeoutNs > 0 {
+			let dl = NetpollSafeDeadlineNs(LinOsNowNanos(), timeoutNs)
+			var timer = NatTimerNode{
+				deadlineNs: dl
+				slot: slot
+				heapIdx: -1
+				cancelled: 0
+			}
+			TimerPush(&timer)
+			NatWaitSlotWait(slot)
+			let firedByTimer = LinNatAtomicLoadI64(&timer.heapIdx) < 0 && LinOsNowNanos() >= dl
+			TimerCancel(&timer)
+			if LinNatAtomicLoadI64(&pd.closed) != 0 || LinNatAtomicLoadI64(&pd.gen) != startGen {
+				return -1
+			}
+			if firedByTimer {
+				// Disarm abandoned timed-out interest bit to prevent idle LT wakeups.
+				_ = PollAtomicAndNot(&pd.interestMask, interestBit)
+				return 1
+			}
+			return 0
+		}
+		NatWaitSlotWait(slot)
+		if LinNatAtomicLoadI64(&pd.closed) != 0 || LinNatAtomicLoadI64(&pd.gen) != startGen {
+			return -1
+		}
+		0
+	}
+}
+
+@NoGC
+@Export("lin_netpoll_unix_unblock")
+pub fun LinNetpollUnixUnblock(pdPtr: *CVoid) {
+	if unsafe (pdPtr as I64 == 0) {
+		return
+	}
+	unsafe {
+		let pd = pdPtr as *NatPollDesc
+		LinNatAtomicStoreI64(&pd.interestMask, 0)
+		LinNatAtomicStoreI64(&pd.closed, 1)
+		for true {
+			let curGen = LinNatAtomicLoadI64(&pd.gen)
+			if LinNatAtomicCasI64(&pd.gen, curGen, curGen + 1) {
+				break
+			}
+		}
+		_ = NatWaitSlotWake(&pd.rdSlot)
+		_ = NatWaitSlotWake(&pd.wrSlot)
+		NatNetpollWake()
+	}
+}
+
+@NoGC
+@Export("lin_netpoll_unix_close")
+pub fun LinNetpollUnixClose(pdPtr: *CVoid) {
+	if unsafe (pdPtr as I64 == 0) {
+		return
+	}
+	unsafe {
+		let pd = pdPtr as *NatPollDesc
+		LinNatAtomicStoreI64(&pd.interestMask, 0)
+		LinNatAtomicStoreI64(&pd.closed, 1)
+		for true {
+			let curGen = LinNatAtomicLoadI64(&pd.gen)
+			if LinNatAtomicCasI64(&pd.gen, curGen, curGen + 1) {
+				break
+			}
+		}
+		RtLock(&gPollDescLock, RANK_NETPOLL_DESC)
+		if pd.inActive != 0 {
+			let prev = pd.prevActive
+			let next = pd.nextActive
+			match prev {
+				.Some(p) => p.nextActive = next
+				.None => gPollDescActive = next
+			}
+			if let .Some(n) = next {
+				n.prevActive = prev
+			}
+			pd.prevActive = .None
+			pd.nextActive = .None
+			pd.inActive = 0
+		}
+		pd.fd = -1
+		// Defer recycling until after any in-flight `NatNetpollPoll` snapshot completes.
+		pd.nextFree = gPollDescPendingFree
+		gPollDescPendingFree = .Some(pd)
+		RtUnlock(&gPollDescLock)
+		_ = NatWaitSlotWake(&pd.rdSlot)
+		_ = NatWaitSlotWake(&pd.wrSlot)
+		NatNetpollWake()
+	}
+}
+
+@NoGC
+fun NatNetpollShutdown() {
+	unsafe {
+		if gPollWakeRd as I64 >= 0 {
+			_ = PollUnixClose(gPollWakeRd)
+			gPollWakeRd = -1 as CInt
+		}
+		if gPollWakeWr as I64 >= 0 {
+			_ = PollUnixClose(gPollWakeWr)
+			gPollWakeWr = -1 as CInt
+		}
+		if let .Some(p) = gPollHeapFds {
+			c_free(p as *CVoid)
+			gPollHeapFds = .None
+		}
+		if let .Some(p) = gPollHeapDescs {
+			c_free(p as *CVoid)
+			gPollHeapDescs = .None
+		}
+		if let .Some(p) = gPollHeapWoken {
+			c_free(p as *CVoid)
+			gPollHeapWoken = .None
+		}
+		gPollHeapCap = 0
+		var cur = gPollDescAll
+		for true {
+			let p = match cur {
+				.Some(node) => node
+				.None => break
+			}
+			let nxt = p.nextAll
+			c_free(p as *CVoid)
+			cur = nxt
+		}
+		gPollDescAll = .None
+		gPollDescActive = .None
+		gPollDescFree = .None
+		gPollDescPendingFree = .None
+		LinNatAtomicStoreI64(&gNetpollWakeState, NETPOLL_WAKE_IDLE)
+		LinNatAtomicStoreI64(&gNetpollActive, 0)
+	}
+}
