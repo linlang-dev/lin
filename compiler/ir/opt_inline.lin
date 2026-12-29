@@ -90,12 +90,7 @@ fun IrIsInlineableLeaf(fn: ^IrFunc, pgoHot: Bool) -> Bool {
 		}
 		_ => return false
 	}
-	let slotToParam: List[I64] = []
-	var si = 0
-	for si < fn.slots.Len() {
-		slotToParam.Push(-1)
-		si += 1
-	}
+	let slotToParam = IrNewI64List(fn.slots.Len(), -1)
 	var pi = 0
 	for pi < fn.params.Len() {
 		let prm = fn.params[pi]
@@ -108,14 +103,8 @@ fun IrIsInlineableLeaf(fn: ^IrFunc, pgoHot: Bool) -> Bool {
 		pi += 1
 	}
 	let nV = fn.vregs.Len()
-	let addrOfParam: List[I64] = []
-	let addrUses: List[I64] = []
-	var vi = 0
-	for vi < nV {
-		addrOfParam.Push(-1)
-		addrUses.Push(0)
-		vi += 1
-	}
+	let addrOfParam = IrNewI64List(nV, -1)
+	let addrUses = IrNewI64List(nV, 0)
 	var externCalls = 0
 	let allowExtern = !fn.name.StartsWith("lin_plat_") && !fn.name.StartsWith("lin_nat_") &&
 		!fn.name.StartsWith("__lin_")
@@ -256,7 +245,7 @@ fun InlineSmallLeafIntoCaller(
 			var didInline = false
 			match inst {
 				.CallDirect(dst, sym, args, rk, rsz) => {
-					if sym != caller.name && leafMap.Has(sym) {
+					if sym != caller.name {
 						let cIdx = leafMap.GetOr(sym, -1)
 						if cIdx >= 0 && cIdx < funcs.Len() {
 							let callee = funcs[cIdx]
@@ -393,16 +382,18 @@ fun RunInlineSmallLeafPass(
 		return
 	}
 	let nWorkers = if n < maxW { n } else { maxW }
-	let nextIdx = box atomic.I64.New(0)
+	let order = IrOrderFuncsDesc(funcs, 0, n)
+	let nextPos = box atomic.I64.New(0)
 	let tasks: List[Task[I64]] = []
 	var w = 0
 	for w < nWorkers {
 		let tk = spawn {
 			for {
-				let fi = nextIdx.FetchAdd(1)
-				if fi >= n {
+				let pos = nextPos.FetchAdd(1)
+				if pos >= n {
 					break
 				}
+				let fi = order[pos]
 				if InlineSmallLeafIntoCaller(funcs[fi], funcs, leafMap, maxCallerVregs, maxTotalVregs) {
 					changedFlags[fi] = true
 				}
@@ -711,6 +702,681 @@ fun IrMarkLoopSpan(inLoop: List[Bool], t: I64, cur: I64, nOrigBlks: I64) {
 	}
 }
 
+fun InlineSmallMultiIntoCaller(
+	caller: ^IrFunc,
+	prog: ^IrProgram,
+	candMap: Map[String, I64],
+	isThinCand: List[Bool],
+	candScore: List[I64],
+	candHasLoop: List[Bool],
+	candHasCall: List[Bool],
+	candPgoHot: List[Bool],
+	pgoProf: Option[^IrPgoProfile],
+	isSpeed: Bool,
+	isSize: Bool,
+	extraThinRound: Bool,
+	allowLoopExtraRound: Bool,
+	round: I64,
+	reportInline: Bool,
+	maxCallerVregs: I64,
+	maxCallerBlks: I64,
+	maxTotalVregs: I64,
+	maxTotalSlots: I64,
+) -> Bool {
+	if !caller.isBodyLowered || caller.isCold || caller.vregs.Len() > maxCallerVregs ||
+			caller.blocks.Len() > maxCallerBlks {
+		return false
+	}
+	// Fast pre-check: skip allocating loop/candidate metadata for callers with zero candidate calls
+	let nOrigBlks = caller.blocks.Len()
+	var hasCandCall = false
+	for pblk in caller.blocks {
+		for pinst in pblk.insts {
+			match pinst {
+				.CallDirect(_, sym, _, _, _) => {
+					if sym != caller.name && candMap.Has(sym) {
+						hasCandCall = true
+						break
+					}
+				}
+				_ => {}
+			}
+		}
+		if hasCandCall {
+			break
+		}
+	}
+	if !hasCandCall {
+		return false
+	}
+	let callerPgoCold = !isSize &&
+		(match pgoProf {
+		.Some(prof) => IrPgoIsColdFunc(prof, caller)
+		.None => false
+	})
+	let isLargeCaller = caller.blocks.Len() > 250 || caller.vregs.Len() > 3500
+	// Mark blocks inside natural loop backedge spans [target..src] so hot loop call sites get dedicated budget
+	var inLoop = IrNewBoolList(nOrigBlks, false)
+	var blkHasCand = IrNewBoolList(nOrigBlks, true)
+	var lbi = 0
+	for lbi < nOrigBlks {
+		match caller.blocks[lbi].term {
+			.Br(t) => IrMarkLoopSpan(inLoop, t, lbi, nOrigBlks)
+			.CondBr(_, tb, eb) => {
+				IrMarkLoopSpan(inLoop, tb, lbi, nOrigBlks)
+				IrMarkLoopSpan(inLoop, eb, lbi, nOrigBlks)
+			}
+			.Switch(_, _, cbs, db) => {
+				for cb in cbs {
+					IrMarkLoopSpan(inLoop, cb, lbi, nOrigBlks)
+				}
+				IrMarkLoopSpan(inLoop, db, lbi, nOrigBlks)
+			}
+			_ => {}
+		}
+		lbi += 1
+	}
+	var callerChanged = false
+	var inlineBudget = if isSize {
+		4
+	} else if isSpeed {
+		if isLargeCaller { 64 } else { 24 }
+	} else {
+		if isLargeCaller { 36 } else { 16 }
+	}
+	var loopBudget = if isSize {
+		0
+	} else if isSpeed {
+		if isLargeCaller { 96 } else { 32 }
+	} else {
+		if isLargeCaller { 64 } else { 24 }
+	}
+	var forcedBudget = if isSize { 16 } else { 64 }
+	let callerPtrSz = IrFuncPtrSize(caller)
+	let nFuncs = prog.funcs.Len()
+	for inlineBudget > 0 || loopBudget > 0 || forcedBudget > 0 {
+		// Pick highest-priority (lowest-score) eligible call site across blocks still marked blkHasCand
+		var bestBi = -1
+		var bestScore = 1000000000
+		var hitIdx = -1
+		var hitDst = -1
+		var hitSym = ""
+		var hitCalleeIdx = -1
+		var hitArgs: List[I64] = []
+		var hitRk: IrValKind = .Void
+		var hitRsz = 0
+		var hitPgoEdge: I64 = 0
+		var scanBi = 0
+		let curNBlks = caller.blocks.Len()
+		for scanBi < curNBlks {
+			if !blkHasCand[scanBi] {
+				scanBi += 1
+				continue
+			}
+			let sblk = caller.blocks[scanBi]
+			let sIsLoop = !isSize && scanBi < inLoop.Len() && inLoop[scanBi]
+			var blkSawEligible = false
+			var ii = 0
+			for ii < sblk.insts.Len() {
+				match sblk.insts[ii] {
+					.CallDirect(dst, sym, args, rk, rsz) => {
+						if sym != caller.name {
+							let cIdx = candMap.GetOr(sym, -1)
+							if cIdx >= 0 && cIdx < nFuncs {
+								let callee = prog.funcs[cIdx]
+								var edgeW: I64 = 0
+								var isHotPgoEdge = false
+								if !isSize {
+									if let .Some(prof) = pgoProf {
+										edgeW = IrPgoEdgeWeight(prof, caller, callee)
+										isHotPgoEdge = edgeW >= prof.hotThreshold || (edgeW > 0 && candPgoHot[cIdx])
+									}
+								}
+								let pgoColdSkip = callerPgoCold && callee.inlineHint <= 0 && callee.blocks.Len() > 1
+								let thinOk = !extraThinRound || callee.inlineHint > 0 || isHotPgoEdge ||
+									isThinCand[cIdx] || (sIsLoop && allowLoopExtraRound)
+								let budgetOk = if callee.inlineHint > 0 || isHotPgoEdge {
+									forcedBudget > 0
+								} else if sIsLoop {
+									loopBudget > 0
+								} else {
+									inlineBudget > 0
+								}
+								let compactOk = !isLargeCaller || callee.inlineHint > 0 || isHotPgoEdge ||
+									(if sIsLoop {
+									callee.blocks.Len() <= 24 && callee.slots.Len() <= 16 && callee.vregs.Len() <= 280
+								} else {
+									callee.blocks.Len() <= 8 && callee.slots.Len() <= 12 && callee.vregs.Len() <= 100
+								})
+								let crossNoGcOk = caller.isNoGC || !callee.isNoGC || callee.inlineHint > 0 ||
+									(!candHasLoop[cIdx] && !candHasCall[cIdx] &&
+									(callee.blocks.Len() == 1 ||
+									(callee.blocks.Len() <= 6 && callee.slots.Len() <= 8 &&
+									callee.vregs.Len() <= 80)))
+								if !pgoColdSkip && thinOk && budgetOk && compactOk &&
+										crossNoGcOk && (!caller.isNoGC || callee.isNoGC) &&
+										args.Len() == callee.params.Len() &&
+										caller.vregs.Len() + callee.vregs.Len() < maxTotalVregs &&
+										caller.slots.Len() + callee.slots.Len() < maxTotalSlots {
+									blkSawEligible = true
+									var siteScore = candScore[cIdx] - (if sIsLoop { 200 } else { 0 })
+									if isHotPgoEdge {
+										let capBonus = if edgeW > 2000 { 2000 } else { edgeW }
+										siteScore -= 4000 + capBonus
+									} else if edgeW > 0 {
+										siteScore -= 500
+									}
+									if siteScore < bestScore {
+										bestScore = siteScore
+										bestBi = scanBi
+										hitIdx = ii
+										hitDst = dst
+										hitSym = sym
+										hitCalleeIdx = cIdx
+										hitArgs = args
+										hitRk = rk
+										hitRsz = rsz
+										hitPgoEdge = edgeW
+									}
+								}
+							}
+						}
+					}
+					_ => {}
+				}
+				ii += 1
+			}
+			if !blkSawEligible {
+				blkHasCand[scanBi] = false
+			}
+			scanBi += 1
+		}
+		if bestBi < 0 || hitIdx < 0 {
+			break
+		}
+		let bi = bestBi
+		let blk = caller.blocks[bi]
+		let isLoopSite = !isSize && bi < inLoop.Len() && inLoop[bi]
+		let callee = prog.funcs[hitCalleeIdx]
+		if reportInline {
+			let pgoTag = if hitPgoEdge > 0 {
+				" pgo_edge=" + hitPgoEdge.ToString()
+			} else {
+				""
+			}
+			Println("[inline] INLINED " + hitSym + " into " + caller.name + " (round=" +
+				round.ToString() + " score=" + bestScore.ToString() + " loop=" +
+				(if isLoopSite { "1" } else { "0" }) + pgoTag + " caller blks=" +
+				caller.blocks.Len().ToString() + " slots=" + caller.slots.Len().ToString() +
+				" vregs=" + caller.vregs.Len().ToString() + ")")
+		}
+
+		// 1. Split caller block at hitIdx into prefix (blk) + continuation (postInsts)
+		let preInsts: List[IrInst] = List[IrInst].WithCapacity(hitIdx + callee.params.Len() * 2 + 2)
+		let postLen = blk.insts.Len() - (hitIdx + 1)
+		let postInsts: List[IrInst] = List[IrInst].WithCapacity(if postLen > 0 { postLen } else { 0 })
+		var k = 0
+		for k < hitIdx {
+			preInsts.Push(blk.insts[k])
+			k += 1
+		}
+		k = hitIdx + 1
+		for k < blk.insts.Len() {
+			postInsts.Push(blk.insts[k])
+			k += 1
+		}
+		let origTerm = blk.term
+		let origTerminated = blk.terminated
+
+		// 2. Clone callee slots into caller.
+		let slotMap: List[I64] = List[I64].WithCapacity(callee.slots.Len())
+		for cs in callee.slots {
+			let nsId = caller.slots.Len()
+			caller.slots.Push(IrSlot{
+				id: nsId
+				name: "__inl_" + nsId.ToString() + "_" + cs.name
+				linType: if cs.isVarParam { "*CVoid" } else { cs.linType }
+				layoutId: if cs.isVarParam { -1 } else { cs.layoutId }
+				size: cs.size
+				align: cs.align
+				isGcRoot: if cs.isVarParam { false } else { cs.isGcRoot }
+				isPinned: cs.isPinned
+				isVarParam: false
+			})
+			slotMap.Push(nsId)
+		}
+
+		// 3. Emit argument stores into cloned param slots at end of prefix block
+		var pi = 0
+		for pi < callee.params.Len() {
+			let cp = callee.params[pi]
+			if cp.slotId >= 0 && cp.slotId < slotMap.Len() && hitArgs[pi] >= 0 {
+				let mappedSid = slotMap[cp.slotId]
+				let ptrSz = if cp.isVar {
+					caller.slots[mappedSid].size
+				} else {
+					callerPtrSz
+				}
+				let aVr = caller.vregs.Len()
+				caller.vregs.Push(IrVReg{
+					id: aVr
+					kind: .Ptr
+					linType: "*CVoid"
+					size: ptrSz
+				})
+				preInsts.Push(IrInst.SlotAddr(aVr, mappedSid))
+				if cp.isVar {
+					preInsts.Push(IrInst.Store(aVr, 0, hitArgs[pi], .Ptr, ptrSz))
+				} else if cp.size > 0 {
+					preInsts.Push(IrInst.Store(aVr, 0, hitArgs[pi], cp.kind, cp.size))
+				}
+			}
+			pi += 1
+		}
+
+		// If callee has multiple Ret terminators and a return value, route through a stack slot so hitDst keeps single-def SSA
+		var retCount = 0
+		for cb in callee.blocks {
+			match cb.term {
+				.Ret(hr, _) => {
+					if hr {
+						retCount += 1
+					}
+				}
+				_ => {}
+			}
+		}
+		var retSlotId = -1
+		var finalPostInsts = postInsts
+		if hitDst >= 0 && hitRsz > 0 && retCount > 1 {
+			let dstVr = caller.vregs[hitDst]
+			let retLayId = match hitRk {
+				.Aggregate(lid) => lid
+				_ => -1
+			}
+			let retIsGc = match hitRk {
+				.Ref => true
+				.Aggregate(lid) => lid >= 0 && lid < prog.layouts.Len() &&
+					(prog.layouts[lid].gcPtrOffsets.Len() > 0 || prog.layouts[lid].traceSym != "")
+				_ => false
+			}
+			retSlotId = caller.slots.Len()
+			caller.slots.Push(IrSlot{
+				id: retSlotId
+				name: "__inl_ret_" + retSlotId.ToString()
+				linType: dstVr.linType
+				layoutId: retLayId
+				size: hitRsz
+				align: if hitRsz >= 8 {
+					8
+				} else if hitRsz >= 4 {
+					4
+				} else if hitRsz >= 2 {
+					2
+				} else {
+					1
+				}
+				isGcRoot: retIsGc
+				isPinned: false
+				isVarParam: false
+			})
+			let loadPost: List[IrInst] = List[IrInst].WithCapacity(postInsts.Len() + 2)
+			let rAddr = caller.vregs.Len()
+			caller.vregs.Push(IrVReg{
+				id: rAddr
+				kind: .Ptr
+				linType: "*CVoid"
+				size: callerPtrSz
+			})
+			loadPost.Push(IrInst.SlotAddr(rAddr, retSlotId))
+			loadPost.Push(IrInst.Load(hitDst, rAddr, 0, hitRk, hitRsz))
+			for pinst in postInsts {
+				loadPost.Push(pinst)
+			}
+			finalPostInsts = loadPost
+		}
+
+		// 4. Clone callee vregs into caller
+		let vMap: List[I64] = List[I64].WithCapacity(callee.vregs.Len())
+		for cv in callee.vregs {
+			let nv = caller.vregs.Len()
+			caller.vregs.Push(IrVReg{
+				id: nv
+				kind: cv.kind
+				linType: cv.linType
+				size: cv.size
+			})
+			vMap.Push(nv)
+		}
+
+		// 5. Insert callee blocks + contBlk IN-PLACE right after bi so loop block ranges [hdr..latch] stay contiguous!
+		let nCalleeBlks = callee.blocks.Len()
+		let delta = nCalleeBlks + 1
+		for eb in caller.blocks {
+			eb.term = match eb.term {
+				.Unset => .Unset
+				.Br(t) => IrTerm.Br(if t > bi { t + delta } else { t })
+				.CondBr(c, tb, fb) => IrTerm.CondBr(
+					c,
+					if tb > bi { tb + delta } else { tb },
+					if fb > bi { fb + delta } else { fb },
+				)
+				.Switch(v, vals, cbs, db) => {
+					let ncbs: List[I64] = List[I64].WithCapacity(cbs.Len())
+					for t in cbs {
+						ncbs.Push(if t > bi { t + delta } else { t })
+					}
+					IrTerm.Switch(v, vals, ncbs, if db > bi { db + delta } else { db })
+				}
+				.Ret(hr, rv) => IrTerm.Ret(hr, rv)
+				.Unreachable => .Unreachable
+			}
+		}
+		let shiftedOrigTerm: IrTerm = match origTerm {
+			.Unset => .Unset
+			.Br(t) => IrTerm.Br(if t > bi { t + delta } else { t })
+			.CondBr(c, tb, fb) => IrTerm.CondBr(
+				c,
+				if tb > bi { tb + delta } else { tb },
+				if fb > bi { fb + delta } else { fb },
+			)
+			.Switch(v, vals, cbs, db) => {
+				let ncbs: List[I64] = List[I64].WithCapacity(cbs.Len())
+				for t in cbs {
+					ncbs.Push(if t > bi { t + delta } else { t })
+				}
+				IrTerm.Switch(v, vals, ncbs, if db > bi { db + delta } else { db })
+			}
+			.Ret(hr, rv) => IrTerm.Ret(hr, rv)
+			.Unreachable => .Unreachable
+		}
+
+		let bMap: List[I64] = List[I64].WithCapacity(nCalleeBlks)
+		let newCalleeBlks: List[^IrBlock] = List[^IrBlock].WithCapacity(nCalleeBlks)
+		var cbi0 = 0
+		for cbi0 < nCalleeBlks {
+			let nbId = bi + 1 + cbi0
+			bMap.Push(nbId)
+			newCalleeBlks.Push(box IrBlock{
+				id: nbId
+				label: "inl_" + nbId.ToString() + "_" + callee.blocks[cbi0].label
+				insts: List[IrInst].WithCapacity(callee.blocks[cbi0].insts.Len() + 2)
+				term: .Unset
+				terminated: false
+			})
+			cbi0 += 1
+		}
+		let contId = bi + 1 + nCalleeBlks
+		let contBlk = box IrBlock{
+			id: contId
+			label: blk.label + "_inl_cont_" + contId.ToString()
+			insts: finalPostInsts
+			term: shiftedOrigTerm
+			terminated: origTerminated
+		}
+
+		// Rebuild caller.blocks, inLoop, and blkHasCand with [0..=bi, newCalleeBlks..., contBlk, (bi+1)..]
+		let newTotalBlks = caller.blocks.Len() + delta
+		let rebuiltBlks: List[^IrBlock] = List[^IrBlock].WithCapacity(newTotalBlks)
+		let rebuiltInLoop: List[Bool] = List[Bool].WithCapacity(newTotalBlks)
+		let rebuiltHasCand: List[Bool] = List[Bool].WithCapacity(newTotalBlks)
+		let biInLoop = bi < inLoop.Len() && inLoop[bi]
+		let calleeHasCall = candHasCall[hitCalleeIdx]
+		var rbi = 0
+		for rbi <= bi {
+			rebuiltBlks.Push(caller.blocks[rbi])
+			rebuiltInLoop.Push(rbi < inLoop.Len() && inLoop[rbi])
+			rebuiltHasCand.Push(if rbi == bi { true } else { blkHasCand[rbi] })
+			rbi += 1
+		}
+		for ncb in newCalleeBlks {
+			rebuiltBlks.Push(ncb)
+			rebuiltInLoop.Push(biInLoop)
+			rebuiltHasCand.Push(calleeHasCall)
+		}
+		rebuiltBlks.Push(contBlk)
+		rebuiltInLoop.Push(biInLoop)
+		rebuiltHasCand.Push(true)
+		rbi = bi + 1
+		for rbi < caller.blocks.Len() {
+			let ob = caller.blocks[rbi]
+			ob.id = rbi + delta
+			rebuiltBlks.Push(ob)
+			rebuiltInLoop.Push(rbi < inLoop.Len() && inLoop[rbi])
+			rebuiltHasCand.Push(blkHasCand[rbi])
+			rbi += 1
+		}
+		caller.blocks = rebuiltBlks
+		inLoop = rebuiltInLoop
+		blkHasCand = rebuiltHasCand
+
+		blk.insts = preInsts
+		blk.term = IrTerm.Br(bMap[0])
+		blk.terminated = true
+
+		// 6. Remap callee block instructions and terminators
+		var cbi = 0
+		for cbi < callee.blocks.Len() {
+			let srcBlk = callee.blocks[cbi]
+			let dstBlk = caller.blocks[bMap[cbi]]
+			for ci in srcBlk.insts {
+				match ci {
+					.Safepoint(arg) => {
+						if arg == 0 && (caller.isNoGC || callee.isNoGC) {
+							continue
+						}
+					}
+					_ => {}
+				}
+				dstBlk.insts.Push(IrRemapInlinedInst(ci, vMap, slotMap))
+			}
+			dstBlk.term = match srcBlk.term {
+				.Unset => .Unset
+				.Br(t) => IrTerm.Br(bMap[t])
+				.CondBr(c, tb, eb) => IrTerm.CondBr(
+					if c >= 0 && c < vMap.Len() { vMap[c] } else { c },
+					bMap[tb],
+					bMap[eb],
+				)
+				.Switch(v, vals, cbs, db) => {
+					let ncbs: List[I64] = List[I64].WithCapacity(cbs.Len())
+					for t in cbs {
+						ncbs.Push(bMap[t])
+					}
+					IrTerm.Switch(if v >= 0 && v < vMap.Len() { vMap[v] } else { v }, vals, ncbs, bMap[db])
+				}
+				.Ret(hasRet, retVr) => {
+					if hasRet && hitDst >= 0 && retVr >= 0 && retVr < vMap.Len() {
+						if retSlotId >= 0 {
+							let rsAddr = caller.vregs.Len()
+							caller.vregs.Push(IrVReg{
+								id: rsAddr
+								kind: .Ptr
+								linType: "*CVoid"
+								size: callerPtrSz
+							})
+							dstBlk.insts.Push(IrInst.SlotAddr(rsAddr, retSlotId))
+							dstBlk.insts.Push(IrInst.Store(rsAddr, 0, vMap[retVr], hitRk, hitRsz))
+						} else {
+							dstBlk.insts.Push(IrInst.Move(hitDst, vMap[retVr], hitRk, hitRsz))
+						}
+					}
+					IrTerm.Br(contId)
+				}
+				.Unreachable => .Unreachable
+			}
+			dstBlk.terminated = srcBlk.terminated
+			cbi += 1
+		}
+
+		callerChanged = true
+		if callee.inlineHint > 0 || hitPgoEdge > 0 {
+			forcedBudget -= 1
+		} else if isLoopSite {
+			loopBudget -= 1
+		} else {
+			inlineBudget -= 1
+		}
+	}
+	callerChanged
+}
+
+@When(!BuildTarget.HAS_THREADS)
+fun RunInlineMultiSegment(
+	prog: ^IrProgram,
+	segStart: I64,
+	segEnd: I64,
+	candMap: Map[String, I64],
+	isThinCand: List[Bool],
+	candScore: List[I64],
+	candHasLoop: List[Bool],
+	candHasCall: List[Bool],
+	candPgoHot: List[Bool],
+	pgoProf: Option[^IrPgoProfile],
+	isSpeed: Bool,
+	isSize: Bool,
+	extraThinRound: Bool,
+	allowLoopExtraRound: Bool,
+	round: I64,
+	reportInline: Bool,
+	maxCallerVregs: I64,
+	maxCallerBlks: I64,
+	maxTotalVregs: I64,
+	maxTotalSlots: I64,
+	changedFlags: List[Bool],
+) {
+	var fi = segStart
+	for fi < segEnd {
+		if InlineSmallMultiIntoCaller(
+				prog.funcs[fi],
+				prog,
+				candMap,
+				isThinCand,
+				candScore,
+				candHasLoop,
+				candHasCall,
+				candPgoHot,
+				pgoProf,
+				isSpeed,
+				isSize,
+				extraThinRound,
+				allowLoopExtraRound,
+				round,
+				reportInline,
+				maxCallerVregs,
+				maxCallerBlks,
+				maxTotalVregs,
+				maxTotalSlots,
+			) {
+			changedFlags[fi] = true
+		}
+		fi += 1
+	}
+}
+
+@When(BuildTarget.HAS_THREADS)
+fun RunInlineMultiSegment(
+	prog: ^IrProgram,
+	segStart: I64,
+	segEnd: I64,
+	candMap: Map[String, I64],
+	isThinCand: List[Bool],
+	candScore: List[I64],
+	candHasLoop: List[Bool],
+	candHasCall: List[Bool],
+	candPgoHot: List[Bool],
+	pgoProf: Option[^IrPgoProfile],
+	isSpeed: Bool,
+	isSize: Bool,
+	extraThinRound: Bool,
+	allowLoopExtraRound: Bool,
+	round: I64,
+	reportInline: Bool,
+	maxCallerVregs: I64,
+	maxCallerBlks: I64,
+	maxTotalVregs: I64,
+	maxTotalSlots: I64,
+	changedFlags: List[Bool],
+) {
+	let n = segEnd - segStart
+	let maxW = sem.InnerWorkerLimit()
+	if reportInline || maxW <= 1 || n < 16 {
+		var fi = segStart
+		for fi < segEnd {
+			if InlineSmallMultiIntoCaller(
+					prog.funcs[fi],
+					prog,
+					candMap,
+					isThinCand,
+					candScore,
+					candHasLoop,
+					candHasCall,
+					candPgoHot,
+					pgoProf,
+					isSpeed,
+					isSize,
+					extraThinRound,
+					allowLoopExtraRound,
+					round,
+					reportInline,
+					maxCallerVregs,
+					maxCallerBlks,
+					maxTotalVregs,
+					maxTotalSlots,
+				) {
+				changedFlags[fi] = true
+			}
+			fi += 1
+		}
+		return
+	}
+	let nWorkers = if n < maxW { n } else { maxW }
+	let order = IrOrderFuncsDesc(prog.funcs, segStart, segEnd)
+	let nextPos = box atomic.I64.New(0)
+	let tasks: List[Task[I64]] = []
+	var w = 0
+	for w < nWorkers {
+		let tk = spawn {
+			for {
+				let pos = nextPos.FetchAdd(1)
+				if pos >= n {
+					break
+				}
+				let fi = order[pos]
+				if InlineSmallMultiIntoCaller(
+						prog.funcs[fi],
+						prog,
+						candMap,
+						isThinCand,
+						candScore,
+						candHasLoop,
+						candHasCall,
+						candPgoHot,
+						pgoProf,
+						isSpeed,
+						isSize,
+						extraThinRound,
+						allowLoopExtraRound,
+						round,
+						false,
+						maxCallerVregs,
+						maxCallerBlks,
+						maxTotalVregs,
+						maxTotalSlots,
+					) {
+					changedFlags[fi] = true
+				}
+			}
+			0
+		}
+		tasks.Push(tk)
+		w += 1
+	}
+	for tk in tasks {
+		_ = tk.Join()
+	}
+}
+
 fun InlineSmallMultiBlockFuncs(prog: ^IrProgram, optMode: IrOptMode) -> Bool {
 	let isSpeed = match optMode {
 		.Speed => true
@@ -727,6 +1393,8 @@ fun InlineSmallMultiBlockFuncs(prog: ^IrProgram, optMode: IrOptMode) -> Bool {
 	var anyInlinedAll = false
 	var round = 0
 	let timing = prog.session.IsTimings() && prog.funcs.Len() > 200
+	let allowSimd32 = prog.targetArch == "x86_64" && (prog.session.CpuBaselineForArch("x86_64") & 0xFFu64) == 0xFFu64
+	let allowLoadCse = !prog.session.raceDetect
 	let zeroGc = runtime.GcStats{
 		liveBytes: 0
 		liveCount: 0
@@ -746,15 +1414,16 @@ fun InlineSmallMultiBlockFuncs(prog: ^IrProgram, optMode: IrOptMode) -> Bool {
 		}
 		let extraThinRound = round >= baseRounds
 		let allowLoopExtraRound = !isSize && round == baseRounds
+		let nFuncs = prog.funcs.Len()
 		let candMap: Map[String, I64] = [:]
-		let isThinCand: List[Bool] = []
-		let candScore: List[I64] = []
-		let candHasLoop: List[Bool] = []
-		let candHasCall: List[Bool] = []
-		let candPgoHot: List[Bool] = []
-		let candPgoCold: List[Bool] = []
+		let isThinCand = IrNewBoolList(nFuncs, false)
+		let candScore = IrNewI64List(nFuncs, 100000)
+		let candHasLoop = IrNewBoolList(nFuncs, false)
+		let candHasCall = IrNewBoolList(nFuncs, false)
+		let candPgoHot = IrNewBoolList(nFuncs, false)
+		let candPgoCold = IrNewBoolList(nFuncs, false)
 		var fi = 0
-		for fi < prog.funcs.Len() {
+		for fi < nFuncs {
 			let f = prog.funcs[fi]
 			let fPgoHot = !isSize &&
 				(match pgoProf {
@@ -766,13 +1435,12 @@ fun InlineSmallMultiBlockFuncs(prog: ^IrProgram, optMode: IrOptMode) -> Bool {
 				.Some(prof) => IrPgoIsColdFunc(prof, f)
 				.None => false
 			})
-			var thin = false
-			var score = 100000
-			var hasCall = false
-			var hasLoop = false
+			candPgoHot[fi] = fPgoHot
+			candPgoCold[fi] = fPgoCold
 			if IrIsInlineableSmall(f, isSpeed, fPgoHot) {
 				var ti = 0
-				hasLoop = IrFuncHasLoop(f)
+				let hasLoop = IrFuncHasLoop(f)
+				var hasCall = false
 				for b in f.blocks {
 					ti += b.insts.Len()
 					if !hasCall {
@@ -788,30 +1456,20 @@ fun InlineSmallMultiBlockFuncs(prog: ^IrProgram, optMode: IrOptMode) -> Bool {
 						}
 					}
 				}
-				thin = f.inlineHint > 0 || fPgoHot || (f.blocks.Len() <= 2 && f.slots.Len() <= 4 && ti <= 16)
+				candHasLoop[fi] = hasLoop
+				candHasCall[fi] = hasCall
+				let thin = f.inlineHint > 0 || fPgoHot || (f.blocks.Len() <= 2 && f.slots.Len() <= 4 && ti <= 16)
 				if extraThinRound && !allowLoopExtraRound && !thin {
-					isThinCand.Push(false)
-					candScore.Push(score)
-					candHasLoop.Push(hasLoop)
-					candHasCall.Push(hasCall)
-					candPgoHot.Push(fPgoHot)
-					candPgoCold.Push(fPgoCold)
 					fi += 1
 					continue
 				} else if isSize && f.inlineHint <= 0 {
 					if f.blocks.Len() > 1 || f.slots.Len() > 2 || ti > 12 {
-						isThinCand.Push(false)
-						candScore.Push(score)
-						candHasLoop.Push(hasLoop)
-						candHasCall.Push(hasCall)
-						candPgoHot.Push(fPgoHot)
-						candPgoCold.Push(fPgoCold)
 						fi += 1
 						continue
 					}
 				}
 				// Lower score = higher inline priority: @Inline first, then PGO-hot, then small pure functions
-				score = (if hasCall { 1000 } else { 0 }) + f.blocks.Len() * 16 + f.slots.Len() * 8 + f.vregs.Len()
+				var score = (if hasCall { 1000 } else { 0 }) + f.blocks.Len() * 16 + f.slots.Len() * 8 + f.vregs.Len()
 				if f.inlineHint > 0 {
 					score -= 10000
 				} else if fPgoHot {
@@ -819,537 +1477,128 @@ fun InlineSmallMultiBlockFuncs(prog: ^IrProgram, optMode: IrOptMode) -> Bool {
 				} else if fPgoCold {
 					score += 2000
 				}
+				isThinCand[fi] = thin
+				candScore[fi] = score
 				candMap.Set(f.name, fi)
 			}
-			isThinCand.Push(thin)
-			candScore.Push(score)
-			candHasLoop.Push(hasLoop)
-			candHasCall.Push(hasCall)
-			candPgoHot.Push(fPgoHot)
-			candPgoCold.Push(fPgoCold)
 			fi += 1
 		}
 		if candMap.Len() == 0 {
 			return anyInlinedAll
 		}
 
+		// Identify the tiny set of candMap functions that themselves call another candMap function.
+		// All callers strictly between two mutable-cand indices read identical immutable callee bodies
+		// and can therefore execute in parallel while preserving 100% bit-for-bit identical IR.
+		let mutableCands: List[I64] = []
+		fi = 0
+		for fi < nFuncs {
+			if candHasCall[fi] {
+				let f = prog.funcs[fi]
+				if candMap.Has(f.name) {
+					var callsCand = false
+					for b in f.blocks {
+						for inst in b.insts {
+							match inst {
+								.CallDirect(_, sym, _, _, _) => {
+									if sym != f.name && candMap.Has(sym) {
+										callsCand = true
+										break
+									}
+								}
+								_ => {}
+							}
+						}
+						if callsCand {
+							break
+						}
+					}
+					if callsCand {
+						mutableCands.Push(fi)
+					}
+				}
+			}
+			fi += 1
+		}
+
 		var anyInlined = false
-		let changed: List[^IrFunc] = []
+		let changedFlags = IrNewBoolList(nFuncs, false)
 		let maxCallerVregs = if isSpeed { 18000 } else { 14000 }
 		let maxCallerBlks = if isSpeed { 2400 } else { 1800 }
 		let maxTotalVregs = if isSpeed { 20000 } else { 16000 }
 		let maxTotalSlots = if isSpeed { 480 } else { 320 }
-		for caller in prog.funcs {
-			if !caller.isBodyLowered || caller.isCold || caller.vregs.Len() > maxCallerVregs ||
-					caller.blocks.Len() > maxCallerBlks {
-				continue
-			}
-			// Fast pre-check: skip allocating loop metadata for callers with zero candidate calls
-			var hasCandCall = false
-			for pblk in caller.blocks {
-				for pinst in pblk.insts {
-					match pinst {
-						.CallDirect(_, sym, _, _, _) => {
-							if sym != caller.name && candMap.Has(sym) {
-								hasCandCall = true
-								break
-							}
-						}
-						_ => {}
-					}
-				}
-				if hasCandCall {
-					break
-				}
-			}
-			if !hasCandCall {
-				continue
-			}
-			let callerPgoCold = !isSize &&
-				(match pgoProf {
-				.Some(prof) => IrPgoIsColdFunc(prof, caller)
-				.None => false
-			})
-			let isLargeCaller = caller.blocks.Len() > 250 || caller.vregs.Len() > 3500
-			// Mark blocks inside natural loop backedge spans [target..src] so hot loop call sites get dedicated budget
-			let nOrigBlks = caller.blocks.Len()
-			var inLoop: List[Bool] = List[Bool].WithCapacity(nOrigBlks)
-			var lbi = 0
-			for lbi < nOrigBlks {
-				inLoop.Push(false)
-				lbi += 1
-			}
-			lbi = 0
-			for lbi < nOrigBlks {
-				match caller.blocks[lbi].term {
-					.Br(t) => IrMarkLoopSpan(inLoop, t, lbi, nOrigBlks)
-					.CondBr(_, tb, eb) => {
-						IrMarkLoopSpan(inLoop, tb, lbi, nOrigBlks)
-						IrMarkLoopSpan(inLoop, eb, lbi, nOrigBlks)
-					}
-					.Switch(_, _, cbs, db) => {
-						for cb in cbs {
-							IrMarkLoopSpan(inLoop, cb, lbi, nOrigBlks)
-						}
-						IrMarkLoopSpan(inLoop, db, lbi, nOrigBlks)
-					}
-					_ => {}
-				}
-				lbi += 1
-			}
-			var callerChanged = false
-			var inlineBudget = if isSize {
-				4
-			} else if isSpeed {
-				if isLargeCaller { 64 } else { 24 }
+		var segStart = 0
+		var mi = 0
+		for mi <= mutableCands.Len() {
+			let segEnd = if mi < mutableCands.Len() {
+				mutableCands[mi]
 			} else {
-				if isLargeCaller { 36 } else { 16 }
+				nFuncs
 			}
-			var loopBudget = if isSize {
-				0
-			} else if isSpeed {
-				if isLargeCaller { 96 } else { 32 }
-			} else {
-				if isLargeCaller { 64 } else { 24 }
+			if segEnd > segStart {
+				RunInlineMultiSegment(
+					prog,
+					segStart,
+					segEnd,
+					candMap,
+					isThinCand,
+					candScore,
+					candHasLoop,
+					candHasCall,
+					candPgoHot,
+					pgoProf,
+					isSpeed,
+					isSize,
+					extraThinRound,
+					allowLoopExtraRound,
+					round,
+					reportInline,
+					maxCallerVregs,
+					maxCallerBlks,
+					maxTotalVregs,
+					maxTotalSlots,
+					changedFlags,
+				)
 			}
-			var forcedBudget = if isSize { 16 } else { 64 }
-			for inlineBudget > 0 || loopBudget > 0 || forcedBudget > 0 {
-				// Pick highest-priority (lowest-score) eligible call site across all blocks so small pure helpers
-				// are never starved by earlier large/FFI calls.
-				var bestBi = -1
-				var bestScore = 1000000000
-				var hitIdx = -1
-				var hitDst = -1
-				var hitSym = ""
-				var hitArgs: List[I64] = []
-				var hitRk: IrValKind = .Void
-				var hitRsz = 0
-				var hitPgoEdge: I64 = 0
-				var scanBi = 0
-				for scanBi < caller.blocks.Len() {
-					let sblk = caller.blocks[scanBi]
-					let sIsLoop = !isSize && scanBi < inLoop.Len() && inLoop[scanBi]
-					var ii = 0
-					for ii < sblk.insts.Len() {
-						match sblk.insts[ii] {
-							.CallDirect(dst, sym, args, rk, rsz) => {
-								if sym != caller.name && candMap.Has(sym) {
-									let cIdx = candMap.GetOr(sym, -1)
-									if cIdx >= 0 && cIdx < prog.funcs.Len() {
-										let callee = prog.funcs[cIdx]
-										var edgeW: I64 = 0
-										var isHotPgoEdge = false
-										if !isSize {
-											if let .Some(prof) = pgoProf {
-												edgeW = IrPgoEdgeWeight(prof, caller, callee)
-												isHotPgoEdge = edgeW >= prof.hotThreshold || (edgeW > 0 && candPgoHot[cIdx])
-											}
-										}
-										// Under PGO, skip expanding non-@Inline multi-block callees into known-cold callers
-										let pgoColdSkip = callerPgoCold && callee.inlineHint <= 0 &&
-											callee.blocks.Len() > 1
-										let thinOk = !extraThinRound || callee.inlineHint > 0 ||
-											isHotPgoEdge || isThinCand[cIdx] ||
-											(sIsLoop && allowLoopExtraRound)
-										let budgetOk = if callee.inlineHint > 0 || isHotPgoEdge {
-											forcedBudget > 0
-										} else if sIsLoop {
-											loopBudget > 0
-										} else {
-											inlineBudget > 0
-										}
-										let compactOk = !isLargeCaller || callee.inlineHint > 0 ||
-											isHotPgoEdge ||
-											(if sIsLoop {
-											callee.blocks.Len() <= 24 &&
-												callee.slots.Len() <= 16 &&
-												callee.vregs.Len() <= 280
-										} else {
-											callee.blocks.Len() <= 8 &&
-												callee.slots.Len() <= 12 &&
-												callee.vregs.Len() <= 100
-										})
-										// Inlining a @NoGC callee with a loop or multi-block runtime-scale body into a
-										// non-@NoGC caller strips `fn.isNoGC` from that code, forcing .Ref register
-										// spills on ARM64/RV64/LA64 and disabling @NoGC LICM hoisting (#140).
-										// Only allow loop-free single-block pure leaves or normal-sized non-loop
-										// helpers across the non-@NoGC -> @NoGC boundary unless explicitly @Inline.
-										let crossNoGcOk = caller.isNoGC || !callee.isNoGC ||
-											callee.inlineHint > 0 ||
-											(!candHasLoop[cIdx] && !candHasCall[cIdx] &&
-											(callee.blocks.Len() == 1 ||
-											(callee.blocks.Len() <= 6 && callee.slots.Len() <= 8 &&
-											callee.vregs.Len() <= 80)))
-										if !pgoColdSkip && thinOk && budgetOk && compactOk &&
-												crossNoGcOk && (!caller.isNoGC || callee.isNoGC) &&
-												args.Len() == callee.params.Len() &&
-												caller.vregs.Len() + callee.vregs.Len() < maxTotalVregs &&
-												caller.slots.Len() + callee.slots.Len() < maxTotalSlots {
-											var siteScore = candScore[cIdx] - (if sIsLoop { 200 } else { 0 })
-											if isHotPgoEdge {
-												let capBonus = if edgeW > 2000 { 2000 } else { edgeW }
-												siteScore -= 4000 + capBonus
-											} else if edgeW > 0 {
-												siteScore -= 500
-											}
-											if siteScore < bestScore {
-												bestScore = siteScore
-												bestBi = scanBi
-												hitIdx = ii
-												hitDst = dst
-												hitSym = sym
-												hitArgs = args
-												hitRk = rk
-												hitRsz = rsz
-												hitPgoEdge = edgeW
-											}
-										}
-									}
-								}
-							}
-							_ => {}
-						}
-						ii += 1
-					}
-					scanBi += 1
+			if mi < mutableCands.Len() {
+				let mIdx = mutableCands[mi]
+				let mCaller = prog.funcs[mIdx]
+				if InlineSmallMultiIntoCaller(
+						mCaller,
+						prog,
+						candMap,
+						isThinCand,
+						candScore,
+						candHasLoop,
+						candHasCall,
+						candPgoHot,
+						pgoProf,
+						isSpeed,
+						isSize,
+						extraThinRound,
+						allowLoopExtraRound,
+						round,
+						reportInline,
+						maxCallerVregs,
+						maxCallerBlks,
+						maxTotalVregs,
+						maxTotalSlots,
+					) {
+					anyInlined = true
+					OptimizeIrFunc(mCaller, allowSimd32, allowLoadCse, .None)
 				}
-				if bestBi < 0 || hitIdx < 0 {
-					break
-				}
-				let bi = bestBi
-				let blk = caller.blocks[bi]
-				let isLoopSite = !isSize && bi < inLoop.Len() && inLoop[bi]
-				let callee = prog.funcs[candMap.GetOr(hitSym, 0)]
-				if reportInline {
-					let pgoTag = if hitPgoEdge > 0 {
-						" pgo_edge=" + hitPgoEdge.ToString()
-					} else {
-						""
-					}
-					Println("[inline] INLINED " + hitSym + " into " + caller.name + " (round=" +
-						round.ToString() + " score=" + bestScore.ToString() + " loop=" +
-						(if isLoopSite { "1" } else { "0" }) + pgoTag + " caller blks=" +
-						caller.blocks.Len().ToString() + " slots=" + caller.slots.Len().ToString() +
-						" vregs=" + caller.vregs.Len().ToString() + ")")
-				}
-
-				// 1. Split caller block at hitIdx into prefix (blk) + continuation (postInsts)
-				let preInsts: List[IrInst] = []
-				let postInsts: List[IrInst] = []
-				var k = 0
-				for k < hitIdx {
-					preInsts.Push(blk.insts[k])
-					k += 1
-				}
-				k = hitIdx + 1
-				for k < blk.insts.Len() {
-					postInsts.Push(blk.insts[k])
-					k += 1
-				}
-				let origTerm = blk.term
-				let origTerminated = blk.terminated
-
-				// 2. Clone callee slots into caller.
-				// Once inlined, a callee's `var` param slot is just a local pointer slot initialized
-				// once by `preInsts` — clearing `isVarParam` (and normalizing its type/layout to `*CVoid`)
-				// lets PromoteScalarSlots, load-forwarding, and dead-slot compaction eliminate it (#140).
-				let slotMap: List[I64] = []
-				for cs in callee.slots {
-					let nsId = caller.slots.Len()
-					caller.slots.Push(IrSlot{
-						id: nsId
-						name: "__inl_" + nsId.ToString() + "_" + cs.name
-						linType: if cs.isVarParam { "*CVoid" } else { cs.linType }
-						layoutId: if cs.isVarParam { -1 } else { cs.layoutId }
-						size: cs.size
-						align: cs.align
-						isGcRoot: if cs.isVarParam { false } else { cs.isGcRoot }
-						isPinned: cs.isPinned
-						isVarParam: false
-					})
-					slotMap.Push(nsId)
-				}
-
-				// 3. Emit argument stores into cloned param slots at end of prefix block
-				let callerPtrSz = IrFuncPtrSize(caller)
-				var pi = 0
-				for pi < callee.params.Len() {
-					let cp = callee.params[pi]
-					if cp.slotId >= 0 && cp.slotId < slotMap.Len() && hitArgs[pi] >= 0 {
-						let mappedSid = slotMap[cp.slotId]
-						let ptrSz = if cp.isVar {
-							caller.slots[mappedSid].size
-						} else {
-							callerPtrSz
-						}
-						let aVr = caller.vregs.Len()
-						caller.vregs.Push(IrVReg{
-							id: aVr
-							kind: .Ptr
-							linType: "*CVoid"
-							size: ptrSz
-						})
-						preInsts.Push(IrInst.SlotAddr(aVr, mappedSid))
-						if cp.isVar {
-							preInsts.Push(IrInst.Store(aVr, 0, hitArgs[pi], .Ptr, ptrSz))
-						} else if cp.size > 0 {
-							preInsts.Push(IrInst.Store(aVr, 0, hitArgs[pi], cp.kind, cp.size))
-						}
-					}
-					pi += 1
-				}
-
-				// If callee has multiple Ret terminators and a return value, route through a stack slot so hitDst keeps single-def SSA
-				var retCount = 0
-				for cb in callee.blocks {
-					match cb.term {
-						.Ret(hr, _) => {
-							if hr {
-								retCount += 1
-							}
-						}
-						_ => {}
-					}
-				}
-				var retSlotId = -1
-				var finalPostInsts = postInsts
-				if hitDst >= 0 && hitRsz > 0 && retCount > 1 {
-					let dstVr = caller.vregs[hitDst]
-					let retLayId = match hitRk {
-						.Aggregate(lid) => lid
-						_ => -1
-					}
-					let retIsGc = match hitRk {
-						.Ref => true
-						.Aggregate(lid) => lid >= 0 && lid < prog.layouts.Len() &&
-							(prog.layouts[lid].gcPtrOffsets.Len() > 0 || prog.layouts[lid].traceSym != "")
-						_ => false
-					}
-					retSlotId = caller.slots.Len()
-					caller.slots.Push(IrSlot{
-						id: retSlotId
-						name: "__inl_ret_" + retSlotId.ToString()
-						linType: dstVr.linType
-						layoutId: retLayId
-						size: hitRsz
-						align: if hitRsz >= 8 {
-							8
-						} else if hitRsz >= 4 {
-							4
-						} else if hitRsz >= 2 {
-							2
-						} else {
-							1
-						}
-						isGcRoot: retIsGc
-						isPinned: false
-						isVarParam: false
-					})
-					let loadPost: List[IrInst] = []
-					let rAddr = caller.vregs.Len()
-					caller.vregs.Push(IrVReg{
-						id: rAddr
-						kind: .Ptr
-						linType: "*CVoid"
-						size: callerPtrSz
-					})
-					loadPost.Push(IrInst.SlotAddr(rAddr, retSlotId))
-					loadPost.Push(IrInst.Load(hitDst, rAddr, 0, hitRk, hitRsz))
-					for pinst in postInsts {
-						loadPost.Push(pinst)
-					}
-					finalPostInsts = loadPost
-				}
-
-				// 4. Clone callee vregs into caller
-				let vMap: List[I64] = []
-				for cv in callee.vregs {
-					let nv = caller.vregs.Len()
-					caller.vregs.Push(IrVReg{
-						id: nv
-						kind: cv.kind
-						linType: cv.linType
-						size: cv.size
-					})
-					vMap.Push(nv)
-				}
-
-				// 5. Insert callee blocks + contBlk IN-PLACE right after bi so loop block ranges [hdr..latch] stay contiguous!
-				let nCalleeBlks = callee.blocks.Len()
-				let delta = nCalleeBlks + 1
-				// Shift all existing terminator targets > bi by +delta
-				for eb in caller.blocks {
-					eb.term = match eb.term {
-						.Unset => .Unset
-						.Br(t) => IrTerm.Br(if t > bi { t + delta } else { t })
-						.CondBr(c, tb, fb) => IrTerm.CondBr(
-							c,
-							if tb > bi { tb + delta } else { tb },
-							if fb > bi { fb + delta } else { fb },
-						)
-						.Switch(v, vals, cbs, db) => {
-							let ncbs: List[I64] = []
-							for t in cbs {
-								ncbs.Push(if t > bi { t + delta } else { t })
-							}
-							IrTerm.Switch(v, vals, ncbs, if db > bi { db + delta } else { db })
-						}
-						.Ret(hr, rv) => IrTerm.Ret(hr, rv)
-						.Unreachable => .Unreachable
-					}
-				}
-				let shiftedOrigTerm: IrTerm = match origTerm {
-					.Unset => .Unset
-					.Br(t) => IrTerm.Br(if t > bi { t + delta } else { t })
-					.CondBr(c, tb, fb) => IrTerm.CondBr(
-						c,
-						if tb > bi { tb + delta } else { tb },
-						if fb > bi { fb + delta } else { fb },
-					)
-					.Switch(v, vals, cbs, db) => {
-						let ncbs: List[I64] = []
-						for t in cbs {
-							ncbs.Push(if t > bi { t + delta } else { t })
-						}
-						IrTerm.Switch(v, vals, ncbs, if db > bi { db + delta } else { db })
-					}
-					.Ret(hr, rv) => IrTerm.Ret(hr, rv)
-					.Unreachable => .Unreachable
-				}
-
-				let bMap: List[I64] = []
-				let newCalleeBlks: List[^IrBlock] = []
-				var cbi0 = 0
-				for cbi0 < nCalleeBlks {
-					let nbId = bi + 1 + cbi0
-					bMap.Push(nbId)
-					newCalleeBlks.Push(box IrBlock{
-						id: nbId
-						label: "inl_" + nbId.ToString() + "_" + callee.blocks[cbi0].label
-						insts: []
-						term: .Unset
-						terminated: false
-					})
-					cbi0 += 1
-				}
-				let contId = bi + 1 + nCalleeBlks
-				let contBlk = box IrBlock{
-					id: contId
-					label: blk.label + "_inl_cont_" + contId.ToString()
-					insts: finalPostInsts
-					term: shiftedOrigTerm
-					terminated: origTerminated
-				}
-
-				// Rebuild caller.blocks (and inLoop) with [0..=bi, newCalleeBlks..., contBlk, (bi+1)..]
-				let rebuiltBlks: List[^IrBlock] = []
-				let rebuiltInLoop: List[Bool] = []
-				let biInLoop = bi < inLoop.Len() && inLoop[bi]
-				var rbi = 0
-				for rbi <= bi {
-					rebuiltBlks.Push(caller.blocks[rbi])
-					rebuiltInLoop.Push(rbi < inLoop.Len() && inLoop[rbi])
-					rbi += 1
-				}
-				for ncb in newCalleeBlks {
-					rebuiltBlks.Push(ncb)
-					rebuiltInLoop.Push(biInLoop)
-				}
-				rebuiltBlks.Push(contBlk)
-				rebuiltInLoop.Push(biInLoop)
-				rbi = bi + 1
-				for rbi < caller.blocks.Len() {
-					let ob = caller.blocks[rbi]
-					ob.id = rbi + delta
-					rebuiltBlks.Push(ob)
-					rebuiltInLoop.Push(rbi < inLoop.Len() && inLoop[rbi])
-					rbi += 1
-				}
-				caller.blocks = rebuiltBlks
-				inLoop = rebuiltInLoop
-
-				blk.insts = preInsts
-				blk.term = IrTerm.Br(bMap[0])
-				blk.terminated = true
-
-				// 6. Remap callee block instructions and terminators
-				var cbi = 0
-				for cbi < callee.blocks.Len() {
-					let srcBlk = callee.blocks[cbi]
-					let dstBlk = caller.blocks[bMap[cbi]]
-					for ci in srcBlk.insts {
-						match ci {
-							.Safepoint(arg) => {
-								if arg == 0 && (caller.isNoGC || callee.isNoGC) {
-									continue
-								}
-							}
-							_ => {}
-						}
-						dstBlk.insts.Push(IrRemapInlinedInst(ci, vMap, slotMap))
-					}
-					dstBlk.term = match srcBlk.term {
-						.Unset => .Unset
-						.Br(t) => IrTerm.Br(bMap[t])
-						.CondBr(c, tb, eb) => IrTerm.CondBr(
-							if c >= 0 && c < vMap.Len() { vMap[c] } else { c },
-							bMap[tb],
-							bMap[eb],
-						)
-						.Switch(v, vals, cbs, db) => {
-							let ncbs: List[I64] = []
-							for t in cbs {
-								ncbs.Push(bMap[t])
-							}
-							IrTerm.Switch(if v >= 0 && v < vMap.Len() { vMap[v] } else { v }, vals, ncbs, bMap[db])
-						}
-						.Ret(hasRet, retVr) => {
-							if hasRet && hitDst >= 0 && retVr >= 0 && retVr < vMap.Len() {
-								if retSlotId >= 0 {
-									let rsAddr = caller.vregs.Len()
-									caller.vregs.Push(IrVReg{
-										id: rsAddr
-										kind: .Ptr
-										linType: "*CVoid"
-										size: callerPtrSz
-									})
-									dstBlk.insts.Push(IrInst.SlotAddr(rsAddr, retSlotId))
-									dstBlk.insts.Push(IrInst.Store(rsAddr, 0, vMap[retVr], hitRk, hitRsz))
-								} else {
-									dstBlk.insts.Push(IrInst.Move(hitDst, vMap[retVr], hitRk, hitRsz))
-								}
-							}
-							IrTerm.Br(contId)
-						}
-						.Unreachable => .Unreachable
-					}
-					dstBlk.terminated = srcBlk.terminated
-					cbi += 1
-				}
-
-				callerChanged = true
+				segStart = mIdx + 1
+			}
+			mi += 1
+		}
+		let changed: List[^IrFunc] = []
+		fi = 0
+		for fi < nFuncs {
+			if changedFlags[fi] {
 				anyInlined = true
-				if callee.inlineHint > 0 || hitPgoEdge > 0 {
-					forcedBudget -= 1
-				} else if isLoopSite {
-					loopBudget -= 1
-				} else {
-					inlineBudget -= 1
-				}
+				changed.Push(prog.funcs[fi])
 			}
-			if callerChanged {
-				// A later caller can still read this body through candMap. Preserve that order.
-				if candMap.Has(caller.name) {
-					OptimizeIrFunc(
-						caller,
-						prog.targetArch == "x86_64" && (prog.session.CpuBaselineForArch("x86_64") & 0xFFu64) == 0xFFu64,
-						!prog.session.raceDetect,
-						.None,
-					)
-				} else {
-					changed.Push(caller)
-				}
-			}
+			fi += 1
 		}
 		let tR1 = if timing { time.NowNanos() } else { 0 }
 		if !anyInlined {

@@ -477,6 +477,75 @@ fun IrMarkTermReads(uses: List[I64], term: IrTerm) {
 	}
 }
 
+fun IrMarkSlotAddrFlag(addrSlot: List[I64], slotFlag: List[Bool], nV: I64, v: I64, flagVal: Bool) {
+	if v >= 0 && v < nV {
+		let sid = addrSlot[v]
+		if sid >= 0 {
+			slotFlag[sid] = flagVal
+		}
+	}
+}
+
+/// Directly marks `slotFlag[addrSlot[v]] = flagVal` for every operand vreg read by `inst`,
+/// avoiding `nV`-sized `escUses: List[I64]` allocations and `0..nV` post-scans.
+fun IrMarkSlotAddrsInInst(addrSlot: List[I64], slotFlag: List[Bool], nV: I64, inst: IrInst, flagVal: Bool) {
+	match inst {
+		.Load(_, a, _, _, _) | .GcLoad(_, a, _, _, _) | .RawLoad(_, a, _, _, _) |
+			.ZeroMem(a, _) | .FieldAddr(_, a, _) | .UnaryOp(_, _, a, _) | .Cast(_, a, _, _) |
+			.Move(_, a, _, _) | .MakeClosure(_, _, a) | .MakeDynBox(_, a, _) | .DynIsType(_, a, _) |
+			.DynDowncast(_, a, _, _, _) | .PinEnter(a) | .PinExit(a) | .DeferPush(_, a, _) |
+			.DeferRunUntil(a) | .RecoverCall(_, _, a, _, _) | .Panic(a) => IrMarkSlotAddrFlag(addrSlot, slotFlag, nV, a, flagVal)
+		.Store(a, _, s, _, _) | .GcStore(a, _, s, _, _) | .RawStore(a, _, s, _, _) |
+			.CopyMem(a, s, _) | .IndexAddr(_, a, s, _) | .BinOp(_, _, a, s, _) | .Cmp(_, _, a, s, _) => {
+			IrMarkSlotAddrFlag(addrSlot, slotFlag, nV, a, flagVal)
+			IrMarkSlotAddrFlag(addrSlot, slotFlag, nV, s, flagVal)
+		}
+		.CallDirect(_, _, args, _, _) | .CallExtern(_, _, _, args, _, _, _, _) => {
+			for a in args {
+				IrMarkSlotAddrFlag(addrSlot, slotFlag, nV, a, flagVal)
+			}
+		}
+		.CallIndirect(_, fv, args, _, _, _) => {
+			IrMarkSlotAddrFlag(addrSlot, slotFlag, nV, fv, flagVal)
+			for a in args {
+				IrMarkSlotAddrFlag(addrSlot, slotFlag, nV, a, flagVal)
+			}
+		}
+		.CallDyn(_, dv, _, args, _, _) => {
+			IrMarkSlotAddrFlag(addrSlot, slotFlag, nV, dv, flagVal)
+			for a in args {
+				IrMarkSlotAddrFlag(addrSlot, slotFlag, nV, a, flagVal)
+			}
+		}
+		.AtomicOp(_, _, p, v, ex, _) => {
+			IrMarkSlotAddrFlag(addrSlot, slotFlag, nV, p, flagVal)
+			IrMarkSlotAddrFlag(addrSlot, slotFlag, nV, v, flagVal)
+			IrMarkSlotAddrFlag(addrSlot, slotFlag, nV, ex, flagVal)
+		}
+		.InlineAsm(_, ops, _, _) => {
+			for op in ops {
+				if op.vreg >= 0 {
+					IrMarkSlotAddrFlag(addrSlot, slotFlag, nV, op.vreg, flagVal)
+				}
+			}
+		}
+		_ => {}
+	}
+}
+
+fun IrMarkSlotAddrsInTerm(addrSlot: List[I64], slotFlag: List[Bool], nV: I64, term: IrTerm, flagVal: Bool) {
+	match term {
+		.CondBr(c, _, _) => IrMarkSlotAddrFlag(addrSlot, slotFlag, nV, c, flagVal)
+		.Switch(v, _, _, _) => IrMarkSlotAddrFlag(addrSlot, slotFlag, nV, v, flagVal)
+		.Ret(hv, vr) => {
+			if hv {
+				IrMarkSlotAddrFlag(addrSlot, slotFlag, nV, vr, flagVal)
+			}
+		}
+		_ => {}
+	}
+}
+
 struct IrOptPassStats {
 	pub tailrecNs: atomic.I64
 	pub sroaNs: atomic.I64
@@ -952,6 +1021,39 @@ fun OptimizeIrFuncsParallel(funcs: List[^IrFunc], allowSimd32: Bool, allowLoadCs
 	_ = OptimizeIrFuncsParallelEx(funcs, allowSimd32, allowLoadCse, false, false, stats)
 }
 
+/// Returns indices in `[startIdx .. endIdx)` sorted by descending function weight (`blocks*16 + vregs`)
+/// for LPT dynamic work-stealing so giant functions start first and tail latency stays minimal.
+fun IrOrderFuncsDesc(funcs: List[^IrFunc], startIdx: I64, endIdx: I64) -> List[I64] {
+	let n = endIdx - startIdx
+	let order: List[I64] = List[I64].WithCapacity(n)
+	let weights: List[I64] = List[I64].WithCapacity(n)
+	var i = 0
+	for i < n {
+		let fi = startIdx + i
+		order.Push(fi)
+		let fn = funcs[fi]
+		weights.Push(fn.blocks.Len() * 16 + fn.vregs.Len())
+		i += 1
+	}
+	var gap = n / 2
+	for gap > 0 {
+		var gi = gap
+		for gi < n {
+			let cur = order[gi]
+			let curW = weights[cur - startIdx]
+			var gj = gi
+			for gj >= gap && weights[order[gj - gap] - startIdx] < curW {
+				order[gj] = order[gj - gap]
+				gj -= gap
+			}
+			order[gj] = cur
+			gi += 1
+		}
+		gap = gap / 2
+	}
+	order
+}
+
 @When(BuildTarget.HAS_THREADS)
 fun OptimizeIrFuncsParallelEx(
 	funcs: List[^IrFunc],
@@ -971,33 +1073,7 @@ fun OptimizeIrFuncsParallelEx(
 		return memFlags
 	}
 	let nWorkers = if n < maxW { n } else { maxW }
-	// Sort indices by descending function weight (blocks*16 + vregs) and dynamically work-steal
-	// so giant functions start first and no worker sits idle waiting on tail latency.
-	let order: List[I64] = List[I64].WithCapacity(n)
-	let weights: List[I64] = List[I64].WithCapacity(n)
-	var i = 0
-	for i < n {
-		order.Push(i)
-		let fn = funcs[i]
-		weights.Push(fn.blocks.Len() * 16 + fn.vregs.Len())
-		i += 1
-	}
-	var gap = n / 2
-	for gap > 0 {
-		var gi = gap
-		for gi < n {
-			let cur = order[gi]
-			let curW = weights[cur]
-			var gj = gi
-			for gj >= gap && weights[order[gj - gap]] < curW {
-				order[gj] = order[gj - gap]
-				gj -= gap
-			}
-			order[gj] = cur
-			gi += 1
-		}
-		gap = gap / 2
-	}
+	let order = IrOrderFuncsDesc(funcs, 0, n)
 	let nextPos = box atomic.I64.New(0)
 	let tasks: List[Task[I64]] = []
 	var w = 0

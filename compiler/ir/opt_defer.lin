@@ -1,3 +1,4 @@
+import core.atomic
 import sem
 
 // Open-coded defer optimization pass (Go 1.14 / 1.13 hybrid):
@@ -101,53 +102,137 @@ fun DeferInstMayPanic(
 	}
 }
 
-fun DeferComputeMayPanic(prog: ^IrProgram, origLen: I64) -> Set[String] {
-	let mayPanic: Set[String] = []
-	let directCallees: List[List[String]] = []
-	var fi = 0
-	for fi < origLen {
-		let fn = prog.funcs[fi]
-		let callees: List[String] = []
-		let constInts = DeferBuildConstIntMap(fn)
-		var direct = false
-		if !fn.isBodyLowered {
-			direct = !DeferIsSafeNoPanicRuntime(fn.name)
-		} else {
-			for blk in fn.blocks {
-				for inst in blk.insts {
-					match inst {
-						.CallDirect(_, sym, _, _, _) => {
-							if prog.funcByName.Has(sym) {
-								callees.Push(sym)
-							} else if !DeferIsSafeNoPanicRuntime(sym) {
-								direct = true
-							}
-						}
-						_ => {
-							if DeferInstMayPanic(inst, prog.funcByName, mayPanic, constInts, false) {
-								direct = true
-							}
-						}
+fun DeferScanFuncMayPanic(fn: ^IrFunc, funcByName: Map[String, I64], origLen: I64, calleesOut: List[I64]) -> Bool {
+	if !fn.isBodyLowered {
+		return !DeferIsSafeNoPanicRuntime(fn.name)
+	}
+	let divRhs: List[I64] = []
+	for blk in fn.blocks {
+		for inst in blk.insts {
+			match inst {
+				.CallDirect(_, sym, _, _, _) => {
+					let cIdx = funcByName.GetOr(sym, -1)
+					if cIdx >= 0 && cIdx < origLen {
+						calleesOut.Push(cIdx)
+					} else if !DeferIsSafeNoPanicRuntime(sym) {
+						return true
 					}
 				}
+				.Panic(_) | .CallIndirect(_, _, _, _, _, _) | .CallDyn(_, _, _, _, _, _) |
+					.CallExtern(_, _, _, _, _, _, _, _) | .InlineAsm(_, _, _, _) |
+					.RecoverCall(_, _, _, _, _) | .DeferRunUntil(_) => {
+					return true
+				}
+				.BinOp(_, op, _, rhs, k) => {
+					if (op == "/" || op == "%") && DeferIsIntKind(k) {
+						divRhs.Push(rhs)
+					}
+				}
+				_ => {}
 			}
 		}
-		if direct {
-			mayPanic.Add(fn.name)
+	}
+	if divRhs.Len() > 0 {
+		let constInts = DeferBuildConstIntMap(fn)
+		for rhs in divRhs {
+			if !constInts.Has(rhs) || constInts.GetOr(rhs, 0) <= 0 {
+				return true
+			}
 		}
-		directCallees.Push(callees)
+	}
+	false
+}
+
+@When(!BuildTarget.HAS_THREADS)
+fun RunDeferMayPanicScan(
+	funcs: List[^IrFunc],
+	funcByName: Map[String, I64],
+	origLen: I64,
+	mayPanicIdx: List[Bool],
+	calleeIdxs: List[List[I64]],
+) {
+	var fi = 0
+	for fi < origLen {
+		let cs: List[I64] = []
+		if DeferScanFuncMayPanic(funcs[fi], funcByName, origLen, cs) {
+			mayPanicIdx[fi] = true
+		} else if cs.Len() > 0 {
+			calleeIdxs[fi] = cs
+		}
 		fi += 1
 	}
+}
+
+@When(BuildTarget.HAS_THREADS)
+fun RunDeferMayPanicScan(
+	funcs: List[^IrFunc],
+	funcByName: Map[String, I64],
+	origLen: I64,
+	mayPanicIdx: List[Bool],
+	calleeIdxs: List[List[I64]],
+) {
+	let maxW = sem.InnerWorkerLimit()
+	if maxW <= 1 || origLen < 32 {
+		var fi = 0
+		for fi < origLen {
+			let cs: List[I64] = []
+			if DeferScanFuncMayPanic(funcs[fi], funcByName, origLen, cs) {
+				mayPanicIdx[fi] = true
+			} else if cs.Len() > 0 {
+				calleeIdxs[fi] = cs
+			}
+			fi += 1
+		}
+		return
+	}
+	let nWorkers = if origLen < maxW { origLen } else { maxW }
+	let nextIdx = box atomic.I64.New(0)
+	let tasks: List[Task[I64]] = []
+	var w = 0
+	for w < nWorkers {
+		let tk = spawn {
+			for {
+				let fi = nextIdx.FetchAdd(1)
+				if fi >= origLen {
+					break
+				}
+				let cs: List[I64] = []
+				if DeferScanFuncMayPanic(funcs[fi], funcByName, origLen, cs) {
+					mayPanicIdx[fi] = true
+				} else if cs.Len() > 0 {
+					calleeIdxs[fi] = cs
+				}
+			}
+			0
+		}
+		tasks.Push(tk)
+		w += 1
+	}
+	for tk in tasks {
+		_ = tk.Join()
+	}
+}
+
+fun DeferComputeMayPanic(prog: ^IrProgram, origLen: I64) -> Set[String] {
+	let mayPanicIdx = IrNewBoolList(origLen, false)
+	let emptyI64: List[I64] = []
+	let calleeIdxs: List[List[I64]] = List[List[I64]].WithCapacity(origLen)
+	var fi = 0
+	for fi < origLen {
+		calleeIdxs.Push(emptyI64)
+		fi += 1
+	}
+	RunDeferMayPanicScan(prog.funcs, prog.funcByName, origLen, mayPanicIdx, calleeIdxs)
 	var changed = true
 	for changed {
 		changed = false
 		fi = 0
 		for fi < origLen {
-			let fnName = prog.funcs[fi].name
-			if !mayPanic.Has(fnName) {
-				for cs in directCallees[fi] {
-					if mayPanic.Has(cs) {
-						mayPanic.Add(fnName)
+			if !mayPanicIdx[fi] {
+				let cs = calleeIdxs[fi]
+				for ci in cs {
+					if mayPanicIdx[ci] {
+						mayPanicIdx[fi] = true
 						changed = true
 						break
 					}
@@ -155,6 +240,14 @@ fun DeferComputeMayPanic(prog: ^IrProgram, origLen: I64) -> Set[String] {
 			}
 			fi += 1
 		}
+	}
+	let mayPanic: Set[String] = []
+	fi = 0
+	for fi < origLen {
+		if mayPanicIdx[fi] {
+			mayPanic.Add(prog.funcs[fi].name)
+		}
+		fi += 1
 	}
 	mayPanic
 }
@@ -276,65 +369,155 @@ fun DeferComputeTopoPos(succs: List[List[I64]], nBlks: I64) -> List[I64] {
 	pos
 }
 
-// Iterative dominator computation using bitsets? Use simple parent/intersect algorithm on RPO!
-fun DeferComputeDominators(succs: List[List[I64]], preds: List[List[I64]], nBlks: I64) -> List[List[Bool]] {
-	let dom: List[List[Bool]] = []
-	var b = 0
-	for b < nBlks {
-		if b == 0 {
-			let row = IrNewBoolList(nBlks, false)
-			row[0] = true
-			dom.Push(row)
-		} else {
-			dom.Push(IrNewBoolList(nBlks, true))
-		}
-		b += 1
+struct DeferDomTree {
+	pub reach: List[Bool]
+	pub tin: List[I64]
+	pub tout: List[I64]
+}
+
+// Cooper-Harvey-Kennedy O(nBlks) immediate dominators + Euler tour for O(1) dominance queries.
+fun DeferComputeDomTree(succs: List[List[I64]], preds: List[List[I64]], nBlks: I64) -> DeferDomTree {
+	let reach = IrNewBoolList(nBlks, false)
+	let tin = IrNewI64List(nBlks, 0)
+	let tout = IrNewI64List(nBlks, -1)
+	if nBlks <= 0 {
+		return DeferDomTree{ reach: reach; tin: tin; tout: tout }
 	}
-	let reach = DeferReachableFrom([0], succs, nBlks)
+	let rpoNum = IrNewI64List(nBlks, -1)
+	let post: List[I64] = List[I64].WithCapacity(nBlks)
+	let stackBlk: List[I64] = [0]
+	let stackIdx: List[I64] = [0]
+	reach[0] = true
+	for stackBlk.Len() > 0 {
+		let top = stackBlk.Len() - 1
+		let b = stackBlk[top]
+		let si = stackIdx[top]
+		if si < succs[b].Len() {
+			stackIdx[top] = si + 1
+			let nb = succs[b][si]
+			if nb >= 0 && nb < nBlks && !reach[nb] {
+				reach[nb] = true
+				stackBlk.Push(nb)
+				stackIdx.Push(0)
+			}
+		} else {
+			post.Push(b)
+			_ = stackBlk.Pop()
+			_ = stackIdx.Pop()
+		}
+	}
+	let nReach = post.Len()
+	let rpoOrder: List[I64] = List[I64].WithCapacity(nReach)
+	var i = nReach - 1
+	for i >= 0 {
+		let b = post[i]
+		rpoNum[b] = rpoOrder.Len()
+		rpoOrder.Push(b)
+		i -= 1
+	}
+
+	let idom = IrNewI64List(nBlks, -1)
+	idom[0] = 0
 	var changed = true
 	for changed {
 		changed = false
-		b = 1
-		for b < nBlks {
-			if !reach[b] {
-				b += 1
-				continue
-			}
-			let newDom = IrNewBoolList(nBlks, true)
-			var hasPred = false
+		var ri = 1
+		for ri < nReach {
+			let b = rpoOrder[ri]
+			var newIdom = -1
 			for p in preds[b] {
-				if !reach[p] {
-					continue
-				}
-				hasPred = true
-				var k = 0
-				for k < nBlks {
-					if !dom[p][k] {
-						newDom[k] = false
+				if idom[p] >= 0 {
+					if newIdom < 0 {
+						newIdom = p
+					} else {
+						var f1 = p
+						var f2 = newIdom
+						for f1 != f2 {
+							for rpoNum[f1] > rpoNum[f2] {
+								f1 = idom[f1]
+							}
+							for rpoNum[f2] > rpoNum[f1] {
+								f2 = idom[f2]
+							}
+						}
+						newIdom = f1
 					}
-					k += 1
 				}
 			}
-			if !hasPred {
-				var k = 0
-				for k < nBlks {
-					newDom[k] = false
-					k += 1
-				}
+			if newIdom >= 0 && idom[b] != newIdom {
+				idom[b] = newIdom
+				changed = true
 			}
-			newDom[b] = true
-			var k = 0
-			for k < nBlks {
-				if newDom[k] != dom[b][k] {
-					dom[b][k] = newDom[k]
-					changed = true
-				}
-				k += 1
-			}
-			b += 1
+			ri += 1
 		}
 	}
-	dom
+
+	// Build dominator tree children CSR and run iterative DFS for Euler tour [tin, tout].
+	let childDeg = IrNewI64List(nBlks, 0)
+	var ri = 1
+	for ri < nReach {
+		let b = rpoOrder[ri]
+		let p = idom[b]
+		if p >= 0 && p != b {
+			childDeg[p] = childDeg[p] + 1
+		}
+		ri += 1
+	}
+	let childOff = IrNewI64List(nBlks + 1, 0)
+	var b = 0
+	for b < nBlks {
+		childOff[b + 1] = childOff[b] + childDeg[b]
+		b += 1
+	}
+	let childData = IrNewI64List(childOff[nBlks], 0)
+	let childCur = IrNewI64List(nBlks, 0)
+	b = 0
+	for b < nBlks {
+		childCur[b] = childOff[b]
+		b += 1
+	}
+	ri = 1
+	for ri < nReach {
+		let nb = rpoOrder[ri]
+		let p = idom[nb]
+		if p >= 0 && p != nb {
+			let pos = childCur[p]
+			childData[pos] = nb
+			childCur[p] = pos + 1
+		}
+		ri += 1
+	}
+
+	var timer = 0
+	let dfsBlk: List[I64] = [0]
+	let dfsIdx: List[I64] = [childOff[0]]
+	tin[0] = 0
+	timer = 1
+	for dfsBlk.Len() > 0 {
+		let top = dfsBlk.Len() - 1
+		let cur = dfsBlk[top]
+		let ci = dfsIdx[top]
+		if ci < childOff[cur + 1] {
+			dfsIdx[top] = ci + 1
+			let ch = childData[ci]
+			tin[ch] = timer
+			timer += 1
+			dfsBlk.Push(ch)
+			dfsIdx.Push(childOff[ch])
+		} else {
+			tout[cur] = timer - 1
+			_ = dfsBlk.Pop()
+			_ = dfsIdx.Pop()
+		}
+	}
+	DeferDomTree{ reach: reach; tin: tin; tout: tout }
+}
+
+fun DeferDominates(dt: DeferDomTree, domB: I64, targetB: I64) -> Bool {
+	if !dt.reach[targetB] {
+		return true
+	}
+	dt.reach[domB] && dt.tin[domB] <= dt.tin[targetB] && dt.tout[targetB] <= dt.tout[domB]
 }
 
 fun DeferInstUsesVReg(inst: IrInst, target: I64) -> Bool {
@@ -676,13 +859,34 @@ pub fun OptimizeOpenCodedDefers(prog: ^IrProgram) {
 	let allowPlanA = prog.session.targetOS != "none" && prog.session.targetOS != "uefi" &&
 		!prog.session.bareMode && prog.targetArch != "wasm32" && prog.targetArch != "js"
 	let origLen = prog.funcs.Len()
-	let mayPanic = DeferComputeMayPanic(prog, origLen)
+	var mayPanicComputed = false
+	var mayPanic: Set[String] = []
 	let modified: List[^IrFunc] = []
 
 	var fi = 0
 	for fi < origLen {
 		let fn = prog.funcs[fi]
 		if !fn.isBodyLowered || fn.blocks.Len() == 0 || IrFuncIsHotTarget(fn, prog.session) {
+			fi += 1
+			continue
+		}
+		// Fast zero-allocation pre-scan: skip functions with zero defer instructions.
+		var hasAnyDeferOp = false
+		for blk in fn.blocks {
+			for inst in blk.insts {
+				match inst {
+					.DeferMark(_) | .DeferPush(_, _, _) | .DeferRunUntil(_) => {
+						hasAnyDeferOp = true
+						break
+					}
+					_ => {}
+				}
+			}
+			if hasAnyDeferOp {
+				break
+			}
+		}
+		if !hasAnyDeferOp {
 			fi += 1
 			continue
 		}
@@ -719,10 +923,6 @@ pub fun OptimizeOpenCodedDefers(prog: ^IrProgram) {
 				ii += 1
 			}
 			bi += 1
-		}
-		if marks.Len() == 0 && pushes.Len() == 0 && runs.Len() == 0 {
-			fi += 1
-			continue
 		}
 		if pushes.Len() == 0 {
 			// Check no non-defer instruction uses any mark vreg before stripping.
@@ -1008,7 +1208,7 @@ pub fun OptimizeOpenCodedDefers(prog: ^IrProgram) {
 		let k = ordered.Len()
 
 		// Compute dominators and classify (retBlk, deferIdx): 0=never, 1=cond, 2=always.
-		let dom = DeferComputeDominators(succs, preds, nBlks)
+		let domTree = DeferComputeDomTree(succs, preds, nBlks)
 		let siteModeAtRet: List[List[I64]] = []
 		let siteEverCond = IrNewBoolList(k, false)
 		var anyCond = false
@@ -1028,7 +1228,7 @@ pub fun OptimizeOpenCodedDefers(prog: ^IrProgram) {
 						} else {
 							mode = 0
 						}
-					} else if dom[rb][st.blk] {
+					} else if DeferDominates(domTree, st.blk, rb) {
 						mode = 2
 					} else {
 						mode = 1
@@ -1045,6 +1245,10 @@ pub fun OptimizeOpenCodedDefers(prog: ^IrProgram) {
 
 		// Determine if any mayPanic instruction is reachable AFTER any DeferPush,
 		// or if k >= 2 and any thunk_i (i >= 1) mayPanic.
+		if !mayPanicComputed {
+			mayPanic = DeferComputeMayPanic(prog, origLen)
+			mayPanicComputed = true
+		}
 		let constInts = DeferBuildConstIntMap(fn)
 		let blkMayPanic = IrNewBoolList(nBlks, false)
 		bi = 0
@@ -1316,7 +1520,7 @@ pub fun OptimizeOpenCodedDefers(prog: ^IrProgram) {
 				var jj = 0
 				for jj < si {
 					let pj = ordered[jj]
-					if (pj.blk == db && pj.instIdx < pos) || (pj.blk != db && dom[db][pj.blk]) {
+					if (pj.blk == db && pj.instIdx < pos) || (pj.blk != db && DeferDominates(domTree, pj.blk, db)) {
 						cmask = cmask | (1u64 << (pj.bitIdx as U64))
 					} else if !orderedReach[jj][db] {
 						// pj cannot reach db -> bit is definitely 0

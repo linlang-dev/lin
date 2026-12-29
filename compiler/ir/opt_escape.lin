@@ -115,6 +115,441 @@ fun IrLayoutIsStackGcSafe(prog: ^IrProgram, lid: I64) -> Bool {
 	!IrLayoutNeedsTraceHelper(prog, lid, 0)
 }
 
+struct IrParamEscFuncRes {
+	pub pNoEsc: List[Bool]
+	pub edges: List[IrParamEscEdge]
+}
+
+fun ComputeParamNoEscapeForFunc(fn: ^IrFunc, analyzedFuncs: Set[String]) -> IrParamEscFuncRes {
+	let nP = fn.params.Len()
+	let nV = fn.vregs.Len()
+	let nS = fn.slots.Len()
+	let pNoEsc = IrNewBoolList(nP, false)
+	let pKind = IrNewI64List(nP, 0) // 0 = untracked, 1 = ptr/ref, 2 = closure agg, 3 = dyn agg
+	let slotToParam = IrNewI64List(nS, -1)
+	let localEdges: List[IrParamEscEdge] = []
+	var pi = 0
+	for pi < nP {
+		let p = fn.params[pi]
+		var pk = 0
+		if !p.isVar && p.slotId >= 0 && p.slotId < nS {
+			pk = match p.kind {
+				.Ref => 1
+				.Ptr => 1
+				.Aggregate(_) => if sem.IsFuncType(p.linType) {
+					2
+				} else if sem.IsDynType(p.linType) {
+					3
+				} else {
+					0
+				}
+				_ => 0
+			}
+		}
+		if pk > 0 {
+			pNoEsc[pi] = true
+			pKind[pi] = pk
+			slotToParam[p.slotId] = pi
+		}
+		pi += 1
+	}
+	if nV == 0 {
+		return IrParamEscFuncRes{ pNoEsc: pNoEsc; edges: localEdges }
+	}
+
+	let defCnt = IrNewI64List(nV, 0)
+	let addrParamSlot = IrNewI64List(nV, -1)
+	let vParam = IrNewI64List(nV, -1)
+	// Compact propagation lists: kind 0=Move, 1=PtrCast, 2=NonPtrCast, 3=FieldAddr, 4=IndexAddr
+	let propKind: List[I64] = []
+	let propDst: List[I64] = []
+	let propSrc: List[I64] = []
+	let propAux: List[I64] = []
+	for blk in fn.blocks {
+		for inst in blk.insts {
+			let d = IrInstDefVReg(inst)
+			if d >= 0 && d < nV {
+				defCnt[d] = defCnt[d] + 1
+			}
+			match inst {
+				.SlotAddr(sd, sid) => {
+					if sd >= 0 && sd < nV && sid >= 0 && sid < nS && slotToParam[sid] >= 0 {
+						addrParamSlot[sd] = slotToParam[sid]
+					}
+				}
+				.Move(md, ms, _, _) => {
+					if ms >= 0 && ms < nV {
+						propKind.Push(0)
+						propDst.Push(md)
+						propSrc.Push(ms)
+						propAux.Push(-1)
+					}
+				}
+				.Cast(cd, cs, _, toK) => {
+					if cs >= 0 && cs < nV {
+						let ptrLike = match toK {
+							.Ref => true
+							.Ptr => true
+							_ => false
+						}
+						propKind.Push(if ptrLike { 1 } else { 2 })
+						propDst.Push(cd)
+						propSrc.Push(cs)
+						propAux.Push(-1)
+					}
+				}
+				.FieldAddr(fd, fb, _) => {
+					if fb >= 0 && fb < nV {
+						propKind.Push(3)
+						propDst.Push(fd)
+						propSrc.Push(fb)
+						propAux.Push(-1)
+					}
+				}
+				.IndexAddr(id, ib, ix, _) => {
+					if (ib >= 0 && ib < nV) || (ix >= 0 && ix < nV) {
+						propKind.Push(4)
+						propDst.Push(id)
+						propSrc.Push(ib)
+						propAux.Push(ix)
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+
+	// Seed vParam from Loads of param slots; if a param SlotAddr escapes into anything else, mark that param escaped
+	for blk in fn.blocks {
+		for inst in blk.insts {
+			match inst {
+				.Load(d, a, off, _, _) | .GcLoad(d, a, off, _, _) | .RawLoad(d, a, off, _, _) => {
+					if a >= 0 && a < nV && addrParamSlot[a] >= 0 {
+						let pIdx = addrParamSlot[a]
+						if off == 0 && d >= 0 && d < nV && defCnt[d] == 1 {
+							if vParam[d] < 0 {
+								vParam[d] = pIdx
+							} else if vParam[d] != pIdx {
+								pNoEsc[pIdx] = false
+								pNoEsc[vParam[d]] = false
+							}
+						} else {
+							pNoEsc[pIdx] = false
+						}
+					}
+				}
+				.SlotAddr(_, _) => {}
+				_ => {
+					let chkAddr = (v: I64) => {
+						if v >= 0 && v < nV && addrParamSlot[v] >= 0 {
+							pNoEsc[addrParamSlot[v]] = false
+						}
+					}
+					match inst {
+						.Store(a, _, s, _, _) | .GcStore(a, _, s, _, _) |
+							.RawStore(a, _, s, _, _) | .CopyMem(a, s, _) | .IndexAddr(_, a, s, _) |
+							.BinOp(_, _, a, s, _) | .Cmp(_, _, a, s, _) => {
+							chkAddr(a)
+							chkAddr(s)
+						}
+						.Move(_, s, _, _) | .Cast(_, s, _, _) | .FieldAddr(_, s, _) |
+							.ZeroMem(s, _) | .MakeClosure(_, _, s) | .MakeDynBox(_, s, _) |
+							.UnaryOp(_, _, s, _) => chkAddr(s)
+						.CallDirect(_, _, args, _, _) | .CallExtern(_, _, _, args, _, _, _, _) => {
+							for a in args {
+								chkAddr(a)
+							}
+						}
+						.CallIndirect(_, fv, args, _, _, _) => {
+							chkAddr(fv)
+							for a in args {
+								chkAddr(a)
+							}
+						}
+						.CallDyn(_, dv, _, args, _, _) => {
+							chkAddr(dv)
+							for a in args {
+								chkAddr(a)
+							}
+						}
+						.AtomicOp(_, _, p, v, ex, _) => {
+							chkAddr(p)
+							chkAddr(v)
+							chkAddr(ex)
+						}
+						.InlineAsm(_, ops, _, _) => {
+							for op in ops {
+								if op.vreg >= 0 {
+									chkAddr(op.vreg)
+								}
+							}
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+	}
+
+	// Propagate vParam through Move / pointer-Cast / FieldAddr / IndexAddr over compact list
+	let nProp = propKind.Len()
+	var pChanged = nProp > 0
+	for pChanged {
+		pChanged = false
+		var ki = 0
+		for ki < nProp {
+			let pk = propKind[ki]
+			let d = propDst[ki]
+			let s = propSrc[ki]
+			if pk == 0 {
+				if vParam[s] >= 0 {
+					let pIdx = vParam[s]
+					if d >= 0 && d < nV && defCnt[d] == 1 {
+						if vParam[d] < 0 {
+							vParam[d] = pIdx
+							pChanged = true
+						} else if vParam[d] != pIdx {
+							pNoEsc[pIdx] = false
+							pNoEsc[vParam[d]] = false
+						}
+					} else {
+						pNoEsc[pIdx] = false
+					}
+				}
+			} else if pk == 1 || pk == 3 {
+				if vParam[s] >= 0 {
+					let pIdx = vParam[s]
+					if pKind[pIdx] == 1 && d >= 0 && d < nV && defCnt[d] == 1 {
+						if vParam[d] < 0 {
+							vParam[d] = pIdx
+							pChanged = true
+						} else if vParam[d] != pIdx {
+							pNoEsc[pIdx] = false
+							pNoEsc[vParam[d]] = false
+						}
+					} else {
+						pNoEsc[pIdx] = false
+					}
+				}
+			} else if pk == 2 {
+				if vParam[s] >= 0 {
+					pNoEsc[vParam[s]] = false
+				}
+			} else {
+				let ix = propAux[ki]
+				if ix >= 0 && ix < nV && vParam[ix] >= 0 {
+					pNoEsc[vParam[ix]] = false
+				}
+				if s >= 0 && s < nV && vParam[s] >= 0 {
+					let pIdx = vParam[s]
+					if pKind[pIdx] == 1 && d >= 0 && d < nV && defCnt[d] == 1 {
+						if vParam[d] < 0 {
+							vParam[d] = pIdx
+							pChanged = true
+						} else if vParam[d] != pIdx {
+							pNoEsc[pIdx] = false
+							pNoEsc[vParam[d]] = false
+						}
+					} else {
+						pNoEsc[pIdx] = false
+					}
+				}
+			}
+			ki += 1
+		}
+	}
+
+	// Inspect all uses of vParam for direct escape or CallDirect propagation
+	let markPEsc = (v: I64) => {
+		if v >= 0 && v < nV && vParam[v] >= 0 {
+			pNoEsc[vParam[v]] = false
+		}
+	}
+	for blk in fn.blocks {
+		for inst in blk.insts {
+			match inst {
+				.Load(_, _, _, _, _) | .GcLoad(_, _, _, _, _) | .RawLoad(_, _, _, _, _) |
+					.ZeroMem(_, _) | .CopyMem(_, _, _) | .Move(_, _, _, _) | .Cast(_, _, _, _) |
+					.FieldAddr(_, _, _) | .PinEnter(_) | .PinExit(_) => {}
+				.IndexAddr(_, _, ix, _) => markPEsc(ix)
+				.Store(_, _, s, _, _) | .GcStore(_, _, s, _, _) | .RawStore(_, _, s, _, _) |
+					.UnaryOp(_, _, s, _) | .MakeClosure(_, _, s) | .MakeDynBox(_, s, _) |
+					.DynDowncast(_, s, _, _, _) | .DeferPush(_, s, _) | .DeferRunUntil(s) |
+					.RecoverCall(_, _, s, _, _) | .Panic(s) => markPEsc(s)
+				.BinOp(_, _, l, r, _) | .Cmp(_, _, l, r, _) => {
+					markPEsc(l)
+					markPEsc(r)
+				}
+				.CallDirect(_, sym, args, _, _) => {
+					let sbSafe = IrIsSbSafeUseSym(sym)
+					let listMask = IrIsListSafeUseSym(sym)
+					var ai = 0
+					for ai < args.Len() {
+						let av = args[ai]
+						if av >= 0 && av < nV && vParam[av] >= 0 {
+							let pIdx = vParam[av]
+							if pKind[pIdx] == 1 && sbSafe && ai == 0 {
+								// Safe non-escaping StringBuilder runtime method receiver
+							} else if pKind[pIdx] == 1 && listMask != 0 &&
+									((ai == 0 && (listMask & 1) != 0) || (ai == 1 && (listMask & 2) != 0)) {
+								// Safe non-escaping List runtime helper receiver/source
+							} else if analyzedFuncs.Has(sym) {
+								localEdges.Push(IrParamEscEdge{
+									callerFn: fn.name
+									callerPi: pIdx
+									calleeFn: sym
+									calleeAi: ai
+								})
+							} else {
+								pNoEsc[pIdx] = false
+							}
+						}
+						ai += 1
+					}
+				}
+				.CallExtern(_, _, _, args, _, _, _, _) => {
+					for a in args {
+						markPEsc(a)
+					}
+				}
+				.CallIndirect(_, fv, args, _, _, isCFunc) => {
+					let safeClosureCall = !isCFunc && fv >= 0 && fv < nV && vParam[fv] >= 0 && pKind[vParam[fv]] == 2
+					if !safeClosureCall {
+						markPEsc(fv)
+					}
+					for a in args {
+						markPEsc(a)
+					}
+				}
+				.CallDyn(_, dv, _, args, _, _) => {
+					markPEsc(dv)
+					for a in args {
+						markPEsc(a)
+					}
+				}
+				.DynIsType(_, dv, _) => {
+					if !(dv >= 0 && dv < nV && vParam[dv] >= 0 && pKind[vParam[dv]] == 3) {
+						markPEsc(dv)
+					}
+				}
+				.AtomicOp(_, _, p, v, ex, _) => {
+					markPEsc(p)
+					markPEsc(v)
+					markPEsc(ex)
+				}
+				.InlineAsm(_, _, _, _) => {
+					var zp = 0
+					for zp < pNoEsc.Len() {
+						pNoEsc[zp] = false
+						zp += 1
+					}
+				}
+				_ => {}
+			}
+		}
+		match blk.term {
+			.CondBr(c, _, _) => markPEsc(c)
+			.Switch(v, _, _, _) => markPEsc(v)
+			.Ret(hv, rv) => {
+				if hv {
+					markPEsc(rv)
+				}
+			}
+			_ => {}
+		}
+	}
+	IrParamEscFuncRes{ pNoEsc: pNoEsc; edges: localEdges }
+}
+
+@When(!BuildTarget.HAS_THREADS)
+fun RunParamNoEscapeBodyPass(
+	funcs: List[^IrFunc],
+	candIdxs: List[I64],
+	analyzedFuncs: Set[String],
+	resNoEsc: List[List[Bool]],
+	resEdges: List[List[IrParamEscEdge]],
+) {
+	var ci = 0
+	for ci < candIdxs.Len() {
+		let res = ComputeParamNoEscapeForFunc(funcs[candIdxs[ci]], analyzedFuncs)
+		resNoEsc[ci] = res.pNoEsc
+		resEdges[ci] = res.edges
+		ci += 1
+	}
+}
+
+@When(BuildTarget.HAS_THREADS)
+fun RunParamNoEscapeBodyPass(
+	funcs: List[^IrFunc],
+	candIdxs: List[I64],
+	analyzedFuncs: Set[String],
+	resNoEsc: List[List[Bool]],
+	resEdges: List[List[IrParamEscEdge]],
+) {
+	let n = candIdxs.Len()
+	let maxW = sem.InnerWorkerLimit()
+	if maxW <= 1 || n < 32 {
+		var ci = 0
+		for ci < n {
+			let res = ComputeParamNoEscapeForFunc(funcs[candIdxs[ci]], analyzedFuncs)
+			resNoEsc[ci] = res.pNoEsc
+			resEdges[ci] = res.edges
+			ci += 1
+		}
+		return
+	}
+	let nWorkers = if n < maxW { n } else { maxW }
+	// LPT descending-weight order over candIdxs so giant functions run first.
+	let order: List[I64] = List[I64].WithCapacity(n)
+	let weights: List[I64] = List[I64].WithCapacity(n)
+	var i = 0
+	for i < n {
+		order.Push(i)
+		let fn = funcs[candIdxs[i]]
+		weights.Push(fn.blocks.Len() * 16 + fn.vregs.Len())
+		i += 1
+	}
+	var gap = n / 2
+	for gap > 0 {
+		var gi = gap
+		for gi < n {
+			let cur = order[gi]
+			let curW = weights[cur]
+			var gj = gi
+			for gj >= gap && weights[order[gj - gap]] < curW {
+				order[gj] = order[gj - gap]
+				gj -= gap
+			}
+			order[gj] = cur
+			gi += 1
+		}
+		gap = gap / 2
+	}
+	let nextPos = box atomic.I64.New(0)
+	let tasks: List[Task[I64]] = []
+	var w = 0
+	for w < nWorkers {
+		let tk = spawn {
+			for {
+				let pos = nextPos.FetchAdd(1)
+				if pos >= n {
+					break
+				}
+				let ci = order[pos]
+				let res = ComputeParamNoEscapeForFunc(funcs[candIdxs[ci]], analyzedFuncs)
+				resNoEsc[ci] = res.pNoEsc
+				resEdges[ci] = res.edges
+			}
+			0
+		}
+		tasks.Push(tk)
+		w += 1
+	}
+	for tk in tasks {
+		_ = tk.Join()
+	}
+}
+
 /// Phase 2 + Phase 3A Escape Analysis helper: computes per-function, per-parameter `noEscape`
 /// summary via interprocedural fixed-point propagation over `CallDirect` edges, covering:
 /// - pointer / GC reference parameters (`.Ref` / `.Ptr`), including safe `StringBuilder` / `List` ops
@@ -125,9 +560,13 @@ fun ComputeParamNoEscapeSummary(prog: ^IrProgram) -> Map[String, List[Bool]] {
 	let summary: Map[String, List[Bool]] = [:]
 	let edges: List[IrParamEscEdge] = []
 	let analyzedFuncs: Set[String] = []
+	let candIdxs: List[I64] = []
 
-	for fn in prog.funcs {
+	var fi = 0
+	for fi < prog.funcs.Len() {
+		let fn = prog.funcs[fi]
 		if !fn.isBodyLowered || fn.isNaked || fn.isVarArg || fn.isWeak || fn.blocks.Len() == 0 {
+			fi += 1
 			continue
 		}
 		let isUserSym = !fn.name.StartsWith("lin_") || fn.name.StartsWith("lin_fn_") ||
@@ -136,10 +575,12 @@ fun ComputeParamNoEscapeSummary(prog: ^IrProgram) -> Map[String, List[Bool]] {
 		if !isUserSym ||
 				(fn.name.StartsWith("__lin_") && !fn.name.StartsWith("__lin_closure_") &&
 				!fn.name.StartsWith("__lin_vt_")) {
+			fi += 1
 			continue
 		}
 		let nP = fn.params.Len()
 		if nP == 0 {
+			fi += 1
 			continue
 		}
 		var hasTrackedParam = false
@@ -158,424 +599,32 @@ fun ComputeParamNoEscapeSummary(prog: ^IrProgram) -> Map[String, List[Bool]] {
 			}
 		}
 		if !hasTrackedParam {
+			fi += 1
 			continue
 		}
 		analyzedFuncs.Add(fn.name)
+		candIdxs.Push(fi)
+		fi += 1
 	}
 
-	for fn in prog.funcs {
-		if !analyzedFuncs.Has(fn.name) {
-			continue
-		}
-		let nP = fn.params.Len()
-		let nV = fn.vregs.Len()
-		let nS = fn.slots.Len()
-		let pNoEsc: List[Bool] = []
-		let pKind: List[I64] = [] // 0 = untracked, 1 = ptr/ref, 2 = closure agg, 3 = dyn agg
-		let slotToParam: List[I64] = []
-		var k = 0
-		for k < nS {
-			slotToParam.Push(-1)
-			k += 1
-		}
-		var pi = 0
-		for pi < nP {
-			let p = fn.params[pi]
-			var pk = 0
-			if !p.isVar && p.slotId >= 0 && p.slotId < nS {
-				pk = match p.kind {
-					.Ref => 1
-					.Ptr => 1
-					.Aggregate(_) => if sem.IsFuncType(p.linType) {
-						2
-					} else if sem.IsDynType(p.linType) {
-						3
-					} else {
-						0
-					}
-					_ => 0
-				}
-			}
-			if pk > 0 {
-				pNoEsc.Push(true)
-				pKind.Push(pk)
-				slotToParam[p.slotId] = pi
-			} else {
-				pNoEsc.Push(false)
-				pKind.Push(0)
-			}
-			pi += 1
-		}
-		if nV == 0 {
-			summary.Set(fn.name, pNoEsc)
-			continue
-		}
+	let nCand = candIdxs.Len()
+	let resNoEsc: List[List[Bool]] = List[List[Bool]].WithCapacity(nCand)
+	let resEdges: List[List[IrParamEscEdge]] = List[List[IrParamEscEdge]].WithCapacity(nCand)
+	var ci = 0
+	for ci < nCand {
+		resNoEsc.Push([])
+		resEdges.Push([])
+		ci += 1
+	}
+	RunParamNoEscapeBodyPass(prog.funcs, candIdxs, analyzedFuncs, resNoEsc, resEdges)
 
-		let defCnt: List[I64] = []
-		let addrParamSlot: List[I64] = []
-		let vParam: List[I64] = []
-		k = 0
-		for k < nV {
-			defCnt.Push(0)
-			addrParamSlot.Push(-1)
-			vParam.Push(-1)
-			k += 1
+	ci = 0
+	for ci < nCand {
+		summary.Set(prog.funcs[candIdxs[ci]].name, resNoEsc[ci])
+		for e in resEdges[ci] {
+			edges.Push(e)
 		}
-		for blk in fn.blocks {
-			for inst in blk.insts {
-				let d = IrInstDefVReg(inst)
-				if d >= 0 && d < nV {
-					defCnt[d] = defCnt[d] + 1
-				}
-				match inst {
-					.SlotAddr(sd, sid) => {
-						if sd >= 0 && sd < nV && sid >= 0 && sid < nS && slotToParam[sid] >= 0 {
-							addrParamSlot[sd] = slotToParam[sid]
-						}
-					}
-					_ => {}
-				}
-			}
-		}
-
-		// Seed vParam from Loads of param slots; if a param SlotAddr escapes into anything else, mark that param escaped
-		for blk in fn.blocks {
-			for inst in blk.insts {
-				match inst {
-					.Load(d, a, off, _, _) => {
-						if a >= 0 && a < nV && addrParamSlot[a] >= 0 {
-							let pIdx = addrParamSlot[a]
-							if off == 0 && d >= 0 && d < nV && defCnt[d] == 1 {
-								if vParam[d] < 0 {
-									vParam[d] = pIdx
-								} else if vParam[d] != pIdx {
-									pNoEsc[pIdx] = false
-									pNoEsc[vParam[d]] = false
-								}
-							} else {
-								pNoEsc[pIdx] = false
-							}
-						}
-					}
-					.GcLoad(d, a, off, _, _) => {
-						if a >= 0 && a < nV && addrParamSlot[a] >= 0 {
-							let pIdx = addrParamSlot[a]
-							if off == 0 && d >= 0 && d < nV && defCnt[d] == 1 {
-								if vParam[d] < 0 {
-									vParam[d] = pIdx
-								} else if vParam[d] != pIdx {
-									pNoEsc[pIdx] = false
-									pNoEsc[vParam[d]] = false
-								}
-							} else {
-								pNoEsc[pIdx] = false
-							}
-						}
-					}
-					.RawLoad(d, a, off, _, _) => {
-						if a >= 0 && a < nV && addrParamSlot[a] >= 0 {
-							let pIdx = addrParamSlot[a]
-							if off == 0 && d >= 0 && d < nV && defCnt[d] == 1 {
-								if vParam[d] < 0 {
-									vParam[d] = pIdx
-								} else if vParam[d] != pIdx {
-									pNoEsc[pIdx] = false
-									pNoEsc[vParam[d]] = false
-								}
-							} else {
-								pNoEsc[pIdx] = false
-							}
-						}
-					}
-					.SlotAddr(_, _) => {}
-					_ => {
-						// Any other read of a param's SlotAddr vreg means its address escaped or was overwritten
-						let chkAddr = (v: I64) => {
-							if v >= 0 && v < nV && addrParamSlot[v] >= 0 {
-								pNoEsc[addrParamSlot[v]] = false
-							}
-						}
-						match inst {
-							.Store(a, _, s, _, _) => {
-								chkAddr(a)
-								chkAddr(s)
-							}
-							.GcStore(a, _, s, _, _) => {
-								chkAddr(a)
-								chkAddr(s)
-							}
-							.RawStore(a, _, s, _, _) => {
-								chkAddr(a)
-								chkAddr(s)
-							}
-							.Move(_, s, _, _) => chkAddr(s)
-							.Cast(_, s, _, _) => chkAddr(s)
-							.FieldAddr(_, b, _) => chkAddr(b)
-							.IndexAddr(_, b, ix, _) => {
-								chkAddr(b)
-								chkAddr(ix)
-							}
-							.CopyMem(d, s, _) => {
-								chkAddr(d)
-								chkAddr(s)
-							}
-							.ZeroMem(a, _) => chkAddr(a)
-							.CallDirect(_, _, args, _, _) => {
-								for a in args {
-									chkAddr(a)
-								}
-							}
-							.CallExtern(_, _, _, args, _, _, _, _) => {
-								for a in args {
-									chkAddr(a)
-								}
-							}
-							.CallIndirect(_, fv, args, _, _, _) => {
-								chkAddr(fv)
-								for a in args {
-									chkAddr(a)
-								}
-							}
-							.CallDyn(_, dv, _, args, _, _) => {
-								chkAddr(dv)
-								for a in args {
-									chkAddr(a)
-								}
-							}
-							.MakeClosure(_, _, env) => chkAddr(env)
-							.MakeDynBox(_, dp, _) => chkAddr(dp)
-							.BinOp(_, _, l, r, _) => {
-								chkAddr(l)
-								chkAddr(r)
-							}
-							.Cmp(_, _, l, r, _) => {
-								chkAddr(l)
-								chkAddr(r)
-							}
-							.UnaryOp(_, _, s, _) => chkAddr(s)
-							.AtomicOp(_, _, p, v, ex, _) => {
-								chkAddr(p)
-								chkAddr(v)
-								chkAddr(ex)
-							}
-							.InlineAsm(_, ops, _, _) => {
-								for op in ops {
-									if op.vreg >= 0 {
-										chkAddr(op.vreg)
-									}
-								}
-							}
-							_ => {}
-						}
-					}
-				}
-			}
-		}
-
-		// Propagate vParam through Move / pointer-Cast / FieldAddr / IndexAddr
-		var pChanged = true
-		for pChanged {
-			pChanged = false
-			for blk in fn.blocks {
-				for inst in blk.insts {
-					match inst {
-						.Move(d, s, _, _) => {
-							if s >= 0 && s < nV && vParam[s] >= 0 {
-								let pIdx = vParam[s]
-								if d >= 0 && d < nV && defCnt[d] == 1 {
-									if vParam[d] < 0 {
-										vParam[d] = pIdx
-										pChanged = true
-									} else if vParam[d] != pIdx {
-										pNoEsc[pIdx] = false
-										pNoEsc[vParam[d]] = false
-									}
-								} else {
-									pNoEsc[pIdx] = false
-								}
-							}
-						}
-						.Cast(d, s, _, toK) => {
-							if s >= 0 && s < nV && vParam[s] >= 0 {
-								let pIdx = vParam[s]
-								let ptrLike = match toK {
-									.Ref => true
-									.Ptr => true
-									_ => false
-								}
-								if pKind[pIdx] == 1 && ptrLike && d >= 0 && d < nV && defCnt[d] == 1 {
-									if vParam[d] < 0 {
-										vParam[d] = pIdx
-										pChanged = true
-									} else if vParam[d] != pIdx {
-										pNoEsc[pIdx] = false
-										pNoEsc[vParam[d]] = false
-									}
-								} else {
-									pNoEsc[pIdx] = false
-								}
-							}
-						}
-						.FieldAddr(d, b, _) => {
-							if b >= 0 && b < nV && vParam[b] >= 0 {
-								let pIdx = vParam[b]
-								if pKind[pIdx] == 1 && d >= 0 && d < nV && defCnt[d] == 1 {
-									if vParam[d] < 0 {
-										vParam[d] = pIdx
-										pChanged = true
-									} else if vParam[d] != pIdx {
-										pNoEsc[pIdx] = false
-										pNoEsc[vParam[d]] = false
-									}
-								} else {
-									pNoEsc[pIdx] = false
-								}
-							}
-						}
-						.IndexAddr(d, b, ix, _) => {
-							if ix >= 0 && ix < nV && vParam[ix] >= 0 {
-								pNoEsc[vParam[ix]] = false
-							}
-							if b >= 0 && b < nV && vParam[b] >= 0 {
-								let pIdx = vParam[b]
-								if pKind[pIdx] == 1 && d >= 0 && d < nV && defCnt[d] == 1 {
-									if vParam[d] < 0 {
-										vParam[d] = pIdx
-										pChanged = true
-									} else if vParam[d] != pIdx {
-										pNoEsc[pIdx] = false
-										pNoEsc[vParam[d]] = false
-									}
-								} else {
-									pNoEsc[pIdx] = false
-								}
-							}
-						}
-						_ => {}
-					}
-				}
-			}
-		}
-
-		// Inspect all uses of vParam for direct escape or CallDirect propagation
-		let markPEsc = (v: I64) => {
-			if v >= 0 && v < nV && vParam[v] >= 0 {
-				pNoEsc[vParam[v]] = false
-			}
-		}
-		for blk in fn.blocks {
-			for inst in blk.insts {
-				match inst {
-					.Load(_, _, _, _, _) => {}
-					.GcLoad(_, _, _, _, _) => {}
-					.RawLoad(_, _, _, _, _) => {}
-					.ZeroMem(_, _) => {}
-					.CopyMem(_, _, _) => {}
-					.Move(_, _, _, _) => {}
-					.Cast(_, _, _, _) => {}
-					.FieldAddr(_, _, _) => {}
-					.IndexAddr(_, _, ix, _) => markPEsc(ix)
-					.Store(_, _, s, _, _) => markPEsc(s)
-					.GcStore(_, _, s, _, _) => markPEsc(s)
-					.RawStore(_, _, s, _, _) => markPEsc(s)
-					.BinOp(_, _, l, r, _) => {
-						markPEsc(l)
-						markPEsc(r)
-					}
-					.Cmp(_, _, l, r, _) => {
-						markPEsc(l)
-						markPEsc(r)
-					}
-					.UnaryOp(_, _, s, _) => markPEsc(s)
-					.CallDirect(_, sym, args, _, _) => {
-						let sbSafe = IrIsSbSafeUseSym(sym)
-						let listMask = IrIsListSafeUseSym(sym)
-						var ai = 0
-						for ai < args.Len() {
-							let av = args[ai]
-							if av >= 0 && av < nV && vParam[av] >= 0 {
-								let pIdx = vParam[av]
-								if pKind[pIdx] == 1 && sbSafe && ai == 0 {
-									// Safe non-escaping StringBuilder runtime method receiver
-								} else if pKind[pIdx] == 1 && listMask != 0 &&
-										((ai == 0 && (listMask & 1) != 0) || (ai == 1 && (listMask & 2) != 0)) {
-									// Safe non-escaping List runtime helper receiver/source
-								} else if analyzedFuncs.Has(sym) {
-									edges.Push(IrParamEscEdge{
-										callerFn: fn.name
-										callerPi: pIdx
-										calleeFn: sym
-										calleeAi: ai
-									})
-								} else {
-									pNoEsc[pIdx] = false
-								}
-							}
-							ai += 1
-						}
-					}
-					.CallExtern(_, _, _, args, _, _, _, _) => {
-						for a in args {
-							markPEsc(a)
-						}
-					}
-					.CallIndirect(_, fv, args, _, _, isCFunc) => {
-						let safeClosureCall = !isCFunc && fv >= 0 && fv < nV && vParam[fv] >= 0 &&
-							pKind[vParam[fv]] == 2
-						if !safeClosureCall {
-							markPEsc(fv)
-						}
-						for a in args {
-							markPEsc(a)
-						}
-					}
-					.CallDyn(_, dv, _, args, _, _) => {
-						markPEsc(dv)
-						for a in args {
-							markPEsc(a)
-						}
-					}
-					.MakeClosure(_, _, env) => markPEsc(env)
-					.MakeDynBox(_, dp, _) => markPEsc(dp)
-					.DynIsType(_, dv, _) => {
-						if !(dv >= 0 && dv < nV && vParam[dv] >= 0 && pKind[vParam[dv]] == 3) {
-							markPEsc(dv)
-						}
-					}
-					.DynDowncast(_, dv, _, _, _) => markPEsc(dv)
-					.PinEnter(_) => {}
-					.PinExit(_) => {}
-					.DeferPush(_, env, _) => markPEsc(env)
-					.DeferRunUntil(mr) => markPEsc(mr)
-					.RecoverCall(_, _, env, _, _) => markPEsc(env)
-					.Panic(mr) => markPEsc(mr)
-					.AtomicOp(_, _, p, v, ex, _) => {
-						markPEsc(p)
-						markPEsc(v)
-						markPEsc(ex)
-					}
-					.InlineAsm(_, _, _, _) => {
-						var zp = 0
-						for zp < pNoEsc.Len() {
-							pNoEsc[zp] = false
-							zp += 1
-						}
-					}
-					_ => {}
-				}
-			}
-			match blk.term {
-				.CondBr(c, _, _) => markPEsc(c)
-				.Switch(v, _, _, _) => markPEsc(v)
-				.Ret(hv, rv) => {
-					if hv {
-						markPEsc(rv)
-					}
-				}
-				_ => {}
-			}
-		}
-		summary.Set(fn.name, pNoEsc)
+		ci += 1
 	}
 
 	// Fixed-point backward propagation of escape across CallDirect edges
@@ -594,6 +643,38 @@ fun ComputeParamNoEscapeSummary(prog: ^IrProgram) -> Map[String, List[Bool]] {
 		}
 	}
 	summary
+}
+
+fun IrFuncHasAnyBackEdge(fn: ^IrFunc) -> Bool {
+	let nBlks = fn.blocks.Len()
+	var bi = 0
+	for bi < nBlks {
+		match fn.blocks[bi].term {
+			.Br(t) => {
+				if t >= 0 && t <= bi {
+					return true
+				}
+			}
+			.CondBr(_, tb, eb) => {
+				if (tb >= 0 && tb <= bi) || (eb >= 0 && eb <= bi) {
+					return true
+				}
+			}
+			.Switch(_, _, cs, db) => {
+				for cb in cs {
+					if cb >= 0 && cb <= bi {
+						return true
+					}
+				}
+				if db >= 0 && db <= bi {
+					return true
+				}
+			}
+			_ => {}
+		}
+		bi += 1
+	}
+	false
 }
 
 fun IrIsSbSafeUseSym(sym: String) -> Bool {
@@ -639,33 +720,40 @@ fun StackAllocStringBuildersForFunc(
 	if nV == 0 {
 		return false
 	}
-	let inLoop = IrNewBoolList(nB, false)
+	let hasBackEdge = IrFuncHasAnyBackEdge(fn)
+	let inLoop: List[Bool] = if hasBackEdge {
+		IrNewBoolList(nB, false)
+	} else {
+		[]
+	}
 	var bi = 0
-	for bi < nB {
-		let markR = (t: I64, cur: I64) => {
-			if t >= 0 && t <= cur && cur < nB {
-				var k = t
-				for k <= cur {
-					inLoop[k] = true
-					k += 1
+	if hasBackEdge {
+		for bi < nB {
+			let markR = (t: I64, cur: I64) => {
+				if t >= 0 && t <= cur && cur < nB {
+					var k = t
+					for k <= cur {
+						inLoop[k] = true
+						k += 1
+					}
 				}
 			}
-		}
-		match fn.blocks[bi].term {
-			.Br(t) => markR(t, bi)
-			.CondBr(_, tb, eb) => {
-				markR(tb, bi)
-				markR(eb, bi)
-			}
-			.Switch(_, _, cs, db) => {
-				for cb in cs {
-					markR(cb, bi)
+			match fn.blocks[bi].term {
+				.Br(t) => markR(t, bi)
+				.CondBr(_, tb, eb) => {
+					markR(tb, bi)
+					markR(eb, bi)
 				}
-				markR(db, bi)
+				.Switch(_, _, cs, db) => {
+					for cb in cs {
+						markR(cb, bi)
+					}
+					markR(db, bi)
+				}
+				_ => {}
 			}
-			_ => {}
+			bi += 1
 		}
-		bi += 1
 	}
 
 	let defCnt = IrNewI64List(nV, 0)
@@ -706,7 +794,7 @@ fun StackAllocStringBuildersForFunc(
 					}
 				}
 				.CallDirect(d, sym, args, _, _) => {
-					if !inLoop[bi] || allowLoopLocal {
+					if !(hasBackEdge && inLoop[bi]) || allowLoopLocal {
 						let isNew = sym == "lin_sb_new" && args.Len() == 0
 						let isCap = sym == "lin_sb_with_capacity" && args.Len() == 1
 						if (isNew || isCap) && d >= 0 && d < nV && defCnt[d] == 1 {
@@ -919,7 +1007,7 @@ fun StackAllocStringBuildersForFunc(
 	let markEsc = (v: I64, useBi: I64, usePos: I64) => {
 		if v >= 0 && v < nV && vCand[v] >= 0 {
 			let cid = vCand[v]
-			if inLoop[candBlk[cid]] && (useBi != candBlk[cid] || usePos <= candPos[cid]) {
+			if hasBackEdge && inLoop[candBlk[cid]] && (useBi != candBlk[cid] || usePos <= candPos[cid]) {
 				escaped[cid] = true
 			}
 		}
@@ -1224,6 +1312,41 @@ fun IrMergeCandSet(dst: List[I64], src: List[I64], alreadyOv: Bool, escaped: Lis
 	.(ch, false)
 }
 
+/// Inserts a single candidate id into `dst` (capped at 8) without allocating a temp list.
+fun IrAddCandToSet(dst: List[I64], c: I64, alreadyOv: Bool, escaped: List[Bool]) -> struct(Bool, Bool) {
+	if alreadyOv {
+		IrEscCandList(escaped, dst)
+		escaped[c] = true
+		return .(false, true)
+	}
+	for dc in dst {
+		if dc == c {
+			return .(false, false)
+		}
+	}
+	if dst.Len() >= 8 {
+		IrEscCandList(escaped, dst)
+		escaped[c] = true
+		return .(false, true)
+	}
+	dst.Push(c)
+	.(true, false)
+}
+
+/// Inserts a single vtable symbol into `dst` (capped at 8) without allocating a temp list.
+fun IrAddVtToSet(dst: List[String], s: String) -> struct(Bool, Bool) {
+	for ds in dst {
+		if ds == s {
+			return .(false, false)
+		}
+	}
+	if dst.Len() >= 8 {
+		return .(false, true)
+	}
+	dst.Push(s)
+	.(true, false)
+}
+
 /// Unions `src` vtable symbols into `dst` (capped at 8 distinct vtables). Returns `(changed, overflowed)`.
 fun IrMergeVtSet(dst: List[String], src: List[String]) -> struct(Bool, Bool) {
 	var ch = false
@@ -1299,63 +1422,50 @@ fun StackAllocBoxesForFunc(
 		return false
 	}
 
-	// Mark blocks inside any natural loop backedge range [target .. src]
-	let inLoop = IrNewBoolList(nB, false)
+	// Mark blocks inside any natural loop backedge range [target .. src] only when a backedge exists
+	let hasBackEdge = IrFuncHasAnyBackEdge(fn)
+	let inLoop: List[Bool] = if hasBackEdge {
+		IrNewBoolList(nB, false)
+	} else {
+		[]
+	}
 	var bi = 0
-	for bi < nB {
-		let markRange = (t: I64, cur: I64) => {
-			if t >= 0 && t <= cur && cur < nB {
-				var k = t
-				for k <= cur {
-					inLoop[k] = true
-					k += 1
+	if hasBackEdge {
+		for bi < nB {
+			let markRange = (t: I64, cur: I64) => {
+				if t >= 0 && t <= cur && cur < nB {
+					var k = t
+					for k <= cur {
+						inLoop[k] = true
+						k += 1
+					}
 				}
 			}
-		}
-		match fn.blocks[bi].term {
-			.Br(t) => markRange(t, bi)
-			.CondBr(_, tb, eb) => {
-				markRange(tb, bi)
-				markRange(eb, bi)
-			}
-			.Switch(_, _, cs, db) => {
-				for cb in cs {
-					markRange(cb, bi)
+			match fn.blocks[bi].term {
+				.Br(t) => markRange(t, bi)
+				.CondBr(_, tb, eb) => {
+					markRange(tb, bi)
+					markRange(eb, bi)
 				}
-				markRange(db, bi)
+				.Switch(_, _, cs, db) => {
+					for cb in cs {
+						markRange(cb, bi)
+					}
+					markRange(db, bi)
+				}
+				_ => {}
 			}
-			_ => {}
+			bi += 1
 		}
-		bi += 1
 	}
 
-	let loopHdrs: List[I64] = []
-	let loopLatches: List[I64] = []
-	let loopPres: List[I64] = []
-	IrCollectNaturalLoops(fn, loopHdrs, loopLatches, loopPres)
-	let blkLoopHdr = IrNewI64List(nB, -1)
-	let blkLoopLatch = IrNewI64List(nB, -1)
-	var li = 0
-	for li < loopHdrs.Len() {
-		let lh = loopHdrs[li]
-		let ll = loopLatches[li]
-		let span = ll - lh
-		if lh >= 0 && ll >= lh && ll < nB {
-			var k = lh
-			for k <= ll {
-				if blkLoopHdr[k] < 0 || span < blkLoopLatch[k] - blkLoopHdr[k] {
-					blkLoopHdr[k] = lh
-					blkLoopLatch[k] = ll
-				}
-				k += 1
-			}
-		}
-		li += 1
-	}
-
+	let hasWrapActive = allowDeep && hasWrapInst
 	let defCnt = IrNewI64List(nV, 0)
-	let uses = IrNewI64List(nV, 0)
-	var vi = 0
+	let uses: List[I64] = if hasWrapActive {
+		IrNewI64List(nV, 0)
+	} else {
+		[]
+	}
 	bi = 0
 	for bi < nB {
 		let blk = fn.blocks[bi]
@@ -1366,10 +1476,14 @@ fun StackAllocBoxesForFunc(
 			if d >= 0 && d < nV {
 				defCnt[d] = defCnt[d] + 1
 			}
-			IrMarkInstReads(uses, inst)
+			if hasWrapActive {
+				IrMarkInstReads(uses, inst)
+			}
 			ii += 1
 		}
-		IrMarkTermReads(uses, blk.term)
+		if hasWrapActive {
+			IrMarkTermReads(uses, blk.term)
+		}
 		bi += 1
 	}
 
@@ -1381,10 +1495,12 @@ fun StackAllocBoxesForFunc(
 	let candPos: List[I64] = []
 	let escaped: List[Bool] = []
 	let vCand = IrNewI64List(nV, -1)
+	var anyCandInLoop = false
 
 	bi = 0
 	for bi < nB {
-		if !inLoop[bi] || allowDeep {
+		let blkInLoop = hasBackEdge && inLoop[bi]
+		if !blkInLoop || allowDeep {
 			let blk = fn.blocks[bi]
 			var ii = 0
 			for ii < blk.insts.Len() {
@@ -1416,6 +1532,9 @@ fun StackAllocBoxesForFunc(
 								candPos.Push(ii)
 								escaped.Push(false)
 								vCand[d] = cid
+								if blkInLoop {
+									anyCandInLoop = true
+								}
 							}
 						}
 					}
@@ -1428,6 +1547,41 @@ fun StackAllocBoxesForFunc(
 	}
 	if candVReg.Len() == 0 {
 		return false
+	}
+
+	let needLoopDom = allowDeep && anyCandInLoop
+	let blkLoopHdr: List[I64] = if needLoopDom {
+		IrNewI64List(nB, -1)
+	} else {
+		[]
+	}
+	let blkLoopLatch: List[I64] = if needLoopDom {
+		IrNewI64List(nB, -1)
+	} else {
+		[]
+	}
+	if needLoopDom {
+		let loopHdrs: List[I64] = []
+		let loopLatches: List[I64] = []
+		let loopPres: List[I64] = []
+		IrCollectNaturalLoops(fn, loopHdrs, loopLatches, loopPres)
+		var li = 0
+		for li < loopHdrs.Len() {
+			let lh = loopHdrs[li]
+			let ll = loopLatches[li]
+			let span = ll - lh
+			if lh >= 0 && ll >= lh && ll < nB {
+				var k = lh
+				for k <= ll {
+					if blkLoopHdr[k] < 0 || span < blkLoopLatch[k] - blkLoopHdr[k] {
+						blkLoopHdr[k] = lh
+						blkLoopLatch[k] = ll
+					}
+					k += 1
+				}
+			}
+			li += 1
+		}
 	}
 
 	// Track single-write non-escaping local pointer slots (e.g. `let p = box T{...}`)
@@ -1452,7 +1606,7 @@ fun StackAllocBoxesForFunc(
 		} else {
 			sl.linType
 		}
-		let isWrapSlot = allowDeep && hasWrapInst && !sl.isPinned && !sl.isVarParam && sl.size == wrapSz &&
+		let isWrapSlot = hasWrapActive && !sl.isPinned && !sl.isVarParam && sl.size == wrapSz &&
 			(sem.IsFuncType(slType) || sem.IsDynType(slType))
 		slotEligible[si] = !isWrapSlot && !sl.isPinned && !sl.isVarParam && (sl.size == 4 || sl.size == 8)
 		wrapSlotEligible[si] = isWrapSlot
@@ -1488,6 +1642,14 @@ fun StackAllocBoxesForFunc(
 			wrapSlotEligible[sid] = false
 		}
 	}
+	// Compact provenance propagation edges:
+	//   0 = vreg copy (Move / ptrLike Cast / FieldAddr / IndexAddr.base): propA = d, propB = s
+	//   1 = slot store: propA = sid, propB = s
+	//   2 = slot load:  propA = d,   propB = sid
+	//   4 = escape src (non-ptrLike Cast / IndexAddr.ix): propA = -1, propB = s
+	let propKind: List[I64] = []
+	let propA: List[I64] = []
+	let propB: List[I64] = []
 	bi = 0
 	for bi < nB {
 		let blk = fn.blocks[bi]
@@ -1496,12 +1658,16 @@ fun StackAllocBoxesForFunc(
 			let inst = blk.insts[ii]
 			match inst {
 				.SlotAddr(_, _) => {}
-				.Load(_, a, off, _, lsz) => {
+				.Load(d, a, off, _, lsz) => {
 					if a >= 0 && a < nV && addrSlot[a] >= 0 {
 						let sid = addrSlot[a]
 						if off != 0 || lsz != fn.slots[sid].size {
 							slotEligible[sid] = false
 							wrapSlotEligible[sid] = false
+						} else if slotEligible[sid] {
+							propKind.Push(2)
+							propA.Push(d)
+							propB.Push(sid)
 						}
 					}
 				}
@@ -1516,6 +1682,10 @@ fun StackAllocBoxesForFunc(
 						if off != 0 || ssz != fn.slots[sid].size {
 							slotEligible[sid] = false
 							wrapSlotEligible[sid] = false
+						} else if slotEligible[sid] && s >= 0 && s < nV {
+							propKind.Push(1)
+							propA.Push(sid)
+							propB.Push(s)
 						}
 					}
 				}
@@ -1534,12 +1704,54 @@ fun StackAllocBoxesForFunc(
 					disqualAddr(s)
 				}
 				.ZeroMem(a, _) => disqualAddr(a)
-				.Move(_, s, _, _) => disqualAddr(s)
-				.Cast(_, s, _, _) => disqualAddr(s)
-				.FieldAddr(_, b, _) => disqualAddr(b)
-				.IndexAddr(_, b, ix, _) => {
+				.Move(d, s, _, _) => {
+					disqualAddr(s)
+					if s >= 0 && s < nV {
+						propKind.Push(0)
+						propA.Push(d)
+						propB.Push(s)
+					}
+				}
+				.Cast(d, s, _, toK) => {
+					disqualAddr(s)
+					if s >= 0 && s < nV {
+						let ptrLike = match toK {
+							.Ref => true
+							.Ptr => true
+							_ => false
+						}
+						if ptrLike {
+							propKind.Push(0)
+							propA.Push(d)
+							propB.Push(s)
+						} else {
+							propKind.Push(4)
+							propA.Push(-1)
+							propB.Push(s)
+						}
+					}
+				}
+				.FieldAddr(d, b, _) => {
+					disqualAddr(b)
+					if b >= 0 && b < nV {
+						propKind.Push(0)
+						propA.Push(d)
+						propB.Push(b)
+					}
+				}
+				.IndexAddr(d, b, ix, _) => {
 					disqualAddr(b)
 					disqualAddr(ix)
+					if ix >= 0 && ix < nV {
+						propKind.Push(4)
+						propA.Push(-1)
+						propB.Push(ix)
+					}
+					if b >= 0 && b < nV {
+						propKind.Push(0)
+						propA.Push(d)
+						propB.Push(b)
+					}
 				}
 				.BinOp(_, _, l, r, _) => {
 					disqualAddr(l)
@@ -1621,124 +1833,63 @@ fun StackAllocBoxesForFunc(
 		si += 1
 	}
 
-	// Propagate candidate address provenance through Move / pointer-Cast / FieldAddr / IndexAddr / single-write local slots
-	var changed = true
-	for changed {
-		changed = false
-		for blk in fn.blocks {
-			for inst in blk.insts {
-				match inst {
-					.Move(d, s, _, _) => {
-						if s >= 0 && s < nV && vCand[s] >= 0 {
-							let cid = vCand[s]
-							if d >= 0 && d < nV && defCnt[d] == 1 {
-								if vCand[d] < 0 {
-									vCand[d] = cid
-									changed = true
-								} else if vCand[d] != cid {
-									escaped[cid] = true
-									escaped[vCand[d]] = true
-								}
-							} else {
+	// Propagate candidate address provenance over the compact edge list
+	let nProp = propKind.Len()
+	if nProp > 0 {
+		var changed = true
+		for changed {
+			changed = false
+			var pi = 0
+			for pi < nProp {
+				let pk = propKind[pi]
+				let pa = propA[pi]
+				let pb = propB[pi]
+				if pk == 0 {
+					if vCand[pb] >= 0 {
+						let cid = vCand[pb]
+						if pa >= 0 && pa < nV && defCnt[pa] == 1 {
+							if vCand[pa] < 0 {
+								vCand[pa] = cid
+								changed = true
+							} else if vCand[pa] != cid {
 								escaped[cid] = true
+								escaped[vCand[pa]] = true
 							}
+						} else {
+							escaped[cid] = true
 						}
 					}
-					.Store(a, off, s, _, ssz) => {
-						if a >= 0 && a < nV && addrSlot[a] >= 0 && off == 0 &&
-								ssz == fn.slots[addrSlot[a]].size && s >= 0 && s < nV &&
-								vCand[s] >= 0 {
-							let sid = addrSlot[a]
-							if slotEligible[sid] {
-								let cid = vCand[s]
-								if slotCand[sid] < 0 {
-									slotCand[sid] = cid
-									changed = true
-								} else if slotCand[sid] != cid {
-									escaped[cid] = true
-									escaped[slotCand[sid]] = true
-									slotEligible[sid] = false
-								}
-							}
+				} else if pk == 1 {
+					if vCand[pb] >= 0 && slotEligible[pa] {
+						let cid = vCand[pb]
+						if slotCand[pa] < 0 {
+							slotCand[pa] = cid
+							changed = true
+						} else if slotCand[pa] != cid {
+							escaped[cid] = true
+							escaped[slotCand[pa]] = true
+							slotEligible[pa] = false
 						}
 					}
-					.Load(d, a, off, _, lsz) => {
-						if a >= 0 && a < nV && addrSlot[a] >= 0 && off == 0 && lsz == fn.slots[addrSlot[a]].size {
-							let sid = addrSlot[a]
-							if slotEligible[sid] && slotCand[sid] >= 0 {
-								let cid = slotCand[sid]
-								if d >= 0 && d < nV && defCnt[d] == 1 {
-									if vCand[d] < 0 {
-										vCand[d] = cid
-										changed = true
-									} else if vCand[d] != cid {
-										escaped[cid] = true
-										escaped[vCand[d]] = true
-									}
-								} else {
-									escaped[cid] = true
-								}
-							}
-						}
-					}
-					.Cast(d, s, _, toK) => {
-						if s >= 0 && s < nV && vCand[s] >= 0 {
-							let cid = vCand[s]
-							let ptrLike = match toK {
-								.Ref => true
-								.Ptr => true
-								_ => false
-							}
-							if ptrLike && d >= 0 && d < nV && defCnt[d] == 1 {
-								if vCand[d] < 0 {
-									vCand[d] = cid
-									changed = true
-								} else if vCand[d] != cid {
-									escaped[cid] = true
-									escaped[vCand[d]] = true
-								}
-							} else {
+				} else if pk == 2 {
+					if slotEligible[pb] && slotCand[pb] >= 0 {
+						let cid = slotCand[pb]
+						if pa >= 0 && pa < nV && defCnt[pa] == 1 {
+							if vCand[pa] < 0 {
+								vCand[pa] = cid
+								changed = true
+							} else if vCand[pa] != cid {
 								escaped[cid] = true
+								escaped[vCand[pa]] = true
 							}
+						} else {
+							escaped[cid] = true
 						}
 					}
-					.FieldAddr(d, b, _) => {
-						if b >= 0 && b < nV && vCand[b] >= 0 {
-							let cid = vCand[b]
-							if d >= 0 && d < nV && defCnt[d] == 1 {
-								if vCand[d] < 0 {
-									vCand[d] = cid
-									changed = true
-								} else if vCand[d] != cid {
-									escaped[cid] = true
-									escaped[vCand[d]] = true
-								}
-							} else {
-								escaped[cid] = true
-							}
-						}
-					}
-					.IndexAddr(d, b, ix, _) => {
-						if ix >= 0 && ix < nV && vCand[ix] >= 0 {
-							escaped[vCand[ix]] = true
-						}
-						if b >= 0 && b < nV && vCand[b] >= 0 {
-							let cid = vCand[b]
-							if d >= 0 && d < nV && defCnt[d] == 1 {
-								if vCand[d] < 0 {
-									vCand[d] = cid
-									changed = true
-								} else if vCand[d] != cid {
-									escaped[cid] = true
-									escaped[vCand[d]] = true
-								}
-							} else {
-								escaped[cid] = true
-							}
-						}
-					}
-					_ => {}
+				} else if vCand[pb] >= 0 {
+					escaped[vCand[pb]] = true
 				}
+				pi += 1
 			}
 		}
 	}
@@ -1746,7 +1897,6 @@ fun StackAllocBoxesForFunc(
 	// Phase 3B/3C: Track non-escaping closure (`MakeClosure`) and `dyn Trait` (`MakeDynBox`)
 	// wrapper provenance through `Move` and 2-word `wrapSlotEligible` local slots using compact
 	// lazily-allocated pools (0 allocations for functions without MakeClosure / MakeDynBox).
-	let hasWrapActive = allowDeep && hasWrapInst
 	let vWrapKind: List[I64] = if hasWrapActive {
 		IrNewI64List(nV, 0)
 	} else {
@@ -1802,7 +1952,7 @@ fun StackAllocBoxesForFunc(
 										dynVtPool.Push([])
 										vWrapIdx[cd] = pid
 									}
-									let .(_, ov) = IrMergeCandSet(wrapCandPool[pid], [cid], vWrapOverflow[cd], escaped)
+									let .(_, ov) = IrAddCandToSet(wrapCandPool[pid], cid, vWrapOverflow[cd], escaped)
 									if ov {
 										vWrapOverflow[cd] = true
 									}
@@ -1829,8 +1979,8 @@ fun StackAllocBoxesForFunc(
 									dynVtPool.Push([])
 									vWrapIdx[dd] = pid
 								}
-								let .(_, ovC) = IrMergeCandSet(wrapCandPool[pid], [cid], vWrapOverflow[dd], escaped)
-								let .(_, ovV) = IrMergeVtSet(dynVtPool[pid], [vtSym])
+								let .(_, ovC) = IrAddCandToSet(wrapCandPool[pid], cid, vWrapOverflow[dd], escaped)
+								let .(_, ovV) = IrAddVtToSet(dynVtPool[pid], vtSym)
 								if ovC || ovV {
 									vWrapOverflow[dd] = true
 									IrEscCandList(escaped, wrapCandPool[pid])
@@ -1908,7 +2058,7 @@ fun StackAllocBoxesForFunc(
 										let wk = vWrapKind[s]
 										let spid = vWrapIdx[s]
 										for cid in wrapCandPool[spid] {
-											if inLoop[candBlk[cid]] &&
+											if hasBackEdge && inLoop[candBlk[cid]] &&
 													(wrapSlotWriteCnt[sid] != 1 || wrapSlotWriteBlk[sid] != candBlk[cid]) {
 												escaped[cid] = true
 											}
@@ -2018,9 +2168,17 @@ fun StackAllocBoxesForFunc(
 	}
 
 	// Check which loop-local candidates dominate their entire natural loop body
-	let candDomLoop = IrNewBoolList(candVReg.Len(), false)
-	let candLoopSkipBlk = IrNewI64List(candVReg.Len(), -1)
-	if allowDeep {
+	let candDomLoop: List[Bool] = if needLoopDom {
+		IrNewBoolList(candVReg.Len(), false)
+	} else {
+		[]
+	}
+	let candLoopSkipBlk: List[I64] = if needLoopDom {
+		IrNewI64List(candVReg.Len(), -1)
+	} else {
+		[]
+	}
+	if needLoopDom {
 		var dci = 0
 		for dci < candVReg.Len() {
 			let cb = candBlk[dci]
@@ -2073,8 +2231,8 @@ fun StackAllocBoxesForFunc(
 	// enforcing same-block (or dominated natural loop body) strictly-after rule for loop-local allocations.
 	let checkCandLoopLocal = (cid: I64, useBi: I64, usePos: I64) => {
 		let cb = candBlk[cid]
-		if inLoop[cb] {
-			if candDomLoop[cid] {
+		if hasBackEdge && inLoop[cb] {
+			if needLoopDom && candDomLoop[cid] {
 				let ll = blkLoopLatch[cb]
 				if useBi < cb || useBi > ll || useBi == candLoopSkipBlk[cid] ||
 						(useBi == cb && usePos <= candPos[cid]) {
@@ -2125,8 +2283,8 @@ fun StackAllocBoxesForFunc(
 						if slotWrapKind[sid] > 0 {
 							for cid in wrapCandPool[slotWrapIdx[sid]] {
 								checkCandLoopLocal(cid, bi, ii)
-								if inLoop[candBlk[cid]] && bi == wrapSlotWriteBlk[sid] &&
-										ii <= wrapSlotWritePos[sid] {
+								if hasBackEdge && inLoop[candBlk[cid]] &&
+										bi == wrapSlotWriteBlk[sid] && ii <= wrapSlotWritePos[sid] {
 									escaped[cid] = true
 								}
 							}
@@ -2376,7 +2534,7 @@ fun StackAllocBoxesForFunc(
 	}
 
 	// Downgrade promoted pointer vreg kinds from .Ref -> .Ptr so backends don't scan stack addresses as heap roots
-	vi = 0
+	var vi = 0
 	for vi < nV {
 		let cid = vCand[vi]
 		if cid >= 0 && candSlot[cid] >= 0 {
@@ -2500,33 +2658,40 @@ fun StackAllocRawListsForFunc(
 	if nV == 0 {
 		return false
 	}
-	let inLoop = IrNewBoolList(nB, false)
+	let hasBackEdge = IrFuncHasAnyBackEdge(fn)
+	let inLoop: List[Bool] = if hasBackEdge {
+		IrNewBoolList(nB, false)
+	} else {
+		[]
+	}
 	var bi = 0
-	for bi < nB {
-		let markR = (t: I64, cur: I64) => {
-			if t >= 0 && t <= cur && cur < nB {
-				var k = t
-				for k <= cur {
-					inLoop[k] = true
-					k += 1
+	if hasBackEdge {
+		for bi < nB {
+			let markR = (t: I64, cur: I64) => {
+				if t >= 0 && t <= cur && cur < nB {
+					var k = t
+					for k <= cur {
+						inLoop[k] = true
+						k += 1
+					}
 				}
 			}
-		}
-		match fn.blocks[bi].term {
-			.Br(t) => markR(t, bi)
-			.CondBr(_, tb, eb) => {
-				markR(tb, bi)
-				markR(eb, bi)
-			}
-			.Switch(_, _, cs, db) => {
-				for cb in cs {
-					markR(cb, bi)
+			match fn.blocks[bi].term {
+				.Br(t) => markR(t, bi)
+				.CondBr(_, tb, eb) => {
+					markR(tb, bi)
+					markR(eb, bi)
 				}
-				markR(db, bi)
+				.Switch(_, _, cs, db) => {
+					for cb in cs {
+						markR(cb, bi)
+					}
+					markR(db, bi)
+				}
+				_ => {}
 			}
-			_ => {}
+			bi += 1
 		}
-		bi += 1
 	}
 
 	let defCnt = IrNewI64List(nV, 0)
@@ -2579,9 +2744,11 @@ fun StackAllocRawListsForFunc(
 	let candCapObserved: List[Bool] = []
 	let escaped: List[Bool] = []
 	let vCand = IrNewI64List(nV, -1)
+	var anyCandInLoop = false
 	bi = 0
 	for bi < nB {
-		if !inLoop[bi] || allowLoopLocal {
+		let blkInLoop = hasBackEdge && inLoop[bi]
+		if !blkInLoop || allowLoopLocal {
 			let blk = fn.blocks[bi]
 			var ii = 0
 			for ii < blk.insts.Len() {
@@ -2630,6 +2797,9 @@ fun StackAllocRawListsForFunc(
 									candCapObserved.Push(false)
 									escaped.Push(false)
 									vCand[d] = cid
+									if blkInLoop {
+										anyCandInLoop = true
+									}
 								}
 							}
 						}
@@ -2684,17 +2854,24 @@ fun StackAllocRawListsForFunc(
 			slotEligible[addrSlot[v]] = false
 		}
 	}
+	let propKind: List[I64] = []
+	let propA: List[I64] = []
+	let propB: List[I64] = []
 	bi = 0
 	for bi < nB {
 		let blk = fn.blocks[bi]
 		for inst in blk.insts {
 			match inst {
 				.SlotAddr(_, _) => {}
-				.Load(_, a, off, _, lsz) => {
+				.Load(d, a, off, _, lsz) => {
 					if a >= 0 && a < nV && addrSlot[a] >= 0 {
 						let sid = addrSlot[a]
 						if off != 0 || lsz != 8 {
 							slotEligible[sid] = false
+						} else if slotEligible[sid] {
+							propKind.Push(2)
+							propA.Push(d)
+							propB.Push(sid)
 						}
 					}
 				}
@@ -2706,15 +2883,26 @@ fun StackAllocRawListsForFunc(
 						slotWriteBlk[sid] = bi
 						if off != 0 || ssz != 8 {
 							slotEligible[sid] = false
+						} else if slotEligible[sid] && s >= 0 && s < nV {
+							propKind.Push(1)
+							propA.Push(sid)
+							propB.Push(s)
 						}
 					}
 				}
+				.Move(d, a, _, _) => {
+					disqualSlot(a)
+					if a >= 0 && a < nV {
+						propKind.Push(0)
+						propA.Push(d)
+						propB.Push(a)
+					}
+				}
 				.GcLoad(_, a, _, _, _) | .RawLoad(_, a, _, _, _) | .ZeroMem(a, _) |
-					.Move(_, a, _, _) | .Cast(_, a, _, _) | .FieldAddr(_, a, _) |
-					.UnaryOp(_, _, a, _) | .MakeClosure(_, _, a) | .MakeDynBox(_, a, _) |
-					.DynIsType(_, a, _) | .DynDowncast(_, a, _, _, _) | .PinEnter(a) | .PinExit(a) |
-					.DeferPush(_, a, _) | .DeferRunUntil(a) | .RecoverCall(_, _, a, _, _) |
-					.Panic(a) => disqualSlot(a)
+					.Cast(_, a, _, _) | .FieldAddr(_, a, _) | .UnaryOp(_, _, a, _) |
+					.MakeClosure(_, _, a) | .MakeDynBox(_, a, _) | .DynIsType(_, a, _) |
+					.DynDowncast(_, a, _, _, _) | .PinEnter(a) | .PinExit(a) | .DeferPush(_, a, _) |
+					.DeferRunUntil(a) | .RecoverCall(_, _, a, _, _) | .Panic(a) => disqualSlot(a)
 				.GcStore(a, _, s, _, _) | .RawStore(a, _, s, _, _) | .CopyMem(a, s, _) |
 					.IndexAddr(_, a, s, _) | .BinOp(_, _, a, s, _) | .Cmp(_, _, a, s, _) => {
 					disqualSlot(a)
@@ -2772,142 +2960,153 @@ fun StackAllocRawListsForFunc(
 		si += 1
 	}
 
-	var changed = true
-	for changed {
-		changed = false
-		for blk in fn.blocks {
-			for inst in blk.insts {
-				match inst {
-					.Move(d, s, _, _) => {
-						if s >= 0 && s < nV && vCand[s] >= 0 {
-							let cid = vCand[s]
-							if d >= 0 && d < nV && defCnt[d] == 1 {
-								if vCand[d] < 0 {
-									vCand[d] = cid
-									changed = true
-								} else if vCand[d] != cid {
-									escaped[cid] = true
-									escaped[vCand[d]] = true
-								}
-							} else {
+	let nProp = propKind.Len()
+	if nProp > 0 {
+		var changed = true
+		for changed {
+			changed = false
+			var pi = 0
+			for pi < nProp {
+				let pk = propKind[pi]
+				let pa = propA[pi]
+				let pb = propB[pi]
+				if pk == 0 {
+					if vCand[pb] >= 0 {
+						let cid = vCand[pb]
+						if pa >= 0 && pa < nV && defCnt[pa] == 1 {
+							if vCand[pa] < 0 {
+								vCand[pa] = cid
+								changed = true
+							} else if vCand[pa] != cid {
 								escaped[cid] = true
+								escaped[vCand[pa]] = true
 							}
+						} else {
+							escaped[cid] = true
 						}
 					}
-					.Store(a, off, s, _, ssz) => {
-						if a >= 0 && a < nV && addrSlot[a] >= 0 && off == 0 && ssz == 8 &&
-								s >= 0 && s < nV && vCand[s] >= 0 {
-							let sid = addrSlot[a]
-							if slotEligible[sid] {
-								let cid = vCand[s]
-								if inLoop[candBlk[cid]] && slotWriteBlk[sid] != candBlk[cid] {
-									escaped[cid] = true
-								}
-								if slotCand[sid] < 0 {
-									slotCand[sid] = cid
-									changed = true
-								} else if slotCand[sid] != cid {
-									escaped[cid] = true
-									escaped[slotCand[sid]] = true
-									slotEligible[sid] = false
-								}
-							}
+				} else if pk == 1 {
+					if vCand[pb] >= 0 && slotEligible[pa] {
+						let cid = vCand[pb]
+						if hasBackEdge && inLoop[candBlk[cid]] && slotWriteBlk[pa] != candBlk[cid] {
+							escaped[cid] = true
+						}
+						if slotCand[pa] < 0 {
+							slotCand[pa] = cid
+							changed = true
+						} else if slotCand[pa] != cid {
+							escaped[cid] = true
+							escaped[slotCand[pa]] = true
+							slotEligible[pa] = false
 						}
 					}
-					.Load(d, a, off, _, lsz) => {
-						if a >= 0 && a < nV && addrSlot[a] >= 0 && off == 0 && lsz == 8 {
-							let sid = addrSlot[a]
-							if slotEligible[sid] && slotCand[sid] >= 0 {
-								let cid = slotCand[sid]
-								if d >= 0 && d < nV && defCnt[d] == 1 {
-									if vCand[d] < 0 {
-										vCand[d] = cid
-										changed = true
-									} else if vCand[d] != cid {
-										escaped[cid] = true
-										escaped[vCand[d]] = true
-									}
-								} else {
-									escaped[cid] = true
-								}
-							}
+				} else if slotEligible[pb] && slotCand[pb] >= 0 {
+					let cid = slotCand[pb]
+					if pa >= 0 && pa < nV && defCnt[pa] == 1 {
+						if vCand[pa] < 0 {
+							vCand[pa] = cid
+							changed = true
+						} else if vCand[pa] != cid {
+							escaped[cid] = true
+							escaped[vCand[pa]] = true
 						}
+					} else {
+						escaped[cid] = true
 					}
-					_ => {}
 				}
+				pi += 1
 			}
 		}
 	}
 
-	let loopHdrs: List[I64] = []
-	let loopLatches: List[I64] = []
-	let loopPres: List[I64] = []
-	IrCollectNaturalLoops(fn, loopHdrs, loopLatches, loopPres)
-	let blkLoopHdr = IrNewI64List(nB, -1)
-	let blkLoopLatch = IrNewI64List(nB, -1)
-	var li = 0
-	for li < loopHdrs.Len() {
-		let lh = loopHdrs[li]
-		let ll = loopLatches[li]
-		let span = ll - lh
-		if lh >= 0 && ll >= lh && ll < nB {
-			var k = lh
-			for k <= ll {
-				if blkLoopHdr[k] < 0 || span < blkLoopLatch[k] - blkLoopHdr[k] {
-					blkLoopHdr[k] = lh
-					blkLoopLatch[k] = ll
-				}
-				k += 1
-			}
-		}
-		li += 1
+	let needLoopDom = allowLoopLocal && anyCandInLoop
+	let blkLoopHdr: List[I64] = if needLoopDom {
+		IrNewI64List(nB, -1)
+	} else {
+		[]
 	}
-	let candDomLoop = IrNewBoolList(candVReg.Len(), false)
-	let candLoopSkipBlk = IrNewI64List(candVReg.Len(), -1)
-	var dci = 0
-	for dci < candVReg.Len() {
-		let cb = candBlk[dci]
-		let lh = blkLoopHdr[cb]
-		let ll = blkLoopLatch[cb]
-		if lh >= 0 && ll >= lh {
-			if cb == lh {
-				candDomLoop[dci] = true
-			} else if cb == lh + 1 {
-				let isLoopExit = (b: I64) => {
-					if b <= lh || b > ll {
-						return true
+	let blkLoopLatch: List[I64] = if needLoopDom {
+		IrNewI64List(nB, -1)
+	} else {
+		[]
+	}
+	let candDomLoop: List[Bool] = if needLoopDom {
+		IrNewBoolList(candVReg.Len(), false)
+	} else {
+		[]
+	}
+	let candLoopSkipBlk: List[I64] = if needLoopDom {
+		IrNewI64List(candVReg.Len(), -1)
+	} else {
+		[]
+	}
+	if needLoopDom {
+		let loopHdrs: List[I64] = []
+		let loopLatches: List[I64] = []
+		let loopPres: List[I64] = []
+		IrCollectNaturalLoops(fn, loopHdrs, loopLatches, loopPres)
+		var li = 0
+		for li < loopHdrs.Len() {
+			let lh = loopHdrs[li]
+			let ll = loopLatches[li]
+			let span = ll - lh
+			if lh >= 0 && ll >= lh && ll < nB {
+				var k = lh
+				for k <= ll {
+					if blkLoopHdr[k] < 0 || span < blkLoopLatch[k] - blkLoopHdr[k] {
+						blkLoopHdr[k] = lh
+						blkLoopLatch[k] = ll
 					}
-					match fn.blocks[b].term {
-						.Ret(_, _) => true
-						.Unreachable => true
-						.Br(t) => t < lh || t > ll
-						_ => false
-					}
-				}
-				match fn.blocks[lh].term {
-					.Br(t) => {
-						if t == cb {
-							candDomLoop[dci] = true
-						}
-					}
-					.CondBr(_, tb, eb) => {
-						if tb == cb && isLoopExit(eb) {
-							candDomLoop[dci] = true
-							if eb > lh && eb <= ll {
-								candLoopSkipBlk[dci] = eb
-							}
-						} else if eb == cb && isLoopExit(tb) {
-							candDomLoop[dci] = true
-							if tb > lh && tb <= ll {
-								candLoopSkipBlk[dci] = tb
-							}
-						}
-					}
-					_ => {}
+					k += 1
 				}
 			}
+			li += 1
 		}
-		dci += 1
+		var dci = 0
+		for dci < candVReg.Len() {
+			let cb = candBlk[dci]
+			let lh = blkLoopHdr[cb]
+			let ll = blkLoopLatch[cb]
+			if lh >= 0 && ll >= lh {
+				if cb == lh {
+					candDomLoop[dci] = true
+				} else if cb == lh + 1 {
+					let isLoopExit = (b: I64) => {
+						if b <= lh || b > ll {
+							return true
+						}
+						match fn.blocks[b].term {
+							.Ret(_, _) => true
+							.Unreachable => true
+							.Br(t) => t < lh || t > ll
+							_ => false
+						}
+					}
+					match fn.blocks[lh].term {
+						.Br(t) => {
+							if t == cb {
+								candDomLoop[dci] = true
+							}
+						}
+						.CondBr(_, tb, eb) => {
+							if tb == cb && isLoopExit(eb) {
+								candDomLoop[dci] = true
+								if eb > lh && eb <= ll {
+									candLoopSkipBlk[dci] = eb
+								}
+							} else if eb == cb && isLoopExit(tb) {
+								candDomLoop[dci] = true
+								if tb > lh && tb <= ll {
+									candLoopSkipBlk[dci] = tb
+								}
+							}
+						}
+						_ => {}
+					}
+				}
+			}
+			dci += 1
+		}
 	}
 
 	let markEsc = (v: I64) => {
@@ -2919,8 +3118,8 @@ fun StackAllocRawListsForFunc(
 		if v >= 0 && v < nV && vCand[v] >= 0 {
 			let cid = vCand[v]
 			let cb = candBlk[cid]
-			if inLoop[cb] {
-				if candDomLoop[cid] {
+			if hasBackEdge && inLoop[cb] {
+				if needLoopDom && candDomLoop[cid] {
 					let ll = blkLoopLatch[cb]
 					if useBi < cb || useBi > ll || useBi == candLoopSkipBlk[cid] ||
 							(useBi == cb && usePos <= candPos[cid]) {
@@ -3248,17 +3447,19 @@ fun RunStackAllocBoxesPass(
 		return out
 	}
 	let nWorkers = if n < maxW { n } else { maxW }
-	let nextIdx = box atomic.I64.New(0)
 	let funcs = prog.funcs
+	let order = IrOrderFuncsDesc(funcs, 0, n)
+	let nextPos = box atomic.I64.New(0)
 	let tasks: List[Task[I64]] = []
 	var w = 0
 	for w < nWorkers {
 		let tk = spawn {
 			for {
-				let fi = nextIdx.FetchAdd(1)
-				if fi >= n {
+				let pos = nextPos.FetchAdd(1)
+				if pos >= n {
 					break
 				}
+				let fi = order[pos]
 				let p1 = StackAllocBoxesForFunc(funcs[fi], prog, paramNoEsc, descToLayoutId, vtableBySym, allowDeep)
 				let p2 = if allowDeep && sbLayoutId >= 0 {
 					StackAllocStringBuildersForFunc(funcs[fi], sbLayoutId, true, paramNoEsc)
