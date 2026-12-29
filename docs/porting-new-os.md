@@ -1,0 +1,162 @@
+# 移植 Lin 到新操作系统（PAL 抽象层指南）
+
+本指南定义 Lin 的**双层 PAL（Platform Abstraction Layer）契约**、表驱动 OS 常量与 ELF 元数据收口规范，以及将 Lin 移植到**新 POSIX OS** 或 **非 POSIX 自研 OS** 的标准流程。
+
+---
+
+## 1. 目标能力矩阵与零虚假桩铁律
+
+Lin 标准库（`std/`）全部能力裁剪严格绑定 **`BuildTarget.HAS_*` 能力位**（而非硬编码 OS 枚举），严守「**绝不提供虚假运行时桩**」铁律：未声明的能力一律在编译期由 `SEM065` 拦截，已声明的能力自动解锁对应 `std` 模块。
+
+| 目标类型 | 示例 Target | `HAS_GC` | `HAS_THREADS` | `HAS_FS` | `HAS_PROCESS` | `HAS_NET` | TLS 模型 | 典型产物 |
+|---|---|---:|---:|---:|---:|---:|---|---|
+| 裸机 / UEFI | `x86_64-none` / `aarch64-uefi` | `false` | `false` | `false` | `false` | `false` | 无 | 静态 `.elf` / `.efi` |
+| 浏览器 / JS | `wasm32-none` / `js` | `true`（单线程） | `false` | `false` | `false` | `false` | 全局静态 | `.wasm` / `.mjs` |
+| WASI | `wasm32-wasi` | `true`（单线程） | `false` | `true` | `true` | `false` | 全局静态 | `.wasm` |
+| 自研 OS（Phase 3 规划） | `<arch>-custom` | `true`（单线程） | `false` | `false` | `false` | `false` | 非 `PT_TLS` 全局静态 | `--static` `.a` + `lin_pal.h` |
+| 宿主原生 OS | `linux` / `macos` / `windows` / `freebsd` / `android` / `ohos` / `ios` | `true`（多线程 STW） | `true` | `true` | `true` | `true` | `PT_TLS` / OS TLS | 可执行文件 / `.so` / `.a` |
+
+只要目标点亮 `HAS_GC = true`（即便 `HAS_THREADS/FS/NET/PROCESS` 全为 `false`），即可**零改动复用**全部 `core.*` 以及全部纯 GC 标准库：`std.alloc`、`std.bytes`、`std.strings`、`std.json`、`std.serde`、`std.crypto`、`std.encoding`、`std.hash`、`std.io`、`std.path`、`std.testing`。
+
+---
+
+## 2. Tier 0 最小自举 PAL 契约（12 个 C ABI 原语）
+
+权威契约定义在 [`runtime/pal/pal_contract.lin`](../runtime/pal/pal_contract.lin)，配套独立 C 头文件为 [`runtime/pal/lin_pal.h`](../runtime/pal/lin_pal.h)（零 POSIX 头文件依赖，仅依赖 `<stddef.h>` / `<stdint.h>`），参考实现见 [`runtime/pal/lin_pal_posix_stub.c`](../runtime/pal/lin_pal_posix_stub.c)（~65 行 POSIX 模板）。
+
+| # | C ABI 符号 | 级别 | 单线程 GC 必需 | C 签名与契约语义 |
+|---:|---|---|:---:|---|
+| 1 | `lin_pal_alloc_pages` | 必需 | 是 | `void* lin_pal_alloc_pages(size_t bytes, size_t align)` — 分配按 `align`（2 的幂，≥ 页大小）对齐且清零的虚拟内存；OOM 返回 `NULL` |
+| 2 | `lin_pal_free_pages` | 必需 | 是 | `void lin_pal_free_pages(void* ptr, size_t bytes)` — 释放由 `lin_pal_alloc_pages` 分配的内存 |
+| 3 | `lin_pal_write_stdout` | 必需 | 是 | `int64_t lin_pal_write_stdout(const uint8_t* data, size_t len)` — 写 UTF-8 字节到标准输出；返回已写字节数或负错误码 |
+| 4 | `lin_pal_write_stderr` | 必需 | 是 | `int64_t lin_pal_write_stderr(const uint8_t* data, size_t len)` — 写诊断 / panic 输出到标准错误 |
+| 5 | `lin_pal_exit` | 必需 | 是 | `void lin_pal_exit(int32_t code)` — 以状态码 `code` 正常退出进程（不返回） |
+| 6 | `lin_pal_abort` | 必需 | 是 | `void lin_pal_abort(void)` — 不可恢复 panic / OOM 时立即中止（不返回） |
+| 7 | `lin_pal_monotonic_ns` | 必需 | 是 | `int64_t lin_pal_monotonic_ns(void)` — 单调递增纳秒时钟（供计时与 GC 节奏控制） |
+| 8 | `lin_pal_wall_ns` | 必需 | 是 | `int64_t lin_pal_wall_ns(void)` — Unix 纪元纳秒时间戳（自 `1970-01-01T00:00:00Z`） |
+| 9 | `lin_pal_random_bytes` | 必需 | 是 | `int32_t lin_pal_random_bytes(uint8_t* dst, size_t len)` — 填充密码学安全随机字节（Map 哈希种子、`std.rand`、`std.crypto`）；成功返回 `0` |
+| 10 | `lin_pal_stack_bounds` | 必需 | 否（可返回 0） | `int32_t lin_pal_stack_bounds(uintptr_t* out_low, uintptr_t* out_high)` — 查询当前线程栈边界 `[low, high)`；单线程 GC 可将两输出置 0 并返回 `0` |
+| 11 | `lin_pal_yield` | 可选 | 否 | `void lin_pal_yield(void)` — 协作让出 CPU 提示（单核/单线程可空实现） |
+| 12 | `lin_pal_sleep_ns` | 可选 | 否 | `void lin_pal_sleep_ns(int64_t ns)` — 休眠 `ns` 纳秒（无定时器需求时可空实现） |
+
+---
+
+## 3. Tier 1 并发 / 网络 / 文件系统 / 进程契约
+
+Tier 1 原语仅在目标声明对应 `BuildTarget.HAS_*` 能力位时启用：
+
+| 域 | 绑定能力位 | 职责与实现要点 |
+|---|---|---|
+| 线程与同步 | `HAS_THREADS` | OS 线程创建/回收（`pthread_create`/`join`）、互斥锁与条件变量、TLS 线程析构器、GC STW 安全点协作 |
+| 异步 Netpoller | `HAS_NET` | `epoll`（Linux/Android/OHOS）、`kqueue`（macOS/FreeBSD）、IOCP（Windows）；Phase 2 `posix-generic` 将提供基于 POSIX `poll(2)` 的通用后端（注意水平触发 LT 必须在唤醒后立即摘除兴趣位防止 100% CPU 忙等） |
+| 文件系统 | `HAS_FS` | `open`/`read`/`write`/`close`/`stat`/`lstat`/`opendir`/`readdir`/`mkdir`/`rename`/`remove` 及 `errno` 映射 |
+| 进程与信号 | `HAS_PROCESS` | `argv`/`environ`/`getcwd`/`chdir`/`spawn`/`wait`/`kill` 及异步信号安全自管道 `sigaction` |
+| CPU 特性探测 | 无（零 GC） | [`core/cpu/cpu.lin`](../core/cpu/cpu.lin) 对未知/自定义 OS 自动安全回退至 `BaselineFeatureMask()`（AArch64 为 `FEAT_ASIMD`，其他非 x86_64 架构为 `0`），绝不发出非法 OS syscall |
+
+---
+
+## 4. 新增 POSIX OS 移植清单（表驱动）
+
+Phase 1 已将运行时 OS 常量/结构体偏移与目标 ELF 链接元数据收口为表驱动单一事实源。接入一个新 POSIX OS（例如 Phase 2 计划验证的 NetBSD / OpenBSD）按以下 4 步推进：
+
+### 第 1 步：登记目标枚举与 ELF 链接元数据（`compiler/target/`）
+
+1. 在 `compiler/target/target.lin` 的 `BinTargetOS`、`ParseBinTargetOS`、`OsName`、`IsUnix`、`IsLinuxLike`、`Format` 中登记新 OS；
+2. 在 [`compiler/target/elf_meta.lin`](../compiler/target/elf_meta.lin) 的 `ElfLinkMetaForTarget(spec)` 新增一行表项，声明 `PT_INTERP` 动态加载器路径、`DT_NEEDED` 默认 libc SONAME 与系统库白名单：
+
+```lin
+if spec.IsMyBsd() {
+	return ElfLinkMeta{
+		interp: "/libexec/ld.elf_so"
+		defaultLibc: "libc.so.12"
+		systemLibs: ["libc.so.12", "libpthread.so.1", "libm.so.0"]
+		supportsDirectLinuxSyscall: false
+		usesPtTls: true
+		supportsDynamicLinking: true
+	}
+}
+```
+
+### 第 2 步：填写表驱动 OS 常量与结构体偏移（`runtime/native/native_pal_unix.lin` & `runtime/pal/pal_contract.lin`）
+
+用目标系统的 C 编译器跑一小段 `offsetof` 探测程序核对以下字段后，同时填入 [`runtime/native/native_pal_unix.lin`](../runtime/native/native_pal_unix.lin) 与 [`runtime/pal/pal_contract.lin`](../runtime/pal/pal_contract.lin) 的 `LookupUnixPalLayout`：
+
+```lin
+// 表驱动常量模板（以典型 64 位 BSD 为例，请用目标系统头文件实测 offsetof）
+UnixPalLayout{
+	osName: "mybsd"
+	archName: "x86_64"
+	isBsdFamily: true
+	mmapAnonFlags: 0x1002       // MAP_PRIVATE | MAP_ANON
+	pageSize: 4096              // 或 16384（Apple / LoongArch64）
+	madviseFreeAdvice: 5        // MADV_FREE (BSD) 或 MADV_DONTNEED=4 (Linux)
+	scavengeZeroFills: false    // MADV_DONTNEED 为 true，MADV_FREE 为 false
+	clockMonotonicId: 3         // CLOCK_MONOTONIC
+	scNprocessorsOnln: 58       // _SC_NPROCESSORS_ONLN
+	supportsCgroupQuota: false
+	sigBus: 10
+	sigUsr1: 30
+	sigUsr2: 31
+	oNonBlock: 0x0004           // O_NONBLOCK
+	errnoNotEmpty: 66           // ENOTEMPTY
+	direntNameOff: 24           // offsetof(struct dirent, d_name)
+	statModeOff: 24             // offsetof(struct stat, st_mode)
+	statModeWidth: 2            // sizeof(st_mode): 2 或 4
+	statSizeOff: 112            // offsetof(struct stat, st_size)
+	sigAltStackSizeOff: 8       // offsetof(stack_t, ss_size)
+	sigAltStackFlagsOff: 16     // offsetof(stack_t, ss_flags)
+	sigActionHandlerOff: 0      // offsetof(struct sigaction, sa_handler)
+	sigActionFlagsOff: 8        // offsetof(struct sigaction, sa_flags)
+	sigActionRestartFlag: 0x0002
+	solSocket: 0xFFFF
+	soReuseAddr: 0x0004
+	soKeepAlive: 0x0008
+	afInet: 2
+	afInet6: 28
+	afUnix: 1
+	sockStream: 1
+	sockDgram: 2
+}
+```
+
+### 第 3 步：确认 `core/cpu/cpu.lin` 零非法 syscall
+
+[`core/cpu/cpu.lin`](../core/cpu/cpu.lin) 已默认把未知/新 OS 收敛至 `BaselineFeatureMask()`：
+- `x86_64`：仅执行用户态无特权 `CPUID` / `XGETBV(0)`，不依赖 OS syscall；
+- `aarch64`：仅在 `HAS_FS` 且为 Linux/Android/OHOS 或 `HAS_THREADS` 且为 Apple/Windows 时才调用 OS 探测，其余 OS 自动安全回退至 `FEAT_ASIMD`；
+- `riscv64` / `loongarch64` / `wasm32` / 其他架构：返回 `0u64`。
+
+### 第 4 步：运行分层移植冒烟与防腐门禁
+
+```sh
+# 1. 目标元数据与 PAL 契约单测
+lin test --no-cache compiler/target runtime/pal core/cpu
+
+# 2. 跨目标语义与条件编译防腐校验
+lin check --include-tests --target x86_64-freebsd core/cpu compiler/target runtime/pal
+lin check --target wasm32-wasi core/cpu compiler/target runtime/pal
+lin check --target wasm32-none core/cpu compiler/target runtime/pal
+```
+
+---
+
+## 5. 自研 / 非 POSIX OS 接入示例（静态库 + `lin_pal.h`）
+
+自研操作系统通常不具备完整 POSIX/glibc 与标准动态链接器。推荐集成形态为**静态库（`--static` `.a`）+ 外部 C 实现 12 个 `lin_pal_*` 符号**（Phase 3 `--target <arch>-custom` 将直接内置单线程 GC 与非 `PT_TLS` 降级，免改编译器）：
+
+```sh
+# 1. 将 Lin 应用编为可重定位静态库（含纯 GC 标准库）
+lin build --target x86_64-custom --static app/ -o libapp.a
+
+# 2. 校验未定义外部符号严格落在 12 个 Tier 0 PAL 白名单内
+nm -u libapp.a | grep -vE 'lin_pal_(alloc_pages|free_pages|write_stdout|write_stderr|exit|abort|monotonic_ns|wall_ns|random_bytes|stack_bounds|yield|sleep_ns)$'
+
+# 3. 与自研 OS 的 lin_pal.c（可参考 runtime/pal/lin_pal_posix_stub.c）链接成最终镜像
+cc -Iruntime/pal os_entry.c my_os_pal.c libapp.a -o my_os_app
+```
+
+验证参考桩 `runtime/pal/lin_pal_posix_stub.c` 可直接用宿主机 C 编译器语法校验：
+
+```sh
+cc -std=c11 -Wall -Wextra -Werror -c runtime/pal/lin_pal_posix_stub.c -o /tmp/lin_pal_posix_stub.o
+```
