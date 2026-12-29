@@ -1,0 +1,312 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS && BuildTarget.HAS_NET && BuildTarget.HAS_GC)
+
+import std.net
+import std.runtime
+import std.testing
+import std.time
+
+fun NetpollTestWriteAll(var s: net.TcpStream, data: Slice[U8]) -> Bool {
+	var off: I64 = 0
+	let total = data.Len()
+	for off < total {
+		match s.Write(data[off..total]) {
+			.Ok(n) => {
+				if n <= 0 {
+					return false
+				}
+				off += n
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+fun NetpollTestReadExact(var s: net.TcpStream, buf: List[U8], want: I64) -> Bool {
+	buf.Clear()
+	for buf.Len() < want {
+		match s.Read(buf, want - buf.Len()) {
+			.Ok(n) => {
+				if n <= 0 {
+					return false
+				}
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+/// Exercises >64 concurrent active connections waking simultaneously through the
+/// widened 256-event netpoll batch and batch coroutine injector (`EnqueueCoroBatch`).
+@Test
+fun TestNetpollBatchFanoutOver64Conns(t: ^testing.Test) {
+	let nConns: I64 = 96
+	let rounds: I64 = 8
+	let addr = match net.SocketAddr.FromHostPort("127.0.0.1", 0u16) {
+		.Some(a) => a
+		.None => {
+			t.Fail("invalid loopback address")
+			return
+		}
+	}
+	var lcfg = net.ListenConfig{}
+	lcfg.backlog = 512
+	var ln = t.AssertOk(net.TcpListener.ListenWith(addr, lcfg))
+	defer {
+		ln.Close()
+	}
+	let localAddr = t.AssertOk(ln.LocalAddr())
+
+	let srvTask = spawn {
+		let handlers: List[Task[I64]] = List[Task[I64]].WithCapacity(nConns)
+		var accepted: I64 = 0
+		for accepted < nConns {
+			match ln.Accept() {
+				.Ok(conn) => {
+					handlers.Push(spawn {
+						var c = conn
+						defer {
+							c.Close()
+						}
+						_ = c.SetNoDelay(true)
+						c.SetReadTimeout(time.Duration.FromSeconds(5))
+						c.SetWriteTimeout(time.Duration.FromSeconds(5))
+						let buf = List[U8].WithCapacity(16)
+						var okRounds: I64 = 0
+						var r: I64 = 0
+						for r < rounds {
+							if !NetpollTestReadExact(var c, buf, 4) {
+								break
+							}
+							if !NetpollTestWriteAll(var c, buf.AsSlice()) {
+								break
+							}
+							okRounds += 1
+							r += 1
+						}
+						okRounds
+					})
+					accepted += 1
+				}
+				.Err(_) => break
+			}
+		}
+		var totalOk: I64 = 0
+		for h in handlers {
+			totalOk += h.Join()
+		}
+		totalOk
+	}
+
+	// Open all 96 clients first so all 96 server readers park on netpoll simultaneously.
+	let readyCh: Channel[I64] = Channel[I64].New(nConns)
+	let startCh: Channel[I64] = Channel[I64].New(nConns)
+	let cliTasks: List[Task[I64]] = List[Task[I64]].WithCapacity(nConns)
+	var ci: I64 = 0
+	for ci < nConns {
+		let cid = ci
+		cliTasks.Push(spawn {
+			var cli = match net.TcpStream.Connect(localAddr) {
+				.Ok(c) => c
+				.Err(_) => {
+					_ = readyCh <- 0
+					return 0
+				}
+			}
+			defer {
+				cli.Close()
+			}
+			_ = cli.SetNoDelay(true)
+			cli.SetReadTimeout(time.Duration.FromSeconds(5))
+			cli.SetWriteTimeout(time.Duration.FromSeconds(5))
+			_ = readyCh <- 1
+			_ = <-startCh
+			let rx = List[U8].WithCapacity(16)
+			var okRounds: I64 = 0
+			var r: I64 = 0
+			for r < rounds {
+				let b0 = (cid + r & 0xFF) as U8
+				let b1 = ((cid ^ r) & 0xFF) as U8
+				let msg: Array[U8, 4] = [b0, b1, 0x5Au8, 0xA5u8]
+				if !NetpollTestWriteAll(var cli, msg.AsSlice()) {
+					break
+				}
+				if !NetpollTestReadExact(var cli, rx, 4) {
+					break
+				}
+				if rx[0] == b0 && rx[1] == b1 && rx[2] == 0x5Au8 && rx[3] == 0xA5u8 {
+					okRounds += 1
+				}
+				r += 1
+			}
+			okRounds
+		})
+		ci += 1
+	}
+
+	var readyOk: I64 = 0
+	ci = 0
+	for ci < nConns {
+		readyOk += <-readyCh ?? 0
+		ci += 1
+	}
+	t.Equal(readyOk, nConns, "all 96 clients must connect")
+
+	// Give server handlers a brief beat to park in kqueue/epoll before blasting all 96 at once.
+	time.SleepMillis(10)
+	ci = 0
+	for ci < nConns {
+		_ = startCh <- 1
+		ci += 1
+	}
+
+	var cliTotal: I64 = 0
+	for ct in cliTasks {
+		cliTotal += ct.Join()
+	}
+	let srvTotal = srvTask.Join()
+	t.Equal(cliTotal, nConns * rounds, "all 96x8 client echoes must succeed with zero lost wakeups")
+	t.Equal(srvTotal, nConns * rounds, "all 96x8 server echoes must succeed with zero lost wakeups")
+}
+
+/// Hammers the netpoller wake state machine (`NETPOLL_WAKE_IDLE` / `BLOCKING` / `SIGNALED`)
+/// under interleaved socket bursts, brief idle gaps (forcing blocking waits), short timers,
+/// channel wakes, and concurrent GC STW triggers to prove zero lost wakeups.
+@Test
+fun TestNetpollWakeHandshakeZeroLostWakeups(t: ^testing.Test) {
+	let nConns: I64 = 16
+	let roundsPerConn: I64 = 128
+	let addr = match net.SocketAddr.FromHostPort("127.0.0.1", 0u16) {
+		.Some(a) => a
+		.None => {
+			t.Fail("invalid loopback address")
+			return
+		}
+	}
+	var ln = t.AssertOk(net.TcpListener.Listen(addr))
+	defer {
+		ln.Close()
+	}
+	let localAddr = t.AssertOk(ln.LocalAddr())
+
+	let srvTask = spawn {
+		let handlers: List[Task[I64]] = List[Task[I64]].WithCapacity(nConns)
+		var i: I64 = 0
+		for i < nConns {
+			match ln.Accept() {
+				.Ok(conn) => {
+					handlers.Push(spawn {
+						var c = conn
+						defer {
+							c.Close()
+						}
+						_ = c.SetNoDelay(true)
+						c.SetReadTimeout(time.Duration.FromSeconds(5))
+						c.SetWriteTimeout(time.Duration.FromSeconds(5))
+						let buf = List[U8].WithCapacity(16)
+						var ok: I64 = 0
+						var r: I64 = 0
+						for r < roundsPerConn {
+							if !NetpollTestReadExact(var c, buf, 4) {
+								break
+							}
+							if !NetpollTestWriteAll(var c, buf.AsSlice()) {
+								break
+							}
+							ok += 1
+							r += 1
+						}
+						ok
+					})
+					i += 1
+				}
+				.Err(_) => break
+			}
+		}
+		var total: I64 = 0
+		for h in handlers {
+			total += h.Join()
+		}
+		total
+	}
+
+	// Concurrent timer + GC STW disturber racing with poller sleep/wake transitions.
+	let stopCh: Channel[I64] = Channel[I64].New(1)
+	let timerTask = spawn {
+		let idleCh: Channel[I64] = Channel[I64].New(1)
+		var lateTimers: I64 = 0
+		var iters: I64 = 0
+		for iters < 40 {
+			if let .Ok(_) = stopCh.TryRecv() {
+				break
+			}
+			let t0 = time.NowNanos()
+			match idleCh.RecvTimeoutMs(2) {
+				.Empty => {}
+				_ => {}
+			}
+			let dtMs = (time.NowNanos() - t0) / 1000000
+			if dtMs > 250 {
+				lateTimers += 1
+			}
+			if (iters & 3) == 0 {
+				runtime.GcCollect()
+			}
+			iters += 1
+		}
+		lateTimers
+	}
+
+	let cliTasks: List[Task[I64]] = List[Task[I64]].WithCapacity(nConns)
+	var ci: I64 = 0
+	for ci < nConns {
+		let cid = ci
+		cliTasks.Push(spawn {
+			var cli = match net.TcpStream.Connect(localAddr) {
+				.Ok(c) => c
+				.Err(_) => return 0
+			}
+			defer {
+				cli.Close()
+			}
+			_ = cli.SetNoDelay(true)
+			cli.SetReadTimeout(time.Duration.FromSeconds(5))
+			cli.SetWriteTimeout(time.Duration.FromSeconds(5))
+			let rx = List[U8].WithCapacity(16)
+			var ok: I64 = 0
+			var r: I64 = 0
+			for r < roundsPerConn {
+				let msg: Array[U8, 4] = [(cid & 0xFF) as U8, (r & 0xFF) as U8, 0x33u8, 0xCCu8]
+				if !NetpollTestWriteAll(var cli, msg.AsSlice()) {
+					break
+				}
+				if !NetpollTestReadExact(var cli, rx, 4) {
+					break
+				}
+				if rx[0] == msg[0] && rx[1] == msg[1] {
+					ok += 1
+				}
+				// Periodically yield/sleep 1ms so workers cycle into BLOCKING netpoll and wake again.
+				if (r & 31) == 31 {
+					time.SleepMillis(1)
+				}
+				r += 1
+			}
+			ok
+		})
+		ci += 1
+	}
+
+	var cliTotal: I64 = 0
+	for ct in cliTasks {
+		cliTotal += ct.Join()
+	}
+	_ = stopCh.TrySend(1)
+	let lateTimers = timerTask.Join()
+	let srvTotal = srvTask.Join()
+
+	t.Equal(cliTotal, nConns * roundsPerConn, "all socket wake cycles must complete without stall")
+	t.Equal(srvTotal, nConns * roundsPerConn, "all server socket echoes must complete")
+	t.Equal(lateTimers, 0, "timer wakeups must never stall during active netpoll sleep/wake cycles")
+}

@@ -83,11 +83,16 @@ fun NatNetpollEnsureInit() -> Bool {
 	}
 }
 
+const KQUEUE_MAX_EVENTS: I64 = 256
+
 @Inline(false)
 @NoGC
 fun NatNetpollWake() {
 	unsafe {
 		if LinNatAtomicLoadI64(&gNetpollActive) != 0 && gKqueueFd as I64 >= 0 {
+			if !NetpollClaimKernelWake() {
+				return
+			}
 			// EVFILT_USER (-10), NOTE_TRIGGER = 0x01000000
 			var ev: Array[U8, 32] = Array.Zero()
 			DarwinSetKevent(&ev as *U8, 1 as U64, -10 as I16, 0 as U16, 0x01000000 as U32, 0, 0 as U64)
@@ -97,14 +102,20 @@ fun NatNetpollWake() {
 	}
 }
 
-// Single-poller static buffer (protected by gNetpollPollerParked CAS) avoids 2 KB stack zeroing per poll.
-unsafe var gKqueueEvBuf: Array[U8, 2048] = Array.Zero()
+// Single-poller static buffers (protected by gNetpollPollerParked CAS) avoid stack zeroing per poll.
+// 256 * 32 = 8192 bytes (macOS 64-bit struct kevent is 32 bytes; each kevent wakes at most one slot).
+unsafe var gKqueueEvBuf: Array[U8, 8192] = Array.Zero()
+
+unsafe var gKqueueWokenBuf: Array[*RtNatCoro, 256] = Array.Zero()
 
 @Inline(false)
 @NoGC
 fun NatNetpollPoll(timeoutMs: I64) -> Bool {
 	unsafe {
 		if LinNatAtomicLoadI64(&gNetpollActive) == 0 || gKqueueFd as I64 < 0 {
+			return false
+		}
+		if timeoutMs != 0 && !NetpollTryEnterBlockingWait() {
 			return false
 		}
 		let base = &gKqueueEvBuf as *U8
@@ -124,14 +135,23 @@ fun NatNetpollPoll(timeoutMs: I64) -> Bool {
 		if let .Some(_) = blkTh {
 			LinNatGcCaptureAndCollect(CFunc.Of(GcEnterBlockingManualCb))
 		}
-		let n = DarwinKevent(gKqueueFd, .None, 0 as CInt, .Some(base), 64 as CInt, tsPtr) as I64
+		let n = DarwinKevent(gKqueueFd, .None, 0 as CInt, .Some(base), KQUEUE_MAX_EVENTS as CInt, tsPtr) as I64
+		if timeoutMs != 0 {
+			NetpollLeaveBlockingWait()
+		}
 		GcExitBlockingManual(blkTh)
 		if n <= 0 {
 			return false
 		}
-		var wokeAny = false
+		let count = if n > KQUEUE_MAX_EVENTS {
+			KQUEUE_MAX_EVENTS
+		} else {
+			n
+		}
+		let wokenPtr = gKqueueWokenBuf.AsPtr()
+		var nWoken: I64 = 0
 		var i: I64 = 0
-		for i < n {
+		for i < count {
 			let ep = base + i * 32
 			let filter = *((ep + 8) as *I16) as I64
 			let udata = *((ep + 24) as *U64)
@@ -139,18 +159,24 @@ fun NatNetpollPoll(timeoutMs: I64) -> Bool {
 				let pd = udata as *NatKqueueDesc
 				// EVFILT_READ = -1, EVFILT_WRITE = -2
 				if filter == -1 {
-					if NatWaitSlotWake(&pd.rdSlot) {
-						wokeAny = true
+					if let .Some(g) = NatWaitSlotTakeWaiter(&pd.rdSlot) {
+						*(wokenPtr + nWoken) = g
+						nWoken += 1
 					}
 				} else if filter == -2 {
-					if NatWaitSlotWake(&pd.wrSlot) {
-						wokeAny = true
+					if let .Some(g) = NatWaitSlotTakeWaiter(&pd.wrSlot) {
+						*(wokenPtr + nWoken) = g
+						nWoken += 1
 					}
 				}
 			}
 			i += 1
 		}
-		wokeAny
+		if nWoken > 0 {
+			EnqueueCoroBatch(wokenPtr, nWoken)
+			return true
+		}
+		false
 	}
 }
 
@@ -354,6 +380,7 @@ fun NatNetpollShutdown() {
 		}
 		gKqueueDescAll = .None
 		gKqueueDescFree = .None
+		LinNatAtomicStoreI64(&gNetpollWakeState, NETPOLL_WAKE_IDLE)
 		LinNatAtomicStoreI64(&gNetpollActive, 0)
 	}
 }
