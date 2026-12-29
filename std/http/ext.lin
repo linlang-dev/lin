@@ -331,6 +331,7 @@ pub fun OpenSseWith(req: Request, opts: ClientConfig) -> SseReader ! HttpError {
 pub struct ResponseWriter {
 	conn: HttpConn
 	br: ^io.BufReader[HttpConn]
+	writeBuf: List[U8]
 	reqMethod: String
 	wantKeepAlive: Bool
 	headersWritten: Bool
@@ -355,23 +356,71 @@ def ResponseWriter {
 		if !IsValidHeaderValue(reason) {
 			return .Err(HttpError.New(.InvalidStatusLine, "http: invalid reason phrase"))
 		}
-		try ValidateHeaderMap(headers)
 
-		let sb = StringBuilder.WithCapacity(128 + headers.Len() * 32)
-		sb.Append("HTTP/1.1 ")
-		sb.AppendI64(status)
-		sb.Append(" ")
-		sb.Append(reason)
-		sb.Append("\r\n")
-		for k, v in headers {
-			sb.Append(k)
-			sb.Append(": ")
-			sb.Append(v)
-			sb.Append("\r\n")
+		let out = self.writeBuf
+		out.Clear()
+		let initNeed = 24 + reason.Len() + headers.Len() * 64
+		if out.Cap() < initNeed {
+			out.Reserve(initNeed)
 		}
-		sb.Append("\r\n")
-		let wire = sb.Build()
-		match io.WriteAll[HttpConn](var self.conn, wire.Bytes()) {
+		var cap = out.Cap()
+		var pos: I64 = 0
+		fixed (out, reason) {
+			unsafe {
+				let p = out.AsPtr()
+				pos = WriteStrToPtr(p, pos, "HTTP/1.1 ")
+				pos = WriteI64ToPtr(p, pos, status)
+				p[pos] = b' '
+				pos += 1
+				pos = WriteStrToPtr(p, pos, reason)
+				p[pos] = b'\r'
+				p[pos + 1] = b'\n'
+				pos += 2
+			}
+		}
+		if headers.Len() > 0 {
+			for k, v in headers {
+				if !IsValidToken(k) {
+					return .Err(HttpError.New(.InvalidHeader, "http: invalid header name: " + k))
+				}
+				if !IsValidHeaderValue(v) {
+					return .Err(HttpError.New(.InvalidHeader, "http: invalid header value for: " + k))
+				}
+				let lineNeed = k.Len() + v.Len() + 4
+				if pos + lineNeed > cap {
+					unsafe out.SetLen(pos)
+					out.Reserve(lineNeed + 128)
+					cap = out.Cap()
+				}
+				fixed (out, k, v) {
+					unsafe {
+						let p = out.AsPtr()
+						pos = WriteStrToPtr(p, pos, k)
+						p[pos] = b':'
+						p[pos + 1] = b' '
+						pos += 2
+						pos = WriteStrToPtr(p, pos, v)
+						p[pos] = b'\r'
+						p[pos + 1] = b'\n'
+						pos += 2
+					}
+				}
+			}
+		}
+		if pos + 2 > cap {
+			unsafe out.SetLen(pos)
+			out.Reserve(2)
+		}
+		fixed (out) {
+			unsafe {
+				let p = out.AsPtr()
+				p[pos] = b'\r'
+				p[pos + 1] = b'\n'
+				pos += 2
+				out.SetLen(pos)
+			}
+		}
+		match io.WriteAll[HttpConn](var self.conn, out.AsSlice()) {
 			.Ok(_) => {}
 			.Err(e) => return .Err(HttpError.FromIo(e))
 		}
@@ -388,10 +437,8 @@ def ResponseWriter {
 		if self.headersWritten {
 			return .Err(HttpError.New(.Transport, "http: response headers already written"))
 		}
-		let keepAlive = self.wantKeepAlive &&
-			!(resp.Header("Connection").IsSome() && AsciiEqCI(resp.Header("Connection") ?? "", "close"))
-		let wire = try resp.FormatWithBody(self.reqMethod != "HEAD", keepAlive)
-		match io.WriteAll[HttpConn](var self.conn, wire.Bytes()) {
+		let keepAlive = try FormatResponseIntoBuf(resp, self.writeBuf, self.reqMethod != "HEAD", self.wantKeepAlive)
+		match io.WriteAll[HttpConn](var self.conn, self.writeBuf.AsSlice()) {
 			.Ok(_) => {}
 			.Err(e) => return .Err(HttpError.FromIo(e))
 		}
@@ -451,19 +498,14 @@ def ResponseWriter: io.Writer {
 	}
 }
 
-fun ServeConnectionWithWriter(var tcp: net.TcpStream, opts: ServerConfig, handler: (Request, ^ResponseWriter) -> Unit) {
-	var conn = match AcceptServerHttpConn(var tcp, opts) {
-		.Some(c) => c
-		.None => return
-	}
-	var ownsConn = true
-	defer {
-		if ownsConn {
-			conn.Close()
-		}
-	}
-
-	let br = box io.BufReader[HttpConn].New(conn)
+fun ServeConnectionWithWriterLoop(
+	var conn: HttpConn,
+	br: ^io.BufReader[HttpConn],
+	opts: ServerConfig,
+	handler: (Request, ^ResponseWriter) -> Unit,
+	rw: ^ResponseWriter,
+	ownsConn: ^Bool,
+) {
 	let maxReqs = opts.maxKeepAliveRequests
 	var count = 0
 	for maxReqs <= 0 || count < maxReqs {
@@ -471,8 +513,8 @@ fun ServeConnectionWithWriter(var tcp: net.TcpStream, opts: ServerConfig, handle
 			.Ok(r) => r
 			.Err(e) => {
 				if e.kind != .Io {
-					if let .Ok(wire) = ErrorStatusForFraming(e).FormatWithBody(true, false) {
-						_ = io.WriteAll[HttpConn](var conn, wire.Bytes())
+					if let .Ok(_) = FormatResponseIntoBuf(ErrorStatusForFraming(e), rw.writeBuf, true, false) {
+						_ = io.WriteAll[HttpConn](var conn, rw.writeBuf.AsSlice())
 					}
 				}
 				return
@@ -484,38 +526,64 @@ fun ServeConnectionWithWriter(var tcp: net.TcpStream, opts: ServerConfig, handle
 		}
 		let req = pair.0
 		let wantKeepAlive = pair.1 && (maxReqs <= 0 || count + 1 < maxReqs)
-		let rw = box ResponseWriter{
-			conn: conn
-			br: br
-			reqMethod: req.method
-			wantKeepAlive: wantKeepAlive
-			headersWritten: false
-			keepAliveOk: false
-			hijacked: false
-			sseStarted: false
-		}
-		let hRes = recover { handler(req, rw) }
+		rw.reqMethod = req.method
+		rw.wantKeepAlive = wantKeepAlive
+		rw.headersWritten = false
+		rw.keepAliveOk = false
+		rw.hijacked = false
+		rw.sseStarted = false
+		handler(req, rw)
 		if rw.hijacked {
-			ownsConn = false
+			*ownsConn = false
 			return
 		}
-		match hRes {
-			.Ok(_) => {
-				if !rw.headersWritten {
-					_ = rw.WriteResponse(Response.New(204, "No Content", ""))
-				}
-			}
-			.Err(msg) => {
-				if !rw.headersWritten {
-					_ = rw.WriteResponse(Response.New(500, "Internal Server Error", "internal error: " + msg + "\n"))
-				}
-				return
-			}
+		if !rw.headersWritten {
+			_ = rw.WriteResponse(Response.New(204, "No Content", ""))
 		}
 		if !rw.keepAliveOk {
 			return
 		}
 		count += 1
+	}
+}
+
+fun ServeConnectionWithWriter(var tcp: net.TcpStream, opts: ServerConfig, handler: (Request, ^ResponseWriter) -> Unit) {
+	var conn = match AcceptServerHttpConn(var tcp, opts) {
+		.Some(c) => c
+		.None => return
+	}
+	let ownsConn = box true
+	defer {
+		if *ownsConn {
+			conn.Close()
+		}
+	}
+
+	let br = box io.BufReader[HttpConn].New(conn)
+	let rw = box ResponseWriter{
+		conn: conn
+		br: br
+		writeBuf: List[U8].WithCapacity(512)
+		reqMethod: ""
+		wantKeepAlive: false
+		headersWritten: false
+		keepAliveOk: false
+		hijacked: false
+		sseStarted: false
+	}
+	let hRes = recover {
+		var c = conn
+		ServeConnectionWithWriterLoop(var c, br, opts, handler, rw, ownsConn)
+	}
+	if let .Err(msg) = hRes {
+		if rw.hijacked {
+			*ownsConn = false
+			return
+		}
+		if !rw.headersWritten {
+			rw.wantKeepAlive = false
+			_ = rw.WriteResponse(Response.New(500, "Internal Server Error", "internal error: " + msg + "\n"))
+		}
 	}
 }
 

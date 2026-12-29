@@ -1189,3 +1189,123 @@ fun TestHttpServerDefaultKeepAliveUnlimitedAndExplicitLimit(t: ^testing.Test) {
 		limTask.Join()
 	}
 }
+
+@Test
+fun TestHttpHotPathFormatIntoBufAndKeepAlivePanicRecovery(t: ^testing.Test) {
+	// 1. FormatResponseIntoBuf matches FormatWithBody byte-for-byte across status fast/slow paths and overrides.
+	let buf = List[U8].WithCapacity(64)
+	let cases = [
+		Response.Ok("hello world\n"),
+		Response.Json(#"{"ok":true}"#),
+		Response.New(204, "No Content", ""),
+		Response.NotFound("missing"),
+		Response.New(201, "Created", "id=42"),
+	]
+	for resp in cases {
+		for incBody in [true, false] {
+			for ka in [true, false] {
+				let expected = match resp.FormatWithBody(incBody, ka) {
+					.Ok(w) => w
+					.Err(e) => {
+						t.Fail("FormatWithBody failed: " + e.ToString())
+						return
+					}
+				}
+				let gotKa = match FormatResponseIntoBuf(resp, buf, incBody, ka) {
+					.Ok(k) => k
+					.Err(e) => {
+						t.Fail("FormatResponseIntoBuf failed: " + e.ToString())
+						return
+					}
+				}
+				t.Equal(gotKa, ka)
+				t.Equal(String.FromBytes(buf.AsSlice()), expected)
+			}
+		}
+	}
+
+	// Explicit Connection: close header disables keep-alive in FormatResponseIntoBuf.
+	var closeResp = Response.Ok("bye")
+	_ = closeResp.SetHeader("Connection", "close")
+	match FormatResponseIntoBuf(closeResp, buf, true, true) {
+		.Ok(k) => {
+			t.Assert(!k, "explicit Connection: close must return keepAlive=false")
+			let wire = String.FromBytes(buf.AsSlice())
+			t.Assert(wire.Contains("Connection: close\r\n"))
+			t.Assert(!wire.Contains("Connection: keep-alive\r\n"))
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// 2. Keep-Alive connection where req #1 succeeds and req #2 panics returns 500 + Connection: close cleanly
+	// under connection-level outer `recover` on both `ServeOne` and `ServeOneWithWriter`.
+	for useWriter in [false, true] {
+		var srv = match Server.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16), ServerConfig{
+			readTimeout: time.Duration.FromSeconds(5)
+			writeTimeout: time.Duration.FromSeconds(5)
+		}) {
+			.Ok(s) => s
+			.Err(e) => {
+				t.Fail("Server.Bind failed: " + e.ToString())
+				return
+			}
+		}
+		defer {
+			srv.Close()
+		}
+		let addr = srv.LocalAddr()
+		let task = spawn {
+			if useWriter {
+				_ = srv.ServeOneWithWriter((req: Request, rw: ^ResponseWriter) => {
+					if req.path == "/boom" {
+						panic "writer ka boom"
+					}
+					_ = rw.WriteResponse(Response.Ok("ok1"))
+				})
+			} else {
+				_ = srv.ServeOne((req: Request) => {
+					if req.path == "/boom" {
+						panic "server ka boom"
+					}
+					Response.Ok("ok1")
+				})
+			}
+		}
+		var conn = match net.TcpStream.Connect(addr) {
+			.Ok(c) => c
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		var br = io.BufReader[net.TcpStream].New(conn)
+		let r1 = "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n"
+		match io.WriteAll[net.TcpStream](var conn, r1.Bytes()) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail(e.ToString())
+		}
+		match ReadResponseWithKeepAlive[net.TcpStream](var br, "GET", DEFAULT_MAX_HEADER_BYTES, DEFAULT_MAX_BODY_BYTES, false) {
+			.Ok(p) => {
+				t.Equal(p.0.status, 200)
+				t.Equal(p.0.body, "ok1")
+				t.Assert(p.1, "first keep-alive request must remain open")
+			}
+			.Err(e) => t.Fail("first response failed: " + e.ToString())
+		}
+		let r2 = "GET /boom HTTP/1.1\r\nHost: localhost\r\n\r\n"
+		match io.WriteAll[net.TcpStream](var conn, r2.Bytes()) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail(e.ToString())
+		}
+		match ReadResponseWithKeepAlive[net.TcpStream](var br, "GET", DEFAULT_MAX_HEADER_BYTES, DEFAULT_MAX_BODY_BYTES, false) {
+			.Ok(p) => {
+				t.Equal(p.0.status, 500)
+				t.Assert(p.0.body.Contains("ka boom"), "expected panic message in 500 body: " + p.0.body)
+				t.Assert(!p.1, "panic 500 response must close connection")
+			}
+			.Err(e) => t.Fail("panic 500 response failed: " + e.ToString())
+		}
+		conn.Close()
+		task.Join()
+	}
+}
