@@ -13,7 +13,7 @@ Lin 标准库（`std/`）全部能力裁剪严格绑定 **`BuildTarget.HAS_*` �
 | 裸机 / UEFI | `x86_64-none` / `aarch64-uefi` | `false` | `false` | `false` | `false` | `false` | 无 | 静态 `.elf` / `.efi` |
 | 浏览器 / JS | `wasm32-none` / `js` | `true`（单线程） | `false` | `false` | `false` | `false` | 全局静态 | `.wasm` / `.mjs` |
 | WASI | `wasm32-wasi` | `true`（单线程） | `false` | `true` | `true` | `false` | 全局静态 | `.wasm` |
-| 自研 OS（Phase 3 规划） | `<arch>-custom` | `true`（单线程） | `false` | `false` | `false` | `false` | 非 `PT_TLS` 全局静态 | `--static` `.a` + `lin_pal.h` |
+| 自研 OS（Tier 0 / 可选 Tier 1 FS） | `x86_64-custom` / `aarch64-custom` | `true`（单线程） | `false` | 默认 `false`（`-P pal_fs=true` 启用） | `false` | `false` | 非 `PT_TLS` 全局静态 | `--static` `.a` + `lin_pal.h` |
 | 宿主原生 OS | `linux` / `macos` / `windows` / `freebsd` / `android` / `ohos` / `ios` | `true`（多线程 STW） | `true` | `true` | `true` | `true` | `PT_TLS` / OS TLS | 可执行文件 / `.so` / `.a` |
 
 只要目标点亮 `HAS_GC = true`（即便 `HAS_THREADS/FS/NET/PROCESS` 全为 `false`），即可**零改动复用**全部 `core.*` 以及全部纯 GC 标准库：`std.alloc`、`std.bytes`、`std.strings`、`std.json`、`std.serde`、`std.crypto`、`std.encoding`、`std.hash`、`std.io`、`std.path`、`std.testing`。
@@ -49,9 +49,26 @@ Tier 1 原语仅在目标声明对应 `BuildTarget.HAS_*` 能力位时启用：
 |---|---|---|
 | 线程与同步 | `HAS_THREADS` | OS 线程创建/回收（`pthread_create`/`join`）、互斥锁与条件变量、TLS 线程析构器、GC STW 安全点协作 |
 | 异步 Netpoller | `HAS_NET` | `epoll`（Linux/Android/OHOS）、`kqueue`（macOS/FreeBSD）、IOCP（Windows）；Phase 2 `posix-generic` 将提供基于 POSIX `poll(2)` 的通用后端（注意水平触发 LT 必须在唤醒后立即摘除兴趣位防止 100% CPU 忙等） |
-| 文件系统 | `HAS_FS` | `open`/`read`/`write`/`close`/`stat`/`lstat`/`opendir`/`readdir`/`mkdir`/`rename`/`remove` 及 `errno` 映射 |
+| 文件系统 | `HAS_FS` | 宿主 OS 走原生 POSIX/Win32；`*-custom` 可通过 `-P pal_fs=true` 按需启用 8 符号可选 Tier 1 FS PAL 契约（见下表） |
 | 进程与信号 | `HAS_PROCESS` | `argv`/`environ`/`getcwd`/`chdir`/`spawn`/`wait`/`kill` 及异步信号安全自管道 `sigaction` |
 | CPU 特性探测 | 无（零 GC） | [`core/cpu/cpu.lin`](../core/cpu/cpu.lin) 对未知/自定义 OS 自动安全回退至 `BaselineFeatureMask()`（AArch64 为 `FEAT_ASIMD`，其他非 x86_64 架构为 `0`），绝不发出非法 OS syscall |
+
+### 3.1 `*-custom` 可选 Tier 1 文件系统 PAL 契约（8 个 C ABI 符号，按需启用）
+
+默认情况下，`x86_64-custom` 与 `aarch64-custom` 严格保持 `BuildTarget.HAS_FS == false` 与 **12 符号 Tier 0 纯内存契约**，不引入任何文件系统符号。若自研 OS 希望解锁 `std.fs`（例如原生运行/自举 `lin` 编译器），可通过 `-P pal_fs=true`（或在 `lin.toml` 的 `[params]` 中配置 `pal_fs = "true"`）按需启用 `BuildTarget.HAS_FS == true`，并在宿主侧额外实现 [`runtime/pal/lin_pal.h`](../runtime/pal/lin_pal.h) 中声明的以下 8 个 `lin_pal_fs_*` 原语（`std/fs/fs_custom.lin` 仅绑定此 8 符号，未覆盖的 `Seek`/`Sync`/`Rename`/`ReadLink` 诚实返回 `IoErrorKind.Unsupported`，零虚假桩）：
+
+| # | C ABI 符号 | C 签名与契约语义 |
+|---:|---|---|
+| 1 | `lin_pal_fs_open` | `int64_t lin_pal_fs_open(const uint8_t* path, size_t path_len, uint32_t flags)` — 按可移植 `LIN_PAL_FS_*` 标志打开路径；成功返回非负句柄（`>= 0`），失败返回负 `LIN_PAL_ERR_*` |
+| 2 | `lin_pal_fs_read` | `int64_t lin_pal_fs_read(int64_t handle, uint8_t* dst, size_t cap)` — 读取最多 `cap` 字节；返回已读字节数（EOF 为 `0`）或负 `LIN_PAL_ERR_*` |
+| 3 | `lin_pal_fs_write` | `int64_t lin_pal_fs_write(int64_t handle, const uint8_t* src, size_t len)` — 写入最多 `len` 字节；返回已写字节数或负 `LIN_PAL_ERR_*` |
+| 4 | `lin_pal_fs_close` | `int32_t lin_pal_fs_close(int64_t handle)` — 关闭文件句柄；成功返回 `0` |
+| 5 | `lin_pal_fs_stat` | `int32_t lin_pal_fs_stat(const uint8_t* path, size_t path_len, int32_t follow_links, int64_t* out_size, int64_t* out_kind)` — 查询条目字节大小与 `LIN_PAL_FS_KIND_*`（`follow_links != 0` 跟随符号链接） |
+| 6 | `lin_pal_fs_readdir` | `int64_t lin_pal_fs_readdir(const uint8_t* path, size_t path_len, uint8_t* buf, size_t buf_cap)` — 以 `name1\0name2\0...` 写入目录项（不含 `.`/`..`）；缓冲区不足时返回所需字节数 `> buf_cap` 由调用方扩容重试 |
+| 7 | `lin_pal_fs_mkdir` | `int32_t lin_pal_fs_mkdir(const uint8_t* path, size_t path_len)` — 创建单级目录（非递归）；已存在返回 `LIN_PAL_ERR_EXISTS` |
+| 8 | `lin_pal_fs_remove` | `int32_t lin_pal_fs_remove(const uint8_t* path, size_t path_len)` — 删除文件、符号链接或空目录 |
+
+错误码与模式常量均在 `runtime/pal/lin_pal.h` 定义（`LIN_PAL_FS_READ/WRITE/CREATE/TRUNC/APPEND`、`LIN_PAL_FS_KIND_FILE/DIR/SYMLINK/OTHER`、`LIN_PAL_ERR_NOT_FOUND`..`LIN_PAL_ERR_UNSUPPORTED`），零 POSIX 头文件依赖。参考实现见 `runtime/pal/lin_pal_posix_stub.c`（加 `-DLIN_PAL_ENABLE_FS` 编译即可启用全部 8 个符号）。
 
 ---
 
@@ -142,21 +159,22 @@ lin check --target wasm32-none core/cpu compiler/target runtime/pal
 
 ## 5. 自研 / 非 POSIX OS 接入示例（静态库 + `lin_pal.h`）
 
-自研操作系统通常不具备完整 POSIX/glibc 与标准动态链接器。推荐集成形态为**静态库（`--static` `.a`）+ 外部 C 实现 12 个 `lin_pal_*` 符号**（Phase 3 `--target <arch>-custom` 将直接内置单线程 GC 与非 `PT_TLS` 降级，免改编译器）：
+自研操作系统通常不具备完整 POSIX/glibc 与标准动态链接器。推荐集成形态为**静态库（`--static` `.a`）+ 外部 C 实现 12 个 Tier 0 `lin_pal_*` 符号**（`--target x86_64-custom` / `aarch64-custom` 内置单线程 GC 与非 `PT_TLS` 降级，免改编译器）；如需启用 `std.fs`，额外传 `-P pal_fs=true` 并实现 8 个 `lin_pal_fs_*` 钩子：
 
 ```sh
-# 1. 将 Lin 应用编为可重定位静态库（含纯 GC 标准库）
+# 1a. Tier 0 纯内存静态库（默认：严格 12 个 lin_pal_* 符号）
 lin build --target x86_64-custom --static app/ -o libapp.a
-
-# 2. 校验未定义外部符号严格落在 12 个 Tier 0 PAL 白名单内
 nm -u libapp.a | grep -vE 'lin_pal_(alloc_pages|free_pages|write_stdout|write_stderr|exit|abort|monotonic_ns|wall_ns|random_bytes|stack_bounds|yield|sleep_ns)$'
+cc -std=c11 -Wall -Wextra -Werror -Iruntime/pal os_entry.c runtime/pal/lin_pal_posix_stub.c libapp.a -o my_os_app
 
-# 3. 与自研 OS 的 lin_pal.c（可参考 runtime/pal/lin_pal_posix_stub.c）链接成最终镜像
-cc -Iruntime/pal os_entry.c my_os_pal.c libapp.a -o my_os_app
+# 1b. 按需启用 Tier 1 FS（-P pal_fs=true：12 Tier 0 + 8 Tier 1 FS = 20 个 lin_pal_* 符号）
+lin build --target x86_64-custom --static -P pal_fs=true fs_app/ -o libfs_app.a
+cc -std=c11 -Wall -Wextra -Werror -DLIN_PAL_ENABLE_FS -Iruntime/pal os_entry.c runtime/pal/lin_pal_posix_stub.c libfs_app.a -o my_os_fs_app
 ```
 
-验证参考桩 `runtime/pal/lin_pal_posix_stub.c` 可直接用宿主机 C 编译器语法校验：
+验证参考桩 `runtime/pal/lin_pal_posix_stub.c` 可直接用宿主机 C 编译器双向语法校验（Tier 0 与 Tier 1 FS）：
 
 ```sh
-cc -std=c11 -Wall -Wextra -Werror -c runtime/pal/lin_pal_posix_stub.c -o /tmp/lin_pal_posix_stub.o
+cc -std=c11 -Wall -Wextra -Werror -c runtime/pal/lin_pal_posix_stub.c -o /tmp/lin_pal_tier0.o
+cc -std=c11 -Wall -Wextra -Werror -DLIN_PAL_ENABLE_FS -c runtime/pal/lin_pal_posix_stub.c -o /tmp/lin_pal_tier1_fs.o
 ```

@@ -1,0 +1,318 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
+
+import std.fs
+import std.process
+import std.testing
+
+fun CliPalReadU16LE(b: String, off: I64) -> I64 {
+	(b.ByteAt(off) as I64) | ((b.ByteAt(off + 1) as I64) << 8)
+}
+
+fun CliPalReadU32LE(b: String, off: I64) -> I64 {
+	(b.ByteAt(off) as I64) | ((b.ByteAt(off + 1) as I64) << 8) |
+		((b.ByteAt(off + 2) as I64) << 16) | ((b.ByteAt(off + 3) as I64) << 24)
+}
+
+fun CliPalReadU64LE(b: String, off: I64) -> I64 {
+	CliPalReadU32LE(b, off) | (CliPalReadU32LE(b, off + 4) << 32)
+}
+
+fun CliPalReadCStr(b: String, off: I64) -> String {
+	if off < 0 || off >= b.Len() {
+		return ""
+	}
+	var end = off
+	for end < b.Len() && b.ByteAt(end) != 0u8 {
+		end += 1
+	}
+	b.Slice(off, end)
+}
+
+fun CliPalIsTier0Sym(sym: String) -> Bool {
+	sym == "lin_pal_alloc_pages" || sym == "lin_pal_free_pages" ||
+		sym == "lin_pal_write_stdout" || sym == "lin_pal_write_stderr" || sym == "lin_pal_exit" ||
+		sym == "lin_pal_abort" || sym == "lin_pal_monotonic_ns" || sym == "lin_pal_wall_ns" ||
+		sym == "lin_pal_random_bytes" || sym == "lin_pal_stack_bounds" || sym == "lin_pal_yield" ||
+		sym == "lin_pal_sleep_ns"
+}
+
+fun CliPalIsTier1FsSym(sym: String) -> Bool {
+	sym == "lin_pal_fs_open" || sym == "lin_pal_fs_read" || sym == "lin_pal_fs_write" ||
+		sym == "lin_pal_fs_close" || sym == "lin_pal_fs_stat" || sym == "lin_pal_fs_readdir" ||
+		sym == "lin_pal_fs_mkdir" || sym == "lin_pal_fs_remove"
+}
+
+fun CliPalCollectArchiveUndefs(t: ^testing.Test, ar: String, expectedMachine: I64, label: String) -> Set[String] {
+	t.Assert(ar.StartsWith("!<arch>\n"), label + ": must be GNU ar archive")
+	let elfIdx = ar.IndexOf("\x7FELF") ?? -1
+	t.Assert(elfIdx >= 8, label + ": embedded ELF64 object not found")
+	let obj = ar.Slice(elfIdx, ar.Len())
+	t.Equal(obj.ByteAt(4) as I64, 2, label + ": ELFCLASS64")
+	t.Equal(CliPalReadU16LE(obj, 16), 1, label + ": ET_REL")
+	t.Equal(CliPalReadU16LE(obj, 18), expectedMachine, label + ": e_machine")
+
+	let shoff = CliPalReadU64LE(obj, 40)
+	let shentsize = CliPalReadU16LE(obj, 58)
+	let shnum = CliPalReadU16LE(obj, 60)
+	let shstrndx = CliPalReadU16LE(obj, 62)
+	let shstrOff = CliPalReadU64LE(obj, shoff + shstrndx * shentsize + 24)
+	var symtabOff = -1
+	var symtabSize = 0
+	var strtabOff = -1
+	var hasTls = false
+
+	var si = 0
+	for si < shnum {
+		let sh = shoff + si * shentsize
+		let nameOff = CliPalReadU32LE(obj, sh)
+		let shType = CliPalReadU32LE(obj, sh + 4)
+		let shFlags = CliPalReadU64LE(obj, sh + 8)
+		let secOff = CliPalReadU64LE(obj, sh + 24)
+		let secSize = CliPalReadU64LE(obj, sh + 32)
+		let sname = CliPalReadCStr(obj, shstrOff + nameOff)
+		if sname == ".symtab" && shType == 2 {
+			symtabOff = secOff
+			symtabSize = secSize
+		} else if sname == ".strtab" && shType == 3 {
+			strtabOff = secOff
+		} else if sname == ".tdata" || sname == ".tbss" || (shFlags & 0x400) != 0 {
+			hasTls = true
+		}
+		si += 1
+	}
+	t.Assert(symtabOff > 0 && symtabSize > 0 && strtabOff > 0, label + ": .symtab/.strtab present")
+	t.Assert(!hasTls, label + ": custom target must emit zero TLS sections")
+
+	let undefs: Set[String] = []
+	var off = symtabOff
+	for off + 24 <= symtabOff + symtabSize {
+		let stName = CliPalReadU32LE(obj, off)
+		let stShndx = CliPalReadU16LE(obj, off + 6)
+		let nm = CliPalReadCStr(obj, strtabOff + stName)
+		if nm.Len() > 0 && stShndx == 0 {
+			undefs.Add(nm)
+		}
+		off += 24
+	}
+	undefs
+}
+
+@Test
+fun TestCliCustomPalTier0StrictAndOptInTier1FsE2E(t: ^testing.Test) {
+	let tmpDir = t.TempDir()
+	let linExe = TestLinExe()
+
+	// 1. Default Tier 0 pure-GC app on x86_64-custom must remain strictly within the 12-symbol Tier 0 contract.
+	let t0Src = tmpDir + "/tier0_app.lin"
+	let t0Lib = tmpDir + "/libtier0_x64.a"
+	t.AssertOk(fs.WriteText(t0Src, """
+		pub fun Main() {
+			let items = ["t0", "ok"]
+			Println(items[0] + ":" + items[1])
+		}
+		"""))
+	var bT0 = process.Command.New(linExe)
+	bT0.Arg("build")
+	bT0.Arg(t0Src)
+	bT0.Arg("--target")
+	bT0.Arg("x86_64-custom")
+	bT0.Arg("--static")
+	bT0.Arg("--no-cache")
+	bT0.Arg("-o")
+	bT0.Arg(t0Lib)
+	let rT0 = t.AssertOk(bT0.Output())
+	t.Equal(rT0.status, 0, "Tier 0 custom staticlib build failed: " + rT0.stdout + rT0.stderr)
+
+	let t0Undefs = CliPalCollectArchiveUndefs(t, fs.ReadText(t0Lib).Ok() ?? "", 62, "x86_64-custom-tier0")
+	t.Assert(t0Undefs.Len() > 0, "Tier 0 archive must reference lin_pal_* symbols")
+	for sym in t0Undefs {
+		t.Assert(CliPalIsTier0Sym(sym), "default Tier 0 archive leaked non-Tier0 symbol: " + sym)
+	}
+
+	// 2. App using std.fs MUST fail with SEM065 on default x86_64-custom (without -P pal_fs=true).
+	let fsWorkDir = tmpDir + "/fs_work"
+	let fsWorkEsc = fsWorkDir.Replace("\\", "/")
+	let fsSrc = tmpDir + "/tier1_fs_app.lin"
+	let fsAppTemplate = """
+		import std.fs
+
+		pub fun Main() {
+			let root = "__ROOT__"
+			let sub = root + "/nested/dir"
+			let f1 = sub + "/hello.txt"
+			let f2 = sub + "/second.txt"
+			match fs.EnsureDir(sub) {
+				.Ok(_) => {}
+				.Err(e) => panic "ensure_dir: " + e.message
+			}
+			match fs.WriteText(f1, "hello-tier1-fs") {
+				.Ok(_) => {}
+				.Err(e) => panic "write1: " + e.message
+			}
+			match fs.WriteText(f2, "two") {
+				.Ok(_) => {}
+				.Err(e) => panic "write2: " + e.message
+			}
+			let txt = match fs.ReadText(f1) {
+				.Ok(s) => s
+				.Err(e) => panic "read1: " + e.message
+			}
+			let st = match fs.Stat(f1) {
+				.Ok(m) => m
+				.Err(e) => panic "stat1: " + e.message
+			}
+			let lst = match fs.Lstat(sub) {
+				.Ok(m) => m
+				.Err(e) => panic "lstat: " + e.message
+			}
+			let entries = match fs.ListEntries(sub) {
+				.Ok(es) => es
+				.Err(e) => panic "list: " + e.message
+			}
+			let missNotFound = match fs.ReadText(sub + "/missing.txt") {
+				.Ok(_) => false
+				.Err(e) => e.kind == .NotFound
+			}
+			match fs.Remove(f2) {
+				.Ok(_) => {}
+				.Err(e) => panic "remove: " + e.message
+			}
+			match fs.RemoveAll(root) {
+				.Ok(_) => {}
+				.Err(e) => panic "remove_all: " + e.message
+			}
+			let gone = !fs.Exists(root)
+			Println(txt + "|" + st.size.ToString() + "|" + (if lst.isDir { "d" } else { "f" }) + "|" +
+				entries.Len().ToString() + "|" + entries[0] + "|" +
+				(if missNotFound { "nf" } else { "bad" }) + "|" + (if gone { "gone" } else { "left" }))
+		}
+		"""
+	t.AssertOk(fs.WriteText(fsSrc, fsAppTemplate.Replace("__ROOT__", fsWorkEsc)))
+
+	var bFsFail = process.Command.New(linExe)
+	bFsFail.Arg("build")
+	bFsFail.Arg(fsSrc)
+	bFsFail.Arg("--target")
+	bFsFail.Arg("x86_64-custom")
+	bFsFail.Arg("--static")
+	bFsFail.Arg("--no-cache")
+	bFsFail.Arg("-o")
+	bFsFail.Arg(tmpDir + "/should_fail.a")
+	let rFsFail = t.AssertOk(bFsFail.Output())
+	t.Assert(rFsFail.status != 0, "std.fs on default x86_64-custom without -P pal_fs=true must fail at compile time")
+	let fsFailOut = rFsFail.stdout + rFsFail.stderr
+	t.Assert(
+		fsFailOut.Contains("SEM065") || fsFailOut.Contains("SEM015"),
+		"expected compile-time capability/symbol error for std.fs without -P pal_fs=true, got: " + fsFailOut,
+	)
+
+	// 3. Opt-in -P pal_fs=true enables std.fs on both x86_64-custom & aarch64-custom with strict 12+8 symbol boundary.
+	let fsLibX64 = tmpDir + "/libtier1_fs_x64.a"
+	var bFsX64 = process.Command.New(linExe)
+	bFsX64.Arg("build")
+	bFsX64.Arg(fsSrc)
+	bFsX64.Arg("--target")
+	bFsX64.Arg("x86_64-custom")
+	bFsX64.Arg("--static")
+	bFsX64.Arg("-P")
+	bFsX64.Arg("pal_fs=true")
+	bFsX64.Arg("--no-cache")
+	bFsX64.Arg("-o")
+	bFsX64.Arg(fsLibX64)
+	let rFsX64 = t.AssertOk(bFsX64.Output())
+	t.Assert(rFsX64.status == 0, "x86_64-custom -P pal_fs=true build failed: " + rFsX64.stdout + rFsX64.stderr)
+
+	let fsLibArm64 = tmpDir + "/libtier1_fs_arm64.a"
+	var bFsArm64 = process.Command.New(linExe)
+	bFsArm64.Arg("build")
+	bFsArm64.Arg(fsSrc)
+	bFsArm64.Arg("--target")
+	bFsArm64.Arg("aarch64-custom")
+	bFsArm64.Arg("--static")
+	bFsArm64.Arg("-P")
+	bFsArm64.Arg("pal_fs=true")
+	bFsArm64.Arg("--no-cache")
+	bFsArm64.Arg("-o")
+	bFsArm64.Arg(fsLibArm64)
+	let rFsArm64 = t.AssertOk(bFsArm64.Output())
+	t.Assert(rFsArm64.status == 0, "aarch64-custom -P pal_fs=true build failed: " + rFsArm64.stdout + rFsArm64.stderr)
+
+	let requiredFsSyms = [
+		"lin_pal_fs_open", "lin_pal_fs_read", "lin_pal_fs_write", "lin_pal_fs_close",
+		"lin_pal_fs_stat", "lin_pal_fs_readdir", "lin_pal_fs_mkdir", "lin_pal_fs_remove",
+	]
+	let x64Undefs = CliPalCollectArchiveUndefs(t, fs.ReadText(fsLibX64).Ok() ?? "", 62, "x86_64-custom-tier1-fs")
+	for sym in x64Undefs {
+		t.Assert(
+			CliPalIsTier0Sym(sym) || CliPalIsTier1FsSym(sym),
+			"x86_64-custom Tier 1 FS archive leaked non-PAL symbol: " + sym,
+		)
+	}
+	for req in requiredFsSyms {
+		t.Assert(x64Undefs.Has(req), "x86_64-custom Tier 1 FS archive missing expected hook: " + req)
+	}
+
+	let arm64Undefs = CliPalCollectArchiveUndefs(t, fs.ReadText(fsLibArm64).Ok() ?? "", 183, "aarch64-custom-tier1-fs")
+	for sym in arm64Undefs {
+		t.Assert(
+			CliPalIsTier0Sym(sym) || CliPalIsTier1FsSym(sym),
+			"aarch64-custom Tier 1 FS archive leaked non-PAL symbol: " + sym,
+		)
+	}
+	for req in requiredFsSyms {
+		t.Assert(arm64Undefs.Has(req), "aarch64-custom Tier 1 FS archive missing expected hook: " + req)
+	}
+
+	// 4. On Linux x86_64 hosts with cc, link & execute BOTH Tier 0 (without LIN_PAL_ENABLE_FS) and Tier 1 FS!
+	if BuildTarget.OS == .Linux && BuildTarget.ARCH == .X86_64 {
+		let hostC = tmpDir + "/host_main.c"
+		t.AssertOk(fs.WriteText(hostC, """
+			#include <stdint.h>
+			extern int64_t lin_main(void);
+			int main(void) {
+				return (int)lin_main();
+			}
+			"""))
+
+		let t0Bin = tmpDir + "/run_tier0"
+		var ccT0 = process.Command.New("cc")
+		ccT0.Arg("-std=c11")
+		ccT0.Arg("-Wall")
+		ccT0.Arg("-Wextra")
+		ccT0.Arg("-Werror")
+		ccT0.Arg("-Iruntime/pal")
+		ccT0.Arg(hostC)
+		ccT0.Arg("runtime/pal/lin_pal_posix_stub.c")
+		ccT0.Arg(t0Lib)
+		ccT0.Arg("-o")
+		ccT0.Arg(t0Bin)
+		let ccT0Res = t.AssertOk(ccT0.Output())
+		t.Equal(ccT0Res.status, 0, "cc link Tier 0 failed: " + ccT0Res.stdout + ccT0Res.stderr)
+
+		var runT0 = process.Command.New(t0Bin)
+		let runT0Res = t.AssertOk(runT0.Output())
+		t.Equal(runT0Res.status, 0, "run Tier 0 failed: " + runT0Res.stderr)
+		t.Equal(runT0Res.stdout.Trim(), "t0:ok")
+
+		let fsBin = tmpDir + "/run_tier1_fs"
+		var ccFs = process.Command.New("cc")
+		ccFs.Arg("-std=c11")
+		ccFs.Arg("-Wall")
+		ccFs.Arg("-Wextra")
+		ccFs.Arg("-Werror")
+		ccFs.Arg("-DLIN_PAL_ENABLE_FS")
+		ccFs.Arg("-Iruntime/pal")
+		ccFs.Arg(hostC)
+		ccFs.Arg("runtime/pal/lin_pal_posix_stub.c")
+		ccFs.Arg(fsLibX64)
+		ccFs.Arg("-o")
+		ccFs.Arg(fsBin)
+		let ccFsRes = t.AssertOk(ccFs.Output())
+		t.Equal(ccFsRes.status, 0, "cc link Tier 1 FS failed: " + ccFsRes.stdout + ccFsRes.stderr)
+
+		var runFs = process.Command.New(fsBin)
+		let runFsRes = t.AssertOk(runFs.Output())
+		t.Equal(runFsRes.status, 0, "run Tier 1 FS failed: " + runFsRes.stderr)
+		t.Equal(runFsRes.stdout.Trim(), "hello-tier1-fs|14|d|2|hello.txt|nf|gone")
+	}
+}

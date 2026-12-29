@@ -2,15 +2,15 @@
 
 本文件是 Lin 的唯一进度清单。**只维护阶段勾选与当前焦点，不写按提交堆积的过程日记。**
 
-当前阶段：**M1–M13 已全部收口（100% 自举、33 目标零外部工具链、AI-Native 工具链与 `lin audit`/`lin fix`、2B `.lmod` 独立编译、`--strip`/`--split-debug`/Windows `.pdb`/`lin profile`、`--hot-update` V2、M12 高吞吐密码学/泛型 `std.tls.Stream[S]`/批量 UDP 与内核零拷贝/GC `LIN_MEMLIMIT` 与物理页归还/轻量 PGO 与循环优化，以及 M13 双层 PAL 抽象层、`posix-generic` + LT 安全 `poll(2)` Netpoller、FreeBSD `kqueue`/NetBSD 标杆与 `x86_64`/`aarch64-custom` 单线程外部 PAL 静态库闭环）**
+当前阶段：**M1–M13（含可选 Tier 1 FS PAL 扩展）已全部收口（100% 自举、33 目标零外部工具链、AI-Native 工具链与 `lin audit`/`lin fix`、2B `.lmod` 独立编译、`--strip`/`--split-debug`/Windows `.pdb`/`lin profile`、`--hot-update` V2、M12 高吞吐密码学/泛型 `std.tls.Stream[S]`/批量 UDP 与内核零拷贝/GC `LIN_MEMLIMIT` 与物理页归还/轻量 PGO 与循环优化，以及 M13 双层 PAL 抽象层、`posix-generic` + LT 安全 `poll(2)` Netpoller、FreeBSD `kqueue`/NetBSD 标杆、`x86_64`/`aarch64-custom` 单线程外部 PAL 静态库与按需 8 符号 Tier 1 FS PAL 闭环）**
 
 ---
 
-## 后续规划（M13 延伸，待排期）
+## M13 延伸（已完成）
 
-- [ ] **非 POSIX 自研 OS 可选 Tier 1 FS PAL 钩子（原生编译器自举扩展）**：
-  - 在 `runtime/pal/lin_pal.h` 扩展可选的 Tier 1 文件系统 C ABI 契约（`open`/`read`/`write`/`close`/`stat`/`readdir`/`mkdir`/`remove` 等约 8 个 `lin_pal_*` 符号），默认仍保持 `*-custom` 12 符号 Tier 0 最小纯内存契约不变；
-  - 按需点亮 `x86_64-custom` / `aarch64-custom` 的 `BuildTarget.HAS_FS` 能力位与 `std.fs` 适配，使非 POSIX 自研 OS 无需实现完整 POSIX 层也能原生运行 `lin` 编译器本体并完成自举。
+- [x] **非 POSIX 自研 OS 可选 Tier 1 FS PAL 钩子（原生编译器自举扩展）**：
+  - 在 `runtime/pal/lin_pal.h` 与 `runtime/pal/lin_pal_posix_stub.c`（`-DLIN_PAL_ENABLE_FS`）扩展可选的 8 符号 Tier 1 文件系统 C ABI 契约（`lin_pal_fs_{open,read,write,close,stat,readdir,mkdir,remove}`），默认仍严格保持 `*-custom` 12 符号 Tier 0 最小纯内存契约不变；
+  - 通过 `-P pal_fs=true` 按需点亮 `x86_64-custom` / `aarch64-custom` 的 `BuildTarget.HAS_FS` 能力位与 `std/fs/fs_custom.lin` 适配（零 POSIX/libc 外部符号），使非 POSIX 自研 OS 无需实现完整 POSIX 层也能原生接入 `std.fs` 并向原生编译器自举演进。
 
 ---
 
