@@ -105,14 +105,15 @@ unsafe    var
 
 | Token | Valid Positions |
 |---|---|
-| `type` | Top-level transparent type alias when followed by `ident` |
+| `alias` | Top-level unified symbol alias declaration when followed by `ident` (covers types, traits, functions, constants, and globals) |
+| `type` | Legacy transparent type alias syntax (kept as syntactic sugar in `0.22.0` with default `WARN007`; auto-migrated to `alias` via `lin fix`) |
 | `as` | `import` module/symbol alias; cast expression `expr as Type` |
 | `where` | Generic constraint clause on `trait`, `def`, `fun` (forbidden on `struct` / `enum`) |
 | `dyn` | Trait object type `dyn Trait` |
 | `file` | File-level attribute prefix `@file:Attr` |
 | `_` | Discard statement `_ = expr`, default `select` arm, wildcard pattern, ignored sequence rest `..._`, inferred `Array[T, _]` length |
 
-> `Self` is a reserved type name (lexed as `ident`, referring to the enclosing `trait`/`def` receiver type; declaring `struct`/`enum`/`trait`/`type` or a generic type parameter named `Self` is forbidden and reports `SEM060`). `null`, `nil`, and `none` are **not** keywords; they are ordinary identifiers.
+> `Self` is a reserved type name (lexed as `ident`, referring to the enclosing `trait`/`def` receiver type; declaring `struct`/`enum`/`trait`/`alias`/`type` or a generic type parameter named `Self` is forbidden and reports `SEM060`). `null`, `nil`, and `none` are **not** keywords; they are ordinary identifiers.
 
 ### 2.5 Operators and Punctuation
 
@@ -229,10 +230,10 @@ Single-line `"..."` and multiline `"""..."""` strings both support symmetric ext
 SourceFile = { FileAttr sep } { ImportDecl sep } { TopItem sep } .
 ```
 
-### 3.2 Imports
+### 3.2 Imports and Same-Package Re-exports (`pub import`)
 
 ```ebnf
-ImportDecl  = "import" ModulePath [ "as" ident | "{" ImportItems "}" ] .
+ImportDecl  = { Attr } [ "pub" ] "import" ModulePath [ "as" ident | "{" ImportItems "}" ] .
 ModulePath  = ident { "." ident } .
 ImportItems = ImportItem { sep ImportItem } [ sep ] .
 ImportItem  = ident [ "as" ident ] .
@@ -240,7 +241,12 @@ ImportItem  = ident [ "as" ident ] .
 
 - Supports namespace imports (`import std.os`), aliased imports (`import std.os as o`), and explicit selective imports (`import std.os { Args; Exit as OsExit }`).
 - Selective import of a missing symbol reports `SEM032`; inaccessible symbols report `SEM031`.
-- Wildcard imports (`*`) and `pub import` re-exports are not supported.
+- **Same-package explicit re-exports (`pub import mod.sub { A; B as C }`)** lower into the same unified `AliasMeta` resolution model as `alias` and enforce five hard boundaries:
+  1. **Same-package explicit list only**: `pub import` is permitted only between submodules within the same `[package]` using an explicit symbol list (`pub import pkg.sub { A; B as C }`); cross-package re-exports are rejected (`SEM031`), and whole-module `pub import mod.sub`, `pub import mod.sub as m`, wildcard `*`, and `internal import` are rejected (`SYN001`).
+  2. **Generic function forwarding boundary**: forwarding an unapplied generic function (without `[...]`, preserving polymorphism) is allowed; declaring `[T]` or partially applying type arguments to functions or constants is forbidden (`SEM032`).
+  3. **Module-level symbols only**: only module top-level declarations (types, traits, functions, constants, globals, and aliases) may be re-exported; member paths such as `Enum.Variant`, `Struct.Method`, and `Struct.Field` are forbidden (`SEM032`).
+  4. **Cycle detection and canonical identity erasure**: Pass 1 runs cross-file / cross-submodule DFS cycle detection and rejects any direct or indirect alias / re-export cycle (`SEM065`); semantic analysis erases every alias / re-export to its canonical target identity (`TypeId`, canonical trait, canonical symbol name), preserving the orphan rule (`SEM052`), duplicate trait impl checks (`SEM062`), `dyn Trait` identity equivalence, and `--hot-update` baseline compatibility with zero wrapper codegen.
+  5. **No privilege escalation, `@When` guard compatibility, and extension-method isolation**: re-exporting a private or `internal` target as `pub` is forbidden (`SEM031`); re-exporting a `@When(...)`-gated target requires a compatible `@When(...)` guard (`SEM065`); `pub import` is treated as public module API and is exempt from `WARN004`; and `pub import` never implicitly leaks extension methods defined in the source submodule (callers must still explicitly import the extension module).
 - The first path component can be the current package name or a dependency alias. A hyphen in a manifest name becomes an underscore in its import spelling. For example, package `my-kit` can use `import my_kit.sub` for its `src/sub` module. An import alias changes the local name without changing visibility.
 
 ### 3.3 Packages and Manifest (Summary)
@@ -265,6 +271,7 @@ A package is defined by `lin.toml`. The `[package]` table supplies `name` and an
 - `struct` fields are module-private by default. Reading, writing, or directly constructing (by literal or positional syntax) a named `struct` containing non-public fields from another module reports `SEM031`.
 - Anonymous `struct` fields are always public.
 - Any visibility violation reports `SEM031`.
+- `alias` follows the same three visibility levels: module-private (default), `internal alias` (accessible across submodules within the same `[package]`, hidden across packages), and `pub alias` (public). Escalating a private or `internal` target to `pub` via `pub alias` or `pub import`, or escalating a module-private target to `internal` via `internal alias`, is forbidden (`SEM031`).
 
 ### 3.5 Scope and Shadowing
 
@@ -417,19 +424,30 @@ fun Make[T](n: I64) -> T where T: FromInt {
 
 - `Any` is the built-in empty marker trait satisfied by all concrete types. Every `dyn` value supports `d.Is[T]() -> Bool` and `d.Downcast[T]() -> ?^T` via O(1) vtable `type_id` comparison; target type `T` must be a concrete type (cross-interface `dyn Trait` downcasting is rejected at compile time with `SEM050`).
 
-### 4.10 Transparent Type Aliases (`type`)
+### 4.10 Unified Symbol Aliases (`alias`) and Legacy `type` Evolution
 
 ```ebnf
-TypeAliasDecl = [ Vis ] "type" ident [ TypeParams ] "=" Type .
+AliasDecl = [ Vis ] ( "alias" | "type" ) ident [ TypeParams ] "=" Type .
 ```
 
-- `type Alias = Target` expands in O(1), shares the same `TypeId`, forbids cycles (`SEM065`), and forbids `def Alias` (`SEM066`).
+`alias` is a contextual keyword (recognized at top-level declaration position when followed by `ident`, while remaining usable as an ordinary variable or field name). It shares the unified `AliasMeta` resolution model with `pub import mod.sub { A; B as C }` under three hard constraints:
+
+1. **Right-hand side strictly reuses `Type` grammar (`ParseType()`)**: zero grammar ambiguity. A bare path (e.g. `sub.Foo` or `Bar`) transparently resolves to a type, trait, function, generic function, constant, or module-level global; a compound or generic type expression (e.g. `^T`, `?T`, `(I64) -> I64`, `List[T]`, `dyn Reader`) resolves strictly as a type or trait alias.
+2. **Unified `AliasMeta` and canonical identity erasure**: all `alias` and `pub import` declarations register into `AliasMeta` in Pass 1, undergo cross-file / cross-submodule DFS cycle detection (`SEM065`), and erase to the target's canonical identity (`TypeId`, canonical trait, and canonical symbol name) in O(1) with zero wrapper functions. Member paths (`Enum.Variant`, `Struct.Method`, `Struct.Field`) are rejected (`SEM032`), `def Alias` is forbidden (`SEM066`), privilege escalation is forbidden (`SEM031`), and public/internal re-exports of `@When(...)`-gated targets require a compatible `@When(...)` guard (`SEM065`).
+3. **Type parameters `[T]` restricted to types and traits**: only type aliases and trait aliases may declare `[T]` or supply generic arguments on the right-hand side (e.g. `pub alias StrMap[V] = Map[String, V]`). Functions, generic functions, and constants forbid `[T]` parameters and partial specialization (`SEM032`); generic functions are forwarded unapplied via bare path (e.g. `pub alias Id = sub.Identity`).
+
+**`internal alias` visibility rules**: `internal alias` is visible across submodules within the same `[package]`, may target `pub` or `internal` symbols in the same package, is inaccessible across packages, and cannot be escalated to `pub` via `pub alias` or `pub import` (`SEM031`).
+
+**`type` → `alias` evolution lifecycle**:
+- **`0.22.0`**: Introduces `alias`; retains legacy `type Name[T] = Target` as syntactic sugar while emitting deprecation warning `WARN007` by default, with deterministic one-step auto-migration via `lin fix` (and temporary opt-out via `@Suppress("WARN007")`).
+- **Subsequent transition release**: Escalates legacy `type` alias declarations to an error grace period.
+- **`1.0`**: Removes legacy `type` alias declaration syntax.
 
 ### 4.11 Generics and Invariance
 
 - `struct`, `enum`, `trait`, `def`, and `fun` accept `[T, U]` generic parameters.
 - Type parameters are invariant. Even when `T` implements a trait, `List[T]` cannot be implicitly treated as `List[dyn Trait]`.
-- `where` clauses are allowed only on `trait`, `def`, and `fun` (forbidden on `struct` / `enum` / `type`); inline bounds such as `[T: A]` are not supported, and multiple bounds are joined only with `&` (e.g., `where T: A & B`).
+- `where` clauses are allowed only on `trait`, `def`, and `fun` (forbidden on `struct` / `enum` / `alias` / `type`); inline bounds such as `[T: A]` are not supported, and multiple bounds are joined only with `&` (e.g., `where T: A & B`).
 - Generic bodies are type-checked once at declaration; call sites instantiate signatures and verify bounds (`SEM061`).
 - Receiver types and methods can declare separate type parameters. For `fun With[U](self, note: U) -> struct(T, U)` in `def[T] Reading[T]`, the call `r.With[String]("ok")` selects `U` while the receiver supplies `T`.
 - A conditional implementation is available only if its `where` bounds hold after substitution. With `def[T] Wrap[T]: Tag where T: Tag`, the bound restricts the implementing instances of `Wrap`. Constraints do not circumvent implementation uniqueness checks.
@@ -543,8 +561,8 @@ TraitList = TraitRef { "," TraitRef } .
 
 - **Inherent `def Type { ... }`**: Defines instance methods, associated functions, and associated `const`s. Unique per type within a single file (`SEM062`).
 - **Trait `def Type: Trait1, Trait2 { ... }`**: Allows implementing multiple traits in one block. Each `(Type, Trait)` pair is globally unique (`SEM062`). Checked at declaration for missing methods, signatures, and supertraits (`SEM073`). A type's method namespace is flat; defining conflicting method names across `def Type`, `def Type: Trait`, or distinct generic trait instantiations (e.g., `ConvertTo[I64]` vs `ConvertTo[String]`) reports `SEM062` (rename or wrap in a newtype struct).
-- **Orphan rule**: `def Type: Trait` must reside in the module defining either `Type` or `Trait`; blanket overrides are forbidden (`SEM052`).
-- **Extension methods**: Plain `def Type { ... }` may extend external or primitive types. Extensions are visible **only** within their defining module or modules that explicitly `import` it. Inherent methods win; conflicting imports report `SEM051`.
+- **Orphan rule**: `def Type: Trait` must reside in the module defining either `Type` or `Trait`; blanket overrides are forbidden (`SEM052`). Types and traits imported via `alias` or `pub import` erase to their canonical identities first and cannot circumvent orphan-rule or duplicate-implementation checks (`SEM062`).
+- **Extension methods**: Plain `def Type { ... }` may extend external or primitive types. Extensions are visible **only** within their defining module or modules that explicitly `import` it (`pub import` re-exports only the explicitly listed module-level symbols and never implicitly leaks extension methods from the source submodule). Inherent methods win; conflicting imports report `SEM051`.
 
 ### 6.4 Operator Traits
 
@@ -995,14 +1013,14 @@ The summary describes forms. Section 7.1 fixes grouping and associativity, secti
 
 ```ebnf
 SourceFile    = { FileAttr sep } { ImportDecl sep } { TopItem sep } .
-ImportDecl    = "import" ModulePath [ "as" ident | "{" ImportItems "}" ] .
+ImportDecl    = { Attr } [ "pub" ] "import" ModulePath [ "as" ident | "{" ImportItems "}" ] .
 ModulePath    = ident { "." ident } .
 ImportItems   = ImportItem { sep ImportItem } [ sep ] .
 ImportItem    = ident [ "as" ident ] .
 TopItem       = { Attr } TopDecl | Attr { Attr } "{" [ Items ] "}" .
 Items         = TopItem { sep TopItem } [ sep ] .
 TopDecl       = StructDecl | EnumDecl | TraitDecl | DefDecl | FuncDecl
-              | TypeAliasDecl | ConstDecl | GlobalLetDecl | GlobalVarDecl .
+              | AliasDecl | ConstDecl | GlobalLetDecl | GlobalVarDecl .
 Vis           = "pub" | "internal" .
 
 Attr          = "@" AttrBody .
@@ -1033,7 +1051,7 @@ Signature     = "fun" ident [ TypeParams ] "(" [ ParamList ] ")"
                 [ "->" Type ] [ WhereClause ] .
 ParamList     = Param { "," Param } [ "," ] .
 Param         = [ "var" ] ( "self" | ident ":" [ "..." ] Type ) | "..." .
-TypeAliasDecl = [ Vis ] "type" ident [ TypeParams ] "=" Type .
+AliasDecl     = [ Vis ] ( "alias" | "type" ) ident [ TypeParams ] "=" Type .
 ConstDecl     = [ Vis ] "const" ident [ ":" Type ] [ "=" Expr ] .
 GlobalLetDecl = [ Vis ] "let" ident [ ":" Type ] "=" Expr .
 GlobalVarDecl = [ Vis ] "unsafe" "var" ident [ ":" Type ] [ "=" Expr ] .
@@ -1189,8 +1207,8 @@ All compiler diagnostics use pure English messages with layered diagnostic codes
 | `SEM016` | Cannot mutate or pass as `var`: `struct` `let` field, immutable binding, `const`, or non-lvalue |
 | `SEM019` | Unknown or unconstructible `struct`/`enum`/variant/field, or missing required field |
 | `SEM026` | Wrong argument count or type-argument count |
-| `SEM031` | Visibility violation (private or cross-package `internal`) |
-| `SEM032` | Selective import symbol does not exist in target module |
+| `SEM031` | Visibility violation (private or cross-package `internal`, cross-package `pub import`, or privilege escalation via `alias`/`pub import`) |
+| `SEM032` | Selective import or re-export symbol does not exist in target module, or invalid alias target (member path, or type parameters / partial specialization on function/const) |
 | `SEM040` | Missing `unsafe` boundary or `fixed` scope (including `&` bypassing `fixed` on managed heap objects) |
 | `SEM041` | `@NoGC` violation |
 | `SEM042` | `@ReprC` or `@Union` violation |
@@ -1216,8 +1234,8 @@ All compiler diagnostics use pure English messages with layered diagnostic codes
 | `SEM062` | Duplicate function, repeated inherent block in one file, conflicting trait implementations or duplicate method for the same type |
 | `SEM063` | Invalid `?.`/`?[` (requires `Option`) or `??` (requires `Option` or `Result`) |
 | `SEM064` | Invalid `try`, or invalid `@PanicHandler` |
-| `SEM065` | Target capability gate (`@When`-pruned, missing `HAS_THREADS`, `bare` builtin, non-`x86_64` cross-ABI), `@Embed` error, cyclic `type` alias, invalid `@Align`/`@Section` |
-| `SEM066` | `def` on type alias forbidden, or invalid `@Interrupt` / `@Naked` / `@TailRec` |
+| `SEM065` | Target capability gate (`@When`-pruned, incompatible re-export `@When` guard, missing `HAS_THREADS`, `bare` builtin, non-`x86_64` cross-ABI), `@Embed` error, cyclic `alias`/`type`/`pub import` chain, invalid `@Align`/`@Section` |
+| `SEM066` | `def` on alias forbidden, or invalid `@Interrupt` / `@Naked` / `@TailRec` |
 | `SEM067` | Undefined loop label in `break`/`continue` |
 | `SEM068` | Attribute cannot be applied to target declaration kind |
 | `SEM069` | Duplicate attribute where `allowMultiple == false` |
@@ -1242,6 +1260,7 @@ All compiler diagnostics use pure English messages with layered diagnostic codes
 | `WARN004` | Unused `import` or selective import item (auto-fixable via `lin fix`) |
 | `WARN005` | Never-mutated `var` local variable (auto-fixable to `let` via `lin fix`) |
 | `WARN006` | Build parameter passed via `-P`/`--param` not referenced by any `@BuildParam` or `BuildTarget.Param*` |
+| `WARN007` | Deprecated `type` alias keyword; use `alias` instead (auto-fixable via `lin fix`) |
 | `PKG001` | Dependency error in `lin.toml` |
 | `PKG002` | Invalid Git dependency |
 | `PKG003` | Cannot checkout dependency version/ref |

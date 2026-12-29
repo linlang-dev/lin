@@ -105,14 +105,15 @@ unsafe    var
 
 | 词素 | 生效位置 |
 |---|---|
-| `type` | 顶层后接 `ident` 时的透明类型别名声明 |
+| `alias` | 顶层后接 `ident` 时的统一符号别名声明（覆盖类型、Trait、函数、常量与全局变量） |
+| `type` | 透明类型别名旧语法（`0.22.0` 起作为兼容语法糖保留并默认发 `WARN007`，支持 `lin fix` 一键迁移至 `alias`） |
 | `as` | `import` 模块/符号别名；类型转换表达式 `expr as Type` |
 | `where` | `trait`、`def`、`fun` 的泛型约束子句（禁止用于 `struct` / `enum`） |
 | `dyn` | Trait 对象类型 `dyn Trait` |
 | `file` | 文件级注解前缀 `@file:Attr` |
 | `_` | 显式丢弃 `_ = expr`、`select` 默认分支、通配模式、序列模式忽略剩余 `..._`、`Array[T, _]` 推导长度 |
 
-> `Self` 为保留类型名（词法上为 `ident`，专指外层 `trait`/`def` 的接收者类型，禁止用于声明 `struct`/`enum`/`trait`/`type` 或泛型类型参数，违者报 `SEM060`）；`null`、`nil`、`none` 均**不是**关键字，为普通标识符。
+> `Self` 为保留类型名（词法上为 `ident`，专指外层 `trait`/`def` 的接收者类型，禁止用于声明 `struct`/`enum`/`trait`/`alias`/`type` 或泛型类型参数，违者报 `SEM060`）；`null`、`nil`、`none` 均**不是**关键字，为普通标识符。
 
 ### 2.5 运算符与标点
 
@@ -229,10 +230,10 @@ float_suffix  = "f16" | "f32" | "f64" .
 SourceFile = { FileAttr sep } { ImportDecl sep } { TopItem sep } .
 ```
 
-### 3.2 导入声明
+### 3.2 导入声明与同包重导出 `pub import`
 
 ```ebnf
-ImportDecl  = "import" ModulePath [ "as" ident | "{" ImportItems "}" ] .
+ImportDecl  = { Attr } [ "pub" ] "import" ModulePath [ "as" ident | "{" ImportItems "}" ] .
 ModulePath  = ident { "." ident } .
 ImportItems = ImportItem { sep ImportItem } [ sep ] .
 ImportItem  = ident [ "as" ident ] .
@@ -240,7 +241,12 @@ ImportItem  = ident [ "as" ident ] .
 
 - 支持命名空间导入（`import std.os`）、别名导入（`import std.os as o`）与显式选择性导入（`import std.os { Args; Exit as OsExit }`）。
 - 选择性导入若引用目标模块不存在的符号，报 `SEM032`；引用不可见符号，报 `SEM031`。
-- 不支持通配符 `*` 导入与 `pub import` 重导出。
+- **同包显式重导出 `pub import mod.sub { A; B as C }`** 与 `alias` 统一落入同一 `AliasMeta` 符号解析机制，受以下 5 条硬边界约束：
+  1. **同包边界与显式列表**：`pub import` 仅允许在同一 `[package]` 内的子模块之间使用显式符号列表（`pub import pkg.sub { A; B as C }`）；禁止跨包重导出（`SEM031`），禁止整模块 `pub import mod.sub`、`pub import mod.sub as m`、通配符 `*` 以及 `internal import`（`SYN001`）。
+  2. **泛型函数转发边界**：允许直接转发未特化的泛型函数（不带 `[...]`，保留多态签名），禁止对函数或常量附加 `[T]` 泛型参数或偏特化（`SEM032`）。
+  3. **仅限模块级符号**：仅允许重导出模块顶层声明（类型、Trait、函数、常量、全局变量与别名），禁止成员级路径如 `Enum.Variant`、`Struct.Method`、`Struct.Field`（`SEM032`）。
+  4. **循环检测与规范身份擦除**：在 Pass 1 阶段跨文件/跨子模块执行 DFS 循环检测，拒绝直接或间接的跨模块重导出/别名环（`SEM065`）；语义检查阶段完全擦除为源声明的规范身份（`TypeId`、规范 Trait 与规范符号名），完整保持孤儿规则（`SEM052`）、重复 Trait 实现检查（`SEM062`）、`dyn Trait` 等价性与 `--hot-update` 基线兼容，不生成包装函数。
+  5. **无提权、`@When` 门控兼容与扩展方法隔离**：禁止提权导出源模块中的私有或 `internal` 符号（`SEM031`）；若目标受 `@When(...)` 门控，则重导出声明必须携带兼容的 `@When(...)` 条件（`SEM065`）；`pub import` 作为模块公开接口豁免未使用导入警告 `WARN004`；且不隐式泄漏源模块定义的扩展方法（调用方仍须显式导入定义扩展方法的模块）。
 - 模块路径的首段可以是当前包名或依赖别名。清单包名中的 `-` 在导入名称中转换成 `_`。例如，包 `my-kit` 的 `src/sub` 模块可在包内通过 `import my_kit.sub` 引入。局部别名改变当前文件的导入名称，不改变声明的可见性。
 
 ### 3.3 包与依赖清单（概要）
@@ -265,6 +271,7 @@ ImportItem  = ident [ "as" ident ] .
 - `struct` 字段默认模块私有；跨模块禁止读写非公开字段，也禁止以字面量或位置语法直接构造包含非公开字段的具名 `struct`（`SEM031`）。
 - 匿名 `struct` 字段恒为公开。
 - 越权访问任何声明、字段、常量或方法均报 `SEM031`。
+- `alias` 同样遵循上述三级可见性：模块私有（默认）、`internal alias`（仅同一 `[package]` 内跨子模块可见，禁止跨包访问）与 `pub alias`（公开）。禁止通过 `pub alias` 或 `pub import` 将私有或 `internal` 目标提权为 `pub`，亦禁止通过 `internal alias` 将模块私有目标提权为 `internal`（`SEM031`）。
 
 ### 3.5 作用域与名称遮蔽
 
@@ -417,19 +424,30 @@ fun Make[T](n: I64) -> T where T: FromInt {
 
 - `Any` 为内置空标记 Trait，所有具体类型自动满足。所有 `dyn` 值支持 `d.Is[T]() -> Bool` 与 `d.Downcast[T]() -> ?^T`（基于虚表 `type_id` O(1) 比对，目标类型 `T` 须为具体类型，不允许 `dyn Trait` 跨接口转型，否则报 `SEM050`）。
 
-### 4.10 透明类型别名 `type`
+### 4.10 统一符号别名 `alias`（及旧语法 `type` 演进）
 
 ```ebnf
-TypeAliasDecl = [ Vis ] "type" ident [ TypeParams ] "=" Type .
+AliasDecl = [ Vis ] ( "alias" | "type" ) ident [ TypeParams ] "=" Type .
 ```
 
-- `type Alias = Target` 为纯透明别名：O(1) 展开、与目标共享同一 `TypeId`、禁止循环别名（`SEM065`）、禁止 `def Alias`（`SEM066`）。
+`alias` 为上下文关键字（仅在顶层声明后接 `ident` 时生效，仍可用作普通局部变量或字段名），与 `pub import mod.sub { A; B as C }` 共享统一的语义表示与以下三条硬约束：
+
+1. **右侧严格复用类型语法 `Type`**：右侧由 `ParseType()` 解析，零文法歧义。纯路径（如 `sub.Foo` 或 `Bar`）可透明解析为类型、Trait、函数、泛型函数、常量或全局变量；带类型构造子（如 `^T`、`?T`、`(I64) -> I64`、`List[T]`、`dyn Reader`）则固定解析为类型或 Trait 别名。
+2. **统一 `AliasMeta` 与规范身份擦除**：所有 `alias` 与 `pub import` 在 Pass 1 阶段统一建立 `AliasMeta`、执行跨文件/跨子模块 DFS 循环检测（`SEM065`）并完全擦除为规范目标身份（共享同一 `TypeId`、Trait 规范名与底层符号名，O(1) 展开且零包装代码）。禁止别名成员级路径（`Enum.Variant`、`Struct.Method`、`Struct.Field`，`SEM032`）、禁止 `def Alias`（`SEM066`）、禁止可见性提权（`SEM031`）、对 `@When(...)` 门控目标的公开/包内重导出须具备兼容的 `@When(...)` 守卫（`SEM065`）。
+3. **泛型参数 `[T]` 仅限类型与 Trait**：仅类型别名与 Trait 别名允许声明 `[T]` 或在右侧使用泛型实参（如 `pub alias StrMap[V] = Map[String, V]`）；函数、泛型函数与常量别名禁止声明 `[T]` 或附带 `[...]` 偏特化（`SEM032`），泛型函数通过裸路径直接透明转发（如 `pub alias Id = sub.Identity`）。
+
+**`internal alias` 可见性规则**：`internal alias` 在同一 `[package]` 内跨子模块可见，可指向本模块或同包其他模块的 `pub`/`internal` 符号，但不可跨包访问，也不可经由 `pub alias` 或 `pub import` 提权为 `pub`（`SEM031`）。
+
+**`type` → `alias` 演进生命周期**：
+- **`0.22.0`**：正式引入 `alias`；旧语法 `type Name[T] = Target` 作为兼容语法糖保留，但编译器默认发出废弃警告 `WARN007`，并支持运行 `lin fix` 一键确定性自动改写为 `alias`（特殊场景可用 `@Suppress("WARN007")` 临时抑制）。
+- **后续过渡版本**：旧 `type` 声明升级为错误宽限期。
+- **`1.0`**：彻底移除旧 `type` 别名声明语法。
 
 ### 4.11 泛型与不变性
 
 - `struct`、`enum`、`trait`、`def`、`fun` 均支持 `[T, U]` 泛型参数。
 - 泛型参数具有不变性。即使 `T` 实现了某个 Trait，也不能将 `List[T]` 隐式解释为 `List[dyn Trait]`。
-- `where` 约束仅允许写在 `trait`、`def`、`fun` 上（`struct` / `enum` / `type` 禁止约束）；不支持 `[T: A]` 内联约束，多约束统一使用 `&` 连接（如 `where T: A & B`）。
+- `where` 约束仅允许写在 `trait`、`def`、`fun` 上（`struct` / `enum` / `alias` / `type` 禁止约束）；不支持 `[T: A]` 内联约束，多约束统一使用 `&` 连接（如 `where T: A & B`）。
 - 泛型体在声明处按约束单次类型检查；调用点仅做签名实例化（不满足约束报 `SEM061`）。
 - 接收者类型和方法可分别声明类型参数。例如 `def[T] Reading[T]` 中的 `fun With[U](self, note: U) -> struct(T, U)` 通过 `r.With[String]("ok")` 指定 `U`，`T` 来自 `r` 的类型。
 - 带条件的实现只在替换类型实参后满足 `where` 约束时可用。`def[T] Wrap[T]: Tag where T: Tag` 使满足约束的 `Wrap[T]` 实现 `Tag`，不会使所有 `Wrap` 实例都具备该能力。约束不能用来绕过实现唯一性检查。
@@ -543,8 +561,8 @@ TraitList = TraitRef { "," TraitRef } .
 
 - **固有实现 `def Type { ... }`**：定义实例方法、关联方法与关联 `const`。同一文件内对同一类型的 `def Type` 必须唯一（`SEM062`）。
 - **Trait 实现 `def Type: Trait1, Trait2 { ... }`**：支持同目标同条件的多 Trait 合并实现。每对 `(Type, Trait)` 全局唯一（`SEM062`）。声明处强校验缺失方法、签名匹配与父 Trait 已满足（`SEM073`）。同一类型的方法命名空间扁平共享；跨 `def Type` / `def Type: Trait` 或不同泛型 Trait 实例（如 `ConvertTo[I64]` 与 `ConvertTo[String]`）定义同名方法会报 `SEM062`（需改名或用轻量包装 `struct` 隔离）。
-- **孤儿规则**：`def Type: Trait` 仅允许在定义 `Type` 或定义 `Trait` 的模块内声明，禁止泛化覆盖（`SEM052`）。
-- **扩展方法**：普通 `def Type { ... }` 允许为外部导入类型或内置基元类型扩展方法，且**仅在当前模块或显式 `import` 该扩展模块的调用作用域内生效**。固有方法优先；多个导入模块提供同名扩展方法时报错 `SEM051`。
+- **孤儿规则**：`def Type: Trait` 仅允许在定义 `Type` 或定义 `Trait` 的模块内声明，禁止泛化覆盖（`SEM052`）。经由 `alias` 或 `pub import` 引入的类型与 Trait 均先擦除为规范身份，无法借别名绕过孤儿规则或重复 Trait 实现检查（`SEM062`）。
+- **扩展方法**：普通 `def Type { ... }` 允许为外部导入类型或内置基元类型扩展方法，且**仅在当前模块或显式 `import` 该扩展模块的调用作用域内生效**（`pub import` 仅重导出显式列出的模块级符号，不隐式泄漏源模块的扩展方法）。固有方法优先；多个导入模块提供同名扩展方法时报错 `SEM051`。
 
 ### 6.4 运算符 Trait
 
@@ -995,14 +1013,14 @@ fun Mode() -> String { "serial" }
 
 ```ebnf
 SourceFile    = { FileAttr sep } { ImportDecl sep } { TopItem sep } .
-ImportDecl    = "import" ModulePath [ "as" ident | "{" ImportItems "}" ] .
+ImportDecl    = { Attr } [ "pub" ] "import" ModulePath [ "as" ident | "{" ImportItems "}" ] .
 ModulePath    = ident { "." ident } .
 ImportItems   = ImportItem { sep ImportItem } [ sep ] .
 ImportItem    = ident [ "as" ident ] .
 TopItem       = { Attr } TopDecl | Attr { Attr } "{" [ Items ] "}" .
 Items         = TopItem { sep TopItem } [ sep ] .
 TopDecl       = StructDecl | EnumDecl | TraitDecl | DefDecl | FuncDecl
-              | TypeAliasDecl | ConstDecl | GlobalLetDecl | GlobalVarDecl .
+              | AliasDecl | ConstDecl | GlobalLetDecl | GlobalVarDecl .
 Vis           = "pub" | "internal" .
 
 Attr          = "@" AttrBody .
@@ -1033,7 +1051,7 @@ Signature     = "fun" ident [ TypeParams ] "(" [ ParamList ] ")"
                 [ "->" Type ] [ WhereClause ] .
 ParamList     = Param { "," Param } [ "," ] .
 Param         = [ "var" ] ( "self" | ident ":" [ "..." ] Type ) | "..." .
-TypeAliasDecl = [ Vis ] "type" ident [ TypeParams ] "=" Type .
+AliasDecl     = [ Vis ] ( "alias" | "type" ) ident [ TypeParams ] "=" Type .
 ConstDecl     = [ Vis ] "const" ident [ ":" Type ] [ "=" Expr ] .
 GlobalLetDecl = [ Vis ] "let" ident [ ":" Type ] "=" Expr .
 GlobalVarDecl = [ Vis ] "unsafe" "var" ident [ ":" Type ] [ "=" Expr ] .
@@ -1189,8 +1207,8 @@ SeqRest       = "..." [ ident | "_" ] .
 | `SEM016` | 禁止修改或传入 `var`：`struct` `let` 字段、不可变绑定、`const`、非左值 |
 | `SEM019` | 未知或不可构造的 `struct`/`enum`/变体/字段，或缺少必填字段 |
 | `SEM026` | 实参数量或泛型实参数量不匹配 |
-| `SEM031` | 可见性越权（私有或跨包 `internal`） |
-| `SEM032` | 选择性导入的符号在目标模块中不存在 |
+| `SEM031` | 可见性越权（私有或跨包 `internal`、跨包 `pub import`、经由 `alias`/`pub import` 提权导出非公开项） |
+| `SEM032` | 选择性导入或重导出的符号在目标模块中不存在，或非法别名目标（成员路径、函数/常量附带泛型参数或偏特化） |
 | `SEM040` | 缺少 `unsafe` 边界或 `fixed` 作用域（含对托管堆绕过 `fixed` 取址） |
 | `SEM041` | 违反 `@NoGC` 约束 |
 | `SEM042` | 违反 `@ReprC` 或 `@Union` 约束 |
@@ -1216,8 +1234,8 @@ SeqRest       = "..." [ ident | "_" ] .
 | `SEM062` | 重复函数、同文件的重复固有实现、冲突的 Trait 实现或同一类型的同名方法 |
 | `SEM063` | 非法 `?.`/`?[`（需 `Option`）或 `??`（需 `Option`/`Result`） |
 | `SEM064` | 非法 `try`，或非法 `@PanicHandler` |
-| `SEM065` | 目标能力门禁（`@When` 裁剪、缺 `HAS_THREADS`、`bare` 禁用内建、非 `x86_64` 跨 ABI）、`@Embed` 错误、循环 `type` 别名、非法 `@Align`/`@Section` |
-| `SEM066` | 禁止 `def` 类型别名，或非法 `@Interrupt` / `@Naked` / `@TailRec` |
+| `SEM065` | 目标能力门禁（`@When` 裁剪、重导出 `@When` 守卫不兼容、缺 `HAS_THREADS`、`bare` 禁用内建、非 `x86_64` 跨 ABI）、`@Embed` 错误、循环 `alias`/`type`/`pub import` 链、非法 `@Align`/`@Section` |
+| `SEM066` | 禁止 `def` 别名，或非法 `@Interrupt` / `@Naked` / `@TailRec` |
 | `SEM067` | `break`/`continue` 引用未定义循环标签 |
 | `SEM068` | 注解不可应用于当前声明目标 |
 | `SEM069` | 不可重复注解被重复使用 |
@@ -1242,6 +1260,7 @@ SeqRest       = "..." [ ident | "_" ] .
 | `WARN004` | 未使用的 `import` 或选择性导入项（可由 `lin fix` 自动移除） |
 | `WARN005` | 从未修改的 `var` 局部变量（可由 `lin fix` 自动改为 `let`） |
 | `WARN006` | 通过 `-P`/`--param` 传入但未被任何 `@BuildParam` 或 `BuildTarget.Param*` 消费的构建参数 |
+| `WARN007` | 使用已废弃的 `type` 别名关键字，应改用 `alias`（可由 `lin fix` 自动改写） |
 | `PKG001` | `lin.toml` 依赖错误 |
 | `PKG002` | 无效 Git 依赖 |
 | `PKG003` | 无法检出依赖版本/引用 |

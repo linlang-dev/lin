@@ -144,7 +144,7 @@
   (() => {
     const typeMap = new Map();
     for (const entry of window.LIN_SEARCH_INDEX) {
-      if (entry.k !== "struct" && entry.k !== "enum" && entry.k !== "trait" && entry.k !== "type") continue;
+      if (entry.k !== "struct" && entry.k !== "enum" && entry.k !== "trait" && entry.k !== "type" && entry.k !== "alias" && entry.k !== "reexport") continue;
       const list = typeMap.get(entry.n) || [];
       list.push(entry);
       typeMap.set(entry.n, list);
@@ -164,7 +164,7 @@
         // Do not link the declaration's own title on its own type page.
         if (isDeclBlock && name === pageTitle) {
           const prev = span.previousElementSibling;
-          if (prev && prev.classList.contains("kw") && /^(struct|enum|trait|type)$/.test(prev.textContent.trim())) {
+          if (prev && prev.classList.contains("kw") && /^(struct|enum|trait|type|alias)$/.test(prev.textContent.trim())) {
             continue;
           }
         }
