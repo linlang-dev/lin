@@ -6,6 +6,14 @@
 
 ---
 
+## 后续规划（M13 延伸，待排期）
+
+- [ ] **非 POSIX 自研 OS 可选 Tier 1 FS PAL 钩子（原生编译器自举扩展）**：
+  - 在 `runtime/pal/lin_pal.h` 扩展可选的 Tier 1 文件系统 C ABI 契约（`open`/`read`/`write`/`close`/`stat`/`readdir`/`mkdir`/`remove` 等约 8 个 `lin_pal_*` 符号），默认仍保持 `*-custom` 12 符号 Tier 0 最小纯内存契约不变；
+  - 按需点亮 `x86_64-custom` / `aarch64-custom` 的 `BuildTarget.HAS_FS` 能力位与 `std.fs` 适配，使非 POSIX 自研 OS 无需实现完整 POSIX 层也能原生运行 `lin` 编译器本体并完成自举。
+
+---
+
 ## M13：新 OS 移植便利性与 PAL 抽象层（`0.23.0` 周期，已完成）
 
 目标：将散落在 `runtime/`、`std/`、`core/cpu/` 与 `compiler/backend/` 的 247 处 `BuildTarget.OS` 平台分支收口为清晰的双层 PAL（Platform Abstraction Layer）与表驱动配置，使新 POSIX OS 的接入成本降至「1 份常量/布局表 + 1 条目标描述」，并让非 POSIX 自研 OS 通过静态库与 12 个 C ABI 钩子免改编译器跑通完整 GC 与纯 GC 标准库（严守零虚假运行时桩铁律）。
