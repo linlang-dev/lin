@@ -1,0 +1,914 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
+
+import ir
+import std.testing
+import target
+
+fun MakeArm64PeepUnitProg(fn: ^ir.IrFunc, layouts: List[^ir.IrTypeLayout], mode: ir.IrOptMode) -> ^ir.IrProgram {
+	let sess = ir.NewCompileSessionForTarget("linux", "aarch64").WithOptMode(mode)
+	box ir.IrProgram{
+		layouts: layouts
+		layoutByType: [:]
+		globals: []
+		globalBySym: [:]
+		externs: []
+		externBySym: [:]
+		vtables: []
+		vtableByKey: [:]
+		funcs: [fn]
+		funcByName: [:]
+		strPool: [:]
+		byteStrPool: [:]
+		testEntries: []
+		benchEntries: []
+		hasMain: false
+		panicHandlerSym: ""
+		testMode: false
+		benchMode: false
+		targetArch: "aarch64"
+		errors: []
+		session: sess
+	}
+}
+
+fun CompileArm64PeepWords(
+	t: ^testing.Test,
+	fn: ^ir.IrFunc,
+	layouts: List[^ir.IrTypeLayout],
+	mode: ir.IrOptMode,
+) -> List[I64] {
+	let prog = MakeArm64PeepUnitProg(fn, layouts, mode)
+	var lnk = Arm64Linker.NewForSpec(target.NewTargetSpec(.AArch64, .Linux))
+	lnk.EmitIrFunc(fn, prog)
+	t.Equal(lnk.errors.Len(), 0, "unexpected arm64 lowering errors")
+	let bytes = lnk.assem.code.bytes
+	let words: List[I64] = []
+	var off = 0
+	for off + 4 <= bytes.Len() {
+		words.Push(Arm64ReadU32LE(bytes, off))
+		off += 4
+	}
+	words
+}
+
+fun MakePeepSlot(id: I64, name: String, linType: String, sz: I64, al: I64) -> ir.IrSlot {
+	ir.IrSlot{
+		id: id
+		name: name
+		linType: linType
+		layoutId: -1
+		size: sz
+		align: al
+		isGcRoot: false
+		isPinned: false
+		isVarParam: false
+	}
+}
+
+fun MakePeepParam(name: String, linType: String, k: ir.IrValKind, sz: I64, sid: I64) -> ir.IrParam {
+	ir.IrParam{
+		name: name
+		linType: linType
+		kind: k
+		size: sz
+		isVar: false
+		slotId: sid
+	}
+}
+
+fun MakePeepVReg(id: I64, k: ir.IrValKind, linType: String, sz: I64) -> ir.IrVReg {
+	ir.IrVReg{
+		id: id
+		kind: k
+		linType: linType
+		size: sz
+	}
+}
+
+@Test
+fun TestArm64EncodeLogicalImm64(t: ^testing.Test) {
+	// Invalid: all-zeros, all-ones, non-contiguous patterns
+	t.Equal(EncodeArm64LogicalImm64(0u64), -1)
+	t.Equal(EncodeArm64LogicalImm64(0xFFFFFFFFFFFFFFFFu64), -1)
+	t.Equal(EncodeArm64LogicalImm64(0x5u64), -1)
+	t.Equal(EncodeArm64LogicalImm64(0x101u64), -1)
+	t.Equal(EncodeArm64LogicalImm64(0x12345678u64), -1)
+
+	// 64-bit contiguous low masks (N=1, immr=0, imms=ones-1)
+	t.Equal(EncodeArm64LogicalImm64(1u64), (1 << 12) | 0)
+	t.Equal(EncodeArm64LogicalImm64(0xFFu64), (1 << 12) | 7)
+	t.Equal(EncodeArm64LogicalImm64(0xFFFFu64), (1 << 12) | 15)
+	t.Equal(EncodeArm64LogicalImm64(0xFFFFFFFFu64), (1 << 12) | 31)
+	t.Equal(EncodeArm64LogicalImm64(0x7FFFFFFFFFFFFFFFu64), (1 << 12) | 62)
+
+	// Single bit / shifted / wrap-around 64-bit masks
+	t.Equal(EncodeArm64LogicalImm64(0x8000000000000000u64), (1 << 12) | (1 << 6) | 0)
+	t.Equal(EncodeArm64LogicalImm64(0xF0u64), (1 << 12) | (60 << 6) | 3)
+	t.Equal(EncodeArm64LogicalImm64(0xFFFFFFFFFFFFFFFEu64), (1 << 12) | (63 << 6) | 62)
+	t.Equal(EncodeArm64LogicalImm64(0xFFFFFFFFFFFFFFF3u64), (1 << 12) | (60 << 6) | 61)
+
+	// Repeating element patterns (N=0)
+	t.Equal(EncodeArm64LogicalImm64(0x5555555555555555u64), 0x3C)
+	t.Equal(EncodeArm64LogicalImm64(0xAAAAAAAAAAAAAAAAu64), (1 << 6) | 0x3C)
+	t.Equal(EncodeArm64LogicalImm64(0x0F0F0F0F0F0F0F0Fu64), 0x30 | 3)
+	t.Equal(EncodeArm64LogicalImm64(0x00FF00FF00FF00FFu64), 0x20 | 7)
+	t.Equal(EncodeArm64LogicalImm64(0x0000FFFF0000FFFFu64), 15)
+}
+
+@Test
+fun TestArm64ScaledIndexAndOffsetAddressingCodegen(t: ^testing.Test) {
+	// Exercise:
+	// - IndexAddr(stride=8) + Load(.I64)  -> LDR Xt, [Xn, Xm, LSL #3]
+	// - IndexAddr(stride=4) + Load(.I32)  -> LDRSW Xt, [Xn, Xm, LSL #2]
+	// - IndexAddr(stride=4) + Store(.U32) -> STR Wt, [Xn, Xm, LSL #2]
+	// - IndexAddr(stride=2) + Load(.U16)  -> LDRH Wt, [Xn, Xm, LSL #1]
+	// - IndexAddr(stride=1) + Load(.U8)   -> LDRB Wt, [Xn, Xm]
+	// - IndexAddr(stride=8) + Load(.F64)  -> LDR Dt, [Xn, Xm, LSL #3]
+	// - FieldAddr(off=24)   + Load(.I64)  -> LDR Xt, [Xn, #24]
+	// - 3-inst temp-slot agg extract (SlotAddr + Store + Load) -> direct LDUR from srcAgg
+	let pairLay = box ir.IrTypeLayout{
+		id: 0
+		linType: "Pair16"
+		key: "Pair16"
+		kind: .Aggregate(0)
+		size: 16
+		align: 8
+		isManagedPtr: false
+		isAggregate: true
+		isEnum: false
+		hasBaseEnum: false
+		isArray: false
+		elemType: ""
+		arrayLen: 0
+		elemStride: 0
+		fields: []
+		variants: []
+		gcPtrOffsets: []
+		payloadOffset: 0
+		descSym: ""
+		traceSym: ""
+	}
+	let fn = box ir.IrFunc{
+		name: "lin_fn_TestArm64AddrModes"
+		linName: "TestArm64AddrModes"
+		params: [
+			MakePeepParam("base", "*CVoid", .Ptr, 8, 0),
+			MakePeepParam("idx", "I64", .I64, 8, 1),
+			MakePeepParam("pair", "Pair16", .Aggregate(0), 16, 2),
+		]
+		retKind: .I64
+		retType: "I64"
+		retSize: 8
+		slots: [
+			MakePeepSlot(0, "base", "*CVoid", 8, 8),
+			MakePeepSlot(1, "idx", "I64", 8, 8),
+			MakePeepSlot(2, "pair", "Pair16", 16, 8),
+			MakePeepSlot(3, "_tmp_ext", "Pair16", 16, 8),
+		]
+		vregs: [
+			MakePeepVReg(0, .Ptr, "*CVoid", 8),
+			MakePeepVReg(1, .Ptr, "*CVoid", 8),
+			MakePeepVReg(2, .Ptr, "*CVoid", 8),
+			MakePeepVReg(3, .I64, "I64", 8),
+			MakePeepVReg(4, .Ptr, "*CVoid", 8),
+			MakePeepVReg(5, .I64, "I64", 8),
+			MakePeepVReg(6, .Ptr, "*CVoid", 8),
+			MakePeepVReg(7, .I32, "I32", 4),
+			MakePeepVReg(8, .Ptr, "*CVoid", 8),
+			MakePeepVReg(9, .U32, "U32", 4),
+			MakePeepVReg(10, .Ptr, "*CVoid", 8),
+			MakePeepVReg(11, .U16, "U16", 2),
+			MakePeepVReg(12, .Ptr, "*CVoid", 8),
+			MakePeepVReg(13, .U8, "U8", 1),
+			MakePeepVReg(14, .Ptr, "*CVoid", 8),
+			MakePeepVReg(15, .F64, "F64", 8),
+			MakePeepVReg(16, .I64, "I64", 8),
+			MakePeepVReg(17, .Ptr, "*CVoid", 8),
+			MakePeepVReg(18, .I64, "I64", 8),
+			MakePeepVReg(19, .Ptr, "*CVoid", 8),
+			MakePeepVReg(20, .Aggregate(0), "Pair16", 16),
+			MakePeepVReg(21, .Ptr, "*CVoid", 8),
+			MakePeepVReg(22, .I64, "I64", 8),
+			MakePeepVReg(23, .I64, "I64", 8),
+			MakePeepVReg(24, .I64, "I64", 8),
+			MakePeepVReg(25, .I64, "I64", 8),
+			MakePeepVReg(26, .I64, "I64", 8),
+			MakePeepVReg(27, .I64, "I64", 8),
+			MakePeepVReg(28, .I64, "I64", 8),
+		]
+		// SlotAddr(0)
+		// base
+		// SlotAddr(1)
+		// idx
+		// IndexAddr stride=8
+		// load i64
+		// IndexAddr stride=4
+		// load i32
+		// IndexAddr stride=4 store
+		// cast u32
+		// IndexAddr stride=2
+		// load u16
+		// IndexAddr stride=1
+		// load u8
+		// IndexAddr stride=8 F64
+		// load f64
+		// f64 -> i64
+		// FieldAddr +24
+		// load field
+		// SlotAddr(2)
+		// loaded Pair16 agg
+		// SlotAddr(3) temp
+		// extracted field @8
+		// sum1
+		// sum2
+		// sum3
+		// sum4
+		// sum5
+		// sum6
+		blocks: [
+			box ir.IrBlock{
+				id: 0
+				label: "entry"
+				terminated: true
+				insts: [
+					ir.IrInst.SlotAddr(0, 0),
+					ir.IrInst.Load(1, 0, 0, .Ptr, 8),
+					ir.IrInst.SlotAddr(2, 1),
+					ir.IrInst.Load(3, 2, 0, .I64, 8),
+					ir.IrInst.IndexAddr(4, 1, 3, 8),
+					ir.IrInst.Load(5, 4, 0, .I64, 8),
+					ir.IrInst.IndexAddr(6, 1, 3, 4),
+					ir.IrInst.Load(7, 6, 0, .I32, 4),
+					ir.IrInst.Cast(9, 7, .I32, .U32),
+					ir.IrInst.IndexAddr(8, 1, 3, 4),
+					ir.IrInst.Store(8, 0, 9, .U32, 4),
+					ir.IrInst.IndexAddr(10, 1, 3, 2),
+					ir.IrInst.Load(11, 10, 0, .U16, 2),
+					ir.IrInst.IndexAddr(12, 1, 3, 1),
+					ir.IrInst.Load(13, 12, 0, .U8, 1),
+					ir.IrInst.IndexAddr(14, 1, 3, 8),
+					ir.IrInst.Load(15, 14, 0, .F64, 8),
+					ir.IrInst.Cast(16, 15, .F64, .I64),
+					ir.IrInst.FieldAddr(17, 1, 24),
+					ir.IrInst.Load(18, 17, 0, .I64, 8),
+					ir.IrInst.SlotAddr(19, 2),
+					ir.IrInst.Load(20, 19, 0, .Aggregate(0), 16),
+					ir.IrInst.SlotAddr(21, 3),
+					ir.IrInst.Store(21, 0, 20, .Aggregate(0), 16),
+					ir.IrInst.Load(22, 21, 8, .I64, 8),
+					ir.IrInst.BinOp(23, "+", 5, 16, .I64),
+					ir.IrInst.BinOp(24, "+", 23, 18, .I64),
+					ir.IrInst.BinOp(25, "+", 24, 22, .I64),
+					ir.IrInst.Cast(26, 11, .U16, .I64),
+					ir.IrInst.BinOp(27, "+", 25, 26, .I64),
+					ir.IrInst.Cast(28, 13, .U8, .I64),
+					ir.IrInst.BinOp(25, "+", 27, 28, .I64),
+				]
+				term: ir.IrTerm.Ret(true, 25)
+			},
+		]
+		isNoGC: true
+		isNoReturn: false
+		isExport: false
+		isEntryMain: false
+		hasDefer: false
+		isVarArg: false
+		isBodyLowered: true
+	}
+
+	let wDef = CompileArm64PeepWords(t, fn, [pairLay], .Default)
+	let wNone = CompileArm64PeepWords(t, fn, [pairLay], .None)
+	t.Assert(wDef.Len() < wNone.Len(), "peephole default mode must emit fewer instructions than none mode")
+
+	var hasLdr64Lsl3 = false
+	var hasLdrswLsl2 = false
+	var hasStr32Lsl2 = false
+	var hasLdrhLsl1 = false
+	var hasLdrbReg = false
+	var hasLdrDLsl3 = false
+	var hasLdr64Off24 = false
+	var hasLdurFp = false
+	var hasStpCallee = false
+	var hasLdpCallee = false
+	var hasDirectFcvtzs = false
+	for w in wDef {
+		if (w & 0xFFE0FC00) == 0xF8607800 {
+			hasLdr64Lsl3 = true
+		}
+		if (w & 0xFFE0FC00) == 0xB8A07800 {
+			hasLdrswLsl2 = true
+		}
+		if (w & 0xFFE0FC00) == 0xB8207800 {
+			hasStr32Lsl2 = true
+		}
+		if (w & 0xFFE0FC00) == 0x78607800 {
+			hasLdrhLsl1 = true
+		}
+		if (w & 0xFFE0FC00) == 0x38606800 {
+			hasLdrbReg = true
+		}
+		if (w & 0xFFE0FC00) == 0xFC607800 {
+			hasLdrDLsl3 = true
+		}
+		if (w & 0xFFFFFC00) == (0xF9400000 | (3 << 10)) {
+			hasLdr64Off24 = true
+		}
+		if (w & 0xFFE00C00) == 0xF8400000 && ((w >> 5) & 31) == ARM64_FP {
+			hasLdurFp = true
+		}
+		if (w & 0xFFC00000) == 0xA9000000 && ((w >> 5) & 31) == ARM64_FP {
+			hasStpCallee = true
+		}
+		if (w & 0xFFC00000) == 0xA9400000 && ((w >> 5) & 31) == ARM64_FP {
+			hasLdpCallee = true
+		}
+		if (w & 0xFFFFFC00) == 0x9E780000 {
+			hasDirectFcvtzs = true
+		}
+	}
+	t.Assert(hasLdr64Lsl3, "expected scaled LDR Xt, [Xn, Xm, LSL #3]")
+	t.Assert(hasLdrswLsl2, "expected scaled LDRSW Xt, [Xn, Xm, LSL #2]")
+	t.Assert(hasStr32Lsl2, "expected scaled STR Wt, [Xn, Xm, LSL #2]")
+	t.Assert(hasLdrhLsl1, "expected scaled LDRH Wt, [Xn, Xm, LSL #1]")
+	t.Assert(hasLdrbReg, "expected indexed LDRB Wt, [Xn, Xm]")
+	t.Assert(hasLdrDLsl3, "expected scaled LDR Dt, [Xn, Xm, LSL #3]")
+	t.Assert(hasLdr64Off24, "expected fused FieldAddr LDR Xt, [Xn, #24]")
+	t.Assert(hasLdurFp, "expected fused SlotAddr/temp-slot LDUR Xt, [FP, #simm9]")
+	t.Assert(hasStpCallee, "expected STP callee-saved pair in prologue")
+	t.Assert(hasLdpCallee, "expected LDP callee-saved pair in epilogue")
+	t.Assert(hasDirectFcvtzs, "expected direct FCVTZS Xd, Dn without GPR bounce")
+}
+
+@Test
+fun TestArm64BranchFusionCbzTbzTstAndIntMinGuard(t: ^testing.Test) {
+	// Block 0: x == 0 -> CBZ
+	// Block 1: (x & (1<<37)) == 0 -> TBZ #37
+	// Block 2: (x & (1<<5)) != 0 -> TBNZ #5
+	// Block 3: x < 0 (signed) -> TBNZ #63
+	// Block 4: (x & 0xF0) != 0 -> TST #0xF0 + B.NE
+	// Block 5: x == -7 -> CMN #7 + B.EQ
+	// Block 6: x == INT64_MIN (0x8000000000000000) -> MUST NOT emit CMN #0!
+	// Block 7: return 1
+	// Block 8: return 0
+	let intMin: I64 = -9223372036854775807 - 1
+	let fn = box ir.IrFunc{
+		name: "lin_fn_TestArm64BranchFusion"
+		linName: "TestArm64BranchFusion"
+		params: [MakePeepParam("x", "I64", .I64, 8, 0)]
+		retKind: .I64
+		retType: "I64"
+		retSize: 8
+		slots: [MakePeepSlot(0, "x", "I64", 8, 8)]
+		vregs: [
+			MakePeepVReg(0, .Ptr, "*CVoid", 8),
+			MakePeepVReg(1, .I64, "I64", 8),
+			MakePeepVReg(2, .I64, "I64", 8),
+			MakePeepVReg(3, .Bool, "Bool", 1),
+			MakePeepVReg(4, .I64, "I64", 8),
+			MakePeepVReg(5, .I64, "I64", 8),
+			MakePeepVReg(6, .I64, "I64", 8),
+			MakePeepVReg(7, .Bool, "Bool", 1),
+			MakePeepVReg(8, .I64, "I64", 8),
+			MakePeepVReg(9, .I64, "I64", 8),
+			MakePeepVReg(10, .I64, "I64", 8),
+			MakePeepVReg(11, .Bool, "Bool", 1),
+			MakePeepVReg(12, .I64, "I64", 8),
+			MakePeepVReg(13, .Bool, "Bool", 1),
+			MakePeepVReg(14, .I64, "I64", 8),
+			MakePeepVReg(15, .I64, "I64", 8),
+			MakePeepVReg(16, .I64, "I64", 8),
+			MakePeepVReg(17, .Bool, "Bool", 1),
+			MakePeepVReg(18, .I64, "I64", 8),
+			MakePeepVReg(19, .Bool, "Bool", 1),
+			MakePeepVReg(20, .I64, "I64", 8),
+			MakePeepVReg(21, .Bool, "Bool", 1),
+			MakePeepVReg(22, .I64, "I64", 8),
+			MakePeepVReg(23, .I64, "I64", 8),
+		]
+		// x
+		// 0
+		// x == 0
+		// 1<<37
+		// x & (1<<37)
+		// 0
+		// == 0
+		// 1<<5
+		// x & (1<<5)
+		// 0
+		// != 0
+		// 0
+		// x < 0
+		// 0xF0
+		// x & 0xF0
+		// 0
+		// != 0
+		// -7
+		// x == -7
+		// INT64_MIN
+		// x == INT64_MIN
+		// ret 1
+		// ret 0
+		blocks: [
+			box ir.IrBlock{
+				id: 0
+				label: "b0"
+				terminated: true
+				insts: [
+					ir.IrInst.SlotAddr(0, 0),
+					ir.IrInst.Load(1, 0, 0, .I64, 8),
+					ir.IrInst.ConstInt(2, 0, .I64),
+					ir.IrInst.Cmp(3, "==", 1, 2, .I64),
+				]
+				term: ir.IrTerm.CondBr(3, 7, 1)
+			},
+			box ir.IrBlock{
+				id: 1
+				label: "b1"
+				terminated: true
+				insts: [
+					ir.IrInst.ConstInt(4, 1 << 37, .I64),
+					ir.IrInst.BinOp(5, "&", 1, 4, .I64),
+					ir.IrInst.ConstInt(6, 0, .I64),
+					ir.IrInst.Cmp(7, "==", 5, 6, .I64),
+				]
+				term: ir.IrTerm.CondBr(7, 7, 2)
+			},
+			box ir.IrBlock{
+				id: 2
+				label: "b2"
+				terminated: true
+				insts: [
+					ir.IrInst.ConstInt(8, 1 << 5, .I64),
+					ir.IrInst.BinOp(9, "&", 1, 8, .I64),
+					ir.IrInst.ConstInt(10, 0, .I64),
+					ir.IrInst.Cmp(11, "!=", 9, 10, .I64),
+				]
+				term: ir.IrTerm.CondBr(11, 7, 3)
+			},
+			box ir.IrBlock{
+				id: 3
+				label: "b3"
+				terminated: true
+				insts: [ir.IrInst.ConstInt(12, 0, .I64), ir.IrInst.Cmp(13, "<", 1, 12, .I64)]
+				term: ir.IrTerm.CondBr(13, 7, 4)
+			},
+			box ir.IrBlock{
+				id: 4
+				label: "b4"
+				terminated: true
+				insts: [
+					ir.IrInst.ConstInt(14, 0xF0, .I64),
+					ir.IrInst.BinOp(15, "&", 1, 14, .I64),
+					ir.IrInst.ConstInt(16, 0, .I64),
+					ir.IrInst.Cmp(17, "!=", 15, 16, .I64),
+				]
+				term: ir.IrTerm.CondBr(17, 7, 5)
+			},
+			box ir.IrBlock{
+				id: 5
+				label: "b5"
+				terminated: true
+				insts: [ir.IrInst.ConstInt(18, -7, .I64), ir.IrInst.Cmp(19, "==", 1, 18, .I64)]
+				term: ir.IrTerm.CondBr(19, 7, 6)
+			},
+			box ir.IrBlock{
+				id: 6
+				label: "b6"
+				terminated: true
+				insts: [
+					ir.IrInst.ConstInt(20, intMin, .I64),
+					ir.IrInst.Cmp(21, "==", 1, 20, .I64),
+				]
+				term: ir.IrTerm.CondBr(21, 7, 8)
+			},
+			box ir.IrBlock{
+				id: 7
+				label: "ret1"
+				terminated: true
+				insts: [ir.IrInst.ConstInt(22, 1, .I64)]
+				term: ir.IrTerm.Ret(true, 22)
+			},
+			box ir.IrBlock{
+				id: 8
+				label: "ret0"
+				terminated: true
+				insts: [ir.IrInst.ConstInt(23, 0, .I64)]
+				term: ir.IrTerm.Ret(true, 23)
+			},
+		]
+		isNoGC: true
+		isNoReturn: false
+		isExport: false
+		isEntryMain: false
+		hasDefer: false
+		isVarArg: false
+		isBodyLowered: true
+	}
+
+	let words = CompileArm64PeepWords(t, fn, [], .Default)
+	var hasCbz = false
+	var hasTbz37 = false
+	var hasTbnz5 = false
+	var hasTbnz63 = false
+	var hasTstImmF0 = false
+	var hasCmn7 = false
+	var hasBadCmn0 = false
+	var hasOrrIntMin = false
+	let f0Enc = EncodeArm64LogicalImm64(0xF0u64)
+	let intMinEnc = EncodeArm64LogicalImm64(0x8000000000000000u64)
+	for w in words {
+		if (w & 0xFF000000) == 0xB4000000 {
+			hasCbz = true
+		}
+		// TBZ Xn, #37: b5=1, op=0110110, b40=5 -> 0xB6280000
+		if (w & 0xFFF80000) == 0xB6280000 {
+			hasTbz37 = true
+		}
+		// TBNZ Wn, #5: b5=0, op=0110111, b40=5 -> 0x37280000
+		if (w & 0xFFF80000) == 0x37280000 {
+			hasTbnz5 = true
+		}
+		// TBNZ Xn, #63: b5=1, op=0110111, b40=31 -> 0xB7F80000
+		if (w & 0xFFF80000) == 0xB7F80000 {
+			hasTbnz63 = true
+		}
+		if (w & 0xFFFFFC1F) == (0xF200001F | (f0Enc << 10)) {
+			hasTstImmF0 = true
+		}
+		if (w & 0xFFFFFC1F) == (0xB100001F | (7 << 10)) {
+			hasCmn7 = true
+		}
+		if (w & 0xFFFFFC1F) == 0xB100001F {
+			hasBadCmn0 = true
+		}
+		if (w & 0xFFFFFFE0) == (0xB2000000 | (intMinEnc << 10) | (ARM64_XZR << 5)) {
+			hasOrrIntMin = true
+		}
+	}
+	t.Assert(hasCbz, "expected CBZ for x == 0 branch")
+	t.Assert(hasTbz37, "expected TBZ #37 for (x & (1<<37)) == 0 branch")
+	t.Assert(hasTbnz5, "expected TBNZ #5 for (x & (1<<5)) != 0 branch")
+	t.Assert(hasTbnz63, "expected TBNZ #63 for signed x < 0 branch")
+	t.Assert(hasTstImmF0, "expected TST #0xF0 for multi-bit mask branch")
+	t.Assert(hasCmn7, "expected CMN #7 for x == -7 branch")
+	t.Assert(!hasBadCmn0, "INT64_MIN comparison must NEVER fold to CMN #0")
+	t.Assert(hasOrrIntMin, "expected single-instruction ORR Xd, XZR, #0x8000000000000000 for INT64_MIN")
+}
+
+@Test
+fun TestArm64MaddMsubShiftedAluAnd4TierOptGating(t: ^testing.Test) {
+	// Single function combining:
+	// - Integer MADD (64-bit): c + a * b
+	// - Integer MSUB (64-bit): a - b * c
+	// - Integer MADD (32-bit U32): u3 + u1 * u2 (zero trailing UXTW)
+	// - Shifted ALU: a + (b << 3)
+	// - Strength-reduced mul: a * 5 -> ADD LSL #2
+	// - Bitmask imm: a & 0xFF -> AND #0xFF
+	// - FP FMADD/FMSUB (MUST ONLY fire under --opt speed!)
+	let fn = box ir.IrFunc{
+		name: "lin_fn_TestArm64OptMatrix"
+		linName: "TestArm64OptMatrix"
+		params: [
+			MakePeepParam("a", "I64", .I64, 8, 0),
+			MakePeepParam("b", "I64", .I64, 8, 1),
+			MakePeepParam("c", "I64", .I64, 8, 2),
+			MakePeepParam("fa", "F64", .F64, 8, 3),
+			MakePeepParam("fb", "F64", .F64, 8, 4),
+			MakePeepParam("fc", "F64", .F64, 8, 5),
+		]
+		retKind: .F64
+		retType: "F64"
+		retSize: 8
+		slots: [
+			MakePeepSlot(0, "a", "I64", 8, 8),
+			MakePeepSlot(1, "b", "I64", 8, 8),
+			MakePeepSlot(2, "c", "I64", 8, 8),
+			MakePeepSlot(3, "fa", "F64", 8, 8),
+			MakePeepSlot(4, "fb", "F64", 8, 8),
+			MakePeepSlot(5, "fc", "F64", 8, 8),
+		]
+		vregs: [
+			MakePeepVReg(0, .Ptr, "*CVoid", 8),
+			MakePeepVReg(1, .I64, "I64", 8),
+			MakePeepVReg(2, .Ptr, "*CVoid", 8),
+			MakePeepVReg(3, .I64, "I64", 8),
+			MakePeepVReg(4, .Ptr, "*CVoid", 8),
+			MakePeepVReg(5, .I64, "I64", 8),
+			MakePeepVReg(6, .Ptr, "*CVoid", 8),
+			MakePeepVReg(7, .F64, "F64", 8),
+			MakePeepVReg(8, .Ptr, "*CVoid", 8),
+			MakePeepVReg(9, .F64, "F64", 8),
+			MakePeepVReg(10, .Ptr, "*CVoid", 8),
+			MakePeepVReg(11, .F64, "F64", 8),
+			MakePeepVReg(12, .I64, "I64", 8),
+			MakePeepVReg(13, .I64, "I64", 8),
+			MakePeepVReg(14, .I64, "I64", 8),
+			MakePeepVReg(15, .I64, "I64", 8),
+			MakePeepVReg(16, .I64, "I64", 8),
+			MakePeepVReg(17, .I64, "I64", 8),
+			MakePeepVReg(18, .I64, "I64", 8),
+			MakePeepVReg(19, .I64, "I64", 8),
+			MakePeepVReg(20, .I64, "I64", 8),
+			MakePeepVReg(21, .I64, "I64", 8),
+			MakePeepVReg(22, .I64, "I64", 8),
+			MakePeepVReg(23, .U32, "U32", 4),
+			MakePeepVReg(24, .U32, "U32", 4),
+			MakePeepVReg(25, .U32, "U32", 4),
+			MakePeepVReg(26, .U32, "U32", 4),
+			MakePeepVReg(27, .U32, "U32", 4),
+			MakePeepVReg(28, .I64, "I64", 8),
+			MakePeepVReg(29, .I64, "I64", 8),
+			MakePeepVReg(30, .F64, "F64", 8),
+			MakePeepVReg(31, .F64, "F64", 8),
+			MakePeepVReg(32, .F64, "F64", 8),
+			MakePeepVReg(33, .F64, "F64", 8),
+			MakePeepVReg(34, .F64, "F64", 8),
+			MakePeepVReg(35, .F64, "F64", 8),
+		]
+		// a
+		// b
+		// c
+		// fa
+		// fb
+		// fc
+		// a * b
+		// c + a * b (MADD)
+		// b * c
+		// r13 - b * c (MSUB)
+		// const 3
+		// b << 3
+		// r15 + (b << 3) (ADD LSL #3)
+		// const 5
+		// r18 * 5 (ADD LSL #2)
+		// const 0xFF
+		// r20 & 0xFF (AND #0xFF)
+		// a as U32
+		// b as U32
+		// c as U32
+		// u32 mul
+		// u32 MADD W
+		// r27 as I64 (zero-ext no-op)
+		// r22 + r28
+		// fa * fb
+		// fa * fb + fc (FMADD speed-only)
+		// fb * fc
+		// r31 - fb * fc (FMSUB speed-only)
+		// r29 as F64
+		// r33 + r34
+		blocks: [
+			box ir.IrBlock{
+				id: 0
+				label: "entry"
+				terminated: true
+				insts: [
+					ir.IrInst.SlotAddr(0, 0),
+					ir.IrInst.Load(1, 0, 0, .I64, 8),
+					ir.IrInst.SlotAddr(2, 1),
+					ir.IrInst.Load(3, 2, 0, .I64, 8),
+					ir.IrInst.SlotAddr(4, 2),
+					ir.IrInst.Load(5, 4, 0, .I64, 8),
+					ir.IrInst.SlotAddr(6, 3),
+					ir.IrInst.Load(7, 6, 0, .F64, 8),
+					ir.IrInst.SlotAddr(8, 4),
+					ir.IrInst.Load(9, 8, 0, .F64, 8),
+					ir.IrInst.SlotAddr(10, 5),
+					ir.IrInst.Load(11, 10, 0, .F64, 8),
+					ir.IrInst.BinOp(12, "*", 1, 3, .I64),
+					ir.IrInst.BinOp(13, "+", 12, 5, .I64),
+					ir.IrInst.BinOp(14, "*", 3, 5, .I64),
+					ir.IrInst.BinOp(15, "-", 13, 14, .I64),
+					ir.IrInst.ConstInt(16, 3, .I64),
+					ir.IrInst.BinOp(17, "<<", 3, 16, .I64),
+					ir.IrInst.BinOp(18, "+", 15, 17, .I64),
+					ir.IrInst.ConstInt(19, 5, .I64),
+					ir.IrInst.BinOp(20, "*", 18, 19, .I64),
+					ir.IrInst.ConstInt(21, 0xFF, .I64),
+					ir.IrInst.BinOp(22, "&", 20, 21, .I64),
+					ir.IrInst.Cast(23, 1, .I64, .U32),
+					ir.IrInst.Cast(24, 3, .I64, .U32),
+					ir.IrInst.Cast(25, 5, .I64, .U32),
+					ir.IrInst.BinOp(26, "*", 23, 24, .U32),
+					ir.IrInst.BinOp(27, "+", 26, 25, .U32),
+					ir.IrInst.Cast(28, 27, .U32, .I64),
+					ir.IrInst.BinOp(29, "+", 22, 28, .I64),
+					ir.IrInst.BinOp(30, "*", 7, 9, .F64),
+					ir.IrInst.BinOp(31, "+", 30, 11, .F64),
+					ir.IrInst.BinOp(32, "*", 9, 11, .F64),
+					ir.IrInst.BinOp(33, "-", 31, 32, .F64),
+					ir.IrInst.Cast(34, 29, .I64, .F64),
+					ir.IrInst.BinOp(35, "+", 33, 34, .F64),
+				]
+				term: ir.IrTerm.Ret(true, 35)
+			},
+		]
+		isNoGC: true
+		isNoReturn: false
+		isExport: false
+		isEntryMain: false
+		hasDefer: false
+		isVarArg: false
+		isBodyLowered: true
+	}
+
+	let wNone = CompileArm64PeepWords(t, fn, [], .None)
+	let wDef = CompileArm64PeepWords(t, fn, [], .Default)
+	let wSize = CompileArm64PeepWords(t, fn, [], .Size)
+	let wSpeed = CompileArm64PeepWords(t, fn, [], .Speed)
+
+	let scan = (ws: List[I64]) => {
+		var hasMadd64 = false
+		var hasMsub64 = false
+		var hasMadd32 = false
+		var hasAddLsl3 = false
+		var hasAddLsl2 = false
+		var hasAndImmFF = false
+		var hasFmaddD = false
+		var hasFmsubD = false
+		for w in ws {
+			if (w & 0xFFE08000) == 0x9B000000 && ((w >> 10) & 31) != 31 {
+				hasMadd64 = true
+			}
+			if (w & 0xFFE08000) == 0x9B008000 {
+				hasMsub64 = true
+			}
+			if (w & 0xFFE08000) == 0x1B000000 && ((w >> 10) & 31) != 31 {
+				hasMadd32 = true
+			}
+			if (w & 0xFFE0FC00) == 0x8B000C00 {
+				hasAddLsl3 = true
+			}
+			if (w & 0xFFE0FC00) == 0x8B000800 {
+				hasAddLsl2 = true
+			}
+			if (w & 0xFFFFFC00) == 0x92401C00 {
+				hasAndImmFF = true
+			}
+			if (w & 0xFFE08000) == 0x1F400000 {
+				hasFmaddD = true
+			}
+			if (w & 0xFFE08000) == 0x1F408000 {
+				hasFmsubD = true
+			}
+		}
+		.(hasMadd64, hasMsub64, hasMadd32, hasAddLsl3, hasAddLsl2, hasAndImmFF, hasFmaddD, hasFmsubD)
+	}
+
+	let sNone = scan(wNone)
+	let sDef = scan(wDef)
+	let sSize = scan(wSize)
+	let sSpeed = scan(wSpeed)
+
+	// --opt none: peepholes and FMA strictly disabled
+	t.Assert(!sNone.0 && !sNone.1 && !sNone.2, "--opt none must disable integer MADD/MSUB fusion")
+	t.Assert(!sNone.3 && !sNone.4 && !sNone.5, "--opt none must disable shifted-ALU/imm peepholes")
+	t.Assert(!sNone.6 && !sNone.7, "--opt none must disable FP FMADD/FMSUB")
+
+	// --opt default and --opt size: all integer addressing/peepholes enabled, FP FMA disabled
+	t.Assert(sDef.0 && sDef.1 && sDef.2, "--opt default must emit MADD64, MSUB64, MADD32")
+	t.Assert(sDef.3 && sDef.4 && sDef.5, "--opt default must emit ADD LSL #3, ADD LSL #2 (*5), AND #0xFF")
+	t.Assert(!sDef.6 && !sDef.7, "--opt default must NOT emit FP FMADD/FMSUB")
+	t.Assert(
+		sSize.0 && sSize.1 && sSize.2 && sSize.3 && sSize.4 && sSize.5,
+		"--opt size must enable all size-reducing peepholes",
+	)
+	t.Assert(!sSize.6 && !sSize.7, "--opt size must NOT emit FP FMADD/FMSUB")
+	t.Equal(wDef.Len(), wSize.Len(), "backend codegen size should match between default and size for this function")
+	t.Assert(wDef.Len() < wNone.Len(), "default/size must be strictly smaller than none")
+
+	// --opt speed: all integer peepholes + FP FMADD & FMSUB enabled
+	t.Assert(
+		sSpeed.0 && sSpeed.1 && sSpeed.2 && sSpeed.3 && sSpeed.4 && sSpeed.5,
+		"--opt speed must enable all integer peepholes",
+	)
+	t.Assert(sSpeed.6 && sSpeed.7, "--opt speed must enable FP FMADD and FMSUB")
+}
+
+@Test
+fun TestArm64StreamingStrLdrForwardMovAndZeroExtElim(t: ^testing.Test) {
+	// Verify streaming peephole in Arm64Asm directly:
+	// 1. STUR X9, [FP, #-32] followed by LDUR X9, [FP, #-32] -> 0 insns emitted for load
+	// 2. STUR X9, [FP, #-32] followed by LDUR X10, [FP, #-32] -> MOV X10, X9 (0 LDUR)
+	// 3. MOV X19, X20 followed by MOV X20, X19 -> 2nd MOV elided
+	// 4. LDRB W19, [X20] followed by UXTB W19, W19 and UXTW X19, X19 -> both extensions elided
+	var aOn = Arm64Asm.New()
+	aOn.peepEnabled = true
+	aOn.StoreScalarOff(ARM64_X9, ARM64_FP, -32, .I64)
+	let afterStore = aOn.Pos()
+	aOn.LoadScalarOff(ARM64_X9, ARM64_FP, -32, .I64)
+	t.Equal(aOn.Pos(), afterStore, "STUR X9 + LDUR X9 same [FP,-32] must emit 0 load instructions")
+
+	aOn.LoadScalarOff(ARM64_X10, ARM64_FP, -32, .I64)
+	t.Equal(aOn.Pos(), afterStore + 4, "STUR X9 + LDUR X10 same [FP,-32] must forward via single MOV")
+	let fwdWord = Arm64ReadU32LE(aOn.code.bytes, afterStore)
+	t.Equal(fwdWord, 0xAA0003E0 | (ARM64_X9 << 16) | ARM64_X10, "expected MOV X10, X9 forwarding")
+
+	// Reverse redundant MOV elimination
+	aOn.MovReg(ARM64_X19, ARM64_X20)
+	let afterMov1 = aOn.Pos()
+	aOn.MovReg(ARM64_X20, ARM64_X19)
+	t.Equal(aOn.Pos(), afterMov1, "reverse MOV X20, X19 after MOV X19, X20 must be elided")
+
+	// Redundant zero-extension elimination after LDRB
+	aOn.Ldrb(ARM64_X19, ARM64_X20)
+	let afterLdrb = aOn.Pos()
+	aOn.Uxtb(ARM64_X19, ARM64_X19)
+	aOn.Uxth(ARM64_X19, ARM64_X19)
+	aOn.Uxtw(ARM64_X19, ARM64_X19)
+	aOn.Sxth(ARM64_X19, ARM64_X19)
+	aOn.Sxtw(ARM64_X19, ARM64_X19)
+	t.Equal(aOn.Pos(), afterLdrb, "redundant UXT/SXT widening after LDRB must emit 0 instructions")
+
+	// Non-FP store MUST invalidate [FP, #-32] cache (aliasing safety)
+	aOn.StoreScalarOff(ARM64_X9, ARM64_FP, -32, .I64)
+	aOn.Str64(ARM64_X11, ARM64_X20) // arbitrary pointer store could alias stack
+	let beforeReload = aOn.Pos()
+	aOn.LoadScalarOff(ARM64_X9, ARM64_FP, -32, .I64)
+	t.Equal(aOn.Pos(), beforeReload + 4, "non-FP store must invalidate [FP, #off] forwarding cache")
+
+	// When peepEnabled == false (--opt none), none of these fire
+	var aOff = Arm64Asm.New()
+	aOff.peepEnabled = false
+	aOff.StoreScalarOff(ARM64_X9, ARM64_FP, -32, .I64)
+	let offAfterStore = aOff.Pos()
+	aOff.LoadScalarOff(ARM64_X9, ARM64_FP, -32, .I64)
+	t.Equal(aOff.Pos(), offAfterStore + 4, "with peepEnabled=false, LDUR must not be elided")
+}
+
+@Bench
+fun BenchArm64PeepholeEmitIrFunc(b: ^testing.Bench) {
+	let fn = box ir.IrFunc{
+		name: "lin_fn_BenchArm64Peep"
+		linName: "BenchArm64Peep"
+		params: [
+			MakePeepParam("base", "*CVoid", .Ptr, 8, 0),
+			MakePeepParam("n", "I64", .I64, 8, 1),
+		]
+		retKind: .I64
+		retType: "I64"
+		retSize: 8
+		slots: [MakePeepSlot(0, "base", "*CVoid", 8, 8), MakePeepSlot(1, "n", "I64", 8, 8)]
+		vregs: [
+			MakePeepVReg(0, .Ptr, "*CVoid", 8),
+			MakePeepVReg(1, .Ptr, "*CVoid", 8),
+			MakePeepVReg(2, .Ptr, "*CVoid", 8),
+			MakePeepVReg(3, .I64, "I64", 8),
+			MakePeepVReg(4, .Ptr, "*CVoid", 8),
+			MakePeepVReg(5, .I64, "I64", 8),
+			MakePeepVReg(6, .I64, "I64", 8),
+			MakePeepVReg(7, .I64, "I64", 8),
+			MakePeepVReg(8, .I64, "I64", 8),
+			MakePeepVReg(9, .I64, "I64", 8),
+			MakePeepVReg(10, .Bool, "Bool", 1),
+		]
+		blocks: [
+			box ir.IrBlock{
+				id: 0
+				label: "entry"
+				terminated: true
+				insts: [
+					ir.IrInst.SlotAddr(0, 0),
+					ir.IrInst.Load(1, 0, 0, .Ptr, 8),
+					ir.IrInst.SlotAddr(2, 1),
+					ir.IrInst.Load(3, 2, 0, .I64, 8),
+					ir.IrInst.IndexAddr(4, 1, 3, 8),
+					ir.IrInst.Load(5, 4, 0, .I64, 8),
+					ir.IrInst.BinOp(6, "*", 5, 3, .I64),
+					ir.IrInst.BinOp(7, "+", 6, 3, .I64),
+					ir.IrInst.ConstInt(8, 1 << 4, .I64),
+					ir.IrInst.BinOp(9, "&", 7, 8, .I64),
+					ir.IrInst.ConstInt(6, 0, .I64),
+					ir.IrInst.Cmp(10, "==", 9, 6, .I64),
+				]
+				term: ir.IrTerm.CondBr(10, 1, 2)
+			},
+			box ir.IrBlock{
+				id: 1
+				label: "then"
+				terminated: true
+				insts: []
+				term: ir.IrTerm.Ret(true, 7)
+			},
+			box ir.IrBlock{
+				id: 2
+				label: "else"
+				terminated: true
+				insts: []
+				term: ir.IrTerm.Ret(true, 5)
+			},
+		]
+		isNoGC: true
+		isNoReturn: false
+		isExport: false
+		isEntryMain: false
+		hasDefer: false
+		isVarArg: false
+		isBodyLowered: true
+	}
+	let prog = MakeArm64PeepUnitProg(fn, [], .Speed)
+	let spec = target.NewTargetSpec(.AArch64, .Linux)
+	b.Iter { =>
+		var lnk = Arm64Linker.NewForSpec(spec)
+		lnk.EmitIrFunc(fn, prog)
+		b.Keep(lnk.assem.code.Len())
+	}
+}
