@@ -179,6 +179,14 @@ struct RtNatStackMapV2Header {
 @ThreadLocal
 unsafe var gGcInhibit: CInt = 0
 
+unsafe var gAllocSlowMode: I64 = 0
+
+unsafe var gGcStwAllStopped: I64 = 0
+
+unsafe var gGcLastScavengeNs: I64 = 0
+
+unsafe var gGcForceScavenge: I64 = 0
+
 unsafe var gGcLiveBytes: CSize = 0
 
 unsafe var gGcLiveCount: CSize = 0
@@ -963,6 +971,25 @@ struct RtLargeChunk {
 
 @ReprC
 struct RtGcSpan {
+	// Cache line 0 (bytes 0..63): ultra-hot bump allocator & mark-lookup metadata.
+	pub bumpPtr: U64 // next sequential bump address (base..bumpLimit)
+	pub bumpLimit: U64 // exclusive bump upper bound (base + numElems*elemSize, or base if exhausted)
+	pub elemSize: I64 // size class bytes (16..4096) or large payload size
+	pub fastDesc: *RtTypeDesc // == uniformDesc when uniform scan, else sentinel 1
+	pub base: U64 // 8KB-aligned payload start
+	pub limit: U64 // base + numPages * 8192
+	pub numElems: I64 // 8192 / elemSize (1..512), or 1 for large span
+	pub bumpFlushed: I64 // bump index already flushed into allocBits/freeCount/bumpCursor
+	// Cache line 1: mark/sweep metadata.
+	pub isFreeSpan: I64 // atomic release/acquire: 1 = free, 0 = active
+	pub descMode: I64
+	pub uniformPtrMask: U64
+	pub uniformDesc: ?*RtTypeDesc
+	pub freeCount: I64
+	pub bumpCursor: I64 // sequential bump index (< numElems for fresh spans)
+	pub allocCursor: I64 // bitmap word hint (0..7)
+	pub allocCache: U64 // free-bit cache for word `allocCursor` on reused spans
+	// Cold list & chunk links.
 	pub next: ?*RtGcSpan // gAllSpans (doubly-linked)
 	pub prev: ?*RtGcSpan
 	pub classNext: ?*RtGcSpan // gClassSpans[sc], gFreeSpans, gLargeFreeBuckets[b], or gSpanStructFreeList
@@ -970,21 +997,9 @@ struct RtGcSpan {
 	pub allocNext: ?*RtGcSpan // gAllSpanStructs master list (for leak-free shutdown)
 	pub poolChunk: ?*RtLargeChunk // non-None iff span belongs to a 1 MiB pooled large chunk
 	pub smallChunk: ?*RtGcChunkNode // non-None iff span belongs to a 64 KiB small chunk
-	pub base: U64 // 8KB-aligned payload start
-	pub limit: U64 // base + numPages * 8192
-	pub elemSize: I64 // size class bytes (16..4096) or large payload size
-	pub numElems: I64 // 8192 / elemSize (1..512), or 1 for large span
-	pub freeCount: I64
-	pub bumpCursor: I64 // sequential bump index (< numElems for fresh spans)
-	pub allocCursor: I64 // bitmap word hint (0..7)
-	pub allocCache: U64 // free-bit cache for word `allocCursor` on reused spans
 	pub blackGen: I64 // equals gGcBlackGen when free slots are pre-marked black
 	pub descCap: I64
-	pub isFreeSpan: I64 // atomic release/acquire: 1 = free, 0 = active
 	pub sweepGen: I64
-	pub descMode: I64
-	pub uniformPtrMask: U64
-	pub uniformDesc: ?*RtTypeDesc
 	pub sizeClass: I32 // 0..24, or -1 for large span
 	pub numPages: I32 // 1 for normal, >=1 for large
 	pub elemShift: I32 // log2(elemSize) when power of 2, else -1
@@ -1019,12 +1034,13 @@ struct RtPageL2 {
 	pub entries: Array[?*RtPageL3, 1024]
 }
 
+const PAGE_CACHE_SIZE: I64 = 64
+const PAGE_CACHE_MASK: U64 = 63 as U64
+
 @ReprC
-struct RtPageCache2 {
-	pub p0: U64
-	pub s0: ?*RtGcSpan
-	pub p1: U64
-	pub s1: ?*RtGcSpan
+struct RtPageCache64 {
+	pub keys: Array[U64, 64]
+	pub spans: Array[?*RtGcSpan, 64]
 }
 
 @ReprC
@@ -1530,17 +1546,15 @@ fun TraceList(raw: *CVoid) {
 						WakeSleepingMarkHelpers(gBgHelperCount)
 					}
 					var outBufOpt: ?*RtMarkBuf = .None
-					var pc = RtPageCache2{
-						p0: 0 as U64
-						s0: .None
-						p1: 0 as U64
-						s1: .None
-					}
+					var pc = RtPageCache64{ keys: Array.Zero(); spans: Array.Zero() }
+					let singleThreaded = !BuildTarget.HAS_THREADS ||
+						(LinNatAtomicLoadI64(&gGcStwAllStopped) != 0 &&
+						LinNatAtomicLoadI64(&gMarkWorkPhase) == 0)
 					var i: I64 = startIdx
 					for i < endIdx {
 						let child = *((arr + esz * i) as **CVoid)
 						if !(child as I64 == 0) {
-							GcMarkPtrLocalBuf(child, &outBufOpt, &pc)
+							GcMarkPtrLocalBuf(child, &outBufOpt, &pc, singleThreaded)
 						}
 						i += 1
 					}
@@ -1873,11 +1887,23 @@ fun RtUnlock(lockPtr: *I64) {
 }
 
 @NoGC
+fun SyncAllocSlowMode() {
+	unsafe {
+		let slow = if LinNatAtomicLoadI64(&gStwRequested) != 0 || LinNatAtomicLoadI64(&gHeapProfEnabled) != 0 {
+			1
+		} else {
+			0
+		}
+		LinNatAtomicStoreI64(&gAllocSlowMode, slow)
+	}
+}
+
+@NoGC
 fun SyncGcFlags() {
 	unsafe {
 		RtLock(&gGcFlagsLock, RANK_GC_FLAGS)
-		let sf = if LinNatAtomicLoadI64(&gStwRequested) != 0 ||
-				LinNatAtomicLoadI64(&gCpuProfEnabled) != 0 ||
+		let stw = LinNatAtomicLoadI64(&gStwRequested)
+		let sf = if stw != 0 || LinNatAtomicLoadI64(&gCpuProfEnabled) != 0 ||
 				LinNatAtomicLoadI64(&gMainUrgentPreempt) != 0 ||
 				LinNatAtomicLoadI64(&gSchedPreemptCount) > 0 {
 			1
@@ -1889,6 +1915,11 @@ fun SyncGcFlags() {
 		} else {
 			0
 		}
+		LinNatAtomicStoreI64(&gAllocSlowMode, if stw != 0 || LinNatAtomicLoadI64(&gHeapProfEnabled) != 0 {
+			1
+		} else {
+			0
+		})
 		LinNatSetGcFlags(sf, wb)
 		RtUnlock(&gGcFlagsLock)
 	}

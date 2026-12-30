@@ -119,6 +119,7 @@ fun SpanRecordDescSlow(sp: *RtGcSpan, idx: I64, desc: *RtTypeDesc) {
 			sp.uniformDesc = .Some(desc)
 			let mask = ComputeDescPtrMask(desc)
 			sp.uniformPtrMask = mask
+			sp.fastDesc = desc
 			let nextMode = if mask != 0 as U64 {
 				DESC_MODE_UNIFORM_MASK
 			} else {
@@ -173,6 +174,7 @@ fun SpanRecordDescSlow(sp: *RtGcSpan, idx: I64, desc: *RtTypeDesc) {
 				}
 				ds[idx] = desc
 			}
+			sp.fastDesc = 1 as I64 as *RtTypeDesc
 			LinNatAtomicStoreI64(&sp.descMode, DESC_MODE_PER_SLOT)
 		}
 	}
@@ -233,7 +235,8 @@ fun GcMarkPtr(payload: *CVoid) {
 		let w = idx >> 6
 		let bitIdx = idx & 63
 		let bitMask = (1 as U64) << (bitIdx as U64)
-		if (span.markBits[w] & bitMask) != 0 as U64 {
+		let markWord = span.markBits[w]
+		if (markWord & bitMask) != 0 as U64 {
 			return
 		}
 		let allocWord = if BuildTarget.ARCH == .X86_64 {
@@ -244,7 +247,11 @@ fun GcMarkPtr(payload: *CVoid) {
 		if (allocWord & bitMask) == 0 as U64 {
 			return
 		}
-		if !AtomicMarkBitIdx(&span.markBits[w], bitIdx) {
+		let singleThreaded = !BuildTarget.HAS_THREADS ||
+			(LinNatAtomicLoadI64(&gGcStwAllStopped) != 0 && LinNatAtomicLoadI64(&gMarkWorkPhase) == 0)
+		if singleThreaded {
+			span.markBits[w] = markWord | bitMask
+		} else if !AtomicMarkBitIdx(&span.markBits[w], bitIdx) {
 			return
 		}
 		let dm = if BuildTarget.ARCH == .X86_64 {
@@ -307,28 +314,21 @@ fun MarkLocalBufPublishAndAlloc(outBufPtr: *?*RtMarkBuf, fullBuf: ?*RtMarkBuf) -
 }
 
 @NoGC
-fun GcMarkPtrLocalBuf(payload: *CVoid, outBufPtr: *?*RtMarkBuf, pc: *RtPageCache2) {
+fun GcMarkPtrLocalBuf(payload: *CVoid, outBufPtr: *?*RtMarkBuf, pc: *RtPageCache64, singleThreaded: Bool) {
 	unsafe {
 		if payload as I64 == 0 {
 			return
 		}
 		let addr = payload as U64
 		let pageKey = addr >> (13 as U64)
+		let slot = (pageKey & PAGE_CACHE_MASK) as I64
 		var spanOpt: ?*RtGcSpan = .None
-		if pageKey == pc.p0 {
-			spanOpt = pc.s0
-		} else if pageKey == pc.p1 {
-			spanOpt = pc.s1
-			pc.p1 = pc.p0
-			pc.s1 = pc.s0
-			pc.p0 = pageKey
-			pc.s0 = spanOpt
+		if pc.keys[slot] == pageKey {
+			spanOpt = pc.spans[slot]
 		} else {
 			spanOpt = PageMapLookup(addr)
-			pc.p1 = pc.p0
-			pc.s1 = pc.s0
-			pc.p0 = pageKey
-			pc.s0 = spanOpt
+			pc.keys[slot] = pageKey
+			pc.spans[slot] = spanOpt
 		}
 		let span = match spanOpt {
 			.Some(s) => s
@@ -359,7 +359,8 @@ fun GcMarkPtrLocalBuf(payload: *CVoid, outBufPtr: *?*RtMarkBuf, pc: *RtPageCache
 		let w = idx >> 6
 		let bitIdx = idx & 63
 		let bitMask = (1 as U64) << (bitIdx as U64)
-		if (span.markBits[w] & bitMask) != 0 as U64 {
+		let markWord = span.markBits[w]
+		if (markWord & bitMask) != 0 as U64 {
 			return
 		}
 		let allocWord = if BuildTarget.ARCH == .X86_64 {
@@ -370,7 +371,9 @@ fun GcMarkPtrLocalBuf(payload: *CVoid, outBufPtr: *?*RtMarkBuf, pc: *RtPageCache
 		if (allocWord & bitMask) == 0 as U64 {
 			return
 		}
-		if !AtomicMarkBitIdx(&span.markBits[w], bitIdx) {
+		if singleThreaded {
+			span.markBits[w] = markWord | bitMask
+		} else if !AtomicMarkBitIdx(&span.markBits[w], bitIdx) {
 			return
 		}
 		let dm = if BuildTarget.ARCH == .X86_64 {
@@ -430,12 +433,9 @@ fun DrainMarkWorkBatch(maxItems: I64) -> I64 {
 		var processed: I64 = 0
 		var curBufOpt: ?*RtMarkBuf = .None
 		var outBufOpt: ?*RtMarkBuf = .None
-		var pc = RtPageCache2{
-			p0: 0 as U64
-			s0: .None
-			p1: 0 as U64
-			s1: .None
-		}
+		var pc = RtPageCache64{ keys: Array.Zero(); spans: Array.Zero() }
+		let singleThreaded = !BuildTarget.HAS_THREADS ||
+			(LinNatAtomicLoadI64(&gGcStwAllStopped) != 0 && LinNatAtomicLoadI64(&gMarkWorkPhase) == 0)
 		var activeHeld = false
 		for maxItems <= 0 || processed < maxItems {
 			var curEmpty = true
@@ -510,7 +510,7 @@ fun DrainMarkWorkBatch(maxItems: I64) -> I64 {
 						for si < sh.end {
 							let child = *((sh.arr + sh.esz * si) as **CVoid)
 							if !(child as I64 == 0) {
-								GcMarkPtrLocalBuf(child, &outBufOpt, &pc)
+								GcMarkPtrLocalBuf(child, &outBufOpt, &pc, singleThreaded)
 							}
 							si += 1
 						}
@@ -538,7 +538,7 @@ fun DrainMarkWorkBatch(maxItems: I64) -> I64 {
 						mask = mask & mask - 1 as U64
 						let child = *((base + (bit << 3)) as **CVoid)
 						if !(child as I64 == 0) {
-							GcMarkPtrLocalBuf(child, &outBufOpt, &pc)
+							GcMarkPtrLocalBuf(child, &outBufOpt, &pc, singleThreaded)
 						}
 					}
 				} else if item.meta != 0 as U64 {
@@ -555,7 +555,7 @@ fun DrainMarkWorkBatch(maxItems: I64) -> I64 {
 							let off = offs[i] as I64
 							let child = *((base + off) as **CVoid)
 							if !(child as I64 == 0) {
-								GcMarkPtrLocalBuf(child, &outBufOpt, &pc)
+								GcMarkPtrLocalBuf(child, &outBufOpt, &pc, singleThreaded)
 							}
 							i += 1
 						}
@@ -784,15 +784,12 @@ fun FlushThreadWbBuf(th: *RtNatThread) {
 		}
 		th.wbLen = 0
 		var outBufOpt: ?*RtMarkBuf = .None
-		var pc = RtPageCache2{
-			p0: 0 as U64
-			s0: .None
-			p1: 0 as U64
-			s1: .None
-		}
+		var pc = RtPageCache64{ keys: Array.Zero(); spans: Array.Zero() }
+		let singleThreaded = !BuildTarget.HAS_THREADS ||
+			(LinNatAtomicLoadI64(&gGcStwAllStopped) != 0 && LinNatAtomicLoadI64(&gMarkWorkPhase) == 0)
 		var i: I64 = 0
 		for i < n {
-			GcMarkPtrLocalBuf(th.wbBuf[i], &outBufOpt, &pc)
+			GcMarkPtrLocalBuf(th.wbBuf[i], &outBufOpt, &pc, singleThreaded)
 			i += 1
 		}
 		if let .Some(ob) = outBufOpt {
@@ -870,6 +867,28 @@ pub fun LinGcWriteBarrier(slot: **CVoid, newVal: *CVoid) {
 @Export("lin_gc_wb_str")
 pub fun LinGcWriteBarrierStr(oldSlot: *CVoid, newSrc: *CVoid) {
 	unsafe {
+		if let .Some(th) = gTlsSelfThread {
+			var n = th.wbLen
+			if !(oldSlot as I64 == 0) {
+				let p = *(oldSlot as **CVoid)
+				if !(p as I64 == 0) {
+					th.wbBuf[n] = p
+					n += 1
+				}
+			}
+			if !(newSrc as I64 == 0) {
+				let p = *(newSrc as **CVoid)
+				if !(p as I64 == 0) {
+					th.wbBuf[n] = p
+					n += 1
+				}
+			}
+			th.wbLen = n
+			if n >= 254 {
+				FlushThreadWbBuf(th)
+			}
+			return
+		}
 		if !(oldSlot as I64 == 0) {
 			LinGcMarkStr(*(oldSlot as *RtString))
 		}
@@ -883,6 +902,56 @@ pub fun LinGcWriteBarrierStr(oldSlot: *CVoid, newSrc: *CVoid) {
 @Export("lin_gc_wb_struct")
 pub fun LinGcWriteBarrierStruct(oldSlot: *CVoid, newSrc: *CVoid, desc: ?*RtTypeDesc) {
 	unsafe {
+		if let .Some(descPtr) = desc {
+			let d = *descPtr
+			if let .None = d.trace {
+				if let .Some(offs) = d.ptrOffsets {
+					let pcnt = d.ptrCount as I64
+					if pcnt <= 0 {
+						return
+					}
+					if let .Some(th) = gTlsSelfThread {
+						var n = th.wbLen
+						if !(oldSlot as I64 == 0) {
+							let ob = oldSlot as *U8
+							var i: I64 = 0
+							for i < pcnt {
+								let p = *((ob + offs[i] as I64) as **CVoid)
+								if !(p as I64 == 0) {
+									th.wbBuf[n] = p
+									n += 1
+									if n >= 254 {
+										th.wbLen = n
+										FlushThreadWbBuf(th)
+										n = th.wbLen
+									}
+								}
+								i += 1
+							}
+						}
+						if !(newSrc as I64 == 0) {
+							let nb = newSrc as *U8
+							var i: I64 = 0
+							for i < pcnt {
+								let p = *((nb + offs[i] as I64) as **CVoid)
+								if !(p as I64 == 0) {
+									th.wbBuf[n] = p
+									n += 1
+									if n >= 254 {
+										th.wbLen = n
+										FlushThreadWbBuf(th)
+										n = th.wbLen
+									}
+								}
+								i += 1
+							}
+						}
+						th.wbLen = n
+						return
+					}
+				}
+			}
+		}
 		if !(oldSlot as I64 == 0) {
 			GcMarkElem(oldSlot as *U8, ELEM_STRUCT, desc)
 		}

@@ -23,6 +23,10 @@ fun AllocSpanStruct() -> *RtGcSpan {
 			sp.elemSize = 0
 			sp.numElems = 0
 			sp.freeCount = 0
+			sp.bumpPtr = 0 as U64
+			sp.bumpLimit = 0 as U64
+			sp.bumpFlushed = 0
+			sp.fastDesc = 1 as I64 as *RtTypeDesc
 			sp.bumpCursor = 0
 			sp.allocCursor = 0
 			sp.allocCache = 0 as U64
@@ -55,6 +59,7 @@ fun AllocSpanStruct() -> *RtGcSpan {
 		if sp as I64 == 0 {
 			OomAbort()
 		}
+		sp.fastDesc = 1 as I64 as *RtTypeDesc
 		sp.allocNext = gAllSpanStructs
 		gAllSpanStructs = .Some(sp)
 		sp
@@ -86,6 +91,10 @@ fun RetireSpanStruct(sp: *RtGcSpan) {
 		sp.classPrev = .None
 		sp.base = 0 as U64
 		sp.limit = 0 as U64
+		sp.bumpPtr = 0 as U64
+		sp.bumpLimit = 0 as U64
+		sp.bumpFlushed = 0
+		sp.fastDesc = 1 as I64 as *RtTypeDesc
 		sp.numPages = 0 as I32
 		sp.allocCache = 0 as U64
 		sp.blackGen = 0
@@ -332,7 +341,40 @@ fun ScavengeHeapMemory() {
 
 		// 3. Fine-grained physical page scavenging on pooled large free spans.
 		ScavengeLargePoolSpansLocked(keepCommitted)
+		LinNatAtomicStoreI64(&gGcLastScavengeNs, LinOsNowNanos())
 		RtUnlock(&gGcHeapLock)
+	}
+}
+
+@NoGC
+fun ScavengeHeapMemoryAuto() {
+	unsafe {
+		if LinNatAtomicLoadI64(&gGcSweepActive) != 0 {
+			return
+		}
+		if LinNatAtomicCasI64(&gGcForceScavenge, 1, 0) || LinNatAtomicLoadI64(&gGcMemLimit) < GC_MEMLIMIT_UNLIMITED {
+			ScavengeHeapMemory()
+			return
+		}
+		let live = LinNatAtomicLoadI64(&gGcLiveBytes as *I64)
+		let keep = if live > 8 * 1024 * 1024 {
+			live
+		} else {
+			8 * 1024 * 1024
+		}
+		let smallFree = (LinNatAtomicLoadI64(&gFreeSpanCount) + LinNatAtomicLoadI64(&gScavengedFreeSpanCount)) * NAT_PAGE_SIZE
+		let largeFree = LinNatAtomicLoadI64(&gLargePoolFreePages) * NAT_PAGE_SIZE - LinNatAtomicLoadI64(&gLargePoolScavengedBytes)
+		if smallFree <= keep && largeFree <= keep {
+			return
+		}
+		if smallFree <= keep * 2 && largeFree <= keep * 2 {
+			let now = LinOsNowNanos()
+			let last = LinNatAtomicLoadI64(&gGcLastScavengeNs)
+			if last > 0 && now - last < 50000000 {
+				return
+			}
+		}
+		ScavengeHeapMemory()
 	}
 }
 
@@ -768,6 +810,7 @@ fun PrepareSpanForClassLocal(sp: *RtGcSpan, sc: I64, noScan: Bool) {
 		let cIdx = sc * 2 + (if noScan { 1 } else { 0 })
 		sp.uniformDesc = .None
 		sp.uniformPtrMask = 0 as U64
+		sp.fastDesc = 1 as I64 as *RtTypeDesc
 		if noScan {
 			LinNatAtomicStoreI64(&sp.descMode, DESC_MODE_NOSCAN)
 		} else {
@@ -778,6 +821,9 @@ fun PrepareSpanForClassLocal(sp: *RtGcSpan, sc: I64, noScan: Bool) {
 		sp.numElems = ne
 		sp.freeCount = ne
 		sp.bumpCursor = 0
+		sp.bumpFlushed = 0
+		sp.bumpPtr = sp.base
+		sp.bumpLimit = sp.base + (ne * esz) as U64
 		sp.allocCursor = 0
 		sp.allocCache = 0 as U64
 		sp.sizeClass = cIdx as I32
@@ -802,15 +848,91 @@ fun PrepareSpanForClassLocal(sp: *RtGcSpan, sc: I64, noScan: Bool) {
 }
 
 @NoGC
+fun SpanFlushBump(sp: *RtGcSpan) {
+	unsafe {
+		let esz = sp.elemSize
+		if esz <= 0 || sp.bumpPtr <= sp.base {
+			return
+		}
+		let cur = if sp.elemShift >= 0 as I32 {
+			((sp.bumpPtr - sp.base) as I64) >> (sp.elemShift as I64)
+		} else {
+			(sp.bumpPtr - sp.base) as I64 / esz
+		}
+		let flushed = sp.bumpFlushed
+		if cur <= flushed {
+			return
+		}
+		let startW = flushed >> 6
+		let endW = (cur - 1) >> 6
+		var w = startW
+		for w <= endW {
+			let wStart = w << 6
+			let lo = if flushed > wStart {
+				flushed - wStart
+			} else {
+				0
+			}
+			let hi = if cur - wStart < 64 { cur - wStart } else { 64 }
+			let hiMask = if hi >= 64 {
+				0xFFFFFFFFFFFFFFFF as U64
+			} else {
+				((1 as U64) << (hi as U64)) - 1 as U64
+			}
+			let loMask = if lo <= 0 {
+				0 as U64
+			} else {
+				((1 as U64) << (lo as U64)) - 1 as U64
+			}
+			let bits = hiMask & ~loMask
+			if BuildTarget.ARCH == .X86_64 {
+				sp.allocBits[w] = sp.allocBits[w] | bits
+			} else {
+				LinNatAtomicStoreI64(&sp.allocBits[w] as *I64, (sp.allocBits[w] | bits) as I64)
+			}
+			w += 1
+		}
+		sp.bumpFlushed = cur
+		if cur > sp.bumpCursor {
+			sp.bumpCursor = cur
+		}
+		sp.freeCount -= cur - flushed
+	}
+}
+
+@NoGC
+fun FlushAllPLocalSpansBump() {
+	unsafe {
+		let np = LinNatAtomicLoadI64(&gActiveRunQs)
+		var pi: I64 = 0
+		for pi < np {
+			let p = SchedGetP(pi)
+			var lci: I64 = 0
+			for lci < 50 {
+				if let .Some(lsp) = p.localSpans[lci] {
+					SpanFlushBump(lsp)
+				}
+				lci += 1
+			}
+			pi += 1
+		}
+	}
+}
+
+@NoGC
 @Inline(false)
 fun SpanAllocSlot(sp: *RtGcSpan, desc: *RtTypeDesc) -> ?*CVoid {
 	unsafe {
+		SpanFlushBump(sp)
 		let ne = sp.numElems
 		let bIdx = sp.bumpCursor
 		if bIdx < ne {
-			sp.bumpCursor = bIdx + 1
-			sp.freeCount -= 1
 			let esz = sp.elemSize
+			let nextIdx = bIdx + 1
+			sp.bumpCursor = nextIdx
+			sp.bumpFlushed = nextIdx
+			sp.bumpPtr = sp.base + (nextIdx * esz) as U64
+			sp.freeCount -= 1
 			let ptr = (sp.base + (bIdx * esz) as U64) as *CVoid
 			ZeroElemBytes(ptr, esz)
 			let dm = sp.descMode
@@ -1051,6 +1173,7 @@ fun GcAllocRaw(desc: *RtTypeDesc, payloadSize: CSize) -> *CVoid {
 						let noScan = !DescNeedsScan(desc)
 						let cIdx = sc * 2 + (if noScan { 1 } else { 0 })
 						if let .Some(lsp) = p.localSpans[cIdx] {
+							SpanFlushBump(lsp)
 							if lsp.freeCount > 0 {
 								if let .Some(outPtr) = SpanAllocSlot(lsp, desc) {
 									p.localAllocBytes += lsp.elemSize
@@ -1072,6 +1195,7 @@ fun GcAllocRaw(desc: *RtTypeDesc, payloadSize: CSize) -> *CVoid {
 				let noScan = !DescNeedsScan(desc)
 				let cIdx = sc * 2 + (if noScan { 1 } else { 0 })
 				if let .Some(lsp) = p.localSpans[cIdx] {
+					SpanFlushBump(lsp)
 					if lsp.freeCount > 0 {
 						if let .Some(outPtr) = SpanAllocSlot(lsp, desc) {
 							p.localAllocBytes += lsp.elemSize
@@ -1137,6 +1261,10 @@ fun GcAllocRaw(desc: *RtTypeDesc, payloadSize: CSize) -> *CVoid {
 			sp.elemShift = ElemShiftFor(psz)
 			sp.numElems = 1
 			sp.freeCount = 0
+			sp.bumpPtr = 0 as U64
+			sp.bumpLimit = 0 as U64
+			sp.bumpFlushed = 0
+			sp.fastDesc = 1 as I64 as *RtTypeDesc
 			sp.sizeClass = -1 as I32
 			if DescNeedsScan(desc) {
 				sp.uniformDesc = .Some(desc)
@@ -1295,13 +1423,18 @@ fun GcAllocRaw(desc: *RtTypeDesc, payloadSize: CSize) -> *CVoid {
 @Inline(false)
 fun LinGcAllocNoScanSlow(desc: *RtTypeDesc, cIdx: I64) -> *CVoid {
 	unsafe {
-		if (gHeapProfEnabled | gStwRequested) == 0 {
+		if gAllocSlowMode == 0 {
 			if let .Some(p) = gTlsCurP {
-				if p.localAllocBytes < NAT_LOCAL_ALLOC_FLUSH_BYTES {
-					if let .Some(lsp) = p.localSpans[cIdx] {
+				if let .Some(lsp) = p.localSpans[cIdx] {
+					SpanFlushBump(lsp)
+					if p.localAllocBytes < NAT_LOCAL_ALLOC_FLUSH_BYTES {
 						var idx = lsp.bumpCursor
 						if idx < lsp.numElems {
-							lsp.bumpCursor = idx + 1
+							let esz = lsp.elemSize
+							let nextIdx = idx + 1
+							lsp.bumpCursor = nextIdx
+							lsp.bumpFlushed = nextIdx
+							lsp.bumpPtr = lsp.base + (nextIdx * esz) as U64
 						} else {
 							let cache = lsp.allocCache
 							if cache != 0 as U64 {
@@ -1345,37 +1478,29 @@ fun LinGcAllocNoScanSlow(desc: *RtTypeDesc, cIdx: I64) -> *CVoid {
 @Export("lin_gc_alloc_noscan")
 pub fun LinGcAllocNoScan(desc: *RtTypeDesc, cIdx: I64) -> *CVoid {
 	unsafe {
-		if (gHeapProfEnabled | gStwRequested) == 0 {
+		if gAllocSlowMode == 0 {
 			if let .Some(p) = gTlsCurP {
-				if p.localAllocBytes < NAT_LOCAL_ALLOC_FLUSH_BYTES {
-					if let .Some(lsp) = p.localSpans[cIdx] {
-						let esz = lsp.elemSize
-						if esz == 16 || esz == 32 {
-							var idx = lsp.bumpCursor
-							if idx < lsp.numElems {
-								lsp.bumpCursor = idx + 1
-							} else if lsp.allocCache != 0 as U64 {
-								let cache = lsp.allocCache
-								lsp.allocCache = cache & cache - 1 as U64
-								idx = (lsp.allocCursor << 6) + CtzU64(cache)
-							} else {
-								idx = -1
-							}
-							if idx >= 0 {
-								lsp.freeCount -= 1
-								let ptr = (lsp.base + (idx * esz) as U64) as *CVoid
-								let wp = ptr as *U64
-								wp[0] = 0 as U64
-								wp[1] = 0 as U64
-								if esz == 32 {
-									wp[2] = 0 as U64
-									wp[3] = 0 as U64
-								}
-								lsp.allocBits[idx >> 6] = lsp.allocBits[idx >> 6] | ((1 as U64) << ((idx & 63) as U64))
-								p.localAllocBytes += esz
-								p.localAllocCount += 1
-								return ptr
-							}
+				if let .Some(lsp) = p.localSpans[cIdx] {
+					let ptr = lsp.bumpPtr
+					if cIdx == 3 {
+						if ptr + 32 as U64 <= lsp.bumpLimit {
+							lsp.bumpPtr = ptr + 32 as U64
+							*(ptr as *U64) = 0 as U64
+							*((ptr + 8 as U64) as *U64) = 0 as U64
+							*((ptr + 16 as U64) as *U64) = 0 as U64
+							*((ptr + 24 as U64) as *U64) = 0 as U64
+							p.localAllocBytes += 32
+							p.localAllocCount += 1
+							return ptr as *CVoid
+						}
+					} else if cIdx == 1 {
+						if ptr + 16 as U64 <= lsp.bumpLimit {
+							lsp.bumpPtr = ptr + 16 as U64
+							*(ptr as *U64) = 0 as U64
+							*((ptr + 8 as U64) as *U64) = 0 as U64
+							p.localAllocBytes += 16
+							p.localAllocCount += 1
+							return ptr as *CVoid
 						}
 					}
 				}
@@ -1385,31 +1510,48 @@ pub fun LinGcAllocNoScan(desc: *RtTypeDesc, cIdx: I64) -> *CVoid {
 	}
 }
 
-/// Inline fast-path 16-byte no-scan allocation (`localSpans[1]` = class 0 16B noscan)
-/// for short strings that immediately overwrite `[0..len)`.
 @NoGC
-@Inline
-fun GcAllocStr16() -> *CChar {
+@Cold
+@Inline(false)
+fun LinGcAllocNoScanUninitSlow(size: I64) -> *CVoid {
 	unsafe {
-		if (gHeapProfEnabled | gStwRequested) == 0 {
+		let sz = if size <= 0 { 1 } else { size }
+		if gAllocSlowMode == 0 && sz <= 256 {
 			if let .Some(p) = gTlsCurP {
-				if p.localAllocBytes < NAT_LOCAL_ALLOC_FLUSH_BYTES {
-					if let .Some(lsp) = p.localSpans[1] {
+				let sc = if sz <= 128 {
+					(sz - 1) >> 4
+				} else {
+					8 + ((sz - 129) >> 5)
+				}
+				let cIdx = sc * 2 + 1
+				if let .Some(lsp) = p.localSpans[cIdx] {
+					SpanFlushBump(lsp)
+					if p.localAllocBytes < NAT_LOCAL_ALLOC_FLUSH_BYTES {
 						var idx = lsp.bumpCursor
 						if idx < lsp.numElems {
-							lsp.bumpCursor = idx + 1
-						} else if lsp.allocCache != 0 as U64 {
-							let cache = lsp.allocCache
-							lsp.allocCache = cache & cache - 1 as U64
-							idx = (lsp.allocCursor << 6) + CtzU64(cache)
+							let esz = lsp.elemSize
+							let nextIdx = idx + 1
+							lsp.bumpCursor = nextIdx
+							lsp.bumpFlushed = nextIdx
+							lsp.bumpPtr = lsp.base + (nextIdx * esz) as U64
 						} else {
-							idx = -1
+							let cache = lsp.allocCache
+							if cache != 0 as U64 {
+								let bit = CtzU64(cache)
+								lsp.allocCache = cache & cache - 1 as U64
+								idx = (lsp.allocCursor << 6) + bit
+							} else {
+								idx = -1
+							}
 						}
 						if idx >= 0 {
 							lsp.freeCount -= 1
-							let ptr = (lsp.base + (idx << 4) as U64) as *CChar
-							lsp.allocBits[idx >> 6] = lsp.allocBits[idx >> 6] | ((1 as U64) << ((idx & 63) as U64))
-							p.localAllocBytes += 16
+							let esz = lsp.elemSize
+							let ptr = (lsp.base + (idx * esz) as U64) as *CVoid
+							let w = idx >> 6
+							let bitMask = (1 as U64) << ((idx & 63) as U64)
+							lsp.allocBits[w] = lsp.allocBits[w] | bitMask
+							p.localAllocBytes += esz
 							p.localAllocCount += 1
 							return ptr
 						}
@@ -1417,7 +1559,60 @@ fun GcAllocStr16() -> *CChar {
 				}
 			}
 		}
-		GcAllocRaw(&gRawBytesDesc, 16 as CSize) as *CChar
+		GcAllocRaw(&gRawBytesDesc, sz as CSize)
+	}
+}
+
+/// Fast-path allocation for pointer-free (`noscan`) objects whose payload will be
+/// completely overwritten before any read. Skips payload zero-initialization while
+/// preserving all GC span, bitmap, and accounting invariants.
+@NoGC
+@Export("lin_gc_alloc_noscan_uninit")
+pub fun LinGcAllocNoScanUninit(size: I64) -> *CVoid {
+	unsafe {
+		if gAllocSlowMode == 0 {
+			if size > 0 {
+				if size <= 128 {
+					if let .Some(p) = gTlsCurP {
+						if let .Some(lsp) = p.localSpans[(((size - 1) >> 4) << 1) | 1] {
+							let esz = lsp.elemSize
+							let ptr = lsp.bumpPtr
+							if ptr + esz as U64 <= lsp.bumpLimit {
+								lsp.bumpPtr = ptr + esz as U64
+								p.localAllocBytes += esz
+								p.localAllocCount += 1
+								return ptr as *CVoid
+							}
+						}
+					}
+				}
+			}
+		}
+		LinGcAllocNoScanUninitSlow(size)
+	}
+}
+
+/// Inline fast-path 16-byte no-scan allocation (`localSpans[1]` = class 0 16B noscan)
+/// for short strings that immediately overwrite `[0..len)`.
+@NoGC
+@Inline
+fun GcAllocStr16() -> *CChar {
+	unsafe {
+		if gAllocSlowMode == 0 {
+			if let .Some(p) = gTlsCurP {
+				if let .Some(lsp) = p.localSpans[1] {
+					let ptr = lsp.bumpPtr
+					let next = ptr + 16 as U64
+					if next <= lsp.bumpLimit {
+						lsp.bumpPtr = next
+						p.localAllocBytes += 16
+						p.localAllocCount += 1
+						return ptr as *CChar
+					}
+				}
+			}
+		}
+		LinGcAllocNoScanUninitSlow(16) as *CChar
 	}
 }
 
@@ -1426,13 +1621,18 @@ fun GcAllocStr16() -> *CChar {
 @Inline(false)
 fun LinGcAllocSmallScanSlow(desc: *RtTypeDesc, cIdx: I64) -> *CVoid {
 	unsafe {
-		if (gHeapProfEnabled | gStwRequested) == 0 {
+		if gAllocSlowMode == 0 {
 			if let .Some(p) = gTlsCurP {
-				if p.localAllocBytes < NAT_LOCAL_ALLOC_FLUSH_BYTES {
-					if let .Some(lsp) = p.localSpans[cIdx] {
+				if let .Some(lsp) = p.localSpans[cIdx] {
+					SpanFlushBump(lsp)
+					if p.localAllocBytes < NAT_LOCAL_ALLOC_FLUSH_BYTES {
 						var idx = lsp.bumpCursor
 						if idx < lsp.numElems {
-							lsp.bumpCursor = idx + 1
+							let esz = lsp.elemSize
+							let nextIdx = idx + 1
+							lsp.bumpCursor = nextIdx
+							lsp.bumpFlushed = nextIdx
+							lsp.bumpPtr = lsp.base + (nextIdx * esz) as U64
 						} else {
 							let cache = lsp.allocCache
 							if cache != 0 as U64 {
@@ -1502,41 +1702,30 @@ fun LinGcAllocSmallScanSlow(desc: *RtTypeDesc, cIdx: I64) -> *CVoid {
 @Export("lin_gc_alloc_small_scan")
 pub fun LinGcAllocSmallScan(desc: *RtTypeDesc, cIdx: I64) -> *CVoid {
 	unsafe {
-		if (gHeapProfEnabled | gStwRequested) == 0 {
+		if gAllocSlowMode == 0 {
 			if let .Some(p) = gTlsCurP {
-				if p.localAllocBytes < NAT_LOCAL_ALLOC_FLUSH_BYTES {
-					if let .Some(lsp) = p.localSpans[cIdx] {
-						let esz = lsp.elemSize
-						if (esz == 16 || esz == 32) && lsp.descMode <= DESC_MODE_UNIFORM_DESC {
-							if match lsp.uniformDesc {
-									.Some(ud) => ud == desc
-									.None => false
-								} {
-								var idx = lsp.bumpCursor
-								if idx < lsp.numElems {
-									lsp.bumpCursor = idx + 1
-								} else if lsp.allocCache != 0 as U64 {
-									let cache = lsp.allocCache
-									lsp.allocCache = cache & cache - 1 as U64
-									idx = (lsp.allocCursor << 6) + CtzU64(cache)
-								} else {
-									idx = -1
-								}
-								if idx >= 0 {
-									lsp.freeCount -= 1
-									let ptr = (lsp.base + (idx * esz) as U64) as *CVoid
-									let wp = ptr as *U64
-									wp[0] = 0 as U64
-									wp[1] = 0 as U64
-									if esz == 32 {
-										wp[2] = 0 as U64
-										wp[3] = 0 as U64
-									}
-									lsp.allocBits[idx >> 6] = lsp.allocBits[idx >> 6] | ((1 as U64) << ((idx & 63) as U64))
-									p.localAllocBytes += esz
-									p.localAllocCount += 1
-									return ptr
-								}
+				if let .Some(lsp) = p.localSpans[cIdx] {
+					if lsp.fastDesc == desc {
+						let ptr = lsp.bumpPtr
+						if cIdx == 0 {
+							if ptr + 16 as U64 <= lsp.bumpLimit {
+								lsp.bumpPtr = ptr + 16 as U64
+								*(ptr as *U64) = 0 as U64
+								*((ptr + 8 as U64) as *U64) = 0 as U64
+								p.localAllocBytes += 16
+								p.localAllocCount += 1
+								return ptr as *CVoid
+							}
+						} else if cIdx == 2 {
+							if ptr + 32 as U64 <= lsp.bumpLimit {
+								lsp.bumpPtr = ptr + 32 as U64
+								*(ptr as *U64) = 0 as U64
+								*((ptr + 8 as U64) as *U64) = 0 as U64
+								*((ptr + 16 as U64) as *U64) = 0 as U64
+								*((ptr + 24 as U64) as *U64) = 0 as U64
+								p.localAllocBytes += 32
+								p.localAllocCount += 1
+								return ptr as *CVoid
 							}
 						}
 					}
@@ -1559,7 +1748,7 @@ pub fun LinGcAlloc(desc: *RtTypeDesc) -> *CVoid {
 		if sz == 0 {
 			sz = 1
 		}
-		if (gHeapProfEnabled | gStwRequested) == 0 && sz <= 256 {
+		if gAllocSlowMode == 0 && sz <= 256 {
 			if let .Some(p) = gTlsCurP {
 				if p.localAllocBytes < NAT_LOCAL_ALLOC_FLUSH_BYTES {
 					let sc = if sz <= 128 {
@@ -1574,9 +1763,26 @@ pub fun LinGcAlloc(desc: *RtTypeDesc) -> *CVoid {
 					})
 					let cIdx = sc * 2 + (if noScan { 1 } else { 0 })
 					if let .Some(lsp) = p.localSpans[cIdx] {
+						if noScan || lsp.fastDesc == desc {
+							let esz = lsp.elemSize
+							let ptr = lsp.bumpPtr
+							let next = ptr + esz as U64
+							if next <= lsp.bumpLimit {
+								lsp.bumpPtr = next
+								ZeroElemBytes(ptr as *CVoid, esz)
+								p.localAllocBytes += esz
+								p.localAllocCount += 1
+								return ptr as *CVoid
+							}
+						}
+						SpanFlushBump(lsp)
 						var idx = lsp.bumpCursor
 						if idx < lsp.numElems {
-							lsp.bumpCursor = idx + 1
+							let esz = lsp.elemSize
+							let nextIdx = idx + 1
+							lsp.bumpCursor = nextIdx
+							lsp.bumpFlushed = nextIdx
+							lsp.bumpPtr = lsp.base + (nextIdx * esz) as U64
 						} else {
 							let cache = lsp.allocCache
 							if cache != 0 as U64 {
@@ -1739,6 +1945,9 @@ pub fun LinGcShutdown() {
 			let rp = SchedGetP(rpi)
 			var lci: I64 = 0
 			for lci < 50 {
+				if let .Some(lsp) = rp.localSpans[lci] {
+					SpanFlushBump(lsp)
+				}
 				rp.localSpans[lci] = .None
 				lci += 1
 			}
