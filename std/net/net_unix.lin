@@ -65,6 +65,14 @@ fun unix_getsockname(fd: ffi.CInt, addr: *ffi.CVoid, addrlen: *U32) -> ffi.CInt
 @Extern("getpeername")
 fun unix_getpeername(fd: ffi.CInt, addr: *ffi.CVoid, addrlen: *U32) -> ffi.CInt
 
+@When(BuildTarget.OS == .Linux || BuildTarget.OS == .Android || BuildTarget.OS == .Ohos)
+@Extern("fcntl")
+fun unix_fcntl(fd: ffi.CInt, cmd: ffi.CInt, arg: ffi.CInt) -> ffi.CInt
+
+@When(!(BuildTarget.OS == .Linux || BuildTarget.OS == .Android || BuildTarget.OS == .Ohos))
+@Extern("fcntl")
+fun unix_fcntl(fd: ffi.CInt, cmd: ffi.CInt, ...) -> ffi.CInt
+
 @When(BuildTarget.OS == .Linux || BuildTarget.OS == .Ohos)
 @Extern("__errno_location", lib: "c")
 fun unix_errno_loc() -> *ffi.CInt
@@ -136,6 +144,25 @@ fun UnixSetNoSigPipe(fd: I64) {
 			&on as *ffi.CVoid,
 			SizeOf[ffi.CInt]() as U32,
 		)
+	}
+}
+
+fun UnixSetNonBlock(fd: I64) -> Bool {
+	if fd < 0 {
+		return false
+	}
+	// O_NONBLOCK: 0x0004 on BSD/Darwin/NetBSD, 0x0800 on Linux/Android/OHOS.
+	let oNonBlock = if HasSockAddrLen() { 0x0004 } else { 0x0800 }
+	unsafe {
+		// F_GETFL = 3, F_SETFL = 4
+		let fl = unix_fcntl(fd as ffi.CInt, 3 as ffi.CInt, 0 as ffi.CInt) as I64
+		if fl < 0 {
+			return false
+		}
+		if (fl & oNonBlock) != 0 {
+			return true
+		}
+		unix_fcntl(fd as ffi.CInt, 4 as ffi.CInt, (fl | oNonBlock) as ffi.CInt) as I64 == 0
 	}
 }
 
@@ -315,6 +342,17 @@ fun UnixConnectWithErrno(fd: ffi.CInt, addr: *ffi.CVoid, len: U32, outErr: *I64)
 }
 
 @NoGC
+fun UnixGetPeerNameWithErrno(fd: ffi.CInt, addr: *ffi.CVoid, addrlen: *U32, outErr: *I64) -> I64 {
+	unsafe {
+		let rc = unix_getpeername(fd, addr, addrlen) as I64
+		if rc != 0 {
+			*outErr = *unix_errno_loc() as I64
+		}
+		rc
+	}
+}
+
+@NoGC
 fun UnixShutdownWithErrno(fd: ffi.CInt, how: ffi.CInt, outErr: *I64) -> I64 {
 	unsafe {
 		let rc = unix_shutdown(fd, how) as I64
@@ -471,32 +509,104 @@ fun RawConnectBlocking(h: I64, addr: *ffi.CVoid, len: I64) -> I64 {
 }
 
 fun RawConnectTcp(h: I64, addr: *ffi.CVoid, len: I64, timeout: time.Duration, outPd: *?*ffi.CVoid) -> I64 {
-	let pd = match RawOpenStreamPoll(h) {
-		.Some(p) => p
-		.None => return -1
-	}
 	let bsd = HasSockAddrLen()
 	let eInProgress = if bsd { 36 } else { 115 }
+	let eNotConn = if bsd { 57 } else { 107 }
 	let solSocket = if bsd { 0xFFFF } else { 1 }
 	let soError = if bsd { 0x1007 } else { 4 }
 
 	let timeoutNs = DurationToTimeoutNs(timeout)
 	let startNs = if timeoutNs > 0 { time.NowNanos() } else { 0 }
 
-	unsafe unix_netpoll_arm(pd, 1)
+	// Set O_NONBLOCK and initiate connect() BEFORE registering the fd with epoll/kqueue/poll.
+	// On Linux, epoll_ctl(EPOLL_CTL_ADD, EPOLLET) on an unconnected TCP_CLOSE socket immediately
+	// reports EPOLLOUT|EPOLLHUP (0x14), which can race with EINPROGRESS and prematurely wake
+	// wrSlot while the socket is still in TCP_SYN_SENT (where SO_ERROR is still 0).
+	if !UnixSetNonBlock(h) {
+		return -1
+	}
+
 	var err: I64 = 0
 	let rc = unsafe UnixConnectWithErrno(h as ffi.CInt, addr, len as U32, &err)
 	if rc == 0 {
+		let pd = match RawOpenStreamPoll(h) {
+			.Some(p) => p
+			.None => return -1
+		}
 		unsafe {
 			*outPd = .Some(pd)
 		}
 		return 0
 	}
 	if err != eInProgress && !UnixIsWouldBlock(err) {
-		RawClosePoll(.Some(pd))
 		return UnixMapErrnoCode(err)
 	}
+
+	let pd = match RawOpenStreamPoll(h) {
+		.Some(p) => p
+		.None => return -1
+	}
+
 	for true {
+		// Arm BEFORE checking SO_ERROR + getpeername so any transition to ESTABLISHED or error
+		// occurring after this check cannot lose an edge on epoll/kqueue, while LT poll(2)
+		// arms POLL_INTEREST_WR before waiting.
+		unsafe unix_netpoll_arm(pd, 1)
+
+		var soErr = 0 as ffi.CInt
+		var soLen = SizeOf[ffi.CInt]() as U32
+		let gsrc = (unsafe unix_getsockopt(
+			h as ffi.CInt,
+			solSocket as ffi.CInt,
+			soError as ffi.CInt,
+			&soErr as *ffi.CVoid,
+			&soLen,
+		)) as I64
+		if gsrc != 0 {
+			RawClosePoll(.Some(pd))
+			return -1
+		}
+		let se = soErr as I64
+		if se != 0 && se != eInProgress {
+			RawClosePoll(.Some(pd))
+			return UnixMapErrnoCode(se)
+		}
+		if se == 0 {
+			// Defense in depth: on Linux, SO_ERROR stays 0 during TCP_SYN_SENT; verify the
+			// connection actually reached ESTABLISHED via getpeername(2).
+			var peerSa = SockAddrStorage{ raw: Array[U64, 16].Zero() }
+			var peerLen: U32 = SizeOf[SockAddrStorage]() as U32
+			var peerErr: I64 = 0
+			let prc = unsafe UnixGetPeerNameWithErrno(h as ffi.CInt, &peerSa as *ffi.CVoid, &peerLen, &peerErr)
+			if prc == 0 {
+				unsafe {
+					*outPd = .Some(pd)
+				}
+				return 0
+			}
+			// Re-check SO_ERROR in case the peer sent RST between getsockopt and getpeername.
+			var soErr2 = 0 as ffi.CInt
+			var soLen2 = SizeOf[ffi.CInt]() as U32
+			let gsrc2 = (unsafe unix_getsockopt(
+				h as ffi.CInt,
+				solSocket as ffi.CInt,
+				soError as ffi.CInt,
+				&soErr2 as *ffi.CVoid,
+				&soLen2,
+			)) as I64
+			if gsrc2 == 0 {
+				let se2 = soErr2 as I64
+				if se2 != 0 && se2 != eInProgress {
+					RawClosePoll(.Some(pd))
+					return UnixMapErrnoCode(se2)
+				}
+			}
+			if peerErr != eNotConn {
+				RawClosePoll(.Some(pd))
+				return UnixMapErrnoCode(peerErr)
+			}
+		}
+
 		var remNs: I64 = 0
 		if timeoutNs > 0 {
 			let elapsed = time.NowNanos() - startNs
@@ -515,32 +625,6 @@ fun RawConnectTcp(h: I64, addr: *ffi.CVoid, len: I64, timeout: time.Duration, ou
 			RawClosePoll(.Some(pd))
 			return -1
 		}
-		var soErr = 0 as ffi.CInt
-		var soLen = SizeOf[ffi.CInt]() as U32
-		let gsrc = (unsafe unix_getsockopt(
-			h as ffi.CInt,
-			solSocket as ffi.CInt,
-			soError as ffi.CInt,
-			&soErr as *ffi.CVoid,
-			&soLen,
-		)) as I64
-		if gsrc != 0 {
-			RawClosePoll(.Some(pd))
-			return -1
-		}
-		let se = soErr as I64
-		if se == eInProgress {
-			unsafe unix_netpoll_arm(pd, 1)
-			continue
-		}
-		if se != 0 {
-			RawClosePoll(.Some(pd))
-			return UnixMapErrnoCode(se)
-		}
-		unsafe {
-			*outPd = .Some(pd)
-		}
-		return 0
 	}
 	RawClosePoll(.Some(pd))
 	-1
