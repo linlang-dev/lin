@@ -1,6 +1,7 @@
 /*
  * Reference POSIX implementation of Lin's 10-symbol Tier 0 PAL contract (`lin_pal.h`),
- * plus opt-in Tier 1 Filesystem PAL hooks (`-DLIN_PAL_ENABLE_FS`, 8 additional symbols).
+ * plus opt-in Tier 1 Filesystem PAL hooks (`-DLIN_PAL_ENABLE_FS`, 8 additional symbols)
+ * and Tier 1 Process PAL hooks (`-DLIN_PAL_ENABLE_PROCESS`, 7 additional symbols).
  * Intended as a starting template for custom / new OS porters.
  */
 #define _POSIX_C_SOURCE 200809L
@@ -13,11 +14,20 @@
 #include <time.h>
 #include <unistd.h>
 
-#ifdef LIN_PAL_ENABLE_FS
-#include <dirent.h>
+#if defined(LIN_PAL_ENABLE_FS) || defined(LIN_PAL_ENABLE_PROCESS)
 #include <errno.h>
 #include <string.h>
+#endif
+
+#ifdef LIN_PAL_ENABLE_FS
+#include <dirent.h>
 #include <sys/stat.h>
+#endif
+
+#ifdef LIN_PAL_ENABLE_PROCESS
+#include <signal.h>
+#include <sys/wait.h>
+extern char** environ;
 #endif
 
 #ifndef MAP_ANON
@@ -133,11 +143,13 @@ void lin_pal_sleep_ns(int64_t ns) {
 	nanosleep(&req, NULL);
 }
 
-#ifdef LIN_PAL_ENABLE_FS
+#if defined(LIN_PAL_ENABLE_FS) || defined(LIN_PAL_ENABLE_PROCESS)
 
 static int32_t lin_pal_errno_to_err(int err) {
 	switch (err) {
 	case ENOENT:
+	case ESRCH:
+	case ECHILD:
 		return LIN_PAL_ERR_NOT_FOUND;
 	case EACCES:
 	case EPERM:
@@ -158,6 +170,19 @@ static int32_t lin_pal_errno_to_err(int err) {
 		return LIN_PAL_ERR_INTR;
 	case EPIPE:
 		return LIN_PAL_ERR_PIPE;
+	case ETIMEDOUT:
+		return LIN_PAL_ERR_TIMED_OUT;
+	case EAGAIN:
+#if defined(EWOULDBLOCK) && (EWOULDBLOCK != EAGAIN)
+	case EWOULDBLOCK:
+#endif
+		return LIN_PAL_ERR_WOULD_BLOCK;
+	case ECONNRESET:
+		return LIN_PAL_ERR_CONN_RESET;
+	case ECONNREFUSED:
+		return LIN_PAL_ERR_CONN_REFUSED;
+	case EADDRINUSE:
+		return LIN_PAL_ERR_ADDR_IN_USE;
 	case ENOSYS:
 #if defined(ENOTSUP) && (ENOTSUP != EOPNOTSUPP)
 	case ENOTSUP:
@@ -199,6 +224,10 @@ static const char* lin_pal_copy_cpath(
 	*out_heap = heap;
 	return heap;
 }
+
+#endif /* LIN_PAL_ENABLE_FS || LIN_PAL_ENABLE_PROCESS */
+
+#ifdef LIN_PAL_ENABLE_FS
 
 int64_t lin_pal_fs_open(const uint8_t* path, size_t path_len, uint32_t flags) {
 	char stack_buf[1024];
@@ -381,3 +410,425 @@ int32_t lin_pal_fs_remove(const uint8_t* path, size_t path_len) {
 }
 
 #endif /* LIN_PAL_ENABLE_FS */
+
+#ifdef LIN_PAL_ENABLE_PROCESS
+
+static int g_lin_pal_posix_argc = 0;
+static char** g_lin_pal_posix_argv = NULL;
+
+/* Optional POSIX host entry helper; if not called, Linux falls back to `/proc/self/cmdline`. */
+void lin_pal_posix_set_args(int argc, char** argv) {
+	g_lin_pal_posix_argc = argc > 0 ? argc : 0;
+	g_lin_pal_posix_argv = argv;
+}
+
+int64_t lin_pal_proc_args(uint8_t* buf, size_t cap) {
+	if (g_lin_pal_posix_argv != NULL && g_lin_pal_posix_argc > 0) {
+		size_t total = 0;
+		for (int i = 0; i < g_lin_pal_posix_argc; i++) {
+			const char* arg = g_lin_pal_posix_argv[i] != NULL ? g_lin_pal_posix_argv[i] : "";
+			size_t need = strlen(arg) + 1;
+			if (buf != NULL && total <= cap && need <= cap - total) {
+				memcpy(buf + total, arg, need);
+			}
+			total += need;
+		}
+		return (int64_t)total;
+	}
+	int fd = open("/proc/self/cmdline", O_RDONLY);
+	if (fd < 0) {
+		return 0;
+	}
+	size_t total = 0;
+	uint8_t chunk[1024];
+	for (;;) {
+		ssize_t n = read(fd, chunk, sizeof(chunk));
+		if (n < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			int saved = errno;
+			close(fd);
+			return (int64_t)lin_pal_errno_to_err(saved);
+		}
+		if (n == 0) {
+			break;
+		}
+		size_t un = (size_t)n;
+		if (buf != NULL && total < cap) {
+			size_t copy_n = un <= (cap - total) ? un : (cap - total);
+			memcpy(buf + total, chunk, copy_n);
+		}
+		total += un;
+	}
+	close(fd);
+	return (int64_t)total;
+}
+
+int64_t lin_pal_proc_env(const uint8_t* key, size_t key_len, uint8_t* dst, size_t cap) {
+	if (key != NULL) {
+		if (key_len == 0 || memchr(key, 0, key_len) != NULL || memchr(key, '=', key_len) != NULL) {
+			return LIN_PAL_ERR_INVALID;
+		}
+		if (environ == NULL) {
+			return LIN_PAL_ERR_NOT_FOUND;
+		}
+		for (char** ep = environ; *ep != NULL; ep++) {
+			const char* entry = *ep;
+			if (strncmp(entry, (const char*)key, key_len) == 0 && entry[key_len] == '=') {
+				const char* val = entry + key_len + 1;
+				size_t vlen = strlen(val);
+				if (dst != NULL && vlen <= cap && vlen > 0) {
+					memcpy(dst, val, vlen);
+				}
+				return (int64_t)vlen;
+			}
+		}
+		return LIN_PAL_ERR_NOT_FOUND;
+	}
+	if (environ == NULL) {
+		return 0;
+	}
+	size_t total = 0;
+	for (char** ep = environ; *ep != NULL; ep++) {
+		size_t need = strlen(*ep) + 1;
+		if (dst != NULL && total <= cap && need <= cap - total) {
+			memcpy(dst + total, *ep, need);
+		}
+		total += need;
+	}
+	return (int64_t)total;
+}
+
+int64_t lin_pal_proc_getcwd(uint8_t* dst, size_t cap) {
+	char stack_buf[4096];
+	char* cur = stack_buf;
+	size_t cur_cap = sizeof(stack_buf);
+	char* heap = NULL;
+	for (;;) {
+		if (getcwd(cur, cur_cap) != NULL) {
+			size_t len = strlen(cur);
+			if (dst != NULL && len <= cap && len > 0) {
+				memcpy(dst, cur, len);
+			}
+			free(heap);
+			return (int64_t)len;
+		}
+		int saved = errno;
+		if (saved != ERANGE || cur_cap >= 1048576) {
+			free(heap);
+			return (int64_t)lin_pal_errno_to_err(saved);
+		}
+		cur_cap *= 2;
+		char* next = (char*)realloc(heap, cur_cap);
+		if (next == NULL) {
+			free(heap);
+			return LIN_PAL_ERR_OTHER;
+		}
+		heap = next;
+		cur = heap;
+	}
+}
+
+int32_t lin_pal_proc_chdir(const uint8_t* path, size_t path_len) {
+	char stack_buf[1024];
+	char* heap_path = NULL;
+	const char* cpath = lin_pal_copy_cpath(path, path_len, stack_buf, sizeof(stack_buf), &heap_path);
+	if (cpath == NULL) {
+		return LIN_PAL_ERR_INVALID;
+	}
+	int rc = chdir(cpath);
+	int saved = errno;
+	free(heap_path);
+	if (rc != 0) {
+		return lin_pal_errno_to_err(saved);
+	}
+	return 0;
+}
+
+static int lin_pal_set_cloexec(int fd) {
+	int flags = fcntl(fd, F_GETFD);
+	if (flags < 0) {
+		return -1;
+	}
+	return fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+}
+
+static void lin_pal_close_if_open(int* fd) {
+	if (*fd >= 0) {
+		close(*fd);
+		*fd = -1;
+	}
+}
+
+int64_t lin_pal_proc_spawn(
+	const uint8_t* nul_argv,
+	size_t argv_bytes,
+	const uint8_t* cwd,
+	size_t cwd_len,
+	uint32_t stdio_flags,
+	int64_t* out_pipes3
+) {
+	if (out_pipes3 != NULL) {
+		out_pipes3[0] = -1;
+		out_pipes3[1] = -1;
+		out_pipes3[2] = -1;
+	}
+	if (nul_argv == NULL || argv_bytes == 0 || nul_argv[argv_bytes - 1] != 0) {
+		return LIN_PAL_ERR_INVALID;
+	}
+	uint32_t in_mode = (stdio_flags >> LIN_PAL_STDIO_STDIN_SHIFT) & LIN_PAL_STDIO_MASK;
+	uint32_t out_mode = (stdio_flags >> LIN_PAL_STDIO_STDOUT_SHIFT) & LIN_PAL_STDIO_MASK;
+	uint32_t err_mode = (stdio_flags >> LIN_PAL_STDIO_STDERR_SHIFT) & LIN_PAL_STDIO_MASK;
+	if (in_mode > LIN_PAL_STDIO_NULL || out_mode > LIN_PAL_STDIO_NULL || err_mode > LIN_PAL_STDIO_NULL) {
+		return LIN_PAL_ERR_INVALID;
+	}
+	if ((in_mode == LIN_PAL_STDIO_PIPED || out_mode == LIN_PAL_STDIO_PIPED || err_mode == LIN_PAL_STDIO_PIPED) &&
+		out_pipes3 == NULL) {
+		return LIN_PAL_ERR_INVALID;
+	}
+
+	/* Parse concatenated NUL-delimited argv buffer into a mutable copy + argv pointer array. */
+	size_t argc = 0;
+	for (size_t i = 0; i < argv_bytes; i++) {
+		if (nul_argv[i] == 0) {
+			argc++;
+		}
+	}
+	if (argc == 0 || nul_argv[0] == 0) {
+		return LIN_PAL_ERR_INVALID;
+	}
+	char* argv_copy = (char*)malloc(argv_bytes);
+	char** argv_ptrs = (char**)malloc((argc + 1) * sizeof(char*));
+	if (argv_copy == NULL || argv_ptrs == NULL) {
+		free(argv_copy);
+		free(argv_ptrs);
+		return LIN_PAL_ERR_OTHER;
+	}
+	memcpy(argv_copy, nul_argv, argv_bytes);
+	size_t idx = 0;
+	size_t pos = 0;
+	while (pos < argv_bytes && idx < argc) {
+		argv_ptrs[idx++] = argv_copy + pos;
+		while (pos < argv_bytes && argv_copy[pos] != '\0') {
+			pos++;
+		}
+		pos++;
+	}
+	argv_ptrs[idx] = NULL;
+
+	char cwd_stack[1024];
+	char* cwd_heap = NULL;
+	const char* ccwd = NULL;
+	if (cwd != NULL && cwd_len > 0) {
+		ccwd = lin_pal_copy_cpath(cwd, cwd_len, cwd_stack, sizeof(cwd_stack), &cwd_heap);
+		if (ccwd == NULL) {
+			free(argv_copy);
+			free(argv_ptrs);
+			return LIN_PAL_ERR_INVALID;
+		}
+	}
+
+	int in_p[2] = {-1, -1};
+	int out_p[2] = {-1, -1};
+	int err_p[2] = {-1, -1};
+	int exec_err_p[2] = {-1, -1};
+	int setup_err = 0;
+
+	if (pipe(exec_err_p) != 0 || lin_pal_set_cloexec(exec_err_p[0]) != 0 || lin_pal_set_cloexec(exec_err_p[1]) != 0) {
+		setup_err = errno;
+	}
+	if (setup_err == 0 && in_mode == LIN_PAL_STDIO_PIPED && pipe(in_p) != 0) {
+		setup_err = errno;
+	}
+	if (setup_err == 0 && out_mode == LIN_PAL_STDIO_PIPED && pipe(out_p) != 0) {
+		setup_err = errno;
+	}
+	if (setup_err == 0 && err_mode == LIN_PAL_STDIO_PIPED && pipe(err_p) != 0) {
+		setup_err = errno;
+	}
+	if (setup_err != 0) {
+		lin_pal_close_if_open(&in_p[0]);
+		lin_pal_close_if_open(&in_p[1]);
+		lin_pal_close_if_open(&out_p[0]);
+		lin_pal_close_if_open(&out_p[1]);
+		lin_pal_close_if_open(&err_p[0]);
+		lin_pal_close_if_open(&err_p[1]);
+		lin_pal_close_if_open(&exec_err_p[0]);
+		lin_pal_close_if_open(&exec_err_p[1]);
+		free(cwd_heap);
+		free(argv_copy);
+		free(argv_ptrs);
+		return (int64_t)lin_pal_errno_to_err(setup_err);
+	}
+
+	pid_t pid = fork();
+	if (pid < 0) {
+		int saved = errno;
+		lin_pal_close_if_open(&in_p[0]);
+		lin_pal_close_if_open(&in_p[1]);
+		lin_pal_close_if_open(&out_p[0]);
+		lin_pal_close_if_open(&out_p[1]);
+		lin_pal_close_if_open(&err_p[0]);
+		lin_pal_close_if_open(&err_p[1]);
+		lin_pal_close_if_open(&exec_err_p[0]);
+		lin_pal_close_if_open(&exec_err_p[1]);
+		free(cwd_heap);
+		free(argv_copy);
+		free(argv_ptrs);
+		return (int64_t)lin_pal_errno_to_err(saved);
+	}
+
+	if (pid == 0) {
+		close(exec_err_p[0]);
+		if (in_mode == LIN_PAL_STDIO_PIPED) {
+			close(in_p[1]);
+			if (dup2(in_p[0], STDIN_FILENO) < 0) {
+				int e = errno;
+				ssize_t _w = write(exec_err_p[1], &e, sizeof(e));
+				(void)_w;
+				_exit(127);
+			}
+			if (in_p[0] != STDIN_FILENO) {
+				close(in_p[0]);
+			}
+		} else if (in_mode == LIN_PAL_STDIO_NULL) {
+			int nfd = open("/dev/null", O_RDONLY);
+			if (nfd >= 0) {
+				dup2(nfd, STDIN_FILENO);
+				if (nfd != STDIN_FILENO) {
+					close(nfd);
+				}
+			}
+		}
+		if (out_mode == LIN_PAL_STDIO_PIPED) {
+			close(out_p[0]);
+			if (dup2(out_p[1], STDOUT_FILENO) < 0) {
+				int e = errno;
+				ssize_t _w = write(exec_err_p[1], &e, sizeof(e));
+				(void)_w;
+				_exit(127);
+			}
+			if (out_p[1] != STDOUT_FILENO) {
+				close(out_p[1]);
+			}
+		} else if (out_mode == LIN_PAL_STDIO_NULL) {
+			int nfd = open("/dev/null", O_WRONLY);
+			if (nfd >= 0) {
+				dup2(nfd, STDOUT_FILENO);
+				if (nfd != STDOUT_FILENO) {
+					close(nfd);
+				}
+			}
+		}
+		if (err_mode == LIN_PAL_STDIO_PIPED) {
+			close(err_p[0]);
+			if (dup2(err_p[1], STDERR_FILENO) < 0) {
+				int e = errno;
+				ssize_t _w = write(exec_err_p[1], &e, sizeof(e));
+				(void)_w;
+				_exit(127);
+			}
+			if (err_p[1] != STDERR_FILENO) {
+				close(err_p[1]);
+			}
+		} else if (err_mode == LIN_PAL_STDIO_NULL) {
+			int nfd = open("/dev/null", O_WRONLY);
+			if (nfd >= 0) {
+				dup2(nfd, STDERR_FILENO);
+				if (nfd != STDERR_FILENO) {
+					close(nfd);
+				}
+			}
+		}
+		if (ccwd != NULL && chdir(ccwd) != 0) {
+			int e = errno;
+			ssize_t _w = write(exec_err_p[1], &e, sizeof(e));
+			(void)_w;
+			_exit(127);
+		}
+		execvp(argv_ptrs[0], argv_ptrs);
+		int e = errno;
+		ssize_t _w = write(exec_err_p[1], &e, sizeof(e));
+		(void)_w;
+		_exit(127);
+	}
+
+	/* Parent: close child pipe ends and wait on CLOEXEC exec-error pipe. */
+	close(exec_err_p[1]);
+	lin_pal_close_if_open(&in_p[0]);
+	lin_pal_close_if_open(&out_p[1]);
+	lin_pal_close_if_open(&err_p[1]);
+	free(cwd_heap);
+	free(argv_copy);
+	free(argv_ptrs);
+
+	int child_err = 0;
+	ssize_t nread = 0;
+	for (;;) {
+		nread = read(exec_err_p[0], &child_err, sizeof(child_err));
+		if (nread < 0 && errno == EINTR) {
+			continue;
+		}
+		break;
+	}
+	close(exec_err_p[0]);
+
+	if (nread == (ssize_t)sizeof(child_err)) {
+		int st = 0;
+		while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+		lin_pal_close_if_open(&in_p[1]);
+		lin_pal_close_if_open(&out_p[0]);
+		lin_pal_close_if_open(&err_p[0]);
+		return (int64_t)lin_pal_errno_to_err(child_err);
+	}
+
+	if (out_pipes3 != NULL) {
+		out_pipes3[0] = (int64_t)in_p[1];
+		out_pipes3[1] = (int64_t)out_p[0];
+		out_pipes3[2] = (int64_t)err_p[0];
+	}
+	return (int64_t)pid;
+}
+
+int32_t lin_pal_proc_wait(int64_t handle, int32_t nonblock, int32_t* out_exit_code) {
+	if (handle <= 0) {
+		return LIN_PAL_ERR_INVALID;
+	}
+	int options = nonblock != 0 ? WNOHANG : 0;
+	int st = 0;
+	for (;;) {
+		pid_t r = waitpid((pid_t)handle, &st, options);
+		if (r < 0) {
+			if (errno == EINTR && nonblock == 0) {
+				continue;
+			}
+			return lin_pal_errno_to_err(errno);
+		}
+		if (r == 0) {
+			return LIN_PAL_ERR_WOULD_BLOCK;
+		}
+		if (out_exit_code != NULL) {
+			if (WIFEXITED(st)) {
+				*out_exit_code = (int32_t)WEXITSTATUS(st);
+			} else if (WIFSIGNALED(st)) {
+				*out_exit_code = (int32_t)(128 + WTERMSIG(st));
+			} else {
+				*out_exit_code = 1;
+			}
+		}
+		return 0;
+	}
+}
+
+int32_t lin_pal_proc_kill(int64_t handle) {
+	if (handle <= 0) {
+		return LIN_PAL_ERR_INVALID;
+	}
+	if (kill((pid_t)handle, SIGKILL) != 0) {
+		return lin_pal_errno_to_err(errno);
+	}
+	return 0;
+}
+
+#endif /* LIN_PAL_ENABLE_PROCESS */

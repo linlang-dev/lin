@@ -83,18 +83,23 @@ void lin_pal_sleep_ns(int64_t ns);
 #define LIN_PAL_FS_KIND_SYMLINK 3
 #define LIN_PAL_FS_KIND_OTHER   4
 
-/* Portable negative error codes returned by Tier 1 FS hooks (aligned with `std.io.IoErrorKind`). */
-#define LIN_PAL_ERR_NOT_FOUND   (-1)
-#define LIN_PAL_ERR_PERM        (-2)
-#define LIN_PAL_ERR_EXISTS      (-3)
-#define LIN_PAL_ERR_IS_DIR      (-4)
-#define LIN_PAL_ERR_NOT_DIR     (-5)
-#define LIN_PAL_ERR_NOT_EMPTY   (-6)
-#define LIN_PAL_ERR_INVALID     (-7)
-#define LIN_PAL_ERR_INTR        (-8)
-#define LIN_PAL_ERR_OTHER       (-9)
-#define LIN_PAL_ERR_PIPE        (-10)
-#define LIN_PAL_ERR_UNSUPPORTED (-11)
+/* Portable negative error codes shared across all Tier 1 PAL domains (aligned with `std.io.IoErrorKind`). */
+#define LIN_PAL_ERR_NOT_FOUND    (-1)
+#define LIN_PAL_ERR_PERM         (-2)
+#define LIN_PAL_ERR_EXISTS       (-3)
+#define LIN_PAL_ERR_IS_DIR       (-4)
+#define LIN_PAL_ERR_NOT_DIR      (-5)
+#define LIN_PAL_ERR_NOT_EMPTY    (-6)
+#define LIN_PAL_ERR_INVALID      (-7)
+#define LIN_PAL_ERR_INTR         (-8)
+#define LIN_PAL_ERR_OTHER        (-9)
+#define LIN_PAL_ERR_PIPE         (-10)
+#define LIN_PAL_ERR_UNSUPPORTED  (-11)
+#define LIN_PAL_ERR_TIMED_OUT    (-12)
+#define LIN_PAL_ERR_WOULD_BLOCK  (-13)
+#define LIN_PAL_ERR_CONN_RESET   (-14)
+#define LIN_PAL_ERR_CONN_REFUSED (-15)
+#define LIN_PAL_ERR_ADDR_IN_USE  (-16)
 
 /* Open UTF-8 `path[0..path_len)` (not required to be NUL-terminated) with `LIN_PAL_FS_*` flags.
  * Returns an opaque non-negative handle (>= 0) on success, or negative `LIN_PAL_ERR_*`. */
@@ -130,6 +135,65 @@ int32_t lin_pal_fs_mkdir(const uint8_t* path, size_t path_len);
 /* Remove a file, symlink, or empty directory at `path[0..path_len)`.
  * Returns 0 on success or negative `LIN_PAL_ERR_*`. */
 int32_t lin_pal_fs_remove(const uint8_t* path, size_t path_len);
+
+/* --- Optional Tier 1 Process PAL Contract (7 symbols, opt-in via `-P pal_process=true`) ---
+ *
+ * Default `*-custom` targets keep `BuildTarget.HAS_PROCESS == false` and NEVER import any symbol
+ * below (preserving the strict 10-symbol Tier 0 pure-memory contract). Passing `-P pal_process=true`
+ * (or `[params] pal_process = "true"` in `lin.toml`) enables `BuildTarget.HAS_PROCESS == true` on
+ * `x86_64-custom` / `aarch64-custom` and backs `std.os` + `std.process` exclusively with these 7 hooks
+ * (child stdio pipes reuse `lin_pal_fs_{read,write,close}` only when `-P pal_fs=true` is also enabled).
+ */
+
+/* Portable stdio redirection modes packed into `stdio_flags` for `lin_pal_proc_spawn`:
+ *   bits [1:0] = stdin, bits [3:2] = stdout, bits [5:4] = stderr. */
+#define LIN_PAL_STDIO_INHERIT      0u
+#define LIN_PAL_STDIO_PIPED        1u
+#define LIN_PAL_STDIO_NULL         2u
+#define LIN_PAL_STDIO_STDIN_SHIFT  0u
+#define LIN_PAL_STDIO_STDOUT_SHIFT 2u
+#define LIN_PAL_STDIO_STDERR_SHIFT 4u
+#define LIN_PAL_STDIO_MASK         0x3u
+
+/* Query process argv into `buf[0..cap)` as concatenated NUL-terminated UTF-8 strings (`arg0\0arg1\0...`).
+ * Returns bytes written (<= cap) on success, required size > (int64_t)cap if `buf` is NULL or too small
+ * (caller resizes and retries), or negative `LIN_PAL_ERR_*`. */
+int64_t lin_pal_proc_args(uint8_t* buf, size_t cap);
+
+/* Query process environment into `dst[0..cap)`:
+ * - If `key != NULL`: look up `key[0..key_len)` and write its value bytes (without trailing NUL).
+ *   Returns value length (<= cap) on success, required length > (int64_t)cap if too small,
+ *   `LIN_PAL_ERR_NOT_FOUND` if unset, or another negative `LIN_PAL_ERR_*`.
+ * - If `key == NULL`: enumerate all entries as concatenated `KEY=VAL\0...` strings.
+ *   Returns bytes written (<= cap), required size > (int64_t)cap if too small, or negative `LIN_PAL_ERR_*`. */
+int64_t lin_pal_proc_env(const uint8_t* key, size_t key_len, uint8_t* dst, size_t cap);
+
+/* Query current working directory UTF-8 bytes into `dst[0..cap)` (without trailing NUL).
+ * Returns length (<= cap) on success, required length > (int64_t)cap if too small, or negative `LIN_PAL_ERR_*`. */
+int64_t lin_pal_proc_getcwd(uint8_t* dst, size_t cap);
+
+/* Change current working directory to `path[0..path_len)` (not required to be NUL-terminated).
+ * Returns 0 on success or negative `LIN_PAL_ERR_*`. */
+int32_t lin_pal_proc_chdir(const uint8_t* path, size_t path_len);
+
+/* Spawn child process with `nul_argv[0..argv_bytes)` (`arg0\0arg1\0...`, `arg0` is program),
+ * optional `cwd[0..cwd_len)` (`cwd == NULL || cwd_len == 0` inherits parent cwd), packed `stdio_flags`,
+ * and optional `out_pipes3[3]` (`[stdin_wr, stdout_rd, stderr_rd]`, `-1` for non-piped streams; piped handles
+ * are compatible with `lin_pal_fs_{read,write,close}`).
+ * Returns opaque non-negative child handle (>= 0) on success, or negative `LIN_PAL_ERR_*`. */
+int64_t lin_pal_proc_spawn(const uint8_t* nul_argv, size_t argv_bytes,
+                           const uint8_t* cwd, size_t cwd_len,
+                           uint32_t stdio_flags, int64_t* out_pipes3);
+
+/* Wait for child `handle`.
+ * - `nonblock == 0`: block until exit; returns 0 (writing exit code to `*out_exit_code` if non-NULL
+ *   and releasing `handle`) or negative `LIN_PAL_ERR_*`.
+ * - `nonblock != 0`: non-blocking poll; returns 0 if exited (`*out_exit_code` written and `handle` released),
+ *   `LIN_PAL_ERR_WOULD_BLOCK` if still running, or another negative `LIN_PAL_ERR_*`. */
+int32_t lin_pal_proc_wait(int64_t handle, int32_t nonblock, int32_t* out_exit_code);
+
+/* Forcefully terminate child `handle` (e.g. SIGKILL). Returns 0 on success or negative `LIN_PAL_ERR_*`. */
+int32_t lin_pal_proc_kill(int64_t handle);
 
 #ifdef __cplusplus
 }

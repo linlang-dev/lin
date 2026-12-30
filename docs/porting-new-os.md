@@ -13,7 +13,7 @@ Lin 标准库（`std/`）全部能力裁剪严格绑定 **`BuildTarget.HAS_*` �
 | 裸机 / UEFI | `x86_64-none` / `aarch64-uefi` | `false` | `false` | `false` | `false` | `false` | 无 | 静态 `.elf` / `.efi` |
 | 浏览器 / JS | `wasm32-none` / `js` | `true`（单线程） | `false` | `false` | `false` | `false` | 全局静态 | `.wasm` / `.mjs` |
 | WASI | `wasm32-wasi` | `true`（单线程） | `false` | `true` | `true` | `false` | 全局静态 | `.wasm` |
-| 自研 OS（Tier 0 / 可选 Tier 1 FS） | `x86_64-custom` / `aarch64-custom` | `true`（单线程） | `false` | 默认 `false`（`-P pal_fs=true` 启用） | `false` | `false` | 非 `PT_TLS` 全局静态 | `--static` `.a` + `lin_pal.h` |
+| 自研 OS（Tier 0 / 可选 Tier 1） | `x86_64-custom` / `aarch64-custom` | `true`（单线程） | `false` | 默认 `false`（`-P pal_fs=true`） | 默认 `false`（`-P pal_process=true`） | `false` | 非 `PT_TLS` 全局静态 | `--static` `.a` + `lin_pal.h` |
 | 宿主原生 OS | `linux` / `macos` / `windows` / `freebsd` / `android` / `ohos` / `ios` | `true`（多线程 STW） | `true` | `true` | `true` | `true` | `PT_TLS` / OS TLS | 可执行文件 / `.so` / `.a` |
 
 只要目标点亮 `HAS_GC = true`（即便 `HAS_THREADS/FS/NET/PROCESS` 全为 `false`），即可**零改动复用**全部 `core.*` 以及全部纯 GC 标准库：`std.alloc`、`std.bytes`、`std.strings`、`std.json`、`std.serde`、`std.crypto`、`std.encoding`、`std.hash`、`std.io`、`std.path`、`std.testing`。
@@ -48,7 +48,7 @@ Tier 1 原语仅在目标声明对应 `BuildTarget.HAS_*` 能力位时启用：
 | 线程与同步 | `HAS_THREADS` | OS 线程创建/回收（`pthread_create`/`join`）、互斥锁与条件变量、TLS 线程析构器、GC STW 安全点协作 |
 | 异步 Netpoller | `HAS_NET` | `epoll`（Linux/Android/OHOS）、`kqueue`（macOS/FreeBSD）、IOCP（Windows）；Phase 2 `posix-generic` 将提供基于 POSIX `poll(2)` 的通用后端（注意水平触发 LT 必须在唤醒后立即摘除兴趣位防止 100% CPU 忙等） |
 | 文件系统 | `HAS_FS` | 宿主 OS 走原生 POSIX/Win32；`*-custom` 可通过 `-P pal_fs=true` 按需启用 8 符号可选 Tier 1 FS PAL 契约（见下表） |
-| 进程与信号 | `HAS_PROCESS` | `argv`/`environ`/`getcwd`/`chdir`/`spawn`/`wait`/`kill` 及异步信号安全自管道 `sigaction` |
+| 进程与信号 | `HAS_PROCESS` | 宿主 OS 走原生 POSIX/Win32；`*-custom` 可通过 `-P pal_process=true` 按需启用 7 符号可选 Tier 1 Process PAL 契约（见下表，信号 API 诚实返回 `Unsupported`） |
 | CPU 特性探测 | 无（零 GC） | [`core/cpu/cpu.lin`](../core/cpu/cpu.lin) 对未知/自定义 OS 自动安全回退至 `BaselineFeatureMask()`（AArch64 为 `FEAT_ASIMD`，其他非 x86_64 架构为 `0`），绝不发出非法 OS syscall |
 
 ### 3.1 `*-custom` 可选 Tier 1 文件系统 PAL 契约（8 个 C ABI 符号，按需启用）
@@ -66,7 +66,23 @@ Tier 1 原语仅在目标声明对应 `BuildTarget.HAS_*` 能力位时启用：
 | 7 | `lin_pal_fs_mkdir` | `int32_t lin_pal_fs_mkdir(const uint8_t* path, size_t path_len)` — 创建单级目录（非递归）；已存在返回 `LIN_PAL_ERR_EXISTS` |
 | 8 | `lin_pal_fs_remove` | `int32_t lin_pal_fs_remove(const uint8_t* path, size_t path_len)` — 删除文件、符号链接或空目录 |
 
-错误码与模式常量均在 `runtime/pal/lin_pal.h` 定义（`LIN_PAL_FS_READ/WRITE/CREATE/TRUNC/APPEND`、`LIN_PAL_FS_KIND_FILE/DIR/SYMLINK/OTHER`、`LIN_PAL_ERR_NOT_FOUND`..`LIN_PAL_ERR_UNSUPPORTED`），零 POSIX 头文件依赖。参考实现见 `runtime/pal/lin_pal_posix_stub.c`（加 `-DLIN_PAL_ENABLE_FS` 编译即可启用全部 8 个符号）。
+错误码与模式常量均在 `runtime/pal/lin_pal.h` 定义（`LIN_PAL_FS_READ/WRITE/CREATE/TRUNC/APPEND`、`LIN_PAL_FS_KIND_FILE/DIR/SYMLINK/OTHER`、`LIN_PAL_ERR_NOT_FOUND`..`LIN_PAL_ERR_ADDR_IN_USE`），零 POSIX 头文件依赖。参考实现见 `runtime/pal/lin_pal_posix_stub.c`（加 `-DLIN_PAL_ENABLE_FS` 编译即可启用全部 8 个符号）。
+
+### 3.2 `*-custom` 可选 Tier 1 进程 PAL 契约（7 个 C ABI 符号，按需启用）
+
+默认情况下，`x86_64-custom` 与 `aarch64-custom` 严格保持 `BuildTarget.HAS_PROCESS == false` 与 **10 符号 Tier 0 纯内存契约**，不引入任何进程符号。通过 `-P pal_process=true`（或在 `lin.toml` 的 `[params]` 中配置 `pal_process = "true"`）可按需点亮 `BuildTarget.HAS_PROCESS == true`，由 `std/os/os_custom.lin` 与 `std/process/process_custom.lin` 仅绑定以下 7 个 `lin_pal_proc_*` 原语（子进程管道仅在同时开启 `-P pal_fs=true` 时复用 `lin_pal_fs_{read,write,close}`；`SetEnv`/`UnsetEnv`/`Executable`/信号 API 诚实返回 `IoErrorKind.Unsupported`）：
+
+| # | C ABI 符号 | C 签名与契约语义 |
+|---:|---|---|
+| 1 | `lin_pal_proc_args` | `int64_t lin_pal_proc_args(uint8_t* buf, size_t cap)` — 将 `argv` 按 `arg0\0arg1\0...` 写入 `buf`；不足时返回所需字节数 `> cap` |
+| 2 | `lin_pal_proc_env` | `int64_t lin_pal_proc_env(const uint8_t* key, size_t key_len, uint8_t* dst, size_t cap)` — `key != NULL` 查单项（未设置返 `LIN_PAL_ERR_NOT_FOUND`），`key == NULL` 枚举 `KEY=VAL\0...` |
+| 3 | `lin_pal_proc_getcwd` | `int64_t lin_pal_proc_getcwd(uint8_t* dst, size_t cap)` — 写入当前工作目录 UTF-8 字节（无末尾 NUL）；不足返回所需长度 `> cap` |
+| 4 | `lin_pal_proc_chdir` | `int32_t lin_pal_proc_chdir(const uint8_t* path, size_t path_len)` — 切换当前工作目录；成功返回 `0` |
+| 5 | `lin_pal_proc_spawn` | `int64_t lin_pal_proc_spawn(const uint8_t* nul_argv, size_t argv_bytes, const uint8_t* cwd, size_t cwd_len, uint32_t stdio_flags, int64_t* out_pipes3)` — 启动子进程，返回非负句柄或负错误码 |
+| 6 | `lin_pal_proc_wait` | `int32_t lin_pal_proc_wait(int64_t handle, int32_t nonblock, int32_t* out_exit_code)` — 阻塞/非阻塞等待退出；已退出返 `0` 并释放句柄，运行中返 `LIN_PAL_ERR_WOULD_BLOCK` |
+| 7 | `lin_pal_proc_kill` | `int32_t lin_pal_proc_kill(int64_t handle)` — 强制终止子进程；成功返回 `0` |
+
+参考实现见 `runtime/pal/lin_pal_posix_stub.c`（加 `-DLIN_PAL_ENABLE_PROCESS` 编译启用，可与 `-DLIN_PAL_ENABLE_FS` 独立或组合启用）。
 
 ---
 
@@ -168,11 +184,17 @@ cc -std=c11 -Wall -Wextra -Werror -Iruntime/pal os_entry.c runtime/pal/lin_pal_p
 # 1b. 按需启用 Tier 1 FS（-P pal_fs=true：10 Tier 0 + 8 Tier 1 FS = 18 个 lin_pal_* 符号）
 lin build --target x86_64-custom --static -P pal_fs=true fs_app/ -o libfs_app.a
 cc -std=c11 -Wall -Wextra -Werror -DLIN_PAL_ENABLE_FS -Iruntime/pal os_entry.c runtime/pal/lin_pal_posix_stub.c libfs_app.a -o my_os_fs_app
+
+# 1c. 按需启用 Tier 1 Process（-P pal_process=true：10 Tier 0 + 7 Tier 1 Process = 17 个 lin_pal_* 符号；叠加 -P pal_fs=true 解锁子进程管道）
+lin build --target x86_64-custom --static -P pal_process=true proc_app/ -o libproc_app.a
+cc -std=c11 -Wall -Wextra -Werror -DLIN_PAL_ENABLE_PROCESS -Iruntime/pal os_entry.c runtime/pal/lin_pal_posix_stub.c libproc_app.a -o my_os_proc_app
 ```
 
-验证参考桩 `runtime/pal/lin_pal_posix_stub.c` 可直接用宿主机 C 编译器双向语法校验（Tier 0 与 Tier 1 FS）：
+验证参考桩 `runtime/pal/lin_pal_posix_stub.c` 可直接用宿主机 C 编译器多组合语法校验（Tier 0 / FS / Process / FS+Process）：
 
 ```sh
 cc -std=c11 -Wall -Wextra -Werror -c runtime/pal/lin_pal_posix_stub.c -o /tmp/lin_pal_tier0.o
 cc -std=c11 -Wall -Wextra -Werror -DLIN_PAL_ENABLE_FS -c runtime/pal/lin_pal_posix_stub.c -o /tmp/lin_pal_tier1_fs.o
+cc -std=c11 -Wall -Wextra -Werror -DLIN_PAL_ENABLE_PROCESS -c runtime/pal/lin_pal_posix_stub.c -o /tmp/lin_pal_tier1_proc.o
+cc -std=c11 -Wall -Wextra -Werror -DLIN_PAL_ENABLE_FS -DLIN_PAL_ENABLE_PROCESS -c runtime/pal/lin_pal_posix_stub.c -o /tmp/lin_pal_tier1_fs_proc.o
 ```
