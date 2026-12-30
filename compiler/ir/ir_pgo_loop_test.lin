@@ -1,6 +1,8 @@
 @file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
 
+import core.atomic
 import core.mem
+import std.runtime
 import std.testing
 import syntax
 import sem
@@ -1061,4 +1063,225 @@ fun TestSmallLoopUnrollRuntimeCorrectness(t: ^testing.Test) {
 		unsafe mem.BitCast[U64, F64](wantF),
 		"F64 unroll must preserve bit-exact sequential IEEE-754 rounding",
 	)
+}
+
+fun TestBlockPrefixHasGcSafepoint(fn: ^IrFunc, pref: String) -> Bool {
+	for blk in fn.blocks {
+		if blk.label.StartsWith(pref) {
+			for inst in blk.insts {
+				match inst {
+					.Safepoint(arg) => {
+						if arg == 0 {
+							return true
+						}
+					}
+					_ => {}
+				}
+			}
+		}
+	}
+	false
+}
+
+fun TestFuncHasAnyGcSafepoint(fn: ^IrFunc) -> Bool {
+	for blk in fn.blocks {
+		for inst in blk.insts {
+			match inst {
+				.Safepoint(arg) => {
+					if arg == 0 {
+						return true
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+	false
+}
+
+@Inline(false)
+fun TestRtLeafSumBytes(data: Slice[U8]) -> I64 {
+	var sum: I64 = 0
+	let n = data.Len()
+	fixed (data) {
+		unsafe {
+			let p = data.AsPtr()
+			var i = 0
+			for i < n {
+				sum += p[i] as I64
+				i += 1
+			}
+		}
+	}
+	sum
+}
+
+@Test
+fun TestCountedLeafLoopSafepointAmortizationAndUnboundedRetention(t: ^testing.Test) {
+	let src = """
+		fun SumBytesGc(data: Slice[U8]) -> I64 {
+			var sum: I64 = 0
+			let n = data.Len()
+			fixed (data) {
+				unsafe {
+					let p = data.AsPtr()
+					var i = 0
+					for i < n {
+						sum += p[i] as I64
+						i += 1
+					}
+				}
+			}
+			sum
+		}
+
+		@NoGC
+		fun SumBytesNoGc(data: Slice[U8]) -> I64 {
+			var sum: I64 = 0
+			let n = data.Len()
+			fixed (data) {
+				unsafe {
+					let p = data.AsPtr()
+					var i = 0
+					for i < n {
+						sum += p[i] as I64
+						i += 1
+					}
+				}
+			}
+			sum
+		}
+
+		fun UnboundedSpin(limit: I64) -> I64 {
+			var x: I64 = 0
+			for true {
+				x += 1
+				if x >= limit {
+					break
+				}
+			}
+			x
+		}
+		"""
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0, "parse error")
+	let files = [pr.file]
+
+	// Under --opt default, unrolling must remain strictly disabled
+	let sessDef = NewCompileSession().WithOptMode(.Default)
+	let progDef = LowerProgramToIRWithSession(files, false, false, "", false, sessDef)
+	t.Equal(progDef.errors.Len(), 0)
+	let defSumGc = t.AssertSome(TestFindFunc(progDef, "SumBytesGc"))
+	t.Assert(!TestFuncHasBlockPrefix(defSumGc, "unroll_body_"), "default mode must not unroll SumBytesGc")
+	t.Assert(!TestFuncHasBlockPrefix(defSumGc, "unroll_chunk_body_"), "default mode must not chunk SumBytesGc")
+
+	// Under --opt speed:
+	// 1) Non-@NoGC counted leaf loop unrolls WITH strip-mined GC safepoint amortization
+	// 2) @NoGC counted leaf loop unrolls WITHOUT GC safepoint chunking
+	// 3) Unbounded `for true` loop MUST retain Safepoint(0) and MUST NOT unroll
+	let sessSpd = NewCompileSession().WithOptMode(.Speed)
+	let progSpd = LowerProgramToIRWithSession(files, false, false, "", false, sessSpd)
+	t.Equal(progSpd.errors.Len(), 0)
+	t.Equal(VerifyIrProgram(progSpd, "leaf-loop-safepoint").Len(), 0, "IR verify failed")
+
+	let spdSumGc = t.AssertSome(TestFindFunc(progSpd, "SumBytesGc"))
+	t.Assert(TestFuncHasBlockPrefix(spdSumGc, "unroll_chunk_hdr_"), "SumBytesGc must emit strip-mined chunk header")
+	t.Assert(TestFuncHasBlockPrefix(spdSumGc, "unroll_chunk_body_"), "SumBytesGc must emit strip-mined chunk body")
+	t.Assert(TestFuncHasBlockPrefix(spdSumGc, "unroll_body_"), "SumBytesGc must emit unrolled inner loop")
+	t.Assert(TestFuncHasBlockPrefix(spdSumGc, "unroll_merge_"), "SumBytesGc must emit parallel reduction merge")
+	t.Assert(
+		TestBlockPrefixHasGcSafepoint(spdSumGc, "unroll_chunk_body_"),
+		"strip-mined chunk body MUST contain real GC Safepoint(0) for bounded STW latency",
+	)
+	t.Assert(
+		!TestBlockPrefixHasGcSafepoint(spdSumGc, "unroll_body_"),
+		"inner unrolled body must be free of per-iteration GC Safepoint(0)",
+	)
+
+	let spdSumNoGc = t.AssertSome(TestFindFunc(progSpd, "SumBytesNoGc"))
+	t.Assert(TestFuncHasBlockPrefix(spdSumNoGc, "unroll_body_"), "SumBytesNoGc must unroll under --opt speed")
+	t.Assert(
+		!TestFuncHasBlockPrefix(spdSumNoGc, "unroll_chunk_body_"),
+		"@NoGC loop must not emit unnecessary GC safepoint chunk wrapper",
+	)
+	t.Assert(!TestFuncHasAnyGcSafepoint(spdSumNoGc), "@NoGC loop must contain zero Safepoint(0)")
+
+	let spdSpin = t.AssertSome(TestFindFunc(progSpd, "UnboundedSpin"))
+	t.Assert(!TestFuncHasBlockPrefix(spdSpin, "unroll_body_"), "unbounded loop must NOT be unrolled")
+	t.Assert(
+		TestFuncHasAnyGcSafepoint(spdSpin),
+		"unbounded `for true` loop MUST retain GC Safepoint(0) to prevent STW deadlock",
+	)
+
+	// Runtime correctness across chunk boundary (4096) and unroll remainders (mod 8)
+	let sizes = [0, 1, 7, 8, 9, 15, 63, 4095, 4096, 4097, 8191, 8192, 8199, 65536]
+	for sz in sizes {
+		let buf = List[U8].WithCapacity(sz)
+		var want: I64 = 0
+		var i = 0
+		for i < sz {
+			let b = (i * 31 + 17 & 255) as U8
+			buf.Push(b)
+			want += b as I64
+			i += 1
+		}
+		t.Equal(TestRtLeafSumBytes(buf.AsSlice()), want, "SumBytes mismatch at sz=" + sz.ToString())
+	}
+}
+
+@Test
+fun TestCountedLeafLoopConcurrentGcStwNonDeadlock(t: ^testing.Test) {
+	let n = 65536
+	let buf = List[U8].WithCapacity(n)
+	var expected: I64 = 0
+	var i = 0
+	for i < n {
+		let b = (i * 37 + 11 & 255) as U8
+		buf.Push(b)
+		expected += b as I64
+		i += 1
+	}
+	let stopFlag = box atomic.I64.New(0)
+	let passCount = box atomic.I64.New(0)
+	let badCount = box atomic.I64.New(0)
+
+	// Tight non-@NoGC counted leaf loop running concurrently while main triggers STW GC cycles.
+	// If strip-mined chunk safepoints were missing, runtime.GcCollect() would deadlock here.
+	let worker = spawn {
+		let s = buf.AsSlice()
+		for stopFlag.Load() == 0 {
+			var rep = 0
+			for rep < 16 {
+				let got = TestRtLeafSumBytes(s)
+				if got != expected {
+					_ = badCount.FetchAdd(1)
+				}
+				rep += 1
+			}
+			_ = passCount.FetchAdd(1)
+		}
+		0
+	}
+
+	// Wait until worker has entered the hot counted leaf loop, then force 6 STW GC cycles.
+	for passCount.Load() < 2 {
+		let tmp = List[I64].WithCapacity(128)
+		tmp.Push(1)
+	}
+	var gcRound = 0
+	for gcRound < 6 {
+		let junk: List[String] = []
+		var j = 0
+		for j < 256 {
+			junk.Push("gc_stw_probe_" + gcRound.ToString() + "_" + j.ToString())
+			j += 1
+		}
+		runtime.GcCollect()
+		gcRound += 1
+	}
+
+	stopFlag.Store(1)
+	_ = worker.Join()
+	t.Equal(badCount.Load(), 0, "concurrent GC STW must not corrupt counted leaf loop checksums")
+	t.Assert(passCount.Load() >= 2, "worker must complete multiple counted leaf loop passes")
 }
