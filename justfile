@@ -223,39 +223,39 @@ docs: _ensure-bin
     {{lin}} doc core std --format html --home-url ../index.html -o site/docs
     node -e "const fs=require('fs');fs.copyFileSync('docs/spec.md','site/spec/spec.zh-CN.md');fs.copyFileSync('docs/spec.en.md','site/spec/spec.en.md');"
 
-# 纯 Native 自举不动点校验（零外部 gcc/linker）：stage1 == stage2 且通过 lin test
+# 自举不动点校验（零外部 gcc/linker）：stage1 == stage2 且通过 lin test
 [windows]
 bootstrap: build
     $ErrorActionPreference = 'Stop'; New-Item -ItemType Directory -Force -Path .lin\tmp, .lin\bin | Out-Null; \
     if (-not $env:LIN_VERIFY_IR) { $env:LIN_VERIFY_IR = '1' }; \
-    & .\.lin\bin\lin.exe build compiler --no-cache -o .lin/bin/lin-native-stage1.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
-    & .\.lin\bin\lin-native-stage1.exe build compiler --no-cache -o .lin/bin/lin-native-stage2.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+    & .\.lin\bin\lin.exe build compiler --no-cache -o .lin/bin/lin-stage1.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+    & .\.lin\bin\lin-stage1.exe build compiler --no-cache -o .lin/bin/lin-stage2.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
     $sha = [System.Security.Cryptography.SHA256]::Create(); \
-    $h1 = [System.BitConverter]::ToString($sha.ComputeHash([System.IO.File]::ReadAllBytes((Resolve-Path .lin/bin/lin-native-stage1.exe).Path))).Replace('-', ''); \
-    $h2 = [System.BitConverter]::ToString($sha.ComputeHash([System.IO.File]::ReadAllBytes((Resolve-Path .lin/bin/lin-native-stage2.exe).Path))).Replace('-', ''); \
+    $h1 = [System.BitConverter]::ToString($sha.ComputeHash([System.IO.File]::ReadAllBytes((Resolve-Path .lin/bin/lin-stage1.exe).Path))).Replace('-', ''); \
+    $h2 = [System.BitConverter]::ToString($sha.ComputeHash([System.IO.File]::ReadAllBytes((Resolve-Path .lin/bin/lin-stage2.exe).Path))).Replace('-', ''); \
     Write-Output "stage1 SHA256: $h1"; Write-Output "stage2 SHA256: $h2"; \
-    if ($h1.Length -ne 64 -or $h1 -ne $h2) { throw "native bootstrap fixed-point mismatch (stage1=$h1 != stage2=$h2)!" }; \
-    & .\.lin\bin\lin-native-stage2.exe test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
-    Write-Output 'Native bootstrap fixed-point OK (lin-native-stage1.exe == lin-native-stage2.exe)'
+    if ($h1.Length -ne 64 -or $h1 -ne $h2) { throw "bootstrap fixed-point mismatch (stage1=$h1 != stage2=$h2)!" }; \
+    & .\.lin\bin\lin-stage2.exe test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+    Write-Output 'Bootstrap fixed-point OK (lin-stage1.exe == lin-stage2.exe)'
 
 [unix]
 bootstrap: build
     #!/usr/bin/env sh
     set -eu
     export LIN_VERIFY_IR="${LIN_VERIFY_IR:-1}"
-    ./.lin/bin/lin build compiler --no-cache -o .lin/bin/lin-native-stage1
-    ./.lin/bin/lin-native-stage1 build compiler --no-cache -o .lin/bin/lin-native-stage2
+    ./.lin/bin/lin build compiler --no-cache -o .lin/bin/lin-stage1
+    ./.lin/bin/lin-stage1 build compiler --no-cache -o .lin/bin/lin-stage2
     if command -v sha256sum >/dev/null 2>&1; then
-        h1=$(sha256sum .lin/bin/lin-native-stage1 | awk '{print $1}')
-        h2=$(sha256sum .lin/bin/lin-native-stage2 | awk '{print $1}')
+        h1=$(sha256sum .lin/bin/lin-stage1 | awk '{print $1}')
+        h2=$(sha256sum .lin/bin/lin-stage2 | awk '{print $1}')
     else
-        h1=$(shasum -a 256 .lin/bin/lin-native-stage1 | awk '{print $1}')
-        h2=$(shasum -a 256 .lin/bin/lin-native-stage2 | awk '{print $1}')
+        h1=$(shasum -a 256 .lin/bin/lin-stage1 | awk '{print $1}')
+        h2=$(shasum -a 256 .lin/bin/lin-stage2 | awk '{print $1}')
     fi
     echo "stage1 SHA256: $h1"; echo "stage2 SHA256: $h2"
-    if [ -z "$h1" ] || [ "$h1" != "$h2" ]; then echo "native bootstrap fixed-point mismatch (stage1=$h1 != stage2=$h2)!" >&2; exit 1; fi
-    ./.lin/bin/lin-native-stage2 test
-    echo 'Native bootstrap fixed-point OK (lin-native-stage1 == lin-native-stage2)'
+    if [ -z "$h1" ] || [ "$h1" != "$h2" ]; then echo "bootstrap fixed-point mismatch (stage1=$h1 != stage2=$h2)!" >&2; exit 1; fi
+    ./.lin/bin/lin-stage2 test
+    echo 'Bootstrap fixed-point OK (lin-stage1 == lin-stage2)'
 
 # 基于当前提交构建全 7 平台最小 stage0 快照，上传至 linlang-dev/bootstrap 并回填 Justfile（`just bump-stage0 dry-run` 仅本地演练）
 [windows]
@@ -281,7 +281,7 @@ bump-stage0 mode="publish" tag="auto": bootstrap
     ); \
     Write-Output "=== Building 7-platform stage0 snapshot: $tag (commit $shortSha) ==="; \
     $prevMaxProcs = $env:LIN_MAXPROCS; if (-not $prevMaxProcs) { $env:LIN_MAXPROCS = '2' }; \
-    $stage2 = (Resolve-Path '.lin\bin\lin-native-stage2.exe').Path; \
+    $stage2 = (Resolve-Path '.lin\bin\lin-stage2.exe').Path; \
     $isHostArm64 = ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -eq 'Arm64'); \
     $hostTarget = if ($isHostArm64) { 'aarch64-windows' } else { 'x86_64-windows' }; \
     $queue = [System.Collections.Queue]::new(); \
@@ -384,7 +384,7 @@ bump-stage0 mode="publish" tag="auto": bootstrap
     stage_root="$(pwd)/.lin/tmp/stage0_bump_${tag}"
     rm -rf "$stage_root"
     mkdir -p "$stage_root/dist"
-    stage2="$(pwd)/.lin/bin/lin-native-stage2"
+    stage2="$(pwd)/.lin/bin/lin-stage2"
     echo "=== Building 7-platform stage0 snapshot: ${tag} (commit ${short_sha}) ==="
     entries=(
         "x86_64-windows:windows-x86_64:zip:lin.exe:bootstrap_sha_win_x64"
