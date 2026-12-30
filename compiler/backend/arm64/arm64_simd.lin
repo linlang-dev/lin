@@ -1,0 +1,723 @@
+@file:When(BuildTarget.HAS_THREADS)
+
+import ir
+
+/// Maps single-instruction 3-register 128-bit NEON binary ops to their AArch64 base opcode.
+/// Returns `0` for ops lowered by dedicated multi-instruction sequences.
+fun Arm64NeonBinBaseOpc(desc: ir.SimdOpDesc) -> I64 {
+	if desc.isFloat {
+		let is64 = desc.elemBits == 64
+		return match desc.op {
+			.Add => if is64 { 0x4E60D400 } else { 0x4E20D400 } // FADD.{2D,4S}
+			.Sub => if is64 { 0x4EE0D400 } else { 0x4EA0D400 } // FSUB.{2D,4S}
+			.Mul => if is64 { 0x6E60DC00 } else { 0x6E20DC00 } // FMUL.{2D,4S}
+			.Div => if is64 { 0x6E60FC00 } else { 0x6E20FC00 } // FDIV.{2D,4S}
+			.Min => if is64 { 0x4EE0F400 } else { 0x4EA0F400 } // FMIN.{2D,4S}
+			.Max => if is64 { 0x4E60F400 } else { 0x4E20F400 } // FMAX.{2D,4S}
+			_ => 0
+		}
+	}
+	match desc.op {
+		.BitAnd => return 0x4E201C00 // AND.16B
+		.BitOr => return 0x4EA01C00 // ORR.16B
+		.BitXor => return 0x6E201C00 // EOR.16B
+		_ => {}
+	}
+	let szBits = if desc.elemBits == 8 {
+		0
+	} else if desc.elemBits == 16 {
+		1
+	} else if desc.elemBits == 32 {
+		2
+	} else if desc.elemBits == 64 {
+		3
+	} else {
+		return 0
+	}
+	let szShift = szBits << 22
+	match desc.op {
+		.Add => 0x4E208400 | szShift // ADD.{16B,8H,4S,2D}
+		.Sub => 0x6E208400 | szShift // SUB.{16B,8H,4S,2D}
+		.Mul => if desc.elemBits == 16 || desc.elemBits == 32 {
+			0x4E209C00 | szShift // MUL.{8H,4S}
+		} else {
+			0
+		}
+		.Min => if desc.elemBits < 64 {
+			(if desc.isSigned { // {S,U}MIN.{16B,8H,4S}
+				0x4E206C00
+			} else {
+				0x6E206C00
+			}) |
+				szShift
+		} else {
+			0
+		}
+		.Max => if desc.elemBits < 64 {
+			(if desc.isSigned { // {S,U}MAX.{16B,8H,4S}
+				0x4E206400
+			} else {
+				0x6E206400
+			}) |
+				szShift
+		} else {
+			0
+		}
+		.ZipLo => if desc.elemBits == 32 || desc.elemBits == 64 {
+			0x4E003800 | szShift // ZIP1.{4S,2D}
+		} else {
+			0
+		}
+		.ZipHi => if desc.elemBits == 32 || desc.elemBits == 64 {
+			0x4E007800 | szShift // ZIP2.{4S,2D}
+		} else {
+			0
+		}
+		_ => 0
+	}
+}
+
+def Arm64Linker {
+	/// Matches `core.simd` 128-bit vector methods supported directly by the ARM64 NEON backend.
+	fun MatchArm64SimdDesc(self, fnSym: String, curFnName: String) -> ir.SimdOpDesc {
+		ir.IrMatchBackendSimdOp(fnSym, curFnName, "aarch64", 0u64, true, false)
+	}
+
+	fun EmitArm64SimdFma(
+		var self,
+		fn: ^ir.IrFunc,
+		isF32: Bool,
+		d: I64,
+		a0: I64,
+		a1: I64,
+		a2: I64,
+		vregOffs: List[I64],
+	) {
+		let q0 = self.LoadSimdVRegToQ(a0, 0, vregOffs)
+		let q1 = self.LoadSimdVRegToQ(a1, 1, vregOffs)
+		let q2 = self.LoadSimdVRegToQ(a2, 2, vregOffs)
+		let dq = self.Arm64SimdRegOf(d)
+		// FMLA Vd.{4S,2D}, Vq0, Vq1 computes Vd = Vd + Vq0 * Vq1 (single-rounded).
+		// Use dq directly when dq == q2 (zero-MOV accumulator) or dq does not alias q0/q1;
+		// otherwise compute in scratch V2 (never in Q3..Q7/Q16..Q31 pool) to avoid clobbering live SIMD regs.
+		let fmlaOpc = if isF32 { 0x4E20CC00 } else { 0x4E60CC00 }
+		if dq >= 0 && (dq == q2 || (dq != q0 && dq != q1)) {
+			if dq != q2 {
+				self.assem.NeonOp3(0x4EA01C00, dq, q2, q2) // ORR Vdq.16B, Vq2.16B, Vq2.16B
+			}
+			self.assem.NeonOp3(fmlaOpc, dq, q0, q1)
+		} else {
+			if q2 != 2 {
+				self.assem.NeonOp3(0x4EA01C00, 2, q2, q2) // ORR V2.16B, Vq2.16B, Vq2.16B
+			}
+			self.assem.NeonOp3(fmlaOpc, 2, q0, q1)
+			if dq >= 0 {
+				self.assem.NeonOp3(0x4EA01C00, dq, 2, 2) // ORR Vdq.16B, V2.16B, V2.16B
+			} else {
+				self.StoreQToSimdVReg(d, 2, vregOffs)
+			}
+		}
+	}
+
+	fun EmitArm64SimdNew(var self, fn: ^ir.IrFunc, desc: ir.SimdOpDesc, d: I64, args: List[I64], vregOffs: List[I64]) {
+		let dq = self.Arm64SimdRegOf(d)
+		let tq = if dq >= 0 { dq } else { 0 }
+		let lanes = desc.lanes
+		if desc.isFloat {
+			let isF32 = desc.elemBits == 32
+			// Load into scratch FP reg 1 (never aliases tq=0 or Q3..7/Q16..31)
+			let f0 = self.LoadVRegToFp(fn, args[0], 1, isF32, vregOffs)
+			if isF32 {
+				self.assem.FmovS(tq, f0)
+			} else {
+				self.assem.FmovD(tq, f0)
+			}
+			var lane = 1
+			for lane < lanes {
+				let fl = self.LoadVRegToFp(fn, args[lane], 1, isF32, vregOffs)
+				let imm5 = if isF32 {
+					(lane << 3) | 4
+				} else {
+					(lane << 4) | 8
+				}
+				// INS Vt.{S,D}[lane], V(fl).{S,D}[0]
+				self.assem.Emit32(0x6E000400 | (imm5 << 16) | ((fl & 31) << 5) | (tq & 31))
+				lane += 1
+			}
+		} else if desc.elemBits == 64 {
+			let r0 = self.LoadVRegToGpr(fn, args[0], ARM64_X9, vregOffs)
+			self.assem.FmovGprToD(tq, r0)
+			let r1 = self.LoadVRegToGpr(fn, args[1], ARM64_X9, vregOffs)
+			self.assem.Emit32(0x4E181C00 | ((r1 & 31) << 5) | (tq & 31)) // INS Vt.D[1], Xr1
+		} else {
+			let shift = if desc.elemBits == 8 {
+				1
+			} else if desc.elemBits == 16 {
+				2
+			} else {
+				3
+			}
+			let tag = 1 << (shift - 1)
+			var lane = 0
+			for lane < lanes {
+				let r = self.LoadVRegToGpr(fn, args[lane], ARM64_X9, vregOffs)
+				let imm5 = (lane << shift) | tag
+				// INS Vt.{B,H,S}[lane], Wr
+				self.assem.Emit32(0x4E001C00 | (imm5 << 16) | ((r & 31) << 5) | (tq & 31))
+				lane += 1
+			}
+		}
+		if dq < 0 {
+			self.StoreQToSimdVReg(d, 0, vregOffs)
+		}
+	}
+
+	fun EmitArm64SimdShiftRot(
+		var self,
+		fn: ^ir.IrFunc,
+		desc: ir.SimdOpDesc,
+		d: I64,
+		srcV: I64,
+		amtV: I64,
+		vregOffs: List[I64],
+	) {
+		let q0 = self.LoadSimdVRegToQ(srcV, 0, vregOffs)
+		let dq = self.Arm64SimdRegOf(d)
+		let tq = if dq >= 0 { dq } else { 0 }
+		let elemBits = desc.elemBits
+		let mask = elemBits - 1
+		let isShl = match desc.op {
+			.Shl => true
+			_ => false
+		}
+		let isShrU = match desc.op {
+			.ShrU => true
+			.Shr => !desc.isSigned
+			_ => false
+		}
+		let isShrS = match desc.op {
+			.Shr => desc.isSigned
+			_ => false
+		}
+		let isRotr = match desc.op {
+			.Rotr => true
+			_ => false
+		}
+
+		if amtV >= 0 && amtV < self.curConstIntHas.Len() && self.curConstIntHas[amtV] {
+			let k = self.curConstIntVal[amtV] & mask
+			if k == 0 {
+				if tq != q0 {
+					self.assem.NeonMov16B(tq, q0)
+				}
+			} else if isShl {
+				// SHL Vt.{8H,4S,2D}, Vq0, #k
+				self.assem.Emit32(0x4F005400 | ((elemBits + k) << 16) | ((q0 & 31) << 5) | (tq & 31))
+			} else if isShrU {
+				// USHR Vt.{8H,4S,2D}, Vq0, #k
+				self.assem.Emit32(0x6F000400 | ((elemBits * 2 - k) << 16) | ((q0 & 31) << 5) | (tq & 31))
+			} else if isShrS {
+				// SSHR Vt.{8H,4S,2D}, Vq0, #k
+				self.assem.Emit32(0x4F000400 | ((elemBits * 2 - k) << 16) | ((q0 & 31) << 5) | (tq & 31))
+			} else {
+				let rotlK = if isRotr { elemBits - k } else { k }
+				if elemBits == 32 && rotlK == 16 {
+					self.assem.Emit32(0x6E600800 | ((q0 & 31) << 5) | (tq & 31)) // REV32 Vt.8H, Vq0.8H
+				} else if elemBits == 64 && rotlK == 32 {
+					self.assem.Emit32(0x4EA00800 | ((q0 & 31) << 5) | (tq & 31)) // REV64 Vt.4S, Vq0.4S
+				} else {
+					let imm7 = elemBits + rotlK
+					if tq != q0 {
+						self.assem.Emit32(0x4F005400 | (imm7 << 16) | ((q0 & 31) << 5) | (tq & 31)) // SHL
+						self.assem.Emit32(0x6F004400 | (imm7 << 16) | ((q0 & 31) << 5) | (tq & 31)) // SRI
+					} else {
+						self.assem.Emit32(0x4F005400 | (imm7 << 16) | ((q0 & 31) << 5) | 1) // SHL V1
+						self.assem.Emit32(0x6F004400 | (imm7 << 16) | ((q0 & 31) << 5) | 1) // SRI V1
+						if dq < 0 {
+							self.StoreQToSimdVReg(d, 1, vregOffs)
+							return
+						}
+						self.assem.NeonMov16B(tq, 1)
+					}
+				}
+			}
+			if dq < 0 {
+				self.StoreQToSimdVReg(d, 0, vregOffs)
+			}
+			return
+		}
+
+		// Dynamic shift/rotate via NEON variable shift (USHL/SSHL take signed shift byte lane[7:0])
+		self.LoadVReg(fn, amtV, ARM64_X9, vregOffs)
+		let andW9Opc = if elemBits == 16 {
+			0x12000D29 // AND W9, W9, #15
+		} else if elemBits == 32 {
+			0x12001129 // AND W9, W9, #31
+		} else {
+			0x12001529 // AND W9, W9, #63
+		}
+		let dupOpc = if elemBits == 16 {
+			0x4E020C00 // DUP Vd.8H, Wn
+		} else if elemBits == 32 {
+			0x4E040C00 // DUP Vd.4S, Wn
+		} else {
+			0x4E080C00 // DUP Vd.2D, Xn
+		}
+		let ushlOpc = if elemBits == 16 {
+			0x6E604400 // USHL.8H
+		} else if elemBits == 32 {
+			0x6EA04400 // USHL.4S
+		} else {
+			0x6EE04400 // USHL.2D
+		}
+		let sshlOpc = if elemBits == 16 {
+			0x4E604400 // SSHL.8H
+		} else if elemBits == 32 {
+			0x4EA04400 // SSHL.4S
+		} else {
+			0x4EE04400 // SSHL.2D
+		}
+		self.assem.Emit32(andW9Opc)
+		if isShl {
+			self.assem.Emit32(dupOpc | (ARM64_X9 << 5) | 1)
+			self.assem.NeonOp3(ushlOpc, tq, q0, 1)
+		} else if isShrU || isShrS {
+			if elemBits == 64 {
+				self.assem.NegReg(ARM64_X9, ARM64_X9)
+			} else {
+				self.assem.NegReg32(ARM64_X9, ARM64_X9)
+			}
+			self.assem.Emit32(dupOpc | (ARM64_X9 << 5) | 1)
+			self.assem.NeonOp3(if isShrS { sshlOpc } else { ushlOpc }, tq, q0, 1)
+		} else if isRotr {
+			let andW10Opc = if elemBits == 32 {
+				0x1200114A
+			} else {
+				0x1200154A
+			}
+			if elemBits == 64 {
+				self.assem.NegReg(ARM64_X10, ARM64_X9)
+			} else {
+				self.assem.NegReg32(ARM64_X10, ARM64_X9)
+			}
+			self.assem.Emit32(dupOpc | (ARM64_X10 << 5) | 1)
+			self.assem.NeonOp3(ushlOpc, 2, q0, 1) // V2 = x >>> k (or x when k == 0)
+			self.assem.Emit32(andW10Opc) // W10 = (-k) & (W - 1)
+			self.assem.Emit32(dupOpc | (ARM64_X10 << 5) | 1)
+			self.assem.NeonOp3(ushlOpc, 1, q0, 1) // V1 = x << ((W - k) & (W - 1))
+			self.assem.NeonOp3(0x4EA01C00, tq, 2, 1) // ORR Vt.16B, V2.16B, V1.16B
+		} else {
+			self.assem.Emit32(dupOpc | (ARM64_X9 << 5) | 1)
+			self.assem.NeonOp3(ushlOpc, 2, q0, 1) // V2 = x << k
+			self.assem.NegReg32(ARM64_X9, ARM64_X9)
+			self.assem.Emit32(andW9Opc) // W9 = (W - k) & (W - 1)
+			if elemBits == 64 {
+				self.assem.NegReg(ARM64_X9, ARM64_X9)
+			} else {
+				self.assem.NegReg32(ARM64_X9, ARM64_X9)
+			}
+			self.assem.Emit32(dupOpc | (ARM64_X9 << 5) | 1)
+			self.assem.NeonOp3(ushlOpc, 1, q0, 1) // V1 = x >>> ((W - k) & (W - 1))
+			self.assem.NeonOp3(0x4EA01C00, tq, 2, 1) // ORR Vt.16B, V2.16B, V1.16B
+		}
+		if dq < 0 {
+			self.StoreQToSimdVReg(d, 0, vregOffs)
+		}
+	}
+
+	/// Pure-NEON 64x64->64 wrapping lane multiply for `I64x2.Mul` and `U64x2.Mul` (7 NEON insns, zero GPR round-trip).
+	fun EmitArm64SimdMul64(var self, d: I64, a0: I64, a1: I64, vregOffs: List[I64]) {
+		let q0 = self.LoadSimdVRegToQ(a0, 0, vregOffs)
+		let q1 = self.LoadSimdVRegToQ(a1, 1, vregOffs)
+		// a*b mod 2^64 = a_lo*b_lo + ((a_lo*b_hi + a_hi*b_lo) << 32)
+		self.assem.NeonOp2(0x4EA00800, 2, q1) // REV64 V2.4S, Vq1.4S   [b0_hi, b0_lo, b1_hi, b1_lo]
+		self.assem.NeonOp3(0x4EA09C00, 2, q0, 2) // MUL V2.4S, Vq0.4S, V2.4S
+		self.assem.NeonOp3(0x4EA0BC00, 2, 2, 2) // ADDP V2.4S, V2.4S, V2.4S
+		self.assem.NeonOp2(0x2EA13800, 2, 2) // SHLL V2.2D, V2.2S, #32
+		self.assem.NeonOp3(0x4E801800, 0, q0, q0) // UZP1 V0.4S, Vq0.4S, Vq0.4S [a0_lo, a1_lo, ...]
+		self.assem.NeonOp3(0x4E801800, 1, q1, q1) // UZP1 V1.4S, Vq1.4S, Vq1.4S [b0_lo, b1_lo, ...]
+		self.assem.NeonOp3(0x2EA08000, 2, 0, 1) // UMLAL V2.2D, V0.2S, V1.2S
+		self.StoreQToSimdVReg(d, 2, vregOffs)
+	}
+
+	/// Pure-NEON widening low-32 x low-32 -> 64 lane multiply for `U64x2.MulLo32`.
+	fun EmitArm64SimdMulLo32(var self, d: I64, a0: I64, a1: I64, vregOffs: List[I64]) {
+		let q0 = self.LoadSimdVRegToQ(a0, 0, vregOffs)
+		let q1 = self.LoadSimdVRegToQ(a1, 1, vregOffs)
+		let dq = self.Arm64SimdRegOf(d)
+		let tq = if dq >= 0 { dq } else { 0 }
+		self.assem.NeonOp3(0x4E801800, 2, q0, q0) // UZP1 V2.4S, Vq0.4S, Vq0.4S
+		self.assem.NeonOp3(0x4E801800, 1, q1, q1) // UZP1 V1.4S, Vq1.4S, Vq1.4S
+		self.assem.NeonOp3(0x2EA0C000, tq, 2, 1) // UMULL Vt.2D, V2.2S, V1.2S
+		if dq < 0 {
+			self.StoreQToSimdVReg(d, 0, vregOffs)
+		}
+	}
+
+	/// Pure-NEON 64-bit lane Min/Max via `CMGT.2D`/`CMHI.2D` + `BSL.16B`.
+	fun EmitArm64SimdMinMax64(var self, isSigned: Bool, isMax: Bool, d: I64, a0: I64, a1: I64, vregOffs: List[I64]) {
+		let q0 = self.LoadSimdVRegToQ(a0, 0, vregOffs)
+		let q1 = self.LoadSimdVRegToQ(a1, 1, vregOffs)
+		let dq = self.Arm64SimdRegOf(d)
+		let dst = if dq >= 0 && dq != q0 && dq != q1 {
+			dq
+		} else {
+			2
+		}
+		let cmpOpc = if isSigned { 0x4EE03400 } else { 0x6EE03400 } // CMGT.2D / CMHI.2D
+		self.assem.NeonOp3(cmpOpc, dst, q0, q1)
+		if isMax {
+			self.assem.NeonOp3(0x6E601C00, dst, q0, q1) // BSL Vdst.16B, Vq0.16B, Vq1.16B
+		} else {
+			self.assem.NeonOp3(0x6E601C00, dst, q1, q0) // BSL Vdst.16B, Vq1.16B, Vq0.16B
+		}
+		if dst == 2 {
+			self.StoreQToSimdVReg(d, 2, vregOffs)
+		}
+	}
+
+	/// Lowers all 10 128-bit `core.simd` vector types (`F32x4`/`F64x2`/`I8x16`/`U8x16`/`I16x8`/`U16x8`/`I32x4`/`U32x4`/`I64x2`/`U64x2`)
+	/// and `core.hint.Prefetch*` directly into inline AArch64 NEON instructions.
+	fun TryEmitArm64SimdCall(
+		var self,
+		fn: ^ir.IrFunc,
+		d: I64,
+		fnSym: String,
+		args: List[I64],
+		vregOffs: List[I64],
+	) -> Bool {
+		if (fnSym == "lin_fn_mod_hint_Prefetch" || fnSym == "lin_fn_Prefetch") &&
+				fnSym != fn.name && args.Len() == 1 {
+			self.LoadVReg(fn, args[0], ARM64_X9, vregOffs)
+			self.assem.Emit32(0xF9800000 | ((ARM64_X9 & 31) << 5) | 0) // PRFM PLDL1KEEP, [X9]
+			return true
+		}
+		if (fnSym == "lin_fn_mod_hint_PrefetchWrite" || fnSym == "lin_fn_PrefetchWrite") &&
+				fnSym != fn.name && args.Len() == 1 {
+			self.LoadVReg(fn, args[0], ARM64_X9, vregOffs)
+			self.assem.Emit32(0xF9800000 | ((ARM64_X9 & 31) << 5) | 16) // PRFM PSTL1KEEP, [X9]
+			return true
+		}
+		let desc = self.MatchArm64SimdDesc(fnSym, fn.name)
+		if !desc.valid {
+			return false
+		}
+		let isAgg16 = (v: I64) => v >= 0 && v < fn.vregs.Len() && v < vregOffs.Len() && fn.vregs[v].size == 16 &&
+			Arm64IsAgg(fn.vregs[v].kind)
+
+		match desc.op {
+			.Zero => {
+				if args.Len() != 0 || !isAgg16(d) {
+					return false
+				}
+				let dq = self.Arm64SimdRegOf(d)
+				let tq = if dq >= 0 { dq } else { 0 }
+				self.assem.NeonOp3(0x6E201C00, tq, tq, tq) // EOR Vt.16B, Vt.16B, Vt.16B
+				if dq < 0 {
+					self.StoreQToSimdVReg(d, 0, vregOffs)
+				}
+				return true
+			}
+			.New => {
+				if args.Len() != desc.lanes || !isAgg16(d) {
+					return false
+				}
+				self.EmitArm64SimdNew(fn, desc, d, args, vregOffs)
+				return true
+			}
+			.Splat => {
+				if args.Len() != 1 || !isAgg16(d) {
+					return false
+				}
+				let dq = self.Arm64SimdRegOf(d)
+				let tq = if dq >= 0 { dq } else { 0 }
+				if desc.isFloat {
+					let isF32 = desc.elemBits == 32
+					let fv = self.LoadVRegToFp(fn, args[0], 0, isF32, vregOffs)
+					let dupFp = if isF32 { 0x4E040400 } else { 0x4E080400 } // DUP Vt.{4S,2D}, Vv.{S,D}[0]
+					self.assem.Emit32(dupFp | ((fv & 31) << 5) | (tq & 31))
+				} else {
+					let r = self.LoadVRegToGpr(fn, args[0], ARM64_X9, vregOffs)
+					let dupInt = if desc.elemBits == 8 {
+						0x4E010C00 // DUP Vt.16B, Wr
+					} else if desc.elemBits == 16 {
+						0x4E020C00 // DUP Vt.8H, Wr
+					} else if desc.elemBits == 32 {
+						0x4E040C00 // DUP Vt.4S, Wr
+					} else {
+						0x4E080C00 // DUP Vt.2D, Xr
+					}
+					self.assem.Emit32(dupInt | ((r & 31) << 5) | (tq & 31))
+				}
+				if dq < 0 {
+					self.StoreQToSimdVReg(d, 0, vregOffs)
+				}
+				return true
+			}
+			.Load => {
+				if args.Len() != 1 || !isAgg16(d) {
+					return false
+				}
+				let dq = self.Arm64SimdRegOf(d)
+				let tq = if dq >= 0 { dq } else { 0 }
+				self.LoadVReg(fn, args[0], ARM64_X9, vregOffs)
+				self.assem.LdrQ(tq, ARM64_X9)
+				if dq < 0 {
+					self.StoreQToSimdVReg(d, 0, vregOffs)
+				}
+				return true
+			}
+			.Store => {
+				if d >= 0 || args.Len() != 2 || !isAgg16(args[0]) {
+					return false
+				}
+				let sq = self.LoadSimdVRegToQ(args[0], 0, vregOffs)
+				self.LoadVReg(fn, args[1], ARM64_X9, vregOffs)
+				self.assem.StrQ(sq, ARM64_X9)
+				return true
+			}
+			.Neg => {
+				if args.Len() != 1 || !isAgg16(d) || !isAgg16(args[0]) {
+					return false
+				}
+				let q0 = self.LoadSimdVRegToQ(args[0], 0, vregOffs)
+				let dq = self.Arm64SimdRegOf(d)
+				let tq = if dq >= 0 { dq } else { 0 }
+				let negOpc = if desc.isFloat {
+					if desc.elemBits == 32 { // FNEG.{4S,2D}
+						0x6EA0F800
+					} else {
+						0x6EE0F800
+					}
+				} else if desc.elemBits == 8 {
+					0x6E20B800 // NEG.16B
+				} else if desc.elemBits == 16 {
+					0x6E60B800 // NEG.8H
+				} else if desc.elemBits == 32 {
+					0x6EA0B800 // NEG.4S
+				} else {
+					0x6EE0B800 // NEG.2D
+				}
+				self.assem.NeonOp2(negOpc, tq, q0)
+				if dq < 0 {
+					self.StoreQToSimdVReg(d, 0, vregOffs)
+				}
+				return true
+			}
+			.Sqrt => {
+				if args.Len() != 1 || !isAgg16(d) || !isAgg16(args[0]) {
+					return false
+				}
+				let q0 = self.LoadSimdVRegToQ(args[0], 0, vregOffs)
+				let dq = self.Arm64SimdRegOf(d)
+				let tq = if dq >= 0 { dq } else { 0 }
+				let sqrtOpc = if desc.elemBits == 32 { // FSQRT.{4S,2D}
+					0x6EA1F800
+				} else {
+					0x6EE1F800
+				}
+				self.assem.NeonOp2(sqrtOpc, tq, q0)
+				if dq < 0 {
+					self.StoreQToSimdVReg(d, 0, vregOffs)
+				}
+				return true
+			}
+			.SwapLanes => {
+				if args.Len() != 1 || !isAgg16(d) || !isAgg16(args[0]) {
+					return false
+				}
+				let q0 = self.LoadSimdVRegToQ(args[0], 0, vregOffs)
+				let dq = self.Arm64SimdRegOf(d)
+				let tq = if dq >= 0 { dq } else { 0 }
+				self.assem.NeonOp3(0x6E004000, tq, q0, q0) // EXT Vt.16B, Vq0.16B, Vq0.16B, #8
+				if dq < 0 {
+					self.StoreQToSimdVReg(d, 0, vregOffs)
+				}
+				return true
+			}
+			.Fma => {
+				if args.Len() != 3 || !isAgg16(d) || !isAgg16(args[0]) || !isAgg16(args[1]) || !isAgg16(args[2]) {
+					return false
+				}
+				self.EmitArm64SimdFma(fn, desc.elemBits == 32, d, args[0], args[1], args[2], vregOffs)
+				return true
+			}
+			.Shuffle => {
+				if d < 0 || args.Len() != 2 || !isAgg16(d) || !isAgg16(args[0]) || !isAgg16(args[1]) {
+					return false
+				}
+				let q0 = self.LoadSimdVRegToQ(args[0], 0, vregOffs)
+				let q1 = self.LoadSimdVRegToQ(args[1], 1, vregOffs)
+				let dq = self.Arm64SimdRegOf(d)
+				let tq = if dq >= 0 { dq } else { 0 }
+				// PSHUFB semantics: mask index with 0x8F so 0..127 wrap mod 16 and bit7=1 (>=128) zeroes in TBL
+				self.assem.Emit32(0x4F04E5E2) // MOVI V2.16B, #0x8F
+				self.assem.NeonOp3(0x4E201C00, 2, q1, 2) // AND V2.16B, Vq1.16B, V2.16B
+				self.assem.NeonOp3(0x4E000000, tq, q0, 2) // TBL Vt.16B, {Vq0.16B}, V2.16B
+				if dq < 0 {
+					self.StoreQToSimdVReg(d, 0, vregOffs)
+				}
+				return true
+			}
+			.EqMask => {
+				if d < 0 || args.Len() != 2 || !isAgg16(args[0]) || !isAgg16(args[1]) {
+					return false
+				}
+				let q0 = self.LoadSimdVRegToQ(args[0], 0, vregOffs)
+				let q1 = self.LoadSimdVRegToQ(args[1], 1, vregOffs)
+				self.assem.NeonOp3(0x6E208C00, 0, q0, q1) // CMEQ V0.16B, Vq0.16B, Vq1.16B
+				self.assem.MovImm64(ARM64_X9, 0x8040201008040201u64 as I64)
+				self.assem.Emit32(0x4E080C00 | ((ARM64_X9 & 31) << 5) | 1) // DUP V1.2D, X9
+				self.assem.NeonOp3(0x4E201C00, 0, 0, 1) // AND V0.16B, V0.16B, V1.16B
+				self.assem.NeonOp3(0x4E20BC00, 0, 0, 0) // ADDP V0.16B, V0.16B, V0.16B
+				self.assem.NeonOp3(0x4E20BC00, 0, 0, 0) // ADDP V0.16B, V0.16B, V0.16B
+				self.assem.NeonOp3(0x4E20BC00, 0, 0, 0) // ADDP V0.16B, V0.16B, V0.16B
+				let dReg = self.DestGprOrScratch(d, ARM64_X9)
+				self.assem.Emit32(0x0E023C00 | (dReg & 31)) // UMOV Wd, V0.H[0]
+				if dReg == ARM64_X9 {
+					self.StoreVReg(fn, d, dReg, vregOffs)
+				}
+				return true
+			}
+			.Sum | .Dot => {
+				let isDot = match desc.op {
+					.Dot => true
+					_ => false
+				}
+				if d < 0 || args.Len() != (if isDot { 2 } else { 1 }) || !isAgg16(args[0]) {
+					return false
+				}
+				if isDot && !isAgg16(args[1]) {
+					return false
+				}
+				let q0 = self.LoadSimdVRegToQ(args[0], 0, vregOffs)
+				if desc.isFloat {
+					if desc.elemBits == 32 {
+						if isDot {
+							let q1 = self.LoadSimdVRegToQ(args[1], 1, vregOffs)
+							self.assem.NeonOp3(0x6E20DC00, 0, q0, q1) // FMUL V0.4S, Vq0.4S, Vq1.4S
+							self.assem.NeonOp3(0x6E20D400, 0, 0, 0) // FADDP V0.4S, V0.4S, V0.4S
+						} else {
+							self.assem.NeonOp3(0x6E20D400, 0, q0, q0) // FADDP V0.4S, Vq0.4S, Vq0.4S
+						}
+						self.assem.NeonOp2(0x7E30D800, 0, 0) // FADDP S0, V0.2S -> (x0+x1)+(x2+x3)
+						self.StoreFpToVReg(fn, d, 0, true, vregOffs)
+					} else {
+						if isDot {
+							let q1 = self.LoadSimdVRegToQ(args[1], 1, vregOffs)
+							self.assem.NeonOp3(0x6E60DC00, 0, q0, q1) // FMUL V0.2D, Vq0.2D, Vq1.2D
+							self.assem.NeonOp2(0x7E70D800, 0, 0) // FADDP D0, V0.2D -> x0+x1
+						} else {
+							self.assem.NeonOp2(0x7E70D800, 0, q0) // FADDP D0, Vq0.2D -> x0+x1
+						}
+						self.StoreFpToVReg(fn, d, 0, false, vregOffs)
+					}
+					return true
+				}
+				let dReg = self.DestGprOrScratch(d, ARM64_X9)
+				if desc.elemBits == 16 {
+					self.assem.Emit32(0x4E71B800 | ((q0 & 31) << 5) | 0) // ADDV H0, Vq0.8H
+					if desc.isSigned {
+						self.assem.Emit32(0x4E022C00 | (dReg & 31)) // SMOV Xd, V0.H[0]
+					} else {
+						self.assem.Emit32(0x0E023C00 | (dReg & 31)) // UMOV Wd, V0.H[0]
+					}
+				} else if desc.elemBits == 32 {
+					self.assem.Emit32(0x4EB1B800 | ((q0 & 31) << 5) | 0) // ADDV S0, Vq0.4S
+					self.assem.FmovSToGpr(dReg, 0)
+					if desc.isSigned {
+						self.assem.Sxtw(dReg, dReg)
+					}
+				} else {
+					self.assem.Emit32(0x5EF1B800 | ((q0 & 31) << 5) | 0) // ADDP D0, Vq0.2D
+					self.assem.FmovDToGpr(dReg, 0)
+				}
+				if dReg == ARM64_X9 {
+					self.StoreVReg(fn, d, dReg, vregOffs)
+				}
+				return true
+			}
+			.Shl | .Shr | .ShrU | .Rotl | .Rotr => {
+				if args.Len() != 2 || !isAgg16(d) || !isAgg16(args[0]) {
+					return false
+				}
+				self.EmitArm64SimdShiftRot(fn, desc, d, args[0], args[1], vregOffs)
+				return true
+			}
+			.MulLo32 => {
+				if args.Len() != 2 || !isAgg16(d) || !isAgg16(args[0]) || !isAgg16(args[1]) {
+					return false
+				}
+				self.EmitArm64SimdMulLo32(d, args[0], args[1], vregOffs)
+				return true
+			}
+			_ => {}
+		}
+
+		if args.Len() != 2 || !isAgg16(d) || !isAgg16(args[0]) || !isAgg16(args[1]) {
+			return false
+		}
+		if !desc.isFloat && desc.elemBits == 64 {
+			match desc.op {
+				.Mul => {
+					self.EmitArm64SimdMul64(d, args[0], args[1], vregOffs)
+					return true
+				}
+				.Min => {
+					self.EmitArm64SimdMinMax64(desc.isSigned, false, d, args[0], args[1], vregOffs)
+					return true
+				}
+				.Max => {
+					self.EmitArm64SimdMinMax64(desc.isSigned, true, d, args[0], args[1], vregOffs)
+					return true
+				}
+				_ => {}
+			}
+		}
+
+		let baseOpc = Arm64NeonBinBaseOpc(desc)
+		if baseOpc == 0 {
+			return false
+		}
+		let q0 = self.LoadSimdVRegToQ(args[0], 0, vregOffs)
+		let q1 = self.LoadSimdVRegToQ(args[1], 1, vregOffs)
+		let dq = self.Arm64SimdRegOf(d)
+		let tq = if dq >= 0 { dq } else { 0 }
+		self.assem.NeonOp3(baseOpc, tq, q0, q1)
+		if dq < 0 {
+			self.StoreQToSimdVReg(d, 0, vregOffs)
+		}
+		true
+	}
+
+	/// Fuses `CallDirect(d, simdOp, args)` followed immediately by `Move(md, d, Agg, 16)` when `d` dies at the Move,
+	/// writing directly into `md`'s NEON register (e.g. `add.4s v17, v17, v21` with zero `mov.16b`).
+	fun TryEmitFusedArm64SimdMove(
+		var self,
+		fn: ^ir.IrFunc,
+		inst: ir.IrInst,
+		nextInst: ir.IrInst,
+		curPos: I64,
+		vEnds: List[I64],
+		vregOffs: List[I64],
+	) -> Bool {
+		match inst {
+			.CallDirect(d, fnSym, args, _, _) => {
+				if d < 0 || d >= vEnds.Len() || vEnds[d] != curPos + 1 {
+					return false
+				}
+				match nextInst {
+					.Move(md, ms, mk, msz) => {
+						if ms != d || md < 0 || md == d || msz != 16 || !Arm64IsAgg(mk) ||
+								self.Arm64SimdRegOf(md) < 0 {
+							return false
+						}
+						return self.TryEmitArm64SimdCall(fn, md, fnSym, args, vregOffs)
+					}
+					_ => return false
+				}
+			}
+			_ => return false
+		}
+	}
+}
