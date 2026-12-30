@@ -902,8 +902,9 @@ The table covers compiler attributes and the `serde` and `audit` attributes that
 | `BuildTarget.MODE` | `BuildMode` | `.Normal` (regular build), `.Test` (test), `.Bench` (benchmark), `.Fuzz` (fuzzing) |
 | `BuildTarget.IS_UNIX` | `Bool` | Whether the target is Unix-like |
 | `BuildTarget.IS_TEST` | `Bool` | `true` in `.Test`, `.Bench` and `.Fuzz` modes, `false` in `.Normal` |
+| `BuildTarget.IS_BARE` | `Bool` | Whether the target is in `bare` runtime-free / bare-metal mode (`--bare` / `*-none` / `*-uefi`) |
 | `BuildTarget.POINTER_WIDTH` | `I64` | Target pointer width (`32` or `64`) |
-| `BuildTarget.HAS_GC` | `Bool` | Capability bit: GC runtime available |
+| `BuildTarget.HAS_GC` | `Bool` | Compatibility alias for `!BuildTarget.IS_BARE` (whether the GC runtime is available) |
 | `BuildTarget.HAS_FS` | `Bool` | Capability bit: filesystem available |
 | `BuildTarget.HAS_PROCESS` | `Bool` | Capability bit: process / environment available |
 | `BuildTarget.HAS_NET` | `Bool` | Capability bit: network sockets available |
@@ -991,7 +992,7 @@ This section defines library behavior on which the language and tools depend. Fo
 ### 12.4 Target capabilities and execution environment
 
 - `BuildTarget.POINTER_WIDTH` determines the widths of `ISize` and `USize`. Check layouts against the target. The pointer width of a cross-compiler’s host does not determine the output layout.
-- `HAS_GC`, `HAS_THREADS`, `HAS_FS`, `HAS_NET` and `HAS_PROCESS` are independent compile-time capabilities. A true flag does not grant access to a particular path, socket or process. Calls can still fail.
+- `HAS_THREADS`, `HAS_FS`, `HAS_NET`, and `HAS_PROCESS` are independent compile-time capabilities (all `false` when `BuildTarget.IS_BARE == true`; `HAS_GC` is a compatibility alias for `!BuildTarget.IS_BARE`). A true flag does not grant access to a particular path, socket or process. Calls can still fail.
 - Native managed targets expose GC statistics through `std.runtime`. Scheduler services depend on thread support. Managed WASM and JS targets support GC without implying that `spawn` or `select` is available.
 - Foreign callers of exported symbols must follow the target ABI. JS modules, WASM modules and native shared libraries have separate loading protocols. Callers and callees passing linear memory offsets as integers must agree on valid ranges and lifetimes.
 

@@ -16,6 +16,7 @@
   - [x] Tier 0 精简对齐（`12 → 10` 符号：`lin_pal_write` + `lin_pal_clock_ns`，8 必选 + 2 可选）与 Tier 1 `PROCESS`（7 符号，`-P pal_process=true`）
   - [x] Tier 1 `NET`（10 符号，`-P pal_net=true`，支持单线程独立运行与开线程协同运行）
   - [x] Tier 1 `THREADS`（7 符号，`-P pal_threads=true`，Futex 极简核驱动 M:N 调度器与并发 GC）
+- [ ] **`BuildTarget.IS_BARE` 迁移收口**：下一次常规 bump `stage0` 后将仓内 `HAS_GC` 切至 `!IS_BARE`，加 deprecation warning 与 `lin fix` 自动迁移，`0.24` 移除别名
 - [ ] **`--cpu` 硬件档位与扩展指令演进**：
   - [ ] **`--cpu native`**：编译期自动探测本机硬件特征映射（**跨架构交叉编译显式报错拒绝**，专用于本机编译本机运行，不用于跨机分发）
   - [ ] **`--cpu x86-64-v4`**：AVX-512VL 实用加速路线（EVEX 编码、`ymm16–31` 32 寄存器、原生 64-bit `vpmullq`/`vpminsq`/`vprolq`/`vpternlogd` 加速现有 128/256-bit 与密码学/扫描热点，不盲目膨胀公有 512-bit 类型）

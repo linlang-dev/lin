@@ -902,8 +902,9 @@ AttrArg  = [ ident ":" ] Expr .
 | `BuildTarget.MODE` | `BuildMode` | `.Normal`（普通构建）、`.Test`（测试）、`.Bench`（基准测试）、`.Fuzz`（模糊测试） |
 | `BuildTarget.IS_UNIX` | `Bool` | 是否为类 Unix 目标 |
 | `BuildTarget.IS_TEST` | `Bool` | 在 `.Test`、`.Bench` 和 `.Fuzz` 模式下为 `true`，在 `.Normal` 下为 `false` |
+| `BuildTarget.IS_BARE` | `Bool` | 是否处于 `bare` 无运行时/裸机模式（与 `--bare` / `*-none` / `*-uefi` 一致） |
 | `BuildTarget.POINTER_WIDTH` | `I64` | 目标指针位宽（`32` 或 `64`） |
-| `BuildTarget.HAS_GC` | `Bool` | 能力位：是否具备 GC 运行时 |
+| `BuildTarget.HAS_GC` | `Bool` | `!BuildTarget.IS_BARE` 的兼容别名（是否具备 GC 运行时） |
 | `BuildTarget.HAS_FS` | `Bool` | 能力位：是否具备文件系统 |
 | `BuildTarget.HAS_PROCESS` | `Bool` | 能力位：是否具备进程 / 环境变量 |
 | `BuildTarget.HAS_NET` | `Bool` | 能力位：是否具备网络套接字 |
@@ -991,7 +992,7 @@ fun Mode() -> String { "serial" }
 ### 12.4 目标能力与执行环境
 
 - `BuildTarget.POINTER_WIDTH` 决定 `ISize` 和 `USize` 的位宽。跨边界的布局必须按目标核对，不得把宿主指针宽度用于交叉编译的产物。
-- `HAS_GC`、`HAS_THREADS`、`HAS_FS`、`HAS_NET`、`HAS_PROCESS` 是独立的编译期能力。能力位为真不保证执行环境已授权某个路径、套接字或进程。调用仍可能失败。
+- `HAS_THREADS`、`HAS_FS`、`HAS_NET`、`HAS_PROCESS` 是独立的编译期能力（在 `BuildTarget.IS_BARE == true` 时全为 `false`；`HAS_GC` 为 `!BuildTarget.IS_BARE` 的兼容别名）。能力位为真不保证执行环境已授权某个路径、套接字或进程。调用仍可能失败。
 - 原生托管目标可通过 `std.runtime` 访问 GC 统计。调度服务由线程能力控制。WASM 和 JS 的托管目标支持 GC，但不能据此推导可用 `spawn` 或 `select`。
 - 对导出符号的外部调用必须遵从目标 ABI。JS 模块、WASM 模块与原生共享库的宿主加载协议各自独立。通过整数传递线性内存地址时，调用双方须约定有效范围和生命周期。
 
