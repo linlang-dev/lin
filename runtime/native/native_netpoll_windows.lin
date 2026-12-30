@@ -135,6 +135,13 @@ struct NatIocpOp {
 
 unsafe var gIocpPort: ?*CVoid = .None
 
+const IOCP_MAX_ENTRIES: I64 = 64
+
+// Single-poller static buffers (protected by gNetpollPollerParked CAS) avoid 2.5 KiB stack zeroing per poll.
+unsafe var gIocpEntriesBuf: Array[WinOverlappedEntry, 64] = Array.Zero()
+
+unsafe var gIocpWokenBuf: Array[*RtNatCoro, 64] = Array.Zero()
+
 @NoGC
 fun NatNetpollEnsureInit() -> Bool {
 	unsafe {
@@ -160,6 +167,9 @@ fun NatNetpollWake() {
 	unsafe {
 		if LinNatAtomicLoadI64(&gNetpollActive) != 0 {
 			if let .Some(port) = gIocpPort {
+				if !NetpollClaimKernelWake() {
+					return
+				}
 				_ = WinPostQueuedCompletionStatus(port, 0 as U32, 0 as U64, .None)
 			}
 		}
@@ -177,14 +187,15 @@ fun NatNetpollPoll(timeoutMs: I64) -> Bool {
 			.Some(p) => p
 			.None => return false
 		}
-		var entries: Array[WinOverlappedEntry, 64] = Array.Zero()
-		var removed: U32 = 0 as U32
 		let curTimeout = if timeoutMs < 0 {
 			0 as U32
 		} else {
 			timeoutMs as U32
 		}
-		_ = SchedAtomicAddI64(&gNetpollPollerParked, 1)
+		if curTimeout != 0 as U32 && !NetpollTryEnterBlockingWait() {
+			return false
+		}
+		var removed: U32 = 0 as U32
 		let blkTh = if curTimeout != 0 as U32 {
 			GcCanEnterBlockingManual()
 		} else {
@@ -193,18 +204,32 @@ fun NatNetpollPoll(timeoutMs: I64) -> Bool {
 		if let .Some(_) = blkTh {
 			LinNatGcCaptureAndCollect(CFunc.Of(GcEnterBlockingManualCb))
 		}
-		let ok = WinGetQueuedCompletionStatusEx(port, entries.AsPtr(), 64 as U32, &removed, curTimeout, 0 as CInt)
-		_ = SchedAtomicAddI64(&gNetpollPollerParked, -1)
+		let entriesPtr = gIocpEntriesBuf.AsPtr()
+		let ok = WinGetQueuedCompletionStatusEx(
+			port,
+			entriesPtr,
+			IOCP_MAX_ENTRIES as U32,
+			&removed,
+			curTimeout,
+			0 as CInt,
+		)
+		if curTimeout != 0 as U32 {
+			NetpollLeaveBlockingWait()
+		}
 		GcExitBlockingManual(blkTh)
 		if ok as I64 == 0 || removed == 0 as U32 {
 			return false
 		}
-		var woken: Array[*RtNatCoro, 64] = Array.Zero()
+		let wokenPtr = gIocpWokenBuf.AsPtr()
 		var nWoken: I64 = 0
 		var idx: I64 = 0
-		let count = removed as I64
+		let count = if removed as I64 > IOCP_MAX_ENTRIES {
+			IOCP_MAX_ENTRIES
+		} else {
+			removed as I64
+		}
 		for idx < count {
-			let ent = entries[idx]
+			let ent = *(entriesPtr + idx)
 			if let .Some(ov) = ent.lpOverlapped {
 				let op = ov as *NatIocpOp
 				op.bytes = ent.dwNumberOfBytesTransferred
@@ -223,7 +248,7 @@ fun NatNetpollPoll(timeoutMs: I64) -> Bool {
 				RtUnlock(&op.slot.lock)
 				if prev == WAIT_SLOT_WAITING {
 					if let .Some(g) = gOpt {
-						woken[nWoken] = g
+						*(wokenPtr + nWoken) = g
 						nWoken += 1
 					}
 				}
@@ -231,7 +256,7 @@ fun NatNetpollPoll(timeoutMs: I64) -> Bool {
 			idx += 1
 		}
 		if nWoken > 0 {
-			EnqueueCoroBatch(woken.AsPtr(), nWoken)
+			EnqueueCoroBatch(wokenPtr, nWoken)
 			return true
 		}
 		false
@@ -1056,6 +1081,7 @@ fun NatNetpollShutdown() {
 			_ = WinCloseHandle(port)
 			gIocpPort = .None
 		}
+		LinNatAtomicStoreI64(&gNetpollWakeState, NETPOLL_WAKE_IDLE)
 		LinNatAtomicStoreI64(&gNetpollActive, 0)
 	}
 }

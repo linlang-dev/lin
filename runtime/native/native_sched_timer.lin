@@ -551,6 +551,7 @@ fun MainWorkerReleaseRunQ(m: *RtNatWorker) {
 @NoGC
 fun WorkerLoopMain(m: *RtNatWorker) {
 	unsafe {
+		var didWork = true
 		for true {
 			SchedFinalizePending(m)
 			if LinNatAtomicLoadI64(&m.preemptRequested) != 0 {
@@ -566,6 +567,7 @@ fun WorkerLoopMain(m: *RtNatWorker) {
 				}
 			}
 			if let .Some(mg) = PopMainReadyCoro() {
+				didWork = true
 				if m.runqIdx < 0 {
 					let rq = AcquireFreeRunQ(m.id)
 					if rq >= 0 {
@@ -589,12 +591,25 @@ fun WorkerLoopMain(m: *RtNatWorker) {
 			if LinNatAtomicLoadI64(mrFlag) != 0 {
 				continue
 			}
-			// Brief spin before handing off P / OS parking to keep main-coro channel/RPC latency minimal.
-			if LinNatAtomicLoadI64(&gStwRequested) == 0 && LinNatAtomicLoadI64(&gSchedShutdown) == 0 {
+			// Bounded adaptive spin after active work (never on idle timer wakeups) using real CPU pause
+			// + non-blocking netpoll polling to catch low-latency TCP/IPC/Channel RPCs without OS park/SetEvent.
+			if didWork && LinNatAtomicLoadI64(&gStwRequested) == 0 && LinNatAtomicLoadI64(&gSchedShutdown) == 0 {
+				let netActive = LinNatAtomicLoadI64(&gNetpollActive) != 0
+				if gNumRunQs <= 1 {
+					MainWorkerReleaseRunQ(m)
+				}
+				if netActive && LinNatAtomicLoadI64(&gNetpollPollerParked) == 0 {
+					_ = WorkerTryNetpollNonBlocking()
+					if LinNatAtomicLoadI64(mrFlag) != 0 {
+						continue
+					}
+				}
+				let spinRounds: I64 = if netActive { 64 } else { 16 }
 				var sRound: I64 = 0
-				for sRound < 4 {
+				for sRound < spinRounds {
 					var pauseI: I64 = 0
 					for pauseI < 16 {
+						SchedCpuPause()
 						pauseI += 1
 					}
 					if LinNatAtomicLoadI64(mrFlag) != 0 {
@@ -602,6 +617,12 @@ fun WorkerLoopMain(m: *RtNatWorker) {
 					}
 					if LinNatAtomicLoadI64(&gStwRequested) != 0 || LinNatAtomicLoadI64(&gSchedShutdown) != 0 {
 						break
+					}
+					if netActive && (sRound & 3) == 3 && LinNatAtomicLoadI64(&gNetpollPollerParked) == 0 {
+						_ = WorkerTryNetpollNonBlocking()
+						if LinNatAtomicLoadI64(mrFlag) != 0 {
+							break
+						}
 					}
 					sRound += 1
 				}
@@ -630,6 +651,7 @@ fun WorkerLoopMain(m: *RtNatWorker) {
 				}
 			}
 			if let .Some(ev) = m.parkEvent {
+				didWork = false
 				LinNatAtomicStoreI64(&m.isParked, 1)
 				if LinNatAtomicLoadI64(mrFlag) != 0 {
 					LinNatAtomicStoreI64(&m.isParked, 0)
@@ -648,6 +670,7 @@ fun WorkerLoopMain(m: *RtNatWorker) {
 fun WorkerLoop(m: *RtNatWorker) {
 	unsafe {
 		var schedTick: I64 = 0
+		var didWork = false
 		for true {
 			SchedFinalizePending(m)
 			if LinNatAtomicLoadI64(&m.preemptRequested) != 0 {
@@ -662,6 +685,7 @@ fun WorkerLoop(m: *RtNatWorker) {
 				_ = PollExpiredTimers()
 			}
 			if let .Some(g) = FindRunnableCoro(m) {
+				didWork = true
 				m.curCoro = .Some(g)
 				gTlsCurCoro = .Some(g)
 				LinNatAtomicStoreI64(&m.schedSeq, m.schedSeq + 1)
@@ -674,20 +698,24 @@ fun WorkerLoop(m: *RtNatWorker) {
 				continue
 			}
 			// Non-blocking netpoll check before spinning/parking to keep TCP/RPC RTT minimal.
-			if LinNatAtomicLoadI64(&gNetpollActive) != 0 &&
-					LinNatAtomicLoadI64(&gStwRequested) == 0 && WorkerTryNetpollNonBlocking() {
+			let netActive = LinNatAtomicLoadI64(&gNetpollActive) != 0
+			if netActive && LinNatAtomicLoadI64(&gStwRequested) == 0 && WorkerTryNetpollNonBlocking() {
+				didWork = true
 				continue
 			}
-			// Brief adaptive spin (bounded to at most max(2, gNumRunQs/2) workers) to catch
-			// imminent channel/RPC handoffs without paying OS kernel park/unpark latency.
+			// Bounded adaptive spin after active work (never on idle wakeups) to catch imminent
+			// channel/RPC/netpoll handoffs without paying OS kernel park/unpark latency.
 			let maxSpin = if gNumRunQs / 2 > 2 { gNumRunQs / 2 } else { 2 }
-			if LinNatAtomicLoadI64(SpinningWorkersPtr()) < maxSpin && LinNatAtomicLoadI64(&gStwRequested) == 0 {
+			if didWork && LinNatAtomicLoadI64(SpinningWorkersPtr()) < maxSpin &&
+					LinNatAtomicLoadI64(&gStwRequested) == 0 {
 				_ = SchedAtomicAddI64(SpinningWorkersPtr(), 1)
 				var spinFound: ?*RtNatCoro = .None
+				let spinRounds: I64 = if netActive { 64 } else { 16 }
 				var sRound: I64 = 0
-				for sRound < 4 {
+				for sRound < spinRounds {
 					var pauseI: I64 = 0
 					for pauseI < 16 {
+						SchedCpuPause()
 						pauseI += 1
 					}
 					if let .Some(sg) = FindRunnableCoro(m) {
@@ -697,10 +725,19 @@ fun WorkerLoop(m: *RtNatWorker) {
 					if LinNatAtomicLoadI64(&gStwRequested) != 0 || LinNatAtomicLoadI64(&gSchedShutdown) != 0 {
 						break
 					}
+					if netActive && (sRound & 3) == 3 && LinNatAtomicLoadI64(&gNetpollPollerParked) == 0 {
+						if WorkerTryNetpollNonBlocking() {
+							if let .Some(sg2) = FindRunnableCoro(m) {
+								spinFound = .Some(sg2)
+							}
+							break
+						}
+					}
 					sRound += 1
 				}
 				_ = SchedAtomicAddI64(SpinningWorkersPtr(), -1)
 				if let .Some(sg) = spinFound {
+					didWork = true
 					m.curCoro = .Some(sg)
 					gTlsCurCoro = .Some(sg)
 					LinNatAtomicStoreI64(&m.schedSeq, m.schedSeq + 1)
@@ -713,10 +750,12 @@ fun WorkerLoop(m: *RtNatWorker) {
 					continue
 				}
 			}
+			didWork = false
 			LinNatAtomicStoreI64(&m.isParked, 1)
 			_ = SchedAtomicAddI64(ParkedWorkersPtr(), 1)
 			let timerRemNs = PollExpiredTimers()
 			if let .Some(gRetry) = FindRunnableCoro(m) {
+				didWork = true
 				WorkerUnparkSelf(m)
 				m.curCoro = .Some(gRetry)
 				gTlsCurCoro = .Some(gRetry)
