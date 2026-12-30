@@ -674,19 +674,34 @@ pub fun PlanFunctionFrameAndRegsWithTls(
 		}
 	}
 
-	// Identify <=8B non-GC aggregate vregs (e.g. Node3D { id: I64 }, V { slot: I32 }, Vector2) eligible for direct GPR allocation
+	// Identify <=8B non-GC aggregate vregs (e.g. Node3D { id: I64 }, V { slot: I32 }, Vector2) and
+	// non-call/safepoint-crossing 8B single-GC-pointer niche aggregates (e.g. `?^Node`) eligible for direct GPR allocation.
 	let canGprAgg: List[Bool] = []
 	var hasGprAggCand = false
 	vi = 0
 	for vi < nV {
 		let vr = fn.vregs[vi]
 		let szOk = vr.size == 1 || vr.size == 2 || vr.size == 4 || vr.size == 8
-		let nonGcAgg = match vr.kind {
-			.Aggregate(lid) => lid >= 0 && lid < prog.layouts.Len() && prog.layouts[lid].gcPtrOffsets.Len() == 0 &&
-				prog.layouts[lid].traceSym == ""
+		let aggOk = match vr.kind {
+			.Aggregate(lid) => {
+				if lid >= 0 && lid < prog.layouts.Len() && prog.layouts[lid].traceSym == "" {
+					let gcCnt = prog.layouts[lid].gcPtrOffsets.Len()
+					if gcCnt == 0 {
+						true
+					} else if vr.size == 8 && gcCnt == 1 && prog.layouts[lid].gcPtrOffsets[0] == 0 {
+						fn.isNoGC || !fnCanGc || starts[vi] < 0 ||
+							(!natcore.NatHasClobberInRange(clobbers, starts[vi], ends[vi] - 1) &&
+							!natcore.NatHasClobberInRange(multiClobbers, starts[vi], ends[vi]))
+					} else {
+						false
+					}
+				} else {
+					false
+				}
+			}
 			_ => false
 		}
-		let ok = szOk && nonGcAgg
+		let ok = szOk && aggOk
 		canGprAgg.Push(ok)
 		if ok {
 			hasGprAggCand = true
@@ -1353,11 +1368,183 @@ pub fun PlanFunctionFrameAndRegsWithTls(
 		}
 	}
 
+	// Local-only skip flags for scalar float temps that x64 lowering guarantees to fuse into
+	// hardware FMA3 (`TryEmitAutoFmaPeephole`) or AVX memory-operand `vadd/vsub/vmul/vdiv` without
+	// ever materializing `prod` or `ld`. Kept out of `plan.skipVRegs` so lowering still visits them!
+	let skipFusedFloat: List[Bool] = List[Bool].WithCapacity(nV)
+	vi = 0
+	for vi < nV {
+		skipFusedFloat.Push(false)
+		vi += 1
+	}
+	if !fn.isNaked && (hasAvx2 || (cpuBaselineMask & 0x04u64) != 0u64) {
+		let isSpeedOpt = match prog.session.optMode {
+			.Speed => true
+			_ => false
+		}
+		let enableAutoFma = isSpeedOpt && (cpuBaselineMask & 0x04u64) != 0u64
+		let isAllocFloat = (v: I64) => v >= 0 && v < nV && ir.IrKindIsFloat(fn.vregs[v].kind) && fn.vregs[v].size <= 8 &&
+			!skipVRegs[v] && !skipFusedFloat[v] &&
+			!(match fn.vregs[v].kind {
+			.Aggregate(_) => true
+			_ => false
+		})
+		var sfBi = 0
+		for sfBi < fn.blocks.Len() {
+			let sfBlk = fn.blocks[sfBi]
+			let sfPos0 = blockStartPos[sfBi]
+			let sfNI = sfBlk.insts.Len()
+			var sfI = 0
+			for sfI + 1 < sfNI {
+				let sfPos = sfPos0 + sfI
+				var step = 1
+				var matchedFma = false
+				if enableAutoFma {
+					match sfBlk.insts[sfI] {
+						.BinOp(prod, mop, a, b, pk) => {
+							if mop == "*" && ir.IrKindIsFloat(pk) && prod >= 0 && prod < nV &&
+									foldDefCnt[prod] == 1 && starts[prod] == sfPos && a != prod &&
+									b != prod && isAllocFloat(a) && isAllocFloat(b) {
+								let isF32 = match pk {
+									.F32 => true
+									_ => false
+								}
+								let wantSz = if isF32 { 4 } else { 8 }
+								let pEnd = ends[prod]
+								if pEnd == sfPos + 1 {
+									match sfBlk.insts[sfI + 1] {
+										.BinOp(sumD, aop, l, r, k2) => {
+											let isF32_2 = match k2 {
+												.F32 => true
+												_ => false
+											}
+											if ir.IrKindIsFloat(k2) && isF32 == isF32_2 &&
+													(aop == "+" || aop == "-") &&
+													((l == prod && r != prod) || (r == prod && l != prod)) {
+												let cArg = if l == prod { r } else { l }
+												if isAllocFloat(cArg) && isAllocFloat(sumD) {
+													skipFusedFloat[prod] = true
+													matchedFma = true
+													step = 2
+												}
+											}
+										}
+										_ => {}
+									}
+								} else if pEnd == sfPos + 2 && sfI + 2 < sfNI {
+									match sfBlk.insts[sfI + 1] {
+										.Load(ld, la, _, lk, lsz) |
+											.RawLoad(ld, la, _, lk, lsz) |
+											.GcLoad(ld, la, _, lk, lsz) => {
+											let isF32L = match lk {
+												.F32 => true
+												_ => false
+											}
+											let laOk = la >= 0 && la < nV && la != prod &&
+												!(skipVRegs[la] && !skipSlotVReg[la])
+											if ld >= 0 && ld < nV && laOk &&
+													ir.IrKindIsFloat(lk) && isF32L == isF32 &&
+													lsz == wantSz && foldDefCnt[ld] == 1 &&
+													starts[ld] == sfPos + 1 && ends[ld] == sfPos + 2 {
+												match sfBlk.insts[sfI + 2] {
+													.BinOp(sumD, aop, l, r, k2) => {
+														let isF32_2 = match k2 {
+															.F32 => true
+															_ => false
+														}
+														if ir.IrKindIsFloat(k2) && isF32 == isF32_2 &&
+																(aop == "+" || aop == "-") &&
+																((l == prod && r == ld) || (r == prod && l == ld)) &&
+																isAllocFloat(sumD) {
+															skipFusedFloat[prod] = true
+															skipFusedFloat[ld] = true
+															matchedFma = true
+															step = 3
+														}
+													}
+													_ => {}
+												}
+											}
+										}
+										_ => {}
+									}
+								}
+							}
+						}
+						_ => {}
+					}
+				}
+				if !matchedFma && hasAvx2 {
+					match sfBlk.insts[sfI] {
+						.Load(ld, la, _, lk, lsz) | .RawLoad(ld, la, _, lk, lsz) | .GcLoad(ld, la, _, lk, lsz) => {
+							let addrNotFusedPrev = la < 0 || la >= nV || skipVRegs[la] || ends[la] != sfPos ||
+								starts[la] < sfPos - 2
+							let laOk = la >= 0 && la < nV && !(skipVRegs[la] && !skipSlotVReg[la])
+							if addrNotFusedPrev && laOk && ir.IrKindIsFloat(lk) &&
+									(lsz == 4 || lsz == 8) && ld >= 0 && ld < nV &&
+									foldDefCnt[ld] == 1 && starts[ld] == sfPos &&
+									ends[ld] == sfPos + 1 && !skipVRegs[ld] {
+								match sfBlk.insts[sfI + 1] {
+									.BinOp(bd, bop, bl, br, bk) => {
+										let isF32L = match lk {
+											.F32 => true
+											_ => false
+										}
+										let isF32B = match bk {
+											.F32 => true
+											_ => false
+										}
+										let commOp = bop == "+" || bop == "*"
+										let memIsR = br == ld && bl != ld
+										let memIsL = commOp && bl == ld && br != ld
+										if ir.IrKindIsFloat(bk) && isF32L == isF32B &&
+												(memIsR || memIsL) &&
+												(bop == "+" || bop == "-" || bop == "*" || bop == "/") {
+											var deferToFma = false
+											if enableAutoFma && bop == "*" && sfI + 2 < sfNI &&
+													bd >= 0 && bd < nV && foldDefCnt[bd] == 1 {
+												let bEnd = ends[bd]
+												if bEnd == sfPos + 2 || bEnd == sfPos + 3 {
+													let checkI = if bEnd == sfPos + 2 { sfI + 2 } else { sfI + 3 }
+													if checkI < sfNI {
+														match sfBlk.insts[checkI] {
+															.BinOp(_, aop, al, ar, ak) => {
+																if ir.IrKindIsFloat(ak) &&
+																		(aop == "+" || aop == "-") &&
+																		(al == bd || ar == bd) {
+																	deferToFma = true
+																}
+															}
+															_ => {}
+														}
+													}
+												}
+											}
+											let otherV = if memIsR { bl } else { br }
+											if !deferToFma && isAllocFloat(otherV) {
+												skipFusedFloat[ld] = true
+												step = 2
+											}
+										}
+									}
+									_ => {}
+								}
+							}
+						}
+						_ => {}
+					}
+				}
+				sfI += step
+			}
+			sfBi += 1
+		}
+	}
+
 	// Build sorted intervals (by startPos) before backedge extension for early exit
 	let intervals: List[NatInterval] = []
 	vi = 0
 	for vi < nV {
-		if starts[vi] >= 0 && !skipVRegs[vi] {
+		if starts[vi] >= 0 && !skipVRegs[vi] && !skipFusedFloat[vi] {
 			let vr = fn.vregs[vi]
 			let isFlt = ir.IrKindIsFloat(vr.kind)
 			let isAg = match vr.kind {
@@ -1446,6 +1633,62 @@ pub fun PlanFunctionFrameAndRegsWithTls(
 		vi += 1
 	}
 
+	// Populate scalar float FMA coalescing hints (`prod = a * b; sum = prod +/- c` -> hint `sum` to dying operand
+	// `c`, `b`, or `a`) so linear scan allocates `dReg == cReg`/`bReg`/`aReg` for 0-copy VFMADD/VFNMADD chains.
+	var fbi = 0
+	for fbi < fn.blocks.Len() {
+		let fblk = fn.blocks[fbi]
+		let fPos0 = blockStartPos[fbi]
+		let fNI = fblk.insts.Len()
+		var fii = 0
+		for fii + 1 < fNI {
+			match fblk.insts[fii] {
+				.BinOp(prod, mop, a, b, pk) => {
+					if mop == "*" && ir.IrKindIsFloat(pk) && prod >= 0 && prod < nV && starts[prod] == fPos0 + fii {
+						let pEnd = ends[prod]
+						var sumOff = -1
+						if pEnd == fPos0 + fii + 1 {
+							sumOff = 1
+						} else if pEnd == fPos0 + fii + 2 && fii + 2 < fNI {
+							sumOff = 2
+						} else if pEnd == fPos0 + fii + 3 && fii + 3 < fNI {
+							sumOff = 3
+						}
+						if sumOff > 0 {
+							let sumPos = fPos0 + fii + sumOff
+							match fblk.insts[fii + sumOff] {
+								.BinOp(sumD, aop, l, r, ak) => {
+									if ir.IrKindIsFloat(ak) && (aop == "+" || aop == "-") &&
+											sumD >= 0 && sumD < nV && vCopyHint[sumD] < 0 &&
+											((l == prod && r != prod) || (r == prod && l != prod)) {
+										let cArg = if l == prod { r } else { l }
+										if cArg >= 0 && cArg < nV && cArg != sumD &&
+												ir.IrKindIsFloat(fn.vregs[cArg].kind) &&
+												ends[cArg] == sumPos {
+											vCopyHint[sumD] = cArg
+										} else if b >= 0 && b < nV && b != sumD &&
+												ir.IrKindIsFloat(fn.vregs[b].kind) &&
+												ends[b] == sumPos {
+											vCopyHint[sumD] = b
+										} else if a >= 0 && a < nV && a != sumD &&
+												ir.IrKindIsFloat(fn.vregs[a].kind) &&
+												ends[a] == sumPos {
+											vCopyHint[sumD] = a
+										}
+									}
+								}
+								_ => {}
+							}
+						}
+					}
+				}
+				_ => {}
+			}
+			fii += 1
+		}
+		fbi += 1
+	}
+
 	// First pass determines which callee-saved regs are used so prologue saves ONLY used ones
 	// Keep temporary cursor starting at 0, then shift spill offsets by saveBytes after register scan!
 	var spillCursor: I64 = 0
@@ -1505,11 +1748,12 @@ pub fun PlanFunctionFrameAndRegsWithTls(
 				(prog.layouts[lid].gcPtrOffsets.Len() > 0 || prog.layouts[lid].traceSym != "")
 			_ => false
 		}
-		let hasClobber = natcore.NatHasClobberInRange(clobbers, iv.startPos, iv.endPos)
+		let hasClobber = natcore.NatHasClobberInRange(clobbers, iv.startPos, iv.endPos - 1) ||
+			natcore.NatHasClobberInRange(multiClobbers, iv.startPos, iv.endPos)
 		if isGcVal && iv.endPos > iv.startPos && hasClobber {
 			gcLiveVRegs.Push(iv.vreg)
 		}
-		let crossesCallGc = isGcVal && (iv.isAgg || hasClobber)
+		let crossesCallGc = isGcVal && ((iv.isAgg && !canGprAgg[iv.vreg]) || hasClobber)
 		if !fn.isNoGC && fnCanGc && crossesCallGc {
 			let rawSz = if locs[iv.vreg].size > 8 {
 				locs[iv.vreg].size
@@ -1580,10 +1824,32 @@ pub fun PlanFunctionFrameAndRegsWithTls(
 				xmmCallerPool
 			}
 			var freeXmm = -1
+			var coalesceXmmIdx = -1
 			let xHintV = vCopyHint[iv.vreg]
 			if xHintV >= 0 && xHintV < nV && (locs[xHintV].isFloat || canXmmSimd[xHintV]) && locs[xHintV].reg >= 0 {
 				let hReg = locs[xHintV].reg
-				if (activeXmmMask & (1 << hReg)) == 0 {
+				var xHintAvail = (activeXmmMask & (1 << hReg)) == 0
+				if !xHintAvail {
+					// Exact XMM handoff: sole active occupant of hReg is xHintV itself dying at iv.startPos.
+					var ai = 0
+					var matchIdx = -1
+					var regCnt = 0
+					for ai < activeXmm.Len() {
+						let act = activeXmm[ai]
+						if act.physReg == hReg {
+							regCnt += 1
+							if act.vreg == xHintV && act.endPos == iv.startPos {
+								matchIdx = ai
+							}
+						}
+						ai += 1
+					}
+					if regCnt == 1 && matchIdx >= 0 {
+						xHintAvail = true
+						coalesceXmmIdx = matchIdx
+					}
+				}
+				if xHintAvail {
 					if !crossesCall {
 						for candidate in effXmmCallerPool {
 							if candidate == hReg {
@@ -1600,6 +1866,9 @@ pub fun PlanFunctionFrameAndRegsWithTls(
 							}
 						}
 					}
+				}
+				if freeXmm < 0 {
+					coalesceXmmIdx = -1
 				}
 			}
 			if freeXmm < 0 && !crossesCall {
@@ -1631,7 +1900,11 @@ pub fun PlanFunctionFrameAndRegsWithTls(
 				}
 				var updated = iv
 				updated.physReg = freeXmm
-				activeXmm.Push(updated)
+				if coalesceXmmIdx >= 0 {
+					activeXmm[coalesceXmmIdx] = updated
+				} else {
+					activeXmm.Push(updated)
+				}
 			} else {
 				var maxIdx = -1
 				var maxW = vUseWeight[iv.vreg]
