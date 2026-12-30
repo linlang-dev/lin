@@ -1,0 +1,1167 @@
+//! Optional Tier 1 Networking PAL backend for `std.net` on `*-custom` targets (`-P pal_net=true`).
+//!
+//! Strictly uses ONLY the 10 optional `lin_pal_net_*` C ABI hooks declared in `runtime/pal/lin_pal.h`
+//! (`open`, `bind_listen`, `accept`, `connect`, `recv`, `send`, `setopt`, `getaddr`, `close`, `poll`).
+//! Works single-threaded without `pal_threads` or `pal_fs`; when `BuildTarget.HAS_FS` is also enabled,
+//! `TcpStream.SendFile` reuses `lin_pal_fs_{open,read,close}` with zero extra C symbols.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.OS == .Custom)
+
+import core.ffi { CChar; CInt; CSize; CVoid }
+import core.mem
+import std.io
+import std.time
+
+const PAL_AF_UNSPEC: U8 = 0u8
+const PAL_AF_INET: U8 = 4u8
+const PAL_AF_INET6: U8 = 6u8
+
+const PAL_NET_TCP: U32 = 0x01u32
+const PAL_NET_UDP: U32 = 0x02u32
+const PAL_NET_IPV4: U32 = 0x04u32
+const PAL_NET_IPV6: U32 = 0x08u32
+
+const PAL_SOCKOPT_NODELAY: U32 = 1u32
+const PAL_SOCKOPT_KEEPALIVE: U32 = 2u32
+const PAL_SOCKOPT_REUSEADDR: U32 = 3u32
+const PAL_SOCKOPT_V6ONLY: U32 = 4u32
+const PAL_SOCKOPT_SHUTDOWN_READ: U32 = 5u32
+const PAL_SOCKOPT_SHUTDOWN_WRITE: U32 = 6u32
+const PAL_SOCKOPT_SHUTDOWN_BOTH: U32 = 7u32
+
+const PAL_POLL_IN: U32 = 0x01u32
+const PAL_POLL_OUT: U32 = 0x02u32
+const PAL_POLL_ERR: U32 = 0x04u32
+const PAL_POLL_HUP: U32 = 0x08u32
+
+const PAL_ERR_NOT_FOUND: I64 = -1
+const PAL_ERR_PERM: I64 = -2
+const PAL_ERR_EXISTS: I64 = -3
+const PAL_ERR_IS_DIR: I64 = -4
+const PAL_ERR_NOT_DIR: I64 = -5
+const PAL_ERR_NOT_EMPTY: I64 = -6
+const PAL_ERR_INVALID: I64 = -7
+const PAL_ERR_INTR: I64 = -8
+const PAL_ERR_OTHER: I64 = -9
+const PAL_ERR_PIPE: I64 = -10
+const PAL_ERR_UNSUPPORTED: I64 = -11
+const PAL_ERR_TIMED_OUT: I64 = -12
+const PAL_ERR_WOULD_BLOCK: I64 = -13
+const PAL_ERR_CONN_RESET: I64 = -14
+const PAL_ERR_CONN_REFUSED: I64 = -15
+const PAL_ERR_ADDR_IN_USE: I64 = -16
+
+const PAL_WRITEV_COALESCE_CAP: I64 = 4096
+
+@ReprC
+struct PalNetAddr {
+	pub family: U8
+	pub pad: U8
+	pub portBe: U16
+	pub ip: Array[U8, 16]
+}
+
+@ReprC
+struct PalNetPollItem {
+	pub sock: I64
+	pub events: U32
+	pub revents: U32
+}
+
+@Extern("lin_pal_net_open")
+unsafe fun PalCustomNetOpen(protoFlags: U32) -> I64
+
+@Extern("lin_pal_net_bind_listen")
+unsafe fun PalCustomNetBindListen(sock: I64, addr: *PalNetAddr, backlog: CInt) -> CInt
+
+@Extern("lin_pal_net_accept")
+unsafe fun PalCustomNetAccept(listener: I64, outPeer: ?*PalNetAddr, timeoutNs: I64) -> I64
+
+@Extern("lin_pal_net_connect")
+unsafe fun PalCustomNetConnect(sock: I64, addr: *PalNetAddr, timeoutNs: I64) -> CInt
+
+@Extern("lin_pal_net_recv")
+unsafe fun PalCustomNetRecv(sock: I64, dst: *U8, cap: CSize, outFrom: ?*PalNetAddr, timeoutNs: I64) -> I64
+
+@Extern("lin_pal_net_send")
+unsafe fun PalCustomNetSend(sock: I64, src: *U8, len: CSize, to: ?*PalNetAddr, timeoutNs: I64) -> I64
+
+@Extern("lin_pal_net_setopt")
+unsafe fun PalCustomNetSetopt(sock: I64, opt: U32, val: I64) -> CInt
+
+@Extern("lin_pal_net_getaddr")
+unsafe fun PalCustomNetGetaddr(sock: I64, peer: CInt, outAddr: *PalNetAddr) -> CInt
+
+@Extern("lin_pal_net_close")
+unsafe fun PalCustomNetClose(sock: I64) -> CInt
+
+@Extern("lin_pal_net_poll")
+unsafe fun PalCustomNetPoll(items: *PalNetPollItem, count: CSize, timeoutNs: I64) -> CInt
+
+fun PalNetAddrZero() -> PalNetAddr {
+	PalNetAddr{
+		family: PAL_AF_UNSPEC
+		pad: 0u8
+		portBe: 0u16
+		ip: Array[U8, 16].Zero()
+	}
+}
+
+fun PalNetErrToNetRc(rc: I64) -> I64 {
+	if rc == PAL_ERR_TIMED_OUT {
+		return -2
+	}
+	if rc == PAL_ERR_CONN_RESET {
+		return -3
+	}
+	if rc == PAL_ERR_CONN_REFUSED {
+		return -4
+	}
+	if rc == PAL_ERR_PIPE {
+		return -5
+	}
+	if rc == PAL_ERR_INTR {
+		return -6
+	}
+	if rc == PAL_ERR_PERM {
+		return -7
+	}
+	if rc == PAL_ERR_ADDR_IN_USE {
+		return -8
+	}
+	if rc == PAL_ERR_INVALID || rc == PAL_ERR_NOT_DIR || rc == PAL_ERR_NOT_EMPTY {
+		return -9
+	}
+	if rc == PAL_ERR_NOT_FOUND {
+		return -10
+	}
+	if rc == PAL_ERR_UNSUPPORTED {
+		return -11
+	}
+	if rc == PAL_ERR_IS_DIR {
+		return -12
+	}
+	-1
+}
+
+fun SockAddrStorageToPal(sa: *SockAddrStorage, out: *PalNetAddr) -> Bool {
+	unsafe {
+		*out = PalNetAddrZero()
+		let b = sa as *U8
+		let family = (b[0] as I64) | ((b[1] as I64) << 8)
+		let p = out as *U8
+		// Both SockAddrStorage and PalNetAddr store network-byte-order port at offsets [2, 3].
+		p[2] = b[2]
+		p[3] = b[3]
+		if family == 2 {
+			out.family = PAL_AF_INET
+			out.ip[0] = b[4]
+			out.ip[1] = b[5]
+			out.ip[2] = b[6]
+			out.ip[3] = b[7]
+			return true
+		}
+		if family == 6 {
+			out.family = PAL_AF_INET6
+			var i: I64 = 0
+			for i < 16 {
+				out.ip[i] = b[8 + i]
+				i += 1
+			}
+			return true
+		}
+		false
+	}
+}
+
+fun PalAddrToSockAddrStorage(pa: *PalNetAddr, outSa: *SockAddrStorage) -> Bool {
+	unsafe {
+		let p64 = outSa as *U64
+		p64[0] = 0u64
+		p64[1] = 0u64
+		p64[2] = 0u64
+		p64[3] = 0u64
+		let b = outSa as *U8
+		let p = pa as *U8
+		if pa.family == PAL_AF_INET {
+			b[0] = 2u8
+			b[1] = 0u8
+			b[2] = p[2]
+			b[3] = p[3]
+			b[4] = pa.ip[0]
+			b[5] = pa.ip[1]
+			b[6] = pa.ip[2]
+			b[7] = pa.ip[3]
+			return true
+		}
+		if pa.family == PAL_AF_INET6 {
+			b[0] = 6u8
+			b[1] = 0u8
+			b[2] = p[2]
+			b[3] = p[3]
+			var i: I64 = 0
+			for i < 16 {
+				b[8 + i] = pa.ip[i]
+				i += 1
+			}
+			return true
+		}
+		false
+	}
+}
+
+fun PalAddrToSocketAddr(pa: *PalNetAddr) -> ?SocketAddr {
+	unsafe {
+		let p = pa as *U8
+		let port = (((p[2] as I64) << 8) | (p[3] as I64)) as U16
+		if pa.family == PAL_AF_INET {
+			var octs = Array[U8, 4].Zero()
+			octs[0] = pa.ip[0]
+			octs[1] = pa.ip[1]
+			octs[2] = pa.ip[2]
+			octs[3] = pa.ip[3]
+			return .Some(SocketAddr{ ip: IpAddr.V4(octs); port: port })
+		}
+		if pa.family == PAL_AF_INET6 {
+			var bytes = Array[U8, 16].Zero()
+			var i: I64 = 0
+			for i < 16 {
+				bytes[i] = pa.ip[i]
+				i += 1
+			}
+			return .Some(SocketAddr{ ip: IpAddr.V6(bytes); port: port })
+		}
+		.None
+	}
+}
+
+fun PalNetWaitReady(h: I64, wantWrite: Bool, timeoutNs: I64) -> I64 {
+	var item = PalNetPollItem{
+		sock: h
+		events: if wantWrite { PAL_POLL_OUT } else { PAL_POLL_IN }
+		revents: 0u32
+	}
+	let pollTimeout = if timeoutNs <= 0 { -1 } else { timeoutNs }
+	let rc = unsafe PalCustomNetPoll(&item, 1 as CSize, pollTimeout) as I64
+	if rc == 0 {
+		return -2
+	}
+	if rc < 0 {
+		if rc == PAL_ERR_INTR {
+			return 0
+		}
+		return PalNetErrToNetRc(rc)
+	}
+	0
+}
+
+fun RawAfInet6() -> I64 {
+	6
+}
+
+fun RawHasSockAddrLen() -> Bool {
+	false
+}
+
+fun EnsureNetInit() -> Bool {
+	true
+}
+
+fun RawTcpSocket(isV6: Bool) -> I64 {
+	let flags = PAL_NET_TCP | (if isV6 { PAL_NET_IPV6 } else { PAL_NET_IPV4 })
+	let h = unsafe PalCustomNetOpen(flags)
+	if h < 0 { -1 } else { h }
+}
+
+fun RawUdpSocket(isV6: Bool) -> I64 {
+	let flags = PAL_NET_UDP | (if isV6 { PAL_NET_IPV6 } else { PAL_NET_IPV4 })
+	let h = unsafe PalCustomNetOpen(flags)
+	if h < 0 { -1 } else { h }
+}
+
+fun RawSetReuseAddr(h: I64, enabled: Bool) -> Bool {
+	if h < 0 {
+		return false
+	}
+	unsafe PalCustomNetSetopt(h, PAL_SOCKOPT_REUSEADDR, if enabled { 1 } else { 0 }) == 0 as CInt
+}
+
+fun RawSetV6Only(h: I64, enabled: Bool) -> Bool {
+	if h < 0 {
+		return false
+	}
+	unsafe PalCustomNetSetopt(h, PAL_SOCKOPT_V6ONLY, if enabled { 1 } else { 0 }) == 0 as CInt
+}
+
+fun RawSetNoDelay(h: I64, enabled: Bool) -> Bool {
+	if h < 0 {
+		return false
+	}
+	unsafe PalCustomNetSetopt(h, PAL_SOCKOPT_NODELAY, if enabled { 1 } else { 0 }) == 0 as CInt
+}
+
+fun RawSetKeepAlive(h: I64, enabled: Bool) -> Bool {
+	if h < 0 {
+		return false
+	}
+	unsafe PalCustomNetSetopt(h, PAL_SOCKOPT_KEEPALIVE, if enabled { 1 } else { 0 }) == 0 as CInt
+}
+
+fun RawBind(h: I64, addr: *CVoid, len: I64) -> I64 {
+	_ = len
+	var pa = PalNetAddrZero()
+	if !SockAddrStorageToPal(unsafe addr as *SockAddrStorage, unsafe &pa) {
+		return -9
+	}
+	let rc = unsafe PalCustomNetBindListen(h, &pa, -1 as CInt) as I64
+	if rc < 0 {
+		return PalNetErrToNetRc(rc)
+	}
+	0
+}
+
+fun RawListen(h: I64, backlog: I64) -> I64 {
+	_ = h
+	_ = backlog
+	-11
+}
+
+fun RawBindAndListen(h: I64, addr: *CVoid, len: I64, backlog: I64) -> I64 {
+	_ = len
+	var pa = PalNetAddrZero()
+	if !SockAddrStorageToPal(unsafe addr as *SockAddrStorage, unsafe &pa) {
+		return -9
+	}
+	let bl = if backlog <= 0 {
+		128
+	} else if backlog > NET_I32_MAX {
+		NET_I32_MAX
+	} else {
+		backlog
+	}
+	let rc = unsafe PalCustomNetBindListen(h, &pa, bl as CInt) as I64
+	if rc < 0 {
+		return PalNetErrToNetRc(rc)
+	}
+	0
+}
+
+fun RawOpenStreamPoll(h: I64) -> ?*CVoid {
+	if h < 0 {
+		return .None
+	}
+	.Some(unsafe 1 as I64 as *CVoid)
+}
+
+fun RawOpenUdpPoll(h: I64) -> ?*CVoid {
+	if h < 0 {
+		return .None
+	}
+	.Some(unsafe 1 as I64 as *CVoid)
+}
+
+fun RawOpenListenerPoll(h: I64) -> ?*CVoid {
+	if h < 0 {
+		return .None
+	}
+	.Some(unsafe 1 as I64 as *CVoid)
+}
+
+fun RawClosePoll(pd: ?*CVoid) {
+	_ = pd
+}
+
+fun RawUnblockSocket(h: I64, pd: ?*CVoid) {
+	_ = h
+	_ = pd
+}
+
+fun RawAccept(h: I64, pd: ?*CVoid, isV6: Bool) -> I64 {
+	_ = pd
+	_ = isV6
+	for true {
+		let c = unsafe PalCustomNetAccept(h, .None, 0)
+		if c >= 0 {
+			return c
+		}
+		if c == PAL_ERR_INTR {
+			continue
+		}
+		if c == PAL_ERR_WOULD_BLOCK {
+			let wr = PalNetWaitReady(h, false, 0)
+			if wr < 0 {
+				return wr
+			}
+			continue
+		}
+		return PalNetErrToNetRc(c)
+	}
+	-1
+}
+
+fun RawConnectBlocking(h: I64, addr: *CVoid, len: I64) -> I64 {
+	_ = len
+	var pa = PalNetAddrZero()
+	if !SockAddrStorageToPal(unsafe addr as *SockAddrStorage, unsafe &pa) {
+		return -9
+	}
+	for true {
+		let rc = unsafe PalCustomNetConnect(h, &pa, 0) as I64
+		if rc == 0 {
+			return 0
+		}
+		if rc == PAL_ERR_INTR {
+			continue
+		}
+		if rc == PAL_ERR_WOULD_BLOCK {
+			let wr = PalNetWaitReady(h, true, 0)
+			if wr < 0 {
+				return wr
+			}
+			continue
+		}
+		return PalNetErrToNetRc(rc)
+	}
+	-1
+}
+
+fun RawConnectTcp(h: I64, addr: *CVoid, len: I64, timeout: time.Duration, outPd: *?*CVoid) -> I64 {
+	_ = len
+	var pa = PalNetAddrZero()
+	if !SockAddrStorageToPal(unsafe addr as *SockAddrStorage, unsafe &pa) {
+		return -9
+	}
+	let timeoutNs = DurationToTimeoutNs(timeout)
+	let startNs = if timeoutNs > 0 { time.NowNanos() } else { 0 }
+	for true {
+		var remNs: I64 = 0
+		if timeoutNs > 0 {
+			let elapsed = time.NowNanos() - startNs
+			if elapsed >= timeoutNs {
+				return -2
+			}
+			remNs = timeoutNs - elapsed
+		}
+		let rc = unsafe PalCustomNetConnect(h, &pa, remNs) as I64
+		if rc == 0 {
+			unsafe {
+				*outPd = RawOpenStreamPoll(h)
+			}
+			return 0
+		}
+		if rc == PAL_ERR_INTR {
+			continue
+		}
+		if rc == PAL_ERR_WOULD_BLOCK {
+			let wr = PalNetWaitReady(h, true, remNs)
+			if wr < 0 {
+				return wr
+			}
+			continue
+		}
+		return PalNetErrToNetRc(rc)
+	}
+	-1
+}
+
+fun RawShutdown(h: I64, how: ShutdownHow) -> I64 {
+	let opt = match how {
+		.Read => PAL_SOCKOPT_SHUTDOWN_READ
+		.Write => PAL_SOCKOPT_SHUTDOWN_WRITE
+		.Both => PAL_SOCKOPT_SHUTDOWN_BOTH
+	}
+	let rc = unsafe PalCustomNetSetopt(h, opt, 0) as I64
+	if rc < 0 {
+		return PalNetErrToNetRc(rc)
+	}
+	0
+}
+
+fun RawSend(h: I64, pd: ?*CVoid, buf: *U8, len: I64, timeoutNs: I64) -> I64 {
+	_ = pd
+	if len < 0 {
+		return -9
+	}
+	var dummy: U8 = 0u8
+	let src = if len == 0 { unsafe &dummy } else { buf }
+	let startNs = if timeoutNs > 0 { time.NowNanos() } else { 0 }
+	for true {
+		var remNs: I64 = 0
+		if timeoutNs > 0 {
+			let elapsed = time.NowNanos() - startNs
+			if elapsed >= timeoutNs {
+				return -2
+			}
+			remNs = timeoutNs - elapsed
+		}
+		let r = unsafe PalCustomNetSend(h, src, len as CSize, .None, remNs)
+		if r >= 0 {
+			return r
+		}
+		if r == PAL_ERR_INTR {
+			continue
+		}
+		if r == PAL_ERR_WOULD_BLOCK {
+			let wr = PalNetWaitReady(h, true, remNs)
+			if wr < 0 {
+				return wr
+			}
+			continue
+		}
+		return PalNetErrToNetRc(r)
+	}
+	-1
+}
+
+fun RawRecv(h: I64, pd: ?*CVoid, buf: *U8, len: I64, timeoutNs: I64) -> I64 {
+	_ = pd
+	if len < 0 {
+		return -9
+	}
+	var dummy: U8 = 0u8
+	let dst = if len == 0 { unsafe &dummy } else { buf }
+	let startNs = if timeoutNs > 0 { time.NowNanos() } else { 0 }
+	for true {
+		var remNs: I64 = 0
+		if timeoutNs > 0 {
+			let elapsed = time.NowNanos() - startNs
+			if elapsed >= timeoutNs {
+				return -2
+			}
+			remNs = timeoutNs - elapsed
+		}
+		let r = unsafe PalCustomNetRecv(h, dst, len as CSize, .None, remNs)
+		if r >= 0 {
+			return r
+		}
+		if r == PAL_ERR_INTR {
+			continue
+		}
+		if r == PAL_ERR_WOULD_BLOCK {
+			let wr = PalNetWaitReady(h, false, remNs)
+			if wr < 0 {
+				return wr
+			}
+			continue
+		}
+		return PalNetErrToNetRc(r)
+	}
+	-1
+}
+
+fun RawUdpSend(h: I64, pd: ?*CVoid, buf: *U8, len: I64, timeoutNs: I64) -> I64 {
+	RawSend(h, pd, buf, len, timeoutNs)
+}
+
+fun RawUdpRecv(h: I64, pd: ?*CVoid, buf: *U8, len: I64, timeoutNs: I64) -> I64 {
+	RawRecv(h, pd, buf, len, timeoutNs)
+}
+
+fun RawUdpSendTo(h: I64, pd: ?*CVoid, buf: *U8, len: I64, addr: *CVoid, addrLen: I64, timeoutNs: I64) -> I64 {
+	_ = pd
+	_ = addrLen
+	if len < 0 {
+		return -9
+	}
+	var pa = PalNetAddrZero()
+	if !SockAddrStorageToPal(unsafe addr as *SockAddrStorage, unsafe &pa) {
+		return -9
+	}
+	var dummy: U8 = 0u8
+	let src = if len == 0 { unsafe &dummy } else { buf }
+	let startNs = if timeoutNs > 0 { time.NowNanos() } else { 0 }
+	for true {
+		var remNs: I64 = 0
+		if timeoutNs > 0 {
+			let elapsed = time.NowNanos() - startNs
+			if elapsed >= timeoutNs {
+				return -2
+			}
+			remNs = timeoutNs - elapsed
+		}
+		let r = unsafe PalCustomNetSend(h, src, len as CSize, .Some(&pa), remNs)
+		if r >= 0 {
+			return r
+		}
+		if r == PAL_ERR_INTR {
+			continue
+		}
+		if r == PAL_ERR_WOULD_BLOCK {
+			let wr = PalNetWaitReady(h, true, remNs)
+			if wr < 0 {
+				return wr
+			}
+			continue
+		}
+		return PalNetErrToNetRc(r)
+	}
+	-1
+}
+
+fun RawUdpRecvFrom(h: I64, pd: ?*CVoid, buf: *U8, len: I64, outSa: *SockAddrStorage, timeoutNs: I64) -> I64 {
+	_ = pd
+	if len < 0 {
+		return -9
+	}
+	var dummy: U8 = 0u8
+	let dst = if len == 0 { unsafe &dummy } else { buf }
+	var fromPa = PalNetAddrZero()
+	let startNs = if timeoutNs > 0 { time.NowNanos() } else { 0 }
+	for true {
+		var remNs: I64 = 0
+		if timeoutNs > 0 {
+			let elapsed = time.NowNanos() - startNs
+			if elapsed >= timeoutNs {
+				return -2
+			}
+			remNs = timeoutNs - elapsed
+		}
+		let r = unsafe PalCustomNetRecv(h, dst, len as CSize, .Some(&fromPa), remNs)
+		if r >= 0 {
+			_ = PalAddrToSockAddrStorage(unsafe &fromPa, outSa)
+			return r
+		}
+		if r == PAL_ERR_INTR {
+			continue
+		}
+		if r == PAL_ERR_WOULD_BLOCK {
+			let wr = PalNetWaitReady(h, false, remNs)
+			if wr < 0 {
+				return wr
+			}
+			continue
+		}
+		return PalNetErrToNetRc(r)
+	}
+	-1
+}
+
+fun RawUdpSupportsBatchSyscall() -> Bool {
+	false
+}
+
+fun RawUdpSetGsoSegmentSize(h: I64, segSize: I64) -> I64 {
+	_ = h
+	_ = segSize
+	-11
+}
+
+fun RawUdpGetGsoSegmentSize(h: I64) -> I64 {
+	_ = h
+	-11
+}
+
+fun RawUdpSetGro(h: I64, enabled: Bool) -> I64 {
+	_ = h
+	_ = enabled
+	-11
+}
+
+fun RawUdpGetGro(h: I64) -> I64 {
+	_ = h
+	-11
+}
+
+fun RawUdpSendBatch(h: I64, pd: ?*CVoid, ptrs: **U8, lens: *I64, count: I64, timeoutNs: I64) -> I64 {
+	if count <= 0 {
+		return 0
+	}
+	var dummy: U8 = 0u8
+	var sent: I64 = 0
+	for sent < count {
+		let n = unsafe lens[sent]
+		if n < 0 {
+			return if sent > 0 { sent } else { -9 }
+		}
+		let ptr = if n == 0 {
+			unsafe &dummy
+		} else {
+			unsafe ptrs[sent]
+		}
+		if sent == 0 {
+			let r = RawUdpSend(h, pd, ptr, n, timeoutNs)
+			if r < 0 {
+				return r
+			}
+		} else {
+			let r = unsafe PalCustomNetSend(h, ptr, n as CSize, .None, -1)
+			if r < 0 {
+				break
+			}
+		}
+		sent += 1
+	}
+	sent
+}
+
+fun RawUdpSendToBatch(
+	h: I64,
+	pd: ?*CVoid,
+	ptrs: **U8,
+	lens: *I64,
+	addrs: *SockAddrStorage,
+	addrLens: *I64,
+	count: I64,
+	timeoutNs: I64,
+) -> I64 {
+	if count <= 0 {
+		return 0
+	}
+	var dummy: U8 = 0u8
+	var sent: I64 = 0
+	for sent < count {
+		let n = unsafe lens[sent]
+		if n < 0 {
+			return if sent > 0 { sent } else { -9 }
+		}
+		let ptr = if n == 0 {
+			unsafe &dummy
+		} else {
+			unsafe ptrs[sent]
+		}
+		let aPtr = unsafe (addrs + sent)
+		let aLen = unsafe addrLens[sent]
+		if sent == 0 {
+			let r = RawUdpSendTo(h, pd, ptr, n, aPtr as *CVoid, aLen, timeoutNs)
+			if r < 0 {
+				return r
+			}
+		} else {
+			var pa = PalNetAddrZero()
+			if !SockAddrStorageToPal(aPtr, unsafe &pa) {
+				break
+			}
+			let r = unsafe PalCustomNetSend(h, ptr, n as CSize, .Some(&pa), -1)
+			if r < 0 {
+				break
+			}
+		}
+		sent += 1
+	}
+	sent
+}
+
+fun RawUdpRecvBatch(
+	h: I64,
+	pd: ?*CVoid,
+	ptrs: **U8,
+	caps: *I64,
+	outLens: *I64,
+	count: I64,
+	timeoutNs: I64,
+	waitFirst: Bool,
+) -> I64 {
+	if count <= 0 {
+		return 0
+	}
+	var dummy: U8 = 0u8
+	var recvd: I64 = 0
+	for recvd < count {
+		let cap = unsafe caps[recvd]
+		if cap < 0 {
+			return if recvd > 0 { recvd } else { -9 }
+		}
+		let ptr = if cap == 0 {
+			unsafe &dummy
+		} else {
+			unsafe ptrs[recvd]
+		}
+		if recvd == 0 && waitFirst {
+			let r = RawUdpRecv(h, pd, ptr, cap, timeoutNs)
+			if r < 0 {
+				return r
+			}
+			unsafe {
+				outLens[0] = r
+			}
+		} else {
+			let r = unsafe PalCustomNetRecv(h, ptr, cap as CSize, .None, -1)
+			if r < 0 {
+				if recvd == 0 && r != PAL_ERR_WOULD_BLOCK {
+					return PalNetErrToNetRc(r)
+				}
+				break
+			}
+			unsafe {
+				outLens[recvd] = r
+			}
+		}
+		recvd += 1
+	}
+	recvd
+}
+
+fun RawUdpRecvFromBatch(
+	h: I64,
+	pd: ?*CVoid,
+	ptrs: **U8,
+	caps: *I64,
+	outLens: *I64,
+	outSas: *SockAddrStorage,
+	count: I64,
+	timeoutNs: I64,
+	waitFirst: Bool,
+) -> I64 {
+	if count <= 0 {
+		return 0
+	}
+	var dummy: U8 = 0u8
+	var recvd: I64 = 0
+	for recvd < count {
+		let cap = unsafe caps[recvd]
+		if cap < 0 {
+			return if recvd > 0 { recvd } else { -9 }
+		}
+		let ptr = if cap == 0 {
+			unsafe &dummy
+		} else {
+			unsafe ptrs[recvd]
+		}
+		let saPtr = unsafe (outSas + recvd)
+		if recvd == 0 && waitFirst {
+			let r = RawUdpRecvFrom(h, pd, ptr, cap, saPtr, timeoutNs)
+			if r < 0 {
+				return r
+			}
+			unsafe {
+				outLens[0] = r
+			}
+		} else {
+			var fromPa = PalNetAddrZero()
+			let r = unsafe PalCustomNetRecv(h, ptr, cap as CSize, .Some(&fromPa), -1)
+			if r < 0 {
+				if recvd == 0 && r != PAL_ERR_WOULD_BLOCK {
+					return PalNetErrToNetRc(r)
+				}
+				break
+			}
+			_ = PalAddrToSockAddrStorage(unsafe &fromPa, saPtr)
+			unsafe {
+				outLens[recvd] = r
+			}
+		}
+		recvd += 1
+	}
+	recvd
+}
+
+fun RawTcpWriteVectored(
+	h: I64,
+	pd: ?*CVoid,
+	bufs: Slice[Slice[U8]],
+	startIdx: I64,
+	firstOff: I64,
+	timeoutNs: I64,
+) -> I64 {
+	let nBufs = bufs.Len()
+	if startIdx < 0 || startIdx >= nBufs {
+		return 0
+	}
+	var scan = startIdx
+	var curOff = firstOff
+	for scan < nBufs && bufs[scan].Len() <= curOff {
+		curOff = 0
+		scan += 1
+	}
+	if scan >= nBufs {
+		return 0
+	}
+	let firstSlice = bufs[scan]
+	let firstAvail = firstSlice.Len() - curOff
+	// Fast path: large first chunk or single remaining slice -> zero-copy send directly.
+	var nextScan = scan + 1
+	for nextScan < nBufs && bufs[nextScan].Len() == 0 {
+		nextScan += 1
+	}
+	if nextScan >= nBufs || firstAvail >= PAL_WRITEV_COALESCE_CAP {
+		return fixed (firstSlice) {
+			RawSend(h, pd, unsafe (firstSlice.AsPtr() + curOff), firstAvail, timeoutNs)
+		}
+	}
+	// Coalesce consecutive small slices into a 4 KiB stack buffer (zero heap alloc, 1 PAL call).
+	var coal: Array[U8, 4096] = Array.Zero()
+	var filled: I64 = 0
+	var s = scan
+	var off = curOff
+	for s < nBufs && filled < PAL_WRITEV_COALESCE_CAP {
+		let cur = bufs[s]
+		let slen = cur.Len()
+		if slen > off {
+			let avail = slen - off
+			let room = PAL_WRITEV_COALESCE_CAP - filled
+			if avail > room {
+				if filled == 0 {
+					return fixed (cur) {
+						RawSend(h, pd, unsafe (cur.AsPtr() + off), avail, timeoutNs)
+					}
+				}
+				break
+			}
+			fixed (cur) {
+				unsafe mem.Copy(coal.AsPtr() + filled, cur.AsPtr() + off, avail)
+			}
+			filled += avail
+		}
+		off = 0
+		s += 1
+	}
+	if filled == 0 {
+		return 0
+	}
+	RawSend(h, pd, unsafe coal.AsPtr(), filled, timeoutNs)
+}
+
+fun RawTcpSplice(
+	srcFd: I64,
+	srcPd: ?*CVoid,
+	srcReadTimeoutNs: I64,
+	dstFd: I64,
+	dstPd: ?*CVoid,
+	dstWriteTimeoutNs: I64,
+	maxBytes: I64,
+) -> I64 {
+	if maxBytes == 0 {
+		return 0
+	}
+	let buf = AcquireSpliceBuf()
+	defer {
+		ReleaseSpliceBuf(buf)
+	}
+	var totalCopied: I64 = 0
+	for maxBytes < 0 || totalCopied < maxBytes {
+		let want = if maxBytes < 0 {
+			65536
+		} else {
+			let rem = maxBytes - totalCopied
+			if rem > 65536 { 65536 } else { rem }
+		}
+		let got = fixed (buf) {
+			RawRecv(srcFd, srcPd, unsafe buf.AsPtr(), want, srcReadTimeoutNs)
+		}
+		if got < 0 {
+			return got
+		}
+		if got == 0 {
+			break
+		}
+		var off: I64 = 0
+		for off < got {
+			let sent = fixed (buf) {
+				RawSend(dstFd, dstPd, unsafe (buf.AsPtr() + off), got - off, dstWriteTimeoutNs)
+			}
+			if sent < 0 {
+				return sent
+			}
+			if sent == 0 {
+				return -5
+			}
+			off += sent
+			totalCopied += sent
+		}
+	}
+	totalCopied
+}
+
+@When(BuildTarget.HAS_FS) {
+	@Extern("lin_pal_fs_open")
+	unsafe fun PalCustomNetFsOpen(path: *U8, pathLen: CSize, flags: U32) -> I64
+
+	@Extern("lin_pal_fs_read")
+	unsafe fun PalCustomNetFsRead(handle: I64, dst: *U8, cap: CSize) -> I64
+
+	@Extern("lin_pal_fs_close")
+	unsafe fun PalCustomNetFsClose(handle: I64) -> CInt
+
+	fun RawTcpSendFile(h: I64, pd: ?*CVoid, pathCstr: *CChar, offset: I64, count: I64, timeoutNs: I64) -> I64 {
+		if offset < 0 {
+			return -9
+		}
+		let p = unsafe pathCstr as *U8
+		var pathLen: I64 = 0
+		unsafe {
+			for p[pathLen] != 0u8 {
+				pathLen += 1
+			}
+		}
+		if pathLen == 0 {
+			return -9
+		}
+		let fileHandle = unsafe PalCustomNetFsOpen(p, pathLen as CSize, 0x01u32)
+		if fileHandle < 0 {
+			return PalNetErrToNetRc(fileHandle)
+		}
+		defer {
+			_ = unsafe PalCustomNetFsClose(fileHandle)
+		}
+		if count == 0 {
+			return 0
+		}
+		let buf = AcquireSpliceBuf()
+		defer {
+			ReleaseSpliceBuf(buf)
+		}
+		var skipRem = offset
+		for skipRem > 0 {
+			let chunk = if skipRem > 65536 { 65536 } else { skipRem }
+			let r = fixed (buf) {
+				unsafe PalCustomNetFsRead(fileHandle, buf.AsPtr(), chunk as CSize)
+			}
+			if r < 0 {
+				if r == PAL_ERR_INTR {
+					continue
+				}
+				return PalNetErrToNetRc(r)
+			}
+			if r == 0 {
+				return 0
+			}
+			skipRem -= r
+		}
+		var sentTotal: I64 = 0
+		let startNs = if timeoutNs > 0 { time.NowNanos() } else { 0 }
+		for count < 0 || sentTotal < count {
+			let want = if count < 0 {
+				65536
+			} else {
+				let rem = count - sentTotal
+				if rem > 65536 { 65536 } else { rem }
+			}
+			let got = fixed (buf) {
+				unsafe PalCustomNetFsRead(fileHandle, buf.AsPtr(), want as CSize)
+			}
+			if got < 0 {
+				if got == PAL_ERR_INTR {
+					continue
+				}
+				return PalNetErrToNetRc(got)
+			}
+			if got == 0 {
+				break
+			}
+			var off: I64 = 0
+			for off < got {
+				var remNs: I64 = 0
+				if timeoutNs > 0 {
+					let elapsed = time.NowNanos() - startNs
+					if elapsed >= timeoutNs {
+						return -2
+					}
+					remNs = timeoutNs - elapsed
+				}
+				let sent = fixed (buf) {
+					RawSend(h, pd, unsafe (buf.AsPtr() + off), got - off, remNs)
+				}
+				if sent < 0 {
+					return sent
+				}
+				if sent == 0 {
+					return -5
+				}
+				off += sent
+				sentTotal += sent
+			}
+		}
+		sentTotal
+	}
+}
+
+@When(!BuildTarget.HAS_FS) {
+	fun RawTcpSendFile(h: I64, pd: ?*CVoid, pathCstr: *CChar, offset: I64, count: I64, timeoutNs: I64) -> I64 {
+		_ = h
+		_ = pd
+		_ = pathCstr
+		_ = offset
+		_ = count
+		_ = timeoutNs
+		-11
+	}
+}
+
+fun RawClose(h: I64) {
+	if h >= 0 {
+		_ = unsafe PalCustomNetClose(h)
+	}
+}
+
+fun RawUnixSocket() -> I64 {
+	-1
+}
+
+fun RawAcceptUnix(h: I64, pd: ?*CVoid) -> I64 {
+	_ = h
+	_ = pd
+	-11
+}
+
+fun RawConnectUnix(h: I64, addr: *CVoid, len: I64, timeout: time.Duration, outPd: *?*CVoid) -> I64 {
+	_ = h
+	_ = addr
+	_ = len
+	_ = timeout
+	_ = outPd
+	-11
+}
+
+fun RawUnixLocalAddr(h: I64) -> ?String {
+	_ = h
+	.None
+}
+
+fun RawUnixPeerAddr(h: I64) -> ?String {
+	_ = h
+	.None
+}
+
+fun RawLocalAddr(h: I64) -> ?SocketAddr {
+	var pa = PalNetAddrZero()
+	if unsafe PalCustomNetGetaddr(h, 0 as CInt, &pa) != 0 as CInt {
+		return .None
+	}
+	PalAddrToSocketAddr(unsafe &pa)
+}
+
+fun RawPeerAddr(h: I64) -> ?SocketAddr {
+	var pa = PalNetAddrZero()
+	if unsafe PalCustomNetGetaddr(h, 1 as CInt, &pa) != 0 as CInt {
+		return .None
+	}
+	PalAddrToSocketAddr(unsafe &pa)
+}
+
+/// Platform-native custom PAL socket handle (`int64_t`).
+pub alias RawHandle = I64
+
+/// Sentinel returned by `AsRawHandle` when a socket has been closed or is closing.
+pub const INVALID_RAW_HANDLE: RawHandle = -1
+
+fun SocketInnerRawHandle(inner: ^SocketInner) -> RawHandle {
+	if IsSocketClosed(inner) {
+		return INVALID_RAW_HANDLE
+	}
+	let fd = inner.fd.Load()
+	if fd < 0 {
+		return INVALID_RAW_HANDLE
+	}
+	fd
+}
+
+def TcpStream {
+	/// Returns the borrowed custom PAL socket handle for this TCP stream, or `INVALID_RAW_HANDLE` if closed.
+	pub fun AsRawHandle(self) -> RawHandle {
+		SocketInnerRawHandle(self.inner)
+	}
+}
+
+def TcpListener {
+	/// Returns the borrowed custom PAL socket handle for this TCP listener, or `INVALID_RAW_HANDLE` if closed.
+	pub fun AsRawHandle(self) -> RawHandle {
+		SocketInnerRawHandle(self.inner)
+	}
+}
+
+def UdpSocket {
+	/// Returns the borrowed custom PAL socket handle for this UDP socket, or `INVALID_RAW_HANDLE` if closed.
+	pub fun AsRawHandle(self) -> RawHandle {
+		SocketInnerRawHandle(self.inner)
+	}
+}

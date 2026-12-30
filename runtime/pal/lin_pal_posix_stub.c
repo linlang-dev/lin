@@ -1,8 +1,9 @@
 /*
  * Reference POSIX implementation of Lin's 10-symbol Tier 0 PAL contract (`lin_pal.h`),
  * plus opt-in Tier 1 Filesystem PAL hooks (`-DLIN_PAL_ENABLE_FS`, 8 additional symbols),
- * Tier 1 Process PAL hooks (`-DLIN_PAL_ENABLE_PROCESS`, 7 additional symbols), and
- * Tier 1 Threads PAL hooks (`-DLIN_PAL_ENABLE_THREADS`, 7 additional symbols).
+ * Tier 1 Process PAL hooks (`-DLIN_PAL_ENABLE_PROCESS`, 7 additional symbols),
+ * Tier 1 Threads PAL hooks (`-DLIN_PAL_ENABLE_THREADS`, 7 additional symbols), and
+ * Tier 1 Networking PAL hooks (`-DLIN_PAL_ENABLE_NET`, 10 additional symbols).
  * Intended as a starting template for custom / new OS porters.
  */
 #define _POSIX_C_SOURCE 200809L
@@ -15,7 +16,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#if defined(LIN_PAL_ENABLE_FS) || defined(LIN_PAL_ENABLE_PROCESS) || defined(LIN_PAL_ENABLE_THREADS)
+#if defined(LIN_PAL_ENABLE_FS) || defined(LIN_PAL_ENABLE_PROCESS) || defined(LIN_PAL_ENABLE_THREADS) || defined(LIN_PAL_ENABLE_NET)
 #include <errno.h>
 #include <string.h>
 #endif
@@ -34,6 +35,13 @@ extern char** environ;
 #ifdef LIN_PAL_ENABLE_THREADS
 #include <limits.h>
 #include <pthread.h>
+#endif
+
+#ifdef LIN_PAL_ENABLE_NET
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
 #endif
 
 #ifndef MAP_ANON
@@ -149,7 +157,7 @@ void lin_pal_sleep_ns(int64_t ns) {
 	nanosleep(&req, NULL);
 }
 
-#if defined(LIN_PAL_ENABLE_FS) || defined(LIN_PAL_ENABLE_PROCESS) || defined(LIN_PAL_ENABLE_THREADS)
+#if defined(LIN_PAL_ENABLE_FS) || defined(LIN_PAL_ENABLE_PROCESS) || defined(LIN_PAL_ENABLE_THREADS) || defined(LIN_PAL_ENABLE_NET)
 
 static int32_t lin_pal_errno_to_err(int err) {
 	switch (err) {
@@ -184,6 +192,9 @@ static int32_t lin_pal_errno_to_err(int err) {
 #endif
 		return LIN_PAL_ERR_WOULD_BLOCK;
 	case ECONNRESET:
+#ifdef ECONNABORTED
+	case ECONNABORTED:
+#endif
 		return LIN_PAL_ERR_CONN_RESET;
 	case ECONNREFUSED:
 		return LIN_PAL_ERR_CONN_REFUSED;
@@ -201,6 +212,20 @@ static int32_t lin_pal_errno_to_err(int err) {
 		return LIN_PAL_ERR_OTHER;
 	}
 }
+
+#endif /* LIN_PAL_ENABLE_FS || LIN_PAL_ENABLE_PROCESS || LIN_PAL_ENABLE_THREADS || LIN_PAL_ENABLE_NET */
+
+#if defined(LIN_PAL_ENABLE_PROCESS) || defined(LIN_PAL_ENABLE_NET)
+
+static int lin_pal_set_cloexec(int fd) {
+	int flags = fcntl(fd, F_GETFD);
+	if (flags < 0) {
+		return -1;
+	}
+	return fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+}
+
+#endif /* LIN_PAL_ENABLE_PROCESS || LIN_PAL_ENABLE_NET */
 
 #if defined(LIN_PAL_ENABLE_FS) || defined(LIN_PAL_ENABLE_PROCESS)
 
@@ -234,8 +259,6 @@ static const char* lin_pal_copy_cpath(
 }
 
 #endif /* LIN_PAL_ENABLE_FS || LIN_PAL_ENABLE_PROCESS */
-
-#endif /* LIN_PAL_ENABLE_FS || LIN_PAL_ENABLE_PROCESS || LIN_PAL_ENABLE_THREADS */
 
 #ifdef LIN_PAL_ENABLE_FS
 
@@ -554,14 +577,6 @@ int32_t lin_pal_proc_chdir(const uint8_t* path, size_t path_len) {
 		return lin_pal_errno_to_err(saved);
 	}
 	return 0;
-}
-
-static int lin_pal_set_cloexec(int fd) {
-	int flags = fcntl(fd, F_GETFD);
-	if (flags < 0) {
-		return -1;
-	}
-	return fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
 }
 
 static void lin_pal_close_if_open(int* fd) {
@@ -1157,3 +1172,505 @@ void lin_pal_tls_set(uint32_t slot, void* val) {
 }
 
 #endif /* LIN_PAL_ENABLE_THREADS */
+
+#ifdef LIN_PAL_ENABLE_NET
+
+/* --- Tier 1 Networking PAL POSIX Reference Implementation (10 symbols) --- */
+
+static int lin_pal_set_nonblock(int fd) {
+	int flags = fcntl(fd, F_GETFL);
+	if (flags < 0) {
+		return -1;
+	}
+	return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+static int lin_pal_net_send_flags(void) {
+#ifdef MSG_NOSIGNAL
+	return MSG_NOSIGNAL;
+#else
+	return 0;
+#endif
+}
+
+static int lin_pal_addr_to_sockaddr(const lin_pal_addr* addr, struct sockaddr_storage* out, socklen_t* out_len) {
+	if (addr == NULL || out == NULL || out_len == NULL) {
+		return -1;
+	}
+	memset(out, 0, sizeof(*out));
+	if (addr->family == LIN_PAL_AF_INET) {
+		struct sockaddr_in sin;
+		memset(&sin, 0, sizeof(sin));
+		sin.sin_family = AF_INET;
+		sin.sin_port = addr->port_be;
+		memcpy(&sin.sin_addr, addr->ip, 4);
+		memcpy(out, &sin, sizeof(sin));
+		*out_len = (socklen_t)sizeof(sin);
+		return 0;
+	}
+	if (addr->family == LIN_PAL_AF_INET6) {
+		struct sockaddr_in6 sin6;
+		memset(&sin6, 0, sizeof(sin6));
+		sin6.sin6_family = AF_INET6;
+		sin6.sin6_port = addr->port_be;
+		memcpy(&sin6.sin6_addr, addr->ip, 16);
+		memcpy(out, &sin6, sizeof(sin6));
+		*out_len = (socklen_t)sizeof(sin6);
+		return 0;
+	}
+	return -1;
+}
+
+static int lin_pal_sockaddr_to_addr(const struct sockaddr_storage* sa, socklen_t sa_len, lin_pal_addr* out) {
+	if (sa == NULL || out == NULL) {
+		return -1;
+	}
+	memset(out, 0, sizeof(*out));
+	if (sa->ss_family == AF_INET && sa_len >= (socklen_t)sizeof(struct sockaddr_in)) {
+		struct sockaddr_in sin;
+		memcpy(&sin, sa, sizeof(sin));
+		out->family = LIN_PAL_AF_INET;
+		out->port_be = sin.sin_port;
+		memcpy(out->ip, &sin.sin_addr, 4);
+		return 0;
+	}
+	if (sa->ss_family == AF_INET6 && sa_len >= (socklen_t)sizeof(struct sockaddr_in6)) {
+		struct sockaddr_in6 sin6;
+		memcpy(&sin6, sa, sizeof(sin6));
+		out->family = LIN_PAL_AF_INET6;
+		out->port_be = sin6.sin6_port;
+		memcpy(out->ip, &sin6.sin6_addr, 16);
+		return 0;
+	}
+	return -1;
+}
+
+static int lin_pal_ns_to_poll_ms(int64_t timeout_ns) {
+	if (timeout_ns < 0) {
+		return -1;
+	}
+	if (timeout_ns == 0) {
+		return 0;
+	}
+	int64_t ms = (timeout_ns + 999999LL) / 1000000LL;
+	if (ms > 2147483647LL) {
+		ms = 2147483647LL;
+	}
+	return (int)ms;
+}
+
+/* Wait on `fd` for `ev` until ready or deadline expires (`timeout_ns == 0`: infinite, `> 0`: ns). */
+static int32_t lin_pal_net_wait_fd(int fd, short ev, int64_t timeout_ns, int64_t deadline_ns) {
+	for (;;) {
+		int ms = -1;
+		if (timeout_ns > 0) {
+			int64_t rem = deadline_ns - lin_pal_clock_ns(LIN_PAL_CLOCK_MONOTONIC);
+			if (rem <= 0) {
+				return LIN_PAL_ERR_TIMED_OUT;
+			}
+			ms = lin_pal_ns_to_poll_ms(rem);
+		}
+		struct pollfd pfd;
+		pfd.fd = fd;
+		pfd.events = ev;
+		pfd.revents = 0;
+		int rc = poll(&pfd, 1, ms);
+		if (rc < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			return lin_pal_errno_to_err(errno);
+		}
+		if (rc == 0) {
+			return LIN_PAL_ERR_TIMED_OUT;
+		}
+		return 0;
+	}
+}
+
+int64_t lin_pal_net_open(uint32_t proto_flags) {
+	int is_tcp = (proto_flags & LIN_PAL_NET_TCP) != 0;
+	int is_udp = (proto_flags & LIN_PAL_NET_UDP) != 0;
+	int is_v4 = (proto_flags & LIN_PAL_NET_IPV4) != 0;
+	int is_v6 = (proto_flags & LIN_PAL_NET_IPV6) != 0;
+	if (is_tcp == is_udp || is_v4 == is_v6) {
+		return LIN_PAL_ERR_INVALID;
+	}
+	int domain = is_v6 ? AF_INET6 : AF_INET;
+	int stype = is_tcp ? SOCK_STREAM : SOCK_DGRAM;
+	int fd = socket(domain, stype, 0);
+	if (fd < 0) {
+		return (int64_t)lin_pal_errno_to_err(errno);
+	}
+	if (lin_pal_set_nonblock(fd) != 0) {
+		int saved = errno;
+		close(fd);
+		return (int64_t)lin_pal_errno_to_err(saved);
+	}
+	(void)lin_pal_set_cloexec(fd);
+#ifdef SO_NOSIGPIPE
+	{
+		int one = 1;
+		(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, (socklen_t)sizeof(one));
+	}
+#endif
+	return (int64_t)fd;
+}
+
+int32_t lin_pal_net_bind_listen(int64_t sock, const lin_pal_addr* addr, int32_t backlog) {
+	if (sock < 0 || (addr == NULL && backlog < 0)) {
+		return LIN_PAL_ERR_INVALID;
+	}
+	if (addr != NULL) {
+		struct sockaddr_storage ss;
+		socklen_t slen = 0;
+		if (lin_pal_addr_to_sockaddr(addr, &ss, &slen) != 0) {
+			return LIN_PAL_ERR_INVALID;
+		}
+		if (bind((int)sock, (const struct sockaddr*)&ss, slen) != 0) {
+			return lin_pal_errno_to_err(errno);
+		}
+	}
+	if (backlog >= 0) {
+		if (listen((int)sock, (int)backlog) != 0) {
+			return lin_pal_errno_to_err(errno);
+		}
+	}
+	return 0;
+}
+
+int64_t lin_pal_net_accept(int64_t listener, lin_pal_addr* out_peer, int64_t timeout_ns) {
+	if (listener < 0) {
+		return LIN_PAL_ERR_INVALID;
+	}
+	int64_t deadline = timeout_ns > 0 ? (lin_pal_clock_ns(LIN_PAL_CLOCK_MONOTONIC) + timeout_ns) : 0;
+	for (;;) {
+		struct sockaddr_storage ss;
+		socklen_t slen = (socklen_t)sizeof(ss);
+		int cfd = accept((int)listener, (struct sockaddr*)&ss, &slen);
+		if (cfd >= 0) {
+			if (lin_pal_set_nonblock(cfd) != 0) {
+				int saved = errno;
+				close(cfd);
+				return (int64_t)lin_pal_errno_to_err(saved);
+			}
+			(void)lin_pal_set_cloexec(cfd);
+#ifdef SO_NOSIGPIPE
+			{
+				int one = 1;
+				(void)setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, (socklen_t)sizeof(one));
+			}
+#endif
+			if (out_peer != NULL) {
+				(void)lin_pal_sockaddr_to_addr(&ss, slen, out_peer);
+			}
+			return (int64_t)cfd;
+		}
+		int err = errno;
+		if (err == EINTR) {
+			continue;
+		}
+		if (err == EAGAIN
+#if defined(EWOULDBLOCK) && (EWOULDBLOCK != EAGAIN)
+			|| err == EWOULDBLOCK
+#endif
+		) {
+			if (timeout_ns < 0) {
+				return LIN_PAL_ERR_WOULD_BLOCK;
+			}
+			int32_t wrc = lin_pal_net_wait_fd((int)listener, POLLIN, timeout_ns, deadline);
+			if (wrc != 0) {
+				return (int64_t)wrc;
+			}
+			continue;
+		}
+		return (int64_t)lin_pal_errno_to_err(err);
+	}
+}
+
+int32_t lin_pal_net_connect(int64_t sock, const lin_pal_addr* addr, int64_t timeout_ns) {
+	if (sock < 0 || addr == NULL) {
+		return LIN_PAL_ERR_INVALID;
+	}
+	struct sockaddr_storage ss;
+	socklen_t slen = 0;
+	if (lin_pal_addr_to_sockaddr(addr, &ss, &slen) != 0) {
+		return LIN_PAL_ERR_INVALID;
+	}
+	int64_t deadline = timeout_ns > 0 ? (lin_pal_clock_ns(LIN_PAL_CLOCK_MONOTONIC) + timeout_ns) : 0;
+	int rc = connect((int)sock, (const struct sockaddr*)&ss, slen);
+	if (rc == 0) {
+		return 0;
+	}
+	int err = errno;
+	if (err == EISCONN) {
+		return 0;
+	}
+	if (err != EINPROGRESS && err != EINTR && err != EALREADY) {
+		return lin_pal_errno_to_err(err);
+	}
+	if (timeout_ns < 0) {
+		return LIN_PAL_ERR_WOULD_BLOCK;
+	}
+	int32_t wrc = lin_pal_net_wait_fd((int)sock, POLLOUT, timeout_ns, deadline);
+	if (wrc != 0) {
+		return wrc;
+	}
+	int so_err = 0;
+	socklen_t opt_len = (socklen_t)sizeof(so_err);
+	if (getsockopt((int)sock, SOL_SOCKET, SO_ERROR, &so_err, &opt_len) != 0) {
+		return lin_pal_errno_to_err(errno);
+	}
+	if (so_err != 0) {
+		return lin_pal_errno_to_err(so_err);
+	}
+	return 0;
+}
+
+int64_t lin_pal_net_recv(int64_t sock, uint8_t* dst, size_t cap, lin_pal_addr* out_from, int64_t timeout_ns) {
+	if (sock < 0 || (cap > 0 && dst == NULL)) {
+		return LIN_PAL_ERR_INVALID;
+	}
+	uint8_t dummy = 0;
+	void* buf_ptr = cap > 0 ? (void*)dst : (void*)&dummy;
+	int64_t deadline = timeout_ns > 0 ? (lin_pal_clock_ns(LIN_PAL_CLOCK_MONOTONIC) + timeout_ns) : 0;
+	for (;;) {
+		ssize_t n;
+		if (out_from != NULL) {
+			struct sockaddr_storage ss;
+			socklen_t slen = (socklen_t)sizeof(ss);
+			n = recvfrom((int)sock, buf_ptr, cap, 0, (struct sockaddr*)&ss, &slen);
+			if (n >= 0) {
+				(void)lin_pal_sockaddr_to_addr(&ss, slen, out_from);
+				return (int64_t)n;
+			}
+		} else {
+			n = recv((int)sock, buf_ptr, cap, 0);
+			if (n >= 0) {
+				return (int64_t)n;
+			}
+		}
+		int err = errno;
+		if (err == EINTR) {
+			continue;
+		}
+		if (err == EAGAIN
+#if defined(EWOULDBLOCK) && (EWOULDBLOCK != EAGAIN)
+			|| err == EWOULDBLOCK
+#endif
+		) {
+			if (timeout_ns < 0) {
+				return LIN_PAL_ERR_WOULD_BLOCK;
+			}
+			int32_t wrc = lin_pal_net_wait_fd((int)sock, POLLIN, timeout_ns, deadline);
+			if (wrc != 0) {
+				return (int64_t)wrc;
+			}
+			continue;
+		}
+		return (int64_t)lin_pal_errno_to_err(err);
+	}
+}
+
+int64_t lin_pal_net_send(int64_t sock, const uint8_t* src, size_t len, const lin_pal_addr* to, int64_t timeout_ns) {
+	if (sock < 0 || (len > 0 && src == NULL)) {
+		return LIN_PAL_ERR_INVALID;
+	}
+	struct sockaddr_storage ss;
+	socklen_t slen = 0;
+	if (to != NULL && lin_pal_addr_to_sockaddr(to, &ss, &slen) != 0) {
+		return LIN_PAL_ERR_INVALID;
+	}
+	uint8_t dummy = 0;
+	const void* buf_ptr = len > 0 ? (const void*)src : (const void*)&dummy;
+	int flags = lin_pal_net_send_flags();
+	int64_t deadline = timeout_ns > 0 ? (lin_pal_clock_ns(LIN_PAL_CLOCK_MONOTONIC) + timeout_ns) : 0;
+	for (;;) {
+		ssize_t n;
+		if (to != NULL) {
+			n = sendto((int)sock, buf_ptr, len, flags, (const struct sockaddr*)&ss, slen);
+		} else {
+			n = send((int)sock, buf_ptr, len, flags);
+		}
+		if (n >= 0) {
+			return (int64_t)n;
+		}
+		int err = errno;
+		if (err == EINTR) {
+			continue;
+		}
+		if (err == EAGAIN
+#if defined(EWOULDBLOCK) && (EWOULDBLOCK != EAGAIN)
+			|| err == EWOULDBLOCK
+#endif
+		) {
+			if (timeout_ns < 0) {
+				return LIN_PAL_ERR_WOULD_BLOCK;
+			}
+			int32_t wrc = lin_pal_net_wait_fd((int)sock, POLLOUT, timeout_ns, deadline);
+			if (wrc != 0) {
+				return (int64_t)wrc;
+			}
+			continue;
+		}
+		return (int64_t)lin_pal_errno_to_err(err);
+	}
+}
+
+int32_t lin_pal_net_setopt(int64_t sock, uint32_t opt, int64_t val) {
+	if (sock < 0) {
+		return LIN_PAL_ERR_INVALID;
+	}
+	int iv = val != 0 ? 1 : 0;
+	switch (opt) {
+	case LIN_PAL_SOCKOPT_NODELAY:
+		if (setsockopt((int)sock, IPPROTO_TCP, TCP_NODELAY, &iv, (socklen_t)sizeof(iv)) != 0) {
+			return lin_pal_errno_to_err(errno);
+		}
+		return 0;
+	case LIN_PAL_SOCKOPT_KEEPALIVE:
+		if (setsockopt((int)sock, SOL_SOCKET, SO_KEEPALIVE, &iv, (socklen_t)sizeof(iv)) != 0) {
+			return lin_pal_errno_to_err(errno);
+		}
+		return 0;
+	case LIN_PAL_SOCKOPT_REUSEADDR:
+		if (setsockopt((int)sock, SOL_SOCKET, SO_REUSEADDR, &iv, (socklen_t)sizeof(iv)) != 0) {
+			return lin_pal_errno_to_err(errno);
+		}
+		return 0;
+	case LIN_PAL_SOCKOPT_V6ONLY:
+#ifdef IPV6_V6ONLY
+		if (setsockopt((int)sock, IPPROTO_IPV6, IPV6_V6ONLY, &iv, (socklen_t)sizeof(iv)) != 0) {
+			return lin_pal_errno_to_err(errno);
+		}
+		return 0;
+#else
+		return LIN_PAL_ERR_UNSUPPORTED;
+#endif
+	case LIN_PAL_SOCKOPT_SHUTDOWN_READ:
+		if (shutdown((int)sock, SHUT_RD) != 0) {
+			return lin_pal_errno_to_err(errno);
+		}
+		return 0;
+	case LIN_PAL_SOCKOPT_SHUTDOWN_WRITE:
+		if (shutdown((int)sock, SHUT_WR) != 0) {
+			return lin_pal_errno_to_err(errno);
+		}
+		return 0;
+	case LIN_PAL_SOCKOPT_SHUTDOWN_BOTH:
+		if (shutdown((int)sock, SHUT_RDWR) != 0) {
+			return lin_pal_errno_to_err(errno);
+		}
+		return 0;
+	default:
+		return LIN_PAL_ERR_INVALID;
+	}
+}
+
+int32_t lin_pal_net_getaddr(int64_t sock, int32_t peer, lin_pal_addr* out_addr) {
+	if (sock < 0 || out_addr == NULL) {
+		return LIN_PAL_ERR_INVALID;
+	}
+	struct sockaddr_storage ss;
+	socklen_t slen = (socklen_t)sizeof(ss);
+	int rc = peer != 0
+		? getpeername((int)sock, (struct sockaddr*)&ss, &slen)
+		: getsockname((int)sock, (struct sockaddr*)&ss, &slen);
+	if (rc != 0) {
+		return lin_pal_errno_to_err(errno);
+	}
+	if (lin_pal_sockaddr_to_addr(&ss, slen, out_addr) != 0) {
+		return LIN_PAL_ERR_UNSUPPORTED;
+	}
+	return 0;
+}
+
+int32_t lin_pal_net_close(int64_t sock) {
+	if (sock < 0) {
+		return LIN_PAL_ERR_INVALID;
+	}
+	if (close((int)sock) != 0) {
+		return lin_pal_errno_to_err(errno);
+	}
+	return 0;
+}
+
+int32_t lin_pal_net_poll(lin_pal_poll_item* items, size_t count, int64_t timeout_ns) {
+	if (count > 0 && items == NULL) {
+		return LIN_PAL_ERR_INVALID;
+	}
+	if (count == 0) {
+		if (timeout_ns > 0) {
+			lin_pal_sleep_ns(timeout_ns);
+		}
+		return 0;
+	}
+	struct pollfd stack_pfds[64];
+	struct pollfd* pfds = stack_pfds;
+	struct pollfd* heap_pfds = NULL;
+	if (count > 64) {
+		heap_pfds = (struct pollfd*)malloc(count * sizeof(struct pollfd));
+		if (heap_pfds == NULL) {
+			return LIN_PAL_ERR_OTHER;
+		}
+		pfds = heap_pfds;
+	}
+	for (size_t i = 0; i < count; i++) {
+		pfds[i].fd = items[i].sock >= 0 ? (int)items[i].sock : -1;
+		short ev = 0;
+		if ((items[i].events & LIN_PAL_POLL_IN) != 0) {
+			ev |= POLLIN;
+		}
+		if ((items[i].events & LIN_PAL_POLL_OUT) != 0) {
+			ev |= POLLOUT;
+		}
+		pfds[i].events = ev;
+		pfds[i].revents = 0;
+		items[i].revents = 0;
+	}
+	int64_t deadline = timeout_ns > 0 ? (lin_pal_clock_ns(LIN_PAL_CLOCK_MONOTONIC) + timeout_ns) : 0;
+	int rc = 0;
+	for (;;) {
+		int ms = -1;
+		if (timeout_ns == 0) {
+			ms = 0;
+		} else if (timeout_ns > 0) {
+			int64_t rem = deadline - lin_pal_clock_ns(LIN_PAL_CLOCK_MONOTONIC);
+			if (rem <= 0) {
+				rc = 0;
+				break;
+			}
+			ms = lin_pal_ns_to_poll_ms(rem);
+		}
+		rc = poll(pfds, (nfds_t)count, ms);
+		if (rc < 0 && errno == EINTR) {
+			continue;
+		}
+		break;
+	}
+	if (rc < 0) {
+		int saved = errno;
+		free(heap_pfds);
+		return lin_pal_errno_to_err(saved);
+	}
+	for (size_t i = 0; i < count; i++) {
+		uint32_t rev = 0;
+		if ((pfds[i].revents & POLLIN) != 0) {
+			rev |= LIN_PAL_POLL_IN;
+		}
+		if ((pfds[i].revents & POLLOUT) != 0) {
+			rev |= LIN_PAL_POLL_OUT;
+		}
+		if ((pfds[i].revents & (POLLERR | POLLNVAL)) != 0) {
+			rev |= LIN_PAL_POLL_ERR;
+		}
+		if ((pfds[i].revents & POLLHUP) != 0) {
+			rev |= LIN_PAL_POLL_HUP;
+		}
+		items[i].revents = rev;
+	}
+	free(heap_pfds);
+	return (int32_t)rc;
+}
+
+#endif /* LIN_PAL_ENABLE_NET */

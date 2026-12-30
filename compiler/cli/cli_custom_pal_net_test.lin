@@ -1,0 +1,499 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
+
+import std.fs
+import std.process
+import std.testing
+
+fun CliPalIsTier1NetSym(sym: String) -> Bool {
+	sym == "lin_pal_net_open" || sym == "lin_pal_net_bind_listen" ||
+		sym == "lin_pal_net_accept" || sym == "lin_pal_net_connect" || sym == "lin_pal_net_recv" ||
+		sym == "lin_pal_net_send" || sym == "lin_pal_net_setopt" || sym == "lin_pal_net_getaddr" ||
+		sym == "lin_pal_net_close" || sym == "lin_pal_net_poll"
+}
+
+@Test
+fun TestCliCustomPalOptInTier1NetE2E(t: ^testing.Test) {
+	let tmpDir = t.TempDir()
+	let linExe = TestLinExe()
+
+	// 1. Single-threaded app using std.net + std.http + std.tls (no pal_fs, no pal_process, no pal_threads)
+	//    exercising all 10 lin_pal_net_* hooks, TCP/UDP loopback, poll, HTTP Server/Client, and TLS roots.
+	let netSrc = tmpDir + "/tier1_net_app.lin"
+	t.AssertOk(fs.WriteText(netSrc, #"""
+		import core.ffi
+		import std.http
+		import std.io
+		import std.net
+		import std.rand
+		import std.time
+		import std.tls
+
+		@ReprC
+		struct TestPalPollItem {
+			pub sock: I64
+			pub events: U32
+			pub revents: U32
+		}
+
+		@Extern("lin_pal_net_poll")
+		unsafe fun test_pal_net_poll(items: *TestPalPollItem, count: ffi.CSize, timeoutNs: I64) -> ffi.CInt
+
+		pub fun Main() {
+			// --- TCP loopback: Listen, Connect, Accept, LocalAddr/PeerAddr, SetNoDelay/SetKeepAlive,
+			//     WriteAllVectored, Read, Poll, SpliceTo, Shutdown, ReadTimeout ---
+			var ln = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+				.Ok(l) => l
+				.Err(e) => panic "tcp listen: " + e.message
+			}
+			defer ln.Close()
+			let lnAddr = match ln.LocalAddr() {
+				.Ok(a) => a
+				.Err(e) => panic "tcp localaddr: " + e.message
+			}
+
+			var c1 = match net.TcpStream.Connect(lnAddr) {
+				.Ok(s) => s
+				.Err(e) => panic "tcp connect1: " + e.message
+			}
+			defer c1.Close()
+			var s1 = match ln.Accept() {
+				.Ok(s) => s
+				.Err(e) => panic "tcp accept1: " + e.message
+			}
+			defer s1.Close()
+
+			match c1.SetNoDelay(true) {
+				.Ok(_) => {}
+				.Err(e) => panic "nodelay: " + e.message
+			}
+			match c1.SetKeepAlive(true) {
+				.Ok(_) => {}
+				.Err(e) => panic "keepalive: " + e.message
+			}
+			let c1Peer = match c1.PeerAddr() {
+				.Ok(a) => a
+				.Err(e) => panic "peeraddr: " + e.message
+			}
+			if c1Peer.port != lnAddr.port {
+				panic "peer port mismatch"
+			}
+
+			// Poll check: s1 not readable yet, c1 writable.
+			var pItems = [
+				TestPalPollItem{ sock: s1.AsRawHandle(); events: 0x01u32; revents: 0u32 },
+				TestPalPollItem{ sock: c1.AsRawHandle(); events: 0x02u32; revents: 0u32 },
+			]
+			let pr0 = fixed (pItems) {
+				unsafe test_pal_net_poll(pItems.AsPtr(), 2 as ffi.CSize, 0) as I64
+			}
+			if pr0 != 1 || (pItems[0].revents & 0x01u32) != 0u32 || (pItems[1].revents & 0x02u32) == 0u32 {
+				panic "poll0 unexpected"
+			}
+
+			// Vectored write across 3 slices (pure-Lin stack coalescing over lin_pal_net_send).
+			let parts = ["vec".Bytes(), "-".Bytes(), "ok".Bytes()]
+			match c1.WriteAllVectored(parts.AsSlice()) {
+				.Ok(_) => {}
+				.Err(e) => panic "writev: " + e.message
+			}
+
+			// Poll s1 alone until loopback delivers bytes, then verify multi-fd poll reports both POLL_IN and POLL_OUT.
+			var s1Item = TestPalPollItem{ sock: s1.AsRawHandle(); events: 0x01u32; revents: 0u32 }
+			let prWait = unsafe test_pal_net_poll(&s1Item, 1 as ffi.CSize, 500000000) as I64
+			if prWait != 1 || (s1Item.revents & 0x01u32) == 0u32 {
+				panic "pollWait missing POLL_IN"
+			}
+			let pr1 = fixed (pItems) {
+				unsafe test_pal_net_poll(pItems.AsPtr(), 2 as ffi.CSize, 0) as I64
+			}
+			if pr1 != 2 || (pItems[0].revents & 0x01u32) == 0u32 || (pItems[1].revents & 0x02u32) == 0u32 {
+				panic "poll1 missing POLL_IN+POLL_OUT"
+			}
+
+			let rx1: List[U8] = []
+			let n1 = match s1.Read(rx1, 64) {
+				.Ok(n) => n
+				.Err(e) => panic "read1: " + e.message
+			}
+			let tcpMsg = String.FromBytes(rx1.AsSlice()[0..n1])
+
+			// Read timeout check on idle stream.
+			s1.SetReadTimeout(time.Duration.FromMillis(15))
+			let rxTo: List[U8] = []
+			let toOk = match s1.Read(rxTo, 16) {
+				.Ok(_) => false
+				.Err(e) => e.kind == .TimedOut
+			}
+
+			// Pure-Lin SpliceTo from s1 -> c2 (read by s2).
+			var c2 = match net.TcpStream.Connect(lnAddr) {
+				.Ok(s) => s
+				.Err(e) => panic "tcp connect2: " + e.message
+			}
+			defer c2.Close()
+			var s2 = match ln.Accept() {
+				.Ok(s) => s
+				.Err(e) => panic "tcp accept2: " + e.message
+			}
+			defer s2.Close()
+			s1.SetReadTimeout(time.Duration.FromMillis(500))
+			_ = match io.WriteAll[net.TcpStream](var c1, "splice9".Bytes()) {
+				.Ok(_) => 0
+				.Err(e) => panic "write splice: " + e.message
+			}
+			match c1.Shutdown(.Write) {
+				.Ok(_) => {}
+				.Err(e) => panic "shutdown: " + e.message
+			}
+			let spliced = match s1.SpliceTo(var c2, 7) {
+				.Ok(n) => n
+				.Err(e) => panic "splice: " + e.message
+			}
+			let rxSpl: List[U8] = []
+			let nSpl = match s2.Read(rxSpl, 64) {
+				.Ok(n) => n
+				.Err(e) => panic "read splice: " + e.message
+			}
+			let splMsg = String.FromBytes(rxSpl.AsSlice()[0..nSpl])
+
+			// --- UDP loopback: Bind, SendTo, RecvFrom, SendToBatch, RecvFromBatch, Connect/Send/Recv ---
+			var uA = match net.UdpSocket.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+				.Ok(u) => u
+				.Err(e) => panic "udp bind A: " + e.message
+			}
+			defer uA.Close()
+			var uB = match net.UdpSocket.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+				.Ok(u) => u
+				.Err(e) => panic "udp bind B: " + e.message
+			}
+			defer uB.Close()
+			let uAAddr = match uA.LocalAddr() {
+				.Ok(a) => a
+				.Err(e) => panic "udp local A: " + e.message
+			}
+			let uBAddr = match uB.LocalAddr() {
+				.Ok(a) => a
+				.Err(e) => panic "udp local B: " + e.message
+			}
+			_ = match uA.SendTo("udp1".Bytes(), uBAddr) {
+				.Ok(n) => n
+				.Err(e) => panic "udp sendto: " + e.message
+			}
+			let uBuf: List[U8] = []
+			let uMeta = match uB.RecvFrom(uBuf, 64) {
+				.Ok(m) => m
+				.Err(e) => panic "udp recvfrom: " + e.message
+			}
+			let udpMsg = String.FromBytes(uBuf.AsSlice()[0..uMeta.n])
+			if uMeta.from.port != uAAddr.port {
+				panic "udp sender port mismatch"
+			}
+
+			// UDP batch send/recv (pure-Lin over lin_pal_net_send/recv).
+			let batchTx = [
+				net.UdpDatagram{ data: "b1".Bytes(); addr: uBAddr },
+				net.UdpDatagram{ data: "b2".Bytes(); addr: uBAddr },
+			]
+			let bSent = match uA.SendToBatch(batchTx.AsSlice()) {
+				.Ok(n) => n
+				.Err(e) => panic "udp batch send: " + e.message
+			}
+			let bRxBufs: List[List[U8]] = [[], []]
+			let bRxMeta: List[net.UdpRecvMeta] = []
+			let bRecvd = match uB.RecvFromBatch(bRxBufs.AsSlice(), 64, bRxMeta) {
+				.Ok(n) => n
+				.Err(e) => panic "udp batch recv: " + e.message
+			}
+
+			// Connected UDP send/recv.
+			match uA.Connect(uBAddr) {
+				.Ok(_) => {}
+				.Err(e) => panic "udp connect: " + e.message
+			}
+			_ = match uA.Send("uc".Bytes()) {
+				.Ok(n) => n
+				.Err(e) => panic "udp send: " + e.message
+			}
+			let ucBuf: List[U8] = []
+			let ucMeta = match uB.RecvFrom(ucBuf, 64) {
+				.Ok(m) => m
+				.Err(e) => panic "udp recv conn: " + e.message
+			}
+			let ucMsg = String.FromBytes(ucBuf.AsSlice()[0..ucMeta.n])
+
+			// --- Single-threaded std.http Server.ServeOne + ClientPoolLock ---
+			var hSrv = match http.Server.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16), http.ServerConfig{}) {
+				.Ok(s) => s
+				.Err(e) => panic "http bind: " + e.message
+			}
+			defer hSrv.Close()
+			let hAddr = hSrv.LocalAddr()
+			var hCli = match net.TcpStream.Connect(hAddr) {
+				.Ok(s) => s
+				.Err(e) => panic "http tcp connect: " + e.message
+			}
+			defer hCli.Close()
+			let rawReq = "GET /pal HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+			match io.WriteAll[net.TcpStream](var hCli, rawReq.Bytes()) {
+				.Ok(_) => {}
+				.Err(e) => panic "http req write: " + e.message
+			}
+			let serveRes = hSrv.ServeOne { req =>
+				http.Response.Ok("ok:" + req.path)
+			}
+			match serveRes {
+				.Ok(_) => {}
+				.Err(e) => panic "http serveone: " + e.message
+			}
+			let hRespBytes = match io.ReadAll[net.TcpStream](var hCli) {
+				.Ok(b) => b
+				.Err(e) => panic "http resp read: " + e.message
+			}
+			let hRespStr = String.FromBytes(hRespBytes.AsSlice())
+			let httpOk = hRespStr.Contains("200 OK") && hRespStr.Contains("ok:/pal")
+
+			// Exercise lock-free single-threaded http.Client + TLS root loader + rand + SystemTime.
+			var client = http.Client.New()
+			defer client.Close()
+			let idle0 = client.IdleCount()
+			let roots0 = tls.LoadSystemRoots().Len()
+			let rndOk = match rand.Bytes(8) {
+				.Ok(b) => b.Len() == 8
+				.Err(_) => false
+			}
+			let wallOk = time.SystemTime.Now().UnixSeconds() > 0
+
+			Println(
+				tcpMsg + "|" + (if toOk { "to" } else { "noto" }) + "|" + spliced.ToString() + ":" + splMsg + "|" +
+					udpMsg + "|" + bSent.ToString() + ":" + bRecvd.ToString() + "|" + ucMsg + "|" +
+					(if httpOk { "http" } else { "nohttp" }) + "|" + idle0.ToString() + "|" + roots0.ToString() +
+					"|" + (if rndOk && wallOk { "sys" } else { "nosys" }),
+			)
+		}
+		"""#))
+
+	// Default x86_64-custom without -P pal_net=true MUST fail at compile time.
+	var bFail = process.Command.New(linExe)
+	bFail.Arg("build")
+	bFail.Arg(netSrc)
+	bFail.Arg("--target")
+	bFail.Arg("x86_64-custom")
+	bFail.Arg("--static")
+	bFail.Arg("--no-cache")
+	bFail.Arg("-o")
+	bFail.Arg(tmpDir + "/should_fail_net.a")
+	let rFail = t.AssertOk(bFail.Output())
+	t.Assert(rFail.status != 0, "std.net/std.http without -P pal_net=true must fail on x86_64-custom")
+	let failOut = rFail.stdout + rFail.stderr
+	t.Assert(
+		failOut.Contains("SEM065") || failOut.Contains("SEM015"),
+		"expected compile-time capability error without -P pal_net=true, got: " + failOut,
+	)
+
+	// 2. Opt-in -P pal_net=true ONLY (no pal_fs, no pal_process, no pal_threads):
+	//    strict Tier 0 (<=10) + Tier 1 Net (10), ZERO lin_pal_fs_*, ZERO lin_pal_proc_*, ZERO POSIX/libc.
+	let netLibX64 = tmpDir + "/libtier1_net_x64.a"
+	var bNetX64 = process.Command.New(linExe)
+	bNetX64.Arg("build")
+	bNetX64.Arg(netSrc)
+	bNetX64.Arg("--target")
+	bNetX64.Arg("x86_64-custom")
+	bNetX64.Arg("--static")
+	bNetX64.Arg("-P")
+	bNetX64.Arg("pal_net=true")
+	bNetX64.Arg("--no-cache")
+	bNetX64.Arg("-o")
+	bNetX64.Arg(netLibX64)
+	let rNetX64 = t.AssertOk(bNetX64.Output())
+	t.Assert(rNetX64.status == 0, "x86_64-custom -P pal_net=true build failed: " + rNetX64.stdout + rNetX64.stderr)
+
+	let netLibArm64 = tmpDir + "/libtier1_net_arm64.a"
+	var bNetArm64 = process.Command.New(linExe)
+	bNetArm64.Arg("build")
+	bNetArm64.Arg(netSrc)
+	bNetArm64.Arg("--target")
+	bNetArm64.Arg("aarch64-custom")
+	bNetArm64.Arg("--static")
+	bNetArm64.Arg("-P")
+	bNetArm64.Arg("pal_net=true")
+	bNetArm64.Arg("--no-cache")
+	bNetArm64.Arg("-o")
+	bNetArm64.Arg(netLibArm64)
+	let rNetArm64 = t.AssertOk(bNetArm64.Output())
+	t.Assert(
+		rNetArm64.status == 0,
+		"aarch64-custom -P pal_net=true build failed: " + rNetArm64.stdout + rNetArm64.stderr,
+	)
+
+	let requiredNetSyms = [
+		"lin_pal_net_open", "lin_pal_net_bind_listen", "lin_pal_net_accept", "lin_pal_net_connect",
+		"lin_pal_net_recv", "lin_pal_net_send", "lin_pal_net_setopt", "lin_pal_net_getaddr",
+		"lin_pal_net_close", "lin_pal_net_poll",
+	]
+	let x64Undefs = CliPalCollectArchiveUndefs(t, fs.ReadText(netLibX64).Ok() ?? "", 62, "x86_64-custom-tier1-net")
+	for sym in x64Undefs {
+		t.Assert(
+			CliPalIsTier0Sym(sym) || CliPalIsTier1NetSym(sym),
+			"x86_64-custom Tier 1 Net archive leaked non-PAL/FS/Process symbol: " + sym,
+		)
+	}
+	for req in requiredNetSyms {
+		t.Assert(x64Undefs.Has(req), "x86_64-custom Tier 1 Net archive missing expected hook: " + req)
+	}
+
+	let arm64Undefs = CliPalCollectArchiveUndefs(
+		t,
+		fs.ReadText(netLibArm64).Ok() ?? "",
+		183,
+		"aarch64-custom-tier1-net",
+	)
+	for sym in arm64Undefs {
+		t.Assert(
+			CliPalIsTier0Sym(sym) || CliPalIsTier1NetSym(sym),
+			"aarch64-custom Tier 1 Net archive leaked non-PAL/FS/Process symbol: " + sym,
+		)
+	}
+	for req in requiredNetSyms {
+		t.Assert(arm64Undefs.Has(req), "aarch64-custom Tier 1 Net archive missing expected hook: " + req)
+	}
+
+	// 3. Combined -P pal_net=true -P pal_fs=true unlocks TcpStream.SendFile reusing lin_pal_fs_{open,read,close}.
+	let sfSrc = tmpDir + "/tier1_net_sendfile_app.lin"
+	t.AssertOk(fs.WriteText(sfSrc, """
+		import std.fs
+		import std.net
+		import std.time
+
+		pub fun Main() {
+			let path = "/tmp/lin_pal_net_cli_sf_" + time.NowNanos().ToString() + ".txt"
+			match fs.WriteText(path, "abcdefghijkl") {
+				.Ok(_) => {}
+				.Err(e) => panic "write: " + e.message
+			}
+			defer {
+				_ = fs.Remove(path)
+			}
+			var ln = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+				.Ok(l) => l
+				.Err(e) => panic "listen: " + e.message
+			}
+			defer ln.Close()
+			let addr = match ln.LocalAddr() {
+				.Ok(a) => a
+				.Err(e) => panic "local: " + e.message
+			}
+			var cli = match net.TcpStream.Connect(addr) {
+				.Ok(s) => s
+				.Err(e) => panic "connect: " + e.message
+			}
+			defer cli.Close()
+			var srv = match ln.Accept() {
+				.Ok(s) => s
+				.Err(e) => panic "accept: " + e.message
+			}
+			defer srv.Close()
+			let n = match cli.SendFile(path, 4, 6) {
+				.Ok(v) => v
+				.Err(e) => panic "sendfile: " + e.message
+			}
+			let buf: List[U8] = []
+			let got = match srv.Read(buf, 64) {
+				.Ok(v) => v
+				.Err(e) => panic "read: " + e.message
+			}
+			Println("sf:" + n.ToString() + ":" + String.FromBytes(buf.AsSlice()[0..got]))
+		}
+		"""))
+
+	let sfLibX64 = tmpDir + "/libtier1_net_sendfile_x64.a"
+	var bSfX64 = process.Command.New(linExe)
+	bSfX64.Arg("build")
+	bSfX64.Arg(sfSrc)
+	bSfX64.Arg("--target")
+	bSfX64.Arg("x86_64-custom")
+	bSfX64.Arg("--static")
+	bSfX64.Arg("-P")
+	bSfX64.Arg("pal_net=true")
+	bSfX64.Arg("-P")
+	bSfX64.Arg("pal_fs=true")
+	bSfX64.Arg("--no-cache")
+	bSfX64.Arg("-o")
+	bSfX64.Arg(sfLibX64)
+	let rSfX64 = t.AssertOk(bSfX64.Output())
+	t.Assert(
+		rSfX64.status == 0,
+		"x86_64-custom -P pal_net=true -P pal_fs=true build failed: " + rSfX64.stdout + rSfX64.stderr,
+	)
+
+	let sfUndefs = CliPalCollectArchiveUndefs(
+		t,
+		fs.ReadText(sfLibX64).Ok() ?? "",
+		62,
+		"x86_64-custom-tier1-net-sendfile",
+	)
+	for sym in sfUndefs {
+		t.Assert(
+			CliPalIsTier0Sym(sym) || CliPalIsTier1FsSym(sym) || CliPalIsTier1NetSym(sym),
+			"combined Net+FS archive leaked non-PAL symbol: " + sym,
+		)
+	}
+	t.Assert(sfUndefs.Has("lin_pal_net_send"), "sendfile app must import lin_pal_net_send")
+	t.Assert(sfUndefs.Has("lin_pal_fs_open"), "sendfile app must reuse lin_pal_fs_open")
+	t.Assert(sfUndefs.Has("lin_pal_fs_read"), "sendfile app must reuse lin_pal_fs_read")
+	t.Assert(sfUndefs.Has("lin_pal_fs_close"), "sendfile app must reuse lin_pal_fs_close")
+
+	// 4. On Linux x86_64 hosts with cc, link & execute BOTH Net-only and Net+FS binaries end-to-end!
+	if BuildTarget.OS == .Linux && BuildTarget.ARCH == .X86_64 {
+		let hostC = tmpDir + "/host_net_main.c"
+		t.AssertOk(fs.WriteText(hostC, """
+			#include <stdint.h>
+			extern int64_t lin_main(void);
+			int main(void) {
+				return (int)lin_main();
+			}
+			"""))
+
+		let netBin = tmpDir + "/run_tier1_net"
+		var ccNet = process.Command.New("cc")
+		ccNet.Arg("-std=c11")
+		ccNet.Arg("-Wall")
+		ccNet.Arg("-Wextra")
+		ccNet.Arg("-Werror")
+		ccNet.Arg("-DLIN_PAL_ENABLE_NET")
+		ccNet.Arg("-Iruntime/pal")
+		ccNet.Arg(hostC)
+		ccNet.Arg("runtime/pal/lin_pal_posix_stub.c")
+		ccNet.Arg(netLibX64)
+		ccNet.Arg("-o")
+		ccNet.Arg(netBin)
+		let ccNetRes = t.AssertOk(ccNet.Output())
+		t.Equal(ccNetRes.status, 0, "cc link Tier 1 Net failed: " + ccNetRes.stdout + ccNetRes.stderr)
+
+		var runNet = process.Command.New(netBin)
+		let runNetRes = t.AssertOk(runNet.Output())
+		t.Equal(runNetRes.status, 0, "run Tier 1 Net failed: " + runNetRes.stderr)
+		t.Equal(runNetRes.stdout.Trim(), "vec-ok|to|7:splice9|udp1|2:2|uc|http|0|0|sys")
+
+		let sfBin = tmpDir + "/run_tier1_net_sendfile"
+		var ccSf = process.Command.New("cc")
+		ccSf.Arg("-std=c11")
+		ccSf.Arg("-Wall")
+		ccSf.Arg("-Wextra")
+		ccSf.Arg("-Werror")
+		ccSf.Arg("-DLIN_PAL_ENABLE_FS")
+		ccSf.Arg("-DLIN_PAL_ENABLE_NET")
+		ccSf.Arg("-Iruntime/pal")
+		ccSf.Arg(hostC)
+		ccSf.Arg("runtime/pal/lin_pal_posix_stub.c")
+		ccSf.Arg(sfLibX64)
+		ccSf.Arg("-o")
+		ccSf.Arg(sfBin)
+		let ccSfRes = t.AssertOk(ccSf.Output())
+		t.Equal(ccSfRes.status, 0, "cc link Tier 1 Net+FS failed: " + ccSfRes.stdout + ccSfRes.stderr)
+
+		var runSf = process.Command.New(sfBin)
+		let runSfRes = t.AssertOk(runSf.Output())
+		t.Equal(runSfRes.status, 0, "run Tier 1 Net+FS failed: " + runSfRes.stderr)
+		t.Equal(runSfRes.stdout.Trim(), "sf:6:efghij")
+	}
+}

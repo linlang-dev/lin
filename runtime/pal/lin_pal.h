@@ -233,6 +233,102 @@ void* lin_pal_tls_get(uint32_t slot);
 /* Write per-thread opaque pointer `val` into TLS `slot` (slots 0..63). */
 void lin_pal_tls_set(uint32_t slot, void* val);
 
+/* --- Optional Tier 1 Networking PAL Contract (10 symbols, opt-in via `-P pal_net=true`) ---
+ *
+ * Default `*-custom` targets keep `BuildTarget.HAS_NET == false` and NEVER import any symbol
+ * below (preserving the strict 10-symbol Tier 0 pure-memory contract). Passing `-P pal_net=true`
+ * (or `[params] pal_net = "true"` in `lin.toml`) enables `BuildTarget.HAS_NET == true` on
+ * `x86_64-custom` / `aarch64-custom` and backs `std.net` / `std.tls` / `std.http` exclusively
+ * with these 10 hooks (works single-threaded without `pal_threads` or `pal_fs`).
+ */
+
+/* Address families for `lin_pal_addr.family`. */
+#define LIN_PAL_AF_UNSPEC 0u
+#define LIN_PAL_AF_INET   4u
+#define LIN_PAL_AF_INET6  6u
+
+/* Protocol and address-family flags for `lin_pal_net_open`. */
+#define LIN_PAL_NET_TCP  0x01u
+#define LIN_PAL_NET_UDP  0x02u
+#define LIN_PAL_NET_IPV4 0x04u
+#define LIN_PAL_NET_IPV6 0x08u
+
+/* Socket options and half-close operations for `lin_pal_net_setopt`. */
+#define LIN_PAL_SOCKOPT_NODELAY        1u
+#define LIN_PAL_SOCKOPT_KEEPALIVE      2u
+#define LIN_PAL_SOCKOPT_REUSEADDR      3u
+#define LIN_PAL_SOCKOPT_V6ONLY         4u
+#define LIN_PAL_SOCKOPT_SHUTDOWN_READ  5u
+#define LIN_PAL_SOCKOPT_SHUTDOWN_WRITE 6u
+#define LIN_PAL_SOCKOPT_SHUTDOWN_BOTH  7u
+
+/* Readiness event bitmask flags for `lin_pal_poll_item`. */
+#define LIN_PAL_POLL_IN  0x01u
+#define LIN_PAL_POLL_OUT 0x02u
+#define LIN_PAL_POLL_ERR 0x04u
+#define LIN_PAL_POLL_HUP 0x08u
+
+/* Fixed 20-byte portable IPv4/IPv6 endpoint address (network byte order `port_be` and `ip`).
+ * - `family == LIN_PAL_AF_INET`  (4): IPv4 octets in `ip[0..3]`, `ip[4..15]` zeroed.
+ * - `family == LIN_PAL_AF_INET6` (6): IPv6 octets in `ip[0..15]`. */
+typedef struct lin_pal_addr {
+	uint8_t family;
+	uint8_t pad;
+	uint16_t port_be;
+	uint8_t ip[16];
+} lin_pal_addr;
+
+/* Portable readiness poll descriptor for `lin_pal_net_poll` (16 bytes). */
+typedef struct lin_pal_poll_item {
+	int64_t sock;
+	uint32_t events;
+	uint32_t revents;
+} lin_pal_poll_item;
+
+/* Open a TCP or UDP socket (`LIN_PAL_NET_TCP|UDP` combined with `LIN_PAL_NET_IPV4|IPV6`).
+ * Returns opaque non-negative handle (>= 0) on success or negative `LIN_PAL_ERR_*`. */
+int64_t lin_pal_net_open(uint32_t proto_flags);
+
+/* Bind `sock` to `addr`; if `backlog >= 0`, also transition `sock` to listening state (`backlog < 0`: bind only).
+ * Returns 0 on success or negative `LIN_PAL_ERR_*`. */
+int32_t lin_pal_net_bind_listen(int64_t sock, const lin_pal_addr* addr, int32_t backlog);
+
+/* Accept an incoming connection on `listener`, optionally writing the peer endpoint to `out_peer`.
+ * `timeout_ns`: `< 0` non-blocking (`LIN_PAL_ERR_WOULD_BLOCK`), `0` infinite wait, `> 0` wait up to `timeout_ns` ns.
+ * Returns accepted socket handle (>= 0) on success or negative `LIN_PAL_ERR_*`. */
+int64_t lin_pal_net_accept(int64_t listener, lin_pal_addr* out_peer, int64_t timeout_ns);
+
+/* Connect `sock` to `addr` (`timeout_ns`: `< 0` non-blocking, `0` infinite, `> 0` timeout in ns).
+ * Returns 0 on success or negative `LIN_PAL_ERR_*`. */
+int32_t lin_pal_net_connect(int64_t sock, const lin_pal_addr* addr, int64_t timeout_ns);
+
+/* Receive up to `cap` bytes from `sock` into `dst`, optionally writing sender endpoint to `out_from`
+ * (for UDP `recvfrom`; pass NULL for connected TCP/UDP `recv`).
+ * `timeout_ns`: `< 0` non-blocking (`LIN_PAL_ERR_WOULD_BLOCK`), `0` infinite, `> 0` timeout in ns.
+ * Returns bytes read (>= 0, 0 on TCP EOF) or negative `LIN_PAL_ERR_*`. */
+int64_t lin_pal_net_recv(int64_t sock, uint8_t* dst, size_t cap, lin_pal_addr* out_from, int64_t timeout_ns);
+
+/* Send up to `len` bytes from `src` on `sock`, optionally specifying destination `to`
+ * (for UDP `sendto`; pass NULL for connected TCP/UDP `send`).
+ * `timeout_ns`: `< 0` non-blocking, `0` infinite, `> 0` timeout in ns.
+ * Returns bytes sent (>= 0) or negative `LIN_PAL_ERR_*`. */
+int64_t lin_pal_net_send(int64_t sock, const uint8_t* src, size_t len, const lin_pal_addr* to, int64_t timeout_ns);
+
+/* Configure socket option or half-close (`LIN_PAL_SOCKOPT_*`). Returns 0 or negative `LIN_PAL_ERR_*`. */
+int32_t lin_pal_net_setopt(int64_t sock, uint32_t opt, int64_t val);
+
+/* Query local (`peer == 0`) or remote (`peer != 0`) endpoint of `sock` into `out_addr`.
+ * Returns 0 on success or negative `LIN_PAL_ERR_*`. */
+int32_t lin_pal_net_getaddr(int64_t sock, int32_t peer, lin_pal_addr* out_addr);
+
+/* Close `sock`. Returns 0 on success or negative `LIN_PAL_ERR_*`. */
+int32_t lin_pal_net_close(int64_t sock);
+
+/* Wait for readiness on `items[0..count)` (`timeout_ns`: `< 0` infinite, `0` immediate poll, `> 0` ns).
+ * Writes `LIN_PAL_POLL_*` bits to each `items[i].revents`.
+ * Returns number of ready descriptors (>= 0) or negative `LIN_PAL_ERR_*`. */
+int32_t lin_pal_net_poll(lin_pal_poll_item* items, size_t count, int64_t timeout_ns);
+
 #ifdef __cplusplus
 }
 #endif
