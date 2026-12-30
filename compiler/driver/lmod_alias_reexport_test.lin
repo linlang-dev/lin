@@ -1,7 +1,9 @@
 @file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
 
+import diag
 import ir
 import manifest
+import sem
 import std.fs
 import std.os
 import std.testing
@@ -301,4 +303,273 @@ fun TestLmodTransitiveAliasAndPubImportLinkAndInvalidation(t: ^testing.Test) {
 		},
 		"calling non-re-exported sub.UnexportedFn via facade must fail compilation",
 	)
+}
+
+@Test
+fun TestIssue166LoaderAndLmodComplementaryFileWhenReexport(t: ^testing.Test) {
+	let prevCacheDir = os.LookupEnv("LIN_CACHE_DIR")
+	let prevCache = os.LookupEnv("LIN_CACHE")
+	let prevLmod = os.LookupEnv("LIN_LMOD")
+	defer {
+		match prevCacheDir {
+			.Some(v) => _ = os.SetEnv("LIN_CACHE_DIR", v)
+			.None => _ = os.UnsetEnv("LIN_CACHE_DIR")
+		}
+		match prevCache {
+			.Some(v) => _ = os.SetEnv("LIN_CACHE", v)
+			.None => _ = os.UnsetEnv("LIN_CACHE")
+		}
+		match prevLmod {
+			.Some(v) => _ = os.SetEnv("LIN_LMOD", v)
+			.None => _ = os.UnsetEnv("LIN_LMOD")
+		}
+	}
+	_ = os.UnsetEnv("LIN_CACHE")
+	_ = os.UnsetEnv("LIN_LMOD")
+
+	let root = t.TempDir()
+	let appDir = root + "/lin_redis_repro"
+	let engineDir = appDir + "/src/engine"
+	let cacheDir = root + "/lmod_cache_166"
+	_ = fs.EnsureDir(engineDir)
+	_ = fs.EnsureDir(cacheDir)
+	_ = os.SetEnv("LIN_CACHE_DIR", cacheDir)
+
+	_ = fs.WriteText(appDir + "/lin.toml", """
+		[package]
+		name = "lin-redis"
+		version = "0.1.0"
+		entry = "src"
+		""")
+
+	// Pruned branch contains an unavailable conditional import and @file:Bare to verify the loader
+	// neither follows pruned imports nor leaks pruned file attributes into active builds.
+	_ = fs.WriteText(engineDir + "/lock_threads.lin", """
+		@file:When(BuildTarget.HAS_THREADS)
+
+		pub struct StoreLock {
+			internal ch: Channel[Bool]
+		}
+
+		pub fun NewStoreLock() -> StoreLock {
+			StoreLock{ ch: Channel[Bool].New(1) }
+		}
+
+		pub fun LockModeTag(l: StoreLock) -> I64 {
+			_ = l.ch
+			11
+		}
+		""")
+	_ = fs.WriteText(engineDir + "/lock_nothreads.lin", """
+		@file:When(!BuildTarget.HAS_THREADS)
+		@file:Bare
+
+		import nonexistent.unavailable_nothreads_dep
+
+		pub struct StoreLock {
+			internal dummy: Bool
+		}
+
+		pub fun NewStoreLock() -> StoreLock {
+			StoreLock{ dummy: true }
+		}
+
+		pub fun LockModeTag(l: StoreLock) -> I64 {
+			if l.dummy { 22 } else { 0 }
+		}
+		""")
+	_ = fs.WriteText(appDir + "/src/lin_redis.lin", """
+		import lin_redis.engine as engine
+
+		pub alias StoreLock = engine.StoreLock
+		pub alias NewStoreLock = engine.NewStoreLock
+		pub alias LockModeTag = engine.LockModeTag
+
+		pub fun Main() {
+			let lk: StoreLock = NewStoreLock()
+			Println("LOCK166=" + LockModeTag(lk).ToString())
+		}
+		""")
+
+	let spec = target.HostTargetSpec()
+	let exeExt = spec.ExeSuffix()
+	let cwd = os.Cwd().Ok() ?? "."
+	let rtDir = cwd + "/runtime"
+	let ctx = manifest.ResolveTargetContext(appDir)
+
+	// 1. Direct loader + sem check on host target (HAS_THREADS=true): passes & skips unavailable import in pruned file
+	let hostSess = ir.NewCompileSessionForTarget(spec.OsName(), spec.ArchName())
+	hostSess.depOffline = true
+	let dsHost = NewDiagSession(false)
+	let hostFiles = LoadAndParseEntryWithStdForSession(ctx.entry, ctx.projectDir, [:], false, "", hostSess, dsHost)
+	let hostEnv = sem.BuildTypeEnvWithConfig(hostFiles, hostSess.SemBuildConfig())
+	hostEnv.CheckAll()
+	if hostEnv.errors.Len() > 0 {
+		t.Log("unexpected #166 host sem err: " + hostEnv.errors[0].FormatPlain())
+	}
+	t.Equal(hostEnv.errors.Len(), 0)
+	t.Assert(!hostEnv.isBareMode, "pruned @file:Bare file must not leak into host build")
+
+	// 2. Cold .lmod build + execution -> succeeds and produces threaded tag
+	let out1 = root + "/lock166_1" + exeExt
+	let sess1 = ir.NewCompileSessionForTarget(spec.OsName(), spec.ArchName())
+	let ds1 = NewDiagSession(false)
+	let r1 = TryBuildLmodIncremental(
+		ctx,
+		spec,
+		out1,
+		"",
+		rtDir,
+		false,
+		false,
+		false,
+		false,
+		false,
+		false,
+		false,
+		true,
+		false,
+		sess1,
+		ds1,
+	)
+	t.Assert(
+		match r1 {
+			.DoneOk => true
+			_ => false
+		},
+		"cold .lmod build with complementary @file:When re-export must succeed",
+	)
+	let run1 = RunCompiledExe(t, out1)
+	t.Equal(run1.status, 0, "run1 failed: " + run1.stderr)
+	t.Equal(run1.stdout.Trim(), "LOCK166=11")
+
+	// 3. Warm .lmod rebuild -> succeeds from cache
+	let out2 = root + "/lock166_2" + exeExt
+	let sess2 = ir.NewCompileSessionForTarget(spec.OsName(), spec.ArchName())
+	let ds2 = NewDiagSession(false)
+	let r2 = TryBuildLmodIncremental(
+		ctx,
+		spec,
+		out2,
+		"",
+		rtDir,
+		false,
+		false,
+		false,
+		false,
+		false,
+		false,
+		false,
+		true,
+		false,
+		sess2,
+		ds2,
+	)
+	t.Assert(
+		match r2 {
+			.DoneOk => true
+			_ => false
+		},
+		"warm .lmod rebuild with complementary @file:When re-export must succeed",
+	)
+	let run2 = RunCompiledExe(t, out2)
+	t.Equal(run2.status, 0, "run2 failed: " + run2.stderr)
+	t.Equal(run2.stdout.Trim(), "LOCK166=11")
+
+	// 4. Break complementarity in the pruned file (rename StoreLock -> OtherLock):
+	//    incremental .lmod fast path MUST detect the API change and reject the unguarded re-export with SEM065!
+	_ = fs.WriteText(engineDir + "/lock_nothreads.lin", """
+		@file:When(!BuildTarget.HAS_THREADS)
+		@file:Bare
+
+		import nonexistent.unavailable_nothreads_dep
+
+		pub struct OtherLock {
+			internal dummy: Bool
+		}
+
+		pub fun NewStoreLock() -> OtherLock {
+			OtherLock{ dummy: true }
+		}
+
+		pub fun LockModeTag(l: OtherLock) -> I64 {
+			if l.dummy { 22 } else { 0 }
+		}
+		""")
+
+	let negSess = ir.NewCompileSessionForTarget(spec.OsName(), spec.ArchName())
+	negSess.depOffline = true
+	let dsNeg = NewDiagSession(false)
+	let negFiles = LoadAndParseEntryWithStdForSession(ctx.entry, ctx.projectDir, [:], false, "", negSess, dsNeg)
+	let negEnv = sem.BuildTypeEnvWithConfig(negFiles, negSess.SemBuildConfig())
+	negEnv.CheckAll()
+	t.Assert(negEnv.errors.Len() >= 1, "expected SEM065 after removing complementary StoreLock")
+	t.Equal(negEnv.errors[0].code, diag.DiagCode.SEM065)
+
+	let out3 = root + "/lock166_3" + exeExt
+	let sess3 = ir.NewCompileSessionForTarget(spec.OsName(), spec.ArchName())
+	let ds3 = NewDiagSession(false)
+	let r3 = TryBuildLmodIncremental(
+		ctx,
+		spec,
+		out3,
+		"",
+		rtDir,
+		false,
+		false,
+		false,
+		false,
+		false,
+		false,
+		false,
+		true,
+		false,
+		sess3,
+		ds3,
+	)
+	t.Assert(
+		match r3 {
+			.DoneErr => true
+			_ => false
+		},
+		"incremental .lmod rebuild must invalidate and fail when complementary @file:When symbol is removed",
+	)
+
+	// 5. Cross-target loader + sem check on wasm32-wasi (HAS_THREADS=false) with unavailable import in threaded file
+	let wasmDir = root + "/lin_redis_wasm"
+	let wasmEngDir = wasmDir + "/src/engine"
+	_ = fs.EnsureDir(wasmEngDir)
+	_ = fs.WriteText(wasmDir + "/lin.toml", """
+		[package]
+		name = "lin-redis-wasm"
+		version = "0.1.0"
+		entry = "src"
+		""")
+	_ = fs.WriteText(wasmEngDir + "/lock_threads.lin", """
+		@file:When(BuildTarget.HAS_THREADS)
+		import nonexistent.threads_only_dep
+		pub struct StoreLock {
+			internal ch: Channel[Bool]
+		}
+		""")
+	_ = fs.WriteText(wasmEngDir + "/lock_nothreads.lin", """
+		@file:When(!BuildTarget.HAS_THREADS)
+		pub struct StoreLock {
+			internal dummy: Bool
+		}
+		""")
+	_ = fs.WriteText(wasmDir + "/src/lib.lin", """
+		pub import lin_redis_wasm.engine { StoreLock }
+		""")
+	let wCtx = manifest.ResolveTargetContext(wasmDir)
+	let wSess = ir.NewCompileSessionForTarget("wasi", "wasm32")
+	wSess.depOffline = true
+	let dsW = NewDiagSession(false)
+	let wFiles = LoadAndParseEntryWithStdForSession(wCtx.entry, wCtx.projectDir, [:], false, "", wSess, dsW)
+	let wEnv = sem.BuildTypeEnvWithConfig(wFiles, wSess.SemBuildConfig())
+	wEnv.CheckAll()
+	if wEnv.errors.Len() > 0 {
+		t.Log("unexpected #166 wasm32-wasi sem err: " + wEnv.errors[0].FormatPlain())
+	}
+	t.Equal(wEnv.errors.Len(), 0)
 }
