@@ -1,0 +1,385 @@
+@file:When(BuildTarget.ARCH != .Js && BuildTarget.ARCH != .Wasm32)
+
+// SIMD-accelerated long-span scanners for `Lexer` (line comments, nested block comments,
+// plain/raw single-line strings, and escaped/interpolated/multiline string segments).
+// Strictly uses `core.simd.U8x16` (stage0-compatible across x86_64/AArch64/RV64/LoongArch64).
+
+import core.simd
+
+/// Branchless, call-free trailing-zero count for a non-zero 16-bit bitmask (`1..0xFFFF`).
+/// Avoids runtime `cpu.FeatureMask()` calls inside SIMD hot loops so scanners stay leaf
+/// functions and keep splatted `U8x16` constants live in vector registers.
+@Inline
+fun Ctz16NonZero(m: U32) -> I64 {
+	var v = m - 1u32 & ~m & 0xFFFFu32
+	v = v - ((v >> 1u32) & 0x5555u32)
+	v = (v & 0x3333u32) + ((v >> 2u32) & 0x3333u32)
+	v = v + (v >> 4u32) & 0x0F0Fu32
+	(v + (v >> 8u32) & 0x1Fu32) as I64
+}
+
+@When(BuildTarget.ARCH == .AArch64) {
+	@Inline
+	fun LexBlockStopMask(v: simd.U8x16, vNl: simd.U8x16, vStar: simd.U8x16, vSlash: simd.U8x16) -> U32 {
+		let vZero = simd.U8x16.Zero()
+		v.BitXor(vNl).Min(v.BitXor(vStar)).Min(v.BitXor(vSlash)).EqMask(vZero)
+	}
+
+	@Inline
+	fun LexStrStopMask(
+		v: simd.U8x16,
+		vQuote: simd.U8x16,
+		vSlash: simd.U8x16,
+		vDollar: simd.U8x16,
+		vNl: simd.U8x16,
+		vCr: simd.U8x16,
+	) -> U32 {
+		let vZero = simd.U8x16.Zero()
+		v.BitXor(vQuote)
+			.Min(v.BitXor(vSlash))
+			.Min(v.BitXor(vDollar))
+			.Min(v.BitXor(vNl))
+			.Min(v.BitXor(vCr))
+			.EqMask(vZero)
+	}
+}
+
+@When(BuildTarget.ARCH != .AArch64) {
+	@Inline
+	fun LexBlockStopMask(v: simd.U8x16, vNl: simd.U8x16, vStar: simd.U8x16, vSlash: simd.U8x16) -> U32 {
+		v.EqMask(vNl) | v.EqMask(vStar) | v.EqMask(vSlash)
+	}
+
+	@Inline
+	fun LexStrStopMask(
+		v: simd.U8x16,
+		vQuote: simd.U8x16,
+		vSlash: simd.U8x16,
+		vDollar: simd.U8x16,
+		vNl: simd.U8x16,
+		vCr: simd.U8x16,
+	) -> U32 {
+		v.EqMask(vQuote) | v.EqMask(vSlash) | v.EqMask(vDollar) | v.EqMask(vNl) | v.EqMask(vCr)
+	}
+}
+
+@Inline
+@NoGC
+@Unsafe
+fun PtrMatchesHashes(p: *U8, pos: I64, slen: I64, n: I64) -> Bool {
+	if pos + n > slen {
+		return false
+	}
+	var k: I64 = 0
+	for k < n {
+		if p[pos + k] != b'#' {
+			return false
+		}
+		k += 1
+	}
+	true
+}
+
+/// Scans forward from `start` until the first `'\n'` or `slen` using 16-byte `U8x16` chunks
+/// (32-byte unrolled fast loop using two independent `U8x16` loads + 16-byte + scalar tail).
+pub fun ScanToNewline(src: String, start: I64, slen: I64) -> I64 {
+	if start >= slen {
+		return slen
+	}
+	var res = start
+	fixed (src) {
+		unsafe {
+			let p = src.AsPtr()
+			var i = start
+			if slen - i >= 16 {
+				let vNl = simd.U8x16.Splat(b'\n')
+				for i + 32 <= slen {
+					let m0 = simd.U8x16.Load(p + i).EqMask(vNl)
+					let m1 = simd.U8x16.Load(p + i + 16).EqMask(vNl)
+					if (m0 | m1) != 0u32 {
+						res = if m0 != 0u32 {
+							i + Ctz16NonZero(m0)
+						} else {
+							i + 16 + Ctz16NonZero(m1)
+						}
+						return res
+					}
+					i += 32
+				}
+				if i + 16 <= slen {
+					let m = simd.U8x16.Load(p + i).EqMask(vNl)
+					if m != 0u32 {
+						res = i + Ctz16NonZero(m)
+						return res
+					}
+					i += 16
+				}
+			}
+			for i < slen && p[i] != b'\n' {
+				i += 1
+			}
+			res = i
+		}
+	}
+	res
+}
+
+/// Scans a nested `/* ... */` block comment starting immediately after the opening `/*`.
+/// Returns `.(endPos, newLine, newLineStart, remainingDepth)` while preserving exact line numbers
+/// and nested `/*`/`*/` pairs across 16-byte boundaries.
+pub fun ScanBlockComment(
+	src: String,
+	start: I64,
+	slen: I64,
+	curLine: I64,
+	curLineStart: I64,
+) -> struct(I64, I64, I64, I64) {
+	var pos = start
+	var ln = curLine
+	var lnStart = curLineStart
+	var depth: I64 = 1
+	if pos < slen {
+		fixed (src) {
+			unsafe {
+				let p = src.AsPtr()
+				if slen - pos >= 16 {
+					let vNl = simd.U8x16.Splat(b'\n')
+					let vStar = simd.U8x16.Splat(b'*')
+					let vSlash = simd.U8x16.Splat(b'/')
+					for pos + 16 <= slen && depth > 0 {
+						let v = simd.U8x16.Load(p + pos)
+						var m = LexBlockStopMask(v, vNl, vStar, vSlash)
+						if m == 0u32 {
+							pos += 16
+							continue
+						}
+						let base = pos
+						var nextMin = pos
+						for m != 0u32 {
+							let idx = Ctz16NonZero(m)
+							m = m & m - 1u32
+							let hit = base + idx
+							if hit < nextMin {
+								continue
+							}
+							let cb = p[hit]
+							if cb == b'\n' {
+								ln += 1
+								lnStart = hit + 1
+								nextMin = hit + 1
+							} else if cb == b'/' && hit + 1 < slen && p[hit + 1] == b'*' {
+								depth += 1
+								nextMin = hit + 2
+							} else if cb == b'*' && hit + 1 < slen && p[hit + 1] == b'/' {
+								depth -= 1
+								nextMin = hit + 2
+								if depth == 0 {
+									pos = nextMin
+									break
+								}
+							}
+						}
+						if depth == 0 {
+							break
+						}
+						pos = if nextMin > base + 16 {
+							nextMin
+						} else {
+							base + 16
+						}
+					}
+				}
+				for pos < slen && depth > 0 {
+					let cb = p[pos]
+					if cb == b'/' && pos + 1 < slen && p[pos + 1] == b'*' {
+						pos += 2
+						depth += 1
+						continue
+					}
+					if cb == b'*' && pos + 1 < slen && p[pos + 1] == b'/' {
+						pos += 2
+						depth -= 1
+						continue
+					}
+					pos += 1
+					if cb == b'\n' {
+						ln += 1
+						lnStart = pos
+					}
+				}
+			}
+		}
+	}
+	.(pos, ln, lnStart, depth)
+}
+
+/// Scans a plain single-line string (`hashCount == 0`) with no escapes, interpolation, or newlines.
+/// Returns the index of the closing `"` on success, or `-1` to fall back to the general lexer.
+pub fun ScanPlainStr0(src: String, contentStart: I64, slen: I64) -> I64 {
+	if contentStart < 0 || contentStart >= slen {
+		return -1
+	}
+	var res = -1
+	fixed (src) {
+		unsafe {
+			let p = src.AsPtr()
+			if p[contentStart] == b'"' {
+				return contentStart
+			}
+			var i = contentStart
+			if slen - i >= 16 {
+				let vQuote = simd.U8x16.Splat(b'"')
+				let vSlash = simd.U8x16.Splat(b'\\')
+				let vDollar = simd.U8x16.Splat(b'$')
+				let vNl = simd.U8x16.Splat(b'\n')
+				let vCr = simd.U8x16.Splat(b'\r')
+				for i + 16 <= slen {
+					let v = simd.U8x16.Load(p + i)
+					var m = LexStrStopMask(v, vQuote, vSlash, vDollar, vNl, vCr)
+					for m != 0u32 {
+						let hit = i + Ctz16NonZero(m)
+						m = m & m - 1u32
+						let sb = p[hit]
+						if sb == b'"' {
+							res = hit
+							return res
+						}
+						if sb == b'$' {
+							if hit + 1 < slen && p[hit + 1] == b'{' {
+								return -1
+							}
+							continue
+						}
+						return -1
+					}
+					i += 16
+				}
+			}
+			for i < slen {
+				let sb = p[i]
+				if sb == b'"' {
+					res = i
+					break
+				}
+				if sb == b'\\' || sb == b'\n' || sb == b'\r' {
+					break
+				}
+				if sb == b'$' && i + 1 < slen && p[i + 1] == b'{' {
+					break
+				}
+				i += 1
+			}
+		}
+	}
+	res
+}
+
+/// Scans a plain raw single-line string (`hashCount > 0`, e.g. `#"..."#`) with no raw escapes,
+/// raw interpolation, or newlines. Returns closing `"` index on success, or `-1` on fallback.
+pub fun ScanPlainStrWithHashes(src: String, contentStart: I64, slen: I64, hashCount: I64) -> I64 {
+	if contentStart < 0 || contentStart >= slen {
+		return -1
+	}
+	var res = -1
+	fixed (src) {
+		unsafe {
+			let p = src.AsPtr()
+			var i = contentStart
+			if slen - i >= 16 {
+				let vQuote = simd.U8x16.Splat(b'"')
+				let vSlash = simd.U8x16.Splat(b'\\')
+				let vDollar = simd.U8x16.Splat(b'$')
+				let vNl = simd.U8x16.Splat(b'\n')
+				let vCr = simd.U8x16.Splat(b'\r')
+				for i + 16 <= slen {
+					let v = simd.U8x16.Load(p + i)
+					var m = LexStrStopMask(v, vQuote, vSlash, vDollar, vNl, vCr)
+					for m != 0u32 {
+						let hit = i + Ctz16NonZero(m)
+						m = m & m - 1u32
+						let sb = p[hit]
+						if sb == b'"' {
+							if PtrMatchesHashes(p, hit + 1, slen, hashCount) {
+								res = hit
+								return res
+							}
+							continue
+						}
+						if sb == b'\n' || sb == b'\r' {
+							return -1
+						}
+						if sb == b'\\' {
+							if PtrMatchesHashes(p, hit + 1, slen, hashCount) {
+								return -1
+							}
+							continue
+						}
+						if PtrMatchesHashes(p, hit + 1, slen, hashCount) &&
+								hit + 1 + hashCount < slen && p[hit + 1 + hashCount] == b'{' {
+							return -1
+						}
+					}
+					i += 16
+				}
+			}
+			for i < slen {
+				let sb = p[i]
+				if sb == b'"' && PtrMatchesHashes(p, i + 1, slen, hashCount) {
+					res = i
+					break
+				}
+				if sb == b'\n' || sb == b'\r' {
+					break
+				}
+				if sb == b'\\' && PtrMatchesHashes(p, i + 1, slen, hashCount) {
+					break
+				}
+				if sb == b'$' && PtrMatchesHashes(p, i + 1, slen, hashCount) &&
+						i + 1 + hashCount < slen && p[i + 1 + hashCount] == b'{' {
+					break
+				}
+				i += 1
+			}
+		}
+	}
+	res
+}
+
+/// Scans forward from `start` until the first string-special byte (`'\n'`, `'\r'`, `'"'`, `'\\'`, `'$'`) or `slen`.
+pub fun ScanStrSegStop(src: String, start: I64, slen: I64) -> I64 {
+	if start >= slen {
+		return slen
+	}
+	var res = start
+	fixed (src) {
+		unsafe {
+			let p = src.AsPtr()
+			var i = start
+			if slen - i >= 16 {
+				let vQuote = simd.U8x16.Splat(b'"')
+				let vSlash = simd.U8x16.Splat(b'\\')
+				let vDollar = simd.U8x16.Splat(b'$')
+				let vNl = simd.U8x16.Splat(b'\n')
+				let vCr = simd.U8x16.Splat(b'\r')
+				for i + 16 <= slen {
+					let v = simd.U8x16.Load(p + i)
+					let m = LexStrStopMask(v, vQuote, vSlash, vDollar, vNl, vCr)
+					if m != 0u32 {
+						res = i + Ctz16NonZero(m)
+						return res
+					}
+					i += 16
+				}
+			}
+			for i < slen {
+				let nb = p[i]
+				if nb == b'\n' || nb == b'\r' || nb == b'"' || nb == b'\\' || nb == b'$' {
+					break
+				}
+				i += 1
+			}
+			res = i
+		}
+	}
+	res
+}
