@@ -2,6 +2,7 @@
 
 import std.fs
 import ir
+import target
 import backend.natcore
 
 fun X64MatchSimdOp(sym: String, curFnName: String, cpuBaselineMask: U64) -> ir.SimdOpDesc {
@@ -158,6 +159,75 @@ fun NatIsCallerSavedGpr(reg: I64, isSysV: Bool) -> Bool {
 	reg == REG_RCX || reg == REG_RDX || reg == REG_R8 || reg == REG_R9 || (isSysV && (reg == REG_RSI || reg == REG_RDI))
 }
 
+/// Returns true when the target supports inline TLS fast-path access with a register-preserving cold slow path.
+/// Disabled for `--shared` libraries, `*-custom`, and libc-backed POSIX targets (which keep `call __lin_tls_get`).
+pub fun X64CanInlineTls(spec: target.TargetSpec, isShared: Bool, useLinuxSyscall: Bool) -> Bool {
+	if isShared || spec.IsCustom() || !spec.HasThreads() {
+		return false
+	}
+	spec.os == .Windows || (spec.IsLinux() && useLinuxSyscall)
+}
+
+fun X64CollectInstReadVRegs(inst: ir.IrInst, outList: List[I64]) {
+	match inst {
+		.ZeroMem(a, _) | .FieldAddr(_, a, _) | .Load(_, a, _, _, _) | .GcLoad(_, a, _, _, _) |
+			.RawLoad(_, a, _, _, _) | .UnaryOp(_, _, a, _) | .Cast(_, a, _, _) | .Move(_, a, _, _) |
+			.MakeClosure(_, _, a) | .MakeDynBox(_, a, _) | .DynIsType(_, a, _) |
+			.DynDowncast(_, a, _, _, _) | .RecoverCall(_, _, a, _, _) | .PinEnter(a) | .PinExit(a) |
+			.DeferRunUntil(a) | .Panic(a) => {
+			if a >= 0 {
+				outList.Push(a)
+			}
+		}
+		.IndexAddr(_, a, b, _) | .Store(a, _, b, _, _) | .GcStore(a, _, b, _, _) |
+			.RawStore(a, _, b, _, _) | .CopyMem(a, b, _) | .BinOp(_, _, a, b, _) |
+			.Cmp(_, _, a, b, _) | .DeferPush(_, a, b) => {
+			if a >= 0 {
+				outList.Push(a)
+			}
+			if b >= 0 {
+				outList.Push(b)
+			}
+		}
+		.CallDirect(_, _, args, _, _) | .CallExtern(_, _, _, args, _, _, _, _) => {
+			for a in args {
+				if a >= 0 {
+					outList.Push(a)
+				}
+			}
+		}
+		.CallIndirect(_, fv, args, _, _, _) | .CallDyn(_, fv, _, args, _, _) => {
+			if fv >= 0 {
+				outList.Push(fv)
+			}
+			for a in args {
+				if a >= 0 {
+					outList.Push(a)
+				}
+			}
+		}
+		.AtomicOp(_, _, p, v, ex, _) => {
+			if p >= 0 {
+				outList.Push(p)
+			}
+			if v >= 0 {
+				outList.Push(v)
+			}
+			if ex >= 0 {
+				outList.Push(ex)
+			}
+		}
+		.InlineAsm(_, ops, _, _) => {
+			for op in ops {
+				if op.vreg >= 0 {
+					outList.Push(op.vreg)
+				}
+			}
+		}
+		_ => {}
+	}
+}
+
 pub fun PlanFunctionFrameAndRegs(
 	fn: ^ir.IrFunc,
 	prog: ^ir.IrProgram,
@@ -167,6 +237,30 @@ pub fun PlanFunctionFrameAndRegs(
 	isRegPairRet: Bool,
 	targetIsSysV: Bool,
 	importedFuncAbis: Map[String, String],
+) -> NatFuncPlan {
+	PlanFunctionFrameAndRegsWithTls(
+		fn,
+		prog,
+		tlsOffsets,
+		fnCanGc,
+		isSysV,
+		isRegPairRet,
+		targetIsSysV,
+		importedFuncAbis,
+		false,
+	)
+}
+
+pub fun PlanFunctionFrameAndRegsWithTls(
+	fn: ^ir.IrFunc,
+	prog: ^ir.IrProgram,
+	tlsOffsets: Map[String, I64],
+	fnCanGc: Bool,
+	isSysV: Bool,
+	isRegPairRet: Bool,
+	targetIsSysV: Bool,
+	importedFuncAbis: Map[String, String],
+	inlineTls: Bool,
 ) -> NatFuncPlan {
 	let useSysVCAbiCallee = isSysV && (fn.abi == "c" || fn.abi == "sysv64")
 	let nV = fn.vregs.Len()
@@ -187,26 +281,56 @@ pub fun PlanFunctionFrameAndRegs(
 	let vregNotGcBase = lv.vregNotGcBase
 	let clobbers: List[I64] = []
 	let multiClobbers: List[I64] = []
+	let nonTermClobbers: List[I64] = []
+	let nonTermMultiClobbers: List[I64] = []
 	let xmmClobbers: List[I64] = []
 	let safepointPositions: List[I64] = []
 	let rcxRdxClobbers: List[I64] = []
+	let inlineAsmPosSet: Set[I64] = []
 	let singleCallArg0: List[Bool] = []
+	let vCrossesTermCall: List[Bool] = []
 	var sci = 0
 	for sci < nV {
 		singleCallArg0.Push(false)
+		vCrossesTermCall.Push(false)
 		sci += 1
 	}
 	let cpuBaselineMask = prog.session.CpuBaselineForArch("x86_64")
 	let hasAvx2 = (cpuBaselineMask & 0xFFu64) == 0xFFu64
 	var pos = 0
 	for blk in fn.blocks {
+		let isTermBlk = match blk.term {
+			.Ret(_, _) | .Unreachable => true
+			_ => false
+		}
+		let termCallKind: List[I64] = if isTermBlk {
+			List[I64].WithCapacity(blk.insts.Len())
+		} else {
+			[]
+		}
+		var blkHasRefinedTermCall = false
 		for inst in blk.insts {
+			var termCk: I64 = 0
 			match inst {
 				.GlobalAddr(_, sym) => {
 					if tlsOffsets.Has(sym) {
-						clobbers.Push(pos)
-						multiClobbers.Push(pos)
-						xmmClobbers.Push(pos)
+						if inlineTls && (fn.isNoGC || !fnCanGc) {
+							// Inline TLS fast path + __lin_tls_get_preserve cold stub preserves all GPRs & XMMs.
+							// Only keep xmmClobbers under AVX2 to protect upper 128-bit YMM lanes.
+							if hasAvx2 {
+								xmmClobbers.Push(pos)
+							}
+						} else {
+							clobbers.Push(pos)
+							multiClobbers.Push(pos)
+							xmmClobbers.Push(pos)
+							if isTermBlk {
+								termCk = 2
+							} else {
+								nonTermClobbers.Push(pos)
+								nonTermMultiClobbers.Push(pos)
+							}
+						}
 					}
 				}
 				.GcStore(_, _, _, k, sz) => {
@@ -222,6 +346,12 @@ pub fun PlanFunctionFrameAndRegs(
 							clobbers.Push(pos)
 							multiClobbers.Push(pos)
 							xmmClobbers.Push(pos)
+							if isTermBlk {
+								termCk = 2
+							} else {
+								nonTermClobbers.Push(pos)
+								nonTermMultiClobbers.Push(pos)
+							}
 						}
 					}
 				}
@@ -294,33 +424,120 @@ pub fun PlanFunctionFrameAndRegs(
 						if !isSafeSingleArg {
 							multiClobbers.Push(pos)
 						}
+						if isTermBlk {
+							termCk = if isSafeSingleArg { 1 } else { 2 }
+						} else {
+							nonTermClobbers.Push(pos)
+							if !isSafeSingleArg {
+								nonTermMultiClobbers.Push(pos)
+							}
+						}
 					}
 				}
 				.CallExtern(_, _, _, _, _, _, _, _) | .CallIndirect(_, _, _, _, _, _) |
-					.CallDyn(_, _, _, _, _, _) | .DynDowncast(_, _, _, _, _) | .GcAlloc(_, _, _) |
-					.DeferPush(_, _, _) | .DeferMark(_) | .DeferRunUntil(_) |
+					.CallDyn(_, _, _, _, _, _) | .DynDowncast(_, _, _, _, _) | .GcAlloc(_, _, _) => {
+					clobbers.Push(pos)
+					multiClobbers.Push(pos)
+					xmmClobbers.Push(pos)
+					if isTermBlk {
+						termCk = 2
+					} else {
+						nonTermClobbers.Push(pos)
+						nonTermMultiClobbers.Push(pos)
+					}
+				}
+				.DeferPush(_, _, _) | .DeferMark(_) | .DeferRunUntil(_) |
 					.RecoverCall(_, _, _, _, _) | .Panic(_) => {
 					clobbers.Push(pos)
 					multiClobbers.Push(pos)
+					nonTermClobbers.Push(pos)
+					nonTermMultiClobbers.Push(pos)
 					xmmClobbers.Push(pos)
 				}
 				.Safepoint(arg) => {
 					if arg == 0 && !fn.isNoGC {
 						clobbers.Push(pos)
 						multiClobbers.Push(pos)
+						nonTermClobbers.Push(pos)
+						nonTermMultiClobbers.Push(pos)
 						safepointPositions.Push(pos)
 					}
 				}
 				.InlineAsm(_, ops, clobCsv, _) => {
+					inlineAsmPosSet.Add(pos)
 					if ops.Len() > 0 || (clobCsv != "" && clobCsv != "memory") {
 						clobbers.Push(pos)
 						multiClobbers.Push(pos)
+						nonTermClobbers.Push(pos)
+						nonTermMultiClobbers.Push(pos)
 						xmmClobbers.Push(pos)
 					}
 				}
 				_ => {}
 			}
+			if isTermBlk {
+				termCallKind.Push(termCk)
+				if termCk != 0 {
+					blkHasRefinedTermCall = true
+				}
+			}
 			pos += 1
+		}
+		if isTermBlk && blkHasRefinedTermCall {
+			// A block ending in `.Ret` or `.Unreachable` has zero CFG successors: a call inside it can
+			// only clobber vregs that are live later in this same block (or read as args of a multi-arg
+			// call here), never vregs used exclusively along disjoint fast-path blocks.
+			let liveAfter: Set[I64] = []
+			match blk.term {
+				.Ret(hv, v) => {
+					if hv && v >= 0 && v < nV {
+						liveAfter.Add(v)
+					}
+				}
+				_ => {}
+			}
+			let reads: List[I64] = []
+			var ti = blk.insts.Len() - 1
+			for ti >= 0 {
+				let tInst = blk.insts[ti]
+				let defV = ir.IrInstDefVReg(tInst)
+				if defV >= 0 {
+					_ = liveAfter.Delete(defV)
+				}
+				match tInst {
+					.InlineAsm(_, ops, _, _) => {
+						for op in ops {
+							if op.outVreg >= 0 {
+								_ = liveAfter.Delete(op.outVreg)
+							}
+						}
+					}
+					_ => {}
+				}
+				let ck = termCallKind[ti]
+				if ck != 0 {
+					for lvReg in liveAfter {
+						if lvReg >= 0 && lvReg < nV {
+							vCrossesTermCall[lvReg] = true
+						}
+					}
+				}
+				reads.Clear()
+				X64CollectInstReadVRegs(tInst, reads)
+				if ck == 2 {
+					for rv in reads {
+						if rv >= 0 && rv < nV {
+							vCrossesTermCall[rv] = true
+						}
+					}
+				}
+				for rv in reads {
+					if rv >= 0 && rv < nV {
+						liveAfter.Add(rv)
+					}
+				}
+				ti -= 1
+			}
 		}
 		pos += 1
 	}
@@ -950,8 +1167,9 @@ pub fun PlanFunctionFrameAndRegs(
 			_ = activeGpr.Pop()
 		}
 
-		let crossesCall = natcore.NatHasClobberInRange(clobbers, iv.startPos, iv.endPos - 1) ||
-			natcore.NatHasClobberInRange(multiClobbers, iv.startPos, iv.endPos)
+		let crossesCall = vCrossesTermCall[iv.vreg] ||
+			natcore.NatHasClobberInRange(nonTermClobbers, iv.startPos, iv.endPos - 1) ||
+			natcore.NatHasClobberInRange(nonTermMultiClobbers, iv.startPos, iv.endPos)
 		let crossesRcxRdx = natcore.NatHasClobberInRange(rcxRdxClobbers, iv.startPos, iv.endPos)
 		var freeReg = -1
 		var coalesceIdx = -1
@@ -1018,11 +1236,54 @@ pub fun PlanFunctionFrameAndRegs(
 			}
 		}
 		if freeReg < 0 {
-			for candidate in calleePool {
-				if (activeMask & (1 << candidate)) == 0 {
+			// Prefer already-saved callee-saved regs before opening a brand-new callee-saved reg.
+			var cidx = 0
+			for cidx < calleePool.Len() {
+				let candidate = calleePool[cidx]
+				if calleeUsed[cidx] && (activeMask & (1 << candidate)) == 0 {
 					freeReg = candidate
 					break
 				}
+				cidx += 1
+			}
+		}
+		if freeReg < 0 && !inlineAsmPosSet.Has(iv.startPos) {
+			// Reuse a caller-saved or already-saved register whose sole occupant dies at `iv.startPos`
+			// (e.g. `addr` consumed by `Load` or `idx` consumed by `IndexAddr`/`BinOp`) before opening
+			// a brand-new callee-saved register or spilling to stack.
+			var ai = 0
+			for ai < activeGpr.Len() {
+				let act = activeGpr[ai]
+				if act.endPos == iv.startPos &&
+						(!crossesCall || !NatIsCallerSavedGpr(act.physReg, isSysV)) &&
+						(!crossesRcxRdx || (act.physReg != REG_RCX && act.physReg != REG_RDX)) {
+					var sole = true
+					var aj = 0
+					for aj < activeGpr.Len() {
+						if aj != ai && activeGpr[aj].physReg == act.physReg {
+							sole = false
+							break
+						}
+						aj += 1
+					}
+					if sole {
+						freeReg = act.physReg
+						coalesceIdx = ai
+						break
+					}
+				}
+				ai += 1
+			}
+		}
+		if freeReg < 0 {
+			var cidx = 0
+			for cidx < calleePool.Len() {
+				let candidate = calleePool[cidx]
+				if !calleeUsed[cidx] && (activeMask & (1 << candidate)) == 0 {
+					freeReg = candidate
+					break
+				}
+				cidx += 1
 			}
 		}
 

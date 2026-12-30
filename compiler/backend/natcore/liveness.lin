@@ -39,6 +39,62 @@ fun AddVRegWeight(weights: List[I64], v: I64, w: I64) {
 	}
 }
 
+fun NatCollectBlockReadVRegs(blk: ^ir.IrBlock, nv: I64, outSet: Set[I64]) {
+	let add = (v: I64) => {
+		if v >= 0 && v < nv {
+			outSet.Add(v)
+		}
+	}
+	for inst in blk.insts {
+		match inst {
+			.ZeroMem(a, _) | .FieldAddr(_, a, _) | .Load(_, a, _, _, _) |
+				.GcLoad(_, a, _, _, _) | .RawLoad(_, a, _, _, _) | .UnaryOp(_, _, a, _) |
+				.Cast(_, a, _, _) | .Move(_, a, _, _) | .MakeClosure(_, _, a) |
+				.MakeDynBox(_, a, _) | .DynIsType(_, a, _) | .DynDowncast(_, a, _, _, _) |
+				.RecoverCall(_, _, a, _, _) | .PinEnter(a) | .PinExit(a) | .DeferRunUntil(a) |
+				.Panic(a) => add(a)
+			.IndexAddr(_, a, b, _) | .Store(a, _, b, _, _) | .GcStore(a, _, b, _, _) |
+				.RawStore(a, _, b, _, _) | .CopyMem(a, b, _) | .BinOp(_, _, a, b, _) |
+				.Cmp(_, _, a, b, _) | .DeferPush(_, a, b) => {
+				add(a)
+				add(b)
+			}
+			.CallDirect(_, _, args, _, _) | .CallExtern(_, _, _, args, _, _, _, _) => {
+				for a in args {
+					add(a)
+				}
+			}
+			.CallIndirect(_, fv, args, _, _, _) | .CallDyn(_, fv, _, args, _, _) => {
+				add(fv)
+				for a in args {
+					add(a)
+				}
+			}
+			.AtomicOp(_, _, p, v, ex, _) => {
+				add(p)
+				add(v)
+				add(ex)
+			}
+			.InlineAsm(_, ops, _, _) => {
+				for op in ops {
+					add(op.vreg)
+				}
+			}
+			_ => {}
+		}
+	}
+	match blk.term {
+		.CondBr(c, _, _) => add(c)
+		.Switch(v, _, _, _) => add(v)
+		.Ret(hv, v) => {
+			if hv {
+				add(v)
+			}
+		}
+		_ => {}
+	}
+}
+
 /// Computes vreg/slot live intervals, slot-address provenance, backward loop edges, and optional
 /// loop back-edge vreg interval extension for `fn`.
 ///
@@ -395,11 +451,16 @@ pub fun NatComputeFuncLiveness(
 		spos += 1
 	}
 
-	// Pass 4: Collect backward CFG edges and optionally extend vreg intervals to fixed point
+	// Pass 4: Collect backward CFG edges, compute CFG natural-loop depth, and optionally
+	// extend vreg intervals to fixed point (using exact reachable-read sets for acyclic
+	// backward jumps to cold shared exits so dead fast-path temps are not pinned open).
+	let nBlks = fn.blocks.Len()
 	let backStarts: List[I64] = []
 	let backEnds: List[I64] = []
+	let backFromBlks: List[I64] = []
+	let backToBlks: List[I64] = []
 	var bbi = 0
-	for bbi < fn.blocks.Len() {
+	for bbi < nBlks {
 		let bEnd = blkEndPos[bbi]
 		let targets: List[I64] = []
 		match fn.blocks[bbi].term {
@@ -420,9 +481,199 @@ pub fun NatComputeFuncLiveness(
 			if t >= 0 && t < blkStartPos.Len() && blkStartPos[t] <= bEnd {
 				backStarts.Push(blkStartPos[t])
 				backEnds.Push(bEnd)
+				backFromBlks.Push(bbi)
+				backToBlks.Push(t)
 			}
 		}
 		bbi += 1
+	}
+
+	let blkDepth: List[I64] = List[I64].WithCapacity(nBlks)
+	var bdi = 0
+	for bdi < nBlks {
+		blkDepth.Push(0)
+		bdi += 1
+	}
+	let backIsCycle: List[Bool] = List[Bool].WithCapacity(backStarts.Len())
+	let backAcyclicReads: List[List[I64]] = List[List[I64]].WithCapacity(backStarts.Len())
+	if backStarts.Len() > 0 && nBlks <= 2048 {
+		let succs: List[List[I64]] = List[List[I64]].WithCapacity(nBlks)
+		let preds: List[List[I64]] = List[List[I64]].WithCapacity(nBlks)
+		let hdrTails: List[List[I64]] = List[List[I64]].WithCapacity(nBlks)
+		var bi = 0
+		for bi < nBlks {
+			succs.Push([])
+			preds.Push([])
+			hdrTails.Push([])
+			bi += 1
+		}
+		bi = 0
+		for bi < nBlks {
+			let addEdge = (dst: I64) => {
+				if dst >= 0 && dst < nBlks {
+					succs[bi].Push(dst)
+					preds[dst].Push(bi)
+					if dst <= bi {
+						hdrTails[dst].Push(bi)
+					}
+				}
+			}
+			match fn.blocks[bi].term {
+				.Br(t) => addEdge(t)
+				.CondBr(_, tb, eb) => {
+					addEdge(tb)
+					if eb != tb {
+						addEdge(eb)
+					}
+				}
+				.Switch(_, _, cbs, db) => {
+					for cb in cbs {
+						addEdge(cb)
+					}
+					addEdge(db)
+				}
+				_ => {}
+			}
+			bi += 1
+		}
+		let fwdMark: List[I64] = List[I64].WithCapacity(nBlks)
+		let loopMark: List[I64] = List[I64].WithCapacity(nBlks)
+		var mi = 0
+		for mi < nBlks {
+			fwdMark.Push(0)
+			loopMark.Push(0)
+			mi += 1
+		}
+		var markGen = 0
+		let queue: List[I64] = []
+		var hdr = 0
+		for hdr < nBlks {
+			if hdrTails[hdr].Len() > 0 {
+				markGen += 1
+				// Forward reachability from `hdr` restricted to nodes >= `hdr`
+				// filters out exit edges that jump to an earlier block outside the loop.
+				queue.Clear()
+				fwdMark[hdr] = markGen
+				queue.Push(hdr)
+				var qh = 0
+				for qh < queue.Len() {
+					let cur = queue[qh]
+					qh += 1
+					for nx in succs[cur] {
+						if nx >= hdr && fwdMark[nx] != markGen {
+							fwdMark[nx] = markGen
+							queue.Push(nx)
+						}
+					}
+				}
+				// Reverse BFS from all true backedge latches back to `hdr` within `fwdMark`
+				queue.Clear()
+				var hasTrueBackedge = false
+				for tail in hdrTails[hdr] {
+					if fwdMark[tail] == markGen {
+						hasTrueBackedge = true
+						if loopMark[tail] != markGen {
+							loopMark[tail] = markGen
+							queue.Push(tail)
+						}
+					}
+				}
+				if hasTrueBackedge {
+					if loopMark[hdr] != markGen {
+						loopMark[hdr] = markGen
+						blkDepth[hdr] = blkDepth[hdr] + 1
+					}
+					qh = 0
+					for qh < queue.Len() {
+						let cur = queue[qh]
+						qh += 1
+						blkDepth[cur] = blkDepth[cur] + 1
+						if cur == hdr {
+							continue
+						}
+						for pr in preds[cur] {
+							if fwdMark[pr] == markGen && loopMark[pr] != markGen {
+								loopMark[pr] = markGen
+								queue.Push(pr)
+							}
+						}
+					}
+				}
+			}
+			hdr += 1
+		}
+
+		if extendVRegsForBackEdges {
+			// Classify each backward edge `fromBlk -> toBlk` via unrestricted forward BFS from `toBlk`.
+			// If `fromBlk` is reachable from `toBlk`, it is a true cycle (extend all crossing vregs);
+			// otherwise it is an acyclic jump to a cold shared exit (only extend vregs actually read
+			// in blocks reachable from `toBlk`).
+			let rSet: Set[I64] = []
+			var ebi = 0
+			for ebi < backStarts.Len() {
+				let fromB = backFromBlks[ebi]
+				let toB = backToBlks[ebi]
+				markGen += 1
+				queue.Clear()
+				fwdMark[toB] = markGen
+				queue.Push(toB)
+				var qh = 0
+				var isCyc = false
+				for qh < queue.Len() {
+					let cur = queue[qh]
+					qh += 1
+					if cur == fromB {
+						isCyc = true
+						break
+					}
+					for nx in succs[cur] {
+						if fwdMark[nx] != markGen {
+							fwdMark[nx] = markGen
+							queue.Push(nx)
+						}
+					}
+				}
+				backIsCycle.Push(isCyc)
+				if isCyc {
+					backAcyclicReads.Push([])
+				} else {
+					rSet.Clear()
+					for rb in queue {
+						NatCollectBlockReadVRegs(fn.blocks[rb], nv, rSet)
+					}
+					let rList: List[I64] = List[I64].WithCapacity(rSet.Len())
+					for rv in rSet {
+						rList.Push(rv)
+					}
+					backAcyclicReads.Push(rList)
+				}
+				ebi += 1
+			}
+		}
+	} else if backStarts.Len() > 0 {
+		var bwi0 = 0
+		for bwi0 < nBlks {
+			let bSt = blkStartPos[bwi0]
+			let bEn = blkEndPos[bwi0]
+			var d = 0
+			var bki = 0
+			for bki < backStarts.Len() {
+				if backStarts[bki] <= bSt && bEn <= backEnds[bki] {
+					d += 1
+				}
+				bki += 1
+			}
+			blkDepth[bwi0] = d
+			bwi0 += 1
+		}
+		if extendVRegsForBackEdges {
+			var ebi = 0
+			for ebi < backStarts.Len() {
+				backIsCycle.Push(true)
+				backAcyclicReads.Push([])
+				ebi += 1
+			}
+		}
 	}
 
 	if extendVRegsForBackEdges && backStarts.Len() > 0 {
@@ -439,42 +690,55 @@ pub fun NatComputeFuncLiveness(
 			for bi < backStarts.Len() {
 				let loopStart = backStarts[bi]
 				let bEnd = backEnds[bi]
-				k = 0
-				for k < nv {
-					if vStarts[k] >= 0 {
-						if vStarts[k] < loopStart || (vStarts[k] == loopStart && useBeforeDef[k]) {
-							if vEnds[k] >= loopStart && vEnds[k] < bEnd {
-								vEnds[k] = bEnd
+				if backIsCycle[bi] {
+					k = 0
+					for k < nv {
+						if vStarts[k] >= 0 {
+							if vStarts[k] < loopStart || (vStarts[k] == loopStart && useBeforeDef[k]) {
+								if vEnds[k] >= loopStart && vEnds[k] < bEnd {
+									vEnds[k] = bEnd
+									vChanged = true
+								}
+							} else if vStarts[k] <= bEnd && useBeforeDef[k] {
+								vStarts[k] = loopStart
+								if vEnds[k] < bEnd {
+									vEnds[k] = bEnd
+								}
 								vChanged = true
 							}
-						} else if vStarts[k] <= bEnd && useBeforeDef[k] {
-							vStarts[k] = loopStart
-							if vEnds[k] < bEnd {
-								vEnds[k] = bEnd
+						}
+						k += 1
+					}
+				} else {
+					let toBlkEnd = blkEndPos[backToBlks[bi]]
+					for rk in backAcyclicReads[bi] {
+						if vStarts[rk] >= 0 {
+							if vStarts[rk] < loopStart {
+								if vEnds[rk] < bEnd {
+									vEnds[rk] = bEnd
+									vChanged = true
+								}
+							} else if vStarts[rk] <= bEnd && (useBeforeDef[rk] || vEnds[rk] > toBlkEnd) {
+								if vStarts[rk] > loopStart {
+									vStarts[rk] = loopStart
+									vChanged = true
+								}
+								if vEnds[rk] < bEnd {
+									vEnds[rk] = bEnd
+									vChanged = true
+								}
 							}
-							vChanged = true
 						}
 					}
-					k += 1
 				}
 				bi += 1
 			}
 		}
 	}
 
-	// Compute loop-depth-weighted use counts and Move copy coalescing hints
 	var bwi = 0
-	for bwi < fn.blocks.Len() {
-		let bSt = blkStartPos[bwi]
-		let bEn = blkEndPos[bwi]
-		var depth = 0
-		var bki = 0
-		for bki < backStarts.Len() {
-			if backStarts[bki] <= bSt && bEn <= backEnds[bki] {
-				depth += 1
-			}
-			bki += 1
-		}
+	for bwi < nBlks {
+		var depth = blkDepth[bwi]
 		if depth > 4 {
 			depth = 4
 		}
