@@ -6,8 +6,15 @@
 // - Relocations support .text (sec=0), .rdata (sec=1), .data (sec=2), and link-time TLS_OFF32 (sec=3).
 
 import core.atomic
+import core.ffi { CVoid }
+import diag
 import dwarf
+import ir
+import manifest
+import std.fs
 import std.hash
+import std.time
+import syntax
 import target
 
 /// Shared set of core runtime/stub symbols emitted at link time by x64/arm64/rv64/la64
@@ -104,6 +111,28 @@ pub fun NatCoreStubSyms(spec: target.TargetSpec, useLinuxSyscall: Bool) -> Set[S
 		syms.Add("memcpy")
 		syms.Add("memmove")
 		syms.Add("memcmp")
+	}
+	match spec.arch {
+		.AArch64 => {
+			syms.Add("__arm64_alloc")
+			syms.Add("__arm64_memcpy")
+			syms.Add("__arm64_memset")
+			syms.Add("lin_cpu_sha256_blocks_arm64")
+			syms.Add("lin_cpu_aes_ctr_blocks_arm64")
+			syms.Add("lin_cpu_ghash_blocks_arm64")
+			syms.Add("lin_hot_arm64_call_sret")
+		}
+		.RiscV64 => {
+			syms.Add("__rv64_alloc")
+			syms.Add("__rv64_memcpy")
+			syms.Add("__rv64_memset")
+		}
+		.LoongArch64 => {
+			syms.Add("__la64_memcpy")
+			syms.Add("__la64_memset")
+			syms.Add("__la64_memzero")
+		}
+		_ => {}
 	}
 	syms
 }
@@ -1107,4 +1136,789 @@ pub fun SaveNatLmodObjAtomic(path: String, obj: ^NatLmodObj) -> Bool {
 		return false
 	}
 	BackFsWriteBytesAtomic(path, bytes)
+}
+
+pub fun NatLmodIsComdatFnSym(sym: String) -> Bool {
+	sym.StartsWith("__lin_ftrace_") || sym.StartsWith("__lin_tr_") ||
+		sym.StartsWith("__nat_blk_") || sym.StartsWith("__lin_cfunc_") ||
+		sym.StartsWith("__lin_fnwrap_") || sym.StartsWith("__lin_cfunc_tramp_") ||
+		sym.StartsWith("lin_gm_") || sym.StartsWith("lin_gfn_") || sym.StartsWith("__lin_eqval_") ||
+		sym.StartsWith("__lin_trace_") || sym.StartsWith("__lin_clone_") ||
+		sym.StartsWith("__lin_drop_")
+}
+
+pub fun NatLmodIsComdatRdataSym(sym: String) -> Bool {
+	sym.StartsWith("__lin_str_") || sym.StartsWith("__lin_bstr_") ||
+		sym.StartsWith("__lin_ro_sl_") || sym.StartsWith("__lin_ubsan_loc_") ||
+		sym.StartsWith("__lin_td_") || sym.StartsWith("__lin_td_name_") ||
+		sym.StartsWith("__lin_td_offs_") || sym.StartsWith("__lin_vtbl_") ||
+		sym.StartsWith("__lin_vt_")
+}
+
+/// Shared metadata extracted prior to emitting a module `IrProgram` to `.lmod`.
+pub struct NatLmodEmitMeta {
+	pub effPreDef: Set[String]
+	pub modInitSym: String
+	pub modTlsInitSym: String
+	pub entryMainSym: String
+	pub entryRetNonVoid: Bool
+}
+
+/// Prepares an `IrProgram` for relocatable `.lmod` emission across x86_64/ARM64/RV64/LoongArch64:
+/// lowers blocking extern calls, builds effective `preDefinedSyms` from the single `NatCoreStubSyms`
+/// source of truth, seeds imported TLS placeholders, and populates `allFuncs` + init/entry metadata.
+pub fun NatLmodPrepareEmit(
+	prog: ^ir.IrProgram,
+	spec: target.TargetSpec,
+	noLibc: Bool,
+	useLinuxSyscall: Bool,
+	preDefSyms: Set[String],
+	importedTlsSyms: Set[String],
+	allFuncs: Map[String, ^ir.IrFunc],
+	tlsOffsets: Map[String, I64],
+) -> NatLmodEmitMeta {
+	if !noLibc && preDefSyms.Has("lin_gc_enter_blocking") {
+		ir.LowerBlockingExternCalls(prog)
+	}
+	let localDefSyms: Set[String] = []
+	for fn in prog.funcs {
+		if fn.isBodyLowered && fn.blocks.Len() > 0 && (!preDefSyms.Has(fn.name) || (fn.isExport && !fn.isWeak)) {
+			localDefSyms.Add(fn.name)
+		}
+	}
+	let effPreDef: Set[String] = []
+	for s in NatCoreStubSyms(spec, useLinuxSyscall) {
+		if !localDefSyms.Has(s) {
+			effPreDef.Add(s)
+		}
+	}
+	for s in preDefSyms {
+		if !localDefSyms.Has(s) {
+			effPreDef.Add(s)
+		}
+	}
+	if spec.HasThreads() {
+		for tsym in importedTlsSyms {
+			tlsOffsets.Set(tsym, 0)
+		}
+	}
+	var modInitSym = ""
+	var modTlsInitSym = ""
+	var entryMainSym = ""
+	var entryRetNonVoid = false
+	for fn in prog.funcs {
+		if fn.isEntryMain {
+			entryMainSym = fn.name
+			entryRetNonVoid = match fn.retKind {
+				.Void => false
+				_ => true
+			}
+		}
+		if fn.isBodyLowered && fn.blocks.Len() > 0 && !effPreDef.Has(fn.name) {
+			allFuncs.Set(fn.name, fn)
+			if fn.name == "__lin_user_init_globals" || fn.name.StartsWith("__lin_mod_init_") {
+				modInitSym = fn.name
+			} else if fn.name == "__lin_user_tls_init" || fn.name.StartsWith("__lin_mod_tls_init_") {
+				modTlsInitSym = fn.name
+			}
+		}
+	}
+	NatLmodEmitMeta{
+		effPreDef: effPreDef
+		modInitSym: modInitSym
+		modTlsInitSym: modTlsInitSym
+		entryMainSym: entryMainSym
+		entryRetNonVoid: entryRetNonVoid
+	}
+}
+
+/// Inputs required to package a backend linker's emitted sections & metadata into a `NatLmodObj`.
+pub struct NatLmodPackArgs {
+	pub prog: ^ir.IrProgram
+	pub spec: target.TargetSpec
+	pub modKey: String
+	pub apiHash: String
+	pub contentHash: String
+	pub useLinuxSyscall: Bool
+	pub meta: NatLmodEmitMeta
+	pub codeBytes: List[U8]
+	pub rdataBytes: List[U8]
+	pub dataBytes: List[U8]
+	pub bssGlobals: List[NatLmodBssSym]
+	pub tlsGlobals: List[NatLmodTlsSym]
+	pub fnAddrs: Map[String, I64]
+	pub rdataAddrs: Map[String, I64]
+	pub dataAddrs: Map[String, I64]
+	pub allFuncs: Map[String, ^ir.IrFunc]
+	pub canTriggerGc: Map[String, Bool]
+	pub relocs: List[NatReloc] = []
+	pub archRelocs: List[NatArchReloc] = []
+	pub stackFuncs: List[NatStackFuncRec]
+	pub stackSites: List[NatStackSiteRec]
+	pub stackFuncAggs: List[List[NatStackAggItem]] = []
+	pub debugFuncs: List[dwarf.DwarfFuncRec]
+	pub debugTypes: List[dwarf.DwarfTypeRec]
+	pub usedExterns: List[String]
+	pub externLibs: Map[String, String]
+	pub panicHandlerSym: String
+	pub exportAstBytes: List[U8]
+}
+
+/// Deterministically packages emitted sections, symbols, relocs, and metadata into a `NatLmodObj`.
+pub fun NatLmodPackObj(a: NatLmodPackArgs) -> ^NatLmodObj {
+	let fnMetaByName: Map[String, ^ir.IrFunc] = [:]
+	for fn in a.prog.funcs {
+		fnMetaByName.Set(fn.name, fn)
+	}
+	for sym, fn in a.allFuncs {
+		if !fnMetaByName.Has(sym) {
+			fnMetaByName.Set(sym, fn)
+		}
+	}
+
+	let fnKeys = a.fnAddrs.Keys()
+	fnKeys.Sort()
+	let fnSyms: List[NatLmodSymDef] = List[NatLmodSymDef].WithCapacity(fnKeys.Len())
+	let canGcSyms: List[String] = []
+	let canGcVals: List[Bool] = []
+	let funcAbiSyms: List[String] = []
+	let funcAbiVals: List[String] = []
+	for sym in fnKeys {
+		var isExp = false
+		var isWk = false
+		if let .Some(f) = fnMetaByName.Get(sym) {
+			isExp = f.isExport
+			isWk = f.isWeak
+			if f.abi != "" {
+				funcAbiSyms.Push(sym)
+				funcAbiVals.Push(f.abi)
+			}
+			canGcSyms.Push(sym)
+			canGcVals.Push(a.canTriggerGc.GetOr(sym, true))
+		}
+		fnSyms.Push(NatLmodSymDef{
+			sym: sym
+			off: a.fnAddrs.GetOr(sym, 0)
+			isExport: isExp
+			isWeak: isWk
+			isComdat: NatLmodIsComdatFnSym(sym)
+		})
+	}
+
+	let rdataKeys = a.rdataAddrs.Keys()
+	rdataKeys.Sort()
+	let rdataSyms: List[NatLmodSymDef] = List[NatLmodSymDef].WithCapacity(rdataKeys.Len())
+	for sym in rdataKeys {
+		rdataSyms.Push(NatLmodSymDef{
+			sym: sym
+			off: a.rdataAddrs.GetOr(sym, 0)
+			isExport: false
+			isWeak: false
+			isComdat: NatLmodIsComdatRdataSym(sym)
+		})
+	}
+
+	let dataKeys = a.dataAddrs.Keys()
+	dataKeys.Sort()
+	let dataSyms: List[NatLmodSymDef] = List[NatLmodSymDef].WithCapacity(dataKeys.Len())
+	for sym in dataKeys {
+		dataSyms.Push(NatLmodSymDef{
+			sym: sym
+			off: a.dataAddrs.GetOr(sym, 0)
+			isExport: false
+			isWeak: false
+			isComdat: false
+		})
+	}
+
+	let ueLibs: List[String] = List[String].WithCapacity(a.usedExterns.Len())
+	for sym in a.usedExterns {
+		ueLibs.Push(a.externLibs.GetOr(sym, ""))
+	}
+	let extMetas: List[NatLmodExternMeta] = List[NatLmodExternMeta].WithCapacity(a.prog.externs.Len())
+	for ext in a.prog.externs {
+		extMetas.Push(NatLmodExternMeta{
+			sym: ext.sym
+			lib: ext.lib
+			abi: ext.abi
+			blockingMode: ext.blockingMode
+		})
+	}
+
+	box NatLmodObj{
+		modKey: a.modKey
+		apiHash: a.apiHash
+		contentHash: a.contentHash
+		targetShort: a.spec.ShortName()
+		useLinuxSyscall: a.useLinuxSyscall
+		codeBytes: a.codeBytes
+		rdataBytes: a.rdataBytes
+		dataBytes: a.dataBytes
+		bssGlobals: a.bssGlobals
+		tlsGlobals: a.tlsGlobals
+		fnSyms: fnSyms
+		rdataSyms: rdataSyms
+		dataSyms: dataSyms
+		relocs: a.relocs
+		archRelocs: a.archRelocs
+		stackFuncs: a.stackFuncs
+		stackSites: a.stackSites
+		stackFuncAggs: a.stackFuncAggs
+		debugFuncs: a.debugFuncs
+		debugTypes: a.debugTypes
+		usedExterns: a.usedExterns
+		usedExternLibs: ueLibs
+		blockingWrappers: []
+		blockingWrapperLibs: []
+		externMetas: extMetas
+		canTriggerGcSyms: canGcSyms
+		canTriggerGcVals: canGcVals
+		regPairRetSyms: []
+		funcAbiSyms: funcAbiSyms
+		funcAbiVals: funcAbiVals
+		modInitSym: a.meta.modInitSym
+		modTlsInitSym: a.meta.modTlsInitSym
+		entryMainSym: a.meta.entryMainSym
+		entryRetNonVoid: a.meta.entryRetNonVoid
+		panicHandlerSym: a.panicHandlerSym
+		exportAstBytes: a.exportAstBytes
+	}
+}
+
+/// Shared `.lmod` section merge, COMDAT/weak symbol dedup, relocation remapping, TLS_OFF32 patching,
+/// stack-map adjustment, and DWARF metadata merge across x86_64/ARM64/RV64/LoongArch64.
+/// Callers align `code` with architecture-specific NOP/INT3 padding before calling this function.
+pub fun NatLmodMergeObj(
+	spec: target.TargetSpec,
+	obj: ^NatLmodObj,
+	isShared: Bool,
+	isStatic: Bool,
+	mergeArchRelocs: Bool,
+	mergeStackAggs: Bool,
+	var code: NatBuf,
+	var rdata: NatBuf,
+	var data: NatBuf,
+	fnAddrs: Map[String, I64],
+	definedSyms: Set[String],
+	weakSyms: Set[String],
+	exportSyms: List[String],
+	rdataAddrs: Map[String, I64],
+	dataAddrs: Map[String, I64],
+	deferredBssGlobals: List[NatLmodBssSym],
+	tlsOffsets: Map[String, I64],
+	relocs: List[NatReloc],
+	archRelocs: List[NatArchReloc],
+	stackFuncs: List[NatStackFuncRec],
+	stackFuncAggs: List[List[NatStackAggItem]],
+	stackSites: List[NatStackSiteRec],
+	debugFuncs: List[dwarf.DwarfFuncRec],
+	var debugTypes: List[dwarf.DwarfTypeRec],
+	var panicHandlerSym: String,
+) {
+	rdata.AlignTo(8, 0)
+	data.AlignTo(8, 0)
+
+	let codeBase = code.Len()
+	let rdataBase = rdata.Len()
+	let dataBase = data.Len()
+
+	if obj.codeBytes.Len() > 0 {
+		code.AppendU8List(obj.codeBytes, obj.codeBytes.Len())
+	}
+	if obj.rdataBytes.Len() > 0 {
+		rdata.AppendU8List(obj.rdataBytes, obj.rdataBytes.Len())
+	}
+	if obj.dataBytes.Len() > 0 {
+		data.AppendU8List(obj.dataBytes, obj.dataBytes.Len())
+	}
+
+	for sd in obj.fnSyms {
+		if !fnAddrs.Has(sd.sym) {
+			fnAddrs.Set(sd.sym, codeBase + sd.off)
+			definedSyms.Add(sd.sym)
+			if sd.isWeak {
+				weakSyms.Add(sd.sym)
+			}
+		} else if weakSyms.Has(sd.sym) && !sd.isWeak {
+			fnAddrs.Set(sd.sym, codeBase + sd.off)
+			_ = weakSyms.Delete(sd.sym)
+		}
+		if (isShared || isStatic) && sd.isExport {
+			exportSyms.Push(sd.sym)
+			if sd.isWeak {
+				weakSyms.Add(sd.sym)
+			}
+		}
+	}
+	for sd in obj.rdataSyms {
+		if !rdataAddrs.Has(sd.sym) {
+			rdataAddrs.Set(sd.sym, rdataBase + sd.off)
+		}
+	}
+	for sd in obj.dataSyms {
+		if !dataAddrs.Has(sd.sym) {
+			dataAddrs.Set(sd.sym, dataBase + sd.off)
+		}
+	}
+	for b in obj.bssGlobals {
+		deferredBssGlobals.Push(b)
+	}
+
+	if mergeArchRelocs {
+		for r in obj.archRelocs {
+			if r.sec == RELOC_SEC_TLS_OFF32 {
+				let toff = tlsOffsets.GetOr(r.sym, 0) + r.addend
+				match spec.arch {
+					.AArch64 => {
+						let lo16 = toff & 0xFFFF
+						let hi16 = (toff >> 16) & 0xFFFF
+						code.Patch32LE(codeBase + r.off, 0xD2800000 | (lo16 << 5) | 10)
+						code.Patch32LE(codeBase + r.off + 4, 0xF2A00000 | (hi16 << 5) | 10)
+					}
+					.RiscV64 => {
+						let lo12 = toff & 0xFFF
+						let hi20 = (toff >> 12) + (if lo12 >= 0x800 { 1 } else { 0 }) & 0xFFFFF
+						code.Patch32LE(codeBase + r.off, (hi20 << 12) | (5 << 7) | 0x37)
+						code.Patch32LE(codeBase + r.off + 4, (lo12 << 20) | (5 << 15) | (5 << 7) | 0x13)
+					}
+					.LoongArch64 => {
+						let lo12 = toff & 0xFFF
+						let hi20 = (toff >> 12) & 0xFFFFF
+						code.Patch32LE(codeBase + r.off, 0x14000000 | (hi20 << 5) | 12)
+						code.Patch32LE(codeBase + r.off + 4, 0x03800000 | (lo12 << 10) | (12 << 5) | 12)
+					}
+					_ => code.Patch32LE(codeBase + r.off, toff)
+				}
+			} else {
+				let baseOff = if r.sec == RELOC_SEC_TEXT {
+					codeBase
+				} else if r.sec == RELOC_SEC_RDATA {
+					rdataBase
+				} else if r.sec == RELOC_SEC_DATA {
+					dataBase
+				} else {
+					-1
+				}
+				if baseOff >= 0 {
+					archRelocs.Push(NatArchReloc{
+						off: baseOff + r.off
+						sym: r.sym
+						addend: r.addend
+						kind: r.kind
+						sec: r.sec
+					})
+				}
+			}
+		}
+	} else {
+		for r in obj.relocs {
+			if r.sec == RELOC_SEC_TLS_OFF32 {
+				let toff = tlsOffsets.GetOr(r.sym, 0) + r.addend
+				code.Patch32LE(codeBase + r.off, toff)
+			} else {
+				let baseOff = if r.sec == RELOC_SEC_TEXT {
+					codeBase
+				} else if r.sec == RELOC_SEC_RDATA {
+					rdataBase
+				} else if r.sec == RELOC_SEC_DATA {
+					dataBase
+				} else {
+					-1
+				}
+				if baseOff >= 0 {
+					relocs.Push(NatReloc{
+						sec: r.sec
+						off: baseOff + r.off
+						sym: r.sym
+						isAbs64: r.isAbs64
+						addend: r.addend
+					})
+				}
+			}
+		}
+	}
+
+	let sfBase = stackFuncs.Len()
+	var sfi = 0
+	for sfi < obj.stackFuncs.Len() {
+		let sf = obj.stackFuncs[sfi]
+		stackFuncs.Push(NatStackFuncRec{
+			startOff: codeBase + sf.startOff
+			endOff: codeBase + sf.endOff
+			saveRegsPacked: sf.saveRegsPacked
+			ptrOffs: sf.ptrOffs
+			traceSym: sf.traceSym
+		})
+		if mergeStackAggs {
+			if sfi < obj.stackFuncAggs.Len() {
+				stackFuncAggs.Push(obj.stackFuncAggs[sfi])
+			} else {
+				stackFuncAggs.Push([])
+			}
+		}
+		sfi += 1
+	}
+	for ss in obj.stackSites {
+		stackSites.Push(NatStackSiteRec{
+			retOff: codeBase + ss.retOff
+			funcIdx: sfBase + ss.funcIdx
+			liveRegMask: ss.liveRegMask
+			extraPtrs: ss.extraPtrs
+			extraAggs: ss.extraAggs
+		})
+	}
+	for df in obj.debugFuncs {
+		var dfCopy = df
+		dfCopy.startOff += codeBase
+		dfCopy.endOff += codeBase
+		debugFuncs.Push(dfCopy)
+	}
+	NatMergeDebugTypes(var debugTypes, obj.debugTypes)
+
+	if obj.panicHandlerSym != "" && panicHandlerSym == "" {
+		panicHandlerSym = obj.panicHandlerSym
+	}
+}
+
+/// Link-time TLS layout, entry/init symbol collection, and buffer capacity estimates across `.lmod` objects.
+pub struct NatLmodLinkPlan {
+	pub tlsTotalSize: I64
+	pub userTlsOff: I64
+	pub userTlsSize: I64
+	pub entrySym: String
+	pub entryRetNonVoid: Bool
+	pub modInits: List[String]
+	pub modTlsInits: List[String]
+	pub hasDirectUserInit: Bool
+	pub hasDirectUserTlsInit: Bool
+	pub panicHandlerSym: String
+	pub estCode: I64
+	pub estRdata: I64
+	pub estData: I64
+	pub estRelocs: I64
+	pub estArchRelocs: I64
+	pub estSf: I64
+	pub estSs: I64
+	pub estDf: I64
+}
+
+/// Computes deterministic global TLS layout, pre-defined symbols, module init chains, and buffer
+/// capacity hints across `runtime.lmod` + topologically ordered user `.lmod` objects.
+pub fun NatLmodCollectLinkPlan(
+	rtObjOpt: ?^NatLmodObj,
+	modObjs: List[^NatLmodObj],
+	spec: target.TargetSpec,
+	tlsOffsets: Map[String, I64],
+	preDefinedSyms: Set[String],
+) -> NatLmodLinkPlan {
+	var tlsTotalSize: I64 = 0
+	var userTlsOff: I64 = 0
+	var userTlsSize: I64 = 0
+	var entrySym = ""
+	var entryRetNonVoid = false
+	let modInits: List[String] = []
+	let modTlsInits: List[String] = []
+	var hasDirectUserInit = false
+	var hasDirectUserTlsInit = false
+	var panicHandlerSym = ""
+
+	var estCode: I64 = 4096
+	var estRdata: I64 = 4096
+	var estData: I64 = 4096
+	var estRelocs: I64 = 1024
+	var estArchRelocs: I64 = 1024
+	var estSf: I64 = 64
+	var estSs: I64 = 256
+	var estDf: I64 = 64
+
+	let hasThreads = spec.HasThreads()
+	if let .Some(rtObj) = rtObjOpt {
+		if hasThreads {
+			for tg in rtObj.tlsGlobals {
+				if !tlsOffsets.Has(tg.sym) {
+					let off = NatAlignUp(tlsTotalSize, if tg.align > 1 { tg.align } else { 1 })
+					tlsOffsets.Set(tg.sym, off)
+					tlsTotalSize = off + (if tg.size > 0 { tg.size } else { 8 })
+				}
+			}
+		}
+		for sd in rtObj.fnSyms {
+			preDefinedSyms.Add(sd.sym)
+		}
+		estCode += rtObj.codeBytes.Len() + 16
+		estRdata += rtObj.rdataBytes.Len() + 8
+		estData += rtObj.dataBytes.Len() + 8
+		estRelocs += rtObj.relocs.Len()
+		estArchRelocs += rtObj.archRelocs.Len()
+		estSf += rtObj.stackFuncs.Len()
+		estSs += rtObj.stackSites.Len()
+		estDf += rtObj.debugFuncs.Len()
+	}
+	userTlsOff = tlsTotalSize
+	for mo in modObjs {
+		if hasThreads {
+			for tg in mo.tlsGlobals {
+				if !tlsOffsets.Has(tg.sym) {
+					let off = NatAlignUp(tlsTotalSize, if tg.align > 1 { tg.align } else { 1 })
+					tlsOffsets.Set(tg.sym, off)
+					tlsTotalSize = off + (if tg.size > 0 { tg.size } else { 8 })
+				}
+			}
+		}
+		for sd in mo.fnSyms {
+			preDefinedSyms.Add(sd.sym)
+		}
+		if mo.entryMainSym != "" {
+			entrySym = mo.entryMainSym
+			entryRetNonVoid = mo.entryRetNonVoid
+		}
+		if mo.modInitSym == "__lin_user_init_globals" {
+			hasDirectUserInit = true
+		} else if mo.modInitSym != "" {
+			modInits.Push(mo.modInitSym)
+		}
+		if mo.modTlsInitSym == "__lin_user_tls_init" {
+			hasDirectUserTlsInit = true
+		} else if mo.modTlsInitSym != "" {
+			modTlsInits.Push(mo.modTlsInitSym)
+		}
+		if mo.panicHandlerSym != "" && panicHandlerSym == "" {
+			panicHandlerSym = mo.panicHandlerSym
+		}
+		estCode += mo.codeBytes.Len() + 16
+		estRdata += mo.rdataBytes.Len() + 8
+		estData += mo.dataBytes.Len() + 8
+		estRelocs += mo.relocs.Len()
+		estArchRelocs += mo.archRelocs.Len()
+		estSf += mo.stackFuncs.Len()
+		estSs += mo.stackSites.Len()
+		estDf += mo.debugFuncs.Len()
+	}
+	if hasThreads {
+		userTlsSize = tlsTotalSize - userTlsOff
+	}
+	if !hasDirectUserInit && modInits.Len() > 0 {
+		preDefinedSyms.Add("__lin_user_init_globals")
+	}
+	if !hasDirectUserTlsInit && modTlsInits.Len() > 0 {
+		preDefinedSyms.Add("__lin_user_tls_init")
+	}
+	NatLmodLinkPlan{
+		tlsTotalSize: tlsTotalSize
+		userTlsOff: userTlsOff
+		userTlsSize: userTlsSize
+		entrySym: entrySym
+		entryRetNonVoid: entryRetNonVoid
+		modInits: modInits
+		modTlsInits: modTlsInits
+		hasDirectUserInit: hasDirectUserInit
+		hasDirectUserTlsInit: hasDirectUserTlsInit
+		panicHandlerSym: panicHandlerSym
+		estCode: estCode
+		estRdata: estRdata
+		estData: estData
+		estRelocs: estRelocs
+		estArchRelocs: estArchRelocs
+		estSf: estSf
+		estSs: estSs
+		estDf: estDf
+	}
+}
+
+/// Shared final executable/staticlib write, Unix chmod, sidecar debug symbol write, and timing print
+/// across x86_64/ARM64/RV64/LoongArch64 `.lmod` linkers.
+pub fun NatLmodWriteLinkedOutput(
+	linkIn: NatLinkInput,
+	exeBytes: List[U8],
+	outExe: String,
+	markExec: Bool,
+	tag: String,
+	timingTag: String,
+	timing: Bool,
+	t0: I64,
+	tAfterStubs: I64,
+	tAfterMerge: I64,
+	modCount: I64,
+	errs: List[diag.Diagnostic],
+) -> List[diag.Diagnostic] {
+	for e in linkIn.errors {
+		errs.Push(e)
+	}
+	if errs.Len() > 0 {
+		return errs
+	}
+	let outDir = manifest.DirOfPath(outExe)
+	if outDir != "." {
+		_ = fs.EnsureDir(outDir)
+	}
+	let writeErr = BackFsWriteExeAtomic(outExe, exeBytes.AsSlice())
+	if writeErr != "" {
+		errs.Push(diag.NewDiag(.BE004, tag + ": failed to write output binary: " + outExe + ": " + writeErr))
+	} else {
+		if markExec {
+			NatMarkExecutableIfUnixHost(outExe)
+		}
+		if !WriteSidecarDebugFile(linkIn.sidecarDebugPath, linkIn.sidecarDebugBytes) {
+			errs.Push(diag.NewDiag(.BE009, tag + ": failed to write debug symbols " + linkIn.sidecarDebugPath))
+		}
+	}
+	if timing {
+		let tDone = time.NowNanos()
+		Println("[" + timingTag + "] stubs=" + ((tAfterStubs - t0) / 1000000).ToString() + "ms merge=" +
+			((tAfterMerge - tAfterStubs) / 1000000).ToString() + "ms link=" +
+			((tDone - tAfterMerge) / 1000000).ToString() + "ms mods=" + modCount.ToString())
+	}
+	errs
+}
+
+unsafe var gNatRtLmodCacheInit: Bool = false
+unsafe var gNatRtLmodCache: ?Map[String, ^NatLmodObj] = .None
+
+/// Shared in-memory + on-disk `runtime.lmod` cache across x86_64/ARM64/RV64/LoongArch64.
+pub fun NatLoadOrBuildRuntimeLmod(
+	rtFilesIn: List[syntax.FileNode],
+	rtFilePaths: List[String],
+	rtRoot: String,
+	spec: target.TargetSpec,
+	isShared: Bool,
+	noLibc: Bool,
+	wantLinuxSyscall: Bool,
+	cacheKeyTag: String,
+	sess: ^ir.CompileSession,
+	errs: List[diag.Diagnostic],
+	emitFn: (^ir.IrProgram, String, Bool, List[diag.Diagnostic]) -> ^NatLmodObj,
+) -> ?^NatLmodObj {
+	if rtFilesIn.Len() == 0 && rtFilePaths.Len() == 0 {
+		return .None
+	}
+	let tOS = spec.OsName()
+	let tArch = spec.ArchName()
+	let rtOS = if spec.IsOhos() {
+		"linux"
+	} else if spec.IsIos() {
+		"macos"
+	} else {
+		tOS
+	}
+	let optName = ir.OptModeName(sess.optMode)
+	let raceFlag = if sess.raceDetect { "1" } else { "0" }
+	let cpuMask = sess.CpuBaselineForArch(tArch)
+	let selfHash = NatGetSelfExeHashFor(sess.modCacheCompilerSig)
+	let extraPaths = ListNativeRuntimePaths(rtRoot, wantLinuxSyscall)
+
+	var useLinuxSyscall = false
+	var h = hash.FastHasher128.New()
+	h.FeedStr(cacheKeyTag)
+	h.FeedStr(manifest.LIN_VERSION)
+	h.FeedStr(selfHash)
+	h.FeedStr(spec.ShortName())
+	h.FeedBool(isShared)
+	h.FeedBool(noLibc)
+	h.FeedBool(wantLinuxSyscall)
+	h.FeedU64(cpuMask)
+	h.FeedStr(optName)
+	h.FeedStr(raceFlag)
+
+	var canDiskCache = selfHash != "" && rtRoot != "" && BackOsEnv("LIN_NO_RT_CACHE") != "1" &&
+		BackOsEnv("LIN_CACHE") != "0"
+	let basePaths: List[String] = if rtFilePaths.Len() > 0 {
+		rtFilePaths
+	} else {
+		let ps: List[String] = []
+		for rf in rtFilesIn {
+			ps.Push(rf.sourcePath)
+		}
+		ps
+	}
+	for bp in basePaths {
+		if bp == "" {
+			canDiskCache = false
+			break
+		}
+		h.FeedStr(bp)
+		h.FeedStr(BackFsReadText(bp))
+	}
+	for ep in extraPaths {
+		let src = BackFsReadText(ep)
+		if wantLinuxSyscall && ep.EndsWith("/native_linux_sys.lin") && !src.IsEmpty() {
+			useLinuxSyscall = true
+		}
+		h.FeedStr(ep)
+		h.FeedStr(src)
+	}
+	h.FeedBool(useLinuxSyscall)
+	let cacheKey = h.Hex()
+
+	unsafe {
+		if !gNatRtLmodCacheInit {
+			gNatRtLmodCacheInit = true
+			nat_gc_register_global_ptr_slot(&gNatRtLmodCache as *CVoid)
+			gNatRtLmodCache = .Some([:])
+		}
+		if let .Some(cm) = gNatRtLmodCache {
+			if let .Some(cached) = cm.Get(cacheKey) {
+				return .Some(cached)
+			}
+		}
+	}
+
+	var diskPath = ""
+	if canDiskCache {
+		let lmodDir = if sess.modCacheRoot != "" {
+			sess.modCacheRoot + "/mod"
+		} else if manifest.DefaultLinCacheDir() != "" {
+			manifest.DefaultLinCacheDir() + "/mod"
+		} else {
+			""
+		}
+		if lmodDir != "" {
+			diskPath = lmodDir + "/rt_" + spec.ShortName() + "_" + cacheKey + ".lmod"
+			let raw = BackFsReadText(diskPath)
+			if raw.Len() >= 20 {
+				if let .Some(obj) = DecodeNatLmodObj(raw) {
+					unsafe {
+						if let .Some(cm) = gNatRtLmodCache {
+							cm.Set(cacheKey, obj)
+						}
+					}
+					return .Some(obj)
+				}
+			}
+		}
+	}
+
+	var parsedRt = rtFilesIn
+	if parsedRt.Len() == 0 && rtFilePaths.Len() > 0 {
+		parsedRt = List[syntax.FileNode].WithCapacity(rtFilePaths.Len())
+		for bp in rtFilePaths {
+			let src = BackFsReadText(bp)
+			if src != "" {
+				var pr = syntax.ParseSource(src)
+				pr.file.sourcePath = bp
+				parsedRt.Push(pr.file)
+			}
+		}
+	}
+
+	let rtRes = LoadOrBuildNativeRtIr(parsedRt, rtRoot, rtOS, tArch, wantLinuxSyscall, sess, errs)
+	if errs.Len() > 0 {
+		return .None
+	}
+	let rtObj = emitFn(rtRes.prog, cacheKey, rtRes.useLinuxSyscall, errs)
+	if errs.Len() > 0 {
+		return .None
+	}
+	if diskPath != "" {
+		let dir = manifest.DirOfPath(diskPath)
+		if dir != "." {
+			BackFsEnsureDir(dir)
+		}
+		_ = SaveNatLmodObjAtomic(diskPath, rtObj)
+	}
+	unsafe {
+		if let .Some(cm) = gNatRtLmodCache {
+			cm.Set(cacheKey, rtObj)
+		}
+	}
+	.Some(rtObj)
 }
