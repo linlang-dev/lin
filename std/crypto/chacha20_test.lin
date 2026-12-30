@@ -33,15 +33,16 @@ fun TestChaCha20BlockRfc8439AndSimdEquivalence(t: ^testing.Test) {
 	let expectedBlock = "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4ed2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e"
 	t.Equal(encoding.HexEncode(blockBytes.AsSlice()), expectedBlock)
 
-	// Verify 4-way SIMD ChaCha20Xor matches scalar ChaCha20BlockWords byte-for-byte across 0..1025B
-	let src = List[U8].WithCapacity(1040)
+	// Verify AVX2 / 4-way SIMD ChaCha20Xor matches scalar ChaCha20BlockWords byte-for-byte across 0..4096B
+	let src = List[U8].WithCapacity(4128)
 	var i: I64 = 0
-	for i < 1040 {
+	for i < 4128 {
 		src.Push((i * 73 + 19 & 0xff) as U8)
 		i += 1
 	}
 	let lengths: List[I64] = [
-		0, 1, 15, 16, 63, 64, 65, 127, 128, 192, 255, 256, 257, 511, 512, 513, 1024, 1025,
+		0, 1, 15, 16, 17, 63, 64, 65, 127, 128, 192, 255, 256, 257, 511, 512, 513, 1024, 1025, 4095,
+		4096,
 	]
 	for n in lengths {
 		let dst = List[U8].WithCapacity(n)
@@ -66,6 +67,30 @@ fun TestChaCha20BlockRfc8439AndSimdEquivalence(t: ^testing.Test) {
 			off += 64
 			ctr += 1u32
 		}
+	}
+
+	// Verify 32-bit counter wraparound across multi-chunk AVX2 / SIMD / scalar paths
+	// (0xfffffffc..0x0000000b = 16 blocks = 1024 bytes, crossing 2^32 wrap inside 8-block AVX2 chunk)
+	let wrap1024 = List[U8].WithCapacity(1024)
+	var w1i: I64 = 0
+	for w1i < 1024 {
+		wrap1024.Push(0u8)
+		w1i += 1
+	}
+	ChaCha20XorWithCounter(kw, nw, 0xfffffffcu32, src.AsSlice()[0..1024], wrap1024.AsSlice())
+	var wb: I64 = 0
+	var wCtr: U32 = 0xfffffffcu32
+	for wb < 16 {
+		let sw = ChaCha20BlockWords(kw, wCtr, nw)
+		var j: I64 = 0
+		for j < 64 {
+			let w = sw[j / 4]
+			let ksByte = ((w >> (((j & 3) * 8) as U32)) & 0xffu32) as U8
+			t.Equal(wrap1024[wb * 64 + j], src[wb * 64 + j] ^ ksByte)
+			j += 1
+		}
+		wCtr += 1u32
+		wb += 1
 	}
 
 	// Verify 32-bit counter wraparound in 4-way SIMD path (0xfffffffe, 0xffffffff, 0x00000000, 0x00000001)
@@ -118,13 +143,68 @@ fun TestPoly1305Rfc8439AndEdgeCases(t: ^testing.Test) {
 	let tag = poly.Finish()
 	t.Equal(encoding.HexEncode(tag.AsSlice()), "a8061dc1305136c6c22b8baf0c0127a9")
 
-	// Chunked Update equivalence across odd chunk sizes & unaligned offsets
-	let big = List[U8].WithCapacity(1040)
+	// Chunked Update equivalence across odd chunk sizes, unaligned offsets & 0..4096B edge lengths
+	let big = List[U8].WithCapacity(4128)
 	var i: I64 = 0
-	for i < 1040 {
+	for i < 4128 {
 		big.Push((i * 131 + 7 & 0xff) as U8)
 		i += 1
 	}
+	let polyLens: List[I64] = [
+		0, 1, 15, 16, 17, 31, 32, 48, 63, 64, 65, 127, 128, 129, 192, 255, 256, 257, 511, 512, 513,
+		1024, 1025, 4095, 4096,
+	]
+	for plen in polyLens {
+		// Compare Update (AVX2 4-lane + 2-block Horner) against single-block scalar reference
+		var pFast = Poly1305State.NewFromWords(otkWords)
+		pFast.Update(big.AsSlice()[0..plen])
+		var pScalar = Poly1305State.NewFromWords(otkWords)
+		var pos: I64 = 0
+		for pos < plen {
+			let end = if pos + 16 < plen { pos + 16 } else { plen }
+			pScalar.Update(big.AsSlice()[pos..end])
+			pos = end
+		}
+		t.Equal(encoding.HexEncode(pFast.Finish().AsSlice()), encoding.HexEncode(pScalar.Finish().AsSlice()))
+	}
+
+	// Directly verify portable 2-block radix-2^26 Horner path with non-zero initial state and max-0xFF limbs
+	let allFF = List[U8].WithCapacity(4096)
+	var fi: I64 = 0
+	for fi < 4096 {
+		allFF.Push(0xffu8)
+		fi += 1
+	}
+	var maxKeyWords: Array[U32, 16] = Array.Zero()
+	var mki: I64 = 0
+	for mki < 8 {
+		maxKeyWords[mki] = 0xffffffffu32
+		mki += 1
+	}
+	let blockCounts: List[I64] = [2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 64, 65, 255]
+	for nb in blockCounts {
+		var p2x = Poly1305State.NewFromWords(maxKeyWords)
+		var pRef = Poly1305State.NewFromWords(maxKeyWords)
+		// Seed non-zero incoming accumulator before calling multi-block paths
+		p2x.Update(allFF.AsSlice()[0..16])
+		pRef.Update(allFF.AsSlice()[0..16])
+		let sl = allFF.AsSlice()[0..nb * 16]
+		fixed (sl) {
+			unsafe {
+				p2x.UpdateBlocks2xRadix26(sl.AsPtr(), nb)
+				pRef.UpdateBlocksUnaligned(sl.AsPtr(), nb)
+			}
+		}
+		let refHex = encoding.HexEncode(pRef.Finish().AsSlice())
+		t.Equal(encoding.HexEncode(p2x.Finish().AsSlice()), refHex)
+
+		// Also verify full Update (including AVX2 4-lane) with non-zero incoming accumulator + max-0xFF key/data
+		var pAvx = Poly1305State.NewFromWords(maxKeyWords)
+		pAvx.Update(allFF.AsSlice()[0..16])
+		pAvx.Update(sl)
+		t.Equal(encoding.HexEncode(pAvx.Finish().AsSlice()), refHex)
+	}
+
 	var pWhole = Poly1305State.NewFromWords(otkWords)
 	pWhole.Update(big.AsSlice()[0..1000])
 	let wholeHex = encoding.HexEncode(pWhole.Finish().AsSlice())
@@ -212,16 +292,18 @@ fun TestChaCha20Poly1305EdgeMatrix(t: ^testing.Test) {
 		}
 	}
 
-	let buf = List[U8].WithCapacity(66000)
+	let buf = List[U8].WithCapacity(262200)
 	var i: I64 = 0
-	for i < 66000 {
+	for i < 262200 {
 		buf.Push((i * 97 + 31 & 0xff) as U8)
 		i += 1
 	}
 
-	// Comprehensive lengths covering 0, sub-block, exact 64B, 4-way SIMD boundaries (255/256/257/511/512/513), 64KB
+	// Comprehensive lengths covering 0, sub-block, exact 64B, SIMD/AVX2 boundaries (255..4096), 64KB,
+	// and >128 KiB L2-hot SealInto tiling boundaries (131072, +1, +65, 2*tile+33)
 	let sizes: List[I64] = [
-		0, 1, 15, 16, 17, 63, 64, 65, 127, 128, 192, 255, 256, 257, 511, 512, 513, 1024, 65536,
+		0, 1, 15, 16, 17, 63, 64, 65, 127, 128, 192, 255, 256, 257, 511, 512, 513, 1024, 4096,
+		65536, 131072, 131073, 131137, 262177,
 	]
 	let aadLens: List[I64] = [0, 1, 15, 16, 17, 64]
 	for sz in sizes {
