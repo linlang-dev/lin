@@ -25,7 +25,7 @@ check: hygiene bootstrap
 check-fast *extra="": hygiene build
     {{lin}} test tests core std compiler/syntax compiler/diag compiler/manifest compiler/ir {{extra}}
 
-# 静态卫生门禁：禁止源码/测试中硬编码本机或 worktree 绝对路径
+# 静态卫生门禁：禁止源码/测试中硬编码本机或 worktree 绝对路径，且所有 `@Extern` 函数标识符须为 PascalCase
 [windows]
 hygiene:
     $ErrorActionPreference = 'Stop'; \
@@ -33,18 +33,35 @@ hygiene:
     $r1 = 'lin-wt[/\\]'; \
     $r2 = '/mnt/[a-z]/|/home/[a-zA-Z0-9_.-]+/|/Users/[a-zA-Z0-9_.-]+/|[A-Za-z]:[/\\](Lin|Users)[/\\]|[A-Za-z]:[/\\][^"'' ]*\.lin[/\\]bin[/\\]lin(\.exe)?'; \
     $allow = @('compiler/manifest/manifest_test.lin', 'std/path/path_test.lin'); \
-    $bad = 0; \
+    $bad = 0; $badExt = 0; \
     foreach ($dir in @('compiler', 'tests', 'core', 'std', 'runtime')) { \
         if (-not (Test-Path $dir)) { continue }; \
+        $checkExt = ($dir -ne 'tests'); \
         foreach ($f in (Get-ChildItem -Path $dir -Recurse -File -Filter '*.lin' | Sort-Object FullName)) { \
             $rel = $f.FullName.Substring($root.Length).Replace('\','/'); \
             $skipR2 = ($allow -contains $rel); \
             $lines = [System.IO.File]::ReadAllLines($f.FullName); \
+            $inExt = $false; \
             for ($i = 0; $i -lt $lines.Length; $i++) { \
                 $line = $lines[$i]; \
                 if ([regex]::IsMatch($line, $r1) -or (-not $skipR2 -and [regex]::IsMatch($line, $r2))) { \
                     Write-Output ("$rel" + ':' + ($i + 1) + ':' + $line); \
                     $bad = 1 \
+                }; \
+                if ($checkExt -and $line -notmatch '^\s*//') { \
+                    if ($line -match '@Extern\([^)]*\)\s+(?:(?:pub|unsafe)\s+)*fun\s+([A-Za-z_][A-Za-z0-9_]*)\s*[\(\[]') { \
+                        $nm = $Matches[1]; $inExt = $false; \
+                        if ($nm -cnotmatch '^[A-Z][A-Za-z0-9]*$') { Write-Output ("$rel" + ':' + ($i + 1) + ': ' + $nm); $badExt = 1 } \
+                    } elseif ($line -match '^\s*@Extern\s*\(') { \
+                        $inExt = $true \
+                    } elseif ($inExt) { \
+                        if ($line -match '\bfun\s+([A-Za-z_][A-Za-z0-9_]*)\s*[\(\[]') { \
+                            $nm = $Matches[1]; $inExt = $false; \
+                            if ($nm -cnotmatch '^[A-Z][A-Za-z0-9]*$') { Write-Output ("$rel" + ':' + ($i + 1) + ': ' + $nm); $badExt = 1 } \
+                        } elseif ($line -match '^\s*(struct|enum|def|trait|import|let|var|const|\})') { \
+                            $inExt = $false \
+                        } \
+                    } \
                 } \
             } \
         } \
@@ -53,7 +70,11 @@ hygiene:
         Write-Output 'error: hardcoded local/worktree paths found; use TestLinExe() in compiler/cli/cli_test_helpers_test.lin for CLI E2E tests.'; \
         exit 1 \
     }; \
-    Write-Output 'Hygiene OK (no hardcoded local paths)'
+    if ($badExt -ne 0) { \
+        Write-Output 'error: non-PascalCase @Extern Lin function names found; keep C ABI symbol in @Extern("...") and use PascalCase (^[A-Z][A-Za-z0-9]*$) for the Lin identifier.'; \
+        exit 1 \
+    }; \
+    Write-Output 'Hygiene OK (no hardcoded local paths; all @Extern names PascalCase)'
 
 [unix]
 hygiene:
@@ -76,7 +97,49 @@ hygiene:
         echo "error: hardcoded local/worktree paths found; use TestLinExe() in compiler/cli/cli_test_helpers_test.lin for CLI E2E tests." >&2
         exit 1
     fi
-    echo "Hygiene OK (no hardcoded local paths)"
+    ext_bad=0
+    LC_ALL=C find core std runtime compiler -type f -name '*.lin' -exec awk '
+        FNR == 1 { in_ext = 0 }
+        /^[[:space:]]*\/\// { next }
+        {
+            line = $0
+            if (match(line, /@Extern\([^)]*\)[[:space:]]+((pub|unsafe)[[:space:]]+)*fun[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*[(\[]/)) {
+                seg = substr(line, RSTART, RLENGTH)
+                sub(/^.*fun[[:space:]]+/, "", seg)
+                sub(/[[:space:]]*[(\[].*$/, "", seg)
+                if (seg !~ /^[A-Z][A-Za-z0-9]*$/) {
+                    printf "%s:%d: %s\n", FILENAME, FNR, seg > "/dev/stderr"
+                    bad = 1
+                }
+                in_ext = 0
+                next
+            }
+            if (line ~ /^[[:space:]]*@Extern[[:space:]]*\(/) {
+                in_ext = 1
+                next
+            }
+            if (in_ext) {
+                if (match(line, /(^|[^A-Za-z0-9_])fun[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*[(\[]/)) {
+                    seg = substr(line, RSTART, RLENGTH)
+                    sub(/^.*fun[[:space:]]+/, "", seg)
+                    sub(/[[:space:]]*[(\[].*$/, "", seg)
+                    if (seg !~ /^[A-Z][A-Za-z0-9]*$/) {
+                        printf "%s:%d: %s\n", FILENAME, FNR, seg > "/dev/stderr"
+                        bad = 1
+                    }
+                    in_ext = 0
+                } else if (line ~ /^[[:space:]]*(struct|enum|def|trait|import|let|var|const|[}])/) {
+                    in_ext = 0
+                }
+            }
+        }
+        END { exit bad }
+    ' {} + || ext_bad=1
+    if [ "$ext_bad" -ne 0 ]; then
+        echo "error: non-PascalCase @Extern Lin function names found; keep C ABI symbol in @Extern(\"...\") and use PascalCase (^[A-Z][A-Za-z0-9]*$) for the Lin identifier." >&2
+        exit 1
+    fi
+    echo "Hygiene OK (no hardcoded local paths; all @Extern names PascalCase)"
 
 [windows]
 _ensure-bin:
