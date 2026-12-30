@@ -13,7 +13,7 @@ Lin 标准库（`std/`）全部能力裁剪严格绑定 **`BuildTarget.HAS_*` �
 | 裸机 / UEFI | `x86_64-none` / `aarch64-uefi` | `false` | `false` | `false` | `false` | `false` | 无 | 静态 `.elf` / `.efi` |
 | 浏览器 / JS | `wasm32-none` / `js` | `true`（单线程） | `false` | `false` | `false` | `false` | 全局静态 | `.wasm` / `.mjs` |
 | WASI | `wasm32-wasi` | `true`（单线程） | `false` | `true` | `true` | `false` | 全局静态 | `.wasm` |
-| 自研 OS（Tier 0 / 可选 Tier 1） | `x86_64-custom` / `aarch64-custom` | `true`（单线程） | `false` | 默认 `false`（`-P pal_fs=true`） | 默认 `false`（`-P pal_process=true`） | `false` | 非 `PT_TLS` 全局静态 | `--static` `.a` + `lin_pal.h` |
+| 自研 OS（Tier 0 / 可选 4 域 Tier 1） | `x86_64-custom` / `aarch64-custom` | `true`（默认单线程；`-P pal_threads=true` 解锁并发 GC） | 默认 `false`（`-P pal_threads=true`） | 默认 `false`（`-P pal_fs=true`） | 默认 `false`（`-P pal_process=true`） | 默认 `false`（`-P pal_net=true`） | 非 `PT_TLS`（全局静态 / `lin_pal_tls_*`） | `--static` `.a` + `lin_pal.h` |
 | 宿主原生 OS | `linux` / `macos` / `windows` / `freebsd` / `android` / `ohos` / `ios` | `true`（多线程 STW） | `true` | `true` | `true` | `true` | `PT_TLS` / OS TLS | 可执行文件 / `.so` / `.a` |
 
 只要目标点亮 `HAS_GC = true`（即便 `HAS_THREADS/FS/NET/PROCESS` 全为 `false`），即可**零改动复用**全部 `core.*` 以及全部纯 GC 标准库：`std.alloc`、`std.bytes`、`std.strings`、`std.json`、`std.serde`、`std.crypto`、`std.encoding`、`std.hash`、`std.io`、`std.path`、`std.testing`。
@@ -45,8 +45,8 @@ Tier 1 原语仅在目标声明对应 `BuildTarget.HAS_*` 能力位时启用：
 
 | 域 | 绑定能力位 | 职责与实现要点 |
 |---|---|---|
-| 线程与同步 | `HAS_THREADS` | OS 线程创建/回收（`pthread_create`/`join`）、互斥锁与条件变量、TLS 线程析构器、GC STW 安全点协作 |
-| 异步 Netpoller | `HAS_NET` | `epoll`（Linux/Android/OHOS）、`kqueue`（macOS/FreeBSD）、IOCP（Windows）；Phase 2 `posix-generic` 将提供基于 POSIX `poll(2)` 的通用后端（注意水平触发 LT 必须在唤醒后立即摘除兴趣位防止 100% CPU 忙等） |
+| 线程与同步 | `HAS_THREADS` | 宿主 OS 走原生 POSIX/Win32；`*-custom` 可通过 `-P pal_threads=true` 按需启用 7 符号 Futex + TLS 槽契约（见 3.3，驱动 M:N 调度器与并发 GC，零 `PT_TLS`） |
+| 异步网络 | `HAS_NET` | 宿主 OS 走 `epoll`/`kqueue`/IOCP/`poll(2)`；`*-custom` 可通过 `-P pal_net=true` 按需启用 10 符号网络契约（见 3.4，不强依赖 `pal_threads`/`pal_fs`） |
 | 文件系统 | `HAS_FS` | 宿主 OS 走原生 POSIX/Win32；`*-custom` 可通过 `-P pal_fs=true` 按需启用 8 符号可选 Tier 1 FS PAL 契约（见下表） |
 | 进程与信号 | `HAS_PROCESS` | 宿主 OS 走原生 POSIX/Win32；`*-custom` 可通过 `-P pal_process=true` 按需启用 7 符号可选 Tier 1 Process PAL 契约（见下表，信号 API 诚实返回 `Unsupported`） |
 | CPU 特性探测 | 无（零 GC） | [`core/cpu/cpu.lin`](../core/cpu/cpu.lin) 对未知/自定义 OS 自动安全回退至 `BaselineFeatureMask()`（AArch64 为 `FEAT_ASIMD`，其他非 x86_64 架构为 `0`），绝不发出非法 OS syscall |
@@ -83,6 +83,50 @@ Tier 1 原语仅在目标声明对应 `BuildTarget.HAS_*` 能力位时启用：
 | 7 | `lin_pal_proc_kill` | `int32_t lin_pal_proc_kill(int64_t handle)` — 强制终止子进程；成功返回 `0` |
 
 参考实现见 `runtime/pal/lin_pal_posix_stub.c`（加 `-DLIN_PAL_ENABLE_PROCESS` 编译启用，可与 `-DLIN_PAL_ENABLE_FS` 独立或组合启用）。
+
+### 3.3 `*-custom` 可选 Tier 1 线程与并发 PAL 契约（7 个 C ABI 符号，按需启用）
+
+默认情况下，`x86_64-custom` 与 `aarch64-custom` 严格保持 `BuildTarget.HAS_THREADS == false`、单线程 GC 与 **10 符号 Tier 0 纯内存契约**。通过 `-P pal_threads=true`（或在 `lin.toml` 的 `[params]` 中配置 `pal_threads = "true"`）可按需点亮 `BuildTarget.HAS_THREADS == true`，以 Futex 极简核 + 线程槽 TLS（槽 0 承载编译器 `@ThreadLocal`，严格 **0 `PT_TLS` / `.tdata` / `.tbss`**）驱动 Lin 的 M:N 调度器、并发三色 GC 及 `spawn`/`Channel`/`Mutex`/`std.sync`（由 `runtime/native/native_sched_custom.lin` 绑定）：
+
+| # | C ABI 符号 | C 签名与契约语义 |
+|---:|---|---|
+| 1 | `lin_pal_thread_spawn` | `int64_t lin_pal_thread_spawn(void (*entry)(void*), void* arg, size_t stack_bytes)` — 创建执行 `entry(arg)` 的 OS 线程；返回正句柄（`>= 1`）或负错误码 |
+| 2 | `lin_pal_thread_join` | `int32_t lin_pal_thread_join(int64_t handle)` — 阻塞等待线程退出并释放句柄；成功返回 `0` |
+| 3 | `lin_pal_cpu_count` | `int32_t lin_pal_cpu_count(void)` — 返回在线逻辑 CPU 数（`>= 1`）供调度器 sizing |
+| 4 | `lin_pal_futex_wait` | `int32_t lin_pal_futex_wait(const int64_t* addr, int64_t expected, int64_t timeout_ns)` — 原子比较 `*addr == expected` 后休眠至唤醒或超时（`<0` 无限、`0` 轮询、`>0` 纳秒） |
+| 5 | `lin_pal_futex_wake` | `int32_t lin_pal_futex_wake(const int64_t* addr, int32_t count)` — 唤醒等待 `addr` 的至多 `count` 个线程（`<= 0` 唤醒全部）；返回唤醒数或负错误码 |
+| 6 | `lin_pal_tls_get` | `void* lin_pal_tls_get(uint32_t slot)` — 读取当前线程 TLS 槽 `slot`（`0..63`，初始 `NULL`） |
+| 7 | `lin_pal_tls_set` | `void lin_pal_tls_set(uint32_t slot, void* val)` — 写入当前线程 TLS 槽 `slot` |
+
+参考实现见 `runtime/pal/lin_pal_posix_stub.c`（加 `-DLIN_PAL_ENABLE_THREADS` 编译并链接 `-lpthread`）。
+
+### 3.4 `*-custom` 可选 Tier 1 网络 PAL 契约（10 个 C ABI 符号，按需启用）
+
+通过 `-P pal_net=true` 可按需点亮 `BuildTarget.HAS_NET == true`，**不强依赖 `pal_threads` 或 `pal_fs`**（单线程下即可运行 TCP/UDP 回环、`std.tls`、`std.http` 服务端与 Keep-Alive 客户端；同时开启 `pal_fs=true` 时 `TcpStream.SendFile` 复用 `lin_pal_fs_{open,read,close}`）。全部端点统一使用固定 20B 可移植 `lin_pal_addr { uint8_t family; uint8_t pad; uint16_t port_be; uint8_t ip[16]; }` 与 16B `lin_pal_poll_item`，`WriteVectored`/`SpliceTo`/`SendToBatch`/`RecvFromBatch` 均在纯 Lin 侧复用基础收发，零额外 C 符号：
+
+| # | C ABI 符号 | C 签名与契约语义 |
+|---:|---|---|
+| 1 | `lin_pal_net_open` | `int64_t lin_pal_net_open(uint32_t proto_flags)` — 创建 TCP/UDP IPv4/IPv6 套接字；返回非负句柄或负错误码 |
+| 2 | `lin_pal_net_bind_listen` | `int32_t lin_pal_net_bind_listen(int64_t sock, const lin_pal_addr* addr, int32_t backlog)` — 绑定并按 `backlog >= 0` 开启监听（`<0` 仅 bind） |
+| 3 | `lin_pal_net_accept` | `int64_t lin_pal_net_accept(int64_t listener, lin_pal_addr* out_peer, int64_t timeout_ns)` — 接受连接（`<0` 非阻塞、`0` 无限、`>0` 超时 ns） |
+| 4 | `lin_pal_net_connect` | `int32_t lin_pal_net_connect(int64_t sock, const lin_pal_addr* addr, int64_t timeout_ns)` — 发起连接（支持超时） |
+| 5 | `lin_pal_net_recv` | `int64_t lin_pal_net_recv(int64_t sock, uint8_t* dst, size_t cap, lin_pal_addr* out_from, int64_t timeout_ns)` — 统一 TCP `recv` / UDP `recvfrom` |
+| 6 | `lin_pal_net_send` | `int64_t lin_pal_net_send(int64_t sock, const uint8_t* src, size_t len, const lin_pal_addr* to, int64_t timeout_ns)` — 统一 TCP `send` / UDP `sendto` |
+| 7 | `lin_pal_net_setopt` | `int32_t lin_pal_net_setopt(int64_t sock, uint32_t opt, int64_t val)` — 配置 `NODELAY`/`KEEPALIVE`/`REUSEADDR`/`V6ONLY` 或 `SHUTDOWN_{READ,WRITE,BOTH}` |
+| 8 | `lin_pal_net_getaddr` | `int32_t lin_pal_net_getaddr(int64_t sock, int32_t peer, lin_pal_addr* out_addr)` — 查询本端（`peer=0`）或对端（`peer!=0`）地址 |
+| 9 | `lin_pal_net_close` | `int32_t lin_pal_net_close(int64_t sock)` — 关闭套接字句柄 |
+| 10 | `lin_pal_net_poll` | `int32_t lin_pal_net_poll(lin_pal_poll_item* items, size_t count, int64_t timeout_ns)` — 批量就绪轮询（`<0` 无限、`0` 立即、`>0` 超时 ns） |
+
+### 3.5 `*-custom` 外部 C ABI PAL 全表汇总（全满配 **42 符号**）
+
+| 域 | Opt-in 开关 | 宏门控（`lin_pal_posix_stub.c`） | 符号数 |
+|---|---|---|---:|
+| **Tier 0（必选核心 + 2 可选）** | 默认常开 | 无 | **10** |
+| **Tier 1 FS** | `-P pal_fs=true` | `-DLIN_PAL_ENABLE_FS` | **8** |
+| **Tier 1 PROCESS** | `-P pal_process=true` | `-DLIN_PAL_ENABLE_PROCESS` | **7** |
+| **Tier 1 THREADS** | `-P pal_threads=true` | `-DLIN_PAL_ENABLE_THREADS` | **7** |
+| **Tier 1 NET** | `-P pal_net=true` | `-DLIN_PAL_ENABLE_NET` | **10** |
+| **合计（全满配）** | 4 域按需正交组合 | 可任意独立或全开 | **42** |
 
 ---
 
@@ -173,28 +217,32 @@ lin check --target wasm32-none core/cpu compiler/target runtime/pal
 
 ## 5. 自研 / 非 POSIX OS 接入示例（静态库 + `lin_pal.h`）
 
-自研操作系统通常不具备完整 POSIX/glibc 与标准动态链接器。推荐集成形态为**静态库（`--static` `.a`）+ 外部 C 实现 10 个 Tier 0 `lin_pal_*` 符号**（`--target x86_64-custom` / `aarch64-custom` 内置单线程 GC 与非 `PT_TLS` 降级，免改编译器）；如需启用 `std.fs`，额外传 `-P pal_fs=true` 并实现 8 个 `lin_pal_fs_*` 钩子：
+自研操作系统通常不具备完整 POSIX/glibc 与标准动态链接器。推荐集成形态为**静态库（`--static` `.a`）+ 外部 C 实现 10 个 Tier 0 `lin_pal_*` 符号**（`--target x86_64-custom` / `aarch64-custom` 默认内置单线程 GC 与非 `PT_TLS` 降级，免改编译器）；4 个 Tier 1 域（`pal_fs` / `pal_process` / `pal_threads` / `pal_net`）均可按需独立或组合开启（全满配 42 符号）：
 
 ```sh
-# 1a. Tier 0 纯内存静态库（默认：严格 10 个 lin_pal_* 符号）
+# 1a. Tier 0 纯内存静态库（默认：严格 <=10 个 lin_pal_* 符号）
 lin build --target x86_64-custom --static app/ -o libapp.a
 nm -u libapp.a | grep -vE 'lin_pal_(alloc_pages|free_pages|write|exit|abort|clock_ns|random_bytes|stack_bounds|yield|sleep_ns)$'
 cc -std=c11 -Wall -Wextra -Werror -Iruntime/pal os_entry.c runtime/pal/lin_pal_posix_stub.c libapp.a -o my_os_app
 
-# 1b. 按需启用 Tier 1 FS（-P pal_fs=true：10 Tier 0 + 8 Tier 1 FS = 18 个 lin_pal_* 符号）
+# 1b. 按需启用单域（示例：FS / Process / Threads / Net 均可独立开启）
 lin build --target x86_64-custom --static -P pal_fs=true fs_app/ -o libfs_app.a
-cc -std=c11 -Wall -Wextra -Werror -DLIN_PAL_ENABLE_FS -Iruntime/pal os_entry.c runtime/pal/lin_pal_posix_stub.c libfs_app.a -o my_os_fs_app
-
-# 1c. 按需启用 Tier 1 Process（-P pal_process=true：10 Tier 0 + 7 Tier 1 Process = 17 个 lin_pal_* 符号；叠加 -P pal_fs=true 解锁子进程管道）
 lin build --target x86_64-custom --static -P pal_process=true proc_app/ -o libproc_app.a
-cc -std=c11 -Wall -Wextra -Werror -DLIN_PAL_ENABLE_PROCESS -Iruntime/pal os_entry.c runtime/pal/lin_pal_posix_stub.c libproc_app.a -o my_os_proc_app
+lin build --target x86_64-custom --static -P pal_threads=true th_app/ -o libth_app.a
+lin build --target x86_64-custom --static -P pal_net=true net_app/ -o libnet_app.a
+
+# 1c. 满配 4 域全开（严格 <=42 个 lin_pal_* 符号，0 PT_TLS）
+lin build --target x86_64-custom --static -P pal_fs=true -P pal_process=true -P pal_threads=true -P pal_net=true full_app/ -o libfull_app.a
+cc -std=c11 -Wall -Wextra -Werror -DLIN_PAL_ENABLE_FS -DLIN_PAL_ENABLE_PROCESS -DLIN_PAL_ENABLE_THREADS -DLIN_PAL_ENABLE_NET -Iruntime/pal os_entry.c runtime/pal/lin_pal_posix_stub.c libfull_app.a -lpthread -o my_os_full_app
 ```
 
-验证参考桩 `runtime/pal/lin_pal_posix_stub.c` 可直接用宿主机 C 编译器多组合语法校验（Tier 0 / FS / Process / FS+Process）：
+验证参考桩 `runtime/pal/lin_pal_posix_stub.c` 可直接用宿主机 C 编译器全组合语法校验（Tier 0 / 各单域 / 4 域全开）：
 
 ```sh
 cc -std=c11 -Wall -Wextra -Werror -c runtime/pal/lin_pal_posix_stub.c -o /tmp/lin_pal_tier0.o
 cc -std=c11 -Wall -Wextra -Werror -DLIN_PAL_ENABLE_FS -c runtime/pal/lin_pal_posix_stub.c -o /tmp/lin_pal_tier1_fs.o
 cc -std=c11 -Wall -Wextra -Werror -DLIN_PAL_ENABLE_PROCESS -c runtime/pal/lin_pal_posix_stub.c -o /tmp/lin_pal_tier1_proc.o
-cc -std=c11 -Wall -Wextra -Werror -DLIN_PAL_ENABLE_FS -DLIN_PAL_ENABLE_PROCESS -c runtime/pal/lin_pal_posix_stub.c -o /tmp/lin_pal_tier1_fs_proc.o
+cc -std=c11 -Wall -Wextra -Werror -DLIN_PAL_ENABLE_THREADS -c runtime/pal/lin_pal_posix_stub.c -o /tmp/lin_pal_tier1_threads.o
+cc -std=c11 -Wall -Wextra -Werror -DLIN_PAL_ENABLE_NET -c runtime/pal/lin_pal_posix_stub.c -o /tmp/lin_pal_tier1_net.o
+cc -std=c11 -Wall -Wextra -Werror -DLIN_PAL_ENABLE_FS -DLIN_PAL_ENABLE_PROCESS -DLIN_PAL_ENABLE_THREADS -DLIN_PAL_ENABLE_NET -c runtime/pal/lin_pal_posix_stub.c -o /tmp/lin_pal_all4.o
 ```

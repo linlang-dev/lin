@@ -12,10 +12,10 @@
 
 - [x] **完整 20 类型便携 SIMD 矩阵与 5 后端硬件降级**：`SimdOpDesc` 单一事实源；x86_64 全 20 类（SSE2/SSE4.1/AVX2）、ARM64 NEON 全 10 类 128-bit、WASM32 SIMD128 全 10 类 128-bit、RV64 RVV 1.0 `LMUL=1/2` 全 20 类（`--cpu rva23`）、LoongArch64 LSX/LASX 全 20 类（`--cpu la464`）；全 5 端 16B SIMD SROA 零溢出拆槽（128-bit 后端 256-bit 双 128-bit 硬件向量拆分）
 - [x] **后端优化矩阵 100% 清零（0 个 `⬜`）与底层架构去重**：Cortex-M & RV32 bare 稠密跳转表、魔数除模 + 分档拷贝/清零展开、硬件 `Sqrt`（`--soft-float` 0 FPU）；4 端 `.lobj` 缓存 / `lmod_obj` / ELF64 链接器统一收口；`native_unix_abi.lin` 划界重命名；`benchmarks/` 8 项计算/GC/I/O 跨语言基准套
-- [ ] **`*-custom` 外部 C ABI PAL 全功能闭环（42 符号零双标极简契约）**：
-  - [ ] Tier 0 精简对齐（`12 → 10` 符号：`lin_pal_write` + `lin_pal_clock_ns`，8 必选 + 2 可选）与 Tier 1 `PROCESS`（7 符号，`-P pal_process=true`）
-  - [ ] Tier 1 `NET`（10 符号，`-P pal_net=true`，支持单线程独立运行与开线程接入 `pal_netpoll_lt`）
-  - [ ] Tier 1 `THREADS`（7 符号，`-P pal_threads=true`，Futex 极简核驱动 M:N 调度器与并发 GC）
+- [x] **`*-custom` 外部 C ABI PAL 全功能闭环（42 符号零双标极简契约）**：
+  - [x] Tier 0 精简对齐（`12 → 10` 符号：`lin_pal_write` + `lin_pal_clock_ns`，8 必选 + 2 可选）与 Tier 1 `PROCESS`（7 符号，`-P pal_process=true`）
+  - [x] Tier 1 `NET`（10 符号，`-P pal_net=true`，支持单线程独立运行与开线程协同运行）
+  - [x] Tier 1 `THREADS`（7 符号，`-P pal_threads=true`，Futex 极简核驱动 M:N 调度器与并发 GC）
 - [ ] **`--cpu` 硬件档位与扩展指令演进**：
   - [ ] **`--cpu native`**：编译期自动探测本机硬件特征映射（**跨架构交叉编译显式报错拒绝**，专用于本机编译本机运行，不用于跨机分发）
   - [ ] **`--cpu x86-64-v4`**：AVX-512VL 实用加速路线（EVEX 编码、`ymm16–31` 32 寄存器、原生 64-bit `vpmullq`/`vpminsq`/`vprolq`/`vpternlogd` 加速现有 128/256-bit 与密码学/扫描热点，不盲目膨胀公有 512-bit 类型）
