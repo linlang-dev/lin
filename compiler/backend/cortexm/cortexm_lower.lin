@@ -986,6 +986,211 @@ fun CmResolveMemBase(
 	[0, base, initOff]
 }
 
+fun CmMemUnrollLimit(mode: ir.IrOptMode) -> I64 {
+	match mode {
+		.None => 0
+		.Size => 16
+		.Default | .Speed => 32
+	}
+}
+
+struct CmMagicDiv32 {
+	pub magic: U64
+	pub shift: I64
+	pub addFlag: Bool
+	pub subFlag: Bool
+}
+
+/// Computes Hacker's Delight Fig. 10-2 32-bit unsigned magic multiplier for non-power-of-two `d >= 3`.
+fun CmComputeMagicDivU32(d: U64) -> CmMagicDiv32 {
+	let maxU32: U64 = 0xFFFFFFFFu64
+	let hiBit: U64 = 0x80000000u64
+	let maxI32U: U64 = 0x7FFFFFFFu64
+	let rem = (0x100000000u64 - d) % d
+	let nc = maxU32 - rem
+	var p: I64 = 31
+	var q1 = hiBit / nc
+	var r1 = hiBit - q1 * nc
+	var q2 = maxI32U / d
+	var r2 = maxI32U - q2 * d
+	var addFlag = false
+	for {
+		p += 1
+		if r1 >= nc - r1 {
+			q1 = (q1 << 1) + 1
+			r1 = (r1 << 1) - nc
+		} else {
+			q1 = q1 << 1
+			r1 = r1 << 1
+		}
+		if r2 + 1 >= d - r2 {
+			if q2 >= maxI32U {
+				addFlag = true
+			}
+			q2 = (q2 << 1) + 1 & maxU32
+			r2 = (r2 << 1) + 1 - d
+		} else {
+			if q2 >= hiBit {
+				addFlag = true
+			}
+			q2 = (q2 << 1) & maxU32
+			r2 = (r2 << 1) + 1
+		}
+		let delta = d - 1 - r2
+		if !(p < 64 && (q1 < delta || (q1 == delta && r1 == 0))) {
+			break
+		}
+	}
+	CmMagicDiv32{
+		magic: q2 + 1 & maxU32
+		shift: p - 32
+		addFlag: addFlag
+		subFlag: false
+	}
+}
+
+/// Computes Hacker's Delight Fig. 10-1 32-bit signed magic multiplier for non-power-of-two `|dIn| >= 3`.
+fun CmComputeMagicDivS32(dIn: I64) -> CmMagicDiv32 {
+	let neg = dIn < 0
+	let ad = (if neg { 0 - dIn } else { dIn }) as U64
+	let two31: U64 = 0x80000000u64
+	let t = two31 + (if neg { 1u64 } else { 0u64 })
+	let anc = t - 1u64 - t % ad
+	var p: I64 = 31
+	var q1 = two31 / anc
+	var r1 = two31 - q1 * anc
+	var q2 = two31 / ad
+	var r2 = two31 - q2 * ad
+	for {
+		p += 1
+		q1 = q1 << 1
+		r1 = r1 << 1
+		if r1 >= anc {
+			q1 += 1
+			r1 -= anc
+		}
+		q2 = q2 << 1
+		r2 = r2 << 1
+		if r2 >= ad {
+			q2 += 1
+			r2 -= ad
+		}
+		let delta = ad - r2
+		if !(q1 < delta || (q1 == delta && r1 == 0)) {
+			break
+		}
+	}
+	var magic = q2 + 1 & 0xFFFFFFFFu64
+	if neg {
+		magic = 0x100000000u64 - magic & 0xFFFFFFFFu64
+	}
+	let msbSet = (magic & two31) != 0u64
+	CmMagicDiv32{
+		magic: magic
+		shift: p - 32
+		addFlag: !neg && msbSet
+		subFlag: neg && !msbSet
+	}
+}
+
+/// Normalizes a 32-bit (or narrow) constant divisor according to `kind` signedness and width.
+fun CmNormalizeDivisor32(rawVal: I64, kind: ir.IrValKind) -> I64 {
+	match kind {
+		.U8 => rawVal & 0xFF
+		.U16 => rawVal & 0xFFFF
+		.I8 => {
+			let v = rawVal & 0xFF
+			if (v & 0x80) != 0 { v - 0x100 } else { v }
+		}
+		.I16 => {
+			let v = rawVal & 0xFFFF
+			if (v & 0x8000) != 0 { v - 0x10000 } else { v }
+		}
+		_ => {
+			let u = rawVal & 0xFFFFFFFF
+			if natcore.CmKindIsUnsigned(kind) {
+				u
+			} else if (u & 0x80000000) != 0 {
+				u - 0x100000000
+			} else {
+				u
+			}
+		}
+	}
+}
+
+/// Returns true if folding 32-bit constant `/` or `%` by `dNorm` requires scratch registers `r1..r3`.
+fun CmDivMod32NeedsScratch(op: String, dNorm: I64, uns: Bool) -> Bool {
+	if uns {
+		if dNorm == 1 {
+			return false
+		}
+		if CmPow2Shift(dNorm) >= 1 {
+			return false
+		}
+		return dNorm >= 3
+	}
+	if dNorm == 1 || dNorm == -1 {
+		return false
+	}
+	if op == "/" || op == "%" {
+		return dNorm != 0
+	}
+	false
+}
+
+/// Checks whether a `Switch` terminator qualifies for a dense jump table (`>= 5` arms, `span <= 256`).
+fun CmCanUseSwitchJumpTable(caseVals: List[I64], caseBlks: List[I64]) -> struct(Bool, I64, I64) {
+	if caseVals.Len() < 5 || caseVals.Len() != caseBlks.Len() {
+		return .(false, 0, 0)
+	}
+	var minV = caseVals[0]
+	var maxV = caseVals[0]
+	var i = 1
+	for i < caseVals.Len() {
+		let cv = caseVals[i]
+		if cv < minV {
+			minV = cv
+		}
+		if cv > maxV {
+			maxV = cv
+		}
+		i += 1
+	}
+	let span = maxV - minV + 1
+	if minV >= -2147483647 && maxV <= 2147483647 && span >= 5 && span <= 256 && span <= caseVals.Len() * 2 + 8 {
+		return .(true, minV, maxV)
+	}
+	.(false, 0, 0)
+}
+
+/// Looks up a pure-Lin software sqrt function in `prog` for `--soft-float` fallback (never self-recursing).
+fun CmFindSoftFloatSqrtSym(prog: ^ir.IrProgram, curFnName: String, isF32: Bool) -> String {
+	if isF32 {
+		for cand in ["lin_fn_mod_math_SqrtF32", "lin_fn_SqrtF32"] {
+			if cand == curFnName {
+				continue
+			}
+			for f in prog.funcs {
+				if f.isBodyLowered && f.name == cand {
+					return cand
+				}
+			}
+		}
+		return ""
+	}
+	let cand = "lin_fn_mod_math_Sqrt"
+	if cand == curFnName {
+		return ""
+	}
+	for f in prog.funcs {
+		if f.isBodyLowered && f.name == cand {
+			return cand
+		}
+	}
+	""
+}
+
 fun CmEmitFunc(
 	var assem: CmAsm,
 	fn: ^ir.IrFunc,
@@ -998,7 +1203,9 @@ fun CmEmitFunc(
 ) -> I64 {
 	let optMcu = prog.session.optMode != .None
 	let softFloat = prog.session.bareSoftFloat
+	let memUnrollLimit = CmMemUnrollLimit(prog.session.optMode)
 	assem.useNarrow = optMcu
+	assem.memUnrollLimit = memUnrollLimit
 
 	if optMcu && !fn.isNaked && CmTryEmitStandaloneBitsFunc(var assem, fn) {
 		return 0
@@ -1052,7 +1259,7 @@ fun CmEmitFunc(
 	var isLeaf = true
 	let usesR4 = isSret
 	var usesR5 = isSret
-	var usesR6 = false
+	var usesR6 = isSret && fn.retSize > memUnrollLimit
 	var usesR7 = false
 	var hasComplexOps = false
 
@@ -1207,7 +1414,7 @@ fun CmEmitFunc(
 					vregDefIdx[dst] = ii
 					if vregIsAgg[dst] {
 						usesR5 = true
-						if vregSzs[dst] > 64 {
+						if vregSzs[dst] > memUnrollLimit {
 							usesR6 = true
 						}
 					}
@@ -1215,14 +1422,14 @@ fun CmEmitFunc(
 				.Store(_, _, src, _, _) | .GcStore(_, _, src, _, _) | .RawStore(_, _, src, _, _) => {
 					if vregIsAgg[src] {
 						usesR5 = true
-						if vregSzs[src] > 64 {
+						if vregSzs[src] > memUnrollLimit {
 							usesR6 = true
 						}
 					}
 				}
 				.CopyMem(_, _, sz) => {
 					usesR5 = true
-					if sz > 64 {
+					if sz > memUnrollLimit {
 						usesR6 = true
 					}
 					hasComplexOps = true
@@ -1266,11 +1473,23 @@ fun CmEmitFunc(
 						usesR5 = true
 					}
 				}
-				.UnaryOp(dst, _, _, _) => {
+				.UnaryOp(dst, op, _, kind) => {
 					vregDefCnt[dst] += 1
 					vregDefBlk[dst] = bi
 					vregDefIdx[dst] = ii
-					vregPureDef[dst] = true
+					let isSoftSqrt = softFloat && op == "sqrt" && natcore.CmKindIsFloat(kind)
+					vregPureDef[dst] = !isSoftSqrt
+					if isSoftSqrt {
+						isLeaf = false
+						let isF32 = match kind {
+							.F32 => true
+							_ => false
+						}
+						let sfSym = CmFindSoftFloatSqrtSym(prog, fn.name, isF32)
+						if sfSym != "" && (ramfuncSet.Has(sfSym) || isRamFunc) {
+							usesR6 = true
+						}
+					}
 				}
 				.Move(dst, _, _, _) => {
 					vregDefCnt[dst] += 1
@@ -1279,7 +1498,7 @@ fun CmEmitFunc(
 					vregPureDef[dst] = !vregIsAgg[dst]
 					if vregIsAgg[dst] {
 						usesR5 = true
-						if vregSzs[dst] > 64 {
+						if vregSzs[dst] > memUnrollLimit {
 							usesR6 = true
 						}
 					}
@@ -1390,6 +1609,22 @@ fun CmEmitFunc(
 			}
 			ii += 1
 		}
+		match blk.term {
+			.Ret(hasVal, rv) => {
+				if hasVal && rv >= 0 && isSret && vregSzs[rv] > memUnrollLimit {
+					usesR6 = true
+				}
+			}
+			.Switch(_, caseVals, caseBlks, _) => {
+				if optMcu {
+					let .(canJt, _, _) = CmCanUseSwitchJumpTable(caseVals, caseBlks)
+					if canJt {
+						hasComplexOps = true
+					}
+				}
+			}
+			_ => {}
+		}
 		bi += 1
 	}
 
@@ -1416,17 +1651,48 @@ fun CmEmitFunc(
 							}
 						}
 						.BinOp(dst, op, l, r, k) => {
-							if vregDefCnt[dst] == 1 && !constAddrHas[dst] &&
-									!natcore.CmKindIsFloat(k) && l >= 0 && r >= 0 && l < nV &&
-									r < nV && vregDefCnt[l] == 1 && vregDefCnt[r] == 1 &&
-									constAddrHas[l] && constAddrHas[r] {
-								if op == "+" {
-									constAddrHas[dst] = true
-									constAddrVal[dst] = constAddrVal[l] + constAddrVal[r] & 0xFFFFFFFF
-								} else if op == "-" {
-									constAddrHas[dst] = true
-									constAddrVal[dst] = constAddrVal[l] - constAddrVal[r] & 0xFFFFFFFF
+							if vregDefCnt[dst] == 1 && !natcore.CmKindIsFloat(k) && l >= 0 &&
+									r >= 0 && l < nV && r < nV && vregDefCnt[l] == 1 &&
+									vregDefCnt[r] == 1 {
+								if !constAddrHas[dst] && constAddrHas[l] && constAddrHas[r] {
+									if op == "+" {
+										constAddrHas[dst] = true
+										constAddrVal[dst] = constAddrVal[l] + constAddrVal[r] & 0xFFFFFFFF
+									} else if op == "-" {
+										constAddrHas[dst] = true
+										constAddrVal[dst] = constAddrVal[l] - constAddrVal[r] & 0xFFFFFFFF
+									}
 								}
+								if !vregIs64[dst] && !constIntHas[dst] && constIntHas[l] && constIntHas[r] {
+									if op == "+" {
+										constIntHas[dst] = true
+										constIntVal[dst] = CmNormalizeDivisor32(constIntVal[l] + constIntVal[r], k)
+									} else if op == "-" {
+										constIntHas[dst] = true
+										constIntVal[dst] = CmNormalizeDivisor32(constIntVal[l] - constIntVal[r], k)
+									}
+								}
+							}
+						}
+						.UnaryOp(dst, op, src, k) => {
+							if vregDefCnt[dst] == 1 && !vregIs64[dst] &&
+									!natcore.CmKindIsFloat(k) && !constIntHas[dst] && src >= 0 &&
+									src < nV && vregDefCnt[src] == 1 && constIntHas[src] {
+								if op == "-" {
+									constIntHas[dst] = true
+									constIntVal[dst] = CmNormalizeDivisor32(0 - constIntVal[src], k)
+								} else if op == "~" {
+									constIntHas[dst] = true
+									constIntVal[dst] = CmNormalizeDivisor32(~constIntVal[src], k)
+								}
+							}
+						}
+						.Move(dst, src, _, _) => {
+							if vregDefCnt[dst] == 1 && !vregIs64[dst] && !vregIsAgg[dst] &&
+									!vregIsFloat[dst] && !constIntHas[dst] && src >= 0 &&
+									src < nV && vregDefCnt[src] == 1 && constIntHas[src] {
+								constIntHas[dst] = true
+								constIntVal[dst] = constIntVal[src]
 							}
 						}
 						_ => {}
@@ -1819,15 +2085,16 @@ fun CmEmitFunc(
 										instFoldSide[pos] = 2
 										instFoldImm[pos] = lU
 									}
-								} else if op == "/" && uns {
-									if rHas && CmPow2Shift(rU) >= 0 {
-										instFoldSide[pos] = 1
-										instFoldImm[pos] = rU
-									}
-								} else if op == "%" && uns {
-									if rHas && CmPow2Shift(rU) >= 1 && rU - 1 <= 255 {
-										instFoldSide[pos] = 1
-										instFoldImm[pos] = rU
+								} else if op == "/" || op == "%" {
+									if rHas {
+										let dNorm = CmNormalizeDivisor32(constIntVal[r], kind)
+										if dNorm != 0 {
+											instFoldSide[pos] = 1
+											instFoldImm[pos] = dNorm
+											if CmDivMod32NeedsScratch(op, dNorm, uns) {
+												hasComplexOps = true
+											}
+										}
 									}
 								}
 							}
@@ -3614,11 +3881,125 @@ fun CmEmitFunc(
 									let sh = CmPow2Shift(imm)
 									assem.ShiftImmS(0, rD, rX, sh)
 								}
-							} else if op == "/" {
-								let sh = CmPow2Shift(imm)
-								assem.ShiftImmS(1, rD, rX, sh)
-							} else if op == "%" {
-								assem.AndImm8W(rD, rX, imm - 1)
+							} else if op == "/" || op == "%" {
+								if uns {
+									if imm == 1 {
+										if op == "/" {
+											if rD != rX {
+												assem.MovReg(rD, rX)
+											}
+										} else {
+											assem.LoadImm32S(rD, 0)
+										}
+									} else if CmPow2Shift(imm) >= 1 {
+										let sh = CmPow2Shift(imm)
+										if op == "/" {
+											assem.ShiftImmS(1, rD, rX, sh)
+										} else if imm == 256 {
+											assem.Uxtb(rD, rX)
+										} else if imm == 65536 {
+											assem.Uxth(rD, rX)
+										} else if imm - 1 <= 255 {
+											assem.AndImm8W(rD, rX, imm - 1)
+										} else {
+											assem.UbfxW(rD, rX, 0, sh)
+										}
+									} else {
+										let md = CmComputeMagicDivU32(imm as U64)
+										assem.LoadImm32(1, md.magic as I64)
+										assem.UmullW(2, 3, rX, 1)
+										if md.addFlag {
+											assem.SubRegS(1, rX, 3)
+											assem.ShiftImmS(1, 1, 1, 1)
+											assem.AddRegS(3, 3, 1)
+											if md.shift > 1 {
+												assem.ShiftImmS(1, 3, 3, md.shift - 1)
+											}
+										} else if md.shift > 0 {
+											assem.ShiftImmS(1, 3, 3, md.shift)
+										}
+										if op == "/" {
+											if rD != 3 {
+												assem.MovReg(rD, 3)
+											}
+										} else {
+											assem.LoadImm32(1, imm)
+											assem.MlsW(rD, 3, 1, rX)
+										}
+									}
+								} else {
+									if imm == 1 {
+										if op == "/" {
+											if rD != rX {
+												assem.MovReg(rD, rX)
+											}
+										} else {
+											assem.LoadImm32S(rD, 0)
+										}
+									} else if imm == -1 {
+										if op == "/" {
+											assem.NegRegS(rD, rX)
+										} else {
+											assem.LoadImm32S(rD, 0)
+										}
+									} else if imm == -2147483648 {
+										assem.LoadImm32(1, 0x80000000)
+										assem.EorRegS(1, rX, 1)
+										assem.ClzW(1, 1)
+										assem.ShiftImmS(1, 1, 1, 5)
+										if op == "/" {
+											if rD != 1 {
+												assem.MovReg(rD, 1)
+											}
+										} else {
+											assem.ShiftImmS(0, 1, 1, 31)
+											assem.EorRegS(rD, rX, 1)
+										}
+									} else {
+										let absD = if imm < 0 { 0 - imm } else { imm }
+										let sh = CmPow2Shift(absD)
+										if sh >= 1 && sh <= 30 {
+											assem.ShiftImmS(2, 1, rX, 31)
+											assem.ShiftImmS(1, 1, 1, 32 - sh)
+											assem.AddRegS(1, rX, 1)
+											assem.ShiftImmS(2, 2, 1, sh)
+											if op == "/" {
+												if imm > 0 {
+													if rD != 2 {
+														assem.MovReg(rD, 2)
+													}
+												} else {
+													assem.NegRegS(rD, 2)
+												}
+											} else {
+												assem.ShiftImmS(0, 2, 2, sh)
+												assem.SubRegS(rD, rX, 2)
+											}
+										} else {
+											let md = CmComputeMagicDivS32(imm)
+											assem.LoadImm32(1, md.magic as I64)
+											assem.SmullW(2, 3, rX, 1)
+											if md.addFlag {
+												assem.AddRegS(3, 3, rX)
+											} else if md.subFlag {
+												assem.SubRegS(3, 3, rX)
+											}
+											if md.shift > 0 {
+												assem.ShiftImmS(2, 3, 3, md.shift)
+											}
+											assem.ShiftImmS(1, 1, 3, 31)
+											assem.AddRegS(3, 3, 1)
+											if op == "/" {
+												if rD != 3 {
+													assem.MovReg(rD, 3)
+												}
+											} else {
+												assem.LoadImm32(1, imm & 0xFFFFFFFF)
+												assem.MlsW(rD, 3, 1, rX)
+											}
+										}
+									}
+								}
 							}
 						} else {
 							let rL = assem.VRegOr(lhs, 0, vregReg, vregOffs)
@@ -3883,32 +4264,68 @@ fun CmEmitFunc(
 				}
 				.UnaryOp(dst, op, src, kind) => {
 					if optMcu && vregSkip[dst] {
-					} else if op == "-" && natcore.CmKindIsFloat(kind) {
+					} else if (op == "-" || op == "sqrt") && natcore.CmKindIsFloat(kind) {
 						let isF32 = match kind {
 							.F32 => true
 							_ => false
 						}
 						if softFloat {
-							assem.LoadImm32(2, 0x80000000)
-							if isF32 {
-								let rS = assem.VRegOr(src, 0, vregReg, vregOffs)
-								let rD = if vregReg[dst] >= 0 { vregReg[dst] } else { 0 }
-								assem.EorW(rD, rS, 2)
-								if vregReg[dst] < 0 {
-									assem.StrW(rD, 13, vregOffs[dst])
+							if op == "-" {
+								assem.LoadImm32(2, 0x80000000)
+								if isF32 {
+									let rS = assem.VRegOr(src, 0, vregReg, vregOffs)
+									let rD = if vregReg[dst] >= 0 { vregReg[dst] } else { 0 }
+									assem.EorW(rD, rS, 2)
+									if vregReg[dst] < 0 {
+										assem.StrW(rD, 13, vregOffs[dst])
+									}
+								} else {
+									assem.LdrW(0, 13, vregOffs[src])
+									assem.LdrW(1, 13, vregOffs[src] + 4)
+									assem.EorW(1, 1, 2)
+									assem.StrW(0, 13, vregOffs[dst])
+									assem.StrW(1, 13, vregOffs[dst] + 4)
 								}
 							} else {
-								assem.LdrW(0, 13, vregOffs[src])
-								assem.LdrW(1, 13, vregOffs[src] + 4)
-								assem.EorW(1, 1, 2)
-								assem.StrW(0, 13, vregOffs[dst])
-								assem.StrW(1, 13, vregOffs[dst] + 4)
+								let sfSym = CmFindSoftFloatSqrtSym(prog, fn.name, isF32)
+								if sfSym == "" {
+									errs.Push(diag.NewDiag(
+										.BE008,
+										"native_cortexm: hardware sqrt is not supported under --soft-float",
+									))
+								} else {
+									if isF32 {
+										assem.LoadVReg(0, src, vregReg, vregOffs)
+									} else {
+										assem.LdrW(0, 13, vregOffs[src])
+										assem.LdrW(1, 13, vregOffs[src] + 4)
+									}
+									if ramfuncSet.Has(sfSym) {
+										assem.LoadSymAddr(6, sfSym, 8)
+										assem.Blx(6)
+									} else if isRamFunc {
+										assem.LoadSymAddr(6, sfSym, 4)
+										assem.Blx(6)
+									} else {
+										assem.Bl(sfSym)
+									}
+									if isF32 {
+										assem.StoreVReg(dst, 0, vregReg, vregOffs)
+									} else {
+										assem.StrW(0, 13, vregOffs[dst])
+										assem.StrW(1, 13, vregOffs[dst] + 4)
+									}
+								}
 							}
 						} else if isF32 {
 							let rS = assem.VRegOr(src, 0, vregReg, vregOffs)
 							let rD = if vregReg[dst] >= 0 { vregReg[dst] } else { 0 }
 							assem.VmovS0FromR(rS)
-							assem.VnegF32()
+							if op == "-" {
+								assem.VnegF32()
+							} else {
+								assem.VsqrtF32()
+							}
 							assem.VmovRFromS0(rD)
 							if vregReg[dst] < 0 {
 								assem.StrW(rD, 13, vregOffs[dst])
@@ -3917,7 +4334,11 @@ fun CmEmitFunc(
 							assem.LdrW(0, 13, vregOffs[src])
 							assem.LdrW(1, 13, vregOffs[src] + 4)
 							assem.VmovD0FromRR(0, 1)
-							assem.VnegF64()
+							if op == "-" {
+								assem.VnegF64()
+							} else {
+								assem.VsqrtF64()
+							}
 							assem.VmovRRFromD0(0, 1)
 							assem.StrW(0, 13, vregOffs[dst])
 							assem.StrW(1, 13, vregOffs[dst] + 4)
@@ -5023,22 +5444,120 @@ fun CmEmitFunc(
 					}
 				}
 				.Switch(val, caseVals, caseBlks, defBlk) => {
-					let rV = assem.VRegOr(val, 0, vregReg, vregOffs)
-					let tmpC = if leafZeroMode { 12 } else { 1 }
-					var ci = 0
-					for ci < caseVals.Len() && ci < caseBlks.Len() {
-						let cv = caseVals[ci]
-						if optMcu && cv >= 0 && cv <= 255 {
-							assem.CmpImm8(rV, cv)
-						} else {
-							assem.LoadImm32(tmpC, cv)
-							assem.CmpW(rV, tmpC)
-						}
-						assem.BccW(0, "__cm_blk_" + fn.name + "_" + caseBlks[ci].ToString())
-						ci += 1
+					let defLbl = "__cm_blk_" + fn.name + "_" + defBlk.ToString()
+					let .(canJt, minV, maxV) = if optMcu {
+						CmCanUseSwitchJumpTable(caseVals, caseBlks)
+					} else {
+						.(false, 0, 0)
 					}
-					if !optMcu || defBlk != nextBlkId {
-						assem.BW("__cm_blk_" + fn.name + "_" + defBlk.ToString())
+					if canJt {
+						let span = maxV - minV + 1
+						let jtTargets: List[I64] = []
+						let filled: List[Bool] = []
+						var ti = 0
+						for ti < span {
+							jtTargets.Push(defBlk)
+							filled.Push(false)
+							ti += 1
+						}
+						var ci = 0
+						for ci < caseVals.Len() {
+							let idx = caseVals[ci] - minV
+							if idx >= 0 && idx < span && !filled[idx] {
+								jtTargets[idx] = caseBlks[ci]
+								filled[idx] = true
+							}
+							ci += 1
+						}
+
+						var allForward = true
+						for tb in jtTargets {
+							if blkIdToIdx.GetOr(tb, -1) <= bi {
+								allForward = false
+								break
+							}
+						}
+						var remInsts = 0
+						if allForward {
+							var rb = bi + 1
+							for rb < fn.blocks.Len() {
+								remInsts += fn.blocks[rb].insts.Len() + 1
+								rb += 1
+							}
+						}
+						let useTbh = allForward && remInsts < 1600
+
+						var rV = 0
+						if vregIs64[val] {
+							assem.LdrW(0, 13, vregOffs[val])
+							assem.LdrW(3, 13, vregOffs[val] + 4)
+							if natcore.CmKindIsUnsigned(fn.vregs[val].kind) {
+								assem.CmpImm8(3, 0)
+							} else {
+								assem.ShiftImmS(2, 2, 0, 31)
+								assem.CmpW(3, 2)
+							}
+							assem.BccW(1, defLbl) // BNE defLbl
+							rV = 0
+						} else {
+							rV = assem.VRegOr(val, 0, vregReg, vregOffs)
+						}
+
+						if minV == 0 {
+							if rV != 1 {
+								assem.MovReg(1, rV)
+							}
+						} else if minV >= -4095 && minV <= 4095 {
+							assem.AddImmS(1, rV, 0 - minV)
+						} else {
+							assem.LoadImm32(2, minV)
+							assem.SubW(1, rV, 2)
+						}
+						assem.CmpImm8(1, span - 1)
+						assem.BccW(8, defLbl) // BHI.W defLbl (unsigned > span - 1)
+
+						if useTbh {
+							assem.TbhPc(1)
+							let tableBase = assem.Pos()
+							for tb in jtTargets {
+								assem.EmitTbhEntry(tableBase, "__cm_blk_" + fn.name + "_" + tb.ToString())
+							}
+						} else {
+							// 100% PIC inline signed 32-bit offset table (supports backward targets and huge functions)
+							let adrPos = assem.Pos()
+							let needPad = (adrPos + 14 & 3) != 0
+							let tableOff = adrPos + 14 + (if needPad { 2 } else { 0 })
+							let imm12 = tableOff - (adrPos + 4 & ~3)
+							assem.AdrW(2, imm12)
+							assem.LdrRegLsl2W(3, 2, 1)
+							assem.AddW(2, 2, 3)
+							assem.Bx(2)
+							if needPad {
+								assem.Emit16(0xBF00) // NOP to 4-byte align table
+							}
+							let tableBase = assem.Pos()
+							for tb in jtTargets {
+								assem.EmitJt32Entry(tableBase, "__cm_blk_" + fn.name + "_" + tb.ToString())
+							}
+						}
+					} else {
+						let rV = assem.VRegOr(val, 0, vregReg, vregOffs)
+						let tmpC = if leafZeroMode { 12 } else { 1 }
+						var ci = 0
+						for ci < caseVals.Len() && ci < caseBlks.Len() {
+							let cv = caseVals[ci]
+							if optMcu && cv >= 0 && cv <= 255 {
+								assem.CmpImm8(rV, cv)
+							} else {
+								assem.LoadImm32(tmpC, cv)
+								assem.CmpW(rV, tmpC)
+							}
+							assem.BccW(0, "__cm_blk_" + fn.name + "_" + caseBlks[ci].ToString())
+							ci += 1
+						}
+						if !optMcu || defBlk != nextBlkId {
+							assem.BW(defLbl)
+						}
 					}
 				}
 				_ => {
