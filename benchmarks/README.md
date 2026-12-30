@@ -3,7 +3,7 @@
 This directory hosts the canonical **8-benchmark Compute / GC / I/O suite** maintained for:
 
 1. **Lin release-over-release optimization tracking** (compiler codegen, escape analysis, SIMD, GC allocator/collector, netpoll, and stdlib I/O).
-2. **Ongoing Lin / Go / Rust cross-language performance and peak-memory (RSS) comparison** using identical workloads, anti-DCE checksums, and reproducible build/measurement protocols.
+2. **Ongoing Lin / Cangjie / Go / Rust cross-language performance and peak-memory (RSS) comparison** using identical workloads, anti-DCE checksums, and reproducible build/measurement protocols.
 
 ## Suite Matrix (8 Benchmarks)
 
@@ -18,7 +18,7 @@ This directory hosts the canonical **8-benchmark Compute / GC / I/O suite** main
 | 7 | I/O | [`file_io.lin`](file_io.lin) | Sequential `64 MiB` (`1024 x 64 KiB`) write + read in `std.os.TempDir()` with `defer` cleanup | `bytes = 67108864`, `write_checksum == read_checksum == 8556445696` |
 | 8 | I/O | [`tcp_echo.lin`](tcp_echo.lin) | Loopback `127.0.0.1:0` (`TCP_NODELAY`) echo server (`spawn`) + client, `20,000 x 1 KiB` round-trips | `total_bytes = server_bytes = 20480000`, `checksum = 2613977680` |
 
-Additional specialized microbenchmarks (such as `fannkuch.lin`, `nbody.lin`, `chan_ring.lin`, `json_bench.lin`, `crypto_bench.lin`, `map_str.lin`, `sched_contention_bench.lin`, `*_nogc.lin`, and `hot_update/`) also live in this directory for targeted subsystem profiling.
+Additional specialized microbenchmarks (such as `fannkuch.lin`, `nbody.lin`, `chan_ring.lin`, `chan_ring_nogc.lin`, `json.lin`, `crypto.lin`, `map_str.lin`, `sched_contention.lin`, `*_nogc.lin`, and `hot_update/`) also live in this directory for targeted subsystem profiling.
 
 ## Output & Exit Code Contract
 
@@ -36,31 +36,33 @@ Build each benchmark with full speed optimizations (`--opt speed`) and run the r
 ### Linux / macOS / WSL
 
 ```bash
-mkdir -p .lin/tmp/bench
+OUT_DIR="${TMPDIR:-/tmp}/lin-bench"
+mkdir -p "$OUT_DIR"
 for name in sieve matmul fib binary_trees gc_churn gc_graph file_io tcp_echo; do
-  lin build --opt speed -o ".lin/tmp/bench/${name}" "benchmarks/${name}.lin"
-  "./.lin/tmp/bench/${name}"
+  lin build --opt speed -o "${OUT_DIR}/${name}" "benchmarks/${name}.lin"
+  "${OUT_DIR}/${name}"
 done
 ```
 
 ### Windows (PowerShell)
 
 ```powershell
-New-Item -ItemType Directory -Force .lin/tmp/bench | Out-Null
+$outDir = Join-Path $env:TEMP 'lin-bench'
+New-Item -ItemType Directory -Force $outDir | Out-Null
 foreach ($name in @('sieve', 'matmul', 'fib', 'binary_trees', 'gc_churn', 'gc_graph', 'file_io', 'tcp_echo')) {
-  lin build --opt speed -o ".lin/tmp/bench/${name}.exe" "benchmarks/${name}.lin"
-  & ".\.lin\tmp\bench\${name}.exe"
+  lin build --opt speed -o (Join-Path $outDir "${name}.exe") "benchmarks/${name}.lin"
+  & (Join-Path $outDir "${name}.exe")
 }
 ```
 
 ## Measuring Elapsed Time & Peak RSS (`ru_maxrss`)
 
-When recording baselines or running Lin / Go / Rust cross-language comparisons, capture both wall-clock latency (`elapsed_ms`) and process peak resident memory (peak RSS):
+When recording baselines or running Lin / Cangjie / Go / Rust cross-language comparisons, capture both wall-clock latency (`elapsed_ms`) and process peak resident memory (peak RSS):
 
 ### Linux / WSL (`/usr/bin/time -v`)
 
 ```bash
-/usr/bin/time -v ./.lin/tmp/bench/gc_graph
+/usr/bin/time -v "${TMPDIR:-/tmp}/lin-bench/gc_graph"
 # Read:
 #   Elapsed (wall clock) time
 #   Maximum resident set size (kbytes)   # ru_maxrss (KiB on Linux)
@@ -69,7 +71,7 @@ When recording baselines or running Lin / Go / Rust cross-language comparisons, 
 ### macOS (`/usr/bin/time -l`)
 
 ```bash
-/usr/bin/time -l ./.lin/tmp/bench/gc_graph
+/usr/bin/time -l "${TMPDIR:-/tmp}/lin-bench/gc_graph"
 # Read:
 #   real time
 #   maximum resident set size            # ru_maxrss (bytes on macOS)
@@ -78,7 +80,7 @@ When recording baselines or running Lin / Go / Rust cross-language comparisons, 
 ### Windows PowerShell (`PeakWorkingSet64`)
 
 ```powershell
-$psi = [System.Diagnostics.ProcessStartInfo]::new("$PWD\.lin\tmp\bench\gc_graph.exe")
+$psi = [System.Diagnostics.ProcessStartInfo]::new((Join-Path $env:TEMP 'lin-bench\gc_graph.exe'))
 $psi.UseShellExecute = $false
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 $proc = [System.Diagnostics.Process]::Start($psi)
@@ -94,15 +96,16 @@ $sw.Stop()
 "exit=$($proc.ExitCode) wall_ms=$($sw.ElapsedMilliseconds) peak_rss_mb=$([math]::Round($peakBytes / 1MB, 2))"
 ```
 
-## Cross-Language Comparison Protocol (Lin / Go / Rust)
+## Cross-Language Comparison Protocol (Lin / Cangjie / Go / Rust)
 
-To keep Lin vs. Go vs. Rust comparisons apples-to-apples over time:
+To keep Lin vs. Cangjie vs. Go vs. Rust comparisons apples-to-apples over time:
 
 1. **Identical parameters & checksums**: mirror the exact problem sizes, graph topology, payload sizes, and anti-DCE checksums listed in the table above.
 2. **Heap-allocation fidelity**: for `gc_churn` and `gc_graph`, ensure short-lived objects are genuinely heap-allocated (e.g., via the 64-slot escaping ring) rather than eliminated by stack promotion or dead-code elimination.
 3. **Comparable optimization flags**:
-   - Lin: `lin build --opt speed`
-   - Go: `go build` (default release optimization; record `GOGC` / `GOMEMLIMIT` if customized)
-   - Rust: `cargo build --release` (or `rustc -O`)
+   - Lin: `lin build --opt speed` (optionally `--cpu native` for host ISA comparison)
+   - Cangjie: `cjc -O2`
+   - Go: `go build` (default release optimization; optionally `GOAMD64=v3` for host ISA comparison; record `GOGC` / `GOMEMLIMIT` if customized)
+   - Rust: `cargo build --release` (or `rustc -C opt-level=3`, optionally `-C target-cpu=native`)
 4. **Same I/O semantics**: set `TCP_NODELAY = true` on both endpoints in `tcp_echo`, use `64 KiB` sequential chunks in `file_io` without forced `fsync`, and delete temporary files before exiting.
 5. **Statistical stability**: run at least 1 warmup run followed by 5 timed runs on an idle machine, reporting median `elapsed_ms`, min/max spread, and peak RSS (`MiB`).
