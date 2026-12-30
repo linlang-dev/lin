@@ -23,8 +23,9 @@
   - [ ] **`--cpu armv8.4-a`**：解锁 `DotProd`（`SDOT`/`UDOT`）、`SHA3`（`EOR3`/`RAX1`）与 `FP16`
   - [ ] **MCU 细粒度核档位**：按需扩展 `cortex-m0+` / `cortex-m33` / `rv32imac`
 - [ ] **编译器/运行时 SIMD Dogfooding 与持续性能对比优化**：
-  - [ ] `compiler/syntax/lexer.lin`、运行时字节/位图扫描与 `std/` 热点接入 `core.simd`（`U8x16`/`U8x32`/`U64x4`）
-  - [ ] 基于 `benchmarks/` 8 项计算/GC/I/O 基准持续对比 Lin / Go / Rust，专项优化热点耗时与峰值内存
+  - [x] `compiler/syntax/lexer_simd.lin`、`std/bytes`、`std/encoding` 与 `std/crypto`（SHA-NI / AVX2 ChaCha20-Poly1305）核心热点接入 `core.simd` 与硬件指令
+  - [ ] 持续扩充运行时位图/扫描 SIMD 化，并基于 `benchmarks/` 15 项（含 7 项 `@NoGc`）跨语言基准持续打磨热点耗时与峰值内存
+  - [ ] **普惠 `Map` 与 `String` 拼接优化**：`Map[String, T]` 短键查找快路径（SwissTable 16-way 分组探测 / 硬件 AES-NI 哈希 / 常见值类型直返特化、降低 `states`/`keys`/`vals` 分离 cache miss 与扩容重复哈希）；IR/语义层将字符串 `+` 链中的 `.ToString()` 融合直写目标缓冲以消除中间临时堆分配
 
 ---
 
