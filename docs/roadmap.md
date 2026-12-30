@@ -2,23 +2,38 @@
 
 本文件是 Lin 的唯一进度清单。**只维护阶段勾选与当前焦点，不写按提交堆积的过程日记。**
 
-当前阶段：**M1–M13（含可选 Tier 1 FS PAL 扩展）已全部收口（100% 自举、33 目标零外部工具链、AI-Native 工具链与 `lin audit`/`lin fix`、2B `.lmod` 独立编译、`--strip`/`--split-debug`/Windows `.pdb`/`lin profile`、`--hot-update` V2、M12 高吞吐密码学/泛型 `std.tls.Stream[S]`/批量 UDP 与内核零拷贝/GC `LIN_MEMLIMIT` 与物理页归还/轻量 PGO 与循环优化，以及 M13 双层 PAL 抽象层、`posix-generic` + LT 安全 `poll(2)` Netpoller、FreeBSD `kqueue`/NetBSD 标杆、`x86_64`/`aarch64-custom` 单线程外部 PAL 静态库与按需 8 符号 Tier 1 FS PAL 闭环）**
+当前阶段：**M1–M13 已完成，当前焦点：M14（`0.23.0` 周期，进行中）**
 
 ---
 
-## M13 延伸（已完成）
+## M14：全架构 SIMD 满血、全功能外部 PAL 与 `--cpu` 硬件演进（`0.23.0` 周期，进行中）
 
-- [x] **非 POSIX 自研 OS 可选 Tier 1 FS PAL 钩子（原生编译器自举扩展）**：
-  - 在 `runtime/pal/lin_pal.h` 与 `runtime/pal/lin_pal_posix_stub.c`（`-DLIN_PAL_ENABLE_FS`）扩展可选的 8 符号 Tier 1 文件系统 C ABI 契约（`lin_pal_fs_{open,read,write,close,stat,readdir,mkdir,remove}`），默认仍严格保持 `*-custom` 12 符号 Tier 0 最小纯内存契约不变；
-  - 通过 `-P pal_fs=true` 按需点亮 `x86_64-custom` / `aarch64-custom` 的 `BuildTarget.HAS_FS` 能力位与 `std/fs/fs_custom.lin` 适配（零 POSIX/libc 外部符号），使非 POSIX 自研 OS 无需实现完整 POSIX 层也能原生接入 `std.fs` 并向原生编译器自举演进。
+目标：在 M1–M13 全架构自举与优化矩阵清零基础上，推进 42 符号零双标极简外部 PAL 全功能闭环、细粒度 `--cpu` 硬件档位演进，以及编译器/运行时 SIMD Dogfooding 与跨语言基准持续优化。
+
+- [x] **完整 20 类型便携 SIMD 矩阵与 5 后端硬件降级**：`SimdOpDesc` 单一事实源；x86_64 全 20 类（SSE2/SSE4.1/AVX2）、ARM64 NEON 全 10 类 128-bit、WASM32 SIMD128 全 10 类 128-bit、RV64 RVV 1.0 `LMUL=1/2` 全 20 类（`--cpu rva23`）、LoongArch64 LSX/LASX 全 20 类（`--cpu la464`）；全 5 端 16B SIMD SROA 零溢出拆槽（128-bit 后端 256-bit 双 128-bit 硬件向量拆分）
+- [x] **后端优化矩阵 100% 清零（0 个 `⬜`）与底层架构去重**：Cortex-M & RV32 bare 稠密跳转表、魔数除模 + 分档拷贝/清零展开、硬件 `Sqrt`（`--soft-float` 0 FPU）；4 端 `.lobj` 缓存 / `lmod_obj` / ELF64 链接器统一收口；`native_unix_abi.lin` 划界重命名；`benchmarks/` 8 项计算/GC/I/O 跨语言基准套
+- [ ] **`*-custom` 外部 C ABI PAL 全功能闭环（42 符号零双标极简契约）**：
+  - [ ] Tier 0 精简对齐（`12 → 10` 符号：`lin_pal_write` + `lin_pal_clock_ns`，8 必选 + 2 可选）与 Tier 1 `PROCESS`（7 符号，`-P pal_process=true`）
+  - [ ] Tier 1 `NET`（10 符号，`-P pal_net=true`，支持单线程独立运行与开线程接入 `pal_netpoll_lt`）
+  - [ ] Tier 1 `THREADS`（7 符号，`-P pal_threads=true`，Futex 极简核驱动 M:N 调度器与并发 GC）
+- [ ] **`--cpu` 硬件档位与扩展指令演进**：
+  - [ ] **`--cpu native`**：编译期自动探测本机硬件特征映射（**跨架构交叉编译显式报错拒绝**，专用于本机编译本机运行，不用于跨机分发）
+  - [ ] **`--cpu x86-64-v4`**：AVX-512VL 实用加速路线（EVEX 编码、`ymm16–31` 32 寄存器、原生 64-bit `vpmullq`/`vpminsq`/`vprolq`/`vpternlogd` 加速现有 128/256-bit 与密码学/扫描热点，不盲目膨胀公有 512-bit 类型）
+  - [ ] **`--cpu armv8.4-a`**：解锁 `DotProd`（`SDOT`/`UDOT`）、`SHA3`（`EOR3`/`RAX1`）与 `FP16`
+  - [ ] **MCU 细粒度核档位**：按需扩展 `cortex-m0+` / `cortex-m33` / `rv32imac`
+- [ ] **编译器/运行时 SIMD Dogfooding 与持续性能对比优化**：
+  - [ ] `compiler/syntax/lexer.lin`、运行时字节/位图扫描与 `std/` 热点接入 `core.simd`（`U8x16`/`U8x32`/`U64x4`）
+  - [ ] 基于 `benchmarks/` 8 项计算/GC/I/O 基准持续对比 Lin / Go / Rust，专项优化热点耗时与峰值内存
 
 ---
 
-## M13：新 OS 移植便利性与 PAL 抽象层（`0.23.0` 周期，已完成）
+## 已完成里程碑（M1–M13）
+
+### M13：新 OS 移植便利性与 PAL 抽象层
 
 目标：将散落在 `runtime/`、`std/`、`core/cpu/` 与 `compiler/backend/` 的 247 处 `BuildTarget.OS` 平台分支收口为清晰的双层 PAL（Platform Abstraction Layer）与表驱动配置，使新 POSIX OS 的接入成本降至「1 份常量/布局表 + 1 条目标描述」，并让非 POSIX 自研 OS 通过静态库与 12 个 C ABI 钩子免改编译器跑通完整 GC 与纯 GC 标准库（严守零虚假运行时桩铁律）。
 
-### Phase 1：双层 PAL 契约、表驱动收口与防腐门禁（已完成）
+#### Phase 1：双层 PAL 契约、表驱动收口与防腐门禁
 
 - [x] **双层 PAL 契约与表驱动 OS 常量/元数据收口**：
   - 定义 **Tier 0 最小自举契约（12 个 C ABI 原语）**：`lin_pal_alloc_pages`、`lin_pal_free_pages`、`lin_pal_write_stdout`、`lin_pal_write_stderr`、`lin_pal_exit`、`lin_pal_abort`、`lin_pal_monotonic_ns`、`lin_pal_wall_ns`、`lin_pal_random_bytes`、`lin_pal_stack_bounds`（单线程 GC 可免注册），以及可选 `lin_pal_yield` / `lin_pal_sleep_ns`；同步定义 **Tier 1 并发/网络/FS 契约**（线程/互斥/条件变量、Netpoller、文件与进程）。
@@ -28,7 +43,7 @@
   - 新增 `docs/porting-new-os.md`（含 Tier 0/Tier 1 契约表、新增 OS 清单、表驱动常量模板与自研 OS 链接示例）；
   - 建立 Tier 0 / Tier 1 分层移植冒烟测试集，并将交叉编译产物检查与导出/未定义符号白名单校验纳入 `just check` / Tier 4，防止 PAL 契约随日常提交腐烂。
 
-### Phase 2：`posix-generic` 通用适配层与 BSD 双标杆验证（已完成）
+#### Phase 2：`posix-generic` 通用适配层与 BSD 双标杆验证
 
 - [x] **抽取 `posix-generic` 通用 POSIX 适配层**：
   - 共享 `mmap`/`munmap`/`madvise`、`pthread` 线程与同步原语、`clock_gettime`、`open`/`read`/`write` 等通用 POSIX 路径，各 Unix OS 仅保留薄常量/偏移表与链接器元数据；
@@ -37,7 +52,7 @@
   - 补齐现有半落地 FreeBSD 的 `kqueue` Netpoller 绑定与 ELF64 链接验证；
   - 选择此前仓库零代码的 **NetBSD 或 OpenBSD** 作为验收标杆，验证「仅新增 1 份 `pal_<os>.lin` 常量表 + 1 条 `target.lin` 配置、零改动核心 `runtime/`/`std/` 逻辑」即可交叉编译通过分层冒烟测试。
 
-### Phase 3：非 POSIX 自研 OS 外部 PAL（`--target <arch>-custom`，已完成）
+#### Phase 3：非 POSIX 自研 OS 外部 PAL（`--target <arch>-custom`）
 
 - [x] **单线程优雅降级与非 `PT_TLS` 模式**：
   - 为原生后端与 `runtime/native/native_gc.lin` 新增单线程模式（复用单线程增量 Mark-Sweep 思路，跳过 STW 挂起信号、`pthread` 锁与 `PAGE_GUARD` 协程栈），并将 `@ThreadLocal` 与 `gGcThread` 降级为普通全局静态变量，消除对宿主 ELF `PT_TLS`（`fs:` / `tpidr_el0`）的硬依赖。
@@ -46,9 +61,13 @@
   - 以 `--emit staticlib`（`.a`）+ 自动/配套 C 头文件 `lin_pal.h`（12 个 `lin_pal_*` C ABI 声明）及 ~60 行参考 `lin_pal_posix_stub.c` 为一等交付物，支持自研 OS 免改编译器直接链接运行完整 GC 与纯 GC 标准库；
   - **硬性验收门禁**：在 CI（Linux/macOS/Windows）实测 `lin build --target x86_64-custom --emit staticlib` + 外部 C 链接 `lin_pal_posix_stub.c` 跑通 GC 分配/回收、`std.json`、`std.crypto` 与 `recover` 端到端闭环，并校验 `.a` 未定义符号严格为 12 个 `lin_pal_*` 契约的子集。
 
----
+#### 延伸收口：非 POSIX 自研 OS 可选 Tier 1 FS PAL 钩子
 
-## M12：高吞吐网络、密码学加速与系统生态底座（已完成）
+- [x] **非 POSIX 自研 OS 可选 Tier 1 FS PAL 钩子（原生编译器自举扩展）**：
+  - 在 `runtime/pal/lin_pal.h` 与 `runtime/pal/lin_pal_posix_stub.c`（`-DLIN_PAL_ENABLE_FS`）扩展可选的 8 符号 Tier 1 文件系统 C ABI 契约（`lin_pal_fs_{open,read,write,close,stat,readdir,mkdir,remove}`），默认仍严格保持 `*-custom` Tier 0 最小纯内存契约不变；
+  - 通过 `-P pal_fs=true` 按需点亮 `x86_64-custom` / `aarch64-custom` 的 `BuildTarget.HAS_FS` 能力位与 `std/fs/fs_custom.lin` 适配（零 POSIX/libc 外部符号），使非 POSIX 自研 OS 无需实现完整 POSIX 层也能原生接入 `std.fs` 并向原生编译器自举演进。
+
+### M12：高吞吐网络、密码学加速与系统生态底座
 
 目标：补齐只能由 `std` / 运行时提供的底层通用积木（硬件密码学原语、泛型 TLS 流封装、受控原始句柄、Netpoller 协同批量 UDP 与内核零拷贝、动态库加载、GC 细粒度物理页归还与软内存上限、轻量 PGO），为 QUIC、代理网关、插件宿主与高性能网络生态打牢底座。
 
@@ -61,10 +80,6 @@
 - [x] **GC 物理页细粒度归还与软内存上限（`LIN_MEMLIMIT`）**：在现有整块 chunk 回收基础上补齐空闲 span 级物理页归还（Unix `madvise(MADV_DONTNEED)` / Windows `VirtualFree(MEM_DECOMMIT)`），并新增 `LIN_MEMLIMIT` 环境变量与 `std.runtime.SetMemoryLimit` 软红线以动态拉紧 GC/归还节奏，改善峰值后 RSS 回落与容器/移动端内存受限场景（保持非移动三色 GC，不做分代/压缩）
 - [x] **`std.ffi.DynamicLib`（`dlopen` / `LoadLibrary`）**：已完成跨平台动态库加载与 `SymbolAs[F]` 强类型符号查找（Windows `LoadLibraryW` UTF-16 / Unix `dlopen` / 不支持目标 `.Unsupported`），明确仅支持 Windows / macOS / FreeBSD / Android / OHOS / 动态链接 Linux，不适用于默认零 libc 静态 Linux 产物；配套补齐 `FindThirdPartyLinuxExtern` 可达性分析与 DCE 按需 vtable 物化、`std.net`/`std.process` 去 `std.ffi` 解耦，以及四架构 ELF64 第三方 `.so` 自动写入 `DT_RUNPATH = "$ORIGIN"`
 - [x] **轻量 PGO（`--opt speed --pgo <cpu.pb.gz>`）与低风险标量循环优化**：复用 `lin profile` 产出的标准 `pprof` `.pb.gz` 采样文件，在 `--opt speed` 中端管线引入热点调用边加权内联、热点 `dyn Trait` 推测去虚化与冷热基本块布局，并顺手补齐 Loop Idiom Recognition（简单字节清零/拷贝循环识别）与纯算术小循环 2×/4× 展开（保持零 LLVM 定位，不做通用自动循环向量化）
-
----
-
-## 已完成里程碑（M1–M11）
 
 ### M11：AI-Native 工具链与生产级深化
 
