@@ -550,11 +550,91 @@ fun IrInstMayTriggerGc(inst: IrInst) -> Bool {
 	}
 }
 
+/// Returns the canonical `linType` iff `(k, sz)` is a verified non-GC 16-byte `core.simd` vector layout.
+fun IrSimd16FieldLayoutType(layouts: List[^IrTypeLayout], k: IrValKind, sz: I64) -> String {
+	if sz != 16 || layouts.Len() == 0 {
+		return ""
+	}
+	match k {
+		.Aggregate(lid) => {
+			if lid < 0 || lid >= layouts.Len() {
+				return ""
+			}
+			let lay = layouts[lid]
+			if lay.size != 16 || lay.gcPtrOffsets.Len() != 0 || lay.traceSym != "" {
+				return ""
+			}
+			let ti = IrParseSimdTypeName(lay.linType)
+			if ti.valid && ti.widthBytes == 16 {
+				lay.linType
+			} else {
+				""
+			}
+		}
+		_ => ""
+	}
+}
+
+/// Returns the 16-byte half field layout iff `(k, sz)` is a 32-byte `core.simd` `{ lo, hi }` vector layout.
+fun IrSimd32HalfField(layouts: List[^IrTypeLayout], k: IrValKind, sz: I64) -> ?IrFieldLayout {
+	if sz != 32 || layouts.Len() == 0 {
+		return .None
+	}
+	match k {
+		.Aggregate(lid) => {
+			if lid < 0 || lid >= layouts.Len() {
+				return .None
+			}
+			let lay = layouts[lid]
+			if lay.size != 32 || lay.gcPtrOffsets.Len() != 0 || lay.traceSym != "" || lay.fields.Len() != 2 {
+				return .None
+			}
+			let ti = IrParseSimdTypeName(lay.linType)
+			if !ti.valid || ti.widthBytes != 32 {
+				return .None
+			}
+			let f0 = lay.fields[0]
+			let f1 = lay.fields[1]
+			if f0.offset != 0 || f0.size != 16 || f1.offset != 16 || f1.size != 16 ||
+					IrKindCode(f0.kind) != IrKindCode(f1.kind) {
+				return .None
+			}
+			if IrSimd16FieldLayoutType(layouts, f0.kind, 16) == "" {
+				return .None
+			}
+			.Some(f0)
+		}
+		_ => .None
+	}
+}
+
+fun IrSroaFieldAccessOk(
+	layouts: List[^IrTypeLayout],
+	allowSimd16: Bool,
+	k: IrValKind,
+	sz: I64,
+	tot: I64,
+	slotSz: I64,
+) -> Bool {
+	if tot < 0 || tot + sz > slotSz {
+		return false
+	}
+	if sz == 1 || sz == 2 || sz == 4 || sz == 8 {
+		return true
+	}
+	allowSimd16 && sz == 16 && (tot & 15) == 0 && IrSimd16FieldLayoutType(layouts, k, sz) != ""
+}
+
 /// Promotes non-escaping small aggregate slots (Option/Result/struct) via:
 /// 1) Same-block single-def Move propagation (including aggregates),
 /// 2) Write-once temp-slot forwarding (eliminating __tag_tmp_ / __ext_tmp_ copies),
-/// 3) Field-level Scalar Replacement of Aggregates (SROA).
+/// 2.5) 32-byte `core.simd` whole-copy splitting on 128-bit SIMD backends (`allowSimd16 && !allowSimd32`),
+/// 3) Field-level Scalar Replacement of Aggregates (SROA, including aligned 16B `core.simd` fields).
 fun PromoteAggregateSlots(fn: ^IrFunc) {
+	PromoteAggregateSlotsEx(fn, [], false, false)
+}
+
+pub fun PromoteAggregateSlotsEx(fn: ^IrFunc, layouts: List[^IrTypeLayout], allowSimd16: Bool, allowSimd32: Bool) {
 	let nSlots = fn.slots.Len()
 	if nSlots == 0 || fn.vregs.Len() == 0 || fn.blocks.Len() == 0 {
 		return
@@ -1558,6 +1638,175 @@ fun PromoteAggregateSlots(fn: ^IrFunc) {
 		}
 	}
 
+	// Phase 2.5: On 128-bit SIMD backends without native 256-bit vector regs (`allowSimd16 && !allowSimd32`),
+	// split 32B `core.simd` whole copies (`Load(32) ... Store(32)`) in-place into two 16B half copies
+	// (`lo` @ +0, `hi` @ +16) whenever every use of the loaded 32B vreg is a 32B Store. Because loads stay
+	// at the original Load point and stores stay at the original Store point, this is alias-safe even across
+	// interleaved sibling-arg Loads/Stores (e.g. `v0=Load(a); v1=Load(b); Store(p0,v0); Store(p1,v1)`).
+	if allowSimd16 && !allowSimd32 && hasAggLoad && hasAggStore && layouts.Len() > 0 {
+		let nV25 = fn.vregs.Len()
+		let defCnt25 = IrNewI64List(nV25, 0)
+		let totalUses25 = IrNewI64List(nV25, 0)
+		let storeUses25 = IrNewI64List(nV25, 0)
+		let isSimd32Load = IrNewBoolList(nV25, false)
+		let loadKind25: List[IrValKind] = List[IrValKind].WithCapacity(nV25)
+		var vi25 = 0
+		for vi25 < nV25 {
+			loadKind25.Push(.Void)
+			vi25 += 1
+		}
+		var any32Cand = false
+		for blk in fn.blocks {
+			for inst in blk.insts {
+				let d = IrInstDefVReg(inst)
+				if d >= 0 && d < nV25 {
+					defCnt25[d] = defCnt25[d] + 1
+				}
+				IrMarkInstReads(totalUses25, inst)
+				match inst {
+					.Load(ld, _, _, lk, lsz) | .RawLoad(ld, _, _, lk, lsz) => {
+						if lsz == 32 && ld >= 0 && ld < nV25 && IrIsAggKind(lk) {
+							if let .Some(_) = IrSimd32HalfField(layouts, lk, 32) {
+								isSimd32Load[ld] = true
+								loadKind25[ld] = lk
+								any32Cand = true
+							}
+						}
+					}
+					.Store(da, _, s, sk, ssz) | .RawStore(da, _, s, sk, ssz) => {
+						if ssz == 32 && s >= 0 && s < nV25 && s != da && IrIsAggKind(sk) {
+							storeUses25[s] = storeUses25[s] + 1
+						}
+					}
+					_ => {}
+				}
+			}
+			IrMarkTermReads(totalUses25, blk.term)
+		}
+		if any32Cand {
+			// Verify every Store reading a candidate vreg matches its exact 32B IrKindCode
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.Store(_, _, s, sk, ssz) | .RawStore(_, _, s, sk, ssz) => {
+							if s >= 0 && s < nV25 && isSimd32Load[s] &&
+									(ssz != 32 || IrKindCode(sk) != IrKindCode(loadKind25[s])) {
+								isSimd32Load[s] = false
+							}
+						}
+						_ => {}
+					}
+				}
+			}
+			let splitLoV = IrNewI64List(nV25, -1)
+			let splitHiV = IrNewI64List(nV25, -1)
+			let splitHalfK: List[IrValKind] = List[IrValKind].WithCapacity(nV25)
+			vi25 = 0
+			for vi25 < nV25 {
+				splitHalfK.Push(.Void)
+				vi25 += 1
+			}
+			var anySplit = false
+			vi25 = 0
+			for vi25 < nV25 {
+				if isSimd32Load[vi25] && defCnt25[vi25] == 1 && totalUses25[vi25] > 0 &&
+						totalUses25[vi25] == storeUses25[vi25] {
+					if let .Some(hf) = IrSimd32HalfField(layouts, loadKind25[vi25], 32) {
+						let halfType = IrSimd16FieldLayoutType(layouts, hf.kind, 16)
+						let vLo = fn.vregs.Len()
+						fn.vregs.Push(IrVReg{
+							id: vLo
+							kind: hf.kind
+							linType: halfType
+							size: 16
+						})
+						let vHi = fn.vregs.Len()
+						fn.vregs.Push(IrVReg{
+							id: vHi
+							kind: hf.kind
+							linType: halfType
+							size: 16
+						})
+						splitLoV[vi25] = vLo
+						splitHiV[vi25] = vHi
+						splitHalfK[vi25] = hf.kind
+						anySplit = true
+					}
+				}
+				vi25 += 1
+			}
+			if anySplit {
+				addrCache.valid = false
+				for blk in fn.blocks {
+					var blkNeeds = false
+					for inst in blk.insts {
+						match inst {
+							.Load(ld, _, _, _, _) | .RawLoad(ld, _, _, _, _) => {
+								if ld >= 0 && ld < nV25 && splitLoV[ld] >= 0 {
+									blkNeeds = true
+									break
+								}
+							}
+							.Store(_, _, s, _, _) | .RawStore(_, _, s, _, _) => {
+								if s >= 0 && s < nV25 && splitLoV[s] >= 0 {
+									blkNeeds = true
+									break
+								}
+							}
+							_ => {}
+						}
+					}
+					if !blkNeeds {
+						continue
+					}
+					let out: List[IrInst] = List[IrInst].WithCapacity(blk.insts.Len() + 16)
+					for inst in blk.insts {
+						match inst {
+							.Load(ld, srcA, srcOff, _, _) => {
+								if ld >= 0 && ld < nV25 && splitLoV[ld] >= 0 {
+									let hk = splitHalfK[ld]
+									out.Push(IrInst.Load(splitLoV[ld], srcA, srcOff, hk, 16))
+									out.Push(IrInst.Load(splitHiV[ld], srcA, srcOff + 16, hk, 16))
+								} else {
+									out.Push(inst)
+								}
+							}
+							.RawLoad(ld, srcA, srcOff, _, _) => {
+								if ld >= 0 && ld < nV25 && splitLoV[ld] >= 0 {
+									let hk = splitHalfK[ld]
+									out.Push(IrInst.RawLoad(splitLoV[ld], srcA, srcOff, hk, 16))
+									out.Push(IrInst.RawLoad(splitHiV[ld], srcA, srcOff + 16, hk, 16))
+								} else {
+									out.Push(inst)
+								}
+							}
+							.Store(da, doff, s, _, _) => {
+								if s >= 0 && s < nV25 && splitLoV[s] >= 0 {
+									let hk = splitHalfK[s]
+									out.Push(IrInst.Store(da, doff, splitLoV[s], hk, 16))
+									out.Push(IrInst.Store(da, doff + 16, splitHiV[s], hk, 16))
+								} else {
+									out.Push(inst)
+								}
+							}
+							.RawStore(da, doff, s, _, _) => {
+								if s >= 0 && s < nV25 && splitLoV[s] >= 0 {
+									let hk = splitHalfK[s]
+									out.Push(IrInst.RawStore(da, doff, splitLoV[s], hk, 16))
+									out.Push(IrInst.RawStore(da, doff + 16, splitHiV[s], hk, 16))
+								} else {
+									out.Push(inst)
+								}
+							}
+							_ => out.Push(inst)
+						}
+					}
+					blk.insts = out
+				}
+			}
+		}
+	}
+
 	// Phase 3: Field-level Scalar Replacement of Aggregates (SROA)
 	{
 		IrEnsureSroaAddrCache(fn, nSlots, hasFieldAddr, false, var addrCache)
@@ -1605,8 +1854,7 @@ fun PromoteAggregateSlots(fn: ^IrFunc) {
 							if eligible[sid] {
 								let tot = addrOff[a] + off
 								if defCnt[a] != 1 ||
-										(lsz != 1 && lsz != 2 && lsz != 4 && lsz != 8) || tot < 0 ||
-										tot + lsz > fn.slots[sid].size {
+										!IrSroaFieldAccessOk(layouts, allowSimd16, lk, lsz, tot, fn.slots[sid].size) {
 									eligible[sid] = false
 								} else {
 									let base = sid * 8
@@ -1652,8 +1900,7 @@ fun PromoteAggregateSlots(fn: ^IrFunc) {
 							if eligible[sid] {
 								let tot = addrOff[a] + off
 								if defCnt[a] != 1 ||
-										(lsz != 1 && lsz != 2 && lsz != 4 && lsz != 8) || tot < 0 ||
-										tot + lsz > fn.slots[sid].size {
+										!IrSroaFieldAccessOk(layouts, allowSimd16, lk, lsz, tot, fn.slots[sid].size) {
 									eligible[sid] = false
 								} else {
 									let base = sid * 8
@@ -1702,8 +1949,7 @@ fun PromoteAggregateSlots(fn: ^IrFunc) {
 							if eligible[sid] {
 								let tot = addrOff[a] + off
 								if a == s || defCnt[a] != 1 ||
-										(ssz != 1 && ssz != 2 && ssz != 4 && ssz != 8) || tot < 0 ||
-										tot + ssz > fn.slots[sid].size {
+										!IrSroaFieldAccessOk(layouts, allowSimd16, sk, ssz, tot, fn.slots[sid].size) {
 									eligible[sid] = false
 								} else {
 									let base = sid * 8
@@ -1752,8 +1998,7 @@ fun PromoteAggregateSlots(fn: ^IrFunc) {
 							if eligible[sid] {
 								let tot = addrOff[a] + off
 								if a == s || defCnt[a] != 1 ||
-										(ssz != 1 && ssz != 2 && ssz != 4 && ssz != 8) || tot < 0 ||
-										tot + ssz > fn.slots[sid].size {
+										!IrSroaFieldAccessOk(layouts, allowSimd16, sk, ssz, tot, fn.slots[sid].size) {
 									eligible[sid] = false
 								} else {
 									let base = sid * 8
@@ -2050,7 +2295,137 @@ fun PromoteAggregateSlots(fn: ^IrFunc) {
 			}
 		}
 
+		var blk0HasPred = false
+		for blk in fn.blocks {
+			match blk.term {
+				.Br(t) => {
+					if t == 0 {
+						blk0HasPred = true
+					}
+				}
+				.CondBr(_, tb, eb) => {
+					if tb == 0 || eb == 0 {
+						blk0HasPred = true
+					}
+				}
+				.Switch(_, _, cbs, db) => {
+					if db == 0 {
+						blk0HasPred = true
+					}
+					for cb in cbs {
+						if cb == 0 {
+							blk0HasPred = true
+						}
+					}
+				}
+				_ => {}
+			}
+		}
+		let fieldSkipEntryInit = IrNewBoolList(nFieldsCap, false)
+		if allowSimd16 && fn.blocks.Len() > 0 {
+			let fAccBlk = IrNewI64List(nFieldsCap, -1)
+			let fFirstW = IrNewI64List(nFieldsCap, 999999999)
+			let fFirstR = IrNewI64List(nFieldsCap, 999999999)
+			var biInit = 0
+			for biInit < fn.blocks.Len() {
+				let blkInit = fn.blocks[biInit]
+				var iiInit = 0
+				for iiInit < blkInit.insts.Len() {
+					match blkInit.insts[iiInit] {
+						.ZeroMem(a, _) => {
+							if a >= 0 && a < nV && addrSlot[a] >= 0 && eligible[addrSlot[a]] {
+								let sid = addrSlot[a]
+								let base = sid * 8
+								var k = 0
+								for k < fieldCnt[sid] {
+									if fSizes[base + k] == 16 {
+										let fi = base + k
+										if fAccBlk[fi] == -1 {
+											fAccBlk[fi] = biInit
+										} else if fAccBlk[fi] != biInit {
+											fAccBlk[fi] = -2
+										}
+										if biInit == fAccBlk[fi] && iiInit < fFirstW[fi] {
+											fFirstW[fi] = iiInit
+										}
+										if biInit == 0 && !blk0HasPred && fFirstR[fi] == 999999999 {
+											fieldSkipEntryInit[fi] = true
+										}
+									}
+									k += 1
+								}
+							}
+						}
+						.Store(a, off, _, _, _) | .RawStore(a, off, _, _, _) => {
+							if a >= 0 && a < nV && addrSlot[a] >= 0 && eligible[addrSlot[a]] {
+								let sid = addrSlot[a]
+								let tot = addrOff[a] + off
+								let base = sid * 8
+								var k = 0
+								for k < fieldCnt[sid] {
+									if fOffs[base + k] == tot {
+										if fSizes[base + k] == 16 {
+											let fi = base + k
+											if fAccBlk[fi] == -1 {
+												fAccBlk[fi] = biInit
+											} else if fAccBlk[fi] != biInit {
+												fAccBlk[fi] = -2
+											}
+											if biInit == fAccBlk[fi] && iiInit < fFirstW[fi] {
+												fFirstW[fi] = iiInit
+											}
+											if biInit == 0 && !blk0HasPred && fFirstR[fi] == 999999999 {
+												fieldSkipEntryInit[fi] = true
+											}
+										}
+										break
+									}
+									k += 1
+								}
+							}
+						}
+						.Load(_, a, off, _, _) | .RawLoad(_, a, off, _, _) => {
+							if a >= 0 && a < nV && addrSlot[a] >= 0 && eligible[addrSlot[a]] {
+								let sid = addrSlot[a]
+								let tot = addrOff[a] + off
+								let base = sid * 8
+								var k = 0
+								for k < fieldCnt[sid] {
+									if fOffs[base + k] == tot {
+										if fSizes[base + k] == 16 {
+											let fi = base + k
+											if fAccBlk[fi] == -1 {
+												fAccBlk[fi] = biInit
+											} else if fAccBlk[fi] != biInit {
+												fAccBlk[fi] = -2
+											}
+											if biInit == fAccBlk[fi] && iiInit < fFirstR[fi] {
+												fFirstR[fi] = iiInit
+											}
+										}
+										break
+									}
+									k += 1
+								}
+							}
+						}
+						_ => {}
+					}
+					iiInit += 1
+				}
+				biInit += 1
+			}
+			var fi = 0
+			for fi < nFieldsCap {
+				if fAccBlk[fi] >= 0 && fFirstW[fi] < fFirstR[fi] {
+					fieldSkipEntryInit[fi] = true
+				}
+				fi += 1
+			}
+		}
+
 		var anySroa = false
+		var anySimd16Sroa = false
 		let entryInit: List[IrInst] = []
 		si = 0
 		for si < nSlots {
@@ -2061,15 +2436,25 @@ fun PromoteAggregateSlots(fn: ^IrFunc) {
 				for k < fieldCnt[si] {
 					let fk = fKinds[base + k]
 					let fsz = fSizes[base + k]
+					let fLinType = if fsz == 16 {
+						IrSimd16FieldLayoutType(layouts, fk, fsz)
+					} else {
+						""
+					}
+					if fsz == 16 {
+						anySimd16Sroa = true
+					}
 					let vrId = fn.vregs.Len()
 					fn.vregs.Push(IrVReg{
 						id: vrId
 						kind: fk
-						linType: ""
+						linType: fLinType
 						size: fsz
 					})
 					fVRegs[base + k] = vrId
-					IrEmitZeroScalar(entryInit, vrId, fk)
+					if !(fsz == 16 && fieldSkipEntryInit[base + k]) {
+						IrEmitZeroScalar(entryInit, vrId, fk)
+					}
 					k += 1
 				}
 			} else {
@@ -2115,22 +2500,27 @@ fun PromoteAggregateSlots(fn: ^IrFunc) {
 					continue
 				}
 			}
-			let outInsts: List[IrInst] = List[IrInst].WithCapacity(blk.insts.Len() + (if bi == 0 { entryInit.Len() } else { 0 }) + 4)
+			let nBlkI = blk.insts.Len()
+			let outInsts: List[IrInst] = List[IrInst].WithCapacity(nBlkI + (if bi == 0 { entryInit.Len() } else { 0 }) + 4)
 			if bi == 0 {
 				for ei in entryInit {
 					outInsts.Push(ei)
 				}
 			}
-			for inst in blk.insts {
+			var iiRw = 0
+			for iiRw < nBlkI {
+				let inst = blk.insts[iiRw]
 				match inst {
 					.SlotAddr(sd, sid) => {
 						if sd >= 0 && sd < nV && sid >= 0 && sid < nSlots && eligible[sid] {
+							iiRw += 1
 							continue
 						}
 						outInsts.Push(inst)
 					}
 					.FieldAddr(fd, _, _) => {
 						if fd >= 0 && fd < nV && addrSlot[fd] >= 0 && eligible[addrSlot[fd]] {
+							iiRw += 1
 							continue
 						}
 						outInsts.Push(inst)
@@ -2141,9 +2531,37 @@ fun PromoteAggregateSlots(fn: ^IrFunc) {
 							let base = sid * 8
 							var k = 0
 							for k < fieldCnt[sid] {
-								IrEmitZeroScalar(outInsts, fVRegs[base + k], fKinds[base + k])
+								var skipZero = false
+								if fSizes[base + k] == 16 {
+									let fOff = fOffs[base + k]
+									let scanLim = if iiRw + 64 < nBlkI { iiRw + 64 } else { nBlkI }
+									var jj = iiRw + 1
+									for jj < scanLim {
+										match blk.insts[jj] {
+											.Store(wa, woff, _, _, _) | .RawStore(wa, woff, _, _, _) => {
+												if wa >= 0 && wa < nV && addrSlot[wa] == sid &&
+														addrOff[wa] + woff == fOff {
+													skipZero = true
+													break
+												}
+											}
+											.Load(_, ra, roff, _, _) | .RawLoad(_, ra, roff, _, _) => {
+												if ra >= 0 && ra < nV && addrSlot[ra] == sid &&
+														addrOff[ra] + roff == fOff {
+													break
+												}
+											}
+											_ => {}
+										}
+										jj += 1
+									}
+								}
+								if !skipZero {
+									IrEmitZeroScalar(outInsts, fVRegs[base + k], fKinds[base + k])
+								}
 								k += 1
 							}
+							iiRw += 1
 							continue
 						}
 						outInsts.Push(inst)
@@ -2161,6 +2579,7 @@ fun PromoteAggregateSlots(fn: ^IrFunc) {
 								}
 								k += 1
 							}
+							iiRw += 1
 							continue
 						}
 						outInsts.Push(inst)
@@ -2178,6 +2597,7 @@ fun PromoteAggregateSlots(fn: ^IrFunc) {
 								}
 								k += 1
 							}
+							iiRw += 1
 							continue
 						}
 						outInsts.Push(inst)
@@ -2195,6 +2615,7 @@ fun PromoteAggregateSlots(fn: ^IrFunc) {
 								}
 								k += 1
 							}
+							iiRw += 1
 							continue
 						}
 						outInsts.Push(inst)
@@ -2212,15 +2633,20 @@ fun PromoteAggregateSlots(fn: ^IrFunc) {
 								}
 								k += 1
 							}
+							iiRw += 1
 							continue
 						}
 						outInsts.Push(inst)
 					}
 					_ => outInsts.Push(inst)
 				}
+				iiRw += 1
 			}
 			blk.insts = outInsts
 			bi += 1
+		}
+		if anySimd16Sroa {
+			CoalescePromotedSimdMoves(fn, nV, true)
 		}
 	}
 }

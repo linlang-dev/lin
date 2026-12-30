@@ -74,7 +74,7 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | **全程序可达性裁剪（用户 + 运行时 DCE）** | 降级期按入口根（`Main`/`@Export`/`@Test`/`@Bench`/`@PanicHandler`/`@Interrupt`）裁剪用户代码；合并期由共享 `ComputeIrReachable` / `PruneIrProgramByReachable` 统一裁剪未用用户及 `@Export` 运行时函数、全局与虚表（6 个 OS/Web 后端共享；裸机后端走 `ComputeBareReachableFuncs`） | ✅ | ✅ | ✅ | ✅ | ✅（x64 关 `runtime.lmod`） | `compiler/ir/ir.lin`、`compiler/ir/opt_pipeline.lin`、`compiler/backend/x64/x64_driver.lin` |
 | **并行 IR 调度与分级重优** | 按函数权重降序 + 原子动态工作窃取并行优化；复用已预优化模块函数；去虚化/内联后二次重优在 `default`/`size` 走轻量管线（跳过冗余循环分析），`speed` 保持全量 | ✅ | — | 轻量重优 | 全量重优 | 轻量重优 | `compiler/ir/opt_pipeline.lin`（`OptimizeIrFuncsParallelEx`、`isPreOptimized`） |
 | **自尾递归消除（TCO）** | 标量参数自尾递归自动转为入口循环（全平台 9 后端共享）；`none` 下仍强制消除 `@TailRec` 函数并校验（`VerifyTailRecEliminated`） | ✅ | 仅 `@TailRec` | ✅ | ✅ | ✅ | `compiler/ir/opt_tailrec.lin`（`EliminateSelfTailRecursion`） |
-| **标量替换与槽提升（SROA / Mem2Reg）** | 未逃逸标量槽 Mem2Reg（`PromoteScalarSlots`）、全 20 类型 16B/AVX2 32B SIMD 与 `<=8B` 非 GC 聚合体槽提升（`PromoteSimdSlots`）、小结构体/`Option`/`Result` 临时槽转发与字段级拆解（`PromoteAggregateSlots`） | ✅ | — | ✅ | ✅ | ✅ | `compiler/ir/opt_sroa.lin`、`compiler/ir/opt_simd.lin`、`compiler/ir/simd_desc.lin` |
+| **标量替换与槽提升（SROA / Mem2Reg）** | 未逃逸标量槽 Mem2Reg（`PromoteScalarSlots`）、全 20 类型 16B 与原生 32B（AVX2 / RVV `LMUL=2` / LASX）SIMD 及 `<=8B` 非 GC 聚合体槽提升（`PromoteSimdSlots`）、小结构体/`Option`/`Result` 临时槽转发及字段级拆解（`PromoteAggregateSlotsEx`，在 128-bit SIMD 后端同步拆解 256-bit `{ lo, hi }` 为双 16B 向量寄存器） | ✅ | — | ✅ | ✅ | ✅ | `compiler/ir/opt_sroa.lin`、`compiler/ir/opt_simd.lin`、`compiler/ir/simd_desc.lin` |
 | **常量折叠、无符号范围折叠与 CFG 化简** | 双侧有符号范围检查合并为单次无符号比较（`FoldUnsignedRangeChecks`）、复写传播（`IrCopyPropPass`）、常量/移位/Cast/Switch 折叠（`IrFoldConstantsAndSimplify`）与单前驱块合并/死块压缩（`CompactAndMergeCfgBlocks`） | ✅ | — | ✅ | ✅ | ✅ | `compiler/ir/opt_const_dce.lin` |
 | **循环优化（BCE / LICM / IVSR）** | 共享单次 CFG/支配树/自然循环分析：越界检查消除（无环函数亦清理常量/重复检查）、循环不变量外提与归纳变量强度削减 | ✅ | — | ✅ | ✅ | ✅ | `compiler/ir/opt_loop.lin`（`RunLoopOptPassesEx`） |
 | **循环习语识别（`memset`/`memcpy`）** | 64 位非裸机、非 sanitizer/覆盖率下，纯填充/清零/拷贝计数循环识别降级为 `memset`/`memcpy`（含运行期非重叠守卫） | ✅ | — | ✅ | ✅ | ✅ | `compiler/ir/opt_loop_idiom.lin`（`RecognizeLoopIdiomsWithLoops`） |
@@ -105,21 +105,21 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | **内部 9–16B 聚合体双寄存器返回**（绕过 hidden `sret`，`ComputeRegPairRetFuncs`） | — | ✅ | ✅ | ✅ | ✅（`RAX+RDX`） | ✅（`X0+X1`） | ✅（`a0+a1`） | ✅（`$a0+$a1`） | — | — | — | — |
 | **叶子函数精简序言与寄存器扩展**（x64 零影区 + 叶子 XMM 池；ARM64 轻量栈帧；RV64/LA64 零帧 `omitFrame` + 叶子调用者保存池；MCU `leafZeroMode`/0 栈帧 + ISR 瘦身） | ✅（RV64/LA64/MCU 关） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅（`omitFrame`） | ✅（`omitFrame`） | — | — | ✅（`leafZeroMode`） | ✅（0 栈帧 + ISR 瘦身） |
 | **热循环头与函数入口对齐**（x64 循环头 32B `NOP` 对齐；ARM64/RV64/LA64 函数入口及 ARM64 热循环头 16B 对齐） | — | — | ✅ | — | ✅（循环 32B） | ✅（函数/循环 16B） | ✅（函数 16B） | ✅（函数 16B） | — | — | — | — |
-| **自动标量 / SIMD FMA 融合**（相邻 `mul+add/sub` 自动融合为 `VFMADD`/`VFMSUB`/`FMADD`/`FMSUB`/`FMLA`/`VFMADD`，显式 `core.simd.*.Fma` 全档生效） | — | — | ✅ | — | ✅（`v3` FMA3） | ✅（`FMADD`/`FMSUB`/`FMLA`） | ✅（`FMADD`/`FMSUB`/RVV） | ✅（`FMADD`/`FMSUB`/LSX） | — | — | — | — |
+| **自动标量 / SIMD FMA 融合**（相邻 `mul+add/sub` 自动融合为 `VFMADD`/`VFMSUB`/`FMADD`/`FMSUB`/`FMLA`/`VFMADD`，显式 `core.simd.*.Fma` 全档生效） | — | — | ✅ | — | ✅（`v3` FMA3） | ✅（`FMADD`/`FMSUB`/`FMLA`） | ✅（`FMADD`/`FMSUB`/RVV `m1`·`m2`） | ✅（`FMADD`/`FMSUB`/LSX·LASX） | — | — | — | — |
 | **硬件浮点 `Sqrt` 发射** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅（`Math.sqrt`） | ⬜ | ⬜ |
 | **硬件位运算与旋转习语融合**（`LeadingZeros`/`TrailingZeros`/`CountOnes`/`RotateLeft`·`Right`/`SwapBytes32`·`64` + 常量移位旋转习语） | ✅（RV64/LA64/MCU 关） | ✅ | ✅ | ✅ | ✅（`ROR`/`ROL` + `BSWAP`） | ✅（`EXTR`/`RORV` + `REV`） | ✅（Zbb + 旋转） | ✅（`CLZ`/`CTZ`/`REVB`/`ROTR` + SWAR） | ✅（无 `bswap`） | — | ✅（`CLZ`/`RBIT`/`REV`） | ✅（Zbb 门控 + 紧凑旋转） |
-| **便携 SIMD 硬件向量内建**（`core.simd` 全 20 类型 128/256-bit，由 `SimdOpDesc` 单一事实源驱动，其余平台/位宽软件回退） | ✅ | ✅ | ✅ | ✅ | ✅（全 **20 类型**：128b SSE2/SSE4.1 + `v3` 256b AVX2/`VFMADD`） | ✅（全 **10 类 128b** NEON + `FMLA` + `Q16–Q31`/`Q3–Q7` 安全点保存） | ✅（全 **10 类 128b** RVV 1.0 `--cpu rva23`，默认 RV64GC 0 条 RVV） | ✅（全 **10 类 128b** LSX 默认启用） | ✅（全 **10 类 128b** SIMD128 `v128`） | — | — | — |
+| **便携 SIMD 硬件向量内建**（`core.simd` 全 20 类型 128/256-bit，由 `SimdOpDesc` 单一事实源驱动，其余平台/位宽软件回退） | ✅ | ✅ | ✅ | ✅ | ✅（全 **20 类型**：128b SSE2/SSE4.1 + `v3` 256b AVX2/`VFMADD`） | ✅（全 **10 类 128b** NEON + 256b 双 128b SROA 拆槽） | ✅（全 **20 类型**：`--cpu rva23` 128b `LMUL=1` + 256b `LMUL=2`，默认 RV64GC 0 条 RVV） | ✅（全 **20 类型**：默认 128b LSX + 双 128b SROA 拆槽，`--cpu la464` 原生 256b LASX） | ✅（全 **10 类 128b** SIMD128 `v128` + 256b 双 128b SROA 拆槽） | — | — | — |
 | **硬件密码加速**（AES-NI / ARMv8 AES 4 块 CTR、`PCLMULQDQ` / `PMULL` GHASH 与 AVX2 / NEON ChaCha20，`std.crypto`） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | — | — | — | — | — |
 
 - **`core.simd` 完整 20 类型矩阵与 5 后端硬件降级边界（全 4 档 `--opt` 验证）**：
   - **公有 20 类型矩阵**（按 6 个元素家族文件拆分：`core/simd/simd_{f32,f64,i8,i16,i32,i64}.lin`）：覆盖 `F32`/`F64`/`I8`/`U8`/`I16`/`U16`/`I32`/`U32`/`I64`/`U64` × 128-bit（10 类型：`F32x4`/`F64x2`/`I8x16`/`U8x16`/`I16x8`/`U16x8`/`I32x4`/`U32x4`/`I64x2`/`U64x2`）与 256-bit（10 类型：`F32x8`/`F64x4`/`I8x32`/`U8x32`/`I16x16`/`U16x16`/`I32x8`/`U32x8`/`I64x4`/`U64x4`）。
   - **`SimdOpDesc` 单一事实源**（`compiler/ir/simd_desc.lin`）：`IrParseSimdTypeName` / `IrParseSimdSym` / `IrBackendSupportsSimd` / `IrMatchBackendSimdOp` 统一驱动 IR 内联保护（`ir_mod_cache.lin`）、SIMD 槽提升（`opt_simd.lin`）与全部 5 个 SIMD 后端的指令分发，保证前端保护与后端降级零漂移。
-  - **5 后端覆盖与安全回退**：
-    - **`x86_64`**：全部 **20 类型**（128-bit 基线 SSE2 / `--cpu x86-64-v2` SSE4.1 单指令最值，`--cpu x86-64-v3` 解锁 256-bit AVX2 + FMA3；`I64x2`/`U64x2` `Min`/`Max`、`FromHalves` 与 256-bit `New` 保留安全标量/双 128-bit 拆分回退）；
-    - **`ARM64` NEON**（`compiler/backend/arm64/arm64_simd.lin`）：全部 **10 个 128-bit 类型**（含 7 条纯 NEON `I64x2`/`U64x2` `Mul`，零标量回退；256-bit 安全标量回退）；
-    - **`WASM32` SIMD128**：全部 **10 个 128-bit 类型**（原生 `0xFD` `v128` 指令降级；256-bit 安全标量回退）；
-    - **`RV64` RVV 1.0**（`--cpu rva23`，默认 RV64GC 保持 0 条 RVV 指令）：全部 **10 个 128-bit 类型**（256-bit 安全标量回退）；
-    - **`LoongArch64` LSX**（默认启用）：全部 **10 个 128-bit 类型**（256-bit 安全标量回退）。
+  - **5 后端覆盖与 256-bit 硬件降级策略**：
+    - **`x86_64`**：全部 **20 类型**（128-bit 基线 SSE2 / `--cpu x86-64-v2` SSE4.1 单指令最值，`--cpu x86-64-v3` 解锁原生 256-bit AVX2 + FMA3；`baseline`/`v2` 上的 256-bit 类型与 `FromHalves`/256-bit `New` 自动走双 128-bit 硬件向量拆分 + SROA 拆槽，`I64x2`/`U64x2` `Min`/`Max` 保留安全标量回退）；
+    - **`RV64` RVV 1.0**（`--cpu rva23`，默认 RV64GC 保持 0 条 RVV 指令）：全部 **20 类型**（128-bit `LMUL=1` + 256-bit `LMUL=2` 偶对齐寄存器对真宽指令，`I8x32`/`U8x32` `vl=32` 走 `vsetvli`）；无 RVV 目标走安全标量回退；
+    - **`LoongArch64` LSX / LASX**：全部 **20 类型**（默认启用全 10 类 128-bit LSX，256-bit 自动走双 128-bit LSX 硬件向量拆分 + SROA 拆槽；`--cpu la464` 解锁全 10 类原生 256-bit LASX 真宽指令，严守 `$xr0..$xr23` 调用者保存 ABI）；
+    - **`ARM64` NEON**（`compiler/backend/arm64/arm64_simd.lin`）：全部 **10 个 128-bit 类型**（含 7 条纯 NEON `I64x2`/`U64x2` `Mul`，零标量回退）；全部 10 个 256-bit 类型走 **双 128-bit 硬件向量拆分（2× NEON + SROA 拆槽）**；
+    - **`WASM32` SIMD128**：全部 **10 个 128-bit 类型**（原生 `0xFD` `v128` 指令降级）；全部 10 个 256-bit 类型走 **双 128-bit 硬件向量拆分（2× `v128` + SROA 拆槽）**；仅无 128-bit SIMD 硬件的目标（RV32 / Cortex-M / JS / RV64GC）走安全标量回退。
 
 ### 4. 后端平台与运行时支撑矩阵
 
