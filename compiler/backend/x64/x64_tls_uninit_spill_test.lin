@@ -1,6 +1,8 @@
 @file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
 
+import core.atomic
 import ir
+import std.runtime
 import std.testing
 import target
 
@@ -679,12 +681,12 @@ fun TestX64NaturalLoopWeightDyingReuseAndTermBlockClobber(t: ^testing.Test) {
 	}
 	let progLoop = MakeTlsTestProg([fnLoop], [], [], "windows")
 	let planLoop = PlanFunctionFrameAndRegsWithTls(fnLoop, progLoop, [:], false, false, false, false, [:], true)
-	// Every inner-loop temporary (v13..v19) in B5 must stay in a physical GPR with zero stack spills
+	// Every inner-loop temporary (v13..v19) in B5 must stay in a physical GPR or be folded away (never spilled)
 	var iv = 13
 	for iv <= 19 {
 		t.Assert(
-			planLoop.vregLocs[iv].reg >= 0,
-			"inner-loop vreg v" + iv.ToString() + " must stay in GPR (not spilled)",
+			planLoop.vregLocs[iv].reg >= 0 || planLoop.skipVRegs[iv],
+			"inner-loop vreg v" + iv.ToString() + " must stay in GPR or be folded (not spilled)",
 		)
 		iv += 1
 	}
@@ -1184,4 +1186,613 @@ fun TestX64RuntimeTlsNoScanUninitAndImmStore(t: ^testing.Test) {
 		}
 	}
 	t.Equal(walkSum, 4096 * 4095 / 2, "GC write barrier chain must stay intact")
+}
+
+@Inline(false)
+fun ColdSafepointPermStressKernel(n: I64, keepNode: ^WbNode) -> I64 {
+	var perm: Array[I64, 16] = Array.Zero()
+	var perm1: Array[I64, 16] = Array.Zero()
+	var count: Array[I64, 16] = Array.Zero()
+	var i = 0
+	for i < n {
+		perm1[i] = i
+		i += 1
+	}
+	var maxFlips = 0
+	var checksum = 0
+	var permCount = 0
+	var r = n
+	for true {
+		for r != 1 {
+			count[r - 1] = r
+			r -= 1
+		}
+		i = 0
+		for i < n {
+			perm[i] = perm1[i]
+			i += 1
+		}
+		var flips = 0
+		var k = perm[0]
+		for k != 0 {
+			let k2 = (k + 1) >> 1
+			i = 0
+			for i < k2 {
+				let tmp = perm[i]
+				perm[i] = perm[k - i]
+				perm[k - i] = tmp
+				i += 1
+			}
+			flips += 1
+			k = perm[0]
+		}
+		if flips > maxFlips {
+			maxFlips = flips
+		}
+		if (permCount & 1) == 0 {
+			checksum += flips
+		} else {
+			checksum -= flips
+		}
+		for true {
+			if r == n {
+				return checksum * 100 + maxFlips + keepNode.val
+			}
+			let perm0 = perm1[0]
+			i = 0
+			for i < r {
+				perm1[i] = perm1[i + 1]
+				i += 1
+			}
+			perm1[r] = perm0
+			count[r] -= 1
+			if count[r] > 0 {
+				break
+			}
+			r += 1
+		}
+		permCount += 1
+	}
+	checksum * 100 + maxFlips + keepNode.val
+}
+
+@Test
+fun TestX64OutOfLineColdSafepointPreservesCallerGprsAndGcRoots(t: ^testing.Test) {
+	// Function with 1 live GC .Ref (v0) + 9 live non-GC I64 vregs (v1..v9) across Safepoint(0) in a loop.
+	// Out-of-line cold safepoint stub must:
+	// 1) Allow non-GC vregs to allocate caller-saved GPRs across Safepoint(0) (zero spills on both Win64 & SysV64),
+	// 2) Keep GC .Ref v0 spilled in a GC root slot and recorded in stackSites at the cold stub return PC,
+	// 3) Emit `call lin_gc_safepoint_poll` out-of-line AFTER the hot body `ret` and inside [startOff, endOff).
+	let vregs: List[ir.IrVReg] = [
+		ir.IrVReg{
+			id: 0
+			kind: .Ref
+			size: 8
+			linType: "^WbNode"
+		},
+	]
+	var vi = 1
+	for vi < 12 {
+		vregs.Push(ir.IrVReg{
+			id: vi
+			kind: .I64
+			size: 8
+			linType: "I64"
+		})
+		vi += 1
+	}
+	let fn = box ir.IrFunc{
+		name: "cold_sp_test_fn"
+		linName: "cold_sp_test_fn"
+		params: []
+		retKind: .I64
+		retType: "I64"
+		retSize: 8
+		slots: []
+		vregs: vregs
+		blocks: [
+			box ir.IrBlock{
+				id: 0
+				label: "entry"
+				insts: [
+					ir.IrInst.ConstNull(0, .Ref), ir.IrInst.ConstInt(1, 0, .I64),
+					ir.IrInst.Load(2, 0, 0, .I64, 8), ir.IrInst.ConstInt(3, 1, .I64),
+					ir.IrInst.ConstInt(4, 2, .I64), ir.IrInst.ConstInt(5, 3, .I64),
+					ir.IrInst.ConstInt(6, 4, .I64), ir.IrInst.ConstInt(7, 5, .I64),
+					ir.IrInst.ConstInt(8, 6, .I64), ir.IrInst.Load(9, 0, 8, .I64, 8),
+				]
+				term: .Br(1)
+				terminated: true
+			},
+			box ir.IrBlock{
+				id: 1
+				label: "loop_hdr"
+				insts: [ir.IrInst.Safepoint(0), ir.IrInst.Cmp(10, "<", 1, 2, .I64)]
+				term: .CondBr(10, 2, 3)
+				terminated: true
+			},
+			box ir.IrBlock{
+				id: 2
+				label: "loop_body"
+				insts: [
+					ir.IrInst.BinOp(3, "+", 3, 4, .I64),
+					ir.IrInst.BinOp(4, "+", 4, 5, .I64),
+					ir.IrInst.BinOp(5, "+", 5, 6, .I64),
+					ir.IrInst.BinOp(6, "+", 6, 7, .I64),
+					ir.IrInst.BinOp(7, "+", 7, 8, .I64),
+					ir.IrInst.BinOp(8, "+", 8, 9, .I64),
+					ir.IrInst.BinOp(1, "+", 1, 9, .I64),
+				]
+				term: .Br(1)
+				terminated: true
+			},
+			box ir.IrBlock{
+				id: 3
+				label: "exit"
+				insts: [
+					ir.IrInst.Load(11, 0, 0, .I64, 8),
+					ir.IrInst.BinOp(3, "+", 3, 4, .I64),
+					ir.IrInst.BinOp(3, "+", 3, 5, .I64),
+					ir.IrInst.BinOp(3, "+", 3, 6, .I64),
+					ir.IrInst.BinOp(3, "+", 3, 7, .I64),
+					ir.IrInst.BinOp(3, "+", 3, 8, .I64),
+					ir.IrInst.BinOp(3, "+", 3, 11, .I64),
+				]
+				term: .Ret(true, 3)
+				terminated: true
+			},
+		]
+		isNoGC: false
+		isRuntime: false
+		isNoReturn: false
+		isExport: true
+		isEntryMain: false
+		hasDefer: false
+		isVarArg: false
+		isBodyLowered: true
+	}
+
+	let specs = [
+		.(target.NewTargetSpec(.X86_64, .Windows), "windows", false),
+		.(target.NewTargetSpec(.X86_64, .Linux), "linux", true),
+	]
+	for specPair in specs {
+		let .(spec, osName, isSysV) = specPair
+		let prog = MakeTlsTestProg([fn], [], [], osName)
+		let plan = PlanFunctionFrameAndRegsWithTls(fn, prog, [:], true, isSysV, false, isSysV, [:], true)
+
+		// GC .Ref v0 MUST spill to a GC root slot and appear in gcLiveVRegs
+		t.Equal(plan.vregLocs[0].reg, -1, osName + ": GC Ref live across Safepoint(0) must spill to root slot")
+		t.Assert(plan.vregLocs[0].spillOff < 0, osName + ": GC Ref spillOff must be negative RBP offset")
+		var gcInLive = false
+		for gv in plan.gcLiveVRegs {
+			if gv == 0 {
+				gcInLive = true
+				break
+			}
+		}
+		t.Assert(gcInLive, osName + ": GC Ref v0 must appear in plan.gcLiveVRegs")
+
+		// Non-GC I64 vregs (v1..v9) MUST all fit in physical GPRs with at least 2 in caller-saved regs
+		var callerUsed = 0
+		var iv = 1
+		for iv <= 9 {
+			let r = plan.vregLocs[iv].reg
+			t.Assert(r >= 0, osName + ": non-GC vreg v" + iv.ToString() + " must stay in GPR across Safepoint(0)")
+			if NatIsCallerSavedGpr(r, isSysV) {
+				callerUsed += 1
+			}
+			iv += 1
+		}
+		t.Assert(callerUsed >= 2, osName + ": non-GC loop vregs must utilize caller-saved GPRs across Safepoint(0)")
+
+		// Emit machine code and check out-of-line stub placement & stackSites recording
+		var lk = NatLinker.NewForSpec(spec)
+		lk.EmitIrFunc(fn, prog)
+		let spRelocOff = FindRelocOff(lk, "lin_gc_safepoint_poll")
+		t.Assert(spRelocOff > 0, osName + ": must reference lin_gc_safepoint_poll")
+		var firstRetOff = -1
+		var bi = 0
+		for bi < lk.assem.code.bytes.Len() {
+			if lk.assem.code.bytes[bi] == 0xC3u8 {
+				firstRetOff = bi
+				break
+			}
+			bi += 1
+		}
+		t.Assert(firstRetOff > 0 && spRelocOff > firstRetOff, osName + ": cold safepoint stub must follow hot ret")
+		t.Equal(lk.stackFuncs.Len(), 1, osName + ": expected 1 stackFunc record")
+		let sf = lk.stackFuncs[0]
+		t.Assert(
+			spRelocOff >= sf.startOff && spRelocOff < sf.endOff,
+			osName + ": cold safepoint stub must lie within [startOff, endOff)",
+		)
+		t.Assert(lk.stackSites.Len() >= 1, osName + ": cold safepoint must record GC stackSite")
+		let site = lk.stackSites[0]
+		t.Assert(
+			site.retOff > firstRetOff && site.retOff < sf.endOff,
+			osName + ": stackSite retOff must point to cold stub call return",
+		)
+		var hasV0Root = false
+		for po in site.extraPtrs {
+			if po == plan.vregLocs[0].spillOff {
+				hasV0Root = true
+				break
+			}
+		}
+		t.Assert(hasV0Root, osName + ": cold safepoint stackSite must include spilled GC Ref v0")
+	}
+}
+
+@Test
+fun TestX64FoldedSlotAddrConstIntAndDeferredIndexAddr(t: ^testing.Test) {
+	// Verifies that single-def SlotAddr, Move-of-SlotAddr, imm32 ConstInt used by BinOp,
+	// intra-block IndexAddr, and single-use `i + 1` offset all fold into plan.skipVRegs / plan.foldedAddrs.
+	let vregs: List[ir.IrVReg] = [
+		ir.IrVReg{
+			id: 0 // SlotAddr(0)
+			kind: .Ptr
+			size: 8
+			linType: "*CVoid"
+		},
+		ir.IrVReg{
+			id: 1 // Move(1, 0)
+			kind: .Ptr
+			size: 8
+			linType: "*CVoid"
+		},
+		ir.IrVReg{
+			id: 2 // i = 0
+			kind: .I64
+			size: 8
+			linType: "I64"
+		},
+		ir.IrVReg{
+			id: 3 // const 1
+			kind: .I64
+			size: 8
+			linType: "I64"
+		},
+		ir.IrVReg{
+			id: 4 // i + 1
+			kind: .I64
+			size: 8
+			linType: "I64"
+		},
+		ir.IrVReg{
+			id: 5 // IndexAddr(1, 4, 8)
+			kind: .Ptr
+			size: 8
+			linType: "*CVoid"
+		},
+		ir.IrVReg{
+			id: 6 // IndexAddr(1, 2, 8)
+			kind: .Ptr
+			size: 8
+			linType: "*CVoid"
+		},
+		ir.IrVReg{
+			id: 7 // Load(5)
+			kind: .I64
+			size: 8
+			linType: "I64"
+		},
+	]
+	let fn = box ir.IrFunc{
+		name: "folded_addr_test_fn"
+		linName: "folded_addr_test_fn"
+		params: []
+		retKind: .I64
+		retType: "I64"
+		retSize: 8
+		slots: [
+			ir.IrSlot{
+				id: 0
+				name: "arr"
+				linType: "Array[I64, 16]"
+				layoutId: -1
+				size: 128
+				align: 8
+				isGcRoot: false
+				isPinned: false
+				isVarParam: false
+			},
+		]
+		vregs: vregs
+		blocks: [
+			box ir.IrBlock{
+				id: 0
+				label: "entry"
+				insts: [
+					ir.IrInst.SlotAddr(0, 0),
+					ir.IrInst.Move(1, 0, .Ptr, 8),
+					ir.IrInst.ConstInt(2, 0, .I64),
+					ir.IrInst.ConstInt(3, 1, .I64),
+					ir.IrInst.BinOp(4, "+", 2, 3, .I64),
+					ir.IrInst.IndexAddr(5, 1, 4, 8),
+					ir.IrInst.IndexAddr(6, 1, 2, 8),
+					ir.IrInst.Load(7, 5, 0, .I64, 8),
+					ir.IrInst.Store(6, 0, 7, .I64, 8),
+				]
+				term: .Ret(true, 7)
+				terminated: true
+			},
+		]
+		isNoGC: true
+		isRuntime: false
+		isNoReturn: false
+		isExport: true
+		isEntryMain: false
+		hasDefer: false
+		isVarArg: false
+		isBodyLowered: true
+	}
+	let prog = MakeTlsTestProg([fn], [], [], "windows")
+	let plan = PlanFunctionFrameAndRegsWithTls(fn, prog, [:], false, false, false, false, [:], true)
+	t.Assert(plan.skipVRegs[0], "SlotAddr v0 must be folded/skipped")
+	t.Assert(plan.skipVRegs[1], "Move-of-SlotAddr v1 must be folded/skipped")
+	t.Assert(plan.skipVRegs[3], "imm32 ConstInt v3 used only by BinOp must be folded/skipped")
+	t.Assert(plan.skipVRegs[4], "single-use `i + 1` v4 folded into SIB disp must be skipped")
+	t.Assert(plan.skipVRegs[5], "intra-block IndexAddr v5 must be deferred/skipped")
+	t.Assert(plan.skipVRegs[6], "intra-block IndexAddr v6 must be deferred/skipped")
+	t.Equal(plan.foldedAddrs[5].kind, 2, "v5 must fold as SIB index address")
+	t.Equal(plan.foldedAddrs[5].idx, 2, "v5 SIB index must rewrite to origIdx v2")
+	t.Equal(plan.foldedAddrs[5].disp, 8, "v5 SIB displacement must fold +1 * 8 = 8")
+}
+
+@Test
+fun TestX64RuntimeColdSafepointUnderConcurrentGcStwAndFoldedArrays(t: ^testing.Test) {
+	// Live end-to-end stress: tight GC-enabled stack-array permutation kernel (holding live
+	// caller-saved GPRs + a live GC ^WbNode across cold Safepoint(0) stubs) runs concurrently
+	// with forced STW GC collections and heap allocation storms.
+	let want7 = 228 * 100 + 16 + 42
+	let stopFlag = box atomic.I64.New(0)
+	let iters = box atomic.I64.New(0)
+	let badCount = box atomic.I64.New(0)
+
+	let worker = spawn {
+		let liveNode = box WbNode{ val: 42; next: .None }
+		for stopFlag.Load() == 0 {
+			let got = ColdSafepointPermStressKernel(7, liveNode)
+			if got != want7 {
+				_ = badCount.FetchAdd(1)
+			}
+			_ = iters.FetchAdd(1)
+		}
+		liveNode.val
+	}
+
+	// Trigger multiple real STW GC pauses + heap churn while worker executes hot safepoint loops
+	var gcRound = 0
+	for gcRound < 12 {
+		let junk: List[^WbNode] = List[^WbNode].WithCapacity(256)
+		var ji = 0
+		for ji < 256 {
+			junk.Push(box WbNode{ val: ji; next: .None })
+			ji += 1
+		}
+		runtime.GcCollect()
+		gcRound += 1
+	}
+	for iters.Load() < 8 {
+		runtime.GcCollect()
+	}
+	stopFlag.Store(1)
+	let retVal = worker.Join()
+	t.Equal(retVal, 42, "live GC root ^WbNode must survive STW pauses across cold safepoint stubs")
+	t.Equal(badCount.Load(), 0, "caller-saved GPRs must preserve exact permutation checksum across real STW pauses")
+	t.Assert(iters.Load() >= 8, "worker must complete multiple full permutation kernels under concurrent STW")
+}
+
+@Test
+fun TestX64FoldedFieldAddrAcrossTermCallAndImm32TimesImm64(t: ^testing.Test) {
+	// 1. Terminator-block folded FieldAddr crossing a CallDirect must propagate vCrossesTermCall
+	//    to its base pointer so the base is NEVER allocated to a caller-saved GPR (RCX/RDX/R8/R9).
+	let vregs: List[ir.IrVReg] = [
+		ir.IrVReg{
+			id: 0
+			kind: .Ptr
+			linType: "*I64"
+			size: 8
+		},
+		ir.IrVReg{
+			id: 1
+			kind: .Ptr
+			linType: "*I64"
+			size: 8
+		},
+		ir.IrVReg{
+			id: 2
+			kind: .Ptr
+			linType: "*I64"
+			size: 8
+		},
+		ir.IrVReg{
+			id: 3
+			kind: .I64
+			linType: "I64"
+			size: 8
+		},
+		ir.IrVReg{
+			id: 4
+			kind: .I64
+			linType: "I64"
+			size: 8
+		},
+	]
+	let fn = box ir.IrFunc{
+		name: "term_folded_field_across_call"
+		linName: "term_folded_field_across_call"
+		params: [
+			ir.IrParam{
+				name: "p"
+				linType: "*I64"
+				kind: .Ptr
+				size: 8
+				slotId: 0
+				isVar: false
+			},
+		]
+		retKind: .I64
+		retType: "I64"
+		retSize: 8
+		slots: [
+			ir.IrSlot{
+				id: 0
+				name: "p"
+				linType: "*I64"
+				layoutId: -1
+				size: 8
+				align: 8
+				isGcRoot: false
+				isPinned: false
+				isVarParam: false
+			},
+		]
+		vregs: vregs
+		blocks: [
+			box ir.IrBlock{
+				id: 0
+				label: "entry"
+				insts: [
+					ir.IrInst.SlotAddr(0, 0),
+					ir.IrInst.Load(1, 0, 0, .Ptr, 8),
+					ir.IrInst.FieldAddr(2, 1, 8),
+					ir.IrInst.CallDirect(3, "ext_compute_val", [], .I64, 8),
+					ir.IrInst.Store(2, 0, 3, .I64, 8),
+					ir.IrInst.Load(4, 2, 0, .I64, 8),
+				]
+				term: .Ret(true, 4)
+				terminated: true
+			},
+		]
+		isNoGC: true
+		isRuntime: false
+		isNoReturn: false
+		isExport: true
+		isEntryMain: false
+		hasDefer: false
+		isVarArg: false
+		isBodyLowered: true
+	}
+	let extFn = box ir.IrFunc{
+		name: "ext_compute_val"
+		linName: "ext_compute_val"
+		params: []
+		retKind: .I64
+		retType: "I64"
+		retSize: 8
+		slots: []
+		vregs: [
+			ir.IrVReg{
+				id: 0
+				kind: .I64
+				linType: "I64"
+				size: 8
+			},
+		]
+		blocks: [
+			box ir.IrBlock{
+				id: 0
+				label: "entry"
+				insts: [ir.IrInst.ConstInt(0, 7, .I64)]
+				term: .Ret(true, 0)
+				terminated: true
+			},
+		]
+		isNoGC: true
+		isRuntime: false
+		isNoReturn: false
+		isExport: false
+		isEntryMain: false
+		hasDefer: false
+		isVarArg: false
+		isBodyLowered: true
+	}
+	let prog = MakeTlsTestProg([fn, extFn], [], [], "windows")
+	let plan = PlanFunctionFrameAndRegsWithTls(fn, prog, [:], false, false, false, false, [:], true)
+	t.Assert(plan.skipVRegs[2], "FieldAddr v2 must be folded")
+	let baseReg = plan.vregLocs[1].reg
+	t.Assert(
+		baseReg != REG_RCX && baseReg != REG_RDX && baseReg != REG_R8 && baseReg != REG_R9,
+		"base v1 of folded FieldAddr crossing call in terminator block must not use caller-saved GPR",
+	)
+
+	// 2. Commutative BinOp("*", imm32_lhs, imm64_rhs) where LHS is skipped by regalloc must fold
+	//    via lIsImm in x64_lower (must NOT fall back to LoadVRegToGpr reading [rbp+0]).
+	let mvRegs: List[ir.IrVReg] = [
+		ir.IrVReg{
+			id: 0
+			kind: .U64
+			linType: "U64"
+			size: 8
+		},
+		ir.IrVReg{
+			id: 1
+			kind: .U64
+			linType: "U64"
+			size: 8
+		},
+		ir.IrVReg{
+			id: 2
+			kind: .U64
+			linType: "U64"
+			size: 8
+		},
+	]
+	let mFn = box ir.IrFunc{
+		name: "mul_imm32_by_imm64"
+		linName: "mul_imm32_by_imm64"
+		params: []
+		retKind: .U64
+		retType: "U64"
+		retSize: 8
+		slots: []
+		vregs: mvRegs
+		blocks: [
+			box ir.IrBlock{
+				id: 0
+				label: "entry"
+				insts: [
+					ir.IrInst.ConstInt(0, 0x5A, .U64),
+					ir.IrInst.ConstInt(1, 0x0101010101010101, .U64),
+					ir.IrInst.BinOp(2, "*", 0, 1, .U64),
+				]
+				term: .Ret(true, 2)
+				terminated: true
+			},
+		]
+		isNoGC: true
+		isRuntime: false
+		isNoReturn: false
+		isExport: true
+		isEntryMain: false
+		hasDefer: false
+		isVarArg: false
+		isBodyLowered: true
+	}
+	let mProg = MakeTlsTestProg([mFn], [], [], "windows")
+	let mPlan = PlanFunctionFrameAndRegsWithTls(mFn, mProg, [:], false, false, false, false, [:], true)
+	t.Assert(mPlan.skipVRegs[0], "imm32 LHS v0 in mul(imm32, imm64) must be folded via lIsImm")
+	t.Assert(!mPlan.skipVRegs[1], "imm64 RHS v1 must NOT be skipped")
+	let spec = target.NewTargetSpec(.X86_64, .Windows)
+	var lk = NatLinker.NewForSpec(spec)
+	lk.EmitIrFunc(mFn, mProg)
+	let code = lk.assem.code.bytes
+	// Verify no `mov rax, [rbp+0]` (`48 8B 45 00`) was emitted and `imul ..., 0x5A` (`6B ... 5A`) exists
+	var hasRbp0Read = false
+	var hasImul5A = false
+	var ci = 0
+	for ci + 3 < code.Len() {
+		if code[ci] == 0x48u8 && code[ci + 1] == 0x8Bu8 && code[ci + 2] == 0x45u8 && code[ci + 3] == 0x00u8 {
+			hasRbp0Read = true
+		}
+		if (code[ci] == 0x48u8 || code[ci] == 0x49u8 || code[ci] == 0x4Cu8 || code[ci] == 0x4Du8) &&
+				code[ci + 1] == 0x6Bu8 && code[ci + 3] == 0x5Au8 {
+			hasImul5A = true
+		}
+		ci += 1
+	}
+	t.Assert(!hasRbp0Read, "mul(imm32, imm64) must not read unallocated [rbp+0] for skipped LHS")
+	t.Assert(hasImul5A, "mul(imm32, imm64) must emit imul r64, r64, 0x5A via lIsImm")
 }

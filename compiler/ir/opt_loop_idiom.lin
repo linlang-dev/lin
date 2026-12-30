@@ -578,6 +578,50 @@ fun RecognizeLoopIdiomsWithLoops(fn: ^IrFunc, la: IrLoopAnalysis) -> I64 {
 		}
 		vi += 1
 	}
+	// Propagate stack-slot provenance across single-def Move/Cast/FieldAddr chains
+	// (e.g. `arr.AsPtr()` or struct-embedded fixed arrays) so both small-slot filtering
+	// and static disjointness checks recognize local stack buffers accurately.
+	var propPass = 0
+	for propPass < 4 {
+		var slotChanged = false
+		var pbi = 0
+		for pbi < nBlks0 {
+			for inst in fn.blocks[pbi].insts {
+				match inst {
+					.Move(md, ms, _, _) | .Cast(md, ms, _, _) => {
+						if md >= 0 && md < nV0 && ms >= 0 && ms < nV0 && defCnt[md] == 1 &&
+								slotOf[md] < 0 && slotOf[ms] >= 0 {
+							slotOf[md] = slotOf[ms]
+							slotChanged = true
+						}
+					}
+					.FieldAddr(fd, fb, foff) => {
+						if foff >= 0 && fd >= 0 && fd < nV0 && fb >= 0 && fb < nV0 &&
+								defCnt[fd] == 1 && slotOf[fd] < 0 && slotOf[fb] >= 0 {
+							slotOf[fd] = slotOf[fb]
+							slotChanged = true
+						}
+					}
+					_ => {}
+				}
+			}
+			pbi += 1
+		}
+		if !slotChanged {
+			break
+		}
+		propPass += 1
+	}
+	let isSmallLocalSlot = (v: I64) => {
+		if v >= 0 && v < nV0 {
+			let sid = slotOf[v]
+			if sid >= 0 && sid < fn.slots.Len() {
+				let sl = fn.slots[sid]
+				return !sl.isVarParam && sl.size > 0 && sl.size <= 256
+			}
+		}
+		false
+	}
 
 	let ptrSz = IrFuncPtrSize(fn)
 	var flags = 0
@@ -789,6 +833,9 @@ fun RecognizeLoopIdiomsWithLoops(fn: ^IrFunc, la: IrLoopAnalysis) -> I64 {
 
 		// Pattern 1: memset
 		if loadCnt == 0 {
+			if isSmallLocalSlot(dstBase) {
+				continue
+			}
 			let isLocalConst = constValLocal.Has(storeVal)
 			let isGlobalConst = storeVal >= 0 && storeVal < nV0 && constHas[storeVal]
 			let isZeroConst = (isLocalConst && constValLocal.GetOr(storeVal, 1) == 0) ||
@@ -910,6 +957,9 @@ fun RecognizeLoopIdiomsWithLoops(fn: ^IrFunc, la: IrLoopAnalysis) -> I64 {
 			let srcBase = idxBaseOf.GetOr(loadAddr, -1)
 			let srcStride = idxStrideOf.GetOr(loadAddr, 0)
 			if srcBase < 0 || srcStride != loadSz {
+				continue
+			}
+			if isSmallLocalSlot(dstBase) || isSmallLocalSlot(srcBase) {
 				continue
 			}
 			var effLimit = limit
@@ -1105,6 +1155,7 @@ fun UnrollSmallCountedLoops(fn: ^IrFunc) -> Bool {
 	let defBlk = IrNewI64List(nV0, -1)
 	let constHas = IrNewBoolList(nV0, false)
 	let constVal = IrNewI64List(nV0, 0)
+	let slotOf = IrNewI64List(nV0, -1)
 	let minUseBlk = IrNewI64List(nV0, -1)
 	let maxUseBlk = IrNewI64List(nV0, -1)
 	var bi = 0
@@ -1123,6 +1174,11 @@ fun UnrollSmallCountedLoops(fn: ^IrFunc) -> Bool {
 						constVal[cd] = cv
 					}
 				}
+				.SlotAddr(sd, sid) => {
+					if sd >= 0 && sd < nV0 {
+						slotOf[sd] = sid
+					}
+				}
 				_ => {}
 			}
 			IrMarkInstUseBlks(minUseBlk, maxUseBlk, bi, inst)
@@ -1134,8 +1190,40 @@ fun UnrollSmallCountedLoops(fn: ^IrFunc) -> Bool {
 	for vi < nV0 {
 		if defCnt[vi] != 1 {
 			constHas[vi] = false
+			slotOf[vi] = -1
 		}
 		vi += 1
+	}
+	var sProp = 0
+	for sProp < 4 {
+		var sChg = false
+		var pbi = 0
+		for pbi < nBlks0 {
+			for inst in fn.blocks[pbi].insts {
+				match inst {
+					.Move(md, ms, _, _) | .Cast(md, ms, _, _) => {
+						if md >= 0 && md < nV0 && ms >= 0 && ms < nV0 && defCnt[md] == 1 &&
+								slotOf[md] < 0 && slotOf[ms] >= 0 {
+							slotOf[md] = slotOf[ms]
+							sChg = true
+						}
+					}
+					.FieldAddr(fd, fb, foff) => {
+						if foff >= 0 && fd >= 0 && fd < nV0 && fb >= 0 && fb < nV0 &&
+								defCnt[fd] == 1 && slotOf[fd] < 0 && slotOf[fb] >= 0 {
+							slotOf[fd] = slotOf[fb]
+							sChg = true
+						}
+					}
+					_ => {}
+				}
+			}
+			pbi += 1
+		}
+		if !sChg {
+			break
+		}
+		sProp += 1
 	}
 
 	var anyUnrolled = false
@@ -1183,6 +1271,8 @@ fun UnrollSmallCountedLoops(fn: ^IrFunc) -> Bool {
 		var canUnroll = true
 		var hasSafepoint = info.hasHdrSafepoint
 		var realInsts = 0
+		var memIdxCnt = 0
+		var allSmallStackIdx = true
 		let boundBases: List[I64] = []
 		let boundLens: List[I64] = []
 		let pinExits: List[I64] = []
@@ -1222,12 +1312,29 @@ fun UnrollSmallCountedLoops(fn: ^IrFunc) -> Bool {
 						bodyMoveIdx.Set(md, ii)
 					}
 				}
+				.SlotAddr(_, _) => {}
+				.IndexAddr(_, base, _, _) => {
+					realInsts += 1
+					memIdxCnt += 1
+					var smallSlot = false
+					if base >= 0 && base < nV0 {
+						let sid = slotOf[base]
+						if sid >= 0 && sid < fn.slots.Len() {
+							let sl = fn.slots[sid]
+							if !sl.isVarParam && sl.size > 0 && sl.size <= 256 {
+								smallSlot = true
+							}
+						}
+					}
+					if !smallSlot {
+						allSmallStackIdx = false
+					}
+				}
 				.ConstInt(_, _, _) | .ConstFloat(_, _, _) | .ConstBool(_, _) |
-					.ConstNull(_, _) | .SlotAddr(_, _) | .GlobalAddr(_, _) | .FuncAddr(_, _) |
-					.Load(_, _, _, _, _) | .RawLoad(_, _, _, _, _) | .GcLoad(_, _, _, _, _) |
-					.Store(_, _, _, _, _) | .RawStore(_, _, _, _, _) | .GcStore(_, _, _, _, _) |
-					.FieldAddr(_, _, _) | .IndexAddr(_, _, _, _) | .Cmp(_, _, _, _, _) |
-					.UnaryOp(_, _, _, _) | .Cast(_, _, _, _) => {
+					.ConstNull(_, _) | .GlobalAddr(_, _) | .FuncAddr(_, _) | .Load(_, _, _, _, _) |
+					.RawLoad(_, _, _, _, _) | .GcLoad(_, _, _, _, _) | .Store(_, _, _, _, _) |
+					.RawStore(_, _, _, _, _) | .GcStore(_, _, _, _, _) | .FieldAddr(_, _, _) |
+					.Cmp(_, _, _, _, _) | .UnaryOp(_, _, _, _) | .Cast(_, _, _, _) => {
 					realInsts += 1
 				}
 				.Safepoint(spArg) => {
@@ -1349,6 +1456,14 @@ fun UnrollSmallCountedLoops(fn: ^IrFunc) -> Bool {
 			}
 		}
 		if !canUnroll || realInsts < 2 || realInsts > 22 {
+			continue
+		}
+		// Skip unrolling nested inner loops whose ONLY indexed accesses are small local stack
+		// arrays (`<= 256B`, max <= 32 elements) AND whose trip limit varies dynamically inside an
+		// enclosing loop (`defCnt[limit] != 1 || defBlk[limit] != 0`). On tiny, randomly-varying
+		// trips (e.g. `1..5`), the unroll trip-count guard mispredicts heavily and increases
+		// register pressure on outer loop variables.
+		if memIdxCnt > 0 && allSmallStackIdx && !constHas[limit] && (defCnt[limit] != 1 || defBlk[limit] != 0) {
 			continue
 		}
 		let factor = if info.step == 0 {
@@ -1573,10 +1688,8 @@ fun UnrollSmallCountedLoops(fn: ^IrFunc) -> Bool {
 			hdr,
 		)
 
-		// Compute overflow-free unrolled end bound `uEnd <= effLimit`.
-		// Works identically for both `<` and inclusive `<=`: for `<=`, `uEnd <= effLimit` guarantees every
-		// unrolled clone satisfies `j <= uEnd - step < effLimit` (zero wraparound even at I64.MAX), and
-		// the scalar epilogue `hdr` cleanly finishes the final 1..factor iterations (including `j == effLimit`).
+		// Compute overflow-free unsigned trip distance and bail directly to the scalar
+		// epilogue `hdr` when `distU < step * factor` (avoiding setup/chunk overhead on short trips).
 		let ivU = IrLoopNewVReg(fn, .U64, "U64", 8)
 		let limU = IrLoopNewVReg(fn, .U64, "U64", 8)
 		let distU = IrLoopNewVReg(fn, .U64, "U64", 8)
@@ -1584,55 +1697,72 @@ fun UnrollSmallCountedLoops(fn: ^IrFunc) -> Bool {
 		fn.blocks[uPreBlk].insts.Push(.Cast(limU, effLimit, cmpK, .U64))
 		fn.blocks[uPreBlk].insts.Push(.BinOp(distU, "-", limU, ivU, .U64))
 
-		let uEnd = IrLoopNewVReg(fn, cmpK, fn.vregs[iv].linType, 8)
-		var dynChunkSpanU = -1
-		var dynChunkSpanK = -1
+		var minDistV = -1
+		var stepU = -1
+		var chunkStepU = -1
 		if info.step == 1 {
-			let maskV = IrLoopNewVReg(fn, .U64, "U64", 8)
-			let fullU = IrLoopNewVReg(fn, .U64, "U64", 8)
-			let fullK = IrLoopNewVReg(fn, cmpK, fn.vregs[iv].linType, 8)
-			fn.blocks[uPreBlk].insts.Push(.ConstInt(maskV, 0 - factor, .U64))
-			fn.blocks[uPreBlk].insts.Push(.BinOp(fullU, "&", distU, maskV, .U64))
-			fn.blocks[uPreBlk].insts.Push(.Cast(fullK, fullU, .U64, cmpK))
-			fn.blocks[uPreBlk].insts.Push(.BinOp(uEnd, "+", iv, fullK, cmpK))
+			minDistV = IrLoopNewVReg(fn, .U64, "U64", 8)
+			fn.blocks[uPreBlk].insts.Push(.ConstInt(minDistV, factor, .U64))
 		} else if info.step > 1 {
-			// Safe overflow-free chunk count: chunks = distU / (step * factor) => deltaU <= distU => uEnd <= limit ALWAYS.
-			let chunkStepU = IrLoopNewVReg(fn, .U64, "U64", 8)
-			let chunksU = IrLoopNewVReg(fn, .U64, "U64", 8)
-			let deltaU = IrLoopNewVReg(fn, .U64, "U64", 8)
-			let deltaK = IrLoopNewVReg(fn, cmpK, fn.vregs[iv].linType, 8)
+			chunkStepU = IrLoopNewVReg(fn, .U64, "U64", 8)
 			fn.blocks[uPreBlk].insts.Push(.ConstInt(chunkStepU, info.step * factor, .U64))
-			fn.blocks[uPreBlk].insts.Push(.BinOp(chunksU, "/", distU, chunkStepU, .U64))
-			fn.blocks[uPreBlk].insts.Push(.BinOp(deltaU, "*", chunksU, chunkStepU, .U64))
-			fn.blocks[uPreBlk].insts.Push(.Cast(deltaK, deltaU, .U64, cmpK))
-			fn.blocks[uPreBlk].insts.Push(.BinOp(uEnd, "+", iv, deltaK, cmpK))
+			minDistV = chunkStepU
 		} else {
-			// Dynamic step `stepV` guarded in [1, 2^44 - 1]: `stepU << shF` and `stepU << 12` cannot overflow U64.
-			let stepU = IrLoopNewVReg(fn, .U64, "U64", 8)
+			stepU = IrLoopNewVReg(fn, .U64, "U64", 8)
 			let shFV = IrLoopNewVReg(fn, .U64, "U64", 8)
-			let chunkStepU = IrLoopNewVReg(fn, .U64, "U64", 8)
-			let chunksU = IrLoopNewVReg(fn, .U64, "U64", 8)
-			let deltaU = IrLoopNewVReg(fn, .U64, "U64", 8)
-			let deltaK = IrLoopNewVReg(fn, cmpK, fn.vregs[iv].linType, 8)
+			chunkStepU = IrLoopNewVReg(fn, .U64, "U64", 8)
 			let shF = if factor == 4 { 2 } else { 1 }
 			fn.blocks[uPreBlk].insts.Push(.Cast(stepU, info.stepV, cmpK, .U64))
 			fn.blocks[uPreBlk].insts.Push(.ConstInt(shFV, shF, .U64))
 			fn.blocks[uPreBlk].insts.Push(.BinOp(chunkStepU, "<<", stepU, shFV, .U64))
-			fn.blocks[uPreBlk].insts.Push(.BinOp(chunksU, "/", distU, chunkStepU, .U64))
-			fn.blocks[uPreBlk].insts.Push(.BinOp(deltaU, "*", chunksU, chunkStepU, .U64))
-			fn.blocks[uPreBlk].insts.Push(.Cast(deltaK, deltaU, .U64, cmpK))
-			fn.blocks[uPreBlk].insts.Push(.BinOp(uEnd, "+", iv, deltaK, cmpK))
+			minDistV = chunkStepU
+		}
+		let hasUnrollTrip = IrLoopNewVReg(fn, .Bool, "Bool", 1)
+		fn.blocks[uPreBlk].insts.Push(.Cmp(hasUnrollTrip, ">=", distU, minDistV, .U64))
+		let uSetupBlk = IrLoopNewBlock(fn, "unroll_setup_" + hdr.ToString())
+		fn.blocks[uPreBlk].term = .CondBr(hasUnrollTrip, uSetupBlk, hdr)
+		fn.blocks[uPreBlk].terminated = true
+
+		// Compute overflow-free unrolled end bound `uEnd <= effLimit` (guaranteed `uEnd != iv` here).
+		let uEnd = IrLoopNewVReg(fn, cmpK, fn.vregs[iv].linType, 8)
+		var deltaU = -1
+		var dynChunkSpanU = -1
+		var dynChunkSpanK = -1
+		if info.step == 1 {
+			let maskV = IrLoopNewVReg(fn, .U64, "U64", 8)
+			deltaU = IrLoopNewVReg(fn, .U64, "U64", 8)
+			let fullK = IrLoopNewVReg(fn, cmpK, fn.vregs[iv].linType, 8)
+			fn.blocks[uSetupBlk].insts.Push(.ConstInt(maskV, 0 - factor, .U64))
+			fn.blocks[uSetupBlk].insts.Push(.BinOp(deltaU, "&", distU, maskV, .U64))
+			fn.blocks[uSetupBlk].insts.Push(.Cast(fullK, deltaU, .U64, cmpK))
+			fn.blocks[uSetupBlk].insts.Push(.BinOp(uEnd, "+", iv, fullK, cmpK))
+		} else if info.step > 1 {
+			let chunksU = IrLoopNewVReg(fn, .U64, "U64", 8)
+			deltaU = IrLoopNewVReg(fn, .U64, "U64", 8)
+			let deltaK = IrLoopNewVReg(fn, cmpK, fn.vregs[iv].linType, 8)
+			fn.blocks[uSetupBlk].insts.Push(.BinOp(chunksU, "/", distU, chunkStepU, .U64))
+			fn.blocks[uSetupBlk].insts.Push(.BinOp(deltaU, "*", chunksU, chunkStepU, .U64))
+			fn.blocks[uSetupBlk].insts.Push(.Cast(deltaK, deltaU, .U64, cmpK))
+			fn.blocks[uSetupBlk].insts.Push(.BinOp(uEnd, "+", iv, deltaK, cmpK))
+		} else {
+			let chunksU = IrLoopNewVReg(fn, .U64, "U64", 8)
+			deltaU = IrLoopNewVReg(fn, .U64, "U64", 8)
+			let deltaK = IrLoopNewVReg(fn, cmpK, fn.vregs[iv].linType, 8)
+			fn.blocks[uSetupBlk].insts.Push(.BinOp(chunksU, "/", distU, chunkStepU, .U64))
+			fn.blocks[uSetupBlk].insts.Push(.BinOp(deltaU, "*", chunksU, chunkStepU, .U64))
+			fn.blocks[uSetupBlk].insts.Push(.Cast(deltaK, deltaU, .U64, cmpK))
+			fn.blocks[uSetupBlk].insts.Push(.BinOp(uEnd, "+", iv, deltaK, cmpK))
 			if hasSafepoint {
 				let sh12 = IrLoopNewVReg(fn, .U64, "U64", 8)
 				dynChunkSpanU = IrLoopNewVReg(fn, .U64, "U64", 8)
 				dynChunkSpanK = IrLoopNewVReg(fn, cmpK, fn.vregs[iv].linType, 8)
-				fn.blocks[uPreBlk].insts.Push(.ConstInt(sh12, 12, .U64))
-				fn.blocks[uPreBlk].insts.Push(.BinOp(dynChunkSpanU, "<<", stepU, sh12, .U64))
-				fn.blocks[uPreBlk].insts.Push(.Cast(dynChunkSpanK, dynChunkSpanU, .U64, cmpK))
+				fn.blocks[uSetupBlk].insts.Push(.ConstInt(sh12, 12, .U64))
+				fn.blocks[uSetupBlk].insts.Push(.BinOp(dynChunkSpanU, "<<", stepU, sh12, .U64))
+				fn.blocks[uSetupBlk].insts.Push(.Cast(dynChunkSpanK, dynChunkSpanU, .U64, cmpK))
 			}
 		}
 
-		// Hoist large 64-bit ConstInts out of unrolled body into uPreBlk (eliminating repeated movabs!)
+		// Hoist large 64-bit ConstInts out of unrolled body into uSetupBlk (eliminating repeated movabs!)
 		let hoistedConstMap: Map[I64, I64] = [:]
 		ii = 0
 		for ii < nInst {
@@ -1640,7 +1770,7 @@ fun UnrollSmallCountedLoops(fn: ^IrFunc) -> Bool {
 				.ConstInt(cd, cv, ck) => {
 					if isLocalTemp.GetOr(cd, false) && (cv < -2147483648 || cv > 2147483647) {
 						let hv = IrLoopNewVReg(fn, ck, fn.vregs[cd].linType, fn.vregs[cd].size)
-						fn.blocks[uPreBlk].insts.Push(.ConstInt(hv, cv, ck))
+						fn.blocks[uSetupBlk].insts.Push(.ConstInt(hv, cv, ck))
 						hoistedConstMap.Set(cd, hv)
 					}
 				}
@@ -1649,7 +1779,7 @@ fun UnrollSmallCountedLoops(fn: ^IrFunc) -> Bool {
 			ii += 1
 		}
 
-		// Initialize parallel integer reduction lanes in uPreBlk (capped at 4 lanes so x64 GPRs stay spill-free)
+		// Initialize parallel integer reduction lanes in uSetupBlk (capped at 4 lanes so x64 GPRs stay spill-free)
 		let nRedLanes = if factor > 4 { 4 } else { factor }
 		let redLanes: List[I64] = []
 		if redAcc >= 0 {
@@ -1658,33 +1788,59 @@ fun UnrollSmallCountedLoops(fn: ^IrFunc) -> Bool {
 			var rc = 1
 			for rc < nRedLanes {
 				let laneV = IrLoopNewVReg(fn, redKind, fn.vregs[redAcc].linType, fn.vregs[redAcc].size)
-				fn.blocks[uPreBlk].insts.Push(.ConstInt(laneV, idVal, redKind))
+				fn.blocks[uSetupBlk].insts.Push(.ConstInt(laneV, idVal, redKind))
 				redLanes.Push(laneV)
 				rc += 1
 			}
 		}
 
 		var uChunkHdrBlk = -1
-		var uHdrBlk = -1
 		var uBodyBlk = -1
-		var uCond = -1
+		var uLoopEndBound = uEnd
 		var cMore = -1
 
 		if hasSafepoint {
-			// Strip-mined outer chunk loop in natural fallthrough order:
-			// uPreBlk -> uChunkHdrBlk -> uChunkBodyBlk (Safepoint(0) once per <= 4096 iters,
-			// < 1 us STW latency) -> uChunkCapBlk/uChunkRemBlk -> uHdrBlk -> uBodyBlk.
+			// Do-while rotated strip-mined chunk loop:
+			// Short trips (`deltaU <= chunkSpan`, <= 4096 iters) enter `uBodyBlk` directly with zero
+			// chunk-header overhead and exit cleanly to `hdr` (which still polls `Safepoint(0)` once).
+			// Long trips (`> 4096` iters) run `uChunkBodyBlk` (`Safepoint(0)`) between chunks (< 1 us STW latency).
 			let innerChunkReps = 4096 / factor
 			let chunkSpan = info.step * factor * innerChunkReps
+			let uInitCapBlk = IrLoopNewBlock(fn, "unroll_init_cap_" + hdr.ToString())
+			let uInitRemBlk = IrLoopNewBlock(fn, "unroll_init_rem_" + hdr.ToString())
+			uBodyBlk = IrLoopNewBlock(fn, "unroll_body_" + hdr.ToString())
 			uChunkHdrBlk = IrLoopNewBlock(fn, "unroll_chunk_hdr_" + hdr.ToString())
 			let uChunkBodyBlk = IrLoopNewBlock(fn, "unroll_chunk_body_" + hdr.ToString())
 			let uChunkCapBlk = IrLoopNewBlock(fn, "unroll_chunk_cap_" + hdr.ToString())
 			let uChunkRemBlk = IrLoopNewBlock(fn, "unroll_chunk_rem_" + hdr.ToString())
-			uHdrBlk = IrLoopNewBlock(fn, "unroll_hdr_" + hdr.ToString())
-			uBodyBlk = IrLoopNewBlock(fn, "unroll_body_" + hdr.ToString())
 
-			fn.blocks[uPreBlk].term = .Br(uChunkHdrBlk)
-			fn.blocks[uPreBlk].terminated = true
+			let chunkEnd = IrLoopNewVReg(fn, cmpK, fn.vregs[iv].linType, 8)
+			uLoopEndBound = chunkEnd
+
+			let initBig = IrLoopNewVReg(fn, .Bool, "Bool", 1)
+			if dynChunkSpanU >= 0 {
+				fn.blocks[uSetupBlk].insts.Push(.Cmp(initBig, ">", deltaU, dynChunkSpanU, .U64))
+			} else {
+				let cSpanInitU = IrLoopNewVReg(fn, .U64, "U64", 8)
+				fn.blocks[uSetupBlk].insts.Push(.ConstInt(cSpanInitU, chunkSpan, .U64))
+				fn.blocks[uSetupBlk].insts.Push(.Cmp(initBig, ">", deltaU, cSpanInitU, .U64))
+			}
+			fn.blocks[uSetupBlk].term = .CondBr(initBig, uInitCapBlk, uInitRemBlk)
+			fn.blocks[uSetupBlk].terminated = true
+
+			if dynChunkSpanK >= 0 {
+				fn.blocks[uInitCapBlk].insts.Push(.BinOp(chunkEnd, "+", iv, dynChunkSpanK, cmpK))
+			} else {
+				let cSpanInitK = IrLoopNewVReg(fn, cmpK, fn.vregs[iv].linType, 8)
+				fn.blocks[uInitCapBlk].insts.Push(.ConstInt(cSpanInitK, chunkSpan, cmpK))
+				fn.blocks[uInitCapBlk].insts.Push(.BinOp(chunkEnd, "+", iv, cSpanInitK, cmpK))
+			}
+			fn.blocks[uInitCapBlk].term = .Br(uBodyBlk)
+			fn.blocks[uInitCapBlk].terminated = true
+
+			fn.blocks[uInitRemBlk].insts.Push(.Move(chunkEnd, uEnd, cmpK, 8))
+			fn.blocks[uInitRemBlk].term = .Br(uBodyBlk)
+			fn.blocks[uInitRemBlk].terminated = true
 
 			cMore = IrLoopNewVReg(fn, .Bool, "Bool", 1)
 			fn.blocks[uChunkHdrBlk].insts.Push(.Cmp(cMore, "!=", iv, uEnd, cmpK))
@@ -1707,7 +1863,6 @@ fun UnrollSmallCountedLoops(fn: ^IrFunc) -> Bool {
 			fn.blocks[uChunkBodyBlk].term = .CondBr(cBig, uChunkCapBlk, uChunkRemBlk)
 			fn.blocks[uChunkBodyBlk].terminated = true
 
-			let chunkEnd = IrLoopNewVReg(fn, cmpK, fn.vregs[iv].linType, 8)
 			if dynChunkSpanK >= 0 {
 				fn.blocks[uChunkCapBlk].insts.Push(.BinOp(chunkEnd, "+", iv, dynChunkSpanK, cmpK))
 			} else {
@@ -1715,26 +1870,16 @@ fun UnrollSmallCountedLoops(fn: ^IrFunc) -> Bool {
 				fn.blocks[uChunkCapBlk].insts.Push(.ConstInt(cSpanK, chunkSpan, cmpK))
 				fn.blocks[uChunkCapBlk].insts.Push(.BinOp(chunkEnd, "+", iv, cSpanK, cmpK))
 			}
-			fn.blocks[uChunkCapBlk].term = .Br(uHdrBlk)
+			fn.blocks[uChunkCapBlk].term = .Br(uBodyBlk)
 			fn.blocks[uChunkCapBlk].terminated = true
 
 			fn.blocks[uChunkRemBlk].insts.Push(.Move(chunkEnd, uEnd, cmpK, 8))
-			fn.blocks[uChunkRemBlk].term = .Br(uHdrBlk)
+			fn.blocks[uChunkRemBlk].term = .Br(uBodyBlk)
 			fn.blocks[uChunkRemBlk].terminated = true
-
-			uCond = IrLoopNewVReg(fn, .Bool, "Bool", 1)
-			fn.blocks[uHdrBlk].insts.Push(.Cmp(uCond, "!=", iv, chunkEnd, cmpK))
-			fn.blocks[uHdrBlk].term = .CondBr(uCond, uBodyBlk, uChunkHdrBlk)
-			fn.blocks[uHdrBlk].terminated = true
 		} else {
-			uHdrBlk = IrLoopNewBlock(fn, "unroll_hdr_" + hdr.ToString())
 			uBodyBlk = IrLoopNewBlock(fn, "unroll_body_" + hdr.ToString())
-
-			fn.blocks[uPreBlk].term = .Br(uHdrBlk)
-			fn.blocks[uPreBlk].terminated = true
-
-			uCond = IrLoopNewVReg(fn, .Bool, "Bool", 1)
-			fn.blocks[uHdrBlk].insts.Push(.Cmp(uCond, "!=", iv, uEnd, cmpK))
+			fn.blocks[uSetupBlk].term = .Br(uBodyBlk)
+			fn.blocks[uSetupBlk].terminated = true
 		}
 
 		var uExitTarget = hdr
@@ -1757,9 +1902,6 @@ fun UnrollSmallCountedLoops(fn: ^IrFunc) -> Bool {
 		if hasSafepoint {
 			fn.blocks[uChunkHdrBlk].term = .CondBr(cMore, uChunkHdrBlk + 1, uExitTarget)
 			fn.blocks[uChunkHdrBlk].terminated = true
-		} else {
-			fn.blocks[uHdrBlk].term = .CondBr(uCond, uBodyBlk, uExitTarget)
-			fn.blocks[uHdrBlk].terminated = true
 		}
 
 		let canDeferIvInc = !info.ivReadAfterInc && info.step > 0
@@ -1977,7 +2119,14 @@ fun UnrollSmallCountedLoops(fn: ^IrFunc) -> Bool {
 		for pe in pinExits {
 			fn.blocks[uBodyBlk].insts.Push(.PinExit(pe))
 		}
-		fn.blocks[uBodyBlk].term = .Br(uHdrBlk)
+		let uBackCond = IrLoopNewVReg(fn, .Bool, "Bool", 1)
+		fn.blocks[uBodyBlk].insts.Push(.Cmp(uBackCond, "!=", iv, uLoopEndBound, cmpK))
+		let uBodyExit = if hasSafepoint {
+			uChunkHdrBlk
+		} else {
+			uExitTarget
+		}
+		fn.blocks[uBodyBlk].term = .CondBr(uBackCond, uBodyBlk, uBodyExit)
 		fn.blocks[uBodyBlk].terminated = true
 
 		anyUnrolled = true

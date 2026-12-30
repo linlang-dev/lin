@@ -126,6 +126,14 @@ fun NatIsSretType(kind: ir.IrValKind, size: I64) -> Bool {
 	}
 }
 
+pub struct X64FoldedAddr {
+	pub kind: I64 = 0 // 0 = none, 1 = field(base + disp), 2 = index(base + idx*(1<<scale) + disp)
+	pub base: I64 = -1
+	pub idx: I64 = -1
+	pub scale: I64 = 0
+	pub disp: I64 = 0
+}
+
 /// Allocates virtual registers via Linear Scan over GPRs and computes frame layout with slot reuse.
 pub struct NatFuncPlan {
 	pub vregLocs: List[NatVRegLoc]
@@ -153,6 +161,8 @@ pub struct NatFuncPlan {
 	pub usesYmm: Bool
 	pub safeCallerXmmMask: I64 = 0
 	pub safeCallerYmmMask: I64 = 0
+	pub skipVRegs: List[Bool] = []
+	pub foldedAddrs: List[X64FoldedAddr] = []
 }
 
 fun NatIsCallerSavedGpr(reg: I64, isSysV: Bool) -> Bool {
@@ -456,10 +466,11 @@ pub fun PlanFunctionFrameAndRegsWithTls(
 				}
 				.Safepoint(arg) => {
 					if arg == 0 && !fn.isNoGC {
+						// Keep `clobbers`/`multiClobbers` so GC references still spill to root slots,
+						// while excluding `nonTermClobbers` because the out-of-line cold safepoint
+						// stub preserves all non-GC caller-saved GPRs and caller-saved XMM/YMM regs.
 						clobbers.Push(pos)
 						multiClobbers.Push(pos)
-						nonTermClobbers.Push(pos)
-						nonTermMultiClobbers.Push(pos)
 						safepointPositions.Push(pos)
 					}
 				}
@@ -791,11 +802,562 @@ pub fun PlanFunctionFrameAndRegsWithTls(
 		}
 	}
 
+	// Pre-identify vregs that x64 lowering folds completely into addressing modes or immediates
+	// (single-def SlotAddr / Move-of-SlotAddr, imm32 ConstInt used only by BinOp/Cmp, and
+	// intra-block FieldAddr / IndexAddr + optional `idx +/- c` used only by scalar Load/Store).
+	// Skipping register allocation for these folded vregs eliminates dead `lea`/`mov imm` and
+	// frees GPRs for outer loop variables.
+	let skipVRegs: List[Bool] = List[Bool].WithCapacity(nV)
+	let foldedAddrs: List[X64FoldedAddr] = List[X64FoldedAddr].WithCapacity(nV)
+	let foldDefCnt: List[I64] = List[I64].WithCapacity(nV)
+	let foldSlotSid: List[I64] = List[I64].WithCapacity(nV)
+	let foldConstHas: List[Bool] = List[Bool].WithCapacity(nV)
+	let foldConstVal: List[I64] = List[I64].WithCapacity(nV)
+	let skipSlotVReg: List[Bool] = List[Bool].WithCapacity(nV)
+	let skipConstVReg: List[Bool] = List[Bool].WithCapacity(nV)
+	vi = 0
+	for vi < nV {
+		skipVRegs.Push(false)
+		foldedAddrs.Push(X64FoldedAddr{})
+		foldDefCnt.Push(0)
+		foldSlotSid.Push(-1)
+		foldConstHas.Push(false)
+		foldConstVal.Push(0)
+		skipSlotVReg.Push(false)
+		skipConstVReg.Push(false)
+		vi += 1
+	}
+	if !fn.isNaked {
+		for blk in fn.blocks {
+			for inst in blk.insts {
+				let dv = ir.IrInstDefVReg(inst)
+				if dv >= 0 && dv < nV {
+					foldDefCnt[dv] = foldDefCnt[dv] + 1
+				}
+				match inst {
+					.SlotAddr(sd, sid) => {
+						if sd >= 0 && sd < nV && sid >= 0 && sid < nSlots {
+							foldSlotSid[sd] = sid
+						}
+					}
+					.ConstInt(cd, cv, _) => {
+						if cd >= 0 && cd < nV {
+							foldConstHas[cd] = true
+							foldConstVal[cd] = cv
+						}
+					}
+					.InlineAsm(_, ops, _, _) => {
+						for op in ops {
+							if op.outVreg >= 0 && op.outVreg < nV {
+								foldDefCnt[op.outVreg] = foldDefCnt[op.outVreg] + 2
+							}
+						}
+					}
+					_ => {}
+				}
+			}
+		}
+		vi = 0
+		for vi < nV {
+			if foldDefCnt[vi] != 1 {
+				foldSlotSid[vi] = -1
+				foldConstHas[vi] = false
+			}
+			vi += 1
+		}
+		var mpPass = 0
+		for mpPass < 4 {
+			var mpChg = false
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.Move(md, ms, _, _) => {
+							if md >= 0 && md < nV && ms >= 0 && ms < nV &&
+									foldDefCnt[md] == 1 && foldDefCnt[ms] == 1 &&
+									foldSlotSid[md] < 0 && foldSlotSid[ms] >= 0 &&
+									!ir.IrKindIsFloat(fn.vregs[md].kind) &&
+									fn.vregs[md].size == 8 &&
+									!(match fn.vregs[md].kind {
+									.Aggregate(_) => true
+									_ => false
+								}) {
+								foldSlotSid[md] = foldSlotSid[ms]
+								mpChg = true
+							}
+						}
+						_ => {}
+					}
+				}
+			}
+			if !mpChg {
+				break
+			}
+			mpPass += 1
+		}
+		vi = 0
+		for vi < nV {
+			if foldSlotSid[vi] >= 0 && slotUsed[foldSlotSid[vi]] {
+				skipSlotVReg[vi] = true
+			}
+			if foldConstHas[vi] && !ir.IrKindIsFloat(fn.vregs[vi].kind) &&
+					!(match fn.vregs[vi].kind {
+					.Aggregate(_) => true
+					_ => false
+				}) &&
+					foldConstVal[vi] >= -2147483648 && foldConstVal[vi] <= 2147483647 {
+				skipConstVReg[vi] = true
+			}
+			vi += 1
+		}
+		let noSkipSlot = (v: I64) => {
+			if v >= 0 && v < nV {
+				skipSlotVReg[v] = false
+			}
+		}
+		let noSkipConst = (v: I64) => {
+			if v >= 0 && v < nV {
+				skipConstVReg[v] = false
+			}
+		}
+		let foldReads: List[I64] = []
+		for blk in fn.blocks {
+			for inst in blk.insts {
+				match inst {
+					.SlotAddr(_, _) | .ConstInt(_, _, _) => {}
+					.Load(_, a, _, _, _) | .GcLoad(_, a, _, _, _) | .RawLoad(_, a, _, _, _) => {
+						noSkipConst(a)
+					}
+					.Store(a, _, s, sk, _) | .RawStore(a, _, s, sk, _) => {
+						noSkipSlot(s)
+						noSkipConst(a)
+						noSkipConst(s)
+						let isAgSt = match sk {
+							.Aggregate(_) => true
+							_ => false
+						}
+						if s == a || isAgSt {
+							noSkipSlot(a)
+						}
+					}
+					.GcStore(a, _, s, sk, ssz) => {
+						noSkipSlot(s)
+						noSkipConst(a)
+						noSkipConst(s)
+						let isAgSt = match sk {
+							.Aggregate(_) => true
+							_ => false
+						}
+						let skNeedsWb = !fn.isNoGC &&
+							(match sk {
+							.Ref => ssz == 8
+							.Aggregate(lid) => lid >= 0 && lid < prog.layouts.Len() &&
+								(prog.layouts[lid].gcPtrOffsets.Len() > 0 ||
+								prog.layouts[lid].traceSym != "")
+							_ => false
+						})
+						if skNeedsWb || s == a || isAgSt {
+							noSkipSlot(a)
+						}
+					}
+					.FieldAddr(_, bAddr, _) => {
+						noSkipConst(bAddr)
+					}
+					.IndexAddr(_, bAddr, idxR, stride) => {
+						noSkipSlot(idxR)
+						noSkipConst(bAddr)
+						noSkipConst(idxR)
+						if stride != 1 && stride != 2 && stride != 4 && stride != 8 {
+							noSkipSlot(bAddr)
+						}
+					}
+					.Move(md, ms, _, _) => {
+						noSkipConst(ms)
+						if md < 0 || md >= nV || !skipSlotVReg[md] {
+							noSkipSlot(ms)
+						}
+					}
+					.BinOp(_, op, l, r, k) => {
+						noSkipSlot(l)
+						noSkipSlot(r)
+						if ir.IrKindIsFloat(k) || l == r || op == "rotl" || op == "rotr" {
+							noSkipConst(l)
+							noSkipConst(r)
+						} else {
+							let isCommImm = op == "+" || op == "*" || op == "&" || op == "|" || op == "^"
+							let rIsImm = r >= 0 && r < nV && foldConstHas[r] &&
+								foldConstVal[r] >= -2147483648 && foldConstVal[r] <= 2147483647 &&
+								(op == "+" || op == "-" || op == "*" || op == "&" || op == "|" ||
+								op == "^" ||
+								((op == "<<" || op == ">>") && foldConstVal[r] >= 0 && foldConstVal[r] <= 63))
+							let lIsImm = !rIsImm && isCommImm && l >= 0 && l < nV && foldConstHas[l] &&
+								foldConstVal[l] >= -2147483648 && foldConstVal[l] <= 2147483647
+							if rIsImm {
+								noSkipConst(l)
+							} else if lIsImm {
+								noSkipConst(r)
+							} else {
+								noSkipConst(l)
+								noSkipConst(r)
+							}
+						}
+					}
+					.Cmp(_, _, l, r, k) => {
+						noSkipSlot(l)
+						noSkipSlot(r)
+						if ir.IrKindIsFloat(k) || l == r {
+							noSkipConst(l)
+							noSkipConst(r)
+						} else {
+							let rIsImm = r >= 0 && r < nV && foldConstHas[r] &&
+								foldConstVal[r] >= -2147483648 && foldConstVal[r] <= 2147483647 &&
+								(!ir.IrKindIsUnsigned(k) || ir.IrKindScalarSize(k) == 8 || foldConstVal[r] >= 0)
+							let lIsImm = !rIsImm && l >= 0 && l < nV && foldConstHas[l] &&
+								foldConstVal[l] >= -2147483648 && foldConstVal[l] <= 2147483647 &&
+								(!ir.IrKindIsUnsigned(k) || ir.IrKindScalarSize(k) == 8 || foldConstVal[l] >= 0)
+							if rIsImm {
+								noSkipConst(l)
+							} else if lIsImm {
+								noSkipConst(r)
+							} else {
+								noSkipConst(l)
+								noSkipConst(r)
+							}
+						}
+					}
+					_ => {
+						foldReads.Clear()
+						X64CollectInstReadVRegs(inst, foldReads)
+						for rv in foldReads {
+							noSkipSlot(rv)
+							noSkipConst(rv)
+						}
+					}
+				}
+			}
+			match blk.term {
+				.CondBr(c, _, _) => {
+					noSkipSlot(c)
+					noSkipConst(c)
+				}
+				.Switch(v, _, _, _) => {
+					noSkipSlot(v)
+					noSkipConst(v)
+				}
+				.Ret(hv, v) => {
+					if hv {
+						noSkipSlot(v)
+						noSkipConst(v)
+					}
+				}
+				_ => {}
+			}
+		}
+		// Propagate non-skippable Move destinations back to their source SlotAddr
+		var spPass = 0
+		for spPass < 4 {
+			var spChg = false
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.Move(md, ms, _, _) => {
+							if ms >= 0 && ms < nV && skipSlotVReg[ms] && (md < 0 || md >= nV || !skipSlotVReg[md]) {
+								skipSlotVReg[ms] = false
+								spChg = true
+							}
+						}
+						_ => {}
+					}
+				}
+			}
+			if !spChg {
+				break
+			}
+			spPass += 1
+		}
+		vi = 0
+		for vi < nV {
+			if skipSlotVReg[vi] || skipConstVReg[vi] {
+				skipVRegs[vi] = true
+			}
+			vi += 1
+		}
+
+		// Intra-block deferred `FieldAddr` / `IndexAddr` + `idx +/- c` displacement folding:
+		// folds non-adjacent single-block address temps directly into every scalar Load/Store
+		// in that block (e.g. `perm[i]` / `perm[k-i]` / `perm1[i+1]` / `count[r-1]`).
+		var fbi = 0
+		for fbi < fn.blocks.Len() {
+			let blk = fn.blocks[fbi]
+			let nInst = blk.insts.Len()
+			let bPos0 = blockStartPos[fbi]
+			// Track single-def intra-block `v = origIdx +/- const` (64-bit) for SIB disp folding
+			let idxOffOrig: Map[I64, I64] = [:]
+			let idxOffDelta: Map[I64, I64] = [:]
+			let idxOffDefIi: Map[I64, I64] = [:]
+			let idxOffUseCnt: Map[I64, I64] = [:]
+			let idxOffFoldedCnt: Map[I64, I64] = [:]
+			var ii = 0
+			for ii < nInst {
+				match blk.insts[ii] {
+					.BinOp(bd, bop, bl, br, bk) => {
+						if (bop == "+" || bop == "-") && ir.IrKindScalarSize(bk) == 8 &&
+								!ir.IrKindIsFloat(bk) && bd >= 0 && bd < nV &&
+								foldDefCnt[bd] == 1 && starts[bd] == bPos0 + ii &&
+								ends[bd] < bPos0 + nInst && bl != br {
+							var origV = -1
+							var delta: I64 = 0
+							if br >= 0 && br < nV && foldConstHas[br] && bl >= 0 && bl < nV && !skipVRegs[bl] {
+								let cv = foldConstVal[br]
+								if cv >= -1048576 && cv <= 1048576 {
+									origV = bl
+									delta = if bop == "+" { cv } else { 0 - cv }
+								}
+							} else if bop == "+" && bl >= 0 && bl < nV && foldConstHas[bl] &&
+									br >= 0 && br < nV && !skipVRegs[br] {
+								let cv = foldConstVal[bl]
+								if cv >= -1048576 && cv <= 1048576 {
+									origV = br
+									delta = cv
+								}
+							}
+							if origV >= 0 && origV != bd {
+								idxOffOrig.Set(bd, origV)
+								idxOffDelta.Set(bd, delta)
+								idxOffDefIi.Set(bd, ii)
+								idxOffUseCnt.Set(bd, 0)
+								idxOffFoldedCnt.Set(bd, 0)
+							}
+						}
+					}
+					_ => {}
+				}
+				ii += 1
+			}
+			if idxOffOrig.Len() > 0 {
+				var ui = 0
+				for ui < nInst {
+					foldReads.Clear()
+					X64CollectInstReadVRegs(blk.insts[ui], foldReads)
+					for rv in foldReads {
+						if idxOffUseCnt.Has(rv) {
+							idxOffUseCnt.Set(rv, idxOffUseCnt.GetOr(rv, 0) + 1)
+						}
+					}
+					ui += 1
+				}
+			}
+
+			ii = 0
+			for ii < nInst {
+				var candKind = 0
+				var candAd = -1
+				var candBase = -1
+				var candIdx = -1
+				var candScale = 0
+				var candDisp: I64 = 0
+				match blk.insts[ii] {
+					.FieldAddr(ad, bAddr, foff) => {
+						if ad >= 0 && ad < nV && bAddr >= 0 && bAddr < nV && ad != bAddr &&
+								foldDefCnt[ad] == 1 && !skipVRegs[ad] && starts[ad] == bPos0 + ii &&
+								ends[ad] > bPos0 + ii && ends[ad] < bPos0 + nInst &&
+								!(skipVRegs[bAddr] && !skipSlotVReg[bAddr]) {
+							candKind = 1
+							candAd = ad
+							candBase = bAddr
+							candDisp = foff
+						}
+					}
+					.IndexAddr(ad, bAddr, idxR, stride) => {
+						let sb = if stride == 1 {
+							0
+						} else if stride == 2 {
+							1
+						} else if stride == 4 {
+							2
+						} else if stride == 8 {
+							3
+						} else {
+							-1
+						}
+						if sb >= 0 && ad >= 0 && ad < nV && bAddr >= 0 && bAddr < nV &&
+								idxR >= 0 && idxR < nV && ad != bAddr && ad != idxR &&
+								foldDefCnt[ad] == 1 && !skipVRegs[ad] && starts[ad] == bPos0 + ii &&
+								ends[ad] > bPos0 + ii && ends[ad] < bPos0 + nInst &&
+								!(skipVRegs[bAddr] && !skipSlotVReg[bAddr]) && !skipVRegs[idxR] {
+							candKind = 2
+							candAd = ad
+							candBase = bAddr
+							candIdx = idxR
+							candScale = sb
+							candDisp = 0
+						}
+					}
+					_ => {}
+				}
+				if candKind != 0 {
+					let endIi = ends[candAd] - bPos0
+					var okFold = endIi > ii && endIi < nInst
+					var ki = ii + 1
+					for okFold && ki <= endIi {
+						let kInst = blk.insts[ki]
+						let kDef = ir.IrInstDefVReg(kInst)
+						if (!skipSlotVReg[candBase] && kDef == candBase) || (candKind == 2 && kDef == candIdx) {
+							okFold = false
+							break
+						}
+						match kInst {
+							.InlineAsm(_, ops, _, _) => {
+								for op in ops {
+									if (!skipSlotVReg[candBase] && op.outVreg == candBase) ||
+											(candKind == 2 && op.outVreg == candIdx) {
+										okFold = false
+										break
+									}
+								}
+							}
+							_ => {}
+						}
+						if !okFold {
+							break
+						}
+						foldReads.Clear()
+						X64CollectInstReadVRegs(kInst, foldReads)
+						var readsAd = false
+						for rv in foldReads {
+							if rv == candAd {
+								readsAd = true
+								break
+							}
+						}
+						if readsAd {
+							let useOk = match kInst {
+								.Load(ld, la, _, lk, lsz) | .GcLoad(ld, la, _, lk, lsz) |
+									.RawLoad(ld, la, _, lk, lsz) => {
+									let isAgL = ld >= 0 && ld < nV &&
+										(fn.vregs[ld].size > 8 ||
+										(match fn.vregs[ld].kind {
+										.Aggregate(_) => true
+										_ => false
+									}))
+									la == candAd && !ir.IrKindIsFloat(lk) && (candKind == 1 || (!isAgL && lsz <= 8))
+								}
+								.Store(sa, _, sv, sk, ssz) | .RawStore(sa, _, sv, sk, ssz) => {
+									let isAgS = sv >= 0 && sv < nV &&
+										(fn.vregs[sv].size > 8 ||
+										(match fn.vregs[sv].kind {
+										.Aggregate(_) => true
+										_ => false
+									}))
+									let isFltS = ir.IrKindIsFloat(sk)
+									sa == candAd && sv != candAd && !isFltS && (candKind == 1 || (!isAgS && ssz <= 8))
+								}
+								.GcStore(sa, _, sv, sk, ssz) => {
+									let skNeedsWb = !fn.isNoGC &&
+										(match sk {
+										.Ref => ssz == 8
+										.Aggregate(lid) => lid >= 0 && lid < prog.layouts.Len() &&
+											(prog.layouts[lid].gcPtrOffsets.Len() > 0 ||
+											prog.layouts[lid].traceSym != "")
+										_ => false
+									})
+									let isAgS = sv >= 0 && sv < nV &&
+										(fn.vregs[sv].size > 8 ||
+										(match fn.vregs[sv].kind {
+										.Aggregate(_) => true
+										_ => false
+									}))
+									!skNeedsWb && sa == candAd && sv != candAd &&
+										!ir.IrKindIsFloat(sk) &&
+										(candKind == 1 || (!isAgS && ssz <= 8))
+								}
+								_ => false
+							}
+							if !useOk {
+								okFold = false
+							}
+						}
+						ki += 1
+					}
+					if okFold {
+						// Optionally fold `candIdx = origIdx +/- const` into SIB byte displacement
+						var effIdx = candIdx
+						var effDisp = candDisp
+						if candKind == 2 && idxOffOrig.Has(candIdx) {
+							let origIdx = idxOffOrig.GetOr(candIdx, -1)
+							let defIi = idxOffDefIi.GetOr(candIdx, -1)
+							var origClean = origIdx >= 0 && origIdx < nV && !skipVRegs[origIdx] && defIi >= 0 &&
+								defIi < ii
+							var ci = defIi + 1
+							for origClean && ci <= endIi {
+								let cInst = blk.insts[ci]
+								if ir.IrInstDefVReg(cInst) == origIdx {
+									origClean = false
+									break
+								}
+								match cInst {
+									.InlineAsm(_, ops, _, _) => {
+										for op in ops {
+											if op.outVreg == origIdx {
+												origClean = false
+												break
+											}
+										}
+									}
+									_ => {}
+								}
+								ci += 1
+							}
+							if origClean {
+								let strideBytes = 1 << candScale
+								effIdx = origIdx
+								effDisp = effDisp + idxOffDelta.GetOr(candIdx, 0) * strideBytes
+								idxOffFoldedCnt.Set(candIdx, idxOffFoldedCnt.GetOr(candIdx, 0) + 1)
+							}
+						}
+						foldedAddrs[candAd] = X64FoldedAddr{
+							kind: candKind
+							base: candBase
+							idx: effIdx
+							scale: candScale
+							disp: effDisp
+						}
+						skipVRegs[candAd] = true
+						if !skipSlotVReg[candBase] {
+							if ends[candBase] < ends[candAd] {
+								ends[candBase] = ends[candAd]
+							}
+							if vCrossesTermCall[candAd] {
+								vCrossesTermCall[candBase] = true
+							}
+						}
+						if candKind == 2 && effIdx >= 0 {
+							if ends[effIdx] < ends[candAd] {
+								ends[effIdx] = ends[candAd]
+							}
+							if vCrossesTermCall[candAd] || (effIdx != candIdx && vCrossesTermCall[candIdx]) {
+								vCrossesTermCall[effIdx] = true
+							}
+						}
+					}
+				}
+				ii += 1
+			}
+			// Any intra-block `v = origIdx +/- const` whose every read was folded into a SIB
+			// displacement can also skip register allocation and emission completely.
+			for candIdxV, totalUses in idxOffUseCnt {
+				if totalUses > 0 && idxOffFoldedCnt.GetOr(candIdxV, 0) == totalUses {
+					skipVRegs[candIdxV] = true
+				}
+			}
+			fbi += 1
+		}
+	}
+
 	// Build sorted intervals (by startPos) before backedge extension for early exit
 	let intervals: List[NatInterval] = []
 	vi = 0
 	for vi < nV {
-		if starts[vi] >= 0 {
+		if starts[vi] >= 0 && !skipVRegs[vi] {
 			let vr = fn.vregs[vi]
 			let isFlt = ir.IrKindIsFloat(vr.kind)
 			let isAg = match vr.kind {
@@ -1764,5 +2326,7 @@ pub fun PlanFunctionFrameAndRegsWithTls(
 		usesYmm: usesYmm
 		safeCallerXmmMask: safeCallerXmmMask
 		safeCallerYmmMask: safeCallerYmmMask
+		skipVRegs: skipVRegs
+		foldedAddrs: foldedAddrs
 	}
 }
