@@ -27,7 +27,7 @@
 | 托管堆分配统一用 `box Expr` | 与 `.New()` 混用或安全世界保留一元 `&` | 消除值构造、取址与堆分配的语义混淆；安全世界不再存在裸取址 |
 | 标准库容器为内部持有 GC 堆的轻量值句柄 | 外部手包 `box` 或 CoW（写时复制） | 赋值与传参自然呈现引用语义、无 CoW 隐藏拷贝陷阱，构造直接写 `List.New()` |
 | `String` 不保证 `\0` 结尾 | 尾部补 NUL 或附带冗余 `heap` 字段 | 与 `Slice[U8]` 完全同构，子串切片 O(1) 零拷贝；`\0` 结尾 C API 显式用 `ToCString` |
-| `fixed` 为词法级根保活作用域且不改变类型 | 独立 `Pinned[T]` 包装类型 / `pin` 关键字 | 配合 Go 式非移动 GC，职责正交、零堆分配、满足 `@NoGC`；避免与嵌入式引脚 `pin` 撞名（`0.16.0` 已移除 `pin` 别名） |
+| `fixed` 为词法级根保活作用域且不改变类型 | 独立 `Pinned[T]` 包装类型 / `pin` 关键字 | 配合 Go 式非移动 GC，职责正交、零堆分配、满足 `@NoGc`；避免与嵌入式引脚 `pin` 撞名（`0.16.0` 已移除 `pin` 别名） |
 | 允许 `fixed (slice)` 与块内 `unsafe Slice[T].AsPtr()` | 禁止直接固定切片、或引入 `MutSlice[T]` / `ref struct` | 保持 `Slice[T]` 16 字节轻量化且兼容未来移动式 GC（GC 按内部指针追踪保活宿主对象），同时让 `std.net` 等以 `Slice[U8]` 为入参的 API 实现真正零拷贝写入 |
 | 仅允许只读 `Slice[T]` | `MutSlice[T]`、带 `cap` 的可扩容切片 | 原地修改统一走 `trait MutSeq[T]`，避免视图类型双轨膨胀与别名复杂度 |
 | 未初始化栈缓冲用 `unsafe mem.Uninit[T]()` 且仅限无 GC 指针类型 | `MaybeUninit[T]`、`ManuallyDrop[T]` 包装类型 | Lin 有 GC 且无 RAII `Drop`，限制不含 `^T` 即可防 GC 扫到垃圾指针，避免引入整套未初始化类型系统 |
@@ -104,7 +104,7 @@
 | 常规类型/包级函数去除模块前缀重复，仅 `*Error`/`*ErrorKind` 保留前缀 | 全库带模块前缀（`json.JsonValue`、`tls.TlsStream`）或去掉错误前缀 | 默认模块限定访问避免 `json.JsonValue` 啰嗦；错误类型常跨模块组合，保留前缀防撞名 |
 | 纯数据配置结构体统一 `*Config`，有状态构建器才用 `*Builder` | `*Options`、`*ConfigBuilder` | Lin 原生支持字段默认值无需 Builder 包装，且避免 `*Options` 与核心类型 `Option[T]` 混淆 |
 | `std.serde` 编解码器命名 `Encoder`/`Decoder`，底层流式读写命名 `Writer`/`Reader` | 底层流占用 `Encoder`/`Decoder` 而迫使 serde 适配器叫 `SerdeEncoder`/`SerdeDecoder` | 职责与命名严格对齐，既保留零 DOM/惰性跳过能力，又消除“两套 Encoder”困惑 |
-| 基础 ABI、无托管分配与排序下沉至 `core.{ffi,alloc,sort}` | 将 `C*` 标量、`Allocator` 与排序绑定在带 GC 的 `std` 内 | 保证 `--bare` 裸机与 `@NoGC` 代码零依赖复用基础 ABI、固定缓冲分配与无闭包 Introsort |
+| 基础 ABI、无托管分配与排序下沉至 `core.{ffi,alloc,sort}` | 将 `C*` 标量、`Allocator` 与排序绑定在带 GC 的 `std` 内 | 保证 `--bare` 裸机与 `@NoGc` 代码零依赖复用基础 ABI、固定缓冲分配与无闭包 Introsort |
 | `core.sync` 保持 `var self`，`std.sync` 使用 `self` | 全部统一为 `self` 或 `var self` | `core.sync.{SpinLock,OnceFlag}` 为原地内嵌原子值类型，`var self` 防值拷贝锁失效；`std.sync.{Once,Lazy,RwLock}` 持有 `^T` 堆句柄，`self` 即可共享同步 |
 | `List[T].Pop(var self) -> ?T` 返回可空类型 | 空列表 `Pop() -> T` 直接 `panic` | 与 `core.buf.FixedVec.Pop` 及集合安全查询语义一致，避免盲目出栈触发运行期崩溃 |
 | `std.bytes` 保留并扩充为 `def Slice[U8]` 扩展算法、`bytes.Join` 与自动压缩 `Buffer` | 删除 `std.bytes`、顶层 `bytes.*` 包装函数或同义双轨 | 为字节切片提供与 `std.strings`（`def String`）对称的零拷贝扩展方法（判等由语言原生 `Slice[T]` 值语义 `==`/`Eq` 承担），并通过 `core.mem.Move` 控制缓冲内存上界 |

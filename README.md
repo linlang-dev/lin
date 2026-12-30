@@ -182,7 +182,7 @@ lin build --target js
 
 ## What you can build
 
-Lin uses value semantics by default, with generics, traits, exhaustive `match` and explicit error types (`T ! E`). Use `box` for explicit managed allocations and `@NoGC` to restrict allocations in critical functions. The compiler caches builds by module. Run `lin targets` to see the output format and runtime capabilities of each target.
+Lin uses value semantics by default, with generics, traits, exhaustive `match` and explicit error types (`T ! E`). Use `box` for explicit managed allocations and `@NoGc` to restrict allocations in critical functions. The compiler caches builds by module. Run `lin targets` to see the output format and runtime capabilities of each target.
 
 | Use case | Capabilities and examples |
 | --- | --- |

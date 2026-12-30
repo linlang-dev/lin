@@ -52,8 +52,8 @@ pub fun Main() -> I64 {
 }`),
     example("bash", "CLI", `lin audit quota.lin
 lin audit --include-tests --fail-on warning --format json`),
-    p("`@audit.NoAlloc` 包括托管和非托管堆分配。`@audit.NoBlocking` 约束阻塞操作。`NoUnsafe` 默认检查当前函数，`transitive: true` 还检查 core 和 std 以外的被调函数。`@audit.Trust` 是需要审查理由的显式信任边界。`@NoGC` 则由语言的类型和调用规则直接约束。",
-      "`@audit.NoAlloc` covers managed and unmanaged heap allocation. `@audit.NoBlocking` constrains blocking operations. `NoUnsafe` checks the function itself by default. `transitive: true` includes callees outside core and std. Review the stated reason for every explicit `@audit.Trust` boundary. The language separately enforces `@NoGC` in types and calls."),
+    p("`@audit.NoAlloc` 包括托管和非托管堆分配。`@audit.NoBlocking` 约束阻塞操作。`NoUnsafe` 默认检查当前函数，`transitive: true` 还检查 core 和 std 以外的被调函数。`@audit.Trust` 是需要审查理由的显式信任边界。`@NoGc` 则由语言的类型和调用规则直接约束。",
+      "`@audit.NoAlloc` covers managed and unmanaged heap allocation. `@audit.NoBlocking` constrains blocking operations. `NoUnsafe` checks the function itself by default. `transitive: true` includes callees outside core and std. Review the stated reason for every explicit `@audit.Trust` boundary. The language separately enforces `@NoGc` in types and calls."),
     example("toml", "lin.toml", `[audit]
 check_no_alloc = true
 check_no_blocking = true

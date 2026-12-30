@@ -10,7 +10,7 @@ const KEYWORDS = [
 ];
 
 const BUILTIN_ATTRS = [
-  "@When", "@file:When", "@Suppress", "@file:Suppress", "@BuildParam", "@NoGC",
+  "@When", "@file:When", "@Suppress", "@file:Suppress", "@BuildParam", "@NoGc", "@file:NoGc",
   "@Bare", "@file:Bare", "@Inline", "@Derive", "@Embed", "@Extern", "@Export",
   "@Test", "@Bench", "@Fuzz", "@Deprecated", "@ReprC", "@Packed", "@Align", "@TailRec",
   "@Cold", "@NoReturn", "@Attribute"

@@ -1041,16 +1041,16 @@ pub fun Main() {
     file: "nogc.lin",
     previousIds: ["ex-runs"],
     title: pair("托管分配限制", "Restricting GC allocations"),
-    topics: pair("@NoGC · Slice[U8]"),
+    topics: pair("@NoGc · Slice[U8]"),
     body: pair(
-      '编译器禁止 `@NoGC` 函数在托管堆上分配内存，也会检查它调用的函数。显式的非托管分配仍然允许。\n`b"LIN"` 是字节串。`_` 让编译器推断数组长度。`Sum` 通过切片读取这些字节，无需复制。',
-      'The compiler rejects managed heap allocations in a `@NoGC` function and checks the functions it calls. Explicit unmanaged allocations are still allowed.\n`b"LIN"` is a byte string. The `_` lets the compiler infer the array length. `Sum` reads the bytes through a slice without copying them.'
+      '编译器禁止 `@NoGc` 函数在托管堆上分配内存，也会检查它调用的函数。显式的非托管分配仍然允许。\n`b"LIN"` 是字节串。`_` 让编译器推断数组长度。`Sum` 通过切片读取这些字节，无需复制。',
+      'The compiler rejects managed heap allocations in a `@NoGc` function and checks the functions it calls. Explicit unmanaged allocations are still allowed.\n`b"LIN"` is a byte string. The `_` lets the compiler infer the array length. `Sum` reads the bytes through a slice without copying them.'
     ),
     docs: [
-      guide("unsafe-ffi-nogc/nogc-core", "@NoGC 与无运行时构建", "@NoGC and bare builds"),
+      guide("unsafe-ffi-nogc/nogc-core", "@NoGc 与无运行时构建", "@NoGc and bare builds"),
       guide("language-basics/text", "字节串", "Byte strings")
     ],
-    code: `@NoGC
+    code: `@NoGc
 fun Sum(xs: Slice[U8]) -> I64 {
     var n = 0
     for x in xs {

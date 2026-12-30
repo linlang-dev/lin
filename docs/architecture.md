@@ -39,7 +39,7 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 
 - **并发三色标记-清除 GC（`runtime/native/native_gc*.lin`）**：基于 `.rdata` 精确栈图（**StackMap V2** `"LSM2"` 紧凑编码：8B 槽位位图 / 稀疏 delta-varint / 未对齐字节偏移三模式 + 跨函数去重，`compiler/backend/natcore/natcore_shared.lin`）与循环 Safepoint 精准追踪托管引用根；采用 Size-Class 8KB Span 分页（Unix `mmap` 按 8KB 对齐）+ 3 级 48-bit `PageMap` 位图回收，支持**空闲 Span 物理页回收（Scavenge）与 `LIN_MEMLIMIT` 软内存上限**，配合混合写屏障、阻塞系统调用停顿与后台并发标记线程（Windows Event / POSIX `pthread_cond`）；`fixed` 保持为词法 Keep-Alive 根保活作用域（不做分代写屏障与并发搬迁压缩）。
 - **M:N 协程调度器、异步 Netpoller 与 OS 信号（`runtime/native/native_sched*.lin` + `native_netpoll*.lin` + `native_signal.lin`）**：采用 **`Coro`（协程执行载体）/ `Worker`（OS 线程，含主线程 `Worker 0` 隔离循环 `WorkerLoopMain` 防阻塞兄弟协程拖死主协程定时器唤醒，以及空闲备用池）/ `RunQ`（本地工作窃取队列）** 模型，Windows 下 `Coro` 栈默认 `256KB MEM_RESERVE` + 初始 `8KB` 可读写页与 `PAGE_GUARD` VEH 按需扩页，Linux / macOS / BSD 下采用 256KB 按需零页 `mmap` + 动态页大小 `mprotect(PROT_NONE)` 底部保护页，隔离每协程 `defer`/`recover`/用户态 `@ThreadLocal`；内置原子三态 `WaitSlot`、调度器集成 Timer 最小堆（精确休眠，`std.time.Sleep`/`SleepMillis`/`SleepNanos`）、零 `sysmon` 异步 Netpoller（Linux `epoll`、macOS/FreeBSD `kqueue` 256 事件批处理、通用 POSIX LT 安全 `poll(2)`（NetBSD 等默认后端）与 Windows TCP/UDP `IOCP` `GetQueuedCompletionStatusEx` 64 项批量取回 + `EnqueueCoroBatch` 批量唤醒，接入 `std.net` 读写与超时）、纯 Lin 异步安全 OS 信号支撑（`native_signal.lin`：Unix self-pipe + Linux x86_64 `rt_sigreturn` trampoline / Windows `SetConsoleCtrlHandler`）、阻塞调用 `RunQ` 移交（`Blocking`）及 `std.runtime`（`gc.lin` 与 `sched.lin` 拆分：`GcCollect`/`Yield`/`WaitSlot`/`Blocking`）。
-- **`bare` 无运行时裸跑模式与 5 个正交能力位（`HAS_GC` / `HAS_FS` / `HAS_PROCESS` / `HAS_NET` / `HAS_THREADS`）**：目标平台按 5 个编译期正交能力位分层——完整 OS（桌面/移动/服务端）为全 `true`，`wasm32-wasi` 为 `HAS_GC`/`HAS_FS`/`HAS_PROCESS = true`（`NET`/`THREADS` 为 `false`），`wasm32-none`、`js-none` 与外部 PAL 目标 `x86_64`/`aarch64-custom`（单线程 GC + 非 `PT_TLS` + 12 符号 Tier 0 PAL `.a`）仅 `HAS_GC = true`，`bare` 裸跑模式（`lin.toml` `bare = true` / `--bare`）及 MCU 裸机目标为全 `false`。`bare` 彻底跳过 GC、写屏障、Safepoint、Stack Map 与 M:N 调度器链接，语义期强制 `@NoGC` 与禁用 `Print`/`Println`/`Assert`（`SEM065`）；`!HAS_THREADS` 目标在语义期禁止 `spawn`/`select`/`<-`，标准库按能力位标注 `@file:When(...)` 并在误用时输出带条件的 `SEM065` 诊断；`panic` 默认触发硬件 trap 或交由全局唯一的 `@PanicHandler` 接管。详细完成状态见下文第 5 节。
+- **`bare` 无运行时裸跑模式与正交能力位（`IS_BARE` / `HAS_FS` / `HAS_PROCESS` / `HAS_NET` / `HAS_THREADS`）**：目标平台按 `IS_BARE` 与 4 个编译期正交能力位分层——完整 OS（桌面/移动/服务端）为 `!IS_BARE` 且全 `true`，`wasm32-wasi` 为 `!IS_BARE` 与 `HAS_FS`/`HAS_PROCESS = true`（`NET`/`THREADS` 为 `false`），`wasm32-none`、`js-none` 与外部 PAL 目标 `x86_64`/`aarch64-custom`（单线程 GC + 非 `PT_TLS` + 10 符号 Tier 0 PAL `.a`）为 `!IS_BARE` 且其余 4 位为 `false`，`bare` 裸跑模式（`lin.toml` `bare = true` / `--bare`）及 MCU 裸机目标为 `IS_BARE = true`（4 位全 `false`；旧别名 `HAS_GC` 等价 `!IS_BARE`，默认报 `WARN009`）。`bare` 彻底跳过 GC、写屏障、Safepoint、Stack Map 与 M:N 调度器链接，语义期强制 `@NoGc` 与禁用 `Print`/`Println`/`Assert`（`SEM065`）；`!HAS_THREADS` 目标在语义期禁止 `spawn`/`select`/`<-`，标准库按能力位标注 `@file:When(...)` 并在误用时输出带条件的 `SEM065` 诊断；`panic` 默认触发硬件 trap 或交由全局唯一的 `@PanicHandler` 接管。详细完成状态见下文第 5 节。
 - **Fuzz 引擎 V2 与运行时 Sanitizer（`std/testing/fuzz.lin` + `runtime/native/native_{cov,memcheck,ubsan,gc_prof_race}.lin`）**：内置边覆盖位图、CMP-log（整型/串比较字典引导）与 Watchdog，配合 `--memcheck`/`--ubsan`/`--race` 检测桩（启用 sanitizer/coverage 时自动关闭冲突的 Load CSE、循环习语与循环展开）；全仓覆盖 14 个 `@Fuzz` 包（含 `compiler/ir/ir_opt_diff_fuzz_test.lin` 对 `--opt none/size/speed` 三档 IR 语义一致性差分 fuzz）。
 
 ## 编译器全管线能力与优化对齐矩阵
@@ -134,7 +134,7 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | **浮点回退** | 无 FPU 软浮点切换（`--soft-float`） | — | — | ✅（bare） | — | — | — | ✅ | ✅ |
 | **运行时集成** | 并发 GC（bump 快路径 / 无锁标记位 / 线程局部 `wbBuf` / StackMap V2 压缩去重 / Span Scavenge / `LIN_MEMLIMIT`）/ M:N 调度器（`Worker 0` 隔离 + Netpoll 256 批处理唤醒）/ `@ThreadLocal` | ✅ | ✅ | ✅ | ✅ | 单线程增量 Mark-Sweep GC + Span 合并 + 空闲链表 | 单线程增量 Mark-Sweep GC + Span 合并 + 空闲链表 | — | — |
 | **运行时集成** | 阻塞外部调用 GC 包装（`opt_blocking.lin` `enter/exit_blocking` 防 STW 饥饿/死锁） | ✅ | ✅ | ✅ | ✅ | — | — | — | — |
-| **零开销路径** | `@NoGC` 免 GC Safepoint / 精确栈图跳过 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **零开销路径** | `@NoGc` 免 GC Safepoint / 精确栈图跳过 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | **系统与裸机** | Linux 零 libc 纯 syscall（`--no-libc`） | ✅ | ✅ | ✅ | ✅ | — | — | — | — |
 | **系统与裸机** | `@Interrupt` 中断向量 / `@PanicHandler` 异常接管 | Panic | Panic | ✅（bare 含 `@Interrupt`） | Panic | Panic | Panic | ✅ | ✅ |
 | **ABI 与产物** | 输出形态 | exe/dll/so/dylib/lib/a/efi/elf | exe/dll/so/dylib/lib/a/efi/elf | elf/so/a/efi/bin/hex | elf/so/a/efi | `.wasm` | `.mjs` | `.elf`/`.bin`/`.hex` | `.elf`/`.bin`/`.hex` |
@@ -152,16 +152,16 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | --- | --- | :---: | :---: | :---: | :---: |
 | **零依赖核心库**（`core.*`：alloc/arch/atomic/audit/bits/buf/cpu/embed/ffi/fmt/hint/math/mem/mmio/prelude/simd/sort/sync） | 无需门禁 | ✅ | ✅ | ✅ | ✅ |
 | **最小宿主约定**（`Println` / `std.time` / 非加密 `std.rand` `Rng`） | 无需门禁 | ✅ | ✅ | ✅（`std.time` 宿主时钟） | —（`Rng.FromSeed` 可用于 `--bare`） |
-| **托管堆与 GC**（`^T` / `String` / 容器 / `box` / `fixed`） | `HAS_GC` | ✅ | ✅ | ✅ | — |
-| **纯 GC 通用库**（`alloc`/`bytes`/`crypto`/`encoding`/`ffi`/`hash`/`io`/`json`/`serde`/`path`/`strings`/`testing`/`prelude`） | `HAS_GC` | ✅ | ✅ | ✅ | — |
+| **托管堆与 GC**（`^T` / `String` / 容器 / `box` / `fixed`） | `!IS_BARE` | ✅ | ✅ | ✅ | — |
+| **纯 GC 通用库**（`alloc`/`bytes`/`crypto`/`encoding`/`ffi`/`hash`/`io`/`json`/`serde`/`path`/`strings`/`testing`/`prelude`） | `!IS_BARE` | ✅ | ✅ | ✅ | — |
 | **本地文件系统**（`std.fs` / `std.gen` / `hot_io`） | `HAS_FS` | ✅ | ✅（WASI p1 `fs_wasi.lin`） | — | — |
 | **进程、环境与 OS 信号**（`std.os` `ShutdownSignal`/`WatchSignals`/`NotifySignals` + `std.process`） | `HAS_PROCESS` | ✅ | 部分（`os_wasi.lin`，信号返回 `.Unsupported`，无 `std.process`） | — | — |
 | **原生 Socket、TLS 1.3 与 HTTP/HTTPS**（`std.net` `WriteVectored`/`SendFile`/`SpliceTo`/UDP `SendBatch`·`RecvBatch`/GSO·GRO/`AsRawFd`·`AsRawSocket` + 泛型 `std.tls.Stream[S]` + `std.http` 默认无限 Keep-Alive / 16KiB Pipelining 批量刷新 / `>64KiB` 缓冲收缩） | `HAS_NET` | ✅ | —（WASI p1 无） | — | — |
 | **OS 线程与 M:N 调度器**（`spawn`/`select`/`Channel`） | `HAS_THREADS` | ✅ | — | — | — |
-| **GC 控制与堆剖析**（`std.runtime` `gc.lin`：`GcCollect`/`ReadGcStats`/`HeapProfile`） | `HAS_GC` | ✅ | ✅ | ✅ | — |
+| **GC 控制与堆剖析**（`std.runtime` `gc.lin`：`GcCollect`/`ReadGcStats`/`HeapProfile`） | `!IS_BARE` | ✅ | ✅ | ✅ | — |
 | **调度器与任务观测**（`std.runtime` `sched.lin`：`DumpTasks`/`Yield`/`WaitSlot`/`Blocking`） | `HAS_THREADS` | ✅ | — | — | — |
 | **单线程同步软实现**（`Once`/`Lazy`/`WaitGroup`/`RwLock`） | — | ✅（并发） | ✅（`sync_single.lin`） | ✅（`sync_single.lin`） | —（用 `core.sync`） |
-| **热更新**（`runtime/hot/` RCU 快照 VM + `std.hot` 门面与文件监听） | `HAS_GC` / `HAS_FS` / `HAS_THREADS` | ✅ | 部分（文件+内存加载，无 watch） | 部分（内存加载） | — |
+| **热更新**（`runtime/hot/` RCU 快照 VM + `std.hot` 门面与文件监听） | `!IS_BARE` / `HAS_FS` / `HAS_THREADS` | ✅ | 部分（文件+内存加载，无 watch） | 部分（内存加载） | — |
 | **无 FPU 软浮点**（`--soft-float`） | — | — | — | — | ✅ |
 | **门禁统一迁移**（`compiler/` 与 `std/` 现有 `@file:When`） | 5 能力位 | ✅ | ✅ | ✅ | — |
 

@@ -623,7 +623,7 @@ export const chapters = [
     id: "unsafe-ffi-nogc",
     en: {
       title: "Memory, FFI and bare metal",
-      lead: "Drop down to raw pointers, interoperate with C libraries (shared or static), target 29 platforms with @When, and write allocation-free @NoGC, UEFI, or bare-metal code.",
+      lead: "Drop down to raw pointers, interoperate with C libraries (shared or static), target 29 platforms with @When, and write allocation-free @NoGc, UEFI, or bare-metal code.",
       sections: [
         pointers.en,
         ffi.en,
@@ -641,17 +641,17 @@ export const chapters = [
         },
         {
           id: "nogc-core",
-          h: "@NoGC and runtime-free builds",
+          h: "@NoGc and runtime-free builds",
           blocks: [
-            { p: "Use <code>@NoGC</code> to constrain managed allocations in a function. Choose <code>--bare</code> to build an entire program without the runtime." },
+            { p: "Use <code>@NoGc</code> to constrain managed allocations in a function. Choose <code>--bare</code> to build an entire program without the runtime." },
             { ul: [
-              "<code>@NoGC</code> or <code>@file:NoGC</code> excludes operations that allocate on the GC heap and calls without the required guarantee. Fixed arrays, slices and compliant functions remain available. Explicit unmanaged allocation is possible. Check both kinds with <a href=\"#tooling/audit\"><code>@audit.NoAlloc</code></a>.",
+              "<code>@NoGc</code> or <code>@file:NoGc</code> excludes operations that allocate on the GC heap and calls without the required guarantee. Fixed arrays, slices and compliant functions remain available. Explicit unmanaged allocation is possible. Check both kinds with <a href=\"#tooling/audit\"><code>@audit.NoAlloc</code></a>.",
               "<code>bare = true</code> or <code>--bare</code> removes GC and the scheduler. Host runtime operations such as <code>Println</code> trigger <code>SEM065</code>. Dependencies can contain multiple implementations. Use conditional compilation to keep the code selected for this target compatible.",
               "<code>asm</code> &amp; low-level attributes: Controlled inline assembly <code>asm(x, out y, \"memory\") { ... }</code> (with <code>.byte</code>/<code>.hword</code>/<code>.word</code>), plus <code>@Naked</code>, <code>@Interrupt</code>, <code>@Section</code>, <code>@Align</code>, <code>@Packed</code>, <code>@Union</code>, <code>@Weak</code>, and <code>@Cold</code>.",
               "<code>@file:Unsafe</code> / <code>unsafe = true</code>: Marks a low-level file or HAL package as implicitly <code>unsafe</code> inside its bodies without weakening the external safety contract of its <code>pub</code> API.",
               "<code>@PanicHandler</code>: Registers a single global no-GC panic hook (invoked on bare-metal panics before hardware trap, and on uncaught panics in hosted apps)."
             ]},
-            { code: "lin", title: "nogc_math.lin", src: "import core.math\nimport core.fmt\n\n@NoGC\npub fun SmoothStep(edge0: F64, edge1: F64, x: F64) -> F64 {\n\tlet t = math.Clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)\n\tt * t * (3.0 - 2.0 * t)\n}\n\n@NoGC\npub fun FormatTag(id: I64) -> fmt.FixedBuf {\n\tvar buf = fmt.FixedBuf.New()\n\tfmt.WriteString(var buf, \"id=\")\n\tfmt.WriteI64(var buf, id)\n\tbuf\n}\n\n@When(BuildTarget.ARCH == .X86_64)\n@NoGC\npub fun AddAsm(a: I64, step: I64) -> I64 {\n\tvar acc = a\n\tunsafe {\n\t\tasm(var acc, step, \"cc\", .Pure) {\n\t\t\tadd ${acc}, ${step}\n\t\t}\n\t}\n\tacc\n}" },
+            { code: "lin", title: "nogc_math.lin", src: "import core.math\nimport core.fmt\n\n@NoGc\npub fun SmoothStep(edge0: F64, edge1: F64, x: F64) -> F64 {\n\tlet t = math.Clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)\n\tt * t * (3.0 - 2.0 * t)\n}\n\n@NoGc\npub fun FormatTag(id: I64) -> fmt.FixedBuf {\n\tvar buf = fmt.FixedBuf.New()\n\tfmt.WriteString(var buf, \"id=\")\n\tfmt.WriteI64(var buf, id)\n\tbuf\n}\n\n@When(BuildTarget.ARCH == .X86_64)\n@NoGc\npub fun AddAsm(a: I64, step: I64) -> I64 {\n\tvar acc = a\n\tunsafe {\n\t\tasm(var acc, step, \"cc\", .Pure) {\n\t\t\tadd ${acc}, ${step}\n\t\t}\n\t}\n\tacc\n}" },
             { p: "<a href=\"#libraries/index\">Browse the core and standard libraries</a> to check module capabilities. For a minimal entry point see <a href=\"#targets/firmware\">firmware builds</a>." },
             related("nogc", "10-5")
           ]
@@ -660,7 +660,7 @@ export const chapters = [
     },
     zh: {
       title: "内存、FFI 与裸机",
-      lead: "在需要极致性能或对接外部 C 库时，安全下探至裸指针、动态/静态 C FFI、全平台条件编译与 @NoGC / bare 裸机代码。",
+      lead: "在需要极致性能或对接外部 C 库时，安全下探至裸指针、动态/静态 C FFI、全平台条件编译与 @NoGc / bare 裸机代码。",
       sections: [
         pointers.zh,
         ffi.zh,
@@ -678,17 +678,17 @@ export const chapters = [
         },
         {
           id: "nogc-core",
-          h: "@NoGC 与无运行时构建",
+          h: "@NoGc 与无运行时构建",
           blocks: [
-            { p: "限制某个函数分配托管对象时用 <code>@NoGC</code>。构建不带运行时的整个程序时用 <code>--bare</code>。" },
+            { p: "限制某个函数分配托管对象时用 <code>@NoGc</code>。构建不带运行时的整个程序时用 <code>--bare</code>。" },
             { ul: [
-              "<code>@NoGC</code> 或 <code>@file:NoGC</code> 禁止触发托管分配的操作和未满足约束的调用。可以使用定长数组、切片和满足约束的函数。它仍允许显式的非托管分配。要检查两种分配，见 <a href=\"#tooling/audit\"><code>@audit.NoAlloc</code></a>。",
+              "<code>@NoGc</code> 或 <code>@file:NoGc</code> 禁止触发托管分配的操作和未满足约束的调用。可以使用定长数组、切片和满足约束的函数。它仍允许显式的非托管分配。要检查两种分配，见 <a href=\"#tooling/audit\"><code>@audit.NoAlloc</code></a>。",
               "<code>bare = true</code> 或 <code>--bare</code> 禁用 GC 与调度器。<code>Println</code> 等依赖宿主运行时的操作会触发 <code>SEM065</code>。依赖包可含多种实现，用条件编译确保目标只保留满足约束的代码。",
               "<code>asm</code> 与底层属性：受控内嵌汇编 <code>asm(x, out y, \"memory\") { ... }</code>（支持寄存器操作数与 <code>.byte</code>/<code>.hword</code>/<code>.word</code>），配合 <code>@Naked</code>、<code>@Interrupt</code>、<code>@Section</code>、<code>@Align</code>、<code>@Packed</code>、<code>@Union</code>、<code>@Weak</code> 与 <code>@Cold</code>。",
               "<code>@file:Unsafe</code> / <code>unsafe = true</code>：让底层驱动或 HAL 包内部免写重复 <code>unsafe { ... }</code>，同时保持对外 <code>pub</code> API 安全契约不变。",
               "<code>@PanicHandler</code>：注册全局唯一的无 GC 崩溃接管函数（裸跑模式在硬件 trap 前触发；有运行时模式在未捕获 <code>panic</code> 退出前触发）。"
             ]},
-            { code: "lin", title: "nogc_math.lin", src: "import core.math\nimport core.fmt\n\n@NoGC\npub fun SmoothStep(edge0: F64, edge1: F64, x: F64) -> F64 {\n\tlet t = math.Clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)\n\tt * t * (3.0 - 2.0 * t)\n}\n\n@NoGC\npub fun FormatTag(id: I64) -> fmt.FixedBuf {\n\tvar buf = fmt.FixedBuf.New()\n\tfmt.WriteString(var buf, \"id=\")\n\tfmt.WriteI64(var buf, id)\n\tbuf\n}\n\n@When(BuildTarget.ARCH == .X86_64)\n@NoGC\npub fun AddAsm(a: I64, step: I64) -> I64 {\n\tvar acc = a\n\tunsafe {\n\t\tasm(var acc, step, \"cc\", .Pure) {\n\t\t\tadd ${acc}, ${step}\n\t\t}\n\t}\n\tacc\n}" },
+            { code: "lin", title: "nogc_math.lin", src: "import core.math\nimport core.fmt\n\n@NoGc\npub fun SmoothStep(edge0: F64, edge1: F64, x: F64) -> F64 {\n\tlet t = math.Clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)\n\tt * t * (3.0 - 2.0 * t)\n}\n\n@NoGc\npub fun FormatTag(id: I64) -> fmt.FixedBuf {\n\tvar buf = fmt.FixedBuf.New()\n\tfmt.WriteString(var buf, \"id=\")\n\tfmt.WriteI64(var buf, id)\n\tbuf\n}\n\n@When(BuildTarget.ARCH == .X86_64)\n@NoGc\npub fun AddAsm(a: I64, step: I64) -> I64 {\n\tvar acc = a\n\tunsafe {\n\t\tasm(var acc, step, \"cc\", .Pure) {\n\t\t\tadd ${acc}, ${step}\n\t\t}\n\t}\n\tacc\n}" },
             { p: "从<a href=\"#libraries/index\">核心库与标准库索引</a>查看模块能力。最小入口见<a href=\"#targets/firmware\">固件构建</a>。" },
             related("nogc", "10-5")
           ]

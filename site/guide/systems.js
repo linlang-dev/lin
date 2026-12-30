@@ -100,8 +100,8 @@ export const runtime = topic("memory", "托管内存与资源生命周期", "Man
     "Boxes, collections and closures may keep managed objects alive. The native runtime uses concurrent marking. WASM and JS targets support incremental collection. Collection is based on reachability and its timing provides no ordering guarantee."),
   p("文件、连接和手动分配的缓冲区都有独立生命周期。打开文件后立刻登记 `defer`，先完成所有借用再关闭。切片是视图，返回切片前确认底层存储能活到调用者使用结束。",
     "Files, connections and manually allocated buffers have separate lifetimes. Defer cleanup immediately after acquisition and finish all borrows before closing. A slice is a view. Before returning one, ensure its backing storage outlives the caller’s use."),
-  p('查看 `std.runtime.ReadGcStats()` 可了解托管堆，用<a href="#testing-diagnostics/profiles">分配剖析</a>进一步定位来源。写热点函数时可让调用方传入缓冲区，配合 `@NoGC` 约束调用链。',
-    'Inspect the managed heap with `std.runtime.ReadGcStats()` and use <a href="#testing-diagnostics/profiles">allocation profiles</a> to trace sources. For a hot function, consider a caller-provided buffer and a `@NoGC` call chain.'),
+  p('查看 `std.runtime.ReadGcStats()` 可了解托管堆，用<a href="#testing-diagnostics/profiles">分配剖析</a>进一步定位来源。写热点函数时可让调用方传入缓冲区，配合 `@NoGc` 约束调用链。',
+    'Inspect the managed heap with `std.runtime.ReadGcStats()` and use <a href="#testing-diagnostics/profiles">allocation profiles</a> to trace sources. For a hot function, consider a caller-provided buffer and a `@NoGc` call chain.'),
   related("nogc", "9-3"));
 
 export const lsp = topic("language-server", "编辑器与浏览器里的 LSP", "LSP in editors and the browser",
@@ -153,7 +153,7 @@ console.log(inc(41), instance.exports.inc(41));`),
   topic("firmware", "裸机与 UEFI", "Bare metal and UEFI",
     p("先用最小入口验证编译和链接。`--bare` 省去 GC、调度器和普通宿主服务，入口不能依赖 `Println`。下面只生成供检查的镜像，没有初始化外设。",
       "Check compilation and linking with a minimal entry point. `--bare` omits the GC, scheduler and ordinary host services. The entry point cannot rely on `Println`. This example only produces images for inspection and does not initialize peripherals."),
-    example("lin", "firmware.lin", `@NoGC
+    example("lin", "firmware.lin", `@NoGc
 pub fun Main() -> I64 { 0 }`),
     example("bash", "CLI", `lin build firmware.lin --target thumbv7em-none --bare -o fw.elf
 lin build firmware.lin --target x86_64-uefi --bare -o boot.efi`),

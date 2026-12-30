@@ -14,7 +14,7 @@ This specification defines tokens, grammar, static semantics and execution for L
 
 Lin combines static checking, local type inference, value semantics and explicit references. Three aspects determine how a program is checked.
 
-- **Memory model**: Combines default value types (`struct`, `enum`, `Array[T, N]`) with tracing GC-managed references (`^T`). Non-memory resources are released explicitly with `defer`. Low-level code is isolated behind `unsafe`, unmanaged raw pointers (`*T`), `fixed`, `@NoGC`, and `bare` runtime-free mode.
+- **Memory model**: Combines default value types (`struct`, `enum`, `Array[T, N]`) with tracing GC-managed references (`^T`). Non-memory resources are released explicitly with `defer`. Low-level code is isolated behind `unsafe`, unmanaged raw pointers (`*T`), `fixed`, `@NoGc`, and `bare` runtime-free mode.
 - **Generics and polymorphism**: Declarative, 100% invariant generics `[T]`, `trait` bounds, and `dyn Trait` dynamic dispatch. Generic bodies are type-checked once at their declaration site against declared constraints.
 - **Compile-time boundary**: Strongly typed attributes (`@Attr`), conditional compilation (`@When`), compile-time asset embedding (`@Embed`), and standalone-subprocess Source Generators.
 
@@ -207,14 +207,14 @@ Single-line `"..."` and multiline `"""..."""` strings both support symmetric ext
 - **Interpolation** (triggered by `$` + `N` `#`s + `{expr}`, e.g., `${expr}`, `$#{expr}`):
   - Bare `$` (e.g., `"$100"`, `"$HOME"`) is kept verbatim.
   - `expr` must be `String`, `Bool`, `Char`, a built-in integer/float, `dyn ToString`, or a type implementing `ToString(self) -> String` (otherwise `SEM057`).
-  - Forbidden inside `@NoGC` functions (`SEM041`).
+  - Forbidden inside `@NoGc` functions (`SEM041`).
 
 
 #### 2.7.4 Character and Byte Literals
 
 - **Character `'...'`**: Type `Char` (32-bit Unicode scalar value). Single-line, non-empty, holding one valid UTF-8 character or string escape (`\xHH` encodes as a Unicode code point).
 - **Byte `b'...'`**: Type `U8`. Holds one ASCII byte (`< 0x80`) or byte escape (`\n`, `\r`, `\t`, `\\`, `\"`, `\'`, `\$`, `\0`, `\xHH`). `\u{...}`, non-ASCII bytes, and unknown escapes are lex errors.
-- **Byte strings `b"..."` / `b#"..."#`**: Default type is read-only `Slice[U8]` (static-data zero-copy, `@NoGC`-compatible); conforms to `Array[U8, N]` or `Array[U8, _]` when expected. Supports `\` + `N` `#`s byte escapes; no interpolation, `\u{...}`, non-ASCII bytes, or `b"""..."""`. Raw newlines are permitted when `N > 0` and rejected when `N == 0`.
+- **Byte strings `b"..."` / `b#"..."#`**: Default type is read-only `Slice[U8]` (static-data zero-copy, `@NoGc`-compatible); conforms to `Array[U8, N]` or `Array[U8, _]` when expected. Supports `\` + `N` `#`s byte escapes; no interpolation, `\u{...}`, non-ASCII bytes, or `b"""..."""`. Raw newlines are permitted when `N > 0` and rejected when `N == 0`.
 
 ---
 
@@ -325,9 +325,9 @@ Thus `?T ! E` parses as `(?T) ! E`, `T ! ?E` as `T ! (?E)`, and `(A) -> B ! C` a
 ### 4.2 Primitive Scalars and `Unit`
 
 - **Boolean**: `Bool` (`true`, `false`).
-- **Signed integers**: `I8`, `I16`, `I32`, `I64`, `I128` (16 bytes, 8-byte aligned; provides `@NoGC` `FromParts(lo: U64, hi: I64) -> I128`, `Low() -> U64`, `High() -> I64`), `ISize` (pointer width, 32 or 64 bits); each provides built-in associated constants `MIN` and `MAX` (e.g. `I64.MAX`, `I128.MIN`, `ISize.MIN`).
-- **Unsigned integers**: `U8`, `U16`, `U32`, `U64`, `U128` (16 bytes, 8-byte aligned; provides `@NoGC` `FromParts(lo: U64, hi: U64) -> U128`, `Low() -> U64`, `High() -> U64`), `USize` (pointer width, 32 or 64 bits); each provides built-in associated constants `MIN` and `MAX` (e.g. `U64.MAX`, `U128.MAX`, `USize.MAX`).
-- **Floating-point**: `F16` (IEEE-754 binary16 half-precision, 2 bytes; provides `@NoGC` `FromBits(U16) -> F16` and `ToBits() -> U16`), `F32` (IEEE-754 binary32), `F64` (IEEE-754 binary64); each provides built-in associated constants `MIN`, `MAX`, and `EPSILON`.
+- **Signed integers**: `I8`, `I16`, `I32`, `I64`, `I128` (16 bytes, 8-byte aligned; provides `@NoGc` `FromParts(lo: U64, hi: I64) -> I128`, `Low() -> U64`, `High() -> I64`), `ISize` (pointer width, 32 or 64 bits); each provides built-in associated constants `MIN` and `MAX` (e.g. `I64.MAX`, `I128.MIN`, `ISize.MIN`).
+- **Unsigned integers**: `U8`, `U16`, `U32`, `U64`, `U128` (16 bytes, 8-byte aligned; provides `@NoGc` `FromParts(lo: U64, hi: U64) -> U128`, `Low() -> U64`, `High() -> U64`), `USize` (pointer width, 32 or 64 bits); each provides built-in associated constants `MIN` and `MAX` (e.g. `U64.MAX`, `U128.MAX`, `USize.MAX`).
+- **Floating-point**: `F16` (IEEE-754 binary16 half-precision, 2 bytes; provides `@NoGc` `FromBits(U16) -> F16` and `ToBits() -> U16`), `F32` (IEEE-754 binary32), `F64` (IEEE-754 binary64); each provides built-in associated constants `MIN`, `MAX`, and `EPSILON`.
 - **Character**: `Char` (32-bit Unicode scalar value).
 - **Unit**: `Unit` (sole value `.()` / `.{}`).
 - **C ABI types** (`core.ffi`): `CVoid`, `CChar`, `CShort`, `CUShort`, `CInt`, `CUInt`, `CLong`, `CULong`, `CLongLong`, `CULongLong`, `CSize`, `CSSize` (mapped to native target ABI width).
@@ -376,8 +376,8 @@ TupleVariant = "(" [ Type { "," Type } [ "," ] ] ")" .
 
 ### 4.6 Arrays `Array[T, N]` and Slices `Slice[T]`
 
-- **`Array[T, N]`**: Fixed-length value array, stack/inline allocated, `@NoGC`-compatible. `N` must be a non-negative compile-time integer constant (literal or simple `const` arithmetic, `SEM072`). In local bindings initialized by a collection literal, annotations may omit args as `Array[T, _]` or `Array`.
-- **`Slice[T]`**: Strictly read-only two-word `{ data, len }` contiguous view without capacity; cannot grow or mutate elements in place. Supports `[a..b]` sub-slicing and is `@NoGC` / `bare` compatible. See Section 9.3 for escape rules.
+- **`Array[T, N]`**: Fixed-length value array, stack/inline allocated, `@NoGc`-compatible. `N` must be a non-negative compile-time integer constant (literal or simple `const` arithmetic, `SEM072`). In local bindings initialized by a collection literal, annotations may omit args as `Array[T, _]` or `Array`.
+- **`Slice[T]`**: Strictly read-only two-word `{ data, len }` contiguous view without capacity; cannot grow or mutate elements in place. Supports `[a..b]` sub-slicing and is `@NoGc` / `bare` compatible. See Section 9.3 for escape rules.
 - **Views and copies.** Copying an `Array` copies its element values. Copying a `Slice` copies only the view. Read-only access through that view does not freeze the underlying storage through other aliases. With unchanged backing storage, after `let a = [1, 2, 3]`, `let b = a[0..2]` and `a[1] = 10`, the value of `b[1]` is `10`. An independent snapshot requires copying elements.
 
 ### 4.7 `Option[T]` (`?T`) and `Result[T, E]` (`T ! E`)
@@ -494,12 +494,12 @@ Every valid `expr as T` is a pure value or bit-pattern conversion; it **never ac
 | `T` / `^T` | `dyn Trait` | `x as dyn Trait` | Subject to section 4.9. A value is boxed, an existing reference can reuse its object |
 | `dyn Trait` | `?^T` / `Bool` | `d.Downcast[T]()` / `d.Is[T]()` | O(1) vtable `type_id` check |
 | `*T` / `CFunc[F]` | `*U` / `CFunc[G]` | `p as *U` / `p as CFunc[G]` | Bit-pattern reinterpret; deref/call requires `unsafe` |
-| `*T` / `CFunc[F]` | Integer (`<Int>`) | `p as T` | Reads numeric address and truncates/extends, `@NoGC`-safe (`USize` recommended) |
+| `*T` / `CFunc[F]` | Integer (`<Int>`) | `p as T` | Reads numeric address and truncates/extends, `@NoGc`-safe (`USize` recommended) |
 | Integer (`<Int>`) | `*T` / `CFunc[F]` | `a as *T` / `a as CFunc[F]` | Bit-pattern construction; deref/call requires `unsafe` |
 | `*T` / Integer | `^T` | **Forbidden** | Isolates managed and unmanaged heaps (`SEM050`) |
 | Lvalue (stack var/field/array element) | `*T` | `unsafe &x` | Zero-allocation address, valid for current stack frame only |
 | `^T` / `String` / `List[T]` / `Slice[T]` | `*...` | `fixed (x) { unsafe x.AsPtr() }` | Managed objects and slices require both `fixed` and `unsafe` |
-| `Array[T, N]` | `Slice[T]` | `arr.AsSlice()` | Zero-copy view, `@NoGC`-safe |
+| `Array[T, N]` | `Slice[T]` | `arr.AsSlice()` | Zero-copy view, `@NoGc`-safe |
 | `String` | `?*U8` (NUL-terminated) | `std.ffi.ToCString(s)` | Heap-allocated copy with `\0` (`.None` on `\0` or OOM); free with `unsafe std.alloc.Free` |
 | `*U8` / `*CChar` | `String` | `unsafe std.ffi.StringFromC(p)` | Copies into GC-managed `String` |
 | Scalar | `String` | `x.ToString()` / `"${x}"` / `DebugString(x)` | No implicit `ToString` (`I64ToString` deprecated) |
@@ -697,7 +697,7 @@ ForExpr = [ ident ":" ] "for" ( Block
 
 - Control flow diverges on `return [expr]`, `break [label]`, `continue [label]`, `panic expr` (`expr` must be `String`, `SEM011`), and calls to `@NoReturn` functions.
 - Diverging branches are skipped during `if`/`match` type merging; code after a diverging statement emits `WARN001`.
-- `recover { ... }` and `recover expr` return `T ! String`, catching inner `panic` messages as `Err(String)` (zero GC closure allocation, `@NoGC`-safe).
+- `recover { ... }` and `recover expr` return `T ! String`, catching inner `panic` messages as `Err(String)` (zero GC closure allocation, `@NoGc`-safe).
 - `return`, `break`, `continue`, and `try` are forbidden from exiting `recover` (`SEM055`).
 - **Implementation limit**. The current `wasm32-wasi` backend can skip calls inside `recover` even when no `panic` occurs. Programs that rely on recovery need a target that implements this operation.
 
@@ -754,7 +754,7 @@ SelectArm  = "_" Block
 
 - **Non-moving tracing GC**: Managed objects do not relocate while alive (no concurrent compaction).
 - **Collection and resources.** The native runtime supports concurrent marking. The managed WASM32 and JS runtimes support incremental collection. Collection strategy, amount of work and timing provide no program-level synchronization. Owners still release unmanaged memory, file descriptors and external handles explicitly.
-- **Pinning scopes (`fixed`)**: `fixed (a, b, ...) { ... }` and `fixed (a, b, ...) expr` form lexical GC keep-alive boundaries guaranteeing targets remain alive until the scope exits (including nested synchronous calls, excluding newly created inner closures or `spawn`). `fixed` does not alter variable types, performs zero heap allocation, and is `@NoGC`-safe.
+- **Pinning scopes (`fixed`)**: `fixed (a, b, ...) { ... }` and `fixed (a, b, ...) expr` form lexical GC keep-alive boundaries guaranteeing targets remain alive until the scope exits (including nested synchronous calls, excluding newly created inner closures or `spawn`). `fixed` does not alter variable types, performs zero heap allocation, and is `@NoGc`-safe.
   - Targets must contain GC-managed storage (`^T`, `String`, `StringBuilder`, `Slice[T]`, `List`, `Map`, `Set`, `Channel`/`Sender`/`Receiver`, `Task`, `Mutex`, function/closure, `dyn`, or composites containing them); otherwise `SEM010`.
   - Direct `fixed (slice)` is allowed together with in-block `unsafe slice.AsPtr()` for zero-copy raw-pointer access: the GC traces `Slice[T].ptr` as an interior pointer to keep its backing heap object alive (empty or stack/static-backed slices are also valid; writing through a raw pointer into read-only backing memory remains UB).
   - `fixed` is tracked per variable/member path: calling `x.AsPtr()` requires `x` itself or an owning prefix (e.g., `fixed (obj)` covers `obj.buf`, `fixed (list)` covers `list[i]`) to be pinned in the enclosing scope; other unpinned variables or temporary expressions report `SEM040`.
@@ -767,7 +767,7 @@ SelectArm  = "_" Block
 ### 9.4 Atomics and Data Races
 
 - `core.atomic` provides `Bool`, `I32`, `U32`, `I64`, `U64`, `Ptr[T]`, and `Fence()` with interior mutability and cross-thread synchronization.
-- Safe lazy global initialization uses `std.sync.Once[T]` / `Lazy[T]` (`self` receiver); `@NoGC`/bare-metal multi-core contexts use `core.sync.{SpinLock, OnceFlag}` (in-place atomic value structs whose mutating methods and `OnceFlag.Abort` take `var self` — never copy by value after construction, and pair `TryBegin()` with `defer { once.Abort() }`); ordinary mutable global state must be `unsafe var` (optionally `@ThreadLocal`).
+- Safe lazy global initialization uses `std.sync.Once[T]` / `Lazy[T]` (`self` receiver); `@NoGc`/bare-metal multi-core contexts use `core.sync.{SpinLock, OnceFlag}` (in-place atomic value structs whose mutating methods and `OnceFlag.Abort` take `var self` — never copy by value after construction, and pair `TryBegin()` with `defer { once.Abort() }`); ordinary mutable global state must be `unsafe var` (optionally `@ThreadLocal`).
 - Concurrent unsynchronized accesses to the same memory location where at least one is a write constitute a data race; data races in `unsafe` or shared mutable raw memory are undefined behavior.
 
 ---
@@ -785,7 +785,7 @@ SelectArm  = "_" Block
   - Unary address-of `&lvalue` (forbidden on top-level functions and on managed heap object fields/elements bypassing `fixed`);
   - Raw pointer dereference `*p`, auto-deref `p.field` / `p.Method()`, indexing `p[i]`, pointer arithmetic `p + n` / `p - n` / `p1 - p2 -> ISize` (forbidden on `*Unit` / `*CVoid`);
   - Calling `.AsPtr()` (`^T`, `String`, `List[T]`, `Slice[T]`, and heap-resident `Array[T, N]` must also be inside `fixed`);
-  - Calling `List[T].SetLen(newLen)` (`@NoGC`-safe; element type `T` must not contain GC-managed pointers, otherwise `SEM041`; panics at runtime if `newLen < 0 || newLen > cap`).
+  - Calling `List[T].SetLen(newLen)` (`@NoGc`-safe; element type `T` must not contain GC-managed pointers, otherwise `SEM041`; panics at runtime if `newLen < 0 || newLen > cap`).
 
 ### 10.2 Undefined Behavior (UB)
 
@@ -801,7 +801,7 @@ The following trigger undefined behavior (only reachable when `unsafe` operation
 
 ### 10.3 C FFI and FFI-Safe Types
 
-- `@Extern("symbol", lib: "...", abi: "...", blocking: false)` declares an external C symbol, optional library, optional calling convention (`abi` accepts `""` / `"c"` for the target's default C ABI, and `"win64"` / `"sysv64"` for cross-ABI calls on `x86_64`; unknown `abi` reports `SEM044`, `"win64"` / `"sysv64"` on non-`x86_64` reports `SEM065`), and optional blocking flag (`blocking: true` wraps calls with `lin_nat_gc_enter_blocking`/`exit_blocking` to avoid stalling STW or starving `P`s while preserving integer and floating-point arguments/returns, `blocking: false` opts out; supported only on non-variadic functions/methods with at most 6 parameters and the target's default C ABI — rejected on `GlobalVar`, C varargs, `> 6` parameters, or explicit cross-ABI with `SEM047`); implies `@NoGC` and caller-side `unsafe`.
+- `@Extern("symbol", lib: "...", abi: "...", blocking: false)` declares an external C symbol, optional library, optional calling convention (`abi` accepts `""` / `"c"` for the target's default C ABI, and `"win64"` / `"sysv64"` for cross-ABI calls on `x86_64`; unknown `abi` reports `SEM044`, `"win64"` / `"sysv64"` on non-`x86_64` reports `SEM065`), and optional blocking flag (`blocking: true` wraps calls with `lin_nat_gc_enter_blocking`/`exit_blocking` to avoid stalling STW or starving `P`s while preserving integer and floating-point arguments/returns, `blocking: false` opts out; supported only on non-variadic functions/methods with at most 6 parameters and the target's default C ABI — rejected on `GlobalVar`, C varargs, `> 6` parameters, or explicit cross-ABI with `SEM047`); implies `@NoGc` and caller-side `unsafe`.
 - `@Export("symbol", abi: "...")` exports a C-visible symbol (the symbol name must be pure ASCII; `abi` follows the same rules as `@Extern`); forbidden on generic functions, `def` methods, bodyless functions, or combined with `@Extern` (`SEM060`).
 - `@ReprC` applies to `struct` (all fields must be FFI-safe) and fieldless `enum(Int)` (must declare a 64-bit or smaller integer base type); otherwise `SEM042`.
 - **FFI-safe types**: 64-bit or smaller fixed-width integers (`I8`–`I64`, `U8`–`U64`)/`ISize`/`USize`/`core.ffi` C integers, `F32`/`F64`, `Bool`, `Unit`/`CVoid`, `*T`, `?*T`, `CFunc[F]`, `?CFunc[F]`, `@ReprC struct`, `@ReprC enum(Int)` (e.g., `std.ffi.GcHandle`), and `Array[T, N]` of FFI-safe elements. **`F16`, `I128`, and `U128` are NOT FFI-safe** (C compilers and platforms do not agree on register ABIs for `_Float16`/`__fp16` and `__int128`): pass `U16` bits (`ToBits`/`FromBits`), a `@ReprC struct { lo: U64; hi: U64 }` (`FromParts`/`Low`/`High`), or pointers `*F16`/`*I128`/`*U128` across FFI boundaries. Non-FFI-safe types in `@Extern`/`@Export` signatures, C varargs, or exported globals report `SEM043` (`SEM042` inside `@ReprC struct`).
@@ -809,19 +809,19 @@ The following trigger undefined behavior (only reachable when `unsafe` operation
 
 ### 10.4 Inline Assembly and Low-Level Primitives
 
-- Inline assembly uses the standalone hard-keyword syntax `asm [(items...)] { ... }`: `{ ... }` is a brace-balanced raw text block, newline or `;` separated, supports `//` comments, defaults to `volatile`, requires `unsafe` (`SEM040`), is `@NoGC`-safe, and does not trigger lexer errors on foreign-arch syntax inside inactive `@When` branches. Parenthesized items support comma-separated operands (input `x`, in-out `var x`, output `out x`; integer/`Bool`/`Char`/pointer/`CFunc` types; `var`/`out` require mutable bindings `SEM016`; referenced as `${x}` in the body and allocated to physical registers), clobber strings (`"memory"`, `"cc"`, and architecture register names), and options `.Pure` (cannot combine with `"memory"`, `SEM044`) and `.NoReturn` (diverging expression satisfying `@NoReturn`). Native machine code is emitted directly from the controlled instruction table (barriers/system ops, x86_64/ARM64/RV64/LA64 register, shift, timer & memory ops, and raw `.byte`/`.hword`/`.word`; MCU bare-metal backends `riscv32-none`/`riscv64-none`/`thumbv7em-none` currently support operand-free ops and raw directives; unsupported text or operands report `BE002`).
-- `SizeOf[T]()`, `AlignOf[T]()`, `OffsetOf[T]("field") -> I64`, and `TypeId[T]() -> U64` are safe, `@NoGC` compile-time layout and type-identity primitives (`TypeName[T]() -> String` returns the human-readable type name).
+- Inline assembly uses the standalone hard-keyword syntax `asm [(items...)] { ... }`: `{ ... }` is a brace-balanced raw text block, newline or `;` separated, supports `//` comments, defaults to `volatile`, requires `unsafe` (`SEM040`), is `@NoGc`-safe, and does not trigger lexer errors on foreign-arch syntax inside inactive `@When` branches. Parenthesized items support comma-separated operands (input `x`, in-out `var x`, output `out x`; integer/`Bool`/`Char`/pointer/`CFunc` types; `var`/`out` require mutable bindings `SEM016`; referenced as `${x}` in the body and allocated to physical registers), clobber strings (`"memory"`, `"cc"`, and architecture register names), and options `.Pure` (cannot combine with `"memory"`, `SEM044`) and `.NoReturn` (diverging expression satisfying `@NoReturn`). Native machine code is emitted directly from the controlled instruction table (barriers/system ops, x86_64/ARM64/RV64/LA64 register, shift, timer & memory ops, and raw `.byte`/`.hword`/`.word`; MCU bare-metal backends `riscv32-none`/`riscv64-none`/`thumbv7em-none` currently support operand-free ops and raw directives; unsupported text or operands report `BE002`).
+- `SizeOf[T]()`, `AlignOf[T]()`, `OffsetOf[T]("field") -> I64`, and `TypeId[T]() -> U64` are safe, `@NoGc` compile-time layout and type-identity primitives (`TypeName[T]() -> String` returns the human-readable type name).
 - `core.mem.VolatileRead` / `core.mem.VolatileWrite` perform volatile memory access (require `unsafe`).
-- `@Align(N)` (`N` positive power of 2, `SEM065`) sets alignment; `@Section(".name")` (must start with `.`, `SEM065`) places symbols in a section; `@Used` prevents DCE pruning of unreferenced functions/methods/globals; `@Packed` removes inter-field padding and sets default alignment to 1 (dereferencing a raw pointer taken to an unaligned field is UB; use `core.mem.ReadUnaligned`/`WriteUnaligned`); `@Union` defines an untagged union `struct` (all fields at offset 0, forbids GC pointers or empty structs `SEM042`, literal initializes at most 1 field, no `==`/`!=`, reading a field requires `unsafe` `SEM040`, writing is safe); `@Interrupt("vector")` (`String`, e.g., `@Interrupt("SysTick")`, `@Interrupt("IRQ0")`) marks a `() -> Unit` interrupt handler implying `@NoGC` (`SEM066`).
+- `@Align(N)` (`N` positive power of 2, `SEM065`) sets alignment; `@Section(".name")` (must start with `.`, `SEM065`) places symbols in a section; `@Used` prevents DCE pruning of unreferenced functions/methods/globals; `@Packed` removes inter-field padding and sets default alignment to 1 (dereferencing a raw pointer taken to an unaligned field is UB; use `core.mem.ReadUnaligned`/`WriteUnaligned`); `@Union` defines an untagged union `struct` (all fields at offset 0, forbids GC pointers or empty structs `SEM042`, literal initializes at most 1 field, no `==`/`!=`, reading a field requires `unsafe` `SEM040`, writing is safe); `@Interrupt("vector")` (`String`, e.g., `@Interrupt("SysTick")`, `@Interrupt("IRQ0")`) marks a `() -> Unit` interrupt handler implying `@NoGc` (`SEM066`).
 - `core.mem` (a zero-import leaf module) provides `Copy`/`Move`/`Set`/`Zero`/`Equal` (8-byte `U64` word loops), `CheckedAlignUp`/`IsPowerOfTwo`, and `unsafe` low-level primitives: `Uninit[T]()` (skips stack zeroing; rejects types containing GC pointers `SEM041`; reading unwritten bytes is UB), `BitCast[To, From](val)` (compile-time equal-size check `SEM010`), `ReadUnaligned[T](ptr)`, and `WriteUnaligned[T](ptr, val)` (byte-wise load/store for unaligned addresses or `@Packed` fields).
 - `core.hint.Unreachable()` must be called inside `unsafe` (`SEM040`), diverges semantically (satisfies `@NoReturn` and branch convergence), and lowers to `IrTerm.Unreachable`; executing it at runtime is UB.
 
-### 10.5 `@NoGC` and `bare` Mode
+### 10.5 `@NoGc` and `bare` Mode
 
-- **`@NoGC` (`SEM041`)**: Function/method `@NoGC` and `@file:NoGC` (implied by `@Bare`, `@PanicHandler`, `@Interrupt`, `@Naked`, `@Extern`) forbid GC heap allocations and calling non-`@NoGC` functions/methods:
-  - Operations that allocate managed storage are prohibited, including `box`, capturing closures, `spawn`, string concatenation and interpolation, managed collection literals and conversions that need dynamic boxing. Calls must satisfy the `@NoGC` requirement.
-  - Value options and results, static generics, `match`, `try`, `defer`, fixed arrays, slices and conforming `core` APIs remain available. `@NoGC` permits explicit unmanaged allocation. See section 11.6 for additional allocation, blocking and unsafe-call checks.
-- **Runtime-free builds.** `bare = true` or `--bare` disables the GC and scheduler. Functions are checked under `@NoGC`. Host runtime operations such as `Println` produce `SEM065`. A dependency may provide both hosted and runtime-free implementations. Code that remains after conditional compilation must satisfy the current target’s restrictions, including the ban on unguarded GC operations.
+- **`@NoGc` (`SEM041`)**: Function/method `@NoGc` and `@file:NoGc` (implied by `@Bare`, `@PanicHandler`, `@Interrupt`, `@Naked`, `@Extern`) forbid GC heap allocations and calling non-`@NoGc` functions/methods:
+  - Operations that allocate managed storage are prohibited, including `box`, capturing closures, `spawn`, string concatenation and interpolation, managed collection literals and conversions that need dynamic boxing. Calls must satisfy the `@NoGc` requirement.
+  - Value options and results, static generics, `match`, `try`, `defer`, fixed arrays, slices and conforming `core` APIs remain available. `@NoGc` permits explicit unmanaged allocation. See section 11.6 for additional allocation, blocking and unsafe-call checks.
+- **Runtime-free builds.** `bare = true` or `--bare` disables the GC and scheduler. Functions are checked under `@NoGc`. Host runtime operations such as `Println` produce `SEM065`. A dependency may provide both hosted and runtime-free implementations. Code that remains after conditional compilation must satisfy the current target’s restrictions, including the ban on unguarded GC operations.
 - Consult the target’s capability flags. Default `wasm32-none` and `js-none` builds have managed runtimes despite the target suffix. Section 12.1 describes runtime-free firmware and UEFI entry points.
 
 ---
@@ -838,7 +838,7 @@ AttrArg  = [ ident ":" ] Expr .
 ```
 
 - Attribute groups `@Attr { decl1; decl2 }` flatten and propagate `@Attr` to each member declaration.
-- File attributes precede imports and declarations. `@file:NoGC`, `@file:Bare`, `@file:Unsafe`, `@file:Suppress`, `@file:HotUpdate` and `@file:When` propagate relevant constraints to declarations or control inclusion of the file.
+- File attributes precede imports and declarations. `@file:NoGc`, `@file:Bare`, `@file:Unsafe`, `@file:Suppress`, `@file:HotUpdate` and `@file:When` propagate relevant constraints to declarations or control inclusion of the file.
 - Arguments may be positional or named and must be compile-time constants (`SEM046` undefined, `SEM047` invalid argument, `SEM068` invalid target, `SEM069` duplicate).
 - Annotating a `struct` with `@Attribute` defines a custom attribute (`Attribute` is a built-in `struct` with optional fields `targets: Slice[AttrTarget] = [.All]` and `allowMultiple: Bool = false`, e.g., `@Attribute(targets: [.Func])`). Custom attribute fields must be compile-time constant scalars, `String`, fieldless `enum`, or slices thereof (`SEM045`); field defaults distinguish optional fields.
 - `AttrTarget` variants: `All`, `Struct`, `Enum`, `Trait`, `Def`, `Func`, `Method`, `Field`, `Const`, `GlobalVar`, `TypeAlias`, `Param`.
@@ -853,10 +853,10 @@ The table covers compiler attributes and the `serde` and `audit` attributes that
 | `@Test` | `Func` | No | Marks a test function (`()` or `^testing.Test`) |
 | `@Bench` | `Func` | No | Marks a benchmark function (`()` or `^testing.Bench`) |
 | `@Fuzz` | `Func` | No | Marks a fuzz target function (`^testing.Fuzz`; `lin test` replays seeds by default, `lin fuzz` runs coverage-guided fuzzing) |
-| `@NoGC` | `Func`, `Method` (and `@file:`) | No | Forbids GC heap allocation |
-| `@Bare` | `Func`, `Method` (and `@file:`) | No | Runtime-free mode; implies `@NoGC` |
+| `@NoGc` | `Func`, `Method` (and `@file:`) | No | Forbids GC heap allocation (legacy `@NoGC` / `@file:NoGC` retained as deprecated alias emitting `WARN008`, auto-migrated via `lin fix`, removed in `0.24`) |
+| `@Bare` | `Func`, `Method` (and `@file:`) | No | Runtime-free mode; implies `@NoGc` |
 | `@Unsafe` | `Func`, `Method` (and `@file:`) | No | Body defaults to `unsafe` context |
-| `@PanicHandler` | `Func` | No | Single global uncaught-panic handler (`()` or `(String)` -> `Unit`); implies `@NoGC` |
+| `@PanicHandler` | `Func` | No | Single global uncaught-panic handler (`()` or `(String)` -> `Unit`); implies `@NoGc` |
 | `@NoReturn` | `Func`, `Method` | No | Never returns (`Unit` `SEM053`, all paths diverge `SEM054`) |
 | `@Inline(enable: Bool = true)` | `Func`, `Method` | No | Inlining hint/suppression |
 | `@Cold` | `Func`, `Method` | No | Cold-path hint (suppresses inlining by default, symmetric to `@Inline`) |
@@ -865,10 +865,10 @@ The table covers compiler attributes and the `serde` and `audit` attributes that
 | `@Weak` | `Func`, `Method`, `GlobalVar` | No | Weak symbol (emits `STB_WEAK` in bare-metal ELF32/ELF64 `.symtab`, ELF64 `.dynsym`, and `.a` archives; metadata-only on PE/Mach-O/WASM/JS) |
 | `@Deprecated(message: String = "", replace: String = "", since: String = "", errorSince: String = "", level: DeprecationLevel = .Warning)` | `Struct`, `Enum`, `Trait`, `Func`, `Method`, `Field`, `Const`, `GlobalVar`, `TypeAlias` | No | Marks deprecated: emits `WARN003` (with migration `help` from `replace`), or escalates to compile error `SEM079` when `level: .Error` or declaring package/stdlib version reaches `errorSince` (SemVer validated) |
 | `@Export(symbol: String = "", abi: String = "")` | `Func`, `Method`, `GlobalVar` | No | Exports a C ABI symbol with optional `"c"` / `"win64"` / `"sysv64"` calling convention (`SEM060` / `SEM044` / `SEM065`) |
-| `@Extern(symbol: String = "", lib: String = "", abi: String = "", blocking: Bool = false)` | `Func`, `Method`, `GlobalVar` | No | Declares external C symbol, library, optional calling convention, and optional blocking flag (`blocking: true` on non-variadic default-ABI functions/methods with ≤6 params only); implies `@NoGC` and caller `unsafe` |
+| `@Extern(symbol: String = "", lib: String = "", abi: String = "", blocking: Bool = false)` | `Func`, `Method`, `GlobalVar` | No | Declares external C symbol, library, optional calling convention, and optional blocking flag (`blocking: true` on non-variadic default-ABI functions/methods with ≤6 params only); implies `@NoGc` and caller `unsafe` |
 | `@ThreadLocal` | `GlobalVar` | No | Module-level `unsafe var` only (`SEM046`) |
-| `@Interrupt(vector: String = "")` | `Func` | No | Bare-metal interrupt handler (`() -> Unit`); implies `@NoGC` (`SEM066`) |
-| `@Naked` | `Func`, `Method` | No | Naked function (implies `@NoGC` and `@Unsafe`, zero prologue/epilogue/implicit `ret`, single `asm { ... }` body only `SEM066`, composable with `@Section`) |
+| `@Interrupt(vector: String = "")` | `Func` | No | Bare-metal interrupt handler (`() -> Unit`); implies `@NoGc` (`SEM066`) |
+| `@Naked` | `Func`, `Method` | No | Naked function (implies `@NoGc` and `@Unsafe`, zero prologue/epilogue/implicit `ret`, single `asm { ... }` body only `SEM066`, composable with `@Section`) |
 | `@Align(bytes: I64)` | `Struct`, `GlobalVar` | No | Explicit alignment in bytes (positive power of 2, `SEM065`) |
 | `@Section(name: String)` | `Func`, `GlobalVar` | No | Output section name (must start with `.`, `SEM065`) |
 | `@Used` | `Func`, `Method`, `GlobalVar` | No | Prevents DCE pruning of unreferenced symbols |
@@ -876,8 +876,8 @@ The table covers compiler attributes and the `serde` and `audit` attributes that
 | `@Union` | `Struct` | No | Untagged union (forbids GC pointers `SEM042`, reading fields requires `unsafe` `SEM040`) |
 | `@Embed(path: String, optional: Bool = false)` | `Const` | No | Compile-time asset embedding (`SEM065`) |
 | `@BuildParam(name: String)` | `Const` | No | Compile-time build parameter injection (`CLI -P/--param` > `lin.toml [params]` > code default; omit `=` to mark required, `SEM065`) |
-| `@Suppress(codes: Slice[String])` | `Struct`, `Enum`, `Trait`, `Def`, `Func`, `Method`, `Const`, `GlobalVar`, `TypeAlias` (and `@file:`) | **Yes** | Locally suppresses the listed warning diagnostic codes (only warning-severity codes such as `WARN001`–`WARN006` and `AUD005`; error or unknown codes report `SEM047`) |
-| `@GlobalAllocator` | `GlobalVar` | No | Designates the global unmanaged allocator (type must implement `core.alloc.Allocator` with `@NoGC` methods; at most one per program, `SEM064`; overrides the `@Weak` default hooks at link time) |
+| `@Suppress(codes: Slice[String])` | `Struct`, `Enum`, `Trait`, `Def`, `Func`, `Method`, `Const`, `GlobalVar`, `TypeAlias` (and `@file:`) | **Yes** | Locally suppresses the listed warning diagnostic codes (only warning-severity codes such as `WARN001`–`WARN009` and `AUD005`; error or unknown codes report `SEM047`) |
+| `@GlobalAllocator` | `GlobalVar` | No | Designates the global unmanaged allocator (type must implement `core.alloc.Allocator` with `@NoGc` methods; at most one per program, `SEM064`; overrides the `@Weak` default hooks at link time) |
 | `@When(cond: Bool)` | `Struct`, `Enum`, `Trait`, `Def`, `Func`, `Method`, `Const`, `GlobalVar`, `TypeAlias` (and `@file:`) | **Yes** | Conditional compilation pruning |
 | `@ReprC` | `Struct`, `Enum` | No | C ABI compatible layout (`SEM042`) |
 | `@Intrinsic` | `Struct`, `Enum`, `Func`, `Method` | No | Compiler intrinsic; restricted to `core`/`std` (`SEM078`) |
@@ -904,7 +904,7 @@ The table covers compiler attributes and the `serde` and `audit` attributes that
 | `BuildTarget.IS_TEST` | `Bool` | `true` in `.Test`, `.Bench` and `.Fuzz` modes, `false` in `.Normal` |
 | `BuildTarget.IS_BARE` | `Bool` | Whether the target is in `bare` runtime-free / bare-metal mode (`--bare` / `*-none` / `*-uefi`) |
 | `BuildTarget.POINTER_WIDTH` | `I64` | Target pointer width (`32` or `64`) |
-| `BuildTarget.HAS_GC` | `Bool` | Compatibility alias for `!BuildTarget.IS_BARE` (whether the GC runtime is available) |
+| `BuildTarget.HAS_GC` | `Bool` | Deprecated alias for `!BuildTarget.IS_BARE` (emits `WARN009`, auto-migrated via `lin fix`, removed in `0.24`) |
 | `BuildTarget.HAS_FS` | `Bool` | Capability bit: filesystem available |
 | `BuildTarget.HAS_PROCESS` | `Bool` | Capability bit: process / environment available |
 | `BuildTarget.HAS_NET` | `Bool` | Capability bit: network sockets available |
@@ -944,7 +944,7 @@ Code generation runs as standalone pure-Lin subprocesses registered under `[[gen
 
 | Mechanism | Subject | When it applies |
 |---|---|---|
-| Types, visibility, `@NoGC` and `unsafe` | Program in the selected compilation context | Ordinary semantic checking |
+| Types, visibility, `@NoGc` and `unsafe` | Program in the selected compilation context | Ordinary semantic checking |
 | `@Test`, `@Bench`, `@Fuzz` | Marked test, benchmark and fuzz entry points | Mode-specific discovery and execution. An ordinary program does not run the test driver |
 | `lin lint` | Suspicious expressions, branches, unhandled results and redundant constructs | Produces `LINT` diagnostics in Appendix B.4 |
 | `core.audit` | Unsafe boundaries and reachable allocations and blocking calls | Checked by `lin audit` without changing function types |
@@ -960,7 +960,7 @@ Code generation runs as standalone pure-Lin subprocesses registered under `[[gen
 
 - An ordinary executable built from a file or package starts at `pub fun Main() -> I64` or `pub fun Main()`. The former supplies its result to the host as the exit status. The latter returns status zero on normal completion. Libraries, exported modules and test drivers have their own entry rules.
 - In `bare` mode, `Main` runs as a plain synchronous function rather than a coroutine `Task`.
-- **Custom `_start` and UEFI `efi_main` entry (`bare` mode only)**: Under `bare = true` / `--bare` / `*-none` / `*-uefi` targets, user code may take over the program entry point with `@Export("_start")` (typically combined with `@Naked`, or as a regular `@NoGC` function); on `*-uefi` targets (`x86_64-uefi`, `aarch64-uefi`, `riscv64-uefi`, `loongarch64-uefi`), user code may also define `@Export("efi_main") pub fun EfiMain(imageHandle: *CVoid, systemTable: *CVoid) -> USize` directly as the PE32+ EFI Application `AddressOfEntryPoint`. Defining `Main()` is then optional (defining both remains valid). Native and bare-metal backends skip emitting the built-in `_start` / `Reset_Handler` bootstrap stub and point the artifact entry (`e_entry` / `AddressOfEntryPoint` / `LC_MAIN` / Cortex-M Reset Vector with Thumb bit `| 1`) directly to the user entry. Defining `@Export("_start")` outside `bare` mode is rejected at semantic analysis with `SEM060`.
+- **Custom `_start` and UEFI `efi_main` entry (`bare` mode only)**: Under `bare = true` / `--bare` / `*-none` / `*-uefi` targets, user code may take over the program entry point with `@Export("_start")` (typically combined with `@Naked`, or as a regular `@NoGc` function); on `*-uefi` targets (`x86_64-uefi`, `aarch64-uefi`, `riscv64-uefi`, `loongarch64-uefi`), user code may also define `@Export("efi_main") pub fun EfiMain(imageHandle: *CVoid, systemTable: *CVoid) -> USize` directly as the PE32+ EFI Application `AddressOfEntryPoint`. Defining `Main()` is then optional (defining both remains valid). Native and bare-metal backends skip emitting the built-in `_start` / `Reset_Handler` bootstrap stub and point the artifact entry (`e_entry` / `AddressOfEntryPoint` / `LC_MAIN` / Cortex-M Reset Vector with Thumb bit `| 1`) directly to the user entry. Defining `@Export("_start")` outside `bare` mode is rejected at semantic analysis with `SEM060`.
 - On normal return, all pending `defer`s execute. An uncaught `panic` invokes the global `@PanicHandler` if registered (not invoked when caught by `recover`); `bare` mode defaults to a hardware trap (`ud2` / `brk #0` / `unreachable` / `ebreak`).
 
 ### 12.2 Integer Overflow, Division by Zero, and Bounds
@@ -992,7 +992,7 @@ This section defines library behavior on which the language and tools depend. Fo
 ### 12.4 Target capabilities and execution environment
 
 - `BuildTarget.POINTER_WIDTH` determines the widths of `ISize` and `USize`. Check layouts against the target. The pointer width of a cross-compiler’s host does not determine the output layout.
-- `HAS_THREADS`, `HAS_FS`, `HAS_NET`, and `HAS_PROCESS` are independent compile-time capabilities (all `false` when `BuildTarget.IS_BARE == true`; `HAS_GC` is a compatibility alias for `!BuildTarget.IS_BARE`). A true flag does not grant access to a particular path, socket or process. Calls can still fail.
+- `HAS_THREADS`, `HAS_FS`, `HAS_NET`, and `HAS_PROCESS` are independent compile-time capabilities (all `false` when `BuildTarget.IS_BARE == true`; `HAS_GC` is a deprecated alias for `!BuildTarget.IS_BARE` emitting `WARN009`). A true flag does not grant access to a particular path, socket or process. Calls can still fail.
 - Native managed targets expose GC statistics through `std.runtime`. Scheduler services depend on thread support. Managed WASM and JS targets support GC without implying that `spawn` or `select` is available.
 - Foreign callers of exported symbols must follow the target ABI. JS modules, WASM modules and native shared libraries have separate loading protocols. Callers and callees passing linear memory offsets as integers must agree on valid ranges and lifetimes.
 
@@ -1211,7 +1211,7 @@ All compiler diagnostics use pure English messages with layered diagnostic codes
 | `SEM031` | Visibility violation (private or cross-package `internal`, cross-package `pub import`, or privilege escalation via `alias`/`pub import`) |
 | `SEM032` | Selective import or re-export symbol does not exist in target module, or invalid alias target (member path, or type parameters / partial specialization on function/const) |
 | `SEM040` | Missing `unsafe` boundary or `fixed` scope (including `&` bypassing `fixed` on managed heap objects) |
-| `SEM041` | `@NoGC` violation |
+| `SEM041` | `@NoGc` violation |
 | `SEM042` | `@ReprC` or `@Union` violation |
 | `SEM043` | Non-FFI-safe type in `@Extern`, `@Export`, or C varargs (including `F16` / `I128` / `U128`) |
 | `SEM044` | Non-literal `CStr`, invalid `asm` operand/placeholder/clobber/option, or unknown `@Extern`/`@Export` `abi` |
@@ -1262,6 +1262,8 @@ All compiler diagnostics use pure English messages with layered diagnostic codes
 | `WARN005` | Never-mutated `var` local variable (auto-fixable to `let` via `lin fix`) |
 | `WARN006` | Build parameter passed via `-P`/`--param` not referenced by any `@BuildParam` or `BuildTarget.Param*` |
 | `WARN007` | Deprecated `type` alias keyword; use `alias` instead (auto-fixable via `lin fix`) |
+| `WARN008` | Deprecated `@NoGC` / `@file:NoGC` attribute spelling; use `@NoGc` / `@file:NoGc` instead (auto-fixable via `lin fix`) |
+| `WARN009` | Deprecated `BuildTarget.HAS_GC` constant; use `!BuildTarget.IS_BARE` / `BuildTarget.IS_BARE` instead (auto-fixable via `lin fix`) |
 | `PKG001` | Dependency error in `lin.toml` |
 | `PKG002` | Invalid Git dependency |
 | `PKG003` | Cannot checkout dependency version/ref |

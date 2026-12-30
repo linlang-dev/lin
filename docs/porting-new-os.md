@@ -8,7 +8,7 @@
 
 Lin 标准库（`std/`）全部能力裁剪严格绑定 **`BuildTarget.HAS_*` 能力位**（而非硬编码 OS 枚举），严守「**绝不提供虚假运行时桩**」铁律：未声明的能力一律在编译期由 `SEM065` 拦截，已声明的能力自动解锁对应 `std` 模块。
 
-| 目标类型 | 示例 Target | `HAS_GC` | `HAS_THREADS` | `HAS_FS` | `HAS_PROCESS` | `HAS_NET` | TLS 模型 | 典型产物 |
+| 目标类型 | 示例 Target | `!IS_BARE`（GC） | `HAS_THREADS` | `HAS_FS` | `HAS_PROCESS` | `HAS_NET` | TLS 模型 | 典型产物 |
 |---|---|---:|---:|---:|---:|---:|---|---|
 | 裸机 / UEFI | `x86_64-none` / `aarch64-uefi` | `false` | `false` | `false` | `false` | `false` | 无 | 静态 `.elf` / `.efi` |
 | 浏览器 / JS | `wasm32-none` / `js` | `true`（单线程） | `false` | `false` | `false` | `false` | 全局静态 | `.wasm` / `.mjs` |
@@ -16,7 +16,7 @@ Lin 标准库（`std/`）全部能力裁剪严格绑定 **`BuildTarget.HAS_*` �
 | 自研 OS（Tier 0 / 可选 4 域 Tier 1） | `x86_64-custom` / `aarch64-custom` | `true`（默认单线程；`-P pal_threads=true` 解锁并发 GC） | 默认 `false`（`-P pal_threads=true`） | 默认 `false`（`-P pal_fs=true`） | 默认 `false`（`-P pal_process=true`） | 默认 `false`（`-P pal_net=true`） | 非 `PT_TLS`（全局静态 / `lin_pal_tls_*`） | `--static` `.a` + `lin_pal.h` |
 | 宿主原生 OS | `linux` / `macos` / `windows` / `freebsd` / `android` / `ohos` / `ios` | `true`（多线程 STW） | `true` | `true` | `true` | `true` | `PT_TLS` / OS TLS | 可执行文件 / `.so` / `.a` |
 
-只要目标点亮 `HAS_GC = true`（即便 `HAS_THREADS/FS/NET/PROCESS` 全为 `false`），即可**零改动复用**全部 `core.*` 以及全部纯 GC 标准库：`std.alloc`、`std.bytes`、`std.strings`、`std.json`、`std.serde`、`std.crypto`、`std.encoding`、`std.hash`、`std.io`、`std.path`、`std.testing`。
+只要目标满足 `!BuildTarget.IS_BARE`（即具备托管运行时，即便 `HAS_THREADS/FS/NET/PROCESS` 全为 `false`），即可**零改动复用**全部 `core.*` 以及全部纯 GC 标准库：`std.alloc`、`std.bytes`、`std.strings`、`std.json`、`std.serde`、`std.crypto`、`std.encoding`、`std.hash`、`std.io`、`std.path`、`std.testing`。
 
 ---
 
