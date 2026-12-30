@@ -13,8 +13,6 @@ bootstrap_sha_linux_la64 := "f5b45fd61713c20e229db24dcb843c525455a1f0e60e6b1adc5
 bootstrap_sha_macos_arm64 := "55b10fb6f05b371ab2402b7ba74abff8827f455887d61933f7dc5ee1f4345f87"
 
 lin := if os() == "windows" { "./.lin/bin/lin.exe" } else { "./.lin/bin/lin" }
-export TMP := join(justfile_directory(), ".lin", "tmp")
-export TEMP := join(justfile_directory(), ".lin", "tmp")
 export LIN_TOOLCHAIN := "local"
 
 default:
@@ -82,13 +80,27 @@ hygiene:
 
 [windows]
 _ensure-bin:
-    @New-Item -ItemType Directory -Force -Path .lin\tmp | Out-Null; \
-    if (-not (Test-Path .lin\bin\lin.exe)) { just build; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
+    @if (-not (Test-Path .lin\bin\lin.exe)) { just build; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
 
 [unix]
 _ensure-bin:
-    @mkdir -p .lin/tmp
     @[ -x ./.lin/bin/lin ] || just build
+
+# 清理历史残留的工作区临时目录 .lin/tmp（Windows 自动清除只读属性，如嵌套 .git 对象）
+[windows]
+clean-tmp:
+    $ErrorActionPreference = 'Stop'; \
+    if (Test-Path .lin\tmp) { \
+        Get-ChildItem -Path .lin\tmp -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object { \
+            if ($_.Attributes -band [IO.FileAttributes]::ReadOnly) { $_.Attributes = $_.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly) } \
+        }; \
+        Remove-Item -Recurse -Force .lin\tmp \
+    }
+
+[unix]
+clean-tmp:
+    chmod -R u+w .lin/tmp 2>/dev/null || true
+    rm -rf .lin/tmp
 
 # 获取并校验用于冷启动的官方 stage0 原生编译器（缓存于 .lin/bootstrap/，支持 LIN_STAGE0 离线覆盖）
 [windows]
@@ -152,14 +164,14 @@ stage0:
 # 使用 stage0 原生编译器零外部工具链构建当前最新的纯 Lin 编译器
 [windows]
 build: stage0
-    New-Item -ItemType Directory -Force -Path .lin\tmp, .lin\bin | Out-Null; \
+    New-Item -ItemType Directory -Force -Path .lin\bin | Out-Null; \
     Get-ChildItem -Path .lin\bin -Filter 'lin.exe.old*' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue; \
     if (Test-Path .lin\bin\lin.exe) { $old = if (Test-Path .lin\bin\lin.exe.old) { ".lin\bin\lin.exe.old.$((Get-Date).Ticks)" } else { '.lin\bin\lin.exe.old' }; Move-Item .lin\bin\lin.exe $old -Force -ErrorAction SilentlyContinue }; \
     & ".lin\bootstrap\{{bootstrap_ver}}\lin.exe" build compiler -o .lin/bin/lin.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 [unix]
 build: stage0
-    mkdir -p .lin/tmp .lin/bin
+    mkdir -p .lin/bin
     ./.lin/bootstrap/{{bootstrap_ver}}/lin build compiler -o .lin/bin/lin
 
 # 运行测试（默认复用已构建的 .lin/bin/lin 并透传参数，如 `just test std`；改动 compiler 后执行 `just build test`）
@@ -226,7 +238,7 @@ docs: _ensure-bin
 # 自举不动点校验（零外部 gcc/linker）：stage1 == stage2 且通过 lin test
 [windows]
 bootstrap: build
-    $ErrorActionPreference = 'Stop'; New-Item -ItemType Directory -Force -Path .lin\tmp, .lin\bin | Out-Null; \
+    $ErrorActionPreference = 'Stop'; New-Item -ItemType Directory -Force -Path .lin\bin | Out-Null; \
     if (-not $env:LIN_VERIFY_IR) { $env:LIN_VERIFY_IR = '1' }; \
     & .\.lin\bin\lin.exe build compiler --no-cache -o .lin/bin/lin-stage1.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
     & .\.lin\bin\lin-stage1.exe build compiler --no-cache -o .lin/bin/lin-stage2.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
@@ -267,6 +279,7 @@ bump-stage0 mode="publish" tag="auto": bootstrap
     $shortSha = (git rev-parse --short HEAD).Trim(); \
     $fullSha = (git rev-parse HEAD).Trim(); \
     $tag = '{{tag}}'; if (-not $tag -or $tag -eq 'auto') { $tag = "stage0-$(Get-Date -Format 'yyyyMMdd')-$shortSha" }; \
+    New-Item -ItemType Directory -Force -Path .lin\tmp | Out-Null; \
     $stageRoot = (Resolve-Path .lin\tmp).Path + "\stage0_bump_$tag"; \
     if (Test-Path $stageRoot) { Remove-Item -Recurse -Force $stageRoot }; \
     New-Item -ItemType Directory -Force -Path "$stageRoot\dist" | Out-Null; \
