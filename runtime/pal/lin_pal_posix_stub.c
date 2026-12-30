@@ -1,5 +1,5 @@
 /*
- * Reference POSIX implementation of Lin's 12-symbol Tier 0 PAL contract (`lin_pal.h`),
+ * Reference POSIX implementation of Lin's 10-symbol Tier 0 PAL contract (`lin_pal.h`),
  * plus opt-in Tier 1 Filesystem PAL hooks (`-DLIN_PAL_ENABLE_FS`, 8 additional symbols).
  * Intended as a starting template for custom / new OS porters.
  */
@@ -55,12 +55,16 @@ void lin_pal_free_pages(void* ptr, size_t bytes) {
 	}
 }
 
-int64_t lin_pal_write_stdout(const uint8_t* data, size_t len) {
-	return (int64_t)write(STDOUT_FILENO, data, len);
-}
-
-int64_t lin_pal_write_stderr(const uint8_t* data, size_t len) {
-	return (int64_t)write(STDERR_FILENO, data, len);
+int64_t lin_pal_write(int32_t stream, const uint8_t* data, size_t len) {
+	int fd;
+	if (stream == LIN_PAL_STDOUT) {
+		fd = STDOUT_FILENO;
+	} else if (stream == LIN_PAL_STDERR) {
+		fd = STDERR_FILENO;
+	} else {
+		return LIN_PAL_ERR_INVALID;
+	}
+	return (int64_t)write(fd, data, len);
 }
 
 void lin_pal_exit(int32_t code) {
@@ -71,17 +75,17 @@ void lin_pal_abort(void) {
 	abort();
 }
 
-int64_t lin_pal_monotonic_ns(void) {
-	struct timespec ts;
-	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+int64_t lin_pal_clock_ns(int32_t kind) {
+	clockid_t clk;
+	if (kind == LIN_PAL_CLOCK_MONOTONIC) {
+		clk = CLOCK_MONOTONIC;
+	} else if (kind == LIN_PAL_CLOCK_WALL) {
+		clk = CLOCK_REALTIME;
+	} else {
 		return 0;
 	}
-	return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
-}
-
-int64_t lin_pal_wall_ns(void) {
 	struct timespec ts;
-	if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+	if (clock_gettime(clk, &ts) != 0) {
 		return 0;
 	}
 	return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;

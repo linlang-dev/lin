@@ -20,24 +20,22 @@ Lin 标准库（`std/`）全部能力裁剪严格绑定 **`BuildTarget.HAS_*` �
 
 ---
 
-## 2. Tier 0 最小自举 PAL 契约（12 个 C ABI 原语）
+## 2. Tier 0 最小自举 PAL 契约（10 个 C ABI 原语：8 必选 + 2 可选）
 
-权威契约定义在 [`runtime/pal/pal_contract.lin`](../runtime/pal/pal_contract.lin)，配套独立 C 头文件为 [`runtime/pal/lin_pal.h`](../runtime/pal/lin_pal.h)（零 POSIX 头文件依赖，仅依赖 `<stddef.h>` / `<stdint.h>`），参考实现见 [`runtime/pal/lin_pal_posix_stub.c`](../runtime/pal/lin_pal_posix_stub.c)（~65 行 POSIX 模板）。
+权威契约定义在 [`runtime/pal/pal_contract.lin`](../runtime/pal/pal_contract.lin)，配套独立 C 头文件为 [`runtime/pal/lin_pal.h`](../runtime/pal/lin_pal.h)（零 POSIX 头文件依赖，仅依赖 `<stddef.h>` / `<stdint.h>`），参考实现见 [`runtime/pal/lin_pal_posix_stub.c`](../runtime/pal/lin_pal_posix_stub.c)（POSIX 模板）。
 
 | # | C ABI 符号 | 级别 | 单线程 GC 必需 | C 签名与契约语义 |
 |---:|---|---|:---:|---|
 | 1 | `lin_pal_alloc_pages` | 必需 | 是 | `void* lin_pal_alloc_pages(size_t bytes, size_t align)` — 分配按 `align`（2 的幂，≥ 页大小）对齐且清零的虚拟内存；OOM 返回 `NULL` |
 | 2 | `lin_pal_free_pages` | 必需 | 是 | `void lin_pal_free_pages(void* ptr, size_t bytes)` — 释放由 `lin_pal_alloc_pages` 分配的内存 |
-| 3 | `lin_pal_write_stdout` | 必需 | 是 | `int64_t lin_pal_write_stdout(const uint8_t* data, size_t len)` — 写 UTF-8 字节到标准输出；返回已写字节数或负错误码 |
-| 4 | `lin_pal_write_stderr` | 必需 | 是 | `int64_t lin_pal_write_stderr(const uint8_t* data, size_t len)` — 写诊断 / panic 输出到标准错误 |
-| 5 | `lin_pal_exit` | 必需 | 是 | `void lin_pal_exit(int32_t code)` — 以状态码 `code` 正常退出进程（不返回） |
-| 6 | `lin_pal_abort` | 必需 | 是 | `void lin_pal_abort(void)` — 不可恢复 panic / OOM 时立即中止（不返回） |
-| 7 | `lin_pal_monotonic_ns` | 必需 | 是 | `int64_t lin_pal_monotonic_ns(void)` — 单调递增纳秒时钟（供计时与 GC 节奏控制） |
-| 8 | `lin_pal_wall_ns` | 必需 | 是 | `int64_t lin_pal_wall_ns(void)` — Unix 纪元纳秒时间戳（自 `1970-01-01T00:00:00Z`） |
-| 9 | `lin_pal_random_bytes` | 必需 | 是 | `int32_t lin_pal_random_bytes(uint8_t* dst, size_t len)` — 填充密码学安全随机字节（Map 哈希种子、`std.rand`、`std.crypto`）；成功返回 `0` |
-| 10 | `lin_pal_stack_bounds` | 必需 | 否（可返回 0） | `int32_t lin_pal_stack_bounds(uintptr_t* out_low, uintptr_t* out_high)` — 查询当前线程栈边界 `[low, high)`；单线程 GC 可将两输出置 0 并返回 `0` |
-| 11 | `lin_pal_yield` | 可选 | 否 | `void lin_pal_yield(void)` — 协作让出 CPU 提示（单核/单线程可空实现） |
-| 12 | `lin_pal_sleep_ns` | 可选 | 否 | `void lin_pal_sleep_ns(int64_t ns)` — 休眠 `ns` 纳秒（无定时器需求时可空实现） |
+| 3 | `lin_pal_write` | 必需 | 是 | `int64_t lin_pal_write(int32_t stream, const uint8_t* data, size_t len)` — 写 UTF-8 字节到 `stream`（`LIN_PAL_STDOUT=1` / `LIN_PAL_STDERR=2`）；返回已写字节数或负错误码 |
+| 4 | `lin_pal_exit` | 必需 | 是 | `void lin_pal_exit(int32_t code)` — 以状态码 `code` 正常退出进程（不返回） |
+| 5 | `lin_pal_abort` | 必需 | 是 | `void lin_pal_abort(void)` — 不可恢复 panic / OOM 时立即中止（不返回） |
+| 6 | `lin_pal_clock_ns` | 必需 | 是 | `int64_t lin_pal_clock_ns(int32_t kind)` — 读取纳秒时钟（`LIN_PAL_CLOCK_MONOTONIC=0` 单调时钟 / `LIN_PAL_CLOCK_WALL=1` Unix 纪元时钟） |
+| 7 | `lin_pal_random_bytes` | 必需 | 是 | `int32_t lin_pal_random_bytes(uint8_t* dst, size_t len)` — 填充密码学安全随机字节（Map 哈希种子、`std.rand`、`std.crypto`）；成功返回 `0` |
+| 8 | `lin_pal_stack_bounds` | 必需 | 否（可返回 0） | `int32_t lin_pal_stack_bounds(uintptr_t* out_low, uintptr_t* out_high)` — 查询当前线程栈边界 `[low, high)`；单线程 GC 可将两输出置 0 并返回 `0` |
+| 9 | `lin_pal_yield` | 可选 | 否 | `void lin_pal_yield(void)` — 协作让出 CPU 提示（单核/单线程可空实现） |
+| 10 | `lin_pal_sleep_ns` | 可选 | 否 | `void lin_pal_sleep_ns(int64_t ns)` — 休眠 `ns` 纳秒（无定时器需求时可空实现） |
 
 ---
 
@@ -55,7 +53,7 @@ Tier 1 原语仅在目标声明对应 `BuildTarget.HAS_*` 能力位时启用：
 
 ### 3.1 `*-custom` 可选 Tier 1 文件系统 PAL 契约（8 个 C ABI 符号，按需启用）
 
-默认情况下，`x86_64-custom` 与 `aarch64-custom` 严格保持 `BuildTarget.HAS_FS == false` 与 **12 符号 Tier 0 纯内存契约**，不引入任何文件系统符号。若自研 OS 希望解锁 `std.fs`（例如原生运行/自举 `lin` 编译器），可通过 `-P pal_fs=true`（或在 `lin.toml` 的 `[params]` 中配置 `pal_fs = "true"`）按需启用 `BuildTarget.HAS_FS == true`，并在宿主侧额外实现 [`runtime/pal/lin_pal.h`](../runtime/pal/lin_pal.h) 中声明的以下 8 个 `lin_pal_fs_*` 原语（`std/fs/fs_custom.lin` 仅绑定此 8 符号，未覆盖的 `Seek`/`Sync`/`Rename`/`ReadLink` 诚实返回 `IoErrorKind.Unsupported`，零虚假桩）：
+默认情况下，`x86_64-custom` 与 `aarch64-custom` 严格保持 `BuildTarget.HAS_FS == false` 与 **10 符号 Tier 0 纯内存契约**，不引入任何文件系统符号。若自研 OS 希望解锁 `std.fs`（例如原生运行/自举 `lin` 编译器），可通过 `-P pal_fs=true`（或在 `lin.toml` 的 `[params]` 中配置 `pal_fs = "true"`）按需启用 `BuildTarget.HAS_FS == true`，并在宿主侧额外实现 [`runtime/pal/lin_pal.h`](../runtime/pal/lin_pal.h) 中声明的以下 8 个 `lin_pal_fs_*` 原语（`std/fs/fs_custom.lin` 仅绑定此 8 符号，未覆盖的 `Seek`/`Sync`/`Rename`/`ReadLink` 诚实返回 `IoErrorKind.Unsupported`，零虚假桩）：
 
 | # | C ABI 符号 | C 签名与契约语义 |
 |---:|---|---|
@@ -159,15 +157,15 @@ lin check --target wasm32-none core/cpu compiler/target runtime/pal
 
 ## 5. 自研 / 非 POSIX OS 接入示例（静态库 + `lin_pal.h`）
 
-自研操作系统通常不具备完整 POSIX/glibc 与标准动态链接器。推荐集成形态为**静态库（`--static` `.a`）+ 外部 C 实现 12 个 Tier 0 `lin_pal_*` 符号**（`--target x86_64-custom` / `aarch64-custom` 内置单线程 GC 与非 `PT_TLS` 降级，免改编译器）；如需启用 `std.fs`，额外传 `-P pal_fs=true` 并实现 8 个 `lin_pal_fs_*` 钩子：
+自研操作系统通常不具备完整 POSIX/glibc 与标准动态链接器。推荐集成形态为**静态库（`--static` `.a`）+ 外部 C 实现 10 个 Tier 0 `lin_pal_*` 符号**（`--target x86_64-custom` / `aarch64-custom` 内置单线程 GC 与非 `PT_TLS` 降级，免改编译器）；如需启用 `std.fs`，额外传 `-P pal_fs=true` 并实现 8 个 `lin_pal_fs_*` 钩子：
 
 ```sh
-# 1a. Tier 0 纯内存静态库（默认：严格 12 个 lin_pal_* 符号）
+# 1a. Tier 0 纯内存静态库（默认：严格 10 个 lin_pal_* 符号）
 lin build --target x86_64-custom --static app/ -o libapp.a
-nm -u libapp.a | grep -vE 'lin_pal_(alloc_pages|free_pages|write_stdout|write_stderr|exit|abort|monotonic_ns|wall_ns|random_bytes|stack_bounds|yield|sleep_ns)$'
+nm -u libapp.a | grep -vE 'lin_pal_(alloc_pages|free_pages|write|exit|abort|clock_ns|random_bytes|stack_bounds|yield|sleep_ns)$'
 cc -std=c11 -Wall -Wextra -Werror -Iruntime/pal os_entry.c runtime/pal/lin_pal_posix_stub.c libapp.a -o my_os_app
 
-# 1b. 按需启用 Tier 1 FS（-P pal_fs=true：12 Tier 0 + 8 Tier 1 FS = 20 个 lin_pal_* 符号）
+# 1b. 按需启用 Tier 1 FS（-P pal_fs=true：10 Tier 0 + 8 Tier 1 FS = 18 个 lin_pal_* 符号）
 lin build --target x86_64-custom --static -P pal_fs=true fs_app/ -o libfs_app.a
 cc -std=c11 -Wall -Wextra -Werror -DLIN_PAL_ENABLE_FS -Iruntime/pal os_entry.c runtime/pal/lin_pal_posix_stub.c libfs_app.a -o my_os_fs_app
 ```
