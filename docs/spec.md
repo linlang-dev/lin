@@ -286,7 +286,7 @@ ImportItem  = ident [ "as" ident ] .
 
 命名按语法角色分层，不随 `pub` 改变大小写：
 
-- **类型、`trait`、`enum` 变体、函数与方法**：`PascalCase`（底层私有 `@Extern` C 符号桩除外）。
+- **类型、`trait`、`enum` 变体、函数与方法**：一律 `PascalCase`（外部平台或 C ABI 符号名统一写在 `@Extern("...")` 字符串参数中，Lin 侧函数标识符不得使用蛇形命名或下划线）。
 - **`struct` 字段、形参、局部变量、函数值绑定**：`camelCase`。
 - **常量 `const`**：`SCREAMING_SNAKE_CASE`。
 - **缩写词规则**：公共符号中的缩写词统一使用 `PascalCase`（如 `Fs`、`Os`、`Io`、`Ip`、`Url`、`Utf8`、`Ascii`、`Http`、`Tcp`、`Udp`、`Dns`、`Gc`、`Cpu`、`Crc`、`Sha`、`Fnv`、`Irq`、`Eof`、`Wasi`、`Ios`、`Ohos`）；仅 C ABI 标量前缀 `C*`（`CChar`、`CInt`、`CVoid`、`CFunc`、`CStr`）与编译器内建 `BuildTarget.*` / `TargetOS`（`.MacOS`、`.FreeBSD`）例外。

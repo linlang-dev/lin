@@ -286,7 +286,7 @@ Rebinding in the same block shadows the previous binding from the new binding on
 
 Casing follows syntactic role and does not change with `pub`:
 
-- **Types, `trait`s, `enum` variants, functions, and methods**: `PascalCase` (except private `@Extern` C symbol stubs).
+- **Types, `trait`s, `enum` variants, functions, and methods**: always `PascalCase` (external platform or C ABI symbol names belong in the `@Extern("...")` string argument; Lin-side function identifiers must use `PascalCase` without underscores).
 - **`struct` fields, parameters, local variables, and function-value bindings**: `camelCase`.
 - **Constants (`const`)**: `SCREAMING_SNAKE_CASE`.
 - **Acronyms and abbreviations**: Public identifiers use `PascalCase` for abbreviations (`Fs`, `Os`, `Io`, `Ip`, `Url`, `Utf8`, `Ascii`, `Http`, `Tcp`, `Udp`, `Dns`, `Gc`, `Cpu`, `Crc`, `Sha`, `Fnv`, `Irq`, `Eof`, `Wasi`, `Ios`, `Ohos`), except C ABI scalar prefixes `C*` (`CChar`, `CInt`, `CVoid`, `CFunc`, `CStr`) and compiler-builtin `BuildTarget.*` / `TargetOS` (`.MacOS`, `.FreeBSD`).
