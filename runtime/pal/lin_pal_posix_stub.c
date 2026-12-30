@@ -1,7 +1,8 @@
 /*
  * Reference POSIX implementation of Lin's 10-symbol Tier 0 PAL contract (`lin_pal.h`),
- * plus opt-in Tier 1 Filesystem PAL hooks (`-DLIN_PAL_ENABLE_FS`, 8 additional symbols)
- * and Tier 1 Process PAL hooks (`-DLIN_PAL_ENABLE_PROCESS`, 7 additional symbols).
+ * plus opt-in Tier 1 Filesystem PAL hooks (`-DLIN_PAL_ENABLE_FS`, 8 additional symbols),
+ * Tier 1 Process PAL hooks (`-DLIN_PAL_ENABLE_PROCESS`, 7 additional symbols), and
+ * Tier 1 Threads PAL hooks (`-DLIN_PAL_ENABLE_THREADS`, 7 additional symbols).
  * Intended as a starting template for custom / new OS porters.
  */
 #define _POSIX_C_SOURCE 200809L
@@ -14,7 +15,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#if defined(LIN_PAL_ENABLE_FS) || defined(LIN_PAL_ENABLE_PROCESS)
+#if defined(LIN_PAL_ENABLE_FS) || defined(LIN_PAL_ENABLE_PROCESS) || defined(LIN_PAL_ENABLE_THREADS)
 #include <errno.h>
 #include <string.h>
 #endif
@@ -28,6 +29,11 @@
 #include <signal.h>
 #include <sys/wait.h>
 extern char** environ;
+#endif
+
+#ifdef LIN_PAL_ENABLE_THREADS
+#include <limits.h>
+#include <pthread.h>
 #endif
 
 #ifndef MAP_ANON
@@ -143,7 +149,7 @@ void lin_pal_sleep_ns(int64_t ns) {
 	nanosleep(&req, NULL);
 }
 
-#if defined(LIN_PAL_ENABLE_FS) || defined(LIN_PAL_ENABLE_PROCESS)
+#if defined(LIN_PAL_ENABLE_FS) || defined(LIN_PAL_ENABLE_PROCESS) || defined(LIN_PAL_ENABLE_THREADS)
 
 static int32_t lin_pal_errno_to_err(int err) {
 	switch (err) {
@@ -196,6 +202,8 @@ static int32_t lin_pal_errno_to_err(int err) {
 	}
 }
 
+#if defined(LIN_PAL_ENABLE_FS) || defined(LIN_PAL_ENABLE_PROCESS)
+
 static const char* lin_pal_copy_cpath(
 	const uint8_t* path,
 	size_t path_len,
@@ -226,6 +234,8 @@ static const char* lin_pal_copy_cpath(
 }
 
 #endif /* LIN_PAL_ENABLE_FS || LIN_PAL_ENABLE_PROCESS */
+
+#endif /* LIN_PAL_ENABLE_FS || LIN_PAL_ENABLE_PROCESS || LIN_PAL_ENABLE_THREADS */
 
 #ifdef LIN_PAL_ENABLE_FS
 
@@ -638,13 +648,16 @@ int64_t lin_pal_proc_spawn(
 	if (pipe(exec_err_p) != 0 || lin_pal_set_cloexec(exec_err_p[0]) != 0 || lin_pal_set_cloexec(exec_err_p[1]) != 0) {
 		setup_err = errno;
 	}
-	if (setup_err == 0 && in_mode == LIN_PAL_STDIO_PIPED && pipe(in_p) != 0) {
+	if (setup_err == 0 && in_mode == LIN_PAL_STDIO_PIPED &&
+		(pipe(in_p) != 0 || lin_pal_set_cloexec(in_p[0]) != 0 || lin_pal_set_cloexec(in_p[1]) != 0)) {
 		setup_err = errno;
 	}
-	if (setup_err == 0 && out_mode == LIN_PAL_STDIO_PIPED && pipe(out_p) != 0) {
+	if (setup_err == 0 && out_mode == LIN_PAL_STDIO_PIPED &&
+		(pipe(out_p) != 0 || lin_pal_set_cloexec(out_p[0]) != 0 || lin_pal_set_cloexec(out_p[1]) != 0)) {
 		setup_err = errno;
 	}
-	if (setup_err == 0 && err_mode == LIN_PAL_STDIO_PIPED && pipe(err_p) != 0) {
+	if (setup_err == 0 && err_mode == LIN_PAL_STDIO_PIPED &&
+		(pipe(err_p) != 0 || lin_pal_set_cloexec(err_p[0]) != 0 || lin_pal_set_cloexec(err_p[1]) != 0)) {
 		setup_err = errno;
 	}
 	if (setup_err != 0) {
@@ -832,3 +845,315 @@ int32_t lin_pal_proc_kill(int64_t handle) {
 }
 
 #endif /* LIN_PAL_ENABLE_PROCESS */
+
+#ifdef LIN_PAL_ENABLE_THREADS
+
+/* --- Tier 1 Threads PAL POSIX Reference Implementation (7 symbols) --- */
+
+#define LIN_PAL_TLS_MAX_SLOTS 64u
+#define LIN_PAL_FUTEX_BUCKETS 64u
+
+typedef struct lin_pal_thread_rec {
+	int64_t id;
+	pthread_t pt;
+	struct lin_pal_thread_rec* next;
+} lin_pal_thread_rec;
+
+typedef struct lin_pal_thread_start {
+	void (*entry)(void*);
+	void* arg;
+} lin_pal_thread_start;
+
+static pthread_mutex_t g_lin_pal_thread_mu = PTHREAD_MUTEX_INITIALIZER;
+static lin_pal_thread_rec* g_lin_pal_thread_head = NULL;
+static int64_t g_lin_pal_next_thread_id = 1;
+
+static void* lin_pal_thread_trampoline(void* raw) {
+	lin_pal_thread_start st = *(lin_pal_thread_start*)raw;
+	free(raw);
+	st.entry(st.arg);
+	return NULL;
+}
+
+int64_t lin_pal_thread_spawn(void (*entry)(void*), void* arg, size_t stack_bytes) {
+	if (entry == NULL) {
+		return LIN_PAL_ERR_INVALID;
+	}
+	lin_pal_thread_start* st = (lin_pal_thread_start*)malloc(sizeof(lin_pal_thread_start));
+	lin_pal_thread_rec* rec = (lin_pal_thread_rec*)malloc(sizeof(lin_pal_thread_rec));
+	if (st == NULL || rec == NULL) {
+		free(st);
+		free(rec);
+		return LIN_PAL_ERR_OTHER;
+	}
+	st->entry = entry;
+	st->arg = arg;
+
+	pthread_attr_t attr;
+	int use_attr = 0;
+	if (stack_bytes > 0) {
+		if (pthread_attr_init(&attr) != 0) {
+			free(st);
+			free(rec);
+			return LIN_PAL_ERR_OTHER;
+		}
+		size_t sz = stack_bytes;
+		size_t min_sz = 65536u;
+#ifdef PTHREAD_STACK_MIN
+		if ((size_t)PTHREAD_STACK_MIN > min_sz) {
+			min_sz = (size_t)PTHREAD_STACK_MIN;
+		}
+#endif
+		if (sz < min_sz) {
+			sz = min_sz;
+		}
+		(void)pthread_attr_setstacksize(&attr, sz);
+		use_attr = 1;
+	}
+
+	pthread_t pt;
+	int rc = pthread_create(&pt, use_attr ? &attr : NULL, lin_pal_thread_trampoline, st);
+	if (use_attr) {
+		(void)pthread_attr_destroy(&attr);
+	}
+	if (rc != 0) {
+		free(st);
+		free(rec);
+		return (int64_t)lin_pal_errno_to_err(rc);
+	}
+
+	pthread_mutex_lock(&g_lin_pal_thread_mu);
+	int64_t id = g_lin_pal_next_thread_id++;
+	if (g_lin_pal_next_thread_id <= 0) {
+		g_lin_pal_next_thread_id = 1;
+	}
+	rec->id = id;
+	rec->pt = pt;
+	rec->next = g_lin_pal_thread_head;
+	g_lin_pal_thread_head = rec;
+	pthread_mutex_unlock(&g_lin_pal_thread_mu);
+	return id;
+}
+
+int32_t lin_pal_thread_join(int64_t handle) {
+	if (handle <= 0) {
+		return LIN_PAL_ERR_INVALID;
+	}
+	pthread_mutex_lock(&g_lin_pal_thread_mu);
+	lin_pal_thread_rec** pp = &g_lin_pal_thread_head;
+	lin_pal_thread_rec* found = NULL;
+	while (*pp != NULL) {
+		if ((*pp)->id == handle) {
+			found = *pp;
+			*pp = found->next;
+			break;
+		}
+		pp = &(*pp)->next;
+	}
+	pthread_mutex_unlock(&g_lin_pal_thread_mu);
+	if (found == NULL) {
+		return LIN_PAL_ERR_NOT_FOUND;
+	}
+	pthread_t pt = found->pt;
+	free(found);
+	int rc = pthread_join(pt, NULL);
+	if (rc != 0) {
+		return lin_pal_errno_to_err(rc);
+	}
+	return 0;
+}
+
+int32_t lin_pal_cpu_count(void) {
+	long n = sysconf(_SC_NPROCESSORS_ONLN);
+	if (n <= 0) {
+		return 1;
+	}
+	if (n > 1024) {
+		return 1024;
+	}
+	return (int32_t)n;
+}
+
+typedef struct lin_pal_futex_waiter {
+	const int64_t* addr;
+	pthread_cond_t cond;
+	int woken;
+	int linked;
+	struct lin_pal_futex_waiter* next;
+} lin_pal_futex_waiter;
+
+typedef struct lin_pal_futex_bucket {
+	pthread_mutex_t mu;
+	lin_pal_futex_waiter* head;
+} lin_pal_futex_bucket;
+
+static pthread_once_t g_lin_pal_futex_once = PTHREAD_ONCE_INIT;
+static lin_pal_futex_bucket g_lin_pal_futex_buckets[LIN_PAL_FUTEX_BUCKETS];
+
+static void lin_pal_futex_init_buckets(void) {
+	for (size_t i = 0; i < LIN_PAL_FUTEX_BUCKETS; i++) {
+		pthread_mutex_init(&g_lin_pal_futex_buckets[i].mu, NULL);
+		g_lin_pal_futex_buckets[i].head = NULL;
+	}
+}
+
+static lin_pal_futex_bucket* lin_pal_futex_bucket_for(const int64_t* addr) {
+	pthread_once(&g_lin_pal_futex_once, lin_pal_futex_init_buckets);
+	uintptr_t v = (uintptr_t)addr;
+	size_t idx = (size_t)((v >> 3) ^ (v >> 11)) & (LIN_PAL_FUTEX_BUCKETS - 1u);
+	return &g_lin_pal_futex_buckets[idx];
+}
+
+int32_t lin_pal_futex_wait(const int64_t* addr, int64_t expected, int64_t timeout_ns) {
+	if (addr == NULL) {
+		return LIN_PAL_ERR_INVALID;
+	}
+	lin_pal_futex_bucket* b = lin_pal_futex_bucket_for(addr);
+	pthread_mutex_lock(&b->mu);
+	int64_t cur = __atomic_load_n(addr, __ATOMIC_SEQ_CST);
+	if (cur != expected) {
+		pthread_mutex_unlock(&b->mu);
+		return 0;
+	}
+	if (timeout_ns == 0) {
+		pthread_mutex_unlock(&b->mu);
+		return LIN_PAL_ERR_TIMED_OUT;
+	}
+
+	lin_pal_futex_waiter w;
+	w.addr = addr;
+	w.woken = 0;
+	w.linked = 1;
+	w.next = b->head;
+	if (pthread_cond_init(&w.cond, NULL) != 0) {
+		pthread_mutex_unlock(&b->mu);
+		return LIN_PAL_ERR_OTHER;
+	}
+	b->head = &w;
+
+	int32_t ret = 0;
+	if (timeout_ns < 0) {
+		while (!w.woken) {
+			(void)pthread_cond_wait(&w.cond, &b->mu);
+		}
+	} else {
+		struct timespec ts;
+		if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+			ret = LIN_PAL_ERR_OTHER;
+		} else {
+			int64_t add_sec = timeout_ns / 1000000000LL;
+			int64_t add_nsec = timeout_ns % 1000000000LL;
+			if (add_sec > 31536000LL) {
+				add_sec = 31536000LL;
+				add_nsec = 0;
+			}
+			ts.tv_sec += (time_t)add_sec;
+			ts.tv_nsec += (long)add_nsec;
+			if (ts.tv_nsec >= 1000000000L) {
+				ts.tv_sec += 1;
+				ts.tv_nsec -= 1000000000L;
+			}
+			while (!w.woken) {
+				int rc = pthread_cond_timedwait(&w.cond, &b->mu, &ts);
+				if (rc == ETIMEDOUT) {
+					ret = LIN_PAL_ERR_TIMED_OUT;
+					break;
+				}
+				if (rc != 0 && rc != EINTR) {
+					ret = lin_pal_errno_to_err(rc);
+					break;
+				}
+			}
+		}
+	}
+
+	if (w.linked) {
+		lin_pal_futex_waiter** pp = &b->head;
+		while (*pp != NULL) {
+			if (*pp == &w) {
+				*pp = w.next;
+				break;
+			}
+			pp = &(*pp)->next;
+		}
+		w.linked = 0;
+	}
+	if (w.woken) {
+		ret = 0;
+	}
+	pthread_mutex_unlock(&b->mu);
+	(void)pthread_cond_destroy(&w.cond);
+	return ret;
+}
+
+int32_t lin_pal_futex_wake(const int64_t* addr, int32_t count) {
+	if (addr == NULL) {
+		return LIN_PAL_ERR_INVALID;
+	}
+	lin_pal_futex_bucket* b = lin_pal_futex_bucket_for(addr);
+	int32_t woken = 0;
+	pthread_mutex_lock(&b->mu);
+	lin_pal_futex_waiter** pp = &b->head;
+	while (*pp != NULL) {
+		lin_pal_futex_waiter* w = *pp;
+		if (w->addr == addr) {
+			*pp = w->next;
+			w->next = NULL;
+			w->linked = 0;
+			w->woken = 1;
+			(void)pthread_cond_signal(&w->cond);
+			woken++;
+			if (count > 0 && woken >= count) {
+				break;
+			}
+		} else {
+			pp = &w->next;
+		}
+	}
+	pthread_mutex_unlock(&b->mu);
+	return woken;
+}
+
+static pthread_once_t g_lin_pal_tls_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_lin_pal_tls_key;
+
+static void lin_pal_tls_dtor(void* p) {
+	free(p);
+}
+
+static void lin_pal_tls_init_key(void) {
+	(void)pthread_key_create(&g_lin_pal_tls_key, lin_pal_tls_dtor);
+}
+
+void* lin_pal_tls_get(uint32_t slot) {
+	if (slot >= LIN_PAL_TLS_MAX_SLOTS) {
+		return NULL;
+	}
+	pthread_once(&g_lin_pal_tls_once, lin_pal_tls_init_key);
+	void** slots = (void**)pthread_getspecific(g_lin_pal_tls_key);
+	if (slots == NULL) {
+		return NULL;
+	}
+	return slots[slot];
+}
+
+void lin_pal_tls_set(uint32_t slot, void* val) {
+	if (slot >= LIN_PAL_TLS_MAX_SLOTS) {
+		return;
+	}
+	pthread_once(&g_lin_pal_tls_once, lin_pal_tls_init_key);
+	void** slots = (void**)pthread_getspecific(g_lin_pal_tls_key);
+	if (slots == NULL) {
+		if (val == NULL) {
+			return;
+		}
+		slots = (void**)calloc(LIN_PAL_TLS_MAX_SLOTS, sizeof(void*));
+		if (slots == NULL) {
+			return;
+		}
+		(void)pthread_setspecific(g_lin_pal_tls_key, slots);
+	}
+	slots[slot] = val;
+}
+
+#endif /* LIN_PAL_ENABLE_THREADS */

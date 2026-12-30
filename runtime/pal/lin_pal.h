@@ -195,6 +195,44 @@ int32_t lin_pal_proc_wait(int64_t handle, int32_t nonblock, int32_t* out_exit_co
 /* Forcefully terminate child `handle` (e.g. SIGKILL). Returns 0 on success or negative `LIN_PAL_ERR_*`. */
 int32_t lin_pal_proc_kill(int64_t handle);
 
+/* --- Optional Tier 1 Threads PAL Contract (7 symbols, opt-in via `-P pal_threads=true`) ---
+ *
+ * Default `*-custom` targets keep `BuildTarget.HAS_THREADS == false` and NEVER import any symbol
+ * below (preserving the strict 10-symbol Tier 0 pure-memory contract and zero `PT_TLS`).
+ * Passing `-P pal_threads=true` (or `[params] pal_threads = "true"` in `lin.toml`) enables
+ * `BuildTarget.HAS_THREADS == true` on `x86_64-custom` / `aarch64-custom` and drives Lin's
+ * M:N scheduler, concurrent tri-color GC, `@ThreadLocal` storage (zero `PT_TLS`), and
+ * `spawn` / `Channel` / `Mutex` / `std.sync` exclusively through these 7 hooks.
+ */
+
+/* Spawn an OS thread executing `entry(arg)`. `stack_bytes == 0` uses the host default stack size.
+ * Returns an opaque positive handle (>= 1) on success, or negative `LIN_PAL_ERR_*`. */
+int64_t lin_pal_thread_spawn(void (*entry)(void*), void* arg, size_t stack_bytes);
+
+/* Block until thread `handle` exits and release its handle.
+ * Returns 0 on success or negative `LIN_PAL_ERR_*`. */
+int32_t lin_pal_thread_join(int64_t handle);
+
+/* Return the number of online logical CPUs (>= 1) for scheduler worker sizing. */
+int32_t lin_pal_cpu_count(void);
+
+/* Atomically compare `*addr == expected` and sleep until woken by `lin_pal_futex_wake` or
+ * `timeout_ns` nanoseconds elapse (`timeout_ns < 0` waits indefinitely; `timeout_ns == 0`
+ * polls without blocking). Returns 0 on wakeup or value mismatch (spurious wakeups allowed),
+ * `LIN_PAL_ERR_TIMED_OUT` on timeout, or another negative `LIN_PAL_ERR_*`. */
+int32_t lin_pal_futex_wait(const int64_t* addr, int64_t expected, int64_t timeout_ns);
+
+/* Wake up to `count` threads waiting on `addr` (`count <= 0` wakes all waiters).
+ * Returns the number of woken waiters (>= 0) or negative `LIN_PAL_ERR_*`. */
+int32_t lin_pal_futex_wake(const int64_t* addr, int32_t count);
+
+/* Read per-thread opaque pointer stored in TLS `slot` (slots 0..63; initial value NULL).
+ * Slot 0 is reserved by the compiler for Lin `@ThreadLocal` globals (zero `PT_TLS` required). */
+void* lin_pal_tls_get(uint32_t slot);
+
+/* Write per-thread opaque pointer `val` into TLS `slot` (slots 0..63). */
+void lin_pal_tls_set(uint32_t slot, void* val);
+
 #ifdef __cplusplus
 }
 #endif
