@@ -1,6 +1,7 @@
 @file:When(BuildTarget.IS_TEST && BuildTarget.HAS_FS && BuildTarget.HAS_PROCESS &&
 	BuildTarget.OS != .Wasi && BuildTarget.OS != .Custom)
 
+import core.ffi { CChar; CInt }
 import std.bytes
 import std.io
 import std.process
@@ -543,4 +544,185 @@ fun TestFsEmptyEofAndReadWriteSync(t: ^testing.Test) {
 	let eofN = t.AssertOk(f.Read(out, 3))
 	t.Equal(eofN, 0)
 	f.Close()
+}
+
+@When(BuildTarget.OS == .Windows) {
+	fun TestFsSetReadOnlyAttr(path: String) -> Bool {
+		let wpath = match FsWinUtf8ToWide(path) {
+			.Some(v) => v
+			.None => return false
+		}
+		fixed (wpath) {
+			unsafe {
+				let attrs = FsWinGetFileAttributesW(wpath.AsPtr())
+				if attrs == WIN_INVALID_FILE_ATTRIBUTES {
+					return false
+				}
+				FsWinSetFileAttributesW(wpath.AsPtr(), attrs | WIN_FILE_ATTR_READONLY) != 0 as CInt
+			}
+		}
+	}
+
+	fun TestFsMakeReadOnlyFile(path: String) -> Bool {
+		TestFsSetReadOnlyAttr(path)
+	}
+
+	fun TestFsMakeReadOnlyDir(path: String) -> Bool {
+		TestFsSetReadOnlyAttr(path)
+	}
+
+	fun TestFsMakeNoAccessDir(path: String) -> Bool {
+		TestFsSetReadOnlyAttr(path)
+	}
+
+	fun TestFsIsRootUser() -> Bool {
+		false
+	}
+}
+
+@When(BuildTarget.IS_UNIX) {
+	@Extern("geteuid", lib: "c")
+	unsafe fun test_fs_unix_geteuid() -> U32
+
+	fun TestFsUnixChmod(path: String, mode: U32) -> Bool {
+		let cpath = List[U8].WithCapacity(path.Len() + 1)
+		var i: I64 = 0
+		for i < path.Len() {
+			cpath.Push(path.ByteAt(i))
+			i += 1
+		}
+		cpath.Push(0u8)
+		fixed (cpath) {
+			unsafe {
+				raw_unix_chmod(cpath.AsPtr() as *CChar, mode) == 0 as CInt
+			}
+		}
+	}
+
+	fun TestFsMakeReadOnlyFile(path: String) -> Bool {
+		TestFsUnixChmod(path, 0x124u32) // 0o444
+	}
+
+	fun TestFsMakeReadOnlyDir(path: String) -> Bool {
+		TestFsUnixChmod(path, 0x16Du32) // 0o555
+	}
+
+	fun TestFsMakeNoAccessDir(path: String) -> Bool {
+		TestFsUnixChmod(path, 0u32) // 0o000
+	}
+
+	fun TestFsIsRootUser() -> Bool {
+		unsafe {
+			test_fs_unix_geteuid() == 0u32
+		}
+	}
+}
+
+@Test
+fun TestFsRemoveAllForceReadOnlyAndSymlinkSafety(t: ^testing.Test) {
+	let base = t.TempDir()
+
+	// 1. Non-existent path must return .Ok(.()) and NUL path must return InvalidInput.
+	t.AssertOk(RemoveAllForce(base + "/nonexistent_force_target"))
+	let nulErr = t.AssertErr(RemoveAllForce(base + "/bad\0name"))
+	t.Assert(nulErr.kind == .InvalidInput, "RemoveAllForce with NUL byte must return InvalidInput")
+
+	// 2. Build nested .git/objects/aa/bb tree with read-only files & directories + external symlink target.
+	let repoDir = base + "/repo"
+	let objDir = repoDir + "/.git/objects/aa"
+	let objFile = objDir + "/bb"
+	let packDir = repoDir + "/.git/objects/pack"
+	let packFile = packDir + "/pack-1.idx"
+	t.AssertOk(EnsureDir(objDir))
+	t.AssertOk(EnsureDir(packDir))
+	t.AssertOk(WriteText(objFile, "git-object-blob"))
+	t.AssertOk(WriteText(packFile, "git-pack-index"))
+
+	let extDir = base + "/external_keep"
+	let extFile = extDir + "/secret.txt"
+	t.AssertOk(EnsureDir(extDir))
+	t.AssertOk(WriteText(extFile, "must-survive"))
+
+	let linkPath = repoDir + "/.git/ext_link"
+	var linkCreated = false
+	if BuildTarget.OS == .Windows {
+		var cmd = process.Command.New("cmd")
+		let args = ["/c", "mklink", "/J", ToWinSlashes(linkPath), ToWinSlashes(extDir)]
+		cmd.Args(args.AsSlice())
+		if let .Ok(o) = cmd.Output() {
+			linkCreated = o.IsSuccess()
+		}
+	} else if BuildTarget.IS_UNIX {
+		var cmd = process.Command.New("ln")
+		let args = ["-s", extDir, linkPath]
+		cmd.Args(args.AsSlice())
+		if let .Ok(o) = cmd.Output() {
+			linkCreated = o.IsSuccess()
+		}
+	}
+
+	// Mark files read-only BEFORE marking parent dirs read-only (Unix order matters).
+	t.Assert(TestFsMakeReadOnlyFile(objFile), "failed to set read-only on .git/objects/aa/bb")
+	t.Assert(TestFsMakeReadOnlyFile(packFile), "failed to set read-only on pack-1.idx")
+	t.Assert(TestFsMakeReadOnlyDir(objDir), "failed to set read-only on .git/objects/aa")
+	t.Assert(TestFsMakeReadOnlyDir(packDir), "failed to set read-only on .git/objects/pack")
+	t.Assert(TestFsMakeReadOnlyDir(repoDir + "/.git/objects"), "failed to set read-only on .git/objects")
+
+	// Standard RemoveAll MUST fail on read-only tree (preserve standard semantics; root bypasses 0555 on Unix).
+	if !TestFsIsRootUser() {
+		let stdErr = t.AssertErr(RemoveAll(repoDir))
+		t.Assert(
+			stdErr.kind == .PermissionDenied,
+			"RemoveAll must respect read-only attributes/permissions, got: " + stdErr.ToString(),
+		)
+		t.Assert(Exists(objFile), "RemoveAll must not delete read-only .git/objects/aa/bb")
+	}
+
+	// Ensure the symlink/junction is still present right before RemoveAllForce so RemoveAllForce
+	// itself is guaranteed to exercise non-traversing link removal.
+	if linkCreated && Lstat(linkPath).Err() != .None {
+		if BuildTarget.OS == .Windows {
+			var cmd = process.Command.New("cmd")
+			let args = ["/c", "mklink", "/J", ToWinSlashes(linkPath), ToWinSlashes(extDir)]
+			cmd.Args(args.AsSlice())
+			_ = cmd.Output()
+		} else if BuildTarget.IS_UNIX {
+			var cmd = process.Command.New("ln")
+			let args = ["-s", extDir, linkPath]
+			cmd.Args(args.AsSlice())
+			_ = cmd.Output()
+		}
+	}
+	if linkCreated {
+		t.Assert(t.AssertOk(Lstat(linkPath)).isSymlink, "linkPath must exist as symlink before RemoveAllForce")
+	}
+
+	// RemoveAllForce MUST cleanly delete the entire read-only tree without touching symlink targets.
+	t.AssertOk(RemoveAllForce(repoDir))
+	t.Assert(!Exists(repoDir), "RemoveAllForce must completely remove read-only repo tree")
+	if linkCreated {
+		t.Assert(Exists(extDir), "symlink target directory must survive RemoveAllForce")
+		t.Assert(Exists(extFile), "symlink target file must survive RemoveAllForce")
+		t.Equal(t.AssertOk(ReadText(extFile)), "must-survive")
+	}
+
+	// 3. Direct single read-only file removal & 0000/read-only directory removal.
+	let singleRo = base + "/single_ro.txt"
+	t.AssertOk(WriteText(singleRo, "ro-file"))
+	t.Assert(TestFsMakeReadOnlyFile(singleRo), "failed to set read-only on single file")
+	if BuildTarget.OS == .Windows {
+		let singleErr = t.AssertErr(RemoveAll(singleRo))
+		t.Assert(singleErr.kind == .PermissionDenied, "Windows RemoveAll on read-only file must fail")
+	}
+	t.AssertOk(RemoveAllForce(singleRo))
+	t.Assert(!Exists(singleRo), "RemoveAllForce must remove single read-only file")
+
+	let lockedDir = base + "/locked_dir"
+	let lockedFile = lockedDir + "/inner.txt"
+	t.AssertOk(EnsureDir(lockedDir))
+	t.AssertOk(WriteText(lockedFile, "locked"))
+	t.Assert(TestFsMakeReadOnlyFile(lockedFile), "failed to lock inner file")
+	t.Assert(TestFsMakeNoAccessDir(lockedDir), "failed to lock directory")
+	t.AssertOk(RemoveAllForce(lockedDir))
+	t.Assert(!Exists(lockedDir), "RemoveAllForce must remove locked/unreadable directory")
 }
