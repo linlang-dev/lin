@@ -1285,3 +1285,645 @@ fun TestCountedLeafLoopConcurrentGcStwNonDeadlock(t: ^testing.Test) {
 	t.Equal(badCount.Load(), 0, "concurrent GC STW must not corrupt counted leaf loop checksums")
 	t.Assert(passCount.Load() >= 2, "worker must complete multiple counted leaf loop passes")
 }
+
+// ---------------------------------------------------------------------------
+// 5. Affine BCE Versioning, LICM IndexAddr/Reassoc, Zero-Box WB Elision & Sieve Idiom/VarStep
+// ---------------------------------------------------------------------------
+
+@Inline(false)
+fun TestRtAffineMatMulGc(n: I64, a: List[F64], b: List[F64], c: List[F64]) {
+	var i = 0
+	for i < n {
+		let rowOff = i * n
+		var k = 0
+		for k < n {
+			let aik = a[rowOff + k]
+			let bOff = k * n
+			var j = 0
+			for j < n {
+				c[rowOff + j] = c[rowOff + j] + aik * b[bOff + j]
+				j += 1
+			}
+			k += 1
+		}
+		i += 1
+	}
+}
+
+@Inline(false)
+fun TestRtAffineWriteRange(xs: List[I64], baseOff: I64, limit: I64) -> I64 {
+	var sum: I64 = 0
+	var j = 0
+	for j < limit {
+		sum += xs[baseOff + j]
+		j += 1
+	}
+	sum
+}
+
+@Test
+fun TestOptLicmIndexAddrAndAffineBceVersioning(t: ^testing.Test) {
+	let src = """
+		fun MatMulScalarGc(n: I64, a: List[F64], b: List[F64], c: List[F64]) {
+			var i = 0
+			for i < n {
+				let rowOff = i * n
+				var k = 0
+				for k < n {
+					let aik = a[rowOff + k]
+					let bOff = k * n
+					var j = 0
+					for j < n {
+						c[rowOff + j] = c[rowOff + j] + aik * b[bOff + j]
+						j += 1
+					}
+					k += 1
+				}
+				i += 1
+			}
+		}
+
+		@NoGC
+		unsafe fun MatMulPtrHoist(n: I64, a: *F64, b: *F64, c: *F64) {
+			unsafe {
+				var i = 0
+				for i < n {
+					let rowOff = i * n
+					var k = 0
+					for k < n {
+						let aik = a[rowOff + k]
+						let bOff = k * n
+						var j = 0
+						for j < n {
+							let cp = c + rowOff + j
+							let bp = b + bOff + j
+							*cp = *cp + aik * (*bp)
+							j += 1
+						}
+						k += 1
+					}
+					i += 1
+				}
+			}
+		}
+
+		fun StaticAffineSubGuard(xs: List[I64], off: I64, n: I64) -> I64 {
+			var acc = 0
+			if off >= 0 && n >= 0 && off <= xs.Len() - n {
+				var j = 0
+				for j < n {
+					acc += xs[off + j]
+					j += 1
+				}
+			}
+			acc
+		}
+
+		fun Static2DMulGuard(n: I64, c: List[I64]) -> I64 {
+			var acc = 0
+			if n >= 0 && n <= 1024 && n * n <= c.Len() {
+				var i = 0
+				for i < n {
+					let row = i * n
+					var j = 0
+					for j < n {
+						acc += c[row + j]
+						j += 1
+					}
+					i += 1
+				}
+			}
+			acc
+		}
+		"""
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0, "parse error")
+	let files = [pr.file]
+
+	// 1) --opt speed: MatMulScalarGc must version with overflow-proof affine guards, hoist rowPtrs, and unroll with 0 BCE in uBody
+	let sessSpd = NewCompileSession().WithOptMode(.Speed)
+	let progSpd = LowerProgramToIRWithSession(files, false, false, "", false, sessSpd)
+	t.Equal(progSpd.errors.Len(), 0)
+	t.Equal(VerifyIrProgram(progSpd, "affine-bce-licm-speed").Len(), 0, "IR verify failed")
+
+	let fMatMul = t.AssertSome(TestFindFunc(progSpd, "MatMulScalarGc"))
+	t.Assert(
+		TestFuncHasBlockPrefix(fMatMul, "unroll_body_"),
+		"MatMulScalarGc inner j loop must unroll under --opt speed",
+	)
+	t.Assert(TestFuncHasBlockPrefix(fMatMul, "loop_bchk_abnn_"), "MatMulScalarGc must emit affine base >= 0 guard")
+	t.Assert(TestFuncHasBlockPrefix(fMatMul, "loop_bchk_able_"), "MatMulScalarGc must emit affine base <= len guard")
+	t.Assert(
+		TestFuncHasBlockPrefix(fMatMul, "loop_bchk_aub_"),
+		"MatMulScalarGc must emit affine limit <= len - base guard",
+	)
+	t.Assert(
+		TestBlockPrefixHasGcSafepoint(fMatMul, "unroll_chunk_body_"),
+		"MatMulScalarGc must retain strip-mined GC Safepoint(0) in chunk loop",
+	)
+	var uBodyChecks = 0
+	var uBodyFieldAddrs = 0
+	var uBodyIntAdds = 0
+	for blk in fMatMul.blocks {
+		if blk.label.StartsWith("unroll_body_") {
+			for inst in blk.insts {
+				match inst {
+					.CallDirect(_, sym, _, _, _) => {
+						if sym == "lin_list_check_bounds" {
+							uBodyChecks += 1
+						}
+					}
+					.FieldAddr(_, _, off) => {
+						if off > 0 {
+							uBodyFieldAddrs += 1
+						}
+					}
+					.BinOp(_, op, _, _, k) => {
+						if op == "+" && IrKindCode(k) == 4 {
+							uBodyIntAdds += 1
+						}
+					}
+					_ => {}
+				}
+			}
+		}
+	}
+	t.Equal(uBodyChecks, 0, "MatMulScalarGc unrolled inner loop must have 0 bounds checks")
+	t.Assert(uBodyFieldAddrs >= 6, "MatMulScalarGc unrolled body must use FieldAddr offsets from reassociated rowPtrs")
+	t.Equal(uBodyIntAdds, 1, "MatMulScalarGc unrolled body must have only the single deferred j += 4 integer add")
+
+	// 2) MatMulPtrHoist: `c + rowOff` and `b + bOff` must hoist out of inner j loop via LICM IndexAddr
+	let fPtrHoist = t.AssertSome(TestFindFunc(progSpd, "MatMulPtrHoist"))
+	t.Assert(TestFuncHasBlockPrefix(fPtrHoist, "unroll_body_"), "MatMulPtrHoist must unroll")
+	var ptrHoistUbodyIdxAddrs = 0
+	var ptrHoistFieldAddrs = 0
+	for blk in fPtrHoist.blocks {
+		if blk.label.StartsWith("unroll_body_") {
+			for inst in blk.insts {
+				match inst {
+					.IndexAddr(_, _, _, _) => {
+						ptrHoistUbodyIdxAddrs += 1
+					}
+					.FieldAddr(_, _, off) => {
+						if off > 0 {
+							ptrHoistFieldAddrs += 1
+						}
+					}
+					_ => {}
+				}
+			}
+		}
+	}
+	t.Assert(
+		ptrHoistUbodyIdxAddrs <= 2,
+		"MatMulPtrHoist unrolled body must hoist c+rowOff & b+bOff leaving <= 2 base IndexAddrs, got " + ptrHoistUbodyIdxAddrs.ToString(),
+	)
+	t.Assert(ptrHoistFieldAddrs >= 6, "MatMulPtrHoist unrolled clones must fold to FieldAddr offsets")
+
+	// 3) --opt default: static affine subtraction guard & 2D mul guard must eliminate bounds checks statically
+	let sessDef = NewCompileSession().WithOptMode(.Default)
+	let progDef = LowerProgramToIRWithSession(files, false, false, "", false, sessDef)
+	t.Equal(progDef.errors.Len(), 0)
+	t.Equal(VerifyIrProgram(progDef, "affine-bce-default").Len(), 0)
+	let countBchk = (fn: ^IrFunc) => {
+		var c = 0
+		for blk in fn.blocks {
+			for inst in blk.insts {
+				match inst {
+					.CallDirect(_, sym, _, _, _) => {
+						if sym == "lin_list_check_bounds" {
+							c += 1
+						}
+					}
+					_ => {}
+				}
+			}
+		}
+		c
+	}
+	let subChk = countBchk(t.AssertSome(TestFindFunc(progDef, "StaticAffineSubGuard")))
+	let mulChk = countBchk(t.AssertSome(TestFindFunc(progDef, "Static2DMulGuard")))
+	t.Assert(
+		subChk == 0,
+		"StaticAffineSubGuard `off <= len - n` must eliminate bounds checks statically, got " + subChk.ToString(),
+	)
+	t.Assert(
+		mulChk == 0,
+		"Static2DMulGuard `n * n <= len` must eliminate bounds checks statically, got " + mulChk.ToString(),
+	)
+
+	// 4) Runtime correctness on 16x16 MatMul + negative OOB / negative-base / I64-overflow panic preservation
+	let n = 16
+	let a = List[F64].WithCapacity(n * n)
+	let b = List[F64].WithCapacity(n * n)
+	let c = List[F64].WithCapacity(n * n)
+	var ii = 0
+	for ii < n * n {
+		a.Push((ii * 7 + 3 & 31) as F64 * 0.25)
+		b.Push((ii * 11 + 5 & 31) as F64 * 0.25)
+		c.Push(0.0)
+		ii += 1
+	}
+	TestRtAffineMatMulGc(n, a, b, c)
+	var i = 0
+	for i < n {
+		var j = 0
+		for j < n {
+			var want = 0.0
+			var k = 0
+			for k < n {
+				want += a[i * n + k] * b[k * n + j]
+				k += 1
+			}
+			t.Equal(
+				unsafe mem.BitCast[U64, F64](c[i * n + j]),
+				unsafe mem.BitCast[U64, F64](want),
+				"MatMulScalarGc F64 bit-exact mismatch",
+			)
+			j += 1
+		}
+		i += 1
+	}
+
+	// Negative / OOB / overflow cases MUST fall back to checked loop and panic cleanly!
+	let small: List[I64] = [10, 20, 30, 40, 50, 60, 70, 80]
+	t.Equal(TestRtAffineWriteRange(small, 2, 5), 250, "valid affine range sum")
+	let panickedOob = match recover { TestRtAffineWriteRange(small, 4, 5) } {
+		.Err(_) => true
+		.Ok(_) => false
+	}
+	t.Assert(panickedOob, "undersized affine range MUST still panic via fallback checked loop")
+
+	let panickedNeg = match recover { TestRtAffineWriteRange(small, -1, 4) } {
+		.Err(_) => true
+		.Ok(_) => false
+	}
+	t.Assert(panickedNeg, "negative affine baseOff MUST still panic via fallback checked loop")
+
+	let panickedOvf = match recover { TestRtAffineWriteRange(small, 0x7FFFFFFFFFFFFFFEi64, 4) } {
+		.Err(_) => true
+		.Ok(_) => false
+	}
+	t.Assert(panickedOvf, "I64-overflowing affine baseOff + j MUST still panic via fallback checked loop")
+}
+
+struct TestZeroNode {
+	pub left: ?^TestZeroNode
+	pub right: ?^TestZeroNode
+}
+
+@Inline(false)
+fun TestRtMakeZeroTree(depth: I64) -> ^TestZeroNode {
+	if depth <= 0 {
+		return box TestZeroNode{ left: .None; right: .None }
+	}
+	box TestZeroNode{
+		left: .Some(TestRtMakeZeroTree(depth - 1))
+		right: .Some(TestRtMakeZeroTree(depth - 1))
+	}
+}
+
+fun TestRtCheckZeroTree(n: ^TestZeroNode) -> I64 {
+	let l = match n.left {
+		.Some(c) => TestRtCheckZeroTree(c)
+		.None => 0
+	}
+	let r = match n.right {
+		.Some(c) => TestRtCheckZeroTree(c)
+		.None => 0
+	}
+	1 + l + r
+}
+
+@Test
+fun TestOptFreshZeroBoxWbAndZeroCopyElision(t: ^testing.Test) {
+	let src = """
+		struct Node {
+			pub left: ?^Node
+			pub right: ?^Node
+		}
+
+		fun MakeLeaf() -> ^Node {
+			box Node{ left: .None; right: .None }
+		}
+
+		fun MakeBranch(l: ^Node, r: ^Node) -> ^Node {
+			box Node{ left: .Some(l); right: .Some(r) }
+		}
+
+		fun MakeOverwriteNull(x: ^Node) -> ^Node {
+			let n = box Node{ left: .None; right: .None }
+			n.left = .Some(x)
+			n.left = .None
+			n
+		}
+		"""
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0, "parse error")
+	let sess = NewCompileSession().WithOptMode(.Speed)
+	let prog = LowerProgramToIRWithSession([pr.file], false, false, "", false, sess)
+	t.Equal(prog.errors.Len(), 0)
+	t.Equal(VerifyIrProgram(prog, "fresh-zero-box").Len(), 0)
+
+	let countOps = (fn: ^IrFunc) => {
+		var gcAllocs = 0
+		var gcStores = 0
+		var plainStores = 0
+		var zeroMems = 0
+		for blk in fn.blocks {
+			for inst in blk.insts {
+				match inst {
+					.GcAlloc(_, _, _) => gcAllocs += 1
+					.GcStore(_, _, _, _, _) => gcStores += 1
+					.Store(_, _, _, _, _) => plainStores += 1
+					.ZeroMem(_, _) => zeroMems += 1
+					_ => {}
+				}
+			}
+		}
+		.(gcAllocs, gcStores, plainStores, zeroMems)
+	}
+
+	let fLeaf = t.AssertSome(TestFindFunc(prog, "MakeLeaf"))
+	let .(leafAlloc, leafGcSt, leafSt, leafZero) = countOps(fLeaf)
+	t.Equal(leafAlloc, 1, "MakeLeaf must still GcAlloc")
+	t.Equal(leafGcSt, 0, "MakeLeaf all-.None fresh box must eliminate GcStore / write barrier")
+	t.Equal(leafSt, 0, "MakeLeaf all-.None fresh box must eliminate redundant zero Store")
+	t.Equal(leafZero, 0, "MakeLeaf all-.None fresh box must eliminate dead temp-slot ZeroMem")
+
+	let fBranch = t.AssertSome(TestFindFunc(prog, "MakeBranch"))
+	let .(_, branchGcSt, _, _) = countOps(fBranch)
+	t.Assert(branchGcSt >= 1, "MakeBranch with non-null .Some fields MUST retain GcStore write barrier")
+
+	let fOverwrite = t.AssertSome(TestFindFunc(prog, "MakeOverwriteNull"))
+	let .(_, ovGcSt, _, _) = countOps(fOverwrite)
+	t.Assert(
+		ovGcSt >= 2,
+		"MakeOverwriteNull writing .Some then .None MUST retain BOTH GcStores (SATB barrier on non-zero overwrite)",
+	)
+
+	// Negative synthetic test: fresh GcAlloc escaped via Store to external pointer BEFORE GcStore(null) MUST keep GcStore!
+	let escFn = box IrFunc{
+		name: "syn_esc_fresh"
+		linName: "SynEscFresh"
+		params: [
+			IrParam{
+				name: "out"
+				linType: "*CVoid"
+				kind: .Ptr
+				size: 8
+				slotId: -1
+				isVar: false
+			},
+		]
+		retKind: .Ref
+		retType: "^Node"
+		retSize: 8
+		slots: []
+		vregs: [
+			IrVReg{
+				id: 0
+				kind: .Ptr
+				linType: "*CVoid"
+				size: 8
+			},
+			IrVReg{
+				id: 1
+				kind: .Ref
+				linType: "^Node"
+				size: 8
+			},
+			IrVReg{
+				id: 2
+				kind: .Ref
+				linType: "^Node"
+				size: 8
+			},
+		]
+		blocks: [
+			box IrBlock{
+				id: 0
+				label: "entry"
+				terminated: true
+				insts: [
+					.GcAlloc(1, 16, "lin_td_Node"), .Store(0, 0, 1, .Ref, 8), .ConstNull(2, .Ref),
+					.GcStore(1, 0, 2, .Ref, 8),
+				]
+				term: .Ret(true, 1)
+			},
+		]
+		isNoGC: false
+		isNoReturn: false
+		isExport: false
+		isEntryMain: false
+		hasDefer: false
+		isVarArg: false
+		isBodyLowered: true
+	}
+	EliminateDeadStoresAndWriteBarriers(escFn)
+	let .(_, escGcSt, _, _) = countOps(escFn)
+	t.Equal(escGcSt, 1, "escaped fresh GcAlloc MUST retain GcStore write barrier")
+
+	// Runtime tree allocation + GC collection soundness
+	let root = TestRtMakeZeroTree(12)
+	runtime.GcCollect()
+	t.Equal(TestRtCheckZeroTree(root), 8191, "MakeZeroTree(12) checksum after GcCollect")
+}
+
+@Inline(false)
+fun TestRtInclusiveZero(dst: Slice[U8], start: I64, last: I64) -> I64 {
+	var k = start
+	for k <= last {
+		dst[k] = 0u8
+		k += 1
+	}
+	k
+}
+
+@Inline(false)
+fun TestRtSieveMarkVarStep(n: I64) -> struct(I64, I64) {
+	let isComp = List[U8].WithCapacity(n + 1)
+	fixed (isComp) {
+		unsafe {
+			isComp.SetLen(n + 1)
+			let p = isComp.AsPtr()
+			var k = 0
+			for k <= n {
+				p[k] = 0u8
+				k += 1
+			}
+		}
+	}
+	var p = 2
+	for p * p <= n {
+		if isComp[p] == 0u8 {
+			var j = p * p
+			for j <= n {
+				isComp[j] = 1u8
+				j += p
+			}
+		}
+		p += 1
+	}
+	var count = 0
+	var sum: I64 = 0
+	var i = 2
+	for i <= n {
+		if isComp[i] == 0u8 {
+			count += 1
+			sum += i
+		}
+		i += 1
+	}
+	.(count, sum)
+}
+
+@Inline(false)
+fun TestRtMarkVarStepBuf(buf: List[U8], n: I64, step: I64) -> I64 {
+	var j = 0
+	for j <= n {
+		buf[j] = 1u8
+		j += step
+	}
+	j
+}
+
+@Test
+fun TestOptSieveInclusiveMemsetAndVarStepSafepoint(t: ^testing.Test) {
+	let src = """
+		fun SieveBenchShape(n: I64) -> struct(I64, I64) {
+			let isComp = List[U8].WithCapacity(n + 1)
+			fixed (isComp) {
+				unsafe {
+					isComp.SetLen(n + 1)
+					let p = isComp.AsPtr()
+					var k = 0
+					for k <= n {
+						p[k] = 0u8
+						k += 1
+					}
+				}
+			}
+			var p = 2
+			for p * p <= n {
+				if isComp[p] == 0u8 {
+					var j = p * p
+					for j <= n {
+						isComp[j] = 1u8
+						j += p
+					}
+				}
+				p += 1
+			}
+			var count = 0
+			var sum: I64 = 0
+			var i = 2
+			for i <= n {
+				if isComp[i] == 0u8 {
+					count += 1
+					sum += i
+				}
+				i += 1
+			}
+			.(count, sum)
+		}
+		"""
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0, "parse error")
+	let sess = NewCompileSession().WithOptMode(.Speed)
+	let prog = LowerProgramToIRWithSession([pr.file], false, false, "", false, sess)
+	t.Equal(prog.errors.Len(), 0)
+	t.Equal(VerifyIrProgram(prog, "sieve-idiom-varstep").Len(), 0)
+
+	let fSieve = t.AssertSome(TestFindFunc(prog, "SieveBenchShape"))
+	t.Assert(TestFuncCallsExtern(fSieve, "memset"), "Sieve inclusive `for k <= n` zero loop must lower to memset")
+	t.Assert(TestFuncHasBlockPrefix(fSieve, "idiom_memset_nmax_"), "Inclusive memset must emit I64.MAX overflow guard")
+	t.Assert(
+		TestFuncHasBlockPrefix(fSieve, "unroll_step_cap_"),
+		"Variable-step sieve loop must emit step > 0 & cap guard",
+	)
+	t.Assert(
+		TestFuncHasBlockPrefix(fSieve, "unroll_body_"),
+		"Variable-step sieve marking loop must unroll under --opt speed",
+	)
+	t.Assert(
+		TestBlockPrefixHasGcSafepoint(fSieve, "unroll_chunk_body_"),
+		"Variable-step unrolled loop MUST keep strip-mined GC Safepoint(0)",
+	)
+	t.Assert(
+		!TestBlockPrefixHasGcSafepoint(fSieve, "unroll_body_"),
+		"Variable-step unrolled inner body must be free of per-iter Safepoint(0)",
+	)
+
+	// Runtime correctness: inclusive memset live-out & edge cases
+	let zbuf = List[U8].WithCapacity(32)
+	var zi = 0
+	for zi < 32 {
+		zbuf.Push(0x7Fu8)
+		zi += 1
+	}
+	t.Equal(TestRtInclusiveZero(zbuf.AsSlice(), 5, 20), 21, "inclusive memset live-out k must equal last + 1")
+	zi = 0
+	for zi < 32 {
+		let want = if zi >= 5 && zi <= 20 { 0 } else { 0x7F }
+		t.Equal(zbuf[zi] as I64, want, "inclusive memset byte mismatch at " + zi.ToString())
+		zi += 1
+	}
+	// 0-trip inclusive loop (start > last)
+	t.Equal(TestRtInclusiveZero(zbuf.AsSlice(), 10, 4), 10, "0-trip inclusive loop preserves iv")
+	// Single-element inclusive loop (start == last == 0)
+	t.Equal(TestRtInclusiveZero(zbuf.AsSlice(), 0, 0), 1, "1-elem inclusive loop live-out")
+	t.Equal(zbuf[0] as I64, 0, "1-elem inclusive loop writes byte 0")
+	t.Equal(zbuf[1] as I64, 0x7F, "1-elem inclusive loop leaves byte 1 intact")
+
+	// Runtime correctness: Sieve(10000) exact primes & sum
+	let .(cnt, sum) = TestRtSieveMarkVarStep(10000)
+	t.Equal(cnt, 1229, "sieve(10000) prime count")
+	t.Equal(sum, 5736396, "sieve(10000) prime sum")
+
+	// Variable-step loop across odd/prime/large steps + concurrent GC STW non-deadlock
+	let vbuf = List[U8].WithCapacity(20001)
+	unsafe {
+		vbuf.SetLen(20001)
+	}
+	let steps = [1, 2, 3, 5, 7, 13, 64, 4099, 20000, 20001]
+	for st in steps {
+		_ = TestRtInclusiveZero(vbuf.AsSlice(), 0, 20000)
+		let endJ = TestRtMarkVarStepBuf(vbuf, 20000, st)
+		let expectEnd = (20000 / st + 1) * st
+		t.Equal(endJ, expectEnd, "var-step endJ mismatch for step=" + st.ToString())
+		var checkIdx = 0
+		for checkIdx <= 20000 {
+			let want = if checkIdx % st == 0 { 1 } else { 0 }
+			t.Equal(vbuf[checkIdx] as I64, want, "var-step mark mismatch")
+			checkIdx += st
+		}
+	}
+
+	// Concurrent GC STW while tight variable-step loop runs (verifies <= 4096 strip-mined safepoint never deadlocks)
+	let stopFlag = box atomic.I64.New(0)
+	let donePasses = box atomic.I64.New(0)
+	let stwBuf = List[U8].WithCapacity(65537)
+	unsafe {
+		stwBuf.SetLen(65537)
+	}
+	let w = spawn {
+		for stopFlag.Load() == 0 {
+			_ = TestRtMarkVarStepBuf(stwBuf, 65536, 3)
+			_ = donePasses.FetchAdd(1)
+		}
+		0
+	}
+	for donePasses.Load() < 2 {
+		let tmp = List[I64].WithCapacity(64)
+		tmp.Push(1)
+	}
+	var gr = 0
+	for gr < 4 {
+		runtime.GcCollect()
+		gr += 1
+	}
+	stopFlag.Store(1)
+	_ = w.Join()
+	t.Assert(donePasses.Load() >= 2, "var-step strip-mined loop must complete passes cleanly across STW GC")
+}
