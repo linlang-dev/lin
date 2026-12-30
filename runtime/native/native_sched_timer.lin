@@ -481,14 +481,43 @@ fun FindRunnableCoro(m: *RtNatWorker) -> ?*RtNatCoro {
 				return .Some(mg)
 			}
 		}
+		let seq = m.schedSeq
+		// Anti-starvation fairness gate paired with NatParkOnLock direct handoff:
+		// every 64th switch (and every 61st slow-path tick), poll globalRunQ and localRunQ
+		// ahead of runnext so neither global nor local coros can be starved by ping-pong loops.
+		if (seq & 63) == 63 || seq % 61 == 0 {
+			if let .Some(gg0) = PopGlobalRunQ(false) {
+				if let .Some(rn0) = m.runnext {
+					m.runnext = .None
+					if rn0.isMainCoro != 0 {
+						PushGlobalRunQ(rn0)
+					} else if m.runqIdx >= 0 {
+						PushLocalRunQ(m.runqIdx, rn0)
+					} else {
+						PushGlobalRunQ(rn0)
+					}
+					WakeIdleWorker()
+				}
+				return .Some(gg0)
+			}
+			if (seq & 63) == 63 && m.runqIdx >= 0 {
+				if let .Some(lg0) = PopLocalRunQ(m.runqIdx) {
+					if let .Some(rn0) = m.runnext {
+						m.runnext = .None
+						if rn0.isMainCoro != 0 {
+							PushGlobalRunQ(rn0)
+						} else {
+							PushLocalRunQ(m.runqIdx, rn0)
+						}
+						WakeIdleWorker()
+					}
+					return .Some(lg0)
+				}
+			}
+		}
 		if let .Some(rn) = m.runnext {
 			m.runnext = .None
 			return .Some(rn)
-		}
-		if m.schedSeq % 61 == 0 {
-			if let .Some(gg0) = PopGlobalRunQ(false) {
-				return .Some(gg0)
-			}
 		}
 		if m.runqIdx < 0 {
 			let rq = AcquireFreeRunQ(m.id)
@@ -577,9 +606,9 @@ fun WorkerLoopMain(m: *RtNatWorker) {
 				SchedSyncTlsP(m)
 				m.curCoro = .Some(mg)
 				gTlsCurCoro = .Some(mg)
-				LinNatAtomicStoreI64(&m.schedSeq, m.schedSeq + 1)
+				m.schedSeq = m.schedSeq + 1
 				LinNatAtomicStoreI64(&m.inCoro, 1)
-				LinNatAtomicStoreI64(&mg.status, CORO_RUNNING)
+				mg.status = CORO_RUNNING
 				NatSetRecoverTop(mg.recoverTop)
 				LinRtGcInhibitSet(mg.gcInhibit)
 				RestoreCoroUserTls(mg)
@@ -681,16 +710,16 @@ fun WorkerLoop(m: *RtNatWorker) {
 			}
 			LinNatStwPoll()
 			schedTick += 1
-			if (schedTick & 15) == 0 {
+			if LinNatAtomicLoadI64(TimerNextDlPtr()) != 0 {
 				_ = PollExpiredTimers()
 			}
 			if let .Some(g) = FindRunnableCoro(m) {
 				didWork = true
 				m.curCoro = .Some(g)
 				gTlsCurCoro = .Some(g)
-				LinNatAtomicStoreI64(&m.schedSeq, m.schedSeq + 1)
+				m.schedSeq = m.schedSeq + 1
 				LinNatAtomicStoreI64(&m.inCoro, 1)
-				LinNatAtomicStoreI64(&g.status, CORO_RUNNING)
+				g.status = CORO_RUNNING
 				NatSetRecoverTop(g.recoverTop)
 				LinRtGcInhibitSet(g.gcInhibit)
 				RestoreCoroUserTls(g)
@@ -740,9 +769,9 @@ fun WorkerLoop(m: *RtNatWorker) {
 					didWork = true
 					m.curCoro = .Some(sg)
 					gTlsCurCoro = .Some(sg)
-					LinNatAtomicStoreI64(&m.schedSeq, m.schedSeq + 1)
+					m.schedSeq = m.schedSeq + 1
 					LinNatAtomicStoreI64(&m.inCoro, 1)
-					LinNatAtomicStoreI64(&sg.status, CORO_RUNNING)
+					sg.status = CORO_RUNNING
 					NatSetRecoverTop(sg.recoverTop)
 					LinRtGcInhibitSet(sg.gcInhibit)
 					RestoreCoroUserTls(sg)
@@ -759,9 +788,9 @@ fun WorkerLoop(m: *RtNatWorker) {
 				WorkerUnparkSelf(m)
 				m.curCoro = .Some(gRetry)
 				gTlsCurCoro = .Some(gRetry)
-				LinNatAtomicStoreI64(&m.schedSeq, m.schedSeq + 1)
+				m.schedSeq = m.schedSeq + 1
 				LinNatAtomicStoreI64(&m.inCoro, 1)
-				LinNatAtomicStoreI64(&gRetry.status, CORO_RUNNING)
+				gRetry.status = CORO_RUNNING
 				NatSetRecoverTop(gRetry.recoverTop)
 				LinRtGcInhibitSet(gRetry.gcInhibit)
 				RestoreCoroUserTls(gRetry)
@@ -802,6 +831,28 @@ fun WorkerLoop(m: *RtNatWorker) {
 				WorkerUnparkSelf(m)
 			} else {
 				WorkerUnparkSelf(m)
+			}
+		}
+	}
+}
+
+@Inline
+@NoGC
+fun NatParkFinishPostSwitch() {
+	unsafe {
+		if let .Some(curM) = gTlsCurWorker {
+			if let .Some(pg) = curM.pendingParkCoro {
+				if curM.pendingParkState == CORO_WAITING {
+					let ulOpt = curM.pendingUnlockPtr
+					curM.pendingParkCoro = .None
+					curM.pendingUnlockPtr = .None
+					pg.status = CORO_WAITING
+					if let .Some(ul) = ulOpt {
+						RtUnlock(ul)
+					}
+				} else {
+					SchedFinalizePending(curM)
+				}
 			}
 		}
 	}
@@ -863,6 +914,47 @@ fun NatParkOnLock(unlockPtr: ?*I64, stateAfter: I64) {
 			}
 			SchedSyncTlsP(m)
 		}
+		// Fast path: direct coroutine-to-coroutine handoff on background workers,
+		// skipping the intermediate `WorkerLoop` context switch while periodically falling back
+		// every 64 switches (or on STW/preemption/shutdown) for safepoints, timers, and fairness.
+		if (stateAfter == CORO_WAITING || stateAfter == CORO_RUNNABLE) && m.id != 0 &&
+				LinNatAtomicLoadI64(&gStwRequested) == 0 &&
+				LinNatAtomicLoadI64(&m.preemptRequested) == 0 &&
+				LinNatAtomicLoadI64(&gSchedShutdown) == 0 {
+			let nextSeq = m.schedSeq + 1
+			if (nextSeq & 63) != 0 {
+				var nextOpt: ?*RtNatCoro = .None
+				if let .Some(rn) = m.runnext {
+					if rn.isMainCoro == 0 && rn as I64 != g as I64 {
+						m.runnext = .None
+						nextOpt = .Some(rn)
+					}
+				} else if stateAfter == CORO_RUNNABLE && m.runqIdx >= 0 {
+					if let .Some(lg) = PopLocalRunQ(m.runqIdx) {
+						if lg.isMainCoro == 0 && lg as I64 != g as I64 {
+							nextOpt = .Some(lg)
+						} else {
+							PushLocalRunQ(m.runqIdx, lg)
+						}
+					}
+				}
+				if let .Some(nextG) = nextOpt {
+					m.pendingParkCoro = .Some(g)
+					m.pendingParkState = stateAfter
+					m.pendingUnlockPtr = unlockPtr
+					m.curCoro = .Some(nextG)
+					gTlsCurCoro = .Some(nextG)
+					m.schedSeq = nextSeq
+					nextG.status = CORO_RUNNING
+					NatSetRecoverTop(nextG.recoverTop)
+					LinRtGcInhibitSet(nextG.gcInhibit)
+					RestoreCoroUserTls(nextG)
+					LinNatCtxSwitch(&g.ctx as *U64, &nextG.ctx as *U64)
+					NatParkFinishPostSwitch()
+					return
+				}
+			}
+		}
 		m.pendingParkCoro = .Some(g)
 		m.pendingParkState = stateAfter
 		m.pendingUnlockPtr = unlockPtr
@@ -870,6 +962,7 @@ fun NatParkOnLock(unlockPtr: ?*I64, stateAfter: I64) {
 		LinNatAtomicStoreI64(&m.inCoro, 0)
 		gTlsCurCoro = .None
 		LinNatCtxSwitch(&g.ctx as *U64, &m.schedCtx as *U64)
+		NatParkFinishPostSwitch()
 	}
 }
 
@@ -1216,6 +1309,7 @@ fun EnsureSchedStarted() {
 
 		gSysmonStopEvent = NatOsEventCreate(true, false)
 		gSysmonHandle = NatOsSpawnSysmon()
+		gSchedUserTlsSize = LinNatUserTlsSize()
 		LinNatAtomicStoreI64(&gSchedInited, 1)
 		RtUnlock(&gSchedInitLock)
 	}
@@ -1270,6 +1364,38 @@ fun SchedTryPrepareTaskPanic(msgData: *CChar, msgLen: I64) -> Bool {
 }
 
 @NoGC
+fun WakeDetachedWaiters(head: ?*NatWaiter) {
+	unsafe {
+		var wakeBuf: Array[*RtNatCoro, 64] = Array.Zero()
+		var nWake: I64 = 0
+		var cur = head
+		for true {
+			let w = match cur {
+				.Some(p) => p
+				.None => break
+			}
+			cur = w.next
+			w.next = .None
+			let g = w.g
+			w.ok = 1
+			w.handedOff = 1
+			w.woken = 1
+			if !(g as I64 == 0) {
+				wakeBuf[nWake] = g
+				nWake += 1
+				if nWake == 64 {
+					EnqueueCoroBatch(wakeBuf.AsPtr(), nWake)
+					nWake = 0
+				}
+			}
+		}
+		if nWake > 0 {
+			EnqueueCoroBatch(wakeBuf.AsPtr(), nWake)
+		}
+	}
+}
+
+@NoGC
 @NoReturn
 fun SchedFinishTaskPanicExit() {
 	unsafe {
@@ -1281,10 +1407,16 @@ fun SchedFinishTaskPanicExit() {
 				tPtr.raceHistory = g.raceHistory
 				RtLock(&tPtr.stateLock, RANK_SYNC_OBJ)
 				LinNatAtomicStoreI64(&tPtr.stateDone, 1)
-				if let .Some(_) = tPtr.waitHead {
-					WakeAllWaiters(&tPtr.waitHead as *?*NatWaiter, &tPtr.waitTail as *?*NatWaiter)
+				let wHead: ?*NatWaiter = match tPtr.waitHead {
+					.Some(p) => .Some(p as *NatWaiter)
+					.None => .None
 				}
+				tPtr.waitHead = .None
+				tPtr.waitTail = .None
 				RtUnlock(&tPtr.stateLock)
+				if let .Some(_) = wHead {
+					WakeDetachedWaiters(wHead)
+				}
 			}
 			if let .Some(exitW) = gTlsCurWorker {
 				exitW.pendingExitCoro = .Some(g)
@@ -1305,6 +1437,9 @@ pub fun LinNatCoroEntry() {
 		let m = match gTlsCurWorker {
 			.Some(p) => p
 			.None => return
+		}
+		if let .Some(_) = m.pendingParkCoro {
+			SchedFinalizePending(m)
 		}
 		let g = match m.curCoro {
 			.Some(p) => p
@@ -1327,10 +1462,16 @@ pub fun LinNatCoroEntry() {
 			tPtr.raceHistory = g.raceHistory
 			RtLock(&tPtr.stateLock, RANK_SYNC_OBJ)
 			LinNatAtomicStoreI64(&tPtr.stateDone, 1)
-			if let .Some(_) = tPtr.waitHead {
-				WakeAllWaiters(&tPtr.waitHead as *?*NatWaiter, &tPtr.waitTail as *?*NatWaiter)
+			let wHead: ?*NatWaiter = match tPtr.waitHead {
+				.Some(p) => .Some(p as *NatWaiter)
+				.None => .None
 			}
+			tPtr.waitHead = .None
+			tPtr.waitTail = .None
 			RtUnlock(&tPtr.stateLock)
+			if let .Some(_) = wHead {
+				WakeDetachedWaiters(wHead)
+			}
 		} else if let .Some(dfn) = g.detachedFn {
 			let denv = match g.detachedEnv {
 				.Some(p) => p
