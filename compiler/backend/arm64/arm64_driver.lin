@@ -310,7 +310,19 @@ def Arm64Linker {
 		}
 
 		let nF = prog.funcs.Len()
-		if nF >= 32 {
+		let cacheRoot = if self.cacheRoot != "" {
+			self.cacheRoot
+		} else {
+			prog.session.modCacheRoot
+		}
+		let compilerSig = if self.cacheCompilerSig != "" {
+			self.cacheCompilerSig
+		} else {
+			prog.session.modCacheCompilerSig
+		}
+		let useObjCache = !self.hotUpdateMode && cacheRoot != "" && compilerSig != "" &&
+			natcore.BackOsEnv("LIN_CACHE") != "0"
+		if nF >= 32 || (useObjCache && nF > 0) {
 			self.assem.code.AlignTo(4, 0)
 			let shouldEmit: List[Bool] = []
 			let seenNames: Set[String] = []
@@ -333,30 +345,6 @@ def Arm64Linker {
 			}
 			natcore.NatSortIndicesByKey(workOrder, workKeys)
 			let nWorkers = natcore.NatBackendWorkers(6)
-			let workerBuckets: List[List[I64]] = []
-			var w = 0
-			for w < nWorkers {
-				workerBuckets.Push([])
-				w += 1
-			}
-			var wi = 0
-			for wi < workOrder.Len() {
-				let band = wi / nWorkers
-				let rem = wi % nWorkers
-				let targetW = if (band & 1) == 0 {
-					rem
-				} else {
-					nWorkers - 1 - rem
-				}
-				workerBuckets[targetW].Push(workOrder[wi])
-				wi += 1
-			}
-			let shards: List[?^Arm64Linker] = []
-			fi = 0
-			for fi < nF {
-				shards.Push(.None)
-				fi += 1
-			}
 			let roSpec = self.target
 			let roRdataAddrs = self.rdataAddrs
 			let roDataAddrs = self.dataAddrs
@@ -369,140 +357,476 @@ def Arm64Linker {
 			for s in self.preDefinedSyms {
 				roPreDef.Add(s)
 			}
+			let roImpAbis = self.importedFuncAbis
 			let roLmodMode = self.lmodMode
 			let roTls = self.tlsOffsets
 			let roFullRt = self.fullRuntime
 			let roIsShared = self.isShared
+			let roNoLibc = self.noLibc
 			let roUseLinSys = self.useLinuxSyscall
 			let roSharedName = self.sharedName
 			let roPanicSym = self.panicHandlerSym
 			let roHotMode = self.hotUpdateMode
 			let roHotIds = self.hotFuncIds
 			let roRegPairRet = self.regPairRetFuncs
-			let funcs = prog.funcs
-			let tasks: List[Task[I64]] = []
-			w = 0
-			for w < nWorkers {
-				let myList = workerBuckets[w]
-				let tk = spawn {
-					for idx in myList {
-						var sh = Arm64Linker{
-							target: roSpec
-							assem: Arm64Asm.New()
-							rdata: natcore.NatBuf.New()
-							data: natcore.NatBuf.New()
-							fnAddrs: [:]
-							rdataAddrs: roRdataAddrs
-							dataAddrs: roDataAddrs
-							descSmallClass: roDescSmallClass
-							usedExterns: []
-							externSet: []
-							externLibs: [:]
-							definedSyms: []
-							preDefinedSyms: roPreDef
-							allFuncs: roAllFuncs
-							tlsOffsets: roTls
-							tlsTotalSize: 0
-							userTlsOff: 0
-							userTlsSize: 0
-							stackFuncs: []
-							stackFuncAggs: []
-							stackSites: []
-							fullRuntime: roFullRt
-							curVRegRegs: []
-							curSaveRegs: []
-							curSaveOffs: []
-							regPairRetFuncs: roRegPairRet
-							isShared: roIsShared
-							useLinuxSyscall: roUseLinSys
-							sharedName: roSharedName
-							panicHandlerSym: roPanicSym
-							exportSyms: []
-							debugFuncs: []
-							hotUpdateMode: roHotMode
-							hotFuncIds: roHotIds
-							hotFuncCount: 0
-							lmodMode: roLmodMode
-							errors: []
-						}
-						sh.EmitIrFunc(funcs[idx], prog)
-						shards[idx] = .Some(box sh)
-					}
-					0
-				}
-				tasks.Push(tk)
-				w += 1
-			}
-			for tk in tasks {
-				_ = tk.Join()
-			}
-			let alignSpeed = match prog.session.optMode {
+			let roHasOptOverride = self.hasOptOverride
+			let roOptModeOverride = self.optModeOverride
+			let roCpuMaskOverride = self.cpuMaskOverride
+			let effOpt = self.EffectiveOptMode(prog)
+			let effCpuMask = self.EffectiveCpuMask(prog)
+			let alignSpeed = match effOpt {
 				.Speed => true
 				_ => false
 			}
-			fi = 0
-			for fi < nF {
-				if let .Some(sh) = shards[fi] {
-					let fn = prog.funcs[fi]
-					if alignSpeed {
-						for (self.assem.Pos() & 15) != 0 {
-							self.assem.Nop()
+			let funcs = prog.funcs
+
+			if useObjCache && workOrder.Len() > 0 {
+				let doTime = self.cacheTimings || prog.session.IsTimings()
+				let tObj0 = if doTime { time.NowNanos() } else { 0 }
+				let objDir = cacheRoot + "/obj"
+				let optName = ir.OptModeName(effOpt)
+				var archFlags: U64 = if alignSpeed { 1u64 } else { 0u64 }
+				if roLmodMode {
+					archFlags = archFlags | 16u64
+				}
+				let bundlePaths: List[String] = []
+				let fnBundleIdx: List[I64] = []
+				natcore.NatPrepareObjBundles(
+					objDir,
+					roSpec.ShortName(),
+					roIsShared,
+					roNoLibc,
+					roUseLinSys,
+					roFullRt,
+					effCpuMask,
+					optName,
+					archFlags,
+					self.cacheScopeKey,
+					funcs,
+					shouldEmit,
+					bundlePaths,
+					fnBundleIdx,
+				)
+				let nBundles = bundlePaths.Len()
+				let loadedBundles: List[Map[String, ^natcore.NatArchObjFuncShard]] = []
+				var bi = 0
+				for bi < nBundles {
+					loadedBundles.Push([:])
+					bi += 1
+				}
+				natcore.NatLoadObjBundlesParallel(bundlePaths, loadedBundles)
+				let tAfterLoad = if doTime { time.NowNanos() } else { 0 }
+
+				let fnHashes: List[String] = []
+				let objShards: List[?^natcore.NatArchObjFuncShard] = []
+				let rawErrShards: List[?^Arm64Linker] = []
+				fi = 0
+				for fi < nF {
+					fnHashes.Push("")
+					objShards.Push(.None)
+					rawErrShards.Push(.None)
+					fi += 1
+				}
+				let baseH = natcore.NatComputeProgBaseHash(
+					compilerSig,
+					roSpec,
+					roIsShared,
+					roNoLibc,
+					roUseLinSys,
+					roFullRt,
+					effCpuMask,
+					optName,
+					archFlags,
+					roPanicSym,
+					roAllFuncs,
+					roPreDef,
+				)
+				natcore.NatHashFuncsParallel(
+					baseH,
+					funcs,
+					prog,
+					workOrder,
+					nWorkers,
+					roRegPairRet,
+					roAllFuncs,
+					roPreDef,
+					roImpAbis,
+					roTls,
+					roDescSmallClass,
+					fnHashes,
+				)
+				let tAfterHash = if doTime { time.NowNanos() } else { 0 }
+
+				let missOrder: List[I64] = []
+				var hitCount = 0
+				for idx in workOrder {
+					let bIdx = fnBundleIdx[idx]
+					let fn = funcs[idx]
+					let wantH = fnHashes[idx]
+					var hit = false
+					if bIdx >= 0 {
+						if let .Some(cached) = loadedBundles[bIdx].Get(fn.name) {
+							if cached.contentHash == wantH {
+								objShards[idx] = .Some(cached)
+								hitCount += 1
+								hit = true
+							}
 						}
 					}
-					let baseOff = self.assem.code.Len()
-					self.assem.code.AppendU8List(sh.assem.code.bytes, sh.assem.code.bytes.Len())
-					for rel in sh.assem.relocs {
-						self.assem.relocs.Push(Arm64Reloc{
-							off: rel.off + baseOff
-							sym: rel.sym
-							addend: rel.addend
-							kind: rel.kind
-							sec: rel.sec
-						})
-					}
-					self.definedSyms.Add(fn.name)
-					self.fnAddrs.Set(fn.name, baseOff + sh.fnAddrs.GetOr(fn.name, 0))
-					if fn.isWeak {
-						self.weakSyms.Add(fn.name)
-					} else {
-						_ = self.weakSyms.Delete(fn.name)
-					}
-					let newFuncIdx = self.stackFuncs.Len()
-					for sf in sh.stackFuncs {
-						self.stackFuncs.Push(natcore.NatStackFuncRec{
-							startOff: sf.startOff + baseOff
-							endOff: sf.endOff + baseOff
-							saveRegsPacked: sf.saveRegsPacked
-							ptrOffs: sf.ptrOffs
-							traceSym: sf.traceSym
-						})
-					}
-					for aggs in sh.stackFuncAggs {
-						self.stackFuncAggs.Push(aggs)
-					}
-					for ss in sh.stackSites {
-						self.stackSites.Push(natcore.NatStackSiteRec{
-							retOff: ss.retOff + baseOff
-							funcIdx: newFuncIdx
-							liveRegMask: ss.liveRegMask
-							extraPtrs: ss.extraPtrs
-							extraAggs: ss.extraAggs
-						})
-					}
-					for df in sh.debugFuncs {
-						var dfCopy = df
-						dfCopy.startOff += baseOff
-						dfCopy.endOff += baseOff
-						self.debugFuncs.Push(dfCopy)
-					}
-					for sym in sh.usedExterns {
-						self.RegisterExtern(sym, sh.externLibs.GetOr(sym, ""))
-					}
-					for err in sh.errors {
-						self.errors.Push(err)
+					if !hit {
+						missOrder.Push(idx)
 					}
 				}
-				fi += 1
+
+				if missOrder.Len() > 0 {
+					let missBuckets: List[List[I64]] = []
+					var w = 0
+					for w < nWorkers {
+						missBuckets.Push([])
+						w += 1
+					}
+					var wi = 0
+					for wi < missOrder.Len() {
+						let band = wi / nWorkers
+						let rem = wi % nWorkers
+						let targetW = if (band & 1) == 0 {
+							rem
+						} else {
+							nWorkers - 1 - rem
+						}
+						missBuckets[targetW].Push(missOrder[wi])
+						wi += 1
+					}
+					let missTasks: List[Task[I64]] = []
+					w = 0
+					for w < nWorkers {
+						let myList = missBuckets[w]
+						let tk = spawn {
+							for idx in myList {
+								let fn = funcs[idx]
+								var sh = Arm64Linker{
+									target: roSpec
+									assem: Arm64Asm.New()
+									rdata: natcore.NatBuf.New()
+									data: natcore.NatBuf.New()
+									fnAddrs: [:]
+									rdataAddrs: roRdataAddrs
+									dataAddrs: roDataAddrs
+									descSmallClass: roDescSmallClass
+									usedExterns: []
+									externSet: []
+									externLibs: [:]
+									definedSyms: []
+									preDefinedSyms: roPreDef
+									allFuncs: roAllFuncs
+									tlsOffsets: roTls
+									tlsTotalSize: 0
+									userTlsOff: 0
+									userTlsSize: 0
+									stackFuncs: []
+									stackFuncAggs: []
+									stackSites: []
+									fullRuntime: roFullRt
+									curVRegRegs: []
+									curSaveRegs: []
+									curSaveOffs: []
+									regPairRetFuncs: roRegPairRet
+									importedFuncAbis: roImpAbis
+									isShared: roIsShared
+									noLibc: roNoLibc
+									useLinuxSyscall: roUseLinSys
+									sharedName: roSharedName
+									panicHandlerSym: roPanicSym
+									exportSyms: []
+									debugFuncs: []
+									hotUpdateMode: false
+									hotFuncIds: roHotIds
+									hotFuncCount: 0
+									lmodMode: roLmodMode
+									hasOptOverride: roHasOptOverride
+									optModeOverride: roOptModeOverride
+									cpuMaskOverride: roCpuMaskOverride
+									cpuBaselineMask: effCpuMask
+									errors: []
+								}
+								sh.EmitIrFunc(fn, prog)
+								if sh.errors.Len() > 0 {
+									rawErrShards[idx] = .Some(box sh)
+								} else {
+									let ueLibs: List[String] = List[String].WithCapacity(sh.usedExterns.Len())
+									for sym in sh.usedExterns {
+										ueLibs.Push(sh.externLibs.GetOr(sym, ""))
+									}
+									objShards[idx] = .Some(box natcore.NatArchObjFuncShard{
+										funcName: fn.name
+										contentHash: fnHashes[idx]
+										codeBytes: sh.assem.code.bytes
+										relocs: sh.assem.relocs
+										fnAddrOff: sh.fnAddrs.GetOr(fn.name, 0)
+										stackFuncs: sh.stackFuncs
+										stackFuncAggs: sh.stackFuncAggs
+										stackSites: sh.stackSites
+										debugFuncs: sh.debugFuncs
+										usedExterns: sh.usedExterns
+										usedExternLibs: ueLibs
+									})
+								}
+							}
+							0
+						}
+						missTasks.Push(tk)
+						w += 1
+					}
+					for tk in missTasks {
+						_ = tk.Join()
+					}
+				}
+				let tAfterEmit = if doTime { time.NowNanos() } else { 0 }
+
+				fi = 0
+				for fi < nF {
+					if let .Some(os) = objShards[fi] {
+						let fn = prog.funcs[fi]
+						if alignSpeed && !fn.isNaked {
+							for (self.assem.Pos() & 15) != 0 {
+								self.assem.Nop()
+							}
+						}
+						let baseOff = self.assem.code.Len()
+						self.assem.code.AppendU8List(os.codeBytes, os.codeBytes.Len())
+						for rel in os.relocs {
+							self.assem.relocs.Push(Arm64Reloc{
+								off: rel.off + baseOff
+								sym: rel.sym
+								addend: rel.addend
+								kind: rel.kind
+								sec: rel.sec
+							})
+						}
+						self.definedSyms.Add(fn.name)
+						self.fnAddrs.Set(fn.name, baseOff + os.fnAddrOff)
+						if fn.isWeak {
+							self.weakSyms.Add(fn.name)
+						} else {
+							_ = self.weakSyms.Delete(fn.name)
+						}
+						let newFuncIdx = self.stackFuncs.Len()
+						for sf in os.stackFuncs {
+							self.stackFuncs.Push(natcore.NatStackFuncRec{
+								startOff: sf.startOff + baseOff
+								endOff: sf.endOff + baseOff
+								saveRegsPacked: sf.saveRegsPacked
+								ptrOffs: sf.ptrOffs
+								traceSym: sf.traceSym
+							})
+						}
+						for aggs in os.stackFuncAggs {
+							self.stackFuncAggs.Push(aggs)
+						}
+						for ss in os.stackSites {
+							self.stackSites.Push(natcore.NatStackSiteRec{
+								retOff: ss.retOff + baseOff
+								funcIdx: newFuncIdx + ss.funcIdx
+								liveRegMask: ss.liveRegMask
+								extraPtrs: ss.extraPtrs
+								extraAggs: ss.extraAggs
+							})
+						}
+						for df in os.debugFuncs {
+							var dfCopy = df
+							dfCopy.startOff += baseOff
+							dfCopy.endOff += baseOff
+							self.debugFuncs.Push(dfCopy)
+						}
+						var ui = 0
+						for ui < os.usedExterns.Len() {
+							let ulib = if ui < os.usedExternLibs.Len() {
+								os.usedExternLibs[ui]
+							} else {
+								""
+							}
+							self.RegisterExtern(os.usedExterns[ui], ulib)
+							ui += 1
+						}
+					} else if let .Some(sh) = rawErrShards[fi] {
+						for err in sh.errors {
+							self.errors.Push(err)
+						}
+					}
+					fi += 1
+				}
+
+				let nDirty = natcore.NatSaveDirtyObjBundles(
+					objDir,
+					missOrder,
+					workOrder,
+					funcs,
+					fnBundleIdx,
+					bundlePaths,
+					objShards,
+					loadedBundles,
+				)
+				let tAfterSave = if doTime { time.NowNanos() } else { 0 }
+				if doTime {
+					Println("[timing:lobj-cache] arch=aarch64 funcs=" + workOrder.Len().ToString() +
+						" hit=" + hitCount.ToString() + " miss=" + missOrder.Len().ToString() +
+						" bundles=" + nBundles.ToString() + " dirty=" + nDirty.ToString() +
+						" load=" + ((tAfterLoad - tObj0) / 1000000).ToString() + "ms" + " hash=" +
+						((tAfterHash - tAfterLoad) / 1000000).ToString() + "ms" + " emit=" +
+						((tAfterEmit - tAfterHash) / 1000000).ToString() + "ms" + " save=" +
+						((tAfterSave - tAfterEmit) / 1000000).ToString() + "ms")
+				}
+			} else {
+				let workerBuckets: List[List[I64]] = []
+				var w = 0
+				for w < nWorkers {
+					workerBuckets.Push([])
+					w += 1
+				}
+				var wi = 0
+				for wi < workOrder.Len() {
+					let band = wi / nWorkers
+					let rem = wi % nWorkers
+					let targetW = if (band & 1) == 0 {
+						rem
+					} else {
+						nWorkers - 1 - rem
+					}
+					workerBuckets[targetW].Push(workOrder[wi])
+					wi += 1
+				}
+				let shards: List[?^Arm64Linker] = []
+				fi = 0
+				for fi < nF {
+					shards.Push(.None)
+					fi += 1
+				}
+				let tasks: List[Task[I64]] = []
+				w = 0
+				for w < nWorkers {
+					let myList = workerBuckets[w]
+					let tk = spawn {
+						for idx in myList {
+							var sh = Arm64Linker{
+								target: roSpec
+								assem: Arm64Asm.New()
+								rdata: natcore.NatBuf.New()
+								data: natcore.NatBuf.New()
+								fnAddrs: [:]
+								rdataAddrs: roRdataAddrs
+								dataAddrs: roDataAddrs
+								descSmallClass: roDescSmallClass
+								usedExterns: []
+								externSet: []
+								externLibs: [:]
+								definedSyms: []
+								preDefinedSyms: roPreDef
+								allFuncs: roAllFuncs
+								tlsOffsets: roTls
+								tlsTotalSize: 0
+								userTlsOff: 0
+								userTlsSize: 0
+								stackFuncs: []
+								stackFuncAggs: []
+								stackSites: []
+								fullRuntime: roFullRt
+								curVRegRegs: []
+								curSaveRegs: []
+								curSaveOffs: []
+								regPairRetFuncs: roRegPairRet
+								importedFuncAbis: roImpAbis
+								isShared: roIsShared
+								noLibc: roNoLibc
+								useLinuxSyscall: roUseLinSys
+								sharedName: roSharedName
+								panicHandlerSym: roPanicSym
+								exportSyms: []
+								debugFuncs: []
+								hotUpdateMode: roHotMode
+								hotFuncIds: roHotIds
+								hotFuncCount: 0
+								lmodMode: roLmodMode
+								hasOptOverride: roHasOptOverride
+								optModeOverride: roOptModeOverride
+								cpuMaskOverride: roCpuMaskOverride
+								cpuBaselineMask: effCpuMask
+								errors: []
+							}
+							sh.EmitIrFunc(funcs[idx], prog)
+							shards[idx] = .Some(box sh)
+						}
+						0
+					}
+					tasks.Push(tk)
+					w += 1
+				}
+				for tk in tasks {
+					_ = tk.Join()
+				}
+				fi = 0
+				for fi < nF {
+					if let .Some(sh) = shards[fi] {
+						let fn = prog.funcs[fi]
+						if alignSpeed && !fn.isNaked {
+							for (self.assem.Pos() & 15) != 0 {
+								self.assem.Nop()
+							}
+						}
+						let baseOff = self.assem.code.Len()
+						self.assem.code.AppendU8List(sh.assem.code.bytes, sh.assem.code.bytes.Len())
+						for rel in sh.assem.relocs {
+							self.assem.relocs.Push(Arm64Reloc{
+								off: rel.off + baseOff
+								sym: rel.sym
+								addend: rel.addend
+								kind: rel.kind
+								sec: rel.sec
+							})
+						}
+						self.definedSyms.Add(fn.name)
+						self.fnAddrs.Set(fn.name, baseOff + sh.fnAddrs.GetOr(fn.name, 0))
+						if fn.isWeak {
+							self.weakSyms.Add(fn.name)
+						} else {
+							_ = self.weakSyms.Delete(fn.name)
+						}
+						let newFuncIdx = self.stackFuncs.Len()
+						for sf in sh.stackFuncs {
+							self.stackFuncs.Push(natcore.NatStackFuncRec{
+								startOff: sf.startOff + baseOff
+								endOff: sf.endOff + baseOff
+								saveRegsPacked: sf.saveRegsPacked
+								ptrOffs: sf.ptrOffs
+								traceSym: sf.traceSym
+							})
+						}
+						for aggs in sh.stackFuncAggs {
+							self.stackFuncAggs.Push(aggs)
+						}
+						for ss in sh.stackSites {
+							self.stackSites.Push(natcore.NatStackSiteRec{
+								retOff: ss.retOff + baseOff
+								funcIdx: newFuncIdx + ss.funcIdx
+								liveRegMask: ss.liveRegMask
+								extraPtrs: ss.extraPtrs
+								extraAggs: ss.extraAggs
+							})
+						}
+						for df in sh.debugFuncs {
+							var dfCopy = df
+							dfCopy.startOff += baseOff
+							dfCopy.endOff += baseOff
+							self.debugFuncs.Push(dfCopy)
+						}
+						for sym in sh.usedExterns {
+							self.RegisterExtern(sym, sh.externLibs.GetOr(sym, ""))
+						}
+						for err in sh.errors {
+							self.errors.Push(err)
+						}
+					}
+					fi += 1
+				}
 			}
 		} else {
 			for fn in prog.funcs {
@@ -708,6 +1032,14 @@ pub fun CompileNativeArm64FullImplWithSession(
 	}
 
 	var lk = Arm64Linker.NewForSpec(spec)
+	lk.noLibc = noLibc
+	lk.hasOptOverride = true
+	lk.optModeOverride = userSess.optMode
+	lk.cpuMaskOverride = userSess.CpuBaselineForArch("aarch64")
+	lk.cpuBaselineMask = lk.cpuMaskOverride
+	lk.cacheRoot = userSess.modCacheRoot
+	lk.cacheCompilerSig = userSess.modCacheCompilerSig
+	lk.cacheTimings = timing
 	lk.isShared = isShared
 	lk.sharedName = manifest.BaseNameOf(outExe)
 	lk.panicHandlerSym = userIr.panicHandlerSym

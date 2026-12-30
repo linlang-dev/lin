@@ -1,0 +1,1508 @@
+@file:When(BuildTarget.HAS_THREADS)
+
+// Architecture-neutral function-level machine-code shard cache (.lobj, magic LINOBJ03):
+// - Shared by ARM64, RV64, and LoongArch64 backends in `compiler/backend/natcore`.
+// - Groups per-function compiled machine-code shards into one `.lobj` bundle per source directory,
+//   isolated by target spec, shared/noLibc/syscall/fullRuntime flags, CPU baseline mask, `--opt`
+//   tier, and backend-specific codegen flags.
+// - Each shard is keyed by `funcName` and validated by a 128-bit content hash covering the
+//   compiler signature, target & codegen flags, runtime helper presence, post-irOpt IrFunc,
+//   canonicalized referenced layouts (including traceSym availability), callee regPairRet/ABI,
+//   extern ABI/blockingMode, TLS offsets, and small-alloc class descriptors.
+// - Cache hits skip register allocation and instruction emission while preserving 100%
+//   bit-for-bit identical output compared to cold compilation.
+
+import core.atomic
+import dwarf
+import ir
+import std.hash
+import target
+
+pub const NAT_OBJ_MAGIC_0: U8 = 76 // 'L'
+pub const NAT_OBJ_MAGIC_1: U8 = 73 // 'I'
+pub const NAT_OBJ_MAGIC_2: U8 = 78 // 'N'
+pub const NAT_OBJ_MAGIC_3: U8 = 79 // 'O'
+pub const NAT_OBJ_MAGIC_4: U8 = 66 // 'B'
+pub const NAT_OBJ_MAGIC_5: U8 = 74 // 'J'
+pub const NAT_OBJ_MAGIC_6: U8 = 48 // '0'
+pub const NAT_OBJ_MAGIC_7: U8 = 51 // '3'
+
+pub const NAT_OBJ_MAX_STALE_EXTRA: I64 = 1024
+
+pub struct NatArchObjFuncShard {
+	pub funcName: String
+	pub contentHash: String
+	pub codeBytes: List[U8]
+	pub relocs: List[NatArchReloc]
+	pub fnAddrOff: I64
+	pub stackFuncs: List[NatStackFuncRec]
+	pub stackFuncAggs: List[List[NatStackAggItem]]
+	pub stackSites: List[NatStackSiteRec]
+	pub debugFuncs: List[dwarf.DwarfFuncRec]
+	pub usedExterns: List[String]
+	pub usedExternLibs: List[String]
+	pub extraExternLibKeys: List[String] = []
+	pub extraExternLibVals: List[String] = []
+	pub inlineStrings: List[String] = []
+	pub inlineStrSyms: List[String] = []
+}
+
+pub struct NatObjHasher {
+	pub inner: hash.FastHasher128
+}
+
+def NatObjHasher {
+	pub fun New() -> NatObjHasher {
+		NatObjHasher{ inner: hash.FastHasher128.New() }
+	}
+
+	pub fun FromSeed(s1: U64, s2: U64) -> NatObjHasher {
+		NatObjHasher{ inner: hash.FastHasher128.FromSeed(s1, s2) }
+	}
+
+	pub fun FeedU8(var self, b: U8) {
+		self.inner.FeedU8(b)
+	}
+
+	pub fun FeedI64(var self, x: I64) {
+		self.inner.FeedI64(x)
+	}
+
+	pub fun FeedU64(var self, u: U64) {
+		self.inner.FeedU64(u)
+	}
+
+	pub fun FeedBool(var self, b: Bool) {
+		self.inner.FeedBool(b)
+	}
+
+	pub fun FeedStr(var self, s: String) {
+		self.inner.FeedStr(s)
+	}
+
+	pub fun Hex(self) -> String {
+		self.inner.Hex()
+	}
+
+	pub fun Hex64(self) -> String {
+		self.inner.Hex64()
+	}
+}
+
+pub fun NatObjDirKey(sourceFile: String) -> String {
+	if sourceFile == "" {
+		return "__synth"
+	}
+	var lastSep = -1
+	var i = 0
+	let n = sourceFile.Len()
+	for i < n {
+		let ch = sourceFile.ByteAt(i)
+		if ch == 47u8 || ch == 92u8 {
+			lastSep = i
+		}
+		i += 1
+	}
+	if lastSep <= 0 {
+		return "__root"
+	}
+	let sb = StringBuilder.WithCapacity(lastSep)
+	i = 0
+	for i < lastSep {
+		let ch = sourceFile.ByteAt(i)
+		sb.AppendByte(if ch == 92u8 { 47u8 } else { ch })
+		i += 1
+	}
+	sb.Build()
+}
+
+pub fun NatObjBundleFileName(
+	specShort: String,
+	isShared: Bool,
+	noLibc: Bool,
+	useLinuxSys: Bool,
+	fullRuntime: Bool,
+	cpuMask: U64,
+	optName: String,
+	archFlags: U64,
+	scopeKey: String,
+	dirKey: String,
+) -> String {
+	var h = NatObjHasher.New()
+	h.FeedStr("LINOBJ03_BUNDLE")
+	h.FeedStr(specShort)
+	h.FeedBool(isShared)
+	h.FeedBool(noLibc)
+	h.FeedBool(useLinuxSys)
+	h.FeedBool(fullRuntime)
+	h.FeedU64(cpuMask)
+	h.FeedStr(optName)
+	h.FeedU64(archFlags)
+	h.FeedStr(scopeKey)
+	h.FeedStr(dirKey)
+	specShort + "_" + h.Hex64() + ".lobj"
+}
+
+pub fun NatComputeProgBaseHash(
+	compilerSig: String,
+	spec: target.TargetSpec,
+	isShared: Bool,
+	noLibc: Bool,
+	useLinuxSys: Bool,
+	fullRuntime: Bool,
+	cpuMask: U64,
+	optName: String,
+	archFlags: U64,
+	panicHandlerSym: String,
+	roAllFuncs: Map[String, ^ir.IrFunc],
+	roPreDef: Set[String],
+) -> NatObjHasher {
+	var h = NatObjHasher.New()
+	h.FeedStr("LINOBJ03")
+	h.FeedStr(compilerSig)
+	h.FeedStr(spec.ShortName())
+	h.FeedBool(isShared)
+	h.FeedBool(noLibc)
+	h.FeedBool(useLinuxSys)
+	h.FeedBool(fullRuntime)
+	h.FeedU64(cpuMask)
+	h.FeedStr(optName)
+	h.FeedU64(archFlags)
+	h.FeedStr(panicHandlerSym)
+	h.FeedBool(roAllFuncs.Has("lin_panic_dump_backtrace") || roPreDef.Has("lin_panic_dump_backtrace"))
+	h.FeedBool(roAllFuncs.Has("lin_gc_enter_blocking") || roPreDef.Has("lin_gc_enter_blocking"))
+	h.FeedBool(roAllFuncs.Has("lin_sched_enter_syscall_fast") || roPreDef.Has("lin_sched_enter_syscall_fast"))
+	h.FeedBool(roAllFuncs.Has("lin_sched_exit_syscall_fast") || roPreDef.Has("lin_sched_exit_syscall_fast"))
+	h.FeedBool(roAllFuncs.Has("lin_gc_alloc_noscan") || roPreDef.Has("lin_gc_alloc_noscan"))
+	h.FeedBool(roAllFuncs.Has("lin_gc_alloc_small_scan") || roPreDef.Has("lin_gc_alloc_small_scan"))
+	h
+}
+
+fun NatHashLayoutCanon(
+	var h: NatObjHasher,
+	lid: I64,
+	prog: ^ir.IrProgram,
+	roAllFuncs: Map[String, ^ir.IrFunc],
+	roPreDef: Set[String],
+	lidMap: Map[I64, I64],
+	var nextLid: I64,
+) {
+	if lid < 0 || lid >= prog.layouts.Len() {
+		h.FeedI64(-1)
+		return
+	}
+	if lidMap.Has(lid) {
+		h.FeedI64(lidMap.GetOr(lid, -1))
+		return
+	}
+	let cid = nextLid
+	nextLid += 1
+	lidMap.Set(lid, cid)
+	h.FeedI64(cid)
+	let lay = prog.layouts[lid]
+	h.FeedStr(lay.key)
+	h.FeedI64(lay.size)
+	h.FeedI64(lay.align)
+	h.FeedBool(lay.isManagedPtr)
+	h.FeedBool(lay.isAggregate)
+	h.FeedBool(lay.isEnum)
+	h.FeedBool(lay.hasBaseEnum)
+	h.FeedBool(lay.isArray)
+	h.FeedStr(lay.elemType)
+	h.FeedI64(lay.arrayLen)
+	h.FeedI64(lay.elemStride)
+	h.FeedStr(lay.traceSym)
+	h.FeedBool(lay.traceSym != "" && (roAllFuncs.Has(lay.traceSym) || roPreDef.Has(lay.traceSym)))
+	h.FeedI64(lay.payloadOffset)
+	h.FeedI64(lay.nicheKind)
+	h.FeedI64(lay.nicheSentinel)
+	h.FeedI64(lay.gcPtrOffsets.Len())
+	for off in lay.gcPtrOffsets {
+		h.FeedI64(off)
+	}
+	h.FeedI64(lay.fields.Len())
+	for fl in lay.fields {
+		h.FeedI64(fl.offset)
+		h.FeedI64(fl.size)
+		h.FeedI64(fl.align)
+		NatHashValKind(var h, fl.kind, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+	}
+	if lay.isEnum && !lay.hasBaseEnum {
+		h.FeedI64(lay.variants.Len())
+		for v in lay.variants {
+			h.FeedI64(v.fields.Len())
+			for fl in v.fields {
+				h.FeedI64(fl.offset)
+				h.FeedI64(fl.size)
+				h.FeedI64(fl.align)
+				NatHashValKind(var h, fl.kind, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+			}
+		}
+	}
+}
+
+fun NatHashValKind(
+	var h: NatObjHasher,
+	k: ir.IrValKind,
+	prog: ^ir.IrProgram,
+	roAllFuncs: Map[String, ^ir.IrFunc],
+	roPreDef: Set[String],
+	lidMap: Map[I64, I64],
+	var nextLid: I64,
+) {
+	match k {
+		.Void => h.FeedU8(0u8)
+		.I8 => h.FeedU8(1u8)
+		.I16 => h.FeedU8(2u8)
+		.I32 => h.FeedU8(3u8)
+		.I64 => h.FeedU8(4u8)
+		.U8 => h.FeedU8(5u8)
+		.U16 => h.FeedU8(6u8)
+		.U32 => h.FeedU8(7u8)
+		.U64 => h.FeedU8(8u8)
+		.F32 => h.FeedU8(9u8)
+		.F64 => h.FeedU8(10u8)
+		.Bool => h.FeedU8(11u8)
+		.Ref => h.FeedU8(12u8)
+		.Ptr => h.FeedU8(13u8)
+		.Aggregate(lid) => {
+			h.FeedU8(14u8)
+			NatHashLayoutCanon(var h, lid, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+		}
+	}
+}
+
+fun NatHashI64List(var h: NatObjHasher, xs: List[I64]) {
+	h.FeedI64(xs.Len())
+	for x in xs {
+		h.FeedI64(x)
+	}
+}
+
+pub fun NatHashFuncObjKey(
+	baseH: NatObjHasher,
+	fn: ^ir.IrFunc,
+	prog: ^ir.IrProgram,
+	roRegPairRet: Set[String],
+	roAllFuncs: Map[String, ^ir.IrFunc],
+	roPreDef: Set[String],
+	roImpAbis: Map[String, String],
+	tlsOffsets: Map[String, I64],
+	roDescSmallClass: Map[String, I64],
+) -> String {
+	var h = NatObjHasher.FromSeed(baseH.inner.h1, baseH.inner.h2)
+	let lidMap: Map[I64, I64] = [:]
+	var nextLid: I64 = 0
+
+	h.FeedBool(roRegPairRet.Has(fn.name))
+
+	h.FeedStr(fn.name)
+	h.FeedStr(fn.linName)
+	h.FeedStr(fn.sourceFile)
+	h.FeedI64(fn.sourceLine)
+	h.FeedStr(fn.abi)
+	h.FeedStr(fn.section)
+	h.FeedStr(fn.interruptVec)
+	NatHashValKind(var h, fn.retKind, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+	h.FeedI64(fn.retSize)
+	h.FeedBool(fn.isNoGC)
+	h.FeedBool(fn.isRuntime)
+	h.FeedBool(fn.isNoReturn)
+	h.FeedBool(fn.isExport)
+	h.FeedBool(fn.isWeak)
+	h.FeedBool(fn.isCold)
+	h.FeedBool(fn.isNaked)
+	h.FeedBool(fn.isTailRec)
+	h.FeedBool(fn.isEntryMain)
+	h.FeedBool(fn.hasDefer)
+	h.FeedBool(fn.isVarArg)
+
+	h.FeedI64(fn.params.Len())
+	for p in fn.params {
+		h.FeedStr(p.name)
+		h.FeedStr(p.linType)
+		NatHashValKind(var h, p.kind, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+		h.FeedI64(p.size)
+		h.FeedBool(p.isVar)
+		h.FeedI64(p.slotId)
+	}
+
+	h.FeedI64(fn.slots.Len())
+	for sl in fn.slots {
+		h.FeedI64(sl.id)
+		h.FeedStr(sl.name)
+		h.FeedStr(sl.linType)
+		NatHashLayoutCanon(var h, sl.layoutId, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+		h.FeedI64(sl.size)
+		h.FeedI64(sl.align)
+		h.FeedBool(sl.isGcRoot)
+		h.FeedBool(sl.isPinned)
+		h.FeedBool(sl.isVarParam)
+	}
+
+	h.FeedI64(fn.vregs.Len())
+	for vr in fn.vregs {
+		h.FeedI64(vr.id)
+		NatHashValKind(var h, vr.kind, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+		h.FeedI64(vr.size)
+	}
+
+	h.FeedI64(fn.blocks.Len())
+	for blk in fn.blocks {
+		h.FeedI64(blk.id)
+		h.FeedBool(blk.terminated)
+		h.FeedI64(blk.insts.Len())
+		for inst in blk.insts {
+			match inst {
+				.ConstInt(d, v, k) => {
+					h.FeedU8(1u8)
+					h.FeedI64(d)
+					h.FeedI64(v)
+					NatHashValKind(var h, k, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+				}
+				.ConstFloat(d, s, k) => {
+					h.FeedU8(2u8)
+					h.FeedI64(d)
+					h.FeedStr(s)
+					NatHashValKind(var h, k, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+				}
+				.ConstBool(d, b) => {
+					h.FeedU8(3u8)
+					h.FeedI64(d)
+					h.FeedBool(b)
+				}
+				.ConstStr(d, sym, ln) => {
+					h.FeedU8(4u8)
+					h.FeedI64(d)
+					h.FeedStr(sym)
+					h.FeedI64(ln)
+				}
+				.ConstSliceBytes(d, sym, ln) => {
+					h.FeedU8(5u8)
+					h.FeedI64(d)
+					h.FeedStr(sym)
+					h.FeedI64(ln)
+				}
+				.ConstNull(d, k) => {
+					h.FeedU8(6u8)
+					h.FeedI64(d)
+					NatHashValKind(var h, k, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+				}
+				.SlotAddr(d, sid) => {
+					h.FeedU8(7u8)
+					h.FeedI64(d)
+					h.FeedI64(sid)
+				}
+				.GlobalAddr(d, sym) => {
+					h.FeedU8(8u8)
+					h.FeedI64(d)
+					h.FeedStr(sym)
+					let isTls = tlsOffsets.Has(sym)
+					h.FeedBool(isTls)
+					if isTls {
+						h.FeedI64(tlsOffsets.GetOr(sym, 0))
+					}
+				}
+				.FuncAddr(d, sym) => {
+					h.FeedU8(9u8)
+					h.FeedI64(d)
+					h.FeedStr(sym)
+				}
+				.Load(d, a, off, k, sz) => {
+					h.FeedU8(10u8)
+					h.FeedI64(d)
+					h.FeedI64(a)
+					h.FeedI64(off)
+					NatHashValKind(var h, k, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+					h.FeedI64(sz)
+				}
+				.Store(a, off, v, k, sz) => {
+					h.FeedU8(11u8)
+					h.FeedI64(a)
+					h.FeedI64(off)
+					h.FeedI64(v)
+					NatHashValKind(var h, k, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+					h.FeedI64(sz)
+				}
+				.GcLoad(d, a, off, k, sz) => {
+					h.FeedU8(12u8)
+					h.FeedI64(d)
+					h.FeedI64(a)
+					h.FeedI64(off)
+					NatHashValKind(var h, k, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+					h.FeedI64(sz)
+				}
+				.GcStore(a, off, v, k, sz) => {
+					h.FeedU8(13u8)
+					h.FeedI64(a)
+					h.FeedI64(off)
+					h.FeedI64(v)
+					NatHashValKind(var h, k, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+					h.FeedI64(sz)
+				}
+				.RawLoad(d, a, off, k, sz) => {
+					h.FeedU8(14u8)
+					h.FeedI64(d)
+					h.FeedI64(a)
+					h.FeedI64(off)
+					NatHashValKind(var h, k, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+					h.FeedI64(sz)
+				}
+				.RawStore(a, off, v, k, sz) => {
+					h.FeedU8(15u8)
+					h.FeedI64(a)
+					h.FeedI64(off)
+					h.FeedI64(v)
+					NatHashValKind(var h, k, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+					h.FeedI64(sz)
+				}
+				.CopyMem(d, s, sz) => {
+					h.FeedU8(16u8)
+					h.FeedI64(d)
+					h.FeedI64(s)
+					h.FeedI64(sz)
+				}
+				.ZeroMem(d, sz) => {
+					h.FeedU8(17u8)
+					h.FeedI64(d)
+					h.FeedI64(sz)
+				}
+				.FieldAddr(d, b, off) => {
+					h.FeedU8(18u8)
+					h.FeedI64(d)
+					h.FeedI64(b)
+					h.FeedI64(off)
+				}
+				.IndexAddr(d, b, idx, st) => {
+					h.FeedU8(19u8)
+					h.FeedI64(d)
+					h.FeedI64(b)
+					h.FeedI64(idx)
+					h.FeedI64(st)
+				}
+				.BinOp(d, op, l, r, k) => {
+					h.FeedU8(20u8)
+					h.FeedI64(d)
+					h.FeedStr(op)
+					h.FeedI64(l)
+					h.FeedI64(r)
+					NatHashValKind(var h, k, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+				}
+				.Cmp(d, op, l, r, k) => {
+					h.FeedU8(21u8)
+					h.FeedI64(d)
+					h.FeedStr(op)
+					h.FeedI64(l)
+					h.FeedI64(r)
+					NatHashValKind(var h, k, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+				}
+				.UnaryOp(d, op, s, k) => {
+					h.FeedU8(22u8)
+					h.FeedI64(d)
+					h.FeedStr(op)
+					h.FeedI64(s)
+					NatHashValKind(var h, k, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+				}
+				.Cast(d, s, fk, tk) => {
+					h.FeedU8(23u8)
+					h.FeedI64(d)
+					h.FeedI64(s)
+					NatHashValKind(var h, fk, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+					NatHashValKind(var h, tk, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+				}
+				.Move(d, s, k, sz) => {
+					h.FeedU8(24u8)
+					h.FeedI64(d)
+					h.FeedI64(s)
+					NatHashValKind(var h, k, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+					h.FeedI64(sz)
+				}
+				.CallDirect(d, fnSym, args, rk, rsz) => {
+					h.FeedU8(25u8)
+					h.FeedI64(d)
+					h.FeedStr(fnSym)
+					NatHashI64List(var h, args)
+					NatHashValKind(var h, rk, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+					h.FeedI64(rsz)
+					h.FeedBool(roRegPairRet.Has(fnSym))
+					var calleeAbi = ""
+					if prog.funcByName.Has(fnSym) {
+						let cfi = prog.funcByName.GetOr(fnSym, -1)
+						if cfi >= 0 && cfi < prog.funcs.Len() {
+							calleeAbi = prog.funcs[cfi].abi
+						}
+					} else if let .Some(cf) = roAllFuncs.Get(fnSym) {
+						calleeAbi = cf.abi
+					} else if roImpAbis.Has(fnSym) {
+						calleeAbi = roImpAbis.GetOr(fnSym, "")
+					}
+					h.FeedStr(calleeAbi)
+				}
+				.CallExtern(d, sym, lib, args, aks, rk, rsz, isVarArg) => {
+					h.FeedU8(26u8)
+					h.FeedI64(d)
+					h.FeedStr(sym)
+					h.FeedStr(lib)
+					NatHashI64List(var h, args)
+					h.FeedI64(aks.Len())
+					for ak in aks {
+						NatHashValKind(var h, ak, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+					}
+					NatHashValKind(var h, rk, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+					h.FeedI64(rsz)
+					h.FeedBool(isVarArg)
+					let isLoc = roAllFuncs.Has(sym) || roPreDef.Has(sym)
+					h.FeedBool(isLoc)
+					var extAbi = ""
+					var extBlk: I64 = -1
+					if prog.externBySym.Has(sym) {
+						let ei = prog.externBySym.GetOr(sym, -1)
+						if ei >= 0 && ei < prog.externs.Len() {
+							extAbi = prog.externs[ei].abi
+							extBlk = prog.externs[ei].blockingMode
+						}
+					}
+					if isLoc {
+						if let .Some(cf) = roAllFuncs.Get(sym) {
+							if cf.abi != "" {
+								extAbi = cf.abi
+							}
+						} else if roImpAbis.Has(sym) {
+							let ia = roImpAbis.GetOr(sym, "")
+							if ia != "" {
+								extAbi = ia
+							}
+						}
+					}
+					h.FeedStr(extAbi)
+					h.FeedI64(extBlk)
+				}
+				.CallIndirect(d, fv, args, rk, rsz, isC) => {
+					h.FeedU8(27u8)
+					h.FeedI64(d)
+					h.FeedI64(fv)
+					NatHashI64List(var h, args)
+					NatHashValKind(var h, rk, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+					h.FeedI64(rsz)
+					h.FeedBool(isC)
+				}
+				.CallDyn(d, dr, mi, args, rk, rsz) => {
+					h.FeedU8(28u8)
+					h.FeedI64(d)
+					h.FeedI64(dr)
+					h.FeedI64(mi)
+					NatHashI64List(var h, args)
+					NatHashValKind(var h, rk, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+					h.FeedI64(rsz)
+				}
+				.MakeClosure(d, fsym, er) => {
+					h.FeedU8(29u8)
+					h.FeedI64(d)
+					h.FeedStr(fsym)
+					h.FeedI64(er)
+				}
+				.MakeDynBox(d, vr, vsym) => {
+					h.FeedU8(30u8)
+					h.FeedI64(d)
+					h.FeedI64(vr)
+					h.FeedStr(vsym)
+				}
+				.DynIsType(d, dr, th) => {
+					h.FeedU8(31u8)
+					h.FeedI64(d)
+					h.FeedI64(dr)
+					h.FeedStr(th)
+				}
+				.DynDowncast(d, dr, th, rk, rsz) => {
+					h.FeedU8(32u8)
+					h.FeedI64(d)
+					h.FeedI64(dr)
+					h.FeedStr(th)
+					NatHashValKind(var h, rk, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+					h.FeedI64(rsz)
+				}
+				.GcAlloc(d, sz, dsym) => {
+					h.FeedU8(33u8)
+					h.FeedI64(d)
+					h.FeedI64(sz)
+					h.FeedStr(dsym)
+					h.FeedI64(roDescSmallClass.GetOr(dsym, -1))
+				}
+				.PinEnter(r) => {
+					h.FeedU8(34u8)
+					h.FeedI64(r)
+				}
+				.PinExit(r) => {
+					h.FeedU8(35u8)
+					h.FeedI64(r)
+				}
+				.Safepoint(k) => {
+					h.FeedU8(36u8)
+					h.FeedI64(k)
+				}
+				.DeferPush(sym, er, m) => {
+					h.FeedU8(37u8)
+					h.FeedStr(sym)
+					h.FeedI64(er)
+					h.FeedI64(m)
+				}
+				.DeferMark(d) => {
+					h.FeedU8(38u8)
+					h.FeedI64(d)
+				}
+				.DeferRunUntil(m) => {
+					h.FeedU8(39u8)
+					h.FeedI64(m)
+				}
+				.RecoverCall(d, sym, er, rk, rsz) => {
+					h.FeedU8(40u8)
+					h.FeedI64(d)
+					h.FeedStr(sym)
+					h.FeedI64(er)
+					NatHashValKind(var h, rk, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+					h.FeedI64(rsz)
+				}
+				.Panic(r) => {
+					h.FeedU8(41u8)
+					h.FeedI64(r)
+				}
+				.AtomicOp(d, op, p, a, b, k) => {
+					h.FeedU8(42u8)
+					h.FeedI64(d)
+					h.FeedStr(op)
+					h.FeedI64(p)
+					h.FeedI64(a)
+					h.FeedI64(b)
+					NatHashValKind(var h, k, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+				}
+				.InlineAsm(code, ops, clob, isPure) => {
+					h.FeedU8(43u8)
+					h.FeedStr(code)
+					h.FeedI64(ops.Len())
+					for op in ops {
+						h.FeedStr(op.name)
+						h.FeedI64(op.vreg)
+						h.FeedI64(op.outVreg)
+						h.FeedI64(op.mode)
+						NatHashValKind(var h, op.kind, prog, roAllFuncs, roPreDef, lidMap, var nextLid)
+					}
+					h.FeedStr(clob)
+					h.FeedBool(isPure)
+				}
+			}
+		}
+		match blk.term {
+			.Unset => h.FeedU8(0u8)
+			.Br(t) => {
+				h.FeedU8(1u8)
+				h.FeedI64(t)
+			}
+			.CondBr(c, tb, eb) => {
+				h.FeedU8(2u8)
+				h.FeedI64(c)
+				h.FeedI64(tb)
+				h.FeedI64(eb)
+			}
+			.Switch(v, cases, targets, defB) => {
+				h.FeedU8(3u8)
+				h.FeedI64(v)
+				NatHashI64List(var h, cases)
+				NatHashI64List(var h, targets)
+				h.FeedI64(defB)
+			}
+			.Ret(hv, vr) => {
+				h.FeedU8(4u8)
+				h.FeedBool(hv)
+				h.FeedI64(vr)
+			}
+			.Unreachable => h.FeedU8(5u8)
+		}
+	}
+
+	h.Hex()
+}
+
+struct NatObjWriter {
+	pub buf: List[U8]
+}
+
+def NatObjWriter {
+	fun New(cap: I64) -> NatObjWriter {
+		NatObjWriter{ buf: List[U8].WithCapacity(cap) }
+	}
+
+	fun WriteU8(var self, b: U8) {
+		self.buf.Push(b)
+	}
+
+	fun WriteBool(var self, b: Bool) {
+		self.buf.Push(if b { 1u8 } else { 0u8 })
+	}
+
+	fun WriteUVar(var self, v0: U64) {
+		var v = v0
+		for v >= 0x80u64 {
+			self.buf.Push(((v & 0x7Fu64) | 0x80u64) as U8)
+			v = v >> 7u64
+		}
+		self.buf.Push((v & 0x7Fu64) as U8)
+	}
+
+	fun WriteI64(var self, x: I64) {
+		let u = ((x << 1) ^ (x >> 63)) as U64
+		self.WriteUVar(u)
+	}
+
+	fun WriteStr(var self, s: String) {
+		let n = s.Len()
+		self.WriteUVar(n as U64)
+		if n > 0 {
+			fixed (s) {
+				unsafe {
+					nat_list_append_bytes(self.buf, s.AsPtr(), n)
+				}
+			}
+		}
+	}
+
+	fun WriteI64List(var self, xs: List[I64]) {
+		self.WriteUVar(xs.Len() as U64)
+		for x in xs {
+			self.WriteI64(x)
+		}
+	}
+
+	fun WriteBytes(var self, xs: List[U8]) {
+		let n = xs.Len()
+		self.WriteUVar(n as U64)
+		if n > 0 {
+			NatAppendU8List(self.buf, xs, n)
+		}
+	}
+}
+
+struct NatObjReader {
+	pub data: String
+	pub pos: I64
+	pub failed: Bool
+}
+
+def NatObjReader {
+	fun New(data: String, startPos: I64) -> NatObjReader {
+		NatObjReader{ data: data; pos: startPos; failed: false }
+	}
+
+	fun ReadU8(var self) -> U8 {
+		if self.failed || self.pos >= self.data.Len() {
+			self.failed = true
+			return 0u8
+		}
+		let b = self.data.ByteAt(self.pos)
+		self.pos += 1
+		b
+	}
+
+	fun ReadBool(var self) -> Bool {
+		self.ReadU8() != 0u8
+	}
+
+	fun ReadUVar(var self) -> U64 {
+		var res: U64 = 0u64
+		var shift: U64 = 0u64
+		for {
+			if self.failed || self.pos >= self.data.Len() || shift >= 64u64 {
+				self.failed = true
+				return 0u64
+			}
+			let b = self.data.ByteAt(self.pos)
+			self.pos += 1
+			res = res | (((b & 0x7Fu8) as U64) << shift)
+			if (b & 0x80u8) == 0u8 {
+				return res
+			}
+			shift += 7u64
+		}
+		0u64
+	}
+
+	fun ReadI64(var self) -> I64 {
+		let u = self.ReadUVar()
+		((u >> 1u64) as I64) ^ 0 - (u & 1u64) as I64
+	}
+
+	fun ReadStr(var self) -> String {
+		let n = self.ReadUVar() as I64
+		if self.failed || n < 0 || self.pos + n > self.data.Len() {
+			self.failed = true
+			return ""
+		}
+		let s = self.data.Slice(self.pos, self.pos + n)
+		self.pos += n
+		s
+	}
+
+	fun ReadI64List(var self) -> List[I64] {
+		let n = self.ReadUVar() as I64
+		if self.failed || n < 0 {
+			self.failed = true
+			return []
+		}
+		let out: List[I64] = List[I64].WithCapacity(n)
+		var i = 0
+		for i < n {
+			out.Push(self.ReadI64())
+			if self.failed {
+				return out
+			}
+			i += 1
+		}
+		out
+	}
+
+	fun ReadBytes(var self) -> List[U8] {
+		let n = self.ReadUVar() as I64
+		if self.failed || n < 0 || self.pos + n > self.data.Len() {
+			self.failed = true
+			return []
+		}
+		let out: List[U8] = List[U8].WithCapacity(n)
+		if n > 0 {
+			let d = self.data
+			let base = self.pos
+			fixed (d) {
+				unsafe {
+					nat_list_append_bytes(out, d.AsPtr() + base, n)
+				}
+			}
+		}
+		self.pos += n
+		out
+	}
+}
+
+fun NatObjChecksumBytes(data: List[U8], start: I64) -> U64 {
+	let n = data.Len()
+	if start >= n {
+		return hash.FastHash64(data.AsSlice()[0..0])
+	}
+	hash.FastHash64(data.AsSlice()[start..n])
+}
+
+fun NatObjChecksumStr(data: String, start: I64) -> U64 {
+	hash.FastHash64StrRange(data, start, data.Len())
+}
+
+pub fun EncodeNatArchObjBundle(shards: List[^NatArchObjFuncShard]) -> List[U8] {
+	var estCap = 64
+	for sh in shards {
+		estCap += sh.codeBytes.Len() + sh.relocs.Len() * 24 + 128
+	}
+	var w = NatObjWriter.New(estCap)
+	// 20-byte header: 8B magic ("LINOBJ03") + 4B payloadLen LE + 8B FastHash64 LE
+	w.WriteU8(NAT_OBJ_MAGIC_0)
+	w.WriteU8(NAT_OBJ_MAGIC_1)
+	w.WriteU8(NAT_OBJ_MAGIC_2)
+	w.WriteU8(NAT_OBJ_MAGIC_3)
+	w.WriteU8(NAT_OBJ_MAGIC_4)
+	w.WriteU8(NAT_OBJ_MAGIC_5)
+	w.WriteU8(NAT_OBJ_MAGIC_6)
+	w.WriteU8(NAT_OBJ_MAGIC_7)
+	var z = 0
+	for z < 12 {
+		w.WriteU8(0u8)
+		z += 1
+	}
+
+	w.WriteUVar(shards.Len() as U64)
+	for sh in shards {
+		w.WriteStr(sh.funcName)
+		w.WriteStr(sh.contentHash)
+		w.WriteBytes(sh.codeBytes)
+		w.WriteUVar(sh.relocs.Len() as U64)
+		for rel in sh.relocs {
+			w.WriteI64(rel.off)
+			w.WriteStr(rel.sym)
+			w.WriteI64(rel.addend)
+			w.WriteI64(rel.kind)
+			w.WriteI64(rel.sec)
+		}
+		w.WriteI64(sh.fnAddrOff)
+		w.WriteUVar(sh.stackFuncs.Len() as U64)
+		for sf in sh.stackFuncs {
+			w.WriteI64(sf.startOff)
+			w.WriteI64(sf.endOff)
+			w.WriteI64(sf.saveRegsPacked)
+			w.WriteI64List(sf.ptrOffs)
+			w.WriteStr(sf.traceSym)
+		}
+		w.WriteUVar(sh.stackFuncAggs.Len() as U64)
+		for aggs in sh.stackFuncAggs {
+			w.WriteUVar(aggs.Len() as U64)
+			for ag in aggs {
+				w.WriteI64(ag.off)
+				w.WriteStr(ag.traceSym)
+			}
+		}
+		w.WriteUVar(sh.stackSites.Len() as U64)
+		for ss in sh.stackSites {
+			w.WriteI64(ss.retOff)
+			w.WriteI64(ss.funcIdx)
+			w.WriteI64(ss.liveRegMask)
+			w.WriteI64List(ss.extraPtrs)
+			w.WriteUVar(ss.extraAggs.Len() as U64)
+			for ag in ss.extraAggs {
+				w.WriteI64(ag.off)
+				w.WriteStr(ag.traceSym)
+			}
+		}
+		w.WriteUVar(sh.debugFuncs.Len() as U64)
+		for df in sh.debugFuncs {
+			w.WriteI64(df.startOff)
+			w.WriteI64(df.endOff)
+			w.WriteI64(df.line)
+			w.WriteStr(df.name)
+			w.WriteStr(df.file)
+			w.WriteUVar(df.vars.Len() as U64)
+			for dv in df.vars {
+				w.WriteStr(dv.name)
+				w.WriteStr(dv.typeName)
+				w.WriteI64(dv.frameOff)
+				w.WriteI64(dv.size)
+				w.WriteBool(dv.isParam)
+			}
+		}
+		w.WriteUVar(sh.usedExterns.Len() as U64)
+		var ui = 0
+		for ui < sh.usedExterns.Len() {
+			w.WriteStr(sh.usedExterns[ui])
+			let ulib = if ui < sh.usedExternLibs.Len() {
+				sh.usedExternLibs[ui]
+			} else {
+				""
+			}
+			w.WriteStr(ulib)
+			ui += 1
+		}
+		w.WriteUVar(sh.extraExternLibKeys.Len() as U64)
+		var ei = 0
+		for ei < sh.extraExternLibKeys.Len() {
+			w.WriteStr(sh.extraExternLibKeys[ei])
+			let eval = if ei < sh.extraExternLibVals.Len() {
+				sh.extraExternLibVals[ei]
+			} else {
+				""
+			}
+			w.WriteStr(eval)
+			ei += 1
+		}
+		w.WriteUVar(sh.inlineStrings.Len() as U64)
+		var ii = 0
+		for ii < sh.inlineStrings.Len() {
+			w.WriteStr(sh.inlineStrings[ii])
+			let isym = if ii < sh.inlineStrSyms.Len() {
+				sh.inlineStrSyms[ii]
+			} else {
+				""
+			}
+			w.WriteStr(isym)
+			ii += 1
+		}
+	}
+
+	let payloadLen = (w.buf.Len() - 20) as U64
+	let csum = NatObjChecksumBytes(w.buf, 20)
+	w.buf[8] = (payloadLen & 0xFFu64) as U8
+	w.buf[9] = ((payloadLen >> 8u64) & 0xFFu64) as U8
+	w.buf[10] = ((payloadLen >> 16u64) & 0xFFu64) as U8
+	w.buf[11] = ((payloadLen >> 24u64) & 0xFFu64) as U8
+	var ci = 0
+	for ci < 8 {
+		w.buf[12 + ci] = ((csum >> ((ci * 8) as U64)) & 0xFFu64) as U8
+		ci += 1
+	}
+	w.buf
+}
+
+pub fun DecodeNatArchObjBundle(raw: String) -> Map[String, ^NatArchObjFuncShard] {
+	let out: Map[String, ^NatArchObjFuncShard] = [:]
+	if raw.Len() < 20 {
+		return out
+	}
+	if raw.ByteAt(0) != NAT_OBJ_MAGIC_0 || raw.ByteAt(1) != NAT_OBJ_MAGIC_1 ||
+			raw.ByteAt(2) != NAT_OBJ_MAGIC_2 || raw.ByteAt(3) != NAT_OBJ_MAGIC_3 ||
+			raw.ByteAt(4) != NAT_OBJ_MAGIC_4 || raw.ByteAt(5) != NAT_OBJ_MAGIC_5 ||
+			raw.ByteAt(6) != NAT_OBJ_MAGIC_6 || raw.ByteAt(7) != NAT_OBJ_MAGIC_7 {
+		return out
+	}
+	let payLen = (raw.ByteAt(8) as I64) | ((raw.ByteAt(9) as I64) << 8) | ((raw.ByteAt(10) as I64) << 16) |
+		((raw.ByteAt(11) as I64) << 24)
+	if payLen != raw.Len() - 20 {
+		return out
+	}
+	var wantCsum: U64 = 0u64
+	var ci = 0
+	for ci < 8 {
+		wantCsum = wantCsum | ((raw.ByteAt(12 + ci) as U64) << ((ci * 8) as U64))
+		ci += 1
+	}
+	if NatObjChecksumStr(raw, 20) != wantCsum {
+		return out
+	}
+
+	var r = NatObjReader.New(raw, 20)
+	let count = r.ReadUVar() as I64
+	if r.failed || count < 0 {
+		return out
+	}
+	var ei = 0
+	for ei < count {
+		let funcName = r.ReadStr()
+		let contentHash = r.ReadStr()
+		let codeBytes = r.ReadBytes()
+		let nRel = r.ReadUVar() as I64
+		if r.failed || nRel < 0 {
+			return [:]
+		}
+		let relocs: List[NatArchReloc] = List[NatArchReloc].WithCapacity(nRel)
+		var ri = 0
+		for ri < nRel {
+			let off = r.ReadI64()
+			let sym = r.ReadStr()
+			let addend = r.ReadI64()
+			let kind = r.ReadI64()
+			let sec = r.ReadI64()
+			if r.failed {
+				return [:]
+			}
+			relocs.Push(NatArchReloc{
+				off: off
+				sym: sym
+				addend: addend
+				kind: kind
+				sec: sec
+			})
+			ri += 1
+		}
+		let fnAddrOff = r.ReadI64()
+		let nSf = r.ReadUVar() as I64
+		if r.failed || nSf < 0 {
+			return [:]
+		}
+		let stackFuncs: List[NatStackFuncRec] = List[NatStackFuncRec].WithCapacity(nSf)
+		var sfi = 0
+		for sfi < nSf {
+			let startOff = r.ReadI64()
+			let endOff = r.ReadI64()
+			let saveRegsPacked = r.ReadI64()
+			let ptrOffs = r.ReadI64List()
+			let traceSym = r.ReadStr()
+			if r.failed {
+				return [:]
+			}
+			stackFuncs.Push(NatStackFuncRec{
+				startOff: startOff
+				endOff: endOff
+				saveRegsPacked: saveRegsPacked
+				ptrOffs: ptrOffs
+				traceSym: traceSym
+			})
+			sfi += 1
+		}
+		let nSfa = r.ReadUVar() as I64
+		if r.failed || nSfa < 0 {
+			return [:]
+		}
+		let stackFuncAggs: List[List[NatStackAggItem]] = List[List[NatStackAggItem]].WithCapacity(nSfa)
+		var sfai = 0
+		for sfai < nSfa {
+			let nAg = r.ReadUVar() as I64
+			if r.failed || nAg < 0 {
+				return [:]
+			}
+			let aggs: List[NatStackAggItem] = List[NatStackAggItem].WithCapacity(nAg)
+			var ai = 0
+			for ai < nAg {
+				let aoff = r.ReadI64()
+				let asym = r.ReadStr()
+				if r.failed {
+					return [:]
+				}
+				aggs.Push(NatStackAggItem{ off: aoff; traceSym: asym })
+				ai += 1
+			}
+			stackFuncAggs.Push(aggs)
+			sfai += 1
+		}
+		let nSs = r.ReadUVar() as I64
+		if r.failed || nSs < 0 {
+			return [:]
+		}
+		let stackSites: List[NatStackSiteRec] = List[NatStackSiteRec].WithCapacity(nSs)
+		var ssi = 0
+		for ssi < nSs {
+			let retOff = r.ReadI64()
+			let funcIdx = r.ReadI64()
+			let liveRegMask = r.ReadI64()
+			let extraPtrs = r.ReadI64List()
+			let nAg = r.ReadUVar() as I64
+			if r.failed || nAg < 0 {
+				return [:]
+			}
+			let extraAggs: List[NatStackAggItem] = List[NatStackAggItem].WithCapacity(nAg)
+			var ai = 0
+			for ai < nAg {
+				let aoff = r.ReadI64()
+				let asym = r.ReadStr()
+				if r.failed {
+					return [:]
+				}
+				extraAggs.Push(NatStackAggItem{ off: aoff; traceSym: asym })
+				ai += 1
+			}
+			stackSites.Push(NatStackSiteRec{
+				retOff: retOff
+				funcIdx: funcIdx
+				liveRegMask: liveRegMask
+				extraPtrs: extraPtrs
+				extraAggs: extraAggs
+			})
+			ssi += 1
+		}
+		let nDf = r.ReadUVar() as I64
+		if r.failed || nDf < 0 {
+			return [:]
+		}
+		let debugFuncs: List[dwarf.DwarfFuncRec] = List[dwarf.DwarfFuncRec].WithCapacity(nDf)
+		var dfi = 0
+		for dfi < nDf {
+			let dStart = r.ReadI64()
+			let dEnd = r.ReadI64()
+			let dLine = r.ReadI64()
+			let dName = r.ReadStr()
+			let dFile = r.ReadStr()
+			let nDv = r.ReadUVar() as I64
+			if r.failed || nDv < 0 {
+				return [:]
+			}
+			let vars: List[dwarf.DwarfVarRec] = List[dwarf.DwarfVarRec].WithCapacity(nDv)
+			var dvi = 0
+			for dvi < nDv {
+				let vName = r.ReadStr()
+				let vType = r.ReadStr()
+				let vOff = r.ReadI64()
+				let vSz = r.ReadI64()
+				let vParam = r.ReadBool()
+				if r.failed {
+					return [:]
+				}
+				vars.Push(dwarf.NewDwarfVarRec(vName, vType, vOff, vSz, vParam))
+				dvi += 1
+			}
+			debugFuncs.Push(dwarf.NewDwarfFuncRec(dStart, dEnd, dLine, dName, dFile, vars))
+			dfi += 1
+		}
+		let nUe = r.ReadUVar() as I64
+		if r.failed || nUe < 0 {
+			return [:]
+		}
+		let usedExterns: List[String] = List[String].WithCapacity(nUe)
+		let usedExternLibs: List[String] = List[String].WithCapacity(nUe)
+		var ui = 0
+		for ui < nUe {
+			usedExterns.Push(r.ReadStr())
+			usedExternLibs.Push(r.ReadStr())
+			if r.failed {
+				return [:]
+			}
+			ui += 1
+		}
+		let nEx = r.ReadUVar() as I64
+		if r.failed || nEx < 0 {
+			return [:]
+		}
+		let extraExternLibKeys: List[String] = List[String].WithCapacity(nEx)
+		let extraExternLibVals: List[String] = List[String].WithCapacity(nEx)
+		var exi = 0
+		for exi < nEx {
+			extraExternLibKeys.Push(r.ReadStr())
+			extraExternLibVals.Push(r.ReadStr())
+			if r.failed {
+				return [:]
+			}
+			exi += 1
+		}
+		let nInl = r.ReadUVar() as I64
+		if r.failed || nInl < 0 {
+			return [:]
+		}
+		let inlineStrings: List[String] = List[String].WithCapacity(nInl)
+		let inlineStrSyms: List[String] = List[String].WithCapacity(nInl)
+		var ii = 0
+		for ii < nInl {
+			inlineStrings.Push(r.ReadStr())
+			inlineStrSyms.Push(r.ReadStr())
+			if r.failed {
+				return [:]
+			}
+			ii += 1
+		}
+		if r.failed {
+			return [:]
+		}
+		out.Set(funcName, box NatArchObjFuncShard{
+			funcName: funcName
+			contentHash: contentHash
+			codeBytes: codeBytes
+			relocs: relocs
+			fnAddrOff: fnAddrOff
+			stackFuncs: stackFuncs
+			stackFuncAggs: stackFuncAggs
+			stackSites: stackSites
+			debugFuncs: debugFuncs
+			usedExterns: usedExterns
+			usedExternLibs: usedExternLibs
+			extraExternLibKeys: extraExternLibKeys
+			extraExternLibVals: extraExternLibVals
+			inlineStrings: inlineStrings
+			inlineStrSyms: inlineStrSyms
+		})
+		ei += 1
+	}
+	out
+}
+
+pub fun NatLoadObjBundlesParallel(paths: List[String], outBundles: List[Map[String, ^NatArchObjFuncShard]]) {
+	let n = paths.Len()
+	if n == 0 {
+		return
+	}
+	let maxW = NatBackendWorkers(0)
+	let nWorkers = if n < maxW { n } else { maxW }
+	let nextIdx = box atomic.I64.New(0)
+	let tasks: List[Task[I64]] = []
+	var w = 0
+	for w < nWorkers {
+		let tk = spawn {
+			for {
+				let i = nextIdx.FetchAdd(1)
+				if i >= n {
+					break
+				}
+				let raw = BackFsReadText(paths[i])
+				if raw.Len() >= 20 {
+					outBundles[i] = DecodeNatArchObjBundle(raw)
+				}
+			}
+			0
+		}
+		tasks.Push(tk)
+		w += 1
+	}
+	for tk in tasks {
+		_ = tk.Join()
+	}
+}
+
+pub fun NatSaveObjBundlesParallel(paths: List[String], shardLists: List[List[^NatArchObjFuncShard]]) {
+	let n = paths.Len()
+	if n == 0 {
+		return
+	}
+	let maxW = NatBackendWorkers(0)
+	let nWorkers = if n < maxW { n } else { maxW }
+	let nextIdx = box atomic.I64.New(0)
+	let tasks: List[Task[I64]] = []
+	var w = 0
+	for w < nWorkers {
+		let tk = spawn {
+			for {
+				let i = nextIdx.FetchAdd(1)
+				if i >= n {
+					break
+				}
+				let data = EncodeNatArchObjBundle(shardLists[i])
+				_ = BackFsWriteBytesAtomic(paths[i], data)
+			}
+			0
+		}
+		tasks.Push(tk)
+		w += 1
+	}
+	for tk in tasks {
+		_ = tk.Join()
+	}
+}
+
+/// Groups functions to emit into per-directory `.lobj` bundle paths.
+pub fun NatPrepareObjBundles(
+	objDir: String,
+	specShort: String,
+	isShared: Bool,
+	noLibc: Bool,
+	useLinuxSys: Bool,
+	fullRuntime: Bool,
+	cpuMask: U64,
+	optName: String,
+	archFlags: U64,
+	scopeKey: String,
+	funcs: List[^ir.IrFunc],
+	shouldEmit: List[Bool],
+	bundlePaths: List[String],
+	fnBundleIdx: List[I64],
+) {
+	let bundleIdxByKey: Map[String, I64] = [:]
+	let nF = funcs.Len()
+	var fi = 0
+	for fi < nF {
+		if shouldEmit[fi] {
+			let bKey = NatObjBundleFileName(
+				specShort,
+				isShared,
+				noLibc,
+				useLinuxSys,
+				fullRuntime,
+				cpuMask,
+				optName,
+				archFlags,
+				scopeKey,
+				NatObjDirKey(funcs[fi].sourceFile),
+			)
+			var bIdx = bundleIdxByKey.GetOr(bKey, -1)
+			if bIdx < 0 {
+				bIdx = bundlePaths.Len()
+				bundleIdxByKey.Set(bKey, bIdx)
+				bundlePaths.Push(objDir + "/" + bKey)
+			}
+			fnBundleIdx.Push(bIdx)
+		} else {
+			fnBundleIdx.Push(-1)
+		}
+		fi += 1
+	}
+}
+
+/// Computes 128-bit `.lobj` content hashes for `workOrder` in parallel.
+pub fun NatHashFuncsParallel(
+	baseH: NatObjHasher,
+	funcs: List[^ir.IrFunc],
+	prog: ^ir.IrProgram,
+	workOrder: List[I64],
+	nWorkers: I64,
+	roRegPairRet: Set[String],
+	roAllFuncs: Map[String, ^ir.IrFunc],
+	roPreDef: Set[String],
+	roImpAbis: Map[String, String],
+	tlsOffsets: Map[String, I64],
+	roDescSmallClass: Map[String, I64],
+	fnHashes: List[String],
+) {
+	let nw = if nWorkers > 0 { nWorkers } else { 1 }
+	let hashBuckets: List[List[I64]] = []
+	var w = 0
+	for w < nw {
+		hashBuckets.Push([])
+		w += 1
+	}
+	var wi = 0
+	for wi < workOrder.Len() {
+		let band = wi / nw
+		let rem = wi % nw
+		let targetW = if (band & 1) == 0 { rem } else { nw - 1 - rem }
+		hashBuckets[targetW].Push(workOrder[wi])
+		wi += 1
+	}
+	let hashTasks: List[Task[I64]] = []
+	w = 0
+	for w < nw {
+		let myList = hashBuckets[w]
+		let tk = spawn {
+			for idx in myList {
+				fnHashes[idx] = NatHashFuncObjKey(
+					baseH,
+					funcs[idx],
+					prog,
+					roRegPairRet,
+					roAllFuncs,
+					roPreDef,
+					roImpAbis,
+					tlsOffsets,
+					roDescSmallClass,
+				)
+			}
+			0
+		}
+		hashTasks.Push(tk)
+		w += 1
+	}
+	for tk in hashTasks {
+		_ = tk.Join()
+	}
+}
+
+/// Persists only bundles that experienced at least one cache miss, trimming oversized stale entries.
+pub fun NatSaveDirtyObjBundles(
+	objDir: String,
+	missOrder: List[I64],
+	workOrder: List[I64],
+	funcs: List[^ir.IrFunc],
+	fnBundleIdx: List[I64],
+	bundlePaths: List[String],
+	objShards: List[?^NatArchObjFuncShard],
+	loadedBundles: List[Map[String, ^NatArchObjFuncShard]],
+) -> I64 {
+	let dirtyBundleSet: Set[I64] = []
+	let dirtyBundleOrder: List[I64] = []
+	for idx in missOrder {
+		if let .Some(os) = objShards[idx] {
+			let bIdx = fnBundleIdx[idx]
+			if bIdx >= 0 {
+				loadedBundles[bIdx].Set(os.funcName, os)
+				if !dirtyBundleSet.Has(bIdx) {
+					dirtyBundleSet.Add(bIdx)
+					dirtyBundleOrder.Push(bIdx)
+				}
+			}
+		}
+	}
+	if dirtyBundleOrder.Len() == 0 {
+		return 0
+	}
+	_ = BackFsEnsureDir(objDir)
+	let activeNamesByBundle: Map[I64, Set[String]] = [:]
+	for idx in workOrder {
+		let bIdx = fnBundleIdx[idx]
+		if dirtyBundleSet.Has(bIdx) {
+			if !activeNamesByBundle.Has(bIdx) {
+				activeNamesByBundle.Set(bIdx, [])
+			}
+			if let .Some(aset) = activeNamesByBundle.Get(bIdx) {
+				aset.Add(funcs[idx].name)
+			}
+		}
+	}
+	let savePaths: List[String] = []
+	let saveLists: List[List[^NatArchObjFuncShard]] = []
+	for bIdx in dirtyBundleOrder {
+		let bm = loadedBundles[bIdx]
+		let slist: List[^NatArchObjFuncShard] = []
+		let activeCount = if let .Some(aset) = activeNamesByBundle.Get(bIdx) {
+			aset.Len()
+		} else {
+			0
+		}
+		let trimStale = bm.Len() > activeCount + NAT_OBJ_MAX_STALE_EXTRA
+		for k, v in bm {
+			if !trimStale {
+				slist.Push(v)
+			} else if let .Some(aset) = activeNamesByBundle.Get(bIdx) {
+				if aset.Has(k) {
+					slist.Push(v)
+				}
+			}
+		}
+		savePaths.Push(bundlePaths[bIdx])
+		saveLists.Push(slist)
+	}
+	NatSaveObjBundlesParallel(savePaths, saveLists)
+	dirtyBundleOrder.Len()
+}

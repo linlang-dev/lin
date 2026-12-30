@@ -1,0 +1,274 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
+
+import std.fs
+import std.hash
+import std.process
+import std.testing
+
+fun CliLobjReadSha256(t: ^testing.Test, path: String) -> String {
+	match fs.ReadBytes(path) {
+		.Ok(bs) => hash.Sha256Hex(bs.AsSlice())
+		.Err(e) => {
+			t.Fail("failed to read built binary " + path + ": " + e.ToString())
+			""
+		}
+	}
+}
+
+fun CliLobjMakeSource(seed: I64) -> String {
+	"""
+	fun DenseMatch(x: I64) -> I64 {
+		match x & 7 {
+			0 => x + 1
+			1 => x * 3
+			2 => x - 5
+			3 => x ^ 11
+			4 => x + 19
+			5 => x * 7
+			6 => x - 23
+			_ => x + 29
+		}
+	}
+
+	fun ComputeLoop(n: I64) -> I64 {
+		var acc = 0
+		var i = 0
+		for i < n {
+			acc = (acc * 17) ^ DenseMatch(i)
+			i += 1
+		}
+		acc
+	}
+
+	fun EditedFunc(x: I64) -> I64 {
+		ComputeLoop(x) + ${seed}
+	}
+
+	fun Main() {
+		let v = EditedFunc(12)
+		Println("lobj-ok:" + v.ToString())
+	}
+	"""
+}
+
+fun CliLobjRunBuild(
+	linExe: String,
+	srcPath: String,
+	targetName: String,
+	optName: String,
+	outPath: String,
+	cacheDir: String,
+	enableCache: Bool,
+	enableLmod: Bool,
+) -> process.Output {
+	var cmd = process.Command.New(linExe)
+	cmd.Arg("build")
+	cmd.Arg(srcPath)
+	cmd.Arg("--target")
+	cmd.Arg(targetName)
+	cmd.Arg("--opt")
+	cmd.Arg(optName)
+	cmd.Arg("-o")
+	cmd.Arg(outPath)
+	cmd.Env("LIN_CACHE", if enableCache { "1" } else { "0" })
+	cmd.Env("LIN_LMOD", if enableLmod { "1" } else { "0" })
+	cmd.Env("LIN_TIMING", "1")
+	cmd.Env("LIN_CACHE_DIR", cacheDir)
+	match cmd.Output() {
+		.Ok(o) => o
+		.Err(e) => process.Output{ status: -1; stdout: ""; stderr: e.ToString() }
+	}
+}
+
+fun CliLobjClearBuildBinDir(cacheDir: String) {
+	let bDir = cacheDir + "/build"
+	if fs.IsDir(bDir) {
+		_ = fs.RemoveAll(bDir)
+	}
+}
+
+/// End-to-end CLI verification for ARM64, RV64, and LoongArch64 `.lobj` machine-code caching:
+/// - Whole-program (`LIN_LMOD=0`): cold (`LIN_CACHE=0`) == cold-miss == warm `.lobj` hit bit-for-bit SHA256.
+/// - Single-function modification: untouched functions hit `.lobj` (`miss=1`), output == cold modified SHA256.
+/// - Default `.lmod` + `.lobj` incremental mode (`LIN_LMOD=1`): single-function edit hits `.lobj` inside the
+///   dirty module and matches a fresh cold `.lmod` build bit-for-bit.
+@Test
+fun TestCliLobjCacheBitExactAndIncrementalAllThreeArches(t: ^testing.Test) {
+	let linExe = TestLinExe()
+	let dir = t.TempDir()
+	let srcPath = dir + "/app.lin"
+	let sharedCache = dir + "/cache_whole"
+
+	let arches = ["aarch64-linux", "riscv64-linux", "loongarch64-linux"]
+	let archTags = ["aarch64", "riscv64", "loongarch64"]
+	let srcV1 = CliLobjMakeSource(42)
+	let srcV2 = CliLobjMakeSource(99)
+
+	var i = 0
+	for i < arches.Len() {
+		let tgt = arches[i]
+		let aTag = archTags[i]
+
+		// 1. Whole-program cold V1 (LIN_CACHE=0)
+		t.Assert(
+			match fs.WriteText(srcPath, srcV1) {
+				.Ok(_) => true
+				.Err(_) => false
+			},
+			"write V1 failed",
+		)
+		let outCold1 = dir + "/" + aTag + "_cold1"
+		let rCold1 = CliLobjRunBuild(linExe, srcPath, tgt, "speed", outCold1, sharedCache, false, false)
+		t.Equal(rCold1.status, 0)
+		let hCold1 = CliLobjReadSha256(t, outCold1)
+
+		// 2. First cached build V1 (LIN_CACHE=1, populates LINOBJ03 .lobj bundles)
+		let outMiss1 = dir + "/" + aTag + "_miss1"
+		let rMiss1 = CliLobjRunBuild(linExe, srcPath, tgt, "speed", outMiss1, sharedCache, true, false)
+		t.Equal(rMiss1.status, 0)
+		let hMiss1 = CliLobjReadSha256(t, outMiss1)
+		t.Equal(hMiss1, hCold1)
+
+		// 3. Warm cache-hit build V1 (clear build/*.bin to force backend .lobj hit)
+		CliLobjClearBuildBinDir(sharedCache)
+		let outHit1 = dir + "/" + aTag + "_hit1"
+		let rHit1 = CliLobjRunBuild(linExe, srcPath, tgt, "speed", outHit1, sharedCache, true, false)
+		t.Equal(rHit1.status, 0)
+		let hHit1 = CliLobjReadSha256(t, outHit1)
+		t.Equal(hHit1, hCold1)
+		let hitOut = rHit1.stdout + rHit1.stderr
+		t.Assert(
+			hitOut.Contains("[timing:lobj-cache] arch=" + aTag) && hitOut.Contains(" miss=0 "),
+			tgt + " warm hit must report 0 misses via [timing:lobj-cache], got: " + hitOut,
+		)
+
+		// 4. Single-function modification V2 -> incremental cached build vs cold LIN_CACHE=0
+		t.Assert(
+			match fs.WriteText(srcPath, srcV2) {
+				.Ok(_) => true
+				.Err(_) => false
+			},
+			"write V2 failed",
+		)
+		let outInc2 = dir + "/" + aTag + "_inc2"
+		let rInc2 = CliLobjRunBuild(linExe, srcPath, tgt, "speed", outInc2, sharedCache, true, false)
+		t.Equal(rInc2.status, 0)
+		let hInc2 = CliLobjReadSha256(t, outInc2)
+		let incOut = rInc2.stdout + rInc2.stderr
+		t.Assert(
+			incOut.Contains("[timing:lobj-cache] arch=" + aTag) && incOut.Contains(" miss=1 "),
+			tgt + " single-fn edit must report miss=1 via [timing:lobj-cache], got: " + incOut,
+		)
+
+		let outCold2 = dir + "/" + aTag + "_cold2"
+		let rCold2 = CliLobjRunBuild(linExe, srcPath, tgt, "speed", outCold2, sharedCache, false, false)
+		t.Equal(rCold2.status, 0)
+		let hCold2 = CliLobjReadSha256(t, outCold2)
+		t.Equal(hInc2, hCold2)
+		t.Assert(hCold1 != hCold2, tgt + " V1 and V2 hashes must differ")
+
+		// 5. Default .lmod + .lobj incremental build: edit 1 function -> hits .lobj inside dirty module
+		let lmodCache = dir + "/cache_lmod_" + aTag
+		let lmodFresh = dir + "/cache_lmod_fresh_" + aTag
+		t.Assert(
+			match fs.WriteText(srcPath, srcV1) {
+				.Ok(_) => true
+				.Err(_) => false
+			},
+			"write V1 for lmod",
+		)
+		let outLm1 = dir + "/" + aTag + "_lm1"
+		let rLm1 = CliLobjRunBuild(linExe, srcPath, tgt, "default", outLm1, lmodCache, true, true)
+		t.Equal(rLm1.status, 0)
+
+		t.Assert(
+			match fs.WriteText(srcPath, srcV2) {
+				.Ok(_) => true
+				.Err(_) => false
+			},
+			"write V2 for lmod",
+		)
+		let outLmInc = dir + "/" + aTag + "_lm_inc"
+		let rLmInc = CliLobjRunBuild(linExe, srcPath, tgt, "default", outLmInc, lmodCache, true, true)
+		t.Equal(rLmInc.status, 0)
+		let lmOut = rLmInc.stdout + rLmInc.stderr
+		t.Assert(
+			lmOut.Contains("[timing:lobj-cache] arch=" + aTag) && lmOut.Contains(" miss=1 "),
+			tgt + " lmod single-fn edit must hit .lobj with miss=1, got: " + lmOut,
+		)
+
+		let outLmCold = dir + "/" + aTag + "_lm_cold"
+		let rLmCold = CliLobjRunBuild(linExe, srcPath, tgt, "default", outLmCold, lmodFresh, true, true)
+		t.Equal(rLmCold.status, 0)
+		t.Equal(CliLobjReadSha256(t, outLmInc), CliLobjReadSha256(t, outLmCold))
+		i += 1
+	}
+
+	// Verify LINOBJ03 magic on disk under sharedCache/obj
+	let objDir = sharedCache + "/obj"
+	t.Assert(fs.IsDir(objDir), "expected cache_whole/obj directory")
+	var foundBundles = 0
+	match fs.ListEntries(objDir) {
+		.Ok(ents) => {
+			for ent in ents {
+				if ent.EndsWith(".lobj") {
+					foundBundles += 1
+					match fs.ReadBytes(objDir + "/" + ent) {
+						.Ok(bs) => {
+							t.Assert(bs.Len() >= 20, "short .lobj file: " + ent)
+							t.Equal(bs[0], 76u8) // 'L'
+							t.Equal(bs[6], 48u8) // '0'
+							t.Equal(bs[7], 51u8) // '3'
+						}
+						.Err(e) => t.Fail("failed to read " + ent + ": " + e.ToString())
+					}
+				}
+			}
+		}
+		.Err(e) => t.Fail("failed to list obj dir: " + e.ToString())
+	}
+	t.Assert(foundBundles >= 3, "expected .lobj bundles for all 3 architectures")
+}
+
+/// Verifies cross-`--opt` tier isolation (`none` / `default` / `size` / `speed`) inside one shared
+/// `LIN_CACHE_DIR` across ARM64, RV64, and LoongArch64 with bit-for-bit cold==hit equality.
+@Test
+fun TestCliLobjCacheCrossOptTierIsolationAllThreeArches(t: ^testing.Test) {
+	let linExe = TestLinExe()
+	let dir = t.TempDir()
+	let srcPath = dir + "/opt_iso.lin"
+	let sharedCache = dir + "/cache_opt_iso"
+	t.Assert(
+		match fs.WriteText(srcPath, CliLobjMakeSource(77)) {
+			.Ok(_) => true
+			.Err(_) => false
+		},
+		"write src",
+	)
+
+	let arches = ["aarch64-linux", "riscv64-linux", "loongarch64-linux"]
+	let opts = ["none", "default", "size", "speed"]
+	for tgt in arches {
+		let seenHashes: Set[String] = []
+		for opt in opts {
+			let outCold = dir + "/" + tgt + "_" + opt + "_cold"
+			let rCold = CliLobjRunBuild(linExe, srcPath, tgt, opt, outCold, sharedCache, false, false)
+			t.Equal(rCold.status, 0)
+			let hCold = CliLobjReadSha256(t, outCold)
+
+			let outMiss = dir + "/" + tgt + "_" + opt + "_miss"
+			let rMiss = CliLobjRunBuild(linExe, srcPath, tgt, opt, outMiss, sharedCache, true, false)
+			t.Equal(rMiss.status, 0)
+			t.Equal(CliLobjReadSha256(t, outMiss), hCold)
+
+			CliLobjClearBuildBinDir(sharedCache)
+			let outHit = dir + "/" + tgt + "_" + opt + "_hit"
+			let rHit = CliLobjRunBuild(linExe, srcPath, tgt, opt, outHit, sharedCache, true, false)
+			t.Equal(rHit.status, 0)
+			t.Equal(CliLobjReadSha256(t, outHit), hCold)
+
+			t.Assert(!seenHashes.Has(hCold), tgt + " --opt " + opt + " collided with another opt tier")
+			seenHashes.Add(hCold)
+		}
+	}
+}
