@@ -118,6 +118,7 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
     - **`x86_64`**：全部 **20 类型**（128-bit 基线 SSE2 / `--cpu x86-64-v2` SSE4.1 单指令最值，`--cpu x86-64-v3` 解锁原生 256-bit AVX2 + FMA3；`baseline`/`v2` 上的 256-bit 类型与 `FromHalves`/256-bit `New` 自动走双 128-bit 硬件向量拆分 + SROA 拆槽，`I64x2`/`U64x2` `Min`/`Max` 保留安全标量回退）；
     - **`RV64` RVV 1.0**（`--cpu rva23`，默认 RV64GC 保持 0 条 RVV 指令）：全部 **20 类型**（128-bit `LMUL=1` + 256-bit `LMUL=2` 偶对齐寄存器对真宽指令，`I8x32`/`U8x32` `vl=32` 走 `vsetvli`）；无 RVV 目标走安全标量回退；
     - **`LoongArch64` LSX / LASX**：全部 **20 类型**（默认启用全 10 类 128-bit LSX，256-bit 自动走双 128-bit LSX 硬件向量拆分 + SROA 拆槽；`--cpu la464` 解锁全 10 类原生 256-bit LASX 真宽指令，严守 `$xr0..$xr23` 调用者保存 ABI）；
+    - **`--cpu native` 本机自动映射**：编译期按 `core.cpu.FeatureMask()` 仅在全部必需特征位均置位时晋级到当前宿主架构的最高规范档位，具体位掩码直入代码生成与编译缓存键，且跨架构交叉编译显式报错拒绝；
     - **`ARM64` NEON**（`compiler/backend/arm64/arm64_simd.lin`）：全部 **10 个 128-bit 类型**（含 7 条纯 NEON `I64x2`/`U64x2` `Mul`，零标量回退）；全部 10 个 256-bit 类型走 **双 128-bit 硬件向量拆分（2× NEON + SROA 拆槽）**；
     - **`WASM32` SIMD128**：全部 **10 个 128-bit 类型**（原生 `0xFD` `v128` 指令降级）；全部 10 个 256-bit 类型走 **双 128-bit 硬件向量拆分（2× `v128` + SROA 拆槽）**；仅无 128-bit SIMD 硬件的目标（RV32 / Cortex-M / JS / RV64GC）走安全标量回退。
 
