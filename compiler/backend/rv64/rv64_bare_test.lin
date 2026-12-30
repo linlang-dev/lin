@@ -1,0 +1,376 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
+
+import ir
+import syntax
+import std.fs
+import std.testing
+import backend.natcore
+
+fun Rv64BareReadFileBytes(path: String) -> List[U8] {
+	let empty: List[U8] = []
+	match fs.ReadBytes(path) {
+		.Ok(b) => b
+		.Err(_) => empty
+	}
+}
+
+fun Rv64BareTestReadU16LE(bytes: List[U8], off: I64) -> I64 {
+	(bytes[off] as I64) | ((bytes[off + 1] as I64) << 8)
+}
+
+fun Rv64BareTestReadU32LE(bytes: List[U8], off: I64) -> I64 {
+	(bytes[off] as I64) | ((bytes[off + 1] as I64) << 8) | ((bytes[off + 2] as I64) << 16) |
+		((bytes[off + 3] as I64) << 24)
+}
+
+fun Rv64BareTestReadU64LE(bytes: List[U8], off: I64) -> I64 {
+	Rv64BareTestReadU32LE(bytes, off) | (Rv64BareTestReadU32LE(bytes, off + 4) << 32)
+}
+
+struct Rv64BareElfSec {
+	found: Bool
+	off: I64
+	size: I64
+}
+
+fun Rv64BareFindElf64Section(bytes: List[U8], name: String) -> Rv64BareElfSec {
+	if bytes.Len() < 64 {
+		return Rv64BareElfSec{ found: false; off: 0; size: 0 }
+	}
+	let shoff = Rv64BareTestReadU64LE(bytes, 40)
+	let shentsize = Rv64BareTestReadU16LE(bytes, 58)
+	let shnum = Rv64BareTestReadU16LE(bytes, 60)
+	let shstrndx = Rv64BareTestReadU16LE(bytes, 62)
+	if shoff <= 0 || shentsize < 64 || shstrndx >= shnum {
+		return Rv64BareElfSec{ found: false; off: 0; size: 0 }
+	}
+	let strSecOff = shoff + shstrndx * shentsize
+	let shstrOff = Rv64BareTestReadU64LE(bytes, strSecOff + 24)
+	var i = 0
+	for i < shnum {
+		let cur = shoff + i * shentsize
+		let nameOff = Rv64BareTestReadU32LE(bytes, cur)
+		var pos = shstrOff + nameOff
+		var matched = true
+		var ni = 0
+		for ni < name.Len() {
+			if pos >= bytes.Len() || bytes[pos] as I64 != name.ByteAt(ni) as I64 {
+				matched = false
+				break
+			}
+			pos += 1
+			ni += 1
+		}
+		if matched && pos < bytes.Len() && bytes[pos] as I64 == 0 {
+			return Rv64BareElfSec{
+				found: true
+				off: Rv64BareTestReadU64LE(bytes, cur + 24)
+				size: Rv64BareTestReadU64LE(bytes, cur + 32)
+			}
+		}
+		i += 1
+	}
+	Rv64BareElfSec{ found: false; off: 0; size: 0 }
+}
+
+fun Rv64BareIsFpOpcode(word: I64) -> Bool {
+	let op = word & 0x7F
+	// RISC-V F/D extension opcodes: LOAD-FP(0x07), STORE-FP(0x27),
+	// FMADD(0x43), FMSUB(0x47), FNMSUB(0x4B), FNMADD(0x4F), OP-FP(0x53)
+	op == 0x07 || op == 0x27 || op == 0x43 || op == 0x47 || op == 0x4B || op == 0x4F || op == 0x53
+}
+
+fun Rv64BareTextWords(bytes: List[U8], sec: Rv64BareElfSec) -> List[I64] {
+	let words: List[I64] = []
+	var off = sec.off
+	let end = sec.off + sec.size
+	for off + 4 <= end && off + 4 <= bytes.Len() {
+		words.Push(Rv64BareTestReadU32LE(bytes, off))
+		off += 4
+	}
+	words
+}
+
+@Test
+fun TestRv64BareFourTierOptAndOptimizations(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let src = """
+		@file:Bare
+
+		unsafe var gSeed: I64 = 7
+		unsafe var gBss: I64 = 0
+
+		fun UnusedDeadBareFn(x: I64) -> I64 { x * 31 + 19 }
+
+		fun LeafAdd(a: I64, b: I64) -> I64 { a + b + 3 }
+
+		fun DenseDispatch(k: I64) -> I64 {
+			match k {
+				0 => 11
+				1 => 23
+				2 => 37
+				3 => 41
+				4 => 53
+				5 => 67
+				6 => 79
+				7 => 83
+				_ => 97
+			}
+		}
+
+		fun MagicDivAndFp(n: I64, x: F64, y: F64) -> I64 {
+			let q = n / 10 + n % 10
+			let z = (x * y + 1.5) - 0.25
+			q + (z as I64)
+		}
+
+		pub fun Main() -> I64 {
+			unsafe {
+				let s = gSeed
+				gBss = LeafAdd(s, DenseDispatch(s & 7)) + MagicDivAndFp(s * 17, 2.5, 4.0)
+				gBss
+			}
+		}
+		"""
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0)
+
+	let modes = [ir.IrOptMode.None, ir.IrOptMode.Default, ir.IrOptMode.Size, ir.IrOptMode.Speed]
+	let names = ["none", "default", "size", "speed"]
+	let textSizes: List[I64] = []
+	var mi = 0
+	for mi < modes.Len() {
+		let sess = ir.NewCompileSessionForTarget("freestanding", "riscv64").WithOptMode(modes[mi])
+		let elfPath = dir + "/bare_" + names[mi] + ".elf"
+		let errs = CompileNativeRiscV64BareWithSession([pr.file], elfPath, natcore.Rv32MemLayout{}, sess)
+		t.Assert(errs.Len() == 0, if errs.Len() > 0 {
+			"bare " + names[mi] + " err: " + errs[0].FormatPlain()
+		} else {
+			""
+		})
+		let elfBytes = Rv64BareReadFileBytes(elfPath)
+		t.Assert(elfBytes.Len() > 64, "ELF64 output must be non-empty for " + names[mi])
+		t.Equal(elfBytes[4] as I64, 2) // ELFCLASS64
+		t.Equal(Rv64BareTestReadU16LE(elfBytes, 18), 243) // EM_RISCV
+		t.Equal(Rv64BareTestReadU32LE(elfBytes, 48), 0x0004) // EF_RISCV_FLOAT_ABI_DOUBLE
+		let textSec = Rv64BareFindElf64Section(elfBytes, ".text")
+		t.Assert(textSec.found && textSec.size > 0, ".text section must exist for " + names[mi])
+		textSizes.Push(textSec.size)
+
+		let elfTxt = fs.ReadText(elfPath).Ok() ?? ""
+		t.Assert(elfTxt.Contains(".symtab") && elfTxt.Contains("_start"), "must emit .symtab")
+		t.Assert(elfTxt.Contains(".debug_line"), "must emit .debug_line")
+		t.Assert(!elfTxt.Contains("UnusedDeadBareFn"), "bare DCE must prune UnusedDeadBareFn")
+		let sidecarHex = fs.ReadText(dir + "/bare_" + names[mi] + ".hex").Ok() ?? ""
+		t.Assert(sidecarHex.StartsWith(":") && sidecarHex.Contains(":00000001FF"), "must emit sidecar .hex")
+
+		// Optimized tiers must unlock RV64 hardware FP / leaf optimizations in bare-metal mode
+		if mi > 0 {
+			let report = ir.TakeBareDetailReport(sess)
+			t.Assert(
+				report.Contains("Bare-metal size & stack report (riscv64):"),
+				"bare size report must be recorded for " + names[mi],
+			)
+		}
+		mi += 1
+	}
+
+	// Four-tier gating invariant: --opt none stays unoptimized while default/size shrink .text significantly
+	t.Assert(textSizes[1] < textSizes[0], "bare --opt default .text (" + textSizes[1].ToString() +
+		") must be smaller than --opt none (" + textSizes[0].ToString() + ")")
+	t.Assert(textSizes[2] < textSizes[0], "bare --opt size .text (" + textSizes[2].ToString() +
+		") must be smaller than --opt none (" + textSizes[0].ToString() + ")")
+	t.Assert(textSizes[3] < textSizes[0], "bare --opt speed .text (" + textSizes[3].ToString() +
+		") must be smaller than --opt none (" + textSizes[0].ToString() + ")")
+}
+
+@Test
+fun TestRv64BareSoftFloatPureIntegerAndZeroFpu(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let src = """
+		@file:Bare
+
+		unsafe var gA: F32 = 3.25 as F32
+		unsafe var gB: F32 = -1.5 as F32
+		unsafe var gX: F64 = 12.75
+		unsafe var gY: F64 = 4.25
+		unsafe var gI: I64 = -42
+		unsafe var gU: U64 = 99 as U64
+
+		fun AddHalf(v: F64) -> F64 { v + 0.5 }
+		fun ApplyF64(f: (F64) -> F64, v: F64) -> F64 { f(v) }
+
+		fun RunSoftFloat() -> I64 {
+			unsafe {
+				let s32 = (gA + gB) * (gA - gB) / (2.0 as F32)
+				let neg32 = -s32
+				let d0 = (neg32 as F64) + (gX * gY) / (gY + 1.0)
+				let fromI = gI as F64
+				let fromU = gU as F64
+				let fromI32 = gI as F32
+				let fromU32 = gU as F32
+				let cl = ApplyF64(AddHalf, d0)
+				var acc: I64 = (cl as I64) + (fromI as I64) + ((fromU as U64) as I64)
+				acc = acc + (fromI32 as I64) + ((fromU32 as U64) as I64)
+				if s32 > (0.0 as F32) && d0 >= 0.0 && gX != gY && gY < gX {
+					acc += 1
+				}
+				acc
+			}
+		}
+
+		pub fun Main() -> I64 { RunSoftFloat() }
+		"""
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0)
+
+	let modes = [ir.IrOptMode.None, ir.IrOptMode.Default, ir.IrOptMode.Size, ir.IrOptMode.Speed]
+	let names = ["none", "default", "size", "speed"]
+	var mi = 0
+	for mi < modes.Len() {
+		let sess = ir.NewCompileSessionForTarget("freestanding", "riscv64").WithOptMode(modes[mi])
+		sess.bareSoftFloat = true
+		let elfPath = dir + "/sf_" + names[mi] + ".elf"
+		let errs = CompileNativeRiscV64BareWithSession([pr.file], elfPath, natcore.Rv32MemLayout{}, sess)
+		t.Assert(errs.Len() == 0, if errs.Len() > 0 {
+			"soft-float " + names[mi] + " err: " + errs[0].FormatPlain()
+		} else {
+			""
+		})
+		let elfBytes = Rv64BareReadFileBytes(elfPath)
+		t.Equal(Rv64BareTestReadU32LE(elfBytes, 48), 0) // EF_RISCV_FLOAT_ABI_SOFT
+
+		let elfTxt = fs.ReadText(elfPath).Ok() ?? ""
+		t.Assert(
+			elfTxt.Contains("__lin_sf_f32_add") && elfTxt.Contains("__lin_sf_f64_mul") &&
+				elfTxt.Contains("__lin_sf_f64_cmp") && elfTxt.Contains("__lin_sf_f32_to_f64"),
+			"soft-float " + names[mi] + " must link pure-integer IEEE-754 helpers",
+		)
+
+		let textSec = Rv64BareFindElf64Section(elfBytes, ".text")
+		t.Assert(textSec.found && textSec.size > 0, ".text must exist in soft-float " + names[mi])
+		let words = Rv64BareTextWords(elfBytes, textSec)
+		var fpCount = 0
+		var mstatusFsCount = 0
+		for w in words {
+			if Rv64BareIsFpOpcode(w) {
+				fpCount += 1
+			}
+			// csrs mstatus, t0 (0x3002A073) must NOT be emitted under --soft-float
+			if w == 0x3002A073 {
+				mstatusFsCount += 1
+			}
+		}
+		t.Equal(fpCount, 0)
+		t.Equal(mstatusFsCount, 0)
+		mi += 1
+	}
+}
+
+@Test
+fun TestRv64BareInterruptAndFirmwareFormats(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let irqSrc = """
+		@file:Bare
+
+		unsafe var gTicks: I64 = 0
+		unsafe var gAccum: F64 = 1.25
+
+		@Interrupt("machine")
+		pub fun MachineTrapHandler() {
+			unsafe {
+				gTicks = gTicks + 1
+				gAccum = gAccum + 0.5
+			}
+		}
+
+		pub fun Main() -> I64 {
+			unsafe { gTicks + (gAccum as I64) }
+		}
+		"""
+	let pr = syntax.ParseSource(irqSrc)
+	t.Equal(pr.errors.Len(), 0)
+
+	// 1. Hard-float @Interrupt("machine"): mtvec setup + FPU context save (FSD) + mret
+	let hfSess = ir.NewCompileSessionForTarget("freestanding", "riscv64").WithOptMode(.Default)
+	let hfElf = dir + "/irq_hf.elf"
+	let eHf = CompileNativeRiscV64BareWithSession([pr.file], hfElf, natcore.Rv32MemLayout{}, hfSess)
+	t.Assert(eHf.Len() == 0, if eHf.Len() > 0 {
+		eHf[0].FormatPlain()
+	} else {
+		""
+	})
+	let hfBytes = Rv64BareReadFileBytes(hfElf)
+	let hfText = Rv64BareFindElf64Section(hfBytes, ".text")
+	t.Assert(hfText.found && hfText.size > 0, "irq hard-float .text missing")
+	let hfWords = Rv64BareTextWords(hfBytes, hfText)
+	var hasMtvec = false
+	var hasMret = false
+	var hasFsd = false
+	for w in hfWords {
+		if w == 0x30529073 {
+			hasMtvec = true
+		}
+		if w == 0x30200073 {
+			hasMret = true
+		}
+		if (w & 0x7F) == 0x27 {
+			hasFsd = true
+		}
+	}
+	t.Assert(hasMtvec, "_start must install @Interrupt(machine) handler via csrw mtvec, t0")
+	t.Assert(hasMret, "@Interrupt(machine) epilogue must emit mret (0x30200073)")
+	t.Assert(hasFsd, "hard-float non-leaf @Interrupt handler must save caller-saved FP regs (FSD)")
+
+	// 2. Soft-float @Interrupt("machine"): mtvec setup + mret + ZERO FPU insns
+	let sfSess = ir.NewCompileSessionForTarget("freestanding", "riscv64").WithOptMode(.Default)
+	sfSess.bareSoftFloat = true
+	let sfElf = dir + "/irq_sf.elf"
+	let eSf = CompileNativeRiscV64BareWithSession([pr.file], sfElf, natcore.Rv32MemLayout{}, sfSess)
+	t.Assert(eSf.Len() == 0, if eSf.Len() > 0 {
+		eSf[0].FormatPlain()
+	} else {
+		""
+	})
+	let sfBytes = Rv64BareReadFileBytes(sfElf)
+	let sfText = Rv64BareFindElf64Section(sfBytes, ".text")
+	let sfWords = Rv64BareTextWords(sfBytes, sfText)
+	var sfMtvec = false
+	var sfMret = false
+	var sfFpCount = 0
+	for w in sfWords {
+		if w == 0x30529073 {
+			sfMtvec = true
+		}
+		if w == 0x30200073 {
+			sfMret = true
+		}
+		if Rv64BareIsFpOpcode(w) {
+			sfFpCount += 1
+		}
+	}
+	t.Assert(sfMtvec, "soft-float _start must still install @Interrupt(machine) via csrw mtvec, t0")
+	t.Assert(sfMret, "soft-float @Interrupt(machine) must emit mret")
+	t.Equal(sfFpCount, 0)
+
+	// 3. Firmware output formats: .bin, .hex, .uf2
+	let eBin = CompileNativeRiscV64Bare([pr.file], dir + "/fw.bin", natcore.Rv32MemLayout{})
+	let eHex = CompileNativeRiscV64Bare([pr.file], dir + "/fw.hex", natcore.Rv32MemLayout{})
+	let eUf2 = CompileNativeRiscV64Bare([pr.file], dir + "/fw.uf2", natcore.Rv32MemLayout{})
+	t.Equal(eBin.Len(), 0)
+	t.Equal(eHex.Len(), 0)
+	t.Equal(eUf2.Len(), 0)
+
+	let binBytes = Rv64BareReadFileBytes(dir + "/fw.bin")
+	t.Assert(binBytes.Len() >= 16 && binBytes.Len() % 4 == 0, "RV64 bare .bin must be 4-byte aligned")
+
+	let hexTxt = fs.ReadText(dir + "/fw.hex").Ok() ?? ""
+	t.Assert(hexTxt.StartsWith(":") && hexTxt.Contains(":00000001FF"), "RV64 bare .hex must be valid Intel HEX")
+
+	let uf2Bytes = Rv64BareReadFileBytes(dir + "/fw.uf2")
+	t.Assert(uf2Bytes.Len() >= 512 && uf2Bytes.Len() % 512 == 0, "RV64 bare .uf2 must be 512-byte blocks")
+	t.Equal(Rv64BareTestReadU32LE(uf2Bytes, 0), 0x0A324655)
+	t.Equal(Rv64BareTestReadU32LE(uf2Bytes, 4), 0x9E5D5157)
+	t.Equal(Rv64BareTestReadU32LE(uf2Bytes, 28), 0x699B62EC) // RISC-V 64 UF2 family ID
+	t.Equal(Rv64BareTestReadU32LE(uf2Bytes, 508), 0x0AB16F30)
+}

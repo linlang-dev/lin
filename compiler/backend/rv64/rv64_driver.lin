@@ -402,3 +402,679 @@ pub fun CompileNativeRiscV64ImplWithSession(
 	}
 	errs
 }
+
+/// Compiles bare-metal Lin AST directly to RISC-V 64 (RV64IMFD / `--soft-float`) ELF64 + `.symtab`,
+/// `.bin`, `.hex`, or `.uf2` via the unified `Rv64Linker` (`rv64_lower.lin`) optimization pipeline.
+pub fun CompileNativeRiscV64Bare(
+	files: List[syntax.FileNode],
+	outPath: String,
+	mem: natcore.Rv32MemLayout,
+) -> List[diag.Diagnostic] {
+	CompileNativeRiscV64BareWithSession(files, outPath, mem, ir.NewCompileSessionForTarget("freestanding", "riscv64"))
+}
+
+pub fun CompileNativeRiscV64BareWithSession(
+	files: List[syntax.FileNode],
+	outPath: String,
+	mem: natcore.Rv32MemLayout,
+	sess: ^ir.CompileSession,
+) -> List[diag.Diagnostic] {
+	let errs: List[diag.Diagnostic] = []
+	let effFiles: List[syntax.FileNode] = []
+	for f in files {
+		effFiles.Push(f)
+	}
+	if sess.bareSoftFloat {
+		effFiles.Push(natcore.ParseBareSoftFloatFile())
+	}
+	let bareSess = sess.WithTarget("freestanding", "riscv64")
+	let prog = ir.LowerProgramToIRWithSession(effFiles, false, false, "", true, bareSess)
+	if prog.errors.Len() > 0 {
+		for e in prog.errors {
+			errs.Push(e)
+		}
+		return errs
+	}
+
+	let spec = target.NewTargetSpec(.RiscV64, .Freestanding)
+	var lk = Rv64Linker.NewForSpec(spec)
+	lk.bareMode = true
+	lk.fullRuntime = false
+	lk.softFloat = sess.bareSoftFloat
+	lk.hasOptOverride = true
+	lk.enablePeephole = match bareSess.optMode {
+		.None => false
+		_ => true
+	}
+	lk.isSpeedOpt = match bareSess.optMode {
+		.Speed => true
+		_ => false
+	}
+	lk.enableRvv = !sess.bareSoftFloat && (bareSess.CpuBaselineForArch("riscv64") & 0x01000000u64) != 0u64
+	lk.bareCallViaJal = mem.flashSize > 0 && mem.flashSize <= 0xE0000
+	lk.panicHandlerSym = prog.panicHandlerSym
+
+	let rdataSizes: Map[String, I64] = [:]
+	let dataSizes: Map[String, I64] = [:]
+	let bssSet: Map[String, Bool] = [:]
+	var bssLen: I64 = 0
+
+	// 1. Lay out .rodata (Flash) and .data (RAM VMA / Flash LMA)
+	for g in prog.globals {
+		if g.isExtern || g.kind == 5 {
+			continue
+		}
+		if g.kind == 1 {
+			if !lk.rdataAddrs.Has(g.sym) {
+				lk.rdata.AlignTo(8, 0)
+				lk.rdataAddrs.Set(g.sym, lk.rdata.Len())
+				lk.rdata.EmitCStr(g.strVal)
+				rdataSizes.Set(g.sym, g.strVal.Len() + 1)
+			}
+		} else if g.kind == 6 {
+			if !lk.rdataAddrs.Has(g.sym) {
+				let raw = natcore.BareDecodeHexBytes(g.hexVal)
+				lk.rdata.AlignTo(8, 0)
+				lk.rdataAddrs.Set(g.sym, lk.rdata.Len())
+				rdataSizes.Set(g.sym, if raw.Len() > 0 { raw.Len() } else { 1 })
+				for b in raw {
+					lk.rdata.bytes.Push(b)
+				}
+				lk.rdata.Emit8(0)
+				lk.rdata.AlignTo(8, 0)
+			}
+		} else if g.section == ".rodata" || (g.isConst && g.initBytes.Len() > 0) {
+			let a = if g.align > 8 { g.align } else { 8 }
+			lk.rdata.AlignTo(a, 0)
+			lk.rdataAddrs.Set(g.sym, lk.rdata.Len())
+			let sz = if g.size > 0 { g.size } else { 8 }
+			rdataSizes.Set(g.sym, sz)
+			if g.initBytes.Len() > 0 {
+				for b in g.initBytes {
+					lk.rdata.bytes.Push(b)
+				}
+				if g.initBytes.Len() < sz {
+					lk.rdata.EmitZeros(sz - g.initBytes.Len())
+				}
+			} else {
+				lk.rdata.EmitZeros(sz)
+			}
+		} else if g.initBytes.Len() > 0 {
+			let a = if g.align > 8 { g.align } else { 8 }
+			lk.data.AlignTo(a, 0)
+			lk.dataAddrs.Set(g.sym, lk.data.Len())
+			let sz = if g.size > 0 { g.size } else { 8 }
+			dataSizes.Set(g.sym, sz)
+			for b in g.initBytes {
+				lk.data.bytes.Push(b)
+			}
+			if g.initBytes.Len() < sz {
+				lk.data.EmitZeros(sz - g.initBytes.Len())
+			}
+		}
+	}
+	for g in prog.globals {
+		if g.isExtern || g.kind == 5 || g.kind == 1 || g.kind == 6 || g.section == ".rodata" ||
+				g.initBytes.Len() > 0 {
+			continue
+		}
+		let a = if g.align > 8 { g.align } else { 8 }
+		let absOff = natcore.NatAlignUp(lk.data.Len() + bssLen, a)
+		bssLen = absOff - lk.data.Len()
+		lk.dataAddrs.Set(g.sym, absOff)
+		let sz = if g.size > 0 { g.size } else { 8 }
+		dataSizes.Set(g.sym, sz)
+		bssSet.Set(g.sym, true)
+		bssLen += sz
+	}
+	for vt in prog.vtables {
+		if !lk.rdataAddrs.Has(vt.sym) {
+			lk.rdata.AlignTo(8, 0)
+			let vtOff = lk.rdata.Len()
+			lk.rdataAddrs.Set(vt.sym, vtOff)
+			let tid = ir.IrParseIntDigits(vt.typeIdHex)
+			lk.rdata.Emit64LE(tid)
+			lk.rdata.Emit64LE(vt.methodSyms.Len())
+			for mSym in vt.methodSyms {
+				let mOff = lk.rdata.Len()
+				lk.rdata.Emit64LE(0)
+				if mSym != "" {
+					lk.relocs.Push(Rv64Reloc{
+						off: mOff
+						sym: mSym
+						addend: 0
+						kind: natcore.RV64_REL_ABS64
+						sec: 1
+					})
+				}
+			}
+			rdataSizes.Set(vt.sym, lk.rdata.Len() - vtOff)
+		}
+	}
+
+	var entrySym = ""
+	var hasUserStart = false
+	var hasRtInit = false
+	var hasUserInit = false
+	var trapSym = ""
+	for fn in prog.funcs {
+		if fn.isBodyLowered && fn.isEntryMain {
+			entrySym = fn.name
+		}
+		if fn.isBodyLowered && fn.isExport && fn.name == "_start" {
+			hasUserStart = true
+		}
+		if fn.name == "__lin_rt_init_globals" {
+			hasRtInit = true
+		}
+		if fn.name == "__lin_user_init_globals" {
+			hasUserInit = true
+		}
+		if fn.isBodyLowered && fn.interruptVec != "" && trapSym == "" {
+			trapSym = fn.name
+		}
+	}
+	if entrySym == "" && !hasUserStart {
+		errs.Push(diag.NewDiag(.BE005, "native_riscv64: missing entry function Main()"))
+		return errs
+	}
+
+	let reachable = natcore.ComputeBareReachableFuncs(prog)
+	for fn in prog.funcs {
+		if fn.isBodyLowered && fn.blocks.Len() > 0 && reachable.Has(fn.name) {
+			lk.allFuncs.Set(fn.name, fn)
+		}
+	}
+	lk.ComputeRegPairRetFuncs(prog, .None, false)
+
+	let fnStarts: Map[String, I64] = [:]
+	let fnSizes: Map[String, I64] = [:]
+	let dbgFuncs: List[natcore.BareDebugFunc] = []
+	let fnStats: List[natcore.BareFuncStat] = []
+
+	if hasUserStart {
+		// Emit user `_start` at offset 0 so raw `.bin`/`.hex` boot also enters `_start`
+		for fn in prog.funcs {
+			if !fn.isBodyLowered || !fn.isExport || fn.name != "_start" || !reachable.Has(fn.name) {
+				continue
+			}
+			let fStart = lk.assem.Pos()
+			lk.EmitIrFunc(fn, prog)
+			let fEnd = lk.assem.Pos()
+			fnStarts.Set(fn.name, fStart)
+			fnSizes.Set(fn.name, fEnd - fStart)
+			dbgFuncs.Push(natcore.BareDebugFunc{
+				name: fn.name
+				file: fn.sourceFile
+				line: fn.sourceLine
+				startOff: fStart
+				endOff: fEnd
+				lines: lk.bareLineEntries
+			})
+			fnStats.Push(natcore.BareFuncStat{
+				name: fn.name
+				codeSize: fEnd - fStart
+				frameSize: lk.lastFrameSize
+				isIrq: fn.interruptVec != ""
+			})
+		}
+	} else {
+		lk.fnAddrs.Set("_start", lk.assem.Pos())
+		lk.definedSyms.Add("_start")
+		lk.assem.DefineLabel("_start")
+		if !sess.bareSoftFloat {
+			// Enable FPU in mstatus.FS (bit 13 = 0x2000): lui t0, 2; csrs mstatus, t0 (0x3002a073)
+			lk.assem.Lui(5, 2)
+			lk.assem.Emit32(0x3002A073)
+		}
+		// Initialize SP and clear FP
+		let stackTop = mem.ramOrigin + mem.ramSize & ~15
+		lk.assem.LoadImm64(2, stackTop)
+		lk.assem.Addi(8, 0, 0)
+		if trapSym != "" {
+			lk.EmitLoadSymAddr(5, trapSym, 0)
+			lk.assem.Emit32(0x30529073) // csrw mtvec, t0
+		}
+		if lk.data.Len() > 0 {
+			lk.assem.LoadImm64(5, mem.ramOrigin)
+			lk.EmitLoadSymAddr(6, "__lin_data_lma", 0)
+			lk.assem.LoadImm64(7, lk.data.Len())
+			lk.assem.DefineLabel("__rv64_copy_loop")
+			lk.assem.Bcc(0, 7, 0, "__rv64_copy_done")
+			lk.assem.Lbu(28, 6, 0)
+			lk.assem.Sb(28, 5, 0)
+			lk.assem.Addi(5, 5, 1)
+			lk.assem.Addi(6, 6, 1)
+			lk.assem.Addi(7, 7, -1)
+			lk.assem.Jal(0, "__rv64_copy_loop")
+			lk.assem.DefineLabel("__rv64_copy_done")
+		}
+		if bssLen > 0 {
+			lk.assem.LoadImm64(5, mem.ramOrigin + lk.data.Len())
+			lk.assem.LoadImm64(7, bssLen)
+			lk.assem.DefineLabel("__rv64_bss_loop")
+			lk.assem.Bcc(0, 7, 0, "__rv64_bss_done")
+			lk.assem.Sb(0, 5, 0)
+			lk.assem.Addi(5, 5, 1)
+			lk.assem.Addi(7, 7, -1)
+			lk.assem.Jal(0, "__rv64_bss_loop")
+			lk.assem.DefineLabel("__rv64_bss_done")
+		}
+		if hasRtInit {
+			lk.EmitCallSym("__lin_rt_init_globals")
+		}
+		if hasUserInit {
+			lk.EmitCallSym("__lin_user_init_globals")
+		}
+		lk.EmitCallSym(entrySym)
+		lk.assem.Ebreak()
+	}
+
+	for fn in prog.funcs {
+		if !fn.isBodyLowered || !reachable.Has(fn.name) {
+			continue
+		}
+		if hasUserStart && fn.isExport && fn.name == "_start" {
+			continue
+		}
+		let fStart = lk.assem.Pos()
+		lk.EmitIrFunc(fn, prog)
+		let fEnd = lk.assem.Pos()
+		let actualStart = lk.fnAddrs.GetOr(fn.name, fStart)
+		fnStarts.Set(fn.name, actualStart)
+		fnSizes.Set(fn.name, fEnd - actualStart)
+		dbgFuncs.Push(natcore.BareDebugFunc{
+			name: fn.name
+			file: fn.sourceFile
+			line: fn.sourceLine
+			startOff: actualStart
+			endOff: fEnd
+			lines: lk.bareLineEntries
+		})
+		fnStats.Push(natcore.BareFuncStat{
+			name: fn.name
+			codeSize: fEnd - actualStart
+			frameSize: lk.lastFrameSize
+			isIrq: fn.interruptVec != ""
+		})
+	}
+	lk.EmitBareReferencedHelpers()
+
+	let textVA = mem.flashOrigin
+	let rodataOffInFlash = natcore.NatAlignUp(lk.assem.Pos(), 16)
+	let rodataVA = textVA + rodataOffInFlash
+	let dataLmaOffInFlash = natcore.NatAlignUp(rodataOffInFlash + lk.rdata.Len(), 16)
+	let dataLmaVA = textVA + dataLmaOffInFlash
+	let dataVA = mem.ramOrigin
+
+	lk.assem.PatchAll(textVA, rodataVA, dataVA, dataLmaVA, lk.rdataAddrs, lk.dataAddrs, lk.errors)
+	lk.PatchBareRelocs(textVA, rodataVA, dataVA, dataLmaVA)
+	for e in lk.errors {
+		errs.Push(e)
+	}
+	if errs.Len() > 0 {
+		return errs
+	}
+
+	let flashUsed = if lk.data.Len() > 0 {
+		dataLmaOffInFlash + lk.data.Len()
+	} else {
+		rodataOffInFlash + lk.rdata.Len()
+	}
+	let ramUsed = lk.data.Len() + bssLen
+	if mem.flashSize > 0 && flashUsed > mem.flashSize {
+		errs.Push(diag.NewDiag(
+			.BE007,
+			"native_riscv64: Flash overflow (" + flashUsed.ToString() + " bytes > " +
+				mem.flashSize.ToString() + " bytes)",
+		))
+		return errs
+	}
+	if mem.ramSize > 0 && ramUsed > mem.ramSize {
+		errs.Push(diag.NewDiag(
+			.BE007,
+			"native_riscv64: RAM overflow (" + ramUsed.ToString() + " bytes > " + mem.ramSize.ToString() + " bytes)",
+		))
+		return errs
+	}
+	ir.SetBareSizeStats(sess, flashUsed, mem.flashSize, ramUsed, mem.ramSize)
+	ir.SetBareDetailReport(sess, natcore.FormatBareDetailReport(
+		"riscv64",
+		flashUsed,
+		mem.flashSize,
+		ramUsed,
+		mem.ramSize,
+		lk.assem.Pos(),
+		lk.rdata.Len(),
+		lk.data.Len(),
+		bssLen,
+		fnStats,
+	))
+
+	var flashImg = natcore.NatBuf.New()
+	flashImg.AppendU8List(lk.assem.code.bytes, lk.assem.code.bytes.Len())
+	for flashImg.Len() < rodataOffInFlash {
+		flashImg.Emit8(0)
+	}
+	flashImg.AppendU8List(lk.rdata.bytes, lk.rdata.bytes.Len())
+	if lk.data.Len() > 0 {
+		for flashImg.Len() < dataLmaOffInFlash {
+			flashImg.Emit8(0)
+		}
+		flashImg.AppendU8List(lk.data.bytes, lk.data.bytes.Len())
+	}
+
+	let outDir = manifest.DirOfPath(outPath)
+	if outDir != "." {
+		_ = fs.EnsureDir(outDir)
+	}
+	if outPath.EndsWith(".hex") {
+		if !(match fs.WriteText(outPath, natcore.EmitIntelHex(textVA, flashImg.bytes)) {
+				.Ok(_) => true
+				.Err(_) => false
+			}) {
+			errs.Push(diag.NewDiag(.BE004, "native_riscv64: failed to write " + outPath))
+		}
+		return errs
+	}
+	if outPath.EndsWith(".uf2") {
+		let uf2Bytes = natcore.EmitUf2(textVA, 0x699B62EC, flashImg.bytes)
+		if !(match fs.WriteBytes(outPath, uf2Bytes.AsSlice()) {
+				.Ok(_) => true
+				.Err(_) => false
+			}) {
+			errs.Push(diag.NewDiag(.BE004, "native_riscv64: failed to write " + outPath))
+		}
+		return errs
+	}
+	if outPath.EndsWith(".bin") {
+		if !(match fs.WriteBytes(outPath, flashImg.bytes.AsSlice()) {
+				.Ok(_) => true
+				.Err(_) => false
+			}) {
+			errs.Push(diag.NewDiag(.BE004, "native_riscv64: failed to write " + outPath))
+		}
+		return errs
+	}
+
+	let weakSyms = natcore.CollectBareWeakSyms(prog)
+	let syms: List[natcore.BareSym] = []
+	if !hasUserStart {
+		syms.Push(natcore.BareSym{
+			name: "_start"
+			addr: textVA
+			size: 0
+			shndx: 1
+			isFunc: true
+		})
+	}
+	for fname, foff in fnStarts {
+		syms.Push(natcore.BareSym{
+			name: fname
+			addr: textVA + foff
+			size: fnSizes.GetOr(fname, 0)
+			shndx: 1
+			isFunc: true
+			isWeak: weakSyms.Has(fname)
+		})
+	}
+	for gsym, goff in lk.rdataAddrs {
+		syms.Push(natcore.BareSym{
+			name: gsym
+			addr: rodataVA + goff
+			size: rdataSizes.GetOr(gsym, 0)
+			shndx: 2
+			isFunc: false
+			isWeak: weakSyms.Has(gsym)
+		})
+	}
+	for gsym, goff in lk.dataAddrs {
+		let sh = if bssSet.Has(gsym) { 7 } else { 3 }
+		syms.Push(natcore.BareSym{
+			name: gsym
+			addr: dataVA + goff
+			size: dataSizes.GetOr(gsym, 0)
+			shndx: sh
+			isFunc: false
+			isWeak: weakSyms.Has(gsym)
+		})
+	}
+
+	let entryVA = textVA + (if hasUserStart {
+		fnStarts.GetOr("_start", 0)
+	} else {
+		0
+	})
+	let dbgLine = natcore.BuildBareDebugLine(dbgFuncs, textVA, true)
+	let elfFlags = if sess.bareSoftFloat { 0 } else { 0x0004 }
+	let elfBytes = natcore.BuildBareElf64(
+		243,
+		elfFlags,
+		entryVA,
+		textVA,
+		lk.assem.code.bytes,
+		rodataOffInFlash,
+		lk.rdata.bytes,
+		dataVA,
+		dataLmaVA,
+		lk.data.bytes,
+		bssLen,
+		syms,
+		dbgLine,
+	)
+	if !(match fs.WriteBytes(outPath, elfBytes.AsSlice()) {
+			.Ok(_) => true
+			.Err(_) => false
+		}) {
+		errs.Push(diag.NewDiag(.BE004, "native_riscv64: failed to write " + outPath))
+		return errs
+	}
+	let stem = if outPath.EndsWith(".elf") {
+		outPath.Slice(0, outPath.Len() - 4)
+	} else {
+		outPath
+	}
+	_ = fs.WriteText(stem + ".hex", natcore.EmitIntelHex(textVA, flashImg.bytes))
+	errs
+}
+
+/// Compiles minimal standalone RISC-V 64 Linux ELF64 executable (or `.a` static library when `isStatic`)
+/// via the unified `Rv64Linker` (`rv64_lower.lin`).
+pub fun CompileNativeRiscV64(files: List[syntax.FileNode], outPath: String, isStatic: Bool) -> List[diag.Diagnostic] {
+	let errs: List[diag.Diagnostic] = []
+	let prog = ir.LowerProgramToIRForTarget(files, false, false, "", true, "linux", "riscv64")
+	if prog.errors.Len() > 0 {
+		for e in prog.errors {
+			errs.Push(e)
+		}
+		return errs
+	}
+
+	let spec = target.NewTargetSpec(.RiscV64, .Linux)
+	var lk = Rv64Linker.NewForSpec(spec)
+	lk.bareMode = true
+	lk.fullRuntime = false
+	lk.bareCallViaJal = true
+	lk.hasOptOverride = true
+	lk.enablePeephole = true
+	lk.isSpeedOpt = false
+	lk.panicHandlerSym = prog.panicHandlerSym
+
+	let expSyms: List[String] = []
+	if !isStatic {
+		var entrySym = ""
+		var hasUserStart = false
+		for fn in prog.funcs {
+			if fn.isBodyLowered && fn.isEntryMain {
+				entrySym = fn.name
+			}
+			if fn.isBodyLowered && fn.isExport && fn.name == "_start" {
+				hasUserStart = true
+			}
+		}
+		if entrySym == "" && !hasUserStart {
+			errs.Push(diag.NewDiag(.BE005, "native_riscv64: missing entry function Main()"))
+			return errs
+		}
+		if !hasUserStart {
+			lk.fnAddrs.Set("_start", lk.assem.Pos())
+			lk.definedSyms.Add("_start")
+			lk.assem.DefineLabel("_start")
+			lk.EmitCallSym(entrySym)
+			lk.assem.Addi(17, 0, 94) // SYS_exit_group = 94 on riscv64-linux
+			lk.assem.Ecall()
+		}
+	}
+
+	for fn in prog.funcs {
+		if !fn.isBodyLowered {
+			continue
+		}
+		lk.allFuncs.Set(fn.name, fn)
+	}
+	for fn in prog.funcs {
+		if !fn.isBodyLowered {
+			continue
+		}
+		if isStatic && fn.isExport {
+			expSyms.Push(fn.name)
+		}
+		lk.EmitIrFunc(fn, prog)
+	}
+	lk.EmitBareReferencedHelpers()
+
+	let pageSize = 0x1000
+	let textRva = pageSize
+	let textVA = natcore.ELF_IMAGE_BASE + textRva
+	lk.assem.PatchAll(textVA, textVA, textVA, textVA, lk.rdataAddrs, lk.dataAddrs, lk.errors)
+	lk.PatchBareRelocs(textVA, textVA, textVA, textVA)
+	for e in lk.errors {
+		errs.Push(e)
+	}
+	if errs.Len() > 0 {
+		return errs
+	}
+
+	let outBytes: List[U8] = if isStatic {
+		var strtab = natcore.NatBuf.New()
+		strtab.Emit8(0)
+		let expOffs: List[I64] = []
+		for ex in expSyms {
+			expOffs.Push(strtab.Len())
+			strtab.EmitCStr(ex)
+		}
+		var symtab = natcore.NatBuf.New()
+		symtab.EmitZeros(24)
+		var i = 0
+		for i < expSyms.Len() {
+			symtab.Emit32LE(expOffs[i])
+			symtab.Emit8(0x12)
+			symtab.Emit8(0)
+			symtab.Emit16LE(1)
+			symtab.Emit64LE(lk.assem.labels.GetOr(expSyms[i], 0))
+			symtab.Emit64LE(0)
+			i += 1
+		}
+		var shstr = natcore.NatBuf.New()
+		shstr.Emit8(0)
+		let sText = shstr.Len()
+		shstr.EmitCStr(".text")
+		let sSym = shstr.Len()
+		shstr.EmitCStr(".symtab")
+		let sStr = shstr.Len()
+		shstr.EmitCStr(".strtab")
+		let sShstr = shstr.Len()
+		shstr.EmitCStr(".shstrtab")
+
+		var obj = natcore.NatBuf.New()
+		obj.Emit8(0x7F)
+		obj.Emit8(b'E' as I64)
+		obj.Emit8(b'L' as I64)
+		obj.Emit8(b'F' as I64)
+		obj.Emit8(2)
+		obj.Emit8(1)
+		obj.Emit8(1)
+		obj.Emit8(0)
+		obj.EmitZeros(8)
+		obj.Emit16LE(1) // ET_REL
+		obj.Emit16LE(243) // EM_RISCV
+		obj.Emit32LE(1)
+		obj.Emit64LE(0)
+		obj.Emit64LE(0)
+		let shoffPatch = obj.Len()
+		obj.Emit64LE(0)
+		obj.Emit32LE(0x0004)
+		obj.Emit16LE(64)
+		obj.Emit16LE(0)
+		obj.Emit16LE(0)
+		obj.Emit16LE(64)
+		obj.Emit16LE(5)
+		obj.Emit16LE(4)
+
+		obj.AlignTo(16, 0)
+		let textOff = obj.Len()
+		obj.AppendU8List(lk.assem.code.bytes, lk.assem.code.bytes.Len())
+		obj.AlignTo(8, 0)
+		let symOff = obj.Len()
+		obj.AppendU8List(symtab.bytes, symtab.bytes.Len())
+		let strOff = obj.Len()
+		obj.AppendU8List(strtab.bytes, strtab.bytes.Len())
+		let shstrOff = obj.Len()
+		obj.AppendU8List(shstr.bytes, shstr.bytes.Len())
+		obj.AlignTo(8, 0)
+		obj.Patch64LE(shoffPatch, obj.Len())
+
+		linker.EmitElfRelShdr(var obj, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+		linker.EmitElfRelShdr(var obj, sText, 1, 6, textOff, lk.assem.code.Len(), 0, 0, 16, 0)
+		linker.EmitElfRelShdr(var obj, sSym, 2, 0, symOff, symtab.Len(), 3, 1, 8, 24)
+		linker.EmitElfRelShdr(var obj, sStr, 3, 0, strOff, strtab.Len(), 0, 0, 1, 0)
+		linker.EmitElfRelShdr(var obj, sShstr, 3, 0, shstrOff, shstr.Len(), 0, 0, 1, 0)
+		linker.BuildArArchive("lin_rv64.o", obj.bytes, expSyms, false)
+	} else {
+		var elf = natcore.NatBuf.New()
+		elf.Emit8(0x7F)
+		elf.Emit8(b'E' as I64)
+		elf.Emit8(b'L' as I64)
+		elf.Emit8(b'F' as I64)
+		elf.Emit8(2)
+		elf.Emit8(1)
+		elf.Emit8(1)
+		elf.Emit8(0)
+		elf.EmitZeros(8)
+		elf.Emit16LE(2) // ET_EXEC
+		elf.Emit16LE(243) // EM_RISCV
+		elf.Emit32LE(1)
+		elf.Emit64LE(textVA + lk.assem.labels.GetOr("_start", 0))
+		elf.Emit64LE(64)
+		elf.Emit64LE(0)
+		elf.Emit32LE(0x0004)
+		elf.Emit16LE(64)
+		elf.Emit16LE(56)
+		elf.Emit16LE(2)
+		elf.Emit16LE(64)
+		elf.Emit16LE(0)
+		elf.Emit16LE(0)
+
+		linker.EmitElfPhdr(var elf, 1, 5, textRva, textVA, lk.assem.code.Len(), lk.assem.code.Len(), pageSize)
+		linker.EmitElfPhdr(var elf, 0x6474E551, 6, 0, 0, 0, 0, 16)
+		elf.AlignTo(pageSize, 0)
+		elf.AppendU8List(lk.assem.code.bytes, lk.assem.code.bytes.Len())
+		elf.bytes
+	}
+
+	let outDir = manifest.DirOfPath(outPath)
+	if outDir != "." {
+		_ = fs.EnsureDir(outDir)
+	}
+	if !(match fs.WriteBytes(outPath, outBytes.AsSlice()) {
+			.Ok(_) => true
+			.Err(_) => false
+		}) {
+		errs.Push(diag.NewDiag(.BE004, "native_riscv64: failed to write " + outPath))
+		return errs
+	}
+	if !isStatic {
+		natcore.NatMarkExecutableIfUnixHost(outPath)
+	}
+	errs
+}
