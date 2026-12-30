@@ -94,9 +94,9 @@ if spec.IsMyBsd() {
 }
 ```
 
-### 第 2 步：填写表驱动 OS 常量与结构体偏移（`runtime/native/native_pal_unix.lin` & `runtime/pal/pal_contract.lin`）
+### 第 2 步：填写表驱动 OS 常量与结构体偏移（`runtime/native/native_unix_abi.lin` & `runtime/pal/pal_contract.lin`）
 
-用目标系统的 C 编译器跑一小段 `offsetof` 探测程序核对以下字段后，同时填入 [`runtime/native/native_pal_unix.lin`](../runtime/native/native_pal_unix.lin) 与 [`runtime/pal/pal_contract.lin`](../runtime/pal/pal_contract.lin) 的 `LookupUnixPalLayout`：
+用目标系统的 C 编译器跑一小段 `offsetof` 探测程序核对以下字段后，同时填入 [`runtime/native/native_unix_abi.lin`](../runtime/native/native_unix_abi.lin) 与 [`runtime/pal/pal_contract.lin`](../runtime/pal/pal_contract.lin) 的 `LookupUnixPalLayout`：
 
 ```lin
 // 表驱动常量模板（以典型 64 位 BSD 为例，请用目标系统头文件实测 offsetof）

@@ -184,7 +184,7 @@ Lin 的源码内建、运行时导出与编译器合成符号按架构层次严�
 | **容器与字符串** | `lin_str_*`、`lin_sb_*`、`lin_list_*`、`lin_map_*`、`lin_slice_*`、`lin_eq_*`、`lin_hash_*` | 字符串、`StringBuilder`、动态数组、哈希表、切片操作与通用比较/哈希运行时辅助 |
 | **内存与安全检测** | `lin_gc_*`、`lin_raw_*`、`lin_memcheck_*`、`lin_ubsan_*`、`lin_race_*` | 并发 GC 分配/根追踪/回收、底层无托管原始分配、`--memcheck` / `--ubsan` / `--race` 检测桩 |
 | **并发与网络** | `lin_sched_*`、`lin_task_*`、`lin_chan_*`、`lin_mutex_*`、`lin_wait_*`、`lin_netpoll_*` | M:N 协程调度器、任务生成/join、通道、互斥锁、原子三态 `WaitSlot` 与跨平台异步 Netpoller |
-| **OS 与平台支撑** | `lin_os_*`、`lin_fs_*`、`lin_plat_*`、`lin_nat_*`（仅限后端汇编桩）、`lin_sys_*`、`lin_wasm_*` | 进程/环境/退出（含 `lin_os_init_args`、`lin_os_set_args`、`lin_os_set_envp`、`lin_os_environ`）、基础文件 IO、平台抽象 HAL（Win/Unix/WASM）、原生后端发射的汇编/元数据桩桥接（`x64`/`arm64`/`rv64`/`la64` → `runtime/native/*.lin` `@Extern`）、底层系统调用封装与 WASM 格式化/打印辅助（`lin_wasm_fmt_*`、`lin_wasm_print_*`） |
+| **OS 与平台支撑** | `lin_os_*`、`lin_fs_*`、`lin_plat_*`、`lin_unix_abi_*`、`lin_nat_*`（仅限后端汇编桩）、`lin_sys_*`、`lin_wasm_*` | 进程/环境/退出（含 `lin_os_init_args`、`lin_os_set_args`、`lin_os_set_envp`、`lin_os_environ`）、基础文件 IO、平台抽象 HAL（Win/Unix/WASM）、Unix 内部常量/ABI 桥（`runtime/native/native_unix_abi.lin`，区别于外部 `*-custom` C ABI PAL `lin_pal_*`）、原生后端发射的汇编/元数据桩桥接（`x64`/`arm64`/`rv64`/`la64` → `runtime/native/*.lin` `@Extern`）、底层系统调用封装与 WASM 格式化/打印辅助（`lin_wasm_fmt_*`、`lin_wasm_print_*`） |
 | **工具链与运行态** | `lin_test_*`、`lin_bench_*`、`lin_fuzz_*`、`lin_cov_*`、`lin_hot_*`、`lin_prof_*`、`lin_assert_*`、`lin_panic_*`、`lin_defer_*`、`lin_recover_*`、`lin_print_*` | `@Test` / `@Bench` / `@Fuzz` / 覆盖率 / 热更新 VM / 剖析 / 断言 / panic / defer / recover 与标准打印 |
 
 ### 3. `__lin_*` 编译器/链接器保留前缀清单
