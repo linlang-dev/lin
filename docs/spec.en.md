@@ -88,14 +88,14 @@ Non-ASCII code points follow **Unicode UAX #31** (`XID_Start` and `XID_Continue`
 
 ### 2.4 Keywords
 
-**Reserved keywords** cannot be used as ordinary, unescaped identifiers. Use an escaped identifier as described in `2.3` when a name collides with a keyword. The restrictions on `self`, `Self` and `_` still apply.
+**Reserved keywords (32)** cannot be used as ordinary, unescaped identifiers. Use an escaped identifier as described in `2.3` when a name collides with a keyword. The restrictions on `self`, `Self` and `_` still apply.
 
 ```text
-asm       box       break     const     continue  def       defer
-else      enum      fixed     for       fun       if        import
-in        internal  let       match     panic     pub       recover
-return    select    self      spawn     struct    trait     try
-unsafe    var
+as        asm       box       break     const     continue  def
+defer     else      enum      fixed     for       fun       if
+import    in        internal  is        let       match     panic
+pub       recover   return    select    self      spawn     struct
+trait     try       unsafe    var
 ```
 
 
@@ -106,7 +106,6 @@ unsafe    var
 | Token | Valid Positions |
 |---|---|
 | `alias` | Top-level unified symbol alias declaration when followed by `ident` (covers types, traits, functions, constants, and globals) |
-| `as` | `import` module/symbol alias; cast expression `expr as Type` |
 | `where` | Generic constraint clause on `trait`, `def`, `fun` (forbidden on `struct` / `enum`) |
 | `dyn` | Trait object type `dyn Trait` |
 | `file` | File-level attribute prefix `@file:Attr` |
@@ -595,7 +594,7 @@ Highest to lowest (larger numbers bind tighter; values indicate relative order o
 | 8 | Left | `..` (half-open range), `..=` (inclusive range) |
 | 7 | **Right** | `??` (null coalescing) |
 | 6 | Left | `<`, `<=`, `>`, `>=` |
-| 5 | Left | `==`, `!=` |
+| 5 | Left | `==`, `!=`, `is Pattern` |
 | 4 | Left | `&&` (short-circuit logical AND) |
 | 3 | Left | `\|\|` (short-circuit logical OR) |
 | 2 | Left | `<-` (channel send) |
@@ -639,7 +638,7 @@ Assignment (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`) i
 - Any **non-`Unit`, non-diverging** expression used as a standalone statement (or as the tail of a `Unit` block) must be explicitly discarded with `_ = expr` (otherwise `SEM071`).
 - `let _ = expr` is a semantic error (`SEM070`).
 
-### 8.2 Conditionals (`if` and `if let`)
+### 8.2 Conditionals (`if`), Pattern Expressions (`is`), and Deprecated `if let`
 
 ```ebnf
 IfExpr = "if" ( "let" Pattern "=" Expr | Expr ) Block [ "else" ( IfExpr | Block ) ] .
@@ -647,8 +646,18 @@ IfExpr = "if" ( "let" Pattern "=" Expr | Expr ) Block [ "else" ( IfExpr | Block 
 
 - The condition must have type `Bool` (`SEM012`).
 - When used as a value expression, all non-diverging branches must be compatible and an `else` branch is required.
-- Bindings introduced by `if let` are immutable and scoped to the `then` block.
-- `if let` and `for let` require **refutable** patterns; irrefutable patterns (such as bare `if let f = opt`, `if let _ = x`, `if let .(a, b) = pair`, or `for let x = opt`) report `SEM010` (unwrap `Option` explicitly with `.Some(...)`, or use `let` for unconditional bindings).
+- **Boolean pattern matching expression (`expr is Pattern`)**:
+  - Has equality precedence (Section 7.1, level 5: tighter than `&&` / `||`, looser than `<` / `..` / `??` / `as` / `!`) and evaluates to `Bool`. Its right-hand side parses a full `Pattern` (including `|` or-patterns), so `a is .A | .B && cond` parses unambiguously as `(a is (.A | .B)) && cond`.
+  - **Refutability (`SEM010`)**: `expr is Pattern` requires a **refutable** pattern; irrefutable patterns (such as `opt is x`, `x is _`, or `pair is .(a, b)`) report `SEM010`.
+  - **Header `{` disambiguation (Rule 1)**: In `if`, `for`, and `select` headers (where bare named struct literals are suppressed via `suppressStructLit`), a named variant tail `.Variant { ... }` / `Enum.Variant { ... }` is not consumed after `is` so `{` unambiguously starts the block; wrap the expression in parentheses (e.g., `if (e is .Point{ x; y }) { ... }`, `if (e is .Point{ x: 1 }) && x > 0 { ... }`) or use an anonymous struct pattern `.{ ... }`. Inside parenthesized/delimited subpatterns (e.g., `.Some(.Point{ x; y })`) and in `match` guards (`pat if e is .Point{ x: 1 } => body`), no extra parentheses are needed.
+  - **Flow-sensitive truthy binding scope**: All bindings introduced by `expr is Pattern` are immutable (shadowing an outer `var` yields an immutable binding) and propagate strictly along **truthy** paths:
+    1. Right-hand side of `&&`: `a is .Some(x) && x > 0` and chained `a is .Some(x) && b is .Some(y) && x < y`;
+    2. The `then` block of `if cond { ... }` (not `else` or `else if`);
+    3. The body of a condition loop `for cond { ... }` (freshly re-bound on each iteration);
+    4. The RHS of `&&` inside a `match` arm guard `pat if guard => body` and the arm's result expression `body`.
+  - `||` and `!` keep bindings strictly internal to nested `&&` sub-expressions and **never export bindings outward** (no negated/falsy binding escape).
+  - Duplicate binding names within a single pattern, across `&&` (e.g., `a is .Some(x) && b is .Some(x)`), or colliding with a `match` arm pattern `pat` in `pat if guard` report `SEM010`.
+- **Deprecated `if let` (`WARN007`)**: `if let pat = expr { ... }` is deprecated and emits `WARN007` (prefer `if expr is pat { ... }`, safely auto-migrated by `lin fix`). During the transition period its semantics remain unchanged: bindings are immutable and scoped to the `then` block, and both `if let` and `for let` require **refutable** patterns (`SEM010`).
 
 ### 8.3 Pattern Matching (`match`)
 
@@ -671,8 +680,8 @@ SinglePat = "_"
 - Enum variant paths allow `Enum.Variant` or implicit `.Variant` (not `mod.Enum.Variant`).
 - Pattern bindings are immutable.
 - `match` must be **exhaustive** (`SEM076`); guarded arms do not count toward unconditional exhaustiveness.
-- If several arms can match, the first arm in source order whose pattern matches and whose guard holds is selected. Bindings are visible to that arm’s guard and result. A false guard continues to the next arm.
-- Sequence elements match from the left. Without `...` the length must match exactly. A final `...` or `..._` ignores the remainder, while `...rest` binds it. Use `match` or `if let` when the length depends on runtime data.
+- If several arms can match, the first arm in source order whose pattern matches and whose guard holds is selected. Pattern bindings are visible to that arm's guard and result; truthy bindings introduced by `expr is Pattern` in the guard are also visible in the arm's result and must not collide with the arm pattern (`SEM010`). A false guard continues to the next arm.
+- Sequence elements match from the left. Without `...` the length must match exactly. A final `...` or `..._` ignores the remainder, while `...rest` binds it. Use `match` or `is` when the length depends on runtime data.
 
 ### 8.4 Loops (`for`) and Labels
 
@@ -683,10 +692,10 @@ ForExpr = [ ident ":" ] "for" ( Block
                               | Expr Block ) .
 ```
 
-- Supports infinite loops (`for { ... }`), condition loops (`for cond { ... }`, `Bool`), `for let pat = expr { ... }`, and iteration (`for x in iter` / `for i, v in iter` over `List`, `Slice`, `Array`, `Set`, `Map`, and `Iter[T]`).
+- Supports infinite loops (`for { ... }`), condition loops (`for cond { ... }`, `Bool`, supporting truthy `is` bindings re-bound each iteration such as `for iter.Next() is .Some(v) { ... }`), deprecated `for let pat = expr { ... }` (emits `WARN007`, safely auto-fixable to `for expr is pat { ... }` via `lin fix`), and iteration (`for x in iter` / `for i, v in iter` over `List`, `Slice`, `Array`, `Set`, `Map`, and `Iter[T]`).
 - Only `for` loops may be labeled (`label: for ...`). `break [label]` and `continue [label]` target the innermost or named loop (`SEM067` if undefined).
 - `match` and `select` do not intercept `break` or `continue`.
-- `lo..hi` excludes the upper bound, `lo..=hi` includes it. Iteration over an `Iter[T]` repeatedly calls `Next` for a `?T` and stops at `.None`. A `for let` evaluates its right side each iteration and stops on the first failed match.
+- `lo..hi` excludes the upper bound, `lo..=hi` includes it. Iteration over an `Iter[T]` repeatedly calls `Next` for a `?T` and stops at `.None`. Both `for cond { ... }` (including `for expr is pat { ... }`) and deprecated `for let` re-evaluate their condition/scrutinee on each iteration and stop on the first false result or failed match.
 
 ### 8.5 Divergence, `return`, `panic`, and `recover`
 
@@ -885,7 +894,7 @@ The table covers compiler attributes and the `serde` and `audit` attributes that
 | `@Union` | `Struct` | No | Untagged union (forbids GC pointers `SEM042`, reading fields requires `unsafe` `SEM040`) |
 | `@Embed(path: String, optional: Bool = false)` | `Const` | No | Compile-time asset embedding (`SEM065`) |
 | `@BuildParam(name: String)` | `Const` | No | Compile-time build parameter injection (`CLI -P/--param` > `lin.toml [params]` > code default; omit `=` to mark required, `SEM065`) |
-| `@Suppress(codes: Slice[String])` | `Struct`, `Enum`, `Trait`, `Def`, `Func`, `Method`, `Const`, `GlobalVar`, `TypeAlias` (and `@file:`) | **Yes** | Locally suppresses the listed warning diagnostic codes (only warning-severity codes such as `WARN001`–`WARN006` and `AUD005`; error or unknown codes report `SEM047`) |
+| `@Suppress(codes: Slice[String])` | `Struct`, `Enum`, `Trait`, `Def`, `Func`, `Method`, `Const`, `GlobalVar`, `TypeAlias` (and `@file:`) | **Yes** | Locally suppresses the listed warning diagnostic codes (only warning-severity codes such as `WARN001`–`WARN007` and `AUD005`; error or unknown codes report `SEM047`) |
 | `@GlobalAllocator` | `GlobalVar` | No | Designates the global unmanaged allocator (type must implement `core.alloc.Allocator` with `@NoGc` methods; at most one per program, `SEM064`; overrides the `@Weak` default hooks at link time) |
 | `@When(cond: Bool)` | `Struct`, `Enum`, `Trait`, `Def`, `Func`, `Method`, `Const`, `GlobalVar`, `TypeAlias` (and `@file:`) | **Yes** | Conditional compilation pruning |
 | `@ReprC` | `Struct`, `Enum` | No | C ABI compatible layout (`SEM042`) |
@@ -1111,7 +1120,7 @@ AnonField     = ident ":" Type .
 ### Appendix A.3 Expressions, construction and calls
 
 ```ebnf
-Expr          = Operand { BinaryOp Operand } .
+Expr          = Operand { BinaryOp Operand | "is" Pattern } .
 Operand       = { UnaryOp } Primary { Suffix } .
 Primary       = ident | "self" | Literal | "(" Expr ")" | Block
               | ListLit | MapLit | ValueLit | Lambda | IfExpr | MatchExpr
@@ -1226,7 +1235,7 @@ All compiler diagnostics use pure English messages with layered diagnostic codes
 
 | Code | Meaning |
 |---|---|
-| `SEM010` | General type mismatch, invalid operation, integer literal out of range, missing `Eq`/`Hash`/`Ord`, non-managed `fixed` target, irrefutable `if let`/`for let` pattern |
+| `SEM010` | General type mismatch, invalid operation, integer literal out of range, missing `Eq`/`Hash`/`Ord`, non-managed `fixed` target, irrefutable `is`/`if let`/`for let` pattern, duplicate `is` binding across `&&` or colliding with `match` arm pattern |
 | `SEM011` | Return value type mismatch (including non-`String` `panic` argument) |
 | `SEM012` | Condition or `match` guard is not `Bool` |
 | `SEM015` | Undefined identifier, symbol, function, or method |
@@ -1286,6 +1295,7 @@ All compiler diagnostics use pure English messages with layered diagnostic codes
 | `WARN004` | Unused `import` or selective import item (auto-fixable via `lin fix`) |
 | `WARN005` | Never-mutated `var` local variable (auto-fixable to `let` via `lin fix`) |
 | `WARN006` | Build parameter passed via `-P`/`--param` not referenced by any `@BuildParam` or `BuildTarget.Param*` |
+| `WARN007` | Deprecated `if let` / `for let` syntax (prefer `if expr is Pattern` / `for expr is Pattern`; safely auto-fixable via `lin fix`) |
 | `PKG001` | Dependency error in `lin.toml` |
 | `PKG002` | Invalid Git dependency |
 | `PKG003` | Cannot checkout dependency version/ref |

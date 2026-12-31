@@ -356,7 +356,7 @@ export function mountSite(page, render) {
 
 // Use the same tokenizer for editable examples and guide snippets. Escape source before adding markup.
 const keywords = new Set((
-  "fun struct enum trait def type const let var pub internal import as if else for in match " +
+  "fun struct enum trait def type const let var pub internal import as is if else for in match " +
   "select return break continue defer spawn box fixed unsafe panic recover try where self Self dyn asm true false"
 ).split(" "));
 

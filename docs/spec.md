@@ -88,14 +88,14 @@ ident_cont  = ident_start | "0" … "9" | unicode_xid_continue .
 
 ### 2.4 关键字
 
-**保留关键字**的裸写形式不能用作普通标识符。需要与关键字同名时，按第 2.3 节使用转义标识符，仍须遵守 `self`、`Self` 和 `_` 的限制。
+**保留关键字（32 个）**的裸写形式不能用作普通标识符。需要与关键字同名时，按第 2.3 节使用转义标识符，仍须遵守 `self`、`Self` 和 `_` 的限制。
 
 ```text
-asm       box       break     const     continue  def       defer
-else      enum      fixed     for       fun       if        import
-in        internal  let       match     panic     pub       recover
-return    select    self      spawn     struct    trait     try
-unsafe    var
+as        asm       box       break     const     continue  def
+defer     else      enum      fixed     for       fun       if
+import    in        internal  is        let       match     panic
+pub       recover   return    select    self      spawn     struct
+trait     try       unsafe    var
 ```
 
 
@@ -106,7 +106,6 @@ unsafe    var
 | 词素 | 生效位置 |
 |---|---|
 | `alias` | 顶层后接 `ident` 时的统一符号别名声明（覆盖类型、Trait、函数、常量与全局变量） |
-| `as` | `import` 模块/符号别名；类型转换表达式 `expr as Type` |
 | `where` | `trait`、`def`、`fun` 的泛型约束子句（禁止用于 `struct` / `enum`） |
 | `dyn` | Trait 对象类型 `dyn Trait` |
 | `file` | 文件级注解前缀 `@file:Attr` |
@@ -595,7 +594,7 @@ TraitList = TraitRef { "," TraitRef } .
 | 8 | 左 | `..`（半开区间）、`..=`（闭区间） |
 | 7 | **右** | `??`（空合并/兜底） |
 | 6 | 左 | `<`、`<=`、`>`、`>=` |
-| 5 | 左 | `==`、`!=` |
+| 5 | 左 | `==`、`!=`、`is Pattern` |
 | 4 | 左 | `&&`（短路逻辑与） |
 | 3 | 左 | `\|\|`（短路逻辑或） |
 | 2 | 左 | `<-`（通道发送） |
@@ -639,7 +638,7 @@ TraitList = TraitRef { "," TraitRef } .
 - 任意**非 `Unit` 且非发散**的表达式作为独立语句（或 `Unit` 块的末尾表达式）时，禁止隐式丢弃，必须显式写 `_ = expr`（否则报 `SEM071`）。
 - `let _ = expr` 为语义错误（`SEM070`）。
 
-### 8.2 条件分支 `if` 与 `if let`
+### 8.2 条件分支 `if`、模式匹配表达式 `is` 与已弃用的 `if let`
 
 ```ebnf
 IfExpr = "if" ( "let" Pattern "=" Expr | Expr ) Block [ "else" ( IfExpr | Block ) ] .
@@ -647,8 +646,18 @@ IfExpr = "if" ( "let" Pattern "=" Expr | Expr ) Block [ "else" ( IfExpr | Block 
 
 - 条件表达式必须为 `Bool`（`SEM012`）。
 - 作为值表达式使用时，各非发散分支须兼容同一类型（且需有 `else` 分支）。
-- `if let` 的模式绑定不可变，作用域仅限于对应的 `then` 块。
-- `if let` 与 `for let` 要求使用**可反驳（refutable）模式**；不可反驳模式（如裸 `if let f = opt`、`if let _ = x`、`if let .(a, b) = pair`、`for let x = opt` 等）报 `SEM010`（解包 `Option` 须显式写 `.Some(...)`，无条件绑定应使用 `let`）。
+- **模式匹配布尔表达式 `expr is Pattern`**：
+  - 位于相等比较优先级（第 7.1 节优先级 5，高于 `&&` / `||`，低于 `<` / `..` / `??` / `as` / `!`），产出 `Bool` 值；右侧直接解析完整 `Pattern`（含 `|` 或模式），因此 `a is .A | .B && cond` 无歧义地等价于 `(a is (.A | .B)) && cond`。
+  - **可反驳要求**：`expr is Pattern` 要求右侧为**可反驳（refutable）模式**；不可反驳模式（如 `opt is x`、`x is _`、`pair is .(a, b)`）报 `SEM010`。
+  - **条件头部 `{` 消歧（Rule 1）**：在 `if`、`for`、`select` 条件头部（禁止裸写具名结构体字面量的 `suppressStructLit` 上下文），`is` 后的具名变体模式尾 `.Variant { ... }` / `Enum.Variant { ... }` 不吞并 `{`，确保 `{` 明确作为块起始；此时须使用括号包裹（如 `if (e is .Point{ x; y }) { ... }`、`if (e is .Point{ x: 1 }) && x > 0 { ... }`），或使用匿名结构体模式 `.{ ... }`。在圆括号或定界子模式内（如 `.Some(.Point{ x; y })`）以及 `match` 守卫（`pat if e is .Point{ x: 1 } => body`）中无需额外括号。
+  - **流敏感真值绑定作用域**：`expr is Pattern` 引入的模式绑定一律不可变（阴影外层 `var` 时内层仍不可变），仅沿**真值路径**传播：
+    1. `&&` 右侧：`a is .Some(x) && x > 0` 与链式 `a is .Some(x) && b is .Some(y) && x < y`；
+    2. `if cond { ... }` 的 `then` 块（不进入 `else` / `else if`）；
+    3. 条件型 `for cond { ... }` 的循环体（每轮条件求值重新绑定）；
+    4. `match` 分支守卫 `pat if guard => body` 中的 `&&` 右侧及对应分支体 `body`。
+  - `||` 与 `!` 仅在其操作数内部保留局部 `&&` 绑定作用域，**不向外层导出绑定**（不做否定分支假值绑定逃逸）。
+  - 同一模式内、跨 `&&` 链（如 `a is .Some(x) && b is .Some(x)`）或 `match` 守卫与外层分支模式 `pat` 出现重名绑定时，一律报 `SEM010`。
+- **已弃用的 `if let`（`WARN007`）**：`if let pat = expr { ... }` 已弃用并触发警告 `WARN007`（优先改用 `if expr is pat { ... }`，可由 `lin fix` 自动安全迁移）。过渡期内仍保留语义：模式绑定不可变且仅限于对应 `then` 块，且与 `for let` 一样要求使用**可反驳模式**（否则报 `SEM010`）。
 
 ### 8.3 模式匹配 `match`
 
@@ -671,8 +680,8 @@ SinglePat = "_"
 - 枚举变体路径形式仅支持 `Enum.Variant` 或隐式 `.Variant`（不支持 `mod.Enum.Variant`）。
 - 模式绑定保持不可变。
 - `match` 必须**穷尽**（否则报 `SEM076`）；带 `if` 守卫的分支不单独计入无条件穷尽覆盖。
-- 多个分支可能匹配时，按源码顺序选择第一个模式匹配且守卫为真的分支。模式绑定对该分支的守卫和结果表达式可见。守卫为假时继续检查后续分支。
-- 序列的普通元素从左至右匹配。没有 `...` 时长度必须相等。末尾 `...` 或 `..._` 忽略余项，`...rest` 绑定余项。长度取决于运行时的序列应通过 `match` 或 `if let` 检查。
+- 多个分支可能匹配时，按源码顺序选择第一个模式匹配且守卫为真的分支。模式绑定对该分支的守卫和结果表达式可见；守卫中由 `expr is Pattern` 产生的真值绑定同样对该分支结果表达式可见，且不得与分支模式重名（`SEM010`）。守卫为假时继续检查后续分支。
+- 序列的普通元素从左至右匹配。没有 `...` 时长度必须相等。末尾 `...` 或 `..._` 忽略余项，`...rest` 绑定余项。长度取决于运行时的序列应通过 `match` 或 `is` 检查。
 
 ### 8.4 循环 `for` 与标签
 
@@ -683,10 +692,10 @@ ForExpr = [ ident ":" ] "for" ( Block
                               | Expr Block ) .
 ```
 
-- 支持无限循环 `for { ... }`、条件循环 `for cond { ... }`（`cond` 须为 `Bool`）、`for let pat = expr { ... }` 与迭代器循环 `for x in iter` / `for i, v in iter`（覆盖 `List`、`Slice`、`Array`、`Set`、`Map` 与 `Iter[T]`）。
+- 支持无限循环 `for { ... }`、条件循环 `for cond { ... }`（`cond` 须为 `Bool`，支持 `for iter.Next() is .Some(v) { ... }` 等每轮重绑的 `is` 真值绑定）、已弃用的 `for let pat = expr { ... }`（触发 `WARN007`，可由 `lin fix` 自动安全迁移至 `for expr is pat { ... }`）与迭代器循环 `for x in iter` / `for i, v in iter`（覆盖 `List`、`Slice`、`Array`、`Set`、`Map` 与 `Iter[T]`）。
 - 仅 `for` 循环支持标签 `label: for ...`。`break [label]` 与 `continue [label]` 跳转至最内层或指定标签的循环（未定义标签报 `SEM067`）。
 - `match` 与 `select` 不截获 `break` / `continue`。
-- `lo..hi` 不包含上界，`lo..=hi` 包含上界。迭代 `Iter[T]` 时反复调用 `Next` 取得 `?T`，遇到 `.None` 结束。`for let` 在每轮重新计算右侧表达式，第一次匹配失败时结束。
+- `lo..hi` 不包含上界，`lo..=hi` 包含上界。迭代 `Iter[T]` 时反复调用 `Next` 取得 `?T`，遇到 `.None` 结束。`for cond { ... }`（含 `for expr is pat { ... }`）与已弃用的 `for let` 均在每轮重新求值条件/右侧表达式，第一次为假或匹配失败时结束。
 
 ### 8.5 发散控制流、`return`、`panic` 与 `recover`
 
@@ -885,7 +894,7 @@ AttrArg  = [ ident ":" ] Expr .
 | `@Union` | `Struct` | 否 | 无标签联合体（禁止 GC 指针 `SEM042`，读取字段须 `unsafe` `SEM040`） |
 | `@Embed(path: String, optional: Bool = false)` | `Const` | 否 | 编译期资源嵌入（`SEM065`） |
 | `@BuildParam(name: String)` | `Const` | 否 | 编译期参数注入（`CLI -P/--param` > `lin.toml [params]` > 代码默认值；省略 `=` 时必填，`SEM065`） |
-| `@Suppress(codes: Slice[String])` | `Struct`, `Enum`, `Trait`, `Def`, `Func`, `Method`, `Const`, `GlobalVar`, `TypeAlias`（及 `@file:`） | **是** | 局部抑制指定警告码（仅接受 Warning 级诊断码如 `WARN001`–`WARN006`、`AUD005`，传 Error 码或未知码报 `SEM047`） |
+| `@Suppress(codes: Slice[String])` | `Struct`, `Enum`, `Trait`, `Def`, `Func`, `Method`, `Const`, `GlobalVar`, `TypeAlias`（及 `@file:`） | **是** | 局部抑制指定警告码（仅接受 Warning 级诊断码如 `WARN001`–`WARN007`、`AUD005`，传 Error 码或未知码报 `SEM047`） |
 | `@GlobalAllocator` | `GlobalVar` | 否 | 指定全局非托管分配器（类型须实现 `core.alloc.Allocator` 且方法全为 `@NoGc`，最多声明一处，`SEM064`；链接期以强符号覆写默认 `@Weak` 实现） |
 | `@When(cond: Bool)` | `Struct`, `Enum`, `Trait`, `Def`, `Func`, `Method`, `Const`, `GlobalVar`, `TypeAlias`（及 `@file:`） | **是** | 条件编译剪枝 |
 | `@ReprC` | `Struct`, `Enum` | 否 | C ABI 兼容布局（`SEM042`） |
@@ -1111,7 +1120,7 @@ AnonField     = ident ":" Type .
 ### 附录 A.3：表达式、构造与调用
 
 ```ebnf
-Expr          = Operand { BinaryOp Operand } .
+Expr          = Operand { BinaryOp Operand | "is" Pattern } .
 Operand       = { UnaryOp } Primary { Suffix } .
 Primary       = ident | "self" | Literal | "(" Expr ")" | Block
               | ListLit | MapLit | ValueLit | Lambda | IfExpr | MatchExpr
@@ -1226,7 +1235,7 @@ SeqRest       = "..." [ ident | "_" ] .
 
 | 诊断码 | 含义 |
 |---|---|
-| `SEM010` | 通用类型不匹配、非法操作、整数字面量越界、缺少 `Eq`/`Hash`/`Ord`、`fixed` 非托管目标、不可反驳的 `if let`/`for let` 模式 |
+| `SEM010` | 通用类型不匹配、非法操作、整数字面量越界、缺少 `Eq`/`Hash`/`Ord`、`fixed` 非托管目标、不可反驳的 `is`/`if let`/`for let` 模式、跨 `&&` 或与 `match` 分支模式重名的 `is` 绑定 |
 | `SEM011` | 返回值类型不匹配（含 `panic` 实参非 `String`） |
 | `SEM012` | 条件表达式或 `match` 守卫非 `Bool` |
 | `SEM015` | 未定义的标识符、符号、函数或方法 |
@@ -1286,6 +1295,7 @@ SeqRest       = "..." [ ident | "_" ] .
 | `WARN004` | 未使用的 `import` 或选择性导入项（可由 `lin fix` 自动移除） |
 | `WARN005` | 从未修改的 `var` 局部变量（可由 `lin fix` 自动改为 `let`） |
 | `WARN006` | 通过 `-P`/`--param` 传入但未被任何 `@BuildParam` 或 `BuildTarget.Param*` 消费的构建参数 |
+| `WARN007` | 使用已弃用的 `if let` / `for let` 语法（建议改用 `if expr is Pattern` / `for expr is Pattern`，可由 `lin fix` 自动安全迁移） |
 | `PKG001` | `lin.toml` 依赖错误 |
 | `PKG002` | 无效 Git 依赖 |
 | `PKG003` | 无法检出依赖版本/引用 |
