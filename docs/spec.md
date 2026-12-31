@@ -821,8 +821,8 @@ SelectArm  = "_" Block
 - **`@NoGc`（`SEM041`）**：函数/方法级 `@NoGc` 与文件级 `@file:NoGc`（`@Bare`、`@PanicHandler`、`@Interrupt`、`@Naked`、`@Extern` 自动隐含）禁止在函数体内触发 GC 堆分配或调用未标 `@NoGc` 的函数/方法：
   - 禁止触发托管分配的操作，包括 `box`、捕获闭包、`spawn`、字符串拼接和插值、GC 集合字面量、需要装箱的动态分派转换，以及调用不满足 `@NoGc` 的接口。
   - 可用值类型 `?T` 和 `T ! E`、静态泛型、`match`、`try`、`defer`、定长数组、切片及满足约束的 `core` 函数。`@NoGc` 不排除显式非托管分配。需要额外检查分配、阻塞或不安全调用时，见第 11.6 节。
-- **无运行时构建**。`bare = true` 或 `--bare` 禁用 GC 与调度器，函数按 `@NoGc` 检查。依赖宿主运行时的操作（例如 `Println`）报告 `SEM065`。允许导入同时提供普通与无运行时实现的包。条件编译后仍参与构建的代码也须满足当前目标约束，未隔离的 GC 操作仍然报错。
-- 以目标的能力位判定运行时可用性。`wasm32-none` 和 `js-none` 的默认构建有托管运行时，不应仅凭名称后缀推断 `bare`。无运行时固件和 UEFI 入口见第 12.1 节。
+- **无运行时构建**。`bare = true`、`--bare`、`@file:Bare` 或裸机目标（`*-none` 非 `wasm32`/`js`、`*-uefi`）禁用 GC 与调度器，函数按 `@NoGc` 检查。`bare` 模式（`BuildTarget.IS_BARE == true` 或 `@file:Bare`）在编译期禁止导入 `std` / `std.*`（直接报 `SEM065`，应改用 `core.*`），依赖宿主运行时的内建操作（例如 `Println`）同样报 `SEM065`。双模库可通过 `@file:When(!BuildTarget.IS_BARE)` 隔离托管实现；条件编译后仍参与构建的代码须满足当前目标约束，未隔离的 GC 操作或 `import std.*` 仍然报错。
+- 以目标的能力位判定运行时可用性。`wasm32-none` 和 `js-none` 的默认构建有托管运行时（`BuildTarget.IS_BARE == false`），允许正常导入 `std.*`，不应仅凭名称后缀推断 `bare`（显式传 `--bare` 时同样进入 `bare` 模式并禁止 `import std.*`）。无运行时固件和 UEFI 入口见第 12.1 节。
 
 ---
 
@@ -897,18 +897,18 @@ AttrArg  = [ ident ":" ] Expr .
 
 | 常量 | 类型 | 可选值 / 说明 |
 |---|---|---|
-| `BuildTarget.OS` | `TargetOS` | `.Windows`、`.Linux`、`.MacOS`、`.FreeBSD`、`.Android`、`.Ohos`、`.Ios`、`.IosSim`、`.Wasi`、`.Uefi`、`.Freestanding` |
-| `BuildTarget.ARCH` | `TargetArch` | `.X86_64`、`.AArch64`、`.Wasm32`、`.RiscV32`、`.RiscV64`、`.LoongArch64`、`.Thumbv7em`、`.Js` |
 | `BuildTarget.MODE` | `BuildMode` | `.Normal`（普通构建）、`.Test`（测试）、`.Bench`（基准测试）、`.Fuzz`（模糊测试） |
+| `BuildTarget.OS` | `TargetOS` | `.Windows`、`.Linux`、`.MacOS`、`.FreeBSD`、`.NetBSD`、`.Android`、`.Ohos`、`.Ios`、`.IosSim`、`.Wasi`、`.Custom`、`.None`（匹配 `*-none` 无 OS 目标；`.Freestanding` 为过渡期兼容别名）、`.Uefi` |
+| `BuildTarget.ARCH` | `TargetArch` | `.X86_64`、`.AArch64`、`.Wasm32`、`.RiscV32`、`.RiscV64`、`.LoongArch64`、`.Thumbv7em`、`.Js` |
+| `BuildTarget.POINTER_WIDTH` | `I64` | 目标指针位宽（`32` 或 `64`） |
 | `BuildTarget.IS_UNIX` | `Bool` | 是否为类 Unix 目标 |
 | `BuildTarget.IS_TEST` | `Bool` | 在 `.Test`、`.Bench` 和 `.Fuzz` 模式下为 `true`，在 `.Normal` 下为 `false` |
-| `BuildTarget.IS_BARE` | `Bool` | 是否处于 `bare` 无运行时/裸机模式（与 `--bare` / `*-none` / `*-uefi` 一致） |
-| `BuildTarget.POINTER_WIDTH` | `I64` | 目标指针位宽（`32` 或 `64`） |
-| `BuildTarget.HAS_GC` | `Bool` | `!BuildTarget.IS_BARE` 的已废弃兼容别名（默认发 `WARN009`，可由 `lin fix` 自动迁移，`0.24` 移除） |
+| `BuildTarget.IS_BARE` | `Bool` | 是否处于 `bare` 无运行时/裸机模式（与 `--bare` / `*-none`（非 `wasm32`/`js`） / `*-uefi` 一致） |
 | `BuildTarget.HAS_FS` | `Bool` | 能力位：是否具备文件系统 |
 | `BuildTarget.HAS_PROCESS` | `Bool` | 能力位：是否具备进程 / 环境变量 |
 | `BuildTarget.HAS_NET` | `Bool` | 能力位：是否具备网络套接字 |
 | `BuildTarget.HAS_THREADS` | `Bool` | 能力位：是否具备多线程 |
+| `BuildTarget.HAS_GC` | `Bool` | `!BuildTarget.IS_BARE` 的已废弃兼容别名（默认发 `WARN009`，可由 `lin fix` 自动迁移，`0.24` 移除） |
 | `BuildTarget.Param(name: String)` | `String` | 读取编译期参数字符串值（未传为 `""`，可参与 `@When` 比较） |
 | `BuildTarget.ParamBool(name: String)` | `Bool` | 读取编译期布尔参数（`true`/`1` 为真，未传或 `false`/`0` 为假） |
 | `BuildTarget.ParamInt(name: String)` | `I64` | 读取编译期整型参数（未传为 `0`，可参与 `@When` 比较） |
@@ -926,9 +926,9 @@ fun Mode() -> String { "serial" }
 
 #### `@When(!BuildTarget.IS_BARE)` 边界与防滥用原则
 
-`@When(!BuildTarget.IS_BARE)` 仅用于同时支持 `bare` 与托管模式的双模库、`runtime/` 或双模测试，且被门控代码**唯一**依赖的运行时能力是 GC 托管堆本身（不涉及文件、网络、进程或线程）。
+`bare` 模式（`BuildTarget.IS_BARE == true` 或 `@file:Bare`）在编译器入口直接禁止 `import std.*`（报 `SEM065`，应改用 `core.*`），因此 `std/` 自身**无需**书写任何 `!BuildTarget.IS_BARE` 门控。`@When(!BuildTarget.IS_BARE)` 仅用于同时支持 `bare` 与托管模式的第三方双模库、`core/`、`runtime/` 或双模测试，且被门控代码**唯一**依赖的运行时能力是 GC 托管堆本身（不涉及文件、网络、进程或线程）。
 
-1. **普通应用免标**：常规托管应用、CLI 与服务端默认不在 `bare` 下编译，无需添加 `!BuildTarget.IS_BARE`（仅双模库需要）。
+1. **普通应用与 `std/` 免标**：常规托管应用、CLI、服务端与 `std/` 均不在 `bare` 下编译，无需添加 `!BuildTarget.IS_BARE`（仅双模库、`core/`、`runtime/` 与双模测试需要）。
 2. **最小能力原则**：禁止将 `!BuildTarget.IS_BARE` 与 `BuildTarget.HAS_{FS,NET,PROCESS,THREADS}` 组合书写（`IS_BARE == true` 时上述四项恒为 `false`，直接写最小能力位即可）。
 3. **不混同 OS / 线程能力**：`wasm32-none`、`js-none` 与 `*-custom` 同样满足 `!BuildTarget.IS_BARE`，但并不具备文件、网络或多线程能力。
 4. **核心零 GC、外壳隔离**：纯算法与底层原语应保持零 GC 且不加 `@When`，仅将依赖托管堆分配的适配外壳隔离在 `!BuildTarget.IS_BARE` 下。
@@ -976,7 +976,7 @@ fun Mode() -> String { "serial" }
 ### 12.1 入口与退出
 
 - 以源文件或包构建普通可执行程序时，入口为 `pub fun Main() -> I64` 或 `pub fun Main()`。前者的结果作为退出状态交给宿主，后者正常返回时状态为 0。库、导出模块和测试驱动各有自己的入口规则。
-- `bare` 模式下 `Main` 退化为普通同步函数而非协程 `Task`。
+- `bare` 模式下 `Main` 退化为普通同步函数而非协程 `Task`，且禁止导入 `std.*`（报 `SEM065`，仅可使用 `core.*`）。
 - **自定义 `_start` 与 UEFI `efi_main` 入口（仅限 `bare` 模式）**：在 `bare = true` / `--bare` / `*-none` / `*-uefi` 目标下，允许用户通过 `@Export("_start")`（通常配合 `@Naked`，也允许普通 `@NoGc` 函数）接管程序入口点；在 `*-uefi` 目标（`x86_64-uefi` / `aarch64-uefi` / `riscv64-uefi` / `loongarch64-uefi`）下，还支持定义 `@Export("efi_main") pub fun EfiMain(imageHandle: *CVoid, systemTable: *CVoid) -> USize` 直接作为 PE32+ EFI Application 的 `AddressOfEntryPoint`。此时不再强制要求定义 `Main()`（若同时定义了 `Main()` 也保持合法）。后端会跳过内置 `_start` / `Reset_Handler` 引导桩，直接将产物入口（ELF `e_entry` / PE `AddressOfEntryPoint` / Mach-O `LC_MAIN` / Cortex-M Reset Vector 含 Thumb 位 `| 1`）指向用户入口。在非 `bare` 模式下定义 `@Export("_start")` 会在语义期报 `SEM060`。
 - 正常返回后执行所有挂起 `defer`；未捕获 `panic` 在终止前触发全局唯一的 `@PanicHandler`（若已注册；`recover` 捕获时不触发）。`bare` 模式默认触发目标硬件 trap（`ud2` / `brk #0` / `unreachable` / `ebreak`）。
 
@@ -1252,7 +1252,7 @@ SeqRest       = "..." [ ident | "_" ] .
 | `SEM062` | 重复函数、同文件的重复固有实现、冲突的 Trait 实现或同一类型的同名方法 |
 | `SEM063` | 非法 `?.`/`?[`（需 `Option`）或 `??`（需 `Option`/`Result`） |
 | `SEM064` | 非法 `try`，或非法 `@PanicHandler` |
-| `SEM065` | 目标能力门禁（`@When` 裁剪、重导出 `@When` 守卫不兼容、缺 `HAS_THREADS`、`bare` 禁用内建、非 `x86_64` 跨 ABI）、`@Embed` 错误、循环 `alias`/`type`/`pub import` 链、非法 `@Align`/`@Section` |
+| `SEM065` | 目标能力门禁（`@When` 裁剪、重导出 `@When` 守卫不兼容、缺 `HAS_THREADS`、`bare` 禁用内建与 `import std.*`、非 `x86_64` 跨 ABI）、`@Embed` 错误、循环 `alias`/`type`/`pub import` 链、非法 `@Align`/`@Section` |
 | `SEM066` | 禁止 `def` 别名，或非法 `@Interrupt` / `@Naked` / `@TailRec` |
 | `SEM067` | `break`/`continue` 引用未定义循环标签 |
 | `SEM068` | 注解不可应用于当前声明目标 |

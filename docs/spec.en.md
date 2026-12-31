@@ -821,8 +821,8 @@ The following trigger undefined behavior (only reachable when `unsafe` operation
 - **`@NoGc` (`SEM041`)**: Function/method `@NoGc` and `@file:NoGc` (implied by `@Bare`, `@PanicHandler`, `@Interrupt`, `@Naked`, `@Extern`) forbid GC heap allocations and calling non-`@NoGc` functions/methods:
   - Operations that allocate managed storage are prohibited, including `box`, capturing closures, `spawn`, string concatenation and interpolation, managed collection literals and conversions that need dynamic boxing. Calls must satisfy the `@NoGc` requirement.
   - Value options and results, static generics, `match`, `try`, `defer`, fixed arrays, slices and conforming `core` APIs remain available. `@NoGc` permits explicit unmanaged allocation. See section 11.6 for additional allocation, blocking and unsafe-call checks.
-- **Runtime-free builds.** `bare = true` or `--bare` disables the GC and scheduler. Functions are checked under `@NoGc`. Host runtime operations such as `Println` produce `SEM065`. A dependency may provide both hosted and runtime-free implementations. Code that remains after conditional compilation must satisfy the current target’s restrictions, including the ban on unguarded GC operations.
-- Consult the target’s capability flags. Default `wasm32-none` and `js-none` builds have managed runtimes despite the target suffix. Section 12.1 describes runtime-free firmware and UEFI entry points.
+- **Runtime-free builds.** `bare = true`, `--bare`, `@file:Bare`, or bare-metal targets (`*-none` excluding `wasm32`/`js`, `*-uefi`) disable the GC and scheduler; functions are checked under `@NoGc`. Importing `std` or `std.*` in `bare` mode (`BuildTarget.IS_BARE == true` or `@file:Bare`) is rejected at compile time with `SEM065` (use `core.*` instead), and host runtime operations such as `Println` likewise report `SEM065`. Dual-mode libraries may isolate hosted implementations under `@file:When(!BuildTarget.IS_BARE)`; code remaining after conditional compilation must satisfy the current target’s restrictions, including the bans on unguarded GC operations and `import std.*`.
+- Consult the target’s capability flags. Default `wasm32-none` and `js-none` builds have managed runtimes (`BuildTarget.IS_BARE == false`) and allow `import std.*` despite the target suffix (passing `--bare` explicitly still enters `bare` mode and rejects `import std.*`). Section 12.1 describes runtime-free firmware and UEFI entry points.
 
 ---
 
@@ -897,18 +897,18 @@ The table covers compiler attributes and the `serde` and `audit` attributes that
 
 | Constant | Type | Values / Description |
 |---|---|---|
-| `BuildTarget.OS` | `TargetOS` | `.Windows`, `.Linux`, `.MacOS`, `.FreeBSD`, `.Android`, `.Ohos`, `.Ios`, `.IosSim`, `.Wasi`, `.Uefi`, `.Freestanding` |
-| `BuildTarget.ARCH` | `TargetArch` | `.X86_64`, `.AArch64`, `.Wasm32`, `.RiscV32`, `.RiscV64`, `.LoongArch64`, `.Thumbv7em`, `.Js` |
 | `BuildTarget.MODE` | `BuildMode` | `.Normal` (regular build), `.Test` (test), `.Bench` (benchmark), `.Fuzz` (fuzzing) |
+| `BuildTarget.OS` | `TargetOS` | `.Windows`, `.Linux`, `.MacOS`, `.FreeBSD`, `.NetBSD`, `.Android`, `.Ohos`, `.Ios`, `.IosSim`, `.Wasi`, `.Custom`, `.None` (matches `*-none` OS-less targets; `.Freestanding` is a temporary compatibility alias), `.Uefi` |
+| `BuildTarget.ARCH` | `TargetArch` | `.X86_64`, `.AArch64`, `.Wasm32`, `.RiscV32`, `.RiscV64`, `.LoongArch64`, `.Thumbv7em`, `.Js` |
+| `BuildTarget.POINTER_WIDTH` | `I64` | Target pointer width (`32` or `64`) |
 | `BuildTarget.IS_UNIX` | `Bool` | Whether the target is Unix-like |
 | `BuildTarget.IS_TEST` | `Bool` | `true` in `.Test`, `.Bench` and `.Fuzz` modes, `false` in `.Normal` |
-| `BuildTarget.IS_BARE` | `Bool` | Whether the target is in `bare` runtime-free / bare-metal mode (`--bare` / `*-none` / `*-uefi`) |
-| `BuildTarget.POINTER_WIDTH` | `I64` | Target pointer width (`32` or `64`) |
-| `BuildTarget.HAS_GC` | `Bool` | Deprecated alias for `!BuildTarget.IS_BARE` (emits `WARN009`, auto-migrated via `lin fix`, removed in `0.24`) |
+| `BuildTarget.IS_BARE` | `Bool` | Whether the target is in `bare` runtime-free / bare-metal mode (`--bare` / `*-none` excluding `wasm32`/`js` / `*-uefi`) |
 | `BuildTarget.HAS_FS` | `Bool` | Capability bit: filesystem available |
 | `BuildTarget.HAS_PROCESS` | `Bool` | Capability bit: process / environment available |
 | `BuildTarget.HAS_NET` | `Bool` | Capability bit: network sockets available |
 | `BuildTarget.HAS_THREADS` | `Bool` | Capability bit: multithreading available |
+| `BuildTarget.HAS_GC` | `Bool` | Deprecated alias for `!BuildTarget.IS_BARE` (emits `WARN009`, auto-migrated via `lin fix`, removed in `0.24`) |
 | `BuildTarget.Param(name: String)` | `String` | Reads a compile-time parameter as `String` (`""` if unset; usable in `@When`) |
 | `BuildTarget.ParamBool(name: String)` | `Bool` | Reads a compile-time parameter as `Bool` (`true`/`1` is true; unset/`false`/`0` is false) |
 | `BuildTarget.ParamInt(name: String)` | `I64` | Reads a compile-time parameter as `I64` (`0` if unset; usable in `@When`) |
@@ -926,9 +926,9 @@ fun Mode() -> String { "serial" }
 
 #### Boundary & Anti-Misuse Principles for `@When(!BuildTarget.IS_BARE)`
 
-`@When(!BuildTarget.IS_BARE)` is only for dual-mode (`bare` + managed) libraries, `runtime/`, or dual-mode tests whose **sole** runtime requirement is the GC heap itself (with no filesystem, network, process, or thread dependency).
+`bare` mode (`BuildTarget.IS_BARE == true` or `@file:Bare`) directly rejects `import std.*` at the compiler gate with `SEM065` (use `core.*` instead), so `std/` itself requires **no** `!BuildTarget.IS_BARE` boilerplate. `@When(!BuildTarget.IS_BARE)` is only for dual-mode (`bare` + managed) third-party libraries, `core/`, `runtime/`, or dual-mode tests whose **sole** runtime requirement is the GC heap itself (with no filesystem, network, process, or thread dependency).
 
-1. **Omit in hosted apps**: Regular hosted applications, CLIs, and services do not target `bare` and should omit `!BuildTarget.IS_BARE` (only dual-mode libraries need it).
+1. **Omit in hosted apps and `std/`**: Regular hosted applications, CLIs, services, and `std/` do not compile under `bare` and should omit `!BuildTarget.IS_BARE` (only dual-mode libraries, `core/`, `runtime/`, and dual-mode tests need it).
 2. **Minimal capability**: Never combine `!BuildTarget.IS_BARE` with `BuildTarget.HAS_{FS,NET,PROCESS,THREADS}` (`IS_BARE == true` already guarantees all four are `false`; use the minimal capability bit alone).
 3. **Do not conflate with OS/thread capabilities**: `wasm32-none`, `js-none`, and `*-custom` also satisfy `!BuildTarget.IS_BARE` while lacking filesystem, networking, or multithreading.
 4. **Keep zero-GC cores unguarded**: Leave pure zero-GC algorithms unguarded and isolate only GC-allocating shells under `!BuildTarget.IS_BARE`.
@@ -976,7 +976,7 @@ Code generation runs as standalone pure-Lin subprocesses registered under `[[gen
 ### 12.1 Entry Point and Termination
 
 - An ordinary executable built from a file or package starts at `pub fun Main() -> I64` or `pub fun Main()`. The former supplies its result to the host as the exit status. The latter returns status zero on normal completion. Libraries, exported modules and test drivers have their own entry rules.
-- In `bare` mode, `Main` runs as a plain synchronous function rather than a coroutine `Task`.
+- In `bare` mode, `Main` runs as a plain synchronous function rather than a coroutine `Task`, and `import std.*` is rejected with `SEM065` (use `core.*` instead).
 - **Custom `_start` and UEFI `efi_main` entry (`bare` mode only)**: Under `bare = true` / `--bare` / `*-none` / `*-uefi` targets, user code may take over the program entry point with `@Export("_start")` (typically combined with `@Naked`, or as a regular `@NoGc` function); on `*-uefi` targets (`x86_64-uefi`, `aarch64-uefi`, `riscv64-uefi`, `loongarch64-uefi`), user code may also define `@Export("efi_main") pub fun EfiMain(imageHandle: *CVoid, systemTable: *CVoid) -> USize` directly as the PE32+ EFI Application `AddressOfEntryPoint`. Defining `Main()` is then optional (defining both remains valid). Native and bare-metal backends skip emitting the built-in `_start` / `Reset_Handler` bootstrap stub and point the artifact entry (`e_entry` / `AddressOfEntryPoint` / `LC_MAIN` / Cortex-M Reset Vector with Thumb bit `| 1`) directly to the user entry. Defining `@Export("_start")` outside `bare` mode is rejected at semantic analysis with `SEM060`.
 - On normal return, all pending `defer`s execute. An uncaught `panic` invokes the global `@PanicHandler` if registered (not invoked when caught by `recover`); `bare` mode defaults to a hardware trap (`ud2` / `brk #0` / `unreachable` / `ebreak`).
 
@@ -1252,7 +1252,7 @@ All compiler diagnostics use pure English messages with layered diagnostic codes
 | `SEM062` | Duplicate function, repeated inherent block in one file, conflicting trait implementations or duplicate method for the same type |
 | `SEM063` | Invalid `?.`/`?[` (requires `Option`) or `??` (requires `Option` or `Result`) |
 | `SEM064` | Invalid `try`, or invalid `@PanicHandler` |
-| `SEM065` | Target capability gate (`@When`-pruned, incompatible re-export `@When` guard, missing `HAS_THREADS`, `bare` builtin, non-`x86_64` cross-ABI), `@Embed` error, cyclic `alias`/`type`/`pub import` chain, invalid `@Align`/`@Section` |
+| `SEM065` | Target capability gate (`@When`-pruned, incompatible re-export `@When` guard, missing `HAS_THREADS`, `bare` builtin or `import std.*`, non-`x86_64` cross-ABI), `@Embed` error, cyclic `alias`/`type`/`pub import` chain, invalid `@Align`/`@Section` |
 | `SEM066` | `def` on alias forbidden, or invalid `@Interrupt` / `@Naked` / `@TailRec` |
 | `SEM067` | Undefined loop label in `break`/`continue` |
 | `SEM068` | Attribute cannot be applied to target declaration kind |
