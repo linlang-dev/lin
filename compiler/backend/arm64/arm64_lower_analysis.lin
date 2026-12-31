@@ -1,0 +1,1639 @@
+@file:When(BuildTarget.HAS_THREADS)
+
+import diag
+import std.fs
+import target
+import ir
+import backend.natcore
+
+struct Arm64FuncPlan {
+	slotOffs: List[I64]
+	slotAddrCnt: List[I64]
+	vregOffs: List[I64]
+	vStarts: List[I64]
+	vEnds: List[I64]
+	blkEndPos: List[I64]
+	gcPtrOffs: List[I64]
+	gcAggs: List[natcore.NatStackAggItem]
+	gcAggSizes: List[I64]
+	discardOff: I64
+	frameSize: I64
+	funcIdx: I64
+	isIrq: Bool
+}
+
+def Arm64Linker {
+	fun ComputeRegPairRetFuncs(var self, userIr: ^ir.IrProgram, rtIrOpt: ?^ir.IrProgram, isStatic: Bool) {
+		self.regPairRetFuncs = []
+		if self.hotUpdateMode || isStatic ||
+				(match userIr.session.optMode {
+				.None => true
+				_ => false
+			}) {
+			return
+		}
+		let addrTaken: Set[String] = []
+		for vt in userIr.vtables {
+			for ms in vt.methodSyms {
+				addrTaken.Add(ms)
+			}
+		}
+		match rtIrOpt {
+			.Some(rtIr) => {
+				for vt in rtIr.vtables {
+					for ms in vt.methodSyms {
+						addrTaken.Add(ms)
+					}
+				}
+			}
+			.None => {}
+		}
+		for _, fn in self.allFuncs {
+			if !fn.isBodyLowered {
+				continue
+			}
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.FuncAddr(_, sym) => {
+							addrTaken.Add(sym)
+						}
+						.MakeClosure(_, sym, _) => {
+							addrTaken.Add(sym)
+						}
+						.RecoverCall(_, sym, _, _, _) => {
+							addrTaken.Add(sym)
+						}
+						.DeferPush(sym, _, _) => {
+							addrTaken.Add(sym)
+						}
+						.CallExtern(_, sym, _, _, _, _, _, _) => {
+							addrTaken.Add(sym)
+						}
+						.CallDirect(_, sym, _, rk, rsz) => {
+							if let .Some(callee) = self.allFuncs.Get(sym) {
+								let isAg = match rk {
+									.Aggregate(_) => true
+									_ => false
+								}
+								if !isAg || rsz != callee.retSize {
+									addrTaken.Add(sym)
+								}
+							}
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+		for ext in userIr.externs {
+			addrTaken.Add(ext.sym)
+		}
+		for name, fn in self.allFuncs {
+			if !fn.isBodyLowered || fn.blocks.Len() == 0 {
+				continue
+			}
+			if fn.isExport || fn.abi != "" || fn.isEntryMain || fn.isVarArg || fn.isNaked ||
+					fn.isNoReturn || fn.section != "" || fn.interruptVec != "" {
+				continue
+			}
+			let isUserSym = !name.StartsWith("lin_") || name.StartsWith("lin_fn_") ||
+				name.StartsWith("lin_m_") || name.StartsWith("lin_gm_") ||
+				name.StartsWith("lin_ext_")
+			if !isUserSym || name.StartsWith("__lin_") {
+				continue
+			}
+			if fn.retSize <= 8 || fn.retSize > 16 {
+				continue
+			}
+			let isAg = match fn.retKind {
+				.Aggregate(_) => true
+				_ => false
+			}
+			if !isAg {
+				continue
+			}
+			if addrTaken.Has(name) {
+				continue
+			}
+			self.regPairRetFuncs.Add(name)
+		}
+	}
+
+	fun EffectiveOptMode(self, prog: ^ir.IrProgram) -> ir.IrOptMode {
+		if self.hasOptOverride {
+			return self.optModeOverride
+		}
+		prog.session.optMode
+	}
+
+	fun EffectiveCpuMask(self, prog: ^ir.IrProgram) -> U64 {
+		if self.hasOptOverride {
+			return self.cpuMaskOverride
+		}
+		prog.session.CpuBaselineForArch("aarch64")
+	}
+
+	fun PlanArm64FuncFrameAndRegs(
+		var self,
+		fn: ^ir.IrFunc,
+		prog: ^ir.IrProgram,
+		startOff: I64,
+		effOpt: ir.IrOptMode,
+		isSret: Bool,
+		isRegPairRet: Bool,
+	) -> Arm64FuncPlan {
+		// Frame layout (all negative offsets relative to FP):
+		// [FP - 8] : saved X8 (sret pointer) if isSret
+		var curOff: I64 = if isSret { 8 } else { 0 }
+
+		// Compute vreg and local-slot liveness intervals so dead slots can be reused safely
+		let nv = fn.vregs.Len()
+		let nSlots = fn.slots.Len()
+		let lv = natcore.NatComputeFuncLiveness(fn, false, true)
+		let vStarts = lv.vStarts
+		let vEnds = lv.vEnds
+		let vFirstDef = lv.vFirstDef
+		let vUseWeight = lv.vUseWeight
+		let vCopyHint = lv.vCopyHint
+		let slotUsed = lv.slotUsed
+		let slotAddrCnt = lv.slotAddrCnt
+		let slotStarts = lv.slotStarts
+		let slotEnds = lv.slotEnds
+		let slotFullLife = lv.slotFullLife
+		let backStarts = lv.backStarts
+		let backEnds = lv.backEnds
+		let blkStartPos = lv.blkStartPos
+		let blkEndPos = lv.blkEndPos
+		var vi0 = 0
+
+		// Assign frame offsets for active local slots with GC-safe liveness-based reuse
+		let slotOffs: List[I64] = []
+		let slotRegisterGc: List[Bool] = []
+		let slotIntervals: List[natcore.NatSlotInterval] = []
+		var ssi = 0
+		for ssi < nSlots {
+			slotOffs.Push(0)
+			slotRegisterGc.Push(false)
+			if slotUsed[ssi] {
+				if slotFullLife[ssi] || slotStarts[ssi] < 0 {
+					let sl = fn.slots[ssi]
+					let sz = if sl.size > 0 { sl.size } else { 8 }
+					let al = if sl.align > 8 { sl.align } else { 8 }
+					curOff = natcore.NatAlignUp(curOff + natcore.NatAlignUp(sz, 8), al)
+					slotOffs[ssi] = -curOff
+					slotRegisterGc[ssi] = true
+				} else {
+					slotIntervals.Push(natcore.NatSlotInterval{ sid: ssi; startPos: slotStarts[ssi]; endPos: slotEnds[ssi] })
+				}
+			}
+			ssi += 1
+		}
+		let nSIv = slotIntervals.Len()
+		var sgap = nSIv / 2
+		for sgap > 0 {
+			var si2 = sgap
+			for si2 < nSIv {
+				let cur = slotIntervals[si2]
+				var sj2 = si2
+				for sj2 >= sgap && slotIntervals[sj2 - sgap].startPos > cur.startPos {
+					slotIntervals[sj2] = slotIntervals[sj2 - sgap]
+					sj2 -= sgap
+				}
+				slotIntervals[sj2] = cur
+				si2 += 1
+			}
+			sgap = sgap / 2
+		}
+		if backStarts.Len() > 0 && nSIv > 0 {
+			var schanged = true
+			for schanged {
+				schanged = false
+				var bi = 0
+				for bi < backStarts.Len() {
+					let loopStart = backStarts[bi]
+					let loopEnd = backEnds[bi]
+					var k = 0
+					for k < nSIv {
+						var siv = slotIntervals[k]
+						if siv.startPos > loopStart {
+							break
+						}
+						if siv.endPos >= loopStart && siv.endPos < loopEnd {
+							siv.endPos = loopEnd
+							slotIntervals[k] = siv
+							schanged = true
+						}
+						k += 1
+					}
+					bi += 1
+				}
+			}
+		}
+		let activeSlots: List[natcore.NatFrameSlotRec] = []
+		let freeSlots: List[natcore.NatFrameSlotRec] = []
+		for siv in slotIntervals {
+			var asw = 0
+			var asr = 0
+			for asr < activeSlots.Len() {
+				let actS = activeSlots[asr]
+				if actS.endPos < siv.startPos {
+					freeSlots.Push(actS)
+				} else {
+					if asw != asr {
+						activeSlots[asw] = actS
+					}
+					asw += 1
+				}
+				asr += 1
+			}
+			for activeSlots.Len() > asw {
+				_ = activeSlots.Pop()
+			}
+			let sl = fn.slots[siv.sid]
+			let needSz = natcore.NatAlignUp(if sl.size > 0 { sl.size } else { 8 }, 8)
+			let needAl = if sl.align > 8 { sl.align } else { 8 }
+			let trackGc = self.fullRuntime && !fn.isNoGC && !sl.isVarParam && sl.layoutId >= 0 &&
+				sl.layoutId < prog.layouts.Len() &&
+				(prog.layouts[sl.layoutId].isManagedPtr ||
+				(prog.layouts[sl.layoutId].isAggregate &&
+				(prog.layouts[sl.layoutId].gcPtrOffsets.Len() > 0 || prog.layouts[sl.layoutId].traceSym != "")))
+			var bestIdx = -1
+			var bestSz = 0
+			var fi = freeSlots.Len() - 1
+			var checks = 0
+			for fi >= 0 && checks < 256 {
+				let fs = freeSlots[fi]
+				if fs.endPos < siv.startPos && fs.isGcRoot == trackGc && fs.align >= needAl {
+					let okMatch = if trackGc {
+						fs.layoutId == sl.layoutId && fs.size >= needSz
+					} else {
+						fs.size >= needSz
+					}
+					if okMatch && (bestIdx < 0 || fs.size < bestSz) {
+						bestIdx = fi
+						bestSz = fs.size
+						if bestSz == needSz {
+							break
+						}
+					}
+				}
+				fi -= 1
+				checks += 1
+			}
+			if bestIdx >= 0 {
+				let picked = freeSlots[bestIdx]
+				let last = freeSlots.Len() - 1
+				if bestIdx != last {
+					freeSlots[bestIdx] = freeSlots[last]
+				}
+				_ = freeSlots.Pop()
+				slotOffs[siv.sid] = picked.off
+				slotRegisterGc[siv.sid] = false
+				activeSlots.Push(natcore.NatFrameSlotRec{
+					off: picked.off
+					size: picked.size
+					align: picked.align
+					endPos: siv.endPos
+					isGcRoot: trackGc
+					layoutId: sl.layoutId
+				})
+			} else {
+				curOff = natcore.NatAlignUp(curOff + needSz, needAl)
+				let soff = -curOff
+				slotOffs[siv.sid] = soff
+				slotRegisterGc[siv.sid] = true
+				activeSlots.Push(natcore.NatFrameSlotRec{
+					off: soff
+					size: needSz
+					align: needAl
+					endPos: siv.endPos
+					isGcRoot: trackGc
+					layoutId: sl.layoutId
+				})
+			}
+		}
+
+		// Allocate vreg GPRs (two-pool: caller-saved X12..X15, X0..X7 + callee-saved X19..X28),
+		// callee-saved FP regs (D8..D15), caller-saved NEON Q16..Q31/Q3..Q7, and stack offsets with GC-safe liveness reuse
+		let simdCand: List[Bool] = []
+		let simdTouch: List[Bool] = []
+		let simdFmaHint: List[I64] = []
+		let noCallerGpr: List[Bool] = []
+		let callPositions: List[I64] = []
+		let simdCallPositions: List[I64] = []
+		let callerGprClobbers: List[I64] = []
+		vi0 = 0
+		for vi0 < nv {
+			let vr = fn.vregs[vi0]
+			simdCand.Push(Arm64IsAgg(vr.kind) && vr.size == 16)
+			simdTouch.Push(false)
+			simdFmaHint.Push(-1)
+			noCallerGpr.Push(false)
+			vi0 += 1
+		}
+		var spos2 = 0
+		for blk in fn.blocks {
+			let isUnreachBlk = match blk.term {
+				.Unreachable => true
+				_ => false
+			}
+			var bi2 = 0
+			let nBi2 = blk.insts.Len()
+			for bi2 < nBi2 {
+				let inst = blk.insts[bi2]
+				let isLastInst = bi2 + 1 == nBi2
+				bi2 += 1
+				match inst {
+					.CallDirect(d, fnSym, args, _, _) => {
+						if (fnSym == "lin_fn_mod_hint_Prefetch" || fnSym == "lin_fn_Prefetch" ||
+								fnSym == "lin_fn_mod_hint_PrefetchWrite" ||
+								fnSym == "lin_fn_PrefetchWrite") &&
+								fnSym != fn.name && args.Len() == 1 {
+							if args[0] >= 0 && args[0] < nv {
+								simdCand[args[0]] = false
+							}
+							spos2 += 1
+							continue
+						}
+						if (fnSym == "lin_list_len" && d >= 0 && args.Len() == 1) ||
+								(fnSym == "lin_list_clear" && d < 0 && args.Len() == 1) {
+							if d >= 0 && d < nv {
+								simdCand[d] = false
+							}
+							if args[0] >= 0 && args[0] < nv {
+								simdCand[args[0]] = false
+							}
+							spos2 += 1
+							continue
+						}
+						if (fnSym == "lin_str_len" || fnSym == "lin_str_as_raw_ptr") &&
+								d >= 0 && args.Len() == 1 && args[0] >= 0 && args[0] < nv &&
+								Arm64IsAgg(fn.vregs[args[0]].kind) {
+							simdCand[d] = false
+							simdCand[args[0]] = false
+							spos2 += 1
+							continue
+						}
+						if self.IsArm64LeafHwIntrinsicCall(fnSym, fn.name, d, args) {
+							if natcore.BackendMatchFnTail(fnSym, fn.name, "__LinRtAtomicTestAndSetBit64Raw") ||
+									natcore.BackendMatchFnTail(fnSym, fn.name, "__LinClmul64Raw") ||
+									natcore.BackendMatchFnTail(fnSym, fn.name, "__LinSha256HRaw") ||
+									natcore.BackendMatchFnTail(fnSym, fn.name, "__LinSha256H2Raw") ||
+									natcore.BackendMatchFnTail(fnSym, fn.name, "__LinSha256Su1Raw") {
+								callerGprClobbers.Push(spos2)
+							}
+							if d >= 0 && d < nv {
+								simdCand[d] = false
+							}
+							for a in args {
+								if a >= 0 && a < nv {
+									simdCand[a] = false
+								}
+							}
+							spos2 += 1
+							continue
+						}
+						let sdesc = self.MatchArm64SimdDesc(fnSym, fn.name)
+						var handledSimd = false
+						if sdesc.valid {
+							match sdesc.op {
+								.Store => {
+									if d < 0 && args.Len() == 2 {
+										handledSimd = true
+										if args[0] >= 0 && args[0] < nv {
+											simdTouch[args[0]] = true
+										}
+										if args[1] >= 0 && args[1] < nv {
+											simdCand[args[1]] = false
+										}
+									}
+								}
+								.Zero => {
+									if d >= 0 && d < nv && vStarts[d] >= 0 && args.Len() == 0 {
+										handledSimd = true
+										simdTouch[d] = true
+									}
+								}
+								.New => {
+									if d >= 0 && d < nv && vStarts[d] >= 0 && args.Len() == sdesc.lanes {
+										handledSimd = true
+										simdTouch[d] = true
+										for a in args {
+											if a >= 0 && a < nv {
+												simdCand[a] = false
+											}
+										}
+									}
+								}
+								.Load | .Splat => {
+									if d >= 0 && d < nv && vStarts[d] >= 0 && args.Len() == 1 {
+										handledSimd = true
+										simdTouch[d] = true
+										if args[0] >= 0 && args[0] < nv {
+											simdCand[args[0]] = false
+										}
+									}
+								}
+								.Sum => {
+									if d >= 0 && d < nv && vStarts[d] >= 0 && args.Len() == 1 {
+										handledSimd = true
+										simdCand[d] = false
+										if args[0] >= 0 && args[0] < nv {
+											simdTouch[args[0]] = true
+										}
+									}
+								}
+								.Dot | .EqMask => {
+									if d >= 0 && d < nv && vStarts[d] >= 0 && args.Len() == 2 {
+										handledSimd = true
+										simdCand[d] = false
+										if args[0] >= 0 && args[0] < nv {
+											simdTouch[args[0]] = true
+										}
+										if args[1] >= 0 && args[1] < nv {
+											simdTouch[args[1]] = true
+										}
+									}
+								}
+								.Shl | .Shr | .ShrU | .Rotl | .Rotr => {
+									if d >= 0 && d < nv && vStarts[d] >= 0 && args.Len() == 2 {
+										handledSimd = true
+										simdTouch[d] = true
+										if args[0] >= 0 && args[0] < nv {
+											simdTouch[args[0]] = true
+										}
+										if args[1] >= 0 && args[1] < nv {
+											simdCand[args[1]] = false
+										}
+									}
+								}
+								.Neg | .Sqrt | .SwapLanes => {
+									if d >= 0 && d < nv && vStarts[d] >= 0 && args.Len() == 1 {
+										handledSimd = true
+										simdTouch[d] = true
+										if args[0] >= 0 && args[0] < nv {
+											simdTouch[args[0]] = true
+										}
+									}
+								}
+								.Fma => {
+									if d >= 0 && d < nv && vStarts[d] >= 0 && args.Len() == 3 {
+										handledSimd = true
+										simdTouch[d] = true
+										for a in args {
+											if a >= 0 && a < nv {
+												simdTouch[a] = true
+											}
+										}
+										if args[2] >= 0 && args[2] < nv &&
+												vStarts[d] == spos2 && vEnds[args[2]] == spos2 {
+											simdFmaHint[d] = args[2]
+										}
+									}
+								}
+								_ => {
+									if d >= 0 && d < nv && vStarts[d] >= 0 && args.Len() == 2 {
+										handledSimd = true
+										simdTouch[d] = true
+										if args[0] >= 0 && args[0] < nv {
+											simdTouch[args[0]] = true
+										}
+										if args[1] >= 0 && args[1] < nv {
+											simdTouch[args[1]] = true
+										}
+									}
+								}
+							}
+						}
+						if !handledSimd {
+							callPositions.Push(spos2)
+							simdCallPositions.Push(spos2)
+							callerGprClobbers.Push(spos2)
+							if d >= 0 && d < nv {
+								simdCand[d] = false
+							}
+							for a in args {
+								if a >= 0 && a < nv {
+									simdCand[a] = false
+								}
+							}
+						}
+					}
+					.Move(d, s, k, sz) => {
+						if Arm64IsAgg(k) && sz != 1 && sz != 2 && sz != 4 && sz != 8 {
+							callerGprClobbers.Push(spos2)
+						}
+						if !Arm64IsAgg(k) || sz != 16 {
+							if d >= 0 && d < nv {
+								simdCand[d] = false
+							}
+							if s >= 0 && s < nv {
+								simdCand[s] = false
+							}
+						}
+					}
+					.Load(d, a, _, k, sz) => {
+						if Arm64IsAgg(k) && sz != 1 && sz != 2 && sz != 4 && sz != 8 {
+							callerGprClobbers.Push(spos2)
+						}
+						if a >= 0 && a < nv {
+							simdCand[a] = false
+						}
+						if !Arm64IsAgg(k) || sz != 16 {
+							if d >= 0 && d < nv {
+								simdCand[d] = false
+							}
+						}
+					}
+					.GcLoad(d, a, _, k, sz) => {
+						if Arm64IsAgg(k) && sz != 1 && sz != 2 && sz != 4 && sz != 8 {
+							callerGprClobbers.Push(spos2)
+						}
+						if a >= 0 && a < nv {
+							simdCand[a] = false
+						}
+						if !Arm64IsAgg(k) || sz != 16 {
+							if d >= 0 && d < nv {
+								simdCand[d] = false
+							}
+						}
+					}
+					.RawLoad(d, a, _, k, sz) => {
+						if Arm64IsAgg(k) && sz != 1 && sz != 2 && sz != 4 && sz != 8 {
+							callerGprClobbers.Push(spos2)
+						}
+						if a >= 0 && a < nv {
+							simdCand[a] = false
+						}
+						if !Arm64IsAgg(k) || sz != 16 {
+							if d >= 0 && d < nv {
+								simdCand[d] = false
+							}
+						}
+					}
+					.Store(a, _, s, k, sz) => {
+						if Arm64IsAgg(k) && sz != 1 && sz != 2 && sz != 4 && sz != 8 {
+							callerGprClobbers.Push(spos2)
+						}
+						if a >= 0 && a < nv {
+							simdCand[a] = false
+						}
+						if !Arm64IsAgg(k) || sz != 16 {
+							if s >= 0 && s < nv {
+								simdCand[s] = false
+							}
+						}
+					}
+					.GcStore(a, _, s, k, sz) => {
+						if self.fullRuntime && !fn.isNoGC {
+							callPositions.Push(spos2)
+							simdCallPositions.Push(spos2)
+							callerGprClobbers.Push(spos2)
+						} else if Arm64IsAgg(k) && sz != 1 && sz != 2 && sz != 4 && sz != 8 {
+							callerGprClobbers.Push(spos2)
+						}
+						if a >= 0 && a < nv {
+							simdCand[a] = false
+						}
+						if !Arm64IsAgg(k) || sz != 16 {
+							if s >= 0 && s < nv {
+								simdCand[s] = false
+							}
+						}
+					}
+					.RawStore(a, _, s, k, sz) => {
+						if Arm64IsAgg(k) && sz != 1 && sz != 2 && sz != 4 && sz != 8 {
+							callerGprClobbers.Push(spos2)
+						}
+						if a >= 0 && a < nv {
+							simdCand[a] = false
+						}
+						if !Arm64IsAgg(k) || sz != 16 {
+							if s >= 0 && s < nv {
+								simdCand[s] = false
+							}
+						}
+					}
+					.CopyMem(d, s, sz) => {
+						callerGprClobbers.Push(spos2)
+						if sz > 128 {
+							callPositions.Push(spos2)
+							simdCallPositions.Push(spos2)
+						}
+						if d >= 0 && d < nv {
+							simdCand[d] = false
+						}
+						if s >= 0 && s < nv {
+							simdCand[s] = false
+						}
+					}
+					.ZeroMem(d, sz) => {
+						callerGprClobbers.Push(spos2)
+						if sz > 128 {
+							callPositions.Push(spos2)
+							simdCallPositions.Push(spos2)
+						}
+						if d >= 0 && d < nv {
+							simdCand[d] = false
+						}
+					}
+					.FieldAddr(d, b, _) => {
+						if d >= 0 && d < nv {
+							simdCand[d] = false
+						}
+						if b >= 0 && b < nv {
+							simdCand[b] = false
+						}
+					}
+					.IndexAddr(d, b, ix, _) => {
+						if d >= 0 && d < nv {
+							simdCand[d] = false
+						}
+						if b >= 0 && b < nv {
+							simdCand[b] = false
+						}
+						if ix >= 0 && ix < nv {
+							simdCand[ix] = false
+						}
+					}
+					.CallExtern(d, sym, _, args, _, _, _, _) => {
+						let isInlinedStrPtr = sym == "lin_str_as_raw_ptr" && d >= 0 && args.Len() == 1 &&
+							args[0] >= 0 && args[0] < nv && Arm64IsAgg(fn.vregs[args[0]].kind)
+						if !isInlinedStrPtr {
+							callPositions.Push(spos2)
+							simdCallPositions.Push(spos2)
+							callerGprClobbers.Push(spos2)
+						}
+						if d >= 0 && d < nv {
+							simdCand[d] = false
+						}
+						for a in args {
+							if a >= 0 && a < nv {
+								simdCand[a] = false
+							}
+						}
+					}
+					.CallIndirect(d, fv, args, _, _, isCFunc) => {
+						callPositions.Push(spos2)
+						simdCallPositions.Push(spos2)
+						callerGprClobbers.Push(spos2)
+						if d >= 0 && d < nv {
+							simdCand[d] = false
+							// EmitCallIndirect emits BlSym("lin_sched_exit_syscall_fast") AFTER EmitCall stores `d`
+							// in non-runtime/non-@NoGc functions, clobbering caller-saved GPRs X0..X15.
+							if isCFunc && !fn.isRuntime && !fn.isNoGC {
+								noCallerGpr[d] = true
+							}
+						}
+						if fv >= 0 && fv < nv {
+							simdCand[fv] = false
+						}
+						for a in args {
+							if a >= 0 && a < nv {
+								simdCand[a] = false
+							}
+						}
+					}
+					.CallDyn(d, dv, _, args, _, _) => {
+						callPositions.Push(spos2)
+						simdCallPositions.Push(spos2)
+						callerGprClobbers.Push(spos2)
+						if d >= 0 && d < nv {
+							simdCand[d] = false
+						}
+						if dv >= 0 && dv < nv {
+							simdCand[dv] = false
+						}
+						for a in args {
+							if a >= 0 && a < nv {
+								simdCand[a] = false
+							}
+						}
+					}
+					.GcAlloc(d, _, _) => {
+						callPositions.Push(spos2)
+						simdCallPositions.Push(spos2)
+						callerGprClobbers.Push(spos2)
+						if d >= 0 && d < nv {
+							simdCand[d] = false
+						}
+					}
+					.RecoverCall(d, _, envR, _, _) => {
+						callPositions.Push(spos2)
+						simdCallPositions.Push(spos2)
+						callerGprClobbers.Push(spos2)
+						if d >= 0 && d < nv {
+							simdCand[d] = false
+						}
+						if envR >= 0 && envR < nv {
+							simdCand[envR] = false
+						}
+					}
+					.DeferMark(d) => {
+						callPositions.Push(spos2)
+						simdCallPositions.Push(spos2)
+						callerGprClobbers.Push(spos2)
+						if d >= 0 && d < nv {
+							simdCand[d] = false
+						}
+					}
+					.DeferPush(_, envR, _) => {
+						callPositions.Push(spos2)
+						simdCallPositions.Push(spos2)
+						callerGprClobbers.Push(spos2)
+						if envR >= 0 && envR < nv {
+							simdCand[envR] = false
+						}
+					}
+					.DeferRunUntil(_) => {
+						callPositions.Push(spos2)
+						simdCallPositions.Push(spos2)
+						callerGprClobbers.Push(spos2)
+					}
+					.Safepoint(arg) => {
+						if self.fullRuntime && arg == 0 && !fn.isNoGC {
+							callPositions.Push(spos2)
+							callerGprClobbers.Push(spos2)
+						}
+					}
+					.Panic(mv) => {
+						callPositions.Push(spos2)
+						simdCallPositions.Push(spos2)
+						// Cold Panic -> Unreachable (e.g. bounds/overflow guard) never returns to any live path
+						if !(isUnreachBlk && isLastInst) {
+							callerGprClobbers.Push(spos2)
+						}
+						if mv >= 0 && mv < nv {
+							simdCand[mv] = false
+						}
+					}
+					.GlobalAddr(d, sym) => {
+						if self.tlsOffsets.Has(sym) {
+							callPositions.Push(spos2)
+							simdCallPositions.Push(spos2)
+							callerGprClobbers.Push(spos2)
+						}
+						if d >= 0 && d < nv {
+							simdCand[d] = false
+						}
+					}
+					.AtomicOp(d, op, p, v, ex, k) => {
+						let is32 = match k {
+							.I32 => true
+							.U32 => true
+							_ => false
+						}
+						if op == "cas" && !is32 {
+							callPositions.Push(spos2)
+							simdCallPositions.Push(spos2)
+							callerGprClobbers.Push(spos2)
+						} else if op == "swap" || op == "fetch_add" || op == "cas" {
+							callerGprClobbers.Push(spos2)
+						}
+						if d >= 0 && d < nv {
+							simdCand[d] = false
+						}
+						if p >= 0 && p < nv {
+							simdCand[p] = false
+						}
+						if v >= 0 && v < nv {
+							simdCand[v] = false
+						}
+						if ex >= 0 && ex < nv {
+							simdCand[ex] = false
+						}
+					}
+					.BinOp(d, op, l, r, _) => {
+						if op == "/" || op == "%" {
+							callPositions.Push(spos2)
+							simdCallPositions.Push(spos2)
+							callerGprClobbers.Push(spos2)
+						}
+						if d >= 0 && d < nv {
+							simdCand[d] = false
+						}
+						if l >= 0 && l < nv {
+							simdCand[l] = false
+						}
+						if r >= 0 && r < nv {
+							simdCand[r] = false
+						}
+					}
+					.InlineAsm(_, ops, _, _) => {
+						callPositions.Push(spos2)
+						simdCallPositions.Push(spos2)
+						callerGprClobbers.Push(spos2)
+						for o in ops {
+							if o.vreg >= 0 && o.vreg < nv {
+								simdCand[o.vreg] = false
+							}
+							if o.outVreg >= 0 && o.outVreg < nv {
+								simdCand[o.outVreg] = false
+							}
+						}
+					}
+					.MakeDynBox(d, dp, _) => {
+						if d >= 0 && d < nv {
+							simdCand[d] = false
+						}
+						if dp >= 0 && dp < nv {
+							simdCand[dp] = false
+						}
+					}
+					.DynDowncast(d, dv, _, _, _) => {
+						callerGprClobbers.Push(spos2)
+						if d >= 0 && d < nv {
+							simdCand[d] = false
+						}
+						if dv >= 0 && dv < nv {
+							simdCand[dv] = false
+						}
+					}
+					.ConstNull(d, _) => {
+						if d >= 0 && d < nv {
+							if Arm64IsAgg(fn.vregs[d].kind) {
+								callerGprClobbers.Push(spos2)
+							}
+							if !(Arm64IsAgg(fn.vregs[d].kind) && fn.vregs[d].size == 16) {
+								simdCand[d] = false
+							}
+						}
+					}
+					_ => {}
+				}
+				spos2 += 1
+			}
+			match blk.term {
+				.Ret(hasV, v) => {
+					if hasV && v >= 0 && v < nv {
+						simdCand[v] = false
+					}
+				}
+				_ => {}
+			}
+			spos2 += 1
+		}
+
+		// Propagate simdTouch across 16B aggregate Move chains so promoted SIMD loop locals stay in NEON Q registers
+		var touchChanged = true
+		for touchChanged {
+			touchChanged = false
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.Move(d, s, k, sz) => {
+							if Arm64IsAgg(k) && sz == 16 && d >= 0 && d < nv && s >= 0 &&
+									s < nv && simdCand[d] && simdCand[s] {
+								if simdTouch[d] && !simdTouch[s] {
+									simdTouch[s] = true
+									touchChanged = true
+								} else if simdTouch[s] && !simdTouch[d] {
+									simdTouch[d] = true
+									touchChanged = true
+								}
+							}
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+
+		// Pre-scan <=8B non-GC aggregate vregs eligible for direct callee-saved GPR allocation (X19..X28)
+		let gprAggCand: List[Bool] = []
+		var hasGprAggCand = false
+		vi0 = 0
+		for vi0 < nv {
+			let vr = fn.vregs[vi0]
+			let szOk = vr.size == 1 || vr.size == 2 || vr.size == 4 || vr.size == 8
+			let nonGcAgg = match vr.kind {
+				.Aggregate(lid) => lid >= 0 && lid < prog.layouts.Len() &&
+					prog.layouts[lid].gcPtrOffsets.Len() == 0 && prog.layouts[lid].traceSym == ""
+				_ => false
+			}
+			let ok = szOk && nonGcAgg
+			gprAggCand.Push(ok)
+			if ok {
+				hasGprAggCand = true
+			}
+			vi0 += 1
+		}
+		if hasGprAggCand {
+			let disG = (v: I64) => {
+				if v >= 0 && v < nv {
+					gprAggCand[v] = false
+				}
+			}
+			for blk in fn.blocks {
+				for inst in blk.insts {
+					match inst {
+						.ConstNull(_, _) => {}
+						.Move(d, s, k, sz) => {
+							if !Arm64IsAgg(k) || d < 0 || d >= nv || s < 0 || s >= nv ||
+									sz != fn.vregs[d].size || fn.vregs[d].size != fn.vregs[s].size {
+								disG(d)
+								disG(s)
+							}
+						}
+						.Load(d, a, _, k, sz) | .RawLoad(d, a, _, k, sz) | .GcLoad(d, a, _, k, sz) => {
+							disG(a)
+							if !Arm64IsAgg(k) || d < 0 || d >= nv || sz != fn.vregs[d].size {
+								disG(d)
+							}
+						}
+						.Store(a, _, s, k, sz) | .RawStore(a, _, s, k, sz) => {
+							disG(a)
+							if !Arm64IsAgg(k) || s < 0 || s >= nv || sz != fn.vregs[s].size {
+								disG(s)
+							}
+						}
+						_ => {
+							disG(ir.IrInstDefVReg(inst))
+							match inst {
+								.GcLoad(_, a, _, _, _) | .RawLoad(_, a, _, _, _) |
+									.ZeroMem(a, _) | .FieldAddr(_, a, _) | .UnaryOp(_, _, a, _) |
+									.Cast(_, a, _, _) | .MakeClosure(_, _, a) |
+									.MakeDynBox(_, a, _) | .DynIsType(_, a, _) |
+									.DynDowncast(_, a, _, _, _) | .PinEnter(a) | .PinExit(a) |
+									.DeferRunUntil(a) | .RecoverCall(_, _, a, _, _) | .Panic(a) => disG(a)
+								.GcStore(a, _, s, _, _) | .RawStore(a, _, s, _, _) |
+									.CopyMem(a, s, _) | .IndexAddr(_, a, s, _) |
+									.BinOp(_, _, a, s, _) | .Cmp(_, _, a, s, _) |
+									.DeferPush(_, a, s) => {
+									disG(a)
+									disG(s)
+								}
+								.CallDirect(_, _, args, _, _) => {
+									for a in args {
+										disG(a)
+									}
+								}
+								.CallExtern(_, _, _, args, _, _, _, _) => {
+									for a in args {
+										disG(a)
+									}
+								}
+								.CallIndirect(_, fv, args, _, _, _) => {
+									disG(fv)
+									for a in args {
+										disG(a)
+									}
+								}
+								.CallDyn(_, dv, _, args, _, _) => {
+									disG(dv)
+									for a in args {
+										disG(a)
+									}
+								}
+								.AtomicOp(_, _, p, a, b, _) => {
+									disG(p)
+									disG(a)
+									disG(b)
+								}
+								_ => {}
+							}
+						}
+					}
+				}
+				match blk.term {
+					.CondBr(c, _, _) => disG(c)
+					.Switch(v, _, _, _) => disG(v)
+					.Ret(hasV, v) => {
+						if hasV && v >= 0 && v < nv {
+							if !isSret || isRegPairRet || fn.retSize != fn.vregs[v].size {
+								disG(v)
+							}
+						}
+					}
+					_ => {}
+				}
+			}
+		}
+
+		let enableCallerGpr = match effOpt {
+			.None => false
+			_ => true
+		}
+		// Two-pool ARM64 GPR register table:
+		//   indices 0..9   -> callee-saved X19..X28 (saved/restored on demand in prologue/epilogue)
+		//   indices 10..21 -> caller-saved X12..X15, X0..X7 (zero save/restore, non-clobber-crossing only)
+		let gprAllocPool: List[I64] = if enableCallerGpr {
+			[
+				ARM64_X19, ARM64_X20, ARM64_X21, ARM64_X22, ARM64_X23, ARM64_X24, ARM64_X25,
+				ARM64_X26, ARM64_X27, ARM64_X28, ARM64_X12, ARM64_X13, ARM64_X14, ARM64_X15,
+				ARM64_X0, ARM64_X1, ARM64_X2, ARM64_X3, ARM64_X4, ARM64_X5, ARM64_X6, ARM64_X7,
+			]
+		} else {
+			[
+				ARM64_X19, ARM64_X20, ARM64_X21, ARM64_X22, ARM64_X23, ARM64_X24, ARM64_X25,
+				ARM64_X26, ARM64_X27, ARM64_X28,
+			]
+		}
+		let nGprPool = gprAllocPool.Len()
+
+		let vregOffs: List[I64] = []
+		let vregRegs: List[I64] = []
+		let vregFpRegs: List[I64] = []
+		let vregSimdRegs: List[I64] = []
+		vi0 = 0
+		for vi0 < nv {
+			vregOffs.Push(0)
+			vregRegs.Push(-1)
+			vregFpRegs.Push(-1)
+			vregSimdRegs.Push(-1)
+			vi0 += 1
+		}
+		let vOrder: List[I64] = []
+		vi0 = 0
+		for vi0 < nv {
+			if vStarts[vi0] >= 0 {
+				vOrder.Push(vi0)
+			}
+			vi0 += 1
+		}
+		natcore.NatSortIndicesByKey(vOrder, vStarts)
+
+		let regEnd: List[I64] = []
+		let regVReg: List[I64] = []
+		let regIsGcRef: List[Bool] = []
+		let regUsed: List[Bool] = []
+		var gpi = 0
+		for gpi < nGprPool {
+			regEnd.Push(-1)
+			regVReg.Push(-1)
+			regIsGcRef.Push(false)
+			regUsed.Push(false)
+			gpi += 1
+		}
+		let fpRegEnd: List[I64] = [-1, -1, -1, -1, -1, -1, -1, -1]
+		let fpRegVReg: List[I64] = [-1, -1, -1, -1, -1, -1, -1, -1]
+		let fpRegUsed: List[Bool] = [false, false, false, false, false, false, false, false]
+		let simdRegPool: Slice[I64] = [
+			16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 3, 4, 5, 6, 7,
+		]
+		let simdRegEnd: List[I64] = [
+			-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+		]
+		let simdRegVReg: List[I64] = [
+			-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+		]
+		var simdUsedMask: I64 = 0
+		let nonGcActive: List[natcore.NatSpillSlot] = []
+		let nonGcFree: List[natcore.NatSpillSlot] = []
+		let gcPtrActive: List[natcore.NatSpillSlot] = []
+		let gcPtrFree: List[natcore.NatSpillSlot] = []
+		let gcAggActive: Map[I64, List[natcore.NatSpillSlot]] = [:]
+		let gcAggFree: Map[I64, List[natcore.NatSpillSlot]] = [:]
+		let uniqueGcPtrOffs: Set[I64] = []
+		let uniqueGcAggOffs: Set[I64] = []
+
+		let gcPtrOffs: List[I64] = []
+		let gcAggs: List[natcore.NatStackAggItem] = []
+		let gcAggSizes: List[I64] = []
+
+		for vIdx in vOrder {
+			let vr = fn.vregs[vIdx]
+			let stP = vStarts[vIdx]
+			let enP = vEnds[vIdx]
+			let sz = if Arm64IsAgg(vr.kind) {
+				natcore.NatAlignUp(if vr.size > 0 { vr.size } else { 8 }, 8)
+			} else {
+				8
+			}
+			var vPool = 0 // 0=nonGC, 1=gcPtr, 2=gcAgg
+			var vLid = -1
+			if self.fullRuntime && !fn.isNoGC {
+				match vr.kind {
+					.Ref => {
+						vPool = 1
+					}
+					.Aggregate(lid) => {
+						if lid >= 0 && lid < prog.layouts.Len() {
+							let lay = prog.layouts[lid]
+							if lay.gcPtrOffsets.Len() > 0 || (lay.traceSym != "" && self.HasFuncSym(lay.traceSym)) {
+								vPool = 2
+								vLid = lid
+							}
+						}
+					}
+					_ => {}
+				}
+			}
+			if vPool == 0 {
+				if simdCand[vIdx] && simdTouch[vIdx] {
+					if !natcore.NatHasClobberInRange(simdCallPositions, stP, enP) {
+						var chosenSimd = -1
+						let hSimd = simdFmaHint[vIdx]
+						if hSimd >= 0 && hSimd < nv && vregSimdRegs[hSimd] >= 0 {
+							let hPhys = vregSimdRegs[hSimd]
+							let hsr = if hPhys >= 16 && hPhys <= 31 {
+								hPhys - 16
+							} else if hPhys >= 3 && hPhys <= 7 {
+								16 + (hPhys - 3)
+							} else {
+								-1
+							}
+							if hsr >= 0 && simdRegVReg[hsr] == hSimd && simdRegEnd[hsr] == stP {
+								chosenSimd = hsr
+							}
+						}
+						if chosenSimd < 0 {
+							var sri = 0
+							for sri < simdRegPool.Len() {
+								if simdRegEnd[sri] < stP {
+									chosenSimd = sri
+									break
+								}
+								sri += 1
+							}
+						}
+						if chosenSimd >= 0 {
+							let physQ = simdRegPool[chosenSimd]
+							vregSimdRegs[vIdx] = physQ
+							simdRegEnd[chosenSimd] = enP
+							simdRegVReg[chosenSimd] = vIdx
+							simdUsedMask = simdUsedMask | (1 << physQ)
+							continue
+						}
+					}
+				}
+				if Arm64IsFloat(vr.kind) {
+					var chosenFp = -1
+					let hFv = vCopyHint[vIdx]
+					if hFv >= 0 && hFv < nv && vregFpRegs[hFv] >= 8 && vregFpRegs[hFv] < 16 {
+						let hfr = vregFpRegs[hFv] - 8
+						if fpRegEnd[hfr] < stP {
+							chosenFp = hfr
+						}
+					}
+					var fri = 0
+					if chosenFp < 0 {
+						for fri < 8 {
+							if fpRegEnd[fri] < stP {
+								chosenFp = fri
+								break
+							}
+							fri += 1
+						}
+					}
+					if chosenFp >= 0 {
+						vregFpRegs[vIdx] = 8 + chosenFp
+						fpRegEnd[chosenFp] = enP
+						fpRegVReg[chosenFp] = vIdx
+						fpRegUsed[chosenFp] = true
+						continue
+					}
+					var evFp = -1
+					var evFpW = vUseWeight[vIdx]
+					var evFpEnd = enP
+					fri = 0
+					for fri < 8 {
+						let fv = fpRegVReg[fri]
+						if fv >= 0 {
+							let fw = vUseWeight[fv]
+							if fw < evFpW || (fw == evFpW && fpRegEnd[fri] > evFpEnd) {
+								evFpW = fw
+								evFpEnd = fpRegEnd[fri]
+								evFp = fri
+							}
+						}
+						fri += 1
+					}
+					if evFp >= 0 {
+						let vic = fpRegVReg[evFp]
+						let vicSt = vStarts[vic]
+						let vicEn = vEnds[vic]
+						vregFpRegs[vic] = -1
+						var ni = nonGcActive.Len() - 1
+						for ni >= 0 {
+							if nonGcActive[ni].endPos < vicSt {
+								nonGcFree.Push(nonGcActive[ni])
+								let last = nonGcActive.Len() - 1
+								if ni != last {
+									nonGcActive[ni] = nonGcActive[last]
+								}
+								_ = nonGcActive.Pop()
+							}
+							ni -= 1
+						}
+						vregOffs[vic] = natcore.NatAllocSpillSlot(var curOff, nonGcActive, nonGcFree, 8, vicSt, vicEn)
+						vregFpRegs[vIdx] = 8 + evFp
+						fpRegEnd[evFp] = enP
+						fpRegVReg[evFp] = vIdx
+						fpRegUsed[evFp] = true
+						continue
+					}
+				}
+				// Two-pool linear-scan GPR allocation:
+				// - Non-clobber-crossing intervals prefer caller-saved X12..X15, X0..X7 first (zero save/restore)
+				//   and overflow into callee-saved X19..X28 (up to 22 simultaneous live GPRs in leaf @NoGc kernels).
+				// - Call/clobber-crossing intervals allocate strictly from callee-saved X19..X28.
+				let regEligible = gprAggCand[vIdx] ||
+					(match vr.kind {
+					.Bool | .I8 | .U8 | .I16 | .U16 | .I32 | .U32 | .I64 | .U64 | .Ptr => true
+					.Ref => !self.fullRuntime || fn.isNoGC
+					_ => false
+				})
+				if regEligible {
+					let loClob = if vFirstDef[vIdx] == stP { stP } else { stP - 1 }
+					let canUseCaller = enableCallerGpr && !noCallerGpr[vIdx] &&
+						!natcore.NatHasClobberInRange(callerGprClobbers, loClob, enP)
+					var chosen = -1
+					let hV = vCopyHint[vIdx]
+					if hV >= 0 && hV < nv && vregRegs[hV] >= 0 {
+						let wantReg = vregRegs[hV]
+						var hpi = 0
+						for hpi < nGprPool {
+							if gprAllocPool[hpi] == wantReg {
+								if (hpi < 10 || canUseCaller) &&
+										(regEnd[hpi] < stP ||
+										(regVReg[hpi] == hV && regEnd[hpi] == stP && vFirstDef[vIdx] == stP)) {
+									chosen = hpi
+								}
+								break
+							}
+							hpi += 1
+						}
+					}
+					if chosen < 0 && canUseCaller {
+						var ci = 10
+						for ci < nGprPool {
+							if regEnd[ci] < stP {
+								chosen = ci
+								break
+							}
+							ci += 1
+						}
+					}
+					if chosen < 0 {
+						var ri = 0
+						for ri < 10 {
+							if regEnd[ri] < stP {
+								chosen = ri
+								break
+							}
+							ri += 1
+						}
+					}
+					if chosen >= 0 {
+						vregRegs[vIdx] = gprAllocPool[chosen]
+						regEnd[chosen] = enP
+						regVReg[chosen] = vIdx
+						regIsGcRef[chosen] = false
+						regUsed[chosen] = true
+						continue
+					}
+					let evLim = if canUseCaller { nGprPool } else { 10 }
+					var evIdx = -1
+					var evW = vUseWeight[vIdx]
+					var evEnd = enP
+					var ri = 0
+					for ri < evLim {
+						let rv = regVReg[ri]
+						if rv >= 0 {
+							let rw = vUseWeight[rv]
+							if rw < evW || (rw == evW && regEnd[ri] > evEnd) {
+								evW = rw
+								evEnd = regEnd[ri]
+								evIdx = ri
+							}
+						}
+						ri += 1
+					}
+					if evIdx >= 0 {
+						let vic = regVReg[evIdx]
+						let vicSt = vStarts[vic]
+						let vicEn = vEnds[vic]
+						vregRegs[vic] = -1
+						if regIsGcRef[evIdx] {
+							var gi = gcPtrActive.Len() - 1
+							for gi >= 0 {
+								if gcPtrActive[gi].endPos < vicSt {
+									gcPtrFree.Push(gcPtrActive[gi])
+									let last = gcPtrActive.Len() - 1
+									if gi != last {
+										gcPtrActive[gi] = gcPtrActive[last]
+									}
+									_ = gcPtrActive.Pop()
+								}
+								gi -= 1
+							}
+							let vOff = natcore.NatAllocSpillSlot(var curOff, gcPtrActive, gcPtrFree, 8, vicSt, vicEn)
+							vregOffs[vic] = vOff
+							if !uniqueGcPtrOffs.Has(vOff) {
+								uniqueGcPtrOffs.Add(vOff)
+								gcPtrOffs.Push(vOff)
+							}
+						} else {
+							var ni = nonGcActive.Len() - 1
+							for ni >= 0 {
+								if nonGcActive[ni].endPos < vicSt {
+									nonGcFree.Push(nonGcActive[ni])
+									let last = nonGcActive.Len() - 1
+									if ni != last {
+										nonGcActive[ni] = nonGcActive[last]
+									}
+									_ = nonGcActive.Pop()
+								}
+								ni -= 1
+							}
+							let vSz = if Arm64IsAgg(fn.vregs[vic].kind) {
+								natcore.NatAlignUp(
+									if fn.vregs[vic].size > 0 {
+										fn.vregs[vic].size
+									} else {
+										8
+									},
+									8,
+								)
+							} else {
+								8
+							}
+							vregOffs[vic] = natcore.NatAllocSpillSlot(var curOff, nonGcActive, nonGcFree, vSz, vicSt, vicEn)
+						}
+						vregRegs[vIdx] = gprAllocPool[evIdx]
+						regEnd[evIdx] = enP
+						regVReg[evIdx] = vIdx
+						regIsGcRef[evIdx] = false
+						regUsed[evIdx] = true
+						continue
+					}
+				}
+				var ai = nonGcActive.Len() - 1
+				for ai >= 0 {
+					if nonGcActive[ai].endPos < stP {
+						nonGcFree.Push(nonGcActive[ai])
+						let last = nonGcActive.Len() - 1
+						if ai != last {
+							nonGcActive[ai] = nonGcActive[last]
+						}
+						_ = nonGcActive.Pop()
+					}
+					ai -= 1
+				}
+				vregOffs[vIdx] = natcore.NatAllocSpillSlot(var curOff, nonGcActive, nonGcFree, sz, stP, enP)
+			} else if vPool == 1 {
+				// Non-call-crossing GC Ref vregs never survive a safepoint/call, so they can safely live in GPRs
+				// (preferring caller-saved X12..X15, X0..X7 when unclobbered to avoid callee-save STP/LDP).
+				let loClobRef = if vFirstDef[vIdx] == stP { stP } else { stP - 1 }
+				if !natcore.NatHasClobberInRange(callPositions, loClobRef, enP) {
+					let canUseCallerRef = enableCallerGpr && !noCallerGpr[vIdx] &&
+						!natcore.NatHasClobberInRange(callerGprClobbers, loClobRef, enP)
+					var chosenRef = -1
+					if canUseCallerRef {
+						var ci = 10
+						for ci < nGprPool {
+							if regEnd[ci] < stP {
+								chosenRef = ci
+								break
+							}
+							ci += 1
+						}
+					}
+					if chosenRef < 0 {
+						var ri = 0
+						for ri < 10 {
+							if regEnd[ri] < stP {
+								chosenRef = ri
+								break
+							}
+							ri += 1
+						}
+					}
+					if chosenRef >= 0 {
+						vregRegs[vIdx] = gprAllocPool[chosenRef]
+						regEnd[chosenRef] = enP
+						regVReg[chosenRef] = vIdx
+						regIsGcRef[chosenRef] = true
+						regUsed[chosenRef] = true
+						continue
+					}
+				}
+				var ai = gcPtrActive.Len() - 1
+				for ai >= 0 {
+					if gcPtrActive[ai].endPos < stP {
+						gcPtrFree.Push(gcPtrActive[ai])
+						let last = gcPtrActive.Len() - 1
+						if ai != last {
+							gcPtrActive[ai] = gcPtrActive[last]
+						}
+						_ = gcPtrActive.Pop()
+					}
+					ai -= 1
+				}
+				let off = natcore.NatAllocSpillSlot(var curOff, gcPtrActive, gcPtrFree, 8, stP, enP)
+				vregOffs[vIdx] = off
+				if !uniqueGcPtrOffs.Has(off) {
+					uniqueGcPtrOffs.Add(off)
+					gcPtrOffs.Push(off)
+				}
+			} else {
+				if !gcAggActive.Has(vLid) {
+					let emptyA: List[natcore.NatSpillSlot] = []
+					let emptyF: List[natcore.NatSpillSlot] = []
+					gcAggActive.Set(vLid, emptyA)
+					gcAggFree.Set(vLid, emptyF)
+				}
+				let actList = gcAggActive.GetOr(vLid, [])
+				let freeList = gcAggFree.GetOr(vLid, [])
+				var ai = actList.Len() - 1
+				for ai >= 0 {
+					if actList[ai].endPos < stP {
+						freeList.Push(actList[ai])
+						let last = actList.Len() - 1
+						if ai != last {
+							actList[ai] = actList[last]
+						}
+						_ = actList.Pop()
+					}
+					ai -= 1
+				}
+				let off = natcore.NatAllocSpillSlot(var curOff, actList, freeList, sz, stP, enP)
+				vregOffs[vIdx] = off
+				if !uniqueGcAggOffs.Has(off) {
+					uniqueGcAggOffs.Add(off)
+					let lay = prog.layouts[vLid]
+					for goff in lay.gcPtrOffsets {
+						gcPtrOffs.Push(off + goff)
+					}
+					if lay.traceSym != "" && self.HasFuncSym(lay.traceSym) {
+						gcAggs.Push(natcore.NatStackAggItem{ off: off; traceSym: lay.traceSym })
+						gcAggSizes.Push(sz)
+					}
+				}
+			}
+		}
+
+		// Reserve save slots ONLY for surviving callee-saved GPRs X19..X28 and FP D8..D15
+		// (caller-saved GPRs X12..X15, X0..X7 require zero prologue/epilogue saves)
+		let calleeSurviving: List[Bool] = [
+			false, false, false, false, false, false, false, false, false, false,
+		]
+		for pr in vregRegs {
+			if pr >= ARM64_X19 && pr < ARM64_X19 + 10 {
+				calleeSurviving[pr - ARM64_X19] = true
+			}
+		}
+		let saveRegs: List[I64] = []
+		let saveOffs: List[I64] = []
+		var riSave = 0
+		for riSave < 10 {
+			if calleeSurviving[riSave] {
+				curOff = natcore.NatAlignUp(curOff + 8, 8)
+				saveRegs.Push(ARM64_X19 + riSave)
+				saveOffs.Push(-curOff)
+			}
+			riSave += 1
+		}
+		let saveFpRegs: List[I64] = []
+		let saveFpOffs: List[I64] = []
+		var fiSave = 0
+		for fiSave < 8 {
+			if fpRegUsed[fiSave] {
+				curOff = natcore.NatAlignUp(curOff + 8, 8)
+				saveFpRegs.Push(8 + fiSave)
+				saveFpOffs.Push(-curOff)
+			}
+			fiSave += 1
+		}
+		self.curVRegRegs = vregRegs
+		self.curSaveRegs = saveRegs
+		self.curSaveOffs = saveOffs
+		self.curVRegFpRegs = vregFpRegs
+		self.curVRegSimdRegs = vregSimdRegs
+		self.curSimdUsedMask = simdUsedMask
+		self.isSpeedOpt = match effOpt {
+			.Speed => true
+			_ => false
+		}
+		self.enablePeephole = match effOpt {
+			.None => false
+			_ => true
+		}
+		self.curSaveFpRegs = saveFpRegs
+		self.curSaveFpOffs = saveFpOffs
+
+		// Reserve 128 bytes for discarded sret + RecoverCall wrapper/result only when needed (keeps leaf frames minimal)
+		var needDiscard = false
+		for blk in fn.blocks {
+			for inst in blk.insts {
+				match inst {
+					.RecoverCall(_, _, _, _, _) => {
+						needDiscard = true
+						break
+					}
+					.CallDirect(cd, _, _, rk, _) => {
+						if cd < 0 && Arm64IsAgg(rk) {
+							needDiscard = true
+							break
+						}
+					}
+					.CallExtern(cd, _, _, _, _, rk, _, _) => {
+						if cd < 0 && Arm64IsAgg(rk) {
+							needDiscard = true
+							break
+						}
+					}
+					.CallIndirect(cd, _, _, rk, _, _) => {
+						if cd < 0 && Arm64IsAgg(rk) {
+							needDiscard = true
+							break
+						}
+					}
+					.CallDyn(cd, _, _, _, rk, _) => {
+						if cd < 0 && Arm64IsAgg(rk) {
+							needDiscard = true
+							break
+						}
+					}
+					_ => {}
+				}
+			}
+			if needDiscard {
+				break
+			}
+		}
+		var discardOff: I64 = 0
+		if needDiscard {
+			curOff = natcore.NatAlignUp(curOff + 128, 16)
+			discardOff = -curOff
+		}
+		let frameSize = natcore.NatAlignUp(curOff, 16)
+
+		// Collect local slot GC roots for stack map when fullRuntime is enabled
+		var funcIdx = -1
+		if self.fullRuntime && !fn.isNoGC {
+			var si = 0
+			for si < fn.slots.Len() {
+				let sl = fn.slots[si]
+				if slotRegisterGc[si] && !sl.isVarParam && sl.layoutId >= 0 && sl.layoutId < prog.layouts.Len() {
+					let lay = prog.layouts[sl.layoutId]
+					if lay.isManagedPtr {
+						gcPtrOffs.Push(slotOffs[si])
+					} else if lay.isAggregate {
+						for goff in lay.gcPtrOffsets {
+							gcPtrOffs.Push(slotOffs[si] + goff)
+						}
+						if lay.traceSym != "" && self.HasFuncSym(lay.traceSym) {
+							gcAggs.Push(natcore.NatStackAggItem{ off: slotOffs[si]; traceSym: lay.traceSym })
+							gcAggSizes.Push(if sl.size > 0 { sl.size } else { 8 })
+						}
+					}
+				}
+				si += 1
+			}
+			funcIdx = self.stackFuncs.Len()
+			self.stackFuncs.Push(natcore.NatStackFuncRec{
+				startOff: startOff
+				endOff: startOff
+				saveRegsPacked: 0
+				ptrOffs: gcPtrOffs
+				traceSym: ""
+			})
+			self.stackFuncAggs.Push(gcAggs)
+		}
+
+		let isBare = self.target.IsBareTarget()
+		let isIrq = isBare && fn.interruptVec != "" && !fn.isNaked
+		if isIrq && !Arm64IsValidInterruptVec(fn.interruptVec) {
+			self.errors.Push(diag.NewDiag(.BE006, "native_arm64: unsupported @Interrupt vector \"" + fn.interruptVec +
+				"\" (expected default, sync, irq, fiq, or serror)"))
+		}
+		var hasFpVReg = false
+		if isIrq {
+			for vr in fn.vregs {
+				if Arm64IsFloat(vr.kind) || (vr.size == 16 && Arm64IsAgg(vr.kind)) {
+					hasFpVReg = true
+					break
+				}
+			}
+			if !hasFpVReg {
+				for sl in fn.slots {
+					if sl.linType == "F32" || sl.linType == "F64" || sl.linType.StartsWith("simd.") {
+						hasFpVReg = true
+						break
+					}
+				}
+			}
+		}
+		self.curIsIrq = isIrq
+		self.curIrqSaveFp = isIrq && hasFpVReg
+
+		Arm64FuncPlan{
+			slotOffs: slotOffs
+			slotAddrCnt: slotAddrCnt
+			vregOffs: vregOffs
+			vStarts: vStarts
+			vEnds: vEnds
+			blkEndPos: blkEndPos
+			gcPtrOffs: gcPtrOffs
+			gcAggs: gcAggs
+			gcAggSizes: gcAggSizes
+			discardOff: discardOff
+			frameSize: frameSize
+			funcIdx: funcIdx
+			isIrq: isIrq
+		}
+	}
+}

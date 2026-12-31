@@ -1,0 +1,1471 @@
+@file:When(BuildTarget.HAS_THREADS)
+
+import diag
+import dwarf
+import target
+import ir
+import backend.natcore
+import backend.linker
+
+struct Arm64JumpPatch {
+	pub off: I64
+	pub cond: I64 // -1: B, -2: CBZ, -3: CBNZ, -4: TBZ, -5: TBNZ, >=0: B.cond
+	pub targetBlk: I64
+	pub reg: I64 = ARM64_X9
+	pub bit: I64 = 0
+}
+
+struct Arm64JumpTable {
+	pub adrOff: I64
+	pub targets: List[I64]
+}
+
+pub struct Arm64Linker {
+	pub target: target.TargetSpec
+	pub assem: Arm64Asm
+	pub rdata: natcore.NatBuf
+	pub data: natcore.NatBuf
+	pub fnAddrs: Map[String, I64]
+	pub rdataAddrs: Map[String, I64]
+	pub dataAddrs: Map[String, I64]
+	pub descSmallClass: Map[String, I64] = [:]
+	pub usedExterns: List[String]
+	pub externSet: Set[String]
+	pub externLibs: Map[String, String]
+	pub definedSyms: Set[String]
+	pub preDefinedSyms: Set[String] = []
+	pub allFuncs: Map[String, ^ir.IrFunc]
+	pub tlsOffsets: Map[String, I64]
+	pub tlsTotalSize: I64
+	pub userTlsOff: I64
+	pub userTlsSize: I64
+	pub stackFuncs: List[natcore.NatStackFuncRec]
+	pub stackFuncAggs: List[List[natcore.NatStackAggItem]]
+	pub stackSites: List[natcore.NatStackSiteRec]
+	pub fullRuntime: Bool
+	pub curVRegRegs: List[I64]
+	pub curSaveRegs: List[I64]
+	pub curSaveOffs: List[I64]
+	pub curVRegFpRegs: List[I64] = []
+	pub curVRegSimdRegs: List[I64] = []
+	pub curConstIntHas: List[Bool] = []
+	pub curConstIntVal: List[I64] = []
+	pub curSaveFpRegs: List[I64] = []
+	pub curSaveFpOffs: List[I64] = []
+	pub regPairRetFuncs: Set[String] = []
+	pub importedFuncAbis: Map[String, String] = [:]
+	pub isShared: Bool = false
+	pub useLinuxSyscall: Bool = false
+	pub customThreads: Bool = false
+	pub sharedName: String = ""
+	pub panicHandlerSym: String = ""
+	pub exportSyms: List[String] = []
+	pub weakSyms: Set[String] = []
+	pub debugFuncs: List[dwarf.DwarfFuncRec] = []
+	pub debugTypes: List[dwarf.DwarfTypeRec] = []
+	pub hotUpdateMode: Bool = false
+	pub hotFuncIds: Map[String, I64] = [:]
+	pub hotFuncCount: I64 = 0
+	pub hasReach: Bool = false
+	pub reachFuncs: Set[String] = []
+	pub reachGlobals: Set[String] = []
+	pub reachVtables: Set[String] = []
+	pub lmodMode: Bool = false
+	pub lmodBssGlobals: List[natcore.NatLmodBssSym] = []
+	pub lmodTlsGlobals: List[natcore.NatLmodTlsSym] = []
+	pub deferredBssGlobals: List[natcore.NatLmodBssSym] = []
+	pub cpuBaselineMask: U64 = 0u64
+	pub curSimdUsedMask: I64 = 0
+	pub isSpeedOpt: Bool = false
+	pub enablePeephole: Bool = false
+	pub noLibc: Bool = false
+	pub hasOptOverride: Bool = false
+	pub optModeOverride: ir.IrOptMode = .Default
+	pub cpuMaskOverride: U64 = 0u64
+	pub cacheRoot: String = ""
+	pub cacheCompilerSig: String = ""
+	pub cacheScopeKey: String = ""
+	pub cacheTimings: Bool = false
+	pub curIsIrq: Bool = false
+	pub curIrqSaveFp: Bool = false
+	pub errors: List[diag.Diagnostic]
+}
+
+fun Arm64IsValidInterruptVec(v: String) -> Bool {
+	v == "" || v == "default" || v == "sync" || v == "irq" || v == "fiq" || v == "serror"
+}
+
+fun Arm64IsAgg(k: ir.IrValKind) -> Bool {
+	match k {
+		.Aggregate(_) => true
+		_ => false
+	}
+}
+
+fun Arm64IsFloat(k: ir.IrValKind) -> Bool {
+	match k {
+		.F32 => true
+		.F64 => true
+		_ => false
+	}
+}
+
+fun Arm64NormalizeImm(v: I64, k: ir.IrValKind) -> I64 {
+	match k {
+		.Bool => if v != 0 { 1 } else { 0 }
+		.U8 => v & 0xFF
+		.I8 => ((v & 0xFF) << 56) >> 56
+		.U16 => v & 0xFFFF
+		.I16 => ((v & 0xFFFF) << 48) >> 48
+		.U32 => v & 0xFFFFFFFF
+		.I32 => ((v & 0xFFFFFFFF) << 32) >> 32
+		_ => v
+	}
+}
+
+/// Recursively checks whether layout `lid` is an AAPCS64 Homogeneous Floating-point Aggregate (1..4 `F32` or `F64` elements).
+/// Returns `(1, count)` for `F32` HFA, `(2, count)` for `F64` HFA, or `(-1, 0)` otherwise.
+fun Arm64CollectHfaElems(prog: ^ir.IrProgram, lid: I64, baseKind: I64, depth: I64) -> struct(I64, I64) {
+	if depth > 4 || lid < 0 || lid >= prog.layouts.Len() {
+		return .(-1, 0)
+	}
+	let lay = prog.layouts[lid]
+	if lay.isEnum {
+		return .(-1, 0)
+	}
+	if lay.isArray {
+		if lay.arrayLen <= 0 || lay.arrayLen > 4 {
+			return .(-1, 0)
+		}
+		let ek = if lay.elemType == "F32" {
+			1
+		} else if lay.elemType == "F64" {
+			2
+		} else {
+			-1
+		}
+		if ek < 0 || (baseKind != 0 && baseKind != ek) {
+			return .(-1, 0)
+		}
+		return .(ek, lay.arrayLen)
+	}
+	if lay.fields.Len() == 0 {
+		return .(-1, 0)
+	}
+	var curKind = baseKind
+	var total = 0
+	for fl in lay.fields {
+		match fl.kind {
+			.F32 => {
+				if curKind != 0 && curKind != 1 {
+					return .(-1, 0)
+				}
+				curKind = 1
+				total += 1
+			}
+			.F64 => {
+				if curKind != 0 && curKind != 2 {
+					return .(-1, 0)
+				}
+				curKind = 2
+				total += 1
+			}
+			.Aggregate(flid) => {
+				let sub = Arm64CollectHfaElems(prog, flid, curKind, depth + 1)
+				if sub.0 <= 0 {
+					return .(-1, 0)
+				}
+				curKind = sub.0
+				total += sub.1
+			}
+			_ => return .(-1, 0)
+		}
+		if total > 4 {
+			return .(-1, 0)
+		}
+	}
+	if curKind <= 0 || total <= 0 {
+		return .(-1, 0)
+	}
+	.(curKind, total)
+}
+
+/// Classifies an AAPCS64 C ABI aggregate return value (`CFunc` / `@Extern`):
+/// `(1, n)` = F32 HFA in `S0..S{n-1}`, `(2, n)` = F64 HFA in `D0..D{n-1}`,
+/// `(3, sz)` = non-HFA composite `<= 16B` in `X0`/`X1`, `(0, 0)` = indirect `X8` sret.
+fun Arm64ClassifyCAbiAggRet(prog: ^ir.IrProgram, rk: ir.IrValKind) -> struct(I64, I64) {
+	let lid = match rk {
+		.Aggregate(id) => id
+		_ => return .(0, 0)
+	}
+	if lid < 0 || lid >= prog.layouts.Len() {
+		return .(0, 0)
+	}
+	let sz = prog.layouts[lid].size
+	let hfa = Arm64CollectHfaElems(prog, lid, 0, 0)
+	if hfa.0 > 0 {
+		let elemSz = if hfa.0 == 1 { 4 } else { 8 }
+		if sz == hfa.1 * elemSz {
+			return hfa
+		}
+	}
+	if sz > 0 && sz <= 16 {
+		return .(3, sz)
+	}
+	.(0, 0)
+}
+
+/// Classification of an AAPCS64 / DarwinPCS C ABI aggregate argument (`CFunc` / `@Extern`):
+/// - `mode == 0`: empty aggregate (0 bytes, ignored)
+/// - `mode == 1`: F32 HFA (`count` in `1..4` consecutive `S` regs, `size == count * 4`, `align == 4`)
+/// - `mode == 2`: F64 HFA (`count` in `1..4` consecutive `D` regs, `size == count * 8`, `align == 8`)
+/// - `mode == 3`: non-HFA composite `<= 16B` (`count` in `1..2` consecutive `X` regs, `size` in `1..16`)
+/// - `mode == 4`: non-HFA composite `> 16B` (caller-allocated stack copy, pointer passed in 1 `X` reg or stack)
+struct Arm64CAbiAggArgClass {
+	pub mode: I64
+	pub count: I64
+	pub size: I64
+	pub align: I64
+}
+
+fun Arm64ClassifyCAbiAggArg(prog: ^ir.IrProgram, kind: ir.IrValKind) -> Arm64CAbiAggArgClass {
+	let lid = match kind {
+		.Aggregate(id) => id
+		_ => return Arm64CAbiAggArgClass{
+			mode: 0
+			count: 0
+			size: 0
+			align: 1
+		}
+	}
+	if lid < 0 || lid >= prog.layouts.Len() {
+		return Arm64CAbiAggArgClass{
+			mode: 0
+			count: 0
+			size: 0
+			align: 1
+		}
+	}
+	let lay = prog.layouts[lid]
+	let sz = lay.size
+	let al = if lay.align > 1 { lay.align } else { 1 }
+	if sz <= 0 {
+		return Arm64CAbiAggArgClass{
+			mode: 0
+			count: 0
+			size: 0
+			align: al
+		}
+	}
+	let hfa = Arm64CollectHfaElems(prog, lid, 0, 0)
+	if hfa.0 > 0 {
+		let elemSz = if hfa.0 == 1 { 4 } else { 8 }
+		if sz == hfa.1 * elemSz {
+			return Arm64CAbiAggArgClass{
+				mode: hfa.0
+				count: hfa.1
+				size: sz
+				align: elemSz
+			}
+		}
+	}
+	if sz <= 16 {
+		return Arm64CAbiAggArgClass{
+			mode: 3
+			count: (sz + 7) / 8
+			size: sz
+			align: al
+		}
+	}
+	Arm64CAbiAggArgClass{
+		mode: 4
+		count: 1
+		size: sz
+		align: al
+	}
+}
+
+fun Arm64IsUnsigned(k: ir.IrValKind) -> Bool {
+	match k {
+		.Bool => true
+		.U8 => true
+		.U16 => true
+		.U32 => true
+		.U64 => true
+		.Ref => true
+		.Ptr => true
+		_ => false
+	}
+}
+
+fun Arm64MapRuntimeSym(sym: String) -> String {
+	if sym == "lin_str_from_i64" || sym == "lin_i64_to_string" {
+		return "lin_str_from_i64"
+	}
+	sym
+}
+
+def Arm64Linker {
+	pub fun HasFuncSym(self, sym: String) -> Bool {
+		self.allFuncs.Has(sym) || self.definedSyms.Has(sym) || self.preDefinedSyms.Has(sym)
+	}
+
+	pub fun EmitDeferredBssGlobals(var self) {
+		for b in self.deferredBssGlobals {
+			if !self.dataAddrs.Has(b.sym) {
+				self.data.AlignTo(if b.align > 1 { b.align } else { 8 }, 0)
+				self.dataAddrs.Set(b.sym, self.data.Len())
+				self.data.EmitZeros(if b.size > 0 { b.size } else { 8 })
+			}
+		}
+	}
+
+	pub fun New() -> Arm64Linker {
+		Arm64Linker.NewForSpec(target.NewTargetSpec(.AArch64, .Linux))
+	}
+
+	pub fun NewForSpec(spec: target.TargetSpec) -> Arm64Linker {
+		Arm64Linker{
+			target: spec
+			assem: Arm64Asm.New()
+			rdata: natcore.NatBuf.New()
+			data: natcore.NatBuf.New()
+			fnAddrs: [:]
+			rdataAddrs: [:]
+			dataAddrs: [:]
+			usedExterns: []
+			externSet: []
+			externLibs: [:]
+			definedSyms: []
+			allFuncs: [:]
+			tlsOffsets: [:]
+			tlsTotalSize: 0
+			userTlsOff: 0
+			userTlsSize: 0
+			stackFuncs: []
+			stackFuncAggs: []
+			stackSites: []
+			fullRuntime: false
+			curVRegRegs: []
+			curSaveRegs: []
+			curSaveOffs: []
+			hotUpdateMode: false
+			hotFuncIds: [:]
+			hotFuncCount: 0
+			errors: []
+		}
+	}
+
+	fun CanonicalArm64Lib(self, lib: String, sym: String) -> String {
+		natcore.CanonicalLibNameForSpec(self.target, lib, sym)
+	}
+
+	fun InternRdataStr(var self, sym: String, s: String) {
+		if self.rdataAddrs.Has(sym) {
+			return
+		}
+		self.rdataAddrs.Set(sym, self.rdata.Len())
+		self.rdata.EmitCStr(s)
+	}
+
+	fun AllocDataSym(var self, sym: String, size: I64, align: I64) {
+		if self.dataAddrs.Has(sym) {
+			return
+		}
+		self.data.AlignTo(if align > 8 { align } else { 8 }, 0)
+		self.dataAddrs.Set(sym, self.data.Len())
+		self.data.EmitZeros(if size > 0 { size } else { 8 })
+	}
+
+	fun RegisterExtern(var self, sym: String, lib: String) {
+		if !self.externSet.Has(sym) {
+			self.externSet.Add(sym)
+			self.usedExterns.Push(sym)
+			let libName = if lib != "" {
+				lib
+			} else {
+				linker.ElfDefaultLibc(self.target)
+			}
+			self.externLibs.Set(sym, libName)
+		}
+	}
+
+	fun EmitCallIat(var self, sym: String) {
+		self.assem.AdrpAddSym(ARM64_X16, "__imp_" + sym, 0)
+		self.assem.Ldr64(ARM64_X16, ARM64_X16)
+		self.assem.Blr(ARM64_X16)
+	}
+
+	/// Emits `_start` and Linux/macOS/Windows AArch64 core runtime helpers.
+	fun EmitAddOff(var self, reg: I64, off: I64) {
+		if off == 0 {
+			return
+		}
+		if off > 0 && off <= 4095 {
+			self.assem.AddImm(reg, reg, off)
+			return
+		}
+		self.assem.MovImm64(ARM64_X17, off)
+		self.assem.AddReg(reg, reg, ARM64_X17)
+	}
+
+	fun RecordArm64CallSite(var self, fn: ^ir.IrFunc, funcIdx: I64, fnAggs: List[natcore.NatStackAggItem]) {
+		if !self.fullRuntime || fn.isNoGC || funcIdx < 0 {
+			return
+		}
+		let _unused = fnAggs
+		self.stackSites.Push(natcore.NatStackSiteRec{
+			retOff: self.assem.Pos()
+			funcIdx: funcIdx
+			liveRegMask: 0
+			extraPtrs: []
+			extraAggs: []
+		})
+	}
+
+	fun TryEmitArm64CselSelect(
+		var self,
+		fn: ^ir.IrFunc,
+		condCode: I64,
+		tb: I64,
+		eb: I64,
+		curBlkIdx: I64,
+		vEnds: List[I64],
+		blkEndPos: List[I64],
+		vregOffs: List[I64],
+		predCount: List[I64],
+		skipBlk: List[Bool],
+		var patches: List[Arm64JumpPatch],
+	) -> Bool {
+		let nBlks = fn.blocks.Len()
+		if tb < 0 || tb >= nBlks || eb < 0 || eb >= nBlks || tb == eb {
+			return false
+		}
+
+		var useDiamond = false
+		var useTriT = false
+		var useTriE = false
+		var mergeBlk = -1
+		var dstV = -1
+		var tIsConst = false
+		var tReg = -1
+		var tImm: I64 = 0
+		var eIsConst = false
+		var eReg = -1
+		var eImm: I64 = 0
+		var selCond = condCode
+
+		if tb > curBlkIdx && eb > curBlkIdx && predCount[tb] == 1 && predCount[eb] == 1 {
+			let infoT = natcore.NatAnalyzeSelectBranch(fn, tb, blkEndPos[tb], vEnds)
+			let infoE = natcore.NatAnalyzeSelectBranch(fn, eb, blkEndPos[eb], vEnds)
+			if infoT.ok && infoE.ok && infoT.mergeBlk == infoE.mergeBlk && infoT.dstV == infoE.dstV {
+				useDiamond = true
+				mergeBlk = infoT.mergeBlk
+				dstV = infoT.dstV
+				tIsConst = infoT.isConst
+				tReg = infoT.srcV
+				tImm = infoT.imm
+				eIsConst = infoE.isConst
+				eReg = infoE.srcV
+				eImm = infoE.imm
+			}
+		}
+		if !useDiamond && tb > curBlkIdx && predCount[tb] == 1 {
+			let infoT = natcore.NatAnalyzeSelectBranch(fn, tb, blkEndPos[tb], vEnds)
+			if infoT.ok && infoT.mergeBlk == eb {
+				useTriT = true
+				mergeBlk = eb
+				dstV = infoT.dstV
+				tIsConst = infoT.isConst
+				tReg = infoT.srcV
+				tImm = infoT.imm
+				eIsConst = false
+				eReg = dstV
+				eImm = 0
+			}
+		}
+		if !useDiamond && !useTriT && eb > curBlkIdx && predCount[eb] == 1 {
+			let infoE = natcore.NatAnalyzeSelectBranch(fn, eb, blkEndPos[eb], vEnds)
+			if infoE.ok && infoE.mergeBlk == tb {
+				useTriE = true
+				mergeBlk = tb
+				dstV = infoE.dstV
+				selCond = condCode ^ 1
+				tIsConst = infoE.isConst
+				tReg = infoE.srcV
+				tImm = infoE.imm
+				eIsConst = false
+				eReg = dstV
+				eImm = 0
+			}
+		}
+		if !useDiamond && !useTriT && !useTriE {
+			return false
+		}
+		if dstV < 0 || dstV >= fn.vregs.Len() {
+			return false
+		}
+		let dIsAgg = Arm64IsAgg(fn.vregs[dstV].kind)
+		let dSz = fn.vregs[dstV].size
+		let dSmallAgg = dIsAgg && dstV < self.curVRegRegs.Len() && self.curVRegRegs[dstV] >= 0 &&
+			(dSz == 1 || dSz == 2 || dSz == 4 || dSz == 8)
+		if Arm64IsFloat(fn.vregs[dstV].kind) || (dIsAgg && !dSmallAgg) {
+			return false
+		}
+
+		if tIsConst {
+			if dSmallAgg {
+				return false
+			}
+			self.assem.MovImm64(ARM64_X9, Arm64NormalizeImm(tImm, fn.vregs[dstV].kind))
+		} else {
+			if tReg < 0 || tReg >= fn.vregs.Len() || Arm64IsFloat(fn.vregs[tReg].kind) {
+				return false
+			}
+			if Arm64IsAgg(fn.vregs[tReg].kind) {
+				if !dSmallAgg || tReg >= self.curVRegRegs.Len() ||
+						self.curVRegRegs[tReg] < 0 || fn.vregs[tReg].size != dSz {
+					return false
+				}
+			} else if dSmallAgg {
+				return false
+			}
+			self.LoadVReg(fn, tReg, ARM64_X9, vregOffs)
+		}
+		if eIsConst {
+			if dSmallAgg {
+				return false
+			}
+			self.assem.MovImm64(ARM64_X10, Arm64NormalizeImm(eImm, fn.vregs[dstV].kind))
+		} else {
+			if eReg < 0 || eReg >= fn.vregs.Len() || Arm64IsFloat(fn.vregs[eReg].kind) {
+				return false
+			}
+			if Arm64IsAgg(fn.vregs[eReg].kind) {
+				if !dSmallAgg || eReg >= self.curVRegRegs.Len() ||
+						self.curVRegRegs[eReg] < 0 || fn.vregs[eReg].size != dSz {
+					return false
+				}
+			} else if dSmallAgg {
+				return false
+			}
+			self.LoadVReg(fn, eReg, ARM64_X10, vregOffs)
+		}
+		self.assem.CselReg(ARM64_X9, ARM64_X9, ARM64_X10, selCond)
+		self.StoreVReg(fn, dstV, ARM64_X9, vregOffs)
+
+		if useDiamond {
+			skipBlk[tb] = true
+			skipBlk[eb] = true
+		} else if useTriT {
+			skipBlk[tb] = true
+		} else {
+			skipBlk[eb] = true
+		}
+		var nextEmit = curBlkIdx + 1
+		for nextEmit < nBlks && skipBlk[nextEmit] {
+			nextEmit += 1
+		}
+		if mergeBlk != nextEmit {
+			let pJ = self.assem.BRelPlaceholder()
+			patches.Push(Arm64JumpPatch{ off: pJ; cond: -1; targetBlk: mergeBlk })
+		}
+		true
+	}
+
+	fun AnalyzeFloatSelectBranch(self, fn: ^ir.IrFunc, bIdx: I64) -> struct(Bool, I64, I64, I64) {
+		if bIdx < 0 || bIdx >= fn.blocks.Len() {
+			return .(false, -1, -1, -1)
+		}
+		let blk = fn.blocks[bIdx]
+		if blk.insts.Len() != 1 {
+			return .(false, -1, -1, -1)
+		}
+		var mBlk = -1
+		match blk.term {
+			.Br(t) => {
+				mBlk = t
+			}
+			_ => return .(false, -1, -1, -1)
+		}
+		match blk.insts[0] {
+			.Move(d, s, k, _) => {
+				if d >= 0 && s >= 0 && Arm64IsFloat(k) {
+					return .(true, mBlk, d, s)
+				}
+			}
+			_ => {}
+		}
+		.(false, -1, -1, -1)
+	}
+
+	fun TryEmitArm64FcselSelect(
+		var self,
+		fn: ^ir.IrFunc,
+		condCode: I64,
+		isFloatCmp: Bool,
+		tb: I64,
+		eb: I64,
+		curBlkIdx: I64,
+		vregOffs: List[I64],
+		predCount: List[I64],
+		skipBlk: List[Bool],
+		var patches: List[Arm64JumpPatch],
+	) -> Bool {
+		let nBlks = fn.blocks.Len()
+		if tb < 0 || tb >= nBlks || eb < 0 || eb >= nBlks || tb == eb {
+			return false
+		}
+
+		var useDiamond = false
+		var useTriT = false
+		var useTriE = false
+		var mergeBlk = -1
+		var dstV = -1
+		var tReg = -1
+		var eReg = -1
+		var selCond = condCode
+
+		if tb > curBlkIdx && eb > curBlkIdx && predCount[tb] == 1 && predCount[eb] == 1 {
+			let it = self.AnalyzeFloatSelectBranch(fn, tb)
+			let ie = self.AnalyzeFloatSelectBranch(fn, eb)
+			if it.0 && ie.0 && it.1 == ie.1 && it.2 == ie.2 {
+				useDiamond = true
+				mergeBlk = it.1
+				dstV = it.2
+				tReg = it.3
+				eReg = ie.3
+			}
+		}
+		if !useDiamond && tb > curBlkIdx && predCount[tb] == 1 {
+			let it = self.AnalyzeFloatSelectBranch(fn, tb)
+			if it.0 && it.1 == eb {
+				useTriT = true
+				mergeBlk = eb
+				dstV = it.2
+				tReg = it.3
+				eReg = dstV
+			}
+		}
+		if !useDiamond && !useTriT && !isFloatCmp && eb > curBlkIdx && predCount[eb] == 1 {
+			let ie = self.AnalyzeFloatSelectBranch(fn, eb)
+			if ie.0 && ie.1 == tb {
+				useTriE = true
+				mergeBlk = tb
+				dstV = ie.2
+				selCond = condCode ^ 1
+				tReg = ie.3
+				eReg = dstV
+			}
+		}
+		if !useDiamond && !useTriT && !useTriE {
+			return false
+		}
+		if dstV < 0 || dstV >= fn.vregs.Len() || !Arm64IsFloat(fn.vregs[dstV].kind) {
+			return false
+		}
+		let isF32 = match fn.vregs[dstV].kind {
+			.F32 => true
+			_ => false
+		}
+		let ft = self.LoadVRegToFp(fn, tReg, 0, isF32, vregOffs)
+		let fe = self.LoadVRegToFp(fn, eReg, 1, isF32, vregOffs)
+		let fd = if dstV < self.curVRegFpRegs.Len() && self.curVRegFpRegs[dstV] >= 0 {
+			self.curVRegFpRegs[dstV]
+		} else {
+			0
+		}
+		if isF32 {
+			self.assem.FcselS(fd, ft, fe, selCond)
+		} else {
+			self.assem.FcselD(fd, ft, fe, selCond)
+		}
+		if fd == 0 {
+			self.StoreFpToVReg(fn, dstV, 0, isF32, vregOffs)
+		}
+		if useDiamond {
+			skipBlk[tb] = true
+			skipBlk[eb] = true
+		} else if useTriT {
+			skipBlk[tb] = true
+		} else {
+			skipBlk[eb] = true
+		}
+		var nextEmit = curBlkIdx + 1
+		for nextEmit < nBlks && skipBlk[nextEmit] {
+			nextEmit += 1
+		}
+		if mergeBlk != nextEmit {
+			let pJ = self.assem.BRelPlaceholder()
+			patches.Push(Arm64JumpPatch{ off: pJ; cond: -1; targetBlk: mergeBlk })
+		}
+		true
+	}
+
+	fun Arm64SimdRegOf(self, v: I64) -> I64 {
+		if v >= 0 && v < self.curVRegSimdRegs.Len() {
+			return self.curVRegSimdRegs[v]
+		}
+		-1
+	}
+
+	fun LoadSimdVRegToQ(var self, v: I64, scratchQ: I64, vregOffs: List[I64]) -> I64 {
+		let qr = self.Arm64SimdRegOf(v)
+		if qr >= 0 {
+			return qr
+		}
+		self.assem.LoadQOffSafe(scratchQ, ARM64_FP, vregOffs[v])
+		scratchQ
+	}
+
+	fun StoreQToSimdVReg(var self, d: I64, srcQ: I64, vregOffs: List[I64]) {
+		let qr = self.Arm64SimdRegOf(d)
+		if qr >= 0 {
+			if qr != srcQ {
+				self.assem.NeonMov16B(qr, srcQ)
+			}
+			return
+		}
+		self.assem.StoreQOffSafe(srcQ, ARM64_FP, vregOffs[d])
+	}
+
+	fun EmitArm64SaveCalleeRegs(var self) {
+		var i = 0
+		let nGpr = self.curSaveRegs.Len()
+		for i < nGpr {
+			if i + 1 < nGpr && self.curSaveOffs[i + 1] == self.curSaveOffs[i] - 8 &&
+					self.curSaveOffs[i + 1] >= -512 && self.curSaveOffs[i + 1] <= 504 &&
+					(self.curSaveOffs[i + 1] & 7) == 0 {
+				self.assem.Stp64Off(self.curSaveRegs[i + 1], self.curSaveRegs[i], ARM64_FP, self.curSaveOffs[i + 1])
+				i += 2
+			} else {
+				self.assem.StoreAggSizeOff(self.curSaveRegs[i], ARM64_FP, self.curSaveOffs[i], 8)
+				i += 1
+			}
+		}
+		i = 0
+		let nFp = self.curSaveFpRegs.Len()
+		for i < nFp {
+			if i + 1 < nFp && self.curSaveFpOffs[i + 1] == self.curSaveFpOffs[i] - 8 &&
+					self.curSaveFpOffs[i + 1] >= -512 && self.curSaveFpOffs[i + 1] <= 504 &&
+					(self.curSaveFpOffs[i + 1] & 7) == 0 {
+				self.assem.StpDOff(
+					self.curSaveFpRegs[i + 1],
+					self.curSaveFpRegs[i],
+					ARM64_FP,
+					self.curSaveFpOffs[i + 1],
+				)
+				i += 2
+			} else {
+				self.assem.StoreFpOff(self.curSaveFpRegs[i], ARM64_FP, self.curSaveFpOffs[i], false)
+				i += 1
+			}
+		}
+	}
+
+	fun EmitArm64RestoreCalleeRegs(var self) {
+		var i = 0
+		let nFp = self.curSaveFpRegs.Len()
+		for i < nFp {
+			if i + 1 < nFp && self.curSaveFpOffs[i + 1] == self.curSaveFpOffs[i] - 8 &&
+					self.curSaveFpOffs[i + 1] >= -512 && self.curSaveFpOffs[i + 1] <= 504 &&
+					(self.curSaveFpOffs[i + 1] & 7) == 0 {
+				self.assem.LdpDOff(
+					self.curSaveFpRegs[i + 1],
+					self.curSaveFpRegs[i],
+					ARM64_FP,
+					self.curSaveFpOffs[i + 1],
+				)
+				i += 2
+			} else {
+				self.assem.LoadFpOff(self.curSaveFpRegs[i], ARM64_FP, self.curSaveFpOffs[i], false)
+				i += 1
+			}
+		}
+		i = 0
+		let nGpr = self.curSaveRegs.Len()
+		for i < nGpr {
+			if i + 1 < nGpr && self.curSaveOffs[i + 1] == self.curSaveOffs[i] - 8 &&
+					self.curSaveOffs[i + 1] >= -512 && self.curSaveOffs[i + 1] <= 504 &&
+					(self.curSaveOffs[i + 1] & 7) == 0 {
+				self.assem.Ldp64Off(self.curSaveRegs[i + 1], self.curSaveRegs[i], ARM64_FP, self.curSaveOffs[i + 1])
+				i += 2
+			} else {
+				self.assem.LoadAggSizeOff(self.curSaveRegs[i], ARM64_FP, self.curSaveOffs[i], 8)
+				i += 1
+			}
+		}
+	}
+
+	/// Lowers ARM64 hardware intrinsics (`CNTVCT_EL0`, `RNDR`, `CNT+ADDV`, `CLZ`, `RBIT+CLZ`,
+	/// `REV`, `CSEL`, `FMADD`, `FRINT*`) directly into inline AArch64 instructions.
+	fun TryEmitArm64HwIntrinsicCall(
+		var self,
+		fn: ^ir.IrFunc,
+		d: I64,
+		fnSym: String,
+		args: List[I64],
+		vregOffs: List[I64],
+	) -> Bool {
+		if natcore.BackendMatchFnTail(fnSym, fn.name, "__LinStaticCpuMaskRaw") && d >= 0 && args.Len() == 0 {
+			self.assem.MovImm64(ARM64_X9, ir.CpuBaselineMaskForArch(self.cpuBaselineMask, "aarch64") as I64)
+			self.StoreVReg(fn, d, ARM64_X9, vregOffs)
+			return true
+		}
+		if natcore.BackendMatchFnTail(fnSym, fn.name, "__LinCycleCounterRaw") && d >= 0 && args.Len() == 0 {
+			self.assem.Emit32(0xD53BE049) // MRS X9, CNTVCT_EL0
+			self.StoreVReg(fn, d, ARM64_X9, vregOffs)
+			return true
+		}
+		if natcore.BackendMatchFnTail(fnSym, fn.name, "__LinRndr64Raw") && d >= 0 && args.Len() == 1 {
+			self.LoadVReg(fn, args[0], ARM64_X10, vregOffs)
+			self.assem.Emit32(0xD53B2409) // MRS X9, RNDR
+			self.assem.Emit32(0x9A9F07EB) // CSET X11, NE (NZCV.Z==0 means valid random)
+			self.assem.Str64(ARM64_X9, ARM64_X10)
+			self.StoreVReg(fn, d, ARM64_X11, vregOffs)
+			return true
+		}
+		if (natcore.BackendMatchFnTail(fnSym, fn.name, "__LinPopcnt64Raw") ||
+				natcore.BackendMatchFnTail(fnSym, fn.name, "__LinRtPopcnt64Raw") ||
+				natcore.BackendMatchFnTail(fnSym, fn.name, "__LinPopcnt32Raw")) &&
+				d >= 0 && args.Len() == 1 {
+			self.LoadVReg(fn, args[0], ARM64_X9, vregOffs)
+			if fnSym.EndsWith("32Raw") {
+				self.assem.Emit32(0x2A0903E9) // MOV W9, W9 (zero-extend 32->64)
+			}
+			self.assem.Emit32(0x9E670120) // FMOV D0, X9
+			self.assem.Emit32(0x0E205800) // CNT V0.8B, V0.8B
+			self.assem.Emit32(0x0E31B800) // ADDV B0, V0.8B
+			self.assem.Emit32(0x0E013C09) // UMOV W9, V0.B[0]
+			self.StoreVReg(fn, d, ARM64_X9, vregOffs)
+			return true
+		}
+		if (natcore.BackendMatchFnTail(fnSym, fn.name, "__LinLzcnt64Raw") ||
+				natcore.BackendMatchFnTail(fnSym, fn.name, "__LinLzcnt32Raw")) &&
+				d >= 0 && args.Len() == 1 {
+			self.LoadVReg(fn, args[0], ARM64_X9, vregOffs)
+			self.assem.Emit32(if fnSym.EndsWith("64Raw") { // CLZ X9,X9 / CLZ W9,W9
+				0xDAC01129
+			} else {
+				0x5AC01129
+			})
+			self.StoreVReg(fn, d, ARM64_X9, vregOffs)
+			return true
+		}
+		if (natcore.BackendMatchFnTail(fnSym, fn.name, "__LinTzcnt64Raw") ||
+				natcore.BackendMatchFnTail(fnSym, fn.name, "__LinRtTzcnt64Raw") ||
+				natcore.BackendMatchFnTail(fnSym, fn.name, "__LinTzcnt32Raw")) &&
+				d >= 0 && args.Len() == 1 {
+			self.LoadVReg(fn, args[0], ARM64_X9, vregOffs)
+			if fnSym.EndsWith("64Raw") {
+				self.assem.Emit32(0xDAC00129) // RBIT X9, X9
+				self.assem.Emit32(0xDAC01129) // CLZ X9, X9
+			} else {
+				self.assem.Emit32(0x5AC00129) // RBIT W9, W9
+				self.assem.Emit32(0x5AC01129) // CLZ W9, W9
+			}
+			self.StoreVReg(fn, d, ARM64_X9, vregOffs)
+			return true
+		}
+		if natcore.BackendMatchFnTail(fnSym, fn.name, "__LinRtAtomicTestAndSetBit64Raw") &&
+				d >= 0 && args.Len() == 2 {
+			self.LoadVReg(fn, args[0], ARM64_X9, vregOffs)
+			self.LoadVReg(fn, args[1], ARM64_X10, vregOffs)
+			self.assem.MovImm64(ARM64_X11, 1)
+			self.assem.LslReg(ARM64_X11, ARM64_X11, ARM64_X10) // X11 = 1 << (bitIdx & 63)
+			let tasLoop = self.assem.Pos()
+			self.assem.Ldaxr64(ARM64_X12, ARM64_X9)
+			// TST X12, X11 (ANDS XZR, X12, X11)
+			self.assem.Emit32(0xEA00001F | ((ARM64_X11 & 31) << 16) | ((ARM64_X12 & 31) << 5))
+			let pAlreadySet = self.assem.BCondPlaceholder(ARM64_COND_NE)
+			self.assem.OrrReg(ARM64_X13, ARM64_X12, ARM64_X11)
+			self.assem.Stlxr64(ARM64_X14, ARM64_X13, ARM64_X9)
+			self.assem.Cbnz32(ARM64_X14, (tasLoop - self.assem.Pos()) >> 2)
+			self.assem.MovImm64(ARM64_X0, 1)
+			let pDone = self.assem.BRelPlaceholder()
+			self.assem.PatchBCond(pAlreadySet, ARM64_COND_NE, self.assem.Pos())
+			self.assem.Emit32(0xD5033F5F) // CLREX
+			self.assem.MovImm64(ARM64_X0, 0)
+			self.assem.PatchBRel(pDone, self.assem.Pos())
+			self.StoreVReg(fn, d, ARM64_X0, vregOffs)
+			return true
+		}
+		if natcore.BackendMatchFnTail(fnSym, fn.name, "__LinRtZeroBlocks32Raw") && d < 0 && args.Len() == 2 {
+			self.LoadVReg(fn, args[0], ARM64_X9, vregOffs)
+			self.LoadVReg(fn, args[1], ARM64_X10, vregOffs)
+			self.assem.CmpImm(ARM64_X10, 0)
+			let pDone = self.assem.BCondPlaceholder(ARM64_COND_LE)
+			self.assem.Emit32(0x4F00E400) // MOVI V0.16B, #0
+			let zeroLoop = self.assem.Pos()
+			self.assem.Emit32(0xAC810120) // STP Q0, Q0, [X9], #32
+			self.assem.Emit32(0xF100054A) // SUBS X10, X10, #1
+			let pLoop = self.assem.BCondPlaceholder(ARM64_COND_NE)
+			self.assem.PatchBCond(pLoop, ARM64_COND_NE, zeroLoop)
+			self.assem.PatchBCond(pDone, ARM64_COND_LE, self.assem.Pos())
+			return true
+		}
+		if (natcore.BackendMatchFnTail(fnSym, fn.name, "__LinBswap64Raw") ||
+				natcore.BackendMatchFnTail(fnSym, fn.name, "__LinBswap32Raw")) &&
+				d >= 0 && args.Len() == 1 {
+			self.LoadVReg(fn, args[0], ARM64_X9, vregOffs)
+			self.assem.Emit32(if fnSym.EndsWith("64Raw") { // REV X9,X9 / REV W9,W9
+				0xDAC00D29
+			} else {
+				0x5AC00929
+			})
+			self.StoreVReg(fn, d, ARM64_X9, vregOffs)
+			return true
+		}
+		if (natcore.BackendMatchFnTail(fnSym, fn.name, "__LinRotl64Raw") ||
+				natcore.BackendMatchFnTail(fnSym, fn.name, "__LinRotr64Raw") ||
+				natcore.BackendMatchFnTail(fnSym, fn.name, "__LinRotl32Raw") ||
+				natcore.BackendMatchFnTail(fnSym, fn.name, "__LinRotr32Raw")) &&
+				d >= 0 && args.Len() == 2 {
+			let isLeft = fnSym.Contains("Rotl")
+			let is32 = fnSym.EndsWith("32Raw")
+			self.EmitArm64Rotate(fn, d, args[0], args[1], isLeft, is32, vregOffs)
+			return true
+		}
+		if natcore.BackendMatchFnTail(fnSym, fn.name, "__LinSelect64Raw") && d >= 0 && args.Len() == 3 {
+			self.LoadVReg(fn, args[0], ARM64_X9, vregOffs)
+			self.LoadVReg(fn, args[1], ARM64_X10, vregOffs)
+			self.LoadVReg(fn, args[2], ARM64_X11, vregOffs)
+			self.assem.CmpImm(ARM64_X9, 0)
+			// CSEL X9, X10, X11, NE: 1001_1010_100_01011_0001_00_01010_01001 = 0x9A8B1149
+			self.assem.Emit32(0x9A8B1149)
+			self.StoreVReg(fn, d, ARM64_X9, vregOffs)
+			return true
+		}
+		if (natcore.BackendMatchFnTail(fnSym, fn.name, "__LinFma64Raw") ||
+				natcore.BackendMatchFnTail(fnSym, fn.name, "__LinFma32Raw")) &&
+				d >= 0 && args.Len() == 3 {
+			let isF32 = fnSym.EndsWith("32Raw")
+			self.EmitArm64ScalarFmadd(fn, isF32, d, args[0], args[1], args[2], vregOffs)
+			return true
+		}
+		if (fnSym == "__lin_u128_mul_hi" || fnSym.EndsWith("__lin_u128_mul_hi")) &&
+				fnSym != fn.name && d >= 0 && args.Len() == 2 {
+			let lReg = self.LoadVRegToGpr(fn, args[0], ARM64_X9, vregOffs)
+			let rReg = self.LoadVRegToGpr(fn, args[1], ARM64_X10, vregOffs)
+			let dReg = self.DestGprOrScratch(d, ARM64_X9)
+			self.assem.UmulhReg(dReg, lReg, rReg)
+			if dReg == ARM64_X9 {
+				self.StoreVReg(fn, d, dReg, vregOffs)
+			}
+			return true
+		}
+		if (fnSym == "__lin_f16_to_f32" || fnSym.EndsWith("__lin_f16_to_f32")) &&
+				fnSym != fn.name && d >= 0 && args.Len() == 1 {
+			self.LoadVReg(fn, args[0], ARM64_X9, vregOffs)
+			self.assem.FmovGprToS(0, ARM64_X9)
+			self.assem.Emit32(0x1EE24000) // FCVT S0, H0 (ARMv8.0-A baseline)
+			self.StoreFpToVReg(fn, d, 0, true, vregOffs)
+			return true
+		}
+		if (fnSym == "__lin_f32_to_f16" || fnSym.EndsWith("__lin_f32_to_f16")) &&
+				fnSym != fn.name && d >= 0 && args.Len() == 1 {
+			let fa = self.LoadVRegToFp(fn, args[0], 0, true, vregOffs)
+			if fa != 0 {
+				self.assem.FmovS(0, fa)
+			}
+			self.assem.Emit32(0x1E23C000) // FCVT H0, S0 (ARMv8.0-A baseline)
+			self.assem.FmovSToGpr(ARM64_X9, 0)
+			self.assem.Emit32(0x53003D29) // UXTH W9, W9
+			self.StoreVReg(fn, d, ARM64_X9, vregOffs)
+			return true
+		}
+		if (fnSym == "__lin_f64_to_f16" || fnSym.EndsWith("__lin_f64_to_f16")) &&
+				fnSym != fn.name && d >= 0 && args.Len() == 1 {
+			let fa = self.LoadVRegToFp(fn, args[0], 0, false, vregOffs)
+			if fa != 0 {
+				self.assem.FmovD(0, fa)
+			}
+			self.assem.Emit32(0x1E63C000) // FCVT H0, D0 (ARMv8.0-A baseline, single-rounded)
+			self.assem.FmovSToGpr(ARM64_X9, 0)
+			self.assem.Emit32(0x53003D29) // UXTH W9, W9
+			self.StoreVReg(fn, d, ARM64_X9, vregOffs)
+			return true
+		}
+		if (natcore.BackendMatchFnTail(fnSym, fn.name, "__LinFloor64Raw") ||
+				natcore.BackendMatchFnTail(fnSym, fn.name, "__LinCeil64Raw") ||
+				natcore.BackendMatchFnTail(fnSym, fn.name, "__LinTrunc64Raw")) &&
+				d >= 0 && args.Len() == 1 {
+			let fa = self.LoadVRegToFp(fn, args[0], 0, false, vregOffs)
+			if fa != 0 {
+				self.assem.Emit32(0x1E604000 | ((fa & 31) << 5))
+			}
+			let opc = if fnSym.Contains("Floor") {
+				0x1E654000
+			} else if fnSym.Contains("Ceil") {
+				0x1E64C000
+			} else {
+				0x1E65C000
+			}
+			self.assem.Emit32(opc) // FRINTM / FRINTP / FRINTZ D0, D0
+			self.StoreFpToVReg(fn, d, 0, false, vregOffs)
+			return true
+		}
+		if (natcore.BackendMatchFnTail(fnSym, fn.name, "__LinCrc32cU8Raw") ||
+				natcore.BackendMatchFnTail(fnSym, fn.name, "__LinCrc32cU64Raw")) &&
+				d >= 0 && args.Len() == 2 {
+			self.LoadVReg(fn, args[0], ARM64_X9, vregOffs)
+			self.LoadVReg(fn, args[1], ARM64_X10, vregOffs)
+			// CRC32CB W9, W9, W10 (0x1ACA5129) / CRC32CX W9, W9, X10 (0x9ACA5D29)
+			self.assem.Emit32(if fnSym.Contains("U64") {
+				0x9ACA5D29
+			} else {
+				0x1ACA5129
+			})
+			self.StoreVReg(fn, d, ARM64_X9, vregOffs)
+			return true
+		}
+		if natcore.BackendMatchFnTail(fnSym, fn.name, "__LinClmul64Raw") && d < 0 && args.Len() == 4 {
+			self.LoadVReg(fn, args[0], ARM64_X9, vregOffs)
+			self.LoadVReg(fn, args[1], ARM64_X10, vregOffs)
+			self.LoadVReg(fn, args[2], ARM64_X11, vregOffs)
+			self.LoadVReg(fn, args[3], ARM64_X12, vregOffs)
+			self.assem.Emit32(0x9E670120) // FMOV D0, X9
+			self.assem.Emit32(0x9E670141) // FMOV D1, X10
+			self.assem.Emit32(0x0EE1E000) // PMULL V0.1Q, V0.1D, V1.1D
+			self.assem.Emit32(0x4E083C00) // UMOV X0, V0.D[0]
+			self.assem.Emit32(0x4E183C01) // UMOV X1, V0.D[1]
+			self.assem.Str64(ARM64_X0, ARM64_X11)
+			self.assem.Str64(ARM64_X1, ARM64_X12)
+			return true
+		}
+		if (natcore.BackendMatchFnTail(fnSym, fn.name, "__LinAesEncRaw") ||
+				natcore.BackendMatchFnTail(fnSym, fn.name, "__LinAesEncLastRaw") ||
+				natcore.BackendMatchFnTail(fnSym, fn.name, "__LinAesDecRaw") ||
+				natcore.BackendMatchFnTail(fnSym, fn.name, "__LinAesDecLastRaw")) &&
+				d < 0 && args.Len() == 3 {
+			self.LoadVReg(fn, args[0], ARM64_X9, vregOffs)
+			self.LoadVReg(fn, args[1], ARM64_X10, vregOffs)
+			self.LoadVReg(fn, args[2], ARM64_X11, vregOffs)
+			self.assem.LdrQ(0, ARM64_X9)
+			self.assem.LdrQ(1, ARM64_X10)
+			self.assem.Emit32(0x6E221C42) // EOR V2.16B, V2.16B, V2.16B (zero key for AESE/AESD)
+			if fnSym.Contains("Enc") {
+				self.assem.Emit32(0x4E284840) // AESE V0.16B, V2.16B (SubBytes+ShiftRows)
+				if !fnSym.Contains("Last") {
+					self.assem.Emit32(0x4E286800) // AESMC V0.16B, V0.16B (MixColumns)
+				}
+			} else {
+				self.assem.Emit32(0x4E285840) // AESD V0.16B, V2.16B (InvSubBytes+InvShiftRows)
+				if !fnSym.Contains("Last") {
+					self.assem.Emit32(0x4E287800) // AESIMC V0.16B, V0.16B (InvMixColumns)
+				}
+			}
+			self.assem.Emit32(0x6E211C00) // EOR V0.16B, V0.16B, V1.16B (^ roundKey)
+			self.assem.StrQ(0, ARM64_X11)
+			return true
+		}
+		if natcore.BackendMatchFnTail(fnSym, fn.name, "__LinAesImcRaw") && d < 0 && args.Len() == 2 {
+			self.LoadVReg(fn, args[0], ARM64_X9, vregOffs)
+			self.LoadVReg(fn, args[1], ARM64_X10, vregOffs)
+			self.assem.LdrQ(0, ARM64_X9)
+			self.assem.Emit32(0x4E287800) // AESIMC V0.16B, V0.16B
+			self.assem.StrQ(0, ARM64_X10)
+			return true
+		}
+		if natcore.BackendMatchFnTail(fnSym, fn.name, "__LinSha256Msg1Raw") && d < 0 && args.Len() == 3 {
+			self.LoadVReg(fn, args[0], ARM64_X9, vregOffs)
+			self.LoadVReg(fn, args[1], ARM64_X10, vregOffs)
+			self.LoadVReg(fn, args[2], ARM64_X11, vregOffs)
+			self.assem.LdrQ(0, ARM64_X9)
+			self.assem.LdrQ(1, ARM64_X10)
+			self.assem.Emit32(0x5E282820) // SHA256SU0 V0.4S, V1.4S
+			self.assem.StrQ(0, ARM64_X11)
+			return true
+		}
+		if (natcore.BackendMatchFnTail(fnSym, fn.name, "__LinSha256HRaw") ||
+				natcore.BackendMatchFnTail(fnSym, fn.name, "__LinSha256H2Raw") ||
+				natcore.BackendMatchFnTail(fnSym, fn.name, "__LinSha256Su1Raw")) &&
+				d < 0 && args.Len() == 4 {
+			self.LoadVReg(fn, args[0], ARM64_X9, vregOffs)
+			self.LoadVReg(fn, args[1], ARM64_X10, vregOffs)
+			self.LoadVReg(fn, args[2], ARM64_X11, vregOffs)
+			self.LoadVReg(fn, args[3], ARM64_X12, vregOffs)
+			self.assem.LdrQ(0, ARM64_X9)
+			self.assem.LdrQ(1, ARM64_X10)
+			self.assem.LdrQ(2, ARM64_X11)
+			let opc = if fnSym.Contains("H2Raw") {
+				0x5E025020
+			} else if fnSym.Contains("Su1Raw") {
+				0x5E026020
+			} else {
+				0x5E024020
+			}
+			// SHA256H / SHA256H2 / SHA256SU1 Q0/V0, Q1/V1, V2.4S
+			self.assem.Emit32(opc)
+			self.assem.StrQ(0, ARM64_X12)
+			return true
+		}
+		if natcore.BackendMatchFnTail(fnSym, fn.name, "__LinSha256BlocksArm64Raw") && d < 0 && args.Len() == 3 {
+			self.LoadVReg(fn, args[0], ARM64_X0, vregOffs)
+			self.LoadVReg(fn, args[1], ARM64_X1, vregOffs)
+			self.LoadVReg(fn, args[2], ARM64_X2, vregOffs)
+			self.assem.BlSym("lin_cpu_sha256_blocks_arm64")
+			return true
+		}
+		if natcore.BackendMatchFnTail(fnSym, fn.name, "__LinAesCtrBlocksArm64Raw") && d < 0 && args.Len() == 6 {
+			self.LoadVReg(fn, args[0], ARM64_X0, vregOffs)
+			self.LoadVReg(fn, args[1], ARM64_X1, vregOffs)
+			self.LoadVReg(fn, args[2], ARM64_X2, vregOffs)
+			self.LoadVReg(fn, args[3], ARM64_X3, vregOffs)
+			self.LoadVReg(fn, args[4], ARM64_X4, vregOffs)
+			self.LoadVReg(fn, args[5], ARM64_X5, vregOffs)
+			self.assem.BlSym("lin_cpu_aes_ctr_blocks_arm64")
+			return true
+		}
+		if natcore.BackendMatchFnTail(fnSym, fn.name, "__LinGhashBlocksArm64Raw") && d < 0 && args.Len() == 6 {
+			self.LoadVReg(fn, args[0], ARM64_X0, vregOffs)
+			self.LoadVReg(fn, args[1], ARM64_X1, vregOffs)
+			self.LoadVReg(fn, args[2], ARM64_X2, vregOffs)
+			self.LoadVReg(fn, args[3], ARM64_X3, vregOffs)
+			self.LoadVReg(fn, args[4], ARM64_X4, vregOffs)
+			self.LoadVReg(fn, args[5], ARM64_X5, vregOffs)
+			self.assem.BlSym("lin_cpu_ghash_blocks_arm64")
+			return true
+		}
+		false
+	}
+
+	/// Returns true for inline ARM64 hardware intrinsics that never call out (`BL`), never trigger GC,
+	/// and never clobber callee-saved GPRs (`X19..X28`), FP (`D8..D15`), or SIMD regs (`Q3..Q7`, `Q16..Q31`).
+	fun IsArm64LeafHwIntrinsicCall(self, fnSym: String, curFnName: String, d: I64, args: List[I64]) -> Bool {
+		let nArgs = args.Len()
+		if d >= 0 {
+			if nArgs == 0 {
+				return natcore.BackendMatchFnTail(fnSym, curFnName, "__LinStaticCpuMaskRaw") ||
+					natcore.BackendMatchFnTail(fnSym, curFnName, "__LinCycleCounterRaw")
+			}
+			if nArgs == 1 {
+				return natcore.BackendMatchFnTail(fnSym, curFnName, "__LinRndr64Raw") ||
+					natcore.BackendMatchFnTail(fnSym, curFnName, "__LinPopcnt64Raw") ||
+					natcore.BackendMatchFnTail(fnSym, curFnName, "__LinRtPopcnt64Raw") ||
+					natcore.BackendMatchFnTail(fnSym, curFnName, "__LinPopcnt32Raw") ||
+					natcore.BackendMatchFnTail(fnSym, curFnName, "__LinLzcnt64Raw") ||
+					natcore.BackendMatchFnTail(fnSym, curFnName, "__LinLzcnt32Raw") ||
+					natcore.BackendMatchFnTail(fnSym, curFnName, "__LinTzcnt64Raw") ||
+					natcore.BackendMatchFnTail(fnSym, curFnName, "__LinRtTzcnt64Raw") ||
+					natcore.BackendMatchFnTail(fnSym, curFnName, "__LinTzcnt32Raw") ||
+					natcore.BackendMatchFnTail(fnSym, curFnName, "__LinBswap64Raw") ||
+					natcore.BackendMatchFnTail(fnSym, curFnName, "__LinBswap32Raw") ||
+					((fnSym == "__lin_f16_to_f32" || fnSym.EndsWith("__lin_f16_to_f32") ||
+					fnSym == "__lin_f32_to_f16" || fnSym.EndsWith("__lin_f32_to_f16") ||
+					fnSym == "__lin_f64_to_f16" || fnSym.EndsWith("__lin_f64_to_f16")) &&
+					fnSym != curFnName) ||
+					natcore.BackendMatchFnTail(fnSym, curFnName, "__LinFloor64Raw") ||
+					natcore.BackendMatchFnTail(fnSym, curFnName, "__LinCeil64Raw") ||
+					natcore.BackendMatchFnTail(fnSym, curFnName, "__LinTrunc64Raw")
+			}
+			if nArgs == 2 {
+				return ((fnSym == "__lin_u128_mul_hi" || fnSym.EndsWith("__lin_u128_mul_hi")) && fnSym != curFnName) ||
+					natcore.BackendMatchFnTail(fnSym, curFnName, "__LinRotl64Raw") ||
+					natcore.BackendMatchFnTail(fnSym, curFnName, "__LinRotr64Raw") ||
+					natcore.BackendMatchFnTail(fnSym, curFnName, "__LinRotl32Raw") ||
+					natcore.BackendMatchFnTail(fnSym, curFnName, "__LinRotr32Raw") ||
+					natcore.BackendMatchFnTail(fnSym, curFnName, "__LinCrc32cU8Raw") ||
+					natcore.BackendMatchFnTail(fnSym, curFnName, "__LinCrc32cU64Raw") ||
+					natcore.BackendMatchFnTail(fnSym, curFnName, "__LinRtAtomicTestAndSetBit64Raw")
+			}
+			if nArgs == 3 {
+				return natcore.BackendMatchFnTail(fnSym, curFnName, "__LinSelect64Raw") ||
+					natcore.BackendMatchFnTail(fnSym, curFnName, "__LinFma64Raw") ||
+					natcore.BackendMatchFnTail(fnSym, curFnName, "__LinFma32Raw")
+			}
+			return false
+		}
+		if nArgs == 2 {
+			return natcore.BackendMatchFnTail(fnSym, curFnName, "__LinAesImcRaw") ||
+				natcore.BackendMatchFnTail(fnSym, curFnName, "__LinRtZeroBlocks32Raw")
+		}
+		if nArgs == 3 {
+			return natcore.BackendMatchFnTail(fnSym, curFnName, "__LinAesEncRaw") ||
+				natcore.BackendMatchFnTail(fnSym, curFnName, "__LinAesEncLastRaw") ||
+				natcore.BackendMatchFnTail(fnSym, curFnName, "__LinAesDecRaw") ||
+				natcore.BackendMatchFnTail(fnSym, curFnName, "__LinAesDecLastRaw") ||
+				natcore.BackendMatchFnTail(fnSym, curFnName, "__LinSha256Msg1Raw")
+		}
+		if nArgs == 4 {
+			return natcore.BackendMatchFnTail(fnSym, curFnName, "__LinClmul64Raw") ||
+				natcore.BackendMatchFnTail(fnSym, curFnName, "__LinSha256HRaw") ||
+				natcore.BackendMatchFnTail(fnSym, curFnName, "__LinSha256H2Raw") ||
+				natcore.BackendMatchFnTail(fnSym, curFnName, "__LinSha256Su1Raw")
+		}
+		false
+	}
+
+	/// Emits single-instruction ARM64 rotate (`EXTR`/`ROR` immediate or `RORV` register) for 32-bit or 64-bit values.
+	fun EmitArm64Rotate(
+		var self,
+		fn: ^ir.IrFunc,
+		d: I64,
+		srcV: I64,
+		amtV: I64,
+		isLeft: Bool,
+		is32: Bool,
+		vregOffs: List[I64],
+	) {
+		let lReg = self.LoadVRegToGpr(fn, srcV, ARM64_X9, vregOffs)
+		let dReg = self.DestGprOrScratch(d, ARM64_X9)
+		if amtV >= 0 && amtV < self.curConstIntHas.Len() && self.curConstIntHas[amtV] {
+			let w = if is32 { 32 } else { 64 }
+			let rawK = self.curConstIntVal[amtV] & w - 1
+			let rotrK = if rawK == 0 {
+				0
+			} else if isLeft {
+				w - rawK
+			} else {
+				rawK
+			}
+			if rotrK == 0 {
+				if is32 {
+					self.assem.MovReg32(dReg, lReg)
+				} else if dReg != lReg {
+					self.assem.MovReg(dReg, lReg)
+				}
+			} else if is32 {
+				self.assem.Extr32(dReg, lReg, lReg, rotrK)
+			} else {
+				self.assem.Extr64(dReg, lReg, lReg, rotrK)
+			}
+			if dReg == ARM64_X9 {
+				self.StoreVReg(fn, d, dReg, vregOffs)
+			}
+			return
+		}
+		let rReg = self.LoadVRegToGpr(fn, amtV, ARM64_X10, vregOffs)
+		if isLeft {
+			if is32 {
+				self.assem.NegReg32(ARM64_X10, rReg)
+				self.assem.Rorv32(dReg, lReg, ARM64_X10)
+			} else {
+				self.assem.NegReg(ARM64_X10, rReg)
+				self.assem.Rorv64(dReg, lReg, ARM64_X10)
+			}
+		} else {
+			if is32 {
+				self.assem.Rorv32(dReg, lReg, rReg)
+			} else {
+				self.assem.Rorv64(dReg, lReg, rReg)
+			}
+		}
+		if dReg == ARM64_X9 {
+			self.StoreVReg(fn, d, dReg, vregOffs)
+		}
+	}
+
+	fun EmitArm64ScalarFmadd(
+		var self,
+		fn: ^ir.IrFunc,
+		isF32: Bool,
+		d: I64,
+		a0: I64,
+		a1: I64,
+		a2: I64,
+		vregOffs: List[I64],
+	) {
+		let fa = self.LoadVRegToFp(fn, a0, 0, isF32, vregOffs)
+		let fb = self.LoadVRegToFp(fn, a1, 1, isF32, vregOffs)
+		let fc = self.LoadVRegToFp(fn, a2, 2, isF32, vregOffs)
+		let fd = if d >= 0 && d < self.curVRegFpRegs.Len() && self.curVRegFpRegs[d] >= 0 {
+			self.curVRegFpRegs[d]
+		} else {
+			-1
+		}
+		let td = if fd >= 0 { fd } else { 0 }
+		if isF32 {
+			self.assem.FmaddS(td, fa, fb, fc)
+		} else {
+			self.assem.FmaddD(td, fa, fb, fc)
+		}
+		if fd < 0 {
+			self.StoreFpToVReg(fn, d, td, isF32, vregOffs)
+		}
+	}
+
+	fun EmitArm64ScalarFmsub(
+		var self,
+		fn: ^ir.IrFunc,
+		isF32: Bool,
+		d: I64,
+		a0: I64,
+		a1: I64,
+		a2: I64,
+		vregOffs: List[I64],
+	) {
+		let fa = self.LoadVRegToFp(fn, a0, 0, isF32, vregOffs)
+		let fb = self.LoadVRegToFp(fn, a1, 1, isF32, vregOffs)
+		let fc = self.LoadVRegToFp(fn, a2, 2, isF32, vregOffs)
+		let fd = if d >= 0 && d < self.curVRegFpRegs.Len() && self.curVRegFpRegs[d] >= 0 {
+			self.curVRegFpRegs[d]
+		} else {
+			-1
+		}
+		let td = if fd >= 0 { fd } else { 0 }
+		if isF32 {
+			self.assem.FmsubS(td, fa, fb, fc)
+		} else {
+			self.assem.FmsubD(td, fa, fb, fc)
+		}
+		if fd < 0 {
+			self.StoreFpToVReg(fn, d, td, isF32, vregOffs)
+		}
+	}
+
+	fun EmitArm64IntMaddMsub(
+		var self,
+		fn: ^ir.IrFunc,
+		d: I64,
+		a: I64,
+		b: I64,
+		c: I64,
+		isSub: Bool,
+		k: ir.IrValKind,
+		vregOffs: List[I64],
+	) {
+		let rn = self.LoadVRegToGpr(fn, a, ARM64_X9, vregOffs)
+		let rm = self.LoadVRegToGpr(fn, b, ARM64_X10, vregOffs)
+		let ra = self.LoadVRegToGpr(fn, c, ARM64_X11, vregOffs)
+		let rd = self.DestGprOrScratch(d, ARM64_X9)
+		let isU32 = match k {
+			.U32 => true
+			_ => false
+		}
+		if isU32 {
+			if isSub {
+				self.assem.MsubReg32(rd, rn, rm, ra)
+			} else {
+				self.assem.MaddReg32(rd, rn, rm, ra)
+			}
+		} else {
+			if isSub {
+				self.assem.MsubReg(rd, rn, rm, ra)
+			} else {
+				self.assem.MaddReg(rd, rn, rm, ra)
+			}
+			if ir.IrKindScalarSize(k) < 8 {
+				self.Arm64NormalizeNarrowGpr(rd, k)
+			}
+		}
+		if rd == ARM64_X9 {
+			self.StoreVReg(fn, d, rd, vregOffs)
+		}
+	}
+
+	fun TryEmitArm64ShiftedBinOp(
+		var self,
+		fn: ^ir.IrFunc,
+		ad: I64,
+		aop: String,
+		baseV: I64,
+		shiftedSrcV: I64,
+		shiftOp: String,
+		shVal: I64,
+		shiftKind: ir.IrValKind,
+		vregOffs: List[I64],
+	) -> Bool {
+		if shVal <= 0 || shVal >= 64 {
+			return false
+		}
+		let shiftCode = if shiftOp == "<<" {
+			ARM64_SHIFT_LSL
+		} else if Arm64IsUnsigned(shiftKind) {
+			ARM64_SHIFT_LSR
+		} else {
+			ARM64_SHIFT_ASR
+		}
+		let bReg = self.LoadVRegToGpr(fn, baseV, ARM64_X9, vregOffs)
+		let xReg = self.LoadVRegToGpr(fn, shiftedSrcV, ARM64_X10, vregOffs)
+		let dReg = self.DestGprOrScratch(ad, ARM64_X9)
+		if aop == "+" {
+			self.assem.AddRegShift(dReg, bReg, xReg, shiftCode, shVal)
+		} else if aop == "-" {
+			self.assem.SubRegShift(dReg, bReg, xReg, shiftCode, shVal)
+		} else if aop == "&" {
+			self.assem.AndRegShift(dReg, bReg, xReg, shiftCode, shVal)
+		} else if aop == "|" {
+			self.assem.OrrRegShift(dReg, bReg, xReg, shiftCode, shVal)
+		} else if aop == "^" {
+			self.assem.EorRegShift(dReg, bReg, xReg, shiftCode, shVal)
+		} else {
+			return false
+		}
+		if dReg == ARM64_X9 {
+			self.StoreVReg(fn, ad, dReg, vregOffs)
+		}
+		true
+	}
+
+	fun TryRewriteInstDestForMove(self, inst: ir.IrInst, oldD: I64, newD: I64) -> ?ir.IrInst {
+		match inst {
+			.ConstInt(d, v, k) => if d == oldD {
+				.Some(ir.IrInst.ConstInt(newD, v, k))
+			} else {
+				.None
+			}
+			.ConstBool(d, b) => if d == oldD {
+				.Some(ir.IrInst.ConstBool(newD, b))
+			} else {
+				.None
+			}
+			.ConstNull(d, k) => if d == oldD {
+				.Some(ir.IrInst.ConstNull(newD, k))
+			} else {
+				.None
+			}
+			.SlotAddr(d, sid) => if d == oldD {
+				.Some(ir.IrInst.SlotAddr(newD, sid))
+			} else {
+				.None
+			}
+			.FieldAddr(d, b, off) => if d == oldD {
+				.Some(ir.IrInst.FieldAddr(newD, b, off))
+			} else {
+				.None
+			}
+			.IndexAddr(d, b, ix, st) => if d == oldD {
+				.Some(ir.IrInst.IndexAddr(newD, b, ix, st))
+			} else {
+				.None
+			}
+			.Load(d, a, off, k, sz) => if d == oldD {
+				.Some(ir.IrInst.Load(newD, a, off, k, sz))
+			} else {
+				.None
+			}
+			.GcLoad(d, a, off, k, sz) => if d == oldD {
+				.Some(ir.IrInst.GcLoad(newD, a, off, k, sz))
+			} else {
+				.None
+			}
+			.RawLoad(d, a, off, k, sz) => if d == oldD {
+				.Some(ir.IrInst.RawLoad(newD, a, off, k, sz))
+			} else {
+				.None
+			}
+			.BinOp(d, op, l, r, k) => if d == oldD {
+				.Some(ir.IrInst.BinOp(newD, op, l, r, k))
+			} else {
+				.None
+			}
+			.UnaryOp(d, op, s, k) => if d == oldD {
+				.Some(ir.IrInst.UnaryOp(newD, op, s, k))
+			} else {
+				.None
+			}
+			.Cmp(d, op, l, r, k) => if d == oldD {
+				.Some(ir.IrInst.Cmp(newD, op, l, r, k))
+			} else {
+				.None
+			}
+			.Cast(d, s, fk, tk) => if d == oldD {
+				.Some(ir.IrInst.Cast(newD, s, fk, tk))
+			} else {
+				.None
+			}
+			_ => .None
+		}
+	}
+}
