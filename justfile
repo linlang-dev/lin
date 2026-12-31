@@ -601,6 +601,7 @@ test-all: hygiene build
     & .\.lin\bin\lin.exe test --target js --no-cache tests core std; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
     if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) { Write-Output '(skip WSL: wsl.exe not found)'; exit 0 }; \
     $wslDir = (wsl.exe wslpath -a ((Get-Location).Path -replace '\\', '/')).Trim(); \
+    $wslMaxProcs = if ($env:LIN_MAXPROCS -and $env:LIN_MAXPROCS -match '^[1-9][0-9]*$') { "export LIN_MAXPROCS=$($env:LIN_MAXPROCS)" } else { '# LIN_MAXPROCS not set on host' }; \
     $shPath = Join-Path (Get-Location).Path '.lin\tmp\just_test_all_wsl.sh'; \
     $sh = @( \
         '#!/usr/bin/env bash', \
@@ -608,6 +609,7 @@ test-all: hygiene build
         'export PATH="$HOME/.local/bin:$PATH"', \
         'export LIN_VERIFY_IR="${LIN_VERIFY_IR:-1}"', \
         'export LIN_SLOW_TESTS="${LIN_SLOW_TESTS:-1}"', \
+        $wslMaxProcs, \
         ('cd "' + $wslDir + '"'), \
         'chmod +x .lin/bin/lin', \
         'run_pool() {', \
@@ -650,7 +652,13 @@ test-all: hygiene build
         '	return "$rc"', \
         '}', \
         'echo "=== [Tier 1c] WSL Linux x86_64 full test suite ==="', \
-        './.lin/bin/lin test --no-cache', \
+        't1c_args=(--no-cache)', \
+        'if [ -z "${LIN_MAXPROCS:-}" ] && [ -r /proc/meminfo ]; then', \
+        '	mem_kb=""', \
+        '	while read -r k v _; do if [ "$k" = "MemTotal:" ]; then mem_kb="$v"; break; fi; done < /proc/meminfo', \
+        '	if [ -n "$mem_kb" ] && [ "$mem_kb" -lt 12582912 ] 2>/dev/null; then t1c_args=(-j 2 --no-cache); fi', \
+        'fi', \
+        './.lin/bin/lin test "${t1c_args[@]}"', \
         'echo "=== [Tier 2b] WSL wasm32-wasi full test suite ==="', \
         './.lin/bin/lin test --target wasm32-wasi --no-cache tests core std', \
         'echo "=== [Tier 3] WSL QEMU cross-arch core E2E (parallel) ==="', \
@@ -680,7 +688,7 @@ test-all: hygiene build
         '	xs.AppendAll(xs)', \
         '	let s = (6.626e-34).ToString()', \
         '	let r = math.Sqrt(1e-300) * 1e150', \
-        '	Println("ok len=" + I64ToString(xs.Len()) + " f=" + s + " sq=" + r.ToString())', \
+        '	Println("ok len=" + xs.Len().ToString() + " f=" + s + " sq=" + r.ToString())', \
         '}', \
         'LIN_EOF', \
         'cat > .lin/tmp/static_smoke.lin <<"LIN_EOF"', \
@@ -817,7 +825,7 @@ test-all: hygiene build
     	xs.AppendAll(xs)
     	let s = (6.626e-34).ToString()
     	let r = math.Sqrt(1e-300) * 1e150
-    	Println("ok len=" + I64ToString(xs.Len()) + " f=" + s + " sq=" + r.ToString())
+    	Println("ok len=" + xs.Len().ToString() + " f=" + s + " sq=" + r.ToString())
     }
     LIN_EOF
     cat > .lin/tmp/static_smoke.lin <<'LIN_EOF'
