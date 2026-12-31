@@ -1,0 +1,2004 @@
+/// Eliminates provably-safe `lin_list_check_bounds(idx, len)` calls:
+/// 1) Constant bounds `0 <= constIdx < constLen` (fixed-size arrays),
+/// 2) Duplicate checks on identical or structurally-equivalent `(idx, len)` in the same block,
+/// 3) Loop-guarded induction variable BCE (`<`, `<=`, `i * i <= bound`, positive step `j += step`,
+///    descending `j >= 0`, lookahead `idx + k`, and affine `baseOff + idx`).
+fun EliminateRedundantBoundsChecks(fn: ^IrFunc) {
+	EliminateRedundantBoundsChecksWithLoops(fn, .None)
+}
+
+fun EliminateRedundantBoundsChecksWithLoops(fn: ^IrFunc, optLa: Option[IrLoopAnalysis]) {
+	let nBlks = fn.blocks.Len()
+	let nV = fn.vregs.Len()
+	if nBlks == 0 || nV == 0 {
+		return
+	}
+
+	var hasCheck = false
+	for blk in fn.blocks {
+		for inst in blk.insts {
+			match inst {
+				.CallDirect(d, sym, args, _, _) => {
+					if d < 0 && sym == "lin_list_check_bounds" && args.Len() == 2 {
+						hasCheck = true
+						break
+					}
+				}
+				_ => {}
+			}
+		}
+		if hasCheck {
+			break
+		}
+	}
+	if !hasCheck {
+		return
+	}
+
+	let optLoops = match optLa {
+		.Some(la) => {
+			if la.loops.Len() > 0 {
+				Option[IrLoopAnalysis].Some(la)
+			} else {
+				Option[IrLoopAnalysis].None
+			}
+		}
+		.None => {
+			if IrFuncHasBackEdge(fn) {
+				let la = IrAnalyzeFuncLoops(fn)
+				if la.loops.Len() > 0 {
+					Option[IrLoopAnalysis].Some(la)
+				} else {
+					Option[IrLoopAnalysis].None
+				}
+			} else {
+				Option[IrLoopAnalysis].None
+			}
+		}
+	}
+	let hasLoops = match optLoops {
+		.Some(_) => true
+		.None => false
+	}
+
+	let defCnt = IrNewI64List(nV, 0)
+	let constHas = IrNewBoolList(nV, false)
+	let constVal = IrNewI64List(nV, 0)
+	let lenOfList = IrNewI64List(nV, -1)
+	let lenOfSlot = IrNewI64List(nV, -1)
+	let binOpCode = IrNewI64List(nV, 0)
+	let binOpL = IrNewI64List(nV, -1)
+	let binOpR = IrNewI64List(nV, -1)
+	let moveSrc = IrNewI64List(nV, -1)
+
+	let defBlk: List[I64] = if hasLoops { IrNewI64List(nV, -1) } else { [] }
+	let defMinBlk: List[I64] = if hasLoops { IrNewI64List(nV, -1) } else { [] }
+	let defInNonZero: List[Bool] = if hasLoops {
+		IrNewBoolList(nV, false)
+	} else {
+		[]
+	}
+	let nonNeg: List[Bool] = if hasLoops {
+		IrNewBoolList(nV, false)
+	} else {
+		[]
+	}
+	let posVal: List[Bool] = if hasLoops {
+		IrNewBoolList(nV, false)
+	} else {
+		[]
+	}
+	let listKnownLen: List[I64] = if hasLoops { IrNewI64List(nV, -1) } else { [] }
+	let listLenMutated: List[Bool] = if hasLoops {
+		IrNewBoolList(nV, false)
+	} else {
+		[]
+	}
+	let listSetLenBlk: List[I64] = if hasLoops { IrNewI64List(nV, -1) } else { [] }
+	let isElemOrLocalAddr: List[Bool] = if hasLoops {
+		IrNewBoolList(nV, false)
+	} else {
+		[]
+	}
+	let nSlots = fn.slots.Len()
+	let slotKnownLen: List[I64] = if hasLoops {
+		IrNewI64List(nSlots, -1)
+	} else {
+		[]
+	}
+	let slotLenMutated: List[Bool] = if hasLoops {
+		IrNewBoolList(nSlots, false)
+	} else {
+		[]
+	}
+	let slotSetLenBlk: List[I64] = if hasLoops {
+		IrNewI64List(nSlots, -1)
+	} else {
+		[]
+	}
+	let blkHasMutCall: List[Bool] = if hasLoops {
+		IrNewBoolList(nBlks, false)
+	} else {
+		[]
+	}
+
+	let addrSlot: List[I64] = if nSlots > 0 { IrNewI64List(nV, -1) } else { [] }
+	let loadSlot: List[I64] = if nSlots > 0 { IrNewI64List(nV, -1) } else { [] }
+	var hasSlotAddr = false
+	var hasListLenOp = false
+	var si = 0
+	var bi = 0
+	for bi < nBlks {
+		for inst in fn.blocks[bi].insts {
+			let d = IrInstDefVReg(inst)
+			if d >= 0 && d < nV {
+				if hasLoops {
+					if defCnt[d] == 0 {
+						defMinBlk[d] = bi
+					}
+					defBlk[d] = bi
+					if bi != 0 {
+						defInNonZero[d] = true
+					}
+				}
+				defCnt[d] = defCnt[d] + 1
+			}
+			match inst {
+				.SlotAddr(sd, sid) => {
+					if sd >= 0 && sd < nV && sid >= 0 && sid < nSlots {
+						addrSlot[sd] = sid
+						hasSlotAddr = true
+						if hasLoops {
+							isElemOrLocalAddr[sd] = true
+						}
+					}
+				}
+				.FieldAddr(fd, _, _) => {
+					if hasLoops && fd >= 0 && fd < nV {
+						isElemOrLocalAddr[fd] = true
+					}
+				}
+				.IndexAddr(id, _, _, _) => {
+					if hasLoops && id >= 0 && id < nV {
+						isElemOrLocalAddr[id] = true
+					}
+				}
+				.GcLoad(_, _, off, _, lsz) => {
+					if off == 8 && lsz == 8 {
+						hasListLenOp = true
+					}
+				}
+				.CallDirect(_, sym, _, _, _) => {
+					if sym == "lin_list_len" || sym == "lin_list_set_len" {
+						hasListLenOp = true
+					}
+				}
+				_ => {}
+			}
+		}
+		bi += 1
+	}
+
+	if nSlots > 0 && hasSlotAddr && hasListLenOp {
+		let slotWritten = IrNewBoolList(nSlots, false)
+		let slotStoreCnt = IrNewI64List(nSlots, 0)
+		let slotMaxStoreBlk = IrNewI64List(nSlots, -1)
+		let slotStorePos0 = IrNewI64List(nSlots, -1)
+		si = 0
+		for si < nSlots {
+			let sl = fn.slots[si]
+			slotWritten[si] = sl.isVarParam || sl.isPinned
+			si += 1
+		}
+		bi = 0
+		for bi < nBlks {
+			var ii = 0
+			for inst in fn.blocks[bi].insts {
+				match inst {
+					.Load(_, a, off, _, _) => {
+						if !(a >= 0 && a < nV && addrSlot[a] >= 0 && off == 0 && defCnt[a] == 1) {
+							IrMarkSlotAddrsInInst(addrSlot, slotWritten, nV, inst, true)
+						}
+					}
+					.Store(a, off, sv, _, _) => {
+						if sv >= 0 && sv < nV && addrSlot[sv] >= 0 {
+							slotWritten[addrSlot[sv]] = true
+						}
+						if a >= 0 && a < nV && addrSlot[a] >= 0 && off == 0 && defCnt[a] == 1 {
+							let sid = addrSlot[a]
+							slotStoreCnt[sid] = slotStoreCnt[sid] + 1
+							if bi > slotMaxStoreBlk[sid] {
+								slotMaxStoreBlk[sid] = bi
+							}
+							if bi == 0 && slotStorePos0[sid] < 0 {
+								slotStorePos0[sid] = ii
+							}
+						} else {
+							IrMarkSlotAddrsInInst(addrSlot, slotWritten, nV, inst, true)
+						}
+					}
+					_ => {
+						IrMarkSlotAddrsInInst(addrSlot, slotWritten, nV, inst, true)
+					}
+				}
+				ii += 1
+			}
+			IrMarkSlotAddrsInTerm(addrSlot, slotWritten, nV, fn.blocks[bi].term, true)
+			bi += 1
+		}
+		let slotReadOnly = IrNewBoolList(nSlots, false)
+		var anyReadOnlySlot = false
+		si = 0
+		for si < nSlots {
+			if !slotWritten[si] && (slotStoreCnt[si] == 0 || (slotStoreCnt[si] == 1 && slotMaxStoreBlk[si] == 0)) {
+				slotReadOnly[si] = true
+				anyReadOnlySlot = true
+			}
+			si += 1
+		}
+		if anyReadOnlySlot {
+			bi = 0
+			for bi < nBlks {
+				var ii = 0
+				for inst in fn.blocks[bi].insts {
+					match inst {
+						.Load(d, a, off, _, _) => {
+							if d >= 0 && d < nV && defCnt[d] == 1 && off == 0 && a >= 0 &&
+									a < nV && addrSlot[a] >= 0 {
+								let sid = addrSlot[a]
+								if slotReadOnly[sid] &&
+										(bi > 0 || slotStoreCnt[sid] == 0 || ii > slotStorePos0[sid]) {
+									loadSlot[d] = sid
+								}
+							}
+						}
+						_ => {}
+					}
+					ii += 1
+				}
+				bi += 1
+			}
+		}
+	}
+
+	// Compact propagation lists for propagateNonNeg() (avoids re-scanning all fn.blocks per fixpoint/loop!)
+	// nnKind: 0=Move, 1="+", 2="*", 3="&", 4=">>"|"/"|"%", 5=promoted-zero-init Move (nonNeg only), 6=promoted-zero-init "*" (nonNeg only)
+	let nnKind: List[I64] = []
+	let nnDst: List[I64] = []
+	let nnL: List[I64] = []
+	let nnR: List[I64] = []
+	let b0ZeroDef: List[Bool] = if hasLoops {
+		IrNewBoolList(nV, false)
+	} else {
+		[]
+	}
+	let promDefBlk: List[I64] = if hasLoops { IrNewI64List(nV, -1) } else { [] }
+	let promMoveSrc: List[I64] = if hasLoops { IrNewI64List(nV, -1) } else { [] }
+	let promMulL: List[I64] = if hasLoops { IrNewI64List(nV, -1) } else { [] }
+	let promMulR: List[I64] = if hasLoops { IrNewI64List(nV, -1) } else { [] }
+
+	let blkSetLenLists: List[I64] = []
+	let blkSetLenSlots: List[I64] = []
+	bi = 0
+	for bi < nBlks {
+		if hasLoops {
+			blkSetLenLists.Clear()
+			blkSetLenSlots.Clear()
+		}
+		for inst in fn.blocks[bi].insts {
+			match inst {
+				.ConstInt(d, v, k) => {
+					if d >= 0 && d < nV && defCnt[d] == 1 {
+						constHas[d] = true
+						constVal[d] = v
+						if hasLoops {
+							if v >= 0 {
+								nonNeg[d] = true
+							}
+							if v >= 1 {
+								posVal[d] = true
+							}
+						}
+					} else if hasLoops && bi == 0 && d >= 0 && d < nV && defCnt[d] == 2 && v == 0 && IrKindCode(k) == 4 {
+						b0ZeroDef[d] = true
+					}
+				}
+				.GcLoad(d, base, off, lk, lsz) => {
+					if d >= 0 && d < nV && defCnt[d] == 1 && off == 8 && lsz == 8 &&
+							IrKindCode(lk) == 4 && base >= 0 && base < nV && defCnt[base] == 1 {
+						if hasLoops {
+							nonNeg[d] = true
+						}
+						lenOfList[d] = base
+						if nSlots > 0 && loadSlot[base] >= 0 {
+							lenOfSlot[d] = loadSlot[base]
+						}
+					}
+				}
+				.BinOp(d, op, l, r, k) => {
+					if d >= 0 && d < nV && defCnt[d] == 1 && IrKindCode(k) == 4 && l >= 0 &&
+							l < nV && r >= 0 && r < nV {
+						binOpCode[d] = IrStrOpCode(op)
+						binOpL[d] = l
+						binOpR[d] = r
+						if hasLoops {
+							var nk = -1
+							if op == "+" {
+								nk = 1
+							} else if op == "*" {
+								nk = 2
+							} else if op == "&" {
+								nk = 3
+							} else if op == ">>" || op == "/" || op == "%" {
+								nk = 4
+							}
+							if nk >= 0 {
+								nnKind.Push(nk)
+								nnDst.Push(d)
+								nnL.Push(l)
+								nnR.Push(r)
+							}
+						}
+					} else if hasLoops && bi > 0 && d >= 0 && d < nV && defCnt[d] == 2 &&
+							b0ZeroDef[d] && op == "*" && IrKindCode(k) == 4 && l >= 0 && l < nV &&
+							r >= 0 && r < nV {
+						promDefBlk[d] = bi
+						promMulL[d] = l
+						promMulR[d] = r
+					}
+				}
+				.Move(d, s, _, _) => {
+					if d >= 0 && d < nV && defCnt[d] == 1 && s >= 0 && s < nV {
+						moveSrc[d] = s
+						if hasLoops {
+							nnKind.Push(0)
+							nnDst.Push(d)
+							nnL.Push(s)
+							nnR.Push(-1)
+						}
+					} else if hasLoops && bi > 0 && d >= 0 && d < nV && defCnt[d] == 2 && b0ZeroDef[d] && s >= 0 && s < nV {
+						promDefBlk[d] = bi
+						promMoveSrc[d] = s
+						nnKind.Push(5)
+						nnDst.Push(d)
+						nnL.Push(s)
+						nnR.Push(-1)
+					}
+				}
+				.Cast(d, _, fromK, toK) => {
+					if hasLoops && d >= 0 && d < nV && defCnt[d] == 1 && IrKindCode(toK) == 4 {
+						match fromK {
+							.Bool | .U8 | .U16 | .U32 => {
+								nonNeg[d] = true
+							}
+							_ => {}
+						}
+					}
+				}
+				.CallDirect(d, sym, args, _, _) => {
+					if d >= 0 && d < nV &&
+							(defCnt[d] == 1 || (hasLoops && !defInNonZero[d])) &&
+							(sym == "lin_list_len" || sym == "lin_str_len") && args.Len() == 1 {
+						if hasLoops {
+							nonNeg[d] = true
+						}
+						if sym == "lin_list_len" {
+							let base = args[0]
+							if base >= 0 && base < nV && defCnt[base] == 1 {
+								lenOfList[d] = base
+								if nSlots > 0 && loadSlot[base] >= 0 {
+									lenOfSlot[d] = loadSlot[base]
+								}
+							}
+						}
+					} else if hasLoops && sym == "lin_list_set_len" && args.Len() == 2 {
+						let base = args[0]
+						let newL = args[1]
+						if base >= 0 && base < nV && newL >= 0 && newL < nV {
+							if defCnt[base] == 1 {
+								if listSetLenBlk[base] < 0 {
+									listSetLenBlk[base] = bi
+									listKnownLen[base] = newL
+									blkSetLenLists.Push(base)
+								} else {
+									listLenMutated[base] = true
+								}
+							}
+							let bSid = if nSlots > 0 { loadSlot[base] } else { -1 }
+							if bSid >= 0 {
+								if slotSetLenBlk[bSid] < 0 {
+									slotSetLenBlk[bSid] = bi
+									slotKnownLen[bSid] = newL
+									blkSetLenSlots.Push(bSid)
+								} else {
+									slotLenMutated[bSid] = true
+								}
+							}
+						}
+					} else if hasLoops && !IrIsReadOnlyCallSym(sym) &&
+							!sym.StartsWith("lin_list_new") &&
+							!sym.StartsWith("lin_list_with_capacity") && sym != "lin_list_cap" {
+						// Same-block mutating call after lin_list_set_len invalidates SetLen;
+						// cross-block reachability to loop hdr is checked per-loop in isSetLenValidBeforeLoop.
+						blkHasMutCall[bi] = true
+						if blkSetLenLists.Len() > 0 {
+							for mi in blkSetLenLists {
+								listLenMutated[mi] = true
+							}
+							blkSetLenLists.Clear()
+						}
+						if blkSetLenSlots.Len() > 0 {
+							for msi in blkSetLenSlots {
+								slotLenMutated[msi] = true
+							}
+							blkSetLenSlots.Clear()
+						}
+					}
+				}
+				.CallIndirect(_, _, _, _, _, _) | .CallDyn(_, _, _, _, _, _) |
+					.CallExtern(_, _, _, _, _, _, _, _) | .RecoverCall(_, _, _, _, _) => {
+					if hasLoops {
+						blkHasMutCall[bi] = true
+						if blkSetLenLists.Len() > 0 {
+							for mi in blkSetLenLists {
+								listLenMutated[mi] = true
+							}
+							blkSetLenLists.Clear()
+						}
+						if blkSetLenSlots.Len() > 0 {
+							for msi in blkSetLenSlots {
+								slotLenMutated[msi] = true
+							}
+							blkSetLenSlots.Clear()
+						}
+					}
+				}
+				_ => {}
+			}
+		}
+		bi += 1
+	}
+
+	let propagateNonNeg = () => {
+		let nItems = nnKind.Len()
+		if nItems == 0 {
+			return
+		}
+		var changed = true
+		for changed {
+			changed = false
+			var idx = 0
+			for idx < nItems {
+				let k = nnKind[idx]
+				let d = nnDst[idx]
+				let l = nnL[idx]
+				if k == 0 {
+					if nonNeg[l] && !nonNeg[d] {
+						nonNeg[d] = true
+						changed = true
+					}
+					if posVal[l] && !posVal[d] {
+						posVal[d] = true
+						changed = true
+					}
+				} else if k == 5 {
+					if nonNeg[l] && !nonNeg[d] {
+						nonNeg[d] = true
+						changed = true
+					}
+				} else {
+					let r = nnR[idx]
+					var nn = false
+					var pv = false
+					if k == 1 {
+						if nonNeg[l] && nonNeg[r] {
+							nn = true
+							if posVal[l] || posVal[r] {
+								pv = true
+							}
+						}
+					} else if k == 2 {
+						if nonNeg[l] && nonNeg[r] {
+							nn = true
+							if posVal[l] && posVal[r] {
+								pv = true
+							}
+						}
+					} else if k == 3 {
+						if nonNeg[l] || nonNeg[r] {
+							nn = true
+						}
+					} else if nonNeg[l] && nonNeg[r] {
+						nn = true
+					}
+					if nn && !nonNeg[d] {
+						nonNeg[d] = true
+						changed = true
+					}
+					if pv && !posVal[d] {
+						posVal[d] = true
+						changed = true
+					}
+				}
+				idx += 1
+			}
+		}
+	}
+	if hasLoops {
+		propagateNonNeg()
+	}
+
+	let unwrapMove = (v0: I64) => {
+		var v = v0
+		var steps = 0
+		for v >= 0 && v < nV && moveSrc[v] >= 0 && steps < 8 {
+			v = moveSrc[v]
+			steps += 1
+		}
+		v
+	}
+
+	let sameExpr = (a0: I64, b0: I64) => {
+		let a = unwrapMove(a0)
+		let b = unwrapMove(b0)
+		if a == b {
+			return true
+		}
+		if a < 0 || a >= nV || b < 0 || b >= nV {
+			return false
+		}
+		if constHas[a] && constHas[b] && constVal[a] == constVal[b] {
+			return true
+		}
+		if binOpCode[a] != 0 && binOpCode[a] == binOpCode[b] {
+			let la = unwrapMove(binOpL[a])
+			let ra = unwrapMove(binOpR[a])
+			let lb = unwrapMove(binOpL[b])
+			let rb = unwrapMove(binOpR[b])
+			if la == lb && ra == rb {
+				return true
+			}
+			if (binOpCode[a] == 1 || binOpCode[a] == 3) && la == rb && ra == lb {
+				return true
+			}
+		}
+		false
+	}
+
+	let sameLenSource = (a0: I64, b0: I64) => {
+		let a = unwrapMove(a0)
+		let b = unwrapMove(b0)
+		if a == b {
+			return true
+		}
+		if a < 0 || a >= nV || b < 0 || b >= nV {
+			return false
+		}
+		if lenOfList[a] >= 0 && lenOfList[a] == lenOfList[b] {
+			return true
+		}
+		if lenOfSlot[a] >= 0 && lenOfSlot[a] == lenOfSlot[b] {
+			return true
+		}
+		false
+	}
+
+	var anyRemoved = false
+	var remainingChecks = 0
+
+	// Pass A: constant bounds + same-block duplicate checks (including CSE-equivalent idx/len)
+	let seenIdx: List[I64] = []
+	let seenLen: List[I64] = []
+	for blk in fn.blocks {
+		let nI = blk.insts.Len()
+		if nI == 0 {
+			continue
+		}
+		seenIdx.Clear()
+		seenLen.Clear()
+		var wIdx = 0
+		var rIdx = 0
+		for rIdx < nI {
+			let inst = blk.insts[rIdx]
+			var drop = false
+			match inst {
+				.CallDirect(d, sym, args, _, _) => {
+					if d < 0 && sym == "lin_list_check_bounds" && args.Len() == 2 {
+						let idx = args[0]
+						let len = args[1]
+						if idx >= 0 && idx < nV && len >= 0 && len < nV && constHas[idx] &&
+								constHas[len] && constVal[idx] >= 0 && constVal[idx] < constVal[len] {
+							drop = true
+						} else if idx >= 0 && idx < nV && len >= 0 && len < nV {
+							var k = 0
+							for k < seenIdx.Len() {
+								if sameExpr(seenIdx[k], idx) && sameLenSource(seenLen[k], len) {
+									drop = true
+									break
+								}
+								k += 1
+							}
+							if !drop {
+								seenIdx.Push(idx)
+								seenLen.Push(len)
+								remainingChecks += 1
+							}
+						} else {
+							remainingChecks += 1
+						}
+					} else if !IrIsReadOnlyCallSym(sym) {
+						seenIdx.Clear()
+						seenLen.Clear()
+					}
+				}
+				_ => {
+					if IrInstMutatesMem(inst) {
+						seenIdx.Clear()
+						seenLen.Clear()
+					}
+				}
+			}
+			if drop {
+				anyRemoved = true
+			} else {
+				if wIdx != rIdx {
+					blk.insts[wIdx] = inst
+				}
+				wIdx += 1
+			}
+			rIdx += 1
+		}
+		for blk.insts.Len() > wIdx {
+			_ = blk.insts.Pop()
+		}
+	}
+	if remainingChecks == 0 {
+		return
+	}
+
+	// Pass B: Loop-guarded induction variable BCE (sorted outer-to-inner)
+	match optLoops {
+		.Some(la) => {
+			// Skip Pass B (and its 5 x nV stamped arrays) if no block inside any natural loop has a remaining check.
+			var anyLoopHasCheck = false
+			for lp in la.loops {
+				for lbi in lp.blks {
+					for inst in fn.blocks[lbi].insts {
+						match inst {
+							.CallDirect(d, sym, args, _, _) => {
+								if d < 0 && sym == "lin_list_check_bounds" && args.Len() == 2 {
+									anyLoopHasCheck = true
+									break
+								}
+							}
+							_ => {}
+						}
+					}
+					if anyLoopHasCheck {
+						break
+					}
+				}
+				if anyLoopHasCheck {
+					break
+				}
+			}
+			if !anyLoopHasCheck {
+				return
+			}
+			// Record verified loop info for nested-loop affine/step reasoning
+			let loopHdrRec: List[I64] = []
+			let loopLaIdxRec: List[I64] = []
+			let loopIdxRec: List[I64] = []
+			let loopBoundRec: List[I64] = []
+			let loopInclRec: List[Bool] = []
+			let loopSqRec: List[Bool] = []
+
+			// Reusable per-loop stamped arrays (zero nV allocations per loop)
+			let loopNonNegStamp = IrNewI64List(nV, 0)
+			let safeIdxStamp = IrNewI64List(nV, 0)
+			let safeLookOff = IrNewI64List(nV, 0)
+			let affineStamp = IrNewI64List(nV, 0)
+			let affineBaseV = IrNewI64List(nV, -1)
+			let domL: List[I64] = []
+			let domR: List[I64] = []
+			let domStrict: List[Bool] = []
+			let moveBlks: List[I64] = []
+			let moveTbs: List[I64] = []
+			var loopVarStamp: I64 = 0
+
+			var li = 0
+			for li < la.loops.Len() {
+				let curLaIdx = li
+				let lp = la.loops[li]
+				let hdr = lp.hdr
+				li += 1
+				let activeStamp = IrMarkActiveLoop(la, lp)
+				let hBlk = fn.blocks[hdr]
+				var condV = -1
+				var bodyB = -1
+				match hBlk.term {
+					.CondBr(cv, tb, fb) => {
+						if tb > hdr && tb < nBlks && la.loopStamp[tb] == activeStamp &&
+								(fb < 0 || fb >= nBlks || la.loopStamp[fb] != activeStamp) {
+							condV = cv
+							bodyB = tb
+						}
+					}
+					_ => {}
+				}
+				if condV < 0 || bodyB < 0 {
+					continue
+				}
+
+				// Find ascending guard `condV = Cmp("<" | "<=", idxVar [ + k ] | idxVar * idxVar, boundV, .I64)`
+				// or descending guard `condV = Cmp(">=", idxVar, 0, .I64)` / `Cmp(">", idxVar, -1|0, .I64)` in hdr
+				var idxVar = -1
+				var boundV = -1
+				var guardLookahead: I64 = 0
+				var isInclusive = false
+				var isSquareGuard = false
+				var isDescending = false
+				for inst in hBlk.insts {
+					match inst {
+						.Cmp(cd, op, l, r, k) => {
+							if cd == condV && IrKindCode(k) == 4 && l >= 0 && l < nV && r >= 0 && r < nV {
+								if op == "<" || op == "<=" {
+									idxVar = l
+									boundV = r
+									isInclusive = op == "<="
+									guardLookahead = 0
+									isSquareGuard = false
+									for pi in hBlk.insts {
+										match pi {
+											.BinOp(bd, bop, bl, br, bk) => {
+												if bd == l && IrKindCode(bk) == 4 && bl >= 0 &&
+														bl < nV && br >= 0 && br < nV {
+													if bop == "+" {
+														if constHas[br] && constVal[br] >= 1 && constVal[br] <= 1024 {
+															idxVar = bl
+															guardLookahead = constVal[br]
+														} else if constHas[bl] && constVal[bl] >= 1 && constVal[bl] <= 1024 {
+															idxVar = br
+															guardLookahead = constVal[bl]
+														}
+													} else if bop == "*" && bl == br {
+														idxVar = bl
+														isSquareGuard = true
+													}
+												}
+											}
+											_ => {}
+										}
+									}
+								} else if (op == ">=" && constHas[r] && constVal[r] == 0) ||
+										(op == ">" && constHas[r] && constVal[r] >= -1) {
+									idxVar = l
+									isDescending = true
+								}
+							}
+						}
+						_ => {}
+					}
+				}
+				if idxVar < 0 || (!isDescending && boundV < 0) {
+					continue
+				}
+
+				// Collect dominating `<` / `<=` branch facts along immediate dominator chain of hdr
+				// (including short-circuit `&&` chains where `dcv` has `ConstInt(0)` fallback + single `Cmp` block).
+				loopVarStamp += 1
+				let curVStamp = loopVarStamp
+				domL.Clear()
+				domR.Clear()
+				domStrict.Clear()
+				let pushCmpFact = (dop: String, dl: I64, dr: I64, wantTrue: Bool) => {
+					if wantTrue {
+						if dop == "<" {
+							domL.Push(dl)
+							domR.Push(dr)
+							domStrict.Push(true)
+						} else if dop == "<=" {
+							domL.Push(dl)
+							domR.Push(dr)
+							domStrict.Push(false)
+						} else if dop == ">" {
+							domL.Push(dr)
+							domR.Push(dl)
+							domStrict.Push(true)
+							if constHas[dr] && constVal[dr] >= -1 {
+								loopNonNegStamp[dl] = curVStamp
+							}
+						} else if dop == ">=" {
+							domL.Push(dr)
+							domR.Push(dl)
+							domStrict.Push(false)
+							if constHas[dr] && constVal[dr] >= 0 {
+								loopNonNegStamp[dl] = curVStamp
+							}
+						}
+					} else {
+						if dop == ">=" {
+							domL.Push(dl)
+							domR.Push(dr)
+							domStrict.Push(true)
+						} else if dop == ">" {
+							domL.Push(dl)
+							domR.Push(dr)
+							domStrict.Push(false)
+						} else if dop == "<=" {
+							domL.Push(dr)
+							domR.Push(dl)
+							domStrict.Push(true)
+						} else if dop == "<" {
+							domL.Push(dr)
+							domR.Push(dl)
+							domStrict.Push(false)
+							if constHas[dr] && constVal[dr] >= 0 {
+								loopNonNegStamp[dl] = curVStamp
+							}
+						}
+					}
+				}
+				let findShortCircuitCmp = (cv: I64, curDb: I64) => {
+					if cv < 0 || cv >= nV || defCnt[cv] == 0 {
+						return -1
+					}
+					if defBlk[cv] > curDb || defBlk[cv] >= hdr {
+						return -1
+					}
+					var cmpB = -1
+					var ok = true
+					moveBlks.Clear()
+					moveTbs.Clear()
+					let cStart = if defCnt[cv] == 1 {
+						defBlk[cv]
+					} else {
+						defMinBlk[cv]
+					}
+					let cEnd = defBlk[cv]
+					let cStep = if defCnt[cv] == 2 && cEnd > cStart {
+						cEnd - cStart
+					} else {
+						1
+					}
+					var cbi = cStart
+					for cbi <= cEnd && ok {
+						let cInsts = fn.blocks[cbi].insts
+						var cii = 0
+						for ci in cInsts {
+							if IrInstDefVReg(ci) == cv {
+								if cbi > curDb || cbi >= hdr {
+									ok = false
+									break
+								}
+								match ci {
+									.ConstInt(_, cz, _) => {
+										if cbi != 0 || cz != 0 {
+											ok = false
+											break
+										}
+									}
+									.ConstBool(_, cbz) => {
+										if cbi != 0 || cbz {
+											ok = false
+											break
+										}
+									}
+									.Move(_, mSrc, _, _) => {
+										if cbi >= curDb {
+											ok = false
+											break
+										}
+										// Short-circuit `&&` init: `Move(cv, prevCond)` in block ending with `CondBr(prevCond, tb, fb)`
+										var matchMove = false
+										var tbOut = -1
+										var srcRedef = false
+										var rki = cii + 1
+										for rki < cInsts.Len() {
+											let rd = IrInstDefVReg(cInsts[rki])
+											if rd == cv || rd == mSrc {
+												srcRedef = true
+												break
+											}
+											rki += 1
+										}
+										if !srcRedef {
+											match fn.blocks[cbi].term {
+												.CondBr(tcv, tb, _) => {
+													if tcv == mSrc {
+														matchMove = true
+														tbOut = tb
+													}
+												}
+												_ => {}
+											}
+										}
+										if !matchMove {
+											ok = false
+											break
+										}
+										moveBlks.Push(cbi)
+										moveTbs.Push(tbOut)
+									}
+									.Cmp(_, _, _, _, _) => {
+										if cmpB >= 0 {
+											ok = false
+											break
+										}
+										cmpB = cbi
+									}
+									_ => {
+										ok = false
+										break
+									}
+								}
+							}
+							cii += 1
+						}
+						cbi += cStep
+					}
+					if !ok || cmpB < 0 || cmpB > curDb || cmpB >= hdr {
+						return -1
+					}
+					if cmpB == curDb && moveBlks.Len() > 0 {
+						return -1
+					}
+					var mi = 0
+					for mi < moveBlks.Len() {
+						if moveBlks[mi] == cmpB {
+							return -1
+						}
+						// Reject `||` and nested disjunctions: tb must NOT reach curDb without passing through cmpB
+						if IrCanReachWithout(fn, la, moveTbs[mi], curDb, cmpB) {
+							return -1
+						}
+						mi += 1
+					}
+					cmpB
+				}
+				let emitTrueCondChain = (startCv: I64, startDb: I64, allowFallbackZero: Bool) => {
+					var curCv = startCv
+					var curDb = startDb
+					var depth = 0
+					for depth < 16 {
+						depth += 1
+						let cb = if allowFallbackZero || depth > 1 {
+							findShortCircuitCmp(curCv, curDb)
+						} else {
+							-1
+						}
+						if cb < 0 {
+							break
+						}
+						for ci in fn.blocks[cb].insts {
+							if IrInstDefVReg(ci) == curCv {
+								match ci {
+									.Cmp(_, dop, dl, dr, dk) => {
+										if IrKindCode(dk) == 4 && dl >= 0 && dl < nV && dr >= 0 && dr < nV {
+											pushCmpFact(dop, dl, dr, true)
+										}
+									}
+									_ => {}
+								}
+							}
+						}
+						// If `cb` is strictly entered via a prior `CondBr(pcv, cb, merge)`, `pcv` also held true!
+						var pPredBlk = -1
+						var multiPred = false
+						var pe = la.predOff[cb]
+						let peEnd = la.predOff[cb + 1]
+						for pe < peEnd {
+							let pr = la.predData[pe]
+							if pPredBlk < 0 {
+								pPredBlk = pr
+							} else if pr != pPredBlk {
+								multiPred = true
+								break
+							}
+							pe += 1
+						}
+						if !multiPred && pPredBlk >= 0 && pPredBlk < cb {
+							match fn.blocks[pPredBlk].term {
+								.CondBr(pcv, ptb, pfb) => {
+									if ptb == cb && pfb != cb {
+										curCv = pcv
+										curDb = pPredBlk
+										continue
+									}
+								}
+								_ => {}
+							}
+						}
+						break
+					}
+				}
+				var dbi = if hdr > 0 { la.idom[hdr] } else { -1 }
+				var domSteps = 0
+				for dbi >= 0 && domSteps < nBlks {
+					domSteps += 1
+					if dbi < hdr {
+						let db = fn.blocks[dbi]
+						match db.term {
+							.CondBr(dcv, dtb, dfb) => {
+								if dtb != dfb {
+									let takeTrue = IrDomTreeDominates(la, dtb, hdr) &&
+										!IrCanReachWithout(fn, la, dfb, hdr, dbi)
+									let takeFalse = !takeTrue && IrDomTreeDominates(la, dfb, hdr) &&
+										!IrCanReachWithout(fn, la, dtb, hdr, dbi)
+									if takeTrue {
+										emitTrueCondChain(dcv, dbi, true)
+									} else if takeFalse {
+										for dinst in db.insts {
+											match dinst {
+												.Cmp(dcd, dop, dl, dr, dk) => {
+													if dcd == dcv && IrKindCode(dk) == 4 && dl >= 0 &&
+															dl < nV && dr >= 0 && dr < nV {
+														pushCmpFact(dop, dl, dr, false)
+													}
+												}
+												_ => {}
+											}
+										}
+									}
+								}
+							}
+							_ => {}
+						}
+					}
+					if dbi == 0 {
+						break
+					}
+					let nextDom = la.idom[dbi]
+					if nextDom == dbi {
+						break
+					}
+					dbi = nextDom
+				}
+
+				// Verify idxVar:
+				// - Ascending: outside defs >= 0; inside lp.blks exactly 1 def which is `idxVar + stepV` (stepV >= 0)
+				// - Descending: outside defs are `boundV - 1` (same invariant boundV); inside lp.blks exactly 1 def which is `idxVar - 1`
+				var initOk = false
+				var initPos = false
+				var initBounded65k = false
+				var badDef = false
+				let isValBounded65k = (xv: I64) => {
+					if xv < 0 || xv >= nV {
+						return false
+					}
+					if constHas[xv] && constVal[xv] >= 0 && constVal[xv] <= 65536 {
+						return true
+					}
+					var dki = 0
+					for dki < domL.Len() {
+						if sameExpr(domL[dki], xv) && constHas[domR[dki]] &&
+								constVal[domR[dki]] >= 0 && constVal[domR[dki]] <= 65536 {
+							return true
+						}
+						dki += 1
+					}
+					false
+				}
+				var incCnt = 0
+				var incBlk = -1
+				var incPos = -1
+				var stepV = -1
+				var loopCanChangeListLen = false
+
+				// 1) Scan only loop blocks for loopCanChangeListLen and in-loop idxVar step
+				for lbi in lp.blks {
+					if badDef {
+						break
+					}
+					let blk = fn.blocks[lbi]
+					var ii = 0
+					let nI = blk.insts.Len()
+					for ii < nI {
+						let inst = blk.insts[ii]
+						if !loopCanChangeListLen {
+							match inst {
+								.CallDirect(_, sym, _, _, _) => {
+									if sym != "lin_list_check_bounds" && !IrIsReadOnlyCallSym(sym) {
+										loopCanChangeListLen = true
+									}
+								}
+								.CallIndirect(_, _, _, _, _, _) => {
+									loopCanChangeListLen = true
+								}
+								.Store(sa, _, _, _, _) => {
+									if !(sa >= 0 && sa < nV &&
+											(isElemOrLocalAddr[sa] || IrIsTypedNonListRefVReg(fn, sa))) {
+										loopCanChangeListLen = true
+									}
+								}
+								.GcStore(sa, _, _, _, _) => {
+									if !(sa >= 0 && sa < nV &&
+											(isElemOrLocalAddr[sa] || IrIsTypedNonListRefVReg(fn, sa))) {
+										loopCanChangeListLen = true
+									}
+								}
+								.RawStore(sa, _, _, _, _) => {
+									if !(sa >= 0 && sa < nV &&
+											(isElemOrLocalAddr[sa] || IrIsTypedNonListRefVReg(fn, sa))) {
+										loopCanChangeListLen = true
+									}
+								}
+								_ => {
+									if IrInstMutatesMem(inst) {
+										loopCanChangeListLen = true
+									}
+								}
+							}
+						}
+						let d = IrInstDefVReg(inst)
+						if d == idxVar {
+							var isStepOk = false
+							var candStep = -1
+							if isDescending {
+								match inst {
+									.BinOp(_, op, l, r, k) => {
+										if op == "-" && IrKindCode(k) == 4 && l == idxVar &&
+												r >= 0 && r < nV && constHas[r] && constVal[r] == 1 {
+											isStepOk = true
+										}
+									}
+									.Move(_, sv, _, _) => {
+										if ii > 0 {
+											match blk.insts[ii - 1] {
+												.BinOp(bd, op, l, r, k) => {
+													if bd == sv && op == "-" && IrKindCode(k) == 4 &&
+															l == idxVar && r >= 0 && r < nV && constHas[r] &&
+															constVal[r] == 1 {
+														isStepOk = true
+													}
+												}
+												_ => {}
+											}
+										}
+									}
+									_ => {}
+								}
+							} else {
+								match inst {
+									.BinOp(_, op, l, r, k) => {
+										if op == "+" && IrKindCode(k) == 4 {
+											if l == idxVar && r >= 0 && r < nV {
+												candStep = r
+											} else if r == idxVar && l >= 0 && l < nV {
+												candStep = l
+											}
+										}
+									}
+									.Move(_, sv, _, _) => {
+										if ii > 0 {
+											match blk.insts[ii - 1] {
+												.BinOp(bd, op, l, r, k) => {
+													if bd == sv && op == "+" && IrKindCode(k) == 4 {
+														if l == idxVar && r >= 0 && r < nV {
+															candStep = r
+														} else if r == idxVar && l >= 0 && l < nV {
+															candStep = l
+														}
+													}
+												}
+												_ => {}
+											}
+										}
+									}
+									_ => {}
+								}
+								if candStep >= 0 && nonNeg[candStep] {
+									isStepOk = true
+								}
+							}
+							if isStepOk {
+								incCnt += 1
+								incBlk = lbi
+								incPos = ii
+								stepV = candStep
+							} else {
+								badDef = true
+							}
+						}
+						ii += 1
+					}
+				}
+				if badDef || incCnt != 1 || defCnt[idxVar] < 2 {
+					continue
+				}
+
+				// 2) Inspect only reaching outside def blocks of idxVar.
+				// When `lp.pre` is the sole external predecessor of `hdr` and directly defines `idxVar`
+				// (e.g. a reused `var i = 0` before a second sequential loop), only that last def in
+				// `lp.pre` reaches `hdr`; earlier overwritten defs and later sequential loops are ignored.
+				var preSoleEntry = lp.pre >= 0 && lp.pre < nBlks && la.loopStamp[lp.pre] != activeStamp
+				if preSoleEntry {
+					var pe = la.predOff[hdr]
+					let peEnd = la.predOff[hdr + 1]
+					for pe < peEnd {
+						let pr = la.predData[pe]
+						if la.loopStamp[pr] != activeStamp && pr != lp.pre {
+							preSoleEntry = false
+							break
+						}
+						pe += 1
+					}
+				}
+				var preLastDefPos = -1
+				if preSoleEntry {
+					let pBlk = fn.blocks[lp.pre]
+					var pii = pBlk.insts.Len() - 1
+					for pii >= 0 {
+						if IrInstDefVReg(pBlk.insts[pii]) == idxVar {
+							preLastDefPos = pii
+							break
+						}
+						pii -= 1
+					}
+				}
+				let outSingle = if preLastDefPos >= 0 {
+					lp.pre
+				} else if defCnt[idxVar] == 2 {
+					if defMinBlk[idxVar] != incBlk {
+						defMinBlk[idxVar]
+					} else {
+						defBlk[idxVar]
+					}
+				} else {
+					-1
+				}
+				var obi = if outSingle >= 0 {
+					outSingle
+				} else {
+					defMinBlk[idxVar]
+				}
+				let oEnd = if outSingle >= 0 {
+					outSingle
+				} else {
+					defBlk[idxVar]
+				}
+				for obi >= 0 && obi <= oEnd && !badDef {
+					if la.loopStamp[obi] != activeStamp {
+						// Skip external blocks that cannot reach `lp.pre` without passing through `hdr`
+						// (e.g. a later sequential loop's latch reusing the same index variable).
+						if preLastDefPos < 0 && preSoleEntry && obi != lp.pre &&
+								!IrCanReachWithout(fn, la, obi, lp.pre, hdr) {
+							obi += 1
+							continue
+						}
+						let blk = fn.blocks[obi]
+						var ii = if preLastDefPos >= 0 && obi == lp.pre {
+							preLastDefPos
+						} else {
+							0
+						}
+						let nI = if preLastDefPos >= 0 && obi == lp.pre {
+							preLastDefPos + 1
+						} else {
+							blk.insts.Len()
+						}
+						for ii < nI {
+							let inst = blk.insts[ii]
+							if IrInstDefVReg(inst) == idxVar {
+								if isDescending {
+									var matchedDescInit = false
+									var subL = -1
+									var subR = -1
+									match inst {
+										.BinOp(_, op, l, r, k) => {
+											if op == "-" && IrKindCode(k) == 4 {
+												subL = l
+												subR = r
+											}
+										}
+										.Move(_, sv, _, _) => {
+											if ii > 0 {
+												match blk.insts[ii - 1] {
+													.BinOp(bd, op, l, r, k) => {
+														if bd == sv && op == "-" && IrKindCode(k) == 4 {
+															subL = l
+															subR = r
+														}
+													}
+													_ => {}
+												}
+											}
+										}
+										_ => {}
+									}
+									if subR >= 0 && subR < nV && constHas[subR] &&
+											constVal[subR] == 1 && subL >= 0 && subL < nV {
+										if boundV < 0 {
+											boundV = subL
+											matchedDescInit = true
+										} else if boundV == subL {
+											matchedDescInit = true
+										}
+									}
+									if matchedDescInit {
+										initOk = true
+										badDef = false
+									} else if obi == 0 &&
+											(match inst {
+											.ConstInt(_, cv, _) => cv == 0
+											_ => false
+										}) {
+										// Ignore dead SROA entry zero-init overwritten later in BLK 0
+									} else {
+										badDef = true
+									}
+								} else {
+									match inst {
+										.ConstInt(_, cv, _) => {
+											if cv >= 0 {
+												initOk = true
+												if cv >= 1 {
+													initPos = true
+												}
+												initBounded65k = cv <= 65536
+											} else {
+												badDef = true
+											}
+										}
+										.Move(_, sv, _, _) => {
+											if sv >= 0 && sv < nV && nonNeg[sv] {
+												initOk = true
+												if posVal[sv] {
+													initPos = true
+												}
+												initBounded65k = isValBounded65k(sv)
+											} else {
+												badDef = true
+											}
+										}
+										.BinOp(_, op, l, r, k) => {
+											if IrKindCode(k) == 4 && l >= 0 && l < nV &&
+													r >= 0 && r < nV && nonNeg[l] && nonNeg[r] &&
+													(op == "+" || op == "*" || op == "&" ||
+													op == ">>" || op == "/" || op == "%") {
+												initOk = true
+												if (op == "+" && (posVal[l] || posVal[r])) ||
+														(op == "*" && posVal[l] && posVal[r]) {
+													initPos = true
+												}
+												initBounded65k = false
+											} else {
+												badDef = true
+											}
+										}
+										_ => {
+											badDef = true
+										}
+									}
+								}
+							}
+							ii += 1
+						}
+					}
+					obi += 1
+				}
+				if !initOk || badDef || boundV < 0 {
+					continue
+				}
+
+				// Helper: check v is loop-invariant (constant or no defs inside lp.blks)
+				let maxLoopBlk = lp.blks[lp.blks.Len() - 1]
+				let isInvInLoop = (v: I64) => {
+					if v < 0 || v >= nV {
+						return false
+					}
+					if constHas[v] || defCnt[v] == 0 {
+						return true
+					}
+					if defBlk[v] < hdr || defMinBlk[v] > maxLoopBlk {
+						return true
+					}
+					if defCnt[v] == 1 {
+						return la.loopStamp[defBlk[v]] != activeStamp
+					}
+					if defCnt[v] == 2 {
+						return la.loopStamp[defMinBlk[v]] != activeStamp && la.loopStamp[defBlk[v]] != activeStamp
+					}
+					if hdr > 0 && !defInNonZero[v] {
+						return true
+					}
+					let minB = defMinBlk[v]
+					let maxB = defBlk[v]
+					for chkB in lp.blks {
+						if chkB < minB {
+							continue
+						}
+						if chkB > maxB {
+							break
+						}
+						for chkInst in fn.blocks[chkB].insts {
+							if IrInstDefVReg(chkInst) == v {
+								return false
+							}
+						}
+					}
+					true
+				}
+
+				if !isDescending {
+					if stepV < 0 || !isInvInLoop(stepV) {
+						continue
+					}
+					// Ensure stepV + idxVar cannot overflow I64 before guard check:
+					// either small constant step (<= 4096) or stepV <= boundV (via outer square/dom bound)
+					var stepBounded = constHas[stepV] && constVal[stepV] >= 1 && constVal[stepV] <= 4096
+					if !stepBounded {
+						var rli = 0
+						for rli < loopHdrRec.Len() {
+							if hdr > loopHdrRec[rli] &&
+									IrLoopContainsBlk(la.loops[loopLaIdxRec[rli]], hdr) &&
+									loopIdxRec[rli] == stepV && loopBoundRec[rli] == boundV &&
+									loopSqRec[rli] {
+								stepBounded = true
+								break
+							}
+							rli += 1
+						}
+					}
+					if !stepBounded {
+						var dli = 0
+						for dli < domL.Len() {
+							if sameExpr(domL[dli], stepV) && sameExpr(domR[dli], boundV) {
+								stepBounded = true
+								break
+							}
+							dli += 1
+						}
+					}
+					if !stepBounded {
+						continue
+					}
+					if isSquareGuard && (!initPos || !initBounded65k || !posVal[stepV]) {
+						continue
+					}
+				}
+
+				// Verify boundV is invariant (defined outside lp.blks or read-only list.Len())
+				let boundInv = isInvInLoop(boundV)
+				let boundList = if !loopCanChangeListLen && lenOfList[boundV] >= 0 && isInvInLoop(lenOfList[boundV]) {
+					lenOfList[boundV]
+				} else {
+					-1
+				}
+				let boundSlot = if !loopCanChangeListLen && lenOfSlot[boundV] >= 0 {
+					lenOfSlot[boundV]
+				} else {
+					-1
+				}
+				if !boundInv && boundList < 0 && boundSlot < 0 {
+					continue
+				}
+
+				var nonNegUpdated = false
+				if !nonNeg[idxVar] {
+					nonNeg[idxVar] = true
+					nonNegUpdated = true
+				}
+				if initPos && !posVal[idxVar] {
+					posVal[idxVar] = true
+					nonNegUpdated = true
+				}
+				if nonNegUpdated {
+					propagateNonNeg()
+				}
+				loopHdrRec.Push(hdr)
+				loopLaIdxRec.Push(curLaIdx)
+				loopIdxRec.Push(idxVar)
+				loopBoundRec.Push(boundV)
+				loopInclRec.Push(isInclusive)
+				loopSqRec.Push(isSquareGuard)
+
+				let isSetLenValidBeforeLoop = (setBlk: I64, alreadyMutated: Bool) => {
+					if alreadyMutated || loopCanChangeListLen || setBlk < 0 || setBlk >= hdr ||
+							!IrDomTreeDominates(la, setBlk, hdr) {
+						return false
+					}
+					// Forward reachability from setBlk's successors (stopping at hdr) using la.bfsStamp
+					let stFwd = la.stamps[1] + 1
+					let stBwd = stFwd + 1
+					la.stamps[1] = stBwd
+					let vis = la.bfsStamp
+					let fq = la.bfsQueue
+					fq.Clear()
+					let pushSucc = (sb: I64) => {
+						if sb >= 0 && sb < nBlks && sb != hdr && vis[sb] != stFwd {
+							vis[sb] = stFwd
+							fq.Push(sb)
+						}
+					}
+					match fn.blocks[setBlk].term {
+						.Br(t) => pushSucc(t)
+						.CondBr(_, tb, fb) => {
+							pushSucc(tb)
+							pushSucc(fb)
+						}
+						.Switch(_, _, cbs, db) => {
+							for cb in cbs {
+								pushSucc(cb)
+							}
+							pushSucc(db)
+						}
+						_ => {}
+					}
+					var fqi = 0
+					for fqi < fq.Len() {
+						let cur = fq[fqi]
+						fqi += 1
+						match fn.blocks[cur].term {
+							.Br(t) => pushSucc(t)
+							.CondBr(_, tb, fb) => {
+								pushSucc(tb)
+								pushSucc(fb)
+							}
+							.Switch(_, _, cbs, db) => {
+								for cb in cbs {
+									pushSucc(cb)
+								}
+								pushSucc(db)
+							}
+							_ => {}
+						}
+					}
+					// Backward BFS from hdr restricted to stFwd nodes using CSR preds
+					fq.Clear()
+					var pe = la.predOff[hdr]
+					let peEnd = la.predOff[hdr + 1]
+					for pe < peEnd {
+						let hp = la.predData[pe]
+						if hp != setBlk && vis[hp] == stFwd {
+							if blkHasMutCall[hp] {
+								return false
+							}
+							vis[hp] = stBwd
+							fq.Push(hp)
+						}
+						pe += 1
+					}
+					var bqi = 0
+					for bqi < fq.Len() {
+						let cur = fq[bqi]
+						bqi += 1
+						var ce = la.predOff[cur]
+						let ceEnd = la.predOff[cur + 1]
+						for ce < ceEnd {
+							let pr = la.predData[ce]
+							if pr != setBlk && vis[pr] == stFwd {
+								if blkHasMutCall[pr] {
+									return false
+								}
+								vis[pr] = stBwd
+								fq.Push(pr)
+							}
+							ce += 1
+						}
+					}
+					true
+				}
+
+				// Helper: prove reqBound + extra <= cLen (extra == 0 for `<`, extra == 1 for `<=`, etc.)
+				let proveUpperBound = (reqBound: I64, extra: I64, cLen: I64) => {
+					if reqBound < 0 || reqBound >= nV || cLen < 0 || cLen >= nV || extra < 0 {
+						return false
+					}
+					if constHas[reqBound] && constHas[cLen] && constVal[reqBound] + extra <= constVal[cLen] {
+						return true
+					}
+					if extra == 0 {
+						if boundInv && (cLen == boundV || sameExpr(cLen, boundV)) {
+							return true
+						}
+						if boundList >= 0 && lenOfList[cLen] == boundList {
+							return true
+						}
+						if boundSlot >= 0 && lenOfSlot[cLen] == boundSlot {
+							return true
+						}
+					}
+					// Known list SetLen(sz) for cLen's list or slot (must dominate hdr with no intervening mutating call)
+					let cList = lenOfList[cLen]
+					let cSlot = lenOfSlot[cLen]
+					let knownLenV = if cList >= 0 && listKnownLen[cList] >= 0 &&
+							isSetLenValidBeforeLoop(listSetLenBlk[cList], listLenMutated[cList]) {
+						listKnownLen[cList]
+					} else if cSlot >= 0 && slotKnownLen[cSlot] >= 0 &&
+							isSetLenValidBeforeLoop(slotSetLenBlk[cSlot], slotLenMutated[cSlot]) {
+						slotKnownLen[cSlot]
+					} else {
+						-1
+					}
+					if knownLenV >= 0 {
+						let kLen = unwrapMove(knownLenV)
+						if extra == 0 && sameExpr(kLen, reqBound) {
+							return true
+						}
+						if binOpCode[kLen] == 1 {
+							let kl = binOpL[kLen]
+							let kr = binOpR[kLen]
+							if sameExpr(kl, reqBound) && constHas[kr] && constVal[kr] >= extra {
+								return true
+							}
+							if sameExpr(kr, reqBound) && constHas[kl] && constVal[kl] >= extra {
+								return true
+							}
+						}
+					}
+					// reqBound = baseLen - k (with k >= extra)
+					let rb = unwrapMove(reqBound)
+					if rb >= 0 && rb < nV && binOpCode[rb] == 2 {
+						let sl = binOpL[rb]
+						let sr = binOpR[rb]
+						if constHas[sr] && constVal[sr] >= extra && sameLenSource(sl, cLen) {
+							return true
+						}
+					}
+					// Dominating branch fact: reqBound < cLen (extra <= 1) or reqBound <= cLen (extra == 0)
+					var di = 0
+					for di < domL.Len() {
+						if sameExpr(domL[di], reqBound) && sameLenSource(domR[di], cLen) {
+							if extra == 0 || (extra == 1 && domStrict[di]) {
+								return true
+							}
+						}
+						di += 1
+					}
+					false
+				}
+
+				// Collect safe index vregs inside loop body using stamped arrays:
+				// 1) idxVar + k (0 <= k <= guardLookahead)
+				// 2) affine baseOff + idxVar (when proved baseOff + boundV + inclExtra <= cLen for target list)
+				safeIdxStamp[idxVar] = curVStamp
+				safeLookOff[idxVar] = 0
+				if !isDescending {
+					for lbi in lp.blks {
+						if lbi == hdr {
+							continue
+						}
+						for inst in fn.blocks[lbi].insts {
+							match inst {
+								.BinOp(bd, op, l, r, k) => {
+									if bd >= 0 && bd < nV && defCnt[bd] == 1 && op == "+" &&
+											IrKindCode(k) == 4 && l >= 0 && l < nV && r >= 0 &&
+											r < nV {
+										if l == idxVar && constHas[r] && constVal[r] >= 0 &&
+												constVal[r] <= guardLookahead {
+											safeIdxStamp[bd] = curVStamp
+											safeLookOff[bd] = constVal[r]
+										} else if r == idxVar && constHas[l] && constVal[l] >= 0 &&
+												constVal[l] <= guardLookahead {
+											safeIdxStamp[bd] = curVStamp
+											safeLookOff[bd] = constVal[l]
+										} else if !isSquareGuard && guardLookahead == 0 {
+											if l == idxVar && isInvInLoop(r) {
+												affineStamp[bd] = curVStamp
+												affineBaseV[bd] = r
+											} else if r == idxVar && isInvInLoop(l) {
+												affineStamp[bd] = curVStamp
+												affineBaseV[bd] = l
+											}
+										}
+									}
+								}
+								.Move(md, sv, _, _) => {
+									if md >= 0 && md < nV && defCnt[md] == 1 && sv >= 0 && sv < nV {
+										if safeIdxStamp[sv] == curVStamp {
+											safeIdxStamp[md] = curVStamp
+											safeLookOff[md] = safeLookOff[sv]
+										} else if affineStamp[sv] == curVStamp {
+											affineStamp[md] = curVStamp
+											affineBaseV[md] = affineBaseV[sv]
+										}
+									}
+								}
+								_ => {}
+							}
+						}
+					}
+				}
+
+				let proveAffineUpperBound = (baseOff: I64, cLen: I64) => {
+					if isSquareGuard || isDescending || baseOff < 0 || baseOff >= nV {
+						return false
+					}
+					let baseIsNonNeg = nonNeg[baseOff] || loopNonNegStamp[baseOff] == curVStamp
+					let inclExtra = if isInclusive { 1 } else { 0 }
+					// Case 1: boundV = fullLen - baseOff (only when !isInclusive; e.g. `rem = xs.Len() - off; for j < rem { xs[off + j] }`)
+					let bv = unwrapMove(boundV)
+					if baseIsNonNeg && inclExtra == 0 && bv >= 0 && bv < nV && binOpCode[bv] == 2 {
+						let bl = binOpL[bv]
+						let br = binOpR[bv]
+						if sameExpr(br, baseOff) && sameLenSource(bl, cLen) {
+							return true
+						}
+					}
+					// Case 2: Dominating branch check `baseOff + boundV <= cLen` (or `<` when isInclusive),
+					// OR overflow-free subtraction form `baseOff <= cLen - boundV` (when `boundV >= 0` & `baseOff >= 0`)
+					var di = 0
+					for baseIsNonNeg && di < domL.Len() {
+						let dl = unwrapMove(domL[di])
+						let dr = unwrapMove(domR[di])
+						if dl >= 0 && dl < nV && binOpCode[dl] == 1 && sameLenSource(domR[di], cLen) {
+							let al = binOpL[dl]
+							let ar = binOpR[dl]
+							if (sameExpr(al, baseOff) && sameExpr(ar, boundV)) ||
+									(sameExpr(ar, baseOff) && sameExpr(al, boundV)) {
+								// Overflow-safe if both operands are small constants or dom-bounded <= 1M
+								let isDomSmall = (xv: I64) => {
+									if constHas[xv] && constVal[xv] >= 0 && constVal[xv] <= 1048576 {
+										return true
+									}
+									var sdi = 0
+									for sdi < domL.Len() {
+										if sameExpr(domL[sdi], xv) && constHas[domR[sdi]] &&
+												constVal[domR[sdi]] >= 0 &&
+												constVal[domR[sdi]] <= 1048576 {
+											return true
+										}
+										sdi += 1
+									}
+									false
+								}
+								if isDomSmall(boundV) && isDomSmall(baseOff) {
+									if inclExtra == 0 || domStrict[di] {
+										return true
+									}
+								}
+							}
+						}
+						// Case 2b: `baseOff <= cLen - boundV` (or `boundV <= cLen - baseOff`) with both >= 0:
+						// Since 0 <= cLen <= I64.MAX and 0 <= subR <= I64.MAX, `cLen - subR` cannot wrap signed I64!
+						if dr >= 0 && dr < nV && binOpCode[dr] == 2 &&
+								sameLenSource(binOpL[dr], cLen) &&
+								(nonNeg[boundV] || loopNonNegStamp[boundV] == curVStamp) {
+							let subR = binOpR[dr]
+							if (sameExpr(dl, baseOff) && sameExpr(subR, boundV)) ||
+									(sameExpr(dl, boundV) && sameExpr(subR, baseOff)) {
+								if inclExtra == 0 || domStrict[di] {
+									return true
+								}
+							}
+						}
+						di += 1
+					}
+					// Case 3: Nested 2D loop `baseOff = outerIdx * stride` with `0 <= outerIdx < outerBound`, `stride == boundV`,
+					// and `outerBound * stride <= cLen` (both bounds non-overflowing constants or <= 65536)
+					var ml = -1
+					var mr = -1
+					let bo0 = unwrapMove(baseOff)
+					if inclExtra == 0 && bo0 >= 0 && bo0 < nV {
+						if binOpCode[bo0] == 3 {
+							ml = binOpL[bo0]
+							mr = binOpR[bo0]
+						} else if promDefBlk[bo0] > 0 && promDefBlk[bo0] < hdr &&
+								la.loopStamp[promDefBlk[bo0]] != activeStamp &&
+								IrDomTreeDominates(la, promDefBlk[bo0], hdr) {
+							if promMulL[bo0] >= 0 && promMulR[bo0] >= 0 {
+								ml = promMulL[bo0]
+								mr = promMulR[bo0]
+							} else if promMoveSrc[bo0] >= 0 {
+								let pm = unwrapMove(promMoveSrc[bo0])
+								if pm >= 0 && pm < nV && binOpCode[pm] == 3 {
+									ml = binOpL[pm]
+									mr = binOpR[pm]
+								}
+							}
+						}
+					}
+					if inclExtra == 0 && ml >= 0 && mr >= 0 {
+						var outerIdx = -1
+						var mulStride = -1
+						var rli = 0
+						for rli < loopHdrRec.Len() - 1 {
+							if hdr > loopHdrRec[rli] &&
+									IrLoopContainsBlk(la.loops[loopLaIdxRec[rli]], hdr) &&
+									!loopInclRec[rli] && !loopSqRec[rli] {
+								if loopIdxRec[rli] == ml {
+									outerIdx = ml
+									mulStride = mr
+								} else if loopIdxRec[rli] == mr {
+									outerIdx = mr
+									mulStride = ml
+								}
+								if outerIdx >= 0 && sameExpr(mulStride, boundV) {
+									let ob = loopBoundRec[rli]
+									let cList = lenOfList[cLen]
+									if constHas[ob] && constHas[boundV] && constVal[ob] > 0 &&
+											constVal[boundV] > 0 && constVal[ob] <= 65536 &&
+											constVal[boundV] <= 65536 {
+										if constHas[cLen] && constVal[ob] * constVal[boundV] <= constVal[cLen] {
+											return true
+										}
+									}
+									let isDomSmall65k = (xv: I64) => {
+										if xv < 0 || xv >= nV {
+											return false
+										}
+										if constHas[xv] && constVal[xv] > 0 && constVal[xv] <= 65536 {
+											return true
+										}
+										if !(nonNeg[xv] || loopNonNegStamp[xv] == curVStamp) {
+											return false
+										}
+										var sdi = 0
+										for sdi < domL.Len() {
+											if sameExpr(domL[sdi], xv) && constHas[domR[sdi]] &&
+													constVal[domR[sdi]] >= 0 &&
+													constVal[domR[sdi]] <= 65536 {
+												return true
+											}
+											sdi += 1
+										}
+										false
+									}
+									// Or cList.SetLen(ob * boundV) with both ob and boundV bounded <= 65536
+									if cList >= 0 && listKnownLen[cList] >= 0 &&
+											isSetLenValidBeforeLoop(listSetLenBlk[cList], listLenMutated[cList]) {
+										let kl = unwrapMove(listKnownLen[cList])
+										if kl >= 0 && kl < nV && binOpCode[kl] == 3 {
+											if (sameExpr(binOpL[kl], ob) && sameExpr(binOpR[kl], boundV)) ||
+													(sameExpr(binOpR[kl], ob) && sameExpr(binOpL[kl], boundV)) {
+												if isDomSmall65k(ob) && isDomSmall65k(boundV) {
+													return true
+												}
+											}
+										}
+									}
+									// Case 3b: Or dominating branch check `ob * boundV <= cLen` with both <= 65536
+									if isDomSmall65k(ob) && isDomSmall65k(boundV) {
+										var dmi = 0
+										for dmi < domL.Len() {
+											let dml = unwrapMove(domL[dmi])
+											if dml >= 0 && dml < nV && binOpCode[dml] == 3 &&
+													sameLenSource(domR[dmi], cLen) {
+												if (sameExpr(binOpL[dml], ob) && sameExpr(binOpR[dml], boundV)) ||
+														(sameExpr(binOpR[dml], ob) && sameExpr(binOpL[dml], boundV)) {
+													return true
+												}
+											}
+											dmi += 1
+										}
+									}
+								}
+								outerIdx = -1
+							}
+							rli += 1
+						}
+					}
+					false
+				}
+
+				// Eliminate matching bounds checks in loop body blocks before incPos (in-place)
+				for lbi in lp.blks {
+					if lbi == hdr {
+						continue
+					}
+					if lbi > incBlk {
+						break
+					}
+					let blk = fn.blocks[lbi]
+					let nI = blk.insts.Len()
+					var wIdx = 0
+					var ii = 0
+					for ii < nI {
+						let inst = blk.insts[ii]
+						var drop = false
+						if lbi < incBlk || ii < incPos {
+							match inst {
+								.CallDirect(d, sym, args, _, _) => {
+									if d < 0 && sym == "lin_list_check_bounds" && args.Len() == 2 {
+										let cIdx = args[0]
+										let cLen = args[1]
+										if cIdx >= 0 && cIdx < nV && cLen >= 0 && cLen < nV {
+											if safeIdxStamp[cIdx] == curVStamp {
+												let inclExtra = if isInclusive { 1 } else { 0 }
+												if isSquareGuard {
+													if safeLookOff[cIdx] == 0 &&
+															proveUpperBound(boundV, inclExtra, cLen) {
+														drop = true
+													}
+												} else if proveUpperBound(boundV, inclExtra, cLen) {
+													drop = true
+												}
+											} else if affineStamp[cIdx] == curVStamp &&
+													proveAffineUpperBound(affineBaseV[cIdx], cLen) {
+												drop = true
+											}
+										}
+									}
+								}
+								_ => {}
+							}
+						}
+						if drop {
+							anyRemoved = true
+						} else {
+							if wIdx != ii {
+								blk.insts[wIdx] = inst
+							}
+							wIdx += 1
+						}
+						ii += 1
+					}
+					for blk.insts.Len() > wIdx {
+						_ = blk.insts.Pop()
+					}
+				}
+			}
+		}
+		.None => {}
+	}
+
+	// Clean up dead GcLoad(_, base, 8, .I64, 8) left behind by removed bounds checks
+	if anyRemoved {
+		let uses = IrNewI64List(nV, 0)
+		for blk in fn.blocks {
+			for inst in blk.insts {
+				IrMarkInstReads(uses, inst)
+			}
+			IrMarkTermReads(uses, blk.term)
+		}
+		for blk in fn.blocks {
+			var hasDeadLen = false
+			for inst in blk.insts {
+				match inst {
+					.GcLoad(d, _, off, lk, lsz) => {
+						if d >= 0 && d < nV && uses[d] == 0 && off == 8 && lsz == 8 && IrKindCode(lk) == 4 {
+							hasDeadLen = true
+							break
+						}
+					}
+					_ => {}
+				}
+			}
+			if !hasDeadLen {
+				continue
+			}
+			let nI = blk.insts.Len()
+			var wIdx = 0
+			var rIdx = 0
+			for rIdx < nI {
+				let inst = blk.insts[rIdx]
+				var drop = false
+				match inst {
+					.GcLoad(d, base, off, lk, lsz) => {
+						if d >= 0 && d < nV && uses[d] == 0 && off == 8 && lsz == 8 && IrKindCode(lk) == 4 {
+							for oi in blk.insts {
+								match oi {
+									.GcLoad(od, ob, _, _, _) => {
+										if od != d && ob == base {
+											drop = true
+											break
+										}
+									}
+									.GcStore(ob, _, _, _, _) => {
+										if ob == base {
+											drop = true
+											break
+										}
+									}
+									_ => {}
+								}
+							}
+						}
+					}
+					_ => {}
+				}
+				if !drop {
+					if wIdx != rIdx {
+						blk.insts[wIdx] = inst
+					}
+					wIdx += 1
+				}
+				rIdx += 1
+			}
+			for blk.insts.Len() > wIdx {
+				_ = blk.insts.Pop()
+			}
+		}
+	}
+}

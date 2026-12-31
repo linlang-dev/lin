@@ -1,0 +1,1730 @@
+/// Hoists pure trap-free loop-invariant computations and read-only header `lin_list_len`/`lin_str_len`
+/// calls from natural loops `[hdr..latch]` into their unique preheader `pre`.
+fun HoistLoopInvariants(fn: ^IrFunc) {
+	if fn.blocks.Len() < 3 || fn.vregs.Len() == 0 || !IrFuncHasBackEdge(fn) {
+		return
+	}
+	let la = IrAnalyzeFuncLoops(fn)
+	if la.loops.Len() > 0 {
+		HoistLoopInvariantsWithLoops(fn, la)
+	}
+}
+
+fun HoistLoopInvariantsWithLoops(fn: ^IrFunc, la: IrLoopAnalysis) {
+	let nBlks = fn.blocks.Len()
+	var nV = fn.vregs.Len()
+	if nBlks < 3 || nV == 0 || la.loops.Len() == 0 {
+		return
+	}
+
+	var hasHoistablePre = false
+	for lp in la.loops {
+		match fn.blocks[lp.pre].term {
+			.Br(t) => {
+				if t == lp.hdr {
+					hasHoistablePre = true
+					break
+				}
+			}
+			_ => {}
+		}
+	}
+	if !hasHoistablePre {
+		return
+	}
+
+	for blk in fn.blocks {
+		for inst in blk.insts {
+			match inst {
+				.RecoverCall(_, _, _, _, _) => return
+				.InlineAsm(_, _, _, _) => return
+				_ => {}
+			}
+		}
+	}
+
+	let defCnt = IrNewI64List(nV, 0)
+	let defBlk = IrNewI64List(nV, -1)
+	let defInB0 = IrNewBoolList(nV, false)
+	let defInLoopStamp = IrNewI64List(nV, 0)
+	let addrSlot = IrNewI64List(nV, -1)
+	let addrOff = IrNewI64List(nV, 0)
+	let isIndexElemAddr = IrNewBoolList(nV, false)
+	let isConstNull = IrNewBoolList(nV, false)
+	let listKnownNonNull = IrNewBoolList(nV, false)
+	let addBinL = IrNewI64List(nV, -1)
+	let addBinR = IrNewI64List(nV, -1)
+	let addMoveSrc = IrNewI64List(nV, -1)
+	let nSlots = fn.slots.Len()
+	let slotWritten = IrNewBoolList(nSlots, false)
+	let isParamSlot = IrNewBoolList(nSlots, false)
+	let slotStoreCnt = IrNewI64List(nSlots, 0)
+	let slotMaxStoreBlk = IrNewI64List(nSlots, -1)
+	let slotStorePos0 = IrNewI64List(nSlots, -1)
+	let slotKnownNonNull = IrNewBoolList(nSlots, false)
+	var si = 0
+	for si < nSlots {
+		let sl = fn.slots[si]
+		slotWritten[si] = sl.isVarParam || sl.isPinned
+		si += 1
+	}
+	for prm in fn.params {
+		if prm.slotId >= 0 && prm.slotId < nSlots {
+			isParamSlot[prm.slotId] = true
+		}
+	}
+	let faDst: List[I64] = []
+	let faBase: List[I64] = []
+	let faOff: List[I64] = []
+	var bi = 0
+	for bi < nBlks {
+		for inst in fn.blocks[bi].insts {
+			let d = IrInstDefVReg(inst)
+			if d >= 0 && d < nV {
+				defCnt[d] = defCnt[d] + 1
+				defBlk[d] = bi
+				if bi == 0 {
+					defInB0[d] = true
+				}
+			}
+			match inst {
+				.ConstNull(cd, _) => {
+					if cd >= 0 && cd < nV {
+						isConstNull[cd] = true
+					}
+				}
+				.SlotAddr(sd, sid) => {
+					if sd >= 0 && sd < nV && sid >= 0 && sid < nSlots {
+						if addrSlot[sd] >= 0 && addrSlot[sd] != sid {
+							slotWritten[addrSlot[sd]] = true
+							slotWritten[sid] = true
+						}
+						addrSlot[sd] = sid
+						addrOff[sd] = 0
+					}
+				}
+				.FieldAddr(fd, fb, foff) => {
+					if fd >= 0 && fd < nV && fb >= 0 && fb < nV {
+						faDst.Push(fd)
+						faBase.Push(fb)
+						faOff.Push(foff)
+					}
+				}
+				.IndexAddr(id, _, _, _) => {
+					if id >= 0 && id < nV {
+						isIndexElemAddr[id] = true
+					}
+				}
+				.BinOp(bd, op, l, r, k) => {
+					if bd >= 0 && bd < nV && op == "+" &&
+							(IrKindCode(k) == 4 || IrKindCode(k) == 8) && l >= 0 && l < nV &&
+							r >= 0 && r < nV {
+						addBinL[bd] = l
+						addBinR[bd] = r
+					}
+				}
+				.Move(md, ms, _, _) => {
+					if md >= 0 && md < nV && ms >= 0 && ms < nV {
+						addMoveSrc[md] = ms
+					}
+				}
+				.CallDirect(cd, sym, _, _, _) => {
+					if cd >= 0 && cd < nV &&
+							(sym.StartsWith("lin_list_new") ||
+							sym.StartsWith("lin_list_with_capacity") ||
+							sym.StartsWith("lin_list_from_")) {
+						listKnownNonNull[cd] = true
+					}
+				}
+				_ => {}
+			}
+		}
+		bi += 1
+	}
+	var pi = 0
+	for pi < fn.params.Len() {
+		let prm = fn.params[pi]
+		if prm.slotId < 0 && pi < nV && defCnt[pi] == 0 {
+			defCnt[pi] = 1
+			defBlk[pi] = 0
+			defInB0[pi] = true
+		}
+		pi += 1
+	}
+	var vi0 = 0
+	for vi0 < nV {
+		if defCnt[vi0] != 1 {
+			isConstNull[vi0] = false
+			addBinL[vi0] = -1
+			addBinR[vi0] = -1
+			addMoveSrc[vi0] = -1
+		}
+		vi0 += 1
+	}
+	// Propagate read-only local/param FieldAddr provenance and IndexAddr element pointer provenance over compact FieldAddr list
+	let nFa = faDst.Len()
+	var fProp = nFa > 0
+	for fProp {
+		fProp = false
+		var fi = 0
+		for fi < nFa {
+			let fd = faDst[fi]
+			let fb = faBase[fi]
+			if defCnt[fd] == 1 && defCnt[fb] == 1 {
+				let foff = faOff[fi]
+				if addrSlot[fb] >= 0 && addrSlot[fd] < 0 && foff >= 0 {
+					addrSlot[fd] = addrSlot[fb]
+					addrOff[fd] = addrOff[fb] + foff
+					fProp = true
+				} else if isIndexElemAddr[fb] && !isIndexElemAddr[fd] {
+					isIndexElemAddr[fd] = true
+					fProp = true
+				}
+			}
+			fi += 1
+		}
+	}
+	var anySlotKnownNonNull = false
+	bi = 0
+	for bi < nBlks {
+		var ii = 0
+		for inst in fn.blocks[bi].insts {
+			match inst {
+				.Load(ld, a, off, _, _) => {
+					if a >= 0 && a < nV && addrSlot[a] >= 0 && off >= 0 && defCnt[a] == 1 {
+						if ld >= 0 && ld < nV && isParamSlot[addrSlot[a]] && sem.IsListType(fn.vregs[ld].linType) {
+							listKnownNonNull[ld] = true
+						}
+					} else {
+						IrMarkSlotAddrsInInst(addrSlot, slotWritten, nV, inst, true)
+					}
+				}
+				.Store(a, off, sv, _, _) => {
+					if sv >= 0 && sv < nV && addrSlot[sv] >= 0 {
+						slotWritten[addrSlot[sv]] = true
+					}
+					if a >= 0 && a < nV && addrSlot[a] >= 0 && off == 0 && defCnt[a] == 1 {
+						let sid = addrSlot[a]
+						slotStoreCnt[sid] = slotStoreCnt[sid] + 1
+						if bi > slotMaxStoreBlk[sid] {
+							slotMaxStoreBlk[sid] = bi
+						}
+						if bi == 0 && slotStorePos0[sid] < 0 {
+							slotStorePos0[sid] = ii
+						}
+						if bi == 0 && sv >= 0 && sv < nV && listKnownNonNull[sv] {
+							slotKnownNonNull[sid] = true
+							anySlotKnownNonNull = true
+						}
+					} else {
+						IrMarkSlotAddrsInInst(addrSlot, slotWritten, nV, inst, true)
+					}
+				}
+				.FieldAddr(fd, fb, _) => {
+					if !(fd >= 0 && fd < nV && addrSlot[fd] >= 0 && fb >= 0 && fb < nV &&
+							addrSlot[fb] >= 0 && defCnt[fb] == 1) {
+						IrMarkSlotAddrsInInst(addrSlot, slotWritten, nV, inst, true)
+					}
+				}
+				_ => {
+					IrMarkSlotAddrsInInst(addrSlot, slotWritten, nV, inst, true)
+				}
+			}
+			ii += 1
+		}
+		IrMarkSlotAddrsInTerm(addrSlot, slotWritten, nV, fn.blocks[bi].term, true)
+		bi += 1
+	}
+	let slotReadOnly = IrNewBoolList(nSlots, false)
+	si = 0
+	for si < nSlots {
+		if !slotWritten[si] && (slotStoreCnt[si] == 0 || (slotStoreCnt[si] == 1 && slotMaxStoreBlk[si] == 0)) {
+			slotReadOnly[si] = true
+		}
+		si += 1
+	}
+	if anySlotKnownNonNull {
+		bi = 0
+		for bi < nBlks {
+			var ii = 0
+			for inst in fn.blocks[bi].insts {
+				match inst {
+					.Load(ld, a, off, _, _) => {
+						if ld >= 0 && ld < nV && a >= 0 && a < nV && addrSlot[a] >= 0 && off == 0 && defCnt[a] == 1 {
+							let sid = addrSlot[a]
+							if slotReadOnly[sid] && slotKnownNonNull[sid] &&
+									(bi > 0 || ii > slotStorePos0[sid]) &&
+									sem.IsListType(fn.vregs[ld].linType) {
+								listKnownNonNull[ld] = true
+							}
+						}
+					}
+					_ => {}
+				}
+				ii += 1
+			}
+			bi += 1
+		}
+	}
+
+	// Process loops inner-first (reverse of ascending hdr order) so nested invariants hoist through outer loops
+	let pinStamp = IrNewI64List(nV, 0)
+	let pinExitBases: List[I64] = []
+	let reassocBase: List[I64] = []
+	let reassocOff: List[I64] = []
+	let reassocStride: List[I64] = []
+	let reassocReg: List[I64] = []
+	var curPinStamp: I64 = 0
+	var curLoopDefStamp: I64 = 0
+	var li = la.loops.Len() - 1
+	for li >= 0 {
+		let lp = la.loops[li]
+		let hdr = lp.hdr
+		let pre = lp.pre
+		li -= 1
+		// Preheader must unconditionally branch to hdr
+		let preOk = match fn.blocks[pre].term {
+			.Br(t) => t == hdr
+			_ => false
+		}
+		if !preOk {
+			continue
+		}
+
+		curLoopDefStamp += 1
+		let activeLoopDefStamp = curLoopDefStamp
+		let maxLoopBlk = lp.blks[lp.blks.Len() - 1]
+		var loopHasMemWrite = false
+		var loopHasHeaderOrCallWrite = false
+		var loopHasGcPoint = false
+		for lbi in lp.blks {
+			for inst in fn.blocks[lbi].insts {
+				let ld = IrInstDefVReg(inst)
+				if ld >= 0 && ld < nV {
+					defInLoopStamp[ld] = activeLoopDefStamp
+				}
+				if !fn.isNoGC && !loopHasGcPoint {
+					match inst {
+						.Safepoint(arg) => {
+							if arg == 0 {
+								loopHasGcPoint = true
+							}
+						}
+						.GcAlloc(_, _, _) => {
+							loopHasGcPoint = true
+						}
+						.CallDirect(_, sym, _, _, _) => {
+							if !IrIsReadOnlyCallSym(sym) {
+								loopHasGcPoint = true
+							}
+						}
+						.CallIndirect(_, _, _, _, _, _) | .CallDyn(_, _, _, _, _, _) |
+							.CallExtern(_, _, _, _, _, _, _, _) | .RecoverCall(_, _, _, _, _) |
+							.InlineAsm(_, _, _, _) => {
+							loopHasGcPoint = true
+						}
+						_ => {}
+					}
+				}
+				if IrInstMutatesMem(inst) {
+					loopHasMemWrite = true
+					var isSafeElemOrLocalWrite = false
+					match inst {
+						.Store(sa, _, _, _, _) | .RawStore(sa, _, _, _, _) | .GcStore(sa, _, _, _, _) => {
+							if sa >= 0 && sa < nV && defCnt[sa] == 1 &&
+									(isIndexElemAddr[sa] || addrSlot[sa] >= 0 || IrIsTypedNonListRefVReg(fn, sa)) {
+								isSafeElemOrLocalWrite = true
+							}
+						}
+						_ => {}
+					}
+					if !isSafeElemOrLocalWrite {
+						loopHasHeaderOrCallWrite = true
+					}
+				}
+			}
+		}
+
+		curPinStamp += 1
+		let activePinStamp = curPinStamp
+		pinExitBases.Clear()
+
+		let canHoistSingleDefInv = (v: I64) => {
+			if v < 0 || v >= nV || defCnt[v] != 1 {
+				return false
+			}
+			let db = defBlk[v]
+			if db < 0 {
+				return false
+			}
+			db == 0 || db == pre || (db < hdr && IrDomTreeDominates(la, db, pre))
+		}
+		// Pure trap-free address/ALU ops may also depend on multi-def promoted local variables
+		// (`defInB0[v]` from PromoteScalarSlots) as long as `v` is never defined inside `lp.blks`.
+		let canHoistInv = (v: I64) => {
+			if v < 0 || v >= nV || defCnt[v] <= 0 || defInLoopStamp[v] == activeLoopDefStamp {
+				return false
+			}
+			if defCnt[v] == 1 {
+				let db = defBlk[v]
+				return db >= 0 && (db == 0 || db == pre || (db < hdr && IrDomTreeDominates(la, db, pre)))
+			}
+			defInB0[v]
+		}
+
+		var pass = 0
+		for pass < 4 {
+			var hoistedAny = false
+			for lbi in lp.blks {
+				let blk = fn.blocks[lbi]
+				let nI = blk.insts.Len()
+				var wIdx = 0
+				var rIdx = 0
+				for rIdx < nI {
+					let inst = blk.insts[rIdx]
+					let d = IrInstDefVReg(inst)
+					var canHoist = false
+					var hoistPinBase = -1
+					if d >= 0 && d < nV && defCnt[d] == 1 {
+						let vd = fn.vregs[d]
+						let isAgg = IrIsAggKind(vd.kind)
+						if !isAgg {
+							match inst {
+								.FuncAddr(_, _) => {
+									canHoist = true
+								}
+								.ConstStr(_, _, _) => {
+									canHoist = true
+								}
+								.ConstSliceBytes(_, _, _) => {
+									canHoist = true
+								}
+								.ConstFloat(_, _, _) => {
+									canHoist = true
+								}
+								.FieldAddr(_, b, _) => {
+									canHoist = canHoistInv(b)
+								}
+								.IndexAddr(_, b, ix, _) => {
+									let isPtrBase = b >= 0 && b < nV &&
+										(match fn.vregs[b].kind {
+										.Ptr => true
+										_ => false
+									})
+									canHoist = isPtrBase && canHoistInv(b) && canHoistInv(ix)
+								}
+								.SlotAddr(_, sid) => {
+									if sid >= 0 && sid < nSlots && slotReadOnly[sid] {
+										let entryLet = slotStoreCnt[sid] == 1 && slotMaxStoreBlk[sid] == 0 && hdr > 0
+										if (lbi == hdr && !loopHasMemWrite) ||
+												((isParamSlot[sid] || entryLet) &&
+												(!fn.slots[sid].isGcRoot || fn.isNoGC || !loopHasHeaderOrCallWrite)) {
+											canHoist = true
+										}
+									}
+								}
+								.Load(_, a, off, _, lsz) => {
+									if canHoistSingleDefInv(a) && addrSlot[a] >= 0 {
+										let sid = addrSlot[a]
+										let totOff = addrOff[a] + off
+										let entryLet = slotStoreCnt[sid] == 1 && slotMaxStoreBlk[sid] == 0 && hdr > 0
+										if slotReadOnly[sid] && off >= 0 && totOff >= 0 &&
+												totOff + lsz <= fn.slots[sid].size {
+											if (lbi == hdr && !loopHasMemWrite) ||
+													((isParamSlot[sid] || entryLet) &&
+													(!fn.slots[sid].isGcRoot || fn.isNoGC || !loopHasHeaderOrCallWrite)) {
+												canHoist = true
+											}
+										}
+									}
+								}
+								.GcLoad(_, base, off, lk, lsz) => {
+									if !loopHasHeaderOrCallWrite &&
+											canHoistSingleDefInv(base) && !isConstNull[base] &&
+											sem.IsListType(fn.vregs[base].linType) &&
+											(lbi == hdr || listKnownNonNull[base]) {
+										match lk {
+											.Ptr => {
+												if off == 0 && lsz == vd.size {
+													let isRefBase = match fn.vregs[base].kind {
+														.Ref => true
+														_ => false
+													}
+													if fn.isNoGC || !loopHasGcPoint {
+														canHoist = true
+													} else if isRefBase {
+														canHoist = true
+														hoistPinBase = base
+													}
+												}
+											}
+											.I64 => {
+												if off == 8 && lsz == 8 {
+													canHoist = true
+												}
+											}
+											_ => {}
+										}
+									}
+								}
+								.UnaryOp(_, _, s, _) => {
+									canHoist = canHoistInv(s)
+								}
+								.Cast(_, s, _, _) => {
+									canHoist = canHoistInv(s)
+								}
+								.Cmp(_, _, l, r, _) => {
+									canHoist = canHoistInv(l) && canHoistInv(r)
+								}
+								.BinOp(_, op, l, r, _) => {
+									canHoist = op != "/" && op != "%" && canHoistInv(l) && canHoistInv(r)
+								}
+								.CallDirect(_, sym, args, _, _) => {
+									if !loopHasHeaderOrCallWrite &&
+											(sym == "lin_list_len" || sym == "lin_str_len") &&
+											args.Len() == 1 && canHoistSingleDefInv(args[0]) &&
+											(lbi == hdr || (sym == "lin_list_len" && listKnownNonNull[args[0]])) {
+										canHoist = true
+									}
+								}
+								_ => {}
+							}
+						} else if vd.size == 1 || vd.size == 2 || vd.size == 4 || vd.size == 8 {
+							match inst {
+								.Load(_, a, off, _, lsz) => {
+									if canHoistSingleDefInv(a) && addrSlot[a] >= 0 {
+										let sid = addrSlot[a]
+										if isParamSlot[sid] && !slotWritten[sid] &&
+												(!fn.slots[sid].isGcRoot || fn.isNoGC || !loopHasHeaderOrCallWrite) &&
+												off >= 0 && off + lsz <= fn.slots[sid].size {
+											canHoist = true
+										}
+									}
+								}
+								_ => {}
+							}
+						}
+					}
+					if canHoist {
+						fn.blocks[pre].insts.Push(inst)
+						if hoistPinBase >= 0 && pinStamp[hoistPinBase] != activePinStamp {
+							pinStamp[hoistPinBase] = activePinStamp
+							fn.blocks[pre].insts.Push(.PinEnter(hoistPinBase))
+							pinExitBases.Push(hoistPinBase)
+						}
+						defBlk[d] = pre
+						defInLoopStamp[d] = 0
+						hoistedAny = true
+					} else {
+						if wIdx != rIdx {
+							blk.insts[wIdx] = inst
+						}
+						wIdx += 1
+					}
+					rIdx += 1
+				}
+				for blk.insts.Len() > wIdx {
+					_ = blk.insts.Pop()
+				}
+			}
+			if !hoistedAny {
+				break
+			}
+			pass += 1
+		}
+
+		// Affine IndexAddr reassociation:
+		// `IndexAddr(base, BinOp("+", invOff, varIdx, I64/U64), stride)` ->
+		//   pre:  rowPtr = IndexAddr(base, invOff, stride)
+		//   body: IndexAddr(rowPtr, varIdx, stride)
+		// Exact modulo 2^64 (64-bit integer addition + pointer arithmetic distributes bit-for-bit).
+		reassocBase.Clear()
+		reassocOff.Clear()
+		reassocStride.Clear()
+		reassocReg.Clear()
+		for lbi in lp.blks {
+			let blk = fn.blocks[lbi]
+			let nI = blk.insts.Len()
+			var rIdx = 0
+			for rIdx < nI {
+				match blk.insts[rIdx] {
+					.IndexAddr(d, base, ix, stride) => {
+						if d >= 0 && d < nV && defCnt[d] == 1 && stride > 0 && base >= 0 &&
+								base < nV &&
+								(match fn.vregs[base].kind {
+								.Ptr => true
+								_ => false
+							}) &&
+								canHoistInv(base) && ix >= 0 && ix < nV && !canHoistInv(ix) {
+							let ax = if addMoveSrc[ix] >= 0 {
+								addMoveSrc[ix]
+							} else {
+								ix
+							}
+							if ax >= 0 && ax < nV && addBinL[ax] >= 0 && addBinR[ax] >= 0 {
+								let al = addBinL[ax]
+								let ar = addBinR[ax]
+								var invOff = -1
+								var varIdx = -1
+								if canHoistInv(al) && !canHoistInv(ar) {
+									invOff = al
+									varIdx = ar
+								} else if canHoistInv(ar) && !canHoistInv(al) {
+									invOff = ar
+									varIdx = al
+								}
+								if invOff >= 0 && varIdx >= 0 {
+									var rowPtr = -1
+									var ri = 0
+									for ri < reassocReg.Len() {
+										if reassocBase[ri] == base &&
+												reassocOff[ri] == invOff &&
+												reassocStride[ri] == stride {
+											rowPtr = reassocReg[ri]
+											break
+										}
+										ri += 1
+									}
+									if rowPtr < 0 {
+										rowPtr = fn.vregs.Len()
+										fn.vregs.Push(IrVReg{
+											id: rowPtr
+											kind: .Ptr
+											linType: fn.vregs[d].linType
+											size: fn.vregs[d].size
+										})
+										fn.blocks[pre].insts.Push(.IndexAddr(rowPtr, base, invOff, stride))
+										defCnt.Push(1)
+										defBlk.Push(pre)
+										defInB0.Push(pre == 0)
+										defInLoopStamp.Push(0)
+										addrSlot.Push(-1)
+										addrOff.Push(0)
+										isIndexElemAddr.Push(true)
+										isConstNull.Push(false)
+										listKnownNonNull.Push(false)
+										addBinL.Push(-1)
+										addBinR.Push(-1)
+										addMoveSrc.Push(-1)
+										pinStamp.Push(0)
+										nV += 1
+										reassocBase.Push(base)
+										reassocOff.Push(invOff)
+										reassocStride.Push(stride)
+										reassocReg.Push(rowPtr)
+									}
+									blk.insts[rIdx] = .IndexAddr(d, rowPtr, varIdx, stride)
+								}
+							}
+						}
+					}
+					_ => {}
+				}
+				rIdx += 1
+			}
+		}
+
+		for pb in pinExitBases {
+			fn.blocks[maxLoopBlk].insts.Push(.PinExit(pb))
+		}
+	}
+}
+
+fun IrRangesOverlap(aStart: I64, aEnd: I64, bStart: I64, bEnd: I64) -> Bool {
+	aStart < bEnd && bStart < aEnd
+}
+
+fun IrInsertLoopBlockAt(fn: ^IrFunc, insertIdx: I64, newBlk: ^IrBlock) {
+	let nOld = fn.blocks.Len()
+	let nextBlks: List[^IrBlock] = List[^IrBlock].WithCapacity(nOld + 1)
+	var i = 0
+	for i < nOld {
+		if i == insertIdx {
+			newBlk.id = insertIdx
+			nextBlks.Push(newBlk)
+		}
+		let b = fn.blocks[i]
+		let nid = if i >= insertIdx { i + 1 } else { i }
+		b.id = nid
+		b.term = match b.term {
+			.Br(t) => IrTerm.Br(if t >= insertIdx { t + 1 } else { t })
+			.CondBr(c, tb, eb) => IrTerm.CondBr(
+				c,
+				if tb >= insertIdx { tb + 1 } else { tb },
+				if eb >= insertIdx { eb + 1 } else { eb },
+			)
+			.Switch(v, vals, cases, db) => {
+				let nc: List[I64] = []
+				for cb in cases {
+					nc.Push(if cb >= insertIdx { cb + 1 } else { cb })
+				}
+				IrTerm.Switch(v, vals, nc, if db >= insertIdx { db + 1 } else { db })
+			}
+			_ => b.term
+		}
+		nextBlks.Push(b)
+		i += 1
+	}
+	if insertIdx >= nOld {
+		newBlk.id = nOld
+		nextBlks.Push(newBlk)
+	}
+	fn.blocks = nextBlks
+}
+
+/// Optimizes loop-invariant and disjoint-index struct field accesses inside natural loops:
+/// - Path A (safe non-nullable `^Struct` GC refs): hoists read-only scalar non-GC fields whose
+///   byte ranges never overlap any field written inside the loop into `lp.pre` (sound even under
+///   arbitrary reference aliasing and 0-trip loops, since `^T` is non-nullable).
+/// - Path B (guarded flat struct-array `*T` `IndexAddr` pointers): inserts a zero-speculation
+///   entry guard before `lp.hdr` so read-only fields hoist into `preHoist` and provably disjoint
+///   outer-element RMW accumulator fields (`bi = base + i`, `bj = base + j` with `j = i + c`, `c >= 1`,
+///   `step == 1`, `j < bound`) stay in scalar registers across the inner loop and write back once on exit.
+fun OptimizeLoopStructFields(fn: ^IrFunc, la0: IrLoopAnalysis) -> Bool {
+	if la0.loops.Len() == 0 || fn.blocks.Len() < 3 || fn.vregs.Len() == 0 {
+		return false
+	}
+	for blk in fn.blocks {
+		for inst in blk.insts {
+			match inst {
+				.RecoverCall(_, _, _, _, _) | .InlineAsm(_, _, _, _) => return false
+				_ => {}
+			}
+		}
+	}
+
+	var anyChanged = false
+	let la = la0
+
+	// Pass A: Safe non-nullable `^Struct` read-only field LICM (no CFG changes, preserves `la`)
+	let nBlksA = fn.blocks.Len()
+	let nV = fn.vregs.Len()
+	let nSlots = fn.slots.Len()
+	let defCnt = IrNewI64List(nV, 0)
+	let defBlk = IrNewI64List(nV, -1)
+	let addrSlot = IrNewI64List(nV, -1)
+	let idxBase = IrNewI64List(nV, -1)
+	let idxIdx = IrNewI64List(nV, -1)
+	let idxStride = IrNewI64List(nV, 0)
+	let constHas = IrNewBoolList(nV, false)
+	let constVal = IrNewI64List(nV, 0)
+	var bi = 0
+	for bi < nBlksA {
+		for inst in fn.blocks[bi].insts {
+			let d = IrInstDefVReg(inst)
+			if d >= 0 && d < nV {
+				defCnt[d] = defCnt[d] + 1
+				defBlk[d] = bi
+			}
+			match inst {
+				.SlotAddr(sd, sid) => {
+					if sd >= 0 && sd < nV && sid >= 0 && sid < nSlots {
+						addrSlot[sd] = sid
+					}
+				}
+				.IndexAddr(id, b, ix, st) => {
+					if id >= 0 && id < nV && st > 0 {
+						idxBase[id] = b
+						idxIdx[id] = ix
+						idxStride[id] = st
+					}
+				}
+				.ConstInt(cd, cv, _) => {
+					if cd >= 0 && cd < nV {
+						constHas[cd] = true
+						constVal[cd] = cv
+					}
+				}
+				_ => {}
+			}
+		}
+		bi += 1
+	}
+	var vi = 0
+	for vi < nV {
+		if defCnt[vi] != 1 {
+			addrSlot[vi] = -1
+			idxBase[vi] = -1
+			idxIdx[vi] = -1
+			idxStride[vi] = 0
+			constHas[vi] = false
+		}
+		vi += 1
+	}
+
+	var li = la.loops.Len() - 1
+	for li >= 0 {
+		let lp = la.loops[li]
+		li -= 1
+		let pre = lp.pre
+		let hdr = lp.hdr
+		let preOk = match fn.blocks[pre].term {
+			.Br(t) => t == hdr
+			_ => false
+		}
+		if !preOk {
+			continue
+		}
+		let slotWr: Set[I64] = []
+		let refWrType: List[String] = []
+		let refWrStart: List[I64] = []
+		let refWrEnd: List[I64] = []
+		var okRefLp = true
+		var hasAnyRefWr = false
+		for lbi in lp.blks {
+			for inst in fn.blocks[lbi].insts {
+				match inst {
+					.Store(sa, off, _, _, sz) | .RawStore(sa, off, _, _, sz) | .GcStore(sa, off, _, _, sz) => {
+						if sa >= 0 && sa < nV && addrSlot[sa] >= 0 {
+							slotWr.Add(addrSlot[sa])
+						} else if IrIsTypedNonListRefVReg(fn, sa) && off >= 0 && sz > 0 {
+							refWrType.Push(fn.vregs[sa].linType)
+							refWrStart.Push(off)
+							refWrEnd.Push(off + sz)
+							hasAnyRefWr = true
+						} else {
+							okRefLp = false
+							break
+						}
+					}
+					.CopyMem(_, _, _) | .ZeroMem(_, _) | .AtomicOp(_, _, _, _, _, _) |
+						.CallExtern(_, _, _, _, _, _, _, _) | .CallIndirect(_, _, _, _, _, _) |
+						.CallDyn(_, _, _, _, _, _) | .GcAlloc(_, _, _) | .DeferPush(_, _, _) |
+						.DeferRunUntil(_) => {
+						okRefLp = false
+						break
+					}
+					.CallDirect(_, sym, _, _, _) => {
+						if !IrIsReadOnlyCallSym(sym) {
+							okRefLp = false
+							break
+						}
+					}
+					_ => {}
+				}
+			}
+			if !okRefLp {
+				break
+			}
+		}
+		if !okRefLp || !hasAnyRefWr {
+			continue
+		}
+
+		// Map local slots initialized to a `^Struct` in `lp.pre` and never written in `lp.blks`
+		let slotToPreRef: Map[I64, I64] = [:]
+		for inst in fn.blocks[pre].insts {
+			match inst {
+				.Store(sa, off, sv, _, _) | .GcStore(sa, off, sv, _, _) => {
+					if sa >= 0 && sa < nV && off == 0 && addrSlot[sa] >= 0 {
+						let sid = addrSlot[sa]
+						if !slotWr.Has(sid) {
+							if IrIsTypedNonListRefVReg(fn, sv) && sv < nV && defCnt[sv] == 1 &&
+									(defBlk[sv] == pre || (defBlk[sv] >= 0 && IrDomTreeDominates(la, defBlk[sv], pre))) {
+								slotToPreRef.Set(sid, sv)
+							} else {
+								slotToPreRef.Set(sid, -1)
+							}
+						}
+					}
+				}
+				_ => {}
+			}
+		}
+		// Map loop-local loads of those read-only slots back to the preheader `^Struct` vreg
+		let refAlias: Map[I64, I64] = [:]
+		for lbi in lp.blks {
+			for inst in fn.blocks[lbi].insts {
+				match inst {
+					.Load(ld, laV, loff, _, _) | .GcLoad(ld, laV, loff, _, _) => {
+						if ld >= 0 && ld < nV && defCnt[ld] == 1 && loff == 0 && laV >= 0 &&
+								laV < nV && addrSlot[laV] >= 0 {
+							let sid = addrSlot[laV]
+							if let .Some(preRef) = slotToPreRef.Get(sid) {
+								if preRef >= 0 {
+									refAlias.Set(ld, preRef)
+								}
+							}
+						}
+					}
+					.Move(md, ms, _, _) => {
+						if md >= 0 && md < nV && defCnt[md] == 1 {
+							if let .Some(preRef) = refAlias.Get(ms) {
+								refAlias.Set(md, preRef)
+							}
+						}
+					}
+					_ => {}
+				}
+			}
+		}
+
+		let hBase: List[I64] = []
+		let hOff: List[I64] = []
+		let hKC: List[I64] = []
+		let hSz: List[I64] = []
+		let hVReg: List[I64] = []
+		for lbi in lp.blks {
+			let blk = fn.blocks[lbi]
+			var ii = 0
+			for ii < blk.insts.Len() {
+				var ld = -1
+				var laV = -1
+				var loff = 0
+				var lk: IrValKind = .Void
+				var lsz = 0
+				match blk.insts[ii] {
+					.Load(d, a, off, k, sz) => {
+						ld = d
+						laV = a
+						loff = off
+						lk = k
+						lsz = sz
+					}
+					.RawLoad(d, a, off, k, sz) => {
+						ld = d
+						laV = a
+						loff = off
+						lk = k
+						lsz = sz
+					}
+					.GcLoad(d, a, off, k, sz) => {
+						ld = d
+						laV = a
+						loff = off
+						lk = k
+						lsz = sz
+					}
+					_ => {}
+				}
+				if ld >= 0 && ld < nV && defCnt[ld] == 1 && loff >= 0 && lsz > 0 && lsz <= 8 &&
+						!IrIsAggKind(lk) &&
+						(match lk {
+						.Ref => false
+						_ => true
+					}) {
+					var baseRef = refAlias.GetOr(laV, -1)
+					if baseRef < 0 && IrIsTypedNonListRefVReg(fn, laV) && laV < nV &&
+							defCnt[laV] == 1 &&
+							(defBlk[laV] == 0 || defBlk[laV] == pre ||
+							(defBlk[laV] >= 0 && defBlk[laV] < hdr && IrDomTreeDominates(la, defBlk[laV], pre))) {
+						baseRef = laV
+					}
+					if baseRef >= 0 {
+						let bType = fn.vregs[baseRef].linType
+						var overlaps = false
+						var wi = 0
+						for wi < refWrType.Len() {
+							if refWrType[wi] == bType &&
+									IrRangesOverlap(loff, loff + lsz, refWrStart[wi], refWrEnd[wi]) {
+								overlaps = true
+								break
+							}
+							wi += 1
+						}
+						if !overlaps {
+							let kc = IrKindCode(lk)
+							var hv = -1
+							var hi = 0
+							for hi < hBase.Len() {
+								if hBase[hi] == baseRef && hOff[hi] == loff && hKC[hi] == kc && hSz[hi] == lsz {
+									hv = hVReg[hi]
+									break
+								}
+								hi += 1
+							}
+							if hv < 0 && hBase.Len() < 8 {
+								hv = fn.vregs.Len()
+								fn.vregs.Push(IrVReg{
+									id: hv
+									kind: lk
+									linType: fn.vregs[ld].linType
+									size: lsz
+								})
+								fn.blocks[pre].insts.Push(.Load(hv, baseRef, loff, lk, lsz))
+								hBase.Push(baseRef)
+								hOff.Push(loff)
+								hKC.Push(kc)
+								hSz.Push(lsz)
+								hVReg.Push(hv)
+							}
+							if hv >= 0 {
+								blk.insts[ii] = .Move(ld, hv, lk, lsz)
+								anyChanged = true
+							}
+						}
+					}
+				}
+				ii += 1
+			}
+		}
+	}
+
+	// Pass B: Guarded flat struct-array `*T` read-only LICM + disjoint-index RMW accumulator promotion
+	var guardRounds = 0
+	for guardRounds < 4 {
+		let curLa = if guardRounds == 0 {
+			la
+		} else {
+			IrAnalyzeFuncLoops(fn)
+		}
+		if curLa.loops.Len() == 0 {
+			break
+		}
+		let curNBlks = fn.blocks.Len()
+		let curNV = fn.vregs.Len()
+		let curNSlots = fn.slots.Len()
+		let cDefCnt = IrNewI64List(curNV, 0)
+		let cDefBlk = IrNewI64List(curNV, -1)
+		let cUsedOutsideDefBlk = IrNewBoolList(curNV, false)
+		let cAddrSlot = IrNewI64List(curNV, -1)
+		let cSlotEscaped = IrNewBoolList(curNSlots, false)
+		let cIdxBase = IrNewI64List(curNV, -1)
+		let cIdxIdx = IrNewI64List(curNV, -1)
+		let cIdxStride = IrNewI64List(curNV, 0)
+		let cConstHas = IrNewBoolList(curNV, false)
+		let cConstVal = IrNewI64List(curNV, 0)
+		var csi0 = 0
+		for csi0 < curNSlots {
+			if fn.slots[csi0].isPinned || fn.slots[csi0].isVarParam {
+				cSlotEscaped[csi0] = true
+			}
+			csi0 += 1
+		}
+		var cbi = 0
+		for cbi < curNBlks {
+			for inst in fn.blocks[cbi].insts {
+				let d = IrInstDefVReg(inst)
+				if d >= 0 && d < curNV {
+					cDefCnt[d] = cDefCnt[d] + 1
+					cDefBlk[d] = cbi
+				}
+				match inst {
+					.SlotAddr(sd, sid) => {
+						if sd >= 0 && sd < curNV && sid >= 0 && sid < curNSlots {
+							if cAddrSlot[sd] >= 0 && cAddrSlot[sd] != sid {
+								cSlotEscaped[cAddrSlot[sd]] = true
+								cSlotEscaped[sid] = true
+							}
+							cAddrSlot[sd] = sid
+						}
+					}
+					.IndexAddr(id, b, ix, st) => {
+						if id >= 0 && id < curNV && st > 0 {
+							cIdxBase[id] = b
+							cIdxIdx[id] = ix
+							cIdxStride[id] = st
+						}
+					}
+					.ConstInt(cd, cv, _) => {
+						if cd >= 0 && cd < curNV {
+							cConstHas[cd] = true
+							cConstVal[cd] = cv
+						}
+					}
+					_ => {}
+				}
+			}
+			cbi += 1
+		}
+		var cvi = 0
+		for cvi < curNV {
+			if cDefCnt[cvi] != 1 {
+				if cAddrSlot[cvi] >= 0 && cAddrSlot[cvi] < curNSlots {
+					cSlotEscaped[cAddrSlot[cvi]] = true
+				}
+				cAddrSlot[cvi] = -1
+				cIdxBase[cvi] = -1
+				cIdxIdx[cvi] = -1
+				cIdxStride[cvi] = 0
+				cConstHas[cvi] = false
+			}
+			cvi += 1
+		}
+		let markEsc = (v: I64) => {
+			if v >= 0 && v < curNV {
+				let sid = cAddrSlot[v]
+				if sid >= 0 && sid < curNSlots {
+					cSlotEscaped[sid] = true
+				}
+			}
+		}
+		let markUseBlk = (biUse: I64, v: I64) => {
+			if v >= 0 && v < curNV && cDefBlk[v] >= 0 && cDefBlk[v] != biUse {
+				cUsedOutsideDefBlk[v] = true
+			}
+		}
+		cbi = 0
+		for cbi < curNBlks {
+			let cblk = fn.blocks[cbi]
+			for inst in cblk.insts {
+				match inst {
+					.Load(_, a, _, _, _) | .GcLoad(_, a, _, _, _) | .RawLoad(_, a, _, _, _) => {
+						markUseBlk(cbi, a)
+					}
+					.Store(a, _, s, _, _) | .GcStore(a, _, s, _, _) | .RawStore(a, _, s, _, _) => {
+						markUseBlk(cbi, a)
+						markUseBlk(cbi, s)
+						markEsc(s)
+					}
+					.ZeroMem(a, _) => {
+						markUseBlk(cbi, a)
+					}
+					.CopyMem(a, s, _) => {
+						markUseBlk(cbi, a)
+						markUseBlk(cbi, s)
+						markEsc(a)
+						markEsc(s)
+					}
+					.FieldAddr(_, b, _) => {
+						markUseBlk(cbi, b)
+						markEsc(b)
+					}
+					.IndexAddr(_, b, ix, _) => {
+						markUseBlk(cbi, b)
+						markUseBlk(cbi, ix)
+						markEsc(b)
+						markEsc(ix)
+					}
+					.BinOp(_, _, l, r, _) | .Cmp(_, _, l, r, _) => {
+						markUseBlk(cbi, l)
+						markUseBlk(cbi, r)
+						markEsc(l)
+						markEsc(r)
+					}
+					.UnaryOp(_, _, s, _) | .Cast(_, s, _, _) | .Move(_, s, _, _) |
+						.MakeClosure(_, _, s) | .MakeDynBox(_, s, _) | .DynIsType(_, s, _) |
+						.DynDowncast(_, s, _, _, _) | .PinEnter(s) | .PinExit(s) |
+						.DeferRunUntil(s) | .RecoverCall(_, _, s, _, _) | .Panic(s) => {
+						markUseBlk(cbi, s)
+						markEsc(s)
+					}
+					.DeferPush(_, ev, av) => {
+						markUseBlk(cbi, ev)
+						markUseBlk(cbi, av)
+						markEsc(ev)
+						markEsc(av)
+					}
+					.AtomicOp(_, _, p, a, b, _) => {
+						markUseBlk(cbi, p)
+						markUseBlk(cbi, a)
+						markUseBlk(cbi, b)
+						markEsc(p)
+						markEsc(a)
+						markEsc(b)
+					}
+					.CallDirect(_, _, args, _, _) | .CallExtern(_, _, _, args, _, _, _, _) => {
+						for a in args {
+							markUseBlk(cbi, a)
+							markEsc(a)
+						}
+					}
+					.CallIndirect(_, fv, args, _, _, _) | .CallDyn(_, fv, _, args, _, _) => {
+						markUseBlk(cbi, fv)
+						markEsc(fv)
+						for a in args {
+							markUseBlk(cbi, a)
+							markEsc(a)
+						}
+					}
+					.InlineAsm(_, ops, _, _) => {
+						for op in ops {
+							if op.vreg >= 0 {
+								markUseBlk(cbi, op.vreg)
+								markEsc(op.vreg)
+							}
+						}
+					}
+					_ => {}
+				}
+			}
+			match cblk.term {
+				.CondBr(cv, _, _) => {
+					markUseBlk(cbi, cv)
+					markEsc(cv)
+				}
+				.Switch(sv, _, _, _) => {
+					markUseBlk(cbi, sv)
+					markEsc(sv)
+				}
+				.Ret(hv, rv) => {
+					if hv {
+						markUseBlk(cbi, rv)
+						markEsc(rv)
+					}
+				}
+				_ => {}
+			}
+			cbi += 1
+		}
+
+		var didOneGuard = false
+		var cli = curLa.loops.Len() - 1
+		for cli >= 0 && !didOneGuard {
+			let lp = curLa.loops[cli]
+			cli -= 1
+			let pre = lp.pre
+			let hdr = lp.hdr
+			let latch = lp.latch
+			if lp.blks.Len() != 2 || hdr + 1 != latch || pre < 0 || pre >= hdr {
+				continue
+			}
+			let preToHdr = match fn.blocks[pre].term {
+				.Br(t) => t == hdr
+				_ => false
+			}
+			let latchToHdr = match fn.blocks[latch].term {
+				.Br(t) => t == hdr
+				_ => false
+			}
+			if !preToHdr || !latchToHdr {
+				continue
+			}
+			if curLa.predOff[hdr + 1] - curLa.predOff[hdr] != 2 {
+				continue
+			}
+			// Check hdr is a pure CondBr(cmp, latch, exitBlk) or CondBr(cmp, exitBlk, latch)
+			let hdrBlk = fn.blocks[hdr]
+			var hdrCondV = -1
+			var exitBlk = -1
+			var condTrueIsBody = true
+			match hdrBlk.term {
+				.CondBr(cv, tb, eb) => {
+					if tb == latch && eb != hdr && eb != latch {
+						hdrCondV = cv
+						exitBlk = eb
+						condTrueIsBody = true
+					} else if eb == latch && tb != hdr && tb != latch {
+						hdrCondV = cv
+						exitBlk = tb
+						condTrueIsBody = false
+					}
+				}
+				_ => {}
+			}
+			if hdrCondV < 0 || exitBlk < 0 {
+				continue
+			}
+			var hdrPure = true
+			var cmpOp = ""
+			var cmpL = -1
+			var cmpR = -1
+			var cmpK: IrValKind = .Void
+			var cmpFound = false
+			for hinst in hdrBlk.insts {
+				let hd = IrInstDefVReg(hinst)
+				if hd >= 0 && (hd >= curNV || cDefCnt[hd] != 1 || cUsedOutsideDefBlk[hd]) {
+					// Zero-trip preheader guard bypasses `hdrBlk`, so no def in `hdrBlk` may be live outside it.
+					hdrPure = false
+					break
+				}
+				match hinst {
+					.ConstInt(_, _, _) | .Move(_, _, _, _) => {}
+					.Safepoint(ln) => {
+						if ln <= 0 {
+							hdrPure = false
+							break
+						}
+					}
+					.Cmp(cd, op, l, r, k) => {
+						if cd == hdrCondV {
+							cmpOp = op
+							cmpL = l
+							cmpR = r
+							cmpK = k
+							cmpFound = true
+						}
+					}
+					_ => {
+						hdrPure = false
+						break
+					}
+				}
+			}
+			if !hdrPure || !cmpFound || IrKindCode(cmpK) != 4 {
+				continue
+			}
+			// Scan body (`latch`) for strict IndexAddr-only memory stores, trap-freedom, BIV step, and outer biPtr accesses
+			let bodyBlk = fn.blocks[latch]
+			var bodyOk = true
+			let ptrWrBase: List[I64] = []
+			let ptrWrStride: List[I64] = []
+			let ptrWrStart: List[I64] = []
+			let ptrWrEnd: List[I64] = []
+			let ptrWrAddr: List[I64] = []
+			let ptrRdAddr: List[I64] = []
+			var hasUnknownLoad = false
+			var jVar = -1
+			var jStep = 0
+			var jDefInBody = 0
+			var jDefPos = -1
+			var lastMemOrIdxPos = -1
+			var bPos = 0
+			for binst in bodyBlk.insts {
+				match binst {
+					.Store(sa, off, _, _, sz) | .RawStore(sa, off, _, _, sz) => {
+						lastMemOrIdxPos = bPos
+						if sa >= 0 && sa < curNV && cAddrSlot[sa] >= 0 && !cSlotEscaped[cAddrSlot[sa]] {
+							// non-escaping local stack slot write
+						} else if sa >= 0 && sa < curNV && cIdxBase[sa] >= 0 && cIdxStride[sa] > 0 &&
+								off >= 0 && sz > 0 && off + sz <= cIdxStride[sa] {
+							ptrWrBase.Push(cIdxBase[sa])
+							ptrWrStride.Push(cIdxStride[sa])
+							ptrWrStart.Push(off)
+							ptrWrEnd.Push(off + sz)
+							ptrWrAddr.Push(sa)
+						} else {
+							bodyOk = false
+							break
+						}
+					}
+					.Load(_, la, off, _, sz) | .RawLoad(_, la, off, _, sz) => {
+						lastMemOrIdxPos = bPos
+						if la >= 0 && la < curNV && cAddrSlot[la] >= 0 && !cSlotEscaped[cAddrSlot[la]] {
+							// non-escaping local stack slot read
+						} else if la >= 0 && la < curNV && cIdxBase[la] >= 0 && cIdxStride[la] > 0 &&
+								off >= 0 && sz > 0 && off + sz <= cIdxStride[la] {
+							ptrRdAddr.Push(la)
+						} else {
+							hasUnknownLoad = true
+						}
+					}
+					.IndexAddr(_, _, _, _) => {
+						lastMemOrIdxPos = bPos
+					}
+					.BinOp(_, op, _, _, k) => {
+						if (op == "/" || op == "%") && !IrKindIsFloat(k) {
+							bodyOk = false
+							break
+						}
+					}
+					.GcLoad(_, _, _, _, _) | .GcStore(_, _, _, _, _) | .CopyMem(_, _, _) |
+						.ZeroMem(_, _) | .AtomicOp(_, _, _, _, _, _) | .CallDirect(_, _, _, _, _) |
+						.CallExtern(_, _, _, _, _, _, _, _) | .CallIndirect(_, _, _, _, _, _) |
+						.CallDyn(_, _, _, _, _, _) | .GcAlloc(_, _, _) | .DeferPush(_, _, _) |
+						.DeferRunUntil(_) | .DynDowncast(_, _, _, _, _) | .Panic(_) => {
+						bodyOk = false
+						break
+					}
+					.Safepoint(ln) => {
+						if ln <= 0 && !fn.isNoGC {
+							bodyOk = false
+							break
+						}
+					}
+					_ => {}
+				}
+				bPos += 1
+			}
+			if !bodyOk || ptrWrAddr.Len() == 0 {
+				continue
+			}
+
+			// Determine loop BIV `jVar` from header cmp (`j < bound` when condTrueIsBody, or `j >= bound` when !condTrueIsBody)
+			var isStrictLt = false
+			if condTrueIsBody && cmpOp == "<" {
+				jVar = cmpL
+				isStrictLt = true
+			} else if condTrueIsBody && cmpOp == ">" {
+				jVar = cmpR
+				isStrictLt = true
+			} else if !condTrueIsBody && cmpOp == ">=" {
+				jVar = cmpL
+				isStrictLt = true
+			} else if !condTrueIsBody && cmpOp == "<=" {
+				jVar = cmpR
+				isStrictLt = true
+			}
+			if jVar >= 0 && jVar < curNV {
+				bPos = 0
+				for binst in bodyBlk.insts {
+					if IrInstDefVReg(binst) == jVar {
+						jDefInBody += 1
+						jDefPos = bPos
+						match binst {
+							.BinOp(_, op, l, r, k) => {
+								if op == "+" && IrKindCode(k) == 4 {
+									if l == jVar && r >= 0 && r < curNV && cConstHas[r] {
+										jStep = cConstVal[r]
+									} else if r == jVar && l >= 0 && l < curNV && cConstHas[l] {
+										jStep = cConstVal[l]
+									}
+								}
+							}
+							_ => {}
+						}
+					}
+					bPos += 1
+				}
+			}
+
+			// Pick first invariant outer `IndexAddr` pointer `biPtr` loaded inside `bodyBlk`
+			var biPtr = -1
+			for binst in bodyBlk.insts {
+				var laV = -1
+				match binst {
+					.Load(_, a, _, _, _) | .RawLoad(_, a, _, _, _) => {
+						laV = a
+					}
+					_ => {}
+				}
+				if laV >= 0 && laV < curNV && cIdxBase[laV] >= 0 && cIdxStride[laV] > 0 &&
+						cDefCnt[laV] == 1 && cDefBlk[laV] >= 0 &&
+						(cDefBlk[laV] == 0 || cDefBlk[laV] == pre ||
+						(cDefBlk[laV] < hdr && IrDomTreeDominates(curLa, cDefBlk[laV], pre))) {
+					biPtr = laV
+					break
+				}
+			}
+			if biPtr < 0 {
+				continue
+			}
+
+			let biBase = cIdxBase[biPtr]
+			let biIdx = cIdxIdx[biPtr]
+			let biStride = cIdxStride[biPtr]
+
+			// Prove strict disjointness: `jVar` initialized in `pre` to `biIdx + 1` (exact +1 prevents signed I64
+			// wraparound onto `biIdx` for all 64-bit `(biIdx, bound)` under strict `<`), `jStep == 1`, `jVar`
+			// incremented strictly after all memory/IndexAddr ops in `bodyBlk`, `biIdx`/`biPtr`/`biBase`/`jVar`
+			// unmodified in `hdrBlk`, `biIdx` unmodified in `bodyBlk`, and EVERY other load/store address in
+			// `bodyBlk` is either a non-escaping local stack slot or `IndexAddr(biBase, jVar, biStride)`.
+			var biDisjoint = false
+			if isStrictLt && !hasUnknownLoad && jVar >= 0 && jDefInBody == 1 && jStep == 1 &&
+					jDefPos > lastMemOrIdxPos && biIdx >= 0 && biIdx != jVar {
+				var keyMod = false
+				for hinst in hdrBlk.insts {
+					let hd = IrInstDefVReg(hinst)
+					if hd == jVar || hd == biIdx || hd == biPtr || hd == biBase {
+						keyMod = true
+						break
+					}
+				}
+				if !keyMod {
+					for binst in bodyBlk.insts {
+						let bd = IrInstDefVReg(binst)
+						if bd == biIdx || bd == biPtr || bd == biBase {
+							keyMod = true
+							break
+						}
+					}
+				}
+				var jInitNextBi = false
+				if !keyMod && (cDefBlk[biPtr] == pre || cDefCnt[biIdx] == 1) {
+					let preBlk = fn.blocks[pre]
+					var biIdxDefInPre = false
+					for pinst in preBlk.insts {
+						if IrInstDefVReg(pinst) == biIdx {
+							biIdxDefInPre = true
+							break
+						}
+					}
+					if !biIdxDefInPre {
+						var pi0 = preBlk.insts.Len() - 1
+						for pi0 >= 0 {
+							let pinst = preBlk.insts[pi0]
+							if IrInstDefVReg(pinst) == jVar {
+								match pinst {
+									.BinOp(_, op, l, r, k) => {
+										if op == "+" && IrKindCode(k) == 4 {
+											if l == biIdx && r >= 0 && r < curNV &&
+													cConstHas[r] && cConstVal[r] == 1 {
+												jInitNextBi = true
+											} else if r == biIdx && l >= 0 && l < curNV &&
+													cConstHas[l] && cConstVal[l] == 1 {
+												jInitNextBi = true
+											}
+										}
+									}
+									_ => {}
+								}
+								break
+							}
+							pi0 -= 1
+						}
+					}
+				}
+				if jInitNextBi {
+					var allOtherDisjoint = true
+					var wi = 0
+					for wi < ptrWrAddr.Len() {
+						let sa = ptrWrAddr[wi]
+						if sa != biPtr {
+							if cDefBlk[sa] != latch || cIdxBase[sa] != biBase ||
+									cIdxStride[sa] != biStride || cIdxIdx[sa] != jVar {
+								allOtherDisjoint = false
+								break
+							}
+						}
+						wi += 1
+					}
+					var ri = 0
+					for allOtherDisjoint && ri < ptrRdAddr.Len() {
+						let ra = ptrRdAddr[ri]
+						if ra != biPtr {
+							if cDefBlk[ra] != latch || cIdxBase[ra] != biBase ||
+									cIdxStride[ra] != biStride || cIdxIdx[ra] != jVar {
+								allOtherDisjoint = false
+								break
+							}
+						}
+						ri += 1
+					}
+					biDisjoint = allOtherDisjoint
+				}
+			}
+
+			// Collect read-only and (when biDisjoint) RMW scalar fields of `biPtr` inside `bodyBlk`
+			let fOffs: List[I64] = []
+			let fSzs: List[I64] = []
+			let fKinds: List[IrValKind] = []
+			let fTypes: List[String] = []
+			let fIsRmw: List[Bool] = []
+			let fBad: List[Bool] = []
+			var biPtrBad = false
+			let recordBiField = (off: I64, k: IrValKind, sz: I64, lt: String, isWr: Bool) => {
+				if off < 0 || sz <= 0 || sz > 8 || off + sz > biStride || IrIsAggKind(k) {
+					return false
+				}
+				var fi = 0
+				for fi < fOffs.Len() {
+					if fOffs[fi] == off && fSzs[fi] == sz && IrKindCode(fKinds[fi]) == IrKindCode(k) {
+						if isWr {
+							fIsRmw[fi] = true
+						}
+						return true
+					}
+					if IrRangesOverlap(off, off + sz, fOffs[fi], fOffs[fi] + fSzs[fi]) {
+						fBad[fi] = true
+						return true
+					}
+					fi += 1
+				}
+				fOffs.Push(off)
+				fSzs.Push(sz)
+				fKinds.Push(k)
+				fTypes.Push(lt)
+				fIsRmw.Push(isWr)
+				fBad.Push(false)
+				true
+			}
+			for binst in bodyBlk.insts {
+				match binst {
+					.Load(d, a, off, k, sz) | .RawLoad(d, a, off, k, sz) => {
+						if a == biPtr {
+							if d < 0 || d >= curNV || !recordBiField(off, k, sz, fn.vregs[d].linType, false) {
+								biPtrBad = true
+								break
+							}
+						}
+					}
+					.Store(a, off, s, k, sz) | .RawStore(a, off, s, k, sz) => {
+						if a == biPtr {
+							if s < 0 || s >= curNV || !recordBiField(off, k, sz, fn.vregs[s].linType, true) {
+								biPtrBad = true
+								break
+							}
+						}
+					}
+					_ => {}
+				}
+			}
+			if biPtrBad {
+				continue
+			}
+
+			// Filter valid promotable fields (cap at 8 fields to keep XMM pressure spill-free)
+			let selOff: List[I64] = []
+			let selSz: List[I64] = []
+			let selKind: List[IrValKind] = []
+			let selType: List[String] = []
+			let selRmw: List[Bool] = []
+			var anyRmw = false
+			var fi = 0
+			for fi < fOffs.Len() && selOff.Len() < 8 {
+				if !fBad[fi] {
+					let off = fOffs[fi]
+					let sz = fSzs[fi]
+					let isRmw = fIsRmw[fi]
+					var fieldOk = false
+					if isRmw {
+						fieldOk = biDisjoint
+					} else if biDisjoint {
+						fieldOk = true
+					} else {
+						var ov = false
+						var wi = 0
+						for wi < ptrWrAddr.Len() {
+							if ptrWrBase[wi] != biBase || ptrWrStride[wi] != biStride ||
+									IrRangesOverlap(off, off + sz, ptrWrStart[wi], ptrWrEnd[wi]) {
+								ov = true
+								break
+							}
+							wi += 1
+						}
+						fieldOk = !ov
+					}
+					if fieldOk {
+						selOff.Push(off)
+						selSz.Push(sz)
+						selKind.Push(fKinds[fi])
+						selType.Push(fTypes[fi])
+						selRmw.Push(isRmw)
+						if isRmw {
+							anyRmw = true
+						}
+					}
+				}
+				fi += 1
+			}
+			if selOff.Len() == 0 {
+				continue
+			}
+
+			// Allocate register vregs for each selected field
+			let selVReg: List[I64] = []
+			fi = 0
+			for fi < selOff.Len() {
+				let nv = fn.vregs.Len()
+				fn.vregs.Push(IrVReg{
+					id: nv
+					kind: selKind[fi]
+					linType: selType[fi]
+					size: selSz[fi]
+				})
+				selVReg.Push(nv)
+				fi += 1
+			}
+
+			// Rewrite body accesses to `biPtr` fields
+			var ii = 0
+			for ii < bodyBlk.insts.Len() {
+				match bodyBlk.insts[ii] {
+					.Load(d, a, off, k, sz) | .RawLoad(d, a, off, k, sz) => {
+						if a == biPtr {
+							var si = 0
+							for si < selOff.Len() {
+								if selOff[si] == off && selSz[si] == sz && IrKindCode(selKind[si]) == IrKindCode(k) {
+									bodyBlk.insts[ii] = .Move(d, selVReg[si], k, sz)
+									break
+								}
+								si += 1
+							}
+						}
+					}
+					.Store(a, off, s, k, sz) | .RawStore(a, off, s, k, sz) => {
+						if a == biPtr {
+							var si = 0
+							for si < selOff.Len() {
+								if selRmw[si] && selOff[si] == off && selSz[si] == sz &&
+										IrKindCode(selKind[si]) == IrKindCode(k) {
+									bodyBlk.insts[ii] = .Move(selVReg[si], s, k, sz)
+									break
+								}
+								si += 1
+							}
+						}
+					}
+					_ => {}
+				}
+				ii += 1
+			}
+
+			// Clone hdr guard into `lp.pre`, insert `preHoist` right before `hdr` (preserving RPO!),
+			// and (when anyRmw) insert `exitWb` right after `latch` (preserving RPO!).
+			let preBlk = fn.blocks[pre]
+			let hMap: Map[I64, I64] = [:]
+			for hinst in hdrBlk.insts {
+				let d = IrInstDefVReg(hinst)
+				if d >= 0 && d < fn.vregs.Len() {
+					let nv = fn.vregs.Len()
+					let ov = fn.vregs[d]
+					fn.vregs.Push(IrVReg{
+						id: nv
+						kind: ov.kind
+						linType: ov.linType
+						size: ov.size
+					})
+					hMap.Set(d, nv)
+				}
+				let r = (v: I64) => hMap.GetOr(v, v)
+				match hinst {
+					.ConstInt(d0, v0, k0) => preBlk.insts.Push(.ConstInt(r(d0), v0, k0))
+					.Move(d0, s0, k0, sz0) => preBlk.insts.Push(.Move(r(d0), r(s0), k0, sz0))
+					.Cmp(d0, op0, l0, r0, k0) => preBlk.insts.Push(.Cmp(r(d0), op0, r(l0), r(r0), k0))
+					_ => {}
+				}
+			}
+			let clonedCond = hMap.GetOr(hdrCondV, hdrCondV)
+
+			let preHoistInsts: List[IrInst] = []
+			fi = 0
+			for fi < selOff.Len() {
+				preHoistInsts.Push(.Load(selVReg[fi], biPtr, selOff[fi], selKind[fi], selSz[fi]))
+				fi += 1
+			}
+			let preHoistBlk = box IrBlock{
+				id: hdr
+				label: "loop_field_pre"
+				insts: preHoistInsts
+				term: IrTerm.Br(hdr + 1)
+				terminated: true
+			}
+			// Insert `preHoist` at index `hdr`: shifts old `hdr` -> `hdr + 1`, `latch` -> `latch + 1`,
+			// and any `exitBlk >= hdr` -> `exitBlk + 1`.
+			IrInsertLoopBlockAt(fn, hdr, preHoistBlk)
+			let newHdr = hdr + 1
+			let newLatch = latch + 1
+			let newExitAfterPre = if exitBlk >= hdr { exitBlk + 1 } else { exitBlk }
+
+			if anyRmw {
+				let wbInsertIdx = newLatch + 1
+				let finalExit = if newExitAfterPre >= wbInsertIdx {
+					newExitAfterPre + 1
+				} else {
+					newExitAfterPre
+				}
+				let wbInsts: List[IrInst] = []
+				fi = 0
+				for fi < selOff.Len() {
+					if selRmw[fi] {
+						wbInsts.Push(.Store(biPtr, selOff[fi], selVReg[fi], selKind[fi], selSz[fi]))
+					}
+					fi += 1
+				}
+				let wbBlk = box IrBlock{
+					id: wbInsertIdx
+					label: "loop_field_wb"
+					insts: wbInsts
+					term: IrTerm.Br(finalExit)
+					terminated: true
+				}
+				IrInsertLoopBlockAt(fn, wbInsertIdx, wbBlk)
+				fn.blocks[pre].term = if condTrueIsBody {
+					IrTerm.CondBr(clonedCond, hdr, finalExit)
+				} else {
+					IrTerm.CondBr(clonedCond, finalExit, hdr)
+				}
+				fn.blocks[newHdr].term = if condTrueIsBody {
+					IrTerm.CondBr(hdrCondV, newLatch, wbInsertIdx)
+				} else {
+					IrTerm.CondBr(hdrCondV, wbInsertIdx, newLatch)
+				}
+			} else {
+				fn.blocks[pre].term = if condTrueIsBody {
+					IrTerm.CondBr(clonedCond, hdr, newExitAfterPre)
+				} else {
+					IrTerm.CondBr(clonedCond, newExitAfterPre, hdr)
+				}
+			}
+			anyChanged = true
+			didOneGuard = true
+		}
+		if !didOneGuard {
+			break
+		}
+		guardRounds += 1
+	}
+
+	anyChanged
+}
