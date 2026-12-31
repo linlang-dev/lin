@@ -648,6 +648,7 @@ IfExpr = "if" ( "let" Pattern "=" Expr | Expr ) Block [ "else" ( IfExpr | Block 
 - The condition must have type `Bool` (`SEM012`).
 - When used as a value expression, all non-diverging branches must be compatible and an `else` branch is required.
 - Bindings introduced by `if let` are immutable and scoped to the `then` block.
+- `if let` and `for let` require **refutable** patterns; irrefutable patterns (such as bare `if let f = opt`, `if let _ = x`, `if let .(a, b) = pair`, or `for let x = opt`) report `SEM010` (unwrap `Option` explicitly with `.Some(...)`, or use `let` for unconditional bindings).
 
 ### 8.3 Pattern Matching (`match`)
 
@@ -810,7 +811,8 @@ The following trigger undefined behavior (only reachable when `unsafe` operation
     - Control and segment registers: `mov reg, cr0/cr2/cr3/cr4/cr8`, `mov cr0/cr2/cr3/cr4/cr8, reg`, `mov ds/es/fs/gs/ss, reg`, and `mov reg, cs/ds/es/fs/gs/ss` (`mov cs, reg` is strictly rejected with `BE002`);
     - Port I/O: `in al/ax/eax, dx`, `out dx, al/ax/eax`;
     - Displacement and segment-prefixed memory ops (canonical Intel syntax only; non-standard `[gs:...]` / `[fs:...]` is rejected with `BE002`): `mov reg, [base ± imm]` / `mov [base ± imm], reg`, `mov reg, gs:[imm]` / `mov gs:[imm], reg`, `mov reg, fs:[imm]` / `mov fs:[imm], reg`, `mov reg, gs:[base ± imm]` / `mov gs:[base ± imm], reg`, and `mov reg, fs:[base ± imm]` / `mov fs:[base ± imm], reg` (signed 32-bit displacements);
-    - Indirect control transfer and effective-address ops: `call reg` and `jmp reg` (64-bit GPRs `rax..r15` only; 16-bit registers are rejected with `BE002`), plus `lea reg, [rip ± imm]` and `lea reg, [base ± imm]` (signed 32-bit displacements; `lea` strictly rejects `gs:`/`fs:` segment prefixes with `BE002`).
+    - Indirect control transfer and effective-address ops: `call reg` and `jmp reg` (64-bit GPRs `rax..r15` only; 16-bit registers are rejected with `BE002`), plus `lea reg, [rip ± imm]` and `lea reg, [base ± imm]` (signed 32-bit displacements; `lea` strictly rejects `gs:`/`fs:` segment prefixes with `BE002`);
+    - FPU/SSE state save and restore: `fxsave`, `fxrstor`, `fxsave64`, and `fxrstor64`, accepting memory operands `[base ± imm]` as well as segment-prefixed `gs:[imm]`, `fs:[imm]`, `gs:[base ± imm]`, and `fs:[base ± imm]` (signed 32-bit displacements; register operands are rejected with `BE002`).
 - `SizeOf[T]()`, `AlignOf[T]()`, `OffsetOf[T]("field") -> I64`, and `TypeId[T]() -> U64` are safe, `@NoGc` compile-time layout and type-identity primitives (`TypeName[T]() -> String` returns the human-readable type name).
 - `core.mem.VolatileRead` / `core.mem.VolatileWrite` perform volatile memory access (require `unsafe`).
 - `@Align(N)` (`N` positive power of 2, `SEM065`) sets alignment; `@Section(".name")` (must start with `.`, `SEM065`) places symbols in a section; `@Used` prevents DCE pruning of unreferenced functions/methods/globals; `@Packed` removes inter-field padding and sets default alignment to 1 (dereferencing a raw pointer taken to an unaligned field is UB; use `core.mem.ReadUnaligned`/`WriteUnaligned`); `@Union` defines an untagged union `struct` (all fields at offset 0, forbids GC pointers or empty structs `SEM042`, literal initializes at most 1 field, no `==`/`!=`, reading a field requires `unsafe` `SEM040`, writing is safe); `@Interrupt("vector")` (`vector: String`, invalid vector reports `BE006`) defines a bare-metal interrupt handler implying `@NoGc` (`SEM066`) across all 6 bare-metal architectures:
@@ -1224,13 +1226,13 @@ All compiler diagnostics use pure English messages with layered diagnostic codes
 
 | Code | Meaning |
 |---|---|
-| `SEM010` | General type mismatch, invalid operation, integer literal out of range, missing `Eq`/`Hash`/`Ord`, non-managed `fixed` target |
+| `SEM010` | General type mismatch, invalid operation, integer literal out of range, missing `Eq`/`Hash`/`Ord`, non-managed `fixed` target, irrefutable `if let`/`for let` pattern |
 | `SEM011` | Return value type mismatch (including non-`String` `panic` argument) |
 | `SEM012` | Condition or `match` guard is not `Bool` |
 | `SEM015` | Undefined identifier, symbol, function, or method |
 | `SEM016` | Cannot mutate or pass as `var`: `struct` `let` field, immutable binding, `const`, or non-lvalue |
 | `SEM019` | Unknown or unconstructible `struct`/`enum`/variant/field, or missing required field |
-| `SEM026` | Wrong argument count or type-argument count |
+| `SEM026` | Wrong argument or type-argument count, or calling a non-callable value |
 | `SEM031` | Visibility violation (private or cross-package `internal`, cross-package `pub import`, or privilege escalation via `alias`/`pub import`) |
 | `SEM032` | Selective import or re-export symbol does not exist in target module, or invalid alias target (member path, or type parameters / partial specialization on function/const) |
 | `SEM040` | Missing `unsafe` boundary or `fixed` scope (including `&` bypassing `fixed` on managed heap objects) |

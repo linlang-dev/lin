@@ -648,6 +648,7 @@ IfExpr = "if" ( "let" Pattern "=" Expr | Expr ) Block [ "else" ( IfExpr | Block 
 - 条件表达式必须为 `Bool`（`SEM012`）。
 - 作为值表达式使用时，各非发散分支须兼容同一类型（且需有 `else` 分支）。
 - `if let` 的模式绑定不可变，作用域仅限于对应的 `then` 块。
+- `if let` 与 `for let` 要求使用**可反驳（refutable）模式**；不可反驳模式（如裸 `if let f = opt`、`if let _ = x`、`if let .(a, b) = pair`、`for let x = opt` 等）报 `SEM010`（解包 `Option` 须显式写 `.Some(...)`，无条件绑定应使用 `let`）。
 
 ### 8.3 模式匹配 `match`
 
@@ -810,7 +811,8 @@ SelectArm  = "_" Block
     - 控制与段寄存器：`mov reg, cr0/cr2/cr3/cr4/cr8`、`mov cr0/cr2/cr3/cr4/cr8, reg`、`mov ds/es/fs/gs/ss, reg` 与 `mov reg, cs/ds/es/fs/gs/ss`（显式拒绝非法 `mov cs, reg` 并报 `BE002`）；
     - 端口 I/O：`in al/ax/eax, dx`、`out dx, al/ax/eax`；
     - 偏移与段前缀访存（仅接受规范 Intel 语法，非标准 `[gs:...]` / `[fs:...]` 报 `BE002`）：`mov reg, [base ± imm]` / `mov [base ± imm], reg`、`mov reg, gs:[imm]` / `mov gs:[imm], reg`、`mov reg, fs:[imm]` / `mov fs:[imm], reg`、`mov reg, gs:[base ± imm]` / `mov gs:[base ± imm], reg`、`mov reg, fs:[base ± imm]` / `mov fs:[base ± imm], reg`（偏移量须在有符号 32 位范围内）；
-    - 间接控制流与有效地址计算：`call reg`、`jmp reg`（仅接受 64 位 GPR `rax..r15`，16 位寄存器报 `BE002`），以及 `lea reg, [rip ± imm]`、`lea reg, [base ± imm]`（偏移量须在有符号 32 位范围内；`lea` 显式拒绝 `gs:`/`fs:` 段前缀并报 `BE002`）。
+    - 间接控制流与有效地址计算：`call reg`、`jmp reg`（仅接受 64 位 GPR `rax..r15`，16 位寄存器报 `BE002`），以及 `lea reg, [rip ± imm]`、`lea reg, [base ± imm]`（偏移量须在有符号 32 位范围内；`lea` 显式拒绝 `gs:`/`fs:` 段前缀并报 `BE002`）；
+    - FPU/SSE 上下文保存与恢复：`fxsave`、`fxrstor`、`fxsave64`、`fxrstor64`，接受内存操作数 `[base ± imm]` 以及段前缀寻址 `gs:[imm]`、`fs:[imm]`、`gs:[base ± imm]`、`fs:[base ± imm]`（偏移量须在有符号 32 位范围内；显式拒绝寄存器操作数并报 `BE002`）。
 - `SizeOf[T]()`、`AlignOf[T]()`、`OffsetOf[T]("field") -> I64` 与 `TypeId[T]() -> U64` 为安全、`@NoGc` 的编译期布局与类型标识原语（`TypeName[T]() -> String` 返回类型名称字符串）。
 - `core.mem.VolatileRead` / `core.mem.VolatileWrite` 提供易失访存原语（须在 `unsafe` 内调用）。
 - `@Align(N)`（`N` 为正 2 的幂，`SEM065`）控制 `struct` 与全局变量对齐；`@Section(".name")`（须以 `.` 开头，`SEM065`）控制段放置；`@Used` 禁止 DCE 裁剪未直接引用的函数/方法/全局变量；`@Packed` 取消 `struct` 字段间 padding 并将默认对齐设为 1（对其未对齐字段取址后通过常规裸指针直接解引用属于 UB，须改用 `core.mem.ReadUnaligned`/`WriteUnaligned`）；`@Union` 声明无标签联合体 `struct`（所有字段偏移为 0、禁止包含 GC 指针或零字段 `SEM042`、字面量最多初始化 1 个字段、不支持 `==`/`!=`、读取字段须在 `unsafe` 内 `SEM040`，写入字段安全）；`@Interrupt("vector")`（`vector` 为 `String`，非法向量名报 `BE006`）声明隐含 `@NoGc` 的裸机中断处理函数（`SEM066`），覆盖全部 6 个裸机架构：
@@ -1224,13 +1226,13 @@ SeqRest       = "..." [ ident | "_" ] .
 
 | 诊断码 | 含义 |
 |---|---|
-| `SEM010` | 通用类型不匹配、非法操作、整数字面量越界、缺少 `Eq`/`Hash`/`Ord`、`fixed` 非托管目标 |
+| `SEM010` | 通用类型不匹配、非法操作、整数字面量越界、缺少 `Eq`/`Hash`/`Ord`、`fixed` 非托管目标、不可反驳的 `if let`/`for let` 模式 |
 | `SEM011` | 返回值类型不匹配（含 `panic` 实参非 `String`） |
 | `SEM012` | 条件表达式或 `match` 守卫非 `Bool` |
 | `SEM015` | 未定义的标识符、符号、函数或方法 |
 | `SEM016` | 禁止修改或传入 `var`：`struct` `let` 字段、不可变绑定、`const`、非左值 |
 | `SEM019` | 未知或不可构造的 `struct`/`enum`/变体/字段，或缺少必填字段 |
-| `SEM026` | 实参数量或泛型实参数量不匹配 |
+| `SEM026` | 实参数量或泛型实参数量不匹配，或调用非可调用目标 |
 | `SEM031` | 可见性越权（私有或跨包 `internal`、跨包 `pub import`、经由 `alias`/`pub import` 提权导出非公开项） |
 | `SEM032` | 选择性导入或重导出的符号在目标模块中不存在，或非法别名目标（成员路径、函数/常量附带泛型参数或偏特化） |
 | `SEM040` | 缺少 `unsafe` 边界或 `fixed` 作用域（含对托管堆绕过 `fixed` 取址） |
