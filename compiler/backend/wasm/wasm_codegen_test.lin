@@ -4,8 +4,10 @@ import std.testing
 import std.fs
 import std.process
 import diag
+import ir
 import syntax
 import target
+import backend.natcore
 
 fun WasmReadU32LebAt(bytes: List[U8], var pos: I64) -> I64 {
 	var res: I64 = 0
@@ -754,5 +756,532 @@ fun TestWasm32Simd256SroaSplitCodegenAndRuntime(t: ^testing.Test) {
 	if let .Some(nr) = RunNodeScript(js, wasmPath) {
 		t.Equal(nr.status, 0, "node simd256_sroa failed: " + nr.stdout + nr.stderr)
 		t.Assert(nr.stdout.Contains("wasm-simd256-sroa-ok"), "unexpected stdout: " + nr.stdout)
+	}
+}
+
+@Test
+fun TestWasm32MultiBackEdgeCondBrAndSwitchLiveness(t: ^testing.Test) {
+	// 1. Source-level E2E repro of the EvalMatchGuardIs multi-backedge CondBr failure
+	//    across --opt none / --opt default / --opt speed (must return 12, 7, 42, not 0).
+	let src = """
+		enum Shape {
+			Circle(I64)
+			Rect(I64, I64)
+			Point{ x: I64; y: I64 }
+		}
+
+		fun EvalMatchGuardIs(sh: Shape, scale: ?I64) -> I64 {
+			match sh {
+				.Circle(r) if scale is .Some(s) && s > 0 => r * s
+				.Circle(r) => r + 100
+				.Rect(w, h) if scale is .Some(s) && w > 0 => (w + h) * s
+				.Point{ x: px; y: 0 } => px * 10
+				_ => -1
+			}
+		}
+
+		@Export("guard_circle_some")
+		pub fun GuardCircleSome() -> I64 {
+			EvalMatchGuardIs(.Circle(4), .Some(3))
+		}
+
+		@Export("guard_circle_neg")
+		pub fun GuardCircleNeg() -> I64 {
+			EvalMatchGuardIs(.Circle(4), .Some(-1))
+		}
+
+		@Export("guard_rect_some")
+		pub fun GuardRectSome() -> I64 {
+			EvalMatchGuardIs(.Rect(2, 5), .Some(6))
+		}
+
+		@Export("guard_point")
+		pub fun GuardPoint() -> I64 {
+			EvalMatchGuardIs(.Point{ x: 7; y: 0 }, .None)
+		}
+
+		pub fun Main() -> I64 { 0 }
+		"""
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0, diag.JoinDiags(pr.errors, "\n"))
+	let noneSpec = target.TargetSpec{ arch: .Wasm32; os: .None }
+	let emptyHot: Set[String] = []
+	let hotCfg = box natcore.HotBuildConfig{ enabled: false; hotFilePaths: emptyHot; metaOutPath: "" }
+	let tmpDir = t.TempDir()
+
+	let optModes: List[ir.IrOptMode] = [.None, .Default, .Speed]
+	let optLabels: List[String] = ["none", "default", "speed"]
+	let guardJs = #"""
+		import fs from 'node:fs';
+		const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+		const e = new WebAssembly.Instance(mod).exports;
+		const checks = [
+		  ['guard_circle_some', e.guard_circle_some(), 12n],
+		  ['guard_circle_neg', e.guard_circle_neg(), 104n],
+		  ['guard_rect_some', e.guard_rect_some(), 42n],
+		  ['guard_point', e.guard_point(), 70n],
+		];
+		for (const [name, got, want] of checks) {
+		  if (got !== want) {
+		    console.error(`${name}: got ${got}, want ${want}`);
+		    process.exit(1);
+		  }
+		}
+		console.log('wasm-guard-ok');
+		"""#
+	var oi = 0
+	for oi < optModes.Len() {
+		let sess = ir.NewCompileSessionForTarget("none", "wasm32")
+		sess.optMode = optModes[oi]
+		let res = CompileNativeWasm32ToBytesImplWithSession([pr.file], [], .None, false, "", noneSpec, hotCfg, sess)
+		t.Equal(res.errors.Len(), 0, "opt=" + optLabels[oi] + ": " + diag.JoinDiags(res.errors, "\n"))
+		let wasmPath = tmpDir + "/guard_" + optLabels[oi] + ".wasm"
+		t.Assert(fs.WriteBytes(wasmPath, res.bytes.AsSlice()).IsOk(), "write " + wasmPath)
+		if RunNodeScript(guardJs, wasmPath) is .Some(nr) {
+			t.Equal(nr.status, 0, "opt=" + optLabels[oi] + " failed: " + nr.stdout + nr.stderr)
+			t.Assert(nr.stdout.Contains("wasm-guard-ok"), "opt=" + optLabels[oi] + " stdout: " + nr.stdout)
+		}
+		oi += 1
+	}
+
+	// 2. Direct IR-level regression covering:
+	//    (a) Multi-backedge CondBr(tb=4, eb=2) where `r` is defined in BLK 3, read in BLK 4,
+	//        and BLK 5 defines clobbering I64 temps before branching back to 4 or 2;
+	//    (b) Multi-backedge Switch(cases=[2, 4], defB=1) where `r` is defined in BLK 3, read in BLK 4,
+	//        and BLK 5 allocates clobbering I64 temps before switching back to 1, 2, or 4;
+	//    (c) Same-instruction read+def (`v = v + 1`) at BLK 1 entry with non-RPO init in BLK 3 -> BLK 1.
+	let prog = ir.NewEmptyIrProgram()
+	prog.session = ir.NewCompileSessionForTarget("none", "wasm32")
+	prog.session.optMode = .Speed
+
+	let mkV = (id: I64, k: ir.IrValKind, lt: String, sz: I64) => ir.IrVReg{
+		id: id
+		kind: k
+		linType: lt
+		size: sz
+	}
+
+	// (a) condbr_multi_backedge(x: I64, y: I64) -> I64
+	//     B0 -> Br(3); B1 -> unreachable; B2 -> ret -1;
+	//     B3: r = x + 1, Br(6);
+	//     B4: prod = r * s, ret prod;
+	//     B5: z = 0, clob = 999, cmp = s > z, CondBr(cmp, 4, 2)  <-- TWO backward targets (4 and 2)!
+	//     B6: s = y + 2, Br(5)
+	let condFn = box ir.IrFunc{
+		name: "condbr_multi_backedge"
+		linName: "condbr_multi_backedge"
+		params: [
+			ir.IrParam{
+				name: "x"
+				kind: .I64
+				linType: "I64"
+				size: 8
+				slotId: 0
+				isVar: false
+			},
+			ir.IrParam{
+				name: "y"
+				kind: .I64
+				linType: "I64"
+				size: 8
+				slotId: 1
+				isVar: false
+			},
+		]
+		retKind: .I64
+		retType: "I64"
+		retSize: 8
+		slots: [
+			ir.IrSlot{
+				id: 0
+				name: "x"
+				linType: "I64"
+				layoutId: -1
+				size: 8
+				align: 8
+				isGcRoot: false
+				isPinned: false
+				isVarParam: false
+			},
+			ir.IrSlot{
+				id: 1
+				name: "y"
+				linType: "I64"
+				layoutId: -1
+				size: 8
+				align: 8
+				isGcRoot: false
+				isPinned: false
+				isVarParam: false
+			},
+		]
+		vregs: [
+			mkV(0, .Ptr, "*I64", 4), mkV(1, .I64, "I64", 8), mkV(2, .I64, "I64", 8),
+			mkV(3, .I64, "I64", 8), mkV(4, .Ptr, "*I64", 4), mkV(5, .I64, "I64", 8),
+			mkV(6, .I64, "I64", 8), mkV(7, .I64, "I64", 8), mkV(8, .I64, "I64", 8),
+			mkV(9, .Bool, "Bool", 1), mkV(10, .I64, "I64", 8), mkV(11, .I64, "I64", 8),
+		]
+		// r (def B3, read B4)
+		// s (def B6, read B4 & B5)
+		// z = 0 in B5 (would clobber r if [B4,B5] backedge dropped!)
+		// prod in B4
+		// neg1 in B2
+		blocks: [
+			box ir.IrBlock{
+				id: 0
+				label: "entry"
+				insts: []
+				term: .Br(3)
+				terminated: true
+			},
+			box ir.IrBlock{
+				id: 1
+				label: "pad"
+				insts: []
+				term: .Br(2)
+				terminated: true
+			},
+			box ir.IrBlock{
+				id: 2
+				label: "fallback"
+				insts: [.ConstInt(11, -1, .I64)]
+				term: .Ret(true, 11)
+				terminated: true
+			},
+			box ir.IrBlock{
+				id: 3
+				label: "def_r"
+				insts: [
+					.SlotAddr(0, 0), .Load(1, 0, 0, .I64, 8), .ConstInt(2, 1, .I64),
+					.BinOp(3, "+", 1, 2, .I64),
+				]
+				term: .Br(6)
+				terminated: true
+			},
+			box ir.IrBlock{
+				id: 4
+				label: "use_r"
+				insts: [.BinOp(10, "*", 3, 7, .I64)]
+				term: .Ret(true, 10)
+				terminated: true
+			},
+			box ir.IrBlock{
+				id: 5
+				label: "guard_cmp"
+				insts: [.ConstInt(8, 0, .I64), .Cmp(9, ">", 7, 8, .I64)]
+				term: .CondBr(9, 4, 2)
+				terminated: true
+			},
+			box ir.IrBlock{
+				id: 6
+				label: "def_s"
+				insts: [
+					.SlotAddr(4, 1), .Load(5, 4, 0, .I64, 8), .ConstInt(6, 2, .I64),
+					.BinOp(7, "+", 5, 6, .I64),
+				]
+				term: .Br(5)
+				terminated: true
+			},
+		]
+		isNoGC: true
+		isNoReturn: false
+		isExport: true
+		isEntryMain: false
+		hasDefer: false
+		isVarArg: false
+		isBodyLowered: true
+	}
+
+	// (b) switch_multi_backedge(sel: I64, x: I64) -> I64
+	//     B0 -> Br(3); B1 -> ret 111; B2 -> ret 222;
+	//     B3: r = x + 10, Br(5);
+	//     B4: out = r * 3, ret out;
+	//     B5: clob1 = 77, clob2 = 88, sel2 = sel + (clob2 - clob2), Switch(sel2, [0, 1], [2, 4], 1)
+	//         <-- THREE backward targets (1, 2, 4); old code kept min=1 and dropped [B4, B5]!
+	let swFn = box ir.IrFunc{
+		name: "switch_multi_backedge"
+		linName: "switch_multi_backedge"
+		params: [
+			ir.IrParam{
+				name: "sel"
+				kind: .I64
+				linType: "I64"
+				size: 8
+				slotId: 0
+				isVar: false
+			},
+			ir.IrParam{
+				name: "x"
+				kind: .I64
+				linType: "I64"
+				size: 8
+				slotId: 1
+				isVar: false
+			},
+		]
+		retKind: .I64
+		retType: "I64"
+		retSize: 8
+		slots: [
+			ir.IrSlot{
+				id: 0
+				name: "sel"
+				linType: "I64"
+				layoutId: -1
+				size: 8
+				align: 8
+				isGcRoot: false
+				isPinned: false
+				isVarParam: false
+			},
+			ir.IrSlot{
+				id: 1
+				name: "x"
+				linType: "I64"
+				layoutId: -1
+				size: 8
+				align: 8
+				isGcRoot: false
+				isPinned: false
+				isVarParam: false
+			},
+		]
+		vregs: [
+			mkV(0, .Ptr, "*I64", 4), mkV(1, .I64, "I64", 8), mkV(2, .I64, "I64", 8),
+			mkV(3, .I64, "I64", 8), mkV(4, .I64, "I64", 8), mkV(5, .I64, "I64", 8),
+			mkV(6, .I64, "I64", 8), mkV(7, .I64, "I64", 8), mkV(8, .Ptr, "*I64", 4),
+			mkV(9, .I64, "I64", 8), mkV(10, .I64, "I64", 8), mkV(11, .I64, "I64", 8),
+			mkV(12, .I64, "I64", 8), mkV(13, .I64, "I64", 8),
+		]
+		// r (def B3, read B4)
+		// 111
+		// 222
+		// 3
+		// out
+		// sel
+		// clob1 = 77 (would clobber r!)
+		// clob2 = 77
+		// diff = 0
+		// sel2
+		blocks: [
+			box ir.IrBlock{
+				id: 0
+				label: "entry"
+				insts: []
+				term: .Br(3)
+				terminated: true
+			},
+			box ir.IrBlock{
+				id: 1
+				label: "def_arm"
+				insts: [.ConstInt(4, 111, .I64)]
+				term: .Ret(true, 4)
+				terminated: true
+			},
+			box ir.IrBlock{
+				id: 2
+				label: "case0_arm"
+				insts: [.ConstInt(5, 222, .I64)]
+				term: .Ret(true, 5)
+				terminated: true
+			},
+			box ir.IrBlock{
+				id: 3
+				label: "def_r"
+				insts: [
+					.SlotAddr(0, 1), .Load(1, 0, 0, .I64, 8), .ConstInt(2, 10, .I64),
+					.BinOp(3, "+", 1, 2, .I64),
+				]
+				term: .Br(5)
+				terminated: true
+			},
+			box ir.IrBlock{
+				id: 4
+				label: "case1_use_r"
+				insts: [.ConstInt(6, 3, .I64), .BinOp(7, "*", 3, 6, .I64)]
+				term: .Ret(true, 7)
+				terminated: true
+			},
+			box ir.IrBlock{
+				id: 5
+				label: "sw_back"
+				insts: [
+					.SlotAddr(8, 0), .Load(9, 8, 0, .I64, 8), .ConstInt(10, 77, .I64),
+					.ConstInt(11, 77, .I64), .BinOp(12, "-", 10, 11, .I64),
+					.BinOp(13, "+", 9, 12, .I64),
+				]
+				term: .Switch(13, [0, 1], [2, 4], 1)
+				terminated: true
+			},
+		]
+		isNoGC: true
+		isNoReturn: false
+		isExport: true
+		isEntryMain: false
+		hasDefer: false
+		isVarArg: false
+		isBodyLowered: true
+	}
+
+	// (c) same_inst_ubd_backedge(x: I64) -> I64
+	//     B0 -> Br(3);
+	//     B1: clob = 999, slot[0] = clob (live [P1, P1+2]), tmp = 1,
+	//         acc = acc + tmp (same-instruction read+def at P1+4!), ret acc;
+	//     B2: ret 555;
+	//     B3: acc = x + 40, cond = acc > 0, CondBr(cond, 1, 2)
+	//     Without vFirstRead <= vFirstDef, scUbd[acc] would be false, leaving vStarts[acc] = P1+4
+	//     and letting `clob = 999` ([P1, P1+2]) alias and overwrite `acc` before `acc = acc + 1`!
+	let ubdFn = box ir.IrFunc{
+		name: "same_inst_ubd_backedge"
+		linName: "same_inst_ubd_backedge"
+		params: [
+			ir.IrParam{
+				name: "x"
+				kind: .I64
+				linType: "I64"
+				size: 8
+				slotId: 0
+				isVar: false
+			},
+		]
+		retKind: .I64
+		retType: "I64"
+		retSize: 8
+		slots: [
+			ir.IrSlot{
+				id: 0
+				name: "x"
+				linType: "I64"
+				layoutId: -1
+				size: 8
+				align: 8
+				isGcRoot: false
+				isPinned: false
+				isVarParam: false
+			},
+		]
+		vregs: [
+			mkV(0, .Ptr, "*I64", 4), mkV(1, .I64, "I64", 8), mkV(2, .I64, "I64", 8),
+			mkV(3, .I64, "I64", 8), mkV(4, .I64, "I64", 8), mkV(5, .I64, "I64", 8),
+			mkV(6, .I64, "I64", 8), mkV(7, .Bool, "Bool", 1), mkV(8, .Ptr, "*I64", 4),
+			mkV(9, .I64, "I64", 8),
+		]
+		// acc (same-inst read+def at P1+4, init in B3!)
+		// one = 1 in B1
+		// clob = 999 at B1 entry (live [P1, P1+2], would clobber acc!)
+		// zero = 0 in B3
+		// slot0 addr in B1
+		// 555 in B2
+		blocks: [
+			box ir.IrBlock{
+				id: 0
+				label: "entry"
+				insts: []
+				term: .Br(3)
+				terminated: true
+			},
+			box ir.IrBlock{
+				id: 1
+				label: "inc_ret"
+				insts: [
+					.ConstInt(5, 999, .I64), .SlotAddr(8, 0), .Store(8, 0, 5, .I64, 8),
+					.ConstInt(4, 1, .I64), .BinOp(3, "+", 3, 4, .I64),
+				]
+				term: .Ret(true, 3)
+				terminated: true
+			},
+			box ir.IrBlock{
+				id: 2
+				label: "fallback_555"
+				insts: [.ConstInt(9, 555, .I64)]
+				term: .Ret(true, 9)
+				terminated: true
+			},
+			box ir.IrBlock{
+				id: 3
+				label: "init_acc"
+				insts: [
+					.SlotAddr(0, 0), .Load(1, 0, 0, .I64, 8), .ConstInt(2, 40, .I64),
+					.BinOp(3, "+", 1, 2, .I64), .ConstInt(6, 0, .I64), .Cmp(7, ">", 3, 6, .I64),
+				]
+				term: .CondBr(7, 1, 2)
+				terminated: true
+			},
+		]
+		isNoGC: true
+		isNoReturn: false
+		isExport: true
+		isEntryMain: false
+		hasDefer: false
+		isVarArg: false
+		isBodyLowered: true
+	}
+
+	let mainFn = box ir.IrFunc{
+		name: "main"
+		linName: "Main"
+		params: []
+		retKind: .I64
+		retType: "I64"
+		retSize: 8
+		slots: []
+		vregs: [mkV(0, .I64, "I64", 8)]
+		blocks: [
+			box ir.IrBlock{
+				id: 0
+				label: "entry"
+				insts: [.ConstInt(0, 0, .I64)]
+				term: .Ret(true, 0)
+				terminated: true
+			},
+		]
+		isNoGC: true
+		isNoReturn: false
+		isExport: false
+		isEntryMain: true
+		hasDefer: false
+		isVarArg: false
+		isBodyLowered: true
+	}
+
+	prog.funcs.Push(condFn)
+	prog.funcByName.Set("condbr_multi_backedge", 0)
+	prog.funcs.Push(swFn)
+	prog.funcByName.Set("switch_multi_backedge", 1)
+	prog.funcs.Push(ubdFn)
+	prog.funcByName.Set("same_inst_ubd_backedge", 2)
+	prog.funcs.Push(mainFn)
+	prog.funcByName.Set("main", 3)
+
+	let emptyRt: Set[String] = []
+	let emptySyms: Set[String] = []
+	let irRes = EmitMergedIrProgramToWasmBytes(prog, emptyRt, emptySyms, false, noneSpec, false, emptyHot, "")
+	t.Equal(irRes.errors.Len(), 0, "EmitMergedIrProgramToWasmBytes: " + diag.JoinDiags(irRes.errors, "\n"))
+	let irWasm = tmpDir + "/multi_backedge_ir.wasm"
+	t.Assert(fs.WriteBytes(irWasm, irRes.bytes.AsSlice()).IsOk(), "write multi_backedge_ir.wasm")
+	let irJs = #"""
+		import fs from 'node:fs';
+		const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+		const e = new WebAssembly.Instance(mod).exports;
+		const checks = [
+		  ['condbr_multi_backedge(3, 1)', e.condbr_multi_backedge(3n, 1n), 12n],
+		  ['condbr_multi_backedge(3, -5)', e.condbr_multi_backedge(3n, -5n), -1n],
+		  ['switch_multi_backedge(1, 5)', e.switch_multi_backedge(1n, 5n), 45n],
+		  ['switch_multi_backedge(0, 5)', e.switch_multi_backedge(0n, 5n), 222n],
+		  ['switch_multi_backedge(9, 5)', e.switch_multi_backedge(9n, 5n), 111n],
+		  ['same_inst_ubd_backedge(2)', e.same_inst_ubd_backedge(2n), 43n],
+		  ['same_inst_ubd_backedge(-50)', e.same_inst_ubd_backedge(-50n), 555n],
+		];
+		for (const [name, got, want] of checks) {
+		  if (got !== want) {
+		    console.error(`${name}: got ${got}, want ${want}`);
+		    process.exit(1);
+		  }
+		}
+		console.log('wasm-multi-backedge-ir-ok');
+		"""#
+	if RunNodeScript(irJs, irWasm) is .Some(nr) {
+		t.Equal(nr.status, 0, "node multi_backedge_ir failed: " + nr.stdout + nr.stderr)
+		t.Assert(nr.stdout.Contains("wasm-multi-backedge-ir-ok"), "unexpected stdout: " + nr.stdout)
 	}
 }
