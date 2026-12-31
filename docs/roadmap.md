@@ -27,6 +27,7 @@
   - [x] `compiler/syntax/lexer_simd.lin`、`std/bytes`、`std/encoding` 与 `std/crypto`（SHA-NI / AVX2 ChaCha20-Poly1305）核心热点接入 `core.simd` 与硬件指令
   - [ ] 持续扩充运行时位图/扫描 SIMD 化，并基于 `benchmarks/` 15 项（含 7 项 `@NoGc`）跨语言基准持续打磨热点耗时与峰值内存
   - [ ] **普惠 `Map` 与 `String` 拼接优化**：`Map[String, T]` 短键查找快路径（SwissTable 16-way 分组探测 / 硬件 AES-NI 哈希 / 常见值类型直返特化、降低 `states`/`keys`/`vals` 分离 cache miss 与扩容重复哈希）；IR/语义层将字符串 `+` 链中的 `.ToString()` 融合直写目标缓冲以消除中间临时堆分配
+- [ ] **模式匹配布尔表达式 `expr is Pattern`（语言表达力演进）**：将 `is` 作为上下文运算符（与 `as` 一致，不抢占硬保留字）支持一等布尔模式匹配表达式与流敏感绑定作用域（如 `if ready && a is .Some(x) && b is .Some(y) && x < y`、`match` 守卫内二次解包、纯布尔判断 `res is .Ok(_)`），以更优雅、无歧义的方式支持模式链式组合，并与现有 `if let`/`for let` 平滑共存。
 
 ---
 
