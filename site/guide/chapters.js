@@ -727,7 +727,7 @@ export const chapters = [
               ["<code>aarch64-ohos</code> / <code>riscv64-ohos</code> / <code>loongarch64-ohos</code>", "ELF64 <code>.so</code> / <code>.a</code>", "OpenHarmony ARM64, RISC-V 64 &amp; LoongArch64 musl libraries"],
               ["<code>aarch64-ios</code> / <code>aarch64-iossim</code>", "Mach-O 64 <code>.dylib</code> / <code>.a</code>", "iOS &amp; iOS Simulator (<code>@rpath</code> + <code>__.SYMDEF</code>, zero Xcode)"],
               ["<code>wasm32-wasi</code> / <code>wasm32-none</code>", "WebAssembly (<code>.wasm</code>)", "WASI Preview 1 commands and standalone modules with GC, no threads"],
-              ["<code>js</code> / <code>js-web</code> / <code>js-none</code>", "ES Module (<code>.mjs</code>)", "Standalone JS module with WASM32-isomorphic ABI (Node.js &amp; browsers)"],
+              ["<code>js</code> / <code>js-none</code>", "ES Module (<code>.mjs</code>)", "Standalone JS module with WASM32-isomorphic ABI (Node.js &amp; browsers)"],
               ["<code>x86_64-uefi</code> / <code>aarch64-uefi</code> / <code>riscv64-uefi</code> / <code>loongarch64-uefi</code>", "PE32+ (<code>.efi</code>)", "64-bit UEFI applications (<code>@Export(\"efi_main\")</code>, zero external linker)"],
               ["<code>x86_64-none</code> / <code>aarch64-none</code> / <code>loongarch64-none</code>", "ELF64 (<code>.elf</code>)", "64-bit freestanding OS kernels (<code>@Export(\"_start\")</code>)"],
               ["<code>riscv32-none</code> / <code>riscv64-none</code> / <code>thumbv7em-none</code>", "ELF32/64 (<code>.elf</code>) / <code>.bin</code> / <code>.hex</code> / <code>.uf2</code>", "Bare-metal RISC-V 32/64 &amp; ARM Cortex-M MCUs"]
@@ -821,7 +821,7 @@ export const chapters = [
               ["<code>aarch64-ohos</code> / <code>riscv64-ohos</code> / <code>loongarch64-ohos</code>", "ELF64 <code>.so</code> / <code>.a</code>", "OpenHarmony ARM64、RISC-V 64 与 LoongArch64 musl 原生库"],
               ["<code>aarch64-ios</code> / <code>aarch64-iossim</code>", "Mach-O 64 <code>.dylib</code> / <code>.a</code>", "iOS 与模拟器（<code>@rpath</code> + <code>__.SYMDEF</code>，零 Xcode）"],
               ["<code>wasm32-wasi</code> / <code>wasm32-none</code>", "WebAssembly（<code>.wasm</code>）", "WASI Preview 1 命令与独立模块，支持 GC，无线程"],
-              ["<code>js</code> / <code>js-web</code> / <code>js-none</code>", "ES Module（<code>.mjs</code>）", "独立 JS 模块，与 WASM32 同构 ABI（Node.js 与浏览器直跑）"],
+              ["<code>js</code> / <code>js-none</code>", "ES Module（<code>.mjs</code>）", "独立 JS 模块，与 WASM32 同构 ABI（Node.js 与浏览器直跑）"],
               ["<code>x86_64-uefi</code> / <code>aarch64-uefi</code> / <code>riscv64-uefi</code> / <code>loongarch64-uefi</code>", "PE32+（<code>.efi</code>）", "4 架构 64 位 UEFI 应用（<code>@Export(\"efi_main\")</code>，零外部链接器）"],
               ["<code>x86_64-none</code> / <code>aarch64-none</code> / <code>loongarch64-none</code>", "ELF64（<code>.elf</code>）", "64 位无宿主裸机内核（<code>@Export(\"_start\")</code>）"],
               ["<code>riscv32-none</code> / <code>riscv64-none</code> / <code>thumbv7em-none</code>", "ELF32/64（<code>.elf</code>）/ <code>.bin</code> / <code>.hex</code> / <code>.uf2</code>", "RISC-V 32/64 与 ARM Cortex-M 单片机裸机固件"]

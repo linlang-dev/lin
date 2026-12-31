@@ -16,7 +16,7 @@
   - [x] Tier 0 精简对齐（`12 → 10` 符号：`lin_pal_write` + `lin_pal_clock_ns`，8 必选 + 2 可选）与 Tier 1 `PROCESS`（7 符号，`-P pal_process=true`）
   - [x] Tier 1 `NET`（10 符号，`-P pal_net=true`，支持单线程独立运行与开线程协同运行）
   - [x] Tier 1 `THREADS`（7 符号，`-P pal_threads=true`，Futex 极简核驱动 M:N 调度器与并发 GC）
-- [x] **`BuildTarget.IS_BARE` 与 `@NoGc` Stage 2 迁移收口**：引入默认废弃警告 `WARN008`（`@NoGC` / `@file:NoGC` → `@NoGc` / `@file:NoGc`）与 `WARN009`（`BuildTarget.HAS_GC` → `!BuildTarget.IS_BARE`）、LSP Deprecated 标记与 `lin fix` 自动迁移，完成全仓迁移（兼容别名保留至 `0.24` 移除）
+- [x] **`BuildTarget.IS_BARE`、`TargetOS.None` 与旧兼容层收口**：全仓完成 `@NoGc`、`BuildTarget.IS_BARE`、`TargetOS.None`、`alias` 与 `core.alloc` 切换，新增 `bare` 模式编译期拦截 `import std.*`（`SEM065`），并于新 `stage0` 发布后彻底移除旧兼容别名（`TargetOS.Freestanding`、`BuildTarget.HAS_GC`、`@NoGC`、旧 `type` 别名、`I64ToString`、`std.alloc` 与 `WARN007`–`WARN009`）
 - [ ] **`--cpu` 硬件档位与扩展指令演进**：
   - [x] **`--cpu native`**：编译期自动探测本机硬件特征映射（**跨架构交叉编译显式报错拒绝**，专用于本机编译本机运行，不用于跨机分发）
   - [ ] **`--cpu x86-64-v4`**：AVX-512VL 实用加速路线（EVEX 编码、`ymm16–31` 32 寄存器、原生 64-bit `vpmullq`/`vpminsq`/`vprolq`/`vpternlogd` 加速现有 128/256-bit 与密码学/扫描热点，不盲目膨胀公有 512-bit 类型）
@@ -59,7 +59,7 @@
 - [x] **单线程优雅降级与非 `PT_TLS` 模式**：
   - 为原生后端与 `runtime/native/native_gc.lin` 新增单线程模式（复用单线程增量 Mark-Sweep 思路，跳过 STW 挂起信号、`pthread` 锁与 `PAGE_GUARD` 协程栈），并将 `@ThreadLocal` 与 `gGcThread` 降级为普通全局静态变量，消除对宿主 ELF `PT_TLS`（`fs:` / `tpidr_el0`）的硬依赖。
 - [x] **外部 PAL 目标 `--target <arch>-custom` 与静态库交付闭环**：
-  - 明确与现有目标的边界：`*-none`（`bare`：`HAS_GC=false`） / `wasm32-wasi`（`HAS_GC=true, HAS_FS=true, HAS_THREADS=false`） / `*-custom`（默认 `HAS_GC=true` 单线程、`HAS_THREADS/FS/NET/PROCESS=false`，未声明能力一律由 `SEM065` 编译期拦截，绝不提供虚假运行时桩）；
+  - 明确与现有目标的边界：`*-none`（`bare`：`IS_BARE=true`） / `wasm32-wasi`（`IS_BARE=false, HAS_FS=true, HAS_THREADS=false`） / `*-custom`（默认 `IS_BARE=false` 单线程、`HAS_THREADS/FS/NET/PROCESS=false`，未声明能力一律由 `SEM065` 编译期拦截，绝不提供虚假运行时桩）；
   - 以 `--emit staticlib`（`.a`）+ 自动/配套 C 头文件 `lin_pal.h`（10 个 `lin_pal_*` C ABI 声明）及参考 `lin_pal_posix_stub.c` 为一等交付物，支持自研 OS 免改编译器直接链接运行完整 GC 与纯 GC 标准库；
   - **硬性验收门禁**：在 CI（Linux/macOS/Windows）实测 `lin build --target x86_64-custom --emit staticlib` + 外部 C 链接 `lin_pal_posix_stub.c` 跑通 GC 分配/回收、`std.json`、`std.crypto` 与 `recover` 端到端闭环，并校验 `.a` 未定义符号严格为 10 个 `lin_pal_*` 契约的子集。
 
@@ -131,7 +131,7 @@
 - [x] 移动端、FreeBSD、RV64、LoongArch64、静态库（`--static`）与 Linux 四架构默认零 libc 纯 syscall 静态模式（`no_libc = true`）
 - [x] 工程模板与静态包索引（`owner/name`、SemVer、`lin.lock`、`lin search/info/add/remove/fetch/update/publish`）
 - [x] 可选 `--hot-update` 零 JIT 混合热更新模式（全非 bare 平台序言桩、`.lbc` 差量补丁、`std.hot`、`OnReload` 与 `--watch`）
-- [x] JavaScript（ES Module `.mjs`）后端（`--target js` / `js-web` / `js-none`，与 WASM32 同构 32 位线性内存 ABI）
+- [x] JavaScript（ES Module `.mjs`）后端（`--target js` / `js-none`，与 WASM32 同构 32 位线性内存 ABI）
 
 ### M7：工程体验、调试诊断与编译性能
 

@@ -16,7 +16,7 @@ Lin 标准库（`std/`）全部能力裁剪严格绑定 **`BuildTarget.HAS_*` �
 | 自研 OS（Tier 0 / 可选 4 域 Tier 1） | `x86_64-custom` / `aarch64-custom` | `true`（默认单线程；`-P pal_threads=true` 解锁并发 GC） | 默认 `false`（`-P pal_threads=true`） | 默认 `false`（`-P pal_fs=true`） | 默认 `false`（`-P pal_process=true`） | 默认 `false`（`-P pal_net=true`） | 非 `PT_TLS`（全局静态 / `lin_pal_tls_*`） | `--static` `.a` + `lin_pal.h` |
 | 宿主原生 OS | `linux` / `macos` / `windows` / `freebsd` / `android` / `ohos` / `ios` | `true`（多线程 STW） | `true` | `true` | `true` | `true` | `PT_TLS` / OS TLS | 可执行文件 / `.so` / `.a` |
 
-只要目标满足 `!BuildTarget.IS_BARE`（即具备托管运行时，即便 `HAS_THREADS/FS/NET/PROCESS` 全为 `false`），即可**零改动复用**全部 `core.*` 以及全部纯 GC 标准库：`std.alloc`、`std.bytes`、`std.strings`、`std.json`、`std.serde`、`std.crypto`、`std.encoding`、`std.hash`、`std.io`、`std.path`、`std.testing`。
+只要目标满足 `!BuildTarget.IS_BARE`（即具备托管运行时，即便 `HAS_THREADS/FS/NET/PROCESS` 全为 `false`），即可**零改动复用**全部 `core.*` 以及全部纯 GC 标准库：`std.bytes`、`std.strings`、`std.json`、`std.serde`、`std.crypto`、`std.encoding`、`std.hash`、`std.io`、`std.path`、`std.testing`。
 
 ---
 

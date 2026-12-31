@@ -106,14 +106,13 @@ unsafe    var
 | 词素 | 生效位置 |
 |---|---|
 | `alias` | 顶层后接 `ident` 时的统一符号别名声明（覆盖类型、Trait、函数、常量与全局变量） |
-| `type` | 透明类型别名旧语法（`0.22.0` 起作为兼容语法糖保留并默认发 `WARN007`，支持 `lin fix` 一键迁移至 `alias`） |
 | `as` | `import` 模块/符号别名；类型转换表达式 `expr as Type` |
 | `where` | `trait`、`def`、`fun` 的泛型约束子句（禁止用于 `struct` / `enum`） |
 | `dyn` | Trait 对象类型 `dyn Trait` |
 | `file` | 文件级注解前缀 `@file:Attr` |
 | `_` | 显式丢弃 `_ = expr`、`select` 默认分支、通配模式、序列模式忽略剩余 `..._`、`Array[T, _]` 推导长度 |
 
-> `Self` 为保留类型名（词法上为 `ident`，专指外层 `trait`/`def` 的接收者类型，禁止用于声明 `struct`/`enum`/`trait`/`alias`/`type` 或泛型类型参数，违者报 `SEM060`）；`null`、`nil`、`none` 均**不是**关键字，为普通标识符。
+> `Self` 为保留类型名（词法上为 `ident`，专指外层 `trait`/`def` 的接收者类型，禁止用于声明 `struct`/`enum`/`trait`/`alias` 或泛型类型参数，违者报 `SEM060`）；`null`、`nil`、`none` 均**不是**关键字，为普通标识符。
 
 ### 2.5 运算符与标点
 
@@ -424,10 +423,10 @@ fun Make[T](n: I64) -> T where T: FromInt {
 
 - `Any` 为内置空标记 Trait，所有具体类型自动满足。所有 `dyn` 值支持 `d.Is[T]() -> Bool` 与 `d.Downcast[T]() -> ?^T`（基于虚表 `type_id` O(1) 比对，目标类型 `T` 须为具体类型，不允许 `dyn Trait` 跨接口转型，否则报 `SEM050`）。
 
-### 4.10 统一符号别名 `alias`（及旧语法 `type` 演进）
+### 4.10 统一符号别名 `alias`
 
 ```ebnf
-AliasDecl = [ Vis ] ( "alias" | "type" ) ident [ TypeParams ] "=" Type .
+AliasDecl = [ Vis ] "alias" ident [ TypeParams ] "=" Type .
 ```
 
 `alias` 为上下文关键字（仅在顶层声明后接 `ident` 时生效，仍可用作普通局部变量或字段名），与 `pub import mod.sub { A; B as C }` 共享统一的语义表示与以下三条硬约束：
@@ -438,16 +437,11 @@ AliasDecl = [ Vis ] ( "alias" | "type" ) ident [ TypeParams ] "=" Type .
 
 **`internal alias` 可见性规则**：`internal alias` 在同一 `[package]` 内跨子模块可见，可指向本模块或同包其他模块的 `pub`/`internal` 符号，但不可跨包访问，也不可经由 `pub alias` 或 `pub import` 提权为 `pub`（`SEM031`）。
 
-**`type` → `alias` 演进生命周期**：
-- **`0.22.0`**：正式引入 `alias`；旧语法 `type Name[T] = Target` 作为兼容语法糖保留，但编译器默认发出废弃警告 `WARN007`，并支持运行 `lin fix` 一键确定性自动改写为 `alias`（特殊场景可用 `@Suppress("WARN007")` 临时抑制）。
-- **后续过渡版本**：旧 `type` 声明升级为错误宽限期。
-- **`1.0`**：彻底移除旧 `type` 别名声明语法。
-
 ### 4.11 泛型与不变性
 
 - `struct`、`enum`、`trait`、`def`、`fun` 均支持 `[T, U]` 泛型参数。
 - 泛型参数具有不变性。即使 `T` 实现了某个 Trait，也不能将 `List[T]` 隐式解释为 `List[dyn Trait]`。
-- `where` 约束仅允许写在 `trait`、`def`、`fun` 上（`struct` / `enum` / `alias` / `type` 禁止约束）；不支持 `[T: A]` 内联约束，多约束统一使用 `&` 连接（如 `where T: A & B`）。
+- `where` 约束仅允许写在 `trait`、`def`、`fun` 上（`struct` / `enum` / `alias` 禁止约束）；不支持 `[T: A]` 内联约束，多约束统一使用 `&` 连接（如 `where T: A & B`）。
 - 泛型体在声明处按约束单次类型检查；调用点仅做签名实例化（不满足约束报 `SEM061`）。
 - 接收者类型和方法可分别声明类型参数。例如 `def[T] Reading[T]` 中的 `fun With[U](self, note: U) -> struct(T, U)` 通过 `r.With[String]("ok")` 指定 `U`，`T` 来自 `r` 的类型。
 - 带条件的实现只在替换类型实参后满足 `where` 约束时可用。`def[T] Wrap[T]: Tag where T: Tag` 使满足约束的 `Wrap[T]` 实现 `Tag`，不会使所有 `Wrap` 实例都具备该能力。约束不能用来绕过实现唯一性检查。
@@ -500,9 +494,9 @@ Lin 仅允许以下受控隐式转换：
 | 左值（栈变量/字段/定长数组元素） | `*T` | `unsafe &x` | 零分配取物理地址，仅在调用栈帧有效 |
 | `^T` / `String` / `List[T]` / `Slice[T]` | `*...` | `fixed (x) { unsafe x.AsPtr() }` | 托管对象与切片须同时位于 `fixed` 与 `unsafe` 内 |
 | `Array[T, N]` | `Slice[T]` | `arr.AsSlice()` | 零拷贝值视图，满足 `@NoGc` |
-| `String` | `?*U8`（`\0` 结尾） | `std.ffi.ToCString(s)` | 堆分配拷贝并追加 `\0`（含 `\0` 或 OOM 返回 `.None`），需 `unsafe std.alloc.Free` |
+| `String` | `?*U8`（`\0` 结尾） | `std.ffi.ToCString(s)` | 堆分配拷贝并追加 `\0`（含 `\0` 或 OOM 返回 `.None`），需 `unsafe core.alloc.Free` |
 | `*U8` / `*CChar` | `String` | `unsafe std.ffi.StringFromC(p)` | 拷贝至 GC 托管 `String` |
-| 标量 | `String` | `x.ToString()` / `"${x}"` / `DebugString(x)` | 无隐式 `ToString`（`I64ToString` 已废弃） |
+| 标量 | `String` | `x.ToString()` / `"${x}"` / `DebugString(x)` | 无隐式 `ToString` |
 | `String` | `I64` / `U64` / `F64` | `I64.Parse(s)` 等 | 严格解析返回 `?T`（`std.strings`，不做隐式 `Trim()`） |
 
 ### 5.4 `?.`、`?[i]`、`??` 与 `try`
@@ -853,7 +847,7 @@ AttrArg  = [ ident ":" ] Expr .
 | `@Test` | `Func` | 否 | 标记测试函数（无参或 `^testing.Test`） |
 | `@Bench` | `Func` | 否 | 标记基准测试函数（无参或 `^testing.Bench`） |
 | `@Fuzz` | `Func` | 否 | 标记模糊测试函数（`^testing.Fuzz`；`lin test` 默认重放种子，`lin fuzz` 覆盖率引导模糊测试） |
-| `@NoGc` | `Func`, `Method`（及 `@file:`） | 否 | 禁止 GC 堆分配（旧拼写 `@NoGC` / `@file:NoGC` 保留为已废弃兼容别名，默认发 `WARN008`，可由 `lin fix` 自动迁移，`0.24` 移除） |
+| `@NoGc` | `Func`, `Method`（及 `@file:`） | 否 | 禁止 GC 堆分配 |
 | `@Bare` | `Func`, `Method`（及 `@file:`） | 否 | 裸跑无运行时，隐含 `@NoGc` |
 | `@Unsafe` | `Func`, `Method`（及 `@file:`） | 否 | 函数体默认处于 `unsafe` 上下文 |
 | `@PanicHandler` | `Func` | 否 | 全局唯一未捕获崩溃接管（`()` 或 `(String)` -> `Unit`），隐含 `@NoGc` |
@@ -876,7 +870,7 @@ AttrArg  = [ ident ":" ] Expr .
 | `@Union` | `Struct` | 否 | 无标签联合体（禁止 GC 指针 `SEM042`，读取字段须 `unsafe` `SEM040`） |
 | `@Embed(path: String, optional: Bool = false)` | `Const` | 否 | 编译期资源嵌入（`SEM065`） |
 | `@BuildParam(name: String)` | `Const` | 否 | 编译期参数注入（`CLI -P/--param` > `lin.toml [params]` > 代码默认值；省略 `=` 时必填，`SEM065`） |
-| `@Suppress(codes: Slice[String])` | `Struct`, `Enum`, `Trait`, `Def`, `Func`, `Method`, `Const`, `GlobalVar`, `TypeAlias`（及 `@file:`） | **是** | 局部抑制指定警告码（仅接受 Warning 级诊断码如 `WARN001`–`WARN009`、`AUD005`，传 Error 码或未知码报 `SEM047`） |
+| `@Suppress(codes: Slice[String])` | `Struct`, `Enum`, `Trait`, `Def`, `Func`, `Method`, `Const`, `GlobalVar`, `TypeAlias`（及 `@file:`） | **是** | 局部抑制指定警告码（仅接受 Warning 级诊断码如 `WARN001`–`WARN006`、`AUD005`，传 Error 码或未知码报 `SEM047`） |
 | `@GlobalAllocator` | `GlobalVar` | 否 | 指定全局非托管分配器（类型须实现 `core.alloc.Allocator` 且方法全为 `@NoGc`，最多声明一处，`SEM064`；链接期以强符号覆写默认 `@Weak` 实现） |
 | `@When(cond: Bool)` | `Struct`, `Enum`, `Trait`, `Def`, `Func`, `Method`, `Const`, `GlobalVar`, `TypeAlias`（及 `@file:`） | **是** | 条件编译剪枝 |
 | `@ReprC` | `Struct`, `Enum` | 否 | C ABI 兼容布局（`SEM042`） |
@@ -898,7 +892,7 @@ AttrArg  = [ ident ":" ] Expr .
 | 常量 | 类型 | 可选值 / 说明 |
 |---|---|---|
 | `BuildTarget.MODE` | `BuildMode` | `.Normal`（普通构建）、`.Test`（测试）、`.Bench`（基准测试）、`.Fuzz`（模糊测试） |
-| `BuildTarget.OS` | `TargetOS` | `.Windows`、`.Linux`、`.MacOS`、`.FreeBSD`、`.NetBSD`、`.Android`、`.Ohos`、`.Ios`、`.IosSim`、`.Wasi`、`.Custom`、`.None`（匹配 `*-none` 无 OS 目标；`.Freestanding` 为过渡期兼容别名）、`.Uefi` |
+| `BuildTarget.OS` | `TargetOS` | `.Windows`、`.Linux`、`.MacOS`、`.FreeBSD`、`.NetBSD`、`.Android`、`.Ohos`、`.Ios`、`.IosSim`、`.Wasi`、`.Custom`、`.None`（匹配 `*-none` 无 OS 目标）、`.Uefi` |
 | `BuildTarget.ARCH` | `TargetArch` | `.X86_64`、`.AArch64`、`.Wasm32`、`.RiscV32`、`.RiscV64`、`.LoongArch64`、`.Thumbv7em`、`.Js` |
 | `BuildTarget.POINTER_WIDTH` | `I64` | 目标指针位宽（`32` 或 `64`） |
 | `BuildTarget.IS_UNIX` | `Bool` | 是否为类 Unix 目标 |
@@ -908,7 +902,6 @@ AttrArg  = [ ident ":" ] Expr .
 | `BuildTarget.HAS_PROCESS` | `Bool` | 能力位：是否具备进程 / 环境变量 |
 | `BuildTarget.HAS_NET` | `Bool` | 能力位：是否具备网络套接字 |
 | `BuildTarget.HAS_THREADS` | `Bool` | 能力位：是否具备多线程 |
-| `BuildTarget.HAS_GC` | `Bool` | `!BuildTarget.IS_BARE` 的已废弃兼容别名（默认发 `WARN009`，可由 `lin fix` 自动迁移，`0.24` 移除） |
 | `BuildTarget.Param(name: String)` | `String` | 读取编译期参数字符串值（未传为 `""`，可参与 `@When` 比较） |
 | `BuildTarget.ParamBool(name: String)` | `Bool` | 读取编译期布尔参数（`true`/`1` 为真，未传或 `false`/`0` 为假） |
 | `BuildTarget.ParamInt(name: String)` | `I64` | 读取编译期整型参数（未传为 `0`，可参与 `@When` 比较） |
@@ -1000,7 +993,7 @@ fun Mode() -> String { "serial" }
 | `Iter[T]`、`ReadSeq[T]`、`MutSeq[T]` | 迭代按 `Next` 终止条件推进。只读序列与可写序列分别提供读取与原位操作能力 |
 | `ToString`、运算符 Trait | 插值和运算符表达式按第 2.7 节及第 6.4 节选用内建操作或用户实现 |
 | `Channel[T]`、`Task[T]`、`Mutex[T]` | 收发、等待与共享可变状态的同步见第 9 章。时间限制使用 `std.time.Duration` |
-| `core.ffi`、`core.mem`、`core.alloc` | 处理 C 类型、底层内存与显式分配。分配器、长度和对齐必须与释放操作匹配。`std.alloc` 为已弃用的兼容接口 |
+| `core.ffi`、`core.mem`、`core.alloc` | 处理 C 类型、底层内存与显式分配。分配器、长度和对齐必须与释放操作匹配 |
 | `std.ffi` | `ToCString` 返回 `?*U8`。输入含内部 NUL 或分配失败时返回 `.None`。成功时调用者负责用 `core.alloc.Free` 释放。`GcHandle` 必须显式释放或关闭。`DynamicLib` 在动态链接原生平台上按需加载共享库（不适用于默认零 libc 静态 Linux、WASM、JS 或裸机），句柄共享引用并须显式调用 `Close()` |
 | `std.io` | `Reader.Read` 可以短读，`Writer.Write` 可以短写。以 `io.IoError` 报告错误的操作需要显式处理或传播 |
 | `std.serde`、`std.json` | `Serialize` 与 `Deserialize` 按类型提供实现，`json.Encode` 与 `json.Decode[T]` 返回带错误的结果。`json.Parse` 产生动态 `Value` |
@@ -1009,7 +1002,7 @@ fun Mode() -> String { "serial" }
 ### 12.4 目标能力与执行环境
 
 - `BuildTarget.POINTER_WIDTH` 决定 `ISize` 和 `USize` 的位宽。跨边界的布局必须按目标核对，不得把宿主指针宽度用于交叉编译的产物。
-- `HAS_THREADS`、`HAS_FS`、`HAS_NET`、`HAS_PROCESS` 是独立的编译期能力（在 `BuildTarget.IS_BARE == true` 时全为 `false`；`HAS_GC` 为 `!BuildTarget.IS_BARE` 的已废弃兼容别名，默认发 `WARN009`）。能力位为真不保证执行环境已授权某个路径、套接字或进程。调用仍可能失败。
+- `HAS_THREADS`、`HAS_FS`、`HAS_NET`、`HAS_PROCESS` 是独立的编译期能力（在 `BuildTarget.IS_BARE == true` 时全为 `false`）。能力位为真不保证执行环境已授权某个路径、套接字或进程。调用仍可能失败。
 - 原生托管目标可通过 `std.runtime` 访问 GC 统计。调度服务由线程能力控制。WASM 和 JS 的托管目标支持 GC，但不能据此推导可用 `spawn` 或 `select`。
 - 对导出符号的外部调用必须遵从目标 ABI。JS 模块、WASM 模块与原生共享库的宿主加载协议各自独立。通过整数传递线性内存地址时，调用双方须约定有效范围和生命周期。
 
@@ -1069,7 +1062,7 @@ Signature     = "fun" ident [ TypeParams ] "(" [ ParamList ] ")"
                 [ "->" Type ] [ WhereClause ] .
 ParamList     = Param { "," Param } [ "," ] .
 Param         = [ "var" ] ( "self" | ident ":" [ "..." ] Type ) | "..." .
-AliasDecl     = [ Vis ] ( "alias" | "type" ) ident [ TypeParams ] "=" Type .
+AliasDecl     = [ Vis ] "alias" ident [ TypeParams ] "=" Type .
 ConstDecl     = [ Vis ] "const" ident [ ":" Type ] [ "=" Expr ] .
 GlobalLetDecl = [ Vis ] "let" ident [ ":" Type ] "=" Expr .
 GlobalVarDecl = [ Vis ] "unsafe" "var" ident [ ":" Type ] [ "=" Expr ] .
@@ -1278,9 +1271,6 @@ SeqRest       = "..." [ ident | "_" ] .
 | `WARN004` | 未使用的 `import` 或选择性导入项（可由 `lin fix` 自动移除） |
 | `WARN005` | 从未修改的 `var` 局部变量（可由 `lin fix` 自动改为 `let`） |
 | `WARN006` | 通过 `-P`/`--param` 传入但未被任何 `@BuildParam` 或 `BuildTarget.Param*` 消费的构建参数 |
-| `WARN007` | 使用已废弃的 `type` 别名关键字，应改用 `alias`（可由 `lin fix` 自动改写） |
-| `WARN008` | 使用已废弃的 `@NoGC` / `@file:NoGC` 注解拼写，应改用 `@NoGc` / `@file:NoGc`（可由 `lin fix` 自动改写） |
-| `WARN009` | 使用已废弃的 `BuildTarget.HAS_GC` 常量，应改用 `!BuildTarget.IS_BARE` / `BuildTarget.IS_BARE`（可由 `lin fix` 自动改写） |
 | `PKG001` | `lin.toml` 依赖错误 |
 | `PKG002` | 无效 Git 依赖 |
 | `PKG003` | 无法检出依赖版本/引用 |

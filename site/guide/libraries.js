@@ -207,7 +207,6 @@ pub fun Main() -> I64 {
       [["散列与密码库", "Hashing and cryptography"], modules("std.hash std.crypto")],
       [["并发与运行时", "Concurrency and runtime"], modules("std.sync core.sync core.atomic std.runtime std.hot")],
       [["内存与外部调用", "Memory and interop"], modules("core.mem core.alloc core.ffi std.ffi")],
-      [["旧分配接口（已弃用）", "Legacy allocators (deprecated)"], modules("std.alloc")],
       [["硬件", "Hardware"], modules("core.arch core.cpu core.hint core.mmio")],
       [["测试与编译工具", "Testing and build tools"], modules("std.testing std.gen core.audit core.embed")]
     ))

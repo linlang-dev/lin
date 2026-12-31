@@ -106,14 +106,13 @@ unsafe    var
 | Token | Valid Positions |
 |---|---|
 | `alias` | Top-level unified symbol alias declaration when followed by `ident` (covers types, traits, functions, constants, and globals) |
-| `type` | Legacy transparent type alias syntax (kept as syntactic sugar in `0.22.0` with default `WARN007`; auto-migrated to `alias` via `lin fix`) |
 | `as` | `import` module/symbol alias; cast expression `expr as Type` |
 | `where` | Generic constraint clause on `trait`, `def`, `fun` (forbidden on `struct` / `enum`) |
 | `dyn` | Trait object type `dyn Trait` |
 | `file` | File-level attribute prefix `@file:Attr` |
 | `_` | Discard statement `_ = expr`, default `select` arm, wildcard pattern, ignored sequence rest `..._`, inferred `Array[T, _]` length |
 
-> `Self` is a reserved type name (lexed as `ident`, referring to the enclosing `trait`/`def` receiver type; declaring `struct`/`enum`/`trait`/`alias`/`type` or a generic type parameter named `Self` is forbidden and reports `SEM060`). `null`, `nil`, and `none` are **not** keywords; they are ordinary identifiers.
+> `Self` is a reserved type name (lexed as `ident`, referring to the enclosing `trait`/`def` receiver type; declaring `struct`/`enum`/`trait`/`alias` or a generic type parameter named `Self` is forbidden and reports `SEM060`). `null`, `nil`, and `none` are **not** keywords; they are ordinary identifiers.
 
 ### 2.5 Operators and Punctuation
 
@@ -424,10 +423,10 @@ fun Make[T](n: I64) -> T where T: FromInt {
 
 - `Any` is the built-in empty marker trait satisfied by all concrete types. Every `dyn` value supports `d.Is[T]() -> Bool` and `d.Downcast[T]() -> ?^T` via O(1) vtable `type_id` comparison; target type `T` must be a concrete type (cross-interface `dyn Trait` downcasting is rejected at compile time with `SEM050`).
 
-### 4.10 Unified Symbol Aliases (`alias`) and Legacy `type` Evolution
+### 4.10 Unified Symbol Aliases (`alias`)
 
 ```ebnf
-AliasDecl = [ Vis ] ( "alias" | "type" ) ident [ TypeParams ] "=" Type .
+AliasDecl = [ Vis ] "alias" ident [ TypeParams ] "=" Type .
 ```
 
 `alias` is a contextual keyword (recognized at top-level declaration position when followed by `ident`, while remaining usable as an ordinary variable or field name). It shares the unified `AliasMeta` resolution model with `pub import mod.sub { A; B as C }` under three hard constraints:
@@ -438,16 +437,11 @@ AliasDecl = [ Vis ] ( "alias" | "type" ) ident [ TypeParams ] "=" Type .
 
 **`internal alias` visibility rules**: `internal alias` is visible across submodules within the same `[package]`, may target `pub` or `internal` symbols in the same package, is inaccessible across packages, and cannot be escalated to `pub` via `pub alias` or `pub import` (`SEM031`).
 
-**`type` → `alias` evolution lifecycle**:
-- **`0.22.0`**: Introduces `alias`; retains legacy `type Name[T] = Target` as syntactic sugar while emitting deprecation warning `WARN007` by default, with deterministic one-step auto-migration via `lin fix` (and temporary opt-out via `@Suppress("WARN007")`).
-- **Subsequent transition release**: Escalates legacy `type` alias declarations to an error grace period.
-- **`1.0`**: Removes legacy `type` alias declaration syntax.
-
 ### 4.11 Generics and Invariance
 
 - `struct`, `enum`, `trait`, `def`, and `fun` accept `[T, U]` generic parameters.
 - Type parameters are invariant. Even when `T` implements a trait, `List[T]` cannot be implicitly treated as `List[dyn Trait]`.
-- `where` clauses are allowed only on `trait`, `def`, and `fun` (forbidden on `struct` / `enum` / `alias` / `type`); inline bounds such as `[T: A]` are not supported, and multiple bounds are joined only with `&` (e.g., `where T: A & B`).
+- `where` clauses are allowed only on `trait`, `def`, and `fun` (forbidden on `struct` / `enum` / `alias`); inline bounds such as `[T: A]` are not supported, and multiple bounds are joined only with `&` (e.g., `where T: A & B`).
 - Generic bodies are type-checked once at declaration; call sites instantiate signatures and verify bounds (`SEM061`).
 - Receiver types and methods can declare separate type parameters. For `fun With[U](self, note: U) -> struct(T, U)` in `def[T] Reading[T]`, the call `r.With[String]("ok")` selects `U` while the receiver supplies `T`.
 - A conditional implementation is available only if its `where` bounds hold after substitution. With `def[T] Wrap[T]: Tag where T: Tag`, the bound restricts the implementing instances of `Wrap`. Constraints do not circumvent implementation uniqueness checks.
@@ -500,9 +494,9 @@ Every valid `expr as T` is a pure value or bit-pattern conversion; it **never ac
 | Lvalue (stack var/field/array element) | `*T` | `unsafe &x` | Zero-allocation address, valid for current stack frame only |
 | `^T` / `String` / `List[T]` / `Slice[T]` | `*...` | `fixed (x) { unsafe x.AsPtr() }` | Managed objects and slices require both `fixed` and `unsafe` |
 | `Array[T, N]` | `Slice[T]` | `arr.AsSlice()` | Zero-copy view, `@NoGc`-safe |
-| `String` | `?*U8` (NUL-terminated) | `std.ffi.ToCString(s)` | Heap-allocated copy with `\0` (`.None` on `\0` or OOM); free with `unsafe std.alloc.Free` |
+| `String` | `?*U8` (NUL-terminated) | `std.ffi.ToCString(s)` | Heap-allocated copy with `\0` (`.None` on `\0` or OOM); free with `unsafe core.alloc.Free` |
 | `*U8` / `*CChar` | `String` | `unsafe std.ffi.StringFromC(p)` | Copies into GC-managed `String` |
-| Scalar | `String` | `x.ToString()` / `"${x}"` / `DebugString(x)` | No implicit `ToString` (`I64ToString` deprecated) |
+| Scalar | `String` | `x.ToString()` / `"${x}"` / `DebugString(x)` | No implicit `ToString` |
 | `String` | `I64` / `U64` / `F64` | `I64.Parse(s)`, etc. | Strict parse returning `?T` (`std.strings`, no implicit `Trim()`) |
 
 ### 5.4 `?.`, `?[i]`, `??`, and `try`
@@ -853,7 +847,7 @@ The table covers compiler attributes and the `serde` and `audit` attributes that
 | `@Test` | `Func` | No | Marks a test function (`()` or `^testing.Test`) |
 | `@Bench` | `Func` | No | Marks a benchmark function (`()` or `^testing.Bench`) |
 | `@Fuzz` | `Func` | No | Marks a fuzz target function (`^testing.Fuzz`; `lin test` replays seeds by default, `lin fuzz` runs coverage-guided fuzzing) |
-| `@NoGc` | `Func`, `Method` (and `@file:`) | No | Forbids GC heap allocation (legacy `@NoGC` / `@file:NoGC` retained as deprecated alias emitting `WARN008`, auto-migrated via `lin fix`, removed in `0.24`) |
+| `@NoGc` | `Func`, `Method` (and `@file:`) | No | Forbids GC heap allocation |
 | `@Bare` | `Func`, `Method` (and `@file:`) | No | Runtime-free mode; implies `@NoGc` |
 | `@Unsafe` | `Func`, `Method` (and `@file:`) | No | Body defaults to `unsafe` context |
 | `@PanicHandler` | `Func` | No | Single global uncaught-panic handler (`()` or `(String)` -> `Unit`); implies `@NoGc` |
@@ -876,7 +870,7 @@ The table covers compiler attributes and the `serde` and `audit` attributes that
 | `@Union` | `Struct` | No | Untagged union (forbids GC pointers `SEM042`, reading fields requires `unsafe` `SEM040`) |
 | `@Embed(path: String, optional: Bool = false)` | `Const` | No | Compile-time asset embedding (`SEM065`) |
 | `@BuildParam(name: String)` | `Const` | No | Compile-time build parameter injection (`CLI -P/--param` > `lin.toml [params]` > code default; omit `=` to mark required, `SEM065`) |
-| `@Suppress(codes: Slice[String])` | `Struct`, `Enum`, `Trait`, `Def`, `Func`, `Method`, `Const`, `GlobalVar`, `TypeAlias` (and `@file:`) | **Yes** | Locally suppresses the listed warning diagnostic codes (only warning-severity codes such as `WARN001`–`WARN009` and `AUD005`; error or unknown codes report `SEM047`) |
+| `@Suppress(codes: Slice[String])` | `Struct`, `Enum`, `Trait`, `Def`, `Func`, `Method`, `Const`, `GlobalVar`, `TypeAlias` (and `@file:`) | **Yes** | Locally suppresses the listed warning diagnostic codes (only warning-severity codes such as `WARN001`–`WARN006` and `AUD005`; error or unknown codes report `SEM047`) |
 | `@GlobalAllocator` | `GlobalVar` | No | Designates the global unmanaged allocator (type must implement `core.alloc.Allocator` with `@NoGc` methods; at most one per program, `SEM064`; overrides the `@Weak` default hooks at link time) |
 | `@When(cond: Bool)` | `Struct`, `Enum`, `Trait`, `Def`, `Func`, `Method`, `Const`, `GlobalVar`, `TypeAlias` (and `@file:`) | **Yes** | Conditional compilation pruning |
 | `@ReprC` | `Struct`, `Enum` | No | C ABI compatible layout (`SEM042`) |
@@ -898,7 +892,7 @@ The table covers compiler attributes and the `serde` and `audit` attributes that
 | Constant | Type | Values / Description |
 |---|---|---|
 | `BuildTarget.MODE` | `BuildMode` | `.Normal` (regular build), `.Test` (test), `.Bench` (benchmark), `.Fuzz` (fuzzing) |
-| `BuildTarget.OS` | `TargetOS` | `.Windows`, `.Linux`, `.MacOS`, `.FreeBSD`, `.NetBSD`, `.Android`, `.Ohos`, `.Ios`, `.IosSim`, `.Wasi`, `.Custom`, `.None` (matches `*-none` OS-less targets; `.Freestanding` is a temporary compatibility alias), `.Uefi` |
+| `BuildTarget.OS` | `TargetOS` | `.Windows`, `.Linux`, `.MacOS`, `.FreeBSD`, `.NetBSD`, `.Android`, `.Ohos`, `.Ios`, `.IosSim`, `.Wasi`, `.Custom`, `.None` (matches `*-none` OS-less targets), `.Uefi` |
 | `BuildTarget.ARCH` | `TargetArch` | `.X86_64`, `.AArch64`, `.Wasm32`, `.RiscV32`, `.RiscV64`, `.LoongArch64`, `.Thumbv7em`, `.Js` |
 | `BuildTarget.POINTER_WIDTH` | `I64` | Target pointer width (`32` or `64`) |
 | `BuildTarget.IS_UNIX` | `Bool` | Whether the target is Unix-like |
@@ -908,7 +902,6 @@ The table covers compiler attributes and the `serde` and `audit` attributes that
 | `BuildTarget.HAS_PROCESS` | `Bool` | Capability bit: process / environment available |
 | `BuildTarget.HAS_NET` | `Bool` | Capability bit: network sockets available |
 | `BuildTarget.HAS_THREADS` | `Bool` | Capability bit: multithreading available |
-| `BuildTarget.HAS_GC` | `Bool` | Deprecated alias for `!BuildTarget.IS_BARE` (emits `WARN009`, auto-migrated via `lin fix`, removed in `0.24`) |
 | `BuildTarget.Param(name: String)` | `String` | Reads a compile-time parameter as `String` (`""` if unset; usable in `@When`) |
 | `BuildTarget.ParamBool(name: String)` | `Bool` | Reads a compile-time parameter as `Bool` (`true`/`1` is true; unset/`false`/`0` is false) |
 | `BuildTarget.ParamInt(name: String)` | `I64` | Reads a compile-time parameter as `I64` (`0` if unset; usable in `@When`) |
@@ -1000,7 +993,7 @@ This section defines library behavior on which the language and tools depend. Fo
 | `Iter[T]`, `ReadSeq[T]`, `MutSeq[T]` | Iteration follows the `Next` termination condition. Read-only and mutable sequences provide access and in-place modification capabilities |
 | `ToString`, operator traits | Interpolation and operators select built-in operations or implementations under sections 2.7 and 6.4 |
 | `Channel[T]`, `Task[T]`, `Mutex[T]` | Section 9 defines communication, joining and synchronization of shared mutable state. Timeouts use `std.time.Duration` |
-| `core.ffi`, `core.mem`, `core.alloc` | C types, memory primitives and explicit allocation. Deallocation must match allocator, size and alignment. `std.alloc` is a deprecated compatibility interface |
+| `core.ffi`, `core.mem`, `core.alloc` | C types, memory primitives and explicit allocation. Deallocation must match allocator, size and alignment |
 | `std.ffi` | `ToCString` returns `?*U8`. An interior NUL or allocation failure gives `.None`. On success the caller releases the buffer with `core.alloc.Free`. Explicitly free or close each `GcHandle`. `DynamicLib` loads shared libraries at runtime on dynamically linked native targets (unsupported on zero-libc static Linux, WASM, JS, and bare-metal); handles share ownership and must be closed via `Close()` |
 | `std.io` | `Reader.Read` and `Writer.Write` may transfer fewer bytes than requested. Operations reporting `io.IoError` require handling or propagation |
 | `std.serde`, `std.json` | Typed operations use `Serialize` and `Deserialize`. `json.Encode` and `json.Decode[T]` return fallible results. `json.Parse` produces a dynamic `Value` |
@@ -1009,7 +1002,7 @@ This section defines library behavior on which the language and tools depend. Fo
 ### 12.4 Target capabilities and execution environment
 
 - `BuildTarget.POINTER_WIDTH` determines the widths of `ISize` and `USize`. Check layouts against the target. The pointer width of a cross-compiler’s host does not determine the output layout.
-- `HAS_THREADS`, `HAS_FS`, `HAS_NET`, and `HAS_PROCESS` are independent compile-time capabilities (all `false` when `BuildTarget.IS_BARE == true`; `HAS_GC` is a deprecated alias for `!BuildTarget.IS_BARE` emitting `WARN009`). A true flag does not grant access to a particular path, socket or process. Calls can still fail.
+- `HAS_THREADS`, `HAS_FS`, `HAS_NET`, and `HAS_PROCESS` are independent compile-time capabilities (all `false` when `BuildTarget.IS_BARE == true`). A true flag does not grant access to a particular path, socket or process. Calls can still fail.
 - Native managed targets expose GC statistics through `std.runtime`. Scheduler services depend on thread support. Managed WASM and JS targets support GC without implying that `spawn` or `select` is available.
 - Foreign callers of exported symbols must follow the target ABI. JS modules, WASM modules and native shared libraries have separate loading protocols. Callers and callees passing linear memory offsets as integers must agree on valid ranges and lifetimes.
 
@@ -1069,7 +1062,7 @@ Signature     = "fun" ident [ TypeParams ] "(" [ ParamList ] ")"
                 [ "->" Type ] [ WhereClause ] .
 ParamList     = Param { "," Param } [ "," ] .
 Param         = [ "var" ] ( "self" | ident ":" [ "..." ] Type ) | "..." .
-AliasDecl     = [ Vis ] ( "alias" | "type" ) ident [ TypeParams ] "=" Type .
+AliasDecl     = [ Vis ] "alias" ident [ TypeParams ] "=" Type .
 ConstDecl     = [ Vis ] "const" ident [ ":" Type ] [ "=" Expr ] .
 GlobalLetDecl = [ Vis ] "let" ident [ ":" Type ] "=" Expr .
 GlobalVarDecl = [ Vis ] "unsafe" "var" ident [ ":" Type ] [ "=" Expr ] .
@@ -1278,9 +1271,6 @@ All compiler diagnostics use pure English messages with layered diagnostic codes
 | `WARN004` | Unused `import` or selective import item (auto-fixable via `lin fix`) |
 | `WARN005` | Never-mutated `var` local variable (auto-fixable to `let` via `lin fix`) |
 | `WARN006` | Build parameter passed via `-P`/`--param` not referenced by any `@BuildParam` or `BuildTarget.Param*` |
-| `WARN007` | Deprecated `type` alias keyword; use `alias` instead (auto-fixable via `lin fix`) |
-| `WARN008` | Deprecated `@NoGC` / `@file:NoGC` attribute spelling; use `@NoGc` / `@file:NoGc` instead (auto-fixable via `lin fix`) |
-| `WARN009` | Deprecated `BuildTarget.HAS_GC` constant; use `!BuildTarget.IS_BARE` / `BuildTarget.IS_BARE` instead (auto-fixable via `lin fix`) |
 | `PKG001` | Dependency error in `lin.toml` |
 | `PKG002` | Invalid Git dependency |
 | `PKG003` | Cannot checkout dependency version/ref |

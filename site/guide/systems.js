@@ -25,8 +25,8 @@ pub fun Main() -> I64 {
     }
     0
 }`),
-  p("`*T` 按元素步长索引，不附带长度。这里只能访问下标 0 和 1。`defer` 在函数退出时释放一次。需要显式处理分配失败时选 `alloc.TryAlloc[T]`，先匹配 `?*T`。使用自定义分配器时让同一个分配器释放。旧的 `std.alloc` 已弃用。",
-    "`*T` indexes in element strides and carries no length. Only indices 0 and 1 are valid here. `defer` frees the buffer once on function exit. To handle allocation failure explicitly, use `alloc.TryAlloc[T]` and match the `?*T` first. Release custom allocations through their original allocator. `std.alloc` is deprecated."),
+  p("`*T` 按元素步长索引，不附带长度。这里只能访问下标 0 和 1。`defer` 在函数退出时释放一次。需要显式处理分配失败时选 `alloc.TryAlloc[T]`，先匹配 `?*T`。使用自定义分配器时让同一个分配器释放。",
+    "`*T` indexes in element strides and carries no length. Only indices 0 and 1 are valid here. `defer` frees the buffer once on function exit. To handle allocation failure explicitly, use `alloc.TryAlloc[T]` and match the `?*T` first. Release custom allocations through their original allocator."),
   related("unsafe-alloc", "10-2"));
 
 export const ffi = topic("c-ffi", "调用 C 与保持对象存活", "Calling C and keeping objects alive",
