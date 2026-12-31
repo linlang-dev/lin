@@ -1,9 +1,9 @@
 /*
  * Reference POSIX implementation of Lin's 10-symbol Tier 0 PAL contract (`lin_pal.h`),
- * plus opt-in Tier 1 Filesystem PAL hooks (`-DLIN_PAL_ENABLE_FS`, 8 additional symbols),
- * Tier 1 Process PAL hooks (`-DLIN_PAL_ENABLE_PROCESS`, 7 additional symbols),
+ * plus opt-in Tier 1 Filesystem PAL hooks (`-DLIN_PAL_ENABLE_FS`, 11 additional symbols),
+ * Tier 1 Process PAL hooks (`-DLIN_PAL_ENABLE_PROCESS`, 9 additional symbols),
  * Tier 1 Threads PAL hooks (`-DLIN_PAL_ENABLE_THREADS`, 7 additional symbols), and
- * Tier 1 Networking PAL hooks (`-DLIN_PAL_ENABLE_NET`, 10 additional symbols).
+ * Tier 1 Networking PAL hooks (`-DLIN_PAL_ENABLE_NET`, 10 additional symbols) — 47 symbols total.
  * Intended as a starting template for custom / new OS porters.
  */
 #define _POSIX_C_SOURCE 200809L
@@ -23,6 +23,7 @@
 
 #ifdef LIN_PAL_ENABLE_FS
 #include <dirent.h>
+#include <stdio.h>
 #include <sys/stat.h>
 #endif
 
@@ -442,6 +443,64 @@ int32_t lin_pal_fs_remove(const uint8_t* path, size_t path_len) {
 	return 0;
 }
 
+int32_t lin_pal_fs_rename(const uint8_t* from, size_t from_len, const uint8_t* to, size_t to_len) {
+	char from_stack[1024];
+	char to_stack[1024];
+	char* from_heap = NULL;
+	char* to_heap = NULL;
+	const char* cfrom = lin_pal_copy_cpath(from, from_len, from_stack, sizeof(from_stack), &from_heap);
+	const char* cto = lin_pal_copy_cpath(to, to_len, to_stack, sizeof(to_stack), &to_heap);
+	if (cfrom == NULL || cto == NULL) {
+		free(from_heap);
+		free(to_heap);
+		return LIN_PAL_ERR_INVALID;
+	}
+	int rc = rename(cfrom, cto);
+	int saved = errno;
+	free(from_heap);
+	free(to_heap);
+	if (rc != 0) {
+		return lin_pal_errno_to_err(saved);
+	}
+	return 0;
+}
+
+int64_t lin_pal_fs_seek(int64_t handle, int64_t offset, int32_t whence) {
+	if (handle < 0) {
+		return LIN_PAL_ERR_INVALID;
+	}
+	int posix_whence;
+	if (whence == LIN_PAL_SEEK_SET) {
+		posix_whence = SEEK_SET;
+	} else if (whence == LIN_PAL_SEEK_CUR) {
+		posix_whence = SEEK_CUR;
+	} else if (whence == LIN_PAL_SEEK_END) {
+		posix_whence = SEEK_END;
+	} else {
+		return LIN_PAL_ERR_INVALID;
+	}
+	off_t pos = lseek((int)handle, (off_t)offset, posix_whence);
+	if (pos == (off_t)-1) {
+		return (int64_t)lin_pal_errno_to_err(errno);
+	}
+	return (int64_t)pos;
+}
+
+int32_t lin_pal_fs_sync(int64_t handle) {
+	if (handle < 0) {
+		return LIN_PAL_ERR_INVALID;
+	}
+	for (;;) {
+		if (fsync((int)handle) == 0) {
+			return 0;
+		}
+		if (errno == EINTR) {
+			continue;
+		}
+		return lin_pal_errno_to_err(errno);
+	}
+}
+
 #endif /* LIN_PAL_ENABLE_FS */
 
 #ifdef LIN_PAL_ENABLE_PROCESS
@@ -579,6 +638,77 @@ int32_t lin_pal_proc_chdir(const uint8_t* path, size_t path_len) {
 	return 0;
 }
 
+int32_t lin_pal_proc_setenv(const uint8_t* key, size_t key_len, const uint8_t* val, size_t val_len) {
+	if (key == NULL || key_len == 0 || memchr(key, 0, key_len) != NULL || memchr(key, '=', key_len) != NULL) {
+		return LIN_PAL_ERR_INVALID;
+	}
+	char key_stack[256];
+	char* key_heap = NULL;
+	const char* ckey = lin_pal_copy_cpath(key, key_len, key_stack, sizeof(key_stack), &key_heap);
+	if (ckey == NULL) {
+		return LIN_PAL_ERR_INVALID;
+	}
+	if (val == NULL) {
+		int rc = unsetenv(ckey);
+		int saved = errno;
+		free(key_heap);
+		if (rc != 0) {
+			return lin_pal_errno_to_err(saved);
+		}
+		return 0;
+	}
+	if (val_len > 0 && memchr(val, 0, val_len) != NULL) {
+		free(key_heap);
+		return LIN_PAL_ERR_INVALID;
+	}
+	char val_stack[1024];
+	char* val_heap = NULL;
+	const char* cval = "";
+	if (val_len > 0) {
+		if (val_len + 1 <= sizeof(val_stack)) {
+			memcpy(val_stack, val, val_len);
+			val_stack[val_len] = '\0';
+			cval = val_stack;
+		} else {
+			val_heap = (char*)malloc(val_len + 1);
+			if (val_heap == NULL) {
+				free(key_heap);
+				return LIN_PAL_ERR_OTHER;
+			}
+			memcpy(val_heap, val, val_len);
+			val_heap[val_len] = '\0';
+			cval = val_heap;
+		}
+	}
+	int rc = setenv(ckey, cval, 1);
+	int saved = errno;
+	free(key_heap);
+	free(val_heap);
+	if (rc != 0) {
+		return lin_pal_errno_to_err(saved);
+	}
+	return 0;
+}
+
+int64_t lin_pal_proc_read_stdin(uint8_t* dst, size_t cap) {
+	if (cap > 0 && dst == NULL) {
+		return LIN_PAL_ERR_INVALID;
+	}
+	if (cap == 0) {
+		return 0;
+	}
+	for (;;) {
+		ssize_t n = read(STDIN_FILENO, dst, cap);
+		if (n < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			return (int64_t)lin_pal_errno_to_err(errno);
+		}
+		return (int64_t)n;
+	}
+}
+
 static void lin_pal_close_if_open(int* fd) {
 	if (*fd >= 0) {
 		close(*fd);
@@ -591,6 +721,8 @@ int64_t lin_pal_proc_spawn(
 	size_t argv_bytes,
 	const uint8_t* cwd,
 	size_t cwd_len,
+	const uint8_t* nul_env,
+	size_t env_bytes,
 	uint32_t stdio_flags,
 	int64_t* out_pipes3
 ) {
@@ -600,6 +732,9 @@ int64_t lin_pal_proc_spawn(
 		out_pipes3[2] = -1;
 	}
 	if (nul_argv == NULL || argv_bytes == 0 || nul_argv[argv_bytes - 1] != 0) {
+		return LIN_PAL_ERR_INVALID;
+	}
+	if (nul_env == NULL && env_bytes != 0) {
 		return LIN_PAL_ERR_INVALID;
 	}
 	uint32_t in_mode = (stdio_flags >> LIN_PAL_STDIO_STDIN_SHIFT) & LIN_PAL_STDIO_MASK;
@@ -613,6 +748,54 @@ int64_t lin_pal_proc_spawn(
 		return LIN_PAL_ERR_INVALID;
 	}
 
+	/* Parse optional NUL-delimited child environment (`KEY=VAL\0...`) before fork for async-signal safety. */
+	char* env_copy = NULL;
+	char** env_ptrs = NULL;
+	if (nul_env != NULL) {
+		size_t envc = 0;
+		if (env_bytes > 0) {
+			if (nul_env[env_bytes - 1] != 0) {
+				return LIN_PAL_ERR_INVALID;
+			}
+			size_t ep = 0;
+			while (ep < env_bytes) {
+				size_t start = ep;
+				const uint8_t* eq = NULL;
+				while (ep < env_bytes && nul_env[ep] != 0) {
+					if (eq == NULL && nul_env[ep] == (uint8_t)'=') {
+						eq = nul_env + ep;
+					}
+					ep++;
+				}
+				if (eq == NULL || eq == nul_env + start) {
+					return LIN_PAL_ERR_INVALID;
+				}
+				envc++;
+				ep++;
+			}
+			env_copy = (char*)malloc(env_bytes);
+			if (env_copy == NULL) {
+				return LIN_PAL_ERR_OTHER;
+			}
+			memcpy(env_copy, nul_env, env_bytes);
+		}
+		env_ptrs = (char**)malloc((envc + 1) * sizeof(char*));
+		if (env_ptrs == NULL) {
+			free(env_copy);
+			return LIN_PAL_ERR_OTHER;
+		}
+		size_t eidx = 0;
+		size_t epos = 0;
+		while (epos < env_bytes && eidx < envc) {
+			env_ptrs[eidx++] = env_copy + epos;
+			while (epos < env_bytes && env_copy[epos] != '\0') {
+				epos++;
+			}
+			epos++;
+		}
+		env_ptrs[eidx] = NULL;
+	}
+
 	/* Parse concatenated NUL-delimited argv buffer into a mutable copy + argv pointer array. */
 	size_t argc = 0;
 	for (size_t i = 0; i < argv_bytes; i++) {
@@ -621,11 +804,15 @@ int64_t lin_pal_proc_spawn(
 		}
 	}
 	if (argc == 0 || nul_argv[0] == 0) {
+		free(env_copy);
+		free(env_ptrs);
 		return LIN_PAL_ERR_INVALID;
 	}
 	char* argv_copy = (char*)malloc(argv_bytes);
 	char** argv_ptrs = (char**)malloc((argc + 1) * sizeof(char*));
 	if (argv_copy == NULL || argv_ptrs == NULL) {
+		free(env_copy);
+		free(env_ptrs);
 		free(argv_copy);
 		free(argv_ptrs);
 		return LIN_PAL_ERR_OTHER;
@@ -648,6 +835,8 @@ int64_t lin_pal_proc_spawn(
 	if (cwd != NULL && cwd_len > 0) {
 		ccwd = lin_pal_copy_cpath(cwd, cwd_len, cwd_stack, sizeof(cwd_stack), &cwd_heap);
 		if (ccwd == NULL) {
+			free(env_copy);
+			free(env_ptrs);
 			free(argv_copy);
 			free(argv_ptrs);
 			return LIN_PAL_ERR_INVALID;
@@ -685,6 +874,8 @@ int64_t lin_pal_proc_spawn(
 		lin_pal_close_if_open(&exec_err_p[0]);
 		lin_pal_close_if_open(&exec_err_p[1]);
 		free(cwd_heap);
+		free(env_copy);
+		free(env_ptrs);
 		free(argv_copy);
 		free(argv_ptrs);
 		return (int64_t)lin_pal_errno_to_err(setup_err);
@@ -702,6 +893,8 @@ int64_t lin_pal_proc_spawn(
 		lin_pal_close_if_open(&exec_err_p[0]);
 		lin_pal_close_if_open(&exec_err_p[1]);
 		free(cwd_heap);
+		free(env_copy);
+		free(env_ptrs);
 		free(argv_copy);
 		free(argv_ptrs);
 		return (int64_t)lin_pal_errno_to_err(saved);
@@ -775,6 +968,9 @@ int64_t lin_pal_proc_spawn(
 			(void)_w;
 			_exit(127);
 		}
+		if (env_ptrs != NULL) {
+			environ = env_ptrs;
+		}
 		execvp(argv_ptrs[0], argv_ptrs);
 		int e = errno;
 		ssize_t _w = write(exec_err_p[1], &e, sizeof(e));
@@ -788,6 +984,8 @@ int64_t lin_pal_proc_spawn(
 	lin_pal_close_if_open(&out_p[1]);
 	lin_pal_close_if_open(&err_p[1]);
 	free(cwd_heap);
+	free(env_copy);
+	free(env_ptrs);
 	free(argv_copy);
 	free(argv_ptrs);
 

@@ -62,12 +62,12 @@ void lin_pal_yield(void);
 /* Sleep for `ns` nanoseconds; safe no-op when timers are unused. */
 void lin_pal_sleep_ns(int64_t ns);
 
-/* --- Optional Tier 1 Filesystem PAL Contract (8 symbols, opt-in via `-P pal_fs=true`) ---
+/* --- Optional Tier 1 Filesystem PAL Contract (11 symbols, opt-in via `-P pal_fs=true`) ---
  *
  * Default `*-custom` targets keep `BuildTarget.HAS_FS == false` and NEVER import any symbol
  * below (preserving the strict 10-symbol Tier 0 pure-memory contract). Passing `-P pal_fs=true`
  * (or `[params] pal_fs = "true"` in `lin.toml`) enables `BuildTarget.HAS_FS == true` on
- * `x86_64-custom` / `aarch64-custom` and backs `std.fs` exclusively with these 8 hooks.
+ * `x86_64-custom` / `aarch64-custom` and backs `std.fs` exclusively with these 11 hooks.
  */
 
 /* Portable open mode flag bits for `lin_pal_fs_open`. */
@@ -82,6 +82,11 @@ void lin_pal_sleep_ns(int64_t ns);
 #define LIN_PAL_FS_KIND_DIR     2
 #define LIN_PAL_FS_KIND_SYMLINK 3
 #define LIN_PAL_FS_KIND_OTHER   4
+
+/* Portable seek origin values for `lin_pal_fs_seek`. */
+#define LIN_PAL_SEEK_SET 0
+#define LIN_PAL_SEEK_CUR 1
+#define LIN_PAL_SEEK_END 2
 
 /* Portable negative error codes shared across all Tier 1 PAL domains (aligned with `std.io.IoErrorKind`). */
 #define LIN_PAL_ERR_NOT_FOUND    (-1)
@@ -136,12 +141,24 @@ int32_t lin_pal_fs_mkdir(const uint8_t* path, size_t path_len);
  * Returns 0 on success or negative `LIN_PAL_ERR_*`. */
 int32_t lin_pal_fs_remove(const uint8_t* path, size_t path_len);
 
-/* --- Optional Tier 1 Process PAL Contract (7 symbols, opt-in via `-P pal_process=true`) ---
+/* Atomically rename/move `from[0..from_len)` to `to[0..to_len)` (replacing `to` if it exists).
+ * Returns 0 on success or negative `LIN_PAL_ERR_*`. */
+int32_t lin_pal_fs_rename(const uint8_t* from, size_t from_len, const uint8_t* to, size_t to_len);
+
+/* Reposition file offset of `handle` by `offset` bytes relative to `whence` (`LIN_PAL_SEEK_*`).
+ * Returns the new absolute byte offset (>= 0) on success, or negative `LIN_PAL_ERR_*`. */
+int64_t lin_pal_fs_seek(int64_t handle, int64_t offset, int32_t whence);
+
+/* Flush buffered file data and metadata for `handle` to persistent storage.
+ * Returns 0 on success or negative `LIN_PAL_ERR_*`. */
+int32_t lin_pal_fs_sync(int64_t handle);
+
+/* --- Optional Tier 1 Process PAL Contract (9 symbols, opt-in via `-P pal_process=true`) ---
  *
  * Default `*-custom` targets keep `BuildTarget.HAS_PROCESS == false` and NEVER import any symbol
  * below (preserving the strict 10-symbol Tier 0 pure-memory contract). Passing `-P pal_process=true`
  * (or `[params] pal_process = "true"` in `lin.toml`) enables `BuildTarget.HAS_PROCESS == true` on
- * `x86_64-custom` / `aarch64-custom` and backs `std.os` + `std.process` exclusively with these 7 hooks
+ * `x86_64-custom` / `aarch64-custom` and backs `std.os` + `std.process` exclusively with these 9 hooks
  * (child stdio pipes reuse `lin_pal_fs_{read,write,close}` only when `-P pal_fs=true` is also enabled).
  */
 
@@ -176,13 +193,26 @@ int64_t lin_pal_proc_getcwd(uint8_t* dst, size_t cap);
  * Returns 0 on success or negative `LIN_PAL_ERR_*`. */
 int32_t lin_pal_proc_chdir(const uint8_t* path, size_t path_len);
 
+/* Set or unset an environment variable for the current process:
+ * - If `val != NULL`: set `key[0..key_len)` to `val[0..val_len)` (overwriting any existing value).
+ * - If `val == NULL`: unset `key[0..key_len)` (no-op if not present).
+ * Returns 0 on success or negative `LIN_PAL_ERR_*`. */
+int32_t lin_pal_proc_setenv(const uint8_t* key, size_t key_len, const uint8_t* val, size_t val_len);
+
+/* Read up to `cap` bytes from standard input into `dst`.
+ * Returns bytes read (>= 0, 0 on EOF) or negative `LIN_PAL_ERR_*`. */
+int64_t lin_pal_proc_read_stdin(uint8_t* dst, size_t cap);
+
 /* Spawn child process with `nul_argv[0..argv_bytes)` (`arg0\0arg1\0...`, `arg0` is program),
- * optional `cwd[0..cwd_len)` (`cwd == NULL || cwd_len == 0` inherits parent cwd), packed `stdio_flags`,
- * and optional `out_pipes3[3]` (`[stdin_wr, stdout_rd, stderr_rd]`, `-1` for non-piped streams; piped handles
- * are compatible with `lin_pal_fs_{read,write,close}`).
+ * optional `cwd[0..cwd_len)` (`cwd == NULL || cwd_len == 0` inherits parent cwd),
+ * optional `nul_env[0..env_bytes)` (`nul_env == NULL` inherits parent env; non-NULL sets exact
+ * child env as concatenated `KEY=VAL\0...` strings, with `env_bytes == 0` specifying an empty env),
+ * packed `stdio_flags`, and optional `out_pipes3[3]` (`[stdin_wr, stdout_rd, stderr_rd]`, `-1` for
+ * non-piped streams; piped handles are compatible with `lin_pal_fs_{read,write,close}`).
  * Returns opaque non-negative child handle (>= 0) on success, or negative `LIN_PAL_ERR_*`. */
 int64_t lin_pal_proc_spawn(const uint8_t* nul_argv, size_t argv_bytes,
                            const uint8_t* cwd, size_t cwd_len,
+                           const uint8_t* nul_env, size_t env_bytes,
                            uint32_t stdio_flags, int64_t* out_pipes3);
 
 /* Wait for child `handle`.
