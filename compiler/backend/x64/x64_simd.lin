@@ -1,0 +1,1918 @@
+@file:When(BuildTarget.HAS_THREADS)
+
+import diag
+import ir
+
+def NatLinker {
+	/// Lowers `core.simd` 128-bit vector methods (`F32x4`/`F64x2`/`I32x4`/`U32x4`/`U8x16`) directly into inline SSE2 instructions.
+	fun TryEmitSimdIntrinsicCall(
+		var self,
+		plan: NatFuncPlan,
+		curFnName: String,
+		d: I64,
+		fnSym: String,
+		args: List[I64],
+		constIntHas: List[Bool],
+		constIntVal: List[I64],
+	) -> Bool {
+		if (fnSym == "lin_fn_mod_hint_Prefetch" || fnSym == "lin_fn_Prefetch" ||
+				fnSym == "lin_fn_mod_hint_PrefetchWrite" || fnSym == "lin_fn_PrefetchWrite") &&
+				fnSym != curFnName && args.Len() == 1 {
+			let pReg = self.LoadVRegToGpr(plan, args[0], REG_R10)
+			// prefetcht0 [pReg]: [REX.B] 0F 18 /1
+			self.assem.EmitRex(false, 0, 0, pReg, false)
+			self.assem.code.Emit8(0x0F)
+			self.assem.code.Emit8(0x18)
+			self.assem.EmitModRMDisp(1, pReg, 0)
+			return true
+		}
+		if self.softFloat || self.curIsIrq {
+			let anySimd = ir.IrMatchBackendSimdOp(fnSym, curFnName, "x86_64", 0xFFu64, true, true)
+			if anySimd.valid {
+				self.errors.Push(diag.NewDiag(
+					.BE008,
+					"native_x64: hardware SIMD intrinsic '" + fnSym +
+						"' is not supported under --soft-float or @Interrupt",
+				))
+				return true
+			}
+			return false
+		}
+		let desc = X64MatchSimdOp(fnSym, curFnName, self.cpuBaselineMask)
+		if !desc.valid {
+			return false
+		}
+		let op = desc.canonicalKey
+		let nLoc = plan.vregLocs.Len()
+		if desc.widthBytes == 32 {
+			let isAgg32 = (v: I64) => v >= 0 && v < nLoc && plan.vregLocs[v].isAgg && plan.vregLocs[v].size == 32
+			if op.EndsWith("_Zero") {
+				if args.Len() != 0 || !isAgg32(d) {
+					return false
+				}
+				let dReg = plan.vregLocs[d].reg
+				if dReg >= 0 {
+					self.assem.VxorpsYmmRR(dReg, dReg, dReg)
+				} else {
+					self.assem.VxorpsYmmRR(0, 0, 0)
+					self.assem.VmovupsYmmStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+				}
+				return true
+			}
+			if op.EndsWith("_Load") {
+				if args.Len() != 1 || !isAgg32(d) {
+					return false
+				}
+				let pReg = self.LoadVRegToGpr(plan, args[0], REG_R10)
+				let dReg = plan.vregLocs[d].reg
+				if dReg >= 0 {
+					self.assem.VmovupsYmmLoad(dReg, pReg, 0)
+				} else {
+					self.assem.VmovupsYmmLoad(0, pReg, 0)
+					self.assem.VmovupsYmmStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+				}
+				return true
+			}
+			if op.EndsWith("_Store") {
+				if d >= 0 || args.Len() != 2 || !isAgg32(args[0]) {
+					return false
+				}
+				let pReg = self.LoadVRegToGpr(plan, args[1], REG_R10)
+				let ay = self.LoadSimd32ToYmm(plan, args[0], 0)
+				self.assem.VmovupsYmmStore(pReg, 0, ay)
+				return true
+			}
+			if op.EndsWith("_Splat") {
+				if args.Len() != 1 || !isAgg32(d) {
+					return false
+				}
+				let dReg = plan.vregLocs[d].reg
+				let dstY = if dReg >= 0 { dReg } else { 0 }
+				if desc.isFloat {
+					let sx = self.LoadVRegToXmm(plan, args[0], 0, desc.elemBits == 32)
+					self.assem.VbroadcastYmm(if desc.elemBits == 32 { 0x18 } else { 0x19 }, dstY, sx)
+				} else {
+					let gReg = self.LoadVRegToGpr(plan, args[0], REG_RAX)
+					self.assem.VmovqXmmFromGpr(dstY, gReg)
+					let bOpc = if desc.elemBits == 8 {
+						0x78
+					} else if desc.elemBits == 16 {
+						0x79
+					} else if desc.elemBits == 32 {
+						0x58
+					} else {
+						0x59
+					}
+					self.assem.VbroadcastYmm(bOpc, dstY, dstY)
+				}
+				if dReg < 0 {
+					self.assem.VmovupsYmmStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+				}
+				return true
+			}
+			if op == "I64x4_SwapLanes" || op == "U64x4_SwapLanes" {
+				if args.Len() != 1 || !isAgg32(d) || !isAgg32(args[0]) {
+					return false
+				}
+				let ay = self.LoadSimd32ToYmm(plan, args[0], 0)
+				let dReg = plan.vregLocs[d].reg
+				let dstY = if dReg >= 0 { dReg } else { 0 }
+				self.assem.VpshufdYmm(dstY, ay, 0x4E)
+				if dReg < 0 {
+					self.assem.VmovupsYmmStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+				}
+				return true
+			}
+			if op.EndsWith("_Neg") {
+				if args.Len() != 1 || !isAgg32(d) || !isAgg32(args[0]) {
+					return false
+				}
+				let ay = self.LoadSimd32ToYmm(plan, args[0], 0)
+				let dReg = plan.vregLocs[d].reg
+				let dstY = if dReg >= 0 { dReg } else { 0 }
+				if desc.isFloat {
+					if desc.elemBits == 32 {
+						self.assem.MovRI64(REG_RAX, 0x80000000)
+						self.assem.VmovqXmmFromGpr(1, REG_RAX)
+						self.assem.VbroadcastYmm(0x58, 1, 1)
+					} else {
+						self.assem.MovRI64(REG_RAX, -9223372036854775807 - 1)
+						self.assem.VmovqXmmFromGpr(1, REG_RAX)
+						self.assem.VbroadcastYmm(0x59, 1, 1)
+					}
+					self.assem.VxorpsYmmRR(dstY, ay, 1)
+				} else {
+					let subOpc = if desc.elemBits == 8 {
+						0xF8
+					} else if desc.elemBits == 16 {
+						0xF9
+					} else if desc.elemBits == 32 {
+						0xFA
+					} else {
+						0xFB
+					}
+					self.assem.VxorpsYmmRR(1, 1, 1)
+					self.assem.Vavx2BinOpRR(1, subOpc, dstY, 1, ay)
+				}
+				if dReg < 0 {
+					self.assem.VmovupsYmmStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+				}
+				return true
+			}
+			if op == "U8x32_EqMask" || op == "I8x32_EqMask" {
+				if d < 0 || args.Len() != 2 || !isAgg32(args[0]) || !isAgg32(args[1]) {
+					return false
+				}
+				let ay = self.LoadSimd32ToYmm(plan, args[0], 0)
+				let by = self.LoadSimd32ToYmm(plan, args[1], 1)
+				self.assem.Vavx2BinOpRR(1, 0x74, 0, ay, by) // vpcmpeqb ymm0, ay, by
+				let dReg = self.DestGprOrScratch(plan, d, REG_RAX)
+				self.assem.VpmovmskbYmmRR(dReg, 0)
+				if dReg == REG_RAX {
+					self.StoreGprToVReg(plan, d, REG_RAX)
+				}
+				return true
+			}
+			if op == "F32x8_Sum" || op == "F32x8_Dot" || op == "F64x4_Sum" || op == "F64x4_Dot" {
+				let isDot = op.EndsWith("_Dot")
+				let isF64 = desc.elemBits == 64
+				if d < 0 || args.Len() != (if isDot { 2 } else { 1 }) || !isAgg32(args[0]) {
+					return false
+				}
+				if isDot && !isAgg32(args[1]) {
+					return false
+				}
+				let ay = self.LoadSimd32ToYmm(plan, args[0], 0)
+				var srcY = ay
+				if isDot {
+					let by = self.LoadSimd32ToYmm(plan, args[1], 1)
+					self.assem.Vavx2BinOpRR(if isF64 { 1 } else { 0 }, 0x59, 0, ay, by)
+					srcY = 0
+				}
+				self.assem.Vextracti128XmmYmm(1, srcY, 1)
+				if isF64 {
+					self.assem.Vavx128BinOpRR(1, 0x58, 0, srcY, 1) // vaddpd xmm0, lo, hi
+					self.assem.Vavx128BinOpRR(1, 0x15, 1, 0, 0) // vunpckhpd xmm1, xmm0, xmm0
+					self.assem.Vavx128BinOpRR(3, 0x58, 0, 0, 1) // vaddsd xmm0, xmm0, xmm1
+					self.StoreXmmToVReg(plan, d, 0, false)
+				} else {
+					self.assem.Vavx128BinOpRR(0, 0x58, 0, srcY, 1) // vaddps xmm0, lo, hi
+					self.assem.VshufpsXmm(1, 0, 0, 0xB1)
+					self.assem.Vavx128BinOpRR(0, 0x58, 0, 0, 1)
+					self.assem.VshufpsXmm(1, 0, 0, 0x0E)
+					self.assem.Vavx128BinOpRR(2, 0x58, 0, 0, 1) // vaddss
+					self.StoreXmmToVReg(plan, d, 0, true)
+				}
+				return true
+			}
+			if op == "I16x16_Sum" || op == "U16x16_Sum" {
+				if d < 0 || args.Len() != 1 || !isAgg32(args[0]) {
+					return false
+				}
+				let ay = self.LoadSimd32ToYmm(plan, args[0], 0)
+				self.assem.Vextracti128XmmYmm(1, ay, 1)
+				self.assem.Vavx128BinOpRR(1, 0xFD, 0, ay, 1) // vpaddw -> 8 words
+				self.assem.VpshufdXmm(1, 0, 0x4E)
+				self.assem.Vavx128BinOpRR(1, 0xFD, 0, 0, 1) // vpaddw -> 4 words
+				self.assem.VpshufdXmm(1, 0, 0xB1)
+				self.assem.Vavx128BinOpRR(1, 0xFD, 0, 0, 1) // vpaddw -> 2 words
+				self.assem.VpshufLwXmm(1, 0, 0x01)
+				self.assem.Vavx128BinOpRR(1, 0xFD, 0, 0, 1) // vpaddw -> 1 word
+				let dReg = self.DestGprOrScratch(plan, d, REG_RAX)
+				self.assem.VmovqGprFromXmm(dReg, 0)
+				self.EmitNormalizeNarrowGpr(dReg, if desc.isSigned { .I16 } else { .U16 })
+				if dReg == REG_RAX {
+					self.StoreGprToVReg(plan, d, REG_RAX)
+				}
+				return true
+			}
+			if op == "I32x8_Sum" || op == "U32x8_Sum" {
+				if d < 0 || args.Len() != 1 || !isAgg32(args[0]) {
+					return false
+				}
+				let ay = self.LoadSimd32ToYmm(plan, args[0], 0)
+				self.assem.Vextracti128XmmYmm(1, ay, 1)
+				self.assem.Vavx128BinOpRR(1, 0xFE, 0, ay, 1) // vpaddd -> 4 dwords
+				self.assem.VpshufdXmm(1, 0, 0x4E)
+				self.assem.Vavx128BinOpRR(1, 0xFE, 0, 0, 1) // vpaddd -> 2 dwords
+				self.assem.VpshufdXmm(1, 0, 0xB1)
+				self.assem.Vavx128BinOpRR(1, 0xFE, 0, 0, 1) // vpaddd -> 1 dword
+				let dReg = self.DestGprOrScratch(plan, d, REG_RAX)
+				self.assem.VmovqGprFromXmm(dReg, 0)
+				self.EmitNormalizeNarrowGpr(dReg, if desc.isSigned { .I32 } else { .U32 })
+				if dReg == REG_RAX {
+					self.StoreGprToVReg(plan, d, REG_RAX)
+				}
+				return true
+			}
+			if op == "I64x4_Sum" || op == "U64x4_Sum" {
+				if d < 0 || args.Len() != 1 || !isAgg32(args[0]) {
+					return false
+				}
+				let ay = self.LoadSimd32ToYmm(plan, args[0], 0)
+				self.assem.Vextracti128XmmYmm(1, ay, 1) // xmm1 = [x2, x3]
+				self.assem.Vavx128BinOpRR(1, 0xD4, 0, ay, 1) // xmm0 = [x0+x2, x1+x3]
+				self.assem.VpshufdXmm(1, 0, 0x4E) // xmm1 = [x1+x3, x0+x2]
+				self.assem.Vavx128BinOpRR(1, 0xD4, 0, 0, 1) // xmm0 = [sum, sum]
+				let dReg = self.DestGprOrScratch(plan, d, REG_RAX)
+				self.assem.VmovqGprFromXmm(dReg, 0)
+				if dReg == REG_RAX {
+					self.StoreGprToVReg(plan, d, REG_RAX)
+				}
+				return true
+			}
+			if op == "F32x8_Sqrt" || op == "F64x4_Sqrt" {
+				if args.Len() != 1 || !isAgg32(d) || !isAgg32(args[0]) {
+					return false
+				}
+				let ay = self.LoadSimd32ToYmm(plan, args[0], 0)
+				let dReg = plan.vregLocs[d].reg
+				let dstY = if dReg >= 0 { dReg } else { 0 }
+				self.assem.VsqrtYmm(if op == "F64x4_Sqrt" { 1 } else { 0 }, dstY, ay)
+				if dReg < 0 {
+					self.assem.VmovupsYmmStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+				}
+				return true
+			}
+			if op == "F32x8_Fma" || op == "F64x4_Fma" {
+				if args.Len() != 3 || !isAgg32(d) || !isAgg32(args[0]) || !isAgg32(args[1]) || !isAgg32(args[2]) {
+					return false
+				}
+				return self.EmitX64Simd32Fma(plan, op == "F64x4_Fma", 0, d, args[0], args[1], args[2])
+			}
+			if op == "I16x16_Shl" || op == "I16x16_Shr" || op == "I16x16_ShrU" ||
+					op == "U16x16_Shl" || op == "U16x16_Shr" {
+				if args.Len() != 2 || !isAgg32(d) || !isAgg32(args[0]) {
+					return false
+				}
+				let dReg = plan.vregLocs[d].reg
+				let dstY = if dReg >= 0 { dReg } else { 0 }
+				let isShl = op.EndsWith("_Shl")
+				let isShrS = op == "I16x16_Shr"
+				if args[1] >= 0 && args[1] < constIntHas.Len() && constIntHas[args[1]] {
+					let k = constIntVal[args[1]] & 15
+					let ay = self.LoadSimd32ToYmm(plan, args[0], 0)
+					if k == 0 {
+						if dstY != ay {
+							self.assem.VmovapsYmmRR(dstY, ay)
+						}
+					} else {
+						let ext = if isShl {
+							6
+						} else if isShrS {
+							4
+						} else {
+							2
+						}
+						self.assem.VpshiftWImmYmm(ext, dstY, ay, k)
+					}
+					if dReg < 0 {
+						self.assem.VmovupsYmmStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+					}
+					return true
+				}
+				let gR = self.LoadVRegToGpr(plan, args[1], REG_RAX)
+				if gR != REG_RAX {
+					self.assem.MovRR(REG_RAX, gR)
+				}
+				self.assem.AluRI32(4, REG_RAX, 15)
+				let ay = self.LoadSimd32ToYmm(plan, args[0], 0)
+				self.assem.VmovqXmmFromGpr(1, REG_RAX)
+				let opc = if isShl {
+					0xF1
+				} else if isShrS {
+					0xE1
+				} else {
+					0xD1
+				}
+				self.assem.Vavx2BinOpRR(1, opc, dstY, ay, 1)
+				if dReg < 0 {
+					self.assem.VmovupsYmmStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+				}
+				return true
+			}
+			if op == "I32x8_Shl" || op == "I32x8_Shr" || op == "I32x8_ShrU" ||
+					op == "I32x8_Rotl" || op == "I32x8_Rotr" || op == "U32x8_Shl" ||
+					op == "U32x8_Shr" || op == "U32x8_Rotl" || op == "U32x8_Rotr" {
+				if args.Len() != 2 || !isAgg32(d) || !isAgg32(args[0]) {
+					return false
+				}
+				let dReg = plan.vregLocs[d].reg
+				let dstY = if dReg >= 0 { dReg } else { 0 }
+				let isShl = op == "I32x8_Shl" || op == "U32x8_Shl"
+				let isShrU = op == "I32x8_ShrU" || op == "U32x8_Shr"
+				let isShrS = op == "I32x8_Shr"
+				let isRotr = op == "I32x8_Rotr" || op == "U32x8_Rotr"
+				if args[1] >= 0 && args[1] < constIntHas.Len() && constIntHas[args[1]] {
+					let k = constIntVal[args[1]] & 31
+					let ay = self.LoadSimd32ToYmm(plan, args[0], 0)
+					if k == 0 {
+						if dstY != ay {
+							self.assem.VmovapsYmmRR(dstY, ay)
+						}
+					} else if isShl {
+						self.assem.VpshiftDImmYmm(6, dstY, ay, k)
+					} else if isShrU {
+						self.assem.VpshiftDImmYmm(2, dstY, ay, k)
+					} else if isShrS {
+						self.assem.VpshiftDImmYmm(4, dstY, ay, k)
+					} else {
+						let rotlK = if isRotr { 32 - k } else { k }
+						self.assem.VpshiftDImmYmm(6, 1, ay, rotlK)
+						self.assem.VpshiftDImmYmm(2, dstY, ay, 32 - rotlK)
+						self.assem.Vavx2BinOpRR(1, 0xEB, dstY, dstY, 1)
+					}
+					if dReg < 0 {
+						self.assem.VmovupsYmmStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+					}
+					return true
+				}
+				let gR = self.LoadVRegToGpr(plan, args[1], REG_RAX)
+				if gR != REG_RAX {
+					self.assem.MovRR(REG_RAX, gR)
+				}
+				self.assem.AluRI32(4, REG_RAX, 31)
+				if isShl || isShrU || isShrS {
+					let ay = self.LoadSimd32ToYmm(plan, args[0], 0)
+					self.assem.VmovqXmmFromGpr(1, REG_RAX)
+					let opc = if isShl {
+						0xF2
+					} else if isShrU {
+						0xD2
+					} else {
+						0xE2
+					}
+					self.assem.Vavx2BinOpRR(1, opc, dstY, ay, 1)
+					if dReg < 0 {
+						self.assem.VmovupsYmmStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+					}
+					return true
+				}
+				let opc1 = if isRotr { 0xD2 } else { 0xF2 }
+				let opc2 = if isRotr { 0xF2 } else { 0xD2 }
+				let srcReg = plan.vregLocs[args[0]].reg
+				let ay = self.LoadSimd32ToYmm(plan, args[0], 0)
+				self.assem.VmovqXmmFromGpr(1, REG_RAX)
+				self.assem.Vavx2BinOpRR(1, opc1, 0, ay, 1) // ymm0 = ay op1 k
+				self.assem.MovRI64(REG_R10, 32)
+				self.assem.AluRR(0x29, REG_R10, REG_RAX)
+				self.assem.AluRI32(4, REG_R10, 31)
+				self.assem.VmovqXmmFromGpr(1, REG_R10)
+				if dReg >= 0 {
+					if srcReg >= 0 {
+						self.assem.Vavx2BinOpRR(1, opc2, dReg, srcReg, 1)
+					} else {
+						self.assem.VmovupsYmmLoad(dReg, REG_RBP, plan.vregLocs[args[0]].spillOff)
+						self.assem.Vavx2BinOpRR(1, opc2, dReg, dReg, 1)
+					}
+					self.assem.Vavx2BinOpRR(1, 0xEB, dReg, dReg, 0)
+					return true
+				}
+				self.assem.AluRI32(5, REG_RSP, 32)
+				self.assem.VmovupsYmmStore(REG_RSP, 0, 0)
+				if srcReg >= 0 {
+					self.assem.Vavx2BinOpRR(1, opc2, 0, srcReg, 1)
+				} else {
+					self.assem.VmovupsYmmLoad(0, REG_RBP, plan.vregLocs[args[0]].spillOff)
+					self.assem.Vavx2BinOpRR(1, opc2, 0, 0, 1)
+				}
+				self.assem.VmovupsYmmLoad(1, REG_RSP, 0)
+				self.assem.AluRI32(0, REG_RSP, 32)
+				self.assem.Vavx2BinOpRR(1, 0xEB, 0, 0, 1)
+				self.assem.VmovupsYmmStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+				return true
+			}
+			if op == "I64x4_Shl" || op == "I64x4_Shr" || op == "I64x4_ShrU" ||
+					op == "I64x4_Rotl" || op == "I64x4_Rotr" || op == "U64x4_Shl" ||
+					op == "U64x4_Shr" || op == "U64x4_Rotl" || op == "U64x4_Rotr" {
+				if args.Len() != 2 || !isAgg32(d) || !isAgg32(args[0]) {
+					return false
+				}
+				let dReg = plan.vregLocs[d].reg
+				let dstY = if dReg >= 0 { dReg } else { 0 }
+				let isShl = op == "I64x4_Shl" || op == "U64x4_Shl"
+				let isShrU = op == "I64x4_ShrU" || op == "U64x4_Shr"
+				let isShrS = op == "I64x4_Shr"
+				let isRotr = op == "I64x4_Rotr" || op == "U64x4_Rotr"
+				if args[1] >= 0 && args[1] < constIntHas.Len() && constIntHas[args[1]] {
+					let k = constIntVal[args[1]] & 63
+					let ay = self.LoadSimd32ToYmm(plan, args[0], 0)
+					if k == 0 {
+						if dstY != ay {
+							self.assem.VmovapsYmmRR(dstY, ay)
+						}
+					} else if isShl {
+						self.assem.VpshiftQImmYmm(6, dstY, ay, k)
+					} else if isShrU {
+						self.assem.VpshiftQImmYmm(2, dstY, ay, k)
+					} else if isShrS {
+						self.assem.VpshiftDImmYmm(4, 1, ay, 31)
+						self.assem.VpshufdYmm(1, 1, 0xF5)
+						self.assem.VpshiftQImmYmm(2, dstY, ay, k)
+						self.assem.VpshiftQImmYmm(6, 1, 1, 64 - k)
+						self.assem.Vavx2BinOpRR(1, 0xEB, dstY, dstY, 1)
+					} else if k == 32 {
+						self.assem.VpshufdYmm(dstY, ay, 0xB1)
+					} else {
+						let rotlK = if isRotr { 64 - k } else { k }
+						self.assem.VpshiftQImmYmm(6, 1, ay, rotlK)
+						self.assem.VpshiftQImmYmm(2, dstY, ay, 64 - rotlK)
+						self.assem.Vavx2BinOpRR(1, 0xEB, dstY, dstY, 1)
+					}
+					if dReg < 0 {
+						self.assem.VmovupsYmmStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+					}
+					return true
+				}
+				let gR = self.LoadVRegToGpr(plan, args[1], REG_RAX)
+				if gR != REG_RAX {
+					self.assem.MovRR(REG_RAX, gR)
+				}
+				self.assem.AluRI32(4, REG_RAX, 63)
+				if isShl || isShrU {
+					let ay = self.LoadSimd32ToYmm(plan, args[0], 0)
+					self.assem.VmovqXmmFromGpr(1, REG_RAX)
+					let opc = if isShl { 0xF3 } else { 0xD3 }
+					self.assem.Vavx2BinOpRR(1, opc, dstY, ay, 1)
+					if dReg < 0 {
+						self.assem.VmovupsYmmStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+					}
+					return true
+				}
+				if isShrS {
+					let srcReg = plan.vregLocs[args[0]].reg
+					let ay = self.LoadSimd32ToYmm(plan, args[0], 0)
+					self.assem.VpshiftDImmYmm(4, 0, ay, 31)
+					self.assem.VpshufdYmm(0, 0, 0xF5) // ymm0 = sign mask
+					self.assem.MovRI64(REG_R10, 64)
+					self.assem.AluRR(0x29, REG_R10, REG_RAX) // r10 = 64 - k (64 when k==0 -> VPSLLQ produces 0)
+					self.assem.VmovqXmmFromGpr(1, REG_R10)
+					self.assem.Vavx2BinOpRR(1, 0xF3, 0, 0, 1) // ymm0 = sign << (64 - k)
+					self.assem.VmovqXmmFromGpr(1, REG_RAX)
+					if dReg >= 0 {
+						if srcReg >= 0 {
+							self.assem.Vavx2BinOpRR(1, 0xD3, dReg, srcReg, 1)
+						} else {
+							self.assem.VmovupsYmmLoad(dReg, REG_RBP, plan.vregLocs[args[0]].spillOff)
+							self.assem.Vavx2BinOpRR(1, 0xD3, dReg, dReg, 1)
+						}
+						self.assem.Vavx2BinOpRR(1, 0xEB, dReg, dReg, 0)
+						return true
+					}
+					self.assem.AluRI32(5, REG_RSP, 32)
+					self.assem.VmovupsYmmStore(REG_RSP, 0, 0)
+					if srcReg >= 0 {
+						self.assem.Vavx2BinOpRR(1, 0xD3, 0, srcReg, 1)
+					} else {
+						self.assem.VmovupsYmmLoad(0, REG_RBP, plan.vregLocs[args[0]].spillOff)
+						self.assem.Vavx2BinOpRR(1, 0xD3, 0, 0, 1)
+					}
+					self.assem.VmovupsYmmLoad(1, REG_RSP, 0)
+					self.assem.AluRI32(0, REG_RSP, 32)
+					self.assem.Vavx2BinOpRR(1, 0xEB, 0, 0, 1)
+					self.assem.VmovupsYmmStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+					return true
+				}
+				let opc1 = if isRotr { 0xD3 } else { 0xF3 }
+				let opc2 = if isRotr { 0xF3 } else { 0xD3 }
+				let srcReg = plan.vregLocs[args[0]].reg
+				let ay = self.LoadSimd32ToYmm(plan, args[0], 0)
+				self.assem.VmovqXmmFromGpr(1, REG_RAX)
+				self.assem.Vavx2BinOpRR(1, opc1, 0, ay, 1)
+				self.assem.MovRI64(REG_R10, 64)
+				self.assem.AluRR(0x29, REG_R10, REG_RAX) // 64 - k (64 at k==0 -> zero shift result)
+				self.assem.VmovqXmmFromGpr(1, REG_R10)
+				if dReg >= 0 {
+					if srcReg >= 0 {
+						self.assem.Vavx2BinOpRR(1, opc2, dReg, srcReg, 1)
+					} else {
+						self.assem.VmovupsYmmLoad(dReg, REG_RBP, plan.vregLocs[args[0]].spillOff)
+						self.assem.Vavx2BinOpRR(1, opc2, dReg, dReg, 1)
+					}
+					self.assem.Vavx2BinOpRR(1, 0xEB, dReg, dReg, 0)
+					return true
+				}
+				self.assem.AluRI32(5, REG_RSP, 32)
+				self.assem.VmovupsYmmStore(REG_RSP, 0, 0)
+				if srcReg >= 0 {
+					self.assem.Vavx2BinOpRR(1, opc2, 0, srcReg, 1)
+				} else {
+					self.assem.VmovupsYmmLoad(0, REG_RBP, plan.vregLocs[args[0]].spillOff)
+					self.assem.Vavx2BinOpRR(1, opc2, 0, 0, 1)
+				}
+				self.assem.VmovupsYmmLoad(1, REG_RSP, 0)
+				self.assem.AluRI32(0, REG_RSP, 32)
+				self.assem.Vavx2BinOpRR(1, 0xEB, 0, 0, 1)
+				self.assem.VmovupsYmmStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+				return true
+			}
+			if args.Len() != 2 || !isAgg32(d) || !isAgg32(args[0]) || !isAgg32(args[1]) {
+				return false
+			}
+			if op == "I8x32_Min" || op == "I8x32_Max" || op == "U16x16_Min" ||
+					op == "U16x16_Max" || op == "I32x8_Mul" || op == "U32x8_Mul" ||
+					op == "I32x8_Min" || op == "I32x8_Max" || op == "U32x8_Min" || op == "U32x8_Max" {
+				let opc38 = match op {
+					"I8x32_Min" => 0x38
+					"I32x8_Min" => 0x39
+					"U16x16_Min" => 0x3A
+					"U32x8_Min" => 0x3B
+					"I8x32_Max" => 0x3C
+					"I32x8_Max" => 0x3D
+					"U16x16_Max" => 0x3E
+					"U32x8_Max" => 0x3F
+					_ => 0x40 // I32x8_Mul | U32x8_Mul
+				}
+				let ay = self.LoadSimd32ToYmm(plan, args[0], 0)
+				let by = self.LoadSimd32ToYmm(plan, args[1], 1)
+				let dReg = plan.vregLocs[d].reg
+				let dstY = if dReg >= 0 { dReg } else { 0 }
+				self.assem.Vavx2BinOp38RR(opc38, dstY, ay, by)
+				if dReg < 0 {
+					self.assem.VmovupsYmmStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+				}
+				return true
+			}
+			if op == "I64x4_Min" || op == "I64x4_Max" || op == "U64x4_Min" || op == "U64x4_Max" {
+				let isUnsigned = !desc.isSigned
+				let isMax = op.EndsWith("_Max")
+				let aReg = plan.vregLocs[args[0]].reg
+				let bReg = plan.vregLocs[args[1]].reg
+				let dReg = plan.vregLocs[d].reg
+				if aReg >= 0 && bReg >= 0 && dReg >= 2 && dReg != aReg && dReg != bReg {
+					if isUnsigned {
+						self.assem.MovRI64(REG_RAX, -9223372036854775807 - 1)
+						self.assem.VmovqXmmFromGpr(0, REG_RAX)
+						self.assem.VbroadcastYmm(0x59, 0, 0)
+						self.assem.Vavx2BinOpRR(1, 0xEF, dReg, aReg, 0)
+						self.assem.Vavx2BinOpRR(1, 0xEF, 1, bReg, 0)
+						self.assem.Vavx2BinOp38RR(0x37, dReg, dReg, 1) // vpcmpgtq (a >u b)
+					} else {
+						self.assem.Vavx2BinOp38RR(0x37, dReg, aReg, bReg) // vpcmpgtq (a >s b)
+					}
+					let tReg = if isMax { aReg } else { bReg }
+					let fReg = if isMax { bReg } else { aReg }
+					self.assem.Vavx2BinOpRR(1, 0xEF, 0, tReg, fReg)
+					self.assem.Vavx2BinOpRR(1, 0xDB, dReg, dReg, 0)
+					self.assem.Vavx2BinOpRR(1, 0xEF, dReg, dReg, fReg)
+					return true
+				}
+				self.assem.AluRI32(5, REG_RSP, 32)
+				if isUnsigned {
+					self.assem.MovRI64(REG_RAX, -9223372036854775807 - 1)
+					self.assem.VmovqXmmFromGpr(1, REG_RAX)
+					self.assem.VbroadcastYmm(0x59, 1, 1)
+					let ayU = self.LoadSimd32ToYmm(plan, args[0], 0)
+					self.assem.Vavx2BinOpRR(1, 0xEF, 0, ayU, 1)
+					self.assem.VmovupsYmmStore(REG_RSP, 0, 0)
+					let byU = self.LoadSimd32ToYmm(plan, args[1], 0)
+					self.assem.Vavx2BinOpRR(1, 0xEF, 1, byU, 1)
+					self.assem.VmovupsYmmLoad(0, REG_RSP, 0)
+					self.assem.Vavx2BinOp38RR(0x37, 0, 0, 1)
+				} else {
+					let ay = self.LoadSimd32ToYmm(plan, args[0], 0)
+					let by = self.LoadSimd32ToYmm(plan, args[1], 1)
+					self.assem.Vavx2BinOp38RR(0x37, 0, ay, by)
+				}
+				self.assem.VmovupsYmmStore(REG_RSP, 0, 0)
+				let pickT = if isMax { args[0] } else { args[1] }
+				let pickF = if isMax { args[1] } else { args[0] }
+				let ty = self.LoadSimd32ToYmm(plan, pickT, 0)
+				let fy = self.LoadSimd32ToYmm(plan, pickF, 1)
+				self.assem.Vavx2BinOpRR(1, 0xEF, 0, ty, fy)
+				self.assem.VmovupsYmmLoad(1, REG_RSP, 0)
+				self.assem.AluRI32(0, REG_RSP, 32)
+				self.assem.Vavx2BinOpRR(1, 0xDB, 0, 0, 1)
+				let fy2 = self.LoadSimd32ToYmm(plan, pickF, 1)
+				let dstY = if dReg >= 0 { dReg } else { 0 }
+				self.assem.Vavx2BinOpRR(1, 0xEF, dstY, 0, fy2)
+				if dReg < 0 {
+					self.assem.VmovupsYmmStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+				}
+				return true
+			}
+			if op == "U64x4_Mul" || op == "I64x4_Mul" {
+				// AVX2 4x64->64 wrapping multiply via 3x VPMULUDQ: a_lo*b_lo + ((a_hi*b_lo + a_lo*b_hi) << 32)
+				let aReg = plan.vregLocs[args[0]].reg
+				let bReg = plan.vregLocs[args[1]].reg
+				let dReg = plan.vregLocs[d].reg
+				if aReg >= 0 && bReg >= 0 && dReg >= 2 && dReg != aReg && dReg != bReg {
+					self.assem.VpshiftQImmYmm(2, 0, aReg, 32)
+					self.assem.Vavx2BinOpRR(1, 0xF4, 0, 0, bReg)
+					self.assem.VpshiftQImmYmm(2, 1, bReg, 32)
+					self.assem.Vavx2BinOpRR(1, 0xF4, 1, aReg, 1)
+					self.assem.Vavx2BinOpRR(1, 0xD4, 0, 0, 1)
+					self.assem.VpshiftQImmYmm(6, 0, 0, 32)
+					self.assem.Vavx2BinOpRR(1, 0xF4, dReg, aReg, bReg)
+					self.assem.Vavx2BinOpRR(1, 0xD4, dReg, dReg, 0)
+					return true
+				}
+				self.assem.AluRI32(5, REG_RSP, 32)
+				let ay1 = self.LoadSimd32ToYmm(plan, args[0], 0)
+				let by1 = self.LoadSimd32ToYmm(plan, args[1], 1)
+				self.assem.VpshiftQImmYmm(2, 0, ay1, 32)
+				self.assem.Vavx2BinOpRR(1, 0xF4, 0, 0, by1)
+				self.assem.VmovupsYmmStore(REG_RSP, 0, 0)
+				let ay2 = self.LoadSimd32ToYmm(plan, args[0], 0)
+				let by2 = self.LoadSimd32ToYmm(plan, args[1], 1)
+				self.assem.VpshiftQImmYmm(2, 1, by2, 32)
+				self.assem.Vavx2BinOpRR(1, 0xF4, 0, ay2, 1)
+				self.assem.VmovupsYmmLoad(1, REG_RSP, 0)
+				self.assem.Vavx2BinOpRR(1, 0xD4, 0, 0, 1)
+				self.assem.VpshiftQImmYmm(6, 0, 0, 32)
+				self.assem.VmovupsYmmStore(REG_RSP, 0, 0)
+				let ay3 = self.LoadSimd32ToYmm(plan, args[0], 0)
+				let by3 = self.LoadSimd32ToYmm(plan, args[1], 1)
+				self.assem.Vavx2BinOpRR(1, 0xF4, 0, ay3, by3)
+				self.assem.VmovupsYmmLoad(1, REG_RSP, 0)
+				self.assem.AluRI32(0, REG_RSP, 32)
+				let dstY = if dReg >= 0 { dReg } else { 0 }
+				self.assem.Vavx2BinOpRR(1, 0xD4, dstY, 0, 1)
+				if dReg < 0 {
+					self.assem.VmovupsYmmStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+				}
+				return true
+			}
+			var pp = 1
+			var opc = -1
+			if desc.isFloat {
+				pp = if desc.elemBits == 32 { 0 } else { 1 }
+				opc = match desc.op {
+					.Add => 0x58
+					.Sub => 0x5C
+					.Mul => 0x59
+					.Div => 0x5E
+					.Min => 0x5D
+					.Max => 0x5F
+					_ => -1
+				}
+			} else {
+				opc = match desc.op {
+					.BitAnd => 0xDB
+					.BitOr => 0xEB
+					.BitXor => 0xEF
+					.Add => if desc.elemBits == 8 {
+						0xFC
+					} else if desc.elemBits == 16 {
+						0xFD
+					} else if desc.elemBits == 32 {
+						0xFE
+					} else {
+						0xD4
+					}
+					.Sub => if desc.elemBits == 8 {
+						0xF8
+					} else if desc.elemBits == 16 {
+						0xF9
+					} else if desc.elemBits == 32 {
+						0xFA
+					} else {
+						0xFB
+					}
+					.Mul => if desc.elemBits == 16 { 0xD5 } else { -1 }
+					.MulLo32 => if desc.elemBits == 64 && !desc.isSigned {
+						0xF4
+					} else {
+						-1
+					}
+					.Min => if desc.elemBits == 8 && !desc.isSigned {
+						0xDA
+					} else if desc.elemBits == 16 && desc.isSigned {
+						0xEA
+					} else {
+						-1
+					}
+					.Max => if desc.elemBits == 8 && !desc.isSigned {
+						0xDE
+					} else if desc.elemBits == 16 && desc.isSigned {
+						0xEE
+					} else {
+						-1
+					}
+					.ZipLo => if desc.elemBits == 32 { 0x62 } else { 0x6C }
+					.ZipHi => if desc.elemBits == 32 { 0x6A } else { 0x6D }
+					_ => -1
+				}
+			}
+			if opc < 0 {
+				return false
+			}
+			let ay = self.LoadSimd32ToYmm(plan, args[0], 0)
+			let by = self.LoadSimd32ToYmm(plan, args[1], 1)
+			let dReg = plan.vregLocs[d].reg
+			let dstY = if dReg >= 0 { dReg } else { 0 }
+			self.assem.Vavx2BinOpRR(pp, opc, dstY, ay, by)
+			if dReg < 0 {
+				self.assem.VmovupsYmmStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+			}
+			return true
+		}
+		let isAgg16 = (v: I64) => v >= 0 && v < nLoc && plan.vregLocs[v].isAgg && plan.vregLocs[v].size == 16
+
+		if op.EndsWith("_Zero") {
+			if args.Len() != 0 || !isAgg16(d) {
+				return false
+			}
+			let dReg = plan.vregLocs[d].reg
+			if dReg >= 0 {
+				self.assem.XorpsRR(dReg, dReg)
+			} else {
+				self.assem.XorpsXmm0()
+				self.assem.MovupsStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+			}
+			return true
+		}
+		if op.EndsWith("_Load") {
+			if args.Len() != 1 || !isAgg16(d) {
+				return false
+			}
+			let pReg = self.LoadVRegToGpr(plan, args[0], REG_R10)
+			let dReg = plan.vregLocs[d].reg
+			if dReg >= 0 {
+				self.assem.MovupsLoad(dReg, pReg, 0)
+			} else {
+				self.assem.MovupsLoad(0, pReg, 0)
+				self.assem.MovupsStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+			}
+			return true
+		}
+		if op.EndsWith("_Store") {
+			if d >= 0 || args.Len() != 2 || !isAgg16(args[0]) {
+				return false
+			}
+			let pReg = self.LoadVRegToGpr(plan, args[1], REG_R10)
+			let ax = self.LoadSimd16ToXmm(plan, args[0], 0)
+			self.assem.MovupsStore(pReg, 0, ax)
+			return true
+		}
+		if op == "I16x8_New" || op == "U16x8_New" {
+			if args.Len() != 8 || !isAgg16(d) {
+				return false
+			}
+			let dReg = plan.vregLocs[d].reg
+			let dstX = if dReg >= 0 { dReg } else { 0 }
+			var half = 0
+			for half < 2 {
+				let baseIdx = half * 4
+				let g0 = self.LoadVRegToGpr(plan, args[baseIdx + 0], REG_RAX)
+				if g0 != REG_RAX {
+					self.assem.MovRR(REG_RAX, g0)
+				}
+				self.assem.AluRI32(4, REG_RAX, 0xFFFF)
+				let g1 = self.LoadVRegToGpr(plan, args[baseIdx + 1], REG_R10)
+				if g1 != REG_R10 {
+					self.assem.MovRR(REG_R10, g1)
+				}
+				self.assem.AluRI32(4, REG_R10, 0xFFFF)
+				self.assem.ShlRI8(REG_R10, 16)
+				self.assem.OrRR(REG_RAX, REG_R10)
+				let g2 = self.LoadVRegToGpr(plan, args[baseIdx + 2], REG_R10)
+				if g2 != REG_R10 {
+					self.assem.MovRR(REG_R10, g2)
+				}
+				self.assem.AluRI32(4, REG_R10, 0xFFFF)
+				self.assem.ShlRI8(REG_R10, 32)
+				self.assem.OrRR(REG_RAX, REG_R10)
+				let g3 = self.LoadVRegToGpr(plan, args[baseIdx + 3], REG_R10)
+				if g3 != REG_R10 {
+					self.assem.MovRR(REG_R10, g3)
+				}
+				self.assem.ShlRI8(REG_R10, 48)
+				self.assem.OrRR(REG_RAX, REG_R10)
+				self.assem.MovqXmmFromGpr(if half == 0 { dstX } else { 1 }, REG_RAX)
+				half += 1
+			}
+			self.assem.SseOpRR(0x66, 0x6C, dstX, 1) // punpcklqdq dstX, xmm1
+			if dReg < 0 {
+				self.assem.MovupsStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+			}
+			return true
+		}
+		if op == "U32x4_New" || op == "I32x4_New" {
+			if args.Len() != 4 || !isAgg16(d) {
+				return false
+			}
+			let dReg = plan.vregLocs[d].reg
+			let dstX = if dReg >= 0 { dReg } else { 0 }
+			let g0 = self.LoadVRegToGpr(plan, args[0], REG_RAX)
+			self.assem.Mov32RR(REG_RAX, g0)
+			let g1 = self.LoadVRegToGpr(plan, args[1], REG_R10)
+			self.assem.Mov32RR(REG_R10, g1)
+			self.assem.ShlRI8(REG_R10, 32)
+			self.assem.OrRR(REG_RAX, REG_R10)
+			self.assem.MovqXmmFromGpr(dstX, REG_RAX)
+			let g2 = self.LoadVRegToGpr(plan, args[2], REG_RAX)
+			self.assem.Mov32RR(REG_RAX, g2)
+			let g3 = self.LoadVRegToGpr(plan, args[3], REG_R10)
+			self.assem.Mov32RR(REG_R10, g3)
+			self.assem.ShlRI8(REG_R10, 32)
+			self.assem.OrRR(REG_RAX, REG_R10)
+			self.assem.MovqXmmFromGpr(1, REG_RAX)
+			self.assem.SseOpRR(0x66, 0x6C, dstX, 1) // punpcklqdq dstX, xmm1
+			if dReg < 0 {
+				self.assem.MovupsStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+			}
+			return true
+		}
+		if op == "U64x2_New" || op == "I64x2_New" {
+			if args.Len() != 2 || !isAgg16(d) {
+				return false
+			}
+			let dReg = plan.vregLocs[d].reg
+			let dstX = if dReg >= 0 { dReg } else { 0 }
+			let g0 = self.LoadVRegToGpr(plan, args[0], REG_RAX)
+			self.assem.MovqXmmFromGpr(dstX, g0)
+			let g1 = self.LoadVRegToGpr(plan, args[1], REG_R10)
+			self.assem.MovqXmmFromGpr(1, g1)
+			self.assem.SseOpRR(0x66, 0x6C, dstX, 1) // punpcklqdq dstX, xmm1
+			if dReg < 0 {
+				self.assem.MovupsStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+			}
+			return true
+		}
+		if op.EndsWith("_Splat") {
+			if args.Len() != 1 || !isAgg16(d) {
+				return false
+			}
+			let dReg = plan.vregLocs[d].reg
+			let dstX = if dReg >= 0 { dReg } else { 0 }
+			if op == "F32x4_Splat" {
+				let sx = self.LoadVRegToXmm(plan, args[0], 0, true)
+				if dstX != sx {
+					self.assem.MovssRR(dstX, sx)
+				}
+				self.assem.ShufpsRR(dstX, dstX, 0x00)
+			} else if op == "F64x2_Splat" {
+				let sx = self.LoadVRegToXmm(plan, args[0], 0, false)
+				if dstX != sx {
+					self.assem.MovsdRR(dstX, sx)
+				}
+				self.assem.SseOpRR(0x66, 0x14, dstX, dstX)
+			} else if op == "I32x4_Splat" || op == "U32x4_Splat" {
+				let gReg = self.LoadVRegToGpr(plan, args[0], REG_RAX)
+				self.assem.MovqXmmFromGpr(dstX, gReg)
+				self.assem.PshufdRR(dstX, dstX, 0x00)
+			} else if op == "I64x2_Splat" || op == "U64x2_Splat" {
+				let gReg = self.LoadVRegToGpr(plan, args[0], REG_RAX)
+				self.assem.MovqXmmFromGpr(dstX, gReg)
+				self.assem.SseOpRR(0x66, 0x6C, dstX, dstX) // punpcklqdq dstX, dstX
+			} else if op == "I16x8_Splat" || op == "U16x8_Splat" {
+				if args[0] >= 0 && args[0] < constIntHas.Len() && constIntHas[args[0]] {
+					let w = constIntVal[args[0]] & 0xFFFF
+					let w2 = w | (w << 16)
+					let imm64 = w2 | (w2 << 32)
+					self.assem.MovRI64(REG_RAX, imm64)
+					self.assem.MovqXmmFromGpr(dstX, REG_RAX)
+					self.assem.SseOpRR(0x66, 0x6C, dstX, dstX) // punpcklqdq dstX, dstX
+				} else {
+					let gReg = self.LoadVRegToGpr(plan, args[0], REG_RAX)
+					self.assem.MovqXmmFromGpr(dstX, gReg)
+					self.assem.PshufLwRR(dstX, dstX, 0x00)
+					self.assem.PshufdRR(dstX, dstX, 0x00)
+				}
+			} else if op == "U8x16_Splat" || op == "I8x16_Splat" {
+				if args[0] >= 0 && args[0] < constIntHas.Len() && constIntHas[args[0]] {
+					let b = constIntVal[args[0]] & 0xFF
+					let b2 = b | (b << 8)
+					let b4 = b2 | (b2 << 16)
+					let imm64 = b4 | (b4 << 32)
+					self.assem.MovRI64(REG_RAX, imm64)
+					self.assem.MovqXmmFromGpr(dstX, REG_RAX)
+					self.assem.SseOpRR(0x66, 0x6C, dstX, dstX) // punpcklqdq dstX, dstX
+				} else {
+					let gReg = self.LoadVRegToGpr(plan, args[0], REG_RAX)
+					self.assem.MovqXmmFromGpr(dstX, gReg)
+					self.assem.SseOpRR(0x66, 0x60, dstX, dstX) // punpcklbw
+					self.assem.SseOpRR(0x66, 0x61, dstX, dstX) // punpcklwd
+					self.assem.PshufdRR(dstX, dstX, 0x00)
+				}
+			} else {
+				return false
+			}
+			if dReg < 0 {
+				self.assem.MovupsStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+			}
+			return true
+		}
+		if op == "U8x16_Shuffle" {
+			if (self.cpuBaselineMask & 0x03u64) != 0x03u64 {
+				return false
+			}
+			if d < 0 || args.Len() != 2 || !isAgg16(d) || !isAgg16(args[0]) || !isAgg16(args[1]) {
+				return false
+			}
+			let ax = self.LoadSimd16ToXmm(plan, args[0], 0)
+			let bx = self.LoadSimd16ToXmm(plan, args[1], 1)
+			let dReg = plan.vregLocs[d].reg
+			let useDirect = dReg >= 0 && dReg != bx
+			let accX = if useDirect { dReg } else { 0 }
+			if accX != ax {
+				self.assem.MovssRR(accX, ax)
+			}
+			// SSSE3 pshufb accX, bx: 66 [REX] 0F 38 00 ModRM
+			self.assem.code.Emit8(0x66)
+			self.assem.EmitRex(false, accX, 0, bx, false)
+			self.assem.code.Emit8(0x0F)
+			self.assem.code.Emit8(0x38)
+			self.assem.code.Emit8(0x00)
+			self.assem.code.Emit8(0xC0 | ((accX & 7) << 3) | (bx & 7))
+			if !useDirect {
+				self.StoreXmmToSimd16(plan, d, 0)
+			}
+			return true
+		}
+		if op == "U8x16_EqMask" || op == "I8x16_EqMask" {
+			if d < 0 || args.Len() != 2 || !isAgg16(args[0]) || !isAgg16(args[1]) {
+				return false
+			}
+			let ax = self.LoadSimd16ToXmm(plan, args[0], 0)
+			if ax != 0 {
+				self.assem.MovssRR(0, ax)
+			}
+			let bx = self.LoadSimd16ToXmm(plan, args[1], 1)
+			self.assem.SseOpRR(0x66, 0x74, 0, bx) // pcmpeqb xmm0, bx
+			let dReg = self.DestGprOrScratch(plan, d, REG_RAX)
+			self.assem.PmovmskbRR(dReg, 0)
+			if dReg == REG_RAX {
+				self.StoreGprToVReg(plan, d, REG_RAX)
+			}
+			return true
+		}
+		if op == "F32x4_Sum" || op == "F32x4_Dot" {
+			let isDot = op == "F32x4_Dot"
+			if d < 0 || args.Len() != (if isDot { 2 } else { 1 }) || !isAgg16(args[0]) {
+				return false
+			}
+			if isDot && !isAgg16(args[1]) {
+				return false
+			}
+			let ax = self.LoadSimd16ToXmm(plan, args[0], 0)
+			if ax != 0 {
+				self.assem.MovssRR(0, ax)
+			}
+			if isDot {
+				let bx = self.LoadSimd16ToXmm(plan, args[1], 1)
+				self.assem.SseOpNoPfxRR(0x59, 0, bx) // mulps
+			}
+			self.assem.MovssRR(1, 0)
+			self.assem.ShufpsRR(1, 1, 0xB1) // [x1, x0, x3, x2]
+			self.assem.SseOpNoPfxRR(0x58, 0, 1) // [x0+x1, x1+x0, x2+x3, x3+x2]
+			self.assem.MovssRR(1, 0)
+			self.assem.ShufpsRR(1, 1, 0x0E) // [x2+x3, ...]
+			self.assem.SseOpRR(0xF3, 0x58, 0, 1) // addss
+			self.StoreXmmToVReg(plan, d, 0, true)
+			return true
+		}
+		if op == "F64x2_Sum" || op == "F64x2_Dot" {
+			let isDot = op == "F64x2_Dot"
+			if d < 0 || args.Len() != (if isDot { 2 } else { 1 }) || !isAgg16(args[0]) {
+				return false
+			}
+			if isDot && !isAgg16(args[1]) {
+				return false
+			}
+			let ax = self.LoadSimd16ToXmm(plan, args[0], 0)
+			if ax != 0 {
+				self.assem.MovssRR(0, ax)
+			}
+			if isDot {
+				let bx = self.LoadSimd16ToXmm(plan, args[1], 1)
+				self.assem.SseOpRR(0x66, 0x59, 0, bx) // mulpd
+			}
+			self.assem.MovssRR(1, 0)
+			self.assem.SseOpRR(0x66, 0x15, 1, 1) // unpckhpd -> [x1, x1]
+			self.assem.SseOpRR(0xF2, 0x58, 0, 1) // addsd
+			self.StoreXmmToVReg(plan, d, 0, false)
+			return true
+		}
+		if op == "I64x2_SwapLanes" || op == "U64x2_SwapLanes" {
+			if args.Len() != 1 || !isAgg16(d) || !isAgg16(args[0]) {
+				return false
+			}
+			let ax = self.LoadSimd16ToXmm(plan, args[0], 0)
+			let dReg = plan.vregLocs[d].reg
+			let dstX = if dReg >= 0 { dReg } else { 0 }
+			self.assem.PshufdRR(dstX, ax, 0x4E)
+			if dReg < 0 {
+				self.assem.MovupsStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+			}
+			return true
+		}
+		if op.EndsWith("_Neg") {
+			if args.Len() != 1 || !isAgg16(d) || !isAgg16(args[0]) {
+				return false
+			}
+			let ax = self.LoadSimd16ToXmm(plan, args[0], 0)
+			let dReg = plan.vregLocs[d].reg
+			if desc.isFloat {
+				let dstX = if dReg >= 0 { dReg } else { 0 }
+				if dstX != ax {
+					self.assem.MovssRR(dstX, ax)
+				}
+				let signConst = if desc.elemBits == 32 {
+					-9223372034707292160 // 0x8000000080000000
+				} else {
+					-9223372036854775807 - 1 // 0x8000000000000000
+				}
+				self.assem.MovRI64(REG_RAX, signConst)
+				self.assem.MovqXmmFromGpr(1, REG_RAX)
+				self.assem.SseOpRR(0x66, 0x6C, 1, 1) // punpcklqdq xmm1, xmm1
+				self.assem.XorpsRR(dstX, 1)
+				if dReg < 0 {
+					self.assem.MovupsStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+				}
+				return true
+			}
+			let subOpc = if desc.elemBits == 8 {
+				0xF8
+			} else if desc.elemBits == 16 {
+				0xF9
+			} else if desc.elemBits == 32 {
+				0xFA
+			} else {
+				0xFB
+			}
+			let useDirect = dReg >= 0 && dReg != ax
+			let accX = if useDirect { dReg } else { 1 }
+			self.assem.XorpsRR(accX, accX)
+			self.assem.SseOpRR(0x66, subOpc, accX, ax)
+			if !useDirect {
+				self.StoreXmmToSimd16(plan, d, accX)
+			}
+			return true
+		}
+		if op == "I16x8_Sum" || op == "U16x8_Sum" {
+			if d < 0 || args.Len() != 1 || !isAgg16(args[0]) {
+				return false
+			}
+			let ax = self.LoadSimd16ToXmm(plan, args[0], 0)
+			if ax != 0 {
+				self.assem.MovssRR(0, ax)
+			}
+			self.assem.PshufdRR(1, 0, 0x4E) // [w4..w7, w0..w3]
+			self.assem.SseOpRR(0x66, 0xFD, 0, 1) // paddw -> 4 words
+			self.assem.PshufdRR(1, 0, 0xB1) // [w2+w6, w3+w7, ...]
+			self.assem.SseOpRR(0x66, 0xFD, 0, 1) // paddw -> 2 words
+			self.assem.PshufLwRR(1, 0, 0x01) // word 0 = odd sum
+			self.assem.SseOpRR(0x66, 0xFD, 0, 1) // paddw -> 1 word
+			let dReg = self.DestGprOrScratch(plan, d, REG_RAX)
+			self.assem.MovqGprFromXmm(dReg, 0)
+			self.EmitNormalizeNarrowGpr(dReg, if desc.isSigned { .I16 } else { .U16 })
+			if dReg == REG_RAX {
+				self.StoreGprToVReg(plan, d, REG_RAX)
+			}
+			return true
+		}
+		if op == "I64x2_Sum" || op == "U64x2_Sum" {
+			if d < 0 || args.Len() != 1 || !isAgg16(args[0]) {
+				return false
+			}
+			let ax = self.LoadSimd16ToXmm(plan, args[0], 0)
+			if ax != 0 {
+				self.assem.MovssRR(0, ax)
+			}
+			self.assem.PshufdRR(1, 0, 0x4E) // [x1, x0]
+			self.assem.SseOpRR(0x66, 0xD4, 0, 1) // paddq xmm0, xmm1
+			let dReg = self.DestGprOrScratch(plan, d, REG_RAX)
+			self.assem.MovqGprFromXmm(dReg, 0)
+			if dReg == REG_RAX {
+				self.StoreGprToVReg(plan, d, REG_RAX)
+			}
+			return true
+		}
+		if op == "I32x4_Sum" || op == "U32x4_Sum" {
+			if d < 0 || args.Len() != 1 || !isAgg16(args[0]) {
+				return false
+			}
+			let ax = self.LoadSimd16ToXmm(plan, args[0], 0)
+			if ax != 0 {
+				self.assem.MovssRR(0, ax)
+			}
+			self.assem.PshufdRR(1, 0, 0x4E) // [x2, x3, x0, x1]
+			self.assem.SseOpRR(0x66, 0xFE, 0, 1) // paddd xmm0, xmm1
+			self.assem.PshufdRR(1, 0, 0xB1) // [x1+x3, x0+x2, ...]
+			self.assem.SseOpRR(0x66, 0xFE, 0, 1) // paddd xmm0, xmm1
+			let dReg = self.DestGprOrScratch(plan, d, REG_RAX)
+			self.assem.MovqGprFromXmm(dReg, 0)
+			if op == "I32x4_Sum" {
+				self.EmitNormalizeNarrowGpr(dReg, .I32)
+			} else {
+				self.EmitNormalizeNarrowGpr(dReg, .U32)
+			}
+			if dReg == REG_RAX {
+				self.StoreGprToVReg(plan, d, REG_RAX)
+			}
+			return true
+		}
+		if op.EndsWith("_Sqrt") {
+			if args.Len() != 1 || !isAgg16(d) || !isAgg16(args[0]) {
+				return false
+			}
+			let ax = self.LoadSimd16ToXmm(plan, args[0], 0)
+			let dReg = plan.vregLocs[d].reg
+			let dstX = if dReg >= 0 { dReg } else { 0 }
+			if op == "F32x4_Sqrt" {
+				self.assem.SseOpNoPfxRR(0x51, dstX, ax)
+			} else {
+				self.assem.SseOpRR(0x66, 0x51, dstX, ax)
+			}
+			if dReg < 0 {
+				self.assem.MovupsStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+			}
+			return true
+		}
+		if op.EndsWith("_Fma") {
+			if args.Len() != 3 || !isAgg16(d) || !isAgg16(args[0]) || !isAgg16(args[1]) || !isAgg16(args[2]) {
+				return false
+			}
+			let hasFma = (self.cpuBaselineMask & 0x04u64) != 0u64
+			if hasFma {
+				return self.EmitX64Simd16Fma(plan, op == "F64x2_Fma", 0, d, args[0], args[1], args[2])
+			}
+			let ax = self.LoadSimd16ToXmm(plan, args[0], 0)
+			let bx = self.LoadSimd16ToXmm(plan, args[1], 1)
+			let dReg = plan.vregLocs[d].reg
+			let cReg = plan.vregLocs[args[2]].reg
+			let useDirect = dReg >= 0 && dReg != bx && dReg != cReg
+			let accX = if useDirect { dReg } else { 0 }
+			if accX != ax {
+				self.assem.MovssRR(accX, ax)
+			}
+			if op == "F32x4_Fma" {
+				self.assem.SseOpNoPfxRR(0x59, accX, bx)
+				let cx = self.LoadSimd16ToXmm(plan, args[2], 1)
+				self.assem.SseOpNoPfxRR(0x58, accX, cx)
+			} else {
+				self.assem.SseOpRR(0x66, 0x59, accX, bx)
+				let cx = self.LoadSimd16ToXmm(plan, args[2], 1)
+				self.assem.SseOpRR(0x66, 0x58, accX, cx)
+			}
+			if !useDirect && dReg >= 0 {
+				self.assem.MovssRR(dReg, 0)
+			} else if dReg < 0 {
+				self.StoreXmmToSimd16(plan, d, accX)
+			}
+			return true
+		}
+		if op == "I16x8_Shl" || op == "I16x8_Shr" || op == "I16x8_ShrU" || op == "U16x8_Shl" || op == "U16x8_Shr" {
+			if args.Len() != 2 || !isAgg16(d) || !isAgg16(args[0]) {
+				return false
+			}
+			let dReg = plan.vregLocs[d].reg
+			let dstX = if dReg >= 0 { dReg } else { 0 }
+			let isShl = op.EndsWith("_Shl")
+			let isShrS = op == "I16x8_Shr"
+			if args[1] >= 0 && args[1] < constIntHas.Len() && constIntHas[args[1]] {
+				let k = constIntVal[args[1]] & 15
+				let ax = self.LoadSimd16ToXmm(plan, args[0], 0)
+				if dstX != ax {
+					self.assem.MovssRR(dstX, ax)
+				}
+				if k != 0 {
+					let ext = if isShl {
+						6
+					} else if isShrS {
+						4
+					} else {
+						2
+					}
+					self.assem.PshiftWImmXmm(ext, dstX, k)
+				}
+				if dReg < 0 {
+					self.assem.MovupsStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+				}
+				return true
+			}
+			let gR = self.LoadVRegToGpr(plan, args[1], REG_RAX)
+			if gR != REG_RAX {
+				self.assem.MovRR(REG_RAX, gR)
+			}
+			self.assem.AluRI32(4, REG_RAX, 15)
+			let ax = self.LoadSimd16ToXmm(plan, args[0], 0)
+			if dstX != ax {
+				self.assem.MovssRR(dstX, ax)
+			}
+			self.assem.MovqXmmFromGpr(1, REG_RAX)
+			let opc = if isShl {
+				0xF1
+			} else if isShrS {
+				0xE1
+			} else {
+				0xD1
+			}
+			self.assem.SseOpRR(0x66, opc, dstX, 1)
+			if dReg < 0 {
+				self.assem.MovupsStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+			}
+			return true
+		}
+		if op == "I32x4_Shl" || op == "I32x4_Shr" || op == "I32x4_ShrU" ||
+				op == "I32x4_Rotl" || op == "I32x4_Rotr" || op == "U32x4_Shl" ||
+				op == "U32x4_Shr" || op == "U32x4_Rotl" || op == "U32x4_Rotr" {
+			if args.Len() != 2 || !isAgg16(d) || !isAgg16(args[0]) {
+				return false
+			}
+			let dReg = plan.vregLocs[d].reg
+			let dstX = if dReg >= 0 { dReg } else { 0 }
+			let isShl = op == "I32x4_Shl" || op == "U32x4_Shl"
+			let isShrU = op == "I32x4_ShrU" || op == "U32x4_Shr"
+			let isShrS = op == "I32x4_Shr"
+			let isRotr = op == "I32x4_Rotr" || op == "U32x4_Rotr"
+			if args[1] >= 0 && args[1] < constIntHas.Len() && constIntHas[args[1]] {
+				let k = constIntVal[args[1]] & 31
+				let ax = self.LoadSimd16ToXmm(plan, args[0], 0)
+				if k == 0 {
+					if dstX != ax {
+						self.assem.MovssRR(dstX, ax)
+					}
+				} else if isShl {
+					if dstX != ax {
+						self.assem.MovssRR(dstX, ax)
+					}
+					// pslld dstX, k: 66 [REX] 0F 72 /6 ib
+					self.assem.code.Emit8(0x66)
+					self.assem.EmitRex(false, 0, 0, dstX, false)
+					self.assem.code.Emit8(0x0F)
+					self.assem.code.Emit8(0x72)
+					self.assem.code.Emit8(0xF0 | (dstX & 7))
+					self.assem.code.Emit8(k)
+				} else if isShrU {
+					if dstX != ax {
+						self.assem.MovssRR(dstX, ax)
+					}
+					// psrld dstX, k: 66 [REX] 0F 72 /2 ib
+					self.assem.code.Emit8(0x66)
+					self.assem.EmitRex(false, 0, 0, dstX, false)
+					self.assem.code.Emit8(0x0F)
+					self.assem.code.Emit8(0x72)
+					self.assem.code.Emit8(0xD0 | (dstX & 7))
+					self.assem.code.Emit8(k)
+				} else if isShrS {
+					if dstX != ax {
+						self.assem.MovssRR(dstX, ax)
+					}
+					// psrad dstX, k: 66 [REX] 0F 72 /4 ib
+					self.assem.code.Emit8(0x66)
+					self.assem.EmitRex(false, 0, 0, dstX, false)
+					self.assem.code.Emit8(0x0F)
+					self.assem.code.Emit8(0x72)
+					self.assem.code.Emit8(0xE0 | (dstX & 7))
+					self.assem.code.Emit8(k)
+				} else {
+					let rotlK = if isRotr { 32 - k } else { k }
+					self.assem.MovssRR(1, ax)
+					if dstX != ax {
+						self.assem.MovssRR(dstX, ax)
+					}
+					// pslld dstX, rotlK
+					self.assem.code.Emit8(0x66)
+					self.assem.EmitRex(false, 0, 0, dstX, false)
+					self.assem.code.Emit8(0x0F)
+					self.assem.code.Emit8(0x72)
+					self.assem.code.Emit8(0xF0 | (dstX & 7))
+					self.assem.code.Emit8(rotlK)
+					// psrld xmm1, 32 - rotlK
+					self.assem.code.Emit8(0x66)
+					self.assem.code.Emit8(0x0F)
+					self.assem.code.Emit8(0x72)
+					self.assem.code.Emit8(0xD1)
+					self.assem.code.Emit8(32 - rotlK)
+					// por dstX, xmm1
+					self.assem.SseOpRR(0x66, 0xEB, dstX, 1)
+				}
+				if dReg < 0 {
+					self.assem.MovupsStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+				}
+				return true
+			}
+			// Dynamic shift/rotate amount in args[1]
+			let gR = self.LoadVRegToGpr(plan, args[1], REG_RAX)
+			if gR != REG_RAX {
+				self.assem.MovRR(REG_RAX, gR)
+			}
+			self.assem.AluRI32(4, REG_RAX, 31) // and rax, 31
+			if isShl || isShrU || isShrS {
+				let ax = self.LoadSimd16ToXmm(plan, args[0], 0)
+				if dstX != ax {
+					self.assem.MovssRR(dstX, ax)
+				}
+				self.assem.MovqXmmFromGpr(1, REG_RAX)
+				let opc = if isShl {
+					0xF2
+				} else if isShrU {
+					0xD2
+				} else {
+					0xE2
+				}
+				self.assem.SseOpRR(0x66, opc, dstX, 1)
+				if dReg < 0 {
+					self.assem.MovupsStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+				}
+				return true
+			}
+			// Dynamic Rotl/Rotr: (x op1 k) | (x op2 ((32 - k) & 31)) (exact for k == 0 too)
+			let opc1 = if isRotr { 0xD2 } else { 0xF2 }
+			let opc2 = if isRotr { 0xF2 } else { 0xD2 }
+			let srcReg = plan.vregLocs[args[0]].reg
+			let ax = self.LoadSimd16ToXmm(plan, args[0], 0)
+			if ax != 0 {
+				self.assem.MovssRR(0, ax)
+			}
+			self.assem.MovqXmmFromGpr(1, REG_RAX)
+			self.assem.SseOpRR(0x66, opc1, 0, 1) // xmm0 = x op1 k
+			self.assem.MovRI64(REG_R10, 32)
+			self.assem.AluRR(0x29, REG_R10, REG_RAX) // sub r10, rax
+			self.assem.AluRI32(4, REG_R10, 31) // and r10, 31
+			self.assem.MovqXmmFromGpr(1, REG_R10)
+			if dReg >= 0 {
+				if srcReg >= 0 {
+					if dReg != srcReg {
+						self.assem.MovssRR(dReg, srcReg)
+					}
+				} else {
+					self.assem.MovupsLoad(dReg, REG_RBP, plan.vregLocs[args[0]].spillOff)
+				}
+				self.assem.SseOpRR(0x66, opc2, dReg, 1) // dReg = x op2 ((32 - k) & 31)
+				self.assem.SseOpRR(0x66, 0xEB, dReg, 0) // por dReg, xmm0
+				return true
+			}
+			self.assem.AluRI32(5, REG_RSP, 16) // sub rsp, 16
+			self.assem.MovupsStore(REG_RSP, 0, 0)
+			if srcReg >= 0 {
+				self.assem.MovssRR(0, srcReg)
+			} else {
+				self.assem.MovupsLoad(0, REG_RBP, plan.vregLocs[args[0]].spillOff)
+			}
+			self.assem.SseOpRR(0x66, opc2, 0, 1)
+			self.assem.MovupsLoad(1, REG_RSP, 0)
+			self.assem.AluRI32(0, REG_RSP, 16) // add rsp, 16
+			self.assem.SseOpRR(0x66, 0xEB, 0, 1) // por xmm0, xmm1
+			self.assem.MovupsStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+			return true
+		}
+		if op == "I64x2_Shl" || op == "I64x2_Shr" || op == "I64x2_ShrU" ||
+				op == "I64x2_Rotl" || op == "I64x2_Rotr" || op == "U64x2_Shl" ||
+				op == "U64x2_Shr" || op == "U64x2_Rotl" || op == "U64x2_Rotr" {
+			if args.Len() != 2 || !isAgg16(d) || !isAgg16(args[0]) {
+				return false
+			}
+			let dReg = plan.vregLocs[d].reg
+			let dstX = if dReg >= 0 { dReg } else { 0 }
+			let isShl = op == "I64x2_Shl" || op == "U64x2_Shl"
+			let isShrU = op == "I64x2_ShrU" || op == "U64x2_Shr"
+			let isShrS = op == "I64x2_Shr"
+			let isRotr = op == "I64x2_Rotr" || op == "U64x2_Rotr"
+			if args[1] >= 0 && args[1] < constIntHas.Len() && constIntHas[args[1]] {
+				let k = constIntVal[args[1]] & 63
+				let ax = self.LoadSimd16ToXmm(plan, args[0], 0)
+				if k == 0 {
+					if dstX != ax {
+						self.assem.MovssRR(dstX, ax)
+					}
+				} else if isShl {
+					if dstX != ax {
+						self.assem.MovssRR(dstX, ax)
+					}
+					self.assem.PshiftQImmXmm(6, dstX, k)
+				} else if isShrU {
+					if dstX != ax {
+						self.assem.MovssRR(dstX, ax)
+					}
+					self.assem.PshiftQImmXmm(2, dstX, k)
+				} else if isShrS {
+					self.assem.MovssRR(1, ax)
+					self.assem.PshiftDImmXmm(4, 1, 31)
+					self.assem.PshufdRR(1, 1, 0xF5)
+					if dstX != ax {
+						self.assem.MovssRR(dstX, ax)
+					}
+					self.assem.PshiftQImmXmm(2, dstX, k)
+					self.assem.PshiftQImmXmm(6, 1, 64 - k)
+					self.assem.SseOpRR(0x66, 0xEB, dstX, 1)
+				} else if k == 32 {
+					self.assem.PshufdRR(dstX, ax, 0xB1)
+				} else {
+					let rotlK = if isRotr { 64 - k } else { k }
+					self.assem.MovssRR(1, ax)
+					if dstX != ax {
+						self.assem.MovssRR(dstX, ax)
+					}
+					self.assem.PshiftQImmXmm(6, dstX, rotlK)
+					self.assem.PshiftQImmXmm(2, 1, 64 - rotlK)
+					self.assem.SseOpRR(0x66, 0xEB, dstX, 1)
+				}
+				if dReg < 0 {
+					self.assem.MovupsStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+				}
+				return true
+			}
+			let gR = self.LoadVRegToGpr(plan, args[1], REG_RAX)
+			if gR != REG_RAX {
+				self.assem.MovRR(REG_RAX, gR)
+			}
+			self.assem.AluRI32(4, REG_RAX, 63)
+			if isShl || isShrU {
+				let ax = self.LoadSimd16ToXmm(plan, args[0], 0)
+				if dstX != ax {
+					self.assem.MovssRR(dstX, ax)
+				}
+				self.assem.MovqXmmFromGpr(1, REG_RAX)
+				self.assem.SseOpRR(0x66, if isShl { 0xF3 } else { 0xD3 }, dstX, 1)
+				if dReg < 0 {
+					self.assem.MovupsStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+				}
+				return true
+			}
+			if isShrS {
+				let srcReg = plan.vregLocs[args[0]].reg
+				let ax = self.LoadSimd16ToXmm(plan, args[0], 0)
+				if ax != 0 {
+					self.assem.MovssRR(0, ax)
+				}
+				self.assem.PshiftDImmXmm(4, 0, 31)
+				self.assem.PshufdRR(0, 0, 0xF5) // xmm0 = sign mask
+				self.assem.MovRI64(REG_R10, 64)
+				self.assem.AluRR(0x29, REG_R10, REG_RAX) // 64 - k (64 at k==0 -> PSLLQ produces 0)
+				self.assem.MovqXmmFromGpr(1, REG_R10)
+				self.assem.SseOpRR(0x66, 0xF3, 0, 1) // xmm0 = sign << (64 - k)
+				self.assem.MovqXmmFromGpr(1, REG_RAX)
+				if dReg >= 0 {
+					if srcReg >= 0 {
+						if dReg != srcReg {
+							self.assem.MovssRR(dReg, srcReg)
+						}
+					} else {
+						self.assem.MovupsLoad(dReg, REG_RBP, plan.vregLocs[args[0]].spillOff)
+					}
+					self.assem.SseOpRR(0x66, 0xD3, dReg, 1) // dReg = x >>u k
+					self.assem.SseOpRR(0x66, 0xEB, dReg, 0) // por dReg, xmm0
+					return true
+				}
+				self.assem.AluRI32(5, REG_RSP, 16)
+				self.assem.MovupsStore(REG_RSP, 0, 0)
+				if srcReg >= 0 {
+					self.assem.MovssRR(0, srcReg)
+				} else {
+					self.assem.MovupsLoad(0, REG_RBP, plan.vregLocs[args[0]].spillOff)
+				}
+				self.assem.SseOpRR(0x66, 0xD3, 0, 1)
+				self.assem.MovupsLoad(1, REG_RSP, 0)
+				self.assem.AluRI32(0, REG_RSP, 16)
+				self.assem.SseOpRR(0x66, 0xEB, 0, 1)
+				self.assem.MovupsStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+				return true
+			}
+			let opc1 = if isRotr { 0xD3 } else { 0xF3 }
+			let opc2 = if isRotr { 0xF3 } else { 0xD3 }
+			let srcReg = plan.vregLocs[args[0]].reg
+			let ax = self.LoadSimd16ToXmm(plan, args[0], 0)
+			if ax != 0 {
+				self.assem.MovssRR(0, ax)
+			}
+			self.assem.MovqXmmFromGpr(1, REG_RAX)
+			self.assem.SseOpRR(0x66, opc1, 0, 1)
+			self.assem.MovRI64(REG_R10, 64)
+			self.assem.AluRR(0x29, REG_R10, REG_RAX) // 64 - k (64 at k==0 -> zero)
+			self.assem.MovqXmmFromGpr(1, REG_R10)
+			if dReg >= 0 {
+				if srcReg >= 0 {
+					if dReg != srcReg {
+						self.assem.MovssRR(dReg, srcReg)
+					}
+				} else {
+					self.assem.MovupsLoad(dReg, REG_RBP, plan.vregLocs[args[0]].spillOff)
+				}
+				self.assem.SseOpRR(0x66, opc2, dReg, 1)
+				self.assem.SseOpRR(0x66, 0xEB, dReg, 0)
+				return true
+			}
+			self.assem.AluRI32(5, REG_RSP, 16)
+			self.assem.MovupsStore(REG_RSP, 0, 0)
+			if srcReg >= 0 {
+				self.assem.MovssRR(0, srcReg)
+			} else {
+				self.assem.MovupsLoad(0, REG_RBP, plan.vregLocs[args[0]].spillOff)
+			}
+			self.assem.SseOpRR(0x66, opc2, 0, 1)
+			self.assem.MovupsLoad(1, REG_RSP, 0)
+			self.assem.AluRI32(0, REG_RSP, 16)
+			self.assem.SseOpRR(0x66, 0xEB, 0, 1)
+			self.assem.MovupsStore(REG_RBP, plan.vregLocs[d].spillOff, 0)
+			return true
+		}
+		if args.Len() != 2 || !isAgg16(d) || !isAgg16(args[0]) || !isAgg16(args[1]) {
+			return false
+		}
+		let hasSse41 = (self.cpuBaselineMask & 0x03u64) == 0x03u64
+		if op == "U32x4_Mul" || op == "I32x4_Mul" {
+			let ax = self.LoadSimd16ToXmm(plan, args[0], 0)
+			let bx = self.LoadSimd16ToXmm(plan, args[1], 1)
+			let dReg = plan.vregLocs[d].reg
+			if hasSse41 {
+				let useDirect = dReg >= 0 && dReg != bx
+				let accX = if useDirect { dReg } else { 0 }
+				if accX != ax {
+					self.assem.MovssRR(accX, ax)
+				}
+				self.assem.Sse38OpRR(0x40, accX, bx) // pmulld accX, bx
+				if !useDirect {
+					self.StoreXmmToSimd16(plan, d, 0)
+				}
+				return true
+			}
+			// Baseline SSE2 4x32->32 multiply via two PMULUDQ + PSHUFD + PUNPCKLDQ
+			let aReg = plan.vregLocs[args[0]].reg
+			let bReg = plan.vregLocs[args[1]].reg
+			if ax != 0 {
+				self.assem.MovssRR(0, ax)
+			}
+			self.assem.SseOpRR(0x66, 0xF4, 0, bx) // pmuludq xmm0, bx (even products in d0, d2)
+			self.assem.PshufdRR(0, 0, 0x08) // [even0, even2, ?, ?]
+			if dReg >= 2 && dReg != aReg && dReg != bReg {
+				if aReg >= 0 {
+					self.assem.MovssRR(dReg, aReg)
+				} else {
+					self.assem.MovupsLoad(dReg, REG_RBP, plan.vregLocs[args[0]].spillOff)
+				}
+				if bReg >= 0 {
+					self.assem.MovssRR(1, bReg)
+				} else {
+					self.assem.MovupsLoad(1, REG_RBP, plan.vregLocs[args[1]].spillOff)
+				}
+				self.assem.PshiftQImmXmm(2, dReg, 32)
+				self.assem.PshiftQImmXmm(2, 1, 32)
+				self.assem.SseOpRR(0x66, 0xF4, dReg, 1) // odd products in d0, d2
+				self.assem.PshufdRR(dReg, dReg, 0x08) // [odd0, odd2, ?, ?]
+				self.assem.SseOpRR(0x66, 0x62, 0, dReg) // punpckldq xmm0, dReg -> [e0, o0, e2, o2]
+				self.assem.MovssRR(dReg, 0)
+				return true
+			}
+			self.assem.AluRI32(5, REG_RSP, 16)
+			self.assem.MovupsStore(REG_RSP, 0, 0)
+			let ax2 = self.LoadSimd16ToXmm(plan, args[0], 0)
+			if ax2 != 0 {
+				self.assem.MovssRR(0, ax2)
+			}
+			let bx2 = self.LoadSimd16ToXmm(plan, args[1], 1)
+			if bx2 != 1 {
+				self.assem.MovssRR(1, bx2)
+			}
+			self.assem.PshiftQImmXmm(2, 0, 32)
+			self.assem.PshiftQImmXmm(2, 1, 32)
+			self.assem.SseOpRR(0x66, 0xF4, 0, 1)
+			self.assem.PshufdRR(0, 0, 0x08)
+			self.assem.MovupsLoad(1, REG_RSP, 0)
+			self.assem.AluRI32(0, REG_RSP, 16)
+			self.assem.SseOpRR(0x66, 0x62, 1, 0) // punpckldq xmm1, xmm0
+			self.StoreXmmToSimd16(plan, d, 1)
+			return true
+		}
+		if op == "I8x16_Min" || op == "I8x16_Max" || op == "U16x8_Min" || op == "U16x8_Max" {
+			let dReg = plan.vregLocs[d].reg
+			if hasSse41 {
+				let ax = self.LoadSimd16ToXmm(plan, args[0], 0)
+				let bx = self.LoadSimd16ToXmm(plan, args[1], 1)
+				let opc38 = if op == "I8x16_Min" {
+					0x38
+				} else if op == "I8x16_Max" {
+					0x3C
+				} else if op == "U16x8_Min" {
+					0x3A
+				} else {
+					0x3E
+				}
+				let useDirect = dReg >= 0 && dReg != bx
+				let accX = if useDirect { dReg } else { 0 }
+				if accX != ax {
+					self.assem.MovssRR(accX, ax)
+				}
+				self.assem.Sse38OpRR(opc38, accX, bx)
+				if !useDirect {
+					self.StoreXmmToSimd16(plan, d, 0)
+				}
+				return true
+			}
+			// Baseline SSE2 sign-bias trick (zero 0F 38):
+			// I8 min/max = (PMINUB/PMAXUB(a ^ 0x80, b ^ 0x80)) ^ 0x80
+			// U16 min/max = (PMINSW/PMAXSW(a ^ 0x8000, b ^ 0x8000)) ^ 0x8000
+			let isI8 = desc.elemBits == 8
+			let isMax = op.EndsWith("_Max")
+			let signConst = if isI8 {
+				-9187201950435737472 // 0x8080808080808080
+			} else {
+				-9223231297218904064 // 0x8000800080008000
+			}
+			let sse2Opc = if isI8 {
+				if isMax { 0xDE } else { 0xDA }
+			} else if isMax {
+				0xEE
+			} else {
+				0xEA
+			}
+			let aReg = plan.vregLocs[args[0]].reg
+			let bReg = plan.vregLocs[args[1]].reg
+			if aReg >= 0 && bReg >= 0 && dReg >= 2 && dReg != aReg && dReg != bReg {
+				self.assem.MovRI64(REG_RAX, signConst)
+				self.assem.MovqXmmFromGpr(0, REG_RAX)
+				self.assem.SseOpRR(0x66, 0x6C, 0, 0) // xmm0 = signMask
+				self.assem.MovssRR(dReg, aReg)
+				self.assem.SseOpRR(0x66, 0xEF, dReg, 0)
+				self.assem.MovssRR(1, bReg)
+				self.assem.SseOpRR(0x66, 0xEF, 1, 0)
+				self.assem.SseOpRR(0x66, sse2Opc, dReg, 1)
+				self.assem.SseOpRR(0x66, 0xEF, dReg, 0)
+				return true
+			}
+			self.assem.AluRI32(5, REG_RSP, 16)
+			self.assem.MovRI64(REG_RAX, signConst)
+			self.assem.MovqXmmFromGpr(1, REG_RAX)
+			self.assem.SseOpRR(0x66, 0x6C, 1, 1) // xmm1 = signMask
+			let axS = self.LoadSimd16ToXmm(plan, args[0], 0)
+			if axS != 0 {
+				self.assem.MovssRR(0, axS)
+			}
+			self.assem.SseOpRR(0x66, 0xEF, 0, 1)
+			self.assem.MovupsStore(REG_RSP, 0, 0)
+			let bxS = self.LoadSimd16ToXmm(plan, args[1], 0)
+			if bxS != 0 {
+				self.assem.MovssRR(0, bxS)
+			}
+			self.assem.SseOpRR(0x66, 0xEF, 0, 1)
+			self.assem.SseOpXmmRsp(sse2Opc, 0)
+			self.assem.SseOpRR(0x66, 0xEF, 0, 1)
+			self.assem.AluRI32(0, REG_RSP, 16)
+			self.StoreXmmToSimd16(plan, d, 0)
+			return true
+		}
+		if op == "U32x4_Min" || op == "U32x4_Max" || op == "I32x4_Min" || op == "I32x4_Max" {
+			let dReg = plan.vregLocs[d].reg
+			if hasSse41 {
+				let ax = self.LoadSimd16ToXmm(plan, args[0], 0)
+				let bx = self.LoadSimd16ToXmm(plan, args[1], 1)
+				let opc38 = if op == "U32x4_Min" {
+					0x3B
+				} else if op == "U32x4_Max" {
+					0x3F
+				} else if op == "I32x4_Min" {
+					0x39
+				} else {
+					0x3D
+				}
+				let useDirect = dReg >= 0 && dReg != bx
+				let accX = if useDirect { dReg } else { 0 }
+				if accX != ax {
+					self.assem.MovssRR(accX, ax)
+				}
+				self.assem.Sse38OpRR(opc38, accX, bx)
+				if !useDirect {
+					self.StoreXmmToSimd16(plan, d, 0)
+				}
+				return true
+			}
+			// Branchless baseline SSE2 32-bit min/max using PCMPGTD + XOR-blend
+			let isUnsigned = op == "U32x4_Min" || op == "U32x4_Max"
+			let isMax = op == "U32x4_Max" || op == "I32x4_Max"
+			let aReg = plan.vregLocs[args[0]].reg
+			let bReg = plan.vregLocs[args[1]].reg
+			if aReg >= 0 && bReg >= 0 && dReg >= 2 && dReg != aReg && dReg != bReg {
+				if isUnsigned {
+					self.assem.MovRI64(REG_RAX, -9223372034707292160) // 0x8000000080000000
+					self.assem.MovqXmmFromGpr(0, REG_RAX)
+					self.assem.SseOpRR(0x66, 0x6C, 0, 0) // xmm0 = signFlip
+					self.assem.MovssRR(dReg, 0)
+					self.assem.SseOpRR(0x66, 0xEF, dReg, aReg) // dReg = a ^ signFlip
+					self.assem.SseOpRR(0x66, 0xEF, 0, bReg) // xmm0 = b ^ signFlip
+					self.assem.SseOpRR(0x66, 0x66, dReg, 0) // pcmpgtd dReg, xmm0 (a >u b)
+				} else {
+					self.assem.MovssRR(dReg, aReg)
+					self.assem.SseOpRR(0x66, 0x66, dReg, bReg) // pcmpgtd dReg, bReg (a >s b)
+				}
+				let tReg = if isMax { aReg } else { bReg }
+				let fReg = if isMax { bReg } else { aReg }
+				self.assem.MovssRR(0, tReg)
+				self.assem.SseOpRR(0x66, 0xEF, 0, fReg) // xmm0 = trueVal ^ falseVal
+				self.assem.SseOpRR(0x66, 0xDB, dReg, 0) // pand dReg, xmm0
+				self.assem.SseOpRR(0x66, 0xEF, dReg, fReg) // dReg = ((trueVal ^ falseVal) & mask) ^ falseVal
+				return true
+			}
+			self.assem.AluRI32(5, REG_RSP, 16)
+			if isUnsigned {
+				self.assem.MovRI64(REG_RAX, -9223372034707292160) // 0x8000000080000000
+				self.assem.MovqXmmFromGpr(1, REG_RAX)
+				self.assem.SseOpRR(0x66, 0x6C, 1, 1) // xmm1 = signFlip
+				let axU = self.LoadSimd16ToXmm(plan, args[0], 0)
+				if axU != 0 {
+					self.assem.MovssRR(0, axU)
+				}
+				self.assem.SseOpRR(0x66, 0xEF, 0, 1) // xmm0 = a ^ signFlip
+				self.assem.MovupsStore(REG_RSP, 0, 0) // [rsp] = a ^ signFlip
+				let bxU = self.LoadSimd16ToXmm(plan, args[1], 0)
+				if bxU != 0 {
+					self.assem.MovssRR(0, bxU)
+				}
+				self.assem.SseOpRR(0x66, 0xEF, 1, 0) // xmm1 = b ^ signFlip
+				self.assem.MovupsLoad(0, REG_RSP, 0) // xmm0 = a ^ signFlip
+			} else {
+				let ax = self.LoadSimd16ToXmm(plan, args[0], 0)
+				let bx = self.LoadSimd16ToXmm(plan, args[1], 1)
+				if ax != 0 {
+					self.assem.MovssRR(0, ax)
+				}
+				if bx != 1 {
+					self.assem.MovssRR(1, bx)
+				}
+			}
+			self.assem.SseOpRR(0x66, 0x66, 0, 1) // pcmpgtd xmm0, xmm1 (mask: a > b)
+			self.assem.MovupsStore(REG_RSP, 0, 0)
+			// Blend: if isMax => ((a ^ b) & mask) ^ b; if isMin => ((b ^ a) & mask) ^ a
+			let pickIfTrue = if isMax { args[0] } else { args[1] }
+			let pickIfFalse = if isMax { args[1] } else { args[0] }
+			let tX = self.LoadSimd16ToXmm(plan, pickIfTrue, 0)
+			if tX != 0 {
+				self.assem.MovssRR(0, tX)
+			}
+			let fX = self.LoadSimd16ToXmm(plan, pickIfFalse, 1)
+			self.assem.SseOpRR(0x66, 0xEF, 0, fX) // xmm0 = trueVal ^ falseVal
+			self.assem.PandXmmRsp(0) // xmm0 = (trueVal ^ falseVal) & mask
+			self.assem.SseOpRR(0x66, 0xEF, 0, fX) // xmm0 = ((trueVal ^ falseVal) & mask) ^ falseVal
+			self.assem.AluRI32(0, REG_RSP, 16)
+			self.StoreXmmToSimd16(plan, d, 0)
+			return true
+		}
+		if op == "U64x2_Mul" || op == "I64x2_Mul" {
+			// Full 64x64->64 wrapping lane multiply via 3x PMULUDQ: a_lo*b_lo + ((a_hi*b_lo + a_lo*b_hi) << 32)
+			let aReg = plan.vregLocs[args[0]].reg
+			let bReg = plan.vregLocs[args[1]].reg
+			let dReg = plan.vregLocs[d].reg
+			if aReg >= 0 && bReg >= 0 && dReg >= 2 && dReg != aReg && dReg != bReg {
+				self.assem.MovssRR(0, aReg)
+				self.assem.PshiftQImmXmm(2, 0, 32)
+				self.assem.SseOpRR(0x66, 0xF4, 0, bReg)
+				self.assem.MovssRR(1, bReg)
+				self.assem.PshiftQImmXmm(2, 1, 32)
+				self.assem.SseOpRR(0x66, 0xF4, 1, aReg)
+				self.assem.SseOpRR(0x66, 0xD4, 0, 1)
+				self.assem.PshiftQImmXmm(6, 0, 32)
+				self.assem.MovssRR(dReg, aReg)
+				self.assem.SseOpRR(0x66, 0xF4, dReg, bReg)
+				self.assem.SseOpRR(0x66, 0xD4, dReg, 0)
+				return true
+			}
+			self.assem.AluRI32(5, REG_RSP, 16)
+			let ax1 = self.LoadSimd16ToXmm(plan, args[0], 0)
+			if ax1 != 0 {
+				self.assem.MovssRR(0, ax1)
+			}
+			let bx1 = self.LoadSimd16ToXmm(plan, args[1], 1)
+			self.assem.PshiftQImmXmm(2, 0, 32) // a_hi
+			self.assem.SseOpRR(0x66, 0xF4, 0, bx1) // a_hi * b_lo
+			self.assem.MovupsStore(REG_RSP, 0, 0)
+			let ax2 = self.LoadSimd16ToXmm(plan, args[0], 0)
+			if ax2 != 0 {
+				self.assem.MovssRR(0, ax2)
+			}
+			let bx2 = self.LoadSimd16ToXmm(plan, args[1], 1)
+			if bx2 != 1 {
+				self.assem.MovssRR(1, bx2)
+			}
+			self.assem.PshiftQImmXmm(2, 1, 32) // b_hi
+			self.assem.SseOpRR(0x66, 0xF4, 0, 1) // a_lo * b_hi
+			self.assem.MovupsLoad(1, REG_RSP, 0)
+			self.assem.SseOpRR(0x66, 0xD4, 0, 1) // cross = a_hi*b_lo + a_lo*b_hi
+			self.assem.PshiftQImmXmm(6, 0, 32) // cross << 32
+			self.assem.MovupsStore(REG_RSP, 0, 0)
+			let ax3 = self.LoadSimd16ToXmm(plan, args[0], 0)
+			if ax3 != 0 {
+				self.assem.MovssRR(0, ax3)
+			}
+			let bx3 = self.LoadSimd16ToXmm(plan, args[1], 1)
+			self.assem.SseOpRR(0x66, 0xF4, 0, bx3) // a_lo * b_lo
+			self.assem.MovupsLoad(1, REG_RSP, 0)
+			self.assem.AluRI32(0, REG_RSP, 16)
+			self.assem.SseOpRR(0x66, 0xD4, 0, 1) // a_lo*b_lo + (cross << 32)
+			self.StoreXmmToSimd16(plan, d, 0)
+			return true
+		}
+		var pfx = 0x66
+		var opc = -1
+		if desc.isFloat {
+			pfx = if desc.elemBits == 32 { 0 } else { 0x66 }
+			opc = match desc.op {
+				.Add => 0x58
+				.Sub => 0x5C
+				.Mul => 0x59
+				.Div => 0x5E
+				.Min => 0x5D
+				.Max => 0x5F
+				_ => -1
+			}
+		} else {
+			opc = match desc.op {
+				.BitAnd => 0xDB
+				.BitOr => 0xEB
+				.BitXor => 0xEF
+				.Add => if desc.elemBits == 8 {
+					0xFC
+				} else if desc.elemBits == 16 {
+					0xFD
+				} else if desc.elemBits == 32 {
+					0xFE
+				} else {
+					0xD4
+				}
+				.Sub => if desc.elemBits == 8 {
+					0xF8
+				} else if desc.elemBits == 16 {
+					0xF9
+				} else if desc.elemBits == 32 {
+					0xFA
+				} else {
+					0xFB
+				}
+				.Mul => if desc.elemBits == 16 { 0xD5 } else { -1 }
+				.MulLo32 => if desc.elemBits == 64 && !desc.isSigned {
+					0xF4
+				} else {
+					-1
+				}
+				.Min => if desc.elemBits == 8 && !desc.isSigned {
+					0xDA
+				} else if desc.elemBits == 16 && desc.isSigned {
+					0xEA
+				} else {
+					-1
+				}
+				.Max => if desc.elemBits == 8 && !desc.isSigned {
+					0xDE
+				} else if desc.elemBits == 16 && desc.isSigned {
+					0xEE
+				} else {
+					-1
+				}
+				.ZipLo => if desc.elemBits == 32 { 0x62 } else { 0x6C }
+				.ZipHi => if desc.elemBits == 32 { 0x6A } else { 0x6D }
+				_ => -1
+			}
+		}
+		if opc < 0 {
+			return false
+		}
+		let ax = self.LoadSimd16ToXmm(plan, args[0], 0)
+		let bx = self.LoadSimd16ToXmm(plan, args[1], 1)
+		let dReg = plan.vregLocs[d].reg
+		let useDirect = dReg >= 0 && dReg != bx
+		let accX = if useDirect { dReg } else { 0 }
+		if accX != ax {
+			self.assem.MovssRR(accX, ax)
+		}
+		if pfx == 0 {
+			self.assem.SseOpNoPfxRR(opc, accX, bx)
+		} else {
+			self.assem.SseOpRR(pfx, opc, accX, bx)
+		}
+		if !useDirect {
+			self.StoreXmmToSimd16(plan, d, 0)
+		}
+		true
+	}
+}
