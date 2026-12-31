@@ -1,0 +1,1354 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
+
+import backend.natcore
+import diag
+import ir
+import std.fs
+import std.testing
+import syntax
+import target
+
+fun X64BareReadU16LE(bytes: List[U8], off: I64) -> I64 {
+	(bytes[off] as I64) | ((bytes[off + 1] as I64) << 8)
+}
+
+fun X64BareReadU32LE(bytes: List[U8], off: I64) -> I64 {
+	(bytes[off] as I64) | ((bytes[off + 1] as I64) << 8) | ((bytes[off + 2] as I64) << 16) |
+		((bytes[off + 3] as I64) << 24)
+}
+
+fun X64BareReadU64LE(bytes: List[U8], off: I64) -> I64 {
+	X64BareReadU32LE(bytes, off) | (X64BareReadU32LE(bytes, off + 4) << 32)
+}
+
+fun X64BareReadCStr(bytes: List[U8], off: I64) -> String {
+	if off < 0 || off >= bytes.Len() {
+		return ""
+	}
+	var end = off
+	for end < bytes.Len() && bytes[end] != 0u8 {
+		end += 1
+	}
+	let sb = StringBuilder.New()
+	var i = off
+	for i < end {
+		sb.AppendByte(bytes[i])
+		i += 1
+	}
+	sb.Build()
+}
+
+struct X64BareElfSec {
+	found: Bool
+	off: I64
+	size: I64
+}
+
+fun X64BareFindElf64Section(bytes: List[U8], name: String) -> X64BareElfSec {
+	if bytes.Len() < 64 {
+		return X64BareElfSec{ found: false; off: 0; size: 0 }
+	}
+	let shoff = X64BareReadU64LE(bytes, 40)
+	let shentsize = X64BareReadU16LE(bytes, 58)
+	let shnum = X64BareReadU16LE(bytes, 60)
+	let shstrndx = X64BareReadU16LE(bytes, 62)
+	if shoff <= 0 || shentsize < 64 || shstrndx >= shnum {
+		return X64BareElfSec{ found: false; off: 0; size: 0 }
+	}
+	let shstrOff = X64BareReadU64LE(bytes, shoff + shstrndx * shentsize + 24)
+	var i = 0
+	for i < shnum {
+		let cur = shoff + i * shentsize
+		let nameOff = X64BareReadU32LE(bytes, cur)
+		if X64BareReadCStr(bytes, shstrOff + nameOff) == name {
+			return X64BareElfSec{
+				found: true
+				off: X64BareReadU64LE(bytes, cur + 24)
+				size: X64BareReadU64LE(bytes, cur + 32)
+			}
+		}
+		i += 1
+	}
+	X64BareElfSec{ found: false; off: 0; size: 0 }
+}
+
+fun X64BareFindPe64TextSection(bytes: List[U8]) -> X64BareElfSec {
+	if bytes.Len() < 0x100 {
+		return X64BareElfSec{ found: false; off: 0; size: 0 }
+	}
+	let peOff = X64BareReadU32LE(bytes, 0x3C)
+	if peOff <= 0 || peOff + 24 > bytes.Len() {
+		return X64BareElfSec{ found: false; off: 0; size: 0 }
+	}
+	let numSecs = X64BareReadU16LE(bytes, peOff + 6)
+	let optSize = X64BareReadU16LE(bytes, peOff + 20)
+	let secTable = peOff + 24 + optSize
+	var i = 0
+	for i < numSecs {
+		let sh = secTable + i * 40
+		if sh + 40 > bytes.Len() {
+			break
+		}
+		if bytes[sh] == 46u8 && bytes[sh + 1] == 116u8 && bytes[sh + 2] == 101u8 &&
+				bytes[sh + 3] == 120u8 && bytes[sh + 4] == 116u8 {
+			let virtSz = X64BareReadU32LE(bytes, sh + 8)
+			let rawSz = X64BareReadU32LE(bytes, sh + 16)
+			let rawPtr = X64BareReadU32LE(bytes, sh + 20)
+			let sz = if virtSz > 0 && virtSz <= rawSz {
+				virtSz
+			} else {
+				rawSz
+			}
+			return X64BareElfSec{ found: true; off: rawPtr; size: sz }
+		}
+		i += 1
+	}
+	X64BareElfSec{ found: false; off: 0; size: 0 }
+}
+
+struct X64TextScanReport {
+	instCount: I64
+	sseAvxHits: I64
+	redZoneHits: I64
+	stackProbeHits: I64
+	cldHits: I64
+	iretqHits: I64
+	retHits: I64
+	andRspNeg16Hits: I64
+	addRsp8Hits: I64
+	pushGprMask: I64
+	popGprMask: I64
+	unknownOpHits: I64
+}
+
+/// Decodes x86_64 machine code emitted by `X64Asm` instruction-by-instruction to detect
+/// any SSE/SSE2/AVX/VEX/EVEX opcodes, `[rsp - disp]` Red Zone accesses, Windows `>=1536`
+/// stack probe loops, and `@Interrupt` prologue/epilogue invariants.
+fun X64BareScanText(bytes: List[U8], startOff: I64, endOff: I64) -> X64TextScanReport {
+	var rep = X64TextScanReport{
+		instCount: 0
+		sseAvxHits: 0
+		redZoneHits: 0
+		stackProbeHits: 0
+		cldHits: 0
+		iretqHits: 0
+		retHits: 0
+		andRspNeg16Hits: 0
+		addRsp8Hits: 0
+		pushGprMask: 0
+		popGprMask: 0
+		unknownOpHits: 0
+	}
+	var pc = startOff
+	for pc < endOff && pc < bytes.Len() {
+		// Legacy prefixes
+		var has66 = false
+		for pc < endOff {
+			let b = bytes[pc] as I64
+			if b == 0x66 {
+				has66 = true
+				pc += 1
+			} else if b == 0xF2 || b == 0xF3 || b == 0x67 || b == 0xF0 || b == 0x64 || b == 0x65 || b == 0x2E || b == 0x3E {
+				pc += 1
+			} else {
+				break
+			}
+		}
+		if pc >= endOff {
+			break
+		}
+		var rex = 0
+		let maybeRex = bytes[pc] as I64
+		if maybeRex >= 0x40 && maybeRex <= 0x4F {
+			rex = maybeRex
+			pc += 1
+		}
+		let rexW = (rex & 0x08) != 0
+		let rexB = (rex & 0x01) != 0
+		if pc >= endOff {
+			break
+		}
+		let op = bytes[pc] as I64
+		pc += 1
+		rep.instCount += 1
+
+		// VEX 2-byte (C5), VEX 3-byte (C4), EVEX (62): strictly forbidden in no-SSE / soft-float code
+		if op == 0xC5 {
+			rep.sseAvxHits += 1
+			pc += 2
+			continue
+		}
+		if op == 0xC4 {
+			rep.sseAvxHits += 1
+			pc += 3
+			continue
+		}
+		if op == 0x62 {
+			rep.sseAvxHits += 1
+			pc += 4
+			continue
+		}
+
+		// Exact pattern matchers for key bare-metal & @Interrupt invariants
+		if op == 0xFC && rex == 0 {
+			rep.cldHits += 1
+			continue
+		}
+		if op == 0xCF && rexW {
+			rep.iretqHits += 1
+			continue
+		}
+		if op == 0xC3 && rex == 0 {
+			rep.retHits += 1
+			continue
+		}
+		if op >= 0x50 && op <= 0x57 {
+			let reg = op - 0x50 + (if rexB { 8 } else { 0 })
+			rep.pushGprMask = rep.pushGprMask | (1 << reg)
+			continue
+		}
+		if op >= 0x58 && op <= 0x5F {
+			let reg = op - 0x58 + (if rexB { 8 } else { 0 })
+			rep.popGprMask = rep.popGprMask | (1 << reg)
+			continue
+		}
+		if op == 0x90 || op == 0x98 || op == 0x99 || op == 0x9C || op == 0x9D || op == 0xC9 ||
+				op == 0xCC || op == 0xF4 || op == 0xFA || op == 0xFB || op == 0xFD || op == 0xA4 ||
+				op == 0xAA {
+			continue
+		}
+		if op >= 0xB0 && op <= 0xB7 {
+			pc += 1
+			continue
+		}
+		if op >= 0xB8 && op <= 0xBF {
+			pc += if rexW {
+				8
+			} else if has66 {
+				2
+			} else {
+				4
+			}
+			continue
+		}
+		if (op >= 0x70 && op <= 0x7F) || op == 0xEB || op == 0x04 || op == 0x24 ||
+				op == 0x2C || op == 0x34 || op == 0x3C {
+			pc += 1
+			continue
+		}
+		if op == 0xE8 || op == 0xE9 || op == 0xA9 || op == 0x05 || op == 0x25 || op == 0x2D ||
+				op == 0x35 || op == 0x3D {
+			pc += 4
+			continue
+		}
+
+		// Two-byte 0x0F opcodes
+		if op == 0x0F {
+			if pc >= endOff {
+				break
+			}
+			let op2 = bytes[pc] as I64
+			pc += 1
+			if op2 == 0x0B || op2 == 0x31 || op2 == 0xA2 || (op2 >= 0xC8 && op2 <= 0xCF) {
+				continue
+			}
+			if op2 >= 0x80 && op2 <= 0x8F {
+				pc += 4
+				continue
+			}
+			let isSseOp2 = (op2 >= 0x10 && op2 <= 0x17) || (op2 >= 0x28 && op2 <= 0x2F) || op2 == 0x38 ||
+				op2 == 0x3A || (op2 >= 0x50 && op2 <= 0x7F) || op2 == 0xC2 || op2 == 0xC6 ||
+				(op2 >= 0xD0 && op2 <= 0xFE)
+			if isSseOp2 {
+				rep.sseAvxHits += 1
+				if op2 == 0x38 || op2 == 0x3A {
+					if pc < endOff {
+						pc += 1
+					}
+				}
+			}
+			if op2 == 0xAE {
+				if pc < endOff && bytes[pc] == 0xF0u8 {
+					// mfence (0F AE F0) is allowed
+					pc += 1
+					continue
+				}
+				rep.sseAvxHits += 1
+			}
+			// Decode ModRM for 2-byte opcodes
+			if pc < endOff {
+				let modrm = bytes[pc] as I64
+				pc += 1
+				let md = (modrm >> 6) & 3
+				let rm = modrm & 7
+				if md != 3 {
+					if rm == 4 {
+						if pc < endOff {
+							let sib = bytes[pc] as I64
+							pc += 1
+							let base = sib & 7
+							if md == 0 && base == 5 {
+								pc += 4
+							} else if md == 1 {
+								if pc < endOff {
+									let d8 = bytes[pc] as I64
+									if base == 4 && !rexB && d8 >= 0x80 {
+										rep.redZoneHits += 1
+									}
+									pc += 1
+								}
+							} else if md == 2 {
+								if pc + 4 <= endOff {
+									let d32 = X64BareReadU32LE(bytes, pc)
+									if base == 4 && !rexB && (d32 & 0x80000000) != 0 {
+										rep.redZoneHits += 1
+									}
+									pc += 4
+								}
+							}
+						}
+					} else if md == 0 && rm == 5 {
+						pc += 4
+					} else if md == 1 {
+						pc += 1
+					} else if md == 2 {
+						pc += 4
+					}
+				}
+				if op2 == 0x3A || op2 == 0xC2 || op2 == 0xC6 {
+					pc += 1
+				}
+			}
+			continue
+		}
+
+		// Standard 1-byte ModRM opcodes
+		var immBytes = 0
+		var hasModRm = false
+		if op == 0x01 || op == 0x03 || op == 0x09 || op == 0x0B || op == 0x21 || op == 0x23 ||
+				op == 0x29 || op == 0x2B || op == 0x31 || op == 0x33 || op == 0x39 || op == 0x3B ||
+				op == 0x63 || op == 0x84 || op == 0x85 || op == 0x87 || op == 0x88 || op == 0x89 ||
+				op == 0x8A || op == 0x8B || op == 0x8D || op == 0xD1 || op == 0xD3 || op == 0xFE ||
+				op == 0xFF {
+			hasModRm = true
+		} else if op == 0x6B || op == 0x80 || op == 0x83 || op == 0xC0 || op == 0xC1 || op == 0xC6 {
+			hasModRm = true
+			immBytes = 1
+		} else if op == 0x69 || op == 0x81 || op == 0xC7 {
+			hasModRm = true
+			immBytes = if has66 { 2 } else { 4 }
+		} else if op == 0xF7 {
+			hasModRm = true
+			if pc < endOff {
+				let regOp = ((bytes[pc] as I64) >> 3) & 7
+				if regOp == 0 || regOp == 1 {
+					immBytes = 4
+				}
+			}
+		}
+
+		if !hasModRm {
+			rep.unknownOpHits += 1
+			continue
+		}
+		if pc >= endOff {
+			break
+		}
+		let modrm = bytes[pc] as I64
+		pc += 1
+		let md = (modrm >> 6) & 3
+		let regOp = (modrm >> 3) & 7
+		let rm = modrm & 7
+		if md != 3 {
+			if rm == 4 {
+				if pc < endOff {
+					let sib = bytes[pc] as I64
+					pc += 1
+					let base = sib & 7
+					if md == 0 && base == 5 {
+						pc += 4
+					} else if md == 1 {
+						if pc < endOff {
+							let d8 = bytes[pc] as I64
+							if base == 4 && !rexB && d8 >= 0x80 {
+								rep.redZoneHits += 1
+							}
+							pc += 1
+						}
+					} else if md == 2 {
+						if pc + 4 <= endOff {
+							let d32 = X64BareReadU32LE(bytes, pc)
+							if base == 4 && !rexB && (d32 & 0x80000000) != 0 {
+								rep.redZoneHits += 1
+							}
+							pc += 4
+						}
+					}
+				}
+			} else if md == 0 && rm == 5 {
+				pc += 4
+			} else if md == 1 {
+				pc += 1
+			} else if md == 2 {
+				pc += 4
+			}
+		}
+
+		// Detect exact bare-metal / @Interrupt immediate instructions:
+		// - `and rsp, -16`: 48 83 E4 F0
+		// - `add rsp, 8`: 48 83 C4 08 or 48 81 C4 08 00 00 00
+		// - Windows stack probe `sub r10, 1536`: 49 81 EA 00 06 00 00
+		if rexW && !rexB && op == 0x83 && md == 3 && regOp == 4 && rm == 4 && immBytes == 1 &&
+				pc < endOff && bytes[pc] == 0xF0u8 {
+			rep.andRspNeg16Hits += 1
+		}
+		if rexW && !rexB && op == 0x83 && md == 3 && regOp == 0 && rm == 4 && immBytes == 1 &&
+				pc < endOff && bytes[pc] == 0x08u8 {
+			rep.addRsp8Hits += 1
+		}
+		if rexW && !rexB && op == 0x81 && md == 3 && regOp == 0 && rm == 4 && immBytes == 4 &&
+				pc + 4 <= endOff && X64BareReadU32LE(bytes, pc) == 8 {
+			rep.addRsp8Hits += 1
+		}
+		if rexW && rexB && op == 0x81 && md == 3 && regOp == 5 && rm == 2 && immBytes == 4 &&
+				pc + 4 <= endOff && X64BareReadU32LE(bytes, pc) == 1536 {
+			rep.stackProbeHits += 1
+		}
+		pc += immBytes
+	}
+	rep
+}
+
+fun X64BareReadFileBytes(t: ^testing.Test, path: String) -> List[U8] {
+	match fs.ReadBytes(path) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("failed to read " + path + ": " + e.ToString())
+			[]
+		}
+	}
+}
+
+fun X64BareCompileBare(
+	t: ^testing.Test,
+	src: String,
+	spec: target.TargetSpec,
+	softFloat: Bool,
+	optMode: ir.IrOptMode,
+	cpuMask: U64,
+	outPath: String,
+) -> List[diag.Diagnostic] {
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0, "parse errors")
+	let sess = ir.NewCompileSessionForTarget(spec.OsName(), spec.ArchName()).WithOptMode(optMode)
+	sess.bareSoftFloat = softFloat
+	sess.cpuBaselineMask = cpuMask
+	let hotCfg = box natcore.HotBuildConfig{ enabled: false; hotFilePaths: []; metaOutPath: "" }
+	CompileNativeForSpecFullWithSession(
+		[pr.file],
+		[],
+		outPath,
+		false,
+		false,
+		"",
+		spec,
+		false,
+		false,
+		true,
+		hotCfg,
+		sess,
+	)
+}
+
+fun X64BareLowerSingleFuncBytes(
+	t: ^testing.Test,
+	src: String,
+	spec: target.TargetSpec,
+	softFloat: Bool,
+	fnSym: String,
+) -> List[U8] {
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0, "parse errors")
+	let files: List[syntax.FileNode] = [pr.file]
+	if softFloat {
+		files.Push(natcore.ParseBareSoftFloatFile())
+	}
+	let sess = ir.NewCompileSessionForTarget(spec.OsName(), spec.ArchName())
+	sess.bareSoftFloat = softFloat
+	let prog = ir.LowerProgramToIRWithSession(files, false, false, "", true, sess)
+	t.Equal(prog.errors.Len(), 0, "IR errors")
+	var lk = NatLinker.NewForSpec(spec)
+	lk.softFloat = softFloat
+	lk.assem.noSse = spec.IsBareTarget() || softFloat
+	for fn in prog.funcs {
+		lk.allFuncs.Set(fn.name, fn)
+	}
+	for fn in prog.funcs {
+		if fn.name == fnSym {
+			lk.EmitIrFunc(fn, prog)
+			t.Equal(lk.errors.Len(), 0, "x64 emit errors for " + fnSym)
+			return lk.assem.code.bytes
+		}
+	}
+	t.Fail("function not found: " + fnSym)
+	[]
+}
+
+@Test
+fun TestX64BareKernelSafetyNoSseNoRedZoneNoStackProbe(t: ^testing.Test) {
+	let src = """
+		@file:Bare
+
+		struct BigFrame {
+			words: Array[U64, 16]
+		}
+
+		@Export("copy_big_struct")
+		pub fun CopyBigStruct(dst: *BigFrame, src: *BigFrame) {
+			unsafe {
+				*dst = *src
+			}
+		}
+
+		@Export("zero_big_struct")
+		pub fun ZeroBigStruct(dst: *BigFrame) {
+			unsafe {
+				*dst = BigFrame{ words: Array.Zero() }
+			}
+		}
+
+		@Export("large_stack_fn")
+		pub fun LargeStackFn(seed: U64) -> U64 {
+			var buf: Array[U64, 512] = Array.Zero()
+			buf[0] = seed
+			buf[511] = seed ^ 0x55AAu64
+			buf[0] + buf[511]
+		}
+
+		pub fun Main() -> U64 {
+			var a = BigFrame{ words: Array.Zero() }
+			var b = BigFrame{ words: Array.Zero() }
+			b.words[0] = 42u64
+			unsafe {
+				CopyBigStruct(&a, &b)
+				ZeroBigStruct(&b)
+			}
+			LargeStackFn(a.words[0] + 7u64)
+		}
+		"""
+
+	let dir = t.TempDir()
+
+	// 1. x86_64-none (ELF64): 0 SSE/AVX, 0 Red Zone, 0 >=1536 stack probe
+	let noneElf = dir + "/kernel_none.elf"
+	let eNone = X64BareCompileBare(t, src, target.NewTargetSpec(.X86_64, .None), false, .Speed, 0xFFu64, noneElf)
+	if eNone.Len() > 0 {
+		t.Fail("x86_64-none errors (" + eNone.Len().ToString() + "): " + eNone[0].msg)
+	}
+	t.Equal(eNone.Len(), 0, "x86_64-none bare kernel must compile cleanly")
+	let noneBytes = X64BareReadFileBytes(t, noneElf)
+	let noneText = X64BareFindElf64Section(noneBytes, ".text")
+	t.Assert(noneText.found && noneText.size > 0, "x86_64-none .text must exist")
+	let noneRep = X64BareScanText(noneBytes, noneText.off, noneText.off + noneText.size)
+	if noneRep.unknownOpHits != 0 || noneRep.sseAvxHits != 0 || noneRep.redZoneHits != 0 ||
+			noneRep.stackProbeHits != 0 {
+		t.Fail("x86_64-none scan failed: unknown=" + noneRep.unknownOpHits.ToString() + " sse=" +
+			noneRep.sseAvxHits.ToString() + " rz=" + noneRep.redZoneHits.ToString() + " probe=" +
+			noneRep.stackProbeHits.ToString() + " insts=" + noneRep.instCount.ToString())
+	}
+	t.Equal(noneRep.unknownOpHits, 0, "x86_64-none decoder must stay synchronized")
+	t.Equal(noneRep.sseAvxHits, 0, "x86_64-none bare integer kernel + 128B struct copy/zero must emit 0 SSE/AVX")
+	t.Equal(noneRep.redZoneHits, 0, "x86_64-none bare kernel must emit 0 [rsp - disp] Red Zone accesses")
+	t.Equal(noneRep.stackProbeHits, 0, "x86_64-none bare kernel must not emit Windows >=1536 stack probe")
+
+	// 2. x86_64-uefi (PE64): 0 SSE/AVX, 0 Red Zone, 0 >=1536 stack probe
+	let uefiPe = dir + "/kernel_uefi.efi"
+	let eUefi = X64BareCompileBare(t, src, target.NewTargetSpec(.X86_64, .Uefi), false, .Speed, 0xFFu64, uefiPe)
+	t.Equal(eUefi.Len(), 0, "x86_64-uefi bare kernel must compile cleanly")
+	let uefiBytes = X64BareReadFileBytes(t, uefiPe)
+	let uefiText = X64BareFindPe64TextSection(uefiBytes)
+	t.Assert(uefiText.found && uefiText.size > 0, "x86_64-uefi .text must exist")
+	let uefiRep = X64BareScanText(uefiBytes, uefiText.off, uefiText.off + uefiText.size)
+	if uefiRep.unknownOpHits != 0 || uefiRep.sseAvxHits != 0 || uefiRep.redZoneHits != 0 ||
+			uefiRep.stackProbeHits != 0 {
+		t.Fail("x86_64-uefi scan failed: unknown=" + uefiRep.unknownOpHits.ToString() + " sse=" +
+			uefiRep.sseAvxHits.ToString() + " rz=" + uefiRep.redZoneHits.ToString() + " probe=" +
+			uefiRep.stackProbeHits.ToString() + " insts=" + uefiRep.instCount.ToString())
+	}
+	t.Equal(uefiRep.unknownOpHits, 0, "x86_64-uefi decoder must stay synchronized")
+	t.Equal(uefiRep.sseAvxHits, 0, "x86_64-uefi bare kernel must emit 0 SSE/AVX")
+	t.Equal(uefiRep.redZoneHits, 0, "x86_64-uefi bare kernel must emit 0 Red Zone accesses")
+	t.Equal(uefiRep.stackProbeHits, 0, "x86_64-uefi bare kernel must not emit Windows >=1536 stack probe")
+
+	// 3. Positive control: x86_64-windows MUST still emit >=1536 stack probe on LargeStackFn
+	let winFnBytes = X64BareLowerSingleFuncBytes(
+		t,
+		src,
+		target.NewTargetSpec(.X86_64, .Windows),
+		false,
+		"large_stack_fn",
+	)
+	let winRep = X64BareScanText(winFnBytes, 0, winFnBytes.Len())
+	t.Assert(winRep.stackProbeHits >= 1, "x86_64-windows 4KB frame must still emit >=1536 stack probe")
+}
+
+@Test
+fun TestX64BareSoftFloatFullZeroSseAndBE008(t: ^testing.Test) {
+	let src = """
+		@file:Bare
+
+		@Export("sf_f64_ops")
+		pub fun SfF64Ops(a: F64, b: F64, n: I64) -> I64 {
+			let sum = a + b
+			let diff = sum - 1.5
+			let prod = diff * 2.25
+			let quot = prod / (b + 0.5)
+			let neg = -quot
+			let fromI = n as F64
+			let fromU = (n as U64) as F64
+			let backI = (neg + fromI + fromU) as I64
+			var cmpAcc: I64 = backI
+			if sum > diff {
+				cmpAcc += 1
+			}
+			if diff <= prod {
+				cmpAcc += 2
+			}
+			if sum != diff {
+				cmpAcc += 4
+			}
+			cmpAcc
+		}
+
+		@Export("sf_f32_ops")
+		pub fun SfF32Ops(x: F32, y: F32, k: I32) -> I32 {
+			let a = x + y
+			let b = a * 1.5f32 - y / 2.0f32
+			let w = b as F64
+			let narrow = (w + 0.25) as F32
+			let fi = k as F32
+			let res = (-narrow + fi) as I32
+			if narrow < x {
+				res + 1i32
+			} else {
+				res
+			}
+		}
+
+		pub fun Main() -> I64 {
+			let r64 = SfF64Ops(3.5, 2.0, 10)
+			let r32 = SfF32Ops(1.25f32, 0.75f32, 5i32)
+			r64 + (r32 as I64)
+		}
+		"""
+
+	let dir = t.TempDir()
+
+	// 1. x86_64-none --soft-float (SysV ABI, even with AVX2 CPU baseline & --opt speed):
+	//    MUST emit ZERO XMM/YMM/VEX/EVEX instructions across the ENTIRE .text section!
+	let sfNoneElf = dir + "/sf_none.elf"
+	let eNone = X64BareCompileBare(t, src, target.NewTargetSpec(.X86_64, .None), true, .Speed, 0xFFu64, sfNoneElf)
+	t.Equal(eNone.Len(), 0, "x86_64-none --soft-float must compile cleanly")
+	let sfNoneBytes = X64BareReadFileBytes(t, sfNoneElf)
+	let sfNoneText = X64BareFindElf64Section(sfNoneBytes, ".text")
+	t.Assert(sfNoneText.found && sfNoneText.size > 0)
+	let sfNoneRep = X64BareScanText(sfNoneBytes, sfNoneText.off, sfNoneText.off + sfNoneText.size)
+	t.Equal(sfNoneRep.unknownOpHits, 0, "x86_64-none --soft-float decoder must stay synchronized")
+	t.Equal(sfNoneRep.sseAvxHits, 0, "x86_64-none --soft-float must emit ZERO XMM/YMM/VEX/EVEX instructions")
+	t.Equal(sfNoneRep.redZoneHits, 0, "x86_64-none --soft-float must emit ZERO Red Zone accesses")
+
+	// 2. x86_64-uefi --soft-float (Win64 ABI + shadow space): ZERO XMM/YMM/VEX/EVEX!
+	let sfUefiPe = dir + "/sf_uefi.efi"
+	let eUefi = X64BareCompileBare(t, src, target.NewTargetSpec(.X86_64, .Uefi), true, .Speed, 0xFFu64, sfUefiPe)
+	t.Equal(eUefi.Len(), 0, "x86_64-uefi --soft-float must compile cleanly")
+	let sfUefiBytes = X64BareReadFileBytes(t, sfUefiPe)
+	let sfUefiText = X64BareFindPe64TextSection(sfUefiBytes)
+	t.Assert(sfUefiText.found && sfUefiText.size > 0)
+	let sfUefiRep = X64BareScanText(sfUefiBytes, sfUefiText.off, sfUefiText.off + sfUefiText.size)
+	t.Equal(sfUefiRep.unknownOpHits, 0, "x86_64-uefi --soft-float decoder must stay synchronized")
+	t.Equal(sfUefiRep.sseAvxHits, 0, "x86_64-uefi --soft-float must emit ZERO XMM/YMM/VEX/EVEX instructions")
+
+	// 2b. x86_64-none --static --soft-float (.a): verifies EmitBareStaticTrapStubs resolves __lin_nat_panic_div0/mod0
+	let sfStaticPr = syntax.ParseSource(src)
+	t.Equal(sfStaticPr.errors.Len(), 0)
+	let sfStaticSess = ir.NewCompileSessionForTarget("none", "x86_64").WithOptMode(.Speed)
+	sfStaticSess.bareSoftFloat = true
+	let sfStaticHotCfg = box natcore.HotBuildConfig{ enabled: false; hotFilePaths: []; metaOutPath: "" }
+	let sfStaticA = dir + "/libsf_bare.a"
+	let eStatic = CompileNativeForSpecFullWithSession(
+		[sfStaticPr.file],
+		[],
+		sfStaticA,
+		false,
+		false,
+		"",
+		target.NewTargetSpec(.X86_64, .None),
+		false,
+		true,
+		true,
+		sfStaticHotCfg,
+		sfStaticSess,
+	)
+	t.Equal(eStatic.Len(), 0, "x86_64-none --static --soft-float .a must resolve __lin_nat_panic_div0 cleanly")
+	t.Assert(fs.Exists(sfStaticA), "x86_64-none --static --soft-float .a must exist")
+
+	// 3. Hardware `sqrt` under `--soft-float` must emit BE008
+	let sqrtFn = box ir.IrFunc{
+		name: "sf_sqrt_bad"
+		linName: "SfSqrtBad"
+		params: [
+			ir.IrParam{
+				name: "x"
+				linType: "F64"
+				kind: .F64
+				size: 8
+				isVar: false
+				slotId: 0
+			},
+		]
+		retKind: .F64
+		retType: "F64"
+		retSize: 8
+		slots: [
+			ir.IrSlot{
+				id: 0
+				name: "x"
+				linType: "F64"
+				layoutId: -1
+				size: 8
+				align: 8
+				isGcRoot: false
+				isPinned: false
+				isVarParam: false
+			},
+		]
+		vregs: [
+			ir.IrVReg{
+				id: 0
+				kind: .Ptr
+				size: 8
+				linType: "*F64"
+			},
+			ir.IrVReg{
+				id: 1
+				kind: .F64
+				size: 8
+				linType: "F64"
+			},
+			ir.IrVReg{
+				id: 2
+				kind: .F64
+				size: 8
+				linType: "F64"
+			},
+		]
+		blocks: [
+			box ir.IrBlock{
+				id: 0
+				label: "entry"
+				terminated: true
+				insts: [
+					ir.IrInst.SlotAddr(0, 0),
+					ir.IrInst.Load(1, 0, 0, .F64, 8),
+					ir.IrInst.UnaryOp(2, "sqrt", 1, .F64),
+				]
+				term: .Ret(true, 2)
+			},
+		]
+		isNoGC: true
+		isRuntime: false
+		isNoReturn: false
+		isExport: true
+		isEntryMain: false
+		hasDefer: false
+		isVarArg: false
+		isBodyLowered: true
+	}
+	let sqrtSess = ir.NewCompileSessionForTarget("none", "x86_64")
+	sqrtSess.bareSoftFloat = true
+	let sqrtProg = box ir.IrProgram{
+		layouts: []
+		layoutByType: [:]
+		globals: []
+		globalBySym: [:]
+		externs: []
+		externBySym: [:]
+		vtables: []
+		vtableByKey: [:]
+		funcs: [sqrtFn]
+		funcByName: [:]
+		strPool: [:]
+		byteStrPool: [:]
+		testEntries: []
+		benchEntries: []
+		hasMain: false
+		panicHandlerSym: ""
+		testMode: false
+		benchMode: false
+		targetArch: "x86_64"
+		errors: []
+		session: sqrtSess
+	}
+	var sfLk = NatLinker.NewForSpec(target.NewTargetSpec(.X86_64, .None))
+	sfLk.softFloat = true
+	sfLk.EmitIrFunc(sqrtFn, sqrtProg)
+	var hasSqrtBe008 = false
+	for e in sfLk.errors {
+		if e.code == .BE008 {
+			hasSqrtBe008 = true
+		}
+	}
+	// 4. Hardware SIMD intrinsic under `--soft-float` must also emit BE008
+	let simdFn = box ir.IrFunc{
+		name: "sf_simd_bad"
+		linName: "SfSimdBad"
+		params: []
+		retKind: .Void
+		retType: "Unit"
+		retSize: 0
+		slots: []
+		vregs: [
+			ir.IrVReg{
+				id: 0
+				kind: .Aggregate(0)
+				size: 16
+				linType: "F32x4"
+			},
+		]
+		blocks: [
+			box ir.IrBlock{
+				id: 0
+				label: "entry"
+				terminated: true
+				insts: [
+					ir.IrInst.CallDirect(0, "lin_m_mod_simd_F32x4_Zero", [], .Aggregate(0), 16),
+				]
+				term: .Ret(false, -1)
+			},
+		]
+		isNoGC: true
+		isRuntime: false
+		isNoReturn: false
+		isExport: true
+		isEntryMain: false
+		hasDefer: false
+		isVarArg: false
+		isBodyLowered: true
+	}
+	let simdProg = box ir.IrProgram{
+		layouts: []
+		layoutByType: [:]
+		globals: []
+		globalBySym: [:]
+		externs: []
+		externBySym: [:]
+		vtables: []
+		vtableByKey: [:]
+		funcs: [simdFn]
+		funcByName: [:]
+		strPool: [:]
+		byteStrPool: [:]
+		testEntries: []
+		benchEntries: []
+		hasMain: false
+		panicHandlerSym: ""
+		testMode: false
+		benchMode: false
+		targetArch: "x86_64"
+		errors: []
+		session: sqrtSess
+	}
+	var simdLk = NatLinker.NewForSpec(target.NewTargetSpec(.X86_64, .None))
+	simdLk.softFloat = true
+	simdLk.EmitIrFunc(simdFn, simdProg)
+	var hasSimdBe008 = false
+	for e in simdLk.errors {
+		if e.code == .BE008 {
+			hasSimdBe008 = true
+		}
+	}
+	t.Assert(hasSimdBe008, "hardware SIMD intrinsic under --soft-float must emit BE008")
+}
+
+@Test
+fun TestX64BareInterruptContractAllVectorsParamsAndDiagnostics(t: ^testing.Test) {
+	let src = """
+		@file:Bare
+
+		unsafe var gIrqCount: U64 = 0u64
+		unsafe var gLastRip: U64 = 0u64
+		unsafe var gLastErr: U64 = 0u64
+
+		@Export("isr_irq0")
+		@Interrupt("irq")
+		pub fun IsrIrq0() {
+			unsafe {
+				gIrqCount = gIrqCount + 1u64
+			}
+		}
+
+		@Export("isr_frame1")
+		@Interrupt("32")
+		pub fun IsrFrame1(frame: *U64) {
+			unsafe {
+				gLastRip = *frame
+				gIrqCount = gIrqCount + 1u64
+			}
+		}
+
+		@Export("isr_pf2")
+		@Interrupt("PF")
+		pub fun IsrPf2(frame: *U64, errCode: U64) {
+			unsafe {
+				gLastRip = *frame
+				gLastErr = errCode
+			}
+		}
+
+		@Export("isr_gp1")
+		@Interrupt("GP")
+		pub fun IsrGp1(frame: *U64) {
+			unsafe {
+				gLastRip = *frame
+			}
+		}
+
+		@Export("isr_err_num14")
+		@Interrupt("14")
+		pub fun IsrErr14() {
+			unsafe {
+				gIrqCount = gIrqCount + 2u64
+			}
+		}
+
+		@Export("isr_error_code_alias")
+		@Interrupt("error_code")
+		pub fun IsrErrAlias(frame: *U64, errCode: U64) {
+			unsafe {
+				gLastRip = *frame
+				gLastErr = errCode
+			}
+		}
+
+		pub fun Main() {}
+		"""
+
+	// Mask of all 15 GPRs except RSP (bit 4)
+	let all15GprMask = 0xFFEF
+
+	// 1. No-error-code @Interrupt("irq")
+	let irqBytes = X64BareLowerSingleFuncBytes(t, src, target.NewTargetSpec(.X86_64, .None), false, "isr_irq0")
+	let irqRep = X64BareScanText(irqBytes, 0, irqBytes.Len())
+	t.Equal(irqRep.unknownOpHits, 0)
+	t.Equal(irqRep.sseAvxHits, 0, "x86_64 @Interrupt must emit 0 SSE/AVX")
+	t.Equal(irqRep.redZoneHits, 0, "x86_64 @Interrupt must emit 0 Red Zone")
+	t.Equal(irqRep.cldHits, 1, "x86_64 @Interrupt must emit cld")
+	t.Equal(irqRep.andRspNeg16Hits, 1, "x86_64 @Interrupt must 16B-align RSP via and rsp, -16")
+	t.Equal(irqRep.pushGprMask, all15GprMask, "x86_64 @Interrupt must push all 15 GPRs")
+	t.Equal(irqRep.popGprMask, all15GprMask, "x86_64 @Interrupt must pop all 15 GPRs")
+	t.Equal(irqRep.addRsp8Hits, 0, "no-error-code vector must NOT emit add rsp, 8")
+	t.Equal(irqRep.iretqHits, 1, "x86_64 @Interrupt must emit iretq")
+	t.Equal(irqRep.retHits, 0, "x86_64 @Interrupt must NOT emit ret")
+
+	// 2. Numeric no-error-code @Interrupt("32") with (frame: *U64)
+	let f1Bytes = X64BareLowerSingleFuncBytes(t, src, target.NewTargetSpec(.X86_64, .None), false, "isr_frame1")
+	let f1Rep = X64BareScanText(f1Bytes, 0, f1Bytes.Len())
+	t.Equal(f1Rep.sseAvxHits, 0)
+	t.Equal(f1Rep.cldHits, 1)
+	t.Equal(f1Rep.andRspNeg16Hits, 1)
+	t.Equal(f1Rep.pushGprMask, all15GprMask)
+	t.Equal(f1Rep.popGprMask, all15GprMask)
+	t.Equal(f1Rep.addRsp8Hits, 0, "vector 32 must NOT emit add rsp, 8")
+	t.Equal(f1Rep.iretqHits, 1)
+
+	// 3. Error-code @Interrupt("PF") with (frame: *U64, errCode: U64): MUST emit add rsp, 8 before iretq
+	let pfBytes = X64BareLowerSingleFuncBytes(t, src, target.NewTargetSpec(.X86_64, .None), false, "isr_pf2")
+	let pfRep = X64BareScanText(pfBytes, 0, pfBytes.Len())
+	t.Equal(pfRep.sseAvxHits, 0)
+	t.Equal(pfRep.cldHits, 1)
+	t.Equal(pfRep.andRspNeg16Hits, 1)
+	t.Equal(pfRep.pushGprMask, all15GprMask)
+	t.Equal(pfRep.popGprMask, all15GprMask)
+	t.Equal(pfRep.addRsp8Hits, 1, "PF error-code vector MUST emit add rsp, 8 before iretq")
+	t.Equal(pfRep.iretqHits, 1)
+	t.Equal(pfRep.retHits, 0)
+
+	// 4. Error-code @Interrupt("GP") (1-param), @Interrupt("14") (0-param), @Interrupt("error_code") (2-param)
+	for sym in ["isr_gp1", "isr_err_num14", "isr_error_code_alias"] {
+		let b = X64BareLowerSingleFuncBytes(t, src, target.NewTargetSpec(.X86_64, .None), false, sym)
+		let r = X64BareScanText(b, 0, b.Len())
+		t.Equal(r.addRsp8Hits, 1, sym + " must emit add rsp, 8 before iretq")
+		t.Equal(r.iretqHits, 1, sym + " must emit iretq")
+		t.Equal(r.sseAvxHits, 0, sym + " must emit 0 SSE/AVX")
+	}
+
+	// 5. Diagnostics: invalid vector -> BE006; 2-param on no-error-code vector -> BE006
+	let dir = t.TempDir()
+	let badVecErrs = X64BareCompileBare(
+		t,
+		"""
+		@file:Bare
+		@Interrupt("NOPE")
+		pub fun BadV() {}
+		pub fun Main() {}
+
+		""",
+		target.NewTargetSpec(.X86_64, .None),
+		false,
+		.Default,
+		0u64,
+		dir + "/bad_v.elf",
+	)
+	var hasBadVecBe006 = false
+	for e in badVecErrs {
+		if e.code == .BE006 {
+			hasBadVecBe006 = true
+		}
+	}
+	t.Assert(hasBadVecBe006, "invalid x86_64 @Interrupt vector must emit BE006")
+
+	let bad2ParamErrs = X64BareCompileBare(
+		t,
+		"""
+		@file:Bare
+		@Interrupt("irq")
+		pub fun Bad2(frame: *U64, errCode: U64) {}
+		pub fun Main() {}
+
+		""",
+		target.NewTargetSpec(.X86_64, .None),
+		false,
+		.Default,
+		0u64,
+		dir + "/bad_2p.elf",
+	)
+	var hasBad2Be006 = false
+	for e in bad2ParamErrs {
+		if e.code == .BE006 {
+			hasBad2Be006 = true
+		}
+	}
+	t.Assert(hasBad2Be006, "2-param (frame, errCode) on no-error-code vector must emit BE006")
+
+	// 6. FP inside @Interrupt: without --soft-float -> BE008; WITH --soft-float -> 0 errors & 0 SSE!
+	let fpIrqSrc = """
+		@file:Bare
+		unsafe var gVal: F64 = 1.0
+		@Export("isr_fp_sf")
+		@Interrupt("irq")
+		pub fun IsrFp() {
+			unsafe {
+				gVal = gVal + 2.5
+			}
+		}
+		pub fun Main() {}
+		"""
+	let fpNoSfErrs = X64BareCompileBare(
+		t,
+		fpIrqSrc,
+		target.NewTargetSpec(.X86_64, .None),
+		false,
+		.Default,
+		0u64,
+		dir + "/fp_nosf.elf",
+	)
+	var hasFpBe008 = false
+	for e in fpNoSfErrs {
+		if e.code == .BE008 {
+			hasFpBe008 = true
+		}
+	}
+	t.Assert(hasFpBe008, "explicit FP inside x86_64 @Interrupt without --soft-float must emit BE008")
+
+	let fpSfElf = dir + "/fp_sf.elf"
+	let fpSfErrs = X64BareCompileBare(t, fpIrqSrc, target.NewTargetSpec(.X86_64, .None), true, .Speed, 0xFFu64, fpSfElf)
+	t.Equal(fpSfErrs.Len(), 0, "FP inside x86_64 @Interrupt WITH --soft-float must succeed")
+	let fpSfBytes = X64BareReadFileBytes(t, fpSfElf)
+	let fpSfText = X64BareFindElf64Section(fpSfBytes, ".text")
+	let fpSfRep = X64BareScanText(fpSfBytes, fpSfText.off, fpSfText.off + fpSfText.size)
+	t.Equal(fpSfRep.sseAvxHits, 0, "FP inside @Interrupt with --soft-float must emit 0 SSE/AVX")
+
+	// 7. Invalid signature -> SEM066
+	let badSigPr = syntax.ParseSource("""
+		@file:Bare
+		@Interrupt("irq")
+		pub fun BadSig(x: I64) {}
+		pub fun Main() {}
+
+		""")
+	t.Equal(badSigPr.errors.Len(), 0)
+	let badSigProg = ir.LowerProgramToIRWithSession(
+		[badSigPr.file],
+		false,
+		false,
+		"",
+		true,
+		ir.NewCompileSessionForTarget("none", "x86_64"),
+	)
+	var hasSem066 = false
+	for e in badSigProg.errors {
+		if e.code == .SEM066 {
+			hasSem066 = true
+		}
+	}
+	t.Assert(hasSem066, "invalid @Interrupt param type (I64) must emit SEM066")
+}
+
+fun X64BareLoadRealRuntimeFiles(t: ^testing.Test) -> List[syntax.FileNode] {
+	let candidates = ["runtime", "../runtime", "../../runtime", "../../../runtime"]
+	var rtDir = ""
+	for c in candidates {
+		if fs.Exists(c + "/types.lin") {
+			rtDir = c
+			break
+		}
+	}
+	t.Assert(rtDir != "", "failed to locate repository runtime/ directory")
+	let out: List[syntax.FileNode] = []
+	for sub in [rtDir] {
+		match fs.ListWithExt(sub, ".lin") {
+			.Ok(names) => {
+				for nm in names {
+					if nm.EndsWith("_test.lin") {
+						continue
+					}
+					let fullPath = sub + "/" + nm
+					match fs.ReadText(fullPath) {
+						.Ok(text) => {
+							let pr = syntax.ParseSource(text)
+							t.Equal(pr.errors.Len(), 0, "runtime parse error in " + fullPath)
+							var f = pr.file
+							f.sourcePath = fullPath
+							out.Push(f)
+						}
+						.Err(e) => t.Fail("failed to read " + fullPath + ": " + e.ToString())
+					}
+				}
+			}
+			.Err(e) => t.Fail("failed to list " + sub + ": " + e.ToString())
+		}
+	}
+	out
+}
+
+@Test
+fun TestX64CustomStaticArchiveEtRelAndRelocWhitelist(t: ^testing.Test) {
+	let userSrc = """
+		@Extern("lin_pal_write")
+		fun PalWrite(fd: I32, ptr: *U8, len: I64) -> I64
+
+		unsafe var gCounter: I64 = 7
+
+		@Export("custom_entry_helper")
+		pub fun CustomEntryHelper(x: I64) -> I64 {
+			unsafe {
+				gCounter = gCounter + x
+				var ch: U8 = 79u8
+				_ = PalWrite(1i32, &ch, 1)
+				gCounter
+			}
+		}
+
+		pub fun Main() -> I64 {
+			CustomEntryHelper(35)
+		}
+		"""
+	let prUser = syntax.ParseSource(userSrc)
+	t.Equal(prUser.errors.Len(), 0)
+	let rtFiles = X64BareLoadRealRuntimeFiles(t)
+	t.Assert(rtFiles.Len() > 0, "runtime files must be loaded")
+
+	let dir = t.TempDir()
+	let outLib = dir + "/libcustom_audit.a"
+	let spec = target.NewTargetSpec(.X86_64, .Custom)
+	let sess = ir.NewCompileSessionForTarget("custom", "x86_64")
+	let hotCfg = box natcore.HotBuildConfig{ enabled: false; hotFilePaths: []; metaOutPath: "" }
+	let errs = CompileNativeForSpecFullWithSession(
+		[prUser.file],
+		rtFiles,
+		outLib,
+		false,
+		false,
+		"",
+		spec,
+		false,
+		true,
+		true,
+		hotCfg,
+		sess,
+	)
+	if errs.Len() > 0 {
+		t.Fail("custom staticlib errors (" + errs.Len().ToString() + "): " + errs[0].msg)
+	}
+	t.Equal(errs.Len(), 0, "x86_64-custom --static build must succeed")
+
+	let ar = X64BareReadFileBytes(t, outLib)
+	// 1. GNU ar magic `!<arch>\n` + `/` symbol table header
+	t.Assert(ar.Len() > 128, "archive must be non-empty")
+	let magic = "!<arch>\n"
+	var mi = 0
+	for mi < 8 {
+		t.Equal(ar[mi], magic.ByteAt(mi), "archive magic mismatch")
+		mi += 1
+	}
+	t.Equal(ar[8], 47u8, "first GNU ar member must be `/` symbol table")
+
+	// 2. Locate embedded ELF64 ET_REL object
+	var elfOff = -1
+	var scan = 8
+	for scan + 4 < ar.Len() {
+		if ar[scan] == 0x7Fu8 && ar[scan + 1] == 69u8 && ar[scan + 2] == 76u8 && ar[scan + 3] == 70u8 {
+			elfOff = scan
+			break
+		}
+		scan += 1
+	}
+	t.Assert(elfOff >= 8, "embedded ELF64 object not found in .a")
+	let obj: List[U8] = []
+	var oi = elfOff
+	for oi < ar.Len() {
+		obj.Push(ar[oi])
+		oi += 1
+	}
+
+	// ELF64 header assertions: ELFCLASS64, ET_REL (1), EM_X86_64 (62), 0 program headers (0 PT_TLS)
+	t.Equal(obj[4] as I64, 2, "must be ELFCLASS64")
+	t.Equal(X64BareReadU16LE(obj, 16), 1, "e_type must be ET_REL (1)")
+	t.Equal(X64BareReadU16LE(obj, 18), 62, "e_machine must be EM_X86_64 (62)")
+	t.Equal(X64BareReadU64LE(obj, 32), 0, "e_phoff must be 0 (0 PT_TLS)")
+	t.Equal(X64BareReadU16LE(obj, 56), 0, "e_phnum must be 0 (0 PT_TLS)")
+
+	// 3. Parse section headers, symbols, and ALL .rela.* relocations
+	let shoff = X64BareReadU64LE(obj, 40)
+	let shentsize = X64BareReadU16LE(obj, 58)
+	let shnum = X64BareReadU16LE(obj, 60)
+	let shstrndx = X64BareReadU16LE(obj, 62)
+	let shstrOff = X64BareReadU64LE(obj, shoff + shstrndx * shentsize + 24)
+
+	var symtabOff = -1
+	var symtabSize = 0
+	var strtabOff = -1
+	var relaTextOff = -1
+	var relaTextSize = 0
+	var relaRodataSize = 0
+	var relaDataOff = -1
+	var relaDataSize = 0
+	var hasTlsSec = false
+	var totalRelocs = 0
+	var illegalRelocTypes = 0
+
+	var si = 0
+	for si < shnum {
+		let sh = shoff + si * shentsize
+		let nameOff = X64BareReadU32LE(obj, sh)
+		let shType = X64BareReadU32LE(obj, sh + 4)
+		let shFlags = X64BareReadU64LE(obj, sh + 8)
+		let secOff = X64BareReadU64LE(obj, sh + 24)
+		let secSize = X64BareReadU64LE(obj, sh + 32)
+		let sname = X64BareReadCStr(obj, shstrOff + nameOff)
+		if sname == ".symtab" && shType == 2 {
+			symtabOff = secOff
+			symtabSize = secSize
+		} else if sname == ".strtab" && shType == 3 {
+			strtabOff = secOff
+		} else if sname == ".tdata" || sname == ".tbss" || (shFlags & 0x400) != 0 {
+			hasTlsSec = true
+		} else if shType == 4 {
+			if sname == ".rela.text" {
+				relaTextOff = secOff
+				relaTextSize = secSize
+			} else if sname == ".rela.rodata" {
+				relaRodataSize = secSize
+			} else if sname == ".rela.data" {
+				relaDataOff = secOff
+				relaDataSize = secSize
+			}
+			// SHT_RELA: Elf64_Rela is 24 bytes [r_offset(8), r_info(8), r_addend(8)]
+			var ro = secOff
+			for ro + 24 <= secOff + secSize {
+				let rInfo = X64BareReadU64LE(obj, ro + 8)
+				let rType = rInfo & 0xFFFFFFFF
+				totalRelocs += 1
+				if rType != 1 && rType != 2 {
+					illegalRelocTypes += 1
+				}
+				ro += 24
+			}
+		}
+		si += 1
+	}
+	t.Assert(!hasTlsSec, "x86_64-custom .a must have 0 TLS sections")
+	t.Assert(symtabOff > 0 && symtabSize > 0 && strtabOff > 0, ".symtab and .strtab must exist")
+	t.Assert(totalRelocs > 0, "x86_64-custom .a must have relocations")
+	t.Equal(relaRodataSize, 0, "x86_64-custom .a must have 0 .rela.rodata entries (PIE-clean)")
+	t.Equal(
+		illegalRelocTypes,
+		0,
+		"all x86_64-custom .rela.* entries must strictly use {1 (R_X86_64_64), 2 (R_X86_64_PC32)}",
+	)
+
+	// 4. Verify exported symbols (lin_rt_init, lin_rt_shutdown, lin_main) and __imp_ PAL slot in .data
+	let definedGlobalSyms: Set[String] = []
+	let undefSyms: Set[String] = []
+	var palWriteSymIdx = -1
+	var symIdx = 0
+	var so = symtabOff
+	for so + 24 <= symtabOff + symtabSize {
+		let stName = X64BareReadU32LE(obj, so)
+		let stInfo = obj[so + 4] as I64
+		let stBind = (stInfo >> 4) & 0xF
+		let stShndx = X64BareReadU16LE(obj, so + 6)
+		let nm = X64BareReadCStr(obj, strtabOff + stName)
+		if nm.Len() > 0 {
+			if stShndx == 0 {
+				undefSyms.Add(nm)
+				if nm == "lin_pal_write" {
+					palWriteSymIdx = symIdx
+				}
+			} else if stBind == 1 || stBind == 2 {
+				definedGlobalSyms.Add(nm)
+			}
+		}
+		symIdx += 1
+		so += 24
+	}
+	t.Assert(definedGlobalSyms.Has("lin_rt_init"), "x86_64-custom .a must export lin_rt_init")
+	t.Assert(definedGlobalSyms.Has("lin_rt_shutdown"), "x86_64-custom .a must export lin_rt_shutdown")
+	t.Assert(definedGlobalSyms.Has("lin_main"), "x86_64-custom .a must export lin_main")
+	t.Assert(undefSyms.Has("lin_pal_write"), "x86_64-custom .a must reference external PAL symbol lin_pal_write")
+	t.Assert(palWriteSymIdx > 0, "lin_pal_write must appear in .symtab as SHN_UNDEF")
+
+	// Verify .rela.data has R_X86_64_64 for __imp_lin_pal_write slot, and .rela.text calls it via R_X86_64_PC32
+	var palWriteGotOff = -1
+	if relaDataOff > 0 {
+		var ro = relaDataOff
+		for ro + 24 <= relaDataOff + relaDataSize {
+			let rOff = X64BareReadU64LE(obj, ro)
+			let rInfo = X64BareReadU64LE(obj, ro + 8)
+			let rSym = (rInfo >> 32) & 0xFFFFFFFF
+			let rType = rInfo & 0xFFFFFFFF
+			if rSym == palWriteSymIdx && rType == 1 {
+				palWriteGotOff = rOff
+				break
+			}
+			ro += 24
+		}
+	}
+	t.Assert(palWriteGotOff >= 0, ".rela.data must materialize R_X86_64_64 __imp_lin_pal_write GOT slot")
+	var hasTextPc32ToGot = false
+	if relaTextOff > 0 {
+		var ro = relaTextOff
+		for ro + 24 <= relaTextOff + relaTextSize {
+			let rInfo = X64BareReadU64LE(obj, ro + 8)
+			let rAddend = X64BareReadU64LE(obj, ro + 16)
+			let rSym = (rInfo >> 32) & 0xFFFFFFFF
+			let rType = rInfo & 0xFFFFFFFF
+			if rSym == 3 && rType == 2 && rAddend == palWriteGotOff - 4 {
+				hasTextPc32ToGot = true
+				break
+			}
+			ro += 24
+		}
+	}
+	t.Assert(hasTextPc32ToGot, ".rela.text must call __imp_lin_pal_write via R_X86_64_PC32 to .data GOT slot")
+}

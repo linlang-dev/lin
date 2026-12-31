@@ -1,0 +1,282 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
+
+import backend.natcore
+import diag
+import ir
+import std.fs
+import std.testing
+import syntax
+import target
+
+fun Arm64BareReadU32(bytes: List[U8], off: I64) -> I64 {
+	(bytes[off] as I64) | ((bytes[off + 1] as I64) << 8) | ((bytes[off + 2] as I64) << 16) |
+		((bytes[off + 3] as I64) << 24)
+}
+
+fun Arm64BareIsEret(w: I64) -> Bool {
+	w == 0xD69F03E0
+}
+
+fun Arm64BareIsRet(w: I64) -> Bool {
+	w == 0xD65F03C0
+}
+
+fun Arm64BareIsStpGprSp(w: I64) -> Bool {
+	// Stp64Off(rt1, rt2, SP=31, off): 0xA9000000 | imm7<<15 | rt2<<10 | 31<<5 | rt1
+	(w & 0xFFC003E0) == 0xA90003E0
+}
+
+fun Arm64BareIsLdpGprSp(w: I64) -> Bool {
+	// Ldp64Off(rt1, rt2, SP=31, off): 0xA9400000 | imm7<<15 | rt2<<10 | 31<<5 | rt1
+	(w & 0xFFC003E0) == 0xA94003E0
+}
+
+fun Arm64BareIsStpFpSp(w: I64) -> Bool {
+	// StpDOff(dt1, dt2, SP=31, off): 0x6D000000 | imm7<<15 | dt2<<10 | 31<<5 | dt1
+	(w & 0xFFC003E0) == 0x6D0003E0
+}
+
+fun Arm64BareIsLdpFpSp(w: I64) -> Bool {
+	// LdpDOff(dt1, dt2, SP=31, off): 0x6D400000 | imm7<<15 | dt2<<10 | 31<<5 | dt1
+	(w & 0xFFC003E0) == 0x6D4003E0
+}
+
+fun Arm64BareIsAnyFpOrNeon(w: I64) -> Bool {
+	// FP/SIMD load/store pairs (0x2D/0x6D/0xAD/0x2C/0x6C/0xAC), FP ldr/str (0xBD/0xFD/0x3D/0x3C),
+	// and scalar/vector FP/NEON data processing (bits 28:25 == 0111 or 1111, i.e., op0 == 0x7 / 0xF).
+	let top8 = (w >> 24) & 0xFF
+	if top8 == 0x6D || top8 == 0x2D || top8 == 0xAD || top8 == 0x6C || top8 == 0x2C ||
+			top8 == 0xAC || top8 == 0xFD || top8 == 0xBD || top8 == 0x3D || top8 == 0x3C ||
+			top8 == 0xFC || top8 == 0xBC {
+		return true
+	}
+	let op0 = (w >> 25) & 0xF
+	op0 == 0x7 || op0 == 0xF
+}
+
+fun Arm64BareLowerSingleFuncWords(t: ^testing.Test, src: String, fnExportSym: String) -> List[I64] {
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0, "parse errors")
+	let sess = ir.NewCompileSessionForTarget("none", "aarch64")
+	let prog = ir.LowerProgramToIRWithSession([pr.file], false, false, "", true, sess)
+	t.Equal(prog.errors.Len(), 0, "IR errors")
+	var lk = Arm64Linker.NewForSpec(target.NewTargetSpec(.AArch64, .None))
+	for fn in prog.funcs {
+		lk.allFuncs.Set(fn.name, fn)
+	}
+	var targetFn: ?^ir.IrFunc = .None
+	for fn in prog.funcs {
+		if fn.name == fnExportSym {
+			targetFn = .Some(fn)
+			break
+		}
+	}
+	if let .Some(fn) = targetFn {
+		lk.EmitIrFunc(fn, prog)
+		t.Equal(lk.errors.Len(), 0, "arm64 bare emit errors for " + fnExportSym)
+		let bytes = lk.assem.code.bytes
+		let words: List[I64] = []
+		var off = 0
+		for off + 4 <= bytes.Len() {
+			words.Push(Arm64BareReadU32(bytes, off))
+			off += 4
+		}
+		return words
+	}
+	t.Fail("function not found: " + fnExportSym)
+	[]
+}
+
+@Test
+fun TestArm64BareInterruptIntAndFpPrologueEpilogue(t: ^testing.Test) {
+	let src = """
+		@file:Bare
+
+		unsafe var gTicks: I64 = 0
+		unsafe var gFpAcc: F64 = 1.25
+
+		@Export("arm64_irq_int")
+		@Interrupt("irq")
+		pub fun OnIrqInt() {
+			unsafe {
+				gTicks = gTicks + 1
+			}
+		}
+
+		@Export("arm64_irq_fp")
+		@Interrupt("sync")
+		pub fun OnIrqFp() {
+			unsafe {
+				gFpAcc = gFpAcc + 2.5
+			}
+		}
+
+		@Export("arm64_irq_default")
+		@Interrupt
+		pub fun OnIrqDefault() {
+			unsafe {
+				gTicks = gTicks + 2
+			}
+		}
+
+		@Export("arm64_irq_fiq")
+		@Interrupt("fiq")
+		pub fun OnIrqFiq() {
+			unsafe {
+				gTicks = gTicks + 3
+			}
+		}
+
+		@Export("arm64_irq_serror")
+		@Interrupt("serror")
+		pub fun OnIrqSerror() {
+			unsafe {
+				gTicks = gTicks + 4
+			}
+		}
+
+		pub fun Main() {}
+		"""
+
+	// 1. Pure-integer @Interrupt("irq"): saves x0..x18 (10 stp/ldp pairs), emits eret, 0 FP/NEON instructions!
+	let intWords = Arm64BareLowerSingleFuncWords(t, src, "arm64_irq_int")
+	var intErets = 0
+	var intRets = 0
+	var intGprStp = 0
+	var intGprLdp = 0
+	var intFpHits = 0
+	for w in intWords {
+		if Arm64BareIsEret(w) {
+			intErets += 1
+		}
+		if Arm64BareIsRet(w) {
+			intRets += 1
+		}
+		if Arm64BareIsStpGprSp(w) {
+			intGprStp += 1
+		}
+		if Arm64BareIsLdpGprSp(w) {
+			intGprLdp += 1
+		}
+		if Arm64BareIsAnyFpOrNeon(w) {
+			intFpHits += 1
+		}
+	}
+	t.Assert(intErets >= 1, "arm64 integer @Interrupt must emit eret (0xD69F03E0)")
+	t.Equal(intRets, 0, "arm64 integer @Interrupt must not emit ordinary ret")
+	t.Assert(intGprStp >= 10, "arm64 integer @Interrupt must save x0..x18 via >=10 stp pairs")
+	t.Assert(intGprLdp >= 10, "arm64 integer @Interrupt must restore x0..x18 via >=10 ldp pairs")
+	t.Equal(intFpHits, 0, "arm64 integer @Interrupt must emit zero FP/NEON instructions")
+
+	// 2. FP-using @Interrupt("sync"): saves x0..x18 + d0..d7/d16..d31 (12 stp/ldp d pairs) + eret
+	let fpWords = Arm64BareLowerSingleFuncWords(t, src, "arm64_irq_fp")
+	var fpErets = 0
+	var fpRets = 0
+	var fpStpD = 0
+	var fpLdpD = 0
+	for w in fpWords {
+		if Arm64BareIsEret(w) {
+			fpErets += 1
+		}
+		if Arm64BareIsRet(w) {
+			fpRets += 1
+		}
+		if Arm64BareIsStpFpSp(w) {
+			fpStpD += 1
+		}
+		if Arm64BareIsLdpFpSp(w) {
+			fpLdpD += 1
+		}
+	}
+	t.Assert(fpErets >= 1, "arm64 FP @Interrupt must emit eret")
+	t.Equal(fpRets, 0, "arm64 FP @Interrupt must not emit ordinary ret")
+	t.Assert(fpStpD >= 12, "arm64 FP @Interrupt must save d0..d7 and d16..d31 (12 stp pairs)")
+	t.Assert(fpLdpD >= 12, "arm64 FP @Interrupt must restore d0..d7 and d16..d31 (12 ldp pairs)")
+
+	// 3. Remaining valid vectors (default, fiq, serror) compile end-to-end into aarch64-none ELF64
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0)
+	let dir = t.TempDir()
+	let outElf = dir + "/arm64_bare_irq.elf"
+	let hotCfg = box natcore.HotBuildConfig{ enabled: false; hotFilePaths: []; metaOutPath: "" }
+	let sess = ir.NewCompileSessionForTarget("none", "aarch64")
+	let errs = CompileNativeArm64FullImplWithSession(
+		[pr.file],
+		[],
+		outElf,
+		false,
+		false,
+		"",
+		target.NewTargetSpec(.AArch64, .None),
+		false,
+		false,
+		true,
+		hotCfg,
+		sess,
+	)
+	t.Equal(errs.Len(), 0, "aarch64-none full ELF64 build with @Interrupt handlers must succeed")
+	t.Assert(fs.Exists(outElf), "aarch64-none ELF64 output must exist")
+}
+
+@Test
+fun TestArm64BareInterruptInvalidVectorBE006(t: ^testing.Test) {
+	let src = """
+		@file:Bare
+
+		@Export("bad_vec_irq")
+		@Interrupt("invalid_arm64_vec")
+		pub fun BadVec() {}
+
+		pub fun Main() {}
+		"""
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0)
+	let dir = t.TempDir()
+	let outElf = dir + "/bad_vec.elf"
+	let hotCfg = box natcore.HotBuildConfig{ enabled: false; hotFilePaths: []; metaOutPath: "" }
+	let sess = ir.NewCompileSessionForTarget("none", "aarch64")
+	let errs = CompileNativeArm64FullImplWithSession(
+		[pr.file],
+		[],
+		outElf,
+		false,
+		false,
+		"",
+		target.NewTargetSpec(.AArch64, .None),
+		false,
+		false,
+		true,
+		hotCfg,
+		sess,
+	)
+	var hasBe006 = false
+	for e in errs {
+		if e.code == .BE006 {
+			hasBe006 = true
+		}
+	}
+	t.Assert(hasBe006, "invalid aarch64 @Interrupt vector must emit BE006")
+}
+
+@Test
+fun TestArm64BareInterruptRejectsX64FrameParamSEM066(t: ^testing.Test) {
+	let src = """
+		@file:Bare
+
+		@Interrupt("irq")
+		pub fun BadParam(frame: *U64) {}
+
+		pub fun Main() {}
+		"""
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0)
+	let sess = ir.NewCompileSessionForTarget("none", "aarch64")
+	let prog = ir.LowerProgramToIRWithSession([pr.file], false, false, "", true, sess)
+	var hasSem066 = false
+	for e in prog.errors {
+		if e.code == .SEM066 {
+			hasSem066 = true
+		}
+	}
+	t.Assert(hasSem066, "aarch64 @Interrupt with (frame: *U64) must fail with SEM066")
+}
