@@ -22,6 +22,7 @@
   - [ ] **`--cpu x86-64-v4`**：AVX-512VL 实用加速路线（EVEX 编码、`ymm16–31` 32 寄存器、原生 64-bit `vpmullq`/`vpminsq`/`vprolq`/`vpternlogd` 加速现有 128/256-bit 与密码学/扫描热点，不盲目膨胀公有 512-bit 类型）
   - [ ] **`--cpu armv8.4-a`**：解锁 `DotProd`（`SDOT`/`UDOT`）、`SHA3`（`EOR3`/`RAX1`）与 `FP16`
   - [ ] **MCU 细粒度核档位**：按需扩展 `cortex-m0+` / `cortex-m33` / `rv32imac`
+  - [ ] **（低优先级）细粒度 `--cpu` 特征增减语法**：按需支持类似 `--cpu baseline,+aes,-sse2` 的正交特征开关语法，统一管理各架构 ISA 扩展（如裸机开关 SSE/FPU 或按需启用加密扩展），避免堆叠碎片化 `--no-xxx` 标志。
 - [ ] **编译器/运行时 SIMD Dogfooding 与持续性能对比优化**：
   - [x] `compiler/syntax/lexer_simd.lin`、`std/bytes`、`std/encoding` 与 `std/crypto`（SHA-NI / AVX2 ChaCha20-Poly1305）核心热点接入 `core.simd` 与硬件指令
   - [ ] 持续扩充运行时位图/扫描 SIMD 化，并基于 `benchmarks/` 15 项（含 7 项 `@NoGc`）跨语言基准持续打磨热点耗时与峰值内存
