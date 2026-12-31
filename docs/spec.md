@@ -781,7 +781,7 @@ SelectArm  = "_" Block
 ### 10.1 `unsafe` 边界与 `unsafe fun`
 
 - `unsafe { ... }` 与 `unsafe expr` 开启不安全上下文。
-- 文件级 `@file:Unsafe`、函数级 `@Unsafe` 与包级 `lin.toml` `unsafe = true` 令内部函数体默认处于 `unsafe` 上下文，**不改变对外 API 的安全契约**（调用 `pub fun` 仍安全，调用 `pub unsafe fun` 仍须显式 `unsafe`）。
+- 文件级 `@file:Unsafe`、函数级 `@Unsafe` 与包级 `lin.toml` `unsafe = true` 令内部函数体默认处于 `unsafe` 上下文，**不改变对外 API 的安全契约**（调用 `pub fun` 仍安全，调用 `pub unsafe fun` 仍须显式 `unsafe`）；三者仅豁免函数/方法体内的 `unsafe { ... }` 块，**不豁免声明侧的 `unsafe fun` 或 `unsafe var`**（模块顶层可变全局仍须声明为 `unsafe var`，否则报 `SYN004`）。
 - **`unsafe fun`（及 `pub unsafe fun`）** 声明带有前置契约的不安全函数：调用点必须在 `unsafe` 内；**其函数体内部不会自动开启 `unsafe`**，仍须显式使用 `unsafe` 包裹具体危险操作。
 - 以下操作必须在 `unsafe` 内执行（否则报 `SEM040`）：
   - 调用 `unsafe fun`、`@Extern` 函数、`CFunc[F]` 值，以及 `asm` / `core.mem.VolatileRead` / `core.mem.VolatileWrite` / `core.hint.Unreachable` / `Char.FromCodeUnchecked`；

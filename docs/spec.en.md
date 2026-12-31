@@ -781,7 +781,7 @@ SelectArm  = "_" Block
 ### 10.1 `unsafe` Boundaries and `unsafe fun`
 
 - `unsafe { ... }` and `unsafe expr` enter an unsafe context.
-- `@file:Unsafe`, `@Unsafe`, and package-level `lin.toml` `unsafe = true` place function bodies inside an unsafe context by default **without altering the external API contract** (`pub fun` remains safe to call; `pub unsafe fun` still requires `unsafe` at the call site).
+- `@file:Unsafe`, `@Unsafe`, and package-level `lin.toml` `unsafe = true` place function bodies inside an unsafe context by default **without altering the external API contract** (`pub fun` remains safe to call; `pub unsafe fun` still requires `unsafe` at the call site). They only exempt `unsafe { ... }` blocks inside function/method bodies and **do not exempt declaration-side `unsafe fun` or `unsafe var`** (module-level mutable globals must still be declared `unsafe var`, otherwise `SYN004`).
 - **`unsafe fun` (and `pub unsafe fun`)** declares an unsafe function with caller preconditions: call sites must be inside `unsafe`, while **the body itself is NOT automatically `unsafe`** — hazardous operations inside must still be wrapped explicitly.
 - The following require `unsafe` (`SEM040`):
   - Calling `unsafe fun`, `@Extern` functions, `CFunc[F]` values, or `asm` / `core.mem.VolatileRead` / `core.mem.VolatileWrite` / `core.hint.Unreachable` / `Char.FromCodeUnchecked`;
