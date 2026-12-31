@@ -362,7 +362,7 @@ const keywords = new Set((
 
 export const isLinKeyword = word => keywords.has(word);
 
-const asmRegisters = /^(?:\$(?:r(?:[0-9]|[12][0-9]|3[01])|zero|ra|tp|sp|a[0-7]|t[0-8]|u0|fp|s[0-8]|f(?:[0-9]|[12][0-9]|3[01])|vr(?:[0-9]|[12][0-9]|3[01])|xr(?:[0-9]|[12][0-9]|3[01]))|%?(?:r[abcd]x|e[abcd]x|[abcd][xlh]|r(?:si|di|bp|sp|ip)|e(?:si|di|bp|sp|ip)|(?:si|di|bp|sp)l|r(?:8|9|1[0-5])[dwb]?|[xyz]mm(?:[0-9]|[12][0-9]|3[01])|k[0-7]|cr[02348]|dr[0-7]|[cdefgs]s|eflags|rflags|[xw](?:[0-9]|[12][0-9]|30)|xzr|wzr|sp|wsp|lr|fp|pc|[bhsdqv](?:[0-9]|[12][0-9]|3[01])(?:\.(?:16b|8b|8h|4h|4s|2s|2d|1d|1q|b|h|s|d))?|nzcv|fpsr|fpcr|zero|ra|gp|tp|t[0-6]|s(?:[0-9]|1[01])|a[0-7]|ft(?:[0-9]|1[01])|fs(?:[0-9]|1[01])|fa[0-7]|f(?:[0-9]|[12][0-9]|3[01])))$/;
+const asmRegisters = /^(?:\$(?:r(?:[0-9]|[12][0-9]|3[01])|zero|ra|tp|sp|a[0-7]|t[0-8]|u0|fp|s[0-8]|f(?:[0-9]|[12][0-9]|3[01])|vr(?:[0-9]|[12][0-9]|3[01])|xr(?:[0-9]|[12][0-9]|3[01]))|%?(?:r[abcd]x|e[abcd]x|[abcd][xlh]|r(?:si|di|bp|sp|ip)|e(?:si|di|bp|sp|ip)|(?:si|di|bp|sp)l?|r(?:8|9|1[0-5])[dwb]?|[xyz]mm(?:[0-9]|[12][0-9]|3[01])|k[0-7]|cr[02348]|dr[0-7]|[cdefgs]s|eflags|rflags|[xw](?:[0-9]|[12][0-9]|30)|xzr|wzr|sp|wsp|lr|fp|pc|[bhsdqv](?:[0-9]|[12][0-9]|3[01])(?:\.(?:16b|8b|8h|4h|4s|2s|2d|1d|1q|b|h|s|d))?|nzcv|fpsr|fpcr|zero|ra|gp|tp|t[0-6]|s(?:[0-9]|1[01])|a[0-7]|ft(?:[0-9]|1[01])|fs(?:[0-9]|1[01])|fa[0-7]|f(?:[0-9]|[12][0-9]|3[01])))$/;
 
 const asmDirectives = /^\.(?:byte|hword|2byte|short|word|4byte|long|quad|8byte|dword|ascii|asciz|string|align|balign|p2align|globl|global|section|text|data|rodata|bss|intel_syntax|att_syntax|option|insn)$/;
 
@@ -409,13 +409,25 @@ function highlightAsmBody(bodySrc) {
       out.push(spanTok("keyword", "${") + spanTok("interp", inner) + spanTok("keyword", "}"));
       expectMnemonic = false;
     } else if (tok.endsWith(":")) {
-      out.push(spanTok("label", tok.slice(0, -1)) + ":");
-      expectMnemonic = true;
+      const head = tok.slice(0, -1);
+      if (!expectMnemonic && asmRegisters.test(head)) {
+        out.push(spanTok("register", head) + ":");
+        expectMnemonic = false;
+      } else if (expectMnemonic) {
+        out.push(spanTok("label", head) + ":");
+        expectMnemonic = true;
+      } else {
+        out.push(escapeHtml(tok));
+        expectMnemonic = false;
+      }
     } else if (/^\d+[bf]$/.test(tok)) {
       out.push(spanTok("label", tok));
       expectMnemonic = false;
     } else if (asmDirectives.test(tok)) {
       out.push(spanTok("directive", tok));
+      expectMnemonic = false;
+    } else if (expectMnemonic && /^[A-Za-z_]/.test(tok)) {
+      out.push(spanTok("function", tok));
       expectMnemonic = false;
     } else if (asmRegisters.test(tok)) {
       out.push(spanTok("register", tok));
@@ -423,13 +435,6 @@ function highlightAsmBody(bodySrc) {
     } else if (/^#?-?\d/.test(tok) || tok.startsWith("#0") || tok.startsWith("#-")) {
       out.push(spanTok("number", tok));
       expectMnemonic = false;
-    } else if (/^[A-Za-z_]/.test(tok)) {
-      if (expectMnemonic) {
-        out.push(spanTok("function", tok));
-        expectMnemonic = false;
-      } else {
-        out.push(escapeHtml(tok));
-      }
     } else {
       out.push(escapeHtml(tok));
     }
