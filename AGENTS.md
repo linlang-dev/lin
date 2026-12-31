@@ -16,6 +16,7 @@ Lin 是一门**编译快、心智简洁、已完成自举的应用级语言**。
 - **`core/`（零 OS、零 GC、支持 `--bare` 裸机与 WASM）**：仅放硬件/内存/纯算法底层原语（如 `arch`/`atomic`/`bits`/`math`/`mem`/`mmio`/`simd`/`sync.SpinLock`），禁止引入任何 OS syscall、网络或堆分配依赖。
 - **`std/`（应用级标准库）**：必须是生产级的跨平台抽象，**禁止**出现「忙等/自旋凑合」「卡死 M:N 协程工作线程」「表面零拷贝背后偷偷中转拷贝」「宽松静默吞错」等半成品实现；I/O 统一接入运行时 netpoller 与 `std.io.IoError`，解析器默认严格校验并返回 `Result`。
 - **边界克制**：不向 `std` 公共 API 泄露平台专属 C 结构体或单平台 syscall（如 `SockAddrIn`、`sendmmsg`），也不叠写同义冗余 API；高阶协议、领域库与平台特化封装留给 `std.ffi` 或社区包。
+- **`@When(!BuildTarget.IS_BARE)` 边界**：仅用于双模库、`runtime/` 或双模测试中**唯一**依赖 GC 堆（无 FS/Net/Process/Threads 依赖）的代码，优先按 `*_gc.lin` 文件级 `@file:When(!BuildTarget.IS_BARE)` 拆分（零 GC 核心不加门控）；禁止冗余书写 `!BuildTarget.IS_BARE && BuildTarget.HAS_{FS,NET,PROCESS,THREADS}`（由 `just hygiene` 静态拦截，详见 `docs/spec.md` §11.3）。
 
 ### 新增 `@Extern` / OS Syscall 必检清单
 
@@ -33,7 +34,7 @@ Lin 是一门**编译快、心智简洁、已完成自举的应用级语言**。
 ```bash
 just test [args]  # 日常秒级测试（复用 .lin/bin/lin，并行 + 缓存，支持 `just test std`、`just test std.path.TestPathIsAbs -v`）
 just build test   # 修改 compiler/ 后单次构建 .lin/bin/lin 并跑全量测试
-just hygiene      # 静态卫生门禁：禁止源码/测试中硬编码本机或 worktree 绝对路径
+just hygiene      # 静态卫生门禁：禁止硬编码本机/worktree 路径、非 PascalCase @Extern 与冗余 !IS_BARE && HAS_* 门控
 just check-fast   # 日常迭代/前台快速门禁：hygiene + 增量 build + T0 快测（可追加定向包，~16s）
 just check        # 异步后台/推远端终检与 CI 门禁：stage1 == stage2 自举不动点校验 + stage2 全量测试
 just test-all     # 发版/合并前全平台分层矩阵（Win + WSL + JS + WASI + QEMU 三架构核心 E2E + 移动/多系统/裸机交叉构建）

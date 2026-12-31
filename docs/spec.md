@@ -924,6 +924,23 @@ fun Mode() -> String { "parallel" }
 fun Mode() -> String { "serial" }
 ```
 
+#### `@When(!BuildTarget.IS_BARE)` 边界与防滥用原则
+
+`@When(!BuildTarget.IS_BARE)` 仅用于同时支持 `bare` 与托管模式的双模库、`runtime/` 或双模测试，且被门控代码**唯一**依赖的运行时能力是 GC 托管堆本身（不涉及文件、网络、进程或线程）。
+
+1. **普通应用免标**：常规托管应用、CLI 与服务端默认不在 `bare` 下编译，无需添加 `!BuildTarget.IS_BARE`（仅双模库需要）。
+2. **最小能力原则**：禁止将 `!BuildTarget.IS_BARE` 与 `BuildTarget.HAS_{FS,NET,PROCESS,THREADS}` 组合书写（`IS_BARE == true` 时上述四项恒为 `false`，直接写最小能力位即可）。
+3. **不混同 OS / 线程能力**：`wasm32-none`、`js-none` 与 `*-custom` 同样满足 `!BuildTarget.IS_BARE`，但并不具备文件、网络或多线程能力。
+4. **核心零 GC、外壳隔离**：纯算法与底层原语应保持零 GC 且不加 `@When`，仅将依赖托管堆分配的适配外壳隔离在 `!BuildTarget.IS_BARE` 下。
+5. **优先文件级拆分**：双模库优先使用独立的 `*_gc.lin` 文件加 `@file:When(!BuildTarget.IS_BARE)`，避免在业务文件中散落大量函数级门控。
+
+| 场景 | 推荐门控 | 反模式（禁止） |
+|---|---|---|
+| 纯值 / 裸指针 / 切片算法（无 GC 分配） | 无需 `@When` | `@When(!BuildTarget.IS_BARE)` |
+| 仅需 GC 堆（`String`/`List`/`Map`/`^T`），无 OS 调用 | `@file:When(!BuildTarget.IS_BARE)` | `@When(BuildTarget.OS != .None)` |
+| 文件 / 网络 / 进程 / `spawn` 线程 | 仅写 `HAS_FS` / `HAS_NET` / `HAS_PROCESS` / `HAS_THREADS` | `!BuildTarget.IS_BARE && BuildTarget.HAS_FS` |
+| 仅裸机（`@PanicHandler` / 启动入口 / 无运行时回退） | `@When(BuildTarget.IS_BARE)` | `@When(!BuildTarget.HAS_THREADS)` |
+
 ### 11.4 编译期资源嵌入 `@Embed` 与构建参数 `@BuildParam`
 
 `@BuildParam("key")` 用于顶层 `const`（支持 `String`、`Bool` 及 `I8`/`I16`/`I32`/`I64`/`ISize`/`U8`/`U16`/`U32`/`U64`/`USize`），优先级为 **`CLI -P/--param` > `lin.toml [params]` > 代码默认值**；省略 `=` 初始值表示必填项（未提供或类型/范围非法报 `SEM065`）。CLI 通过 `-P k=v`、`-Pk=v`、`-P flag`（省略 `=v` 等价 `=true`）、`--param k=v`、`--param=k=v` 传入；未被任何 `@BuildParam` 或 `BuildTarget.Param*` 消费的 CLI 参数发出 `WARN006`。`lin.toml` 可在 `[params]` 段声明默认值（字符串、布尔与带 `_` 分隔的整数）。

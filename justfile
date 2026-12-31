@@ -25,18 +25,20 @@ check: hygiene bootstrap
 check-fast *extra="": hygiene build
     {{lin}} test tests core std compiler/syntax compiler/diag compiler/manifest compiler/ir {{extra}}
 
-# 静态卫生门禁：禁止源码/测试中硬编码本机或 worktree 绝对路径，且所有 `@Extern` 函数标识符须为 PascalCase
+# 静态卫生门禁：禁止硬编码本机/worktree 绝对路径、非 PascalCase `@Extern` 标识符与冗余 `!BuildTarget.IS_BARE && BuildTarget.HAS_*` 门控
 [windows]
 hygiene:
     $ErrorActionPreference = 'Stop'; \
     $root = (Get-Location).Path.TrimEnd('\','/') + [System.IO.Path]::DirectorySeparatorChar; \
     $r1 = 'lin-wt[/\\]'; \
     $r2 = '/mnt/[a-z]/|/home/[a-zA-Z0-9_.-]+/|/Users/[a-zA-Z0-9_.-]+/|[A-Za-z]:[/\\](Lin|Users)[/\\]|[A-Za-z]:[/\\][^"'' ]*\.lin[/\\]bin[/\\]lin(\.exe)?'; \
+    $rBare = '(!BuildTarget\.IS_BARE\s*&&\s*BuildTarget\.HAS_(FS|NET|PROCESS|THREADS)\b|BuildTarget\.HAS_(FS|NET|PROCESS|THREADS)\s*&&\s*!BuildTarget\.IS_BARE\b)'; \
     $allow = @('compiler/manifest/manifest_test.lin', 'std/path/path_test.lin'); \
-    $bad = 0; $badExt = 0; \
+    $bad = 0; $badExt = 0; $badBare = 0; \
     foreach ($dir in @('compiler', 'tests', 'core', 'std', 'runtime')) { \
         if (-not (Test-Path $dir)) { continue }; \
         $checkExt = ($dir -ne 'tests'); \
+        $checkBare = ($dir -ne 'compiler'); \
         foreach ($f in (Get-ChildItem -Path $dir -Recurse -File -Filter '*.lin' | Sort-Object FullName)) { \
             $rel = $f.FullName.Substring($root.Length).Replace('\','/'); \
             $skipR2 = ($allow -contains $rel); \
@@ -47,6 +49,10 @@ hygiene:
                 if ([regex]::IsMatch($line, $r1) -or (-not $skipR2 -and [regex]::IsMatch($line, $r2))) { \
                     Write-Output ("$rel" + ':' + ($i + 1) + ':' + $line); \
                     $bad = 1 \
+                }; \
+                if ($checkBare -and $line -notmatch '^\s*//' -and [regex]::IsMatch($line, $rBare)) { \
+                    Write-Output ("$rel" + ':' + ($i + 1) + ':' + $line); \
+                    $badBare = 1 \
                 }; \
                 if ($checkExt -and $line -notmatch '^\s*//') { \
                     if ($line -match '@Extern\([^)]*\)\s+(?:(?:pub|unsafe)\s+)*fun\s+([A-Za-z_][A-Za-z0-9_]*)\s*[\(\[]') { \
@@ -74,7 +80,11 @@ hygiene:
         Write-Output 'error: non-PascalCase @Extern Lin function names found; keep C ABI symbol in @Extern("...") and use PascalCase (^[A-Z][A-Za-z0-9]*$) for the Lin identifier.'; \
         exit 1 \
     }; \
-    Write-Output 'Hygiene OK (no hardcoded local paths; all @Extern names PascalCase)'
+    if ($badBare -ne 0) { \
+        Write-Output 'error: redundant !BuildTarget.IS_BARE && BuildTarget.HAS_{FS,NET,PROCESS,THREADS} gate found; use the minimal BuildTarget.HAS_* capability bit alone (see docs/spec.md §11.3).'; \
+        exit 1 \
+    }; \
+    Write-Output 'Hygiene OK (no hardcoded local paths; all @Extern names PascalCase; no redundant !IS_BARE && HAS_* gates)'
 
 [unix]
 hygiene:
@@ -139,7 +149,20 @@ hygiene:
         echo "error: non-PascalCase @Extern Lin function names found; keep C ABI symbol in @Extern(\"...\") and use PascalCase (^[A-Z][A-Za-z0-9]*$) for the Lin identifier." >&2
         exit 1
     fi
-    echo "Hygiene OK (no hardcoded local paths; all @Extern names PascalCase)"
+    bare_bad=0
+    LC_ALL=C find core std runtime tests -type f -name '*.lin' -exec awk '
+        /^[[:space:]]*\/\// { next }
+        /!BuildTarget\.IS_BARE[[:space:]]*&&[[:space:]]*BuildTarget\.HAS_(FS|NET|PROCESS|THREADS)([^A-Za-z0-9_]|$)|BuildTarget\.HAS_(FS|NET|PROCESS|THREADS)[[:space:]]*&&[[:space:]]*!BuildTarget\.IS_BARE([^A-Za-z0-9_]|$)/ {
+            printf "%s:%d:%s\n", FILENAME, FNR, $0 > "/dev/stderr"
+            bad = 1
+        }
+        END { exit bad }
+    ' {} + || bare_bad=1
+    if [ "$bare_bad" -ne 0 ]; then
+        echo "error: redundant !BuildTarget.IS_BARE && BuildTarget.HAS_{FS,NET,PROCESS,THREADS} gate found; use the minimal BuildTarget.HAS_* capability bit alone (see docs/spec.md §11.3)." >&2
+        exit 1
+    fi
+    echo "Hygiene OK (no hardcoded local paths; all @Extern names PascalCase; no redundant !IS_BARE && HAS_* gates)"
 
 [windows]
 _ensure-bin:

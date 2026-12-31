@@ -924,6 +924,23 @@ fun Mode() -> String { "parallel" }
 fun Mode() -> String { "serial" }
 ```
 
+#### Boundary & Anti-Misuse Principles for `@When(!BuildTarget.IS_BARE)`
+
+`@When(!BuildTarget.IS_BARE)` is only for dual-mode (`bare` + managed) libraries, `runtime/`, or dual-mode tests whose **sole** runtime requirement is the GC heap itself (with no filesystem, network, process, or thread dependency).
+
+1. **Omit in hosted apps**: Regular hosted applications, CLIs, and services do not target `bare` and should omit `!BuildTarget.IS_BARE` (only dual-mode libraries need it).
+2. **Minimal capability**: Never combine `!BuildTarget.IS_BARE` with `BuildTarget.HAS_{FS,NET,PROCESS,THREADS}` (`IS_BARE == true` already guarantees all four are `false`; use the minimal capability bit alone).
+3. **Do not conflate with OS/thread capabilities**: `wasm32-none`, `js-none`, and `*-custom` also satisfy `!BuildTarget.IS_BARE` while lacking filesystem, networking, or multithreading.
+4. **Keep zero-GC cores unguarded**: Leave pure zero-GC algorithms unguarded and isolate only GC-allocating shells under `!BuildTarget.IS_BARE`.
+5. **Prefer file-level splitting**: Prefer dedicated `*_gc.lin` files with `@file:When(!BuildTarget.IS_BARE)` over scattered function-level gates.
+
+| Scenario | Recommended Gate | Anti-Pattern (Avoid) |
+|---|---|---|
+| Pure value / raw pointer / slice algorithm (no GC alloc) | No `@When` | `@When(!BuildTarget.IS_BARE)` |
+| GC heap only (`String`/`List`/`Map`/`^T`), no OS calls | `@file:When(!BuildTarget.IS_BARE)` | `@When(BuildTarget.OS != .None)` |
+| File / net / process / `spawn` threads | `HAS_FS` / `HAS_NET` / `HAS_PROCESS` / `HAS_THREADS` only | `!BuildTarget.IS_BARE && BuildTarget.HAS_FS` |
+| Bare-metal only (`@PanicHandler` / startup / runtime-free fallback) | `@When(BuildTarget.IS_BARE)` | `@When(!BuildTarget.HAS_THREADS)` |
+
 ### 11.4 Compile-Time Asset Embedding (`@Embed`) and Build Parameters (`@BuildParam`)
 
 `@BuildParam("key")` attaches to a top-level `const` (`String`, `Bool`, or `I8`/`I16`/`I32`/`I64`/`ISize`/`U8`/`U16`/`U32`/`U64`/`USize`) with precedence **`CLI -P/--param` > `lin.toml [params]` > code default**. Omitting `=` marks the parameter required (missing or invalid/out-of-range values report `SEM065`). Pass parameters on the CLI via `-P k=v`, `-Pk=v`, `-P flag` (defaults to `true`), `--param k=v`, or `--param=k=v`. Unused CLI parameters emit `WARN006`. Defaults may be declared in `lin.toml` under `[params]` (strings, booleans, and integers with optional `_` separators).
