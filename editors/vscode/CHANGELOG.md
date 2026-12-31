@@ -1,5 +1,10 @@
 # Change Log
 
+## 0.22.0
+
+- 同步 Lin 0.22.0：支持 `.lins` 脚本语法高亮、格式化与内置 LSP 诊断/补全/跳转；扩展名称与显示名简化为 `lin` / `Lin`
+- 同步编译器与 LSP 新能力：`alias` 与 `pub import`、`@Deprecated` 诊断标签（`WARN003`/`SEM079`）、`lin audit` / `lin fix` / `lin mcp`、`I128` / `U128` / `F16` 数值类型与 M12 网络/密码学/PGO 生态底座
+
 ## 0.21.3
 
 - 同步 Lin 0.21.3：支持泛型类型参数静态 Trait 方法调用、内建容器条件 Trait 实现、泛型结构体泛型方法单态化，以及 `std.json` 流式 `Encoder`/`Decoder`
