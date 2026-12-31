@@ -1,0 +1,596 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import syntax
+import sem
+
+fun LowerExprIsSrcForTest(t: ^testing.Test, src: String, optMode: IrOptMode) -> ^IrProgram {
+	let pr = syntax.ParseSource(src)
+	if pr.errors.Len() > 0 {
+		t.Log("parse error: " + pr.errors[0].FormatPlain())
+	}
+	t.Equal(pr.errors.Len(), 0, "parse src")
+	let sess = NewCompileSession().WithOptMode(optMode)
+	let env = sem.BuildTypeEnvWithConfig([pr.file], sess.SemBuildConfig())
+	defer {
+		sem.ClearSemDummySentinels()
+	}
+	let prog = box IrProgram{
+		layouts: []
+		layoutByType: [:]
+		globals: []
+		globalBySym: [:]
+		externs: []
+		externBySym: [:]
+		vtables: []
+		vtableByKey: [:]
+		funcs: []
+		funcByName: [:]
+		strPool: [:]
+		byteStrPool: [:]
+		testEntries: []
+		benchEntries: []
+		hasMain: env.funcs.Has("FuzzMain")
+		panicHandlerSym: ""
+		testMode: false
+		benchMode: false
+		targetArch: sess.targetArch
+		errors: []
+		session: sess
+	}
+	var lr = IrLowerer{
+		prog: prog
+		env: env
+		noRuntime: false
+		testMode: false
+		benchMode: false
+		testFilter: ""
+		useDce: false
+		curFunc: box IrFunc{
+			name: ""
+			linName: ""
+			params: []
+			retKind: .Void
+			retType: "Unit"
+			retSize: 0
+			slots: []
+			vregs: []
+			blocks: []
+			isNoGC: false
+			isNoReturn: false
+			isExport: false
+			isEntryMain: false
+			hasDefer: false
+			isVarArg: false
+			isBodyLowered: false
+		}
+		curBlockId: -1
+		curRetType: "Unit"
+		curNoGC: false
+		locals: [:]
+		localSlots: [:]
+		varParams: []
+		mutLocals: []
+		loopStack: []
+		deferDepth: 0
+		funcDeferMarkReg: -1
+		hasFuncDefer: false
+		seqCounter: 0
+		synthSeq: 0
+		strSeq: 0
+		visitingLayouts: []
+		pendingLayouts: []
+		loweredFuncs: []
+		queuedFuncs: []
+		workQueue: []
+		funcByMangled: [:]
+	}
+	_ = lr.EnsureLayout("Unit")
+	_ = lr.EnsureLayout("I64")
+	_ = lr.EnsureLayout("U8")
+	_ = lr.EnsureLayout("Bool")
+	_ = lr.EnsureLayout("String")
+	lr.RegisterRuntimeExtern("lin_gc_alloc", [.Ptr], .Ref, false)
+	lr.RegisterRuntimeExtern("lin_panic", [.Aggregate(lr.EnsureLayout("String"))], .Void, false)
+	let csizeK = lr.KindOf("CSize")
+	lr.RegisterRuntimeExtern("lin_defer_mark", [], csizeK, false)
+	lr.RegisterRuntimeExtern("lin_defer_push", [.Ptr, .Ptr, .Ptr, csizeK], .Void, false)
+	lr.RegisterRuntimeExtern("lin_defer_run_until", [csizeK], .Void, false)
+	for sName in env.structOrder {
+		_ = lr.EnsureLayout(sName)
+	}
+	for eName in env.enumOrder {
+		_ = lr.EnsureLayout(eName)
+	}
+	for fm in env.funcOrder {
+		if !lr.IsUninstantiatedGenericFunc(fm) && !fm.decl.isExternStub {
+			lr.EnqueueFunc(fm)
+		}
+	}
+	var wi = 0
+	for wi < lr.workQueue.Len() {
+		let fm = lr.workQueue[wi]
+		wi += 1
+		if !sem.HasExternAttr(fm.decl.attrs) && fm.decl.hasBody &&
+				!lr.IsUninstantiatedGenericFunc(fm) && !lr.loweredFuncs.Has(fm.mangled) {
+			lr.LowerFuncMeta(fm)
+		}
+	}
+	let preErrs = VerifyIrProgram(prog, "expr-is-pre-opt")
+	if preErrs.Len() > 0 {
+		t.Log("pre-opt verify err: " + preErrs[0].FormatPlain())
+	}
+	t.Equal(preErrs.Len(), 0, "pre-opt IR verify failed")
+	match optMode {
+		.None => {}
+		_ => {
+			OptimizeIrProgram(prog)
+			let postErrs = VerifyIrProgram(prog, "expr-is-post-opt")
+			if postErrs.Len() > 0 {
+				t.Log("post-opt verify err: " + postErrs[0].FormatPlain())
+			}
+			t.Equal(postErrs.Len(), 0, "post-opt IR verify failed")
+		}
+	}
+	prog
+}
+
+@Test
+fun TestExprIsPatternIrLoweringAndEval(t: ^testing.Test) {
+	let src = """
+		enum OptI64 {
+			Some(I64)
+			None
+		}
+
+		enum Shape {
+			Point { x: I64; y: I64 }
+			Empty
+		}
+
+		struct PairOpt {
+			a: OptI64
+			b: OptI64
+		}
+
+		fun MakeOpt(v: I64) -> OptI64 {
+			if v > 0 {
+				OptI64.Some(v)
+			} else {
+				OptI64.None
+			}
+		}
+
+		fun TestIfChain(ready: Bool, a: OptI64, b: OptI64) -> I64 {
+			let x: I64 = 999
+			if ready && a is .Some(x) && b is .Some(y) && x < y {
+				return x * 10 + y
+			} else {
+				return x
+			}
+		}
+
+		fun TestDepChain(a: OptI64) -> I64 {
+			if a is .Some(x) && MakeOpt(x + 2) is .Some(y) {
+				return x + y
+			}
+			-1
+		}
+
+		fun TestOrAndNotIsolation(a: OptI64, b: OptI64) -> I64 {
+			let x: I64 = 100
+			var acc: I64 = 0
+			if (a is .Some(x) && x > 50) || (b is .Some(x) && x > 50) {
+				acc += x
+			}
+			if !(a is .Some(x) && x > 10) {
+				acc += x + 7
+			}
+			if !(a is .Some(x)) && b is .Some(y) {
+				acc += y
+			}
+			acc
+		}
+
+		fun NextStep(var cur: I64) -> OptI64 {
+			if cur <= 0 {
+				return OptI64.None
+			}
+			let v = cur
+			cur -= 1
+			OptI64.Some(v)
+		}
+
+		fun TestForIs(start: I64) -> I64 {
+			let v: I64 = 500
+			var cur: I64 = start
+			var sum: I64 = 0
+			for NextStep(var cur) is .Some(v) && v > 0 {
+				if v == 3 {
+					continue
+				}
+				if v == 1 {
+					break
+				}
+				sum += v
+			}
+			sum + v
+		}
+
+		fun TestMatchGuardIs(p: PairOpt) -> I64 {
+			match p {
+				.{ a; b } if a is .Some(x) && b is .Some(y) && x < y => x * 100 + y
+				.{ a; b } if a is .Some(x) || b is .Some(y) => 42
+				_ => -1
+			}
+		}
+
+		fun TestStandaloneAndValueLogical(a: OptI64, b: OptI64) -> I64 {
+			let ok1: Bool = a is .Some(_)
+			let ok2: Bool = a is .Some(x) && x > 10
+			let ok3: Bool = (a is .Some(x) && x > 50) || (b is .Some(y) && y > 50)
+			let ok4: Bool = !(a is .Some(x) && x > 10)
+			var bits: I64 = 0
+			if ok1 {
+				bits += 1
+			}
+			if ok2 {
+				bits += 2
+			}
+			if ok3 {
+				bits += 4
+			}
+			if ok4 {
+				bits += 8
+			}
+			bits
+		}
+
+		fun TestVariantNamedAndOr(s: Shape, a: OptI64) -> I64 {
+			var r: I64 = 0
+			if (s is .Point{ x; y }) && x > 0 {
+				r += x + y
+			}
+			if a is .Some(1) | .Some(2) {
+				r += 100
+			}
+			r
+		}
+
+		fun TestShadowVarParam(var x: I64, a: OptI64) -> I64 {
+			if a is .Some(x) {
+				return x + 1
+			}
+			x += 5
+			x
+		}
+
+		pub fun FuzzMain(mode: I64) -> I64 {
+			if mode == 0 {
+				return TestIfChain(true, OptI64.Some(3), OptI64.Some(7))
+			}
+			if mode == 1 {
+				return TestIfChain(true, OptI64.Some(8), OptI64.Some(7))
+			}
+			if mode == 2 {
+				return TestIfChain(false, OptI64.Some(3), OptI64.Some(7))
+			}
+			if mode == 3 {
+				return TestDepChain(OptI64.Some(5))
+			}
+			if mode == 4 {
+				return TestDepChain(OptI64.Some(-5))
+			}
+			if mode == 5 {
+				return TestOrAndNotIsolation(OptI64.None, OptI64.Some(60))
+			}
+			if mode == 6 {
+				return TestOrAndNotIsolation(OptI64.Some(20), OptI64.Some(60))
+			}
+			if mode == 7 {
+				return TestForIs(5)
+			}
+			if mode == 8 {
+				return TestMatchGuardIs(PairOpt{ a: OptI64.Some(2); b: OptI64.Some(9) })
+			}
+			if mode == 9 {
+				return TestMatchGuardIs(PairOpt{ a: OptI64.Some(9); b: OptI64.Some(2) })
+			}
+			if mode == 10 {
+				return TestMatchGuardIs(PairOpt{ a: OptI64.None; b: OptI64.None })
+			}
+			if mode == 11 {
+				return TestStandaloneAndValueLogical(OptI64.Some(20), OptI64.Some(60))
+			}
+			if mode == 12 {
+				return TestStandaloneAndValueLogical(OptI64.None, OptI64.Some(5))
+			}
+			if mode == 13 {
+				return TestVariantNamedAndOr(Shape.Point{ x: 4; y: 6 }, OptI64.Some(2))
+			}
+			var v: I64 = 10
+			let r1 = TestShadowVarParam(var v, OptI64.Some(30))
+			let r2 = TestShadowVarParam(var v, OptI64.None)
+			r1 * 100 + r2 + v
+		}
+		"""
+
+	let expected: List[I64] = [37, 999, 999, 12, -1, 267, 100, 511, 209, 42, -1, 7, 8, 110, 3130]
+	// 0: 3*10 + 7
+	// 1: x < y false -> outer x = 999
+	// 2: ready false -> outer x = 999
+	// 3: 5 + (5+2)
+	// 4: MakeOpt(-3) is None
+	// 5: || true (+100) + ! true (+107) + (!a && b) (+60) = 267
+	// 6: || true (+100) + ! false (+0) + (!a) false (+0) = 100
+	// 7: 5 + 4 + (skip 3) + 2 + (break 1) + outer v(500) = 511
+	// 8: 2*100 + 9
+	// 9: second match arm
+	// 10: wildcard arm
+	// 11: ok1(1) + ok2(2) + ok3(4) + ok4(0) = 7
+	// 12: ok1(0) + ok2(0) + ok3(0) + ok4(8) = 8
+	// 13: (4+6) + 100
+	// 14: r1=31, v=15, r2=15 -> 3100 + 15 + 15 = 3130
+
+	let modes: List[IrOptMode] = [.None, .Default, .Speed]
+	for om in modes {
+		let prog = LowerExprIsSrcForTest(t, src, om)
+		var mi = 0
+		for mi < expected.Len() {
+			let res = EvalIrDiffEntry(prog, mi)
+			t.Assert(res.ok && !res.trapped, "mode=" + mi.ToString() + " err=" + res.errMsg)
+			t.Equal(res.retVal, expected[mi], "mode=" + mi.ToString())
+			mi += 1
+		}
+	}
+}
+
+@Test
+fun TestExprIsFreeVarScannersAndHelpers(t: ^testing.Test) {
+	let src = """
+		enum OptI64 {
+			Some(I64)
+			None
+		}
+
+		fun Holder(a: OptI64, b: OptI64, x: I64, y: I64) -> I64 {
+			let f1 = () => if a is .Some(x) && x > 0 { x } else { y }
+			let f2 = () => if (a is .Some(x) && x > 0) || x > 0 { x } else { 0 }
+			let f3 = () => if !(a is .Some(x) && x > 0) && x > 0 { x } else { 0 }
+			let f4 = () => {
+				var s: I64 = 0
+				for a is .Some(x) {
+					s += x
+					break
+				}
+				s
+			}
+			let f5 = () => match a {
+				_ if b is .Some(x) => x
+				_ => 0
+			}
+			let f6 = () => {
+				if a is .Some(x) {
+					defer {
+						_ = x + y
+					}
+				}
+				0
+			}
+			f1() + f2() + f3() + f4() + f5() + f6()
+		}
+		"""
+	let pr = syntax.ParseSource(src)
+	t.Equal(pr.errors.Len(), 0, "parse free var src")
+	let env = sem.BuildTypeEnv([pr.file])
+	defer {
+		sem.ClearSemDummySentinels()
+	}
+	let prog = box IrProgram{
+		layouts: []
+		layoutByType: [:]
+		globals: []
+		globalBySym: [:]
+		externs: []
+		externBySym: [:]
+		vtables: []
+		vtableByKey: [:]
+		funcs: []
+		funcByName: [:]
+		strPool: [:]
+		byteStrPool: [:]
+		testEntries: []
+		benchEntries: []
+		hasMain: false
+		panicHandlerSym: ""
+		testMode: false
+		benchMode: false
+		targetArch: "x86_64"
+		errors: []
+		session: NewCompileSession()
+	}
+	var lr = IrLowerer{
+		prog: prog
+		env: env
+		noRuntime: false
+		testMode: false
+		benchMode: false
+		testFilter: ""
+		useDce: false
+		curFunc: box IrFunc{
+			name: ""
+			linName: ""
+			params: []
+			retKind: .Void
+			retType: "Unit"
+			retSize: 0
+			slots: []
+			vregs: []
+			blocks: []
+			isNoGC: false
+			isNoReturn: false
+			isExport: false
+			isEntryMain: false
+			hasDefer: false
+			isVarArg: false
+			isBodyLowered: false
+		}
+		curBlockId: -1
+		curRetType: "Unit"
+		curNoGC: false
+		locals: [:]
+		localSlots: [:]
+		varParams: []
+		mutLocals: []
+		loopStack: []
+		deferDepth: 0
+		funcDeferMarkReg: -1
+		hasFuncDefer: false
+		seqCounter: 0
+		synthSeq: 0
+		strSeq: 0
+		visitingLayouts: []
+		pendingLayouts: []
+		loweredFuncs: []
+		queuedFuncs: []
+		workQueue: []
+		funcByMangled: [:]
+	}
+	let fm = env.funcs.GetOr("Holder", sem.DummyFuncMeta())
+	t.Equal(fm.name, "Holder", "found Holder func")
+	match fm.decl.body.kind {
+		.Block(stmts, _, _) => {
+			let lamBodies: List[^syntax.ExprNode] = []
+			for st in stmts {
+				match *st {
+					.Binding(_, _, _, _, val) => match val.kind {
+						.Lambda(_, body) => lamBodies.Push(body)
+						_ => {}
+					}
+					_ => {}
+				}
+			}
+			t.Equal(lamBodies.Len(), 6, "expected 6 lambda bindings")
+			let getLamBody = (idx: I64) => lamBodies[idx]
+			// f1: `if a is .Some(x) && x > 0 { x } else { y }` -> free: {a, y}, NOT x!
+			let b1 = getLamBody(0)
+			let ast1: Set[String] = []
+			lr.CollectAstFreeIdents(b1, [], ast1)
+			t.Assert(ast1.Has("a") && ast1.Has("y"), "f1 must reference a and y")
+			t.Assert(!ast1.Has("x"), "f1 must NOT treat is-bound x as free")
+
+			let free1: List[String] = []
+			let seen1: Set[String] = []
+			lr.locals.Set("a", "OptI64")
+			lr.locals.Set("b", "OptI64")
+			lr.locals.Set("x", "I64")
+			lr.locals.Set("y", "I64")
+			lr.CollectFreeExpr(b1, [], free1, seen1)
+			t.Assert(seen1.Has("a") && seen1.Has("y"), "CollectFreeExpr f1 captures a and y")
+			t.Assert(!seen1.Has("x"), "CollectFreeExpr f1 must NOT capture is-bound x")
+
+			// f2: `if (a is .Some(x) && x > 0) || x > 0 { x } else { 0 }` -> outer x IS free!
+			let ast2: Set[String] = []
+			lr.CollectAstFreeIdents(getLamBody(1), [], ast2)
+			t.Assert(ast2.Has("x"), "f2 must capture outer x after ||")
+			let free2: List[String] = []
+			let seen2: Set[String] = []
+			lr.CollectFreeExpr(getLamBody(1), [], free2, seen2)
+			t.Assert(seen2.Has("x"), "CollectFreeExpr f2 must capture outer x after ||")
+
+			// f3: `if !(a is .Some(x) && x > 0) && x > 0 { x } else { 0 }` -> outer x IS free!
+			let ast3: Set[String] = []
+			lr.CollectAstFreeIdents(getLamBody(2), [], ast3)
+			t.Assert(ast3.Has("x"), "f3 must capture outer x after !")
+			let free3: List[String] = []
+			let seen3: Set[String] = []
+			lr.CollectFreeExpr(getLamBody(2), [], free3, seen3)
+			t.Assert(seen3.Has("x"), "CollectFreeExpr f3 must capture outer x after !")
+
+			// f4: `for a is .Some(x) { s += x; break }` -> x NOT free!
+			let ast4: Set[String] = []
+			lr.CollectAstFreeIdents(getLamBody(3), [], ast4)
+			t.Assert(ast4.Has("a") && !ast4.Has("x"), "f4 must NOT treat for-is x as free")
+			let free4: List[String] = []
+			let seen4: Set[String] = []
+			lr.CollectFreeExpr(getLamBody(3), [], free4, seen4)
+			t.Assert(seen4.Has("a") && !seen4.Has("x"), "CollectFreeExpr f4 must NOT capture for-is x")
+
+			// f5: `match a { _ if b is .Some(x) => x; _ => 0 }` -> x NOT free!
+			let ast5: Set[String] = []
+			lr.CollectAstFreeIdents(getLamBody(4), [], ast5)
+			t.Assert(ast5.Has("a") && ast5.Has("b") && !ast5.Has("x"), "f5 must NOT treat match-guard-is x as free")
+			let free5: List[String] = []
+			let seen5: Set[String] = []
+			lr.CollectFreeExpr(getLamBody(4), [], free5, seen5)
+			t.Assert(
+				seen5.Has("a") && seen5.Has("b") && !seen5.Has("x"),
+				"CollectFreeExpr f5 must NOT capture match-guard-is x",
+			)
+
+			// f6: `if a is .Some(x) { defer { _ = x + y } }` -> CollectDeferFreeInExpr must capture y, NOT x!
+			let b6 = getLamBody(5)
+			let def6: Set[String] = []
+			lr.CollectDeferFreeInExpr(b6, [], def6)
+			t.Assert(def6.Has("y"), "f6 defer must capture outer y")
+			t.Assert(!def6.Has("x"), "f6 defer must NOT treat is-bound x as outer free")
+			t.Assert(HasDeferInExpr(b6), "HasDeferInExpr must detect defer under if-is")
+
+			// Helper checks on f1/f2/f3 conditions
+			match b1.kind {
+				.If(c1, _, _, _) => {
+					t.Assert(IrExprContainsIs(c1), "c1 contains is")
+					t.Assert(IrCondBindsName(c1, "x"), "c1 binds x")
+					t.Assert(!IrCondBindsName(c1, "y"), "c1 does not bind y")
+					t.Assert(IrExprOnlyReadOnlySeq(b1, "x"), "is-bound x shadows outer x in ReadOnlySeq")
+				}
+				_ => t.Assert(false, "expected If in f1")
+			}
+			match getLamBody(1).kind {
+				.If(c2, _, _, _) => {
+					t.Assert(IrExprContainsIs(c2), "c2 contains is")
+					t.Assert(!IrCondBindsName(c2, "x"), "|| does not export x")
+				}
+				_ => t.Assert(false, "expected If in f2")
+			}
+			match getLamBody(2).kind {
+				.If(c3, _, _, _) => {
+					t.Assert(IrExprContainsIs(c3), "c3 contains is")
+					t.Assert(!IrCondBindsName(c3, "x"), "! does not export x")
+				}
+				_ => t.Assert(false, "expected If in f3")
+			}
+		}
+		_ => t.Assert(false, "expected Block in Holder")
+	}
+
+	// Lower closures + defer wrapping `is` patterns end-to-end and verify IR pre/post-opt
+	let closureSrc = """
+		enum OptI64 {
+			Some(I64)
+			None
+		}
+
+		pub fun ClosureWithIs(a: OptI64, x: I64, y: I64) -> I64 {
+			let f1: () -> I64 = () => {
+				if a is .Some(x) && x > 0 {
+					return x
+				}
+				y
+			}
+			let f2: () -> I64 = () => {
+				var acc: I64 = 0
+				for a is .Some(x) {
+					defer {
+						acc += x + y
+					}
+					break
+				}
+				acc
+			}
+			f1() + f2() + x
+		}
+		"""
+	let cProg = LowerExprIsSrcForTest(t, closureSrc, .Default)
+	t.Assert(cProg.funcs.Len() >= 3, "expected ClosureWithIs + lambda thunks lowered")
+}
