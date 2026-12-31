@@ -471,6 +471,874 @@ fun FixNewlineElseEdit(
 	})
 }
 
+struct FixLetAstMatch {
+	found: Bool
+	pat: ^syntax.PatternNode
+	scrut: ^syntax.ExprNode
+	bodyBlk: ^syntax.ExprNode
+}
+
+fun FixPatternNeedsDelimInNoStruct(pat: ^syntax.PatternNode) -> Bool {
+	match *pat {
+		.VariantNamed(_, _, _, _) => true
+		.Or(alts) => {
+			for a in alts {
+				if FixPatternNeedsDelimInNoStruct(a) {
+					return true
+				}
+			}
+			false
+		}
+		_ => false
+	}
+}
+
+fun FixScrutNeedsParensForIs(scrut: ^syntax.ExprNode) -> Bool {
+	match scrut.kind {
+		.Binary(op, _, _) => syntax.BinaryOpPrec(op) <= syntax.PREC_EQ
+		.Is(_, _) => true
+		.Lambda(_, _) | .Panic(_) | .Return(_, _) | .VarArg(_) | .Spread(_) => true
+		.Unsafe(inner) | .Recover(inner) | .Spawn(inner) | .Pin(_, inner) => match inner.kind {
+			.Block(_, _, _) => false
+			_ => true
+		}
+		_ => false
+	}
+}
+
+fun FixByteOffToLineCol(lineStarts: List[I64], off: I64) -> struct(I64, I64) {
+	if lineStarts.Len() == 0 || off <= 0 {
+		return .(1, 1)
+	}
+	var lo: I64 = 0
+	var hi: I64 = lineStarts.Len() - 1
+	for lo < hi {
+		let mid = (lo + hi + 1) / 2
+		if lineStarts[mid] <= off {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	.(lo + 1, off - lineStarts[lo] + 1)
+}
+
+fun FixFindTokIdxAt(toks: List[syntax.Token], kind: I64, text: String, ln: I64, col: I64) -> I64 {
+	var i: I64 = 0
+	for i < toks.Len() {
+		let tk = toks[i]
+		if tk.kind == kind && tk.text == text && tk.line == ln && tk.col == col {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+fun FixFindMatchingRBraceIdx(toks: List[syntax.Token], openIdx: I64) -> I64 {
+	if openIdx < 0 || openIdx >= toks.Len() {
+		return -1
+	}
+	if toks[openIdx].kind != syntax.TOK_PUNCT || toks[openIdx].text != "{" {
+		return -1
+	}
+	var depth: I64 = 0
+	var i = openIdx
+	for i < toks.Len() {
+		let tk = toks[i]
+		if tk.kind == syntax.TOK_PUNCT {
+			if tk.text == "{" {
+				depth += 1
+			} else if tk.text == "}" {
+				depth -= 1
+				if depth == 0 {
+					return i
+				}
+			}
+		}
+		i += 1
+	}
+	-1
+}
+
+fun FixElseIfKwIdxAfterBlock(toks: List[syntax.Token], prevBlk: ^syntax.ExprNode) -> I64 {
+	let bl = diag.SpanLine(prevBlk.span)
+	let bc = diag.SpanCol(prevBlk.span)
+	if bl <= 0 || bc <= 0 {
+		return -1
+	}
+	let openIdx = FixFindTokIdxAt(toks, syntax.TOK_PUNCT, "{", bl, bc)
+	let closeIdx = FixFindMatchingRBraceIdx(toks, openIdx)
+	if closeIdx < 0 {
+		return -1
+	}
+	var i = closeIdx + 1
+	for i < toks.Len() && toks[i].kind == syntax.TOK_SEP {
+		i += 1
+	}
+	if i + 1 < toks.Len() && toks[i].kind == syntax.TOK_KW && toks[i].text == "else" &&
+			toks[i + 1].kind == syntax.TOK_KW && toks[i + 1].text == "if" {
+		return i + 1
+	}
+	-1
+}
+
+fun FixExprMatchesKwIdx(toks: List[syntax.Token], e: ^syntax.ExprNode, targetKwIdx: I64, knownKwIdx: I64) -> Bool {
+	if knownKwIdx >= 0 {
+		return knownKwIdx == targetKwIdx
+	}
+	let el = diag.SpanLine(e.span)
+	let ec = diag.SpanCol(e.span)
+	if el <= 0 || ec <= 0 {
+		return false
+	}
+	let kwTok = toks[targetKwIdx]
+	if kwTok.line == el && kwTok.col == ec {
+		return true
+	}
+	// Labeled `label: for let ...`: expression span starts at `label` two tokens before `for`
+	if targetKwIdx >= 2 && kwTok.text == "for" {
+		let lblTok = toks[targetKwIdx - 2]
+		let colTok = toks[targetKwIdx - 1]
+		if lblTok.kind == syntax.TOK_IDENT && lblTok.line == el && lblTok.col == ec &&
+				colTok.kind == syntax.TOK_PUNCT && colTok.text == ":" {
+			return true
+		}
+	}
+	false
+}
+
+fun FixForLetMatchesZeroSpan(toks: List[syntax.Token], lbl: String, scrut: ^syntax.ExprNode, targetKwIdx: I64) -> Bool {
+	if lbl == "" || targetKwIdx < 2 || toks[targetKwIdx].text != "for" {
+		return false
+	}
+	let lblTok = toks[targetKwIdx - 2]
+	let colTok = toks[targetKwIdx - 1]
+	if lblTok.kind != syntax.TOK_IDENT || lblTok.text != lbl ||
+			colTok.kind != syntax.TOK_PUNCT || colTok.text != ":" {
+		return false
+	}
+	let sl = diag.SpanLine(scrut.span)
+	let sc = diag.SpanCol(scrut.span)
+	if sl <= 0 || sc <= 0 {
+		return false
+	}
+	// Find depth-0 '=' after `for let`, then first non-sep / non-'(' token of scrutinee
+	var pDepth: I64 = 0
+	var bDepth: I64 = 0
+	var cDepth: I64 = 0
+	var i = targetKwIdx + 2
+	for i < toks.Len() {
+		let tk = toks[i]
+		if tk.kind == syntax.TOK_PUNCT {
+			if tk.text == "(" {
+				pDepth += 1
+			} else if tk.text == ")" {
+				pDepth -= 1
+			} else if tk.text == "[" {
+				bDepth += 1
+			} else if tk.text == "]" {
+				bDepth -= 1
+			} else if tk.text == "{" {
+				if pDepth == 0 && bDepth == 0 && cDepth == 0 {
+					return false
+				}
+				cDepth += 1
+			} else if tk.text == "}" {
+				cDepth -= 1
+			}
+		} else if tk.kind == syntax.TOK_OP && tk.text == "=" && pDepth == 0 && bDepth == 0 && cDepth == 0 {
+			var j = i + 1
+			for j < toks.Len() {
+				if toks[j].kind == syntax.TOK_SEP {
+					j += 1
+					continue
+				}
+				if toks[j].line == sl && toks[j].col == sc {
+					return true
+				}
+				if toks[j].kind == syntax.TOK_PUNCT && toks[j].text == "(" {
+					j += 1
+					continue
+				}
+				return false
+			}
+			return false
+		}
+		i += 1
+	}
+	false
+}
+
+fun FixFindLetAstInExpr(
+	toks: List[syntax.Token],
+	e: ^syntax.ExprNode,
+	targetKwIdx: I64,
+	wantFor: Bool,
+	knownKwIdx: I64,
+) -> FixLetAstMatch {
+	let noneRes = FixLetAstMatch{
+		found: false
+		pat: box syntax.PatternNode.Wildcard
+		scrut: e
+		bodyBlk: e
+	}
+	match e.kind {
+		.IfLet(pat, scrut, thenBlk, hasElse, elseBlk) => {
+			if !wantFor && FixExprMatchesKwIdx(toks, e, targetKwIdx, knownKwIdx) {
+				return FixLetAstMatch{
+					found: true
+					pat: pat
+					scrut: scrut
+					bodyBlk: thenBlk
+				}
+			}
+			let r1 = FixFindLetAstInExpr(toks, scrut, targetKwIdx, wantFor, -1)
+			if r1.found {
+				return r1
+			}
+			let r2 = FixFindLetAstInExpr(toks, thenBlk, targetKwIdx, wantFor, -1)
+			if r2.found {
+				return r2
+			}
+			if hasElse {
+				let nextKw = FixElseIfKwIdxAfterBlock(toks, thenBlk)
+				return FixFindLetAstInExpr(toks, elseBlk, targetKwIdx, wantFor, nextKw)
+			}
+			noneRes
+		}
+		.ForLet(lbl, pat, scrut, body) => {
+			if wantFor &&
+					(FixExprMatchesKwIdx(toks, e, targetKwIdx, knownKwIdx) ||
+					(e.span == 0 && FixForLetMatchesZeroSpan(toks, lbl, scrut, targetKwIdx))) {
+				return FixLetAstMatch{
+					found: true
+					pat: pat
+					scrut: scrut
+					bodyBlk: body
+				}
+			}
+			let r1 = FixFindLetAstInExpr(toks, scrut, targetKwIdx, wantFor, -1)
+			if r1.found {
+				return r1
+			}
+			FixFindLetAstInExpr(toks, body, targetKwIdx, wantFor, -1)
+		}
+		.If(cond, thenBlk, hasElse, elseBlk) => {
+			let r1 = FixFindLetAstInExpr(toks, cond, targetKwIdx, wantFor, -1)
+			if r1.found {
+				return r1
+			}
+			let r2 = FixFindLetAstInExpr(toks, thenBlk, targetKwIdx, wantFor, -1)
+			if r2.found {
+				return r2
+			}
+			if hasElse {
+				let nextKw = FixElseIfKwIdxAfterBlock(toks, thenBlk)
+				return FixFindLetAstInExpr(toks, elseBlk, targetKwIdx, wantFor, nextKw)
+			}
+			noneRes
+		}
+		.For(_, _, _, hasIter, iter, hasCond, cond, body) => {
+			if hasIter {
+				let r1 = FixFindLetAstInExpr(toks, iter, targetKwIdx, wantFor, -1)
+				if r1.found {
+					return r1
+				}
+			}
+			if hasCond {
+				let r2 = FixFindLetAstInExpr(toks, cond, targetKwIdx, wantFor, -1)
+				if r2.found {
+					return r2
+				}
+			}
+			FixFindLetAstInExpr(toks, body, targetKwIdx, wantFor, -1)
+		}
+		.Block(stmts, hasTail, tail) => {
+			for st in stmts {
+				let r = FixFindLetAstInStmt(toks, st, targetKwIdx, wantFor)
+				if r.found {
+					return r
+				}
+			}
+			if hasTail {
+				return FixFindLetAstInExpr(toks, tail, targetKwIdx, wantFor, -1)
+			}
+			noneRes
+		}
+		.Match(scrut, arms) => {
+			let r0 = FixFindLetAstInExpr(toks, scrut, targetKwIdx, wantFor, -1)
+			if r0.found {
+				return r0
+			}
+			for arm in arms {
+				if arm.hasGuard {
+					let rg = FixFindLetAstInExpr(toks, arm.guard, targetKwIdx, wantFor, -1)
+					if rg.found {
+						return rg
+					}
+				}
+				let rb = FixFindLetAstInExpr(toks, arm.body, targetKwIdx, wantFor, -1)
+				if rb.found {
+					return rb
+				}
+			}
+			noneRes
+		}
+		.Select(arms) => {
+			for arm in arms {
+				if arm.kind != 0 {
+					let rc = FixFindLetAstInExpr(toks, arm.chan, targetKwIdx, wantFor, -1)
+					if rc.found {
+						return rc
+					}
+				}
+				if arm.hasVal {
+					let rv = FixFindLetAstInExpr(toks, arm.val, targetKwIdx, wantFor, -1)
+					if rv.found {
+						return rv
+					}
+				}
+				if arm.hasGuard {
+					let rg = FixFindLetAstInExpr(toks, arm.guard, targetKwIdx, wantFor, -1)
+					if rg.found {
+						return rg
+					}
+				}
+				let rb = FixFindLetAstInExpr(toks, arm.body, targetKwIdx, wantFor, -1)
+				if rb.found {
+					return rb
+				}
+			}
+			noneRes
+		}
+		.Lambda(_, body) | .Unsafe(body) | .Recover(body) | .Spawn(body) | .Panic(body) |
+			.Unary(_, body) | .Cast(body, _) | .Is(body, _) | .Field(body, _) | .OptField(body, _) |
+			.GenericRef(body, _) | .Try(body) | .VarArg(body) | .Spread(body) => {
+			FixFindLetAstInExpr(toks, body, targetKwIdx, wantFor, -1)
+		}
+		.Pin(targets, body) => {
+			for tg in targets {
+				let rt = FixFindLetAstInExpr(toks, tg, targetKwIdx, wantFor, -1)
+				if rt.found {
+					return rt
+				}
+			}
+			FixFindLetAstInExpr(toks, body, targetKwIdx, wantFor, -1)
+		}
+		.Binary(_, l, r) | .Index(l, r) | .OptIndex(l, r) | .NullCoalesce(l, r) => {
+			let rl = FixFindLetAstInExpr(toks, l, targetKwIdx, wantFor, -1)
+			if rl.found {
+				return rl
+			}
+			FixFindLetAstInExpr(toks, r, targetKwIdx, wantFor, -1)
+		}
+		.Slice(b, hs, s, he, en, _) | .OptSlice(b, hs, s, he, en, _) => {
+			let rb = FixFindLetAstInExpr(toks, b, targetKwIdx, wantFor, -1)
+			if rb.found {
+				return rb
+			}
+			if hs {
+				let rs = FixFindLetAstInExpr(toks, s, targetKwIdx, wantFor, -1)
+				if rs.found {
+					return rs
+				}
+			}
+			if he {
+				return FixFindLetAstInExpr(toks, en, targetKwIdx, wantFor, -1)
+			}
+			noneRes
+		}
+		.Return(hv, val) => {
+			if hv {
+				return FixFindLetAstInExpr(toks, val, targetKwIdx, wantFor, -1)
+			}
+			noneRes
+		}
+		.Call(callee, _, args) => {
+			let rc = FixFindLetAstInExpr(toks, callee, targetKwIdx, wantFor, -1)
+			if rc.found {
+				return rc
+			}
+			for a in args {
+				let ra = FixFindLetAstInExpr(toks, a, targetKwIdx, wantFor, -1)
+				if ra.found {
+					return ra
+				}
+			}
+			noneRes
+		}
+		.StructLit(_, _, flds) | .VariantStructLit(_, _, _, flds) => {
+			for fl in flds {
+				let rf = FixFindLetAstInExpr(toks, fl.value, targetKwIdx, wantFor, -1)
+				if rf.found {
+					return rf
+				}
+			}
+			noneRes
+		}
+		.ImplicitVariant(_, args, flds, _) | .AnonStructLit(_, args, flds) => {
+			for a in args {
+				let ra = FixFindLetAstInExpr(toks, a, targetKwIdx, wantFor, -1)
+				if ra.found {
+					return ra
+				}
+			}
+			for fl in flds {
+				let rf = FixFindLetAstInExpr(toks, fl.value, targetKwIdx, wantFor, -1)
+				if rf.found {
+					return rf
+				}
+			}
+			noneRes
+		}
+		.ListLit(es) | .StrInterp(_, es) => {
+			for ex in es {
+				let re = FixFindLetAstInExpr(toks, ex, targetKwIdx, wantFor, -1)
+				if re.found {
+					return re
+				}
+			}
+			noneRes
+		}
+		.MapLit(ks, vs) => {
+			for k in ks {
+				let rk = FixFindLetAstInExpr(toks, k, targetKwIdx, wantFor, -1)
+				if rk.found {
+					return rk
+				}
+			}
+			for v in vs {
+				let rv = FixFindLetAstInExpr(toks, v, targetKwIdx, wantFor, -1)
+				if rv.found {
+					return rv
+				}
+			}
+			noneRes
+		}
+		_ => noneRes
+	}
+}
+
+fun FixFindLetAstInStmt(
+	toks: List[syntax.Token],
+	st: ^syntax.StmtNode,
+	targetKwIdx: I64,
+	wantFor: Bool,
+) -> FixLetAstMatch {
+	let dummyE = syntax.DummyExpr()
+	let noneRes = FixLetAstMatch{
+		found: false
+		pat: box syntax.PatternNode.Wildcard
+		scrut: dummyE
+		bodyBlk: dummyE
+	}
+	match *st {
+		.Binding(_, _, _, _, val) | .Destruct(_, val) | .Const(_, _, _, val) | .Discard(val) |
+			.Defer(val) | .Expr(val) => FixFindLetAstInExpr(toks, val, targetKwIdx, wantFor, -1)
+		.Assign(_, l, r) => {
+			let rl = FixFindLetAstInExpr(toks, l, targetKwIdx, wantFor, -1)
+			if rl.found {
+				return rl
+			}
+			FixFindLetAstInExpr(toks, r, targetKwIdx, wantFor, -1)
+		}
+		.Return(hv, val) => {
+			if hv {
+				return FixFindLetAstInExpr(toks, val, targetKwIdx, wantFor, -1)
+			}
+			noneRes
+		}
+		_ => noneRes
+	}
+}
+
+fun FixFindLetAstInDecl(
+	toks: List[syntax.Token],
+	d: ^syntax.DeclNode,
+	targetKwIdx: I64,
+	wantFor: Bool,
+) -> FixLetAstMatch {
+	let dummyE = syntax.DummyExpr()
+	let noneRes = FixLetAstMatch{
+		found: false
+		pat: box syntax.PatternNode.Wildcard
+		scrut: dummyE
+		bodyBlk: dummyE
+	}
+	match *d {
+		.Func(fd) => {
+			if fd.hasBody {
+				return FixFindLetAstInExpr(toks, fd.body, targetKwIdx, wantFor, -1)
+			}
+			noneRes
+		}
+		.Const(_, _, _, _, _, val) | .GlobalVar(_, _, _, _, _, val, _) => {
+			FixFindLetAstInExpr(toks, val, targetKwIdx, wantFor, -1)
+		}
+		.Def(_, _, _, _, _, _, methods, consts) => {
+			for m in methods {
+				if m.hasBody {
+					let rm = FixFindLetAstInExpr(toks, m.body, targetKwIdx, wantFor, -1)
+					if rm.found {
+						return rm
+					}
+				}
+			}
+			for c in consts {
+				let rc = FixFindLetAstInExpr(toks, c.value, targetKwIdx, wantFor, -1)
+				if rc.found {
+					return rc
+				}
+			}
+			noneRes
+		}
+		.Trait(_, _, _, _, _, _, methods) => {
+			for m in methods {
+				if m.hasBody {
+					let rm = FixFindLetAstInExpr(toks, m.body, targetKwIdx, wantFor, -1)
+					if rm.found {
+						return rm
+					}
+				}
+			}
+			noneRes
+		}
+		.AttrGroup(_, inner) => {
+			for id in inner {
+				let ri = FixFindLetAstInDecl(toks, id, targetKwIdx, wantFor)
+				if ri.found {
+					return ri
+				}
+			}
+			noneRes
+		}
+		_ => noneRes
+	}
+}
+
+fun FixSliceHasCommentOutsideStr(s: String) -> Bool {
+	let n = s.Len()
+	var i: I64 = 0
+	var inStr = false
+	var inChar = false
+	for i < n {
+		let b = s.ByteAt(i)
+		if inStr {
+			if b == b'\\' && i + 1 < n {
+				i += 2
+				continue
+			}
+			if b == b'"' {
+				inStr = false
+			}
+			i += 1
+			continue
+		}
+		if inChar {
+			if b == b'\\' && i + 1 < n {
+				i += 2
+				continue
+			}
+			if b == b'\'' {
+				inChar = false
+			}
+			i += 1
+			continue
+		}
+		if b == b'#' {
+			var hashes: I64 = 0
+			for i + hashes < n && s.ByteAt(i + hashes) == b'#' {
+				hashes += 1
+			}
+			if i + hashes < n && s.ByteAt(i + hashes) == b'"' {
+				i += hashes + 1
+				var closed = false
+				for i < n {
+					if s.ByteAt(i) == b'"' {
+						var k: I64 = 0
+						for k < hashes && i + 1 + k < n && s.ByteAt(i + 1 + k) == b'#' {
+							k += 1
+						}
+						if k == hashes {
+							i += 1 + hashes
+							closed = true
+							break
+						}
+					}
+					i += 1
+				}
+				if !closed {
+					return true
+				}
+				continue
+			}
+		}
+		if b == b'/' && i + 1 < n && (s.ByteAt(i + 1) == b'/' || s.ByteAt(i + 1) == b'*') {
+			return true
+		}
+		if b == b'"' {
+			inStr = true
+		} else if b == b'\'' {
+			inChar = true
+		}
+		i += 1
+	}
+	false
+}
+
+fun FixTokensWrappedInParens(toks: List[syntax.Token], startIdx: I64, endIdx: I64) -> Bool {
+	if startIdx >= endIdx {
+		return false
+	}
+	if toks[startIdx].kind != syntax.TOK_PUNCT || toks[startIdx].text != "(" {
+		return false
+	}
+	if toks[endIdx].kind != syntax.TOK_PUNCT || toks[endIdx].text != ")" {
+		return false
+	}
+	var depth: I64 = 0
+	var i = startIdx
+	for i <= endIdx {
+		let tk = toks[i]
+		if tk.kind == syntax.TOK_PUNCT {
+			if tk.text == "(" {
+				depth += 1
+			} else if tk.text == ")" {
+				depth -= 1
+				if depth == 0 && i < endIdx {
+					return false
+				}
+				if depth < 0 {
+					return false
+				}
+			}
+		}
+		i += 1
+	}
+	depth == 0
+}
+
+fun FixTrimBackAsciiWs(src: String, startOff: I64, endOff: I64) -> I64 {
+	var p = endOff
+	for p > startOff {
+		let b = src.ByteAt(p - 1)
+		if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
+			p -= 1
+		} else {
+			break
+		}
+	}
+	p
+}
+
+fun FixLocateWarn007KwIdx(toks: List[syntax.Token], ln: I64, col: I64) -> I64 {
+	if ln <= 0 {
+		return -1
+	}
+	let n = toks.Len()
+	if col > 0 {
+		var i: I64 = 0
+		for i < n {
+			let tk = toks[i]
+			if tk.line == ln && tk.col == col {
+				if tk.kind == syntax.TOK_KW && (tk.text == "if" || tk.text == "for") &&
+						i + 1 < n && toks[i + 1].kind == syntax.TOK_KW && toks[i + 1].text == "let" {
+					return i
+				}
+				if tk.kind == syntax.TOK_IDENT && i + 3 < n &&
+						toks[i + 1].kind == syntax.TOK_PUNCT && toks[i + 1].text == ":" &&
+						toks[i + 2].kind == syntax.TOK_KW && toks[i + 2].text == "for" &&
+						toks[i + 3].kind == syntax.TOK_KW && toks[i + 3].text == "let" {
+					return i + 2
+				}
+				if tk.kind == syntax.TOK_KW && tk.text == "else" && i + 2 < n &&
+						toks[i + 1].kind == syntax.TOK_KW && toks[i + 1].text == "if" &&
+						toks[i + 2].kind == syntax.TOK_KW && toks[i + 2].text == "let" {
+					return i + 1
+				}
+				if tk.kind == syntax.TOK_KW && tk.text == "let" && i > 0 &&
+						toks[i - 1].kind == syntax.TOK_KW &&
+						(toks[i - 1].text == "if" || toks[i - 1].text == "for") {
+					return i - 1
+				}
+				return -1
+			}
+			i += 1
+		}
+		return -1
+	}
+	// Line-only span fallback: only rewrite when uniquely unambiguous on line `ln`
+	var foundIdx: I64 = -1
+	var count: I64 = 0
+	var i: I64 = 0
+	for i + 1 < n {
+		let tk = toks[i]
+		if tk.line == ln && tk.kind == syntax.TOK_KW &&
+				(tk.text == "if" || tk.text == "for") && toks[i + 1].kind == syntax.TOK_KW &&
+				toks[i + 1].text == "let" {
+			foundIdx = i
+			count += 1
+		}
+		i += 1
+	}
+	if count == 1 {
+		return foundIdx
+	}
+	-1
+}
+
+fun FixWarn007IfForLetEdit(
+	filePath: String,
+	src: String,
+	lineStarts: List[I64],
+	lexRes: syntax.LexResult,
+	parseRes: syntax.ParseResult,
+	ln: I64,
+	col: I64,
+) -> ?diag.DiagFix {
+	if parseRes.errors.Len() > 0 {
+		return .None
+	}
+	let toks = lexRes.tokens
+	let kwIdx = FixLocateWarn007KwIdx(toks, ln, col)
+	if kwIdx < 0 || kwIdx + 2 >= toks.Len() {
+		return .None
+	}
+	let kwTok = toks[kwIdx]
+	let letIdx = kwIdx + 1
+	let wantFor = kwTok.text == "for"
+
+	var matched = FixLetAstMatch{
+		found: false
+		pat: box syntax.PatternNode.Wildcard
+		scrut: syntax.DummyExpr()
+		bodyBlk: syntax.DummyExpr()
+	}
+	for d in parseRes.file.decls {
+		let r = FixFindLetAstInDecl(toks, d, kwIdx, wantFor)
+		if r.found {
+			matched = r
+			break
+		}
+	}
+	if !matched.found {
+		return .None
+	}
+	let bLine = diag.SpanLine(matched.bodyBlk.span)
+	let bCol = diag.SpanCol(matched.bodyBlk.span)
+	if bLine <= 0 || bCol <= 0 {
+		return .None
+	}
+	let braceIdx = FixFindTokIdxAt(toks, syntax.TOK_PUNCT, "{", bLine, bCol)
+	if braceIdx <= letIdx + 1 {
+		return .None
+	}
+
+	// Find depth-0 '=' between `let` and the body opening '{'
+	var eqIdx: I64 = -1
+	var pDepth: I64 = 0
+	var bDepth: I64 = 0
+	var cDepth: I64 = 0
+	var ti = letIdx + 1
+	for ti < braceIdx {
+		let tk = toks[ti]
+		if tk.kind == syntax.TOK_PUNCT {
+			if tk.text == "(" {
+				pDepth += 1
+			} else if tk.text == ")" {
+				pDepth -= 1
+			} else if tk.text == "[" {
+				bDepth += 1
+			} else if tk.text == "]" {
+				bDepth -= 1
+			} else if tk.text == "{" {
+				cDepth += 1
+			} else if tk.text == "}" {
+				cDepth -= 1
+			}
+		} else if tk.kind == syntax.TOK_OP && tk.text == "=" && pDepth == 0 && bDepth == 0 && cDepth == 0 {
+			eqIdx = ti
+			break
+		}
+		ti += 1
+	}
+	if eqIdx <= letIdx + 1 || eqIdx + 1 >= braceIdx {
+		return .None
+	}
+
+	var patFirstIdx = letIdx + 1
+	for patFirstIdx < eqIdx && toks[patFirstIdx].kind == syntax.TOK_SEP {
+		patFirstIdx += 1
+	}
+	var scrutFirstIdx = eqIdx + 1
+	for scrutFirstIdx < braceIdx && toks[scrutFirstIdx].kind == syntax.TOK_SEP {
+		scrutFirstIdx += 1
+	}
+	var scrutLastIdx = braceIdx - 1
+	for scrutLastIdx >= scrutFirstIdx && toks[scrutLastIdx].kind == syntax.TOK_SEP {
+		scrutLastIdx -= 1
+	}
+	if patFirstIdx >= eqIdx || scrutFirstIdx > scrutLastIdx {
+		return .None
+	}
+
+	let n = src.Len()
+	let kwStartOff = FixLineColToByteOff(lineStarts, n, kwTok.line, kwTok.col)
+	let patStartOff = FixLineColToByteOff(lineStarts, n, toks[patFirstIdx].line, toks[patFirstIdx].col)
+	let eqStartOff = FixLineColToByteOff(lineStarts, n, toks[eqIdx].line, toks[eqIdx].col)
+	let scrutStartOff = FixLineColToByteOff(lineStarts, n, toks[scrutFirstIdx].line, toks[scrutFirstIdx].col)
+	let braceStartOff = FixLineColToByteOff(lineStarts, n, toks[braceIdx].line, toks[braceIdx].col)
+	let patEndOff = FixTrimBackAsciiWs(src, patStartOff, eqStartOff)
+	let scrutEndOff = FixTrimBackAsciiWs(src, scrutStartOff, braceStartOff)
+
+	if !(kwStartOff < patStartOff && patStartOff < patEndOff && patEndOff <= eqStartOff &&
+			eqStartOff < scrutStartOff && scrutStartOff < scrutEndOff &&
+			scrutEndOff <= braceStartOff && braceStartOff <= n) {
+		return .None
+	}
+	if FixSliceHasCommentOutsideStr(src.Slice(kwStartOff, braceStartOff)) {
+		return .None
+	}
+
+	let patRaw = src.Slice(patStartOff, patEndOff)
+	let scrutRaw = src.Slice(scrutStartOff, scrutEndOff)
+	let alreadyWrapped = FixTokensWrappedInParens(toks, scrutFirstIdx, scrutLastIdx)
+	let needScrutParens = FixScrutNeedsParensForIs(matched.scrut) && !alreadyWrapped
+	let scrutOut = if needScrutParens {
+		"(" + scrutRaw + ")"
+	} else {
+		scrutRaw
+	}
+	let condRaw = scrutOut + " is " + patRaw
+	let finalCond = if FixPatternNeedsDelimInNoStruct(matched.pat) {
+		"(" + condRaw + ")"
+	} else {
+		condRaw
+	}
+	let newText = kwTok.text + " " + finalCond
+	let .(endLn, endCol) = FixByteOffToLineCol(lineStarts, scrutEndOff)
+	let title = if wantFor {
+		"rewrite 'for let' to 'for ... is ...'"
+	} else {
+		"rewrite 'if let' to 'if ... is ...'"
+	}
+	.Some(diag.DiagFix{
+		title: title
+		safe: true
+		edits: [
+			diag.TextEdit{
+				file: filePath
+				startLine: kwTok.line
+				startCol: kwTok.col
+				endLine: endLn
+				endCol: endCol
+				newText: newText
+			},
+		]
+	})
+}
+
 /// Computes safe (and optionally unsafe) `DiagFix` entries for a single file's diagnostics.
 pub fun ComputeFixesForSource(
 	filePath: String,
@@ -486,6 +1354,7 @@ pub fun ComputeFixesForSource(
 	let filterByCode = onlyCodes.Len() > 0
 	var hasLex = false
 	var cachedLex = syntax.LexResult{ tokens: []; errors: []; docs: [] }
+	var cachedParse: ?syntax.ParseResult = .None
 
 	// Track multi-item selective import edits per import statement so multiple unused items coalesce cleanly
 	let selRemovedByLine: Map[String, Set[String]] = [:]
@@ -769,6 +1638,22 @@ pub fun ComputeFixesForSource(
 					safe: true
 					edits: [ed]
 				})
+			}
+		} else if codeStr == "WARN007" {
+			if !hasLex {
+				cachedLex = syntax.LexSource(src)
+				hasLex = true
+			}
+			let pr = match cachedParse {
+				.Some(p) => p
+				.None => {
+					let p = syntax.ParseTokens(cachedLex.tokens, cachedLex.errors)
+					cachedParse = .Some(p)
+					p
+				}
+			}
+			if let .Some(fx) = FixWarn007IfForLetEdit(filePath, src, lineStarts, cachedLex, pr, ln, col) {
+				fixes.Push(fx)
 			}
 		}
 	}
