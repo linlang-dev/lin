@@ -7,6 +7,7 @@ const os = require('os');
 const path = require('path');
 
 const BIN_NAME = process.platform === 'win32' ? 'lin.exe' : 'lin';
+const DID_CHANGE_DEBOUNCE_MS = 200;
 
 function resolveWorkspaceRoot(uri) {
 	if (uri) {
@@ -345,10 +346,46 @@ function activate(context) {
 		{ scheme: 'file', language: 'lins' },
 		{ scheme: 'untitled', language: 'lins' }
 	];
-	context.subscriptions.push(output, diagnostics);
+	const pendingChanges = new Map();
+	const cancelPendingChange = (uriStr) => {
+		const entry = pendingChanges.get(uriStr);
+		if (entry) {
+			clearTimeout(entry.timer);
+			pendingChanges.delete(uriStr);
+		}
+	};
+	const clearAllPendingChanges = () => {
+		for (const [, entry] of pendingChanges) {
+			clearTimeout(entry.timer);
+		}
+		pendingChanges.clear();
+	};
+	const flushPendingChange = async (doc) => {
+		if (!doc || !isSupportedLspDocument(doc)) return;
+		const uriStr = doc.uri.toString();
+		const entry = pendingChanges.get(uriStr);
+		if (!entry) return;
+		clearTimeout(entry.timer);
+		pendingChanges.delete(uriStr);
+		const latestDoc = entry.doc || doc;
+		const client = await ensureLsp(latestDoc.uri, output, diagnostics);
+		if (!client) return;
+		client.notify('textDocument/didChange', {
+			textDocument: { uri: latestDoc.uri.toString(), version: latestDoc.version },
+			contentChanges: [{ text: latestDoc.getText() }]
+		});
+	};
+	const flushAllPendingChanges = async () => {
+		const entries = Array.from(pendingChanges.values());
+		for (const entry of entries) {
+			await flushPendingChange(entry.doc);
+		}
+	};
+	context.subscriptions.push(output, diagnostics, { dispose: clearAllPendingChanges });
 
 	const syncOpen = async (doc) => {
 		if (!isSupportedLspDocument(doc)) return;
+		cancelPendingChange(doc.uri.toString());
 		const client = await ensureLsp(doc.uri, output, diagnostics);
 		if (!client) return;
 		client.notify('textDocument/didOpen', {
@@ -369,20 +406,22 @@ function activate(context) {
 		vscode.workspace.onDidOpenTextDocument((doc) => {
 			syncOpen(doc);
 		}),
-		vscode.workspace.onDidChangeTextDocument(async (ev) => {
+		vscode.workspace.onDidChangeTextDocument((ev) => {
 			const doc = ev.document;
 			if (!isSupportedLspDocument(doc)) return;
-			const client = await ensureLsp(doc.uri, output, diagnostics);
-			if (!client) return;
-			client.notify('textDocument/didChange', {
-				textDocument: { uri: doc.uri.toString(), version: doc.version },
-				contentChanges: [{ text: doc.getText() }]
-			});
+			if (ev.contentChanges && ev.contentChanges.length === 0) return;
+			const uriStr = doc.uri.toString();
+			cancelPendingChange(uriStr);
+			const timer = setTimeout(() => {
+				flushPendingChange(doc);
+			}, DID_CHANGE_DEBOUNCE_MS);
+			pendingChanges.set(uriStr, { timer, doc });
 		}),
 		vscode.workspace.onDidSaveTextDocument(async (doc) => {
 			if (!isSupportedLspDocument(doc)) return;
 			const client = await ensureLsp(doc.uri, output, diagnostics);
 			if (!client) return;
+			await flushPendingChange(doc);
 			client.notify('textDocument/didSave', {
 				textDocument: { uri: doc.uri.toString() }
 			});
@@ -390,17 +429,29 @@ function activate(context) {
 		vscode.workspace.onDidCloseTextDocument((doc) => {
 			diagnostics.delete(doc.uri);
 			if (!isSupportedLspDocument(doc)) return;
+			const uriStr = doc.uri.toString();
+			const pending = pendingChanges.get(uriStr);
+			cancelPendingChange(uriStr);
 			if (lspClient && lspClient.ready) {
+				if (pending) {
+					const latestDoc = pending.doc || doc;
+					lspClient.notify('textDocument/didChange', {
+						textDocument: { uri: uriStr, version: latestDoc.version },
+						contentChanges: [{ text: latestDoc.getText() }]
+					});
+				}
 				lspClient.notify('textDocument/didClose', {
-					textDocument: { uri: doc.uri.toString() }
+					textDocument: { uri: uriStr }
 				});
 			}
 		}),
 		vscode.workspace.onDidChangeConfiguration(async (ev) => {
 			if (!ev.affectsConfiguration('lin')) return;
+			clearAllPendingChanges();
 			await restartLsp(output, diagnostics, syncOpen);
 		}),
 		vscode.commands.registerCommand('lin.restartLanguageServer', async () => {
+			clearAllPendingChanges();
 			await restartLsp(output, diagnostics, syncOpen);
 		})
 	);
@@ -416,6 +467,7 @@ function activate(context) {
 				if (!client) {
 					return [];
 				}
+				await flushPendingChange(document);
 				try {
 					const edits = await client.request('textDocument/formatting', {
 						textDocument: { uri: document.uri.toString() },
@@ -435,6 +487,7 @@ function activate(context) {
 			async provideHover(document, position) {
 				const client = await ensureLsp(document.uri, output, diagnostics);
 				if (!client) return null;
+				await flushPendingChange(document);
 				try {
 					const res = await client.request('textDocument/hover', {
 						textDocument: { uri: document.uri.toString() },
@@ -452,6 +505,7 @@ function activate(context) {
 			async provideDefinition(document, position) {
 				const client = await ensureLsp(document.uri, output, diagnostics);
 				if (!client) return null;
+				await flushPendingChange(document);
 				try {
 					const res = await client.request('textDocument/definition', {
 						textDocument: { uri: document.uri.toString() },
@@ -471,6 +525,7 @@ function activate(context) {
 			async provideReferences(document, position, ctx) {
 				const client = await ensureLsp(document.uri, output, diagnostics);
 				if (!client) return [];
+				await flushPendingChange(document);
 				try {
 					const res = await client.request('textDocument/references', {
 						textDocument: { uri: document.uri.toString() },
@@ -490,6 +545,7 @@ function activate(context) {
 			async provideRenameEdits(document, position, newName) {
 				const client = await ensureLsp(document.uri, output, diagnostics);
 				if (!client) return null;
+				await flushPendingChange(document);
 				const res = await client.request('textDocument/rename', {
 					textDocument: { uri: document.uri.toString() },
 					position: toPosition(position),
@@ -507,6 +563,7 @@ function activate(context) {
 			prepareRename: async (document, position) => {
 				const client = await ensureLsp(document.uri, output, diagnostics);
 				if (!client) return null;
+				await flushPendingChange(document);
 				try {
 					const res = await client.request('textDocument/prepareRename', {
 						textDocument: { uri: document.uri.toString() },
@@ -523,6 +580,7 @@ function activate(context) {
 			async provideDocumentSymbols(document) {
 				const client = await ensureLsp(document.uri, output, diagnostics);
 				if (!client) return [];
+				await flushPendingChange(document);
 				const toSym = (s) => {
 					const r = toRange(s.range);
 					const sel = s.selectionRange ? toRange(s.selectionRange) : r;
@@ -542,10 +600,99 @@ function activate(context) {
 				}
 			}
 		}),
+		vscode.languages.registerWorkspaceSymbolProvider({
+			async provideWorkspaceSymbols(query) {
+				const editor = vscode.window.activeTextEditor;
+				const uri = editor ? editor.document.uri : undefined;
+				const client = await ensureLsp(uri, output, diagnostics);
+				if (!client) return [];
+				await flushAllPendingChanges();
+				try {
+					const res = await client.request('workspace/symbol', { query: query || '' });
+					if (!Array.isArray(res)) return [];
+					return res
+						.filter((s) => s && s.name && s.location && s.location.uri && s.location.range)
+						.map((s) => new vscode.SymbolInformation(
+							s.name,
+							s.kind || vscode.SymbolKind.Function,
+							s.containerName || '',
+							new vscode.Location(vscode.Uri.parse(s.location.uri), toRange(s.location.range))
+						));
+				} catch (_) {
+					return [];
+				}
+			}
+		}),
+		vscode.languages.registerCodeActionsProvider(linSelector, {
+			async provideCodeActions(document, range, ctx) {
+				if (ctx && ctx.only && !vscode.CodeActionKind.QuickFix.intersects(ctx.only)) {
+					return [];
+				}
+				const client = await ensureLsp(document.uri, output, diagnostics);
+				if (!client) return [];
+				await flushPendingChange(document);
+				try {
+					const params = {
+						textDocument: { uri: document.uri.toString() },
+						range: {
+							start: toPosition(range.start),
+							end: toPosition(range.end)
+						},
+						context: {
+							diagnostics: (ctx && Array.isArray(ctx.diagnostics) ? ctx.diagnostics : []).map((d) => ({
+								range: {
+									start: toPosition(d.range.start),
+									end: toPosition(d.range.end)
+								},
+								code: typeof d.code === 'object' && d.code !== null
+									? String(d.code.value)
+									: (d.code !== undefined ? String(d.code) : ''),
+								message: d.message || ''
+							}))
+						}
+					};
+					if (ctx && ctx.only && ctx.only.value) {
+						params.context.only = [ctx.only.value];
+					}
+					const res = await client.request('textDocument/codeAction', params);
+					if (!Array.isArray(res)) return [];
+					return res
+						.filter((item) => item && item.title)
+						.map((item) => {
+							const kind = item.kind
+								? new vscode.CodeActionKind(item.kind)
+								: vscode.CodeActionKind.QuickFix;
+							const action = new vscode.CodeAction(item.title, kind);
+							if (item.isPreferred) {
+								action.isPreferred = true;
+							}
+							if (item.edit && item.edit.changes) {
+								const edit = new vscode.WorkspaceEdit();
+								for (const [uri, edits] of Object.entries(item.edit.changes)) {
+									if (!Array.isArray(edits)) continue;
+									const targetUri = vscode.Uri.parse(uri);
+									for (const e of edits) {
+										if (e && e.range && e.newText !== undefined) {
+											edit.replace(targetUri, toRange(e.range), e.newText);
+										}
+									}
+								}
+								action.edit = edit;
+							}
+							return action;
+						});
+				} catch (_) {
+					return [];
+				}
+			}
+		}, {
+			providedCodeActionKinds: [vscode.CodeActionKind.QuickFix]
+		}),
 		vscode.languages.registerCompletionItemProvider(linSelector, {
 			async provideCompletionItems(document, position) {
 				const client = await ensureLsp(document.uri, output, diagnostics);
 				if (!client) return [];
+				await flushPendingChange(document);
 				try {
 					const res = await client.request('textDocument/completion', {
 						textDocument: { uri: document.uri.toString() },
