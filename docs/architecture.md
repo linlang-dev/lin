@@ -131,12 +131,12 @@ Lin 编译器现已**完全自举**并彻底移除 C17 后端，全平台统一�
 | **分支安全** | 超长条件分支松弛（防短跳位移溢出） | ✅ | ✅ | ✅ | ✅（`B` ±128MB） | —（结构化） | —（结构化） | ✅（`Bcc.W`） | ✅（`JAL`） |
 | **底层原语** | 原子操作与内存屏障（`AtomicOp`/`Fence`，x64 SeqCst `xchg` + TSO 无栅栏读） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | **底层原语** | 内联汇编（`asm {}`） | ✅ | ✅ | ✅ | ✅ | — | — | ✅ | ✅ |
-| **浮点回退** | 无 FPU 软浮点切换（`--soft-float`） | — | — | ✅（bare） | — | — | — | ✅ | ✅ |
+| **浮点回退** | 无 FPU 软浮点切换（`--soft-float`） | ✅（bare，0 XMM/AVX） | — | ✅（bare） | — | — | — | ✅ | ✅ |
 | **运行时集成** | 并发 GC（bump 快路径 / 无锁标记位 / 线程局部 `wbBuf` / StackMap V2 压缩去重 / Span Scavenge / `LIN_MEMLIMIT`）/ M:N 调度器（`Worker 0` 隔离 + Netpoll 256 批处理唤醒）/ `@ThreadLocal` | ✅ | ✅ | ✅ | ✅ | 单线程增量 Mark-Sweep GC + Span 合并 + 空闲链表 | 单线程增量 Mark-Sweep GC + Span 合并 + 空闲链表 | — | — |
 | **运行时集成** | 阻塞外部调用 GC 包装（`opt_blocking.lin` `enter/exit_blocking` 防 STW 饥饿/死锁） | ✅ | ✅ | ✅ | ✅ | — | — | — | — |
 | **零开销路径** | `@NoGc` 免 GC Safepoint / 精确栈图跳过 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | **系统与裸机** | Linux 零 libc 纯 syscall（`--no-libc`） | ✅ | ✅ | ✅ | ✅ | — | — | — | — |
-| **系统与裸机** | `@Interrupt` 中断向量 / `@PanicHandler` 异常接管 | Panic | Panic | ✅（bare 含 `@Interrupt`） | Panic | Panic | Panic | ✅ | ✅ |
+| **系统与裸机** | `@Interrupt` 中断向量 / `@PanicHandler` 异常接管 | ✅（bare 含 `@Interrupt`/`iretq` + 0 Red Zone/隐式 XMM） | ✅（bare 含 `@Interrupt`/`eret`） | ✅（bare 含 `@Interrupt`/`mret`） | ✅（bare 含 `@Interrupt`/`ertn`） | Panic | Panic | ✅ | ✅ |
 | **ABI 与产物** | 输出形态 | exe/dll/so/dylib/lib/a/efi/elf | exe/dll/so/dylib/lib/a/efi/elf | elf/so/a/efi/bin/hex | elf/so/a/efi | `.wasm` | `.mjs` | `.elf`/`.bin`/`.hex` | `.elf`/`.bin`/`.hex` |
 | **FFI 与动态链接** | `CFunc` 回调 + 外部动态库导入 / `RPATH` | ✅（Win64 与 SysV AMD64 `<=16B` 按 8B 拆传 + `CFunc.Of` 回调跳板全 4 档对称） | ✅（AAPCS64/DarwinPCS 按值结构体/HFA + `CFunc.Of` 回调跳板） | ✅ | ✅ | 宿主导入 | `globalThis`/ESM | `CFunc` | `CFunc` |
 | **确定性输出** | 零时间戳/零随机 UUID/有序布局（自举 `stage1 == stage2` 不动点基线） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |

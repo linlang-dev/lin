@@ -47,13 +47,13 @@ Tier 1 原语仅在目标声明对应 `BuildTarget.HAS_*` 能力位时启用：
 |---|---|---|
 | 线程与同步 | `HAS_THREADS` | 宿主 OS 走原生 POSIX/Win32；`*-custom` 可通过 `-P pal_threads=true` 按需启用 7 符号 Futex + TLS 槽契约（见 3.3，驱动 M:N 调度器与并发 GC，零 `PT_TLS`） |
 | 异步网络 | `HAS_NET` | 宿主 OS 走 `epoll`/`kqueue`/IOCP/`poll(2)`；`*-custom` 可通过 `-P pal_net=true` 按需启用 10 符号网络契约（见 3.4，不强依赖 `pal_threads`/`pal_fs`） |
-| 文件系统 | `HAS_FS` | 宿主 OS 走原生 POSIX/Win32；`*-custom` 可通过 `-P pal_fs=true` 按需启用 8 符号可选 Tier 1 FS PAL 契约（见下表） |
-| 进程与信号 | `HAS_PROCESS` | 宿主 OS 走原生 POSIX/Win32；`*-custom` 可通过 `-P pal_process=true` 按需启用 7 符号可选 Tier 1 Process PAL 契约（见下表，信号 API 诚实返回 `Unsupported`） |
+| 文件系统 | `HAS_FS` | 宿主 OS 走原生 POSIX/Win32；`*-custom` 可通过 `-P pal_fs=true` 按需启用 11 符号可选 Tier 1 FS PAL 契约（见下表） |
+| 进程与信号 | `HAS_PROCESS` | 宿主 OS 走原生 POSIX/Win32；`*-custom` 可通过 `-P pal_process=true` 按需启用 9 符号可选 Tier 1 Process PAL 契约（见下表，信号 API 诚实返回 `Unsupported`） |
 | CPU 特性探测 | 无（零 GC） | [`core/cpu/cpu.lin`](../core/cpu/cpu.lin) 对未知/自定义 OS 自动安全回退至 `BaselineFeatureMask()`（AArch64 为 `FEAT_ASIMD`，其他非 x86_64 架构为 `0`），绝不发出非法 OS syscall |
 
-### 3.1 `*-custom` 可选 Tier 1 文件系统 PAL 契约（8 个 C ABI 符号，按需启用）
+### 3.1 `*-custom` 可选 Tier 1 文件系统 PAL 契约（11 个 C ABI 符号，按需启用）
 
-默认情况下，`x86_64-custom` 与 `aarch64-custom` 严格保持 `BuildTarget.HAS_FS == false` 与 **10 符号 Tier 0 纯内存契约**，不引入任何文件系统符号。若自研 OS 希望解锁 `std.fs`（例如原生运行/自举 `lin` 编译器），可通过 `-P pal_fs=true`（或在 `lin.toml` 的 `[params]` 中配置 `pal_fs = "true"`）按需启用 `BuildTarget.HAS_FS == true`，并在宿主侧额外实现 [`runtime/pal/lin_pal.h`](../runtime/pal/lin_pal.h) 中声明的以下 8 个 `lin_pal_fs_*` 原语（`std/fs/fs_custom.lin` 仅绑定此 8 符号，未覆盖的 `Seek`/`Sync`/`Rename`/`ReadLink` 诚实返回 `IoErrorKind.Unsupported`，零虚假桩）：
+默认情况下，`x86_64-custom` 与 `aarch64-custom` 严格保持 `BuildTarget.HAS_FS == false` 与 **10 符号 Tier 0 纯内存契约**，不引入任何文件系统符号。若自研 OS 希望解锁 `std.fs`（例如原生运行/自举 `lin` 编译器），可通过 `-P pal_fs=true`（或在 `lin.toml` 的 `[params]` 中配置 `pal_fs = "true"`）按需启用 `BuildTarget.HAS_FS == true`，并在宿主侧额外实现 [`runtime/pal/lin_pal.h`](../runtime/pal/lin_pal.h) 中声明的以下 11 个 `lin_pal_fs_*` 原语（`std/fs/fs_custom.lin` 仅绑定此 11 符号，未覆盖的 `ReadLink` 诚实返回 `IoErrorKind.Unsupported`，零虚假桩）：
 
 | # | C ABI 符号 | C 签名与契约语义 |
 |---:|---|---|
@@ -65,12 +65,15 @@ Tier 1 原语仅在目标声明对应 `BuildTarget.HAS_*` 能力位时启用：
 | 6 | `lin_pal_fs_readdir` | `int64_t lin_pal_fs_readdir(const uint8_t* path, size_t path_len, uint8_t* buf, size_t buf_cap)` — 以 `name1\0name2\0...` 写入目录项（不含 `.`/`..`）；缓冲区不足时返回所需字节数 `> buf_cap` 由调用方扩容重试 |
 | 7 | `lin_pal_fs_mkdir` | `int32_t lin_pal_fs_mkdir(const uint8_t* path, size_t path_len)` — 创建单级目录（非递归）；已存在返回 `LIN_PAL_ERR_EXISTS` |
 | 8 | `lin_pal_fs_remove` | `int32_t lin_pal_fs_remove(const uint8_t* path, size_t path_len)` — 删除文件、符号链接或空目录 |
+| 9 | `lin_pal_fs_rename` | `int32_t lin_pal_fs_rename(const uint8_t* from, size_t from_len, const uint8_t* to, size_t to_len)` — 原子重命名/替换路径（支持编译器 `.lmod`/`.rtir` 与产物原子提交）；成功返回 `0` |
+| 10 | `lin_pal_fs_seek` | `int64_t lin_pal_fs_seek(int64_t handle, int64_t offset, int32_t whence)` — 定位文件游标（`LIN_PAL_SEEK_SET=0` / `LIN_PAL_SEEK_CUR=1` / `LIN_PAL_SEEK_END=2`）；返回新绝对字节偏移或负 `LIN_PAL_ERR_*` |
+| 11 | `lin_pal_fs_sync` | `int32_t lin_pal_fs_sync(int64_t handle)` — 将文件数据与元数据刷新落盘（`fsync`）；成功返回 `0` |
 
-错误码与模式常量均在 `runtime/pal/lin_pal.h` 定义（`LIN_PAL_FS_READ/WRITE/CREATE/TRUNC/APPEND`、`LIN_PAL_FS_KIND_FILE/DIR/SYMLINK/OTHER`、`LIN_PAL_ERR_NOT_FOUND`..`LIN_PAL_ERR_ADDR_IN_USE`），零 POSIX 头文件依赖。参考实现见 `runtime/pal/lin_pal_posix_stub.c`（加 `-DLIN_PAL_ENABLE_FS` 编译即可启用全部 8 个符号）。
+错误码与模式常量均在 `runtime/pal/lin_pal.h` 定义（`LIN_PAL_FS_READ/WRITE/CREATE/TRUNC/APPEND`、`LIN_PAL_SEEK_SET/CUR/END`、`LIN_PAL_FS_KIND_FILE/DIR/SYMLINK/OTHER`、`LIN_PAL_ERR_NOT_FOUND`..`LIN_PAL_ERR_ADDR_IN_USE`），零 POSIX 头文件依赖。参考实现见 `runtime/pal/lin_pal_posix_stub.c`（加 `-DLIN_PAL_ENABLE_FS` 编译即可启用全部 11 个符号）。
 
-### 3.2 `*-custom` 可选 Tier 1 进程 PAL 契约（7 个 C ABI 符号，按需启用）
+### 3.2 `*-custom` 可选 Tier 1 进程 PAL 契约（9 个 C ABI 符号，按需启用）
 
-默认情况下，`x86_64-custom` 与 `aarch64-custom` 严格保持 `BuildTarget.HAS_PROCESS == false` 与 **10 符号 Tier 0 纯内存契约**，不引入任何进程符号。通过 `-P pal_process=true`（或在 `lin.toml` 的 `[params]` 中配置 `pal_process = "true"`）可按需点亮 `BuildTarget.HAS_PROCESS == true`，由 `std/os/os_custom.lin` 与 `std/process/process_custom.lin` 仅绑定以下 7 个 `lin_pal_proc_*` 原语（子进程管道仅在同时开启 `-P pal_fs=true` 时复用 `lin_pal_fs_{read,write,close}`；`SetEnv`/`UnsetEnv`/`Executable`/信号 API 诚实返回 `IoErrorKind.Unsupported`）：
+默认情况下，`x86_64-custom` 与 `aarch64-custom` 严格保持 `BuildTarget.HAS_PROCESS == false` 与 **10 符号 Tier 0 纯内存契约**，不引入任何进程符号。通过 `-P pal_process=true`（或在 `lin.toml` 的 `[params]` 中配置 `pal_process = "true"`）可按需点亮 `BuildTarget.HAS_PROCESS == true`，由 `std/os/os_custom.lin` 与 `std/process/process_custom.lin` 仅绑定以下 9 个 `lin_pal_proc_*` 原语（子进程管道仅在同时开启 `-P pal_fs=true` 时复用 `lin_pal_fs_{read,write,close}`；`Executable` 与信号 API 诚实返回 `IoErrorKind.Unsupported`）：
 
 | # | C ABI 符号 | C 签名与契约语义 |
 |---:|---|---|
@@ -78,9 +81,11 @@ Tier 1 原语仅在目标声明对应 `BuildTarget.HAS_*` 能力位时启用：
 | 2 | `lin_pal_proc_env` | `int64_t lin_pal_proc_env(const uint8_t* key, size_t key_len, uint8_t* dst, size_t cap)` — `key != NULL` 查单项（未设置返 `LIN_PAL_ERR_NOT_FOUND`），`key == NULL` 枚举 `KEY=VAL\0...` |
 | 3 | `lin_pal_proc_getcwd` | `int64_t lin_pal_proc_getcwd(uint8_t* dst, size_t cap)` — 写入当前工作目录 UTF-8 字节（无末尾 NUL）；不足返回所需长度 `> cap` |
 | 4 | `lin_pal_proc_chdir` | `int32_t lin_pal_proc_chdir(const uint8_t* path, size_t path_len)` — 切换当前工作目录；成功返回 `0` |
-| 5 | `lin_pal_proc_spawn` | `int64_t lin_pal_proc_spawn(const uint8_t* nul_argv, size_t argv_bytes, const uint8_t* cwd, size_t cwd_len, uint32_t stdio_flags, int64_t* out_pipes3)` — 启动子进程，返回非负句柄或负错误码 |
+| 5 | `lin_pal_proc_spawn` | `int64_t lin_pal_proc_spawn(const uint8_t* nul_argv, size_t argv_bytes, const uint8_t* cwd, size_t cwd_len, const uint8_t* nul_env, size_t env_bytes, uint32_t stdio_flags, int64_t* out_pipes3)` — 启动子进程，返回非负句柄或负错误码；`nul_env == NULL` 继承父进程环境，非 `NULL` 时按 `KEY=VAL\0...` 精确设定子进程环境（`env_bytes == 0` 表示空环境） |
 | 6 | `lin_pal_proc_wait` | `int32_t lin_pal_proc_wait(int64_t handle, int32_t nonblock, int32_t* out_exit_code)` — 阻塞/非阻塞等待退出；已退出返 `0` 并释放句柄，运行中返 `LIN_PAL_ERR_WOULD_BLOCK` |
 | 7 | `lin_pal_proc_kill` | `int32_t lin_pal_proc_kill(int64_t handle)` — 强制终止子进程；成功返回 `0` |
+| 8 | `lin_pal_proc_setenv` | `int32_t lin_pal_proc_setenv(const uint8_t* key, size_t key_len, const uint8_t* val, size_t val_len)` — 设置当前进程环境变量（`val == NULL` 时删除 `key`）；成功返回 `0` |
+| 9 | `lin_pal_proc_read_stdin` | `int64_t lin_pal_proc_read_stdin(uint8_t* dst, size_t cap)` — 从标准输入读取最多 `cap` 字节；返回已读字节数（EOF 为 `0`）或负 `LIN_PAL_ERR_*` |
 
 参考实现见 `runtime/pal/lin_pal_posix_stub.c`（加 `-DLIN_PAL_ENABLE_PROCESS` 编译启用，可与 `-DLIN_PAL_ENABLE_FS` 独立或组合启用）。
 
@@ -117,16 +122,16 @@ Tier 1 原语仅在目标声明对应 `BuildTarget.HAS_*` 能力位时启用：
 | 9 | `lin_pal_net_close` | `int32_t lin_pal_net_close(int64_t sock)` — 关闭套接字句柄 |
 | 10 | `lin_pal_net_poll` | `int32_t lin_pal_net_poll(lin_pal_poll_item* items, size_t count, int64_t timeout_ns)` — 批量就绪轮询（`<0` 无限、`0` 立即、`>0` 超时 ns） |
 
-### 3.5 `*-custom` 外部 C ABI PAL 全表汇总（全满配 **42 符号**）
+### 3.5 `*-custom` 外部 C ABI PAL 全表汇总（全满配 **47 符号**）
 
 | 域 | Opt-in 开关 | 宏门控（`lin_pal_posix_stub.c`） | 符号数 |
 |---|---|---|---:|
 | **Tier 0（必选核心 + 2 可选）** | 默认常开 | 无 | **10** |
-| **Tier 1 FS** | `-P pal_fs=true` | `-DLIN_PAL_ENABLE_FS` | **8** |
-| **Tier 1 PROCESS** | `-P pal_process=true` | `-DLIN_PAL_ENABLE_PROCESS` | **7** |
+| **Tier 1 FS** | `-P pal_fs=true` | `-DLIN_PAL_ENABLE_FS` | **11** |
+| **Tier 1 PROCESS** | `-P pal_process=true` | `-DLIN_PAL_ENABLE_PROCESS` | **9** |
 | **Tier 1 THREADS** | `-P pal_threads=true` | `-DLIN_PAL_ENABLE_THREADS` | **7** |
 | **Tier 1 NET** | `-P pal_net=true` | `-DLIN_PAL_ENABLE_NET` | **10** |
-| **合计（全满配）** | 4 域按需正交组合 | 可任意独立或全开 | **42** |
+| **合计（全满配）** | 4 域按需正交组合 | 可任意独立或全开 | **47** |
 
 ---
 
@@ -217,7 +222,7 @@ lin check --target wasm32-none core/cpu compiler/target runtime/pal
 
 ## 5. 自研 / 非 POSIX OS 接入示例（静态库 + `lin_pal.h`）
 
-自研操作系统通常不具备完整 POSIX/glibc 与标准动态链接器。推荐集成形态为**静态库（`--static` `.a`）+ 外部 C 实现 10 个 Tier 0 `lin_pal_*` 符号**（`--target x86_64-custom` / `aarch64-custom` 默认内置单线程 GC 与非 `PT_TLS` 降级，免改编译器）；4 个 Tier 1 域（`pal_fs` / `pal_process` / `pal_threads` / `pal_net`）均可按需独立或组合开启（全满配 42 符号）：
+自研操作系统通常不具备完整 POSIX/glibc 与标准动态链接器。推荐集成形态为**静态库（`--static` `.a`）+ 外部 C 实现 10 个 Tier 0 `lin_pal_*` 符号**（`--target x86_64-custom` / `aarch64-custom` 默认内置单线程 GC 与非 `PT_TLS` 降级，免改编译器）；4 个 Tier 1 域（`pal_fs` / `pal_process` / `pal_threads` / `pal_net`）均可按需独立或组合开启（全满配 47 符号）：
 
 ```sh
 # 1a. Tier 0 纯内存静态库（默认：严格 <=10 个 lin_pal_* 符号）
@@ -231,7 +236,7 @@ lin build --target x86_64-custom --static -P pal_process=true proc_app/ -o libpr
 lin build --target x86_64-custom --static -P pal_threads=true th_app/ -o libth_app.a
 lin build --target x86_64-custom --static -P pal_net=true net_app/ -o libnet_app.a
 
-# 1c. 满配 4 域全开（严格 <=42 个 lin_pal_* 符号，0 PT_TLS）
+# 1c. 满配 4 域全开（严格 <=47 个 lin_pal_* 符号，0 PT_TLS）
 lin build --target x86_64-custom --static -P pal_fs=true -P pal_process=true -P pal_threads=true -P pal_net=true full_app/ -o libfull_app.a
 cc -std=c11 -Wall -Wextra -Werror -DLIN_PAL_ENABLE_FS -DLIN_PAL_ENABLE_PROCESS -DLIN_PAL_ENABLE_THREADS -DLIN_PAL_ENABLE_NET -Iruntime/pal os_entry.c runtime/pal/lin_pal_posix_stub.c libfull_app.a -lpthread -o my_os_full_app
 ```
@@ -246,3 +251,37 @@ cc -std=c11 -Wall -Wextra -Werror -DLIN_PAL_ENABLE_THREADS -c runtime/pal/lin_pa
 cc -std=c11 -Wall -Wextra -Werror -DLIN_PAL_ENABLE_NET -c runtime/pal/lin_pal_posix_stub.c -o /tmp/lin_pal_tier1_net.o
 cc -std=c11 -Wall -Wextra -Werror -DLIN_PAL_ENABLE_FS -DLIN_PAL_ENABLE_PROCESS -DLIN_PAL_ENABLE_THREADS -DLIN_PAL_ENABLE_NET -c runtime/pal/lin_pal_posix_stub.c -o /tmp/lin_pal_all4.o
 ```
+
+---
+
+## 6. `x86_64-custom --static` `.a` (`ET_REL`) 静态加载与重定位契约
+
+自研 OS 的静态链接器或内核/用户态加载器在链接 `lin build --target x86_64-custom --static` 产出的 `.a` 文件时，可依赖以下经测试锁定的稳定二进制契约（实现见 [`compiler/backend/linker/linker_static.lin`](../compiler/backend/linker/linker_static.lin)）：
+
+- **归档与 ELF64 对象头**：
+  - 标准 **GNU `ar`** 归档（魔数 `!<arch>\n`、`/\n` 全局符号表 + 单个确定性 ELF64 目标成员，无时间戳/随机 UUID）。
+  - 成员为 `ELFCLASS64` / `ELFDATA2LSB` / **`ET_REL`**（`e_type = 1`）/ **`EM_X86_64`**（`e_machine = 62`），`e_phoff = 0`、`e_entry = 0`，严格 **0 `PT_TLS`** 且 **不含 `.tdata` / `.tbss` 节**（`@ThreadLocal` 通过全局静态槽或 `lin_pal_tls_{get,set}` 承载）。
+- **固定 11 节布局**：
+
+| 序号 | 节名 | 类型 / 标志 | 对齐 | 说明 |
+|---:|---|---|---:|---|
+| 0 | *(NULL)* | `SHT_NULL` | 0 | 标准空节头 |
+| 1 | `.text` | `SHT_PROGBITS` (`AX`) | 32 | 代码段（段内函数调用/跳转已预打 PC 相对补丁） |
+| 2 | `.rodata` | `SHT_PROGBITS` (`A`) | 8 | 只读常量与字符串字面量 |
+| 3 | `.data` | `SHT_PROGBITS` (`WA`) | 8 | 可写全局、元数据及外部符号间接指针槽 `__imp_<sym>` |
+| 4 | `.symtab` | `SHT_SYMTAB` | 8 | 符号表（`entsize = 24`；`[0]` undef、`[1..3]` 节符号、随后导出函数与 `SHN_UNDEF` 外部 PAL 符号） |
+| 5 | `.strtab` | `SHT_STRTAB` | 1 | 符号名字符串表 |
+| 6 | `.shstrtab` | `SHT_STRTAB` | 1 | 节名字符串表（`e_shstrndx = 6`） |
+| 7 | `.rela.text` | `SHT_RELA` | 8 | `.text` 重定位表（`entsize = 24`） |
+| 8 | `.rela.rodata` | `SHT_RELA` | 8 | `.rodata` 重定位表（默认 0 字节，PIE 安全） |
+| 9 | `.rela.data` | `SHT_RELA` | 8 | `.data` 重定位表（含所有 `__imp_<sym>` 槽绑定） |
+| 10 | `.note.GNU-stack` | `SHT_PROGBITS`（flags `0`） | 1 | 标记不可执行栈（NX） |
+
+- **导出入口与生命周期时序**：
+  - `void lin_rt_init(void)`：幂等初始化运行时、GC 与用户全局/TLS 初始值；
+  - `void lin_rt_shutdown(void)`：收尾并释放 GC/运行时资源；
+  - `int64_t lin_main(void)`（程序定义了 `Main()` 时导出）：C 可调用入口包装（建立栈底哨兵 `RBP = 0` 供精确 GC 栈扫描；若宿主未提前调用 `lin_rt_init`，`lin_main` 自动成对执行 `lin_rt_init` / `lin_rt_shutdown`）；
+  - 用户 `@Export` 函数按 `STB_GLOBAL`（`@Weak` 为 `STB_WEAK`）导出。
+- **外部符号导入与重定位白名单（0 硬编码绝对地址）**：
+  - 所有外部 PAL 符号（`SHN_UNDEF`）统一在 `.data` 生成 8 字节 `__imp_<sym>` 槽，并在 `.rela.data` 以 `R_X86_64_64` 指向对应 `SHN_UNDEF` 符号，`.text` 通过 RIP 相对寻址间接调用。
+  - 全对象所有 `.rela.*` 条目严格落在 **2 种重定位白名单** 内：**`R_X86_64_64` (`1`)** 与 **`R_X86_64_PC32` (`2`)**，**0 硬编码绝对虚拟地址**、**0 TLS / GOT / PLT 专用重定位**，可直接被 `ld.lld`、GNU `ld` 或自研极简 ELF64 静态链接器无痛加载。

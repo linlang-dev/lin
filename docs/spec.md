@@ -806,7 +806,12 @@ SelectArm  = "_" Block
 - 内嵌汇编使用独立硬关键字语法 `asm [(items...)] { ... }`：`{ ... }` 为花括号平衡原始文本，换行或 `;` 分隔，支持 `//` 注释，默认 `volatile`，须在 `unsafe` 内（`SEM040`），满足 `@NoGc`，跨平台 `@When` 分支中的非目标架构语法不触发词法错误。括号内支持逗号分隔的操作数（输入 `x`、读写 `var x`、输出 `out x`，须为整数/`Bool`/`Char`/指针/`CFunc` 类型，读写与输出须为 `var` 可变绑定 `SEM016`，在模板中以 `${x}` 占位符绑定至物理寄存器）、clobber 字符串（`"memory"`、`"cc"` 与架构寄存器名）以及选项 `.Pure`（不可与 `"memory"` 组合 `SEM044`）与 `.NoReturn`（发散表达式，可满足 `@NoReturn` 函数）。按受控指令表直接发射原生机器码（含屏障/系统指令、x86_64/ARM64/RV64/LA64 常用寄存器、移位、计时与访存指令及 `.byte`/`.hword`/`.word` 原始编码；MCU 裸机后端 `riscv32-none`/`riscv64-none`/`thumbv7em-none` 当前支持无寄存器操作数的指令与原始编码；不支持的汇编文本或操作数在编译期报 `BE002`）。
 - `SizeOf[T]()`、`AlignOf[T]()`、`OffsetOf[T]("field") -> I64` 与 `TypeId[T]() -> U64` 为安全、`@NoGc` 的编译期布局与类型标识原语（`TypeName[T]() -> String` 返回类型名称字符串）。
 - `core.mem.VolatileRead` / `core.mem.VolatileWrite` 提供易失访存原语（须在 `unsafe` 内调用）。
-- `@Align(N)`（`N` 为正 2 的幂，`SEM065`）控制 `struct` 与全局变量对齐；`@Section(".name")`（须以 `.` 开头，`SEM065`）控制段放置；`@Used` 禁止 DCE 裁剪未直接引用的函数/方法/全局变量；`@Packed` 取消 `struct` 字段间 padding 并将默认对齐设为 1（对其未对齐字段取址后通过常规裸指针直接解引用属于 UB，须改用 `core.mem.ReadUnaligned`/`WriteUnaligned`）；`@Union` 声明无标签联合体 `struct`（所有字段偏移为 0、禁止包含 GC 指针或零字段 `SEM042`、字面量最多初始化 1 个字段、不支持 `==`/`!=`、读取字段须在 `unsafe` 内 `SEM040`，写入字段安全）；`@Interrupt("vector")`（`vector` 为 `String`，如 `@Interrupt("SysTick")`、`@Interrupt("IRQ0")`）声明无参无返回且隐含 `@NoGc` 的中断处理函数（`SEM066`）。
+- `@Align(N)`（`N` 为正 2 的幂，`SEM065`）控制 `struct` 与全局变量对齐；`@Section(".name")`（须以 `.` 开头，`SEM065`）控制段放置；`@Used` 禁止 DCE 裁剪未直接引用的函数/方法/全局变量；`@Packed` 取消 `struct` 字段间 padding 并将默认对齐设为 1（对其未对齐字段取址后通过常规裸指针直接解引用属于 UB，须改用 `core.mem.ReadUnaligned`/`WriteUnaligned`）；`@Union` 声明无标签联合体 `struct`（所有字段偏移为 0、禁止包含 GC 指针或零字段 `SEM042`、字面量最多初始化 1 个字段、不支持 `==`/`!=`、读取字段须在 `unsafe` 内 `SEM040`，写入字段安全）；`@Interrupt("vector")`（`vector` 为 `String`，非法向量名报 `BE006`）声明隐含 `@NoGc` 的裸机中断处理函数（`SEM066`），覆盖全部 6 个裸机架构：
+  - 全架构支持自由函数签名 `() -> Unit`；`x86_64`（`x86_64-none` / `x86_64-uefi`）额外允许 `(frame: *U64) -> Unit` 与 `(frame: *U64, errCode: U64) -> Unit`；
+  - `x86_64`：无错误码向量（`""`/`"default"`/`"irq"`/`"DE"`/`"DB"`/`"NMI"`/`"BP"`/`"OF"`/`"BR"`/`"UD"`/`"NM"`/`"MF"`/`"XM"`/`"XF"`/`"VE"` 及非错误码编号 `"0"`..`"255"`）保存全部 15 个 GPR（`RAX..R15`）、执行 `cld` 并强对齐 16B 栈后以 `iretq` 返回；有错误码向量（`"error_code"`/`"DF"`/`"TS"`/`"NP"`/`"SS"`/`"GP"`/`"PF"`/`"AC"`/`"CP"`/`"SX"` 及 `"8"`/`"10"`/`"11"`/`"12"`/`"13"`/`"14"`/`"17"`/`"21"`/`"29"`）恢复 GPR 后自动 `add rsp, 8` 再 `iretq`；强制禁用隐式 SSE/AVX（未开 `--soft-float` 时体内显式浮点/SIMD 报 `BE008`）；
+  - `aarch64`（`""`/`"default"`/`"sync"`/`"irq"`/`"fiq"`/`"serror"`）：保存调用者保存 GPR（纯整数 ISR 零 FP/NEON 指令，安全兼容 `CPACR_EL1.FPEN=0`），以 `eret` 返回；
+  - `loongarch64`（`""`/`"default"`/`"irq"`/`"exception"`）：保存全部调用者保存 GPR（纯整数 ISR 零 FP/LSX 指令，安全兼容 `EUEN.FPE=0`），以 `ertn` 返回；
+  - `riscv64` / `riscv32`（`mret` / `sret`）与 `thumbv7em`（Cortex-M 硬件异常压栈与向量表，如 `@Interrupt("SysTick")`、`@Interrupt("IRQ0")`）。
 - `core.mem`（零导入叶子模块）提供 `Copy`/`Move`/`Set`/`Zero`/`Equal`（基于 8 字节 `U64` 字循环）、`CheckedAlignUp`/`IsPowerOfTwo`，以及 `unsafe` 底层原语：`Uninit[T]()`（跳过栈槽清零，禁止含 GC 指针的类型 `SEM041`，读取未写字节属 UB）、`BitCast[To, From](val)`（编译期校验 `To` 与 `From` 等宽 `SEM010`）、`ReadUnaligned[T](ptr)` 与 `WriteUnaligned[T](ptr, val)`（按字节读写，适用于未对齐地址或 `@Packed` 字段）。
 - `core.hint.Unreachable()` 须在 `unsafe` 内调用（`SEM040`），语义上视为发散表达式（可满足 `@NoReturn` 与分支收敛），降级为 `IrTerm.Unreachable`；实际执行到 `Unreachable()` 属于 UB。
 
@@ -817,6 +822,7 @@ SelectArm  = "_" Block
   - 可用值类型 `?T` 和 `T ! E`、静态泛型、`match`、`try`、`defer`、定长数组、切片及满足约束的 `core` 函数。`@NoGc` 不排除显式非托管分配。需要额外检查分配、阻塞或不安全调用时，见第 11.6 节。
 - **无运行时构建**。`bare = true`、`--bare`、`@file:Bare` 或裸机目标（`*-none` 非 `wasm32`/`js`、`*-uefi`）禁用 GC 与调度器，函数按 `@NoGc` 检查。`bare` 模式（`BuildTarget.IS_BARE == true` 或 `@file:Bare`）在编译期禁止导入 `std` / `std.*`（直接报 `SEM065`，应改用 `core.*`），依赖宿主运行时的内建操作（例如 `Println`）同样报 `SEM065`。双模库可通过 `@file:When(!BuildTarget.IS_BARE)` 隔离托管实现；条件编译后仍参与构建的代码须满足当前目标约束，未隔离的 GC 操作或 `import std.*` 仍然报错。
 - 以目标的能力位判定运行时可用性。`wasm32-none` 和 `js-none` 的默认构建有托管运行时（`BuildTarget.IS_BARE == false`），允许正常导入 `std.*`，不应仅凭名称后缀推断 `bare`（显式传 `--bare` 时同样进入 `bare` 模式并禁止 `import std.*`）。无运行时固件和 UEFI 入口见第 12.1 节。
+- **`x86_64` 裸机内核安全与 `--soft-float`**：`x86_64-none` 与 `x86_64-uefi` 默认严格禁止 Red Zone（`[rsp - disp]`）访问、关闭 Windows 风格的 `>= 1536` 字节栈探针循环，并在内存拷贝/清零路径中禁用隐式 SSE/AVX（改用纯 GPR 循环），使纯整数内核在未开启 FPU/SSE（`CR0.TS=1`）时零 `#NM`/`#UD` 风险；启用 `--soft-float` 后（与 `riscv64-none` / `riscv32-none` / `thumbv7em-none` 一致），标量 `F32`/`F64` 传参、返回、算术、比较、取负与转换全程经 GPR 走软件 IEEE-754 实现且发射 0 条 XMM/YMM/VEX/EVEX 指令（不支持的硬件 SIMD/浮点原语报 `BE008`）。
 
 ---
 
@@ -861,7 +867,7 @@ AttrArg  = [ ident ":" ] Expr .
 | `@Export(symbol: String = "", abi: String = "")` | `Func`, `Method`, `GlobalVar` | 否 | 导出 C ABI 符号，可选 `"c"` / `"win64"` / `"sysv64"` 调用约定（`SEM060` / `SEM044` / `SEM065`） |
 | `@Extern(symbol: String = "", lib: String = "", abi: String = "", blocking: Bool = false)` | `Func`, `Method`, `GlobalVar` | 否 | 声明外部 C 符号、链接库、可选调用约定与可选阻塞标记（`blocking: true` 仅限默认 C ABI、≤6 参数的非变参函数/方法），隐含 `@NoGc` 与调用点 `unsafe` |
 | `@ThreadLocal` | `GlobalVar` | 否 | 仅限模块顶层 `unsafe var`（`SEM046`） |
-| `@Interrupt(vector: String = "")` | `Func` | 否 | 裸机中断处理函数（`() -> Unit`），隐含 `@NoGc`（`SEM066`） |
+| `@Interrupt(vector: String = "")` | `Func` | 否 | 6 架构裸机中断处理函数（全架构 `() -> Unit`，`x86_64` 另允许 `(frame: *U64) -> Unit` / `(frame: *U64, errCode: U64) -> Unit`），隐含 `@NoGc`（`SEM066` / `BE006`） |
 | `@Naked` | `Func`, `Method` | 否 | 裸函数（隐含 `@NoGc` 与 `@Unsafe`、零序言/尾声/隐式 `ret`、仅允许单 `asm { ... }` 块 `SEM066`，可组合 `@Section`） |
 | `@Align(bytes: I64)` | `Struct`, `GlobalVar` | 否 | 显式对齐字节数（正 2 的幂，`SEM065`） |
 | `@Section(name: String)` | `Func`, `GlobalVar` | 否 | 指定输出段名（须以 `.` 开头，`SEM065`） |
@@ -1313,7 +1319,7 @@ SeqRest       = "..." [ ident | "_" ] .
 | `BE005` | 缺少入口函数 `Main()` |
 | `BE006` | 非法 `@Interrupt` 中断向量名 |
 | `BE007` | 裸机 Flash 或 RAM 容量溢出 |
-| `BE008` | `--soft-float` 模式下出现浮点字面量或运算 |
+| `BE008` | `--soft-float` 模式下不支持的硬件浮点/SIMD 运算，或未启用 `--soft-float` 时在 `x86_64` `@Interrupt` 内使用显式浮点/SIMD |
 | `BE009` | 不支持的原生目标平台或缺少对应发射器/链接器 |
 | `BE010` | 热更新（`--hot-update`）补丁 ABI 不兼容（基线类型布局、函数签名或全局变量变更） |
 
