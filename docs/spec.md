@@ -1382,13 +1382,13 @@ SeqRest       = "..." [ ident | "_" ] .
 
 - 每份文件以 `spec module .` 或 `spec module path.to.module` 开头。源目录内的旁路文件属于所在目录模块。显式路径必须与其相符。无清单的单文件模式要求 `spec module .`。
 - 在包内，工具扫描源码入口和独立的契约目录。`[spec].entry` 默认为 `specs`。独立目录中的模块路径相对于包源码入口。`.` 表示按目录位置映射的模块。不要在路径前重复包名。
-- 同一模块的契约合并后检查。可写 `import`、`struct`、`enum`、`trait`、函数或方法签名，另有 `policy`、`invariant`、`gen` 和 `machine`。同一目标的重复契约或相互冲突的策略报告 `SPEC001`。
+- 同一模块的契约合并后检查。可写 `import`、`struct`、`enum`、`trait`、`helper fun`、函数或方法签名，另有 `policy`、`invariant`、`gen` 和 `machine`。同一目标的重复契约或相互冲突的策略报告 `SPEC001`。
 
 ### 附录 C.2：静态检查与策略
 
 `lin spec check --spec-only` 在实现尚不存在时检查契约语法和内部一致性。`lin spec check` 再与实现核对声明、参数类型、可变性和返回类型等信息，并进行 L1 静态策略检查。结构不匹配、实现缺失或违反策略会阻止相关模块进入下一层验证。
 
-`policy` 可写在模块或函数契约中。`forbid` 和 `allow` 后用逗号列出策略项。内建能力为 `unsafe`、`alloc`、`blocking`、`fs`、`net`、`process`、`threads` 和 `gc`。`call("std.time.*")` 与 `import("std.http")` 分别针对调用和导入。包可在 `[spec.policies]` 中声明能力组，例如下面的 `pure` 可以用于 `policy { forbid pure }`。
+`policy` 可写在模块或函数契约中。`forbid` 和 `allow` 后用逗号列出策略项。内建能力为 `unsafe`、`alloc`、`blocking`、`fs`、`net`、`process`、`threads` 和 `gc`。`call("std.time.*")` 与 `import("std.http")` 分别针对调用和导入。`read("glob")` 与 `write("glob")` 针对用户声明的全局变量的读写帧条件，沿调用图传递分析并在遇到不透明间接或动态调用时保守告警；`allow` 按通配符匹配豁免具体全局名（例如模块级 `forbid write("*")` 配合函数级 `allow write("gCounter")`）。包可在 `[spec.policies]` 中声明能力组，例如下面的 `pure` 可以用于 `policy { forbid pure }`。
 
 ```toml
 [spec]
@@ -1431,7 +1431,9 @@ pub fun Percent(x: I64) -> I64 {
 ```
 
 - `domain` 中的 `x in a..b`、`x in a..=b` 或 `x in [a, b]` 指定生成值的范围或候选列表。`requires` 定义输入前提，`ensures(y)` 使用结果名 `y` 描述返回后的约束。显式样例违反输入前提时，验证失败，不能通过过滤忽略。
-- `examples` 的一项可写成 `(args) => expected`、`(args) => expected where predicate` 或 `(args) => let pattern where predicate`。对方法可调用准备好的接收者，检查修改后的 `self`。相同的样例准备值可以用于独立的验证。
+- `examples` 的一项可写成 `(args) => expected`、`(args) => expected where predicate` 或 `(args) => is pattern [where predicate]`（其中 `where` 可省略，取代旧的 `=> let` 写法）。对方法可调用准备好的接收者，检查修改后的 `self`。相同的样例准备值可以用于独立的验证。
+- 谓词表达式支持有界量词与蕴含：`forall(lo..hi, i => pred)`、`forall(lo..=hi, i => pred)`、`forall(xs, x => pred)`、`forall(xs, (i, x) => pred)`、`exists(...)` 及 `implies(a, b)`。
+- 顶层 `helper fun Name[T](params) -> Ret { ... }` 定义仅供 `.lins` 契约复用的旁路纯辅助函数；不能标注 `pub`/`internal`，不参与实现签名核对，也不进入生产产物。
 - `old(expr)` 仅可在 `ensures` 中使用，参数必须可安全快照。需要比较对象状态时优先选取具体标量，如 `old(self.balance)`。指针、托管引用或动态对象本身不能充当快照。
 - `invariant Wallet { self.balance >= 0 }` 约束类型的有效状态。`gen Order(seed) => ...` 为用户类型提供生成表达式。泛型函数可用 `instantiate [I64], [String]` 列出验证实例。
 
@@ -1455,6 +1457,8 @@ machine DoorFlow for Door {
 ```
 
 `init` 给出实例，`state(self)` 将对象映射到状态，`initial` 指定起点，`terminal` 指定终态。每项动作给出允许的源状态和预期目标状态。未覆盖需要到达的非初始状态会导致 `SPEC006`。
+
+可选的 `verify { explore: bounded; maxDepth: 8; deadlockFree: true }` 块启用有界 BFS 状态空间穷举与死锁检测（默认 `explore: random`）：当 `deadlockFree: true` 且存在非终态没有可用迁移时报告 `SPEC007`。
 
 ### 附录 C.5：验证、重放与契约锁
 

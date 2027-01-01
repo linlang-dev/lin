@@ -1382,13 +1382,13 @@ These diagnostics come from the respective tools. In `lin lint`, `correctness` c
 
 - Start each file with `spec module .` or `spec module path.to.module`. A sidecar in a source directory belongs to that directory’s module. Its explicit path must agree. Single-file mode without a manifest requires `spec module .`.
 - Within a package the tool scans the source entry and a separate contracts directory. `[spec].entry` defaults to `specs`. In the separate tree, module paths are relative to the package source entry, with `.` selecting the directory mapping. Do not prepend the package name.
-- Contracts for one module are merged before checking. Declarations include imports, structs, enums, traits and function or method signatures, along with `policy`, `invariant`, `gen` and `machine`. Duplicate contracts for a target and conflicting policies produce `SPEC001`.
+- Contracts for one module are merged before checking. Declarations include imports, structs, enums, traits, `helper fun`, and function or method signatures, along with `policy`, `invariant`, `gen` and `machine`. Duplicate contracts for a target and conflicting policies produce `SPEC001`.
 
 ### Appendix C.2 Static checking and policies
 
 `lin spec check --spec-only` validates syntax and internal consistency before an implementation exists. `lin spec check` also compares declarations, parameter types, mutability and result types with the implementation and performs L1 policy analysis. A missing implementation, a structural mismatch or a policy violation prevents the affected module from proceeding to the next level.
 
-A `policy` block can occur at module or function level. Follow `forbid` or `allow` with comma-separated policy items. Built-in capabilities are `unsafe`, `alloc`, `blocking`, `fs`, `net`, `process`, `threads` and `gc`. Use `call("std.time.*")` for calls and `import("std.http")` for imports. Group capabilities under `[spec.policies]`, for instance to enable `policy { forbid pure }` with this manifest fragment.
+A `policy` block can occur at module or function level. Follow `forbid` or `allow` with comma-separated policy items. Built-in capabilities are `unsafe`, `alloc`, `blocking`, `fs`, `net`, `process`, `threads` and `gc`. Use `call("std.time.*")` for calls and `import("std.http")` for imports. Use `read("glob")` and `write("glob")` for user-declared global read/write frame rules; accesses are tracked transitively across the call graph (with conservative violations for opaque indirect or dynamic calls), and `allow` exemptions match concrete global names by glob (for example, module-level `forbid write("*")` paired with function-level `allow write("gCounter")`). Group capabilities under `[spec.policies]`, for instance to enable `policy { forbid pure }` with this manifest fragment.
 
 ```toml
 [spec]
@@ -1431,7 +1431,9 @@ pub fun Percent(x: I64) -> I64 {
 ```
 
 - In `domain`, use `x in a..b`, `x in a..=b` or `x in [a, b]` for a generated range or a list of candidates. `requires` gives input preconditions. `ensures(y)` names the result `y` and constrains the state after the call. Explicit examples violating a precondition fail verification instead of being filtered out.
-- An `examples` item can take the form `(args) => expected`, `(args) => expected where predicate` or `(args) => let pattern where predicate`. Method examples can call a prepared receiver and inspect the modified `self`. Prepared values can be used for independent cases.
+- An `examples` item can take the form `(args) => expected`, `(args) => expected where predicate` or `(args) => is pattern [where predicate]` (with `where` optional, replacing the legacy `=> let` form). Method examples can call a prepared receiver and inspect the modified `self`. Prepared values can be used for independent cases.
+- Predicate expressions support bounded quantifiers and implication: `forall(lo..hi, i => pred)`, `forall(lo..=hi, i => pred)`, `forall(xs, x => pred)`, `forall(xs, (i, x) => pred)`, `exists(...)` and `implies(a, b)`.
+- Top-level `helper fun Name[T](params) -> Ret { ... }` defines a contract-local pure helper reusable inside `.lins` predicates and examples; it forbids `pub`/`internal`, is excluded from signature alignment against the implementation, and emits zero bytes into production artifacts.
 - `old(expr)` is confined to `ensures` and needs a snapshot-safe expression. Prefer scalar projections such as `old(self.balance)` for comparisons across a call. A pointer, managed reference or dynamic object cannot itself serve as a snapshot.
 - `invariant Wallet { self.balance >= 0 }` constrains valid states of a type. `gen Order(seed) => ...` supplies a generator expression for a user type. A generic function can list verification instances with `instantiate [I64], [String]`.
 
@@ -1455,6 +1457,8 @@ machine DoorFlow for Door {
 ```
 
 `init` constructs an instance, `state(self)` projects its state, `initial` gives the starting state and `terminal` specifies a final state. Actions name the allowed source and expected destination. Failure to reach a required non-initial state produces `SPEC006`.
+
+An optional `verify { explore: bounded; maxDepth: 8; deadlockFree: true }` block enables bounded BFS state-space exploration and deadlock checking (default `explore: random`): when `deadlockFree: true` and a non-terminal state has no enabled transition, verification fails with `SPEC007`.
 
 ### Appendix C.5 Verification, replay and locking
 
