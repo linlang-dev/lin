@@ -1,0 +1,867 @@
+//! Pure typed SMT-LIB2 (`QF_BV` / `QF_ABV`) AST, hash-consed term pool,
+//! SMT-LIB2 emitter, and external solver output parser (`z3` / `cvc5`).
+//!
+//! Strictly 100% pure: zero host I/O so `compiler` compiles for `wasm32-none`.
+
+import std.strings
+
+// ============================================================================
+// Status, Outcome & Prepared Problem Contracts
+// ============================================================================
+
+pub enum SmtStatus {
+	Sat
+	Unsat
+	Unknown
+}
+
+pub struct SmtVerifyOutcome {
+	pub contract: String
+	pub file: String
+	pub line: I64
+	pub status: String // "proved" | "failed" | "inconclusive" | "fallback"
+	pub code: String // "" or "SPEC009"
+	pub message: String = ""
+	pub hasCounterexample: Bool = false
+	pub ceArgs: List[String] = []
+	pub ceActual: String = ""
+	pub ceViolated: String = ""
+}
+
+pub enum SmtSort {
+	Bool
+	BV(I64)
+	Array(I64, I64) // (addrBits, elemBits)
+}
+
+pub enum SmtTerm {
+	BoolLit(Bool)
+	BvLit(U64, I64) // (maskedValue, width)
+	Var(String, SmtSort)
+	Not(I64)
+	And(I64, I64)
+	Or(I64, I64)
+	Implies(I64, I64)
+	Ite(I64, I64, I64)
+	Eq(I64, I64)
+	BvOp(String, I64, I64)
+	BvUnary(String, I64)
+	BvExt(Bool, I64, I64) // (isSigned, extraBits, sub)
+	BvExtract(I64, I64, I64) // (hi, lo, sub)
+	Select(I64, I64)
+	Store(I64, I64, I64)
+}
+
+pub struct SmtTrackedVar {
+	pub name: String
+	pub label: String
+	pub sort: SmtSort
+	pub isSigned: Bool
+	pub isParam: Bool
+	pub isRet: Bool
+	pub linType: String
+}
+
+pub struct SmtProblem {
+	pub nodes: List[SmtTerm] = []
+	pub sorts: List[SmtSort] = []
+	pub intern: Map[String, I64] = [:]
+	pub declNames: List[String] = []
+	pub declSorts: List[SmtSort] = []
+	pub declSet: Set[String] = []
+	pub assertions: List[I64] = []
+	pub tracked: List[SmtTrackedVar] = []
+	pub hasResult: Bool = false
+	pub resultVar: String = ""
+	pub resultSort: SmtSort = SmtSort.Bool
+	pub resultIsSigned: Bool = false
+	pub resultLinType: String = ""
+	pub violatedDesc: String = ""
+	pub hasTrapCond: Bool = false
+	pub trapCond: I64 = -1
+	pub hasUnwindCond: Bool = false
+	pub unwindCond: I64 = -1
+	pub hasPropCond: Bool = false
+	pub propViolationCond: I64 = -1
+	pub logic: String = "QF_BV"
+}
+
+pub struct SmtPreparedProblem {
+	pub ok: Bool
+	pub unsupportedReason: String = ""
+	pub contract: String = ""
+	pub file: String = ""
+	pub line: I64 = 0
+	pub smtLib2: String = ""
+	pub problem: ^SmtProblem
+}
+
+// ============================================================================
+// Bitvector Width & Mask Helpers
+// ============================================================================
+
+pub fun SmtMask(width: I64) -> U64 {
+	if width <= 0 {
+		return 0u64
+	}
+	if width >= 64 {
+		return 0xffffffffffffffffu64
+	}
+	(1u64 << (width as U64)) - 1u64
+}
+
+pub fun SmtSignBit(width: I64) -> U64 {
+	if width <= 0 || width > 64 {
+		return 0u64
+	}
+	1u64 << ((width - 1) as U64)
+}
+
+pub fun SmtSignExtToI64(val: U64, width: I64) -> I64 {
+	let m = val & SmtMask(width)
+	if width <= 0 || width >= 64 {
+		return m as I64
+	}
+	let sb = SmtSignBit(width)
+	if (m & sb) != 0u64 {
+		(m | (0xffffffffffffffffu64 ^ SmtMask(width))) as I64
+	} else {
+		m as I64
+	}
+}
+
+pub fun SmtSortWidth(s: SmtSort) -> I64 {
+	match s {
+		.Bool => 1
+		.BV(w) => w
+		.Array(_, ew) => ew
+	}
+}
+
+pub fun SmtSortEq(a: SmtSort, b: SmtSort) -> Bool {
+	match a {
+		.Bool => match b {
+			.Bool => true
+			_ => false
+		}
+		.BV(wa) => match b {
+			.BV(wb) => wa == wb
+			_ => false
+		}
+		.Array(aa, ea) => match b {
+			.Array(ab, eb) => aa == ab && ea == eb
+			_ => false
+		}
+	}
+}
+
+pub fun SmtSortKey(s: SmtSort) -> String {
+	match s {
+		.Bool => "B"
+		.BV(w) => "V" + w.ToString()
+		.Array(a, e) => "A" + a.ToString() + "_" + e.ToString()
+	}
+}
+
+pub fun SmtSortToLib2(s: SmtSort) -> String {
+	match s {
+		.Bool => "Bool"
+		.BV(w) => "(_ BitVec " + w.ToString() + ")"
+		.Array(a, e) => "(Array (_ BitVec " + a.ToString() + ") (_ BitVec " + e.ToString() + "))"
+	}
+}
+
+pub fun SmtFormatBvHex(val: U64, width: I64) -> String {
+	let m = val & SmtMask(width)
+	let hex = "0123456789abcdef"
+	if width % 4 == 0 {
+		let digits = width / 4
+		let sb = StringBuilder.New()
+		sb.Append("#x")
+		var i = digits - 1
+		for i >= 0 {
+			let nib = ((m >> ((i * 4) as U64)) & 0xfu64) as I64
+			sb.Append(hex.Slice(nib, nib + 1))
+			i -= 1
+		}
+		return sb.Build()
+	}
+	let sb = StringBuilder.New()
+	sb.Append("#b")
+	var i = width - 1
+	for i >= 0 {
+		let bit = (m >> (i as U64)) & 1u64
+		sb.Append(if bit == 1u64 { "1" } else { "0" })
+		i -= 1
+	}
+	sb.Build()
+}
+
+pub fun SmtBvOpIsPred(op: String) -> Bool {
+	op == "bvult" || op == "bvule" || op == "bvugt" || op == "bvuge" ||
+		op == "bvslt" || op == "bvsle" || op == "bvsgt" || op == "bvsge"
+}
+
+// ============================================================================
+// Hash-Consed Problem Builder
+// ============================================================================
+
+pub fun NewSmtProblem() -> ^SmtProblem {
+	box SmtProblem{}
+}
+
+pub fun EmptySmtPrepared(reason: String, contract: String, file: String, line: I64) -> SmtPreparedProblem {
+	SmtPreparedProblem{
+		ok: false
+		unsupportedReason: reason
+		contract: contract
+		file: file
+		line: line
+		smtLib2: ""
+		problem: NewSmtProblem()
+	}
+}
+
+def SmtProblem {
+	pub fun Intern(var self, key: String, term: SmtTerm, sort: SmtSort) -> I64 {
+		if self.intern.Has(key) {
+			return self.intern.GetOr(key, 0)
+		}
+		let id = self.nodes.Len()
+		self.nodes.Push(term)
+		self.sorts.Push(sort)
+		self.intern.Set(key, id)
+		id
+	}
+
+	pub fun SortOf(self, id: I64) -> SmtSort {
+		if id < 0 || id >= self.sorts.Len() {
+			return .Bool
+		}
+		self.sorts[id]
+	}
+
+	pub fun TermOf(self, id: I64) -> SmtTerm {
+		self.nodes[id]
+	}
+
+	pub fun DeclareVar(var self, name: String, sort: SmtSort) -> I64 {
+		if !self.declSet.Has(name) {
+			self.declSet.Add(name)
+			self.declNames.Push(name)
+			self.declSorts.Push(sort)
+			match sort {
+				.Array(_, _) => {
+					self.logic = "QF_ABV"
+				}
+				_ => {}
+			}
+		}
+		self.Intern("v|" + name + "|" + SmtSortKey(sort), SmtTerm.Var(name, sort), sort)
+	}
+
+	pub fun TrackVar(var self, name: String, label: String, sort: SmtSort, isSigned: Bool, isParam: Bool, isRet: Bool, linType: String) {
+		_ = self.DeclareVar(name, sort)
+		self.tracked.Push(SmtTrackedVar{
+			name: name
+			label: label
+			sort: sort
+			isSigned: isSigned
+			isParam: isParam
+			isRet: isRet
+			linType: linType
+		})
+	}
+
+	pub fun BoolLit(var self, b: Bool) -> I64 {
+		self.Intern(if b { "bt" } else { "bf" }, SmtTerm.BoolLit(b), .Bool)
+	}
+
+	pub fun BvLit(var self, val: U64, width: I64) -> I64 {
+		let w = if width <= 0 { 1 } else if width > 64 { 64 } else { width }
+		let m = val & SmtMask(w)
+		self.Intern("bv|" + m.ToString() + "|" + w.ToString(), SmtTerm.BvLit(m, w), .BV(w))
+	}
+
+	pub fun Not(var self, a: I64) -> I64 {
+		match self.nodes[a] {
+			.BoolLit(b) => return self.BoolLit(!b)
+			.Not(sub) => return sub
+			_ => {}
+		}
+		self.Intern("n|" + a.ToString(), SmtTerm.Not(a), .Bool)
+	}
+
+	pub fun And(var self, a: I64, b: I64) -> I64 {
+		if a == b {
+			return a
+		}
+		match self.nodes[a] {
+			.BoolLit(va) => return if va { b } else { self.BoolLit(false) }
+			_ => {}
+		}
+		match self.nodes[b] {
+			.BoolLit(vb) => return if vb { a } else { self.BoolLit(false) }
+			_ => {}
+		}
+		self.Intern("a|" + a.ToString() + "|" + b.ToString(), SmtTerm.And(a, b), .Bool)
+	}
+
+	pub fun Or(var self, a: I64, b: I64) -> I64 {
+		if a == b {
+			return a
+		}
+		match self.nodes[a] {
+			.BoolLit(va) => return if va { self.BoolLit(true) } else { b }
+			_ => {}
+		}
+		match self.nodes[b] {
+			.BoolLit(vb) => return if vb { self.BoolLit(true) } else { a }
+			_ => {}
+		}
+		self.Intern("o|" + a.ToString() + "|" + b.ToString(), SmtTerm.Or(a, b), .Bool)
+	}
+
+	pub fun Implies(var self, a: I64, b: I64) -> I64 {
+		if a == b {
+			return self.BoolLit(true)
+		}
+		match self.nodes[a] {
+			.BoolLit(va) => return if va { b } else { self.BoolLit(true) }
+			_ => {}
+		}
+		match self.nodes[b] {
+			.BoolLit(vb) => return if vb { self.BoolLit(true) } else { self.Not(a) }
+			_ => {}
+		}
+		self.Intern("im|" + a.ToString() + "|" + b.ToString(), SmtTerm.Implies(a, b), .Bool)
+	}
+
+	pub fun Ite(var self, c: I64, t: I64, e: I64) -> I64 {
+		if t == e {
+			return t
+		}
+		match self.nodes[c] {
+			.BoolLit(vc) => return if vc { t } else { e }
+			_ => {}
+		}
+		let st = self.sorts[t]
+		match st {
+			.Bool => {
+				match self.nodes[t] {
+					.BoolLit(vt) => match self.nodes[e] {
+						.BoolLit(ve) => {
+							if vt && !ve {
+								return c
+							}
+							if !vt && ve {
+								return self.Not(c)
+							}
+						}
+						_ => {}
+					}
+					_ => {}
+				}
+			}
+			_ => {}
+		}
+		self.Intern("ite|" + c.ToString() + "|" + t.ToString() + "|" + e.ToString(), SmtTerm.Ite(c, t, e), st)
+	}
+
+	pub fun Eq(var self, a: I64, b: I64) -> I64 {
+		if a == b {
+			return self.BoolLit(true)
+		}
+		self.Intern("eq|" + a.ToString() + "|" + b.ToString(), SmtTerm.Eq(a, b), .Bool)
+	}
+
+	pub fun BvOp(var self, op: String, a: I64, b: I64) -> I64 {
+		let s = if SmtBvOpIsPred(op) {
+			SmtSort.Bool
+		} else {
+			self.sorts[a]
+		}
+		self.Intern("bo|" + op + "|" + a.ToString() + "|" + b.ToString(), SmtTerm.BvOp(op, a, b), s)
+	}
+
+	pub fun BvUnary(var self, op: String, a: I64) -> I64 {
+		self.Intern("bu|" + op + "|" + a.ToString(), SmtTerm.BvUnary(op, a), self.sorts[a])
+	}
+
+	pub fun BvExt(var self, isSigned: Bool, extraBits: I64, a: I64) -> I64 {
+		if extraBits <= 0 {
+			return a
+		}
+		let w = SmtSortWidth(self.sorts[a])
+		let tag = if isSigned { "sx" } else { "zx" }
+		self.Intern(tag + "|" + extraBits.ToString() + "|" + a.ToString(), SmtTerm.BvExt(isSigned, extraBits, a), .BV(w + extraBits))
+	}
+
+	pub fun BvExtract(var self, hi: I64, lo: I64, a: I64) -> I64 {
+		let w = SmtSortWidth(self.sorts[a])
+		if lo == 0 && hi == w - 1 {
+			return a
+		}
+		self.Intern("ex|" + hi.ToString() + "|" + lo.ToString() + "|" + a.ToString(), SmtTerm.BvExtract(hi, lo, a), .BV(hi - lo + 1))
+	}
+
+	pub fun Select(var self, arr: I64, idx: I64) -> I64 {
+		let ew = match self.sorts[arr] {
+			.Array(_, e) => e
+			_ => 64
+		}
+		self.logic = "QF_ABV"
+		self.Intern("sel|" + arr.ToString() + "|" + idx.ToString(), SmtTerm.Select(arr, idx), .BV(ew))
+	}
+
+	pub fun Store(var self, arr: I64, idx: I64, val: I64) -> I64 {
+		self.logic = "QF_ABV"
+		self.Intern("st|" + arr.ToString() + "|" + idx.ToString() + "|" + val.ToString(), SmtTerm.Store(arr, idx, val), self.sorts[arr])
+	}
+
+	pub fun Assert(var self, cond: I64) {
+		self.assertions.Push(cond)
+	}
+}
+
+// ============================================================================
+// SMT-LIB2 Deterministic Emitter
+// ============================================================================
+
+fun SmtEmitTermExpr(prob: ^SmtProblem, id: I64, refCounts: List[I64], bound: Map[I64, String]) -> String {
+	if bound.Has(id) {
+		return bound.GetOr(id, "")
+	}
+	match prob.nodes[id] {
+		.BoolLit(b) => if b { "true" } else { "false" }
+		.BvLit(v, w) => SmtFormatBvHex(v, w)
+		.Var(nm, _) => nm
+		.Not(a) => "(not " + SmtEmitTermExpr(prob, a, refCounts, bound) + ")"
+		.And(a, b) => "(and " + SmtEmitTermExpr(prob, a, refCounts, bound) + " " + SmtEmitTermExpr(prob, b, refCounts, bound) + ")"
+		.Or(a, b) => "(or " + SmtEmitTermExpr(prob, a, refCounts, bound) + " " + SmtEmitTermExpr(prob, b, refCounts, bound) + ")"
+		.Implies(a, b) => "(=> " + SmtEmitTermExpr(prob, a, refCounts, bound) + " " + SmtEmitTermExpr(prob, b, refCounts, bound) + ")"
+		.Ite(c, t, e) => "(ite " + SmtEmitTermExpr(prob, c, refCounts, bound) + " " + SmtEmitTermExpr(prob, t, refCounts, bound) + " " + SmtEmitTermExpr(prob, e, refCounts, bound) + ")"
+		.Eq(a, b) => "(= " + SmtEmitTermExpr(prob, a, refCounts, bound) + " " + SmtEmitTermExpr(prob, b, refCounts, bound) + ")"
+		.BvOp(op, a, b) => "(" + op + " " + SmtEmitTermExpr(prob, a, refCounts, bound) + " " + SmtEmitTermExpr(prob, b, refCounts, bound) + ")"
+		.BvUnary(op, a) => "(" + op + " " + SmtEmitTermExpr(prob, a, refCounts, bound) + ")"
+		.BvExt(isSigned, extra, a) => {
+			let kw = if isSigned { "sign_extend" } else { "zero_extend" }
+			"((_ " + kw + " " + extra.ToString() + ") " + SmtEmitTermExpr(prob, a, refCounts, bound) + ")"
+		}
+		.BvExtract(hi, lo, a) => "((_ extract " + hi.ToString() + " " + lo.ToString() + ") " + SmtEmitTermExpr(prob, a, refCounts, bound) + ")"
+		.Select(arr, idx) => "(select " + SmtEmitTermExpr(prob, arr, refCounts, bound) + " " + SmtEmitTermExpr(prob, idx, refCounts, bound) + ")"
+		.Store(arr, idx, val) => "(store " + SmtEmitTermExpr(prob, arr, refCounts, bound) + " " + SmtEmitTermExpr(prob, idx, refCounts, bound) + " " + SmtEmitTermExpr(prob, val, refCounts, bound) + ")"
+	}
+}
+
+fun SmtCountRefs(prob: ^SmtProblem, id: I64, counts: List[I64]) {
+	if id < 0 || id >= counts.Len() {
+		return
+	}
+	counts[id] = counts[id] + 1
+	if counts[id] > 1 {
+		return
+	}
+	match prob.nodes[id] {
+		.Not(a) | .BvUnary(_, a) | .BvExt(_, _, a) | .BvExtract(_, _, a) => SmtCountRefs(prob, a, counts)
+		.And(a, b) | .Or(a, b) | .Implies(a, b) | .Eq(a, b) | .BvOp(_, a, b) | .Select(a, b) => {
+			SmtCountRefs(prob, a, counts)
+			SmtCountRefs(prob, b, counts)
+		}
+		.Ite(a, b, c) | .Store(a, b, c) => {
+			SmtCountRefs(prob, a, counts)
+			SmtCountRefs(prob, b, counts)
+			SmtCountRefs(prob, c, counts)
+		}
+		_ => {}
+	}
+}
+
+/// Emits a deterministic SMT-LIB2 script (`QF_BV` or `QF_ABV`) with `let` sharing for DAG nodes.
+pub fun EmitSmtLib2(prob: ^SmtProblem) -> String {
+	let sb = StringBuilder.New()
+	sb.Append("(set-option :produce-models true)\n")
+	sb.Append("(set-logic " + prob.logic + ")\n")
+	var di: I64 = 0
+	for di < prob.declNames.Len() {
+		sb.Append("(declare-const " + prob.declNames[di] + " " + SmtSortToLib2(prob.declSorts[di]) + ")\n")
+		di += 1
+	}
+	let nNodes = prob.nodes.Len()
+	let counts: List[I64] = List[I64].WithCapacity(nNodes)
+	var i: I64 = 0
+	for i < nNodes {
+		counts.Push(0)
+		i += 1
+	}
+	for aid in prob.assertions {
+		SmtCountRefs(prob, aid, counts)
+	}
+	let bound: Map[I64, String] = [:]
+	i = 0
+	for i < nNodes {
+		if counts[i] >= 2 {
+			match prob.nodes[i] {
+				.BoolLit(_) | .BvLit(_, _) | .Var(_, _) => {}
+				_ => {
+					let defName = "_t" + i.ToString()
+					let exprStr = SmtEmitTermExpr(prob, i, counts, bound)
+					sb.Append("(define-fun " + defName + " () " + SmtSortToLib2(prob.sorts[i]) + " " + exprStr + ")\n")
+					bound.Set(i, defName)
+				}
+			}
+		}
+		i += 1
+	}
+	for aid in prob.assertions {
+		sb.Append("(assert " + SmtEmitTermExpr(prob, aid, counts, bound) + ")\n")
+	}
+	sb.Append("(check-sat)\n")
+	if prob.tracked.Len() > 0 {
+		sb.Append("(get-value (")
+		var ti: I64 = 0
+		for ti < prob.tracked.Len() {
+			if ti > 0 {
+				sb.Append(" ")
+			}
+			sb.Append(prob.tracked[ti].name)
+			ti += 1
+		}
+		sb.Append("))\n")
+	}
+	sb.Build()
+}
+
+// ============================================================================
+// SMT-LIB2 Output Parser & External Solver Outcome Interpreter
+// ============================================================================
+
+fun SmtIsSpace(b: U8) -> Bool {
+	b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+fun SmtParseAtom(s: String, startPos: I64) -> struct(String, I64) {
+	let n = s.Len()
+	var i = startPos
+	for i < n && SmtIsSpace(s.ByteAt(i)) {
+		i += 1
+	}
+	if i >= n {
+		return .("", i)
+	}
+	let begin = i
+	if s.ByteAt(i) == b'(' {
+		var depth: I64 = 0
+		for i < n {
+			let b = s.ByteAt(i)
+			if b == b'(' {
+				depth += 1
+			} else if b == b')' {
+				depth -= 1
+				if depth == 0 {
+					i += 1
+					break
+				}
+			}
+			i += 1
+		}
+		return .(s.Slice(begin, i), i)
+	}
+	for i < n && !SmtIsSpace(s.ByteAt(i)) && s.ByteAt(i) != b'(' && s.ByteAt(i) != b')' {
+		i += 1
+	}
+	.(s.Slice(begin, i), i)
+}
+
+fun SmtParseHexBv(raw: String) -> ?U64 {
+	if raw.StartsWith("#x") || raw.StartsWith("#X") {
+		var acc: U64 = 0u64
+		var i: I64 = 2
+		for i < raw.Len() {
+			let b = raw.ByteAt(i)
+			var d: U64 = 0u64
+			if b >= b'0' && b <= b'9' {
+				d = (b - b'0') as U64
+			} else if b >= b'a' && b <= b'f' {
+				d = (b - b'a') as U64 + 10u64
+			} else if b >= b'A' && b <= b'F' {
+				d = (b - b'A') as U64 + 10u64
+			} else {
+				return .None
+			}
+			acc = (acc << 4u64) | d
+			i += 1
+		}
+		return .Some(acc)
+	}
+	if raw.StartsWith("#b") || raw.StartsWith("#B") {
+		var acc: U64 = 0u64
+		var i: I64 = 2
+		for i < raw.Len() {
+			let b = raw.ByteAt(i)
+			if b == b'0' {
+				acc = acc << 1u64
+			} else if b == b'1' {
+				acc = (acc << 1u64) | 1u64
+			} else {
+				return .None
+			}
+			i += 1
+		}
+		return .Some(acc)
+	}
+	if raw.StartsWith("(_ bv") {
+		// e.g. `(_ bv42 64)`
+		var i: I64 = 5
+		var acc: U64 = 0u64
+		for i < raw.Len() && raw.ByteAt(i) >= b'0' && raw.ByteAt(i) <= b'9' {
+			acc = acc * 10u64 + ((raw.ByteAt(i) - b'0') as U64)
+			i += 1
+		}
+		return .Some(acc)
+	}
+	.None
+}
+
+/// Parses `sat`/`unsat`/`unknown` and optional `(get-value ...)` output from `z3` or `cvc5`.
+pub fun ParseSmtLib2Output(stdoutText: String) -> struct(SmtStatus, Map[String, String]) {
+	let model: Map[String, String] = [:]
+	var status = SmtStatus.Unknown
+	var foundStatus = false
+	var pos: I64 = 0
+	let n = stdoutText.Len()
+	for pos < n {
+		for pos < n && SmtIsSpace(stdoutText.ByteAt(pos)) {
+			pos += 1
+		}
+		if pos >= n {
+			break
+		}
+		let b = stdoutText.ByteAt(pos)
+		if b == b';' {
+			for pos < n && stdoutText.ByteAt(pos) != b'\n' {
+				pos += 1
+			}
+			continue
+		}
+		if !foundStatus {
+			let .(tok, np) = SmtParseAtom(stdoutText, pos)
+			pos = np
+			if tok == "sat" {
+				status = .Sat
+				foundStatus = true
+			} else if tok == "unsat" {
+				status = .Unsat
+				foundStatus = true
+			} else if tok == "unknown" {
+				status = .Unknown
+				foundStatus = true
+			}
+			continue
+		}
+		if b == b'(' {
+			let .(sexp, np) = SmtParseAtom(stdoutText, pos)
+			pos = np
+			// Parse outer list `((k v) ...)`
+			if sexp.Len() >= 2 {
+				let inner = sexp.Slice(1, sexp.Len() - 1)
+				var ip: I64 = 0
+				for ip < inner.Len() {
+					for ip < inner.Len() && SmtIsSpace(inner.ByteAt(ip)) {
+						ip += 1
+					}
+					if ip >= inner.Len() {
+						break
+					}
+					let .(pairStr, nip) = SmtParseAtom(inner, ip)
+					ip = nip
+					if pairStr.Len() >= 4 && pairStr.ByteAt(0) == b'(' && pairStr.ByteAt(pairStr.Len() - 1) == b')' {
+						let pi = pairStr.Slice(1, pairStr.Len() - 1)
+						let .(k, p1) = SmtParseAtom(pi, 0)
+						let .(v, _) = SmtParseAtom(pi, p1)
+						if k != "" && v != "" {
+							model.Set(k, v)
+						}
+					}
+				}
+			}
+		} else {
+			let .(_, np) = SmtParseAtom(stdoutText, pos)
+			pos = np
+		}
+	}
+	.(status, model)
+}
+
+pub fun FormatSmtModelVal(raw: String, sort: SmtSort, isSigned: Bool) -> String {
+	match sort {
+		.Bool => raw
+		.BV(w) => {
+			match SmtParseHexBv(raw) {
+				.Some(u) => {
+					let m = u & SmtMask(w)
+					if isSigned {
+						SmtSignExtToI64(m, w).ToString()
+					} else {
+						m.ToString()
+					}
+				}
+				.None => raw
+			}
+		}
+		.Array(_, _) => raw
+	}
+}
+
+pub fun SmtBuildOutcomeFromStatus(
+	prep: SmtPreparedProblem,
+	mode: String,
+	status: SmtStatus,
+	model: Map[String, String],
+	solverName: String,
+	detailMsg: String,
+) -> SmtVerifyOutcome {
+	match status {
+		.Unsat => SmtVerifyOutcome{
+			contract: prep.contract
+			file: prep.file
+			line: prep.line
+			status: "proved"
+			code: ""
+			message: "proved by " + solverName + " SMT solver"
+		}
+		.Sat => {
+			let ceArgs: List[String] = []
+			var ceActual = ""
+			for tv in prep.problem.tracked {
+				if model.Has(tv.name) {
+					let formatted = FormatSmtModelVal(model.GetOr(tv.name, ""), tv.sort, tv.isSigned)
+					if tv.isParam {
+						ceArgs.Push(tv.label + "=" + formatted)
+					} else if tv.isRet {
+						ceActual = formatted
+					}
+				}
+			}
+			let viol = if prep.problem.violatedDesc != "" {
+				prep.problem.violatedDesc
+			} else {
+				"postcondition or safety property violated"
+			}
+			SmtVerifyOutcome{
+				contract: prep.contract
+				file: prep.file
+				line: prep.line
+				status: "failed"
+				code: "SPEC009"
+				message: "counterexample found by " + solverName + " SMT solver"
+				hasCounterexample: true
+				ceArgs: ceArgs
+				ceActual: ceActual
+				ceViolated: viol
+			}
+		}
+		.Unknown => {
+			let msg = if detailMsg != "" {
+				detailMsg
+			} else {
+				solverName + " returned unknown"
+			}
+			if mode == "prove" {
+				SmtVerifyOutcome{
+					contract: prep.contract
+					file: prep.file
+					line: prep.line
+					status: "inconclusive"
+					code: "SPEC009"
+					message: msg
+				}
+			} else {
+				SmtVerifyOutcome{
+					contract: prep.contract
+					file: prep.file
+					line: prep.line
+					status: "fallback"
+					code: ""
+					message: msg
+				}
+			}
+		}
+	}
+}
+
+pub fun InterpretExternalSolverOutput(
+	prep: SmtPreparedProblem,
+	mode: String,
+	solverName: String,
+	stdoutText: String,
+	stderrText: String,
+	timedOut: Bool,
+	spawnErr: String,
+) -> SmtVerifyOutcome {
+	if !prep.ok {
+		if mode == "prove" {
+			return SmtVerifyOutcome{
+				contract: prep.contract
+				file: prep.file
+				line: prep.line
+				status: "failed"
+				code: "SPEC009"
+				message: "L3 BMC unsupported (mode: prove): " + prep.unsupportedReason
+			}
+		}
+		return SmtVerifyOutcome{
+			contract: prep.contract
+			file: prep.file
+			line: prep.line
+			status: "fallback"
+			code: ""
+			message: "L3 fallback to L2: " + prep.unsupportedReason
+		}
+	}
+	if spawnErr != "" {
+		let msg = "failed to run solver '" + solverName + "': " + spawnErr
+		if mode == "prove" {
+			return SmtVerifyOutcome{
+				contract: prep.contract
+				file: prep.file
+				line: prep.line
+				status: "failed"
+				code: "SPEC009"
+				message: msg
+			}
+		}
+		return SmtVerifyOutcome{
+			contract: prep.contract
+			file: prep.file
+			line: prep.line
+			status: "fallback"
+			code: ""
+			message: msg
+		}
+	}
+	if timedOut {
+		let msg = "solver '" + solverName + "' timed out"
+		if mode == "prove" {
+			return SmtVerifyOutcome{
+				contract: prep.contract
+				file: prep.file
+				line: prep.line
+				status: "inconclusive"
+				code: "SPEC009"
+				message: msg
+			}
+		}
+		return SmtVerifyOutcome{
+			contract: prep.contract
+			file: prep.file
+			line: prep.line
+			status: "fallback"
+			code: ""
+			message: msg
+		}
+	}
+	let .(st, model) = ParseSmtLib2Output(stdoutText)
+	let detail = if stderrText.Trim() != "" { stderrText.Trim() } else { "" }
+	SmtBuildOutcomeFromStatus(prep, mode, st, model, solverName, detail)
+}

@@ -1,0 +1,476 @@
+//! Fast deterministic pure-Lin CDCL SAT solver:
+//! 2-watched literals, unit propagation, 1-UIP conflict analysis + clause learning,
+//! non-chronological backjumping, VSIDS with binary max-heap, phase saving, and Luby restarts.
+//!
+//! Strictly 100% pure (zero host I/O).
+
+// Literal encoding for 0-based variable index `v`:
+//   pos(v) = v * 2
+//   neg(v) = v * 2 + 1
+
+pub fun SatPos(v: I64) -> I64 {
+	v * 2
+}
+
+pub fun SatNeg(v: I64) -> I64 {
+	v * 2 + 1
+}
+
+pub fun SatLitVar(l: I64) -> I64 {
+	l / 2
+}
+
+pub fun SatLitNeg(l: I64) -> Bool {
+	(l & 1) == 1
+}
+
+pub fun SatLitNot(l: I64) -> I64 {
+	l ^ 1
+}
+
+fun SatLuby(x: I64) -> I64 {
+	var size: I64 = 1
+	var seq: I64 = 0
+	for size < x + 1 {
+		seq += 1
+		size = 2 * size + 1
+	}
+	var cx = x
+	for size - 1 != cx {
+		size = (size - 1) / 2
+		seq -= 1
+		cx = cx % size
+	}
+	var res: I64 = 1
+	var i: I64 = 0
+	for i < seq {
+		res *= 2
+		i += 1
+	}
+	res
+}
+
+pub struct CdclSolver {
+	pub nVars: I64 = 0
+	pub vals: List[I64] = [] // 0 = undef, 1 = true, -1 = false
+	pub level: List[I64] = []
+	pub reason: List[I64] = [] // -1 = decision/unit
+	pub savedPhase: List[Bool] = []
+	pub seen: List[Bool] = []
+	pub activity: List[F64] = []
+	pub varInc: F64 = 1.0
+	pub varDecay: F64 = 0.95
+	pub heap: List[I64] = []
+	pub heapPos: List[I64] = []
+	pub trail: List[I64] = []
+	pub trailLim: List[I64] = []
+	pub qHead: I64 = 0
+	pub clauses: List[List[I64]] = []
+	pub watches: List[List[I64]] = []
+	pub ok: Bool = true
+	pub conflicts: I64 = 0
+}
+
+pub fun NewCdclSolver() -> ^CdclSolver {
+	box CdclSolver{}
+}
+
+def CdclSolver {
+	pub fun NewVar(var self) -> I64 {
+		let v = self.nVars
+		self.nVars += 1
+		self.vals.Push(0)
+		self.level.Push(0)
+		self.reason.Push(-1)
+		self.savedPhase.Push(false)
+		self.seen.Push(false)
+		self.activity.Push(0.0)
+		self.heapPos.Push(-1)
+		self.watches.Push([]) // pos watch
+		self.watches.Push([]) // neg watch
+		self.HeapInsert(v)
+		v
+	}
+
+	fun DecisionLevel(self) -> I64 {
+		self.trailLim.Len()
+	}
+
+	fun LitVal(self, lit: I64) -> I64 {
+		let v = SatLitVar(lit)
+		let vv = self.vals[v]
+		if vv == 0 {
+			return 0
+		}
+		if SatLitNeg(lit) { -vv } else { vv }
+	}
+
+	fun HeapLt(self, a: I64, b: I64) -> Bool {
+		self.activity[a] > self.activity[b]
+	}
+
+	fun HeapSwap(var self, i: I64, j: I64) {
+		let vi = self.heap[i]
+		let vj = self.heap[j]
+		self.heap[i] = vj
+		self.heap[j] = vi
+		self.heapPos[vj] = i
+		self.heapPos[vi] = j
+	}
+
+	fun HeapSiftUp(var self, startIdx: I64) {
+		var i = startIdx
+		for i > 0 {
+			let p = (i - 1) / 2
+			if self.HeapLt(self.heap[i], self.heap[p]) {
+				self.HeapSwap(i, p)
+				i = p
+			} else {
+				break
+			}
+		}
+	}
+
+	fun HeapSiftDown(var self, startIdx: I64) {
+		var i = startIdx
+		let n = self.heap.Len()
+		for {
+			let l = 2 * i + 1
+			if l >= n {
+				break
+			}
+			let r = l + 1
+			let best = if r < n && self.HeapLt(self.heap[r], self.heap[l]) { r } else { l }
+			if self.HeapLt(self.heap[best], self.heap[i]) {
+				self.HeapSwap(i, best)
+				i = best
+			} else {
+				break
+			}
+		}
+	}
+
+	fun HeapInsert(var self, v: I64) {
+		if self.heapPos[v] >= 0 {
+			return
+		}
+		let idx = self.heap.Len()
+		self.heap.Push(v)
+		self.heapPos[v] = idx
+		self.HeapSiftUp(idx)
+	}
+
+	fun HeapPop(var self) -> I64 {
+		let top = self.heap[0]
+		self.heapPos[top] = -1
+		let lastIdx = self.heap.Len() - 1
+		let last = self.heap[lastIdx]
+		_ = self.heap.Pop()
+		if lastIdx > 0 {
+			self.heap[0] = last
+			self.heapPos[last] = 0
+			self.HeapSiftDown(0)
+		}
+		top
+	}
+
+	fun BumpVarActivity(var self, v: I64) {
+		self.activity[v] = self.activity[v] + self.varInc
+		if self.activity[v] > 1e100 {
+			var i: I64 = 0
+			for i < self.nVars {
+				self.activity[i] = self.activity[i] * 1e-100
+				i += 1
+			}
+			self.varInc = self.varInc * 1e-100
+		}
+		let hp = self.heapPos[v]
+		if hp >= 0 {
+			self.HeapSiftUp(hp)
+		}
+	}
+
+	fun DecayVarActivity(var self) {
+		self.varInc = self.varInc / self.varDecay
+	}
+
+	fun Enqueue(var self, lit: I64, reasonCid: I64) -> Bool {
+		let cur = self.LitVal(lit)
+		if cur == 1 {
+			return true
+		}
+		if cur == -1 {
+			return false
+		}
+		let v = SatLitVar(lit)
+		self.vals[v] = if SatLitNeg(lit) { -1 } else { 1 }
+		self.level[v] = self.DecisionLevel()
+		self.reason[v] = reasonCid
+		self.trail.Push(lit)
+		true
+	}
+
+	fun BacktrackTo(var self, targetLevel: I64) {
+		if self.DecisionLevel() <= targetLevel {
+			return
+		}
+		let lim = self.trailLim[targetLevel]
+		var i = self.trail.Len() - 1
+		for i >= lim {
+			let lit = self.trail[i]
+			let v = SatLitVar(lit)
+			self.savedPhase[v] = self.vals[v] == 1
+			self.vals[v] = 0
+			self.reason[v] = -1
+			self.HeapInsert(v)
+			_ = self.trail.Pop()
+			i -= 1
+		}
+		self.qHead = self.trail.Len()
+		for self.trailLim.Len() > targetLevel {
+			_ = self.trailLim.Pop()
+		}
+	}
+
+	pub fun AddClause(var self, rawLits: List[I64]) -> Bool {
+		if !self.ok {
+			return false
+		}
+		// Normalize: drop duplicates, detect tautologies, and satisfy level-0 true lits
+		let lits: List[I64] = []
+		for lit in rawLits {
+			let lv = self.LitVal(lit)
+			if lv == 1 && self.level[SatLitVar(lit)] == 0 {
+				return true
+			}
+			if lv == -1 && self.level[SatLitVar(lit)] == 0 {
+				continue
+			}
+			var dup = false
+			for existing in lits {
+				if existing == lit {
+					dup = true
+					break
+				}
+				if existing == SatLitNot(lit) {
+					return true
+				}
+			}
+			if !dup {
+				lits.Push(lit)
+			}
+		}
+		if lits.Len() == 0 {
+			self.ok = false
+			return false
+		}
+		if lits.Len() == 1 {
+			if !self.Enqueue(lits[0], -1) {
+				self.ok = false
+				return false
+			}
+			return true
+		}
+		let cid = self.clauses.Len()
+		self.clauses.Push(lits)
+		self.watches[SatLitNot(lits[0])].Push(cid)
+		self.watches[SatLitNot(lits[1])].Push(cid)
+		true
+	}
+
+	pub fun AddUnit(var self, a: I64) -> Bool {
+		self.AddClause([a])
+	}
+
+	pub fun AddBin(var self, a: I64, b: I64) -> Bool {
+		self.AddClause([a, b])
+	}
+
+	pub fun AddTri(var self, a: I64, b: I64, c: I64) -> Bool {
+		self.AddClause([a, b, c])
+	}
+
+	fun Propagate(var self) -> I64 {
+		for self.qHead < self.trail.Len() {
+			let p = self.trail[self.qHead]
+			self.qHead += 1
+			let ws = self.watches[p]
+			var i: I64 = 0
+			for i < ws.Len() {
+				let cid = ws[i]
+				let cl = self.clauses[cid]
+				let falseLit = SatLitNot(p)
+				if cl[0] == falseLit {
+					cl[0] = cl[1]
+					cl[1] = falseLit
+				}
+				let first = cl[0]
+				if self.LitVal(first) == 1 {
+					i += 1
+					continue
+				}
+				var moved = false
+				var k: I64 = 2
+				let clen = cl.Len()
+				for k < clen {
+					let lit = cl[k]
+					if self.LitVal(lit) != -1 {
+						cl[1] = lit
+						cl[k] = falseLit
+						self.watches[SatLitNot(lit)].Push(cid)
+						let lastIdx = ws.Len() - 1
+						ws[i] = ws[lastIdx]
+						_ = ws.Pop()
+						moved = true
+						break
+					}
+					k += 1
+				}
+				if moved {
+					continue
+				}
+				if self.LitVal(first) == -1 {
+					self.qHead = self.trail.Len()
+					return cid
+				}
+				_ = self.Enqueue(first, cid)
+				i += 1
+			}
+		}
+		-1
+	}
+
+	fun AnalyzeConflict(var self, conflictCid: I64) -> struct(List[I64], I64) {
+		let learnt: List[I64] = [0]
+		let dLevel = self.DecisionLevel()
+		var pathC: I64 = 0
+		var p: I64 = -1
+		var idx = self.trail.Len() - 1
+		var curCid = conflictCid
+		for {
+			let cl = self.clauses[curCid]
+			var startK: I64 = if p == -1 { 0 } else { 1 }
+			var k = startK
+			for k < cl.Len() {
+				let q = cl[k]
+				let v = SatLitVar(q)
+				if !self.seen[v] && self.level[v] > 0 {
+					self.seen[v] = true
+					self.BumpVarActivity(v)
+					if self.level[v] == dLevel {
+						pathC += 1
+					} else {
+						learnt.Push(q)
+					}
+				}
+				k += 1
+			}
+			for !self.seen[SatLitVar(self.trail[idx])] {
+				idx -= 1
+			}
+			p = self.trail[idx]
+			idx -= 1
+			self.seen[SatLitVar(p)] = false
+			pathC -= 1
+			if pathC == 0 {
+				learnt[0] = SatLitNot(p)
+				break
+			}
+			curCid = self.reason[SatLitVar(p)]
+		}
+		var btLevel: I64 = 0
+		if learnt.Len() > 1 {
+			var maxIdx: I64 = 1
+			btLevel = self.level[SatLitVar(learnt[1])]
+			var j: I64 = 2
+			for j < learnt.Len() {
+				let lv = self.level[SatLitVar(learnt[j])]
+				if lv > btLevel {
+					btLevel = lv
+					maxIdx = j
+				}
+				j += 1
+			}
+			let tmp = learnt[1]
+			learnt[1] = learnt[maxIdx]
+			learnt[maxIdx] = tmp
+		}
+		var cj: I64 = 1
+		for cj < learnt.Len() {
+			self.seen[SatLitVar(learnt[cj])] = false
+			cj += 1
+		}
+		.(learnt, btLevel)
+	}
+
+	fun PickBranchVar(var self) -> I64 {
+		for self.heap.Len() > 0 {
+			let v = self.HeapPop()
+			if self.vals[v] == 0 {
+				return v
+			}
+		}
+		-1
+	}
+
+	/// Solves the CNF instance within `conflictBudget` conflicts.
+	pub fun Solve(var self, conflictBudget: I64) -> SmtStatus {
+		if !self.ok {
+			return .Unsat
+		}
+		let effBudget = if conflictBudget > 0 { conflictBudget } else { 200000 }
+		var restartCount: I64 = 0
+		var nextRestart: I64 = 100 * SatLuby(0)
+		var conflictsInRun: I64 = 0
+		for {
+			let confl = self.Propagate()
+			if confl >= 0 {
+				self.conflicts += 1
+				conflictsInRun += 1
+				if self.DecisionLevel() == 0 {
+					self.ok = false
+					return .Unsat
+				}
+				if self.conflicts >= effBudget {
+					return .Unknown
+				}
+				let .(learnt, btLevel) = self.AnalyzeConflict(confl)
+				self.BacktrackTo(btLevel)
+				if learnt.Len() == 1 {
+					_ = self.Enqueue(learnt[0], -1)
+				} else {
+					let cid = self.clauses.Len()
+					self.clauses.Push(learnt)
+					self.watches[SatLitNot(learnt[0])].Push(cid)
+					self.watches[SatLitNot(learnt[1])].Push(cid)
+					_ = self.Enqueue(learnt[0], cid)
+				}
+				self.DecayVarActivity()
+				if conflictsInRun >= nextRestart {
+					restartCount += 1
+					conflictsInRun = 0
+					nextRestart = 100 * SatLuby(restartCount)
+					self.BacktrackTo(0)
+				}
+			} else {
+				let nextV = self.PickBranchVar()
+				if nextV < 0 {
+					return .Sat
+				}
+				self.trailLim.Push(self.trail.Len())
+				let lit = if self.savedPhase[nextV] { SatPos(nextV) } else { SatNeg(nextV) }
+				_ = self.Enqueue(lit, -1)
+			}
+		}
+		.Unknown
+	}
+
+	pub fun ModelVal(self, v: I64) -> Bool {
+		self.vals[v] == 1
+	}
+
+	pub fun LitModelVal(self, lit: I64) -> Bool {
+		let v = self.ModelVal(SatLitVar(lit))
+		if SatLitNeg(lit) { !v } else { v }
+	}
+}

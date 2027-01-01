@@ -1,0 +1,587 @@
+//! Word-level SMT simplifier, constant folder, power-of-2 strength reduction,
+//! `Select(Store(...))` elimination, and Ackermannization (`QF_ABV` -> `QF_BV`).
+//!
+//! Strictly 100% pure (zero host I/O).
+
+fun SmtIsPow2U64(v: U64) -> I64 {
+	if v == 0u64 || (v & (v - 1u64)) != 0u64 {
+		return -1
+	}
+	var shift: I64 = 0
+	var cur = v
+	for cur > 1u64 {
+		cur = cur >> 1u64
+		shift += 1
+	}
+	shift
+}
+
+fun SmtEvalBvBinConst(op: String, a: U64, b: U64, w: I64) -> ?struct(Bool, U64, Bool) {
+	let m = SmtMask(w)
+	let au = a & m
+	let bu = b & m
+	match op {
+		"bvadd" => .Some(.(false, (au + bu) & m, false))
+		"bvsub" => .Some(.(false, (au - bu) & m, false))
+		"bvmul" => .Some(.(false, (au * bu) & m, false))
+		"bvudiv" => .Some(.(false, if bu == 0u64 { m } else { (au / bu) & m }, false))
+		"bvurem" => .Some(.(false, if bu == 0u64 { au } else { (au % bu) & m }, false))
+		"bvsdiv" => {
+			let sa = SmtSignExtToI64(au, w)
+			let sb = SmtSignExtToI64(bu, w)
+			let res: U64 = if sb == 0 {
+				if sa < 0 { 1u64 } else { m }
+			} else if w == 64 && sa == (-9223372036854775807 - 1) && sb == -1 {
+				au
+			} else if w < 64 && sb == -1 && au == SmtSignBit(w) {
+				au
+			} else {
+				((sa / sb) as U64) & m
+			}
+			.Some(.(false, res, false))
+		}
+		"bvsrem" => {
+			let sa = SmtSignExtToI64(au, w)
+			let sb = SmtSignExtToI64(bu, w)
+			let res: U64 = if sb == 0 {
+				au
+			} else if w == 64 && sa == (-9223372036854775807 - 1) && sb == -1 {
+				0u64
+			} else if w < 64 && sb == -1 && au == SmtSignBit(w) {
+				0u64
+			} else {
+				((sa % sb) as U64) & m
+			}
+			.Some(.(false, res, false))
+		}
+		"bvand" => .Some(.(false, au & bu, false))
+		"bvor" => .Some(.(false, au | bu, false))
+		"bvxor" => .Some(.(false, au ^ bu, false))
+		"bvshl" => {
+			if bu >= (w as U64) {
+				return .Some(.(false, 0u64, false))
+			}
+			.Some(.(false, (au << bu) & m, false))
+		}
+		"bvlshr" => {
+			if bu >= (w as U64) {
+				return .Some(.(false, 0u64, false))
+			}
+			.Some(.(false, (au >> bu) & m, false))
+		}
+		"bvashr" => {
+			let sa = SmtSignExtToI64(au, w)
+			let sh = if bu >= (w as U64) { w - 1 } else { bu as I64 }
+			let res = if sh == 0 { sa } else { sa >> sh }
+			.Some(.(false, (res as U64) & m, false))
+		}
+		"bvult" => .Some(.(true, 0u64, au < bu))
+		"bvule" => .Some(.(true, 0u64, au <= bu))
+		"bvugt" => .Some(.(true, 0u64, au > bu))
+		"bvuge" => .Some(.(true, 0u64, au >= bu))
+		"bvslt" => .Some(.(true, 0u64, SmtSignExtToI64(au, w) < SmtSignExtToI64(bu, w)))
+		"bvsle" => .Some(.(true, 0u64, SmtSignExtToI64(au, w) <= SmtSignExtToI64(bu, w)))
+		"bvsgt" => .Some(.(true, 0u64, SmtSignExtToI64(au, w) > SmtSignExtToI64(bu, w)))
+		"bvsge" => .Some(.(true, 0u64, SmtSignExtToI64(au, w) >= SmtSignExtToI64(bu, w)))
+		_ => .None
+	}
+}
+
+fun SmtSimpNode(src: ^SmtProblem, dst: ^SmtProblem, id: I64, memo: List[I64]) -> I64 {
+	if memo[id] >= 0 {
+		return memo[id]
+	}
+	let res = match src.nodes[id] {
+		.BoolLit(b) => dst.BoolLit(b)
+		.BvLit(v, w) => dst.BvLit(v, w)
+		.Var(nm, s) => dst.DeclareVar(nm, s)
+		.Not(a) => dst.Not(SmtSimpNode(src, dst, a, memo))
+		.And(a, b) => {
+			let sa = SmtSimpNode(src, dst, a, memo)
+			let sb = SmtSimpNode(src, dst, b, memo)
+			if sa == sb {
+				sa
+			} else {
+				dst.And(sa, sb)
+			}
+		}
+		.Or(a, b) => {
+			let sa = SmtSimpNode(src, dst, a, memo)
+			let sb = SmtSimpNode(src, dst, b, memo)
+			if sa == sb {
+				sa
+			} else {
+				dst.Or(sa, sb)
+			}
+		}
+		.Implies(a, b) => {
+			let sa = SmtSimpNode(src, dst, a, memo)
+			let sb = SmtSimpNode(src, dst, b, memo)
+			dst.Implies(sa, sb)
+		}
+		.Ite(c, t, e) => {
+			let sc = SmtSimpNode(src, dst, c, memo)
+			match dst.nodes[sc] {
+				.BoolLit(bc) => if bc {
+					SmtSimpNode(src, dst, t, memo)
+				} else {
+					SmtSimpNode(src, dst, e, memo)
+				}
+				_ => {
+					let st = SmtSimpNode(src, dst, t, memo)
+					let se = SmtSimpNode(src, dst, e, memo)
+					dst.Ite(sc, st, se)
+				}
+			}
+		}
+		.Eq(a, b) => {
+			let sa = SmtSimpNode(src, dst, a, memo)
+			let sb = SmtSimpNode(src, dst, b, memo)
+			if sa == sb {
+				dst.BoolLit(true)
+			} else {
+				match dst.nodes[sa] {
+					.BoolLit(va) => match dst.nodes[sb] {
+						.BoolLit(vb) => dst.BoolLit(va == vb)
+						_ => if va { sb } else { dst.Not(sb) }
+					}
+					.BvLit(va, _) => match dst.nodes[sb] {
+						.BvLit(vb, _) => dst.BoolLit(va == vb)
+						_ => dst.Eq(sa, sb)
+					}
+					_ => match dst.nodes[sb] {
+						.BoolLit(vb) => if vb { sa } else { dst.Not(sa) }
+						_ => dst.Eq(sa, sb)
+					}
+				}
+			}
+		}
+		.BvUnary(op, a) => {
+			let sa = SmtSimpNode(src, dst, a, memo)
+			let w = SmtSortWidth(dst.sorts[sa])
+			let m = SmtMask(w)
+			match dst.nodes[sa] {
+				.BvLit(v, _) => {
+					if op == "bvneg" {
+						dst.BvLit((0u64 - v) & m, w)
+					} else if op == "bvnot" {
+						dst.BvLit((v ^ m) & m, w)
+					} else {
+						dst.BvUnary(op, sa)
+					}
+				}
+				.BvUnary(iop, sub) => {
+					if iop == op && (op == "bvneg" || op == "bvnot") {
+						sub
+					} else {
+						dst.BvUnary(op, sa)
+					}
+				}
+				_ => dst.BvUnary(op, sa)
+			}
+		}
+		.BvExt(isSigned, extra, a) => {
+			let sa = SmtSimpNode(src, dst, a, memo)
+			if extra <= 0 {
+				sa
+			} else {
+				match dst.nodes[sa] {
+					.BvLit(v, w) => {
+						let nv = if isSigned {
+							(SmtSignExtToI64(v, w) as U64) & SmtMask(w + extra)
+						} else {
+							v & SmtMask(w)
+						}
+						dst.BvLit(nv, w + extra)
+					}
+					_ => dst.BvExt(isSigned, extra, sa)
+				}
+			}
+		}
+		.BvExtract(hi, lo, a) => {
+			let sa = SmtSimpNode(src, dst, a, memo)
+			let w = SmtSortWidth(dst.sorts[sa])
+			if lo == 0 && hi == w - 1 {
+				sa
+			} else {
+				match dst.nodes[sa] {
+					.BvLit(v, _) => {
+						let nw = hi - lo + 1
+						dst.BvLit((v >> (lo as U64)) & SmtMask(nw), nw)
+					}
+					_ => dst.BvExtract(hi, lo, sa)
+				}
+			}
+		}
+		.BvOp(op, a, b) => {
+			let sa = SmtSimpNode(src, dst, a, memo)
+			let sb = SmtSimpNode(src, dst, b, memo)
+			let w = SmtSortWidth(dst.sorts[sa])
+			let m = SmtMask(w)
+			var isConstA = false
+			var va: U64 = 0u64
+			match dst.nodes[sa] {
+				.BvLit(v, _) => {
+					isConstA = true
+					va = v & m
+				}
+				_ => {}
+			}
+			var isConstB = false
+			var vb: U64 = 0u64
+			match dst.nodes[sb] {
+				.BvLit(v, _) => {
+					isConstB = true
+					vb = v & m
+				}
+				_ => {}
+			}
+			if isConstA && isConstB {
+				match SmtEvalBvBinConst(op, va, vb, w) {
+					.Some(.(isPred, rv, rb)) => {
+						let out = if isPred { dst.BoolLit(rb) } else { dst.BvLit(rv, w) }
+						memo[id] = out
+						return out
+					}
+					.None => {}
+				}
+			}
+			// Algebraic identities & strength reduction
+			if op == "bvand" {
+				if (isConstA && va == 0u64) || (isConstB && vb == 0u64) {
+					memo[id] = dst.BvLit(0u64, w)
+					return memo[id]
+				}
+				if isConstA && va == m {
+					memo[id] = sb
+					return sb
+				}
+				if isConstB && vb == m {
+					memo[id] = sa
+					return sa
+				}
+				if sa == sb {
+					memo[id] = sa
+					return sa
+				}
+			} else if op == "bvor" {
+				if (isConstA && va == m) || (isConstB && vb == m) {
+					memo[id] = dst.BvLit(m, w)
+					return memo[id]
+				}
+				if isConstA && va == 0u64 {
+					memo[id] = sb
+					return sb
+				}
+				if isConstB && vb == 0u64 {
+					memo[id] = sa
+					return sa
+				}
+				if sa == sb {
+					memo[id] = sa
+					return sa
+				}
+			} else if op == "bvxor" {
+				if isConstA && va == 0u64 {
+					memo[id] = sb
+					return sb
+				}
+				if isConstB && vb == 0u64 {
+					memo[id] = sa
+					return sa
+				}
+				if sa == sb {
+					memo[id] = dst.BvLit(0u64, w)
+					return memo[id]
+				}
+			} else if op == "bvadd" {
+				if isConstA && va == 0u64 {
+					memo[id] = sb
+					return sb
+				}
+				if isConstB && vb == 0u64 {
+					memo[id] = sa
+					return sa
+				}
+			} else if op == "bvsub" {
+				if isConstB && vb == 0u64 {
+					memo[id] = sa
+					return sa
+				}
+				if sa == sb {
+					memo[id] = dst.BvLit(0u64, w)
+					return memo[id]
+				}
+			} else if op == "bvmul" {
+				if (isConstA && va == 0u64) || (isConstB && vb == 0u64) {
+					memo[id] = dst.BvLit(0u64, w)
+					return memo[id]
+				}
+				if isConstA && va == 1u64 {
+					memo[id] = sb
+					return sb
+				}
+				if isConstB && vb == 1u64 {
+					memo[id] = sa
+					return sa
+				}
+				if isConstB {
+					let p2 = SmtIsPow2U64(vb)
+					if p2 >= 0 {
+						let out = dst.BvOp("bvshl", sa, dst.BvLit(p2 as U64, w))
+						memo[id] = out
+						return out
+					}
+				}
+				if isConstA {
+					let p2 = SmtIsPow2U64(va)
+					if p2 >= 0 {
+						let out = dst.BvOp("bvshl", sb, dst.BvLit(p2 as U64, w))
+						memo[id] = out
+						return out
+					}
+				}
+			} else if op == "bvudiv" && isConstB {
+				if vb == 1u64 {
+					memo[id] = sa
+					return sa
+				}
+				if vb == 0u64 {
+					memo[id] = dst.BvLit(m, w)
+					return memo[id]
+				}
+				let p2 = SmtIsPow2U64(vb)
+				if p2 >= 0 {
+					let out = dst.BvOp("bvlshr", sa, dst.BvLit(p2 as U64, w))
+					memo[id] = out
+					return out
+				}
+			} else if op == "bvurem" && isConstB {
+				if vb == 1u64 {
+					memo[id] = dst.BvLit(0u64, w)
+					return memo[id]
+				}
+				if vb == 0u64 {
+					memo[id] = sa
+					return sa
+				}
+				let p2 = SmtIsPow2U64(vb)
+				if p2 >= 0 {
+					let out = dst.BvOp("bvand", sa, dst.BvLit(vb - 1u64, w))
+					memo[id] = out
+					return out
+				}
+			} else if (op == "bvshl" || op == "bvlshr" || op == "bvashr") && isConstB && vb == 0u64 {
+				memo[id] = sa
+				return sa
+			}
+			dst.BvOp(op, sa, sb)
+		}
+		.Store(arr, idx, val) => {
+			let sa = SmtSimpNode(src, dst, arr, memo)
+			let si = SmtSimpNode(src, dst, idx, memo)
+			let sv = SmtSimpNode(src, dst, val, memo)
+			dst.Store(sa, si, sv)
+		}
+		.Select(arr, idx) => {
+			let sa = SmtSimpNode(src, dst, arr, memo)
+			let si = SmtSimpNode(src, dst, idx, memo)
+			SmtReduceSelect(dst, sa, si)
+		}
+	}
+	memo[id] = res
+	res
+}
+
+fun SmtReduceSelect(dst: ^SmtProblem, arr: I64, idx: I64) -> I64 {
+	match dst.nodes[arr] {
+		.Store(base, wIdx, wVal) => {
+			if wIdx == idx {
+				return wVal
+			}
+			match dst.nodes[wIdx] {
+				.BvLit(c1, _) => match dst.nodes[idx] {
+					.BvLit(c2, _) => {
+						if c1 != c2 {
+							return SmtReduceSelect(dst, base, idx)
+						}
+					}
+					_ => {}
+				}
+				_ => {}
+			}
+			let rest = SmtReduceSelect(dst, base, idx)
+			dst.Ite(dst.Eq(wIdx, idx), wVal, rest)
+		}
+		.Ite(c, t, e) => {
+			let st = SmtReduceSelect(dst, t, idx)
+			let se = SmtReduceSelect(dst, e, idx)
+			dst.Ite(c, st, se)
+		}
+		_ => dst.Select(arr, idx)
+	}
+}
+
+struct AckEntry {
+	pub arrId: I64
+	pub idxId: I64
+	pub varId: I64
+}
+
+fun SmtAckNode(
+	src: ^SmtProblem,
+	dst: ^SmtProblem,
+	id: I64,
+	memo: List[I64],
+	entries: List[AckEntry],
+) -> I64 {
+	if memo[id] >= 0 {
+		return memo[id]
+	}
+	let res = match src.nodes[id] {
+		.BoolLit(b) => dst.BoolLit(b)
+		.BvLit(v, w) => dst.BvLit(v, w)
+		.Var(nm, s) => dst.DeclareVar(nm, s)
+		.Not(a) => dst.Not(SmtAckNode(src, dst, a, memo, entries))
+		.And(a, b) => dst.And(SmtAckNode(src, dst, a, memo, entries), SmtAckNode(src, dst, b, memo, entries))
+		.Or(a, b) => dst.Or(SmtAckNode(src, dst, a, memo, entries), SmtAckNode(src, dst, b, memo, entries))
+		.Implies(a, b) => dst.Implies(SmtAckNode(src, dst, a, memo, entries), SmtAckNode(src, dst, b, memo, entries))
+		.Ite(c, t, e) => dst.Ite(SmtAckNode(src, dst, c, memo, entries), SmtAckNode(src, dst, t, memo, entries), SmtAckNode(src, dst, e, memo, entries))
+		.Eq(a, b) => dst.Eq(SmtAckNode(src, dst, a, memo, entries), SmtAckNode(src, dst, b, memo, entries))
+		.BvOp(op, a, b) => dst.BvOp(op, SmtAckNode(src, dst, a, memo, entries), SmtAckNode(src, dst, b, memo, entries))
+		.BvUnary(op, a) => dst.BvUnary(op, SmtAckNode(src, dst, a, memo, entries))
+		.BvExt(isS, ex, a) => dst.BvExt(isS, ex, SmtAckNode(src, dst, a, memo, entries))
+		.BvExtract(hi, lo, a) => dst.BvExtract(hi, lo, SmtAckNode(src, dst, a, memo, entries))
+		.Store(arr, idx, val) => {
+			// Residual unreduced store shouldn't normally survive; keep placeholder
+			dst.Store(
+				SmtAckNode(src, dst, arr, memo, entries),
+				SmtAckNode(src, dst, idx, memo, entries),
+				SmtAckNode(src, dst, val, memo, entries),
+			)
+		}
+		.Select(arr, idx) => {
+			let sa = SmtAckNode(src, dst, arr, memo, entries)
+			let si = SmtAckNode(src, dst, idx, memo, entries)
+			let ew = SmtSortWidth(src.sorts[id])
+			var existing: I64 = -1
+			for ent in entries {
+				if ent.arrId == sa && ent.idxId == si {
+					existing = ent.varId
+					break
+				}
+			}
+			if existing >= 0 {
+				existing
+			} else {
+				let freshName = "__ack_sel_" + entries.Len().ToString()
+				let freshId = dst.DeclareVar(freshName, .BV(ew))
+				entries.Push(AckEntry{ arrId: sa; idxId: si; varId: freshId })
+				freshId
+			}
+		}
+	}
+	memo[id] = res
+	res
+}
+
+/// Simplifies word-level terms and reduces `QF_ABV` `Select(Store(...))` to pure `QF_BV`.
+pub fun SimplifyProblem(prob: ^SmtProblem) -> ^SmtProblem {
+	let s1 = NewSmtProblem()
+	s1.tracked = prob.tracked
+	s1.hasResult = prob.hasResult
+	s1.resultVar = prob.resultVar
+	s1.resultSort = prob.resultSort
+	s1.resultIsSigned = prob.resultIsSigned
+	s1.resultLinType = prob.resultLinType
+	s1.violatedDesc = prob.violatedDesc
+	s1.hasTrapCond = prob.hasTrapCond
+	s1.hasUnwindCond = prob.hasUnwindCond
+	s1.hasPropCond = prob.hasPropCond
+	var di: I64 = 0
+	for di < prob.declNames.Len() {
+		_ = s1.DeclareVar(prob.declNames[di], prob.declSorts[di])
+		di += 1
+	}
+	let memo1: List[I64] = List[I64].WithCapacity(prob.nodes.Len())
+	var i: I64 = 0
+	for i < prob.nodes.Len() {
+		memo1.Push(-1)
+		i += 1
+	}
+	for aid in prob.assertions {
+		s1.Assert(SmtSimpNode(prob, s1, aid, memo1))
+	}
+	if prob.hasTrapCond && prob.trapCond >= 0 {
+		s1.trapCond = SmtSimpNode(prob, s1, prob.trapCond, memo1)
+	}
+	if prob.hasUnwindCond && prob.unwindCond >= 0 {
+		s1.unwindCond = SmtSimpNode(prob, s1, prob.unwindCond, memo1)
+	}
+	if prob.hasPropCond && prob.propViolationCond >= 0 {
+		s1.propViolationCond = SmtSimpNode(prob, s1, prob.propViolationCond, memo1)
+	}
+
+	// Ackermannization pass for residual symbolic `Select` nodes
+	let s2 = NewSmtProblem()
+	s2.tracked = s1.tracked
+	s2.hasResult = s1.hasResult
+	s2.resultVar = s1.resultVar
+	s2.resultSort = s1.resultSort
+	s2.resultIsSigned = s1.resultIsSigned
+	s2.resultLinType = s1.resultLinType
+	s2.violatedDesc = s1.violatedDesc
+	s2.hasTrapCond = s1.hasTrapCond
+	s2.hasUnwindCond = s1.hasUnwindCond
+	s2.hasPropCond = s1.hasPropCond
+	s2.logic = "QF_BV"
+	di = 0
+	for di < s1.declNames.Len() {
+		match s1.declSorts[di] {
+			.Array(_, _) => {
+				_ = s2.DeclareVar(s1.declNames[di], s1.declSorts[di])
+			}
+			_ => {
+				_ = s2.DeclareVar(s1.declNames[di], s1.declSorts[di])
+			}
+		}
+		di += 1
+	}
+	let memo2: List[I64] = List[I64].WithCapacity(s1.nodes.Len())
+	i = 0
+	for i < s1.nodes.Len() {
+		memo2.Push(-1)
+		i += 1
+	}
+	let entries: List[AckEntry] = []
+	for aid in s1.assertions {
+		s2.Assert(SmtAckNode(s1, s2, aid, memo2, entries))
+	}
+	if s1.hasTrapCond && s1.trapCond >= 0 {
+		s2.trapCond = SmtAckNode(s1, s2, s1.trapCond, memo2, entries)
+	}
+	if s1.hasUnwindCond && s1.unwindCond >= 0 {
+		s2.unwindCond = SmtAckNode(s1, s2, s1.unwindCond, memo2, entries)
+	}
+	if s1.hasPropCond && s1.propViolationCond >= 0 {
+		s2.propViolationCond = SmtAckNode(s1, s2, s1.propViolationCond, memo2, entries)
+	}
+	// Congruence axioms: for same array base, `i1 == i2 => sel1 == sel2`
+	var a: I64 = 0
+	for a < entries.Len() {
+		var b = a + 1
+		for b < entries.Len() {
+			if entries[a].arrId == entries[b].arrId {
+				let ax = s2.Implies(
+					s2.Eq(entries[a].idxId, entries[b].idxId),
+					s2.Eq(entries[a].varId, entries[b].varId),
+				)
+				s2.Assert(ax)
+			}
+			b += 1
+		}
+		a += 1
+	}
+	s2.logic = "QF_BV"
+	s2
+}

@@ -1,0 +1,2215 @@
+//! Typed IR + `.lins` contract -> `^SmtProblem` Bounded Model Checking (BMC) encoder.
+//!
+//! Strictly 100% pure (zero host I/O, zero reverse deps from `syntax`/`sem`/`ir`/`backend`).
+//! Only reads monomorphized `ir.IrProgram` and `sem.TypeEnv`.
+
+import std.strings
+import syntax
+import sem
+import ir
+import tools.spec
+
+// ============================================================================
+// Type / Layout Helpers
+// ============================================================================
+
+fun SmtIsUnsignedType(t: String) -> Bool {
+	match t {
+		"U8" | "U16" | "U32" | "U64" | "USize" | "Char" | "Bool" => true
+		_ => false
+	}
+}
+
+fun SmtIsSignedType(t: String) -> Bool {
+	match t {
+		"I8" | "I16" | "I32" | "I64" | "ISize" => true
+		_ => false
+	}
+}
+
+fun SmtKindWidth(k: ir.IrValKind) -> I64 {
+	match k {
+		.Bool => 1
+		.I8 | .U8 => 8
+		.I16 | .U16 => 16
+		.I32 | .U32 => 32
+		.I64 | .U64 | .Ref | .Ptr => 64
+		_ => 0
+	}
+}
+
+fun SmtKindIsSigned(k: ir.IrValKind) -> Bool {
+	match k {
+		.I8 | .I16 | .I32 | .I64 => true
+		_ => false
+	}
+}
+
+fun SmtKindIsFloat(k: ir.IrValKind) -> Bool {
+	match k {
+		.F32 | .F64 => true
+		_ => false
+	}
+}
+
+fun SmtKindToSort(k: ir.IrValKind) -> ?SmtSort {
+	match k {
+		.Bool => .Some(.Bool)
+		.I8 | .U8 => .Some(.BV(8))
+		.I16 | .U16 => .Some(.BV(16))
+		.I32 | .U32 => .Some(.BV(32))
+		.I64 | .U64 => .Some(.BV(64))
+		_ => .None
+	}
+}
+
+fun SmtFindLayout(prog: ^ir.IrProgram, rawT: String) -> ?^ir.IrTypeLayout {
+	if prog.layoutByType.Has(rawT) {
+		let lid = prog.layoutByType.GetOr(rawT, -1)
+		if lid >= 0 && lid < prog.layouts.Len() {
+			return .Some(prog.layouts[lid])
+		}
+	}
+	for lay in prog.layouts {
+		if lay.linType == rawT || lay.key == rawT {
+			return .Some(lay)
+		}
+	}
+	.None
+}
+
+fun SmtLayoutIsPureValue(prog: ^ir.IrProgram, lay: ^ir.IrTypeLayout, depth: I64) -> Bool {
+	if depth > 12 {
+		return false
+	}
+	if lay.isManagedPtr {
+		return false
+	}
+	if lay.linType == "String" || sem.IsListType(lay.linType) || sem.IsMapType(lay.linType) ||
+			sem.IsSetType(lay.linType) || sem.IsSliceType(lay.linType) ||
+			sem.IsDynType(lay.linType) || sem.IsFuncType(lay.linType) {
+		return false
+	}
+	if lay.isArray {
+		if lay.arrayLen < 0 || lay.arrayLen > 64 {
+			return false
+		}
+		match SmtFindLayout(prog, lay.elemType) {
+			.Some(el) => return SmtLayoutIsPureValue(prog, el, depth + 1)
+			.None => return false
+		}
+	}
+	if lay.isEnum {
+		if lay.nicheKind != 0 && lay.nicheKind != 2 && lay.nicheKind != 3 && lay.nicheKind != 5 {
+			return false
+		}
+		for vr in lay.variants {
+			for fl in vr.fields {
+				if SmtKindIsFloat(fl.kind) || fl.kind == .Ref || fl.kind == .Ptr {
+					return false
+				}
+				if fl.linType != "" && !SmtIsSignedType(fl.linType) && !SmtIsUnsignedType(fl.linType) && fl.linType != "Unit" {
+					match SmtFindLayout(prog, fl.linType) {
+						.Some(sub) => {
+							if !SmtLayoutIsPureValue(prog, sub, depth + 1) {
+								return false
+							}
+						}
+						.None => return false
+					}
+				}
+			}
+		}
+		return true
+	}
+	if lay.isAggregate {
+		for fl in lay.fields {
+			if SmtKindIsFloat(fl.kind) || fl.kind == .Ref || fl.kind == .Ptr {
+				return false
+			}
+			if fl.linType != "" && !SmtIsSignedType(fl.linType) && !SmtIsUnsignedType(fl.linType) && fl.linType != "Unit" {
+				match SmtFindLayout(prog, fl.linType) {
+					.Some(sub) => {
+						if !SmtLayoutIsPureValue(prog, sub, depth + 1) {
+							return false
+						}
+					}
+					.None => return false
+				}
+			}
+		}
+		return true
+	}
+	!SmtKindIsFloat(lay.kind) && lay.kind != .Ref && lay.kind != .Ptr
+}
+
+fun SmtFindIrFunc(prog: ^ir.IrProgram, fn: spec.SpecFun) -> ?^ir.IrFunc {
+	let fullKey = spec.SpecFunKey(fn.owner, fn.name)
+	for f in prog.funcs {
+		if f.isBodyLowered && f.linName == fullKey {
+			return .Some(f)
+		}
+	}
+	let expectedFree = "lin_fn_" + fn.name
+	let expectedMethod = if fn.owner != "" { "lin_m_" + fn.owner + "_" + fn.name } else { "" }
+	for f in prog.funcs {
+		if !f.isBodyLowered {
+			continue
+		}
+		if fn.owner == "" && (f.name == expectedFree || f.name == fn.name || f.name.EndsWith("_" + fn.name)) {
+			// Prefer exact match over suffix match
+			if f.name == expectedFree || f.name == fn.name {
+				return .Some(f)
+			}
+		}
+		if expectedMethod != "" && (f.name == expectedMethod || f.name.EndsWith("_" + fn.owner + "_" + fn.name)) {
+			return .Some(f)
+		}
+	}
+	for f in prog.funcs {
+		if !f.isBodyLowered {
+			continue
+		}
+		if fn.owner == "" && f.name.EndsWith("_" + fn.name) {
+			return .Some(f)
+		}
+	}
+	.None
+}
+
+fun SmtFindIrFuncBySym(prog: ^ir.IrProgram, sym: String) -> ?^ir.IrFunc {
+	if prog.funcByName.Has(sym) {
+		let fid = prog.funcByName.GetOr(sym, -1)
+		if fid >= 0 && fid < prog.funcs.Len() {
+			return .Some(prog.funcs[fid])
+		}
+	}
+	.None
+}
+
+// ============================================================================
+// Subset Gate (checks target + transitive pure CallDirect helpers)
+// ============================================================================
+
+fun SmtCheckFuncSubset(
+	prog: ^ir.IrProgram,
+	irFn: ^ir.IrFunc,
+	visiting: Set[String],
+	depth: I64,
+) -> String {
+	if depth > 8 {
+		return "call depth exceeds BMC inline limit (8)"
+	}
+	if !irFn.isBodyLowered {
+		return "function body is not lowered: " + irFn.name
+	}
+	if visiting.Has(irFn.name) {
+		return "recursive call cycle in '" + irFn.name + "' is not supported by BMC"
+	}
+	visiting.Add(irFn.name)
+
+	// Check param and return types
+	for p in irFn.params {
+		if SmtKindIsFloat(p.kind) {
+			return "float parameter '" + p.name + "' is outside L3 BV subset"
+		}
+		if p.kind == .Ref || (p.kind == .Ptr && !p.isVar) {
+			return "pointer/reference parameter '" + p.name + "' is outside L3 pure-value subset"
+		}
+		match p.kind {
+			.Aggregate(lid) => {
+				if lid >= 0 && lid < prog.layouts.Len() {
+					if !SmtLayoutIsPureValue(prog, prog.layouts[lid], 0) {
+						return "parameter '" + p.name + "' of type '" + p.linType + "' is outside L3 pure-value subset"
+					}
+				}
+			}
+			_ => {}
+		}
+	}
+	if SmtKindIsFloat(irFn.retKind) {
+		return "float return type is outside L3 BV subset"
+	}
+	if irFn.retKind == .Ref || irFn.retKind == .Ptr {
+		return "pointer/reference return type is outside L3 pure-value subset"
+	}
+	match irFn.retKind {
+		.Aggregate(lid) => {
+			if lid >= 0 && lid < prog.layouts.Len() {
+				if !SmtLayoutIsPureValue(prog, prog.layouts[lid], 0) {
+					return "return type '" + irFn.retType + "' is outside L3 pure-value subset"
+				}
+			}
+		}
+		_ => {}
+	}
+
+	for bb in irFn.blocks {
+		for inst in bb.insts {
+			match inst {
+				.ConstFloat(_, _, _) => return "floating-point constant is outside L3 BV subset"
+				.GcAlloc(_, _, _) => return "GC allocation is outside L3 pure-value subset"
+				.GcLoad(_, _, _, _, _) | .GcStore(_, _, _, _, _) => return "GC heap access is outside L3 pure-value subset"
+				.CallExtern(_, _, _, _, _, _, _, _) => return "extern call is outside L3 pure-value subset"
+				.CallIndirect(_, _, _, _, _, _) => return "indirect call is outside L3 pure-value subset"
+				.CallDyn(_, _, _, _, _, _) => return "dynamic trait call is outside L3 pure-value subset"
+				.InlineAsm(_, _, _, _) => return "inline asm is outside L3 pure-value subset"
+				.PinEnter(_) | .PinExit(_) => return "pin operation is outside L3 pure-value subset"
+				.DeferPush(_, _, _) | .DeferMark(_) | .DeferRunUntil(_) => return "defer is outside L3 pure-value subset"
+				.RecoverCall(_, _, _, _, _) => return "recover is outside L3 pure-value subset"
+				.MakeClosure(_, _, _) => return "closure allocation is outside L3 pure-value subset"
+				.MakeDynBox(_, _, _) | .DynIsType(_, _, _) | .DynDowncast(_, _, _, _, _) => return "dyn trait object is outside L3 pure-value subset"
+				.AtomicOp(_, _, _, _, _, _) => return "atomic operation is outside L3 pure-value subset"
+				.GlobalAddr(_, _) => return "global variable access is outside L3 pure-value subset"
+				.FuncAddr(_, _) => return "function pointer value is outside L3 pure-value subset"
+				.BinOp(_, _, _, _, k) | .UnaryOp(_, _, _, k) | .Cmp(_, _, _, _, k) => {
+					if SmtKindIsFloat(k) {
+						return "floating-point operation is outside L3 BV subset"
+					}
+				}
+				.CallDirect(_, sym, _, _, _) => {
+					if sym == "lin_panic" || sym == "lin_panic_str" || sym == "lin_assert_fail" {
+						// handled as Panic trap
+					} else {
+						match SmtFindIrFuncBySym(prog, sym) {
+							.Some(callee) => {
+								let subErr = SmtCheckFuncSubset(prog, callee, visiting, depth + 1)
+								if subErr != "" {
+									return subErr
+								}
+							}
+							.None => return "unresolved direct call '" + sym + "' is outside L3 pure-value subset"
+						}
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+	""
+}
+
+// ============================================================================
+// Symbolic State & Execution Engine
+// ============================================================================
+
+enum SymVal {
+	Uninit
+	Term(I64) // SMT node id (Bool or BV)
+	Ptr(I64, I64) // (slotId, byteOffset)
+	PtrDyn(I64, I64, I64, I64, I64) // (slotId, baseOffset, symIdxTerm, stride, arrayLen)
+	Agg(I64, Map[I64, I64]) // (layoutId, byteOffset -> SMT node id)
+	StrDummy
+}
+
+struct SymSlot {
+	pub layoutId: I64
+	pub size: I64
+	pub bytes: Map[I64, I64] // byteOffset -> SMT node id (scalar field at that offset)
+}
+
+struct SymState {
+	pub vregs: Map[I64, SymVal]
+	pub slots: Map[I64, SymSlot]
+	pub pathCond: I64
+}
+
+fun CloneSymSlot(s: SymSlot) -> SymSlot {
+	let nb: Map[I64, I64] = [:]
+	for k, v in s.bytes {
+		nb.Set(k, v)
+	}
+	SymSlot{ layoutId: s.layoutId; size: s.size; bytes: nb }
+}
+
+fun CloneSymState(st: SymState) -> SymState {
+	let nv: Map[I64, SymVal] = [:]
+	for k, v in st.vregs {
+		nv.Set(k, v)
+	}
+	let ns: Map[I64, SymSlot] = [:]
+	for k, v in st.slots {
+		ns.Set(k, CloneSymSlot(v))
+	}
+	SymState{ vregs: nv; slots: ns; pathCond: st.pathCond }
+}
+
+fun SmtZeroForSort(prob: ^SmtProblem, s: SmtSort) -> I64 {
+	match s {
+		.Bool => prob.BoolLit(false)
+		.BV(w) => prob.BvLit(0u64, w)
+		_ => prob.BvLit(0u64, 64)
+	}
+}
+
+fun SmtMergeTerm(prob: ^SmtProblem, condA: I64, a: I64, b: I64) -> I64 {
+	if a == b {
+		return a
+	}
+	let sa = prob.SortOf(a)
+	let sb = prob.SortOf(b)
+	if SmtSortEq(sa, sb) {
+		return prob.Ite(condA, a, b)
+	}
+	// Union payload slot (e.g. Result[U64, PageError] offset 8 has BV(64) on .Ok and BV(32) on .Err):
+	// zero-extend the narrower bitvector to max width before merging; readers extract their field width.
+	match sa {
+		.BV(wa) => match sb {
+			.BV(wb) => {
+				let mw = if wa > wb { wa } else { wb }
+				let ea = if wa < mw { prob.BvExt(false, mw - wa, a) } else { a }
+				let eb = if wb < mw { prob.BvExt(false, mw - wb, b) } else { b }
+				return prob.Ite(condA, ea, eb)
+			}
+			.Bool => {
+				let eb = prob.Ite(b, prob.BvLit(1u64, wa), prob.BvLit(0u64, wa))
+				return prob.Ite(condA, a, eb)
+			}
+			_ => {}
+		}
+		.Bool => match sb {
+			.BV(wb) => {
+				let ea = prob.Ite(a, prob.BvLit(1u64, wb), prob.BvLit(0u64, wb))
+				return prob.Ite(condA, ea, b)
+			}
+			_ => {}
+		}
+		_ => {}
+	}
+	a
+}
+
+fun SmtMergeSymVal(prob: ^SmtProblem, condA: I64, a: SymVal, b: SymVal) -> struct(SymVal, String) {
+	match a {
+		.Term(ta) => match b {
+			.Term(tb) => .(.Term(SmtMergeTerm(prob, condA, ta, tb)), "")
+			.Uninit => .(a, "")
+			_ => .(.Uninit, "unsupported scalar/non-scalar merge across branches")
+		}
+		.Ptr(sa, oa) => match b {
+			.Ptr(sb, ob) => {
+				if sa == sb && oa == ob {
+					.(a, "")
+				} else {
+					.(.Uninit, "unsupported conflicting pointer merge across branches")
+				}
+			}
+			.Uninit => .(a, "")
+			_ => .(.Uninit, "unsupported pointer/non-pointer merge across branches")
+		}
+		.PtrDyn(sa, oa, ia, sta, la) => match b {
+			.PtrDyn(sb, ob, ib, stb, lb) => {
+				if sa == sb && oa == ob && sta == stb && la == lb {
+					.(.PtrDyn(sa, oa, SmtMergeTerm(prob, condA, ia, ib), sta, la), "")
+				} else {
+					.(.Uninit, "unsupported conflicting dynamic pointer merge across branches")
+				}
+			}
+			.Uninit => .(a, "")
+			_ => .(.Uninit, "unsupported dynamic pointer/non-pointer merge across branches")
+		}
+		.Agg(lid, fa) => match b {
+			.Agg(lb, fb) => {
+				if lid != lb {
+					return .(.Uninit, "unsupported conflicting aggregate layout merge across branches")
+				}
+				let merged: Map[I64, I64] = [:]
+				for k, va in fa {
+					if fb.Has(k) {
+						merged.Set(k, SmtMergeTerm(prob, condA, va, fb.GetOr(k, va)))
+					} else {
+						let z = SmtZeroForSort(prob, prob.SortOf(va))
+						merged.Set(k, SmtMergeTerm(prob, condA, va, z))
+					}
+				}
+				for k, vb in fb {
+					if !merged.Has(k) {
+						let z = SmtZeroForSort(prob, prob.SortOf(vb))
+						merged.Set(k, SmtMergeTerm(prob, condA, z, vb))
+					}
+				}
+				.(.Agg(lid, merged), "")
+			}
+			.Uninit => .(a, "")
+			_ => .(.Uninit, "unsupported aggregate/non-aggregate merge across branches")
+		}
+		.StrDummy => match b {
+			.StrDummy | .Uninit => .(.StrDummy, "")
+			_ => .(.Uninit, "unsupported string sentinel merge across branches")
+		}
+		.Uninit => .(b, "")
+	}
+}
+
+fun MergeSymStates(prob: ^SmtProblem, a: SymState, b: SymState) -> struct(SymState, String) {
+	let condA = a.pathCond
+	let newPath = prob.Or(a.pathCond, b.pathCond)
+	let nv: Map[I64, SymVal] = [:]
+	for k, va in a.vregs {
+		if b.vregs.Has(k) {
+			let .(mv, merr) = SmtMergeSymVal(prob, condA, va, b.vregs.GetOr(k, va))
+			if merr != "" {
+				return .(a, merr)
+			}
+			nv.Set(k, mv)
+		} else {
+			nv.Set(k, va)
+		}
+	}
+	for k, vb in b.vregs {
+		if !nv.Has(k) {
+			nv.Set(k, vb)
+		}
+	}
+	let ns: Map[I64, SymSlot] = [:]
+	for sid, sa in a.slots {
+		if b.slots.Has(sid) {
+			let sb = b.slots.GetOr(sid, sa)
+			let mb: Map[I64, I64] = [:]
+			for off, va in sa.bytes {
+				if sb.bytes.Has(off) {
+					mb.Set(off, SmtMergeTerm(prob, condA, va, sb.bytes.GetOr(off, va)))
+				} else {
+					let z = SmtZeroForSort(prob, prob.SortOf(va))
+					mb.Set(off, SmtMergeTerm(prob, condA, va, z))
+				}
+			}
+			for off, vb in sb.bytes {
+				if !mb.Has(off) {
+					let z = SmtZeroForSort(prob, prob.SortOf(vb))
+					mb.Set(off, SmtMergeTerm(prob, condA, z, vb))
+				}
+			}
+			ns.Set(sid, SymSlot{ layoutId: sa.layoutId; size: sa.size; bytes: mb })
+		} else {
+			ns.Set(sid, CloneSymSlot(sa))
+		}
+	}
+	for sid, sb in b.slots {
+		if !ns.Has(sid) {
+			ns.Set(sid, CloneSymSlot(sb))
+		}
+	}
+	.(SymState{ vregs: nv; slots: ns; pathCond: newPath }, "")
+}
+
+fun SmtCoerceTermWidth(prob: ^SmtProblem, t: I64, targetSort: SmtSort, isSigned: Bool) -> I64 {
+	let cur = prob.SortOf(t)
+	if SmtSortEq(cur, targetSort) {
+		return t
+	}
+	match targetSort {
+		.Bool => match cur {
+			.Bool => t
+			.BV(w) => prob.Not(prob.Eq(t, prob.BvLit(0u64, w)))
+			_ => t
+		}
+		.BV(tw) => match cur {
+			.Bool => prob.Ite(t, prob.BvLit(1u64, tw), prob.BvLit(0u64, tw))
+			.BV(cw) => {
+				if cw == tw {
+					t
+				} else if cw < tw {
+					prob.BvExt(isSigned, tw - cw, t)
+				} else {
+					prob.BvExtract(tw - 1, 0, t)
+				}
+			}
+			_ => prob.BvLit(0u64, tw)
+		}
+		_ => t
+	}
+}
+
+struct BmcCtx {
+	pub prob: ^SmtProblem
+	pub prog: ^ir.IrProgram
+	pub env: ^sem.TypeEnv
+	pub unwind: I64
+	pub trapCond: I64
+	pub unwindExceeded: I64
+	pub freshSeq: I64 = 0
+}
+
+def BmcCtx {
+	fun FreshVar(var self, prefix: String, sort: SmtSort) -> I64 {
+		let nm = prefix + "_" + self.freshSeq.ToString()
+		self.freshSeq += 1
+		self.prob.DeclareVar(nm, sort)
+	}
+
+	fun AddTrap(var self, cond: I64) {
+		self.trapCond = self.prob.Or(self.trapCond, cond)
+	}
+
+	fun LayoutArrayInfo(self, slotLayId: I64, stride: I64) -> struct(I64, I64) {
+		if slotLayId >= 0 && slotLayId < self.prog.layouts.Len() {
+			let lay = self.prog.layouts[slotLayId]
+			if lay.isArray {
+				return .(lay.arrayLen, if lay.elemStride > 0 { lay.elemStride } else { stride })
+			}
+			let effStride = if stride > 0 { stride } else { 1 }
+			return .(lay.size / effStride, effStride)
+		}
+		.(0, stride)
+	}
+
+	fun LoadFromSlot(var self, slot: SymSlot, off: I64, k: ir.IrValKind, size: I64) -> SymVal {
+		match k {
+			.Aggregate(lid) => {
+				let fields: Map[I64, I64] = [:]
+				for foff, fv in slot.bytes {
+					if foff >= off && foff < off + size {
+						fields.Set(foff - off, fv)
+					}
+				}
+				return .Agg(lid, fields)
+			}
+			_ => {
+				match SmtKindToSort(k) {
+					.Some(s) => {
+						if slot.bytes.Has(off) {
+							let raw = slot.bytes.GetOr(off, 0)
+							return .Term(SmtCoerceTermWidth(self.prob, raw, s, SmtKindIsSigned(k)))
+						}
+						return .Term(SmtZeroForSort(self.prob, s))
+					}
+					.None => return .Term(self.prob.BvLit(0u64, 64))
+				}
+			}
+		}
+	}
+
+	fun StoreToSlot(var self, var slot: SymSlot, off: I64, val: SymVal, k: ir.IrValKind, size: I64) {
+		match val {
+			.Term(tid) => {
+				match SmtKindToSort(k) {
+					.Some(s) => {
+						slot.bytes.Set(off, SmtCoerceTermWidth(self.prob, tid, s, SmtKindIsSigned(k)))
+					}
+					.None => {
+						slot.bytes.Set(off, tid)
+					}
+				}
+			}
+			.Agg(_, fields) => {
+				let keysToDel: List[I64] = []
+				for ek, _ in slot.bytes {
+					if ek >= off && ek < off + size {
+						keysToDel.Push(ek)
+					}
+				}
+				for dk in keysToDel {
+					_ = slot.bytes.Delete(dk)
+				}
+				for foff, fv in fields {
+					slot.bytes.Set(off + foff, fv)
+				}
+			}
+			_ => {}
+		}
+	}
+
+	fun ExecInst(
+		var self,
+		irFn: ^ir.IrFunc,
+		inst: ir.IrInst,
+		var st: SymState,
+		callDepth: I64,
+	) -> String {
+		match inst {
+			.ConstInt(dst, val, k) => {
+				match SmtKindToSort(k) {
+					.Some(s) => {
+						match s {
+							.BV(w) => st.vregs.Set(dst, .Term(self.prob.BvLit(val as U64, w)))
+							.Bool => st.vregs.Set(dst, .Term(self.prob.BoolLit(val != 0)))
+							_ => {}
+						}
+					}
+					.None => st.vregs.Set(dst, .Term(self.prob.BvLit(val as U64, 64)))
+				}
+			}
+			.ConstBool(dst, b) => st.vregs.Set(dst, .Term(self.prob.BoolLit(b)))
+			.ConstStr(dst, _, _) | .ConstSliceBytes(dst, _, _) => st.vregs.Set(dst, .StrDummy)
+			.ConstNull(dst, _) => st.vregs.Set(dst, .Term(self.prob.BvLit(0u64, 64)))
+			.SlotAddr(dst, sid) => st.vregs.Set(dst, .Ptr(sid, 0))
+			.FieldAddr(dst, base, off) => {
+				match st.vregs.GetOr(base, .Uninit) {
+					.Ptr(sid, curOff) => st.vregs.Set(dst, .Ptr(sid, curOff + off))
+					.PtrDyn(sid, boff, idxT, stride, alen) => st.vregs.Set(dst, .PtrDyn(sid, boff + off, idxT, stride, alen))
+					_ => return "unsupported FieldAddr base"
+				}
+			}
+			.IndexAddr(dst, base, idxReg, stride) => {
+				let idxVal = match st.vregs.GetOr(idxReg, .Uninit) {
+					.Term(t) => t
+					_ => return "unsupported IndexAddr index"
+				}
+				match st.vregs.GetOr(base, .Uninit) {
+					.Ptr(sid, curOff) => {
+						let sl = st.slots.GetOr(sid, SymSlot{ layoutId: -1; size: 0; bytes: [:] })
+						let .(alen, estride) = self.LayoutArrayInfo(sl.layoutId, stride)
+						let idx64 = SmtCoerceTermWidth(self.prob, idxVal, .BV(64), true)
+						if alen > 0 {
+							let oob = self.prob.Or(
+								self.prob.BvOp("bvslt", idx64, self.prob.BvLit(0u64, 64)),
+								self.prob.BvOp("bvsge", idx64, self.prob.BvLit(alen as U64, 64)),
+							)
+							self.AddTrap(self.prob.And(st.pathCond, oob))
+						}
+						match self.prob.nodes[idx64] {
+							.BvLit(cv, _) => {
+								st.vregs.Set(dst, .Ptr(sid, curOff + (cv as I64) * estride))
+							}
+							_ => {
+								st.vregs.Set(dst, .PtrDyn(sid, curOff, idx64, estride, alen))
+							}
+						}
+					}
+					_ => return "unsupported IndexAddr base"
+				}
+			}
+			.Load(dst, addrReg, off, k, size) | .RawLoad(dst, addrReg, off, k, size) => {
+				match st.vregs.GetOr(addrReg, .Uninit) {
+					.Ptr(sid, curOff) => {
+						let sl = st.slots.GetOr(sid, SymSlot{ layoutId: -1; size: 0; bytes: [:] })
+						st.vregs.Set(dst, self.LoadFromSlot(sl, curOff + off, k, size))
+					}
+					.PtrDyn(sid, boff, idxT, stride, alen) => {
+						let sl = st.slots.GetOr(sid, SymSlot{ layoutId: -1; size: 0; bytes: [:] })
+						if alen <= 0 || alen > 64 {
+							return "dynamic array length exceeds L3 bound (64)"
+						}
+						match SmtKindToSort(k) {
+							.Some(s) => {
+								var acc = SmtZeroForSort(self.prob, s)
+								var ai = alen - 1
+								for ai >= 0 {
+									let elemOff = boff + off + ai * stride
+									let ev = if sl.bytes.Has(elemOff) {
+										SmtCoerceTermWidth(self.prob, sl.bytes.GetOr(elemOff, 0), s, SmtKindIsSigned(k))
+									} else {
+										SmtZeroForSort(self.prob, s)
+									}
+									let matchIdx = self.prob.Eq(idxT, self.prob.BvLit(ai as U64, 64))
+									acc = self.prob.Ite(matchIdx, ev, acc)
+									ai -= 1
+								}
+								st.vregs.Set(dst, .Term(acc))
+							}
+							.None => return "dynamic aggregate array load unsupported"
+						}
+					}
+					_ => return "unsupported Load address"
+				}
+			}
+			.Store(addrReg, off, valReg, k, size) | .RawStore(addrReg, off, valReg, k, size) => {
+				let val = st.vregs.GetOr(valReg, .Uninit)
+				match st.vregs.GetOr(addrReg, .Uninit) {
+					.Ptr(sid, curOff) => {
+						var sl = st.slots.GetOr(sid, SymSlot{ layoutId: -1; size: 0; bytes: [:] })
+						self.StoreToSlot(var sl, curOff + off, val, k, size)
+						st.slots.Set(sid, sl)
+					}
+					.PtrDyn(sid, boff, idxT, stride, alen) => {
+						var sl = st.slots.GetOr(sid, SymSlot{ layoutId: -1; size: 0; bytes: [:] })
+						if alen <= 0 || alen > 64 {
+							return "dynamic array length exceeds L3 bound (64)"
+						}
+						match val {
+							.Term(tid) => {
+								match SmtKindToSort(k) {
+									.Some(s) => {
+										let cv = SmtCoerceTermWidth(self.prob, tid, s, SmtKindIsSigned(k))
+										var ai: I64 = 0
+										for ai < alen {
+											let elemOff = boff + off + ai * stride
+											let oldV = if sl.bytes.Has(elemOff) {
+												SmtCoerceTermWidth(self.prob, sl.bytes.GetOr(elemOff, 0), s, SmtKindIsSigned(k))
+											} else {
+												SmtZeroForSort(self.prob, s)
+											}
+											let matchIdx = self.prob.Eq(idxT, self.prob.BvLit(ai as U64, 64))
+											sl.bytes.Set(elemOff, self.prob.Ite(matchIdx, cv, oldV))
+											ai += 1
+										}
+										st.slots.Set(sid, sl)
+									}
+									.None => return "unsupported dynamic array store sort"
+								}
+							}
+							_ => return "unsupported dynamic array store value"
+						}
+					}
+					_ => return "unsupported Store address"
+				}
+			}
+			.CopyMem(dstReg, srcReg, size) => {
+				match st.vregs.GetOr(dstReg, .Uninit) {
+					.Ptr(dsid, doff) => {
+						match st.vregs.GetOr(srcReg, .Uninit) {
+							.Ptr(ssid, soff) => {
+								let srcSl = st.slots.GetOr(ssid, SymSlot{ layoutId: -1; size: 0; bytes: [:] })
+								var dstSl = st.slots.GetOr(dsid, SymSlot{ layoutId: -1; size: 0; bytes: [:] })
+								let delKeys: List[I64] = []
+								for ek, _ in dstSl.bytes {
+									if ek >= doff && ek < doff + size {
+										delKeys.Push(ek)
+									}
+								}
+								for dk in delKeys {
+									_ = dstSl.bytes.Delete(dk)
+								}
+								for ek, ev in srcSl.bytes {
+									if ek >= soff && ek < soff + size {
+										dstSl.bytes.Set(doff + (ek - soff), ev)
+									}
+								}
+								st.slots.Set(dsid, dstSl)
+							}
+							_ => return "unsupported CopyMem source"
+						}
+					}
+					_ => return "unsupported CopyMem dest"
+				}
+			}
+			.ZeroMem(dstReg, size) => {
+				match st.vregs.GetOr(dstReg, .Uninit) {
+					.Ptr(dsid, doff) => {
+						var dstSl = st.slots.GetOr(dsid, SymSlot{ layoutId: -1; size: 0; bytes: [:] })
+						let delKeys: List[I64] = []
+						for ek, _ in dstSl.bytes {
+							if ek >= doff && ek < doff + size {
+								delKeys.Push(ek)
+							}
+						}
+						for dk in delKeys {
+							_ = dstSl.bytes.Delete(dk)
+						}
+						st.slots.Set(dsid, dstSl)
+					}
+					_ => return "unsupported ZeroMem dest"
+				}
+			}
+			.Move(dst, src, _, _) => {
+				st.vregs.Set(dst, st.vregs.GetOr(src, .Uninit))
+			}
+			.Cast(dst, src, fromK, toK) => {
+				let sv = st.vregs.GetOr(src, .Uninit)
+				match sv {
+					.Term(tid) => {
+						match SmtKindToSort(toK) {
+							.Some(ts) => {
+								st.vregs.Set(dst, .Term(SmtCoerceTermWidth(self.prob, tid, ts, SmtKindIsSigned(fromK))))
+							}
+							.None => st.vregs.Set(dst, sv)
+						}
+					}
+					_ => st.vregs.Set(dst, sv)
+				}
+			}
+			.UnaryOp(dst, op, src, k) => {
+				let sv = match st.vregs.GetOr(src, .Uninit) {
+					.Term(t) => t
+					_ => return "unsupported UnaryOp operand"
+				}
+				if op == "!" {
+					st.vregs.Set(dst, .Term(self.prob.Not(SmtCoerceTermWidth(self.prob, sv, .Bool, false))))
+				} else if op == "-" {
+					let s = SmtKindToSort(k) ?? .BV(64)
+					let cv = SmtCoerceTermWidth(self.prob, sv, s, SmtKindIsSigned(k))
+					st.vregs.Set(dst, .Term(self.prob.BvUnary("bvneg", cv)))
+				} else if op == "~" {
+					let s = SmtKindToSort(k) ?? .BV(64)
+					let cv = SmtCoerceTermWidth(self.prob, sv, s, SmtKindIsSigned(k))
+					st.vregs.Set(dst, .Term(self.prob.BvUnary("bvnot", cv)))
+				} else {
+					return "unsupported UnaryOp '" + op + "'"
+				}
+			}
+			.BinOp(dst, op, lReg, rReg, k) => {
+				let lv = match st.vregs.GetOr(lReg, .Uninit) {
+					.Term(t) => t
+					_ => return "unsupported BinOp lhs"
+				}
+				let rv = match st.vregs.GetOr(rReg, .Uninit) {
+					.Term(t) => t
+					_ => return "unsupported BinOp rhs"
+				}
+				match k {
+					.Bool => {
+						let bl = SmtCoerceTermWidth(self.prob, lv, .Bool, false)
+						let br = SmtCoerceTermWidth(self.prob, rv, .Bool, false)
+						let out = match op {
+							"&" | "&&" => self.prob.And(bl, br)
+							"|" | "||" => self.prob.Or(bl, br)
+							"^" => self.prob.Not(self.prob.Eq(bl, br))
+							_ => return "unsupported Bool BinOp '" + op + "'"
+						}
+						st.vregs.Set(dst, .Term(out))
+					}
+					_ => {
+						let s = SmtKindToSort(k) ?? .BV(64)
+						let isS = SmtKindIsSigned(k)
+						let w = SmtSortWidth(s)
+						let cl = SmtCoerceTermWidth(self.prob, lv, s, isS)
+						let cr = SmtCoerceTermWidth(self.prob, rv, s, isS)
+						let out = match op {
+							"+" => self.prob.BvOp("bvadd", cl, cr)
+							"-" => self.prob.BvOp("bvsub", cl, cr)
+							"*" => self.prob.BvOp("bvmul", cl, cr)
+							"/" => {
+								let dz = self.prob.Eq(cr, self.prob.BvLit(0u64, w))
+								self.AddTrap(self.prob.And(st.pathCond, dz))
+								self.prob.BvOp(if isS { "bvsdiv" } else { "bvudiv" }, cl, cr)
+							}
+							"%" => {
+								let dz = self.prob.Eq(cr, self.prob.BvLit(0u64, w))
+								self.AddTrap(self.prob.And(st.pathCond, dz))
+								self.prob.BvOp(if isS { "bvsrem" } else { "bvurem" }, cl, cr)
+							}
+							"&" => self.prob.BvOp("bvand", cl, cr)
+							"|" => self.prob.BvOp("bvor", cl, cr)
+							"^" => self.prob.BvOp("bvxor", cl, cr)
+							"<<" => self.prob.BvOp("bvshl", cl, cr)
+							">>" => self.prob.BvOp(if isS { "bvashr" } else { "bvlshr" }, cl, cr)
+							_ => return "unsupported BinOp '" + op + "'"
+						}
+						st.vregs.Set(dst, .Term(out))
+					}
+				}
+			}
+			.Cmp(dst, op, lReg, rReg, k) => {
+				let lv = match st.vregs.GetOr(lReg, .Uninit) {
+					.Term(t) => t
+					_ => return "unsupported Cmp lhs"
+				}
+				let rv = match st.vregs.GetOr(rReg, .Uninit) {
+					.Term(t) => t
+					_ => return "unsupported Cmp rhs"
+				}
+				match k {
+					.Bool => {
+						let bl = SmtCoerceTermWidth(self.prob, lv, .Bool, false)
+						let br = SmtCoerceTermWidth(self.prob, rv, .Bool, false)
+						let out = match op {
+							"==" => self.prob.Eq(bl, br)
+							"!=" => self.prob.Not(self.prob.Eq(bl, br))
+							_ => return "unsupported Bool Cmp '" + op + "'"
+						}
+						st.vregs.Set(dst, .Term(out))
+					}
+					_ => {
+						let s = SmtKindToSort(k) ?? .BV(64)
+						let isS = SmtKindIsSigned(k)
+						let cl = SmtCoerceTermWidth(self.prob, lv, s, isS)
+						let cr = SmtCoerceTermWidth(self.prob, rv, s, isS)
+						let out = match op {
+							"==" => self.prob.Eq(cl, cr)
+							"!=" => self.prob.Not(self.prob.Eq(cl, cr))
+							"<" => self.prob.BvOp(if isS { "bvslt" } else { "bvult" }, cl, cr)
+							"<=" => self.prob.BvOp(if isS { "bvsle" } else { "bvule" }, cl, cr)
+							">" => self.prob.BvOp(if isS { "bvsgt" } else { "bvugt" }, cl, cr)
+							">=" => self.prob.BvOp(if isS { "bvsge" } else { "bvuge" }, cl, cr)
+							_ => return "unsupported Cmp '" + op + "'"
+						}
+						st.vregs.Set(dst, .Term(out))
+					}
+				}
+			}
+			.Safepoint(_) => {}
+			.Panic(_) => {
+				self.AddTrap(st.pathCond)
+			}
+			.CallDirect(dst, sym, args, retK, _) => {
+				if sym == "lin_panic" || sym == "lin_panic_str" || sym == "lin_assert_fail" {
+					self.AddTrap(st.pathCond)
+					return ""
+				}
+				if callDepth >= 8 {
+					return "call depth limit exceeded in '" + sym + "'"
+				}
+				match SmtFindIrFuncBySym(self.prog, sym) {
+					.Some(callee) => {
+						let argVals: List[SymVal] = []
+						for ar in args {
+							argVals.Push(st.vregs.GetOr(ar, .Uninit))
+						}
+						let .(resVal, retCond, err) = self.ExecFunc(callee, argVals, st.pathCond, callDepth + 1)
+						if err != "" {
+							return err
+						}
+						st.pathCond = self.prob.And(st.pathCond, retCond)
+						if dst >= 0 && retK != .Void {
+							st.vregs.Set(dst, resVal)
+						}
+					}
+					.None => return "unresolved direct call '" + sym + "'"
+				}
+			}
+			_ => return "unsupported IR instruction in '" + irFn.name + "'"
+		}
+		""
+	}
+
+	fun ExecFunc(
+		var self,
+		irFn: ^ir.IrFunc,
+		argVals: List[SymVal],
+		entryCond: I64,
+		callDepth: I64,
+	) -> struct(SymVal, I64, String) {
+		let initSlots: Map[I64, SymSlot] = [:]
+		for sl in irFn.slots {
+			initSlots.Set(sl.id, SymSlot{ layoutId: sl.layoutId; size: sl.size; bytes: [:] })
+		}
+		var initState = SymState{ vregs: [:]; slots: initSlots; pathCond: entryCond }
+		var pi: I64 = 0
+		for pi < irFn.params.Len() && pi < argVals.Len() {
+			let p = irFn.params[pi]
+			if p.slotId >= 0 {
+				var sl = initState.slots.GetOr(p.slotId, SymSlot{ layoutId: -1; size: p.size; bytes: [:] })
+				self.StoreToSlot(var sl, 0, argVals[pi], p.kind, p.size)
+				initState.slots.Set(p.slotId, sl)
+			}
+			pi += 1
+		}
+
+		let nBlocks = irFn.blocks.Len()
+		if nBlocks == 0 {
+			return .(.Uninit, self.prob.BoolLit(false), "empty IR function")
+		}
+		// Compute reachability & backedge detection
+		let visited: Set[I64] = []
+		let onStack: Set[I64] = []
+		let hasCycle = SmtHasCfgCycle(irFn, 0, visited, onStack)
+
+		let retCondAcc: List[I64] = []
+		let retValAcc: List[SymVal] = []
+
+		if !hasCycle {
+			// Topological order over reachable blocks (O(V + E), zero path explosion!)
+			let order: List[I64] = []
+			let topoVis: Set[I64] = []
+			SmtTopoDfs(irFn, 0, topoVis, order)
+			let inStates: Map[I64, SymState] = [0: initState]
+			var oi = order.Len() - 1
+			for oi >= 0 {
+				let bid = order[oi]
+				oi -= 1
+				if !inStates.Has(bid) {
+					continue
+				}
+				var curSt = CloneSymState(inStates.GetOr(bid, initState))
+				let bb = irFn.blocks[bid]
+				var hitPanic = false
+				for inst in bb.insts {
+					match inst {
+						.Panic(_) => {
+							self.AddTrap(curSt.pathCond)
+							hitPanic = true
+							break
+						}
+						_ => {
+							let err = self.ExecInst(irFn, inst, var curSt, callDepth)
+							if err != "" {
+								return .(.Uninit, self.prob.BoolLit(false), err)
+							}
+						}
+					}
+				}
+				if hitPanic {
+					continue
+				}
+				match bb.term {
+					.Br(tgt) => {
+						if inStates.Has(tgt) {
+							let .(ms, merr) = MergeSymStates(self.prob, inStates.GetOr(tgt, curSt), curSt)
+							if merr != "" { return .(.Uninit, self.prob.BoolLit(false), merr) }
+							inStates.Set(tgt, ms)
+						} else {
+							inStates.Set(tgt, curSt)
+						}
+					}
+					.CondBr(condReg, tTgt, fTgt) => {
+						let cv = match curSt.vregs.GetOr(condReg, .Uninit) {
+							.Term(t) => SmtCoerceTermWidth(self.prob, t, .Bool, false)
+							_ => return .(.Uninit, self.prob.BoolLit(false), "non-bool CondBr")
+						}
+						var tSt = CloneSymState(curSt)
+						tSt.pathCond = self.prob.And(curSt.pathCond, cv)
+						var fSt = CloneSymState(curSt)
+						fSt.pathCond = self.prob.And(curSt.pathCond, self.prob.Not(cv))
+						if tSt.pathCond != self.prob.BoolLit(false) {
+							if inStates.Has(tTgt) {
+								let .(ms, merr) = MergeSymStates(self.prob, inStates.GetOr(tTgt, tSt), tSt)
+								if merr != "" { return .(.Uninit, self.prob.BoolLit(false), merr) }
+								inStates.Set(tTgt, ms)
+							} else {
+								inStates.Set(tTgt, tSt)
+							}
+						}
+						if fSt.pathCond != self.prob.BoolLit(false) {
+							if inStates.Has(fTgt) {
+								let .(ms, merr) = MergeSymStates(self.prob, inStates.GetOr(fTgt, fSt), fSt)
+								if merr != "" { return .(.Uninit, self.prob.BoolLit(false), merr) }
+								inStates.Set(fTgt, ms)
+							} else {
+								inStates.Set(fTgt, fSt)
+							}
+						}
+					}
+					.Switch(valReg, caseVals, targets, defTgt) => {
+						let sv = match curSt.vregs.GetOr(valReg, .Uninit) {
+							.Term(t) => t
+							_ => return .(.Uninit, self.prob.BoolLit(false), "non-scalar Switch")
+						}
+						let sw = SmtSortWidth(self.prob.SortOf(sv))
+						var anyCase = self.prob.BoolLit(false)
+						var ci: I64 = 0
+						for ci < caseVals.Len() && ci < targets.Len() {
+							let eq = self.prob.Eq(sv, self.prob.BvLit(caseVals[ci] as U64, sw))
+							anyCase = self.prob.Or(anyCase, eq)
+							var cSt = CloneSymState(curSt)
+							cSt.pathCond = self.prob.And(curSt.pathCond, eq)
+							let tgt = targets[ci]
+							if inStates.Has(tgt) {
+								let .(ms, merr) = MergeSymStates(self.prob, inStates.GetOr(tgt, cSt), cSt)
+								if merr != "" { return .(.Uninit, self.prob.BoolLit(false), merr) }
+								inStates.Set(tgt, ms)
+							} else {
+								inStates.Set(tgt, cSt)
+							}
+							ci += 1
+						}
+						var dSt = CloneSymState(curSt)
+						dSt.pathCond = self.prob.And(curSt.pathCond, self.prob.Not(anyCase))
+						if inStates.Has(defTgt) {
+							let .(ms, merr) = MergeSymStates(self.prob, inStates.GetOr(defTgt, dSt), dSt)
+							if merr != "" { return .(.Uninit, self.prob.BoolLit(false), merr) }
+							inStates.Set(defTgt, ms)
+						} else {
+							inStates.Set(defTgt, dSt)
+						}
+					}
+					.Ret(hasVal, vreg) => {
+						retCondAcc.Push(curSt.pathCond)
+						if hasVal && vreg >= 0 {
+							let rv = curSt.vregs.GetOr(vreg, .Uninit)
+							retValAcc.Push(rv)
+						} else {
+							retValAcc.Push(.Term(self.prob.BvLit(0u64, 64)))
+						}
+					}
+					.Unreachable | .Unset => {}
+				}
+			}
+		} else {
+			// Cyclic CFG: bounded block-visit BFS merging per-visit wave
+			let visitCount: Map[I64, I64] = [:]
+			let maxVisits = if self.unwind > 0 { self.unwind + 2 } else { 18 }
+			var pending: Map[I64, SymState] = [0: initState]
+			var step: I64 = 0
+			let maxSteps = maxVisits * (nBlocks + 1)
+			for pending.Len() > 0 && step < maxSteps {
+				step += 1
+				let nextPending: Map[I64, SymState] = [:]
+				for bid, inSt in pending {
+					let vc = visitCount.GetOr(bid, 0)
+					if vc >= maxVisits {
+						self.unwindExceeded = self.prob.Or(self.unwindExceeded, inSt.pathCond)
+						continue
+					}
+					visitCount.Set(bid, vc + 1)
+					var curSt = CloneSymState(inSt)
+					let bb = irFn.blocks[bid]
+					var hitPanic = false
+					for inst in bb.insts {
+						match inst {
+							.Panic(_) => {
+								self.AddTrap(curSt.pathCond)
+								hitPanic = true
+								break
+							}
+							_ => {
+								let err = self.ExecInst(irFn, inst, var curSt, callDepth)
+								if err != "" {
+									return .(.Uninit, self.prob.BoolLit(false), err)
+								}
+							}
+						}
+					}
+					if hitPanic {
+						continue
+					}
+					match bb.term {
+						.Br(tgt) => {
+							if nextPending.Has(tgt) {
+								let .(ms, merr) = MergeSymStates(self.prob, nextPending.GetOr(tgt, curSt), curSt)
+								if merr != "" { return .(.Uninit, self.prob.BoolLit(false), merr) }
+								nextPending.Set(tgt, ms)
+							} else {
+								nextPending.Set(tgt, curSt)
+							}
+						}
+						.CondBr(condReg, tTgt, fTgt) => {
+							let cv = match curSt.vregs.GetOr(condReg, .Uninit) {
+								.Term(t) => SmtCoerceTermWidth(self.prob, t, .Bool, false)
+								_ => return .(.Uninit, self.prob.BoolLit(false), "non-bool CondBr")
+							}
+							var tSt = CloneSymState(curSt)
+							tSt.pathCond = self.prob.And(curSt.pathCond, cv)
+							var fSt = CloneSymState(curSt)
+							fSt.pathCond = self.prob.And(curSt.pathCond, self.prob.Not(cv))
+							if tSt.pathCond != self.prob.BoolLit(false) {
+								if nextPending.Has(tTgt) {
+									let .(ms, merr) = MergeSymStates(self.prob, nextPending.GetOr(tTgt, tSt), tSt)
+									if merr != "" { return .(.Uninit, self.prob.BoolLit(false), merr) }
+									nextPending.Set(tTgt, ms)
+								} else {
+									nextPending.Set(tTgt, tSt)
+								}
+							}
+							if fSt.pathCond != self.prob.BoolLit(false) {
+								if nextPending.Has(fTgt) {
+									let .(ms, merr) = MergeSymStates(self.prob, nextPending.GetOr(fTgt, fSt), fSt)
+									if merr != "" { return .(.Uninit, self.prob.BoolLit(false), merr) }
+									nextPending.Set(fTgt, ms)
+								} else {
+									nextPending.Set(fTgt, fSt)
+								}
+							}
+						}
+						.Switch(valReg, caseVals, targets, defTgt) => {
+							let sv = match curSt.vregs.GetOr(valReg, .Uninit) {
+								.Term(t) => t
+								_ => return .(.Uninit, self.prob.BoolLit(false), "non-scalar Switch")
+							}
+							let sw = SmtSortWidth(self.prob.SortOf(sv))
+							var anyCase = self.prob.BoolLit(false)
+							var ci: I64 = 0
+							for ci < caseVals.Len() && ci < targets.Len() {
+								let eq = self.prob.Eq(sv, self.prob.BvLit(caseVals[ci] as U64, sw))
+								anyCase = self.prob.Or(anyCase, eq)
+								var cSt = CloneSymState(curSt)
+								cSt.pathCond = self.prob.And(curSt.pathCond, eq)
+								let tgt = targets[ci]
+								if nextPending.Has(tgt) {
+									let .(ms, merr) = MergeSymStates(self.prob, nextPending.GetOr(tgt, cSt), cSt)
+									if merr != "" { return .(.Uninit, self.prob.BoolLit(false), merr) }
+									nextPending.Set(tgt, ms)
+								} else {
+									nextPending.Set(tgt, cSt)
+								}
+								ci += 1
+							}
+							var dSt = CloneSymState(curSt)
+							dSt.pathCond = self.prob.And(curSt.pathCond, self.prob.Not(anyCase))
+							if nextPending.Has(defTgt) {
+								let .(ms, merr) = MergeSymStates(self.prob, nextPending.GetOr(defTgt, dSt), dSt)
+								if merr != "" { return .(.Uninit, self.prob.BoolLit(false), merr) }
+								nextPending.Set(defTgt, ms)
+							} else {
+								nextPending.Set(defTgt, dSt)
+							}
+						}
+						.Ret(hasVal, vreg) => {
+							retCondAcc.Push(curSt.pathCond)
+							if hasVal && vreg >= 0 {
+								retValAcc.Push(curSt.vregs.GetOr(vreg, .Uninit))
+							} else {
+								retValAcc.Push(.Term(self.prob.BvLit(0u64, 64)))
+							}
+						}
+						.Unreachable | .Unset => {}
+					}
+				}
+				pending = nextPending
+			}
+			for _, remSt in pending {
+				self.unwindExceeded = self.prob.Or(self.unwindExceeded, remSt.pathCond)
+			}
+		}
+
+		if retValAcc.Len() == 0 {
+			return .(.Uninit, self.prob.BoolLit(false), "")
+		}
+		var mergedVal = retValAcc[retValAcc.Len() - 1]
+		var mergedCond = retCondAcc[retCondAcc.Len() - 1]
+		var ri = retValAcc.Len() - 2
+		for ri >= 0 {
+			let .(mv, merr) = SmtMergeSymVal(self.prob, retCondAcc[ri], retValAcc[ri], mergedVal)
+			if merr != "" {
+				return .(.Uninit, self.prob.BoolLit(false), merr)
+			}
+			mergedVal = mv
+			mergedCond = self.prob.Or(retCondAcc[ri], mergedCond)
+			ri -= 1
+		}
+		.(mergedVal, mergedCond, "")
+	}
+}
+
+fun SmtHasCfgCycle(irFn: ^ir.IrFunc, bid: I64, visited: Set[I64], onStack: Set[I64]) -> Bool {
+	if bid < 0 || bid >= irFn.blocks.Len() {
+		return false
+	}
+	if onStack.Has(bid) {
+		return true
+	}
+	if visited.Has(bid) {
+		return false
+	}
+	visited.Add(bid)
+	onStack.Add(bid)
+	let bb = irFn.blocks[bid]
+	match bb.term {
+		.Br(t) => if SmtHasCfgCycle(irFn, t, visited, onStack) { return true }
+		.CondBr(_, t, f) => {
+			if SmtHasCfgCycle(irFn, t, visited, onStack) { return true }
+			if SmtHasCfgCycle(irFn, f, visited, onStack) { return true }
+		}
+		.Switch(_, _, ts, d) => {
+			for t in ts {
+				if SmtHasCfgCycle(irFn, t, visited, onStack) { return true }
+			}
+			if SmtHasCfgCycle(irFn, d, visited, onStack) { return true }
+		}
+		_ => {}
+	}
+	_ = onStack.Delete(bid)
+	false
+}
+
+fun SmtTopoDfs(irFn: ^ir.IrFunc, bid: I64, visited: Set[I64], order: List[I64]) {
+	if bid < 0 || bid >= irFn.blocks.Len() || visited.Has(bid) {
+		return
+	}
+	visited.Add(bid)
+	let bb = irFn.blocks[bid]
+	match bb.term {
+		.Br(t) => SmtTopoDfs(irFn, t, visited, order)
+		.CondBr(_, t, f) => {
+			SmtTopoDfs(irFn, t, visited, order)
+			SmtTopoDfs(irFn, f, visited, order)
+		}
+		.Switch(_, _, ts, d) => {
+			for t in ts {
+				SmtTopoDfs(irFn, t, visited, order)
+			}
+			SmtTopoDfs(irFn, d, visited, order)
+		}
+		_ => {}
+	}
+	order.Push(bid)
+}
+
+// ============================================================================
+// `.lins` Contract Expression Encoder
+// ============================================================================
+
+struct SpecSmtVal {
+	pub id: I64 = -1
+	pub isSigned: Bool = false
+	pub linType: String = ""
+	pub isAgg: Bool = false
+	pub layoutId: I64 = -1
+	pub aggBytes: Map[I64, I64] = [:]
+}
+
+struct SpecSmtEnv {
+	pub prob: ^SmtProblem
+	pub prog: ^ir.IrProgram
+	pub env: ^sem.TypeEnv
+	pub helpers: Map[String, spec.SpecHelperFun]
+	pub unwind: I64
+	pub preLocals: Map[String, SpecSmtVal]
+	pub unwindExceeded: I64
+	pub matchTrap: I64
+}
+
+fun SmtParseIntLiteralU64(raw: String) -> U64 {
+	var s = raw
+	let suffixes: List[String] = ["isize", "usize", "i128", "u128", "i64", "u64", "i32", "u32", "i16", "u16", "i8", "u8"]
+	for sfx in suffixes {
+		if s.EndsWith(sfx) {
+			s = s.Slice(0, s.Len() - sfx.Len())
+			break
+		}
+	}
+	if s.StartsWith("0x") || s.StartsWith("0X") {
+		var acc: U64 = 0u64
+		var i: I64 = 2
+		for i < s.Len() {
+			let b = s.ByteAt(i)
+			if b == b'_' {
+				i += 1
+				continue
+			}
+			var d: U64 = 0u64
+			if b >= b'0' && b <= b'9' {
+				d = (b - b'0') as U64
+			} else if b >= b'a' && b <= b'f' {
+				d = (b - b'a') as U64 + 10u64
+			} else if b >= b'A' && b <= b'F' {
+				d = (b - b'A') as U64 + 10u64
+			}
+			acc = (acc << 4u64) | d
+			i += 1
+		}
+		return acc
+	}
+	var acc: U64 = 0u64
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'_' {
+			i += 1
+			continue
+		}
+		if b >= b'0' && b <= b'9' {
+			acc = acc * 10u64 + ((b - b'0') as U64)
+		}
+		i += 1
+	}
+	acc
+}
+
+fun SmtMatchPattern(
+	ctx: ^SpecSmtEnv,
+	pat: ^syntax.PatternNode,
+	scrut: SpecSmtVal,
+	locals: Map[String, SpecSmtVal],
+) -> struct(I64, String) {
+	match *pat {
+		.Wildcard => .(ctx.prob.BoolLit(true), "")
+		.Ident(nm) => {
+			locals.Set(nm, scrut)
+			.(ctx.prob.BoolLit(true), "")
+		}
+		.Lit(le) => {
+			let .(lv, err) = SmtEncodeSpecExpr(ctx, le, locals, false)
+			if err != "" {
+				return .(ctx.prob.BoolLit(false), err)
+			}
+			let .(eqId, eqErr) = SmtEncodeEq(ctx, scrut, lv)
+			.(eqId, eqErr)
+		}
+		.Variant(_, vName, subPats) => {
+			if !scrut.isAgg && scrut.id < 0 {
+				return .(ctx.prob.BoolLit(false), "variant pattern on non-aggregate value")
+			}
+			if scrut.layoutId < 0 || scrut.layoutId >= ctx.prog.layouts.Len() {
+				return .(ctx.prob.BoolLit(false), "missing enum layout for pattern '." + vName + "'")
+			}
+			let lay = ctx.prog.layouts[scrut.layoutId]
+			if !lay.isEnum {
+				return .(ctx.prob.BoolLit(false), "variant pattern '." + vName + "' on non-enum type '" + lay.linType + "'")
+			}
+			var vIdx: I64 = -1
+			var vi: I64 = 0
+			for vi < lay.variants.Len() {
+				if lay.variants[vi].name == vName {
+					vIdx = vi
+					break
+				}
+				vi += 1
+			}
+			if vIdx < 0 {
+				return .(ctx.prob.BoolLit(false), "unknown enum variant '." + vName + "' on '" + lay.linType + "'")
+			}
+			let vr = lay.variants[vIdx]
+			var cond = ctx.prob.BoolLit(true)
+			if lay.nicheKind == 0 {
+				let tagTerm = if scrut.isAgg {
+					scrut.aggBytes.GetOr(0, ctx.prob.BvLit(0u64, 32))
+				} else {
+					scrut.id
+				}
+				let tw = SmtSortWidth(ctx.prob.SortOf(tagTerm))
+				cond = ctx.prob.Eq(tagTerm, ctx.prob.BvLit(vr.tagVal as U64, tw))
+			} else if lay.nicheKind == 2 {
+				let tagTerm = scrut.id
+				if vIdx == 0 {
+					cond = ctx.prob.Eq(tagTerm, ctx.prob.BvLit(2u64, 8))
+				} else {
+					cond = ctx.prob.Not(ctx.prob.Eq(tagTerm, ctx.prob.BvLit(2u64, 8)))
+				}
+			} else if lay.nicheKind == 3 {
+				let tagTerm = scrut.id
+				if vIdx == 0 {
+					cond = ctx.prob.Eq(tagTerm, ctx.prob.BvLit(4294967295u64, 32))
+				} else {
+					cond = ctx.prob.Not(ctx.prob.Eq(tagTerm, ctx.prob.BvLit(4294967295u64, 32)))
+				}
+			} else if lay.nicheKind == 5 {
+				let tagTerm = scrut.aggBytes.GetOr(0, ctx.prob.BvLit(0u64, 32))
+				if vIdx == 0 {
+					cond = ctx.prob.Eq(tagTerm, ctx.prob.BvLit(lay.nicheSentinel as U64, 32))
+				} else {
+					cond = ctx.prob.Not(ctx.prob.Eq(tagTerm, ctx.prob.BvLit(lay.nicheSentinel as U64, 32)))
+				}
+			} else {
+				return .(ctx.prob.BoolLit(false), "unsupported nicheKind in SMT enum match")
+			}
+			let payloadBase: I64 = if lay.nicheKind == 0 { lay.payloadOffset } else { 0 }
+			var pi: I64 = 0
+			for pi < subPats.Len() && pi < vr.fields.Len() {
+				let fl = vr.fields[pi]
+				let fieldVal = SmtExtractFieldVal(ctx, scrut, fl, payloadBase)
+				let .(subC, subE) = SmtMatchPattern(ctx, subPats[pi], fieldVal, locals)
+				if subE != "" {
+					return .(ctx.prob.BoolLit(false), subE)
+				}
+				cond = ctx.prob.And(cond, subC)
+				pi += 1
+			}
+			.(cond, "")
+		}
+		_ => .(ctx.prob.BoolLit(false), "unsupported pattern in L3 contract")
+	}
+}
+
+fun SmtExtractFieldVal(ctx: ^SpecSmtEnv, agg: SpecSmtVal, fl: ir.IrFieldLayout, baseOff: I64) -> SpecSmtVal {
+	let effOff = baseOff + fl.offset
+	match fl.kind {
+		.Aggregate(subLid) => {
+			let subBytes: Map[I64, I64] = [:]
+			for off, fv in agg.aggBytes {
+				if off >= effOff && off < effOff + fl.size {
+					subBytes.Set(off - effOff, fv)
+				}
+			}
+			SpecSmtVal{
+				isAgg: true
+				layoutId: subLid
+				aggBytes: subBytes
+				linType: fl.linType
+			}
+		}
+		_ => {
+			let s = SmtKindToSort(fl.kind) ?? .BV(64)
+			let raw = if agg.aggBytes.Has(effOff) {
+				agg.aggBytes.GetOr(effOff, 0)
+			} else if !agg.isAgg && agg.id >= 0 {
+				agg.id
+			} else {
+				SmtZeroForSort(ctx.prob, s)
+			}
+			let tid = SmtCoerceTermWidth(ctx.prob, raw, s, SmtKindIsSigned(fl.kind))
+			var fLayId: I64 = -1
+			match SmtFindLayout(ctx.prog, fl.linType) {
+				.Some(flay) => {
+					if flay.isEnum {
+						fLayId = flay.id
+					}
+				}
+				.None => {}
+			}
+			SpecSmtVal{
+				id: tid
+				isSigned: SmtKindIsSigned(fl.kind)
+				linType: fl.linType
+				layoutId: fLayId
+			}
+		}
+	}
+}
+
+fun SmtEncodeEq(ctx: ^SpecSmtEnv, a: SpecSmtVal, b: SpecSmtVal) -> struct(I64, String) {
+	if a.isAgg || b.isAgg {
+		return .(ctx.prob.BoolLit(false), "unsupported aggregate equality in L3")
+	}
+	let sa = ctx.prob.SortOf(a.id)
+	let sb = ctx.prob.SortOf(b.id)
+	if SmtSortEq(sa, sb) {
+		return .(ctx.prob.Eq(a.id, b.id), "")
+	}
+	match sa {
+		.BV(wa) => match sb {
+			.BV(wb) => {
+				let w = if wa > wb { wa } else { wb }
+				let isS = a.isSigned || b.isSigned
+				let ca = SmtCoerceTermWidth(ctx.prob, a.id, .BV(w), a.isSigned)
+				let cb = SmtCoerceTermWidth(ctx.prob, b.id, .BV(w), b.isSigned)
+				_ = isS
+				return .(ctx.prob.Eq(ca, cb), "")
+			}
+			_ => {}
+		}
+		_ => {}
+	}
+	.(ctx.prob.BoolLit(false), "incompatible sorts in SMT equality")
+}
+
+fun SmtConstTypeLimit(name: String, fld: String) -> ?struct(U64, I64, Bool) {
+	if fld != "MAX" && fld != "MIN" {
+		return .None
+	}
+	match name {
+		"U64" => .Some(.(if fld == "MAX" { 0xffffffffffffffffu64 } else { 0u64 }, 64, false))
+		"I64" => .Some(.(if fld == "MAX" { 0x7fffffffffffffffu64 } else { 0x8000000000000000u64 }, 64, true))
+		"U32" => .Some(.(if fld == "MAX" { 0xffffffffu64 } else { 0u64 }, 32, false))
+		"I32" => .Some(.(if fld == "MAX" { 0x7fffffffu64 } else { 0x80000000u64 }, 32, true))
+		"U16" => .Some(.(if fld == "MAX" { 0xffffu64 } else { 0u64 }, 16, false))
+		"I16" => .Some(.(if fld == "MAX" { 0x7fffu64 } else { 0x8000u64 }, 16, true))
+		"U8" => .Some(.(if fld == "MAX" { 0xffu64 } else { 0u64 }, 8, false))
+		"I8" => .Some(.(if fld == "MAX" { 0x7fu64 } else { 0x80u64 }, 8, true))
+		_ => .None
+	}
+}
+
+fun SmtEncodeSpecExpr(
+	ctx: ^SpecSmtEnv,
+	e: ^syntax.ExprNode,
+	locals: Map[String, SpecSmtVal],
+	allowOld: Bool,
+) -> struct(SpecSmtVal, String) {
+	match e.kind {
+		.BoolLit(b) => .(SpecSmtVal{ id: ctx.prob.BoolLit(b); linType: "Bool" }, "")
+		.IntLit(raw, _, typ) => {
+			let u = SmtParseIntLiteralU64(raw)
+			let effT = if typ != "" { typ } else { "I64" }
+			let w = match effT {
+				"I8" | "U8" => 8
+				"I16" | "U16" => 16
+				"I32" | "U32" => 32
+				_ => 64
+			}
+			let isS = SmtIsSignedType(effT)
+			.(SpecSmtVal{ id: ctx.prob.BvLit(u, w); isSigned: isS; linType: effT }, "")
+		}
+		.Ident(nm) => {
+			if locals.Has(nm) {
+				return .(locals.GetOr(nm, SpecSmtVal{}), "")
+			}
+			.(SpecSmtVal{}, "unknown identifier '" + nm + "' in L3 contract")
+		}
+		.Field(base, fld) => {
+			match base.kind {
+				.Ident(tn) => {
+					match SmtConstTypeLimit(tn, fld) {
+						.Some(.(uv, w, isS)) => {
+							return .(SpecSmtVal{ id: ctx.prob.BvLit(uv, w); isSigned: isS; linType: tn }, "")
+						}
+						.None => {}
+					}
+				}
+				_ => {}
+			}
+			let .(bv, err) = SmtEncodeSpecExpr(ctx, base, locals, allowOld)
+			if err != "" {
+				return .(SpecSmtVal{}, err)
+			}
+			if !bv.isAgg || bv.layoutId < 0 || bv.layoutId >= ctx.prog.layouts.Len() {
+				return .(SpecSmtVal{}, "field access '." + fld + "' on non-struct in L3 contract")
+			}
+			let lay = ctx.prog.layouts[bv.layoutId]
+			for fl in lay.fields {
+				if fl.name == fld {
+					return .(SmtExtractFieldVal(ctx, bv, fl, 0), "")
+				}
+			}
+			.(SpecSmtVal{}, "unknown field '" + fld + "' on type '" + lay.linType + "'")
+		}
+		.Unary(op, sub) => {
+			let .(sv, err) = SmtEncodeSpecExpr(ctx, sub, locals, allowOld)
+			if err != "" {
+				return .(SpecSmtVal{}, err)
+			}
+			if op == "!" {
+				let bt = SmtCoerceTermWidth(ctx.prob, sv.id, .Bool, false)
+				return .(SpecSmtVal{ id: ctx.prob.Not(bt); linType: "Bool" }, "")
+			}
+			if op == "-" {
+				return .(SpecSmtVal{ id: ctx.prob.BvUnary("bvneg", sv.id); isSigned: sv.isSigned; linType: sv.linType }, "")
+			}
+			if op == "~" {
+				return .(SpecSmtVal{ id: ctx.prob.BvUnary("bvnot", sv.id); isSigned: sv.isSigned; linType: sv.linType }, "")
+			}
+			.(SpecSmtVal{}, "unsupported unary op '" + op + "' in L3 contract")
+		}
+		.Binary(op, l, r) => {
+			if op == "&&" {
+				let .(lv, le) = SmtEncodeSpecExpr(ctx, l, locals, allowOld)
+				if le != "" { return .(SpecSmtVal{}, le) }
+				let .(rv, re) = SmtEncodeSpecExpr(ctx, r, locals, allowOld)
+				if re != "" { return .(SpecSmtVal{}, re) }
+				return .(SpecSmtVal{ id: ctx.prob.And(lv.id, rv.id); linType: "Bool" }, "")
+			}
+			if op == "||" {
+				let .(lv, le) = SmtEncodeSpecExpr(ctx, l, locals, allowOld)
+				if le != "" { return .(SpecSmtVal{}, le) }
+				let .(rv, re) = SmtEncodeSpecExpr(ctx, r, locals, allowOld)
+				if re != "" { return .(SpecSmtVal{}, re) }
+				return .(SpecSmtVal{ id: ctx.prob.Or(lv.id, rv.id); linType: "Bool" }, "")
+			}
+			let .(lv, le) = SmtEncodeSpecExpr(ctx, l, locals, allowOld)
+			if le != "" { return .(SpecSmtVal{}, le) }
+			let .(rv, re) = SmtEncodeSpecExpr(ctx, r, locals, allowOld)
+			if re != "" { return .(SpecSmtVal{}, re) }
+			if op == "==" {
+				let .(eqId, ee) = SmtEncodeEq(ctx, lv, rv)
+				return .(SpecSmtVal{ id: eqId; linType: "Bool" }, ee)
+			}
+			if op == "!=" {
+				let .(eqId, ee) = SmtEncodeEq(ctx, lv, rv)
+				return .(SpecSmtVal{ id: ctx.prob.Not(eqId); linType: "Bool" }, ee)
+			}
+			// Determine common bitwidth & signedness
+			let wl = SmtSortWidth(ctx.prob.SortOf(lv.id))
+			let wr = SmtSortWidth(ctx.prob.SortOf(rv.id))
+			let w = if wl > wr { wl } else { wr }
+			// If one operand is an untyped-looking literal and the other is unsigned, use unsigned!
+			let isLConst = match ctx.prob.nodes[lv.id] { .BvLit(_, _) => true; _ => false }
+			let isRConst = match ctx.prob.nodes[rv.id] { .BvLit(_, _) => true; _ => false }
+			let isS = if isLConst && !isRConst {
+				rv.isSigned
+			} else if isRConst && !isLConst {
+				lv.isSigned
+			} else {
+				lv.isSigned && rv.isSigned
+			}
+			let cl = SmtCoerceTermWidth(ctx.prob, lv.id, .BV(w), lv.isSigned)
+			let cr = SmtCoerceTermWidth(ctx.prob, rv.id, .BV(w), rv.isSigned)
+			let effT = if isLConst && !isRConst { rv.linType } else { lv.linType }
+			match op {
+				"+" => .(SpecSmtVal{ id: ctx.prob.BvOp("bvadd", cl, cr); isSigned: isS; linType: effT }, "")
+				"-" => .(SpecSmtVal{ id: ctx.prob.BvOp("bvsub", cl, cr); isSigned: isS; linType: effT }, "")
+				"*" => .(SpecSmtVal{ id: ctx.prob.BvOp("bvmul", cl, cr); isSigned: isS; linType: effT }, "")
+				"/" => .(SpecSmtVal{ id: ctx.prob.BvOp(if isS { "bvsdiv" } else { "bvudiv" }, cl, cr); isSigned: isS; linType: effT }, "")
+				"%" => .(SpecSmtVal{ id: ctx.prob.BvOp(if isS { "bvsrem" } else { "bvurem" }, cl, cr); isSigned: isS; linType: effT }, "")
+				"&" => .(SpecSmtVal{ id: ctx.prob.BvOp("bvand", cl, cr); isSigned: isS; linType: effT }, "")
+				"|" => .(SpecSmtVal{ id: ctx.prob.BvOp("bvor", cl, cr); isSigned: isS; linType: effT }, "")
+				"^" => .(SpecSmtVal{ id: ctx.prob.BvOp("bvxor", cl, cr); isSigned: isS; linType: effT }, "")
+				"<<" => .(SpecSmtVal{ id: ctx.prob.BvOp("bvshl", cl, cr); isSigned: isS; linType: effT }, "")
+				">>" => .(SpecSmtVal{ id: ctx.prob.BvOp(if isS { "bvashr" } else { "bvlshr" }, cl, cr); isSigned: isS; linType: effT }, "")
+				"<" => .(SpecSmtVal{ id: ctx.prob.BvOp(if isS { "bvslt" } else { "bvult" }, cl, cr); linType: "Bool" }, "")
+				"<=" => .(SpecSmtVal{ id: ctx.prob.BvOp(if isS { "bvsle" } else { "bvule" }, cl, cr); linType: "Bool" }, "")
+				">" => .(SpecSmtVal{ id: ctx.prob.BvOp(if isS { "bvsgt" } else { "bvugt" }, cl, cr); linType: "Bool" }, "")
+				">=" => .(SpecSmtVal{ id: ctx.prob.BvOp(if isS { "bvsge" } else { "bvuge" }, cl, cr); linType: "Bool" }, "")
+				_ => .(SpecSmtVal{}, "unsupported binary op '" + op + "' in L3 contract")
+			}
+		}
+		.Is(sub, pat) => {
+			let .(sv, err) = SmtEncodeSpecExpr(ctx, sub, locals, allowOld)
+			if err != "" { return .(SpecSmtVal{}, err) }
+			let tmp: Map[String, SpecSmtVal] = [:]
+			for k, v in locals { tmp.Set(k, v) }
+			let .(mc, me) = SmtMatchPattern(ctx, pat, sv, tmp)
+			.(SpecSmtVal{ id: mc; linType: "Bool" }, me)
+		}
+		.Match(sc, arms) => {
+			let .(sv, err) = SmtEncodeSpecExpr(ctx, sc, locals, allowOld)
+			if err != "" { return .(SpecSmtVal{}, err) }
+			let armConds: List[I64] = []
+			let armVals: List[SpecSmtVal] = []
+			for arm in arms {
+				let armLocs: Map[String, SpecSmtVal] = [:]
+				for k, v in locals { armLocs.Set(k, v) }
+				let .(mc, me) = SmtMatchPattern(ctx, arm.pat, sv, armLocs)
+				if me != "" { return .(SpecSmtVal{}, me) }
+				var effC = mc
+				if arm.hasGuard {
+					let .(gv, ge) = SmtEncodeSpecExpr(ctx, arm.guard, armLocs, allowOld)
+					if ge != "" { return .(SpecSmtVal{}, ge) }
+					effC = ctx.prob.And(effC, gv.id)
+				}
+				let .(bv, be) = SmtEncodeSpecExpr(ctx, arm.body, armLocs, allowOld)
+				if be != "" { return .(SpecSmtVal{}, be) }
+				armConds.Push(effC)
+				armVals.Push(bv)
+			}
+			if armVals.Len() == 0 {
+				return .(SpecSmtVal{ id: ctx.prob.BoolLit(false); linType: "Bool" }, "")
+			}
+			let lastSort = ctx.prob.SortOf(armVals[armVals.Len() - 1].id)
+			let lastSigned = armVals[armVals.Len() - 1].isSigned
+			let lastLinType = armVals[armVals.Len() - 1].linType
+			let isBoolMatch = match lastSort { .Bool => true; _ => false }
+			var acc = if isBoolMatch {
+				ctx.prob.BoolLit(false)
+			} else {
+				SmtZeroForSort(ctx.prob, lastSort)
+			}
+			var anyMatched = ctx.prob.BoolLit(false)
+			var ai = armVals.Len() - 1
+			for ai >= 0 {
+				let cur = armVals[ai]
+				if !SmtSortEq(ctx.prob.SortOf(cur.id), lastSort) {
+					return .(SpecSmtVal{}, "mismatched match arm sorts in L3 contract")
+				}
+				acc = ctx.prob.Ite(armConds[ai], cur.id, acc)
+				anyMatched = ctx.prob.Or(anyMatched, armConds[ai])
+				ai -= 1
+			}
+			if !isBoolMatch {
+				ctx.matchTrap = ctx.prob.Or(ctx.matchTrap, ctx.prob.Not(anyMatched))
+			}
+			.(SpecSmtVal{ id: acc; isSigned: lastSigned; linType: lastLinType }, "")
+		}
+		.If(c, th, he, el) => {
+			if !he {
+				return .(SpecSmtVal{}, "if without else in L3 contract")
+			}
+			let .(cv, ce) = SmtEncodeSpecExpr(ctx, c, locals, allowOld)
+			if ce != "" { return .(SpecSmtVal{}, ce) }
+			let .(tv, te) = SmtEncodeSpecExpr(ctx, th, locals, allowOld)
+			if te != "" { return .(SpecSmtVal{}, te) }
+			let .(ev, ee) = SmtEncodeSpecExpr(ctx, el, locals, allowOld)
+			if ee != "" { return .(SpecSmtVal{}, ee) }
+			.(SpecSmtVal{ id: ctx.prob.Ite(cv.id, tv.id, ev.id); isSigned: tv.isSigned; linType: tv.linType }, "")
+		}
+		.Cast(sub, tn) => {
+			let .(sv, err) = SmtEncodeSpecExpr(ctx, sub, locals, allowOld)
+			if err != "" { return .(SpecSmtVal{}, err) }
+			let tStr = sem.TypeNodeToStr(tn)
+			let tw = match tStr {
+				"Bool" => 1
+				"I8" | "U8" => 8
+				"I16" | "U16" => 16
+				"I32" | "U32" => 32
+				"I64" | "U64" | "ISize" | "USize" => 64
+				_ => return .(SpecSmtVal{}, "unsupported cast to '" + tStr + "' in L3 contract")
+			}
+			let ts = if tStr == "Bool" { SmtSort.Bool } else { SmtSort.BV(tw) }
+			.(SpecSmtVal{ id: SmtCoerceTermWidth(ctx.prob, sv.id, ts, sv.isSigned); isSigned: SmtIsSignedType(tStr); linType: tStr }, "")
+		}
+		.Block(stmts, ht, tail) => {
+			let bLocs: Map[String, SpecSmtVal] = [:]
+			for k, v in locals { bLocs.Set(k, v) }
+			for st in stmts {
+				match *st {
+					.Binding(false, nm, _, _, rhs) => {
+						let .(rv, re) = SmtEncodeSpecExpr(ctx, rhs, bLocs, allowOld)
+						if re != "" { return .(SpecSmtVal{}, re) }
+						bLocs.Set(nm, rv)
+					}
+					_ => return .(SpecSmtVal{}, "unsupported statement inside L3 contract block")
+				}
+			}
+			if ht {
+				return SmtEncodeSpecExpr(ctx, tail, bLocs, allowOld)
+			}
+			.(SpecSmtVal{ id: ctx.prob.BoolLit(true); linType: "Bool" }, "")
+		}
+		.Call(callee, _, args) => {
+			var nm = ""
+			match callee.kind {
+				.Ident(s) => { nm = s }
+				_ => {}
+			}
+			if nm == "old" && args.Len() == 1 {
+				if !allowOld {
+					return .(SpecSmtVal{}, "old(...) not allowed in this L3 context")
+				}
+				return SmtEncodeSpecExpr(ctx, args[0], ctx.preLocals, false)
+			}
+			if nm == "implies" && args.Len() == 2 {
+				let .(av, ae) = SmtEncodeSpecExpr(ctx, args[0], locals, allowOld)
+				if ae != "" { return .(SpecSmtVal{}, ae) }
+				let .(bv, be) = SmtEncodeSpecExpr(ctx, args[1], locals, allowOld)
+				if be != "" { return .(SpecSmtVal{}, be) }
+				return .(SpecSmtVal{ id: ctx.prob.Implies(av.id, bv.id); linType: "Bool" }, "")
+			}
+			if (nm == "forall" || nm == "exists") && args.Len() == 2 {
+				let isForall = nm == "forall"
+				match args[1].kind {
+					.Lambda(lParams, lBody) => {
+						match args[0].kind {
+							.Binary(op, loE, hiE) => {
+								if (op == ".." || op == "..=") && lParams.Len() == 1 {
+									let .(loV, loErr) = SmtEncodeSpecExpr(ctx, loE, locals, allowOld)
+									if loErr != "" { return .(SpecSmtVal{}, loErr) }
+									let .(hiV, hiErr) = SmtEncodeSpecExpr(ctx, hiE, locals, allowOld)
+									if hiErr != "" { return .(SpecSmtVal{}, hiErr) }
+									let w = SmtSortWidth(ctx.prob.SortOf(loV.id))
+									var loConst: I64 = 0
+									var hiConst: I64 = -1
+									var isConstBounds = false
+									match ctx.prob.nodes[loV.id] {
+										.BvLit(lv, _) => match ctx.prob.nodes[hiV.id] {
+											.BvLit(hv, _) => {
+												loConst = lv as I64
+												hiConst = hv as I64
+												isConstBounds = true
+											}
+											_ => {}
+										}
+										_ => {}
+									}
+									let count = if isConstBounds {
+										let raw = if op == "..=" { hiConst - loConst + 1 } else { hiConst - loConst }
+										if raw < 0 { 0 } else { raw }
+									} else {
+										ctx.unwind
+									}
+									if count > ctx.unwind && ctx.unwind > 0 {
+										return .(SpecSmtVal{}, "quantifier range exceeds verify.unwind (" + ctx.unwind.ToString() + ")")
+									}
+									if !isConstBounds {
+										let uLimit = ctx.prob.BvLit(count as U64, w)
+										let dist = ctx.prob.BvOp("bvsub", hiV.id, loV.id)
+										let hasElems = ctx.prob.BvOp(
+											if op == "..=" {
+												if loV.isSigned { "bvsge" } else { "bvuge" }
+											} else {
+												if loV.isSigned { "bvsgt" } else { "bvugt" }
+											},
+											hiV.id,
+											loV.id,
+										)
+										let tooBig = ctx.prob.BvOp(
+											if op == "..=" { "bvuge" } else { "bvugt" },
+											dist,
+											uLimit,
+										)
+										ctx.unwindExceeded = ctx.prob.Or(ctx.unwindExceeded, ctx.prob.And(hasElems, tooBig))
+									}
+									var acc = ctx.prob.BoolLit(isForall)
+									var k: I64 = 0
+									for k < count {
+										let iLit = if isConstBounds {
+											ctx.prob.BvLit((loConst + k) as U64, w)
+										} else {
+											ctx.prob.BvOp("bvadd", loV.id, ctx.prob.BvLit(k as U64, w))
+										}
+										let inRange = if isConstBounds {
+											ctx.prob.BoolLit(true)
+										} else {
+											let cmpOp = if op == "..=" {
+												if loV.isSigned { "bvsle" } else { "bvule" }
+											} else {
+												if loV.isSigned { "bvslt" } else { "bvult" }
+											}
+											ctx.prob.BvOp(cmpOp, iLit, hiV.id)
+										}
+										let iLocs: Map[String, SpecSmtVal] = [:]
+										for lk, lv in locals { iLocs.Set(lk, lv) }
+										iLocs.Set(lParams[0].name, SpecSmtVal{ id: iLit; isSigned: loV.isSigned; linType: loV.linType })
+										let .(bv, be) = SmtEncodeSpecExpr(ctx, lBody, iLocs, false)
+										if be != "" { return .(SpecSmtVal{}, be) }
+										if isForall {
+											acc = ctx.prob.And(acc, ctx.prob.Implies(inRange, bv.id))
+										} else {
+											acc = ctx.prob.Or(acc, ctx.prob.And(inRange, bv.id))
+										}
+										k += 1
+									}
+									return .(SpecSmtVal{ id: acc; linType: "Bool" }, "")
+								}
+							}
+							_ => {}
+						}
+					}
+					_ => {}
+				}
+				return .(SpecSmtVal{}, "unsupported quantifier form in L3 contract")
+			}
+			// Inline `.lins` helper fun
+			if ctx.helpers.Has(nm) {
+				let hf = ctx.helpers.GetOr(nm, spec.SpecHelperFun{
+					file: ""
+					line: 0
+					name: ""
+					typeParams: []
+					params: []
+					hasRet: false
+					retType: syntax.DummyType()
+					whereBounds: []
+					items: []
+				})
+				if args.Len() != hf.params.Len() {
+					return .(SpecSmtVal{}, "helper fun '" + nm + "' arity mismatch")
+				}
+				let hLocs: Map[String, SpecSmtVal] = [:]
+				var ai: I64 = 0
+				for ai < args.Len() {
+					let .(av, ae) = SmtEncodeSpecExpr(ctx, args[ai], locals, allowOld)
+					if ae != "" { return .(SpecSmtVal{}, ae) }
+					hLocs.Set(hf.params[ai].name, av)
+					ai += 1
+				}
+				for it in hf.items {
+					match it {
+						.Let(ls) => {
+							let .(lv, le) = SmtEncodeSpecExpr(ctx, ls.value, hLocs, false)
+							if le != "" { return .(SpecSmtVal{}, le) }
+							hLocs.Set(ls.name, lv)
+						}
+						.Assert(ae, _) => {
+							return SmtEncodeSpecExpr(ctx, ae, hLocs, false)
+						}
+					}
+				}
+			}
+			.(SpecSmtVal{}, "unsupported call '" + nm + "' in L3 contract")
+		}
+		_ => .(SpecSmtVal{}, "unsupported expression in L3 contract")
+	}
+}
+
+// ============================================================================
+// Public Entry Point: `PrepareFuncBmc`
+// ============================================================================
+
+/// Lowers a single `.lins` function contract and its monomorphized `ir.IrFunc` into a `^SmtProblem`.
+pub fun PrepareFuncBmc(
+	merged: spec.MergedModuleSpec,
+	fn: spec.SpecFun,
+	prog: ^ir.IrProgram,
+	env: ^sem.TypeEnv,
+	unwindOverride: I64,
+) -> SmtPreparedProblem {
+	let contractKey = spec.SpecFunKey(fn.owner, fn.name)
+	let irFnOpt = SmtFindIrFunc(prog, fn)
+	let irFn = match irFnOpt {
+		.Some(f) => f
+		.None => return EmptySmtPrepared("no lowered IR function found for '" + contractKey + "'", contractKey, fn.file, fn.line)
+	}
+	if fn.typeParams.Len() > 0 {
+		return EmptySmtPrepared("generic contract '" + contractKey + "' requires monomorphic target", contractKey, fn.file, fn.line)
+	}
+	let visiting: Set[String] = []
+	let subsetErr = SmtCheckFuncSubset(prog, irFn, visiting, 0)
+	if subsetErr != "" {
+		return EmptySmtPrepared(subsetErr, contractKey, fn.file, fn.line)
+	}
+	let effUnwind = if unwindOverride > 0 {
+		unwindOverride
+	} else if fn.verify.hasVerify && fn.verify.hasUnwind && fn.verify.unwind > 0 {
+		fn.verify.unwind
+	} else {
+		16
+	}
+
+	let prob = NewSmtProblem()
+	let helpers: Map[String, spec.SpecHelperFun] = [:]
+	for hf in merged.helpers {
+		helpers.Set(hf.name, hf)
+	}
+
+	// Declare symbolic parameters
+	let argVals: List[SymVal] = []
+	let preLocals: Map[String, SpecSmtVal] = [:]
+	var pi: I64 = 0
+	for pi < fn.params.Len() && pi < irFn.params.Len() {
+		let sp = fn.params[pi]
+		let ip = irFn.params[pi]
+		let pName = if sp.isSelf { "self" } else { sp.name }
+		let pType = env.ResolveTypeStrCtx(if sp.isSelf { fn.owner } else { sem.TypeNodeToStr(sp.typ) }, "", 0)
+		match ip.kind {
+			.Aggregate(lid) => {
+				if lid < 0 || lid >= prog.layouts.Len() {
+					return EmptySmtPrepared("missing layout for parameter '" + pName + "'", contractKey, fn.file, fn.line)
+				}
+				let lay = prog.layouts[lid]
+				let bytes: Map[I64, I64] = [:]
+				for fl in lay.fields {
+					match SmtKindToSort(fl.kind) {
+						.Some(fs) => {
+							let vName = "__p_" + pName + "_" + fl.name
+							let vid = prob.DeclareVar(vName, fs)
+							prob.TrackVar(vName, pName + "." + fl.name, fs, SmtKindIsSigned(fl.kind), true, false, fl.linType)
+							bytes.Set(fl.offset, vid)
+						}
+						.None => return EmptySmtPrepared("nested aggregate parameter field '" + fl.name + "' not yet supported in L3", contractKey, fn.file, fn.line)
+					}
+				}
+				argVals.Push(.Agg(lid, bytes))
+				preLocals.Set(pName, SpecSmtVal{ isAgg: true; layoutId: lid; aggBytes: bytes; linType: pType })
+			}
+			_ => {
+				match SmtKindToSort(ip.kind) {
+					.Some(ps) => {
+						let vName = "__p_" + pName
+						let vid = prob.DeclareVar(vName, ps)
+						prob.TrackVar(vName, pName, ps, SmtKindIsSigned(ip.kind), true, false, pType)
+						argVals.Push(.Term(vid))
+						preLocals.Set(pName, SpecSmtVal{ id: vid; isSigned: SmtKindIsSigned(ip.kind); linType: pType })
+					}
+					.None => return EmptySmtPrepared("unsupported parameter sort for '" + pName + "'", contractKey, fn.file, fn.line)
+				}
+			}
+		}
+		pi += 1
+	}
+
+	// Symbolically execute IR function
+	var bmc = BmcCtx{
+		prob: prob
+		prog: prog
+		env: env
+		unwind: effUnwind
+		trapCond: prob.BoolLit(false)
+		unwindExceeded: prob.BoolLit(false)
+	}
+	let .(resSym, retCond, execErr) = bmc.ExecFunc(irFn, argVals, prob.BoolLit(true), 0)
+	if execErr != "" {
+		return EmptySmtPrepared(execErr, contractKey, fn.file, fn.line)
+	}
+	_ = retCond
+
+	// Convert return value to SpecSmtVal and track scalar result for counterexample reporting
+	let retTypeStr = env.ResolveTypeStrCtx(if fn.hasRet { sem.TypeNodeToStr(fn.retType) } else { "Unit" }, "", 0)
+	let resVal = match resSym {
+		.Term(tid) => {
+			let rs = prob.SortOf(tid)
+			let rName = "__res"
+			let rVar = prob.DeclareVar(rName, rs)
+			prob.Assert(prob.Eq(rVar, tid))
+			prob.TrackVar(rName, "res", rs, SmtKindIsSigned(irFn.retKind), false, true, retTypeStr)
+			prob.hasResult = true
+			prob.resultVar = rName
+			prob.resultSort = rs
+			prob.resultIsSigned = SmtKindIsSigned(irFn.retKind)
+			prob.resultLinType = retTypeStr
+			SpecSmtVal{ id: tid; isSigned: SmtKindIsSigned(irFn.retKind); linType: retTypeStr }
+		}
+		.Agg(lid, bytes) => {
+			if lid >= 0 && lid < prog.layouts.Len() && prog.layouts[lid].isEnum && prog.layouts[lid].nicheKind == 0 {
+				let tagT = bytes.GetOr(0, prob.BvLit(0u64, 32))
+				let rName = "__res_tag"
+				let rVar = prob.DeclareVar(rName, prob.SortOf(tagT))
+				prob.Assert(prob.Eq(rVar, tagT))
+				prob.TrackVar(rName, "res.tag", prob.SortOf(tagT), false, false, true, retTypeStr)
+				prob.hasResult = true
+				prob.resultVar = rName
+				prob.resultSort = prob.SortOf(tagT)
+				prob.resultIsSigned = false
+				prob.resultLinType = retTypeStr
+			}
+			SpecSmtVal{ isAgg: true; layoutId: lid; aggBytes: bytes; linType: retTypeStr }
+		}
+		.Uninit => SpecSmtVal{ id: prob.BvLit(0u64, 64); linType: "Unit" }
+		_ => return EmptySmtPrepared("unsupported symbolic return value in L3", contractKey, fn.file, fn.line)
+	}
+
+	let specCtx = box SpecSmtEnv{
+		prob: prob
+		prog: prog
+		env: env
+		helpers: helpers
+		unwind: effUnwind
+		preLocals: preLocals
+		unwindExceeded: prob.BoolLit(false)
+		matchTrap: prob.BoolLit(false)
+	}
+
+	// Encode input invariants & `requires` as assumptions
+	for inv in merged.invariants {
+		let invT = env.ResolveTypeStrCtx(inv.targetType, "", 0)
+		for pName, pv in preLocals {
+			if pv.linType == invT || pv.linType == inv.targetType {
+				let iLocs: Map[String, SpecSmtVal] = ["self": pv]
+				for it in inv.items {
+					match it {
+						.Let(ls) => {
+							let .(lv, le) = SmtEncodeSpecExpr(specCtx, ls.value, iLocs, false)
+							if le != "" { return EmptySmtPrepared(le, contractKey, fn.file, fn.line) }
+							iLocs.Set(ls.name, lv)
+						}
+						.Assert(ae, _) => {
+							let .(av, aerr) = SmtEncodeSpecExpr(specCtx, ae, iLocs, false)
+							if aerr != "" { return EmptySmtPrepared(aerr, contractKey, fn.file, fn.line) }
+							prob.Assert(SmtCoerceTermWidth(prob, av.id, .Bool, false))
+						}
+					}
+				}
+			}
+		}
+	}
+	for rq in fn.requires {
+		let rLocs: Map[String, SpecSmtVal] = [:]
+		for k, v in preLocals { rLocs.Set(k, v) }
+		for it in rq.items {
+			match it {
+				.Let(ls) => {
+					let .(lv, le) = SmtEncodeSpecExpr(specCtx, ls.value, rLocs, false)
+					if le != "" { return EmptySmtPrepared(le, contractKey, fn.file, fn.line) }
+					rLocs.Set(ls.name, lv)
+				}
+				.Assert(ae, _) => {
+					let .(av, aerr) = SmtEncodeSpecExpr(specCtx, ae, rLocs, false)
+					if aerr != "" { return EmptySmtPrepared(aerr, contractKey, fn.file, fn.line) }
+					prob.Assert(SmtCoerceTermWidth(prob, av.id, .Bool, false))
+				}
+			}
+		}
+	}
+
+	// Encode `ensures` & post-invariants as negated safety/postcondition goal
+	var allProps = prob.BoolLit(true)
+	for en in fn.ensures {
+		let eLocs: Map[String, SpecSmtVal] = [:]
+		for k, v in preLocals { eLocs.Set(k, v) }
+		let resBinder = if en.binder != "" { en.binder } else { "res" }
+		eLocs.Set(resBinder, resVal)
+		for it in en.items {
+			match it {
+				.Let(ls) => {
+					let .(lv, le) = SmtEncodeSpecExpr(specCtx, ls.value, eLocs, true)
+					if le != "" { return EmptySmtPrepared(le, contractKey, fn.file, fn.line) }
+					eLocs.Set(ls.name, lv)
+				}
+				.Assert(ae, _) => {
+					let .(av, aerr) = SmtEncodeSpecExpr(specCtx, ae, eLocs, true)
+					if aerr != "" { return EmptySmtPrepared(aerr, contractKey, fn.file, fn.line) }
+					allProps = prob.And(allProps, SmtCoerceTermWidth(prob, av.id, .Bool, false))
+				}
+			}
+		}
+	}
+	for inv in merged.invariants {
+		let invT = env.ResolveTypeStrCtx(inv.targetType, "", 0)
+		if retTypeStr == invT || retTypeStr == inv.targetType {
+			let iLocs: Map[String, SpecSmtVal] = ["self": resVal]
+			for it in inv.items {
+				match it {
+					.Let(ls) => {
+						let .(lv, le) = SmtEncodeSpecExpr(specCtx, ls.value, iLocs, false)
+						if le != "" { return EmptySmtPrepared(le, contractKey, fn.file, fn.line) }
+						iLocs.Set(ls.name, lv)
+					}
+					.Assert(ae, _) => {
+						let .(av, aerr) = SmtEncodeSpecExpr(specCtx, ae, iLocs, false)
+						if aerr != "" { return EmptySmtPrepared(aerr, contractKey, fn.file, fn.line) }
+						allProps = prob.And(allProps, SmtCoerceTermWidth(prob, av.id, .Bool, false))
+					}
+				}
+			}
+		}
+	}
+
+	// Assert violation: (reachable trap) OR NOT(all postconditions) [OR unwindExceeded]
+	let totalTrap = prob.Or(bmc.trapCond, specCtx.matchTrap)
+	let totalUnwind = prob.Or(bmc.unwindExceeded, specCtx.unwindExceeded)
+	let propViol = prob.Or(totalTrap, prob.Not(allProps))
+	prob.hasTrapCond = true
+	prob.trapCond = totalTrap
+	prob.hasPropCond = true
+	prob.propViolationCond = propViol
+	prob.violatedDesc = if fn.ensures.Len() > 0 {
+		"ensures postcondition or safety invariant violated"
+	} else {
+		"runtime trap (panic/div-by-zero/bounds) reachable"
+	}
+	if totalUnwind != prob.BoolLit(false) {
+		prob.hasUnwindCond = true
+		prob.unwindCond = totalUnwind
+		prob.Assert(prob.Or(propViol, totalUnwind))
+	} else {
+		prob.Assert(propViol)
+	}
+
+	SmtPreparedProblem{
+		ok: true
+		unsupportedReason: ""
+		contract: contractKey
+		file: fn.file
+		line: fn.line
+		smtLib2: EmitSmtLib2(prob)
+		problem: prob
+	}
+}
