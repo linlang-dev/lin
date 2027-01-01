@@ -1,0 +1,1684 @@
+//! On-demand L4 Lean 4 sidecar exporter (`lin spec export --backend lean4`).
+//!
+//! Strictly 100% pure (zero host I/O, zero reverse deps from `syntax`/`sem`/`ir`/`backend`).
+//! Reads monomorphized `ir.IrProgram`, `sem.TypeEnv`, and `spec.MergedModuleSpec`,
+//! and emits self-contained Lean 4 `inductive` / `structure` / `def` / `theorem ... := by sorry`
+//! skeletons plus `lean-toolchain` and `lakefile.lean`.
+
+import std.strings
+import diag
+import syntax
+import sem
+import ir
+import tools.spec
+
+// ============================================================================
+// Public Result Contracts
+// ============================================================================
+
+pub struct Lean4ExportFile {
+	pub relPath: String
+	pub content: String
+}
+
+pub struct Lean4ExportItemResult {
+	pub contract: String
+	pub file: String
+	pub line: I64
+	pub status: String // "exported" | "failed"
+	pub code: String // "" | "SPEC010"
+	pub message: String = ""
+	pub outRelPath: String = ""
+}
+
+pub struct Lean4ExportResult {
+	pub files: List[Lean4ExportFile] = []
+	pub items: List[Lean4ExportItemResult] = []
+	pub errors: List[diag.Diagnostic] = []
+}
+
+// ============================================================================
+// Naming & Type Mapping Helpers
+// ============================================================================
+
+fun Lean4Diag(file: String, line: I64, msg: String) -> diag.Diagnostic {
+	let ln = if line > 0 { line } else { 1 }
+	diag.NewDiagAt(.SPEC010, file, diag.PackSpan(ln, 1, 1), msg)
+}
+
+fun Lean4SanitizeIdent(raw: String) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	let n = raw.Len()
+	for i < n {
+		let b = raw.ByteAt(i)
+		if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_' {
+			sb.AppendByte(b)
+		} else {
+			sb.AppendByte(b'_')
+		}
+		i += 1
+	}
+	let out = sb.Build()
+	if out == "" {
+		return "specItem"
+	}
+	let f0 = out.ByteAt(0)
+	if f0 >= b'0' && f0 <= b'9' {
+		return "n_" + out
+	}
+	out
+}
+
+fun Lean4PascalSegment(raw: String) -> String {
+	let s = Lean4SanitizeIdent(raw)
+	if s == "" {
+		return "Mod"
+	}
+	let b0 = s.ByteAt(0)
+	if b0 >= b'a' && b0 <= b'z' {
+		let up = (b0 - 32u8)
+		let sb = StringBuilder.New()
+		sb.AppendByte(up)
+		if s.Len() > 1 {
+			sb.Append(s.Slice(1, s.Len()))
+		}
+		return sb.Build()
+	}
+	s
+}
+
+fun Lean4DeriveModName(merged: spec.MergedModuleSpec) -> String {
+	if merged.modulePath != "" && merged.modulePath != "." {
+		let sb = StringBuilder.New()
+		var start: I64 = 0
+		var i: I64 = 0
+		let n = merged.modulePath.Len()
+		for i <= n {
+			if i == n || merged.modulePath.ByteAt(i) == b'.' {
+				if i > start {
+					sb.Append(Lean4PascalSegment(merged.modulePath.Slice(start, i)))
+				}
+				start = i + 1
+			}
+			i += 1
+		}
+		let built = sb.Build()
+		if built != "" {
+			return built
+		}
+	}
+	if merged.files.Len() > 0 {
+		var p = merged.files[0].Replace("\\", "/")
+		var slash: I64 = -1
+		var i: I64 = 0
+		for i < p.Len() {
+			if p.ByteAt(i) == b'/' {
+				slash = i
+			}
+			i += 1
+		}
+		var base = if slash >= 0 && slash + 1 < p.Len() {
+			p.Slice(slash + 1, p.Len())
+		} else {
+			p
+		}
+		if base.EndsWith(".lins") {
+			base = base.Slice(0, base.Len() - 5)
+		} else if base.EndsWith(".lin") {
+			base = base.Slice(0, base.Len() - 4)
+		}
+		if base != "" {
+			return Lean4PascalSegment(base)
+		}
+	}
+	"SpecExport"
+}
+
+fun Lean4ShortTypeName(raw: String) -> String {
+	var s = raw
+	if s.StartsWith("mod_") {
+		var lastUs: I64 = -1
+		var i: I64 = 0
+		for i < s.Len() {
+			if s.ByteAt(i) == b'_' {
+				lastUs = i
+			}
+			i += 1
+		}
+		if lastUs >= 0 && lastUs + 1 < s.Len() {
+			return s.Slice(lastUs + 1, s.Len())
+		}
+	}
+	s
+}
+
+fun Lean4IsSignedInt(t: String) -> Bool {
+	match t {
+		"I8" | "I16" | "I32" | "I64" | "ISize" => true
+		_ => false
+	}
+}
+
+fun Lean4IsUnsignedInt(t: String) -> Bool {
+	match t {
+		"U8" | "U16" | "U32" | "U64" | "USize" => true
+		_ => false
+	}
+}
+
+fun Lean4IsScalarPureType(t: String) -> Bool {
+	t == "Bool" || t == "Unit" || Lean4IsSignedInt(t) || Lean4IsUnsignedInt(t)
+}
+
+fun Lean4SplitTopComma(s: String) -> List[String] {
+	let out: List[String] = []
+	var depth: I64 = 0
+	var start: I64 = 0
+	var i: I64 = 0
+	let n = s.Len()
+	for i < n {
+		let b = s.ByteAt(i)
+		if b == b'[' || b == b'(' {
+			depth += 1
+		} else if b == b']' || b == b')' {
+			if depth > 0 { depth -= 1 }
+		} else if b == b',' && depth == 0 {
+			out.Push(s.Slice(start, i).Trim())
+			start = i + 1
+		}
+		i += 1
+	}
+	let tail = s.Slice(start, n).Trim()
+	if tail != "" {
+		out.Push(tail)
+	}
+	out
+}
+
+fun Lean4FindLayout(prog: ^ir.IrProgram, rawT: String) -> ?^ir.IrTypeLayout {
+	if prog.layoutByType.Has(rawT) {
+		let lid = prog.layoutByType.GetOr(rawT, -1)
+		if lid >= 0 && lid < prog.layouts.Len() {
+			return .Some(prog.layouts[lid])
+		}
+	}
+	for lay in prog.layouts {
+		if lay.linType == rawT || lay.key == rawT {
+			return .Some(lay)
+		}
+	}
+	.None
+}
+
+fun Lean4MapTypeStr(raw: String, env: ^sem.TypeEnv, prog: ^ir.IrProgram) -> struct(String, String) {
+	let t = env.ResolveTypeStrCtx(raw.Trim(), "", 0)
+	match t {
+		"Bool" => .("Bool", "")
+		"Unit" => .("Unit", "")
+		"U8" => .("UInt8", "")
+		"U16" => .("UInt16", "")
+		"U32" => .("UInt32", "")
+		"U64" | "USize" => .("UInt64", "")
+		"I8" | "I16" | "I32" | "I64" | "ISize" => .("Int", "")
+		"String" => .("", "String type is outside pure Lean 4 export subset")
+		_ => {
+			if t.StartsWith("^") || t.StartsWith("*") {
+				return .("", "pointer/reference type '" + t + "' is outside pure Lean 4 export subset")
+			}
+			if t.StartsWith("dyn ") {
+				return .("", "dyn trait object '" + t + "' is outside pure Lean 4 export subset")
+			}
+			if t.StartsWith("?") {
+				let .(inner, err) = Lean4MapTypeStr(t.Slice(1, t.Len()), env, prog)
+				if err != "" { return .("", err) }
+				return .("(Option " + inner + ")", "")
+			}
+			if sem.IsListType(t) || sem.IsMapType(t) || sem.IsSetType(t) || sem.IsSliceType(t) {
+				return .("", "GC collection type '" + t + "' is outside pure Lean 4 export subset")
+			}
+			if t.StartsWith("Result__") {
+				if env.enums.Has(t) {
+					let em = env.enums.GetOr(t, sem.DummyEnumMeta())
+					if em.variantFieldTypes.Len() >= 2 && em.variantFieldTypes[0].Len() == 1 && em.variantFieldTypes[1].Len() == 1 {
+						let .(okT, okE) = Lean4MapTypeStr(em.variantFieldTypes[0][0], env, prog)
+						if okE != "" { return .("", okE) }
+						let .(erT, erE) = Lean4MapTypeStr(em.variantFieldTypes[1][0], env, prog)
+						if erE != "" { return .("", erE) }
+						return .("(Except " + erT + " " + okT + ")", "")
+					}
+				}
+				match Lean4FindLayout(prog, t) {
+					.Some(lay) => {
+						if lay.variants.Len() >= 2 && lay.variants[0].fields.Len() == 1 && lay.variants[1].fields.Len() == 1 {
+							let .(okT, okE) = Lean4MapTypeStr(lay.variants[0].fields[0].linType, env, prog)
+							if okE != "" { return .("", okE) }
+							let .(erT, erE) = Lean4MapTypeStr(lay.variants[1].fields[0].linType, env, prog)
+							if erE != "" { return .("", erE) }
+							return .("(Except " + erT + " " + okT + ")", "")
+						}
+					}
+					.None => {}
+				}
+				return .("", "unable to resolve Result type '" + t + "'")
+			}
+			if t.StartsWith("Option__") {
+				if env.enums.Has(t) {
+					let em = env.enums.GetOr(t, sem.DummyEnumMeta())
+					if em.variantFieldTypes.Len() >= 2 && em.variantFieldTypes[1].Len() == 1 {
+						let .(inT, inE) = Lean4MapTypeStr(em.variantFieldTypes[1][0], env, prog)
+						if inE != "" { return .("", inE) }
+						return .("(Option " + inT + ")", "")
+					}
+				}
+				return .("", "unable to resolve Option type '" + t + "'")
+			}
+			let br = t.IndexOf("[") ?? -1
+			if br > 0 && t.EndsWith("]") {
+				let base = t.Slice(0, br)
+				let args = Lean4SplitTopComma(t.Slice(br + 1, t.Len() - 1))
+				if base == "Result" && args.Len() == 2 {
+					let .(okT, okE) = Lean4MapTypeStr(args[0], env, prog)
+					if okE != "" { return .("", okE) }
+					let .(erT, erE) = Lean4MapTypeStr(args[1], env, prog)
+					if erE != "" { return .("", erE) }
+					return .("(Except " + erT + " " + okT + ")", "")
+				}
+				if base == "Option" && args.Len() == 1 {
+					let .(inT, inE) = Lean4MapTypeStr(args[0], env, prog)
+					if inE != "" { return .("", inE) }
+					return .("(Option " + inT + ")", "")
+				}
+				if base == "Array" && args.Len() == 2 {
+					let .(elT, elE) = Lean4MapTypeStr(args[0], env, prog)
+					if elE != "" { return .("", elE) }
+					return .("(Array " + elT + ")", "")
+				}
+				return .("", "generic type '" + t + "' is outside pure Lean 4 export subset")
+			}
+			if env.enums.Has(t) || env.structs.Has(t) {
+				return .(Lean4SanitizeIdent(Lean4ShortTypeName(t)), "")
+			}
+			match Lean4FindLayout(prog, t) {
+				.Some(lay) => {
+					if lay.isEnum || lay.isAggregate {
+						return .(Lean4SanitizeIdent(Lean4ShortTypeName(lay.linType)), "")
+					}
+				}
+				.None => {}
+			}
+			.("", "unsupported type '" + t + "' in Lean 4 export")
+		}
+	}
+}
+
+fun Lean4MapTypeNode(tn: ^syntax.TypeNode, env: ^sem.TypeEnv, prog: ^ir.IrProgram) -> struct(String, String) {
+	match *tn {
+		.Result(okT, errT) => {
+			let .(o, oe) = Lean4MapTypeNode(okT, env, prog)
+			if oe != "" { return .("", oe) }
+			let .(e, ee) = Lean4MapTypeNode(errT, env, prog)
+			if ee != "" { return .("", ee) }
+			.("(Except " + e + " " + o + ")", "")
+		}
+		.Optional(sub) => {
+			let .(s, se) = Lean4MapTypeNode(sub, env, prog)
+			if se != "" { return .("", se) }
+			.("(Option " + s + ")", "")
+		}
+		_ => Lean4MapTypeStr(sem.TypeNodeToStr(tn), env, prog)
+	}
+}
+
+// ============================================================================
+// IR Lookup & Subset Eligibility Gate
+// ============================================================================
+
+fun Lean4FindIrFunc(prog: ^ir.IrProgram, fn: spec.SpecFun) -> ?^ir.IrFunc {
+	let fullKey = spec.SpecFunKey(fn.owner, fn.name)
+	for f in prog.funcs {
+		if f.isBodyLowered && f.linName == fullKey {
+			return .Some(f)
+		}
+	}
+	let expectedFree = "lin_fn_" + fn.name
+	let expectedMethod = if fn.owner != "" { "lin_m_" + fn.owner + "_" + fn.name } else { "" }
+	for f in prog.funcs {
+		if !f.isBodyLowered {
+			continue
+		}
+		if fn.owner == "" && (f.name == expectedFree || f.name == fn.name) {
+			return .Some(f)
+		}
+		if expectedMethod != "" && (f.name == expectedMethod || f.name.EndsWith("_" + fn.owner + "_" + fn.name)) {
+			return .Some(f)
+		}
+	}
+	for f in prog.funcs {
+		if f.isBodyLowered && fn.owner == "" && f.name.EndsWith("_" + fn.name) {
+			return .Some(f)
+		}
+	}
+	.None
+}
+
+fun Lean4FindIrFuncBySym(prog: ^ir.IrProgram, sym: String) -> ?^ir.IrFunc {
+	if prog.funcByName.Has(sym) {
+		let fid = prog.funcByName.GetOr(sym, -1)
+		if fid >= 0 && fid < prog.funcs.Len() {
+			return .Some(prog.funcs[fid])
+		}
+	}
+	.None
+}
+
+fun Lean4HasCfgCycle(irFn: ^ir.IrFunc, bid: I64, visited: Set[I64], onStack: Set[I64]) -> Bool {
+	if bid < 0 || bid >= irFn.blocks.Len() {
+		return false
+	}
+	if onStack.Has(bid) {
+		return true
+	}
+	if visited.Has(bid) {
+		return false
+	}
+	visited.Add(bid)
+	onStack.Add(bid)
+	let bb = irFn.blocks[bid]
+	match bb.term {
+		.Br(t) => if Lean4HasCfgCycle(irFn, t, visited, onStack) { return true }
+		.CondBr(_, t, f) => {
+			if Lean4HasCfgCycle(irFn, t, visited, onStack) { return true }
+			if Lean4HasCfgCycle(irFn, f, visited, onStack) { return true }
+		}
+		.Switch(_, _, ts, d) => {
+			for t in ts {
+				if Lean4HasCfgCycle(irFn, t, visited, onStack) { return true }
+			}
+			if Lean4HasCfgCycle(irFn, d, visited, onStack) { return true }
+		}
+		_ => {}
+	}
+	_ = onStack.Delete(bid)
+	false
+}
+
+fun Lean4CollectTypeDeps(
+	rawT: String,
+	env: ^sem.TypeEnv,
+	prog: ^ir.IrProgram,
+	seen: Set[String],
+	enumsOut: List[String],
+	structsOut: List[String],
+) -> String {
+	let t = env.ResolveTypeStrCtx(rawT.Trim(), "", 0)
+	if Lean4IsScalarPureType(t) || seen.Has(t) {
+		return ""
+	}
+	let .(mapped, mapErr) = Lean4MapTypeStr(t, env, prog)
+	if mapErr != "" {
+		return mapErr
+	}
+	_ = mapped
+	seen.Add(t)
+	if t.StartsWith("Result__") {
+		if env.enums.Has(t) {
+			let em = env.enums.GetOr(t, sem.DummyEnumMeta())
+			if em.variantFieldTypes.Len() >= 2 && em.variantFieldTypes[0].Len() == 1 && em.variantFieldTypes[1].Len() == 1 {
+				let e1 = Lean4CollectTypeDeps(em.variantFieldTypes[0][0], env, prog, seen, enumsOut, structsOut)
+				if e1 != "" { return e1 }
+				return Lean4CollectTypeDeps(em.variantFieldTypes[1][0], env, prog, seen, enumsOut, structsOut)
+			}
+		}
+		return ""
+	}
+	if t.StartsWith("Option__") {
+		if env.enums.Has(t) {
+			let em = env.enums.GetOr(t, sem.DummyEnumMeta())
+			if em.variantFieldTypes.Len() >= 2 && em.variantFieldTypes[1].Len() == 1 {
+				return Lean4CollectTypeDeps(em.variantFieldTypes[1][0], env, prog, seen, enumsOut, structsOut)
+			}
+		}
+		return ""
+	}
+	if env.enums.Has(t) {
+		let em = env.enums.GetOr(t, sem.DummyEnumMeta())
+		for vfts in em.variantFieldTypes {
+			for ft in vfts {
+				let se = Lean4CollectTypeDeps(ft, env, prog, seen, enumsOut, structsOut)
+				if se != "" { return se }
+			}
+		}
+		enumsOut.Push(t)
+		return ""
+	}
+	if env.structs.Has(t) {
+		let sm = env.structs.GetOr(t, sem.DummyStructMeta())
+		for ft in sm.fieldTypes {
+			let se = Lean4CollectTypeDeps(ft, env, prog, seen, enumsOut, structsOut)
+			if se != "" { return se }
+		}
+		structsOut.Push(t)
+		return ""
+	}
+	""
+}
+
+fun Lean4CheckFuncEligible(
+	prog: ^ir.IrProgram,
+	env: ^sem.TypeEnv,
+	irFn: ^ir.IrFunc,
+	visiting: Set[String],
+	depth: I64,
+	calleesOut: List[^ir.IrFunc],
+	seenCallees: Set[String],
+	typeSeen: Set[String],
+	enumsOut: List[String],
+	structsOut: List[String],
+) -> String {
+	if depth > 8 {
+		return "call depth exceeds Lean 4 export limit (8)"
+	}
+	if !irFn.isBodyLowered {
+		return "function body is not lowered: " + irFn.name
+	}
+	if visiting.Has(irFn.name) {
+		return "recursive cycle in '" + irFn.name + "' is not supported by Lean 4 exporter"
+	}
+	visiting.Add(irFn.name)
+
+	for p in irFn.params {
+		if p.kind == .F32 || p.kind == .F64 {
+			return "floating-point parameter '" + p.name + "' is outside pure Lean 4 export subset"
+		}
+		if p.kind == .Ref || p.kind == .Ptr {
+			return "pointer/reference parameter '" + p.name + "' is outside pure Lean 4 export subset"
+		}
+		let te = Lean4CollectTypeDeps(p.linType, env, prog, typeSeen, enumsOut, structsOut)
+		if te != "" { return te }
+	}
+	if irFn.retKind == .F32 || irFn.retKind == .F64 {
+		return "floating-point return type is outside pure Lean 4 export subset"
+	}
+	if irFn.retKind == .Ref || irFn.retKind == .Ptr {
+		return "pointer/reference return type is outside pure Lean 4 export subset"
+	}
+	let rte = Lean4CollectTypeDeps(irFn.retType, env, prog, typeSeen, enumsOut, structsOut)
+	if rte != "" { return rte }
+
+	let cVis: Set[I64] = []
+	let cStk: Set[I64] = []
+	if Lean4HasCfgCycle(irFn, 0, cVis, cStk) {
+		return "loop/cyclic CFG in '" + irFn.name + "' is not supported by Lean 4 exporter"
+	}
+
+	for bb in irFn.blocks {
+		for inst in bb.insts {
+			match inst {
+				.ConstFloat(_, _, _) => return "floating-point constant is outside pure Lean 4 export subset"
+				.GcAlloc(_, _, _) => return "GC allocation is outside pure Lean 4 export subset"
+				.GcLoad(_, _, _, _, _) | .GcStore(_, _, _, _, _) => return "GC heap access is outside pure Lean 4 export subset"
+				.RawLoad(_, _, _, _, _) | .RawStore(_, _, _, _, _) => return "raw pointer access is outside pure Lean 4 export subset"
+				.CallExtern(_, _, _, _, _, _, _, _) => return "extern call is outside pure Lean 4 export subset"
+				.CallIndirect(_, _, _, _, _, _) => return "indirect call is outside pure Lean 4 export subset"
+				.CallDyn(_, _, _, _, _, _) => return "dynamic trait call is outside pure Lean 4 export subset"
+				.InlineAsm(_, _, _, _) => return "inline asm is outside pure Lean 4 export subset"
+				.PinEnter(_) | .PinExit(_) => return "pin operation is outside pure Lean 4 export subset"
+				.DeferPush(_, _, _) | .DeferMark(_) | .DeferRunUntil(_) => return "defer is outside pure Lean 4 export subset"
+				.RecoverCall(_, _, _, _, _) => return "recover is outside pure Lean 4 export subset"
+				.MakeClosure(_, _, _) => return "closure allocation is outside pure Lean 4 export subset"
+				.MakeDynBox(_, _, _) | .DynIsType(_, _, _) | .DynDowncast(_, _, _, _, _) => return "dyn trait object is outside pure Lean 4 export subset"
+				.AtomicOp(_, _, _, _, _, _) => return "atomic operation is outside pure Lean 4 export subset"
+				.GlobalAddr(_, _) => return "global variable access is outside pure Lean 4 export subset"
+				.FuncAddr(_, _) => return "function pointer value is outside pure Lean 4 export subset"
+				.IndexAddr(_, _, _, _) => return "array indexing is outside pure Lean 4 export subset"
+				.BinOp(_, op, _, _, k) => {
+					if k == .F32 || k == .F64 {
+						return "floating-point operation is outside pure Lean 4 export subset"
+					}
+					if (op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>") &&
+							(k == .I8 || k == .I16 || k == .I32 || k == .I64) {
+						return "bitwise operations on signed integers cannot be exported to Lean 4 Int; use unsigned types"
+					}
+				}
+				.UnaryOp(_, op, _, k) => {
+					if k == .F32 || k == .F64 {
+						return "floating-point operation is outside pure Lean 4 export subset"
+					}
+					if op == "~" && (k == .I8 || k == .I16 || k == .I32 || k == .I64) {
+						return "bitwise operations on signed integers cannot be exported to Lean 4 Int; use unsigned types"
+					}
+				}
+				.Cmp(_, _, _, _, k) => {
+					if k == .F32 || k == .F64 {
+						return "floating-point operation is outside pure Lean 4 export subset"
+					}
+				}
+				.CallDirect(_, sym, _, _, _) => {
+					if sym == "lin_panic" || sym == "lin_panic_str" || sym == "lin_assert_fail" {
+						// maps to panic!
+					} else {
+						match Lean4FindIrFuncBySym(prog, sym) {
+							.Some(callee) => {
+								let se = Lean4CheckFuncEligible(prog, env, callee, visiting, depth + 1, calleesOut, seenCallees, typeSeen, enumsOut, structsOut)
+								if se != "" { return se }
+								if !seenCallees.Has(callee.name) {
+									seenCallees.Add(callee.name)
+									calleesOut.Push(callee)
+								}
+							}
+							.None => return "unresolved direct call '" + sym + "' is outside pure Lean 4 export subset"
+						}
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+	_ = visiting.Delete(irFn.name)
+	""
+}
+
+// ============================================================================
+// Structured Lean 4 `def` Lowering from Acyclic Typed IR
+// ============================================================================
+
+enum L4SymVal {
+	Uninit
+	Expr(String, String) // (leanExpr, linType)
+	Ptr(I64, I64) // (slotId, offset)
+	Agg(I64, Map[I64, L4SymVal]) // (layoutId, byteOffset -> val)
+	StrDummy
+}
+
+struct L4Slot {
+	pub layoutId: I64
+	pub size: I64
+	pub bytes: Map[I64, L4SymVal]
+}
+
+fun L4CloneSlot(s: L4Slot) -> L4Slot {
+	let nb: Map[I64, L4SymVal] = [:]
+	for k, v in s.bytes { nb.Set(k, v) }
+	L4Slot{ layoutId: s.layoutId; size: s.size; bytes: nb }
+}
+
+fun L4CloneSlots(src: Map[I64, L4Slot]) -> Map[I64, L4Slot] {
+	let ns: Map[I64, L4Slot] = [:]
+	for k, v in src { ns.Set(k, L4CloneSlot(v)) }
+	ns
+}
+
+fun L4CloneVRegs(src: Map[I64, L4SymVal]) -> Map[I64, L4SymVal] {
+	let nv: Map[I64, L4SymVal] = [:]
+	for k, v in src { nv.Set(k, v) }
+	nv
+}
+
+fun L4IntLit(val: I64, k: ir.IrValKind) -> String {
+	match k {
+		.Bool => if val != 0 { "true" } else { "false" }
+		.U8 => "(" + ((val as U64) & 0xffu64).ToString() + " : UInt8)"
+		.U16 => "(" + ((val as U64) & 0xffffu64).ToString() + " : UInt16)"
+		.U32 => "(" + ((val as U64) & 0xffffffffu64).ToString() + " : UInt32)"
+		.U64 => "(" + (val as U64).ToString() + " : UInt64)"
+		_ => "(" + val.ToString() + " : Int)"
+	}
+}
+
+fun L4KindToLinType(k: ir.IrValKind) -> String {
+	match k {
+		.Bool => "Bool"
+		.I8 => "I8"
+		.I16 => "I16"
+		.I32 => "I32"
+		.I64 => "I64"
+		.U8 => "U8"
+		.U16 => "U16"
+		.U32 => "U32"
+		.U64 => "U64"
+		_ => "Unit"
+	}
+}
+
+fun L4ValToLeanExpr(prog: ^ir.IrProgram, env: ^sem.TypeEnv, v: L4SymVal, expectedType: String) -> String {
+	match v {
+		.Expr(ex, _) => ex
+		.Agg(lid, bytes) => {
+			if lid < 0 || lid >= prog.layouts.Len() {
+				return "()"
+			}
+			let lay = prog.layouts[lid]
+			if lay.linType.StartsWith("Result__") && lay.nicheKind == 0 && lay.variants.Len() >= 2 {
+				let tagExpr = match bytes.GetOr(0, .Expr("0", "I64")) {
+					.Expr(te, _) => te
+					_ => "0"
+				}
+				let isErr = tagExpr == "1" || tagExpr.StartsWith("(1 :")
+				let vIdx: I64 = if isErr { 1 } else { 0 }
+				let vr = lay.variants[vIdx]
+				let ctor = if isErr { "Except.error" } else { "Except.ok" }
+				if vr.fields.Len() == 1 {
+					let fl = vr.fields[0]
+					let payVal = bytes.GetOr(lay.payloadOffset + fl.offset, .Uninit)
+					let payExpr = match payVal {
+						.Expr(pe, _) => {
+							match Lean4FindLayout(prog, fl.linType) {
+								.Some(flay) => {
+									if flay.isEnum && flay.nicheKind == 0 {
+										let eName = Lean4SanitizeIdent(Lean4ShortTypeName(flay.linType))
+										var matched = false
+										var ret = pe
+										for evr in flay.variants {
+											if pe == evr.tagVal.ToString() || pe == "(" + evr.tagVal.ToString() + " : Int)" {
+												ret = eName + "." + Lean4SanitizeIdent(evr.name)
+												matched = true
+												break
+											}
+										}
+										if matched { ret } else { pe }
+									} else {
+										pe
+									}
+								}
+								.None => pe
+							}
+						}
+						.Agg(_, _) => L4ValToLeanExpr(prog, env, payVal, fl.linType)
+						_ => "()"
+					}
+					return "(" + ctor + " " + payExpr + ")"
+				}
+				return ctor
+			}
+			if lay.isEnum && lay.nicheKind == 0 {
+				let eName = Lean4SanitizeIdent(Lean4ShortTypeName(lay.linType))
+				let tagExpr = match bytes.GetOr(0, .Expr("0", "I32")) {
+					.Expr(te, _) => te
+					_ => "0"
+				}
+				for vr in lay.variants {
+					if tagExpr == vr.tagVal.ToString() || tagExpr == "(" + vr.tagVal.ToString() + " : Int)" {
+						if vr.fields.Len() == 0 {
+							return eName + "." + Lean4SanitizeIdent(vr.name)
+						}
+						let sb = StringBuilder.New()
+						sb.Append("(" + eName + "." + Lean4SanitizeIdent(vr.name))
+						for fl in vr.fields {
+							let fv = bytes.GetOr(lay.payloadOffset + fl.offset, .Uninit)
+							sb.Append(" " + L4ValToLeanExpr(prog, env, fv, fl.linType))
+						}
+						sb.Append(")")
+						return sb.Build()
+					}
+				}
+			}
+			if lay.isAggregate && !lay.isEnum {
+				let sName = Lean4SanitizeIdent(Lean4ShortTypeName(lay.linType))
+				let sb = StringBuilder.New()
+				sb.Append("{ ")
+				var fi: I64 = 0
+				for fl in lay.fields {
+					if fi > 0 { sb.Append(", ") }
+					let fv = bytes.GetOr(fl.offset, .Uninit)
+					sb.Append(Lean4SanitizeIdent(fl.name) + " := " + L4ValToLeanExpr(prog, env, fv, fl.linType))
+					fi += 1
+				}
+				sb.Append(" : " + sName + " }")
+				return sb.Build()
+			}
+			_ = expectedType
+			"()"
+		}
+		_ => "()"
+	}
+}
+
+fun L4EmitIrBlock(
+	prog: ^ir.IrProgram,
+	env: ^sem.TypeEnv,
+	irFn: ^ir.IrFunc,
+	bid: I64,
+	vregsIn: Map[I64, L4SymVal],
+	slotsIn: Map[I64, L4Slot],
+	indent: I64,
+	depth: I64,
+) -> struct(String, String) {
+	if depth > 32 || bid < 0 || bid >= irFn.blocks.Len() {
+		return .("", "control flow nesting exceeded Lean 4 exporter limit")
+	}
+	let vregs = L4CloneVRegs(vregsIn)
+	let slots = L4CloneSlots(slotsIn)
+	let bb = irFn.blocks[bid]
+	for inst in bb.insts {
+		match inst {
+			.ConstInt(dst, val, k) => vregs.Set(dst, .Expr(L4IntLit(val, k), L4KindToLinType(k)))
+			.ConstBool(dst, b) => vregs.Set(dst, .Expr(if b { "true" } else { "false" }, "Bool"))
+			.ConstStr(dst, _, _) | .ConstSliceBytes(dst, _, _) => vregs.Set(dst, .StrDummy)
+			.ConstNull(dst, _) => vregs.Set(dst, .Expr("0", "U64"))
+			.SlotAddr(dst, sid) => vregs.Set(dst, .Ptr(sid, 0))
+			.FieldAddr(dst, base, off) => {
+				match vregs.GetOr(base, .Uninit) {
+					.Ptr(sid, curOff) => vregs.Set(dst, .Ptr(sid, curOff + off))
+					_ => return .("", "unsupported FieldAddr in Lean 4 export")
+				}
+			}
+			.Load(dst, addrReg, off, k, size) => {
+				match vregs.GetOr(addrReg, .Uninit) {
+					.Ptr(sid, curOff) => {
+						let sl = slots.GetOr(sid, L4Slot{ layoutId: -1; size: 0; bytes: [:] })
+						match k {
+							.Aggregate(lid) => {
+								let fb: Map[I64, L4SymVal] = [:]
+								for kOff, kv in sl.bytes {
+									if kOff >= curOff + off && kOff < curOff + off + size {
+										fb.Set(kOff - (curOff + off), kv)
+									}
+								}
+								vregs.Set(dst, .Agg(lid, fb))
+							}
+							_ => {
+								let lv = sl.bytes.GetOr(curOff + off, .Expr(L4IntLit(0, k), L4KindToLinType(k)))
+								vregs.Set(dst, lv)
+							}
+						}
+					}
+					_ => return .("", "unsupported Load address in Lean 4 export")
+				}
+			}
+			.Store(addrReg, off, valReg, _, size) => {
+				let val = vregs.GetOr(valReg, .Uninit)
+				match vregs.GetOr(addrReg, .Uninit) {
+					.Ptr(sid, curOff) => {
+						var sl = slots.GetOr(sid, L4Slot{ layoutId: -1; size: 0; bytes: [:] })
+						match val {
+							.Agg(_, fields) => {
+								let delKeys: List[I64] = []
+								for ek, _ in sl.bytes {
+									if ek >= curOff + off && ek < curOff + off + size {
+										delKeys.Push(ek)
+									}
+								}
+								for dk in delKeys { _ = sl.bytes.Delete(dk) }
+								for fo, fv in fields { sl.bytes.Set(curOff + off + fo, fv) }
+							}
+							_ => sl.bytes.Set(curOff + off, val)
+						}
+						slots.Set(sid, sl)
+					}
+					_ => return .("", "unsupported Store address in Lean 4 export")
+				}
+			}
+			.CopyMem(dstReg, srcReg, size) => {
+				match vregs.GetOr(dstReg, .Uninit) {
+					.Ptr(dsid, doff) => match vregs.GetOr(srcReg, .Uninit) {
+						.Ptr(ssid, soff) => {
+							let sSl = slots.GetOr(ssid, L4Slot{ layoutId: -1; size: 0; bytes: [:] })
+							var dSl = slots.GetOr(dsid, L4Slot{ layoutId: -1; size: 0; bytes: [:] })
+							for ek, ev in sSl.bytes {
+								if ek >= soff && ek < soff + size {
+									dSl.bytes.Set(doff + (ek - soff), ev)
+								}
+							}
+							slots.Set(dsid, dSl)
+						}
+						_ => return .("", "unsupported CopyMem src in Lean 4 export")
+					}
+					_ => return .("", "unsupported CopyMem dst in Lean 4 export")
+				}
+			}
+			.ZeroMem(dstReg, size) => {
+				match vregs.GetOr(dstReg, .Uninit) {
+					.Ptr(dsid, doff) => {
+						var dSl = slots.GetOr(dsid, L4Slot{ layoutId: -1; size: 0; bytes: [:] })
+						let delKeys: List[I64] = []
+						for ek, _ in dSl.bytes {
+							if ek >= doff && ek < doff + size { delKeys.Push(ek) }
+						}
+						for dk in delKeys { _ = dSl.bytes.Delete(dk) }
+						slots.Set(dsid, dSl)
+					}
+					_ => {}
+				}
+			}
+			.Move(dst, src, _, _) => vregs.Set(dst, vregs.GetOr(src, .Uninit))
+			.Cast(dst, src, fromK, toK) => {
+				let sv = match vregs.GetOr(src, .Uninit) {
+					.Expr(se, _) => se
+					_ => "0"
+				}
+				let fromIsSigned = fromK == .I8 || fromK == .I16 || fromK == .I32 || fromK == .I64
+				let fromIsUnsigned = fromK == .U8 || fromK == .U16 || fromK == .U32 || fromK == .U64
+				let ce = if fromK == toK || (fromIsSigned && (toK == .I8 || toK == .I16 || toK == .I32 || toK == .I64)) {
+					sv
+				} else if fromK == .Bool {
+					match toK {
+						.U8 => "(if " + sv + " then (1 : UInt8) else (0 : UInt8))"
+						.U16 => "(if " + sv + " then (1 : UInt16) else (0 : UInt16))"
+						.U32 => "(if " + sv + " then (1 : UInt32) else (0 : UInt32))"
+						.U64 => "(if " + sv + " then (1 : UInt64) else (0 : UInt64))"
+						.I8 | .I16 | .I32 | .I64 => "(if " + sv + " then (1 : Int) else (0 : Int))"
+						_ => sv
+					}
+				} else if toK == .Bool {
+					"((" + sv + ") != 0)"
+				} else {
+					match toK {
+						.U8 => "(UInt8.ofNat (" + sv + ").toNat)"
+						.U16 => "(UInt16.ofNat (" + sv + ").toNat)"
+						.U32 => "(UInt32.ofNat (" + sv + ").toNat)"
+						.U64 => "(UInt64.ofNat (" + sv + ").toNat)"
+						.I8 | .I16 | .I32 | .I64 => if fromIsUnsigned { "(Int.ofNat (" + sv + ").toNat)" } else { sv }
+						_ => sv
+					}
+				}
+				vregs.Set(dst, .Expr(ce, L4KindToLinType(toK)))
+			}
+			.UnaryOp(dst, op, src, k) => {
+				let sv = match vregs.GetOr(src, .Uninit) {
+					.Expr(se, _) => se
+					_ => "0"
+				}
+				let out = match op {
+					"!" => "(!" + sv + ")"
+					"-" => "(-" + sv + ")"
+					"~" => "(~~~" + sv + ")"
+					_ => return .("", "unsupported unary op '" + op + "' in Lean 4 export")
+				}
+				vregs.Set(dst, .Expr(out, L4KindToLinType(k)))
+			}
+			.BinOp(dst, op, lReg, rReg, k) => {
+				let lv = match vregs.GetOr(lReg, .Uninit) {
+					.Expr(se, _) => se
+					_ => "0"
+				}
+				let rv = match vregs.GetOr(rReg, .Uninit) {
+					.Expr(se, _) => se
+					_ => "0"
+				}
+				let lOp = match op {
+					"+" => "+"
+					"-" => "-"
+					"*" => "*"
+					"/" => "/"
+					"%" => "%"
+					"&" => if k == .Bool { "&&" } else { "&&&" }
+					"&&" => "&&"
+					"|" => if k == .Bool { "||" } else { "|||" }
+					"||" => "||"
+					"^" => "^^^"
+					"<<" => "<<<"
+					">>" => ">>>"
+					_ => return .("", "unsupported binop '" + op + "' in Lean 4 export")
+				}
+				vregs.Set(dst, .Expr("(" + lv + " " + lOp + " " + rv + ")", L4KindToLinType(k)))
+			}
+			.Cmp(dst, op, lReg, rReg, _) => {
+				let lv = match vregs.GetOr(lReg, .Uninit) {
+					.Expr(se, _) => se
+					_ => "0"
+				}
+				let rv = match vregs.GetOr(rReg, .Uninit) {
+					.Expr(se, _) => se
+					_ => "0"
+				}
+				let out = match op {
+					"==" => "(" + lv + " == " + rv + ")"
+					"!=" => "(" + lv + " != " + rv + ")"
+					"<" => "(decide (" + lv + " < " + rv + "))"
+					"<=" => "(decide (" + lv + " ≤ " + rv + "))"
+					">" => "(decide (" + lv + " > " + rv + "))"
+					">=" => "(decide (" + lv + " ≥ " + rv + "))"
+					_ => return .("", "unsupported cmp op '" + op + "' in Lean 4 export")
+				}
+				vregs.Set(dst, .Expr(out, "Bool"))
+			}
+			.CallDirect(dst, sym, args, retK, _) => {
+				if sym == "lin_panic" || sym == "lin_panic_str" || sym == "lin_assert_fail" {
+					return .("panic! \"trap\"", "")
+				}
+				match Lean4FindIrFuncBySym(prog, sym) {
+					.Some(callee) => {
+						let sb = StringBuilder.New()
+						sb.Append("(" + Lean4SanitizeIdent(if callee.linName != "" { callee.linName } else { callee.name }))
+						for ar in args {
+							let av = L4ValToLeanExpr(prog, env, vregs.GetOr(ar, .Uninit), "")
+							sb.Append(" " + av)
+						}
+						sb.Append(")")
+						if dst >= 0 && retK != .Void {
+							vregs.Set(dst, .Expr(sb.Build(), callee.retType))
+						}
+					}
+					.None => return .("", "unresolved call '" + sym + "' in Lean 4 export")
+				}
+			}
+			.Panic(_) => return .("panic! \"trap\"", "")
+			.Safepoint(_) => {}
+			_ => return .("", "unsupported IR instruction in Lean 4 export")
+		}
+	}
+	let tabs = {
+		let tsb = StringBuilder.New()
+		var ti: I64 = 0
+		for ti < indent { tsb.Append("  "); ti += 1 }
+		tsb.Build()
+	}
+	match bb.term {
+		.Br(tgt) => L4EmitIrBlock(prog, env, irFn, tgt, vregs, slots, indent, depth + 1)
+		.CondBr(condReg, tTgt, fTgt) => {
+			let cv = match vregs.GetOr(condReg, .Uninit) {
+				.Expr(ce, _) => ce
+				_ => "false"
+			}
+			let .(tBody, te) = L4EmitIrBlock(prog, env, irFn, tTgt, vregs, slots, indent + 1, depth + 1)
+			if te != "" { return .("", te) }
+			let .(fBody, fe) = L4EmitIrBlock(prog, env, irFn, fTgt, vregs, slots, indent + 1, depth + 1)
+			if fe != "" { return .("", fe) }
+			.("if " + cv + " then\n" + tabs + "  " + tBody + "\n" + tabs + "else\n" + tabs + "  " + fBody, "")
+		}
+		.Switch(valReg, caseVals, targets, defTgt) => {
+			let sv = match vregs.GetOr(valReg, .Uninit) {
+				.Expr(ce, _) => ce
+				_ => "0"
+			}
+			let .(defBody, de) = L4EmitIrBlock(prog, env, irFn, defTgt, vregs, slots, indent + 1, depth + 1)
+			if de != "" { return .("", de) }
+			var acc = defBody
+			var ci = caseVals.Len() - 1
+			for ci >= 0 {
+				let .(cb, ce) = L4EmitIrBlock(prog, env, irFn, targets[ci], vregs, slots, indent + 1, depth + 1)
+				if ce != "" { return .("", ce) }
+				acc = "if " + sv + " == " + caseVals[ci].ToString() + " then " + cb + " else " + acc
+				ci -= 1
+			}
+			.(acc, "")
+		}
+		.Ret(hasVal, vreg) => {
+			if !hasVal || vreg < 0 {
+				return .("()", "")
+			}
+			.(L4ValToLeanExpr(prog, env, vregs.GetOr(vreg, .Uninit), irFn.retType), "")
+		}
+		.Unreachable | .Unset => .("panic! \"unreachable\"", "")
+	}
+}
+
+// ============================================================================
+// `.lins` Expression Emitter (Bool mode for helpers, Prop mode for theorems)
+// ============================================================================
+
+fun Lean4ConstLimit(name: String, fld: String) -> String {
+	if fld != "MAX" && fld != "MIN" {
+		return ""
+	}
+	match name {
+		"U64" => if fld == "MAX" { "(0xffffffffffffffff : UInt64)" } else { "(0 : UInt64)" }
+		"U32" => if fld == "MAX" { "(0xffffffff : UInt32)" } else { "(0 : UInt32)" }
+		"U16" => if fld == "MAX" { "(0xffff : UInt16)" } else { "(0 : UInt16)" }
+		"U8" => if fld == "MAX" { "(0xff : UInt8)" } else { "(0 : UInt8)" }
+		"I64" => if fld == "MAX" { "(9223372036854775807 : Int)" } else { "(-9223372036854775808 : Int)" }
+		"I32" => if fld == "MAX" { "(2147483647 : Int)" } else { "(-2147483648 : Int)" }
+		_ => ""
+	}
+}
+
+fun Lean4StripIntSuffix(raw: String) -> String {
+	let suffixes: List[String] = ["isize", "usize", "i128", "u128", "i64", "u64", "i32", "u32", "i16", "u16", "i8", "u8"]
+	for sfx in suffixes {
+		if raw.EndsWith(sfx) {
+			return raw.Slice(0, raw.Len() - sfx.Len())
+		}
+	}
+	raw
+}
+
+fun Lean4EmitPattern(pat: ^syntax.PatternNode, expectedType: String) -> String {
+	match *pat {
+		.Wildcard => "_"
+		.Ident(nm) => Lean4SanitizeIdent(nm)
+		.Lit(le) => {
+			match le.kind {
+				.IntLit(raw, _, _) => Lean4StripIntSuffix(raw).Replace("_", "")
+				.BoolLit(b) => if b { "true" } else { "false" }
+				_ => "_"
+			}
+		}
+		.Variant(enName, vName, subPats) => {
+			if enName == "" && vName == "Ok" && subPats.Len() == 1 {
+				return "Except.ok " + Lean4EmitPattern(subPats[0], "")
+			}
+			if enName == "" && vName == "Err" && subPats.Len() == 1 {
+				return "Except.error " + Lean4EmitPattern(subPats[0], expectedType)
+			}
+			if enName == "" && vName == "Some" && subPats.Len() == 1 {
+				return "Option.some " + Lean4EmitPattern(subPats[0], "")
+			}
+			if enName == "" && vName == "None" {
+				return "Option.none"
+			}
+			let prefix = if enName != "" {
+				Lean4SanitizeIdent(Lean4ShortTypeName(enName)) + "."
+			} else if expectedType != "" {
+				Lean4SanitizeIdent(Lean4ShortTypeName(expectedType)) + "."
+			} else {
+				"."
+			}
+			if subPats.Len() == 0 {
+				return prefix + Lean4SanitizeIdent(vName)
+			}
+			let sb = StringBuilder.New()
+			sb.Append("(" + prefix + Lean4SanitizeIdent(vName))
+			for sp in subPats {
+				sb.Append(" " + Lean4EmitPattern(sp, ""))
+			}
+			sb.Append(")")
+			sb.Build()
+		}
+		_ => "_"
+	}
+}
+
+fun Lean4ErrTypeOfResult(rawRetT: String, env: ^sem.TypeEnv) -> String {
+	let rt = env.ResolveTypeStrCtx(rawRetT, "", 0)
+	if rt.StartsWith("Result__") && env.enums.Has(rt) {
+		let em = env.enums.GetOr(rt, sem.DummyEnumMeta())
+		if em.variantFieldTypes.Len() >= 2 && em.variantFieldTypes[1].Len() == 1 {
+			return Lean4ShortTypeName(em.variantFieldTypes[1][0])
+		}
+	}
+	""
+}
+
+fun Lean4EmitSpecExpr(
+	e: ^syntax.ExprNode,
+	inProp: Bool,
+	helperNames: Set[String],
+	resErrType: String,
+) -> String {
+	match e.kind {
+		.BoolLit(b) => {
+			if inProp {
+				if b { "True" } else { "False" }
+			} else {
+				if b { "true" } else { "false" }
+			}
+		}
+		.IntLit(raw, _, typ) => {
+			let num = Lean4StripIntSuffix(raw).Replace("_", "")
+			match typ {
+				"U64" | "USize" => "(" + num + " : UInt64)"
+				"U32" => "(" + num + " : UInt32)"
+				"U16" => "(" + num + " : UInt16)"
+				"U8" => "(" + num + " : UInt8)"
+				_ => num
+			}
+		}
+		.Ident(nm) => Lean4SanitizeIdent(nm)
+		.Field(base, fld) => {
+			match base.kind {
+				.Ident(tn) => {
+					let lim = Lean4ConstLimit(tn, fld)
+					if lim != "" { return lim }
+				}
+				_ => {}
+			}
+			"(" + Lean4EmitSpecExpr(base, false, helperNames, resErrType) + "." + Lean4SanitizeIdent(fld) + ")"
+		}
+		.Unary(op, sub) => {
+			match op {
+				"!" => {
+					if inProp {
+						match sub.kind {
+							.Call(c, _, _) => match c.kind {
+								.Ident(cn) => if helperNames.Has(cn) {
+									return "(" + Lean4EmitSpecExpr(sub, false, helperNames, resErrType) + " = false)"
+								}
+								_ => {}
+							}
+							_ => {}
+						}
+						"(¬ " + Lean4EmitSpecExpr(sub, true, helperNames, resErrType) + ")"
+					} else {
+						"(!" + Lean4EmitSpecExpr(sub, false, helperNames, resErrType) + ")"
+					}
+				}
+				"-" => "(-" + Lean4EmitSpecExpr(sub, false, helperNames, resErrType) + ")"
+				"~" => "(~~~" + Lean4EmitSpecExpr(sub, false, helperNames, resErrType) + ")"
+				_ => Lean4EmitSpecExpr(sub, inProp, helperNames, resErrType)
+			}
+		}
+		.Binary(op, l, r) => {
+			if op == "&&" || op == "||" {
+				let ls = Lean4EmitSpecExpr(l, inProp, helperNames, resErrType)
+				let rs = Lean4EmitSpecExpr(r, inProp, helperNames, resErrType)
+				let opStr = if inProp {
+					if op == "&&" { " ∧ " } else { " ∨ " }
+				} else {
+					if op == "&&" { " && " } else { " || " }
+				}
+				return "(" + ls + opStr + rs + ")"
+			}
+			if op == "==" || op == "!=" {
+				let ls = Lean4EmitSpecExpr(l, false, helperNames, resErrType)
+				let rs = Lean4EmitSpecExpr(r, false, helperNames, resErrType)
+				let opStr = if inProp {
+					if op == "==" { " = " } else { " ≠ " }
+				} else {
+					if op == "==" { " == " } else { " != " }
+				}
+				return "(" + ls + opStr + rs + ")"
+			}
+			if op == "<" || op == "<=" || op == ">" || op == ">=" {
+				let ls = Lean4EmitSpecExpr(l, false, helperNames, resErrType)
+				let rs = Lean4EmitSpecExpr(r, false, helperNames, resErrType)
+				let opStr = match op {
+					"<" => " < "
+					"<=" => " ≤ "
+					">" => " > "
+					_ => " ≥ "
+				}
+				if inProp {
+					return "(" + ls + opStr + rs + ")"
+				}
+				return "(decide (" + ls + opStr + rs + "))"
+			}
+			let ls = Lean4EmitSpecExpr(l, false, helperNames, resErrType)
+			let rs = Lean4EmitSpecExpr(r, false, helperNames, resErrType)
+			let lOp = match op {
+				"+" => "+"
+				"-" => "-"
+				"*" => "*"
+				"/" => "/"
+				"%" => "%"
+				"&" => "&&&"
+				"|" => "|||"
+				"^" => "^^^"
+				"<<" => "<<<"
+				">>" => ">>>"
+				_ => op
+			}
+			"(" + ls + " " + lOp + " " + rs + ")"
+		}
+		.Call(callee, _, args) => {
+			var nm = ""
+			match callee.kind {
+				.Ident(s) => { nm = s }
+				_ => {}
+			}
+			if nm == "implies" && args.Len() == 2 {
+				let a = Lean4EmitSpecExpr(args[0], inProp, helperNames, resErrType)
+				let b = Lean4EmitSpecExpr(args[1], inProp, helperNames, resErrType)
+				if inProp {
+					return "(" + a + " → " + b + ")"
+				}
+				return "(!" + a + " || " + b + ")"
+			}
+			if (nm == "forall" || nm == "exists") && args.Len() == 2 {
+				let isForall = nm == "forall"
+				match args[1].kind {
+					.Lambda(lps, lbody) => {
+						if lps.Len() == 1 {
+							let v = Lean4SanitizeIdent(lps[0].name)
+							match args[0].kind {
+								.Binary(op, lo, hi) => {
+									if op == ".." || op == "..=" {
+										let loS = Lean4EmitSpecExpr(lo, false, helperNames, resErrType)
+										let hiS = Lean4EmitSpecExpr(hi, false, helperNames, resErrType)
+										let cmp = if op == "..=" { " ≤ " } else { " < " }
+										let bS = Lean4EmitSpecExpr(lbody, true, helperNames, resErrType)
+										if isForall {
+											return "(∀ " + v + ", " + loS + " ≤ " + v + " → " + v + cmp + hiS + " → " + bS + ")"
+										}
+										return "(∃ " + v + ", " + loS + " ≤ " + v + " ∧ " + v + cmp + hiS + " ∧ " + bS + ")"
+									}
+								}
+								_ => {}
+							}
+							let xsS = Lean4EmitSpecExpr(args[0], false, helperNames, resErrType)
+							let bS = Lean4EmitSpecExpr(lbody, true, helperNames, resErrType)
+							if isForall {
+								return "(∀ " + v + " ∈ " + xsS + ", " + bS + ")"
+							}
+							return "(∃ " + v + " ∈ " + xsS + ", " + bS + ")"
+						}
+					}
+					_ => {}
+				}
+			}
+			let sb = StringBuilder.New()
+			let isHelper = helperNames.Has(nm)
+			if isHelper && inProp {
+				sb.Append("(")
+			}
+			sb.Append("(" + Lean4SanitizeIdent(nm))
+			for a in args {
+				sb.Append(" " + Lean4EmitSpecExpr(a, false, helperNames, resErrType))
+			}
+			sb.Append(")")
+			if isHelper && inProp {
+				sb.Append(" = true)")
+			}
+			sb.Build()
+		}
+		.Match(sc, arms) => {
+			let sb = StringBuilder.New()
+			sb.Append("match " + Lean4EmitSpecExpr(sc, false, helperNames, resErrType) + " with")
+			for arm in arms {
+				sb.Append("\n    | " + Lean4EmitPattern(arm.pat, resErrType) + " => " + Lean4EmitSpecExpr(arm.body, inProp, helperNames, resErrType))
+			}
+			sb.Build()
+		}
+		.If(c, th, he, el) => {
+			let cS = Lean4EmitSpecExpr(c, false, helperNames, resErrType)
+			let tS = Lean4EmitSpecExpr(th, inProp, helperNames, resErrType)
+			let eS = if he { Lean4EmitSpecExpr(el, inProp, helperNames, resErrType) } else { "True" }
+			"(if " + cS + " then " + tS + " else " + eS + ")"
+		}
+		.Block(stmts, ht, tail) => {
+			let sb = StringBuilder.New()
+			for st in stmts {
+				match *st {
+					.Binding(false, nm, _, _, rhs) => {
+						sb.Append("let " + Lean4SanitizeIdent(nm) + " := " + Lean4EmitSpecExpr(rhs, false, helperNames, resErrType) + "; ")
+					}
+					_ => {}
+				}
+			}
+			if ht {
+				sb.Append(Lean4EmitSpecExpr(tail, inProp, helperNames, resErrType))
+			}
+			sb.Build()
+		}
+		_ => "sorry"
+	}
+}
+
+// ============================================================================
+// Public Entry Point: `ExportModuleToLean4`
+// ============================================================================
+
+fun Lean4ExprHasQuantifier(e: ^syntax.ExprNode) -> Bool {
+	match e.kind {
+		.Call(c, _, args) => {
+			match c.kind {
+				.Ident(nm) => {
+					if nm == "forall" || nm == "exists" {
+						return true
+					}
+				}
+				_ => {}
+			}
+			for a in args {
+				if Lean4ExprHasQuantifier(a) { return true }
+			}
+			false
+		}
+		.Unary(_, s) | .Cast(s, _) | .Is(s, _) | .Field(s, _) | .Lambda(_, s) => Lean4ExprHasQuantifier(s)
+		.Binary(_, l, r) => Lean4ExprHasQuantifier(l) || Lean4ExprHasQuantifier(r)
+		.If(c, t, he, el) => Lean4ExprHasQuantifier(c) || Lean4ExprHasQuantifier(t) || (he && Lean4ExprHasQuantifier(el))
+		.Match(sc, arms) => {
+			if Lean4ExprHasQuantifier(sc) { return true }
+			for arm in arms {
+				if arm.hasGuard && Lean4ExprHasQuantifier(arm.guard) { return true }
+				if Lean4ExprHasQuantifier(arm.body) { return true }
+			}
+			false
+		}
+		.Block(stmts, ht, tail) => {
+			for st in stmts {
+				match *st {
+					.Binding(_, _, _, _, rhs) => if Lean4ExprHasQuantifier(rhs) { return true }
+					.Expr(sub) => if Lean4ExprHasQuantifier(sub) { return true }
+					_ => {}
+				}
+			}
+			ht && Lean4ExprHasQuantifier(tail)
+		}
+		_ => false
+	}
+}
+
+/// Exports all eligible pure-value contracts in `merged` to self-contained Lean 4 files.
+pub fun ExportModuleToLean4(
+	merged: spec.MergedModuleSpec,
+	files: List[syntax.FileNode],
+	prog: ^ir.IrProgram,
+	env: ^sem.TypeEnv,
+) -> Lean4ExportResult {
+	_ = files
+	let outFiles: List[Lean4ExportFile] = []
+	let items: List[Lean4ExportItemResult] = []
+	let errs: List[diag.Diagnostic] = []
+
+	let leanModName = Lean4DeriveModName(merged)
+	let leanRelPath = leanModName + ".lean"
+
+	let helperNames: Set[String] = []
+	let validHelpers: List[spec.SpecHelperFun] = []
+	let helperErrs: List[diag.Diagnostic] = []
+	for hf in merged.helpers {
+		var hOk = true
+		for prm in hf.params {
+			let .(_, pe) = Lean4MapTypeNode(prm.typ, env, prog)
+			if pe != "" {
+				helperErrs.Push(Lean4Diag(hf.file, hf.line, "helper fun '" + hf.name + "' parameter '" + prm.name + "': " + pe))
+				hOk = false
+				break
+			}
+		}
+		if hOk {
+			let .(rt, re) = Lean4MapTypeNode(hf.retType, env, prog)
+			if re != "" {
+				helperErrs.Push(Lean4Diag(hf.file, hf.line, "helper fun '" + hf.name + "' return type: " + re))
+				hOk = false
+			} else if rt == "Bool" {
+				for it in hf.items {
+					match it {
+						.Let(ls) => if Lean4ExprHasQuantifier(ls.value) {
+							helperErrs.Push(Lean4Diag(hf.file, hf.line, "helper fun '" + hf.name + "' returns Bool and uses forall/exists (Prop), which cannot be exported directly as a Bool Lean 4 def"))
+							hOk = false
+							break
+						}
+						.Assert(ae, _) => if Lean4ExprHasQuantifier(ae) {
+							helperErrs.Push(Lean4Diag(hf.file, hf.line, "helper fun '" + hf.name + "' returns Bool and uses forall/exists (Prop), which cannot be exported directly as a Bool Lean 4 def"))
+							hOk = false
+							break
+						}
+					}
+				}
+			}
+		}
+		if hOk {
+			helperNames.Add(hf.name)
+			validHelpers.Push(hf)
+		}
+	}
+
+	let typeSeen: Set[String] = []
+	let enumsOut: List[String] = []
+	let structsOut: List[String] = []
+	let extraCallees: List[^ir.IrFunc] = []
+	let seenCallees: Set[String] = []
+	let exportedFuncs: List[spec.SpecFun] = []
+	let exportedIrFuncs: List[^ir.IrFunc] = []
+	let exportedBodies: List[String] = []
+	let exportedParamSigs: List[String] = []
+	let exportedCallArgs: List[String] = []
+	let exportedRetTypes: List[String] = []
+	let exportedNames: Set[String] = []
+
+	for fn in merged.funcs {
+		let key = spec.SpecFunKey(fn.owner, fn.name)
+		if fn.typeParams.Len() > 0 {
+			let msg = "generic function '" + key + "' is not supported by Lean 4 exporter"
+			items.Push(Lean4ExportItemResult{ contract: key; file: fn.file; line: fn.line; status: "failed"; code: "SPEC010"; message: msg })
+			errs.Push(Lean4Diag(fn.file, fn.line, msg))
+			continue
+		}
+		let irFn = match Lean4FindIrFunc(prog, fn) {
+			.Some(f) => f
+			.None => {
+				let msg = "no lowered IR function found for '" + key + "'"
+				items.Push(Lean4ExportItemResult{ contract: key; file: fn.file; line: fn.line; status: "failed"; code: "SPEC010"; message: msg })
+				errs.Push(Lean4Diag(fn.file, fn.line, msg))
+				continue
+			}
+		}
+		let visiting: Set[String] = []
+		let subErr = Lean4CheckFuncEligible(prog, env, irFn, visiting, 0, extraCallees, seenCallees, typeSeen, enumsOut, structsOut)
+		if subErr != "" {
+			items.Push(Lean4ExportItemResult{ contract: key; file: fn.file; line: fn.line; status: "failed"; code: "SPEC010"; message: subErr })
+			errs.Push(Lean4Diag(fn.file, fn.line, subErr))
+			continue
+		}
+		// Lower body & map signature BEFORE marking exported
+		let initSlots: Map[I64, L4Slot] = [:]
+		for sl in irFn.slots {
+			initSlots.Set(sl.id, L4Slot{ layoutId: sl.layoutId; size: sl.size; bytes: [:] })
+		}
+		let paramSig = StringBuilder.New()
+		let callArgs = StringBuilder.New()
+		var sigErr = ""
+		var pi: I64 = 0
+		for pi < fn.params.Len() && pi < irFn.params.Len() {
+			let sp = fn.params[pi]
+			let ip = irFn.params[pi]
+			let pName = Lean4SanitizeIdent(if sp.isSelf { "self" } else { sp.name })
+			let .(pt, pe) = Lean4MapTypeNode(sp.typ, env, prog)
+			if pe != "" {
+				sigErr = pe
+				break
+			}
+			paramSig.Append(" (" + pName + " : " + pt + ")")
+			callArgs.Append(" " + pName)
+			if ip.slotId >= 0 {
+				var sl = initSlots.GetOr(ip.slotId, L4Slot{ layoutId: -1; size: ip.size; bytes: [:] })
+				sl.bytes.Set(0, .Expr(pName, ip.linType))
+				initSlots.Set(ip.slotId, sl)
+			}
+			pi += 1
+		}
+		if sigErr != "" {
+			items.Push(Lean4ExportItemResult{ contract: key; file: fn.file; line: fn.line; status: "failed"; code: "SPEC010"; message: sigErr })
+			errs.Push(Lean4Diag(fn.file, fn.line, sigErr))
+			continue
+		}
+		let .(rt, re) = Lean4MapTypeNode(fn.retType, env, prog)
+		if re != "" {
+			items.Push(Lean4ExportItemResult{ contract: key; file: fn.file; line: fn.line; status: "failed"; code: "SPEC010"; message: re })
+			errs.Push(Lean4Diag(fn.file, fn.line, re))
+			continue
+		}
+		let .(body, bErr) = L4EmitIrBlock(prog, env, irFn, 0, [:], initSlots, 1, 0)
+		if bErr != "" {
+			items.Push(Lean4ExportItemResult{ contract: key; file: fn.file; line: fn.line; status: "failed"; code: "SPEC010"; message: bErr })
+			errs.Push(Lean4Diag(fn.file, fn.line, bErr))
+			continue
+		}
+		exportedFuncs.Push(fn)
+		exportedIrFuncs.Push(irFn)
+		exportedBodies.Push(body)
+		exportedParamSigs.Push(paramSig.Build())
+		exportedCallArgs.Push(callArgs.Build())
+		exportedRetTypes.Push(rt)
+		exportedNames.Add(irFn.name)
+		items.Push(Lean4ExportItemResult{
+			contract: key
+			file: fn.file
+			line: fn.line
+			status: "exported"
+			code: ""
+			message: "exported Lean 4 def + theorem skeleton to " + leanRelPath
+			outRelPath: leanRelPath
+		})
+	}
+
+	if exportedFuncs.Len() == 0 {
+		for he in helperErrs { errs.Push(he) }
+		return Lean4ExportResult{ files: outFiles; items: items; errors: errs }
+	}
+	for he in helperErrs { errs.Push(he) }
+
+	// Pre-lower transitive pure helper IR functions; abort cleanly with SPEC010 if any fails
+	let calleeDefs: List[String] = []
+	for callee in extraCallees {
+		if exportedNames.Has(callee.name) { continue }
+		let cName = Lean4SanitizeIdent(if callee.linName != "" { callee.linName } else { callee.name })
+		let initSlots: Map[I64, L4Slot] = [:]
+		for sl in callee.slots {
+			initSlots.Set(sl.id, L4Slot{ layoutId: sl.layoutId; size: sl.size; bytes: [:] })
+		}
+		let cSig = StringBuilder.New()
+		var cErr = ""
+		for p in callee.params {
+			let .(pt, pe) = Lean4MapTypeStr(p.linType, env, prog)
+			if pe != "" { cErr = pe; break }
+			cSig.Append(" (" + Lean4SanitizeIdent(p.name) + " : " + pt + ")")
+			if p.slotId >= 0 {
+				var sl = initSlots.GetOr(p.slotId, L4Slot{ layoutId: -1; size: p.size; bytes: [:] })
+				sl.bytes.Set(0, .Expr(Lean4SanitizeIdent(p.name), p.linType))
+				initSlots.Set(p.slotId, sl)
+			}
+		}
+		let .(rt, re) = Lean4MapTypeStr(callee.retType, env, prog)
+		if cErr == "" && re != "" { cErr = re }
+		let .(body, bErr) = if cErr == "" {
+			L4EmitIrBlock(prog, env, callee, 0, [:], initSlots, 1, 0)
+		} else {
+			.("", cErr)
+		}
+		if bErr != "" {
+			let msg = "failed to lower pure helper '" + cName + "': " + bErr
+			items.Push(Lean4ExportItemResult{ contract: cName; file: if merged.files.Len() > 0 { merged.files[0] } else { "" }; line: 1; status: "failed"; code: "SPEC010"; message: msg })
+			errs.Push(Lean4Diag(if merged.files.Len() > 0 { merged.files[0] } else { "" }, 1, msg))
+			continue
+		}
+		calleeDefs.Push("def " + cName + cSig.Build() + " : " + rt + " :=\n  " + body + "\n\n")
+	}
+
+	let sb = StringBuilder.New()
+	sb.Append("-- Generated by `lin spec export --backend lean4`\n")
+	sb.Append("-- Offline verification: run `lake build` in the export directory.\n\n")
+	sb.Append("namespace " + leanModName + "\n\n")
+
+	// 1. Inductive enums
+	for enName in enumsOut {
+		let em = env.enums.GetOr(enName, sem.DummyEnumMeta())
+		let shortNm = Lean4SanitizeIdent(Lean4ShortTypeName(enName))
+		sb.Append("inductive " + shortNm + " where\n")
+		var vi: I64 = 0
+		for vi < em.variants.Len() {
+			let vr = em.variants[vi]
+			sb.Append("  | " + Lean4SanitizeIdent(vr.name))
+			if em.variantFieldTypes[vi].Len() > 0 {
+				sb.Append(" :")
+				for ft in em.variantFieldTypes[vi] {
+					let .(lt, _) = Lean4MapTypeStr(ft, env, prog)
+					sb.Append(" " + lt + " →")
+				}
+				sb.Append(" " + shortNm)
+			}
+			sb.Append("\n")
+			vi += 1
+		}
+		sb.Append("  deriving Repr, DecidableEq\n\n")
+	}
+
+	// 2. Structures
+	for stName in structsOut {
+		let sm = env.structs.GetOr(stName, sem.DummyStructMeta())
+		let shortNm = Lean4SanitizeIdent(Lean4ShortTypeName(stName))
+		sb.Append("structure " + shortNm + " where\n")
+		var fi: I64 = 0
+		for fi < sm.fields.Len() {
+			let .(lt, _) = Lean4MapTypeStr(sm.fieldTypes[fi], env, prog)
+			sb.Append("  " + Lean4SanitizeIdent(sm.fields[fi].name) + " : " + lt + "\n")
+			fi += 1
+		}
+		sb.Append("  deriving Repr, DecidableEq\n\n")
+	}
+
+	// 3. `.lins` pure helper functions (only validated helpers)
+	for hf in validHelpers {
+		let hName = Lean4SanitizeIdent(hf.name)
+		sb.Append("def " + hName)
+		for prm in hf.params {
+			let .(pt, _) = Lean4MapTypeNode(prm.typ, env, prog)
+			sb.Append(" (" + Lean4SanitizeIdent(prm.name) + " : " + pt + ")")
+		}
+		let .(rt, _) = Lean4MapTypeNode(hf.retType, env, prog)
+		sb.Append(" : " + rt + " :=\n  ")
+		var first = true
+		for it in hf.items {
+			match it {
+				.Let(ls) => {
+					if !first { sb.Append("\n  ") }
+					first = false
+					sb.Append("let " + Lean4SanitizeIdent(ls.name) + " := " + Lean4EmitSpecExpr(ls.value, false, helperNames, ""))
+				}
+				.Assert(ae, _) => {
+					if !first { sb.Append("\n  ") }
+					first = false
+					sb.Append(Lean4EmitSpecExpr(ae, false, helperNames, ""))
+				}
+			}
+		}
+		sb.Append("\n\n")
+	}
+
+	// 4. Transitive pure helper IR functions
+	for cDef in calleeDefs {
+		sb.Append(cDef)
+	}
+
+	// 5. Exported target functions + specification theorems
+	var idx: I64 = 0
+	for idx < exportedFuncs.Len() {
+		let fn = exportedFuncs[idx]
+		let irFn = exportedIrFuncs[idx]
+		let fName = Lean4SanitizeIdent(spec.SpecFunKey(fn.owner, fn.name))
+		let paramSig = exportedParamSigs[idx]
+		let callArgs = exportedCallArgs[idx]
+		let rt = exportedRetTypes[idx]
+		let body = exportedBodies[idx]
+		sb.Append("def " + fName + paramSig + " : " + rt + " :=\n  " + body + "\n\n")
+
+		// Theorem skeleton
+		let resErrType = Lean4ErrTypeOfResult(irFn.retType, env)
+		let reqProps: List[String] = []
+		for rq in fn.requires {
+			for it in rq.items {
+				match it {
+					.Assert(ae, _) => reqProps.Push(Lean4EmitSpecExpr(ae, true, helperNames, resErrType))
+					_ => {}
+				}
+			}
+		}
+		let ensProps: List[String] = []
+		var resBinder = "res"
+		for en in fn.ensures {
+			if en.binder != "" { resBinder = Lean4SanitizeIdent(en.binder) }
+			for it in en.items {
+				match it {
+					.Assert(ae, _) => ensProps.Push(Lean4EmitSpecExpr(ae, true, helperNames, resErrType))
+					_ => {}
+				}
+			}
+		}
+		let propSb = StringBuilder.New()
+		if reqProps.Len() > 0 {
+			var ri: I64 = 0
+			for ri < reqProps.Len() {
+				if ri > 0 { propSb.Append(" → ") }
+				propSb.Append(reqProps[ri])
+				ri += 1
+			}
+			propSb.Append(" → ")
+		}
+		if ensProps.Len() > 0 {
+			propSb.Append("let " + resBinder + " := " + fName + callArgs + "\n    ")
+			var ei: I64 = 0
+			for ei < ensProps.Len() {
+				if ei > 0 { propSb.Append(" ∧ ") }
+				propSb.Append(ensProps[ei])
+				ei += 1
+			}
+		} else {
+			propSb.Append("True")
+		}
+		sb.Append("theorem " + fName + "_spec" + paramSig + " :\n    " + propSb.Build() + " := by\n  sorry\n\n")
+		idx += 1
+	}
+
+	sb.Append("end " + leanModName + "\n")
+
+	outFiles.Push(Lean4ExportFile{ relPath: leanRelPath; content: sb.Build() })
+	outFiles.Push(Lean4ExportFile{ relPath: "lean-toolchain"; content: "leanprover/lean4:v4.14.0\n" })
+	outFiles.Push(Lean4ExportFile{
+		relPath: "lakefile.lean"
+		content: "import Lake\nopen Lake DSL\n\npackage linSpecExport\n\nlean_lib " + leanModName + "\n"
+	})
+
+	Lean4ExportResult{ files: outFiles; items: items; errors: errs }
+}

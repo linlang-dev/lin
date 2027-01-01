@@ -28,7 +28,7 @@
   - [ ] 持续扩充运行时位图/扫描 SIMD 化，并基于 `benchmarks/` 15 项（含 7 项 `@NoGc`）跨语言基准持续打磨热点耗时与峰值内存
   - [ ] **普惠 `Map` 与 `String` 拼接优化**：`Map[String, T]` 短键查找快路径（SwissTable 16-way 分组探测 / 硬件 AES-NI 哈希 / 常见值类型直返特化、降低 `states`/`keys`/`vals` 分离 cache miss 与扩容重复哈希）；IR/语义层将字符串 `+` 链中的 `.ToString()` 融合直写目标缓冲以消除中间临时堆分配
 - [x] **模式匹配布尔表达式 `expr is Pattern`（语言表达力演进）**：将 `is` 与 `as` 升格为硬关键字（共 32 个硬关键字），支持一等布尔模式匹配表达式（`PREC_EQ` 优先级、可反驳要求 `SEM010`、Rule 1 `{` 消歧）与流敏感真值绑定作用域（`&&` 右侧、`if` 的 `then` 块、条件型 `for` 循环体、`match` 守卫及分支体），并将旧 `if let`/`for let` 弃用为 `WARN007`（支持 `lin fix` 安全自动迁移）。
-- [ ] **（远期规划）旁路契约 `.lins` L1/L2 增强与可选 L3/L4 形式化验证演进**：保持零侵入 `.lin` 核心语言与 `--bare` 零开销前提，分阶段扩展 `.lins` 旁路验证能力——先落地 L1/L2 即可直接生效的有界量词（`forall`/`exists`/`implies`，复用原生 `Range`+`Lambda` 零改 `syntax`）、旁路 `helper fun`、`policy` 全局帧条件（`read`/`write`）、`examples` 模式匹配 `=> is Pattern [where Expr]` 及 `machine` 有界 BFS 穷举与死锁检测；远期按需支持可选 **L3**（默认不写 `verify` 仍仅跑 L1+L2，显式 `verify { mode: auto|prove; unwind }` 启用 `@NoGc`/纯值子集 `Typed IR -> SMT` 有界模型检验，内置轻量纯 Lin 求解器 + 可选 `--solver z3|cvc5`）与按需 **L4**（`lin spec export --backend lean4` 旁路导出，面向 1% 核心密码学/内核原语/数据结构离线证明）。
+- [x] **旁路契约 `.lins` L1/L2 增强与可选 L3/L4 形式化验证演进**：保持零侵入 `.lin` 核心语言与 `--bare` 零开销前提，已分阶段落地 L1/L2 增强（有界量词 `forall`/`exists`/`implies`、旁路 `helper fun`、`policy` 全局帧条件 `read`/`write`、`examples` `=> is Pattern [where Expr]`、`machine` 有界 BFS 穷举与死锁检测）、可选 **L3**（默认仅跑 L1+L2，显式 `verify { mode: auto|prove; unwind }` 启用纯值子集 `Typed IR -> SMT` 有界模型检验，内置纯 Lin CDCL/位爆破求解器 + 可选 `--solver z3|cvc5`，`SPEC009`）与按需 **L4**（`lin spec export --backend lean4 [--out <dir>]` 旁路导出，生成 `.lean` + `lakefile.lean` + `lean-toolchain`，`SPEC010`）。
 
 ---
 

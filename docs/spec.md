@@ -1469,9 +1469,17 @@ lin spec check --spec-only
 lin spec check
 lin spec lock
 lin spec verify --seed 42 --format json
+lin spec export --backend lean4 --out .lin/spec-export/lean4
 ```
 
 - `lin spec lock` 写入包根目录的 `.lins.lock`，记录契约文件集合、逐文件 SHA-256 及规范化配置摘要。已有锁时检查和验证会比较它。增删契约、内容变化或配置变化可能触发 `SPEC008`。锁和契约都应纳入版本审查。锁文件自身不能阻止有写入权限的人更新它。
-- `verify` 在静态检查后运行 L2 示例、生成测试及状态机验证。`--seed` 指定生成种子，`--timeout` 指定毫秒超时，`--keep-gen` 可保留生成的验证源码。`min_cases` 是有效样本数要求，过滤后的有效数可能少于总生成数。
+- `verify` 在静态检查后默认运行 L2 示例、生成测试及状态机验证。`--seed` 指定生成种子，`--timeout` 指定毫秒超时，`--keep-gen` 可保留生成的验证源码。`min_cases` 是有效样本数要求，过滤后的有效数可能少于总生成数。
+- `--level l1|l2|l3` 覆盖默认验证级别：`l1` 仅做静态与策略检查；`l2` 跳过 L3；`l3` 将未显式标注 `verify` 且含有 `requires`/`ensures` 的函数按 `mode: auto` 尝试证明（显式 `verify { mode: test }` 仍保持 L2）。
 - `--format json` 报告顶层 `status`、`lockedHashMatch` 与分项 `results`。示例中种子 42 对应 3 个样例和 500 个有效生成输入。结果可包含 `code`、`seed`、`validCases`、`totalGenerated` 和 `counterexample`。失败或结论不足（`inconclusive`）均返回退出码 1。
 - 测试通过仅说明本次检查与已执行输入符合声明。若实现对所有输入都返回 42，范围条件仍成立，但示例会失败。要保证区间内的所有输入都保持原值，还需明确写出这一性质并选择相应验证方法。
+
+### 附录 C.6：可选 L3 有界模型检验（BMC）与 L4 Lean 4 导出
+
+- **L3 严格按需启用**：函数未声明 `verify` 块或写为 `verify { mode: test }` 时，默认不调用 SMT 求解器。显式声明 `verify { mode: auto; unwind: 16 }` 时，先尝试纯值子集 `Typed IR -> SMT` 有界证明，超出子集或求解器返回 `unknown` 时回退 L2 测试；显式声明 `verify { mode: prove; unwind: 16 }` 时严禁静默降级，失败、越界或不支持均报告 `SPEC009`（含 `counterexample` 或原因）。
+- **求解器选择**：默认使用内置零依赖纯 Lin SMT 求解器（`QF_BV`/`QF_ABV` 简化 + Ackermann 化 + 位爆破 + CDCL）；可通过 `lin.toml` 的 `[spec] solver = "builtin" | "z3" | "cvc5"` 或 CLI `--solver builtin|z3|cvc5` 切换外部 SMT-LIB2 求解器（`[spec].solver` 为环境配置，不计入 `.lins.lock`）。
+- **L4 按需离线导出**：`lin spec export --backend lean4 [--out <dir>]` 将纯值子集契约、单态化 `Typed IR` 函数、`helper fun` 及相关 `enum`/`struct` 导出为自包含 Lean 4 文件（`<Module>.lean`）以及配套 `lakefile.lean` 与 `lean-toolchain`，并生成带 `sorry` 骨架的 `theorem <Fn>_spec`。遇到 GC/外部调用/指针等不支持特性时报告 `SPEC010`。导出成功条目在 JSON 报告中记为 `level: "L4", status: "exported"`。

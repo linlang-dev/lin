@@ -1469,9 +1469,17 @@ lin spec check --spec-only
 lin spec check
 lin spec lock
 lin spec verify --seed 42 --format json
+lin spec export --backend lean4 --out .lin/spec-export/lean4
 ```
 
 - `lin spec lock` writes `.lins.lock` at the package root. It records the set of contract files, per-file SHA-256 digests and a normalized configuration digest. Checking and verification compare an existing lock. File additions, removals, edits and configuration changes can produce `SPEC008`. Review both contracts and locks in version control. The lock itself does not prevent a writer from replacing it.
-- After static checks, `verify` runs L2 examples, generated tests and machine checks. `--seed` selects the generator seed, `--timeout` gives a timeout in milliseconds and `--keep-gen` retains the generated verifier source. `min_cases` requires valid cases. Filtering can leave fewer valid cases than total generated inputs.
+- After static checks, `verify` by default runs L2 examples, generated tests and machine checks. `--seed` selects the generator seed, `--timeout` gives a timeout in milliseconds and `--keep-gen` retains the generated verifier source. `min_cases` requires valid cases. Filtering can leave fewer valid cases than total generated inputs.
+- `--level l1|l2|l3` overrides the default verification level: `l1` runs static and policy checks only; `l2` skips L3; `l3` attempts `mode: auto` proofs on unannotated functions with `requires`/`ensures` (explicit `verify { mode: test }` stays on L2).
 - `--format json` reports top-level `status`, `lockedHashMatch` and individual `results`. With seed 42 this example runs 3 examples and 500 valid generated inputs. Entries can include `code`, `seed`, `validCases`, `totalGenerated` and `counterexample`. Both failure and an inconclusive result return exit status 1.
 - A passing run covers only the checks and inputs exercised. A constant result of 42 satisfies the range predicate but fails the examples. Preserving every in-range input requires stating that property explicitly and selecting an appropriate verification method.
+
+### Appendix C.6 Optional L3 bounded model checking (BMC) and L4 Lean 4 export
+
+- **L3 is strictly opt-in**: functions without a `verify` block or with `verify { mode: test }` never invoke the SMT solver by default. `verify { mode: auto; unwind: 16 }` attempts a `Typed IR -> SMT` bounded proof on the pure-value subset and falls back to L2 on unsupported constructs or `unknown`. `verify { mode: prove; unwind: 16 }` never downgrades silently; counterexamples, exceeded unwind bounds or unsupported constructs report `SPEC009`.
+- **Solver selection**: the built-in zero-dependency pure-Lin SMT solver (`QF_BV`/`QF_ABV` simplification, Ackermannization, bit-blasting and CDCL) is the default. Switch to an external SMT-LIB2 solver with `[spec] solver = "builtin" | "z3" | "cvc5"` in `lin.toml` or CLI `--solver builtin|z3|cvc5` (`[spec].solver` is an environment setting and is excluded from `.lins.lock`).
+- **L4 on-demand export**: `lin spec export --backend lean4 [--out <dir>]` exports pure-value contracts, monomorphized `Typed IR` functions, `helper fun`s and referenced `enum`/`struct` definitions to a self-contained Lean 4 module (`<Module>.lean`) alongside `lakefile.lean` and `lean-toolchain`, emitting `theorem <Fn>_spec` skeletons with `sorry`. Unsupported features such as GC allocations, extern calls or raw pointers report `SPEC010`. Exported entries report `level: "L4", status: "exported"` in JSON output.
