@@ -12,19 +12,38 @@ fun IrComputeDefCounts(fn: ^IrFunc) -> List[I64] {
 	defCnt
 }
 
+fun IrComputeDefCountsWithScratch(fn: ^IrFunc, sc: ^IrOptScratch) -> List[I64] {
+	let nV = fn.vregs.Len()
+	let defCnt = IrScratchI64(sc.defCnt, nV, 0)
+	for blk in fn.blocks {
+		for inst in blk.insts {
+			let d = IrInstDefVReg(inst)
+			if d >= 0 && d < nV {
+				defCnt[d] = defCnt[d] + 1
+			}
+		}
+	}
+	defCnt
+}
+
 /// Runs the post-loop cleanup passes (local CSE, DSE/write-barrier elision, DCE, slot compaction)
 /// sharing a single function-level `defCnt` table to minimize redundant scans and heap allocations.
 fun RunPostLoopCleanupPasses(fn: ^IrFunc, allowLoadCse: Bool) {
+	let sc = NewIrOptScratch()
+	RunPostLoopCleanupPassesWithScratch(fn, allowLoadCse, sc)
+}
+
+fun RunPostLoopCleanupPassesWithScratch(fn: ^IrFunc, allowLoadCse: Bool, sc: ^IrOptScratch) {
 	let nV = fn.vregs.Len()
 	if nV == 0 {
-		CompactDeadSlots(fn)
+		CompactDeadSlotsWithScratch(fn, sc)
 		return
 	}
-	let defCnt = IrComputeDefCounts(fn)
-	EliminateLocalCommonSubexprsWithDefs(fn, allowLoadCse, defCnt)
-	EliminateDeadStoresAndWriteBarriersWithDefs(fn, defCnt)
+	let defCnt = IrComputeDefCountsWithScratch(fn, sc)
+	EliminateLocalCommonSubexprsWithDefsScratch(fn, allowLoadCse, defCnt, sc)
+	EliminateDeadStoresAndWriteBarriersWithDefsScratch(fn, defCnt, sc)
 	IrDcePassWithDefs(fn, defCnt)
-	CompactDeadSlots(fn)
+	CompactDeadSlotsWithScratch(fn, sc)
 }
 
 fun EliminateLocalCommonSubexprs(fn: ^IrFunc, allowLoadCse: Bool) {
@@ -42,11 +61,22 @@ fun EliminateLocalCommonSubexprs(fn: ^IrFunc, allowLoadCse: Bool) {
 	if !anyMulti {
 		return
 	}
-	let defCnt = IrComputeDefCounts(fn)
-	EliminateLocalCommonSubexprsWithDefs(fn, allowLoadCse, defCnt)
+	let sc = NewIrOptScratch()
+	let defCnt = IrComputeDefCountsWithScratch(fn, sc)
+	EliminateLocalCommonSubexprsWithDefsScratch(fn, allowLoadCse, defCnt, sc)
 }
 
 fun EliminateLocalCommonSubexprsWithDefs(fn: ^IrFunc, allowLoadCse: Bool, defCnt: List[I64]) {
+	let sc = NewIrOptScratch()
+	EliminateLocalCommonSubexprsWithDefsScratch(fn, allowLoadCse, defCnt, sc)
+}
+
+fun EliminateLocalCommonSubexprsWithDefsScratch(
+	fn: ^IrFunc,
+	allowLoadCse: Bool,
+	defCnt: List[I64],
+	sc: ^IrOptScratch,
+) {
 	let nV = fn.vregs.Len()
 	if nV == 0 {
 		return
@@ -61,47 +91,75 @@ fun EliminateLocalCommonSubexprsWithDefs(fn: ^IrFunc, allowLoadCse: Bool, defCnt
 	if !anyMulti {
 		return
 	}
-	let copyOf = IrNewI64List(nV, -1)
-	let dirtyCopies: List[I64] = []
-	let curVer = IrNewI64List(nV, 0)
-	var verSeq = 1
+	// `copyOf` is grow-only and guaranteed all -1 on entry/exit via `dirtyCopies`.
+	let copyOf = IrScratchGrowI64(sc.cseCopyOf, nV, -1)
+	let dirtyCopies = sc.cseDirtyCopies
+	dirtyCopies.Clear()
+	// `curVer` is grow-only; `cseVerSeq` increases strictly monotonically across functions
+	// (with overflow reset to 0/1) so per-block version comparisons never need an O(nV) memset.
+	if sc.cseVerSeq >= 1000000000 {
+		_ = IrScratchI64(sc.cseCurVer, sc.cseCurVer.Len(), 0)
+		sc.cseVerSeq = 1
+	}
+	let curVer = IrScratchGrowI64(sc.cseCurVer, nV, 0)
+	var verSeq = sc.cseVerSeq
 
-	// Open-addressed stamped expression table: O(1) stamp bump per block (zero Map.Clear() memsets!)
-	var tabCap: I64 = 64
+	// Open-addressed stamped expression table persisted per worker: O(1) stamp bump per block/function
+	// (zero Map.Clear() or array memsets; wraps cleanly at 1000000000).
+	var tabCap = sc.cseTabCap
 	var tabMask: I64 = tabCap - 1
-	var tabHash = IrNewI64List(tabCap, 0)
-	var tabIdx = IrNewI64List(tabCap, 0)
-	var tabStamp = IrNewI64List(tabCap, 0)
-	var curTabStamp: I64 = 0
+	var tabHash = sc.cseTabHash
+	var tabIdx = sc.cseTabIdx
+	var tabStamp = sc.cseTabStamp
+	var curTabStamp = sc.cseCurTabStamp + 1
+	if curTabStamp >= 1000000000 {
+		_ = IrScratchI64(tabStamp, tabCap, 0)
+		curTabStamp = 1
+	}
 
-	let exTag: List[I64] = []
-	let exK: List[I64] = []
-	let exOp: List[I64] = []
-	let exA: List[I64] = []
-	let exVerA: List[I64] = []
-	let exB: List[I64] = []
-	let exVerB: List[I64] = []
-	let exAux: List[I64] = []
-	let exV: List[I64] = []
+	let exTag = sc.cseExTag
+	let exK = sc.cseExK
+	let exOp = sc.cseExOp
+	let exA = sc.cseExA
+	let exVerA = sc.cseExVerA
+	let exB = sc.cseExB
+	let exVerB = sc.cseExVerB
+	let exAux = sc.cseExAux
+	let exV = sc.cseExV
+	exTag.Clear()
+	exK.Clear()
+	exOp.Clear()
+	exA.Clear()
+	exVerA.Clear()
+	exB.Clear()
+	exVerB.Clear()
+	exAux.Clear()
+	exV.Clear()
 
-	let ldA: List[I64] = []
-	let ldVer: List[I64] = []
-	let ldOff: List[I64] = []
-	let ldK: List[I64] = []
-	let ldSz: List[I64] = []
-	let ldV: List[I64] = []
+	let ldA = sc.cseLdA
+	let ldVer = sc.cseLdVer
+	let ldOff = sc.cseLdOff
+	let ldK = sc.cseLdK
+	let ldSz = sc.cseLdSz
+	let ldV = sc.cseLdV
+	ldA.Clear()
+	ldVer.Clear()
+	ldOff.Clear()
+	ldK.Clear()
+	ldSz.Clear()
+	ldV.Clear()
 
 	// Non-escaping local stack slot load/store-forward cache (survives unrelated heap stores!)
 	let nSlots = fn.slots.Len()
-	let slotAddrOf: List[I64] = if allowLoadCse && nSlots > 0 {
-		IrNewI64List(nV, -1)
+	let slotAddrOf = if allowLoadCse && nSlots > 0 {
+		IrScratchI64(sc.cseSlotAddrOf, nV, -1)
 	} else {
-		[]
+		sc.cseSlotAddrOf
 	}
-	let slotEscaped: List[Bool] = if allowLoadCse && nSlots > 0 {
-		IrNewBoolList(nSlots, false)
+	let slotEscaped = if allowLoadCse && nSlots > 0 {
+		IrScratchBool(sc.cseSlotEscaped, nSlots, false)
 	} else {
-		[]
+		sc.cseSlotEscaped
 	}
 	var hasNonEscSlot = false
 	if allowLoadCse && nSlots > 0 {
@@ -166,16 +224,24 @@ fun EliminateLocalCommonSubexprsWithDefs(fn: ^IrFunc, allowLoadCse: Bool, defCnt
 			si0 += 1
 		}
 	}
-	let slSid: List[I64] = []
-	let slOff: List[I64] = []
-	let slK: List[I64] = []
-	let slSz: List[I64] = []
-	let slV: List[I64] = []
-	let slVVer: List[I64] = []
+	let slSid = sc.cseSlSid
+	let slOff = sc.cseSlOff
+	let slK = sc.cseSlK
+	let slSz = sc.cseSlSz
+	let slV = sc.cseSlV
+	let slVVer = sc.cseSlVVer
+	slSid.Clear()
+	slOff.Clear()
+	slK.Clear()
+	slSz.Clear()
+	slV.Clear()
+	slVVer.Clear()
 
-	let gaSyms: List[String] = []
-	let gaRegs: List[I64] = []
-	let pinRemap: Map[I64, I64] = [:]
+	let gaSyms = sc.cseGaSyms
+	let gaRegs = sc.cseGaRegs
+	gaSyms.Clear()
+	gaRegs.Clear()
+	var pinRemap: ?Map[I64, I64] = .None
 
 	for blk in fn.blocks {
 		let nI = blk.insts.Len()
@@ -188,6 +254,10 @@ fun EliminateLocalCommonSubexprsWithDefs(fn: ^IrFunc, allowLoadCse: Bool, defCnt
 		dirtyCopies.Clear()
 		if exTag.Len() > 0 {
 			curTabStamp += 1
+			if curTabStamp >= 1000000000 {
+				_ = IrScratchI64(tabStamp, tabCap, 0)
+				curTabStamp = 1
+			}
 			exTag.Clear()
 			exK.Clear()
 			exOp.Clear()
@@ -237,7 +307,14 @@ fun EliminateLocalCommonSubexprsWithDefs(fn: ^IrFunc, allowLoadCse: Bool, defCnt
 						let newPr = IrMapReg(copyOf, oldPr)
 						if newPr != oldPr && oldPr >= 0 && oldPr < nV && newPr >= 0 &&
 								newPr < nV && defCnt[oldPr] == 1 && defCnt[newPr] == 1 {
-							pinRemap.Set(oldPr, newPr)
+							match pinRemap {
+								.Some(pm) => pm.Set(oldPr, newPr)
+								.None => {
+									let pm: Map[I64, I64] = [:]
+									pm.Set(oldPr, newPr)
+									pinRemap = .Some(pm)
+								}
+							}
 						}
 					}
 					_ => {}
@@ -774,44 +851,58 @@ fun EliminateLocalCommonSubexprsWithDefs(fn: ^IrFunc, allowLoadCse: Bool, defCnt
 			blk.term = IrRewriteTerm(blk.term, copyOf)
 		}
 	}
-	if pinRemap.Len() > 0 {
-		for blk in fn.blocks {
-			var pi = 0
-			for pi < blk.insts.Len() {
-				match blk.insts[pi] {
-					.PinEnter(r) => {
-						if pinRemap.Has(r) {
-							var cur = r
-							var steps = 0
-							for steps < 16 && pinRemap.Has(cur) {
-								let nxt = pinRemap.GetOr(cur, cur)
-								if nxt == cur {
-									break
+	// Restore `cseCopyOf` invariant (all -1) before next function runs.
+	for dc in dirtyCopies {
+		copyOf[dc] = -1
+	}
+	dirtyCopies.Clear()
+	// Persist potentially resized CSE hash table & monotonically advancing version/stamp counters.
+	sc.cseTabCap = tabCap
+	sc.cseTabHash = tabHash
+	sc.cseTabIdx = tabIdx
+	sc.cseTabStamp = tabStamp
+	sc.cseCurTabStamp = curTabStamp
+	sc.cseVerSeq = verSeq
+	if pinRemap is .Some(pm) {
+		if pm.Len() > 0 {
+			for blk in fn.blocks {
+				var pi = 0
+				for pi < blk.insts.Len() {
+					match blk.insts[pi] {
+						.PinEnter(r) => {
+							if pm.Has(r) {
+								var cur = r
+								var steps = 0
+								for steps < 16 && pm.Has(cur) {
+									let nxt = pm.GetOr(cur, cur)
+									if nxt == cur {
+										break
+									}
+									cur = nxt
+									steps += 1
 								}
-								cur = nxt
-								steps += 1
+								blk.insts[pi] = .PinEnter(cur)
 							}
-							blk.insts[pi] = .PinEnter(cur)
 						}
-					}
-					.PinExit(r) => {
-						if pinRemap.Has(r) {
-							var cur = r
-							var steps = 0
-							for steps < 16 && pinRemap.Has(cur) {
-								let nxt = pinRemap.GetOr(cur, cur)
-								if nxt == cur {
-									break
+						.PinExit(r) => {
+							if pm.Has(r) {
+								var cur = r
+								var steps = 0
+								for steps < 16 && pm.Has(cur) {
+									let nxt = pm.GetOr(cur, cur)
+									if nxt == cur {
+										break
+									}
+									cur = nxt
+									steps += 1
 								}
-								cur = nxt
-								steps += 1
+								blk.insts[pi] = .PinExit(cur)
 							}
-							blk.insts[pi] = .PinExit(cur)
 						}
+						_ => {}
 					}
-					_ => {}
+					pi += 1
 				}
-				pi += 1
 			}
 		}
 	}
@@ -843,11 +934,17 @@ fun EliminateDeadStoresAndWriteBarriers(fn: ^IrFunc) {
 	if !hasStoreOrAlloc {
 		return
 	}
-	let defCnt = IrComputeDefCounts(fn)
-	EliminateDeadStoresAndWriteBarriersWithDefs(fn, defCnt)
+	let sc = NewIrOptScratch()
+	let defCnt = IrComputeDefCountsWithScratch(fn, sc)
+	EliminateDeadStoresAndWriteBarriersWithDefsScratch(fn, defCnt, sc)
 }
 
 fun EliminateDeadStoresAndWriteBarriersWithDefs(fn: ^IrFunc, defCnt: List[I64]) {
+	let sc = NewIrOptScratch()
+	EliminateDeadStoresAndWriteBarriersWithDefsScratch(fn, defCnt, sc)
+}
+
+fun EliminateDeadStoresAndWriteBarriersWithDefsScratch(fn: ^IrFunc, defCnt: List[I64], sc: ^IrOptScratch) {
 	let nV = fn.vregs.Len()
 	if nV == 0 {
 		return
@@ -877,15 +974,15 @@ fun EliminateDeadStoresAndWriteBarriersWithDefs(fn: ^IrFunc, defCnt: List[I64]) 
 		return
 	}
 
-	let isNullConst: List[Bool] = if hasAlloc {
-		IrNewBoolList(nV, false)
+	let isNullConst = if hasAlloc {
+		IrScratchBool(sc.dseIsNullConst, nV, false)
 	} else {
-		[]
+		sc.dseIsNullConst
 	}
-	let isZeroConst: List[Bool] = if hasAlloc {
-		IrNewBoolList(nV, false)
+	let isZeroConst = if hasAlloc {
+		IrScratchBool(sc.dseIsZeroConst, nV, false)
 	} else {
-		[]
+		sc.dseIsZeroConst
 	}
 	if hasAlloc {
 		for blk in fn.blocks {
@@ -916,12 +1013,20 @@ fun EliminateDeadStoresAndWriteBarriersWithDefs(fn: ^IrFunc, defCnt: List[I64]) 
 	// Track non-escaping stack slot addresses for intra-block overwrite DSE and zero-initialized aggregate detection
 	let nSlots = fn.slots.Len()
 	let trackSlots = (hasStore || hasAlloc) && nSlots > 0
-	let slotBase: List[I64] = if trackSlots { IrNewI64List(nV, -1) } else { [] }
-	let slotOff: List[I64] = if trackSlots { IrNewI64List(nV, 0) } else { [] }
-	let slotEscaped: List[Bool] = if trackSlots && hasAlloc {
-		IrNewBoolList(nSlots, false)
+	let slotBase = if trackSlots {
+		IrScratchI64(sc.dseSlotBase, nV, -1)
 	} else {
-		[]
+		sc.dseSlotBase
+	}
+	let slotOff = if trackSlots {
+		IrScratchI64(sc.dseSlotOff, nV, 0)
+	} else {
+		sc.dseSlotOff
+	}
+	let slotEscaped = if trackSlots && hasAlloc {
+		IrScratchBool(sc.dseSlotEscaped, nSlots, false)
+	} else {
+		sc.dseSlotEscaped
 	}
 	if trackSlots {
 		if hasAlloc {
@@ -983,33 +1088,54 @@ fun EliminateDeadStoresAndWriteBarriersWithDefs(fn: ^IrFunc, defCnt: List[I64]) 
 		}
 	}
 
-	// Per-block pass using flat reusable lists (zero Map/Set Clear() memsets per load/store/call!)
-	let freshObj: List[I64] = if hasAlloc { IrNewI64List(nV, -1) } else { [] }
-	let freshOff: List[I64] = if hasAlloc { IrNewI64List(nV, 0) } else { [] }
-	let freshAllocSz: List[I64] = if hasAlloc { IrNewI64List(nV, 0) } else { [] }
-	let freshAllZero: List[Bool] = if hasAlloc {
-		IrNewBoolList(nV, false)
+	// Per-block pass using flat reusable lists (zero Map/Set Clear() memsets per load/store/call!).
+	// Grow-only arrays below are guaranteed clean on entry/exit via dirty lists.
+	let freshObj = if hasAlloc {
+		IrScratchGrowI64(sc.dseFreshObj, nV, -1)
 	} else {
-		[]
+		sc.dseFreshObj
 	}
-	let isZeroVal: List[Bool] = if hasAlloc {
-		IrNewBoolList(nV, false)
+	let freshOff = if hasAlloc {
+		IrScratchGrowI64(sc.dseFreshOff, nV, 0)
 	} else {
-		[]
+		sc.dseFreshOff
 	}
-	let slotAllZero: List[Bool] = if trackSlots && hasAlloc {
-		IrNewBoolList(nSlots, false)
+	let freshAllocSz = if hasAlloc {
+		IrScratchGrowI64(sc.dseFreshAllocSz, nV, 0)
 	} else {
-		[]
+		sc.dseFreshAllocSz
 	}
-	let dirtyFresh: List[I64] = []
-	let dirtyZeroVals: List[I64] = []
-	let dirtyZeroSlots: List[I64] = []
-	let wfKeys: List[I64] = []
-	let ssKeys: List[I64] = []
-	let ssIdxs: List[I64] = []
-	let ssSzs: List[I64] = []
-	let deadIdxs: List[I64] = []
+	let freshAllZero = if hasAlloc {
+		IrScratchGrowBool(sc.dseFreshAllZero, nV, false)
+	} else {
+		sc.dseFreshAllZero
+	}
+	let isZeroVal = if hasAlloc {
+		IrScratchGrowBool(sc.dseIsZeroVal, nV, false)
+	} else {
+		sc.dseIsZeroVal
+	}
+	let slotAllZero = if trackSlots && hasAlloc {
+		IrScratchGrowBool(sc.dseSlotAllZero, nSlots, false)
+	} else {
+		sc.dseSlotAllZero
+	}
+	let dirtyFresh = sc.dseDirtyFresh
+	let dirtyZeroVals = sc.dseDirtyZeroVals
+	let dirtyZeroSlots = sc.dseDirtyZeroSlots
+	let wfKeys = sc.dseWfKeys
+	let ssKeys = sc.dseSsKeys
+	let ssIdxs = sc.dseSsIdxs
+	let ssSzs = sc.dseSsSzs
+	let deadIdxs = sc.dseDeadIdxs
+	dirtyFresh.Clear()
+	dirtyZeroVals.Clear()
+	dirtyZeroSlots.Clear()
+	wfKeys.Clear()
+	ssKeys.Clear()
+	ssIdxs.Clear()
+	ssSzs.Clear()
+	deadIdxs.Clear()
 
 	let clearFresh = () => {
 		for df in dirtyFresh {
@@ -1453,20 +1579,50 @@ fun EliminateDeadStoresAndWriteBarriersWithDefs(fn: ^IrFunc, defCnt: List[I64]) 
 			}
 		}
 	}
+	// Restore grow-only dirty-tracked scratch buffers to clean defaults before next function.
+	if hasAlloc {
+		clearFresh()
+		for zv in dirtyZeroVals {
+			isZeroVal[zv] = false
+		}
+		dirtyZeroVals.Clear()
+		if trackSlots {
+			for zs in dirtyZeroSlots {
+				slotAllZero[zs] = false
+			}
+			dirtyZeroSlots.Clear()
+		}
+	}
 }
 
 fun LayoutHotColdBlocks(fn: ^IrFunc) {
-	LayoutHotColdBlocksWithPgo(fn, false, [], [])
+	let sc = NewIrOptScratch()
+	LayoutHotColdBlocksWithScratch(fn, sc)
+}
+
+fun LayoutHotColdBlocksWithScratch(fn: ^IrFunc, sc: ^IrOptScratch) {
+	LayoutHotColdBlocksWithPgoScratch(fn, false, [], [], sc)
 }
 
 fun LayoutHotColdBlocksWithPgo(fn: ^IrFunc, fnIsPgoHot: Bool, hotSyms: Set[String], coldSyms: Set[String]) {
+	let sc = NewIrOptScratch()
+	LayoutHotColdBlocksWithPgoScratch(fn, fnIsPgoHot, hotSyms, coldSyms, sc)
+}
+
+fun LayoutHotColdBlocksWithPgoScratch(
+	fn: ^IrFunc,
+	fnIsPgoHot: Bool,
+	hotSyms: Set[String],
+	coldSyms: Set[String],
+	sc: ^IrOptScratch,
+) {
 	let nB = fn.blocks.Len()
 	if nB <= 3 {
 		return
 	}
 	let usePgoLayout = fnIsPgoHot && coldSyms.Len() > 0
-	let hasBackedgeTo = IrNewBoolList(nB, false)
-	let isCold = IrNewBoolList(nB, false)
+	let hasBackedgeTo = IrScratchBool(sc.cfgReach, nB, false)
+	let isCold = IrScratchBool(sc.cfgDead, nB, false)
 	var bi = 0
 	bi = 0
 	for bi < nB {
@@ -1553,7 +1709,7 @@ fun LayoutHotColdBlocksWithPgo(fn: ^IrFunc, fnIsPgoHot: Bool, hotSyms: Set[Strin
 	}
 
 	let reordered: List[^IrBlock] = List[^IrBlock].WithCapacity(nB)
-	let oldToNew = IrNewI64List(nB, 0)
+	let oldToNew = IrScratchI64(sc.cfgOldToNew, nB, 0)
 	reordered.Push(fn.blocks[0])
 	oldToNew[0] = 0
 	bi = 1
@@ -1608,7 +1764,16 @@ fun CompactDeadSlots(fn: ^IrFunc) {
 	if nSlots == 0 {
 		return
 	}
-	let keep = IrNewBoolList(nSlots, false)
+	let sc = NewIrOptScratch()
+	CompactDeadSlotsWithScratch(fn, sc)
+}
+
+fun CompactDeadSlotsWithScratch(fn: ^IrFunc, sc: ^IrOptScratch) {
+	let nSlots = fn.slots.Len()
+	if nSlots == 0 {
+		return
+	}
+	let keep = IrScratchBool(sc.sroaSlotFlag, nSlots, false)
 	var si = 0
 	for si < nSlots {
 		let sl = fn.slots[si]
@@ -1644,7 +1809,7 @@ fun CompactDeadSlots(fn: ^IrFunc) {
 		return
 	}
 
-	let slotRemap = IrNewI64List(nSlots, -1)
+	let slotRemap = IrScratchI64(sc.sroaSlotVReg, nSlots, -1)
 	let newSlots: List[IrSlot] = List[IrSlot].WithCapacity(keptCnt)
 	si = 0
 	for si < nSlots {
@@ -1686,6 +1851,14 @@ fun CompactDeadSlots(fn: ^IrFunc) {
 /// Merges single-predecessor forward `Br` chains without crossing loop boundaries
 /// and compacts unreachable dead blocks so CFG size stays tight across inline rounds.
 fun CompactAndMergeCfgBlocks(fn: ^IrFunc) {
+	if fn.blocks.Len() <= 1 {
+		return
+	}
+	let sc = NewIrOptScratch()
+	CompactAndMergeCfgBlocksWithScratch(fn, sc)
+}
+
+fun CompactAndMergeCfgBlocksWithScratch(fn: ^IrFunc, sc: ^IrOptScratch) {
 	let nB = fn.blocks.Len()
 	if nB <= 1 {
 		return
@@ -1704,12 +1877,13 @@ fun CompactAndMergeCfgBlocks(fn: ^IrFunc) {
 	}
 
 	// 1. Reachability BFS from entry block 0
-	let reach = IrNewBoolList(nB, false)
-	let predCnt = IrNewI64List(nB, 0)
-	let isBackDst = IrNewI64List(nB, 0)
-	let isBackSrc = IrNewI64List(nB, 0)
+	let reach = IrScratchBool(sc.cfgReach, nB, false)
+	let predCnt = IrScratchI64(sc.cfgPredCnt, nB, 0)
+	let isBackDst = IrScratchI64(sc.cfgIsBackDst, nB, 0)
+	let isBackSrc = IrScratchI64(sc.cfgIsBackSrc, nB, 0)
 	var bi = 0
-	let q: List[I64] = List[I64].WithCapacity(nB)
+	let q = sc.cfgQ
+	q.Clear()
 	q.Push(0)
 	reach[0] = true
 	var qi = 0
@@ -1808,8 +1982,8 @@ fun CompactAndMergeCfgBlocks(fn: ^IrFunc) {
 	}
 
 	// Prefix sums for O(1) loop-boundary check
-	let prefDst = IrNewI64List(nB, 0)
-	let prefSrc = IrNewI64List(nB, 0)
+	let prefDst = IrScratchI64(sc.cfgPrefDst, nB, 0)
+	let prefSrc = IrScratchI64(sc.cfgPrefSrc, nB, 0)
 	var accD = 0
 	var accS = 0
 	bi = 0
@@ -1822,7 +1996,7 @@ fun CompactAndMergeCfgBlocks(fn: ^IrFunc) {
 	}
 
 	// 3. Merge forward linear chains A --Br--> B where predCnt[B] == 1 and no loop boundary is crossed
-	let dead = IrNewBoolList(nB, false)
+	let dead = IrScratchBool(sc.cfgDead, nB, false)
 	bi = 0
 	for bi < nB {
 		dead[bi] = !reach[bi]
@@ -1867,7 +2041,7 @@ fun CompactAndMergeCfgBlocks(fn: ^IrFunc) {
 	}
 
 	// 4. Compact surviving blocks and remap all block indices
-	let oldToNew = IrNewI64List(nB, 0)
+	let oldToNew = IrScratchI64(sc.cfgOldToNew, nB, 0)
 	let rebuilt: List[^IrBlock] = List[^IrBlock].WithCapacity(nB)
 	bi = 0
 	for bi < nB {
