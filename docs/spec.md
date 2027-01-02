@@ -1269,7 +1269,7 @@ SeqRest       = "..." [ ident | "_" ] .
 | `SEM062` | 重复函数、同文件的重复固有实现、冲突的 Trait 实现或同一类型的同名方法 |
 | `SEM063` | 非法 `?.`/`?[`（需 `Option`）或 `??`（需 `Option`/`Result`） |
 | `SEM064` | 非法 `try`，或非法 `@PanicHandler` |
-| `SEM065` | 目标能力门禁（`@When` 裁剪、重导出 `@When` 守卫不兼容、缺 `HAS_THREADS`、`bare` 禁用内建与 `import std.*`、非 `x86_64` 跨 ABI）、`@Embed` 错误、循环 `alias`/`type`/`pub import` 链、非法 `@Align`/`@Section` |
+| `SEM065` | 目标能力门禁（`@When` 裁剪、重导出 `@When` 守卫不兼容、缺 `HAS_THREADS`、`bare` 禁用内建与 `import std.*`、非 `x86_64` 跨 ABI）、`@Embed` 错误、循环 `alias`/`pub import` 链、非法 `@Align`/`@Section` |
 | `SEM066` | 禁止 `def` 别名，或非法 `@Interrupt` / `@Naked` / `@TailRec` |
 | `SEM067` | `break`/`continue` 引用未定义循环标签 |
 | `SEM068` | 注解不可应用于当前声明目标 |

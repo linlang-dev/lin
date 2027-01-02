@@ -1269,7 +1269,7 @@ All compiler diagnostics use pure English messages with layered diagnostic codes
 | `SEM062` | Duplicate function, repeated inherent block in one file, conflicting trait implementations or duplicate method for the same type |
 | `SEM063` | Invalid `?.`/`?[` (requires `Option`) or `??` (requires `Option` or `Result`) |
 | `SEM064` | Invalid `try`, or invalid `@PanicHandler` |
-| `SEM065` | Target capability gate (`@When`-pruned, incompatible re-export `@When` guard, missing `HAS_THREADS`, `bare` builtin or `import std.*`, non-`x86_64` cross-ABI), `@Embed` error, cyclic `alias`/`type`/`pub import` chain, invalid `@Align`/`@Section` |
+| `SEM065` | Target capability gate (`@When`-pruned, incompatible re-export `@When` guard, missing `HAS_THREADS`, `bare` builtin or `import std.*`, non-`x86_64` cross-ABI), `@Embed` error, cyclic `alias`/`pub import` chain, invalid `@Align`/`@Section` |
 | `SEM066` | `def` on alias forbidden, or invalid `@Interrupt` / `@Naked` / `@TailRec` |
 | `SEM067` | Undefined loop label in `break`/`continue` |
 | `SEM068` | Attribute cannot be applied to target declaration kind |

@@ -38,12 +38,12 @@
 |---|---|---|
 | `struct` + `enum` + `trait` + `^T` | `class` 与类继承 | 避免继承层次耦合与切片问题，数据与多态彻底正交 |
 | 泛型参数 100% 不变（Invariant） | `in` / `out` 协变逆变、关联类型投影（`I::Item`） | 保持类型检查简单可预测，避免子类型与变型推断复杂度 |
-| `where` 约束仅写在 `fun`/`def`/`trait`，多约束统一用 `&` | `struct`/`enum`/`type` 带约束、`[T: A]` 内联约束、`+` 连接 | 简化类型构造与传递，约束只在真正使用能力的边界以单一语法声明 |
+| `where` 约束仅写在 `fun`/`def`/`trait`，多约束统一用 `&` | `struct`/`enum`/`alias` 带约束、`[T: A]` 内联约束、`+` 连接 | 简化类型构造与传递，约束只在真正使用能力的边界以单一语法声明 |
 | 泛型声明处单次类型检查 | 每次实例化重跑函数体类型检查 | 保证编译期 O(1) 调用点实例化与清晰的泛型错误定位 |
 | `def Type: Trait` 严格遵守孤儿规则 | 跨模块为外部类型实现外部 Trait、`def[T] T: MyTrait` 泛化覆盖 | 防止全局连贯性（coherence）冲突；局部扩展统一用作用域内 `def Type` |
 | 匿名元组类型显式写 `struct(A, B)` | `(A, B)` 简写 | 与括号类型分组 `(T)` 彻底无歧义（如 `?(I64 ! String)`） |
 | 具名空结构 `struct Empty {}` 需花括号 | `struct Empty;` 无花括号声明 | 与 `struct` 块语法统一；`struct()` / `struct{}` 匿名空结构归一化为 `Unit` |
-| 独立新类型用单字段 `struct Path(String)` | 扩展 `type Alias = Target` 为不透明类型 | 保持 `type` 别名纯透明（O(1) 展开、同 `TypeId`），概念单一 |
+| 独立新类型用单字段 `struct Path(String)` | 扩展 `alias Name = Target` 为不透明类型 | 保持 `alias` 纯透明（O(1) 展开、同 `TypeId`），概念单一 |
 | `const` 数组长度仅支持字面量与简单四则折叠 | 通用 const generics | 满足定长栈数组 `Array[T, N]` 需求，避免引入类型级计算 |
 | 仅开放固定签名内置运算符 Trait | 自定义 `Index` Trait、为 `Map` 提供 `m[k]` | 保持运算符语义可预测，避免 `m[k]` 引发缺失键 panic 或隐式插入歧义 |
 | 位标志用 `struct Flags(U32)` + `def const` + 位运算 Trait | 复用 `enum` 表示位掩码 | 不破坏普通 `enum` 的互斥穷尽匹配语义 |
@@ -55,7 +55,7 @@
 | 语言表面只暴露 `^T` 与 `*T` | 暴露 `Ref[T]`/`Ptr[T]`/`Void`/`ConstPtr[T]` | 统一语法与诊断显示；C `void*` 对应 `*ffi.CVoid` / `*Unit` |
 | 可空指针统一用 `?*T` / `?ffi.CFunc[F]` | `Ptr.Null()`、`Ptr.IsNull()`、`CFunc.Null()`、`CFunc.IsNull()` | 通过 8 字节空指针 Niche 做到零开销且 FFI-safe，消除空指针双轨 |
 | 裸指针解引用复用 `.` 单层自动解引用 | `->` 运算符、`*T` 内置方法、`**T` 多层自动解引用 | 与 `^T` 体验对齐，`*T` 零方法彻底避免与结构体成员重名 |
-| 统一集合字面量 `[...]` / `Array.Zero()` / `std.alloc` | `Array[T, N].Of(...)`、`Ptr.Of(...)`、`Ptr.Alloc`/`Ptr.Free` | 消除重复构造入口，明确托管与非托管堆分配职责 |
+| 统一集合字面量 `[...]` / `Array.Zero()` / `core.alloc` | `Array[T, N].Of(...)`、`Ptr.Of(...)`、`Ptr.Alloc`/`Ptr.Free` | 消除重复构造入口，明确托管与非托管堆分配职责 |
 | 整数禁止 `as Bool` | C 风格真值隐式转换或 `x as Bool` | 要求显式写 `x != 0`，避免歧义 |
 
 ## 4. 语法、控制流与模块
