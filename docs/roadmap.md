@@ -24,9 +24,10 @@
   - [ ] **MCU 细粒度核档位**：按需扩展 `cortex-m0+` / `cortex-m33` / `rv32imac`
   - [ ] **（低优先级）细粒度 `--cpu` 特征增减语法**：按需支持类似 `--cpu baseline,+aes,-sse2` 的正交特征开关语法，统一管理各架构 ISA 扩展（如裸机开关 SSE/FPU 或按需启用加密扩展），避免堆叠碎片化 `--no-xxx` 标志。
 - [ ] **编译器/运行时 SIMD Dogfooding 与持续性能对比优化**：
-  - [x] `compiler/syntax/lexer_simd.lin`、`std/bytes`、`std/encoding` 与 `std/crypto`（SHA-NI / AVX2 ChaCha20-Poly1305）核心热点接入 `core.simd` 与硬件指令
-  - [ ] 持续扩充运行时位图/扫描 SIMD 化，并基于 `benchmarks/` 15 项（含 7 项 `@NoGc`）跨语言基准持续打磨热点耗时与峰值内存
-  - [ ] **普惠 `Map` 与 `String` 拼接优化**：`Map[String, T]` 短键查找快路径（SwissTable 16-way 分组探测 / 硬件 AES-NI 哈希 / 常见值类型直返特化、降低 `states`/`keys`/`vals` 分离 cache miss 与扩容重复哈希）；IR/语义层将字符串 `+` 链中的 `.ToString()` 融合直写目标缓冲以消除中间临时堆分配
+  - [x] **前端与核心标准库 SIMD 接入**：`compiler/syntax/lexer_simd.lin`、`std/bytes`、`std/strings`、`std/encoding`、`std/json` 与 `std/crypto`（SHA-NI / AVX2 ChaCha20-Poly1305）接入 `core.simd` 与硬件指令
+  - [x] **首阶段 `Map` 与 `String` 普惠优化**：8-way SWAR 控制字节分组探测、8 槽小表初始化、短键叶函数哈希/相等、`Map[String, I64]` 与 `m.Get(k) ?? d` 寄存器直调，以及 `String + I64/U64.ToString()` 栈缓冲零临时分配融合
+  - [ ] **运行时 `Map`/`String` 与服务库 SIMD 深化**：`Map` 升级 16-way SIMD 分组探测 / 硬件 AES-NI 哈希 / 降低 `states`/`keys`/`vals` 分离布局 cache miss 与扩容重复哈希 / 扩展 `Map[I64, I64]`·`Map[String, String]` 特化；`runtime/strings.lin` 内建查找与比较、`std/http` 头部扫描与 `std/json` 批量转义 SIMD 化
+  - [ ] **编译器中端分配压降与 22 项跨语言基准持续打磨**：压降 `irLower`/`irOpt`（`sroa`/`loop`/`dce`）临时堆分配以进一步缩短冷编耗时；基于 `benchmarks/` 22 项（15 项常规 + 7 项 `@NoGc`）+ `hot_update/` 持续追踪 Lin / Cangjie / Go / Rust 耗时与峰值 RSS
 - [x] **模式匹配布尔表达式 `expr is Pattern`（语言表达力演进）**：将 `is` 与 `as` 升格为硬关键字（共 32 个硬关键字），支持一等布尔模式匹配表达式（`PREC_EQ` 优先级、可反驳要求 `SEM010`、Rule 1 `{` 消歧）与流敏感真值绑定作用域（`&&` 右侧、`if` 的 `then` 块、条件型 `for` 循环体、`match` 守卫及分支体），并将旧 `if let`/`for let` 弃用为 `WARN007`（支持 `lin fix` 安全自动迁移）。
 - [x] **旁路契约 `.lins` L1/L2 增强与可选 L3/L4 形式化验证演进**：保持零侵入 `.lin` 核心语言与 `--bare` 零开销前提，已分阶段落地 L1/L2 增强（有界量词 `forall`/`exists`/`implies`、旁路 `helper fun`、`policy` 全局帧条件 `read`/`write`、`examples` `=> is Pattern [where Expr]`、`machine` 有界 BFS 穷举与死锁检测）、可选 **L3**（默认仅跑 L1+L2，显式 `verify { mode: auto|prove; unwind }` 启用纯值子集 `Typed IR -> SMT` 有界模型检验，内置纯 Lin CDCL/位爆破求解器 + 可选 `--solver z3|cvc5`，`SPEC009`）与按需 **L4**（`lin spec export --backend lean4 [--out <dir>]` 旁路导出，生成 `.lean` + `lakefile.lean` + `lean-toolchain`，`SPEC010`）。
 

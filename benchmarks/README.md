@@ -1,6 +1,6 @@
 # Lin Compute / GC / I/O Benchmark Suite
 
-This directory hosts the canonical **8-benchmark Compute / GC / I/O suite** maintained for:
+This directory hosts **22 single-file benchmarks** (**15 regular benchmarks** — the canonical **8-benchmark Compute / GC / I/O core suite** plus **7 specialized subsystem benchmarks** — and **7 `@NoGc` counterparts**) alongside the **`hot_update/`** benchmark directory. It is maintained for:
 
 1. **Lin release-over-release optimization tracking** (compiler codegen, escape analysis, SIMD, GC allocator/collector, netpoll, and stdlib I/O).
 2. **Ongoing Lin / Cangjie / Go / Rust cross-language performance and peak-memory (RSS) comparison** using identical workloads, anti-DCE checksums, and reproducible build/measurement protocols.
@@ -18,7 +18,7 @@ This directory hosts the canonical **8-benchmark Compute / GC / I/O suite** main
 | 7 | I/O | [`file_io.lin`](file_io.lin) | Sequential `64 MiB` (`1024 x 64 KiB`) write + read in `std.os.TempDir()` with `defer` cleanup | `bytes = 67108864`, `write_checksum == read_checksum == 8556445696` |
 | 8 | I/O | [`tcp_echo.lin`](tcp_echo.lin) | Loopback `127.0.0.1:0` (`TCP_NODELAY`) echo server (`spawn`) + client, `20,000 x 1 KiB` round-trips | `total_bytes = server_bytes = 20480000`, `checksum = 2613977680` |
 
-Zero-GC (`@NoGc`) counterparts to the compute/GC benchmarks live alongside them (`fib_nogc.lin`, `sieve_nogc.lin`, `matmul_nogc.lin`, `binary_trees_nogc.lin`, plus `fannkuch_nogc.lin`, `nbody_nogc.lin`, `chan_ring_nogc.lin`) for direct `Lin (GC)` vs `Lin (@NoGc)` comparisons. Additional specialized microbenchmarks (`fannkuch.lin`, `nbody.lin`, `chan_ring.lin`, `json.lin`, `crypto.lin`, `map_str.lin`, `sched_contention.lin`, and `hot_update/`) also live in this directory for targeted subsystem profiling.
+Alongside the **8 canonical core suite benchmarks** above, this directory includes **7 specialized subsystem benchmarks** ([`fannkuch.lin`](fannkuch.lin), [`nbody.lin`](nbody.lin), [`chan_ring.lin`](chan_ring.lin), [`json.lin`](json.lin), [`crypto.lin`](crypto.lin), [`map_str.lin`](map_str.lin), [`sched_contention.lin`](sched_contention.lin)) for a total of **15 regular benchmarks**, plus **7 `@NoGc` counterparts** ([`fib_nogc.lin`](fib_nogc.lin), [`sieve_nogc.lin`](sieve_nogc.lin), [`matmul_nogc.lin`](matmul_nogc.lin), [`binary_trees_nogc.lin`](binary_trees_nogc.lin), [`fannkuch_nogc.lin`](fannkuch_nogc.lin), [`nbody_nogc.lin`](nbody_nogc.lin), [`chan_ring_nogc.lin`](chan_ring_nogc.lin)) for direct `Lin (GC)` vs `Lin (@NoGc)` comparisons — totaling **22 single-file benchmarks + `hot_update/`**.
 
 ## Output & Exit Code Contract
 
