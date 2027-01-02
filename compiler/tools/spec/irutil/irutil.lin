@@ -1,0 +1,401 @@
+//! Shared IR lookup and target-metadata utilities for L3 (SMT BMC) and L4 (Lean 4 exporter).
+//!
+//! Single source of truth for resolving `.lins` functions to lowered `ir.IrFunc` entries,
+//! looking up layouts, and computing target pointer bit width. Lives in its own package so
+//! `tools.spec` stays free of `ir` / `sem` dependencies (preserving clean `tools.lsp` layering).
+
+import std.strings
+import syntax
+import sem
+import ir
+import tools.spec
+
+/// Returns the target pointer bit width (32 or 64) for `prog`.
+pub fun SpecPtrBitWidth(prog: ^ir.IrProgram) -> I64 {
+	let arch = if prog.targetArch != "" { prog.targetArch } else { prog.session.targetArch }
+	if arch == "wasm32" || arch == "js" || arch == "riscv32" || arch == "thumbv7em" {
+		32
+	} else {
+		64
+	}
+}
+
+/// Looks up the `ir.IrTypeLayout` for `rawT` by index map or linear fallback scan.
+pub fun SpecFindLayout(prog: ^ir.IrProgram, rawT: String) -> ?^ir.IrTypeLayout {
+	if prog.layoutByType.Has(rawT) {
+		let lid = prog.layoutByType.GetOr(rawT, -1)
+		if lid >= 0 && lid < prog.layouts.Len() {
+			return .Some(prog.layouts[lid])
+		}
+	}
+	for lay in prog.layouts {
+		if lay.linType == rawT || lay.key == rawT {
+			return .Some(lay)
+		}
+	}
+	.None
+}
+
+/// Looks up a lowered `ir.IrFunc` by exact symbol name.
+pub fun SpecFindIrFuncBySym(prog: ^ir.IrProgram, sym: String) -> ?^ir.IrFunc {
+	if prog.funcByName.Has(sym) {
+		let fid = prog.funcByName.GetOr(sym, -1)
+		if fid >= 0 && fid < prog.funcs.Len() {
+			return .Some(prog.funcs[fid])
+		}
+	}
+	.None
+}
+
+fun IrDirOfPath(path: String) -> String {
+	var p = path.Replace("\\", "/")
+	for p.StartsWith("./") {
+		p = p.Slice(2, p.Len())
+	}
+	let idx = p.LastIndexOf("/") ?? -1
+	if idx < 0 {
+		return ""
+	}
+	if idx == 0 {
+		return "/"
+	}
+	let d = p.Slice(0, idx)
+	if d == "." { "" } else { d }
+}
+
+fun IrShortTypeName(t: String) -> String {
+	let idx = t.LastIndexOf(".") ?? -1
+	if idx >= 0 && idx + 1 < t.Len() {
+		return t.Slice(idx + 1, t.Len())
+	}
+	t
+}
+
+fun IrStripCaret(t: String) -> String {
+	var s = t.Trim()
+	for s.StartsWith("^") {
+		s = s.Slice(1, s.Len()).Trim()
+	}
+	s
+}
+
+fun IrNormModPath(raw: String) -> String {
+	var mp = raw.Trim().Replace("\\", "/")
+	for mp.StartsWith("./") {
+		mp = mp.Slice(2, mp.Len())
+	}
+	for mp.EndsWith("/") {
+		mp = mp.Slice(0, mp.Len() - 1)
+	}
+	if mp == "." { "" } else { mp }
+}
+
+fun IrNormSymType(env: ^sem.TypeEnv, raw: String, modTag: String, modShort: String) -> String {
+	let t = raw.Trim()
+	if t == "" || t == "Void" || t == "Unit" {
+		return "Unit"
+	}
+	if modTag != "" {
+		let r1 = env.ResolveTypeStrCtx(t, modTag, 0)
+		if r1 != "" && r1 != t {
+			return if r1 == "Void" { "Unit" } else { r1 }
+		}
+	}
+	if modShort != "" && modShort != modTag {
+		let r2 = env.ResolveTypeStrCtx(t, modShort, 0)
+		if r2 != "" && r2 != t {
+			return if r2 == "Void" { "Unit" } else { r2 }
+		}
+	}
+	let res = env.ResolveTypeStrCtx(t, "", 0)
+	if res == "" || res == "Void" || res == "Unit" {
+		return "Unit"
+	}
+	res
+}
+
+fun IrPushUniqueStr(xs: List[String], s: String) {
+	if s == "" {
+		return
+	}
+	for existing in xs {
+		if existing == s {
+			return
+		}
+	}
+	xs.Push(s)
+}
+
+fun IrCollectOwnerCands(env: ^sem.TypeEnv, rawOwner: String, modTag: String, modShort: String) -> List[String] {
+	let out: List[String] = []
+	let resOwner = IrNormSymType(env, rawOwner, modTag, modShort)
+	let shortRes = IrShortTypeName(resOwner)
+	IrPushUniqueStr(out, rawOwner)
+	IrPushUniqueStr(out, sem.SafeCIdent(rawOwner))
+	IrPushUniqueStr(out, resOwner)
+	IrPushUniqueStr(out, sem.SafeCIdent(resOwner))
+	IrPushUniqueStr(out, shortRes)
+	IrPushUniqueStr(out, sem.SafeCIdent(shortRes))
+	out
+}
+
+fun IrMethodNameMatches(fName: String, fnName: String, owners: List[String]) -> Bool {
+	if !fName.StartsWith("lin_m_") {
+		return false
+	}
+	for o in owners {
+		let exact = "lin_m_" + o + "_" + fnName
+		if fName == exact {
+			return true
+		}
+		if fName.StartsWith("lin_m_mod_") && fName.EndsWith("_" + o + "_" + fnName) {
+			return true
+		}
+	}
+	false
+}
+
+fun IrMethodModOwnerPrefix(fName: String, fnName: String) -> String {
+	if !fName.StartsWith("lin_m_mod_") {
+		return ""
+	}
+	let suffixLen = fnName.Len() + 1
+	if fName.Len() <= 6 + suffixLen {
+		return ""
+	}
+	fName.Slice(6, fName.Len() - suffixLen)
+}
+
+fun IrFuncSigMatches(
+	env: ^sem.TypeEnv,
+	f: ^ir.IrFunc,
+	fn: spec.SpecFun,
+	owners: List[String],
+	modTag: String,
+	modShort: String,
+) -> Bool {
+	if f.params.Len() != fn.params.Len() {
+		return false
+	}
+	let modOwner = if fn.owner != "" { IrMethodModOwnerPrefix(f.name, fn.name) } else { "" }
+	var pi: I64 = 0
+	for pi < fn.params.Len() {
+		let sp = fn.params[pi]
+		let ip = f.params[pi]
+		if sp.isSelf {
+			if ip.name != "self" {
+				return false
+			}
+			let ipIsVar = ip.isVar || ip.linType.Trim().StartsWith("^")
+			if sp.isVar != ipIsVar {
+				return false
+			}
+			let ipBase = IrStripCaret(ip.linType)
+			if ipBase != "" && ipBase != "Unknown" {
+				let ipNorm = IrNormSymType(env, ipBase, modTag, modShort)
+				var ownerOk = false
+				if modOwner != "" && (ipBase == modOwner || ipNorm == modOwner || sem.SafeCIdent(ipBase) == modOwner) {
+					ownerOk = true
+				}
+				if !ownerOk {
+					for o in owners {
+						if ipBase == o || ipNorm == o || sem.SafeCIdent(ipBase) == o || sem.SafeCIdent(ipNorm) == o {
+							ownerOk = true
+							break
+						}
+					}
+				}
+				if !ownerOk {
+					return false
+				}
+			}
+		} else {
+			if ip.name == "self" {
+				return false
+			}
+			if sp.isVar != ip.isVar {
+				return false
+			}
+			let spRaw = if sp.hasType { sem.TypeNodeToStr(sp.typ) } else { "" }
+			let spT = if spRaw != "" { IrNormSymType(env, spRaw, modTag, modShort) } else { "" }
+			let ipRaw = if sp.isVar || ip.isVar { IrStripCaret(ip.linType) } else { ip.linType.Trim() }
+			let ipT = if ipRaw != "" { IrNormSymType(env, ipRaw, modTag, modShort) } else { "" }
+			if spT != "" && ipT != "" && spT != "Unknown" && ipT != "Unknown" && spT != ipT {
+				return false
+			}
+		}
+		pi += 1
+	}
+	let spRet = IrNormSymType(env, if fn.hasRet { sem.TypeNodeToStr(fn.retType) } else { "Unit" }, modTag, modShort)
+	let irRet = if f.retType == "" && f.retKind != .Void { "" } else { IrNormSymType(env, f.retType, modTag, modShort) }
+	if irRet != "" && irRet != "Unknown" && spRet != "Unknown" && spRet != irRet {
+		return false
+	}
+	true
+}
+
+fun IrJoinIrFuncNames(cands: List[^ir.IrFunc]) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < cands.Len() {
+		if i > 0 {
+			sb.Append(", ")
+		}
+		sb.Append(cands[i].name)
+		i += 1
+	}
+	sb.Build()
+}
+
+fun IrMatchesExactModTag(
+	f: ^ir.IrFunc,
+	isMethod: Bool,
+	fnName: String,
+	owners: List[String],
+	mp: String,
+	tag: String,
+) -> Bool {
+	if f.modAlias == tag || (mp != "" && f.modAlias == mp) {
+		return true
+	}
+	if !isMethod {
+		return f.name == "lin_fn_mod_" + tag + "_" + fnName
+	}
+	for o in owners {
+		if f.name == "lin_m_mod_" + tag + "_" + o + "_" + fnName {
+			return true
+		}
+	}
+	false
+}
+
+/// Strictly resolves a `.lins` `SpecFun` to a single lowered `ir.IrFunc` using:
+/// Step A: free-function vs method separation (`_` owner boundary),
+/// Step B: full signature matching (arity, `self` receiver, param/return types),
+/// Step C: exact module-tag & source-directory disambiguation with explicit ambiguity errors.
+pub fun ResolveSpecIrFunc(
+	prog: ^ir.IrProgram,
+	env: ^sem.TypeEnv,
+	merged: spec.MergedModuleSpec,
+	fn: spec.SpecFun,
+) -> struct(?^ir.IrFunc, String) {
+	let fullKey = spec.SpecFunKey(fn.owner, fn.name)
+	let isMethod = fn.owner != ""
+	let mp = IrNormModPath(merged.modulePath)
+	let isRoot = mp == ""
+	let modTag = if !isRoot { mp.Replace(".", "_").Replace("/", "_") } else { "" }
+	let lastDot = mp.LastIndexOf(".") ?? -1
+	let lastSlash = mp.LastIndexOf("/") ?? -1
+	let sepIdx = if lastDot > lastSlash { lastDot } else { lastSlash }
+	let modShort = if !isRoot && sepIdx >= 0 && sepIdx + 1 < mp.Len() { mp.Slice(sepIdx + 1, mp.Len()) } else { "" }
+	let owners: List[String] = if isMethod { IrCollectOwnerCands(env, fn.owner, modTag, modShort) } else { [] }
+	let expectedFree = "lin_fn_" + fn.name
+
+	// Step A: Strict Free-Function vs Method Separation (never early-return on linName or blind EndsWith).
+	let stepA: List[^ir.IrFunc] = []
+	for f in prog.funcs {
+		if !f.isBodyLowered {
+			continue
+		}
+		if !isMethod {
+			if f.name.StartsWith("lin_m_") {
+				continue
+			}
+			if f.params.Len() > 0 && f.params[0].name == "self" {
+				continue
+			}
+			if f.name == expectedFree || f.name == fn.name ||
+					(f.name.StartsWith("lin_fn_") && f.linName == fn.name) {
+				stepA.Push(f)
+			}
+		} else {
+			if f.name.StartsWith("lin_fn_") {
+				continue
+			}
+			if f.linName != fn.name && f.linName != fullKey {
+				continue
+			}
+			if IrMethodNameMatches(f.name, fn.name, owners) {
+				stepA.Push(f)
+			}
+		}
+	}
+
+	if stepA.Len() == 0 {
+		return .(.None, "lowered IR function not found for '" + fullKey + "'")
+	}
+
+	// Step B: Signature Filtering (arity, self receiver, param/return types).
+	let cands: List[^ir.IrFunc] = []
+	for f in stepA {
+		if IrFuncSigMatches(env, f, fn, owners, modTag, modShort) {
+			cands.Push(f)
+		}
+	}
+	if cands.Len() == 0 {
+		return .(.None, "no lowered IR function with matching signature for '" + fullKey + "': candidates " + IrJoinIrFuncNames(stepA))
+	}
+
+	// Step C: Module & Source-Directory Disambiguation + Ambiguity Error.
+	var cur = cands
+	if cur.Len() > 1 {
+		let modFiltered: List[^ir.IrFunc] = []
+		if isRoot {
+			for f in cur {
+				if !isMethod {
+					if (f.name == expectedFree || f.name == fn.name) && f.modAlias == "" {
+						modFiltered.Push(f)
+					}
+				} else {
+					var exactOwner = false
+					for o in owners {
+						if f.name == "lin_m_" + o + "_" + fn.name {
+							exactOwner = true
+							break
+						}
+					}
+					if exactOwner && f.modAlias == "" {
+						modFiltered.Push(f)
+					}
+				}
+			}
+		} else {
+			for f in cur {
+				if IrMatchesExactModTag(f, isMethod, fn.name, owners, mp, modTag) {
+					modFiltered.Push(f)
+				}
+			}
+			if modFiltered.Len() == 0 && modShort != "" && modShort != modTag {
+				for f in cur {
+					if IrMatchesExactModTag(f, isMethod, fn.name, owners, "", modShort) {
+						modFiltered.Push(f)
+					}
+				}
+			}
+		}
+		if modFiltered.Len() > 0 {
+			cur = modFiltered
+		}
+	}
+
+	if cur.Len() > 1 && fn.file != "" {
+		let specDir = IrDirOfPath(fn.file)
+		let dirFiltered: List[^ir.IrFunc] = []
+		for f in cur {
+			if f.sourceFile != "" && IrDirOfPath(f.sourceFile) == specDir {
+				dirFiltered.Push(f)
+			}
+		}
+		if dirFiltered.Len() > 0 {
+			cur = dirFiltered
+		}
+	}
+
+	if cur.Len() > 1 {
+		return .(.None, "ambiguous IR function for '" + fullKey + "': matched " + IrJoinIrFuncNames(cur))
+	}
+	if cur.Len() == 0 {
+		return .(.None, "lowered IR function not found for '" + fullKey + "'")
+	}
+	.(.Some(cur[0]), "")
+}

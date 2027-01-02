@@ -1,0 +1,809 @@
+//! Structured Lean 4 `def` lowering from acyclic typed IR, plus proof obligation tracking.
+
+import std.strings
+import sem
+import ir
+// ============================================================================
+// Structured Lean 4 `def` Lowering from Acyclic Typed IR
+// ============================================================================
+
+enum L4SymVal {
+	Uninit
+	Expr(String, String) // (leanExpr, linType)
+	Ptr(I64, I64) // (slotId, offset)
+	Agg(I64, Map[I64, L4SymVal]) // (layoutId, byteOffset -> val)
+	StrDummy
+}
+
+struct L4Slot {
+	pub layoutId: I64
+	pub size: I64
+	pub bytes: Map[I64, L4SymVal]
+}
+
+fun L4CloneSlot(s: L4Slot) -> L4Slot {
+	let nb: Map[I64, L4SymVal] = [:]
+	for k, v in s.bytes { nb.Set(k, v) }
+	L4Slot{ layoutId: s.layoutId; size: s.size; bytes: nb }
+}
+
+fun L4CloneSlots(src: Map[I64, L4Slot]) -> Map[I64, L4Slot] {
+	let ns: Map[I64, L4Slot] = [:]
+	for k, v in src { ns.Set(k, L4CloneSlot(v)) }
+	ns
+}
+
+fun L4CloneVRegs(src: Map[I64, L4SymVal]) -> Map[I64, L4SymVal] {
+	let nv: Map[I64, L4SymVal] = [:]
+	for k, v in src { nv.Set(k, v) }
+	nv
+}
+
+fun L4IntLit(val: I64, k: ir.IrValKind) -> String {
+	match k {
+		.Bool => if val != 0 { "true" } else { "false" }
+		.U8 => "(" + ((val as U64) & 0xffu64).ToString() + " : UInt8)"
+		.U16 => "(" + ((val as U64) & 0xffffu64).ToString() + " : UInt16)"
+		.U32 => "(" + ((val as U64) & 0xffffffffu64).ToString() + " : UInt32)"
+		.U64 => "(" + (val as U64).ToString() + " : UInt64)"
+		.I8 => Lean4FormatBitVecLit(val.ToString(), 8)
+		.I16 => Lean4FormatBitVecLit(val.ToString(), 16)
+		.I32 => Lean4FormatBitVecLit(val.ToString(), 32)
+		.I64 => Lean4FormatBitVecLit(val.ToString(), 64)
+		_ => "()"
+	}
+}
+
+fun L4KindToLinType(k: ir.IrValKind) -> String {
+	match k {
+		.Bool => "Bool"
+		.I8 => "I8"
+		.I16 => "I16"
+		.I32 => "I32"
+		.I64 => "I64"
+		.U8 => "U8"
+		.U16 => "U16"
+		.U32 => "U32"
+		.U64 => "U64"
+		_ => "Unit"
+	}
+}
+
+pub struct L4ObligState {
+	pub items: List[String]
+	pub seen: Set[String]
+	pub err: String
+}
+
+fun L4NewObligState() -> ^L4ObligState {
+	box L4ObligState{ items: []; seen: []; err: "" }
+}
+
+fun L4AddOblig(st: ^L4ObligState, cond: String) {
+	if cond == "" || cond == "True" {
+		return
+	}
+	if !st.seen.Has(cond) {
+		st.seen.Add(cond)
+		st.items.Push(cond)
+	}
+}
+
+fun L4AndCond(a: String, b: String) -> String {
+	if a == "" || a == "True" { return b }
+	if b == "" || b == "True" { return a }
+	"(" + a + " ∧ " + b + ")"
+}
+
+fun L4NotCond(a: String) -> String {
+	if a == "" || a == "True" { return "False" }
+	if a == "False" { return "True" }
+	"(¬ " + a + ")"
+}
+
+fun L4AddDivObligation(st: ^L4ObligState, pathCond: String, divisor: String, zeroLit: String) {
+	let nz = "(" + divisor + " ≠ " + zeroLit + ")"
+	if pathCond == "" || pathCond == "True" {
+		L4AddOblig(st, nz)
+	} else {
+		L4AddOblig(st, "(" + pathCond + " → " + nz + ")")
+	}
+}
+
+fun L4JoinProps(items: List[String]) -> String {
+	if items.Len() == 0 {
+		return "True"
+	}
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < items.Len() {
+		if i > 0 { sb.Append(" ∧ ") }
+		if items.Len() > 1 && items[i].StartsWith("match ") {
+			sb.Append("(" + items[i] + ")")
+		} else {
+			sb.Append(items[i])
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun L4KindZeroLit(k: ir.IrValKind, ptrBits: I64) -> String {
+	_ = ptrBits
+	match k {
+		.I8 => Lean4FormatBitVecLit("0", 8)
+		.I16 => Lean4FormatBitVecLit("0", 16)
+		.I32 => Lean4FormatBitVecLit("0", 32)
+		.I64 => Lean4FormatBitVecLit("0", 64)
+		.U8 => "(0 : UInt8)"
+		.U16 => "(0 : UInt16)"
+		.U32 => "(0 : UInt32)"
+		.U64 => "(0 : UInt64)"
+		_ => ""
+	}
+}
+
+fun L4TypeZeroLit(typ: String, ptrBits: I64) -> String {
+	let z = Lean4FormatTypedIntLit("0", typ, ptrBits)
+	if z == "0" { "" } else { z }
+}
+
+fun L4IsAsciiDigits(s: String) -> Bool {
+	if s.Len() == 0 { return false }
+	var i: I64 = 0
+	if s.ByteAt(0) == b'-' {
+		if s.Len() == 1 { return false }
+		i = 1
+	}
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b < b'0' || b > b'9' { return false }
+		i += 1
+	}
+	true
+}
+
+fun L4IsLiteralTagExpr(tagExpr: String) -> Bool {
+	let t = tagExpr.Trim()
+	if t == "" { return false }
+	if t == "true" || t == "false" { return true }
+	if L4IsAsciiDigits(t) { return true }
+	if t.StartsWith("(") && t.EndsWith(")") {
+		let inner = t.Slice(1, t.Len() - 1).Trim()
+		let colon = inner.IndexOf(" : ") ?? -1
+		if colon > 0 {
+			return L4IsAsciiDigits(inner.Slice(0, colon).Trim())
+		}
+		if inner.StartsWith("BitVec.ofInt ") || inner.StartsWith("BitVec.ofNat ") {
+			let lastSp = inner.LastIndexOf(" ") ?? -1
+			if lastSp > 0 {
+				var num = inner.Slice(lastSp + 1, inner.Len()).Trim()
+				if num.StartsWith("(") && num.EndsWith(")") {
+					num = num.Slice(1, num.Len() - 1).Trim()
+				}
+				return L4IsAsciiDigits(num)
+			}
+		}
+	}
+	false
+}
+
+fun L4TagMatchesVal(tagExpr: String, tagVal: I64) -> Bool {
+	let tv = tagVal.ToString()
+	tagExpr == tv ||
+		tagExpr == "(" + tv + " : Int)" ||
+		tagExpr == "(" + tv + " : UInt8)" ||
+		tagExpr == "(" + tv + " : UInt16)" ||
+		tagExpr == "(" + tv + " : UInt32)" ||
+		tagExpr == "(" + tv + " : UInt64)" ||
+		tagExpr == Lean4FormatBitVecLit(tv, 32) ||
+		tagExpr == Lean4FormatBitVecLit(tv, 64) ||
+		tagExpr == Lean4FormatBitVecLit(tv, 16) ||
+		tagExpr == Lean4FormatBitVecLit(tv, 8)
+}
+
+fun L4ReconstructStructFromBytes(
+	prog: ^ir.IrProgram,
+	env: ^sem.TypeEnv,
+	baseOff: I64,
+	flay: ^ir.IrTypeLayout,
+	bytes: Map[I64, L4SymVal],
+) -> String {
+	let sName = Lean4SanitizeIdent(Lean4ShortTypeName(flay.linType))
+	let sb = StringBuilder.New()
+	sb.Append("({ ")
+	var fi: I64 = 0
+	for sfl in flay.fields {
+		if fi > 0 { sb.Append(", ") }
+		sb.Append(Lean4SanitizeIdent(sfl.name) + " := " + L4ReconstructFieldExpr(prog, env, baseOff, sfl, bytes))
+		fi += 1
+	}
+	sb.Append(" } : " + sName + ")")
+	sb.Build()
+}
+
+fun L4ReconstructFieldExpr(
+	prog: ^ir.IrProgram,
+	env: ^sem.TypeEnv,
+	baseOff: I64,
+	fl: ir.IrFieldLayout,
+	bytes: Map[I64, L4SymVal],
+) -> String {
+	let effOff = baseOff + fl.offset
+	let payVal = bytes.GetOr(effOff, .Uninit)
+	match payVal {
+		.Agg(_, _) => return L4ValToLeanExpr(prog, env, payVal, fl.linType)
+		_ => {}
+	}
+	if Lean4Is128Type(fl.linType) {
+		match payVal {
+			.Expr(pe, _) => return pe
+			_ => {
+				let loExpr = L4ValToLeanExpr(prog, env, bytes.GetOr(effOff, .Expr("(0 : UInt64)", "U64")), "U64")
+				let hiExpr = L4ValToLeanExpr(prog, env, bytes.GetOr(effOff + 8, .Expr("(0 : UInt64)", "U64")), "U64")
+				return L4Pack128Lean(loExpr, hiExpr)
+			}
+		}
+	}
+	match Lean4FindLayout(prog, fl.linType) {
+		.Some(flay) => {
+			if flay.isEnum && flay.nicheKind == 0 {
+				match payVal {
+					.Expr(pe, _) => {
+						let eName = Lean4SanitizeIdent(Lean4ShortTypeName(flay.linType))
+						for evr in flay.variants {
+							if L4TagMatchesVal(pe, evr.tagVal) {
+								if evr.fields.Len() == 0 {
+									return eName + "." + Lean4SanitizeIdent(evr.name)
+								}
+								let esb = StringBuilder.New()
+								esb.Append("(" + eName + "." + Lean4SanitizeIdent(evr.name))
+								for efl in evr.fields {
+									esb.Append(" " + L4ReconstructFieldExpr(prog, env, effOff + flay.payloadOffset, efl, bytes))
+								}
+								esb.Append(")")
+								return esb.Build()
+							}
+						}
+						return pe
+					}
+					_ => {}
+				}
+			} else if flay.isAggregate && !flay.isEnum {
+				match payVal {
+					.Expr(pe, _) => {
+						if flay.fields.Len() == 1 {
+							let sName = Lean4SanitizeIdent(Lean4ShortTypeName(flay.linType))
+							return "({ " + Lean4SanitizeIdent(flay.fields[0].name) + " := " + pe + " } : " + sName + ")"
+						}
+						if flay.fields.Len() > 1 {
+							return L4ReconstructStructFromBytes(prog, env, effOff, flay, bytes)
+						}
+					}
+					_ => {
+						if flay.fields.Len() > 0 {
+							return L4ReconstructStructFromBytes(prog, env, effOff, flay, bytes)
+						}
+					}
+				}
+			}
+		}
+		.None => {}
+	}
+	match payVal {
+		.Expr(pe, _) => pe
+		_ => "()"
+	}
+}
+
+fun L4ValToLeanExpr(prog: ^ir.IrProgram, env: ^sem.TypeEnv, v: L4SymVal, expectedType: String) -> String {
+	match v {
+		.Expr(ex, _) => ex
+		.Agg(lid, bytes) => {
+			if lid < 0 || lid >= prog.layouts.Len() {
+				return "()"
+			}
+			let lay = prog.layouts[lid]
+			if Lean4Is128Type(lay.linType) {
+				let loExpr = L4ValToLeanExpr(prog, env, bytes.GetOr(0, .Expr("(0 : UInt64)", "U64")), "U64")
+				let hiExpr = L4ValToLeanExpr(prog, env, bytes.GetOr(8, .Expr("(0 : UInt64)", "U64")), "U64")
+				return L4Pack128Lean(loExpr, hiExpr)
+			}
+			if lay.linType.StartsWith("Result__") && lay.isEnum {
+				if lay.nicheKind != 0 {
+					return "__LIN_UNSUPPORTED_NICHE__"
+				}
+				let tagExpr = match bytes.GetOr(0, .Expr("0", "I64")) {
+					.Expr(te, _) => te
+					_ => "0"
+				}
+				var matchedIdx: I64 = -1
+				var vi: I64 = 0
+				for vi < lay.variants.Len() {
+					if L4TagMatchesVal(tagExpr, lay.variants[vi].tagVal) {
+						matchedIdx = vi
+						break
+					}
+					vi += 1
+				}
+				if matchedIdx >= 0 {
+					let vr = lay.variants[matchedIdx]
+					let ctor = if vr.name == "Err" { "Except.error" } else { "Except.ok" }
+					if vr.fields.Len() == 1 {
+						let payExpr = L4ReconstructFieldExpr(prog, env, lay.payloadOffset, vr.fields[0], bytes)
+						return "(" + ctor + " " + payExpr + ")"
+					}
+					return ctor
+				}
+			}
+			if lay.linType.StartsWith("Option__") && lay.isEnum {
+				let tagExpr = match bytes.GetOr(0, .Expr("0", "I32")) {
+					.Expr(te, _) => te
+					_ => "0"
+				}
+				if lay.nicheKind == 0 {
+					for vr in lay.variants {
+						if L4TagMatchesVal(tagExpr, vr.tagVal) {
+							if vr.name == "None" {
+								return "Option.none"
+							}
+							if vr.name == "Some" {
+								if vr.fields.Len() == 1 {
+									let payExpr = L4ReconstructFieldExpr(prog, env, lay.payloadOffset, vr.fields[0], bytes)
+									return "(Option.some " + payExpr + ")"
+								}
+								return "Option.some"
+							}
+						}
+					}
+				} else if lay.nicheKind == 2 || lay.nicheKind == 3 || lay.nicheKind == 5 {
+					let sentinel: I64 = if lay.nicheKind == 2 {
+						2
+					} else if lay.nicheKind == 3 {
+						4294967295
+					} else {
+						lay.nicheSentinel
+					}
+					if L4TagMatchesVal(tagExpr, sentinel) {
+						return "Option.none"
+					}
+					if !L4IsLiteralTagExpr(tagExpr) {
+						return "__LIN_UNSUPPORTED_NICHE__"
+					}
+					for vr in lay.variants {
+						if vr.name == "Some" {
+							if vr.fields.Len() == 1 {
+								let payExpr = L4ReconstructFieldExpr(prog, env, 0, vr.fields[0], bytes)
+								return "(Option.some " + payExpr + ")"
+							}
+							return "Option.some"
+						}
+					}
+				} else {
+					return "__LIN_UNSUPPORTED_NICHE__"
+				}
+			}
+			if lay.isEnum && lay.nicheKind == 0 {
+				let eName = Lean4SanitizeIdent(Lean4ShortTypeName(lay.linType))
+				let tagExpr = match bytes.GetOr(0, .Expr("0", "I32")) {
+					.Expr(te, _) => te
+					_ => "0"
+				}
+				for vr in lay.variants {
+					if L4TagMatchesVal(tagExpr, vr.tagVal) {
+						if vr.fields.Len() == 0 {
+							return eName + "." + Lean4SanitizeIdent(vr.name)
+						}
+						let sb = StringBuilder.New()
+						sb.Append("(" + eName + "." + Lean4SanitizeIdent(vr.name))
+						for fl in vr.fields {
+							sb.Append(" " + L4ReconstructFieldExpr(prog, env, lay.payloadOffset, fl, bytes))
+						}
+						sb.Append(")")
+						return sb.Build()
+					}
+				}
+			}
+			if lay.isAggregate && !lay.isEnum {
+				let sName = Lean4SanitizeIdent(Lean4ShortTypeName(lay.linType))
+				let sb = StringBuilder.New()
+				sb.Append("{ ")
+				var fi: I64 = 0
+				for fl in lay.fields {
+					if fi > 0 { sb.Append(", ") }
+					sb.Append(Lean4SanitizeIdent(fl.name) + " := " + L4ReconstructFieldExpr(prog, env, 0, fl, bytes))
+					fi += 1
+				}
+				sb.Append(" : " + sName + " }")
+				return sb.Build()
+			}
+			_ = expectedType
+			"()"
+		}
+		_ => "()"
+	}
+}
+
+fun L4EmitIrBlock(
+	prog: ^ir.IrProgram,
+	env: ^sem.TypeEnv,
+	irFn: ^ir.IrFunc,
+	bid: I64,
+	vregsIn: Map[I64, L4SymVal],
+	slotsIn: Map[I64, L4Slot],
+	indent: I64,
+	depth: I64,
+	pathCond: String,
+	obligs: ^L4ObligState,
+) -> struct(String, String) {
+	if depth > 32 || bid < 0 || bid >= irFn.blocks.Len() {
+		return .("", "control flow nesting exceeded Lean 4 exporter limit")
+	}
+	let vregs = L4CloneVRegs(vregsIn)
+	let slots = L4CloneSlots(slotsIn)
+	let bb = irFn.blocks[bid]
+	for inst in bb.insts {
+		match inst {
+			.ConstInt(dst, val, k) => vregs.Set(dst, .Expr(L4IntLit(val, k), L4KindToLinType(k)))
+			.ConstBool(dst, b) => vregs.Set(dst, .Expr(if b { "true" } else { "false" }, "Bool"))
+			.ConstStr(dst, _, _) | .ConstSliceBytes(dst, _, _) => vregs.Set(dst, .StrDummy)
+			.ConstNull(dst, _) => vregs.Set(dst, .Expr("0", "U64"))
+			.SlotAddr(dst, sid) => vregs.Set(dst, .Ptr(sid, 0))
+			.FieldAddr(dst, base, off) => {
+				match vregs.GetOr(base, .Uninit) {
+					.Ptr(sid, curOff) => vregs.Set(dst, .Ptr(sid, curOff + off))
+					_ => return .("", "unsupported FieldAddr in Lean 4 export")
+				}
+			}
+			.Load(dst, addrReg, off, k, size) => {
+				match vregs.GetOr(addrReg, .Uninit) {
+					.Ptr(sid, curOff) => {
+						let sl = slots.GetOr(sid, L4Slot{ layoutId: -1; size: 0; bytes: [:] })
+						match k {
+							.Aggregate(lid) => {
+								let fb: Map[I64, L4SymVal] = [:]
+								for kOff, kv in sl.bytes {
+									if kOff >= curOff + off && kOff < curOff + off + size {
+										fb.Set(kOff - (curOff + off), kv)
+									}
+								}
+								vregs.Set(dst, .Agg(lid, fb))
+							}
+							_ => {
+								let lv = sl.bytes.GetOr(curOff + off, .Expr(L4IntLit(0, k), L4KindToLinType(k)))
+								vregs.Set(dst, lv)
+							}
+						}
+					}
+					_ => return .("", "unsupported Load address in Lean 4 export")
+				}
+			}
+			.Store(addrReg, off, valReg, _, size) => {
+				let val = vregs.GetOr(valReg, .Uninit)
+				match vregs.GetOr(addrReg, .Uninit) {
+					.Ptr(sid, curOff) => {
+						var sl = slots.GetOr(sid, L4Slot{ layoutId: -1; size: 0; bytes: [:] })
+						match val {
+							.Agg(_, fields) => {
+								let delKeys: List[I64] = []
+								for ek, _ in sl.bytes {
+									if ek >= curOff + off && ek < curOff + off + size {
+										delKeys.Push(ek)
+									}
+								}
+								for dk in delKeys { _ = sl.bytes.Delete(dk) }
+								for fo, fv in fields { sl.bytes.Set(curOff + off + fo, fv) }
+							}
+							.Expr(e128, lt) => {
+								if Lean4Is128Type(lt) {
+									sl.bytes.Set(curOff + off, .Expr("(UInt64.ofNat (" + e128 + ").toNat)", "U64"))
+									sl.bytes.Set(curOff + off + 8, .Expr("(UInt64.ofNat ((" + e128 + ").toNat >>> 64))", "U64"))
+								} else {
+									sl.bytes.Set(curOff + off, val)
+								}
+							}
+							_ => sl.bytes.Set(curOff + off, val)
+						}
+						slots.Set(sid, sl)
+					}
+					_ => return .("", "unsupported Store address in Lean 4 export")
+				}
+			}
+			.CopyMem(dstReg, srcReg, size) => {
+				match vregs.GetOr(dstReg, .Uninit) {
+					.Ptr(dsid, doff) => match vregs.GetOr(srcReg, .Uninit) {
+						.Ptr(ssid, soff) => {
+							let sSl = slots.GetOr(ssid, L4Slot{ layoutId: -1; size: 0; bytes: [:] })
+							var dSl = slots.GetOr(dsid, L4Slot{ layoutId: -1; size: 0; bytes: [:] })
+							for ek, ev in sSl.bytes {
+								if ek >= soff && ek < soff + size {
+									dSl.bytes.Set(doff + (ek - soff), ev)
+								}
+							}
+							slots.Set(dsid, dSl)
+						}
+						_ => return .("", "unsupported CopyMem src in Lean 4 export")
+					}
+					_ => return .("", "unsupported CopyMem dst in Lean 4 export")
+				}
+			}
+			.ZeroMem(dstReg, size) => {
+				match vregs.GetOr(dstReg, .Uninit) {
+					.Ptr(dsid, doff) => {
+						var dSl = slots.GetOr(dsid, L4Slot{ layoutId: -1; size: 0; bytes: [:] })
+						let delKeys: List[I64] = []
+						for ek, _ in dSl.bytes {
+							if ek >= doff && ek < doff + size { delKeys.Push(ek) }
+						}
+						for dk in delKeys { _ = dSl.bytes.Delete(dk) }
+						slots.Set(dsid, dSl)
+					}
+					_ => {}
+				}
+			}
+			.Move(dst, src, _, _) => vregs.Set(dst, vregs.GetOr(src, .Uninit))
+			.Cast(dst, src, fromK, toK) => {
+				let sv = match vregs.GetOr(src, .Uninit) {
+					.Expr(se, _) => se
+					_ => "0"
+				}
+				let fromSW = Lean4SignedKindBitWidth(fromK)
+				let toSW = Lean4SignedKindBitWidth(toK)
+				let fromUW = Lean4UnsignedKindBitWidth(fromK)
+				let toUW = Lean4UnsignedKindBitWidth(toK)
+				let ce = if fromK == toK {
+					sv
+				} else if fromK == .Bool {
+					if toUW > 0 {
+						"(if " + sv + " then (1 : UInt" + toUW.ToString() + ") else (0 : UInt" + toUW.ToString() + "))"
+					} else if toSW > 0 {
+						"(if " + sv + " then (BitVec.ofInt " + toSW.ToString() + " 1) else (BitVec.ofInt " + toSW.ToString() + " 0))"
+					} else {
+						sv
+					}
+				} else if toK == .Bool {
+					if fromSW > 0 {
+						"((" + sv + ") != (BitVec.ofInt " + fromSW.ToString() + " 0))"
+					} else {
+						"((" + sv + ") != 0)"
+					}
+				} else if fromSW > 0 && toSW > 0 {
+					if fromSW == toSW {
+						sv
+					} else {
+						"(BitVec.signExtend " + toSW.ToString() + " " + sv + ")"
+					}
+				} else if fromUW > 0 && toSW > 0 {
+					"(BitVec.zeroExtend " + toSW.ToString() + " (" + sv + ").toBitVec)"
+				} else if fromSW > 0 && toUW > 0 {
+					"(UInt" + toUW.ToString() + ".ofNat ((BitVec.signExtend " + toUW.ToString() + " " + sv + ").toNat))"
+				} else if fromUW > 0 && toUW > 0 {
+					"(UInt" + toUW.ToString() + ".ofNat (" + sv + ").toNat)"
+				} else {
+					sv
+				}
+				vregs.Set(dst, .Expr(ce, L4KindToLinType(toK)))
+			}
+			.UnaryOp(dst, op, src, k) => {
+				let sv = match vregs.GetOr(src, .Uninit) {
+					.Expr(se, _) => se
+					_ => "0"
+				}
+				let out = match op {
+					"!" => "(!" + sv + ")"
+					"-" => "(-" + sv + ")"
+					"~" => "(~~~" + sv + ")"
+					_ => return .("", "unsupported unary op '" + op + "' in Lean 4 export")
+				}
+				vregs.Set(dst, .Expr(out, L4KindToLinType(k)))
+			}
+			.BinOp(dst, op, lReg, rReg, k) => {
+				let lv = match vregs.GetOr(lReg, .Uninit) {
+					.Expr(se, _) => se
+					_ => "0"
+				}
+				let .(rv, rvOk) = match vregs.GetOr(rReg, .Uninit) {
+					.Expr(se, _) => .(se, true)
+					_ => .("0", false)
+				}
+				if op == "/" || op == "%" {
+					let zeroLit = L4KindZeroLit(k, Lean4PtrBitWidth(prog))
+					if !rvOk || zeroLit == "" {
+						return .("", "unsupported div/rem divisor in Lean 4 export")
+					}
+					L4AddDivObligation(obligs, pathCond, rv, zeroLit)
+				}
+				let isSignedBv = Lean4SignedKindBitWidth(k) > 0
+				let out = if isSignedBv && op == "/" {
+					"(BitVec.sdiv " + lv + " " + rv + ")"
+				} else if isSignedBv && op == "%" {
+					"(BitVec.srem " + lv + " " + rv + ")"
+				} else if isSignedBv && op == ">>" {
+					"(BitVec.sshiftRight " + lv + " (" + rv + ").toNat)"
+				} else {
+					let lOp = match op {
+						"+" => "+"
+						"-" => "-"
+						"*" => "*"
+						"/" => "/"
+						"%" => "%"
+						"&" => if k == .Bool { "&&" } else { "&&&" }
+						"&&" => "&&"
+						"|" => if k == .Bool { "||" } else { "|||" }
+						"||" => "||"
+						"^" => "^^^"
+						"<<" => "<<<"
+						">>" => ">>>"
+						_ => return .("", "unsupported binop '" + op + "' in Lean 4 export")
+					}
+					"(" + lv + " " + lOp + " " + rv + ")"
+				}
+				vregs.Set(dst, .Expr(out, L4KindToLinType(k)))
+			}
+			.Cmp(dst, op, lReg, rReg, k) => {
+				let lv = match vregs.GetOr(lReg, .Uninit) {
+					.Expr(se, _) => se
+					_ => "0"
+				}
+				let rv = match vregs.GetOr(rReg, .Uninit) {
+					.Expr(se, _) => se
+					_ => "0"
+				}
+				let isSignedBv = Lean4SignedKindBitWidth(k) > 0
+				let out = if isSignedBv {
+					match op {
+						"==" => "(" + lv + " == " + rv + ")"
+						"!=" => "(" + lv + " != " + rv + ")"
+						"<" => "(BitVec.slt " + lv + " " + rv + ")"
+						"<=" => "(BitVec.sle " + lv + " " + rv + ")"
+						">" => "(BitVec.slt " + rv + " " + lv + ")"
+						">=" => "(BitVec.sle " + rv + " " + lv + ")"
+						_ => return .("", "unsupported cmp op '" + op + "' in Lean 4 export")
+					}
+				} else {
+					match op {
+						"==" => "(" + lv + " == " + rv + ")"
+						"!=" => "(" + lv + " != " + rv + ")"
+						"<" => "(decide (" + lv + " < " + rv + "))"
+						"<=" => "(decide (" + lv + " ≤ " + rv + "))"
+						">" => "(decide (" + lv + " > " + rv + "))"
+						">=" => "(decide (" + lv + " ≥ " + rv + "))"
+						_ => return .("", "unsupported cmp op '" + op + "' in Lean 4 export")
+					}
+				}
+				vregs.Set(dst, .Expr(out, "Bool"))
+			}
+			.CallDirect(dst, sym, args, retK, _) => {
+				if sym == "lin_panic" || sym == "lin_panic_str" || sym == "lin_assert_fail" {
+					return .("panic! \"trap\"", "")
+				}
+				if sym == "__lin_u128_mul_hi" && args.Len() == 2 {
+					let aExpr = L4ValToLeanExpr(prog, env, vregs.GetOr(args[0], .Uninit), "U64")
+					let bExpr = L4ValToLeanExpr(prog, env, vregs.GetOr(args[1], .Uninit), "U64")
+					let hiExpr = "(UInt64.ofNat (((BitVec.zeroExtend 128 (" + aExpr + ").toBitVec) * (BitVec.zeroExtend 128 (" + bExpr + ").toBitVec)).toNat >>> 64))"
+					if dst >= 0 && retK != .Void {
+						vregs.Set(dst, .Expr(hiExpr, "U64"))
+					}
+					continue
+				}
+				if (sym == "__lin_u128_shl" || sym == "__lin_u128_shr" || sym == "__lin_i128_shr") && args.Len() == 3 {
+					let loExpr = L4ValToLeanExpr(prog, env, vregs.GetOr(args[0], .Uninit), "U64")
+					let hiExpr = L4ValToLeanExpr(prog, env, vregs.GetOr(args[1], .Uninit), "U64")
+					let sExpr = L4ValToLeanExpr(prog, env, vregs.GetOr(args[2], .Uninit), "U64")
+					let p128 = L4Pack128Lean(loExpr, hiExpr)
+					let shAmt = "((" + sExpr + " &&& (127 : UInt64)).toNat)"
+					let outExpr = if sym == "__lin_u128_shl" {
+						"(" + p128 + " <<< " + shAmt + ")"
+					} else if sym == "__lin_u128_shr" {
+						"(BitVec.ushiftRight " + p128 + " " + shAmt + ")"
+					} else {
+						"(BitVec.sshiftRight " + p128 + " " + shAmt + ")"
+					}
+					if dst >= 0 && retK != .Void {
+						vregs.Set(dst, .Expr(outExpr, if sym == "__lin_i128_shr" { "I128" } else { "U128" }))
+					}
+					continue
+				}
+				if (sym == "__lin_u128_divmod" || sym == "__lin_i128_divmod") && args.Len() == 5 {
+					let isS = sym == "__lin_i128_divmod"
+					let nLo = L4ValToLeanExpr(prog, env, vregs.GetOr(args[0], .Uninit), "U64")
+					let nHi = L4ValToLeanExpr(prog, env, vregs.GetOr(args[1], .Uninit), "U64")
+					let dLo = L4ValToLeanExpr(prog, env, vregs.GetOr(args[2], .Uninit), "U64")
+					let dHi = L4ValToLeanExpr(prog, env, vregs.GetOr(args[3], .Uninit), "U64")
+					let wantRem = L4ValToLeanExpr(prog, env, vregs.GetOr(args[4], .Uninit), "Bool")
+					let n128 = L4Pack128Lean(nLo, nHi)
+					let d128 = L4Pack128Lean(dLo, dHi)
+					L4AddDivObligation(obligs, pathCond, d128, if isS { "(BitVec.ofInt 128 0)" } else { "(BitVec.ofNat 128 0)" })
+					let qExpr = if isS { "(BitVec.sdiv " + n128 + " " + d128 + ")" } else { "(BitVec.udiv " + n128 + " " + d128 + ")" }
+					let rExpr = if isS { "(BitVec.srem " + n128 + " " + d128 + ")" } else { "(BitVec.umod " + n128 + " " + d128 + ")" }
+					let outExpr = "(if " + wantRem + " then " + rExpr + " else " + qExpr + ")"
+					if dst >= 0 && retK != .Void {
+						vregs.Set(dst, .Expr(outExpr, if isS { "I128" } else { "U128" }))
+					}
+					continue
+				}
+				match Lean4FindIrFuncBySym(prog, sym) {
+					.Some(callee) => {
+						let sb = StringBuilder.New()
+						sb.Append("(" + Lean4SanitizeIdent(if callee.linName != "" { callee.linName } else { callee.name }))
+						for ar in args {
+							let av = L4ValToLeanExpr(prog, env, vregs.GetOr(ar, .Uninit), "")
+							sb.Append(" " + av)
+						}
+						sb.Append(")")
+						if dst >= 0 && retK != .Void {
+							vregs.Set(dst, .Expr(sb.Build(), callee.retType))
+						}
+					}
+					.None => return .("", "unresolved call '" + sym + "' in Lean 4 export")
+				}
+			}
+			.Panic(_) => return .("panic! \"trap\"", "")
+			.Safepoint(_) => {}
+			_ => return .("", "unsupported IR instruction in Lean 4 export")
+		}
+	}
+	let tabs = {
+		let tsb = StringBuilder.New()
+		var ti: I64 = 0
+		for ti < indent { tsb.Append("  "); ti += 1 }
+		tsb.Build()
+	}
+	match bb.term {
+		.Br(tgt) => L4EmitIrBlock(prog, env, irFn, tgt, vregs, slots, indent, depth + 1, pathCond, obligs)
+		.CondBr(condReg, tTgt, fTgt) => {
+			let cv = match vregs.GetOr(condReg, .Uninit) {
+				.Expr(ce, _) => ce
+				_ => "false"
+			}
+			let tPath = L4AndCond(pathCond, "(" + cv + " = true)")
+			let fPath = L4AndCond(pathCond, "(" + cv + " = false)")
+			let .(tBody, te) = L4EmitIrBlock(prog, env, irFn, tTgt, vregs, slots, indent + 1, depth + 1, tPath, obligs)
+			if te != "" { return .("", te) }
+			let .(fBody, fe) = L4EmitIrBlock(prog, env, irFn, fTgt, vregs, slots, indent + 1, depth + 1, fPath, obligs)
+			if fe != "" { return .("", fe) }
+			.("if " + cv + " then\n" + tabs + "  " + tBody + "\n" + tabs + "else\n" + tabs + "  " + fBody, "")
+		}
+		.Switch(valReg, caseVals, targets, defTgt) => {
+			let .(sv, sLinT) = match vregs.GetOr(valReg, .Uninit) {
+				.Expr(ce, lt) => .(ce, lt)
+				_ => .("0", "I64")
+			}
+			let ptrBits = Lean4PtrBitWidth(prog)
+			let caseLits: List[String] = []
+			let casePaths: List[String] = []
+			var remPath = pathCond
+			var fwd: I64 = 0
+			for fwd < caseVals.Len() {
+				let litStr = Lean4FormatTypedIntLit(caseVals[fwd].ToString(), sLinT, ptrBits)
+				caseLits.Push(litStr)
+				casePaths.Push(L4AndCond(remPath, "((" + sv + " == " + litStr + ") = true)"))
+				remPath = L4AndCond(remPath, "((" + sv + " == " + litStr + ") = false)")
+				fwd += 1
+			}
+			let .(defBody, de) = L4EmitIrBlock(prog, env, irFn, defTgt, vregs, slots, indent + 1, depth + 1, remPath, obligs)
+			if de != "" { return .("", de) }
+			var acc = defBody
+			var ci = caseVals.Len() - 1
+			for ci >= 0 {
+				let .(cb, ce) = L4EmitIrBlock(prog, env, irFn, targets[ci], vregs, slots, indent + 1, depth + 1, casePaths[ci], obligs)
+				if ce != "" { return .("", ce) }
+				acc = "if " + sv + " == " + caseLits[ci] + " then " + cb + " else " + acc
+				ci -= 1
+			}
+			.(acc, "")
+		}
+		.Ret(hasVal, vreg) => {
+			if !hasVal || vreg < 0 {
+				return .("()", "")
+			}
+			let retExpr = L4ValToLeanExpr(prog, env, vregs.GetOr(vreg, .Uninit), irFn.retType)
+			if retExpr == "__LIN_UNSUPPORTED_NICHE__" {
+				return .("", "unsupported nicheKind for wrapped Option/Result return in Lean 4 export")
+			}
+			.(retExpr, "")
+		}
+		.Unreachable | .Unset => .("panic! \"unreachable\"", "")
+	}
+}
+
