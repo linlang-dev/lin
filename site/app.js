@@ -97,9 +97,12 @@ const editor = document.getElementById("pgEditor");
 const highlight = document.getElementById("pgHighlight");
 const gutter = document.getElementById("pgGutter");
 const output = document.getElementById("pgOutput");
+const outputText = output.firstElementChild;
 const status = document.getElementById("pgStatus");
 const metrics = document.getElementById("pgMetrics");
 const run = document.getElementById("pgRunBtn");
+const runKey = /Mac/.test(navigator.platform) ? "⌘+Enter" : "Ctrl+Enter";
+document.getElementById("pgRunKey").textContent = runKey;
 const fmtBtn = document.getElementById("pgFmtBtn");
 
 let worker;
@@ -142,12 +145,13 @@ function renderResult() {
   run.innerHTML = busy
     ? icon("stop") + t("停止", "Stop")
     : icon("play") + t("运行", "Run");
+  run.title = busy ? t("停止", "Stop") : t("运行", "Run") + " (" + runKey + ")";
   run.classList.toggle("stoppable", busy);
   status.dataset.state = failed ? "error" : busy ? "busy" : phase;
   status.textContent = error != null ? errors[phase] : failed ? `exit ${exitCode}` : labels[phase];
   output.classList.toggle("is-error", failed);
   output.classList.toggle("is-idle", phase === "ready");
-  output.textContent = error ?? (phase === "ready"
+  outputText.textContent = error ?? (phase === "ready"
     ? t("点击「运行」查看结果", "Select Run to see the output")
     : stdout || (phase === "done" ? t("（无输出）", "(no output)") : ""));
   metrics.textContent = phase === "done"
@@ -435,11 +439,36 @@ embedDialog?.addEventListener("click", event => {
 // Draggable splitter between editor and console panes.
 if (splitter && panes) {
   let dragging = false;
-  function setSplitPct(pct) {
-    const clamped = Math.max(38, Math.min(84, pct));
-    splitter.setAttribute("aria-valuenow", Math.round(clamped));
-    panes.style.setProperty("--pg-split", `${clamped.toFixed(1)}%`);
+  let manualSplit = null;
+  const min = Number(splitter.getAttribute("aria-valuemin"));
+  const initial = Number(splitter.getAttribute("aria-valuenow"));
+
+  // Measure wrapped output independently of its scroll viewport. Reserve three
+  // lines by default and two even when the divider is dragged all the way down.
+  function layoutPanes() {
+    const height = panes.clientHeight;
+    if (!height) return;
+    const line = parseFloat(getComputedStyle(output).lineHeight);
+    const header = output.parentElement.offsetHeight - output.offsetHeight;
+    const splitFor = pixels => Math.floor(100 * (height - header - pixels - 1) / height);
+    const max = Math.max(min, Math.min(84, splitFor(2 * line)));
+    const needed = Math.max(3 * line, Math.min(7 * line, outputText.offsetHeight));
+    const auto = Math.min(initial, splitFor(needed));
+    const pct = Math.max(min, Math.min(max, manualSplit ?? auto));
+    splitter.setAttribute("aria-valuemax", max);
+    splitter.setAttribute("aria-valuenow", Math.round(pct));
+    panes.style.setProperty("--pg-split", `${pct.toFixed(1)}%`);
   }
+
+  function setSplitPct(pct) {
+    manualSplit = pct;
+    layoutPanes();
+  }
+
+  const resize = new ResizeObserver(layoutPanes);
+  resize.observe(panes);
+  resize.observe(outputText);
+  resize.observe(status.parentElement);
   splitter.addEventListener("pointerdown", event => {
     dragging = true;
     splitter.classList.add("is-dragging");
@@ -457,11 +486,12 @@ if (splitter && panes) {
   };
   splitter.addEventListener("pointerup", endDrag);
   splitter.addEventListener("pointercancel", endDrag);
-  splitter.addEventListener("dblclick", () => setSplitPct(80));
+  splitter.addEventListener("dblclick", () => setSplitPct(null));
   splitter.addEventListener("keydown", event => {
-    const cur = parseFloat(getComputedStyle(panes).getPropertyValue("--pg-split")) || 80;
+    const cur = Number(splitter.getAttribute("aria-valuenow"));
     if (event.key === "ArrowUp") { event.preventDefault(); setSplitPct(cur - 4); }
     else if (event.key === "ArrowDown") { event.preventDefault(); setSplitPct(cur + 4); }
+    else if (event.key === "Enter") { event.preventDefault(); setSplitPct(null); }
   });
 }
 
@@ -542,10 +572,8 @@ mountSite("home", () => {
   renderAiDemo();
   renderExamples();
   renderResult();
-  const key = /Mac/.test(navigator.platform) ? "⌘" : "Ctrl";
-  const shortcuts = document.getElementById("pgShortcut");
-  shortcuts.textContent = t("Ctrl+Space 补全 · ", "Ctrl+Space complete · ") + key + t("+Enter 运行", "+Enter run");
   splitter.setAttribute("aria-label", t("调整编辑器和输出区高度", "Resize editor and output"));
+  splitter.title = t("拖动调整高度，双击或按 Enter 恢复自动调整", "Drag to resize. Double-click or press Enter to reset.");
   lspDiag?.refreshLabels();
   for (const el of document.querySelectorAll("[data-en-title]")) {
     el.dataset.zhTitle ??= el.title;
