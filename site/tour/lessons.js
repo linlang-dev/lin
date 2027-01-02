@@ -517,8 +517,8 @@ pub fun Main() {
     title: pair("用 try 传播空值", "Propagating absence with try"),
     topics: pair("try · ?T"),
     body: pair(
-      '导入 `std.strings` 后可用 `I64.Parse` 将字符串解析为 `?I64`。解析失败时返回 `.None`。\n`try` 从 `.Some(n)` 中取出 `n`。遇到 `.None` 时，当前函数立即返回 `.None`。\n`if let` 只在给定模式匹配时执行分支。',
-      'Import `std.strings` to use `I64.Parse`. It returns a `?I64`, with `.None` indicating a failed parse.\n`try` extracts `n` from `.Some(n)`. On `.None`, the enclosing function immediately returns `.None`.\n`if let` executes its branch only when the pattern matches.'
+      '导入 `std.strings` 后可用 `I64.Parse` 将字符串解析为 `?I64`。解析失败时返回 `.None`。\n`try` 从 `.Some(n)` 中取出 `n`。遇到 `.None` 时，当前函数立即返回 `.None`。\n`if … is …` 只在给定模式匹配时执行分支。',
+      'Import `std.strings` to use `I64.Parse`. It returns a `?I64`, with `.None` indicating a failed parse.\n`try` extracts `n` from `.Some(n)`. On `.None`, the enclosing function immediately returns `.None`.\n`if … is …` executes its branch only when the pattern matches.'
     ),
     docs: [
       guide("types-errors/propagation", "空值传播", "Propagation"),
@@ -533,7 +533,7 @@ fun Sum(a: String, b: String) -> ?I64 {
 }
 
 pub fun Main() {
-    if let .Some(n) = Sum(" 2 ", "3") {
+    if Sum(" 2 ", "3") is .Some(n) {
         Println("\${n}")
     }
     Println("\${Sum("2", "?") ?? -1}")
@@ -788,7 +788,7 @@ pub fun Main() {
     let xs: List[dyn Value] = [Zero{}, Int{ n: 1 }]
     for x in xs {
         Println("\${x.Get()}, \${x.Is[Int]()}")
-        if let .Some(p) = x.Downcast[Int]() {
+        if x.Downcast[Int]() is .Some(p) {
             Println("Int(\${p.n})")
         }
     }
@@ -1187,15 +1187,15 @@ pub fun Main() {
     title: pair("边界值与反例", "Bounds and counterexamples"),
     topics: pair("lin spec · lin mcp"),
     body: pair(
-      '修正 `Percent`，使负数返回 `0`，大于 `100` 的数返回 `100`，其余值保持不变。\n这里运行固定用例。如果项目提供了 `.lins` 契约，`lin spec verify` 可在本地生成测试。AI 助手可通过 `lin mcp` 获取反例。',
-      'Fix `Percent` to return `0` for negative inputs and `100` for inputs above `100`. Leave all other values unchanged.\nThis exercise runs fixed cases. Locally, `lin spec verify` can generate tests from an optional `.lins` contract. AI assistants can retrieve counterexamples through `lin mcp`.'
+      '修正 `Percent`，使负数返回 `0`，大于 `100` 的数返回 `100`，其余值保持不变。\n这里运行固定用例。如果项目提供了 `.lins` 规约，`lin spec verify` 可在本地生成测试。AI 助手可通过 `lin mcp` 获取反例。',
+      'Fix `Percent` to return `0` for negative inputs and `100` for inputs above `100`. Leave all other values unchanged.\nThis exercise runs fixed cases. Locally, `lin spec verify` can generate tests from an optional `.lins` specification. AI assistants can retrieve counterexamples through `lin mcp`.'
     ),
     hint: pair(
       '检查 `Percent(-50)` 的返回值。',
       'Check the return value of `Percent(-50)`.'
     ),
     docs: [
-      guide("ai-tools/contract", "可选契约", "Optional contracts"),
+      guide("ai-tools/contract", "可选规约", "Optional specifications"),
       guide("ai-tools/verify", "反例验证", "Verification"),
       guide("ai-tools/mcp", "MCP")
     ],

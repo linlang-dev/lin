@@ -232,7 +232,11 @@
     (async () => {
       let data = null;
       let prefix = docRoot || "./";
-      const candidates = docRoot ? [docRoot, docRoot + "../"] : ["./", "../"];
+      // The hosted version directories share one manifest in their parent.
+      // A flat local build can instead put it next to the generated pages.
+      const rootPath = new URL(prefix, location.href).pathname;
+      const candidates = [prefix, docRoot + "../"];
+      if (/\/(?:dev|\d+\.\d+\.\d+(?:-[\w.-]+)?)\/$/.test(rootPath)) candidates.reverse();
       for (const candidate of candidates) {
         try {
           const res = await fetch(candidate + "versions.json");

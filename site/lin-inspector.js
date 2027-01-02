@@ -38,7 +38,7 @@ export const BUILTIN_SYMBOLS = {
   Set: { k: "struct", sig: "pub struct Set[T]", zh: "std.prelude 内置哈希集合，支持 `Add`/`Has`/`Delete`/`Len`。", en: "Built-in hash set (`std.prelude`) with `Add`/`Has`/`Delete`/`Len`." },
   Seq: { k: "struct", sig: "pub struct Seq[T]", zh: "惰性序列迭代器，支持 `Filter`/`Map`/`Take`/`Skip`/`Enumerate`/`Fold`/`ToList`/`ToSet`。", en: "Lazy sequence supporting `Filter`/`Map`/`Take`/`Skip`/`Enumerate`/`Fold`/`ToList`/`ToSet`." },
   MutListView: { k: "struct", sig: "pub struct MutListView[T]", zh: "`List.SubMut(start, end)` 返回的可变子区间视图，实现 `ReadSeq[T]` 与 `MutSeq[T]`。", en: "Mutable sub-range view returned by `List.SubMut(start, end)`." },
-  Option: { k: "enum", sig: "pub enum Option[T] {\n    None\n    Some(T)\n}", zh: "可选值类型（简写 `?T`），支持 `??` 默认值、`if let .Some(v)` 与 `OkOr`。", en: "Optional value (shorthand `?T`); unwrap with `??`, `if let .Some(v)`, or `OkOr`." },
+  Option: { k: "enum", sig: "pub enum Option[T] {\n    None\n    Some(T)\n}", zh: "可选值类型（简写 `?T`），支持 `??` 默认值、`if x is .Some(v)` 与 `OkOr`。", en: "Optional value (shorthand `?T`). Unwrap with `??`, `if x is .Some(v)`, or `OkOr`." },
   Result: { k: "enum", sig: "pub enum Result[T, E] {\n    Ok(T)\n    Err(E)\n}", zh: "显式可恢复错误类型（简写 `T ! E`），配合 `try` 传播错误或 `match` 详尽处理。", en: "Explicit recoverable result type (shorthand `T ! E`); propagate with `try` or handle with `match`." },
 
   // Built-in concurrency types
@@ -96,6 +96,8 @@ export const BUILTIN_SYMBOLS = {
   pub: { k: "keyword", sig: "pub fun / pub struct / pub field", zh: "公开可见性修饰符，导出符号供其他模块使用。", en: "Public visibility modifier exporting a declaration to other modules." },
   internal: { k: "keyword", sig: "internal fun Helper()", zh: "包内可见性修饰符，仅当前包内模块可访问。", en: "Package-internal visibility modifier." },
   const: { k: "keyword", sig: "const MAX: I64 = 100", zh: "声明编译期常量。", en: "Declare a compile-time constant." },
+  is: { k: "keyword", sig: "expr is Pattern", zh: "判断值是否匹配模式。匹配成功时，可以在对应分支中使用绑定的变量。", en: "Test a value against a pattern. Bindings are available in the branch where the match succeeds." },
+  as: { k: "keyword", sig: "expr as Type\nimport module as name", zh: "显式转换类型，或为导入的模块或符号指定别名。", en: "Convert a value to a type or give an imported module or symbol a local name." },
   alias: { k: "keyword", sig: "alias Name = Target", zh: "声明统一符号别名（覆盖类型、trait、函数、常量与全局变量）。", en: "Declare a unified symbol alias (types, traits, functions, constants, globals)." },
   import: { k: "keyword", sig: "import std.strings\nimport std.json { Parse }", zh: "导入模块或其指定符号。", en: "Import a module or specific symbols from a module." },
   fixed: { k: "keyword", sig: "fixed(p = obj) { ... }", zh: "在块作用域内固定托管对象地址，供裸指针 / FFI 安全访问。", en: "Pin a managed object's address within a block for raw pointer / FFI access." },
@@ -117,7 +119,7 @@ export const BUILTIN_SYMBOLS = {
   "@Export": { k: "attribute", sig: "@Export(\"my_c_api\")", zh: "将 Lin 函数以 C ABI 导出供外部语言或 WASM 宿主调用。", en: "Export a Lin function using C ABI for foreign or WASM host callers." },
   "@Test": { k: "attribute", sig: "@Test\nfun TestExample() { ... }", zh: "标记单元测试函数，由 `lin test` 自动发现并运行。", en: "Mark a unit test discovered and executed by `lin test`." },
   "@Bench": { k: "attribute", sig: "@Bench\nfun BenchParse() { ... }", zh: "标记性能基准测试函数，由 `lin bench` 运行。", en: "Mark a benchmark function executed by `lin bench`." },
-  "@Deprecated": { k: "attribute", sig: "@Deprecated(message: \"...\", replace: \"...\", since: \"0.21.0\")", zh: "标记已弃用 API，支持迁移提示与 `errorSince` 升级为错误。", en: "Mark a deprecated API with replacement hints and optional `errorSince`." },
+  "@Deprecated": { k: "attribute", sig: "@Deprecated(message: \"...\", replace: \"...\", since: \"0.22.0\")", zh: "标记已弃用 API，支持迁移提示与 `errorSince` 升级为错误。", en: "Mark a deprecated API with replacement hints and optional `errorSince`." },
   "@ReprC": { k: "attribute", sig: "@ReprC\nstruct CPoint { pub x: I32; pub y: I32 }", zh: "按 C ABI 布局排列结构体字段，用于安全 FFI 互操作。", en: "Lay out struct fields using C ABI rules for FFI interop." },
   "@Packed": { k: "attribute", sig: "@Packed\nstruct Header { ... }", zh: "取消结构体字段间对齐填充字节。", en: "Eliminate padding bytes between struct fields." },
   "@Align": { k: "attribute", sig: "@Align(64)\nstruct CacheLine { ... }", zh: "指定结构体或全局变量的最小字节对齐。", en: "Specify minimum byte alignment for a struct or global variable." },
@@ -265,10 +267,10 @@ export function analyzeSnippet(src) {
       continue;
     }
 
-    const typeMatch = tr.match(/^(?:pub\s+|internal\s+)?(struct|enum|trait|type)\s+([A-Za-z_]\w*)/);
+    const typeMatch = tr.match(/^(?:pub\s+|internal\s+)?(struct|enum|trait|alias)\s+([A-Za-z_]\w*)/);
     if (typeMatch) {
       const [, kind, name] = typeMatch;
-      const sig = kind === "type" ? tr : collectBlock(i, 12);
+      const sig = kind === "alias" ? tr : collectBlock(i, 12);
       if (!decls.has(name)) {
         decls.set(name, { local: true, kind, name, line: i + 1, sig, doc: docAbove(i) });
       }

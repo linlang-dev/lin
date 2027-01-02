@@ -1,10 +1,10 @@
 # Lin 语言规范
 
-> **状态**：草稿（Lin `0.22` 系列）· **权威版本**：中文（本文件）· **英文镜像**：[spec.en.md](spec.en.md)
+> **状态**：草稿（Lin `0.23` 系列）· **权威版本**：中文（本文件）· **英文镜像**：[spec.en.md](spec.en.md)
 >
 > **相关文档**：[设计决策与否决记录](decisions.md) · [编译器架构](architecture.md) · [路线图](roadmap.md)
 
-本规范定义 Lin 源文件的词法、文法、静态语义和执行规则。第 2 至 8 章覆盖从词素到控制流的语言规则，第 9 至 12 章规定并发、底层操作、编译期配置和运行时边界。附录 A 汇总文法，附录 B 索引诊断码，附录 C 单独描述可选的 `.lins` 契约。普通 Lin 程序不要求契约文件。
+本规范定义 Lin 源文件的词法、文法、静态语义和执行规则。第 2 至 8 章覆盖从词素到控制流的语言规则，第 9 至 12 章规定并发、底层操作、编译期配置和运行时边界。附录 A 汇总文法，附录 B 索引诊断码，附录 C 描述 Lin Spec 的程序规约与验证规则。普通 Lin 程序无需 `.lins` 文件。
 
 ---
 
@@ -88,7 +88,7 @@ ident_cont  = ident_start | "0" … "9" | unicode_xid_continue .
 
 ### 2.4 关键字
 
-**保留关键字（32 个）**的裸写形式不能用作普通标识符。需要与关键字同名时，按第 2.3 节使用转义标识符，仍须遵守 `self`、`Self` 和 `_` 的限制。
+**硬关键字（32 个）**在词法阶段即被识别，不能直接用作标识符。`is` 用于模式匹配，`as` 用于类型转换和导入别名。若字段或变量与关键字同名，须按第 2.3 节转义，例如 `` `is` ``、`` `as` ``。`self` 不可转义。
 
 ```text
 as        asm       box       break     const     continue  def
@@ -98,8 +98,7 @@ pub       recover   return    select    self      spawn     struct
 trait     try       unsafe    var
 ```
 
-
-**布尔字面量词素（2 个）**：`true`、`false`。
+**布尔字面量** `true`、`false` 各自产生布尔词素，不计入硬关键字。同名标识符也须转义。
 
 **上下文关键字（词法上为 `ident`，仅在特定语法位置生效）**：
 
@@ -109,6 +108,7 @@ trait     try       unsafe    var
 | `where` | `trait`、`def`、`fun` 的泛型约束子句（禁止用于 `struct` / `enum`） |
 | `dyn` | Trait 对象类型 `dyn Trait` |
 | `file` | 文件级注解前缀 `@file:Attr` |
+| `out` | 内嵌汇编中后接标识符的输出操作数，如 `asm(out x)` |
 | `_` | 显式丢弃 `_ = expr`、`select` 默认分支、通配模式、序列模式忽略剩余 `..._`、`Array[T, _]` 推导长度 |
 
 > `Self` 为保留类型名（词法上为 `ident`，专指外层 `trait`/`def` 的接收者类型，禁止用于声明 `struct`/`enum`/`trait`/`alias` 或泛型类型参数，违者报 `SEM060`）；`null`、`nil`、`none` 均**不是**关键字，为普通标识符。
@@ -941,7 +941,7 @@ fun Mode() -> String { "parallel" }
 fun Mode() -> String { "serial" }
 ```
 
-#### `@When(!BuildTarget.IS_BARE)` 边界与防滥用原则
+#### 11.3.1 `@When(!BuildTarget.IS_BARE)` 的适用范围
 
 `bare` 模式（`BuildTarget.IS_BARE == true` 或 `@file:Bare`）在编译器入口直接禁止 `import std.*`（报 `SEM065`，应改用 `core.*`），因此 `std/` 自身**无需**书写任何 `!BuildTarget.IS_BARE` 门控。`@When(!BuildTarget.IS_BARE)` 仅用于同时支持 `bare` 与托管模式的第三方双模库、`core/`、`runtime/` 或双模测试，且被门控代码**唯一**依赖的运行时能力是 GC 托管堆本身（不涉及文件、网络、进程或线程）。
 
@@ -982,7 +982,7 @@ fun Mode() -> String { "serial" }
 | `@Test`、`@Bench`、`@Fuzz` | 标记的测试、基准和模糊测试入口 | 各命令按模式收集与执行。普通程序不会启动测试驱动 |
 | `lin lint` | 可疑表达式、分支、未处理结果与冗余代码 | 输出 `LINT` 诊断，见附录 B.4 |
 | `core.audit` | 不安全边界及可达的分配、阻塞调用 | `lin audit` 检查，注解不改变函数类型 |
-| `.lins` | 模块声明、调用策略和抽样行为 | 可选的 `lin spec` 命令，见附录 C |
+| `.lins` | 模块声明、调用策略与行为规约 | 可选的 `lin spec` 命令，见附录 C |
 
 `@audit.NoUnsafe` 默认检查当前函数的 `unsafe` 和 `@Extern` 使用。`transitive: true` 使检查继续进入 `core` 和 `std` 以外的被调函数。`@audit.Trust` 标识人工背书的边界。`reason` 为空会产生 `AUD005`，背书理由应能独立审查。
 
@@ -1342,7 +1342,7 @@ SeqRest       = "..." [ ident | "_" ] .
 | `BE009` | 不支持的原生目标平台或缺少对应发射器/链接器 |
 | `BE010` | 热更新（`--hot-update`）补丁 ABI 不兼容（基线类型布局、函数签名或全局变量变更） |
 
-### 附录 B.4：静态分析、能力审计与契约
+### 附录 B.4：静态分析、能力审计与规约
 
 下列诊断由对应工具产生。`lin lint` 的 `correctness` 包含 `LINT001`、`LINT002`、`LINT007`，`style` 包含 `LINT009` 和 `LINT010`，其余规则属于 `suspicious`。`lin audit` 的报告可包含违规的最短调用路径。`lin spec` 的状态含义见附录 C。
 
@@ -1363,32 +1363,34 @@ SeqRest       = "..." [ ident | "_" ] .
 | `AUD003` | `@audit.NoUnsafe` 范围内出现不安全操作或外部调用 |
 | `AUD004` | 违反 `[audit]` 中的依赖限制或外部符号策略 |
 | `AUD005` | `@audit.Trust` 缺少非空的 `reason` |
-| `SPEC001` | 契约语法、模块路径、重复定义、谓词或自洽性检查失败 |
-| `SPEC002` | 契约要求的声明在实现中缺失 |
+| `SPEC001` | 规约语法、模块路径、重复定义、谓词或自洽性检查失败 |
+| `SPEC002` | 规约要求的声明在实现中缺失 |
 | `SPEC003` | 可见性、签名、字段、变体或其他声明形状不匹配 |
 | `SPEC004` | 实现违反静态能力、调用或导入策略 |
 | `SPEC005` | 显式样例的输入、执行、返回值或断言不符合约束 |
 | `SPEC006` | 验证结论不足，例如有效样本太少或状态未覆盖 |
 | `SPEC007` | 生成的验证失败，包括性质反例、状态机失败或验证运行异常 |
-| `SPEC008` | 契约锁写入、解析、文件集合或配置摘要检查失败 |
+| `SPEC008` | 规约锁写入、解析、文件集合或配置摘要检查失败 |
+| `SPEC009` | L3 发现反例或无法完成要求的证明，检查反例、建模限制与展开界限 |
+| `SPEC010` | L4 无法将实现、辅助函数或规约导出到 Lean 4 |
 
 ---
 
-## 附录 C：可选的 `.lins` 契约（实验性）
+## 附录 C：程序规约与验证（Lin Spec，可选、实验性）
 
-`lin spec` 是随工具链提供的独立验证命令。`.lins` 文件不改变普通 `.lin` 声明的类型、可见性或调用语义。没有契约文件的项目仍可正常编译、测试、使用 LSP 和 MCP。本附录描述当前实验性语法及其验证边界。
+Lin Spec 是工具链内置的程序规约与验证工具，通过 `lin spec` 调用。`.lins` 文件不改变普通 `.lin` 声明的类型、可见性或调用语义。没有规约文件的项目仍可正常编译、测试、使用 LSP 和 MCP。本附录描述当前实验性语法及其验证边界。
 
 ### 附录 C.1：发现文件与确定模块
 
 - 每份文件以 `spec module .` 或 `spec module path.to.module` 开头。源目录内的旁路文件属于所在目录模块。显式路径必须与其相符。无清单的单文件模式要求 `spec module .`。
-- 在包内，工具扫描源码入口和独立的契约目录。`[spec].entry` 默认为 `specs`。独立目录中的模块路径相对于包源码入口。`.` 表示按目录位置映射的模块。不要在路径前重复包名。
-- 同一模块的契约合并后检查。可写 `import`、`struct`、`enum`、`trait`、`helper fun`、函数或方法签名，另有 `policy`、`invariant`、`gen` 和 `machine`。同一目标的重复契约或相互冲突的策略报告 `SPEC001`。
+- 在包内，工具扫描源码入口和独立的规约目录。`[spec].entry` 默认为 `specs`。独立目录中的模块路径相对于包源码入口。`.` 表示按目录位置映射的模块。不要在路径前重复包名。
+- 同一模块的规约合并后检查。可写 `import`、`struct`、`enum`、`trait`、`helper fun`、函数或方法签名，另有 `policy`、`invariant`、`gen` 和 `machine`。同一目标的重复规约或相互冲突的策略报告 `SPEC001`。
 
 ### 附录 C.2：静态检查与策略
 
-`lin spec check --spec-only` 在实现尚不存在时检查契约语法和内部一致性。`lin spec check` 再与实现核对声明、参数类型、可变性和返回类型等信息，并进行 L1 静态策略检查。结构不匹配、实现缺失或违反策略会阻止相关模块进入下一层验证。
+`lin spec check --spec-only` 在实现尚不存在时检查规约语法和内部一致性。`lin spec check` 再与实现核对声明、参数类型、可变性和返回类型等信息，并进行 L1 静态策略检查。结构不匹配、实现缺失或违反策略会阻止相关模块进入下一层验证。
 
-`policy` 可写在模块或函数契约中。`forbid` 和 `allow` 后用逗号列出策略项。内建能力为 `unsafe`、`alloc`、`blocking`、`fs`、`net`、`process`、`threads` 和 `gc`。`call("std.time.*")` 与 `import("std.http")` 分别针对调用和导入。`read("glob")` 与 `write("glob")` 针对用户声明的全局变量的读写帧条件，沿调用图传递分析并在遇到不透明间接或动态调用时保守告警；`allow` 按通配符匹配豁免具体全局名（例如模块级 `forbid write("*")` 配合函数级 `allow write("gCounter")`）。包可在 `[spec.policies]` 中声明能力组，例如下面的 `pure` 可以用于 `policy { forbid pure }`。
+`policy` 可写在模块或函数规约中。`forbid` 和 `allow` 后用逗号列出策略项。内建能力为 `unsafe`、`alloc`、`blocking`、`fs`、`net`、`process`、`threads` 和 `gc`。`call("std.time.*")` 与 `import("std.http")` 分别针对调用和导入。`read("glob")` 与 `write("glob")` 针对用户声明的全局变量的读写帧条件，沿调用图传递分析并在遇到不透明间接或动态调用时保守告警；`allow` 按通配符匹配豁免具体全局名（例如模块级 `forbid write("*")` 配合函数级 `allow write("gCounter")`）。包可在 `[spec.policies]` 中声明能力组，例如下面的 `pure` 可以用于 `policy { forbid pure }`。
 
 ```toml
 [spec]
@@ -1433,7 +1435,7 @@ pub fun Percent(x: I64) -> I64 {
 - `domain` 中的 `x in a..b`、`x in a..=b` 或 `x in [a, b]` 指定生成值的范围或候选列表。`requires` 定义输入前提，`ensures(y)` 使用结果名 `y` 描述返回后的约束。显式样例违反输入前提时，验证失败，不能通过过滤忽略。
 - `examples` 的一项可写成 `(args) => expected`、`(args) => expected where predicate` 或 `(args) => is pattern [where predicate]`（其中 `where` 可省略，取代旧的 `=> let` 写法）。对方法可调用准备好的接收者，检查修改后的 `self`。相同的样例准备值可以用于独立的验证。
 - 谓词表达式支持有界量词与蕴含：`forall(lo..hi, i => pred)`、`forall(lo..=hi, i => pred)`、`forall(xs, x => pred)`、`forall(xs, (i, x) => pred)`、`exists(...)` 及 `implies(a, b)`。
-- 顶层 `helper fun Name[T](params) -> Ret { ... }` 定义仅供 `.lins` 契约复用的旁路纯辅助函数；不能标注 `pub`/`internal`，不参与实现签名核对，也不进入生产产物。
+- 顶层 `helper fun Name[T](params) -> Ret { ... }` 定义仅供 `.lins` 规约复用的旁路纯辅助函数；不能标注 `pub`/`internal`，不参与实现签名核对，也不进入生产产物。
 - `old(expr)` 仅可在 `ensures` 中使用，参数必须可安全快照。需要比较对象状态时优先选取具体标量，如 `old(self.balance)`。指针、托管引用或动态对象本身不能充当快照。
 - `invariant Wallet { self.balance >= 0 }` 约束类型的有效状态。`gen Order(seed) => ...` 为用户类型提供生成表达式。泛型函数可用 `instantiate [I64], [String]` 列出验证实例。
 
@@ -1460,27 +1462,54 @@ machine DoorFlow for Door {
 
 可选的 `verify { explore: bounded; maxDepth: 8; deadlockFree: true }` 块启用有界 BFS 状态空间穷举与死锁检测（默认 `explore: random`）：当 `deadlockFree: true` 且存在非终态没有可用迁移时报告 `SPEC007`。
 
-### 附录 C.5：验证、重放与契约锁
+### 附录 C.5：验证、重放与规约锁
 
-在上述 `Percent` 示例的包目录运行以下命令。仅在初次建立基线或已审阅契约变更时运行 `lock`。
+在附录 C.3 的 `Percent` 示例包中运行以下命令。仅在初次建立基线或已审阅规约变更时运行 `lock`。
 
 ```bash
 lin spec check --spec-only
 lin spec check
 lin spec lock
 lin spec verify --seed 42 --format json
-lin spec export --backend lean4 --out .lin/spec-export/lean4
 ```
 
-- `lin spec lock` 写入包根目录的 `.lins.lock`，记录契约文件集合、逐文件 SHA-256 及规范化配置摘要。已有锁时检查和验证会比较它。增删契约、内容变化或配置变化可能触发 `SPEC008`。锁和契约都应纳入版本审查。锁文件自身不能阻止有写入权限的人更新它。
-- `verify` 在静态检查后默认运行 L2 示例、生成测试及状态机验证。`--seed` 指定生成种子，`--timeout` 指定毫秒超时，`--keep-gen` 可保留生成的验证源码。`min_cases` 是有效样本数要求，过滤后的有效数可能少于总生成数。
-- `--level l1|l2|l3` 覆盖默认验证级别：`l1` 仅做静态与策略检查；`l2` 跳过 L3；`l3` 将未显式标注 `verify` 且含有 `requires`/`ensures` 的函数按 `mode: auto` 尝试证明（显式 `verify { mode: test }` 仍保持 L2）。
-- `--format json` 报告顶层 `status`、`lockedHashMatch` 与分项 `results`。示例中种子 42 对应 3 个样例和 500 个有效生成输入。结果可包含 `code`、`seed`、`validCases`、`totalGenerated` 和 `counterexample`。失败或结论不足（`inconclusive`）均返回退出码 1。
+- `lin spec lock` 写入包根目录的 `.lins.lock`，记录规约文件集合、逐文件 SHA-256 及规范化配置摘要。已有锁时检查和验证会比较它。增删规约、内容变化或配置变化可能触发 `SPEC008`。锁和规约都应纳入版本审查。锁文件自身不能阻止有写入权限的人更新它。
+- 未显式启用证明时，`verify` 在静态检查后运行 L2 示例、生成测试及状态机验证。`--seed` 指定生成种子，`--timeout` 指定毫秒超时，`--keep-gen` 可保留生成的验证源码。`min_cases` 是有效样本数要求，过滤后的有效数可能少于总生成数。
+- `--format json` 报告顶层 `status`、`lockedHashMatch` 与分项 `results`。使用附录 C.2 的配置时，目标是检查 3 个显式样例和至少 500 个有效生成输入。结果可包含 `code`、`seed`、`validCases`、`totalGenerated` 和 `counterexample`。失败或结论不足（`inconclusive`）均返回退出码 1。
 - 测试通过仅说明本次检查与已执行输入符合声明。若实现对所有输入都返回 42，范围条件仍成立，但示例会失败。要保证区间内的所有输入都保持原值，还需明确写出这一性质并选择相应验证方法。
 
-### 附录 C.6：可选 L3 有界模型检验（BMC）与 L4 Lean 4 导出
+### 附录 C.6：验证级别与结果
 
-- **L3 严格按需启用**：函数未声明 `verify` 块或写为 `verify { mode: test }` 时，默认不调用 SMT 求解器。显式声明 `verify { mode: auto; unwind: 16 }` 时，先尝试纯值子集 `Typed IR -> SMT` 有界证明，超出子集或求解器返回 `unknown` 时回退 L2 测试；显式声明 `verify { mode: prove; unwind: 16 }` 时严禁静默降级，失败、越界或不支持均报告 `SPEC009`（含 `counterexample` 或原因）。
-- **纯值子集与边界**：L3 与 L4 支持全部定宽整数类型（`I8`–`I128`、`U8`–`U128`、`ISize`、`USize`，按目标 32/64 位指针宽度解析）、`Bool`、`enum`、纯值 `struct` 与定长数组（L3）；**不支持**浮点（`F16`/`F32`/`F64`）、字符串/正则、GC 集合、裸指针、并发或 I/O（此类契约请走 L1/L2）。内置 SMT 面向轻量 `QF_BV` 与有界 `unwind`；涉及 64/128 位非常量乘除或深层展开时建议切换 `--solver z3|cvc5`，无界归纳与代数证明请使用 L4 `export --backend lean4`。
-- **求解器选择**：默认使用内置零依赖纯 Lin SMT 求解器（`QF_BV`/`QF_ABV` 简化 + Ackermann 化 + 位爆破 + CDCL）；可通过 `lin.toml` 的 `[spec] solver = "builtin" | "z3" | "cvc5"` 或 CLI `--solver builtin|z3|cvc5` 切换外部 SMT-LIB2 求解器（`[spec].solver` 为环境配置，不计入 `.lins.lock`）。
-- **L4 按需离线导出**：`lin spec export --backend lean4 [--out <dir>]` 将纯值子集契约、单态化 `Typed IR` 函数、`helper fun`、纯值类型 `invariant` 及相关 `enum`/`struct` 导出为自包含 Lean 4 文件（`<Module>.lean`，默认 `set_option autoImplicit false`，`I128`/`U128` 映射为核心 `BitVec 128`）以及配套 `lakefile.lean` 与 `lean-toolchain`，并生成带 `sorry` 骨架的 `theorem <Fn>_spec`。遇到 GC/外部调用/指针/浮点等不支持特性时报告 `SPEC010`。导出成功条目在 JSON 报告中记为 `level: "L4", status: "exported"`。
+`lin spec verify` 先执行 L1。未指定级别且函数未声明验证模式时，行为验证使用 L2。L3 按函数启用。L4 使用单独的导出命令。
+
+| 选择 | 检查范围 |
+| --- | --- |
+| `check` 或 `verify --level l1` | 声明、签名、策略及已有的规约锁。`check --spec-only` 可在没有实现时检查规约本身。 |
+| `verify --level l2` | 显式样例、生成测试和状态机。跳过 L3，即使函数声明了 `mode: prove`。 |
+| `verify --level l3` | 没有 `verify` 块但有 `requires` 或 `ensures` 的函数采用 `auto`。显式模式优先。 |
+| `export --backend lean4` | 生成独立的 Lean 4 项目，见附录 C.7。`--level` 不接受 `l4`。 |
+
+函数规约内可写 `verify { mode: auto; unwind: 16 }`。`unwind` 为正整数，默认 16，限制循环和有界量词等结构的展开。`test` 使用 L2。`auto` 和 `prove` 都先尝试 L3。遇到无法建模的特性、展开不足或求解器返回 `unknown` 时，`auto` 可回退到 L2，`prove` 要求给出证明，不能静默降级。已找到的反例会使验证失败。若发现输入不变量与前置条件不可同时满足，报告 `SPEC006` 和 `inconclusive`。
+
+L3 对实现的类型化中间表示进行有界模型检验。`domain` 选择 L2 生成输入，**不限制 L3 的输入范围**。L3 以输入类型、输入不变量与 `requires` 为前提，检查已建模路径的后置条件、不变量和安全义务。例如，对没有前置条件的 `U8` 参数，`domain { x in [0, 1, 254] }` 仍允许 L3 找到 `x = 255` 的反例。除零等运行时错误也可能导致失败。
+
+- 支持的纯值子集包括 `Bool`、定宽整数 `I8` 至 `I128` 和 `U8` 至 `U128`、`ISize`、`USize`、枚举、纯值结构体和部分定长数组操作。整数按 Lin 位宽和回绕规则解释。指针宽度相关整数取所选目标的 32 或 64 位。浮点数、字符串、GC 集合、裸指针、并发和 I/O 超出该子集。
+- `--solver builtin|z3|cvc5` 优先于 `[spec].solver`，默认使用内置的位向量求解器。`z3` 和 `cvc5` 要求环境中有相应可执行文件。求解器选择不计入规约锁。比较两次结果时应记录目标、求解器和展开界限。
+- L3 得出成功、失败或结论不足的分项后，跳过该函数对应的 L2 生成性质测试。显式样例和状态机仍可产生独立的 L2 分项。应逐项读取 `results` 中的 `level` 和 `status`，不能仅根据请求的级别或顶层 `status` 判断证明范围。
+
+| 分项状态 | 含义 |
+| --- | --- |
+| `tested` | 本次执行的输入满足检查，不推及未执行的输入。 |
+| `proved` | L1 静态检查成立，或 L3 在所选目标、模型和展开界限内排除了违反性质的执行。 |
+| `failed` | 检查失败。`code` 标明原因，有反例时提供 `counterexample`。`SPEC009` 也可能表示严格证明无法完成。 |
+| `inconclusive` | 有效样本、状态覆盖或前提可满足性等条件不足以支持结论。 |
+| `exported` | 已生成 Lean 4 定义与待证命题。证明状态需另外检查。 |
+
+### 附录 C.7：Lean 4 导出
+
+`lin spec export --backend lean4 --out .lin/spec-export/lean4` 使用所选目标的类型和单态化实现，生成模块 `.lean` 文件、`lakefile.lean` 和 `lean-toolchain`。省略 `--out` 时使用示例中的默认目录。导出器为支持的函数生成定义及名为 `<Fn>_spec` 的定理骨架。
+
+- 导出支持纯值整数和布尔运算，以及能翻译的枚举、结构体、`helper fun` 和类型不变量。`I128` 和 `U128` 使用 `BitVec 128`，有符号运算按源类型解释。L3 与 L4 的可用子集不完全相同。
+- 前置条件限定实现及后置条件的适用范围。导出的命题包含相应的安全义务，例如除数非零。输入与结果的类型不变量也参与检查，包括可建模的 `Option` 和 `Result` 变体所携带的值。
+- 不支持的实现、辅助函数或谓词会产生 `SPEC010`。只要有失败项，导出命令就以非零状态退出。目录中存在部分产物不能代表所有项目已导出。
+- `level: "L4", status: "exported"` 只表示导出成功。生成的 `by sorry` 是占位证明，Lean 可以带警告接受它。应核对命题和实现，补全证明后在导出目录运行 `lake build`，并用 `#print axioms <Fn>_spec` 检查公理依赖。含 `sorryAx` 的依赖仍有未完成的证明。

@@ -209,25 +209,42 @@ root.dataset.theme = preference("lin-doc-theme")
   ?? (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
 export const t = (zh, en) => language === "zh" ? zh : en;
 
-const links = [
-  ["ai", "#ai", "AI 协作", "AI tools"],
+const documentation = [
+  ["start", "guide/index.html#getting-started", "快速开始", "Get started"],
   ["tour", "tour/index.html", "互动教程", "Tour"],
-  ["guide", "guide/index.html", "使用手册", "Guide"],
-  ["spec", "spec/index.html", "语言规范", "Spec"],
-  ["docs", "docs/index.html", "API 文档", "API Docs"],
   ["playground", "#playground", "在线运行", "Playground"],
+  ["guide", "guide/index.html", "使用手册", "Handbook"],
+  ["spec", "spec/index.html", "语言规范", "Language specification"],
+  ["docs", "docs/index.html", "API 文档", "API reference"]
+];
+const ecosystem = [
+  ["libraries", "#libraries", "库与生态", "Libraries"],
+  ["grove", "https://lin-community.github.io/grove/", "Grove 社区库", "Grove"],
+  ["packages", "../packages/", "包索引", "Package index"],
   ["showcase", "showcase/index.html", "案例展示", "Showcase"],
-  ["packages", "../packages/", "包索引", "Packages"],
+  ["awesome", "https://github.com/lin-community/awesome-lin", "Awesome Lin", "Awesome Lin"]
 ];
 
 function header(page) {
   const home = page === "home" ? "" : siteUrl("index.html");
-  const nav = links.map(([id, path, zh, en]) => {
+  function link([id, path, zh, en]) {
     const href = path.startsWith("#") ? home + path : siteUrl(path);
     return `<a href="${href}" ${id === page ? 'aria-current="page"' : ""}>
-      <span data-en="${en}">${zh}</span>
+      <span data-en="${en}">${zh}</span>${path.startsWith("https:") ? icon("external") : ""}
     </a>`;
-  }).join("");
+  }
+  function group(zh, en, links) {
+    return `<details class="nav-group" name="siteNav">
+      <summary><span data-en="${en}">${zh}</span>${icon("down")}</summary>
+      <div class="nav-links">${links.map(link).join("")}</div>
+    </details>`;
+  }
+  const nav = [
+    group("文档", "Docs", documentation),
+    link(["lin-spec", "lin-spec/index.html", "Lin Spec", "Lin Spec"]),
+    link(["ai", "ai/index.html", "AI 协作", "AI tools"]),
+    group("生态", "Ecosystem", ecosystem)
+  ].join("");
   return `<div class="container header-inner">
     <a class="brand" href="${home || "#top"}">
       <img src="${siteUrl("assets/logo.svg")}" width="40" height="40" alt="">Lin
@@ -240,8 +257,8 @@ function header(page) {
       <button id="langToggle" class="icon-button" type="button">${icon("globe")}<span></span></button>
       <button id="themeToggle" class="icon-button" type="button"></button>
       <a class="icon-button github" href="${repo}" aria-label="GitHub">${icon("github")}</a>
-      <a class="button download-link" href="${home}#download">
-        ${icon("download")}<span data-en="Download">下载 Lin</span>
+      <a class="button primary download-link" href="${home}#download">
+        ${icon("download")}<span data-en="Download Lin">下载 Lin</span>
       </a>
     </div>
   </div>`;
@@ -255,6 +272,8 @@ function footer() {
     <div class="footer-links">
       <a href="${repo}">GitHub</a>
       <a href="https://github.com/lin-community/awesome-lin" data-en="Awesome Lin">Awesome Lin</a>
+      <a href="${siteUrl("guide/index.html")}" data-en="Handbook">使用手册</a>
+      <a href="${siteUrl("lin-spec/index.html")}">Lin Spec</a>
       <a href="${siteUrl("spec/index.html")}" data-en="Language spec">语言规范</a>
       <a href="${repo}/blob/main/docs/roadmap.md" data-en="Roadmap">路线图</a>
       <a href="${repo}/releases" data-en="Releases">版本发布</a>
@@ -264,20 +283,36 @@ function footer() {
 }
 
 function setupMenu() {
-  const menu = document.querySelector(".site-header");
-  const toggle = menu.querySelector(".menu-toggle");
+  const toggle = document.querySelector(".menu-toggle");
   const nav = document.getElementById("navigation");
   const isOpen = () => toggle.getAttribute("aria-expanded") === "true";
-  const close = () => toggle.setAttribute("aria-expanded", "false");
-  toggle.addEventListener("click", () => toggle.setAttribute("aria-expanded", String(!isOpen())));
-  document.addEventListener("click", e => {
-    if (!toggle.contains(e.target)) close();
+  const close = () => {
+    toggle.setAttribute("aria-expanded", "false");
+    for (const group of nav.querySelectorAll("details")) group.open = false;
+  };
+  toggle.addEventListener("click", () => {
+    if (isOpen()) close();
+    else toggle.setAttribute("aria-expanded", "true");
   });
-  document.addEventListener("focusin", e => {
-    if (e.target !== toggle && !nav.contains(e.target)) close();
-  });
+  function dismiss(event) {
+    if (toggle.contains(event.target)) return;
+    if (!nav.contains(event.target) || (event.type === "click" && event.target.closest("a"))) {
+      close();
+      return;
+    }
+    for (const group of nav.querySelectorAll("details[open]")) {
+      if (!group.contains(event.target)) group.open = false;
+    }
+  }
+  document.addEventListener("click", dismiss);
+  document.addEventListener("focusin", dismiss);
   document.addEventListener("keydown", e => {
-    if (e.key === "Escape" && isOpen()) {
+    if (e.key !== "Escape") return;
+    const group = nav.querySelector("details[open]");
+    if (group) {
+      group.open = false;
+      group.querySelector("summary").focus();
+    } else if (isOpen()) {
       close();
       toggle.focus();
     }
@@ -328,6 +363,7 @@ export function mountSite(page, render) {
     document.title = t(titleZh, titleEn);
     lang.querySelector("span").textContent = t("EN", "中文");
     lang.setAttribute("aria-label", t("Switch to English", "切换至中文"));
+    document.getElementById("navigation").setAttribute("aria-label", t("主导航", "Main navigation"));
     document.querySelector(".menu-toggle").setAttribute("aria-label", t("导航菜单", "Navigation menu"));
     for (const element of document.querySelectorAll("body [data-en]")) {
       element.dataset.zh ??= element.textContent;
@@ -355,10 +391,18 @@ export function mountSite(page, render) {
 }
 
 // Use the same tokenizer for editable examples and guide snippets. Escape source before adding markup.
-const keywords = new Set((
-  "fun struct enum trait def type const let var pub internal import as is if else for in match " +
-  "select return break continue defer spawn box fixed unsafe panic recover try where self Self dyn asm true false"
-).split(" "));
+// Section numbers are also used by the searchable keyword index in the specification.
+export const keywordSections = {
+  as: "5-3", asm: "10-4", box: "4-8", break: "8-4", const: "6-1", continue: "8-4",
+  def: "6-3", defer: "8-6", else: "8-2", enum: "4-5", fixed: "9-3", for: "8-4",
+  fun: "6-2", if: "8-2", import: "3-2", in: "8-4", internal: "3-4", is: "8-2",
+  let: "6-1", match: "8-3", panic: "8-5", pub: "3-4", recover: "8-5", return: "8-5",
+  select: "9-2", self: "3-6", spawn: "9-1", struct: "4-4", trait: "4-9", try: "5-4",
+  unsafe: "10-1", var: "6-1"
+};
+// Include contextual words, the receiver type and boolean literals in editor hints.
+export const linWordHints = [...Object.keys(keywordSections), "alias", "dyn", "where", "Self", "true", "false"];
+const keywords = new Set(linWordHints);
 
 export const isLinKeyword = word => keywords.has(word);
 
@@ -476,14 +520,16 @@ function findMatchingDelim(src, openIdx, openCh, closeCh) {
 }
 
 const specKeywords = new Set([...keywords, "spec", "module", "policy", "forbid", "domain",
-  "requires", "ensures", "invariant", "examples", "machine", "transition"]);
+  "requires", "ensures", "invariant", "examples", "machine", "transition", "initial", "terminal",
+  "gen", "helper", "allow", "call", "read", "write", "verify", "mode", "unwind", "explore",
+  "maxDepth", "deadlockFree", "state", "init", "prove", "auto", "test"]);
 
 export function highlightSpec(source) {
   return highlightNormalLin(source, specKeywords);
 }
 
 function highlightNonStringLin(chunk, words) {
-  const tokens = /@[a-zA-Z_][\w:]*|\b0[xX][0-9A-Fa-f_]+(?:\.[0-9A-Fa-f_]+)?(?:[pP][+-]?[0-9_]+)?[A-Za-z0-9]*|\b\d[\w.]*|[a-zA-Z_]\w*|->|=>|<-|[<>&]/g;
+  const tokens = /`[^`\r\n]+`|@[a-zA-Z_][\w:]*|\b0[xX][0-9A-Fa-f_]+(?:\.[0-9A-Fa-f_]+)?(?:[pP][+-]?[0-9_]+)?[A-Za-z0-9]*|\b\d[\w.]*|[a-zA-Z_]\w*|->|=>|<-|[<>&]/g;
   let out = "";
   let last = 0;
   for (const m of chunk.matchAll(tokens)) {
@@ -491,7 +537,8 @@ function highlightNonStringLin(chunk, words) {
     const token = m[0];
     if (idx > last) out += escapeHtml(chunk.slice(last, idx));
     last = idx + token.length;
-    if (token.startsWith("@")) out += spanTok("attribute", token);
+    if (token.startsWith("`")) out += escapeHtml(token);
+    else if (token.startsWith("@")) out += spanTok("attribute", token);
     else if (/^\d/.test(token)) out += spanTok("number", token);
     else if (words.has(token)) out += spanTok("keyword", token);
     else if (chunk[idx + token.length] === "(") out += spanTok("function", token);
@@ -655,7 +702,7 @@ function highlightNormalLin(source, words = keywords) {
 export function highlightLin(source) {
   if (!/\basm\b/.test(source)) return highlightNormalLin(source);
   const out = [];
-  const skipRe = /\/\/[^\n]*|\/\*[\s\S]*?\*\/|#+"""[\s\S]*?"""#+|"""[\s\S]*?"""|b?#+"[\s\S]*?"#+|b?"(?:\\.|[^"\\\n])*"?|b?'(?:\\.|[^'\\\n])*'?|\basm\b/g;
+  const skipRe = /`[^`\r\n]+`|\/\/[^\n]*|\/\*[\s\S]*?\*\/|#+"""[\s\S]*?"""#+|"""[\s\S]*?"""|b?#+"[\s\S]*?"#+|b?"(?:\\.|[^"\\\n])*"?|b?'(?:\\.|[^'\\\n])*'?|\basm\b/g;
   let emitPos = 0;
   let scanPos = 0;
   while (scanPos < source.length) {

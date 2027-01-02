@@ -30,7 +30,7 @@ pub fun Main() -> I64 {
     example("toml", "lin.toml", `[package]
 name = "demo"
 version = "0.1.0"
-lin = ">=0.21.0, <1.0.0"
+lin = ">=0.22.0, <1.0.0"
 entry = "src"
 targets = ["x86_64-linux", "wasm32-wasi"]`),
     table([["`[package]` 字段", "Field in `[package]`"], ["含义", "Meaning"]],
@@ -48,13 +48,13 @@ targets = ["x86_64-linux", "wasm32-wasi"]`),
       ["`[workspace]`, `[workspace.dependencies]`", ['<a href="#projects/shared">设置成员与共享依赖</a>', '<a href="#projects/shared">Members and shared dependencies</a>']],
       ["`[registries.name]`", ['<a href="#projects/sources">选择命名源</a>', '<a href="#projects/sources">Choose a named registry</a>']],
       ["`[[bin]]`, `[[generators]]`", ['声明<a href="#projects/bins">多个命令</a>或注册<a href="#tooling/generation">生成器</a>', 'Declare <a href="#projects/bins">commands</a> or register <a href="#tooling/generation">generators</a>']],
-      ["`[audit]`, `[spec]`, `[spec.policies]`", ['<a href="#tooling/audit">审计规则</a>与<a href="#ai-tools/controls">可选契约</a>', '<a href="#tooling/audit">Audits</a> and <a href="#ai-tools/controls">optional contracts</a>']],
+      ["`[audit]`, `[spec]`, `[spec.policies]`", ['<a href="#tooling/audit">审计规则</a>与<a href="#lin-spec/start">可选规约</a>', '<a href="#tooling/audit">Audits</a> and <a href="#lin-spec/start">optional specifications</a>']],
       ["`[memory]`", ['配置<a href="#targets/firmware">裸机内存布局</a>', 'Configure a <a href="#targets/firmware">bare-metal memory map</a>']]),
     related(null, "3-3")),
 
   topic("toolchain", "选择编译器与环境变量", "Compiler selection and environment",
-    p("`[package]` 下的 `lin = \"0.21.0\"` 表示编译器至少为 0.21.0，等价于 `lin = \">=0.21.0\"`。精确指定时写 `lin = \"=0.21.0\"`。依赖表里单独的版本号默认就是精确版本。工具链匹配会去掉编译器版本末尾的 `-dev`。",
-      "In `[package]`, `lin = \"0.21.0\"` means a minimum compiler version, equivalent to `lin = \">=0.21.0\"`. For an exact requirement use `lin = \"=0.21.0\"`. In a dependency table a plain version is already exact. Compiler matching strips a trailing `-dev`."),
+    p("`[package]` 下的 `lin = \"0.22.0\"` 表示编译器至少为 0.22.0，等价于 `lin = \">=0.22.0\"`。精确指定时写 `lin = \"=0.22.0\"`。依赖表里单独的版本号默认就是精确版本。工具链匹配会去掉编译器版本末尾的 `-dev`。",
+      "In `[package]`, `lin = \"0.22.0\"` means a minimum compiler version, equivalent to `lin = \">=0.22.0\"`. For an exact requirement use `lin = \"=0.22.0\"`. In a dependency table a plain version is already exact. Compiler matching strips a trailing `-dev`."),
     p("在包根目录执行 `lin check` 时，显式的 `LIN_TOOLCHAIN` 版本优先。否则先用当前编译器检查项目要求，不满足时再寻找已安装的兼容版本。没有项目要求时，从 `$LIN_HOME/bin` 启动的全局入口才会采用 `lin toolchain use` 设置的默认值。`lin version` 显示启动的二进制本身。",
       "For `lin check` in the package root an explicit `LIN_TOOLCHAIN` version takes priority. Otherwise the current compiler checks the project requirement and looks for an installed match if needed. Without a project requirement, the global entry point in `$LIN_HOME/bin` honors the default set by `lin toolchain use`. `lin version` reports the executable you invoked."),
     example("bash", "CLI", `lin toolchain list

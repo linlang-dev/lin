@@ -28,6 +28,7 @@ const input = document.getElementById("searchInput");
 const results = document.getElementById("searchResults");
 let lang;
 let current;
+let currentPage;
 let headings = [];
 let index;
 let selection = 0;
@@ -226,7 +227,7 @@ function renderBlock(block, id, guideHash) {
   if (block.related) {
     const { lesson, section } = block;
     const label = section.startsWith("appendix-")
-      ? t("附录 ", "Appendix ") + section.at(-1).toUpperCase()
+      ? t("附录 ", "Appendix ") + section.slice("appendix-".length).replaceAll("-", ".").toUpperCase()
       : "§ " + section.replaceAll("-", ".");
     return `<nav class="guide-related" aria-label="${t("延伸阅读", "Further reading")}">
       ${lesson ? `<a href="../tour/index.html?lang=${lang}#${lesson}">${icon("play")}${t("在 Tour 中练习", "Try in the Tour")}</a>` : ""}
@@ -271,6 +272,7 @@ function renderBlock(block, id, guideHash) {
     return `<div class="code-card${runnable ? " is-runnable" : ""}" data-lang="${escapeHtml(block.code)}" data-title="${escapeHtml(title)}" data-guide-hash="${escapeHtml(guideHash)}" data-block-id="${id}">
       <div class="code-header">
         <div class="code-title-group">
+          ${icon(block.code === "lins" ? "shield" : block.code === "bash" ? "terminal" : "code")}
           <span>${escapeHtml(title)}</span>
           ${isLin ? `<span class="code-inspect-hint" title="${t("点击代码中的符号可查看定义与文档", "Click symbols in code to inspect definitions")}">${t("可点击符号", "Inspectable")}</span>` : ""}
         </div>
@@ -310,16 +312,23 @@ function renderBlock(block, id, guideHash) {
   return "";
 }
 
-function pager(pos) {
-  const prev = chapters[pos - 1];
-  const next = chapters[pos + 1];
-  const link = (item, label) => `<a href="#${item.id}">
-    <span>${label}</span>${escapeHtml(item[lang].title)}
-  </a>`;
+function pager(chapter, page) {
+  const pos = chapters.indexOf(chapter);
+  const pages = chapter[lang].sections;
+  const i = pages.indexOf(page);
+  const neighbor = (offset, label) => {
+    const sibling = page && pages[i + offset];
+    const other = chapters[pos + offset];
+    if (!sibling && !other) return "";
+    const path = sibling ? chapter.id + "/" + sibling.id : other.id;
+    const title = sibling ? sibling.h : other[lang].title;
+    return `<a href="#${path}"><span>${label}</span>${inline(title)}</a>`;
+  };
+  const prev = neighbor(-1, t(page ? "← 上一节" : "← 上一章", "← Previous"));
+  const next = neighbor(1, t(page ? "下一节 →" : "下一章 →", "Next →"));
   return `<div class="pager">
-    ${prev ? link(prev, t("← 上一章", "← Previous")) : ""}
-    ${next ? link(next, t("下一章 →", "Next →"))
-      : `<a href="../docs/index.html"><span>${t("API 文档", "API Docs")} →</span>core &amp; std</a>`}
+    ${prev}
+    ${next || `<a href="../docs/index.html"><span>${t("API 文档", "API Docs")} →</span>core &amp; std</a>`}
   </div>`;
 }
 
@@ -328,19 +337,45 @@ const groups = {
   libraries: ["库与运行时", "Libraries and runtime"],
   "cli-packages": ["项目与构建", "Projects and builds"],
   tooling: ["开发工具", "Developer tools"],
+  "lin-spec": ["验证与协作", "Verification and AI"],
   commands: ["参考", "Reference"]
 };
 
-function chapterList(chapter) {
+function pageLabel(page) {
+  if (page.id === "l3") return t("L3 · 有界验证与反例", "L3 · Counterexamples");
+  if (page.id === "l4") return t("L4 · 导出 Lean 4", "L4 · Lean 4 export");
+  return inline(page.h);
+}
+
+function chapterList(chapter, page) {
   return chapters.map(c => {
     const group = groups[c.id];
+    const subpages = c === chapter && page ? c[lang].sections.map(s =>
+      `<li><a href="#${c.id}/${s.id}" ${s === page ? 'aria-current="page"' : ""}>
+        ${pageLabel(s)}
+      </a></li>`).join("") : "";
     return `<li>
       ${group ? `<h3 class="chapter-group">${t(...group)}</h3>` : ""}
-      <a href="#${c.id}" ${c === chapter ? 'aria-current="page"' : ""}>
+      <a href="#${c.id}" ${c === chapter && !page ? 'aria-current="page"' : ""}>
         <span>${c.num}</span>${escapeHtml(c[lang].title)}
       </a>
+      ${subpages ? `<ol class="chapter-pages">${subpages}</ol>` : ""}
     </li>`;
   }).join("");
+}
+
+// Short topics in a long walkthrough have their own URLs. Their subheadings
+// become the right-hand table of contents, just like sections in a chapter.
+function articleSections(page) {
+  const sections = [];
+  for (const block of page.blocks) {
+    if (block.id && block.h3) {
+      sections.push({ id: page.id + "/" + block.id, h: block.h3, blocks: [] });
+    } else {
+      sections.at(-1).blocks.push(block);
+    }
+  }
+  return sections;
 }
 
 function quickLinks() {
@@ -348,23 +383,40 @@ function quickLinks() {
     <a href="../tour/index.html?lang=${lang}">${icon("play")}${t("互动教程", "Tour")}</a>
     <a href="#getting-started/install">${t("安装", "Install")}</a>
     <a href="#language-basics">${t("语言基础", "Language basics")}</a>
+    <a href="#lin-spec/start">Lin Spec</a>
     <a href="#projects/manifest">${t("项目配置", "Project setup")}</a>
     <a href="#cli-packages/cli-overview">${t("按任务查命令", "Find a command")}</a>
   </nav>`;
 }
 
-function renderChapter(chapter) {
+function renderChapter(chapter, page) {
   closeSymbolPopover();
   if (activeRun) stopActiveRun();
   for (const card of content.querySelectorAll(".code-card")) cardStates.get(card)?.diagnostics?.dispose();
   current = chapter;
-  const { title, lead, sections } = chapter[lang];
-  document.title = title + t(" · Lin 使用手册", " · Lin Guide");
-  document.querySelector(".footer-brand").hash = chapter.id;
-  document.getElementById("chapters").innerHTML = chapterList(chapter);
+  currentPage = page;
+  const data = chapter[lang];
+  const sections = page ? articleSections(page) : data.sections;
+  const title = page ? page.h : data.title;
+  const lead = page ? page.lead : data.lead;
+  const path = chapter.id + (page ? "/" + page.id : "");
+  document.title = title + t(" · Lin 使用手册", " · Lin Handbook");
+  document.querySelector(".footer-brand").hash = path;
+  document.getElementById("chapters").innerHTML = chapterList(chapter, page);
+  const active = chapterNav.querySelector("[aria-current]");
+  if (page && chapterNav.clientHeight) {
+    const rect = active.getBoundingClientRect();
+    chapterNav.scrollTop += rect.top - chapterNav.getBoundingClientRect().top - chapterNav.clientHeight / 2;
+  } else {
+    revealLink(active, chapterNav);
+  }
 
-  const sidebar = document.querySelector(".guide-sidebar");
-  revealLink(sidebar.querySelector("[aria-current]"), sidebar, sidebar.querySelector(".guide-tools").offsetHeight + 6);
+  const related = page?.blocks.find(block => block.related);
+  const appendix = related ? "#sec-" + related.section : "";
+  document.getElementById("guideReferences").innerHTML = `
+    <a href="../spec/index.html?v=dev${appendix}">${t("查阅语言规范", "Language specification")}${icon("arrow")}</a>
+    ${page || chapter.id === "ai-tools" ? `<a href="../lin-spec/index.html">Lin Spec ${icon("arrow")}</a>` : ""}
+    <a href="../index.html#playground">Playground ${icon("arrow")}</a>`;
   const first = chapter === chapters[0];
   const sectionLinks = sections.map(section =>
     `<a href="#${chapter.id}/${section.id}">${inline(section.h)}</a>`
@@ -373,7 +425,12 @@ function renderChapter(chapter) {
 
   const linSources = new Map();
   content.innerHTML = `
-    <p id="${chapter.id}" class="eyebrow">${t(`第 ${chapter.num} 章`, `Chapter ${chapter.num}`)}${first ? " · " + escapeHtml(title) : ""}</p>
+    ${page ? `<nav class="reading-path" id="${path}" aria-label="${t("当前位置", "Breadcrumbs")}">
+      <a href="#getting-started">${t("使用手册", "Handbook")}</a>${icon("next")}
+      <a href="#${chapter.id}">Lin Spec</a>${icon("next")}
+      <span>${page.id === "start" ? t("入门", "Start")
+        : page.id === "modes" ? t("验证模式", "Modes") : page.id.toUpperCase()}</span>
+    </nav>` : `<p id="${chapter.id}" class="eyebrow">${t(`第 ${chapter.num} 章`, `Chapter ${chapter.num}`)}${first ? " · " + escapeHtml(title) : ""}</p>`}
     <h1>${first ? t("Lin 使用手册", "Lin User Guide") : escapeHtml(title)}</h1>
     <p class="chapter-lead">${inline(lead)}</p>
     ${first ? quickLinks() : ""}
@@ -390,7 +447,7 @@ function renderChapter(chapter) {
           return renderBlock(block, blockId, `${chapter.id}/${section.id}`);
         }).join("")}
       </section>`).join("")}
-    ${pager(chapters.indexOf(chapter))}`;
+    ${pager(chapter, page)}`;
   headings = Array.from(content.querySelectorAll("h2"));
 
   for (const card of content.querySelectorAll(".code-card[data-lang='lin']")) {
@@ -597,16 +654,18 @@ function navigate() {
   closeSymbolPopover();
   const [chapterId, sectionId, option] = location.hash.slice(1).split("/");
   const chapter = chapters.find(c => c.id === chapterId) ?? chapters[0];
-  if (current !== chapter) renderChapter(chapter);
+  const pages = chapter[lang].sections;
+  const page = chapter.paged ? pages.find(s => s.id === sectionId) ?? pages[0] : null;
+  if (current !== chapter || page !== currentPage) renderChapter(chapter, page);
   const target = sectionId && document.getElementById(`${chapter.id}/${sectionId}`);
   const row = target && option ? document.getElementById(`${target.id}/${option}`) : null;
   // On a chapter change the browser resolves :target before the table exists.
   content.querySelector(".command-options [data-active]")?.removeAttribute("data-active");
-  if (row) {
+  if (row && !page) {
     row.closest("details").open = true;
     row.setAttribute("data-active", "");
   }
-  if (target) (row || target).scrollIntoView({ behavior: "instant" });
+  if (target && (row || !page)) (row || target).scrollIntoView({ behavior: "instant" });
   else window.scrollTo({ top: 0, behavior: "instant" });
   markSection();
 }
@@ -647,7 +706,7 @@ for (const dialog of [chapterDrawer, search]) {
 function buildIndex() {
   const plain = document.createElement("template");
   function sectionText(section) {
-    const text = [];
+    const text = [section.lead || ""];
     for (const b of section.blocks) {
       if (b.code) text.push(b.title, b.src);
       else if (!b.related) {

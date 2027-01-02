@@ -1,13 +1,6 @@
 // Hybrid autocomplete for Lin textarea editors: instant lexical fallback + async WASM-LSP semantic completion.
-import { apiSymbols, escapeHtml } from "./site.js";
+import { apiSymbols, escapeHtml, linWordHints } from "./site.js";
 import { getLspUri, lspComplete, offsetToLineCol } from "./lin-lsp-client.js";
-
-const KEYWORDS = [
-  "pub", "internal", "import", "fun", "def", "struct", "enum", "trait", "type", "const",
-  "let", "var", "if", "else", "for", "in", "match", "select", "return", "break", "continue",
-  "defer", "try", "box", "spawn", "unsafe", "fixed", "panic", "recover", "where", "self",
-  "Self", "dyn", "asm", "as", "is", "true", "false"
-];
 
 const BUILTIN_ATTRS = [
   "@When", "@file:When", "@Suppress", "@file:Suppress", "@BuildParam", "@NoGc", "@file:NoGc",
@@ -116,7 +109,7 @@ function scanBuffer(src) {
       continue;
     }
 
-    const tyM = tr.match(/^(?:pub\s+|internal\s+)?(struct|enum|trait|type)\s+([A-Za-z_]\w*)/);
+    const tyM = tr.match(/^(?:pub\s+|internal\s+)?(struct|enum|trait|alias)\s+([A-Za-z_]\w*)/);
     if (tyM) {
       localDecls.set(tyM[2], { label: tyM[2], kind: tyM[1], detail: "local" });
       continue;
@@ -391,7 +384,7 @@ function getCompletions(src, cursorPos, manual) {
   }
 
   // 4d. Lin keywords
-  for (const kw of KEYWORDS) {
+  for (const kw of linWordHints) {
     const sc = scoreMatch(kw, prefix);
     if (sc > 0) addItem({ label: kw, kind: "kw", detail: "keyword", score: sc + 10 });
   }
@@ -426,12 +419,14 @@ function getCaretCoords(ta, pos) {
     document.body.append(mirrorDiv);
   }
   const style = getComputedStyle(ta);
-  mirrorDiv.style.font = style.font;
-  mirrorDiv.style.fontVariantLigatures = style.fontVariantLigatures;
-  mirrorDiv.style.letterSpacing = style.letterSpacing;
-  mirrorDiv.style.padding = style.padding;
-  mirrorDiv.style.tabSize = style.tabSize;
-  mirrorDiv.style.boxSizing = style.boxSizing;
+  // The computed font shorthand can be empty (e.g. with ligatures disabled).
+  // Match the editor's metrics even when its content is scrolled or wraps.
+  for (const key of [
+    "fontFamily", "fontSize", "fontWeight", "fontStyle", "fontStretch", "fontVariantLigatures",
+    "fontKerning", "lineHeight", "letterSpacing", "wordSpacing", "whiteSpace", "overflowWrap",
+    "wordBreak", "textRendering", "padding", "tabSize", "boxSizing"
+  ]) mirrorDiv.style[key] = style[key];
+  mirrorDiv.style.width = ta.clientWidth + "px";
 
   mirrorDiv.textContent = ta.value.slice(0, pos);
   const marker = document.createElement("span");

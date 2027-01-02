@@ -17,7 +17,7 @@ lin check --error-format json`),
       ["`LEX` · `SYN`", ["字面量、分隔符、换行和括号配对。", "Literals, separators, line breaks and matching delimiters."]],
       ["`SEM` · `WARN`", ["名称、可见性、类型推导、模式覆盖和未使用的值。", "Names, visibility, type inference, pattern coverage and unused values."]],
       ["`PKG`", ["清单、依赖别名、目标选择和锁文件。", "Manifests, aliases, selected targets and lockfiles."]],
-      ["`LINT` · `AUD` · `SPEC`", ["分别查看静态检查、能力审计或契约验证的输出。", "Read the lint, audit or contract verification report respectively."]]),
+      ["`LINT` · `AUD` · `SPEC`", ["分别查看静态检查、能力审计或规约验证的输出。", "Read the lint, audit or specification verification report respectively."]]),
     p('例子中若 `match` 缺少一个变体，先读 `SEM076` 列出的未覆盖模式。增加具体分支能让未来的新变体再次触发提醒。完整分类见<a href="../spec/index.html?v=dev#sec-appendix-b">诊断附录</a>。',
       'For an incomplete `match`, read the uncovered patterns reported by `SEM076`. Adding explicit arms keeps future variants visible to the checker. See the <a href="../spec/index.html?v=dev#sec-appendix-b">diagnostic index</a>.'),
     related("enums", "8-3")),
@@ -71,8 +71,8 @@ fail_on = "error"`),
     example("bash", "CLI", `lin inspect --format json > baseline.json
 lin semver-check --baseline baseline.json
 lin semver-check --rev HEAD --format json`),
-    p("独立比较相同目标、依赖与功能集合下的公开接口，重点审查删除、改名及签名变化。生成的快照格式仍属实验性。调用约定之外的行为变化需要测试或契约覆盖。",
-      "Compare the public surface under matching targets, dependencies and features. Review removals, renames and signature changes. The snapshot format is experimental. Tests or contracts are needed to catch changes in behavior."),
+    p("独立比较相同目标、依赖与功能集合下的公开接口，重点审查删除、改名及签名变化。生成的快照格式仍属实验性。调用约定之外的行为变化需要测试或规约覆盖。",
+      "Compare the public surface under matching targets, dependencies and features. Review removals, renames and signature changes. The snapshot format is experimental. Tests or specifications are needed to catch changes in behavior."),
     table([["报告中的符号", "Symbols"], ["可能破坏兼容性的变化", "Breaking changes"]],
       [["结构体", "Structs"],
         ["`SV001` 删除或收窄可见性，`SV002` 泛型参数数量变化。字段被移除或隐藏（`SV003`）、改类型（`SV004`）、改为只读（`SV005`），或新增必填字段（`SV006`）。",
@@ -154,7 +154,7 @@ pub fun Main() -> I64 {
     }
     var count = 0
     for fn in snap.functions {
-        if let .Some(_) = fn.GetAttr("Route") {
+        if fn.GetAttr("Route") is .Some(_) {
             count += 1
         }
     }
@@ -177,8 +177,8 @@ lin lint --locked --include-tests --deny-warnings
 lin audit --locked --fail-on error
 lin test --locked
 lin test --locked --doc`),
-    p('跨目标项目可为不同 `--target` 和 `--features` 建立独立任务。按团队约定加入<a href="#testing-diagnostics/coverage">覆盖率门槛</a>或<a href="#ai-tools/verify">可选契约验证</a>，保留失败时的诊断与种子。',
-      'Use separate jobs for different `--target` and `--features` selections. Add a <a href="#testing-diagnostics/coverage">coverage threshold</a> or <a href="#ai-tools/verify">optional contract checks</a> as agreed by the team. Preserve failure diagnostics and seeds.'))
+    p('跨目标项目可为不同 `--target` 和 `--features` 建立独立任务。按团队约定加入<a href="#testing-diagnostics/coverage">覆盖率门槛</a>或<a href="#ai-tools/verify">可选规约验证</a>，保留失败时的诊断与种子。',
+      'Use separate jobs for different `--target` and `--features` selections. Add a <a href="#testing-diagnostics/coverage">coverage threshold</a> or <a href="#ai-tools/verify">optional specification checks</a> as agreed by the team. Preserve failure diagnostics and seeds.'))
 );
 
 export const snapshots = topic("snapshots", "文本快照与回归测试", "Snapshots and regression tests",
@@ -278,19 +278,21 @@ export const agentFlow = topic("workflow", "给助手设置检查顺序", "Give 
     [["选目标", "Target"], "`lin_targets`", ["目标是否支持所需运行时", "Runtime capabilities on the target"]],
     [["检验实现", "Validate"], "`lin_check` · `lin_test` · `lin_audit`", ["首条错误、失败用例和调用路径", "First diagnostic, failing case and call path"]],
     [["预览修复", "Preview"], "`lin_fix`", ["先传 `dry_run: true`，审阅变更", "Start with `dry_run: true` and inspect changes"]],
-    [["可选契约", "Optional spec"], "`lin_spec_verify`", ["锁是否匹配、失败输入和种子", "Lock status, failing input and seed"]]),
+    [["可选规约", "Optional spec"], "`lin_spec_verify`", ["锁是否匹配、失败输入和种子", "Lock status, failing input and seed"]]),
+  p('给 `lin_spec_verify` 传 `level`（`l1`、`l2` 或 `l3`）选择检查范围。L3 可指定 `solver`。<a href="#lin-spec/ci">查看请求示例</a>。要导出 Lean 4 工程，在本地执行 <a href="#lin-spec/l4">`lin spec export`</a>。',
+    'Use `level` (`l1`, `l2` or `l3`) on `lin_spec_verify` to select checks. L3 also accepts `solver`. See the <a href="#lin-spec/ci">request example</a>. Run <a href="#lin-spec/l4">`lin spec export`</a> locally for a Lean 4 project.'),
   p("在可信项目里运行测试、生成器或自动修复。若没有 `.lins`，仍可使用其余工具完成常规开发。把验证结果与实际差异一起审阅。",
     "Run tests, generators and automated edits in trusted projects. All other tools work without `.lins` files. Review validation results alongside the actual diff."));
 
-export const specControls = topic("controls", "控制契约验证与重放", "Control contract verification and replay",
-  p("契约先于实现时，用 `--spec-only` 检查契约自身。实现就绪后用普通 `check` 比较签名并检查静态策略，再用 `verify` 运行示例、性质和状态机检查。",
-    "Use `--spec-only` to check the contract before an implementation exists. With code in place, use ordinary `check` for signatures and static policies, then `verify` for examples, properties and state machines."),
+export const specControls = topic("controls", "控制规约验证与重放", "Control specification verification and replay",
+  p("规约先于实现时，用 `--spec-only` 检查规约自身。实现就绪后用普通 `check` 比较签名并检查静态策略，再用 `verify` 运行示例、性质和状态机检查。",
+    "Use `--spec-only` to check the specification before an implementation exists. With code in place, use ordinary `check` for signatures and static policies, then `verify` for examples, properties and state machines."),
   example("bash", "CLI", `lin spec check --spec-only
 lin spec check --format json
 lin spec verify --seed 42 --timeout 10000 --format json
 lin spec verify --seed 42 --keep-gen ../check.gen.lin`),
-  p("超时单位是毫秒。用同一种子、工具链和输入重放。`--keep-gen` 用于查看生成的验证程序，应将它放在源码目录外。锁文件只能揭示与审查基线的差异，修改契约及锁文件的权限仍由版本库管理。",
-    "Timeouts are in milliseconds. Replay with the same seed, toolchain and inputs. Keep the generated verifier outside source directories when using `--keep-gen`. The lock detects differences from the reviewed baseline. The repository controls permission to change the contract and its lock."),
+  p("超时单位是毫秒。用同一种子、工具链和输入重放。`--keep-gen` 用于查看生成的验证程序，应将它放在源码目录外。锁文件只能揭示与审查基线的差异，修改规约及锁文件的权限仍由版本库管理。",
+    "Timeouts are in milliseconds. Replay with the same seed, toolchain and inputs. Keep the generated verifier outside source directories when using `--keep-gen`. The lock detects differences from the reviewed baseline. The repository controls permission to change the specification and its lock."),
   example("toml", "lin.toml", `[spec]
 entry = "specs"
 timeout_ms = 5000
@@ -298,6 +300,6 @@ min_cases = 500
 
 [spec.policies]
 pure = ["unsafe", "alloc", "blocking", "fs", "net", "process"]`),
-  p("默认可以把 `.lins` 放在源码旁，也可集中到 `entry` 指定的目录。`min_cases` 为生成测试设置有效用例数，和显式示例分开统计。`[spec.policies]` 让多份契约能用 `policy { forbid pure }` 引用同一组限制。完整的样例和状态机规则见附录 C。",
-    "Place `.lins` files alongside source files or in the designated `entry` directory. `min_cases` sets the valid case count for generated tests, counted separately from explicit examples. With `[spec.policies]`, multiple contracts can reuse the same restrictions via `policy { forbid pure }`. Appendix C covers examples and state machines."),
+  p("默认可以把 `.lins` 放在源码旁，也可集中到 `entry` 指定的目录。`min_cases` 为生成测试设置有效用例数，和显式示例分开统计。`[spec.policies]` 让多份规约能用 `policy { forbid pure }` 引用同一组限制。完整的样例和状态机规则见附录 C。",
+    "Place `.lins` files alongside source files or in the designated `entry` directory. `min_cases` sets the valid case count for generated tests, counted separately from explicit examples. With `[spec.policies]`, multiple specifications can reuse the same restrictions via `policy { forbid pure }`. Appendix C covers examples and state machines."),
   related("ex-contract", "appendix-c"));

@@ -1,5 +1,6 @@
 import { installers, repo } from "../site.js";
 import { contract, original, corrected, compareProgress, verifyCommand, failed } from "../contract-example.js";
+import { linSpec } from "./lin-spec.js";
 import * as language from "./language.js";
 import { libraries, tasks, coordination, globals, http } from "./libraries.js";
 import { projects } from "./projects.js";
@@ -65,8 +66,8 @@ const tryLin = topic("what-is-lin", "在浏览器里试一试", "Try Lin in your
 }`),
   p('第一次运行输出 `Total: 24`。`let` 绑定一个值，`${...}` 把表达式的结果放入字符串。想边学边写，可以从<a href="../tour/index.html#hello">互动教程第一课</a>开始。要创建项目、运行测试或访问本地文件，请先安装工具链。',
     'The first run prints `Total: 24`. `let` binds a value, and `${...}` inserts an expression’s result into the string. Continue with <a href="../tour/index.html#hello">the first Tour lesson</a> for guided practice. Install the toolchain to create a project, run tests or work with local files.'),
-  p('已有项目时，可直接查看<a href="#projects">依赖配置</a>、<a href="#targets">构建目标</a>或<a href="#ai-tools/mcp">接入 AI 助手</a>。`lin mcp` 可以独立查询和检查项目，团队还可选用<a href="#ai-tools/contract">契约验证</a>。',
-    'Already working on a project? Jump to <a href="#projects">dependencies</a>, <a href="#targets">build targets</a> or <a href="#ai-tools/mcp">connecting an AI assistant</a>. `lin mcp` can inspect and check projects on its own. Teams can also opt into <a href="#ai-tools/contract">contract verification</a>.'));
+  p('已有项目时，可直接查看<a href="#projects">依赖配置</a>、<a href="#targets">构建目标</a>或<a href="#ai-tools/mcp">接入 AI 助手</a>。`lin mcp` 可以独立查询和检查项目，团队还可选用<a href="#lin-spec/start">规约验证</a>。',
+    'Already working on a project? Jump to <a href="#projects">dependencies</a>, <a href="#targets">build targets</a> or <a href="#ai-tools/mcp">connecting an AI assistant</a>. `lin mcp` can inspect and check projects on its own. Teams can also opt into <a href="#lin-spec/start">specification checks</a>.'));
 
 const firstProject = topic("hello-world", "创建、运行和测试第一个项目", "Create, run and test your first project",
   p("在终端创建应用。`lin init` 写入包清单 `lin.toml`、入口文件 `src/main.lin` 和对应的测试 `src/main_test.lin`。",
@@ -373,7 +374,7 @@ export const chapters = [
           h: "Null Safety with ?T",
           blocks: [
             { p: "<code>?T</code> abbreviates <code>Option[T]</code>. Write <code>.Some(value)</code> when a value is present and <code>.None</code> when absent. Reading an optional field through <code>?.</code> flattens the two optional layers. <code>??</code> evaluates the fallback only when the left side is absent." },
-            { code: "lin", title: "nullable.lin", src: "struct Profile { pub nickname: ?String }\n\nfun Greet(p: ?^Profile) -> String {\n\t// `?.` safely accesses a field only if present\n\t// `??` provides a default value when the left side is .None\n\tlet name = p?.nickname ?? \"Guest\"\n\t\"Hello, ${name}!\"\n}\n\nfun IfLetDemo(opt: ?I64) {\n\t// Unwrap safely with `if let`\n\tif let .Some(v) = opt {\n\t\tPrintln(\"got number: ${v}\")\n\t} else {\n\t\tPrintln(\"nothing here\")\n\t}\n}\n\npub fun Main() -> I64 {\n\tPrintln(Greet(.None))\n\tPrintln(Greet(.Some(box Profile{ nickname: .Some(\"Lin\") })))\n\tIfLetDemo(.Some(7))\n\t0\n}" },
+            { code: "lin", title: "nullable.lin", src: "struct Profile { pub nickname: ?String }\n\nfun Greet(p: ?^Profile) -> String {\n\t// `?.` safely accesses a field only if present\n\t// `??` provides a default value when the left side is .None\n\tlet name = p?.nickname ?? \"Guest\"\n\t\"Hello, ${name}!\"\n}\n\nfun IfLetDemo(opt: ?I64) {\n\t// Unwrap safely with `if … is …`\n\tif opt is .Some(v) {\n\t\tPrintln(\"got number: ${v}\")\n\t} else {\n\t\tPrintln(\"nothing here\")\n\t}\n}\n\npub fun Main() -> I64 {\n\tPrintln(Greet(.None))\n\tPrintln(Greet(.Some(box Profile{ nickname: .Some(\"Lin\") })))\n\tIfLetDemo(.Some(7))\n\t0\n}" },
             related("option", "4-7")
           ]
         },
@@ -435,7 +436,7 @@ export const chapters = [
           h: "空值安全（?T）",
           blocks: [
             { p: "<code>?T</code> 是 <code>Option[T]</code> 的简写。用 <code>.Some(value)</code> 表示有值，<code>.None</code> 表示缺失。读取可选对象的可选字段时，<code>?.</code> 会合并两层可选性。用 <code>??</code> 提供缺省值，只有左侧缺失才会计算右侧。" },
-            { code: "lin", title: "nullable.lin", src: "struct Profile { pub nickname: ?String }\n\nfun Greet(p: ?^Profile) -> String {\n\t// `?.` 在非空时安全访问字段\n\t// `??` 在左侧为 .None 时提供默认值\n\tlet name = p?.nickname ?? \"游客\"\n\t\"你好，${name}！\"\n}\n\nfun IfLetDemo(opt: ?I64) {\n\t// 用 `if let` 安全解包\n\tif let .Some(v) = opt {\n\t\tPrintln(\"拿到数值: ${v}\")\n\t} else {\n\t\tPrintln(\"值为空\")\n\t}\n}\n\npub fun Main() -> I64 {\n\tPrintln(Greet(.None))\n\tPrintln(Greet(.Some(box Profile{ nickname: .Some(\"Lin\") })))\n\tIfLetDemo(.Some(7))\n\t0\n}" },
+            { code: "lin", title: "nullable.lin", src: "struct Profile { pub nickname: ?String }\n\nfun Greet(p: ?^Profile) -> String {\n\t// `?.` 在非空时安全访问字段\n\t// `??` 在左侧为 .None 时提供默认值\n\tlet name = p?.nickname ?? \"游客\"\n\t\"你好，${name}！\"\n}\n\nfun IfLetDemo(opt: ?I64) {\n\t// 用 `if … is …` 安全解包\n\tif opt is .Some(v) {\n\t\tPrintln(\"拿到数值: ${v}\")\n\t} else {\n\t\tPrintln(\"值为空\")\n\t}\n}\n\npub fun Main() -> I64 {\n\tPrintln(Greet(.None))\n\tPrintln(Greet(.Some(box Profile{ nickname: .Some(\"Lin\") })))\n\tIfLetDemo(.Some(7))\n\t0\n}" },
             related("option", "4-7")
           ]
         },
@@ -550,7 +551,7 @@ export const chapters = [
           h: "Lightweight Tasks (spawn) & Channels (<-)",
           blocks: [
             { p: "<code>spawn</code> returns a <code>Task[T]</code>. Wait for it with <code>Join</code>. Here a worker reads three integers from one channel and sends their squares on another. The results buffer holds all three values, so joining before reading works. With a smaller buffer, receive the results first to avoid a deadlock." },
-            { code: "lin", title: "worker_pool.lin", src: "pub fun Main() -> I64 {\n\tlet jobs: Channel[I64] = Channel.New(4)     // buffered channel (capacity 4)\n\tlet results: Channel[I64] = Channel.New(4)\n\n\t// Spawn a worker coroutine\n\tlet worker = spawn {\n\t\tfor _ in 0..3 {\n\t\t\tif let .Some(n) = <-jobs {\n\t\t\t\t_ = results <- (n * n)\n\t\t\t}\n\t\t}\n\t}\n\n\t// Send 3 jobs\n\t_ = jobs <- 2\n\t_ = jobs <- 5\n\t_ = jobs <- 9\n\tworker.Join()\n\n\t// Collect 3 results\n\tfor _ in 0..3 {\n\t\tif let .Some(v) = <-results {\n\t\t\tPrintln(\"square = ${v}\")\n\t\t}\n\t}\n\t0\n}" },
+            { code: "lin", title: "worker_pool.lin", src: "pub fun Main() -> I64 {\n\tlet jobs: Channel[I64] = Channel.New(4)     // buffered channel (capacity 4)\n\tlet results: Channel[I64] = Channel.New(4)\n\n\t// Spawn a worker coroutine\n\tlet worker = spawn {\n\t\tfor _ in 0..3 {\n\t\t\tif (<-jobs) is .Some(n) {\n\t\t\t\t_ = results <- (n * n)\n\t\t\t}\n\t\t}\n\t}\n\n\t// Send 3 jobs\n\t_ = jobs <- 2\n\t_ = jobs <- 5\n\t_ = jobs <- 9\n\tworker.Join()\n\n\t// Collect 3 results\n\tfor _ in 0..3 {\n\t\tif (<-results) is .Some(v) {\n\t\t\tPrintln(\"square = ${v}\")\n\t\t}\n\t}\n\t0\n}" },
             { callout: "tip", html: "<code>ch &lt;- value</code> sends and returns <code>Unit ! ChanSendError</code>. No other task closes these channels, so the example discards the send result with <code>_ =</code>. A receive <code>&lt;-ch</code> returns <code>?T</code>. After closure, buffered values are delivered before <code>.None</code>. Use <code>TrySend</code> and <code>TryRecv</code> for nonblocking operations." },
             related("when-target", "9-2")
           ]
@@ -573,7 +574,7 @@ export const chapters = [
           h: "Non-Blocking Networking, TLS 1.3 & HTTPS",
           blocks: [
             { p: "<code>std.net</code> integrates with Lin's runtime poller, so writing straightforward synchronous-looking code inside <code>spawn { ... }</code> automatically yields while waiting on sockets. On top of <code>std.net</code>, <code>std.crypto</code> and <code>std.tls</code> provide a zero-dependency TLS 1.3 client &amp; server, and <code>std.http</code> provides HTTP/1.1 + native HTTPS client/server, a pooled Keep-Alive <code>Client</code>, WHATWG SSE streaming (<code>OpenSse</code> / <code>BeginSse</code>), and <code>ResponseWriter.Hijack</code> protocol upgrades:" },
-            { code: "lin", title: "tcp_echo.lin", src: "import std.io\nimport std.net\n\npub fun Main() -> I64 {\n\tlet addr = net.SocketAddr.Parse(\"127.0.0.1:8080\") ?? net.SocketAddr.New(net.IpAddr.LocalhostV4(), 8080u16)\n\tvar listener = match net.TcpListener.Listen(addr) {\n\t\t.Ok(l) => l\n\t\t.Err(e) => { Println(\"listen failed: ${e}\"); return 1 }\n\t}\n\tdefer { listener.Close() }\n\tPrintln(\"Echo server listening on 127.0.0.1:8080\")\n\tfor {\n\t\tif let .Ok(conn) = listener.Accept() {\n\t\t\t_ = spawn {\n\t\t\t\tvar c = conn\n\t\t\t\tdefer { c.Close() }\n\t\t\t\tlet buf: List[U8] = []\n\t\t\t\tif let .Ok(n) = c.Read(buf, 4096) {\n\t\t\t\t\tif n > 0 {\n\t\t\t\t\t\t_ = io.WriteAll(var c, buf[0..n])\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\t0\n}" }
+            { code: "lin", title: "tcp_echo.lin", src: "import std.io\nimport std.net\n\npub fun Main() -> I64 {\n\tlet addr = net.SocketAddr.Parse(\"127.0.0.1:8080\") ?? net.SocketAddr.New(net.IpAddr.LocalhostV4(), 8080u16)\n\tvar listener = match net.TcpListener.Listen(addr) {\n\t\t.Ok(l) => l\n\t\t.Err(e) => { Println(\"listen failed: ${e}\"); return 1 }\n\t}\n\tdefer { listener.Close() }\n\tPrintln(\"Echo server listening on 127.0.0.1:8080\")\n\tfor {\n\t\tif listener.Accept() is .Ok(conn) {\n\t\t\t_ = spawn {\n\t\t\t\tvar c = conn\n\t\t\t\tdefer { c.Close() }\n\t\t\t\tlet buf: List[U8] = []\n\t\t\t\tif c.Read(buf, 4096) is .Ok(n) {\n\t\t\t\t\tif n > 0 {\n\t\t\t\t\t\t_ = io.WriteAll(var c, buf[0..n])\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\t0\n}" }
           ]
         },
         http.en
@@ -589,7 +590,7 @@ export const chapters = [
           h: "轻量协程（spawn）与通道（Channel / <-）",
           blocks: [
             { p: "<code>spawn</code> 返回一个 <code>Task[T]</code>，可通过 <code>Join</code> 等待结果。这个例子向工作任务发送三个整数，再从第二个通道接收平方值。结果通道可以缓存所有三个值，因此这里可以先 <code>Join</code>。若减少容量，应先接收结果，避免两个任务相互等待。" },
-            { code: "lin", title: "worker_pool.lin", src: "pub fun Main() -> I64 {\n\tlet jobs: Channel[I64] = Channel.New(4)     // 容量为 4 的带缓冲通道\n\tlet results: Channel[I64] = Channel.New(4)\n\n\t// 启动后台工作协程\n\tlet worker = spawn {\n\t\tfor _ in 0..3 {\n\t\t\tif let .Some(n) = <-jobs {\n\t\t\t\t_ = results <- (n * n)\n\t\t\t}\n\t\t}\n\t}\n\n\t// 发送 3 个任务\n\t_ = jobs <- 2\n\t_ = jobs <- 5\n\t_ = jobs <- 9\n\tworker.Join()\n\n\t// 收集 3 个结果\n\tfor _ in 0..3 {\n\t\tif let .Some(v) = <-results {\n\t\t\tPrintln(\"平方结果 = ${v}\")\n\t\t}\n\t}\n\t0\n}" },
+            { code: "lin", title: "worker_pool.lin", src: "pub fun Main() -> I64 {\n\tlet jobs: Channel[I64] = Channel.New(4)     // 容量为 4 的带缓冲通道\n\tlet results: Channel[I64] = Channel.New(4)\n\n\t// 启动后台工作协程\n\tlet worker = spawn {\n\t\tfor _ in 0..3 {\n\t\t\tif (<-jobs) is .Some(n) {\n\t\t\t\t_ = results <- (n * n)\n\t\t\t}\n\t\t}\n\t}\n\n\t// 发送 3 个任务\n\t_ = jobs <- 2\n\t_ = jobs <- 5\n\t_ = jobs <- 9\n\tworker.Join()\n\n\t// 收集 3 个结果\n\tfor _ in 0..3 {\n\t\tif (<-results) is .Some(v) {\n\t\t\tPrintln(\"平方结果 = ${v}\")\n\t\t}\n\t}\n\t0\n}" },
             { callout: "tip", html: "<code>ch &lt;- value</code> 发送并返回 <code>Unit ! ChanSendError</code>。例子中没有其他任务关闭通道，因此用 <code>_ =</code> 显式丢弃发送结果。接收 <code>&lt;-ch</code> 返回 <code>?T</code>。关闭后仍可读出缓冲消息，耗尽后得到 <code>.None</code>。非阻塞收发用 <code>TrySend</code> 和 <code>TryRecv</code>。" },
             related("when-target", "9-2")
           ]
@@ -612,7 +613,7 @@ export const chapters = [
           h: "基于 std.net / std.tls / std.http 的非阻塞网络编程",
           blocks: [
             { p: "<code>std.net</code> 已接入运行时事件轮询器。你在 <code>spawn { ... }</code> 里按直观的同步方式读写 Socket，底层会在等待网络 I/O 时自动让出调度；在此之上，<code>std.crypto</code> 与 <code>std.tls</code> 提供零外部依赖的 TLS 1.3 客户端与服务端，<code>std.http</code> 提供 HTTP/1.1 与原生 HTTPS 客户端/服务端、Keep-Alive 连接池 <code>Client</code>、SSE 流式读写（<code>OpenSse</code> / <code>BeginSse</code>）及 <code>ResponseWriter.Hijack</code> 协议升级：" },
-            { code: "lin", title: "tcp_echo.lin", src: "import std.io\nimport std.net\n\npub fun Main() -> I64 {\n\tlet addr = net.SocketAddr.Parse(\"127.0.0.1:8080\") ?? net.SocketAddr.New(net.IpAddr.LocalhostV4(), 8080u16)\n\tvar listener = match net.TcpListener.Listen(addr) {\n\t\t.Ok(l) => l\n\t\t.Err(e) => { Println(\"监听端口失败: ${e}\"); return 1 }\n\t}\n\tdefer { listener.Close() }\n\tPrintln(\"Echo 服务已启动: 127.0.0.1:8080\")\n\tfor {\n\t\tif let .Ok(conn) = listener.Accept() {\n\t\t\t_ = spawn {\n\t\t\t\tvar c = conn\n\t\t\t\tdefer { c.Close() }\n\t\t\t\tlet buf: List[U8] = []\n\t\t\t\tif let .Ok(n) = c.Read(buf, 4096) {\n\t\t\t\t\tif n > 0 {\n\t\t\t\t\t\t_ = io.WriteAll(var c, buf[0..n])\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\t0\n}" }
+            { code: "lin", title: "tcp_echo.lin", src: "import std.io\nimport std.net\n\npub fun Main() -> I64 {\n\tlet addr = net.SocketAddr.Parse(\"127.0.0.1:8080\") ?? net.SocketAddr.New(net.IpAddr.LocalhostV4(), 8080u16)\n\tvar listener = match net.TcpListener.Listen(addr) {\n\t\t.Ok(l) => l\n\t\t.Err(e) => { Println(\"监听端口失败: ${e}\"); return 1 }\n\t}\n\tdefer { listener.Close() }\n\tPrintln(\"Echo 服务已启动: 127.0.0.1:8080\")\n\tfor {\n\t\tif listener.Accept() is .Ok(conn) {\n\t\t\t_ = spawn {\n\t\t\t\tvar c = conn\n\t\t\t\tdefer { c.Close() }\n\t\t\t\tlet buf: List[U8] = []\n\t\t\t\tif c.Read(buf, 4096) is .Ok(n) {\n\t\t\t\t\tif n > 0 {\n\t\t\t\t\t\t_ = io.WriteAll(var c, buf[0..n])\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\t0\n}" }
           ]
         },
         http.zh
@@ -623,7 +624,7 @@ export const chapters = [
     id: "unsafe-ffi-nogc",
     en: {
       title: "Memory, FFI and bare metal",
-      lead: "Drop down to raw pointers, interoperate with C libraries (shared or static), target 29 platforms with @When, and write allocation-free @NoGc, UEFI, or bare-metal code.",
+      lead: "Use raw pointers, call shared or static C libraries, select platform-specific code with @When and work with @NoGc, UEFI and bare-metal targets.",
       sections: [
         pointers.en,
         ffi.en,
@@ -660,7 +661,7 @@ export const chapters = [
     },
     zh: {
       title: "内存、FFI 与裸机",
-      lead: "在需要极致性能或对接外部 C 库时，安全下探至裸指针、动态/静态 C FFI、全平台条件编译与 @NoGc / bare 裸机代码。",
+      lead: "使用裸指针，调用动态或静态 C 库，用 @When 选择平台代码，了解 @NoGc、UEFI 和裸机目标。",
       sections: [
         pointers.zh,
         ffi.zh,
@@ -787,7 +788,7 @@ export const chapters = [
           id: "fmt-doc-gen",
           h: "Formatter (fmt), Docs (doc) & Codegen (gen)",
           blocks: [
-            { code: "bash", title: "Formatting, documentation, AI tooling, and source generation", src: "# Format files or entire directories in place, or verify in CI with --check\nlin fmt -w src\nlin fmt --check .\n\n# Inspect all 29 targets & capabilities, or clean build/test cache\nlin targets\nlin clean\n\n# Generate searchable HTML, Markdown, or compact LLM reference docs\nlin doc src -o docs_out\nlin doc src --format md -o docs_md\nlin doc --format llms -o llms.txt\n\n# Machine-readable JSON envelopes & built-in MCP server for AI coding agents\nlin check --format json\nlin inspect --format json\nlin mcp\n\n# Preview or emit generated code for @serde.Serializable structs\nlin gen src -o preview.gen.lin" }
+            { code: "bash", title: "Formatting, documentation, AI tooling, and source generation", src: "# Format files or entire directories in place, or verify in CI with --check\nlin fmt -w src\nlin fmt --check .\n\n# Inspect all targets & capabilities, or clean build/test cache\nlin targets\nlin clean\n\n# Generate searchable HTML, Markdown, or compact LLM reference docs\nlin doc src -o docs_out\nlin doc src --format md -o docs_md\nlin doc --format llms -o llms.txt\n\n# Machine-readable JSON envelopes & built-in MCP server for AI coding agents\nlin check --format json\nlin inspect --format json\nlin mcp\n\n# Preview or emit generated code for @serde.Serializable structs\nlin gen src -o preview.gen.lin" }
           ]
         }
       ]
@@ -881,7 +882,7 @@ export const chapters = [
           id: "fmt-doc-gen",
           h: "格式化（fmt）、文档生成（doc）与代码生成（gen）",
           blocks: [
-            { code: "bash", title: "常用辅助与 AI 工具链命令", src: "# 格式化文件或整个目录（-w 原地覆写，--check 用于 CI 校验）\nlin fmt -w src\nlin fmt --check .\n\n# 查看全部 29 个编译目标与能力位，或清理构建/测试缓存\nlin targets\nlin clean\n\n# 生成三栏式离线 HTML、Markdown 或紧凑 LLM 参考文档\nlin doc src -o docs_out\nlin doc src --format md -o docs_md\nlin doc --format llms -o llms.txt\n\n# 统一机器可读 JSON 输出与内置 MCP 服务（供 AI 编码 Agent 调用）\nlin check --format json\nlin inspect --format json\nlin mcp\n\n# 为标注了 @serde.Serializable 的结构体生成序列化源码\nlin gen src -o preview.gen.lin" }
+            { code: "bash", title: "常用辅助与 AI 工具链命令", src: "# 格式化文件或整个目录（-w 原地覆写，--check 用于 CI 校验）\nlin fmt -w src\nlin fmt --check .\n\n# 查看全部编译目标与能力位，或清理构建/测试缓存\nlin targets\nlin clean\n\n# 生成三栏式离线 HTML、Markdown 或紧凑 LLM 参考文档\nlin doc src -o docs_out\nlin doc src --format md -o docs_md\nlin doc --format llms -o llms.txt\n\n# 统一机器可读 JSON 输出与内置 MCP 服务（供 AI 编码 Agent 调用）\nlin check --format json\nlin inspect --format json\nlin mcp\n\n# 为标注了 @serde.Serializable 的结构体生成序列化源码\nlin gen src -o preview.gen.lin" }
           ]
         }
       ]
@@ -910,7 +911,7 @@ export const chapters = [
           id: "test-tools",
           h: "Coverage, diagnostics and fuzzing",
           blocks: [
-            { p: "Use <code>t.Snapshot</code> for a saved text result and <code>t.ForAll</code> for a property that should hold across generated inputs. To specify behavior in a separate file, see <a href=\"#ai-tools/contract\">contracts</a>." },
+            { p: "Use <code>t.Snapshot</code> for a saved text result and <code>t.ForAll</code> for a property that should hold across generated inputs. To specify behavior in a separate file, see <a href=\"#lin-spec/start\">Lin Spec</a>." },
             { table: [
               ["Command", "What it checks"],
               ["<code>lin test --doc</code>", "Lin code blocks in doc comments"],
@@ -980,7 +981,7 @@ export const chapters = [
           id: "test-tools",
           h: "覆盖率、诊断与模糊测试",
           blocks: [
-            { p: "可以用 <code>t.Snapshot</code> 比对文本快照，用 <code>t.ForAll</code> 检查生成的输入是否满足同一条性质。需要单独描述行为时，可参考<a href=\"#ai-tools/contract\">契约验证</a>。" },
+            { p: "可以用 <code>t.Snapshot</code> 比对文本快照，用 <code>t.ForAll</code> 检查生成的输入是否满足同一条性质。需要单独描述行为时，可参考<a href=\"#lin-spec/start\">规约验证</a>。" },
             { table: [
               ["命令", "用途"],
               ["<code>lin test --doc</code>", "运行文档注释中的 Lin 代码块"],
@@ -1249,10 +1250,11 @@ export const chapters = [
       ]
     }
   },
+  linSpec,
   {
     id: "ai-tools",
     en: {
-      title: "AI tools and contracts",
+      title: "AI tools and MCP",
       lead: "Connect an assistant to Lin’s built-in MCP server, inspect project APIs and use a failing input to guide a fix.",
       sections: [
         {
@@ -1271,15 +1273,15 @@ export const chapters = [
           id: "contract",
           h: "Specify the bounds of a progress bar",
           blocks: [
-            { callout: "tip", html: "Contract verification is optional. You can use MCP to inspect APIs and run tests without a contract. Both <code>lin spec</code> and <code>lin_spec_verify</code> are experimental." },
+            { callout: "tip", html: "Lin Spec is optional. You can use MCP to inspect APIs and run tests without a specification. See <a href=\"#lin-spec/start\">Lin Spec</a> for the full workflow, including bounded verification and Lean 4 export." },
             { p: "A progress bar must stay between 0 and 100. Create a library, keep the generated files and add these two files in <code>src</code>." },
             { code: "bash", title: "Create the project", src: initProgress },
             { code: "lins", title: "src/progress.lins", src: contract },
             { p: "<code>policy</code> rules out unsafe operations, file access and networking. <code>domain</code> sets the range of generated inputs. <code>ensures</code> constrains the return value, and <code>examples</code> gives two exact input and output pairs." },
             { code: "lin", title: "src/progress.lin", src: original },
-            { p: "This first implementation handles only the upper bound. Check the signature and static policy, then record the reviewed contract in a lockfile." },
+            { p: "This first implementation handles only the upper bound. Check the signature and static policy, then record the reviewed specification in a lockfile." },
             { code: "bash", title: "Run in the progress directory", src: lockProgress },
-            { p: "<code>.lins.lock</code> records contract hashes. Editing a contract while keeping its lockfile triggers <code>SPEC008</code>. Review changes to both files together. Run only checks and verification in CI, and regenerate the lockfile when your team approves a change to the rules." },
+            { p: "<code>.lins.lock</code> records specification hashes. Editing a specification while keeping its lockfile triggers <code>SPEC008</code>. Review changes to both files together. Run only checks and verification in CI, and regenerate the lockfile when your team approves a change to the rules." },
             related("ex-contract", "appendix-c")
           ]
         },
@@ -1290,12 +1292,12 @@ export const chapters = [
             { code: "bash", title: "Reproduce with a fixed seed", src: verifyCommand },
             { p: "Both handwritten examples pass. A generated test supplies <code>-50</code> and gets <code>-50</code> back. That violates the lower bound, so verification fails with <code>SPEC007</code>. An assistant gets the same counterexample over MCP." },
             { code: "json", title: "lin_spec_verify · counterexample", src: failure },
-            { code: "text", title: "Ask your assistant for a fix", src: "Run lin_spec_verify on this package with seed 42.\nUse the counterexample to fix only src/progress.lin. Keep the contract and lockfile intact.\nVerify again with the same seed. Report the change and the example and generated test counts." },
+            { code: "text", title: "Ask your assistant for a fix", src: "Run lin_spec_verify on this package with seed 42.\nUse the counterexample to fix only src/progress.lin. Keep the specification and lockfile intact.\nVerify again with the same seed. Report the change and the example and generated test counts." },
             { p: "Check the lower bound first, save the file and rerun the same command." },
             { code: "lin", title: "src/progress.lin", src: corrected },
             { code: "bash", title: "Verify again", src: verifyCommand },
             { p: "This run reports <code>passed</code> and <code>lockedHashMatch</code> is <code>true</code>. Both examples and 500 generated tests pass. The result covers the inputs tested. Add further constraints or tests for other behavior you care about." },
-            { p: "Run the two functions below to compare their output in the browser. Run <code>lin spec verify</code> locally to check the full contract." },
+            { p: "Run the two functions below to compare their output in the browser. Run <code>lin spec verify</code> locally to check the full specification." },
             { code: "lin", title: "Compare both versions", src: compareProgress }
           ]
         },
@@ -1306,13 +1308,13 @@ export const chapters = [
           blocks: [
             { p: "<code>lin audit</code> independently checks unsafe operations, external symbols and capability boundaries. It also checks declarations such as <code>@audit.NoAlloc</code>, <code>@audit.NoBlocking</code> and <code>@audit.NoUnsafe</code>." },
             { code: "bash", title: "Check code, preview fixes and export the audit", src: "lin lint\nlin fix --diff\nlin audit --format json" },
-            { p: "An MCP assistant can call <code>lin_audit</code> and pass <code>dry_run: true</code> to <code>lin_fix</code> to preview fixes for supported diagnostics. Logic bugs like the missing lower bound need a change to the implementation guided by the contract." }
+            { p: "An MCP assistant can call <code>lin_audit</code> and pass <code>dry_run: true</code> to <code>lin_fix</code> to preview fixes for supported diagnostics. Logic bugs like the missing lower bound need a change to the implementation guided by the specification." }
           ]
         }
       ]
     },
     zh: {
-      title: "AI 协作与契约验证",
+      title: "AI 协作与 MCP",
       lead: "接入 Lin 内置的 MCP 服务，让助手从当前项目查接口、运行检查，并根据一条具体的失败输入修复代码。",
       sections: [
         {
@@ -1329,17 +1331,17 @@ export const chapters = [
         agentFlow.zh,
         {
           id: "contract",
-          h: "写一份进度条契约",
+          h: "写一份进度条规约",
           blocks: [
-            { callout: "tip", html: "契约验证是可选的。即使没有契约，AI 助手也可以通过 MCP 查阅接口、运行测试。<code>lin spec</code> 和 <code>lin_spec_verify</code> 仍处于实验阶段。" },
+            { callout: "tip", html: "Lin Spec 是可选的。即使没有规约，AI 助手也可以通过 MCP 查阅接口、运行测试。有界验证和 Lean 4 导出见 <a href=\"#lin-spec/start\">Lin Spec 程序规约</a>。" },
             { p: "进度条只能显示 0 到 100 之间的值。先创建示例库，保留生成的文件，在 <code>src</code> 里新增下列两个文件。" },
             { code: "bash", title: "新建项目", src: initProgress },
             { code: "lins", title: "src/progress.lins", src: contract },
             { p: "<code>policy</code> 禁用不安全操作、文件和网络访问。<code>domain</code> 指定生成输入的范围，<code>ensures</code> 约束返回值，<code>examples</code> 给出两组确定的输入和输出。" },
             { code: "lin", title: "src/progress.lin", src: original },
-            { p: "这版实现只处理了上限。先检查签名和静态策略，再把审查过的契约写入锁文件。" },
+            { p: "这版实现只处理了上限。先检查签名和静态策略，再把审查过的规约写入锁文件。" },
             { code: "bash", title: "在 progress 目录执行", src: lockProgress },
-            { p: "<code>.lins.lock</code> 记录契约的哈希。保留原锁文件时，修改契约会触发 <code>SPEC008</code>。将契约和锁文件一起纳入代码审查，CI 中只执行检查与验证。只有团队确认规则变化后才重新生成锁文件。" },
+            { p: "<code>.lins.lock</code> 记录规约的哈希。保留原锁文件时，修改规约会触发 <code>SPEC008</code>。将规约和锁文件一起纳入代码审查，CI 中只执行检查与验证。只有团队确认规则变化后才重新生成锁文件。" },
             related("ex-contract", "appendix-c")
           ]
         },
@@ -1350,12 +1352,12 @@ export const chapters = [
             { code: "bash", title: "用固定种子复现", src: verifyCommand },
             { p: "手写的两个样例都能通过。生成测试用 <code>-50</code> 调用函数，却得到了 <code>-50</code>。这违反了返回值非负的约束，验证以 <code>SPEC007</code> 失败。助手通过 MCP 也能拿到这条反例。" },
             { code: "json", title: "lin_spec_verify · counterexample", src: failure },
-            { code: "text", title: "让助手按原契约修复", src: "用 lin_spec_verify 验证当前包，seed 设为 42。\n根据反例只修改 src/progress.lin，保留契约和锁文件。\n使用同一种子复验，报告修改内容、样例数和生成测试数。" },
+            { code: "text", title: "让助手按原规约修复", src: "用 lin_spec_verify 验证当前包，seed 设为 42。\n根据反例只修改 src/progress.lin，保留规约和锁文件。\n使用同一种子复验，报告修改内容、样例数和生成测试数。" },
             { p: "在函数开头补上下限检查，保存后再次执行相同的验证命令。" },
             { code: "lin", title: "src/progress.lin", src: corrected },
             { code: "bash", title: "复验", src: verifyCommand },
-            { p: "本次复验结果为 <code>passed</code>，<code>lockedHashMatch</code> 为 <code>true</code>。两个样例和 500 次生成测试均通过。这个结果覆盖本次测试的输入，其他行为仍需通过补充契约或测试来约束。" },
-            { p: "下面可在浏览器里直接比较两版函数。要验证完整契约，请在本地运行 <code>lin spec verify</code>。" },
+            { p: "本次复验结果为 <code>passed</code>，<code>lockedHashMatch</code> 为 <code>true</code>。两个样例和 500 次生成测试均通过。这个结果覆盖本次测试的输入，其他行为仍需通过补充规约或测试来约束。" },
+            { p: "下面可在浏览器里直接比较两版函数。要验证完整规约，请在本地运行 <code>lin spec verify</code>。" },
             { code: "lin", title: "比较修复前后", src: compareProgress }
           ]
         },
@@ -1366,7 +1368,7 @@ export const chapters = [
           blocks: [
             { p: "<code>lin audit</code> 可以独立审查不安全操作、外部符号和能力边界，并检查 <code>@audit.NoAlloc</code>、<code>@audit.NoBlocking</code>、<code>@audit.NoUnsafe</code> 等声明。" },
             { code: "bash", title: "检查问题、预览修复、导出审计结果", src: "lin lint\nlin fix --diff\nlin audit --format json" },
-            { p: "MCP 助手可以调用 <code>lin_audit</code>，也可以给 <code>lin_fix</code> 传入 <code>dry_run: true</code> 预览可自动修复的诊断。进度条这类业务错误需要结合契约修改实现。" }
+            { p: "MCP 助手可以调用 <code>lin_audit</code>，也可以给 <code>lin_fix</code> 传入 <code>dry_run: true</code> 预览可自动修复的诊断。进度条这类业务错误需要结合规约修改实现。" }
           ]
         }
       ]

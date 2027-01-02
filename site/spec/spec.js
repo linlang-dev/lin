@@ -1,4 +1,4 @@
-import { mountSite, repo, icon, t, escapeHtml, highlightLin, highlightSpec } from "../site.js";
+import { mountSite, repo, icon, t, escapeHtml, highlightLin, highlightSpec, keywordSections } from "../site.js";
 import { revealLink, searchEntry, showResults, specHeadingId } from "../document-nav.js";
 
 const content = document.getElementById("specContent");
@@ -84,6 +84,12 @@ function latestVersionEntry() {
     || versions.find(v => !isDevVersion(v) && !v.prerelease)
     || versions[0];
 }
+
+// The handbook and Playground follow main. Release snapshots stay addressable via ?v=.
+function defaultVersionId() {
+  return versions.find(v => v.id === "dev")?.id ?? latestVersionEntry()?.id;
+}
+
 let lang = "zh";
 let effectiveLang = "zh";
 let headings = [];
@@ -123,7 +129,7 @@ function highlightEbnf(source) {
 function resolveHref(raw) {
   if (/^(https?:|mailto:|#)/i.test(raw)) return raw;
   if (/^[a-z0-9_.-]+\.md(?:#.*)?$/i.test(raw)) {
-    const defaultId = latestVersionEntry()?.id || "dev";
+    const defaultId = defaultVersionId();
     const vParam = currentVersion === defaultId ? "" : `&v=${encodeURIComponent(currentVersion)}`;
     if (raw === "spec.en.md") return `?lang=en${vParam}`;
     if (raw === "spec.md") return `?lang=zh${vParam}`;
@@ -234,8 +240,9 @@ function parseMarkdown(md) {
       else if (codeLang === "lins") body = highlightSpec(src);
       else if (codeLang === "ebnf") body = highlightEbnf(src);
       else body = escapeHtml(src);
-      const label = codeLang || "text";
-      out.push(`<div class="code-card">
+      const keywordList = codeLang === "text" && parsedHeadings.at(-1)?.id === "sec-2-4";
+      const label = keywordList ? t("关键字索引", "Keyword index") : codeLang || "text";
+      out.push(`<div class="code-card${keywordList ? " keyword-index" : ""}">
         <div class="code-header">
           <span>${escapeHtml(label)}</span>
           <button type="button" data-copy-target="${id}">${icon("copy")}${t("复制", "Copy")}</button>
@@ -264,7 +271,7 @@ function parseMarkdown(md) {
         const srcFile = effectiveLang === "zh" ? "docs/spec.md" : "docs/spec.en.md";
         const entry = versions.find(v => v.id === currentVersion);
         const latest = latestVersionEntry();
-        const alternate = currentVersion === latest?.id ? versions.find(v => v.id === "dev") : latest;
+        const alternate = currentVersion === "dev" ? latest : versions.find(v => v.id === "dev");
         const switchLabel = alternate?.id === "dev"
           ? t("查看主干规范", "View main branch")
           : t("查看稳定版", "View stable") + " " + (alternate?.label ?? "");
@@ -394,7 +401,7 @@ async function loadVersions() {
           }
         }
       } catch { /* keep default single dev version in local preview */ }
-      const defaultId = latestVersionEntry()?.id || "dev";
+      const defaultId = defaultVersionId();
       if (requestedVersion && versions.some(v => v.id === requestedVersion)) {
         currentVersion = requestedVersion;
       } else {
@@ -457,7 +464,7 @@ function syncVersionSelect() {
 function setVersion(versionId) {
   if (!versions.some(v => v.id === versionId) || versionId === currentVersion) return;
   currentVersion = versionId;
-  const defaultId = latestVersionEntry()?.id || "dev";
+  const defaultId = defaultVersionId();
   const url = new URL(location.href);
   if (versionId === defaultId) url.searchParams.delete("v");
   else url.searchParams.set("v", versionId);
@@ -489,6 +496,25 @@ async function loadSpec(language, versionId) {
 
 // Derive stable deep links from the symbols present in the selected edition.
 function indexSymbols() {
+  // Use the active edition's words. Older releases have a different reserved set.
+  const list = content.querySelector(".keyword-index code");
+  if (list) {
+    const words = list.textContent.trim().split(/\s+/);
+    list.replaceChildren();
+    for (const word of words) {
+      const id = "sec-" + keywordSections[word];
+      const target = document.getElementById(id);
+      const item = document.createElement(target ? "a" : "span");
+      item.textContent = word;
+      if (target) {
+        item.href = "#" + id;
+        item.title = target.textContent.replace(/#$/, "").trim();
+      }
+      if (list.childNodes.length) list.append(" ");
+      list.append(item);
+    }
+  }
+
   const addLink = (node, id, label) => {
     if (document.getElementById(id)) return;
     node.id = id;
@@ -537,7 +563,7 @@ function buildNav() {
     ["2", t("词法", "Tokens")], ["4", t("类型", "Types")],
     ["7", t("表达式", "Expressions")], ["11-2", t("注解", "Attributes")],
     ["appendix-a", "EBNF"], ["appendix-b", t("诊断码", "Diagnostics")],
-    ["appendix-c", t("可选契约", "Contracts")]
+    ["appendix-c", t("程序规约", "Lin Spec")]
   ].filter(([id]) => document.getElementById("sec-" + id));
   content.querySelector(".spec-meta")?.insertAdjacentHTML("afterend", `
     <nav class="guide-start" aria-label="${t("快速查阅", "Quick reference")}">
@@ -573,8 +599,10 @@ function renderSubToc(chapterId) {
   chaptersList.querySelector("[aria-current]")?.removeAttribute("aria-current");
   const active = chaptersList.querySelector(`a[href="#${CSS.escape(chapterId)}"]`);
   active?.setAttribute("aria-current", "true");
-  revealLink(active, chapterNav.closest(".guide-sidebar"), versionPicker.parentElement.offsetHeight + 6);
+  revealLink(active, chapterNav);
   toc.innerHTML = headings.find(h => h.id === chapterId)?.subs.join("") || "";
+  const guideLink = document.querySelector(".reading-links a");
+  guideLink.hash = chapterId === "sec-appendix-c" ? "lin-spec/start" : "";
 }
 
 function onScroll() {
@@ -621,6 +649,9 @@ function buildSearchIndex() {
           });
         }
       } else {
+        for (const link of el.querySelectorAll(".keyword-index code a")) {
+          entries.push({ href: link.hash, title: link.textContent, sub: link.title });
+        }
         for (const rule of el.querySelectorAll(".tok-ebnf-lhs[data-symbol]")) {
           entries.push({ href: "#" + rule.id, title: rule.dataset.symbol, sub: section.title });
         }

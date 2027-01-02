@@ -1,10 +1,10 @@
 # The Lin Programming Language Specification
 
-> **Status**: Draft for the Lin `0.22` series · **Authoritative text**: [spec.md](spec.md) (Chinese) · **English mirror**: this document
+> **Status**: Draft for the Lin `0.23` series · **Authoritative text**: [spec.md](spec.md) (Chinese) · **English mirror**: this document
 >
 > **Related**: [Design Decisions & Rationale](decisions.md) · [Compiler Architecture](architecture.md) · [Roadmap](roadmap.md)
 
-This specification defines tokens, grammar, static semantics and execution for Lin source files. Sections 2–8 cover tokens through control flow. Sections 9–12 define concurrency, low-level operations, compile-time configuration and runtime boundaries. Appendix A collects the grammar, Appendix B indexes diagnostics, and Appendix C separately describes optional `.lins` contracts. An ordinary Lin program requires no contract files.
+This specification defines tokens, grammar, static semantics and execution for Lin source files. Sections 2–8 cover tokens through control flow. Sections 9–12 define concurrency, low-level operations, compile-time configuration and runtime boundaries. Appendix A collects the grammar, Appendix B indexes diagnostics, and Appendix C defines program specifications and verification in Lin Spec. Ordinary Lin programs require no `.lins` files.
 
 ---
 
@@ -88,7 +88,7 @@ Non-ASCII code points follow **Unicode UAX #31** (`XID_Start` and `XID_Continue`
 
 ### 2.4 Keywords
 
-**Reserved keywords (32)** cannot be used as ordinary, unescaped identifiers. Use an escaped identifier as described in `2.3` when a name collides with a keyword. The restrictions on `self`, `Self` and `_` still apply.
+**Hard keywords (32)** are recognized by the lexer and cannot serve as unescaped identifiers. `is` introduces a pattern test. `as` introduces a cast or an import alias. Escape a field or variable with the same spelling as described in §2.3, for example `` `is` `` or `` `as` ``. `self` cannot be escaped.
 
 ```text
 as        asm       box       break     const     continue  def
@@ -98,8 +98,7 @@ pub       recover   return    select    self      spawn     struct
 trait     try       unsafe    var
 ```
 
-
-**Boolean literal tokens (2)**: `true`, `false`.
+**Boolean literals** `true` and `false` produce boolean tokens and are excluded from the hard keyword count. Identifiers with these names also require escaping.
 
 **Contextual keywords** (lexed as `ident`, recognized only in specific syntactic positions):
 
@@ -109,6 +108,7 @@ trait     try       unsafe    var
 | `where` | Generic constraint clause on `trait`, `def`, `fun` (forbidden on `struct` / `enum`) |
 | `dyn` | Trait object type `dyn Trait` |
 | `file` | File-level attribute prefix `@file:Attr` |
+| `out` | Output operand before an identifier in inline assembly, as in `asm(out x)` |
 | `_` | Discard statement `_ = expr`, default `select` arm, wildcard pattern, ignored sequence rest `..._`, inferred `Array[T, _]` length |
 
 > `Self` is a reserved type name (lexed as `ident`, referring to the enclosing `trait`/`def` receiver type; declaring `struct`/`enum`/`trait`/`alias` or a generic type parameter named `Self` is forbidden and reports `SEM060`). `null`, `nil`, and `none` are **not** keywords; they are ordinary identifiers.
@@ -941,7 +941,7 @@ fun Mode() -> String { "parallel" }
 fun Mode() -> String { "serial" }
 ```
 
-#### Boundary & Anti-Misuse Principles for `@When(!BuildTarget.IS_BARE)`
+#### 11.3.1 Scope of `@When(!BuildTarget.IS_BARE)`
 
 `bare` mode (`BuildTarget.IS_BARE == true` or `@file:Bare`) directly rejects `import std.*` at the compiler gate with `SEM065` (use `core.*` instead), so `std/` itself requires **no** `!BuildTarget.IS_BARE` boilerplate. `@When(!BuildTarget.IS_BARE)` is only for dual-mode (`bare` + managed) third-party libraries, `core/`, `runtime/`, or dual-mode tests whose **sole** runtime requirement is the GC heap itself (with no filesystem, network, process, or thread dependency).
 
@@ -982,7 +982,7 @@ Code generation runs as standalone pure-Lin subprocesses registered under `[[gen
 | `@Test`, `@Bench`, `@Fuzz` | Marked test, benchmark and fuzz entry points | Mode-specific discovery and execution. An ordinary program does not run the test driver |
 | `lin lint` | Suspicious expressions, branches, unhandled results and redundant constructs | Produces `LINT` diagnostics in Appendix B.4 |
 | `core.audit` | Unsafe boundaries and reachable allocations and blocking calls | Checked by `lin audit` without changing function types |
-| `.lins` | Module declarations, call policies and sampled behavior | Optional `lin spec` commands, see Appendix C |
+| `.lins` | Module declarations, call policies and behavioral specifications | Optional `lin spec` commands, see Appendix C |
 
 `@audit.NoUnsafe` checks the current function’s use of `unsafe` and `@Extern` by default. `transitive: true` extends the check to callees outside `core` and `std`. `@audit.Trust` identifies an explicitly trusted boundary. An empty `reason` produces `AUD005`. The justification should be independently reviewable.
 
@@ -1342,7 +1342,7 @@ All compiler diagnostics use pure English messages with layered diagnostic codes
 | `BE009` | Unsupported native target or missing emitter/linker |
 | `BE010` | Hot-update (`--hot-update`) patch ABI mismatch (baseline type layout, function signature, or global changed) |
 
-### Appendix B.4 Static analysis, audits and contracts
+### Appendix B.4 Static analysis, audits and specifications
 
 These diagnostics come from the respective tools. In `lin lint`, `correctness` covers `LINT001`, `LINT002` and `LINT007`, `style` covers `LINT009` and `LINT010`, and the remaining rules belong to `suspicious`. A `lin audit` report may include a shortest offending call path. Appendix C describes `lin spec` statuses.
 
@@ -1363,26 +1363,28 @@ These diagnostics come from the respective tools. In `lin lint`, `correctness` c
 | `AUD003` | Unsafe operation or external call within `@audit.NoUnsafe` scope |
 | `AUD004` | Dependency or external symbol policy violated under `[audit]` |
 | `AUD005` | Missing or empty `reason` on `@audit.Trust` |
-| `SPEC001` | Contract syntax, module path, duplicate declaration, predicate or consistency error |
+| `SPEC001` | Specification syntax, module path, duplicate declaration, predicate or consistency error |
 | `SPEC002` | Required declaration missing in the implementation |
 | `SPEC003` | Visibility, signature, field, variant or declaration mismatch |
 | `SPEC004` | Implementation violates a capability, call or import policy |
 | `SPEC005` | Explicit example has an invalid input, panic, output mismatch or failed assertion |
 | `SPEC006` | Inconclusive verification, for example too few valid samples or an unreached state |
 | `SPEC007` | Generated verification failed, including a property counterexample, state-machine failure or verifier execution error |
-| `SPEC008` | Contract lock write or parse failure, changed file set or digest mismatch |
+| `SPEC008` | Specification lock write or parse failure, changed file set or digest mismatch |
+| `SPEC009` | L3 found a counterexample or could not complete a required proof. Check the witness, modeling limits and unfolding bound. |
+| `SPEC010` | L4 could not export an implementation, helper or specification to Lean 4. |
 
 ---
 
-## Appendix C. Optional `.lins` contracts (experimental)
+## Appendix C. Program specifications and verification (Lin Spec, optional and experimental)
 
-`lin spec` is a separate verification command in the toolchain. A `.lins` file leaves the types, visibility and calling semantics of ordinary `.lin` declarations unchanged. Projects without contracts can build, run tests and use LSP and MCP normally. This appendix describes the experimental syntax and the scope of verification.
+Lin Spec is the built-in program specification and verification tool, invoked with `lin spec`. A `.lins` file leaves the types, visibility and calling semantics of ordinary `.lin` declarations unchanged. Projects without specifications can build, run tests and use LSP and MCP normally. This appendix describes the experimental syntax and the scope of verification.
 
 ### Appendix C.1 Discovery and module selection
 
 - Start each file with `spec module .` or `spec module path.to.module`. A sidecar in a source directory belongs to that directory’s module. Its explicit path must agree. Single-file mode without a manifest requires `spec module .`.
-- Within a package the tool scans the source entry and a separate contracts directory. `[spec].entry` defaults to `specs`. In the separate tree, module paths are relative to the package source entry, with `.` selecting the directory mapping. Do not prepend the package name.
-- Contracts for one module are merged before checking. Declarations include imports, structs, enums, traits, `helper fun`, and function or method signatures, along with `policy`, `invariant`, `gen` and `machine`. Duplicate contracts for a target and conflicting policies produce `SPEC001`.
+- Within a package the tool scans the source entry and a separate specification directory. `[spec].entry` defaults to `specs`. In the separate tree, module paths are relative to the package source entry, with `.` selecting the directory mapping. Do not prepend the package name.
+- Specifications for one module are merged before checking. Declarations include imports, structs, enums, traits, `helper fun`, and function or method signatures, along with `policy`, `invariant`, `gen` and `machine`. Duplicate specifications for a target and conflicting policies produce `SPEC001`.
 
 ### Appendix C.2 Static checking and policies
 
@@ -1433,7 +1435,7 @@ pub fun Percent(x: I64) -> I64 {
 - In `domain`, use `x in a..b`, `x in a..=b` or `x in [a, b]` for a generated range or a list of candidates. `requires` gives input preconditions. `ensures(y)` names the result `y` and constrains the state after the call. Explicit examples violating a precondition fail verification instead of being filtered out.
 - An `examples` item can take the form `(args) => expected`, `(args) => expected where predicate` or `(args) => is pattern [where predicate]` (with `where` optional, replacing the legacy `=> let` form). Method examples can call a prepared receiver and inspect the modified `self`. Prepared values can be used for independent cases.
 - Predicate expressions support bounded quantifiers and implication: `forall(lo..hi, i => pred)`, `forall(lo..=hi, i => pred)`, `forall(xs, x => pred)`, `forall(xs, (i, x) => pred)`, `exists(...)` and `implies(a, b)`.
-- Top-level `helper fun Name[T](params) -> Ret { ... }` defines a contract-local pure helper reusable inside `.lins` predicates and examples; it forbids `pub`/`internal`, is excluded from signature alignment against the implementation, and emits zero bytes into production artifacts.
+- Top-level `helper fun Name[T](params) -> Ret { ... }` defines a specification-local pure helper reusable inside `.lins` predicates and examples; it forbids `pub`/`internal`, is excluded from signature alignment against the implementation, and emits zero bytes into production artifacts.
 - `old(expr)` is confined to `ensures` and needs a snapshot-safe expression. Prefer scalar projections such as `old(self.balance)` for comparisons across a call. A pointer, managed reference or dynamic object cannot itself serve as a snapshot.
 - `invariant Wallet { self.balance >= 0 }` constrains valid states of a type. `gen Order(seed) => ...` supplies a generator expression for a user type. A generic function can list verification instances with `instantiate [I64], [String]`.
 
@@ -1462,25 +1464,52 @@ An optional `verify { explore: bounded; maxDepth: 8; deadlockFree: true }` block
 
 ### Appendix C.5 Verification, replay and locking
 
-Run these commands in the `Percent` example package. Use `lock` only for the initial baseline or after reviewing a contract change.
+Run these commands in the `Percent` example package. Use `lock` only for the initial baseline or after reviewing a specification change.
 
 ```bash
 lin spec check --spec-only
 lin spec check
 lin spec lock
 lin spec verify --seed 42 --format json
-lin spec export --backend lean4 --out .lin/spec-export/lean4
 ```
 
-- `lin spec lock` writes `.lins.lock` at the package root. It records the set of contract files, per-file SHA-256 digests and a normalized configuration digest. Checking and verification compare an existing lock. File additions, removals, edits and configuration changes can produce `SPEC008`. Review both contracts and locks in version control. The lock itself does not prevent a writer from replacing it.
-- After static checks, `verify` by default runs L2 examples, generated tests and machine checks. `--seed` selects the generator seed, `--timeout` gives a timeout in milliseconds and `--keep-gen` retains the generated verifier source. `min_cases` requires valid cases. Filtering can leave fewer valid cases than total generated inputs.
-- `--level l1|l2|l3` overrides the default verification level: `l1` runs static and policy checks only; `l2` skips L3; `l3` attempts `mode: auto` proofs on unannotated functions with `requires`/`ensures` (explicit `verify { mode: test }` stays on L2).
+- `lin spec lock` writes `.lins.lock` at the package root. It records the set of specification files, per-file SHA-256 digests and a normalized configuration digest. Checking and verification compare an existing lock. File additions, removals, edits and configuration changes can produce `SPEC008`. Review both specifications and locks in version control. The lock itself does not prevent a writer from replacing it.
+- Unless proof is explicitly enabled, `verify` follows static checks with L2 examples, generated tests and machine checks. `--seed` selects the generator seed, `--timeout` gives a timeout in milliseconds and `--keep-gen` retains the generated verifier source. `min_cases` requires valid cases. Filtering can leave fewer valid cases than total generated inputs.
 - `--format json` reports top-level `status`, `lockedHashMatch` and individual `results`. With seed 42 this example runs 3 examples and 500 valid generated inputs. Entries can include `code`, `seed`, `validCases`, `totalGenerated` and `counterexample`. Both failure and an inconclusive result return exit status 1.
 - A passing run covers only the checks and inputs exercised. A constant result of 42 satisfies the range predicate but fails the examples. Preserving every in-range input requires stating that property explicitly and selecting an appropriate verification method.
 
-### Appendix C.6 Optional L3 bounded model checking (BMC) and L4 Lean 4 export
+### Appendix C.6 Verification levels and results
 
-- **L3 is strictly opt-in**: functions without a `verify` block or with `verify { mode: test }` never invoke the SMT solver by default. `verify { mode: auto; unwind: 16 }` attempts a `Typed IR -> SMT` bounded proof on the pure-value subset and falls back to L2 on unsupported constructs or `unknown`. `verify { mode: prove; unwind: 16 }` never downgrades silently; counterexamples, exceeded unwind bounds or unsupported constructs report `SPEC009`.
-- **Pure-value subset and boundaries**: L3 and L4 support all fixed-width integer types (`I8`–`I128`, `U8`–`U128`, `ISize`, `USize` at the target 32/64-bit pointer width), `Bool`, `enum`s, pure-value `struct`s, and fixed arrays (L3). They explicitly do **not** support floating-point (`F16`/`F32`/`F64`), strings/regex, GC collections, raw pointers, or concurrency/I/O (route those contracts to L1/L2). The built-in SMT solver targets lightweight `QF_BV` and bounded `unwind`; use `--solver z3|cvc5` for heavy 64/128-bit non-constant mul/div or deep unrolls, and L4 `export --backend lean4` for unbounded induction or algebraic proofs.
-- **Solver selection**: the built-in zero-dependency pure-Lin SMT solver (`QF_BV`/`QF_ABV` simplification, Ackermannization, bit-blasting and CDCL) is the default. Switch to an external SMT-LIB2 solver with `[spec] solver = "builtin" | "z3" | "cvc5"` in `lin.toml` or CLI `--solver builtin|z3|cvc5` (`[spec].solver` is an environment setting and is excluded from `.lins.lock`).
-- **L4 on-demand export**: `lin spec export --backend lean4 [--out <dir>]` exports pure-value contracts, monomorphized `Typed IR` functions, `helper fun`s, pure-value type `invariant`s, and referenced `enum`/`struct` definitions to a self-contained Lean 4 module (`<Module>.lean`, emitting `set_option autoImplicit false` and mapping `I128`/`U128` to core `BitVec 128`) alongside `lakefile.lean` and `lean-toolchain`, emitting `theorem <Fn>_spec` skeletons with `sorry`. Unsupported features such as GC allocations, extern calls, raw pointers, or floating-point operations report `SPEC010`. Exported entries report `level: "L4", status: "exported"` in JSON output.
+`lin spec verify` starts with L1. With no explicit level or function verification mode, behavioral checks use L2. L3 is opt-in per function. L4 has a separate export command.
+
+| Selection | Scope |
+| --- | --- |
+| `check` or `verify --level l1` | Declarations, signatures, policies and any existing specification lock. `check --spec-only` can check a specification before an implementation exists. |
+| `verify --level l2` | Explicit examples, generated tests and machines. Skips L3 even for a function with `mode: prove`. |
+| `verify --level l3` | A function with `requires` or `ensures` but no `verify` block uses `auto`. An explicit mode takes precedence. |
+| `export --backend lean4` | Generate a separate Lean 4 project as described in Appendix C.7. `--level` does not accept `l4`. |
+
+A function specification may contain `verify { mode: auto; unwind: 16 }`. The positive integer `unwind` defaults to 16 and limits expansion of constructs such as loops and bounded quantifiers. `test` uses L2. Both `auto` and `prove` attempt L3. For unsupported constructs, insufficient unfolding or an `unknown` response, `auto` can fall back to L2. `prove` requires a proof and cannot silently downgrade. A counterexample fails verification. If the input invariants and preconditions are found to be unsatisfiable together, the result is `SPEC006` with `inconclusive` status.
+
+L3 performs bounded model checking on the typed intermediate representation of the implementation. `domain` selects generated L2 inputs and **does not restrict L3 inputs**. L3 assumes the input types, input invariants and `requires` clauses, then checks postconditions, invariants and safety obligations on modeled paths. For example, `domain { x in [0, 1, 254] }` for a `U8` parameter with no precondition still allows L3 to find a counterexample at `x = 255`. Operations such as division by zero can also fail a check.
+
+- The pure value subset includes `Bool`, fixed-width integers `I8` through `I128` and `U8` through `U128`, `ISize`, `USize`, enums, value structs and some fixed-array operations. Integers follow Lin's width and wrapping rules. Pointer-sized integers use the selected target's 32- or 64-bit width. Floating point, strings, GC collections, raw pointers, concurrency and I/O are outside this subset.
+- `--solver builtin|z3|cvc5` overrides `[spec].solver`. The built-in bit-vector solver is the default. `z3` and `cvc5` require the corresponding executable. Solver selection is excluded from the specification lock. Record the target, solver and unfolding bound when comparing results.
+- Once L3 reports success, failure or an inconclusive result, the corresponding L2 generated property test is skipped. Explicit examples and machines may still produce separate L2 entries. Check the actual `level` and `status` of each entry in `results`. The requested level and top-level `status` alone do not establish the scope of a proof.
+
+| Entry status | Meaning |
+| --- | --- |
+| `tested` | Checks passed on the executed inputs. Other inputs remain unchecked. |
+| `proved` | L1 static checks succeeded, or L3 ruled out violating executions within the selected target, model and unfolding bounds. |
+| `failed` | A check failed. `code` gives the reason and `counterexample` supplies a witness when available. `SPEC009` can also mean that a required proof could not be completed. |
+| `inconclusive` | There were too few valid samples, insufficient state coverage, unsatisfiable assumptions or other barriers to a conclusion. |
+| `exported` | Lean 4 definitions and proof obligations were generated. Check proofs separately. |
+
+### Appendix C.7 Lean 4 export
+
+`lin spec export --backend lean4 --out .lin/spec-export/lean4` uses the selected target's types and monomorphized implementation to generate module `.lean` files, `lakefile.lean` and `lean-toolchain`. Omitting `--out` uses the directory shown here. For each supported function the exporter emits a definition and a theorem skeleton named `<Fn>_spec`.
+
+- Export supports pure integer and Boolean operations, translatable enums, structs, `helper fun` declarations and type invariants. `I128` and `U128` use `BitVec 128` with signed operations determined by the source type. L3 and L4 support different subsets.
+- Preconditions scope the implementation and postcondition obligations. The proposition includes applicable safety conditions such as nonzero divisors. Input and result type invariants also participate, including values carried by supported `Option` and `Result` variants.
+- Unsupported implementations, helpers or predicates produce `SPEC010`. Any failed entry makes the export command exit with a nonzero status. A directory containing partial output does not imply that every item was exported.
+- `level: "L4", status: "exported"` records a successful export. The generated `by sorry` is a placeholder that Lean can accept with a warning. Review the statement and implementation, supply the proof, run `lake build` in the export directory and inspect dependencies with `#print axioms <Fn>_spec`. A dependency on `sorryAx` indicates an unfinished proof.

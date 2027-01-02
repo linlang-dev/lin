@@ -1,10 +1,10 @@
-import { mountSite, release, repo, installers, installCommandsFor, loadReleaseChannels, setupInstaller, t, icon, escapeHtml, highlightLin } from "./site.js";
+import { mountSite, release, repo, installers, installCommandsFor, loadReleaseChannels, setupInstaller, t, icon, highlightLin } from "./site.js";
 import { attachLinAutocomplete } from "./lin-autocomplete.js";
 import { attachCtrlInspect } from "./lin-inspector.js";
 import { attachLspDiagnostics, formatTextareaWithLsp } from "./lin-lsp-client.js";
 import { renderProjects } from "./showcase/showcase.js";
-import { setupContractDemo } from "./contract-demo.js";
-import { compareProgress } from "./contract-example.js";
+import { setupAiDemo } from "./lin-spec/demo.js";
+import { examples, variant } from "./examples.js";
 
 function setupDownloads() {
   const installerCtrl = setupInstaller(document.getElementById("shell"), document.getElementById("installCmd"));
@@ -28,6 +28,9 @@ function setupDownloads() {
   ];
 
   function renderDownloadTarget(ver, isPre) {
+    document.getElementById("releaseName").textContent = ver;
+    document.getElementById("releaseStable").hidden = isPre;
+    document.getElementById("releasePre").hidden = !isPre;
     const files = `${repo}/releases/download/${ver}`;
     const binary = suffix => `${files}/lin-${ver}-${suffix}`;
     document.getElementById("releaseNotes").href = `${repo}/releases/tag/${ver}`;
@@ -46,170 +49,37 @@ function setupDownloads() {
     installerCtrl.setCommands(isPre ? installCommandsFor(ver) : installers);
   }
 
-  function applyStableBadge(ver) {
-    document.getElementById("release").href = `${repo}/releases/tag/${ver}`;
-    document.getElementById("releaseName").textContent = `Lin ${ver}`;
+  const picker = document.getElementById("heroChannel");
+  function applyStable(ver) {
+    document.getElementById("stableVersion").textContent = "Lin " + ver;
+    renderDownloadTarget(ver, false);
   }
 
-  applyStableBadge(release);
-  renderDownloadTarget(release, false);
-
+  applyStable(release);
   loadReleaseChannels().then(info => {
-    const stableVer = info.stable || release;
-    const preVer = info.prerelease;
-    applyStableBadge(stableVer);
-    renderDownloadTarget(stableVer, false);
-
-    if (!preVer || preVer === stableVer) return;
-    document.getElementById("release").hidden = true;
-    document.getElementById("heroChannel").hidden = false;
-    channelBar.hidden = false;
-    for (const el of document.querySelectorAll('[data-channel-ver="stable"]')) el.textContent = stableVer;
-    for (const el of document.querySelectorAll('[data-channel-ver="prerelease"]')) el.textContent = preVer;
-
-    const buttons = [...document.querySelectorAll("#heroChannel [data-channel], #releaseChannel [data-channel]")];
+    const stable = info.stable || release;
+    const prerelease = info.prerelease;
+    applyStable(stable);
+    if (!prerelease || prerelease === stable) return;
+    picker.hidden = channelBar.hidden = false;
+    for (const el of document.querySelectorAll("[data-channel-ver]")) {
+      el.textContent = el.dataset.channelVer === "prerelease" ? prerelease : stable;
+    }
+    const buttons = [...document.querySelectorAll("[data-channel]")];
     for (const btn of buttons) {
       btn.addEventListener("click", () => {
-        const channel = btn.dataset.channel;
-        const isPre = channel === "prerelease";
-        for (const b of buttons) b.setAttribute("aria-pressed", String(b.dataset.channel === channel));
-        renderDownloadTarget(isPre ? preVer : stableVer, isPre);
+        const isPre = btn.dataset.channel === "prerelease";
+        for (const b of buttons) b.setAttribute("aria-pressed", b.dataset.channel === btn.dataset.channel);
+        renderDownloadTarget(isPre ? prerelease : stable, isPre);
+        if (picker.contains(btn)) {
+          picker.open = false;
+          picker.querySelector("summary").focus();
+        }
       });
     }
   });
 }
 
-const progressExample = {
-  name: ["进度条边界", "Progress bounds"],
-  guide: "ai-tools/verify",
-  topic: ["根据反例修复", "Fixing a counterexample"],
-  code: compareProgress
-};
-
-const examples = [
-  {
-    name: ["Hello, Lin!", "Hello, Lin!"],
-    guide: "getting-started/hello-world",
-    topic: ["第一个 Lin 程序", "Your first Lin program"],
-    code: `pub fun Main() -> I64 {
-    let name = "Lin"
-    Println("Hello, \${name}!")
-    0
-}`
-  },
-  progressExample,
-  {
-    name: ["结构体与函数", "Structs & functions"],
-    guide: "types-errors/structs-methods",
-    topic: ["结构体与方法", "Structs and methods"],
-    code: `struct User {
-    pub name: String
-    pub score: I64 = 100
-}
-
-fun Greet(u: User) -> String {
-    "Hello, \${u.name}! score = \${u.score}"
-}
-
-pub fun Main() -> I64 {
-    let u = User{ name: "Lin" }
-    Println(Greet(u))
-    0
-}`
-  },
-  {
-    name: ["枚举与匹配", "Enum & match"],
-    guide: "types-errors/enums-match",
-    topic: ["枚举与模式匹配", "Enums and pattern matching"],
-    code: `enum Shape {
-    Square(I64)
-    Rect(I64, I64)
-}
-
-fun Area(s: Shape) -> I64 {
-    match s {
-        .Square(a) => a * a
-        .Rect(w, h) => w * h
-    }
-}
-
-pub fun Main() -> I64 {
-    let a = Area(.Square(5))
-    let b = Area(.Rect(6, 7))
-    Println("Total area: \${a + b}")
-    0
-}`
-  },
-  {
-    name: ["集合与 JSON", "Lists, maps & JSON"],
-    guide: "language-basics/collections",
-    topic: ["列表与映射", "Lists and maps"],
-    code: `import std.strings
-import std.json
-import std.path
-
-pub fun Main() -> I64 {
-    let nums = [10, 20, 30, 40]
-    var sum = 0
-    for x in nums { sum += x }
-    let scores = ["lin": 100, "wasm": 99]
-    let score = scores.GetOr("lin", 0)
-    let words = "hello,lin,wasm".Split(",")
-    let joined = String.Join(words.AsSlice(), " | ").ToAsciiUpper()
-    let lang = match json.Parse("{\\"lang\\":\\"Lin\\"}") {
-        .Ok(jv) => jv.GetStr("lang") ?? "?"
-        .Err(e) => e.ToString()
-    }
-    let p = path.Path.New("src/app").Join("main.lin").ToString()
-    Println("sum=\${sum}, lin=\${score}")
-    Println("strings: \${joined}")
-    Println("json: \${lang} | path: \${p}")
-    0
-}`
-  },
-  {
-    name: ["递归与 box", "Recursion & box"],
-    guide: "types-errors/value-vs-box",
-    topic: ["值语义与堆分配", "Values and heap allocation"],
-    code: `struct Node {
-    pub val: I64
-    pub next: ?^Node
-}
-
-fun Fib(n: I64) -> I64 {
-    if n <= 1 { n } else { Fib(n - 1) + Fib(n - 2) }
-}
-
-pub fun Main() -> I64 {
-    let tail = box Node{ val: 20; next: .None }
-    let head = box Node{ val: 22; next: .Some(tail) }
-    let rest = if let .Some(n) = head.next { n.val } else { 0 }
-    Println("Fib(12) = \${Fib(12)}")
-    Println("Sum = \${head.val + rest}")
-    0
-}`
-  },
-  {
-    name: ["条件编译", "Conditional builds"],
-    guide: "unsafe-ffi-nogc/conditional-compile",
-    topic: ["条件编译与目标平台", "Conditional builds and targets"],
-    code: `@When(BuildTarget.OS == .Wasi)
-fun Platform() -> String { "wasm32-wasi" }
-
-@When(BuildTarget.OS != .Wasi)
-fun Platform() -> String { "other" }
-
-pub fun Main() -> I64 {
-    Println("Target: " + Platform())
-    0
-}`
-  }
-];
-
-const presetPicker = document.getElementById("pgPresetPicker");
-const presetBtn = document.getElementById("pgPresetBtn");
-const presetLabel = document.getElementById("pgPresetLabel");
-const presetMenu = document.getElementById("pgPresetMenu");
 const playgroundEl = document.querySelector(".playground");
 const panes = document.getElementById("pgPanes");
 const splitter = document.getElementById("pgSplitter");
@@ -280,10 +150,9 @@ function renderResult() {
   output.textContent = error ?? (phase === "ready"
     ? t("点击「运行」查看结果", "Select Run to see the output")
     : stdout || (phase === "done" ? t("（无输出）", "(no output)") : ""));
-  metrics.classList.toggle("shortcut", phase !== "done");
   metrics.textContent = phase === "done"
-    ? `exit ${exitCode} · ${t("编译", "compile")} ${compileMs} ms · ${t("运行", "run")} ${runMs} ms`
-    : (/Mac/.test(navigator.platform) ? "⌘" : "Ctrl") + " + Enter " + t("运行 · Ctrl+Space 补全 · Ctrl+点击查定义", "run · Ctrl+Space complete · Ctrl+Click inspect");
+    ? `${t("编译", "Compile")} ${compileMs} ms · ${t("运行", "run")} ${runMs} ms`
+    : "";
 }
 
 function finish(data) {
@@ -309,14 +178,17 @@ function execute() {
   renderResult();
   try {
     worker ??= new Worker(new URL("./playground-worker.js", import.meta.url));
-    worker.onmessage = ({ data }) => {
+    const current = worker;
+    current.onmessage = ({ data }) => {
+      if (worker !== current) return;
       if (data.error != null || data.phase === "done") finish(data);
       else {
         result = data;
         renderResult();
       }
     };
-    worker.onerror = event => {
+    current.onerror = event => {
+      if (worker !== current) return;
       worker.terminate();
       worker = null;
       finish({ phase: "loading", error: event.message });
@@ -327,132 +199,154 @@ function execute() {
   }
 }
 
-let customExample = null;
-let selectedPreset = 0;
-let focusedPreset = 0;
-
-function allExamples() {
-  return customExample ? [...examples, customExample] : examples;
-}
-
-function activeExample() {
-  return allExamples()[selectedPreset] || examples[0];
-}
-
-function renderPresetMenu() {
-  const list = allExamples();
-  presetLabel.textContent = t(...activeExample().name);
-  presetMenu.innerHTML = list.map((ex, i) => `
-    <button class="preset-option${i === focusedPreset ? " is-focused" : ""}" type="button" role="option" aria-selected="${i === selectedPreset}" data-idx="${i}">
-      <span>${escapeHtml(t(...ex.name))}</span>
-      <svg class="icon preset-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 13l4 4L19 7"/></svg>
-    </button>
-  `).join("");
-}
-
-function openPresetMenu() {
-  focusedPreset = selectedPreset;
-  renderPresetMenu();
-  presetMenu.hidden = false;
-  presetBtn.setAttribute("aria-expanded", "true");
-  presetMenu.querySelector(`[data-idx="${focusedPreset}"]`)?.scrollIntoView({ block: "nearest" });
-}
-
-function closePresetMenu() {
-  presetMenu.hidden = true;
-  presetBtn.setAttribute("aria-expanded", "false");
-}
-
-function selectPreset(idx) {
-  selectedPreset = idx;
-  closePresetMenu();
-  renderPresetMenu();
-  loadExample();
-}
-
-presetBtn.addEventListener("click", () => {
-  if (presetMenu.hidden) openPresetMenu();
-  else closePresetMenu();
-});
-
-presetMenu.addEventListener("click", event => {
-  const opt = event.target.closest(".preset-option");
-  if (!opt) return;
-  selectPreset(Number(opt.dataset.idx));
-  presetBtn.focus();
-});
-
-presetBtn.addEventListener("keydown", event => {
-  const count = allExamples().length;
-  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-    event.preventDefault();
-    if (presetMenu.hidden) {
-      openPresetMenu();
-    } else {
-      focusedPreset = (focusedPreset + (event.key === "ArrowDown" ? 1 : -1) + count) % count;
-      renderPresetMenu();
-    }
-  } else if (event.key === "Enter" || event.key === " ") {
-    if (!presetMenu.hidden) {
-      event.preventDefault();
-      selectPreset(focusedPreset);
-    }
-  } else if (event.key === "Escape" && !presetMenu.hidden) {
-    event.preventDefault();
-    closePresetMenu();
-  }
-});
-
-document.addEventListener("click", event => {
-  if (!presetMenu.hidden && !presetPicker.contains(event.target)) closePresetMenu();
-});
-
-function loadExample() {
-  if (busy) stop();
-  const example = activeExample();
-  editor.value = drafts.get(selectedPreset) ?? example.code;
-  editor.scrollTop = editor.scrollLeft = 0;
-  updateCode();
-  updateCursor();
-  lspDiag?.syncNow();
-  finish({ phase: "ready" });
-}
-
-function consumePlaygroundHandoff() {
-  let handoff = null;
+// Only bundled examples are allowed to run on first view. A shared URL,
+// a handbook handoff and any edits require an explicit Run action.
+function handoff() {
+  let saved;
   try {
     const raw = sessionStorage.getItem("lin-pg-handoff");
     if (raw) {
       sessionStorage.removeItem("lin-pg-handoff");
-      handoff = JSON.parse(raw);
+      saved = JSON.parse(raw);
     }
-  } catch { /* ignore */ }
-  const urlCode = new URL(location.href).searchParams.get("code");
-  if (!handoff && urlCode) {
-    handoff = { code: urlCode, title: "", guide: "getting-started/hello-world" };
-  }
-  if (!handoff || !handoff.code) return false;
-  const label = handoff.title ? handoff.title : t("手册示例", "Guide example");
-  customExample = {
-    name: [`手册 · ${label}`, `Guide · ${label}`],
-    guide: handoff.guide || "getting-started/hello-world",
-    topic: [handoff.title || "返回手册章节", handoff.title || "Back to Guide section"],
-    code: handoff.code
+  } catch { /* Storage can be disabled. */ }
+  const shared = new URL(location.href).searchParams.get("code");
+  if (!shared && typeof saved?.code !== "string") return null;
+  return {
+    id: shared ? "shared" : "guide", icon: "code", hint: "",
+    name: shared ? ["分享的代码", "Shared code"] : ["手册示例", "Handbook example"],
+    guide: shared ? "getting-started/hello-world" : saved.guide,
+    description: [
+      "可以在编辑器中修改代码，点击「运行」查看结果。",
+      "Edit the code and choose Run to see the output."
+    ],
+    code: shared || saved.code
   };
-  selectedPreset = examples.length;
-  return true;
 }
 
-document.getElementById("pgResetBtn").addEventListener("click", () => {
-  drafts.delete(selectedPreset);
-  loadExample();
-});
-function onEdit() {
-  drafts.set(selectedPreset, editor.value);
+const custom = handoff();
+const allExamples = custom ? [custom, ...examples] : examples;
+const requested = new URL(location.href).searchParams.get("example");
+let active = custom || examples.find(ex => ex.id === requested) || examples[0];
+const featured = examples.slice(0, 5);
+const list = document.getElementById("pgExamples");
+const select = document.getElementById("pgSelect");
+const filename = document.getElementById("pgFilename");
+let visible = false;
+
+function exampleRow(ex) {
+  const selected = ex === active;
+  // Descriptions and trial labels contain only curated markup from examples.js.
+  return `<div class="pg-chapter${selected ? " current" : ""}">
+    <button type="button" data-example="${ex.id}" aria-pressed="${selected}">
+      ${icon(ex.icon)}<span>${t(...ex.name)}</span><code>${ex.hint}</code>${icon("next")}
+    </button>
+    ${selected ? `<div class="pg-description">
+      <p>${t(...ex.description)}</p>
+      <div>
+        ${ex.change ? '<button type="button" id="pgTry" class="text-link"></button>' : ""}
+        <a class="text-link" href="guide/index.html#${encodeURI(ex.guide)}">${t("查阅手册", "Handbook")}${icon("arrow")}</a>
+      </div>
+    </div>` : ""}
+  </div>`;
+}
+
+function updateTrial() {
+  const button = document.getElementById("pgTry");
+  if (!button) return;
+  const original = editor.value === active.code;
+  button.hidden = !original && editor.value !== variant(active);
+  button.innerHTML = icon(original ? "edit" : "reset") + (original
+    ? t(...active.change.label) : t("还原并运行", "Restore and run"));
+}
+
+function renderExamples() {
+  filename.textContent = active.id + ".lin";
+  select.replaceChildren(...allExamples.map(ex => new Option(t(...ex.name), ex.id, false, ex === active)));
+  const extra = allExamples.filter(ex => !featured.includes(ex));
+  const rows = featured.includes(active) ? featured : [active, ...featured];
+  list.innerHTML = rows.map(exampleRow).join("") + `<details class="pg-more">
+    <summary>${icon("grid")}${t("更多示例", "More examples")}${icon("down")}</summary>
+    <div>${extra.map(ex => `<button type="button" data-example="${ex.id}" aria-pressed="${ex === active}">
+      ${icon(ex.icon)}${t(...ex.name)}${ex === active ? icon("check") : ""}
+    </button>`).join("")}</div>
+  </details>`;
+  updateTrial();
+}
+
+function loadExample() {
+  if (busy) stop();
+  editor.value = drafts.get(active) ?? active.code;
+  editor.scrollTop = editor.scrollLeft = 0;
+  editor.setSelectionRange(0, 0);
   updateCode();
   updateCursor();
-  if (!busy && result.phase !== "ready") finish({ phase: "ready" });
+  updateTrial();
+  lspDiag?.syncNow();
+  finish({ phase: "ready" });
 }
+
+function runExample() {
+  if (visible && active !== custom && result.phase === "ready" &&
+      (editor.value === active.code || editor.value === variant(active))) execute();
+}
+
+function selectExample(id) {
+  const example = allExamples.find(ex => ex.id === id);
+  if (!example) return;
+  if (active !== example) {
+    active = example;
+    const url = new URL(location.href);
+    if (active !== custom) {
+      url.searchParams.delete("code");
+      url.searchParams.set("example", active.id);
+    } else {
+      url.searchParams.delete("example");
+      if (active.id === "shared") url.searchParams.set("code", active.code);
+    }
+    history.replaceState(null, "", url);
+    renderExamples();
+    loadExample();
+    runExample();
+  }
+  list.querySelector(".pg-more").open = false;
+}
+
+select.addEventListener("change", () => selectExample(select.value));
+list.addEventListener("click", event => {
+  const item = event.target.closest("[data-example]");
+  if (item) {
+    const fromMenu = Boolean(item.closest(".pg-more"));
+    selectExample(item.dataset.example);
+    list.querySelector(".current button").focus({ preventScroll: true });
+    if (fromMenu && playgroundEl.getBoundingClientRect().top < 0) {
+      playgroundEl.scrollIntoView({ block: "start" });
+    }
+  }
+  if (event.target.closest("#pgTry")) {
+    const next = variant(active);
+    if (editor.value === active.code) drafts.set(active, next);
+    else if (editor.value === next) drafts.delete(active);
+    else return;
+    loadExample();
+    execute();
+  }
+});
+
+document.getElementById("pgResetBtn").addEventListener("click", () => {
+  drafts.delete(active);
+  loadExample();
+  runExample();
+});
+function onEdit() {
+  if (busy) stop();
+  drafts.set(active, editor.value);
+  updateCode();
+  updateTrial();
+  updateCursor();
+  if (result.phase !== "ready") finish({ phase: "ready" });
+}
+
 function updateCursor() {
   if (!cursorEl) return;
   const before = editor.value.slice(0, editor.selectionStart);
@@ -465,16 +359,17 @@ function setFullscreen(open) {
   document.documentElement.classList.toggle("pg-lock", open);
   expandBtn.setAttribute("aria-pressed", String(open));
   expandBtn.title = open ? t("退出全屏 (Esc)", "Exit fullscreen (Esc)") : t("全屏编辑", "Toggle fullscreen");
-  expandBtn.innerHTML = open
-    ? `<span class="visually-hidden">${t("退出全屏", "Exit fullscreen")}</span><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M10 14l-7 7"/></svg>`
-    : `<span class="visually-hidden">${t("全屏编辑", "Toggle fullscreen")}</span><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>`;
-  if (open) editor.focus();
+  expandBtn.innerHTML = icon(open ? "minimize" : "full");
+  expandBtn.setAttribute("aria-label", expandBtn.title);
+  if (open) editor.focus({ preventScroll: true });
+  else expandBtn.focus({ preventScroll: true });
 }
 
 expandBtn?.addEventListener("click", () => setFullscreen(!playgroundEl.classList.contains("is-fullscreen")));
 
 shareBtn?.addEventListener("click", async () => {
   const url = new URL(location.href);
+  url.searchParams.delete("example");
   url.searchParams.set("code", editor.value);
   url.hash = "playground";
   const notice = document.querySelector(".notice");
@@ -501,8 +396,7 @@ function openEmbedDialog() {
   const code = editor.value;
   const embedUrl = new URL("./embed.html", location.href);
   const wcScriptUrl = new URL("./lin-playground.js", location.href).href;
-  const slug = (activeExample().name?.[1] || "main").toLowerCase().replace(/[^a-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || "main";
-  const title = `${slug}.lin`;
+  const title = active.id + ".lin";
   embedUrl.searchParams.set("title", title);
   embedUrl.searchParams.set("theme", "auto");
   embedUrl.hash = `code64=${encodeBase64Url(code)}`;
@@ -542,7 +436,8 @@ embedDialog?.addEventListener("click", event => {
 if (splitter && panes) {
   let dragging = false;
   function setSplitPct(pct) {
-    const clamped = Math.max(38, Math.min(82, pct));
+    const clamped = Math.max(38, Math.min(84, pct));
+    splitter.setAttribute("aria-valuenow", Math.round(clamped));
     panes.style.setProperty("--pg-split", `${clamped.toFixed(1)}%`);
   }
   splitter.addEventListener("pointerdown", event => {
@@ -553,7 +448,7 @@ if (splitter && panes) {
   splitter.addEventListener("pointermove", event => {
     if (!dragging) return;
     const rect = panes.getBoundingClientRect();
-    setSplitPct(((event.clientX - rect.left) / rect.width) * 100);
+    setSplitPct(((event.clientY - rect.top) / rect.height) * 100);
   });
   const endDrag = () => {
     if (!dragging) return;
@@ -562,11 +457,11 @@ if (splitter && panes) {
   };
   splitter.addEventListener("pointerup", endDrag);
   splitter.addEventListener("pointercancel", endDrag);
-  splitter.addEventListener("dblclick", () => setSplitPct(65));
+  splitter.addEventListener("dblclick", () => setSplitPct(80));
   splitter.addEventListener("keydown", event => {
-    const cur = parseFloat(getComputedStyle(panes).getPropertyValue("--pg-split")) || 65;
-    if (event.key === "ArrowLeft") { event.preventDefault(); setSplitPct(cur - 4); }
-    else if (event.key === "ArrowRight") { event.preventDefault(); setSplitPct(cur + 4); }
+    const cur = parseFloat(getComputedStyle(panes).getPropertyValue("--pg-split")) || 80;
+    if (event.key === "ArrowUp") { event.preventDefault(); setSplitPct(cur - 4); }
+    else if (event.key === "ArrowDown") { event.preventDefault(); setSplitPct(cur + 4); }
   });
 }
 
@@ -585,10 +480,12 @@ function enableEditorTools() {
 }
 if ("IntersectionObserver" in window) {
   const observer = new IntersectionObserver(([entry]) => {
-    if (!entry.isIntersecting) return;
-    observer.disconnect();
-    enableEditorTools();
-  }, { rootMargin: "240px 0px" });
+    visible = entry.isIntersecting;
+    if (visible) {
+      enableEditorTools();
+      if (!drafts.has(active)) runExample();
+    }
+  });
   observer.observe(playgroundEl);
   editor.addEventListener("focus", enableEditorTools, { once: true });
 } else {
@@ -612,24 +509,43 @@ function onEditorKey(event) {
 run.addEventListener("click", () => busy ? stop() : execute());
 fmtBtn?.addEventListener("click", () => formatTextareaWithLsp(editor));
 
-setupDownloads();
-const renderContractDemo = setupContractDemo();
-document.getElementById("compareProgress").addEventListener("click", () => {
-  selectPreset(examples.indexOf(progressExample));
-  execute();
+// Native disclosure controls share click-away and Escape behavior.
+function dismiss(event) {
+  for (const menu of document.querySelectorAll("#heroChannel[open], #pgTools[open], .pg-more[open]")) {
+    if (event.type === "keydown") {
+      menu.open = false;
+      menu.querySelector("summary").focus();
+      event.preventDefault();
+    } else if (!menu.contains(event.target) || (event.type === "click" && event.target.closest("button"))) {
+      menu.open = false;
+    }
+  }
+}
+document.addEventListener("click", dismiss);
+document.addEventListener("focusin", dismiss);
+document.addEventListener("keydown", event => {
+  if (event.key !== "Escape" || event.defaultPrevented || embedDialog.open) return;
+  dismiss(event);
+  if (!event.defaultPrevented && playgroundEl.classList.contains("is-fullscreen")) setFullscreen(false);
 });
+
+setupDownloads();
+const renderAiDemo = setupAiDemo();
 const groveCode = document.getElementById("groveCode");
 groveCode.innerHTML = highlightLin(groveCode.textContent);
-const hasHandoff = consumePlaygroundHandoff();
-renderPresetMenu();
+renderExamples();
 loadExample();
-if (hasHandoff) {
-  document.getElementById("playground")?.scrollIntoView({ behavior: "instant" });
+if (custom || location.hash === "#playground") {
+  document.getElementById("playground").scrollIntoView({ behavior: "instant" });
 }
 mountSite("home", () => {
-  renderContractDemo();
-  renderPresetMenu();
+  renderAiDemo();
+  renderExamples();
   renderResult();
+  const key = /Mac/.test(navigator.platform) ? "⌘" : "Ctrl";
+  const shortcuts = document.getElementById("pgShortcut");
+  shortcuts.textContent = t("Ctrl+Space 补全 · ", "Ctrl+Space complete · ") + key + t("+Enter 运行", "+Enter run");
+  splitter.setAttribute("aria-label", t("调整编辑器和输出区高度", "Resize editor and output"));
   lspDiag?.refreshLabels();
   for (const el of document.querySelectorAll("[data-en-title]")) {
     el.dataset.zhTitle ??= el.title;

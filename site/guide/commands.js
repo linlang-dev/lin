@@ -60,9 +60,9 @@ const groups = [
     command("fuzz", "testing-diagnostics/fuzzing", "[path|mod.FuzzFn|dir/...] [options]", "lin fuzz -f FuzzJson --time 10s --seed 42",
       "变异 `@Fuzz` 的种子。用 `--runs` 限定次数、`--max-len` 限制长度、`--replay` 重放语料或 `--input` 重放单个文件。",
       "Mutate seeds for `@Fuzz`. Limit iterations with `--runs` or length with `--max-len`. Replay the corpus with `--replay` or a file with `--input`."),
-    command("spec", "ai-tools/controls", "<check|verify|lock> [options] [path]", "lin spec check\nlin spec verify --format json --seed 42",
-      "可选实验功能。`check` 检查旁路契约，`verify` 执行验证，`lock` 更新包根目录的 `.lins.lock`。更新锁前先审查契约。",
-      "Optional and experimental. `check` validates sidecars, `verify` runs the checks and `lock` updates `.lins.lock` at the package root. Review the contracts before updating the lock.")
+    command("spec", "lin-spec/start", "<check|verify|lock|export> [options] [dir|file]", "lin spec check\nlin spec verify --level l3 --format json\nlin spec export --backend lean4",
+      "Lin Spec 可选，处于实验阶段。`check` 检查声明和策略，`verify` 执行测试或有界验证，`export` 导出证明工程。审查规约变更后用 `lock` 更新包根目录的 `.lins.lock`。",
+      "Lin Spec is optional and experimental. Check declarations and policies with `check`, run tests or bounded verification with `verify` and generate a proof project with `export`. Use `lock` to update the package’s `.lins.lock` after reviewing specification changes.")
   ]],
   [["依赖与发布", "Packages"], [
     command("search", "cli-packages/manifest-deps", "[query] [options]", "lin search --pure grove",

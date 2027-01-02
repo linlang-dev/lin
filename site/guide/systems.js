@@ -107,6 +107,8 @@ export const runtime = topic("memory", "托管内存与资源生命周期", "Man
 export const lsp = topic("language-server", "编辑器与浏览器里的 LSP", "LSP in editors and the browser",
   p('`lin lsp` 通过标准输入输出与编辑器通信。其他支持 LSP 的编辑器可把命令设为 `lin`，参数为 `["lsp"]`，以含 `lin.toml` 的目录为项目根。打开 `.lin` 文件后尝试补全、悬停、定义跳转和格式化。',
     '`lin lsp` communicates with editors over standard input and output. In another LSP client, set the command to `lin`, arguments to `["lsp"]` and the project root to the directory with `lin.toml`. Try completion, hover, go to definition and formatting in a `.lin` file.'),
+  p("用 `workspace/symbol` 按名称查找工作区符号。对有自动修复的诊断，编辑器可以通过 `textDocument/codeAction` 请求快速修复，先预览差异再应用。连续输入时服务会合并短时间内的变化，再更新诊断。",
+    "Use `workspace/symbol` to find symbols by name across the workspace. Editors can request quick fixes for supported diagnostics via `textDocument/codeAction`. Review the changes before applying them. The server batches rapid edits before refreshing diagnostics."),
   p('在 <a href="../tour/index.html">Tour</a> 内直接修改右侧示例，用 Ctrl + Space 请求补全，Ctrl / ⌘ + Enter 运行。浏览器使用 WASM 语言服务和虚拟文件系统。若本地项目有额外依赖，需要在本地打开项目才能解析这些包。',
     'Edit the example inside the <a href="../tour/index.html">Tour</a>. Use Ctrl + Space for completion and Ctrl / ⌘ + Enter to run. The browser uses a WASM language service and virtual file system. Open your project locally to resolve its extra dependencies.'),
   p("跳转或诊断异常时先在同一目录执行 `lin check --include-tests`。只在编辑器报错时检查服务日志、运行路径和工作区根目录。外部客户端负责启动服务，不需要手工在终端保持一个实例。",

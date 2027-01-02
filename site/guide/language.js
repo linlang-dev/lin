@@ -3,8 +3,10 @@ import { chapter, topic, p, table, example, related } from "./topic.js";
 export const source = topic("source", "文件、标识符与注释", "Files, identifiers and comments",
   p("源码是 UTF-8 编码的 `.lin` 文件，名称区分大小写。变量可以叫 `total` 或 `总计`。`_` 单独出现表示丢弃结果或忽略一个模式，不能用 `let _ = expr` 保存值。",
     "Source files use UTF-8 and the `.lin` extension. Names are case-sensitive. Both `total` and `总计` are identifiers. A lone `_` discards a result or ignores a pattern. Write `_ = expr` to discard a value."),
-  p("文件顶部的 `//!` 介绍模块，声明前的 `///` 描述公开接口，两者会进入 `lin doc`。普通行注释用 `//`，块注释用 `/* ... */`。外部数据字段碰巧与关键字同名时，可在名字两侧加反引号。`self`、`Self` 和 `_` 不能这样转义。",
-    "Use `//!` at the top for module documentation and `///` above a declaration for its public contract. Both feed `lin doc`. Ordinary comments use `//` or `/* ... */`. Put backticks around a keyword used as an external field name. `self`, `Self` and `_` cannot be escaped."),
+  p("文件顶部的 `//!` 介绍模块，声明前的 `///` 描述公开接口，两者会进入 `lin doc`。普通行注释用 `//`，块注释用 `/* ... */`。",
+    "Use `//!` at the top for module documentation and `///` above a declaration for its public contract. Both feed `lin doc`. Ordinary comments use `//` or `/* ... */`."),
+  p("`is` 和 `as` 是硬关键字。前者匹配模式，后者用于类型转换和导入别名。字段名与关键字相同时，用反引号包裹。`self`、`Self` 和 `_` 不能转义。`alias` 和 `where` 只在特定位置有特殊含义，可以用作普通变量名。",
+    "`is` and `as` are hard keywords. Use `is` to test a pattern and `as` to cast a value or rename an import. Escape a field that shares a keyword’s name with backticks. `self`, `Self` and `_` cannot be escaped. Contextual words such as `alias` and `where` can be variable names."),
   example("lin", "greeting.lin", `//! Greeting helpers.
 
 /// Return a short greeting.
@@ -16,7 +18,7 @@ pub fun Main() -> I64 {
     Println(Greet("Lin"))
     0
 }`),
-  related(null, "2-3")
+  related(null, "2-4")
 );
 
 export const numbers = topic("numbers", "字面量、位运算与运算顺序", "Literals, bit operations and precedence",
@@ -65,8 +67,8 @@ export const views = topic("views", "选择容器，区分切片和副本", "Cho
 );
 
 export const loops = topic("loops", "循环、标签与尾表达式", "Loops, labels and tail expressions",
-  p("`for` 同时支持条件循环、无限循环和迭代。`0..3` 生成 0、1、2，`0..=3` 还包含 3。`for let .Some(x) = next()` 在模式不再匹配时结束。`continue` 从下一轮开始，`break label` 可以离开外层循环。",
-    "Use `for` with a condition, an iterator or just a block. `0..3` yields 0, 1 and 2. `0..=3` also includes 3. `for let .Some(x) = next()` stops when the pattern fails. `continue` starts another iteration and `break label` exits an enclosing loop."),
+  p("`for` 同时支持条件循环、无限循环和迭代。`0..3` 生成 0、1、2，`0..=3` 还包含 3。`for next() is .Some(x)` 在模式不再匹配时结束。`continue` 从下一轮开始，`break label` 可以离开外层循环。",
+    "Use `for` with a condition, an iterator or just a block. `0..3` yields 0, 1 and 2. `0..=3` also includes 3. `for next() is .Some(x)` stops when the pattern fails. `continue` starts another iteration and `break label` exits an enclosing loop."),
   example("lin", "search.lin", `pub fun Main() -> I64 {
     var found = 0
     outer: for a in 1..=5 {
@@ -134,8 +136,8 @@ pub fun Main() -> I64 {
 );
 
 export const patterns = topic("patterns", "模式、守卫与穷尽性", "Patterns, guards and exhaustiveness",
-  p("`match` 依次尝试各分支，守卫在模式绑定后执行。`|` 可以合并多个备选模式。守卫可能为假，因此带守卫的分支不能独自证明覆盖某一变体。仅关心成功的一种形状时用 `if let`。",
-    "`match` tries arms in order and evaluates guards after binding. Combine alternatives with `|`. A guard may fail, so a guarded arm alone cannot prove coverage of a variant. Use `if let` when only one shape matters."),
+  p("`match` 依次尝试各分支，守卫在模式绑定后执行。`|` 可以合并多个备选模式。守卫可能为假，因此带守卫的分支不能独自证明覆盖某一变体。仅关心成功的一种形状时用 `if … is …`。",
+    "`match` tries arms in order and evaluates guards after binding. Combine alternatives with `|`. A guard may fail, so a guarded arm alone cannot prove coverage of a variant. Use `if … is …` when only one shape matters."),
   example("lin", "packet.lin", `fun PayloadSize(data: Slice[U8]) -> ?I64 {
     match data {
         [76, 73, 78, ...rest] if rest.Len() > 0 => .Some(rest.Len())
@@ -280,7 +282,7 @@ pub fun Main() -> I64 {
     let rows: List[dyn Label] = [File{ name: "notes" }, Page{ n: 3 }]
     for row in rows {
         Println(row.Text())
-        if let .Some(page) = row.Downcast[Page]() {
+        if row.Downcast[Page]() is .Some(page) {
             Println("next: \${page.n + 1}")
         }
     }

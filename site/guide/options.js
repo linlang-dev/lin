@@ -141,11 +141,15 @@ const byCommand = {
     list, ...checks, paramLong, opt, ...resolution, bypass
   ],
   spec: [
-    flag("check --spec-only", "只检查契约自身，允许尚无实现。", "Check contracts before an implementation exists."),
+    flag("check --spec-only", "只检查规约自身，允许尚无实现。", "Check specifications before an implementation exists."),
+    flag("verify --level l1|l2|l3", "依次为静态检查、运行测试、尝试有界证明。显式的函数模式会影响 L3。", "Select static checks, executable tests or bounded verification. Explicit function modes affect L3."),
+    flag("verify --solver builtin|z3|cvc5", "覆盖 `[spec].solver`，默认使用内置求解器。", "Override `[spec].solver`. The built-in solver is the default."),
     flag("verify --seed <n>", ...seed[1]),
     flag("verify --timeout <ms>", "设置验证超时，单位毫秒。", "Set the verification timeout in milliseconds."),
     flag("verify --keep-gen <file>", "保留生成的验证代码用于排查。", "Keep the generated verifier for inspection."),
-    flag("check, verify", "以下选项用于检查和验证。`lock` 在包根目录更新锁。", "The following options apply to checking and verification. `lock` updates the package-root lock."),
+    flag("export --backend lean4", "导出 Lean 4 定义和待证明的定理。", "Export Lean 4 definitions and theorem statements."),
+    flag("export --out <dir>", "指定导出目录，默认是 `.lin/spec-export/lean4`。", "Choose an output directory. Defaults to `.lin/spec-export/lean4`."),
+    flag("check, verify, export", "以下选项由三个子命令共用。`lock` 在包根目录更新锁。", "These three subcommands share the options below. `lock` updates the package-root lock."),
     format, target, std, flag("--runtime <dir>", "指定运行时源码目录。", "Select a runtime source directory.")
   ],
   search: [flag("--pure", "只列出纯 Lin 包。", "List pure Lin packages."), registry, offline, format],

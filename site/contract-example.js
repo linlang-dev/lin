@@ -1,4 +1,4 @@
-// The homepage, the guide and the Playground use the same progress example.
+// The handbook and the Tour share this L2 progress exercise.
 export const contract = `spec module .
 
 policy { forbid unsafe, fs, net }
