@@ -200,7 +200,9 @@ stage0:
     $pkg = if ($isArm64) { "lin-$ver-windows-aarch64" } else { "lin-$ver-windows-x86_64" }; \
     $expected = if ($isArm64) { '{{bootstrap_sha_win_arm64}}' } else { '{{bootstrap_sha_win_x64}}' }; \
     $zip = ".lin\tmp\$pkg.zip"; $url = "{{bootstrap_base_url}}/$pkg.zip"; \
-    Write-Output "Downloading stage0: $url"; Invoke-WebRequest -Uri $url -OutFile $zip; \
+    Write-Output "Downloading stage0: $url"; \
+    $proxy = if ($env:HTTPS_PROXY) { $env:HTTPS_PROXY } elseif ($env:https_proxy) { $env:https_proxy } elseif ($env:HTTP_PROXY) { $env:HTTP_PROXY } elseif ($env:http_proxy) { $env:http_proxy } else { '' }; \
+    if (Get-Command curl.exe -ErrorAction SilentlyContinue) { if ($proxy) { & curl.exe -fsSL -x $proxy -o $zip $url } else { & curl.exe -fsSL -o $zip $url }; if ($LASTEXITCODE -ne 0) { throw "stage0 download failed (exit $LASTEXITCODE)" } } elseif ($proxy) { Invoke-WebRequest -Uri $url -OutFile $zip -Proxy $proxy } else { Invoke-WebRequest -Uri $url -OutFile $zip }; \
     $sha = [System.Security.Cryptography.SHA256]::Create(); \
     $actual = [System.BitConverter]::ToString($sha.ComputeHash([System.IO.File]::ReadAllBytes((Resolve-Path $zip).Path))).Replace('-', '').ToLower(); \
     if ($actual -ne $expected) { Remove-Item $zip -Force -ErrorAction SilentlyContinue; throw "stage0 SHA256 mismatch: expected $expected, got $actual" }; \

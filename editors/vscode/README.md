@@ -12,7 +12,7 @@
 - **查找引用（Find All References）**
 - **重命名（Rename Symbol）**：跨文件安全重命名标识符（支持 `prepareRename`）
 - **补全（Completion）**：输入 `.` 后补全模块/类型成员
-- **文档大纲（Outline）**：`fun` / `struct` / `enum` / `trait` / `type` 符号树
+- **文档大纲（Outline）**：`fun` / `struct` / `enum` / `trait` / `alias` 符号树
 - **格式化（Format Document / Format on Save）**：通过 `lin lsp` 格式化代码
 - **命令面板**：
   - `Lin: Format Document`
